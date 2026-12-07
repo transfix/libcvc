@@ -910,6 +910,7 @@ struct WorldVehicles::impl {
   struct fleet {
     std::string plant; // jolt, dynamic, dynamic4w or kinematic
     int group = -1;    // the fleet (start: fleet:) it navigates alone, -1 the plant's unnamed ones
+    std::uint32_t cgroup = 0; // its vehicles' collision group (OW7i), 0 none
     std::string sense; // known or fog: what it was made knowing
     // It plans with the trainer's vehicle (a fleet's metric: trained), else each plant's own; and
     // its vehicle radius, which its separation is sized by.
@@ -938,18 +939,20 @@ struct WorldVehicles::impl {
     // (sim_world::remove_agent), so a vehicle's kept index (entity::slot) is good while it holds.
     std::uint64_t agents_rev = 0;
   };
-  // A navigator's key, "<plant>" or a named fleet's "<plant>/<fleet>" (fleet_group::key), as its
-  // parts: fleets is searched by it without building the string. fleet_of() runs for each vehicle
-  // many times a tick.
+  // A navigator's key, "<plant>" or a named fleet's "<plant>/<fleet>" (fleet_group::key), then
+  // "~<group>" for its vehicles' collision group (OW7i: each group navigates alone), as its parts:
+  // fleets is searched by it without building the string. fleet_of() runs for each vehicle many
+  // times a tick.
   struct nav_ref {
     std::string_view plant, fleet;
-    bool named = false; // a named fleet's: "<plant>/<fleet>"
+    bool named = false;  // a named fleet's: "<plant>/<fleet>"
+    std::string_view cg; // "~<collision group>", or "" none (entity::group_key)
   };
   // Key `k` against `r`'s string, ordered as std::string orders them.
   static int compare_key(std::string_view k, const nav_ref &r) {
-    const std::string_view parts[3] = {r.plant,
+    const std::string_view parts[4] = {r.plant,
                                        r.named ? std::string_view("/") : std::string_view(),
-                                       r.named ? r.fleet : std::string_view()};
+                                       r.named ? r.fleet : std::string_view(), r.cg};
     for (const std::string_view p : parts) {
       const std::size_t n = std::min(k.size(), p.size());
       if (const int c = k.compare(0, n, p, 0, n); c != 0)
@@ -1028,8 +1031,32 @@ struct WorldVehicles::impl {
     bool pose_paths = false;
     std::string table_key; // the poses table's entry it was spawned from ("" none)
     std::string table_ask; // and what that entry asked for (sync_pose_table)
+    // OW7i: its collision group as its navigator's key's part ("~<group>", "" none), and the
+    // chassis that group was put on (apply_collision_groups), while `grouped`.
+    std::string group_key;
+    bool grouped = false;
+    std::uint64_t grouped_chassis = 0;
   };
   std::vector<entity> ents;
+  bool any_groups = false; // an entity was spawned in a collision group (OW7i)
+  // Whether vehicles in collision groups `a` and `b` meet: either in none, or both in one.
+  static bool groups_meet(std::uint32_t a, std::uint32_t b) { return a == 0 || b == 0 || a == b; }
+  // Each grouped entity's chassis in its collision group (physics::world::set_collision_group),
+  // once it has one, and again when it is another (a restart, a new placing).
+  void apply_collision_groups() {
+    if (!any_groups)
+      return;
+    for (entity &e : ents) {
+      if (e.spec.collision_group == 0)
+        continue;
+      pose p;
+      if (!where(e, p) || !p.chassis.valid() || (e.grouped && e.grouped_chassis == p.chassis.value))
+        continue;
+      world->set_collision_group(p.chassis, e.spec.collision_group);
+      e.grouped = true;
+      e.grouped_chassis = p.chassis.value;
+    }
+  }
 
   // The fleets (start: entries with fleet:): their vehicles laid out together from a seed, in
   // teams at rally points, published as one (vehicles.fleets.<name>.*).
@@ -1198,8 +1225,8 @@ struct WorldVehicles::impl {
   // The navigator key of an entity's: its plant's, or its fleet's own.
   nav_ref nav_key(const entity &e) const {
     if (e.group >= 0 && static_cast<std::size_t>(e.group) < groups.size())
-      return {e.plant, groups[static_cast<std::size_t>(e.group)].start.fleet, true};
-    return {e.plant, {}, false};
+      return {e.plant, groups[static_cast<std::size_t>(e.group)].start.fleet, true, e.group_key};
+    return {e.plant, {}, false, e.group_key};
   }
   fleet *fleet_of(const entity &e) const {
     if (e.posed) // a `pose` entity is no plant's
@@ -1402,16 +1429,18 @@ struct WorldVehicles::impl {
     return p.empty() ? g.base_plant : p;
   }
 
-  // The navigator on `plant` (a named fleet's own, `group`), made the first time an entity needs
-  // it.
-  fleet &fleet_for(const std::string &plant, int group = -1) {
+  // The navigator on `plant` (a named fleet's own, `group`; collision group `cgroup`'s own, its
+  // key part `cg`), made the first time an entity needs it.
+  fleet &fleet_for(const std::string &plant, int group = -1, const std::string &cg = "",
+                   std::uint32_t cgroup = 0) {
     std::unique_ptr<fleet> &slot =
-        fleets[group >= 0 ? groups[static_cast<std::size_t>(group)].key(plant) : plant];
+        fleets[(group >= 0 ? groups[static_cast<std::size_t>(group)].key(plant) : plant) + cg];
     if (slot)
       return *slot;
     auto f = std::make_unique<fleet>();
     f->plant = plant;
     f->group = group;
+    f->cgroup = cgroup;
     f->sense = sense_of(group);
     // A boat's navigator plans on the water deep enough for the deepest boat, land blocked.
     const std::shared_ptr<const cvc::nav::world_grid> plan =
@@ -1897,7 +1926,7 @@ struct WorldVehicles::impl {
     a.name = e.spec.name;
     fleet *made = nullptr;
     try {
-      fleet &f = fleet_for(e.plant, e.group);
+      fleet &f = fleet_for(e.plant, e.group, e.group_key, e.spec.collision_group);
       made = &f;
       if (f.jolt)
         a.vehicle = f.jolt->add_desc(e.desc);
@@ -3121,7 +3150,8 @@ struct WorldVehicles::impl {
         }
         for (const entity &o : ents) {
           pose q;
-          if (fleet_of(o) == f.get() || !where(o, q))
+          if (fleet_of(o) == f.get() || !groups_meet(f->cgroup, o.spec.collision_group) ||
+              !where(o, q))
             continue;
           others.push_back(nx(q.position.x));
           others.push_back(ny(q.position.y));
@@ -3849,9 +3879,15 @@ std::uint64_t WorldVehicles::spawn(const entity_spec &spec, std::string *why) {
   const vehicle_archetype *a = d.find(spec.archetype);
   if (!a)
     return refuse("no vehicle archetype '" + spec.archetype + "'");
+  if (spec.collision_group == 0xFFFFFFFFu)
+    return refuse("collision group 4294967295 is reserved");
   impl::entity e;
   e.id = d.next_id;
   e.spec = spec;
+  if (spec.collision_group != 0) {
+    e.group_key = "~" + std::to_string(spec.collision_group);
+    d.any_groups = true;
+  }
   e.plant = spec.plant.empty() ? a->plant : spec.plant;
   if (!vehicle_plant_known(e.plant))
     return refuse(spec.plant.empty()
@@ -4362,6 +4398,7 @@ void WorldVehicles::before_step() {
     d.pose_step();
     d.posing = true;
   }
+  d.apply_collision_groups(); // a `pose` entity's box, a vehicle placed since
   if (!d.ready)
     return;
   if (d.steps++ % static_cast<std::uint64_t>(d.every) == 0) {
@@ -4375,6 +4412,7 @@ void WorldVehicles::before_step() {
       }
     }
   }
+  d.apply_collision_groups(); // the vehicles the navigator's tick placed
   d.before_world_step();
   d.stepping = true;
 }
@@ -4512,6 +4550,110 @@ bool WorldVehicles::set_goal(std::uint64_t id, double x, double y) {
       return true;
     }
   return false;
+}
+
+bool WorldVehicles::set_policy(std::uint64_t id, const std::string &policy,
+                               const std::string &sha256, std::string *why) {
+  impl &d = *_impl;
+  const auto fail = [&](std::string w) {
+    if (why)
+      *why = std::move(w);
+    return false;
+  };
+  impl::entity *e = d.entity_by_id(id);
+  if (!e)
+    return fail("no entity " + std::to_string(id));
+  if (e->spec.controller != "nav@1")
+    return fail("entity " + std::to_string(id) + " drives on " + e->spec.controller +
+                ", not nav@1");
+  try {
+    std::shared_ptr<const cvc::nav::coef_mlp> model;
+    std::string key;
+    if (!policy.empty()) {
+      const cvc::nav::policy_library::entry p =
+          d.policies.get(cvc::nav::policy_ref{policy, sha256});
+      model = p.model;
+      key = p.key;
+    } else if (e->group >= 0) { // its fleet's
+      const impl::fleet_group &g = d.groups[static_cast<std::size_t>(e->group)];
+      model = g.model.model;
+      key = model ? g.model.key : std::string();
+    }
+    impl::fleet *f = d.fleet_of(*e);
+    if (const int i = d.index(*e); f && i >= 0) {
+      if (model)
+        f->sim->set_policy(i, model, key);
+      else
+        f->sim->reset_policy(i);
+    }
+  } catch (const std::exception &ex) {
+    return fail(ex.what());
+  }
+  e->spec.policy = policy;
+  e->spec.policy_sha256 = policy.empty() ? std::string() : sha256;
+  return true;
+}
+
+bool WorldVehicles::policy_of(std::uint64_t id, std::string &policy, std::string &key) const {
+  const impl &d = *_impl;
+  for (const impl::entity &e : d.ents)
+    if (e.id == id) {
+      policy = e.spec.policy;
+      key.clear();
+      const impl::fleet *f = d.fleet_of(e);
+      if (const int i = d.index(e); f && i >= 0)
+        key = f->sim->policy_key(f->sim->policy_of(i));
+      return true;
+    }
+  return false;
+}
+
+bool WorldVehicles::drive_telemetry(std::uint64_t id, cvc::nav::drive_telemetry &out) const {
+  const impl &d = *_impl;
+  for (const impl::entity &e : d.ents)
+    if (e.id == id) {
+      const impl::fleet *f = d.fleet_of(e);
+      const int i = d.index(e);
+      if (!f || i < 0)
+        return false;
+      const cvc::nav::drive_telemetry *tel = f->sim->drive_telemetry_data();
+      if (!tel)
+        return false;
+      out = tel[i];
+      return true;
+    }
+  return false;
+}
+
+float grid_ray_range(const nav::world_grid &g, double x, double y, double angle, double range) {
+  const double step = std::max(0.05, 0.5 * g.cell());
+  const double dx = std::cos(angle), dy = std::sin(angle);
+  for (double s = step; s < range; s += step)
+    if (g.occupied(x + s * dx, y + s * dy))
+      return static_cast<float>(s);
+  return static_cast<float>(range);
+}
+
+WorldVehicles::entity_rays WorldVehicles::rays(int count, double range, double fov,
+                                               const std::vector<std::uint64_t> &ids) const {
+  entity_rays out;
+  out.range = range;
+  const std::shared_ptr<const nav::world_grid> g = grid();
+  if (!g || count <= 0)
+    return out;
+  constexpr double kTurn = 6.283185307179586;
+  for (int k = 0; k < count; ++k)
+    out.angles.push_back(fov >= kTurn ? -0.5 * kTurn + kTurn * k / count
+                         : count == 1 ? 0.0
+                                      : -0.5 * fov + fov * k / (count - 1));
+  for (const entity_info &e : entities()) {
+    if (!e.placed || (!ids.empty() && std::find(ids.begin(), ids.end(), e.id) == ids.end()))
+      continue;
+    out.id.push_back(e.id);
+    for (const double a : out.angles)
+      out.ranges.push_back(grid_ray_range(*g, e.x, e.y, e.yaw + a, range));
+  }
+  return out;
 }
 
 double WorldVehicles::tick_seconds() const {
@@ -4903,7 +5045,9 @@ std::vector<entity_info> WorldVehicles::entities() const {
         if (it == grid.end())
           continue;
         for (const std::size_t b : it->second)
-          if (b > a && boxes_overlap(out[a], d.ents[a].desc, out[b], d.ents[b].desc))
+          if (b > a &&
+              impl::groups_meet(d.ents[a].spec.collision_group, d.ents[b].spec.collision_group) &&
+              boxes_overlap(out[a], d.ents[a].desc, out[b], d.ents[b].desc))
             out[a].vehicle_contact = out[b].vehicle_contact = true;
       }
   return out;

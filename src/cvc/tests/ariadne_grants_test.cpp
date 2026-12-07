@@ -10,6 +10,8 @@
 // its args: and a bad one refused with its usage posted, and one document's tests pass alone and
 // mounted. Each app keeps its own: two apps side by side do not see each other's focus.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cvc/ariadne/app_runtime.h>
@@ -32,6 +34,7 @@
 #include <vector>
 
 using namespace cvc::ariadne;
+using cvc_test::TempPath;
 namespace fs = std::filesystem;
 
 namespace {
@@ -346,8 +349,7 @@ TEST(AriadneGrants, PolicyOriginsAndSignalNames) {
 // ── the loader: a load:'s grants:, deny:, argv: and its fragment's input ────────────────────────
 
 TEST(AriadneGrantsLoader, ALoadsGrantsAreWhatItsFragmentHolds) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_grants_loader";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_grants_loader");
   write_doc(dir, "taker.ari", kTaker);
   write_doc(dir, "maybe.ari", kMaybeTaker);
   const fs::path doc = write_doc(dir, "doc.ari", R"(meta: { name: Doc, min_libcvc: "0.0.0" }
@@ -396,8 +398,7 @@ root:
 }
 
 TEST(AriadneGrantsLoader, AnOutOfTheWayGrantsListWarns) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_grants_loader_warn";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_grants_loader_warn");
   write_doc(dir, "maybe.ari", kMaybeTaker);
   const fs::path doc = write_doc(dir, "doc.ari", R"(meta: { name: Doc, min_libcvc: "0.0.0" }
 root:
@@ -417,8 +418,7 @@ root:
 }
 
 TEST(AriadneGrantsLoader, NetOriginAsksAreHeldWhereGranted) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_grants_loader_net";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_grants_loader_net");
   write_doc(dir, "client.ari", R"(meta: { name: Client, min_libcvc: "0.0.0" }
 requires:
   - {name: net.origin, origins: ["https://API.example.org:443", "https://cdn.example.org/"]}
@@ -445,8 +445,7 @@ root:
 // docs/roadmap/ARIADNE_SHELL.md 4.6: a load:'s argv: is parsed by its fragment's args: block, and a
 // bad one leaves the mount out, with its usage; a mounts: entry's (load_mount) is refused.
 TEST(AriadneGrantsLoader, ArgvIsParsedAndABadOneRefusedWithItsUsage) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_grants_loader_argv";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_grants_loader_argv");
   write_doc(dir, "greeter.ari",
             R"(meta: { name: Greeter, description: Says hello, min_libcvc: "0.0.0" }
 args:
@@ -510,8 +509,7 @@ root:
 // A required token not granted refuses the mount, naming it, with the refusal in the feed; granted,
 // it opens and its entry lists what it holds. A static load: of it fails the document's load.
 TEST(AriadneGrantsRuntime, ARequiredTokenNotGrantedRefusesTheMount) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_grants_refuse";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_grants_refuse");
   const fs::path taker = write_doc(dir, "taker.ari", kTaker);
   const fs::path stingy =
       write_doc(dir, "stingy.ari", R"(meta: { name: Stingy, min_libcvc: "0.0.0" }
@@ -608,7 +606,7 @@ struct ShellFixture {
   AppRuntime art{app, "ui.shell"};
   FocusBackend be;
   explicit ShellFixture(const std::string &name, const std::string &shell = kShell) {
-    dir = fs::temp_directory_path() / name;
+    dir = cvc_test::own_temp_path(name);
     fs::remove_all(dir);
     const fs::path taker = write_doc(dir, "taker.ari", kTaker);
     const fs::path maybe = write_doc(dir, "maybe.ari", kMaybeTaker);
@@ -793,8 +791,7 @@ root:
 // args.* are published under its sub-prefix before its init: runs; a bad one refuses the mount and
 // posts its usage to the feed.
 TEST(AriadneGrantsRuntime, ArgvIsParsedAndABadOneRefusedWithTheUsagePosted) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_grants_argv";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_grants_argv");
   const fs::path greeter =
       write_doc(dir, "greeter.ari", R"(meta: { name: Greeter, min_libcvc: "0.0.0" }
 args:
@@ -842,8 +839,7 @@ root:
 // (has? NAME) answers a grant token per mount: a mounted application's programs, its init:, its
 // reactive expressions see what it holds; the document's own see what it would hold alone.
 TEST(AriadneGrantsRuntime, HasAnswersEachMountsGrants) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_grants_has";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_grants_has");
   const fs::path asker = write_doc(dir, "asker.ari", R"(meta: { name: Asker, min_libcvc: "0.0.0" }
 requires:
   - {name: delegate.keys, optional: true}
@@ -893,8 +889,7 @@ root:
 // it holds, on its entry and recorded with its principal, where SH11's net host reads them
 // (ScopePrincipal::net_origins); a reload that asks for fewer records fewer.
 TEST(AriadneGrantsRuntime, AMountHoldsTheOriginsItsSlotGrants) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_grants_origins";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_grants_origins");
   const fs::path client =
       write_doc(dir, "client.ari", R"(meta: { name: Client, min_libcvc: "0.0.0" }
 requires:
@@ -986,8 +981,7 @@ requires:
 // A static load: granted delegate.keys takes keys too, focused by (app-focus) with its id, and its
 // keys: bindings run in its scope at their own keys.
 TEST(AriadneGrantsRuntime, AStaticLoadTakesKeysWhenGranted) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_grants_static";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_grants_static");
   write_doc(dir, "taker.ari", std::string(kTaker) + R"(keys:
   bump: { label: Bump, key: B, on: (state-set "bumped" "1") }
 )");
@@ -1017,8 +1011,7 @@ root:
 // extend.tray: a loaded application's tray icons join the document's tray when it holds it, which
 // it is granted by default; deny: takes it away.
 TEST(AriadneGrantsRuntime, ALoadedApplicationsTrayIconsNeedExtendTray) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_grants_tray";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_grants_tray");
   for (const char *n : {"TrayA", "TrayB"})
     write_doc(dir, std::string(n) + ".ari",
               std::string("meta: { name: ") + n + ", min_libcvc: \"0.0.0\" }\n" +
@@ -1089,8 +1082,7 @@ TEST(AriadneGrantsRuntime, ADocumentsTestsPassAloneAndMounted) {
     EXPECT_TRUE(failed.empty()) << "alone: " << failed.front();
   }
   { // mounted, as ari test --mounted makes it
-    const fs::path dir = fs::temp_directory_path() / "ariadne_grants_mounted";
-    fs::remove_all(dir);
+    const TempPath dir("ariadne_grants_mounted");
     std::string grants;
     for (const GrantToken &t : grant_tokens())
       if (held_alone(t.name))

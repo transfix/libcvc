@@ -55,6 +55,9 @@ struct vec3 {
 //   /fp:precise and /fp:strict (libcvc's default) it never contracts.
 // - Other targets get no barrier. wasm32 has no scalar FMA; a target with one (32-bit Arm,
 //   RISC-V, POWER) needs its register constraint added to rounded().
+// cvc/algo/rounded.h is the same barrier for the headers that may include cvc::algo (cvc::ocean's
+// and height_field's grid helpers); the physics headers include only the standard library, so this
+// copy stays. Change the two together.
 // Checked in the generated code (clang 20 and 22 for arm64 macOS) and in results over random inputs
 // on an x86-64 with FMA (gcc 16, clang 20, MSVC 19.44, clang-cl 22): out of line at -O0, inlined at
 // -O2, and a caller's p + v * s, under every contraction mode.

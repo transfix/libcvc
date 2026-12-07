@@ -33,6 +33,7 @@
 #include <cvc/core/world_clock.h>
 #include <cvc/geometry/contours.h>
 #include <cvc/geometry/geometry.h>
+#include <cvc/mol/surface.h>
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/coef_train.h>
 #include <cvc/nav/nav_arms.h>
@@ -3106,6 +3107,32 @@ TEST_F(CvcCliTest, MolSesWritesAField) {
   auto bad = cvc("mol-ses \"" + in + "\" \"" + path("b.rawiv") + "\" --probe-radius=-1");
   EXPECT_NE(0, bad.exit_code);
   EXPECT_NE(std::string::npos, bad.output.find("probe")) << bad.output;
+}
+
+// T1 part 2: a molecule's surface (its SES contoured at the probe radius), and a field's.
+TEST_F(CvcCliTest, MolSurfaceMeasuresAndMeshes) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  auto m = cvc("mol-surface \"" + in + "\" --dims 33,33,33 --mesh false");
+  ASSERT_EQ(0, m.exit_code) << m.output;
+  EXPECT_NE(std::string::npos, m.output.find("Surface of 12 atoms' SES at isovalue 1.4"))
+      << m.output;
+  EXPECT_NE(std::string::npos, m.output.find("enclosed volume")) << m.output;
+  auto d = cvc("mol-blur \"" + in + "\" \"" + path("d.rawiv") + "\" --resolution 0.5");
+  ASSERT_EQ(0, d.exit_code) << d.output;
+  auto f = cvc("mol-surface \"" + path("d.rawiv") + "\" --isovalue 1 --mesh false");
+  ASSERT_EQ(0, f.exit_code) << f.output;
+  EXPECT_NE(std::string::npos, f.output.find("Surface of the field at isovalue 1:")) << f.output;
+  auto nothing =
+      cvc("mol-surface \"" + in + "\" \"" + path("n.raw") + "\" --dims 33,33,33 --mesh false");
+  EXPECT_NE(0, nothing.exit_code);
+  EXPECT_NE(std::string::npos, nothing.output.find("no triangles")) << nothing.output;
+  if (!cvc::mol::surface_meshing_available())
+    return; // no isosurfacing in this build
+  auto s = cvc("mol-surface \"" + in + "\" \"" + path("s.raw") + "\" --dims 33,33,33");
+  ASSERT_EQ(0, s.exit_code) << s.output;
+  EXPECT_NE(std::string::npos, s.output.find("triangles to")) << s.output;
+  EXPECT_TRUE(fs::exists(path("s.raw")));
 }
 
 // T1 part 2: what the blobs carry, and a coloured map's four variables.

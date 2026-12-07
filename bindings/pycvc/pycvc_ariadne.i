@@ -127,6 +127,7 @@ public:
         put(d, "name", PyUnicode_FromString(e.spec.name.c_str()));
         put(d, "archetype", PyUnicode_FromString(e.spec.archetype.c_str()));
         put(d, "team", PyLong_FromLong(e.spec.team));
+        put(d, "collision_group", PyLong_FromUnsignedLong(e.spec.collision_group));
         put(d, "controller", PyUnicode_FromString(e.spec.controller.c_str()));
         put(d, "plant", PyUnicode_FromString(e.plant.c_str()));
         put(d, "placed", PyBool_FromLong(e.placed ? 1 : 0));
@@ -184,10 +185,16 @@ public:
     return out;
   }
   // A spawn (entity_spec): its id, or 0 when it was refused (why() says why). `at` is None (a
-  // spawn point, else a free point) or (x, y) / (x, y, yaw_degrees) in world metres.
+  // spawn point, else a free point) or (x, y) / (x, y, yaw_degrees) in world metres. `policy`
+  // (OW7i): its nav@1 policy, a .cvcnav path held to `sha256` when one is given ("" its fleet's,
+  // else the built-in net), as set_policy() gives one later. `collision_group` (OW7i): 0 none;
+  // entities in two different groups neither touch nor steer around each other (training arms
+  // in one world), and all meet the world and those in none.
   unsigned long long spawn(const std::string &archetype, const std::string &name = "",
                            const std::string &controller = "", int team = 0,
-                           PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0) {
+                           PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0,
+                           const std::string &policy = "", const std::string &sha256 = "",
+                           unsigned long collision_group = 0) {
     const auto held = hold();
     why_.clear();
     cvc::ariadne::WorldVehicles *v = vehicles();
@@ -202,6 +209,12 @@ public:
     s.team = team;
     s.mass = mass;
     s.max_speed = max_speed;
+    if (collision_group > 0xFFFFFFFEul)
+      throw std::invalid_argument("pycvc.WorldEntities.spawn: collision_group must be below "
+                                  "4294967295");
+    s.collision_group = static_cast<std::uint32_t>(collision_group);
+    s.policy = policy;
+    s.policy_sha256 = policy.empty() ? std::string() : sha256;
     if (at && at != Py_None) {
       PyObject *seq = PySequence_Fast(at, "pycvc.WorldEntities.spawn: at must be (x, y[, yaw])");
       if (!seq)
@@ -389,6 +402,123 @@ public:
       return false;
     v->set_wander(wander);
     return true;
+  }
+  // OW7i: entity `id`'s nav@1 policy from its next tick: a .cvcnav path, held to `sha256` (64 hex
+  // digits) when one is given; "" its fleet's again, else the built-in net. False when refused
+  // (why() says why: no such nav@1 entity, a policy that cannot be loaded or run here).
+  bool set_policy(unsigned long long id, const std::string &policy,
+                  const std::string &sha256 = "") {
+    const auto held = hold();
+    why_.clear();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    if (!v) {
+      why_ = "no world with vehicles";
+      return false;
+    }
+    return v->set_policy(id, policy, sha256, &why_);
+  }
+  // Entity `id`'s policy: {"policy": the one it was given ("" its fleet's or the built-in net),
+  // "key": the one its navigator drives it with ("sha256:<hex>"; "" the built-in net, or not
+  // placed)}, or None for an id that is not an entity.
+  PyObject *policy(unsigned long long id) const {
+    const auto held = hold();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    std::string p, k;
+    if (!v || !v->policy_of(id, p, k))
+      Py_RETURN_NONE;
+    return Py_BuildValue("{s:s,s:s}", "policy", p.c_str(), "key", k.c_str());
+  }
+  // OW7i: whether the navigators keep their drive telemetry each tick (drive_telemetry()). Off by
+  // default; the drive steers the same either way. False without a world with vehicles.
+  bool set_drive_telemetry(bool on) {
+    const auto held = hold();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    if (!v)
+      return false;
+    v->set_drive_telemetry(on);
+    return true;
+  }
+  // OW7i: the navigators' drive on their last tick, for each entity a navigator drives, while
+  // they keep it (set_drive_telemetry): a dict of (N,) arrays named as
+  // pycvc.nav_sim_world_drive_telemetry names them (alpha, beta, gamma, lam_soft, lam_hard, mu,
+  // ..., clearance, potential, u_goal ... u_terrain, force_x, force_y, potential_end,
+  // projection_work, context_work; binding uint8), with "id" (N,) uint64 the entities' ids, in
+  // list() order. None while they don't keep it, or without a world with vehicles.
+  PyObject *drive_telemetry() const {
+    const auto held = hold();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    if (!v || !v->drive_telemetry())
+      Py_RETURN_NONE;
+    std::vector<unsigned long long> ids;
+    std::vector<cvc::nav::drive_telemetry> tel;
+    for (const cvc::ariadne::entity_info &e : v->entities()) {
+      cvc::nav::drive_telemetry t;
+      if (v->drive_telemetry(e.id, t)) {
+        ids.push_back(e.id);
+        tel.push_back(t);
+      }
+    }
+    PyObject *d = pycvc_telemetry::to_dict(tel.data(), static_cast<int>(tel.size()));
+    npy_intp n = static_cast<npy_intp>(ids.size());
+    PyObject *ia = PyArray_SimpleNew(1, &n, NPY_UINT64);
+    if (ia && n > 0)
+      std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject *>(ia)), ids.data(),
+                  ids.size() * sizeof(unsigned long long));
+    put(d, "id", ia);
+    return d;
+  }
+  // OW7i: ranges along `count` rays from each placed entity's chassis's centre, as
+  // pycvc.WorldGym's observation casts them: the distance (m) to the first blocked sample of the
+  // world's grid, up to `range` m. A full turn (`fov` >= 2 pi) puts them at -pi + 2 pi k / count
+  // off the heading; a narrower one spreads them from -fov / 2 to fov / 2. For the entities `ids`
+  // names (None: every placed one). A dict: id (N,) uint64, angles (count,), ranges (N, count)
+  // float32, range; N is 0 without a grid.
+  PyObject *rays(int count = 16, double range = 60.0, double fov = 6.283185307179586,
+                 PyObject *ids = nullptr) const {
+    if (count < 0 || !(range > 0.0) || !(fov > 0.0))
+      throw std::invalid_argument("pycvc.WorldEntities.rays: count must be >= 0, range and fov "
+                                  "> 0");
+    std::vector<std::uint64_t> want;
+    if (ids && ids != Py_None) {
+      PyArrayObject *ia = reinterpret_cast<PyArrayObject *>(
+          PyArray_FROMANY(ids, NPY_UINT64, 1, 1, NPY_ARRAY_IN_ARRAY | NPY_ARRAY_FORCECAST));
+      if (!ia) {
+        PyErr_Clear();
+        throw std::invalid_argument("pycvc.WorldEntities.rays: ids must be whole numbers");
+      }
+      const auto *p = static_cast<const unsigned long long *>(PyArray_DATA(ia));
+      want.assign(p, p + PyArray_DIM(ia, 0));
+      Py_DECREF(ia);
+      if (want.empty()) // none asked for: none, not every one
+        want.push_back(0);
+    }
+    cvc::ariadne::WorldVehicles::entity_rays r;
+    {
+      const auto held = hold();
+      if (cvc::ariadne::WorldVehicles *v = vehicles())
+        r = v->rays(count, range, fov, want);
+    }
+    PyObject *d = PyDict_New();
+    npy_intp n = static_cast<npy_intp>(r.id.size());
+    PyObject *ia = PyArray_SimpleNew(1, &n, NPY_UINT64);
+    if (ia && n > 0)
+      std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject *>(ia)), r.id.data(),
+                  r.id.size() * sizeof(std::uint64_t));
+    put(d, "id", ia);
+    npy_intp k = static_cast<npy_intp>(count);
+    PyObject *aa = PyArray_ZEROS(1, &k, NPY_DOUBLE, 0);
+    if (aa && !r.angles.empty())
+      std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject *>(aa)), r.angles.data(),
+                  r.angles.size() * sizeof(double));
+    put(d, "angles", aa);
+    npy_intp dims[2] = {n, k};
+    PyObject *ra = PyArray_ZEROS(2, dims, NPY_FLOAT, 0);
+    if (ra && !r.ranges.empty())
+      std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject *>(ra)), r.ranges.data(),
+                  r.ranges.size() * sizeof(float));
+    put(d, "ranges", ra);
+    put(d, "range", PyFloat_FromDouble(range));
+    return d;
   }
   // The navigator's grid of the world on, as pycvc.WorldGym.grid gives it: occupancy (rows, cols)
   // uint8 (1 blocked, row 0 at min_y), height (rows, cols) float32, bounds (min_x, min_y, max_x,
@@ -708,6 +838,8 @@ host_function make_host_function(const std::string &name, PyObject *fn, bool is_
 %feature("kwargs") WorldEntities::set_intent;
 %feature("kwargs") WorldEntities::set_pose;
 %feature("kwargs") WorldEntities::set_poses;
+%feature("kwargs") WorldEntities::set_policy;
+%feature("kwargs") WorldEntities::rays;
 %nodefaultctor WorldEntities;
 class WorldEntities {
 public:
@@ -715,7 +847,9 @@ public:
   PyObject *list() const;
   unsigned long long spawn(const std::string &archetype, const std::string &name = "",
                            const std::string &controller = "", int team = 0,
-                           PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0);
+                           PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0,
+                           const std::string &policy = "", const std::string &sha256 = "",
+                           unsigned long collision_group = 0);
   std::string why() const;
   bool despawn(unsigned long long id);
   bool set_intent(unsigned long long id, PyObject *steer = nullptr, PyObject *accel = nullptr,
@@ -731,6 +865,13 @@ public:
   bool set_pose_jump(double metres);
   bool set_goal(unsigned long long id, double x, double y);
   bool set_wander(bool wander);
+  bool set_policy(unsigned long long id, const std::string &policy,
+                  const std::string &sha256 = "");
+  PyObject *policy(unsigned long long id) const;
+  bool set_drive_telemetry(bool on);
+  PyObject *drive_telemetry() const;
+  PyObject *rays(int count = 16, double range = 60.0, double fov = 6.283185307179586,
+                 PyObject *ids = nullptr) const;
   PyObject *grid() const;
 };
 WorldEntities *world_entities(std::shared_ptr<cvc::app> app, PyObject *runtime);

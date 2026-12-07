@@ -1049,6 +1049,33 @@ double num(const YAML::Node &n, const char *key, double dflt) {
   return dflt;
 }
 
+// A scalar as a number into `out`: false, and `out` untouched, for anything else. A value of the
+// wrong type only warns (ARIADNE_SPEC.md 4.3; the schema check says where), so no read throws.
+bool number_into(const YAML::Node &v, double &out) {
+  if (!v || !v.IsScalar())
+    return false;
+  try {
+    out = v.as<double>();
+    return true;
+  } catch (const std::exception &) {
+    return false;
+  }
+}
+
+// The first `n` (at most 4) items of the list `v` as numbers into `out`: all of them, or none (a
+// short list, an item that is not a number), and the key keeps its default (§4.3).
+template <class T> bool numbers_into(const YAML::Node &v, std::size_t n, T *out) {
+  if (!v || !v.IsSequence() || v.size() < n || n > 4)
+    return false;
+  double d[4];
+  for (std::size_t i = 0; i < n; ++i)
+    if (!number_into(v[i], d[i]))
+      return false;
+  for (std::size_t i = 0; i < n; ++i)
+    out[i] = static_cast<T>(d[i]);
+  return true;
+}
+
 // A scalar as a flag (ARIADNE_SPEC.md 2.2); `dflt` for anything else.
 bool flag_scalar(const YAML::Node &v, bool dflt) {
   if (!v || !v.IsScalar())
@@ -1443,11 +1470,11 @@ std::string menu_collapse_setting(Ctx &ctx, const YAML::Node &n) {
 }
 
 void parse_pos(const YAML::Node &n, Widget &w) {
-  const YAML::Node p = n["pos"];
-  if (p && p.IsSequence() && p.size() >= 2) {
+  float xy[2] = {};
+  if (numbers_into(n["pos"], 2, xy)) {
     w.has_pos = true;
-    w.pos_x = static_cast<float>(p[0].as<double>());
-    w.pos_y = static_cast<float>(p[1].as<double>());
+    w.pos_x = xy[0];
+    w.pos_y = xy[1];
   }
 }
 
@@ -1546,11 +1573,11 @@ void parse_borders(const YAML::Node &b, Layout &L) {
   else if (show == "all")
     L.borders = BorderShow::All;
   const YAML::Node col = b["color"];
-  if (col && col.IsSequence() && col.size() >= 3) {
+  float rgba[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  if (col && col.IsSequence() && col.size() >= 3 &&
+      numbers_into(col, std::min<std::size_t>(4, col.size()), rgba)) {
     L.has_border_color = true;
-    L.border_color[3] = 1.0f;
-    for (std::size_t i = 0; i < 4 && i < col.size(); ++i)
-      L.border_color[i] = static_cast<float>(col[i].as<double>());
+    std::copy(rgba, rgba + 4, L.border_color);
   }
 }
 
@@ -4195,6 +4222,7 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
     }
   }
   w.functions = make_function_scope(std::move(sub.functions)); // only these, even if none
+  w.base_dir = sub.base_dir; // its programs' relative URIs resolve where its data: block's do
   // §12: carry the fragment's own init: so the Runtime can run it once at the sub-prefix (the
   // loader is state-free; it captures the script, the Runtime executes it). A non-scalar init: is
   // a malformed script — warn (matching the top-level document path), never silently drop it.
@@ -4461,7 +4489,7 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
                "documents open with the defaults");
     } else {
       for (const auto &kv : op) {
-        const std::string key = kv.first.as<std::string>();
+        const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
         const YAML::Node v = kv.second;
         const auto flag = [&](bool &out) {
           if (!v.IsScalar() || (v.Scalar() != "true" && v.Scalar() != "false" &&
@@ -4497,7 +4525,7 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
                "this process");
     } else {
       for (const auto &kv : pr) {
-        const std::string key = kv.first.as<std::string>();
+        const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
         const YAML::Node v = kv.second;
         if (key == "bind" && v.IsScalar() && !v.Scalar().empty() && v.Scalar().front() != '(') {
           p->bind = v.Scalar();
@@ -4703,19 +4731,10 @@ void parse_document(Ctx &ctx, const YAML::Node &doc, Widget &w) {
   document_settings(doc, w.children);
 }
 
-void vec3(const YAML::Node &n, const char *key, float out[3]) {
-  const YAML::Node v = n[key];
-  if (v && v.IsSequence() && v.size() >= 3)
-    for (int i = 0; i < 3; ++i)
-      out[i] = static_cast<float>(v[i].as<double>());
-}
+// `key`'s three (two) numbers into out; anything else leaves out as it was (numbers_into).
+void vec3(const YAML::Node &n, const char *key, float out[3]) { numbers_into(n[key], 3, out); }
 
-void vec2(const YAML::Node &n, const char *key, float out[2]) {
-  const YAML::Node v = n[key];
-  if (v && v.IsSequence() && v.size() >= 2)
-    for (int i = 0; i < 2; ++i)
-      out[i] = static_cast<float>(v[i].as<double>());
-}
+void vec2(const YAML::Node &n, const char *key, float out[2]) { numbers_into(n[key], 2, out); }
 
 // Convert a YAML subtree into the backend-neutral Value tree (§ extensibility), so a
 // custom node's props / a custom block's content can be read without yaml-cpp. Keys
@@ -5056,12 +5075,11 @@ SceneTransferFunction parse_scene_tf(Ctx &ctx, const YAML::Node &t, const std::s
                "alpha, isocontours, or the legacy points, window, auto_domain)");
   }
   tf.auto_domain = flag(t, "auto_domain", true);
-  const YAML::Node win = t["window"];
-  if (win && win.IsSequence() && win.size() >= 2) {
+  if (double win[2] = {}; numbers_into(t["window"], 2, win)) {
     tf.has_window = true;
     tf.auto_domain = false; // an explicit window fixes the domain
-    tf.window_min = win[0].as<double>();
-    tf.window_max = win[1].as<double>();
+    tf.window_min = win[0];
+    tf.window_max = win[1];
   }
   const YAML::Node pts = t["points"];
   if (pts && pts.IsSequence())
@@ -5070,8 +5088,7 @@ SceneTransferFunction parse_scene_tf(Ctx &ctx, const YAML::Node &t, const std::s
       tp.value = num(p, "value", 0.0);
       const YAML::Node c = p["color"];
       if (c && c.IsSequence())
-        for (std::size_t i = 0; i < 4 && i < c.size(); ++i)
-          tp.color[i] = static_cast<float>(c[i].as<double>());
+        numbers_into(c, std::min<std::size_t>(4, c.size()), tp.color);
       tf.points.push_back(tp);
     }
   if (!tf.has_model)
@@ -5529,25 +5546,24 @@ CVC_ARI_NOINLINE void scene_node_keys(Ctx &ctx, const YAML::Node &n, SceneNode &
         sn.source_primitive = "plane";
         if (plane.IsMap())
           sn.plane_size = static_cast<float>(num(plane, "size", sn.plane_size));
-        else if (plane.IsScalar())
-          sn.plane_size = static_cast<float>(plane.as<double>());
+        else if (double d = 0.0; number_into(plane, d))
+          sn.plane_size = static_cast<float>(d);
       } else if (const YAML::Node box = src["box"]) {
         // source: { box: { size: [x, y, z] } } or { box: <edge> } — a box centred on the origin.
         sn.source_primitive = "box";
         const YAML::Node size = box.IsMap() ? box["size"] : box;
-        if (size && size.IsSequence() && size.size() >= 3) {
-          for (std::size_t i = 0; i < 3; ++i)
-            sn.box_size[i] = static_cast<float>(size[i].as<double>());
-        } else if (size && size.IsScalar()) {
-          sn.box_size[0] = sn.box_size[1] = sn.box_size[2] = static_cast<float>(size.as<double>());
+        if (size && size.IsSequence()) {
+          numbers_into(size, 3, sn.box_size);
+        } else if (double d = 0.0; number_into(size, d)) {
+          sn.box_size[0] = sn.box_size[1] = sn.box_size[2] = static_cast<float>(d);
         }
       } else if (const YAML::Node sphere = src["sphere"]) {
         // source: { sphere: { radius } } or { sphere: <radius> } — a sphere about the origin.
         sn.source_primitive = "sphere";
         if (sphere.IsMap())
           sn.sphere_radius = static_cast<float>(num(sphere, "radius", sn.sphere_radius));
-        else if (sphere.IsScalar())
-          sn.sphere_radius = static_cast<float>(sphere.as<double>());
+        else if (double d = 0.0; number_into(sphere, d))
+          sn.sphere_radius = static_cast<float>(d);
       } else if (const YAML::Node sdf = src["sdf"]) {
         // source: { sdf: { mesh: <uri>, dim: N, algorithm: v1|v2|igl } } — a volren/volslice
         // volume computed as the signed distance field of a mesh (no pre-baked volume asset).
@@ -5594,10 +5610,7 @@ CVC_ARI_NOINLINE void scene_node_keys(Ctx &ctx, const YAML::Node &n, SceneNode &
             SceneHeightColorBand band;
             band.max_height =
                 static_cast<float>(num(c, "max_height", num(c, "below", band.max_height)));
-            const YAML::Node cc = c["color"];
-            if (cc && cc.IsSequence() && cc.size() >= 3)
-              for (int i = 0; i < 3; ++i)
-                band.color[i] = static_cast<float>(cc[i].as<double>());
+            numbers_into(c["color"], 3, band.color);
             sn.heightfield.colors.push_back(band);
           }
       } else if (src["data"]) {
@@ -5614,10 +5627,7 @@ CVC_ARI_NOINLINE void scene_node_keys(Ctx &ctx, const YAML::Node &n, SceneNode &
   const YAML::Node mat = n["material"];
   if (mat && mat.IsMap()) {
     sn.has_material = true;
-    const YAML::Node col = mat["color"];
-    if (col && col.IsSequence() && col.size() >= 3)
-      for (int i = 0; i < 3; ++i)
-        sn.color[i] = static_cast<float>(col[i].as<double>());
+    numbers_into(mat["color"], 3, sn.color);
     sn.ambient = static_cast<float>(num(mat, "ambient", sn.ambient));
     sn.diffuse = static_cast<float>(num(mat, "diffuse", sn.diffuse));
     sn.use_single_color = flag(mat, "single_color", true);
@@ -5684,12 +5694,10 @@ CVC_ARI_NOINLINE void scene_node_keys(Ctx &ctx, const YAML::Node &n, SceneNode &
       for (const char *key : {"scale", "offset"}) {
         float *out = std::string(key) == "scale" ? sn.uv_scale : sn.uv_offset;
         const YAML::Node v = uv[key];
-        if (v && v.IsSequence() && v.size() >= 2) {
-          out[0] = static_cast<float>(v[0].as<double>());
-          out[1] = static_cast<float>(v[1].as<double>());
-        } else if (v && v.IsScalar()) {
-          out[0] = out[1] = static_cast<float>(v.as<double>());
-        }
+        if (v && v.IsSequence())
+          numbers_into(v, 2, out);
+        else if (double d = 0.0; number_into(v, d))
+          out[0] = out[1] = static_cast<float>(d);
       }
     }
     sn.material_opaque = flag(mat, "opaque", false);
@@ -5751,13 +5759,10 @@ CVC_ARI_NOINLINE void scene_node_keys(Ctx &ctx, const YAML::Node &n, SceneNode &
     vec3(tf, "position", sn.position);
     vec3(tf, "rotation", sn.rotation);
     const YAML::Node sc = tf["scale"];
-    if (sc && sc.IsSequence() && sc.size() >= 3)
-      for (int i = 0; i < 3; ++i)
-        sn.scale[i] = static_cast<float>(sc[i].as<double>());
-    else if (sc && sc.IsScalar()) {
-      const float s = static_cast<float>(num(tf, "scale", 1.0));
-      sn.scale[0] = sn.scale[1] = sn.scale[2] = s; // scalar → uniform scale
-    }
+    if (sc && sc.IsSequence())
+      numbers_into(sc, 3, sn.scale);
+    else if (double s = 0.0; number_into(sc, s))
+      sn.scale[0] = sn.scale[1] = sn.scale[2] = static_cast<float>(s); // scalar → uniform scale
   }
   const YAML::Node fit = n["fit"];
   if (fit && fit.IsMap()) {
@@ -5808,10 +5813,7 @@ CVC_ARI_NOINLINE void scene_node_keys(Ctx &ctx, const YAML::Node &n, SceneNode &
         SceneIsosurface si;
         si.value = num(s, "value", 0.0);
         si.opacity = static_cast<float>(num(s, "opacity", 1.0));
-        const YAML::Node c = s["color"];
-        if (c && c.IsSequence() && c.size() >= 3)
-          for (int i = 0; i < 3; ++i)
-            si.color[i] = static_cast<float>(c[i].as<double>());
+        numbers_into(s["color"], 3, si.color);
         si.shininess = static_cast<float>(num(s, "shininess", 10.0));
         sn.volren.isosurfaces.push_back(si);
       }
@@ -6219,9 +6221,7 @@ Scene parse_scene(Ctx &ctx, const YAML::Node &s) {
       } else if (fo.IsMap()) {
         f.present = true;
         f.follow_camera = str(fo, "follow") == "camera";
-        if (const YAML::Node c = fo["center"]; c && c.IsSequence() && c.size() >= 3)
-          for (int i = 0; i < 3; ++i)
-            f.center[i] = c[i].as<double>();
+        numbers_into(fo["center"], 3, f.center);
         f.radius = num(fo, "radius", f.radius);
         f.min_radius = num(fo, "min_radius", f.min_radius);
         f.max_radius = num(fo, "max_radius", f.max_radius);
@@ -6242,17 +6242,13 @@ Scene parse_scene(Ctx &ctx, const YAML::Node &s) {
     // background: [r,g,b] (solid) OR { top: [r,g,b], bottom: [r,g,b] } (vertical gradient).
     sc.has_background = true;
     if (bg.IsSequence() && bg.size() >= 3) {
-      for (int i = 0; i < 3; ++i)
-        sc.background_top[i] = sc.background_bottom[i] = static_cast<float>(bg[i].as<double>());
+      if (numbers_into(bg, 3, sc.background_top))
+        std::copy(sc.background_top, sc.background_top + 3, sc.background_bottom);
       sc.background_gradient = false;
     } else if (bg.IsMap()) {
       sc.background_gradient = true;
-      if (const YAML::Node top = bg["top"]; top && top.IsSequence() && top.size() >= 3)
-        for (int i = 0; i < 3; ++i)
-          sc.background_top[i] = static_cast<float>(top[i].as<double>());
-      if (const YAML::Node bot = bg["bottom"]; bot && bot.IsSequence() && bot.size() >= 3)
-        for (int i = 0; i < 3; ++i)
-          sc.background_bottom[i] = static_cast<float>(bot[i].as<double>());
+      numbers_into(bg["top"], 3, sc.background_top);
+      numbers_into(bg["bottom"], 3, sc.background_bottom);
     }
   }
   if (const YAML::Node env = s["environment"]) {

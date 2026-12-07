@@ -898,6 +898,11 @@ void AppRuntime::ensure_intrinsics() {
         };
         if (!store || !own_program())
           return;
+        // Where a relative URI it loads resolves (§12): a mounted document's own directory, as its
+        // data: block's do, which the Runtime gave the store as the mount opened; else this one's.
+        std::string base = store->base_of(prefix);
+        if (base.empty())
+          base = doc_dir;
         const std::weak_ptr<DataStore> weak = store;
         const auto text = [](std::span<const se::value_t> a, std::size_t i, const char *fn) {
           const auto *s = i < a.size() ? std::get_if<std::string>(&a[i].v) : nullptr;
@@ -936,7 +941,7 @@ void AppRuntime::ensure_intrinsics() {
         };
         se::builtins::register_fn(
             env, "data-load",
-            [live, text, name, prefix, doc_dir](std::span<const se::value_t> a) -> se::value_t {
+            [live, text, name, prefix, base](std::span<const se::value_t> a) -> se::value_t {
               if (a.size() < 2 || a.size() > 4)
                 throw se::dsl_error("TypeError", "data-load: expected NAME URI [AS [PATH]], got " +
                                                      std::to_string(a.size()) + " args");
@@ -947,7 +952,7 @@ void AppRuntime::ensure_intrinsics() {
                 spec.as = text(a, 2, "data-load");
               if (a.size() > 3)
                 spec.path = text(a, 3, "data-load");
-              spec.base = doc_dir;
+              spec.base = base;
               return se::value_t(live("data-load")->bind(prefix, spec));
             });
         // (data-open NAME FILE [AS]): data.NAME points at a request for a file the user picked
@@ -999,7 +1004,7 @@ void AppRuntime::ensure_intrinsics() {
             });
         se::builtins::register_fn(
             env, "data-generate",
-            [live, text, name, prefix, doc_dir](std::span<const se::value_t> a) -> se::value_t {
+            [live, text, name, prefix, base](std::span<const se::value_t> a) -> se::value_t {
               if (a.size() < 2 || a.size() > 3)
                 throw se::dsl_error("TypeError",
                                     "data-generate: expected NAME GENERATOR [PARAMS], got " +
@@ -1008,7 +1013,7 @@ void AppRuntime::ensure_intrinsics() {
               spec.name = name(a, "data-generate");
               spec.generate = text(a, 1, "data-generate");
               spec.params = a.size() > 2 ? text(a, 2, "data-generate") : std::string("{}");
-              spec.base = doc_dir;
+              spec.base = base;
               return se::value_t(live("data-generate")->bind(prefix, spec));
             });
         se::builtins::register_fn(

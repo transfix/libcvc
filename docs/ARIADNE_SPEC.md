@@ -4150,6 +4150,8 @@ has stopped a call is a `RuntimeError`.
 | `data-files` | name | a list of the dataset's file paths |
 | `data-file` | name path | one file's contents as bytes, or nil |
 
+- `data-load` and `data-generate` resolve a relative path against the directory of the calling
+  program's document (§4.4): for a mounted document's programs, its own.
 - `data-put`'s `item` is one word and not one of the store's own keys; otherwise a `ValueError`.
 - `data-save-files` from a document that is not local is a `RuntimeError`.
 

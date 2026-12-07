@@ -66,7 +66,8 @@
 // 1 and 2) around the camera's target takes each moving body's immersed columns as its source
 // (WakeSource, cvc::physics::add_immersion), steps by the world's time, and adds its height to the
 // near grid's vertices and its slope and foam to both grids' fragments. Beaches absorb its waves
-// and steep shores reflect them.
+// and steep shores reflect them. Until a body first makes a wave the window is still and its steps
+// render nothing (EWave's still window): an empty lake costs no wake passes.
 //
 // In a strong wind the breaking crests throw spray (OCEAN-AND-WEATHER-ROADMAP.md §10.5;
 // OceanSpray): a mesh of its own, `<id>_spray`, of particles worked out in its vertex shader from

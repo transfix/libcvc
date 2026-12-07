@@ -4,6 +4,8 @@
 // Parsing tests are skipped when the build has no yaml-cpp (the loader is then a
 // stub); the version/schema surface is tested unconditionally.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <boost/asio.hpp> // a localhost server for the http handler test
 #include <cctype>
@@ -32,6 +34,8 @@
 #include <thread>
 
 using namespace cvc::ariadne;
+using cvc_test::TempFiles;
+using cvc_test::TempPath;
 
 namespace {
 // A document checked against a fresh app's registries: the built-in widget types, blocks and
@@ -106,7 +110,7 @@ const Widget *find_scope(const Widget &w, const std::string &scope) {
 // Write a temp .ari file (under a shared test dir) and return its path — for §12 import tests.
 std::string write_temp_ari(const std::string &name, const std::string &content) {
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_import_test";
+  const fs::path dir = cvc_test::process_temp_path("ariadne_import_test");
   fs::create_directories(dir);
   const fs::path p = dir / name;
   std::ofstream(p) << content;
@@ -2211,6 +2215,153 @@ scene:
   EXPECT_FLOAT_EQ(n.scale[0], 2.0f);
   EXPECT_TRUE(n.visible_default); // default visible, no bind
   EXPECT_TRUE(n.visible_bind.empty());
+}
+
+// ARIADNE_SPEC.md 4.3: a value of the wrong type only warns. The schema check says where, the
+// loader leaves the key at its default, and the load goes on. A word in a scene node's position
+// was a "YAML parse error ... bad conversion" that refused the whole document.
+TEST(AriadneScene, AWordInAPositionWarnsAndKeepsTheDefault) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(meta: { name: pos bad, min_libcvc: 4.0.0 }
+scene:
+  nodes:
+    - node: a
+      type: geometry
+      source: { file: stanford.bunny }
+      transform: { position: [1, 2, high], rotation: [0, 90, 0] }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.scene.nodes.size(), 1u);
+  const SceneNode &n = r.scene.nodes[0];
+  EXPECT_EQ(n.source_file, "stanford.bunny");
+  ASSERT_TRUE(n.has_transform);
+  for (int i = 0; i < 3; ++i) // none of the list, not its first two
+    EXPECT_FLOAT_EQ(n.position[i], 0.0f) << i;
+  EXPECT_FLOAT_EQ(n.rotation[1], 90.0f); // the keys beside it are read
+  if (have_jsonschema()) {
+    const auto at =
+        std::find_if(r.schema_issues.begin(), r.schema_issues.end(), [](const SchemaIssue &i) {
+          return i.pointer == "/scene/nodes/0/transform/position/2";
+        });
+    ASSERT_NE(at, r.schema_issues.end()) << ::testing::PrintToString(r.warnings);
+    EXPECT_EQ(at->line, 7);
+    EXPECT_EQ(at->column, 37);
+    EXPECT_EQ(at->message, "'high' is the wrong type here");
+  }
+}
+
+// ... and so for every number the loader reads from a list or a scalar in the scene, a window and
+// a mounts: slot (whose keys must be words): each one wrong here, the document loads and each key
+// keeps its default.
+TEST(AriadneScene, EveryValueOfTheWrongTypeKeepsTheDefault) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(meta: { min_libcvc: 4.0.0 }
+windows:
+  - window: W
+    pos: [10, x]
+    layout: { kind: grid, borders: { show: all, color: [1, x, 0] } }
+    children: [ { text: hi } ]
+root:
+  - mounts: apps
+    opening: { [a, b]: 1 }
+    processes: { [a]: 1 }
+scene:
+  background: { top: [0, 0, x], bottom: [x, 0, 0] }
+  lights:
+    - { light: key, pos: [1, 2, x], color: [1, x, 1], stage: { center: [x, 0, 0] } }
+  shadows: { enabled: true, focus: { center: [x, 0, 0] } }
+  nodes:
+    - node: a
+      type: geometry
+      source: { box: { size: [2, x, 2] } }
+      material: { color: [x, 0, 0], uv: { scale: [2, x], offset: x } }
+      transform: { rotation: [0, x, 0], scale: [2, x, 2] }
+    - { node: b, type: geometry, source: { plane: x }, transform: { scale: x } }
+    - { node: c, type: geometry, source: { sphere: x } }
+    - { node: d, type: geometry, source: { box: x } }
+    - node: e
+      type: geometry
+      source:
+        heightfield:
+          layers: [ { direction: [x, 1] } ]
+          colors: [ { max_height: 1, color: [x, 0, 0] } ]
+    - node: f
+      type: volren
+      source: { file: v.rawiv }
+      volren:
+        transfer_function: { window: [0, x], points: [ { value: 0, color: [x, 0, 0, 1] } ] }
+        isosurfaces: [ { value: 1, color: [x, 0, 0] } ]
+        lights: [ { color: [x, 1, 1], direction: [0, x, 0] } ]
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const auto same = [](const float *got, const float *want, int n, const char *what) {
+    for (int i = 0; i < n; ++i)
+      EXPECT_FLOAT_EQ(got[i], want[i]) << what << "[" << i << "]";
+  };
+  // The window: no pos, no border colour.
+  const Widget *w = find(r.root, Kind::Window, "W");
+  ASSERT_NE(w, nullptr);
+  EXPECT_FALSE(w->has_pos);
+  EXPECT_EQ(w->layout.borders, BorderShow::All);
+  EXPECT_FALSE(w->layout.has_border_color);
+  // The slot: a key that is not a word is no key it knows.
+  EXPECT_TRUE(has_warning(r, "opening: '' is not one of")) << ::testing::PrintToString(r.warnings);
+  EXPECT_TRUE(has_warning(r, "processes: '' is not one of"));
+  // The scene's own keys.
+  const Scene ds;
+  same(r.scene.background_top, ds.background_top, 3, "background.top");
+  same(r.scene.background_bottom, ds.background_bottom, 3, "background.bottom");
+  ASSERT_EQ(r.scene.lights.size(), 1u);
+  const SceneLight dl;
+  same(r.scene.lights[0].pos, dl.pos, 3, "light.pos");
+  same(r.scene.lights[0].color, dl.color, 3, "light.color");
+  same(r.scene.lights[0].stage_center, dl.stage_center, 3, "light.stage.center");
+  for (int i = 0; i < 3; ++i)
+    EXPECT_DOUBLE_EQ(r.scene.shadow_focus.center[i], SceneShadowFocus{}.center[i]);
+  // Its nodes'.
+  const SceneNode dn;
+  const SceneNode *a = find_scene_node(r.scene.nodes, "a");
+  ASSERT_NE(a, nullptr);
+  same(a->box_size, dn.box_size, 3, "a.box.size");
+  same(a->color, dn.color, 3, "a.material.color");
+  same(a->uv_scale, dn.uv_scale, 2, "a.uv.scale");
+  same(a->uv_offset, dn.uv_offset, 2, "a.uv.offset");
+  same(a->rotation, dn.rotation, 3, "a.rotation");
+  same(a->scale, dn.scale, 3, "a.scale");
+  const SceneNode *b = find_scene_node(r.scene.nodes, "b");
+  ASSERT_NE(b, nullptr);
+  EXPECT_EQ(b->source_primitive, "plane");
+  EXPECT_FLOAT_EQ(b->plane_size, dn.plane_size);
+  same(b->scale, dn.scale, 3, "b.scale");
+  const SceneNode *c = find_scene_node(r.scene.nodes, "c");
+  ASSERT_NE(c, nullptr);
+  EXPECT_FLOAT_EQ(c->sphere_radius, dn.sphere_radius);
+  const SceneNode *d = find_scene_node(r.scene.nodes, "d");
+  ASSERT_NE(d, nullptr);
+  same(d->box_size, dn.box_size, 3, "d.box");
+  const SceneNode *e = find_scene_node(r.scene.nodes, "e");
+  ASSERT_NE(e, nullptr);
+  ASSERT_EQ(e->heightfield.layers.size(), 1u);
+  same(e->heightfield.layers[0].direction, SceneHeightLayer{}.direction, 2, "e.layer.direction");
+  ASSERT_EQ(e->heightfield.colors.size(), 1u);
+  same(e->heightfield.colors[0].color, SceneHeightColorBand{}.color, 3, "e.colors.color");
+  const SceneNode *f = find_scene_node(r.scene.nodes, "f");
+  ASSERT_NE(f, nullptr);
+  EXPECT_FALSE(f->volren.tf.has_window);
+  EXPECT_TRUE(f->volren.tf.auto_domain);
+  ASSERT_EQ(f->volren.tf.points.size(), 1u);
+  same(f->volren.tf.points[0].color, SceneTFPoint{}.color, 4, "f.tf.points.color");
+  ASSERT_EQ(f->volren.isosurfaces.size(), 1u);
+  same(f->volren.isosurfaces[0].color, SceneIsosurface{}.color, 3, "f.isosurfaces.color");
+  ASSERT_EQ(f->volren.lights.size(), 1u);
+  same(f->volren.lights[0].color, SceneVolRenLight{}.color, 3, "f.lights.color");
+  same(f->volren.lights[0].direction, SceneVolRenLight{}.direction, 3, "f.lights.direction");
+  // A solid background's word, too.
+  const LoadResult solid = fresh_load("meta: { min_libcvc: 4.0.0 }\n"
+                                      "scene: { background: [0.5, x, 0.5] }\n");
+  ASSERT_TRUE(solid.ok) << solid.error;
+  same(solid.scene.background_top, ds.background_top, 3, "background");
+  same(solid.scene.background_bottom, ds.background_bottom, 3, "background");
 }
 
 // §9 enrichments: a procedural plane primitive, specular/single_color material, and a `fit:` block.
@@ -5313,7 +5464,8 @@ windows:
     EXPECT_EQ(w.find("could not be resolved"), std::string::npos) << w;
   EXPECT_NE(find(missing.root, Kind::Text, "mine"), nullptr);
 
-  const std::filesystem::path lib = std::filesystem::temp_directory_path() / "ari_fallback_lib.ari";
+  TempFiles tmp;
+  const std::filesystem::path lib = tmp.add("ari_fallback_lib.ari");
   std::ofstream(lib) << "units:\n  card: {text: theirs}\n";
   LoadResult present = fresh_load("import: [{uri: " + lib.string() +
                                   ", optional: true}]\n"
@@ -5514,7 +5666,7 @@ TEST(AriadneUri, FileExceedingCapIsRejectedByBoundedRead) {
   // The cap is enforced during the read, not by a pre-read stat, so a file larger than the cap
   // is rejected regardless of what stat reports. A sparse file makes this cheap to construct.
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_import_test";
+  const fs::path dir = cvc_test::process_temp_path("ariadne_import_test");
   fs::create_directories(dir);
   const fs::path big = dir / "toobig.bin";
   {
@@ -5536,7 +5688,7 @@ TEST(AriadneUri, FileExceedingCapIsRejectedByBoundedRead) {
 TEST(AriadneUri, CvcSchemeResolvesFromSearchPath) {
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path root = fs::temp_directory_path() / "ariadne_cvc_test";
+  const TempPath root("ariadne_cvc_test");
   const fs::path comps = root / "components";
   fs::create_directories(comps);
   {
@@ -5563,7 +5715,7 @@ TEST(AriadneModularity, ImportComponentViaCvcScheme) {
   SKIP_WITHOUT_YAML();
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path root = fs::temp_directory_path() / "ariadne_cvc_import";
+  const TempPath root("ariadne_cvc_import");
   const fs::path comps = root / "components";
   fs::create_directories(comps);
   {
@@ -5719,7 +5871,7 @@ TEST(AriadneComponents, ShippedComponentsLoadClean) {
 
   // A dev shell pointing CVC_ARIADNE_PATH at another component library (an installed
   // share/libcvc/ariadne): its copy of every shipped file is broken.
-  const fs::path decoy = fs::temp_directory_path() / "ariadne_shipped_components_decoy";
+  const TempPath decoy("ariadne_shipped_components_decoy");
   for (const fs::directory_entry &e : fs::recursive_directory_iterator(comps)) {
     if (!e.is_regular_file())
       continue;
@@ -5917,7 +6069,7 @@ TEST(AriadneComponents, MovedComponentsForwardToTheirCollections) {
 TEST(AriadneModularity, CvcSchemeStaysInsideTheSearchPath) {
   SKIP_WITHOUT_YAML();
   namespace fs = std::filesystem;
-  const fs::path root = fs::temp_directory_path() / "ariadne_cvc_contained";
+  const TempPath root("ariadne_cvc_contained");
   std::error_code ec;
   fs::remove_all(root, ec);
   const auto write = [](const fs::path &p, const std::string &text) {
@@ -6509,7 +6661,7 @@ TEST(AriadneUri, ResolveToFileHonorsRegisteredFileOverride) {
 TEST(AriadneUri, StoreFileWritesAndResolvesBack) {
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_store_test";
+  const TempPath dir("ariadne_store_test");
   fs::create_directories(dir);
   const std::string path = (dir / "out.json").string();
   EXPECT_TRUE(has_uri_store_handler(app, "file"));
@@ -6526,7 +6678,7 @@ TEST(AriadneUri, StoreFileWritesAndResolvesBack) {
 TEST(AriadneUri, StoreFileAtomicallyOverwrites) {
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_store_test";
+  const TempPath dir("ariadne_store_test");
   fs::create_directories(dir);
   const std::string path = (dir / "ow.json").string();
   ASSERT_TRUE(store(app, path, "first").ok);
@@ -6541,7 +6693,7 @@ TEST(AriadneUri, StoreFileAtomicallyOverwrites) {
 TEST(AriadneUri, StoreToDirectoryErrors) {
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_store_test";
+  const TempPath dir("ariadne_store_test");
   fs::create_directories(dir);
   const StoreResult s = store(app, dir.string(), "x");
   EXPECT_FALSE(s.ok);
@@ -6559,7 +6711,7 @@ TEST(AriadneUri, StoreUnknownSchemeErrors) {
 TEST(AriadneUri, StoreFileRejectsOversize) {
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_store_test";
+  const TempPath dir("ariadne_store_test");
   fs::create_directories(dir);
   const std::string path = (dir / "big.bin").string();
   const std::string big(17u * 1024u * 1024u, 'x'); // > the 16 MiB cap
@@ -6572,7 +6724,7 @@ TEST(AriadneUri, StoreFileRejectsOversize) {
 TEST(AriadneUri, ConfigurableStoreCap) {
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_store_test";
+  const TempPath dir("ariadne_store_test");
   fs::create_directories(dir);
   const std::string path = (dir / "cap.bin").string();
   set_store_file_byte_cap(app, 8);
@@ -6588,7 +6740,7 @@ TEST(AriadneUri, ConfigurableStoreCap) {
 TEST(AriadneUri, ConfigurableResolveCap) {
   cvc::app app;
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_store_test";
+  const TempPath dir("ariadne_store_test");
   fs::create_directories(dir);
   const std::string path = (dir / "rcap.bin").string();
   set_store_file_byte_cap(app, 0); // unlimited store so the write itself is not what fails
@@ -6771,7 +6923,8 @@ TEST(AriadneStateIo, SaveRestoreRoundTripsViaFile) {
   cvc::state &root = cvc::state::instance(app);
   root("doc.title").value(std::string("Hello"));
   root("doc.n").value(std::string("42"));
-  const std::string path = (fs::temp_directory_path() / "ariadne_state_io.json").string();
+  TempFiles tmp;
+  const std::string path = tmp.add("ariadne_state_io.json").string();
   std::string err;
   ASSERT_TRUE(save_state(app, root("doc"), path, &err)) << err; // serializes keys "title"/"n"
   // Restore into the same node of a FRESH app — the relative paths reconstruct there (nested
@@ -9729,8 +9882,7 @@ windows:
 TEST(AriadneAppIcons, MetaIconsAreReadWithoutRunningTheDocument) {
   SKIP_WITHOUT_YAML();
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_app_icons_meta";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_app_icons_meta");
   fs::create_directories(dir / "sub");
   std::ofstream(dir / "sub" / "app.ari", std::ios::binary) << R"(meta:
   name: Icon App
@@ -9807,8 +9959,7 @@ TEST(AriadneAppIcons, TheLetterAndTheIconsUri) {
 TEST(AriadneAppIcons, AMenuItemTakesAPictureASetOrABoundSet) {
   SKIP_WITHOUT_YAML();
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / "ariadne_app_icons_menu";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_app_icons_menu");
   fs::create_directories(dir);
   std::ofstream(dir / "menu.ari", std::ios::binary) << R"(meta: { name: Menu, min_libcvc: "0.0.0" }
 menubar:

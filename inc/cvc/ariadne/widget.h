@@ -752,6 +752,11 @@ struct WidgetNode {
   // wrapper; empty otherwise.
   std::string init_script;
 
+  // §12 load: the mounted fragment's directory, which a relative URI its programs load (data-load,
+  // data-generate) resolves against, as its data: block's do. Only on a mount wrapper; empty
+  // otherwise.
+  std::string base_dir;
+
   // §12 load: the mounted fragment's own `state:` seeds (§5.3), written at the mount's sub-prefix
   // just before its init: runs, and like it once. Only on a mount wrapper; empty otherwise.
   StateSeeds state_seeds;
