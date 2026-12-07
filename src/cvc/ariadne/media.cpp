@@ -1179,6 +1179,29 @@ ImageView ImageCache::image(const ImageRequest &req) {
   return view;
 }
 
+ImageView ImageCache::peek(const ImageRequest &req) const {
+  const Impl &m = *m_;
+  const std::string vkey = Impl::variant_key(req, m.owner_of(req));
+  ImageView view;
+  std::lock_guard<std::mutex> lock(m.sh->mu);
+  const auto it = m.sh->variants.find(vkey);
+  if (it == m.sh->variants.end())
+    return view;
+  const Impl::Variant &v = *it->second;
+  // As image() shows it: another box's raster stands in while this one loads.
+  const std::shared_ptr<Impl::Variant> stand_in =
+      v.status == Status::Loading ? m.stand_in_for(v) : nullptr;
+  const Impl::Variant &shown = stand_in ? *stand_in : v;
+  view.status = shown.status;
+  view.name = shown.name;
+  view.image = shown.image;
+  view.animation = shown.animation;
+  view.gen = shown.gen;
+  view.error = shown.error;
+  view.stand_in = stand_in != nullptr;
+  return view;
+}
+
 std::vector<std::string> ImageCache::take_dropped() {
   std::lock_guard<std::mutex> lock(m_->sh->mu);
   std::vector<std::string> out;

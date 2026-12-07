@@ -278,6 +278,10 @@ public:
   // §5.11 a document px in framebuffer pixels: the UI's scale (ui_px) times the display's
   // framebuffer scale.
   double display_scale() const override;
+  // §5.11 lazy loading: ImGui::IsRectVisible on the room draw_image would take at the cursor, grown
+  // by the display's size each way; false in a window that skips its items (collapsed).
+  bool image_near_view(float width, float aspect) const override;
+  void reserve_image(float width, float aspect) override; // ImGui::Dummy of that room
   // Free the texture and pixels published as `name` (Runtime::render calls it, GL current).
   void drop_image(const std::string &name) override;
   // §5.12 a container's background: the content between the two goes on a draw-list channel above

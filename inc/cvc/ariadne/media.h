@@ -198,6 +198,11 @@ public:
 
   // What `req` shows now. Starts the load on first sight; never waits.
   ImageView image(const ImageRequest &req);
+  // What image(req) would show now, without asking for it: no load starts, and the picture isn't
+  // counted as drawn (its idle and keep_seconds run on). Loading for a request never asked. For a
+  // widget far outside its window's view, which keeps its room at the shape the picture has (§5.11
+  // lazy loading).
+  ImageView peek(const ImageRequest &req) const;
   // In a build without threads, run the next waiting step (a fetch, a decode, or a fit), on this
   // thread: the Runtime calls it from drain(), between frames, never inside the walk. A fetch the
   // browser answers later queues its decode as a step, so a feed's pictures decode one a frame,

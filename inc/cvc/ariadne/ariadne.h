@@ -42,6 +42,9 @@ class Backend;
 struct SandboxOptions; // sandbox_process.h (Runtime::set_sandbox_options)
 class SandboxProcess;  // sandbox_process.h (Runtime::sandbox_process)
 class SandboxReplica;  // sandbox_replica.h (Runtime::sandbox_replica)
+namespace media {
+class ImageCache; // media.h (Runtime::media_cache)
+} // namespace media
 } // namespace ariadne
 namespace state_exec {
 // Runtime::document_scope() return type; full definition in <cvc/state/state_exec/intrinsics.h>.
@@ -148,6 +151,9 @@ public:
   // §5.11: whether the last frame drew a picture that was still loading (a placeholder), so a
   // later frame shows more once media_busy() is false: a snapshot waits, then draws again.
   bool media_stale() const;
+  // §5.11 the cache of pictures by URI, null until the document draws one: its stats() (what it
+  // was asked for, fetched and decoded) for a test, or a host that shows them.
+  const media::ImageCache *media_cache() const;
 
   // Set/replace the widget tree. The swap is applied at the next frame boundary
   // (the top of render(), before any node is emitted), never mid-walk — the P0

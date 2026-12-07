@@ -6393,6 +6393,36 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   // At the display's scale: twice the box was four times the pixels a 1x screen shows, and a large
   // window of phone photos passed the cache's cap (2026-12-06).
   rq.scale = media::raster_scale(backend->display_scale());
+  {
+    // Lazy loading, as a browser's loading="lazy": a picture more than about a screen from what
+    // its window shows isn't asked for, so it is neither fetched nor decoded, nor kept as one the
+    // screen shows. Its room is kept at the shape the cache knows, as drawn below, so nothing
+    // moves when it loads: its picture's once that has loaded (in max_aspect:'s box past it), else
+    // its placeholder's (the box's; 16:9 for a height that follows the picture).
+    const media::ImageView seen = image_cache().peek(rq);
+    float aspect = static_cast<float>(media::placeholder_height(rq.w, rq.h, rq.shape)) /
+                   static_cast<float>(rq.w);
+    if (seen.status == media::Status::Ready && seen.image.width() > 0 && seen.image.height() > 0) {
+      const double a = static_cast<double>(seen.image.height()) / seen.image.width();
+      aspect = static_cast<float>(a);
+      if (rq.h <= 0 && w.img_max_aspect >= 1.0) {
+        const double lo = 1.0 / w.img_max_aspect, hi = w.img_max_aspect;
+        if (a < lo || a > hi) { // the box below, as tall as it rounds
+          const long box_h = std::max(1L, std::lround(rq.w * std::clamp(a, lo, hi)));
+          aspect = static_cast<float>(box_h) / static_cast<float>(rq.w);
+        }
+      }
+    }
+    // A height that follows the picture stays within max_height: (narrower); an authored box's
+    // doesn't.
+    const float width =
+        within_height(static_cast<float>(draw_w), w.img_h > 0 ? 0.0f : aspect, w.img_max_h);
+    if (!backend->image_near_view(width, aspect)) {
+      backend->reserve_image(width, aspect);
+      write_media_status(w.media_status, seen);
+      return;
+    }
+  }
   media::ImageView v;
   std::string name = media_picture(rq, v);
   // §5.11 max_aspect: a picture whose shape is past it (a long screenshot, a banner a few px tall)
@@ -15676,6 +15706,7 @@ bool Runtime::media_busy() const {
   return false;
 }
 bool Runtime::media_stale() const { return m_->drew_loading || media_busy(); }
+const media::ImageCache *Runtime::media_cache() const { return m_->images.get(); }
 
 void Runtime::set_media_base(std::string dir) {
   m_->media_base = std::move(dir);
