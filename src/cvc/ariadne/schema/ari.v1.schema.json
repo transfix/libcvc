@@ -6259,7 +6259,8 @@
               "properties": {
                 "source": {"$ref": "#/$defs/string"},
                 "cell": {"type": "number"},
-                "half": {"type": "number"}
+                "half": {"type": "number"},
+                "thread": {"type": "boolean", "description": "Step the world on a thread of its own where the host can (a local holon on a worker), as arigl's --world-thread."}
               },
               "patternProperties": {"^x-": true},
               "additionalProperties": false
@@ -6411,7 +6412,8 @@
               "properties": {
                 "source": {"$ref": "#/$defs/string"},
                 "cell": {"type": "number"},
-                "half": {"type": "number"}
+                "half": {"type": "number"},
+                "thread": {"type": "boolean", "description": "Step the world on a thread of its own where the host can (a local holon on a worker), as arigl's --world-thread."}
               },
               "patternProperties": {"^x-": true},
               "additionalProperties": false

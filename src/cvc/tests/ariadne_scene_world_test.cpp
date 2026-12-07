@@ -1152,6 +1152,14 @@ TEST(AriadneSceneWorld, AWorldNodesVisibilityFollowsItsWorld) {
   EXPECT_TRUE(r.scene.world.present);
   EXPECT_EQ(r.scene.world.source, "flat");
   EXPECT_DOUBLE_EQ(r.scene.world.cell, 4.0);
+  EXPECT_FALSE(r.scene.world.thread); // the frame's thread unless the document asks
+  {
+    std::string threaded = kWorlds;
+    threaded.replace(threaded.find("cell: 4 }"), 9, "cell: 4, thread: true }");
+    const LoadResult t = fresh_load(threaded);
+    ASSERT_TRUE(t.ok) << t.error;
+    EXPECT_TRUE(t.scene.world.thread);
+  }
   ASSERT_EQ(r.scene.nodes.size(), 4u);
   EXPECT_EQ(r.scene.nodes[0].world, "generated");
   EXPECT_EQ(r.scene.nodes[0].visible_bind, "scene.world.on.land");
@@ -3526,6 +3534,75 @@ TEST(AriadneWorldVehicles, TwoJoltHumveesMeetingHeadOnInAStreetBothGetPast) {
 // A fleet's size key (vehicles.fleets.<f>.size) starts at its count: writing it adds vehicles
 // after its last or takes its last ones off, and the fleet is laid out again from its seed. A
 // size out of range is held to 1..256, and the key says what the fleet holds.
+// vehicles.pick.at "x,y" answers in vehicles.pick.id with the placed vehicle nearest the point (of
+// vehicles.pick.fleet's fleet when it names one), and counts its answers in pick.rev: a map view's
+// click follows a vehicle with it. The same point again (a third field after it) picks again.
+TEST(AriadneWorldVehicles, APickFindsTheNearestVehicle) {
+  REQUIRE_YAML();
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("fleet_pick", R"(requires: [scene.physics]
+world:
+  vehicles:
+    archetypes:
+      v: { plant: kinematic, vehicle: humvee, controllers: [nav@1, none] }
+    start:
+      - { fleet: pack, archetype: v, count: 12, spawn: scattered, seed: 3, rally: { count: 3 },
+          policy: builtin }
+      - { fleet: lone, archetype: v, count: 1, spawn: scattered, seed: 9, policy: builtin }
+scene:
+  clock: { paused: true }
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [160, 160, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)")
+               .string());
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  const auto settle = [&] {
+    art.drain();
+    art.step_world(1);
+    art.drain();
+  };
+  settle();
+  const std::vector<entity_info> ents = v->entities();
+  ASSERT_EQ(ents.size(), 13u);
+  const entity_info *target = nullptr, *lone = nullptr;
+  for (const entity_info &e : ents) {
+    if (e.fleet == "pack" && !target)
+      target = &e;
+    if (e.fleet == "lone")
+      lone = &e;
+  }
+  ASSERT_TRUE(target && lone && target->placed && lone->placed);
+  EXPECT_EQ(val(app, "vehicles.pick.id"), ""); // nothing asked yet
+  cvc::state &at = cvc::state::instance(app)("vehicles.pick.at");
+  at.value(std::to_string(target->x + 0.5) + "," + std::to_string(target->y - 0.5));
+  settle();
+  EXPECT_EQ(val(app, "vehicles.pick.id"), std::to_string(target->id));
+  EXPECT_EQ(val(app, "vehicles.pick.rev"), "1");
+  // Only the lone fleet's, however near the pack's is.
+  cvc::state::instance(app)("vehicles.pick.fleet").value(std::string("lone"));
+  at.value(std::to_string(target->x) + "," + std::to_string(target->y) + ",2");
+  settle();
+  EXPECT_EQ(val(app, "vehicles.pick.id"), std::to_string(lone->id));
+  EXPECT_EQ(val(app, "vehicles.pick.rev"), "2");
+  // No such fleet: no vehicle.
+  cvc::state::instance(app)("vehicles.pick.fleet").value(std::string("none"));
+  at.value(std::to_string(target->x) + "," + std::to_string(target->y) + ",3");
+  settle();
+  EXPECT_EQ(val(app, "vehicles.pick.id"), "");
+  // Not a point: nothing changes.
+  at.value(std::string("here"));
+  settle();
+  EXPECT_EQ(val(app, "vehicles.pick.rev"), "3");
+}
+
 TEST(AriadneWorldVehicles, AFleetsSizeKeyAddsAndTakesOffVehicles) {
   REQUIRE_YAML();
   cvc::app app;
