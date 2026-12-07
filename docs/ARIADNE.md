@@ -5390,7 +5390,10 @@ or host can write as well.
 
 **Document logic.**
 - `(data-load NAME URI [AS [PATH]])` points `data.NAME` at a new request and starts it. The
-  nodes bound to `NAME` keep drawing the old dataset until the new one is ready.
+  nodes bound to `NAME` keep drawing the old dataset until the new one is ready. A sandboxed
+  document granted the verb loads only what its `data:` block may: a URI it may read, in a format
+  on the sandbox's list, and what arrives is checked again (ARIADNE_SHELL.md 4.12). Anything else
+  is a `PermissionError` at the call.
 - `(data-generate NAME GENERATOR [PARAMS])` points `data.NAME` at a made dataset, PARAMS a JSON
   object string: `(data-generate "world" "generated_world" "{\"seed\": 7}")`.
 - Both resolve a relative path against the directory of the calling program's document: a mounted

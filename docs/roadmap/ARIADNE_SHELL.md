@@ -1139,7 +1139,9 @@ mounts or loads in turn):
   origin and fetched set (`files_root`, SH13's), `cvc://` and `cvcpkg://`; `file://`, `state://`,
   another origin and a path outside are refused. A nested mount's URI must pass its sandboxed
   parent's check first. A refused `load:` is an empty group with the reason in its warnings; a
-  refused `import:` is skipped with a warning.
+  refused `import:` is skipped with a warning. A granted `(data-load)` is checked as a `data:`
+  entry is, for place and format, at the call (a `PermissionError`), and its request is a
+  stranger's (`DataSpec::sandbox`), so what is fetched is checked too.
 - **Formats.** `sandbox_formats()` is the list above, by extension and the data decoders that may
   read each. Before a sandboxed mount runs anything, its `data:` entries and its scene's files
   (`source: { file }`, an SDF's mesh, a material's texture, an asset's source), its own and its

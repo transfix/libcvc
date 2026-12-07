@@ -4096,7 +4096,7 @@ has stopped a call is a `RuntimeError`.
 
 | Verb | Arguments | Result |
 |---|---|---|
-| `data-load` | name uri [as [path]] | the dataset's path; it loads in the background, and a failure shows in its status |
+| `data-load` | name uri [as [path]] | the dataset's path; it loads in the background, and a failure shows in its status. For a sandboxed caller, a URI it may not read or a format off the sandbox's list is a `PermissionError` |
 | `data-generate` | name generator [params] | the dataset's path; `params` is JSON text, `{}` by default |
 | `data-open` | name file [as] | the dataset's path; `file` is a `file-dialog` or `file-pick` handle, or the dict they return; it is read in the background, its `uri` `picked:N/<name>`. A handle the app does not hold is a `ValueError`; a format off the sandbox's list, for a sandboxed caller, a `PermissionError` |
 | `data-reload` | name | the dataset's path, or `""` when `name` names none |
