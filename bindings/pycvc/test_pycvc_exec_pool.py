@@ -2,13 +2,17 @@
 (docs/STATE_EXEC_THREADED.md 4.12; S1-Q4, S1-Q5).
 
 ExecPool(app, threads=None, size=None, prefix="exec_pool", fresh_env=False,
-idle_timeout=60.0) runs many programs at once on the app's exec_pool
-(run_all, register_fn, register_async_fn, threads, close). The cases are S1.md
-section 4's pycvc ones: GR-5, IS-2, AR-4, FF-3 and PO-1. The sanitizer jobs
-run this script (ci.yml's SAN_PY_TESTS) and require each case's "ok:" line.
+idle_timeout=60.0, spawn_groups=0, mode=None) runs many programs at once on the
+app's exec_pool (run_all, run, register_fn, register_async_fn, threads, mode,
+close). The cases are S1.md section 4's pycvc ones: GR-5, IS-2, AR-4, FF-3 and
+PO-1, then Stage 2's, Stage 3's, and the continuous mode's (S2-Q6's follow-up,
+the cm cases). The sanitizer jobs run this script (ci.yml's SAN_PY_TESTS) and
+require each case's "ok:" line.
 """
 
+import contextlib
 import os
+import re
 import sys
 import threading
 import time
@@ -910,6 +914,452 @@ def test_ar06_isolated_children():
             assert stats["batch_wait_timeouts"] == 0, stats
         finally:
             pool.close()
+
+
+# --- Continuous mode (S2-Q6's follow-up) ---
+# S2a's A/B (transfix/libcvc#1404) recorded continuous pumping 10.3% ahead of fork-join on uneven
+# groups, over S2-Q6's 10% bar, so ExecPool takes mode="continuous": a batch attaches its pooled
+# groups (and their spawn sets' groups) to the app's pool, whose workers pump each whenever it has
+# work, with no rounds. run_all's thread is their attaching thread: it services their host queue
+# and starts, reads, kills and reaps a program only under its group's token. run_all and run keep
+# their results, errors and close() rules; fork-join stays the default.
+
+# CVC_PYCVC_TEST_POOL_BEAT_MS at an hour (read when a pool is made): a continuous batch's backstop
+# wait, and the longest gap between its looks at a program it is not woken for, are both an hour
+# instead of 50 ms and 1 s, so the batch learns of a program's end or of close() only by its wake,
+# and finds an idle program only by the looks its idle rule schedules (every idle_timeout / 4). A
+# case that relies on a wake hangs, and its guard fails it, if that wake is lost.
+HOUR_MS = 3600 * 1000
+
+
+@contextlib.contextmanager
+def _beat_ms(ms):
+    """CVC_PYCVC_TEST_POOL_BEAT_MS set to `ms` for the pools made inside."""
+    key = "CVC_PYCVC_TEST_POOL_BEAT_MS"
+    old = os.environ.get(key)
+    os.environ[key] = str(ms)
+    try:
+        yield
+    finally:
+        if old is None:
+            del os.environ[key]
+        else:
+            os.environ[key] = old
+
+
+def _outcome(fn, *args):
+    """fn(*args)'s value, or what it raised: its type's name and its text with pids masked."""
+    try:
+        return fn(*args)
+    except Exception as e:  # noqa: BLE001 - RuntimeError, pycvc.dsl_error or pycvc.parse_error
+        return type(e).__name__, re.sub(r"pid \d+", "pid N", str(e))
+
+
+def test_cm01_mode_argument():
+    # mode is None (the default), "fork_join" or "continuous"; ExecPool.mode reports it. Anything
+    # else raises ValueError naming mode, and the refused pool keeps no prefix. Each mode runs a
+    # program and a batch.
+    app = pycvc.make_app()
+    for given, want in ((None, "fork_join"), ("fork_join", "fork_join"),
+                        ("continuous", "continuous")):
+        pool = pycvc.ExecPool(app, size=1, prefix="cm01pool", mode=given)
+        try:
+            assert pool.mode == want, (given, pool.mode)
+            assert pool.run("(+ 2 3)") == "5"
+            assert pool.run_all(["(+ 1 1)", "(+ 2 2)"]) == ["2", "4"]
+        finally:
+            pool.close()
+    default = pycvc.ExecPool(app, size=1, prefix="cm01pool")
+    try:
+        assert default.mode == "fork_join", default.mode
+    finally:
+        default.close()
+    for bad in ("", "fork-join", "Continuous", "rounds", 1, True, b"continuous"):
+        try:
+            pycvc.ExecPool(app, size=1, prefix="cm01pool", mode=bad)
+        except ValueError as e:
+            assert "mode" in str(e), e
+        else:
+            raise AssertionError(f"mode={bad!r} was taken")
+    again = pycvc.ExecPool(app, size=1, prefix="cm01pool", mode="continuous")
+    try:
+        assert again.prefix == "cm01pool", again.prefix
+    finally:
+        again.close()
+
+
+def test_cm02_results_in_program_order():
+    # Continuous run_all at threads 0 and 2, size 3: 11 programs of uneven work (pooled Exec 0's
+    # loops 40 times longer), program i on pooled Exec i % 3. The results come back in program
+    # order, and each pooled Exec ran its programs one at a time, in order, over its own top-level
+    # definitions (each program appends its index to its Exec's log), which a later run_all and run
+    # (pooled Exec 0) see. With fresh_env each program gets a fresh scope.
+    def prog(i):
+        reps = 4000 if i % 3 == 0 else 100
+        start = '(set log "")' if i < 3 else "nil"
+        return (f"(begin {start} (set n 0) (while (< n {reps}) (set n (+ n 1))) "
+                f'(set log (str-concat log "{i},")) log)')
+
+    want = ["".join(f"{j}," for j in range(i % 3, i + 1, 3)) for i in range(11)]
+    for threads in (0, 2):
+        app = pycvc.make_app()
+        pool = pycvc.ExecPool(app, threads=threads, size=3, prefix="cm02pool", mode="continuous")
+        try:
+            assert _ar06_call(pool.run_all, [prog(i) for i in range(11)]) == want
+            assert pool.run_all(["log", "log", "log"]) == [want[9], want[10], want[8]]
+            assert pool.run('(str-concat log "x")') == want[9] + "x"
+        finally:
+            pool.close()
+        fresh = pycvc.ExecPool(app, threads=threads, size=1, prefix="cm02fresh", fresh_env=True,
+                               mode="continuous")
+        try:
+            assert fresh.run_all(["(begin (set x 5) x)"]) == ["5"]
+            msg = _error(fresh.run_all, ["x"])
+            assert msg is not None and "undefined symbol" in msg, msg
+        finally:
+            fresh.close()
+
+
+def test_cm03_errors_surface_as_in_fork_join():
+    # A failing program does not stop the others, and once all have ended run_all raises the first
+    # failure in program order: the same exception, with the same text (pids masked), in both modes.
+    # Each failing program alone (an uncaught raise, an undefined symbol, a syntax error, a
+    # self-kill) raises the same in both modes, through run_all and run; in a batch of eight on two
+    # pooled Execs, every program that could note itself did, and the first failure is program 1's.
+    # The pool works afterwards. At threads 0 and 2.
+    failing = ['(raise (ValueError "cm03"))', "(begin cm03_undefined)", "(+ 1",
+               "(begin (kill (self-pid)) 1)"]
+    batch = ["(cm03note 0)", "(begin (cm03note 1) cm03_undefined)", "(cm03note 2)",
+             '(begin (cm03note 3) (raise (ValueError "cm03")))', "(cm03note 4)", "(+ 1",
+             "(begin (cm03note 6) (kill (self-pid)) 6)", "(cm03note 7)"]
+    for threads in (0, 2):
+        app = pycvc.make_app()
+        fj = pycvc.ExecPool(app, threads=threads, size=2, prefix="cm03fj")
+        cm = pycvc.ExecPool(app, threads=threads, size=2, prefix="cm03cm", mode="continuous")
+        notes = {"fj": [], "cm": []}
+        try:
+            fj.register_fn("cm03note", lambda i: notes["fj"].append(i) or i)
+            cm.register_fn("cm03note", lambda i: notes["cm"].append(i) or i)
+            for prog in failing:
+                a = _outcome(fj.run_all, [prog])
+                b = _ar06_call(_outcome, cm.run_all, [prog])
+                print(f"  threads {threads}: {prog}: {b}")
+                assert isinstance(a, tuple) and a == b, (prog, a, b)
+                assert _ar06_call(_outcome, cm.run, prog) == _outcome(fj.run, prog), prog
+            a = _outcome(fj.run_all, batch)
+            b = _ar06_call(_outcome, cm.run_all, batch)
+            assert isinstance(a, tuple) and a == b, (a, b)
+            assert "cm03_undefined" in b[1], b
+            assert sorted(notes["fj"]) == sorted(notes["cm"]) == [0, 1, 2, 3, 4, 6, 7], notes
+            assert cm.run("(+ 1 1)") == "2"
+        finally:
+            fj.close()
+            cm.close()
+
+
+def test_cm04_a_parked_program_is_killed_at_its_idle_limit():
+    # idle_timeout 0.2 and the backstop beat an hour, at threads 0 and 2: only the batch's looks at
+    # its programs (every idle_timeout / 4) can find one idle. A program parked on a channel nobody
+    # sends to is killed with "parked with no pending work", through run and in a batch whose other
+    # program awaits a Python async function; a program whose call takes 0.6 s (three idle limits)
+    # is not, since its kernel is pending work.
+    for threads in (0, 2):
+        app = pycvc.make_app()
+        with _beat_ms(HOUR_MS):
+            pool = pycvc.ExecPool(app, threads=threads, size=2, prefix="cm04pool",
+                                  idle_timeout=0.2, mode="continuous")
+        try:
+            pool.register_async_fn("cm04slow", lambda: time.sleep(0.6) or 6)
+            msg = _ar06_call(_error, pool.run, '(msg-recv "cm04.never")')
+            assert msg is not None and "parked with no pending work" in msg, msg
+            assert _ar06_call(pool.run_all, ["(cm04slow)", "(cm04slow)"]) == ["6", "6"]
+            msg = _ar06_call(_error, pool.run_all, ["(cm04slow)", '(msg-recv "cm04.never")'])
+            assert msg is not None and "parked with no pending work" in msg, msg
+            assert pool.run("(+ 2 2)") == "4"
+        finally:
+            pool.close()
+
+
+def test_cm05_every_end_wakes_the_batch():
+    # The backstop beat an hour and idle_timeout an hour (looks every 15 minutes), at threads 0 and
+    # 2: the batch learns of a program's end only by its wake, which every end gives (the program's
+    # on_end queues a host entry for run_all's thread): a normal end, an uncaught raise, a syntax
+    # error, a self-kill, an end after a sync Python function, and one after an async kernel's
+    # result. One at a time through run, and three of each in one run_all on two pooled Execs. A
+    # lost wake hangs the batch, which the guard fails.
+    progs = ["(+ 1 1)", '(raise (ValueError "cm05"))', "(+ 1", "(begin (kill (self-pid)) 1)",
+             "(cm05add 40 2)", "(await (cm05twice-async 2))"]
+    for threads in (0, 2):
+        app = pycvc.make_app()
+        with _beat_ms(HOUR_MS):
+            pool = pycvc.ExecPool(app, threads=threads, size=2, prefix="cm05pool",
+                                  idle_timeout=3600.0, mode="continuous")
+        try:
+            pool.register_fn("cm05add", lambda a, b: a + b)
+            pool.register_async_fn("cm05twice", lambda x: time.sleep(0.02) or 2 * x)
+            got = [_ar06_call(_outcome, pool.run, p) for p in progs]
+            print(f"  threads {threads}: {got}")
+            assert got[0] == "2" and got[4] == "42" and got[5] == "4", got
+            assert got[1][0] == "dsl_error" and "cm05" in got[1][1], got
+            assert got[2][0] == "parse_error", got
+            assert isinstance(got[3], tuple), got
+            assert _ar06_call(_outcome, pool.run_all, progs * 3) == got[1]
+            ok = [progs[0], progs[4], progs[5]] * 3
+            assert _ar06_call(pool.run_all, ok) == ["2", "42", "4"] * 3
+        finally:
+            pool.close()
+
+
+def test_cm06_close_from_another_thread_ends_a_continuous_batch():
+    # A continuous batch on another thread, idle_timeout and the backstop beat an hour, at threads
+    # 0 and 2: two programs parked on channels nobody sends to, one busy in an endless loop, and
+    # one queued behind them. close() from this thread reaches the batch only by its wake (a query
+    # it posts to each pooled group, which queues a host entry for the batch's thread); it kills
+    # what runs, waits for the batch and destroys the pooled Execs. run_all raises "the pool was
+    # closed"; later calls raise "the pool is closed".
+    for threads in (0, 2):
+        app = pycvc.make_app()
+        with _beat_ms(HOUR_MS):
+            pool = pycvc.ExecPool(app, threads=threads, size=3, prefix="cm06pool",
+                                  idle_timeout=3600.0, mode="continuous")
+        started = threading.Semaphore(0)
+        pool.register_fn("cm06started", lambda: started.release() or True)
+        t, out = _in_thread("cm06-batch", pool.run_all, [
+            '(begin (cm06started) (msg-recv "cm06.never"))',
+            "(begin (cm06started) (set n 0) (while (>= n 0) (set n (+ n 1))))",
+            '(begin (cm06started) (msg-recv "cm06.never2"))',
+            "(+ 1 1)",
+        ])
+        try:
+            for _ in range(3):
+                assert started.acquire(timeout=WAIT), "a program never started"
+            _ar06_call(pool.close)
+        finally:
+            _join(t)
+        err = out.get("error")
+        print(f"  threads {threads}: the batch raised {err!r}")
+        assert isinstance(err, RuntimeError) and "the pool was closed" in str(err), out
+        msg = _error(pool.run_all, ["1"])
+        assert msg is not None and "the pool is closed" in msg, msg
+
+
+def test_cm07_close_from_inside_a_continuous_batch_raises():
+    # close() from inside a continuous batch raises "called from inside its run_all" instead of
+    # waiting for the batch that waits for it: from a function a program calls (on the thread
+    # pumping its group: a worker, or at threads 0 the batch's own) and from an async function's
+    # kernel. The batch ends and the pool goes on working.
+    for threads in (0, 2):
+        app = pycvc.make_app()
+        pool = pycvc.ExecPool(app, threads=threads, size=2, prefix="cm07pool", mode="continuous")
+        errors = []
+
+        def close_me():
+            errors.append(_error(pool.close))
+            return "tried"
+
+        try:
+            pool.register_fn("close-me", close_me)
+            pool.register_async_fn("close-async", close_me)
+            res = _ar06_call(pool.run_all, [
+                "(close-me)", "(close-async)",
+                "(begin (set i 0) (while (< i 20000) (set i (+ i 1))) (close-me))"])
+            assert res == ["tried"] * 3, res
+            assert len(errors) == 3, errors
+            for e in errors:
+                assert e is not None and "from inside its run_all" in e, errors
+            assert pool.run("(+ 1 1)") == "2"
+        finally:
+            pool.close()
+
+
+def test_cm08_registered_functions_and_frames():
+    # In continuous mode, at threads 0 and 2, pooled programs call the pool's Python functions: a
+    # sync one, which takes the GIL for each call, so two never run at once; an async one called
+    # and awaited through its future; one given its call handle (call.cancelled() is false); one
+    # registered after the pool's first run. A program that yields 50 frames ((await i)) runs to
+    # its end: a frame waiter is due again at the pool's 1 ms beat, never stranded.
+    for threads in (0, 2):
+        app = pycvc.make_app()
+        pool = pycvc.ExecPool(app, threads=threads, size=2, prefix="cm08pool", mode="continuous")
+        state = {"active": 0, "peak": 0}
+
+        def pyadd(a, b):
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            try:
+                return a + b
+            finally:
+                state["active"] -= 1
+
+        try:
+            pool.register_fn("pyadd", pyadd)
+            pool.register_async_fn("pytwice", lambda x: time.sleep(0.01) or 2 * x)
+            pool.register_async_fn("pycall", lambda call, x: "no" if call.cancelled() else x + 1,
+                                   with_call=True)
+            assert pool.run("(pyadd 0 0)") == "0"
+            pool.register_fn("late", lambda x: x + 1)
+            old = sys.getswitchinterval()
+            sys.setswitchinterval(1.0)
+            try:
+                res = _ar06_call(pool.run_all, [
+                    f"(begin (set s 0) (for i (range 20) (set s (pyadd s i))) (+ s {i}))"
+                    for i in range(6)])
+            finally:
+                sys.setswitchinterval(old)
+            assert res == [str(190 + i) for i in range(6)], res
+            assert state["peak"] == 1, state
+            res = _ar06_call(pool.run_all, [
+                '(str-concat (str (pytwice 21)) " " (str (await (pytwice-async 4))) " " '
+                '(str (pycall 6)) " " (str (late 5)))',
+                "(begin (set i 0) (while (< i 50) (begin (await i) (set i (+ i 1)))) i)"])
+            assert res == ["42 8 7 6", "50"], res
+        finally:
+            pool.close()
+
+
+def test_cm09_spawn_groups_in_continuous_mode():
+    # spawn_groups=2 in continuous mode, at threads 0 and 2: a program's spawn-isolated child runs
+    # in its pooled Exec's spawn groups (attached for the batch beside its group), owned by the
+    # Exec's tag and parented by the program, and reports by message, through run and run_all, on
+    # one pooled Exec and on two. Busy children keep their parent alive past idle_timeout 0.2; a
+    # child parked with nothing pending does not. Ended children are reaped: each one's
+    # ExecPool.info is None after the next batch, and a child placed then finds only itself in its
+    # group's (ps).
+    busy = ('(begin (set t0 (now)) (set n 0) '
+            "(while (< (- (now) t0) 1.0) (for i (range 200) (set n (+ n 1)))) "
+            '(msg-send "cm09.done" (if (> n 0) "ok" "no")))')
+    keep_alive = (f"(begin (spawn-isolated {_lit(busy)}) (spawn-isolated {_lit(busy)}) "
+                  '(str-concat (get-attr (msg-recv "cm09.done") "payload") '
+                  '(get-attr (msg-recv "cm09.done") "payload")))')
+    idle = _lit('(msg-recv "cm09.nobody")')
+    stuck = f'(begin (spawn-isolated {idle}) (msg-recv "cm09.never"))'
+    ender = _lit('(msg-send "cm09.e" (str (self-pid)))')
+    many = (f'(begin (set acc "") (for i (range 100) (set acc (str-concat acc (str (spawn-isolated '
+            f'{ender})) " "))) (for i (range 100) (msg-recv "cm09.e")) acc)')
+    reporter = _lit('(msg-send "cm09.n" (str (length (ps))))')
+    for threads in (0, 2):
+        app = pycvc.make_app()
+        pool = pycvc.ExecPool(app, threads=threads, size=1, spawn_groups=2, prefix="cm09pool",
+                              idle_timeout=0.2, mode="continuous")
+        try:
+            pool.register_fn("cm09where", lambda pid: _y_where(pool, pid))
+            pool.register_fn("now", time.monotonic)
+            _y_check(_ar06_call(pool.run, _y_parent("cm09", "cm09where")), True, "pycvc:cm09pool.0")
+            [res] = _ar06_call(pool.run_all, [_y_parent("cm09", "cm09where")])
+            _y_check(res, True, "pycvc:cm09pool.0")
+            assert _ar06_call(pool.run, keep_alive) == "okok"
+            msg = _ar06_call(_error, pool.run, stuck)
+            assert msg is not None and "parked with no pending work" in msg, msg
+            pids = [int(p) for p in _ar06_call(pool.run, many).split()]
+            assert len(pids) == 100, pids
+            assert pool.run("(+ 1 1)") == "2"
+            kept = [p for p in pids if pool.info(p) is not None]
+            assert not kept, f"{len(kept)} of the 100 ended children are still in the spawn groups"
+            assert _ar06_call(pool.run, f'(begin (spawn-isolated {reporter}) '
+                              '(get-attr (msg-recv "cm09.n") "payload"))') == "1"
+        finally:
+            pool.close()
+        two = pycvc.ExecPool(app, threads=threads, size=2, spawn_groups=2, prefix="cm09two",
+                             mode="continuous")
+        try:
+            two.register_fn("cm09where", lambda pid: _y_where(two, pid))
+            res = _ar06_call(two.run_all, [_y_parent("cm09", "cm09where")] * 2)
+            for i, r in enumerate(res):
+                _y_check(r, True, f"pycvc:cm09two.{i}")
+        finally:
+            two.close()
+
+
+def test_cm10_a_global_key_meets_across_pooled_execs():
+    # test_s2b7_a_global_key_meets_across_pooled_execs in continuous mode: "/cm10.jobs" is homed at
+    # group 0, the app's exec scheduler, which the continuous batch drains on its thread (its loop
+    # does, each turn). Pooled Exec 0's program receives what pooled Exec 1's sends there, and its
+    # reply reaches Exec 1's own channel, homed at Exec 1's group.
+    app = pycvc.make_app()
+    pool = pycvc.ExecPool(app, threads=S2B_THREADS, size=2, prefix="cm10pool",
+                          idle_timeout=3 * WAIT, mode="continuous")
+    try:
+        res = _ar06_call(pool.run_all, [
+            '(begin (set m (get-attr (msg-recv "/cm10.jobs") "payload")) '
+            '(msg-send "/cm10pool.1.channels.reply" (str-concat m "+1")) m)',
+            '(begin (msg-send "/cm10.jobs" "41") (get-attr (msg-recv "reply") "payload"))',
+        ])
+    finally:
+        pool.close()
+    assert res == ["41", "41+1"], res
+
+
+def test_cm11_stats_count_host_waits():
+    # ExecPool.stats() has "host_waits": the times a continuous batch waited for work with nothing
+    # else to do (exec_pool::wait_for_work), as "batch_waits" counts a fork-join batch's waits. A
+    # continuous batch whose program awaits a gated Python async function waits (the gate opens only
+    # once host_waits has moved), and takes no fork-join batch wait; a fork-join pool on the same
+    # app counts batch waits and no host waits.
+    app = pycvc.make_app()
+    cm = pycvc.ExecPool(app, threads=2, size=1, prefix="cm11cm", mode="continuous")
+    fj = pycvc.ExecPool(app, size=1, prefix="cm11fj")
+    gate = threading.Event()
+
+    def opener(pool, key):
+        end = time.monotonic() + WAIT
+        while pool.stats()[key] < 1:
+            assert time.monotonic() < end, f"the batch never waited ({key})"
+            time.sleep(0.001)
+        gate.set()
+
+    try:
+        assert cm.stats() == {"batch_waits": 0, "batch_wait_timeouts": 0, "host_waits": 0}
+        for pool, key in ((cm, "host_waits"), (fj, "batch_waits")):
+            pool.register_async_fn("cm11gate", lambda: gate.wait(6 * WAIT) and 7)
+            gate.clear()
+            t, out = _in_thread("cm11-open", opener, pool, key)
+            try:
+                assert _ar06_call(pool.run, "(cm11gate)") == "7"
+            finally:
+                gate.set()
+                _join(t)
+            assert "error" not in out, out
+        print(f"  continuous {cm.stats()}; fork-join {fj.stats()}")
+        assert cm.stats()["host_waits"] >= 1 and cm.stats()["batch_waits"] == 0, cm.stats()
+        assert fj.stats()["batch_waits"] >= 1 and fj.stats()["host_waits"] == 0, fj.stats()
+    finally:
+        gate.set()
+        cm.close()
+        fj.close()
+
+
+def test_cm12_fork_join_and_continuous_pools_share_the_app_pool():
+    # A fork-join pool and a continuous pool of one app share its exec_pool: their batches run at
+    # once on two Python threads (the continuous groups attached to the pool's workers while the
+    # fork-join rounds share them), each first program waiting, in a Python async function, for the
+    # other pool's to have started, and both return the right results.
+    fib = "(defun fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))"
+    app = pycvc.make_app()
+    fj = pycvc.ExecPool(app, threads=2, size=2, prefix="cm12fj")
+    cm = pycvc.ExecPool(app, threads=2, size=2, prefix="cm12cm", mode="continuous")
+    marks = {"fj": threading.Event(), "cm": threading.Event()}
+    try:
+        for name, pool, other in (("fj", fj, "cm"), ("cm", cm, "fj")):
+            pool.register_fn("cm12mark", lambda name=name: marks[name].set() or True)
+            pool.register_async_fn("cm12wait",
+                                   lambda other=other: marks[other].wait(6 * WAIT) and 1)
+        progs = [f"(begin {fib} (cm12mark) (cm12wait) (fib 15))"] + \
+                [f"(begin {fib} (fib {12 + i}))" for i in range(5)]
+        want = [str(_fib(15))] + [str(_fib(12 + i)) for i in range(5)]
+        start = threading.Barrier(2)
+        a, out_a = _in_thread("cm12-fj", fj.run_all, progs, start=start)
+        b, out_b = _in_thread("cm12-cm", cm.run_all, progs, start=start)
+        _join(a)
+        _join(b)
+        assert out_a.get("value") == want, out_a
+        assert out_b.get("value") == want, out_b
+        assert cm.run_all(progs[1:]) == want[1:]
+        assert fj.run_all(progs[1:]) == want[1:]
+    finally:
+        for e in marks.values():
+            e.set()
+        fj.close()
+        cm.close()
 
 
 if __name__ == "__main__":
