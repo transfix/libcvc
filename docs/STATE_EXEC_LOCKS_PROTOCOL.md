@@ -787,6 +787,11 @@ move(P, H2) -> ok | refused:                # P's home calls it, on its own thre
   and the process goes back to its source with its record the source's. In the destructor's order
   (9.3) a group leaves the router before its home is detached, so the post's open test refuses
   first; this test is the manager's own, under `M.mu`.
+- **A throw changes nothing** (`lock_table::move`'s strong guarantee): one before the rekey
+  (an allocation; the hint's room is reserved there) leaves everything as it was, and one after it
+  (`relevel_all`, the self check of these claims, the end of the operation's `check()`) is undone,
+  the keys swapped back and the record's `inh`, coalescing flag, the notes and the counters
+  restored. The caller treats it as a refusal (9.1).
 
 ## 5. Home actions
 
@@ -1391,14 +1396,16 @@ move_process(p, H2):
         if H2's scheduler is not open: refused     # open: neither routed out nor being destroyed
         if p.locks != []:                          # rekey_for_move(p, H2):
             (r, N) = M.move((H1, p.pid), H2)       #   4.16, under M.mu inside the section
-            if r is refused: refused
+            if r is refused or it threw: refused   #   a throw changes nothing (4.16)
             deliver(N)                             #   4.14 with C = H1, after M.mu is released
         the directory names H2; push adopt(p) into H2's ingress
     if refused: put p back in H1's table, untouched, its record H1's; the move is refused
 ```
 
 A refusal at any point leaves the manager as it was (I13): the open test and `move`'s refusal come
-before any change, and the process returns with its mirror and record as they were. The notes `N`
+before any change, a throw from `move` changes nothing (4.16's strong guarantee) and is a refusal
+(`rekey_for_move` catches it; a `lock_violation` is also kept by the source home for its next
+`check_quiescent()`), and the process returns with its mirror and record as they were. The notes `N`
 are at most `move`'s relevel to `H2` (4.16), which goes to `H2`'s port.
 
 ### 9.2 The target's part: the adopt

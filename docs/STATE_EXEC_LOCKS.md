@@ -1279,20 +1279,29 @@ hints to it, and every outcome is read from the manager.
   post of the process to the target (`post_adopt`, td 4.15 step 7), holding both groups' ingress
   mutexes: `lock_home::rekey_for_move`, a source home action on the source's thread, which runs
   `lock_table::move` and delivers the hint through the source home's port delivery, to `H2`'s port
-  (it runs none of `H2`'s actions; a throw from the delivery is swallowed, so the post never puts
-  back a process whose record moved). The target is open then, neither routed out nor destroying,
-  so the record is ended once, by `H2`: the process is adopted and ends there, or the adopt is
-  refused and `detach_home(H2)` (or the refusal's own `end` with abandon) ends it. The source's
-  teardown never sees it (protocol 9.3). Rekeying in the adopt, as this section first sketched,
-  loses the locks when the source is torn down meanwhile and leaks them when the target is torn
-  down with the adopt queued: the model finds both (protocol 7, 9.6). The new lock-order edge is
-  an ingress mutex, then the manager's mutex, and nothing takes them the other way (protocol 9.4).
+  (it runs none of `H2`'s actions). Nothing throws out of it. `lock_table::move` gives the strong
+  guarantee: a throw (an allocation, or a `lock_violation`, a requirement broken or one the self
+  check found) changes nothing, the rekey and relevels undone, and `rekey_for_move` turns it into a
+  refusal, so the post's refusal undoes the source's moved-to entry and the target's arriving row,
+  and the detach puts the process back with its record, the source's. A `lock_violation` from it is
+  also kept by the source home, and its next `check_quiescent()` rethrows it, so a protocol fault in
+  a move is reported rather than lost in the refusal. A throw from the hint's delivery, after the
+  rekey, is swallowed, so the post never puts back a process whose record moved. The target is open
+  then, neither routed out nor destroying, so the record is ended once, by `H2`: the process is
+  adopted and ends there, or the adopt is refused and `detach_home(H2)` (or the refusal's own `end`
+  with abandon) ends it. The source's teardown never sees it (protocol 9.3). Rekeying in the adopt,
+  as this section first sketched, loses the locks when the source is torn down meanwhile and leaks
+  them when the target is torn down with the adopt queued: the model finds both (protocol 7, 9.6).
+  The new lock-order edge is an ingress mutex, then the manager's mutex, and nothing takes them the
+  other way (protocol 9.4).
 - **A detached `H2` is refused**: `move` changes nothing and returns refused when `H2` is no longer
   attached, the post is refused, and the process goes back to its source with its record the
-  source's (protocol 4.16, I13). It is unreachable while every target is a spawn group: the target
-  rule makes every target a group of the source's spawn set, and a group leaves the router (under
-  the ingress mutex the post holds) before its scheduler's destructor detaches its home, so the
-  post's open test refuses first. The model's `move_refused_detached` counter is 0 in every run.
+  source's (protocol 4.16, I13). That refusal is unreachable while every target is a spawn group:
+  the target rule makes every target a group of the source's spawn set, and a group leaves the
+  router (under the ingress mutex the post holds) before its scheduler's destructor detaches its
+  home, so the post's open test refuses first. The model's `move_refused_detached` counter is 0 in
+  every run. The refusal path itself is reachable through a throw from `lock_table::move` (above),
+  and takes the same undo.
 - **A boost is never carried**: `adopt` resets every arriving process's `inherited_priority` to
   none, and a home that applies priorities re-reads it from the manager at once (protocol 9.2). So
   a holder moved to a round-robin home shows no stale boost in `effective_priority()`, which does
