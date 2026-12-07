@@ -16,9 +16,9 @@
 #include <cvc/ariadne/loader.h>   // load_file / LoadResult / ChannelDecl / sources_changed
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene, realized here
 #include <cvc/ariadne/oidc_host.h>
-#include <cvc/ariadne/principal.h> // (data-open): a sandboxed caller's principal
+#include <cvc/ariadne/principal.h> // (data-open, data-load): a sandboxed caller's principal
 #include <cvc/ariadne/requires.h> // requires:, free_heads (what a document needs from its host)
-#include <cvc/ariadne/sandbox.h>  // (data-open): the formats a sandboxed caller may open
+#include <cvc/ariadne/sandbox.h>  // (data-open, data-load): what a sandboxed caller may read
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
 #include <cvc/ariadne/uri.h>           // register_cvc_uri_handler
 #include <cvc/ariadne/uri_http_cache.h> // clear_http_cache (http_cache.clear)
@@ -939,9 +939,13 @@ void AppRuntime::ensure_intrinsics() {
             throw se::dsl_error("RuntimeError", std::string(fn) + ": the document has stopped");
           return s;
         };
+        // A sandboxed caller (one granted the verb) loads what its data: block may: a URI it may
+        // read, in a format on the sandbox's list (an empty one, the guide's way to close a
+        // dataset, names none), and the request is a stranger's (DataSpec::sandbox), so what is
+        // fetched is checked too.
         se::builtins::register_fn(
             env, "data-load",
-            [live, text, name, prefix, base](std::span<const se::value_t> a) -> se::value_t {
+            [app, live, text, name, prefix, base](std::span<const se::value_t> a) -> se::value_t {
               if (a.size() < 2 || a.size() > 4)
                 throw se::dsl_error("TypeError", "data-load: expected NAME URI [AS [PATH]], got " +
                                                      std::to_string(a.size()) + " args");
@@ -953,6 +957,15 @@ void AppRuntime::ensure_intrinsics() {
               if (a.size() > 3)
                 spec.path = text(a, 3, "data-load");
               spec.base = base;
+              const ScopePrincipal who = scope_principal(*app, prefix);
+              if (!who.local()) {
+                spec.sandbox = who.principal;
+                std::string why = sandbox_uri_refusal(who, spec.uri, spec.base);
+                if (why.empty() && !spec.uri.empty())
+                  why = sandbox_format_refusal(spec.uri, spec.as);
+                if (!why.empty())
+                  throw se::dsl_error("PermissionError", "data-load: " + why);
+              }
               return se::value_t(live("data-load")->bind(prefix, spec));
             });
         // (data-open NAME FILE [AS]): data.NAME points at a request for a file the user picked
