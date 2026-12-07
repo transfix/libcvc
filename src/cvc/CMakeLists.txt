@@ -1898,9 +1898,12 @@ list(APPEND SOURCE_FILES ariadne/sandbox_replica.cpp ariadne/mount_write_gate.cp
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_replica.h
      ../../inc/cvc/ariadne/mount_write_gate.h)
 # SH17c: the program host, what builds a program's context and environment, in the Runtime and in
-# ari-sandbox alike (ARIADNE_SHELL_SH17.md 4.3).
-list(APPEND SOURCE_FILES ariadne/program_host.cpp)
-list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/program_host.h)
+# ari-sandbox alike (ARIADNE_SHELL_SH17.md 4.3); a sandbox process's side of its programs, and the
+# shell's call gate for their host verbs (4.5). Neither needs the pipe.
+list(APPEND SOURCE_FILES ariadne/program_host.cpp ariadne/sandbox_programs.cpp
+     ariadne/sandbox_calls.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/program_host.h
+     ../../inc/cvc/ariadne/sandbox_programs.h ../../inc/cvc/ariadne/sandbox_calls.h)
 # The world's rules (ARIADNE_WORLDS.md WD2): revisioned sections, the world: block, and the four
 # rules sections on a room's wire.
 list(APPEND SOURCE_FILES ariadne/section.cpp ariadne/world_rules.cpp ariadne/conference/room_rules.cpp)
