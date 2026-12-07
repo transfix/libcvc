@@ -18,6 +18,7 @@
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/detail/priority.h>
 #include <cvc/state/state_exec/detail/spawn_targets.h>
+#include <cvc/state/state_exec/exceptions.h> // class_named
 #include <cvc/state/state_exec/exec_router.h>
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/memory_tracker.h>
@@ -390,6 +391,26 @@ value_t intrinsic_state_delete(intrinsics_context *ctx, std::span<const value_t>
   return nil_value();
 }
 
+namespace {
+// state-data-get's lookup of the reader's classes (DI-1): the class a name means in the
+// environment of the frame that calls it, else (a call no frame makes) in the process's global
+// environment. Held weakly: the frame waiting on the copy holds its environment, and the process
+// its global one. The lookup runs in the job, in the reader's own steps.
+class_lookup reader_classes(intrinsics_context *ctx, exec_context *cx) {
+  environment_ptr env;
+  if (cx && cx->call_env)
+    env = *cx->call_env;
+  else if (ctx && ctx->proc)
+    env = ctx->proc->state.global_env;
+  if (!env)
+    return nullptr;
+  return [weak = std::weak_ptr<environment>(env)](const std::string &name) -> dict_ptr {
+    const environment_ptr at = weak.lock();
+    return at ? class_named(at, name) : nullptr;
+  };
+}
+} // namespace
+
 value_t intrinsic_state_data_get(intrinsics_context *ctx, call_args args) {
   expect_exact(args, 1, "state-data-get");
   require_root(ctx, "state-data-get");
@@ -405,9 +426,11 @@ value_t intrinsic_state_data_get(intrinsics_context *ctx, call_args args) {
   // (state-data-get "k") yields (1 2 3) — WITHOUT aliasing the node's stored storage (a
   // returned list_ptr/dict_ptr would otherwise let a caller mutate persistent state in
   // place via append/set-nth, defeating the read-only contract). Genuine host data (any
-  // other C++ type parked on the node) still comes back as a data_object.
+  // other C++ type parked on the node) still comes back as a data_object. An object instance is
+  // rebuilt with the reader's own class of its name, or is a plain dict (DI-1..DI-6).
   if (auto *v = boost::any_cast<value_t>(&d))
-    return run_data_job(args.context(), make_copy_job(*v));
+    return run_data_job(args.context(),
+                        make_read_copy_job(*v, reader_classes(ctx, args.context())));
   // A RAW std::string blob on the data channel reads back as the DSL `bytes` type (opaque octets),
   // NOT an opaque data_object. That raw representation is what state-data-set stores for a `bytes`
   // value, what the `?data` URI channel writes (uri_state.cpp), and what the §13.9 HTTP cache parks
@@ -453,14 +476,15 @@ value_t intrinsic_state_data_set(intrinsics_context *ctx, call_args args) {
   }
   // Anything else is stored as an isolating copy (td 4.3, 5 item 2): a list changed after it was
   // stored no longer changes what state-data-get returns, and nothing that runs code or holds a
-  // process's state is stored, at any depth. A closure, native, generator, future, lock form, lock
-  // wait or object instance is refused ("state-data-set: cannot store a closure (nested in a
-  // list)"): a stored callable can outlive what it captures, and is an invocation channel around
-  // an allowlist. The copy is deep-data work charged to the writer, a slice per step on a host;
-  // the node is written once, when the whole copy is made, so a refusal leaves it as it was. The
-  // copy is the tree's and is never tracked by this thread's cycle registry.
+  // process's state is stored, at any depth. A closure, native, generator, future, lock form or
+  // lock wait is refused ("state-data-set: cannot store a closure (nested in a list)"): a stored
+  // callable can outlive what it captures, and is an invocation channel around an allowlist. An
+  // object instance is stored as its fields and its class's chain of names, never its methods
+  // (copy_mode::store, DI-3). The copy is deep-data work charged to the writer, a slice per step
+  // on a host; the node is written once, when the whole copy is made, so a refusal leaves it as it
+  // was. The copy is the tree's and is never tracked by this thread's cycle registry.
   return run_data_job(
-      args.context(), make_copy_job(args[1], copy_mode::isolate, "state-data-set"),
+      args.context(), make_copy_job(args[1], copy_mode::store, "state-data-set"),
       [roots = root_chain(ctx), path = path](value_t copy) {
         std::vector<state_ptr> stack;
         chain_pins pins(stack);

@@ -190,7 +190,7 @@ TEST(DataJob, RunDataJobOutsideAStepRunsToCompletion) {
   EXPECT_EQ(std::get<std::string>(r.v), "(((1)))!");
 }
 
-// ---- the isolating copy (state-data-set's, td 4.3) -----------------------------------
+// ---- the isolating copy (spawn-isolated's; state-data-set's store mode, td 4.3) -----------
 
 namespace {
 
@@ -410,6 +410,186 @@ TEST(DataJob, IsolatingCopyRefusesOnlyAnInstancesShape) {
             refusal_text("object instance") + " (nested in a list)");
 }
 
+namespace {
+
+// The store copy of `v` (state-data-set's), or what it throws as "!" + the message.
+std::string stored_or_refusal(const value_t &v, std::size_t slice = 0) {
+  try {
+    auto job = make_copy_job(v, copy_mode::store, "state-data-set");
+    return to_string(run_sliced(*job, slice).first);
+  } catch (const std::runtime_error &e) {
+    return std::string("!") + e.what();
+  }
+}
+
+value_t text(const char *s) { return value_t{std::string(s)}; }
+
+// An instance of `cls` with an x and a list of tags, as defclass's constructor and set-attr make
+// it.
+value_t instance_of(const value_t &cls, int64_t x) {
+  return make_dict({{"__class__", cls}, {"x", value_t{x}}, {"tags", make_list({text("t")})}});
+}
+
+} // namespace
+
+TEST(DataJob, StoreModeKeepsAnInstanceByItsClassNames) {
+  // DI-3: copy_mode::store (state-data-set's) copies a user-class instance's fields and makes its
+  // class a dict of names only, down the chain, ending at the root or at a built-in class
+  // (shared): one per class per copy. Its methods, natives and class-level fields stay behind.
+  const value_t method{std::make_shared<closure>()};
+  const value_t native{native_fn{[](std::span<const value_t>) -> value_t { return nil_value(); }}};
+  const value_t base =
+      make_dict({{"__name__", text("Base")}, {"init", native}, {"count", value_t{int64_t{7}}}});
+  const value_t point = make_dict(
+      {{"__name__", text("Point")}, {"__super__", base}, {"init", native}, {"describe", method}});
+  const value_t err = make_dict({{"__name__", text("MyErr")},
+                                 {"__super__", value_t{exception_class("ValueError")}},
+                                 {"init", native}});
+  const value_t source =
+      make_list({instance_of(point, 1), instance_of(point, 2), instance_of(err, 3)});
+  for (std::size_t slice : {0u, 1u}) {
+    SCOPED_TRACE(slice);
+    auto job = make_copy_job(source, copy_mode::store, "state-data-set");
+    const value_t c = run_sliced(*job, slice).first;
+    const auto &l = *std::get<list_ptr>(c.v);
+    ASSERT_EQ(l.size(), 3u);
+    EXPECT_EQ(to_string(l[0]),
+              R"({"__class__": {"__name__": "Point", "__super__": {"__name__": "Base"}}, "x": 1, )"
+              R"("tags": ("t")})");
+    EXPECT_EQ(class_of_instance(l[0]), class_of_instance(l[1])); // one names-only class per class
+    EXPECT_EQ(to_string(l[1]),
+              R"({"__class__": {"__name__": "Point", "__super__": {"__name__": "Base"}}, "x": 2, )"
+              R"("tags": ("t")})");
+    const dict_ptr e = class_of_instance(l[2]);
+    ASSERT_NE(e, nullptr);
+    EXPECT_EQ(e->size(), 2u);
+    EXPECT_EQ(class_name(e), "MyErr");
+    EXPECT_EQ(std::get<dict_ptr>(field(value_t{e}, "__super__")->v), exception_class("ValueError"));
+    EXPECT_TRUE(is_instance(l[2], exception_class("ValueError")));
+    // 3 elements; each instance's class entry, x, tags and tags' element; the classes Point, Base
+    // and MyErr.
+    EXPECT_EQ(job->nodes(), 3u + 3u * 4u + 3u);
+    // It is data the isolating copy still takes for instances (spawn-isolated's refusal stands),
+    // and store mode stores again as it is.
+    EXPECT_EQ(isolate_refusal(c), refusal_text("object instance") + " (nested in a list)");
+    EXPECT_EQ(stored_or_refusal(c), to_string(c));
+  }
+}
+
+TEST(DataJob, StoreModeRefusesWhatIsolateDoesButInstances) {
+  // Every other kind the isolating copy refuses, store mode refuses with the same message.
+  for (const auto &[kind, v] : refused_kinds()) {
+    if (kind == "object instance")
+      continue;
+    SCOPED_TRACE(kind);
+    for (std::size_t slice : {0u, 1u}) {
+      EXPECT_EQ(stored_or_refusal(v, slice), "!" + refusal_text(kind));
+      EXPECT_EQ(stored_or_refusal(make_list({value_t{int64_t{1}}, v}), slice),
+                "!" + refusal_text(kind) + " (nested in a list)");
+      EXPECT_EQ(stored_or_refusal(nested_list(40, make_dict({{"k", v}})), slice),
+                "!" + refusal_text(kind) + " (nested in a dict)");
+    }
+  }
+  // An instance's fields are copied as any dict's: a closure in one is refused.
+  const value_t box = make_dict({{"__name__", text("Box")}});
+  EXPECT_EQ(stored_or_refusal(
+                make_dict({{"__class__", box}, {"f", value_t{std::make_shared<closure>()}}})),
+            "!" + refusal_text("closure") + " (nested in a dict)");
+}
+
+TEST(DataJob, StoreModeRefusesAClassItCannotName) {
+  // A class whose name is not a string, whose "__super__" is a dict that is no class, or whose
+  // chain loops, can't be stored by its names: refused as an object instance, naming where the
+  // instance is.
+  auto looped = std::make_shared<ordered_map>();
+  looped->emplace_back("__name__", text("L"));
+  looped->emplace_back("__super__",
+                       make_dict({{"__name__", text("M")}, {"__super__", value_t{looped}}}));
+  const value_t unnamed = make_dict({{"__name__", value_t{int64_t{5}}}});
+  const value_t bad_super =
+      make_dict({{"__name__", text("P")}, {"__super__", make_dict({{"a", value_t{1}}})}});
+  for (const value_t &cls : {value_t{looped}, unnamed, bad_super}) {
+    EXPECT_EQ(stored_or_refusal(make_dict({{"__class__", cls}})),
+              "!" + refusal_text("object instance"));
+    EXPECT_EQ(stored_or_refusal(make_list({make_dict({{"__class__", cls}})})),
+              "!" + refusal_text("object instance") + " (nested in a list)");
+  }
+  looped->clear(); // break the cycle
+  // A "__super__" that is no dict ends the chain, as class_chain reads it.
+  EXPECT_EQ(stored_or_refusal(make_dict(
+                {{"__class__", make_dict({{"__name__", text("P")}, {"__super__", value_t{1}}})}})),
+            R"({"__class__": {"__name__": "P"}})");
+}
+
+TEST(DataJob, TheReadCopyRebuildsAnInstanceWithTheReadersClass) {
+  // DI-1, DI-2, DI-4, DI-6: make_read_copy_job (state-data-get's) gives each instance the reader's
+  // class of its most-derived name when that class's chain of names is the instance's, else a list
+  // of the names (a plain dict). Each chain is looked up once per copy. The writer's class, names
+  // only or real, is nowhere in the copy.
+  const value_t native{native_fn{[](std::span<const value_t>) -> value_t { return nil_value(); }}};
+  const value_t writers_method{std::make_shared<closure>()};
+  const value_t stored = make_dict(
+      {{"__name__", text("Point")}, {"__super__", make_dict({{"__name__", text("Base")}})}});
+  const value_t real =
+      make_dict({{"__name__", text("Point")},
+                 {"__super__", make_dict({{"__name__", text("Base")}, {"init", native}})},
+                 {"init", native},
+                 {"describe", writers_method}});
+  const auto readers_class = [&](const char *name, const value_t &super) {
+    std::vector<std::pair<std::string, value_t>> d = {{"__name__", text(name)}};
+    if (!super.is_nil())
+      d.emplace_back("__super__", super);
+    d.emplace_back("init", native);
+    d.emplace_back("describe", value_t{std::make_shared<closure>()});
+    return std::get<dict_ptr>(make_dict(std::move(d)).v);
+  };
+  const dict_ptr base = readers_class("Base", nil_value());
+  const dict_ptr point = readers_class("Point", value_t{base});
+  const dict_ptr flat = readers_class("Point", nil_value());
+  std::unordered_map<std::string, dict_ptr> classes;
+  int lookups = 0;
+  const class_lookup lookup = [&](const std::string &name) -> dict_ptr {
+    ++lookups;
+    auto found = classes.find(name);
+    return found == classes.end() ? nullptr : found->second;
+  };
+  const value_t shared = instance_of(stored, 1);
+  const value_t source = make_list({shared, shared, instance_of(stored, 2), instance_of(real, 3),
+                                    make_exception(exception_class("KeyError"), "k")});
+  const auto read = [&](class_lookup with, std::size_t slice) {
+    lookups = 0;
+    return run_sliced(*make_read_copy_job(source, std::move(with)), slice).first;
+  };
+  for (std::size_t slice : {0u, 1u}) {
+    SCOPED_TRACE(slice);
+    // The reader's Point < Base: every Point is the reader's, the writer's method is gone, the
+    // fields are copied, an instance reached twice is one copy, and a built-in exception keeps
+    // its class.
+    classes = {{"Point", point}, {"Base", base}};
+    value_t c = read(lookup, slice);
+    const auto &l = *std::get<list_ptr>(c.v);
+    ASSERT_EQ(l.size(), 5u);
+    for (std::size_t i = 0; i < 4; ++i)
+      EXPECT_EQ(class_of_instance(l[i]), point) << i;
+    EXPECT_EQ(std::get<dict_ptr>(l[0].v), std::get<dict_ptr>(l[1].v));
+    EXPECT_NE(std::get<dict_ptr>(l[0].v), std::get<dict_ptr>(shared.v));
+    EXPECT_EQ(std::get<int64_t>(field(l[3], "x")->v), 3);
+    EXPECT_NE(std::get<list_ptr>(field(l[0], "tags")->v),
+              std::get<list_ptr>(field(shared, "tags")->v));
+    EXPECT_EQ(class_of_instance(l[4]), exception_class("KeyError"));
+    EXPECT_EQ(lookups, 1); // one chain of names: looked up once
+
+    // A Point with another chain, and no lookup at all: plain dicts, the names as a list.
+    classes = {{"Point", flat}, {"Base", base}};
+    for (const value_t &plain : {read(lookup, slice), read(nullptr, slice)}) {
+      const auto &pl = *std::get<list_ptr>(plain.v);
+      EXPECT_EQ(to_string(pl[0]), R"({"__class__": ("Point" "Base"), "x": 1, "tags": ("t")})");
+      EXPECT_EQ(to_string(pl[3]), R"({"__class__": ("Point" "Base"), "x": 3, "tags": ("t")})");
+      EXPECT_EQ(class_of_instance(pl[4]), exception_class("KeyError"));
+    }
+  }
+}
+
 TEST(DataJob, ShareModeStillSharesClosures) {
   // Share mode (state-data-get's copy, async arguments) is as before, but for the built-in class
   // dicts: it refuses nothing, shares everything that is not a list or dict, copies every other
@@ -557,7 +737,8 @@ TEST(DataJob, ARestoredBuiltinClassIsTheBuiltinOne) {
 
 TEST(DataJob, ARestoredUserClassNamedLikeABuiltinStaysAUserClass) {
   // Only the built-in shape is relinked: a class with an init or finalize of its own, or whose
-  // superclass is not the built-in one, stays the user class it was, and its instance is refused.
+  // superclass is not the built-in one, stays the user class it was: its instance is refused by
+  // the isolating copy (spawn-isolated's), and state-data-set's stores it by its names (DI-3).
   cvc::app app;
   cvc::state &root = cvc::state::instance(app);
   const value_t own_init{std::make_shared<closure>()};
@@ -589,6 +770,10 @@ TEST(DataJob, ARestoredUserClassNamedLikeABuiltinStaysAUserClass) {
     ASSERT_NE(cls, nullptr);
     EXPECT_FALSE(is_builtin_class_dict(cls.get()));
     EXPECT_EQ(isolate_refusal(restored), refusal_text("object instance"));
+    const value_t stored =
+        run_sliced(*make_copy_job(restored, copy_mode::store, "state-data-set"), 0).first;
+    EXPECT_EQ(class_chain(class_of_instance(stored)), class_chain(cls));
+    EXPECT_FALSE(is_builtin_class_dict(class_of_instance(stored).get()));
   }
 }
 
@@ -733,8 +918,9 @@ TEST(DataInstances, AReaderWithoutTheClassGetsAPlainDict) {
             R"(("stored"))");
   ASSERT_EQ(run_on(writer, writer_program(R"((state-data-set "p" (Point 1 2)) (list "stored"))")),
             R"(("stored"))");
-  EXPECT_EQ(run_on(reader, R"((list (state-data-get "d") (state-data-get "p")))"),
-            R"(({"__class__": ("Derived" "Base"), "n": 1} {"__class__": ("Point"), "x": 1, "y": 2}))");
+  EXPECT_EQ(
+      run_on(reader, R"((list (state-data-get "d") (state-data-get "p")))"),
+      R"(({"__class__": ("Derived" "Base"), "n": 1} {"__class__": ("Point"), "x": 1, "y": 2}))");
   EXPECT_EQ(run_on(reader, R"((begin (set p (state-data-get "p")) (state-data-set "p2" p)
                                 (list (get-attr p "x") (try (send p "describe") (catch (e) "no object")))))"),
             R"((1 "no object"))");
@@ -750,16 +936,18 @@ TEST(DataInstances, AClassMatchesByItsWholeChainOfNames) {
   cvc::app app;
   cvc::state &root = cvc::state::instance(app);
   intrinsics_world writer(root), reader(root);
-  ASSERT_EQ(run_on(writer, R"((begin (defclass Base) (defclass Point Base (describe (self) "writer"))
+  ASSERT_EQ(
+      run_on(writer, R"((begin (defclass Base) (defclass Point Base (describe (self) "writer"))
                                  (state-data-set "p" (Point)) (list "stored")))"),
-            R"(("stored"))");
+      R"(("stored"))");
   const std::string read =
       R"( (set p (state-data-get "p"))
           (if (= (type-of (get-attr p "__class__")) "list") (get-attr p "__class__")
               (send p "describe")))";
   const std::pair<const char *, const char *> readers[] = {
       {R"((defclass Point (describe (self) "flat")))", R"(("Point" "Base"))"},
-      {R"((defclass Shape) (defclass Point Shape (describe (self) "shape")))", R"(("Point" "Base"))"},
+      {R"((defclass Shape) (defclass Point Shape (describe (self) "shape")))",
+       R"(("Point" "Base"))"},
       {R"((defclass Root) (defclass Base Root) (defclass Point Base (describe (self) "deeper")))",
        R"(("Point" "Base"))"},
       {R"((set Point.__cls_dict__ 5))", R"(("Point" "Base"))"},
@@ -893,11 +1081,13 @@ TEST(DataInstances, AnInstanceAHostParkedIsRebuiltToo) {
   const std::optional<value_t> made = writer.sched.get_result(pid);
   ASSERT_TRUE(made && class_of_instance(*made)) << writer.outcome(pid);
   root("h").data(boost::any(*made));
-  EXPECT_EQ(run_on(reader, R"((begin (defclass Point (describe (self) (list "reader" (get-attr self "x"))))
+  EXPECT_EQ(run_on(reader,
+                   R"((begin (defclass Point (describe (self) (list "reader" (get-attr self "x"))))
       (set h (state-data-get "h"))
       (list (send h "describe") (try (send h "secret") (catch (KeyError e) "no secret")))))"),
             R"((("reader" 5) "no secret"))");
-  EXPECT_EQ(run_on(reader, R"((state-data-get "h"))"), R"({"__class__": ("Point"), "x": 5, "y": 6})");
+  EXPECT_EQ(run_on(reader, R"((state-data-get "h"))"),
+            R"({"__class__": ("Point"), "x": 5, "y": 6})");
 }
 
 // ---- the evaluator ------------------------------------------------------------

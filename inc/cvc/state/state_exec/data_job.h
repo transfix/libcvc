@@ -120,18 +120,40 @@ std::unique_ptr<data_job> make_print_job(value_t v);
 std::unique_ptr<data_job> make_concat_job(std::vector<value_t> parts, std::string sep,
                                           const char *who);
 
-/// How make_copy_job treats what it does not copy: `share` shares it; `isolate` (state-data-set,
-/// td 4.3) refuses, at any depth, a closure, native function, generator, future, lock form, lock
-/// wait or user-class instance, with std::runtime_error "<who>: cannot store a <kind>" ("an
-/// object instance"), plus " (nested in a list)" or " (nested in a dict)" below the root.
-/// Built-in exception class dicts (read-only) and ordinary data_objects are shared in both modes.
-enum class copy_mode { share, isolate };
+/// How make_copy_job treats what it does not copy:
+/// - `share` shares it (async arguments and results; state-data-get's copy, make_read_copy_job);
+/// - `isolate` (spawn-isolated's arguments, td 4.3) refuses, at any depth, a closure, native
+///   function, generator, future, lock form, lock wait or user-class instance, with
+///   std::runtime_error "<who>: cannot store a <kind>" ("an object instance"), plus " (nested in
+///   a list)" or " (nested in a dict)" below the root;
+/// - `store` (state-data-set's, DI-3) refuses as `isolate` does but for a user-class instance,
+///   which it copies as its fields and its class's chain of names: its `__class__` becomes a class
+///   dict of names only, `{"__name__": N, "__super__": {...}}` down the chain, ending at the root
+///   or at a built-in class (shared), one per class per copy. Methods, natives and class-level
+///   fields are left behind. A class whose `__name__` is not a string, whose `__super__` is a dict
+///   that is not a class, or whose chain loops, is refused as an object instance.
+/// Built-in exception class dicts (read-only) and ordinary data_objects are shared in every mode.
+/// An instance is known by its shape: a dict whose first key is `__class__`, holding a dict whose
+/// first key is `__name__` and which is not a built-in class.
+enum class copy_mode { share, isolate, store };
 
 /// A private copy of v's lists and dicts, keeping their sharing (a node reached twice is copied
 /// once; a cycle is copied as a cycle). Anything else is shared, not copied, or refused (`mode`).
 /// `who` names the copy in its deadline and refusal messages (a string literal).
 std::unique_ptr<data_job> make_copy_job(value_t v, copy_mode mode = copy_mode::share,
                                         const char *who = "state-data-get");
+
+/// The reader's class named `name` (state-data-get's lookup, DI-1): its class dict, or null.
+using class_lookup = std::function<dict_ptr(const std::string &name)>;
+
+/// state-data-get's copy (DI-1..DI-6): make_copy_job's share mode, except that each user-class
+/// instance it meets (by shape, whatever its class holds) is rebuilt: its `__class__` becomes
+/// `lookup(N)` for its most-derived class name N when that class's chain of names (class_chain)
+/// is the instance's, and otherwise the chain of names as a list of strings, a plain dict (DI-4).
+/// Its other fields are copied as any dict's are. Each chain is looked up once per copy; nothing
+/// is called but `lookup` (no constructor, no init: DI-5). A null `lookup` finds no class.
+std::unique_ptr<data_job> make_read_copy_job(value_t v, class_lookup lookup,
+                                             const char *who = "state-data-get");
 
 /// A macro template with its parameters replaced: each symbol named in `subst` becomes its
 /// value; lists are copied, everything else is kept.
