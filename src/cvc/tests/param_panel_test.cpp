@@ -46,6 +46,7 @@
 #include <cvc/mol/f2d.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/ses.h>
+#include <cvc/mol/surface.h>
 #include <cvc/mol/view.h>
 #include <cvc/state/state.h>
 #include <cvc/volume/class_surfaces.h>
@@ -205,6 +206,8 @@ std::vector<table_panel> shipped_panels() {
             ""),
       PANEL(cvc::mol::ses_params, "mol_ses", "mol_ses", "Solvent-excluded surface",
             "inc/cvc/mol/ses.h", ""),
+      PANEL(cvc::mol::surface_params, "mol_surface", "mol_surface", "Molecular surface",
+            "inc/cvc/mol/surface.h", ""),
       PANEL(cvc::mol::f2d_params, "mol_f2d", "mol_f2d", "F2Dock input", "inc/cvc/mol/f2d.h", ""),
       PANEL(cvc::mol::molecule_read_params, "molecule_read", "molecule_read", "Molecule reading",
             "inc/cvc/mol/molecule.h", ""),

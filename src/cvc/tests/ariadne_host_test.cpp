@@ -2,6 +2,8 @@
 // document's own arguments (doc_args.h: the argv list, the args: block, their read-only state and
 // the mount grant), and AppRuntime's host verbs and init: diagnostics.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -33,6 +35,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -87,7 +90,7 @@ se::value_t data_of(cvc::app &app, const std::string &path) {
 
 // A fresh directory per test, holding the documents it writes.
 fs::path test_dir(const std::string &name) {
-  const fs::path dir = fs::temp_directory_path() / ("ariadne_host_test_" + name);
+  const fs::path dir = cvc_test::process_temp_path("ariadne_host_test_" + name);
   fs::remove_all(dir);
   fs::create_directories(dir);
   return dir;
@@ -1089,6 +1092,78 @@ TEST(AriadneHostVerbs, AMountsDataVerbsStayInItsScope) {
   EXPECT_EQ(val(app, "ui.docs.dm.saw"), cvc::ariadne::data_status(app, "ui.docs.dm.data.vol"));
   EXPECT_NE(val(app, "ui.docs.dm.saw"), "");
   EXPECT_TRUE(fs::exists(dir / "d.vgr"));
+}
+
+// A mounted document's data-load and data-generate resolve a relative path against its own
+// directory, as its data: block does (ARIADNE_SPEC.md 4.4), not the outer document's: a file only
+// beside the module loads and one only beside the document does not. The document's own programs
+// keep the document's directory.
+TEST(AriadneHostVerbs, AMountsDataVerbsResolveAgainstItsOwnDirectory) {
+  REQUIRE_YAML();
+  const fs::path dir = test_dir("data_mount_dir");
+  const fs::path mod = dir / "mod";
+  fs::create_directories(mod);
+  cvc::app app;
+  cvc::volume ones(app, cvc::dimension(3, 3, 3), cvc::Float);
+  ones.fill(1.0);
+  cvc::writeVolumeFile(app, ones, (mod / "inner.rawiv").string()); // beside the module only
+  cvc::writeVolumeFile(app, ones, (dir / "outer.rawiv").string()); // beside the document only
+  // A generator that keeps the directory each request names, by who asked (its params).
+  struct Seen {
+    std::mutex m;
+    std::vector<std::pair<std::string, std::string>> asked; // params, base
+  };
+  const auto seen = std::make_shared<Seen>();
+  register_data_generator(app, "where", [seen](DataDecode &d) {
+    std::lock_guard<std::mutex> lock(seen->m);
+    seen->asked.emplace_back(d.spec.params, d.spec.base);
+    return std::vector<cvc::archive::file>{}; // no files, no as: it wrote what it makes
+  });
+  const auto base_for = [&](const std::string &who) {
+    std::lock_guard<std::mutex> lock(seen->m);
+    for (const auto &[params, base] : seen->asked)
+      if (params.find("\"" + who + "\"") != std::string::npos)
+        return base;
+    return std::string();
+  };
+  const auto same_dir = [](const std::string &got, const fs::path &want) {
+    std::error_code ec;
+    return !got.empty() && fs::equivalent(fs::path(got), want, ec);
+  };
+  write(mod, "mod.ari",
+        "init: |\n"
+        "  (data-load \"inner\" \"inner.rawiv\")\n"
+        "  (data-load \"outer\" \"outer.rawiv\")\n"
+        "  (data-generate \"made\" \"where\" \"{\\\"by\\\": \\\"m\\\"}\")\n"
+        "root: [ { text: m } ]\n");
+  const fs::path doc = write(dir, "p.ari",
+                             "meta: {min_libcvc: 3.4.0}\n"
+                             "root:\n  - load: mod/mod.ari\n    as: m\n");
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.dd");
+  art.set_backend(be);
+  art.load(doc.string());
+  art.runtime().render(); // mounts the module: its init: runs, in its scope
+  const std::shared_ptr<DataStore> store = DataStore::of(app);
+  EXPECT_TRUE(store->wait("ui.docs.dd.includes.m.data.inner", 30.0))
+      << data_status(app, "ui.docs.dd.includes.m.data.inner");
+  EXPECT_FALSE(store->wait("ui.docs.dd.includes.m.data.outer", 30.0));
+  EXPECT_EQ(data_status(app, "ui.docs.dd.includes.m.data.outer"), "error");
+  EXPECT_TRUE(store->wait("ui.docs.dd.includes.m.data.made", 30.0))
+      << data_status(app, "ui.docs.dd.includes.m.data.made");
+  EXPECT_TRUE(same_dir(base_for("m"), mod)) << base_for("m");
+  // The document's own programs: its directory.
+  std::string how = "running";
+  art.run_program(R"((begin (data-load "outer" "outer.rawiv") (data-load "inner" "inner.rawiv")
+                            (data-generate "made" "where" "{\"by\": \"d\"}")))",
+                  [&](const std::string &h) { how = h; });
+  EXPECT_TRUE(drain_until(art, [&] { return how != "running"; }));
+  EXPECT_EQ(how, "");
+  EXPECT_TRUE(store->wait("ui.docs.dd.data.outer", 30.0))
+      << data_status(app, "ui.docs.dd.data.outer");
+  EXPECT_FALSE(store->wait("ui.docs.dd.data.inner", 30.0));
+  EXPECT_TRUE(store->wait("ui.docs.dd.data.made", 30.0));
+  EXPECT_TRUE(same_dir(base_for("d"), dir)) << base_for("d");
 }
 
 // The volume_filters component (components/volume/volume_filters.ari,

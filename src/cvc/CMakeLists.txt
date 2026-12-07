@@ -110,6 +110,8 @@ set(INCLUDE_FILES
   ../../inc/cvc/physics/plant_log_scene.h
   ../../inc/cvc/physics/jolt_rollout.h
   ../../inc/cvc/physics/mujoco_robot.h
+  ../../inc/cvc/physics/walk_policy.h
+  ../../inc/cvc/physics/g1_walker.h
   ../../inc/cvc/state/state_hash_partition.h
   ../../inc/cvc/state/distributed_state_session.h
   ../../inc/cvc/state/state_transport.h
@@ -194,6 +196,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/mol/groups.h
   ../../inc/cvc/mol/molecule.h
   ../../inc/cvc/mol/molecule_intrinsics.h
+  ../../inc/cvc/mol/surface.h
   ../../inc/cvc/mol/torsions.h
   ../../inc/cvc/mol/view.h
   ../../inc/cvc/volume/point_classes.h
@@ -318,6 +321,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/world/water_bodies.h
   ../../inc/cvc/algo/distance_transform.h
   ../../inc/cvc/algo/det_math.h
+  ../../inc/cvc/algo/rounded.h
   ../../inc/cvc/algo/wind_field.h
   ../../inc/cvc/ocean/spectrum.h
   ../../inc/cvc/ocean/h0.h
@@ -397,6 +401,7 @@ set(SOURCE_FILES
   mol/molecule.cpp
   mol/molecule_intrinsics.cpp
   mol/ses.cpp
+  mol/surface.cpp
   mol/torsions.cpp
   mol/view.cpp
   volume/point_classes.cpp
@@ -505,6 +510,11 @@ set(SOURCE_FILES
   physics/plant_log_scene.cpp
   physics/jolt_rollout.cpp
   physics/mujoco_robot.cpp
+  # The G1's walking policy (docs/MUJOCO.md, "Walking"): its weights (unitree_rl_gym, BSD-3-Clause,
+  # the notice in the file) compile to nothing without CVC_WITH_MUJOCO.
+  physics/walk_policy.cpp
+  physics/g1_rlgym_weights.cpp
+  physics/g1_walker.cpp
   state/state_change_journal.cpp
   state/state_subscription_router.cpp
   state/state_sync_adapter.cpp
@@ -870,7 +880,9 @@ endif()
 # The volume filter jobs (volume/volume_filter.cpp, docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md
 # V0) match VolMagick's one-shot filters voxel for voxel: the same expressions, cut into rows. A
 # compiler that contracts multiply-adds (GCC's default, and Clang's on aarch64) could fuse them
-# differently on the two sides, so both are built without contraction.
+# differently on the two sides, so both are built without contraction. The legacy contrast filter's
+# voxels::map stays in voxels.cpp with the default flags; the contrast engine calls that file's own
+# map step (volume/voxel_map.h) instead of a copy.
 set(_cvc_filter_exact_sources volume/volume_filter.cpp processing/bilateral_filter.cpp
                               processing/contrast_enhancement.cpp
                               processing/anisotropic_diffusion.cpp processing/gdtv_filter.cpp)
@@ -1889,6 +1901,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_process.h)
 list(APPEND SOURCE_FILES ariadne/sandbox_replica.cpp ariadne/mount_write_gate.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_replica.h
      ../../inc/cvc/ariadne/mount_write_gate.h)
+# SH17c: the program host, what builds a program's context and environment, in the Runtime and in
+# ari-sandbox alike (ARIADNE_SHELL_SH17.md 4.3).
+list(APPEND SOURCE_FILES ariadne/program_host.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/program_host.h)
 # The world's rules (ARIADNE_WORLDS.md WD2): revisioned sections, the world: block, and the four
 # rules sections on a room's wire.
 list(APPEND SOURCE_FILES ariadne/section.cpp ariadne/world_rules.cpp ariadne/conference/room_rules.cpp)
@@ -2740,8 +2756,8 @@ if(CVC_WITH_JOLT)
     set(_cvc_jolt_kind OBJECT)
   endif()
   add_library(cvc_physics_jolt ${_cvc_jolt_kind} physics/jolt/jolt_backend.cpp
-    physics/jolt/jolt_material.cpp physics/jolt/jolt_vehicle_controller.cpp
-    physics/jolt/jolt_vehicle_energy.cpp)
+    physics/jolt/jolt_groups.cpp physics/jolt/jolt_material.cpp
+    physics/jolt/jolt_vehicle_controller.cpp physics/jolt/jolt_vehicle_energy.cpp)
   set_target_properties(cvc_physics_jolt PROPERTIES
     POSITION_INDEPENDENT_CODE ON
     CXX_VISIBILITY_PRESET hidden
@@ -2750,12 +2766,13 @@ if(CVC_WITH_JOLT)
   target_compile_definitions(cvc_physics_jolt PRIVATE CVC_WITH_JOLT)
   target_compile_features(cvc_physics_jolt PRIVATE cxx_std_17)
   target_link_libraries(cvc_physics_jolt PRIVATE Jolt::Jolt)
-  # Jolt is built without RTTI, and the key functions of JPH::PhysicsMaterial and
-  # JPH::WheeledVehicleController(Settings) are in libJolt, so their typeinfo exists
-  # nowhere. cvc_material and the Ackermann controller subclass them; their vtables
-  # are emitted in jolt_material.cpp and jolt_vehicle_controller.cpp, the files built
-  # with -fno-rtti, so nothing references the missing typeinfo ("undefined reference
-  # to typeinfo for JPH::PhysicsMaterial" otherwise). Only those, and only the vtable owners
+  # Jolt is built without RTTI, and the key functions of JPH::PhysicsMaterial,
+  # JPH::GroupFilter and JPH::WheeledVehicleController(Settings) are in libJolt, so their
+  # typeinfo exists nowhere. cvc_material, collision_groups and the Ackermann controller
+  # subclass them; their vtables are emitted in jolt_material.cpp, jolt_groups.cpp and
+  # jolt_vehicle_controller.cpp, the files built with -fno-rtti, so nothing references
+  # the missing typeinfo ("undefined reference to typeinfo for JPH::PhysicsMaterial"
+  # otherwise). Only those, and only the vtable owners
   # in them (the controller's other members are in jolt_vehicle_energy.cpp, with RTTI): a
   # no-RTTI file that throws std exceptions, or calls anything inline that can, emits weak
   # copies of their typeinfo, which on macOS bind every reference in libcvc.dylib and break
@@ -2766,7 +2783,7 @@ if(CVC_WITH_JOLT)
     target_compile_options(cvc_physics_jolt PRIVATE /fp:precise)
   else()
     target_compile_options(cvc_physics_jolt PRIVATE -ffp-contract=off)
-    set_source_files_properties(physics/jolt/jolt_material.cpp
+    set_source_files_properties(physics/jolt/jolt_groups.cpp physics/jolt/jolt_material.cpp
       physics/jolt/jolt_vehicle_controller.cpp PROPERTIES COMPILE_OPTIONS -fno-rtti)
   endif()
   if(_cvc_jolt_kind STREQUAL "STATIC")

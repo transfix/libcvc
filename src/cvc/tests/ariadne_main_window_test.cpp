@@ -1,6 +1,8 @@
 // Application settings (docs/roadmap/ARIADNE_SHELL.md 4.14, docs/ARIADNE.md §5.31): the main
 // window's description and its leaves, its geometry, each kind handed to the backend, the override
 // gate, and the settings pages applications add.
+#include "temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -27,6 +29,7 @@
 #include <vector>
 
 using namespace cvc::ariadne;
+using cvc_test::TempPath;
 namespace fs = std::filesystem;
 
 namespace {
@@ -422,8 +425,7 @@ root:
 // Each kind reaches the backend as the subtree says, ahead of every window; a picture by its
 // published name; `scene` leaves the main view to show, and a host without one gets the colour.
 TEST(MainWindowRuntime, EachKindIsHandedToTheBackend) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_main_window_kinds";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_main_window_kinds");
   const fs::path doc = write_doc(dir, "desk.ari", kMainDoc);
   cvc::app app;
   AppRuntime art(app, "ui.desk");
@@ -506,8 +508,7 @@ TEST(MainWindowRuntime, EachKindIsHandedToTheBackend) {
 
 // A picture by URI loads through the picture cache and is handed over once it is in.
 TEST(MainWindowRuntime, APictureByUriIsHandedOverOnceLoaded) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_main_window_picture";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_main_window_picture");
   fs::create_directories(dir);
   cvc::app app;
   { // An 8 x 4 picture beside the document, which a relative file:// URI names (§5.11).
@@ -531,8 +532,7 @@ TEST(MainWindowRuntime, APictureByUriIsHandedOverOnceLoaded) {
 }
 
 TEST(MainWindowRuntime, AMountedDocumentsMainWindowIsIgnored) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_main_window_mounted";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_main_window_mounted");
   write_doc(dir, "inner.ari",
             "meta: { name: Inner, min_libcvc: \"0.0.0\" }\nmain_window: { show: color }\n"
             "front: inner.front\nroot:\n  - text: inner\n");
@@ -630,7 +630,7 @@ struct Shell {
   RecordingBackend be;
   explicit Shell(const std::string &name, const std::string &racer = kRacerDoc,
                  const std::string &slot = kGrantingSlot)
-      : dir(fs::temp_directory_path() / name) {
+      : dir(cvc_test::own_temp_path(name)) {
     fs::remove_all(dir);
     const fs::path shell = write_doc(dir, "shell.ari", std::string(kShellDoc) + slot);
     racer_uri = write_doc(dir, "racer.ari", with_scene(racer)).generic_string();
@@ -868,8 +868,7 @@ TEST(MainWindowPages, PagesComeInTheOrderTheApplicationsOpened) {
 // A document alone lists its own pages where it places app_settings:, its main_window pages while
 // no application is in front.
 TEST(MainWindowPages, ADocumentAloneListsItsOwnPages) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_main_window_alone";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_main_window_alone");
   const fs::path doc =
       write_doc(dir, "racer.ari",
                 std::string(kRacerDoc) + "windows:\n  - window: Options\n    children:\n"
@@ -893,8 +892,7 @@ TEST(MainWindowPages, ADocumentAloneListsItsOwnPages) {
 // (no scene adapter), no video; a picture in half-blocks; a gradient. Without colour it draws none.
 // What it draws is mirrored to ariadne.main_window.shows.
 TEST(MainWindowTerminal, ATerminalDrawsWhatItCanAndTheColourStandsInForTheRest) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_main_window_terminal";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_main_window_terminal");
   const fs::path doc = write_doc(dir, "desk.ari", kMainDoc);
   cvc::app app;
   AppRuntime art(app, "ui.desk");
@@ -948,8 +946,7 @@ bool term_until(FtxuiBackend &be, Runtime &rt, int w, int h, Pred pred, int budg
 TEST(MainWindowTerminal, FtxuiDrawsTheMainWindowBehindEverything) {
   if (!FtxuiBackend::available())
     GTEST_SKIP() << "libcvc built without FTXUI";
-  const fs::path dir = fs::temp_directory_path() / "ariadne_main_window_ftxui";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_main_window_ftxui");
   const fs::path doc = write_doc(dir, "desk.ari",
                                  "meta: { name: Desk, min_libcvc: \"0.0.0\" }\nmain_window:\n"
                                  "  bind: desk.mw\n  show: color\n  color: \"0.2,0.6,0.3\"\n"
@@ -1010,8 +1007,7 @@ TEST(MainWindowTerminal, FtxuiDrawsTheMainWindowBehindEverything) {
 TEST(MainWindowTerminal, TvisionDrawsTheMainWindowAsItsDesktop) {
   if (!TvisionBackend::available())
     GTEST_SKIP() << "libcvc built without tvision";
-  const fs::path dir = fs::temp_directory_path() / "ariadne_main_window_tvision";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_main_window_tvision");
   const fs::path doc = write_doc(dir, "desk.ari",
                                  "meta: { name: Desk, min_libcvc: \"0.0.0\" }\nmain_window:\n"
                                  "  show: color\n  color: \"0.2,0.6,0.3\"\n"
@@ -1043,8 +1039,7 @@ TEST(MainWindowTerminal, TheShellsSettingsAndAnApplicationsPageWorkInATerminal) 
   const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
   if (!fs::exists(shell))
     GTEST_SKIP() << "sources not found at " << shell.string();
-  const fs::path dir = fs::temp_directory_path() / "ariadne_main_window_shell_term";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_main_window_shell_term");
   write_doc(dir, "racer.ari", kRacerDoc);
   const fs::path catalog = write_doc(
       dir, "apps.json",

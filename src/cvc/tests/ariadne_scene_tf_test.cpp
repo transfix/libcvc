@@ -13,6 +13,8 @@
 // resolution, preset, vinay, color, alpha, isocontours) into SceneTransferFunction::model, on all
 // three volume renderers. Skipped when the build has no yaml-cpp (the loader is then a stub).
 
+#include "temp_path.h"
+
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/scene.h>
 #include <cvc/core/app.h>
@@ -82,8 +84,7 @@ const SceneTransferFunction *tf_of(const LoadResult &r) {
 }
 
 std::filesystem::path temp_dir() {
-  const std::filesystem::path dir =
-      std::filesystem::temp_directory_path() / "ariadne_scene_tf_test";
+  const std::filesystem::path dir = cvc_test::process_temp_path("ariadne_scene_tf_test");
   std::filesystem::create_directories(dir);
   return dir;
 }
