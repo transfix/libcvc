@@ -906,10 +906,14 @@ bool lock_home::rekey_for_move(process &p, lock_home &to) {
   // A throw from the table's move (an allocation, or a lock_violation: a requirement broken, or
   // one self_check found) changed nothing (its strong guarantee), and is a refusal too (R3a F3):
   // the post's refusal then undoes its moved-to entry and the target's arriving row, which a
-  // throw out of here would leave behind.
+  // throw out of here would leave behind. A lock_violation is kept for check_quiescent to report.
   try {
     if (!table_.move(pid_of(p), to.id_, notes, mgr_->test_hooks()))
       return false;
+  } catch (const lock_violation &) {
+    if (!move_fault_)
+      move_fault_ = std::current_exception();
+    return false;
   } catch (...) {
     return false;
   }
@@ -960,6 +964,8 @@ std::string lock_home::waiting_key(const process &p) {
 
 void lock_home::check_quiescent() const {
   action a(*this);
+  if (move_fault_) // a move's rekey refused on a violation (rekey_for_move)
+    std::rethrow_exception(move_fault_);
   const auto fail = [](const char *inv, const std::string &what) {
     throw lock_violation(inv, what);
   };

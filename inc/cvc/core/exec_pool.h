@@ -361,9 +361,11 @@ public:
   // services it again keeps it waiting. On the thread that drives the fork-join groups (their host
   // thread), as kill_owner is. Not from inside a pump, a host body or a callback of this pool, nor
   // from a done or on_end that the wait of a kill_owner or move runs in its drain of an
-  // unattached group (std::logic_error, refused before anything is posted). A source, or the
-  // group the pid went on to, that is a failed attached group (its pump threw;
-  // exec_pool::take_failed) ends the wait with false.
+  // unattached group (std::logic_error, refused before anything is posted). The wait ends with
+  // false at a failed attached group (its pump threw; exec_pool::take_failed) that the directory
+  // names for `pid`, or once the source has failed and the directory names no group; a pid that
+  // went on from a failed source to a live group took the control with it, so the wait goes on
+  // with that group.
   bool move(int pid, state_exec::exec_group &to);
   // The same move control, posted without waiting: true when the source took it, and then `done`
   // (if set) is called once with the verdict, on the thread that applies or refuses it: the

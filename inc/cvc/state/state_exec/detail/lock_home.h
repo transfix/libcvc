@@ -22,6 +22,7 @@
 #include <cvc/state/state_exec/lock_manager.h>
 #include <cvc/state/state_exec/scheduler_base.h>
 #include <cvc/state/state_exec/types.h>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -443,6 +444,10 @@ private:
   lock_sched_ops &ops_;
   home_id id_ = 0;
   bool prio_ = false; // protocol 2.1's Home.prio
+  // The first lock_violation a move's rekey turned into a refusal (rekey_for_move): check_quiescent
+  // rethrows it, so a protocol fault found in a move is reported, not only counted as a refused
+  // move (S3c skeptic 2). Written in this home's actions only.
+  std::exception_ptr move_fault_;
   std::shared_ptr<lock_port> port_;                     // Home.port
   std::shared_ptr<std::atomic<std::int64_t>> progress_; // Home.progress (lock_clock ticks)
   std::vector<lock_post> drained_;                      // drain_port's buffer, reused

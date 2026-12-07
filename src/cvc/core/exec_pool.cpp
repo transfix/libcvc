@@ -3351,16 +3351,22 @@ bool exec_pool::move(int pid, se::exec_group &to) {
   // servicing its host queue, and tried again on wait_for_dones' backoff. The group the directory
   // names now is drained too: the control of a pid that moved on meanwhile is forwarded there.
   // A failed attached group (its pump threw) drains nothing and is never woken; its attaching
-  // thread's take_failed destroys it, and its destructor refuses the control. So the wait ends
-  // there with false, as kill_owner's does for its command (R3a F1).
+  // thread's take_failed destroys it, and its destructor refuses what it holds. So the wait ends
+  // with false at a failed group the directory still names (or once it names none): the control
+  // stays there for good, as kill_owner's command does (R3a F1). A pid that left the source before
+  // it failed took the control with it (post_adopt carries the pid's queued controls; later posts
+  // are forwarded), so then the wait goes on with the group the directory names now (skeptic 1).
   std::exception_ptr err;
   const auto attempt = [&](std::size_t) {
-    if (drain_here(*this, p, *p.app, source, err) == drain_at::failed)
-      st->w.finish(0);
+    const bool source_failed = drain_here(*this, p, *p.app, source, err) == drain_at::failed;
     const se::group_ref now = move_source(*p.app, pid);
-    if (now && now != source && !inside_its_pump(*p.app, now) &&
-        drain_here(*this, p, *p.app, now, err) == drain_at::failed)
+    if (now && now != source) {
+      if (!inside_its_pump(*p.app, now) &&
+          drain_here(*this, p, *p.app, now, err) == drain_at::failed)
+        st->w.finish(0);
+    } else if (source_failed) {
       st->w.finish(0);
+    }
   };
   if (!st->w.is_done(0))
     attempt(0);
