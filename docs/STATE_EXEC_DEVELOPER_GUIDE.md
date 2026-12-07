@@ -2159,23 +2159,67 @@ what is stored, so a program never shares a list or dict with the tree (docs/STA
   copy is made.
 - **Refused, at any depth:** what runs code or holds a process's state. The `RuntimeError` names
   it: `state-data-set: cannot store a closure`, `... a native function`, `... a generator`,
-  `... a future`, `... a lock form` (`with-lock` itself), `... a lock wait`, and
-  `state-data-set: cannot store an object instance` (an instance of a user class: its methods are
-  closures over the environment `defclass` ran in, the writing program's live one). The article
-  follows the kind: "a" before a consonant, "an" before a vowel. An instance is known by its
-  shape: a dict whose first key is `__class__`, holding a dict whose first key is `__name__` and
-  which is not a built-in class, as `defclass` and the exception constructors build them. Any
-  other dict, such as a JSON object with a `__class__` key elsewhere or holding something else,
-  is copied as data; but plain data of exactly that shape (`(json-parse "{\"__class__\":
-  {\"__name__\": \"P\"}}")`) is refused as an instance too. Below the top level the text ends
-  with ` (nested in a list)` or ` (nested in a dict)`, as in `state-data-set: cannot store a
+  `... a future`, `... a lock form` (`with-lock` itself) and `... a lock wait`. The article
+  follows the kind: "a" before a consonant, "an" before a vowel. Below the top level the text
+  ends with ` (nested in a list)` or ` (nested in a dict)`, as in `state-data-set: cannot store a
   closure (nested in a list)`. A refused value leaves the node as it was.
-- **Instances inside other values** are refused as well. An exception raised while a handler
-  handles a user-class exception (a class derived from `ValueError`, say) has that instance as
-  its `cause`, so storing it gives `state-data-set: cannot store an object instance (nested in a
-  dict)`. Store the fields a reader needs, as a dict, and rebuild an object with the reader's
-  own class. (Rebuilding an instance by its class's name is planned:
-  docs/roadmap/STATE_EXEC_ROADMAP.md, "Planned".)
+- **Object instances are stored by their class's names** (DI-1..DI-7 below). An instance of a
+  user class is stored as its fields and its class's chain of names, never its methods, which
+  are closures over the environment `defclass` ran in, the writing program's live one.
+  `state-data-get` rebuilds it with the reader's own class of that name, so the methods that run
+  are the reader's, in the reader's environment.
+
+  ```lisp
+  ;; writer
+  (defclass Point (init (self x) (set-attr self "x" x) self) (describe (self) "the writer's"))
+  (state-data-set "p" (Point 1))
+  ;; reader, another program
+  (defclass Point (describe (self) "the reader's"))
+  (send (state-data-get "p") "describe")      ;; => "the reader's"
+  (get-attr (state-data-get "p") "x")         ;; => 1
+  ;; a reader with no Point
+  (state-data-get "p")                        ;; => {"__class__": ("Point"), "x": 1}
+  ```
+
+  - **What is stored.** An instance is known by its shape: a dict whose first key is
+    `__class__`, holding a dict whose first key is `__name__` and which is not a built-in class,
+    as `defclass` and the exception constructors build them. Its fields are copied as any dict's
+    are, and its `__class__` becomes a class dict of names only: `{"__name__": "Point",
+    "__super__": {"__name__": "Base"}}` down the chain, ending at the root or at a built-in class
+    (shared, as above). One such dict per class per stored value, so a list of a thousand
+    Points stores one. Methods, the `init` and `finalize` natives and class-level fields
+    (`set-attr` on a class dict) are not stored. The stored value is plain data, so the node's
+    other readers (the `?data` URI channel, `state-json`, Python) see nested dicts. Plain data
+    of exactly an instance's shape (`(json-parse "{\"__class__\": {\"__name__\": \"P\"}}")`) is
+    stored as an instance of `P` too. A class whose name is not a string, whose `__super__` is a
+    dict that is not a class, or whose chain loops (only `set-attr` can make the last two), is
+    refused: `state-data-set: cannot store an object instance`. Any other dict holding a `__class__` key is data.
+  - **Where the reader's class is found (DI-1).** The name is looked up as the reader would
+    resolve it where it calls `state-data-get`: from the calling frame's environment, through
+    its scopes (a class defined inside a function is found there and shadows the program's
+    own; the built-in exception classes are found too). A call with no frame (one a host makes)
+    looks in the process's global environment. The lookup runs in the reader's own steps, on
+    its thread (a process with data work in flight cannot move to another group), once per
+    chain of names per read.
+  - **Which class matches (DI-2).** The reader's class of the most-derived name is used only
+    when its whole chain of names is the stored one, the rule `catch` and `isinstance` use after
+    a snapshot (docs/STATE_EXEC_EXCEPTIONS.md 2.7). A `Point` with another parent, or with a
+    parent the writer's lacked, is no match. Two writer classes with one chain of names are one
+    class to every reader.
+  - **No class (DI-4).** A reader with no matching class gets a plain dict: the fields in their
+    stored order, `"__class__"` the chain of names as a list of strings. It is data: stored
+    again, it stays a dict, even for a reader that has the class.
+  - **No code runs (DI-5).** The rebuilt instance is the reader's class and the stored fields;
+    neither the constructor nor `init` is called, so a read has no side effects, as before.
+  - **Every instance is rebuilt (DI-6).** `state-data-get` rebuilds any instance it reads,
+    including one with a real class a host put on the node without `state-data-set`'s copy. A
+    built-in exception's instance keeps its shared class.
+  - **Exceptions (DI-7).** A user exception class's instance is stored like any instance, and
+    so is a built-in exception whose `cause` is one. A reader with the class raises it and
+    catches it by its built-in ancestor; a reader without gets the plain dict.
+  - **Only the data channel (DI-7).** `spawn-isolated`'s `args` still refuse an instance
+    (`spawn-isolated: cannot store an object instance`): they are bound before the child's script
+    defines its classes. Async arguments and results are unchanged.
 - **Cost.** The copy is deep-data work charged to the writer, one data node per element
   ([Sliced work](#sliced-work)). With `data.step_nodes` at 0 (a bare scheduler's default) it runs
   in the call's step. On the hosts (1024: the app's scheduler, pycvc's `Exec`, Ariadne) it takes

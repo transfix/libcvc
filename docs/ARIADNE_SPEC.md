@@ -3793,7 +3793,11 @@ absent.
 - A full name from `state-children` starts with the scope. A program makes it relative by
   removing `(state-root-path)` and the dot after it.
 - `state-data-get` returns a value the program stored as a deep copy, octets stored there as
-  bytes, and any other host value as a data object.
+  bytes, and any other host value as a data object. An instance of a class comes back as an
+  instance of the program's own class of that name, the one the name means where the program
+  calls `state-data-get`, if that class's chain of parent names is the stored one; its fields are
+  the stored ones, and no `init` runs. Without such a class it is a dict of the fields whose
+  `__class__` is the list of class names, most-derived first.
 
 #### Writing
 
@@ -3810,9 +3814,10 @@ absent.
 - `state-delete` removes the node itself: a hole's node, not its target. An empty or absent path
   does nothing, so a program cannot remove its scope's node.
 - `state-data-set` stores nil, a bool, a number, a string or a symbol as it is, bytes as their
-  octets, and anything else as a deep copy. A closure, a native function, a generator, a future,
-  a lock form or an instance of a class, at any depth, is a `RuntimeError`, and the node is left
-  as it was. An instance of a built-in exception class is copied.
+  octets, and anything else as a deep copy. A closure, a native function, a generator, a future
+  or a lock form, at any depth, is a `RuntimeError`, and the node is left as it was. An instance
+  of a built-in exception class is copied. An instance of any other class is stored as its fields
+  and its class's chain of names, without its methods.
 - `state-set-tree`: a dict's keys and a list's indices name child nodes; a scalar is written as
   `state-set` writes it; a list's node holds its length and a dict's `""`. The subtree is
   replaced: a child the value does not name is removed. A node whose text does not change is not
@@ -3926,9 +3931,10 @@ Each reads and writes one node with no other write between: not another program,
 | `(get-priority [pid])` | `{base effective floor policy}`, or nil |
 
 - A program sees and controls only its document's processes, its mounts' included.
-- `spawn-isolated`'s `args` is copied as `state-data-set` copies a value: a closure, a native
-  function, a generator, a future, a lock form or an instance of a class (other than a built-in
-  exception class), at any depth, is a `RuntimeError`, and no process starts. Without `args` the
+- `spawn-isolated`'s `args` is copied as `state-data-set` copies a value, except that an
+  instance of a class is refused: a closure, a native function, a generator, a future, a lock
+  form or an instance of a class (other than a built-in exception class), at any depth, is a
+  `RuntimeError`, and no process starts. Without `args` the
   child has no `args` binding. Its frame budget is its own, outside its mount's. Where the
   host gives the document spawn groups ([ARIADNE.md](ARIADNE.md) 2.5) it runs in one of them,
   possibly on another thread, and has no document resources there (its `stream-open` and
