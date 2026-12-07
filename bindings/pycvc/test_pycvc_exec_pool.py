@@ -1070,10 +1070,11 @@ def test_cm04_a_parked_program_is_killed_at_its_idle_limit():
                                   idle_timeout=0.2, mode="continuous")
         try:
             pool.register_async_fn("cm04slow", lambda: time.sleep(0.6) or 6)
-            msg = _ar06_call(_error, pool.run, '(msg-recv "cm04.never")')
+            msg = _ar06_call(_error, pool.run, '(begin (msg-recv "cm04.never"))')
             assert msg is not None and "parked with no pending work" in msg, msg
             assert _ar06_call(pool.run_all, ["(cm04slow)", "(cm04slow)"]) == ["6", "6"]
-            msg = _ar06_call(_error, pool.run_all, ["(cm04slow)", '(msg-recv "cm04.never")'])
+            msg = _ar06_call(_error, pool.run_all,
+                             ["(cm04slow)", '(begin (msg-recv "cm04.never"))'])
             assert msg is not None and "parked with no pending work" in msg, msg
             assert pool.run("(+ 2 2)") == "4"
         finally:
@@ -1100,7 +1101,7 @@ def test_cm05_every_end_wakes_the_batch():
             got = [_ar06_call(_outcome, pool.run, p) for p in progs]
             print(f"  threads {threads}: {got}")
             assert got[0] == "2" and got[4] == "42" and got[5] == "4", got
-            assert got[1][0] == "dsl_error" and "cm05" in got[1][1], got
+            assert got[1][0] == "ValueError" and "cm05" in got[1][1], got
             assert got[2][0] == "parse_error", got
             assert isinstance(got[3], tuple), got
             assert _ar06_call(_outcome, pool.run_all, progs * 3) == got[1]
