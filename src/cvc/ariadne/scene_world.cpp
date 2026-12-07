@@ -2217,6 +2217,8 @@ void SceneWorld::set_deferred(bool on, std::function<void()> capture,
 
 bool SceneWorld::deferred() const { return _impl->deferred; }
 
+bool SceneWorld::anchored() const { return _impl->follower.has_value(); }
+
 std::uint64_t SceneWorld::publish_due(std::vector<std::string> *warnings) {
   impl &d = *_impl;
   sync(warnings ? warnings : &d.warnings);

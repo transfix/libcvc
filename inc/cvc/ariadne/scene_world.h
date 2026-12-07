@@ -308,6 +308,9 @@ public:
   void set_deferred(bool on, std::function<void()> capture = nullptr,
                     std::function<void()> restarted = nullptr);
   bool deferred() const;
+  // Whether follow() has anchored the world on a clock since it was built or restarted (its first
+  // call does, and runs no step). A world trace starts on an anchored world (world_trace.h).
+  bool anchored() const;
   // While deferred, on the host's thread: sync(), then the telemetry follow() leaves out when any
   // step ran since the last call, or, when none did and the host's clock held where it was, the
   // telemetry of where the world stopped, once (as follow() writes it). Returns how many ran.
