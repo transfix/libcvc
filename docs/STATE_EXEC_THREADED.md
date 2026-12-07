@@ -3536,11 +3536,16 @@ never placed on a spawn group automatically (D's `auto_spawn` is not taken; Q4).
     registry once when anything was tracked since its last collection (4.15), which only
     `cycle_stats` and `tracked_objects()` show.
 
-  The CTest legs `*_force_process_move` run the groups, router and Ariadne runtime suites whole
-  under the process knob alone, since the group knob defeats `inline_below`'s small-frame rule
-  (4.4), which GR-9 asserts ([`docs/TESTING.md`](TESTING.md)). S3c's own tests turn on both (IS-6,
-  MV-2, KO-4's forced half, ST-4, LG-3) or the process knob alone (`PoolMove.*`), and their
-  oracles' pools unset both variables.
+  The CTest legs `*_force_process_move` run the groups, router, `exec_pool` and Ariadne runtime
+  suites whole under the process knob alone, since the group knob defeats `inline_below`'s
+  small-frame rule (4.4), which GR-9 asserts ([`docs/TESTING.md`](TESTING.md)). The groups and
+  router suites each have a sentinel (`S3cF_ForcedMovesHappenExactlyUnderTheProcessKnob`: movable
+  children living well past 10 pumps, in a pool whose options leave the trigger off) that requires
+  forced moves exactly when the variable is set, so a leg that moved nothing fails. Ariadne's leg
+  moves nothing: its spawn context has a hook, so its children are not movable (S3-Q5). S3c's own
+  tests turn on both (IS-6, MV-2, KO-4's forced half, ST-4, LG-3), whose oracles' pools unset both
+  variables, or the process knob alone (`PoolMove.*`, whose unforced runs skip their checks for no
+  forced move under the variable).
 - `CVC_EXEC_VERIFY=1`: in Stage 1, the pump owner's check in the schedulers' public mutators in a
   release build (4.1; debug builds always check). Read as each scheduler is made. In Stage 3 the
   isolation walk of a movable child at its creation (S3a) and the verify pump hook's walks (S3b),

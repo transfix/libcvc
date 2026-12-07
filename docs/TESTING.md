@@ -1190,7 +1190,7 @@ status.
 | `CVC_STATE_EXEC_CHECK=1` | libcvc, as each lock manager is made | every lock manager runs `check()`, the protocol's manager-side invariants, after every operation. `state_exec_locks_test`, `state_exec_priority_test`, `ariadne_runtime_test` and `state_exec_coordinator_test` set it during static initialization; the pycvc script sets it unless the environment already does (`CVC_STATE_EXEC_CHECK=0` runs it without) |
 | `CVC_EXEC_FUZZ=<seed>` | libcvc, as each lock manager is made (the seed is the manager's) | yields at the lock protocol's points (phase L3.7; LT-4): after a manager operation and before its notifications are delivered, in a port's `post` before and after its critical section, in a home's port drain between two posts, and in a home's destruction between its port's close and its detach. At each point the manager's stream, mixed with the seed, runs on, yields, or yields for 0-50 us. The seed is decimal or `0x` hex, and any other non-empty text is hashed; unset, empty or 0 is off, and then a point costs one relaxed load. `lock_manager::set_fuzz_seed(seed)` sets it for that manager only (0: off; LT-4 sets each of its seeds on its run's manager), `fuzz_seed()` reads it, and `fuzz_hits()` counts the manager's points reached with a seed in effect. Threaded execution's S2a (S2-Q15) adds two readers of the same seed, the same draw and the same costs: each `exec_pool`, read when it is built, yields at the continuous pool's points (after `wake(g)`'s `fetch_or` and before the ready-queue mutex, between a pop and its pump, in a release before its CAS, between the eventcount's prepare and its commit, and between a host hold and its token; `pool_stats::fuzz_points` counts those reached with a seed), and each async scheduler, read as it is made, yields in every ingress post between the push and the wake, under the ingress mutex. PL-2 and CT-2 set a seed for the pools they build; any suite may be run under one (`CVC_EXEC_FUZZ=7`, say). Threaded execution's S2b adds the router's posts, with the same draw: an app's router, read when it is made, yields before each post a host's `pool.post_message` makes with the router on, and each async scheduler before each router entry it posts to another group (a send, a subscribe, a deliver, a requeue, an answer, a forward). ST-2 sets the seed while its pool and schedulers are built |
 | `CVC_EXEC_FORCE_MOVE=1` | libcvc, as each `exec_pool` is built | as `pool_options::force_move`: each group's pump on a thread other than the one that pumped it last (threaded Stage 2a). Processes stay in their groups |
-| `CVC_EXEC_FORCE_PROCESS_MOVE=1` | libcvc, as each `exec_pool` is built | as `pool_options::force_process_move`: every 10th pump of a spawn group of a set of two or more groups, a move of each movable ready process to the next group of its set (S3c; [STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.13). Either knob runs without the other. A move adds no step to the moved process and leaves it as it was, so each suite's results and step counts must not change: none asserts anything that depends on the schedule, which a move can change (`math.random`'s draws, the arrival order across senders, a lock wait's steps, where a host-timed signal lands; [STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.13). The forced-move CTest legs (below) run three suites under it |
+| `CVC_EXEC_FORCE_PROCESS_MOVE=1` | libcvc, as each `exec_pool` is built | as `pool_options::force_process_move`: every 10th pump of a spawn group of a set of two or more groups, a move of each movable ready process to the next group of its set (S3c; [STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.13). Either knob runs without the other. A move adds no step to the moved process and leaves it as it was, so each suite's results and step counts must not change: none asserts anything that depends on the schedule, which a move can change (`math.random`'s draws, the arrival order across senders, a lock wait's steps, where a host-timed signal lands; [STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.13). The forced-move CTest legs (below) run four suites under it |
 | `CVC_LOCKS_SANITIZER=1` | `state_exec_locks_test`, `state_exec_locks_model_test`, the pycvc script | the sanitizer jobs' smaller sizes, among them: the model at bound 2 and 2*10^3 random steps; LT-4 20 seeds and LT-10 2*10^3 operations; pycvc's LT-1 10^4 sections an `Exec`, LT-10 smoke about 2*10^3 sections, and PR-8's `lock_query` monitor 10^3 runs |
 | `CVC_LOCKS_MODEL_BOUND` | `state_exec_locks_model_test` | the model check's search bound. Regular: 3 in Release and 2 in Debug and under the sanitizers, with L3's own per-configuration bounds (`wide` 2 in Release; `attach`, `splitpost` and `splitpost2` 3 in Debug); `LocksModelStress`: 4 for one home, 3 for `Homes*`. The table is in tools/locks_model/README.md, "Sizes" |
 | `CVC_LOCKS_MODEL_COALESCE=1` | `LocksModelStress.Homes*` | the `+c` variants: relevel coalescing on in every two-home configuration (otherwise only `coalesce` has it, as `explore.py` sets it) |
@@ -1205,7 +1205,7 @@ and barrier can give up the core for a 10 ms quantum, and a run takes 20-30 ms t
 ### The Forced-Move Legs (CTest)
 
 Threaded execution's S3c (moves between groups; [STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md)
-4.13, 4.15) adds three CTest entries (`src/cvc/tests/CMakeLists.txt`, after the `_slice256` legs)
+4.13, 4.15) adds four CTest entries (`src/cvc/tests/CMakeLists.txt`, after the `_slice256` legs)
 that run whole suites again with `CVC_EXEC_FORCE_PROCESS_MOVE=1`, read as each pool is built.
 Under it every 10th pump of a spawn group of a set of two or more groups posts a move of each
 movable ready process to the next group of its set. A move adds no step to the moved process,
@@ -1216,18 +1216,24 @@ counts must not change (S3c's exit):
 
 | CTest name | Runs |
 |---|---|
-| `state_exec_groups_test_force_process_move` | `state_exec_groups_test`, whole |
-| `state_exec_router_test_force_process_move` | `state_exec_router_test`, whole |
-| `ariadne_runtime_test_force_process_move` | `ariadne_runtime_test`, whole, `RUN_SERIAL` as its slice-256 leg (its time caps count the wall clock) |
+| `state_exec_groups_test_force_process_move` | `state_exec_groups_test`, whole; its sentinel `Groups.S3cF_ForcedMovesHappenExactlyUnderTheProcessKnob` fails unless children moved |
+| `state_exec_router_test_force_process_move` | `state_exec_router_test`, whole; its sentinel `Router.S3cF_ForcedMovesHappenExactlyUnderTheProcessKnob` fails unless children moved |
+| `exec_pool_test_force_process_move` | `exec_pool_test`, whole; its `PoolMove` cases turn the trigger on themselves and skip their checks for no forced move under the variable |
+| `ariadne_runtime_test_force_process_move` | `ariadne_runtime_test`, whole, `RUN_SERIAL` as its slice-256 leg (its time caps count the wall clock). It moves nothing: Ariadne's spawn context has a hook, so its children are not movable (S3-Q5), and the suite builds no set of its own, so it checks only that the variable disturbs nothing |
 
 The legs run the process half alone: the group half (`CVC_EXEC_FORCE_MOVE`), which gives each pump
 to another thread and so defeats td 4.4's `inline_below` small-frame rule that GR-9 and three
 `exec_pool_test` cases assert, stays off. Each has a 1800 s timeout. They run in the build jobs'
-ctest on Linux, macOS and Windows, not in the sanitizer jobs, which run each binary once;
-`exec_pool_test` has no leg (S3.md section 5 names three suites). To run a suite under forced
-process moves locally, set the variable for the process:
+ctest on Linux, macOS and Windows, not in the sanitizer jobs, which run each binary once. Most
+spawn-set cases of these suites move nothing even under the variable (their children have a hook,
+park at once or end before their groups' 10th pumps), so the groups and router suites each have a
+sentinel: a pool built with `force_process_move` at its default, a listed set of three groups and
+movable children living well past 10 pumps of 50 steps. It asserts `pool_stats::forced_moves` and
+the set's process moves above 0 exactly when `CVC_EXEC_FORCE_PROCESS_MOVE=1`, and 0 otherwise, so a
+leg that moved nothing fails, and so does a default run that moved something. To run a suite under
+forced process moves locally, set the variable for the process:
 `CVC_EXEC_FORCE_PROCESS_MOVE=1 ./build/bin/state_exec_moves_test`, or
-`ctest --test-dir build -R _force_process_move --output-on-failure` for the three legs.
+`ctest --test-dir build -R _force_process_move --output-on-failure` for the four legs.
 
 ### The Sanitizer Jobs
 

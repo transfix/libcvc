@@ -6052,3 +6052,91 @@ TEST(Router, KO04_KillOwnerDuringForcedMoves) {
     ko4f_cell(true, 4);
   }
 }
+
+// --- S3c: the forced-move leg's sentinel (S3.md 5; td 4.13) ---
+//
+// state_exec_router_test_force_process_move runs this suite whole with
+// CVC_EXEC_FORCE_PROCESS_MOVE=1, but only RT-2 and KO-4 have movable children living past their
+// groups' 10th pumps, and nothing there reports the forced moves. This case does, so a leg in
+// which nothing moved fails here, and the default run checks the knob is off.
+
+namespace {
+
+// CVC_EXEC_FORCE_PROCESS_MOVE as exec_pool reads it when a pool is built: exactly "1" is on.
+bool s3cf_knob() {
+  const char *v = std::getenv("CVC_EXEC_FORCE_PROCESS_MOVE");
+  return v && v[0] == '1' && v[1] == '\0';
+}
+
+} // namespace
+
+// The sentinel: a pool built with pool_options' defaults for the forced moves (force_process_move
+// false, so only the variable can turn the trigger on), threads 0; a parent in a group of its own
+// (prefix "s3cfr") spawning six movable children (make_spawn_context's default) into a listed set
+// of three groups, each child busy for 400 turns of a loop and sending the parent a message every
+// 100, routed from whichever group holds it then; every group pumped 50 steps at a time, so each
+// child lives well over 10 pumps of its group. pool_stats::forced_moves and the set's process moves
+// are above 0 exactly when CVC_EXEC_FORCE_PROCESS_MOVE=1, and 0 otherwise; either way the parent
+// receives all 24 messages and every child takes the same steps.
+TEST(Router, S3cF_ForcedMovesHappenExactlyUnderTheProcessKnob) {
+  const bool knob = s3cf_knob();
+  rt_app a(rt_pool(0));
+  cvc::exec_pool &pool = a.pool();
+  rt_node parent(a.app, "s3cfr", {"s3cfr"}, "s3cfr");
+  std::unique_ptr<cvc::spawn_set> set =
+      s3b_make_set(a.app, "s3cfr", {.groups = 3, .how = cvc::spawn_set::drive::listed});
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  ASSERT_EQ(gs.size(), 3u);
+  std::vector<exec_group *> all{parent.group()};
+  all.insert(all.end(), gs.begin(), gs.end());
+  const std::string child = R"((begin (set i 0) (set n 0)
+      (while (< i 400) (begin
+        (if (= (% i 100) 99) (begin (msg-send "s3cfr.up" "tick") (set n (+ n 1))))
+        (set i (+ i 1))))
+      n))";
+  const int pid = parent.submit("(begin (for i (range 6) (spawn-isolated " + s3b_lit(child) +
+                                    ")) (set got 0) (for i (range 24) (begin (msg-recv "
+                                    "\"s3cfr.up\") (set got (+ got 1)))) got)",
+                                "", "s3cfr");
+  const auto live = [&] {
+    std::size_t n = 0;
+    for (exec_group *g : gs)
+      n += g->sched().live_processes();
+    return n;
+  };
+  const auto t0 = rt_clock::now();
+  while ((!parent.finished(pid) || live() > 0) && rt_since(t0) < kRtCeiling)
+    pool.pump_all(all, {50, kRtInf}, kRtNoDeadline);
+  ASSERT_TRUE(parent.finished(pid)) << "the parent never ended: " << parent.outcome(pid);
+  ASSERT_EQ(live(), 0u) << "a child never ended";
+  EXPECT_EQ(parent.outcome(pid), "24");
+  std::vector<std::uint64_t> steps;
+  for (exec_group *g : gs)
+    for (const process_info &i : g->sched().list_processes()) {
+      EXPECT_EQ(i.status, process_status::terminated) << "child " << i.pid;
+      steps.push_back(i.step_count);
+    }
+  ASSERT_EQ(steps.size(), 6u) << "the children's rows";
+  EXPECT_GT(steps[0], 1000u) << "a child too short to live 10 pumps of 50 steps";
+  for (std::size_t k = 1; k < steps.size(); ++k)
+    EXPECT_EQ(steps[k], steps[0]) << "a child's steps";
+  std::uint64_t moved = 0, refused = 0;
+  for (exec_group *g : gs) {
+    moved += g->sched().move_counters().moves;
+    refused += g->sched().move_counters().moves_refused;
+  }
+  const std::uint64_t forced = pool.stats().forced_moves;
+  std::printf("S3c sentinel (router): CVC_EXEC_FORCE_PROCESS_MOVE %s; %llu forced moves posted, "
+              "%llu processes moved, %llu refused; each child %llu steps\n",
+              knob ? "on" : "off", static_cast<unsigned long long>(forced),
+              static_cast<unsigned long long>(moved), static_cast<unsigned long long>(refused),
+              static_cast<unsigned long long>(steps[0]));
+  if (knob) {
+    EXPECT_GT(forced, 0u) << "CVC_EXEC_FORCE_PROCESS_MOVE=1 posted no forced move";
+    EXPECT_GT(moved, 0u) << "CVC_EXEC_FORCE_PROCESS_MOVE=1 moved no child";
+  } else {
+    EXPECT_EQ(forced, 0u) << "a forced move without CVC_EXEC_FORCE_PROCESS_MOVE=1";
+    EXPECT_EQ(moved, 0u) << "a child moved without CVC_EXEC_FORCE_PROCESS_MOVE=1";
+  }
+}

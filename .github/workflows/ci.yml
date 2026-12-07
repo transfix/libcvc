@@ -2775,9 +2775,10 @@ jobs:
   # and state_exec_stress_test (ST-4's short form: Ariadne-shaped frames over isolated documents,
   # document churn, isolated children and forced moves; its one-hour run and its 10-minute TSan
   # form are nightly, state-exec-stress.yml), which every leg runs already. The forced-move CTest
-  # legs (the groups, router and Ariadne runtime suites with CVC_EXEC_FORCE_PROCESS_MOVE=1) run in the
-  # build jobs' ctest, not here: run.sh runs each binary once. Its cases are required in all three
-  # legs: SAN_REQUIRED_S3C, appended as SAN_REQUIRED_S1A is.
+  # legs (the groups, router, exec_pool and Ariadne runtime suites with
+  # CVC_EXEC_FORCE_PROCESS_MOVE=1; the groups and router suites' sentinels fail a leg that moved
+  # nothing) run in the build jobs' ctest, not here: run.sh runs each binary once. Its cases are
+  # required in all three legs: SAN_REQUIRED_S3C, appended as SAN_REQUIRED_S1A is.
   sanitizers:
     name: sanitizers / ${{ matrix.name }}
     runs-on: ubuntu-24.04
