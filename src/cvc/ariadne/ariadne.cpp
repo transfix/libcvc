@@ -3208,6 +3208,12 @@ struct Runtime::Impl {
       int parent = -1;
     };
     std::vector<App> apps;
+    // ARIADNE_SHELL.md 4.9 (SH19) where the applications' menus go, the document's `app_menus:`:
+    // the bar (today's), none, or the menu of the bar titled app_menus_title; and whether the
+    // document's bar has that menu (else one is made for them, after the bar's menus).
+    enum class AppMenus { Bar, None, InMenu } app_menus = AppMenus::Bar;
+    std::string app_menus_title;
+    bool app_menus_host = false;
     // ARIADNE_SHELL.md 4.7, 4.14 the mounts whose contributes: adds something, in tree order (a
     // mounts: entry's after its slot), each with its composed prefix and the prefix of the document
     // that loads it: app_settings: draws their pages, SH9 their menus and right-click menus.
@@ -3225,6 +3231,9 @@ struct Runtime::Impl {
   // §5.25 the applications (loaded documents with a menubar): drawn once a frame, in the first bar
   // that is the document's own; the ones the user quit (by prefix), kept for the run.
   bool apps_drawn = false;
+  // ARIADNE_SHELL.md 4.9 (SH19) the applications an app_menu: row has placed this frame
+  std::set<std::size_t> apps_placed_;
+  void emit_hosted_apps(); // the ones not placed, in the menu that holds them
   // The first of the document's bars this frame has been drawn: the clock and the bell were its.
   bool first_bar_drawn = false;
   // This frame's applications: the plan's, with each repeated one expanded into its instances
@@ -3240,7 +3249,10 @@ struct Runtime::Impl {
   // top-level ones), in frame order, and their menus pushed on the walk in that order.
   std::vector<std::size_t> app_children(int parent) const;
   void push_app_menus(int parent);
-  void app_menu(std::size_t k); // frame_apps[k]'s menu: its entries, its nested applications, ...
+  // frame_apps[k]'s menu, titled `title` ("" its name) with `row`'s icon (an app_menu: row's, else
+  // none): its entries, its nested applications, ...
+  void app_menu(std::size_t k, const std::string &title = std::string(),
+                const Widget *row = nullptr);
   void emit_app_bar(const Widget &bar); // ... its bar's entries, its role: app menu's spliced in
   void app_commands(const WindowsMenuPlan::App &a); // ... and its commands, then its end
   std::string app_path_name(std::size_t k) const;   // "nicotina › tx.wtf"
@@ -3838,6 +3850,7 @@ struct Runtime::Impl {
   // One instance of a repeated window, as the Windows menu lists it: its title and open state.
   struct RepeatedWindow {
     std::string id, title, open_path, raise_path;
+    std::string own_title; // without its application's name before it, for its group (SH19)
   };
   std::vector<RepeatedWindow> repeated_windows(); // this frame's instances
   bool windows_menu_has_items();                  // anything to list this frame
@@ -5168,6 +5181,31 @@ void Runtime::Impl::emit_node(const Widget &w) {
   case Kind::TrayIcon: // drawn by emit_tray, after the bar's menus
     break;
 
+  case Kind::AppMenus: // ARIADNE_SHELL.md 4.9 (SH19) placed in the menu that holds them
+    if (menubar_depth > 0 && menu_depth > 0 && app_menu_depth == 0 &&
+        windows_menu.app_menus == WindowsMenuPlan::AppMenus::InMenu)
+      emit_hosted_apps();
+    break;
+
+  case Kind::AppMenu: { // ARIADNE_SHELL.md 4.9 (SH19) one application's menu while it runs
+    int k = -1;
+    if (!w.bind.empty() && menubar_depth > 0 && app_menu_depth == 0 && !apps_drawn &&
+        windows_menu.app_menus == WindowsMenuPlan::AppMenus::InMenu) {
+      const std::string id = mount_name_of(w.bind);
+      for (std::size_t j : app_children(-1))
+        if (!id.empty() && app_id_of(frame_apps[j].scope) == id && !apps_placed_.count(j))
+          k = static_cast<int>(j);
+    }
+    if (k >= 0) {
+      apps_placed_.insert(static_cast<std::size_t>(k));
+      app_menu(static_cast<std::size_t>(k),
+               is_expr(w.label) ? eval_text_or_literal(w.label) : w.label, &w);
+    } else if (tinted([&] { return menu_item_action(w); })) {
+      enqueue(w.on);
+    }
+    break;
+  }
+
   case Kind::WindowsMenu: // §5.9: placed here; outside a menubar it is only the document's setting
     if (menubar_depth > 0 && app_menu_depth == 0 && w.bdef)
       emit_windows_menu(w.label.empty() ? windows_menu.title : w.label);
@@ -5190,6 +5228,12 @@ void Runtime::Impl::emit_node(const Widget &w) {
       walk_.push_back(std::move(after));
       if (top)
         emit_contributions(menu_contributions(w.label), !w.children.empty());
+      // ARIADNE_SHELL.md 4.9 (SH19) the menu that holds the applications: theirs after its items
+      // (where its `- app_menus` has not placed them), before what is added to it.
+      if (top && app_menu_depth == 0 && current_prefix() == prefix &&
+          windows_menu.app_menus == WindowsMenuPlan::AppMenus::InMenu &&
+          w.label == windows_menu.app_menus_title)
+        push_then([this] { emit_hosted_apps(); });
       emit_children(w);
       return;
     }
@@ -7217,6 +7261,7 @@ void Runtime::Impl::render() {
                        // this is belt-and-suspenders so one bad frame can't leak into the next)
   windows_menu_drawn = false;
   apps_drawn = false;
+  apps_placed_.clear();
   first_bar_drawn = false;
   contributed_menus_drawn = false;
   reconcile_mounts();    // ARIADNE_SHELL.md 4.2 the mounts: entries opened, closed or changed
@@ -7517,6 +7562,14 @@ void Runtime::Impl::plan_windows_menu() {
           p.bell_always = w.bell_always;
         }
         break;
+      case Kind::AppMenus: // ARIADNE_SHELL.md 4.9 (SH19) outside a menubar, the document's setting
+        if (mount || in_menubar)
+          break;
+        p.app_menus = !w.bdef           ? WindowsMenuPlan::AppMenus::None
+                      : w.label.empty() ? WindowsMenuPlan::AppMenus::Bar
+                                        : WindowsMenuPlan::AppMenus::InMenu;
+        p.app_menus_title = w.label;
+        break;
       case Kind::WindowsMenu:
         if (mount) // a loaded document's Windows menu is the outer document's
           break;
@@ -7570,6 +7623,8 @@ void Runtime::Impl::plan_windows_menu() {
     if (!toggled.count(win.open_path))
       p.items.push_back(std::move(win));
   p.merged = !p.placed && bar_menus.count(p.title) != 0;
+  p.app_menus_host =
+      p.app_menus == WindowsMenuPlan::AppMenus::InMenu && bar_menus.count(p.app_menus_title) != 0;
   // §5.25 two mounts of one document share its name: each is told apart by its mount id, among
   // its siblings (ARIADNE_SHELL.md 4.9, SH19: the applications in the same application).
   const auto parent_of = [&p](const WindowsMenuPlan::App &a) {
@@ -7672,6 +7727,7 @@ std::vector<Runtime::Impl::RepeatedWindow> Runtime::Impl::repeated_windows() {
         if (windows_menu.toggled.count(r.open_path))
           continue;
         r.title = fill(w->label.empty() ? id : w->label);
+        r.own_title = r.title;
         if (!app_name.empty())
           r.title = app_name + ": " + r.title;
         out.push_back(std::move(r));
@@ -7716,18 +7772,63 @@ void Runtime::Impl::emit_windows_menu_items() {
       write<std::string>(app, raise_path, "1");
     }
   };
+  // ARIADNE_SHELL.md 4.9 (SH19) the document's own windows, then each application's under its
+  // name (dimmed), its nested ones after it.
+  struct Entry {
+    std::string id, title, open_path, raise_path;
+    int app = -1;
+  };
+  std::vector<Entry> entries;
   for (const WindowsMenuPlan::Item &it : windows_menu.items)
     if ((quit_apps.empty() || app_running(it.open_path)) && // §5.25 a quit application's come
         windows_menu_listed(it))                            // back with it
-      item(it.title, it.open_path, it.raise_path);
-  for (const RepeatedWindow &r : repeated_windows()) {
-    b.push_id(r.id.c_str()); // two instances may share a title (the label, before their names)
-    item(r.title, r.open_path, r.raise_path);
+      entries.push_back(
+          {std::string(), it.title, it.open_path, it.raise_path, innermost_app(it.open_path)});
+  for (RepeatedWindow &r : repeated_windows()) {
+    const int k = innermost_app(r.open_path);
+    entries.push_back({r.id, k >= 0 && !r.own_title.empty() ? r.own_title : r.title, r.open_path,
+                       r.raise_path, k});
+  }
+  const auto list = [&](int k) {
+    for (const Entry &e : entries)
+      if (e.app == k) {
+        if (!e.id.empty())
+          b.push_id(e.id.c_str()); // two instances may share a title (the label, before names)
+        item(e.title, e.open_path, e.raise_path);
+        if (!e.id.empty())
+          b.pop_id();
+      }
+  };
+  list(-1);
+  bool above =
+      std::any_of(entries.begin(), entries.end(), [](const Entry &e) { return e.app < 0; });
+  std::vector<std::size_t> order; // the applications, each before its nested ones
+  std::function<void(int)> visit = [&](int parent) {
+    for (std::size_t k = 0; k < frame_apps.size(); ++k)
+      if (frame_apps[k].parent == parent) {
+        order.push_back(k);
+        visit(static_cast<int>(k));
+      }
+  };
+  visit(-1);
+  for (std::size_t k : order) {
+    if (std::none_of(entries.begin(), entries.end(),
+                     [k](const Entry &e) { return e.app == static_cast<int>(k); }))
+      continue;
+    b.push_id(("##windows." + frame_apps[k].scope).c_str());
+    if (above)
+      b.separator();
+    b.begin_disabled();
+    b.menu_item_action(app_path_name(k).c_str());
+    b.end_disabled();
+    list(static_cast<int>(k));
     b.pop_id();
+    above = true;
   }
   // §5.25 the loaded documents with a menubar: ticked while running; untick to quit one, tick to
   // open it again as it was.
-  if (!frame_apps.empty()) {
+  // ... and, where no menu holds the applications (SH19), each one, ticked while it runs
+  if (!frame_apps.empty() && windows_menu.app_menus != WindowsMenuPlan::AppMenus::InMenu) {
     b.separator();
     b.text_line("Applications");
     for (std::size_t k = 0; k < frame_apps.size(); ++k) {
@@ -8070,17 +8171,49 @@ void Runtime::Impl::mirror_apps() {
 // frame, in the first bar that is the document's own. ARIADNE_SHELL.md 4.9 (SH19): only the
 // top-level applications here; a nested one is drawn in its parent's menu.
 void Runtime::Impl::emit_app_menus() {
-  if (apps_drawn || frame_apps.empty())
+  if (apps_drawn || frame_apps.empty() || windows_menu.app_menus == WindowsMenuPlan::AppMenus::None)
     return;
+  if (windows_menu.app_menus == WindowsMenuPlan::AppMenus::InMenu) {
+    // ARIADNE_SHELL.md 4.9 (SH19) the menu that holds them draws them; a bar without one gets
+    // one, here, after its menus.
+    if (windows_menu.app_menus_host || app_children(-1).empty())
+      return;
+    Backend &b = *backend;
+    b.push_id("##app_menus");
+    if (!b.begin_menu(windows_menu.app_menus_title.c_str())) {
+      b.pop_id();
+      return;
+    }
+    push_then([this] {
+      backend->end_menu();
+      backend->pop_id();
+    });
+    emit_hosted_apps();
+    return;
+  }
   apps_drawn = true;
   push_app_menus(-1);
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) in the menu that holds them (at its `- app_menus`, else after its
+// items): the top-level applications no app_menu: row placed above.
+void Runtime::Impl::emit_hosted_apps() {
+  if (apps_drawn)
+    return;
+  apps_drawn = true;
+  const std::vector<std::size_t> ks = app_children(-1);
+  for (auto k = ks.rbegin(); k != ks.rend(); ++k)
+    if (!apps_placed_.count(*k))
+      push_then([this, k = *k] { app_menu(k); });
 }
 
 std::vector<std::size_t> Runtime::Impl::app_children(int parent) const {
   std::vector<std::size_t> out;
   for (std::size_t k = 0; k < frame_apps.size(); ++k)
-    if (frame_apps[k].parent == parent && app_running(frame_apps[k].scope))
-      out.push_back(k); // a quit one is reopened from Windows > Applications
+    if (frame_apps[k].parent == parent && app_running(frame_apps[k].scope) &&
+        !(frame_apps[k].mount && frame_apps[k].mount->mount_menu == "none"))
+      out.push_back(k); // a quit one is reopened from Windows > Applications; a menu: none one
+                        // has no menu
   return out;
 }
 
@@ -8095,21 +8228,36 @@ void Runtime::Impl::push_app_menus(int parent) {
 // bar's other entries, the menus it contributes that its parent has not got (or all of them,
 // without extend.menubar), all in its scope with its functions; then its nested applications'
 // menus; then under a separator its commands.
-void Runtime::Impl::app_menu(std::size_t k) {
+void Runtime::Impl::app_menu(std::size_t k, const std::string &title, const Widget *row) {
   if (k >= frame_apps.size() || !app_running(frame_apps[k].scope))
     return;
   Backend &b = *backend;
   const WindowsMenuPlan::App &a = frame_apps[k];
-  b.push_id(("##app." + a.scope).c_str());
-  if (!b.begin_menu(a.name.c_str())) {
-    b.pop_id();
-    return;
+  // SH19 a load:'s `menu: inline`: its entries straight in its parent's menu, without its own
+  // title or commands (its parent's are its).
+  const bool inline_ = a.mount && a.mount->mount_menu == "inline" && a.parent >= 0;
+  if (!inline_) {
+    b.push_id(("##app." + a.scope).c_str());
+    const std::string shown = title.empty() ? a.name : title;
+    bool open = false;
+    if (row && (!row->button_icon.empty() || row->menu_icons) && b.capabilities().menu_icon) {
+      const MenuItemLook look = menu_look(*row, shown); // SH19 its row's icon, as SH10 drew it
+      open = !look.icon.empty() || !look.letter.empty() ? b.begin_menu_with(shown.c_str(), look)
+                                                        : b.begin_menu(shown.c_str());
+    } else {
+      open = b.begin_menu(shown.c_str());
+    }
+    if (!open) {
+      b.pop_id();
+      return;
+    }
   }
   const std::vector<const Widget *> own = own_menus_for(a);
   const bool nested = !app_children(static_cast<int>(k)).empty();
   // The walk is a stack: what is pushed last is drawn first.
-  push_then([this, k] { app_commands(frame_apps[k]); });
-  if ((a.bar && !a.bar->children.empty()) || !own.empty() || nested)
+  if (!inline_)
+    push_then([this, k] { app_commands(frame_apps[k]); });
+  if (!inline_ && ((a.bar && !a.bar->children.empty()) || !own.empty() || nested))
     push_then([this] { backend->separator(); });
   push_app_menus(static_cast<int>(k));
   if (!a.bar && own.empty()) // ARIADNE_SHELL.md 4.9 a mounts: application without a bar

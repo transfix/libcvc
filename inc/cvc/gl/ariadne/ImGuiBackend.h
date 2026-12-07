@@ -137,6 +137,7 @@ public:
   // ARIADNE_SHELL.md 4.9 an action item with its icon (a published image) or its letter tile, a
   // line tall, in the menu's icon column before the label; menu_icon_px is that line in device px.
   bool menu_item_with(const char *label, const cvc::ariadne::MenuItemLook &look) override;
+  bool begin_menu_with(const char *label, const cvc::ariadne::MenuItemLook &look) override;
   int menu_icon_px() const override;
   bool item_clicked() override; // §4.6 widget on_click: ImGui::IsItemClicked() on the last item
   bool item_hovered() override; // §4.6 widget on_hover: ImGui::IsItemHovered() on the last item

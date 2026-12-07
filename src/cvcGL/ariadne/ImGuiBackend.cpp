@@ -3099,24 +3099,14 @@ bool ImGuiBackend::menu_item_action(const char *label) {
   copy_menu(label ? label : "", true); // §5.28 only one next_item_copy gave a menu
   return clicked;
 }
-bool ImGuiBackend::menu_item_with(const char *label, const cvc::ariadne::MenuItemLook &look) {
 #ifdef CVC_ENABLE_IMGUI
-  int W = 0, H = 0;
-  const unsigned int tex = look.icon.empty() ? 0 : image_texture(look.icon.c_str(), W, H);
-  if ((tex == 0 || W <= 0 || H <= 0) && look.letter.empty())
-    return menu_item_action(label);
-  // ImGui's menu item has an icon column before the label (MenuItemEx's `icon`, a text): a run of
-  // spaces at least a line wide holds it open, and the picture is drawn over it, a line square.
+namespace {
+// ARIADNE_SHELL.md 4.9 a menu line's icon over the room held open at `at` (a line square): the
+// picture `tex` (W x H) at its own shape, else `letter` on a tile coloured by the letter, so an
+// application keeps the same one from run to run.
+void draw_menu_look(ImDrawList *dl, const ImVec2 &at, unsigned int tex, int W, int H,
+                    const std::string &letter) {
   const float h = ImGui::GetFontSize();
-  const float space = std::max(1.0f, ImGui::CalcTextSize(" ").x);
-  const std::string room(static_cast<std::size_t>(std::ceil(h / space)), ' ');
-  const ImVec2 at = ImGui::GetCursorScreenPos();
-  const bool clicked = ImGui::MenuItemEx(label, room.c_str());
-  probe_menu_item(label);
-  copy_menu(label ? label : "", true); // §5.28 as menu_item_action
-  if (!ImGui::IsItemVisible())
-    return clicked;
-  ImDrawList *dl = ImGui::GetWindowDrawList();
   const ImU32 tint = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)); // dimmed when disabled
   if (tex != 0 && W > 0 && H > 0) {
     // At its own shape, fitted in the square (an application's icon is square; a picture may not
@@ -3126,25 +3116,68 @@ bool ImGuiBackend::menu_item_with(const char *label, const cvc::ariadne::MenuIte
     const ImVec2 p = at + ImVec2((h - size.x) * 0.5f, (h - size.y) * 0.5f);
     dl->AddImage(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)), p, p + size,
                  ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), tint);
-    return clicked;
+    return;
   }
-  // No icon: the letter on a tile, its colour picked by the letter, so an application keeps the
-  // same one from run to run.
   unsigned hash = 2166136261u;
-  for (const char c : look.letter)
+  for (const char c : letter)
     hash = (hash ^ static_cast<unsigned char>(c)) * 16777619u;
   float r = 0.0f, g = 0.0f, b = 0.0f;
   ImGui::ColorConvertHSVtoRGB(static_cast<float>(hash % 360u) / 360.0f, 0.45f, 0.62f, r, g, b);
   const float inset = std::max(1.0f, std::floor(h * 0.06f));
   dl->AddRectFilled(at + ImVec2(inset, inset), at + ImVec2(h - inset, h - inset),
                     ImGui::GetColorU32(ImVec4(r, g, b, 1.0f)), h * 0.2f);
-  const ImVec2 ts = ImGui::CalcTextSize(look.letter.c_str());
+  const ImVec2 ts = ImGui::CalcTextSize(letter.c_str());
   dl->AddText(at + ImVec2((h - ts.x) * 0.5f, (h - ts.y) * 0.5f),
-              ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), look.letter.c_str());
+              ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), letter.c_str());
+}
+// A run of spaces at least a line wide: it holds a menu line's icon column open.
+std::string menu_icon_room() {
+  const float h = ImGui::GetFontSize();
+  const float space = std::max(1.0f, ImGui::CalcTextSize(" ").x);
+  return std::string(static_cast<std::size_t>(std::ceil(h / space)), ' ');
+}
+} // namespace
+#endif
+
+bool ImGuiBackend::menu_item_with(const char *label, const cvc::ariadne::MenuItemLook &look) {
+#ifdef CVC_ENABLE_IMGUI
+  int W = 0, H = 0;
+  const unsigned int tex = look.icon.empty() ? 0 : image_texture(look.icon.c_str(), W, H);
+  if ((tex == 0 || W <= 0 || H <= 0) && look.letter.empty())
+    return menu_item_action(label);
+  // ImGui's menu item has an icon column before the label (MenuItemEx's `icon`, a text): a run of
+  // spaces at least a line wide holds it open, and the picture is drawn over it, a line square.
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const bool clicked = ImGui::MenuItemEx(label, menu_icon_room().c_str());
+  probe_menu_item(label);
+  copy_menu(label ? label : "", true); // §5.28 as menu_item_action
+  if (ImGui::IsItemVisible())
+    draw_menu_look(ImGui::GetWindowDrawList(), at, tex, W, H, look.letter);
   return clicked;
 #else
   (void)look;
   return menu_item_action(label);
+#endif
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) a submenu's row with its icon, in BeginMenuEx's icon column.
+bool ImGuiBackend::begin_menu_with(const char *label, const cvc::ariadne::MenuItemLook &look) {
+#ifdef CVC_ENABLE_IMGUI
+  int W = 0, H = 0;
+  const unsigned int tex = look.icon.empty() ? 0 : image_texture(look.icon.c_str(), W, H);
+  if ((tex == 0 || W <= 0 || H <= 0) && look.letter.empty())
+    return begin_menu(label);
+  // The row's window's draw list, taken before BeginMenuEx: open, it makes the popup the window
+  // drawn into. The icon goes over the row's highlight, as menu_item_with's does.
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  ImDrawList *dl = ImGui::GetWindowDrawList();
+  const bool open = ImGui::BeginMenuEx(label, menu_icon_room().c_str());
+  probe_menu_item(label);
+  draw_menu_look(dl, at, tex, W, H, look.letter);
+  return open;
+#else
+  (void)look;
+  return begin_menu(label);
 #endif
 }
 int ImGuiBackend::menu_icon_px() const {
