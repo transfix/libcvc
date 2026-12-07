@@ -4642,11 +4642,17 @@ windows:
 - **Off the frame.** The first frame that draws the widget starts the load, and the widget shows a
   neutral placeholder of the same box until the picture arrives, so nothing moves. The fetch, the
   decode and the fit run on the app's background pool. A failure shows a darker placeholder, says
-  why in its tooltip, and is tried again after 30 s. Pictures are kept in memory per runtime, up to
-  64 MiB, and dropped once 30 s of drawing has passed without a frame that drew them. That is
-  drawing time, not the wall's: a page that draws nothing for a while (a hidden browser tab, a
-  phone put away) ages nothing, so its pictures are all still there when it draws again, never
-  fetched a second time. Two widgets that show the same URL
+  why in its tooltip, and is tried again after 30 s. Fitted pictures are kept in memory per
+  runtime, up to 64 MiB, the least recently drawn dropped beyond it, but never one drawn in the
+  last 2 s: what the screen shows stays, over the cap if it must. A picture is also dropped once
+  5 minutes of drawing have passed without a frame that drew it, so a view another covers for a
+  while (a feed under the picture viewer) has its pictures back at once. That is drawing time,
+  not the wall's: a page that draws nothing for a while (a hidden browser tab, a phone put away)
+  ages nothing, so its pictures are all still there when it draws again, never fetched a second
+  time. The decoded pictures they are fitted from (up to 2048 px) are kept to fit another box (a
+  window resized) within 64 MiB of their own, the most recently fitted from first. In a browser
+  build without threads the decodes run one a frame, between frames. Two widgets that show the
+  same URL
   share one fetch. The encoded bytes of an http(s) picture without `auth:` are also kept in the
   app's HTTP cache (§10.3), so a picture dropped here and drawn again later is decoded from the
   cache, with no request while it is fresh. `ari snapshot` and `arigl snapshot` wait for the
