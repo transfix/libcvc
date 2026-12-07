@@ -364,6 +364,34 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::mol::surface_params's widgets with no window: include it in a window"
     args: { keys: "mol_surface" }
+  - component: mol_skin_panel
+    file: mol_skin_panel.ari
+    unit: mol_skin_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::skin_params as a window"
+    args: { keys: "mol_skin", title: "Skin points from a surface", id: mol_skin_panel }
+  - component: mol_skin_params
+    file: mol_skin_panel.ari
+    unit: mol_skin_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::skin_params's widgets with no window: include it in a window"
+    args: { keys: "mol_skin" }
+  - component: mol_populate_panel
+    file: mol_populate_panel.ari
+    unit: mol_populate_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::populate_params as a window"
+    args: { keys: "mol_populate", title: "Skin points on a grid", id: mol_populate_panel }
+  - component: mol_populate_params
+    file: mol_populate_panel.ari
+    unit: mol_populate_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::populate_params's widgets with no window: include it in a window"
+    args: { keys: "mol_populate" }
   - component: mol_f2d_panel
     file: mol_f2d_panel.ari
     unit: mol_f2d_panel

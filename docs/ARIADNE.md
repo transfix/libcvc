@@ -3922,13 +3922,21 @@ scene:
   `triangles`, `area` (Å²), `volume` (Å³, where the field is at least the isovalue) and
   `isovalue`, the field `mol.ses`'s or `mol.blur`'s, a data object or a state path (`isovalue`,
   default 1.4, the SES's probe; a blur's surface is at 1; `mesh` 0 measures only, which is
-  all a build without isosurfacing can do); `(mol.f2d m points [params])` F2Dock's
+  all a build without isosurfacing can do); `(mol.skin m surface [params])` a receptor's skin
+  points from its surface ([`skin.h`](../inc/cvc/mol/skin.h), TexMol's SkinGenerator): a dict of
+  `points` (an `f2d_points`: the atoms' centres, then each vertex moved out along its normal unless
+  one taken lies within `clash_distance`), `interior` and `skin` (the counts), the surface a
+  geometry with normals or faces (`mol.surface`'s `mesh`) or a state path holding one;
+  `(mol.populate m [params])` the skin points on a grid (TexMol's AtomPopulator): the same, with
+  `boundary` (how many cells the solvent-accessible surface crosses) and `dims` (`probe_radius`,
+  `dims`, `seed`; a seed gives the same points); `(mol.f2d m points [params])` F2Dock's
   input for the molecule and its points, in memory: a dict of `f2d` (the records and their kinds,
   which `data-save` writes as `.f2d`), `molecule` (the records, which it writes as a PQR) and the
   counts `records`, `interior`, `exterior` and `skin`. The points are a data object (a `data:`
   entry `as: f2d_points`, TexMol's `.xyz`) or a list of `("I" x y z)` and `("E" x y z)`
   (`role`: `receptor` or `ligand`; `skin_radius`); `(mol.view m [params])` the view's meshes
-  (`spheres`, `sticks`, `cartoon`) and its counts. All but `mol.info` and `mol.f2d` are jobs with
+  (`spheres`, `sticks`, `cartoon`) and its counts. `mol.skin`'s and `mol.populate`'s points are
+  what `mol.f2d` takes. All but `mol.info` and `mol.f2d` are jobs with
   the `-async` and `-start` forms. `m` is a data object or the state path of one:
   `data.grl.molecule`, or a molecule node's `molecule`.
 

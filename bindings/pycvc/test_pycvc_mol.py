@@ -264,6 +264,37 @@ def test_the_surface():
         raises(RuntimeError, pycvc.surface, f)
 
 
+def test_the_skin():
+    # TexMol's own skins (tools/texmol-goldens): AtomPopulator's on a 64^3 grid, point for point.
+    pqr = pycvc.read_molecule(app, os.path.join(REPO, "examples", "data", "molecules",
+                                                "1pnx_n.pqr"))
+    g = pycvc.populate_skin(pqr, dims=[64, 64, 64], seed=1)
+    assert g.dims == [64, 64, 64] and len(g.box) == 6
+    with open(os.path.join(GOLDENS, "skin", "1pnx_n_grid64.txt")) as f:
+        words = f.read().split()
+    n = int(words[words.index("boundary") + 1])
+    start = words.index("boundary") + 2
+    assert g.boundary == [int(c) for c in words[start:start + n]]
+    k = int(words[words.index("skin") + 1])
+    assert len(g.skin) == k and len(g.points) == len(pqr.atoms) + k
+    assert g.points.points[0].interior and not g.points.points[-1].interior
+    assert pycvc.populate_skin_job(pqr, dims=[64, 64, 64], seed=1).run(budget=4096).skin == g.skin
+    raises(ValueError, pycvc.populate_skin, pqr, dims=[64, 64])
+    raises(RuntimeError, pycvc.populate_skin, pqr, dims=[2, 2, 2])
+    # From a surface: a field's mesh where this build can make one, else none to make.
+    f = pycvc.ses(app, grl, dims=[33, 33, 33])
+    if pycvc.surface_meshing_available():
+        mesh = pycvc.surface(f).mesh
+        pts = pycvc.skin_points(grl, mesh, clash_distance=1.5)
+        skin = len(pts) - len(grl.atoms)
+        assert 100 < skin < mesh.num_vertices()
+        job = pycvc.skin_points_job(grl, mesh, clash_distance=1.5)
+        assert len(job.run(budget=4096)) == len(pts)
+        r = pycvc.make_f2d(grl, pts)
+        assert r.count("skin") == skin
+    raises(ValueError, pycvc.skin_points, grl, pycvc.geometry(app), clash_distance=0)
+
+
 def test_make_f2d():
     # The goldens' points and TexMol's own files (tools/texmol-goldens), through the app's handlers.
     pqr = pycvc.read_molecule(app, os.path.join(REPO, "examples", "data", "molecules",

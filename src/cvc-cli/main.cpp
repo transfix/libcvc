@@ -62,6 +62,7 @@
 #include <cvc/mol/groups.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/ses.h>
+#include <cvc/mol/skin.h>
 #include <cvc/mol/surface.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
@@ -1608,6 +1609,99 @@ static int cmd_mol_surface(cvc::app &app, int argc, char **argv) {
     cvc::write_geometry(app, s.mesh, out);
     std::cout << "Wrote " << s.mesh.num_tris() << " triangles to " << out << "\n";
   }
+  return 0;
+}
+
+static int cmd_mol_skin(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-skin - a receptor's skin points from its surface (cvc::mol::skin_points, TexMol's "
+      "SkinGenerator)\n\n"
+      "Each vertex of the surface, moved along its normal by --probe-radius plus --band-width, "
+      "is a skin point unless one already taken lies within --clash-distance. The surface is "
+      "--surface (any geometry with normals or faces), else the molecule's SES (cvc mol-ses's "
+      "defaults) contoured at its probe radius, which needs a build with isosurfacing. Writes "
+      "TexMol's points file (.xyz: the atoms' centres as I lines, then the skin as E lines), "
+      "which cvc mol-f2d reads.\n\n"
+      "Examples:\n"
+      "  cvc mol-skin receptor.pqr receptor.xyz --surface receptor_ses.rawn\n"
+      "  cvc mol-skin receptor.pqr receptor.xyz --probe-radius 1.1 --band-width 0.6\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule")(
+      "output,o", po::value<std::string>()->required(), "output points file (.xyz)")(
+      "surface,s", po::value<std::string>(), "the surface (a geometry file)");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::skin_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::skin_params> pk =
+      cvc::params_from_options<cvc::mol::skin_params>(vm);
+  if (!pk.ok())
+    throw std::runtime_error("cvc mol-skin: " + pk.message());
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-skin");
+  cvc::geometry surface;
+  std::string from;
+  if (vm.count("surface")) {
+    from = vm["surface"].as<std::string>();
+    surface = cvc::read_geometry(app, from);
+  } else {
+    const cvc::mol::ses_params ses{};
+    cvc::mol::surface_params sp;
+    sp.isovalue = ses.probe_radius;
+    surface = cvc::mol::surface(cvc::mol::ses(app, m, ses), sp).mesh;
+    from = "its SES";
+  }
+  const cvc::mol::f2d_points pts = cvc::mol::skin_points(m, surface, pk.value);
+  const std::string out = vm["output"].as<std::string>();
+  cvc::mol::write_f2d_points(app, pts, out);
+  std::cout << "Wrote " << out << ": " << m.atoms.size() << " atoms and "
+            << pts.points.size() - m.atoms.size() << " skin points from " << from << "'s "
+            << surface.num_points() << " vertices\n";
+  return 0;
+}
+
+static int cmd_mol_populate(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-populate - a receptor's skin points on a grid (cvc::mol::populate_skin, TexMol's "
+      "AtomPopulator)\n\n"
+      "The cells of a grid over the molecule that its solvent-accessible surface (each atom "
+      "grown by --probe-radius) crosses, visited in an order --seed shuffles, each become a skin "
+      "point at the cell's centre unless one already taken lies within the probe's reach. "
+      "Writes TexMol's points file (.xyz: the atoms' centres as I lines, then the skin as E "
+      "lines), which cvc mol-f2d reads.\n\n"
+      "Example:\n"
+      "  cvc mol-populate receptor.pqr receptor.xyz --dims 64,64,64 --seed 1\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule")(
+      "output,o", po::value<std::string>()->required(), "output points file (.xyz)");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::populate_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::populate_params> pp =
+      cvc::params_from_options<cvc::mol::populate_params>(vm);
+  if (!pp.ok())
+    throw std::runtime_error("cvc mol-populate: " + pp.message());
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-populate");
+  const cvc::mol::populated_skin s = cvc::mol::populate_skin(m, pp.value);
+  const std::string out = vm["output"].as<std::string>();
+  cvc::mol::write_f2d_points(app, s.points, out);
+  std::cout << "Wrote " << out << ": " << m.atoms.size() << " atoms and " << s.skin.size()
+            << " skin points from " << s.boundary.size() << " boundary cells of a " << s.dims[0]
+            << "x" << s.dims[1] << "x" << s.dims[2] << " grid\n";
   return 0;
 }
 
@@ -4738,6 +4832,8 @@ static const command_entry commands[] = {
   {"mol-blur",       "Molecules",       "a molecule's density as a volume",                cmd_mol_blur},
   {"mol-ses",        "Molecules",       "a molecule's solvent-excluded surface field",     cmd_mol_ses},
   {"mol-surface",    "Molecules",       "a molecule's surface, its area and volume",        cmd_mol_surface},
+  {"mol-skin",       "Molecules",       "a receptor's skin points from its surface",       cmd_mol_skin},
+  {"mol-populate",   "Molecules",       "a receptor's skin points on a grid",              cmd_mol_populate},
   {"mol-f2d",        "Molecules",       "F2Dock's input file from a molecule and its points", cmd_mol_f2d},
 
   // ── Volume arithmetic ──

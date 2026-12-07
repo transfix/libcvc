@@ -1228,6 +1228,7 @@ jobs:
             ${{ runner.temp }}/texmol-goldens/check-parser
             ${{ runner.temp }}/texmol-goldens/check-ses
             ${{ runner.temp }}/texmol-goldens/check-f2d
+            ${{ runner.temp }}/texmol-goldens/check-skin
           if-no-files-found: ignore
 
   # ari in the browser (roadmap §16.4): the FTXUI terminal backend built for single-threaded wasm,
@@ -2998,7 +2999,8 @@ jobs:
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test pocket_tunnel_intrinsics_test
         secondary_structures_intrinsics_test
-        tiler_test molecule_view_test molecule_groups_test ses_test molecular_surface_test f2d_test
+        tiler_test molecule_view_test molecule_groups_test ses_test molecular_surface_test skin_test
+        f2d_test
         tiler_legacy_test tiler_intrinsics_test segmentation_test segmentation_intrinsics_test
         gradient_vector_diffusion_test critical_points_test seed_generators_test
         volume_grid_test class_surfaces_test volume_grid_segment_test volume_grid_contours_test
