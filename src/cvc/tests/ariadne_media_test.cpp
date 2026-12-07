@@ -257,6 +257,43 @@ TEST(MediaFit, ScaleIsCappedBySourceAndWidthOnlyKeepsAspect) {
       media::fit_image(cvc::image(), 10, 10, media::Fit::Cover, media::Shape::Rect).empty());
 }
 
+// fit_scale: the picture downscaled by it first (as cvc-image-worker.js makes a box's copy: a
+// little over, for rounding) fits to the raster fit_image makes from the whole picture, for a box
+// of a width and a height. (A box of a width alone takes the picture's aspect, which the copy's
+// rounding moves by a pixel: the cache fits those from the whole picture.)
+TEST(MediaFit, APictureDownscaledByTheFitScaleFitsToTheSameRaster) {
+  const cvc::image a = checker(4, 4);
+  const cvc::image src = a.resized(2048, 1536, cvc::image::resize_filter::box);
+  const cvc::image tall = a.resized(1152, 2048, cvc::image::resize_filter::box);
+  int checked = 0;
+  for (const cvc::image *s : {&src, &tall})
+    for (const auto &[bw, bh] :
+         {std::pair{360, 270}, {480, 270}, {300, 300}, {1600, 1000}, {48, 48}, {640, 120}})
+      for (const media::Fit fit : {media::Fit::Contain, media::Fit::Cover, media::Fit::Fill}) {
+        const double k = media::fit_scale(s->width(), s->height(), bw, bh, fit);
+        ASSERT_GT(k, 0.0);
+        ASSERT_LE(k, 1.0);
+        const cvc::image whole = media::fit_image(*s, bw, bh, fit, media::Shape::Rect);
+        if (k > 0.7)
+          continue; // the copy would not be much smaller: the worker makes none
+        const int w = std::min(s->width(), int(std::ceil(s->width() * k * 1.01)) + 2);
+        const int h = std::min(s->height(), int(std::ceil(s->height() * k * 1.01)) + 2);
+        const cvc::image copy = media::fit_image(s->resized(w, h, cvc::image::resize_filter::box),
+                                                 bw, bh, fit, media::Shape::Rect);
+        EXPECT_EQ(copy.width(), whole.width())
+            << s->width() << " " << bw << "x" << bh << " " << static_cast<int>(fit);
+        EXPECT_EQ(copy.height(), whole.height())
+            << s->width() << " " << bw << "x" << bh << " " << static_cast<int>(fit);
+        ++checked;
+      }
+  EXPECT_GT(checked, 20);
+  // A box the picture doesn't fill: not downscaled at all.
+  EXPECT_EQ(media::fit_scale(100, 80, 400, 300, media::Fit::Cover), 1.0);
+  EXPECT_EQ(media::fit_scale(100, 80, 400, 0, media::Fit::Contain), 1.0);
+  // Width only: the raster is twice the box's width.
+  EXPECT_DOUBLE_EQ(media::fit_scale(2048, 1536, 120, 0, media::Fit::Contain), 240.0 / 2048);
+}
+
 TEST(MediaFit, PlaceholderHasTheBoxAspect) {
   const cvc::image p = media::placeholder_image(160, 90, media::Shape::Rect, false);
   EXPECT_NEAR(double(p.width()) / p.height(), 160.0 / 90.0, 0.1);
@@ -2149,6 +2186,66 @@ TEST(MediaDecode, AnimatedGifAndWebpKeepTheirFrames) {
   const cvc::image_animation w =
       cvc::decode_image_animation(webp.data(), webp.size(), cvc::image_decode_limits{}, &why);
   EXPECT_GE(w.frames.size(), 1u) << why; // every frame with libwebpdemux, else the first
+}
+
+// read_image_header: what a browser build hands the page to decode (createImageBitmap) is held to
+// the same limits, from the header alone; an animation stays with stb and libwebp, which keep its
+// frames.
+TEST(MediaDecode, TheHeaderSaysTheFormatSizeAndAnimationWithinTheLimits) {
+  const cvc::image src = checker(16, 8);
+  for (const auto &[ext, format] :
+       {std::pair<const char *, const char *>{"png", "png"}, {"jpg", "jpeg"}, {"bmp", "bmp"}}) {
+    const std::string bytes = encode(src, ext);
+    cvc::image_header h;
+    std::string why;
+    ASSERT_TRUE(cvc::read_image_header(bytes.data(), bytes.size(), {}, &h, &why)) << ext << why;
+    EXPECT_EQ(h.format, format);
+    EXPECT_EQ(h.width, 16) << ext;
+    EXPECT_EQ(h.height, 8) << ext;
+    EXPECT_FALSE(h.animated) << ext;
+  }
+  cvc::image_header h;
+  ASSERT_TRUE(cvc::read_image_header(kGif1x1.data(), kGif1x1.size(), {}, &h));
+  EXPECT_EQ(h.format, "gif");
+  EXPECT_FALSE(h.animated);
+  const std::string gif = media_file("anim.gif");
+  ASSERT_TRUE(cvc::read_image_header(gif.data(), gif.size(), {}, &h));
+  EXPECT_TRUE(h.animated);
+  EXPECT_EQ(h.width, 24);
+
+  // Refused on the grounds decode_image refuses them, with its reasons.
+  std::string png = encode(checker(8, 8), "png");
+  png[16] = 0, png[17] = 0, png[18] = 0x4e, png[19] = 0x20; // IHDR width = 20000
+  std::string why, decode_why;
+  EXPECT_FALSE(cvc::read_image_header(png.data(), png.size(), {}, &h, &why));
+  EXPECT_TRUE(cvc::decode_image(png.data(), png.size(), &decode_why).empty());
+  EXPECT_EQ(why, decode_why);
+  cvc::image_decode_limits small;
+  small.max_bytes = 10;
+  const std::string ok = encode(checker(8, 8), "png");
+  EXPECT_FALSE(cvc::read_image_header(ok.data(), ok.size(), small, &h, &why));
+  EXPECT_NE(why.find("too large"), std::string::npos) << why;
+  small = {};
+  small.max_side = 4;
+  EXPECT_FALSE(cvc::read_image_header(ok.data(), ok.size(), small, &h, &why));
+  EXPECT_NE(why.find("too large"), std::string::npos) << why;
+  EXPECT_FALSE(cvc::read_image_header(ok.data(), 12, {}, &h, &why)); // cut inside the header
+  EXPECT_NE(why.find("png:"), std::string::npos) << why;
+  EXPECT_FALSE(cvc::read_image_header("hello, world", 12, {}, &h, &why));
+  EXPECT_FALSE(cvc::read_image_header(nullptr, 0, {}, &h, &why));
+  // A TIFF only decode_image knows (through ImageMagick): not a header this reads.
+  const std::string tiff("II*\0\x08\0\0\0", 8);
+  EXPECT_FALSE(cvc::read_image_header(tiff.data(), tiff.size(), {}, &h, &why));
+
+  if (!cvc::have_webp_decoder())
+    GTEST_SKIP() << "no WebP decoder";
+  ASSERT_TRUE(cvc::read_image_header(kWebp1x1.data(), kWebp1x1.size(), {}, &h, &why)) << why;
+  EXPECT_EQ(h.format, "webp");
+  EXPECT_EQ(h.width, 1);
+  EXPECT_FALSE(h.animated);
+  const std::string webp = media_file("anim.webp");
+  ASSERT_TRUE(cvc::read_image_header(webp.data(), webp.size(), {}, &h, &why)) << why;
+  EXPECT_TRUE(h.animated);
 }
 
 TEST(MediaAnimated, TheWidgetShowsTheFramesOnTheClock) {
