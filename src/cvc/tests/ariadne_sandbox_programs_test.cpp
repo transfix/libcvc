@@ -15,6 +15,7 @@
 //   - its init: and on_tick: run there, and nothing of it runs in the shell's process;
 //   - every SH12 refusal holds out of process with the same text as in process;
 //   - a granted verb works, and a withdrawn one refuses at its next call; has? follows at once;
+//   - a granted data-load is checked as in process (#1758's URI and format checks, same text);
 //   - each quantity of the call gate refuses its excess;
 //   - (ps) is confined in it, and merged into the shell's; the shell's (kill) stops its process;
 //   - a busy loop leaves the shell's frame time unchanged and posts the notice;
@@ -30,6 +31,7 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/data.h> // DataStore: what a granted data-load bound
 #include <cvc/ariadne/files.h> // picked_files: a picked file's handle
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox.h>
@@ -378,6 +380,45 @@ TEST_F(Programs, AGrantedVerbWorksAndAWithdrawnOneRefusesAtItsNextCall) {
   EXPECT_TRUE(contains(how, "PermissionError: notify-list: a sandboxed document (" + who.principal))
       << how;
   EXPECT_EQ(val(s.app, s.sub + ".has_after"), "false") << "has? followed the withdrawal";
+}
+
+// A granted (data-load) is checked out of process as in process (#1758): its call comes back to the
+// shell, whose data-load refuses a URI outside its directory and a format off the list with the
+// same text, binds nothing for them, and loads one on the list.
+TEST_F(Programs, AGrantedDataLoadIsCheckedOutOfProcessAsInProcess) {
+  write_doc(dir, "secret.json", "{}");
+  write_doc(dir, "apps/m.vtk", "# vtk DataFile Version 3.0\n");
+  write_doc(dir, "apps/t.json", "{\"a\": 1}");
+  const std::vector<std::string> programs = {
+      "(data-load \"out\" \"../secret.json\")",
+      "(data-load \"vtk\" \"m.vtk\")",
+      "(data-load \"t\" \"t.json\")",
+  };
+  const auto outcomes = [&](bool own) {
+    Shell s(dir, own, {"data-load"});
+    s.load();
+    EXPECT_TRUE(s.open()) << s.status() << ": " << s.error();
+    EXPECT_EQ(bool(s.process()), own);
+    std::vector<std::string> out;
+    for (const std::string &p : programs)
+      out.push_back(s.run(p));
+    const std::shared_ptr<ca::DataStore> data = ca::DataStore::of(s.app);
+    EXPECT_TRUE(data->resolve(s.sub + ".data.out").empty()) << "nothing was bound";
+    EXPECT_TRUE(data->resolve(s.sub + ".data.vtk").empty()) << "nothing was bound";
+    EXPECT_TRUE(data->wait(s.sub + ".data.t", 10))
+        << (own ? "out of" : "in")
+        << " process, the one on the list loads: " << val(s.app, s.sub + ".data.t.status") << " "
+        << val(s.app, s.sub + ".data.t.error");
+    return out;
+  };
+  const std::vector<std::string> in = outcomes(false), out = outcomes(true);
+  ASSERT_EQ(in.size(), out.size());
+  for (std::size_t i = 0; i < in.size(); ++i)
+    EXPECT_EQ(in[i], out[i]) << programs[i];
+  EXPECT_TRUE(contains(out[0], "PermissionError: data-load: ")) << out[0];
+  EXPECT_TRUE(contains(out[0], "outside its own directory")) << out[0];
+  EXPECT_TRUE(contains(out[1], "'m.vtk' is a .vtk file")) << out[1];
+  EXPECT_EQ(out[2], "") << "the one on the list is called";
 }
 
 // 4.5 the call gate's checks, each refusing its excess.
