@@ -1,0 +1,191 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// A pretrained walking policy for the Unitree G1 humanoid, evaluated in C++ (docs/MUJOCO.md,
+// "Walking"). It turns velocity commands (vx, vy, wz: forward m/s, left m/s and yaw rate rad/s,
+// in the robot's heading frame) into joint position targets at 50 Hz for PD servos.
+//
+//   cvc::physics::g1_walk_controller c;      // ramps, an integral term, the policy
+//   c.set_command(0.5, 0.0, 0.3);
+//   every 20 ms: robot.command(c.control(observation));  // 29 targets, then 10 steps of 2 ms
+//
+// The policy is unitreerobotics/unitree_rl_gym's G1 (deploy/pre_train/g1/motion.pt @ 276801e4,
+// BSD-3-Clause; its notice is beside its weights in src/cvc/physics/g1_rlgym_weights.cpp): an LSTM
+// of 64 units over 47 inputs, then a 32-unit ELU layer, driving the 12 leg joints. The waist and
+// the arms are held at their stand pose. The controller around it is mujoco-characters' (mjchar
+// 0.2.0, `mjchar.locomotion.Walker`): commands are clipped to what the policy tracks and ramped,
+// and an integral term on the low-passed tracking error is added, so the walk tracks to a few cm/s.
+// The same arithmetic as mjchar's numpy, checked step by step against a trace of it
+// (physics_g1_walk_test, src/cvc/tests/data/g1_rlgym_walk_trace.json, to 1e-9 rad).
+//
+// cvc::physics::g1_walker (g1_walker.h) runs it on the Menagerie's G1 in a mujoco_robot.
+//
+// Build: the weights are compiled in with CVC_WITH_MUJOCO only. Without it available() is false and
+// the constructors throw cvc::unsupported_exception; the free functions still work.
+//
+// State: the policy's memory (the LSTM's state and its last action) and the controller's (the ramp
+// and the integral term) are plain members, so copying a controller is a snapshot and two
+// controllers share nothing. The weights are constants. Nothing here is MuJoCo's.
+
+#ifndef __CVC_PHYSICS_WALK_POLICY_H__
+#define __CVC_PHYSICS_WALK_POLICY_H__
+
+#include <array>
+#include <cstdint>
+#include <cvc/physics/types.h>
+
+namespace cvc {
+namespace physics {
+
+// The G1's 29 joints in the MuJoCo Menagerie's order (unitree_g1/g1.xml), which is the Unitree
+// SDK's motor order: left leg (hip pitch, roll, yaw, knee, ankle pitch, roll), right leg, waist
+// (yaw, roll, pitch), left arm (shoulder pitch, roll, yaw, elbow, wrist roll, pitch, yaw), right
+// arm.
+constexpr int g1_joint_count = 29;
+constexpr int g1_leg_joint_count = 12;
+using g1_joints = std::array<double, g1_joint_count>;
+using g1_legs = std::array<double, g1_leg_joint_count>;
+
+// Joint i's name in the Menagerie's G1 ("left_hip_pitch_joint", ...); its actuator has the same
+// name. Null for i out of range.
+const char *g1_joint_name(int i);
+
+// What a walking controller reads from the robot at the start of a control period.
+struct walk_observation {
+  // The pelvis's rotation, world from pelvis, row-major (MuJoCo's xmat).
+  std::array<double, 9> pelvis_rotation{1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+  vec3 pelvis_velocity; // world axes, m/s (a free joint's linear velocity)
+  vec3 pelvis_spin;     // pelvis axes, rad/s (a free joint's angular velocity)
+  g1_joints q{};        // joint angles, rad
+  g1_joints dq{};       // joint speeds, rad/s
+};
+
+// The pelvis's heading: the yaw of its x axis about +z, from +x (rad).
+double walk_heading(const walk_observation &o);
+// The pelvis's velocity in the heading frame: forward m/s, left m/s, and its yaw rate about the
+// world's z (rad/s).
+vec3 walk_velocity(const walk_observation &o);
+// Gravity's direction (a unit vector) in pelvis axes.
+vec3 walk_gravity(const walk_observation &o);
+// The world-axes pelvis rotation as a row-major matrix, from a unit quaternion (w, x, y, z).
+std::array<double, 9> walk_rotation(const quat &q);
+
+// The servos a policy was trained with, per joint (g1 order).
+struct walk_servo {
+  g1_joints kp{};             // N m / rad
+  g1_joints kd{};             // N m s / rad
+  g1_joints pose{};           // the stand pose, and the target of joints the policy does not drive
+  double armature = 0.0;      // kg m^2, every joint
+  double frictionloss = 0.0;  // N m, every joint
+  bool clamp_targets = false; // whether targets are held to the joints' ranges
+};
+
+// unitree_rl_gym's G1 policy. Each control period it observes (47 numbers) the pelvis's spin x
+// 0.25, gravity in pelvis axes, the command x (2, 2, 0.25), the leg angles less their stand pose,
+// the leg speeds x 0.05, its own last action, and the sine and cosine of a 0.8 s gait clock; its
+// action (12) x 0.25 plus the stand pose is the legs' targets.
+class g1_walk_policy {
+public:
+  static constexpr int inputs = 47;
+  static constexpr int units = 64;               // the LSTM's
+  static constexpr int hidden = 32;              // the ELU layer's
+  static constexpr double control_period = 0.02; // s, 50 Hz
+  static constexpr double physics_step = 0.002;  // s, the step it was trained at
+  static constexpr double action_scale = 0.25;
+  static constexpr double gait_period = 0.8; // s
+
+  // Whether this build has the weights (CVC_WITH_MUJOCO).
+  static bool available();
+  // The servos it was trained with: kp 100/100/100/150/40/40 and kd 2/2/2/4/2/2 per leg (hip pitch,
+  // roll, yaw, knee, ankle pitch, roll); the waist held at kp 200, kd 5 and the arms at kp 40, kd
+  // 2, since its model had them rigid; armature 0.01, no joint friction, targets not clamped.
+  static const walk_servo &servo();
+  // The commands it tracks on the Menagerie's G1 (mjchar's limits, inside its training's +-1):
+  // vx -0.8 to 1.0 m/s, vy -0.5 to 0.5 m/s, wz -1 to 1 rad/s.
+  static vec3 command_min();
+  static vec3 command_max();
+
+  // Throws cvc::unsupported_exception without the weights.
+  g1_walk_policy();
+  // Its memory back to zero: the LSTM's state and the last action.
+  void reset();
+  // One control period: the 12 leg joints' targets (rad, g1 order) for the robot observed in `o`,
+  // given the command it is to track (vx, vy, wz, heading frame) and the time since reset at the
+  // end of this period's physics (s), which drives the gait clock.
+  g1_legs act(const walk_observation &o, const vec3 &command, double t);
+  // The last action (before scaling), as it observes it next period.
+  const g1_legs &last_action() const { return _last; }
+  // A 64-bit FNV-1a digest of its memory (the LSTM's state and the last action, their bits),
+  // continuing from `seed`: equal for equal memories.
+  std::uint64_t digest(std::uint64_t seed = 14695981039346656037ull) const;
+
+private:
+  std::array<double, units> _h{}, _c{};
+  g1_legs _last{};
+};
+
+// How fast the tracked command may follow the one asked for, per second (vx, vy, wz): a step in
+// the command becomes a ramp.
+struct walk_limits {
+  vec3 accel{1.5, 1.5, 3.0};
+};
+
+// The integral term: ki times the integral of (command - measured), per axis, clamped, added to
+// the command the policy sees. The measured velocity is low-passed over tau, since the pelvis sways
+// and twists with every step, and the error is clipped so that a push (large and brief) does not
+// wind the integral up. Without it g1-rlgym drifts 0.12 m/s at a zero command and turns 10 to 30 %
+// slow.
+struct walk_correction {
+  bool enabled = true;
+  vec3 ki{0.8, 0.8, 1.2};
+  vec3 clamp{0.3, 0.3, 0.5};
+  double tau = 0.4; // s
+  vec3 error_clip{0.25, 0.25, 0.3};
+};
+
+// The policy with mjchar's controller around it, for 29 servos.
+class g1_walk_controller {
+public:
+  // Throws cvc::unsupported_exception without the weights.
+  explicit g1_walk_controller(const walk_limits &limits = {},
+                              const walk_correction &correction = {});
+  // Back to the start: the policy's memory, the commands, the integral term and the clock.
+  void reset();
+  // Ask for a velocity (heading frame), clipped to the policy's range; returns what was kept.
+  vec3 set_command(double vx, double vy, double wz);
+  // One control period, before its physics: every joint's target (rad), the legs' from the policy
+  // and the rest at the stand pose. Advances the clock by one period.
+  g1_joints control(const walk_observation &o);
+
+  vec3 target() const { return _target; }           // asked for, clipped
+  vec3 command() const { return _command; }         // the ramp's, toward the target
+  vec3 policy_command() const { return _fed; }      // what the policy got last period
+  vec3 correction() const { return _bias; }         // the integral term now
+  std::int64_t periods() const { return _periods; } // control periods since reset
+  const g1_walk_policy &policy() const { return _policy; }
+  const walk_limits &limits() const { return _limits; }
+  const walk_correction &correction_options() const { return _correction; }
+  // A digest of its state (the policy's memory, the commands, the integral term, the clock), as
+  // g1_walk_policy::digest: what a snapshot of a world holding it can hash.
+  std::uint64_t digest(std::uint64_t seed = 14695981039346656037ull) const;
+
+private:
+  g1_walk_policy _policy;
+  walk_limits _limits;
+  walk_correction _correction;
+  vec3 _target, _command, _fed, _bias, _filtered;
+  bool _have_filtered = false;
+  std::int64_t _periods = 0;
+};
+
+} // namespace physics
+} // namespace cvc
+
+#endif // __CVC_PHYSICS_WALK_POLICY_H__

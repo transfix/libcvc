@@ -1,0 +1,302 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// cvc::physics::g1_walk_policy and g1_walk_controller (walk_policy.h): mujoco-characters'
+// mjchar.locomotion (0.2.0) RlGymG1, Corrector and Walker.control, in the same order of operations,
+// in double precision over the float32 weights, as mjchar's numpy runs them.
+
+#include "g1_rlgym_weights.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cvc/core/exception.h>
+#include <cvc/physics/walk_policy.h>
+
+namespace cvc {
+namespace physics {
+
+namespace {
+
+constexpr const char *kJointNames[g1_joint_count] = {
+    "left_hip_pitch_joint",      "left_hip_roll_joint",        "left_hip_yaw_joint",
+    "left_knee_joint",           "left_ankle_pitch_joint",     "left_ankle_roll_joint",
+    "right_hip_pitch_joint",     "right_hip_roll_joint",       "right_hip_yaw_joint",
+    "right_knee_joint",          "right_ankle_pitch_joint",    "right_ankle_roll_joint",
+    "waist_yaw_joint",           "waist_roll_joint",           "waist_pitch_joint",
+    "left_shoulder_pitch_joint", "left_shoulder_roll_joint",   "left_shoulder_yaw_joint",
+    "left_elbow_joint",          "left_wrist_roll_joint",      "left_wrist_pitch_joint",
+    "left_wrist_yaw_joint",      "right_shoulder_pitch_joint", "right_shoulder_roll_joint",
+    "right_shoulder_yaw_joint",  "right_elbow_joint",          "right_wrist_roll_joint",
+    "right_wrist_pitch_joint",   "right_wrist_yaw_joint"};
+
+// unitree_rl_gym's G1: the legs' stand pose and gains, per leg.
+constexpr double kLegPose[6] = {-0.1, 0.0, 0.0, 0.3, -0.2, 0.0};
+constexpr double kLegKp[6] = {100.0, 100.0, 100.0, 150.0, 40.0, 40.0};
+constexpr double kLegKd[6] = {2.0, 2.0, 2.0, 4.0, 2.0, 2.0};
+
+constexpr walk_servo make_servo() {
+  walk_servo s;
+  for (int i = 0; i < g1_joint_count; ++i) {
+    if (i < g1_leg_joint_count) {
+      s.kp[i] = kLegKp[i % 6];
+      s.kd[i] = kLegKd[i % 6];
+      s.pose[i] = kLegPose[i % 6];
+    } else if (i < 15) { // the waist: rigid in the policy's model
+      s.kp[i] = 200.0;
+      s.kd[i] = 5.0;
+    } else { // the arms
+      s.kp[i] = 40.0;
+      s.kd[i] = 2.0;
+    }
+  }
+  s.armature = 0.01;
+  s.frictionloss = 0.0;
+  s.clamp_targets = false;
+  return s;
+}
+
+// constexpr, so read-only data rather than a dynamically initialised (writable) object.
+constexpr walk_servo kServo = make_servo();
+
+double clip(double x, double lo, double hi) { return std::min(std::max(x, lo), hi); }
+
+#ifdef CVC_WITH_MUJOCO
+constexpr double kPi = 3.14159265358979323846;
+double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+double elu(double x) { return x > 0.0 ? x : std::expm1(std::min(x, 0.0)); }
+#endif
+
+// 64-bit FNV-1a over an object's bytes.
+template <class T> std::uint64_t fnv(std::uint64_t h, const T &x) {
+  const unsigned char *p = reinterpret_cast<const unsigned char *>(&x);
+  for (std::size_t i = 0; i < sizeof(T); ++i) {
+    h ^= p[i];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+void require_weights() {
+  if (!g1_walk_policy::available())
+    throw cvc::unsupported_exception("cvc::physics::g1_walk_policy: this libcvc was built without "
+                                     "the G1 walking policy's weights (CVC_WITH_MUJOCO)");
+}
+
+} // namespace
+
+const char *g1_joint_name(int i) { return i >= 0 && i < g1_joint_count ? kJointNames[i] : nullptr; }
+
+double walk_heading(const walk_observation &o) {
+  const auto &R = o.pelvis_rotation;
+  return std::atan2(R[3], R[0]);
+}
+
+vec3 walk_velocity(const walk_observation &o) {
+  const auto &R = o.pelvis_rotation;
+  const double h = walk_heading(o);
+  const double c = std::cos(h), s = std::sin(h);
+  const vec3 &v = o.pelvis_velocity, &w = o.pelvis_spin;
+  return {c * v.x + s * v.y, -s * v.x + c * v.y, R[6] * w.x + R[7] * w.y + R[8] * w.z};
+}
+
+vec3 walk_gravity(const walk_observation &o) {
+  const auto &R = o.pelvis_rotation;
+  return {-R[6], -R[7], -R[8]};
+}
+
+std::array<double, 9> walk_rotation(const quat &q) {
+  const double w = q.w, x = q.x, y = q.y, z = q.z;
+  return {1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - w * z),       2.0 * (x * z + w * y),
+          2.0 * (x * y + w * z),       1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - w * x),
+          2.0 * (x * z - w * y),       2.0 * (y * z + w * x),       1.0 - 2.0 * (x * x + y * y)};
+}
+
+// --- g1_walk_policy ------------------------------------------------------------------------------
+
+bool g1_walk_policy::available() {
+#ifdef CVC_WITH_MUJOCO
+  return true;
+#else
+  return false;
+#endif
+}
+
+const walk_servo &g1_walk_policy::servo() { return kServo; }
+vec3 g1_walk_policy::command_min() { return {-0.8, -0.5, -1.0}; }
+vec3 g1_walk_policy::command_max() { return {1.0, 0.5, 1.0}; }
+
+g1_walk_policy::g1_walk_policy() { require_weights(); }
+
+void g1_walk_policy::reset() {
+  _h.fill(0.0);
+  _c.fill(0.0);
+  _last.fill(0.0);
+}
+
+g1_legs g1_walk_policy::act(const walk_observation &o, const vec3 &cmd, double t) {
+  g1_legs out{};
+#ifdef CVC_WITH_MUJOCO
+  using namespace detail;
+  const double ph = 2.0 * kPi * (std::fmod(t, gait_period) / gait_period);
+  const vec3 g = walk_gravity(o);
+  std::array<double, inputs> x;
+  x[0] = o.pelvis_spin.x * 0.25;
+  x[1] = o.pelvis_spin.y * 0.25;
+  x[2] = o.pelvis_spin.z * 0.25;
+  x[3] = g.x;
+  x[4] = g.y;
+  x[5] = g.z;
+  x[6] = cmd.x * 2.0;
+  x[7] = cmd.y * 2.0;
+  x[8] = cmd.z * 0.25;
+  for (int j = 0; j < g1_leg_joint_count; ++j) {
+    x[9 + j] = o.q[j] - kServo.pose[j];
+    x[21 + j] = o.dq[j] * 0.05;
+    x[33 + j] = _last[j];
+  }
+  x[45] = std::sin(ph);
+  x[46] = std::cos(ph);
+
+  // The LSTM: gates = x Wi + h Wh + b, in the order i, f, g, o.
+  constexpr int G = 4 * units;
+  std::array<double, G> a{}, b{};
+  for (int i = 0; i < inputs; ++i) {
+    const float *w = g1_rlgym_lstm_wi + i * G;
+    for (int k = 0; k < G; ++k)
+      a[k] += x[i] * static_cast<double>(w[k]);
+  }
+  for (int i = 0; i < units; ++i) {
+    const float *w = g1_rlgym_lstm_wh + i * G;
+    for (int k = 0; k < G; ++k)
+      b[k] += _h[i] * static_cast<double>(w[k]);
+  }
+  for (int k = 0; k < G; ++k)
+    a[k] = a[k] + b[k] + static_cast<double>(g1_rlgym_lstm_b[k]);
+  for (int u = 0; u < units; ++u) {
+    const double ig = a[u], fg = a[units + u], gg = a[2 * units + u], og = a[3 * units + u];
+    _c[u] = sigmoid(fg) * _c[u] + sigmoid(ig) * std::tanh(gg);
+    _h[u] = sigmoid(og) * std::tanh(_c[u]);
+  }
+
+  // Linear(64, 32), ELU, Linear(32, 12).
+  std::array<double, hidden> y{};
+  for (int i = 0; i < units; ++i) {
+    const float *w = g1_rlgym_mlp0_w + i * hidden;
+    for (int k = 0; k < hidden; ++k)
+      y[k] += _h[i] * static_cast<double>(w[k]);
+  }
+  for (int k = 0; k < hidden; ++k)
+    y[k] = elu(y[k] + static_cast<double>(g1_rlgym_mlp0_b[k]));
+  g1_legs z{};
+  for (int i = 0; i < hidden; ++i) {
+    const float *w = g1_rlgym_mlp1_w + i * g1_leg_joint_count;
+    for (int k = 0; k < g1_leg_joint_count; ++k)
+      z[k] += y[i] * static_cast<double>(w[k]);
+  }
+  for (int k = 0; k < g1_leg_joint_count; ++k) {
+    _last[k] = z[k] + static_cast<double>(g1_rlgym_mlp1_b[k]);
+    out[k] = _last[k] * action_scale + kServo.pose[k];
+  }
+#else
+  (void)o;
+  (void)cmd;
+  (void)t;
+#endif
+  return out;
+}
+
+std::uint64_t g1_walk_policy::digest(std::uint64_t h) const {
+  h = fnv(h, _h);
+  h = fnv(h, _c);
+  return fnv(h, _last);
+}
+
+// --- g1_walk_controller --------------------------------------------------------------------------
+
+g1_walk_controller::g1_walk_controller(const walk_limits &limits, const walk_correction &correction)
+    : _limits(limits), _correction(correction) {
+  if (!std::isfinite(limits.accel.x) || !std::isfinite(limits.accel.y) ||
+      !std::isfinite(limits.accel.z) || limits.accel.x < 0.0 || limits.accel.y < 0.0 ||
+      limits.accel.z < 0.0)
+    throw cvc::physics_error("g1_walk_controller: the command's rates must be finite and >= 0");
+  if (correction.enabled && !(correction.tau > 0.0 && std::isfinite(correction.tau)))
+    throw cvc::physics_error("g1_walk_controller: the correction's tau must be finite and > 0");
+}
+
+void g1_walk_controller::reset() {
+  _policy.reset();
+  _target = _command = _fed = _bias = _filtered = vec3{};
+  _have_filtered = false;
+  _periods = 0;
+}
+
+vec3 g1_walk_controller::set_command(double vx, double vy, double wz) {
+  if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(wz))
+    throw cvc::physics_error("g1_walk_controller: the command must be finite");
+  const vec3 lo = g1_walk_policy::command_min(), hi = g1_walk_policy::command_max();
+  _target = {clip(vx, lo.x, hi.x), clip(vy, lo.y, hi.y), clip(wz, lo.z, hi.z)};
+  return _target;
+}
+
+std::uint64_t g1_walk_controller::digest(std::uint64_t h) const {
+  h = _policy.digest(h);
+  for (const vec3 *v : {&_target, &_command, &_fed, &_bias, &_filtered}) {
+    h = fnv(h, v->x);
+    h = fnv(h, v->y);
+    h = fnv(h, v->z);
+  }
+  h = fnv(h, static_cast<std::uint8_t>(_have_filtered));
+  return fnv(h, _periods);
+}
+
+g1_joints g1_walk_controller::control(const walk_observation &o) {
+  const double dt = g1_walk_policy::control_period;
+  // The ramp toward the target.
+  const vec3 &acc = _limits.accel;
+  const double sx = acc.x * dt, sy = acc.y * dt, sz = acc.z * dt;
+  _command.x += clip(_target.x - _command.x, -sx, sx);
+  _command.y += clip(_target.y - _command.y, -sy, sy);
+  _command.z += clip(_target.z - _command.z, -sz, sz);
+
+  vec3 cmd = _command;
+  if (_correction.enabled) {
+    const walk_correction &k = _correction;
+    const vec3 m = walk_velocity(o);
+    const double a = std::min(1.0, dt / k.tau);
+    if (!_have_filtered) {
+      _filtered = m;
+      _have_filtered = true;
+    } else {
+      _filtered = {_filtered.x + a * (m.x - _filtered.x), _filtered.y + a * (m.y - _filtered.y),
+                   _filtered.z + a * (m.z - _filtered.z)};
+    }
+    const vec3 e{clip(cmd.x - _filtered.x, -k.error_clip.x, k.error_clip.x),
+                 clip(cmd.y - _filtered.y, -k.error_clip.y, k.error_clip.y),
+                 clip(cmd.z - _filtered.z, -k.error_clip.z, k.error_clip.z)};
+    _bias = {clip(_bias.x + k.ki.x * e.x * dt, -k.clamp.x, k.clamp.x),
+             clip(_bias.y + k.ki.y * e.y * dt, -k.clamp.y, k.clamp.y),
+             clip(_bias.z + k.ki.z * e.z * dt, -k.clamp.z, k.clamp.z)};
+    const vec3 lo = g1_walk_policy::command_min(), hi = g1_walk_policy::command_max();
+    cmd = {clip(cmd.x + _bias.x, lo.x - k.clamp.x, hi.x + k.clamp.x),
+           clip(cmd.y + _bias.y, lo.y - k.clamp.y, hi.y + k.clamp.y),
+           clip(cmd.z + _bias.z, lo.z - k.clamp.z, hi.z + k.clamp.z)};
+  }
+  _fed = cmd;
+
+  g1_joints targets = kServo.pose;
+  const double t = static_cast<double>(_periods + 1) * dt;
+  const g1_legs legs = _policy.act(o, cmd, t);
+  std::copy(legs.begin(), legs.end(), targets.begin());
+  ++_periods;
+  return targets;
+}
+
+} // namespace physics
+} // namespace cvc
