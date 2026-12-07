@@ -8,6 +8,7 @@
 //      the holon's tick, room_view draws their marker there, and the camera's orbit centre follows;
 //   3. in a lake (a water node over a hollow), the user spawned out of their depth swims, and W
 //      swims them across, slower than they walk.
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cvc/ariadne/app_runtime.h>
@@ -36,6 +37,12 @@ static void chk(bool ok, const std::string &what) {
   std::printf("  %s  %s\n", ok ? "PASS" : "FAIL", what.c_str());
   if (!ok)
     ++fails;
+}
+
+// Seconds on the wall since `t0`, for the sections' times (a slow renderer shows where).
+using wall_clock = std::chrono::steady_clock;
+static double secs_since(wall_clock::time_point t0) {
+  return std::chrono::duration<double>(wall_clock::now() - t0).count();
 }
 
 static std::string write_doc(const std::string &name, const std::string &text) {
@@ -179,15 +186,23 @@ static void test_bare(const std::string &bare) {
 
 static void test_swims(const std::string &doc) {
   std::printf("== in the lake, out of their depth, they swim ==\n");
+  wall_clock::time_point t = wall_clock::now();
   host h;
   h.rt.load(doc);
-  h.frames(3);
+  std::printf("  (loaded: %.2f s)\n", secs_since(t));
+  for (int i = 1; i <= 3; ++i) { // the first frames realize the scene, its water and its user
+    t = wall_clock::now();
+    h.frames(1);
+    std::printf("  (frame %d: %.2f s)\n", i, secs_since(t));
+  }
   const gla::local_user *u = h.rt.local_walker();
   chk(u != nullptr, "the lake's world has a user");
   if (!u)
     return;
   ari::world_worker &w = const_cast<ari::world_worker &>(u->worker());
+  t = wall_clock::now();
   h.frames(30);
+  std::printf("  (30 frames: %.2f s)\n", secs_since(t));
   ari::avatar_motion m = ari::avatar_motion::walking;
   chk(w.local_holon().motion(u->pid(), m) && m == ari::avatar_motion::swimming,
       "spawned in the hollow under the water: swimming");
@@ -195,7 +210,9 @@ static void test_swims(const std::string &doc) {
   const cvc::physics::body_state start = feet_of(*u);
   h.cam.keyDown("w");
   const std::uint64_t t0 = w.local_holon().tick();
+  t = wall_clock::now();
   h.frames(60);
+  std::printf("  (60 frames: %.2f s)\n", secs_since(t));
   const std::uint64_t t1 = w.local_holon().tick();
   h.cam.keyUp("w");
   const cvc::physics::body_state now = feet_of(*u);
@@ -210,6 +227,7 @@ static void test_swims(const std::string &doc) {
 }
 
 int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0); // each line out before a timeout's kill
   if (!gla::AriRuntime::have_yaml()) {
     std::printf("cvcgl_local_user: SKIP (libcvc built without yaml-cpp)\n");
     return 0;
@@ -219,9 +237,15 @@ int main() {
     return 0;
   }
   const std::string meta = "meta: { name: walk, min_libcvc: \"0.0.0\" }\n";
+  wall_clock::time_point t = wall_clock::now();
   test_walks(write_doc("cvcgl_local_user_flat.ari", meta + kAvatars + kFlat));
+  std::printf("  (section: %.2f s)\n", secs_since(t));
+  t = wall_clock::now();
   test_bare(write_doc("cvcgl_local_user_bare.ari", meta + kFlat));
+  std::printf("  (section: %.2f s)\n", secs_since(t));
+  t = wall_clock::now();
   test_swims(write_doc("cvcgl_local_user_lake.ari", meta + kAvatars + kLakeSpawn + kLake));
+  std::printf("  (section: %.2f s)\n", secs_since(t));
   std::printf("%s (%d failure%s)\n", fails ? "FAILED" : "PASSED", fails, fails == 1 ? "" : "s");
   return fails ? 1 : 0;
 }

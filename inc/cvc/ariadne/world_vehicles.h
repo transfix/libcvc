@@ -186,6 +186,13 @@ struct entity_spec {
   // archetype's.
   std::string plant;
   std::string policy, policy_sha256; // nav@1's policy (a .cvcnav); "" the default policy
+  // Its collision group (OW7i, ARIADNE_WORLDS.md §18.11; training arms that share one world): 0,
+  // the default, none. Two entities in different groups, neither 0, neither touch (their chassis
+  // pass through each other, a Jolt vehicle's wheels find no ground on the other, kinematic boxes
+  // don't overlap) nor steer around each other (each group has navigators of its own, and the
+  // others are not its foreign agents). Every entity meets the world's bodies, the people and
+  // the entities in none. Set at the spawn; 4294967295 is reserved.
+  std::uint32_t collision_group = 0;
   double mass = 0.0, max_speed = 0.0;
   // Where it starts: (x, y) in world metres facing `yaw` (rad; not finite: toward its goal), when
   // `placed`; else a free point of the world's grid away from the others. (x, y) is its rear axle,

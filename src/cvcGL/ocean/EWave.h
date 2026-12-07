@@ -103,6 +103,12 @@ class vtkOpenGLQuadHelper;
 // filtering is not core in WebGL2); the texture is clamped, as the window does not tile. Walls
 // hold 0 after a step.
 //
+// A still window renders nothing. From init() until a source, a state or a shift puts a wave in it,
+// every state texture holds h = phi = 0, and a step of zero is zero (the transforms, the tables'
+// products and the real-space factors keep 0), so step() moves the time (and pending()) on as a
+// step that ran would, and renders no pass; nor does a shift, or a source or state of zeros. A
+// water that nothing has entered (a lake with no floating body) costs no passes a frame.
+//
 // The window can follow something (C3): shift(di, dj) moves its contents by whole cells in one
 // pass, cell (i, j) taking what was at (i + di, j + dj), zeroes the strip that enters, and moves
 // the origin by (di dx, dj dx); the sponge at the edge hides the strip. The caller gives the mask
@@ -156,8 +162,10 @@ public:
   // The window's one depth (m, above 0; +infinity is deep water), from the next step.
   void setDepth(double depth);
 
-  // Moves the waves on by dt (s, above 0 and finite).
+  // Moves the waves on by dt (s, above 0 and finite). A still window (above) renders nothing.
   void step(double dt);
+  // Whether the window is still: nothing has put a wave in it since init(), so it holds zero.
+  bool still() const { return m_ready && m_still; }
   double time() const { return m_time; }
   // As ewave::pending(): the time step() has been given but the symmetric step has not yet run.
   double pending() const { return m_pending; }
@@ -169,8 +177,8 @@ public:
   std::vector<float> readbackState() const;
 
   // The substeps the next step(dt) takes (1 for the exact step; with ghosts it depends on
-  // pending()), the passes it is meant to run (see above), and the passes actually rendered
-  // since construction (step()s and sources, counted pass by pass), for measuring.
+  // pending()), the passes it is meant to run (see above; 0 while still), and the passes actually
+  // rendered since construction (step()s and sources, counted pass by pass), for measuring.
   int substeps(double dt) const;
   int passesPerStep(double dt) const;
   long long passesRun() const { return m_passes; }
@@ -215,6 +223,7 @@ private:
   OceanButterfly m_fft;
   vtkSmartPointer<vtkTextureObject> m_z[3]; // RG32F: the state and two work textures
   int m_state = 0;                          // which m_z holds the state (0 after a step)
+  bool m_still = false; // every m_z holds zero: nothing has put a wave in since init()
   vtkSmartPointer<vtkTextureObject> m_mask; // R32F
   vtkSmartPointer<vtkTextureObject> m_src;  // R32F, addHeights' field
   vtkSmartPointer<vtkTextureObject> m_ghostCorner;              // RG32F

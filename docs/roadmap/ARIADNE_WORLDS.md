@@ -2141,7 +2141,7 @@ the rest.
 | OW7f | **Built** (2026-12-04). **Walking without a relay.** Keys, intent, camera and avatar drawing out of `ConferenceSession`, so a relay-less arigl walks, wades and swims its user in the local holon; `room_view` draws markers and entities without realizing a room scene the document already has. | L | OW7e |
 | OW7g | **Built** (2026-12-05). **`scenes:` worlds in holons of their own.** One holon (and, threaded, one worker and lock) per world, restart per scene. | M | OW7e |
 | OW7h | **Built** (2026-12-04). **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
-| OW7i | **In progress** (2026-12-06, in three parts: (a) built; (b) collision groups and (c) the archetypes' settings to come). **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
+| OW7i | **In progress** (2026-12-06, in three parts: (a) built; (b) collision groups, built; (c) the archetypes' settings to come). **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
 | OW7j | **In progress** (2026-12-06, in parts: (a) record and replay, built; (b) restore and keyframed seek; (c) what the run logs read per entity). **Record and replay on the holon world.** Input traces, a state hash, restore and seek, in place of sim_world's `nav_trace_*`. The scrub page's cached run logs come from `Cars`, so they are made again; their 82-logs-identical check does not carry over. | L | OW7h |
 | OW7k | **cars.py's own world retired.** CoPH over entities; `Cars`, `World`'s physics role, the world builders (`make_world`, `world_from_data`, `world_from_generated`, `flat_world`, `_rasterize`) and its own drawing deleted. `CarsState`, `CarsLog`, the rasters and the panels stay. | M | OW7i, OW7j |
 | ports | **The demos on it** (outside libcvc). GRL-SNAM: vehicle archetypes in live, fleet and scrub; `HostCars` for `Cars`; the torch squad as pose entities; `SimPacer` and the frame-locked ticks gone; traces on the world's. grl-snam-dbg: the convoy in `arisrvx`'s own holon through `WorldEntities`, its comm force as a force. | L | OW7k |
@@ -2279,6 +2279,14 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
   to drive it); a `scenes:` entry that shares a clock would need to follow it instead, so its
   animations still step. Not changed here.
 
+  Fixed after OW7g: one scene drives a clock and the others on it follow it
+  (`RealizedScene::follow_clock`). The document's main scene drives its clock when it runs on it,
+  else the first `scenes:` entry that does (a `scenes:`-only document); a mounted scene drives its
+  mount's clock for its `scenes:`. A follower's step is the quanta the clock ran since its last
+  frame and the clock's banked fraction, so its physics and animations step once a tick.
+  `cvcgl_scene_holons` checks 60 ticks in 15 frames, and a `scenes:` entry's animation at the
+  clock's rate with the main scene or another entry driving.
+
 - **As built (OW7i (a), an entity's policy, drive and rays; 2026-12-06).** What the demo ports
   read and set per vehicle on today's `nav_sim_world` (a survey of GRL-SNAM's live, scrub, fleet
   and coph_cars and grl-snam-dbg's convoy, on their `origin/main` of 2026-12-05), on an entity.
@@ -2311,6 +2319,32 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
   archetype's own navigator settings (reach, sense rays) and plant settings. Not asked for by the
   ports and left: the belief planes per entity (`nav_sim_world_belief_occ`, fleet's panels),
   `nav_stats`' per-vehicle books, `override` and `retarget` beyond `set_intent` and `set_goal`.
+
+- **As built (OW7i (b), collision groups; 2026-12-06).** Training arms share one world (settled
+  2026-12-03): the live and scrub arms, worlds of their own today drawn as each other's ghosts, are
+  entities in collision groups of their own.
+  - **Physics.** `physics::world::set_collision_group(body, group)` (0 none) and
+    `collision_group(body)`: two bodies in different groups, neither none, make no contact; a body
+    in a group meets those in none (the ground, the scene's bodies) and its own. The Jolt backend
+    filters with a `JPH::GroupFilter` on the grouped bodies, and a vehicle's wheel tester finds
+    no ground on a body its chassis's group doesn't meet, so two arms' Humvees started in the
+    same place each stand on the ground, not on the other. Like `set_body`'s settings, not part of
+    `save()`.
+  - **Entities.** `entity_spec::collision_group`, at the spawn: the entity's chassis goes in its
+    group as it is placed (and again after a restart); each group has navigators of its own (its
+    group is a part of the navigator's key, `<plant>[/<fleet>]~<group>`), and an entity in
+    another group is none of a navigator's foreign agents, so they don't steer around each other;
+    kinematic boxes in two groups don't touch. The world's bodies, the people and the entities in
+    no group meet every entity.
+  - **Python.** `WorldEntities.spawn(collision_group=)`; `list()` gives each entity's.
+  - **Tests.** `AriadneWorldVehicles.EntitiesInOtherCollisionGroupsNeitherTouchNorSteerAround`:
+    Jolt Humvees overlapping side by side stay where they were put, both on the ground, in two
+    groups, and push apart in one; kinematic boxes overlapping touch only in one group (or with
+    one in none); nav@1 vehicles head on drive straight through each other in two groups (under
+    0.1 m off their line) and steer around each other in one.
+
+  Not yet: a document's `start:` entries in groups (the hosts spawn arms; a fleet's own
+  `collide:` keeps a fleet's vehicles apart), and changing an entity's group after its spawn.
 
 - **As built (OW7j (a), record and replay on the holon world; 2026-12-06).** A survey of what the
   ports use (GRL-SNAM origin/main 9624728: only `live` records, through `_trace.py`'s Recorder and
@@ -2350,7 +2384,7 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
   Not yet: OW7j (b), restore and seek (a world snapshot: the physics world's save plus the
   entities, their navigators and draws, so a seek needn't replay from tick 0); OW7j (c), what
   the run logs read per entity per tick (`tick_arms`' drive telemetry, books and `nav_stats`).
-  An entity's collision group (OW7i (b), #1745) joins the spawn's record once that merges.
+  The spawn's record holds the entity's collision group (OW7i (b)) too.
 
 **Open:**
 

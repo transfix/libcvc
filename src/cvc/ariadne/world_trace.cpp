@@ -186,6 +186,7 @@ std::string spec_json(const entity_spec &s) {
       .str("plant", s.plant)
       .str("policy", s.policy)
       .str("policy_sha256", s.policy_sha256)
+      .num("collision_group", static_cast<std::uint64_t>(s.collision_group))
       .num("mass", s.mass)
       .num("max_speed", s.max_speed)
       .flag("placed", s.placed)
@@ -224,6 +225,8 @@ entity_spec spec_from(const tj::value &o) {
   s.plant = rd_str(o, "plant");
   s.policy = rd_str(o, "policy");
   s.policy_sha256 = rd_str(o, "policy_sha256");
+  if (const tj::value *v = o.get("collision_group"))
+    s.collision_group = static_cast<std::uint32_t>(v->u64("collision_group"));
   s.mass = rd_num(o, "mass", 0.0);
   s.max_speed = rd_num(o, "max_speed", 0.0);
   s.placed = rd_flag(o, "placed", false);

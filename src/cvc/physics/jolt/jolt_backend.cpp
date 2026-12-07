@@ -29,6 +29,7 @@
 // clang-format on
 
 #include "../backend_impl.h"
+#include "jolt_groups.h"
 #include "jolt_material.h"
 #include "jolt_vehicle_controller.h"
 
@@ -607,16 +608,18 @@ public:
     const JPH::RRayCast ray{origin, ray_length * direction};
     const JPH::Vec3 up = -direction;
 
-    // The closest hit on a surface no steeper than 80 degrees.
+    // The closest hit on a surface no steeper than 80 degrees, on a body the vehicle's collision
+    // group meets (OW7i: not one in another group).
     class closest final : public JPH::CastRayCollector {
     public:
-      closest(const JPH::PhysicsSystem &ps, const JPH::RRayCast &ray, JPH::Vec3Arg up)
-          : _ps(ps), _ray(ray), _up(up) {}
+      closest(const JPH::PhysicsSystem &ps, const JPH::RRayCast &ray, JPH::Vec3Arg up,
+              const JPH::CollisionGroup &group)
+          : _ps(ps), _ray(ray), _up(up), _group(group) {}
       void AddHit(const JPH::RayCastResult &hit) override {
         if (hit.mFraction >= GetEarlyOutFraction())
           return;
         JPH::Body *b = _ps.GetBodyLockInterfaceNoLock().TryGetBody(hit.mBodyID);
-        if (b == nullptr)
+        if (b == nullptr || !_group.CanCollide(b->GetCollisionGroup()))
           return;
         const JPH::RVec3 p = _ray.GetPointOnRay(hit.mFraction);
         const JPH::Vec3 n = b->GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, p);
@@ -639,11 +642,14 @@ public:
       const JPH::PhysicsSystem &_ps;
       const JPH::RRayCast &_ray;
       JPH::Vec3 _up;
+      const JPH::CollisionGroup &_group;
     };
     const JPH::DefaultBroadPhaseLayerFilter bp = ps.GetDefaultBroadPhaseLayerFilter(mObjectLayer);
     const JPH::DefaultObjectLayerFilter layers = ps.GetDefaultLayerFilter(mObjectLayer);
     const JPH::IgnoreSingleBodyFilter self(vehicle);
-    closest hit(ps, ray, up);
+    const JPH::Body *chassis = ps.GetBodyLockInterfaceNoLock().TryGetBody(vehicle);
+    const JPH::CollisionGroup none;
+    closest hit(ps, ray, up, chassis ? chassis->GetCollisionGroup() : none);
     // Inside the step the bodies are locked already: the no-lock query, as Jolt's testers use.
     ps.GetNarrowPhaseQueryNoLock().CastRay(ray, JPH::RayCastSettings(), hit, bp, layers, self);
     if (hit.body == nullptr)
@@ -858,6 +864,15 @@ public:
     }
     if (moving)
       _ps->GetBodyInterface().ActivateBody(jid);
+  }
+
+  void set_collision_group(body_id id, std::uint32_t group) override {
+    const JPH::BodyID jid = alive(id);
+    _ps->GetBodyInterface().SetCollisionGroup(
+        jid, group == 0
+                 ? JPH::CollisionGroup()
+                 : JPH::CollisionGroup(_groups, static_cast<JPH::CollisionGroup::GroupID>(group),
+                                       JPH::CollisionGroup::SubGroupID(0)));
   }
 
   void remove_body(body_id id) override {
@@ -1672,6 +1687,7 @@ private:
   object_vs_broad_phase_filter _object_vs_bp;
   object_pair_filter _object_pairs;
   contact_collector _contacts;
+  JPH::Ref<collision_groups> _groups = new collision_groups; // set_collision_group's filter
   std::unique_ptr<JPH::PhysicsSystem> _ps;
   bool _added_since_step = false;
   medium_probe _probe;        // the media vehicles' wheels sink into (the facade's fields)
