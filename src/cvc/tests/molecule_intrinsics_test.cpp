@@ -22,6 +22,7 @@
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/molecule_intrinsics.h>
 #include <cvc/mol/ses.h>
+#include <cvc/mol/surface.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 #include <cvc/state/state.h>
@@ -127,6 +128,7 @@ protected:
     cvc::register_job_op(env, ictx, app, cvc::molecule_blur_op(GetParam()));
     cvc::register_job_op(env, ictx, app, cvc::molecule_colored_blur_op(GetParam()));
     cvc::register_job_op(env, ictx, app, cvc::molecule_ses_op(GetParam()));
+    cvc::register_job_op(env, ictx, app, cvc::molecule_surface_op(GetParam()));
     cvc::register_job_op(env, ictx, app, cvc::molecule_view_op(GetParam()));
     const std::string f = kRepo + "/examples/data/molecules/1grl.pdb";
     std::ifstream in(f, std::ios::binary);
@@ -305,6 +307,40 @@ TEST_P(MoleculeIntrinsics, SesIsTheSes) {
   const int bad = run("(mol.ses \"doc.mol\" (dict \"probe_radius\" -1.0))");
   ASSERT_TRUE(pump_until([&] { return finished(bad); }));
   EXPECT_NE(exit_error(bad).find("probe_radius"), std::string::npos) << exit_error(bad);
+}
+
+// T1 part 2: mol.surface is surface() of a field: mol.ses's passed on, and one at a state path.
+TEST_P(MoleculeIntrinsics, SurfaceIsTheSurface) {
+  mol::ses_params sp;
+  sp.dims = {20, 20, 20};
+  const cvc::volume field = mol::ses(app, *m, sp);
+  mol::surface_params p;
+  p.mesh = mol::surface_meshing_available();
+  const mol::molecular_surface want = mol::surface(field, p);
+  const int pid = run(std::string("(let ((s (mol.surface (mol.ses \"doc.mol\" (dict \"dims\" ") +
+                      "(list 20 20 20))) (dict \"mesh\" " + (p.mesh ? "1" : "0") + "))))" +
+                      "  (state-set \"r.area\" (get-attr s \"area\"))"
+                      "  (state-set \"r.volume\" (get-attr s \"volume\"))"
+                      "  (state-set \"r.triangles\" (get-attr s \"triangles\"))"
+                      "  (state-data-set \"r.mesh\" (get-attr s \"mesh\")))");
+  ASSERT_TRUE(pump_until([&] { return finished(pid); }));
+  EXPECT_EQ(exit_error(pid), "");
+  EXPECT_NEAR(std::stod(key("r.area")), want.area, 1e-5 * want.area);
+  EXPECT_NEAR(std::stod(key("r.volume")), want.volume, 1e-5 * want.volume);
+  EXPECT_EQ(key("r.triangles"), std::to_string(want.mesh.num_tris()));
+  const auto g = data<cvc::geometry>("r.mesh");
+  ASSERT_TRUE(g);
+  EXPECT_EQ(g->tris().size(), want.mesh.tris().size());
+
+  app.root()("doc.field").data(boost::any(std::make_shared<const cvc::volume>(field)));
+  const int path = run("(state-set \"r.area2\" (get-attr (mol.surface \"doc.field\" "
+                       "(dict \"mesh\" 0)) \"area\"))");
+  ASSERT_TRUE(pump_until([&] { return finished(path); }));
+  EXPECT_EQ(exit_error(path), "");
+  EXPECT_NEAR(std::stod(key("r.area2")), want.area, 1e-5 * want.area);
+  const int bad = run("(mol.surface \"doc.field\" (dict \"isovalue\" \"high\"))");
+  ASSERT_TRUE(pump_until([&] { return finished(bad); }));
+  EXPECT_NE(exit_error(bad).find("isovalue"), std::string::npos) << exit_error(bad);
 }
 
 // T1 part 2: mol.f2d is make_f2d, in memory: the records and their molecule as data objects, the

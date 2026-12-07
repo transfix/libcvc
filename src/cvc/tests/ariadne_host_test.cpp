@@ -2,6 +2,8 @@
 // document's own arguments (doc_args.h: the argv list, the args: block, their read-only state and
 // the mount grant), and AppRuntime's host verbs and init: diagnostics.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -88,7 +90,7 @@ se::value_t data_of(cvc::app &app, const std::string &path) {
 
 // A fresh directory per test, holding the documents it writes.
 fs::path test_dir(const std::string &name) {
-  const fs::path dir = fs::temp_directory_path() / ("ariadne_host_test_" + name);
+  const fs::path dir = cvc_test::process_temp_path("ariadne_host_test_" + name);
   fs::remove_all(dir);
   fs::create_directories(dir);
   return dir;

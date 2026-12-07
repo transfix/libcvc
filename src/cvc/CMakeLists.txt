@@ -193,6 +193,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/mol/groups.h
   ../../inc/cvc/mol/molecule.h
   ../../inc/cvc/mol/molecule_intrinsics.h
+  ../../inc/cvc/mol/surface.h
   ../../inc/cvc/mol/torsions.h
   ../../inc/cvc/mol/view.h
   ../../inc/cvc/volume/point_classes.h
@@ -397,6 +398,7 @@ set(SOURCE_FILES
   mol/molecule.cpp
   mol/molecule_intrinsics.cpp
   mol/ses.cpp
+  mol/surface.cpp
   mol/torsions.cpp
   mol/view.cpp
   volume/point_classes.cpp
@@ -1888,6 +1890,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_process.h)
 list(APPEND SOURCE_FILES ariadne/sandbox_replica.cpp ariadne/mount_write_gate.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_replica.h
      ../../inc/cvc/ariadne/mount_write_gate.h)
+# SH17c: the program host, what builds a program's context and environment, in the Runtime and in
+# ari-sandbox alike (ARIADNE_SHELL_SH17.md 4.3).
+list(APPEND SOURCE_FILES ariadne/program_host.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/program_host.h)
 # The world's rules (ARIADNE_WORLDS.md WD2): revisioned sections, the world: block, and the four
 # rules sections on a room's wire.
 list(APPEND SOURCE_FILES ariadne/section.cpp ariadne/world_rules.cpp ariadne/conference/room_rules.cpp)
