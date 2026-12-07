@@ -262,6 +262,9 @@ functions: |
             #f))
         #f))
     (state-set "shell.others" (str k)))
+  ; Its title: its meta.name, read without running it ((app-info)); for one (app-info) cannot read
+  ; (a URL's), the name the running application goes by (ariadne.apps.<id>.name, as its menu's
+  ; commands name it), else its id.
   (defun shell-other (row id uri)
     (if (and (= (shell-text (state-get (str-concat row "id"))) id)
              (= (shell-text (state-get (str-concat row "uri"))) uri))
@@ -270,8 +273,14 @@ functions: |
         (state-set (str-concat row "id") id)
         (state-set (str-concat row "uri") uri)
         (set info (shell-icons row uri))
-        (set name (if (get-attr info "ok") (shell-text (get-attr info "name")) ""))
-        (state-set (str-concat row "title") (if (= name "") id name)))))
+        (state-set (str-concat row "meta_name")
+                   (if (get-attr info "ok") (shell-text (get-attr info "name")) ""))))
+    (set name (shell-text (state-get (str-concat row "meta_name"))))
+    (if (= name "") (set name (shell-text (state-get (str-concat "ariadne.apps." id ".name")))) #f)
+    (set title (if (= name "") id name))
+    (if (= (shell-text (state-get (str-concat row "title"))) title)
+      #f
+      (state-set (str-concat row "title") title)))
   ; The publishers the user trusts (ARIADNE_SHELL.md 4.12): shell.settings.opening.trusted.<i>
   ; .{publisher key asks name}, from 0, as many as have a key in a row (the sheet's Always trust
   ; this publisher adds one).
