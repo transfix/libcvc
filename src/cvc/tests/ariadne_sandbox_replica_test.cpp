@@ -26,6 +26,8 @@
 //   - the bench point sh17.roundtrip (CVC_SH17_BENCH=1): a call's round trip and a click's trivial
 //     write, each at p50 and p99.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -480,9 +482,9 @@ struct Shell : ::testing::Test {
   std::unique_ptr<ca::AppRuntime> art;
   const std::string sub = "ui.shell.includes.boxed";
   void SetUp() override {
-    dir = fs::temp_directory_path() /
-          ("ari_sandbox_replica_" +
-           std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
+    dir = cvc_test::own_temp_path(
+        "ari_sandbox_replica_" +
+        std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
     fs::remove_all(dir);
     fs::create_directories(dir);
   }
