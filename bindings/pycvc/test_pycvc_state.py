@@ -438,6 +438,103 @@ def test_observer_dropped_mid_callback_is_never_called():
     assert _CountingObserver.stale == 0, f"on_changed ran on {_CountingObserver.stale} dropped observers"
 
 
+# ── the state inspector's reads and write-back (SDK-8, state_inspect.h) ──
+# state_info and state_set_typed are the DSL's (state-info PATH) and (state-set-typed PATH TEXT):
+# the same record and the same rules, on a pycvc.State.
+
+
+def test_state_info_is_the_dsl_record():
+    app = pycvc.make_app()
+    root = pycvc.State.instance(app)
+    n = root.child("inspect.gain")
+    n.value("1.5")
+    n.comment("the amplifier's gain")
+    n.property("min", "0")
+    n.property("max", "10")
+    root.child("inspect.gain.unit").value("dB")
+    info = pycvc.state_info(root, "inspect.gain")
+    assert info["path"] == "inspect.gain" and info["name"] == "gain", info
+    assert info["value"] == "1.5" and info["type"] == "std::string", info
+    assert info["comment"] == "the amplifier's gain"
+    assert info["properties"] == {"min": "0", "max": "10"}, info["properties"]
+    assert info["children"] == 1 and info["read_only"] is False and info["hidden"] is False
+    assert info["modified"] > 1.6e9, info["modified"]  # seconds since 1970, written just now
+    assert info["link"] == "" and info["link_mode"] == "" and info["expires"] is None
+    assert info["data_type"] == ""
+    # The same record the DSL gives.
+    ex = pycvc.Exec(app)
+    assert ex.run('(get-attr (state-info "inspect.gain") "properties")') == info["properties"]
+    assert ex.run('(state-child-names "inspect")') == ["gain"]
+    assert pycvc.state_info(root, "inspect.missing") is None
+
+
+def test_state_info_reports_a_link_and_reads_through_it():
+    app = pycvc.make_app()
+    root = pycvc.State.instance(app)
+    root.child("real.x").value("7")
+    hole = root.child("hole")
+    hole.linkTo("real", pycvc.State.link_mode_transparent)
+    info = pycvc.state_info(root, "hole")
+    assert info["link"] == "real" and info["link_mode"] == "transparent", info
+    assert info["children"] == 1, info  # the target's
+    assert pycvc.state_info(root, "hole.x")["value"] == "7"
+
+
+def test_state_set_typed_keeps_the_type():
+    app = pycvc.make_app()
+    root = pycvc.State.instance(app)
+    ex = pycvc.Exec(app)
+    # A native writes typed: value<int>, value<double>, value<bool> keep their type names.
+    ex.run('(state-set "t.s" "text")')
+    for path, typ in (("t.i", "int"), ("t.d", "double"), ("t.b", "bool")):
+        root.child(path).value("0")
+        root.child(path).valueTypeName(typ)
+    assert pycvc.state_set_typed(root, "t.i", "+42") == "42"
+    assert pycvc.state_set_typed(root, "t.d", "0.25") == "0.25"
+    assert pycvc.state_set_typed(root, "t.b", "TRUE") == "1"
+    assert pycvc.state_set_typed(root, "t.s", "1.5x") == "1.5x"
+    for path, typ in (("t.i", "int"), ("t.d", "double"), ("t.b", "bool"), ("t.s", "std::string")):
+        assert pycvc.state_info(root, path)["type"] == typ, path
+    assert root.child("t.i").value() == "42"
+    _raises_with(ValueError, "not an integer", pycvc.state_set_typed, root, "t.i", "4.5")
+    _raises_with(ValueError, "out of range", pycvc.state_set_typed, root, "t.i", "99999999999")
+    _raises_with(ValueError, "not a bool", pycvc.state_set_typed, root, "t.b", "maybe")
+    assert root.child("t.i").value() == "42", "a refused write writes nothing"
+    root.child("t.i").readOnly(True)
+    _raises_with(PermissionError, "read-only", pycvc.state_set_typed, root, "t.i", "5")
+    assert pycvc.typed_value_text("unsigned int", "7") == "7"
+    _raises_with(ValueError, "out of range", pycvc.typed_value_text, "unsigned int", "-1")
+    # A declared type: the node takes it (a document seeding an int), checked as that type.
+    assert pycvc.state_set_typed(root, "t.n", "12", "int") == "12"
+    assert pycvc.state_info(root, "t.n")["type"] == "int"
+    _raises_with(ValueError, "not an integer", pycvc.state_set_typed, root, "t.n2", "x", "int")
+    assert pycvc.state_info(root, "t.n2") is None, "a refused write makes no node"
+
+
+def test_parse_runs_text_with_eval():
+    # SDK-9: (parse text) is DSL text as code; with eval, "evaluate this string".
+    ex = pycvc.Exec(pycvc.make_app())
+    assert ex.run('(eval (parse "(+ 1 2)"))') == 3
+    assert ex.run('(try (parse "(+ 1") (catch (ParseError e) (get-attr e "line")))') == 1
+
+
+def test_state_inspector_reads_are_per_app():
+    a, b = pycvc.make_app(), pycvc.make_app()
+    pycvc.State.instance(a).child("k").value("a")
+    assert pycvc.state_info(pycvc.State.instance(b), "k") is None
+    pycvc.state_set_typed(pycvc.State.instance(b), "k", "b")
+    assert pycvc.State.instance(a).child("k").value() == "a"
+
+
+def _raises_with(exc, text, fn, *args):
+    try:
+        fn(*args)
+    except exc as e:
+        assert text in str(e), (text, str(e))
+        return
+    raise AssertionError(f"{fn.__name__}{args!r} did not raise {exc.__name__}")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     for t in tests:

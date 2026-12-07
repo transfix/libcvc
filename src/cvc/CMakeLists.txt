@@ -445,6 +445,7 @@ set(SOURCE_FILES
   state/state_exec/value_cbor.cpp
   state/state_exec/data_job.cpp
   state/state_exec/json.cpp
+  state/state_exec/parse_text.cpp
   state/state_exec/native_stack.cpp
   state/state_exec/native_stack.h
   state/state_exec/heap.cpp
@@ -460,6 +461,7 @@ set(SOURCE_FILES
   state/state_exec/exec_router.cpp
   state/state_exec/exec_control.cpp
   state/state_exec/intrinsics.cpp
+  state/state_exec/state_inspect.cpp
   state/state_exec/resource_policy.cpp
   state/state_exec/stdlib.cpp
   state/state_exec/exec_coordinator.cpp

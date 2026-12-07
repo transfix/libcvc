@@ -1,0 +1,263 @@
+# state_inspector.ari — a REUSABLE state inspector: a tree of the document's state, the selected
+# node's record as a property table, and its value written back as the node's own type
+# (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3; the Ariadne form of volrover3's
+# StateTreeWidget). It is plain widgets on SDK-7's tree and table, so every backend draws it.
+#
+# Import the file for its unit and the functions behind it:
+#   state_inspector   a window: the tree, the property table, the edit line, and a Find box
+#       args: id (state_inspector), title (State), root (".")
+# `root` is the key the tree starts at: "." is the document's own state, "app.data" a subtree of
+# it. The table and the write-back read and write through the document's own state verbs, so they
+# see what its programs see: the document's state, through its link: holes. (A tree at "/", the
+# app's root, draws the whole tree, but a document cannot name a node outside its own root.)
+#
+# Use it:
+#     import: cvc://components/dev/state_inspector.ari
+#     windows:
+#       - include: state_inspector
+#         args: { id: inspector, title: State }
+#     on_tick: (state-inspector-step "inspector")    # follows the shown node, 4 times a second
+#
+# A click on a node shows it. Its rows are its record from (state-info PATH) (SDK-8): its path,
+# value, value type, data type, comment, read-only and hidden flags, child count, when its value
+# last changed, its revision, its link and its expiry, then each of its properties (min, max,
+# unit ...). Set writes the edit line with (state-set-typed PATH TEXT): an int node takes an
+# integer, a double a number, a bool true or false, and the node keeps its type; a value that is
+# not of the type is refused, with the reason under the line. A read-only node can't be set.
+# Find lists the nodes under the root whose path holds the text (at most ID.max, 100); a click on
+# one shows it.
+#
+# The functions (any program of the document may call them):
+#   (state-inspector-show ID PATH)   show the node at PATH ("" shows none): #t when there is one
+#   (state-inspector-step ID)        from on_tick: re-read the shown node at most every ID.every
+#                                    seconds (0.25), as volrover3 coalesced its tree's updates
+#   (state-inspector-apply ID)       Set: write ID.draft to the shown node; #t when it took it
+#   (state-inspector-find ID ROOT)   Find: list the nodes under ROOT whose path holds ID.find
+#
+# State, with C = the include's id:
+#   C.path            the node shown, relative to the document's root ("" for none)
+#   C.props.count     the table's rows; C.props.<i>.{field, value}
+#   C.type, C.read_only ("1" or "")   the shown node's value type and flag
+#   C.value           its value as last shown; C.draft the edit line (it follows the value until
+#                     edited)
+#   C.error           why the last Set was refused, "" when it was not
+#   C.find            the Find text; C.found.count, C.found.<i>.path, C.found.more
+#   C.selected        the tree's selection; C.picked the Find table's
+#   tree.C_tree.expanded   the open nodes (the tree's own)
+
+functions: |
+  ; A number at KEY, or DEFAULT when it is unset or empty.
+  (defun state-inspector-num (key default)
+    (set v (state-get key))
+    (if (or (is-null v) (= v "")) default (float v)))
+  ; The text at KEY, or "".
+  (defun state-inspector-text (key)
+    (set v (state-get key))
+    (if (is-null v) "" (if (is-string v) v (str v))))
+  ; SECONDS as the table shows a span: "3 s", "4 min", "2 h", "5 d".
+  (defun state-inspector-span (seconds)
+    (set s (int (math.round seconds)))
+    (if (< s 120) (str-concat (str s) " s")
+      (if (< s 7200) (str-concat (str (int (/ s 60))) " min")
+        (if (< s 172800) (str-concat (str (int (/ s 3600))) " h")
+          (str-concat (str (int (/ s 86400))) " d")))))
+  ; Row I of inspector ID: FIELD and VALUE. Returns the next row.
+  (defun state-inspector-row (id i field value)
+    (set row (str-concat id ".props." (str i) "."))
+    (state-set (str-concat row "field") field)
+    (state-set (str-concat row "value") value)
+    (+ i 1))
+  ; INFO, a (state-info) record, as inspector ID's rows.
+  (defun state-inspector-rows (id info)
+    (set now (time-now))
+    (set i 0)
+    (set i (state-inspector-row id i "path" (get-attr info "path")))
+    (set i (state-inspector-row id i "value" (get-attr info "value")))
+    (set i (state-inspector-row id i "type" (get-attr info "type")))
+    (set i (state-inspector-row id i "data" (get-attr info "data_type")))
+    (set i (state-inspector-row id i "comment" (get-attr info "comment")))
+    (set i (state-inspector-row id i "read-only" (if (get-attr info "read_only") "yes" "no")))
+    (set i (state-inspector-row id i "hidden" (if (get-attr info "hidden") "yes" "no")))
+    (set i (state-inspector-row id i "children" (str (get-attr info "children"))))
+    (set m (get-attr info "modified"))
+    (set i (state-inspector-row id i "modified"
+                                (if (= m 0) "never"
+                                  (str-concat (state-inspector-span (- now m)) " ago"))))
+    (set i (state-inspector-row id i "revision" (str (get-attr info "revision"))))
+    (set link (get-attr info "link"))
+    (set i (state-inspector-row id i "link"
+                                (if (= link "") ""
+                                  (str-concat link " (" (get-attr info "link_mode")
+                                              (if (get-attr info "link_writable") ", writable" "")
+                                              ")"))))
+    (set x (get-attr info "expires"))
+    (set i (state-inspector-row id i "expires"
+                                (if (is-null x) ""
+                                  (if (get-attr info "expired") "expired"
+                                    (str-concat "in " (state-inspector-span (- x now)))))))
+    (set props (get-attr info "properties"))
+    (for k (collections.sort (collections.dict-keys props))
+      (set i (state-inspector-row id i (str-concat "property " k) (get-attr props k))))
+    (state-set (str-concat id ".props.count") (str i))
+    i)
+  ; Show no node.
+  (defun state-inspector-clear (id)
+    (state-set (str-concat id ".path") "")
+    (state-set (str-concat id ".props.count") "0")
+    (state-set (str-concat id ".type") "")
+    (state-set (str-concat id ".read_only") "")
+    (state-set (str-concat id ".value") "")
+    (state-set (str-concat id ".draft") ""))
+  ; INFO's flags, and its value into the edit line when the line still shows the old one.
+  (defun state-inspector-take (id info)
+    (set value (get-attr info "value"))
+    (if (= (state-inspector-text (str-concat id ".draft"))
+           (state-inspector-text (str-concat id ".value")))
+      (state-set (str-concat id ".draft") value)
+      #f)
+    (state-set (str-concat id ".value") value)
+    (state-set (str-concat id ".type") (get-attr info "type"))
+    (state-set (str-concat id ".read_only") (if (get-attr info "read_only") "1" ""))
+    (state-inspector-rows id info))
+  (defun state-inspector-show (id path)
+    (state-set (str-concat id ".error") "")
+    (set info (if (or (is-null path) (= path "")) nil (state-info path)))
+    (if (is-null info)
+      (begin (state-inspector-clear id) #f)
+      (begin
+        (state-set (str-concat id ".path") (get-attr info "path"))
+        (state-set (str-concat id ".value") "")
+        (state-set (str-concat id ".draft") "")
+        (state-inspector-take id info)
+        (state-set (str-concat id ".at") (str (time-now)))
+        #t)))
+  (defun state-inspector-step (id)
+    (set path (state-inspector-text (str-concat id ".path")))
+    (if (or (= path "")
+            (< (- (time-now) (state-inspector-num (str-concat id ".at") 0))
+               (state-inspector-num (str-concat id ".every") 0.25)))
+      #f
+      (begin
+        (state-set (str-concat id ".at") (str (time-now)))
+        (set info (state-info path))
+        (if (is-null info)
+          (begin (state-inspector-clear id) #t)  ; the node went
+          (begin (state-inspector-take id info) #t)))))
+  (defun state-inspector-apply (id)
+    (set path (state-inspector-text (str-concat id ".path")))
+    (if (= path "")
+      #f
+      (try
+        (begin
+          (state-set-typed path (state-inspector-text (str-concat id ".draft")))
+          (state-set (str-concat id ".error") "")
+          (state-set (str-concat id ".value") "")
+          (state-set (str-concat id ".draft") "")
+          (state-inspector-take id (state-info path))
+          #t)
+        (catch (e)
+          (state-set (str-concat id ".error") (get-attr e "message"))
+          #f))))
+  ; The path of FULL (a (state-children) name: from the app's root) under the document's root.
+  (defun state-inspector-local (full skip)
+    (string.substring full skip (- (string.length full) skip)))
+  (defun state-inspector-find (id root)
+    (set q (string.lower (state-inspector-text (str-concat id ".find"))))
+    (set base (state-root-path))
+    (set skip (if (= base "") 0 (+ (string.length base) 1)))
+    (set own (str-concat id "."))
+    (set cap (int (state-inspector-num (str-concat id ".max") 100)))
+    (set n 0)
+    (set more 0)
+    (if (= q "") #f
+      (for c (state-children root)
+        (set p (state-inspector-local c skip))
+        (if (and (not (string.starts-with p own)) (not (string.starts-with p "tree."))
+                 (string.contains (string.lower p) q))
+          (if (< n cap)
+            (begin
+              (state-set (str-concat id ".found." (str n) ".path") p)
+              (set n (+ n 1)))
+            (set more (+ more 1)))
+          #f)))
+    (state-set (str-concat id ".found.count") (str n))
+    (state-set (str-concat id ".found.more") (if (> more 0) (str-concat "and " (str more) " more") ""))
+    n)
+
+units:
+  state_inspector:
+    args: { id: state_inspector, title: State, root: "." }
+    window: "{title}"
+    id: "{id}"
+    closable: true
+    children:
+      - type: tree
+        id: "{id}_tree"
+        bind: "{root}"
+        rows: 12
+        empty: No state
+        selection: "{id}.selected"
+        on_select: (state-inspector-show "{id}" (get-attr event "path"))
+        context_menu:
+          - menu_item: Copy path
+            on: |
+              (begin
+                (set info (state-info (get-attr event "path")))
+                (if (and (has? "clipboard-set") (not (is-null info)))
+                  (clipboard-set (get-attr info "path"))
+                  #f))
+      - separator
+      - type: table
+        id: "{id}_props"
+        rows: "{id}.props.count"
+        borders: { show: inner }
+        columns:
+          - { label: field, width: 110 }
+          - { label: value, width: 280 }
+        cells:
+          - text: ""
+            bind: "{id}.props.{i}.field"
+          - text: ""
+            bind: "{id}.props.{i}.value"
+      - type: group
+        id: "{id}_edit"
+        visible_when: (not (or (is-null (state-get "{id}.path")) (= (state-get "{id}.path") "")))
+        layout: { kind: grid, col_widths: [280, 60] }
+        children:
+          - input_text: "##{id}_draft"
+            bind: "{id}.draft"
+            tooltip: "the value, written back as the node's own type by Set"
+          - button: Set
+            on: (state-inspector-apply "{id}")
+            enabled_when: (not (= (state-get "{id}.read_only") "1"))
+            tooltip: "write the value as the node's type (an int node takes an integer)"
+      - text: ""
+        bind: "{id}.error"
+        visible_when: (not (or (is-null (state-get "{id}.error")) (= (state-get "{id}.error") "")))
+      - separator
+      - type: group
+        id: "{id}_findbar"
+        layout: { kind: grid, col_widths: [280, 60] }
+        children:
+          - input_text: "##{id}_find"
+            bind: "{id}.find"
+            tooltip: "a part of a node's path"
+          - button: Find
+            on: (state-inspector-find "{id}" "{root}")
+            tooltip: "list the nodes whose path holds the text"
+      - type: table
+        id: "{id}_found"
+        rows: "{id}.found.count"
+        select: single
+        selection: "{id}.picked"
+        row_key: "{id}.found.{i}.path"
+        on_select: (state-inspector-show "{id}" (get-attr event "key"))
+        visible_when: (> (if (is-null (state-get "{id}.found.count")) 0 (int (state-get "{id}.found.count"))) 0)
+        columns:
+          - { label: path, width: 390 }
+        cells:
+          - text: ""
+            bind: "{id}.found.{i}.path"
+      - text: ""
+        bind: "{id}.found.more"
+        visible_when: (not (or (is-null (state-get "{id}.found.more")) (= (state-get "{id}.found.more") "")))

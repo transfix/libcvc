@@ -4,6 +4,8 @@
 #include <cvc/state/state_exec/data_job.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/generator.h>
+#include <cvc/state/state_exec/parser.h>              // parse_error
+#include <cvc/state/state_exec/stackless_evaluator.h> // parse with eval
 #include <cvc/state/state_exec/types.h>
 #include <gtest/gtest.h>
 #include <limits>
@@ -323,7 +325,7 @@ TEST_F(BuiltinsTest, DefaultEnvironmentHasAllBuiltins) {
       "slice",      "del-nth",     "dict",    "get-attr",   "set-attr",   "del-attr", "send",
       "apply",      "is-null",     "is-list", "type-of",    "print",      "not",      "and",
       "or",         "generator",   "next",    "generator?", "gen-done?",  "range",    "collect",
-      "json-parse", "json-encode",
+      "json-parse", "json-encode", "parse",
   };
   for (auto &name : expected) {
     EXPECT_NE(env->lookup(name), nullptr) << "missing: " << name;
@@ -873,4 +875,48 @@ TEST_F(BuiltinsTest, RandomTokenRejectsBadArguments) {
   EXPECT_EQ(raised_class([&] { call("random-token", {}); }), "TypeError");
   EXPECT_EQ(raised_class([&] { call("random-token", {int64_t{8}, std::string("b32")}); }),
             "ValueError");
+}
+
+// ─── parse: DSL text as code (SDK-9, the exec console's "evaluate this string") ──
+
+TEST(ParseBuiltin, TextIsCodeThatEvalRuns) {
+  stackless_evaluator ev;
+  const auto run = [&](const std::string &program) { return ev.evaluate_script(program); };
+  EXPECT_EQ(std::get<int64_t>(run("(eval (parse \"(+ 1 2)\"))").v), 3);
+  // One form as it is: a list, or an atom.
+  EXPECT_EQ(to_string(run("(parse \"(+ 1 2)\")")), "(+ 1 2)");
+  EXPECT_EQ(std::get<int64_t>(run("(parse \"42\")").v), 42);
+  // Several in a begin, as a program's top level; none is (begin), whose value is nil.
+  EXPECT_EQ(to_string(run("(parse \"1 2\")")), "(begin 1 2)");
+  EXPECT_TRUE(run("(eval (parse \"  ; only a comment\"))").is_nil());
+  // A function the text defines is there for the rest of it, and a comment ends at its line.
+  EXPECT_EQ(std::get<int64_t>(
+                run("(eval (parse \"(defun twice (x) (* 2 x)) ; doubles\n(twice 21)\"))").v),
+            42);
+  // Parsing runs nothing.
+  EXPECT_EQ(to_string(run("(begin (set n 0) (parse \"(set n 1)\") n)")), "0");
+}
+
+TEST(ParseBuiltin, ASyntaxErrorIsAParseErrorWithWhereItIs) {
+  stackless_evaluator ev;
+  const value_t got = ev.evaluate_script(
+      "(try (parse \"(+ 1\n  (* 2\") (catch (e) (list (get-attr (get-attr e \"__class__\") "
+      "\"__name__\") (get-attr e \"line\") (get-attr e \"col\"))))");
+  const auto &l = *std::get<list_ptr>(got.v);
+  ASSERT_EQ(l.size(), 3u) << to_string(got);
+  EXPECT_EQ(std::get<std::string>(l[0].v), "ParseError");
+  EXPECT_GE(std::get<int64_t>(l[1].v), 1);
+  EXPECT_GE(std::get<int64_t>(l[2].v), 1);
+  // Called as a native, the error is the C++ parse_error; anything but a string is a TypeError.
+  environment_ptr env = builtins::make_default_environment();
+  const native_fn fn = std::get<native_fn>(env->lookup("parse")->v);
+  std::vector<value_t> bad{value_t(std::string(")"))};
+  EXPECT_THROW(fn(bad), parse_error);
+  std::vector<value_t> num{value_t(int64_t{1})};
+  try {
+    fn(num);
+    ADD_FAILURE() << "parsed a number";
+  } catch (const dsl_error &e) {
+    EXPECT_EQ(e.class_name(), "TypeError");
+  }
 }
