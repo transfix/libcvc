@@ -6340,10 +6340,15 @@ private:
 // lock_test_hooks::in_table_move (a plain function, hence a global): it throws once at the armed
 // point, 0 before the table's rekey and 1 after it (-1: none).
 std::atomic<int> g_lg3_move_throw_at{-1};
+std::atomic<bool> g_lg3_move_throw_violation{false}; // a lock_violation, else a runtime_error
 void lg3_throw_in_table_move(int pid, bool rekeyed) {
   int armed = rekeyed ? 1 : 0;
-  if (g_lg3_move_throw_at.compare_exchange_strong(armed, -1))
-    throw std::runtime_error("injected into lock_table::move of pid " + std::to_string(pid));
+  if (!g_lg3_move_throw_at.compare_exchange_strong(armed, -1))
+    return;
+  if (g_lg3_move_throw_violation.load())
+    throw detail::lock_violation("4.16",
+                                 "planted in lock_table::move of pid " + std::to_string(pid));
+  throw std::runtime_error("injected into lock_table::move of pid " + std::to_string(pid));
 }
 
 // A set of 2 groups at threads 0: H holds "lg3.t" (a section that lasts until the test lets it
@@ -6355,7 +6360,20 @@ void lg3_throw_in_table_move(int pid, bool rekeyed) {
 // send the pid back to A, whose map sends it to B: so the next pool.move of H must return (under
 // a hang guard), applied at B (B forwarded nothing) and taken; H ends its section at A, and the
 // table ends empty.
-void lg3_rekey_throws(bool after) {
+void lg3_rekey_throws(bool after, bool violation = false) {
+  g_lg3_move_throw_violation = violation;
+  struct reset {
+    ~reset() { g_lg3_move_throw_violation = false; }
+  } reset_violation;
+  // A lock_violation is refused the same way, and kept: each home check after it reports it (the
+  // source's check_quiescent rethrows it, S3c skeptic 2); a runtime_error (an allocation) is not.
+  const auto expect_checks = [&](const std::string &got) {
+    if (violation)
+      EXPECT_NE(got.find("planted"), std::string::npos)
+          << "the violation was not reported: " << got;
+    else
+      EXPECT_EQ(got, "");
+  };
   lg3_app w(0, false, false);
   w.tree("lg3.t.go").value(std::string("0"));
   std::unique_ptr<cvc::spawn_set> set = lg3_set(w.app, after ? "lg03ta" : "lg03tb", 2);
@@ -6419,7 +6437,7 @@ void lg3_rekey_throws(bool after) {
   if (hv)
     EXPECT_TRUE(hv->pid == (detail::lock_pid{hb, h})) << "the hold names home " << hv->pid.home;
   EXPECT_FALSE(ga.sched().published_info(h)) << "the target kept an arriving row of H";
-  EXPECT_EQ(lg3_checks(w, gs), "");
+  expect_checks(lg3_checks(w, gs));
 
   const std::uint64_t forwarded = gb.sched().move_counters().forwarded;
   {
@@ -6437,7 +6455,7 @@ void lg3_rekey_throws(bool after) {
     return i && is_finished(i->status);
   })) << "H never ended";
   EXPECT_EQ(lg3_outcome(ga.sched(), h), "h done");
-  EXPECT_EQ(lg3_checks(w, gs), "");
+  expect_checks(lg3_checks(w, gs));
   EXPECT_EQ(w.mgr().stats().holds, 0u);
   EXPECT_EQ(w.mgr().stats().queued, 0u);
   EXPECT_TRUE(w.mgr().table().empty()) << w.mgr().table().canonical();
@@ -6519,3 +6537,7 @@ TEST(LocksGroups, LG03_MovesOfHolders) {
 // it returns (a hang guard) and is taken. The throw before the table's rekey, then after it.
 TEST(LocksGroups, LG03_ARekeyThatThrowsBeforeTheRekeyRefusesTheMove) { lg3_rekey_throws(false); }
 TEST(LocksGroups, LG03_ARekeyThatThrowsAfterTheRekeyRefusesTheMove) { lg3_rekey_throws(true); }
+// LG-3, S3c skeptic 2: a lock_violation from the table's move (a broken requirement, or one the
+// self check finds) is refused as any throw is, and kept: the source home's check_quiescent
+// reports it from then on, so a protocol fault in a move is not lost as a refused move.
+TEST(LocksGroups, LG03_AViolationInARekeyIsReportedByTheChecks) { lg3_rekey_throws(true, true); }

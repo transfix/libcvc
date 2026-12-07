@@ -5738,3 +5738,89 @@ TEST(PoolMove, APostRefusedOnTheWayNeverCallsItsDone) {
   pool.pump_all(open, kPmPump, far_deadline());
   EXPECT_EQ(calls, 0) << "a post_move that returned false called its done";
 }
+
+// pool.move whose pid left its source before the source failed: the source's drain applied an
+// earlier post_move of the pid (to a third group) and carried the waiting move control with it,
+// then the pump threw (the post_move's done throws here) and the source failed. The wait goes on
+// with the group the pid went to, attached to a thread that pumps it later, and returns true there
+// (skeptic 1 on R3a F1's fix, which ended such a wait with false at the failed source while the
+// carried control went on to move the pid). Threads 0, the set's groups attached by hand: the
+// source and the move's target here, the third group on thread h3, a plain group on the mover.
+// The mover's own host entry, which only its wait services, shows its control queued before the
+// source's pump. The 300 ms pause lets its wait try again past the failure (backoff at most 50 ms):
+// an ordering, never a time assertion; on a loaded box it only makes the case less sensitive.
+TEST(PoolMove, AMoveWhosePidLeftAFailedSourceGoesOnWaiting) {
+  cvc::app app;
+  pm_pool(app, 0);
+  cvc::exec_pool &pool = app.exec_pool();
+  ss_parent parent(app);
+  ss_ends ends;
+  cvc::spawn_set set(app, "doc", ss_opts(3, ss_drive::listed));
+  const std::vector<exec_group *> gs = set.groups();
+  const int pid = app.exec_router().spawn_targets_of("doc")->place(
+      ss_request(kSsLoop, &parent.ictx, ends.hook()));
+  ASSERT_EQ(ss_group_of(app, pid), gs[0]);
+  pm_pump_until(pool, gs, [&] { return pm_is(*gs[0], pid, process_status::ready); });
+  ASSERT_TRUE(pm_is(*gs[0], pid, process_status::ready));
+  exec_group d(opts_for(app, "pmw.d"));
+  pool.attach(*gs[0]);
+  pool.attach(*gs[1]);
+  const pm_watchdog guard("pool.move behind a source that failed after the pid left");
+  std::atomic<int> h3_step{0}; // 1: attached; 2: pump; 3: stop
+  std::thread h3([&] {
+    pool.attach(*gs[2]);
+    h3_step = 1;
+    while (h3_step.load() < 2)
+      std::this_thread::yield();
+    while (h3_step.load() < 3) {
+      pool.pump_host(0.0);
+      pool.wait_for_work(0.001);
+    }
+    pool.detach(*gs[2]);
+  });
+  while (h3_step.load() < 1)
+    std::this_thread::yield();
+  ASSERT_TRUE(pool.post_move(pid, *gs[2], [](bool) {
+    throw std::runtime_error("pmw: a done that throws fails the source's pump");
+  }));
+  std::atomic<bool> mover_attached{false}, posted{false};
+  std::atomic<int> verdict{-1};
+  std::thread mover([&] {
+    pool.attach(d);
+    mover_attached = true;
+    verdict = pool.move(pid, *gs[1]) ? 1 : 0;
+    pool.detach(d);
+  });
+  struct joiner {
+    std::thread &t;
+    ~joiner() {
+      if (t.joinable())
+        t.join();
+    }
+  } join_mover{mover}, join_h3{h3};
+  while (!mover_attached.load())
+    std::this_thread::yield();
+  pool.run_on_host(d, [&] { posted = true; }); // runs in the mover's wait: its control is queued
+  while (!posted.load())
+    std::this_thread::yield();
+  for (int i = 0; i < 1000 && !gs[0]->failed(); ++i) {
+    pool.pump_host(0.0);
+    pool.wait_for_work(0.001);
+  }
+  ASSERT_TRUE(gs[0]->failed()) << "the source never failed";
+  EXPECT_EQ(ss_group_of(app, pid), gs[2]) << "the pid left the source before it failed";
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_EQ(verdict.load(), -1) << "the wait ended at the failed source the pid had left";
+  h3_step = 2;
+  while (verdict.load() < 0) {
+    pool.pump_host(0.0);
+    pool.wait_for_work(0.001);
+  }
+  EXPECT_EQ(verdict.load(), 1);
+  EXPECT_EQ(ss_group_of(app, pid), gs[1]);
+  h3_step = 3;
+  h3.join();
+  mover.join();
+  EXPECT_EQ(pool.take_failed().size(), 1u);
+  pool.detach(*gs[1]);
+}
