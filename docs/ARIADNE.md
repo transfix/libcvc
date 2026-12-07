@@ -9312,8 +9312,10 @@ init: (state-set-tree "hist" (histogram (list 1 2 2 3)))
   names the scripting hosts, and ignores a `python:` block with a warning.
 - **Optional.** `optional: true` says the document runs without its Python too, as an app keeps
   its console for the hosts that have one (arirov, VOLROVER-TEXMOL-APPS-ROADMAP.md §1 rule 5): a
-  stock host then skips the block without the warning. The document must not list `python` in
-  its `requires:`, and no feature of it may need the block.
+  stock host then skips the block without the warning, and the load's check of what programs call
+  does not warn about the console's natives (`python-console`, `python-console-clear`) that a
+  skipped `console: true` block would have given. The document must not list `python` in its
+  `requires:`, and no feature of it may need the block.
 - **Trust.** Natively the block runs with the user's authority, like any program they start (it
   can `import os`), so run a document with Python only when you would run the program.
 

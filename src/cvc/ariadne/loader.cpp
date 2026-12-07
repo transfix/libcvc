@@ -7215,6 +7215,10 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
         if (!optional)
           r.warnings.push_back("ari: this document's python: block needs a scripting host (arix "
                                "or ariglx); this host has no Python, so it was ignored");
+        else if (kv.second["console"] && kv.second["console"].IsScalar() &&
+                 kv.second["console"].Scalar() == "true")
+          r.optional_functions.insert(r.optional_functions.end(),
+                                      {"python-console", "python-console-clear"});
       } else if (key == "wasm")
         r.warnings.push_back("ari: this document's wasm: block needs a scripting host (arix or "
                              "ariglx); this host runs no WebAssembly, so it was ignored");

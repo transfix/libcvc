@@ -6010,6 +6010,7 @@ TEST(AriadneApps, ShippedAppsLoadClean) {
   const fs::path apps = ariadne_dir / "apps";
   if (!fs::is_directory(apps))
     GTEST_SKIP() << "application sources not found at " << apps.string();
+  register_known_widget_type(app, "viewport"); // cvcGL's (volume_grid's views), not this test's
   {
     ScopedEnv hermetic("CVC_ARIADNE_PATH", nullptr); // the source tree only
     register_cvc_uri_handler(app, {ariadne_dir.string()});
@@ -6069,6 +6070,10 @@ TEST(AriadneLoader, AnOptionalPythonBlockIsSkippedQuietly) {
       app, head + "python:\n  optional: true\n  console: true\n  source: |\n    x = 1\n");
   ASSERT_TRUE(optional.ok) << optional.error;
   EXPECT_TRUE(optional.warnings.empty()) << optional.warnings.front();
+  // Its console's natives, which the host's check of what programs call then lets pass here.
+  EXPECT_EQ(optional.optional_functions,
+            (std::vector<std::string>{"python-console", "python-console-clear"}));
+  EXPECT_TRUE(plain.optional_functions.empty());
   const LoadResult required =
       load_string(app, head + "python:\n  optional: false\n  source: |\n    x = 1\n");
   ASSERT_TRUE(required.ok) << required.error;

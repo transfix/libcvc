@@ -390,7 +390,10 @@ bool runDocument(const fs::path &doc, const fs::path &goldenDir, const fs::path 
       for (const auto *s : scenes)
         for (const auto &weak : s->volren_ticks) {
           const auto node = weak.lock();
-          if (node && (!node->converged() || node->framesRendered() == 0))
+          // A volren with no volume yet (an app that opens empty, as arirov does) has no raycast
+          // to wait for.
+          if (node && node->volumeCount() > 0 &&
+              (!node->converged() || node->framesRendered() == 0))
             return false;
         }
       return true;

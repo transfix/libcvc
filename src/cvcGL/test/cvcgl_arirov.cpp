@@ -348,7 +348,10 @@ int main() {
   if (sg.getGraphics("domain")) {
     const std::string fe = "graphics.root.children.domain.fe.";
     run("(begin (state-set \"" + fe + "source.type\" \"volume\") (state-set \"" + fe +
-        "source.file\" " + dsl_string(fx.volume) + ") (state-set \"" + fe + "request\" \"load\"))");
+        "source.file\" " + dsl_string(fx.volume) + ") (state-set \"" + fe +
+        "mesh.isovalue\" \"100\") "
+        "(state-set \"" +
+        fe + "mesh.inside\" \"above\") (state-set \"" + fe + "request\" \"load\"))");
     step_until([&] { return key(fe + "busy") == "0" && key(fe + "status") != ""; }, 120);
     run("(state-set \"" + fe + "request\" \"mesh\")");
     const bool meshed = step_until(

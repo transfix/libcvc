@@ -1400,7 +1400,9 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
   std::map<std::string, std::vector<std::string>> unprovided; // name -> where it is called
   for (const auto &[where, script, functions, names] : programs)
     for (const std::string &name : free_heads(script))
-      if (!names->count(name) && !defines(functions, name) && !rt.has_function(name)) {
+      if (!names->count(name) && !defines(functions, name) && !rt.has_function(name) &&
+          std::find(lr.optional_functions.begin(), lr.optional_functions.end(), name) ==
+              lr.optional_functions.end()) {
         std::vector<std::string> &at = unprovided[name];
         if (at.empty() || at.back() != where)
           at.push_back(where);

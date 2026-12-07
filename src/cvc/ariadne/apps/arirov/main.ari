@@ -93,7 +93,7 @@ state:
     current: { volume: "", geometry: "", contours: "" }   # the current dataset of each kind
     pick: { volume: "", geometry: "", contours: "" }      # the current ones' names (the combos)
     names: { volume: "", geometry: "", contours: "" }     # each kind's names, a line each
-    view: { render: 1, grid: 0 }   # the main view: the current volume raycast; the grid's planes
+    view: { render: 1 }            # the main view: the current volume, raycast
     status: "File > Open... reads a volume, a surface or contours."
     ui:
       open: 0                      # the file dialog shows while this is true
@@ -121,6 +121,9 @@ state:
       "7": { name: Skeleton, keys: graphics.root.children.mesh.mesh_ops.skeleton, request: graphics.root.children.mesh.mesh_ops.request }
       "8": { name: LBIE mesh, keys: graphics.root.children.domain.fe, request: graphics.root.children.domain.fe.request }
       "9": { name: Contour tiler, keys: graphics.root.children.contours.tiler, request: graphics.root.children.contours.tiler.request }
+  # The filters put each result in their output dataset once its job ends (the component's Apply
+  # when done box, which seeds this only once its window has drawn).
+  volume_filters: { apply: 1 }
   # The windows that start closed (a window's open state is tree.<id>.open, docs/ARIADNE.md §5.9).
   tree:
     volume_grid: { open: 0 }
@@ -513,8 +516,6 @@ menubar:
       - menu_item: Volume grid
         bind: tree.volume_grid.open
       - separator
-      - menu_item: Slice planes in the main view
-        bind: app.view.grid
       - menu_item: Transfer function
         bind: tree.transfer_function.open
       - menu_item: Raycast settings
@@ -839,11 +840,17 @@ windows:
         on: (state-set "tree.about.open" 0)
 
 scene:
+  main_view: { hide: [grid] }        # the grid's planes are its window's; the main view raycasts
   nodes:
     # The current volume, raycast (data.volume, which the data browser points at the current one).
     - node: render
       type: volren
       source: { data: volume }
+      volren:
+        transfer_function: { preset: default }   # volrover3's first, over the volume's range
+        ambient: 0.35
+        lights:
+          - { color: [1.0, 1.0, 1.0], direction: [-0.4, -0.3, -0.85] }
       visible: app.view.render
       tags: [render]
     # Each geometry dataset, a node per slot, drawn while its row is shown. A slot that holds no
@@ -853,11 +860,11 @@ scene:
       source: { data: "d{i}", item: geometry }
       visible: app.slot.{i}.shown
       tags: [datasets]
-    # volume_grid's node: its views (the Volume grid window) and, when asked, its planes here.
+    # volume_grid's node: its planes are its views' (the Volume grid window), not the main view's.
     - node: grid
       type: volume_grid
       source: { data: volume }
-      visible: app.view.grid
+      tags: [grid]
     # The lab nodes the Skeleton and mesh tools and the LBIE windows drive. In this first part each
     # reads a file of its own (its window's File field, then Load); until one does it holds a
     # built-in placeholder, which loads no file (a sphere; the bunny's distance field, made on its
