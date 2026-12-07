@@ -620,10 +620,10 @@ TEST(MediaCache, ABoxAskedForBrieflyShowsAnotherAndCostsNothing) {
   const std::vector<media::ImageRequest> feed = boxes("p", 4, 32, 24);
   ASSERT_TRUE(settle([] {}, [&] { return draw_all(cache, feed); }));
   const media::ImageCache::Stats before = cache.stats();
-  // One frame at other widths: each shows its picture's feed box, Ready.
+  // One frame a little wider: each shows its picture's feed box, Ready.
   std::vector<media::ImageRequest> wider = feed;
   for (media::ImageRequest &r : wider)
-    r.w = 48;
+    r.w = 36;
   for (std::size_t i = 0; i < wider.size(); ++i) {
     const media::ImageView v = cache.image(wider[i]);
     EXPECT_EQ(v.status, media::Status::Ready);
@@ -631,13 +631,20 @@ TEST(MediaCache, ABoxAskedForBrieflyShowsAnotherAndCostsNothing) {
     EXPECT_EQ(v.name, cache.image(feed[i]).name);
   }
   EXPECT_FALSE(cache.busy()); // nothing to wait for
+  // A box of another shape (max_aspect's for a long picture) has no stand-in: its placeholder.
+  media::ImageRequest other = feed[0];
+  other.h = 96;
+  const media::ImageView ov = cache.image(other);
+  EXPECT_EQ(ov.status, media::Status::Loading);
+  EXPECT_FALSE(ov.stand_in);
+  ASSERT_TRUE(settle([] {}, [&] { return own_ready(cache, other); }));
   // Then the feed's own boxes again, for longer than settle_seconds and keep_seconds.
   EXPECT_TRUE(draw_for(cache, feed, 400).empty());
   const media::ImageCache::Stats after = cache.stats();
   EXPECT_EQ(fetches.load(), 4);
   EXPECT_EQ(after.decodes, before.decodes);
-  EXPECT_EQ(after.fits, before.fits);
-  EXPECT_EQ(after.entries, 4u); // the boxes asked for once are gone
+  EXPECT_EQ(after.fits, before.fits + 1); // the other shape's box, only
+  EXPECT_EQ(after.entries, 5u); // the boxes asked for once are gone; the other shape's stays
   // A box asked for longer is fitted (from the decoded picture), its stand-in shown till then.
   bool placeholder = false;
   const auto fitted = [&] {
@@ -647,7 +654,7 @@ TEST(MediaCache, ABoxAskedForBrieflyShowsAnotherAndCostsNothing) {
   };
   ASSERT_TRUE(settle([] {}, fitted));
   EXPECT_FALSE(placeholder);
-  EXPECT_EQ(cache.stats().fits, before.fits + 1);
+  EXPECT_EQ(cache.stats().fits, before.fits + 2);
   EXPECT_EQ(fetches.load(), 4);
 }
 

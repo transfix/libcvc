@@ -537,13 +537,33 @@ struct ImageCache::Impl {
     return v.base_key + '\n' + std::to_string(static_cast<int>(v.req.shape));
   }
   // Another box of `v`'s picture, of its shape, ready to show while `v` loads: the one fitted
-  // last. Under sh->mu.
+  // last, if it is about `v`'s shape. A box at the picture's own shape stands in for another at
+  // its own shape; a box for one within a quarter of its aspect (a tile a little wider). Not one
+  // for another shape: a picture at its own shape is no stand-in for the box max_aspect gives a
+  // long screenshot, which it would stretch the layout with until that box was fitted. Under
+  // sh->mu.
+  static bool alike(const Variant &v, const Variant &w) {
+    if (&v == &w || w.status != Status::Ready || w.image.empty() ||
+        (v.req.h <= 0) != (w.req.h <= 0))
+      return false;
+    if (v.req.h <= 0)
+      return true;
+    const double a = double(v.req.h) / v.req.w, b = double(w.req.h) / w.req.w;
+    return a <= 1.25 * b && b <= 1.25 * a;
+  }
   std::shared_ptr<Variant> stand_in_for(const Variant &v) const {
     const auto it = sh->shown.find(shown_key(v));
     if (it == sh->shown.end())
-      return nullptr;
-    std::shared_ptr<Variant> w = it->second.lock();
-    return w && w.get() != &v && w->status == Status::Ready && !w->image.empty() ? w : nullptr;
+      return nullptr; // no box of it ready at all
+    if (std::shared_ptr<Variant> w = it->second.lock(); w && alike(v, *w))
+      return w;
+    // The one fitted last is another shape: the most recently drawn box of v's shape, if any.
+    std::shared_ptr<Variant> best;
+    for (const auto &kv : sh->variants)
+      if (kv.second->base_key == v.base_key && kv.second->req.shape == v.req.shape &&
+          alike(v, *kv.second) && (!best || kv.second->last_used > best->last_used))
+        best = kv.second;
+    return best;
   }
 
   static std::size_t size_of(const cvc::image &img, const std::vector<cvc::image> &frames) {
