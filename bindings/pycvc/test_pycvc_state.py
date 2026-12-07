@@ -461,10 +461,11 @@ def test_state_info_is_the_dsl_record():
     assert info["modified"] > 1.6e9, info["modified"]  # seconds since 1970, written just now
     assert info["link"] == "" and info["link_mode"] == "" and info["expires"] is None
     assert info["data_type"] == ""
-    # The same record the DSL gives.
+    # The same record the DSL gives (run gives the printed value).
     ex = pycvc.Exec(app)
-    assert ex.run('(get-attr (state-info "inspect.gain") "properties")') == info["properties"]
-    assert ex.run('(state-child-names "inspect")') == ["gain"]
+    assert ex.run('(get-attr (get-attr (state-info "inspect.gain") "properties") "max")') == "10"
+    assert ex.run('(get-attr (state-info "inspect.gain") "comment")') == info["comment"]
+    assert ex.run('(string.join (state-child-names "inspect") ",")') == "gain"
     assert pycvc.state_info(root, "inspect.missing") is None
 
 
@@ -514,8 +515,8 @@ def test_state_set_typed_keeps_the_type():
 def test_parse_runs_text_with_eval():
     # SDK-9: (parse text) is DSL text as code; with eval, "evaluate this string".
     ex = pycvc.Exec(pycvc.make_app())
-    assert ex.run('(eval (parse "(+ 1 2)"))') == 3
-    assert ex.run('(try (parse "(+ 1") (catch (ParseError e) (get-attr e "line")))') == 1
+    assert ex.run('(eval (parse "(+ 1 2)"))') == "3"  # run gives the printed value
+    assert ex.run('(try (parse "(+ 1") (catch (ParseError e) (get-attr e "line")))') == "1"
 
 
 def test_state_inspector_reads_are_per_app():
