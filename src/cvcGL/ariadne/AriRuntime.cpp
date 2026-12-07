@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cvc/ariadne/ariadne.h>                // Runtime::document_scope()
 #include <cvc/ariadne/bind.h>                   // sync_scene_visibility
+#include <cvc/ariadne/holon.h>                  // kMujocoMenagerieProperty
 #include <cvc/ariadne/scene_quality.h>          // AdaptiveQuality (O21)
 #include <cvc/ariadne/stream/stream_channel.h>  // subscribe / deliver_mode
 #include <cvc/ariadne/stream/stream_registry.h> // stream_registry::for_app / lookup
@@ -518,6 +519,7 @@ public:
     o.threaded = threaded;
     if (r.clock.max_lag > 0.0) // the scene's clock: { max_lag }, else kSimCatchup
       o.max_lag = r.clock.max_lag;
+    o.mujoco_menagerie = r.app->properties(ari::kMujocoMenagerieProperty);
     o.capture = [rs] { // on the worker, under the lock: the binding may be a restart's new one
       if (rs->physics_binding)
         rs->physics_binding->tracker().capture();

@@ -187,13 +187,14 @@ avatar_swim avatar_swim_of(const std::map<std::string, double> &params);
 
 // HUMANOID@1 (ARIADNE_WORLDS.md section 18.12; docs/MUJOCO.md, "Walking"): every avatar is a
 // Unitree G1 walking in MuJoCo (cvc::physics::g1_walker: unitree_rl_gym's policy on the Menagerie's
-// G1), on its own MuJoCo ground, and its box in this world follows the robot's pelvis as a
-// kinematic body. The box pushes what it meets and is pushed by nothing: the robot is MuJoCo's, and
-// Jolt sees its proxy (docs/MUJOCO.md's one-way coupling). A drive turns the intent into a velocity
-// command (humanoid_command), and the robot takes the 2 ms MuJoCo steps the world's time has
-// reached, so the policy keeps its 2 ms step and 20 ms control period on any holon rate. The
-// reserve is not spent. A robot that falls stands up again where it fell (the policy cannot get
-// up).
+// G1), on its own MuJoCo ground (the world's terrain, or a floor at its feet), and its body in this
+// world is a proxy: a dynamic box of the robot's mass, set where the robot is at each drive. The
+// proxy meets what moves in Jolt with the robot's mass, and what a touch did to its velocity in the
+// last step comes back to the robot as a push on its torso (two-way contact: a car knocks it over,
+// a wall stops it). A drive turns the intent into a velocity command (humanoid_command), and the
+// robot takes the 2 ms MuJoCo steps the world's time has reached, so the policy keeps its 2 ms step
+// and 20 ms control period on any holon rate. The reserve is not spent. A robot that falls stands
+// up again where it fell (the policy cannot get up).
 struct avatar_humanoid {
   bool on = false;
   // The robot's MJCF: the Menagerie's unitree_g1/scene.xml (the host finds it; holon_config).
@@ -202,7 +203,8 @@ struct avatar_humanoid {
   // range (vx -0.8 to 1, vy +-0.5, wz +-1): a move faster than these is cut to them.
   double max_vx = 1.0, max_vy = 0.5, max_wz = 1.0;
   double k_yaw = 2.0; // the turn toward the intent's facing: rad/s per rad of error
-  // Its MuJoCo ground: null keeps the model's floor, the plane z = 0 (a flat world is best given
+  // Its MuJoCo ground: the world's terrain (the holon gives it), or null for the model's floor,
+  // a plane, raised to the height of the feet each robot is stood on (a flat world is best given
   // so: see docs/MUJOCO.md).
   std::shared_ptr<const cvc::height_field> terrain;
   bool operator==(const avatar_humanoid &) const = default;
@@ -333,7 +335,7 @@ public:
   // Throws std::out_of_range for an unknown pid.
   avatar_motion motion(const std::string &pid) const;
   // HUMANOID@1 (avatar_humanoid above): on, every dynamic avatar (each one here now, at its feet,
-  // and each added later) is a G1 in MuJoCo with a kinematic box; off, each is a box the walker
+  // and each added later) is a G1 in MuJoCo with its proxy; off, each is a box the walker
   // drives again, at the robot's feet. Throws cvc::unsupported_exception when it is on in a build
   // without MuJoCo, and cvc::physics_error when the model does not load; the avatars are then as
   // they were.
@@ -396,14 +398,30 @@ private:
     // ones that time reaches). Shared only so that an avatar stays copyable; never aliased.
     std::shared_ptr<cvc::physics::g1_walker> g1;
     std::int64_t drives = 0;
+    // Its Jolt proxy (two-way contact): the velocity the last drive gave it, the bodies touching
+    // it, and whether the last step touched it at all.
+    cvc::physics::vec3 proxy_velocity;
+    std::vector<std::uint32_t> touching;
+    bool touched = false;
   };
   std::uint32_t create_avatar(const cvc::physics::body_state &feet, bool dynamic, double mass);
-  // The robot for an avatar standing at FEET (humanoid@1); and the box's feet for where it is now.
+  // A's body: its box, or a robot's proxy, a dynamic box of its model's mass that stands
+  // kProxyClearance over its feet (clear of the ground) and is set where the robot is each drive.
+  std::uint32_t create_body(avatar &a, const cvc::physics::body_state &feet);
+  // Set robot A's proxy where the robot will be at the end of the coming step.
+  void set_proxy(avatar &a);
+  // What the last step did to robot A's proxy while something touched it, as an impulse (N s) on
+  // the robot: zero when nothing did.
+  cvc::physics::vec3 proxy_push(avatar &a);
+  // The last step's contacts into each robot's touching and touched, once per world tick.
+  void read_touches();
+  std::uint64_t _touches_tick = ~std::uint64_t{0};
+  // The robot for an avatar standing at FEET (humanoid@1: on the terrain, or on a floor at the
+  // feet's height); and its feet (on its ground, facing its heading) for where it is now.
   std::shared_ptr<cvc::physics::g1_walker> make_walker(const cvc::physics::body_state &feet) const;
   cvc::physics::body_state walker_feet(const cvc::physics::g1_walker &g) const;
-  // A box's state (its centre, upright) for its feet.
-  cvc::physics::body_state centre_of(const cvc::physics::body_state &feet) const;
-  // humanoid@1's drive: the command, the steps the time has reached, the box after the pelvis.
+  // humanoid@1's drive: the push from the last step, the command, the steps the time has reached,
+  // the proxy after the robot.
   void drive_humanoid(avatar &a, const avatar_intent &in);
   avatar_humanoid _humanoid;
   void add_avatar_material();

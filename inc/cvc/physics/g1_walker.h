@@ -49,6 +49,8 @@ struct g1_walker_options {
   // it replaces.
   std::shared_ptr<const cvc::height_field> terrain;
   std::string floor = "floor";
+  // Without a terrain, the floor's height (m): mujoco_robot_options::floor_height.
+  double floor_height = 0.0;
   // Where it starts: standing at rest at (x, y) on the ground, facing yaw (rad, from +x).
   double x = 0.0, y = 0.0, yaw = 0.0;
   // MuJoCo's energies (mujoco_robot's books), off by default: a walker rarely needs them.
@@ -89,6 +91,8 @@ public:
   vec3 velocity() const;
   // The pelvis below 0.5 m over the ground under it, or the torso tilted past 60 degrees.
   bool fallen() const;
+  // The ground's height under (x, y): the terrain's (NaN off it), else the floor's.
+  double ground_at(double x, double y) const;
   // The 29 joint angles (rad, g1 order), and the pelvis's pose: what a client needs to draw it.
   g1_joints joint_angles() const;
   vec3 pelvis_position() const;
@@ -117,6 +121,7 @@ private:
   mujoco_robot _robot;
   g1_walk_controller _ctl;
   std::shared_ptr<const cvc::height_field> _terrain;
+  double _floor_height = 0.0;
   std::array<int, g1_joint_count> _act{}; // the robot's actuator for each G1 joint
   std::array<int, g1_joint_count> _qpos{}, _qvel{};
   int _pelvis = -1, _torso = -1;

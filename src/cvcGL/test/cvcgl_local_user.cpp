@@ -7,7 +7,10 @@
 //   2. W held walks them, about as fast as the rules' walk speed, the room tree has their pose at
 //      the holon's tick, room_view draws their marker there, and the camera's orbit centre follows;
 //   3. in a lake (a water node over a hollow), the user spawned out of their depth swims, and W
-//      swims them across, slower than they walk.
+//      swims them across, slower than they walk;
+//   4. in a world of humanoids (humanoid@1, ARIADNE_WORLDS.md section 18.12) the user is a G1 in
+//      the local holon, drawn as one, and W walks it (with MuJoCo and the Menagerie: the host's
+//      setting, CVC_MUJOCO_MENAGERIE, or beside the program; skipped without).
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -18,6 +21,7 @@
 #include <cvc/ariadne/world_worker.h>
 #include <cvc/core/app.h>
 #include <cvc/gl/CameraController.h>
+#include <cvc/gl/GraphicsNode.h>
 #include <cvc/gl/ImGuiOverlay.h>
 #include <cvc/gl/SceneGraph.h>
 #include <cvc/gl/SceneRenderer.h>
@@ -25,9 +29,11 @@
 #include <cvc/gl/ariadne/local_user.h>
 #include <cvc/gl/ariadne/room_view.h>
 #include <cvc/physics/backend.h>
+#include <cvc/physics/g1_walker.h>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vtkMatrix4x4.h>
 
 namespace gla = cvc::gl::ariadne;
 namespace ari = cvc::ariadne;
@@ -56,6 +62,15 @@ static const char *kAvatars = R"(world:
     archetypes:
       person: { body: { mass: 70, width: 0.5, height: 1.7, density: 985 },
                 controllers: [walker@2] }
+)";
+
+static const char *kG1 = R"(world:
+  avatars:
+    archetypes:
+      g1: { body: { mass: 35, width: 0.45, height: 1.32, density: 985 },
+            controllers: [humanoid@1] }
+  controllers:
+    humanoid@1: { params: { max_vx: 1.0, walk_speed: 0.8 } }
 )";
 
 static const char *kFlat = R"(scene:
@@ -226,6 +241,49 @@ static void test_swims(const std::string &doc) {
       "still swimming out there");
 }
 
+static void test_g1(const std::string &doc) {
+  std::printf("== a world of humanoids: the user is a G1, drawn as one ==\n");
+  const std::string menagerie = ari::find_mujoco_menagerie();
+  if (!cvc::physics::g1_walker::available() || menagerie.empty()) {
+    std::printf("  SKIP (no MuJoCo in this build, or no Menagerie: set CVC_MUJOCO_MENAGERIE)\n");
+    return;
+  }
+  host h;
+  h.app.properties(ari::kMujocoMenagerieProperty, menagerie); // the host's own setting
+  h.rt.load(doc);
+  h.frames(3);
+  const gla::local_user *u = h.rt.local_walker();
+  chk(u != nullptr, "the humanoids' world has a user");
+  if (!u)
+    return;
+  ari::world_worker &w = const_cast<ari::world_worker &>(u->worker());
+  h.frames(10);
+  chk(w.local_holon().walker(u->pid()) != nullptr, "a G1 in the world's local holon");
+  gla::room_view &view = const_cast<gla::local_user *>(u)->view();
+  chk(view.avatar_skeleton(u->pid()) == "g1", "room_view draws the user as a G1");
+  chk(h.sg.getGraphics(gla::room_view::bone_node_id(u->pid(), 0)) != nullptr &&
+          !h.sg.getGraphics(gla::room_view::avatar_node_id(u->pid()))->isVisible(),
+      "its boxes in the scene, the marker's box hidden");
+  const cvc::physics::body_state start = feet_of(*u);
+  h.cam.keyDown("w");
+  h.frames(60);
+  h.cam.keyUp("w");
+  const cvc::physics::body_state now = feet_of(*u);
+  const double walked =
+      std::hypot(now.position.x - start.position.x, now.position.y - start.position.y);
+  std::printf("  the G1 walked %.2f m in 2 s (walk speed 0.8 m/s)\n", walked);
+  chk(walked > 0.6, "W walks the G1");
+  // The pelvis's block (the first of the seven after the 23 links) over where it stands.
+  const std::shared_ptr<cvc::gl::GraphicsNode> pelvis =
+      h.sg.getGraphics(gla::room_view::bone_node_id(u->pid(), 23));
+  const vtkMatrix4x4 *m = pelvis ? pelvis->getTransform() : nullptr;
+  chk(m &&
+          std::hypot(m->GetElement(0, 3) - now.position.x, m->GetElement(1, 3) - now.position.y) <
+              0.3 &&
+          m->GetElement(2, 3) > now.position.z + 0.5,
+      "its pelvis drawn over where it stands");
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0); // each line out before a timeout's kill
   if (!gla::AriRuntime::have_yaml()) {
@@ -245,6 +303,9 @@ int main() {
   std::printf("  (section: %.2f s)\n", secs_since(t));
   t = wall_clock::now();
   test_swims(write_doc("cvcgl_local_user_lake.ari", meta + kAvatars + kLakeSpawn + kLake));
+  std::printf("  (section: %.2f s)\n", secs_since(t));
+  t = wall_clock::now();
+  test_g1(write_doc("cvcgl_local_user_g1.ari", meta + kG1 + kFlat));
   std::printf("  (section: %.2f s)\n", secs_since(t));
   std::printf("%s (%d failure%s)\n", fails ? "FAILED" : "PASSED", fails, fails == 1 ? "" : "s");
   return fails ? 1 : 0;

@@ -2382,10 +2382,21 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     prediction asks what the robot does.
 - **The kernel** (`avatar_world::set_humanoid`, `avatar_humanoid`, `cvc/ariadne/avatar_physics.h`).
   - Every dynamic avatar is a `g1_walker`: the Menagerie's G1 in MuJoCo, on its own MuJoCo
-    ground, by default the model's floor at z = 0.
-  - Its box in the holon's Jolt world is a kinematic body that follows the pelvis, so the box
-    pushes what it meets and nothing pushes the robot: the one-way coupling docs/MUJOCO.md
-    planned.
+    ground. That ground is the world's terrain when the holon has one (a generated world's height
+    field, a terrain node's body, or the room statics' height field: `terrain_of` in holon.cpp),
+    else the model's floor plane raised to the feet the robot is stood on
+    (`mujoco_robot_options::floor_height`), so a flat world at any height is a plane, the
+    robot's best ground (docs/MUJOCO.md). A height field with holes or of more than 2048 x 2048
+    samples is not taken: the floor then. A new ground (a switch, a Regenerate) rebuilds the
+    robots on it, and a start off the terrain's extent is held to it.
+  - Its body in the holon's Jolt world is a proxy: a dynamic box of the robot's mass (from its
+    model, 33 kg), standing 0.15 m over the feet so it does not rub the ground, set where the
+    robot is at each drive. What touched it in the last step (the world's contact events, which
+    a world reporting none reports from its first robot on) changed its velocity; that change,
+    less gravity's, is an impulse on the robot's torso, spread over the drive's MuJoCo steps.
+    So the coupling is two-way: a car knocks the robot over and goes on with the robot's share of
+    its momentum gone, a wall stops it, and two robots push each other. The water does not push
+    the proxy (the robot has no swimming).
   - A drive maps the intent with mjchar's `from_intent` (`humanoid_command`): the move is turned
     into the robot's heading frame and cut to max_vx and max_vy; the turn is k_yaw times the
     wrapped error to the intent's facing, cut to max_wz.
@@ -2399,10 +2410,14 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     runs it whenever its rules' controller is humanoid@1.
   - A client holon runs it only with `humanoid_prediction`; otherwise it predicts its avatar
     with the walker's box.
-  - The robot's model is the Menagerie's `unitree_g1/scene.xml`, found through
-    `holon_config::mujoco_menagerie` or the `CVC_MUJOCO_MENAGERIE` environment variable. A holon
-    that finds neither, a model that does not load, or a build without MuJoCo walks the avatars
-    as walker@1's boxes and says so on stderr; nothing throws.
+  - The robot's model is the Menagerie's `unitree_g1/scene.xml`, where `find_mujoco_menagerie`
+    finds it: the host's setting (`holon_config::mujoco_menagerie`; the app property
+    `kMujocoMenagerieProperty`, which the hosts' local holons take through
+    `world_worker::options::mujoco_menagerie`, and which `arisrv --mujoco-menagerie DIR` sets),
+    else `CVC_MUJOCO_MENAGERIE` (a web page's config `env:`), else `share/mujoco-menagerie` beside
+    the program (a cvcpkg prefix with `mujoco-menagerie` installed). A holon that finds none, a
+    model that does not load, or a build without MuJoCo walks the avatars as walker@1's boxes and
+    says so on stderr, once per reason; nothing throws.
 - **State.** Each robot is one object, `holon::walker(pid)`, with `save()`, `restore()` and
   `digest()`, which OW7j's world snapshots can take; world traces do not record participants in
   v1. Two server holons given the same inputs end on the same robot digest and box, bit for bit.
@@ -2418,6 +2433,24 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - Open for Joe: this key of its own is backward compatible, since an older client ignores it.
     The alternative is an optional block in the pose stream's entries beside the root, which
     would cost less per update but changes the stream's format.
+- **Drawing** (`room_view`, so arigl, ariglx and the web pages alike: they are the same C++).
+  - A participant with joints is drawn as the robot instead of its box: 30 boxes, each of the
+    G1's links from joint to joint plus blocks for its pelvis, torso, head, hands and feet, sized
+    from the Menagerie's meshes (`humanoid_bones`, `cvc/ariadne/humanoid_pose.h`). They are built
+    once in the participant's look (the head, hands and feet in its visor colour) and posed each
+    frame on the shown pose's feet.
+  - The poses come from the G1's kinematic tree compiled into every libcvc
+    (`cvc::physics::g1_body_poses`, no MuJoCo), which puts every body where MuJoCo has it to
+    1.2e-15 m.
+  - The joints are the holon's own robot's where it runs one (a host's local holon, a client
+    that predicts with it), else the relay's block. A block 2 s behind the holon's clock is from
+    before the rules changed: the box again.
+- **In a browser** (`cvcpkg/recipes/ariglx-web`). ariglx-web links MuJoCo, so a page's local
+  holon walks the G1, and ships the Menagerie's G1 (37 files, 19.7 MB) in
+  `mujoco-menagerie/unitree_g1/` with `unitree_g1.preload.json`: the `preload` and `env` a page
+  config takes to load it (`CVC_MUJOCO_MENAGERIE` is `{doc_dir}mujoco-menagerie`, the page's new
+  placeholder for where the document's files land). A conference client draws a G1 from the
+  relay's block without MuJoCo or the model.
 - **Tests.**
   - `HolonHumanoidTest.AG1WalksWhereItsIntentSays`: a server holon at 120 Hz. Asked for 0.6 m/s
     east, the G1 walks 3.12 m in 5 s, 0.12 m off its line, its box on the pelvis. Asked for
@@ -2432,20 +2465,27 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     the user joined through a local room as OW7f's local user is, walks the G1 at the asked
     pace, and the room tree has its joint block: 3.32 m in 5.19 s at 0.6 m/s asked, 0.18 m off
     its line.
+  - `AG1StandsOnTheFloorItIsPlacedOn` (a slab at z = 1.5), `AG1WalksOnTheRoomsTerrain` (a 1 in
+    25 slope in the room's statics: 2.95 m up it in 6 s, its feet on the terrain),
+    `AWallStopsAG1` (4.97 m in 8 s in the open, stopped at 1.79 m by a wall at 2 m) and
+    `ACarKnocksAG1Over` (a 1200 kg block at 6 m/s throws it 2.6 m and knocks it over, and goes
+    on at 4.4 m/s, where a kinematic box would have stopped it; it loses more than one robot's
+    momentum because the fallen robot stands again in its way and is hit again).
+    `AHostFindsTheMenagerie`, `HumanoidPoseTest.TheG1IsDrawnAsBoxesOnItsLinks`, and
+    `G1Walker.ItsBodiesStandWhereTheKinematicTreeSays`.
+  - cvcGL: `cvcgl_room_view` draws a peer as a G1 from its block, with its head and feet in
+    place, and as its box again once the block is stale. `cvcgl_local_user` walks a G1 user in
+    the host's local holon with no relay and draws it (0.94 m in 2 s on W).
   - Measured on Windows, MSVC 19.44 Release, MuJoCo 4.0.0 and the Menagerie from cvcpkg. The
     holon suites pass with it: holon_test 75, holon_sync_test 42, and AriadneWorldWorker.
 - **Not yet.**
-  - Drawing: arigl and the web pages do not draw a G1 from the joint block yet. They need the
-    Menagerie's G1 (or a skinned character, mujoco-characters' level 1) and its forward
-    kinematics.
-  - The robot's ground from the world: its MuJoCo floor is z = 0 unless the host gives it a
-    height field (`avatar_humanoid::terrain`), and the holon does not yet take the world's
-    terrain for it.
-  - Two-way contact: a car does not knock the robot, and the robot walks through statics the
-    Jolt world has and its MuJoCo world does not.
-  - The full-model prediction's correction to the server's joint block (only the box is
+  - A skinned character (mujoco-characters' level 1) in place of the boxes.
+  - Joint angles drawn between blocks: a peer's limbs move at the blocks' 30 Hz while its root
+    moves smoothly.
+  - The full-model prediction's correction to the server's joint block (only the root is
     corrected today).
+  - A ground that is neither a height field nor flat (a mesh) is the floor at the feet.
   - A join costs about 0.3 s (301 ms measured: the G1's MJCF parsed and compiled, its meshes
     included). A compiled model shared between avatars would make a join cheaper.
-  - wasm: the code has no platform dependence beyond MuJoCo's, but no ariglx-web build with
-    `CVC_WITH_MUJOCO` has been made, and the page would need the G1's model files.
+  - wasm: ariglx-web's recipe links MuJoCo and ships the model, but it has not been built on a
+    workstation; CI's ariglx-web job builds and smoke-tests it.

@@ -152,9 +152,10 @@
   // page, ws:// on http), {random} five random characters, the same everywhere in one page load.
   const random = Math.random().toString(36).slice(2, 7).padEnd(5, '0');
   const wsOrigin = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host;
+  let docDir = '/'; // {doc_dir}: the document's directory, once boot() has resolved it
   function fill(s) {
     return s.split('{origin}').join(location.origin).split('{ws_origin}').join(wsOrigin)
-        .split('{random}').join(random);
+        .split('{random}').join(random).split('{doc_dir}').join(docDir);
   }
 
   // url_env / fragment_env: which parameters of the page's URL (its query, or its #fragment, which
@@ -359,6 +360,8 @@
     }
     srcUrl.hash = '';
     srcShown = state.src = srcUrl.href;
+    // Where the document and its preload land in the module's filesystem: their URL's path.
+    docDir = srcUrl.pathname.replace(/[^/]*$/, '');
     // The placeholders (fill) in a flag, a config argument or an env value, e.g. an app's own
     // server: --instance {origin}, or a relay at {ws_origin}/ws. Not in the URL's ?arg=: those
     // are taken as given.

@@ -47,6 +47,26 @@ double quat_yaw(const ph::quat &q) {
   return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
 }
 
+// (x, y) held to terrain T's extent, a hair inside: where a robot can stand (its MuJoCo ground
+// ends there). Unchanged without one.
+ph::vec3 on_terrain(const cvc::height_field *t, double x, double y) {
+  if (t && t->rows() >= 2 && t->cols() >= 2) {
+    constexpr double kIn = 1e-6;
+    const double xa = t->x0(), xb = t->x0() + t->dx() * (t->cols() - 1);
+    const double ya = t->y0(), yb = t->y0() + t->dy() * (t->rows() - 1);
+    x = std::clamp(x, std::min(xa, xb) + kIn, std::max(xa, xb) - kIn);
+    y = std::clamp(y, std::min(ya, yb) + kIn, std::max(ya, yb) - kIn);
+  }
+  return {x, y, 0.0};
+}
+
+// A robot's proxy stands this far over its feet (m), at most a quarter of the box: clear of the
+// ground under it, and of a slope's rise across its width up to about 30 degrees.
+constexpr double kProxyClearance = 0.15;
+// The most one step's touch may change the robot's velocity by (m/s): a body set into another
+// (a respawn) can be thrown out faster than any car hits.
+constexpr double kMaxKick = 20.0;
+
 } // namespace
 
 avatar_world::avatar_world(double fixed_dt, const avatar_body &body,
@@ -120,8 +140,7 @@ void avatar_world::move_to(ph::world &shared, const std::map<std::string, ph::bo
   _has_material = false; // added to the new world with the first avatar created in it
   for (auto &kv : _avatars) {
     const auto it = feet.find(kv.first);
-    kv.second.id = create_avatar(it != feet.end() ? it->second : ph::body_state{},
-                                 kv.second.dynamic && !kv.second.g1, kv.second.mass);
+    kv.second.id = create_body(kv.second, it != feet.end() ? it->second : ph::body_state{});
   }
   // The old world's bodies may be gone: an obstacle comes back at the origin until held again.
   for (auto &kv : _obstacles)
@@ -151,6 +170,37 @@ std::uint32_t avatar_world::create_avatar(const ph::body_state &feet, bool dynam
   d.linear_damping = 0.0;
   d.angular_damping = 0.0;
   d.allow_sleeping = false; // an idle avatar must still be pushable and respond to its intent
+  return _world->add_body(d).value;
+}
+
+std::uint32_t avatar_world::create_body(avatar &a, const ph::body_state &feet) {
+  // A new body touches nothing yet (the ids it touched may be gone, or another body's now).
+  a.touching.clear();
+  a.touched = false;
+  if (!a.g1)
+    return create_avatar(feet, a.dynamic, a.mass);
+  if (!_has_material)
+    add_avatar_material();
+  // What touches a proxy is read from the world's contact events (read_touches): a world that
+  // reports none (an avatar world's own, by default) reports them from its first robot on.
+  if (_world->config().contacts == ph::contact_reporting::none) {
+    ph::world_config cfg = _world->config();
+    cfg.contacts = ph::contact_reporting::added_removed;
+    _world->reconfigure(cfg);
+  }
+  const double c = std::min(kProxyClearance, 0.25 * _body.height);
+  ph::body_desc d;
+  d.shape = ph::box{ph::vec3{0.5 * _body.width, 0.5 * _body.width, 0.5 * (_body.height - c)}};
+  d.motion = ph::motion_type::dynamic;
+  d.position = feet.position + ph::vec3{0.0, 0.0, c + 0.5 * (_body.height - c)};
+  d.rotation = feet.rotation;
+  d.linear_velocity = feet.linear_velocity;
+  d.material = static_cast<ph::material_id>(_avatar_material);
+  d.mass = a.g1->robot().mass();
+  d.displacement = 0.0; // the water's pushes are not the robot's (it has no swimming)
+  d.linear_damping = 0.0;
+  d.angular_damping = 0.0;
+  d.allow_sleeping = false;
   return _world->add_body(d).value;
 }
 
@@ -233,8 +283,7 @@ void avatar_world::set_statics(const std::vector<avatar_static> &statics) {
       _ground.push_back(made);
   }
   for (auto &kv : _avatars)
-    kv.second.id =
-        create_avatar(kept[kv.first], kv.second.dynamic && !kv.second.g1, kv.second.mass);
+    kv.second.id = create_body(kv.second, kept[kv.first]);
   for (auto &kv : _obstacles)
     kv.second.id = create_obstacle(kv.second.half_extents, held[kv.first]);
 }
@@ -243,8 +292,7 @@ void avatar_world::recreate_avatars(const std::map<std::string, ph::body_state> 
   for (const auto &kv : _avatars)
     _world->remove_body(bid(kv.second.id));
   for (auto &kv : _avatars)
-    kv.second.id =
-        create_avatar(feet.at(kv.first), kv.second.dynamic && !kv.second.g1, kv.second.mass);
+    kv.second.id = create_body(kv.second, feet.at(kv.first));
 }
 
 void avatar_world::set_body(const avatar_body &body) {
@@ -341,12 +389,12 @@ void avatar_world::add_avatar(const std::string &pid, const ph::body_state &feet
   a.energy.ledger.start = a.energy.reserve;
   if (_humanoid.on && dynamic) {
     try {
-      a.g1 = make_walker(feet); // its box is kinematic, after the robot
+      a.g1 = make_walker(feet); // its body is the robot's proxy
     } catch (const std::exception &e) {
       std::fprintf(stderr, "avatar_world: %s walks as a box (%s)\n", pid.c_str(), e.what());
     }
   }
-  a.id = create_avatar(a.g1 ? walker_feet(*a.g1) : feet, dynamic && !a.g1, a.mass);
+  a.id = create_body(a, a.g1 ? walker_feet(*a.g1) : feet);
   _avatars[pid] = std::move(a);
 }
 
@@ -684,10 +732,16 @@ void avatar_world::set_reserve(const std::string &pid, double joules) {
 
 void avatar_world::place(const std::string &pid, const ph::body_state &feet) {
   avatar &a = _avatars.at(pid);
-  if (a.g1) { // the robot stands there afresh, and its box with it
-    a.g1->reset(feet.position.x, feet.position.y, quat_yaw(feet.rotation));
+  if (a.g1) { // the robot stands there afresh, and its proxy with it
+    const double floor = a.g1->ground_at(feet.position.x, feet.position.y);
+    if (!_humanoid.terrain && std::isfinite(feet.position.z) && feet.position.z != floor) {
+      a.g1 = make_walker(feet); // another floor's height: a robot made for it
+    } else {
+      const ph::vec3 at = on_terrain(_humanoid.terrain.get(), feet.position.x, feet.position.y);
+      a.g1->reset(at.x, at.y, quat_yaw(feet.rotation));
+    }
     a.drives = 0;
-    _world->set_state(bid(a.id), centre_of(walker_feet(*a.g1)));
+    set_proxy(a);
     return;
   }
   ph::body_state s = feet;
@@ -805,31 +859,24 @@ std::shared_ptr<ph::g1_walker> avatar_world::make_walker(const ph::body_state &f
   ph::g1_walker_options o;
   o.model = _humanoid.model;
   o.terrain = _humanoid.terrain;
-  o.x = feet.position.x;
-  o.y = feet.position.y;
+  if (!o.terrain && std::isfinite(feet.position.z))
+    o.floor_height = feet.position.z; // a flat ground: the model's floor where it stands
+  const ph::vec3 at = on_terrain(o.terrain.get(), feet.position.x, feet.position.y);
+  o.x = at.x;
+  o.y = at.y;
   o.yaw = quat_yaw(feet.rotation);
   return std::make_shared<ph::g1_walker>(o);
 }
 
 ph::body_state avatar_world::walker_feet(const ph::g1_walker &g) const {
   const ph::vec3 p = g.pelvis_position(), v = g.robot().base_velocity();
-  double ground = 0.0;
-  if (_humanoid.terrain) {
-    const double z = _humanoid.terrain->height(p.x, p.y);
-    if (std::isfinite(z))
-      ground = z;
-  }
+  double ground = g.ground_at(p.x, p.y);
+  if (!std::isfinite(ground))
+    ground = 0.0;
   ph::body_state s;
   s.position = {p.x, p.y, ground};
   s.rotation = yaw_quat(g.heading());
   s.linear_velocity = {v.x, v.y, 0.0};
-  return s;
-}
-
-ph::body_state avatar_world::centre_of(const ph::body_state &feet) const {
-  ph::body_state s = feet;
-  s.position = feet.position + ph::vec3{0.0, 0.0, 0.5 * _body.height};
-  s.angular_velocity = ph::vec3{0.0, 0.0, 0.0};
   return s;
 }
 
@@ -844,18 +891,88 @@ void avatar_world::drive_humanoid(avatar &a, const avatar_intent &in) {
   const double h = ph::g1_walk_policy::physics_step;
   const auto due =
       static_cast<std::int64_t>(std::floor(static_cast<double>(a.drives) * _dt / h + 1e-9));
-  if (due > g.steps())
-    g.advance(static_cast<int>(due - g.steps()));
+  // What hit its proxy in the last step pushes it (two-way contact): the impulse spread over the
+  // steps this drive runs, on its torso.
+  const ph::vec3 push = proxy_push(a);
+  const int n = due > g.steps() ? static_cast<int>(due - g.steps()) : 0;
+  const bool pushed = n > 0 && (push.x != 0.0 || push.y != 0.0 || push.z != 0.0);
+  if (pushed)
+    g.robot().apply_wrench(g.robot().body("torso_link"), push * (1.0 / (n * h)));
+  if (n > 0)
+    g.advance(n);
+  if (pushed)
+    g.robot().clear_wrenches();
   if (g.fallen()) { // it cannot get up: it stands again where it fell
     const ph::vec3 p = g.pelvis_position();
-    g.reset(p.x, p.y, g.heading());
+    const ph::vec3 at = on_terrain(_humanoid.terrain.get(), p.x, p.y);
+    g.reset(at.x, at.y, g.heading());
     a.drives = 0;
-    _world->set_state(bid(a.id), centre_of(walker_feet(g)));
-    return;
   }
-  const ph::body_state f = walker_feet(g);
-  _world->move_kinematic(bid(a.id), f.position + ph::vec3{0.0, 0.0, 0.5 * _body.height},
-                         f.rotation);
+  set_proxy(a);
+}
+
+void avatar_world::set_proxy(avatar &a) {
+  const ph::body_state f = walker_feet(*a.g1);
+  const double c = std::min(kProxyClearance, 0.25 * _body.height);
+  ph::body_state s;
+  // Where the robot is (its time runs a step ahead of the world's), a step back along its
+  // velocity, so the step ends with the proxy on it.
+  s.position =
+      f.position + ph::vec3{0.0, 0.0, c + 0.5 * (_body.height - c)} - f.linear_velocity * _dt;
+  s.rotation = f.rotation;
+  s.linear_velocity = f.linear_velocity;
+  _world->set_state(bid(a.id), s);
+  a.proxy_velocity = f.linear_velocity;
+}
+
+void avatar_world::read_touches() {
+  const std::uint64_t tick = _world->tick();
+  if (tick == _touches_tick)
+    return;
+  _touches_tick = tick;
+  for (auto &kv : _avatars)
+    kv.second.touched = false;
+  const std::vector<ph::contact_event> events = _world->contacts();
+  if (events.empty())
+    return;
+  const auto robot = [this](std::uint32_t body) -> avatar * {
+    for (auto &kv : _avatars)
+      if (kv.second.g1 && kv.second.id == body)
+        return &kv.second;
+    return nullptr;
+  };
+  for (const ph::contact_event &e : events)
+    for (int side = 0; side < 2; ++side) {
+      avatar *a = robot(side == 0 ? e.body_a.value : e.body_b.value);
+      if (!a)
+        continue;
+      const std::uint32_t other = side == 0 ? e.body_b.value : e.body_a.value;
+      std::vector<std::uint32_t> &t = a->touching;
+      const auto it = std::lower_bound(t.begin(), t.end(), other);
+      if (e.type == ph::contact_event::kind::removed) {
+        if (it != t.end() && *it == other)
+          t.erase(it);
+        continue;
+      }
+      a->touched = true;
+      if (it == t.end() || *it != other)
+        t.insert(it, other);
+    }
+}
+
+ph::vec3 avatar_world::proxy_push(avatar &a) {
+  read_touches();
+  if (!a.touched && a.touching.empty())
+    return {};
+  // The step's change to the velocity the proxy was given, less gravity's: the touch's alone.
+  const ph::body_state s = _world->state(bid(a.id));
+  ph::vec3 dv = s.linear_velocity - a.proxy_velocity - _world->config().gravity * _dt;
+  const double m = std::sqrt(dv.x * dv.x + dv.y * dv.y + dv.z * dv.z);
+  if (!std::isfinite(m))
+    return {};
+  if (m > kMaxKick)
+    dv = dv * (kMaxKick / m);
+  return dv * a.g1->robot().mass();
 }
 
 void avatar_world::set_humanoid(const avatar_humanoid &h) {
@@ -901,7 +1018,10 @@ ph::g1_walker *avatar_world::walker_of(const std::string &pid) {
 }
 
 ph::body_state avatar_world::state(const std::string &pid) const {
-  ph::body_state s = _world->state(bid(_avatars.at(pid).id));
+  const avatar &a = _avatars.at(pid);
+  if (a.g1)
+    return walker_feet(*a.g1);
+  ph::body_state s = _world->state(bid(a.id));
   s.position = s.position - ph::vec3{0.0, 0.0, 0.5 * _body.height};
   return s;
 }

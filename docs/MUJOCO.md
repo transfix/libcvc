@@ -227,10 +227,25 @@ g1.joint_angles();                    // the 29 joints (Menagerie order), for dr
 - **Limits.** Flat ground only, no getting up after a fall (`fallen()` says when it has), arms
   held.
 - **As an avatar** (`humanoid@1`, ARIADNE_WORLDS.md section 18.12): a holon whose rules give the
-  person that controller makes each avatar a `g1_walker`. Its box in the Jolt world follows the
-  pelvis as a kinematic body. The robot steps `advance(n)`, n being the 2 ms steps the holon's time
-  has reached, so the policy keeps its rates on a 120 Hz holon. The relay publishes a joint block
-  for drawing (`cvc/ariadne/humanoid_pose.h`).
+  person that controller makes each avatar a `g1_walker`. The robot steps `advance(n)`, n being
+  the 2 ms steps the holon's time has reached, so the policy keeps its rates on a 120 Hz holon.
+  - Its ground is the world's terrain (a height field), or the model's floor raised to where it
+    stands (`floor_height`) in a flat world.
+  - Its body in the Jolt world is a proxy: a dynamic box of its mass, set where the robot is at
+    each drive. The velocity a touch gave the proxy in the last step comes back to the robot as a
+    push on its torso, so the coupling is two-way: a car knocks it over, a wall stops it.
+  - The relay publishes a joint block (`cvc/ariadne/humanoid_pose.h`), and clients draw the G1
+    from it with its kinematic tree (`g1_body_poses`, no MuJoCo; within 1.2e-15 m of MuJoCo's
+    bodies) as boxes on its links (`humanoid_bones`).
+  - The model is found by `find_mujoco_menagerie`: the host's setting (arisrv
+    `--mujoco-menagerie DIR`, the app property `system.mujoco_menagerie`), else
+    `CVC_MUJOCO_MENAGERIE`, else `share/mujoco-menagerie` beside the program.
+- **In a browser**: ariglx-web links MuJoCo and ships the G1 in `mujoco-menagerie/unitree_g1/`
+  beside the page. A page whose world walks a G1 merges `mujoco-menagerie/unitree_g1.preload.json`
+  into its `ariadne.config.json`: its `preload` (the scene, the MJCF and its 35 meshes, 19.7 MB,
+  relative to a document served beside the page) and its `env`, `CVC_MUJOCO_MENAGERIE:
+  "{doc_dir}mujoco-menagerie"`. A conference page draws other people's robots from the relay's
+  blocks without either.
 
 The `mujoco_robot` options this needed are general:
 
@@ -241,6 +256,8 @@ The `mujoco_robot` options this needed are general:
 - `rest_on_terrain` (off by default): a start that is clear of the terrain is also lowered until
   its nearest geom is within 0.1 mm of it.
 - `reset(x, y, yaw)`: the start's state stood somewhere else, its books begun again.
+- `floor_height`: without a terrain, the model's floor geom raised to this height, and the start
+  taken from it.
 
 **Parity with mjchar.** `src/cvc/tests/gen_g1_walk_trace.py` runs mjchar's numpy walker on the
 Menagerie's G1 for 300 control periods (6 s) through five commands. Two of them are past the
@@ -340,14 +357,13 @@ cvc mujoco stand deps/share/mujoco-menagerie/unitree_go2/scene.xml --slope 10 --
   checkpoints from the C-PHAST authors, or one trained on MuJoCo. Then `plant_kind::legged`
   follows the dynamic plants' pattern. The G1 has such a policy now (Walking, above); the Go2
   does not.
-- **Coupling to the Jolt world.** The plan is a one-way kinematic proxy of the robot in Jolt, and
-  the vehicles as mocap bodies in MuJoCo, over the shared height field. Two-way contact comes
-  later.
+- **Coupling to the Jolt world, for the Go2.** The G1 avatar is coupled both ways through its
+  proxy (Walking, above: "As an avatar"). The Go2 is not coupled to a Jolt world yet.
 - **The gym itself.** The binding gives a gym's `reset` / `step` and readouts. A scenario
   registry (push recovery first), observation and reward conventions, and C-PHAST as the
   planning baseline come with the lab.
 - **Other platforms.** cvcpkg publishes `mujoco` for macOS, Windows, wasm and wasm-mt. CI builds
-  and tests Linux x86_64; Windows x86_64 has been built and tested locally. macOS and wasm are not
-  built yet.
+  and tests Linux x86_64; Windows x86_64 has been built and tested locally. ariglx-web's recipe
+  links the wasm and wasm-mt builds (CI's ariglx-web job); macOS is not built yet.
 - **Walking beyond flat ground.** The G1's policy was trained on flat ground and does not get up
   after a fall; rough terrain, getting up and arms that swing need other policies or training.

@@ -93,6 +93,9 @@ struct mujoco_robot_options {
   // floor. A field with holes (NaN) is refused: MuJoCo's height fields have none.
   std::shared_ptr<const cvc::height_field> terrain;
   std::string floor = "floor";
+  // Without a terrain, the floor raised to this height (m), for a flat ground that is not at
+  // z = 0: the start is taken from the ground there. Ignored with a terrain.
+  double floor_height = 0.0;
   double timestep = 0.0; // s; 0 keeps the model's (the Go2's is 0.002)
   // MuJoCo's energies (mjENBL_ENERGY), for energy() and books().
   bool energy = true;
@@ -311,6 +314,7 @@ public:
 private:
   std::unique_ptr<detail::mujoco_engine> _e;
   std::shared_ptr<const cvc::height_field> _terrain; // for reset(x, y, yaw)
+  double _floor_height = 0.0;                        // ... without one
 };
 
 // A standing trial, as the tests and `cvc mujoco stand` run it: a robot on a plane that rises

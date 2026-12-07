@@ -22,14 +22,19 @@
 #include <cvc/ariadne/scene_world.h>
 #include <cvc/ariadne/world_spawns.h> // open_ground_spawn_points
 #include <cvc/ariadne/world_vehicles.h>
+#include <cvc/core/process.h>  // find_mujoco_menagerie: beside the program
 #include <cvc/core/sim_tick.h> // holon_config_at: a world's rate
+#include <cvc/geometry/height_field.h>
 #include <cvc/nav/world_grid.h>
 #include <cvc/physics/g1_walker.h>
 #include <cvc/physics/world.h>
+#include <cvc/world/world_geometry.h>
 #include <exception>
+#include <filesystem>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <variant>
 
 namespace cvc {
 namespace ariadne {
@@ -90,11 +95,60 @@ avatar_swim swim_of(const world_rules &r) {
 }
 bool swims_under(const world_rules &r) { return swim_of(r).on; }
 
-// humanoid@1 under R (section 18.12): the robot's knobs and model; off for any other controller,
-// for a client that predicts with the walker, and where the model cannot be found or run (WHY
-// says which, for the last two).
+// The robot's MuJoCo ground (humanoid@1): a height field it can take whole, holes-free and at
+// most this many samples (a generated world's 1200 m at 5 m is 241 x 241); else null, a flat
+// floor at each robot's feet.
+constexpr std::size_t kMaxRobotTerrain = 2048u * 2048u;
+std::shared_ptr<const cvc::height_field> robot_terrain(std::shared_ptr<const cvc::height_field> f) {
+  if (!f || f->rows() < 2 || f->cols() < 2 ||
+      static_cast<std::size_t>(f->rows()) * static_cast<std::size_t>(f->cols()) > kMaxRobotTerrain)
+    return nullptr;
+  for (float z : f->heights())
+    if (!std::isfinite(z))
+      return nullptr;
+  return f;
+}
+
+// The terrain of SCENE's world on (a generated world's, else a terrain node's body), or without a
+// scene the statics' (a geometry's height field, or a terrain body's): what the robots walk on.
+std::shared_ptr<const cvc::height_field> terrain_of(SceneWorld *scene,
+                                                    const std::vector<avatar_static> &statics) {
+  namespace ph = cvc::physics;
+  std::shared_ptr<const cvc::height_field> f;
+  if (scene) {
+    std::shared_ptr<const cvc::nav::world_grid> grid;
+    scene->vehicle_ground(grid, f);
+    for (const SceneWorldBody &b : scene->bodies()) {
+      if (f)
+        break;
+      if (b.ground && !b.moves && b.desc)
+        if (const auto *t = std::get_if<ph::terrain>(&b.desc->shape))
+          f = t->field;
+    }
+    return robot_terrain(f);
+  }
+  for (const avatar_static &s : statics) {
+    if (f)
+      break;
+    if (!s.ground)
+      continue;
+    if (s.type == avatar_static::kind::geometry && s.geometry) {
+      for (const cvc::world::geometry_item &it : s.geometry->items())
+        if ((f = it.height_field()))
+          break;
+    } else if (s.type == avatar_static::kind::body && s.body) {
+      if (const auto *t = std::get_if<ph::terrain>(&s.body->shape))
+        f = t->field;
+    }
+  }
+  return robot_terrain(f);
+}
+
+// humanoid@1 under R (section 18.12): the robot's knobs, model and ground (TERRAIN); off for any
+// other controller, for a client that predicts with the walker, and where the model cannot be
+// found or run (WHY says which, for the last two).
 avatar_humanoid humanoid_of(const world_rules &r, const holon_config &cfg, holon_role role,
-                            std::string &why) {
+                            std::shared_ptr<const cvc::height_field> terrain, std::string &why) {
   const avatar_controller &c = r.controller();
   if (!(c.kernel == "humanoid" && c.version == 1))
     return {};
@@ -104,35 +158,48 @@ avatar_humanoid humanoid_of(const world_rules &r, const holon_config &cfg, holon
     why = "this build has no MuJoCo";
     return {};
   }
-  std::string dir = cfg.mujoco_menagerie;
-  if (dir.empty())
-    if (const char *e = std::getenv("CVC_MUJOCO_MENAGERIE"))
-      dir = e;
+  const std::string dir = find_mujoco_menagerie(cfg.mujoco_menagerie);
   if (dir.empty()) {
-    why = "no MuJoCo Menagerie: holon_config::mujoco_menagerie or CVC_MUJOCO_MENAGERIE";
+    why = "no MuJoCo Menagerie: the host's setting (arisrv --mujoco-menagerie), "
+          "CVC_MUJOCO_MENAGERIE, or share/mujoco-menagerie beside the program";
     return {};
   }
   avatar_humanoid h = avatar_humanoid_of(c.params);
   h.model = dir + "/unitree_g1/scene.xml";
+  h.terrain = std::move(terrain);
   return h;
 }
+} // namespace
 
-// W's avatars as R says: robots under humanoid@1, or walker@1's boxes when they cannot be (said on
-// stderr).
-void apply_humanoid(avatar_world &w, const world_rules &r, const holon_config &cfg,
-                    holon_role role) {
+std::string find_mujoco_menagerie(const std::string &given) {
+  if (!given.empty())
+    return given;
+  if (const char *e = std::getenv("CVC_MUJOCO_MENAGERIE"))
+    if (*e)
+      return e;
+  const std::filesystem::path self = cvc::process::self_path();
+  if (self.empty())
+    return std::string();
+  const std::filesystem::path dir = self.parent_path().parent_path() / "share" / "mujoco-menagerie";
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(dir / "unitree_g1" / "scene.xml", ec))
+    return dir.generic_string();
+  return std::string();
+}
+
+void holon::apply_humanoid(avatar_world &w, const world_rules &r, SceneWorld *scene) {
   std::string why;
-  const avatar_humanoid h = humanoid_of(r, cfg, role, why);
-  if (!why.empty())
-    std::fprintf(stderr, "holon: humanoid@1's avatars walk as boxes (%s)\n", why.c_str());
+  const avatar_humanoid h = humanoid_of(r, _cfg, _role, terrain_of(scene, _statics_list), why);
   try {
     w.set_humanoid(h);
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "holon: humanoid@1's avatars walk as boxes (%s)\n", e.what());
+    why = e.what();
     w.set_humanoid(avatar_humanoid{});
   }
+  if (!why.empty() && why != _humanoid_note)
+    std::fprintf(stderr, "holon: humanoid@1's avatars walk as boxes (%s)\n", why.c_str());
+  _humanoid_note = why;
 }
-} // namespace
 
 holon_config holon_config_at(holon_config cfg, double hz) {
   if (!cvc::sim_rate_valid(hz))
@@ -170,7 +237,7 @@ holon::holon(holon_role role, holon_config cfg)
       _world->set_gravity(_cfg.rules.physics.gravity);
       _world->set_jump_speed(jump_speed_of(_cfg.rules));
       _world->set_swim(swim_of(_cfg.rules));
-      apply_humanoid(*_world, _cfg.rules, _cfg, _role);
+      apply_humanoid(*_world, _cfg.rules, nullptr);
       const world_physics &wp = _cfg.rules.physics; // the room's wind (O14)
       _world->set_wind(
           {wp.wind_speed, wp.wind_dir * 3.14159265358979323846 / 180.0, wp.wind_gustiness},
@@ -407,6 +474,7 @@ void holon::respawn_all_on_new_ground() {
   if (now == _scene_ground)
     return;
   _scene_ground = now;
+  apply_humanoid(*_world, _applied, _scene); // the robots on the new ground's terrain
   for (auto &kv : _participants) {
     participant &p = kv.second;
     if (p.drives != 0 && p.drives != p.body)
@@ -769,8 +837,10 @@ void holon::set_statics(const std::vector<avatar_static> &statics, const section
   _water_after.clear();  // the water as it is now, from the start
   _water_trimmed = false;
   ++_water_gen;          // the avatars' water again at their next step (avatar_water_for)
-  if (_world && !_scene) // with a world attached, its bodies are the statics
+  if (_world && !_scene) { // with a world attached, its bodies are the statics
     _world->set_statics(statics);
+    apply_humanoid(*_world, _applied, nullptr); // the robots on the statics' terrain
+  }
   // A jolt vehicle's or a boat's model runs on the statics (OW5i, OW5j), and a dynamic plant's
   // meets them (OW5p): its world again, the vehicle where it is (a dynamic plant's with its drive
   // as it was).
@@ -928,14 +998,14 @@ bool holon::attach_world(SceneWorld *world, std::string *why) {
                                           _applied.policy.energy);
     next->set_jump_speed(jump_speed_of(_applied));
     next->set_swim(swim_of(_applied));
-    apply_humanoid(*next, _applied, _cfg, _role);
+    apply_humanoid(*next, _applied, world);
   } else {
     next = std::make_unique<avatar_world>(_clock.fixed_dt(), _applied.avatar().body,
                                           _applied.policy.energy);
     next->set_gravity(_applied.physics.gravity);
     next->set_jump_speed(jump_speed_of(_applied));
     next->set_swim(swim_of(_applied));
-    apply_humanoid(*next, _applied, _cfg, _role);
+    apply_humanoid(*next, _applied, nullptr);
     const world_physics &wp = _applied.physics; // the room's wind (O14)
     next->set_wind({wp.wind_speed, wp.wind_dir * 3.14159265358979323846 / 180.0, wp.wind_gustiness},
                    wp.wind_base);
@@ -1289,7 +1359,7 @@ void holon::apply_world_rules(const world_rules &r) {
     _world->set_energy_policy(r.policy.energy);
   _world->set_jump_speed(jump_speed_of(r));
   _world->set_swim(swim_of(r));
-  apply_humanoid(*_world, r, _cfg, _role);
+  apply_humanoid(*_world, r, _scene);
   _applied = r;
 }
 

@@ -31,10 +31,12 @@
 #include <cvc/ariadne/world_rules.h>    // world_rules: the rules tests
 #include <cvc/ariadne/world_vehicles.h> // vehicle_desc_of: a boat's numbers
 #include <cvc/core/app.h>
+#include <cvc/geometry/height_field.h> // a sloped terrain for the G1
 #include <cvc/physics/backend.h>
 #include <cvc/physics/body.h>
 #include <cvc/physics/g1_walker.h>
 #include <cvc/physics/types.h>
+#include <cvc/physics/world.h>
 #include <cvc/volume/volume.h> // a lake for the boat
 #include <gtest/gtest.h>
 #include <limits>
@@ -2971,6 +2973,265 @@ TEST(HolonHumanoidTest, WithoutItsModelAHumanoidWalksAsABox) {
   server.set_intent("A", walk);
   run(server, 240);
   EXPECT_GT(server.state("A").position.x, 5.0) << "the box walks";
+}
+
+namespace {
+// humanoid@1's kernel in an avatar world of its own, and what the tests below put in it.
+cvc::ariadne::avatar_humanoid g1_humanoid() {
+  cvc::ariadne::avatar_humanoid h;
+  h.on = true;
+  h.model = std::string(CVC_MUJOCO_MENAGERIE_DIR) + "/unitree_g1/scene.xml";
+  return h;
+}
+cvc::ariadne::avatar_body g1_body() { return cvc::ariadne::avatar_body{35.0, 0.45, 1.32}; }
+// A 60 m slab whose top is at z.
+cvc::ariadne::avatar_static floor_at(double z) {
+  cvc::ariadne::avatar_static g;
+  g.center = vec3{0.0, 0.0, z - 0.1};
+  g.half_extents = vec3{30.0, 30.0, 0.1};
+  g.ground = true;
+  return g;
+}
+avatar_intent toward(double vx, double vy, double yaw) {
+  avatar_intent in;
+  in.move = vec3{vx, vy, 0.0};
+  in.yaw = yaw;
+  return in;
+}
+void drive_for(cvc::ariadne::avatar_world &w, const std::string &pid, const avatar_intent &in,
+               int steps) {
+  for (int i = 0; i < steps; ++i) {
+    w.drive(pid, in);
+    w.step();
+  }
+}
+} // namespace
+
+// A flat ground that is not at z = 0: the robot's MuJoCo floor is raised to the feet it is stood
+// on, so it stands and walks there (not 1.5 m under the floor, nor over it).
+TEST(HolonHumanoidTest, AG1StandsOnTheFloorItIsPlacedOn) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  cvc::ariadne::avatar_world w(1.0 / 120.0, g1_body());
+  w.set_statics({floor_at(1.5)});
+  w.set_humanoid(g1_humanoid());
+  w.add_avatar("A", at(2.0, 0.0, 1.5), true);
+  const cvc::physics::g1_walker *g = w.walker_of("A");
+  ASSERT_NE(g, nullptr);
+  EXPECT_DOUBLE_EQ(g->ground_at(2.0, 0.0), 1.5);
+  drive_for(w, "A", toward(0.0, 0.0, 0.0), 120);
+  EXPECT_FALSE(g->fallen());
+  EXPECT_DOUBLE_EQ(w.state("A").position.z, 1.5);
+  EXPECT_GT(g->pelvis_position().z - 1.5, 0.6);
+  EXPECT_LT(g->pelvis_position().z - 1.5, 0.85);
+  drive_for(w, "A", toward(0.5, 0.0, 0.0), 360);
+  EXPECT_FALSE(g->fallen());
+  EXPECT_GT(w.state("A").position.x, 2.8);
+  EXPECT_DOUBLE_EQ(w.state("A").position.z, 1.5);
+  // Stood on the floor again elsewhere: the same robot, reset there.
+  w.place("A", at(-3.0, 1.0, 1.5));
+  EXPECT_EQ(w.walker_of("A"), g);
+  EXPECT_NEAR(w.state("A").position.x, -3.0, 0.02);
+}
+
+// The room's terrain is the robot's ground: a holon gives its statics' height field to MuJoCo, so
+// the G1 walks up a slope with its feet on it.
+TEST(HolonHumanoidTest, AG1WalksOnTheRoomsTerrain) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  holon server(holon_role::server, humanoid_config());
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  constexpr int n = 81; // 40 m at 0.5 m, rising 1 in 25 to the east
+  std::vector<float> heights(static_cast<std::size_t>(n) * n);
+  for (int r = 0; r < n; ++r)
+    for (int c = 0; c < n; ++c)
+      heights[static_cast<std::size_t>(r) * n + c] = static_cast<float>((-20.0 + 0.5 * c) / 25.0);
+  const auto field =
+      std::make_shared<const cvc::height_field>(n, n, -20.0, -20.0, 0.5, 0.5, heights);
+  auto body = std::make_shared<cvc::physics::body_desc>();
+  body->shape = cvc::physics::terrain{field, {}, 0.005};
+  body->motion = cvc::physics::motion_type::static_;
+  cvc::ariadne::avatar_static terrain;
+  terrain.type = cvc::ariadne::avatar_static::kind::body;
+  terrain.body = body;
+  terrain.ground = true;
+  server.set_statics({terrain}, 1);
+  server.add_participant("A", false, at(0.0, 0.0, 0.0));
+  const cvc::physics::g1_walker *g = server.walker("A");
+  ASSERT_NE(g, nullptr);
+  EXPECT_NEAR(g->ground_at(3.0, 1.0), field->height(3.0, 1.0), 1e-12)
+      << "the robot's ground is the room's terrain";
+  run(server, 60);
+  server.set_intent("A", toward(0.5, 0.0, 0.0));
+  run(server, 720); // 6 s up the slope
+  g = server.walker("A");
+  const body_state s = server.state("A");
+  std::printf("humanoid: 6 s up a 1 in 25 slope: %.3f m east, %.3f m up\n", s.position.x,
+              s.position.z);
+  EXPECT_FALSE(g->fallen());
+  EXPECT_GT(s.position.x, 2.0);
+  EXPECT_NEAR(s.position.z, field->height(s.position.x, s.position.y), 1e-9)
+      << "its feet on the terrain";
+  EXPECT_GT(s.position.z, 0.08);
+}
+
+// Two-way contact: a static wall stops a walking G1 (its proxy meets the wall, and the push comes
+// back to the robot), where without the wall it walks on past.
+TEST(HolonHumanoidTest, AWallStopsAG1) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  const auto walk = [](bool wall) {
+    cvc::ariadne::avatar_world w(1.0 / 120.0, g1_body());
+    std::vector<cvc::ariadne::avatar_static> statics{floor_at(0.0)};
+    if (wall) {
+      cvc::ariadne::avatar_static s; // its face at x = 2
+      s.center = vec3{2.2, 0.0, 1.0};
+      s.half_extents = vec3{0.2, 3.0, 1.0};
+      statics.push_back(s);
+    }
+    w.set_statics(statics);
+    w.set_humanoid(g1_humanoid());
+    w.add_avatar("A", at(0.0, 0.0, 0.0), true);
+    double furthest = 0.0;
+    for (int i = 0; i < 960; ++i) { // 8 s east at 0.6 m/s
+      w.drive("A", toward(0.6, 0.0, 0.0));
+      w.step();
+      furthest = std::max(furthest, w.walker_of("A")->pelvis_position().x);
+    }
+    return furthest;
+  };
+  const double open = walk(false), walled = walk(true);
+  std::printf("humanoid: 8 s east: %.3f m in the open, %.3f m toward a wall at 2 m\n", open,
+              walled);
+  EXPECT_GT(open, 3.5);
+  EXPECT_LT(walled, 2.0 - 0.15) << "the proxy's half width short of the wall";
+}
+
+// Two-way contact: a car (a 1200 kg block sliding on ice at 6 m/s) knocks a standing G1 over and
+// goes on, where a kinematic box would have stopped it. It loses more than one robot's momentum
+// (35 kg at 6 m/s: 0.18 m/s of its speed): a fallen robot stands again where it fell, at rest and
+// still in the car's way, and is hit again.
+TEST(HolonHumanoidTest, ACarKnocksAG1Over) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  struct outcome {
+    double car_speed = 0.0, moved = 0.0;
+    bool fell = false;
+  };
+  const auto hit = [](bool robot) {
+    cvc::ariadne::avatar_world w(1.0 / 120.0, g1_body());
+    w.set_statics({floor_at(0.0)});
+    w.set_humanoid(g1_humanoid());
+    w.add_avatar("A", at(0.0, 0.0, 0.0), true);
+    if (!robot)
+      w.remove_avatar("A");
+    drive_for(w, "A", toward(0.0, 0.0, 0.0), robot ? 60 : 0);
+    cvc::physics::material ice;
+    ice.name = "ice";
+    ice.friction = 0.0f;
+    cvc::physics::body_desc car;
+    car.shape = cvc::physics::box{vec3{1.0, 0.9, 0.6}};
+    car.position = vec3{-4.0, 0.0, 0.6};
+    car.linear_velocity = vec3{6.0, 0.0, 0.0};
+    car.mass = 1200.0;
+    car.material = w.world().add_material(ice);
+    car.linear_damping = 0.0;
+    car.allow_sleeping = false;
+    const cvc::physics::body_id id = w.world().add_body(car);
+    outcome o;
+    double last_time = 0.0;
+    for (int i = 0; i < 120; ++i) { // 1 s: the car reaches the robot at about 0.5 s
+      if (robot) {
+        w.drive("A", toward(0.0, 0.0, 0.0));
+        const cvc::physics::g1_walker *g = w.walker_of("A");
+        if (g->time() < last_time)
+          o.fell = true; // it fell, and stood again where it fell
+        last_time = g->time();
+        o.moved = std::max(o.moved, g->pelvis_position().x);
+      }
+      w.step();
+    }
+    o.car_speed = w.world().state(id).linear_velocity.x;
+    return o;
+  };
+  const outcome alone = hit(false), with = hit(true);
+  std::printf("humanoid: the car %.3f m/s alone, %.3f m/s after the G1; the G1 thrown %.3f m%s\n",
+              alone.car_speed, with.car_speed, with.moved, with.fell ? ", and fell" : "");
+  EXPECT_NEAR(alone.car_speed, 6.0, 0.01);
+  EXPECT_LT(with.car_speed, alone.car_speed - 0.05) << "the robot's mass slowed the car";
+  EXPECT_GT(with.car_speed, 3.0) << "a 35 kg robot, not a wall";
+  EXPECT_TRUE(with.fell || with.moved > 1.0) << "the car knocked it over";
+}
+
+// Where a host finds the robot's model: its own setting, else CVC_MUJOCO_MENAGERIE, else the
+// Menagerie installed beside the program (none beside a test binary).
+TEST(HolonHumanoidTest, AHostFindsTheMenagerie) {
+  const char *e = std::getenv("CVC_MUJOCO_MENAGERIE");
+  const std::string was = e ? e : "";
+  const auto set = [](const char *v) {
+#ifdef _WIN32
+    _putenv_s("CVC_MUJOCO_MENAGERIE", v ? v : "");
+#else
+    if (v)
+      setenv("CVC_MUJOCO_MENAGERIE", v, 1);
+    else
+      unsetenv("CVC_MUJOCO_MENAGERIE");
+#endif
+  };
+  set("from-the-environment");
+  EXPECT_EQ(cvc::ariadne::find_mujoco_menagerie("the-hosts-own"), "the-hosts-own");
+  EXPECT_EQ(cvc::ariadne::find_mujoco_menagerie(), "from-the-environment");
+  set(nullptr);
+  EXPECT_EQ(cvc::ariadne::find_mujoco_menagerie(), "");
+  set(e ? was.c_str() : nullptr);
+}
+
+// The G1 drawn as boxes: always the same 30 (23 links, 7 blocks), standing on its feet with its
+// head at a G1's height, each link's box as long as the link, and a knee bend moving the shin and
+// foot but not the thigh.
+TEST(HumanoidPoseTest, TheG1IsDrawnAsBoxesOnItsLinks) {
+  EXPECT_EQ(cvc::ariadne::humanoid_bone_count("g1"), 30u);
+  EXPECT_EQ(cvc::ariadne::humanoid_bone_count("h1"), 0u);
+  cvc::ariadne::humanoid_pose p;
+  p.pelvis = vec3{0.0, 0.0, 0.793};
+  p.joints.assign(29, 0.0);
+  const vec3 feet{1.0, 2.0, 0.5};
+  const std::vector<cvc::ariadne::humanoid_bone> b = cvc::ariadne::humanoid_bones(p, feet);
+  ASSERT_EQ(b.size(), 30u);
+  double low = 1e9, high = -1e9;
+  for (const auto &x : b) {
+    const double r =
+        0.5 * std::sqrt(x.size.x * x.size.x + x.size.y * x.size.y + x.size.z * x.size.z);
+    low = std::min(low, x.center.z - r);
+    high = std::max(high, x.center.z + r);
+  }
+  EXPECT_NEAR(b[b.size() - 5].center.z - feet.z, 0.793 + 0.044 + 0.384, 1e-9) << "the head";
+  EXPECT_TRUE(b[b.size() - 5].accent);
+  EXPECT_GT(high - feet.z, 1.25);
+  EXPECT_LT(high - feet.z, 1.45);
+  EXPECT_LT(std::fabs(b[b.size() - 2].center.z - feet.z), 0.05) << "a foot on the ground";
+  // The left knee bent: the boxes after it move, the thigh's does not, and none changes size.
+  p.joints[3] = 1.0;
+  const std::vector<cvc::ariadne::humanoid_bone> bent = cvc::ariadne::humanoid_bones(p, feet);
+  ASSERT_EQ(bent.size(), b.size());
+  int moved = 0;
+  for (std::size_t i = 0; i < b.size(); ++i) {
+    EXPECT_DOUBLE_EQ(bent[i].size.x, b[i].size.x);
+    if (std::hypot(std::hypot(bent[i].center.x - b[i].center.x, bent[i].center.y - b[i].center.y),
+                   bent[i].center.z - b[i].center.z) > 1e-6)
+      ++moved;
+  }
+  EXPECT_EQ(moved, 2) << "the shin and the left foot";
+  cvc::ariadne::humanoid_pose wrong = p;
+  wrong.joints.pop_back();
+  EXPECT_TRUE(cvc::ariadne::humanoid_bones(wrong, feet).empty());
 }
 
 TEST(HumanoidPoseTest, TheWireFormKeepsThePoseToItsSteps) {

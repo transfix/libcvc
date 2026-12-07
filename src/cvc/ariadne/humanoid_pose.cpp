@@ -117,5 +117,97 @@ bool decode_humanoid_pose(const std::string &text, humanoid_pose &out) {
   return true;
 }
 
+namespace {
+
+namespace ph = cvc::physics;
+
+// A block of the G1's figure, in body BODY's frame: its centre and size (m), the bounds of the
+// Menagerie's meshes (pelvis.STL, torso_link_rev_1_0.STL, head_link.STL, the rubber hands,
+// ankle_roll_link.STL) where g1.xml places them. Unitree Robotics' model, BSD-3-Clause: the notice
+// is beside the G1's numbers in src/cvc/physics/walk_policy.cpp.
+struct g1_block {
+  int body;
+  double center[3], size[3];
+  bool accent;
+};
+constexpr g1_block kG1Blocks[] = {
+    {0, {0.0, 0.0, -0.072}, {0.10, 0.13, 0.15}, false},          // pelvis
+    {15, {0.0085, 0.0, 0.1515}, {0.151, 0.216, 0.321}, false},   // torso
+    {15, {0.008, 0.0, 0.384}, {0.14, 0.156, 0.206}, true},       // head
+    {22, {0.1075, -0.0115, 0.010}, {0.132, 0.067, 0.106}, true}, // left hand
+    {29, {0.1075, 0.0115, 0.010}, {0.132, 0.067, 0.106}, true},  // right hand
+    {6, {0.038, 0.0, -0.0055}, {0.208, 0.076, 0.059}, true},     // left foot
+    {12, {0.038, 0.0, -0.0055}, {0.208, 0.076, 0.059}, true}};   // right foot
+// A link shorter than this (m) is drawn by its neighbours' boxes, not a box of its own.
+constexpr double kShortestLink = 0.04;
+
+ph::quat qmul(const ph::quat &a, const ph::quat &b) {
+  return {
+      a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z, a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+      a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w};
+}
+ph::vec3 qrotate(const ph::quat &q, const ph::vec3 &v) {
+  const ph::vec3 u{q.x, q.y, q.z};
+  const ph::vec3 t{2.0 * (u.y * v.z - u.z * v.y), 2.0 * (u.z * v.x - u.x * v.z),
+                   2.0 * (u.x * v.y - u.y * v.x)};
+  return {v.x + q.w * t.x + (u.y * t.z - u.z * t.y), v.y + q.w * t.y + (u.z * t.x - u.x * t.z),
+          v.z + q.w * t.z + (u.x * t.y - u.y * t.x)};
+}
+ph::quat qconj(const ph::quat &q) { return {q.w, -q.x, -q.y, -q.z}; }
+// The rotation taking +x to the unit vector D (the shortest one).
+ph::quat from_x(const ph::vec3 &d) {
+  const double c = d.x; // cos of the angle
+  if (c < -1.0 + 1e-12)
+    return {0.0, 0.0, 0.0, 1.0}; // half a turn about z
+  const double w = std::sqrt(0.5 * (1.0 + c));
+  const double k = 0.5 / w; // the axis x cross d = (0, -d.z, d.y), times sin(a / 2) / sin(a)
+  return {w, 0.0, -d.z * k, d.y * k};
+}
+
+} // namespace
+
+std::vector<humanoid_bone> humanoid_bones(const humanoid_pose &pose, const ph::vec3 &feet) {
+  std::vector<humanoid_bone> out;
+  if (pose.skeleton != "g1" || pose.joints.size() != static_cast<std::size_t>(ph::g1_joint_count))
+    return out;
+  ph::g1_joints q{};
+  std::copy(pose.joints.begin(), pose.joints.end(), q.begin());
+  const std::array<ph::g1_body_pose, ph::g1_body_count> b =
+      ph::g1_body_poses(feet + pose.pelvis, pose.pelvis_rotation, q);
+  // Each link from its parent's origin to its own, rigid in the parent's frame (its own hinge
+  // turns the link after it).
+  for (int i = 1; i < ph::g1_body_count; ++i) {
+    const ph::g1_body_pose &p = b[static_cast<std::size_t>(ph::g1_body_parent(i))];
+    const ph::vec3 w = b[static_cast<std::size_t>(i)].position - p.position;
+    const ph::vec3 local = qrotate(qconj(p.rotation), w);
+    const double len = std::sqrt(local.x * local.x + local.y * local.y + local.z * local.z);
+    if (len < kShortestLink)
+      continue;
+    const double thick = i <= 12 ? 0.075 : i <= 15 ? 0.09 : 0.055; // legs, spine, arms
+    humanoid_bone bone;
+    bone.center = p.position + w * 0.5;
+    bone.rotation = qmul(p.rotation, from_x(local * (1.0 / len)));
+    bone.size = {len, thick, thick};
+    out.push_back(bone);
+  }
+  for (const g1_block &k : kG1Blocks) {
+    const ph::g1_body_pose &p = b[static_cast<std::size_t>(k.body)];
+    humanoid_bone bone;
+    bone.center = p.position + qrotate(p.rotation, {k.center[0], k.center[1], k.center[2]});
+    bone.rotation = p.rotation;
+    bone.size = {k.size[0], k.size[1], k.size[2]};
+    bone.accent = k.accent;
+    out.push_back(bone);
+  }
+  return out;
+}
+
+std::size_t humanoid_bone_count(const std::string &skeleton) {
+  humanoid_pose rest;
+  rest.skeleton = skeleton;
+  rest.joints.assign(static_cast<std::size_t>(humanoid_joint_count(skeleton)), 0.0);
+  return humanoid_bones(rest, ph::vec3{}).size();
+}
+
 } // namespace ariadne
 } // namespace cvc

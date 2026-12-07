@@ -40,6 +40,7 @@ mujoco_robot_options robot_options(const g1_walker_options &o) {
   r.model = o.model;
   r.terrain = o.terrain;
   r.floor = o.floor;
+  r.floor_height = o.floor_height;
   r.timestep = g1_walk_policy::physics_step;
   r.energy = o.energy;
   r.keyframe = ""; // the model's qpos0, with every joint at the stand pose below
@@ -68,7 +69,8 @@ mujoco_robot_options robot_options(const g1_walker_options &o) {
 bool g1_walker::available() { return mujoco_robot::available() && g1_walk_policy::available(); }
 
 g1_walker::g1_walker(const g1_walker_options &o)
-    : _robot(robot_options(o)), _ctl(o.limits, o.correction), _terrain(o.terrain) {
+    : _robot(robot_options(o)), _ctl(o.limits, o.correction), _terrain(o.terrain),
+      _floor_height(o.terrain ? 0.0 : o.floor_height) {
   for (int i = 0; i < g1_joint_count; ++i) {
     const int a = _robot.actuator(g1_joint_name(i));
     if (a < 0 || _robot.mode(a) != actuator_mode::position)
@@ -137,9 +139,13 @@ walk_observation g1_walker::observe() const {
 double g1_walker::heading() const { return walk_heading(observe()); }
 vec3 g1_walker::velocity() const { return walk_velocity(observe()); }
 
+double g1_walker::ground_at(double x, double y) const {
+  return _terrain ? _terrain->height(x, y) : _floor_height;
+}
+
 bool g1_walker::fallen() const {
   const vec3 p = _robot.base_position();
-  const double ground = _terrain ? _terrain->height(p.x, p.y) : 0.0;
+  const double ground = ground_at(p.x, p.y);
   if (!std::isfinite(ground) || p.z - ground < kFallHeight)
     return true;
   const quat r = _robot.body_rotation(_torso);

@@ -46,6 +46,8 @@ void validate(const mujoco_robot_options &o) {
     throw cvc::physics_error("mujoco_robot: no model given");
   if (!std::isfinite(o.timestep) || o.timestep < 0.0)
     throw cvc::physics_error("mujoco_robot: timestep must be finite and >= 0");
+  if (!std::isfinite(o.floor_height))
+    throw cvc::physics_error("mujoco_robot: floor_height must be finite");
   if (!std::isfinite(o.x) || !std::isfinite(o.y) || !std::isfinite(o.yaw))
     throw cvc::physics_error("mujoco_robot: the start must be finite");
   if (!std::isfinite(o.kp) || !std::isfinite(o.kd) || o.kp < 0.0 || o.kd < 0.0)
@@ -68,10 +70,11 @@ void validate(const mujoco_robot_options &o) {
 }
 
 #ifdef CVC_WITH_MUJOCO
-// The ground under (x, y): the terrain's point and normal there, else the plane z = 0.
-detail::mujoco_ground ground_at(const cvc::height_field *terrain, double x, double y) {
+// The ground under (x, y): the terrain's point and normal there, else the floor's plane.
+detail::mujoco_ground ground_at(const cvc::height_field *terrain, double floor_height, double x,
+                                double y) {
   detail::mujoco_ground g;
-  g.point = {x, y, 0.0};
+  g.point = {x, y, floor_height};
   if (terrain) {
     const double z = terrain->height(x, y);
     if (!std::isfinite(z))
@@ -124,12 +127,13 @@ std::string mujoco_robot::version() {
 mujoco_robot::mujoco_robot(const mujoco_robot_options &o) {
 #ifdef CVC_WITH_MUJOCO
   validate(o);
-  const detail::mujoco_ground ground = ground_at(o.terrain.get(), o.x, o.y);
+  const detail::mujoco_ground ground = ground_at(o.terrain.get(), o.floor_height, o.x, o.y);
   detail::mujoco_grid grid;
   if (o.terrain)
     grid = grid_of(*o.terrain);
   _e = guarded([&] { return detail::make_mujoco_engine(o, o.terrain ? &grid : nullptr, ground); });
   _terrain = o.terrain;
+  _floor_height = o.terrain ? 0.0 : o.floor_height;
 #else
   validate(o);
   throw cvc::unsupported_exception("cvc::physics::mujoco_robot: this libcvc was built without "
@@ -377,7 +381,7 @@ void mujoco_robot::reset(double x, double y, double yaw) {
 #ifdef CVC_WITH_MUJOCO
   if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(yaw))
     throw cvc::physics_error("mujoco_robot: the start must be finite");
-  const detail::mujoco_ground ground = ground_at(_terrain.get(), x, y);
+  const detail::mujoco_ground ground = ground_at(_terrain.get(), _floor_height, x, y);
   guarded([&] { _e->reset_at(ground, yaw); });
 #else
   (void)x, (void)y, (void)yaw;

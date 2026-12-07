@@ -257,6 +257,12 @@ int main(int argc, char **argv) {
   //                              round trip and the room steps at 60 Hz: a lower rate saves the
   //                              relay's CPU more than bandwidth
   // Debugging (repeatable, in order):
+  //   --mujoco-menagerie DIR     humanoid@1's robot model (ARIADNE_WORLDS.md section 18.12): the
+  //                              MuJoCo Menagerie (DIR/unitree_g1/scene.xml) the room's holon and
+  //                              its documents' worlds run the G1 from. Default:
+  //                              $CVC_MUJOCO_MENAGERIE, else share/mujoco-menagerie beside arisrv
+  //                              (a cvcpkg install with mujoco-menagerie); without one, avatars
+  //                              walk as boxes
   //   --set KEY=VALUE            write VALUE to the state key KEY (from the app's root, e.g.
   //                              conf.rooms.main.topic) once the room's world and policies are
   //                              written, so it overrides them, and before a server document's
@@ -416,6 +422,7 @@ int main(int argc, char **argv) {
   std::string laneListen, laneAdvertise, laneMediaArg = "off";
   std::string avatarEnergyArg, avatarEmptyArg; // "": the world's
   std::string simHzArg;                        // --sim-hz ("": the world's)
+  std::string menagerieArg;                    // --mujoco-menagerie ("": find_mujoco_menagerie's)
   bool sceneFlag = false; // --scene was given (a --doc with a scene: is the world instead)
   bool leaveGraceFlag = false; // --leave-grace-s was given (it overrides the document's)
   std::string docPath;
@@ -523,6 +530,8 @@ int main(int argc, char **argv) {
       avatarEmptyArg = next("rest");
     else if (!std::strcmp(a, "--sim-hz"))
       simHzArg = next("");
+    else if (!std::strcmp(a, "--mujoco-menagerie"))
+      menagerieArg = next("");
     else if (!std::strcmp(a, "--doc")) {
       docFlag = true;
       docPath = next("");
@@ -853,6 +862,8 @@ int main(int argc, char **argv) {
 #endif
 
   cvc::app app;
+  if (!menagerieArg.empty()) // the documents' worlds take it too (world_worker::options)
+    app.properties(cvc::ariadne::kMujocoMenagerieProperty, menagerieArg);
   // What stops the relay: a SIGINT or SIGTERM once signals are routed here (route_signals, below),
   // a server document that fails or quits, or an arisrvx Python program that ends. The flag is
   // this app's (host_signals.h); the route is what lets a signal handler reach it.
@@ -1526,8 +1537,9 @@ int main(int argc, char **argv) {
   // by its round trip); the tree's copy of the poses is written every kTreePoseSteps steps
   // (1 Hz), for late joiners and the log -- and an avatar standing still is re-stamped there only
   // every kTreePoseHeartbeatS, since the stream's own heartbeat is what keeps clients' clocks.
-  cvc::ariadne::holon server_holon(cvc::ariadne::holon_role::server,
-                                   cvc::ariadne::room_holon_config(simHz));
+  cvc::ariadne::holon_config roomCfg = cvc::ariadne::room_holon_config(simHz);
+  roomCfg.mujoco_menagerie = menagerieArg;
+  cvc::ariadne::holon server_holon(cvc::ariadne::holon_role::server, roomCfg);
   std::printf("[arisrv] avatar physics: %s\n",
               server_holon.physics() ? "Jolt rigid bodies" : "kinematic (no Jolt in this build)");
   constexpr int kRoomSubsteps = 12;

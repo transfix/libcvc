@@ -52,6 +52,25 @@ std::string encode_humanoid_pose(const humanoid_pose &pose);
 // False (OUT untouched) for anything that is not a block of a skeleton this build knows.
 bool decode_humanoid_pose(const std::string &text, humanoid_pose &out);
 
+// A humanoid drawn as boxes (humanoid_bones): a box's centre and rotation in the world, its size
+// (m, along its own x, y and z), and whether it takes a look's accent colour (the head, hands and
+// feet: a visor's) rather than its body colour.
+struct humanoid_bone {
+  cvc::physics::vec3 center;
+  cvc::physics::quat rotation;
+  cvc::physics::vec3 size;
+  bool accent = false;
+};
+// The boxes POSE is drawn with, standing on FEET (its pelvis at FEET + pose.pelvis): for the G1,
+// each of its links from joint to joint, rigid in the link's frame (cvc::physics::g1_body_poses,
+// the kinematics with no MuJoCo), and its pelvis, torso, head, hands and feet as blocks the size of
+// the Menagerie's meshes. Empty for a skeleton this build does not know or the wrong number of
+// joints. A skeleton's boxes are always the same, in the same order and of the same sizes
+// (humanoid_bone_count of them), so a client builds them once and poses them each frame.
+std::vector<humanoid_bone> humanoid_bones(const humanoid_pose &pose,
+                                          const cvc::physics::vec3 &feet);
+std::size_t humanoid_bone_count(const std::string &skeleton);
+
 } // namespace ariadne
 } // namespace cvc
 

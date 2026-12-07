@@ -75,6 +75,76 @@ constexpr joint_range kJointRanges[g1_joint_count] = {
     {-2.618, 2.618},     {-1.0472, 2.0944},   {-1.97222, 1.97222}, {-1.61443, 1.61443},
     {-1.61443, 1.61443}};
 
+// Its kinematic tree, from the same g1.xml (under the notice above): each body's parent, its
+// position and rotation in the parent's frame (w, x, y, z, normalized where it is used, as MuJoCo
+// normalizes them), and the axis its hinge turns about (0 x, 1 y, 2 z).
+struct g1_body_def {
+  const char *name;
+  int parent;
+  double pos[3];
+  double quat[4];
+  int axis;
+};
+constexpr g1_body_def kBodies[g1_body_count] = {
+    {"pelvis", -1, {0.0, 0.0, 0.0}, {1.0, 0.0, 0.0, 0.0}, -1},
+    {"left_hip_pitch_link", 0, {0.0, 0.064452, -0.1027}, {1.0, 0.0, 0.0, 0.0}, 1},
+    {"left_hip_roll_link", 1, {0.0, 0.052, -0.030465}, {0.996179, 0.0, -0.0873386, 0.0}, 0},
+    {"left_hip_yaw_link", 2, {0.025001, 0.0, -0.12412}, {1.0, 0.0, 0.0, 0.0}, 2},
+    {"left_knee_link", 3, {-0.078273, 0.0021489, -0.17734}, {0.996179, 0.0, 0.0873386, 0.0}, 1},
+    {"left_ankle_pitch_link", 4, {0.0, -9.4445e-05, -0.30001}, {1.0, 0.0, 0.0, 0.0}, 1},
+    {"left_ankle_roll_link", 5, {0.0, 0.0, -0.017558}, {1.0, 0.0, 0.0, 0.0}, 0},
+    {"right_hip_pitch_link", 0, {0.0, -0.064452, -0.1027}, {1.0, 0.0, 0.0, 0.0}, 1},
+    {"right_hip_roll_link", 7, {0.0, -0.052, -0.030465}, {0.996179, 0.0, -0.0873386, 0.0}, 0},
+    {"right_hip_yaw_link", 8, {0.025001, 0.0, -0.12412}, {1.0, 0.0, 0.0, 0.0}, 2},
+    {"right_knee_link", 9, {-0.078273, -0.0021489, -0.17734}, {0.996179, 0.0, 0.0873386, 0.0}, 1},
+    {"right_ankle_pitch_link", 10, {0.0, 9.4445e-05, -0.30001}, {1.0, 0.0, 0.0, 0.0}, 1},
+    {"right_ankle_roll_link", 11, {0.0, 0.0, -0.017558}, {1.0, 0.0, 0.0, 0.0}, 0},
+    {"waist_yaw_link", 0, {0.0, 0.0, 0.0}, {1.0, 0.0, 0.0, 0.0}, 2},
+    {"waist_roll_link", 13, {-0.0039635, 0.0, 0.044}, {1.0, 0.0, 0.0, 0.0}, 0},
+    {"torso_link", 14, {0.0, 0.0, 0.0}, {1.0, 0.0, 0.0, 0.0}, 1},
+    {"left_shoulder_pitch_link",
+     15,
+     {0.0039563, 0.10022, 0.24778},
+     {0.990264, 0.139201, 1.38722e-05, -9.86868e-05},
+     1},
+    {"left_shoulder_roll_link", 16, {0.0, 0.038, -0.013831}, {0.990268, -0.139172, 0.0, 0.0}, 0},
+    {"left_shoulder_yaw_link", 17, {0.0, 0.00624, -0.1032}, {1.0, 0.0, 0.0, 0.0}, 2},
+    {"left_elbow_link", 18, {0.015783, 0.0, -0.080518}, {1.0, 0.0, 0.0, 0.0}, 1},
+    {"left_wrist_roll_link", 19, {0.1, 0.00188791, -0.01}, {1.0, 0.0, 0.0, 0.0}, 0},
+    {"left_wrist_pitch_link", 20, {0.038, 0.0, 0.0}, {1.0, 0.0, 0.0, 0.0}, 1},
+    {"left_wrist_yaw_link", 21, {0.046, 0.0, 0.0}, {1.0, 0.0, 0.0, 0.0}, 2},
+    {"right_shoulder_pitch_link",
+     15,
+     {0.0039563, -0.10021, 0.24778},
+     {0.990264, -0.139201, 1.38722e-05, 9.86868e-05},
+     1},
+    {"right_shoulder_roll_link", 23, {0.0, -0.038, -0.013831}, {0.990268, 0.139172, 0.0, 0.0}, 0},
+    {"right_shoulder_yaw_link", 24, {0.0, -0.00624, -0.1032}, {1.0, 0.0, 0.0, 0.0}, 2},
+    {"right_elbow_link", 25, {0.015783, 0.0, -0.080518}, {1.0, 0.0, 0.0, 0.0}, 1},
+    {"right_wrist_roll_link", 26, {0.1, -0.00188791, -0.01}, {1.0, 0.0, 0.0, 0.0}, 0},
+    {"right_wrist_pitch_link", 27, {0.038, 0.0, 0.0}, {1.0, 0.0, 0.0, 0.0}, 1},
+    {"right_wrist_yaw_link", 28, {0.046, 0.0, 0.0}, {1.0, 0.0, 0.0, 0.0}, 2}};
+
+quat qmul(const quat &a, const quat &b) {
+  return {
+      a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z, a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+      a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w};
+}
+
+vec3 qrotate(const quat &q, const vec3 &v) {
+  // v + 2 w (u x v) + 2 u x (u x v), u the vector part.
+  const vec3 u{q.x, q.y, q.z};
+  const vec3 t{2.0 * (u.y * v.z - u.z * v.y), 2.0 * (u.z * v.x - u.x * v.z),
+               2.0 * (u.x * v.y - u.y * v.x)};
+  return {v.x + q.w * t.x + (u.y * t.z - u.z * t.y), v.y + q.w * t.y + (u.z * t.x - u.x * t.z),
+          v.z + q.w * t.z + (u.x * t.y - u.y * t.x)};
+}
+
+quat qnormal(const quat &q) {
+  const double n = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+  return n > 0.0 ? quat{q.w / n, q.x / n, q.y / n, q.z / n} : quat{};
+}
+
 // unitree_rl_gym's G1: the legs' stand pose and gains, per leg.
 constexpr double kLegPose[6] = {-0.1, 0.0, 0.0, 0.3, -0.2, 0.0};
 constexpr double kLegKp[6] = {100.0, 100.0, 100.0, 150.0, 40.0, 40.0};
@@ -134,6 +204,27 @@ const char *g1_joint_name(int i) { return i >= 0 && i < g1_joint_count ? kJointN
 
 joint_range g1_joint_range(int i) {
   return i >= 0 && i < g1_joint_count ? kJointRanges[i] : joint_range{};
+}
+
+int g1_body_parent(int b) { return b >= 0 && b < g1_body_count ? kBodies[b].parent : -1; }
+const char *g1_body_name(int b) { return b >= 0 && b < g1_body_count ? kBodies[b].name : nullptr; }
+
+std::array<g1_body_pose, g1_body_count>
+g1_body_poses(const vec3 &pelvis, const quat &pelvis_rotation, const g1_joints &q) {
+  std::array<g1_body_pose, g1_body_count> out;
+  out[0] = {pelvis, qnormal(pelvis_rotation)};
+  for (int b = 1; b < g1_body_count; ++b) {
+    const g1_body_def &d = kBodies[b];
+    const g1_body_pose &p = out[static_cast<std::size_t>(d.parent)];
+    const quat local = qnormal(quat{d.quat[0], d.quat[1], d.quat[2], d.quat[3]});
+    const double h = 0.5 * q[static_cast<std::size_t>(b - 1)];
+    quat hinge{std::cos(h), 0.0, 0.0, 0.0};
+    (d.axis == 0 ? hinge.x : d.axis == 1 ? hinge.y : hinge.z) = std::sin(h);
+    out[static_cast<std::size_t>(b)] = {p.position +
+                                            qrotate(p.rotation, {d.pos[0], d.pos[1], d.pos[2]}),
+                                        qmul(qmul(p.rotation, local), hinge)};
+  }
+  return out;
 }
 
 double walk_heading(const walk_observation &o) {

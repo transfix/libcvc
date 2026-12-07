@@ -145,9 +145,9 @@ struct holon_config {
   // (holon_sync), the relay's and each client's alike.
   world_rules rules;
   // HUMANOID@1 (ARIADNE_WORLDS.md section 18.12): where the robot's model is, the MuJoCo
-  // Menagerie (its unitree_g1/scene.xml); empty, the CVC_MUJOCO_MENAGERIE environment variable's.
-  // A holon that finds neither, or a build without MuJoCo, walks humanoid@1's avatars as walker@1's
-  // boxes, and says so on stderr.
+  // Menagerie (its unitree_g1/scene.xml); empty, wherever find_mujoco_menagerie finds one. A holon
+  // that finds none, or a build without MuJoCo, walks humanoid@1's avatars as walker@1's boxes, and
+  // says so on stderr.
   std::string mujoco_menagerie;
   // CLIENT: predict the local avatar with its full model (the robot in MuJoCo, as the server runs
   // it), corrected to the server's poses, rather than with the walker's box (the default). The
@@ -168,6 +168,16 @@ struct holon_config {
 // for the default 120 Hz -- the same time at HZ as at CFG's own quantum, at least one tick each.
 // At 60 Hz max_skew_ticks 60 (0.5 s) becomes 30. Throws std::invalid_argument for another HZ.
 holon_config holon_config_at(holon_config cfg, double hz);
+
+// HUMANOID@1: the MuJoCo Menagerie a host runs the robot from. GIVEN when it is not empty (the
+// host's setting: holon_config::mujoco_menagerie, the app property kMujocoMenagerieProperty that
+// arisrv --mujoco-menagerie sets); else the CVC_MUJOCO_MENAGERIE environment variable's (a web
+// page's config env:); else, when it holds unitree_g1/scene.xml, the one installed beside the
+// program (<its directory>/../share/mujoco-menagerie, a cvcpkg prefix's layout); else empty.
+std::string find_mujoco_menagerie(const std::string &given = std::string());
+// The app property a host's own Menagerie setting is kept in (cvc::app::properties), which the
+// hosts' local holons (world_worker::options::mujoco_menagerie) take.
+inline constexpr const char *kMujocoMenagerieProperty = "system.mujoco_menagerie";
 
 // The world's four rules sections, as a holon takes them (holon::set_physics and the rest).
 enum class rules_section : int { physics = 0, archetypes, policy, controllers };
@@ -850,6 +860,10 @@ private:
   // Regenerate, a dataset loaded), so drives end (get_out) and every avatar respawns (spawn_for)
   // on the new ground. One whose own body is a vehicle stays in it.
   void respawn_all_on_new_ground();
+  // humanoid@1 under R in W (the robots, on the ground of SCENE, or of the statics without one),
+  // or walker@1's boxes when there can be none: said on stderr when the reason is new.
+  void apply_humanoid(avatar_world &w, const world_rules &r, SceneWorld *scene);
+  std::string _humanoid_note;                       // the last reason said
   std::vector<const spawn_point *> avatar_points(); // the spawns that serve avatars now
   // The points read off the attached world's ground when the document gives none for the world on
   // (made again when ground_rev or the world on changes).

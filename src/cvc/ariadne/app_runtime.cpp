@@ -8,17 +8,18 @@
 #include <chrono>
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
-#include <cvc/ariadne/backend.h>  // cvc::ariadne::Backend (set_backend)
-#include <cvc/ariadne/bind.h>     // resolve_bind / read_or_seed / write
-#include <cvc/ariadne/doc_args.h> // the document's command line
-#include <cvc/ariadne/files.h>    // (data-open): the files the app's programs picked
-#include <cvc/ariadne/grants.h>   // ARIADNE_SHELL.md 4.5 grant tokens in requires:
-#include <cvc/ariadne/loader.h>   // load_file / LoadResult / ChannelDecl / sources_changed
+#include <cvc/ariadne/backend.h>     // cvc::ariadne::Backend (set_backend)
+#include <cvc/ariadne/bind.h>        // resolve_bind / read_or_seed / write
+#include <cvc/ariadne/doc_args.h>    // the document's command line
+#include <cvc/ariadne/files.h>       // (data-open): the files the app's programs picked
+#include <cvc/ariadne/grants.h>      // ARIADNE_SHELL.md 4.5 grant tokens in requires:
+#include <cvc/ariadne/holon.h>       // kMujocoMenagerieProperty: the world worker's robot model
+#include <cvc/ariadne/loader.h>      // load_file / LoadResult / ChannelDecl / sources_changed
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene, realized here
 #include <cvc/ariadne/oidc_host.h>
 #include <cvc/ariadne/principal.h> // (data-open): a sandboxed caller's principal
-#include <cvc/ariadne/requires.h> // requires:, free_heads (what a document needs from its host)
-#include <cvc/ariadne/sandbox.h>  // (data-open): the formats a sandboxed caller may open
+#include <cvc/ariadne/requires.h>  // requires:, free_heads (what a document needs from its host)
+#include <cvc/ariadne/sandbox.h>   // (data-open): the formats a sandboxed caller may open
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
 #include <cvc/ariadne/uri.h>           // register_cvc_uri_handler
 #include <cvc/ariadne/uri_http_cache.h> // clear_http_cache (http_cache.clear)
@@ -1960,6 +1961,7 @@ void AppRuntime::start_world_holon() {
   o.threaded = threaded;
   if (worldMaxLag_ > 0.0) // the scene's clock: { max_lag }
     o.max_lag = worldMaxLag_;
+  o.mujoco_menagerie = app_.properties(kMujocoMenagerieProperty);
   try {
     worker_ = std::make_unique<world_worker>(*world_, app_.world_clock(), o);
     app_.log(2, threaded
@@ -2435,6 +2437,7 @@ void AppRuntime::start_mount_holon(const std::string &sub, RealizedMount &rm) {
   o.threaded = threaded;
   if (rm.realized && rm.realized->clock.max_lag > 0.0) // its scene's clock: { max_lag }
     o.max_lag = rm.realized->clock.max_lag;
+  o.mujoco_menagerie = app_.properties(kMujocoMenagerieProperty);
   try {
     rm.worker = std::make_unique<world_worker>(*rm.world, cvc::scene_clock(app_, sub), o);
     app_.log(2, "ari: the world mounted at '" + sub +
