@@ -445,6 +445,10 @@ struct WidgetNode {
   // bell_always (`notifications: always`) shows it with an empty feed too.
   bool tray_bell = false;
   bool bell_always = false;
+  // Kind::Menu: `role: app` (ARIADNE_SHELL.md 4.9, SH19). In a mounted application's bar, its
+  // items go straight into the application's menu rather than under a submenu of its own; alone
+  // it is an ordinary menu.
+  bool app_role = false;
   // Kind::Menubar: when its menus fold into one ≡ menu (§5.23): "auto" (or empty) when they and
   // the tray do not fit across the bar, "never", or "always".
   std::string collapse;

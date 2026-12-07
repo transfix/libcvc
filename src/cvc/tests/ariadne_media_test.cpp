@@ -440,6 +440,224 @@ TEST(MediaCache, APauseInDrawingDropsNothing) {
   EXPECT_EQ(dropped[0], va.name);
 }
 
+namespace {
+
+// `n` pictures https://m.test/NAME-i.png at a w x h box (cover).
+std::vector<media::ImageRequest> boxes(const std::string &name, int n, int w, int h) {
+  std::vector<media::ImageRequest> out;
+  for (int i = 0; i < n; ++i)
+    out.push_back({"https://m.test/" + name + "-" + std::to_string(i) + ".png", "", w, h,
+                   media::Fit::Cover, media::Shape::Rect});
+  return out;
+}
+
+// One frame drawing `reqs`: whether every one is Ready.
+bool draw_all(media::ImageCache &cache, const std::vector<media::ImageRequest> &reqs) {
+  bool ready = true;
+  for (const media::ImageRequest &r : reqs)
+    ready = cache.image(r).status == media::Status::Ready && ready;
+  return ready;
+}
+
+// One frame drawing `r`: whether its own raster is Ready (not another box's standing in).
+bool own_ready(media::ImageCache &cache, const media::ImageRequest &r) {
+  const media::ImageView v = cache.image(r);
+  return v.status == media::Status::Ready && !v.stand_in;
+}
+
+// Frames drawing `reqs` every 10 ms for `ms`; the names dropped meanwhile.
+std::vector<std::string> draw_for(media::ImageCache &cache,
+                                  const std::vector<media::ImageRequest> &reqs, int ms) {
+  std::vector<std::string> dropped;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  while (std::chrono::steady_clock::now() < until) {
+    draw_all(cache, reqs);
+    for (std::string &n : cache.take_dropped())
+      dropped.push_back(std::move(n));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return dropped;
+}
+
+} // namespace
+
+// What the screen shows stays, over the cap if it must. Dropping the least recently drawn picture
+// of a screen that shows more than max_bytes loaded it again on the next frame and dropped
+// another, every sweep, so a feed in a large window never finished loading
+// (cyberpcangel.com/nicotina, 2026-12-06). Only a picture not drawn for keep_seconds goes for the
+// cap.
+TEST(MediaCache, WhatTheScreenShowsStaysOverTheCap) {
+  cvc::app app;
+  media::ImageCache cache(app);
+  media::ImageCache::Limits lim;
+  lim.max_bytes = 1; // less than any picture
+  lim.keep_seconds = 0.3;
+  lim.sweep_seconds = 0.0;
+  cache.set_limits(lim);
+  const std::string png = encode(checker(16, 16), "png");
+  std::atomic<int> fetches{0};
+  cache.set_fetcher([&](const std::string &, const std::string &, media::FetchDone done) {
+    ++fetches;
+    done({true, png, ""});
+  });
+  std::vector<media::ImageRequest> screen = boxes("s", 4, 16, 16);
+  ASSERT_TRUE(settle([] {}, [&] { return draw_all(cache, screen); }));
+  // Frames drawing all four, for twice keep_seconds: none goes, none is fetched again.
+  EXPECT_TRUE(draw_for(cache, screen, 600).empty());
+  EXPECT_TRUE(draw_all(cache, screen));
+  EXPECT_EQ(fetches.load(), 4);
+  EXPECT_EQ(cache.stats().decodes, 4);
+  EXPECT_EQ(cache.stats().dropped_cap, 0);
+  // One no frame draws for longer than keep_seconds goes.
+  const media::ImageView gone = cache.image(screen.back());
+  screen.pop_back();
+  const std::vector<std::string> dropped = draw_for(cache, screen, 600);
+  ASSERT_EQ(dropped.size(), 1u);
+  EXPECT_EQ(dropped[0], gone.name);
+  EXPECT_EQ(cache.stats().dropped_cap, 1);
+  EXPECT_EQ(cache.stats().entries, 3u);
+}
+
+// The decoded pictures (up to max_image_px, kept to fit another box from) have their own cap: the
+// most recently fitted from stay within max_base_bytes. Uncounted, a feed of 30 phone photos kept
+// 30 of them, 12 MiB each (a 559 MB wasm heap, 2026-12-06). The fitted rasters outlive them.
+TEST(MediaCache, DecodedPicturesStayWithinTheirOwnCap) {
+  cvc::app app;
+  media::ImageCache cache(app);
+  media::ImageCache::Limits lim;
+  lim.max_base_bytes = 64 * 64 * 4; // one decoded picture
+  lim.sweep_seconds = 0.0;
+  cache.set_limits(lim);
+  const std::string png = encode(checker(64, 64), "png");
+  std::map<std::string, int> fetched;
+  cache.set_fetcher([&](const std::string &uri, const std::string &, media::FetchDone done) {
+    ++fetched[uri];
+    done({true, png, ""});
+  });
+  const std::vector<media::ImageRequest> feed = boxes("f", 3, 16, 16);
+  for (const media::ImageRequest &r : feed) { // one after another: the last is fitted last
+    ASSERT_TRUE(settle([] {}, [&] { return draw_all(cache, {r}); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_TRUE(draw_all(cache, feed)); // a sweep
+  media::ImageCache::Stats st = cache.stats();
+  EXPECT_EQ(st.entries, 3u);
+  EXPECT_EQ(st.bases, 1u);
+  EXPECT_EQ(st.base_bytes, 64u * 64u * 4u);
+  EXPECT_EQ(st.dropped_bases, 2);
+  EXPECT_EQ(st.decodes, 3);
+  // Another box of the last one fits from its decoded picture: no fetch, no decode.
+  media::ImageRequest big = feed[2];
+  big.w = big.h = 32;
+  ASSERT_TRUE(settle([] {}, [&] { return own_ready(cache, big); }));
+  EXPECT_EQ(fetched[feed[2].uri], 1);
+  EXPECT_EQ(cache.stats().decodes, 3);
+  // Another box of the first one fetches and decodes it again.
+  big = feed[0];
+  big.w = big.h = 32;
+  ASSERT_TRUE(settle([] {}, [&] { return own_ready(cache, big); }));
+  EXPECT_EQ(fetched[feed[0].uri], 2);
+  EXPECT_EQ(cache.stats().decodes, 4);
+  EXPECT_TRUE(cache.take_dropped().empty()); // no fitted raster went
+}
+
+// A feed, one of its pictures opened in the viewer over it, then back (cyberpcangel.com/nicotina,
+// 2026-12-06: the feed's pictures flashed and loaded again after a look at one). While the viewer
+// is open the feed draws nothing; back, every picture is ready on the first frame: nothing fetched,
+// decoded or fitted again, nothing dropped. Here idle_seconds is short; the default is five
+// minutes, where 30 s dropped the feed under a picture looked at for longer.
+TEST(MediaCache, BackFromTheViewerFetchesDecodesAndFitsNothing) {
+  EXPECT_GE(media::ImageCache::Limits{}.idle_seconds, 300.0);
+  cvc::app app;
+  media::ImageCache cache(app);
+  media::ImageCache::Limits lim;
+  lim.idle_seconds = 1.5;
+  lim.keep_seconds = 0.1;
+  lim.sweep_seconds = 0.0;
+  cache.set_limits(lim);
+  const std::string png = encode(checker(64, 48), "png");
+  std::atomic<int> fetches{0};
+  cache.set_fetcher([&](const std::string &, const std::string &, media::FetchDone done) {
+    ++fetches;
+    done({true, png, ""});
+  });
+  const std::vector<media::ImageRequest> feed = boxes("p", 6, 32, 24);
+  ASSERT_TRUE(settle([] {}, [&] { return draw_all(cache, feed); }));
+  media::ImageRequest viewer = feed[0];
+  viewer.w = 64;
+  viewer.h = 0; // its own shape, larger
+  ASSERT_TRUE(settle([] {}, [&] { return own_ready(cache, viewer); }));
+  const media::ImageCache::Stats before = cache.stats();
+  EXPECT_EQ(fetches.load(), 6); // the viewer's box fitted from the feed's decoded picture
+  EXPECT_TRUE(draw_for(cache, {viewer}, 800).empty());
+  EXPECT_TRUE(draw_all(cache, feed)); // the first frame back
+  EXPECT_TRUE(cache.take_dropped().empty());
+  const media::ImageCache::Stats after = cache.stats();
+  EXPECT_EQ(fetches.load(), 6);
+  EXPECT_EQ(after.decodes, before.decodes);
+  EXPECT_EQ(after.fits, before.fits);
+  EXPECT_EQ(after.dropped_idle + after.dropped_cap, 0);
+}
+
+// A box asked for for a frame or two (a view's first frame back, laid out at other widths before
+// its scroll bar came back) shows another box of its picture and costs nothing: no fetch, decode or
+// fit. One asked for longer than settle_seconds loads, with the other box standing in until it is
+// ready, never the placeholder.
+TEST(MediaCache, ABoxAskedForBrieflyShowsAnotherAndCostsNothing) {
+  cvc::app app;
+  media::ImageCache cache(app);
+  media::ImageCache::Limits lim;
+  lim.settle_seconds = 0.2;
+  lim.keep_seconds = 0.1;
+  lim.sweep_seconds = 0.0;
+  cache.set_limits(lim);
+  const std::string png = encode(checker(64, 48), "png");
+  std::atomic<int> fetches{0};
+  cache.set_fetcher([&](const std::string &, const std::string &, media::FetchDone done) {
+    ++fetches;
+    done({true, png, ""});
+  });
+  const std::vector<media::ImageRequest> feed = boxes("p", 4, 32, 24);
+  ASSERT_TRUE(settle([] {}, [&] { return draw_all(cache, feed); }));
+  const media::ImageCache::Stats before = cache.stats();
+  // One frame a little wider: each shows its picture's feed box, Ready.
+  std::vector<media::ImageRequest> wider = feed;
+  for (media::ImageRequest &r : wider)
+    r.w = 36;
+  for (std::size_t i = 0; i < wider.size(); ++i) {
+    const media::ImageView v = cache.image(wider[i]);
+    EXPECT_EQ(v.status, media::Status::Ready);
+    EXPECT_TRUE(v.stand_in);
+    EXPECT_EQ(v.name, cache.image(feed[i]).name);
+  }
+  EXPECT_FALSE(cache.busy()); // nothing to wait for
+  // A box of another shape (max_aspect's for a long picture) has no stand-in: its placeholder.
+  media::ImageRequest other = feed[0];
+  other.h = 96;
+  const media::ImageView ov = cache.image(other);
+  EXPECT_EQ(ov.status, media::Status::Loading);
+  EXPECT_FALSE(ov.stand_in);
+  ASSERT_TRUE(settle([] {}, [&] { return own_ready(cache, other); }));
+  // Then the feed's own boxes again, for longer than settle_seconds and keep_seconds.
+  EXPECT_TRUE(draw_for(cache, feed, 400).empty());
+  const media::ImageCache::Stats after = cache.stats();
+  EXPECT_EQ(fetches.load(), 4);
+  EXPECT_EQ(after.decodes, before.decodes);
+  EXPECT_EQ(after.fits, before.fits + 1); // the other shape's box, only
+  EXPECT_EQ(after.entries, 5u); // the boxes asked for once are gone; the other shape's stays
+  // A box asked for longer is fitted (from the decoded picture), its stand-in shown till then.
+  bool placeholder = false;
+  const auto fitted = [&] {
+    const media::ImageView v = cache.image(wider[0]);
+    placeholder = placeholder || v.status != media::Status::Ready;
+    return v.status == media::Status::Ready && !v.stand_in;
+  };
+  ASSERT_TRUE(settle([] {}, fitted));
+  EXPECT_FALSE(placeholder);
+  EXPECT_EQ(cache.stats().fits, before.fits + 2);
+  EXPECT_EQ(fetches.load(), 4);
+}
+
 TEST(MediaCache, TheNameHoldsNoCredentialOrUrl) {
   cvc::app app;
   media::ImageCache cache(app);

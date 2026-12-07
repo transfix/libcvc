@@ -8862,6 +8862,223 @@ TEST(AriadneRuntime, AMountsNameNamesEachInstancesApplication) {
   EXPECT_TRUE(mb2.saw("begin_menu:Lab 7")) << mb2.dump();
 }
 
+// ARIADNE_SHELL.md 4.9 (SH19) the menus open around the log's entry `at`, outermost first.
+std::vector<std::string> menus_around(const TrayBackend &mb, int at) {
+  std::vector<std::string> open;
+  for (int i = 0; i < at && i < static_cast<int>(mb.log.size()); ++i) {
+    const std::string &s = mb.log[i];
+    if (s.rfind("begin_menu:", 0) == 0)
+      open.push_back(s.substr(11));
+    else if (s == "end_menu" && !open.empty())
+      open.pop_back();
+  }
+  return open;
+}
+
+// A loaded document named `name` at `scope` with a bar of `bar`'s entries, and `inner` inside it.
+Widget app_mount(const std::string &name, const std::string &scope, std::vector<Widget> bar,
+                 std::vector<Widget> inner = {}) {
+  std::vector<Widget> kids{menubar(std::move(bar))};
+  for (Widget &w : inner)
+    kids.push_back(std::move(w));
+  Widget m = group({group(std::move(kids))});
+  m.scope = scope;
+  m.app_name = name;
+  return m;
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) an application inside another is drawn in its parent's menu, after
+// the parent's own entries and before its commands, never as a title of the bar; a repeated mount's
+// instances are its parent's too. The bar keeps one title per top-level application.
+TEST(AriadneRuntime, SH19_ANestedApplicationIsDrawnInItsParentsMenu) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  Widget site = app_mount("Site", "includes.site", {menu("Feed", {menu_action("Home", "home")})});
+  site.repeat = "(int 2)";
+  rt.set_root(group(
+      {menubar({menu("File", {})}),
+       app_mount("Lab", "includes.lab", {menu("Mesh", {menu_action("Remesh", "remesh")})},
+                 {app_mount("Tools", "includes.tools", {menu("Do", {menu_action("Run", "run")})}),
+                  site})}));
+  rt.render();
+  const int tools = log_index(mb, "begin_menu:Tools");
+  ASSERT_GE(tools, 0) << mb.dump();
+  EXPECT_EQ(menus_around(mb, tools), std::vector<std::string>{"Lab"}) << mb.dump();
+  EXPECT_EQ(menus_around(mb, log_index(mb, "menu_action:Run")),
+            (std::vector<std::string>{"Lab", "Tools", "Do"}));
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:Site 2")), std::vector<std::string>{"Lab"})
+      << mb.dump();
+  EXPECT_LT(log_index(mb, "menu_action:Remesh"), tools) << "its own entries first";
+  EXPECT_LT(log_index(mb, "begin_menu:Site 2"), log_index(mb, "menu_action:Quit Lab"))
+      << "its commands last";
+  EXPECT_EQ(menus_around(mb, log_index(mb, "menu_action:Quit Tools")),
+            (std::vector<std::string>{"Lab", "Tools"}));
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:Windows")), std::vector<std::string>{});
+  // Its commands start with Bring to front, under a separator.
+  const int front = log_index(mb, "menu_action:Bring to front");
+  ASSERT_GT(front, 0);
+  EXPECT_EQ(mb.log[front - 1], "separator") << mb.dump();
+  // Windows > Applications names a nested one by its path.
+  EXPECT_TRUE(mb.toggle_shown.count("Lab \xE2\x80\xBA Tools")) << mb.dump();
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.lab_tools.parent"), "lab");
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.lab.parent"), "");
+  // Quit the parent and its nested applications go with it.
+  mb.pick = "Quit Lab";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  mb.log.clear();
+  rt.render();
+  EXPECT_FALSE(mb.saw("begin_menu:Lab")) << mb.dump();
+  EXPECT_FALSE(mb.saw("begin_menu:Tools")) << mb.dump();
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) names are unique among siblings only: two applications of one name
+// under different parents keep it; under one parent they are told apart.
+TEST(AriadneRuntime, SH19_ApplicationNamesAreUniqueAmongSiblings) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  const auto site = [](const std::string &scope) {
+    return app_mount("tx.wtf", scope, {menu("Feed", {menu_action("Home", "home")})});
+  };
+  rt.set_root(group(
+      {menubar({menu("File", {})}),
+       app_mount("A", "includes.a", {menu("M", {})}, {site("includes.s")}),
+       app_mount("B", "includes.b", {menu("M", {})}, {site("includes.s"), site("includes.t")})}));
+  rt.render();
+  // Alone under A it keeps its name; two under B are told apart by their mount ids (§5.25).
+  EXPECT_EQ(mb.times("begin_menu:tx.wtf"), 1) << mb.dump();
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:tx.wtf")), std::vector<std::string>{"A"});
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:tx.wtf (t)")),
+            std::vector<std::string>{"B"});
+  EXPECT_TRUE(mb.saw("begin_menu:tx.wtf (s)")) << mb.dump();
+  EXPECT_TRUE(mb.toggle_shown.count("A \xE2\x80\xBA tx.wtf")) << mb.dump();
+  EXPECT_TRUE(mb.toggle_shown.count("B \xE2\x80\xBA tx.wtf (t)")) << mb.dump();
+  // A name: that two siblings come to is numbered; under another parent it is kept.
+  cvc::app app2;
+  Runtime rt2(app2, "ui.demo");
+  TrayBackend mb2;
+  rt2.set_backend(&mb2);
+  Widget sites = site("includes.site");
+  sites.repeat = "(int 2)";
+  sites.app_name_bind = "nm"; // read in the scope it sits in
+  Widget one = site("includes.one");
+  one.app_name_bind = "nm";
+  cvc::state::instance(app2)("ui.demo.includes.a.nm").value(std::string("tx.wtf"));
+  cvc::state::instance(app2)("ui.demo.includes.b.nm").value(std::string("tx.wtf"));
+  rt2.set_root(
+      group({menubar({menu("File", {})}), app_mount("A", "includes.a", {menu("M", {})}, {one}),
+             app_mount("B", "includes.b", {menu("M", {})}, {sites})}));
+  rt2.render();
+  EXPECT_EQ(mb2.times("begin_menu:tx.wtf"), 2) << mb2.dump();
+  EXPECT_EQ(menus_around(mb2, log_index(mb2, "begin_menu:tx.wtf 2")), std::vector<std::string>{"B"})
+      << mb2.dump();
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) a menu marked role: app has its items straight in its application's
+// menu, first, with no submenu of its own; a menu titled like the application without the role is
+// an ordinary submenu. Alone, a role: app menu is an ordinary menu of its bar.
+TEST(AriadneRuntime, SH19_ARoleAppMenuIsSplicedIntoItsApplicationsMenu) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  Widget own = menu("Lab", {menu_action("Sign in", "(state-set \"signed\" \"1\")"), separator()});
+  own.app_role = true;
+  rt.set_root(group(
+      {menubar({menu("File", {})}),
+       app_mount("Lab", "includes.lab", {menu("Mesh", {menu_action("Remesh", "remesh")}), own}),
+       app_mount("Two", "includes.two", {menu("Two", {menu_action("Hello", "hello")})})}));
+  rt.render();
+  EXPECT_EQ(menus_around(mb, log_index(mb, "menu_action:Sign in")), std::vector<std::string>{"Lab"})
+      << mb.dump();
+  EXPECT_EQ(mb.times("begin_menu:Lab"), 1) << "no Lab > Lab\n" << mb.dump();
+  EXPECT_LT(log_index(mb, "menu_action:Sign in"), log_index(mb, "begin_menu:Mesh"))
+      << "spliced first";
+  EXPECT_EQ(menus_around(mb, log_index(mb, "menu_action:Hello")),
+            (std::vector<std::string>{"Two", "Two"}))
+      << "by its title alone it is a submenu\n"
+      << mb.dump();
+  // Picking a spliced item runs it in its application's scope.
+  mb.pick = "Sign in";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  EXPECT_TRUE(pump_until(rt, [&] { return sval(app, "ui.demo.includes.lab.signed") == "1"; }));
+
+  // Alone, it is a menu of the bar.
+  cvc::app app2;
+  Runtime rt2(app2, "ui.demo");
+  TrayBackend mb2;
+  rt2.set_backend(&mb2);
+  rt2.set_root(group({menubar({own})}));
+  rt2.render();
+  EXPECT_EQ(menus_around(mb2, log_index(mb2, "menu_action:Sign in")),
+            std::vector<std::string>{"Lab"});
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) a mounted application's `on: quit` quits that application alone,
+// the innermost around it; the host's quit handler is not run. The document's own still is.
+TEST(AriadneRuntime, SH19_AMountedApplicationsQuitQuitsItAlone) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  int host_quits = 0;
+  rt.on("quit", [&] { ++host_quits; });
+  rt.set_root(group({menubar({menu("File", {menu_action("Exit", "quit")})}),
+                     app_mount("Lab", "includes.lab", {menu("Mesh", {})},
+                               {app_mount("Tools", "includes.tools",
+                                          {menu("Do", {menu_action("Stop", "quit")})})}),
+                     window_with_id("Main", "main", true)}));
+  rt.render();
+  mb.pick = "Stop";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  EXPECT_EQ(host_quits, 0) << "the shell stays";
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.lab_tools.running"), "0");
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.lab.running"), "1") << "its parent runs on";
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("begin_menu:Lab")) << mb.dump();
+  EXPECT_FALSE(mb.saw("begin_menu:Tools")) << mb.dump();
+  // The document's own Exit is the host's.
+  mb.pick = "Exit";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  EXPECT_EQ(host_quits, 1);
+  // A program's (quit) in a mount is queued for its application too.
+  EXPECT_TRUE(rt.quit_mounted("ui.demo.includes.lab"));
+  EXPECT_FALSE(rt.quit_mounted("ui.demo")) << "the document's own";
+  rt.drain();
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.lab.running"), "0");
+  EXPECT_EQ(host_quits, 1);
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) Bring to front raises its application's open windows.
+TEST(AriadneRuntime, SH19_BringToFrontRaisesItsWindows) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  rt.set_root(group({menubar({menu("File", {})}), fe_lab_mount()}));
+  rt.render();
+  rt.drain();
+  rt.render(); // the raise the window's first frame takes is spent
+  cvc::state::instance(app)("ui.demo.includes.fe_lab.tree.fe.raise").value(std::string(""));
+  mb.pick = "Bring to front";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  EXPECT_EQ(sval(app, "ui.demo.includes.fe_lab.tree.fe.raise"), "1");
+}
+
 // §3 repeat: {children: key}: an instance per child of the key, in name order, `{key}` its name
 // and `{i}` its place. Its backend id is its name, so a child keeps its id as others come and go.
 TEST(AriadneReactive, ARepeatOverAKeysChildrenNamesEachInstanceByItsChild) {

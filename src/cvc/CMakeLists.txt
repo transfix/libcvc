@@ -109,6 +109,8 @@ set(INCLUDE_FILES
   ../../inc/cvc/physics/plant_log_scene.h
   ../../inc/cvc/physics/jolt_rollout.h
   ../../inc/cvc/physics/mujoco_robot.h
+  ../../inc/cvc/physics/walk_policy.h
+  ../../inc/cvc/physics/g1_walker.h
   ../../inc/cvc/state/state_hash_partition.h
   ../../inc/cvc/state/distributed_state_session.h
   ../../inc/cvc/state/state_transport.h
@@ -506,6 +508,11 @@ set(SOURCE_FILES
   physics/plant_log_scene.cpp
   physics/jolt_rollout.cpp
   physics/mujoco_robot.cpp
+  # The G1's walking policy (docs/MUJOCO.md, "Walking"): its weights (unitree_rl_gym, BSD-3-Clause,
+  # the notice in the file) compile to nothing without CVC_WITH_MUJOCO.
+  physics/walk_policy.cpp
+  physics/g1_rlgym_weights.cpp
+  physics/g1_walker.cpp
   state/state_change_journal.cpp
   state/state_subscription_router.cpp
   state/state_sync_adapter.cpp
@@ -1891,9 +1898,12 @@ list(APPEND SOURCE_FILES ariadne/sandbox_replica.cpp ariadne/mount_write_gate.cp
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_replica.h
      ../../inc/cvc/ariadne/mount_write_gate.h)
 # SH17c: the program host, what builds a program's context and environment, in the Runtime and in
-# ari-sandbox alike (ARIADNE_SHELL_SH17.md 4.3).
-list(APPEND SOURCE_FILES ariadne/program_host.cpp)
-list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/program_host.h)
+# ari-sandbox alike (ARIADNE_SHELL_SH17.md 4.3); a sandbox process's side of its programs, and the
+# shell's call gate for their host verbs (4.5). Neither needs the pipe.
+list(APPEND SOURCE_FILES ariadne/program_host.cpp ariadne/sandbox_programs.cpp
+     ariadne/sandbox_calls.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/program_host.h
+     ../../inc/cvc/ariadne/sandbox_programs.h ../../inc/cvc/ariadne/sandbox_calls.h)
 # The world's rules (ARIADNE_WORLDS.md WD2): revisioned sections, the world: block, and the four
 # rules sections on a room's wire.
 list(APPEND SOURCE_FILES ariadne/section.cpp ariadne/world_rules.cpp ariadne/conference/room_rules.cpp)
