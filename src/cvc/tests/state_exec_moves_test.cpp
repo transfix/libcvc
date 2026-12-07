@@ -4360,6 +4360,21 @@ is7_run run_is7(cvc::spawn_set::drive how, unsigned threads, bool moves) {
     guard.disarm();
   }
 
+  // The async case waits in its await before the latch opens, in both runs. Its kernel holds
+  // until then, so the await always parks it, and its steps are the same with and without the
+  // moves: a call that landed before the await would save the park's step, and when that happens
+  // depends on the kernel's thread, not on the moves.
+  if (const auto it = std::find(out.names.begin(), out.names.end(), "async");
+      it != out.names.end()) {
+    const int pid = out.pids[static_cast<std::size_t>(it - out.names.begin())];
+    EXPECT_TRUE(k3_until([&] { drive(500); },
+                         [&] {
+                           const std::optional<se::process_info> i = info(pid);
+                           return i && i->status == se::process_status::waiting;
+                         }))
+        << "the async case never reached its await";
+  }
+
   latch->release();
   EXPECT_TRUE(w.pool.post_message("is07.go", mv_envelope("go")));
   const auto all_ended = [&] {

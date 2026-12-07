@@ -4925,7 +4925,7 @@ TEST(MovesT, EachSingleCheckNamesItsRefusal) {
   EXPECT_EQ(a.check_locks(*p), se::move_refusal::lock_wait);
   p->locks->ticket.reset();
   p->locks->holds.emplace_back();
-  EXPECT_EQ(a.check_locks(*p), se::move_refusal::holder); // until S3c
+  EXPECT_EQ(a.check_locks(*p), se::move_refusal::none); // holders move since S3c (S3-Q8)
   p->locks->holds.clear();
   EXPECT_EQ(a.check_locks(*p), se::move_refusal::none);
   p->state.data_work = std::make_shared<se::pending_data_work>();
