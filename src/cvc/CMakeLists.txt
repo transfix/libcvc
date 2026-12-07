@@ -41,6 +41,9 @@ set(INCLUDE_FILES
   ../../inc/cvc/geometry/surface_curation.h
   ../../inc/cvc/geometry/surface_curation_params.h
   ../../inc/cvc/geometry/surface_curation_intrinsics.h
+  ../../inc/cvc/geometry/super_secondary.h
+  ../../inc/cvc/geometry/super_secondary_params.h
+  ../../inc/cvc/geometry/super_secondary_intrinsics.h
   ../../inc/cvc/geometry/tiler.h
   ../../inc/cvc/geometry/tiler_params.h
   ../../inc/cvc/geometry/tiler_intrinsics.h
@@ -391,6 +394,8 @@ set(SOURCE_FILES
   geometry/tight_cocone/tight_cocone_intrinsics.cpp
   geometry/curation/surface_curation.cpp
   geometry/curation/surface_curation_intrinsics.cpp
+  geometry/super_secondary/super_secondary.cpp
+  geometry/super_secondary/super_secondary_intrinsics.cpp
   geometry/tiler/tile_contours.cpp
   geometry/tiler/tiler_intrinsics.cpp
   geometry/sliced_ldlt.cpp

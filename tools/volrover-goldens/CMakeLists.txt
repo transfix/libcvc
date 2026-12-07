@@ -13,7 +13,8 @@ if(NOT EXISTS "${VOLROVER_DIR}/src/Segmentation/GenSeg/segment.cpp" AND
    NOT EXISTS "${VOLROVER_DIR}/src/ContourTiler/tiler.cpp" AND
    NOT EXISTS "${VOLROVER_DIR}/src/PocketTunnel/pocket_tunnel.cpp" AND
    NOT EXISTS "${VOLROVER_DIR}/src/TightCocone/tight_cocone.cpp" AND
-   NOT EXISTS "${VOLROVER_DIR}/src/Curation/curat.cpp")
+   NOT EXISTS "${VOLROVER_DIR}/src/Curation/curat.cpp" AND
+   NOT EXISTS "${VOLROVER_DIR}/src/SuperSecondaryStructures/supersecondary_structures.cpp")
   message(FATAL_ERROR "VOLROVER_DIR (${VOLROVER_DIR}) is not a volrover checkout with a library "
                       "this directory builds")
 endif()
@@ -548,5 +549,77 @@ if(EXISTS "${VOLROVER_DIR}/src/Curation/curat.cpp")
     message(STATUS "volrover-goldens: Curation with CGAL ${CGAL_VERSION}")
   else()
     message(STATUS "volrover-goldens: no CGAL or Boost, so no Curation")
+  endif()
+endif()
+
+# SuperSecondaryStructures (src/SuperSecondaryStructures), when the checkout has it and CGAL is
+# found, as for Curation: the point-cloud surfaceReconstruction(), which VolumeRover2's Tools >
+# SuperSecondary Structures calls. volrover's CI builds with -DDISABLE_CGAL=ON, so this is its first
+# build in years. Every legacy source but the two .unused files is built, two of them from patched
+# copies in the build tree (a patch that does not apply fails the configure):
+#   - tcocone.cpp, with the same two CGAL_assertion()s whose has_vertex() calls fill the indices
+#     the code then uses (a release build compiles them out): plain calls;
+#   - supersecondary_structures.cpp calls supersecondary_driver_report() (supersecondary_driver.cpp)
+#     after compute_smax(), so the driver can read the triangulation surfaceReconstruction() keeps
+#     in a local. The hook only reads.
+# The legacy build's -DHUGE=1000000 is left out, as for PocketTunnel: it breaks MSVC's own HUGE,
+# and it bounds only searches over squared radii and volumes, all far below it on these inputs.
+# shim/cvcraw_geometry/cvcgeom.h stands in for the legacy cvcgeom_t, and shim/VolMagick/VolMagick.h
+# declares the Volume the header names.
+if(EXISTS "${VOLROVER_DIR}/src/SuperSecondaryStructures/supersecondary_structures.cpp")
+  find_package(CGAL CONFIG QUIET)
+  find_package(Boost QUIET)
+  if(CGAL_FOUND AND Boost_FOUND)
+    set(_ss_dir "${VOLROVER_DIR}/src/SuperSecondaryStructures")
+    set(_ss_out "${CMAKE_CURRENT_BINARY_DIR}/supersecondary_src")
+    file(MAKE_DIRECTORY "${_ss_out}")
+    set(_ss_in "${_ss_dir}/tcocone.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ss_in}")
+    file(READ "${_ss_in}" _text)
+    foreach(_v v w)
+      set(_old "CGAL_assertion(ch->has_vertex(${_v}, i${_v}) && (i${_v} != -1));")
+      string(FIND "${_text}" "${_old}" _at)
+      if(_at EQUAL -1)
+        message(FATAL_ERROR "volrover-goldens: the patch for SuperSecondaryStructures' tcocone.cpp "
+                            "does not apply: ${_old}")
+      endif()
+      string(REPLACE "${_old}" "ch->has_vertex(${_v}, i${_v});" _text "${_text}")
+    endforeach()
+    file(WRITE "${_ss_out}/tcocone.cpp" "${_text}")
+    set(_ss_in "${_ss_dir}/supersecondary_structures.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_ss_in}")
+    file(READ "${_ss_in}" _text)
+    foreach(_old "#include <SuperSecondaryStructures/supersecondary_structures.h>"
+                 "vector<int> sorted_smax_index_vector = compute_smax(triang, cluster_set, mr);")
+      string(FIND "${_text}" "${_old}" _at)
+      string(FIND "${_text}" "${_old}" _last REVERSE)
+      if(_at EQUAL -1 OR NOT _at EQUAL _last)
+        message(FATAL_ERROR "volrover-goldens: the patch for SuperSecondaryStructures' "
+                            "supersecondary_structures.cpp does not apply (not there once): ${_old}")
+      endif()
+    endforeach()
+    string(REPLACE "#include <SuperSecondaryStructures/supersecondary_structures.h>"
+      "#include <SuperSecondaryStructures/supersecondary_structures.h>\nnamespace SuperSecondaryStructures { void supersecondary_driver_report(Triangulation &, map<int, cell_cluster> &, const vector<int> &, int); }"
+      _text "${_text}")
+    string(REPLACE "vector<int> sorted_smax_index_vector = compute_smax(triang, cluster_set, mr);"
+      "vector<int> sorted_smax_index_vector = compute_smax(triang, cluster_set, mr); supersecondary_driver_report(triang, cluster_set, sorted_smax_index_vector, output_seg_count);"
+      _text "${_text}")
+    file(WRITE "${_ss_out}/supersecondary_structures.cpp" "${_text}")
+    set(_ss_sources "${_ss_out}/tcocone.cpp" "${_ss_out}/supersecondary_structures.cpp")
+    foreach(_f hfn_util init intersect medax op rcocone robust_cc smax util)
+      list(APPEND _ss_sources "${_ss_dir}/${_f}.cpp")
+    endforeach()
+    add_executable(supersecondary_legacy supersecondary_driver.cpp ${_ss_sources})
+    volrover_legacy(supersecondary_legacy)
+    target_link_libraries(supersecondary_legacy PRIVATE CGAL::CGAL)
+    target_include_directories(supersecondary_legacy PRIVATE ${Boost_INCLUDE_DIRS})
+    set_target_properties(supersecondary_legacy PROPERTIES CXX_STANDARD 17)
+    target_compile_definitions(supersecondary_legacy PRIVATE _USE_MATH_DEFINES)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      target_compile_options(supersecondary_legacy PRIVATE -frounding-math)
+    endif()
+    message(STATUS "volrover-goldens: SuperSecondaryStructures with CGAL ${CGAL_VERSION}")
+  else()
+    message(STATUS "volrover-goldens: no CGAL or Boost, so no SuperSecondaryStructures")
   endif()
 endif()

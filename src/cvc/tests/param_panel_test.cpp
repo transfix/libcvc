@@ -40,6 +40,7 @@
 #include <cvc/geometry/pocket_tunnel_params.h>
 #include <cvc/geometry/secondary_structures_params.h>
 #include <cvc/geometry/skeleton_params.h>
+#include <cvc/geometry/super_secondary_params.h>
 #include <cvc/geometry/surface_curation_params.h>
 #include <cvc/geometry/tight_cocone_params.h>
 #include <cvc/geometry/tiler_params.h>
@@ -197,6 +198,8 @@ std::vector<table_panel> shipped_panels() {
             "Secondary structures", "inc/cvc/geometry/secondary_structures_params.h", ""),
       PANEL(cvc::surface_curation_params, "surface_curation", "surface_curation",
             "Surface curation", "inc/cvc/geometry/surface_curation_params.h", ""),
+      PANEL(cvc::super_secondary_params, "super_secondary", "super_secondary",
+            "Super-secondary structures", "inc/cvc/geometry/super_secondary_params.h", ""),
       PANEL(cvc::material_params, "material_classes", "materials", "Material classes",
             "inc/cvc/volume/material_classes.h", ""),
       PANEL(cvc::tight_cocone_params, "tight_cocone", "tight_cocone.params", "Tight Cocone",

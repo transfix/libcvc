@@ -52,6 +52,8 @@
 #include <cvc/geometry/secondary_structures_params.h>
 #include <cvc/geometry/skeleton.h>
 #include <cvc/geometry/skeleton_params.h>
+#include <cvc/geometry/super_secondary.h>
+#include <cvc/geometry/super_secondary_params.h>
 #include <cvc/geometry/surface_curation.h>
 #include <cvc/geometry/surface_curation_params.h>
 #include <cvc/geometry/tight_cocone.h>
@@ -1122,6 +1124,148 @@ static int cmd_curate(cvc::app &app, int argc, char **argv) {
             << " tunnels, " << r.pockets << " pockets, " << r.voids << " voids; " << r.filled_cells
             << " cells); wrote " << r.surface.num_tris() << " triangles over "
             << r.surface.num_points() << " of " << r.points << " points to " << output << "\n";
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// cvc supersecondary: cvc::super_secondary_structures (cvc/geometry/super_secondary.h), the
+// SuperSecondaryStructures port
+// ---------------------------------------------------------------------------
+
+// The legacy flags of SuperSecondaryStructures' command line (its main(), commented out in
+// supersecondary_structures.cpp): -rc (Robust Cocone), -thif and -thff (degrees), -mr (the merge
+// ratio, which the library squares, as the port does), -opc (the segments written), and -L (a
+// longer banner: accepted and ignored). The rest passes through.
+static std::vector<std::string> supersecondary_legacy_flags(int argc, char **argv,
+                                                            std::vector<std::string> &notes) {
+  std::vector<std::string> out;
+  const double deg = 3.14159265358979323846 / 180.0;
+  auto value = [&](int &i, const std::string &flag) -> std::string {
+    if (i + 1 >= argc)
+      throw std::runtime_error("cvc supersecondary: " + flag + " needs a value");
+    return argv[++i];
+  };
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "-rc") {
+      out.push_back("--robust");
+    } else if (a == "-thif" || a == "-thff") {
+      const double d = std::stod(value(i, a));
+      out.push_back(std::string(a == "-thif" ? "--theta-if=" : "--theta-ff=") +
+                    boost::lexical_cast<std::string>(d * deg));
+    } else if (a == "-mr") {
+      out.push_back("--merge-ratio=" + value(i, a));
+    } else if (a == "-opc") {
+      out.push_back("--segments=" + value(i, a));
+    } else if (a == "-L") {
+      notes.push_back("-L is accepted and ignored: there is no banner");
+    } else {
+      out.push_back(a);
+    }
+  }
+  return out;
+}
+
+static int cmd_supersecondary(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc supersecondary - a shape's inside split into segments (super-secondary structures; the "
+      "VolumeRover SuperSecondaryStructures port)\n\n"
+      "Reads the input's points (a molecule's surface, or any closed mesh's vertices), runs Tight "
+      "Cocone through them, and splits the inside into the stable manifolds of the distance "
+      "function's maxima, merging two neighbours when each maximum's radius over the circumradius "
+      "of the facet between them is below --merge-ratio. Writes the largest --segments segments to "
+      "the output in one geometry, each in its own colour (.rawc keeps the colours), and with "
+      "--each, each to a file of its own beside the output (out_00.rawc, ...); --surface writes "
+      "Tight Cocone's watertight surface. Prints every segment, the largest first: its volume, "
+      "cells and maxima; --features writes the same lines to a file. The legacy flags -rc -thif "
+      "-thff -mr -opc (and the ignored -L) are accepted.\n\n"
+      "Example:\n"
+      "  cvc supersecondary surface.off -o segments.rawc --segments 5 --each\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input geometry (only its points are read)")(
+      "output,o", po::value<std::string>()->required(),
+      "output geometry for the segments, each in its colour")(
+      "each", "also write each segment beside the output, out_NN.<ext>")(
+      "surface", po::value<std::string>(), "an output geometry for the watertight surface")(
+      "features", po::value<std::string>(), "a text file listing every segment, a line each")(
+      "seconds", po::value<double>()->default_value(0.0),
+      "report progress every this many seconds (0: never)");
+  cvc::add_param_options<cvc::super_secondary_params>(desc);
+
+  std::vector<std::string> notes;
+  const std::vector<std::string> args = supersecondary_legacy_flags(argc, argv, notes);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(args).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  for (const std::string &n : notes)
+    std::cerr << "cvc supersecondary: " << n << "\n";
+  const cvc::param_result<cvc::super_secondary_params> pr =
+      cvc::params_from_options<cvc::super_secondary_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc supersecondary: " + pr.message());
+
+  const std::string input = vm["input"].as<std::string>();
+  const std::string output = vm["output"].as<std::string>();
+  cvc::geometry in(app, input);
+  if (in.num_points() == 0)
+    throw std::runtime_error("cvc supersecondary: " + input + " has no points");
+
+  // The stepper, so a long run can report its progress.
+  cvc::super_secondary_stepper stepper(in, pr.value);
+  const double every = vm["seconds"].as<double>();
+  auto last = std::chrono::steady_clock::now();
+  while (!stepper.step(4096)) {
+    if (every > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= every) {
+      std::cerr << "cvc supersecondary: " << stepper.status() << "\n";
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  const cvc::super_secondary_result r = stepper.take();
+  // The segments in one geometry, each in its colour (as super-secondary.compute's "all").
+  cvc::geometry all;
+  for (const cvc::geometry &g : r.segments) {
+    const auto base = cvc::geometry::index_t(all.points().size());
+    all.points().insert(all.points().end(), g.const_points().begin(), g.const_points().end());
+    all.colors().insert(all.colors().end(), g.const_colors().begin(), g.const_colors().end());
+    for (const cvc::geometry::tri_t &t : g.const_tris())
+      all.tris().push_back(cvc::geometry::tri_t{{t[0] + base, t[1] + base, t[2] + base}});
+  }
+  cvc::write_geometry(app, all, output);
+  if (vm.count("each"))
+    for (std::size_t k = 0; k < r.segments.size(); ++k) {
+      char suffix[16];
+      std::snprintf(suffix, sizeof suffix, "_%02zu", k);
+      cvc::write_geometry(app, r.segments[k], beside_output(output, suffix));
+    }
+  if (vm.count("surface"))
+    cvc::write_geometry(app, r.surface, vm["surface"].as<std::string>());
+
+  std::ostringstream list;
+  list.precision(10);
+  for (std::size_t k = 0; k < r.features.size(); ++k) {
+    const cvc::super_secondary_segment &f = r.features[k];
+    list << k << " volume " << f.volume << " cells " << f.cells << " maxima " << f.maxima
+         << " shown " << f.shown << "\n";
+  }
+  if (vm.count("features")) {
+    const std::string path = vm["features"].as<std::string>();
+    std::ofstream f(path);
+    if (!f)
+      throw std::runtime_error("cvc supersecondary: cannot write " + path);
+    f << "# cvc supersecondary " << input << ": index volume cells maxima shown\n" << list.str();
+  }
+  for (const std::string &w : r.warnings)
+    std::cerr << "cvc supersecondary: warning: " << w << "\n";
+  std::cout << list.str();
+  std::cout << "Wrote " << r.segments.size() << " of " << r.features.size() << " segments ("
+            << all.num_tris() << " triangles) from " << r.points << " points to " << output << "\n";
   return 0;
 }
 
@@ -4820,6 +4964,7 @@ static const command_entry commands[] = {
   {"cocone",         "Geometry",        "watertight surface through a point cloud",       cmd_cocone},
   {"pockets",        "Geometry",        "pockets, tunnels and voids of a surface",        cmd_pockets},
   {"curate",         "Geometry",        "fill a surface's small pockets and tunnels",     cmd_curate},
+  {"supersecondary", "Geometry",        "a shape's inside split into segments",            cmd_supersecondary},
   {"secondary",      "Geometry",        "helices and sheets of a map's isosurface",       cmd_secondary},
 
   // ── Molecules ──

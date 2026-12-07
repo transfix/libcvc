@@ -259,6 +259,20 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::surface_curation_params's widgets with no window: include it in a window"
     args: { keys: "surface_curation" }
+  - component: super_secondary_panel
+    file: super_secondary_panel.ari
+    unit: super_secondary_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::super_secondary_params as a window"
+    args: { keys: "super_secondary", title: "Super-secondary structures", id: super_secondary_panel }
+  - component: super_secondary_params
+    file: super_secondary_panel.ari
+    unit: super_secondary_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::super_secondary_params's widgets with no window: include it in a window"
+    args: { keys: "super_secondary" }
   - component: material_classes_panel
     file: material_classes_panel.ari
     unit: material_classes_panel
