@@ -781,13 +781,18 @@ void AppRuntime::ensure_intrinsics() {
       se::provider_affinity::host_only);
   // 2. (quit [code]), host_proxied: it writes quit_ and exitCode_.
   rt_.add_program_intrinsics(
-      [verbs](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
+      [verbs, rt = &rt_](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
         std::function<void(int)> quit;
         {
           std::lock_guard<std::mutex> lock(verbs->mutex);
           quit = verbs->quit;
         }
         if (quit) {
+          // ARIADNE_SHELL.md 4.9 (SH19) in a mounted application it quits that application
+          quit = [quit, rt, scope = ictx.root_path](int code) {
+            if (!rt->quit_mounted(scope))
+              quit(code);
+          };
           se::builtins::register_fn(env, "quit", [quit](std::span<const se::value_t> args) {
             if (args.size() > 1)
               throw se::dsl_error("TypeError", "quit: expected an optional exit code, got " +

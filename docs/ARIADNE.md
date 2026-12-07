@@ -6409,13 +6409,27 @@ root:
 ```
 
 gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as submenus, then
-*Restart FE Lab* and *Quit FE Lab*.
+under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit FE Lab*.
 
 - **Its name** is the loaded document's `meta.name`, else its mount id (`as:`, or the one the
   loader derives). Two mounts of one document are told apart by their mount ids: "Counter
   (counter)", "Counter (counter_2)". Its notifications are named the same way (§5.24).
 - **Where it goes:** after the outer document's menus, before the Windows menu (§5.9), in tree
-  order, nested mounts included. The menus fold into `≡` with the rest (§5.23).
+  order. The menus fold into `≡` with the rest (§5.23).
+- **Nested applications** (SH19a, ARIADNE_SHELL.md 4.9): an application inside another (a mount
+  in a mounted document, a repeated mount's instances) is drawn inside its parent's menu, after
+  the parent's own entries and before its commands, never as a title of the bar. Quitting the
+  parent takes them with it. `ariadne.apps.<key>.parent` names the parent's key (`""` at the top),
+  and *Windows > Applications* names a nested one by its path (`Lab › Tools`).
+- **Its own menu, `role: app`** (SH19a): a menu of its bar marked `role: app` has its items
+  straight in the application's menu, first, so nicotina's `- menu: nicotina` with `role: app`
+  gives `nicotina ▸ Sign in to another site` rather than `nicotina ▸ nicotina ▸ ...`. A menu titled
+  like its application without the role is an ordinary submenu. Alone, the document draws it as an
+  ordinary menu of its bar.
+- **Quit from inside** (SH19a): a mounted document's `on: quit` and `(quit)` quit its application,
+  the innermost one around the action, as its *Quit* does; the outer document goes on. (Before,
+  they reached the host's quit handler and ended the outer document, the shell included.) A
+  `load:` with no bar is no application, so its `quit` is still the outer document's.
 - **What it holds:** the loaded bar's entries, drawn in the mount's scope and with its functions,
   so its items bind and run as they would in its own bar. A `windows_menu`, `clock` or `bell` entry
   in a loaded bar is ignored: those are the outer document's.
@@ -6445,7 +6459,8 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   worked out each frame in the loader's scope: a state key, or an expression on the read lane
   (`'(string.join (list "Lab" (state-get "lab.n")) " ")'`), with `{i}` the instance under
   `repeat:`. An empty value leaves the name above. A name two applications both come to is told
-  apart by a number: "tx.wtf", "tx.wtf 2". Its notifications go by it too. nicotina's main.ari
+  apart by a number among its siblings: "tx.wtf", "tx.wtf 2"; under different parents both keep
+  "tx.wtf" (SH19a). Its notifications go by it too. nicotina's main.ari
   opens a copy of its client per site and names each by its site:
 
   ```yaml
@@ -6497,21 +6512,17 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   `components/dev/processes.ari` lists them by application (§6.5). With its chroot recorded, an
   action's async calls post their progress under its chroot, as
   [STATE_EXEC_EXCEPTIONS.md](STATE_EXEC_EXCEPTIONS.md) 3.10 says they do.
-- **Designed, not built (SH19, ARIADNE_SHELL.md 4.9):**
-  - a nested application, and a repeated mount's instances, are drawn inside their parent's menu,
-    not as titles of their own; names are unique among siblings only;
+- **Designed, not built (SH19b, SH19c, ARIADNE_SHELL.md 4.9):**
   - `app_menus:` (top level: `bar`, the default and today's, `false`, or a menu title) hosts the
     applications as submenus of one menu, placed by `- app_menus` and `app_menu: { app: <id> }`;
-  - an application's menu marked `role: app` is spliced into its submenu, then its other menus,
-    its contributed ones, its nested applications, and its commands under a separator;
   - a `load:`'s `menu:` (`submenu`, `inline`, `none`) shapes its instances' menus;
-  - a mounted document's `on: quit` and `(quit)` quit that application, not the outer document
-    (today they reach the host's quit handler);
   - `ariadne.mounted` reads `1` in a mounted document.
 - `ariadne_runtime_test`'s `ALoadedDocumentsMenubarIsOneMenuOfTheOuterBar`,
   `QuitKeepsALoadedDocumentsStateAndRestartResetsIt`, `TwoMountsOfOneDocumentAreToldApart`,
   `ADocumentWithoutAMenubarShowsItsLoadedDocumentsMenus`,
-  `TheApplicationsAreMirroredUnderTheDocumentsPrefix`, `ProcessRowsSayWhoseTheyAre` and
+  `TheApplicationsAreMirroredUnderTheDocumentsPrefix`, SH19a's `SH19_ANestedApplicationIsDrawnInItsParentsMenu`,
+  `SH19_ApplicationNamesAreUniqueAmongSiblings`, `SH19_ARoleAppMenuIsSplicedIntoItsApplicationsMenu`,
+  `SH19_AMountedApplicationsQuitQuitsItAlone` and `SH19_BringToFrontRaisesItsWindows`, `ProcessRowsSayWhoseTheyAre` and
   `ProcessesListsByApplicationAndKillsARow`, the loader's `ALoadedDocumentIsNamedByItsMeta`, and
   `ari test src/ari/tests/processes_component.ari` (ctest `ari_processes_component`) check it. `examples/ariadne/documents/apps_demo.ari` loads
   `tray_demo.ari` and `apps/counter.ari` twice.
@@ -8160,13 +8171,14 @@ opening.trusted.<i>.publisher, .key, .asks, .name   the publishers the user alwa
   when `ask` is on and the user has not let this URI open yet. The Runtime draws the sheet over
   every window: the document's own words, where it comes from, who published it, who asked to
   open it, what it asks for in words, its size; *Allow*, *Open without them* (everything optional),
-  *Cancel* (the entry goes, nothing of it ran) and, signed, *Always trust this publisher*. The
-  answers are kept with SH9's (`ariadne.grants.<id>.allowed`, `denied`, `consent`), and the entry
-  opens with them. A trusted publisher's document asking no more than it was trusted with opens
-  without the sheet.
+  *Cancel* (the entry goes, nothing of it ran) and, when it is signed and `opening:` has a `bind:`
+  to keep the trusted rows in, *Always trust this publisher*. The answers are kept with SH9's
+  (`ariadne.grants.<id>.allowed`, `denied`, `consent`), and the entry opens with them. A trusted
+  publisher's document asking no more than it was trusted with opens without the sheet.
 - **The badge**: where it comes from and how far it is trusted (`127.0.0.1, pinned, signed by
-  alice, opened from Feed`), in the entry's `badge`, after each of its windows' titles and as the
-  first line of its application menu.
+  alice, opened from Feed`), in the entry's `badge`, after each of its windows' titles, and in its
+  application menu as an item that runs nothing, among the commands at the end: before
+  *Permissions...*, after *Show in the main view* or *Show in a window* when that is offered.
 - A catalog (`local`) document never shows a sheet or a badge, and a slot without `opening:` opens
   every document at once, as before.
 
