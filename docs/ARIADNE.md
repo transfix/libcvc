@@ -1255,6 +1255,11 @@ the loader only *captures*. The host wires them:
   capture, Tab and Return included. A group with an `id`, like each of those rows, scopes its
   children's identities as a window does, so every row's Change is its own.
 
+  *Designed, not built (SH19c, ARIADNE_SHELL.md 4.7):* a menu item's `key:` names one of its
+  document's `keys:` actions; the item shows that binding's key, and in a mounted application the
+  key is live only while it has the focus. The shell's reserved keys (Ctrl+Q) and the backend's
+  win, with a warning.
+
   Documents a host loads in turn share its prefix, so a new document's `keys:` defaults replace
   what an earlier document left at the same `keys.<id>`; a reload of the same file keeps the
   keys the user chose. A new document also starts its layout afresh
@@ -4555,6 +4560,12 @@ host's menu bar all show it, and its items write the same state the close button
 state lives in the document's state tree like the geometry (§11.4): it holds for the run and
 across a reload, but not across runs.
 
+*Designed, not built (SH19, ARIADNE_SHELL.md 4.9):* the applications' windows (§5.25) are grouped
+per application, after the document's own, each group under a dimmed header with the
+application's name, a nested one's or an instance's by its path (`nicotina › tx.wtf`) in place of
+today's "tx.wtf: Sign in" prefix. *Applications* is left out when `app_menus:` hosts the
+applications in a menu (§5.25).
+
 ### 5.10 Forms: `autofocus:` and `password:`
 
 ```yaml
@@ -6480,6 +6491,17 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   `components/dev/processes.ari` lists them by application (§6.5). With its chroot recorded, an
   action's async calls post their progress under its chroot, as
   [STATE_EXEC_EXCEPTIONS.md](STATE_EXEC_EXCEPTIONS.md) 3.10 says they do.
+- **Designed, not built (SH19, ARIADNE_SHELL.md 4.9):**
+  - a nested application, and a repeated mount's instances, are drawn inside their parent's menu,
+    not as titles of their own; names are unique among siblings only;
+  - `app_menus:` (top level: `bar`, the default and today's, `false`, or a menu title) hosts the
+    applications as submenus of one menu, placed by `- app_menus` and `app_menu: { app: <id> }`;
+  - an application's menu marked `role: app` is spliced into its submenu, then its other menus,
+    its contributed ones, its nested applications, and its commands under a separator;
+  - a `load:`'s `menu:` (`submenu`, `inline`, `none`) shapes its instances' menus;
+  - a mounted document's `on: quit` and `(quit)` quit that application, not the outer document
+    (today they reach the host's quit handler);
+  - `ariadne.mounted` reads `1` in a mounted document.
 - `ariadne_runtime_test`'s `ALoadedDocumentsMenubarIsOneMenuOfTheOuterBar`,
   `QuitKeepsALoadedDocumentsStateAndRestartResetsIt`, `TwoMountsOfOneDocumentAreToldApart`,
   `ADocumentWithoutAMenubarShowsItsLoadedDocumentsMenus`,
