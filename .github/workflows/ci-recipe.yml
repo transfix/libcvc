@@ -97,7 +97,10 @@ jobs:
           linux='{"os":"ubuntu-22.04","build_type":"Release"},{"os":"ubuntu-22.04","build_type":"Debug"}'
           # macOS (both configs): on master, not on pull requests (see the header). Without
           # continue-on-error a failure fails the lane outright.
-          macos='{"os":"macos-latest","build_type":"Release"},{"os":"macos-latest","build_type":"Debug"}'
+          # macOS Debug gets 120 minutes, the others build-recipe's 90: its build takes 26-32
+          # minutes on macos-latest and its tests about 63-67, so 90 cancelled it mid-suite
+          # (2026-12-06: at test ~9030 of ~9620 on two branches; a third passed at 89m46s).
+          macos='{"os":"macos-latest","build_type":"Release"},{"os":"macos-latest","build_type":"Debug","timeout":120}'
           # Windows is a REQUIRED lane. It was previously experimental on the
           # theory that the catalog closure was too new -- it is not: the
           # closure installs cleanly (37 components). The lane failed because
@@ -139,7 +142,8 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.include) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    # A lane may set its own "timeout" in the plan (macOS Debug's 120); the rest take 90.
+    timeout-minutes: ${{ matrix.timeout || 90 }}
     steps:
       - uses: actions/checkout@v5
         with:

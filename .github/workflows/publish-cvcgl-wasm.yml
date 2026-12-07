@@ -506,6 +506,7 @@ jobs:
           # Noarch, so not resolvable from the recipe's (static) wasm deps: the recipe says why.
           if [ "$PLATFORM" = wasm ]; then
             cvcpkg install xterm-js xterm-js-addon-fit xterm-js-addon-webgl xterm-js-addon-image \
+              xterm-js-addon-unicode11 \
               --prefix "$WASM_DEPS" --platform any --config release --link shared --no-fallback-to-source \
               || { echo "::error::failed to install xterm.js for ari's pages"; exit 1; }
           fi
@@ -547,6 +548,8 @@ jobs:
               || { echo "::error::arigl-web (wasm) has no xterm/addon-image.js beside ari's pages"; exit 1; }
             # The Unicode 11 addon gives an emoji the two columns ari gives it; without it a line
             # with one shifts its window's border.
+            grep -qF "ari: xterm.js's Unicode 11 addon for the browser page from $WASM_DEPS/share/xterm.js" "$log" \
+              || { echo "::error::ari's pages did not take the Unicode 11 addon from the prefix's xterm-js-addon-unicode11"; exit 1; }
             test -f "$WEB/xterm/addon-unicode11.js" \
               || { echo "::error::arigl-web (wasm) has no xterm/addon-unicode11.js beside ari's pages"; exit 1; }
           elif [ -e "$WEB/ari.html" ]; then

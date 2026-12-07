@@ -73,12 +73,20 @@ scheduler in slices with progress for the UI, interactive on one thread (§1 ite
   (`f2d_legacy`, with TexMol's own PQR reader): the `.f2d` byte for byte and the side PQR's chains,
   for both roles, on 1PNX's chain N. F2Dock's own port (§3, F1 onward) builds on the same: in-memory
   records, files through libcvc's handlers. Still to come in T1 part 2: the skin points themselves
-  (SkinGenerator from a surface mesh, AtomPopulator), the molecular surface as a job (the field's or
-  the blur's isosurface through mesher_stepper, which arigl-web builds too). SignDistanceMolSurface
-  (the "skin region" field) stays behind for now: it indexes its grid as i dim0^2 + j dim1 + k
-  (right for cubic grids only) and its interior test skips the first slabs of y and z. Left out:
-  TexMol's MultilevelBlur and RadiusOptimizer, broken there (an uninitialised radius array, a loop
-  over the wrong atom, a `memset` with '0'), so nothing to compare against.
+  (SkinGenerator from a surface mesh, AtomPopulator). SignDistanceMolSurface (the "skin region"
+  field) stays behind for now: it indexes its grid as i dim0^2 + j dim1 + k (right for cubic grids
+  only) and its interior test skips the first slabs of y and z. Left out: TexMol's MultilevelBlur
+  and RadiusOptimizer, broken there (an uninitialised radius array, a loop over the wrong atom, a
+  `memset` with '0'), so nothing to compare against.
+- **T1 part 2, the molecular surface** (2026-12-05, in review): `cvc::mol::surface`
+  (`inc/cvc/mol/surface.h`), a field's isosurface as a resumable job: the SES field's at its probe
+  radius, which was TexMol's molecular surface (MolecularSurface::getMolecularSurface), or a blur's
+  at 1. The mesh is mesher_stepper::iso's, its triangles and normals turned to face out, in a build
+  with the mesher (arigl-web has it; the port tests' wasm lanes do not). The area and the enclosed
+  volume are the contour spectrum's at the isovalue, on every build, with or without a mesh;
+  TexMol's AreaVolume needs no port (it swapped two tetrahedra's corner values and gave 0 for
+  every area). `mol.surface`, `cvc mol-surface`, pycvc's `surface` and `surface_job`, and a
+  `mol_surface` panel.
 **Asked for (Joe, 2026-11-09):** port TexMol's legacy libraries; port the F2Dock server to arisrv
 and Ariadne documents, with TexMol talking to it; consider conference mode for this; make arisrv
 general for TexMol and VolumeRover compute tasks; and load scientific visualizations and digital

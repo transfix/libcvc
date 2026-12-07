@@ -10,6 +10,8 @@
 // holds, at the next frame. These tests check the loader, the arithmetic and the Runtime, on a
 // backend that draws nothing (the terminals' own are ariadne_ftxui_test's).
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cvc/ariadne/app_runtime.h>
@@ -31,6 +33,7 @@
 #include <vector>
 
 using namespace cvc::ariadne;
+using cvc_test::TempPath;
 namespace fs = std::filesystem;
 
 namespace {
@@ -321,7 +324,7 @@ struct Shell {
   ShellBackend be;
   explicit Shell(const std::string &name, const char *shell = kShell, SceneAdapter *scene = nullptr)
       : art(app, "ui.shell", scene) {
-    dir = fs::temp_directory_path() / ("ariadne_contributes_" + name);
+    dir = cvc_test::own_temp_path("ariadne_contributes_" + name);
     fs::remove_all(dir);
     write_doc(dir, "lab.ari", kLab);
     art.set_backend(be);
@@ -391,8 +394,7 @@ root:
 }
 
 TEST(AriadneContributesLoader, AFragmentsContributesAndSharesAreOnItsMount) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_contributes_fragment";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_contributes_fragment");
   write_doc(dir, "lab.ari", kLab);
   write_doc(dir, "middle.ari", R"(meta: { name: Middle, min_libcvc: "0.0.0" }
 shares:
@@ -483,8 +485,7 @@ root:
 }
 
 TEST(AriadneContributesLoader, AMountsSlotAsksAndALoadDoesNot) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_contributes_ask_loader";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_contributes_ask_loader");
   write_doc(dir, "lab.ari", kLab);
   const fs::path doc = write_doc(dir, "doc.ari", R"(meta: { name: Doc, min_libcvc: "0.0.0" }
 root:
@@ -527,8 +528,7 @@ root:
 
 // The scene window the loader builds for a mount opens the shell's `scene` right-click menu.
 TEST(AriadneContributesLoader, TheSceneWindowsViewIsTheSceneMenu) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_contributes_scene_window";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_contributes_scene_window");
   write_doc(dir, "viewer.ari", R"(meta: { name: Viewer, min_libcvc: "0.0.0" }
 scene:
   nodes:
@@ -761,8 +761,7 @@ TEST(AriadneContributesRuntime, AWithdrawnTokenTakesItsItemsAwayAtTheNextFrame) 
 // own (no name: they are its own), a menu it has not got is added to its bar, and its `scene`
 // right-click items are the main view's menu, which opens without a context_menu: of its own.
 TEST(AriadneContributesRuntime, ADocumentAloneAddsTheSameItemsToItsOwnMenus) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_contributes_alone";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_contributes_alone");
   const fs::path doc = write_doc(dir, "lab.ari", R"(meta: { name: FE Lab, min_libcvc: "0.0.0" }
 requires: [extend.menubar, extend.context_menu]
 menubar:

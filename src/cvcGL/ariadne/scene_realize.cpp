@@ -2279,6 +2279,7 @@ RealizedScene realize_scene(SceneGraph &sg, const cvc::ariadne::Scene &scene,
   out.sg = &sg;
   out.bind_prefix = bind_prefix;
   out.clock = scene.clock;
+  out.followed_tick = out.scene_world_clock().tick(); // a follower's first step counts from here
   out.cameras = scene.cameras; // what viewport widgets bind by id (scene_views.cpp)
   out.has_main_view = scene.has_main_view;
   out.main_show = scene.main_show;
@@ -2800,21 +2801,38 @@ cvc::world_clock::step_result tick_scene(RealizedScene &realized, vtkRenderer *r
   // custom_tick reading app.world_clock().t()) sees ONE coherent world time for this frame. Opt-in:
   // only when the scene declared a `clock:` block, so a scene without one leaves app.world_clock()
   // entirely untouched (prior behaviour, and no surprise double-advance when several scenes share
-  // an app — the one driver is the host that owns the clock: scene).
+  // an app — the one driver is the host that owns the clock: scene). The other scenes on that
+  // clock follow it (follow_clock, set by the host), so it runs once a frame however many share it.
   if (realized.clock.present && realized.app) {
-    if (!realized.clock_driver)
-      realized.clock_driver = std::make_unique<cvc::ariadne::SceneClockDriver>(
-          *realized.app, realized.clock, realized.own_world_clock());
-    // Wall delta: a caller-injected fixed dt (deterministic offscreen capture) when non-negative,
-    // else real elapsed since the last tick (real-time animation, no crawl under a slow frame
-    // rate). Pull, advance, push.
-    // A world on a worker that has fallen behind holds the clock this frame: it runs slower than
-    // its speed, as a world too heavy for this thread would, rather than further behind.
-    // A mounted scene whose world the user holds in the background, drawn nowhere, holds too
-    // (ARIADNE_SHELL.md 4.4).
-    const bool held = realized.held ||
-                      (realized.world_worker && wall_dt < 0.0 && realized.world_worker->behind());
-    clock_step = held ? realized.clock_driver->hold() : realized.clock_driver->drive(wall_dt);
+    cvc::world_clock &wc = realized.scene_world_clock();
+    if (realized.follow_clock) {
+      // Another scene drove the clock this frame: this one takes the quanta it ran since this
+      // scene's last frame, and where it stands between quanta. A clock sent back (a restart, a
+      // seek) runs none, and the next frame counts from there.
+      const std::uint64_t now = wc.tick();
+      clock_step.first_tick = std::min(realized.followed_tick, now);
+      clock_step.steps = static_cast<int>(
+          std::min<std::uint64_t>(now - clock_step.first_tick, std::numeric_limits<int>::max()));
+      const double q = wc.fixed_dt();
+      clock_step.alpha = q > 0.0 ? std::clamp(wc.pending_seconds() / q, 0.0, 1.0) : 0.0;
+      if (clock_step.alpha >= 1.0)
+        clock_step.alpha = std::nextafter(1.0, 0.0); // [0, 1), as the clock reports it
+    } else {
+      if (!realized.clock_driver)
+        realized.clock_driver = std::make_unique<cvc::ariadne::SceneClockDriver>(
+            *realized.app, realized.clock, realized.own_world_clock());
+      // Wall delta: a caller-injected fixed dt (deterministic offscreen capture) when
+      // non-negative, else real elapsed since the last tick (real-time animation, no crawl under a
+      // slow frame rate). Pull, advance, push.
+      // A world on a worker that has fallen behind holds the clock this frame: it runs slower than
+      // its speed, as a world too heavy for this thread would, rather than further behind.
+      // A mounted scene whose world the user holds in the background, drawn nowhere, holds too
+      // (ARIADNE_SHELL.md 4.4).
+      const bool held = realized.held ||
+                        (realized.world_worker && wall_dt < 0.0 && realized.world_worker->behind());
+      clock_step = held ? realized.clock_driver->hold() : realized.clock_driver->drive(wall_dt);
+    }
+    realized.followed_tick = wc.tick();
   }
 
   // physics: step the world by the quanta the clock just ran, then pose the moving bodies' nodes
