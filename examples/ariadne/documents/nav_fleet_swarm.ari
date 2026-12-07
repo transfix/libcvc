@@ -88,6 +88,8 @@ functions: |
   (defun sv (k) (let ((v (state-get k))) (if (= v nil) "" v)))
   ; A state key's number, 0 while it is unset.
   (defun num (k) (let ((v (sv k))) (if (= v "") 0.0 (float v))))
+  ; A request key one higher: what the fleet acts on is a change of it (from unset, 1).
+  (defun bump (k) (state-set k (str (+ 1 (int (num k))))))
   ; A bool document argument.
   (defun arg-on (name) (= (sv (str-concat "args." name)) "true"))
   ; The camera above the city: an orbit high over its centre, looking down at the whole of it.
@@ -288,16 +290,10 @@ windows:
         tooltip: "known: the city's map; fog: each vehicle senses what it passes"
       - separator
       - button: Restart
-        on: (begin
-              (state-set "vehicles.fleets.swarm.restart.request"
-                         (str (+ 1 (int (sv "vehicles.fleets.swarm.restart.request")))))
-              (state-set "ui.rally_k" ""))
+        on: (begin (bump "vehicles.fleets.swarm.restart.request") (state-set "ui.rally_k" ""))
         tooltip: "every vehicle back at its start"
       - button: New seed
-        on: (begin
-              (state-set "vehicles.fleets.swarm.reseed.request"
-                         (str (+ 1 (int (sv "vehicles.fleets.swarm.reseed.request")))))
-              (state-set "ui.rally_k" ""))
+        on: (begin (bump "vehicles.fleets.swarm.reseed.request") (state-set "ui.rally_k" ""))
         tooltip: "a new scatter of starts and goals"
       - button: Overhead
         on: (overhead)
