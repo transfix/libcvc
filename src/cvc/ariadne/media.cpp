@@ -25,6 +25,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <thread>
 #include <utility>
 
@@ -448,6 +449,7 @@ struct ImageCache::Impl {
     std::vector<int> delays;
     std::string error;
     double failed_at = 0.0;
+    double fitted_at = 0.0; // drawing time it last fitted a box (or its fetch started)
   };
   // One box (size, fit, shape) of a Base: the raster the widgets draw.
   struct Variant {
@@ -462,6 +464,9 @@ struct ImageCache::Impl {
     std::string error;
     double last_used = 0.0;
     double failed_at = 0.0;
+    double first_asked = 0.0; // drawing time it was first asked for
+    bool held = false;        // another box's raster stands in for it (image(), settle_seconds)
+    std::list<std::string>::iterator lru_at; // its place in Shared::lru
   };
 
   cvc::app &app;
@@ -477,10 +482,15 @@ struct ImageCache::Impl {
     std::list<std::string> lru; // variant keys, most recently drawn first
     std::vector<std::string> dropped;
     long gen = 0;
+    ImageCache::Stats counts; // its counters (the sizes are counted when asked)
+    // The box of each picture and shape fitted last (shown_key), what stands in for another box
+    // of it while that one loads (stand_in_for).
+    std::map<std::string, std::weak_ptr<Variant>> shown;
+    // A build without threads: the steps to run, one per pump() (Runtime::drain, between frames).
+    // Here, so a fetch's reply that comes after the cache went finds somewhere to queue.
+    std::deque<std::function<void()>> steps;
   };
   std::shared_ptr<Shared> sh = std::make_shared<Shared>();
-  // A build without threads: the steps to run, one per pump() (Runtime::drain, between frames).
-  std::deque<std::function<void()>> steps;
   double last_sweep = 0.0;
   // The cache's clock: drawing time, not the wall's. It moves with the time between two
   // requests, at most kMaxStep at a time, so a page that draws nothing for a while (a hidden
@@ -519,7 +529,28 @@ struct ImageCache::Impl {
       app.submitPooled(std::move(job));
       return;
     }
-    steps.push_back(std::move(job));
+    std::lock_guard<std::mutex> lock(sh->mu);
+    sh->steps.push_back(std::move(job));
+  }
+
+  static std::string shown_key(const Variant &v) {
+    return v.base_key + '\n' + std::to_string(static_cast<int>(v.req.shape));
+  }
+  // Another box of `v`'s picture, of its shape, ready to show while `v` loads: the one fitted
+  // last. Under sh->mu.
+  std::shared_ptr<Variant> stand_in_for(const Variant &v) const {
+    const auto it = sh->shown.find(shown_key(v));
+    if (it == sh->shown.end())
+      return nullptr;
+    std::shared_ptr<Variant> w = it->second.lock();
+    return w && w.get() != &v && w->status == Status::Ready && !w->image.empty() ? w : nullptr;
+  }
+
+  static std::size_t size_of(const cvc::image &img, const std::vector<cvc::image> &frames) {
+    std::size_t size = img.size_bytes();
+    for (const cvc::image &f : frames)
+      size += f.size_bytes();
+    return size;
   }
 
   // Decode the bytes, downscaled to the cache's cap. Off the frame.
@@ -539,6 +570,7 @@ struct ImageCache::Impl {
         anim->total_ms += d;
     }
     std::lock_guard<std::mutex> lock(s->mu);
+    ++s->counts.fits;
     v->preparing = false;
     if (out.empty()) {
       v->status = Status::Failed;
@@ -549,6 +581,7 @@ struct ImageCache::Impl {
       v->image = std::move(out);
       v->animation = std::move(anim);
       v->gen = ++s->gen;
+      s->shown[shown_key(*v)] = v;
     }
   }
 
@@ -586,6 +619,8 @@ struct ImageCache::Impl {
     std::vector<std::shared_ptr<Variant>> waiting{v};
     {
       std::lock_guard<std::mutex> lock(s->mu);
+      if (fr.ok)
+        ++s->counts.decodes;
       for (const auto &kv : s->variants) {
         Variant &w = *kv.second;
         if (kv.second != v && w.status == Status::Loading && !w.preparing &&
@@ -628,11 +663,19 @@ struct ImageCache::Impl {
     }
     const std::string uri = v->req.uri, auth = v->req.auth, dir = base_dir, scope = v->req.scope;
     // A browser build without threads starts the request, and the frame loop goes on while it is
-    // out; the reply is decoded when the browser hands it over, between frames.
+    // out. The browser hands the reply over between frames, and its decode waits for a step of
+    // its own (pump), so replies that come together decode one a frame, not all in one stall.
     // The work runs on the app's background pool, which the app stops before it goes.
     cvc::app *const a = &app;
-    if (!kThreaded && start_fetch(*a, uri, auth, dir, scope, done))
-      return;
+    if (!kThreaded) {
+      FetchDone stepped = [s, done](FetchResult fr) {
+        auto reply = std::make_shared<FetchResult>(std::move(fr));
+        std::lock_guard<std::mutex> lock(s->mu);
+        s->steps.push_back([done, reply] { done(std::move(*reply)); });
+      };
+      if (start_fetch(*a, uri, auth, dir, scope, std::move(stepped)))
+        return;
+    }
     run([a, uri, auth, dir, scope, done = std::move(done)] {
       done(fetch_bytes(*a, uri, auth, dir, scope));
     });
@@ -644,8 +687,10 @@ struct ImageCache::Impl {
     run([s, v, decoded, frames, delays] { fit_into(s, v, decoded, frames, delays); });
   }
 
-  // Drop pictures no widget asked for lately, and the least recently drawn beyond the byte cap.
-  // Under sh->mu.
+  // Drop pictures no widget asked for lately, and the least recently drawn beyond the byte cap,
+  // but never one drawn in the last keep_seconds: a screen that shows more than the cap keeps it
+  // all, where dropping its least recent picture loaded it again on the next frame, and dropped
+  // another, every sweep (a feed in a large window, 2026-12-06). Under sh->mu.
   void sweep(double now) {
     std::size_t total = 0;
     for (auto it = sh->lru.begin(); it != sh->lru.end();) {
@@ -655,13 +700,24 @@ struct ImageCache::Impl {
         continue;
       }
       Variant &v = *vi->second;
+      // A box that was only ever stood in for, no longer asked for: nothing of it was published.
+      if (v.held && now - v.last_used > limits.keep_seconds) {
+        sh->variants.erase(vi);
+        it = sh->lru.erase(it);
+        continue;
+      }
       const bool busy = v.preparing;
-      std::size_t size = v.image.size_bytes();
-      if (v.animation)
-        for (const cvc::image &f : v.animation->frames)
-          size += f.size_bytes();
-      if (!busy && (now - v.last_used > limits.idle_seconds || total + size > limits.max_bytes)) {
+      const std::size_t size =
+          size_of(v.image, v.animation ? v.animation->frames : std::vector<cvc::image>{});
+      const double age = now - v.last_used;
+      const bool idle = age > limits.idle_seconds;
+      const bool over = total + size > limits.max_bytes && age > limits.keep_seconds;
+      if (!busy && (idle || over)) {
+        ++(idle ? sh->counts.dropped_idle : sh->counts.dropped_cap);
         sh->dropped.push_back(v.name);
+        if (const auto si = sh->shown.find(shown_key(v));
+            si != sh->shown.end() && si->second.lock() == vi->second)
+          sh->shown.erase(si);
         sh->variants.erase(vi);
         it = sh->lru.erase(it);
         continue;
@@ -669,16 +725,38 @@ struct ImageCache::Impl {
       total += size;
       ++it;
     }
-    // A Base no variant uses any more goes too (it is the big one: up to max_image_px).
+    // The decoded pictures (the big ones: up to max_image_px). One no raster uses any more goes;
+    // the rest stay within max_base_bytes, the most recently fitted from first. One whose fetch
+    // is out stays.
+    std::set<std::string> used;
+    for (const auto &kv : sh->variants)
+      used.insert(kv.second->base_key);
+    std::vector<std::pair<double, std::string>> ready; // (fitted_at, key)
     for (auto it = sh->bases.begin(); it != sh->bases.end();) {
-      bool used = false;
-      for (const auto &kv : sh->variants)
-        if (kv.second->base_key == it->first) {
-          used = true;
-          break;
-        }
-      const bool busy = it->second->status == Status::Loading && it->second->started;
-      it = used || busy ? std::next(it) : sh->bases.erase(it);
+      const Base &b = *it->second;
+      if (b.status == Status::Loading && b.started) {
+        ++it;
+        continue;
+      }
+      if (!used.count(it->first)) {
+        it = sh->bases.erase(it);
+        continue;
+      }
+      if (b.status == Status::Ready)
+        ready.emplace_back(b.fitted_at, it->first);
+      ++it;
+    }
+    std::sort(ready.begin(), ready.end(), std::greater<>());
+    std::size_t base_total = 0;
+    for (const auto &[at, key] : ready) {
+      const Base &b = *sh->bases.at(key);
+      const std::size_t size = size_of(b.decoded, b.frames);
+      if (base_total + size > limits.max_base_bytes) {
+        ++sh->counts.dropped_bases;
+        sh->bases.erase(key);
+        continue;
+      }
+      base_total += size;
     }
   }
 };
@@ -710,10 +788,14 @@ void ImageCache::set_limits(const Limits &limits) { m_->limits = limits; }
 const ImageCache::Limits &ImageCache::limits() const { return m_->limits; }
 
 void ImageCache::pump() {
-  if (m_->steps.empty())
-    return;
-  std::function<void()> step = std::move(m_->steps.front());
-  m_->steps.pop_front();
+  std::function<void()> step;
+  {
+    std::lock_guard<std::mutex> lock(m_->sh->mu);
+    if (m_->sh->steps.empty())
+      return;
+    step = std::move(m_->sh->steps.front());
+    m_->sh->steps.pop_front();
+  }
   step();
 }
 
@@ -737,18 +819,18 @@ ImageView ImageCache::image(const ImageRequest &req) {
   ImageView view;
   {
     std::lock_guard<std::mutex> lock(m.sh->mu);
+    ++m.sh->counts.requests;
     auto &slot = m.sh->variants[vkey];
     if (!slot) {
       slot = std::make_shared<Impl::Variant>();
       slot->base_key = bkey;
       slot->req = req;
       slot->name = "media:" + hex64(fnv1a(vkey));
+      slot->first_asked = now;
       m.sh->lru.push_front(vkey);
-    } else {
-      // Most recently drawn first (an O(n) move; n is the pictures on screen).
-      auto it = std::find(m.sh->lru.begin(), m.sh->lru.end(), vkey);
-      if (it != m.sh->lru.end() && it != m.sh->lru.begin())
-        m.sh->lru.splice(m.sh->lru.begin(), m.sh->lru, it);
+      slot->lru_at = m.sh->lru.begin();
+    } else if (slot->lru_at != m.sh->lru.begin()) {
+      m.sh->lru.splice(m.sh->lru.begin(), m.sh->lru, slot->lru_at); // most recently drawn first
     }
     v = slot;
     v->last_used = now;
@@ -764,11 +846,24 @@ ImageView ImageCache::image(const ImageRequest &req) {
         *b = Impl::Base{};
       }
     }
-    if (v->status == Status::Loading && !v->preparing) {
+    // A new box of a picture another box of it shows (a view laid out at other widths for its
+    // first frame back; a window resized past a 64 px step): that box's raster stands in, scaled,
+    // while this one loads, and this one starts only once it has been asked for settle_seconds.
+    // A box asked for once costs no fetch, decode or fit, where going back to a feed fetched and
+    // decoded every picture again for a frame laid out without its scroll bar (2026-12-06).
+    std::shared_ptr<Impl::Variant> stand_in;
+    if (v->status == Status::Loading)
+      stand_in = m.stand_in_for(*v);
+    v->held = stand_in && !v->preparing && now - v->first_asked < m.limits.settle_seconds;
+    if (stand_in)
+      stand_in->last_used = now;
+    if (!v->held && v->status == Status::Loading && !v->preparing) {
       if (!b->started) {
         start_b = true;
         b->started = true;
+        b->fitted_at = now;
         v->preparing = true;
+        ++m.sh->counts.fetches;
       } else if (b->status == Status::Failed) {
         v->status = Status::Failed;
         v->error = b->error;
@@ -776,6 +871,7 @@ ImageView ImageCache::image(const ImageRequest &req) {
       } else if (b->status == Status::Ready) {
         start_v = true;
         v->preparing = true;
+        b->fitted_at = now;
         decoded = b->decoded;
         frames = b->frames;
         delays = b->delays;
@@ -786,12 +882,14 @@ ImageView ImageCache::image(const ImageRequest &req) {
       m.last_sweep = now;
       m.sweep(now);
     }
-    view.status = v->status;
-    view.name = v->name;
-    view.image = v->image;
-    view.animation = v->animation;
-    view.gen = v->gen;
-    view.error = v->error;
+    const Impl::Variant &shown = stand_in ? *stand_in : *v;
+    view.status = shown.status;
+    view.name = shown.name;
+    view.image = shown.image;
+    view.animation = shown.animation;
+    view.gen = shown.gen;
+    view.error = shown.error;
+    view.stand_in = stand_in != nullptr;
   }
   // Outside the lock: a fetcher may answer at once, and its answer takes the lock.
   if (start_b)
@@ -821,11 +919,11 @@ std::size_t Animation::frame_at(double seconds) const {
 }
 
 bool ImageCache::busy() const {
-  if (!m_->steps.empty())
-    return true;
   std::lock_guard<std::mutex> lock(m_->sh->mu);
+  if (!m_->sh->steps.empty())
+    return true;
   for (const auto &kv : m_->sh->variants)
-    if (kv.second->status == Status::Loading)
+    if (kv.second->status == Status::Loading && !kv.second->held)
       return true;
   return false;
 }
@@ -843,6 +941,23 @@ std::size_t ImageCache::bytes() const {
   for (const auto &kv : m_->sh->bases)
     total += kv.second->decoded.size_bytes();
   return total;
+}
+
+ImageCache::Stats ImageCache::stats() const {
+  std::lock_guard<std::mutex> lock(m_->sh->mu);
+  Stats out = m_->sh->counts;
+  out.entries = m_->sh->variants.size();
+  for (const auto &kv : m_->sh->variants) {
+    const Impl::Variant &v = *kv.second;
+    out.bytes +=
+        Impl::size_of(v.image, v.animation ? v.animation->frames : std::vector<cvc::image>{});
+  }
+  for (const auto &kv : m_->sh->bases)
+    if (kv.second->status == Status::Ready) {
+      ++out.bases;
+      out.base_bytes += Impl::size_of(kv.second->decoded, kv.second->frames);
+    }
+  return out;
 }
 
 } // namespace media
