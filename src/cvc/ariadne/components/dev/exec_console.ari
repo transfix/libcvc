@@ -35,7 +35,10 @@
 #                                  did not start (a syntax error, shown in the scrollback)
 #   (exec-console-step ID)         from on_tick: report the entries that ended, and poll the table
 #   (exec-console-signal ID VERB)  pause, resume or kill the selected process ("pause", "resume",
-#                                  "kill"): what the verb returned, #f with nothing selected
+#                                  "kill"): what the verb returned, #f with nothing selected. Only
+#                                  a ready or running process pauses (a sleeping or waiting one
+#                                  does not) and only a paused one resumes; a refusal is said in
+#                                  the scrollback
 #   (exec-console-clear ID)        empty the scrollback
 #
 # State, with C = the include's id:
@@ -156,6 +159,7 @@ functions: |
       (begin
         (set r (if (= verb "pause") (pause (int pid))
                  (if (= verb "resume") (resume (int pid)) (kill (int pid)))))
+        (if r #f (exec-console-say c (str-concat "(" verb " " pid ": refused)")))
         (state-set (str-concat c ".procs.at") "0")  ; poll again at the next step
         r)))
   (defun exec-console-clear (c)
@@ -224,7 +228,7 @@ units:
         visible_when: (not (or (is-null (state-get "{id}.procs.more")) (= (state-get "{id}.procs.more") "")))
       - type: group
         id: "{id}_actions"
-        layout: { kind: grid, col_widths: [70, 70, 70] }
+        layout: { kind: grid, col_widths: [80, 96, 80] }
         children:
           - button: Pause
             on: (exec-console-signal "{id}" "pause")

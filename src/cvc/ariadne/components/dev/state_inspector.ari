@@ -222,9 +222,9 @@ units:
       - type: group
         id: "{id}_edit"
         visible_when: (not (or (is-null (state-get "{id}.path")) (= (state-get "{id}.path") "")))
-        layout: { kind: grid, col_widths: [280, 60] }
+        layout: { kind: grid, col_widths: [300, 80] }
         children:
-          - input_text: "##{id}_draft"
+          - input_text: Value
             bind: "{id}.draft"
             tooltip: "the value, written back as the node's own type by Set"
           - button: Set
@@ -237,9 +237,9 @@ units:
       - separator
       - type: group
         id: "{id}_findbar"
-        layout: { kind: grid, col_widths: [280, 60] }
+        layout: { kind: grid, col_widths: [300, 80] }
         children:
-          - input_text: "##{id}_find"
+          - input_text: Path has
             bind: "{id}.find"
             tooltip: "a part of a node's path"
           - button: Find

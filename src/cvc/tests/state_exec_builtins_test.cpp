@@ -910,7 +910,7 @@ TEST(ParseBuiltin, ASyntaxErrorIsAParseErrorWithWhereItIs) {
   // Called as a native, the error is the C++ parse_error; anything but a string is a TypeError.
   environment_ptr env = builtins::make_default_environment();
   const native_fn fn = std::get<native_fn>(env->lookup("parse")->v);
-  std::vector<value_t> bad{value_t(std::string(")"))};
+  std::vector<value_t> bad{value_t(std::string("(list 1 2"))};
   EXPECT_THROW(fn(bad), parse_error);
   std::vector<value_t> num{value_t(int64_t{1})};
   try {

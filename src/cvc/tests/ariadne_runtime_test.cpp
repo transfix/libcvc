@@ -14131,7 +14131,7 @@ TEST(AriadneComponents, StateInspectorShowsANodeAndWritesItBackTyped) {
   // Set: text is refused for an int, with the reason; an integer is taken, and the type stays.
   st("ui.doc.insp.draft").value(std::string("lots"));
   ASSERT_EQ(run_to_end(rt, "(state-set \"r\" (state-inspector-apply \"insp\"))"), "");
-  EXPECT_EQ(sval(app, "ui.doc.r"), "false");
+  EXPECT_EQ(sval(app, "ui.doc.r"), "") << "#f, which state-set writes as nil does";
   EXPECT_NE(sval(app, "ui.doc.insp.error").find("not an integer"), std::string::npos)
       << sval(app, "ui.doc.insp.error");
   EXPECT_EQ(st("ui.doc.rig.gain").value(), "3");
@@ -14160,7 +14160,8 @@ TEST(AriadneComponents, StateInspectorShowsANodeAndWritesItBackTyped) {
   EXPECT_EQ(sval(app, "ui.doc.insp.found.0.path"), "rig.name");
   // A node that goes clears the inspector at the next step.
   ASSERT_EQ(run_to_end(rt, "(state-inspector-show \"insp\" \"rig.name\")"), "");
-  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "value"), "left");
+  // A step that read the old path before the show may write its rows once more: the next shows it.
+  EXPECT_TRUE(pump_until(rt, [&] { return inspector_row(app, "ui.doc.insp", "value") == "left"; }));
   ASSERT_EQ(run_to_end(rt, "(state-delete \"rig.name\")"), "");
   EXPECT_TRUE(pump_until(rt, [&] { return sval(app, "ui.doc.insp.path").empty(); }));
   EXPECT_EQ(sval(app, "ui.doc.insp.props.count"), "0");
@@ -14214,8 +14215,9 @@ TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
   EXPECT_TRUE(logged("[3] ! ValueError: ")) << log();
   ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(+ 1\")"), "");
   EXPECT_TRUE(logged("[4] ! ParseError")) << log();
-  // A long entry is in the table as "console 5", beside the document's on_tick.
-  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(sleep 600)\")"), "");
+  // A long entry is in the table as "console 5", beside the document's on_tick. It is busy, not
+  // asleep: only a ready or running process pauses.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(while t (set i 1))\")"), "");
   const auto row_named = [&](const std::string &name) {
     const std::string n = sval(app, "ui.doc.con.procs.count");
     for (int i = 0; i < (n.empty() ? 0 : std::stoi(n)); ++i)
@@ -14244,7 +14246,19 @@ TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
   }));
   ASSERT_EQ(run_to_end(rt, "(exec-console-signal \"con\" \"kill\")"), "");
   EXPECT_TRUE(logged("[5] killed")) << log();
-  EXPECT_TRUE(pump_until(rt, [&] { return row_named("console 5") < 0; })) << "its row went";
+  // A sleeping entry refuses a pause, and the console says so; Kill still ends it.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(sleep 600)\")"), "");
+  ASSERT_TRUE(pump_until(rt, [&] { return row_named("console 6") >= 0; }));
+  cvc::state::instance(app)("ui.doc.con.proc")
+      .value(sval(app,
+                  ("ui.doc.con.procs." + std::to_string(row_named("console 6")) + ".pid").c_str()));
+  ASSERT_EQ(run_to_end(rt, "(exec-console-signal \"con\" \"pause\")"), "");
+  EXPECT_NE(log().find(": refused)"), std::string::npos) << log();
+  ASSERT_EQ(run_to_end(rt, "(exec-console-signal \"con\" \"kill\")"), "");
+  EXPECT_TRUE(logged("[6] killed")) << log();
+  EXPECT_TRUE(pump_until(rt, [&] {
+    return row_named("console 5") < 0 && row_named("console 6") < 0;
+  })) << "their rows went";
   EXPECT_EQ(sval(app, "ui.doc.con.pending"), "");
   // Clear empties the scrollback.
   ASSERT_EQ(run_to_end(rt, "(exec-console-clear \"con\")"), "");
