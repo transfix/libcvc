@@ -5827,3 +5827,541 @@ TEST(LocksGroups, LG07_DeterministicDeadlockVictim) {
     EXPECT_EQ(s.queued, 0u);
   }
 }
+
+// --- S3c: moves (S3.md 4) ---
+//
+// K's case (S3c.4: LG-3), on the head where holders move (S3c.3: lock_home::moves_holders(); the
+// protocol's move, LP 4.16 and 9). A holder's record is rekeyed to the target's home inside the
+// move's post; a waiter is never moved. The oracle reads the app's lock manager (L-notes, "For K's
+// LG-3"): lock_table::rec_of and hold_of per home, lock_stats, lock_manager::check() and each
+// home's check_quiescent() at quiescent points, lock_table::empty() at the end.
+
+#include <cvc/core/spawn_set.h>
+
+namespace {
+
+constexpr double kLg3Ceiling = 60.0; // a hang guard only (rule 7)
+
+// An app as lg_app makes one (a shared lock manager, steps-only pumps, async calls charged no CPU
+// time), with forced moves when `force`; CVC_EXEC_FORCE_MOVE is unset while the pool is built, so
+// an unforced run stays unforced under the forced-move legs.
+struct lg3_app {
+  cvc::app app;
+  cvc::state &tree;
+  cvc::exec_pool &pool;
+
+  lg3_app(unsigned threads, bool deterministic, bool force)
+      : tree(cvc::state::instance(app)), pool(build(app, tree, threads, deterministic, force)) {}
+  static cvc::exec_pool &build(cvc::app &a, cvc::state &t, unsigned threads, bool deterministic,
+                               bool force) {
+    t("state_exec.locks.threading").value(std::string("shared"));
+    t("state_exec.defaults.limits.async_steps_per_cpu_ms").value(std::string("0"));
+    cvc::pool_options o;
+    o.threads = threads;
+    o.pump_steps = 64;
+    o.pump_seconds = kLgInf;
+    o.deterministic = deterministic;
+    o.force_move = force;
+    const lg_env_var off("CVC_EXEC_FORCE_MOVE", nullptr);
+    return a.exec_pool(o);
+  }
+  lock_manager &mgr() { return *app.lock_manager(); }
+  exec_directory &dir() { return app.exec_router().directory(); }
+};
+
+std::unique_ptr<cvc::spawn_set> lg3_set(cvc::app &app, const std::string &owner, int groups) {
+  try {
+    cvc::spawn_set::options o;
+    o.groups = groups;
+    o.how = cvc::spawn_set::drive::listed;
+    return std::make_unique<cvc::spawn_set>(app, owner, std::move(o));
+  } catch (const std::exception &e) {
+    ADD_FAILURE() << "spawn_set(\"" << owner << "\") threw: " << e.what();
+    return nullptr;
+  }
+}
+
+// The index in `gs` of the group the app's directory has `pid` in; -1 for none of them.
+int lg3_where(lg3_app &w, const std::vector<exec_group *> &gs, int pid) {
+  const std::optional<directory_entry> e = w.dir().find(pid);
+  if (e)
+    for (std::size_t i = 0; i < gs.size(); ++i)
+      if (e->group == gs[i]->route())
+        return static_cast<int>(i);
+  return -1;
+}
+
+// What `pid` came to in `s`: its result (a string bare), or "<status exit-error>".
+std::string lg3_outcome(async_scheduler &s, int pid) {
+  if (const auto r = s.get_result(pid))
+    return std::holds_alternative<std::string>(r->v) ? std::get<std::string>(r->v) : to_string(*r);
+  const auto i = s.get_process_info(pid);
+  return std::string("<") + (i ? to_string(i->status) : "gone") + " " +
+         s.get_exit_error(pid).value_or("") + ">";
+}
+
+// The manager's check() and each live home's check_quiescent() (under its group's token): "" when
+// they hold, else what threw.
+std::string lg3_checks(lg3_app &w, const std::vector<exec_group *> &gs) {
+  try {
+    w.mgr().check();
+    for (exec_group *g : gs) {
+      async_scheduler::pump_owner_scope token(g->sched());
+      g->sched().locks()->check_quiescent();
+    }
+  } catch (const std::exception &e) {
+    return e.what();
+  }
+  return "";
+}
+
+// `pid`'s process of `g`'s scheduler, between pumps (a movable one: movable_processes lists it).
+const process *lg3_process(exec_group &g, int pid) {
+  std::vector<const process *> ps;
+  g.sched().movable_processes(ps);
+  for (const process *p : ps)
+    if (p->pid == pid)
+      return p;
+  return nullptr;
+}
+
+// --- LG-3's first part: forced moves of holders against an unforced run ---
+
+// Child k: a long section on a key of its own (forced moves meet it holding), then four short
+// read-modify-write sections on one key every child takes (waiters behind holders that move; a
+// lock lost or doubled loses an increment). Its result is its own sum.
+std::string lg3_child(int k) {
+  return "(begin (set acc 0) (with-lock \"lg3.own.c" + std::to_string(k) +
+         "\" (begin (set i 0) (while (< i 250) (begin (set acc (+ acc (% (* i " +
+         std::to_string(k + 1) +
+         ") 7))) (set i (+ i 1)))))) (for r (range 4) (with-lock \"lg3.acc\" (begin (set v (int "
+         "(state-get \"lg3.acc.n\"))) (for j (range 15) nil) (state-set \"lg3.acc.n\" (str (+ v "
+         "1)))))) acc)";
+}
+
+struct lg3_run {
+  bool ended = false;
+  std::vector<std::string> record;  // per child: pid, status, outcome
+  std::vector<std::uint64_t> steps; // per child
+  std::string count;                // lg3.acc.n at the end
+  int holder_moves = 0;             // a hold seen at its holder's group before and after a move
+  int strays = 0;                   // a record at a home of the set other than its pid's group's
+  int mirror = 0;                   // a process whose held count differs from its record's holds
+  std::string first_bad;
+  std::string checks;
+  lock_stats stats;
+  bool empty = false;
+  std::uint64_t adopted = 0, forced = 0;
+};
+
+// LG-3's run: a listed set of 4 groups, `children` children spawned from the host (movable: the
+// library default spawn context), one pump_all a frame of 30 steps a group until all ended; after
+// each frame, for each child, where the directory has it and its record at each home of the set.
+lg3_run run_lg3(unsigned threads, bool deterministic, bool force, int children) {
+  lg3_run out;
+  lg3_app w(threads, deterministic, force);
+  w.tree("lg3.acc.n").value(std::string("0"));
+  std::unique_ptr<cvc::spawn_set> set = lg3_set(w.app, "lg03", 4);
+  if (!set)
+    return out;
+  const std::vector<exec_group *> gs = set->groups();
+  std::vector<detail::home_id> homes;
+  for (exec_group *g : gs)
+    homes.push_back(g->sched().locks()->id());
+  std::vector<int> pids;
+  for (int k = 0; k < children; ++k) {
+    execute_options o;
+    o.name = "c" + std::to_string(k);
+    o.max_time = 300.0;
+    pids.push_back(set->spawn(lg3_child(k), o, nil_value()));
+  }
+  const auto bad = [&](int &counter, const std::string &what) {
+    if (counter++ == 0 && out.first_bad.empty())
+      out.first_bad = what;
+  };
+  std::vector<std::pair<int, std::vector<std::uint64_t>>> last(children, {-1, {}});
+  const auto t0 = steady::now();
+  for (int frame = 1; seconds_since(t0) < kLg3Ceiling; ++frame) {
+    w.pool.pump_all(gs, pump_budget{30, kLgInf}, steady::time_point::max());
+    bool all = true;
+    for (int k = 0; k < children; ++k) {
+      const int pid = pids[k];
+      const int at = lg3_where(w, gs, pid);
+      // The record follows the pid's home: none at another home of the set (in flight, the
+      // directory names the target, whose key the post rekeyed it to).
+      for (std::size_t h = 0; h < homes.size(); ++h)
+        if (static_cast<int>(h) != at && w.mgr().table().rec_of({homes[h], pid}))
+          bad(out.strays, "frame " + std::to_string(frame) + ": pid " + std::to_string(pid) +
+                              " has a record at home " + std::to_string(homes[h]) + ", its group " +
+                              std::to_string(at));
+      std::vector<std::uint64_t> holds;
+      if (at >= 0)
+        if (const auto r = w.mgr().table().rec_of({homes[at], pid}))
+          holds = r->holds;
+      const std::optional<process_info> i =
+          at >= 0 ? gs[at]->sched().get_process_info(pid) : std::nullopt;
+      if (!i || !is_finished(i->status))
+        all = false;
+      // Its mirror never holds more than its record (a hold the record lost). The record may hold
+      // one more for a while: a grant whose wake waits in the process's home's port.
+      if (i && i->locks_held > holds.size())
+        bad(out.mirror, "frame " + std::to_string(frame) + ": pid " + std::to_string(pid) +
+                            " holds " + std::to_string(i->locks_held) + ", its record " +
+                            std::to_string(holds.size()));
+      const auto &[was_at, was_holds] = last[k];
+      if (at >= 0 && was_at >= 0 && at != was_at)
+        for (const std::uint64_t id : holds)
+          if (std::find(was_holds.begin(), was_holds.end(), id) != was_holds.end()) {
+            ++out.holder_moves; // the same hold, before and after its holder's move
+            break;
+          }
+      last[k] = {at, holds};
+    }
+    if (all) {
+      out.ended = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(out.ended) << "the children never ended";
+  for (int k = 0; k < children; ++k) {
+    const int at = lg3_where(w, gs, pids[k]);
+    const std::optional<process_info> i =
+        at >= 0 ? gs[at]->sched().get_process_info(pids[k]) : std::nullopt;
+    out.record.push_back(std::to_string(pids[k]) + " " + (i ? to_string(i->status) : "gone") +
+                         ": " + (at >= 0 ? lg3_outcome(gs[at]->sched(), pids[k]) : "<nowhere>"));
+    out.steps.push_back(i ? i->step_count : 0);
+  }
+  out.count = w.tree("lg3.acc.n").value();
+  out.checks = lg3_checks(w, gs);
+  out.stats = w.mgr().stats();
+  out.empty = w.mgr().table().empty();
+  for (exec_group *g : gs)
+    out.adopted += g->sched().move_counters().adopted;
+  out.forced = w.pool.stats().forced_moves;
+  return out;
+}
+
+// --- LG-3's second part: a waiter stays, its holder moves, the grant crosses homes ---
+
+// A set of 3 groups: H holds "lg3.w" (a long section), W waits for it in another group. W's
+// pool.move is refused (check_locks: a lock waiter; can_move: not ready, its status checked
+// first); H's is taken to the third group (check_locks and can_move: none), its record rekeyed to
+// that home with its hold, W's ticket untouched; H's release there grants W in its own home. Each
+// ends with its result, and the manager is empty.
+void lg3_waiter(unsigned threads) {
+  lg3_app w(threads, false, false);
+  std::unique_ptr<cvc::spawn_set> set = lg3_set(w.app, "lg03w", 3);
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  const auto pump = [&] {
+    w.pool.pump_all(gs, pump_budget{20, kLgInf}, steady::time_point::max());
+  };
+  const auto until = [&](const std::function<bool()> &done) {
+    const auto t0 = steady::now();
+    while (!done() && seconds_since(t0) < kLg3Ceiling)
+      pump();
+    return done();
+  };
+  const auto info = [&](int pid) {
+    const int at = lg3_where(w, gs, pid);
+    return at >= 0 ? gs[at]->sched().get_process_info(pid) : std::nullopt;
+  };
+  execute_options o;
+  o.max_time = 300.0;
+  const int h = set->spawn("(begin (with-lock \"lg3.w\" (begin (set i 0) (while (< i 3000) "
+                           "(set i (+ i 1))))) \"h done\")",
+                           o, nil_value());
+  ASSERT_TRUE(until([&] {
+    const auto i = info(h);
+    return i && i->locks_held == 1;
+  })) << "H never held the key";
+  const int wt = set->spawn("(with-lock \"lg3.w\" :as g (if (get-attr g \"abandoned\") \"w: "
+                            "abandoned\" \"w: granted\"))",
+                            o, nil_value());
+  ASSERT_TRUE(until([&] {
+    const auto i = info(wt);
+    return i && i->status == process_status::waiting;
+  })) << "W never waited";
+  const int hat = lg3_where(w, gs, h), wat = lg3_where(w, gs, wt);
+  ASSERT_GE(hat, 0);
+  ASSERT_GE(wat, 0);
+  ASSERT_NE(hat, wat) << "the set placed H and W in one group";
+  const int to = 3 - hat - wat; // the third group
+  exec_group &hg = *gs[hat], &wg = *gs[wat], &tg = *gs[to];
+  {
+    async_scheduler::pump_owner_scope token(wg.sched());
+    const process *p = lg3_process(wg, wt);
+    ASSERT_TRUE(p);
+    EXPECT_EQ(to_string(wg.sched().check_locks(*p)), "lock wait");
+    EXPECT_EQ(to_string(wg.sched().can_move(wt)), "not ready");
+  }
+  {
+    async_scheduler::pump_owner_scope token(hg.sched());
+    const process *p = lg3_process(hg, h);
+    ASSERT_TRUE(p);
+    EXPECT_EQ(to_string(hg.sched().check_locks(*p)), "none");
+    EXPECT_EQ(to_string(hg.sched().can_move(h)), "none");
+  }
+  const std::uint64_t refused = wg.sched().move_counters().moves_refused;
+  EXPECT_FALSE(w.pool.move(wt, tg)) << "a lock waiter moved";
+  EXPECT_EQ(wg.sched().move_counters().moves_refused, refused + 1);
+  EXPECT_EQ(lg3_where(w, gs, wt), wat);
+  const detail::home_id hh = hg.sched().locks()->id(), ht = tg.sched().locks()->id(),
+                        hw = wg.sched().locks()->id();
+  const auto held = w.mgr().table().rec_of({hh, h});
+  ASSERT_TRUE(held);
+  ASSERT_EQ(held->holds.size(), 1u);
+  const std::uint64_t hold = held->holds[0];
+  EXPECT_TRUE(w.pool.move(h, tg)) << "the holder did not move";
+  EXPECT_EQ(lg3_where(w, gs, h), to);
+  // The record followed the pid in the post: the target's key has the hold, the source's nothing.
+  EXPECT_FALSE(w.mgr().table().rec_of({hh, h}));
+  const auto moved = w.mgr().table().rec_of({ht, h});
+  ASSERT_TRUE(moved) << "no record at the target's home";
+  EXPECT_EQ(moved->holds, std::vector<std::uint64_t>{hold});
+  const auto hv = w.mgr().table().hold_of(hold);
+  ASSERT_TRUE(hv);
+  EXPECT_TRUE(hv->pid == (detail::lock_pid{ht, h})) << "the hold names home " << hv->pid.home;
+  const auto ticket = w.mgr().table().rec_of({hw, wt});
+  ASSERT_TRUE(ticket);
+  EXPECT_TRUE(ticket->ticket.has_value()) << "the waiter's ticket is gone";
+  EXPECT_EQ(w.mgr().stats().holds, 1u);
+  EXPECT_EQ(w.mgr().stats().queued, 1u);
+  EXPECT_NO_THROW(w.mgr().check());
+  ASSERT_TRUE(until([&] {
+    const auto a = info(h), b = info(wt);
+    return a && b && is_finished(a->status) && is_finished(b->status);
+  })) << "H or W never ended";
+  EXPECT_EQ(lg3_outcome(tg.sched(), h), "h done");
+  EXPECT_EQ(lg3_outcome(wg.sched(), wt), "w: granted");
+  EXPECT_EQ(lg3_checks(w, gs), "");
+  EXPECT_EQ(w.mgr().stats().holds, 0u);
+  EXPECT_EQ(w.mgr().stats().queued, 0u);
+  EXPECT_TRUE(w.mgr().table().empty()) << w.mgr().table().canonical();
+}
+
+// --- LG-3's third part: a source or a target destroyed with a holder's adopt queued ---
+
+// A movable process (execute_options::rebind set by hand, as S3a's tests make one) of `g`, built as
+// make_spawn_context builds a child: its own env over a frozen default base, the intrinsics in that
+// env (not in the base: the walk counts a lock form's owners against the members' references, and a
+// frozen base it skips would be one more owner), bound to a context its process keeps alive, whose
+// sched follows it.
+int lg3_movable(lg3_app &w, exec_group &g, const std::string &script) {
+  auto ctx = std::make_shared<intrinsics_context>();
+  intrinsics_context *raw = ctx.get();
+  raw->sched = &g.sched();
+  raw->proc = make_process();
+  raw->proc->pid = 0;
+  apply_chroot(*raw, w.tree, "");
+  environment_ptr base = builtins::make_default_environment();
+  base->frozen = true;
+  execute_options o;
+  o.max_time = 300.0;
+  o.env = environment::extend(base);
+  register_intrinsics(o.env, raw);
+  o.rebind = [raw](exec_group &to) { raw->sched = &to.sched(); };
+  o.keep_alive = std::move(ctx);
+  return g.execute(script, o);
+}
+
+// Three groups pumped by hand: A runs H, a movable holder of "lg3.d"; C runs W, waiting for it.
+// S3a's move control (what pool.move posts) moves H from A to B: A's drain detaches H and posts its
+// adopt to B, the record rekeyed to B's home in the post. Then A (the source) or B (the target) is
+// destroyed before B applies the adopt.
+// - The source: H's record is untouched (B's key, its hold); B adopts H, which still holds, ends
+//   its section and releases; W is granted, clean.
+// - The target: B's teardown ends H's record with abandon (its detach_home) and kills H (the
+//   refused adopt); W is granted at once and sees the key abandoned.
+// Either way no lock is lost or doubled: at each point the holds and tickets are those of the live
+// holders and waiters, check() and the live homes' check_quiescent() hold, a later contender gets
+// the key (clean: abandoned is reported once), and the table ends empty.
+void lg3_destroyed(bool target) {
+  lg3_app w(0, false, false);
+  auto a = std::make_unique<lg_group>(w.app, w.tree, "lg3a");
+  auto b = std::make_unique<lg_group>(w.app, w.tree, "lg3b");
+  lg_group c(w.app, w.tree, "lg3c");
+  const auto pump = [](lg_group &g) { g.g().pump(pump_budget{20, kLgInf}); };
+  const int h = lg3_movable(w, a->g(),
+                            "(with-lock \"lg3.d\" (begin (set i 0) (while (< i 400) "
+                            "(set i (+ i 1))) \"held\"))");
+  for (int n = 0; n < 1000; ++n) {
+    const auto i = a->sched().get_process_info(h);
+    if (i && i->locks_held == 1)
+      break;
+    pump(*a);
+  }
+  ASSERT_EQ(a->sched().get_process_info(h)->locks_held, 1u) << "H never held the key";
+  const char *const contender =
+      "(with-lock \"/lg3.d\" :as g (if (get-attr g \"abandoned\") \"abandoned\" \"clean\"))";
+  const int wt = c.submit(contender);
+  for (int n = 0; n < 1000 && c.sched().get_process_info(wt)->status != process_status::waiting;
+       ++n)
+    pump(c);
+  ASSERT_EQ(c.sched().get_process_info(wt)->status, process_status::waiting) << "W never waited";
+  const detail::home_id ha = a->sched().locks()->id(), hb = b->sched().locks()->id();
+  const auto before = w.mgr().table().rec_of({ha, h});
+  ASSERT_TRUE(before && before->holds.size() == 1u) << "H's record is not one hold at A's home";
+  const std::uint64_t hold = before->holds[0];
+  {
+    // What the source's detach checks before its post: can_move, the target, the walk.
+    async_scheduler::pump_owner_scope token(a->sched());
+    EXPECT_EQ(to_string(a->sched().can_move(h)), "none");
+    EXPECT_EQ(to_string(a->sched().check_target(b->sched())), "none");
+    const process *const p = lg3_process(a->g(), h);
+    ASSERT_TRUE(p);
+    const process *const members[] = {p};
+    isolation_options walk;
+    walk.how = isolation_options::mode::counts;
+    const isolation_report r = check_isolated(members, walk);
+    EXPECT_TRUE(static_cast<bool>(r)) << r.message();
+  }
+
+  std::optional<bool> done;
+  std::vector<std::pair<int, bool>> adopted;
+  control_cmd mv;
+  mv.what = control_cmd::kind::move;
+  mv.move = std::make_shared<move_order>();
+  mv.move->to = &b->g();
+  mv.move->to_handle = b->g().route();
+  mv.move->on_adopt = [&adopted](int pid, bool ok) { adopted.emplace_back(pid, ok); };
+  mv.done = [&done](bool ok) { done = ok; };
+  ASSERT_TRUE(a->sched().post_control(h, std::move(mv)));
+  a->g().pump(pump_budget{0, kLgInf}); // the source's drain: detach, rekey, post the adopt
+  ASSERT_EQ(done, std::optional<bool>(true))
+      << "the holder's move was refused (" << a->sched().move_counters().moves_refused
+      << " refused at the source)";
+  EXPECT_TRUE(adopted.empty());
+  // In flight: the record and its hold are B's, the source's key has nothing, W's ticket waits.
+  EXPECT_FALSE(w.mgr().table().rec_of({ha, h}));
+  {
+    const auto r = w.mgr().table().rec_of({hb, h});
+    ASSERT_TRUE(r) << "the post did not rekey the record";
+    EXPECT_EQ(r->holds, std::vector<std::uint64_t>{hold});
+  }
+  EXPECT_EQ(w.mgr().stats().holds, 1u);
+  EXPECT_EQ(w.mgr().stats().queued, 1u);
+  EXPECT_NO_THROW(w.mgr().check());
+  ASSERT_TRUE(w.dir().find(h));
+  EXPECT_EQ(w.dir().find(h)->group, b->g().route());
+
+  std::vector<lg_group *> live{&c};
+  if (target) {
+    b.reset(); // its adopt refused there: H killed, its record ended with abandon
+    live.push_back(a.get());
+    EXPECT_EQ(adopted, (std::vector<std::pair<int, bool>>{{h, false}}));
+    EXPECT_FALSE(w.mgr().table().rec_of({hb, h})) << "the target's teardown left H's record";
+    EXPECT_FALSE(w.mgr().table().hold_of(hold)) << "H's hold outlived the target";
+    EXPECT_FALSE(w.dir().find(h)) << "the killed holder is still in the directory";
+    EXPECT_EQ(w.mgr().stats().abandoned, 1u);
+    EXPECT_EQ(w.mgr().stats().queued, 0u) << "W was not granted";
+    EXPECT_EQ(w.mgr().stats().holds, 1u) << "W's grant is not the one hold";
+  } else {
+    a.reset(); // the source, its drain done: nothing of H is its
+    live.push_back(b.get());
+    EXPECT_TRUE(adopted.empty());
+    const auto r = w.mgr().table().rec_of({hb, h});
+    ASSERT_TRUE(r) << "the source's teardown ended H's rekeyed record";
+    EXPECT_EQ(r->holds, std::vector<std::uint64_t>{hold});
+    EXPECT_EQ(w.mgr().stats().holds, 1u);
+    EXPECT_EQ(w.mgr().stats().queued, 1u);
+    EXPECT_EQ(w.mgr().stats().abandoned, 0u);
+  }
+  EXPECT_NO_THROW(w.mgr().check());
+  const auto all_done = [&] {
+    for (lg_group *g : live)
+      if (!g->done())
+        return false;
+    return true;
+  };
+  for (int n = 0; n < 100000 && !all_done(); ++n)
+    for (lg_group *g : live)
+      pump(*g);
+  ASSERT_TRUE(all_done()) << "the live groups never ended";
+  if (!target) {
+    EXPECT_EQ(adopted, (std::vector<std::pair<int, bool>>{{h, true}}));
+    EXPECT_EQ(b->outcome(h), "held");
+  }
+  EXPECT_EQ(c.outcome(wt), target ? "abandoned" : "clean");
+  // A later contender gets the key, clean.
+  const int later = c.submit(contender);
+  for (int n = 0; n < 1000 && !c.finished(later); ++n)
+    pump(c);
+  EXPECT_EQ(c.outcome(later), "clean");
+  std::vector<exec_group *> homes;
+  for (lg_group *g : live)
+    homes.push_back(&g->g());
+  EXPECT_EQ(lg3_checks(w, homes), "");
+  EXPECT_EQ(w.mgr().stats().holds, 0u);
+  EXPECT_EQ(w.mgr().stats().queued, 0u);
+  EXPECT_TRUE(w.mgr().table().empty()) << w.mgr().table().canonical();
+}
+
+} // namespace
+
+// LG-3 (td 8.11; S3.md 4; S3-Q8): moves of lock holders.
+// - Forced moves (pool_options::force_move) on a set of 4 groups whose movable children hold locks
+//   across pumps: each child's result, and the shared counter its sections increment (every
+//   increment kept: no lock lost or doubled), equal the unforced run's, and so do its steps at
+//   threads 0 and in deterministic mode (at threads 4 the children's sections on the shared key
+//   meet across threads, and a section that waits takes 2 steps more than one granted at once, so
+//   two unforced runs differ there too); holders did move (a hold seen at its holder's group
+//   before and after a move: its record followed the pid's home); no record ever sits at a home
+//   of the set other than its pid's group's, and no process's held count exceeds its record's
+//   holds; check(), check_quiescent() and an empty table at the end. At threads 0, 4 and in
+//   deterministic mode.
+// - A lock waiter's pool.move is refused (check_locks: a lock waiter); its holder's is taken, the
+//   record and hold rekeyed to the target's home, and its release there grants the waiter in
+//   another home. At threads 0 and 2.
+// - A source destroyed, and a target destroyed, with a holder's adopt queued: no lock lost or
+//   doubled (lg3_destroyed).
+TEST(LocksGroups, LG03_MovesOfHolders) {
+  const int children = under_sanitizer() ? 4 : 8;
+  struct cell {
+    const char *name;
+    unsigned threads;
+    bool deterministic;
+  };
+  for (const cell c :
+       {cell{"threads 0", 0, false}, cell{"deterministic", 2, true}, cell{"threads 4", 4, false}}) {
+    SCOPED_TRACE(c.name);
+    const lg3_run still = run_lg3(c.threads, c.deterministic, false, children);
+    const lg3_run moved = run_lg3(c.threads, c.deterministic, true, children);
+    ASSERT_TRUE(still.ended);
+    ASSERT_TRUE(moved.ended);
+    EXPECT_EQ(moved.record, still.record);
+    if (c.threads == 0 || c.deterministic)
+      EXPECT_EQ(moved.steps, still.steps);
+    EXPECT_EQ(still.count, std::to_string(4 * children)) << "an increment was lost (unforced)";
+    EXPECT_EQ(moved.count, still.count) << "an increment was lost (forced)";
+    for (const lg3_run *r : {&still, &moved}) {
+      SCOPED_TRACE(r == &still ? "unforced" : "forced");
+      EXPECT_EQ(r->strays, 0) << r->first_bad;
+      EXPECT_EQ(r->mirror, 0) << r->first_bad;
+      EXPECT_EQ(r->checks, "");
+      EXPECT_EQ(r->stats.holds, 0u);
+      EXPECT_EQ(r->stats.queued, 0u);
+      EXPECT_TRUE(r->empty);
+    }
+    EXPECT_EQ(still.holder_moves, 0);
+    EXPECT_EQ(still.adopted, 0u);
+    EXPECT_GT(moved.forced, 0u) << "no forced move was posted";
+    EXPECT_GT(moved.holder_moves, 0) << "no holder moved (" << moved.adopted << " adopted)";
+    std::printf("LG-3 %s: %llu forced moves, %llu adopted, %d holders seen moving; %llu waits\n",
+                c.name, static_cast<unsigned long long>(moved.forced),
+                static_cast<unsigned long long>(moved.adopted), moved.holder_moves,
+                static_cast<unsigned long long>(moved.stats.waits));
+  }
+  for (const unsigned threads : {0u, 2u}) {
+    SCOPED_TRACE("a waiter and its holder, threads " + std::to_string(threads));
+    lg3_waiter(threads);
+  }
+  {
+    SCOPED_TRACE("the source destroyed with the adopt queued");
+    lg3_destroyed(false);
+  }
+  {
+    SCOPED_TRACE("the target destroyed with the adopt queued");
+    lg3_destroyed(true);
+  }
+}
