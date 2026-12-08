@@ -47,6 +47,14 @@ TightCocone (src/TightCocone), per case:
                       robust case, whether resetting the box between the two triangulations (the
                       port does; the legacy does not) changed the surface
 
+Curation (src/Curation), per case (inputs/curation/<case>.json names one of PocketTunnel's
+inputs and curate()'s parameters):
+  <case>.cur.txt      what curation_driver.cpp writes: the clusters outside the surface, each kept
+                      or filled, the curated surface (points and triangles) and Tight Cocone's
+                      marking; --check compares it by content (volumes to within 1e-9, the
+                      triangles as a set by their corners' coordinates), not byte for byte
+  <case>.json         the case, the volrover sha, the platform, the counts and the SHA-256
+
     python3 tools/volrover-goldens/make_goldens.py            # write the goldens
     python3 tools/volrover-goldens/make_goldens.py --check    # CI: they must not change
 
@@ -76,11 +84,13 @@ SPARSE = {
     "tiler": ["src/ContourTiler", "inc/ContourTiler", "LICENSE", "COPYING"],
     "pockettunnel": ["src/PocketTunnel", "inc/PocketTunnel", "LICENSE", "COPYING"],
     "tightcocone": ["src/TightCocone", "inc/TightCocone", "LICENSE", "COPYING"],
+    "curation": ["src/Curation", "inc/Curation", "LICENSE", "COPYING"],
 }
 # The executable each library's legacy build makes (CMakeLists.txt).
 TARGETS = {"genseg": "genseg_legacy", "segmed": "segmed_legacy", "skeleton": "skeleton_legacy",
            "secondary": "secondary_legacy", "tiler": "tiler_legacy",
-           "pockettunnel": "pockettunnel_legacy", "tightcocone": "tightcocone_legacy"}
+           "pockettunnel": "pockettunnel_legacy", "tightcocone": "tightcocone_legacy",
+           "curation": "curation_legacy"}
 # The largest difference --check allows between a made and a committed SegMed field: the legacy
 # code's exp() is the platform's expf, which may round a last bit differently.
 FIELD_TOLERANCE = 1e-6
@@ -547,6 +557,87 @@ def tc_problems(made, kept):
     return out
 
 
+def curation_case(exe, case, out_dir):
+    """Run the legacy Curation on the points inputs/curation/<case>.json names (one of
+    PocketTunnel's inputs) with its parameters; write <case>.cur.txt (what curation_driver.cpp
+    writes) and return the case's metadata and its counts."""
+    with open(os.path.join(HERE, "inputs", "curation", case + ".json")) as f:
+        meta = json.load(f)
+    args = ["%s=%s" % (k, v) for k, v in sorted(meta.get("parameters", {}).items())]
+    with tempfile.TemporaryDirectory(prefix="curation-") as tmp:
+        shutil.copy(os.path.join(HERE, "inputs", meta["input"]), os.path.join(tmp, "in.pts"))
+        run([exe, "in.pts", "out.txt"] + args, cwd=tmp, quiet=True)
+        with open(os.path.join(tmp, "out.txt"), "rb") as f:
+            text = f.read().replace(b"\r\n", b"\n")
+        debug = sorted(n for n in os.listdir(tmp) if n not in ("in.pts", "out.txt"))
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, case + ".cur.txt"), "wb") as f:
+        f.write(text)
+    cur = read_cur(os.path.join(out_dir, case + ".cur.txt"))
+    kinds = [x[0] for x in cur["features"]]
+    return meta, {"pockets": kinds.count("P"), "tunnels": kinds.count("T"),
+                  "voids": kinds.count("V"),
+                  "filled": sum(1 for x in cur["features"] if not x[5]),
+                  "points": len(cur["points"]), "triangles": len(cur["triangles"]),
+                  "debug_files": debug}
+
+
+def read_cur(path):
+    """A curation_driver.cpp output: features (kind, mouths, volume, cells, maxima, kept), points
+    (x, y, z), triangles (a, b, c), outside cells and cocone facets (vertex indices)."""
+    features, points, triangles, outside, cocone = [], [], [], [], []
+    with open(path) as f:
+        for line in f:
+            w = line.split()
+            if not w:
+                continue
+            if w[0] == "F":
+                features.append((w[1], int(w[2]), float(w[3]), int(w[4]), int(w[5]), int(w[6])))
+            elif w[0] == "V":
+                points.append(tuple(float(v) for v in w[1:4]))
+            elif w[0] == "T":
+                triangles.append((int(w[1]), int(w[2]), int(w[3])))
+            elif w[0] == "O":
+                outside.append(tuple(int(v) for v in w[1:5]))
+            elif w[0] == "K":
+                cocone.append(tuple(int(v) for v in w[1:4]))
+    return {"features": features, "points": points, "triangles": triangles, "outside": outside,
+            "cocone": cocone}
+
+
+def cur_problems(made, kept):
+    """What differs between two Curation goldens, by content: the clusters in order (volumes to
+    within PTV_TOLERANCE), the curated surface's triangles by their corners' coordinates (each
+    rotated to start at its least corner) and Tight Cocone's marking by coordinates."""
+    a, b = read_cur(made), read_cur(kept)
+    out = []
+    if len(a["features"]) != len(b["features"]):
+        return ["%d clusters, not %d" % (len(a["features"]), len(b["features"]))]
+    for k, (x, y) in enumerate(zip(a["features"], b["features"])):
+        if x[0] != y[0] or x[1] != y[1] or x[3:] != y[3:] or \
+                abs(x[2] - y[2]) > PTV_TOLERANCE * max(1.0, abs(y[2])):
+            out.append("cluster %d: %s, not %s" % (k, x, y))
+
+    def tris(g):
+        pts = g["points"]
+        res = []
+        for i, j, k in g["triangles"]:
+            c = [pts[i], pts[j], pts[k]]
+            m = c.index(min(c))
+            res.append(tuple(c[m:] + c[:m]))
+        return sorted(res)
+    if tris(a) != tris(b):
+        out.append("the curated surfaces differ")
+
+    def marking(g, key):
+        pts = g["points"]
+        return sorted(tuple(sorted(pts[i] for i in c)) for c in g[key])
+    if marking(a, "outside") != marking(b, "outside") or \
+            marking(a, "cocone") != marking(b, "cocone"):
+        out.append("Tight Cocone's marking differs")
+    return out
+
+
 def describe_platform():
     return "%s %s, %s, Python %s" % (platform.system(), platform.machine(),
                                     platform.platform(terse=True), platform.python_version())
@@ -562,9 +653,11 @@ def main():
     ap.add_argument("--check", action="store_true",
                     help="make the goldens in a scratch directory and compare them with --out")
     ap.add_argument("--libs",
-                    default="genseg,segmed,skeleton,secondary,tiler,pockettunnel,tightcocone",
+                    default="genseg,segmed,skeleton,secondary,tiler,pockettunnel,tightcocone,"
+                            "curation",
                     help="the libraries, comma-separated (genseg, segmed, skeleton, secondary, "
-                         "tiler, pockettunnel, tightcocone; all but genseg and segmed need CGAL)")
+                         "tiler, pockettunnel, tightcocone, curation; all but genseg and segmed "
+                         "need CGAL)")
     args = ap.parse_args()
 
     sha = pinned_sha()
@@ -786,6 +879,32 @@ def main():
                    "; resetting the box %s the surface" %
                    ("changes" if reset["surface_changes"] else "does not change")))
 
+    near_cur = []  # (library dir, file name) pairs --check compares by content (cur_problems)
+    if "curation" in libs:
+        inputs_dir = os.path.join(HERE, "inputs", "curation")
+        out_dir = os.path.join(target, "curation")
+        for case in sorted(f[:-5] for f in os.listdir(inputs_dir) if f.endswith(".json")):
+            meta, counts = curation_case(exes["curation"], case, out_dir)
+            golden = {
+                "library": "Curation",
+                "volrover": sha,
+                "case": case,
+                "input": "tools/volrover-goldens/inputs/" + meta["input"],
+                "input_sha256": sha256(os.path.join(HERE, "inputs", meta["input"])),
+                "parameters": meta.get("parameters", {}),
+                "counts": counts,
+                "cur_sha256": sha256(os.path.join(out_dir, case + ".cur.txt")),
+                "made_by": "tools/volrover-goldens/make_goldens.py",
+                "platform": describe_platform(),
+            }
+            with open(os.path.join(out_dir, case + ".json"), "w", newline="\n") as f:
+                json.dump(golden, f, indent=2)
+                f.write("\n")
+            near_cur.append(("curation", case + ".cur.txt"))
+            print("Curation %s: %d pockets, %d tunnels, %d voids, %d filled; %d triangles" %
+                  (case, counts["pockets"], counts["tunnels"], counts["voids"], counts["filled"],
+                   counts["triangles"]))
+
     if args.check:
         bad = []
         for lib_dir, name in compared:
@@ -829,12 +948,19 @@ def main():
                 bad.append("%s/%s: not committed" % (lib_dir, name))
             else:
                 bad += ["%s/%s: %s" % (lib_dir, name, p) for p in tc_problems(made, kept)]
+        for lib_dir, name in near_cur:
+            made = os.path.join(target, lib_dir, name)
+            kept = os.path.join(args.out, lib_dir, name)
+            if not os.path.exists(kept):
+                bad.append("%s/%s: not committed" % (lib_dir, name))
+            else:
+                bad += ["%s/%s: %s" % (lib_dir, name, p) for p in cur_problems(made, kept)]
         if bad:
             print("\n".join(bad))
             print("The made goldens are in", target)
             return 1
         print("the goldens match (%d files: %s)" % (len(compared) + len(near) + len(near_tiles) +
-                                                    len(near_ptv) + len(near_tc),
+                                                    len(near_ptv) + len(near_tc) + len(near_cur),
                                                     ", ".join(libs)))
     return 0
 

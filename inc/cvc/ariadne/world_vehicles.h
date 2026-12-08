@@ -45,6 +45,7 @@ class flow_velocity;
 }
 namespace nav {
 struct world_grid;
+struct drive_telemetry;
 }
 namespace world {
 class world_geometry;
@@ -126,6 +127,11 @@ physics::dyn_boat_desc boat_desc_of(const vehicle_archetype &a, double mass = 0.
 // $CVCPKG_PREFIX, $CONDA_PREFIX and the running program's prefix. "" when there is none.
 std::string find_vehicle_model(const std::string &name);
 
+// The distance (m) from (x, y) along `angle` (rad) to the first blocked sample of grid `g` (off
+// the grid counts as blocked), marched at half a cell (at least 5 cm), up to `range`: the rays
+// WorldGym's observation and WorldVehicles::rays cast.
+float grid_ray_range(const nav::world_grid &g, double x, double y, double angle, double range);
+
 struct SceneAsset;
 struct SceneData;
 // Each archetype's look as a view can draw it wherever it runs: a model by name found (a fitted
@@ -180,6 +186,13 @@ struct entity_spec {
   // archetype's.
   std::string plant;
   std::string policy, policy_sha256; // nav@1's policy (a .cvcnav); "" the default policy
+  // Its collision group (OW7i, ARIADNE_WORLDS.md §18.11; training arms that share one world): 0,
+  // the default, none. Two entities in different groups, neither 0, neither touch (their chassis
+  // pass through each other, a Jolt vehicle's wheels find no ground on the other, kinematic boxes
+  // don't overlap) nor steer around each other (each group has navigators of its own, and the
+  // others are not its foreign agents). Every entity meets the world's bodies, the people and
+  // the entities in none. Set at the spawn; 4294967295 is reserved.
+  std::uint32_t collision_group = 0;
   double mass = 0.0, max_speed = 0.0;
   // Where it starts: (x, y) in world metres facing `yaw` (rad; not finite: toward its goal), when
   // `placed`; else a free point of the world's grid away from the others. (x, y) is its rear axle,
@@ -622,6 +635,37 @@ public:
   bool command(std::uint64_t id, double steer, double accel);
   // Drive entity `id` to (x, y) world metres. False when it is not in the world.
   bool set_goal(std::uint64_t id, double x, double y);
+  // OW7i (ARIADNE_WORLDS.md §18.11): entity `id`'s nav@1 policy from its next tick, as a spawn's
+  // (entity_spec::policy): a .cvcnav (a path or a file:// URI), held to `sha256` (64 hex digits)
+  // when one is given; "" its fleet's again, else the built-in net. Loaded once per content hash
+  // and shared. False, saying why in `why`, for an id that is no nav@1 entity or a policy that
+  // cannot be loaded or run here; the entity keeps the one it had. One not yet placed takes it
+  // when it is.
+  bool set_policy(std::uint64_t id, const std::string &policy, const std::string &sha256 = "",
+                  std::string *why = nullptr);
+  // The policy entity `id` was given (set_policy, its spawn's; "" its fleet's or the built-in
+  // net) and the key its navigator drives it with ("sha256:<hex>"; "" the built-in net, and while
+  // it is not placed). False for an id that is no entity.
+  bool policy_of(std::uint64_t id, std::string &policy, std::string &key) const;
+  // OW7i: the navigator's drive telemetry for entity `id` on its last tick
+  // (cvc::nav::drive_telemetry, as sim_world::drive_telemetry_data gives it: the policy's
+  // coefficients, the barrier's clearance, the U_nav terms and the tick's work against them), while
+  // the navigators capture it (set_drive_telemetry). False otherwise, and for an entity no
+  // navigator drives (not placed, or not on nav@1, external or none).
+  bool drive_telemetry(std::uint64_t id, nav::drive_telemetry &out) const;
+  // OW7i: each placed entity's ranges along `count` rays from its chassis's centre, as WorldGym's
+  // observation casts them (grid_ray_range): the distance (m) to the first blocked sample of the
+  // world's grid, up to `range` m. A full turn (`fov` >= 2 pi) puts the rays at -pi + 2 pi k /
+  // count off the heading; a narrower `fov` spreads them evenly from -fov / 2 to fov / 2. For the
+  // entities `ids` names (empty: every placed one), in entities()' order; none without a grid.
+  struct entity_rays {
+    std::vector<std::uint64_t> id;
+    std::vector<double> angles; // off the heading (rad), count of them
+    std::vector<float> ranges;  // id.size() x count, row-major
+    double range = 0.0;         // the rays' length (m)
+  };
+  entity_rays rays(int count, double range, double fov = 6.283185307179586,
+                   const std::vector<std::uint64_t> &ids = {}) const;
   // The navigator's tick, in seconds and in physics steps (a whole number of them); 0 without a
   // grid.
   double tick_seconds() const;

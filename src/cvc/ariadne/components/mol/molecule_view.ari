@@ -158,9 +158,12 @@ units:
           - text: "show"
           - text: "chain"
           - text: "atoms"
-      # One row per chain (chains.<i>), in the order the file gives them.
+      # One row per chain (chains.<i>), in the order the file gives them. The count is the key, not
+      # an expression reading it: the realizer writes it once the molecule is there, and a data:
+      # entry may still be loading on another thread when the window is first drawn. An unwritten
+      # key counts 0; an expression that reads it gives nil, which fails and warns.
       - type: group
-        repeat: (state-get "graphics.root.children.{node}.chains")
+        repeat: graphics.root.children.{node}.chains
         layout: { kind: grid, col_widths: [44, 60, 80] }
         children:
           - type: checkbox

@@ -1342,6 +1342,7 @@ struct DataStore::Impl {
   std::map<std::string, Job> jobs;       // by store key
   std::map<std::string, DataSpec> lazy;  // store key -> its request, bound but not loaded
   std::map<std::string, DataSpec> specs; // store key -> its request, every one seen
+  std::map<std::string, std::string> bases; // a mount's scope -> its document's directory
   bool network_set = false;
   std::shared_ptr<const cvc::net::NetPolicy> policy;
   bool stopped = false;
@@ -1621,13 +1622,22 @@ struct PickedRead : std::enable_shared_from_this<PickedRead> {
 };
 #endif
 
-// An app's one store, made on first use and held by the app: it goes with the app's slots (once
-// the app's pools have stopped), and stops writing as soon as the app's state tree goes, so its
-// loads can never write into an app that has died.
+// An app's one store, made on first use and held by the app. It stops first thing in ~app
+// (app_stop), before any of the app goes, and in any case as soon as the app's state tree goes, so
+// its loads never read or write an app that is coming apart.
 struct store_slot {
   static constexpr const char *app_slot = "cvc.ariadne.data-store";
   std::mutex m;
   std::shared_ptr<DataStore> store;
+  void app_stop() {
+    std::shared_ptr<DataStore> s;
+    {
+      std::lock_guard<std::mutex> lock(m);
+      s = store;
+    }
+    if (s)
+      s->shutdown();
+  }
 };
 
 } // namespace
@@ -1760,6 +1770,25 @@ std::string DataStore::put(const std::string &prefix, const DataSpec &spec,
   if (link.linkTarget() != node)
     link.linkTo(node, cvc::state::link_mode::transparent);
   return node;
+}
+
+void DataStore::set_base(const std::string &scope, std::string dir) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  if (dir.empty())
+    impl_->bases.erase(scope);
+  else
+    impl_->bases[scope] = std::move(dir);
+}
+
+std::string DataStore::base_of(const std::string &scope) const {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  // The map sorts a scope before the scopes under it, so the last one over `scope` is innermost.
+  std::string found;
+  for (const auto &[at, dir] : impl_->bases)
+    if (scope == at || (scope.size() > at.size() && scope.compare(0, at.size(), at) == 0 &&
+                        scope[at.size()] == cvc::state::SEPARATOR[0]))
+      found = dir;
+  return found;
 }
 
 std::string DataStore::resolve(const std::string &path) const {

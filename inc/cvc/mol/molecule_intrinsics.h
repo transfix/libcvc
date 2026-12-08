@@ -32,11 +32,18 @@
 //   (mol.ses m [params])             its solvent-excluded surface's distance field, a cvc::volume
 //                                    (cvc/mol/ses.h; its isosurface at probe_radius is the SES);
 //                                    params ses_params' fields
+//   (mol.surface field [params])     a field's surface (cvc/mol/surface.h): a dict, mesh (a
+//                                    cvc::geometry; empty with mesh false), triangles, area (Å²),
+//                                    volume (Å³, where the field is at least the isovalue) and
+//                                    isovalue; field a cvc::volume (mol.ses's or mol.blur's) or a
+//                                    state path holding one; params surface_params' fields
+//                                    (isovalue, default 1.4, an SES's probe; a blur's surface is
+//                                    at 1; mesh, which needs a build with isosurfacing)
 //   (mol.view m [params])            a dict: spheres, sticks and cartoon (cvc::geometry, the meshes
 //                                    cvc/mol/view.h builds; spheres only with sphere_mesh), atoms,
 //                                    bonds and residues; params view_params' fields
 //
-// mol.torsions, mol.blur, mol.colored-blur, mol.ses and mol.view are jobs, each in
+// mol.torsions, mol.blur, mol.colored-blur, mol.ses, mol.surface and mol.view are jobs, each in
 // cvc/core/job_intrinsics.h's three forms:
 // `(op ...)` waits, `(op-async ...)` gives a future, `(op-start ... target)` the task's pid at
 // once, the task publishing its keys under `target` and its result at `target.result` (the form for
@@ -65,6 +72,7 @@ job_op molecule_torsions_op(sliced_threading threading = sliced_threading::autom
 job_op molecule_blur_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_colored_blur_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_ses_op(sliced_threading threading = sliced_threading::automatic);
+job_op molecule_surface_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_view_op(sliced_threading threading = sliced_threading::automatic);
 // mol.info, the three ops' forms, and job.cancel and params.*, in `env`.
 void register_molecule_intrinsics(state_exec::environment_ptr env,

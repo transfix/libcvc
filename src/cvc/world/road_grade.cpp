@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <boost/container/small_vector.hpp>
 #include <cmath>
+#include <cvc/algo/det_math.h>
 #include <cvc/world/road_grade.h>
 #include <functional>
 #include <limits>
@@ -31,10 +32,12 @@
 namespace cvc {
 namespace world {
 
+namespace det = ::cvc::algo::det; // the same bits on every platform (det_math.h)
+
 namespace {
 
 double segLength(const road_network &net, const road_segment &s) {
-  return std::hypot(net.nodes[s.b].x - net.nodes[s.a].x, net.nodes[s.b].y - net.nodes[s.a].y);
+  return det::hypot(net.nodes[s.b].x - net.nodes[s.a].x, net.nodes[s.b].y - net.nodes[s.a].y);
 }
 
 // Distance from (x, y) to segment s's centreline, and the parameter t of the closest point.
@@ -43,7 +46,7 @@ double toSegment(const road_network &net, const road_segment &s, double x, doubl
   const double vx = net.nodes[s.b].x - ax, vy = net.nodes[s.b].y - ay;
   const double l2 = vx * vx + vy * vy;
   t = l2 > 1e-12 ? std::clamp(((x - ax) * vx + (y - ay) * vy) / l2, 0.0, 1.0) : 0.0;
-  return std::hypot(ax + vx * t - x, ay + vy * t - y);
+  return det::hypot(ax + vx * t - x, ay + vy * t - y);
 }
 
 // The most two roads' heights may differ where their level corridors are `gap` metres apart:

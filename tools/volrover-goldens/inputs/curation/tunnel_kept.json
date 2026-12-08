@@ -1,0 +1,5 @@
+{
+  "input": "pockettunnel/tunnel.pts",
+  "about": "the tunnel ball with the legacy defaults: its tunnel and pockets kept",
+  "parameters": {"mr": 9999, "keep_pockets_count": 3, "keep_tunnels_count": 3}
+}

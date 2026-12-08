@@ -216,13 +216,16 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
            COMMAND arigl snapshot --terminal --width 120 --height 12 --frames 120 --fps 60
                    --component-path "${_arigl_components}" --shell "${_arigl_shell_catalog}"
                    --open counter,json_feed)
-  set_tests_properties(arigl_shell PROPERTIES PASS_REGULAR_EXPRESSION "Apps.*Counter.*JSON feed")
+  # ARIADNE_SHELL.md 4.9 (SH19) the applications' menus are under Apps, so the bar holds the shell's
+  # own titles; Counter's tray icon (its star) and the feed's window say both opened.
+  set_tests_properties(arigl_shell PROPERTIES
+                       PASS_REGULAR_EXPRESSION "Apps  Settings  (Help  )?Windows +★.*feed: tx.wtf/public")
   add_test(NAME arigl_gallery_opens_the_shell
            COMMAND arigl snapshot --terminal --width 120 --height 12 --frames 120 --fps 60
                    --component-path "${_arigl_components}" "${_arigl_examples}/apps/counter.ari")
   set_tests_properties(arigl_gallery_opens_the_shell PROPERTIES
                        ENVIRONMENT "CVC_ARIGL_GALLERY=${_arigl_shell_catalog}"
-                       PASS_REGULAR_EXPRESSION "Apps.*Counter")
+                       PASS_REGULAR_EXPRESSION "Apps  Settings  (Help  )?Windows +★")
   add_test(NAME arigl_shell_needs_a_catalog
            COMMAND arigl snapshot --terminal --component-path "${_arigl_components}" --shell)
   set_tests_properties(arigl_shell_needs_a_catalog PROPERTIES ENVIRONMENT "CVC_ARIGL_GALLERY="

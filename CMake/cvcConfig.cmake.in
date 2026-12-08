@@ -328,8 +328,20 @@ endif()
 # resolve them stops at generate time with "links to target yaml-cpp::yaml-cpp but
 # the target was not found". The list is whatever src/cvc/CMakeLists.txt actually
 # linked, and it is empty for a SHARED cvc, which absorbed these libraries.
+#
+# Protobuf is linked by the sandbox processes (CVC_SANDBOX_PROCESSES, default ON) and by the gRPC
+# and WebSocket transports. Look for protobuf's own package config first, as src/cvc/CMakeLists.txt
+# does: its protobuf::libprotobuf carries the abseil libraries that protobuf 22 and later need,
+# while CMake's FindProtobuf module finds the library alone and leaves abseil off the link line.
 foreach(_cvc_pkg IN ITEMS @CVC_PRIVATE_LINK_PACKAGES@)
-  find_dependency(${_cvc_pkg})
+  if(_cvc_pkg STREQUAL "Protobuf")
+    find_package(Protobuf CONFIG QUIET)
+    if(NOT Protobuf_FOUND)
+      find_dependency(Protobuf)
+    endif()
+  else()
+    find_dependency(${_cvc_pkg})
+  endif()
 endforeach()
 
 include("${CMAKE_CURRENT_LIST_DIR}/cvcTargets.cmake")

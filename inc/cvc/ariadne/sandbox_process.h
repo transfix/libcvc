@@ -33,8 +33,8 @@
 //     from the launcher's own long-lived thread (Linux), its pipe's end of file (macOS, the BSDs);
 //   - its pid range: its slot times 2^24, slots numbered from 1 and freed when it is reaped;
 //   - at most max_processes at once (16, SH17-Q19); the next is refused, naming the limit.
-// No OS confinement yet (SH17e), and nothing of a document runs in it yet (SH17c): SH17b gives it a
-// replica of its mount's state (sandbox_replica.h).
+// No OS confinement yet (SH17e). SH17b gives it a replica of its mount's state (sandbox_replica.h),
+// and SH17c runs the application's programs there (sandbox_programs.h).
 //
 // The wire (4.10, SH17b), in two layers. The framing: each frame is a 4-byte little-endian length,
 // then its body, at most 4 MiB; a longer one stops the process. The body is the state transport's
@@ -46,7 +46,8 @@
 //   - control messages, on the pipe's "@sandbox." paths, each with one CBOR map (value_cbor.h)
 //   whose
 //     "k" names it: the shell sends close and, to ari-sandbox-test, the tests' hooks; it takes
-//     close (the child leaving) and reply (an answer to request()) from the child;
+//     close (the child leaving) and reply (an answer to request()) from the child, and (SH17c)
+//     what its programs send (sandbox_programs.h: call, ended, ack, ps, warn: take_messages());
 //   - the mount's state (SandboxReplica, sandbox_replica.h): Mutation, Message, Snapshot*, Chunk*.
 // Any other Frame kind, a control kind the shell does not take, or a body that is not a Frame stops
 // the process, named ("killed: it sent a frame the pipe does not take (heartbeat)").
@@ -80,6 +81,9 @@ constexpr std::size_t kSandboxSendQueueMax = std::size_t{4} << 20; // 4.8 it sto
 constexpr int kSandboxProtocol = 1;
 constexpr int kSandboxPidShift = 24;   // 4.4 a slot's pids: slot << 24 and up
 constexpr int kSandboxMaxDefault = 16; // SH17-Q19
+// SH17c the most messages from its programs (calls, ends, acks, rows) that may wait for the shell's
+// thread; one more closes the pipe.
+constexpr std::size_t kSandboxMessagesMax = 4096;
 // The highest slot whose range fits a pid (an int): 127 << 24 is the last below 2^31.
 constexpr int kSandboxSlotsMax = 127;
 
@@ -108,7 +112,8 @@ void take_sandbox_bodies(std::string &buf, std::vector<std::string> &out);
 // map, or a map with no string "k").
 std::vector<unsigned char> encode_sandbox_control(const cvc::state_exec::value_t &msg);
 cvc::state_exec::value_t decode_sandbox_control(const std::vector<unsigned char> &bytes);
-// The control kinds the shell takes from a sandbox process: close and reply.
+// The control kinds the shell takes from a sandbox process: close and reply, and (SH17c) its
+// programs' (sandbox_programs.h).
 bool sandbox_control_taken(const std::string &kind);
 // A message's field (nil when absent or `msg` is not a dict), and its kind ("" for none).
 cvc::state_exec::value_t sandbox_field(const cvc::state_exec::value_t &msg, const std::string &key);
@@ -178,6 +183,9 @@ public:
   // message with that id), which it returns; none when none came, or it stopped.
   std::optional<cvc::state_exec::value_t> request(const cvc::state_exec::value_t &msg,
                                                   double seconds);
+  // SH17c what its programs sent since the last take (call, ended, ack, ps, warn), in order: the
+  // shell's thread takes them each frame (sandbox_programs.h).
+  std::vector<cvc::state_exec::value_t> take_messages();
   // The shell's end of its pipe (null in a build without sandbox processes): the mount's state
   // crosses on it (SandboxReplica, sandbox_replica.h).
   std::shared_ptr<cvc::state_transport_pipe> transport() const;

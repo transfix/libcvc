@@ -158,6 +158,10 @@ public:
   // Register a host handler for an action event name (a Button / MenuItemAction
   // `on:`). The handler runs on the host thread inside drain(), never in the walk.
   void on(std::string event, std::function<void()> handler);
+  // ARIADNE_SHELL.md 4.9 (SH19) a program's (quit) at `scope` (its context's chroot): in a mount,
+  // queued to quit the application around it at the next drain (true); the document's own, false,
+  // and the caller quits as before. Any thread.
+  bool quit_mounted(const std::string &scope);
 
   // §5.30 a scene view's pick at the pointer, for a right-click menu's `event`: the fields an
   // `input: pick` viewport writes (x, y, z, hit, node, i, j, k, value, axis, view, mods) and the
@@ -414,6 +418,11 @@ public:
   // of them for an isolated `any` document, made and retired with its group, where its fire-once
   // actions run (docs/ARIADNE.md); none otherwise. As current_group(), it decides nothing.
   std::vector<cvc::state_exec::exec_group *> action_groups() const;
+  // The groups of the document's spawn set (threaded Stage 3, S3b): ariadne.exec.spawn_groups of
+  // them for an isolated `any` document, made and retired with its group, where its
+  // spawn-isolated children run (docs/ARIADNE.md); none otherwise, and those children run in the
+  // caller's group. As current_group(), it decides nothing.
+  std::vector<cvc::state_exec::exec_group *> spawn_groups() const;
   // The kernels still running in the groups a move retired (each goes at a drain once its count
   // is 0), and a wait until they have all ended: AppRuntime::idle and wait_idle count them too,
   // so a host does not let go of what an async function uses while one still runs. Host thread;
@@ -631,6 +640,18 @@ public:
   // seeds and before its init: (`seeded`). AppRuntime writes what it kept for the application back
   // here. None by default.
   void set_app_opening(std::function<void(const KeptApp &)> fn);
+  // transfix/libcvc#1683: told on the host thread as each mounts: entry opens (a reopen and a
+  // reparse too), once its principal is recorded and before its state: seeds and init:, and as it
+  // closes. `relay` is its document's relay: block (null for none), which the host's relay pool
+  // joins for it (relay_session.h). None by default; AppRuntime passes it to its mount hooks.
+  struct MountEvent {
+    bool opened = true; // false: it is closing
+    std::string scope;  // its sub-prefix (<slot's scope>.includes.<as>)
+    std::string name;   // its application's name
+    std::string path;   // its document (a file's path), which its relay: block's paths are beside
+    std::shared_ptr<const Value> relay;
+  };
+  void set_mount_hook(std::function<void(const MountEvent &)> fn);
   // docs/roadmap/ARIADNE_SHELL_SH17.md 4.2 (SH17a): how this shell starts sandbox processes (its
   // launcher is made at the first, with these: another binary, its timings), and the one an
   // application runs in (null when it runs in this process, or none is running). Host thread.

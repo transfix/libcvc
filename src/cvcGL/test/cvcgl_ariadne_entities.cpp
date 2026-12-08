@@ -72,6 +72,7 @@
 #include <vtkMatrix4x4.h>
 #include <vtkPointData.h>
 #include <vtkPolyData.h>
+#include <vtkProperty.h>
 #include <vtkRenderer.h>
 
 using namespace cvcgl_test;
@@ -365,6 +366,129 @@ void test_of_fleet() {
   std::shared_ptr<GraphicsNode> layer = w.sg.getGraphics("city_bodies");
   check(layer && layer->findChildByName("city_bodies_humvee_lod0") != nullptr,
         "of: the mesh is under the layer's node");
+}
+
+// The other layers (FL2, FL3): flags over a fleet's vehicles, dots over every one, trails as they
+// drive, the followed one's path, and beacons and discs on the fleets' rally points, which follow
+// a rally point moved.
+void test_overlays() {
+  std::printf("overlays\n");
+  world_run w(
+      world_doc({{"city", 40}, {"escort", 10}}, R"(    - { node: bodies, type: entity_layer }
+    - { node: city_flags, type: entity_layer, layer: flags, of: { fleet: city } }
+    - { node: dots, type: entity_layer, layer: dots, lift: 50 }
+    - { node: trails, type: entity_layer, layer: trails, segments: 6, every: 1,
+        width: { bind: view.trail_width, default: 2.0 } }
+    - { node: path, type: entity_layer, layer: path, segments: 64, every: 1 }
+    - { node: goals, type: entity_layer, layer: goals, of: { fleet: city } }
+    - { node: targets, type: entity_layer, layer: targets }
+)"),
+      false);
+  if (!w.ok || !check(w.settle(50), "overlays: the bodies layer takes all 50"))
+    return;
+  const ari::entity_view_stats s = ari::entity_view_stats_of(w.rs);
+  check(s.overlays == 6, "overlays: six other layers", std::to_string(s.overlays));
+  const auto mesh = [&w](const std::string &layer) {
+    std::shared_ptr<GraphicsNode> n = w.sg.getGraphics(layer);
+    return n ? n->findChildByName(layer + "_mesh") : nullptr;
+  };
+  const std::vector<ca::entity_info> ents = w.entities();
+  const auto near_one = [&ents](double x, double y, double tol, const std::string &fleet) {
+    for (const ca::entity_info &e : ents)
+      if ((fleet.empty() || e.fleet == fleet) && std::hypot(e.x - x, e.y - y) < tol)
+        return true;
+    return false;
+  };
+  // Flags: the city's 40, each a pole and a flag (12 points) over one of its vehicles.
+  const std::vector<double> flags = drawn(mesh("city_flags"));
+  const std::vector<std::array<double, 2>> fc = copies(flags, 12);
+  bool flags_near = fc.size() == 40;
+  for (const auto &c : fc)
+    flags_near = flags_near && near_one(c[0], c[1], 4.0, "city");
+  check(flags_near, "overlays: a flag over each of the city's 40",
+        std::to_string(fc.size()) + " flags");
+  double flags_lo = 1e30;
+  for (std::size_t p = 2; p < flags.size(); p += 3)
+    flags_lo = std::min(flags_lo, flags[p]);
+  check(flags_lo > 0.0, "overlays: the flags stand on the vehicles' tops",
+        std::to_string(flags_lo));
+  // Dots: all 50, a pentagon 50 m up.
+  const std::vector<double> dots = drawn(mesh("dots"));
+  const std::vector<std::array<double, 2>> dc = copies(dots, 5);
+  bool dots_near = dc.size() == 50;
+  for (const auto &c : dc)
+    dots_near = dots_near && near_one(c[0], c[1], 1.0, "");
+  check(dots_near, "overlays: a dot over each of the 50", std::to_string(dc.size()) + " dots");
+  check(dots.size() >= 3 && dots[2] > 45.0, "overlays: the dots are lifted 50 m",
+        dots.size() >= 3 ? std::to_string(dots[2]) : "none");
+  // Goals: the city's 4 rally points, each beacon's apex on its point; targets: both fleets' 8.
+  const ca::WorldVehicles *v = w.rs.world->vehicles();
+  const std::vector<double> goals = drawn(mesh("goals"));
+  bool apexes = goals.size() == 4 * 5 * 3;
+  for (int t = 0; t < 4 && apexes; ++t) {
+    double x = 0.0, y = 0.0;
+    apexes =
+        v->rally("city", t, x, y) && std::hypot(goals[15 * t] - x, goals[15 * t + 1] - y) < 1e-6;
+  }
+  check(apexes, "overlays: a beacon on each of the city's 4 rally points",
+        std::to_string(goals.size() / 15) + " beacons");
+  check(drawn(mesh("targets")).size() == 8 * 2 * 25 * 3,
+        "overlays: a disc on a dark ring on each of the 8 rally points");
+  // Trails: after some driving, most vehicles' trails have length; the width follows its key.
+  for (int i = 0; i < 90; ++i)
+    w.frame();
+  const std::vector<double> trails = drawn(mesh("trails"));
+  std::size_t long_trails = 0;
+  for (std::size_t i = 0; i < 50 && trails.size() == 50 * 6 * 2 * 3; ++i) {
+    bool any = false;
+    for (std::size_t sg = 0; sg < 6; ++sg) {
+      const double *p = &trails[((i * 6 + sg) * 2) * 3];
+      any = any || std::hypot(p[3] - p[0], p[4] - p[1]) > 0.01;
+    }
+    long_trails += any ? 1 : 0;
+  }
+  check(long_trails >= 25, "overlays: the vehicles' trails grow as they drive",
+        std::to_string(long_trails) + " of 50");
+  const auto line_width = [&](const std::string &layer) {
+    auto g = std::dynamic_pointer_cast<GeometryNode>(mesh(layer));
+    vtkActor *a = g ? vtkActor::SafeDownCast(g->prop()) : nullptr;
+    return a ? a->GetProperty()->GetLineWidth() : -1.0;
+  };
+  check(std::fabs(line_width("trails") - 2.0) < 1e-6, "overlays: the trails' width, its default",
+        std::to_string(line_width("trails")));
+  cvc::state::instance(w.app)(ca::resolve_bind(w.rs.bind_prefix, "view.trail_width"))
+      .value(std::string("4"));
+  w.frame();
+  check(std::fabs(line_width("trails") - 4.0) < 1e-6, "overlays: the trails' width follows its key",
+        std::to_string(line_width("trails")));
+  // Path: none until a vehicle is followed, then its trail, ending where it is.
+  check(mesh("path") == nullptr, "overlays: no path while nothing is followed");
+  const std::uint64_t fid = ents.front().id;
+  cvc::state::instance(w.app)(ca::resolve_bind(w.rs.bind_prefix, "vehicles.watch"))
+      .value(std::to_string(fid));
+  for (int i = 0; i < 30; ++i)
+    w.frame();
+  const std::vector<double> path = drawn(mesh("path"));
+  bool path_at = false;
+  for (const ca::entity_info &e : w.entities())
+    if (e.id == fid)
+      for (std::size_t p = 0; p + 2 < path.size(); p += 3)
+        path_at = path_at || std::hypot(path[p] - e.x, path[p + 1] - e.y) < 3.0;
+  check(path.size() == 64 * 2 * 3 && path_at, "overlays: the followed vehicle's path, to it",
+        std::to_string(path.size() / 3) + " points");
+  // A rally point moved: its beacon goes with it.
+  double x0 = 0.0, y0 = 0.0;
+  ca::WorldVehicles *wv = w.rs.world->vehicles();
+  if (wv->rally("city", 0, x0, y0) && wv->move_rally("city", 0, x0 + 20.0, y0)) {
+    w.frame();
+    double x1 = 0.0, y1 = 0.0;
+    wv->rally("city", 0, x1, y1);
+    const std::vector<double> g2 = drawn(mesh("goals"));
+    check(g2.size() >= 3 && std::hypot(g2[0] - x1, g2[1] - y1) < 1e-6 && std::fabs(x1 - x0) > 1.0,
+          "overlays: a moved rally point's beacon moves with it");
+  } else {
+    check(false, "overlays: the city's rally point 0 moves");
+  }
 }
 
 void test_worker() {
@@ -960,6 +1084,7 @@ int main() {
   test_implicit_follow_keep();
   test_threshold();
   test_of_fleet();
+  test_overlays();
   test_worker();
   test_room();
   test_parted();

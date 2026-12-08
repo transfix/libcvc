@@ -205,13 +205,17 @@ struct program {
 
   std::vector<std::string> frames_of(conn_id c) { return s.frames[c]; }
 
-  // The connection of a client (two workers post their accepts in either order).
+  // The connection of a client (two workers post their accepts in either order), by both ends of
+  // its socket: a client's own port alone is not unique, since Linux may give two clients the same
+  // ephemeral port when they connect to different listeners, and the test would then join or close
+  // the other client's connection.
   conn_id id_of(const client &c) {
     const std::uint16_t port = c.s.local_endpoint().port();
+    const std::uint16_t listener_port = c.s.remote_endpoint().port();
     conn_id found = 0;
     until([&] {
       for (const auto &[id, info] : s.info)
-        if (info.peer_port == port)
+        if (info.peer_port == port && info.local_port == listener_port)
           found = id;
       return found != 0;
     });

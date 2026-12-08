@@ -513,6 +513,14 @@ public:
   // re-alignments and slews never move a peer. Computed once a frame (advance); a sample applied
   // since shows from the next frame.
   cvc::physics::pose display_pose(const std::string &pid) const;
+  // CLIENT: the server tick peer PID is shown at this frame (its playout's), and where its samples
+  // put it at server tick TICK (between two, or on along its velocity past the newest), as
+  // display_pose's path has it before any easing. False for the local avatar, an unknown pid, or a
+  // peer with no sample yet.
+  bool shown_tick(const std::string &pid, double &tick) const;
+  bool path_at(const std::string &pid, double tick, cvc::physics::pose &out) const;
+  // With physics: PID's body in the world its avatars are in (an invalid id without one).
+  cvc::physics::body_id body_of(const std::string &pid) const;
 
   // CLIENT: the position jumps reconcile has applied to the local avatar `pid`
   // (snap + replay on divergence) since the last call, summed, then cleared. A

@@ -151,17 +151,27 @@ inside_cuda() {
 linux_base='^(libc|libm|libdl|libpthread|librt|libutil|libresolv|libstdc\+\+|libgcc_s|libgomp|libquadmath|ld-linux-x86-64|ld-linux-aarch64|linux-vdso)\.(so|a)'
 
 echo "== 1. package configs"
+# A directory with either spelling of a package config. (One `ls` of both globs, as this was
+# before, fails whenever one of them matches nothing, which skipped every directory: a package
+# uses one spelling, not both.)
+has_config() {
+  compgen -G "$1/*Config.cmake" >/dev/null || compgen -G "$1/*-config.cmake" >/dev/null
+}
+configs=0
 while IFS= read -r line; do
   var=${line%%:PATH=*}
   dir=${line#*:PATH=}
   [ -d "$dir" ] || continue
-  ls "$dir"/*Config.cmake "$dir"/*-config.cmake >/dev/null 2>&1 || continue
+  has_config "$dir" || continue
+  configs=$((configs + 1))
   if inside_sdk "$dir"; then
     echo "ok   $var -> $dir"
   else
     fail "$var resolved outside the SDK: $dir"
   fi
 done < <(tr -d '\r' < "$work/build/CMakeCache.txt" | grep -E '^[A-Za-z0-9_.+-]+_DIR:PATH=([A-Za-z]:)?/')
+# cvc's own config at least: none means this check looked at nothing.
+[ "$configs" -gt 0 ] || fail "no package config found in CMakeCache.txt to check"
 
 echo "== 2. link line"
 if [ $os = windows ]; then

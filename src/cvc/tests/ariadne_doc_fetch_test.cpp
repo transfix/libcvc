@@ -3,6 +3,8 @@
 // same-origin rule, and the fetch walk over a fake server. The walk's local copy must be one the
 // loader resolves exactly as it would the originals, so the last tests load it.
 
+#include "temp_path.h"
+
 #include <cvc/ariadne/doc_fetch.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/uri.h>
@@ -16,6 +18,7 @@
 #include <vector>
 
 using namespace cvc::ariadne;
+using cvc_test::TempPath;
 
 namespace {
 // A document checked against a fresh app's registries: the built-in widget types, blocks and
@@ -138,8 +141,7 @@ TEST(AriadneDocFetch, ResolvesReferencesLikeTheLoader) {
 // loader's file scheme at <root>P when the importing file is at <root><its path>.
 TEST(AriadneDocFetch, ResolutionAgreesWithTheFileScheme) {
   cvc::app app;
-  const fs::path root = fs::temp_directory_path() / "ariadne_doc_fetch_agree";
-  fs::remove_all(root);
+  const TempPath root("ariadne_doc_fetch_agree");
   const std::string base = "/apps/nicotina/main.ari";
   std::vector<std::string> refs = {"lib/feed.ari",        "./profile.ari",
                                    "../shared/theme.ari", "lib/../lib/./again.ari",
@@ -349,8 +351,7 @@ TEST(AriadneDocFetch, TheWrittenSetLoadsWithItsImports) {
   ASSERT_TRUE(set.ok) << set.error;
   ASSERT_EQ(set.files.size(), 3u);
 
-  const fs::path root = fs::temp_directory_path() / "ariadne_doc_fetch_load";
-  fs::remove_all(root);
+  const TempPath root("ariadne_doc_fetch_load");
   std::string error;
   ASSERT_TRUE(write_document_set(set, root.string() + "/", &error)) << error;
   const LoadResult r = fresh_load_file(root.string() + set.doc_path);

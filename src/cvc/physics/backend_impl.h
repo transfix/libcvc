@@ -183,6 +183,9 @@ public:
   virtual void set_body_settings(body_id id, const body_settings &s, bool new_mass) {
     (void)id, (void)s, (void)new_mass;
   }
+  // world::set_collision_group, checked by the facade (0: none). A backend without the filter
+  // leaves every pair meeting.
+  virtual void set_collision_group(body_id id, std::uint32_t group) { (void)id, (void)group; }
 
   // Vehicles (vehicle.h). add_vehicle builds the chassis body and its wheels, returning the
   // chassis and a handle; false if the backend has no vehicles (cap_vehicles).
