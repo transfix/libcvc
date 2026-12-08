@@ -12,6 +12,7 @@
 #include "pose_snapshot_wire.h"
 #include "proto/state_transport.grpc.pb.h"
 #include "proto/state_transport.pb.h"
+#include "relay_stream_wire.h"
 
 #include <algorithm>
 #include <chrono>
@@ -596,6 +597,29 @@ public:
     return reads(m) && write_locked(f);
   }
 
+  // The transport it belongs to, and its stream frames (relay_streams.h), drained by `writer`,
+  // which the first push starts (state_transport_grpc::stream_writer). writer_mu guards starting
+  // and stopping it: once the stream's streams end (end_streams) none starts.
+  state_transport_grpc *owner = nullptr;
+  class stream_link final : public relay_stream_link {
+  public:
+    explicit stream_link(connection &c) : _c(c) {}
+
+  protected:
+    void ensure_writer() override {
+      if (_c.owner != nullptr)
+        _c.owner->start_stream_writer(_c);
+    }
+
+  private:
+    connection &_c;
+  };
+  stream_link streams{*this};
+  std::mutex writer_mu;
+  std::thread writer;
+  bool writer_started = false;
+  bool writer_stopped = false;
+
   // Client-side only.
   std::shared_ptr<grpc::ClientContext> client_ctx;
   std::shared_ptr<grpc::ClientReaderWriter<pb::Frame, pb::Frame>> client_stream;
@@ -652,6 +676,7 @@ public:
     }
 
     auto conn = std::make_shared<state_transport_grpc::connection>();
+    conn->owner = _owner;
     conn->accepted = true;
     conn->peer_address = ctx->peer();
     conn->principal = std::move(principal);
@@ -676,6 +701,10 @@ public:
       _owner->increment_recv_frames();
       if (_owner->on_link_frame(*conn, in))
         continue;
+      if (relay_stream_frame f; relay_stream_wire::decode(in, f)) {
+        _owner->on_stream_frame(*conn, std::move(f));
+        continue;
+      }
       if (in.has_hello()) {
         const bool first = !conn->identified.load(std::memory_order_relaxed);
         conn->on_hello(in.hello());
@@ -749,6 +778,7 @@ public:
     // probe): fail any Write still blocked on it, then wait out the one in progress. Every write
     // runs under write_mu and checks `alive` there, so none starts after this.
     ctx->TryCancel();
+    _owner->end_streams(*conn); // its writer writes to STREAM too: joined here
     { std::lock_guard<std::timed_mutex> wl(conn->write_mu); }
     _owner->unregister_connection(conn.get());
     // Under an inbound gate, only the stream holding its node id leaves as that peer.
@@ -774,7 +804,11 @@ state_transport_grpc::state_transport_grpc() : _impl(new impl()) {
   cvc::grpc_dns::default_to_native_on_windows();
 }
 
-state_transport_grpc::~state_transport_grpc() { stop(); }
+state_transport_grpc::~state_transport_grpc() {
+  stop();
+  if (std::shared_ptr<relay_streams> r = stream_relay())
+    r->remove_finder(this); // its finder reads this transport's connections
+}
 
 void state_transport_grpc::set_tls_config(tls_config cfg) {
   if (_running.load())
@@ -892,6 +926,7 @@ bool state_transport_grpc::connect_to_peer(const std::string &target,
     return false;
 
   auto conn = std::make_shared<connection>();
+  conn->owner = this;
   conn->client_ctx = ctx;
   conn->client_stream = stream;
   conn->client_stub = std::move(stub);
@@ -916,6 +951,10 @@ bool state_transport_grpc::connect_to_peer(const std::string &target,
       increment_recv_frames();
       if (on_link_frame(*conn, in))
         continue;
+      if (relay_stream_frame f; relay_stream_wire::decode(in, f)) {
+        on_stream_frame(*conn, std::move(f));
+        continue;
+      }
       if (in.has_hello()) {
         const bool first = !conn->identified.load(std::memory_order_relaxed);
         conn->on_hello(in.hello());
@@ -960,6 +999,7 @@ bool state_transport_grpc::connect_to_peer(const std::string &target,
                    "missing or wrong?)\n",
                    target.c_str());
     conn->alive.store(false);
+    end_streams(*conn);
   });
 
   // Registers the connection and sends Hello followed by the journal
@@ -2082,6 +2122,8 @@ void state_transport_grpc::ping_loop() {
   auto next = std::chrono::steady_clock::now();
   while (_running.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (std::shared_ptr<relay_streams> r = stream_relay())
+      r->sweep(); // streams whose first credit is overdue
     std::vector<std::shared_ptr<connection>> conns;
     {
       std::lock_guard<std::mutex> lk(_conns_mu);
@@ -2102,6 +2144,137 @@ void state_transport_grpc::ping_loop() {
       continue;
     next = std::chrono::steady_clock::now() + interval;
     send_pings();
+  }
+}
+
+// ── Relay byte streams (docs/roadmap/RELAY_STREAMS.md, X8a) ──
+
+void state_transport_grpc::set_stream_relay(std::shared_ptr<relay_streams> streams) {
+  std::shared_ptr<relay_streams> old;
+  {
+    std::lock_guard<std::mutex> lk(_stream_relay_mu);
+    old = _stream_relay;
+    _stream_relay = streams;
+  }
+  if (old && old != streams)
+    old->remove_finder(this);
+  if (streams)
+    streams->add_finder(this, [this](const std::string &pid) { return stream_link_of(pid); });
+}
+
+std::shared_ptr<relay_streams> state_transport_grpc::stream_relay() const {
+  std::lock_guard<std::mutex> lk(_stream_relay_mu);
+  return _stream_relay;
+}
+
+relay_stream_link *state_transport_grpc::stream_link_of(const std::string &pid) {
+  std::lock_guard<std::mutex> lk(_conns_mu);
+  for (const auto &c : _conns) {
+    if (!c || !c->accepted || !c->alive.load() || !c->can_write() || c->streams.closed())
+      continue;
+    const std::string *id = c->peer_id();
+    if (id == nullptr || *id != pid || c->local_id)
+      continue;
+    if (c->gate && c->gate->holder(pid) != c.get())
+      continue; // claims the id without holding it
+    return &c->streams;
+  }
+  return nullptr;
+}
+
+void state_transport_grpc::on_stream_frame(connection &c, relay_stream_frame &&f) {
+  _stream_recv.fetch_add(1, std::memory_order_relaxed);
+  if (!c.accepted) { // from our relay: the client's
+    if (_on_stream_frame)
+      _on_stream_frame(std::move(f));
+    return;
+  }
+  const std::shared_ptr<relay_streams> table = stream_relay();
+  if (!table) {
+    if (f.type == relay_stream_frame::kind::open)
+      c.streams.push({relay_stream_close(std::move(f.stream_id), relay_stream_code::refused,
+                                         "this relay carries no streams")});
+    return;
+  }
+  // The pid it holds: under an inbound gate, only once it is bound to its Hello's id.
+  const std::string *pid = c.speaks() && !c.local_id ? c.peer_id() : nullptr;
+  table->on_frame(c.streams, pid ? *pid : std::string(), c.principal, std::move(f));
+}
+
+std::size_t state_transport_grpc::send_stream_frame(relay_stream_frame f) {
+  std::vector<std::shared_ptr<connection>> conns;
+  {
+    std::lock_guard<std::mutex> lk(_conns_mu);
+    for (const auto &c : _conns)
+      if (c && !c->accepted && c->alive.load() && c->can_write())
+        conns.push_back(c);
+  }
+  std::size_t n = 0;
+  for (std::size_t i = 0; i < conns.size(); ++i) {
+    // The last connection takes the frame itself; a client has one, so its bytes are not copied.
+    relay_stream_link::item it;
+    it.frame = i + 1 < conns.size() ? f : std::move(f);
+    if (conns[i]->streams.push(std::move(it)))
+      ++n;
+  }
+  return n;
+}
+
+std::uint64_t state_transport_grpc::stream_queued_bytes() const {
+  std::lock_guard<std::mutex> lk(_conns_mu);
+  std::uint64_t n = 0;
+  for (const auto &c : _conns)
+    if (c && !c->accepted)
+      n += c->streams.queued_bytes();
+  return n;
+}
+
+void state_transport_grpc::start_stream_writer(connection &c) {
+  std::lock_guard<std::mutex> lk(c.writer_mu);
+  if (c.writer_started || c.writer_stopped)
+    return;
+  c.writer_started = true;
+  c.writer = std::thread([this, &c]() { stream_writer(c); });
+}
+
+void state_transport_grpc::stream_writer(connection &c) {
+  relay_stream_link::item it;
+  while (c.streams.pop(it)) {
+    pb::Frame f;
+    relay_stream_wire::encode(std::move(it.frame), f);
+    bool ok = false;
+    {
+      // Through the admission hold: a stream frame is not tree state.
+      std::lock_guard<std::timed_mutex> lk(c.write_mu);
+      ok = c.write_locked(f, /*through_hold=*/true);
+    }
+    c.streams.done(it);
+    it = relay_stream_link::item();
+    if (ok) {
+      _sent_frames.fetch_add(1, std::memory_order_relaxed);
+      _stream_sent.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+}
+
+void state_transport_grpc::end_streams(connection &c) {
+  // The table first, while the link still takes frames: the other ends hear `gone`.
+  if (c.accepted)
+    if (const std::shared_ptr<relay_streams> table = stream_relay())
+      table->link_gone(c.streams);
+  c.streams.close();
+  std::thread writer;
+  {
+    std::lock_guard<std::mutex> lk(c.writer_mu);
+    c.writer_stopped = true;
+    writer.swap(c.writer);
+  }
+  if (writer.joinable()) {
+    // A Write the writer is blocked in would hold it until the watchdog: the stream is over, so
+    // cancel it now (a server stream's handler has cancelled it already).
+    if (c.write_started_ns.load(std::memory_order_relaxed) != 0)
+      c.abort_io();
+    writer.join();
   }
 }
 

@@ -307,8 +307,9 @@ int main(int argc, char **argv) {
   // Relay byte streams (docs/roadmap/RELAY_STREAMS.md, X8a; not an S7 switch). A participant may
   // open a stream of bytes to another participant of the room, through the relay, which forwards
   // only as much as the receiver granted, so a slow receiver slows its sender. Only with bound
-  // writes, as a stream's ends are the connections holding its two pids; WebSocket clients only
-  // for now. The bytes are the clients' own (X9 encrypts them end to end).
+  // writes, as a stream's ends are the connections holding its two pids; native (gRPC) and
+  // browser (WebSocket) clients alike, and a stream may cross between them. The bytes are the
+  // clients' own (X9 encrypts them end to end).
   //   --stream-max N             the streams one connection may have open as opener, and as
   //                              receiver (default 8 each; 0 = no streams)
   //   --stream-window-max BYTES  the credit a stream may have outstanding (default 4194304, 4 MiB)
@@ -1306,8 +1307,8 @@ int main(int argc, char **argv) {
     departed.push_back(node_id);
   };
 
-  // Relay byte streams (RELAY_STREAMS.md, X8a): one table for the transports, so a stream may
-  // cross between them (only the WebSocket transport carries streams yet). Its admit hook lets two
+  // Relay byte streams (RELAY_STREAMS.md, X8a): one table for both transports, so a stream may
+  // cross between them. Its admit hook lets two
   // participants of this room stream to each other: streamJoined is the room's roster as of the
   // loop's last pass (about 200 ms ago at most), so an open sent right after a join can be
   // refused, and a client retries it once. Only with bound writes. Declared before the
@@ -1315,7 +1316,6 @@ int main(int argc, char **argv) {
   std::mutex streamJoinedMu;
   std::set<std::string> streamJoined;
   std::shared_ptr<cvc::relay_streams> streams;
-#if CVC_ENABLE_WS
   if (bindGate && streamMax > 0) {
     cvc::relay_stream_limits lim;
     lim.streams_out = lim.streams_in = static_cast<std::size_t>(streamMax);
@@ -1338,7 +1338,6 @@ int main(int argc, char **argv) {
       return cvc::relay_stream_code::none;
     });
   }
-#endif
 
   // Room-tree (state) plane: serve + RELAY (forward frames between clients). The shard ingests the
   // room tree into app.root() so the media relay below can watch it.
@@ -1365,6 +1364,7 @@ int main(int argc, char **argv) {
 #endif
   state_tp.set_device_pins(devicePins);
   state_tp.set_media_shaper(shape);
+  state_tp.set_stream_relay(streams);
   if (!tlsCertPem.empty())
     state_tp.set_tls_config({tlsCertPem, tlsKeyPem, std::string(), false, false});
   state_tp.start(stateListen, nodeId, "conf");
@@ -1572,13 +1572,12 @@ int main(int argc, char **argv) {
               chatLimits.dms ? " and direct messages" : " only (direct messages need bound writes)",
               chatLimits.room_keep, chatLimits.dm_keep);
   if (streams)
-    std::printf("[arisrv] streams: on, WebSocket clients | %ld open each way | window %ld | queue "
-                "%ld | %ld opens a minute | chunk %ld\n",
+    std::printf("[arisrv] streams: on | %ld open each way | window %ld | queue %ld | %ld opens a "
+                "minute | chunk %ld\n",
                 streamMax, streamWindowMax, streamQueueMax, streamOpens, streamChunkMax);
   else
-    std::printf("[arisrv] streams: off%s\n", !bindGate        ? " (streams need bound writes)"
-                                             : streamMax == 0 ? " (--stream-max 0)"
-                                                              : " (no WebSocket in this build)");
+    std::printf("[arisrv] streams: off%s\n",
+                bindGate ? " (--stream-max 0)" : " (streams need bound writes)");
   if (!cvc::device_keys_available())
     std::printf("[arisrv] device keys: unavailable (no OpenSSL in this build): no device tags\n");
   else if (devicePins->path().empty())
