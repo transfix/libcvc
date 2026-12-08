@@ -919,10 +919,11 @@ struct ImageCache::Impl {
     for (const auto &w : waiting) {
       const ImageRequest &r = w->req;
       const double k = fit_scale(img.width(), img.height(), r.w, r.h, r.fit);
-      const bool small = !box.empty() && frames.empty() && r.h > 0 &&
-                         box.width() >= std::ceil(img.width() * k) + 1 &&
-                         box.height() >= std::ceil(img.height() * k) + 1;
-      fit_into(s, w, small ? box : img, frames, delays);
+      // (Not `small`: Windows' rpcndr.h defines it.)
+      const bool from_box = !box.empty() && frames.empty() && r.h > 0 &&
+                            box.width() >= std::ceil(img.width() * k) + 1 &&
+                            box.height() >= std::ceil(img.height() * k) + 1;
+      fit_into(s, w, from_box ? box : img, frames, delays);
     }
   }
 

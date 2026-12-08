@@ -2220,14 +2220,14 @@ TEST(MediaDecode, TheHeaderSaysTheFormatSizeAndAnimationWithinTheLimits) {
   EXPECT_FALSE(cvc::read_image_header(png.data(), png.size(), {}, &h, &why));
   EXPECT_TRUE(cvc::decode_image(png.data(), png.size(), &decode_why).empty());
   EXPECT_EQ(why, decode_why);
-  cvc::image_decode_limits small;
-  small.max_bytes = 10;
+  cvc::image_decode_limits caps;
+  caps.max_bytes = 10;
   const std::string ok = encode(checker(8, 8), "png");
-  EXPECT_FALSE(cvc::read_image_header(ok.data(), ok.size(), small, &h, &why));
+  EXPECT_FALSE(cvc::read_image_header(ok.data(), ok.size(), caps, &h, &why));
   EXPECT_NE(why.find("too large"), std::string::npos) << why;
-  small = {};
-  small.max_side = 4;
-  EXPECT_FALSE(cvc::read_image_header(ok.data(), ok.size(), small, &h, &why));
+  caps = {};
+  caps.max_side = 4;
+  EXPECT_FALSE(cvc::read_image_header(ok.data(), ok.size(), caps, &h, &why));
   EXPECT_NE(why.find("too large"), std::string::npos) << why;
   EXPECT_FALSE(cvc::read_image_header(ok.data(), 12, {}, &h, &why)); // cut inside the header
   EXPECT_NE(why.find("png:"), std::string::npos) << why;
