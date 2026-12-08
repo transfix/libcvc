@@ -57,6 +57,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cvc/algo/rounded.h>
 #include <vector>
 
 namespace cvc {
@@ -71,9 +72,24 @@ struct shore_grid {
   std::vector<float> normal_x, normal_y;       // the unit shore normal, offshore (0, 0 undefined)
 
   std::size_t count() const noexcept { return std::size_t(rows) * std::size_t(cols); }
-  double x(int c) const noexcept { return min_x + c * cell; }
-  double y(int r) const noexcept { return min_y + r * cell; }
+  // Column c's x and row r's y, with the same bits in every translation unit (below).
+  double x(int c) const noexcept;
+  double y(int r) const noexcept;
 };
+
+// Never fused into an FMA, whatever the caller's -ffp-contract or /fp: every caller gets the bits
+// shore.cpp, built without contraction, gets (cvc/algo/rounded.h).
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma float_control(push)
+#pragma fp_contract(off)
+#endif
+
+inline double shore_grid::x(int c) const noexcept { return min_x + algo::rounded(c * cell); }
+inline double shore_grid::y(int r) const noexcept { return min_y + algo::rounded(r * cell); }
+
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma float_control(pop)
+#endif
 
 struct shore_swell {
   double hs_m = 1.0;    // deep-water significant height (0: no swell)

@@ -24,6 +24,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cvc/algo/det_math.h>
 #include <cvc/lsys/rng.h>
 #include <cvc/world/sites.h>
 #include <unordered_map>
@@ -31,6 +32,8 @@
 
 namespace cvc {
 namespace world {
+
+namespace det = ::cvc::algo::det; // the same bits on every platform (det_math.h)
 namespace {
 
 // An oriented rectangle: centre, unit along-axis u (half-extent hu) and perpendicular v
@@ -102,7 +105,7 @@ std::vector<polyline> trace_polylines(const road_network &net) {
     pl.span_art.push_back(s.arterial ? 1 : 0);
     pl.segs.push_back(seg);
     const double dl =
-        std::hypot(net.nodes[to].x - net.nodes[from].x, net.nodes[to].y - net.nodes[from].y);
+        det::hypot(net.nodes[to].x - net.nodes[from].x, net.nodes[to].y - net.nodes[from].y);
     pl.cum.push_back(pl.cum.back() + dl);
   };
 
@@ -293,7 +296,7 @@ std::vector<lot> layout_lots(const road_network &net, const site_params &sp,
       const double bx = pl.px[sp_i + 1], by = pl.py[sp_i + 1];
       const double px = ax + (bx - ax) * t, py = ay + (by - ay) * t;
       double ux = bx - ax, uy = by - ay;
-      const double ul = std::hypot(ux, uy);
+      const double ul = det::hypot(ux, uy);
       if (ul < 1e-9)
         continue;
       ux /= ul;
@@ -349,7 +352,7 @@ std::vector<lot> layout_lots(const road_network &net, const site_params &sp,
 
         // local +Y (the building front) points toward the road: rotation by yaw maps
         // (0,1) -> (-sin, cos) = (frontx, fronty)  =>  yaw = atan2(-frontx, fronty).
-        const double yaw = std::atan2(-frontx, fronty);
+        const double yaw = det::atan2(-frontx, fronty);
 
         obb o{cx, cy, ux, uy, 0.5 * f, 0.5 * depth};
         if (!fits(o))

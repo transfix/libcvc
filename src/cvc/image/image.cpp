@@ -10,11 +10,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstring>
 #include <cvc/core/app.h>
 #include <cvc/image/image.h>
 #include <mutex>
 #include <stdexcept>
+#include <vector>
 
 namespace cvc {
 
@@ -130,26 +132,37 @@ image image::resized(int w, int h, resize_filter filter) const {
   // so an exact 2x downscale is a 2x2 average. u8 only (1 byte/channel); other
   // types fall through to nearest, as does any upscale.
   if (filter == resize_filter::box && _dt == data_type::u8 && w <= _w && h <= _h) {
+    // Each output column's source columns, once; then a row of sums a channel, filled from the
+    // source rows in order. A picture's downscale to the media cache's 2048 px took half its load
+    // in a browser, computing the spans per pixel and channel (2026-12-06).
+    std::vector<int> xs0(w), xs1(w);
+    for (int x = 0; x < w; ++x) {
+      xs0[x] = static_cast<int>((static_cast<long long>(x) * _w) / w);
+      xs1[x] = std::max(xs0[x] + 1, static_cast<int>((static_cast<long long>(x + 1) * _w) / w));
+    }
+    std::vector<std::uint64_t> acc(std::size_t(w) * nch);
     for (int y = 0; y < h; ++y) {
       int sy0 = static_cast<int>((static_cast<long long>(y) * _h) / h);
       int sy1 = static_cast<int>((static_cast<long long>(y + 1) * _h) / h);
       if (sy1 <= sy0)
         sy1 = sy0 + 1;
-      for (int x = 0; x < w; ++x) {
-        int sx0 = static_cast<int>((static_cast<long long>(x) * _w) / w);
-        int sx1 = static_cast<int>((static_cast<long long>(x + 1) * _w) / w);
-        if (sx1 <= sx0)
-          sx1 = sx0 + 1;
-        for (int c = 0; c < nch; ++c) {
-          unsigned long acc = 0, cnt = 0;
-          for (int sy = sy0; sy < sy1; ++sy)
-            for (int sx = sx0; sx < sx1; ++sx) {
-              acc += src[(std::size_t(sy) * _w + sx) * bpp + c];
-              ++cnt;
-            }
-          dst[(std::size_t(y) * w + x) * bpp + c] =
-              static_cast<unsigned char>(cnt ? (acc + cnt / 2) / cnt : 0);
+      std::fill(acc.begin(), acc.end(), 0);
+      for (int sy = sy0; sy < sy1; ++sy) {
+        const unsigned char *row = src + std::size_t(sy) * _w * bpp;
+        for (int x = 0; x < w; ++x) {
+          std::uint64_t *a = &acc[std::size_t(x) * nch];
+          const unsigned char *p = row + std::size_t(xs0[x]) * bpp;
+          for (int sx = xs0[x]; sx < xs1[x]; ++sx, p += bpp)
+            for (int c = 0; c < nch; ++c)
+              a[c] += p[c];
         }
+      }
+      unsigned char *d = dst + std::size_t(y) * w * bpp;
+      for (int x = 0; x < w; ++x) {
+        const std::uint64_t cnt = std::uint64_t(xs1[x] - xs0[x]) * std::uint64_t(sy1 - sy0);
+        for (int c = 0; c < nch; ++c)
+          d[std::size_t(x) * bpp + c] =
+              static_cast<unsigned char>((acc[std::size_t(x) * nch + c] + cnt / 2) / cnt);
       }
     }
     return out;

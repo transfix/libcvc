@@ -139,6 +139,15 @@ public:
     }
   } // victims' destructors run here, after the lock is released
 
+  /// Stage 3 (S3-Q4; td 4.15 step 3): whether a spawn-isolated child, which runs in a spawn group
+  /// on another thread, may use this scope. Its host declares it (set_shared_across_threads) only
+  /// when every resource it holds or will hold is safe to use from any thread. False (the default):
+  /// the child's context gets no document, and verbs that need one fail cleanly, as an init
+  /// lane's do.
+  bool shared_across_threads() const noexcept { return shared_across_threads_; }
+  /// The host thread, before any spawn-isolated child is placed.
+  void set_shared_across_threads(bool shared) noexcept { shared_across_threads_ = shared; }
+
 private:
   // An RTTI-free type identity that is STABLE ACROSS MODULE BOUNDARIES. The compiler's
   // function-signature macro embeds T's name, so the same T yields a byte-identical string in every
@@ -162,6 +171,7 @@ private:
   std::mutex mu_;
   std::vector<std::string> order_; // creation order, for LIFO teardown
   std::unordered_map<std::string, entry> slots_;
+  bool shared_across_threads_ = false; // Stage 3: set by the host thread before any spawn
 };
 
 struct intrinsics_context;
@@ -174,6 +184,20 @@ struct spawn_setup {
   /// Called with the child's pid once it is submitted: a host that reaps its finished children
   /// (their processes keep `context` alive) records them here. Optional.
   std::function<void(int pid)> spawned;
+  /// Stage 3 (S3-Q5): the spawn context's promise that the child may move between groups when a
+  /// spawn set places it (spawn-isolated): `context` holds the child's intrinsics_context, whose
+  /// natives read sched, host and tracker from it per call, and nothing else the child can reach
+  /// captures a scheduler, a host or a group. make_spawn_context sets it only over its own frozen
+  /// default base with no after_register, or when the host passes spawn_flags{movable}. Ignored by
+  /// a plain spawn and by spawn-isolated's fallback (the child then never moves).
+  bool movable = false;
+};
+
+/// Stage 3 (S3-Q5): what a host promises of the children of a make_spawn_context it builds.
+struct spawn_flags {
+  /// The children are movable (spawn_setup::movable): the host's after_register binds nothing
+  /// that captures a scheduler, a host or a group, and its base holds nothing mutable.
+  bool movable = false;
 };
 
 struct intrinsics_context {
@@ -241,9 +265,21 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx);
 /// `environment::extend(base)` with the intrinsics registered over it, then `after_register` (the
 /// host's own bindings). A null `base` is one default environment, made with the callback and
 /// shared by its children.
+///
+/// Stage 3 (S3-Q4, S3-Q5): the default base it makes is frozen once built (only its construction
+/// writes it, and freezing changes set and set_existing, not lookups), and its children are
+/// movable (spawn_setup::movable) when it makes its own base and is given no after_register. The
+/// child's sched is the parent's resolved() scheduler (scheduler_base::resolved), never a movable
+/// parent's forwarder.
 std::function<spawn_setup(const intrinsics_context &)> make_spawn_context(
     environment_ptr base = nullptr,
     std::function<void(const environment_ptr &, intrinsics_context &)> after_register = {});
+/// The same, with the host's promise: the children are movable when `flags.movable` (the host's
+/// own promise for its base and its after_register, S3-Q5), whatever the base and hook.
+std::function<spawn_setup(const intrinsics_context &)> make_spawn_context(
+    environment_ptr base,
+    std::function<void(const environment_ptr &, intrinsics_context &)> after_register,
+    spawn_flags flags);
 
 /// Resolve `root_path` against `tree_root` and apply chroot to `ctx`.
 ///

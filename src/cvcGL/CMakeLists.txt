@@ -660,8 +660,9 @@ add_test(NAME cvcgl_ocean_band COMMAND cvcgl_ocean_band)
 
 # The GPU eWave window (OCEAN-AND-WEATHER-ROADMAP.md C1/C3, O8b): EWave against the CPU window
 # cvc::ocean::ewave in the same scenario (a drop beside a wall, a beach, the sponge, a field
-# source), the ring's reflection on the GPU, and the passes and GPU time per step at 256^2. Also
-# times one OceanFFT cascade beside it. SKIPs (rc 0) without float render targets.
+# source), a still window's steps rendering nothing, the ring's reflection on the GPU, and the
+# passes and GPU time per step at 256^2. Also times one OceanFFT cascade beside it. SKIPs (rc 0)
+# without float render targets.
 add_executable(cvcgl_ewave test/cvcgl_ewave.cpp)
 target_include_directories(cvcgl_ewave PRIVATE ocean)
 target_link_libraries(cvcgl_ewave PRIVATE cvcGL)
@@ -1152,6 +1153,20 @@ add_test(NAME cvcgl_room_view COMMAND cvcgl_room_view)
 add_executable(cvcgl_local_user test/cvcgl_local_user.cpp)
 target_link_libraries(cvcgl_local_user PRIVATE cvcGL)
 add_test(NAME cvcgl_local_user COMMAND cvcgl_local_user)
+# The lake section runs a water node for 93 frames: three FFT cascades a frame (19 passes over
+# 1536x256 atlases) and its draw. On macOS CI the renderer is Apple's software one, on the CPU,
+# where that is 1.4-4.5 s a frame: the test took 284 s in Debug, 244 s of it the lake and 27 s of
+# that its first frame (CI run of 2026-12-06), against about 22 s on Linux. Its wake, which nothing
+# enters, renders nothing (EWave's still window); before that the test took 488 s in Release and
+# timed out in Debug. A Debug or PR ctest gives a test 300 s (ci.yml), so like cvcgl_ewave it gets
+# its own budget with headroom, and only a real hang fails.
+set_tests_properties(cvcgl_local_user PROPERTIES TIMEOUT 900)
+
+# OW7g: every world a drawn host draws in a local holon of its own -- the main scene's, a scenes:
+# entry's, a mounted document's -- on the frame's thread and on threads of their own.
+add_executable(cvcgl_scene_holons test/cvcgl_scene_holons.cpp)
+target_link_libraries(cvcgl_scene_holons PRIVATE cvcGL)
+add_test(NAME cvcgl_scene_holons COMMAND cvcgl_scene_holons)
 
 # AriRuntime switching documents (arigl's gallery): each load clears the last one's scene.
 add_executable(cvcgl_ari_switch test/cvcgl_ari_switch.cpp)
@@ -1198,6 +1213,12 @@ add_test(NAME cvcgl_imgui_tabs_list COMMAND cvcgl_imgui_tabs_list)
 add_executable(cvcgl_imgui_table test/cvcgl_imgui_table.cpp)
 target_link_libraries(cvcgl_imgui_table PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_table COMMAND cvcgl_imgui_table)
+# SDK-7: a table's selectable rows (a click, Ctrl, a double-click, a row's button keeping its
+# click, a row's menu) and the tree (its arrow, a click, a double-click, a node's menu), through
+# ImGui's own mouse input on a bare context (no GL).
+add_executable(cvcgl_imgui_tree_table test/cvcgl_imgui_tree_table.cpp)
+target_link_libraries(cvcgl_imgui_tree_table PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_tree_table COMMAND cvcgl_imgui_tree_table)
 add_executable(cvcgl_imgui_radio test/cvcgl_imgui_radio.cpp)
 target_link_libraries(cvcgl_imgui_radio PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_radio COMMAND cvcgl_imgui_radio)
@@ -1286,6 +1307,12 @@ add_test(NAME cvcgl_imgui_chat_widgets COMMAND cvcgl_imgui_chat_widgets)
 add_executable(cvcgl_imgui_context_menu test/cvcgl_imgui_context_menu.cpp)
 target_link_libraries(cvcgl_imgui_context_menu PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_context_menu COMMAND cvcgl_imgui_context_menu)
+# Windows move by their title bar (ImGuiOverlay, cvc::gl::ui::DragWindowAnywhere, `drag_anywhere:`),
+# and a drag over an Ariadne text, rich text or text view selects a part of it for Ctrl+C and the
+# context menu's Copy (docs/ARIADNE.md §5.9, §5.28).
+add_executable(cvcgl_imgui_text_select test/cvcgl_imgui_text_select.cpp)
+target_link_libraries(cvcgl_imgui_text_select PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_text_select COMMAND cvcgl_imgui_text_select)
 # The keys ImGuiOverlay hands ImGui under both of VTK's names for them: X11's (its own windows)
 # and a browser's (KeyboardEvent.key: Enter, Backspace, ArrowLeft). No window, no GL.
 add_executable(cvcgl_imgui_key_names test/cvcgl_imgui_key_names.cpp)
@@ -2066,7 +2093,7 @@ endif()
 # (CMake/CvcHostStack.cmake). Names not built here are skipped.
 include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/CvcHostStack.cmake")
 cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden cvcgl_ariadne_views
-                        cvcgl_local_user
+                        cvcgl_local_user cvcgl_scene_holons
                         cvcgl_shell_remote_golden
                         cvcgl_ariadne_volume_restyle
                         cvcgl_ariadne_view_stacking cvcgl_ariadne_mount_scenes cvcgl_ari_frame_bench

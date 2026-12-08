@@ -113,6 +113,12 @@
 // as wakes without shores). What reads the water at a point (world::water_at) reads the wake's
 // waves too, at the point's depth: a boat's propeller and rudder the others' waves, never its own.
 //
+// A fluid with a free surface may follow a wake instead (field::followed_wake, wake_follow below):
+// the waves of a wake run elsewhere, as a client's mirror of a relay's wake (wake_replica.h) has
+// them. Its bodies read the follow's frame at the field time wherever they would read the others'
+// waves, and make none. The follow is an input, not world state: save() and state_hash() leave it
+// out, so a state restores whatever a world follows.
+//
 // Sleeping bodies are not pushed: the forces were in balance when the body fell
 // asleep. add_field and set_field wake the bodies inside the field's box, and a wake wakes a body
 // its waves reach (more than a millimetre high where it sits).
@@ -221,6 +227,37 @@ struct field_wake {
   friend bool operator!=(const field_wake &a, const field_wake &b) { return !(a == b); }
 };
 
+// A wake's motion at a point (wake_frame::motion), some depth below the water's top: its waves'
+// horizontal velocity (grad phi), their vertical velocity (dh/dt) and their slope (grad h).
+struct wake_reading {
+  double u = 0.0, v = 0.0;   // m/s
+  double w = 0.0;            // m/s
+  double gx = 0.0, gy = 0.0; // grad h
+};
+
+// A wake's waves at one of its steps, read from outside the world that ran them: what a world
+// following that wake (field::followed_wake) reads where a wake of its own would give the others'
+// waves. Immutable once made, and read from several threads at once.
+class wake_frame {
+public:
+  virtual ~wake_frame() = default;
+  // Their height (m) at (x, y): 0 outside the window.
+  virtual double height(double x, double y) const = 0;
+  // Their motion at (x, y), `depth` metres below the water's top (at most 0: at the top), decayed
+  // with depth as a wake's own reads decay it (field_wake above).
+  virtual void motion(double x, double y, double depth, wake_reading &out) const = 0;
+};
+
+// A wake followed from outside a world (field::followed_wake): at(t) is the frame a world reads at
+// field time t, the waves as they are through the physics step that starts then (null: no waves
+// then). The world asks once per field and step, from the stepping thread under its lock, and
+// holds the frame for that step's reads; world::water_at asks too.
+class wake_follow {
+public:
+  virtual ~wake_follow() = default;
+  virtual std::shared_ptr<const wake_frame> at(double t) const = 0;
+};
+
 struct field {
   field_kind kind = field_kind::fluid;
   // The field's region and strength, in world metres. The field acts inside this
@@ -262,17 +299,29 @@ struct field {
   // fluid with a free surface: the waves its bodies make, pushing the others (field_wake above;
   // off by default). world::set_field with the same wake keeps its waves; another starts afresh.
   field_wake wake;
+  // fluid with a free surface: a wake it follows in place of one of its own (wake_follow above;
+  // null, the default: none). Its bodies read the follow's frame at the field time wherever they
+  // would read the others' waves (their height under the cells and the hull, their motion in the
+  // water's velocity and the Froude-Krylov push, world::water_at), and make no waves. An input,
+  // not world state: never saved or hashed. Never both this and `wake`.
+  std::shared_ptr<const wake_follow> followed_wake;
 };
 
 // What a fluid's wake is now (world::field_wake_info).
 struct wake_info {
   bool placed = false;          // the window is down (once some body is in the water)
   double x0 = 0.0, y0 = 0.0;    // its cell (0, 0)'s point, world metres
+  std::int64_t ci = 0, cj = 0;  // and that cell on the world's grid of whole cells: x0 = ci cell
   double cell = 0.0;            // m
   int cells = 0;                // a side
   int windows = 0;              // the bodies' wave states in it, those fading out included
   std::vector<body_id> sources; // the bodies making waves now, in id order
   int outside = 0;              // bodies in the water outside the window (at its last wave step)
+  // The physics steps it has seen, and the physics steps between two of the waves' steps (the
+  // whole number nearest the period, at least one): the waves stepped in the first step it saw
+  // and in every period_steps-th after, so the step from world tick tick() - count was one.
+  std::uint64_t count = 0;
+  std::uint64_t period_steps = 0;
 };
 
 // A medium's ruts (world::field_ruts): the depth (m) the surface has been pressed down, per cell

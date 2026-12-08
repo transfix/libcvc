@@ -1573,6 +1573,30 @@ cvc::physics::pose holon::peer_path(const participant &p, double t) const {
   return out;
 }
 
+bool holon::shown_tick(const std::string &pid, double &tick) const {
+  const auto it = _participants.find(pid);
+  if (_role != holon_role::client || it == _participants.end() || it->second.local ||
+      it->second.samples.empty())
+    return false;
+  tick = it->second.render_tick;
+  return true;
+}
+
+bool holon::path_at(const std::string &pid, double tick, cvc::physics::pose &out) const {
+  const auto it = _participants.find(pid);
+  if (_role != holon_role::client || it == _participants.end() || it->second.local ||
+      it->second.samples.empty())
+    return false;
+  out = peer_path(it->second, tick);
+  return true;
+}
+
+cvc::physics::body_id holon::body_of(const std::string &pid) const {
+  if (!_world || !_world->has_avatar(pid))
+    return cvc::physics::body_id{};
+  return _world->body_of(pid);
+}
+
 void holon::present_peer(participant &p, double frame_ticks) {
   // The delay: one interval, the jitter margin and a tick for the frame the arrival is measured
   // at; at least an interval, at most peer_max_delay_ticks. The shown tick follows it at no more

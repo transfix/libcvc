@@ -41,6 +41,7 @@
 #include <cvc/physics/world.h> // the replica world's water (snapshot)
 #include <cvc/state/state.h>   // cvc::state, SEPARATOR, findDescendant
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <random>
 #include <set>
@@ -665,6 +666,8 @@ void hold_entities(holon &h, cvc::app &app, const std::string &room, const std::
 
 void client_pump(holon &h, cvc::app &app, const std::string &room, const std::string &self_pid,
                  double wall_dt, const entity_playout *entities, world_replica *world) {
+  if (world) // the relay's wakes, in the water sync_statics hands the holon (C6)
+    world->follow_wakes(app, room, h, entities, self_pid);
   sync_statics(h, app, room, world);
   sync_rules(h, app, room);
   const std::vector<conference::room_participant> roster = conference::room_roster(app, room);
@@ -1177,9 +1180,23 @@ void world_replica::take_water(cvc::app &app) {
   _water.clear();
   _air = _world->wind();
   const cvc::physics::world_snapshot snap = _world->world().snapshot();
+  std::map<std::uint32_t, std::string> node_of; // a field's water node
+  for (const auto &[node, id] : _world->node_fields())
+    node_of[id.value] = node;
   for (const cvc::physics::field_snapshot &f : snap.fields)
-    if (f.desc.kind == cvc::physics::field_kind::fluid)
-      _water.push_back(f.desc);
+    if (f.desc.kind == cvc::physics::field_kind::fluid) {
+      cvc::physics::field w = f.desc;
+      // A wake is the bodies that made it (C6): never one of the client's own, which would come
+      // from bodies it only holds where it shows them; the relay's, mirrored, when it has one.
+      if (w.wake.on()) {
+        w.wake = cvc::physics::field_wake{};
+        const auto n = node_of.find(f.id.value);
+        const auto it = n == node_of.end() ? _wakes.end() : _wakes.find(n->second);
+        if (it != _wakes.end() && it->second.follow)
+          w.followed_wake = it->second.follow;
+      }
+      _water.push_back(std::move(w));
+    }
   std::shared_ptr<const cvc::nav::world_grid> grid;
   std::shared_ptr<const cvc::height_field> terrain;
   _world->vehicle_ground(grid, terrain);
@@ -1190,6 +1207,171 @@ void world_replica::take_water(cvc::app &app) {
   for (const cvc::physics::field_snapshot &f : snap.fields)
     if (f.desc.kind == cvc::physics::field_kind::flow)
       _water.push_back(f.desc);
+}
+
+const cvc::physics::wake_replica *world_replica::wake_mirror(const std::string &node) const {
+  const auto it = _wakes.find(node);
+  return it == _wakes.end() ? nullptr : it->second.mirror.get();
+}
+
+void world_replica::follow_wakes(cvc::app &app, const std::string &room, const holon &h,
+                                 const entity_playout *entities, const std::string &self_pid) {
+  namespace ph = cvc::physics;
+  if (!_ready || !_world)
+    return;
+  bool changed = false;
+  // The record, when it moved: a mirror for each wake whose water this client has, on the relay's
+  // phase and window.
+  const section_stamp stamp = conference::read_room_wakes_stamp(app, room);
+  if (!stamp.same(_wakes_stamp)) {
+    _wakes_stamp = stamp;
+    const std::vector<conference::room_wake> records = conference::read_room_wakes(app, room);
+    std::set<std::string> kept;
+    for (const conference::room_wake &r : records) {
+      ph::field_id id;
+      for (const auto &[node, fid] : _world->node_fields())
+        if (node == r.node)
+          id = fid;
+      if (!id.valid())
+        continue;
+      const ph::field water = _world->world().get_field(id);
+      if (water.wake.shore_digest() != r.shore)
+        continue; // another coast: not the relay's wake
+      kept.insert(r.node);
+      followed &f = _wakes[r.node];
+      const ph::field_wake params = r.params(water.wake.shore);
+      if (!f.mirror || !(params == f.params)) {
+        try {
+          f.mirror = std::make_unique<ph::wake_replica>(params, h.clock().fixed_dt(),
+                                                        std::fabs(h.rules().physics.gravity.z));
+        } catch (const std::exception &) {
+          _wakes.erase(r.node);
+          kept.erase(r.node);
+          changed = true;
+          continue;
+        }
+        f.params = params;
+        f.follow.reset();
+      }
+      f.record = r;
+      f.mirror->set_phase(r.phase);
+      f.mirror->pin(r.placed, r.ci, r.cj, r.moved_at);
+    }
+    for (auto it = _wakes.begin(); it != _wakes.end();)
+      if (kept.count(it->first)) {
+        ++it;
+      } else {
+        it = _wakes.erase(it);
+        changed = true;
+      }
+  }
+  if (_wakes.empty()) {
+    if (changed) {
+      take_water(app);
+      ++_water_rev;
+    }
+    return;
+  }
+  // This client's own body: the vehicle it drives, else its avatar.
+  const std::uint64_t driving = read_driving(app, room, self_pid);
+  const std::string own_pid = driving != 0 ? conference::entity_pid(driving) : self_pid;
+  const holon *shown_entities = entities ? &entities->playout() : nullptr;
+  const avatar_body &body = h.body();
+  for (auto &[node, f] : _wakes) {
+    std::uint32_t own = ph::wake_replica::kNobody;
+    for (const conference::room_wake_source &s : f.record.sources)
+      if (!s.pid.empty() && s.pid == own_pid)
+        own = s.body;
+    if (!f.follow || own != f.own) {
+      f.own = own;
+      f.follow = f.mirror->follow(own);
+      changed = true;
+    }
+    // The tick: the earliest its sources are shown at (each peer's playout has its own).
+    double shown = std::numeric_limits<double>::infinity();
+    struct heard {
+      const conference::room_wake_source *s;
+      const holon *by;
+      std::string pid;
+    };
+    std::vector<heard> who;
+    for (const conference::room_wake_source &s : f.record.sources) {
+      if (s.pid.empty() || s.pid == own_pid)
+        continue; // not sent, or ours (we read the others' waves)
+      const holon *by = conference::is_entity_pid(s.pid) ? shown_entities : &h;
+      double t = 0.0;
+      if (!by || !by->shown_tick(s.pid, t))
+        continue;
+      shown = std::min(shown, t);
+      who.push_back({&s, by, s.pid});
+    }
+    if (!std::isfinite(shown) || shown < 0.0)
+      continue;
+    const std::uint64_t tick = static_cast<std::uint64_t>(std::floor(shown));
+    std::vector<ph::wake_source> sources;
+    for (const heard &w : who) {
+      // Its shape: a boat's hull (its preset's), or an avatar's box; made once per pid.
+      std::shared_ptr<const ph::wake_shape> &shape = _wake_shapes[w.pid];
+      bool avatar = false;
+      if (std::uint64_t id = 0; conference::parse_entity_pid(w.pid, id)) {
+        const conference::room_entity *e = entities ? entities->find(id) : nullptr;
+        if (!e || e->dynamics.plant != "dynamicboat")
+          continue; // a car makes no waves
+        if (!shape) {
+          vehicle_archetype a;
+          a.plant = "dynamicboat";
+          a.preset = e->dynamics.preset;
+          try {
+            shape = ph::wake_shape::of(
+                boat_desc_of(a, e->dynamics.mass, e->dynamics.max_speed).boat.hull);
+          } catch (const std::exception &) {
+            continue;
+          }
+        }
+      } else {
+        avatar = true;
+        if (!shape) {
+          ph::body_desc d;
+          d.shape = ph::box{ph::vec3{0.5 * body.width, 0.5 * body.width, 0.5 * body.height}};
+          d.motion = ph::motion_type::dynamic;
+          d.mass = body.mass;
+          d.displacement = avatar_displacement(body, body.mass);
+          shape = ph::wake_shape::of(d);
+        }
+      }
+      if (!shape)
+        continue;
+      ph::pose at;
+      if (!w.by->path_at(w.pid, static_cast<double>(tick), at))
+        continue;
+      ph::wake_source src;
+      src.id = w.s->body;
+      src.shape = shape;
+      src.position = at.position;
+      if (avatar) // the stream has its feet; its body's origin is its box's middle
+        src.position = src.position + ph::vec3{0.0, 0.0, 0.5 * body.height};
+      src.rotation = at.rotation;
+      sources.push_back(std::move(src));
+    }
+    std::sort(sources.begin(), sources.end(),
+              [](const ph::wake_source &a, const ph::wake_source &b) { return a.id < b.id; });
+    ph::field_id id;
+    for (const auto &[n, fid] : _world->node_fields())
+      if (n == node)
+        id = fid;
+    if (!id.valid())
+      continue;
+    try {
+      _wake_steps += static_cast<std::uint64_t>(
+          f.mirror->step(tick, static_cast<double>(tick) * h.clock().fixed_dt(), sources,
+                         _world->world().get_field(id)));
+    } catch (const std::exception &) {
+    }
+  }
+  if (changed) {
+    take_water(app);
+    ++_water_rev;
+  }
 }
 
 std::size_t show_relay_seas(cvc::app &app, const std::string &room, const holon &h,

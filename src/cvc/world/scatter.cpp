@@ -21,6 +21,7 @@
 */
 
 #include <cmath>
+#include <cvc/algo/det_math.h>
 #include <cvc/lsys/derive.h>
 #include <cvc/lsys/interp.h>
 #include <cvc/lsys/recipes.h>
@@ -30,6 +31,8 @@
 
 namespace cvc {
 namespace world {
+
+namespace det = ::cvc::algo::det; // the same bits on every platform (det_math.h)
 
 namespace {
 
@@ -76,7 +79,7 @@ std::vector<footprint> footprints_of(const cvc::lsys::structure &s, const surfac
     cy /= double(s.leaves.size());
     double rad = 0;
     for (const cvc::lsys::leaf &l : s.leaves)
-      rad = std::max(rad, std::hypot(l.pos.x - cx, l.pos.y - cy) + 0.5 * l.size);
+      rad = std::max(rad, det::hypot(l.pos.x - cx, l.pos.y - cy) + 0.5 * l.size);
     footprint f;
     f.k = footprint::disc;
     f.cx = cx;
@@ -94,7 +97,7 @@ std::vector<footprint> footprints_of(const cvc::lsys::structure &s, const surfac
     f.cx = b.center.x;
     f.cy = b.center.y;
     double a0x = b.axis[0].x, a0y = b.axis[0].y;
-    double n = std::hypot(a0x, a0y);
+    double n = det::hypot(a0x, a0y);
     if (n < 1e-9) {
       a0x = 1;
       a0y = 0;
@@ -105,8 +108,8 @@ std::vector<footprint> footprints_of(const cvc::lsys::structure &s, const surfac
     // Half-extents projected to the ground plane (axes are near-in-plane for
     // buildings; tilted rock chunks lose their vertical component here, which is
     // the correct footprint).
-    f.hx = std::max(0.1, b.half.x * std::hypot(b.axis[0].x, b.axis[0].y));
-    f.hy = std::max(0.1, b.half.y * std::hypot(b.axis[1].x, b.axis[1].y));
+    f.hx = std::max(0.1, b.half.x * det::hypot(b.axis[0].x, b.axis[0].y));
+    f.hy = std::max(0.1, b.half.y * det::hypot(b.axis[1].x, b.axis[1].y));
     f.klass = reg.class_for_role(b.rl);
     f.occupied = reg[f.klass].hard;
     out.push_back(f);
@@ -128,7 +131,7 @@ std::vector<footprint> footprints_of(const cvc::lsys::structure &s, const surfac
 
 footprint transform(footprint f, double px, double py, double scale, double yaw_deg) {
   const double a = yaw_deg * 0.017453292519943295;
-  const double c = std::cos(a), s = std::sin(a);
+  const double c = det::cos(a), s = det::sin(a);
   auto rot = [&](double x, double y, double &ox, double &oy) {
     ox = x * c - y * s;
     oy = x * s + y * c;

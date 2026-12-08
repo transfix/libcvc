@@ -414,6 +414,7 @@ bool EWave::init(vtkOpenGLRenderWindow *rw) {
     return false;
   }
   m_state = 0;
+  m_still = true; // every m_z was made from zeros
   m_time = 0.0;
   m_pending = 0.0;
   m_coefStale = m_mulStale = m_factorStale = true;
@@ -509,14 +510,17 @@ void EWave::setState(const std::vector<double> &h, const std::vector<double> &ph
   if (h.size() != cells || phi.size() != cells)
     throw std::invalid_argument("EWave: the state must have n x n heights and potentials");
   std::vector<float> z(cells * 2);
+  bool zero = true;
   for (std::size_t c = 0; c < cells; ++c) {
     if (!finite_value(h[c]) || !finite_value(phi[c]))
       throw std::invalid_argument("EWave: the state must be finite");
     z[c * 2] = static_cast<float>(h[c]);
     z[c * 2 + 1] = static_cast<float>(phi[c]);
+    zero = zero && z[c * 2] == 0.0f && z[c * 2 + 1] == 0.0f;
   }
-  if (!m_ready)
-    return;
+  if (!m_ready || (m_still && zero))
+    return; // a still window given zeros is as it was
+  m_still = false;
   m_rw->MakeCurrent();
   m_z[m_state]->Create2DFromRaw(m_p.n, m_p.n, 2, VTK_FLOAT, z.data());
 }
@@ -526,8 +530,9 @@ void EWave::addDrop(double x, double y, double amount, double radius) {
       !finite_value(radius))
     throw std::invalid_argument("EWave: addDrop needs a finite point and amount and a radius "
                                 "above 0");
-  if (!m_ready)
+  if (!m_ready || (m_still && amount == 0.0))
     return;
+  m_still = false;
   sourcePass(true, (x - m_p.origin_x) / m_p.dx, (y - m_p.origin_y) / m_p.dx, radius / m_p.dx,
              amount, false);
 }
@@ -536,13 +541,16 @@ void EWave::addHeights(const std::vector<double> &dh) {
   if (dh.size() != m_maskHost.size())
     throw std::invalid_argument("EWave: addHeights needs n x n values");
   std::vector<float> f(dh.size());
+  bool zero = true;
   for (std::size_t c = 0; c < dh.size(); ++c) {
     if (!finite_value(dh[c]))
       throw std::invalid_argument("EWave: addHeights needs finite values");
     f[c] = static_cast<float>(dh[c]);
+    zero = zero && f[c] == 0.0f;
   }
-  if (!m_ready)
+  if (!m_ready || (m_still && zero))
     return;
+  m_still = false;
   m_rw->MakeCurrent();
   m_src->Create2DFromRaw(m_p.n, m_p.n, 1, VTK_FLOAT, f.data());
   sourcePass(false, 0.0, 0.0, 1.0, 0.0, true);
@@ -580,7 +588,7 @@ void EWave::shift(int di, int dj) {
     return;
   m_p.origin_x += double(di) * m_p.dx;
   m_p.origin_y += double(dj) * m_p.dx;
-  if (!m_ready)
+  if (!m_ready || m_still) // zeros moved are zeros
     return;
   PassScope scope(m_rw);
   const int dst = m_state == 0 ? 1 : 0;
@@ -658,6 +666,18 @@ void EWave::step(double dt) {
     throw std::invalid_argument("EWave: step needs a dt above 0 and finite");
   if (!m_ready)
     return;
+  if (m_still) {
+    // Every state texture holds zero, and a step of zero is zero: nothing to render. The time,
+    // and the symmetric step's remainder, move on as a step that ran would move them.
+    if (m_ghosts > 0) {
+      double rest = 0.0;
+      cvc::ocean::ewave_substep_count(m_pending, dt, cvc::ocean::ewave_substep(m_p), &rest);
+      m_pending = rest;
+    }
+    m_state = 0;
+    m_time += dt;
+    return;
+  }
   PassScope scope(m_rw);
   // Passes are counted as they are rendered (the butterflies by m_fft's own counter), so
   // passesRun() measures what step() did rather than repeating passesPerStep()'s formula.
@@ -852,6 +872,10 @@ int EWave::substeps(double dt) const {
 }
 
 int EWave::passesPerStep(double dt) const {
+  if (still()) {
+    substeps(dt); // its argument checked, as a step's
+    return 0;
+  }
   if (m_ghosts == 0)
     return 4 * m_log2n + 2;
   const int stagePasses = 4 * m_log2n + 3, sub = substeps(dt);

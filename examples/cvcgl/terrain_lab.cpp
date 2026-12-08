@@ -62,10 +62,12 @@
 #include <cvc/volume/volume.h>
 #include <cvc/world/building_archetypes.h>
 #include <cvc/world/generated_world.h>
+#include <cvc/world/world_spec.h>
 #include <deque>
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -114,31 +116,24 @@ const char *const kOntologyNames[] = {"merged_default", "soft_vegetation", "stri
 const char *const kColorModeNames[] = {"material", "risk", "occupancy", "height"};
 constexpr int TEX = 2048; // the terrain surface texture (material + roads + shoreline)
 
-// The Austin building archetype library; main loads it once. Discovery: $CVC_NAV_BUNDLE (a
-// buildings.glb file, or a directory / scene dir containing one), else a buildings.glb beside the
-// working dir. Empty without one: the city's buildings are then procedural massing. Read with
-// app's model handlers.
-world::building_library loadCityLibrary(cvc::app &app) {
-  return [&app] {
-    std::vector<std::string> paths;
-    if (const char *env = std::getenv("CVC_NAV_BUNDLE"); env && *env) {
-      const std::string e(env);
-      paths = {e, e + "/buildings.glb", e + "/austin_south/buildings.glb"};
-    }
-    paths.push_back("/bundle/buildings.glb"); // emscripten --preload-file mount (wasm)
-    paths.push_back("buildings.glb");
-    for (const std::string &p : paths) {
-      world::building_library L = world::load_building_library(app, p);
-      if (!L.empty()) {
-        std::fprintf(stderr, "terrain_lab: %zu building archetypes from %s\n", L.size(), p.c_str());
-        return L;
-      }
-    }
-    std::fprintf(
-        stderr,
-        "terrain_lab: no Austin building bundle (set CVC_NAV_BUNDLE) — procedural buildings\n");
-    return world::building_library{};
-  }();
+// The Austin building archetype library; main finds it once, where every host looks
+// (world::building_library_search: --building-library, then $CVC_NAV_BUNDLE, a buildings.glb file
+// or a directory / scene dir containing one, then the wasm mount /bundle/buildings.glb), so this
+// lab and the generated_world node make the same world from the same settings. Empty without one:
+// the city's buildings are then procedural massing, and the world's spec names no library. Read
+// with app's model handlers.
+world::building_library_file loadCityLibrary(cvc::app &app, const std::string &given) {
+  std::string why;
+  world::building_library_file L = world::find_building_library(app, given, &why);
+  if (!why.empty())
+    std::fprintf(stderr, "terrain_lab: --building-library %s\n", why.c_str());
+  if (!L.empty())
+    std::fprintf(stderr, "terrain_lab: %zu building archetypes from %s\n", L.library->size(),
+                 L.path.c_str());
+  else
+    std::fprintf(stderr, "terrain_lab: no Austin building bundle (set CVC_NAV_BUNDLE) — "
+                         "procedural buildings\n");
+  return L;
 }
 
 // Procedural fragment bump map for the ground (verbatim GLSL from lsystem_forest / the Python demo:
@@ -439,8 +434,8 @@ int main(int argc, char **argv) {
   bool offscreen = false, noShadows = false, verbose = false, no_ui = false, show_ui = false;
   int frames = 0, width = 1280, height = 800;
   double fps = 30.0, half = 600.0;
-  unsigned long seed = 5;
-  std::string png, captureStr = "none", outDir = "frames", preset = "standard";
+  std::uint64_t seed = 5;
+  std::string png, captureStr = "none", outDir = "frames", preset = "standard", libraryPath;
   po::options_description desc("terrain_lab — a pure-C++ cvcGL viewer for cvc::world\nOptions");
   desc.add_options()("help,h", "show this help and exit")                                     //
       ("offscreen", po::bool_switch(&offscreen), "render offscreen (no window)")              //
@@ -457,9 +452,11 @@ int main(int argc, char **argv) {
       ("fps", po::value<double>(&fps)->default_value(30.0), "capture fps (synthetic clock)")  //
       ("out", po::value<std::string>(&outDir)->default_value("frames"), "capture output dir") //
       ("half", po::value<double>(&half)->default_value(600.0), "world half-extent (metres)")  //
-      ("seed", po::value<unsigned long>(&seed)->default_value(5), "generation seed")          //
+      ("seed", po::value<std::uint64_t>(&seed)->default_value(5), "generation seed")          //
       ("preset", po::value<std::string>(&preset)->default_value("standard"),
-       "standard | forest | urban | sparse | island");
+       "standard | forest | urban | sparse | island") //
+      ("building-library", po::value<std::string>(&libraryPath)->default_value(""),
+       "the building archetypes' glb (else $CVC_NAV_BUNDLE's)");
   po::variables_map vm;
   try {
     po::store(po::parse_command_line(argc, argv, desc), vm);
@@ -494,14 +491,18 @@ int main(int argc, char **argv) {
   ext.sea_n = std::max(80, std::min(160, int(std::lround(2.0 * ext.half / 8.0))));
   ext.sky_half = ext.half * 1.06;
 
+  // The preset's counts and relief first, then what the command line gives: the params a
+  // generated_world node makes of the same settings (WORLD_IDENTITY.md F5).
   world::generated_world_params gp;
+  gp.preset = world::world_preset_from_name(preset);
+  world::apply_world_preset(gp);
   gp.seed = seed;
   gp.half_m = half; // the --half CLI value seeds the live world-size knob
-  gp.preset = world::world_preset_from_name(preset);
 
   cvc::app app;
   app.properties("system.log_verbosity", verbose ? "6" : "2");
-  const world::building_library cityLib = loadCityLibrary(app); // once, for every rebuild
+  const world::building_library_file cityLib = loadCityLibrary(app, libraryPath); // once
+  std::string worldId; // the world shown, by its id (WORLD_IDENTITY.md)
   SceneGraph sg(app, "terrain_lab");
 
   int colorMode = 0; // material
@@ -555,7 +556,15 @@ int main(int argc, char **argv) {
                      std::chrono::duration<double, std::milli>(n - _tp).count());
       _tp = n;
     };
-    W = world::generate_world(app, gp, &cityLib);
+    { // the world by its spec: the settings and the building library by content
+      std::map<std::string, world::world_input> inputs;
+      if (!cityLib.empty())
+        inputs[world::world_input_building_library] = cityLib.input;
+      const world::world_spec spec = world::world_spec_of(gp, inputs);
+      worldId = world::world_id(spec);
+      W = world::generate_world(app, world::world_params_of(spec),
+                                cityLib.empty() ? nullptr : cityLib.library.get());
+    }
     lap("generate-world");
     ext.sea_n = world::water_resolution(W);
     ext.sky_base = W.height_max + ext.half * 0.35 + 60.0;
@@ -623,10 +632,11 @@ int main(int argc, char **argv) {
       w->setSpecularPower(70.0);
     }
     lap("scene");
-    std::printf("terrain_lab: seed=%llu preset=%s trees=%d rocks=%d buildings=%zu props=%zu "
-                "occupied=%.2f%%\n",
-                (unsigned long long)gp.seed, kPresetNames[gp.preset], gp.trees, gp.rocks,
-                W.building_count, W.model->props().size(),
+    std::printf("terrain_lab: world %s seed=%llu preset=%s trees=%d rocks=%d buildings=%zu "
+                "props=%zu occupied=%.2f%%\n",
+                world::world_short_id(worldId).c_str(), (unsigned long long)gp.seed,
+                kPresetNames[gp.preset], gp.trees, gp.rocks, W.building_count,
+                W.model->props().size(),
                 100.0 * double(W.raster.occupied_count()) /
                     std::max<std::size_t>(1, W.raster.klass.size()));
     (void)reframe;
@@ -688,10 +698,8 @@ int main(int argc, char **argv) {
     ImGui::TextWrapped("Live view of cvc::world - the L-system terrain source.");
     ImGui::Separator();
 
-    int seedI = int(gp.seed);
-    if (ImGui::InputInt("seed", &seedI)) {
-      gp.seed = std::uint64_t(std::max(0, seedI));
-    }
+    ImGui::Text("world %s", world::world_short_id(worldId).c_str());
+    ImGui::InputScalar("seed", ImGuiDataType_U64, &gp.seed); // every 64-bit seed (F2)
     if (ImGui::Combo("preset", &gp.preset, kPresetNames, IM_ARRAYSIZE(kPresetNames))) {
       world::apply_world_preset(gp); // quick-set the sliders for this preset
       wantRegen = true;
@@ -723,7 +731,7 @@ int main(int argc, char **argv) {
       wantRegen = true;
     ImGui::SameLine();
     if (ImGui::Button("Randomize")) {
-      gp.seed = gp.seed * 6364136223846793005ull + 1442695040888963407ull;
+      gp.seed = world::next_world_seed(gp.seed); // the one Randomize step (F6)
       wantRegen = true;
     }
     ImGui::Separator();

@@ -16,9 +16,9 @@
 #include <cvc/ariadne/loader.h>   // load_file / LoadResult / ChannelDecl / sources_changed
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene, realized here
 #include <cvc/ariadne/oidc_host.h>
-#include <cvc/ariadne/principal.h> // (data-open): a sandboxed caller's principal
+#include <cvc/ariadne/principal.h> // (data-open, data-load): a sandboxed caller's principal
 #include <cvc/ariadne/requires.h> // requires:, free_heads (what a document needs from its host)
-#include <cvc/ariadne/sandbox.h>  // (data-open): the formats a sandboxed caller may open
+#include <cvc/ariadne/sandbox.h>  // (data-open, data-load): what a sandboxed caller may read
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
 #include <cvc/ariadne/uri.h>           // register_cvc_uri_handler
 #include <cvc/ariadne/uri_http_cache.h> // clear_http_cache (http_cache.clear)
@@ -102,6 +102,11 @@ AppRuntime::AppRuntime(cvc::app &app, std::string prefix, SceneAdapter *scene)
   rt_.set_mount_loader([this](const MountRequest &rq) { return load_mount_checked(rq); });
   // 4.12 (SH14) what a link names, for a mounted document's request.open (app-open) and app-info.
   rt_.set_link_prober([this](const std::string &uri) { return probe_link(uri); });
+  // transfix/libcvc#1683 each application's life, for the host's extensions (its relay).
+  rt_.set_mount_hook([this](const Runtime::MountEvent &e) {
+    for (const MountHook &h : mountHooks_)
+      h(e);
+  });
 }
 
 void AppRuntime::step_world(std::uint64_t n) {
@@ -136,6 +141,8 @@ bool AppRuntime::restart_world_at(double hz) {
 }
 
 bool AppRuntime::restart_world() {
+  // Under the world's lock: a holon's thread steps it otherwise (a host's call between frames).
+  const world_worker::frame_lock held = lock_world();
   app_.world_clock().reset();
   std::vector<std::string> warns;
   bool rebuilt = false;
@@ -153,6 +160,11 @@ bool AppRuntime::restart_world() {
 }
 
 AppRuntime::~AppRuntime() {
+  drainLock_ = {};
+  mountLocks_.clear();
+  stop_world_holon();          // its thread stops before anything else goes
+  stop_mount_holons();         // and the mounted worlds' (OW7g)
+  rt_.set_mount_hook(nullptr); // #1683 the hooks are ours, and go before rt_ closes its mounts
   if (kept_) { // ARIADNE_SHELL.md 4.13 what changed since the last write, while rt_ is whole
     try {
       keep_settings(true);
@@ -211,6 +223,20 @@ bool AppRuntime::idle() const {
         group->sched().has_runnable() || group->sched().has_pending_ingress())
       return false;
   if (!actions.empty()) {
+    if (cvc::state_exec::exec_group *group = rt_.current_group();
+        group && group->sched().has_pending_ingress())
+      return false;
+    if (app_.exec_scheduler().has_pending_ingress())
+      return false;
+  }
+  // Its spawn groups as well (S3b, S3-Q12): their children's messages to the document's channels
+  // (or a `/` key's) cross groups as the action groups' do.
+  if (const std::vector<cvc::state_exec::exec_group *> spawns = rt_.spawn_groups();
+      !spawns.empty()) {
+    for (cvc::state_exec::exec_group *group : spawns)
+      if (group->host().in_flight() != 0 || group->sched().async_calls_in_flight() != 0 ||
+          group->sched().has_runnable() || group->sched().has_pending_ingress())
+        return false;
     if (cvc::state_exec::exec_group *group = rt_.current_group();
         group && group->sched().has_pending_ingress())
       return false;
@@ -648,6 +674,11 @@ void AppRuntime::add_frame_hook(std::function<void()> hook) {
     frameHooks_.push_back(std::move(hook));
 }
 
+void AppRuntime::add_mount_hook(MountHook hook) {
+  if (hook)
+    mountHooks_.push_back(std::move(hook));
+}
+
 ScriptLane &AppRuntime::use_script_engine(std::shared_ptr<ScriptEngine> engine) {
   if (!engine)
     throw std::invalid_argument("AppRuntime::use_script_engine: no engine");
@@ -769,13 +800,18 @@ void AppRuntime::ensure_intrinsics() {
       se::provider_affinity::host_only);
   // 2. (quit [code]), host_proxied: it writes quit_ and exitCode_.
   rt_.add_program_intrinsics(
-      [verbs](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
+      [verbs, rt = &rt_](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
         std::function<void(int)> quit;
         {
           std::lock_guard<std::mutex> lock(verbs->mutex);
           quit = verbs->quit;
         }
         if (quit) {
+          // ARIADNE_SHELL.md 4.9 (SH19) in a mounted application it quits that application
+          quit = [quit, rt, scope = ictx.root_path](int code) {
+            if (!rt->quit_mounted(scope))
+              quit(code);
+          };
           se::builtins::register_fn(env, "quit", [quit](std::span<const se::value_t> args) {
             if (args.size() > 1)
               throw se::dsl_error("TypeError", "quit: expected an optional exit code, got " +
@@ -881,6 +917,11 @@ void AppRuntime::ensure_intrinsics() {
         };
         if (!store || !own_program())
           return;
+        // Where a relative URI it loads resolves (§12): a mounted document's own directory, as its
+        // data: block's do, which the Runtime gave the store as the mount opened; else this one's.
+        std::string base = store->base_of(prefix);
+        if (base.empty())
+          base = doc_dir;
         const std::weak_ptr<DataStore> weak = store;
         const auto text = [](std::span<const se::value_t> a, std::size_t i, const char *fn) {
           const auto *s = i < a.size() ? std::get_if<std::string>(&a[i].v) : nullptr;
@@ -917,9 +958,13 @@ void AppRuntime::ensure_intrinsics() {
             throw se::dsl_error("RuntimeError", std::string(fn) + ": the document has stopped");
           return s;
         };
+        // A sandboxed caller (one granted the verb) loads what its data: block may: a URI it may
+        // read, in a format on the sandbox's list (an empty one, the guide's way to close a
+        // dataset, names none), and the request is a stranger's (DataSpec::sandbox), so what is
+        // fetched is checked too.
         se::builtins::register_fn(
             env, "data-load",
-            [live, text, name, prefix, doc_dir](std::span<const se::value_t> a) -> se::value_t {
+            [app, live, text, name, prefix, base](std::span<const se::value_t> a) -> se::value_t {
               if (a.size() < 2 || a.size() > 4)
                 throw se::dsl_error("TypeError", "data-load: expected NAME URI [AS [PATH]], got " +
                                                      std::to_string(a.size()) + " args");
@@ -930,7 +975,16 @@ void AppRuntime::ensure_intrinsics() {
                 spec.as = text(a, 2, "data-load");
               if (a.size() > 3)
                 spec.path = text(a, 3, "data-load");
-              spec.base = doc_dir;
+              spec.base = base;
+              const ScopePrincipal who = scope_principal(*app, prefix);
+              if (!who.local()) {
+                spec.sandbox = who.principal;
+                std::string why = sandbox_uri_refusal(who, spec.uri, spec.base);
+                if (why.empty() && !spec.uri.empty())
+                  why = sandbox_format_refusal(spec.uri, spec.as);
+                if (!why.empty())
+                  throw se::dsl_error("PermissionError", "data-load: " + why);
+              }
               return se::value_t(live("data-load")->bind(prefix, spec));
             });
         // (data-open NAME FILE [AS]): data.NAME points at a request for a file the user picked
@@ -982,7 +1036,7 @@ void AppRuntime::ensure_intrinsics() {
             });
         se::builtins::register_fn(
             env, "data-generate",
-            [live, text, name, prefix, doc_dir](std::span<const se::value_t> a) -> se::value_t {
+            [live, text, name, prefix, base](std::span<const se::value_t> a) -> se::value_t {
               if (a.size() < 2 || a.size() > 3)
                 throw se::dsl_error("TypeError",
                                     "data-generate: expected NAME GENERATOR [PARAMS], got " +
@@ -991,7 +1045,7 @@ void AppRuntime::ensure_intrinsics() {
               spec.name = name(a, "data-generate");
               spec.generate = text(a, 1, "data-generate");
               spec.params = a.size() > 2 ? text(a, 2, "data-generate") : std::string("{}");
-              spec.base = doc_dir;
+              spec.base = base;
               return se::value_t(live("data-generate")->bind(prefix, spec));
             });
         se::builtins::register_fn(
@@ -1762,8 +1816,10 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
   if (scene_)
     scene_->clear(); // the mounts' scenes too
   forget_mount_scenes();
+  stop_world_holon(); // the world's holon goes before the world does
   worldClock_.reset();
   world_.reset();
+  worldMaxLag_ = 0.0;
   stepKey_.clear();
   restartsKey_.clear();
   pausedKey_.clear();
@@ -1830,6 +1886,7 @@ std::vector<std::string> AppRuntime::load(const std::string &path) {
       std::vector<std::string> warns;
       world_ =
           SceneWorld::from_scene(app_, lr.scene, prefix_, resolve_bind(prefix_, "physics"), &warns);
+      worldMaxLag_ = lr.scene.clock.max_lag; // a holon's (set_world_holon), else kSimCatchup
       if (world_ || lr.scene.clock.present) {
         // A physics world runs on the scene's clock, as if it declared `clock: {}`.
         SceneClock c = lr.scene.clock;
@@ -1903,7 +1960,58 @@ void AppRuntime::drain() {
 
 // The document's half before the app's frame pump: run queued Ariadne actions on this thread,
 // submit them and the residents, and post the frame's ticks (Runtime::drain_begin).
-void AppRuntime::drain_begin() { rt_.drain_begin(); }
+void AppRuntime::drain_begin() {
+  // OW7h: the drain's hold on the world until drain_end() is done: a holon's thread
+  // (set_world_holon) steps it between drains.
+  drainLock_ = lock_world();
+  for (auto &[sub, rm] : mountScenes_) // OW7g: the mounted worlds' holons too
+    if (rm.worker)
+      mountLocks_.push_back(rm.worker->lock());
+  rt_.drain_begin();
+}
+
+void AppRuntime::set_world_external(bool external) {
+  if (external)
+    stop_world_holon(); // the other clock's holon takes the world
+  worldExternal_ = external;
+}
+
+void AppRuntime::set_world_holon(world_holon h) {
+  if (h != worldHolon_) {
+    stop_world_holon(); // made again in the new mode at the next drain
+    stop_mount_holons();
+  }
+  worldHolon_ = h;
+}
+
+void AppRuntime::start_world_holon() {
+  if (worker_ && !worker_->error().empty())
+    return; // drain_end stops the world with the step's error
+  const bool threaded = worldHolon_ == world_holon::thread && world_worker::available();
+  if (worker_ && worker_->threaded() != threaded)
+    stop_world_holon();
+  if (worker_ || workerTried_ || worldHolon_ == world_holon::none || !world_ || worldExternal_)
+    return;
+  workerTried_ = true;
+  world_worker::options o;
+  o.threaded = threaded;
+  if (worldMaxLag_ > 0.0) // the scene's clock: { max_lag }
+    o.max_lag = worldMaxLag_;
+  try {
+    worker_ = std::make_unique<world_worker>(*world_, app_.world_clock(), o);
+    app_.log(2, threaded
+                    ? "ari: the scene's world steps on a thread of its own, in a local holon\n"
+                    : "ari: the scene's world steps in a local holon, on the drain's thread\n");
+  } catch (const std::exception &e) {
+    // No holon for it (no Jolt, a quantum no holon runs at): drain() follows the world itself.
+    app_.log(2, std::string("ari: the scene's world steps in no holon: ") + e.what() + "\n");
+  }
+}
+
+void AppRuntime::stop_world_holon() {
+  worker_.reset(); // a lock it handed out only lets go now
+  workerTried_ = false;
+}
 
 void AppRuntime::drain_end() {
   rt_.drain_end(); // pump a slice (unless app.exec_pump_frame() did) and sweep
@@ -1922,12 +2030,35 @@ void AppRuntime::drain_end() {
   }
   // No adapter: the scene's clock and world run here, on real time (a paused clock with step
   // requests, or lockstep, makes it deterministic).
-  if (worldClock_ && !worldExternal_)
-    worldClock_->drive(-1.0);
+  // A world whose holon's thread has fallen behind holds the clock: it runs slower than its speed,
+  // as a world too heavy for this thread would, rather than further behind (as a drawn host's).
+  if (worldClock_ && !worldExternal_) {
+    if (worker_ && worker_->threaded() && worker_->behind())
+      worldClock_->hold();
+    else
+      worldClock_->drive(-1.0);
+  }
   if (world_) {
     try {
-      if (!worldExternal_) // a holon steps it on its own clock (set_world_external)
+      if (worker_) {
+        // OW7h: its holon takes the steps follow() would (here, or on its thread between drains),
+        // and this thread publishes what it ran.
+        if (!worker_->threaded())
+          worker_->catch_up();
+        if (const std::string failed = worker_->error(); !failed.empty())
+          throw std::runtime_error(failed);
+        world_->publish_due();
+      } else if (!worldExternal_) { // a holon steps it on its own clock (set_world_external)
         world_->follow(app_.world_clock());
+      }
+      // The world's holon, made (or made again in another mode) once the world has been followed
+      // here: anchored on the clock, so the holon takes the steps follow() would from its first.
+      if (!worker_ || worker_->threaded() !=
+                          (worldHolon_ == world_holon::thread && world_worker::available())) {
+        start_world_holon();
+        if (worker_)
+          drainLock_ = lock_world(); // held to the drain's end, as a later drain holds it
+      }
       for (std::string &w : world_->take_warnings()) { // a regenerated world's, a dataset's bodies
         post_warning(w);
         pendingWarnings_.push_back(std::move(w));
@@ -1937,6 +2068,7 @@ void AppRuntime::drain_end() {
       // every frame.
       pendingWarnings_.push_back(std::string("ari: physics stopped: ") + e.what());
       post_warning(pendingWarnings_.back());
+      stop_world_holon();
       world_.reset();
     }
   }
@@ -1949,6 +2081,8 @@ void AppRuntime::drain_end() {
     hook();
   }
   keep_settings(false); // ARIADNE_SHELL.md 4.13 what changed, at most four times a second
+  drainLock_ = {};      // the world's holon may step it now, until the next drain
+  mountLocks_.clear();  // and the mounted worlds' theirs
 }
 
 // ── settings kept across runs (docs/roadmap/ARIADNE_SHELL.md 4.13, SH16) ─────────────────────────
@@ -2268,6 +2402,8 @@ Scene AppRuntime::mount_world_scene(const MountScene &ms, std::vector<std::strin
 }
 
 void AppRuntime::stop_mount_world(const std::string &sub, RealizedMount &rm) {
+  rm.worker.reset(); // its holon before its world (a lock it handed out only lets go now)
+  rm.workerTried = false;
   rm.world.reset(); // it steps on the clock: before the clock
   rm.clock.reset();
   if (rm.clocked)
@@ -2276,19 +2412,38 @@ void AppRuntime::stop_mount_world(const std::string &sub, RealizedMount &rm) {
 }
 
 // Each drain, the worlds of the mounted scenes no adapter draws: drawn nowhere, as every scene is
-// on such a host, so one whose application holds in the background stops stepping (4.4).
+// on such a host, so one whose application holds in the background stops stepping (4.4). OW7g:
+// each in a holon of its own in the runtime's mode (set_world_holon), as the document's own is:
+// stepped here where follow() was, or on its thread between drains, which holds its clock when it
+// falls behind.
 void AppRuntime::drive_mount_worlds() {
+  const bool threaded = worldHolon_ == world_holon::thread && world_worker::available();
   for (auto &[sub, rm] : mountScenes_) {
     if (!rm.clock)
       continue;
-    if (rm.hold)
+    if (rm.hold || (rm.worker && rm.worker->threaded() && rm.worker->behind()))
       rm.clock->hold();
     else
       rm.clock->drive(-1.0);
     if (!rm.world)
       continue;
     try {
-      rm.world->follow(cvc::scene_clock(app_, sub));
+      if (rm.worker) {
+        if (!rm.worker->threaded())
+          rm.worker->catch_up();
+        if (const std::string failed = rm.worker->error(); !failed.empty())
+          throw std::runtime_error(failed);
+        rm.world->publish_due();
+      } else {
+        rm.world->follow(cvc::scene_clock(app_, sub));
+      }
+      // Its holon, made (or made again in another mode) once its world has been followed here:
+      // anchored on its clock, so the holon takes the steps follow() would from its first.
+      if (!rm.worker || rm.worker->threaded() != threaded) {
+        start_mount_holon(sub, rm);
+        if (rm.worker)
+          mountLocks_.push_back(rm.worker->lock()); // held to the drain's end
+      }
       for (std::string &w : rm.world->take_warnings()) {
         post_warning(w);
         pendingWarnings_.push_back(std::move(w));
@@ -2296,9 +2451,52 @@ void AppRuntime::drive_mount_worlds() {
     } catch (const std::exception &e) {
       pendingWarnings_.push_back("ari: physics stopped at '" + sub + "': " + e.what());
       post_warning(pendingWarnings_.back());
+      rm.worker.reset();
       rm.world.reset();
     }
   }
+}
+
+void AppRuntime::start_mount_holon(const std::string &sub, RealizedMount &rm) {
+  if (rm.worker && !rm.worker->error().empty())
+    return; // drive_mount_worlds stops the world with the step's error
+  const bool threaded = worldHolon_ == world_holon::thread && world_worker::available();
+  if (rm.worker && rm.worker->threaded() != threaded) {
+    rm.worker.reset();
+    rm.workerTried = false;
+  }
+  if (rm.worker || rm.workerTried || worldHolon_ == world_holon::none || !rm.world)
+    return;
+  rm.workerTried = true;
+  world_worker::options o;
+  o.threaded = threaded;
+  if (rm.realized && rm.realized->clock.max_lag > 0.0) // its scene's clock: { max_lag }
+    o.max_lag = rm.realized->clock.max_lag;
+  try {
+    rm.worker = std::make_unique<world_worker>(*rm.world, cvc::scene_clock(app_, sub), o);
+    app_.log(2, "ari: the world mounted at '" + sub +
+                    (threaded ? "' steps on a thread of its own, in a local holon\n"
+                              : "' steps in a local holon, on the drain's thread\n"));
+  } catch (const std::exception &e) {
+    app_.log(2, "ari: the world mounted at '" + sub + "' steps in no holon: " + e.what() + "\n");
+  }
+}
+
+void AppRuntime::stop_mount_holons() {
+  for (auto &[sub, rm] : mountScenes_) {
+    rm.worker.reset(); // made again in the new mode at the next drain
+    rm.workerTried = false;
+  }
+}
+
+SceneWorld *AppRuntime::mount_world(const std::string &sub) const {
+  const auto it = mountScenes_.find(sub);
+  return it == mountScenes_.end() ? nullptr : it->second.world.get();
+}
+
+world_worker *AppRuntime::mount_worker(const std::string &sub) const {
+  const auto it = mountScenes_.find(sub);
+  return it == mountScenes_.end() ? nullptr : it->second.worker.get();
 }
 
 void AppRuntime::forget_mount_scenes() {
@@ -2349,6 +2547,8 @@ void AppRuntime::wait_idle() {
   if (cvc::state_exec::exec_group *group = rt_.current_group()) // decides nothing (c-m2)
     group->host().wait_idle();
   for (cvc::state_exec::exec_group *group : rt_.action_groups()) // its action groups' (S3d)
+    group->host().wait_idle();
+  for (cvc::state_exec::exec_group *group : rt_.spawn_groups()) // its spawn groups' (S3b)
     group->host().wait_idle();
   rt_.wait_retired_calls();
 }

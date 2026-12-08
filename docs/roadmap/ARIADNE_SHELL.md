@@ -731,6 +731,43 @@ their own:
   camera) opens nothing; tvision shows the menu as a popup of its own, so a short window does not
   cut it off. `contributes:` came with SH9 (*As built in SH9*, after 4.8).
 
+**Menus by id, groups and keys (SH19c, designed 2026-12-06; 4.9 *The Apps menu as the
+applications' host*).**
+
+- **By id.** A lower-case key under `contributes: menus:` names a menu's `id:`, as
+  `context_menus:` already does; any other key is a title, matched as above. The shell gives two
+  of its menus ids, `help` and `settings`, so an application adds *About nicotina* to the shell's
+  Help without knowing what the shell calls it.
+
+  ```yaml
+  contributes:
+    menus:
+      help:
+        - { menu_item: nicotina guide, on: (open-url "https://..."), group: docs, order: 10 }
+      settings:
+        - { menu_item: Accounts..., on: (state-set "tree.accounts.open" 1), group: accounts }
+  ```
+
+- **Grouped per application.** In a menu found by id, each application's items stay together
+  under its dimmed name, as title-matched items are today, and the groups come in the order the
+  Apps menu lists the applications. Inside a group, items sort by `group:` (as text; items with
+  none come first), then `order:` (a number, 0 by default), then as written. Nothing an
+  application adds is mixed into another application's group or the shell's own items.
+- **Where an item has no home.** With no menu of that id, or without `extend.menubar`, the item
+  goes into the application's own submenu (4.9), as a title-matched one does today.
+- **A menu item's shortcut, `key:`.** It names an action of its document's `keys:` (ARIADNE.md
+  §5.3). The item shows that binding's current key (as the user set it in Controls), and picking
+  it runs the item's own `on:`, or the action's when it has none. The key itself runs the action
+  as `keys:` already does: only while that application (that instance) has the focus and holds
+  `delegate.keys`, and never when the parent binds the key. The shell's reserved keys and the
+  backend's (below) win over it: the loader warns, and the item shows the key dimmed.
+- **The shell's reserved keys.** `Ctrl+Q` quits the shell, from any application. The backends
+  keep their own: F10 (the bar), Alt plus a bar title's letter (tvision), Shift+F10 and the Menu
+  key (the right-click menu), and Escape.
+- **`ariadne.mounted`.** A document mounted in another (`load:` or `mounts:`) reads `1` at its own
+  `ariadne.mounted`, and `0` alone. It is the Runtime's, read-only to programs, so a document can
+  hide what the shell already gives it: nicotina's own *Quit* while it is mounted, for one.
+
 ### 4.8 Changing the shell's settings: `shares:` and `access.settings`
 
 The shell names the settings an application may change in a new top-level block, `shares:`:
@@ -912,6 +949,166 @@ meta:
   pointed at the shell's Apps menu. Each mounted scene draws in a scene window (SH3), so a page
   that opens one document should give it the main view (SH6).
 
+### The Apps menu as the applications' host (SH19, designed 2026-12-06)
+
+**Why.** Every application, nested ones included, is a title of its own in the bar (§5.25). In
+sublevels' shell (cy-pca/sublevels#138) the bar reads `Apps | Settings | sublevels | Hub admin |
+nicotina | tx.wtf | ... | Windows`: it grows with each site nicotina signs in to and with the
+hub's admin console, each nested application stands beside its owner rather than inside it, and
+one application shows in three places (Apps to launch it, its own title for its items and
+commands, *Windows > Applications* to quit it). Joe's ask: applications listed under Apps, each
+with an expandable menu of what its parts supply. The options weighed (one submenu per
+application, the front application's menus swapping into the bar, shared menus with
+contributions) are in transfix/libcvc#1732; the choice is the first, with menus by id (4.7)
+beside it.
+
+**What the bar becomes.** `shell.ari` sets `app_menus: Apps`, and its bar reads
+
+```
+Apps  Settings  Help  Windows                                      [tray]
+Apps      Launcher..., Processes..., —, sublevels ▸, nicotina ▸, —, (opened from elsewhere) ▸
+          sublevels ▸  Hub ▸ ..., Views ▸ ..., Hub admin ▸ ..., —, Bring to front, Permissions...,
+                       Restart sublevels, Quit sublevels, Close sublevels
+          nicotina ▸   Sign in to another site, Sign out of every site, —,
+                       tx.wtf ▸ (Home ... Sign out, —, Restart tx.wtf, Quit tx.wtf),
+                       thistledown ▸ ..., —, Bring to front, Permissions..., Restart nicotina,
+                       Quit nicotina, Close nicotina
+Settings  Shell settings..., then arigl's host items (Controls..., Show clock, ...), then the
+          applications' contributed items by id, grouped
+Help      the applications' contributed items by id, grouped
+Windows   the shell's windows, then a group per application
+```
+
+**Placement, `app_menus:`.** A top-level key of the outermost document, like `windows_menu:`:
+
+- `bar` (the default): each top-level application is a title of the bar, after the document's
+  menus, as today. Nesting (below) applies here too, so a nested application is no longer a title
+  of its own.
+- `false`: no application menus (their commands are still in *Windows > Applications*).
+- a title (`Apps`): the applications are submenus of that menu of the document's bar, which is
+  made after the bar's menus when the bar has none. They go where its `- app_menus` entry stands,
+  else after its items.
+- In that menu, `app_menu:` places one application by its mount id, `app: <id>`, a key or an
+  expression (`shell.catalog.{i}.id`). While it runs it is that application's submenu, titled by
+  the item's label and drawn with its `icon:`; while it does not, it is a plain item running the
+  item's `on:` (the catalog's *open*). `- app_menus` then lists only the applications no
+  `app_menu:` above it placed. `shell.ari`'s catalog rows become `app_menu:` rows, so the catalog keeps its
+  order and its icons, and an open entry is reached in one step.
+
+**Nesting.** An application whose scope lies inside another's is drawn inside its parent's
+submenu, never at the top, in every placement, `bar` included. A repeated mount's instances are
+its parent's too, shaped by the `load:`'s new `menu:` key:
+
+- `submenu` (the default): a submenu per instance, titled by its name;
+- `inline`: the instance's entries straight in the parent's submenu (for a mount that only ever
+  has one instance);
+- `none`: no menu (a component whose menus its host draws itself). The instance's windows stay in
+  the Windows menu.
+
+**Names** are unique among siblings, not across the tree: two sites under nicotina are
+`tx.wtf` and `tx.wtf 2`, and a `tx.wtf` under another parent keeps its name. `ariadne.apps.*`
+keeps its keys (by scope) and adds `.parent` (the parent application's key, `""` at the top).
+
+**An application's submenu**, in this order:
+
+1. its menu marked `role: app` (`- menu: nicotina` with `role: app`), its items spliced in, so
+   there is no `nicotina ▸ nicotina ▸`. Only `role: app` splices: a menu titled like its
+   application is an ordinary submenu. Alone, a `role: app` menu is an ordinary menu of its bar.
+2. its other bar entries, as submenus, in the order written;
+3. the menus it contributes that have no home (4.7), as today;
+4. its nested applications and instances, in tree and instance order;
+5. a separator, then the commands: *Bring to front* (raises its windows; `(app-focus)`), *Show in
+   the main view* or *Show in a window* (4.4), its badge (4.12), *Permissions...*, *Restart*,
+   *Quit*, and *Close* for a `mounts:` entry. An instance has no *Close* (it closes with its
+   parent's repeat).
+
+`visible_when:` and `enabled_when:` work on everything in it as today, evaluated in the
+application's scope, so sublevels' admin item reads `me.admin` in its own state.
+
+**Quit from inside an application.** A mounted document's `on: quit` and `(quit)` quit that
+application, the innermost one around the action's scope, as its *Quit* command does; they never
+close the shell. The exit code is dropped. Before SH19 they reached the host's `quit` handler,
+`AppRuntime::request_close`, which ended the whole shell (checked on master ae7c6fa86: the bare
+event passes `bare_event_allowed` for a `local` principal and runs the handler `register_quit`
+installs).
+
+**The Windows menu** (ARIADNE.md §5.9) lists the outer document's windows first, then a group per
+running application, in the Apps menu's order, under a dimmed header with its name. A nested
+application's or an instance's group is headed by its path (`nicotina › tx.wtf`), in place of
+today's "tx.wtf: Sign in" prefix. *Windows > Applications* is left out when `app_menus` names a
+menu, since the Apps menu holds the same thing; it stays in `bar` mode.
+
+**The shell's own menus.** The shell owns Settings and Help, and no File or Edit:
+
+- **Settings** (`id: settings`) holds *Shell settings...* (the Apps menu's *Settings...* moves
+  here). A host's own Settings menu (arigl's: Controls..., Show clock, ...) joins it by title, as
+  `add_host_menus` merges a host menu into a document menu of the same title today, so there is
+  one Settings.
+- **Help** (`id: help`) holds what the applications add to `help` (4.7), grouped per application.
+
+**Backends.**
+
+- **ImGui** (arigl, arigl-web) cascades submenus with `BeginMenu` already.
+- **tvision** builds a `TSubMenu` per submenu already (`menu_items_of` recurses), and fewer bar
+  titles mean fewer Alt-letter clashes.
+- **FTXUI** draws a submenu today as an always-open list under a "Title ▸" header. SH19b makes
+  it cascade: in a dropdown, Right or Enter on a submenu opens it as a popup beside its item, Left
+  or Escape closes it, as the right-click menu's depth (`ctx_depth`) already does. A narrow
+  terminal opens it over its parent, left-aligned.
+
+**Compatibility.** `menubar:` is still the declaration; an application changes nothing to be
+hosted. Without `app_menus:` a document's bar is today's, except that nested applications nest.
+Title-matched `contributes: menus:` keeps working. sublevels and nicotina need no change; they
+can bump `min_libcvc` to take `role: app`, `menu:`, `key:` and `ariadne.mounted`.
+
+**As built in SH19a** (ARIADNE.md §5.25): `WindowsMenuPlan::App::parent`, worked out each frame
+by `plan_frame_apps` (the innermost other application whose scope holds its scope), names made
+unique among siblings there; `emit_app_menus` pushes the top-level applications, and `app_menu`
+draws one: `emit_app_bar` (the `role: app` menu's items spliced first, `Widget::app_role`, then the
+bar's other entries), its contributed menus, `push_app_menus` for its children, then under a
+separator `app_commands`, which starts with *Bring to front* (the `front:` event: its open windows
+raised, and the focus when it takes input). A mounted document's bare `quit` event is turned into
+its innermost application's quit in `drain_begin`, and its `(quit)` into `Runtime::quit_mounted`,
+taken in `take_app_requests`. `ariadne.apps.<key>.parent` is mirrored.
+
+**As built in SH19b** (ARIADNE.md §5.9, §5.25): `Kind::AppMenus` (the top-level setting, read by
+`plan_windows_menu` into `WindowsMenuPlan::app_menus`, and the `- app_menus` entry) and
+`Kind::AppMenu` (`app_menu:`, its mount id in `bind`); `emit_app_menus` draws nothing in the bar
+for a title, makes the menu after the bar's menus when the bar has none, and otherwise the
+document's menu of that title draws them (`emit_hosted_apps`) after its items or at its entry,
+leaving out the ones a row placed this frame (`apps_placed_`). A row's icon goes through
+`Backend::begin_menu_with` (ImGui: `BeginMenuEx`'s icon column, as `menu_item_with` uses
+`MenuItemEx`'s). `Widget::mount_menu` is a `load:`'s `menu:`. `emit_windows_menu_items` groups by
+`innermost_app`, with `RepeatedWindow::own_title` for an instance's windows. FTXUI's
+`Frame::Type::SubMenu`, `open_subs` and `flush_sub_popups` cascade a dropdown's submenus.
+`shell.ari` sets `app_menus: Apps`, writes each catalog entry's mount id at
+`shell.catalog.<i>.id` for its `app_menu:` row, lists the applications from elsewhere as rows too,
+and has a Settings menu holding *Shell settings...* (arigl's host Settings joins it by title).
+`apps/counter.ari`'s menu is `role: app`. Not done: the arigl-web smoke's click through Apps ›
+app › item (the page drives no ImGui menu yet); `cvcgl_ariadne_shell_apps` does it natively
+(Apps › Clip planes › Close). The rest of this section is SH19c.
+
+**Later (SH19d, optional).** `app_menus: { in: Apps, front: bar }` adds the front application's
+submenu as one more bar title, marked, and the application with the focus is listed first and
+marked in Apps (4.9's first list).
+
+**Tests.**
+
+- `ari snapshot` goldens of the bar line, FTXUI and tvision: `shell.ari` on a catalog with two
+  applications, one of them a repeated mount, reads `Apps  Settings  Help  Windows` and its tray;
+  `apps_demo.ari` (no `app_menus:`) reads today's line.
+- `ariadne_runtime_test`, on the recording backend's menu tree: Apps ▸ app ▸ instance ▸ item; a
+  nested application under its parent (in `bar` mode too); `role: app` spliced and a same-titled
+  menu not; the commands last; names unique among siblings; `menu: inline` and `none`;
+  `app_menu:` placing a catalog entry, and its plain item while closed; `visible_when` hiding an
+  item; a withdrawn `extend.menubar` moving items; a `help` item grouped and sorted; `key:` shown,
+  live only while focused, a reserved key warned and dimmed; `ariadne.mounted`; a mounted
+  document's `on: quit` quitting it alone; the grouped Windows menu without *Applications*.
+- `ari_run_shell_ftxui` and `ari_run_shell_tvision` (tmux): F10, Apps, an application, an item
+  runs; on FTXUI the submenu opens beside its item.
+- The arigl-web smoke: the shell with two catalog applications, a click on Apps › app › item
+  changes its state, and a window raised from its application's group in Windows.
+
 ### 4.10 The Processes view
 
 - **Rows say whose process it is.** `(ps)` and `(inspect)` rows get `scope`: the process's chroot
@@ -1089,6 +1286,19 @@ shell hosts nicotina beside any other application, remote or not.
   mount (`set_principal_check`). `shell.ari` takes them from a catalog entry's `net_policy`,
   `credential_store` and `e2ee_store` (paths relative to the catalog), and opens such an entry
   under its slug with them and its catalog flag written first, so it opens as `local`.
+- **A relay per principal** (transfix/libcvc#1683, libcvc 4.0.13; ARIADNE.md §9.8.3). A mounted
+  application's `relay:` block is joined as it opens (`Runtime::set_mount_hook`, AppRuntime's
+  `add_mount_hook`; `attach_relay`'s pool in
+  [`relay_session.h`](../../inc/cvc/ariadne/conference/relay_session.h)). The choice between one
+  connection and one per mount follows the credentials: a connection is shared by the
+  applications whose principal, principal's network (`net_policy`, `credential_store`), relay,
+  room, CA and token or credential are the same. So `local` catalog applications share the
+  document's connection, or each other's, and are one participant to the relay (sublevels' hub
+  and nicotina under one `txwtf.<host>` sign-in); a local application with a store of its own, or
+  another token, has its own; a sandboxed one always has its own, with its principal's
+  credentials and allowlist, never the host's flags or `env:`/`file:` secrets. Each
+  application's mirrors are linked under its own scope, its `relay.status` is its own, and
+  `room-call` finds its connection by the caller's scope (`room_call_client::for_scope`).
 - **Left for later**: `data:` entries still read over the launcher's allowlist into the one shared
   store (with SH12/SH13's fetching). Keeping a sandboxed program off the other global `#` channels
   is SH12's.
@@ -1126,7 +1336,9 @@ mounts or loads in turn):
   origin and fetched set (`files_root`, SH13's), `cvc://` and `cvcpkg://`; `file://`, `state://`,
   another origin and a path outside are refused. A nested mount's URI must pass its sandboxed
   parent's check first. A refused `load:` is an empty group with the reason in its warnings; a
-  refused `import:` is skipped with a warning.
+  refused `import:` is skipped with a warning. A granted `(data-load)` is checked as a `data:`
+  entry is, for place and format, at the call (a `PermissionError`), and its request is a
+  stranger's (`DataSpec::sandbox`), so what is fetched is checked too.
 - **Formats.** `sandbox_formats()` is the list above, by extension and the data decoders that may
   read each. Before a sandboxed mount runs anything, its `data:` entries and its scene's files
   (`source: { file }`, an SDF's mesh, a material's texture, an asset's source), its own and its
@@ -1981,17 +2193,20 @@ ship drawn under the UI.
 | SH16 | The shell's settings saved across runs (4.13): a document's top-level `saved:` (`shell.ari`: `saved: [shell.settings]`); the owner-only file natively (the credential store's writer, refused when another user owns it or others can write it, on POSIX and Windows), the page's `localStorage` in the browser; with them each application's record under its principal and document: remembered answers (*Remember* in the asking dialog and *Permissions...*), its budget, its settings pages' values; `ari run` and `arigl` keep them (`--no-saved-settings`, `--settings-dir`) | settings survive a restart, back before `init:`; a file another user can write is refused and not written over; an application's record comes back as it opens, and not for another document at its id; two apps keep apart; the browser keeps them across a reload (two node processes on one `--localstorage-file`) |
 | SH17 | Sandboxed applications out of the process: each application of a `remote:` (or `file:`) principal, that is each top-level mount, in a process of its own, talking to the shell over a state transport. Its DSL processes start there when the mount opens; they are not moved there (decision 13 as amended, SH17-Q1). state_exec's migration (pause, serialize, send, resume; STATE_EXEC_DEVELOPER_GUIDE.md section 9) is used only to move an application already running in the shell out (SH17f). Design: [ARIADNE_SHELL_SH17.md](ARIADNE_SHELL_SH17.md) (phases SH17a-SH17g; its decisions approved by Joe 2026-11-30). SH17a (`ari-sandbox`, its launcher and its life; the slot's `processes:`) is built (that doc's 5.1), and SH17b (the pipe's `Frame` wire, `state_transport_pipe`, the application's state across it through the `mount_write_gate`; without protobuf, in process and *not isolated*) (5.2) | set by its design (that doc's section 5) |
 | SH18 | Application settings (4.14): `main_window:` and `MainWindow` (scene, image, video, colour, gradient; cover, contain, fill, tile, centre), `Backend::draw_main_window` (ImGui, the terminals), `SceneAdapter::show_main_view`; `front:`, `(app-request-view)` and the `override` gate (never, ask, always); `contributes: settings:` and `app_settings:`; `shell.ari`'s *Main window* page and its own scene | runtime: the settings round-trip through the state tree (written, read back, copied leaf by leaf to a fresh app, read the same), the literal block's defaults under a bound subtree, a mounted document's block ignored; each kind handed to the backend as written, the picture once loaded, the video's frame; the gate: no token refused, `never` refused, `always` granted, `ask` posts once and Allow grants, `never` sends a requested front application back and leaves one the user put there; an application's page listed while it runs, in its scope, in `main_window` only while it is in front, and gone after Close, Quit and a withdrawn `extend.settings`, its values kept for reopening; cvcGL: each kind's pixels in the main window (a colour, a gradient at 0, 90 and 135 degrees, a picture in each fit, a video frame), the main view not drawn under them; without GL: each kind's fallback on a terminal and none without colour, FTXUI's cells and tvision's desktop for each kind it draws, the real `shell.ari` in FTXUI with its Settings window and an application's page |
+| SH19 | The Apps menu as the applications' host (4.9, *The Apps menu as the applications' host*; 4.7, *Menus by id*). SH19a: nesting by parent application in every placement, names unique among siblings, `role: app` spliced, the commands last, a mounted document's `quit` quitting it alone. SH19b: `app_menus:`, `app_menu:` and `- app_menus`; `shell.ari`'s Apps-hosted menus and its Settings menu; the Windows menu grouped per application, *Applications* dropped under `app_menus`; a `load:`'s `menu:`; FTXUI's cascading submenus. SH19c: `contributes: menus:` by id with `group:` and `order:`; `shell.ari`'s Help; a menu item's `key:` and the reserved keys; `ariadne.mounted`. SH19d (optional, later): the front application's title | set by 4.9's *Tests*: bar-line goldens in FTXUI and tvision with and without `app_menus`; `ariadne_runtime_test` on the menu tree; the shell's tmux runs through Apps › app › item; the arigl-web smoke |
 
 SH11 comes before SH12 to SH15, and before the shell hosts nicotina beside any other
 application. SH13 needs SH1; SH14 needs SH7 and SH13; SH15 needs all of them and SH3. SH16 can
 follow SH14 at any time. SH17 is on the roadmap: the in-process sandbox is enough to ship the
 golden natively (decision 13). SH18 needs SH7 (`request.main_view`, `extend.settings`); it takes
 `front:` and `(app-request-view)` from SH6's list and the `settings:` part of SH9's
-`contributes:`, so SH6 builds on its gate and SH9 on its pages. SH16 saves what SH18 adds.
+`contributes:`, so SH6 builds on its gate and SH9 on its pages. SH16 saves what SH18 adds. SH19 needs SH9 (`contributes:`) and SH10 (the Apps menu); its parts
+go in order, SH19a, SH19b, SH19c, each a PR of its own.
 
 The closed `.ari` schema (transfix/libcvc#1464, open) learns the new keys (`mounts:`, `front:`,
 `grants:`, `argv:`, `contributes:`, `shares:`, `context_menu:`, and the `net.origin` form of a
-`requires:` entry) in the phase that adds each.
+`requires:` entry; SH19's `app_menus:`, `app_menu:`, a menu's `role:`, a `load:`'s `menu:`, a
+menu item's `key:`, and `group:` and `order:` on a contributed item) in the phase that adds each.
 
 ## 6. Decisions and open questions
 
@@ -2035,6 +2250,22 @@ The closed `.ari` schema (transfix/libcvc#1464, open) learns the new keys (`moun
 15. The user sets whether an application may take over the main window (4.14).
 16. An application adds its own options when it loads, above all one that takes over the main
     window (4.14).
+
+**Decided (Joe, 2026-12-06, SH19; 4.7, 4.9):**
+
+17. A nested application (a mount inside an application, a repeated mount's instances) is drawn
+    inside its parent's submenu, in today's `bar` placement too.
+18. No top-level title for the front application for now; it is SH19d, optional.
+19. An application's menu is spliced into its submenu only when it is marked `role: app`, never
+    by its title alone.
+20. *Windows > Applications* goes when Apps hosts the applications. The Windows menu is grouped
+    per application.
+21. The shell owns Settings and Help, and no File or Edit. arigl's host Settings merges into the
+    shell's Settings by title.
+22. Menu items show their shortcuts. The shell reserves Ctrl+Q everywhere. An application's item
+    key is live only while that application has the focus; the shell's and the backend's
+    reserved keys win, with a warning.
+23. A mounted application's Quit quits that application, never the shell.
 
 **Still open:**
 

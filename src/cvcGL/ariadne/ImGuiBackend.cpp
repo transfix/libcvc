@@ -201,6 +201,372 @@ bool row_splitter(float thickness, float *a, float *b, float min_a, float min_b,
   bb.Max = ImVec2(bb.Min.x + long_axis, bb.Min.y + thickness);
   return ImGui::SplitterBehavior(bb, id, ImGuiAxis_Y, a, b, min_a, min_b, 0.0f);
 }
+
+// §5.9 whether a press on window W's body moves it, as ImGui decides at the end of its frame
+// (UpdateMouseMovingWindowEndFrame): a window with no title bar, or one whose body moves it
+// (ImGuiWindowBgClickFlags_Move: cvc::gl::ui::DragWindowAnywhere, `drag_anywhere:`), unless it may
+// not move at all.
+bool body_moves_window(const ImGuiWindow *w) {
+  const ImGuiWindow *root = w->RootWindow ? w->RootWindow : w;
+  if ((w->Flags & ImGuiWindowFlags_NoMove) || (root->Flags & ImGuiWindowFlags_NoMove))
+    return false;
+  return (w->BgClickFlags & ImGuiWindowBgClickFlags_Move) ||
+         (root->Flags & ImGuiWindowFlags_NoTitleBar);
+}
+
+// §5.28 a part of a text selected in place, as on a web page: a drag over a text, a rich text or a
+// text view selects from where it was pressed to where the pointer is; a double click selects a
+// word, a triple click all of it, and Shift with a click moves the selection's end. Ctrl+C (Cmd+C
+// on a Mac) copies it, as does Copy in the text's context menu, and Ctrl+A after a click in a text
+// selects all of it. A press anywhere else clears it. One at a time, held by its item's id: the
+// text's place among the texts drawn under the same id stack this frame, as its context menu's.
+//
+// A drag selects only where nothing else takes the press: not a link, a button or a clickable group
+// around the text, which take it first (ImGui's hovered or active item), not a window whose body
+// moves it (body_moves_window), and not a finger, whose drag scrolls (TouchScroll) and whose long
+// press opens the menu. The text draws as it always did; the selection's highlight goes under it,
+// in a channel of its own (ImDrawListSplitter), only for the item that has one, so a frame with no
+// selection draws what it always drew.
+struct TextSelection {
+  // Where one row of a text's bytes [b, e) is drawn: from x0, on [y0, y1). A picture (w >= 0) is
+  // all or nothing, w wide; text is measured in `font` at `size`.
+  struct Seg {
+    std::size_t b = 0, e = 0;
+    float x0 = 0.0f, y0 = 0.0f, y1 = 0.0f;
+    float w = -1.0f;
+    ImFont *font = nullptr;
+    float size = 0.0f;
+  };
+  // An item's text and its rows, in order.
+  struct Layout {
+    const char *text = nullptr;
+    std::vector<Seg> segs;
+
+    // The bytes [b, e) of `text` drawn from AT as ImGui's TextUnformatted draws them in the current
+    // font: a row per line, wrapped at WRAP px (<= 0: not), rows LH apart.
+    void add_text(std::size_t b, std::size_t e, ImVec2 at, float wrap, float lh) {
+      ImFont *font = ImGui::GetFont();
+      const float size = ImGui::GetFontSize();
+      const char *s = text + b, *end = text + e;
+      for (float y = at.y;; y += lh) {
+        const char *next = end;
+        if (s < end)
+          ImFontCalcTextSizeEx(font, size, FLT_MAX, wrap, s, end, end, &next, nullptr,
+                               ImDrawTextFlags_StopOnNewLine);
+        // The row's own bytes: less its line break, and the blanks a wrap skips after it.
+        const char *shown = next;
+        if (shown > s && shown[-1] == '\n')
+          --shown;
+        while (shown > s && (shown[-1] == '\r' || ImCharIsBlankA(shown[-1])))
+          --shown;
+        Seg g;
+        g.b = static_cast<std::size_t>(s - text);
+        g.e = static_cast<std::size_t>(shown - text);
+        g.x0 = at.x;
+        g.y0 = y;
+        g.y1 = y + lh;
+        g.font = font;
+        g.size = size;
+        segs.push_back(g);
+        if (next >= end || next <= s) {
+          if (next > s && next[-1] == '\n') { // a last line break: an empty row after it
+            g.b = g.e = e;
+            g.y0 = y + lh;
+            g.y1 = y + 2.0f * lh;
+            segs.push_back(g);
+          }
+          return;
+        }
+        s = next;
+      }
+    }
+    // A picture drawn at AT, W wide, standing for bytes [b, e) (its :shortcode:).
+    void add_picture(std::size_t b, std::size_t e, ImVec2 at, float w, float lh) {
+      Seg g;
+      g.b = b;
+      g.e = e;
+      g.x0 = at.x;
+      g.y0 = at.y;
+      g.y1 = at.y + lh;
+      g.w = w;
+      segs.push_back(g);
+    }
+
+    float width(const Seg &g, std::size_t from, std::size_t to) const {
+      if (to <= from)
+        return 0.0f;
+      if (g.w >= 0.0f)
+        return g.w;
+      return g.font->CalcTextSizeA(g.size, FLT_MAX, 0.0f, text + from, text + to).x;
+    }
+    float x_at(const Seg &g, std::size_t k) const { return g.x0 + width(g, g.b, k); }
+    bool row_ends(std::size_t i) const {
+      return i + 1 >= segs.size() || segs[i + 1].y0 != segs[i].y0;
+    }
+
+    // The byte boundary nearest the pointer P: on the row under it (the first row above it before
+    // the text, the last after it), the boundary nearest its x.
+    std::size_t hit(ImVec2 p) const {
+      if (segs.empty())
+        return 0;
+      if (p.y < segs.front().y0)
+        return segs.front().b;
+      std::size_t i = 0;
+      while (i < segs.size() && p.y >= segs[i].y1)
+        ++i;
+      if (i == segs.size())
+        return segs.back().e;
+      for (const float row = segs[i].y0; i < segs.size() && segs[i].y0 == row; ++i) {
+        const Seg &g = segs[i];
+        if (p.x < g.x0)
+          return g.b;
+        if (g.w >= 0.0f) {
+          if (p.x < g.x0 + g.w)
+            return p.x < g.x0 + 0.5f * g.w ? g.b : g.e;
+          if (!row_ends(i))
+            continue;
+          return g.e;
+        }
+        float x = g.x0;
+        for (const char *c = text + g.b, *end = text + g.e; c < end;) {
+          unsigned int ch = static_cast<unsigned int>(*c);
+          const int n = ch < 0x80 ? 1 : ImTextCharFromUtf8(&ch, c, end);
+          const float adv = g.font->CalcTextSizeA(g.size, FLT_MAX, 0.0f, c, c + n).x;
+          if (p.x < x + 0.5f * adv)
+            return static_cast<std::size_t>(c - text);
+          x += adv;
+          c += n;
+        }
+        if (row_ends(i) || p.x < x)
+          return g.e;
+      }
+      return segs.back().e;
+    }
+
+    // The selection [lo, hi)'s highlight, in COL: over each row's selected bytes, and a space's
+    // width past a row whose line break (or the blank a wrap skipped) is selected too.
+    void highlight(ImDrawList *dl, std::size_t lo, std::size_t hi, ImU32 col) const {
+      for (std::size_t i = 0; i < segs.size(); ++i) {
+        const Seg &g = segs[i];
+        if (hi < g.b || lo > g.e)
+          continue;
+        const std::size_t a = ImMax(lo, g.b), z = ImMin(hi, g.e);
+        const bool past = hi > g.e && row_ends(i) && i + 1 < segs.size();
+        if (z <= a && !past)
+          continue;
+        float x1 = x_at(g, a), x2 = x_at(g, z);
+        if (past)
+          x2 += g.font ? g.font->CalcTextSizeA(g.size, FLT_MAX, 0.0f, " ").x : 0.0f;
+        dl->AddRectFilled(ImVec2(x1, g.y0), ImVec2(x2, g.y1), col);
+      }
+    }
+  };
+
+  // One text being drawn: its id, and while it holds the selection, its draw list split in two
+  // (the text in channel 1, the highlight under it in channel 0). `want`: its layout may be asked
+  // for (it holds the selection, or the mouse was pressed this frame), so a caller with a layout to
+  // gather (a line of runs) gathers it.
+  struct Item {
+    ImGuiID id = 0;
+    bool want = false;
+    ImDrawList *dl = nullptr;
+    std::unique_ptr<ImDrawListSplitter> split;
+  };
+
+  // The selection: its item (0: none) and that item's window, its two ends in bytes of the item's
+  // text (anchor where it began, caret where the pointer took it), whether a drag is moving the
+  // caret, and as of the item's last draw, its text's size and the selected text.
+  ImGuiID item = 0;
+  ImGuiWindow *window = nullptr;
+  std::size_t anchor = 0, caret = 0, size = 0;
+  bool dragging = false;
+  std::string chosen;
+  int drawn = -1;
+
+  // This frame's text under the pointer where a press would select, its window, its size and, on a
+  // press, the boundary under the pointer and the word around it.
+  ImGuiID under = 0;
+  ImGuiWindow *under_win = nullptr;
+  std::size_t under_size = 0, under_at = 0, word_b = 0, word_e = 0;
+
+  // The texts drawn this frame, per id-stack key: each one's place among them. `ended`: the id
+  // end_item last saw, until the next text begins (part_of_last).
+  int frame = -1;
+  std::unordered_map<ImGuiID, int> seen;
+  ImGuiID ended = 0;
+
+  bool has() const { return item != 0 && anchor != caret; }
+  std::size_t lo() const { return ImMin(anchor, caret); }
+  std::size_t hi() const { return ImMax(anchor, caret); }
+  void clear() {
+    item = 0;
+    window = nullptr;
+    anchor = caret = size = 0;
+    dragging = false;
+    chosen.clear();
+  }
+
+  Item begin_item() {
+    if (frame != ImGui::GetFrameCount()) {
+      frame = ImGui::GetFrameCount();
+      seen.clear();
+    }
+    const ImGuiID key = ImGui::GetID("##cvc.sel");
+    const int nth = seen[key]++;
+    Item it;
+    it.id = ImHashData(&nth, sizeof nth, key);
+    ended = 0;
+    const ImGuiIO &io = ImGui::GetIO();
+    it.want = it.id == item || (ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+                                io.MouseSource != ImGuiMouseSource_TouchScreen);
+    if (it.id == item) {
+      it.dl = ImGui::GetWindowDrawList();
+      it.split = std::make_unique<ImDrawListSplitter>();
+      it.split->Split(it.dl, 2);
+      it.split->SetCurrentChannel(it.dl, 1);
+    }
+    return it;
+  }
+
+  // After the text of IT is drawn, over BB, showing TEXT (N bytes): LAY(Layout &) gives its rows
+  // when they are needed.
+  template <class Lay>
+  void end_item(Item &it, const ImRect &bb, const char *text, std::size_t n, Lay &&lay) {
+    ImGuiContext &g = *GImGui;
+    ImGuiWindow *win = g.CurrentWindow;
+    const ImGuiIO &io = g.IO;
+    ended = it.id;
+    Layout L;
+    L.text = text;
+    bool laid = false;
+    const auto layout = [&]() -> const Layout & {
+      if (!laid)
+        lay(L);
+      laid = true;
+      return L;
+    };
+    if (!win->SkipItems && io.MouseSource != ImGuiMouseSource_TouchScreen &&
+        !body_moves_window(win) && ImGui::IsWindowHovered() &&
+        ImGui::IsMouseHoveringRect(bb.Min, bb.Max)) {
+      under = it.id;
+      under_win = win;
+      under_size = n;
+      if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        under_at = layout().hit(io.MousePos);
+        word(text, n, under_at);
+      }
+    }
+    if (it.id != item)
+      return;
+    window = win;
+    drawn = ImGui::GetFrameCount();
+    size = n;
+    if (dragging) {
+      if (g.ActiveId == item && io.MouseDown[ImGuiMouseButton_Left]) {
+        ImGui::KeepAliveID(item);
+        caret = layout().hit(io.MousePos);
+      } else {
+        dragging = false;
+        if (g.ActiveId == item)
+          ImGui::ClearActiveID();
+      }
+    }
+    anchor = ImMin(anchor, n);
+    caret = ImMin(caret, n);
+    if (has()) {
+      chosen.assign(text + lo(), hi() - lo());
+      if (it.split && !win->SkipItems) {
+        it.split->SetCurrentChannel(it.dl, 0);
+        layout().highlight(it.dl, lo(), hi(), ImGui::GetColorU32(ImGuiCol_TextSelectedBg));
+      }
+    } else {
+      chosen.clear();
+    }
+    if (it.split)
+      it.split->Merge(it.dl);
+    it.split.reset();
+  }
+
+  // What the text end_item just finished has selected, for its context menu's Copy: null when it
+  // has nothing selected, or another text began since.
+  const std::string *part_of_last() const {
+    return ended != 0 && ended == item && has() ? &chosen : nullptr;
+  }
+
+  // The word around byte AT of TEXT (N bytes): letters, digits, '_' and every non-ASCII byte; a
+  // byte of anything else is a word of its own.
+  void word(const char *text, std::size_t n, std::size_t at) {
+    const auto in_word = [&](std::size_t i) {
+      const unsigned char c = static_cast<unsigned char>(text[i]);
+      return c >= 0x80 || c == '_' || (c >= '0' && c <= '9') ||
+             ((c | 0x20) >= 'a' && (c | 0x20) <= 'z');
+    };
+    word_b = word_e = ImMin(at, n);
+    if (word_b < n && !in_word(word_b)) {
+      word_e = word_b + 1;
+      while (word_e < n && (static_cast<unsigned char>(text[word_e]) & 0xC0) == 0x80)
+        ++word_e; // the rest of its UTF-8 sequence
+      return;
+    }
+    while (word_b > 0 && in_word(word_b - 1))
+      --word_b;
+    while (word_e < n && in_word(word_e))
+      ++word_e;
+  }
+
+  // At the end of the frame, after every text and before ImGui ends the frame (where a press on a
+  // window's body would focus it, or move it): a press on a text no item took begins a selection;
+  // any other press clears it. The keys, and the I-beam over a text a press would select.
+  void end_frame() {
+    ImGuiContext &g = *GImGui;
+    const ImGuiIO &io = g.IO;
+    if (dragging && g.ActiveId != item)
+      dragging = false; // its item is gone, and ImGui let its drag go
+    const bool recent = item != 0 && drawn >= ImGui::GetFrameCount() - 1;
+    if (recent && (g.ActiveId == 0 || g.ActiveId == item) && !io.WantTextInput) {
+      if (has() && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_C))
+        ImGui::SetClipboardText(chosen.c_str());
+      if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_A)) {
+        anchor = 0;
+        caret = size;
+      }
+    }
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+      if (under != 0 && g.ActiveId == 0 && g.HoveredId == 0 && g.HoveredWindow == under_win) {
+        const bool extend = io.KeyShift && under == item;
+        if (under != item)
+          chosen.clear();
+        item = under;
+        window = under_win;
+        size = under_size;
+        drawn = ImGui::GetFrameCount();
+        const int clicks = io.MouseClickedCount[ImGuiMouseButton_Left];
+        if (extend) {
+          caret = under_at;
+        } else if (clicks == 2) {
+          anchor = word_b;
+          caret = word_e;
+        } else if (clicks >= 3) {
+          anchor = 0;
+          caret = under_size;
+        } else {
+          anchor = caret = under_at;
+        }
+        dragging = true;
+        ImGui::SetActiveID(item, window); // the press is the text's: ImGui doesn't move the window
+        ImGui::FocusWindow(window);       // ... and it comes to the front, as a click on it does
+      } else {
+        clear();
+      }
+    }
+    if (under != 0 && g.HoveredId == 0 && (g.ActiveId == 0 || g.ActiveId == item))
+      ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+    else if (dragging && g.ActiveId == item)
+      ImGui::SetMouseCursor(ImGuiMouseCursor_TextInput);
+    under = 0;
+    under_win = nullptr;
+  }
+};
 } // namespace
 #endif
 
@@ -273,6 +639,7 @@ struct ImGuiBackend::ContextMenus {
   Kind kind = Kind::Text;
   std::string copy; // Copy's: a text's; a text view's line under the pointer; a selection's
   std::string all;  // Select text's (a text view's Copy all's too)
+  std::string part; // a text's or a text view's part selected in place (TextSelection), if any
   // A field's: its id, text and selection [a, b) when the menu opened, whether it is a password's,
   // and where it is (a refused Paste's hint goes under it).
   ImGuiID field = 0;
@@ -317,6 +684,9 @@ struct ImGuiBackend::ContextMenus {
   // The texts drawn this frame, per id-stack key: each one's place among them (text_id).
   int frame = -1;
   std::unordered_map<ImGuiID, int> seen;
+
+  // A part of a text selected in place, with a drag.
+  TextSelection sel;
 
   ImGuiBackend *be = nullptr; // its context_item_drawn
 
@@ -451,6 +821,8 @@ struct ImGuiBackend::ContextMenus {
       break;
     }
     case Kind::TextView:
+      if (!part.empty()) // the part selected in it
+        copy_item("Copy", (m + "C").c_str(), part, true);
       if (!copy.empty())
         copy_item("Copy line", nullptr, copy, true);
       copy_item("Copy all", nullptr, all, !all.empty());
@@ -459,7 +831,10 @@ struct ImGuiBackend::ContextMenus {
         open_select(all);
       break;
     case Kind::Text:
-      copy_item("Copy", nullptr, copy, !copy.empty());
+      if (!part.empty()) // the part selected in it, else all of it
+        copy_item("Copy", (m + "C").c_str(), part, true);
+      else
+        copy_item("Copy", nullptr, copy, !copy.empty());
       if (item("Select text...", nullptr, !all.empty()))
         open_select(all);
       break;
@@ -660,6 +1035,7 @@ struct ImGuiBackend::ContextMenus {
     }
 #endif
     save_arm_now = false;
+    sel.end_frame(); // last: after every item that may take this frame's press
   }
 };
 #else
@@ -719,6 +1095,8 @@ void ImGuiBackend::copy_menu(const std::string &shown, bool menu_item) {
     cm.kind = ContextMenus::Kind::Text;
     cm.copy = given ? cm.next_copy : shown;
     cm.all = cm.copy;
+    const std::string *part = menu_item ? nullptr : cm.sel.part_of_last();
+    cm.part = part ? *part : std::string();
     cm.open(id);
   }
   if (cm.begin(id)) {
@@ -1057,6 +1435,7 @@ bool ImGuiBackend::next_window_maximize(bool *maximized) {
 }
 
 void ImGuiBackend::next_window_resizable(bool resizable) { m_resizable = resizable; }
+void ImGuiBackend::next_window_drag_anywhere(bool anywhere) { m_dragAnywhere = anywhere; }
 
 // §5.32 a modal window comes next. The shade is drawn now, before the core sets anything for the
 // modal window's Begin (a raise's SetNextWindowFocus): a window over the whole view, over every
@@ -1219,6 +1598,8 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   m_maximize = nullptr;
   const bool resizable = m_resizable; // §5.9 `resizable: false`: no edge or corner drag
   m_resizable = true;
+  const bool drag_anywhere = m_dragAnywhere; // §5.9 moved from its body too
+  m_dragAnywhere = false;
   const bool modal = m_modal; // §5.32 over the shade next_window_modal drew
   m_modal = false;
   // Stable ImGui identity via the "Visible title###stable.id" trick (roadmap §3.3).
@@ -1481,12 +1862,14 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
     *maximize = !*maximize;
     ImGui::SetKeyOwner(ImGuiKey_MouseLeft, existing->MoveId); // so ImGui doesn't also collapse it
   }
-  // Held by the title bar: where it was grabbed, from the window's corner as it was then (ImGui has
-  // already moved the window by the drag, this frame, before Begin puts it back).
-  const bool held_by_title =
-      maximize && *maximize && existing && g.MovingWindow &&
-      g.MovingWindow->RootWindow == existing && !(existing->Flags & ImGuiWindowFlags_NoTitleBar) &&
-      g.ActiveIdClickOffset.y >= 0.0f && g.ActiveIdClickOffset.y < existing->TitleBarHeight;
+  // Held by the title bar (or anywhere in a `drag_anywhere:` window, whose body moves it too):
+  // where it was grabbed, from the window's corner as it was then (ImGui has already moved the
+  // window by the drag, this frame, before Begin puts it back).
+  const bool held_by_title = maximize && *maximize && existing && g.MovingWindow &&
+                             g.MovingWindow->RootWindow == existing &&
+                             !(existing->Flags & ImGuiWindowFlags_NoTitleBar) &&
+                             g.ActiveIdClickOffset.y >= 0.0f &&
+                             (drag_anywhere || g.ActiveIdClickOffset.y < existing->TitleBarHeight);
   if (held_by_title && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
     *maximize = false;
     ImVec2 normal = existing->SizeFull;
@@ -1563,6 +1946,10 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   // window is begun as "###<id>", which is the same ImGui window (its id hashes from the "###").
   const bool own_title = maximize != nullptr && *title;
   vis = ImGui::Begin(own_title ? (std::string("###") + id).c_str() : name.c_str(), p_open, flags);
+  // §5.9 a window moves by its title bar (ImGuiOverlay sets io.ConfigWindowsMoveFromTitleBarOnly),
+  // a `drag_anywhere:` one from its body too: ImGui keeps that per window, reset by each Begin.
+  if (drag_anywhere)
+    ui::DragWindowAnywhere();
   if (modal) // over the shade, and over every window drawn before it
     ImGui::BringWindowToDisplayFront(ImGui::GetCurrentWindow());
   if (maximized) {
@@ -1596,6 +1983,7 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   (void)border;
   (void)maximize;
   (void)resizable;
+  (void)drag_anywhere;
   m_haveSeed = false; // consume the seed even in the inert (no-ImGui) build
   vis = ui::Begin(name.c_str(), p_open);
 #endif
@@ -2012,9 +2400,56 @@ float ImGuiBackend::line_room() const {
              style.WindowPadding.x - style.ScrollbarSize;
     }
   }
+  // §3.0.2 inside a group with max_width:, no further than its column's right edge.
+  if (!m_maxWidths.empty())
+    room = std::min(room, m_maxWidths.back().right - ImGui::GetCursorScreenPos().x);
   return room;
 #else
   return 0.0f;
+#endif
+}
+
+// §3.0.2 the column a group with max_width: draws its children in: the line's room, at most `px`
+// (the document's), centred by an indent. GetContentRegionAvail reads the window's content region
+// and wrapping its work rect, so both end at the column's right edge until end_max_width puts them
+// back.
+void ImGuiBackend::begin_max_width(float px) {
+#ifdef CVC_ENABLE_IMGUI
+  ImGuiWindow *win = ImGui::GetCurrentWindow();
+  MaxWidthFrame f;
+  f.work_max_x = win->WorkRect.Max.x;
+  f.content_max_x = win->ContentRegionRect.Max.x;
+  const float cap = ui_px(px);
+  const float room = line_room();
+  // Centred in a window with a width of its own (a maximized one). A window that fits its content
+  // is as wide as the column makes it: there the room is the widest it could be, and an indent
+  // would only widen it.
+  const bool fitting =
+      ((win->Flags & ImGuiWindowFlags_AlwaysAutoResize) != 0 || win->AutoFitFramesX > 0) &&
+      !ImGui::GetCurrentTable();
+  f.indent = !fitting && room > cap ? std::floor((room - cap) * 0.5f) : 0.0f;
+  if (f.indent > 0.0f)
+    ImGui::Indent(f.indent);
+  f.right = ImGui::GetCursorScreenPos().x + std::max(1.0f, std::min(room, cap));
+  win->WorkRect.Max.x = std::min(win->WorkRect.Max.x, f.right);
+  win->ContentRegionRect.Max.x = std::min(win->ContentRegionRect.Max.x, f.right);
+  m_maxWidths.push_back(f);
+#else
+  (void)px;
+#endif
+}
+
+void ImGuiBackend::end_max_width() {
+#ifdef CVC_ENABLE_IMGUI
+  if (m_maxWidths.empty())
+    return;
+  const MaxWidthFrame f = m_maxWidths.back();
+  m_maxWidths.pop_back();
+  ImGuiWindow *win = ImGui::GetCurrentWindow();
+  win->WorkRect.Max.x = f.work_max_x;
+  win->ContentRegionRect.Max.x = f.content_max_x;
+  if (f.indent > 0.0f)
+    ImGui::Unindent(f.indent);
 #endif
 }
 
@@ -2022,6 +2457,17 @@ void ImGuiBackend::fitted_text(const char *text, const float *rgb) {
 #ifdef CVC_ENABLE_IMGUI
   if (rgb)
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(rgb[0], rgb[1], rgb[2], 1.0f));
+  // §5.28 a drag over it selects a part of it, in place.
+  TextSelection &ts = context_menus().sel;
+  TextSelection::Item it = ts.begin_item();
+  ImGuiWindow *win = ImGui::GetCurrentWindow();
+  ImVec2 at;
+  float wrap = 0.0f;
+  const auto draw = [&] { // where TextUnformatted puts it, and the width it wraps at
+    at = ImVec2(win->DC.CursorPos.x, win->DC.CursorPos.y + win->DC.CurrLineTextBaseOffset);
+    wrap = ImGui::CalcWrapWidthForPos(win->DC.CursorPos, win->DC.TextWrapPos);
+    ImGui::TextUnformatted(text);
+  };
   // A line that fits draws as it always did; a wider one wraps at a word where the line ends
   // (a phone's narrow window), as a rich text paragraph does. A single word draws as it always
   // did too: ImGui would break it between its letters ("pts" in a narrow table column, as
@@ -2030,11 +2476,14 @@ void ImGuiBackend::fitted_text(const char *text, const float *rgb) {
   if (room > ImGui::GetFontSize() && std::strchr(text, ' ') != nullptr &&
       ImGui::CalcTextSize(text).x > room) {
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + room);
-    ImGui::TextUnformatted(text);
+    draw();
     ImGui::PopTextWrapPos();
   } else {
-    ImGui::TextUnformatted(text);
+    draw();
   }
+  const std::size_t n = std::strlen(text);
+  ts.end_item(it, ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()), text, n,
+              [&](TextSelection::Layout &L) { L.add_text(0, n, at, wrap, ImGui::GetFontSize()); });
   if (rgb)
     ImGui::PopStyleColor();
 #else
@@ -2090,6 +2539,11 @@ bool ImGuiBackend::text_runs(const std::vector<cvc::ariadne::TextRun> &runs, con
   const float lh = ImGui::GetTextLineHeight();
   if (rgb)
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(rgb[0], rgb[1], rgb[2], 1.0f));
+  // §5.28 a drag over it selects a part of it, in place: where each run was drawn, and a picture's
+  // width (< 0: a text), kept while its layout may be asked for.
+  TextSelection &ts = context_menus().sel;
+  TextSelection::Item it = ts.begin_item();
+  std::vector<std::pair<ImVec2, float>> placed;
   ImGui::BeginGroup();
   bool first = true;
   for (const cvc::ariadne::TextRun &r : runs) {
@@ -2103,16 +2557,32 @@ bool ImGuiBackend::text_runs(const std::vector<cvc::ariadne::TextRun> &runs, con
                    ImVec2(lh * static_cast<float>(W) / static_cast<float>(H), lh));
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
         ImGui::SetTooltip("%s", r.text.c_str()); // its :shortcode:
+      if (it.want)
+        placed.emplace_back(ImGui::GetItemRectMin(), ImGui::GetItemRectSize().x);
     } else {
       ImGui::TextUnformatted(r.text.data(), r.text.data() + r.text.size());
+      if (it.want)
+        placed.emplace_back(ImGui::GetItemRectMin(), -1.0f);
     }
   }
   ImGui::EndGroup();
-  if (rgb)
-    ImGui::PopStyleColor();
   std::string shown; // a picture as its :shortcode:
   for (const cvc::ariadne::TextRun &r : runs)
     shown += r.text;
+  ts.end_item(it, ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()), shown.data(),
+              shown.size(), [&](TextSelection::Layout &L) {
+                std::size_t b = 0;
+                for (std::size_t i = 0; i < runs.size() && i < placed.size(); ++i) {
+                  const std::size_t e = b + runs[i].text.size();
+                  if (placed[i].second >= 0.0f)
+                    L.add_picture(b, e, placed[i].first, placed[i].second, lh);
+                  else
+                    L.add_text(b, e, placed[i].first, 0.0f, ImGui::GetFontSize());
+                  b = e;
+                }
+              });
+  if (rgb)
+    ImGui::PopStyleColor();
   copy_menu(shown);
   return true;
 #else
@@ -2241,6 +2711,10 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
                           ImVec2(origin.x + p.x + p.w + pad, y + lh), code_bg, pad);
     }
   }
+  // §5.28 a drag over it selects a part of it, in place: the highlight goes over the code boxes,
+  // under the text.
+  TextSelection &ts = context_menus().sel;
+  TextSelection::Item sel_item = ts.begin_item();
   for (std::size_t li = 0; li < layout.lines.size(); ++li) {
     const float y = origin.y + lh * static_cast<float>(li);
     for (const ariadne::RichPiece &p : layout.lines[li].pieces) {
@@ -2283,6 +2757,39 @@ cvc::ariadne::RichTextEvent ImGuiBackend::rich_text(const std::vector<ariadne::T
   std::string shown; // §5.28 the paragraph's text, a picture as its :shortcode:
   for (const ariadne::TextRun &r : runs)
     shown += r.text;
+  // Each piece's bytes in it: its run's, found in order from where that run's last piece ended (a
+  // wrap drops the blanks it breaks at); a picture is its run's text; the ellipsis stands for none.
+  ts.end_item(sel_item, ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()), shown.data(),
+              shown.size(), [&](TextSelection::Layout &L) {
+                std::vector<std::size_t> start(runs.size() + 1, 0), from(runs.size(), 0);
+                for (std::size_t i = 0; i < runs.size(); ++i)
+                  start[i + 1] = start[i] + runs[i].text.size();
+                std::size_t last = 0;
+                for (std::size_t li = 0; li < layout.lines.size(); ++li) {
+                  const float y = origin.y + lh * static_cast<float>(li);
+                  for (const ariadne::RichPiece &p : layout.lines[li].pieces) {
+                    const ImVec2 at(origin.x + p.x, y);
+                    if (p.run >= runs.size()) {
+                      L.add_picture(last, last, at, p.w, lh);
+                      continue;
+                    }
+                    const std::string &rt = runs[p.run].text;
+                    if (p.image) {
+                      L.add_picture(start[p.run], start[p.run + 1], at, p.w, lh);
+                      from[p.run] = rt.size();
+                      last = start[p.run + 1];
+                      continue;
+                    }
+                    std::size_t k = rt.find(p.text, from[p.run]);
+                    if (k == std::string::npos)
+                      k = from[p.run];
+                    const std::size_t e = std::min(k + p.text.size(), rt.size());
+                    from[p.run] = e;
+                    L.add_text(start[p.run] + k, start[p.run] + e, at, 0.0f, lh);
+                    last = start[p.run] + e;
+                  }
+                }
+              });
   copy_menu(shown);
   return ev;
 #else
@@ -2383,6 +2890,177 @@ bool ImGuiBackend::table_header(const std::string &label, int dir, bool sortable
 #endif
 }
 
+#ifdef CVC_ENABLE_IMGUI
+namespace {
+// This frame's request for a context menu on the item just drawn: a right-click released over it
+// where it went down (a right-drag opens nothing), or the Menu key or Shift+F10 while it has the
+// keyboard's focus. Hovered with AllowWhenOverlappedByItem: a row's Selectable is under its cells'
+// widgets.
+bool item_menu_asked() {
+  const ImGuiIO &io = ImGui::GetIO();
+  const float slop2 = io.MouseDragThreshold * io.MouseDragThreshold;
+  if (io.MouseReleased[ImGuiMouseButton_Right] &&
+      io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Right] <= slop2 &&
+      ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenOverlappedByItem |
+                           ImGuiHoveredFlags_AllowWhenBlockedByActiveItem))
+    return true;
+  return ImGui::IsItemFocused() && (ImGui::IsKeyPressed(ImGuiKey_Menu, false) ||
+                                    (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_F10, false)));
+}
+bool item_enter_pressed() {
+  return ImGui::IsItemFocused() && (ImGui::IsKeyPressed(ImGuiKey_Enter, false) ||
+                                    ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false));
+}
+} // namespace
+#endif
+
+// A selectable row: a Selectable spanning every column (SpanAllColumns: its highlight is drawn on
+// the row's background, under every cell), as tall as the row's cells were last frame, under them
+// (AllowOverlap: a button drawn over it takes its own clicks). The cursor goes back to the cell's
+// top for its widgets, and the row's own height is measured without the Selectable, so a row that
+// shrinks shrinks.
+cvc::ariadne::TableRowEvent ImGuiBackend::begin_table_row(const char *id, int row,
+                                                          const cvc::ariadne::TableRowOptions &o) {
+#ifdef CVC_ENABLE_IMGUI
+  if (!ImGui::GetCurrentTable()) {
+    m_tableRows.push_back(TableRowFrame{}); // no height to keep; end_table_row pairs with it
+    return Backend::begin_table_row(id, row, o);
+  }
+  cvc::ariadne::TableRowEvent e;
+  ImGuiWindow *win = ImGui::GetCurrentWindow();
+  ImGui::PushID(id);
+  TableRowFrame f;
+  f.height_key = ImGui::GetID("##h");
+  const float h = ImGui::GetStateStorage()->GetFloat(f.height_key, 0.0f);
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const ImVec2 max_before = win->DC.CursorMaxPos;
+  f.top = at.y;
+  const ImGuiSelectableFlags flags = ImGuiSelectableFlags_SpanAllColumns |
+                                     ImGuiSelectableFlags_AllowOverlap |
+                                     ImGuiSelectableFlags_AllowDoubleClick;
+  const bool pressed = ImGui::Selectable("##row", o.select && o.selected, flags, ImVec2(0.0f, h));
+  const ImGuiIO &io = ImGui::GetIO();
+  if (pressed && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+    e.activated = true;
+  } else if (pressed && o.select) {
+    e.clicked = true;
+    e.ctrl = io.KeyCtrl;
+    e.shift = io.KeyShift;
+  }
+  if (item_enter_pressed())
+    e.activated = true;
+  e.context = item_menu_asked();
+  ImGui::PopID();
+  ImGui::SetCursorScreenPos(at);
+  win->DC.CursorMaxPos = ImVec2(std::max(max_before.x, at.x), std::max(max_before.y, at.y));
+  m_tableRows.push_back(f);
+  return e;
+#else
+  return Backend::begin_table_row(id, row, o);
+#endif
+}
+
+void ImGuiBackend::end_table_row() {
+#ifdef CVC_ENABLE_IMGUI
+  if (m_tableRows.empty())
+    return;
+  const TableRowFrame f = m_tableRows.back();
+  m_tableRows.pop_back();
+  const ImGuiTable *t = ImGui::GetCurrentTable();
+  if (!t || f.height_key == 0)
+    return;
+  // The lowest its cells reached: the cells ended so far (RowPosY2, less its padding) and the one
+  // still open (the window's cursor max, which the row began at its top).
+  const float bottom =
+      std::max(t->RowPosY2 - t->RowCellPaddingY, ImGui::GetCurrentWindow()->DC.CursorMaxPos.y);
+  ImGui::GetStateStorage()->SetFloat(f.height_key, std::max(0.0f, bottom - f.top));
+#endif
+}
+
+// A tree: one line a node, each a tree node indented by its depth (NoTreePushOnOpen: the core
+// lists the children, so nothing nests here), its open state the core's (SetNextItemOpen each
+// frame), opened by its arrow (OpenOnArrow) or the keyboard. A tap on its text selects it, the
+// keyboard's focus moving onto it too; a double-click or Enter activates it.
+cvc::ariadne::TreeEvent ImGuiBackend::tree(const char *label, const char *id,
+                                           const cvc::ariadne::TreeView &view) {
+  cvc::ariadne::TreeEvent e;
+#ifdef CVC_ENABLE_IMGUI
+  const char *hash = std::strstr(label, "##");
+  const std::string caption = hash ? std::string(label, hash) : std::string(label);
+  ImGui::PushID(id);
+  ImGui::BeginGroup(); // one item: the widget's tooltip and on_click are over all of it
+  if (!caption.empty())
+    ImGui::TextUnformatted(caption.c_str());
+  const ImGuiStyle &style = ImGui::GetStyle();
+  bool shown = true;
+  if (view.rows > 0) {
+    const float height = ImGui::GetTextLineHeightWithSpacing() * static_cast<float>(view.rows) +
+                         style.FramePadding.y * 2.0f;
+    shown = ImGui::BeginChild("##tree", ImVec2(-FLT_MIN, height), ImGuiChildFlags_FrameStyle);
+  }
+  if (shown) {
+    const ImGuiIO &io = ImGui::GetIO();
+    const ImGuiContext &g = *ImGui::GetCurrentContext();
+    for (std::size_t i = 0; i < view.nodes.size(); ++i) {
+      const cvc::ariadne::TreeNodeView &n = view.nodes[i];
+      const int at = static_cast<int>(i);
+      ImGui::PushID(n.id.c_str());
+      ImGuiTreeNodeFlags f = ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_OpenOnArrow |
+                             ImGuiTreeNodeFlags_NoTreePushOnOpen;
+      if (!n.branch)
+        f |= ImGuiTreeNodeFlags_Leaf;
+      if (n.selected && view.select)
+        f |= ImGuiTreeNodeFlags_Selected;
+      const float dx = style.IndentSpacing * static_cast<float>(std::max(0, n.depth));
+      if (dx > 0.0f)
+        ImGui::Indent(dx);
+      ImGui::SetNextItemOpen(n.open, ImGuiCond_Always);
+      const bool open =
+          ImGui::TreeNodeEx("##node", f, "%s", n.label.empty() ? "(unnamed)" : n.label.c_str());
+      const bool toggled = n.branch && open != n.open;
+      if (toggled)
+        e.toggled = at;
+      // A press that went down on a branch's arrow opened or closed it: its release selects
+      // nothing (the arrow's hit area is the room before the label, OpenOnArrow's).
+      const bool on_arrow =
+          n.branch && io.MouseClickedPos[ImGuiMouseButton_Left].x <
+                          ImGui::GetItemRectMin().x + ImGui::GetTreeNodeToLabelSpacing();
+      if (!toggled && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+        e.activated = at;
+      else if (!toggled && !on_arrow && view.select && item_clicked()) {
+        e.clicked = at;
+        e.ctrl = io.KeyCtrl;
+        e.shift = io.KeyShift;
+      } else if (view.select && g.NavCursorVisible && g.NavJustMovedToId != 0 &&
+                 g.NavJustMovedToId == ImGui::GetItemID()) {
+        // The arrow keys moved onto it (the nav cursor shows only after a keyboard move: a click
+        // that focuses the window, whose nav lands on its first item, selects nothing).
+        e.clicked = at;
+        e.shift = io.KeyShift;
+      }
+      if (item_enter_pressed())
+        e.activated = at;
+      if (item_menu_asked())
+        e.context = at;
+      if (dx > 0.0f)
+        ImGui::Unindent(dx);
+      ImGui::PopID();
+    }
+    if (view.nodes.empty() && !view.empty.empty())
+      ImGui::TextDisabled("%s", view.empty.c_str());
+  }
+  if (view.rows > 0)
+    ImGui::EndChild();
+  ImGui::EndGroup();
+  ImGui::PopID();
+#else
+  (void)label;
+  (void)id;
+  (void)view;
+#endif
+  return e;
+}
+
 bool ImGuiBackend::view_is_phone() const {
 #ifdef CVC_ENABLE_IMGUI
   return ImGui::GetCurrentContext() != nullptr && phone_view();
@@ -2468,24 +3146,14 @@ bool ImGuiBackend::menu_item_action(const char *label) {
   copy_menu(label ? label : "", true); // §5.28 only one next_item_copy gave a menu
   return clicked;
 }
-bool ImGuiBackend::menu_item_with(const char *label, const cvc::ariadne::MenuItemLook &look) {
 #ifdef CVC_ENABLE_IMGUI
-  int W = 0, H = 0;
-  const unsigned int tex = look.icon.empty() ? 0 : image_texture(look.icon.c_str(), W, H);
-  if ((tex == 0 || W <= 0 || H <= 0) && look.letter.empty())
-    return menu_item_action(label);
-  // ImGui's menu item has an icon column before the label (MenuItemEx's `icon`, a text): a run of
-  // spaces at least a line wide holds it open, and the picture is drawn over it, a line square.
+namespace {
+// ARIADNE_SHELL.md 4.9 a menu line's icon over the room held open at `at` (a line square): the
+// picture `tex` (W x H) at its own shape, else `letter` on a tile coloured by the letter, so an
+// application keeps the same one from run to run.
+void draw_menu_look(ImDrawList *dl, const ImVec2 &at, unsigned int tex, int W, int H,
+                    const std::string &letter) {
   const float h = ImGui::GetFontSize();
-  const float space = std::max(1.0f, ImGui::CalcTextSize(" ").x);
-  const std::string room(static_cast<std::size_t>(std::ceil(h / space)), ' ');
-  const ImVec2 at = ImGui::GetCursorScreenPos();
-  const bool clicked = ImGui::MenuItemEx(label, room.c_str());
-  probe_menu_item(label);
-  copy_menu(label ? label : "", true); // §5.28 as menu_item_action
-  if (!ImGui::IsItemVisible())
-    return clicked;
-  ImDrawList *dl = ImGui::GetWindowDrawList();
   const ImU32 tint = ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)); // dimmed when disabled
   if (tex != 0 && W > 0 && H > 0) {
     // At its own shape, fitted in the square (an application's icon is square; a picture may not
@@ -2495,25 +3163,68 @@ bool ImGuiBackend::menu_item_with(const char *label, const cvc::ariadne::MenuIte
     const ImVec2 p = at + ImVec2((h - size.x) * 0.5f, (h - size.y) * 0.5f);
     dl->AddImage(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)), p, p + size,
                  ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), tint);
-    return clicked;
+    return;
   }
-  // No icon: the letter on a tile, its colour picked by the letter, so an application keeps the
-  // same one from run to run.
   unsigned hash = 2166136261u;
-  for (const char c : look.letter)
+  for (const char c : letter)
     hash = (hash ^ static_cast<unsigned char>(c)) * 16777619u;
   float r = 0.0f, g = 0.0f, b = 0.0f;
   ImGui::ColorConvertHSVtoRGB(static_cast<float>(hash % 360u) / 360.0f, 0.45f, 0.62f, r, g, b);
   const float inset = std::max(1.0f, std::floor(h * 0.06f));
   dl->AddRectFilled(at + ImVec2(inset, inset), at + ImVec2(h - inset, h - inset),
                     ImGui::GetColorU32(ImVec4(r, g, b, 1.0f)), h * 0.2f);
-  const ImVec2 ts = ImGui::CalcTextSize(look.letter.c_str());
+  const ImVec2 ts = ImGui::CalcTextSize(letter.c_str());
   dl->AddText(at + ImVec2((h - ts.x) * 0.5f, (h - ts.y) * 0.5f),
-              ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), look.letter.c_str());
+              ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 1.0f)), letter.c_str());
+}
+// A run of spaces at least a line wide: it holds a menu line's icon column open.
+std::string menu_icon_room() {
+  const float h = ImGui::GetFontSize();
+  const float space = std::max(1.0f, ImGui::CalcTextSize(" ").x);
+  return std::string(static_cast<std::size_t>(std::ceil(h / space)), ' ');
+}
+} // namespace
+#endif
+
+bool ImGuiBackend::menu_item_with(const char *label, const cvc::ariadne::MenuItemLook &look) {
+#ifdef CVC_ENABLE_IMGUI
+  int W = 0, H = 0;
+  const unsigned int tex = look.icon.empty() ? 0 : image_texture(look.icon.c_str(), W, H);
+  if ((tex == 0 || W <= 0 || H <= 0) && look.letter.empty())
+    return menu_item_action(label);
+  // ImGui's menu item has an icon column before the label (MenuItemEx's `icon`, a text): a run of
+  // spaces at least a line wide holds it open, and the picture is drawn over it, a line square.
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const bool clicked = ImGui::MenuItemEx(label, menu_icon_room().c_str());
+  probe_menu_item(label);
+  copy_menu(label ? label : "", true); // §5.28 as menu_item_action
+  if (ImGui::IsItemVisible())
+    draw_menu_look(ImGui::GetWindowDrawList(), at, tex, W, H, look.letter);
   return clicked;
 #else
   (void)look;
   return menu_item_action(label);
+#endif
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) a submenu's row with its icon, in BeginMenuEx's icon column.
+bool ImGuiBackend::begin_menu_with(const char *label, const cvc::ariadne::MenuItemLook &look) {
+#ifdef CVC_ENABLE_IMGUI
+  int W = 0, H = 0;
+  const unsigned int tex = look.icon.empty() ? 0 : image_texture(look.icon.c_str(), W, H);
+  if ((tex == 0 || W <= 0 || H <= 0) && look.letter.empty())
+    return begin_menu(label);
+  // The row's window's draw list, taken before BeginMenuEx: open, it makes the popup the window
+  // drawn into. The icon goes over the row's highlight, as menu_item_with's does.
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  ImDrawList *dl = ImGui::GetWindowDrawList();
+  const bool open = ImGui::BeginMenuEx(label, menu_icon_room().c_str());
+  probe_menu_item(label);
+  draw_menu_look(dl, at, tex, W, H, look.letter);
+  return open;
+#else
+  (void)look;
+  return begin_menu(label);
 #endif
 }
 int ImGuiBackend::menu_icon_px() const {
@@ -3175,17 +3886,48 @@ ariadne::TextViewEvent ImGuiBackend::text_view(const char *label, const char *ke
         std::upper_bound(v.tops.begin(), v.tops.begin() + static_cast<std::ptrdiff_t>(n), scroll) -
         v.tops.begin());
     i = i > 0 ? i - 1 : 0;
+    // §5.28 a drag over it selects a part of its text, in place: the lines in view, where each was
+    // drawn and the width it wrapped at, kept while its layout may be asked for.
+    TextSelection &ts = context_menus().sel;
+    TextSelection::Item sel_item = ts.begin_item();
+    ImGuiWindow *child = ImGui::GetCurrentWindow();
+    struct Shown {
+      std::size_t line;
+      ImVec2 at;
+      float wrap;
+    };
+    std::vector<Shown> shown;
     if (wrap_w > 0.0f)
       ImGui::PushTextWrapPos(0.0f);
     for (; i < n && v.tops[i] < scroll + view_h; ++i) {
       ImGui::SetCursorPos(ImVec2(st.WindowPadding.x, st.WindowPadding.y + v.tops[i]));
       const auto &ln = v.lines[i];
+      if (sel_item.want)
+        shown.push_back({i,
+                         ImVec2(child->DC.CursorPos.x,
+                                child->DC.CursorPos.y + child->DC.CurrLineTextBaseOffset),
+                         ImGui::CalcWrapWidthForPos(child->DC.CursorPos, child->DC.TextWrapPos)});
       ImGui::TextUnformatted(v.text.data() + ln.first, v.text.data() + ln.second);
     }
     if (wrap_w > 0.0f)
       ImGui::PopTextWrapPos();
     ImGui::SetCursorPos(ImVec2(st.WindowPadding.x, st.WindowPadding.y + total));
     ImGui::Dummy(ImVec2(0.0f, 0.0f)); // the content's height, so the scroll range is the text's
+    ts.end_item(sel_item, child->InnerClipRect, v.text.data(), v.text.size(),
+                [&](TextSelection::Layout &L) {
+                  for (const Shown &s : shown)
+                    L.add_text(v.lines[s.line].first, v.lines[s.line].second, s.at, s.wrap,
+                               ImGui::GetFontSize());
+                });
+    // A drag that leaves the view above or below scrolls it, a line a frame, so the selection goes
+    // on into the lines out of view.
+    if (ts.dragging && ts.item == sel_item.id && ImGui::GetActiveID() == ts.item) {
+      const float my = ImGui::GetIO().MousePos.y;
+      if (my < child->InnerClipRect.Min.y)
+        ImGui::SetScrollY(ImMax(0.0f, ImGui::GetScrollY() - lh));
+      else if (my > child->InnerClipRect.Max.y)
+        ImGui::SetScrollY(ImGui::GetScrollY() + lh);
+    }
     v.scroll = ImGui::GetScrollY();
     v.at_bottom = v.scroll >= max_scroll - 1.0f;
     // The target is reached (or given up on, so the user's scroll is never fought for long).
@@ -3213,6 +3955,8 @@ ariadne::TextViewEvent ImGuiBackend::text_view(const char *label, const char *ke
         }
       }
       cm.all = v.text;
+      const std::string *part = ts.part_of_last();
+      cm.part = part ? *part : std::string();
       cm.open(menu);
     }
     if (cm.begin(menu)) {

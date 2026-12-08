@@ -8,9 +8,12 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/conference/relay_session.h>
 #include <cvc/ariadne/conference/room_calls.h>
-#include <cvc/ariadne/host_cli.h> // HostOptions: a host's --relay flags
-#include <cvc/ariadne/loader.h>   // register_ari_block, LoadResult
-#include <cvc/ariadne/net_host.h> // net_host_access: the host's credentials
+#include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path
+#include <cvc/ariadne/host_cli.h>                   // HostOptions: a host's --relay flags
+#include <cvc/ariadne/loader.h>                     // register_ari_block, LoadResult
+#include <cvc/ariadne/net_host.h>                   // net_host_access: the host's credentials
+#include <cvc/ariadne/net_intrinsics.h>             // NetAccess
+#include <cvc/ariadne/principal.h> // scope_principal: who a mounted application runs as
 #include <cvc/ariadne/value.h>
 #include <cvc/core/app.h>
 #include <cvc/core/server_clock.h> // the relay's time, for the tray clock's tooltip
@@ -23,9 +26,11 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -205,9 +210,12 @@ namespace {
 
 // The token credential `name` sends to `origin` from the host's credential store (net_host.h),
 // renewed first when the relay refused `rejected` or the token is about to expire.
-std::string host_credential_token(cvc::app &app, const std::string &name, const std::string &origin,
-                                  const std::string &rejected, std::string &why) {
-  const std::optional<NetAccess> access = net_host_access(app);
+// A mounted application's (`scope` not empty, transfix/libcvc#1683) is its principal's.
+std::string host_credential_token(cvc::app &app, const std::string &scope, const std::string &name,
+                                  const std::string &origin, const std::string &rejected,
+                                  std::string &why) {
+  const std::optional<NetAccess> access =
+      scope.empty() ? net_host_access(app) : net_host_access(app, scope);
   if (!access || !access->credentials) {
     why = "the host keeps no credentials (turn the network on: --net-policy, --credential-store)";
     return std::string();
@@ -296,7 +304,7 @@ struct relay_session::impl {
   explicit impl(cvc::app &a)
       : app(a), source([&a](const std::string &name, const std::string &origin,
                             const std::string &rejected, std::string &why) {
-          return host_credential_token(a, name, origin, rejected, why);
+          return host_credential_token(a, std::string(), name, origin, rejected, why);
         }) {}
   // How a dial ended.
   enum class outcome { joined, no_token, unreachable, refused, silent };
@@ -307,10 +315,20 @@ struct relay_session::impl {
   bool grpc = false, grpcs = false, ws = false;
   std::string device_id;
   std::shared_ptr<const cvc::state_device_signer> device_key;
-  token_source source;      // the host's credential store (host_credential_token) unless set
-  std::string status_path;  // set_status_path: where status() and joins() are written
-  std::string shown_status; // ... and what was written there last
-  std::uint64_t shown_joins = ~std::uint64_t(0);
+  token_source source;     // the host's credential store (host_credential_token) unless set
+  std::string status_path; // set_status_path: where status() and joins() are written
+  // What was written last at each place status() and joins() go (status_path's, each scope's).
+  std::map<std::string, std::pair<std::string, std::uint64_t>> shown;
+  // transfix/libcvc#1683: whether room-call's app-wide client is this session's (the host
+  // document's), and the mounted applications it serves, each with its subscriptions.
+  bool app_wide = true;
+  struct scope_use {
+    std::string scope;
+    std::vector<std::string> subscribe;
+  };
+  std::vector<scope_use> uses;
+  bool resubscribe = false; // a namespace added once joined: dial again for its snapshot
+  bool own_writes = false;  // own_writes_only(): it sends only its participant's subtree
   // The shard first: a link (whose transport's destructor stops its reader) goes before it.
   std::unique_ptr<cvc::state_cluster_shard> shard;
   std::unique_ptr<link> live;
@@ -498,7 +516,7 @@ struct relay_session::impl {
     live = std::move(l);
     shard->set_transport(live->tp);
     calls = std::make_shared<room_call_client>(*shard, join.room, pid);
-    room_call_client::install(app, calls);
+    install_calls(calls);
     now = phase::joined;
     wait = std::chrono::seconds(1);
     rejected.clear();
@@ -506,12 +524,20 @@ struct relay_session::impl {
     ++joins;
   }
 
-  // The live link is gone: calls end unavailable, and the next dial is due after `wait`.
-  void lose(const std::string &w) {
+  // room-call's client for the document (app_wide) and for each application this session serves.
+  void install_calls(const std::shared_ptr<room_call_client> &c) {
+    if (app_wide)
+      room_call_client::install(app, c);
+    for (const scope_use &u : uses)
+      room_call_client::install_scope(app, u.scope, c);
+  }
+
+  // The live link is gone: calls end unavailable (with `fail`).
+  void drop(const std::string &fail) {
     cvc::clear_server_clock(app);
     if (calls) {
-      room_call_client::install(app, nullptr);
-      calls->fail_all("room-call: the relay closed this host's connection");
+      install_calls(nullptr);
+      calls->fail_all(fail);
       calls.reset();
     }
     if (shard)
@@ -519,6 +545,11 @@ struct relay_session::impl {
     if (live)
       live->stop(shard.get());
     live.reset();
+  }
+
+  // ... lost: the next dial is due after `wait`.
+  void lose(const std::string &w) {
+    drop("room-call: the relay closed this host's connection");
     back_off(w);
   }
 
@@ -580,6 +611,32 @@ struct relay_session::impl {
 #endif
   }
 
+  // A dial under way whose link has not heard the relay's Hello yet (a page's, which the frames
+  // watch): nothing of the relay's has reached the shard. Natively the dial's own thread holds
+  // its link, so this cannot tell, and says no.
+  bool dial_unheard() {
+#ifdef __EMSCRIPTEN__
+    std::lock_guard<std::mutex> lk(dial_mu);
+    bool gone = false;
+    return connecting && !dial_done && !connecting->admitted(gone);
+#else
+    return false;
+#endif
+  }
+
+  // A dial has just been taken with an application's new namespaces pending (resubscribe): dial
+  // again at once, before anyone is told it joined.
+  bool redial_if_resubscribed() {
+    if (!resubscribe)
+      return false;
+    resubscribe = false;
+    std::fprintf(stderr, "relay: dialing again for an application's subscriptions: %s\n",
+                 join.url.c_str());
+    drop("room-call: the host dialed its relay again (an application subscribed to more)");
+    start_dial();
+    return true;
+  }
+
 #ifdef __EMSCRIPTEN__
   // The browser's dial, each frame: the relay's Hello has come (joined), or the deadline has
   // passed (silent). A refused upgrade looks like no answer, as it does natively over a
@@ -614,8 +671,10 @@ struct relay_session::impl {
       connecting->stop(shard.get());
     connecting.reset();
 #endif
-    if (calls)
+    if (calls && app_wide)
       room_call_client::install(app, nullptr);
+    for (const scope_use &u : uses)
+      room_call_client::uninstall_scope(app, u.scope);
     calls.reset();
     if (dialed)
       dialed->stop(shard.get());
@@ -705,18 +764,31 @@ void relay_session::pump() {
   // Where it stands, for the document (a "status" without the countdown, so it changes only when
   // the phase or the reason does).
   if (!s.status_path.empty()) {
-    std::string shown = status();
-    if (s.now == impl::phase::backoff)
-      shown = "lost; dialing again" + (s.why.empty() ? std::string() : " (" + s.why + ")");
-    cvc::state &root = cvc::state::instance(s.app);
-    if (shown != s.shown_status) {
-      root(s.status_path + ".status").value(shown);
-      s.shown_status = shown;
-    }
-    if (s.joins != s.shown_joins) {
-      root(s.status_path + ".joins").value(std::to_string(s.joins));
-      s.shown_joins = s.joins;
-    }
+    const std::string shown = status_shown();
+    write_status(s.status_path, shown);
+  }
+  for (const impl::scope_use &u : s.uses) // #1683 each application's, under its scope
+    write_status(u.scope + cvc::state::SEPARATOR + "relay", status_shown());
+}
+
+std::string relay_session::status_shown() const {
+  const impl &s = *_impl;
+  if (s.now == impl::phase::backoff)
+    return "lost; dialing again" + (s.why.empty() ? std::string() : " (" + s.why + ")");
+  return status();
+}
+
+void relay_session::write_status(const std::string &path, const std::string &shown) {
+  impl &s = *_impl;
+  auto &[was, joins] = s.shown.try_emplace(path, std::string(), ~std::uint64_t(0)).first->second;
+  cvc::state &root = cvc::state::instance(s.app);
+  if (shown != was) {
+    root(path + ".status").value(shown);
+    was = shown;
+  }
+  if (s.joins != joins) {
+    root(path + ".joins").value(std::to_string(s.joins));
+    joins = s.joins;
   }
 }
 
@@ -738,6 +810,10 @@ void relay_session::step() {
       s.lose("the relay closed the connection");
       return;
     }
+    // #1683 an application's namespace this link has not mirrored: dial again, and the relay's
+    // snapshot on the new link brings it.
+    if (s.redial_if_resubscribed())
+      return;
     s.live->tp->pump_all();
     s.publish_clock(t);
     return;
@@ -763,6 +839,8 @@ void relay_session::step() {
       s.dialer.join();
     if (l) {
       s.take(std::move(l));
+      if (s.redial_if_resubscribed())
+        return;
       std::fprintf(stderr, "relay: %s %s\n", s.joins > 1 ? "joined again" : "joined",
                    describe().c_str());
     } else if (o == impl::outcome::no_token) {
@@ -786,15 +864,73 @@ void relay_session::step() {
   }
 }
 
-void relay_session::link_subscriptions(const std::string &prefix) {
+namespace {
+// The namespace `ns` linked read-only under `prefix`; nothing for the app's root.
+void link_namespace(cvc::app &app, const std::string &prefix, const std::string &ns) {
   if (prefix.empty())
     return; // the document's root is the app's: the namespaces are at their own paths already
-  cvc::state &root = cvc::state::instance(_impl->app);
-  for (const std::string &ns : _impl->join.subscribe) {
-    cvc::state &link = root(prefix + cvc::state::SEPARATOR + ns);
-    link.linkTo(ns, cvc::state::link_mode::transparent);
-    link.setLinkWritable(false);
+  cvc::state &link = cvc::state::instance(app)(prefix + cvc::state::SEPARATOR + ns);
+  link.linkTo(ns, cvc::state::link_mode::transparent);
+  link.setLinkWritable(false);
+}
+} // namespace
+
+void relay_session::link_subscriptions(const std::string &prefix) {
+  for (const std::string &ns : _impl->join.subscribe)
+    link_namespace(_impl->app, prefix, ns);
+}
+
+void relay_session::set_app_wide(bool app_wide) { _impl->app_wide = app_wide; }
+
+void relay_session::add_scope(const std::string &scope, const std::vector<std::string> &subscribe) {
+  impl &s = *_impl;
+  remove_scope(scope);
+  s.uses.push_back({scope, subscribe});
+  for (const std::string &ns : subscribe) {
+    if (std::find(s.join.subscribe.begin(), s.join.subscribe.end(), ns) == s.join.subscribe.end()) {
+      s.join.subscribe.push_back(ns);
+      if (s.shard)
+        s.shard->add_interest(ns);
+      // The relay sent its snapshot as this link opened, and the shard dropped what it had no
+      // interest in then: a new link brings it. A dial under way may have had it already, unless
+      // its link has yet to hear the relay's Hello, which comes first.
+      if (s.now == impl::phase::joined || (s.now == impl::phase::dialing && !s.dial_unheard()))
+        s.resubscribe = true;
+    }
+    link_namespace(s.app, scope, ns);
   }
+  room_call_client::install_scope(s.app, scope, s.now == impl::phase::joined ? s.calls : nullptr);
+}
+
+void relay_session::remove_scope(const std::string &scope) {
+  impl &s = *_impl;
+  const auto it = std::find_if(s.uses.begin(), s.uses.end(),
+                               [&](const impl::scope_use &u) { return u.scope == scope; });
+  if (it == s.uses.end())
+    return;
+  s.uses.erase(it);
+  const std::string at = scope + cvc::state::SEPARATOR + "relay";
+  s.shown.erase(at);
+  cvc::state::instance(s.app)(at + ".status").value(std::string("not joined")); // it closed
+  room_call_client::uninstall_scope(s.app, scope);
+}
+
+std::size_t relay_session::scopes() const { return _impl->uses.size(); }
+
+void relay_session::own_writes_only() {
+  impl &s = *_impl;
+  if (s.own_writes || !s.shard)
+    return;
+  s.own_writes = true;
+  s.shard->add_publish_prefix(room_participant_path(s.join.room, s.pid));
+}
+
+void relay_session::set_scope_token_source(const std::string &scope) {
+  cvc::app &app = _impl->app;
+  _impl->source = [&app, scope](const std::string &name, const std::string &origin,
+                                const std::string &rejected, std::string &why) {
+    return host_credential_token(app, scope, name, origin, rejected, why);
+  };
 }
 
 bool relay_session::joined() const { return _impl->now == impl::phase::joined; }
@@ -844,83 +980,234 @@ void register_relay_block(cvc::app &app) {
   });
 }
 
+namespace {
+
+// A document's relay: block (`block`, null for none) with `cli` over it: --relay's URL (a block may
+// name none then), room, CA and token. Its subscriptions stay the block's. Throws what is wrong.
+relay_join merged_join(const Value *block, const std::string &path, const relay_join &cli) {
+  relay_join j;
+  j.name = cli.name;
+  if (block) {
+    relay_join from_block;
+    from_block.url = cli.url; // so a block that names no url is no error under --relay
+    if (const std::string e = relay_join_from_block(*block, path, from_block); !e.empty())
+      throw std::runtime_error(e);
+    j.url = from_block.url;
+    j.room = from_block.room;
+    j.token = from_block.token;
+    j.credential = from_block.credential;
+    j.ca_pem = from_block.ca_pem;
+    j.subscribe = from_block.subscribe;
+  }
+  if (!cli.url.empty())
+    j.url = cli.url;
+  if (!cli.room.empty())
+    j.room = cli.room;
+  if (!cli.ca_pem.empty())
+    j.ca_pem = cli.ca_pem;
+  if (!cli.token.empty()) {
+    j.token = cli.token;
+    j.credential.clear();
+  }
+  if (!cli.credential.empty()) {
+    j.credential = cli.credential;
+    j.token.clear();
+  }
+  return j;
+}
+
+// Join `j` on `s`: at once, or (a credential's, and every join in a page) from the frames. Throws
+// why not. "joined ..." or "joining ..." for the host's note.
+std::string start_join(relay_session &s, const relay_join &j) {
+#ifdef __EMSCRIPTEN__
+  // A page cannot wait at its load for a socket its event loop opens: every join is made from
+  // the frames, and relay.status says how it goes.
+  const bool deferred = true;
+#else
+  const bool deferred = !j.credential.empty();
+#endif
+  if (deferred) {
+    // A credential's token may come later (a sign-in this document starts): the join happens
+    // from the frames once it is there.
+    if (const std::string e = s.begin(j); !e.empty())
+      throw std::runtime_error(e);
+    return j.credential.empty()
+               ? "joining " + s.describe()
+               : "joining " + s.describe() + " once credential " + j.credential + " holds a token";
+  }
+  if (const std::string e = s.join(j, std::chrono::milliseconds(10000)); !e.empty())
+    throw std::runtime_error(e);
+  return "joined " + s.describe();
+}
+
+// Which connections may be one (ARIADNE_SHELL.md 4.12, SH11: credentials are per principal): the
+// same relay, room, CA and token or credential, read through the same principal's network.
+std::string share_key(const relay_join &j, const ScopePrincipal &who) {
+  std::string k;
+  for (const std::string *f : {&who.principal, &who.net_policy, &who.credential_store, &j.url,
+                               &j.room, &j.ca_pem, &j.token, &j.credential})
+    k += *f + '\n';
+  return k;
+}
+
+// transfix/libcvc#1683: the host's relay connections, the document's and its mounted
+// applications'.
+struct relay_pool {
+  explicit relay_pool(cvc::app &a) : app(a) {}
+  cvc::app &app;
+  relay_join cli;
+  std::function<void(const std::string &)> note;
+  std::weak_ptr<relay_session> host; // the document's (attach_relay's), once it joined
+  std::string host_key;
+  std::set<std::string> on_host; // the applications sharing it
+  struct conn {
+    std::string key;
+    std::shared_ptr<relay_session> s;
+    std::set<std::string> scopes; // the applications on it
+  };
+  std::vector<conn> conns; // the applications' own
+
+  void say(const std::string &what) const {
+    if (note)
+      note(what);
+  }
+
+  // As an application opens: its relay: block, joined or shared.
+  void open(const Runtime::MountEvent &e) {
+    close(e.scope); // a reparse: what it had goes first
+    if (!e.relay)
+      return; // its room-call, if any, is the host's (room_call_client::for_scope)
+    const ScopePrincipal who = scope_principal(app, e.scope);
+    relay_join j;
+    if (who.local()) {
+      j = merged_join(e.relay.get(), e.path, cli);
+    } else {
+      // A sandboxed one is never the host's: its own block, its own principal's network and
+      // credentials, no secret from the host's environment or disk.
+      relay_join b;
+      if (const std::string err = relay_join_from_block(*e.relay, e.path, b); !err.empty())
+        throw std::runtime_error(err);
+      if (!b.token.empty())
+        throw std::runtime_error("relay: " + e.name + " runs as " + who.principal +
+                                 ", which joins with a credential of its own (token: "
+                                 "credential:NAME or oidc:NAME), never env:, file: or password:");
+      const std::optional<NetAccess> access = net_host_access(app, e.scope);
+      if (!access)
+        throw std::runtime_error("relay: " + e.name + " runs as " + who.principal +
+                                 " and this host's network is off");
+      std::string why;
+      const std::optional<cvc::net::Origin> to =
+          cvc::net::parse_origin(relay_credential_origin(b.url), &why);
+      if (!to || (access->policy && !access->policy->allows(*to)))
+        throw std::runtime_error("relay: " + b.url + ": " + who.principal +
+                                 " may not reach it (a net.origin grant names the origins it may)");
+      j = b;
+      j.name = cli.name;
+    }
+    const std::string key = share_key(j, who);
+    const std::shared_ptr<relay_session> h = host.lock();
+    if (h && h->started() && key == host_key) {
+      h->add_scope(e.scope, j.subscribe);
+      on_host.insert(e.scope);
+      say("relay: " + e.name + " shares " + h->describe());
+      return;
+    }
+    for (conn &c : conns)
+      if (c.key == key) {
+        c.s->add_scope(e.scope, j.subscribe);
+        c.scopes.insert(e.scope);
+        say("relay: " + e.name + " shares " + c.s->describe());
+        return;
+      }
+    auto s = std::make_shared<relay_session>(app);
+    s->set_app_wide(false);
+    s->set_scope_token_source(e.scope);
+    const std::string how = start_join(*s, j);
+    s->add_scope(e.scope, j.subscribe);
+    conns.push_back({key, s, {e.scope}});
+    say("relay: " + e.name + " " + how);
+    narrow();
+  }
+
+  // As an application closes: its share, or its connection when it was the last on it.
+  void close(const std::string &scope) {
+    if (on_host.erase(scope)) {
+      if (const std::shared_ptr<relay_session> h = host.lock())
+        h->remove_scope(scope);
+      return;
+    }
+    for (auto c = conns.begin(); c != conns.end(); ++c)
+      if (c->scopes.erase(scope)) {
+        c->s->remove_scope(scope);
+        if (c->scopes.empty())
+          conns.erase(c); // it leaves the relay
+        else              // its token is read as one that is still open runs
+          c->s->set_scope_token_source(*c->scopes.begin());
+        return;
+      }
+  }
+
+  // With more than one connection, every one's shard watches conf: each sends only its own
+  // participant's subtree, as the relay's bound writes would keep it anyway.
+  void narrow() {
+    const std::shared_ptr<relay_session> h = host.lock();
+    if (conns.size() + (h && h->started() ? 1 : 0) < 2)
+      return;
+    if (h && h->started())
+      h->own_writes_only();
+    for (conn &c : conns)
+      c.s->own_writes_only();
+  }
+
+  void pump() {
+    for (const conn &c : conns) // a pump never changes the pool
+      c.s->pump();
+  }
+};
+
+} // namespace
+
 std::shared_ptr<relay_session> attach_relay(cvc::app &app, AppRuntime &rt, relay_join cli,
                                             std::function<void(const std::string &)> note) {
   register_relay_block(app);
   register_room_call_intrinsics(app);
   auto session = std::make_shared<relay_session>(app);
+  auto pool = std::make_shared<relay_pool>(app);
+  pool->cli = cli;
+  pool->note = note;
+  pool->host = session;
   std::weak_ptr<relay_session> weak = session;
   const std::string prefix = rt.prefix();
   // relay.status and relay.joins under the document's root.
   session->set_status_path(prefix.empty() ? std::string("relay") : prefix + ".relay");
-  rt.add_load_hook([weak, cli, prefix, note](LoadResult &lr, const std::string &path) {
+  rt.add_load_hook([weak, pool, cli, prefix, note](LoadResult &lr, const std::string &path) {
     const std::shared_ptr<relay_session> s = weak.lock();
     if (!s || s->started())
       return; // a reload keeps the relay it joined
-    // The block, then the host's flags over it: --relay's URL (a block may name none then), room,
-    // CA and token. Its subscriptions stay the block's.
     const Value *block = nullptr;
     for (const auto &[key, value] : lr.extras)
       if (key == "relay")
         block = &value;
     if (!block && cli.url.empty())
       return; // a local document
-    relay_join j;
-    j.name = cli.name;
-    if (block) {
-      relay_join from_block;
-      from_block.url = cli.url; // so a block that names no url is no error under --relay
-      if (const std::string e = relay_join_from_block(*block, path, from_block); !e.empty())
-        throw std::runtime_error(e);
-      j.url = from_block.url;
-      j.room = from_block.room;
-      j.token = from_block.token;
-      j.credential = from_block.credential;
-      j.ca_pem = from_block.ca_pem;
-      j.subscribe = from_block.subscribe;
-    }
-    if (!cli.url.empty())
-      j.url = cli.url;
-    if (!cli.room.empty())
-      j.room = cli.room;
-    if (!cli.ca_pem.empty())
-      j.ca_pem = cli.ca_pem;
-    if (!cli.token.empty()) {
-      j.token = cli.token;
-      j.credential.clear();
-    }
-    if (!cli.credential.empty()) {
-      j.credential = cli.credential;
-      j.token.clear();
-    }
-#ifdef __EMSCRIPTEN__
-    // A page cannot wait at its load for a socket its event loop opens: every join is made from
-    // the frames, and relay.status says how it goes.
-    const bool deferred = true;
-#else
-    const bool deferred = !j.credential.empty();
-#endif
-    if (deferred) {
-      // A credential's token may come later (a sign-in this document starts): the join happens
-      // from the frames once it is there.
-      if (const std::string e = s->begin(j); !e.empty())
-        throw std::runtime_error(e);
-      s->link_subscriptions(prefix);
-      if (note)
-        note(j.credential.empty() ? "relay: joining " + s->describe()
-                                  : "relay: joining " + s->describe() + " once credential " +
-                                        j.credential + " holds a token");
-      return;
-    }
-    if (const std::string e = s->join(j, std::chrono::milliseconds(10000)); !e.empty())
-      throw std::runtime_error(e);
+    const relay_join j = merged_join(block, path, cli);
+    const std::string how = start_join(*s, j);
     s->link_subscriptions(prefix);
+    pool->host_key = share_key(j, ScopePrincipal{});
     if (note)
-      note("relay: joined " + s->describe());
+      note("relay: " + how);
   });
-  rt.add_frame_hook([weak] {
+  // transfix/libcvc#1683 each mounted application's relay: block, as it opens and closes.
+  rt.add_mount_hook([pool](const Runtime::MountEvent &e) {
+    if (e.opened)
+      pool->open(e);
+    else
+      pool->close(e.scope);
+  });
+  rt.add_frame_hook([weak, pool] {
     if (const std::shared_ptr<relay_session> s = weak.lock())
       s->pump();
+    pool->pump();
   });
   return session;
 }

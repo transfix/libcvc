@@ -255,10 +255,15 @@ def world_from_data(app, path, *, half=None, cell=2.0) -> World:
                  {"source": "data", "uri": uri, "canonical": canonical, "path": path})  # fmt: skip
 
 
-def building_library() -> str:
-    """The building archetypes the generator uses, by the generated_world node's own rule outside
-    wasm: ``$CVC_NAV_BUNDLE`` (a buildings.glb, or a directory holding one), else none (procedural
-    massing). Python and the scene then make the same world."""
+def building_library(app=None) -> str:
+    """The building archetypes the generator uses, where every host looks
+    (``pycvc.find_building_library``: ``$CVC_NAV_BUNDLE``, a buildings.glb or a directory holding
+    one, then the wasm mount), else none (procedural massing). Python, the generated_world node and
+    the terrain lab then make the same world. Without an ``app`` (it reads the library with its
+    model handlers), ``$CVC_NAV_BUNDLE``'s glb, which ``pycvc.generate_world`` refuses without one,
+    so a library never goes missing quietly."""
+    if app is not None:
+        return pycvc.find_building_library(app)
     env = os.environ.get("CVC_NAV_BUNDLE", "")
     if not env:
         return ""
@@ -277,14 +282,16 @@ def generate(params: dict, app=None) -> object:
     for k in ("terrain", "city", "terrain_file"):
         if k in clean:
             clean[k] = str(clean[k])
-    return pycvc.generate_world(clean, building_library(), app=app)
+    return pycvc.generate_world(clean, building_library(app), app=app)
 
 
 def world_from_generated(gen, *, cell=None) -> World:
-    """A generated world (:func:`generate`): its terrain, buildings, hard ground and water."""
+    """A generated world (:func:`generate`): its terrain, buildings, hard ground and water. Its info
+    has its id (``world_id``: the world by its spec, docs/roadmap/WORLD_IDENTITY.md)."""
     terrain = gen.terrain()
     bounds = terrain.bounds2d()
     info = dict(gen.info())
+    info["world_id"] = gen.world_id()
     cell = cell or max(2.0, (bounds[2] - bounds[0]) / 600.0)
     occ = _rasterize(gen.world(), bounds, cell)
     return World("generated", occ, bounds, gen.height, gen.world(), {"source": "generated", **info})
@@ -1101,7 +1108,12 @@ class HostCars:
     :meth:`step` hands each car's ``steer`` and ``accel`` to the world as its intent (a replace
     command, kept until the next call; a NaN leaves that car to nav@1), and
     :meth:`step_navigator` clears them. ``vehicle`` names the archetype (None: the document's
-    first that allows nav@1). The rays are cast on the world's grid (:func:`ranges`)."""
+    first that allows nav@1). The rays are cast on the world's grid (:func:`ranges`).
+
+    The world runs in the host's local holon (OW7h, ARIADNE_WORLDS.md §18.11): each frame there,
+    or between frames on a thread of its own (``Host(world_thread=True)``). Each call waits for it
+    to reach the host's tick first, so a command lands at the tick the host has reached and a state
+    is one tick's, whichever runs it."""
 
     def __init__(self, host, n=6, vehicle=None, *, seed=0, navigator=False, rays=16,
                  range_m=60.0):  # fmt: skip
@@ -1127,7 +1139,14 @@ class HostCars:
         self.ids = []
         self._spawn()
 
+    def _sync(self):
+        """The world at the host's tick: a holon's thread steps it after each frame."""
+        wait = getattr(self.host, "wait_world", None)
+        if wait is not None and not wait():
+            raise RuntimeError("the host's world did not reach the host's tick in 10 s")
+
     def _spawn(self):
+        self._sync()
         for i in self.ids:
             self.ents.despawn(int(i))
         self.ids = []
@@ -1193,6 +1212,7 @@ class HostCars:
     def step(self, steer, accel) -> CarsState:
         """Each car's ``steer`` (rad, + left) and ``accel`` (m/s^2), held to its lock and envelope,
         as its intent from the world's next tick; a NaN leaves that car to nav@1."""
+        self._sync()
         steer = np.asarray(steer, float).reshape(self.n)
         accel = np.asarray(accel, float).reshape(self.n)
         steer = np.where(np.isnan(steer), np.nan, np.clip(steer, -self.max_steer, self.max_steer))
@@ -1208,6 +1228,7 @@ class HostCars:
 
     def step_navigator(self) -> CarsState:
         """nav@1 drives every car to its goal (their intents cleared)."""
+        self._sync()
         for i in self.ids:
             self.ents.clear_intent(i)
         nan = np.full(self.n, np.nan)
@@ -1221,6 +1242,7 @@ class HostCars:
         return s
 
     def state(self) -> CarsState:
+        self._sync()
         e = self._entries()
         th = np.array([d["yaw"] for d in e], float)
         wb = self.wheelbase
@@ -1663,6 +1685,7 @@ def save_log(log, host, path, **meta) -> str:
     and the generator's ``world.*`` keys in its meta, and ``meta`` besides. Returns the path."""
     log.meta["settings"] = {d["path"]: d["value"] for d in settings(host.app, host.prefix)}
     log.meta["world_keys"] = {k: host.get(f"world.{k}") for k in WORLD_KEYS}
+    log.meta["world_id"] = host.get("world.id") or ""  # the world by its id (WORLD_IDENTITY.md)
     log.meta.update(meta)
     return log.save(path)
 
@@ -1952,7 +1975,8 @@ def make_world(host, kind, cell=None) -> World:
             v = host.get(f"world.{k}")
             if v in (None, ""):
                 continue
-            params[k] = v if k in ("terrain", "city", "terrain_file") else float(v)
+            # The seed as its text, exactly (a float holds every seed only below 2^53).
+            params[k] = v if k in ("seed", "terrain", "city", "terrain_file") else float(v)
         return world_from_generated(generate(params, app=host.app), cell=cell)
     return flat_world(4.84)
 

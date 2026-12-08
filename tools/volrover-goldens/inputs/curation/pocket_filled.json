@@ -1,0 +1,5 @@
+{
+  "input": "pockettunnel/pocket.pts",
+  "about": "the pocket ball with every pocket filled",
+  "parameters": {"mr": 9999, "keep_pockets_count": 0, "keep_tunnels_count": 3}
+}

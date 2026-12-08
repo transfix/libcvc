@@ -145,10 +145,11 @@ public:
   std::uint32_t u32(const char *q) const {
     std::uint32_t v;
     std::memcpy(&v, q, 4);
-    return swap_ ? swap32(v) : v;
+    return swap_ ? byte_swap32(v) : v;
   }
 
-  static std::uint32_t swap32(std::uint32_t v) {
+  // Not `swap32`: OpenBSD's <sys/endian.h> defines that as a macro.
+  static std::uint32_t byte_swap32(std::uint32_t v) {
     return (v >> 24) | ((v >> 8) & 0xFF00) | ((v << 8) & 0xFF0000) | (v << 24);
   }
 

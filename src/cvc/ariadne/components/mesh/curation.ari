@@ -1,0 +1,169 @@
+# curation.ari — a REUSABLE Ariadne component: surface curation, a surface with all but its largest
+# pockets and tunnels filled (cvc::surface_curation, the VolumeRover Curation port; docs/roadmap/
+# VOLROVER-TEXMOL-APPS-ROADMAP.md §2.4, V2). VolumeRover2's Tools > Surface Curation.
+#
+# It views a surface the app put on the state tree, a dataset's geometry (only its points are read,
+# as the legacy library used them: a molecule's surface, or any closed mesh's vertices), and never
+# loads a file: opening one is the app's job (a `data:` entry). Run starts curation.compute-start on
+# it, a sliced job beside the frame (on single-threaded wasm too), its progress in the window; Stop
+# ends it at its next step. When the job is done, (curation-step) puts the curated surface on the
+# same tree as a new geometry, the output `curated` of the result dataset (data-put), where a scene
+# node draws it; the input stays as it was beside it:
+#     - node: curated
+#       source: { data: surface, item: curated }   # drawn once the first run is done
+# Each run replaces it (the dataset's rev goes up, so every node viewing it redraws).
+#
+# The parameters are surface_curation_params' (cvc/geometry/surface_curation_params.h), under
+# <job>.params.*, in PP1's generated panel (cvc://components/params/surface_curation_panel.ari),
+# seeded from the op's table (params.defaults "curation.compute") the first time. Pockets and
+# Tunnels choose how many of the largest features stay open; every other one is filled. Two
+# neighbouring clusters merge into one feature when each maximum's squared radius over the facet's
+# squared circumradius is below the merge ratio (9999, the legacy default, merges nearly all).
+#
+# Import the file for its unit and its functions:
+#   curation   the window
+#       args: source (surface)   the dataset holding the surface (data.<source>)
+#             item (geometry)    its output with the surface
+#             result (surface)   the dataset the curated surface goes in, as its output `curated`
+#             job (curation)     the state prefix of the job's keys: busy, status, progress, phase,
+#                                pid, result (cvc/core/job_keys.h), params.*, info.*
+#             title (Surface curation), id (curation)
+#   (curation-step JOB RESULT)   call from on_tick: seeds JOB.params once, and once a run is done
+#                                puts its surface in the dataset RESULT and its counts under
+#                                JOB.info.{triangles, surface_points, pockets, tunnels, voids,
+#                                filled, kept, points, filled_cells, features, warnings}
+#   (curation-run JOB SOURCE ITEM)   the Run button: starts a run on data.SOURCE.ITEM with
+#                                JOB.params; returns the task's pid
+#   (curation-defaults JOB)      the Defaults button: the table's defaults back in JOB.params
+#
+# Use it:
+#     import: cvc://components/mesh/curation.ari
+#     data:
+#       surface: { uri: molecule.off, as: mesh }
+#     on_tick: (curation-step "curation" "surface")
+#     windows:
+#       - include: curation
+#     scene:
+#       nodes:
+#         - { node: curated, source: { data: surface, item: curated } }
+
+import: cvc://components/params/surface_curation_panel.ari
+
+functions: |
+  ; The table's fields, in its order (surface_curation_params).
+  (defun curation-fields ()
+    (list "merge_ratio" "pockets" "tunnels" "cocone_phi" "sharp_phi" "flat_phi" "flatness_ratio"))
+  ; The table's defaults in JOB.params.*, each as its shortest text.
+  (defun curation-defaults (job)
+    (set d (params.defaults "curation.compute"))
+    (for k (curation-fields)
+      (state-set (str-concat job ".params." k) (str (get-attr d k)))))
+  ; JOB.params.* seeded from the table the first time.
+  (defun curation-seed (job)
+    (set v (state-get (str-concat job ".params.cocone_phi")))
+    (if (or (is-null v) (= v "")) (curation-defaults job) #f))
+  ; Start a run on data.SOURCE.ITEM with JOB.params: its keys under JOB, its pid returned.
+  (defun curation-run (job source item)
+    (curation-seed job)
+    (set p (dict))
+    (for k (curation-fields)
+      (set-attr p k (state-get (str-concat job ".params." k))))
+    (curation.compute-start (str-concat "data." source "." item) p job))
+  ; One feature as a line: "1. tunnel, 2 mouths, volume 312.25, kept".
+  (defun curation-feature (rank f)
+    (set m (get-attr f "mouths"))
+    (str-concat (str rank) ". " (get-attr f "kind") ", " (str m)
+                (if (= m 1) " mouth" " mouths") ", volume "
+                (str (/ (math.round (* 100 (get-attr f "volume"))) 100.0))
+                (if (get-attr f "kept") ", kept" ", filled")))
+  ; From on_tick: once the run JOB last started is done, its surface as RESULT's output `curated`
+  ; and its counts under JOB.info.* (info.features: every feature, a line each, the largest first).
+  ; JOB.stored names the last run taken in.
+  (defun curation-step (job result)
+    (curation-seed job)
+    (set pid (state-get (str-concat job ".pid")))
+    (if (and (not (is-null pid)) (!= pid "")
+             (= (state-get (str-concat job ".busy")) "0")
+             (!= pid (state-get (str-concat job ".stored"))))
+      (begin
+        (state-set (str-concat job ".stored") pid)
+        (set r (state-data-get (str-concat job ".result")))
+        (if r
+          (begin
+            (data-put result "curated" (get-attr r "surface"))
+            (for k (list "triangles" "surface_points" "pockets" "tunnels" "voids" "filled" "kept"
+                         "points" "filled_cells")
+              (state-set (str-concat job ".info." k) (str (get-attr r k))))
+            (set lines "")
+            (set rank 0)
+            (for f (get-attr r "features")
+              (set rank (+ rank 1))
+              (set lines (if (= lines "") (curation-feature rank f)
+                             (str-concat lines "\n" (curation-feature rank f)))))
+            (state-set (str-concat job ".info.features") lines)
+            (set w "")
+            (for line (get-attr r "warnings")
+              (set w (if (= w "") line (str-concat w "; " line))))
+            (state-set (str-concat job ".info.warnings") w))
+          #f))
+      #f))
+
+units:
+  curation:
+    args: { source: surface, item: geometry, result: surface, job: curation, title: Surface curation, id: curation }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - text: "surface"
+        bind: data.{source}.status
+        tooltip: "the dataset the surface comes from (data.{source}.{item}): ready once the app has it"
+      - text: "status"
+        bind: "{job}.status"
+      - progress: progress
+        bind: "{job}.progress"
+        hi: 100
+        overlay: "{job}.phase"
+      - text: "tunnels"
+        bind: "{job}.info.tunnels"
+        tooltip: "clusters outside the surface with two or more mouths"
+      - text: "pockets"
+        bind: "{job}.info.pockets"
+        tooltip: "clusters outside the surface with one mouth"
+      - text: "voids"
+        bind: "{job}.info.voids"
+        tooltip: "clusters outside the surface with no mouth: cavities the outside cannot reach"
+      - text: "kept"
+        bind: "{job}.info.kept"
+        tooltip: "the features left open: the largest Tunnels tunnels and voids, and the largest Pockets pockets"
+      - text: "filled"
+        bind: "{job}.info.filled"
+        tooltip: "the features filled: every one not kept"
+      - text: "features"
+        bind: "{job}.info.features"
+        tooltip: "every feature, the largest first, with its mouths and volume, kept or filled"
+      - text: "triangles"
+        bind: "{job}.info.triangles"
+        tooltip: "the curated surface's triangles, over {job}.info.surface_points of the input points"
+      - text: "points"
+        bind: "{job}.info.points"
+        tooltip: "the points of the surface read"
+      - text: "warnings"
+        bind: "{job}.info.warnings"
+      - separator
+      - include: surface_curation_params
+        args: { keys: "{job}.params" }
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - button: Run
+            on: (curation-run "{job}" "{source}" "{item}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the surface with all but its largest pockets and tunnels filled, with these parameters, as a job beside the frame"
+          - button: Stop
+            on: (job.cancel (int (state-get "{job}.pid")))
+            enabled_when: (= (state-get "{job}.stoppable") "1")
+            tooltip: "end the run at its next step; the curated surface from the last run stays"
+          - button: Defaults
+            on: (curation-defaults "{job}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the parameters' defaults (the legacy library's and VolumeRover2's dialog's)"

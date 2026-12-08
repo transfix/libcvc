@@ -54,6 +54,11 @@
 //   /apps/silent/       the app again, with a page config that makes it a conference client of
 //                       /apps/silent-relay: a WebSocket "relay" that sends one empty frame, then
 //                       nothing, and keeps the connection open
+//   /apps/mounted/      with --arisrv: the app again, with a page config that runs
+//                       src/arisrv/tests/mounted_apps_web.ari, two mounted applications with
+//                       relays (transfix/libcvc#1683), on that arisrv (a stock relay, run here
+//                       with mounted_apps_server.ari) through /apps/mounted-relay, a WebSocket
+//                       passed through to it, so the page's CSP (connect-src 'self') holds
 //   /apps/py/           ariglx-web's files again, beside the --pydocs documents; /apps/pyprog/ the
 //                       same with a page config that runs program.py and preloads program.ari
 //   /apps/wasm/         ariglx-web's files again, beside the --wasmdocs documents and guests
@@ -74,6 +79,7 @@ import {execFileSync, spawn} from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -85,12 +91,13 @@ const opt = name => {
 };
 const WEB = opt('--web'), DOCSET = opt('--docset'), CHROME = opt('--chrome');
 const SHOTS = opt('--shots'), PYDOCS = opt('--pydocs'), WASMDOCS = opt('--wasmdocs');
+const ARISRV = opt('--arisrv'); // a relay for the mounted applications' case (any libcvc 4.x)
 const EXPECT_PIL = argv.includes('--expect-pil');
 const ISOLATED = argv.includes('--isolated');
 if (!WEB || !DOCSET || !CHROME || (EXPECT_PIL && !PYDOCS)) {
   console.error('usage: arigl_web_smoke.mjs --web DIR --docset DIR --chrome PATH ' +
-                '[--pydocs DIR [--expect-pil]] [--wasmdocs DIR] [--isolated] [--shots DIR] ' +
-                '[--keep]');
+                '[--pydocs DIR [--expect-pil]] [--wasmdocs DIR] [--arisrv PATH] [--isolated] ' +
+                '[--shots DIR] [--keep]');
   process.exit(2);
 }
 // ariglx-web's package (ariglx.js, python312.zip); --pydocs and --wasmdocs are for it alone.
@@ -195,6 +202,70 @@ function silentRelay(req, socket) {
   socket.on('data', d => { if (d.length && (d[0] & 0x0f) === 0x08) { silent.closes++; socket.end(); } });
   socket.on('error', () => {});
 }
+// /apps/mounted/ (--arisrv): two applications in a mounts: slot, each with a relay: block
+// (transfix/libcvc#1683): src/arisrv/tests/mounted_apps_web.ari and the documents it mounts, which
+// the page preloads (a mounts: entry's document is not a reference the page follows). The page's
+// --relay is the relay this test runs, through /apps/mounted-relay; beta's token is its own.
+const MOUNTED_DIR = fileURLToPath(new URL('../../../arisrv/tests/', import.meta.url));
+const MOUNTED_CONFIG = JSON.stringify({
+  src: 'mounted_apps_web.ari',
+  flags: ['--relay', '{ws_origin}/apps/mounted-relay', '--relay-room', 'ctest'],
+  env: {MOUNTED_BETA_TOKEN: 'beta-token-0123456789'},
+  preload: ['mounted_apps/alpha_web.ari', 'mounted_apps/beta_web.ari'],
+});
+const mountedRelay = {proc: null, ws: 0, lines: [], upgrades: 0, open: 0};
+// The relay: a stock arisrv on loopback ports, serving room ctest with mounted_apps_server.ari.
+async function startMountedRelay() {
+  const r = mountedRelay;
+  r.proc = spawn(ARISRV, ['--room', 'ctest', '--state-listen', '127.0.0.1:0', '--media-listen',
+                          '127.0.0.1:0', '--ws-listen', '127.0.0.1:0', '--doc',
+                          path.join(MOUNTED_DIR, 'mounted_apps_server.ari')],
+                 {stdio: ['ignore', 'pipe', 'pipe']});
+  let serving = false;
+  const take = d => {
+    for (const line of d.toString().split('\n')) {
+      if (!line) continue;
+      r.lines.push(line);
+      const m = /websocket \(browser\) clients: ws=\S+?:(\d+)/.exec(line);
+      if (m) r.ws = Number(m[1]);
+      if (line.includes("serving room '")) serving = true;
+    }
+  };
+  r.proc.stdout.on('data', take);
+  r.proc.stderr.on('data', take);
+  process.on('exit', () => { try { r.proc.kill(); } catch {} });
+  for (const until = Date.now() + 60000; Date.now() < until; await sleep(100))
+    if (r.ws && serving) return;
+  throw new Error('arisrv did not serve its room:\n' + r.lines.join('\n'));
+}
+// /apps/mounted-relay: the page's WebSocket, passed through to the relay's WebSocket port as it
+// came (its upgrade request, then both ways).
+function mountedRelayProxy(req, socket, head) {
+  mountedRelay.upgrades++;
+  mountedRelay.open++;
+  let closed = false;
+  const up = net.connect(mountedRelay.ws, '127.0.0.1', () => {
+    let raw = `GET / HTTP/1.1\r\n`;
+    for (let i = 0; i < req.rawHeaders.length; i += 2)
+      raw += req.rawHeaders[i].toLowerCase() === 'host'
+                 ? `Host: 127.0.0.1:${mountedRelay.ws}\r\n`
+                 : `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+    up.write(raw + '\r\n');
+    if (head && head.length) up.write(head);
+    socket.pipe(up);
+    up.pipe(socket);
+  });
+  const end = () => {
+    if (!closed) mountedRelay.open--;
+    closed = true;
+    socket.destroy();
+    up.destroy();
+  };
+  up.on('error', end);
+  socket.on('error', end);
+  up.on('close', end);
+  socket.on('close', end);
+}
 const FLAKY_BLOB = Buffer.alloc(256 * 1024, 7);
 const flaky = {hits: 0, reloads: 0};
 function serveFlaky(req, res) {
@@ -214,6 +285,14 @@ function fileFor(urlPath) {
   if (rest === 'mol/ariadne.config.json') return {json: MOL_CONFIG};
   if (rest === 'flaky/ariadne.config.json') return {json: FLAKY_CONFIG};
   if (rest === 'silent/ariadne.config.json') return {json: SILENT_CONFIG};
+  if (ARISRV && rest === 'mounted/ariadne.config.json') return {json: MOUNTED_CONFIG};
+  if (ARISRV && rest.startsWith('mounted/')) {
+    const name = rest.slice('mounted/'.length);
+    if (name === '' || name === 'index.html') return path.join(WEB, 'index.html');
+    const shell = path.join(WEB, name);
+    if (fs.existsSync(shell) && fs.statSync(shell).isFile()) return shell;
+    return path.join(MOUNTED_DIR, name);
+  }
   if (rest === 'pix/ariadne.config.json') return {json: PIX_CONFIG};
   if (rest === 'pixsixel/ariadne.config.json') return {json: PIX_SIXEL_CONFIG};
   if (rest === 'pix/checker.png' || rest === 'pixsixel/checker.png') return CHECKER;
@@ -314,8 +393,10 @@ const server = http.createServer((req, res) => {
   res.writeHead(200, headers);
   fs.createReadStream(f).pipe(res);
 });
-server.on('upgrade', (req, socket) => {
+server.on('upgrade', (req, socket, head) => {
   if (new URL(req.url, 'http://x').pathname === '/apps/silent-relay') return silentRelay(req, socket);
+  if (ARISRV && new URL(req.url, 'http://x').pathname === '/apps/mounted-relay')
+    return mountedRelayProxy(req, socket, head);
   socket.destroy();
 });
 await new Promise(r => server.listen(0, '127.0.0.1', r));
@@ -707,6 +788,48 @@ if (HAS_WS)
   });
 else
   console.log('skip  a relay link silent for 10 s is closed (this package has no WebSocket transport)');
+// transfix/libcvc#1683: each application mirrors only its own namespace, under its own scope, and
+// each one's room-run and room-call reach the relay (whose answer to the call, "unavailable" naming
+// arisrvx --python, only a joined connection gets). alpha shares the page's connection (its
+// participant is the page's) and beta has its own (another participant): two sockets to the relay.
+const MOUNTED_LINE = new RegExp(
+    'mounted apps: alpha=joined beta=joined svc=up/- ops=-/open run=42/43 ' +
+    'calls=[^|]*arisrvx --python[^|]* \\| [^|]*arisrvx --python');
+// The participant each one joined as, from the page's log: the page's, alpha's and beta's.
+const participants = log => {
+  const as = re => (log.map(l => re.exec(l)).find(m => m) || [])[1];
+  return {page: as(/relay: joining \S+ \(room ctest\) as (\S+)/),
+          alpha: as(/relay: Alpha shares \S+ \(room ctest\) as (\S+?),/),
+          beta: as(/relay: Beta joining \S+ \(room ctest\) as (\S+?),/)};
+};
+// What the page prints (Module.print goes to the console).
+const CONSOLE = `(() => {
+window.__out = [];
+const log = console.log;
+console.log = function(...a) { window.__out.push(a.join(' ')); return log.apply(this, a); };
+})();`;
+const ownConnections = v => {
+  const p = participants(v.log);
+  return !!p.page && p.alpha === p.page && !!p.beta && p.beta !== p.page &&
+         mountedRelay.open === 2;
+};
+if (ARISRV && HAS_WS) {
+  await startMountedRelay();
+  cases.push({
+    name: 'two mounted applications join, mirror and call through their own relay connections',
+    url: `${ORIGIN}/apps/mounted/`,
+    inject: CONSOLE,
+    graceMs: 30000,
+    check: v => v.state === 'running' && v.out.some(l => MOUNTED_LINE.test(l)) && ownConnections(v),
+    report: v => [`relay sockets: ${mountedRelay.upgrades} opened, ${mountedRelay.open} open`,
+                  `participants: ${JSON.stringify(participants(v.log))}`,
+                  ...v.out.filter(l => /mounted apps:/.test(l)),
+                  ...v.log.filter(l => /relay:/.test(l)),
+                  ...mountedRelay.lines.slice(-15).map(l => 'arisrv: ' + l)],
+  });
+} else if (ARISRV) {
+  console.log('skip  two mounted applications\' relays (this package has no WebSocket transport)');
+}
 
 // The browser gate. NO_JSPI runs before the page's own script, as a browser without JSPI would
 // be; IPHONE and IPAD make it Chrome on an iPhone, and Safari on an iPad (whose user agent is a
@@ -1272,6 +1395,7 @@ for (const c of cases) {
 
 await closeChrome(chrome);
 server.close();
+if (mountedRelay.proc) mountedRelay.proc.kill();
 if (reran.length) {
   const said = `${reran.length} case(s) passed only on a second try, in a fresh Chrome, after ` +
                `their page's renderer died: ${reran.join('; ')}`;

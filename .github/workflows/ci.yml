@@ -413,6 +413,119 @@ jobs:
           # 77 (no cross-platform-deterministic Jolt) fails here too: the job exists to compare.
           "$node" build-wasm/bin/physics_replay_test.js src/cvc/tests/data/physics_replay_trace.json
 
+  # ─────────────── A generated world, the same bits in wasm (WORLD_IDENTITY WI2) ───────────────
+  #
+  # world_identity_golden_test generates every spec in src/cvc/tests/data/world_identity_golden.json
+  # and requires its id and per-layer digests, recorded natively: every lane that runs ctest runs it
+  # (Linux gcc, Windows MSVC, macOS clang on push or with the `macos` label), and this one builds a
+  # minimal libcvc (no cvcGL, no Jolt) with Assimp for the building library, threaded (wasm-mt)
+  # and single-threaded (wasm), and runs it under the emsdk's node. Only when the generator, what it
+  # builds on, or this file changed: the emsdk is a big download.
+  world-wasm:
+    name: world goldens (${{ matrix.flavor }}, node)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [wasm-mt, wasm]
+    concurrency:
+      group: ci-${{ github.ref }}-world-${{ matrix.flavor }}
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash # -eo pipefail: a failed install is not hidden behind `| tail`
+    env:
+      WASM_DEPS: ${{ github.workspace }}/wasm-deps
+      FLAVOR: ${{ matrix.flavor }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Did the generator change?
+        id: paths
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          run=true
+          if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ] \
+             && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            if ! git diff --name-only "$base" HEAD -- src/cvc/world inc/cvc/world src/cvc/lsys \
+                   inc/cvc/lsys src/cvc/algo inc/cvc/algo src/cvc/geometry/height_field.cpp \
+                   inc/cvc/geometry/height_field.h src/cvc/geometry/geometry.cpp \
+                   inc/cvc/geometry/geometry.h src/cvc/core/text.cpp inc/cvc/core/text.h \
+                   src/cvc/model src/cvc/tests/world_identity_golden_test.cpp \
+                   src/cvc/tests/data/world_identity_golden.json \
+                   src/cvc/tests/data/world_identity_buildings.glb \
+                   src/cvc/tests/data/world_identity_dem.npy CMakeLists.txt src/cvc/CMakeLists.txt \
+                   CMake cvcpkg/recipes/libcvc .github/workflows/ci.yml | grep -q .; then
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "the generator changed: $run"
+
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
+      - name: Install cvcpkg, cmake/ninja and the Emscripten SDK from the catalog
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          cvcpkg install cmake ninja --prefix "$RUNNER_TEMP/tools" --config release --link shared
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+          cvcpkg install emsdk --platform linux --prefix "$RUNNER_TEMP/emsdk" \
+            --config release --link shared --no-fallback-to-source
+          test -f "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          echo "CVC_EMSDK_DIR=$RUNNER_TEMP/emsdk" >> "$GITHUB_ENV"
+
+      - name: Install the ${{ matrix.flavor }} deps (boost, pegtl, Assimp, the compression libraries)
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          mkdir -p "$WASM_DEPS"
+          for p in zlib bzip2 xz zstd boost pegtl assimp; do
+            echo "=== $p ==="
+            cvcpkg install "$p" --prefix "$WASM_DEPS" \
+              --platform "$FLAVOR" --arch wasm32 --config release --link static \
+              --no-fallback-to-source 2>&1 | tail -3
+          done
+
+      - name: Build libcvc (${{ matrix.flavor }}, no GL) and world_identity_golden_test
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          # shellcheck disable=SC1091
+          source "$CVC_EMSDK_DIR/emsdk_env.sh"
+          pthreads=OFF
+          [ "$FLAVOR" = wasm-mt ] && pthreads=ON
+          emcmake cmake -G Ninja -S . -B build-wasm \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_FIND_ROOT_PATH="$WASM_DEPS" -DCMAKE_PREFIX_PATH="$WASM_DEPS" \
+            -DCVC_ENABLE_CUDA=OFF -DCVC_BUILD_TESTS=OFF -DCVC_BUILD_WORLD_GOLDEN=ON \
+            -DCVC_BUILD_CLI=OFF -DCVC_ENABLE_OPENMP=OFF -DDISABLE_CGAL=ON -DCVC_USING_HDF5=OFF \
+            -DCVC_USING_IMOD_MRC=OFF -DCVC_ENABLE_IMAGEMAGICK=OFF -DCVC_ENABLE_FFTW=OFF \
+            -DCVC_FFT_PROVIDER=none -DCVC_ENABLE_ASSIMP=ON -DCVC_ENABLE_MESHER=OFF \
+            -DCVC_ENABLE_SDF=OFF -DCVC_ENABLE_LIBIGL=OFF -DCVC_BUILD_LSYS_TOOLS=OFF \
+            -DCVC_BUILD_CVCGL=OFF -DCVC_BUILD_EXAMPLES=OFF -DCVC_WASM_PTHREADS="$pthreads" \
+            | tee configure.log
+          cmake --build build-wasm --target world_identity_golden_test -j"$(nproc)"
+
+      - name: Check the goldens under node
+        if: steps.paths.outputs.run == 'true'
+        timeout-minutes: 30
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          "$node" --version
+          "$node" build-wasm/bin/world_identity_golden_test.js \
+            src/cvc/tests/data/world_identity_golden.json | tee golden.log
+          # Assimp is in this build, so the building library's cases must run here too.
+          grep -q ', 0 skipped' golden.log \
+            || { echo "::error::a case was skipped: this build did not read the building library"; exit 1; }
+
   # ─────────────── The VolumeRover ports' tests under node (wasm-mt) ───────────────
   #
   # docs/roadmap/VOLROVER-LIBRARY-PORTS-ROADMAP.md §1.8: every port's tests run as wasm-mt
@@ -981,7 +1094,8 @@ jobs:
 
   # cvc::physics::mujoco_robot (docs/MUJOCO.md): a minimal libcvc with CVC_WITH_MUJOCO on, from
   # cvcpkg's mujoco and mujoco-menagerie only, running the Go2's tests (standing on flat and sloped
-  # height fields, pushes, the energy books, determinism), `cvc mujoco`, and its pycvc binding
+  # height fields, pushes, the energy books, determinism), the G1's walking policy (parity with
+  # mjchar's numpy walker, and walking), `cvc mujoco`, and its pycvc binding
   # (test_pycvc_mujoco.py, the gym's reset and step). No other lane turns MuJoCo on. Only when the
   # robot's code, what it stands on, its build or this file changed.
   mujoco:
@@ -1014,6 +1128,8 @@ jobs:
             if ! git diff --name-only "$base" HEAD -- src/cvc/physics inc/cvc/physics \
                    src/cvc/geometry/height_field.cpp inc/cvc/geometry/height_field.h \
                    src/cvc/tests/physics_mujoco_robot_test.cpp src/cvc/tests/CMakeLists.txt \
+                   src/cvc/tests/physics_g1_walk_test.cpp \
+                   src/cvc/tests/data/g1_rlgym_walk_trace.json \
                    src/cvc/ph inc/cvc/ph src/cvc/tests/ph_mech_test.cpp \
                    src/cvc-cli CMakeLists.txt src/cvc/CMakeLists.txt CMake \
                    bindings/pycvc/pycvc_mujoco.i bindings/pycvc/pycvc.i \
@@ -1063,8 +1179,8 @@ jobs:
             2>&1 | tee configure.log
           grep -q "cvc::physics::mujoco_robot ENABLED" configure.log \
             || { echo "::error::the configure did not find cvcpkg's MuJoCo"; exit 1; }
-          cmake --build build-mj --target physics_mujoco_robot_test ph_mech_test cvc-cli pycvc \
-            -j"$(nproc)"
+          cmake --build build-mj --target physics_mujoco_robot_test physics_g1_walk_test ph_mech_test \
+            cvc-cli pycvc -j"$(nproc)"
 
       - name: Run the Go2's tests, cvc mujoco and the pycvc binding
         if: steps.paths.outputs.run == 'true'
@@ -1074,6 +1190,12 @@ jobs:
           # Every test runs here: a skip means the build lost MuJoCo or the Menagerie.
           if grep -q '^\[  SKIPPED \]' mujoco_test.txt; then
             echo "::error::MuJoCo tests skipped in the lane that builds MuJoCo"; exit 1
+          fi
+          # The G1's walking policy: the parity check against mjchar's trace, and the walk tests.
+          build-mj/bin/physics_g1_walk_test 2>&1 | tee g1_walk_test.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          if grep -q '^\[  SKIPPED \]' g1_walk_test.txt; then
+            echo "::error::G1 walk tests skipped in the lane that builds MuJoCo"; exit 1
           fi
           # cvc::ph's Go2 legs against MuJoCo's own kinematics (mechanical.h's go2_foot).
           build-mj/bin/ph_mech_test --gtest_filter='PhMech.Go2Feet*' 2>&1 | tee ph_mech_test.txt
@@ -1099,6 +1221,9 @@ jobs:
             echo "### MuJoCo robot (Go2)"
             echo '```'
             grep -E '^(flat|slope|push|dt)' mujoco_test.txt || true
+            echo
+            echo "### G1 walking"
+            grep -E '^g1 ' g1_walk_test.txt || true
             echo
             cat stand.json
             echo
@@ -1496,7 +1621,9 @@ jobs:
   # the error (src/arigl/web/test/arigl_web_smoke.mjs); and the context menu's Copy, Cut and Paste
   # must go through the browser's clipboard (arigl_web_clipboard.mjs); on a Mac's platform Cmd
   # must be the shortcut key (arigl_web_mac_keys.mjs); a picture's Save image...
-  # and (save-url) must download the file (arigl_web_save.mjs). xterm.js for ari's page
+  # and (save-url) must download the file (arigl_web_save.mjs). Two mounted applications with
+  # relays must each join, mirror and call through their own connection (transfix/libcvc#1683),
+  # against the catalog's arisrv. xterm.js for ari's page
   # comes from the prefix's xterm-js packages when installed, else the pinned npm download. Only
   # when the pages, their document loader, the clipboard, the overlay's keys, the recipe, how a
   # viewport widget's view draws (it draws into a WebGL2 framebuffer of its own: the
@@ -1536,6 +1663,11 @@ jobs:
                    inc/cvc/ariadne/files.h src/cvc/ariadne/files.cpp \
                    inc/cvc/ariadne/media_save.h src/cvc/ariadne/media_save.cpp \
                    inc/cvc/state/state_transport_ws.h src/cvc/state/state_transport_ws.cpp \
+                   inc/cvc/ariadne/conference/relay_session.h \
+                   src/cvc/ariadne/conference/relay_session.cpp \
+                   inc/cvc/ariadne/conference/room_calls.h src/cvc/ariadne/conference/room_calls.cpp \
+                   src/arisrv/tests/mounted_apps_web.ari src/arisrv/tests/mounted_apps_server.ari \
+                   src/arisrv/tests/mounted_apps \
                    src/cvc/tests/data/ariadne_docset src/cvcGL/wasm cvcpkg/recipes/arigl-web \
                    src/cvcGL/Clipboard.cpp src/cvcGL/ariadne/ImGuiBackend.cpp \
                    src/cvcGL/ImGuiOverlay.cpp src/cvcGL/ImGuiKeyNames.h src/cvcGL/SdlWindow.cpp \
@@ -1581,6 +1713,7 @@ jobs:
             --platform wasm --arch wasm32 --config release --link static --no-fallback-to-source
           # Noarch, so not resolvable from the recipe's (static) wasm deps: the recipe says why.
           cvcpkg install xterm-js xterm-js-addon-fit xterm-js-addon-webgl xterm-js-addon-image \
+            xterm-js-addon-unicode11 \
             --prefix "$WASM_DEPS" --platform any --config release --link shared --no-fallback-to-source
 
       - name: Build arigl-web (wasm, single-threaded) with the recipe's script
@@ -1596,6 +1729,18 @@ jobs:
           grep -qF "ari: xterm.js's image addon for the browser page from $WASM_DEPS/share/xterm.js" \
             build-arigl-web/configure.log \
             || { echo "::error::ari's page did not take the image addon from the prefix's xterm-js-addon-image"; exit 1; }
+          grep -qF "ari: xterm.js's Unicode 11 addon for the browser page from $WASM_DEPS/share/xterm.js" \
+            build-arigl-web/configure.log \
+            || { echo "::error::ari's page did not take the Unicode 11 addon from the prefix's xterm-js-addon-unicode11"; exit 1; }
+
+      # A relay for the page's mounted applications' case (transfix/libcvc#1683): the published
+      # arisrv (a stock relay; any libcvc 4.x speaks the page's protocol), not built here.
+      - name: Install a relay (arisrv) from the catalog
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          cvcpkg install arisrv --platform linux --prefix "$RUNNER_TEMP/relay" \
+            --config release --link shared --no-fallback-to-source
+          test -x "$RUNNER_TEMP/relay/bin/arisrv"
 
       - name: Load a document set in headless Chrome
         if: steps.paths.outputs.run == 'true'
@@ -1604,7 +1749,8 @@ jobs:
           chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
           "$chrome" --version
           "$node" src/arigl/web/test/arigl_web_smoke.mjs --web stage-arigl-web/share/arigl-web \
-            --docset src/cvc/tests/data/ariadne_docset --chrome "$chrome"
+            --docset src/cvc/tests/data/ariadne_docset --chrome "$chrome" \
+            --arisrv "$RUNNER_TEMP/relay/bin/arisrv"
 
       - name: Copy, cut and paste through the context menu in headless Chrome
         if: steps.paths.outputs.run == 'true'
@@ -2730,6 +2876,23 @@ jobs:
   # its cases are in state_exec_router_test (RT-3, groups that are not islands) and
   # ariadne_runtime_test (AR-5, PA-1..PA-6), which every leg runs already, and they are required in
   # all three legs: SAN_REQUIRED_S3D, appended as SAN_REQUIRED_S1A is.
+  # Threaded execution's Stage 3, S3b (isolated spawns: spawn sets, spawn-isolated, movable
+  # processes and pool.kill_owner's use of the owner gate; S3.md section 5) adds no binary: its
+  # cases are in state_exec_groups_test (spawn-isolated into a set's groups, a closure in its args,
+  # thirty-two children over eight groups, the fallback with no set, deterministic placement,
+  # inspect of an isolated child, a set at threads 0, a plain spawn from a movable parent, a set
+  # destroyed during a spawn burst: IS-3..IS-5, SI-1..SI-5, SS-1), state_exec_moves_test (a moved
+  # process's calls served by the group holding it, and the movable rule: IS-8, MV-1),
+  # state_exec_router_test (a group-0 parent and its spawn-group child, pool.kill_owner during
+  # spawns: RT-2, KO-4; pool.kill_owner's owner gate), exec_pool_test (spawn sets: placement, the
+  # three drives, the ended ring, retire, a place racing the teardown, a posted child the only
+  # owner of its args), ariadne_runtime_test (a teardown with children in four spawn groups:
+  # IS-10; a document's spawn set, its moves, Quit and teardown) and test_pycvc_exec_pool.py (a
+  # pooled Exec's spawn set: AR-6), which every leg runs already. SAN_BENCH runs mt.isolated_spawn
+  # at t=4 k=8: a parent's spawn-isolated children in a set of four groups, pumped by up to three
+  # workers and the caller, reporting to it by message through the router. Its cases and
+  # mt.isolated_spawn's point are required in all three legs: SAN_REQUIRED_S3B, appended as
+  # SAN_REQUIRED_S1A is.
   sanitizers:
     name: sanitizers / ${{ matrix.name }}
     runs-on: ubuntu-24.04
@@ -2745,7 +2908,8 @@ jobs:
           # both gcc legs, follow the locks phases'; "(" after a name keeps it from matching a
           # longer one. Stage 1a's are SAN_REQUIRED_S1A's, Stage 1b's SAN_REQUIRED_S1B's,
           # Stage 2a's SAN_REQUIRED_S2A's, Stage 2b's SAN_REQUIRED_S2B's, Stage 3a's
-          # SAN_REQUIRED_S3A's and Stage 3d's SAN_REQUIRED_S3D's, in every leg. A leg
+          # SAN_REQUIRED_S3A's, Stage 3d's SAN_REQUIRED_S3D's and Stage 3b's
+          # SAN_REQUIRED_S3B's, in every leg. A leg
           # may also name its own C and C++ compilers (cc, cxx; the runner's gcc otherwise), C++
           # tests (cxx_tests, for SAN_CXX_TESTS), bench runs (bench, for SAN_BENCH) and how some
           # of its C++ tests run (cxx_runs, run.sh's SAN_CXX_RUNS, with SAN_CXX_RUNS_S2B's lines
@@ -2936,6 +3100,7 @@ jobs:
             bench: |
               mt.groups --size t=8 --size groups=8 --size runs=1 --size pump=fork_join,continuous --size shape=even
               mt.cross_group_msg --size t=4 --size k=4 --size m=20 --size pump=fork_join,continuous
+              mt.isolated_spawn --size t=4 --size k=8 --size fib=14
     concurrency:
       group: ci-${{ github.ref }}-sanitizers-${{ matrix.name }}
       cancel-in-progress: true
@@ -2957,8 +3122,8 @@ jobs:
         net_engine_test ariadne_host_test param_table_test result_job_test job_intrinsics_test tet_complex_test
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test pocket_tunnel_intrinsics_test
-        secondary_structures_intrinsics_test
-        tiler_test molecule_view_test molecule_groups_test ses_test f2d_test
+        secondary_structures_intrinsics_test surface_curation_test surface_curation_intrinsics_test
+        tiler_test molecule_view_test molecule_groups_test ses_test molecular_surface_test f2d_test
         tiler_legacy_test tiler_intrinsics_test segmentation_test segmentation_intrinsics_test
         gradient_vector_diffusion_test critical_points_test seed_generators_test
         volume_grid_test class_surfaces_test volume_grid_segment_test volume_grid_contours_test
@@ -2979,6 +3144,7 @@ jobs:
         mt.multi_exec --size t=8 --size runs=1
         mt.groups --size t=8 --size groups=8 --size runs=1 --size pump=fork_join,continuous --size shape=even
         mt.cross_group_msg --size t=4 --size k=4 --size m=20 --size pump=fork_join,continuous
+        mt.isolated_spawn --size t=4 --size k=8 --size fib=14
       # Stage 2b's lines for run.sh's SAN_CXX_RUNS, after each leg's own cxx_runs: the stress
       # binary's default form is the one for these jobs (ST-1's and ST-2's short forms), so it runs
       # whole, its Stress suites included, whatever they are called.
@@ -3424,6 +3590,71 @@ jobs:
         ariadne_runtime_test: OK ] AriadneIsolatedDocs.PA14_AProxiedCallInsideACallersBodyRunsInline
         state_exec_groups_test: OK ] Groups.GR11b_TwoBlockedProxiedCallsInARowOnAWorker
       # ^ SAN_REQUIRED_S3D ends here (no comment line inside it).
+      # Stage 3's S3b required lines (the matrix's `required` format), the same in every leg:
+      # spawn-isolated and spawn sets (IS-3..IS-5, SI-1..SI-5, SS-1), moved calls and the movable
+      # rule (IS-8, MV-1), a group-0 parent meeting its child and pool.kill_owner during spawns
+      # (RT-2, KO-4), Ariadne's teardown with children in spawn groups (IS-10; S3.md section 4),
+      # a pooled Exec's isolated children (AR-6), the implementers' own cases in these binaries
+      # (spawn sets, kill_owner's gate, I's routing and verify hook, A's document spawn set, Y's
+      # pooled Execs) and mt.isolated_spawn's point. A case added to them adds its line.
+      SAN_REQUIRED_S3B: |
+        state_exec_groups_test: OK ] Groups.IS03_SpawnIsolated
+        state_exec_groups_test: OK ] Groups.IS04_AClosureInArgs
+        state_exec_groups_test: OK ] Groups.IS05_ThirtyTwoChildren
+        state_exec_groups_test: OK ] Groups.SI01_NoSpawnSetSameResults
+        state_exec_groups_test: OK ] Groups.SI02_DeterministicPlacement
+        state_exec_groups_test: OK ] Groups.SI03_InspectOfAnIsolatedChild
+        state_exec_groups_test: OK ] Groups.SI04_AtThreadsZero
+        state_exec_groups_test: OK ] Groups.SI05_PlainSpawnFromAMovableParent
+        state_exec_groups_test: OK ] Groups.SS01_ASetDestroyedDuringASpawnBurst
+        state_exec_groups_test: OK ] Groups.S3bI_SpawnIsolatedPlacesThroughTheOwnersSet
+        state_exec_groups_test: OK ] Groups.S3bI_AnOwnedCallerWithNoSetFallsBack
+        state_exec_groups_test: OK ] Groups.S3bI_InspectOfAPidPublishedElsewhere
+        state_exec_groups_test: OK ] Groups.S3bI_AHostProxiedWrapperFollowsThePumpingGroup
+        state_exec_groups_test: OK ] Groups.S3bI_TheVerifyHookWalksMovableProcesses
+        state_exec_groups_test: OK ] Groups.S3bI_AFallbackChildOfANoEnvContextGetsItsArgs
+        state_exec_moves_test: OK ] Moves.IS08_MovedCallsAreServedByTheTarget
+        state_exec_moves_test: OK ] Moves.MV01_MovableOnlyWithoutAHook
+        state_exec_router_test: OK ] Router.RT02_AGroupZeroParentMeetsItsChild
+        state_exec_router_test: OK ] Router.KO04_KillOwnerDuringSpawnsAndMoves
+        state_exec_router_test: OK ] PoolKillOwnerGate.TwoKillOwnersOfOneOwnerNest
+        state_exec_router_test: OK ] PoolKillOwnerGate.AThrowReopensTheGate
+        state_exec_router_test: OK ] PoolKillOwnerGate.ASpawnEntryListedAfterTheReadIsRefused
+        state_exec_router_test: OK ] PoolKillOwnerGate.ASpawnEntryQueuedAtAnUndrivenGroupIsRefused
+        state_exec_router_test: OK ] PoolKillOwnerGate.AnUndrivenTargetEndsTheWaitAtItsBound
+        state_exec_router_test: OK ] PoolKillOwnerGate.ARefusedCallNeverClosesTheGate
+        exec_pool_test: OK ] SpawnSet.ConstructionMakesTheGroupsWithTheirPeers
+        exec_pool_test: OK ] SpawnSet.PlacementGoesToTheFewestLiveProcesses
+        exec_pool_test: OK ] SpawnSet.EachDriveRunsChildrenToTheirEnd
+        exec_pool_test: OK ] SpawnSet.TheEndedRingKeepsTheLast1024
+        exec_pool_test: OK ] SpawnSet.TheTeardownEndsOnlyItsOwnGroupsChildren
+        exec_pool_test: OK ] SpawnSet.ARetiredSetMakesWayForANewOne
+        exec_pool_test: OK ] SpawnSet.ASecondSetForTheOwnerThrowsAndTheFirstWorksOn
+        exec_pool_test: OK ] SpawnSet.TwoSetsMadeAtOnceForOneOwnerLeaveOne
+        exec_pool_test: OK ] SpawnSet.APlaceRacingTheTeardownIsPlacedAndEndedOrRefused
+        exec_pool_test: OK ] SpawnSet.RefusalsLeaveNothingWritten
+        exec_pool_test: OK ] SpawnSet.ThePostLeavesTheChildTheOnlyOwnerOfItsArgs
+        ariadne_runtime_test: OK ] SpawnContext.IS10_TeardownWithChildrenInFourSpawnGroups
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_NoSpawnSetRunsTheChildInTheDocumentsGroup
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_ASpawnSetRunsTheChildrenAndTheSweepReapsThem
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_AGroupZeroOrHostDocumentHasNoSpawnSet
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_AMoveRetiresTheSpawnSetAndMakesANewOne
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_TeardownWithChildrenInTheSpawnGroups
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_ASandboxStillRefusesSpawnIsolated
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_ASpawnChildHasNoDocumentScope
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_IdleCountsTheSpawnGroups
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_QuitStopsAChildInASpawnGroup
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_ClosingAMountStopsItsChildInASpawnGroup
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_QuitKillsAChildStillQueuedAtItsSpawnGroup
+        ariadne_runtime_test: OK ] AriadneIsolatedDocs.S3bA_ClosingAMountKillsAChildStillQueuedAtItsSpawnGroup
+        test_pycvc_exec_pool.py: ok: test_s3by_isolated_children_run_in_the_spawn_groups
+        test_pycvc_exec_pool.py: ok: test_s3by_busy_children_keep_their_parent_alive
+        test_pycvc_exec_pool.py: ok: test_s3by_registered_functions_in_an_isolated_child
+        test_pycvc_exec_pool.py: ok: test_s3by_close_from_an_isolated_child_raises
+        test_pycvc_exec_pool.py: ok: test_s3by_ended_children_are_reaped
+        test_pycvc_exec_pool.py: ok: test_ar06_isolated_children
+        mt.isolated_spawn: t=4 k=8 fib=14 spawn=isolated
+      # ^ SAN_REQUIRED_S3B ends here (no comment line inside it).
       # The connection engine's (cvc/net/net_engine.h, ARIADNE_NET_ENGINE.md N1, N3) required
       # lines, in every leg: its I/O threads take commands from the test's thread and post events
       # back, so its ordering, group, backpressure, stop and fan-out cases (300 receivers under
@@ -3554,6 +3785,7 @@ jobs:
             ${{ env.SAN_REQUIRED_S2B }}
             ${{ env.SAN_REQUIRED_S3A }}
             ${{ env.SAN_REQUIRED_S3D }}
+            ${{ env.SAN_REQUIRED_S3B }}
             ${{ env.SAN_REQUIRED_NET }}
         run: bash .github/sanitizers/run.sh "${{ matrix.name }}"
 
