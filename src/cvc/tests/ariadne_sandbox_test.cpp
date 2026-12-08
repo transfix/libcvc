@@ -539,7 +539,7 @@ TEST(AriadneSandbox, AProgramHostConfinesAProgramWithoutARuntime) {
         return se::value_t(std::string(verb) + " ran");
       });
   };
-  hooks.has = [](se::exec_group *, std::shared_ptr<const std::set<std::string>>) {
+  hooks.has = [](const ProgramContext &, se::exec_group *) {
     return ProgramHost::HasFn([](const std::string &) { return true; });
   };
   ProgramHost host(app, "doc", "owner#1", &channels, &document, std::move(hooks));

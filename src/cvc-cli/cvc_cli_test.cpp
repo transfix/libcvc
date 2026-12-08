@@ -3292,6 +3292,62 @@ TEST_F(CvcCliTest, PocketsOfAPlaneFails) {
   EXPECT_NE(std::string::npos, bad.output.find("cocone_phi")) << bad.output;
 }
 
+// cvc curate (the Curation port, V2): the same inputs as cvc pockets'.
+
+TEST_F(CvcCliTest, CurateHelp) {
+  auto r = cvc("curate --help");
+  EXPECT_EQ(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("--merge-ratio"));
+  EXPECT_NE(std::string::npos, r.output.find("--pockets"));
+  EXPECT_NE(std::string::npos, r.output.find("--tunnels"));
+  EXPECT_NE(std::string::npos, r.output.find("--cocone-phi"));
+  EXPECT_NE(std::string::npos, r.output.find("--features"));
+}
+
+TEST_F(CvcCliTest, CurateABallWithATunnel) {
+  // tunnel.pts: a ball with a chamber and two necks cut out; the chamber is the largest feature, a
+  // tunnel with two mouths. Kept by default (3 tunnels), filled with --tunnels 0.
+  const std::string in = path("tunnel.off"), out = path("curated.off");
+  if (!write_golden_input_off("pockettunnel/tunnel.pts", in))
+    GTEST_SKIP() << "tools/volrover-goldens/inputs not found";
+  auto kept = cvc("curate \"" + in + "\" -o \"" + out + "\"");
+  SKIP_WITHOUT_SKELETON(kept);
+  ASSERT_EQ(0, kept.exit_code) << kept.output;
+  EXPECT_NE(std::string::npos, kept.output.find("0 tunnel mouths 2 volume ")) << kept.output;
+  EXPECT_NE(std::string::npos, kept.output.find(" kept\n")) << kept.output;
+  EXPECT_NE(std::string::npos, kept.output.find("Filled ")) << kept.output;
+  cvc::app app;
+  cvc::geometry k(app, out);
+  EXPECT_GT(k.num_tris(), 0u);
+
+  auto filled = cvc("curate \"" + in + "\" -o \"" + path("filled.off") +
+                    "\" --tunnels 0 --pockets 0 --features \"" + path("f.txt") + "\"");
+  ASSERT_EQ(0, filled.exit_code) << filled.output;
+  EXPECT_NE(std::string::npos, filled.output.find("0 tunnel mouths 2 volume ")) << filled.output;
+  EXPECT_EQ(std::string::npos, filled.output.find(" kept\n")) << filled.output;
+  cvc::geometry f(app, path("filled.off"));
+  EXPECT_GT(f.num_tris(), 0u);
+  // The chamber filled, its walls go: fewer triangles, over fewer points.
+  EXPECT_LT(f.num_tris(), k.num_tris());
+  EXPECT_LT(f.num_points(), k.num_points());
+  // --features: a header, then the lines the command printed.
+  const std::string list = slurp(path("f.txt"));
+  EXPECT_EQ(0u, list.rfind("# cvc curate ", 0)) << list;
+  EXPECT_NE(std::string::npos, list.find("\n0 tunnel mouths 2 volume ")) << list;
+}
+
+TEST_F(CvcCliTest, CurateAPlaneFails) {
+  const std::string in = path("plane.off");
+  write_plane_off(in);
+  auto r = cvc("curate \"" + in + "\" -o \"" + path("p.off") + "\"");
+  SKIP_WITHOUT_SKELETON(r);
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("one plane")) << r.output;
+  auto bad = cvc("curate \"" + in + "\" -o \"" + path("p.off") + "\" --merge-ratio -1");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("merge_ratio")) << bad.output;
+}
+
 TEST_F(CvcCliTest, SecondaryHelp) {
   auto r = cvc("secondary --help");
   EXPECT_EQ(0, r.exit_code);

@@ -1053,6 +1053,45 @@ plans with its vehicles' own limits.
   agents are then on the kinematic bicycle (`fallback()` is true). Boats need Jolt: without it
   the name falls back to the kinematic bicycle as a preset does.
 
+### A world the host borrows: `borrow_world`
+
+A host that already runs a world, a scene's (Ariadne's `SceneWorld`) with its terrain, buildings
+and everything else in it, can put the agents' vehicles in that world instead of one of
+`plant_host`'s own:
+
+```cpp
+host.borrow_world(&scene.world(), scene.ground_bodies(), [&] {
+  // the owner steps its world one tick, the plant's reference_substeps() of its fixed steps,
+  // each wrapped in the host's hooks (a SceneWorld::follow with before_each / after_each does it)
+  for (int k = 0; k < host.active()->reference_substeps(); ++k) {
+    host.before_world_step();
+    scene.world().step();
+    host.after_world_step();
+  }
+});
+host.use(sim, "dynamic4w"); // the vehicles go into the scene's world
+```
+
+- **The world is the owner's.** Its static bodies are what the vehicles collide with
+  (`set_geometry`, the flat ground and `set_water` do not apply), the ground bodies given are what
+  they drive on, and the owner steps it: the plants run with `step_world` off.
+- **The step function** is how the owner steps it one tick. The host runs it in each of the sim's
+  ticks, between the plant's `advance()` (a dynamic model's tick begins there; a Jolt preset's
+  vehicles are driven from `command()` and read back there, so for them it runs first) and the
+  sim's readback. A tick then runs as in a world of the host's own: the same poses every tick, bit
+  for bit, and the same `state_hash` in the end (`physics_plant_host_test`). The tick's energy
+  books and plant sample come at the next tick's `advance()`, as the plants' own external mode
+  has them. Without a step function the owner steps on its own schedule and the sim reads its
+  vehicles a tick behind the world.
+- **`steps_last_tick()`** counts the owner's steps in the last tick.
+- **A switch, or the host's end, takes the vehicles out** of the borrowed world (a Jolt preset's
+  vehicles and the boats stay in a world their plant leaves; the host removes them), so what the
+  world holds besides is left as it was.
+- **`world_gone(sim)`:** the owner made its world afresh (a restart). The plants go without
+  touching it and the sim drives the bicycle; `borrow_world` again with the new ground's ids, then
+  `use()`.
+- The world must outlive the host's use of it.
+
 The cvcGL nav demos (C++ programs, since retired for their Ariadne documents) took `--plant`
 (`kinematic`, `humvee`, `roboracer`), and the restart panel had a plant control. They used three
 Jolt worker threads natively and none in the browser.

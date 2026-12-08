@@ -255,10 +255,15 @@ def world_from_data(app, path, *, half=None, cell=2.0) -> World:
                  {"source": "data", "uri": uri, "canonical": canonical, "path": path})  # fmt: skip
 
 
-def building_library() -> str:
-    """The building archetypes the generator uses, by the generated_world node's own rule outside
-    wasm: ``$CVC_NAV_BUNDLE`` (a buildings.glb, or a directory holding one), else none (procedural
-    massing). Python and the scene then make the same world."""
+def building_library(app=None) -> str:
+    """The building archetypes the generator uses, where every host looks
+    (``pycvc.find_building_library``: ``$CVC_NAV_BUNDLE``, a buildings.glb or a directory holding
+    one, then the wasm mount), else none (procedural massing). Python, the generated_world node and
+    the terrain lab then make the same world. Without an ``app`` (it reads the library with its
+    model handlers), ``$CVC_NAV_BUNDLE``'s glb, which ``pycvc.generate_world`` refuses without one,
+    so a library never goes missing quietly."""
+    if app is not None:
+        return pycvc.find_building_library(app)
     env = os.environ.get("CVC_NAV_BUNDLE", "")
     if not env:
         return ""
@@ -277,14 +282,16 @@ def generate(params: dict, app=None) -> object:
     for k in ("terrain", "city", "terrain_file"):
         if k in clean:
             clean[k] = str(clean[k])
-    return pycvc.generate_world(clean, building_library(), app=app)
+    return pycvc.generate_world(clean, building_library(app), app=app)
 
 
 def world_from_generated(gen, *, cell=None) -> World:
-    """A generated world (:func:`generate`): its terrain, buildings, hard ground and water."""
+    """A generated world (:func:`generate`): its terrain, buildings, hard ground and water. Its info
+    has its id (``world_id``: the world by its spec, docs/roadmap/WORLD_IDENTITY.md)."""
     terrain = gen.terrain()
     bounds = terrain.bounds2d()
     info = dict(gen.info())
+    info["world_id"] = gen.world_id()
     cell = cell or max(2.0, (bounds[2] - bounds[0]) / 600.0)
     occ = _rasterize(gen.world(), bounds, cell)
     return World("generated", occ, bounds, gen.height, gen.world(), {"source": "generated", **info})
@@ -1678,6 +1685,7 @@ def save_log(log, host, path, **meta) -> str:
     and the generator's ``world.*`` keys in its meta, and ``meta`` besides. Returns the path."""
     log.meta["settings"] = {d["path"]: d["value"] for d in settings(host.app, host.prefix)}
     log.meta["world_keys"] = {k: host.get(f"world.{k}") for k in WORLD_KEYS}
+    log.meta["world_id"] = host.get("world.id") or ""  # the world by its id (WORLD_IDENTITY.md)
     log.meta.update(meta)
     return log.save(path)
 
@@ -1967,7 +1975,8 @@ def make_world(host, kind, cell=None) -> World:
             v = host.get(f"world.{k}")
             if v in (None, ""):
                 continue
-            params[k] = v if k in ("terrain", "city", "terrain_file") else float(v)
+            # The seed as its text, exactly (a float holds every seed only below 2^53).
+            params[k] = v if k in ("seed", "terrain", "city", "terrain_file") else float(v)
         return world_from_generated(generate(params, app=host.app), cell=cell)
     return flat_world(4.84)
 

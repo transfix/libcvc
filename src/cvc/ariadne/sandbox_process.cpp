@@ -35,6 +35,7 @@
 #include <cstring>
 #include <cvc/ariadne/sandbox_build.h>
 #include <cvc/ariadne/sandbox_process.h>
+#include <cvc/ariadne/sandbox_programs.h> // SH17c: the kinds its programs send
 #include <cvc/core/process.h>
 #include <cvc/state/state_exec/value_cbor.h>
 #include <deque>
@@ -174,7 +175,9 @@ se::value_t decode_sandbox_control(const std::vector<unsigned char> &bytes) {
   return v;
 }
 
-bool sandbox_control_taken(const std::string &kind) { return kind == "close" || kind == "reply"; }
+bool sandbox_control_taken(const std::string &kind) {
+  return kind == "close" || kind == "reply" || sandbox_shell_takes_program_kind(kind);
+}
 
 se::value_t sandbox_field(const se::value_t &msg, const std::string &key) {
   if (const auto *d = std::get_if<se::dict_ptr>(&msg.v); d && *d)
@@ -341,6 +344,8 @@ struct SandboxProcess::Impl {
   // request(): the next id, and the replies come for the ids waited on
   std::int64_t next_request = 0;
   std::map<std::int64_t, se::value_t> replies;
+  // SH17c what its programs sent (call, ended, ack, ps, warn), until the shell's thread takes it.
+  std::deque<se::value_t> messages;
 #if defined(CVC_SANDBOX_SPAWNS)
   // The shell's end of its pipe (SH17b), made with it, before it starts.
   std::shared_ptr<cvc::state_transport_pipe> transport;
@@ -452,6 +457,18 @@ bool SandboxProcess::Impl::on_control(const std::string &kind, const se::value_t
         replies[*n] = msg;
     }
     cv.notify_all();
+    return true;
+  }
+  if (sandbox_shell_takes_program_kind(kind)) { // SH17c: for the shell's thread (take_messages)
+    {
+      std::lock_guard<std::mutex> l(mu);
+      if (messages.size() >= kSandboxMessagesMax) {
+        why = "more than " + std::to_string(kSandboxMessagesMax) +
+              " messages the shell had not taken yet";
+        return false;
+      }
+      messages.push_back(msg);
+    }
     return true;
   }
   why = "a control message the shell does not take (" + kind + ")";
@@ -610,6 +627,14 @@ std::vector<std::string> SandboxProcess::log() const {
   std::lock_guard<std::mutex> l(m_->mu);
   return {m_->log.begin(), m_->log.end()};
 }
+std::vector<se::value_t> SandboxProcess::take_messages() {
+  std::lock_guard<std::mutex> l(m_->mu);
+  std::vector<se::value_t> out(std::make_move_iterator(m_->messages.begin()),
+                               std::make_move_iterator(m_->messages.end()));
+  m_->messages.clear();
+  return out;
+}
+
 std::uint64_t SandboxProcess::log_dropped() const {
   std::lock_guard<std::mutex> l(m_->mu);
   return m_->dropped;

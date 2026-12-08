@@ -272,6 +272,57 @@ std::string sniff_image_format(const void *data, std::size_t size) {
   return std::string();
 }
 
+bool read_image_header(const void *data, std::size_t size, const image_decode_limits &limits,
+                       image_header *out, std::string *why) {
+  try {
+    const auto *p = static_cast<const unsigned char *>(data);
+    if (!p || size == 0) {
+      set_why(why, "no image data");
+      return false;
+    }
+    if (size > limits.max_bytes) {
+      set_why(why, "the image file is too large (" + std::to_string(size) + " bytes)");
+      return false;
+    }
+    image_header h;
+    h.format = sniff_image_format(p, size);
+    if (h.format == "webp") {
+#ifdef CVC_HAVE_WEBP
+      WebPBitstreamFeatures f;
+      if (WebPGetFeatures(p, size, &f) != VP8_STATUS_OK) {
+        set_why(why, "webp: corrupt or truncated");
+        return false;
+      }
+      h.width = f.width;
+      h.height = f.height;
+      h.animated = f.has_animation != 0;
+#else
+      set_why(why, "webp: this build has no WebP decoder");
+      return false;
+#endif
+    } else if (!h.format.empty()) {
+      if (!detail::stb_info_memory(p, size, h.width, h.height)) {
+        set_why(why, h.format + ": corrupt or truncated");
+        return false;
+      }
+      h.animated = h.format == "gif" && gif_frame_count(p, size) > 1;
+    } else {
+      set_why(why, "not a PNG, JPEG, GIF, BMP or WebP");
+      return false;
+    }
+    if (!within(limits, h.width, h.height, why))
+      return false;
+    if (out)
+      *out = std::move(h);
+    return true;
+  } catch (const std::exception &e) {
+    set_why(why, e.what());
+  } catch (...) {
+    set_why(why, "could not read the header");
+  }
+  return false;
+}
+
 bool have_webp_decoder() {
 #ifdef CVC_HAVE_WEBP
   return true;

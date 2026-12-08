@@ -232,6 +232,7 @@ public:
   bool button(const char *label) override;
   bool button_with(const char *label, const ButtonLook &look) override; // §5.27 [>chosen<]
   bool menu_item_action(const char *label) override;
+  bool menu_item_with(const char *label, const MenuItemLook &look) override; // SH19c a shortcut
 
   bool item_clicked() override;
   bool item_hovered() override;
@@ -411,6 +412,7 @@ public:
     bool submenu = false;
     int depth = 0;
     bool disabled = false; // shown, but it cannot be chosen (a context menu's Cut with no text)
+    std::string shortcut;  // SH19c its key, shown after it ("(Ctrl+Q)" when shadowed)
   };
   struct HostedMenu {
     std::string label;

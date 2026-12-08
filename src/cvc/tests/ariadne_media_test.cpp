@@ -257,6 +257,43 @@ TEST(MediaFit, ScaleIsCappedBySourceAndWidthOnlyKeepsAspect) {
       media::fit_image(cvc::image(), 10, 10, media::Fit::Cover, media::Shape::Rect).empty());
 }
 
+// fit_scale: the picture downscaled by it first (as cvc-image-worker.js makes a box's copy: a
+// little over, for rounding) fits to the raster fit_image makes from the whole picture, for a box
+// of a width and a height. (A box of a width alone takes the picture's aspect, which the copy's
+// rounding moves by a pixel: the cache fits those from the whole picture.)
+TEST(MediaFit, APictureDownscaledByTheFitScaleFitsToTheSameRaster) {
+  const cvc::image a = checker(4, 4);
+  const cvc::image src = a.resized(2048, 1536, cvc::image::resize_filter::box);
+  const cvc::image tall = a.resized(1152, 2048, cvc::image::resize_filter::box);
+  int checked = 0;
+  for (const cvc::image *s : {&src, &tall})
+    for (const auto &[bw, bh] :
+         {std::pair{360, 270}, {480, 270}, {300, 300}, {1600, 1000}, {48, 48}, {640, 120}})
+      for (const media::Fit fit : {media::Fit::Contain, media::Fit::Cover, media::Fit::Fill}) {
+        const double k = media::fit_scale(s->width(), s->height(), bw, bh, fit);
+        ASSERT_GT(k, 0.0);
+        ASSERT_LE(k, 1.0);
+        const cvc::image whole = media::fit_image(*s, bw, bh, fit, media::Shape::Rect);
+        if (k > 0.7)
+          continue; // the copy would not be much smaller: the worker makes none
+        const int w = std::min(s->width(), int(std::ceil(s->width() * k * 1.01)) + 2);
+        const int h = std::min(s->height(), int(std::ceil(s->height() * k * 1.01)) + 2);
+        const cvc::image copy = media::fit_image(s->resized(w, h, cvc::image::resize_filter::box),
+                                                 bw, bh, fit, media::Shape::Rect);
+        EXPECT_EQ(copy.width(), whole.width())
+            << s->width() << " " << bw << "x" << bh << " " << static_cast<int>(fit);
+        EXPECT_EQ(copy.height(), whole.height())
+            << s->width() << " " << bw << "x" << bh << " " << static_cast<int>(fit);
+        ++checked;
+      }
+  EXPECT_GT(checked, 20);
+  // A box the picture doesn't fill: not downscaled at all.
+  EXPECT_EQ(media::fit_scale(100, 80, 400, 300, media::Fit::Cover), 1.0);
+  EXPECT_EQ(media::fit_scale(100, 80, 400, 0, media::Fit::Contain), 1.0);
+  // Width only: the raster is twice the box's width.
+  EXPECT_DOUBLE_EQ(media::fit_scale(2048, 1536, 120, 0, media::Fit::Contain), 240.0 / 2048);
+}
+
 TEST(MediaFit, PlaceholderHasTheBoxAspect) {
   const cvc::image p = media::placeholder_image(160, 90, media::Shape::Rect, false);
   EXPECT_NEAR(double(p.width()) / p.height(), 160.0 / 90.0, 0.1);
@@ -440,6 +477,224 @@ TEST(MediaCache, APauseInDrawingDropsNothing) {
   EXPECT_EQ(dropped[0], va.name);
 }
 
+namespace {
+
+// `n` pictures https://m.test/NAME-i.png at a w x h box (cover).
+std::vector<media::ImageRequest> boxes(const std::string &name, int n, int w, int h) {
+  std::vector<media::ImageRequest> out;
+  for (int i = 0; i < n; ++i)
+    out.push_back({"https://m.test/" + name + "-" + std::to_string(i) + ".png", "", w, h,
+                   media::Fit::Cover, media::Shape::Rect});
+  return out;
+}
+
+// One frame drawing `reqs`: whether every one is Ready.
+bool draw_all(media::ImageCache &cache, const std::vector<media::ImageRequest> &reqs) {
+  bool ready = true;
+  for (const media::ImageRequest &r : reqs)
+    ready = cache.image(r).status == media::Status::Ready && ready;
+  return ready;
+}
+
+// One frame drawing `r`: whether its own raster is Ready (not another box's standing in).
+bool own_ready(media::ImageCache &cache, const media::ImageRequest &r) {
+  const media::ImageView v = cache.image(r);
+  return v.status == media::Status::Ready && !v.stand_in;
+}
+
+// Frames drawing `reqs` every 10 ms for `ms`; the names dropped meanwhile.
+std::vector<std::string> draw_for(media::ImageCache &cache,
+                                  const std::vector<media::ImageRequest> &reqs, int ms) {
+  std::vector<std::string> dropped;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+  while (std::chrono::steady_clock::now() < until) {
+    draw_all(cache, reqs);
+    for (std::string &n : cache.take_dropped())
+      dropped.push_back(std::move(n));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return dropped;
+}
+
+} // namespace
+
+// What the screen shows stays, over the cap if it must. Dropping the least recently drawn picture
+// of a screen that shows more than max_bytes loaded it again on the next frame and dropped
+// another, every sweep, so a feed in a large window never finished loading
+// (cyberpcangel.com/nicotina, 2026-12-06). Only a picture not drawn for keep_seconds goes for the
+// cap.
+TEST(MediaCache, WhatTheScreenShowsStaysOverTheCap) {
+  cvc::app app;
+  media::ImageCache cache(app);
+  media::ImageCache::Limits lim;
+  lim.max_bytes = 1; // less than any picture
+  lim.keep_seconds = 0.3;
+  lim.sweep_seconds = 0.0;
+  cache.set_limits(lim);
+  const std::string png = encode(checker(16, 16), "png");
+  std::atomic<int> fetches{0};
+  cache.set_fetcher([&](const std::string &, const std::string &, media::FetchDone done) {
+    ++fetches;
+    done({true, png, ""});
+  });
+  std::vector<media::ImageRequest> screen = boxes("s", 4, 16, 16);
+  ASSERT_TRUE(settle([] {}, [&] { return draw_all(cache, screen); }));
+  // Frames drawing all four, for twice keep_seconds: none goes, none is fetched again.
+  EXPECT_TRUE(draw_for(cache, screen, 600).empty());
+  EXPECT_TRUE(draw_all(cache, screen));
+  EXPECT_EQ(fetches.load(), 4);
+  EXPECT_EQ(cache.stats().decodes, 4);
+  EXPECT_EQ(cache.stats().dropped_cap, 0);
+  // One no frame draws for longer than keep_seconds goes.
+  const media::ImageView gone = cache.image(screen.back());
+  screen.pop_back();
+  const std::vector<std::string> dropped = draw_for(cache, screen, 600);
+  ASSERT_EQ(dropped.size(), 1u);
+  EXPECT_EQ(dropped[0], gone.name);
+  EXPECT_EQ(cache.stats().dropped_cap, 1);
+  EXPECT_EQ(cache.stats().entries, 3u);
+}
+
+// The decoded pictures (up to max_image_px, kept to fit another box from) have their own cap: the
+// most recently fitted from stay within max_base_bytes. Uncounted, a feed of 30 phone photos kept
+// 30 of them, 12 MiB each (a 559 MB wasm heap, 2026-12-06). The fitted rasters outlive them.
+TEST(MediaCache, DecodedPicturesStayWithinTheirOwnCap) {
+  cvc::app app;
+  media::ImageCache cache(app);
+  media::ImageCache::Limits lim;
+  lim.max_base_bytes = 64 * 64 * 4; // one decoded picture
+  lim.sweep_seconds = 0.0;
+  cache.set_limits(lim);
+  const std::string png = encode(checker(64, 64), "png");
+  std::map<std::string, int> fetched;
+  cache.set_fetcher([&](const std::string &uri, const std::string &, media::FetchDone done) {
+    ++fetched[uri];
+    done({true, png, ""});
+  });
+  const std::vector<media::ImageRequest> feed = boxes("f", 3, 16, 16);
+  for (const media::ImageRequest &r : feed) { // one after another: the last is fitted last
+    ASSERT_TRUE(settle([] {}, [&] { return draw_all(cache, {r}); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  EXPECT_TRUE(draw_all(cache, feed)); // a sweep
+  media::ImageCache::Stats st = cache.stats();
+  EXPECT_EQ(st.entries, 3u);
+  EXPECT_EQ(st.bases, 1u);
+  EXPECT_EQ(st.base_bytes, 64u * 64u * 4u);
+  EXPECT_EQ(st.dropped_bases, 2);
+  EXPECT_EQ(st.decodes, 3);
+  // Another box of the last one fits from its decoded picture: no fetch, no decode.
+  media::ImageRequest big = feed[2];
+  big.w = big.h = 32;
+  ASSERT_TRUE(settle([] {}, [&] { return own_ready(cache, big); }));
+  EXPECT_EQ(fetched[feed[2].uri], 1);
+  EXPECT_EQ(cache.stats().decodes, 3);
+  // Another box of the first one fetches and decodes it again.
+  big = feed[0];
+  big.w = big.h = 32;
+  ASSERT_TRUE(settle([] {}, [&] { return own_ready(cache, big); }));
+  EXPECT_EQ(fetched[feed[0].uri], 2);
+  EXPECT_EQ(cache.stats().decodes, 4);
+  EXPECT_TRUE(cache.take_dropped().empty()); // no fitted raster went
+}
+
+// A feed, one of its pictures opened in the viewer over it, then back (cyberpcangel.com/nicotina,
+// 2026-12-06: the feed's pictures flashed and loaded again after a look at one). While the viewer
+// is open the feed draws nothing; back, every picture is ready on the first frame: nothing fetched,
+// decoded or fitted again, nothing dropped. Here idle_seconds is short; the default is five
+// minutes, where 30 s dropped the feed under a picture looked at for longer.
+TEST(MediaCache, BackFromTheViewerFetchesDecodesAndFitsNothing) {
+  EXPECT_GE(media::ImageCache::Limits{}.idle_seconds, 300.0);
+  cvc::app app;
+  media::ImageCache cache(app);
+  media::ImageCache::Limits lim;
+  lim.idle_seconds = 1.5;
+  lim.keep_seconds = 0.1;
+  lim.sweep_seconds = 0.0;
+  cache.set_limits(lim);
+  const std::string png = encode(checker(64, 48), "png");
+  std::atomic<int> fetches{0};
+  cache.set_fetcher([&](const std::string &, const std::string &, media::FetchDone done) {
+    ++fetches;
+    done({true, png, ""});
+  });
+  const std::vector<media::ImageRequest> feed = boxes("p", 6, 32, 24);
+  ASSERT_TRUE(settle([] {}, [&] { return draw_all(cache, feed); }));
+  media::ImageRequest viewer = feed[0];
+  viewer.w = 64;
+  viewer.h = 0; // its own shape, larger
+  ASSERT_TRUE(settle([] {}, [&] { return own_ready(cache, viewer); }));
+  const media::ImageCache::Stats before = cache.stats();
+  EXPECT_EQ(fetches.load(), 6); // the viewer's box fitted from the feed's decoded picture
+  EXPECT_TRUE(draw_for(cache, {viewer}, 800).empty());
+  EXPECT_TRUE(draw_all(cache, feed)); // the first frame back
+  EXPECT_TRUE(cache.take_dropped().empty());
+  const media::ImageCache::Stats after = cache.stats();
+  EXPECT_EQ(fetches.load(), 6);
+  EXPECT_EQ(after.decodes, before.decodes);
+  EXPECT_EQ(after.fits, before.fits);
+  EXPECT_EQ(after.dropped_idle + after.dropped_cap, 0);
+}
+
+// A box asked for for a frame or two (a view's first frame back, laid out at other widths before
+// its scroll bar came back) shows another box of its picture and costs nothing: no fetch, decode or
+// fit. One asked for longer than settle_seconds loads, with the other box standing in until it is
+// ready, never the placeholder.
+TEST(MediaCache, ABoxAskedForBrieflyShowsAnotherAndCostsNothing) {
+  cvc::app app;
+  media::ImageCache cache(app);
+  media::ImageCache::Limits lim;
+  lim.settle_seconds = 0.2;
+  lim.keep_seconds = 0.1;
+  lim.sweep_seconds = 0.0;
+  cache.set_limits(lim);
+  const std::string png = encode(checker(64, 48), "png");
+  std::atomic<int> fetches{0};
+  cache.set_fetcher([&](const std::string &, const std::string &, media::FetchDone done) {
+    ++fetches;
+    done({true, png, ""});
+  });
+  const std::vector<media::ImageRequest> feed = boxes("p", 4, 32, 24);
+  ASSERT_TRUE(settle([] {}, [&] { return draw_all(cache, feed); }));
+  const media::ImageCache::Stats before = cache.stats();
+  // One frame a little wider: each shows its picture's feed box, Ready.
+  std::vector<media::ImageRequest> wider = feed;
+  for (media::ImageRequest &r : wider)
+    r.w = 36;
+  for (std::size_t i = 0; i < wider.size(); ++i) {
+    const media::ImageView v = cache.image(wider[i]);
+    EXPECT_EQ(v.status, media::Status::Ready);
+    EXPECT_TRUE(v.stand_in);
+    EXPECT_EQ(v.name, cache.image(feed[i]).name);
+  }
+  EXPECT_FALSE(cache.busy()); // nothing to wait for
+  // A box of another shape (max_aspect's for a long picture) has no stand-in: its placeholder.
+  media::ImageRequest other = feed[0];
+  other.h = 96;
+  const media::ImageView ov = cache.image(other);
+  EXPECT_EQ(ov.status, media::Status::Loading);
+  EXPECT_FALSE(ov.stand_in);
+  ASSERT_TRUE(settle([] {}, [&] { return own_ready(cache, other); }));
+  // Then the feed's own boxes again, for longer than settle_seconds and keep_seconds.
+  EXPECT_TRUE(draw_for(cache, feed, 400).empty());
+  const media::ImageCache::Stats after = cache.stats();
+  EXPECT_EQ(fetches.load(), 4);
+  EXPECT_EQ(after.decodes, before.decodes);
+  EXPECT_EQ(after.fits, before.fits + 1); // the other shape's box, only
+  EXPECT_EQ(after.entries, 5u); // the boxes asked for once are gone; the other shape's stays
+  // A box asked for longer is fitted (from the decoded picture), its stand-in shown till then.
+  bool placeholder = false;
+  const auto fitted = [&] {
+    const media::ImageView v = cache.image(wider[0]);
+    placeholder = placeholder || v.status != media::Status::Ready;
+    return v.status == media::Status::Ready && !v.stand_in;
+  };
+  ASSERT_TRUE(settle([] {}, fitted));
+  EXPECT_FALSE(placeholder);
+  EXPECT_EQ(cache.stats().fits, before.fits + 2);
+  EXPECT_EQ(fetches.load(), 4);
+}
+
 TEST(MediaCache, TheNameHoldsNoCredentialOrUrl) {
   cvc::app app;
   media::ImageCache cache(app);
@@ -585,6 +840,11 @@ struct ImageBackend : Backend {
     backdrops.push_back("begin:" + bd.image + (bd.window ? ":window" : ":group"));
   }
   void end_backdrop() override { backdrops.push_back("end"); }
+  std::vector<std::string> columns; // "begin:<px>" / "end", and each picture drawn, in order
+  void begin_max_width(float px) override {
+    columns.push_back("begin:" + std::to_string(static_cast<int>(px)));
+  }
+  void end_max_width() override { columns.push_back("end"); }
 };
 
 // Every value in the app's state tree, for a scan for the token.
@@ -1928,6 +2188,66 @@ TEST(MediaDecode, AnimatedGifAndWebpKeepTheirFrames) {
   EXPECT_GE(w.frames.size(), 1u) << why; // every frame with libwebpdemux, else the first
 }
 
+// read_image_header: what a browser build hands the page to decode (createImageBitmap) is held to
+// the same limits, from the header alone; an animation stays with stb and libwebp, which keep its
+// frames.
+TEST(MediaDecode, TheHeaderSaysTheFormatSizeAndAnimationWithinTheLimits) {
+  const cvc::image src = checker(16, 8);
+  for (const auto &[ext, format] :
+       {std::pair<const char *, const char *>{"png", "png"}, {"jpg", "jpeg"}, {"bmp", "bmp"}}) {
+    const std::string bytes = encode(src, ext);
+    cvc::image_header h;
+    std::string why;
+    ASSERT_TRUE(cvc::read_image_header(bytes.data(), bytes.size(), {}, &h, &why)) << ext << why;
+    EXPECT_EQ(h.format, format);
+    EXPECT_EQ(h.width, 16) << ext;
+    EXPECT_EQ(h.height, 8) << ext;
+    EXPECT_FALSE(h.animated) << ext;
+  }
+  cvc::image_header h;
+  ASSERT_TRUE(cvc::read_image_header(kGif1x1.data(), kGif1x1.size(), {}, &h));
+  EXPECT_EQ(h.format, "gif");
+  EXPECT_FALSE(h.animated);
+  const std::string gif = media_file("anim.gif");
+  ASSERT_TRUE(cvc::read_image_header(gif.data(), gif.size(), {}, &h));
+  EXPECT_TRUE(h.animated);
+  EXPECT_EQ(h.width, 24);
+
+  // Refused on the grounds decode_image refuses them, with its reasons.
+  std::string png = encode(checker(8, 8), "png");
+  png[16] = 0, png[17] = 0, png[18] = 0x4e, png[19] = 0x20; // IHDR width = 20000
+  std::string why, decode_why;
+  EXPECT_FALSE(cvc::read_image_header(png.data(), png.size(), {}, &h, &why));
+  EXPECT_TRUE(cvc::decode_image(png.data(), png.size(), &decode_why).empty());
+  EXPECT_EQ(why, decode_why);
+  cvc::image_decode_limits caps;
+  caps.max_bytes = 10;
+  const std::string ok = encode(checker(8, 8), "png");
+  EXPECT_FALSE(cvc::read_image_header(ok.data(), ok.size(), caps, &h, &why));
+  EXPECT_NE(why.find("too large"), std::string::npos) << why;
+  caps = {};
+  caps.max_side = 4;
+  EXPECT_FALSE(cvc::read_image_header(ok.data(), ok.size(), caps, &h, &why));
+  EXPECT_NE(why.find("too large"), std::string::npos) << why;
+  EXPECT_FALSE(cvc::read_image_header(ok.data(), 12, {}, &h, &why)); // cut inside the header
+  EXPECT_NE(why.find("png:"), std::string::npos) << why;
+  EXPECT_FALSE(cvc::read_image_header("hello, world", 12, {}, &h, &why));
+  EXPECT_FALSE(cvc::read_image_header(nullptr, 0, {}, &h, &why));
+  // A TIFF only decode_image knows (through ImageMagick): not a header this reads.
+  const std::string tiff("II*\0\x08\0\0\0", 8);
+  EXPECT_FALSE(cvc::read_image_header(tiff.data(), tiff.size(), {}, &h, &why));
+
+  if (!cvc::have_webp_decoder())
+    GTEST_SKIP() << "no WebP decoder";
+  ASSERT_TRUE(cvc::read_image_header(kWebp1x1.data(), kWebp1x1.size(), {}, &h, &why)) << why;
+  EXPECT_EQ(h.format, "webp");
+  EXPECT_EQ(h.width, 1);
+  EXPECT_FALSE(h.animated);
+  const std::string webp = media_file("anim.webp");
+  ASSERT_TRUE(cvc::read_image_header(webp.data(), webp.size(), {}, &h, &why)) << why;
+  EXPECT_TRUE(h.animated);
+}
+
 TEST(MediaAnimated, TheWidgetShowsTheFramesOnTheClock) {
   cvc::app app;
   LoadResult lr = load_string(app, "windows:\n"
@@ -2138,6 +2458,118 @@ TEST(MediaFill, AFillingPictureStaysWithinItsMaxHeight) {
   rt.render();
   ASSERT_EQ(b.drawn_w.size(), 1u);
   EXPECT_NEAR(b.drawn_w[0], 200.0f, 1.0f); // 600 wide would be 1200 tall: 400 tall, 200 wide
+  std::filesystem::remove_all(dir);
+}
+
+TEST(MediaFill, TheLoaderReadsMaxAspectAndAGroupsMaxWidth) {
+  LoadResult lr = fresh_load("windows:\n"
+                             "  - window: W\n"
+                             "    children:\n"
+                             "      - type: group\n"
+                             "        max_width: 680\n"
+                             "        children:\n"
+                             "          - image: a\n"
+                             "            src: https://x.test/a.png\n"
+                             "            size: \"100%\"\n"
+                             "            max_aspect: 2.5\n"
+                             "          - image: b\n"
+                             "            src: https://x.test/b.png\n"
+                             "            max_aspect: 0.5\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  bool under_one = false;
+  for (const std::string &w : lr.warnings) {
+    // The schema says max_aspect's minimum too, of b's: no other key is unknown to it.
+    if (w.find("/children/1") == std::string::npos)
+      EXPECT_EQ(w.find("schema"), std::string::npos) << w;
+    under_one = under_one || w.find("max_aspect: 0.5 is under 1") != std::string::npos;
+  }
+  EXPECT_TRUE(under_one);
+  const Widget &g = lr.root.children.at(0).children.at(0);
+  EXPECT_EQ(g.max_width, 680.0);
+  EXPECT_EQ(g.children.at(0).img_max_aspect, 2.5);
+  EXPECT_EQ(g.children.at(1).img_max_aspect, 0.0); // ignored
+}
+
+// §3.0.2 a group's max_width: brackets its children (Backend::begin_max_width), balanced, and a
+// picture that fills the line inside it fills what the backend says the line has there.
+TEST(MediaFill, AGroupsMaxWidthBracketsItsChildren) {
+  cvc::app app;
+  LoadResult lr = load_string(app, "windows:\n"
+                                   "  - window: W\n"
+                                   "    children:\n"
+                                   "      - type: group\n"
+                                   "        max_width: 680\n"
+                                   "        children:\n"
+                                   "          - image: inside\n"
+                                   "            src: pic\n"
+                                   "            size: \"100%\"\n"
+                                   "      - image: outside\n"
+                                   "        src: pic\n"
+                                   "        size: 64\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  Runtime rt(app);
+  ImageBackend b;
+  b.set_image("pic", checker(8, 4));
+  rt.set_backend(&b);
+  rt.set_root(std::move(lr.root));
+  b.avail = 600.0f;
+  rt.render();
+  ASSERT_EQ(b.columns.size(), 2u);
+  EXPECT_EQ(b.columns[0], "begin:680");
+  EXPECT_EQ(b.columns[1], "end");
+  ASSERT_EQ(b.drawn.size(), 2u);
+  EXPECT_EQ(b.drawn_w[0], 600.0f);
+  EXPECT_EQ(b.drawn_w[1], 64.0f);
+}
+
+// §5.11 max_aspect: a picture far taller than wide (a long screenshot) is drawn in the box the
+// limit allows, fitted by fit: (contain), never at its own shape; one within it keeps its shape.
+TEST(MediaFill, MaxAspectBoxesAPictureOfAnExtremeShape) {
+  const TempPath dir("ariadne_media_test_max_aspect");
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "long.png", std::ios::binary) << encode(checker(10, 100), "png"); // 1:10
+  std::ofstream(dir / "tall.png", std::ios::binary) << encode(checker(20, 40), "png");  // 1:2
+  cvc::app app;
+  LoadResult lr = load_string(app, "windows:\n"
+                                   "  - window: W\n"
+                                   "    children:\n"
+                                   "      - image: long\n"
+                                   "        src: file://long.png\n"
+                                   "        size: \"100%\"\n"
+                                   "        max_aspect: 3\n"
+                                   "        status: s1\n"
+                                   "      - image: tall\n"
+                                   "        src: file://tall.png\n"
+                                   "        size: \"100%\"\n"
+                                   "        max_aspect: 3\n"
+                                   "        status: s2\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  Runtime rt(app);
+  rt.set_media_base(dir.string());
+  ImageBackend b;
+  b.avail = 600.0f;
+  rt.set_backend(&b);
+  rt.set_root(std::move(lr.root));
+  const auto drawn_aspect = [&](std::size_t i) {
+    const auto it = b.published.find(b.drawn.at(i));
+    return it == b.published.end() || it->second.width() == 0
+               ? 0.0
+               : static_cast<double>(it->second.height()) / it->second.width();
+  };
+  ASSERT_TRUE(settle(
+      [&] {
+        b.drawn.clear();
+        b.drawn_w.clear();
+        rt.render();
+      },
+      [&] {
+        return read_state(app, "s1") == "ready" && read_state(app, "s2") == "ready" &&
+               b.drawn.size() == 2 && std::abs(drawn_aspect(0) - 3.0) < 0.1;
+      }))
+      << read_state(app, "s1") << " " << read_state(app, "s2") << " " << drawn_aspect(0);
+  EXPECT_NEAR(drawn_aspect(0), 3.0, 0.1); // boxed: three times as tall as wide, not ten
+  EXPECT_NEAR(drawn_aspect(1), 2.0, 0.1); // within the limit: its own shape
+  EXPECT_EQ(b.drawn_w[0], 600.0f);
   std::filesystem::remove_all(dir);
 }
 

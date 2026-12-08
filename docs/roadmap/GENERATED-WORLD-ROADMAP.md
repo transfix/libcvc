@@ -233,6 +233,9 @@ The conference is the world's second consumer. Peers must see the same world and
   template URI or the generator, its params and seed, and a revision. `arisrv --scene world` seeds
   one. Clients generate locally; `generate_world` is deterministic, so every peer gets the same
   world. Only the descriptor crosses the wire.
+- **Its identity** (2026-12-05): [`WORLD_IDENTITY.md`](WORLD_IDENTITY.md) gives the descriptor a canonical
+  spec, an id (its SHA-256) and a digest of the built world that every peer checks, and makes the generator's
+  output the same on every platform (WI1–WI7; WI1 in progress).
 - **`room_view` realizes it** through the `generated_world` node type. The client document keeps
   its own look (lights, shadows, background).
 - **Avatar physics on the world**: a height-field `avatar_static` and the buildings' boxes, built

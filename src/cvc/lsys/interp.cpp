@@ -21,12 +21,15 @@
 */
 
 #include <cmath>
+#include <cvc/algo/det_math.h>
 #include <cvc/lsys/interp.h>
 #include <cvc/lsys/symbol.h>
 #include <vector>
 
 namespace cvc {
 namespace lsys {
+
+namespace det = ::cvc::algo::det; // the same bits on every platform (det_math.h)
 
 namespace {
 
@@ -45,7 +48,7 @@ vec3 norm(const vec3 &a) {
 
 // Rodrigues rotation of v about unit axis k by angle (radians).
 vec3 rot(const vec3 &v, const vec3 &k, double ang) {
-  const double c = std::cos(ang), s = std::sin(ang);
+  const double c = det::cos(ang), s = det::sin(ang);
   return add(add(scl(v, c), scl(cross(k, v), s)), scl(k, dot(k, v) * (1.0 - c)));
 }
 

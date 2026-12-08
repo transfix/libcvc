@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cvc/core/app.h>
 #include <cvc/state/state_blob_store.h>
 #include <cvc/world/world_spec.h>
@@ -28,6 +29,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -47,13 +49,25 @@ generated_world_params small_params() {
 }
 
 const char *const kSmallCanonical =
-    "{\"format\":\"cvc.world_spec/1\",\"generator\":{\"name\":\"generated_world\",\"version\":1},"
+    "{\"format\":\"cvc.world_spec/1\",\"generator\":{\"name\":\"generated_world\",\"version\":2},"
     "\"inputs\":{},\"params\":{\"amp_m\":25,\"buildings\":24,\"cell_m\":5,\"city\":\"districts\","
     "\"edge\":\"wall\",\"half_m\":160,\"max_terrain_n\":2049,\"ontology\":\"merged_default\","
     "\"preset\":\"standard\",\"raster_n\":385,\"rocks\":12,\"terrain\":\"fbm\",\"theme\":\"\","
     "\"tree_gen\":5,\"trees\":40,\"water_level_m\":-4,\"waterline_sliver_m\":0.5},\"seed\":7}";
 // sha256 of kSmallCanonical, computed outside libcvc.
-const char *const kSmallId = "ad2ab8577294d7ffb4bf31ea1db66e53f724e2965f91dfd9ecc44f5d64e2e0fa";
+const char *const kSmallId = "5af27285e3dce1c251a367e059e5633914edfbcc42e6e82d22c462299400f175";
+
+// Set (value) or unset (null) an environment variable, on every platform.
+void set_env(const char *name, const char *value) {
+#ifdef _WIN32
+  _putenv_s(name, value ? value : ""); // "" removes it on Windows
+#else
+  if (value)
+    setenv(name, value, 1);
+  else
+    unsetenv(name);
+#endif
+}
 
 fs::path temp_file(const std::string &name, const std::string &bytes) {
   const fs::path p = fs::temp_directory_path() / ("world_spec_test_" + name);
@@ -255,6 +269,12 @@ TEST(WorldSpec, AnInputThatIsMissingOrOtherIsRefused) {
                    app, s, [](const std::string &, const world_input &) { return std::string(); }),
                std::invalid_argument)
       << "not on this host";
+  try { // the spec's own bytes, but no buildings in them: never the procedural city instead
+    generate_world(app, s, at(lib));
+    ADD_FAILURE() << "a library with no buildings made a world";
+  } catch (const std::invalid_argument &e) {
+    EXPECT_NE(std::string(e.what()).find("no buildings"), std::string::npos) << e.what();
+  }
   world_spec u = s;
   u.inputs["weather"] = file_input(lib.string());
   EXPECT_THROW(generate_world(app, u, at(lib)), std::invalid_argument) << "not an input it reads";
@@ -268,4 +288,90 @@ TEST(WorldSpec, AnInputThatIsMissingOrOtherIsRefused) {
 TEST(WorldSpec, RandomizeIsOneRule) {
   EXPECT_EQ(next_world_seed(0), 1442695040888963407ull);
   EXPECT_EQ(next_world_seed(1), 6364136223846793005ull + 1442695040888963407ull);
+}
+
+// ── what a host gives a spec (WORLD_IDENTITY.md section 6, WI3) ──
+
+TEST(WorldSpec, ASeedKeyHoldsTheExactSeed) {
+  for (const std::uint64_t s : {std::uint64_t(0), std::uint64_t(7), (std::uint64_t(1) << 53) + 1,
+                                std::numeric_limits<std::uint64_t>::max()}) {
+    EXPECT_EQ(world_seed_from_text(world_seed_text(s)), s) << s;
+  }
+  EXPECT_EQ(world_seed_text(18446744073709551615ull), "18446744073709551615");
+  // What a key or a document written before seeds were exact holds: a real's text.
+  EXPECT_EQ(world_seed_from_text("5"), 5u);
+  EXPECT_EQ(world_seed_from_text(" 5.0 "), 5u);
+  EXPECT_EQ(world_seed_from_text("1e+05"), 100000u);
+  EXPECT_EQ(world_seed_from_text("1.2345678901234567e+19"), 12345678901234567168ull);
+  for (const char *bad : {"", "-1", "5.5", "abc", "18446744073709551616", "1e20", "nan"})
+    EXPECT_THROW(world_seed_from_text(bad), std::invalid_argument) << bad;
+}
+
+TEST(WorldSpec, AHostsParamsTakeThePresetFirst) {
+  // The node's rule (F5): the preset quick-sets the counts and relief, then the fields given win.
+  const generated_world_params p = effective_world_params(R"({"preset": 2, "trees": 7})");
+  generated_world_params want;
+  want.preset = 2;
+  apply_world_preset(want);
+  want.trees = 7;
+  EXPECT_EQ(world_id(world_spec_of(p)), world_id(world_spec_of(want)));
+  EXPECT_EQ(p.buildings, want.buildings) << "the urban preset's";
+  EXPECT_EQ(p.trees, 7);
+  EXPECT_EQ(world_id(world_spec_of(effective_world_params(""))),
+            world_id(world_spec_of(generated_world_params())));
+  EXPECT_THROW(effective_world_params("not json"), std::runtime_error);
+}
+
+TEST(WorldSpec, EveryHostLooksForTheBuildingLibraryInOneOrder) {
+  const char *had = std::getenv("CVC_NAV_BUNDLE");
+  const std::string kept = had ? had : "";
+  set_env("CVC_NAV_BUNDLE", "/scenes/x");
+  EXPECT_EQ(
+      building_library_search("lib.glb"),
+      (std::vector<std::string>{"lib.glb", "/scenes/x", "/scenes/x/buildings.glb",
+                                "/scenes/x/austin_south/buildings.glb", "/bundle/buildings.glb"}));
+  set_env("CVC_NAV_BUNDLE", nullptr);
+  EXPECT_EQ(building_library_search(""), std::vector<std::string>{"/bundle/buildings.glb"});
+  cvc::app app;
+  std::string why;
+  const building_library_file none =
+      find_building_library(app, temp_file("nolib.glb", "no glb").string(), &why);
+  EXPECT_TRUE(none.empty());
+  EXPECT_TRUE(none.path.empty()) << "none found: no library, procedural buildings";
+  EXPECT_NE(why.find("holds no buildings"), std::string::npos) << "a given one is said: " << why;
+  if (had)
+    set_env("CVC_NAV_BUNDLE", kept.c_str());
+}
+
+TEST(WorldSpec, AFilesHashIsKeptUntilTheFileChanges) {
+  cvc::app app;
+  const fs::path f = temp_file("hashed.bin", "first");
+  const world_input a = file_input(app, f.string());
+  EXPECT_EQ(a.sha256, file_input(f.string()).sha256);
+  EXPECT_EQ(file_input(app, f.string()).sha256, a.sha256);
+  std::ofstream(f, std::ios::binary) << "second, longer";
+  EXPECT_EQ(file_input(app, f.string()).sha256, file_input(f.string()).sha256)
+      << "a new size is new bytes";
+  EXPECT_NE(file_input(app, f.string()).sha256, a.sha256);
+  fs::remove(f);
+  EXPECT_THROW(file_input(app, f.string()), std::runtime_error);
+}
+
+TEST(WorldSpec, ASpecsInputsAreFoundHereByTheirBytes) {
+  cvc::app app;
+  const fs::path dem = temp_file("dem.npy", "not really a DEM, but bytes");
+  generated_world_params p = small_params();
+  p.terrain_file = dem.string();
+  const world_spec s = world_spec_of(p);
+  const auto at = world_input_paths(app, s);
+  ASSERT_EQ(at.size(), 1u);
+  EXPECT_EQ(at.at(world_input_terrain_file), dem.string());
+  const fs::path copy = temp_file("dem_copy.npy", "not really a DEM, but bytes");
+  EXPECT_EQ(world_input_paths(
+                app, s, [&](const std::string &, const world_input &) { return copy.string(); })
+                .at(world_input_terrain_file),
+            copy.string())
+      << "the same bytes anywhere";
+  fs::remove(dem);
+  fs::remove(copy);
 }

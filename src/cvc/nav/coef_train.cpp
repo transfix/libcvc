@@ -33,13 +33,16 @@
 #include <cmath>
 #include <cstdio>
 #include <cvc/nav/coef_train.h>
+#include <cvc/nav/coef_train_worlds.h>
 #include <cvc/nav/detail/diff_rollout.h>
 #include <cvc/nav/detail/dyn_bike.h>
 #include <cvc/nav/detail/seeded_draw.h>
 #include <cvc/nav/grid_nav.h>
+#include <cvc/nav/world_grid.h>
 #include <fstream>
 #include <limits>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -860,6 +863,18 @@ training_scene occupancy_scene(const std::uint8_t *occ, int rows, int cols, doub
   return s;
 }
 
+training_scene grid_scene(const world_grid &g, double scale, float rr, float d_hat, float dt,
+                          float vmax) {
+  if (g.rows < 2 || g.cols < 2 ||
+      g.occupancy.size() != static_cast<std::size_t>(g.rows) * static_cast<std::size_t>(g.cols))
+    throw std::invalid_argument("cvc::nav::grid_scene: a grid of at least 2 x 2 samples with its "
+                                "occupancy");
+  if (!(scale > 0.0))
+    throw std::invalid_argument("cvc::nav::grid_scene: needs a scale above 0");
+  return occupancy_scene(g.occupancy.data(), g.rows, g.cols, g.min_x, g.min_y, g.max_x, g.max_y,
+                         scale, rr, d_hat, dt, vmax);
+}
+
 training_scene city_scene(int grid) {
   // city_blocks(96, rows=3, cols=3, gap=9, margin=14), then shrunk to `grid`.
   const int base = 96, brows = 3, bcols = 3, gap = 9, margin = 14;
@@ -1294,8 +1309,121 @@ std::string coef_checkpoint_path(const std::string &prefix, int step) {
   return prefix + buf;
 }
 
+// A world-list run (train(app)): its worlds, their scenes, and what the history says of them.
+struct coef_trainer::run_worlds {
+  cvc::app *app = nullptr;
+  world_scene_cache *scenes = nullptr;
+  world_list train, heldout;
+  std::vector<std::string> heldout_ids; // the held-out evaluation's worlds, in the list's order
+  std::string family, split, role, heldout_role; // ids and names ("" = none)
+  std::vector<std::string> plan; // the worlds `steps` batches draw, in the order first drawn
+  std::shared_ptr<const training_scene> current; // the batch's
+};
+
+namespace {
+
+std::string jstr_or_null(const std::string &v) { return v.empty() ? "null" : jstr(v); }
+
+std::string jstrs(const std::vector<std::string> &v) {
+  std::string out = "[";
+  for (std::size_t i = 0; i < v.size(); ++i)
+    out += (i ? "," : "") + jstr(v[i]);
+  return out + "]";
+}
+
+} // namespace
+
 void coef_trainer::train(const training_scene &scene, bool verbose,
                          const checkpoint_fitness &fitness) {
+  if (!cfg_.worlds.empty())
+    throw std::invalid_argument("cvc::nav::coef_trainer: train_config::worlds is set: train(app) "
+                                "trains on them");
+  run(&scene, nullptr, verbose, fitness);
+}
+
+void coef_trainer::train(cvc::app &app, bool verbose, const checkpoint_fitness &fitness) {
+  const train_worlds &tw = cfg_.worlds;
+  if (tw.empty())
+    throw std::invalid_argument("cvc::nav::coef_trainer: train(app) needs train_config::worlds "
+                                "(world ids, or a split and a role)");
+  if (!tw.ids.empty() && tw.split)
+    throw std::invalid_argument("cvc::nav::coef_trainer: train_config::worlds takes world ids or "
+                                "a split, not both");
+  if (!tw.heldout_ids.empty() && !tw.heldout_role.empty())
+    throw std::invalid_argument("cvc::nav::coef_trainer: train_config::worlds takes heldout_ids "
+                                "or a heldout_role, not both");
+  if (!tw.heldout_role.empty() && !tw.split)
+    throw std::invalid_argument("cvc::nav::coef_trainer: a heldout_role needs a split");
+  if (tw.heldout_count < 0 || tw.heldout_agents < 1)
+    throw std::invalid_argument("cvc::nav::coef_trainer: needs heldout_count >= 0 and "
+                                "heldout_agents >= 1");
+  const bool jolt = cfg_.rollout == rollout_kind::jolt;
+  if (jolt && (!tw.heldout_ids.empty() || !tw.heldout_role.empty()))
+    throw std::invalid_argument(
+        "cvc::nav::coef_trainer: the held-out evaluation does not run on rollout_kind::jolt (its "
+        "plant holds the batch being trained): score Jolt checkpoints with a fitness");
+  run_worlds w;
+  w.app = &app;
+  if (tw.cache) {
+    w.scenes = tw.cache.get();
+  } else {
+    if (!scenes_)
+      scenes_ = std::make_shared<world_scene_cache>(tw.scene, tw.keep);
+    w.scenes = scenes_.get();
+  }
+  if (tw.split) {
+    if (tw.family)
+      world::world_split_check(*tw.split, *tw.family);
+    w.train = world_list(app, tw, tw.role);
+    w.split = world::world_split_id(*tw.split);
+    w.family = tw.split->family;
+    w.role = tw.role;
+  } else {
+    w.train = world_list(app, tw.ids);
+  }
+  if (w.train.empty())
+    throw std::invalid_argument("cvc::nav::coef_trainer: role '" + tw.role + "' lists no worlds");
+  // The held-out worlds: heldout_ids, the role named, or the split's validation role.
+  std::string hrole = tw.heldout_role;
+  if (hrole.empty() && tw.heldout_ids.empty() && tw.split && !jolt && tw.role != "validation") {
+    const auto v = tw.split->roles.find("validation");
+    if (v != tw.split->roles.end() && v->second.sealed.empty())
+      hrole = "validation";
+  }
+  if (!tw.heldout_ids.empty()) {
+    w.heldout = world_list(app, tw.heldout_ids);
+    for (std::uint64_t k = 0; k < w.heldout.size(); ++k)
+      if (w.train.contains(w.heldout.spec(k)))
+        throw std::invalid_argument("cvc::nav::coef_trainer: world " + w.heldout.id(k) +
+                                    " is both trained on and held out");
+  } else if (!hrole.empty()) {
+    if (hrole == tw.role)
+      throw std::invalid_argument("cvc::nav::coef_trainer: role '" + hrole +
+                                  "' cannot be both trained on and held out");
+    w.heldout = world_list(app, tw, hrole);
+    w.heldout_role = hrole;
+  }
+  const std::uint64_t nh =
+      tw.heldout_count > 0
+          ? std::min<std::uint64_t>(w.heldout.size(), static_cast<std::uint64_t>(tw.heldout_count))
+          : w.heldout.size();
+  for (std::uint64_t k = 0; k < nh; ++k)
+    w.heldout_ids.push_back(w.heldout.id(k));
+  if (tw.select_heldout && w.heldout_ids.empty())
+    throw std::invalid_argument("cvc::nav::coef_trainer: select_heldout needs held-out worlds "
+                                "(heldout_ids, or a split with a held-out role)");
+  // The worlds the run draws: a batch a step at most (fewer with episodes).
+  std::set<std::uint64_t> drawn;
+  for (int b = 0; b < cfg_.steps; ++b) {
+    const std::uint64_t k = world_draw(cfg_.seed, static_cast<std::uint64_t>(b), w.train.size());
+    if (drawn.insert(k).second)
+      w.plan.push_back(w.train.id(k));
+  }
+  run(nullptr, &w, verbose, fitness);
+}
+
+void coef_trainer::run(const training_scene *scene, run_worlds *rw, bool verbose,
+                       const checkpoint_fitness &fitness) {
   const int n = cfg_.n, horizon = cfg_.horizon, window = cfg_.window;
   const bool bike = cfg_.rollout == rollout_kind::bicycle;
   const bool dyn = cfg_.rollout == rollout_kind::dynamic;
@@ -1309,6 +1437,19 @@ void coef_trainer::train(const training_scene &scene, bool verbose,
     throw std::invalid_argument(
         "cvc::nav::coef_trainer: episode_steps > 0 needs rollout_kind::jolt "
         "(and episode_steps >= 0, episode_tol >= 0)");
+  const train_worlds &tw = cfg_.worlds;
+  batch_worlds_.clear();
+  heldout_.clear();
+  // A world list: each fresh batch's world drawn by the seed, its scene built once and kept.
+  const auto draw = [&](long batch) -> const training_scene * {
+    const std::uint64_t k =
+        world_draw(cfg_.seed, static_cast<std::uint64_t>(batch), rw->train.size());
+    const world::world_spec s = rw->train.spec(k);
+    rw->current = rw->scenes->get(*rw->app, s, tw.resolve);
+    batch_worlds_.push_back(world::world_id(s));
+    return rw->current.get();
+  };
+  const training_scene *cur = scene; // the batch's scene
   // Continuing episodes (train_config::episode_steps): the batch drives on across outer steps
   // until every agent is within episode_tol of its goal or it has driven episode_steps steps.
   const bool episodes = cfg_.episode_steps > 0;
@@ -1322,16 +1463,31 @@ void coef_trainer::train(const training_scene &scene, bool verbose,
   std::vector<float> o(2 * n), goal(2 * n), aux(2 * n), o2(2 * n), a2(2 * n);
   std::vector<float> x(dyn ? 4 * n : 0), x2(dyn ? 4 * n : 0); // dynamic: (vy, r, delta, a)
   std::vector<float> grad;
+  // A fresh batch's aux: surrogate v=0; bicycle and dynamic (th aimed at the goal, sp=0), the
+  // dynamic vehicle at rest with its wheel straight (x zero).
+  const auto start_aux = [&](const float *bo, const float *bg, float *ba, int m) {
+    for (int i = 0; i < m; ++i) {
+      if (bike || dyn || jolt) {
+        ba[2 * i] = std::atan2(bg[2 * i + 1] - bo[2 * i + 1], bg[2 * i] - bo[2 * i]);
+        ba[2 * i + 1] = 0.0f;
+      } else {
+        ba[2 * i] = 0.0f;
+        ba[2 * i + 1] = 0.0f;
+      }
+    }
+  };
   // Checkpoint selection: score the untrained policy, then every `every` steps.
   checkpoints_.clear();
   selected_step_ = -1;
   rollbacks_.clear();
   lr_scale_ = 1.0f;
   const int every = cfg_.checkpoint_every > 0 ? cfg_.checkpoint_every : 25;
+  // The held-out evaluation (a world list with held-out worlds), and selection on it.
+  const bool heldout_on = rw && !rw->heldout_ids.empty();
+  const bool selecting = fitness || (heldout_on && tw.select_heldout);
   std::vector<float> best, best_m, best_u;
   double best_fit = 0.0, start_fit = 0.0;
-  const auto score = [&](int step) {
-    const double f = fitness(to_coef_mlp(), step);
+  const auto score = [&](int step, double f) {
     checkpoints_.push_back({step, f});
     if (verbose)
       std::printf("  checkpoint at step %4d: fitness %.4f\n", step, f);
@@ -1356,6 +1512,34 @@ void coef_trainer::train(const training_scene &scene, bool verbose,
                     lr_scale_);
     }
   };
+  // One held-out world's loss: heldout_agents agents from heldout_seed's draw, the training loss
+  // over the horizon (the windows' mean), no gradient.
+  std::vector<float> ho, hg, ha, ho2, ha2, hx, hx2;
+  const auto heldout_loss = [&](const training_scene &sc) {
+    const int m = tw.heldout_agents;
+    ho.resize(2 * static_cast<std::size_t>(m));
+    hg.resize(ho.size());
+    ha.resize(ho.size());
+    ho2.resize(ho.size());
+    ha2.resize(ho.size());
+    hx.assign(dyn ? 4 * static_cast<std::size_t>(m) : 0, 0.0f);
+    hx2.resize(hx.size());
+    sc.sample_starts_goals(m, tw.heldout_seed, ho.data(), hg.data(), cfg_.goal_min, cfg_.goal_max,
+                           start_clearance_of(cfg_));
+    start_aux(ho.data(), hg.data(), ha.data(), m);
+    double sum = 0.0;
+    int windows = 0;
+    for (int w0 = 0; w0 < horizon; w0 += window) {
+      const int wl = std::min(window, horizon - w0);
+      sum += loss_and_grad(sc, ho.data(), ha.data(), hg.data(), m, wl, nullptr, ho2.data(),
+                           ha2.data(), dyn ? hx.data() : nullptr, dyn ? hx2.data() : nullptr);
+      ++windows;
+      ho.swap(ho2);
+      ha.swap(ha2);
+      hx.swap(hx2);
+    }
+    return windows > 0 ? sum / windows : 0.0;
+  };
   // The learning instruments (train_config::history_path, checkpoint_prefix): they read the
   // parameters and write files, and change nothing training does.
   const bool hist_on = !cfg_.history_path.empty();
@@ -1378,11 +1562,17 @@ void coef_trainer::train(const training_scene &scene, bool verbose,
   std::vector<float> probe, theta0, theta_prev;
   int probe_n = 0;
   if (instr) {
+    // On a world list, the probe is drawn on the first batch's world.
+    std::shared_ptr<const training_scene> first;
+    if (rw)
+      first = rw->scenes->get(*rw->app, rw->train.spec(world_draw(cfg_.seed, 0, rw->train.size())),
+                              tw.resolve);
+    const training_scene &ps = rw ? *first : *scene;
     probe_n = std::max(1, cfg_.probe_agents);
     std::vector<float> po(2 * probe_n), pg(2 * probe_n);
-    scene.sample_starts_goals(probe_n, cfg_.probe_seed, po.data(), pg.data(), cfg_.goal_min,
-                              cfg_.goal_max, start_clearance_of(cfg_));
-    const diff::field F = to_diff_field(scene.field());
+    ps.sample_starts_goals(probe_n, cfg_.probe_seed, po.data(), pg.data(), cfg_.goal_min,
+                           cfg_.goal_max, start_clearance_of(cfg_));
+    const diff::field F = to_diff_field(ps.field());
     probe.resize(5 * static_cast<std::size_t>(probe_n));
     for (int i = 0; i < probe_n; ++i)
       policy_features(F, po[2 * i], po[2 * i + 1], pg[2 * i], pg[2 * i + 1], &probe[5 * i]);
@@ -1393,18 +1583,33 @@ void coef_trainer::train(const training_scene &scene, bool verbose,
     if (hist_on)
       hist << rec << '\n';
   };
+  // A world list's header fields: what it trains on and what it holds out.
+  std::string worlds_head;
+  if (hist_on && rw) {
+    const world_scene_options &so = rw->scenes->options();
+    worlds_head =
+        ",\"family\":" + jstr_or_null(rw->family) + ",\"split\":" + jstr_or_null(rw->split) +
+        ",\"role\":" + jstr_or_null(rw->role) + ",\"worlds\":" + jstrs(rw->plan) +
+        ",\"heldout_role\":" + jstr_or_null(rw->heldout_role) +
+        ",\"heldout_worlds\":" + jstrs(rw->heldout_ids) +
+        ",\"select_heldout\":" + (heldout_on && tw.select_heldout ? "true" : "false") +
+        ",\"world_scene\":{\"cell_m\":" + jnum(so.cell_m) + ",\"half_m\":" + jnum(so.half_m) +
+        ",\"inflate\":" + std::to_string(so.inflate) + ",\"scale\":" + jnum(so.scale) +
+        ",\"rr_m\":" + jnum(so.rr_m) + ",\"d_hat_m\":" + jnum(so.d_hat_m) +
+        ",\"vmax_mps\":" + jnum(so.vmax_mps) + ",\"dt\":" + jnum(so.dt) + "}";
+  }
   if (hist_on)
     line("{\"kind\":\"header\",\"schema\":\"cvc.nav.coef_train_history/v1\",\"steps\":" +
          std::to_string(cfg_.steps) + ",\"n\":" + std::to_string(n) +
          ",\"horizon\":" + std::to_string(horizon) + ",\"window\":" + std::to_string(window) +
          ",\"lr\":" + jnum(cfg_.lr) + ",\"grad_clip\":" + jnum(cfg_.grad_clip) +
          ",\"w_coll\":" + jnum(cfg_.w_coll) + ",\"checkpoint_every\":" + std::to_string(every) +
-         ",\"fitness\":" + (fitness ? "true" : "false") + ",\"probe_agents\":" +
+         ",\"fitness\":" + (selecting ? "true" : "false") + ",\"probe_agents\":" +
          std::to_string(probe_n) + ",\"probe_seed\":" + std::to_string(cfg_.probe_seed) +
          ",\"seed\":" + std::to_string(cfg_.seed) + ",\"heads\":[\"alpha\",\"beta\",\"gamma\"," +
-         "\"trunk\"]}");
-  // A checkpoint: its numbers and blob from the parameters as they are, then the fitness's score
-  // (which may roll them back), then the record.
+         "\"trunk\"]" + worlds_head + "}");
+  // A checkpoint: its numbers, blob and held-out losses from the parameters as they are, then the
+  // fitness's score (which may roll them back), then the record.
   const auto checkpoint = [&](int step) {
     std::string heads, blob;
     if (instr) {
@@ -1428,46 +1633,61 @@ void coef_trainer::train(const training_scene &scene, bool verbose,
       theta_prev = p_;
       if (!cfg_.checkpoint_prefix.empty()) {
         blob = coef_checkpoint_path(cfg_.checkpoint_prefix, step);
-        to_coef_mlp().save(blob,
-                           "cvc::nav::coef_trainer checkpoint at step " + std::to_string(step));
+        std::string meta = "cvc::nav::coef_trainer checkpoint at step " + std::to_string(step);
+        if (rw && !rw->split.empty())
+          meta += ", split " + rw->split + " role " + rw->role;
+        to_coef_mlp().save(blob, meta);
       }
     }
+    std::string worlds_rec;
+    if (heldout_on) {
+      heldout_score hs{step, 0.0, {}};
+      for (std::size_t k = 0; k < rw->heldout_ids.size(); ++k) {
+        const std::shared_ptr<const training_scene> sc =
+            rw->scenes->get(*rw->app, rw->heldout.spec(k), tw.resolve);
+        const double l = heldout_loss(*sc);
+        hs.worlds.push_back({rw->heldout_ids[k], l});
+        hs.loss += l;
+      }
+      hs.loss /= static_cast<double>(hs.worlds.size());
+      heldout_.push_back(hs);
+      std::string each;
+      for (const auto &[id, l] : hs.worlds)
+        each += (each.empty() ? "{\"id\":" : ",{\"id\":") + jstr(id) + ",\"loss\":" + jnum(l) + "}";
+      worlds_rec = ",\"heldout\":{\"role\":" + jstr_or_null(rw->heldout_role) +
+                   ",\"loss\":" + jnum(hs.loss) + ",\"worlds\":[" + each + "]}";
+    }
+    if (rw)
+      worlds_rec = ",\"split\":" + jstr_or_null(rw->split) + worlds_rec;
     const std::size_t rolled = rollbacks_.size();
     double f = std::numeric_limits<double>::quiet_NaN();
-    if (fitness) {
-      score(step);
+    if (selecting) {
+      score(step, fitness ? fitness(to_coef_mlp(), step) : -heldout_.back().loss);
       f = checkpoints_.back().fitness;
     }
     if (hist_on)
       line("{\"kind\":\"checkpoint\",\"step\":" + std::to_string(step) +
-           ",\"fitness\":" + (fitness ? jnum(f) : "null") +
-           ",\"best\":" + (fitness && selected_step_ == step ? "true" : "false") +
+           ",\"fitness\":" + (selecting ? jnum(f) : "null") +
+           ",\"best\":" + (selecting && selected_step_ == step ? "true" : "false") +
            ",\"rolled_back\":" + (rollbacks_.size() > rolled ? "true" : "false") + ",\"heads\":{" +
-           heads + "},\"blob\":" + (blob.empty() ? "null" : jstr(blob)) + "}");
+           heads + "},\"blob\":" + (blob.empty() ? "null" : jstr(blob)) + worlds_rec + "}");
   };
-  if (fitness || instr)
+  const bool checkpoints_on = selecting || instr || heldout_on;
+  if (checkpoints_on)
     checkpoint(0);
   for (int step = 0; step < cfg_.steps; ++step) {
     if (fresh) {
-      scene.sample_starts_goals(n, cfg_.seed + static_cast<unsigned>(step), o.data(), goal.data(),
-                                cfg_.goal_min, cfg_.goal_max, start_clearance_of(cfg_));
-      // Initial aux: surrogate v=0; bicycle and dynamic (th aimed at the goal, sp=0), the
-      // dynamic vehicle at rest with its wheel straight.
+      if (rw)
+        cur = draw(episodes_);
+      cur->sample_starts_goals(n, cfg_.seed + static_cast<unsigned>(step), o.data(), goal.data(),
+                               cfg_.goal_min, cfg_.goal_max, start_clearance_of(cfg_));
       std::fill(x.begin(), x.end(), 0.0f);
-      for (int i = 0; i < n; ++i) {
-        if (bike || dyn || jolt) {
-          aux[2 * i] = std::atan2(goal[2 * i + 1] - o[2 * i + 1], goal[2 * i] - o[2 * i]);
-          aux[2 * i + 1] = 0.0f;
-        } else {
-          aux[2 * i] = 0.0f;
-          aux[2 * i + 1] = 0.0f;
-        }
-      }
+      start_aux(o.data(), goal.data(), aux.data(), n);
       if (jolt) { // the simulation's vehicles at rest on the batch's starts, aimed at their goals
         std::vector<float> psi(n);
         for (int i = 0; i < n; ++i)
           psi[i] = aux[2 * i];
-        cfg_.plant->reset(batch_of(scene, cfg_, n, o.data(), psi.data()));
+        cfg_.plant->reset(batch_of(*cur, cfg_, n, o.data(), psi.data()));
       }
       driven = 0;
       ++episodes_;
@@ -1477,7 +1697,7 @@ void coef_trainer::train(const training_scene &scene, bool verbose,
     int windows = 0, clipped = 0;
     for (int w0 = 0; w0 < horizon; w0 += window) {
       const int wl = std::min(window, horizon - w0);
-      last = loss_and_grad(scene, o.data(), aux.data(), goal.data(), n, wl, &grad, o2.data(),
+      last = loss_and_grad(*cur, o.data(), aux.data(), goal.data(), n, wl, &grad, o2.data(),
                            a2.data(), dyn ? x.data() : nullptr, dyn ? x2.data() : nullptr);
       adam_step(grad);
       if (hist_on) {
@@ -1510,19 +1730,28 @@ void coef_trainer::train(const training_scene &scene, bool verbose,
            ",\"loss\":" + jnum(loss_sum / windows) + ",\"last_window_loss\":" + jnum(last) +
            ",\"lr\":" + jnum(last_lr_) + ",\"grad_norm\":{\"mean\":" + jnum(gn_sum / windows) +
            ",\"max\":" + jnum(gn_max) +
-           ",\"clipped_frac\":" + jnum(static_cast<double>(clipped) / windows) + "}}");
-    if ((fitness || instr) && ((step + 1) % every == 0 || step == cfg_.steps - 1))
+           ",\"clipped_frac\":" + jnum(static_cast<double>(clipped) / windows) + "}" +
+           (rw ? ",\"world\":" + jstr(batch_worlds_.back()) : std::string()) + "}");
+    if (checkpoints_on && ((step + 1) % every == 0 || step == cfg_.steps - 1))
       checkpoint(step + 1);
   }
-  if (fitness)
+  if (selecting)
     p_ = best; // end on the best checkpoint
   if (hist_on) {
     std::string rb;
     for (int r : rollbacks_)
       rb += (rb.empty() ? "" : ",") + std::to_string(r);
+    std::string worlds_end;
+    if (rw) {
+      std::vector<std::string> trained;
+      for (const std::string &id : batch_worlds_)
+        if (std::find(trained.begin(), trained.end(), id) == trained.end())
+          trained.push_back(id);
+      worlds_end = ",\"worlds\":" + jstrs(trained);
+    }
     line("{\"kind\":\"end\",\"selected_step\":" + std::to_string(selected_step_) +
          ",\"rollbacks\":[" + rb + "],\"episodes\":" + std::to_string(episodes_) +
-         ",\"episodes_arrived\":" + std::to_string(episodes_arrived_) + "}");
+         ",\"episodes_arrived\":" + std::to_string(episodes_arrived_) + worlds_end + "}");
     if (!hist.flush())
       throw std::runtime_error("cvc::nav::coef_trainer: cannot write " + cfg_.history_path);
   }
