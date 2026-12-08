@@ -1,9 +1,11 @@
 # Relay byte streams and their end-to-end encryption (X8, X9)
 
-Status: PROPOSED, nothing built. Asked for by sublevels' D20 F3 (cy-pca/sublevels docs/FILES.md
-§3 "libcvc", P5 §6.5): moving file bytes between two Ariadne clients in a room, native or browser,
-through the relay. The relay carries ciphertext and never holds a key. The named sections below
-are the parts of libcvc this builds on, as they stand on master 285540984.
+Status: X8a built (2026-12-08): the frames, the relay's stream table, its queues and limits, over
+WebSocket (transfix/libcvc#1782) and gRPC (transfix/libcvc#1783). X8b, X9a and X8c are not built
+yet. Asked for by sublevels' D20 F3 (cy-pca/sublevels docs/FILES.md §3 "libcvc", P5 §6.5): moving
+file bytes between two Ariadne clients in a room, native or browser, through the relay. The relay
+carries ciphertext and never holds a key. The named sections below are the parts of libcvc this
+builds on, as they stand on master 285540984.
 
 ## 0. What is asked
 
@@ -63,6 +65,9 @@ Four new members of `Frame`'s oneof:
 - **Opening.** The relay forwards `StreamOpen` only when both pids are joined in `room` with live
   holder connections, the opener is within its limits (§1.5), and the host hook admits it (§3).
   Otherwise it answers `StreamClose` with `refused` or `limit`.
+  - arisrv reads "joined" from the room's roster as it stood at its loop's last pass, at most about
+    200 ms old. So an open sent right after a join can be refused: a client retries a `refused`
+    open once, a moment later (X8b's verbs should).
 - **Accepting.** The receiver accepts by sending a first `StreamCredit` (its window), or refuses with
   `StreamClose refused`. An open stream with no credit after 30 s is closed `refused`.
 - **Credit.** The opener may have in flight at most the credit it was granted, less the bytes it has
