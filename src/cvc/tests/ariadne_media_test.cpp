@@ -803,6 +803,11 @@ struct ImageBackend : Backend {
     backdrops.push_back("begin:" + bd.image + (bd.window ? ":window" : ":group"));
   }
   void end_backdrop() override { backdrops.push_back("end"); }
+  std::vector<std::string> columns; // "begin:<px>" / "end", and each picture drawn, in order
+  void begin_max_width(float px) override {
+    columns.push_back("begin:" + std::to_string(static_cast<int>(px)));
+  }
+  void end_max_width() override { columns.push_back("end"); }
 };
 
 // Every value in the app's state tree, for a scan for the token.
@@ -2356,6 +2361,118 @@ TEST(MediaFill, AFillingPictureStaysWithinItsMaxHeight) {
   rt.render();
   ASSERT_EQ(b.drawn_w.size(), 1u);
   EXPECT_NEAR(b.drawn_w[0], 200.0f, 1.0f); // 600 wide would be 1200 tall: 400 tall, 200 wide
+  std::filesystem::remove_all(dir);
+}
+
+TEST(MediaFill, TheLoaderReadsMaxAspectAndAGroupsMaxWidth) {
+  LoadResult lr = fresh_load("windows:\n"
+                             "  - window: W\n"
+                             "    children:\n"
+                             "      - type: group\n"
+                             "        max_width: 680\n"
+                             "        children:\n"
+                             "          - image: a\n"
+                             "            src: https://x.test/a.png\n"
+                             "            size: \"100%\"\n"
+                             "            max_aspect: 2.5\n"
+                             "          - image: b\n"
+                             "            src: https://x.test/b.png\n"
+                             "            max_aspect: 0.5\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  bool under_one = false;
+  for (const std::string &w : lr.warnings) {
+    // The schema says max_aspect's minimum too, of b's: no other key is unknown to it.
+    if (w.find("/children/1") == std::string::npos)
+      EXPECT_EQ(w.find("schema"), std::string::npos) << w;
+    under_one = under_one || w.find("max_aspect: 0.5 is under 1") != std::string::npos;
+  }
+  EXPECT_TRUE(under_one);
+  const Widget &g = lr.root.children.at(0).children.at(0);
+  EXPECT_EQ(g.max_width, 680.0);
+  EXPECT_EQ(g.children.at(0).img_max_aspect, 2.5);
+  EXPECT_EQ(g.children.at(1).img_max_aspect, 0.0); // ignored
+}
+
+// §3.0.2 a group's max_width: brackets its children (Backend::begin_max_width), balanced, and a
+// picture that fills the line inside it fills what the backend says the line has there.
+TEST(MediaFill, AGroupsMaxWidthBracketsItsChildren) {
+  cvc::app app;
+  LoadResult lr = load_string(app, "windows:\n"
+                                   "  - window: W\n"
+                                   "    children:\n"
+                                   "      - type: group\n"
+                                   "        max_width: 680\n"
+                                   "        children:\n"
+                                   "          - image: inside\n"
+                                   "            src: pic\n"
+                                   "            size: \"100%\"\n"
+                                   "      - image: outside\n"
+                                   "        src: pic\n"
+                                   "        size: 64\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  Runtime rt(app);
+  ImageBackend b;
+  b.set_image("pic", checker(8, 4));
+  rt.set_backend(&b);
+  rt.set_root(std::move(lr.root));
+  b.avail = 600.0f;
+  rt.render();
+  ASSERT_EQ(b.columns.size(), 2u);
+  EXPECT_EQ(b.columns[0], "begin:680");
+  EXPECT_EQ(b.columns[1], "end");
+  ASSERT_EQ(b.drawn.size(), 2u);
+  EXPECT_EQ(b.drawn_w[0], 600.0f);
+  EXPECT_EQ(b.drawn_w[1], 64.0f);
+}
+
+// §5.11 max_aspect: a picture far taller than wide (a long screenshot) is drawn in the box the
+// limit allows, fitted by fit: (contain), never at its own shape; one within it keeps its shape.
+TEST(MediaFill, MaxAspectBoxesAPictureOfAnExtremeShape) {
+  const TempPath dir("ariadne_media_test_max_aspect");
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "long.png", std::ios::binary) << encode(checker(10, 100), "png"); // 1:10
+  std::ofstream(dir / "tall.png", std::ios::binary) << encode(checker(20, 40), "png");  // 1:2
+  cvc::app app;
+  LoadResult lr = load_string(app, "windows:\n"
+                                   "  - window: W\n"
+                                   "    children:\n"
+                                   "      - image: long\n"
+                                   "        src: file://long.png\n"
+                                   "        size: \"100%\"\n"
+                                   "        max_aspect: 3\n"
+                                   "        status: s1\n"
+                                   "      - image: tall\n"
+                                   "        src: file://tall.png\n"
+                                   "        size: \"100%\"\n"
+                                   "        max_aspect: 3\n"
+                                   "        status: s2\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  Runtime rt(app);
+  rt.set_media_base(dir.string());
+  ImageBackend b;
+  b.avail = 600.0f;
+  rt.set_backend(&b);
+  rt.set_root(std::move(lr.root));
+  const auto drawn_aspect = [&](std::size_t i) {
+    const auto it = b.published.find(b.drawn.at(i));
+    return it == b.published.end() || it->second.width() == 0
+               ? 0.0
+               : static_cast<double>(it->second.height()) / it->second.width();
+  };
+  ASSERT_TRUE(settle(
+      [&] {
+        b.drawn.clear();
+        b.drawn_w.clear();
+        rt.render();
+      },
+      [&] {
+        return read_state(app, "s1") == "ready" && read_state(app, "s2") == "ready" &&
+               b.drawn.size() == 2 && std::abs(drawn_aspect(0) - 3.0) < 0.1;
+      }))
+      << read_state(app, "s1") << " " << read_state(app, "s2") << " " << drawn_aspect(0);
+  EXPECT_NEAR(drawn_aspect(0), 3.0, 0.1); // boxed: three times as tall as wide, not ten
+  EXPECT_NEAR(drawn_aspect(1), 2.0, 0.1); // within the limit: its own shape
+  EXPECT_EQ(b.drawn_w[0], 600.0f);
   std::filesystem::remove_all(dir);
 }
 

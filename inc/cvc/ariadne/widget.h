@@ -526,6 +526,9 @@ struct WidgetNode {
 
   Size size;                  // §3.0.3 / §3.0.3b: hint/min/max, px|percent|auto per axis
   Layout layout;              // §3.0.2 / §3.0.3b: container layout + tracks + borders
+  // §3.0.2 a group's `max_width:` (document px, > 0): its children's line is at most this wide,
+  // the column centred in a wider room (Backend::begin_max_width). 0: the room it has.
+  double max_width = 0.0;
   float frame_border = -1.0f; // §3.0.3b: widget/window border width in px; <0 = backend default
 
   // Window `closable:` (default true): a close (X) button in its title bar; its open state persists
@@ -619,6 +622,10 @@ struct WidgetNode {
   // follows its shape no taller than that, narrower instead.
   double img_fill = 0.0;
   double img_max_h = 0.0;
+  // `max_aspect:` (>= 1): a picture whose height follows its shape is drawn in a box at most this
+  // many times as tall as it is wide or as wide as it is tall; one past it is fitted into that box
+  // by `img_fit`. 0: its own shape, whatever it is.
+  double img_max_aspect = 0.0;
   ImageFit img_fit = ImageFit::Contain;
   ImageShape img_shape = ImageShape::Rect;
   std::string media_auth;

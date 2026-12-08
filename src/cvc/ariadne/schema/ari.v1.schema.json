@@ -658,6 +658,7 @@
         "children": {"$ref": "#/$defs/widget_list"},
         "layout": {"$ref": "#/$defs/layout"},
         "size": {"$ref": "#/$defs/size_box"},
+        "max_width": {"type": "number", "minimum": 0, "description": "Its children's line is at most this many px wide, the column centred where it has more room (§3.0.2)."},
         "background": {"$ref": "#/$defs/background"},
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
@@ -676,6 +677,7 @@
         "children": {"$ref": "#/$defs/widget_list"},
         "layout": {"$ref": "#/$defs/layout"},
         "size": {"$ref": "#/$defs/size_box"},
+        "max_width": {"type": "number", "minimum": 0, "description": "Its children's line is at most this many px wide, the column centred where it has more room (§3.0.2)."},
         "background": {"$ref": "#/$defs/background"},
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
@@ -1759,6 +1761,7 @@
         "status": {"$ref": "#/$defs/string"},
         "size": {"$ref": "#/$defs/media_size"},
         "max_height": {"type": "number"},
+        "max_aspect": {"type": "number", "minimum": 1, "description": "A picture whose height follows its shape is drawn in a box at most this many times as tall as wide or as wide as tall; one past it is fitted into that box by fit: (§5.11)."},
         "fit": {"enum": ["contain", "cover", "fill"]},
         "shape": {"enum": ["rect", "circle"]},
         "fullscreen": {"$ref": "#/$defs/flag"},
