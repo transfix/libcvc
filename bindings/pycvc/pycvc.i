@@ -1475,6 +1475,7 @@ struct pycvc_py_conversion {
 %include "pycvc_mol.i"
 %include "pycvc_pocket_tunnel.i"        // after segmentation.i: it uses _params_from
 %include "pycvc_secondary_structures.i" // ... as this does
+%include "pycvc_surface_curation.i"     // ... and this
 
 // ── UTF-8 display-width utilities (cvc::text, roadmap §17) ───────────────
 // text_display_width / _pad_to_width / _truncate_to_width / … so a pycvc UI does

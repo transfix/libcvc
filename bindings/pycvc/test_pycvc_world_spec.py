@@ -22,7 +22,7 @@ if not hasattr(pycvc, "world_spec"):
 
 SMALL = {"seed": 7, "half_m": 160, "trees": 40, "rocks": 12, "buildings": 24, "amp_m": 25,
          "water_level_m": -4}
-SMALL_ID = "ad2ab8577294d7ffb4bf31ea1db66e53f724e2965f91dfd9ecc44f5d64e2e0fa"
+SMALL_ID = "5af27285e3dce1c251a367e059e5633914edfbcc42e6e82d22c462299400f175"
 
 
 def test_spec_and_id():

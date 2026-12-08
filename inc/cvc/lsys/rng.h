@@ -49,6 +49,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cvc/algo/det_math.h>
 
 namespace cvc {
 namespace lsys {
@@ -115,15 +116,15 @@ constexpr double uni(std::uint64_t master, stream s, std::uint64_t el, std::uint
 }
 
 // Standard-normal-derived draw with mean mu and standard deviation sigma
-// (Box–Muller from two independent uniforms at draws 2d and 2d+1). Not constexpr
-// because std::log/std::sqrt/std::cos are not constexpr in C++17.
+// (Box–Muller from two independent uniforms at draws 2d and 2d+1). The log and cos are
+// cvc::algo::det's, not libm's, so a draw is the same bits on every platform.
 inline double nrand(std::uint64_t master, stream s, std::uint64_t el, std::uint32_t d, double mu,
                     double sigma) noexcept {
   const double u1 = uni(master, s, el, 2u * d);
   const double u2 = uni(master, s, el, 2u * d + 1u);
   // Guard the log against u1 == 0 (uni is in [0,1), so 0 is reachable).
-  const double r = std::sqrt(-2.0 * std::log(u1 > 0.0 ? u1 : 2.220446049250313e-16));
-  const double z = r * std::cos(6.283185307179586476925286766559 * u2);
+  const double r = std::sqrt(-2.0 * ::cvc::algo::det::log(u1 > 0.0 ? u1 : 2.220446049250313e-16));
+  const double z = r * ::cvc::algo::det::cos(6.283185307179586476925286766559 * u2);
   return mu + sigma * z;
 }
 

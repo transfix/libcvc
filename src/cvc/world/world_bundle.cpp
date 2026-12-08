@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cvc/core/text.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
 #include <cvc/image/image_decode.h>
@@ -121,10 +122,32 @@ std::vector<std::string> jlist(const ptree &pt, const std::string &key) {
       out.push_back(kv.second.get_value<std::string>());
   return out;
 }
+// Numbers in the C form whatever the locale (cvc::text::parse_number): stod reads the C
+// locale's decimal point, and ptree's get<double> a stream in the global one, so either can read
+// "1.5" as 1 in a process a toolkit has set to a locale with a decimal comma.
+double jdouble(const std::string &v) {
+  double d = 0.0;
+  if (!cvc::text::parse_number(v, d))
+    throw std::runtime_error("'" + v + "' is not a number");
+  return d;
+}
+// pt.get<double>(key): missing or not a number throws.
+double jget(const ptree &pt, const std::string &key) {
+  const auto v = pt.get_optional<std::string>(key);
+  if (!v)
+    throw std::runtime_error("no '" + key + "'");
+  return jdouble(*v);
+}
+// pt.get<double>(key, dflt): missing or not a number is dflt.
+double jget(const ptree &pt, const std::string &key, double dflt) {
+  const auto v = pt.get_optional<std::string>(key);
+  double d = dflt;
+  return v && cvc::text::parse_number(*v, d) ? d : dflt;
+}
 std::vector<double> jdoubles(const ptree &pt, const std::string &key) {
   std::vector<double> out;
   for (const std::string &v : jlist(pt, key))
-    out.push_back(std::stod(v));
+    out.push_back(jdouble(v));
   return out;
 }
 
@@ -615,11 +638,14 @@ city_bundle load_city_bundle_v2(app &ctx, const city_bundle_reader &read, const 
     out.geometry = world_geometry(surfaces);
     out.geometry.set_edge_walls(m.get<bool>("edge_walls", true));
     out.hash = m.get<std::string>("hash", "");
-    if (const auto w = m.get_optional<double>("water.level"))
-      out.water_level = *w;
+    if (const auto w = m.get_optional<std::string>("water.level")) {
+      double level = 0.0;
+      if (cvc::text::parse_number(*w, level))
+        out.water_level = level;
+    }
     if (m.get_child_optional("region"))
-      out.region = city_bundle_region{m.get<double>("region.min_x"), m.get<double>("region.min_y"),
-                                      m.get<double>("region.max_x"), m.get<double>("region.max_y")};
+      out.region = city_bundle_region{jget(m, "region.min_x"), jget(m, "region.min_y"),
+                                      jget(m, "region.max_x"), jget(m, "region.max_y")};
     if (const auto g = m.get_child_optional("generator")) {
       out.generator.name = g->get<std::string>("name", "");
       out.generator.version = g->get<std::string>("version", "");
@@ -650,15 +676,15 @@ city_bundle load_city_bundle_v2(app &ctx, const city_bundle_reader &read, const 
         for (const auto &row : *grid)
           for (const auto &v : row.second)
             if (i < n)
-              heights[i++] = v.second.get_value<float>();
+              heights[i++] = static_cast<float>(jdouble(v.second.data()));
       if (i != n)
         throw std::runtime_error("terrain.json: the grid is not rows x cols");
     }
     heights = north_first(heights, rows, cols); // reversing the rows is its own inverse
-    out.min_x = tj.get<double>("bounds.min_x");
-    out.min_y = tj.get<double>("bounds.min_y");
-    out.max_x = tj.get<double>("bounds.max_x");
-    out.max_y = tj.get<double>("bounds.max_y");
+    out.min_x = jget(tj, "bounds.min_x");
+    out.min_y = jget(tj, "bounds.min_y");
+    out.max_x = jget(tj, "bounds.max_x");
+    out.max_y = jget(tj, "bounds.max_y");
     const std::vector<double> origin = jdoubles(tj, "origin"), spacing = jdoubles(tj, "spacing");
     std::shared_ptr<cvc::height_field> field;
     if (origin.size() == 2 && spacing.size() == 2)
@@ -782,19 +808,19 @@ generated_world_params generated_world_params_from_json(const std::string &text,
   const ptree j = parse_json(text, "generated_world_params_from_json");
   generated_world_params p = base;
   p.seed = j.get<std::uint64_t>("seed", p.seed);
-  p.half_m = j.get<double>("half_m", p.half_m);
+  p.half_m = jget(j, "half_m", p.half_m);
   p.trees = j.get<int>("trees", p.trees);
   p.rocks = j.get<int>("rocks", p.rocks);
   p.buildings = j.get<int>("buildings", p.buildings);
   p.tree_gen = j.get<int>("tree_gen", p.tree_gen);
-  p.amp_m = j.get<double>("amp_m", p.amp_m);
-  p.water_level_m = j.get<double>("water_level_m", p.water_level_m);
+  p.amp_m = jget(j, "amp_m", p.amp_m);
+  p.water_level_m = jget(j, "water_level_m", p.water_level_m);
   p.preset = j.get<int>("preset", p.preset);
   p.ontology = j.get<int>("ontology", p.ontology);
-  p.cell_m = j.get<double>("cell_m", p.cell_m);
+  p.cell_m = jget(j, "cell_m", p.cell_m);
   p.max_terrain_n = j.get<int>("max_terrain_n", p.max_terrain_n);
   p.raster_n = j.get<int>("raster_n", p.raster_n);
-  p.waterline_sliver_m = j.get<double>("waterline_sliver_m", p.waterline_sliver_m);
+  p.waterline_sliver_m = jget(j, "waterline_sliver_m", p.waterline_sliver_m);
   p.terrain = j.get<std::string>("terrain", p.terrain);
   p.city = j.get<std::string>("city", p.city);
   p.terrain_file = j.get<std::string>("terrain_file", p.terrain_file);
@@ -882,7 +908,7 @@ void read_models(const std::string &text, generated_world &w) {
     for (const auto &e : *rs) {
       std::vector<double> v;
       for (const auto &c : e.second)
-        v.push_back(c.second.get_value<double>());
+        v.push_back(jdouble(c.second.data()));
       if (v.size() != 6)
         throw std::runtime_error("models.json: an instance is not [asset, x, y, z, yaw, scale]");
       generated_world::model_instance m;
@@ -992,7 +1018,7 @@ std::vector<std::string> row_of(const ptree &row) {
 
 void read_props(const std::string &text, generated_world &w) {
   const ptree j = parse_json(text, "props.json");
-  w.prop_cell_m = j.get<double>("cell_m", 0.0);
+  w.prop_cell_m = jget(j, "cell_m", 0.0);
   if (const auto cells = j.get_child_optional("cells"))
     for (const auto &kv : *cells) {
       const std::vector<std::string> v = row_of(kv.second);
@@ -1001,8 +1027,8 @@ void read_props(const std::string &text, generated_world &w) {
                                  " numbers");
       generated_world::prop_cell c;
       for (int k = 0; k < 3; ++k) {
-        c.min[k] = std::stod(v[std::size_t(k)]);
-        c.max[k] = std::stod(v[std::size_t(k) + 3]);
+        c.min[k] = jdouble(v[std::size_t(k)]);
+        c.max[k] = jdouble(v[std::size_t(k) + 3]);
       }
       std::size_t at = 6;
       for (generated_world::prop_span *s :
@@ -1022,15 +1048,15 @@ void read_props(const std::string &text, generated_world &w) {
 void read_streets(const std::string &text, generated_world &w) {
   const ptree j = parse_json(text, "streets.json");
   road_network net;
-  net.half = j.get<double>("half", net.half);
+  net.half = jget(j, "half", net.half);
   if (const auto nodes = j.get_child_optional("nodes"))
     for (const auto &kv : *nodes) {
       const std::vector<std::string> v = row_of(kv.second);
       if (v.size() != 3)
         throw std::runtime_error("streets.json: a node is not [x, y, degree]");
       road_node n;
-      n.x = std::stod(v[0]);
-      n.y = std::stod(v[1]);
+      n.x = jdouble(v[0]);
+      n.y = jdouble(v[1]);
       n.degree = std::stoi(v[2]);
       net.nodes.push_back(n);
     }
@@ -1045,7 +1071,7 @@ void read_streets(const std::string &text, generated_world &w) {
       if (s.a < 0 || s.b < 0 || std::size_t(s.a) >= net.nodes.size() ||
           std::size_t(s.b) >= net.nodes.size())
         throw std::runtime_error("streets.json: a segment's node is not in nodes");
-      s.width = std::stod(v[2]);
+      s.width = jdouble(v[2]);
       const int kind = std::stoi(v[3]);
       if (kind < 0 || kind > 2)
         throw std::runtime_error("streets.json: a segment's class is not 0, 1 or 2");
@@ -1057,7 +1083,7 @@ void read_streets(const std::string &text, generated_world &w) {
   w.building_count = j.get<std::size_t>("buildings", 0);
   w.archetypes = j.get<bool>("archetypes", false);
   w.districts = j.get<std::size_t>("districts", 0);
-  w.road_length = j.get<double>("road_length", 0.0);
+  w.road_length = jget(j, "road_length", 0.0);
 }
 
 // An item's mesh in world coordinates: its placement (a unit quaternion, then a move) applied.

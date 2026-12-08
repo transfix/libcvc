@@ -105,10 +105,17 @@ public:
     // (null: group 0, or a host with no groups). The Runtime binds its providers, the document's
     // own intrinsics and its host verbs; ari-sandbox binds its calls to the shell.
     std::function<void(ProgramContext &, cvc::state_exec::exec_group *group)> fill;
-    // has? for a program in `group` whose mount holds `held`; empty: no has?.
-    std::function<HasFn(cvc::state_exec::exec_group *group,
-                        std::shared_ptr<const std::set<std::string>> held)>
-        has;
+    // has? for the program `pc` (its scope, and what its mount holds) in `group`; empty: no has?.
+    std::function<HasFn(const ProgramContext &pc, cvc::state_exec::exec_group *group)> has;
+    // Whether `has` already answers false for every verb the sandbox refuses: finish then does not
+    // narrow it by what confine refused when the context was made. ari-sandbox's table, which the
+    // shell keeps current, does, so its has? follows a grant at once (ARIADNE_SHELL_SH17.md 4.3).
+    bool has_knows_denied = false;
+    // Whether a pid its scheduler does not have is still another's process, which a sandboxed
+    // program's kill, pause and resume refuse as not its own (as one its scheduler has is). Empty:
+    // such a pid is unknown (#f). ari-sandbox's: a pid outside its range, a process of the shell's
+    // or of another application's (ARIADNE_SHELL_SH17.md 4.4).
+    std::function<bool(std::int64_t pid)> foreign_pid;
   };
 
   // Programs write `app`'s tree. `root` is the prefix its owner's programs run at, `owner` the
@@ -168,6 +175,10 @@ public:
   // The names the intrinsics bind (make_default_environment's own scope and register_intrinsics),
   // which the sandbox leaves to the DSL: worked out once.
   const std::set<std::string> &core_names();
+  // Every name a program's env reaches before its host binds anything: core_names and the scopes
+  // under them (the stdlib's modules, string.length and the rest). What a host binds beyond these
+  // is its own (ARIADNE_SHELL_SH17.md 4.5: the verbs a sandbox process calls the shell for).
+  const std::set<std::string> &dsl_names();
 
 private:
   cvc::app &app_;
@@ -175,8 +186,8 @@ private:
   const cvc::state_exec::channel_policy *const channels_;
   cvc::state_exec::document_scope *const document_;
   Hooks hooks_;
-  std::once_flag core_names_once_;
-  std::set<std::string> core_names_;
+  std::once_flag core_names_once_, dsl_names_once_;
+  std::set<std::string> core_names_, dsl_names_;
 };
 
 } // namespace cvc::ariadne

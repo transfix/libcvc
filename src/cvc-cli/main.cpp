@@ -52,6 +52,8 @@
 #include <cvc/geometry/secondary_structures_params.h>
 #include <cvc/geometry/skeleton.h>
 #include <cvc/geometry/skeleton_params.h>
+#include <cvc/geometry/surface_curation.h>
+#include <cvc/geometry/surface_curation_params.h>
 #include <cvc/geometry/tight_cocone.h>
 #include <cvc/geometry/tight_cocone_params.h>
 #include <cvc/geometry/tiler.h>
@@ -1033,6 +1035,94 @@ static int cmd_pockets(cvc::app &app, int argc, char **argv) {
             << " tunnels, " << r.pockets << " pockets, " << r.voids << " voids; "
             << r.surface.num_tris() << " triangles) over " << r.points << " points to " << output
             << "\n";
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// cvc curate: cvc::surface_curation (cvc/geometry/surface_curation.h), the Curation port
+// ---------------------------------------------------------------------------
+
+// The legacy library's main() was compiled out (#if 0 in src/Curation/main.cpp), so there are no
+// legacy flags to take.
+static int cmd_curate(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc curate - a surface with all but its largest pockets and tunnels filled (the "
+      "VolumeRover Curation port)\n\n"
+      "Reads the input's points (a closed mesh's vertices), finds the pockets, tunnels and voids "
+      "outside its Tight Cocone surface, fills every one but the largest --pockets pockets and "
+      "--tunnels tunnels and voids, and writes the curated surface, facing out, over the input "
+      "points it uses. Two neighbouring clusters merge into one feature when each maximum's "
+      "squared radius over the squared circumradius of the facet between them is below "
+      "--merge-ratio. Prints every feature, the largest first: its kind (a void has no mouth, a "
+      "pocket one, a tunnel more), mouths, volume, cells, and whether it was kept or filled; "
+      "--features writes the same lines to a file.\n\n"
+      "Example:\n"
+      "  cvc curate surface.off -o curated.off --pockets 1 --tunnels 0\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input geometry (only its points are read)")(
+      "output,o", po::value<std::string>()->required(), "output geometry for the curated surface")(
+      "features", po::value<std::string>(), "a text file listing every feature, a line each")(
+      "seconds", po::value<double>()->default_value(0.0),
+      "report progress every this many seconds (0: never)");
+  cvc::add_param_options<cvc::surface_curation_params>(desc);
+
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::surface_curation_params> pr =
+      cvc::params_from_options<cvc::surface_curation_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc curate: " + pr.message());
+
+  const std::string input = vm["input"].as<std::string>();
+  const std::string output = vm["output"].as<std::string>();
+  cvc::geometry in(app, input);
+  if (in.num_points() == 0)
+    throw std::runtime_error("cvc curate: " + input + " has no points");
+
+  // The stepper, so a long run can report its progress.
+  cvc::surface_curation_stepper stepper(in, pr.value);
+  const double every = vm["seconds"].as<double>();
+  auto last = std::chrono::steady_clock::now();
+  while (!stepper.step(4096)) {
+    if (every > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= every) {
+      std::cerr << "cvc curate: " << stepper.status() << "\n";
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  const cvc::surface_curation_result r = stepper.take();
+  cvc::write_geometry(app, r.surface, output);
+
+  std::ostringstream list;
+  list.precision(10);
+  for (std::size_t k = 0; k < r.features.size(); ++k) {
+    const cvc::curation_feature &f = r.features[k];
+    list << k << " " << cvc::to_string(f.kind) << " mouths " << f.mouths << " volume " << f.volume
+         << " cells " << f.cells << " maxima " << f.maxima << (f.kept ? " kept" : " filled")
+         << "\n";
+  }
+  if (vm.count("features")) {
+    const std::string path = vm["features"].as<std::string>();
+    std::ofstream f(path);
+    if (!f)
+      throw std::runtime_error("cvc curate: cannot write " + path);
+    f << "# cvc curate " << input << ": index kind mouths volume cells maxima kept|filled\n"
+      << list.str();
+  }
+  for (const std::string &w : r.warnings)
+    std::cerr << "cvc curate: warning: " << w << "\n";
+  std::cout << list.str();
+  std::cout << "Filled " << r.filled << " of " << r.features.size() << " features (" << r.tunnels
+            << " tunnels, " << r.pockets << " pockets, " << r.voids << " voids; " << r.filled_cells
+            << " cells); wrote " << r.surface.num_tris() << " triangles over "
+            << r.surface.num_points() << " of " << r.points << " points to " << output << "\n";
   return 0;
 }
 
@@ -4823,6 +4913,7 @@ static const command_entry commands[] = {
   {"tile",           "Geometry",        "surfaces between a contour stack's slices",      cmd_tile},
   {"cocone",         "Geometry",        "watertight surface through a point cloud",       cmd_cocone},
   {"pockets",        "Geometry",        "pockets, tunnels and voids of a surface",        cmd_pockets},
+  {"curate",         "Geometry",        "fill a surface's small pockets and tunnels",     cmd_curate},
   {"secondary",      "Geometry",        "helices and sheets of a map's isosurface",       cmd_secondary},
 
   // ── Molecules ──
