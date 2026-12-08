@@ -1,9 +1,8 @@
 # Ariadne shell SH17: sandboxed applications in processes of their own
 
 *Design and plan, 2026-11-30, at master b02b33470. Joe approved its decisions (section 7) on
-2026-11-30, as recommended. SH17a and SH17b are built (5.1, 5.2). SH17c is under way: its first two
-PRs of three, the program host and the programs in the sandbox process, are built (5.3). The rest is
-not. It is the
+2026-11-30, as recommended. SH17a, SH17b and SH17c are built (5.1, 5.2, 5.3; SH17c in three PRs,
+with links inside the mount left for a follow-up). The rest is not. It is the
 "design of its own" that phase SH17 of [ARIADNE_SHELL.md](ARIADNE_SHELL.md) asks for ("the shell
 doc" below). Other short names: td = [STATE_EXEC_THREADED.md](../STATE_EXEC_THREADED.md), the
 guide = [STATE_EXEC_DEVELOPER_GUIDE.md](../STATE_EXEC_DEVELOPER_GUIDE.md), locks =
@@ -1657,6 +1656,73 @@ SH17c is three PRs, each reviewable alone and each leaving the shell working:
     differences).
 
   SH17a's and SH17b's suites run unchanged, their init: and on_tick: now in the process.
+- **Never in the shell** (a second commit in the same PR). While the application's process is not
+  running (starting again after Restart or a reopen, closing, quit), `link_for` says its programs
+  wait:
+  - an init: runs once the next process is up, and one that never finished runs again there;
+  - a resident starts there;
+  - an action or a host's program is dropped with "did not complete: its application's process
+    is not running".
+
+  None of them ever runs in the shell's process. `ARestartRunsItAgainInANewProcessAndNeverHere`
+  checks every frame of a Restart.
+
+**SH17c-3: the rest of the row.**
+
+- **Files** (4.5). A picked file is a capability.
+  - The shell keeps, per process, the handles (`file:N`) its answers gave it. A call naming any
+    other is refused (`PermissionError`: "the file 'file:N' is not one this application was
+    given").
+  - At most `kSandboxHandlesMax` (1024) are held. An answer past it is refused with
+    `resource_exhausted`, and its new handles are let go.
+  - `file-forget` lets one go, and the process's stop lets every one go.
+  - SDK-4's `file-dialog` and `data-open` are calls like any other, under the same checks.
+  - A name the application gives a file the user saves is cleaned (`sandbox_clean_file_name`):
+    save-url's `name`, and data-save's and data-save-files' FILE. Separators, reserved and control
+    characters become `_`; a reserved device name gets a `_` before it; leading and trailing dots
+    and spaces go; and it is at most 255 bytes, cut at a whole UTF-8 character.
+- **The fifth quantity.** 4 MiB of proxied stream data: the shell buffers nothing for a sandbox
+  process beyond the answer it is sending. An answer is one frame, at most 4 MiB, and the send
+  queue's own 4 MiB limit (SH17a) kills a process that stops reading. WebSocket messages wait in
+  the shell's own WebSocket buffers, as they do in process.
+- **SH14's one-second rule** is the shell's. It stamps the user's input as the drain routes it
+  (`note_input`), before the action goes to the process. `app-open` runs in the shell as a call,
+  so it reads the shell's stamp at the moment the call arrives.
+  `ARequestOpenWithNoInputBeforeItIsDropped` compares the answer in process and out.
+- **Signals and shutdown** (4.8).
+  - A signal passed on to an application (SH7) is a start like any other. The shell marks it as
+    a signal's handler.
+  - `Runtime::finish_signals(seconds)`, which `ari` now calls before it exits on a signal the
+    document did not take, drains until each such handler has ended, at most 2 s. It applies what
+    they wrote, then closes the processes, killing at once the ones whose handlers had not ended
+    ("killed: its handler of a request to end ran past 2 s").
+  - The process sends a program's writes before its end, and the shell applies writes before it
+    takes ends. So a handler's save is in the shell's copy when the shell learns it ended, and,
+    as in process, a `run_program` caller's done sees the program's writes.
+- **Hot reload** (the host's `reload_mounts_if_changed`) keeps the process.
+  - A change that leaves on_tick: and functions: alone keeps the resident running.
+  - A changed functions: reaches the process as a new `define`. It restarts the resident, as in
+    process, where `drop_mount_ticks` keys a resident by its functions and its body.
+- **Restart** is tested with SH17c-2's commit above.
+- **The tmux runs.** `src/ari/tests/shell_sandbox_tmux_test.sh` (`ari_run_shell_sandboxed_ftxui`
+  and `_tvision`) runs `shell.ari` with the setting on and a file document as an entry. It checks
+  three things: the application's window draws what its on_tick: wrote in its process; what its
+  process prints stays off the screen; and a Ctrl-C closes the shell and the shell closes the
+  process. It needs tmux and FTXUI, so it runs on Linux CI only. It skips without an ari-sandbox
+  beside ari.
+- **Tested** in `ariadne_sandbox_programs_test`:
+  - `APickedFileIsACapability`;
+  - `SandboxCallGate.ANameForASavedFileIsCleaned`;
+  - `ARequestOpenWithNoInputBeforeItIsDropped`;
+  - `ASigtermReachesItsHandlerThenItsProcessGoes` and `AHandlerThatRunsPastTwoSecondsIsKilled`;
+  - `HotReloadSendsANewDefineAndKeepsAnUnchangedResident`.
+- **Left for later: links inside the mount** (SH17b's leftover).
+  - A nested `load:`'s holes that lead inside the mount still cross as their nodes' own values,
+    so a program in the process reads a snapshot through them, not the target's live value.
+  - Reproducing them means making the links in the child's replica without its shard journaling
+    them. A link operation is one the write gate refuses (and posts), so the replica needs a way
+    to apply a link outside its journal. That is a change to `state_cluster_shard` or the
+    replica, and it is a follow-up of its own.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 

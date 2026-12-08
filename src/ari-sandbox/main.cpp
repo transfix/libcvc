@@ -357,6 +357,8 @@ int main(int argc, char **argv) {
           },
           pids);
       replica->programs->set_waker(wake);
+      replica->programs->set_flush(
+          [&transport, shard = replica->shard.get()] { transport.pump_shard(*shard); });
       return true;
     }
     if (ca::sandbox_program_kind(kind)) { // SH17c the shell's programs, ticks and answers

@@ -8397,7 +8397,15 @@ processes.max    the most such processes at once (16); past it, a document is re
   application's grants as they are now, its arguments at most 64 KiB, and at most 32 calls in
   flight, 100 a second and 8 open WebSockets. A refused call raises in the program, with the same
   text as in process. `(has? NAME)` follows a grant at once. The shell's own `(ps)` lists its
-  processes too, and the shell's `(kill PID)` stops one. What changes for a document:
+  processes too, and the shell's `(kill PID)` stops one.
+  - A file the user picked is a handle the shell gave the process, never a path. A call naming one
+    it was not given is refused, it holds at most 1024, and they are let go when its process stops.
+    A name it gives a file the user saves (`save-url`'s `name`, `data-save`'s FILE) is cleaned of
+    separators, reserved characters and device names, to at most 255 bytes.
+  - A request to end (SIGTERM) that reaches its `on_signal:` runs there. `ari` waits up to 2 s for
+    such handlers before it exits, then their processes go.
+
+  What changes for a document:
   - its windows wait as *starting* while its `init:` runs, at most 5 s;
   - a host verb called where its program cannot wait (a generator's body) raises a
     `RuntimeError` saying it needs the shell;
