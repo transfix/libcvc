@@ -566,7 +566,8 @@ on 2026-11-28 that those are LGPL-2.1 like the rest of the UT CVC code.
   - `<case>.json`: the counts, the volrover commit, the platform and the SHA-256.
 
   `--check` compares a remade `.sss.txt` by content: the facets as sets of corner coordinates (the
-  legacy writers face them either way), volumes to within 1e-9.
+  legacy writers face them either way), volumes to within 1e-9. `1grl`, which the legacy does not
+  repeat (below), it compares within the spread seen.
 
 | Case | Input | Parameters | What it covers |
 |---|---|---|---|
@@ -602,5 +603,22 @@ its surface has 1,780 triangles; the port runs Robust Cocone as Tight Cocone doe
 Cocone's robust surface, 3,486 triangles (V1's golden for the same input). `super_secondary_test`
 prints the legacy's numbers for that case and compares it with nothing.
 
-**Platforms:** the goldens were first made on Windows with MSVC 2022 and CGAL 6.0.1; the committed
-ones are CI's check's on ubuntu-24.04 with GCC, as for the other CGAL libraries.
+**The legacy does not repeat itself on `1grl`.** Four runs of one Windows build on the same input
+made two Tight Cocone markings: the committed golden's (35,592 outside cells, a surface of 19,170
+facets, 201 segments) once, and three times another (35,667 outside cells, 19,166 facets, of which
+284 are not in the committed surface). From that second marking Windows merged 186 segments and
+CI's Linux check 187: the same 29,867 cells and 1,078 maxima, grouped differently because
+`club_segment` depends on the order it meets facets in. The cause is not found: not `HUGE` (186
+segments with 1000000, +infinity and MSVC's own) and not medax's unpatched assertions (their
+writes do not change from run to run). `--check` compares `1grl` within that spread, with margin
+(`SSS_UNREPEATABLE` and `SSS_SPREAD` in `make_goldens.py`): as many segments to 10%, the segmented
+cells to 1%, their maxima to 5% and their volume to 0.1%, and the surface's facets and the outside
+cells differing in at most 5% of the committed ones. The committed golden stays: its marking is
+the closer to the port's (8 surface triangles apart), and `super_secondary_test`'s numbers above
+are against it. The port's 214 segments are 15% and 14% more than the other marking's 186 and 187,
+outside the end-to-end test's 10%. The five small cases repeat exactly, run to run and on both
+platforms.
+
+**Platforms:** the goldens were made on Windows with MSVC 2022 and CGAL 6.0.1. CI's check on
+ubuntu-24.04 with GCC makes the same files for the five small cases and, for `1grl`, the second
+marking's 187 segments (transfix/libcvc#1759's run).

@@ -60,7 +60,9 @@ names an input of another library and the legacy Parameters):
   <case>.sss.txt      what supersecondary_driver.cpp writes: every segment, the triangulation's
                       vertices, the watertight surface's and each written segment's facets, and
                       Tight Cocone's marking; --check compares it by content (volumes to within
-                      1e-9, the facets as sets of corner coordinates), not byte for byte
+                      1e-9, the facets as sets of corner coordinates), not byte for byte, and
+                      1grl, which the legacy does not repeat, within the spread seen
+                      (SSS_UNREPEATABLE)
   <case>.json         the case, the volrover sha, the platform, the counts and the SHA-256
 
     python3 tools/volrover-goldens/make_goldens.py            # write the goldens
@@ -698,11 +700,52 @@ def read_sss(path):
             "segment_tris": segment_tris, "outside": outside, "cocone": cocone}
 
 
-def sss_problems(made, kept):
+# The SuperSecondaryStructures cases the legacy does not repeat. On 1GRL four runs of one Windows
+# build made two Tight Cocone markings: the committed golden's (35,592 outside cells, 19,170 surface
+# facets; 201 segments) once, and three times another (35,667 outside cells, 19,166 facets; 288 of
+# the committed surface's facets not in it, 284 new), from which Windows merged 186 segments and
+# CI's Linux check 187, the same 29,867 cells and 1,078 maxima grouped differently (club_segment is
+# order-dependent). The cause is not found. --check compares these cases within the spread seen,
+# with margin (SSS_SPREAD): as many segments to 10%, the segmented cells to 1%, their maxima to 5%
+# and their volume to 0.1%, and the surface's facets and the outside cells differing in at most 5%
+# of the committed ones. The committed golden's marking is the closer to the port's (8 surface
+# triangles apart). The small cases repeat exactly on both platforms.
+SSS_UNREPEATABLE = {"1grl"}
+SSS_SPREAD = {"segments": 0.10, "cells": 0.01, "maxima": 0.05, "volume": 1e-3, "marking": 0.05}
+
+
+def sss_spread_problems(a, b):
+    """What is outside SSS_SPREAD between two read_sss() goldens of an unrepeatable case."""
+    out = []
+
+    def near(what, x, y, tolerance):
+        if abs(x - y) > tolerance * abs(y):
+            out.append("%s: %s, not %s to %g" % (what, x, y, tolerance))
+    near("segments", len(a["segments"]), len(b["segments"]), SSS_SPREAD["segments"])
+    for what, k, key in (("segmented volume", 0, "volume"), ("segmented cells", 1, "cells"),
+                         ("maxima", 2, "maxima")):
+        near(what, sum(s[k] for s in a["segments"]), sum(s[k] for s in b["segments"]),
+             SSS_SPREAD[key])
+
+    def corners(g, key):
+        pts = g["points"]
+        return set(tuple(sorted(pts[i] for i in c)) for c in g[key])
+    for what, key in (("surface facets", "surface"), ("outside cells", "outside")):
+        x, y = corners(a, key), corners(b, key)
+        if len(x ^ y) > SSS_SPREAD["marking"] * len(y):
+            out.append("%d %s of %d differ, more than %g" % (len(x ^ y), what, len(y),
+                                                             SSS_SPREAD["marking"]))
+    return out
+
+
+def sss_problems(made, kept, exact=True):
     """What differs between two SuperSecondaryStructures goldens, by content: the segments in
     order (volumes to within PTV_TOLERANCE), the surface's and each written segment's facets as
-    sets of corner coordinates, and Tight Cocone's marking by coordinates."""
+    sets of corner coordinates, and Tight Cocone's marking by coordinates. Not `exact` (a case in
+    SSS_UNREPEATABLE): what is outside SSS_SPREAD."""
     a, b = read_sss(made), read_sss(kept)
+    if not exact:
+        return sss_spread_problems(a, b)
     out = []
     if len(a["segments"]) != len(b["segments"]):
         return ["%d segments, not %d" % (len(a["segments"]), len(b["segments"]))]
@@ -1079,7 +1122,9 @@ def main():
             if not os.path.exists(kept):
                 bad.append("%s/%s: not committed" % (lib_dir, name))
             else:
-                bad += ["%s/%s: %s" % (lib_dir, name, p) for p in sss_problems(made, kept)]
+                exact = name.split(".")[0] not in SSS_UNREPEATABLE
+                bad += ["%s/%s: %s" % (lib_dir, name, p)
+                        for p in sss_problems(made, kept, exact)]
         if bad:
             print("\n".join(bad))
             print("The made goldens are in", target)
