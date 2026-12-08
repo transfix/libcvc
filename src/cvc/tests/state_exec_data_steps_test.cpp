@@ -1072,22 +1072,43 @@ TEST(DataInstances, DataOfAnInstancesShapeIsStoredAsOne) {
 
 TEST(DataInstances, AnInstanceAHostParkedIsRebuiltToo) {
   // DI-6: an instance with its real class, put on a node by a host without state-data-set's copy,
-  // still reaches a reader with the reader's class, never with the writer's methods.
+  // still reaches a reader with the reader's class, never with the writer's methods. Neither
+  // world outlives its scheduler: the reader's rebuilt instance keeps nothing of the reader's
+  // past it, and the writer's goes once the host has taken its instance off the node.
   cvc::app app;
   cvc::state &root = cvc::state::instance(app);
-  intrinsics_world writer(root), reader(root);
-  const int pid = writer.submit(writer_program("(Point 5 6)"));
-  ASSERT_TRUE(writer.step_until([&] { return writer.finished(pid); }));
-  const std::optional<value_t> made = writer.sched.get_result(pid);
-  ASSERT_TRUE(made && class_of_instance(*made)) << writer.outcome(pid);
-  root("h").data(boost::any(*made));
-  EXPECT_EQ(run_on(reader,
-                   R"((begin (defclass Point (describe (self) (list "reader" (get-attr self "x"))))
-      (set h (state-data-get "h"))
-      (list (send h "describe") (try (send h "secret") (catch (KeyError e) "no secret")))))"),
-            R"((("reader" 5) "no secret"))");
-  EXPECT_EQ(run_on(reader, R"((state-data-get "h"))"),
-            R"({"__class__": ("Point"), "x": 5, "y": 6})");
+  std::weak_ptr<environment> writer_env, reader_env;
+  std::weak_ptr<dict_ptr::element_type> writer_class;
+  {
+    intrinsics_world writer(root), reader(root);
+    writer_env = writer.env;
+    reader_env = reader.env;
+    // The host takes the instance off the node before the worlds go (this guard goes first, on
+    // an ASSERT's return too). The instance holds the writer's class, whose methods hold the
+    // environment the class is bound in: a cycle the writer's last collection, as its scheduler
+    // goes, frees only when nothing outside it holds it (heap.h, cycle_registry_deleter).
+    struct unpark {
+      cvc::state &node;
+      ~unpark() { node.data(boost::any()); }
+    } unpark_h{root("h")};
+    const int pid = writer.submit(writer_program("(Point 5 6)"));
+    ASSERT_TRUE(writer.step_until([&] { return writer.finished(pid); }));
+    const std::optional<value_t> made = writer.sched.get_result(pid);
+    ASSERT_TRUE(made && class_of_instance(*made)) << writer.outcome(pid);
+    writer_class = class_of_instance(*made);
+    root("h").data(boost::any(*made));
+    EXPECT_EQ(
+        run_on(reader,
+               R"((begin (defclass Point (describe (self) (list "reader" (get-attr self "x"))))
+        (set h (state-data-get "h"))
+        (list (send h "describe") (try (send h "secret") (catch (KeyError e) "no secret")))))"),
+        R"((("reader" 5) "no secret"))");
+    EXPECT_EQ(run_on(reader, R"((state-data-get "h"))"),
+              R"({"__class__": ("Point"), "x": 5, "y": 6})");
+  }
+  EXPECT_TRUE(writer_class.expired());
+  EXPECT_TRUE(writer_env.expired());
+  EXPECT_TRUE(reader_env.expired());
 }
 
 // ---- the evaluator ------------------------------------------------------------
