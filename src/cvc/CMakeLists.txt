@@ -739,9 +739,12 @@ endforeach()
 # sea into its state_hash (OCEAN-AND-WEATHER-ROADMAP.md B5), which a native run and a wasm run
 # must agree on. They call det_math, never libm's transcendentals, and are built without FMA
 # contraction, as for cvc::physics below.
+# So do the models a client predicts its vehicle with (vehicle_kinematics, vehicle_dynamics;
+# ARIADNE_WORLDS.md section 18.7's plant_gate_test holds their kernels to the bit).
 set(_cvc_exact_math_sources algo/det_math.cpp algo/wind_field.cpp ocean/spectrum.cpp ocean/h0.cpp ocean/shore.cpp
                             ocean/fft.cpp ocean/sea_surface.cpp ocean/ewave.cpp
-                            ocean/fetch.cpp ocean/sea_lag.cpp ocean/current.cpp)
+                            ocean/fetch.cpp ocean/sea_lag.cpp ocean/current.cpp
+                            ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp)
 if(NOT MSVC)
   set_source_files_properties(${_cvc_exact_math_sources}
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")

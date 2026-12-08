@@ -319,10 +319,10 @@ struct kernel {
 
 const std::vector<kernel> &kernels() {
   static const std::vector<kernel> ks = {
-      {"kinematic", "bounded", run_kinematic},
+      {"kinematic", "exact", run_kinematic},
       {"dynamic", "bounded", [] { return run_dynamic("dynamic"); }},
       {"dynamic4w", "bounded", [] { return run_dynamic("dynamic4w"); }},
-      {"jolt", "bounded", [] { return run_dynamic("jolt"); }},
+      {"jolt", "exact", [] { return run_dynamic("jolt"); }},
   };
   return ks;
 }
