@@ -1255,10 +1255,25 @@ the loader only *captures*. The host wires them:
   capture, Tab and Return included. A group with an `id`, like each of those rows, scopes its
   children's identities as a window does, so every row's Change is its own.
 
-  *Designed, not built (SH19c, ARIADNE_SHELL.md 4.7):* a menu item's `key:` names one of its
-  document's `keys:` actions; the item shows that binding's key, and in a mounted application the
-  key is live only while it has the focus. The shell's reserved keys (Ctrl+Q) and the backend's
-  win, with a warning.
+  **A menu item's key** (SH19c, ARIADNE_SHELL.md 4.7): `key: <id>` on an action item names one of
+  its document's `keys:` bindings. The item shows the binding's key as it is now (after a change in
+  Controls too) and, with no `on:` of its own, runs the binding's `on:` when picked. In a mounted
+  application the key itself is live as a module's `keys:` are (§6.3): while that application has
+  the focus and holds `delegate.keys`. A key the document that loads it binds (the shell's Ctrl+Q)
+  or a backend keeps (F10, Shift+F10, Menu, Escape) never reaches it: the item shows it dimmed, in
+  parentheses, and opening the application warns once ("its key 'Ctrl+Q' for 'stop' is the
+  document's that loads it; it never reaches it"). Without `delegate.keys` every key of its shows
+  that way.
+
+  ```yaml
+  keys:
+    new_post: { label: New post, key: Ctrl+N, on: (state-set "ui.cmd" "compose") }
+  menubar:
+    - menu: Posts
+      items:
+        - menu_item: New post
+          key: new_post            # shows Ctrl+N; picking it runs the binding's on:
+  ```
 
   Documents a host loads in turn share its prefix, so a new document's `keys:` defaults replace
   what an earlier document left at the same `keys.<id>`; a reload of the same file keeps the
@@ -4712,9 +4727,9 @@ windows:
   ages nothing, so its pictures are all still there when it draws again, never fetched a second
   time. The decoded pictures they are fitted from (up to 2048 px) are kept to fit another box (a
   window resized) within 64 MiB of their own, the most recently fitted from first. In a browser
-  build without threads the decodes run one a frame, between frames. Two widgets that show the
-  same URL
-  share one fetch. The encoded bytes of an http(s) picture without `auth:` are also kept in the
+  build without threads the page decodes a still picture itself, off its thread (below), and the
+  decodes it can't run one a frame, between frames. Two widgets that show the same URL share one
+  fetch. The encoded bytes of an http(s) picture without `auth:` are also kept in the
   app's HTTP cache (§10.3), so a picture dropped here and drawn again later is decoded from the
   cache, with no request while it is fresh. `ari snapshot` and `arigl snapshot` wait for the
   pictures they draw, those
@@ -4796,9 +4811,15 @@ windows:
   reason under `<key>.error`. A document reads it to show something else when a picture is
   missing, and a test asserts on it.
 - **In a browser build without threads** (ari.html, arigl-web) a picture's http(s) request is
-  started, not sent in place (§10.2), so the frame loop goes on while it is out. The reply is
-  decoded when the browser hands it over, between frames. A `file://`, `cvc://` or `state://`
-  picture is read and decoded between two frames, one at a time.
+  started, not sent in place (§10.2), so the frame loop goes on while it is out. When the browser
+  hands the reply over, between frames, a still PNG, JPEG, GIF, BMP or WebP within the size caps
+  goes to `cvc-image-worker.js`, which the page serves beside its module's .js: the browser
+  decodes it there (`createImageBitmap`, downscaled to 2048 px), off the page's thread, and only
+  the copy of its pixels and its fit to the box run between frames. The browser applies a JPEG's
+  EXIF orientation there, which stb doesn't. An animated GIF or WebP (its frames), a picture the
+  browser can't decode, and every picture on a page without the worker file are decoded with stb
+  between two frames, one at a time, as are `file://`, `cvc://` and `state://` pictures, read in
+  place.
 - **Pictures in a line of text: `emoji:`.** A `text:` with `emoji:` names a state key that holds
   a map of shortcode names to picture URIs (a post's custom emoji, as a social site's API gives
   them) or to text. Each `:name:` in the text that the map names as a picture is drawn as that
@@ -6596,7 +6617,7 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
   lists them), or a menu title. With a title the top-level applications are submenus of that menu
   of the bar, where its `- app_menus` entry stands, else after its items; a bar without that menu
   gets one after its menus. *Windows > Applications* is then left out. `components/shell.ari` sets
-  `app_menus: Apps`, so its bar reads `Apps  Settings  Windows`:
+  `app_menus: Apps`, so its bar reads `Apps  Settings  Help  Windows` (Help is SH19c's):
 
   ```yaml
   app_menus: Apps
@@ -6623,8 +6644,14 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
 - **Terminals** (SH19b): FTXUI draws a submenu of a dropdown as a row, "Title ▸", that opens a
   popup beside it (Right, Return or a click), its items then the keys' list; Left or Escape closes
   it. tvision cascades natively (`TSubMenu`).
-- **Designed, not built (SH19c, ARIADNE_SHELL.md 4.9):** `ariadne.mounted` reads `1` in a mounted
-  document.
+- **A menu's title from state** (SH19c): a `menu:` whose title starts with `(` is an expression,
+  computed each frame in its scope, as a menu item's label is; under `repeat:` its `{i}` is filled
+  in first. nicotina's submenu per site:
+  `- menu: '(state-get "slots.{i}.ui.name")'` with `repeat: (int (state-get "slots.n"))`.
+- **`ariadne.mounted`** (SH19c): `1` at a mounted document's own `ariadne.mounted`, written as it
+  opens, before its `init:` runs; `0` at the outermost document's. A document hides what the shell
+  already gives it with it: nicotina's own *Quit*, `visible_when: (= (state-get "ariadne.mounted")
+  "0")`.
 - `ariadne_runtime_test`'s `ALoadedDocumentsMenubarIsOneMenuOfTheOuterBar`,
   `QuitKeepsALoadedDocumentsStateAndRestartResetsIt`, `TwoMountsOfOneDocumentAreToldApart`,
   `ADocumentWithoutAMenubarShowsItsLoadedDocumentsMenus`,
@@ -7673,6 +7700,20 @@ contributes:
   runs, so a module cannot pass an item off as the parent's. An item runs in the module's scope
   with its functions, never in the parent's. A title the parent has not got, and every title
   without `extend.menubar`, goes in the module's own application menu.
+- **... or by id** (SH19c, ARIADNE_SHELL.md 4.7): a lower-case key (`help`, `settings`: a letter,
+  then letters, digits and `_`) also matches a menu of the parent's bar whose `id:` it is, whatever
+  its title. `components/shell.ari`'s Help and Settings menus have the ids `help` and `settings`.
+  With no home, such a menu goes in the module's own menu titled by the key, capitalised (*Help*).
+  Within a module's part, items sort by `section:` (as text; none first), then `order:` (a
+  number, 0 by default), then as written:
+
+  ```yaml
+  contributes:
+    menus:
+      help:
+        - { menu_item: About FE Lab, on: ..., section: a }
+        - { menu_item: Lab notes, on: ..., section: b, order: 1 }
+  ```
 - **Right-click menus** are matched by id (`context_menu: { id: ... }`, §5.30), with
   `extend.context_menu`, the same way; their items get the menu's `event`.
 - **Alone**, a document adds the same items to its own menus (with no name: they are its own),

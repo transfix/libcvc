@@ -33,6 +33,11 @@
 // when first read after a wave step (ready_depths), not at every wave step: those taken while every
 // body sleeps, waiting for the waves to die away, make none.
 //
+// A mirror (wake_replica.h) runs the same wake from outside a world: its window pinned where the
+// relay's is (pin) in place of the placement search, its sources the relay's bodies as posed, and
+// what a client world reads of it a frame (wake_window_frame): the states less one body's, at the
+// last wave step or stepped on from there with no sources (others_ahead).
+//
 // Deterministic: the bodies are taken in id order, the states summed in id order, ewave and
 // add_immersion give the same bits on every platform, and the module is built without FMA
 // contraction (the physics exact-math list). The reads are const and may run on several threads
@@ -78,6 +83,24 @@ struct wake_sample {
   double gx = 0.0, gy = 0.0; // grad h
 };
 
+// A wake's waves at one of its steps less one body's (fluid_wake::frame): the window's place and
+// what its cells give a reader, at the top (6 a cell: h, u, v, w, gx, gy) and at the depths kept
+// below it (5 a cell a layer: u, v, w, gx, gy), read as fluid_wake reads its own, to the bit.
+class wake_window_frame final : public wake_frame {
+public:
+  double height(double x, double y) const override;
+  void motion(double x, double y, double depth, wake_reading &out) const override;
+  // motion() as the field step's reads take it.
+  void sample(double x, double y, double depth, wake_sample &out) const;
+
+  int n = 0;
+  double dx = 1.0;
+  double water_depth = 0.0;  // the window's (field_wake::depth; <= 0: deep water)
+  double x0 = 0.0, y0 = 0.0; // cell (0, 0)'s point, world metres
+  int layers = 0;            // the depths kept below the top
+  std::vector<double> top, deep;
+};
+
 class fluid_wake {
 public:
   // At most this many states whose bodies make no more waves are kept fading beside the sources.
@@ -96,6 +119,18 @@ public:
   // Every physics step (fixed_dt s), first: counts it, and says whether the waves step at it (every
   // whole number of steps nearest the period, at least one), and by how long (`dt`).
   bool begin_step(double fixed_dt, double &dt);
+  // The physics steps of fixed_dt s between two of the waves' steps: the whole number nearest the
+  // period, at least one.
+  std::uint64_t period_steps(double fixed_dt) const;
+  // Readies the engine for a wave step of T s, as begin_step does (with a shore, the no-flux
+  // engine's substep divides it). A mirror calls it before each advance.
+  void ready_step(double T);
+  // A mirror's window (wake_replica.h): from the next advance on it is where this says, never where
+  // the bodies are. advance then skips the placement search and moves to the pin as its own moves
+  // do (the waves shifted by whole cells, the strip that enters flat, nothing carried past a
+  // window's width), whenever the pin is elsewhere. An unplaced pin lifts a placed window and lets
+  // its waves go. Throws cvc::physics_error for a cell out of range.
+  void pin(bool placed, std::int64_t ci, std::int64_t cj);
   // At a step where they do, before the reads: steps the states by `dt`, moves the window to the
   // bodies, adds each awake body's source and works out what the bodies read. The field's box is
   // lo .. hi; `sea` gives its surface held at the field time t (asked for only when the step has
@@ -128,7 +163,27 @@ public:
   // The depths kept now.
   int layers() const { return _layers; }
 
-  wake_info info() const;
+  // The waves less body `own`'s (every state's, for an id with none) as one state: their sum at the
+  // last wave step, and the wave steps it has been stepped on since with no sources (others,
+  // step_ahead). The waves are linear, so the sum steps as its states would, to rounding.
+  struct ahead {
+    std::uint32_t own = 0;
+    int steps = 0;
+    std::vector<double> h, phi, w; // n^2 each (w: dh/dt over its last step)
+  };
+  ahead others(std::uint32_t own) const;
+  // Steps it on by m wave steps of T with no sources. It uses the engine as scratch: like
+  // ready_depths, never beside another call that does.
+  void step_ahead(ahead &a, int m, double T) const;
+  // What a world reads of it, a frame (null while the window is not placed or holds no states). At
+  // no steps on it is the states less own's to the bit, as sample() and motion() read them; it
+  // readies the depths first (ready_depths: never beside a read).
+  std::shared_ptr<const wake_window_frame> frame(const ahead &a) const;
+  // others(own) stepped m wave steps of T on, as a frame.
+  std::shared_ptr<const wake_window_frame> others_ahead(std::uint32_t own, int m, double T) const;
+
+  // `fixed_dt` the world's physics step (for period_steps).
+  wake_info info(double fixed_dt = 0.0) const;
 
   // World state (world::save / restore): the window's place, its step count, the bodies outside it,
   // the depths kept and the states.
@@ -159,6 +214,13 @@ private:
   // _total, _ids and _byIndex from the states (the top's; ready_depths sums the depths).
   void sum();
   void shift(int di, int dj);
+  // The window to world cell (ti, tj): placed there the first time; else moved, the waves shifted
+  // with it (or let go, past a window's width), with [si0, si1) x [sj0, sj1) left the cells that
+  // were in the window before (their sources are kept), and the mask remade.
+  void place(std::int64_t ti, std::int64_t tj, int &si0, int &si1, int &sj0, int &sj1);
+  // The window where it holds the most bodies in the water (advance's placement search), placed or
+  // moved there (place) when that is far enough off.
+  void place_by(const std::vector<wake_body> &bodies, int &si0, int &si1, int &sj0, int &sj1);
   // The window's cell for a world coordinate (false when it is not finite or absurdly far).
   bool cell_of(double v, std::int64_t &out) const;
   // The engine for the gravity, the wave step and the window's mask now.
@@ -186,6 +248,12 @@ private:
   int _outside = 0; // bodies in the water but not in the window, at the last wave step
   int _layers = 0;  // the depths below the top each state keeps its motion at
   std::vector<double> _mask; // n^2 at the window's place (with a shore and once placed): 1 water
+  // A mirror's pin (pin): the window's place, given; off for a world's own wake.
+  struct pinned {
+    bool on = false;
+    bool placed = false;
+    std::int64_t ci = 0, cj = 0;
+  } _pin;
   // ready_depths' caches.
   mutable bool _depthsDue = false;        // the states moved (a wave step, a restore) since it ran
   mutable int _deepLayers = 0;            // the depths it made (_layers then)

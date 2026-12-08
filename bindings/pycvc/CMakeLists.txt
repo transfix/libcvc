@@ -397,6 +397,8 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_lod:test_pycvc_lod.py
              pycvc_world_geometry:test_pycvc_world_geometry.py
              pycvc_world_spec:test_pycvc_world_spec.py
+             pycvc_world_family:test_pycvc_world_family.py
+             pycvc_nav_train_worlds:test_pycvc_nav_train_worlds.py
              pycvc_data:test_pycvc_data.py
              pycvc_raster:test_pycvc_raster.py)
     string(REPLACE ":" ";" _pair "${_t}")

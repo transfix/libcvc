@@ -317,7 +317,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
     add_test(NAME ari_snapshot_shell_bar_${_backend}
              COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>"
                      "-DARGS=snapshot@@--backend@@${_backend}@@--width@@100@@--height@@6@@--frames@@10@@--component-path@@${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne@@${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components/shell.ari@@--catalog@@${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/shell_apps.json@@--open@@counter,json_feed"
-                     "-DEXPECT1= Apps  Settings  Windows                    "
+                     "-DEXPECT1= Apps  Settings  Help  Windows                    "
                      "-DREJECT1= Windows  Counter"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
     add_test(NAME ari_snapshot_apps_demo_bar_${_backend}

@@ -961,6 +961,56 @@ TEST(AriadneFtxui, SH19_ASubmenuCascadesBesideItsRow) {
   EXPECT_FALSE(t.shows("Launcher")) << t.screen;
 }
 
+// ARIADNE_SHELL.md 4.9 (SH19c) a submenu row is its menu's and its title: drawn under another
+// path a frame later (the shell lists an application by - app_menus, then by its app_menu: row),
+// it is the same row, so a click across the switch still opens it.
+TEST(AriadneFtxui, SH19_ASubmenuRowKeepsItsIdentityAcrossPaths) {
+  REQUIRE_FTXUI();
+  Widget direct = menu("Orrery", {menu_action("Close Orrery", "close")});
+  direct.visible_when = "(= (state-get \"via\") \"direct\")";
+  Widget repeated = menu("Orrery", {menu_action("Close Orrery", "close")});
+  repeated.repeat = "(int 1)";
+  repeated.visible_when = "(= (state-get \"via\") \"row\")";
+  Term t(group({menubar({menu("Apps", {menu_action("Launcher", "l"), direct, repeated})})}));
+  cvc::state::instance(t.app)("via").value(std::string("direct"));
+  int closed = 0;
+  t.rt.on("close", [&] { ++closed; });
+  ASSERT_TRUE(t.click("Apps")) << t.screen;
+  ASSERT_TRUE(t.shows("Orrery \xE2\x96\xB8")) << t.screen;
+  // The click lands on the row as drawn; the walk that takes it draws it under the repeat.
+  cvc::state::instance(t.app)("via").value(std::string("row"));
+  ASSERT_TRUE(t.click("Orrery \xE2\x96\xB8")) << t.screen;
+  ASSERT_TRUE(t.shows("Close Orrery")) << "the submenu opened\n" << t.screen;
+  ASSERT_TRUE(t.click("Close Orrery")) << t.screen;
+  t.rt.drain();
+  EXPECT_EQ(closed, 1);
+}
+
+// ARIADNE_SHELL.md 4.7 (SH19c) a menu item's key: shows its binding's key after its label, and
+// picking an item with no on: of its own runs the binding's.
+TEST(AriadneFtxui, SH19_AMenuItemShowsItsKey) {
+  REQUIRE_FTXUI();
+  Widget go = menu_action("Go", "");
+  go.key_action = "go";
+  Term t(group({menubar({menu("Run", {go})})}));
+  KeyBinding b;
+  b.id = "go";
+  b.keys = {"Ctrl+G"};
+  b.on = "went";
+  t.rt.set_key_bindings({b});
+  int went = 0;
+  t.rt.on("went", [&] { ++went; });
+  ASSERT_TRUE(t.click("Run")) << t.screen;
+  int gx = 0, gy = 0, kx = 0, ky = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Go", gx, gy)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "Ctrl+G", kx, ky)) << t.screen;
+  EXPECT_EQ(ky, gy) << "on its line\n" << t.screen;
+  EXPECT_GT(kx, gx) << t.screen;
+  ASSERT_TRUE(t.click("Go")) << t.screen;
+  t.rt.drain();
+  EXPECT_EQ(went, 1);
+}
+
 // A document's second bar continues the first on the one row: its menus after the first one's,
 // its tray left of the first one's tray (it used to replace the first bar).
 TEST(AriadneFtxui, ASecondBarContinuesTheFirst) {

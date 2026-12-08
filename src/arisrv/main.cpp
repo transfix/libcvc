@@ -57,6 +57,7 @@
 #include <cvc/ariadne/conference/room_rules.h>      // the world's rules (write_room_rules)
 #include <cvc/ariadne/conference/room_rungs.h>      // each viewer's video rung, adapted to its link
 #include <cvc/ariadne/conference/room_scene.h>      // the room's world (write_room_world)
+#include <cvc/ariadne/conference/room_wakes.h>      // room_wake_relay (its water's wakes, C6)
 #include <cvc/ariadne/conference/room_write_gate.h> // bound writes: a client writes only itself
 #include <cvc/ariadne/holon.h>                      // server-authoritative avatar holon (H1)
 #include <cvc/ariadne/holon_sync.h>      // server_pump: intent -> holon -> authoritative pose
@@ -74,6 +75,7 @@
 #include <cvc/core/sim_tick.h>      // --sim-hz: the world's rate
 #include <cvc/media/media_router.h> // protocol-agnostic media hub (WS + gRPC + future protocols)
 #include <cvc/net/fast_lane_rtc.h>  // the unreliable lane (WebRTC data channels)
+#include <cvc/state/relay_streams.h> // byte streams between participants (RELAY_STREAMS.md)
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_device_key.h> // device-key pins (trust on first use)
 #include <cvc/state/state_identity.h>   // valid_room_token
@@ -302,6 +304,20 @@ int main(int argc, char **argv) {
   // arisrv answers every call `unavailable`.
   //   --call-result-max BYTES    the largest value a call returns, as JSON (default 1048576, 1 MiB;
   //                              0 = no cap); a bigger one is answered too_large
+  // Relay byte streams (docs/roadmap/RELAY_STREAMS.md, X8a; not an S7 switch). A participant may
+  // open a stream of bytes to another participant of the room, through the relay, which forwards
+  // only as much as the receiver granted, so a slow receiver slows its sender. Only with bound
+  // writes, as a stream's ends are the connections holding its two pids; WebSocket clients only
+  // for now. The bytes are the clients' own (X9 encrypts them end to end).
+  //   --stream-max N             the streams one connection may have open as opener, and as
+  //                              receiver (default 8 each; 0 = no streams)
+  //   --stream-window-max BYTES  the credit a stream may have outstanding (default 4194304, 4 MiB)
+  //   --stream-queue-max BYTES   the stream bytes queued for one connection: past it, every stream
+  //                              of that connection closes `limit`, and the connection stays
+  //                              (default 16777216, 16 MiB)
+  //   --stream-opens-per-minute N  the streams one connection may open a minute (default 60)
+  //   --stream-chunk-max BYTES   the most one frame of a stream carries (default 262144, 256 KiB;
+  //                              at most 16 MiB)
   // Device keys (§5f; not an S7 switch). The relay always checks them: its Hello challenges each
   // client, a client answers with its per-relay device key (state_device_key.h), and the first
   // key a device id shows is pinned to it. A participant's device tag is written only for a
@@ -426,6 +442,8 @@ int main(int argc, char **argv) {
   std::string slowMsArg = "50", authTimeoutArg = "5", callConcurrencyArg = "8", callRateArg = "0";
   std::string netThreadsArg = "2";
   std::string tlsCert, tlsKey, callResultMaxArg = "1048576";
+  std::string streamMaxArg = "8", streamWindowMaxArg = "4194304", streamQueueMaxArg = "16777216",
+              streamOpensArg = "60", streamChunkMaxArg = "262144";
   std::string clientsMaxArg = "4096", clientLogMaxArg = "32";
   std::string guestPasswordFile, rconPasswordFile;
   bool guestPasswordFlag = false, rconPasswordFlag = false, rconPlaintext = false;
@@ -564,6 +582,16 @@ int main(int argc, char **argv) {
       tlsKey = next("");
     } else if (!std::strcmp(a, "--call-result-max")) {
       callResultMaxArg = next("");
+    } else if (!std::strcmp(a, "--stream-max")) {
+      streamMaxArg = next("");
+    } else if (!std::strcmp(a, "--stream-window-max")) {
+      streamWindowMaxArg = next("");
+    } else if (!std::strcmp(a, "--stream-queue-max")) {
+      streamQueueMaxArg = next("");
+    } else if (!std::strcmp(a, "--stream-opens-per-minute")) {
+      streamOpensArg = next("");
+    } else if (!std::strcmp(a, "--stream-chunk-max")) {
+      streamChunkMaxArg = next("");
     } else if (!std::strcmp(a, "--clients-max")) {
       clientsMaxArg = next("");
     } else if (!std::strcmp(a, "--client-log-max")) {
@@ -612,6 +640,20 @@ int main(int argc, char **argv) {
     return 2;
   if (clientsMax < 1 || clientLogMax < 1) {
     std::fprintf(stderr, "arisrv: --clients-max and --client-log-max must be at least 1\n");
+    return 2;
+  }
+  long streamMax = 0, streamWindowMax = 0, streamQueueMax = 0, streamOpens = 0, streamChunkMax = 0;
+  if (!check_count("--stream-max", streamMaxArg, streamMax) ||
+      !check_count("--stream-window-max", streamWindowMaxArg, streamWindowMax) ||
+      !check_count("--stream-queue-max", streamQueueMaxArg, streamQueueMax) ||
+      !check_count("--stream-opens-per-minute", streamOpensArg, streamOpens) ||
+      !check_count("--stream-chunk-max", streamChunkMaxArg, streamChunkMax))
+    return 2;
+  if (streamWindowMax < 1 || streamQueueMax < 1 || streamOpens < 1 || streamChunkMax < 1 ||
+      streamChunkMax > (16L << 20)) {
+    std::fprintf(stderr, "arisrv: --stream-window-max, --stream-queue-max and "
+                         "--stream-opens-per-minute must be at least 1, and --stream-chunk-max "
+                         "from 1 to 16777216\n");
     return 2;
   }
   long simHzN = 0; // 0: the world's rate
@@ -1264,6 +1306,40 @@ int main(int argc, char **argv) {
     departed.push_back(node_id);
   };
 
+  // Relay byte streams (RELAY_STREAMS.md, X8a): one table for the transports, so a stream may
+  // cross between them (only the WebSocket transport carries streams yet). Its admit hook lets two
+  // participants of this room stream to each other: streamJoined is the room's roster as of the
+  // loop's last pass (about 200 ms ago at most), so an open sent right after a join can be
+  // refused, and a client retries it once. Only with bound writes. Declared before the
+  // transports, whose readers ask it, so it outlives them.
+  std::mutex streamJoinedMu;
+  std::set<std::string> streamJoined;
+  std::shared_ptr<cvc::relay_streams> streams;
+#if CVC_ENABLE_WS
+  if (bindGate && streamMax > 0) {
+    cvc::relay_stream_limits lim;
+    lim.streams_out = lim.streams_in = static_cast<std::size_t>(streamMax);
+    lim.window_max = static_cast<std::uint64_t>(streamWindowMax);
+    lim.queue_max = static_cast<std::uint64_t>(streamQueueMax);
+    lim.opens_per_minute = static_cast<std::uint32_t>((std::min)(streamOpens, 1000000L));
+    lim.chunk_max = static_cast<std::uint32_t>(streamChunkMax);
+    streams = std::make_shared<cvc::relay_streams>(lim);
+    streams->set_admit([&room, &streamJoinedMu, &streamJoined](const cvc::relay_stream_request &r,
+                                                               std::string &why) {
+      if (r.room != room) {
+        why = "this relay's room is " + room;
+        return cvc::relay_stream_code::refused;
+      }
+      std::lock_guard<std::mutex> lk(streamJoinedMu);
+      if (!streamJoined.count(r.from_pid) || !streamJoined.count(r.to_pid)) {
+        why = "both ends must be joined in the room";
+        return cvc::relay_stream_code::refused;
+      }
+      return cvc::relay_stream_code::none;
+    });
+  }
+#endif
+
   // Room-tree (state) plane: serve + RELAY (forward frames between clients). The shard ingests the
   // room tree into app.root() so the media relay below can watch it.
   cvc::state_transport_grpc state_tp;
@@ -1333,6 +1409,7 @@ int main(int argc, char **argv) {
 #endif
   ws_tp.set_device_pins(devicePins);
   ws_tp.set_media_shaper(shape);
+  ws_tp.set_stream_relay(streams);
   ws_tp.start(wsListen, nodeId, "conf");
   ws_tp.set_relay(true);
   ws_tp.register_shard(&shard);
@@ -1494,6 +1571,14 @@ int main(int argc, char **argv) {
               "conversation\n",
               chatLimits.dms ? " and direct messages" : " only (direct messages need bound writes)",
               chatLimits.room_keep, chatLimits.dm_keep);
+  if (streams)
+    std::printf("[arisrv] streams: on, WebSocket clients | %ld open each way | window %ld | queue "
+                "%ld | %ld opens a minute | chunk %ld\n",
+                streamMax, streamWindowMax, streamQueueMax, streamOpens, streamChunkMax);
+  else
+    std::printf("[arisrv] streams: off%s\n", !bindGate        ? " (streams need bound writes)"
+                                             : streamMax == 0 ? " (--stream-max 0)"
+                                                              : " (no WebSocket in this build)");
   if (!cvc::device_keys_available())
     std::printf("[arisrv] device keys: unavailable (no OpenSSL in this build): no device tags\n");
   else if (devicePins->path().empty())
@@ -1606,6 +1691,9 @@ int main(int argc, char **argv) {
                 mediaLanes ? "on the lane" : "on the reliable connection (--lane-media off)");
     std::fflush(stdout);
   }
+  // The server document's water's wakes (C6): the record each client mirrors the relay's wake
+  // from (room_wakes.h), written when it changes.
+  cvc::ariadne::conference::room_wake_relay wake_relay;
   const auto room_start = std::chrono::steady_clock::now();
   // The room's entities (WD3): the vehicles the server document's world runs. Their identities go
   // into the room tree when they change, before this step's drain publishes it, and their poses
@@ -1630,6 +1718,7 @@ int main(int argc, char **argv) {
     // that build the same document (ARIADNE_WORLDS.md section 18.5, OW5f).
     if (docWorld)
       cvc::ariadne::publish_world_on(app, room, *docWorld);
+    wake_relay.step(app, room, docWorld, server_holon);
     cvc::ariadne::conference::relay_room_step(shard, planes, aoi_relay.get(), server_holon, now_s,
                                               trimJournal);
     const std::shared_ptr<const cvc::ariadne::conference::aoi_snapshot> tiers =
@@ -2025,7 +2114,8 @@ int main(int argc, char **argv) {
       // document's generated_world NODE made again from PARAMS, a JSON object's text or a dict of
       // generated_world_params_json's fields, any left out the world's own now. A joined lab's
       // Regenerate sends it (GeneratedWorldRelay). The world is made at the document's next sync,
-      // and publish_world_on takes its params to every client.
+      // and publish_world_on takes its params and its identity to every client. The reply names
+      // the new world by its id (WORLD_IDENTITY.md section 6), "" when it cannot be made here.
       cvc::ariadne::SceneWorld *w = serverDoc ? serverDoc->runtime().scene_world() : nullptr;
       if (!w) {
         calls->fail(r, "unavailable", "this relay's document runs no world (--doc with a scene:)");
@@ -2098,6 +2188,7 @@ int main(int argc, char **argv) {
         return;
       }
       std::vector<std::string> warnings;
+      const std::string id = w->world_id_of(node, p);
       const bool asked = w->follow_generated(node, p, &warnings);
       for (const std::string &m : warnings)
         std::fprintf(stderr, "arisrv: %s\n", m.c_str());
@@ -2108,7 +2199,8 @@ int main(int argc, char **argv) {
       calls->result(r.pid, r.id,
                     se::make_dict({{"node", se::value_t(node)},
                                    {"asked", se::value_t(asked)},
-                                   {"seed", se::value_t(static_cast<std::int64_t>(p.seed))}}));
+                                   {"seed", se::value_t(static_cast<std::int64_t>(p.seed))},
+                                   {"id", se::value_t(id)}}));
       return;
     }
     if (r.fn == "server.clients") {
@@ -2535,6 +2627,12 @@ int main(int argc, char **argv) {
       }
       if (!gone.empty())
         std::fflush(stdout);
+    }
+    // Who may stream now (the table's admit hook): the room's present participants.
+    if (streams) {
+      std::set<std::string> present = present_pids();
+      std::lock_guard<std::mutex> lk(streamJoinedMu);
+      streamJoined.swap(present);
     }
     // A departed participant still away after the grace goes from the room tree: one delete, which
     // every client applies. One whose connection is back has the whole grace to join again.

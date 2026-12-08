@@ -64,6 +64,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_link_stats.h
   ../../inc/cvc/state/state_write_policy.h
   ../../inc/cvc/state/state_inbound_gate.h
+  ../../inc/cvc/state/relay_streams.h
   ../../inc/cvc/state/state_identity.h
   ../../inc/cvc/state/state_device_key.h
   ../../inc/cvc/state/state_distributed_metrics.h
@@ -93,6 +94,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/physics/immersion.h
   ../../inc/cvc/physics/ocean_surface.h
   ../../inc/cvc/physics/shore_mask.h
+  ../../inc/cvc/physics/wake_replica.h
   ../../inc/cvc/physics/vehicle.h
   ../../inc/cvc/physics/boat.h
   ../../inc/cvc/physics/body.h
@@ -316,6 +318,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/world/bundle.h
   ../../inc/cvc/world/generated_world.h
   ../../inc/cvc/world/world_spec.h
+  ../../inc/cvc/world/world_family.h
   ../../inc/cvc/world/terrain_lod.h
   ../../inc/cvc/world/road_grade.h
   ../../inc/cvc/world/cloud_layer.h
@@ -488,6 +491,7 @@ set(SOURCE_FILES
   physics/hull.cpp
   physics/immersion.cpp
   physics/field_wake.cpp
+  physics/wake_replica.cpp
   physics/fluid_surface.cpp
   physics/flow_velocity.cpp
   physics/ocean_surface.cpp
@@ -542,6 +546,7 @@ set(SOURCE_FILES
   state/state_link_stats.cpp
   state/state_write_policy.cpp
   state/state_inbound_gate.cpp
+  state/relay_streams.cpp
   state/state_identity.cpp
   state/state_local_address.cpp
   state/state_device_key.cpp
@@ -605,6 +610,7 @@ set(SOURCE_FILES
   nav/geom_rollout.cpp
   nav/coef_mlp.cpp
   nav/coef_train.cpp
+  nav/coef_train_worlds.cpp
   nav/belief_occupancy.cpp
   nav/belief_material.cpp
   nav/policy_library.cpp
@@ -685,6 +691,7 @@ set(SOURCE_FILES
   world/bundle.cpp
   world/generated_world.cpp
   world/world_spec.cpp
+  world/world_family.cpp
   world/terrain_lod.cpp
   world/road_grade.cpp
   world/cloud_layer.cpp
@@ -874,7 +881,7 @@ endforeach()
 set(_cvc_physics_exact_sources physics/world.cpp physics/vehicle.cpp physics/boat.cpp
     physics/field_step.cpp physics/field_wake.cpp physics/hull.cpp physics/immersion.cpp
     physics/fluid_surface.cpp physics/flow_velocity.cpp physics/ocean_surface.cpp
-    physics/shore_mask.cpp physics/null_backend.cpp
+    physics/shore_mask.cpp physics/wake_replica.cpp physics/null_backend.cpp
     physics/nav_plant.cpp
     physics/dyn_bike_plant.cpp physics/dyn_4w_plant.cpp physics/dyn_boat_plant.cpp
     physics/dyn_world.cpp
@@ -1900,6 +1907,8 @@ list(APPEND SOURCE_FILES ariadne/doc_link.cpp ariadne/aria.cpp)
 # The document a relay runs (arisrv --doc) and the namespaces it publishes.
 list(APPEND SOURCE_FILES ariadne/server_document.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/server_document.h)
+# The relay's wakes for its clients to mirror (ARIADNE_WORLDS.md 18.10, C6).
+list(APPEND SOURCE_FILES ariadne/conference/room_wakes.cpp)
 # Adaptive quality (OCEAN-AND-WEATHER-ROADMAP.md §10.10, O21): the frame-time loop and its tiers.
 list(APPEND SOURCE_FILES ariadne/scene_quality.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/scene_quality.h)

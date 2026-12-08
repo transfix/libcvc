@@ -768,7 +768,10 @@ struct Host {
         *next = sub;
       } else {
         const std::string label = (i.toggle ? (i.checked ? "[x] " : "[ ] ") : "") + i.label;
-        *next = new TMenuItem(label, static_cast<ushort>(base + ids.size()), kbNoKey);
+        // SH19c its shortcut, right-aligned as tvision shows a key (it is the document's to act
+        // on, not tvision's: kbNoKey)
+        *next = new TMenuItem(label, static_cast<ushort>(base + ids.size()), kbNoKey, hcNoContext,
+                              i.shortcut);
         (*next)->disabled = i.disabled;
         ids.push_back(i.id);
       }

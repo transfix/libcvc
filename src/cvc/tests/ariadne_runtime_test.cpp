@@ -9241,6 +9241,30 @@ TEST(AriadneRuntime, SH19_TheWindowsMenuIsGroupedPerApplication) {
   EXPECT_EQ(in, want) << mb.dump();
 }
 
+// ARIADNE_SHELL.md 4.9 (SH19c) a menu's title from state: an expression, computed each frame in
+// its scope, with {i} filled in under repeat: (nicotina's submenu per site, titled by the site).
+TEST(AriadneRuntime, SH19_AMenusTitleComesFromState) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  cvc::state &st = cvc::state::instance(app);
+  st("ui.demo.slots.0.name").value(std::string("tx.wtf"));
+  st("ui.demo.slots.1.name").value(std::string("thistledown"));
+  Widget site = menu("(state-get \"slots.{i}.name\")", {menu_action("Home", "home")});
+  site.repeat = "(int 2)";
+  rt.set_root(group({menubar({menu("nicotina", {menu_action("Sign in", "signin"), site})})}));
+  rt.render();
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:thistledown")),
+            std::vector<std::string>{"nicotina"})
+      << mb.dump();
+  EXPECT_TRUE(mb.saw("begin_menu:tx.wtf")) << mb.dump();
+  st("ui.demo.slots.0.name").value(std::string("ncviz.com"));
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("begin_menu:ncviz.com")) << "each frame\n" << mb.dump();
+}
+
 // ARIADNE_SHELL.md 4.9 (SH19) Bring to front raises its application's open windows.
 TEST(AriadneRuntime, SH19_BringToFrontRaisesItsWindows) {
   cvc::app app;

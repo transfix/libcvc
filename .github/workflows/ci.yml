@@ -278,6 +278,7 @@ jobs:
             if ! git diff --name-only "$base" HEAD -- src/cvcGL/wasm \
                    src/cvcGL/test/webgl_state_shadow_test.js \
                    src/cvcMedia/web src/cvcMedia/test/cvc_audio_worklet_test.js \
+                   src/cvc/ariadne/web src/cvc/tests/js \
                    .github/workflows/ci.yml | grep -q .; then
               run=false
             fi
@@ -1619,9 +1620,12 @@ jobs:
   # Content-Security-Policy (any violation fails): a document set from the page's origin must load
   # and run (on ari's terminal, its text must show), and a cross-origin or missing src must show
   # the error (src/arigl/web/test/arigl_web_smoke.mjs); and the context menu's Copy, Cut and Paste
-  # must go through the browser's clipboard (arigl_web_clipboard.mjs); on a Mac's platform Cmd
+  # must go through the browser's clipboard (arigl_web_clipboard.mjs); the Ariadne shell must take
+  # clicks through Apps › Counter › Add one and the Windows menu (the smoke); on a Mac's platform Cmd
   # must be the shortcut key (arigl_web_mac_keys.mjs); a picture's Save image...
-  # and (save-url) must download the file (arigl_web_save.mjs). Two mounted applications with
+  # and (save-url) must download the file (arigl_web_save.mjs); still pictures must be decoded by
+  # the page's cvc-image-worker.js, turned by EXIF there, and by stb on a page without it
+  # (arigl_web_pictures.mjs). Two mounted applications with
   # relays must each join, mirror and call through their own connection (transfix/libcvc#1683),
   # against the catalog's arisrv. xterm.js for ari's page
   # comes from the prefix's xterm-js packages when installed, else the pinned npm download. Only
@@ -1662,6 +1666,8 @@ jobs:
                    inc/cvc/ariadne/web_document.h src/cvc/ariadne/web_document.cpp \
                    inc/cvc/ariadne/files.h src/cvc/ariadne/files.cpp \
                    inc/cvc/ariadne/media_save.h src/cvc/ariadne/media_save.cpp \
+                   inc/cvc/ariadne/media.h src/cvc/ariadne/media.cpp src/cvc/ariadne/web \
+                   inc/cvc/image/image_decode.h src/cvc/image/image_decode.cpp \
                    inc/cvc/state/state_transport_ws.h src/cvc/state/state_transport_ws.cpp \
                    inc/cvc/ariadne/conference/relay_session.h \
                    src/cvc/ariadne/conference/relay_session.cpp \
@@ -1670,6 +1676,9 @@ jobs:
                    src/arisrv/tests/mounted_apps \
                    src/cvc/tests/data/ariadne_docset src/cvcGL/wasm cvcpkg/recipes/arigl-web \
                    src/cvcGL/Clipboard.cpp src/cvcGL/ariadne/ImGuiBackend.cpp \
+                   inc/cvc/gl/ariadne/ImGuiBackend.h src/cvc/ariadne/components/shell.ari \
+                   examples/ariadne/documents/apps/counter.ari \
+                   examples/ariadne/documents/json_feed.ari \
                    src/cvcGL/ImGuiOverlay.cpp src/cvcGL/ImGuiKeyNames.h src/cvcGL/SdlWindow.cpp \
                    src/cvcGL/Viewport.cpp inc/cvc/gl/Viewport.h src/cvcGL/ariadne/scene_views.cpp \
                    .github/workflows/ci.yml | grep -q .; then
@@ -1774,6 +1783,14 @@ jobs:
           node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
           chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
           "$node" src/arigl/web/test/arigl_web_save.mjs --web stage-arigl-web/share/arigl-web \
+            --chrome "$chrome"
+
+      - name: Pictures decoded by the page (cvc-image-worker.js), and by stb without it, in headless Chrome
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
+          "$node" src/arigl/web/test/arigl_web_pictures.mjs --web stage-arigl-web/share/arigl-web \
             --chrome "$chrome"
 
       - name: Upload the arigl-web shell

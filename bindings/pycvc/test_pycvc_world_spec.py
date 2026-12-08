@@ -1,10 +1,12 @@
-"""pycvc: a generated world's identity (docs/roadmap/WORLD_IDENTITY.md, WI1).
+"""pycvc: a generated world's identity (docs/roadmap/WORLD_IDENTITY.md, WI1 and WI3).
 
   1. world_spec turns generate_world's params dict into a spec; world_id is its SHA-256, the same
      text C++ gives (world_spec_test's golden);
   2. a world made from a spec carries the spec's id and a digest of eight layers, the same for the
-     same spec;
-  3. a building library is an input by content: a file whose bytes are not the spec's is refused.
+     same spec; one made from the dict is that spec's world, with its id;
+  3. a building library is an input by content: a file whose bytes are not the spec's is refused;
+  4. the dict takes its preset first, as the generated_world node does (F5), and its seed exactly
+     (F2); find_building_library looks where every host looks (F4).
 """
 
 from __future__ import annotations
@@ -43,7 +45,9 @@ def test_world_from_spec_has_id_and_digest():
     assert da["digest"] == db["digest"]
     assert [n for n, _ in da["layers"]] == ["terrain", "raster", "streets", "buildings", "roads",
                                             "props", "models", "water"]
-    assert pycvc.generate_world(p).world_id() == "", "made from params, not a spec"
+    c = pycvc.generate_world(p)
+    assert c.world_id() == pycvc.world_id(spec), "the dict's world is its spec's"
+    assert c.digest()["digest"] == da["digest"]
 
 
 def test_an_input_is_checked_by_content():
@@ -58,6 +62,40 @@ def test_an_input_is_checked_by_content():
             assert "not the spec's" in str(e), e
         else:
             raise AssertionError("another library made a world")
+
+
+def test_the_dict_takes_its_preset_first_and_its_seed_exactly():
+    p = {"preset": "urban", "trees": 7, "half": 100, "rocks": 2, "seed": 2**63 + 5}
+    w = pycvc.generate_world(p)
+    info = w.info()
+    assert info["trees"] == 7, info
+    assert info["buildings"] == 340, "the urban preset's, as the node takes it"
+    assert info["preset"] == 2
+    assert info["seed"] == 2**63 + 5, info["seed"]
+    assert w.world_id() == pycvc.world_id(pycvc.world_spec(p))
+    assert pycvc.world_id(pycvc.world_spec(dict(p, preset=2))) == w.world_id(), "index or name"
+    top = json.loads(pycvc.world_spec({"seed": 2**64 - 1}))
+    assert top["seed"] == 2**64 - 1
+    assert pycvc.world_spec({"seed": "18446744073709551615"}) == pycvc.world_spec({"seed": 2**64 - 1})
+    try:
+        pycvc.world_spec({"seed": 2**64})
+    except Exception:  # noqa: BLE001 - SWIG raises the C++ invalid_argument
+        pass
+    else:
+        raise AssertionError("a seed past 2^64 made a spec")
+
+
+def test_find_building_library_looks_where_every_host_looks():
+    app = pycvc.make_app()
+    had = os.environ.pop("CVC_NAV_BUNDLE", None)
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            nolib = os.path.join(d, "buildings.glb")
+            open(nolib, "wb").write(b"not a glb")
+            assert pycvc.find_building_library(app, nolib) == "", "none holds buildings"
+    finally:
+        if had is not None:
+            os.environ["CVC_NAV_BUNDLE"] = had
 
 
 if __name__ == "__main__":

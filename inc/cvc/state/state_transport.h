@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cvc/core/namespace.h>
 #include <cvc/state/pose_snapshot.h>
+#include <cvc/state/relay_streams.h>
 #include <cvc/state/state_change_journal.h>
 #include <cvc/state/state_inbound_gate.h>
 #include <cvc/state/state_link_stats.h>
@@ -418,6 +419,27 @@ public:
   // matches a journal entry in the peer's seen-set. Untimed (hlc_time 0): it reports what the tree
   // no longer has, which is not a new delete, so it leaves the peer no tombstone.
   static state_mutation tree_removal(state_cluster_shard &shard, const std::string &path);
+
+  // -------- Relay byte streams (docs/roadmap/RELAY_STREAMS.md, X8a) --------
+  //
+  // A relay: the stream frames the connections it ACCEPTS send go to `streams` (relay_streams.h),
+  // with the pid each connection holds, and the frames the table queues for one of them go out
+  // through that connection's own writer. Give every transport of a relay the same table, so a
+  // stream may cross between them. Without one (the default), an open is answered `refused`.
+  // nullptr stops carrying streams. Default: not supported (ignored).
+  virtual void set_stream_relay(std::shared_ptr<relay_streams> streams) { (void)streams; }
+  // A client: queue F to be sent on each connection it dialed (a client has one, to its relay),
+  // behind its earlier stream frames, by that connection's writer; the caller does not wait for
+  // the socket. Returns the connections it was queued on. Default: not supported (0).
+  virtual std::size_t send_stream_frame(relay_stream_frame f) {
+    (void)f;
+    return 0;
+  }
+  // A client gets each stream frame its relay sends through this callback, on the transport's
+  // reader thread (or the browser's event loop): it must be thread-safe, and should not block, as
+  // the connection's other frames wait behind it. Set it before connecting. Default: ignored.
+  using stream_frame_fn = std::function<void(relay_stream_frame &&frame)>;
+  virtual void set_on_stream_frame(stream_frame_fn fn) { (void)fn; }
 
   // -------- Transport bridge (wasm interop) --------
   //
