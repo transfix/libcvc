@@ -44,8 +44,22 @@
 // with each other and with the geometry given. The vehicles plan with their own limits and
 // size (nav_plant_options::plan_with_vehicle).
 //
+// A world the host does not own (borrow_world): the next use() puts the vehicles in it, beside
+// whatever is in it already, a scene world's terrain, buildings and other bodies, instead of in a
+// world of its own. Its static bodies are what they collide with, and its owner steps it, with
+// everything else in it: the plants run with step_world off, and each of the owner's steps is
+// wrapped in before_world_step() and after_world_step(). Given the owner's step function, the host
+// runs it in each tick, between the plant's advance() and sim's readback, so nav sees each tick's
+// end as on a world of the host's own, the bodies stepping bit for bit the same. Without one the
+// owner steps on its own schedule and nav reads a tick behind it.
+//
+//   host.borrow_world(&scene.world(), scene.ground_bodies(), [&] { step_the_scene_one_tick(); });
+//   host.use(sim, "dynamic4w");   // the vehicles drive in the scene's world
+//
 // Lifetime: the host owns the world and the nav_plant. It must outlive sim's use of them, or
-// switch sim back to "kinematic" first. Call use() and pull() from the thread that steps sim.
+// switch sim back to "kinematic" first. A borrowed world must outlive the host's use of it; the
+// host takes its vehicles out of it on a switch and when it goes. Call use() and pull() from the
+// thread that steps sim.
 
 #ifndef __CVC_PHYSICS_PLANT_HOST_H__
 #define __CVC_PHYSICS_PLANT_HOST_H__
@@ -55,6 +69,7 @@
 #include <cvc/physics/dyn_boat_plant.h>
 #include <cvc/physics/nav_plant.h>
 #include <cvc/physics/world.h>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -107,6 +122,31 @@ public:
   // ground, with nav material ids per surface id (add_world_geometry's). Borrowed until the
   // next call; null goes back to the flat ground. Takes effect at the next use().
   void set_geometry(const cvc::world::world_geometry *g, std::vector<int> nav_materials = {});
+  // A world the host does not own, for the next use() of a physics plant (null: a world of its
+  // own again, the default), and the bodies its vehicles drive on (the terrain or a ground: a
+  // dynamic plant's tires roll on them, and touching them is not a collision). set_geometry,
+  // the flat ground and set_water do not apply to it: its bodies and fields are its own. The
+  // plants run with step_world off: the world's owner steps it, and wraps each step in
+  // before_world_step() and after_world_step(), a tick being the plant's reference_substeps()
+  // of the world's fixed steps. `step`, when given, is how the owner steps it one tick: the host
+  // calls it in each of sim's ticks after the plant's advance() (which begins the tick under its
+  // new command) and before sim reads the vehicles back, so a tick runs as on a world of the
+  // host's own. Borrowed until the next call; the world must outlive the host's use of it.
+  using world_step = std::function<void()>;
+  void borrow_world(world *w, std::vector<body_id> ground = {}, world_step step = nullptr);
+  world *borrowed() const { return _borrowed; }
+  // Around each of a borrowed world's steps: the plant's own substep (the dynamic models), or
+  // the boats' controls; nothing on a Jolt preset, whose vehicles the world itself steps, or on
+  // the bicycle. Not to be called for a world of the host's own.
+  void before_world_step();
+  void after_world_step();
+  // The borrowed world's steps in sim's last tick (each before_world_step() counts one).
+  int steps_last_tick() const { return _steps_last; }
+  // The borrowed world was made afresh (its bodies are gone, a scene world's restart): sim goes
+  // back on the bicycle, and the plants are dropped without touching the world. borrow_world()
+  // again with its new ground's ids, then use(), puts the vehicles in it.
+  void world_gone(cvc::nav::sim_world &sim);
+
   // The boats' water: a fluid field (field.h) the next "dynamicboat" world gets beside the
   // geometry, still or with a free surface. Null: none (the geometry's fluid fields alone). Takes
   // effect at the next use().
@@ -124,8 +164,9 @@ public:
   const std::string &driving() const { return _driving; } // what the agents drive
   bool fallback() const { return _asked != _driving; }
   nav_plant *plant() { return _plant.get(); } // null on the bicycle and on the dynamic plants
-  // The physics world: null on the bicycle, and on the dynamic plants in a build without Jolt.
-  world *physics() { return _world.get(); }
+  // The physics world the vehicles are in (the borrowed one, or the host's own): null on the
+  // bicycle, and on the dynamic plants in a build without Jolt.
+  world *physics() { return _in; }
   dyn_bike_plant *dynamic() { return _dyn.get(); }  // null unless the agents drive "dynamic"
   dyn_4w_plant *dynamic4w() { return _dyn4.get(); } // null unless they drive "dynamic4w"
   dyn_boat_plant *dynamic_boat() { return _boat.get(); } // null unless they drive "dynamicboat"
@@ -147,11 +188,23 @@ private:
   std::unique_ptr<world> build_world(const world_config &cfg, std::vector<body_id> &ground) const;
   // Detach sim and drop every plant and the world.
   void drop(cvc::nav::sim_world &sim);
+  // Drop the plants and the host's own world; on a borrowed world, take the vehicles out of it
+  // first (unless it is gone).
+  void release(bool worldGone);
+  // What sim drives: the active plant, or (with the owner's step function) the plant behind a
+  // shim that runs it in each tick.
+  cvc::nav::vehicle_plant *attachable();
 
   plant_host_options _o;
   const cvc::world::world_geometry *_geometry = nullptr;
   std::vector<int> _nav_materials;
   std::unique_ptr<world> _world;
+  world *_in = nullptr; // the world the vehicles are in: _world, or the borrowed one
+  world *_borrowed = nullptr;
+  std::vector<body_id> _borrowed_ground;
+  world_step _step;
+  std::unique_ptr<cvc::nav::vehicle_plant> _shim; // the plant, and the owner's step each tick
+  int _steps = 0, _steps_last = 0;
   std::unique_ptr<nav_plant> _plant;
   std::unique_ptr<dyn_bike_plant> _dyn;
   std::unique_ptr<dyn_4w_plant> _dyn4;
