@@ -3843,3 +3843,77 @@ TEST(Groups, SS01_ASetDestroyedDuringASpawnBurst) {
   EXPECT_GE(placed, static_cast<std::size_t>(8 * kParents));
   EXPECT_GT(fell_back, 0u) << "no spawn fell back once the set had gone";
 }
+
+// --- S3c: the forced-move leg's sentinel (S3.md 5; td 4.13) ---
+//
+// state_exec_groups_test_force_process_move runs this suite whole with
+// CVC_EXEC_FORCE_PROCESS_MOVE=1. Most of its spawn-set cases cannot show a forced move: their
+// children have a (where) hook (not movable, S3-Q5), park at once or end before their groups' 10th
+// pumps. This case can, so a leg in which nothing moved fails here, and the default run checks the
+// knob is off.
+
+namespace {
+
+// CVC_EXEC_FORCE_PROCESS_MOVE as exec_pool reads it when a pool is built: exactly "1" is on.
+bool fm_knob() {
+  const char *v = std::getenv("CVC_EXEC_FORCE_PROCESS_MOVE");
+  return v && v[0] == '1' && v[1] == '\0';
+}
+
+} // namespace
+
+// The sentinel: a pool built with pool_options' defaults for the forced moves (force_process_move
+// false, so only the variable can turn the trigger on), threads 0; a parent spawning six movable
+// children (make_spawn_context's default: no hook) into a listed set of three groups, each child
+// summing 0..299 in a loop of some 4000 steps; every group pumped 50 steps at a time, so each child
+// lives well over 10 pumps of its group. pool_stats::forced_moves and the set's process moves are
+// above 0 exactly when CVC_EXEC_FORCE_PROCESS_MOVE=1, and 0 otherwise; either way the parent sums
+// the six results and every child takes the same steps (a move adds none).
+TEST(Groups, S3cF_ForcedMovesHappenExactlyUnderTheProcessKnob) {
+  const bool knob = fm_knob();
+  is_app w(0);
+  is_parent p(w.app, "s3cfp", "s3cfp");
+  std::unique_ptr<cvc::spawn_set> set =
+      is_make_set(w.app, "s3cfp", {.groups = 3, .how = cvc::spawn_set::drive::listed});
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  ASSERT_EQ(gs.size(), 3u);
+  std::vector<exec_group *> all{p.group.get()};
+  all.insert(all.end(), gs.begin(), gs.end());
+  const std::string child = R"((begin (set s 0) (set i 0)
+      (while (< i 300) (begin (set s (+ s i)) (set i (+ i 1))))
+      (msg-send "s3cf.sum" (str s)) s))";
+  const int pid =
+      p.submit("(begin (for i (range 6) (note-child (spawn-isolated " + is_lit(child) +
+               "))) (set acc 0) (for i (range 6) (set acc (+ acc (int (get-attr (msg-recv "
+               "\"s3cf.sum\") \"payload\"))))) acc)");
+  ASSERT_TRUE(is_pump_listed(w.pool, all, 50, [&] { return is_quiet(all); }))
+      << "the processes never ended: " << outcome_of(p.sched(), pid);
+  EXPECT_EQ(outcome_of(p.sched(), pid), std::to_string(6 * 44850));
+  const std::vector<int> kids = p.children();
+  ASSERT_EQ(kids.size(), 6u);
+  std::vector<std::uint64_t> steps;
+  for (const int c : kids)
+    steps.push_back(is_child_steps(all, set.get(), c));
+  EXPECT_GT(steps[0], 1000u) << "a child too short to live 10 pumps of 50 steps";
+  for (std::size_t k = 1; k < steps.size(); ++k)
+    EXPECT_EQ(steps[k], steps[0]) << "child " << k << "'s steps";
+  std::uint64_t moved = 0, refused = 0;
+  for (exec_group *g : gs) {
+    moved += g->sched().move_counters().moves;
+    refused += g->sched().move_counters().moves_refused;
+  }
+  const std::uint64_t forced = w.pool.stats().forced_moves;
+  std::printf("S3c sentinel (groups): CVC_EXEC_FORCE_PROCESS_MOVE %s; %llu forced moves posted, "
+              "%llu processes moved, %llu refused; each child %llu steps\n",
+              knob ? "on" : "off", static_cast<unsigned long long>(forced),
+              static_cast<unsigned long long>(moved), static_cast<unsigned long long>(refused),
+              static_cast<unsigned long long>(steps[0]));
+  if (knob) {
+    EXPECT_GT(forced, 0u) << "CVC_EXEC_FORCE_PROCESS_MOVE=1 posted no forced move";
+    EXPECT_GT(moved, 0u) << "CVC_EXEC_FORCE_PROCESS_MOVE=1 moved no child";
+  } else {
+    EXPECT_EQ(forced, 0u) << "a forced move without CVC_EXEC_FORCE_PROCESS_MOVE=1";
+    EXPECT_EQ(moved, 0u) << "a child moved without CVC_EXEC_FORCE_PROCESS_MOVE=1";
+  }
+}

@@ -1535,9 +1535,10 @@ TEST(Moves, AD06_EachRefusalIsNamed) {
     ASSERT_TRUE(sp) << mv_result(*w.a, p.pid);
     ASSERT_EQ(sp->status, se::process_status::ready);
     ASSERT_EQ(w.a->sched().get_process_info(p.pid)->locks_held, 1u);
-    EXPECT_EQ(refusal(w, p.pid), "holder"); // until S3c.3 (lock_home::moves_holders())
-    EXPECT_EQ(se::to_string(w.a->sched().check_locks(*sp)), "holder");
-    ad6_refused(w, p.pid);
+    // S3c.3: holders move (lock_home::moves_holders(); protocol 4.16 and 9), their records
+    // rekeyed in the post; only a lock waiter is refused
+    EXPECT_EQ(refusal(w, p.pid), "none");
+    EXPECT_EQ(se::to_string(w.a->sched().check_locks(*sp)), "none");
   }();
   [&] {
     SCOPED_TRACE("not movable");
@@ -3734,5 +3735,873 @@ TEST(Moves, IS08_MovedCallsAreServedByTheTarget) {
       EXPECT_EQ(row->status, se::process_status::terminated);
     else
       ADD_FAILURE() << "the child is in neither its group nor the set's ring";
+  }
+}
+
+// --- S3c: moves (S3.md 4) ---
+//
+// K's cases (S3c.4: IS-6, IS-7, MV-2), written against S3c.0's declarations (exec_pool.h's move,
+// post_move and force_process_move; pool_stats::forced_moves) before S3c.1. A host's spawn set
+// places movable children in its groups (make_spawn_context's default, no hook, unless a case says
+// otherwise), spawned from the host (spawn_set::spawn); the pool moves them: pool.move, or forced
+// moves (pool_options::force_process_move: every 10 pumps of a spawn group, a move of each movable
+// ready process to the group's next peer; the cases turn force_move's group half on with it, so a
+// moved process is also pumped on another thread each pump). A process moved keeps its pid: the
+// app's directory says where it is. IS-9 is WK-3 (S3.md 4: "as WK-3"). Oracles are steps-only
+// (pump budgets on steps, pump_seconds infinite), async calls charged no CPU time; nothing asserts
+// time.
+
+#include <condition_variable>
+#include <cstdlib>
+
+namespace {
+
+constexpr double kS3cCeiling = 60.0; // a hang guard only (rule 7)
+constexpr mv_clock::time_point kS3cNoDeadline = mv_clock::time_point::max();
+
+// An environment variable set (or unset: nullopt) while it lives, and restored after.
+class s3c_env_var {
+public:
+  s3c_env_var(const char *name, const std::optional<std::string> &value) : name_(name) {
+    if (const char *old = std::getenv(name))
+      old_ = old;
+    set(value ? value->c_str() : nullptr);
+  }
+  ~s3c_env_var() { set(old_ ? old_->c_str() : nullptr); }
+  s3c_env_var(const s3c_env_var &) = delete;
+  s3c_env_var &operator=(const s3c_env_var &) = delete;
+
+private:
+  void set(const char *value) {
+#ifdef _WIN32
+    _putenv_s(name_.c_str(), value ? value : "");
+#else
+    if (value)
+      setenv(name_.c_str(), value, 1);
+    else
+      unsetenv(name_.c_str());
+#endif
+  }
+  std::string name_;
+  std::optional<std::string> old_;
+};
+
+cvc::pool_options s3c_pool(unsigned threads, bool deterministic, bool force) {
+  cvc::pool_options po;
+  po.threads = threads;
+  po.deterministic = deterministic;
+  po.pump_steps = 64;
+  po.pump_seconds = kMvInf;
+  po.force_process_move = force; // the trigger's process moves
+  po.force_move = force;         // and each pump on another thread than the group's last
+  return po;
+}
+
+// An app whose pool is built first with `po`, with CVC_EXEC_FORCE_PROCESS_MOVE and
+// CVC_EXEC_FORCE_MOVE unset while it is built (the pool reads them then), so only `po` turns
+// forced moves on: an oracle's run is unmoved under the forced-move legs too. Async calls are
+// charged no CPU time; the lock manager is shared.
+struct s3c_app {
+  cvc::app app;
+  cvc::exec_pool &pool;
+
+  explicit s3c_app(const cvc::pool_options &po) : pool(build(app, po)) {}
+  static cvc::exec_pool &build(cvc::app &a, const cvc::pool_options &po) {
+    a.root()("state_exec.defaults.limits.async_steps_per_cpu_ms").value(std::string("0"));
+    a.root()("state_exec.locks.threading").value(std::string("shared"));
+    const s3c_env_var off("CVC_EXEC_FORCE_PROCESS_MOVE", std::nullopt);
+    const s3c_env_var groups_off("CVC_EXEC_FORCE_MOVE", std::nullopt);
+    return a.exec_pool(po);
+  }
+};
+
+// A document's group: named and owned `name`, the home of the keys under `name` (its channel
+// prefix); its processes unchrooted, so a key is one string for them, for the host's posts and for
+// a child the host spawned; its home queue never drops a message.
+class s3c_doc {
+public:
+  se::intrinsics_context ictx;
+  se::environment_ptr env = se::builtins::make_default_environment();
+  std::unique_ptr<se::exec_group> group;
+
+  s3c_doc(cvc::app &app, const std::string &name) {
+    se::exec_group::options o;
+    o.name = name;
+    o.owner = name;
+    o.app = &app;
+    o.watch_root = &app.root();
+    o.channel_prefixes = {name};
+    group = std::make_unique<se::exec_group>(std::move(o));
+    group->sched().max_pending_messages = 0;
+    ictx.sched = &group->sched();
+    ictx.proc = se::make_process();
+    ictx.proc->pid = 0;
+    se::apply_chroot(ictx, app.root(), "");
+    ictx.host = &group->host();
+    se::register_intrinsics(env, &ictx);
+  }
+  s3c_doc(const s3c_doc &) = delete;
+  s3c_doc &operator=(const s3c_doc &) = delete;
+  ~s3c_doc() { env.reset(); }
+
+  // Before the group is attached, or from a thread that neither pumps nor holds it.
+  int submit(const std::string &script) {
+    se::execute_options o;
+    o.env = se::environment::extend(env);
+    o.max_time = kMvProcessCeiling;
+    return group->execute(script, o);
+  }
+};
+
+// The index in `gs` of the group the app's directory has `pid` in; -1 for none of them.
+int s3c_where(cvc::app &app, const std::vector<se::exec_group *> &gs, int pid) {
+  const std::optional<se::directory_entry> e = app.exec_router().directory().find(pid);
+  if (e)
+    for (std::size_t k = 0; k < gs.size(); ++k)
+      if (e->group == gs[k]->route())
+        return static_cast<int>(k);
+  return -1;
+}
+
+// The groups' move_counters(), summed.
+se::async_scheduler::move_stats s3c_moves(const std::vector<se::exec_group *> &gs) {
+  se::async_scheduler::move_stats s;
+  for (se::exec_group *g : gs) {
+    const se::async_scheduler::move_stats m = g->sched().move_counters();
+    s.moves += m.moves;
+    s.moves_refused += m.moves_refused;
+    s.adopted += m.adopted;
+    s.adopt_killed += m.adopt_killed;
+    s.spawned += m.spawned;
+    s.spawn_refused += m.spawn_refused;
+    s.forwarded += m.forwarded;
+  }
+  return s;
+}
+
+// What `pid` came to in `g`: its result (a string bare), or "<status exit-error>".
+std::string s3c_outcome(se::exec_group &g, int pid) {
+  if (const std::optional<value_t> r = g.sched().get_result(pid))
+    return std::holds_alternative<std::string>(r->v) ? std::get<std::string>(r->v)
+                                                     : se::to_string(*r);
+  const std::optional<se::process_info> i = g.sched().get_process_info(pid);
+  return std::string("<") + (i ? se::to_string(i->status) : "gone") + " " +
+         g.sched().get_exit_error(pid).value_or("") + ">";
+}
+
+// Split "a;b;c;" at ';'.
+std::vector<std::string> s3c_split(const std::string &s) {
+  std::vector<std::string> out;
+  std::string cur;
+  for (const char c : s) {
+    if (c == ';') {
+      out.push_back(cur);
+      cur.clear();
+    } else {
+      cur += c;
+    }
+  }
+  if (!cur.empty())
+    out.push_back(cur);
+  return out;
+}
+
+// A thread that aborts the binary (with `what` on stderr) unless disarmed within `ceiling` seconds:
+// a hang guard for a call that must return (rule 7: never a time assertion). None in a build
+// without threads. Disarmed and joined on every path.
+class s3c_watchdog {
+public:
+  s3c_watchdog(std::string what, double ceiling) {
+    if (!se::threads_compiled_in)
+      return;
+    t_ = std::thread([this, what = std::move(what), ceiling] {
+      std::unique_lock<std::mutex> lock(m_);
+      if (!cv_.wait_for(lock, std::chrono::duration<double>(ceiling), [this] { return done_; })) {
+        std::fprintf(stderr, "%s: hung past the %.0f s hang guard\n", what.c_str(), ceiling);
+        std::abort();
+      }
+    });
+  }
+  ~s3c_watchdog() { disarm(); }
+  s3c_watchdog(const s3c_watchdog &) = delete;
+  s3c_watchdog &operator=(const s3c_watchdog &) = delete;
+  void disarm() {
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      done_ = true;
+    }
+    cv_.notify_all();
+    if (t_.joinable())
+      t_.join();
+  }
+
+private:
+  std::mutex m_;
+  std::condition_variable cv_;
+  bool done_ = false;
+  std::thread t_;
+};
+
+// --- IS-6: forced moves leave every result as it was ---
+
+constexpr int kIs6Children = 8;
+constexpr std::uint64_t kIs6Pump = 60;         // a pump's steps: a child lives across many pumps
+constexpr int kIs6HostFrames[] = {1, 40, 250}; // the host posts each child a message after these
+constexpr int kIs6SenderRounds = 4;            // the document's sender posts each child this many
+constexpr std::uint64_t kIs6Signals[] = {20, 200, 500}; // SIGUSR1 once a child's steps pass each
+
+// IS-6's child: it computes (its signals handled meanwhile: the host posts them during this part),
+// then takes its seven messages (three from the host, four from the document's sender) on its own
+// key, homed at the document; its result is its sum, its handler's count and the messages in the
+// order it took them.
+std::string is6_child() {
+  return "(begin (set box (dict \"hits\" 0)) (set key (str-concat \"is06.c\" (str (nth args 0)))) "
+         "(set acc 0) (set i 0) (while (< i 400) (begin (set acc (+ acc (% (* i i) 97))) "
+         "(set i (+ i 1)))) (set got \"\") (for k (range " +
+         std::to_string(std::size(kIs6HostFrames) + kIs6SenderRounds) +
+         ") (set got (str-concat got (get-attr (msg-recv key) \"payload\") \";\"))) "
+         "(str-concat (str acc) \" \" (str (get-attr box \"hits\")) \" \" got))";
+}
+const char *const kIs6Handler = "(set-attr box \"hits\" (+ (get-attr box \"hits\") 1))";
+
+// The document's sender: kIs6SenderRounds rounds of one message to each child, work between them,
+// so its posts span many frames.
+std::string is6_sender() {
+  return "(begin (for r (range " + std::to_string(kIs6SenderRounds) + ") (begin (for k (range " +
+         std::to_string(kIs6Children) +
+         ") (msg-send (str-concat \"is06.c\" (str k)) (str-concat \"s:\" (str r)))) "
+         "(for j (range 60) nil))) \"sent\")";
+}
+
+struct is6_run {
+  bool ended = false;
+  std::vector<int> pids;            // the children, in spawn order
+  std::vector<std::string> results; // each child's outcome
+  std::vector<std::uint64_t> steps;
+  std::vector<std::string> budgets; // its limits, message counts and priorities, as it ended
+  std::vector<int> moves;           // how often the directory's answer for it changed
+  std::vector<std::string> trace;   // "frame pid group" at each change, in order
+  std::string sender;               // the sender's pid, outcome and steps
+  std::uint64_t forced = 0;         // pool_stats::forced_moves
+  se::async_scheduler::move_stats counts;
+};
+
+// IS-6's run: a document "is06" (the keys' home, its sender) and a listed set of 4 groups with 8
+// children spawned from the host (each with a SIGUSR1 handler and limits), pumped by one pump_all a
+// frame (kIs6Pump steps each) until everything ended. After each frame the host posts its messages
+// (at kIs6HostFrames) and signals (each child, as its steps pass kIs6Signals), and samples where
+// the directory has each child. The document's pumps are the same in every run (it is no spawn
+// group), so every child's messages reach its key's home in one order whatever moves.
+is6_run run_is6(unsigned threads, bool deterministic, bool force) {
+  is6_run out;
+  s3c_app w(s3c_pool(threads, deterministic, force));
+  s3c_doc doc(w.app, "is06");
+  std::unique_ptr<cvc::spawn_set> set =
+      k3_make_set(w.app, "is06c", {.groups = 4, .how = cvc::spawn_set::drive::listed});
+  if (!set)
+    return out;
+  const std::vector<se::exec_group *> gs = set->groups();
+  EXPECT_EQ(gs.size(), 4u);
+  const int sender = doc.submit(is6_sender());
+  const std::string child = is6_child();
+  for (int k = 0; k < kIs6Children; ++k) {
+    se::execute_options o;
+    o.name = "c" + std::to_string(k);
+    o.priority = k % 3;
+    o.max_steps = 1000000;
+    o.max_time = kMvProcessCeiling;
+    o.max_messages = 500;
+    o.max_message_bytes = 1 << 20;
+    o.signal_handlers["SIGUSR1"] = se::parse(kIs6Handler);
+    try {
+      out.pids.push_back(set->spawn(child, o, se::make_list({value_t(int64_t(k))})));
+    } catch (const std::exception &e) {
+      ADD_FAILURE() << "spawn " << k << " threw: " << e.what();
+      return out;
+    }
+  }
+  std::vector<se::exec_group *> all{doc.group.get()};
+  all.insert(all.end(), gs.begin(), gs.end());
+  std::vector<int> where(kIs6Children, -1);
+  std::vector<std::size_t> signalled(kIs6Children, 0);
+  out.moves.assign(kIs6Children, 0);
+  const mv_clock::time_point t0 = mv_clock::now();
+  for (int frame = 1; mv_since(t0) < kS3cCeiling; ++frame) {
+    w.pool.pump_all(all, {kIs6Pump, kMvInf}, kS3cNoDeadline);
+    for (std::size_t j = 0; j < std::size(kIs6HostFrames); ++j)
+      if (frame == kIs6HostFrames[j])
+        for (int k = 0; k < kIs6Children; ++k)
+          EXPECT_TRUE(w.pool.post_message("is06.c" + std::to_string(k),
+                                          mv_envelope("h:" + std::to_string(j))));
+    bool all_ended = true;
+    for (int k = 0; k < kIs6Children; ++k) {
+      const int pid = out.pids[k];
+      const int at = s3c_where(w.app, gs, pid);
+      if (at >= 0 && at != where[k]) {
+        if (where[k] >= 0)
+          ++out.moves[k];
+        out.trace.push_back(std::to_string(frame) + " " + std::to_string(pid) + " " +
+                            std::to_string(at));
+        where[k] = at;
+      }
+      // In flight (the target has not applied its adopt yet): in no table.
+      const std::optional<se::process_info> i =
+          at >= 0 ? gs[at]->sched().get_process_info(pid) : std::nullopt;
+      if (!i || !se::is_finished(i->status))
+        all_ended = false;
+      if (i && !se::is_finished(i->status) && signalled[k] < std::size(kIs6Signals) &&
+          i->step_count >= kIs6Signals[signalled[k]]) {
+        se::control_cmd sig;
+        sig.what = se::control_cmd::kind::signal;
+        sig.signal = "SIGUSR1";
+        EXPECT_TRUE(w.pool.post_control(pid, std::move(sig)));
+        ++signalled[k];
+      }
+    }
+    if (all_ended && mv_finished(*doc.group, sender) && frame >= kIs6HostFrames[2]) {
+      out.ended = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(out.ended) << "the children never ended";
+  for (int k = 0; k < kIs6Children; ++k) {
+    EXPECT_EQ(signalled[k], std::size(kIs6Signals)) << "child " << k << " was not signalled";
+    se::exec_group *const g = where[k] >= 0 ? gs[where[k]] : nullptr;
+    const std::optional<se::process_info> i =
+        g ? g->sched().get_process_info(out.pids[k]) : std::nullopt;
+    out.results.push_back(g ? s3c_outcome(*g, out.pids[k]) : "<nowhere>");
+    out.steps.push_back(i ? i->step_count : 0);
+    std::ostringstream b;
+    if (i)
+      b << se::to_string(i->status) << " priority " << i->priority << " effective "
+        << i->effective_priority << " floor " << i->priority_floor << " max_time " << i->max_time
+        << " max_memory " << i->max_memory << " max_messages " << i->max_messages
+        << " max_message_bytes " << i->max_message_bytes << " messages " << i->message_count
+        << " message_bytes " << i->message_bytes << " name " << i->name << " owner " << i->owner;
+    out.budgets.push_back(b.str());
+  }
+  if (const std::optional<se::process_info> i = doc.group->sched().get_process_info(sender))
+    out.sender = std::to_string(sender) + " " + s3c_outcome(*doc.group, sender) + " " +
+                 std::to_string(i->step_count);
+  out.forced = w.pool.stats().forced_moves;
+  out.counts = s3c_moves(gs);
+  return out;
+}
+
+// One run equals another: the same children (pids) with the same results, steps and budgets, and
+// the same sender.
+void is6_same(const is6_run &a, const is6_run &b, const char *what) {
+  SCOPED_TRACE(what);
+  EXPECT_EQ(a.pids, b.pids);
+  EXPECT_EQ(a.sender, b.sender);
+  ASSERT_EQ(a.results.size(), b.results.size());
+  for (std::size_t k = 0; k < a.results.size(); ++k) {
+    EXPECT_EQ(a.results[k], b.results[k]) << "child " << k;
+    EXPECT_EQ(a.steps[k], b.steps[k]) << "child " << k;
+    EXPECT_EQ(a.budgets[k], b.budgets[k]) << "child " << k;
+  }
+}
+
+} // namespace
+
+// IS-6 (td 8.5; B32; S3-Q9): forced moves on a set of 4 groups with movable children (the library
+// default spawn context, no hook; nothing in them refuses a move: no async call, watch, fork, lock
+// or on_complete) move each child at least once (the directory's answer for its pid changes; the
+// groups adopted at least one move per child; the pool counted forced moves), and leave every
+// child as an unmoved run (the same programs, unforced) leaves it: its pid, result (its sum,
+// the signals its handler took, installed before any move and run after them, and every message
+// sent to it before and after its moves, in order per sender), steps and budgets. The same at
+// threads 0 and in deterministic mode, where two forced runs are identical too (and in
+// deterministic mode so is the sequence of moves).
+TEST(Moves, IS06_ForcedMoves) {
+  struct cell {
+    const char *name;
+    unsigned threads;
+    bool deterministic;
+  };
+  for (const cell c :
+       {cell{"threads 4", 4, false}, cell{"threads 0", 0, false}, cell{"deterministic", 2, true}}) {
+    SCOPED_TRACE(c.name);
+    const is6_run still = run_is6(c.threads, c.deterministic, false);
+    ASSERT_TRUE(still.ended);
+    EXPECT_EQ(still.forced, 0u);
+    EXPECT_EQ(still.counts.adopted, 0u);
+    for (int k = 0; k < kIs6Children; ++k) {
+      EXPECT_EQ(still.moves[k], 0) << "child " << k << " moved without forced moves";
+      // The oracle itself: three signals handled; every message, each sender's in order.
+      std::istringstream in(still.results[k]);
+      std::string acc, hits, got;
+      in >> acc >> hits >> got;
+      EXPECT_EQ(hits, "3") << "child " << k << ": " << still.results[k];
+      std::map<char, int> next;
+      for (const std::string &m : s3c_split(got)) {
+        ASSERT_EQ(m.size(), 3u) << m;
+        EXPECT_EQ(m[2] - '0', next[m[0]]++) << "child " << k << " took " << m << " out of order";
+      }
+      EXPECT_EQ(next['h'], static_cast<int>(std::size(kIs6HostFrames))) << still.results[k];
+      EXPECT_EQ(next['s'], kIs6SenderRounds) << still.results[k];
+    }
+    const is6_run moved = run_is6(c.threads, c.deterministic, true);
+    ASSERT_TRUE(moved.ended);
+    is6_same(moved, still, "forced against unmoved");
+    for (int k = 0; k < kIs6Children; ++k)
+      EXPECT_GE(moved.moves[k], 1) << "child " << k << " never moved";
+    EXPECT_GT(moved.forced, 0u) << "the pool posted no forced move";
+    EXPECT_GE(moved.counts.adopted, static_cast<std::uint64_t>(kIs6Children));
+    EXPECT_EQ(moved.counts.adopt_killed, 0u);
+    std::printf("IS-6 %s: %llu forced moves posted, %llu processes moved (%llu refused)\n", c.name,
+                static_cast<unsigned long long>(moved.forced),
+                static_cast<unsigned long long>(moved.counts.moves),
+                static_cast<unsigned long long>(moved.counts.moves_refused));
+    if (c.threads == 0 || c.deterministic) {
+      const is6_run again = run_is6(c.threads, c.deterministic, true);
+      ASSERT_TRUE(again.ended);
+      is6_same(again, moved, "two forced runs");
+      if (c.deterministic)
+        EXPECT_EQ(again.trace, moved.trace) << "deterministic mode moved differently";
+    }
+  }
+}
+
+// --- IS-7: pool.move refuses, and the process runs on ---
+
+namespace {
+
+// A latch the host opens; IS-7's kernel waits on it (or on its call's cancel: a teardown).
+struct is7_latch {
+  std::mutex m;
+  std::condition_variable cv;
+  bool open = false;
+  void release() {
+    {
+      std::lock_guard<std::mutex> lock(m);
+      open = true;
+    }
+    cv.notify_all();
+  }
+  void wait(se::async_call &call) {
+    std::unique_lock<std::mutex> lock(m);
+    const mv_clock::time_point t0 = mv_clock::now();
+    while (!open && !call.cancelled() && mv_since(t0) < kMvProcessCeiling)
+      cv.wait_for(lock, std::chrono::milliseconds(2)); // a cancel posts nothing here: look again
+  }
+};
+
+constexpr int kIs7Loop = 2000;
+std::string is7_loop(const std::string &done) {
+  return "(set i 0) (while (< i " + std::to_string(kIs7Loop) + ") (set i (+ i 1))) " + done;
+}
+
+// IS-7's children, by case.
+struct is7_case {
+  std::string name;
+  bool shared_env; // its env's outer scope is one unfrozen base two children hold
+  std::string script;
+};
+
+struct is7_run {
+  bool ended = false;
+  std::vector<std::string> names, results;
+  std::vector<std::uint64_t> steps;
+  std::vector<int> pids;
+  std::vector<std::pair<std::string, bool>> verdicts; // each pool.move's
+  se::async_scheduler::move_stats counts, other_counts;
+  int posted = 0; // moves a source was asked to apply (the rest refused before any post)
+};
+
+// IS-7's run, one drive and pool size: a document "is07" (the parked child's key's home), a set of
+// 2 groups, another set of one group, a plain group. The set's children (spawned from the host;
+// movable by the set's spawn contexts, spawn_flags{movable}): parked (a msg-recv waiting), an async
+// call in flight (its kernel holds until the host opens the latch; not in a build without threads,
+// where kernels run inline), a watch, two sharing an unfrozen outer env (the walk's `shared`), and
+// one moved outside its set. With `moves`, once each is in that state the host calls pool.move for
+// each (to the set's other group; the last to the plain group and to the other set's group, which
+// the target rule refuses before anything is posted); then the latch opens, the parked child gets
+// its message, and everything runs to its end. Without, the same but the moves.
+is7_run run_is7(cvc::spawn_set::drive how, unsigned threads, bool moves) {
+  is7_run out;
+  s3c_app w(s3c_pool(threads, false, false));
+  const bool attached = how == cvc::spawn_set::drive::attached;
+  auto latch = std::make_shared<is7_latch>();
+  struct opener {
+    std::shared_ptr<is7_latch> l;
+    ~opener() { l->release(); }
+  } open_on_exit{latch};
+  const auto hook = [latch](const se::environment_ptr &env, se::intrinsics_context &c) {
+    se::register_async_fn(env, &c, "hold", [latch](std::span<const value_t> a) -> se::async_kernel {
+      const int64_t x = a.empty() ? 0 : std::get<int64_t>(a[0].v);
+      return [latch, x](se::async_call &call) -> value_t {
+        latch->wait(call);
+        return value_t(2 * x);
+      };
+    });
+  };
+  const auto plain_context = se::make_spawn_context(nullptr, hook, se::spawn_flags{true});
+  const auto shared_context = se::make_spawn_context(se::builtins::make_default_environment(),
+                                                     nullptr, se::spawn_flags{true});
+  auto shared_mode = std::make_shared<bool>(false); // the host thread's: place() runs there
+  s3c_doc doc(w.app, "is07");
+  cvc::frame_group_handle doc_frame;
+  if (how == cvc::spawn_set::drive::frame)
+    doc_frame = w.app.register_frame_group(*doc.group);
+  else if (attached)
+    w.pool.attach(*doc.group);
+  std::unique_ptr<se::exec_group> plain;
+  {
+    se::exec_group::options o;
+    o.name = "is07plain";
+    o.app = &w.app;
+    plain = std::make_unique<se::exec_group>(std::move(o));
+  }
+  cvc::spawn_set::options so;
+  so.groups = 2;
+  so.how = how;
+  so.context = [=](const se::intrinsics_context &view) {
+    return *shared_mode ? shared_context(view) : plain_context(view);
+  };
+  std::unique_ptr<cvc::spawn_set> set = k3_make_set(w.app, "is07", std::move(so));
+  std::unique_ptr<cvc::spawn_set> other =
+      k3_make_set(w.app, "is07x", {.groups = 1, .how = cvc::spawn_set::drive::listed});
+  if (!set || !other)
+    return out;
+  const std::vector<se::exec_group *> gs = set->groups();
+  std::vector<se::exec_group *> all{doc.group.get()};
+  all.insert(all.end(), gs.begin(), gs.end());
+
+  std::vector<is7_case> cases = {
+      {"parked", false,
+       "(begin (set r (get-attr (msg-recv \"is07.go\") \"payload\")) (set i 0) "
+       "(while (< i 50) (set i (+ i 1))) (str-concat \"parked \" r))"},
+      {"async", false,
+       "(begin (set f (hold-async 21)) " + is7_loop("(str-concat \"async \" (str (await f))))")},
+      {"watch", false,
+       "(begin (state-watch \"is07.w\" (lambda (v) nil)) " + is7_loop("\"watch done\")")},
+      {"shared env", true, "(begin " + is7_loop("\"shared done\")")},
+      {"its sharer", true, "(begin " + is7_loop("\"sharer done\")")},
+      {"outside", false, "(begin " + is7_loop("\"outside done\")")}};
+  // A verifying scheduler (a Debug build, or CVC_EXEC_VERIFY=1) checks each movable child's
+  // isolation as its spawn entry makes it, and aborts on a broken promise (S3-Q15), which the
+  // shared children are on purpose. So the walk's `shared` refusal is reached only where the
+  // scheduler doesn't verify, and these two are spawned only there.
+  const bool verifies = gs[0]->sched().verifies_pump_owner();
+  for (const is7_case &c : cases) {
+    if (c.name == "async" && !se::threads_compiled_in)
+      continue; // kernels run inline: no call stays in flight
+    if (c.shared_env && verifies)
+      continue; // the spawn entry would abort (above)
+    *shared_mode = c.shared_env;
+    se::execute_options o;
+    o.name = c.name;
+    o.max_time = kMvProcessCeiling;
+    try {
+      out.pids.push_back(set->spawn(c.script, o, se::nil_value()));
+      out.names.push_back(c.name);
+    } catch (const std::exception &e) {
+      ADD_FAILURE() << c.name << ": spawn threw: " << e.what();
+      return out;
+    }
+  }
+  *shared_mode = false;
+
+  const auto read = [&](se::exec_group &g, const std::function<void()> &fn) {
+    if (attached)
+      w.pool.with_group(g, fn);
+    else
+      fn();
+  };
+  const auto info = [&](int pid) {
+    std::optional<se::process_info> i;
+    const int at = s3c_where(w.app, gs, pid);
+    if (at >= 0)
+      read(*gs[at], [&] { i = gs[at]->sched().get_process_info(pid); });
+    return i;
+  };
+  // One round of the drive: pumps of `steps` (an attached set: the pool's own budget).
+  const auto drive = [&](std::uint64_t steps) {
+    if (attached) {
+      for (int k = 0; k < 4; ++k)
+        if (!w.pool.pump_host(0.0))
+          break;
+      w.pool.wait_for_work(0.0005);
+    } else {
+      w.pool.pump_all(all, {steps, kMvInf}, kS3cNoDeadline);
+    }
+  };
+  const bool settled =
+      k3_until([&] { drive(50); },
+               [&] {
+                 for (std::size_t k = 0; k < out.pids.size(); ++k) {
+                   const std::optional<se::process_info> i = info(out.pids[k]);
+                   if (!i)
+                     return false;
+                   if (out.names[k] == "parked" ? i->status != se::process_status::waiting
+                                                : i->step_count < 10)
+                     return false;
+                 }
+                 return true;
+               });
+  EXPECT_TRUE(settled) << "the cases never reached their states";
+
+  if (moves) {
+    s3c_watchdog guard("IS-7: pool.move", 2 * kS3cCeiling);
+    const auto try_move = [&](const std::string &what, int pid, se::exec_group &to) {
+      bool v = true;
+      try {
+        v = w.pool.move(pid, to);
+      } catch (const std::exception &e) {
+        ADD_FAILURE() << what << ": pool.move threw: " << e.what();
+      }
+      out.verdicts.emplace_back(what, v);
+    };
+    for (std::size_t k = 0; k < out.pids.size(); ++k) {
+      const int at = s3c_where(w.app, gs, out.pids[k]);
+      if (at < 0) {
+        ADD_FAILURE() << out.names[k] << " is in none of the set's groups";
+        continue;
+      }
+      if (out.names[k] == "its sharer")
+        continue; // the shared env's other holder: it stays put
+      if (out.names[k] == "outside") {
+        try_move("outside: a plain group", out.pids[k], *plain);
+        try_move("outside: another set's group", out.pids[k], *other->groups()[0]);
+        continue;
+      }
+      try_move(out.names[k], out.pids[k], *gs[1 - at]);
+      ++out.posted;
+    }
+    guard.disarm();
+  }
+
+  // The async case waits in its await before the latch opens, in both runs. Its kernel holds
+  // until then, so the await always parks it, and its steps are the same with and without the
+  // moves: a call that landed before the await would save the park's step, and when that happens
+  // depends on the kernel's thread, not on the moves.
+  if (const auto it = std::find(out.names.begin(), out.names.end(), "async");
+      it != out.names.end()) {
+    const int pid = out.pids[static_cast<std::size_t>(it - out.names.begin())];
+    EXPECT_TRUE(k3_until([&] { drive(500); },
+                         [&] {
+                           const std::optional<se::process_info> i = info(pid);
+                           return i && i->status == se::process_status::waiting;
+                         }))
+        << "the async case never reached its await";
+  }
+
+  latch->release();
+  EXPECT_TRUE(w.pool.post_message("is07.go", mv_envelope("go")));
+  const auto all_ended = [&] {
+    for (const int pid : out.pids) {
+      const std::optional<se::process_info> i = info(pid);
+      if (!i || !se::is_finished(i->status))
+        return false;
+    }
+    return true;
+  };
+  // To the end: Ariadne's own frames for a frame set, bigger pumps otherwise.
+  out.ended = k3_until(
+      [&] {
+        if (how == cvc::spawn_set::drive::frame)
+          w.app.exec_pump_frame();
+        else
+          drive(5000);
+      },
+      all_ended);
+  EXPECT_TRUE(out.ended) << "a case never ended";
+  for (const int pid : out.pids) {
+    const int at = s3c_where(w.app, gs, pid);
+    std::string r = "<nowhere>";
+    std::uint64_t s = 0;
+    if (at >= 0)
+      read(*gs[at], [&] {
+        r = s3c_outcome(*gs[at], pid);
+        if (const std::optional<se::process_info> i = gs[at]->sched().get_process_info(pid))
+          s = i->step_count;
+      });
+    out.results.push_back(r);
+    out.steps.push_back(s);
+  }
+  out.counts = s3c_moves(gs);
+  std::vector<se::exec_group *> outside = other->groups();
+  outside.push_back(plain.get());
+  out.other_counts = s3c_moves(outside);
+  return out;
+}
+
+const char *is7_drive_name(cvc::spawn_set::drive how) {
+  switch (how) {
+  case cvc::spawn_set::drive::frame:
+    return "frame";
+  case cvc::spawn_set::drive::listed:
+    return "listed";
+  case cvc::spawn_set::drive::attached:
+    return "attached";
+  }
+  return "?";
+}
+
+} // namespace
+
+// IS-7 (td 8.5; S3-Q7, S3-Q9): pool.move of a parked process (a msg-recv waiting), one with an
+// async call in flight, one with a watch, one sharing an env (its outer scope an unfrozen base
+// another live child holds: the walk's `shared`), and one to a group outside its set (a plain
+// exec_group, and a group of another set): each false; the first four refused at their source
+// (moves_refused, one each; nothing moved or adopted), the last before anything is posted (no
+// group's counters move); and each process unaffected: it runs on to the result and steps of a run
+// with no move. Per drive (frame, listed, attached) at threads 2 and at threads 0: move never
+// hangs (a hang guard of 120 s, never a time assertion). (S3a's AD-6 names each refusal at the
+// scheduler.) A verifying build (Debug, CVC_EXEC_VERIFY=1) leaves the shared-env children out:
+// its spawn entry aborts on them (S3-Q15).
+TEST(Moves, IS07_RefusedMovesThroughThePool) {
+  for (const cvc::spawn_set::drive how :
+       {cvc::spawn_set::drive::frame, cvc::spawn_set::drive::listed,
+        cvc::spawn_set::drive::attached}) {
+    for (const unsigned threads : {2u, 0u}) {
+      SCOPED_TRACE(std::string(is7_drive_name(how)) + ", threads " + std::to_string(threads));
+      const is7_run still = run_is7(how, threads, false);
+      const is7_run moved = run_is7(how, threads, true);
+      ASSERT_TRUE(still.ended);
+      ASSERT_TRUE(moved.ended);
+      ASSERT_EQ(moved.names, still.names);
+      EXPECT_EQ(moved.pids, still.pids);
+      for (std::size_t k = 0; k < still.names.size(); ++k) {
+        SCOPED_TRACE(still.names[k]);
+        EXPECT_EQ(moved.results[k], still.results[k]);
+        EXPECT_EQ(moved.steps[k], still.steps[k]);
+        EXPECT_EQ(still.results[k].rfind("<", 0), std::string::npos) << still.results[k];
+      }
+      ASSERT_EQ(moved.verdicts.size(), static_cast<std::size_t>(moved.posted + 2));
+      for (const auto &[what, verdict] : moved.verdicts)
+        EXPECT_FALSE(verdict) << what << ": pool.move returned true";
+      EXPECT_EQ(moved.counts.moves_refused, static_cast<std::uint64_t>(moved.posted))
+          << "the source did not refuse each move posted to it";
+      EXPECT_EQ(moved.counts.moves, 0u);
+      EXPECT_EQ(moved.counts.adopted, 0u);
+      EXPECT_EQ(moved.other_counts.adopted + moved.other_counts.moves_refused, 0u)
+          << "a move outside the set reached a group";
+      EXPECT_EQ(still.counts.moves_refused + still.counts.moves, 0u);
+    }
+  }
+}
+
+// --- MV-2: forced moves stay in the process's set ---
+
+namespace {
+
+struct mv2_set {
+  const char *owner;
+  int groups;
+  int children;
+};
+
+struct mv2_run {
+  bool ended = false;
+  int samples = 0;
+  std::vector<std::string> outside; // the first few samples that found a child outside its set
+  std::vector<se::async_scheduler::move_stats> counts; // per set
+  std::uint64_t forced = 0;
+};
+
+// MV-2's run: the sets (each its own owner), listed, forced moves on, each set's children (spawned
+// from the host, movable, computing) pumped by one pump_all a frame; after each frame, where the
+// directory has each child.
+mv2_run run_mv2(unsigned threads, const std::vector<mv2_set> &sets) {
+  mv2_run out;
+  s3c_app w(s3c_pool(threads, false, true));
+  std::vector<std::unique_ptr<cvc::spawn_set>> ss;
+  std::vector<std::vector<se::exec_group *>> gs;
+  std::vector<std::vector<int>> kids(sets.size());
+  std::vector<se::exec_group *> all;
+  const char *const child =
+      "(begin (set i 0) (while (< i (* 300 (+ 1 (% (nth args 0) 4)))) (set i (+ i 1))) "
+      "(nth args 0))";
+  for (std::size_t s = 0; s < sets.size(); ++s) {
+    ss.push_back(k3_make_set(w.app, sets[s].owner,
+                             {.groups = sets[s].groups, .how = cvc::spawn_set::drive::listed}));
+    if (!ss.back())
+      return out;
+    gs.push_back(ss.back()->groups());
+    all.insert(all.end(), gs.back().begin(), gs.back().end());
+    for (int k = 0; k < sets[s].children; ++k) {
+      se::execute_options o;
+      o.max_time = kMvProcessCeiling;
+      kids[s].push_back(ss.back()->spawn(child, o, se::make_list({value_t(int64_t(k))})));
+    }
+  }
+  const mv_clock::time_point t0 = mv_clock::now();
+  for (int frame = 1; mv_since(t0) < kS3cCeiling; ++frame) {
+    w.pool.pump_all(all, {40, kMvInf}, kS3cNoDeadline);
+    bool all_ended = true;
+    for (std::size_t s = 0; s < sets.size(); ++s)
+      for (const int pid : kids[s]) {
+        ++out.samples;
+        const int at = s3c_where(w.app, gs[s], pid);
+        if (at < 0) {
+          if (out.outside.size() < 5) {
+            const std::optional<se::directory_entry> e = w.app.exec_router().directory().find(pid);
+            std::string place = "no group";
+            if (e)
+              place = e->group.group() ? e->group.group()->opts().name : "group 0";
+            out.outside.push_back("frame " + std::to_string(frame) + ": pid " +
+                                  std::to_string(pid) + " of " + sets[s].owner + " in " + place);
+          }
+          all_ended = false;
+          continue;
+        }
+        const std::optional<se::process_info> i = gs[s][at]->sched().get_process_info(pid);
+        if (!i || !se::is_finished(i->status))
+          all_ended = false;
+      }
+    if (all_ended) {
+      out.ended = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(out.ended) << "the children never ended";
+  for (const auto &g : gs)
+    out.counts.push_back(s3c_moves(g));
+  out.forced = w.pool.stats().forced_moves;
+  return out;
+}
+
+} // namespace
+
+// MV-2 (S3-Q3, S3-Q9): two spawn sets of 3 groups (two owners) and one set of one group, forced
+// moves on: every child is only ever in a group of its own set (the directory's answer for its pid,
+// sampled after every pump_all, is one of its set's groups), and every move out of a set's group
+// was adopted by a group of the same set (each set's moves equal its adopts, kills included); the
+// sets of 3 did move children. A set of one group makes no move: alone in its pool, no forced move
+// is posted (forced_moves 0) and its group moves nothing (move_counters().moves 0); beside the
+// others, it moves and adopts nothing. At threads 4 and 0.
+TEST(Moves, MV02_ForcedMovesStayInTheSet) {
+  for (const unsigned threads : {4u, 0u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    {
+      SCOPED_TRACE("two sets of 3 and a set of 1");
+      const mv2_run r = run_mv2(threads, {{"mv02a", 3, 6}, {"mv02b", 3, 6}, {"mv02c", 1, 3}});
+      ASSERT_TRUE(r.ended);
+      ASSERT_EQ(r.counts.size(), 3u);
+      EXPECT_GT(r.samples, 0);
+      EXPECT_TRUE(r.outside.empty())
+          << r.outside.size()
+          << " sample(s) outside the set, first: " << (r.outside.empty() ? "" : r.outside[0]);
+      for (std::size_t s = 0; s < 3; ++s)
+        EXPECT_EQ(r.counts[s].moves, r.counts[s].adopted + r.counts[s].adopt_killed)
+            << "set " << s << ": a move left it, or one came in";
+      EXPECT_GT(r.forced, 0u) << "no forced move was posted";
+      EXPECT_GT(r.counts[0].adopted, 0u) << "mv02a moved nothing";
+      EXPECT_GT(r.counts[1].adopted, 0u) << "mv02b moved nothing";
+      EXPECT_EQ(r.counts[2].moves, 0u) << "the set of one moved a process";
+      EXPECT_EQ(r.counts[2].adopted, 0u) << "the set of one adopted a process";
+    }
+    {
+      SCOPED_TRACE("a set of 1 alone");
+      const mv2_run r = run_mv2(threads, {{"mv02c", 1, 3}});
+      ASSERT_TRUE(r.ended);
+      ASSERT_EQ(r.counts.size(), 1u);
+      EXPECT_EQ(r.forced, 0u) << "a set of one group made forced moves";
+      EXPECT_EQ(r.counts[0].moves, 0u);
+      EXPECT_EQ(r.counts[0].moves_refused, 0u);
+      EXPECT_EQ(r.counts[0].adopted, 0u);
+    }
   }
 }

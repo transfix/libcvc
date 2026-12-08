@@ -4006,6 +4006,30 @@ set_tests_properties(state_exec_async_test_slice256 PROPERTIES ENVIRONMENT "CVC_
 add_test(NAME ariadne_runtime_test_slice256 COMMAND ariadne_runtime_test)
 set_tests_properties(ariadne_runtime_test_slice256 PROPERTIES ENVIRONMENT "CVC_EXEC_SLICE_STEPS=256"
                                                               RUN_SERIAL TRUE)
+# Threaded Stage 3's S3c (S3.md section 5; td 4.13, 7): the groups, router, exec_pool and Ariadne
+# runtime suites again, whole, with CVC_EXEC_FORCE_PROCESS_MOVE=1 (read as a pool is made): every
+# 10 pumps of a spawn group of a set of two or more, each movable ready process moves on to the
+# next group of its set. Results and step counts must not change (S3c's exit; no suite asserts
+# what depends on the schedule). The process half alone: CVC_EXEC_FORCE_MOVE, the group half (each
+# pump on another thread), defeats td 4.4's small-frame rule, which GR-9 and three exec_pool_test
+# cases assert. The groups and router suites each have a sentinel, S3cF_ForcedMovesHappenExactly-
+# UnderTheProcessKnob, which fails a leg where nothing moved (and a default run where something
+# did). exec_pool_test's PoolMove cases turn the trigger on themselves and skip their zero checks
+# under the variable, which also moves their unforced runs' children. ariadne_runtime_test's leg
+# moves nothing: Ariadne's spawn context has a hook, so its children are not movable (S3-Q5), and
+# the suite builds no set of its own; it checks only that the variable disturbs nothing.
+# Ariadne's RUN_SERIAL as its slice-256 leg's: its time caps count the wall clock. Plain CTest
+# legs: the sanitizer jobs run each binary once.
+add_test(NAME state_exec_groups_test_force_process_move COMMAND state_exec_groups_test)
+add_test(NAME state_exec_router_test_force_process_move COMMAND state_exec_router_test)
+add_test(NAME exec_pool_test_force_process_move COMMAND exec_pool_test)
+add_test(NAME ariadne_runtime_test_force_process_move COMMAND ariadne_runtime_test)
+set_tests_properties(state_exec_groups_test_force_process_move
+                     state_exec_router_test_force_process_move
+                     exec_pool_test_force_process_move
+                     ariadne_runtime_test_force_process_move
+                     PROPERTIES ENVIRONMENT "CVC_EXEC_FORCE_PROCESS_MOVE=1" TIMEOUT 1800)
+set_tests_properties(ariadne_runtime_test_force_process_move PROPERTIES RUN_SERIAL TRUE)
 cvc_discover_tests(async_lane_test)
 cvc_discover_tests(state_exec_scheduler_test)
 cvc_discover_tests(state_exec_locks_test)
