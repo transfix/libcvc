@@ -7179,6 +7179,24 @@ root:
   EXPECT_EQ(other->app_name, "other");
 }
 
+// ARIADNE_SHELL.md 4.9 (SH19) a menu's role: app is read; another role warns and is ignored.
+TEST(AriadneMount, AMenusRoleAppIsRead) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load("meta: { min_libcvc: \"4.0.0\" }\nmenubar:\n"
+                            "  - menu: Lab\n    role: app\n    items: [ { menu_item: A, on: a } ]\n"
+                            "  - menu: Other\n    items: [ { menu_item: B, on: b } ]\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *lab = find(r.root, Kind::Menu, "Lab");
+  ASSERT_NE(lab, nullptr);
+  EXPECT_TRUE(lab->app_role);
+  EXPECT_FALSE(find(r.root, Kind::Menu, "Other")->app_role);
+  EXPECT_TRUE(loader_warnings(r).empty());
+  LoadResult bad = fresh_load("menubar:\n  - menu: Lab\n    role: main\n");
+  ASSERT_TRUE(bad.ok) << bad.error;
+  EXPECT_TRUE(has_warning(bad, "role: 'main' is not a role")) << bad.warnings.size();
+  EXPECT_FALSE(find(bad.root, Kind::Menu, "Lab")->app_role);
+}
+
 // §5.25 a load:'s own name: (a key or an expression, `{i}` its instance) is kept for the Runtime
 // to work out; and a repeated mount whose module repeats widgets of its own is not a nested
 // repeat (the module's {i} is its own), so it loads without that warning.

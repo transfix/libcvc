@@ -308,6 +308,29 @@ def pocket_tunnel_job(geom, params=None, **keywords):
     return _pocket_tunnel_job(geom, _params_from(pocket_tunnel_params, params, keywords,
                                                  "pocket_tunnel_job"))
 %}
+// The surface curation job (cvc/geometry/surface_curation.h; pycvc_surface_curation.i wraps the
+// result and its parameters): pycvc.surface_curation_job(g, pockets=1, ...) or
+// (g, pycvc.surface_curation_params(...)).
+PYCVC_RESULT_JOB(result_job_surface_curation_result, cvc::surface_curation_result)
+%exception _surface_curation_job {
+  try {
+    $action
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%inline %{
+std::unique_ptr<cvc::result_job<cvc::surface_curation_result>>
+_surface_curation_job(const cvc::geometry &g, const cvc::surface_curation_params &p) {
+  return cvc::surface_curation_job(g, p);
+}
+%}
+%pythoncode %{
+def surface_curation_job(geom, params=None, **keywords):
+    """surface_curation as a resumable job: step(budget), progress(), phase(), cancel(), result()."""
+    return _surface_curation_job(geom, _params_from(surface_curation_params, params, keywords,
+                                                    "surface_curation_job"))
+%}
 // The tiler job (cvc/geometry/tiler.h; pycvc_tiler.i wraps the result and its parameters):
 // pycvc.tile_contours_job(stack, curation_delta=0.01, ...) or (stack, pycvc.tile_params(...)).
 PYCVC_RESULT_JOB(result_job_tile_result, cvc::tile_result)

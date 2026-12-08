@@ -55,8 +55,10 @@
 #include <cvc/geometry/secondary_structures.h>        // mesh_lab's secondary_structures request
 #include <cvc/geometry/secondary_structures_params.h> // ... its parameters as keys
 #include <cvc/geometry/simplify.h>
-#include <cvc/geometry/skeleton.h>        // mesh_lab's skeleton request
-#include <cvc/geometry/skeleton_params.h> // ... its parameters as keys
+#include <cvc/geometry/skeleton.h>                // mesh_lab's skeleton request
+#include <cvc/geometry/skeleton_params.h>         // ... its parameters as keys
+#include <cvc/geometry/surface_curation.h>        // mesh_lab's curation request
+#include <cvc/geometry/surface_curation_params.h> // ... its parameters as keys
 #include <cvc/gl/GeometryNode.h>
 #include <cvc/gl/GraphicsNode.h>
 #include <cvc/gl/SceneGraph.h>
@@ -1026,6 +1028,10 @@ struct SkeletonKeys {
 //     <id>_beta_sheets (tag `secondary`, view.helices and view.sheets); info.{points, helices,
 //     sheets, helix_candidates, sheet_candidates, helix_lengths, sheet_areas}; data
 //     <node>.secondary_structures.{helices, sheets, skeleton}.
+//   curation (cvc::surface_curation, VOLROVER-TEXMOL-APPS-ROADMAP.md §2.4, V2): the curated
+//     surface, a new mesh beside the shown one (which stays), in the child <id>_curated (tag
+//     `curated`, view.show); info.{points, tunnels, pockets, voids, filled, kept, triangles}; data
+//     <node>.curation.surface.
 template <class R> struct ToolRun {
   std::shared_ptr<cvc::result_job<R>> job;
   int pid = -1;           // its sliced task
@@ -1058,6 +1064,11 @@ struct PocketTool : LabTool<cvc::pocket_tunnel_params, cvc::pocket_tunnels> {
 struct SecondaryTool : LabTool<cvc::secondary_params, cvc::secondary_structures> {
   std::weak_ptr<GeometryNode> helices, sheets;
   std::string show_helices, show_sheets;
+};
+
+struct CurationTool : LabTool<cvc::surface_curation_params, cvc::surface_curation_result> {
+  std::weak_ptr<GeometryNode> child;
+  std::string show;
 };
 
 struct MeshKeys {
@@ -1100,9 +1111,10 @@ struct MeshLabRT {
   cvc::skeleton_params sk_seed;
   std::shared_ptr<SkeletonRun> skel;
   bool have_skeleton = false;
-  // PocketTunnel and SecondaryStructures, run as the skeleton is.
+  // PocketTunnel, SecondaryStructures and surface curation, run as the skeleton is.
   PocketTool pt;
   SecondaryTool ss;
+  CurationTool cu;
   std::unique_ptr<cvc::async_lane> lane; // last: destroyed (drained, joined) before the rest
 
   ~MeshLabRT() {
@@ -1120,7 +1132,7 @@ struct MeshLabRT {
 };
 
 // Whether a skeleton, pockets or secondary structures run: the mesh they read stays the one shown.
-bool tool_running(const MeshLabRT &rt) { return rt.skel || rt.pt.run || rt.ss.run; }
+bool tool_running(const MeshLabRT &rt) { return rt.skel || rt.pt.run || rt.ss.run || rt.cu.run; }
 
 SourceSpec mesh_source_from_keys(const MeshLabRT &rt) {
   cvc::app &a = *rt.app;
@@ -1837,6 +1849,80 @@ void follow_secondary(MeshLabRT &rt) {
   }
 }
 
+// ... curation ...
+
+void publish_curation_info(MeshLabRT &rt, const cvc::surface_curation_result *r,
+                           std::size_t points) {
+  cvc::app &a = *rt.app;
+  const std::string &b = rt.cu.base;
+  int kept = 0;
+  if (r)
+    for (const cvc::curation_feature &f : r->features)
+      kept += f.kept;
+  publish_count(a, b, "info.points", r != nullptr, double(points));
+  publish_count(a, b, "info.tunnels", r != nullptr, r ? r->tunnels : 0);
+  publish_count(a, b, "info.pockets", r != nullptr, r ? r->pockets : 0);
+  publish_count(a, b, "info.voids", r != nullptr, r ? r->voids : 0);
+  publish_count(a, b, "info.filled", r != nullptr, r ? r->filled : 0);
+  publish_count(a, b, "info.kept", r != nullptr, kept);
+  publish_count(a, b, "info.triangles", r != nullptr,
+                r ? double(r->surface.const_tris().size()) : 0.0);
+  publish_warnings(a, b, r ? &r->warnings : nullptr);
+  publish_parts(a, rt.cu.data, {{"surface", r ? &r->surface : nullptr}});
+}
+
+void follow_curation_view(MeshLabRT &rt) {
+  cvc::app &a = *rt.app;
+  show_child(a, rt.cu.child.lock().get(), rt.cu.have && ari::read_bool_or(a, rt.cu.show, 1) != 0);
+}
+
+// The mesh changed under the curated surface: it is not this mesh's any more.
+void clear_curation(MeshLabRT &rt) {
+  if (!rt.cu.have)
+    return;
+  rt.cu.have = false;
+  if (std::shared_ptr<GeometryNode> c = rt.cu.child.lock())
+    swap_geometry(*c, cvc::geometry());
+  follow_curation_view(rt);
+  publish_curation_info(rt, nullptr, 0);
+  ari::write<std::string>(*rt.app, rt.cu.keys->path("status"),
+                          "cleared: the mesh changed (run it again)");
+}
+
+bool launch_curation(MeshLabRT &rt) {
+  const std::shared_ptr<const cvc::geometry> mesh = rt.current;
+  return launch_tool(
+      rt, rt.cu,
+      [mesh](const cvc::surface_curation_params &p) { return cvc::surface_curation_job(*mesh, p); },
+      "surface curation");
+}
+
+void apply_curation(MeshLabRT &rt, ToolRun<cvc::surface_curation_result> &run) {
+  if (!run.ok) {
+    rt.cu.keys->finished(run.status.empty() ? std::string("stopped") : run.status);
+    return;
+  }
+  const cvc::surface_curation_result &r = run.result;
+  if (std::shared_ptr<GeometryNode> c = rt.cu.child.lock())
+    swap_geometry(*c, r.surface);
+  rt.cu.have = true;
+  follow_curation_view(rt);
+  publish_curation_info(rt, &r, run.points);
+  rt.cu.keys->finished(finished_status(
+      rt, rt.cu,
+      "done: " + std::to_string(r.filled) + " of " + std::to_string(r.features.size()) +
+          " features filled, " + std::to_string(r.surface.const_tris().size()) +
+          " triangles from " + std::to_string(run.points) + " points",
+      r.warnings.size(), run.params));
+}
+
+void follow_curation(MeshLabRT &rt) {
+  if (const auto done = follow_tool(rt, rt.cu)) {
+    apply_curation(rt, *done);
+    publish_mesh_busy(rt);
+  }
+}
+
 void publish_mesh_stats(MeshLabRT &rt) {
   ari::write<double>(*rt.app, rt.k.nv, static_cast<double>(rt.current->const_points().size()));
   ari::write<double>(*rt.app, rt.k.nf, static_cast<double>(tri_count(*rt.current)));
@@ -1861,6 +1947,7 @@ void set_mesh(MeshLabRT &rt, GeometryNode &node, std::shared_ptr<const cvc::geom
   clear_skeleton(rt);
   clear_pockets(rt);
   clear_secondary(rt);
+  clear_curation(rt);
 }
 
 void apply_mesh_job(MeshLabRT &rt, GeometryNode &node, MeshJob &j) {
@@ -1980,6 +2067,8 @@ bool run_mesh_request(MeshLabRT &rt, GeometryNode &node, const std::string &req)
     return launch_pockets(rt);
   } else if (req == "secondary_structures") {
     return launch_secondary(rt);
+  } else if (req == "curation") {
+    return launch_curation(rt);
   } else if (req == "stop") {
     ari::write<std::string>(a, rt.k.status, "nothing to stop");
   } else {
@@ -2002,6 +2091,8 @@ void tick_mesh_lab(MeshLabRT &rt) {
   follow_pocket_view(rt);
   follow_secondary(rt);
   follow_secondary_view(rt);
+  follow_curation(rt);
+  follow_curation_view(rt);
   if (rt.job) {
     if (!rt.job->done.load(std::memory_order_acquire))
       return; // one job at a time; a request waits in its key
@@ -2222,6 +2313,20 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
     }
   ss.helices = helices;
   ss.sheets = beta;
+  // Surface curation: `curation: { ... }` seeds its keys; the curated surface, a new mesh, shows
+  // in its own child beside the node's (which stays), lit and opaque.
+  CurationTool &cu = rt->cu;
+  cu.request = "curation";
+  cu.base = ari::resolve_bind(base, cu.request);
+  cu.data = g->stateName(cu.request);
+  seed_tool(cu, pr, "curation", warn_fn);
+  cu.keys = std::make_unique<cvc::job_keys>(cvc::state::instance(a), cu.base);
+  cu.show = seed_bool(a, cu.base, "view.show", true);
+  std::shared_ptr<GeometryNode> curated =
+      g->createChild<GeometryNode>(n.id + "_curated", cvc::geometry());
+  if (curated)
+    curated->setVisible(false);
+  cu.child = curated;
 
   auto snapshot = std::make_shared<cvc::geometry>();
   snapshot->copy(geom, true);
@@ -2241,14 +2346,16 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   // The parameter keys now, with their properties (a component labels and bounds its widgets by
   // them), not at the first run. A value that does not parse is reported then.
   read_skeleton_params(*rt);
-  for (cvc::job_keys *keys : {pt.keys.get(), ss.keys.get()}) {
+  for (cvc::job_keys *keys : {pt.keys.get(), ss.keys.get(), cu.keys.get()}) {
     keys->idle();
     ari::write<std::string>(a, keys->path("status"), "idle");
   }
   publish_pocket_info(*rt, nullptr, 0);
   publish_secondary_info(*rt, nullptr, 0);
+  publish_curation_info(*rt, nullptr, 0);
   read_tool_params(*rt, pt);
   read_tool_params(*rt, ss);
+  read_tool_params(*rt, cu);
   // Keys written before the scene was realized (an init: program) name another source: read it
   // first; a request waiting (an init:'s "skeleton") runs after it.
   if (from_file && mesh_source_from_keys(*rt).sig() != rt->source_sig) {
@@ -2282,6 +2389,11 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
     out.nodes.push_back({n.id + "_helices", secondary_tags, helices});
   if (beta)
     out.nodes.push_back({n.id + "_beta_sheets", secondary_tags, beta});
+  // ... and the curated surface `curated`.
+  std::vector<std::string> curated_tags = n.tags;
+  curated_tags.push_back("curated");
+  if (curated)
+    out.nodes.push_back({n.id + "_curated", curated_tags, curated});
 
   out.custom_ticks.push_back([rt](vtkRenderer *) { tick_mesh_lab(*rt); });
   const std::weak_ptr<MeshLabRT> wrt = rt;

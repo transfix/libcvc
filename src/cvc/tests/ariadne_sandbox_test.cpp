@@ -509,7 +509,7 @@ TEST(AriadneSandbox, AProgramHostConfinesAProgramWithoutARuntime) {
         return se::value_t(std::string(verb) + " ran");
       });
   };
-  hooks.has = [](se::exec_group *, std::shared_ptr<const std::set<std::string>>) {
+  hooks.has = [](const ProgramContext &, se::exec_group *) {
     return ProgramHost::HasFn([](const std::string &) { return true; });
   };
   ProgramHost host(app, "doc", "owner#1", &channels, &document, std::move(hooks));
@@ -703,6 +703,51 @@ root:
              val(app, "ui.shell.includes.ok.data.t.error");
 }
 
+// A mount granted (data-load) loads what its data: block may: a URI outside its directory or a
+// format off the list is refused at the call, and what it fetches is checked as a stranger's (an
+// archive named as a model is not unpacked). An empty URI, which closes a dataset, is not refused.
+TEST_F(MountFixture, AGrantedDataLoadLoadsOnlyWhatItsDataBlockMay) {
+  write_file(dir, "secret.json", "{}");
+  write_file(dir, "apps/m.vtk", "# vtk DataFile Version 3.0\n");
+  write_file(dir, "apps/m.glb",
+             cvc::archive::pack_zip({{"x.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"}}));
+  write_file(dir, "apps/t.json", "{\"a\": 1}");
+  const fs::path doc = write_file(dir, "apps/dl.ari", R"(meta: { name: Dl, min_libcvc: "0.0.0" }
+init: |
+  (defun try-load (n uri)
+    (state-set n (try (begin (data-load n uri) "called") (catch (e) (get-attr e "message")))))
+  (try-load "out" "../secret.json")
+  (try-load "vtk" "m.vtk")
+  (try-load "zip" "m.glb")
+  (try-load "none" "")
+  (try-load "t" "t.json")
+root:
+  - text: hi
+)");
+  cvc::state::instance(app)("ui.shell.apps.dl.verbs").value("data-load");
+  ASSERT_EQ(open("dl", doc), "open") << error("dl");
+  const std::string at = "ui.shell.includes.dl.";
+  ASSERT_TRUE(pump_until(rt(), [&] { return !val(app, at + "t").empty(); })) << "its init ran";
+  EXPECT_TRUE(contains(val(app, at + "out"), "data-load: ")) << val(app, at + "out");
+  EXPECT_TRUE(contains(val(app, at + "out"), "outside its own directory")) << val(app, at + "out");
+  EXPECT_TRUE(DataStore::of(app)->resolve(at + "data.out").empty()) << "nothing was bound";
+  EXPECT_TRUE(contains(val(app, at + "vtk"), "'m.vtk' is a .vtk file")) << val(app, at + "vtk");
+  EXPECT_TRUE(DataStore::of(app)->resolve(at + "data.vtk").empty());
+  ASSERT_EQ(val(app, at + "zip"), "called");
+  ASSERT_TRUE(pump_until(rt(), [&] {
+    const std::string s = data_status(app, at + "data.zip");
+    return s == "ready" || s == "error";
+  }));
+  EXPECT_EQ(data_status(app, at + "data.zip"), "error") << "an OBJ inside a .glb is not read";
+  const std::string why = val(app, DataStore::of(app)->resolve(at + "data.zip") + ".error");
+  EXPECT_TRUE(contains(why, "m.glb") && contains(why, "ARIADNE_SHELL.md 4.12")) << why;
+  EXPECT_EQ(val(app, at + "none"), "called");
+  ASSERT_EQ(val(app, at + "t"), "called");
+  EXPECT_TRUE(DataStore::of(app)->wait(at + "data.t", 10))
+      << "the one on the list loads: "
+      << val(app, at + "data.t.status") + " " + val(app, at + "data.t.error");
+}
+
 TEST_F(MountFixture, SceneFilesOffTheListAreRefused) {
   rt().set_scene_capable(true); // a host that draws scenes (arigl's), so the scene is not refused
   write_file(dir, "apps/m.obj", "v 0 0 0\n");
@@ -781,10 +826,12 @@ root:
 
 // A bare-name action (§7.5) from a sandboxed mount reaches a host handler (Runtime::on) only as the
 // verb of that name would: granted by name (the entry's verbs:). The Runtime's own events (its
-// windows' and the bell's) are not a mount's to name at all. The shell's own reach both.
+// windows' and the bell's) are not a mount's to name at all. The shell's own reach both. `quit`
+// from a mount never reaches the host's: it quits that application (ARIADNE_SHELL.md 4.9, SH19).
 TEST_F(MountFixture, ABareNameReachesAHostHandlerOnlyWhenGranted) {
-  int quits = 0;
+  int quits = 0, saves = 0;
   art->on("quit", [&] { ++quits; });
+  art->on("save_all", [&] { ++saves; });
   const fs::path doc = write_file(dir, "apps/bare.ari", R"(meta: { name: Bare, min_libcvc: "0.0.0" }
 root:
   - text: hi
@@ -818,21 +865,35 @@ root:
   rt().run_program(std::string(1, '\x1F') + "notify.read_all", {});
   frames(3);
   EXPECT_TRUE(is_read());
-  // `quit` from the mount, not granted: refused, named on the feed.
+  // A host handler from the mount, not granted: refused, named on the feed.
+  ASSERT_TRUE(rt().run_program_in_mount("bare", "save_all", {}));
+  frames(3);
+  EXPECT_EQ(saves, 0);
+  EXPECT_TRUE(posted(app, "save_all: a sandboxed document"));
+  // From the shell's own scope it runs.
+  rt().run_program("save_all", {});
+  frames(3);
+  EXPECT_EQ(saves, 1);
+  // Granted by name (the entry's verbs:), a mount's reaches it too.
+  cvc::state::instance(app)("ui.shell.apps.granted.verbs").value("save_all");
+  ASSERT_EQ(open("granted", doc), "open") << error("granted");
+  ASSERT_TRUE(rt().run_program_in_mount("granted", "save_all", {}));
+  frames(3);
+  EXPECT_EQ(saves, 2);
+  // `quit` from a mount quits that application, granted or not; the shell goes on.
+  const auto peek = [](cvc::app &a, const std::string &path) {
+    cvc::state *n = cvc::state::instance(a).findDescendant(path);
+    return n ? n->value() : std::string();
+  };
   ASSERT_TRUE(rt().run_program_in_mount("bare", "quit", {}));
   frames(3);
-  EXPECT_EQ(quits, 0);
-  EXPECT_TRUE(posted(app, "quit: a sandboxed document"));
-  // From the shell's own scope it runs.
+  EXPECT_EQ(quits, 0) << "never the host's quit";
+  EXPECT_EQ(peek(app, "ui.shell.ariadne.apps.bare.running"), "0");
+  EXPECT_EQ(peek(app, "ui.shell.ariadne.apps.granted.running"), "1");
+  // From the shell's own scope it is the host's.
   rt().run_program("quit", {});
   frames(3);
   EXPECT_EQ(quits, 1);
-  // Granted by name (the entry's verbs:), a mount's reaches it too.
-  cvc::state::instance(app)("ui.shell.apps.granted.verbs").value("quit");
-  ASSERT_EQ(open("granted", doc), "open") << error("granted");
-  ASSERT_TRUE(rt().run_program_in_mount("granted", "quit", {}));
-  frames(3);
-  EXPECT_EQ(quits, 2);
 }
 
 TEST_F(MountFixture, AMountInsideASandboxedOneReadsOnlyWhatItMay) {

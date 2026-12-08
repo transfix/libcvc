@@ -25,12 +25,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cvc/algo/det_math.h>
 #include <cvc/world/road_mesh.h>
 #include <functional>
 #include <vector>
 
 namespace cvc {
 namespace world {
+
+namespace det = ::cvc::algo::det; // the same bits on every platform (det_math.h)
 namespace {
 
 struct P2 {
@@ -159,7 +162,7 @@ std::vector<P2> densified(const std::vector<P2> &pts, double step) {
     return pts;
   std::vector<P2> out{pts.front()};
   for (std::size_t i = 1; i < pts.size(); ++i) {
-    const double len = std::hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    const double len = det::hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
     const int k = std::max(1, int(std::ceil(len / step - 1e-9)));
     for (int j = 1; j < k; ++j)
       out.push_back({pts[i - 1].x + (pts[i].x - pts[i - 1].x) * j / k,
@@ -173,7 +176,7 @@ std::vector<P2> densified(const std::vector<P2> &pts, double step) {
 std::vector<P2> trimmed(const std::vector<P2> &pts, double from, double to) {
   std::vector<double> s(pts.size(), 0.0);
   for (std::size_t i = 1; i < pts.size(); ++i)
-    s[i] = s[i - 1] + std::hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+    s[i] = s[i - 1] + det::hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
   const double total = pts.empty() ? 0.0 : s.back();
   const double a = from, b = total - to;
   std::vector<P2> out;
@@ -199,7 +202,7 @@ struct edge_pt {
   double x, y, z, nx, ny; // nx, ny: the outward direction the wall faces (it winds by it)
 };
 P2 dir_of(const P2 &a, const P2 &b) {
-  const double dx = b.x - a.x, dy = b.y - a.y, l = std::hypot(dx, dy);
+  const double dx = b.x - a.x, dy = b.y - a.y, l = det::hypot(dx, dy);
   return l > 1e-12 ? P2{dx / l, dy / l} : P2{1.0, 0.0};
 }
 // A closed wall (a pad's rim, a loop road's edge) joins its last point back to its first rather
@@ -245,7 +248,7 @@ void strip(builder &b, const std::vector<P2> &pts, bool closed, double hw, const
   if (n < 2)
     return;
   auto dir = [&](std::size_t i, std::size_t j) {
-    const double dx = pts[j].x - pts[i].x, dy = pts[j].y - pts[i].y, l = std::hypot(dx, dy);
+    const double dx = pts[j].x - pts[i].x, dy = pts[j].y - pts[i].y, l = det::hypot(dx, dy);
     return l > 1e-12 ? P2{dx / l, dy / l} : P2{0.0, 0.0};
   };
   const std::uint64_t v0 = b.base();
@@ -261,7 +264,7 @@ void strip(builder &b, const std::vector<P2> &pts, bool closed, double hw, const
     else if (closed)
       tout = dir(0, 1);
     P2 t{tin.x + tout.x, tin.y + tout.y};
-    const double tl = std::hypot(t.x, t.y);
+    const double tl = det::hypot(t.x, t.y);
     t = tl > 1e-12 ? P2{t.x / tl, t.y / tl} : (i > 0 ? tin : tout);
     const P2 nrm{-t.y, t.x};
     // The miter: as far out as keeps the edges parallel to both neighbouring pieces.
@@ -381,7 +384,7 @@ cvc::geometry extrude_roads(const road_network &net, const road_mesh_params &p,
       b.vert(nd.x, nd.y, pad_z(nd.x, nd.y), rgb); // centre
       for (int k = 0; k < p.pad_segments; ++k) {
         const double a = TWO_PI * double(k) / double(p.pad_segments);
-        const double x = nd.x + r * std::cos(a), y = nd.y + r * std::sin(a);
+        const double x = nd.x + r * det::cos(a), y = nd.y + r * det::sin(a);
         b.vert(x, y, pad_z(x, y), rgb);
       }
       for (int k = 0; k < p.pad_segments; ++k) {
@@ -398,8 +401,8 @@ cvc::geometry extrude_roads(const road_network &net, const road_mesh_params &p,
         std::vector<edge_pt> rim;
         for (int k = 0; k < p.pad_segments; ++k) {
           const double a = TWO_PI * double(k) / double(p.pad_segments);
-          const double x = nd.x + r * std::cos(a), y = nd.y + r * std::sin(a);
-          rim.push_back({x, y, pad_z(x, y), std::cos(a), std::sin(a)});
+          const double x = nd.x + r * det::cos(a), y = nd.y + r * det::sin(a);
+          rim.push_back({x, y, pad_z(x, y), det::cos(a), det::sin(a)});
         }
         wall(b, rim, sk, /*closed=*/true);
       }

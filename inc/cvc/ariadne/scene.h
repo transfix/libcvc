@@ -203,6 +203,10 @@ struct SceneWorldSpec {
   std::string source;   // the world on at the start; "" = the first node's world
   double cell = 0.0;    // the navigator's grid of the world on, in m per sample; 0 = none
   double half = 0.0;    // that grid over a square half m either side of the centre; 0 = all of it
+  // Step the world on a thread of its own where the host can (its local holon on a worker,
+  // world_worker.h: arigl in a window, natively or in a browser with threads), as arigl's
+  // --world-thread asks for any document; elsewhere on the frame's thread, as always.
+  bool thread = false;
 };
 
 // A GLSL shader surface on a geometry node (§9 — shaders). The DSL face of GeometryNode's shader-

@@ -58,6 +58,7 @@
 #include <cvc/ariadne/conference/room_rules.h>      // the world's rules (write_room_rules)
 #include <cvc/ariadne/conference/room_rungs.h>      // each viewer's video rung, adapted to its link
 #include <cvc/ariadne/conference/room_scene.h>      // the room's world (write_room_world)
+#include <cvc/ariadne/conference/room_wakes.h>      // room_wake_relay (its water's wakes, C6)
 #include <cvc/ariadne/conference/room_write_gate.h> // bound writes: a client writes only itself
 #include <cvc/ariadne/holon.h>                      // server-authoritative avatar holon (H1)
 #include <cvc/ariadne/holon_sync.h>      // server_pump: intent -> holon -> authoritative pose
@@ -1608,6 +1609,9 @@ int main(int argc, char **argv) {
                 mediaLanes ? "on the lane" : "on the reliable connection (--lane-media off)");
     std::fflush(stdout);
   }
+  // The server document's water's wakes (C6): the record each client mirrors the relay's wake
+  // from (room_wakes.h), written when it changes.
+  cvc::ariadne::conference::room_wake_relay wake_relay;
   const auto room_start = std::chrono::steady_clock::now();
   // The room's entities (WD3): the vehicles the server document's world runs. Their identities go
   // into the room tree when they change, before this step's drain publishes it, and their poses
@@ -1644,6 +1648,7 @@ int main(int argc, char **argv) {
     // that build the same document (ARIADNE_WORLDS.md section 18.5, OW5f).
     if (docWorld)
       cvc::ariadne::publish_world_on(app, room, *docWorld);
+    wake_relay.step(app, room, docWorld, server_holon);
     cvc::ariadne::conference::relay_room_step(shard, planes, aoi_relay.get(), server_holon, now_s,
                                               trimJournal);
     const std::shared_ptr<const cvc::ariadne::conference::aoi_snapshot> tiers =

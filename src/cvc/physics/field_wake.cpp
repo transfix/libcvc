@@ -154,6 +154,73 @@ double bilinear(const corners &k, const double *t, const double *o, std::size_t 
   return s[0] * k.w[0] + s[1] * k.w[1] + s[2] * k.w[2] + s[3] * k.w[3];
 }
 
+// Layer l's depth below the top on a window of cells dx wide over water D deep (<= 0: deep water):
+// dx / 2 times 2^(l - 1), at most D.
+double layer_depth_of(double dx, double D, int l) {
+  const double d = 0.5 * dx * std::ldexp(1.0, l - 1);
+  return D > 0.0 ? std::min(d, D) : d;
+}
+
+// The waves' motion at corners k, `depth` metres below the top, on a window of n cells of dx over
+// water D deep: from the top's values (6 a cell, from channel 1) less `o` where given, and the L
+// depths' (5 a cell a layer) less `od` where given. Between two depths it interpolates; past the
+// deepest it decays as the window's longest wave would. A wake and its frames read it so.
+void motion_at(const corners &k, int n, double dx, double D, int L, const double *top,
+               const double *o, const double *deep, const double *od, double depth,
+               wake_sample &out) {
+  const std::size_t cells = std::size_t(n) * std::size_t(n);
+  // Layer l's five (u, v, w, gx, gy) here: l 0 is the top's.
+  const auto layer = [&](int l, double v[5]) {
+    if (l == 0) {
+      for (int q = 0; q < 5; ++q)
+        v[q] = bilinear(k, top, o, kQ, q + 1);
+      return;
+    }
+    const std::size_t at = std::size_t(l - 1) * cells * 5;
+    for (int q = 0; q < 5; ++q)
+      v[q] = bilinear(k, deep + at, od ? od + at : nullptr, 5, q);
+  };
+  double v[5];
+  if (!(depth > 0.0)) { // at the top
+    layer(0, v);
+    out.u = v[0];
+    out.v = v[1];
+    out.w = v[2];
+    out.gx = v[3];
+    out.gy = v[4];
+    return;
+  }
+  double d = depth;
+  if (D > 0.0)
+    d = std::min(d, D); // the bed's below it
+  const double deepest = L > 0 ? layer_depth_of(dx, D, L) : 0.0;
+  if (d >= deepest) {
+    // At or past the deepest layer: it, decayed further as the window's longest wave would.
+    layer(L, v);
+    if (d > deepest) {
+      const double f = det::exp(-(kTwoPi / (double(n) * dx)) * (d - deepest));
+      for (double &q : v)
+        q *= f;
+    }
+  } else {
+    int l = 0;
+    while (l + 1 < L && layer_depth_of(dx, D, l + 1) <= d)
+      ++l;
+    const double d0 = l == 0 ? 0.0 : layer_depth_of(dx, D, l), d1 = layer_depth_of(dx, D, l + 1);
+    double a[5], b[5];
+    layer(l, a);
+    layer(l + 1, b);
+    const double s = (d - d0) / (d1 - d0);
+    for (int q = 0; q < 5; ++q)
+      v[q] = a[q] + (b[q] - a[q]) * s;
+  }
+  out.u = v[0];
+  out.v = v[1];
+  out.w = v[2];
+  out.gx = v[3];
+  out.gy = v[4];
+}
+
 // What a body floats in, to cut its columns against: the sea held at the step's time, and on it the
 // others' waves, tot - own on the window's cells (bilinear between them; 0 outside).
 class wake_top final : public fluid_surface {
@@ -233,10 +300,7 @@ void fluid_wake::remask() {
   _engine->set_mask(_mask);
 }
 
-double fluid_wake::layer_depth(int l) const {
-  const double d = 0.5 * _dx * std::ldexp(1.0, l - 1);
-  return _p.depth > 0.0 ? std::min(d, _p.depth) : d;
-}
+double fluid_wake::layer_depth(int l) const { return layer_depth_of(_dx, _p.depth, l); }
 
 const std::vector<double> &fluid_wake::decay(int l, bool up) const {
   std::vector<double> &out = _decay[up ? 1 : 0][l - 1];
@@ -466,18 +530,150 @@ void fluid_wake::shift(int di, int dj) {
   _cj += dj;
 }
 
-bool fluid_wake::begin_step(double fixed_dt, double &dt) {
+void fluid_wake::place(std::int64_t ti, std::int64_t tj, int &si0, int &si1, int &sj0, int &sj1) {
+  const int n = _n;
+  if (!_placed) {
+    _placed = true;
+    _ci = ti;
+    _cj = tj;
+    remask();
+    return;
+  }
+  if (std::llabs(ti - _ci) >= n || std::llabs(tj - _cj) >= n) { // nothing carries over
+    for (auto &e : _states) {
+      std::fill(e.second.h.begin(), e.second.h.end(), 0.0);
+      std::fill(e.second.phi.begin(), e.second.phi.end(), 0.0);
+      std::fill(e.second.w.begin(), e.second.w.end(), 0.0);
+      std::fill(e.second.zeta.begin(), e.second.zeta.end(), 0.0);
+    }
+    _ci = ti;
+    _cj = tj;
+    si1 = sj1 = 0;
+  } else {
+    const int di = int(ti - _ci), dj = int(tj - _cj);
+    shift(di, dj);
+    si0 = std::max(0, -di);
+    si1 = std::min(n, n - di);
+    sj0 = std::max(0, -dj);
+    sj1 = std::min(n, n - dj);
+  }
+  remask(); // each cell keeps its world cell's value, so the waves that came keep their walls
+}
+
+void fluid_wake::pin(bool placed, std::int64_t ci, std::int64_t cj) {
+  // A window placed so far off that moving it would overflow its cells' arithmetic is no wake's
+  // (as parse refuses one).
+  need(!placed || (ci >= -kFarCell && ci <= kFarCell && cj >= -kFarCell && cj <= kFarCell),
+       "a pinned window's cell is out of range");
+  _pin.on = true;
+  _pin.placed = placed;
+  _pin.ci = placed ? ci : 0;
+  _pin.cj = placed ? cj : 0;
+}
+
+std::uint64_t fluid_wake::period_steps(double fixed_dt) const {
   // Whole steps nearest the period, at least one (the ratio bounded: the period is at most 10 s).
   const double ratio = std::min(std::max(_p.period / fixed_dt, 1.0), 1.0e6);
-  const std::uint64_t k = static_cast<std::uint64_t>(std::llround(ratio));
+  return static_cast<std::uint64_t>(std::llround(ratio));
+}
+
+void fluid_wake::ready_step(double T) {
+  if (_p.shore && T != _T) { // the no-flux engine's substep divides the wave step
+    _T = T;
+    remake();
+  }
+}
+
+bool fluid_wake::begin_step(double fixed_dt, double &dt) {
+  const std::uint64_t k = period_steps(fixed_dt);
   const bool due = _count % k == 0;
   ++_count;
   dt = static_cast<double>(k) * fixed_dt;
-  if (_p.shore && dt != _T) { // the no-flux engine's substep divides the wave step
-    _T = dt;
-    remake();
-  }
+  ready_step(dt);
   return due;
+}
+
+void fluid_wake::place_by(const std::vector<wake_body> &bodies, int &si0, int &si1, int &sj0,
+                          int &sj1) {
+  const int n = _n;
+  // The window's place: where it holds the most bodies in the water, a boat counting kBoatWeight.
+  // A proposal is the bodies within the window's inner square (the window less its sponge) round
+  // a body; the best proposal wins over what the window holds now only when it holds more, and the
+  // window then centres on what it holds (moving by whole cells once that is cells / 8 off).
+  const double inner = std::max(0.5 * n - _p.sponge_cells, 0.25 * n) * _dx;
+  const auto weight = [](const wake_body &b) { return b.hull ? kBoatWeight : 1.0; };
+  // The bodies in the water within `inner` of (cx, cy): their weight and their box's middle.
+  const auto hold = [&](double cx, double cy, double &mx, double &my) {
+    double w = 0.0, x0 = 0.0, x1 = 0.0, y0 = 0.0, y1 = 0.0;
+    for (const wake_body &b : bodies) {
+      if (!b.in_water || !b.outline || std::fabs(b.position.x - cx) > inner ||
+          std::fabs(b.position.y - cy) > inner)
+        continue;
+      if (w == 0.0) {
+        x0 = x1 = b.position.x;
+        y0 = y1 = b.position.y;
+      } else {
+        x0 = std::min(x0, b.position.x);
+        x1 = std::max(x1, b.position.x);
+        y0 = std::min(y0, b.position.y);
+        y1 = std::max(y1, b.position.y);
+      }
+      w += weight(b);
+    }
+    mx = 0.5 * (x0 + x1);
+    my = 0.5 * (y0 + y1);
+    return w;
+  };
+  // The bodies that propose: every boat, then the first body (by id) in each occupied square of a
+  // grid `inner` wide (in the grid's order), at most kProposals in all, so placing the window costs
+  // at most kProposals x the bodies a wave step however many bodies float.
+  std::vector<const wake_body *> proposers;
+  std::map<std::pair<std::int64_t, std::int64_t>, const wake_body *> firstIn;
+  const auto square = [inner](double v) {
+    return static_cast<std::int64_t>(std::clamp(std::floor(v / inner), -1e15, 1e15));
+  };
+  for (const wake_body &b : bodies) { // id order
+    if (!b.in_water || !b.outline)
+      continue;
+    if (b.hull)
+      proposers.push_back(&b);
+    else
+      firstIn.emplace(std::make_pair(square(b.position.x), square(b.position.y)), &b);
+  }
+  for (const auto &e : firstIn)
+    proposers.push_back(e.second);
+  if (proposers.size() > kProposals)
+    proposers.resize(kProposals);
+  double best = 0.0, bx = 0.0, by = 0.0;
+  for (const wake_body *p : proposers) { // the first of equals wins
+    const wake_body &b = *p;
+    double mx, my;
+    const double w = hold(b.position.x, b.position.y, mx, my);
+    if (w > best) {
+      best = w;
+      bx = mx;
+      by = my;
+    }
+  }
+  if (best > 0.0) {
+    double cx = bx, cy = by;
+    if (_placed) {
+      const double mid = 0.5 * double(n - 1);
+      double hx, hy;
+      const double now = hold((double(_ci) + mid) * _dx, (double(_cj) + mid) * _dx, hx, hy);
+      if (now >= best) { // keep what it holds
+        cx = hx;
+        cy = hy;
+      }
+    }
+    std::int64_t ti = 0, tj = 0;
+    if (cell_of(cx, ti) && cell_of(cy, tj)) {
+      ti -= n / 2;
+      tj -= n / 2;
+      if (!_placed || std::llabs(ti - _ci) > n / 8 || std::llabs(tj - _cj) > n / 8)
+        place(ti, tj, si0, si1, sj0, sj1);
+    }
+  }
 }
 
 void fluid_wake::advance(std::vector<wake_body> &bodies, const vec3 &lo, const vec3 &hi,
@@ -546,108 +742,23 @@ void fluid_wake::advance(std::vector<wake_body> &bodies, const vec3 &lo, const v
     }
   }
 
-  // The window's place: where it holds the most bodies in the water, a boat counting kBoatWeight.
-  // A proposal is the bodies within the window's inner square (the window less its sponge) round
-  // a body; the best proposal wins over what the window holds now only when it holds more, and the
-  // window then centres on what it holds (moving by whole cells once that is cells / 8 off).
-  const double inner = std::max(0.5 * n - _p.sponge_cells, 0.25 * n) * _dx;
-  const auto weight = [](const wake_body &b) { return b.hull ? kBoatWeight : 1.0; };
-  // The bodies in the water within `inner` of (cx, cy): their weight and their box's middle.
-  const auto hold = [&](double cx, double cy, double &mx, double &my) {
-    double w = 0.0, x0 = 0.0, x1 = 0.0, y0 = 0.0, y1 = 0.0;
-    for (const wake_body &b : bodies) {
-      if (!b.in_water || !b.outline || std::fabs(b.position.x - cx) > inner ||
-          std::fabs(b.position.y - cy) > inner)
-        continue;
-      if (w == 0.0) {
-        x0 = x1 = b.position.x;
-        y0 = y1 = b.position.y;
-      } else {
-        x0 = std::min(x0, b.position.x);
-        x1 = std::max(x1, b.position.x);
-        y0 = std::min(y0, b.position.y);
-        y1 = std::max(y1, b.position.y);
-      }
-      w += weight(b);
-    }
-    mx = 0.5 * (x0 + x1);
-    my = 0.5 * (y0 + y1);
-    return w;
-  };
-  // The bodies that propose: every boat, then the first body (by id) in each occupied square of a
-  // grid `inner` wide (in the grid's order), at most kProposals in all, so placing the window costs
-  // at most kProposals x the bodies a wave step however many bodies float.
-  std::vector<const wake_body *> proposers;
-  std::map<std::pair<std::int64_t, std::int64_t>, const wake_body *> firstIn;
-  const auto square = [inner](double v) {
-    return static_cast<std::int64_t>(std::clamp(std::floor(v / inner), -1e15, 1e15));
-  };
-  for (const wake_body &b : bodies) { // id order
-    if (!b.in_water || !b.outline)
-      continue;
-    if (b.hull)
-      proposers.push_back(&b);
-    else
-      firstIn.emplace(std::make_pair(square(b.position.x), square(b.position.y)), &b);
-  }
-  for (const auto &e : firstIn)
-    proposers.push_back(e.second);
-  if (proposers.size() > kProposals)
-    proposers.resize(kProposals);
-  double best = 0.0, bx = 0.0, by = 0.0;
-  for (const wake_body *p : proposers) { // the first of equals wins
-    const wake_body &b = *p;
-    double mx, my;
-    const double w = hold(b.position.x, b.position.y, mx, my);
-    if (w > best) {
-      best = w;
-      bx = mx;
-      by = my;
-    }
-  }
   int si0 = 0, si1 = n, sj0 = 0, sj1 = n; // the cells that were in the window before a move
-  if (best > 0.0) {
-    double cx = bx, cy = by;
-    if (_placed) {
-      const double mid = 0.5 * double(n - 1);
-      double hx, hy;
-      const double now = hold((double(_ci) + mid) * _dx, (double(_cj) + mid) * _dx, hx, hy);
-      if (now >= best) { // keep what it holds
-        cx = hx;
-        cy = hy;
-      }
+  if (_pin.on) {
+    // A mirror's window: where the pin says (wake_replica.h), never where the bodies are.
+    if (_pin.placed) {
+      if (!_placed || _pin.ci != _ci || _pin.cj != _cj)
+        place(_pin.ci, _pin.cj, si0, si1, sj0, sj1);
+    } else if (_placed) { // lifted: its waves go
+      _placed = false;
+      _states.clear();
+      remask();
+      sum();
+      _outside = 0;
+      _layers = 0;
+      _depthsDue = true;
     }
-    std::int64_t ti = 0, tj = 0;
-    if (cell_of(cx, ti) && cell_of(cy, tj)) {
-      ti -= n / 2;
-      tj -= n / 2;
-      if (!_placed) {
-        _placed = true;
-        _ci = ti;
-        _cj = tj;
-        remask();
-      } else if (std::llabs(ti - _ci) > n / 8 || std::llabs(tj - _cj) > n / 8) {
-        if (std::llabs(ti - _ci) >= n || std::llabs(tj - _cj) >= n) { // nothing carries over
-          for (auto &e : _states) {
-            std::fill(e.second.h.begin(), e.second.h.end(), 0.0);
-            std::fill(e.second.phi.begin(), e.second.phi.end(), 0.0);
-            std::fill(e.second.w.begin(), e.second.w.end(), 0.0);
-            std::fill(e.second.zeta.begin(), e.second.zeta.end(), 0.0);
-          }
-          _ci = ti;
-          _cj = tj;
-          si1 = sj1 = 0;
-        } else {
-          const int di = int(ti - _ci), dj = int(tj - _cj);
-          shift(di, dj);
-          si0 = std::max(0, -di);
-          si1 = std::min(n, n - di);
-          sj0 = std::max(0, -dj);
-          sj1 = std::min(n, n - dj);
-        }
-        remask(); // each cell keeps its world cell's value, so the waves that came keep their walls
-      }
-    }
+  } else {
+    place_by(bodies, si0, si1, sj0, sj1);
   }
   if (!_placed)
     return;
@@ -879,68 +990,120 @@ void fluid_wake::motion(int own, double x, double y, double depth, wake_sample &
   if (!_placed || !corners_of(_n, _dx, double(_ci) * _dx, double(_cj) * _dx, x, y, k))
     return;
   const bool mine = own >= 0 && std::size_t(own) < _byIndex.size();
-  const std::size_t cells = std::size_t(_n) * std::size_t(_n);
-  // Layer l's five (u, v, w, gx, gy) here: l 0 is the top's.
-  const auto layer = [&](int l, double v[5]) {
-    if (l == 0) {
-      const double *o = mine ? _byIndex[own]->f.data() : nullptr;
-      for (int q = 0; q < 5; ++q)
-        v[q] = bilinear(k, _total.data(), o, kQ, q + 1);
-      return;
-    }
-    const std::size_t at = std::size_t(l - 1) * cells * 5;
-    const std::vector<double> *od = mine ? &_byIndex[own]->deep : nullptr;
-    const double *o = od && od->size() == _deepTotal.size() ? od->data() + at : nullptr;
-    for (int q = 0; q < 5; ++q)
-      v[q] = bilinear(k, _deepTotal.data() + at, o, 5, q);
-  };
-  double v[5];
-  const int L = _deepLayers;
-  if (!(depth > 0.0)) { // at the top
-    layer(0, v);
-    out.u = v[0];
-    out.v = v[1];
-    out.w = v[2];
-    out.gx = v[3];
-    out.gy = v[4];
-    return;
-  }
-  double d = depth;
-  if (_p.depth > 0.0)
-    d = std::min(d, _p.depth); // the bed's below it
-  const double deepest = L > 0 ? layer_depth(L) : 0.0;
-  if (d >= deepest) {
-    // At or past the deepest layer: it, decayed further as the window's longest wave would.
-    layer(L, v);
-    if (d > deepest) {
-      const double f = det::exp(-(kTwoPi / (double(_n) * _dx)) * (d - deepest));
-      for (double &q : v)
-        q *= f;
-    }
-  } else {
-    int l = 0;
-    while (l + 1 < L && layer_depth(l + 1) <= d)
-      ++l;
-    const double d0 = l == 0 ? 0.0 : layer_depth(l), d1 = layer_depth(l + 1);
-    double a[5], b[5];
-    layer(l, a);
-    layer(l + 1, b);
-    const double s = (d - d0) / (d1 - d0);
-    for (int q = 0; q < 5; ++q)
-      v[q] = a[q] + (b[q] - a[q]) * s;
-  }
-  out.u = v[0];
-  out.v = v[1];
-  out.w = v[2];
-  out.gx = v[3];
-  out.gy = v[4];
+  const double *o = mine ? _byIndex[own]->f.data() : nullptr;
+  const std::vector<double> *od = mine ? &_byIndex[own]->deep : nullptr;
+  motion_at(k, _n, _dx, _p.depth, _deepLayers, _total.data(), o, _deepTotal.data(),
+            od && od->size() == _deepTotal.size() ? od->data() : nullptr, depth, out);
 }
 
-wake_info fluid_wake::info() const {
+fluid_wake::ahead fluid_wake::others(std::uint32_t own) const {
+  const std::size_t cells = std::size_t(_n) * std::size_t(_n);
+  ahead a;
+  a.own = own;
+  a.h.assign(cells, 0.0);
+  a.phi.assign(cells, 0.0);
+  a.w.assign(cells, 0.0);
+  double *h = a.h.data(), *phi = a.phi.data(), *w = a.w.data();
+  for (const auto &e : _states) { // id order
+    if (e.first == own)
+      continue;
+    const double *sh = e.second.h.data(), *sp = e.second.phi.data(), *sw = e.second.w.data();
+    for (std::size_t c = 0; c < cells; ++c) {
+      h[c] += sh[c];
+      phi[c] += sp[c];
+      w[c] += sw[c];
+    }
+  }
+  return a;
+}
+
+void fluid_wake::step_ahead(ahead &a, int m, double T) const {
+  if (m <= 0)
+    return;
+  a.steps += m;
+  if (quiet(a.h, a.phi)) {
+    std::fill(a.w.begin(), a.w.end(), 0.0);
+    return;
+  }
+  // As advance steps a state: through the engine by T (whole substeps between walls), dh/dt over
+  // the last step.
+  const std::size_t cells = a.h.size();
+  const double run =
+      _engine->ghosts().empty() ? T : double(_engine->substeps(T)) * _engine->substep();
+  for (int s = 0; s < m; ++s) {
+    _engine->set_state(a.h, a.phi);
+    _engine->step(run);
+    const double *h2 = _engine->height().data(), *h = a.h.data();
+    double *w = a.w.data();
+    for (std::size_t c = 0; c < cells; ++c)
+      w[c] = (h2[c] - h[c]) / T;
+    a.h = _engine->height();
+    a.phi = _engine->phi();
+  }
+}
+
+std::shared_ptr<const wake_window_frame> fluid_wake::frame(const ahead &a) const {
+  if (!_placed || _states.empty())
+    return nullptr;
+  auto f = std::make_shared<wake_window_frame>();
+  f->n = _n;
+  f->dx = _dx;
+  f->water_depth = _p.depth;
+  f->x0 = double(_ci) * _dx;
+  f->y0 = double(_cj) * _dx;
+  if (a.steps == 0) {
+    // The states less own's as sample() and motion() take them: each value the sum less own's,
+    // which is what they work out at each corner before weighing it.
+    ready_depths();
+    const int i = own(a.own);
+    const state *o = i >= 0 ? _byIndex[std::size_t(i)] : nullptr;
+    f->top = _total;
+    if (o)
+      for (std::size_t c = 0, m = _total.size(); c < m; ++c)
+        f->top[c] = _total[c] - o->f[c];
+    f->layers = _deepLayers;
+    f->deep = _deepTotal;
+    if (o && o->deep.size() == _deepTotal.size())
+      for (std::size_t c = 0, m = _deepTotal.size(); c < m; ++c)
+        f->deep[c] = _deepTotal[c] - o->deep[c];
+    return f;
+  }
+  // Stepped on: its sum as one state, read as a state is (at the depths kept now).
+  state s;
+  s.body = a.own;
+  s.source = false;
+  s.h = a.h;
+  s.phi = a.phi;
+  s.w = a.w;
+  derive(s);
+  deepen(s);
+  f->top = std::move(s.f);
+  f->layers = _layers;
+  f->deep = std::move(s.deep);
+  return f;
+}
+
+std::shared_ptr<const wake_window_frame> fluid_wake::others_ahead(std::uint32_t own, int m,
+                                                                  double T) const {
+  if (!_placed || _states.empty())
+    return nullptr;
+  if (m <= 0) {
+    ahead a;
+    a.own = own;
+    return frame(a);
+  }
+  ahead a = others(own);
+  step_ahead(a, m, T);
+  return frame(a);
+}
+
+wake_info fluid_wake::info(double fixed_dt) const {
   wake_info w;
   w.placed = _placed;
   w.x0 = double(_ci) * _dx;
   w.y0 = double(_cj) * _dx;
+  w.ci = _ci;
+  w.cj = _cj;
   w.cell = _dx;
   w.cells = _n;
   w.windows = int(_states.size());
@@ -951,7 +1114,34 @@ wake_info fluid_wake::info() const {
       id.value = e.first;
       w.sources.push_back(id);
     }
+  w.count = _count;
+  w.period_steps = fixed_dt > 0.0 ? period_steps(fixed_dt) : 0;
   return w;
+}
+
+double wake_window_frame::height(double x, double y) const {
+  corners k;
+  if (!corners_of(n, dx, x0, y0, x, y, k))
+    return 0.0;
+  return bilinear(k, top.data(), nullptr, kQ, 0);
+}
+
+void wake_window_frame::sample(double x, double y, double depth, wake_sample &out) const {
+  out = wake_sample{};
+  corners k;
+  if (!corners_of(n, dx, x0, y0, x, y, k))
+    return;
+  motion_at(k, n, dx, water_depth, layers, top.data(), nullptr, deep.data(), nullptr, depth, out);
+}
+
+void wake_window_frame::motion(double x, double y, double depth, wake_reading &out) const {
+  wake_sample s;
+  sample(x, y, depth, s);
+  out.u = s.u;
+  out.v = s.v;
+  out.w = s.w;
+  out.gx = s.gx;
+  out.gy = s.gy;
 }
 
 void fluid_wake::save(std::string &out) const {
