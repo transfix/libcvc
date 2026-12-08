@@ -311,6 +311,27 @@ public:
     return _device_proofs_refused.load();
   }
 
+  // ── Relay byte streams (state_transport::set_stream_relay, docs/roadmap/RELAY_STREAMS.md) ──
+  // Each connection has a stream link: its stream frames wait there for the connection's own
+  // writer thread (started with its first), which writes one at a time under write_mu, so they
+  // are never skipped for backlog and a stream never holds the lock while it waits. On Linux the
+  // writer also waits, before each frame, until the socket has less than kStreamPaceBytes unsent,
+  // so stream bytes do not crowd the connection's other writes (poses, the tree) out of its send
+  // buffer, and a write does not block holding write_mu; elsewhere a write to a peer whose TCP
+  // window is shut can block there, as any write can (the write watchdog bounds it). A relay
+  // finds a pid's connection as the inbound gate binds it (its holder), or, without a gate, the
+  // first connection identified as that pid. In a browser a client's stream frames are written
+  // at once (its socket never blocks).
+  void set_stream_relay(std::shared_ptr<relay_streams> streams) override;
+  std::size_t send_stream_frame(relay_stream_frame f) override;
+  void set_on_stream_frame(stream_frame_fn fn) override { _on_stream_frame = std::move(fn); }
+  static constexpr std::size_t kStreamPaceBytes = 256 * 1024;
+  // A client: the stream bytes it has queued on its connections and not yet written (each frame
+  // counted as relay_stream_link::cost_of does), so a sender can wait for its queue to drain.
+  std::uint64_t stream_queued_bytes() const;
+  std::uint64_t total_stream_frames_sent() const noexcept { return _stream_sent.load(); }
+  std::uint64_t total_stream_frames_received() const noexcept { return _stream_recv.load(); }
+
   // ── Diagnostics ──
   std::size_t shard_count() const;
   std::size_t connection_count() const;
@@ -384,6 +405,16 @@ private:
   void answer_device_challenge(connection &c, const std::string &nonce,
                                const std::string &relay_node_id);
   void on_device_proof(connection &c, const std::string &public_key, const std::string &signature);
+  // Relay byte streams: the table (under _stream_relay_mu), a stream frame from `c` (its reader),
+  // the live link of the accepted connection holding `pid` (the table's finder), `c`'s writer
+  // (started once by its link) and the end of `c`'s streams when it closes (its reader, last).
+  std::shared_ptr<relay_streams> stream_relay() const;
+  void on_stream_frame(connection &c, ::cvc::relay_stream_frame &&f);
+  relay_stream_link *stream_link_of(const std::string &pid);
+  void start_stream_writer(connection &c);
+  void stream_writer(connection &c);
+  void end_streams(connection &c);
+
   // Replay each shard's journaled local writes (backfill on connect); with `view`, only the ones
   // that rule delivers.
   void send_backfill_locked(connection &c, const std::vector<state_cluster_shard *> &shards,
@@ -444,6 +475,11 @@ private:
   pose_snapshot_fn _on_pose_snapshot;
   std::atomic<std::uint64_t> _poses_sent{0};
   std::atomic<std::uint64_t> _poses_recv{0};
+  mutable std::mutex _stream_relay_mu;
+  std::shared_ptr<relay_streams> _stream_relay; // under _stream_relay_mu
+  stream_frame_fn _on_stream_frame;             // set before connecting
+  std::atomic<std::uint64_t> _stream_sent{0};
+  std::atomic<std::uint64_t> _stream_recv{0};
 
   // The media egress gate: replaced whole under _media_gate_mu, and copied once per fanned frame so
   // the per-receiver loop (and its socket writes) runs without the lock. Null = no gate.
