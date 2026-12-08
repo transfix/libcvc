@@ -2717,6 +2717,7 @@ CVC_ARI_NOINLINE void table_keys(Ctx &ctx, const YAML::Node &n, const std::strin
             flag(n, "resizable", true));
   w.label = label;
   parse_borders(n["borders"], w.layout);
+  w.layout.fill = flag(n, "fill"); // the rest of its window, both ways
   if (!has(n, "rows"))
     ctx.warn(name + " has no rows: — it draws its header alone");
   if (has(n, "select") || has(n, "selection") || has(n, "on_select") || has(n, "on_activate") ||

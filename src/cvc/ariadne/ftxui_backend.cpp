@@ -238,6 +238,36 @@ fx::Decorator layout_box(fx::Box &box) {
   return [&box](fx::Element e) { return std::make_shared<LayoutBox>(std::move(e), box); };
 }
 
+// A cell of a table that fills its window (Layout::fill): `least` cells wide whatever its content
+// (what runs past its column is cut, as fx::size(WIDTH, EQUAL) cuts it), and growing by `grow`
+// with the table's room. FTXUI's gridbox gives a column the least grow of its cells, and shares
+// the width past the columns' out in proportion to it.
+class FillCell : public fx::Node {
+public:
+  FillCell(fx::Element child, int least, int grow)
+      : fx::Node(fx::Elements{std::move(child)}), least_(least), grow_(grow) {}
+
+  void ComputeRequirement() override {
+    children_[0]->ComputeRequirement();
+    requirement_ = children_[0]->requirement();
+    requirement_.min_x = least_;
+    requirement_.flex_grow_x = grow_;
+    requirement_.flex_shrink_x = 0;
+  }
+
+  void SetBox(fx::Box box) override {
+    fx::Node::SetBox(box);
+    children_[0]->SetBox(box);
+  }
+
+private:
+  int least_, grow_;
+};
+
+fx::Element fill_cell(fx::Element e, int least, int grow) {
+  return std::make_shared<FillCell>(std::move(e), least, grow);
+}
+
 // §5.20 where a rich text's links are on the screen, as of the frame last drawn: each piece of a
 // link (one a line, for a link that wraps) and its cells. The hit-test reads it (Impl::link_at).
 struct RichHits {
@@ -1100,6 +1130,7 @@ struct FtxuiBackend::Impl {
   std::vector<float> pending_columns;
   bool have_columns = false;
   std::vector<float> last_columns;
+  int last_fit_rows = -1; // grid_fit_rows: the last grid's, -1 when it does not fill
   int term_w = 80, term_h = 24;
 
   // ---- across frames ---------------------------------------------------------------------------
@@ -1245,6 +1276,10 @@ struct FtxuiBackend::Impl {
     std::vector<int> size;
     std::vector<bool> fixed;
     bool seeded = false;
+    // A table that fills its window (Layout::fill): its columns are `size` (else `authored`) at
+    // the least, and grow in proportion to it with the table's room.
+    bool fill = false;
+    std::vector<int> authored; // each column's authored width in cells, 0 for none
   };
   struct SeamDrag {
     bool active = false;
@@ -1253,6 +1288,10 @@ struct FtxuiBackend::Impl {
     bool rows = true;
     int origin = 0;     // pointer row / column when the drag began
     int a0 = 0, b0 = 0; // the two tracks' sizes then
+    // Drawn cells per cell of size: a filling table draws its columns wider than their sizes, so
+    // a drag of the seam by d cells moves d / scale of size between them, and the seam follows
+    // the pointer.
+    float scale = 1.0f;
   };
 
   std::string focused;
@@ -2697,12 +2736,20 @@ struct FtxuiBackend::Impl {
                       b = static_cast<std::size_t>(sm.index);
     if (b >= gs.size.size())
       return;
+    // A filling table's two columns keep their least widths (authored, else as drawn) and share
+    // the drag in proportion to how much wider than those they are drawn.
+    const int drawn = drawn_size(sm, static_cast<int>(a)) + drawn_size(sm, static_cast<int>(b));
     for (std::size_t t : {a, b})
       if (!gs.fixed[t]) {
-        gs.size[t] = drawn_size(sm, static_cast<int>(t));
+        gs.size[t] = gs.fill && t < gs.authored.size() && gs.authored[t] > 0
+                         ? gs.authored[t]
+                         : drawn_size(sm, static_cast<int>(t));
         gs.fixed[t] = true;
       }
     seam_drag = SeamDrag{true, sm.sizes, sm.index, sm.rows, at, gs.size[a], gs.size[b]};
+    if (gs.fill && gs.size[a] + gs.size[b] > 0)
+      seam_drag.scale =
+          std::max(1.0f, static_cast<float>(drawn) / static_cast<float>(gs.size[a] + gs.size[b]));
   }
   void drag_seam(int at) {
     GridSizes &gs = grid_sizes[seam_drag.sizes];
@@ -2711,7 +2758,9 @@ struct FtxuiBackend::Impl {
     if (b >= gs.size.size())
       return;
     const int total = seam_drag.a0 + seam_drag.b0;
-    const int na = std::clamp(seam_drag.a0 + (at - seam_drag.origin), 1, std::max(1, total - 1));
+    const int moved =
+        static_cast<int>(std::lround(static_cast<float>(at - seam_drag.origin) / seam_drag.scale));
+    const int na = std::clamp(seam_drag.a0 + moved, 1, std::max(1, total - 1));
     gs.size[a] = na;
     gs.size[b] = std::max(1, total - na);
   }
@@ -3857,6 +3906,7 @@ void FtxuiBackend::end_grid() {
     return;
   }
   m.last_tracks.clear();
+  m.last_fit_rows = -1;
 
   // A table: cells flow row-major into col_widths.size() columns (one per cell for a bare
   // horizontal layout, one column for a bare grid). px tracks fix a width, percent tracks stretch.
@@ -3898,6 +3948,31 @@ void FtxuiBackend::end_grid() {
     }
     report(m.last_columns);
   }
+  // Layout::fill across: each column with a width is that wide at the least (the user's, else the
+  // authored px) and grows with the table's room in proportion to it, unless the table has "N%"
+  // columns, which take the spare width as they always do. A column with no width keeps its
+  // content's.
+  bool fill_w = L.fill;
+  for (const Track &t : L.col_widths)
+    if (t.unit == Unit::Percent)
+      fill_w = false;
+  std::vector<int> least(static_cast<std::size_t>(cols), 0);
+  if (fill_w)
+    for (int c = 0; c < cols; ++c) {
+      const std::size_t k = static_cast<std::size_t>(c);
+      if (k < L.col_widths.size() && L.col_widths[k].unit == Unit::Px)
+        least[k] = std::max(1, m.px_to_cols(L.col_widths[k].value));
+      if (cs) {
+        cs->fill = true;
+        cs->authored.resize(static_cast<std::size_t>(cols), 0);
+        cs->authored[k] = least[k];
+        if (cs->fixed[k])
+          least[k] = cs->size[k];
+      }
+    }
+  else if (cs)
+    cs->fill = false;
+  constexpr int kAnyGrow = 1 << 20; // a rule's: the column grows by its cells', the least
   std::vector<fx::Elements> lines;
   for (int r = 0; r < rows; ++r) {
     if (inner && r > 0) {
@@ -3905,7 +3980,9 @@ void FtxuiBackend::end_grid() {
       for (int c = 0; c < cols; ++c) {
         if (c > 0)
           rule.push_back(fx::separator() | tint);
-        rule.push_back(fx::separator() | tint);
+        rule.push_back(fill_w && least[static_cast<std::size_t>(c)] > 0
+                           ? fill_cell(fx::separator() | tint, 0, kAnyGrow)
+                           : fx::separator() | tint);
       }
       lines.push_back(std::move(rule));
     }
@@ -3917,7 +3994,10 @@ void FtxuiBackend::end_grid() {
       fx::Element cell = i < n ? cells[static_cast<std::size_t>(i)] : fx::emptyElement();
       if (lit)
         cell = cell | fx::inverted;
-      if (cs && cs->fixed[static_cast<std::size_t>(c)]) {
+      if (fill_w && least[static_cast<std::size_t>(c)] > 0) {
+        const int w = least[static_cast<std::size_t>(c)];
+        cell = fill_cell(std::move(cell), w, w);
+      } else if (cs && cs->fixed[static_cast<std::size_t>(c)]) {
         cell = cell | fx::size(fx::WIDTH, fx::EQUAL, cs->size[static_cast<std::size_t>(c)]);
       } else if (c < static_cast<int>(L.col_widths.size())) {
         const Track &t = L.col_widths[static_cast<std::size_t>(c)];
@@ -3932,6 +4012,8 @@ void FtxuiBackend::end_grid() {
                                m.px_to_rows(L.row_heights[static_cast<std::size_t>(r)].value));
       if (r == 0 && cs) // a column's drawn width, for the drag that fixes it
         cell = cell | fx::reflect(m.boxes["col|" + key + "#" + std::to_string(c)]);
+      if (L.fill && c == 0 && r < 2) // the header's height and a row's, for the rows that fit
+        cell = cell | layout_box(m.boxes[(r == 0 ? "fhead|" : "frow|") + gid]);
       if (c > 0 && (inner || resizable)) {
         fx::Element sep = inner ? fx::separator() : fx::separatorEmpty();
         line.push_back(resizable
@@ -3944,10 +4026,42 @@ void FtxuiBackend::end_grid() {
     lines.push_back(std::move(line));
   }
   fx::Element box = lines.empty() ? fx::emptyElement() : fx::gridbox(std::move(lines));
+  // Layout::fill down: in a window with a height of its own (authored, the user's, maximized), the
+  // rows' area runs down to what the window draws after the table, blank past the last row, and
+  // the rows that fit there are reported (grid_fit_rows). Measured on the frame before, as a text
+  // view's fill is under ImGui: where the table starts in the window's body, what the body has
+  // after it (its content's height, not its box, which a frame stretches to the view), and the
+  // view's height. In a window that fits its content there is no more room: 0.
+  if (L.fill) {
+    const auto wi = m.windows.find(win);
+    const bool own_h = wi != m.windows.end() && (wi->second.maximized || wi->second.h > 0);
+    const auto at = [&](const std::string &k) -> const fx::Box * {
+      const auto it = m.boxes.find(k);
+      return it == m.boxes.end() ? nullptr : &it->second;
+    };
+    const fx::Box *g = at("fgrid|" + gid), *body = at("wbody|" + win), *view = at("wview|" + win),
+                  *head = at("fhead|" + gid), *row = at("frow|" + gid);
+    if (!own_h) {
+      m.last_fit_rows = 0;
+    } else if (g && body && view && head && wi->second.content_h > 0) {
+      const int top = g->y_min - body->y_min;
+      const int below = (body->y_min + wi->second.content_h - 1) - g->y_max;
+      // The grid's own height, inside any frame: the frame's lines are above `g` and in `below`.
+      const int room = (view->y_max - view->y_min + 1) - top - std::max(0, below);
+      const int head_h = std::max(1, head->y_max - head->y_min + 1);
+      const int row_h = (row ? std::max(1, row->y_max - row->y_min + 1) : 1) + (inner ? 1 : 0);
+      m.last_fit_rows = std::max(0, (room - head_h) / row_h);
+      if (room > 0)
+        box = box | fx::size(fx::HEIGHT, fx::GREATER_THAN, room);
+    } // else not laid out yet: the next frame measures it (-1, nothing reported)
+    box = box | layout_box(m.boxes["fgrid|" + gid]);
+  }
   if (outer)
     box = box | frame;
   m.add(box);
 }
+
+int FtxuiBackend::grid_fit_rows() const { return m_->last_fit_rows; }
 
 // ---- disabled / tooltip / pointer queries
 // ---------------------------------------------------------
@@ -6228,6 +6342,7 @@ void FtxuiBackend::seed_grid_tracks(const std::vector<float> &) {}
 std::vector<float> FtxuiBackend::grid_tracks() const { return {}; }
 void FtxuiBackend::seed_grid_columns(const std::vector<float> &) {}
 std::vector<float> FtxuiBackend::grid_columns() const { return {}; }
+int FtxuiBackend::grid_fit_rows() const { return -1; }
 void FtxuiBackend::begin_disabled() {}
 void FtxuiBackend::end_disabled() {}
 void FtxuiBackend::set_tooltip(const char *) {}
