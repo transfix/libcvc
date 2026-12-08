@@ -34,6 +34,7 @@
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_generated_world.h>
 #include <cvc/ariadne/uri.h>
+#include <cvc/ariadne/web_loading.h> // report_loading: the first world's steps
 #include <cvc/core/app.h>
 #include <cvc/core/types.h>          // CVC_VERSION_STRING
 #include <cvc/model/model_file_io.h> // can_write_model_to_memory
@@ -524,6 +525,20 @@ std::optional<world::world_spec> document_world_spec(cvc::app &app, const SceneN
   return std::nullopt;
 }
 
+namespace {
+// generate_world a step at a time (as the generated_world node's job steps it), each step told to
+// a browser page's loading screen (report_loading): a document's first world is made while it
+// loads, on a browser's one thread for seconds. The same world as generate_world's.
+world::generated_world generate_reported(cvc::app &app, const world::generated_world_params &p,
+                                         const world::building_library *library) {
+  world::world_builder b(app, p, library);
+  while (!b.step(std::size_t(1) << 14))
+    report_loading(app, std::string("Generating the world: ") + b.phase() + " (" +
+                            std::to_string(int(100.0 * b.progress())) + "%)");
+  return b.take();
+}
+} // namespace
+
 std::shared_ptr<world::generated_world>
 first_generated_world(cvc::app &app, const GeneratedWorldKeys &k, const SceneNode &n,
                       world::generated_world_params &p, GeneratedWorldIdentity &id,
@@ -533,7 +548,7 @@ first_generated_world(cvc::app &app, const GeneratedWorldKeys &k, const SceneNod
     ResolvedFile f;
     const world::building_library *library = nullptr;
     const world::generated_world_params made = id.params_of(s, f, &library);
-    auto w = std::make_shared<world::generated_world>(world::generate_world(app, made, library));
+    auto w = std::make_shared<world::generated_world>(generate_reported(app, made, library));
     id.shown(app, k, s, world::world_digest(*w));
     return w;
   } catch (const std::exception &e) {
@@ -554,7 +569,7 @@ first_generated_world(cvc::app &app, const GeneratedWorldKeys &k, const SceneNod
   ResolvedFile f;
   const world::building_library *library = nullptr;
   const world::generated_world_params made = id.params_of(s, f, &library);
-  auto w = std::make_shared<world::generated_world>(world::generate_world(app, made, library));
+  auto w = std::make_shared<world::generated_world>(generate_reported(app, made, library));
   id.shown(app, k, s, world::world_digest(*w));
   return w;
 }

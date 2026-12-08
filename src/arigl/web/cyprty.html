@@ -198,6 +198,17 @@
     setStatus: t => { if (t) statusEl.textContent = t; },
     onRuntimeInitialized() {
       console.info('cyprty: runtime initialized; relay =', RELAY);
+      // The loading screen stays while the roster loads, saying what the load is doing
+      // (ariadneLoading), until its first frame is drawn (ariadneRunning).
+      statusEl.textContent = 'Starting…';
+    },
+    // While the document loads (cvc/ariadne/web_loading.h): the step it is on.
+    ariadneLoading(text) {
+      document.getElementById('overlay').classList.remove('hidden');
+      statusEl.textContent = text;
+    },
+    // Its first frame is drawn (cvc/ariadne/web_document.h): the loading screen goes.
+    ariadneRunning() {
       document.getElementById('overlay').classList.add('hidden');
       canvas.focus();
     },

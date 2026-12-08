@@ -16,6 +16,7 @@
 #include <cvc/ariadne/scene_wind.h>     // the scene's one wind (O14)
 #include <cvc/ariadne/scene_world.h>    // the scene's world: physics and bodies (core)
 #include <cvc/ariadne/uri.h> // §13.4 resolve a node source: URI to a local path (temp-file bridge)
+#include <cvc/ariadne/web_loading.h>    // report_loading: a page's loading screen
 #include <cvc/ariadne/world_vehicles.h> // its vehicles: their intents key
 #include <cvc/core/app.h>
 #include <cvc/core/scene_clocks.h> // a mounted scene's own clock (ARIADNE_SHELL.md 4.4)
@@ -2312,6 +2313,8 @@ RealizedScene realize_scene(SceneGraph &sg, const cvc::ariadne::Scene &scene,
     present.insert(kv.first);
   std::vector<pending_body> bodies;
   for (const auto &n : scene.nodes) {
+    // A browser page's loading screen names the node being made (a world's own steps say more).
+    cvc::ariadne::report_loading(sg.appContext(), "Building the scene: " + n.id);
     realize_node(sg, n, bind_prefix, out, /*parent=*/nullptr, bodies, opts, warnings, scene.assets);
     if (n.repeat.empty()) // a repeat: template's copies are created as they are made
       out.created.push_back(n.id);
@@ -2329,6 +2332,7 @@ RealizedScene realize_scene(SceneGraph &sg, const cvc::ariadne::Scene &scene,
   // with worlds (`world:` on its nodes) has one too: it keeps the worlds that are off out, and
   // writes the scene.world keys their nodes' visible: follow.
   if (scene.physics.present || !bodies.empty() || cvc::ariadne::scene_has_world(scene)) {
+    cvc::ariadne::report_loading(sg.appContext(), "Building the scene: its physics");
     realize_physics(sg, scene, bodies, out,
                     opts.physics_key.empty()
                         ? std::string()
@@ -2346,6 +2350,7 @@ RealizedScene realize_scene(SceneGraph &sg, const cvc::ariadne::Scene &scene,
       if (cvc::ariadne::WorldVehicles *v = out.world->vehicles()) {
         v->set_intents_key(cvc::ariadne::resolve_bind(bind_prefix, scene.vehicle_intents));
         v->set_poses_key(cvc::ariadne::resolve_bind(bind_prefix, scene.vehicle_poses));
+        cvc::ariadne::report_loading(sg.appContext(), "Building the scene: its vehicles");
         v->spawn_starts(scene.vehicle_starts, warnings);
       }
       out.world->bind_wind(scene, bind_prefix); // the scene's wind pushes its bodies (O14)

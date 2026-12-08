@@ -95,6 +95,7 @@
 #include <cvc/ariadne/uri.h>            // register_cvc_uri_handler: the Network cache window
 #include <cvc/ariadne/uri_http_cache.h> // has_http_cache: Settings > Network cache...
 #include <cvc/ariadne/web_document.h>   // arigl-web: a document named by URL
+#include <cvc/ariadne/web_loading.h>    // the page's loading screen while a document loads
 #include <cvc/core/app.h>
 #include <cvc/core/process.h> // self_path: the examples' catalog beside arigl (--shell)
 #include <cvc/media/player.h> // cvcMedia's FFmpeg + SDL3 player for video: / audio:
@@ -176,6 +177,27 @@ EM_ASYNC_JS(void, arigl_wait_frame, (), {
     };
     timer = setTimeout(go, 100);
     requestAnimationFrame(go);
+  });
+});
+// The page's loading screen's yield while a document loads (cvc/ariadne/web_loading.h): back once
+// the page has drawn its next frame, so the status it was just given is on the screen (a timer
+// after the animation frame: resumed in the animation frame itself, the load would run on before
+// the browser painted); after 100 ms where no frame comes; at once in a hidden tab, which draws
+// none.
+EM_ASYNC_JS(void, arigl_let_page_draw, (), {
+  if (typeof document !== 'undefined' && document.hidden)
+    return;
+  await new Promise(function(resolve) {
+    var done = false, timer = 0;
+    var go = function() {
+      if (done)
+        return;
+      done = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    timer = setTimeout(go, 100);
+    requestAnimationFrame(function() { setTimeout(go, 0); });
   });
 });
 // clang-format on
@@ -2451,6 +2473,11 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
   ari::apply_exec_policy(app, o); // --exec-policy, before anything builds the scheduler
   setup_media(app, o);
   set_log_verbosity(app);
+#ifdef __EMSCRIPTEN__
+  // The browser page's loading screen (web_loading.h): a load's steps go to it, and the load yields
+  // to the page now and then so that it draws them, not a blank canvas for many seconds.
+  ari::set_loading_yield(app, [] { arigl_let_page_draw(); });
+#endif
   cvc::gl::SceneGraph sg(app, o.prefix.empty() ? kDefaultPrefix : o.prefix);
   // The viewer is "main", as the shared components expect: camera_controls binds
   // viewers.main.camera.settings.*.
@@ -2604,7 +2631,15 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
   // What follows the load: check's status, snapshot's frames, or run's loop. A Python
   // program's host.run() runs it too.
   const auto after_load = [&]() -> int {
-    ari::report_running(); // the browser shell takes its loading screen down
+    // The browser shell takes its loading screen down once the document's first frame is drawn
+    // (run's loop, below): until then its canvas has nothing on it. The others draw none there.
+    bool drawn = false;
+    if (o.command != "run")
+      ari::report_running();
+    else { // the first frame (its draw compiles the scene's shaders) is the screen's last step
+      const ari::loading_scope loading(app);
+      ari::report_loading(app, "Starting the scene...");
+    }
     // The rich scene panels (scene_panel / stage_lighting_panel / scene_menu), for a document that
     // uses them rather than the declarative components, and Settings' scene_settings. They need the
     // realized lighting rig, so a document loaded later registers them again.
@@ -2625,6 +2660,10 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       if (gallery_next.empty())
         return;
       const std::string next = std::exchange(gallery_next, std::string());
+      // The page's loading screen again over the last document's frame, until the next one draws.
+      const ari::loading_scope loading(app);
+      ari::report_loading(app, "Loading " + std::filesystem::path(next).stem().string() + "...");
+      drawn = false;
       rt.app_runtime().set_host_menus(host_menus(next));
       rt.app_runtime().set_document_args({}, "arigl run " + next);
       try {
@@ -2634,6 +2673,7 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       } catch (const std::exception &e) {
         std::fprintf(stderr, "arigl: %s\n", e.what());
       }
+      ari::report_loading(app, "Starting the scene...");
     };
     if (o.command == "check")
       return rt.app_runtime().exit_code(); // an init: that called (quit code)
@@ -2776,6 +2816,8 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       // frame (arigl_wait_frame): the display paces the loop. FrameYield::App above keeps VTK from
       // yielding twice.
       rt.step(1.0 / fps);
+      if (!std::exchange(drawn, true))
+        ari::report_running(); // the document's first frame is on the canvas
       print_warnings(rt.take_warnings());
       switch_document();
 #ifndef __EMSCRIPTEN_PTHREADS__
@@ -2788,6 +2830,8 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
 #else
       const auto start = std::chrono::steady_clock::now();
       rt.step(1.0 / fps);
+      if (!std::exchange(drawn, true))
+        ari::report_running(); // a no-op natively, as the browser's above
       print_warnings(rt.take_warnings());
       switch_document();
       std::this_thread::sleep_until(start + period);

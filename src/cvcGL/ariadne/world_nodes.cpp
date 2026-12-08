@@ -48,6 +48,7 @@
 #include <cvc/ariadne/shown_clock.h>   // the time the scene is drawn at (OW5q)
 #include <cvc/ariadne/uri.h>
 #include <cvc/ariadne/value.h>
+#include <cvc/ariadne/web_loading.h> // report_loading: the first world's steps, while it loads
 #include <cvc/ariadne/world_model_packages.h> // a themed world's packages, fetched
 #include <cvc/core/app.h>
 #include <cvc/core/scene_clocks.h> // a mounted scene's own clock (ARIADNE_SHELL.md 4.4)
@@ -1552,8 +1553,12 @@ std::shared_ptr<GraphicsNode> realize_generated_world(SceneGraph &sg, const ari:
   rt->terrain = tnode;
   { // the ground's texture and the water's, in the colour mode (the water colour mode paints both),
     // and the first world into the scene, all of it now
+    // A browser page's loading screen says how far each step is (report_loading): on a browser's
+    // one thread the painting, the bundle and the install take seconds.
     world::surface_painter painter(*rt->w, world::surface_color(rt->color), rt->texture_size);
-    painter.step(0);
+    while (!painter.step(std::size_t(1) << 18))
+      ari::report_loading(app, "Painting the world's ground (" +
+                                   std::to_string(int(100.0 * painter.progress())) + "%)");
     auto first = std::make_shared<WorldJob>();
     first->world = rt->w;
     first->color = rt->color;
@@ -1561,13 +1566,19 @@ std::shared_ptr<GraphicsNode> realize_generated_world(SceneGraph &sg, const ari:
     first->texture_w = first->texture_h = rt->texture_size;
     first->water = painter.take_water();
     try { // its dataset: the world as its bundle, its ground this texture when it can be
-      if (cvc::can_write_model_to_memory(".glb"))
+      if (cvc::can_write_model_to_memory(".glb")) {
+        ari::report_loading(app, "Packing the world");
         first->bundle = generated_world_bundle_of(app, *first, rt->texture_size);
+      }
     } catch (const std::exception &e) {
       first->bundle_error = e.what();
     }
     begin_world_install(*rt, first);
-    while (!put_world_step(*rt, 1e9)) {
+    while (!put_world_step(*rt, 50.0)) {
+      const WorldInstall &wi = *rt->install;
+      ari::report_loading(
+          app, "Putting the world in the scene (" +
+                   std::to_string(100 * wi.done / std::max<std::size_t>(1, wi.total)) + "%)");
     }
     rt->install.reset();
   }
