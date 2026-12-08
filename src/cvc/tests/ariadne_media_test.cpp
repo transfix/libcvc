@@ -267,27 +267,29 @@ TEST(MediaFit, APictureDownscaledByTheFitScaleFitsToTheSameRaster) {
   const cvc::image src = a.resized(2048, 1536, cvc::image::resize_filter::box);
   const cvc::image tall = a.resized(1152, 2048, cvc::image::resize_filter::box);
   int checked = 0;
-  for (const cvc::image *s : {&src, &tall})
-    for (const auto &[bw, bh] :
-         {std::pair{360, 270}, {480, 270}, {300, 300}, {1600, 1000}, {48, 48}, {640, 120}})
-      for (const media::Fit fit : {media::Fit::Contain, media::Fit::Cover, media::Fit::Fill}) {
-        const double k = media::fit_scale(s->width(), s->height(), bw, bh, fit);
-        ASSERT_GT(k, 0.0);
-        ASSERT_LE(k, 1.0);
-        const cvc::image whole = media::fit_image(*s, bw, bh, fit, media::Shape::Rect);
-        if (k > 0.7)
-          continue; // the copy would not be much smaller: the worker makes none
-        const int w = std::min(s->width(), int(std::ceil(s->width() * k * 1.01)) + 2);
-        const int h = std::min(s->height(), int(std::ceil(s->height() * k * 1.01)) + 2);
-        const cvc::image copy = media::fit_image(s->resized(w, h, cvc::image::resize_filter::box),
-                                                 bw, bh, fit, media::Shape::Rect);
-        EXPECT_EQ(copy.width(), whole.width())
-            << s->width() << " " << bw << "x" << bh << " " << static_cast<int>(fit);
-        EXPECT_EQ(copy.height(), whole.height())
-            << s->width() << " " << bw << "x" << bh << " " << static_cast<int>(fit);
-        ++checked;
-      }
-  EXPECT_GT(checked, 20);
+  // At a 1x screen's scale and a 2x screen's (ImageRequest::scale).
+  for (const double sc : {1.0, 2.0})
+    for (const cvc::image *s : {&src, &tall})
+      for (const auto &[bw, bh] :
+           {std::pair{360, 270}, {480, 270}, {300, 300}, {1600, 1000}, {48, 48}, {640, 120}})
+        for (const media::Fit fit : {media::Fit::Contain, media::Fit::Cover, media::Fit::Fill}) {
+          const double k = media::fit_scale(s->width(), s->height(), bw, bh, fit, sc);
+          ASSERT_GT(k, 0.0);
+          ASSERT_LE(k, 1.0);
+          const cvc::image whole = media::fit_image(*s, bw, bh, fit, media::Shape::Rect, sc);
+          if (k > 0.7)
+            continue; // the copy would not be much smaller: the worker makes none
+          const int w = std::min(s->width(), int(std::ceil(s->width() * k * 1.01)) + 2);
+          const int h = std::min(s->height(), int(std::ceil(s->height() * k * 1.01)) + 2);
+          const cvc::image copy = media::fit_image(s->resized(w, h, cvc::image::resize_filter::box),
+                                                   bw, bh, fit, media::Shape::Rect, sc);
+          EXPECT_EQ(copy.width(), whole.width())
+              << sc << " " << s->width() << " " << bw << "x" << bh << " " << static_cast<int>(fit);
+          EXPECT_EQ(copy.height(), whole.height())
+              << sc << " " << s->width() << " " << bw << "x" << bh << " " << static_cast<int>(fit);
+          ++checked;
+        }
+  EXPECT_GT(checked, 40);
   // A box the picture doesn't fill: not downscaled at all.
   EXPECT_EQ(media::fit_scale(100, 80, 400, 300, media::Fit::Cover), 1.0);
   EXPECT_EQ(media::fit_scale(100, 80, 400, 0, media::Fit::Contain), 1.0);

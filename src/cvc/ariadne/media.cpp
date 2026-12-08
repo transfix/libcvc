@@ -838,9 +838,9 @@ struct ImageCache::Impl {
       ht = std::max(1, static_cast<int>(std::lround(ht * k)));
     }
     const ImageRequest &r = v->req;
-    const double k =
-        r.h > 0 ? std::max(fit_scale(w, ht, r.w, r.h, r.fit), fit_scale(ht, w, r.w, r.h, r.fit))
-                : 1.0;
+    const double k = r.h > 0 ? std::max(fit_scale(w, ht, r.w, r.h, r.fit, r.scale),
+                                        fit_scale(ht, w, r.w, r.h, r.fit, r.scale))
+                             : 1.0;
     if (!cvc_image_decode_start(reinterpret_cast<const unsigned char *>(bytes.data()),
                                 static_cast<int>(bytes.size()), type.c_str(), h.width, h.height,
                                 lim.max_image_px, k, d.get())) {
@@ -927,7 +927,7 @@ struct ImageCache::Impl {
     }
     for (const auto &w : waiting) {
       const ImageRequest &r = w->req;
-      const double k = fit_scale(img.width(), img.height(), r.w, r.h, r.fit);
+      const double k = fit_scale(img.width(), img.height(), r.w, r.h, r.fit, r.scale);
       // (Not `small`: Windows' rpcndr.h defines it.)
       const bool from_box = !box.empty() && frames.empty() && r.h > 0 &&
                             box.width() >= std::ceil(img.width() * k) + 1 &&
