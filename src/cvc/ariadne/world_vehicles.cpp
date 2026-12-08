@@ -2918,7 +2918,7 @@ struct WorldVehicles::impl {
   }
 
   // Each fleet's poses (poses()) and its counts: vehicles.fleets.names, and
-  // vehicles.fleets.<name>.{count, placed, arrived, teams, status, seed, tick, bounds, ...}.
+  // vehicles.fleets.<name>.{ids, count, placed, arrived, teams, status, seed, tick, bounds, ...}.
   // `with_keys`: the fleets' keys too (the world's telemetry rate, or the entities changed); the
   // pose book every call, since views draw from it.
   void publish_groups(bool with_keys = true) {
@@ -2938,10 +2938,12 @@ struct WorldVehicles::impl {
       auto fp = std::make_shared<fleet_poses>();
       fp->tick = tick;
       int count = 0, placed = 0, arrived = 0;
+      std::vector<std::pair<int, std::uint64_t>> members; // (member, id)
       for (const entity &e : ents) {
         if (e.group != static_cast<int>(gi))
           continue;
         ++count;
+        members.emplace_back(e.member, e.id);
         const fleet *f = fleet_of(e);
         const int i = index(e);
         if (!f || i < 0)
@@ -2987,6 +2989,13 @@ struct WorldVehicles::impl {
       put(at + "bounds", placed ? num(now.min_x) + "," + num(now.min_y) + "," + num(now.max_x) +
                                       "," + num(now.max_y)
                                 : std::string());
+      // Its vehicles' ids in member order: what a panel steps through (a chase camera's next), an
+      // id not being its member's place once the fleet has shrunk and grown again.
+      std::sort(members.begin(), members.end());
+      std::string ids;
+      for (const auto &m : members)
+        ids += (ids.empty() ? "" : ",") + std::to_string(m.second);
+      put(at + "ids", ids);
       put(at + "count", std::to_string(count));
       put(at + "placed", std::to_string(placed));
       put(at + "arrived", std::to_string(arrived));

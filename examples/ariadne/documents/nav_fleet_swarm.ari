@@ -22,7 +22,8 @@
 # them on worker threads where there are threads (natively, and in a browser built with them),
 # and about 40 is where its step starts to cost the frame. A Jolt vehicle that rolls stays on its
 # side or roof until Restart; Righting sets it back on its wheels after 2 s there. Drag to orbit,
-# the wheel to zoom; Overhead (H) puts the camera back above the world, Chase follows a vehicle.
+# the wheel to zoom; Overhead (H) puts the camera back above the world, Chase (C) follows a
+# vehicle, and Prev and Next (PageUp, PageDown) step it along the fleet to the one before or after.
 # The panel's fps is the frame rate (quality.frame_ms).
 #
 # Run (the Humvee model and the trained policy come from cvcpkg.org; without the network the
@@ -97,6 +98,7 @@ functions: |
     (let ((far (if (= (sv "scene.world.source") "blocks") "490" "610")))
     (begin
       (state-set "viewers.main.camera.track.target" "")
+      (state-set "ui.chase_label" "")
       (state-set "viewers.main.camera.mode" "0")
       (state-set "viewers.main.camera.orbit.center.x" "0")
       (state-set "viewers.main.camera.orbit.center.y" "0")
@@ -132,15 +134,42 @@ functions: |
   (defun move-rallies (k)
     (begin (set-rally 0 k) (set-rally 1 k) (set-rally 2 k)
            (set-rally 3 k) (set-rally 4 k) (set-rally 5 k)))
-  ; The chase camera behind the fleet's first vehicle (its own node while it is followed).
-  (defun chase ()
+  ; The fleet's vehicles' ids in member order (an id is not its place once the fleet has shrunk
+  ; and grown again).
+  (defun fleet-ids ()
+    (let ((s (sv "vehicles.fleets.swarm.ids"))) (if (= s "") (list) (string.split s ","))))
+  ; Where s is in l (-1 when it is not there).
+  (defun index-in (l s)
+    (let ((i 0) (at -1))
+      (begin
+        (for x l (begin (if (= at -1) (if (= x s) (set at i))) (set i (+ i 1))))
+        at)))
+  ; The id d vehicles along the fleet from the one chased (round its end); d = 0: that one, or the
+  ; fleet's first when it is gone.
+  (defun chase-step (d)
+    (let ((ids (fleet-ids)))
+      (if (= (length ids) 0) "1"
+          (let ((i (index-in ids (sv "ui.chase_id"))) (n (length ids)))
+            (if (< i 0) (nth ids 0) (nth ids (% (+ i d n) n)))))))
+  ; The panel's line for the vehicle chased: its place in the fleet.
+  (defun chase-label (id ids)
+    (let ((i (index-in ids id)))
+      (if (< i 0) "" (str-concat (str (+ 1 i)) " of " (str (length ids))))))
+  ; The chase camera behind vehicle `id` (its own node while it is followed).
+  (defun chase-to (id)
     (begin
-      (state-set "viewers.main.camera.track.target" "vehicle_1")
+      (state-set "ui.chase_id" id)
+      (state-set "ui.chase_label" (chase-label id (fleet-ids)))
+      (state-set "viewers.main.camera.track.target" (str-concat "vehicle_" id))
       (state-set "viewers.main.camera.track.back" "22")
       (state-set "viewers.main.camera.track.height" "12")
       (state-set "viewers.main.camera.track.look_ahead" "8")
       (state-set "viewers.main.camera.track.min_speed" "0.5")
       (state-set "viewers.main.camera.mode" "2")))
+  ; Chase the vehicle chased last (the fleet's first to begin with); the next or the one before.
+  (defun chase () (chase-to (chase-step 0)))
+  (defun chase-next () (chase-to (chase-step 1)))
+  (defun chase-prev () (chase-to (chase-step -1)))
 
 init: |
   (begin
@@ -153,6 +182,8 @@ init: |
                (str (math.min 300.0 (math.max 10.0 (if (= (sv "args.swap") "") 60.0 (num "args.swap"))))))
     (state-set "ui.world_was" "")
     (state-set "ui.beacons" "1")
+    (state-set "ui.chase_id" "")
+    (state-set "ui.chase_label" "")
     (if (not (arg-on "ui")) (state-set "tree.fleet_panel.open" "0")))
 
 on_tick: |
@@ -168,6 +199,13 @@ on_tick: |
                  (state-set "ui.rally_k" "")
                  (overhead)))
       (if (= (% n 30) 0) (state-set "ui.drives" (drives)))
+      ; While the camera chases: a vehicle the fleet no longer has (Vehicles took it off) gives way
+      ; to the fleet's first, and the panel's place in the fleet keeps up with its size.
+      (if (and (= (% n 30) 15) (!= (sv "viewers.main.camera.track.target") ""))
+          (let ((ids (fleet-ids)))
+            (if (< (index-in ids (sv "ui.chase_id")) 0)
+                (if (> (length ids) 0) (chase))
+                (state-set "ui.chase_label" (chase-label (sv "ui.chase_id") ids)))))
       (if (= (% n 10) 0) (place-beacons))
       ; Every ui.rally_period seconds of world time (goals swap, 10 s to 5 min) the rally points
       ; swap across the ring, counted from the last swap so a new period doesn't swap at once;
@@ -201,6 +239,18 @@ keys:
     label: The camera above the city
     key: H
     on: (overhead)
+  chase:
+    label: The chase camera behind a vehicle
+    key: C
+    on: (chase)
+  chase_next:
+    label: Chase the fleet's next vehicle
+    key: [PageDown]
+    on: (chase-next)
+  chase_prev:
+    label: Chase the fleet's vehicle before
+    key: [PageUp]
+    on: (chase-prev)
 
 windows:
   - window: Fleet swarm
@@ -297,8 +347,21 @@ windows:
         tooltip: "a new scatter of starts and goals"
       - button: Overhead
         on: (overhead)
-      - button: Chase
-        on: (chase)
+      # The chase camera: behind a vehicle, and along the fleet to the one before or after.
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - button: Chase
+            on: (chase)
+            tooltip: "the camera behind a vehicle (C)"
+          - button: Prev
+            on: (chase-prev)
+            tooltip: "chase the fleet's vehicle before this one (PageUp)"
+          - button: Next
+            on: (chase-next)
+            tooltip: "chase the fleet's next vehicle (PageDown)"
+      - text: "chasing"
+        bind: ui.chase_label
 
 scene:
   chrome: false
