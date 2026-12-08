@@ -608,6 +608,7 @@ set(SOURCE_FILES
   nav/geom_rollout.cpp
   nav/coef_mlp.cpp
   nav/coef_train.cpp
+  nav/coef_train_worlds.cpp
   nav/belief_occupancy.cpp
   nav/belief_material.cpp
   nav/policy_library.cpp
