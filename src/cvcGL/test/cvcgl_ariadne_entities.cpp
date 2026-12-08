@@ -511,6 +511,30 @@ void test_worker() {
   check(w.ww && w.ww->error().empty() && w.ww->steps() > 0, "worker: the holon stepped it");
 }
 
+// A look whose model cannot be read (a browser with no network, a file that is not there) is drawn
+// as the box look's mesh, as while a model loads: the nearest 8 nodes and the rest copies in the
+// layer, not each vehicle a node of its own.
+void test_unreadable_look() {
+  std::printf("unreadable look\n");
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  const fs::path missing =
+      fs::temp_directory_path(ec) / "cvcgl_ariadne_entities_missing" / "no_such_model.obj";
+  fs::remove(missing, ec);
+  world_run w(world_doc({{"city", 40}}, "", "{ file: \"" + missing.generic_string() + "\" }"),
+              false);
+  if (!w.ok || !check(w.settle(40), "unreadable: the view takes all 40"))
+    return;
+  const ari::entity_view_stats s = ari::entity_view_stats_of(w.rs);
+  check(s.meshes == 1 && s.promoted == 8 && own_nodes(w.rs) == 8,
+        "unreadable: the nearest 8 nodes, the rest in the box look's mesh",
+        std::to_string(s.meshes) + " meshes, " + std::to_string(own_nodes(w.rs)) + " nodes");
+  std::size_t n = 0;
+  const bool where = copies_where_entities_are(w, "entities_humvee_lod0", 2.5, &n);
+  check(where && n >= 24, "unreadable: each copy where its vehicle is",
+        std::to_string(n) + " copies");
+}
+
 void test_room() {
   std::printf("room\n");
   using cvc::physics::body_state;
@@ -1086,6 +1110,7 @@ int main() {
   test_of_fleet();
   test_overlays();
   test_worker();
+  test_unreadable_look();
   test_room();
   test_parted();
   test_boats();
