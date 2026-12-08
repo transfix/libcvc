@@ -2719,9 +2719,12 @@ from its own thread:
   exits; nothing checks it, since nothing is kept per thread (S2-Q5's debug assertion would need
   a `thread_local`), and `~exec_pool` asserts that nothing is attached.
 - Which hosts (S2-Q6): Ariadne stays fork-join, since a render must never overlap a pump, and so
-  does `ExecPool.run_all` (below); continuous mode serves C++ embedders now, and then Stage 3's
-  spawn groups and S2c's job groups. A continuous `ExecPool` waits for evidence: `mt.groups` with
-  `pump=continuous` beating fork-join by more than 10% on uneven groups (6.3).
+  does `ExecPool.run_all` by default (below); continuous mode serves C++ embedders now, and then
+  Stage 3's spawn groups and S2c's job groups. A continuous `ExecPool` waited for evidence:
+  `mt.groups` with `pump=continuous` beating fork-join by more than 10% on uneven groups (6.3).
+  S2a's A/B recorded 10.3% (geomean, 18 pairs), so `ExecPool(..., mode="continuous")` is built
+  (S2-Q6's follow-up, below), on this API alone: its batch's thread attaches the pooled groups,
+  services them with `pump_host` and `wait_for_work`, and touches them under `with_group`.
 
 **The app** (`inc/cvc/core/app.h`; Stage 1a; [`docs/APP_API.md`](APP_API.md)):
 - `exec_pool()` builds the app's one pool at its first call, under its own mutex, from the tree
@@ -3257,8 +3260,8 @@ and 9.1).
     key. The rule is per `Exec`: a holder parked for ever on another `Exec` that keeps stepping
     keeps the waiter alive, as a busy sibling does today.
 - **`pycvc.ExecPool(app, threads=None, size=None, prefix="exec_pool", fresh_env=False,
-  idle_timeout=60.0, spawn_groups=0)`** (S1-Q5; built in Stage 1a; `spawn_groups` and
-  `ExecPool.run` in S3b, below; `bindings/pycvc/README.md`):
+  idle_timeout=60.0, spawn_groups=0, mode=None)`** (S1-Q5; built in Stage 1a; `spawn_groups` and
+  `ExecPool.run` in S3b, below; `mode` in S2-Q6's follow-up, below; `bindings/pycvc/README.md`):
   - The app has one pool (`app::exec_pool()`). The first caller that builds it sets its size:
     `threads`, else the tree's `state_exec.threads`. A later different request keeps the built size
     and logs a warning, and `ExecPool.threads` reports the real count.
@@ -3315,6 +3318,58 @@ and 9.1).
     and the Runtime submits to and kills in group 0 between its pumps without its token, which a
     `run_all` drain on another thread would race (S1-Q4: one driver of a scheduler at a time).
     Nothing checks it (the lead's decision in S2b).
+- **Continuous `ExecPool`** (S2-Q6's follow-up: S2a's A/B put continuous pumping 10.3% ahead of
+  fork-join on uneven groups; `Exec::run_batch_continuous` in `pycvc_exec.cpp`). `mode` is `None`,
+  `"fork_join"` or `"continuous"` (`None` is `"fork_join"`, the default; anything else raises
+  `ValueError` before a group is made), fixed for the pool's life (`ExecPool.mode`). The two modes
+  give `run_all` and `run` the same results, the same errors and the same call rules:
+  - **Results and errors.** As fork-join's: program i on pooled `Exec` i % `size`, each pooled
+    `Exec`'s programs one at a time and in order, results in program order, a failing program
+    stopping none of the others, the first failure in program order raised once all have ended,
+    with the same exception and text (`take_outcome` reads both modes' outcomes).
+  - **Pumping.** No rounds. The batch's thread (`run_all`'s) attaches each pooled group and its
+    spawn set's groups to the app's pool (`exec_pool::attach`; it is their attaching thread), so
+    the workers pump each group whenever it has work, and a pooled `Exec` whose program ends
+    starts its next at once. At `threads=0`, in deterministic mode and without threads, every group
+    is caller-pumped: the batch's thread pumps them in `pump_host`. The batch never installs the
+    fork-join batch notifier (`attach` refuses a scheduler that has one), and detaches every group
+    on each way out, before the kernels are waited for and the spawn sets' ended children reaped.
+  - **The batch's loop.** Each turn: start the idle pooled `Exec`s' next programs (under
+    `with_group`), drain group 0, `pump_host` (host bodies, the end marks below, and the
+    caller-pumped groups' pumps), `take_failed`, then look at each program that ended or is due a
+    look; with nothing done, `wait_for_work` until the next look, group 0's wait or the beat (50
+    ms). A program is started, read, killed and reaped only under its group's token.
+  - **Ends.** Each program is submitted with an `on_end` (S3-Q7's hook, called on every end:
+    terminate, fail, kill), which on a worker queues a host entry for the batch's thread
+    (`run_on_host`), so every end wakes the batch, a failure or a kill included (an `on_complete`
+    would miss those, S1.md section 0, item 13); where it runs inline (the batch's own pump or kill)
+    it marks the end directly.
+  - **The idle rule** is `Exec.run`'s, read under the tokens at each look instead of between rounds:
+    running, or work pending (a kernel in flight, a runnable process, a frame waiter, a post or a
+    lock post not applied, a busy child in its spawn set), or its groups' total steps moved since
+    the last look, moves the deadline on; otherwise a program past its limit is killed with
+    "parked with no pending work". A program is looked at at least every `idle_timeout / 4` (1 ms
+    to 1 s), and every program at each wait that ran its whole beat. A process that steps between
+    two looks moves its group's steps, so a program is never killed before its limit, and at most
+    a look's gap after it. The lock rule (9.2) is unchanged.
+  - **Frames.** A process waiting for the next frame is the pool's coarse 1 ms timer (S2-Q4), not
+    a round, so `(await <value>)` loops run on.
+  - **Group 0** is drained by the batch's thread each turn, under its pump owner taken in a try, as
+    fork-join drains it before each round. No wake reaches the batch for a post there (group 0 gets
+    no notifier, and `exec_pool` offers no host wake from another thread), so while group 0 exists
+    the batch waits at most 1 ms after a turn that drained posts, doubling to the beat.
+  - **close()** from another thread sets the batch's flag, then posts a `query` control to each
+    pooled group; it runs in the group's next pump and queues a host entry, which wakes the batch
+    (at `threads=0` the post queues the group for the batch's thread itself). The batch then kills
+    what runs (`the pool was closed`), as fork-join does. From inside the batch it raises, as
+    before.
+  - **Spawn sets** are attached with their pooled group for the whole batch, so a child runs on
+    between its parent's programs while the batch lasts; ended children are reaped at each look and
+    as the batch ends.
+  - `ExecPool.stats()` adds `host_waits` (the continuous batch's `wait_for_work` calls).
+  - `CVC_PYCVC_TEST_POOL_BEAT_MS`, for `test_pycvc_exec_pool.py`'s cm cases only, sets the beat and
+    the 1 s look cap when the pool is made: at an hour, a case that relies on a wake hangs if the
+    wake is lost.
 - **`ExecPool` or several `Exec`s.** Several `Exec`s, each `run()` on a Python thread of its own,
   already run in parallel (Stage 0): each is its own group 0, with its own pid counter and an
   unchrooted context. `ExecPool` is for a batch of independent programs: one call, the GIL
@@ -3468,7 +3523,7 @@ whichever pool pumps it.
 | C++ embedder | make `exec_group`s; `app.exec_pool(opts).pump_all(...)`, or `register_frame_group` and `exec_pump_frame`; or `attach` them and drive them with `pump_host`, `wait_for_work`, `with_group` and `take_failed` (continuous mode, 4.12) | 1a, 2a |
 | Ariadne, several documents | `state_exec.threads: auto` (or `app.exec_pool(opts)` first), `ariadne.exec.isolate_documents: true`, and each frame `drain_begin` / `app.exec_pump_frame()` / `drain_end` (4.12) | 1b |
 | Ariadne, one document | as several documents, plus `ariadne.exec.parallel_actions: k` and `ariadne.exec.spawn_groups: k`, for an isolated `any` document only (4.12); its programs use `spawn-isolated` | 3 |
-| pycvc | `pycvc.ExecPool(app, threads=8).run_all(...)`; several `Exec`s on several threads; `ExecPool(..., spawn_groups=k)` for `spawn-isolated` children (S3b) | 1a (0), 3 |
+| pycvc | `pycvc.ExecPool(app, threads=8).run_all(...)`; several `Exec`s on several threads; `ExecPool(..., spawn_groups=k)` for `spawn-isolated` children (S3b); `ExecPool(..., mode="continuous")` for batches pumped without rounds (S2-Q6's follow-up) | 1a (0), 2, 3 |
 | C++ embedder, isolated children | a `cvc::spawn_set` for the programs' owner (4.12), driven as the host's own groups; its programs use `spawn-isolated` | 3 |
 | `exec_coordinator` | `attach_pool` | 2c |
 | CLI | none (sync scheduler) | - |
@@ -5570,6 +5625,7 @@ are required lines in every sanitizer leg, with `mt.isolated_spawn`'s point.
 | AR-4 | 1a | `pycvc.ExecPool(app, threads=8).run_all` of 64 fib programs; the same with a Python native; `fresh_env=True` (`test_ar04_run_all`) | correct results; with the native, at most one Python call at a time (a counter in the native); a fresh env per program. Scaling is recorded by the bench (`mt.groups`), not asserted |
 | AR-5 | 3 | an isolated `any` document with `parallel_actions: 4`, 8 actions in one frame, beside a local mount's action and a sandboxed mount's (`AriadneFrames.AR05_ParallelActions`, S3d) | ran on at least two threads (skipped with no workers); each completed in its drain; host-proxied verbs ran on the frame's thread; mount-scoped and sandboxed actions ran in the document's group |
 | AR-6 | 3 | a pooled pycvc `Exec`'s program (`ExecPool(spawn_groups=k)`) spawning 8 isolated children that report by message, through `ExecPool.run` and through `run_all` (`test_pycvc_exec_pool.py::test_ar06_isolated_children`, S3b; S3-Q13: a plain `Exec` falls back) | correct; children on at least two threads; the parent wakes on each message; no idle-timeout kill (TSan leg) |
+| CM-1..CM-12 | 2 | `ExecPool(..., mode="continuous")` (S2-Q6's follow-up; `test_pycvc_exec_pool.py::test_cm01_*`..`test_cm12_*`, at threads 0 and 2 where it matters): the `mode` argument; results in program order with per-`Exec` definitions; errors equal to fork-join's; the idle rule by its looks alone; every kind of end, and `close()` from another thread, waking the batch with the beat at an hour (`CVC_PYCVC_TEST_POOL_BEAT_MS`); `close()` from inside; Python functions and frames; spawn sets; a group-0 key; `host_waits`; a fork-join and a continuous pool sharing one app's pool | the same results and errors as fork-join; no hang (a lost wake would hang its case) |
 | AR-7 | 2 | `exec_coordinator` with a pool attached: 16 local jobs | each in a job group; results correct; control from a bus thread is TSan-clean |
 
 As built in Stage 1b: the Ariadne cases are in `ariadne_runtime_test.cpp` (the section's own at its
@@ -5962,7 +6018,9 @@ approved as recommended on 2026-11-12 (its section 1 keeps the alternatives weig
 - **S2-Q6. Which hosts go continuous** (built in S2a): Ariadne and `ExecPool.run_all` stay
   fork-join, `run_all` waiting once for its batch on the notifiers (S2a.8); continuous mode serves
   C++ embedders, then Stage 3's spawn groups and S2c's job groups; a continuous `ExecPool` only if
-  `mt.groups` shows continuous more than 10% ahead on uneven groups (4.12).
+  `mt.groups` shows continuous more than 10% ahead on uneven groups (4.12). S2a's A/B recorded
+  10.3% (geomean, 18 pairs), so the follow-up built `ExecPool(..., mode="continuous")`, fork-join
+  staying the default (4.12, "Continuous `ExecPool`").
 - **S2-Q7. Owners across groups** (built in S2b): the rule is per process; pooled `Exec`s get owner
   tags, `pycvc:<prefix>.<i>`; owner `""` has no rights across groups.
 - **S2-Q8. Process control across groups** (S2b's half built, S2c's not): `kill`, `pause` and
