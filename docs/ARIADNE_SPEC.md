@@ -496,8 +496,9 @@ Restart applies to an application, a document mounted as one (the guide's §5.25
 1. stops the application's resident handlers and its running actions;
 2. removes its state subtree and clears its notifications.
 
-The next frame then plants its holes again, writes its `state:`, runs its `init:` and starts its
-`on_tick:`, as at its first mount.
+The next frame then plants its holes again, publishes its command line (`argv`, `args.<name>`) and
+its `keys:` defaults, links its `data:` at `data.<name>`, writes its `state:`, runs its `init:`
+and starts its `on_tick:`, as at its first mount.
 
 ## 6. Frames
 

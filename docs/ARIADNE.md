@@ -6538,8 +6538,10 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
 - **Quit** takes the application away: its windows, its menu and its tray icons go, and its
   `on_tick:` and the programs it started stop. Its state stays.
 - **Restart** quits it, drops its state subtree and its notifications, and starts it again as when
-  it was first loaded: its `link:` holes are planted, its `state:` is written, its `init:` runs,
-  and its `on_tick:` starts.
+  it was first loaded: its `link:` holes are planted, its command line (`argv`, `args`) and its
+  `keys:` defaults are published, its `data:` is linked, its `state:` is written, its `init:` runs,
+  and its `on_tick:` starts. (Before libcvc 4.0.14, the command line, the `keys:` defaults and the
+  `data:` links were not written again, so a restarted `init:` did not see them.)
 - **Windows > Applications** lists every application, ticked while it runs. Untick one to quit it;
   tick a quit one to open it again as it was. A quit application's windows are not listed until it
   comes back. A quit stays for the run; nothing persists it.
