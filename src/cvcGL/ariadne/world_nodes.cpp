@@ -211,9 +211,9 @@ struct WorldRT {
   // chooses its rung, then is held within one of its neighbours' (what the skirts cover).
   std::vector<std::weak_ptr<LodGraphicsNode>> chunks;
   std::vector<int> chunk_want; // each chunk's own choice last frame: its hysteresis history
-  // The theme's models (world::generated_world::models): a LOD ladder per instance under the group
-  // <id>_models, each choosing its own rung (world_models.h).
-  std::vector<std::weak_ptr<LodGraphicsNode>> models;
+  // The theme's models (world::generated_world::models): a batch per asset under the group
+  // <id>_models, its copies each choosing its own rung and drawn a mesh per rung (world_models.h).
+  std::vector<std::shared_ptr<model_batch>> models;
   std::shared_ptr<const ari::SceneNode> keys; // the authored node, for its mesh keys
   // The water: a surface per chunk that has any, under the group <id>_water (made the first time),
   // each a ladder on its chunk's rungs that switches with it. Null where a chunk has no water.
@@ -269,12 +269,14 @@ struct WorldInstall {
   std::vector<std::weak_ptr<LodGraphicsNode>> water;    // its water, hidden (null where dry)
   std::vector<WorldRT::PropCell> cells;                 // the new props, hidden
   std::weak_ptr<GeometryNode> building_mesh, road_mesh; // the new meshes, hidden
-  std::vector<std::weak_ptr<LodGraphicsNode>> models;   // the new models, hidden
+  std::vector<std::shared_ptr<model_batch>> models;     // the new models, hidden: a batch per asset
+  std::vector<int> batch_of;                            // per asset: its batch in models, or -1
+  std::size_t next_batch = 0;                           // the next batch whose rungs are made
   std::size_t done = 0, total = 1;                      // pieces put in, of
 };
 
-// Models put in per install piece.
-constexpr std::size_t kModelsPerPiece = 24;
+// Model copies put in per install piece (a copy is its transform: its batch draws it).
+constexpr std::size_t kModelsPerPiece = 256;
 
 WorldRT::~WorldRT() {
   if (task >= 0 && app)
@@ -825,15 +827,12 @@ int select_prop_lod(WorldRT &rt, const cvc::lod::view_params &view) {
   return changes;
 }
 
-// Each model's rung for `view`. Returns how many changed rung.
+// Each model copy's rung for `view`, each batch's rungs that changed made again. Returns how many
+// copies changed rung.
 int select_model_lod(WorldRT &rt, const cvc::lod::view_params &view) {
   int changes = 0;
-  for (const std::weak_ptr<LodGraphicsNode> &weak : rt.models)
-    if (auto n = weak.lock()) {
-      const int before = n->activeRung();
-      if (n->select(view) != before)
-        ++changes;
-    }
+  for (const std::shared_ptr<model_batch> &b : rt.models)
+    changes += b->select(view);
   return changes;
 }
 
@@ -843,9 +842,10 @@ void begin_world_install(WorldRT &rt, std::shared_ptr<WorldJob> job) {
   const world::generated_world &w = *job->world;
   in->job = std::move(job);
   in->suffix = "_g" + std::to_string(++rt.generation);
-  // The textures, each chunk, each cell, the buildings, the roads and the swap.
+  // The textures, each chunk, each cell, the buildings, the roads, the models (their copies, then
+  // a batch's meshes at a time) and the swap.
   in->total = 1 + w.terrain_chunks.size() + w.prop_cells.size() + 2 +
-              (w.models.size() + kModelsPerPiece - 1) / kModelsPerPiece + 1;
+              (w.models.size() + kModelsPerPiece - 1) / kModelsPerPiece + w.model_assets.size() + 1;
   rt.install = std::move(in);
 }
 
@@ -859,7 +859,7 @@ void retire_world_nodes(WorldRT &rt, const std::vector<std::weak_ptr<LodGraphics
                         const std::vector<WorldRT::PropCell> &cells,
                         const std::weak_ptr<GeometryNode> &building_mesh,
                         const std::weak_ptr<GeometryNode> &road_mesh,
-                        const std::vector<std::weak_ptr<LodGraphicsNode>> &models = {}) {
+                        const std::vector<std::shared_ptr<model_batch>> &models = {}) {
   auto retire = [&rt](const std::shared_ptr<GraphicsNode> &parent, const auto &weak) {
     std::shared_ptr<GraphicsNode> n = weak.lock();
     if (!parent || !n)
@@ -883,8 +883,8 @@ void retire_world_nodes(WorldRT &rt, const std::vector<std::weak_ptr<LodGraphics
   retire(rt.buildings.lock(), building_mesh);
   retire(rt.roads.lock(), road_mesh);
   const std::shared_ptr<GraphicsNode> group = find_part(rt, "_models");
-  for (const auto &m : models)
-    retire(group, m);
+  for (const auto &b : models)
+    retire(group, std::weak_ptr<GraphicsNode>(b->group()));
 }
 
 // One piece of a retired world freed (a ground chunk's rungs, a merged mesh, the raster); false
@@ -965,8 +965,8 @@ void hide_world_install(WorldRT &rt) {
   }
   hide(in.building_mesh);
   hide(in.road_mesh);
-  for (const auto &m : in.models)
-    hide(m);
+  for (const auto &b : in.models)
+    hide(std::weak_ptr<GraphicsNode>(b->group()));
 }
 
 // The swap, in one frame: the shown world's nodes hidden (and retired), the new world's shown, and
@@ -991,8 +991,8 @@ void swap_world(WorldRT &rt) {
   }
   show(in.building_mesh);
   show(in.road_mesh);
-  for (const auto &m : in.models)
-    show(m);
+  for (const auto &b : in.models)
+    show(std::weak_ptr<GraphicsNode>(b->group()));
   rt.models = std::move(in.models);
   rt.chunks = std::move(in.chunks);
   rt.water = std::move(in.water);
@@ -1046,7 +1046,9 @@ void swap_world(WorldRT &rt) {
 
 // Put the install's next pieces into the scene, for about budget_ms (at least one piece). The swap
 // is a frame of its own, after the frame that made the last piece. True once the world is in.
-bool put_world_step(WorldRT &rt, double budget_ms) {
+// `view`: this frame's camera, which the models' rungs are chosen for as they go in (without one,
+// they go in at rung 0, as a ladder does before its first choice).
+bool put_world_step(WorldRT &rt, double budget_ms, const cvc::lod::view_params *view = nullptr) {
   using Stage = WorldInstall::Stage;
   WorldInstall &in = *rt.install;
   if (in.stage == Stage::swap) {
@@ -1118,17 +1120,38 @@ bool put_world_step(WorldRT &rt, double budget_ms) {
         }
       }
       std::shared_ptr<GraphicsNode> group = make_part(rt, "_models");
-      const std::size_t end = std::min(w.models.size(), in.next + kModelsPerPiece);
-      for (; group && in.next < end; ++in.next) {
-        const world::generated_world::model_instance &m = w.models[in.next];
-        if (m.asset < 0 || std::size_t(m.asset) >= job.models.size() || !job.models[m.asset])
-          continue;
-        in.models.push_back(make_model_instance(*group, "m" + std::to_string(in.next) + in.suffix,
-                                                *job.models[m.asset], m, rt.soft));
-      }
-      if (!group || in.next >= w.models.size())
+      if (!group) {
         in.stage = Stage::swap;
-      break;
+        break;
+      }
+      // The copies, put in their assets' batches; then a batch's meshes a piece.
+      if (in.next < w.models.size()) {
+        in.batch_of.resize(job.models.size(), -1);
+        const std::size_t end = std::min(w.models.size(), in.next + kModelsPerPiece);
+        for (; in.next < end; ++in.next) {
+          const world::generated_world::model_instance &m = w.models[in.next];
+          if (m.asset < 0 || std::size_t(m.asset) >= job.models.size() || !job.models[m.asset])
+            continue;
+          int &b = in.batch_of[std::size_t(m.asset)];
+          if (b < 0) {
+            b = int(in.models.size());
+            in.models.push_back(std::make_shared<model_batch>(
+                *group, "m" + std::to_string(m.asset) + in.suffix, job.models[m.asset], rt.soft));
+          }
+          in.models[std::size_t(b)]->add(m);
+        }
+        break;
+      }
+      if (in.next_batch < in.models.size()) {
+        model_batch &b = *in.models[in.next_batch++];
+        if (view)
+          b.select(*view);
+        else
+          b.settle();
+        break;
+      }
+      in.stage = Stage::swap;
+      continue;
     }
     case Stage::swap: // the next call's
     case Stage::done:
@@ -1437,8 +1460,12 @@ void tick_world(WorldRT &rt, vtkRenderer *ren) {
   // the scene a few a frame, and that world is freed after them (retire_world_step).
   if (!rt.install && !rt.retired.empty())
     retire_world_step(rt, kInstallBudgetMs);
+  // This frame's camera, for the LOD: the models' as they go in, and every part's below.
+  const bool viewed = ren && ren->IsActiveCameraCreated();
+  const cvc::lod::view_params view =
+      viewed ? make_view_params(ren, cvc::lod::preset_view(kLodPreset)) : cvc::lod::view_params();
   if (rt.install) {
-    const bool in = put_world_step(rt, kInstallBudgetMs);
+    const bool in = put_world_step(rt, kInstallBudgetMs, viewed ? &view : nullptr);
     const WorldInstall &wi = *rt.install;
     const double share = double(wi.done) / double(std::max<std::size_t>(1, wi.total));
     show_progress("install", int(100.0 * (WorldTask::kPaintEnd +
@@ -1450,8 +1477,7 @@ void tick_world(WorldRT &rt, vtkRenderer *ren) {
   }
   // The props' and the ground's LOD for this frame's camera; a caster that changed rung casts a
   // different shadow.
-  if (ren && ren->IsActiveCameraCreated()) {
-    const cvc::lod::view_params view = make_view_params(ren, cvc::lod::preset_view(kLodPreset));
+  if (viewed) {
     int recast = select_prop_lod(rt, view) + select_model_lod(rt, view);
     const int ground = select_terrain_lod(rt, view);
     if (auto t = rt.terrain.lock(); t && t->castsShadow())
