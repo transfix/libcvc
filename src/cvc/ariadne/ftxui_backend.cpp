@@ -3015,7 +3015,13 @@ bool FtxuiBackend::begin_menu(const char *label) {
   // ARIADNE_SHELL.md 4.9 (SH19) a submenu of an open dropdown: a row of its own, "Title ▸"; open,
   // its items are a popup beside the row (end_menu), and they are the keys' list.
   if (!m.opt.hosted && !m.cur_menu.empty()) {
-    const std::string id = m.uid("sub|" + m.cur_menu + "/" + label);
+    // Its id is its menu's and its title, as the user sees it, not the push-id path it was drawn
+    // under: an application the shell lists by its - app_menus entry and, a tick later, by its
+    // app_menu: row stays one row, so a click or an open submenu does not lose it. A second row of
+    // one title in one menu is told apart by its count, as uid does.
+    std::string id = "sub|" + m.cur_menu + "/" + label;
+    if (const int n = ++m.id_uses[id]; n > 1)
+      id += "#" + std::to_string(n);
     const std::size_t depth = m.sub_depth;
     if (m.activated(id)) {
       m.open_subs.resize(std::min(depth, m.open_subs.size()));
