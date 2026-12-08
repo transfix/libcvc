@@ -1,0 +1,47 @@
+{
+  "library": "TexMol GOAFileTypes (PQR) + Blurmaps SkinGenerator (DPG) and AtomPopulator (rand() replaced by std::mt19937, skin_rand.h)",
+  "texmol": "ed20eae784283a6c1f2730d0d249dc801d0c38f8",
+  "input": "examples/data/molecules/1pnx_n.pqr",
+  "input_sha256": "fdcebc7908791039025dead9329bd6c221a8a1747e1e3e9b7e833ad2b12cfd5c",
+  "mesh_sha256": "27f1dc0521687f9910211731d459c72825f69b2abd3c231a1e06d749753d6861",
+  "mesh_cases": {
+    "1pnx_n_mesh": {
+      "probe_radius": 1.1,
+      "band_width": 0.6,
+      "clash_distance": 1.1
+    },
+    "1pnx_n_mesh_wide": {
+      "probe_radius": 1.4,
+      "band_width": 0.0,
+      "clash_distance": 2.0
+    }
+  },
+  "grid_cases": {
+    "1pnx_n_grid64": {
+      "dims": [
+        64,
+        64,
+        64
+      ],
+      "probe_radius": 1.4,
+      "seed": 1
+    },
+    "1pnx_n_grid_uneven": {
+      "dims": [
+        56,
+        72,
+        96
+      ],
+      "probe_radius": 1.4,
+      "seed": 7
+    }
+  },
+  "sha256": {
+    "1pnx_n_mesh.xyz": "30beb2b4a94aff8e5d78527eedbf9897026a48a08a529c5f5e084cfb8f13cb31",
+    "1pnx_n_mesh_wide.xyz": "b3d4e8d3134de6e1db0eeb2d54e95a0e0d44759275bb4642c529a1bbc9ff92fa",
+    "1pnx_n_grid64.txt": "ba98b6814fd5ceb2ef095dc585e0185d26e19f21a21c67693a7a3258411c62ef",
+    "1pnx_n_grid_uneven.txt": "748debc27307fb1ac3327135286ddfb54b51a4142b1168355123bef16e8ef765"
+  },
+  "made_by": "tools/texmol-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-10, Python 3.11.13"
+}

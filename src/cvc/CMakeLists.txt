@@ -201,6 +201,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/mol/molecule.h
   ../../inc/cvc/mol/molecule_intrinsics.h
   ../../inc/cvc/mol/surface.h
+  ../../inc/cvc/mol/skin.h
   ../../inc/cvc/mol/torsions.h
   ../../inc/cvc/mol/view.h
   ../../inc/cvc/volume/point_classes.h
@@ -410,6 +411,7 @@ set(SOURCE_FILES
   mol/molecule_intrinsics.cpp
   mol/ses.cpp
   mol/surface.cpp
+  mol/skin.cpp
   mol/torsions.cpp
   mol/view.cpp
   volume/point_classes.cpp
@@ -758,8 +760,9 @@ endif()
 # (Clang's default on aarch64, macOS CI) rounds a grid point's position once instead of twice and
 # moves densities by up to 5e-5 relative (on MSVC, /fp:contract /arch:AVX2 gives the same misses),
 # so it is built without contraction. MSVC's /fp:strict, libcvc's default there, never contracts.
+# So are the SES field and the skin points, TexMol's to the bit the same way.
 if(NOT MSVC)
-  set_source_files_properties(mol/blur.cpp mol/ses.cpp PROPERTIES COMPILE_OPTIONS
+  set_source_files_properties(mol/blur.cpp mol/ses.cpp mol/skin.cpp PROPERTIES COMPILE_OPTIONS
                               "-ffp-contract=off")
 endif()
 
