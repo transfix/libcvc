@@ -137,7 +137,8 @@ def test_the_wake():
     check(on["info"]["placed"] and on["info"]["cells"] == 64 and on["info"]["cell"] == 1.0,
           "the window is down: %r" % on["info"])
     check(off["info"] == {"placed": False, "x0": 0.0, "y0": 0.0, "cell": 0.0, "cells": 0,
-                          "windows": 0, "sources": [], "outside": 0}, "no wake, no window")
+                          "windows": 0, "sources": [], "outside": 0, "ci": 0, "cj": 0,
+                          "count": 0, "period_steps": 0}, "no wake, no window: %r" % off["info"])
 
     # The wake's golden scene, call for call: a swell, two crates and a hull pushed through them.
     w = pycvc.physics_world()
