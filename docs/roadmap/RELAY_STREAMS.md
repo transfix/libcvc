@@ -188,5 +188,5 @@ The hook returns allow or deny, and may set a byte-rate cap. On close the relay 
 - **Q1:** the window and chunk defaults (§1.4), to be measured on catx and in browsers.
 - **Q2:** whether stream frames share SH2a's priority queue from the start, or X8a adds its own
   queue and SH2a merges them later.
-- **Q3:** whether a key directory (ARIADNE_WORLDS §13) should come before X9 ships, or after, with
-  fingerprints in the meantime (§2.3).
+- **Q3, decided (Joe, 2026-12-08):** X9 ships with relay-attested device keys and fingerprints. The
+  key directory (ARIADNE_WORLDS §13) comes later, without changing the stream format (§2.3).
