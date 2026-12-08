@@ -73,11 +73,18 @@ enum class Kind {
                   // the section in `bind` (applications | main_window), each in its own scope
   Table,          // a header row of columns (a click on a sortable one sorts by it) over rows of
                   // cells, one per column from its `children` with {i} the row, all in one grid
+  Tree,           // the children of a state key as nodes, each opening onto its own children
+                  // (read only while open), selected into a key, with a menu and an activation
   MessageDialog,  // §5.32 a message box the Runtime shows, modal, while `dialog.show` is true: the
                   // label's text, `options` its buttons; the answer goes to `bind`, then `on` runs
   FileDialog,     // §5.32 a file dialog the Runtime shows, modal, while `dialog.show` is true: a
                   // listing within the document's file access (`options` what it takes); the
                   // picked file's handle goes to `bind`, then `on` runs
+  AppMenus,       // ARIADNE_SHELL.md 4.9 (SH19) the applications' menus: placed here in a menu, or,
+                  // outside a menubar, the document's `app_menus:` setting (label its menu's title,
+                  // "" for bar; bdef false: none)
+  AppMenu,        // ... one application by its mount id (`bind`, a key or an expression): while it
+                  // runs its menu, titled by the label; otherwise an item running `on`
 };
 
 // §5.32 what a Kind::MessageDialog or Kind::FileDialog shows, beside its label (a message box's
@@ -308,6 +315,21 @@ struct TableColumn {
   Track width;
   std::string sort;
 };
+// How a table's rows or a tree's nodes are selected (`select:`): not at all (Off, for `none`, as
+// BorderShow says why: X11 defines None), one at a time, or several (Ctrl toggles one, Shift takes
+// a range).
+enum class SelectMode { Off, Single, Multi };
+// A table's rows' or a tree's nodes' selection and actions (TableSpec::select, TreeSpec::select).
+// `selection` is the state key the selection is kept at ("" : tree.<id>.selected): the selected
+// item's key, or with Multi each selected key on a line of its own ("" none). `on_select` runs
+// after the user changes it, `on_activate` after a double-click (or Enter) on an item; both get
+// the item as `event`.
+struct RowSelect {
+  SelectMode mode = SelectMode::Off;
+  std::string selection;
+  std::string on_select;
+  std::string on_activate;
+};
 // Kind::Table's slot (Widget::table): its columns, and `rows`, how many rows of cells it has (a
 // count in repeat:'s grammar, worked out each frame). The cells are the widget's children, one per
 // column, `{i}` the row; `bind` holds the sort ("name", "-name" descending, "" none; default
@@ -315,6 +337,28 @@ struct TableColumn {
 struct TableSpec {
   std::vector<TableColumn> columns;
   std::string rows;
+  // The rows' selection (`select:`, `selection:`, `on_select:`, `on_activate:`), and `row_key`,
+  // what names row {i} in it: a state path or an expression, `{i}` the row, as a cell's bind is
+  // ("" : the row's index).
+  RowSelect select;
+  std::string row_key;
+};
+
+// Kind::Tree's slot (Widget::tree): the widget's `bind` is the root, whose children are the top
+// nodes, in name order (as repeat: {children: key} enumerates them); a node's key is its path
+// under the root ("volumes.head"). `field` names the child whose value a node shows ("" : its
+// name; that child is no node), `depth` how many levels show (0: all), `rows` how many lines the
+// tree is tall where the backend scrolls (0: as many as it shows), `on_expand` runs when the user
+// opens a node (before its children are read again: a document may fill them in), and `empty` is
+// shown while the root has no children. The open nodes' keys are kept at tree.<id>.expanded, one a
+// line.
+struct TreeSpec {
+  RowSelect select;
+  std::string field;
+  int depth = 0;
+  int rows = 0;
+  std::string on_expand;
+  std::string empty;
 };
 
 // §5.3 a `state:` block's seeds, in document order: each a path (relative to the prefix it is
@@ -406,6 +450,10 @@ struct WidgetNode {
   // bell_always (`notifications: always`) shows it with an empty feed too.
   bool tray_bell = false;
   bool bell_always = false;
+  // Kind::Menu: `role: app` (ARIADNE_SHELL.md 4.9, SH19). In a mounted application's bar, its
+  // items go straight into the application's menu rather than under a submenu of its own; alone
+  // it is an ordinary menu.
+  bool app_role = false;
   // Kind::Menubar: when its menus fold into one ≡ menu (§5.23): "auto" (or empty) when they and
   // the tray do not fit across the bar, "never", or "always".
   std::string collapse;
@@ -478,6 +526,9 @@ struct WidgetNode {
 
   Size size;                  // §3.0.3 / §3.0.3b: hint/min/max, px|percent|auto per axis
   Layout layout;              // §3.0.2 / §3.0.3b: container layout + tracks + borders
+  // §3.0.2 a group's `max_width:` (document px, > 0): its children's line is at most this wide,
+  // the column centred in a wider room (Backend::begin_max_width). 0: the room it has.
+  double max_width = 0.0;
   float frame_border = -1.0f; // §3.0.3b: widget/window border width in px; <0 = backend default
 
   // Window `closable:` (default true): a close (X) button in its title bar; its open state persists
@@ -498,6 +549,10 @@ struct WidgetNode {
   // Window `modal:` (§5.32): while it is open, every other window and the menu bar take no input,
   // and it comes to the front.
   bool modal = false;
+  // Window `drag_anywhere:` (§5.9, default false): the window moves when dragged from anywhere in
+  // it, not only by its title bar. A drag over its body is then the window's, so its texts don't
+  // select by a drag (§5.28).
+  bool drag_anywhere = false;
   // Kind::MessageDialog, Kind::FileDialog (§5.32): what the dialog shows beside label and options.
   DialogSpec dialog;
 
@@ -567,6 +622,10 @@ struct WidgetNode {
   // follows its shape no taller than that, narrower instead.
   double img_fill = 0.0;
   double img_max_h = 0.0;
+  // `max_aspect:` (>= 1): a picture whose height follows its shape is drawn in a box at most this
+  // many times as tall as it is wide or as wide as it is tall; one past it is fitted into that box
+  // by `img_fit`. 0: its own shape, whatever it is.
+  double img_max_aspect = 0.0;
   ImageFit img_fit = ImageFit::Contain;
   ImageShape img_shape = ImageShape::Rect;
   std::string media_auth;
@@ -664,6 +723,10 @@ struct WidgetNode {
   // key, or an expression on the read lane, with `{i}` the instance under `repeat:`. Its value,
   // when not empty, names the application instead (one site's menu by the site's name).
   std::string app_name_bind;
+  // ... and its `menu:` (ARIADNE_SHELL.md 4.9, SH19): how its application's menu shows in its
+  // parent's, "submenu" (the default, ""), "inline" (its entries straight in the parent's menu) or
+  // "none".
+  std::string mount_menu;
 
   // §12 module mount (load:): when non-empty, this widget is a MOUNT POINT — a relative
   // state-path segment (e.g. "includes.stats") appended to the enclosing scope, so its whole
@@ -696,6 +759,11 @@ struct WidgetNode {
   // wrapper; empty otherwise.
   std::string init_script;
 
+  // §12 load: the mounted fragment's directory, which a relative URI its programs load (data-load,
+  // data-generate) resolves against, as its data: block's do. Only on a mount wrapper; empty
+  // otherwise.
+  std::string base_dir;
+
   // §12 load: the mounted fragment's own `state:` seeds (§5.3), written at the mount's sub-prefix
   // just before its init: runs, and like it once. Only on a mount wrapper; empty otherwise.
   StateSeeds state_seeds;
@@ -705,6 +773,10 @@ struct WidgetNode {
   // document's: from the mount's first frame (after its init:) until a reconcile drops it. Only on
   // a mount wrapper; empty otherwise.
   std::string tick_script;
+
+  // ARIADNE.md §9.8.3 (transfix/libcvc#1683): a mounts: entry's fragment's relay: block, which the
+  // host's relay pool joins as the application opens (Runtime::set_mount_hook). Null otherwise.
+  std::shared_ptr<const Value> relay;
 
   // docs/roadmap/ARIADNE_SHELL.md 4.3 (SH3): the mounted fragment's scene:, scenes:, data:,
   // assets: and keys:, and the load:'s view: and background: (mount_scene.h). The Runtime binds its
@@ -730,6 +802,9 @@ struct WidgetNode {
   // Kind::Table: its columns and its row count (TableSpec, above), out of line as `mounts` is. Null
   // for every other kind.
   std::shared_ptr<const TableSpec> table;
+  // Kind::Tree: its selection, label field, depth and handlers (TreeSpec, above). Null for every
+  // other kind.
+  std::shared_ptr<const TreeSpec> tree;
 
   // ARIADNE_SHELL.md 4.9 Kind::MenuItemAction's `icon:` as an icon set (MenuIcons, above), out of
   // line as `mounts` is. A picture `icon:` (a URI, a published name, an expression) is in
@@ -964,6 +1039,16 @@ inline Widget menu_action(std::string label, std::string on) {
 // The built-in Windows menu (ARIADNE.md §5.9). In a menubar (or a menu), it is drawn there under
 // `title` ("" = "Windows") instead of at the end of the bar. Anywhere else it only sets the menu
 // up: `on` false turns it off for the whole document, and a `title` renames it.
+// ARIADNE_SHELL.md 4.9 (SH19) `- app_menus` in a menu places the applications' menus there; the
+// document's top-level `app_menus:` is the setting (`title` "" for bar, `on` false for none).
+inline Widget app_menus(std::string title = std::string(), bool on = true) {
+  Widget w;
+  w.kind = Kind::AppMenus;
+  w.label = std::move(title);
+  w.bdef = on;
+  return w;
+}
+
 inline Widget windows_menu(std::string title = std::string(), bool on = true) {
   Widget w;
   w.kind = Kind::WindowsMenu;
@@ -1116,6 +1201,19 @@ inline Widget table(std::string id, std::vector<TableColumn> columns, std::strin
   spec->rows = std::move(rows);
   w.table = std::move(spec);
   w.children = std::move(cells);
+  return w;
+}
+
+// A tree (Kind::Tree) named `id` over the children of the state key `bind`, selecting one node at a
+// time into tree.<id>.selected. Set the rest on a copy of the result's TreeSpec.
+inline Widget tree(std::string id, std::string bind, SelectMode select = SelectMode::Single) {
+  Widget w;
+  w.kind = Kind::Tree;
+  w.id = std::move(id);
+  w.bind = std::move(bind);
+  auto spec = std::make_shared<TreeSpec>();
+  spec->select.mode = select;
+  w.tree = std::move(spec);
   return w;
 }
 

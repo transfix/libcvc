@@ -51,17 +51,6 @@ std::string first_lines(const std::vector<std::string> &lines) {
   return out.empty() ? out : " (" + out + ")";
 }
 
-// The distance from (x, y) along `angle` to the first blocked sample of the grid (off the grid
-// counts as blocked), marched at half a cell, up to `range`.
-float ray_range(const nav::world_grid &g, double x, double y, double angle, double range) {
-  const double step = std::max(0.05, 0.5 * g.cell());
-  const double dx = std::cos(angle), dy = std::sin(angle);
-  for (double s = step; s < range; s += step)
-    if (g.occupied(x + s * dx, y + s * dy))
-      return static_cast<float>(s);
-  return static_cast<float>(range);
-}
-
 std::string num(double v) {
   if (!std::isfinite(v))
     return "nan";
@@ -200,10 +189,23 @@ struct WorldGym::impl {
       warnings.push_back(std::move(s));
   }
 
+  // The world on's generated worlds, by their ids (gym_observation::world).
+  std::string world_ids() const {
+    SceneWorld &w = world();
+    const std::vector<std::string> nodes =
+        w.world_on().empty() ? w.generated_nodes() : w.world_nodes(w.world_on());
+    std::string out;
+    for (const std::string &n : nodes)
+      if (const std::string id = w.world_id(n); !id.empty())
+        out += (out.empty() ? "" : ",") + id;
+    return out;
+  }
+
   gym_observation read() const {
     gym_observation o;
     o.episode = obs.episode;
     o.step = obs.step;
+    o.world = world_ids();
     o.range_m = opts.range_m;
     const int rays = std::max(0, opts.rays);
     for (int k = 0; k < rays; ++k)
@@ -239,9 +241,9 @@ struct WorldGym::impl {
                         e.y > grid->max_y || e.z < e.ground_z - kFallen);
       o.out.push_back(off ? 1 : 0);
       for (int k = 0; k < rays; ++k)
-        o.ranges.push_back(grid && e.placed
-                               ? ray_range(*grid, e.x, e.y, e.yaw + o.ray_angles[k], opts.range_m)
-                               : 0.0f);
+        o.ranges.push_back(grid && e.placed ? grid_ray_range(*grid, e.x, e.y,
+                                                             e.yaw + o.ray_angles[k], opts.range_m)
+                                            : 0.0f);
       const body b = i < bodies.size() ? bodies[i] : body{};
       o.length.push_back(b.length);
       o.width.push_back(b.width);
@@ -291,6 +293,7 @@ struct WorldGym::impl {
     put("return", num(return_sum));
     put("done", done ? "1" : "0");
     put("agents", std::to_string(obs.n));
+    put("world", obs.world);
   }
 };
 
@@ -369,7 +372,7 @@ const gym_observation &WorldGym::reset(std::uint64_t seed) {
   v.clear();
   if (d.opts.regenerate) { // a generated world of the episode's own, made from its seed
     const std::shared_ptr<const nav::world_grid> before = v.grid();
-    if (d.world().regenerate_world(static_cast<double>(seed))) {
+    if (d.world().regenerate_world(seed)) { // exactly: every 64-bit seed its own world (F2)
       const auto deadline =
           std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<long long>(
                                                  std::max(0.0, d.opts.ready_timeout) * 1000.0));
@@ -459,6 +462,7 @@ const gym_observation &WorldGym::reset(std::uint64_t seed) {
   d.obs.time = 0.0;
   d.have_episode = true;
   d.return_sum = 0.0;
+  d.log.worlds[episode] = d.obs.world;
   d.record(d.obs, nullptr, nullptr, nullptr);
   d.publish(false);
   d.put("status", "episode " + std::to_string(episode) + ", seed " + std::to_string(seed));
@@ -624,12 +628,17 @@ bool WorldGym::save_log(const std::string &path) const {
     return false;
   const gym_log &l = _impl->log;
   f << "episode,step,id,time,x,y,yaw,speed,steer_cmd,accel_cmd,goal_dist,reward,reached,"
-       "collided\n";
-  for (std::size_t i = 0; i < l.size(); ++i)
+       "collided,world\n";
+  for (std::size_t i = 0; i < l.size(); ++i) {
+    const auto w = l.worlds.find(l.episode[i]);
+    // A world of more than one generated node is "id,id": quoted, as CSV quotes a comma.
+    const std::string world = w == l.worlds.end() ? std::string() : w->second;
     f << l.episode[i] << ',' << l.step[i] << ',' << l.id[i] << ',' << num(l.time[i]) << ','
       << num(l.x[i]) << ',' << num(l.y[i]) << ',' << num(l.yaw[i]) << ',' << num(l.speed[i]) << ','
       << num(l.steer_cmd[i]) << ',' << num(l.accel_cmd[i]) << ',' << num(l.goal_dist[i]) << ','
-      << num(l.reward[i]) << ',' << int(l.reached[i]) << ',' << int(l.collided[i]) << '\n';
+      << num(l.reward[i]) << ',' << int(l.reached[i]) << ',' << int(l.collided[i]) << ','
+      << (world.find(',') == std::string::npos ? world : '"' + world + '"') << '\n';
+  }
   return static_cast<bool>(f);
 }
 

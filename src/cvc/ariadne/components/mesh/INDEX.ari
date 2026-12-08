@@ -1,6 +1,6 @@
 # mesh/INDEX.ari — the mesh collection of the Ariadne component library (docs/ARIADNE.md §6.5):
 # mesh_lab's tools and the skeleton, LBIE finite elements (fe_lab), the contour tiler (contour_lab), Tight
-# Cocone, and PocketTunnel's and SecondaryStructures' features of a surface.
+# Cocone, PocketTunnel's and SecondaryStructures' features of a surface, and surface curation.
 #
 # Import a component by its path in the collection and include its unit:
 #
@@ -23,7 +23,7 @@ catalog:
     unit: mesh_tools
     nodes: [mesh_lab]
     binds: "<prefix>.graphics.root.children.{node}.mesh_ops.*"   # the cvcGL mesh_lab realizer
-    for: "a `type: mesh_lab` node (load a mesh; smooth / decimate / repair / orient; colour by curvature, geodesic distance or a Laplace-Beltrami eigenfunction; the skeleton of its vertices, its pockets and tunnels, and its helices and sheets, each with a progress bar and Stop)"
+    for: "a `type: mesh_lab` node (load a mesh; smooth / decimate / repair / orient; colour by curvature, geodesic distance or a Laplace-Beltrami eigenfunction; the skeleton of its vertices, its pockets and tunnels, its helices and sheets, and the surface with its small pockets and tunnels filled, each with a progress bar and Stop)"
     args: { node: mesh, title: Mesh tools, id: mesh_tools }   # defaults
     note: "needs a CVC_ENABLE_LIBIGL build; commands are written to mesh_ops.request and run off the render thread"
     demos: [mesh_lab.ari, skeleton_lab.ari]   # skeleton_lab: the skeleton of 1GRL's blurred surface
@@ -71,3 +71,11 @@ catalog:
     args: { source: surface, item: geometry, result: surface, job: secondary_structures, title: Secondary structures, id: secondary_structures }   # defaults
     note: "no node: call (secondary-structures-step JOB RESULT) from on_tick, which puts each run's or Select's helices (cylinders), sheets (polygons) and skeleton (lines) in the dataset RESULT as its outputs `helices`, `sheets` and `skeleton` (data-put), where scene nodes draw them"
     demos: [protein_features_lab.ari]   # PDB 1GRL's blurred surface
+  - component: curation
+    file: curation.ari
+    unit: curation
+    nodes: []
+    binds: "<prefix>.{job}.* (busy, status, progress, phase, pid, result, params.*, info.*) and the dataset data.{result}'s output curated"
+    for: "Surface curation (VolumeRover's Curation): a surface the app holds (data.{source}.{item}, only its points read) with all but its largest pockets and tunnels filled, run as curation.compute-start beside the frame, with PP1's parameter panel (the merge ratio and the counts kept), Run, Stop, Defaults, the counts and every feature's mouths, volume and whether it was kept"
+    args: { source: surface, item: geometry, result: surface, job: curation, title: Surface curation, id: curation }   # defaults
+    note: "no node: call (curation-step JOB RESULT) from on_tick, which puts each run's curated surface in the dataset RESULT as its output `curated` (data-put), beside the input, where a scene node draws it (source: { data: surface, item: curated })"

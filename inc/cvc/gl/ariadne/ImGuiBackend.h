@@ -63,6 +63,7 @@ public:
   bool item_has_keyboard() const override { return m_fieldKeyboard; }
   bool next_window_maximize(bool *maximized) override;       // §5.9 a title-bar square button
   void next_window_resizable(bool resizable) override;       // §5.9 `resizable: false`: NoResize
+  void next_window_drag_anywhere(bool anywhere) override;    // §5.9 moved from its body too
   void next_window_modal() override; // §5.32 the shade under it, centred, kept in front
   void reset_layout() override; // a new document: each window is laid out afresh when next drawn
   bool begin_grid(const cvc::ariadne::Layout &layout, const char *id) override;
@@ -106,6 +107,19 @@ public:
   // Kind::Table: ImGui's own header cell (TableHeader: its background, lit under the pointer) in
   // the table's header row (begin_grid's Layout::header_row); the text, a click on it.
   bool table_header(const std::string &label, int dir, bool sortable) override;
+  // Kind::Table's selectable rows: a Selectable spanning every column under the row's cells (its
+  // highlight the row's background), as tall as the row was last frame, so a click on any text in
+  // the row is the row's and a cell's button keeps its own; a double-click or Enter activates it,
+  // a right-click asks for its menu. end_table_row keeps the row's height for the next frame.
+  cvc::ariadne::TableRowEvent begin_table_row(const char *id, int row,
+                                              const cvc::ariadne::TableRowOptions &o) override;
+  void end_table_row() override;
+  // Kind::Tree: ImGui tree nodes, each node a line (its depth an indent, a branch's arrow opening
+  // it, the selected ones lit), in a scrolling box `rows` lines tall when it has rows; a click on
+  // the text selects, a double-click or Enter activates, a right-click asks for its menu, and the
+  // arrow keys move and open as ImGui's keyboard navigation does.
+  cvc::ariadne::TreeEvent tree(const char *label, const char *id,
+                               const cvc::ariadne::TreeView &view) override;
   // Kind::Settings (settings_imgui.cpp): a collapsing header for each branch under the root and a
   // tree node for each deeper one, a reset on a header whose keys can be reset; each key a row of
   // its name, its editor (a checkbox, a slider by ratio over a wide range, a field, a combo, or a
@@ -123,6 +137,7 @@ public:
   // ARIADNE_SHELL.md 4.9 an action item with its icon (a published image) or its letter tile, a
   // line tall, in the menu's icon column before the label; menu_icon_px is that line in device px.
   bool menu_item_with(const char *label, const cvc::ariadne::MenuItemLook &look) override;
+  bool begin_menu_with(const char *label, const cvc::ariadne::MenuItemLook &look) override;
   int menu_icon_px() const override;
   bool item_clicked() override; // §4.6 widget on_click: ImGui::IsItemClicked() on the last item
   bool item_hovered() override; // §4.6 widget on_hover: ImGui::IsItemHovered() on the last item
@@ -130,6 +145,8 @@ public:
   // §5.11 size: "N%": GetContentRegionAvail().x in the document's px; in a window that fits its
   // content, at least `at_least`.
   float available_width(float at_least) const override;
+  void begin_max_width(float px) override;
+  void end_max_width() override;
   bool item_dragged() override; // §4.6 widget on_drag: IsItemActive() && IsMouseDragging() on it
   bool item_drag_started() override; // §4.6 on_drag_start: ImGui::IsItemActivated() (gesture begin)
   bool item_drag_ended() override;   // §4.6 on_drag_end: ImGui::IsItemDeactivated() (gesture end)
@@ -386,6 +403,7 @@ private:
   // and, unless it fits its content, its size.
   bool *m_maximize = nullptr;
   bool m_resizable = true; // §5.9 the next window's `resizable:`
+  bool m_dragAnywhere = false; // §5.9 the next window's `drag_anywhere:`
   bool m_modal = false;    // §5.32 the next window is a modal one (next_window_modal)
   struct Unmaximized {
     float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f;
@@ -474,6 +492,15 @@ private:
   // ImGuiID) and whether it was clicked.
   struct ItemGroupFrame;
   std::vector<std::shared_ptr<ItemGroupFrame>> m_itemGroups;
+  // §3.0.2 groups with max_width: open, innermost last: the window's work and content right edges
+  // before (restored at the end), the indent that centres the column, and its right edge.
+  struct MaxWidthFrame {
+    float work_max_x = 0.0f;
+    float content_max_x = 0.0f;
+    float indent = 0.0f;
+    float right = 0.0f;
+  };
+  std::vector<MaxWidthFrame> m_maxWidths;
   unsigned int m_groupHitId = 0;
   bool m_groupHit = false;
   // §5.30 the document's context areas open, innermost last (true: an item's, an ImGui group); the
@@ -481,6 +508,13 @@ private:
   // the areas' ids, are ContextMenus'.
   std::vector<bool> m_contextAreas;
   float m_contextRect[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  // Kind::Table rows open (begin_table_row .. end_table_row), innermost last: the ImGui-storage key
+  // its height is kept under (an ImGuiID) and the screen y its Selectable starts at.
+  struct TableRowFrame {
+    unsigned int height_key = 0;
+    float top = 0.0f;
+  };
+  std::vector<TableRowFrame> m_tableRows;
   std::function<bool(bool)> m_setFullscreen; // set_fullscreen_handler
   MenuItemProbe m_menuItemProbe;             // set_menu_item_probe
   void probe_menu_item(const char *label);   // the last item, to m_menuItemProbe

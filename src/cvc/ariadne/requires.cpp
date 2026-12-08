@@ -97,6 +97,12 @@ std::span<const TokenRule> rules() {
       {{"image.fill", "image: and video: take size: \"N%\" (that share of the line's width, as "
                       "wide as the window where the backend can measure it) and max_height:"},
        [](const HostFacts &) { return true; }},
+      {{"image.max_aspect", "image: takes max_aspect: (a picture whose shape is past it is drawn "
+                            "in the box it allows, fitted by fit:)"},
+       [](const HostFacts &) { return true; }},
+      {{"group.max_width", "a group takes max_width: (its children's line at most that wide, the "
+                           "column centred; where the backend measures the line)"},
+       [](const HostFacts &) { return true; }},
       {{"image.fullscreen", "image: and video: take fullscreen: true: a click on the picture (a "
                             "video's Full screen button) shows it alone, filling the window or the "
                             "terminal, until Esc (not on the tvision desktop)"},

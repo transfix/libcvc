@@ -22,27 +22,34 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cvc/algo/det_math.h>
 #include <cvc/lsys/rng.h>
 #include <cvc/world/heightfield.h>
 
 namespace cvc {
 namespace world {
 
+namespace det = ::cvc::algo::det; // the same bits on every platform (det_math.h)
+
 namespace {
 
 double smootherstep(double t) { return t * t * t * (t * (t * 6.0 - 15.0) + 10.0); }
 
 // Value in [-1,1] at an integer lattice point, keyed on the terrain stream.
-double lattice(std::uint64_t seed, long ix, long iy) {
+double lattice(std::uint64_t seed, std::int64_t ix, std::int64_t iy) {
   double u = cvc::lsys::uni(seed, cvc::lsys::stream::terrain,
                             cvc::lsys::cell_id((std::int32_t)ix, (std::int32_t)iy), 0);
   return u * 2.0 - 1.0;
 }
 
-// 2D value noise in [-1,1], period-free (lattice keyed on absolute cell id).
+// 2D value noise in [-1,1], period-free (lattice keyed on absolute cell id). The lattice index is
+// 64 bits on every platform (a long is 32 on Windows and wasm), and a point that is not finite
+// is 0: converting a NaN or an infinity to an integer gives a different one on each CPU.
 double vnoise(std::uint64_t seed, double x, double y) {
+  if (!std::isfinite(x) || !std::isfinite(y))
+    return 0.0;
   double fx = std::floor(x), fy = std::floor(y);
-  long ix = (long)fx, iy = (long)fy;
+  const std::int64_t ix = static_cast<std::int64_t>(fx), iy = static_cast<std::int64_t>(fy);
   double tx = smootherstep(x - fx), ty = smootherstep(y - fy);
   double v00 = lattice(seed, ix, iy);
   double v10 = lattice(seed, ix + 1, iy);
@@ -112,7 +119,7 @@ double heightfield::slope_deg(double x, double y, double h_m) const {
   double dzdx = (sample(x + h_m, y) - sample(x - h_m, y)) / (2.0 * h_m);
   double dzdy = (sample(x, y + h_m) - sample(x, y - h_m)) / (2.0 * h_m);
   double g = std::sqrt(dzdx * dzdx + dzdy * dzdy);
-  return std::atan(g) * 57.29577951308232;
+  return det::atan(g) * 57.29577951308232;
 }
 
 } // namespace world

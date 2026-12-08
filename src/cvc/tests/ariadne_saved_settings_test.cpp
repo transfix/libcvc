@@ -3,6 +3,8 @@
 // applications' records (answers, budgets, pages) across a restart. GL-free: the runtime on a
 // backend that draws nothing, as ari's terminal backends run it. The browser's store is
 // ariadne_saved_settings_web_test (Emscripten, under node).
+#include "temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cvc/ariadne/app_runtime.h>
@@ -119,7 +121,7 @@ template <class Pred> bool pump_until(Runtime &rt, Pred pred, int budget_ms = 10
 // A directory of its own under the temp directory, emptied first and removed after.
 struct TempDir {
   fs::path path;
-  explicit TempDir(const std::string &name) : path(fs::temp_directory_path() / name) {
+  explicit TempDir(const std::string &name) : path(cvc_test::own_temp_path(name)) {
     std::error_code ec;
     fs::remove_all(path, ec);
     fs::create_directories(path);

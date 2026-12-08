@@ -56,12 +56,13 @@ in the app's repository.
   answers at once with *loading*, *ready* or *failed*. The fetch, the decode, the downscale
   and the fit (crop or pad, plus the circle mask) run as one job.
   - Natively, the job runs on the app's background pool.
-  - In single-threaded wasm there is no pool thread. The cache runs one step (a fetch with its
+  - In single-threaded wasm there is no pool thread. The cache runs one step (a fetch, a
     decode, or a fit) per `Runtime::drain`, between frames and never inside the walk, so a feed's
-    images arrive over several frames instead of stalling one. Until #914 lands, that step's
-    request blocks its frame, as `http-get` does there today. After #914, the request is started
-    with `cvc::net::start`, so the frame loop keeps going while it is out. Decoding in the
-    browser (`createImageBitmap`) would take the decode off the frame too, and is later work.
+    images arrive over several frames instead of stalling one. Since #914 the request is started
+    with `cvc::net::start`, so the frame loop keeps going while it is out, and the reply's decode
+    is queued as a step of its own: replies that arrive together decode one a frame. Each decode
+    still takes its frame (a 3000x2250 JPEG, about 0.3 s in wasm). Decoding in the browser
+    (`createImageBitmap`) would take the decode off the frame too, and is later work.
   - Each decode is bounded by a size cap: 8192 px a side and 64 MiB of encoded bytes.
   - The frame thread only publishes the finished raster (`set_image`) and draws it.
 - **Formats.** PNG, JPEG, GIF (first frame) and BMP decode with stb from memory, and WebP with
@@ -80,10 +81,22 @@ in the app's repository.
   one, and the error goes in the tooltip, never with a token in it. `status: KEY` (optional)
   has the widget keep `loading|ready|failed` at that state key, with the reason at
   `KEY.error`, for a document's fallback and for tests.
-- **Cache.** The cache lives in memory, per runtime, keyed by `(uri, auth name)`. It holds
-  fitted rasters up to 64 MiB in LRU order, and evicts entries no widget has drawn for 30 s
-  (`ImageCache::Limits`; the backends drop an evicted raster's texture too). Requests for the same URL share one fetch (single-flight). A
-  failed entry is retried after 30 s, or when the URL changes.
+- **Cache.** The cache lives in memory, per runtime, keyed by `(uri, auth name)`
+  (`ImageCache::Limits`; the backends drop an evicted raster's texture too; `ImageCache::stats`
+  counts what it holds and does).
+  - It holds fitted rasters up to 64 MiB in LRU order, but never evicts one drawn in the last
+    2 s (`keep_seconds`). A screen that shows more than the cap keeps it all. Until 2026-12-06
+    it evicted the least recently drawn picture on screen, which was asked for again on the next
+    frame, decoded again, and evicted another: a feed in a large window never finished loading.
+  - It evicts entries no widget has drawn for 5 minutes of drawing time (`idle_seconds`). It
+    was 30 s, which dropped a feed's pictures under a picture viewed for longer, and every one
+    of them was fetched, decoded and uploaded again on Back.
+  - The decoded images the rasters are fitted from (up to 2048 px) are kept to fit another box
+    (a window resized, the viewer's larger box) within their own 64 MiB (`max_base_bytes`), the
+    most recently fitted from first. Before, each was kept while any raster of it was, uncounted:
+    30 phone photos in a feed kept 30 of them, 12 MiB each.
+  - Requests for the same URL share one fetch (single-flight). A failed entry is retried after
+    30 s, or when the URL changes.
 - **Transparency in terminals.** Half-blocks leave a transparent pixel's half of the cell at
   the terminal's own background, so a circle avatar has no black corners on a light terminal.
   Kitty sends RGBA (`f=32`). Sixel and iTerm (JPEG) composite onto black.

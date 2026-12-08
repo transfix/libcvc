@@ -1,0 +1,64 @@
+# Two applications with relays, mounted as a shell mounts its catalog (transfix/libcvc#1683;
+# ARIADNE.md §9.8.3, ARIADNE_SHELL.md 4.2, 4.12). `ari test --relay URL --relay-room ctest` joins
+# arisrvx running tests/call_service.py beside tests/mounted_apps_server.ari, which publishes svc
+# and ops. The document itself has no relay: block, so the host joins on --relay alone.
+#   - alpha (mounted_apps/alpha.ari) names no url and the host's token: it shares the host's
+#     connection, and mirrors svc;
+#   - beta (mounted_apps/beta.ari) names a token of its own: a connection of its own, mirroring ops;
+#   - stranger (mounted_apps/stranger.ari) is not in the catalog, so it is sandboxed, and its env:
+#     token refuses it.
+# Each application's mirror lands under its own scope and nowhere else's, its relay.status is its
+# own, and its room-call goes through its own connection, with its progress in its own tree.
+meta: { name: mounted applications' relays, min_libcvc: 4.0.12 }
+state:
+  apps:
+    alpha: { uri: mounted_apps/alpha.ari }
+    beta: { uri: mounted_apps/beta.ari }
+root:
+  - mounts: apps
+    catalog: [mounted_apps/alpha.ari, mounted_apps/beta.ari]
+tests:
+  each_application_joins: |
+    (while (not (and (= (state-get "includes.alpha.relay.status") "joined")
+                     (= (state-get "includes.beta.relay.status") "joined")))
+      (sleep 0.05))
+    (assert (= (state-get "relay.status") "joined") (state-get "relay.status"))
+    (assert (= (state-get "apps.alpha.status") "open") (state-get "apps.alpha.error"))
+    (assert (= (state-get "apps.beta.status") "open") (state-get "apps.beta.error"))
+  each_mirror_lands_in_its_own_scope: |
+    (while (not (= (state-get "includes.alpha.svc.status") "up")) (sleep 0.05))
+    (while (not (= (state-get "includes.beta.ops.status") "open")) (sleep 0.05))
+    (assert (not (state-get "includes.alpha.ops.status")) "alpha does not mirror ops")
+    (assert (not (state-get "includes.beta.svc.status")) "beta does not mirror svc")
+  each_calls_through_its_own_connection: |
+    (state-set "includes.alpha.round" "1")
+    (state-set "includes.beta.round" "1")
+    (while (not (and (= (state-get "includes.alpha.done") "1")
+                     (= (state-get "includes.beta.done") "1")))
+      (sleep 0.05))
+    (assert (= (state-get "includes.alpha.value") "1") (state-get "includes.alpha.value"))
+    (assert (= (state-get "includes.beta.value") "1") (state-get "includes.beta.value"))
+    (let ((a (state-get "includes.alpha.caller"))
+          (b (state-get "includes.beta.caller"))
+          (host (get-attr (room-call "echo" 0) "caller")))
+      (assert (string.starts-with a "ari") a)
+      (assert (string.starts-with b "ari") b)
+      (assert (= a host) (list "alpha shares the host's connection" a host))
+      (assert (not (= b host)) (list "beta has a connection of its own" b host)))
+    (assert (= (state-get "includes.alpha.calls.work.message") "step 2")
+            (state-get "includes.alpha.calls.work.message"))
+    (assert (= (state-get "includes.beta.calls.work.message") "step 3")
+            (state-get "includes.beta.calls.work.message"))
+    (assert (not (state-get "calls.work.message")) "the host's own tree has no call's progress")
+  a_sandboxed_application_gets_no_host_secret: |
+    (state-set "apps.stranger.uri" "mounted_apps/stranger.ari")
+    (while (not (= (state-get "apps.stranger.status") "refused")) (sleep 0.05))
+    (assert (string.contains (state-get "apps.stranger.error") "credential of its own")
+            (state-get "apps.stranger.error"))
+  closing_one_leaves_the_other_joined: |
+    (app-close "beta")
+    (while (not (= (state-get "includes.beta.relay.status") "not joined")) (sleep 0.05))
+    (state-set "includes.alpha.round" "2")
+    (while (not (= (state-get "includes.alpha.done") "2")) (sleep 0.05))
+    (assert (= (state-get "includes.alpha.value") "2") (state-get "includes.alpha.value"))
+    (assert (= (state-get "includes.alpha.relay.status") "joined"))

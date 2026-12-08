@@ -12,7 +12,8 @@ if(NOT EXISTS "${VOLROVER_DIR}/src/Segmentation/GenSeg/segment.cpp" AND
    NOT EXISTS "${VOLROVER_DIR}/src/SecondaryStructures/skel.cpp" AND
    NOT EXISTS "${VOLROVER_DIR}/src/ContourTiler/tiler.cpp" AND
    NOT EXISTS "${VOLROVER_DIR}/src/PocketTunnel/pocket_tunnel.cpp" AND
-   NOT EXISTS "${VOLROVER_DIR}/src/TightCocone/tight_cocone.cpp")
+   NOT EXISTS "${VOLROVER_DIR}/src/TightCocone/tight_cocone.cpp" AND
+   NOT EXISTS "${VOLROVER_DIR}/src/Curation/curat.cpp")
   message(FATAL_ERROR "VOLROVER_DIR (${VOLROVER_DIR}) is not a volrover checkout with a library "
                       "this directory builds")
 endif()
@@ -476,5 +477,76 @@ if(EXISTS "${VOLROVER_DIR}/src/TightCocone/tight_cocone.cpp")
     message(STATUS "volrover-goldens: TightCocone with CGAL ${CGAL_VERSION}")
   else()
     message(STATUS "volrover-goldens: no CGAL or Boost, so no TightCocone")
+  endif()
+endif()
+
+# Curation (src/Curation), when the checkout has it and CGAL is found, as for PocketTunnel: curate(),
+# which VolumeRover2's Tools > Surface Curation calls. volrover's CI builds with -DDISABLE_CGAL=ON,
+# so this is its first build in years. Every legacy source is built, two of them from patched copies
+# in the build tree (a patch that does not apply fails the configure):
+#   - tcocone.cpp is Skeletonization's, with the same two CGAL_assertion()s whose has_vertex() calls
+#     fill the indices the code then uses (a release build compiles them out): plain calls;
+#   - main.cpp calls curation_driver_report() (curation_driver.cpp) after detect_handle() and
+#     curation_driver_curated() after curate_tr(), so the driver can read the triangulation and
+#     clusters curate() keeps in locals. The hooks only read.
+# shim/cvcraw_geometry/cvcgeom.h stands in for the legacy cvcgeom_t.
+if(EXISTS "${VOLROVER_DIR}/src/Curation/curat.cpp")
+  find_package(CGAL CONFIG QUIET)
+  find_package(Boost QUIET)
+  if(CGAL_FOUND AND Boost_FOUND)
+    set(_cu_dir "${VOLROVER_DIR}/src/Curation")
+    set(_cu_out "${CMAKE_CURRENT_BINARY_DIR}/curation_src")
+    file(MAKE_DIRECTORY "${_cu_out}")
+    set(_cu_in "${_cu_dir}/tcocone.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_cu_in}")
+    file(READ "${_cu_in}" _text)
+    foreach(_v v w)
+      set(_old "CGAL_assertion(ch->has_vertex(${_v}, i${_v}) && (i${_v} != -1));")
+      string(FIND "${_text}" "${_old}" _at)
+      if(_at EQUAL -1)
+        message(FATAL_ERROR "volrover-goldens: the patch for Curation's tcocone.cpp does not "
+                            "apply: ${_old}")
+      endif()
+      string(REPLACE "${_old}" "ch->has_vertex(${_v}, i${_v});" _text "${_text}")
+    endforeach()
+    file(WRITE "${_cu_out}/tcocone.cpp" "${_text}")
+    set(_cu_in "${_cu_dir}/main.cpp")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_cu_in}")
+    file(READ "${_cu_in}" _text)
+    foreach(_old "#include <Curation/Curation.h>" "detect_handle(triang, cluster_set);"
+                 "curate_tr(triang, cluster_set, sorted_smax_index_vector, keep_pockets_count, keep_tunnels_count);")
+      string(FIND "${_text}" "${_old}" _at)
+      string(FIND "${_text}" "${_old}" _last REVERSE)
+      if(_at EQUAL -1 OR NOT _at EQUAL _last)
+        message(FATAL_ERROR "volrover-goldens: the patch for Curation's main.cpp does not apply "
+                            "(not there once): ${_old}")
+      endif()
+    endforeach()
+    string(REPLACE "#include <Curation/Curation.h>"
+      "#include <Curation/Curation.h>\nnamespace Curation { void curation_driver_report(Triangulation &, map<int, cell_cluster> &, const vector<int> &); void curation_driver_curated(Triangulation &, map<int, cell_cluster> &, const vector<int> &); }"
+      _text "${_text}")
+    string(REPLACE "detect_handle(triang, cluster_set);"
+      "detect_handle(triang, cluster_set); curation_driver_report(triang, cluster_set, sorted_smax_index_vector);"
+      _text "${_text}")
+    string(REPLACE "curate_tr(triang, cluster_set, sorted_smax_index_vector, keep_pockets_count, keep_tunnels_count);"
+      "curate_tr(triang, cluster_set, sorted_smax_index_vector, keep_pockets_count, keep_tunnels_count); curation_driver_curated(triang, cluster_set, sorted_smax_index_vector);"
+      _text "${_text}")
+    file(WRITE "${_cu_out}/main.cpp" "${_text}")
+    set(_cu_sources "${_cu_out}/tcocone.cpp" "${_cu_out}/main.cpp")
+    foreach(_f am curat handle hfn_util init intersect mesh_io op robust_cc smax util)
+      list(APPEND _cu_sources "${_cu_dir}/${_f}.cpp")
+    endforeach()
+    add_executable(curation_legacy curation_driver.cpp ${_cu_sources})
+    volrover_legacy(curation_legacy)
+    target_link_libraries(curation_legacy PRIVATE CGAL::CGAL)
+    target_include_directories(curation_legacy PRIVATE ${Boost_INCLUDE_DIRS})
+    set_target_properties(curation_legacy PROPERTIES CXX_STANDARD 17)
+    target_compile_definitions(curation_legacy PRIVATE _USE_MATH_DEFINES)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+      target_compile_options(curation_legacy PRIVATE -frounding-math)
+    endif()
+    message(STATUS "volrover-goldens: Curation with CGAL ${CGAL_VERSION}")
+  else()
+    message(STATUS "volrover-goldens: no CGAL or Boost, so no Curation")
   endif()
 endif()
