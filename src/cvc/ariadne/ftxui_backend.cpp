@@ -883,6 +883,7 @@ struct FtxuiBackend::Impl {
       Menubar,
       Menu,
       InlineMenu,
+      SubMenu, // ARIADNE_SHELL.md 4.9 (SH19) an open submenu of a dropdown: a popup beside its row
       Window,
       Grid,
       Backdrop,
@@ -973,6 +974,8 @@ struct FtxuiBackend::Impl {
     std::vector<std::string> focus_order; // focusable leaves outside any dropdown, in walk order
     std::vector<std::string> menu_titles; // menubar menus, left to right
     std::map<std::string, std::vector<std::string>> menu_items; // dropdown -> its items
+    std::set<std::string> subs; // SH19 the submenu rows drawn in the open dropdown (their ids)
+    std::vector<fx::Element> sub_popups; // ... and the open ones' popups, innermost first
     std::vector<std::string> windows;                           // windows, in emit order
     std::set<std::string> closable;                             // windows drawn with an [x]
     std::set<std::string> maximizable;                          // ... with a maximize marker
@@ -1276,6 +1279,11 @@ struct FtxuiBackend::Impl {
     return dbl;
   }
   std::string open_menu;
+  // ARIADNE_SHELL.md 4.9 (SH19) the submenus open in it, outermost first (their rows' ids), and
+  // whether the innermost takes the focus on its first item when it is next drawn.
+  std::vector<std::string> open_subs;
+  bool sub_focus_first = false;
+  std::size_t sub_depth = 0; // walk: the open submenus the items being emitted are in
   std::string focus_before_menu;
   std::string open_combo;
   int combo_hi = 0;
@@ -1501,6 +1509,14 @@ struct FtxuiBackend::Impl {
   }
   bool activated(const std::string &id) {
     return pressed(id) || key(id, "Return") || key(id, "Space");
+  }
+
+  // SH19 the open submenus' popups, after their dropdown's, the outermost first (each over the one
+  // it opened from).
+  void flush_sub_popups() {
+    for (auto p = walk.sub_popups.rbegin(); p != walk.sub_popups.rend(); ++p)
+      popups.push_back(std::move(*p));
+    walk.sub_popups.clear();
   }
 
   // Hosted: an item of the menu being emitted, into the model: a tray menu's (§5.22), else the
@@ -1843,6 +1859,7 @@ struct FtxuiBackend::Impl {
     if (open_menu.empty())
       focus_before_menu = focused;
     open_menu = title;
+    open_subs.clear();
     const auto it = last.menu_items.find(title);
     focused = (it != last.menu_items.end() && !it->second.empty()) ? it->second.front() : "";
   }
@@ -1851,6 +1868,7 @@ struct FtxuiBackend::Impl {
     if (open_menu.empty())
       return;
     open_menu.clear();
+    open_subs.clear();
     focused = focus_before_menu;
   }
 
@@ -2334,7 +2352,16 @@ struct FtxuiBackend::Impl {
 
   void route_menu_key(const TermEvent &e) {
     const std::vector<std::string> &titles = last.menu_titles;
-    if (e.key == "Escape" || e.key == "F10" || e.key == "Tab") {
+    // ARIADNE_SHELL.md 4.9 (SH19) a submenu: Right (or Return, in the walk) on its row opens it,
+    // Left or Escape closes the innermost and puts the focus back on its row.
+    if (e.key == "Right" && last.subs.count(focused) &&
+        (open_subs.empty() || open_subs.back() != focused)) {
+      open_subs.push_back(focused);
+      sub_focus_first = true;
+    } else if ((e.key == "Left" || e.key == "Escape") && !open_subs.empty()) {
+      focused = open_subs.back();
+      open_subs.pop_back();
+    } else if (e.key == "Escape" || e.key == "F10" || e.key == "Tab") {
       close_menu();
     } else if (e.key == "Left" || e.key == "Right") {
       const auto at = std::find(titles.begin(), titles.end(), open_menu);
@@ -2344,7 +2371,7 @@ struct FtxuiBackend::Impl {
         open_menu_at(titles[static_cast<std::size_t>(i)]);
       }
     } else if (e.key == "Up" || e.key == "Down") {
-      const auto mi = last.menu_items.find(open_menu);
+      const auto mi = last.menu_items.find(open_subs.empty() ? open_menu : open_subs.back());
       if (mi != last.menu_items.end() && !mi->second.empty()) {
         const std::vector<std::string> &v = mi->second;
         const int n = static_cast<int>(v.size());
@@ -2498,6 +2525,18 @@ struct FtxuiBackend::Impl {
       return b != boxes.end() && inside(b->second, x, y);
     };
     if (!open_menu.empty()) {
+      // SH19 an open submenu's popup, innermost first: a click there is its item's
+      for (std::size_t i = open_subs.size(); i-- > 0;) {
+        const auto sd = boxes.find("menud|" + open_subs[i]);
+        if (sd != boxes.end() && inside(sd->second, x, y)) {
+          if (const Item *it = item_at(x, y, "", open_subs[i])) {
+            focused = it->id;
+            press_id = it->id;
+          }
+          open_subs.resize(i + 1);
+          return;
+        }
+      }
       const auto dd = boxes.find("menud|" + open_menu);
       if (shown.menu_popup == open_menu && dd != boxes.end() && inside(dd->second, x, y)) {
         if (const Item *it = item_at(x, y, "", open_menu)) {
@@ -2765,9 +2804,18 @@ struct FtxuiBackend::Impl {
           walk.menu_titles.end()) {
         close_menu(); // its menu is gone
       } else {
-        const std::vector<std::string> &v = walk.menu_items[open_menu];
-        if (!v.empty() && std::find(v.begin(), v.end(), focused) == v.end())
+        // SH19 a submenu whose row went closes, and the ones in it
+        for (std::size_t i = 0; i < open_subs.size(); ++i)
+          if (!walk.subs.count(open_subs[i])) {
+            open_subs.resize(i);
+            sub_focus_first = false;
+            break;
+          }
+        const std::vector<std::string> &v =
+            walk.menu_items[open_subs.empty() ? open_menu : open_subs.back()];
+        if (!v.empty() && (sub_focus_first || std::find(v.begin(), v.end(), focused) == v.end()))
           focused = v.front();
+        sub_focus_first = false;
       }
     }
     if (!open_combo.empty() && walk.combo_popup != open_combo)
@@ -2964,6 +3012,39 @@ bool FtxuiBackend::begin_menu(const char *label) {
     m.cur_menu = mid;
     return true;
   }
+  // ARIADNE_SHELL.md 4.9 (SH19) a submenu of an open dropdown: a row of its own, "Title ▸"; open,
+  // its items are a popup beside the row (end_menu), and they are the keys' list.
+  if (!m.opt.hosted && !m.cur_menu.empty()) {
+    // Its id is its menu's and its title, as the user sees it, not the push-id path it was drawn
+    // under: an application the shell lists by its - app_menus entry and, a tick later, by its
+    // app_menu: row stays one row, so a click or an open submenu does not lose it. A second row of
+    // one title in one menu is told apart by its count, as uid does.
+    std::string id = "sub|" + m.cur_menu + "/" + label;
+    if (const int n = ++m.id_uses[id]; n > 1)
+      id += "#" + std::to_string(n);
+    const std::size_t depth = m.sub_depth;
+    if (m.activated(id)) {
+      m.open_subs.resize(std::min(depth, m.open_subs.size()));
+      m.open_subs.push_back(id);
+      m.sub_focus_first = true;
+    }
+    const bool open = m.open_subs.size() > depth && m.open_subs[depth] == id;
+    fx::Element el = fx::text(std::string(" ") + label + " \xE2\x96\xB8 "); // U+25B8
+    if (m.has_focus(id) || open)
+      el = el | fx::inverted;
+    m.leaf(id, true, el);
+    m.walk.subs.insert(id);
+    if (!open)
+      return false;
+    Impl::Frame f;
+    f.type = Impl::Frame::Type::SubMenu;
+    f.id = id;
+    f.title = m.cur_menu; // the dropdown it is in, back when it ends
+    m.stack.push_back(std::move(f));
+    m.cur_menu = id;
+    ++m.sub_depth;
+    return true;
+  }
   // A submenu, or a menu outside the bar: an always-open list under a header line. Hosted, a
   // submenu's title goes into the model, and its items after it, one deeper.
   m.add(fx::text(std::string(label) + " ▸") | fx::bold);
@@ -2992,12 +3073,23 @@ void FtxuiBackend::end_menu() {
     m.cur_menu.clear();
     return;
   }
+  if (f.type == Impl::Frame::Type::SubMenu) { // SH19 beside its row, over the dropdown
+    m.cur_menu = f.title;
+    --m.sub_depth;
+    fx::Element dd = (f.items.empty() ? fx::text(" (empty) ") : fx::vbox(std::move(f.items))) |
+                     fx::border | fx::reflect(m.boxes["menud|" + f.id]) | fx::clear_under;
+    const fx::Box &row = m.boxes[f.id];
+    m.walk.sub_popups.push_back(
+        place(isolated(std::move(dd)), row.x_max + 1, std::max(0, row.y_min - 1)));
+    return;
+  }
   if (f.type == Impl::Frame::Type::Menu) {
     m.cur_menu.clear();
     fx::Element dd = (f.items.empty() ? fx::text(" (empty) ") : fx::vbox(std::move(f.items))) |
                      fx::border | fx::reflect(m.boxes["menud|" + f.id]) | fx::clear_under;
     const fx::Box &title = m.boxes[f.id];
     m.popups.push_back(place(isolated(std::move(dd)), title.x_min, title.y_max + 1));
+    m.flush_sub_popups();
     m.walk.menu_popup = f.id;
     return;
   }
@@ -3120,6 +3212,7 @@ void FtxuiBackend::end_tray_menu() {
   const fx::Box &title = m.boxes[f.id];
   m.popups.push_back(
       place(isolated(std::move(dd)), std::max(0, title.x_max + 1 - w), title.y_max + 1));
+  m.flush_sub_popups();
   m.walk.menu_popup = f.id;
 }
 
@@ -3145,13 +3238,24 @@ bool FtxuiBackend::menus_fit(const std::vector<std::string> &titles,
   return used <= m.term_w;
 }
 
-bool FtxuiBackend::menu_item_action(const char *label) {
+bool FtxuiBackend::menu_item_action(const char *label) { return menu_item_with(label, {}); }
+
+// ARIADNE_SHELL.md 4.7 (SH19c) an action item, its shortcut (if any) after its label, dimmed and in
+// parentheses when shadowed. No pictures in a terminal: the icon and the letter are not drawn.
+bool FtxuiBackend::menu_item_with(const char *label, const MenuItemLook &look) {
   Impl &m = *m_;
   if (m.ctx_collect) // §5.30 a context menu's document item
     return m.ctx_row(label, false, false);
   const std::string id = m.uid("mi|" + m.cur_menu + "/" + label);
   const bool hit = m.activated(id);
-  fx::Element el = fx::text(std::string(" ") + label + " ");
+  const std::string shortcut = look.shortcut.empty()    ? std::string()
+                               : look.shortcut_shadowed ? "(" + look.shortcut + ")"
+                                                        : look.shortcut;
+  fx::Element el = shortcut.empty()
+                       ? fx::text(std::string(" ") + label + " ")
+                       : fx::hbox({fx::text(std::string(" ") + label + "  "), fx::filler(),
+                                   look.shortcut_shadowed ? fx::text(shortcut + " ") | fx::dim
+                                                          : fx::text(shortcut + " ")});
   if (m.has_focus(id))
     el = el | fx::inverted;
   m.leaf(id, true, el);
@@ -3161,6 +3265,7 @@ bool FtxuiBackend::menu_item_action(const char *label) {
   if (m.opt.hosted && !m.cur_menu.empty()) {
     HostedMenuItem item{id, label, false, false, false};
     item.disabled = m.is_disabled(); // the host shows it dimmed, and it never runs
+    item.shortcut = shortcut;
     m.hosted_add(std::move(item));
   }
   return hit;
@@ -6169,6 +6274,7 @@ void FtxuiBackend::separator() {}
 bool FtxuiBackend::button(const char *) { return false; }
 bool FtxuiBackend::button_with(const char *, const ButtonLook &) { return false; }
 bool FtxuiBackend::menu_item_action(const char *) { return false; }
+bool FtxuiBackend::menu_item_with(const char *, const MenuItemLook &) { return false; }
 bool FtxuiBackend::item_clicked() { return false; }
 bool FtxuiBackend::item_hovered() { return false; }
 void FtxuiBackend::begin_item_group(const char *, const ItemGroupOptions &) {}

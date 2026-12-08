@@ -743,14 +743,14 @@ applications' host*).**
   contributes:
     menus:
       help:
-        - { menu_item: nicotina guide, on: (open-url "https://..."), group: docs, order: 10 }
+        - { menu_item: nicotina guide, on: (open-url "https://..."), section: docs, order: 10 }
       settings:
-        - { menu_item: Accounts..., on: (state-set "tree.accounts.open" 1), group: accounts }
+        - { menu_item: Accounts..., on: (state-set "tree.accounts.open" 1), section: accounts }
   ```
 
 - **Grouped per application.** In a menu found by id, each application's items stay together
   under its dimmed name, as title-matched items are today, and the groups come in the order the
-  Apps menu lists the applications. Inside a group, items sort by `group:` (as text; items with
+  Apps menu lists the applications. Inside a group, items sort by `section:` (as text; items with
   none come first), then `order:` (a number, 0 by default), then as written. Nothing an
   application adds is mixed into another application's group or the shell's own items.
 - **Where an item has no home.** With no menu of that id, or without `extend.menubar`, the item
@@ -986,13 +986,13 @@ Windows   the shell's windows, then a group per application
   of its own.
 - `false`: no application menus (their commands are still in *Windows > Applications*).
 - a title (`Apps`): the applications are submenus of that menu of the document's bar, which is
-  made at the bar's start when the bar has none. They go where its `- app_menus` entry stands,
+  made after the bar's menus when the bar has none. They go where its `- app_menus` entry stands,
   else after its items.
 - In that menu, `app_menu:` places one application by its mount id, `app: <id>`, a key or an
   expression (`shell.catalog.{i}.id`). While it runs it is that application's submenu, titled by
   the item's label and drawn with its `icon:`; while it does not, it is a plain item running the
   item's `on:` (the catalog's *open*). `- app_menus` then lists only the applications no
-  `app_menu:` placed. `shell.ari`'s catalog rows become `app_menu:` rows, so the catalog keeps its
+  `app_menu:` above it placed. `shell.ari`'s catalog rows become `app_menu:` rows, so the catalog keeps its
   order and its icons, and an open entry is reached in one step.
 
 **Nesting.** An application whose scope lies inside another's is drawn inside its parent's
@@ -1069,8 +1069,38 @@ bar's other entries), its contributed menus, `push_app_menus` for its children, 
 separator `app_commands`, which starts with *Bring to front* (the `front:` event: its open windows
 raised, and the focus when it takes input). A mounted document's bare `quit` event is turned into
 its innermost application's quit in `drain_begin`, and its `(quit)` into `Runtime::quit_mounted`,
-taken in `take_app_requests`. `ariadne.apps.<key>.parent` is mirrored. The rest of this section is
-SH19b and SH19c.
+taken in `take_app_requests`. `ariadne.apps.<key>.parent` is mirrored.
+
+**As built in SH19b** (ARIADNE.md §5.9, §5.25): `Kind::AppMenus` (the top-level setting, read by
+`plan_windows_menu` into `WindowsMenuPlan::app_menus`, and the `- app_menus` entry) and
+`Kind::AppMenu` (`app_menu:`, its mount id in `bind`); `emit_app_menus` draws nothing in the bar
+for a title, makes the menu after the bar's menus when the bar has none, and otherwise the
+document's menu of that title draws them (`emit_hosted_apps`) after its items or at its entry,
+leaving out the ones a row placed this frame (`apps_placed_`). A row's icon goes through
+`Backend::begin_menu_with` (ImGui: `BeginMenuEx`'s icon column, as `menu_item_with` uses
+`MenuItemEx`'s). `Widget::mount_menu` is a `load:`'s `menu:`. `emit_windows_menu_items` groups by
+`innermost_app`, with `RepeatedWindow::own_title` for an instance's windows. FTXUI's
+`Frame::Type::SubMenu`, `open_subs` and `flush_sub_popups` cascade a dropdown's submenus.
+`shell.ari` sets `app_menus: Apps`, writes each catalog entry's mount id at
+`shell.catalog.<i>.id` for its `app_menu:` row, lists the applications from elsewhere as rows too,
+and has a Settings menu holding *Shell settings...* (arigl's host Settings joins it by title).
+`apps/counter.ari`'s menu is `role: app`. Not done: the arigl-web smoke's click through Apps ›
+app › item (the page drives no ImGui menu yet); `cvcgl_ariadne_shell_apps` does it natively
+(Apps › Clip planes › Close).
+
+**As built in SH19c** (ARIADNE.md §5.3, §5.25, §6.3): `menu_contributions(title, id)` matches a
+contributed menu's key against a menu's `id:` when the key is an id (`is_menu_id`), and the plan
+keeps the bar's ids (`root_bar_menu_ids_`) so `parent_has_menu` knows the item's home; the loader
+sorts a contributed menu's items by `Widget::menu_group` (`section:`) and `menu_order`
+(`order:`). `group:` was the design's name, but a map with a `group:` key is a group widget, so
+the key is `section:`. A menu item's `key:` is `Widget::key_action`; `menu_item_action` finds the
+binding (the document's `key_bindings_`, a mount's `MountGrants::declared_keys`, kept whether or
+not it holds `delegate.keys`), reads its key, and hands it to the backend in
+`MenuItemLook::shortcut` (`shortcut_shadowed` from `key_bound_above` and `reserved_key`); ImGui
+draws it in `MenuItemEx`'s shortcut column, FTXUI right-aligned, tvision as a `TMenuItem`'s
+parameter text. `publish_command_line` writes `ariadne.mounted` and warns for each shadowed key;
+`mirror_apps` writes the document's `0`. `shell.ari` has a Help menu (`id: help`) with *Keys...*
+(the Controls window) and binds Ctrl+Q to quit.
 
 **Later (SH19d, optional).** `app_menus: { in: Apps, front: bar }` adds the front application's
 submenu as one more bar title, marked, and the application with the focus is listed first and
@@ -2177,7 +2207,7 @@ ship drawn under the UI.
 | SH16 | The shell's settings saved across runs (4.13): a document's top-level `saved:` (`shell.ari`: `saved: [shell.settings]`); the owner-only file natively (the credential store's writer, refused when another user owns it or others can write it, on POSIX and Windows), the page's `localStorage` in the browser; with them each application's record under its principal and document: remembered answers (*Remember* in the asking dialog and *Permissions...*), its budget, its settings pages' values; `ari run` and `arigl` keep them (`--no-saved-settings`, `--settings-dir`) | settings survive a restart, back before `init:`; a file another user can write is refused and not written over; an application's record comes back as it opens, and not for another document at its id; two apps keep apart; the browser keeps them across a reload (two node processes on one `--localstorage-file`) |
 | SH17 | Sandboxed applications out of the process: each application of a `remote:` (or `file:`) principal, that is each top-level mount, in a process of its own, talking to the shell over a state transport. Its DSL processes start there when the mount opens; they are not moved there (decision 13 as amended, SH17-Q1). state_exec's migration (pause, serialize, send, resume; STATE_EXEC_DEVELOPER_GUIDE.md section 9) is used only to move an application already running in the shell out (SH17f). Design: [ARIADNE_SHELL_SH17.md](ARIADNE_SHELL_SH17.md) (phases SH17a-SH17g; its decisions approved by Joe 2026-11-30). SH17a (`ari-sandbox`, its launcher and its life; the slot's `processes:`) is built (that doc's 5.1), and SH17b (the pipe's `Frame` wire, `state_transport_pipe`, the application's state across it through the `mount_write_gate`; without protobuf, in process and *not isolated*) (5.2) | set by its design (that doc's section 5) |
 | SH18 | Application settings (4.14): `main_window:` and `MainWindow` (scene, image, video, colour, gradient; cover, contain, fill, tile, centre), `Backend::draw_main_window` (ImGui, the terminals), `SceneAdapter::show_main_view`; `front:`, `(app-request-view)` and the `override` gate (never, ask, always); `contributes: settings:` and `app_settings:`; `shell.ari`'s *Main window* page and its own scene | runtime: the settings round-trip through the state tree (written, read back, copied leaf by leaf to a fresh app, read the same), the literal block's defaults under a bound subtree, a mounted document's block ignored; each kind handed to the backend as written, the picture once loaded, the video's frame; the gate: no token refused, `never` refused, `always` granted, `ask` posts once and Allow grants, `never` sends a requested front application back and leaves one the user put there; an application's page listed while it runs, in its scope, in `main_window` only while it is in front, and gone after Close, Quit and a withdrawn `extend.settings`, its values kept for reopening; cvcGL: each kind's pixels in the main window (a colour, a gradient at 0, 90 and 135 degrees, a picture in each fit, a video frame), the main view not drawn under them; without GL: each kind's fallback on a terminal and none without colour, FTXUI's cells and tvision's desktop for each kind it draws, the real `shell.ari` in FTXUI with its Settings window and an application's page |
-| SH19 | The Apps menu as the applications' host (4.9, *The Apps menu as the applications' host*; 4.7, *Menus by id*). SH19a: nesting by parent application in every placement, names unique among siblings, `role: app` spliced, the commands last, a mounted document's `quit` quitting it alone. SH19b: `app_menus:`, `app_menu:` and `- app_menus`; `shell.ari`'s Apps-hosted menus and its Settings menu; the Windows menu grouped per application, *Applications* dropped under `app_menus`; a `load:`'s `menu:`; FTXUI's cascading submenus. SH19c: `contributes: menus:` by id with `group:` and `order:`; `shell.ari`'s Help; a menu item's `key:` and the reserved keys; `ariadne.mounted`. SH19d (optional, later): the front application's title | set by 4.9's *Tests*: bar-line goldens in FTXUI and tvision with and without `app_menus`; `ariadne_runtime_test` on the menu tree; the shell's tmux runs through Apps › app › item; the arigl-web smoke |
+| SH19 | The Apps menu as the applications' host (4.9, *The Apps menu as the applications' host*; 4.7, *Menus by id*). SH19a: nesting by parent application in every placement, names unique among siblings, `role: app` spliced, the commands last, a mounted document's `quit` quitting it alone. SH19b: `app_menus:`, `app_menu:` and `- app_menus`; `shell.ari`'s Apps-hosted menus and its Settings menu; the Windows menu grouped per application, *Applications* dropped under `app_menus`; a `load:`'s `menu:`; FTXUI's cascading submenus. SH19c: `contributes: menus:` by id with `section:` and `order:`; `shell.ari`'s Help; a menu item's `key:` and the reserved keys; `ariadne.mounted`. SH19d (optional, later): the front application's title | set by 4.9's *Tests*: bar-line goldens in FTXUI and tvision with and without `app_menus`; `ariadne_runtime_test` on the menu tree; the shell's tmux runs through Apps › app › item; the arigl-web smoke |
 
 SH11 comes before SH12 to SH15, and before the shell hosts nicotina beside any other
 application. SH13 needs SH1; SH14 needs SH7 and SH13; SH15 needs all of them and SH3. SH16 can
@@ -2190,7 +2220,7 @@ go in order, SH19a, SH19b, SH19c, each a PR of its own.
 The closed `.ari` schema (transfix/libcvc#1464, open) learns the new keys (`mounts:`, `front:`,
 `grants:`, `argv:`, `contributes:`, `shares:`, `context_menu:`, and the `net.origin` form of a
 `requires:` entry; SH19's `app_menus:`, `app_menu:`, a menu's `role:`, a `load:`'s `menu:`, a
-menu item's `key:`, and `group:` and `order:` on a contributed item) in the phase that adds each.
+menu item's `key:`, and `section:` and `order:` on a contributed item) in the phase that adds each.
 
 ## 6. Decisions and open questions
 

@@ -137,6 +137,7 @@ public:
   // ARIADNE_SHELL.md 4.9 an action item with its icon (a published image) or its letter tile, a
   // line tall, in the menu's icon column before the label; menu_icon_px is that line in device px.
   bool menu_item_with(const char *label, const cvc::ariadne::MenuItemLook &look) override;
+  bool begin_menu_with(const char *label, const cvc::ariadne::MenuItemLook &look) override;
   int menu_icon_px() const override;
   bool item_clicked() override; // §4.6 widget on_click: ImGui::IsItemClicked() on the last item
   bool item_hovered() override; // §4.6 widget on_hover: ImGui::IsItemHovered() on the last item
@@ -144,6 +145,8 @@ public:
   // §5.11 size: "N%": GetContentRegionAvail().x in the document's px; in a window that fits its
   // content, at least `at_least`.
   float available_width(float at_least) const override;
+  void begin_max_width(float px) override;
+  void end_max_width() override;
   bool item_dragged() override; // §4.6 widget on_drag: IsItemActive() && IsMouseDragging() on it
   bool item_drag_started() override; // §4.6 on_drag_start: ImGui::IsItemActivated() (gesture begin)
   bool item_drag_ended() override;   // §4.6 on_drag_end: ImGui::IsItemDeactivated() (gesture end)
@@ -298,11 +301,16 @@ public:
   // a shared imgui, it is not needed and harmless. Pass nullptr before destroying `ctx`.
   static void setImGuiContext(ImGuiContext *ctx);
 
-  // After each menu title (begin_menu) and action item of a menu bar's menus: its label and screen
-  // rect (x0, y0, x1, y1), for a test or a tool driving the menus of a backend it does not own (an
-  // AriRuntime's). Empty: none.
+  // After each menu title (begin_menu) and action or toggle item of a menu bar's menus (a Windows
+  // menu's windows are toggles): its label and screen rect (x0, y0, x1, y1), for a test or a tool
+  // driving the menus of a backend it does not own (an AriRuntime's). Empty: none.
   using MenuItemProbe = std::function<void(const std::string &label, const float rect[4])>;
   void set_menu_item_probe(MenuItemProbe probe) { m_menuItemProbe = std::move(probe); }
+  // For the same test or tool: the window ImGui gives the keys to, by its ImGui name ("title###id";
+  // the root of a child window's), "" with none; and the size of the screen ImGui lays out, whose
+  // units the probe's rects are in (0 x 0 before its first frame).
+  static std::string focused_window();
+  static void display_size(float &w, float &h);
 
 protected:
   // settings() calls this after each key's row, with the screen rects (x0, y0, x1, y1) of its
@@ -489,6 +497,15 @@ private:
   // ImGuiID) and whether it was clicked.
   struct ItemGroupFrame;
   std::vector<std::shared_ptr<ItemGroupFrame>> m_itemGroups;
+  // §3.0.2 groups with max_width: open, innermost last: the window's work and content right edges
+  // before (restored at the end), the indent that centres the column, and its right edge.
+  struct MaxWidthFrame {
+    float work_max_x = 0.0f;
+    float content_max_x = 0.0f;
+    float indent = 0.0f;
+    float right = 0.0f;
+  };
+  std::vector<MaxWidthFrame> m_maxWidths;
   unsigned int m_groupHitId = 0;
   bool m_groupHit = false;
   // §5.30 the document's context areas open, innermost last (true: an item's, an ImGui group); the

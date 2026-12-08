@@ -1267,26 +1267,62 @@ hints to it, and every outcome is read from the manager.
 
 ### 9.3 Stage 3: `spawn-isolated` and moves
 
-- **Holders may move.** Holds are per pid and pids are kept on a move (Q11). The mirror travels with
-  the process. `adopt` runs on the target's thread (td 4.15, step 4); there it renames the
-  process's manager record from `(old home, pid)` to `(new home, pid)` under the mutex. A boost is
-  never carried: `adopt` resets every arriving process's `inherited_priority` to none, and the new
-  home re-reads it from the manager when it applies priorities. So a holder moved to a
-  round-robin home shows no stale boost in `effective_priority()`, which does not know the policy,
-  or in `inspect`, and a relevel lost on the old home leaves nothing stale. The protocol does not
-  cover this yet: every hold and record is keyed by `(home, pid)`, and `applies` reads the home.
-  L4 adds the operation sketched in protocol 9, `move(P, H2)`, which the new home calls inside
-  `adopt` (rekey the record and its holds, recompute inheritance, re-read the moved process's
-  inherited value at once when the new home applies priorities), with moves as model-checker
-  actions, before it merges.
-- **Waiters cannot move**: they are parked, which td 4.15's eligibility already excludes.
+- **Holders move** (built in threaded execution's S3c: S3c.2 specified and model-checked the
+  protocol's `move`, S3c.3 built it; td S3-Q8). Holds are per pid and pids are kept on a move
+  (Q11). The mirror travels with the process; it names hold ids and nodes, not a home, so nothing
+  in it changes. Every hold and record is keyed by `(home, pid)`, and `applies` reads the home, so
+  the record is rekeyed by the protocol's `move(P, H2)` (protocol 4.16), `lock_table::move` in
+  `lock_manager.cpp`: under the manager's mutex it rekeys `P`'s record and every hold of it to
+  `(H2, pid)`, its coalescing flag with them, recomputes inheritance (only the record's own value,
+  which it keeps), and returns one `relevel` hint to `H2` when `H2` applies priorities.
+- **In the source's post, not in the adopt** (protocol 9). The source's home calls it inside the
+  post of the process to the target (`post_adopt`, td 4.15 step 7), holding both groups' ingress
+  mutexes: `lock_home::rekey_for_move`, a source home action on the source's thread, which runs
+  `lock_table::move` and delivers the hint through the source home's port delivery, to `H2`'s port
+  (it runs none of `H2`'s actions). Nothing throws out of it. `lock_table::move` gives the strong
+  guarantee: a throw (an allocation, or a `lock_violation`, a requirement broken or one the self
+  check found) changes nothing, the rekey and relevels undone, and `rekey_for_move` turns it into a
+  refusal, so the post's refusal undoes the source's moved-to entry and the target's arriving row,
+  and the detach puts the process back with its record, the source's. A `lock_violation` from it is
+  also kept by the source home, and its next `check_quiescent()` rethrows it, so a protocol fault in
+  a move is reported rather than lost in the refusal. A throw from the hint's delivery, after the
+  rekey, is swallowed, so the post never puts back a process whose record moved. The target is open
+  then, neither routed out nor destroying, so the record is ended once, by `H2`: the process is
+  adopted and ends there, or the adopt is refused and `detach_home(H2)` (or the refusal's own `end`
+  with abandon) ends it. The source's teardown never sees it (protocol 9.3). Rekeying in the adopt,
+  as this section first sketched, loses the locks when the source is torn down meanwhile and leaks
+  them when the target is torn down with the adopt queued: the model finds both (protocol 7, 9.6).
+  The new lock-order edge is an ingress mutex, then the manager's mutex, and nothing takes them the
+  other way (protocol 9.4).
+- **A detached `H2` is refused**: `move` changes nothing and returns refused when `H2` is no longer
+  attached, the post is refused, and the process goes back to its source with its record the
+  source's (protocol 4.16, I13). That refusal is unreachable while every target is a spawn group:
+  the target rule makes every target a group of the source's spawn set, and a group leaves the
+  router (under the ingress mutex the post holds) before its scheduler's destructor detaches its
+  home, so the post's open test refuses first. The model's `move_refused_detached` counter is 0 in
+  every run. The refusal path itself is reachable through a throw from `lock_table::move` (above),
+  and takes the same undo.
+- **A boost is never carried**: `adopt` resets every arriving process's `inherited_priority` to
+  none, and a home that applies priorities re-reads it from the manager at once (protocol 9.2). So
+  a holder moved to a round-robin home shows no stale boost in `effective_priority()`, which does
+  not know the policy, or in `inspect`, and a relevel lost on the old home leaves nothing stale.
+- **Waiters cannot move**: td 4.15's eligibility refuses a waiter, a ticket or a lock expiry
+  pending (`check_locks`, `move_refusal::lock_wait`), so no ticket is rekeyed. Since S3c.3
+  `lock_home::moves_holders()` is true, and that is the only lock refusal (`holder` was S3a's
+  until then).
 - **Posts in flight** to the old home for a moved pid are hints that find no process there; a moved
   process has no ticket, and its inherited priority is reset and re-read on arrival.
-- **Movable processes** reach their home through `group_scheduler_ref` (td 4.15), which forwards
-  `locks()` and every priority virtual of 7.4 (`set_priority`, `get_priority`,
-  `set_priority_checked`, `get_priority_as`, `set_priority_floor`, `policy`) to
-  `exec_group::current(ctx)->sched()`. Without those overrides a movable process would reach the
-  defaults: its `set-priority` would return `#f` and its `get-priority` `nil`.
+- **Movable processes** reach their home through `group_scheduler_ref` (td 4.15, built in S3b),
+  which forwards `locks()` and every priority virtual of 7.4 (`set_priority`, `get_priority`,
+  `set_priority_checked`, `get_priority_as`, `set_priority_floor`, `policy`) to the scheduler of
+  the group that holds the process, which the adopt rebinds (no thread-local; td's
+  `exec_group::current(ctx)` route does not exist). Without those overrides a movable process
+  would reach the defaults: its `set-priority` would return `#f` and its `get-priority` `nil`
+  (td IS-8).
+- **Tests**: protocol 7's moves configurations in `tools/locks_model` and their C++ port
+  (`LocksModel.HomesMoves*`, LT-5 with moves); `LockTable.S3cMove*` and
+  `LockHomes.S3cRekeyForMoveMovesAHoldersRecord` (`state_exec_locks_model_test`); td's LG-3
+  (13.8's L4 cases), holders moved under forced moves.
 
 ### 9.4 Stage 4 (in reserve)
 
@@ -1556,7 +1592,7 @@ macOS, with Emscripten building.
 | **L1b: spawn context** (~1 week) | td 4.15's single-scheduler part of B27: `spawn_context`, `make_spawn_context`, Ariadne's and pycvc's callbacks; `with-lock` in children against the parent's chroot | yes, after L1 | LK-24, LK-31; td IS-1 and IS-2 (on one scheduler, no groups); `lock.handoff` `workers=spawn`; td 5's spawn scan |
 | **L2: priority** (1-1.5 weeks) | `set-priority`, `get-priority`, floors and the spawn clamp, `parent_pid` on spawn, the `scheduler_base` virtuals, `state_exec.policy`, inheritance switched on (homes attach with their scheduler's policy; the run queue keys on `effective_priority()` through `level_key`), `inspect` fields, `thread_class`, pycvc's policy and priority API, coordinator control (with `post_control`). It uses the bench's `policy` sweep (11.2) | yes | PR, PI-1..PI-5, PI-8, PI-9, PI-11; LT-5 with priorities; `prio.set` and `lock.inherit` gates; `sched.single.*` under `priority_rr` within noise |
 | **L3: one app, several threads** (1-1.5 weeks) | shared mode (the manager mutex), `app::lock_manager()` for every scheduler, several homes, the port with `wake` and `relevel` posts on both schedulers, the sync `idle_wait` contract, pycvc `Exec`s on the app manager with `idle_timeout`, `Exec.lock_query`, Ariadne's init lane on the app manager, the bench's `locks=shared` (11.2), TSan | yes, after L1-L2 are hardened | LT; LD-5, LD-6; PI-7, PI-10; LX-5, LX-7, LX-10, LX-11 posted; LT-5 on two homes; TSan clean; `lock.uncontended` shared and `lock.cross_thread` gates; `sched.single.*`, `flood.small` and `msg.*` at `locks=shared` within 3% (and the noise) of `locks=none` in the same run (`compare --pair`, 11.2) |
-| **L4: groups** (with td Stages 1-3, ~1 week each) | a home per group, `wake(g)` on posts, the spawn context in groups, cross-group `set-priority`, `best_runnable` and pool weights, `worker_class`, `adopt`'s record rename (the protocol's `move`, protocol 9, specified, proved and model-checked first), `group_scheduler_ref`'s `locks()` and priority overrides (9.3) | partly: td Stage 1a built a home per group on the app's manager in its own mode, the teardown's port close, and the shared-mode hint from the app's pool options (td S1-Q1; GL-1, GL-2); the rest waits for td Stages 1-3 | LT-5 with moves; LG; `mt.groups.locks`, `mt.groups.locks.isolated`, `prio.groups_weighted` |
+| **L4: groups** (with td Stages 1-3, ~1 week each) | a home per group, `wake(g)` on posts, the spawn context in groups, cross-group `set-priority`, `best_runnable` and pool weights, `worker_class`, `adopt`'s record rename (the protocol's `move`, protocol 9, specified, proved and model-checked first), `group_scheduler_ref`'s `locks()` and priority overrides (9.3) | partly: td Stage 1a built a home per group on the app's manager in its own mode, the teardown's port close, and the shared-mode hint from the app's pool options (td S1-Q1; GL-1, GL-2); td Stage 3 built `group_scheduler_ref`'s `locks()` and priority overrides (S3b) and holders' moves (S3c: the protocol's `move` specified, proved and model-checked, protocol 4.16 and 9, then `lock_table::move` and `lock_home::rekey_for_move`, with the rekey in the source's post rather than in `adopt`, 9.3), so Stage 3's holders row is done; cross-group `set-priority`, `best_runnable` and pool weights, and `worker_class` wait for td S2c | LT-5 with moves; LG; `mt.groups.locks`, `mt.groups.locks.isolated`, `prio.groups_weighted` |
 | **L5: guarded subtrees** (optional) | host-declared prefixes where DSL writes need a covering X | no: on request | `native.state_set` within 2% with none declared |
 | **L6: semaphores** (optional) | `:permits N` on a key, owned permits released on end | no: on request | semaphore tests; the model check extended |
 | **L7: migration between hosts** (late) | `migrate`'s refusal of holders, `release_locks`, `locks_lost` and its raise (10.1); leases, tokens, fencing, rebind, failures (10.2), with td's Stage M | no: last; needs L1-L3 and td Stage 0 | LM; `mt.migrate` recorded |
@@ -1583,7 +1619,9 @@ jobs (`docs/TESTING.md`). Its A/B (11.2, 11.3) has run in two windows: the step 
 unchanged, and the timing gates have no verdict (11.3), so L3's exit is not met either. L4 onward
 are not built, except what td's Stage 1a took from L4 under its S1-Q1 (9.2): each group's home on
 the app's manager in the manager's own mode, workers only over a shared manager, the app's pool
-options as a shared-mode hint, and the teardown's port close, with td's GL-1 and GL-2.
+options as a shared-mode hint, and the teardown's port close, with td's GL-1 and GL-2; and L4's
+Stage 3 half, which td's Stage 3 built (S3b's `group_scheduler_ref` overrides; S3c's holders'
+moves, the protocol's `move` specified and model-checked first, 9.3).
 
 ## 13. The test list
 
@@ -1759,7 +1797,7 @@ Each case runs with the process queued, and granted but not yet resumed.
 |---|---|---|
 | LG-1 | the td GR-1 oracle with locks inside each group | each group equal to its solo run |
 | LG-2 | a cross-group grant under kill and timeout races, fork-join and continuous; a lock post racing the target group's destruction, 10^4 times (ASan, TSan); a grant to a waiter of a group in teardown, between its port's close and its kills | one outcome each; nothing lost; no use after free, no race: each post's `wake(g)` completes before the close or the post is dropped; that waiter's kill releases the grant, and the next waiter is granted |
-| LG-3 | `CVC_EXEC_FORCE_MOVE` on holders; a waiter's move | results unchanged; the move refused |
+| LG-3 | forced process moves (`force_process_move`, with `force_move` too) on holders; a waiter's move | results unchanged; the move refused |
 | LG-4 | a cross-group `set-priority`, same owner and other owner | applied at the next step boundary; `#f` |
 | LG-5 | group weights: 2 busy groups at 0 and 10 at threads 1; 4 at 0, 0, 10, 10 on 2 workers | `extra.share_ratio` within 20% of the CFS ratio |
 | LG-6 | deterministic mode, threads 4 | identical grant order across runs |

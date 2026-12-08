@@ -46,6 +46,7 @@
 #include <cvc/world/world_geometry.h>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -1180,6 +1181,8 @@ struct WorldVehicles::impl {
 
   // The request keys as last seen (a change is a request).
   std::string seen_spawn, seen_remove, seen_clear, seen_sel;
+  std::string seen_pick;      // vehicles.pick.at as last read (WorldVehicles::poll)
+  std::uint64_t pick_rev = 0; // picks answered (vehicles.pick.rev)
 
   // Intents (S1). `mu` guards `intents` and `live`, which set_intent() reaches from any thread;
   // the rest is the stepping thread's.
@@ -4225,6 +4228,32 @@ void WorldVehicles::poll() {
   if (const std::string m = d.get("sense"); (m == "known" || m == "fog") && m != d.sense)
     set_sense(m);
   d.poll_groups();
+  // A pick (vehicles.pick.at "x,y", world metres, anything after a second comma ignored, so the
+  // same point picks again): the placed entity nearest it, of vehicles.pick.fleet's fleet when
+  // that names one, in vehicles.pick.id ("" none), and vehicles.pick.rev counts the answers. A
+  // map view's click follows a vehicle with it.
+  if (const std::string at = d.get("pick.at"); at != d.seen_pick) {
+    d.seen_pick = at;
+    char *end = nullptr;
+    const double x = std::strtod(at.c_str(), &end);
+    const bool have_x = end != at.c_str() && *end == ',';
+    const double y = have_x ? std::strtod(end + 1, &end) : 0.0;
+    if (have_x && std::isfinite(x) && std::isfinite(y)) {
+      const std::string fleet = d.get("pick.fleet");
+      std::uint64_t best = 0;
+      double bd = std::numeric_limits<double>::infinity();
+      for (const entity_info &e : entities())
+        if (e.placed && (fleet.empty() || e.fleet == fleet)) {
+          const double d2 = (e.x - x) * (e.x - x) + (e.y - y) * (e.y - y);
+          if (d2 < bd) {
+            bd = d2;
+            best = e.id;
+          }
+        }
+      d.put(d.vkey + ".pick.id", best ? std::to_string(best) : std::string());
+      d.put(d.vkey + ".pick.rev", std::to_string(++d.pick_rev));
+    }
+  }
   // A fleet's size (vehicles.fleets.<f>.size): vehicles added after its last or its last ones
   // taken off, to match, and the whole fleet laid out again from its seed.
   for (std::size_t gi = 0; gi < d.groups.size(); ++gi) {

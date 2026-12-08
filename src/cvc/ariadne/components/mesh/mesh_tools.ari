@@ -13,13 +13,13 @@
 # Skeleton computes the skeleton of the mesh's vertices (cvc::skeletonize: strands and sheets
 # inside the surface, drawn in the node's <node>_strands / <node>_sheets children) from the
 # mesh_ops.skeleton.* parameters, a slice at a time on the app's scheduler: its bar shows the
-# stage, and Stop ends it. Find pockets (cvc::pocket_tunnel) and Find structures
-# (cvc::find_secondary_structures) run the same way on the mesh's vertices, into the node's
-# <node>_pockets and <node>_helices / <node>_beta_sheets children (mesh_ops.pocket_tunnel.* and
-# mesh_ops.secondary_structures.*).
+# stage, and Stop ends it. Find pockets (cvc::pocket_tunnel), Find structures
+# (cvc::find_secondary_structures) and Curate (cvc::surface_curation) run the same way on the mesh's
+# vertices, into the node's <node>_pockets, <node>_helices / <node>_beta_sheets and <node>_curated
+# children (mesh_ops.pocket_tunnel.*, mesh_ops.secondary_structures.* and mesh_ops.curation.*).
 # Needs a libcvc built with CVC_ENABLE_LIBIGL (the mesh_lab node type is registered only there);
-# the skeleton, pockets and structures also need Shewchuk's predicates (CVC_WITH_SHEWCHUK), else
-# their status says so.
+# the skeleton, pockets, structures and curation also need Shewchuk's predicates
+# (CVC_WITH_SHEWCHUK), else their status says so.
 #
 # Args (every one has a default, so a bare include works):
 #   node   the mesh_lab node's id (default mesh)
@@ -307,3 +307,38 @@ units:
         bind: graphics.root.children.{node}.mesh_ops.secondary_structures.view.helices
       - checkbox: Show sheet polygons
         bind: graphics.root.children.{node}.mesh_ops.secondary_structures.view.sheets
+      - separator
+      # Surface curation (cvc::surface_curation): the mesh with all but its largest pockets and
+      # tunnels filled, a new surface in the node's <node>_curated child (the mesh stays); every
+      # parameter is under mesh_ops.curation.* (PP1's surface_curation_panel.ari shows them all).
+      - text: "Surface curation"
+      - slider_int: Tunnels kept
+        bind: graphics.root.children.{node}.mesh_ops.curation.tunnels
+        lo: 0
+        hi: 20
+        tooltip: "how many of the largest tunnels (two or more mouths) and voids (none) stay open; the rest are filled"
+      - slider_int: Pockets kept
+        bind: graphics.root.children.{node}.mesh_ops.curation.pockets
+        lo: 0
+        hi: 20
+        tooltip: "how many of the largest pockets (one mouth) stay open; the rest are filled"
+      - button: Curate
+        on: (state-set "graphics.root.children.{node}.mesh_ops.request" "curation")
+        disabled_when: (= (state-get "graphics.root.children.{node}.mesh_ops.busy") "1")
+        tooltip: "the mesh's surface with all but the largest pockets and tunnels filled, as VolumeRover's Surface Curation made it"
+      - button: Stop curation
+        on: (state-set "graphics.root.children.{node}.mesh_ops.request" "stop")
+        enabled_when: (= (state-get "graphics.root.children.{node}.mesh_ops.curation.stoppable") "1")
+        tooltip: "ends the run at its next step; the last curated surface stays"
+      - progress: progress
+        bind: graphics.root.children.{node}.mesh_ops.curation.progress
+        hi: 100
+        overlay: graphics.root.children.{node}.mesh_ops.curation.phase
+      - text: "curation"
+        bind: graphics.root.children.{node}.mesh_ops.curation.status
+      - text: "filled"
+        bind: graphics.root.children.{node}.mesh_ops.curation.info.filled
+      - text: "kept"
+        bind: graphics.root.children.{node}.mesh_ops.curation.info.kept
+      - checkbox: Show curated surface
+        bind: graphics.root.children.{node}.mesh_ops.curation.view.show

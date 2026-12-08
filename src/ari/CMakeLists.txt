@@ -307,10 +307,30 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
   add_test(NAME ari_sandbox_mounted
            COMMAND ari test --mounted "${CMAKE_CURRENT_SOURCE_DIR}/tests/sandbox_component.ari"
            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  # ARIADNE_SHELL.md 4.9 (SH19) the bar line: the shell's (app_menus: Apps) holds its own menus and
+  # no application's, on each terminal backend; apps_demo.ari's (no app_menus:) is today's.
+  set(_sh19_bars "")
+  foreach(_backend ftxui tvision)
+    if(_backend STREQUAL "tvision" AND NOT CVC_ARIADNE_TVISION_ENABLED)
+      continue()
+    endif()
+    add_test(NAME ari_snapshot_shell_bar_${_backend}
+             COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>"
+                     "-DARGS=snapshot@@--backend@@${_backend}@@--width@@100@@--height@@6@@--frames@@10@@--component-path@@${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne@@${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components/shell.ari@@--catalog@@${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/shell_apps.json@@--open@@counter,json_feed"
+                     "-DEXPECT1= Apps  Settings  Help  Windows                    "
+                     "-DREJECT1= Windows  Counter"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
+    add_test(NAME ari_snapshot_apps_demo_bar_${_backend}
+             COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>"
+                     "-DARGS=snapshot@@--backend@@${_backend}@@--width@@100@@--height@@4@@--frames@@5@@${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/apps_demo.ari"
+                     "-DEXPECT1= File  tray demo  Counter (counter)  Counter (counter_2)  Windows "
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
+    list(APPEND _sh19_bars ari_snapshot_shell_bar_${_backend} ari_snapshot_apps_demo_bar_${_backend})
+  endforeach()
   set_tests_properties(ari_docset ari_url_document ari_chat_component ari_processes_component
                        ari_paged_table_component
                        ari_rich_text ari_snapshot_click ari_grants_alone ari_grants_mounted
-                       ari_sandbox_mounted PROPERTIES
+                       ari_sandbox_mounted ${_sh19_bars} PROPERTIES
                        SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
 endif()
 

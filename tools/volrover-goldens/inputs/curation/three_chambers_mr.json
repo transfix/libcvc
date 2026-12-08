@@ -1,0 +1,5 @@
+{
+  "input": "pockettunnel/three_chambers.pts",
+  "about": "three chambers with a merge ratio of 2, so fewer clusters merge",
+  "parameters": {"mr": 2, "keep_pockets_count": 1, "keep_tunnels_count": 1}
+}

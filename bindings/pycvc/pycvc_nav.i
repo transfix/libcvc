@@ -24,7 +24,9 @@
 #include <initializer_list>
 #include <cvc/nav/belief_occupancy.h>
 #include <cvc/nav/coef_mlp.h>
+#include <cvc/core/app.h>
 #include <cvc/nav/coef_train.h>
+#include <cvc/nav/coef_train_worlds.h>
 #include <cvc/nav/drive.h>
 #include <cvc/nav/grid_nav.h>
 #include <cvc/nav/coef_energy_net.h>
@@ -42,7 +44,10 @@
 #include <cvc/physics/jolt_rollout.h>
 #include <cvc/physics/nav_plant.h>
 #include <cvc/physics/vehicle.h>
+#include <cvc/world/world_family.h>
+#include <exception>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -295,6 +300,134 @@ PyObject *pycvc_nav_calibration_dict(const cvc::nav::dyn4_calibration &c) {
   return d;
 }
 
+// The coef trainers' keyword arguments past their scene's: the history, the checkpoints and a
+// world list (docs/roadmap/WORLD_IDENTITY.md section 8). `worlds` (a list of world ids) or `split`
+// (a cvc.world_split/1's text, `family` its family's) and `role` fill cfg.worlds, each world's
+// scene its grid at cell_m (half_m) with (scale, rr, d_hat, dt, vmax) as the frame and vehicle
+// (normalized, as for an occupancy scene); `registry` (a JSON-lines file of specs) is loaded into
+// the app's world registry first. `app` is made when the list needs one and none was given.
+// Returns whether a world list was given.
+bool pycvc_nav_train_options(cvc::nav::train_config &cfg, const char *history_path,
+                             int checkpoint_every, const char *checkpoint_prefix,
+                             PyObject *worlds, const char *split, const char *family,
+                             const char *role, const char *heldout_role, int heldout_count,
+                             double cell_m, double half_m, double scale, double rr, double d_hat,
+                             double dt, double vmax, const char *registry,
+                             std::shared_ptr<cvc::app> &app) {
+  cfg.history_path = history_path ? history_path : "";
+  cfg.checkpoint_every = checkpoint_every;
+  cfg.checkpoint_prefix = checkpoint_prefix ? checkpoint_prefix : "";
+  const std::string split_text = split ? split : "", family_text = family ? family : "";
+  const bool listed = worlds && worlds != Py_None;
+  if (listed) {
+    if (!PyList_Check(worlds) && !PyTuple_Check(worlds))
+      throw std::invalid_argument("pycvc: worlds is a list of world ids");
+    const Py_ssize_t k = PySequence_Size(worlds);
+    for (Py_ssize_t i = 0; i < k; ++i) {
+      PyObject *id = PySequence_GetItem(worlds, i);
+      const char *c = id && PyUnicode_Check(id) ? PyUnicode_AsUTF8(id) : nullptr;
+      if (c)
+        cfg.worlds.ids.push_back(c);
+      Py_XDECREF(id);
+      if (!c)
+        throw std::invalid_argument("pycvc: worlds is a list of world ids");
+    }
+    if (cfg.worlds.ids.empty())
+      throw std::invalid_argument("pycvc: worlds names no world");
+  }
+  if (listed && !split_text.empty())
+    throw std::invalid_argument("pycvc: give worlds or a split, not both");
+  if (!split_text.empty())
+    cfg.worlds.split = std::make_shared<cvc::world::world_split>(
+        cvc::world::world_split_from_json(split_text));
+  if (!family_text.empty())
+    cfg.worlds.family = std::make_shared<cvc::world::world_family>(
+        cvc::world::world_family::from_json(family_text));
+  if (cfg.worlds.empty())
+    return false;
+  cfg.worlds.role = role ? role : "train";
+  cfg.worlds.heldout_role = heldout_role ? heldout_role : "";
+  cfg.worlds.heldout_count = heldout_count;
+  if (!(scale > 0.0))
+    throw std::invalid_argument("pycvc: a world list needs a scale above 0");
+  cfg.worlds.scene.cell_m = cell_m;
+  cfg.worlds.scene.half_m = half_m;
+  cfg.worlds.scene.scale = scale;
+  cfg.worlds.scene.rr_m = rr / scale;
+  cfg.worlds.scene.d_hat_m = d_hat / scale;
+  cfg.worlds.scene.vmax_mps = vmax / scale;
+  cfg.worlds.scene.dt = static_cast<float>(dt);
+  if (!app)
+    app = std::make_shared<cvc::app>();
+  if (registry && *registry)
+    cvc::world::world_registry_of(*app).load_jsonl(registry);
+  return true;
+}
+
+// The text of the Python error set now, cleared.
+std::string pycvc_nav_py_error() {
+  PyObject *type = nullptr, *value = nullptr, *tb = nullptr;
+  PyErr_Fetch(&type, &value, &tb);
+  std::string text = "a Python error";
+  if (value) {
+    if (PyObject *str = PyObject_Str(value)) {
+      if (const char *c = PyUnicode_AsUTF8(str))
+        text = c;
+      Py_DECREF(str);
+    }
+  }
+  PyErr_Clear();
+  Py_XDECREF(type);
+  Py_XDECREF(value);
+  Py_XDECREF(tb);
+  return text;
+}
+
+// The trainers' `fitness`: None (no selection), "heldout" (the held-out loss on a world list's
+// held-out worlds, train_worlds::select_heldout), or a callable f(step, path) -> float, higher
+// better, `path` the checkpoint's .cvcnav (checkpoint_prefix's, else `scratch`, rewritten each
+// time). The callable runs with the GIL taken back; an error it raises ends training with it.
+cvc::nav::coef_trainer::checkpoint_fitness
+pycvc_nav_fitness(cvc::nav::train_config &cfg, PyObject *fitness, const std::string &scratch) {
+  if (!fitness || fitness == Py_None)
+    return {};
+  if (PyUnicode_Check(fitness)) {
+    const std::string v = PyUnicode_AsUTF8(fitness);
+    if (v.empty())
+      return {};
+    if (v != "heldout")
+      throw std::invalid_argument("pycvc: fitness is None, \"heldout\" or a callable f(step, "
+                                  "path), not \"" +
+                                  v + "\"");
+    if (cfg.worlds.empty())
+      throw std::invalid_argument("pycvc: fitness \"heldout\" needs a world list (worlds, or a "
+                                  "split)");
+    cfg.worlds.select_heldout = true;
+    return {};
+  }
+  if (!PyCallable_Check(fitness))
+    throw std::invalid_argument("pycvc: fitness is None, \"heldout\" or a callable f(step, path)");
+  const std::string prefix = cfg.checkpoint_prefix;
+  return [fitness, prefix, scratch](const cvc::nav::coef_mlp &policy, int step) {
+    std::string path = cvc::nav::coef_checkpoint_path(prefix, step);
+    if (prefix.empty()) {
+      path = scratch;
+      policy.save(path, "pycvc: a checkpoint being scored");
+    }
+    PyGILState_STATE g = PyGILState_Ensure();
+    PyObject *r = PyObject_CallFunction(fitness, "is", step, path.c_str());
+    double v = r ? PyFloat_AsDouble(r) : 0.0;
+    std::string err;
+    if (!r || PyErr_Occurred())
+      err = pycvc_nav_py_error();
+    Py_XDECREF(r);
+    PyGILState_Release(g);
+    if (!err.empty())
+      throw std::runtime_error("the fitness raised: " + err);
+    return v;
+  };
+}
+
 } // namespace
 %}
 
@@ -541,6 +674,10 @@ inline PyObject *pycvc_belief_contract_dict(const cvc::nav::belief_material_cont
 %feature("kwargs") pycvc::nav_sim_world_set_colors;
 %feature("kwargs") pycvc::nav_sim_world_set_policy;
 %feature("kwargs") pycvc::nav_sim_world_add_plane;
+%feature("kwargs") pycvc::nav_train_coef_mlp;
+%feature("compactdefaultargs") pycvc::nav_train_coef_mlp;
+%feature("kwargs") pycvc::nav_train_coef_mlp_jolt;
+%feature("compactdefaultargs") pycvc::nav_train_coef_mlp_jolt;
 
 %inline %{
   namespace pycvc {
@@ -2664,24 +2801,39 @@ inline PyObject *pycvc_belief_contract_dict(const cvc::nav::belief_material_cont
 
   // Self-supervised training of the CoefMLP navigation policy from a scene's
   // occupancy (cvc::nav::coef_train) — NO torch, NO Python numerics. Trains and
-  // writes the versioned .cvcnav to `out_path`; returns the final window loss.
-  // `occ` is a (H,W) uint8/bool free/obstacle grid; `rollout` is 0 (surrogate) or
-  // 1 (bicycle); `use_cuda` picks the device-resident GPU trainer when this pycvc
-  // was built with CUDA and a device is present. The CPU path releases the GIL
-  // during training. This is the OPT-IN native trainer behind GRL-SNAM's
-  // GRL_SNAM_TRAIN_BACKEND flag; the torch coef_train.py stays canonical.
+  // writes the versioned .cvcnav to `out_path`; returns which backend ran (1.0 the
+  // GPU, 0.0 the CPU). `occ` is a (H,W) uint8/bool free/obstacle grid; `rollout` is
+  // 0 (surrogate) or 1 (bicycle); `use_cuda` picks the device-resident GPU trainer
+  // when this pycvc was built with CUDA and a device is present. The CPU path
+  // releases the GIL during training. This is the OPT-IN native trainer behind
+  // GRL-SNAM's GRL_SNAM_TRAIN_BACKEND flag; the torch coef_train.py stays canonical.
+  //
+  // Keyword arguments (docs/NAV_TRAINING.md, "Training on many worlds"):
+  //   history_path, checkpoint_every, checkpoint_prefix — train_config's: a JSON-lines
+  //     history (cvc.nav.coef_train_history/v1), the checkpoints' cadence (0 = 25) and
+  //     each checkpoint's .cvcnav.
+  //   fitness — which checkpoint training ends on: None (the last), "heldout" (the
+  //     least held-out loss on a world list), or a callable f(step, path) -> float,
+  //     higher better, `path` the checkpoint's .cvcnav.
+  //   worlds — a list of world ids, resolved through app's world registry (`registry`,
+  //     a JSON-lines file of specs, is loaded into it first); or split (a
+  //     cvc.world_split/1's text), family (its family's text) and role. Then `occ` and
+  //     the extent are not read: each world's scene is its grid at cell_m (half_m) in
+  //     metres, with scale, rr, d_hat, dt and vmax its frame and vehicle as for an
+  //     occupancy scene. heldout_role ("" = the split's "validation") and heldout_count
+  //     pick the held-out worlds each checkpoint is evaluated on.
+  // The GPU trainer takes none of these: with any of them, training runs on the CPU.
   double nav_train_coef_mlp(PyObject *occ, double min_x, double min_y, double max_x, double max_y,
                             double scale, double rr, double d_hat, double dt, double vmax,
                             int steps, int horizon, int n, int window, int hidden, double lr,
                             double w_coll, double grad_clip, unsigned seed, int rollout,
-                            int use_cuda, const char *out_path) {
-    int rows, cols;
-    PyArrayObject *a = pycvc_nav_as_u8(occ, rows, cols);
-    cvc::nav::training_scene sc = cvc::nav::occupancy_scene(
-        static_cast<const std::uint8_t *>(PyArray_DATA(a)), rows, cols, min_x, min_y, max_x, max_y,
-        scale, (float)rr, (float)d_hat, (float)dt, (float)vmax);
-    Py_DECREF(a);
-
+                            int use_cuda, const char *out_path, const char *history_path = "",
+                            int checkpoint_every = 0, const char *checkpoint_prefix = "",
+                            PyObject *fitness = nullptr, PyObject *worlds = nullptr,
+                            const char *split = "", const char *family = "",
+                            const char *role = "train", const char *heldout_role = "",
+                            int heldout_count = 4, double cell_m = 2.0, double half_m = 0.0,
+                            const char *registry = "", std::shared_ptr<cvc::app> app = nullptr) {
     cvc::nav::train_config cfg;
     cfg.steps = steps;
     cfg.horizon = horizon;
@@ -2694,22 +2846,50 @@ inline PyObject *pycvc_belief_contract_dict(const cvc::nav::belief_material_cont
     cfg.seed = seed;
     cfg.rollout =
         rollout == 1 ? cvc::nav::rollout_kind::bicycle : cvc::nav::rollout_kind::surrogate;
+    const bool on_worlds = pycvc_nav_train_options(
+        cfg, history_path, checkpoint_every, checkpoint_prefix, worlds, split, family, role,
+        heldout_role, heldout_count, cell_m, half_m, scale, rr, d_hat, dt, vmax, registry, app);
+    const cvc::nav::coef_trainer::checkpoint_fitness fit =
+        pycvc_nav_fitness(cfg, fitness, std::string(out_path) + ".scoring.cvcnav");
+    std::optional<cvc::nav::training_scene> sc;
+    if (!on_worlds) {
+      int rows, cols;
+      PyArrayObject *a = pycvc_nav_as_u8(occ, rows, cols);
+      sc = cvc::nav::occupancy_scene(static_cast<const std::uint8_t *>(PyArray_DATA(a)), rows,
+                                     cols, min_x, min_y, max_x, max_y, scale, (float)rr,
+                                     (float)d_hat, (float)dt, (float)vmax);
+      Py_DECREF(a);
+    }
+    const bool plain = !on_worlds && !fit && !cfg.worlds.select_heldout &&
+                       cfg.history_path.empty() && cfg.checkpoint_prefix.empty();
 
     bool used_cuda = false;
 #ifdef CVC_USING_CUDA
-    if (use_cuda && cvc::nav::train_cuda_available()) {
-      cvc::nav::coef_mlp policy = cvc::nav::train_coef_mlp_cuda(sc, cfg);
+    if (use_cuda && plain && cvc::nav::train_cuda_available()) {
+      cvc::nav::coef_mlp policy = cvc::nav::train_coef_mlp_cuda(*sc, cfg);
       policy.save(out_path, "trained by pycvc.nav_train_coef_mlp (cuda)");
       used_cuda = true;
     }
 #else
     (void)use_cuda;
+    (void)plain;
 #endif
     if (!used_cuda) {
-      cvc::nav::coef_trainer tr(cfg, 1);
-      Py_BEGIN_ALLOW_THREADS tr.train(sc);
-      Py_END_ALLOW_THREADS tr.to_coef_mlp().save(out_path,
-                                                 "trained by pycvc.nav_train_coef_mlp (cpu)");
+      std::exception_ptr err;
+      Py_BEGIN_ALLOW_THREADS;
+      try {
+        cvc::nav::coef_trainer tr(cfg, 1);
+        if (on_worlds)
+          tr.train(*app, false, fit);
+        else
+          tr.train(*sc, false, fit);
+        tr.to_coef_mlp().save(out_path, "trained by pycvc.nav_train_coef_mlp (cpu)");
+      } catch (...) {
+        err = std::current_exception();
+      }
+      Py_END_ALLOW_THREADS;
+      if (err)
+        std::rethrow_exception(err);
     }
     return used_cuda ? 1.0 : 0.0; // which backend ran (weights are on disk at out_path)
   }
@@ -2724,20 +2904,24 @@ inline PyObject *pycvc_belief_contract_dict(const cvc::nav::belief_material_cont
   // dict (the drive's gain, brake gain, resistance trim and lag in s; the factors on the tires,
   // drag, rolling resistance and dampers; the price per unit of port work and the idle power in
   // the frame's units; and, on the fitted ticks, the books' errors and the one-tick twist rms).
+  // The keyword arguments are nav_train_coef_mlp's, but for the held-out ones (no held-out
+  // evaluation on Jolt: score it with a callable fitness); on a world list the calibration is on
+  // the list's first world.
   PyObject *nav_train_coef_mlp_jolt(PyObject *occ, double min_x, double min_y, double max_x,
                                     double max_y, double scale, double rr, double d_hat, double dt,
                                     double vmax, int steps, int horizon, int n, int window,
                                     int hidden, double lr, double w_coll, double w_energy,
                                     double grad_clip, unsigned seed, const char *vehicle,
                                     double veh_L, double veh_a_max, double veh_a_lat_max,
-                                    int calib_agents, int calib_steps, const char *out_path) {
+                                    int calib_agents, int calib_steps, const char *out_path,
+                                    const char *history_path = "", int checkpoint_every = 0,
+                                    const char *checkpoint_prefix = "", PyObject *fitness = nullptr,
+                                    PyObject *worlds = nullptr, const char *split = "",
+                                    const char *family = "", const char *role = "train",
+                                    double cell_m = 2.0, double half_m = 0.0,
+                                    const char *registry = "",
+                                    std::shared_ptr<cvc::app> app = nullptr) {
     const cvc::physics::vehicle_desc desc = pycvc_nav_jolt_vehicle(vehicle);
-    int rows, cols;
-    PyArrayObject *a = pycvc_nav_as_u8(occ, rows, cols);
-    cvc::nav::training_scene sc = cvc::nav::occupancy_scene(
-        static_cast<const std::uint8_t *>(PyArray_DATA(a)), rows, cols, min_x, min_y, max_x, max_y,
-        scale, (float)rr, (float)d_hat, (float)dt, (float)vmax);
-    Py_DECREF(a);
     cvc::nav::train_config cfg;
     cfg.steps = steps;
     cfg.horizon = horizon;
@@ -2752,18 +2936,54 @@ inline PyObject *pycvc_belief_contract_dict(const cvc::nav::belief_material_cont
     cfg.veh_L = (float)veh_L;
     cfg.veh_a_max = (float)veh_a_max;
     cfg.veh_a_lat_max = (float)veh_a_lat_max;
-    cvc::nav::dyn4_calibration cal;
-    std::string err;
-    Py_BEGIN_ALLOW_THREADS try {
-      cal = cvc::physics::use_jolt_rollout(cfg, sc, desc, calib_agents, calib_steps, seed);
-      cvc::nav::coef_trainer tr(cfg, 1);
-      tr.train(sc);
-      tr.to_coef_mlp().save(out_path, "trained by pycvc.nav_train_coef_mlp_jolt (jolt)");
-    } catch (const std::exception &e) {
-      err = e.what();
+    const bool on_worlds = pycvc_nav_train_options(cfg, history_path, checkpoint_every,
+                                                   checkpoint_prefix, worlds, split, family, role,
+                                                   "", 4, cell_m, half_m, scale, rr, d_hat, dt,
+                                                   vmax, registry, app);
+    const cvc::nav::coef_trainer::checkpoint_fitness fit =
+        pycvc_nav_fitness(cfg, fitness, std::string(out_path) + ".scoring.cvcnav");
+    std::optional<cvc::nav::training_scene> sc;
+    if (!on_worlds) {
+      int rows, cols;
+      PyArrayObject *a = pycvc_nav_as_u8(occ, rows, cols);
+      sc = cvc::nav::occupancy_scene(static_cast<const std::uint8_t *>(PyArray_DATA(a)), rows,
+                                     cols, min_x, min_y, max_x, max_y, scale, (float)rr,
+                                     (float)d_hat, (float)dt, (float)vmax);
+      Py_DECREF(a);
     }
-    Py_END_ALLOW_THREADS if (!err.empty()) throw std::runtime_error(
-        "pycvc.nav_train_coef_mlp_jolt: " + err);
+    cvc::nav::dyn4_calibration cal;
+    std::exception_ptr err;
+    Py_BEGIN_ALLOW_THREADS;
+    try {
+      std::shared_ptr<const cvc::nav::training_scene> first;
+      if (on_worlds) { // calibrated on the list's first world, its scene kept for training
+        cfg.worlds.cache = std::make_shared<cvc::nav::world_scene_cache>(cfg.worlds.scene);
+        const cvc::nav::world_list list =
+            cfg.worlds.split ? cvc::nav::world_list(*app, cfg.worlds, cfg.worlds.role)
+                             : cvc::nav::world_list(*app, cfg.worlds.ids);
+        if (list.empty())
+          throw std::invalid_argument("role '" + cfg.worlds.role + "' lists no worlds");
+        first = cfg.worlds.cache->get(*app, list.spec(0), cfg.worlds.resolve);
+      }
+      cal = cvc::physics::use_jolt_rollout(cfg, on_worlds ? *first : *sc, desc, calib_agents,
+                                           calib_steps, seed);
+      cvc::nav::coef_trainer tr(cfg, 1);
+      if (on_worlds)
+        tr.train(*app, false, fit);
+      else
+        tr.train(*sc, false, fit);
+      tr.to_coef_mlp().save(out_path, "trained by pycvc.nav_train_coef_mlp_jolt (jolt)");
+    } catch (...) {
+      err = std::current_exception();
+    }
+    Py_END_ALLOW_THREADS;
+    if (err) {
+      try {
+        std::rethrow_exception(err);
+      } catch (const std::exception &e) {
+        throw std::runtime_error(std::string("pycvc.nav_train_coef_mlp_jolt: ") + e.what());
+      }
+    }
     return pycvc_nav_calibration_dict(cal);
   }
 

@@ -2,8 +2,8 @@
 
 **Version:** libcvc 3.3.0
 **Status:** Production ✅ (CPU + CUDA, gradcheck-validated)
-**Headers:** `cvc/nav/coef_train.h`, `cvc/nav/detail/diff_rollout.h`, `cvc/nav/coef_mlp.h`
-**Tests:** `nav_coef_train_test` (10 gtests; CUDA parity when `CVC_ENABLE_CUDA`)
+**Headers:** `cvc/nav/coef_train.h`, `cvc/nav/coef_train_worlds.h`, `cvc/nav/detail/diff_rollout.h`, `cvc/nav/coef_mlp.h`
+**Tests:** `nav_coef_train_test` (CUDA parity when `CVC_ENABLE_CUDA`), `nav_coef_train_worlds_test`
 
 Train the `cvc::nav` navigation policy (`coef_mlp`) **from pure C++ — no libtorch,
 no Python** — by self-supervised optimization over a scene's SDF. There is no
@@ -24,6 +24,7 @@ deploys on and dropped straight into the swarm.
 - [Energy in the loss: the power model (P8c)](#energy-in-the-loss-the-power-model-p8c)
 - [Training on Jolt: `rollout_kind::jolt`](#training-on-jolt-rollout_kindjolt)
 - [Scene source](#scene-source)
+- [Training on many worlds](#training-on-many-worlds)
 - [CPU vs CUDA (device-resident)](#cpu-vs-cuda-device-resident)
 - [Exporting weights](#exporting-weights)
 - [Hyperparameters](#hyperparameters)
@@ -1450,6 +1451,135 @@ training_scene scene = occupancy_scene(occ.data(), rows, cols,
                                        -400, -400, 400, 400, /*scale=*/0.02f);
 ```
 
+- **`grid_scene(world_grid, scale, rr, d_hat, dt, vmax)`** — a world as the navigator sees it
+  (`cvc/nav/world_grid.h`: `make_grid` of a generated world, a data bundle's city, a flat square)
+  at its real size: the grid's occupancy, its edge wall included, over its extent in metres, at
+  `scale` normalized units per metre. Nothing is rescaled to fit the policy.
+
+**The frame.** A scene's normalized point is `((x - cx) * scale, (y - cy) * scale)` with
+`cx = cy = 0`: both factories put the frame's origin at the world's. `configure()` (world_grid.h)
+centres a `sim_world` on its grid instead, so for a grid off the origin the two frames differ by
+the grid's centre times `scale`. Training does not see it: the SDF, the starts and goals and a
+plant's batch all go through the scene's `cx` and `cy`, and the policy's features (the SDF at the
+agent, the goal's distance and direction) do not change under a translation, so a policy trained
+in one frame drives the same in the other. What does not carry over is a normalized point:
+`sample_starts_goals`' are in the scene's frame, and `cvc::physics::reach_on_plant` reads a scene
+in it (its `sim_world` takes no centre and its ground box sits on the origin), which is why the
+factories keep `cx = cy = 0` rather than `configure()`'s centre. Keep a world's coordinates near
+its origin (a generated world's are) so the floats stay fine.
+
+## Training on many worlds
+
+One scene teaches a policy one map. `train_config::worlds` (`train_worlds`) gives the trainer a
+list of worlds by their ids ([WORLD_IDENTITY.md](roadmap/WORLD_IDENTITY.md), section 8), held out
+by world, never by episode, and `coef_trainer::train(app)` trains on them:
+
+```cpp
+#include <cvc/nav/coef_train.h>
+#include <cvc/world/world_family.h>
+using namespace cvc::nav;
+namespace w = cvc::world;
+
+cvc::app app;
+train_config cfg;
+cfg.steps = 400;
+cfg.history_path = "run/history.jsonl";
+cfg.worlds.family = std::make_shared<w::world_family>(w::world_family::from_json(family_text));
+cfg.worlds.split = std::make_shared<w::world_split>(w::world_split_from_json(split_text));
+cfg.worlds.role = "train";        // the split's train role; "validation" is held out
+cfg.worlds.select_heldout = true; // end on the checkpoint with the least held-out loss
+coef_trainer tr(cfg);
+tr.train(app);                    // tr.batch_worlds(): each batch's world id; tr.heldout()
+```
+
+- **The list.** World ids (`worlds.ids`: 64 hex digits, or a prefix of at least 8), each resolved
+  through the app's world registry (`cvc::world::resolve_world`; add specs to
+  `world_registry_of(app)` or load a JSON-lines registry); or a split and one of its roles
+  (`worlds.split`, `worlds.role`), with the split's family (`worlds.family`) when the role lists
+  index ranges. A role of 100000 members is not expanded: the k-th world is found from its range.
+  A world the registry does not know, a sealed or unknown role, a family that is not the split's
+  and held-out worlds that are also trained on all throw `std::invalid_argument` naming them,
+  before any training.
+- **The draw.** Each fresh batch draws its world by the run's seed: batch b takes the list's
+  `world_draw(seed, b, size)`-th world, a permutation of the list for each pass over it (a
+  cycle-walking Feistel network over splitmix64, integer work only), so every world is drawn once
+  a pass, the same order on every platform, for any size with no memory. With `episode_steps`
+  (Jolt), a batch keeps its world until its episode ends.
+- **The scenes.** A world's scene is built once and kept by its id (`world_scene_cache`,
+  `coef_train_worlds.h`): `generate_world(app, spec)` (its inputs checked by their SHA-256), its
+  geometry's grid (`make_grid` at `worlds.scene.cell_m`, `half_m`, `inflate`) and `grid_scene`.
+  The frame and vehicle are in metres: `scale` 0.05 (one unit is 20 m) and nav_scrub's Humvee
+  (`rr_m` 1.2, `d_hat_m` 3, `vmax_mps` 8, `dt` 0.05 s) by default, so a world is trained on with
+  the vehicle the scrubber deploys there. A scene holds about rows x cols x 17 bytes (4.3 MB for a
+  1 km world at 2 m); `worlds.keep` > 0 keeps only that many, the most recently used, and
+  `worlds.cache` shares one cache between trainers on one app.
+- **The held-out evaluation.** At each checkpoint (step 0, every `checkpoint_every` steps, the
+  last), the training loss, with no gradient, of `heldout_agents` agents drawn with `heldout_seed`
+  on each held-out world over the horizon. The worlds are `heldout_ids`, or the first
+  `heldout_count` (4; 0 = all) of the split's `heldout_role`, which defaults to `validation` when
+  the split lists that role. It runs without a history too (`tr.heldout()`). `select_heldout`
+  selects on it (minus the mean held-out loss as the fitness) when `train()` is given no fitness;
+  a fitness given wins, and the held-out loss is recorded beside it. Not on `rollout_kind::jolt`,
+  whose plant holds the batch being trained: score Jolt with a fitness.
+- **The probe** (the history's head numbers) is drawn on the first batch's world.
+- **CPU only.** `train_coef_mlp_cuda` takes one scene.
+
+**What the history says** (`cvc.nav.coef_train_history/v1`; a run on one scene writes none of these
+fields, so its history is as before):
+
+| record | field | what |
+|---|---|---|
+| header | `family`, `split`, `role` | the split's family id, the split's id (the SHA-256 of its canonical bytes) and the role trained on; `null` for a list of ids |
+| header | `worlds` | the world ids the run's batches draw, in the order first drawn |
+| header | `heldout_role`, `heldout_worlds` | the held-out role (`null` for `heldout_ids`) and the worlds evaluated |
+| header | `select_heldout`, `world_scene` | whether it selects on the held-out loss; the scene options (`cell_m`, `half_m`, `inflate`, `scale`, `rr_m`, `d_hat_m`, `vmax_mps`, `dt`) |
+| step | `world` | the id of the world the step's batch drove |
+| checkpoint | `split` | the training split's id (`null` for a list of ids); a checkpoint's `.cvcnav` names it too |
+| checkpoint | `heldout` | `{"role", "loss", "worlds": [{"id", "loss"}, ...]}`: the held-out pass, the mean and each world's |
+| end | `worlds` | the world ids trained on, in the order first drawn |
+
+The scrubber (`cvc nav scrub`, [NAV_LAB.md](NAV_LAB.md)) charts every numeric field as a series, so
+`checkpoint.heldout.loss` is one of its curves with nothing more to do.
+
+**From Python.** `nav_train_coef_mlp` and `nav_train_coef_mlp_jolt` take keyword arguments after
+their positional ones (both still work positionally as before):
+
+| keyword | default | what |
+|---|---|---|
+| `history_path`, `checkpoint_every`, `checkpoint_prefix` | "", 0, "" | `train_config`'s |
+| `fitness` | None | which checkpoint training ends on: None (the last), `"heldout"` (the least held-out loss; a world list), or a callable `f(step, path) -> float`, higher better, `path` the checkpoint's `.cvcnav` |
+| `worlds` | None | a list of world ids |
+| `split`, `family`, `role` | "", "", "train" | a split's and its family's JSON text, and the role trained on |
+| `heldout_role`, `heldout_count` | "", 4 | `nav_train_coef_mlp` only |
+| `cell_m`, `half_m` | 2.0, 0.0 | the worlds' grid |
+| `registry` | "" | a JSON-lines file of specs loaded into the app's world registry first |
+| `app` | None | the app whose registry resolves the ids (a new one when None) |
+
+With `worlds` or `split`, `occ` and the extent are not read (pass `None` and zeros), and `scale`,
+`rr`, `d_hat`, `dt` and `vmax` are the worlds' frame and vehicle, normalized as for an occupancy
+scene. The GPU path takes none of these: with any of them, `nav_train_coef_mlp` trains on the CPU
+(it returns 0.0). `nav_train_coef_mlp_jolt` calibrates on the list's first world.
+
+```python
+import pycvc
+family = open("family.json").read()
+split = open("split.json").read()
+pycvc.nav_train_coef_mlp(
+    None, 0.0, 0.0, 0.0, 0.0, 0.05, 0.06, 0.15, 0.05, 0.4,  # no occ; frame and vehicle
+    400, 28, 192, 7, 64, 5e-5, 3.0, 5.0, 1, 0, 0, "coef.cvcnav",
+    history_path="run/history.jsonl", checkpoint_every=25, fitness="heldout",
+    split=split, family=family, role="train")
+```
+
+`cvc-cli` has no coef-training command (`cvc nav` scrubs a training run's checkpoints; it does not
+train), so there is no `--worlds` flag there: train from C++ or pycvc.
+
+**Tests:** `nav_coef_train_worlds_test` (the draw is a permutation each pass; a grid scene keeps
+its world's size and frame; two worlds of a small family train and the history names both; the
+same seed draws the same worlds in the same order and builds each scene once; a held-out pass on
+the validation role, selected on; a missing world fails by name; a list is checked before
+training) and `test_pycvc_nav_train_worlds.py`.
+
 ## CPU vs CUDA (device-resident)
 
 | entry point | where | notes |
@@ -1512,6 +1642,7 @@ Drop it in the canonical install location `$PREFIX/share/cvc/nav/coef_mlp.cvcnav
 | `episode_tol` | 0.15 | the arrival distance that ends an episode early |
 | `coll_offsets`, `coll_rr` | empty, 0.0 | `rollout == jolt`: the collision penalty on discs of radius `coll_rr` along the heading from the rear axle; empty = one disc of the scene's `rr` on the axle |
 | `rollout` | `surrogate` | see [the switch](#the-rollout-switch-surrogate-vs-bicycle) |
+| `worlds` | empty | many worlds by id, or a split and a role, for `train(app)`: see [Training on many worlds](#training-on-many-worlds) |
 
 ## How it works
 

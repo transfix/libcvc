@@ -56,12 +56,43 @@ in the app's repository.
   answers at once with *loading*, *ready* or *failed*. The fetch, the decode, the downscale
   and the fit (crop or pad, plus the circle mask) run as one job.
   - Natively, the job runs on the app's background pool.
-  - In single-threaded wasm there is no pool thread. The cache runs one step (a fetch with its
+  - In single-threaded wasm there is no pool thread. The cache runs one step (a fetch, a
     decode, or a fit) per `Runtime::drain`, between frames and never inside the walk, so a feed's
-    images arrive over several frames instead of stalling one. Until #914 lands, that step's
-    request blocks its frame, as `http-get` does there today. After #914, the request is started
-    with `cvc::net::start`, so the frame loop keeps going while it is out. Decoding in the
-    browser (`createImageBitmap`) would take the decode off the frame too, and is later work.
+    images arrive over several frames instead of stalling one. Since #914 the request is started
+    with `cvc::net::start`, so the frame loop keeps going while it is out.
+  - The browser decodes a still picture there itself, off the page's thread. When the reply
+    comes in, the cache reads its header (`cvc::read_image_header`: the format, the size, whether
+    it is animated, within the decoder's caps) and hands the bytes to a worker,
+    `cvc-image-worker.js`, which the page serves beside its module's .js (arigl-web and
+    ariglx-web ship it). `createImageBitmap` decodes and downscales the picture to 2048 px (the
+    browser runs that on threads of its own), and an `OffscreenCanvas` in the worker reads its
+    pixels back. The page copies them into the module (about 5 ms for 2048x1536), and the fit to
+    the box is a step. At most 4 pictures are out at once, so a feed's pictures are not all
+    decoded, full size, together. Before, each decode took its frame in wasm: a 3000x2250 JPEG,
+    about 0.3 s. `getImageData` on the page's own thread would still have been 70-85 ms a
+    picture, which is why it is read back in the worker.
+    - The fit's resample from 2048 px was then most of what was left on the page's thread, so
+      the worker also reads back a copy at the scale the box that asked takes the picture to
+      (`fit_scale`, a little over for rounding), and a box of a width and a height that copy has
+      the pixels for is fitted from it: the same raster from about an eighth of the pixels for
+      a feed's box. The 2048 px picture is still kept to fit other boxes (the viewer). A box of
+      a width alone takes the picture's aspect, which the copy's rounding would move by a pixel,
+      so it is fitted from the 2048 px picture.
+    - The size is asked for along the header's long side only: the browser applies a JPEG's
+      EXIF orientation (Chrome does even with `imageOrientation: 'none'`), and a turned photo's
+      long side is then the other one. It comes back over 2048, and the worker's canvas
+      downscales it the rest of the way. stb reads no EXIF, so natively, and where stb decodes in
+      a browser, such a photo shows as stored.
+    - stb still decodes, a step at a time, what the page doesn't: an animated GIF or WebP (stb
+      and libwebp keep its frames), a picture the browser can't decode, a format the header
+      doesn't say (TIFF, AVIF, HEIC through ImageMagick), and every picture on a page without
+      the worker file or whose Content-Security-Policy refuses it (a `blob:` worker would need
+      `worker-src blob:`; the file needs only `script-src 'self'`).
+    - Measured in headless Chromium 156 with 30 of cy-pca/nicotina's tests/web_media.py
+      pictures (3000x2250 JPEGs), from a Chrome trace's main-thread CPU time: each picture had a
+      task of 435-730 ms; now none is over 50 ms (the longest 40-43 ms), and the load's
+      main-thread CPU went from about 19 s to 3.7 s. web_media.py's feed phase: long tasks 9.5 s
+      -> 1.9 s, the longest frame 650 -> 233 ms, the viewer's original 517 -> 83 ms.
   - Each decode is bounded by a size cap: 8192 px a side and 64 MiB of encoded bytes.
   - The frame thread only publishes the finished raster (`set_image`) and draws it.
 - **Formats.** PNG, JPEG, GIF (first frame) and BMP decode with stb from memory, and WebP with
@@ -80,10 +111,22 @@ in the app's repository.
   one, and the error goes in the tooltip, never with a token in it. `status: KEY` (optional)
   has the widget keep `loading|ready|failed` at that state key, with the reason at
   `KEY.error`, for a document's fallback and for tests.
-- **Cache.** The cache lives in memory, per runtime, keyed by `(uri, auth name)`. It holds
-  fitted rasters up to 64 MiB in LRU order, and evicts entries no widget has drawn for 30 s
-  (`ImageCache::Limits`; the backends drop an evicted raster's texture too). Requests for the same URL share one fetch (single-flight). A
-  failed entry is retried after 30 s, or when the URL changes.
+- **Cache.** The cache lives in memory, per runtime, keyed by `(uri, auth name)`
+  (`ImageCache::Limits`; the backends drop an evicted raster's texture too; `ImageCache::stats`
+  counts what it holds and does).
+  - It holds fitted rasters up to 64 MiB in LRU order, but never evicts one drawn in the last
+    2 s (`keep_seconds`). A screen that shows more than the cap keeps it all. Until 2026-12-06
+    it evicted the least recently drawn picture on screen, which was asked for again on the next
+    frame, decoded again, and evicted another: a feed in a large window never finished loading.
+  - It evicts entries no widget has drawn for 5 minutes of drawing time (`idle_seconds`). It
+    was 30 s, which dropped a feed's pictures under a picture viewed for longer, and every one
+    of them was fetched, decoded and uploaded again on Back.
+  - The decoded images the rasters are fitted from (up to 2048 px) are kept to fit another box
+    (a window resized, the viewer's larger box) within their own 64 MiB (`max_base_bytes`), the
+    most recently fitted from first. Before, each was kept while any raster of it was, uncounted:
+    30 phone photos in a feed kept 30 of them, 12 MiB each.
+  - Requests for the same URL share one fetch (single-flight). A failed entry is retried after
+    30 s, or when the URL changes.
 - **Transparency in terminals.** Half-blocks leave a transparent pixel's half of the cell at
   the terminal's own background, so a circle avatar has no black corners on a light terminal.
   Kitty sends RGBA (`f=32`). Sixel and iTerm (JPEG) composite onto black.

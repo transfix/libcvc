@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cvc/algo/det_math.h>
 #include <cvc/world/grid.h>
 #include <cvc/world/npy.h>
 #include <cvc/world/terrain_source.h>
@@ -30,10 +31,12 @@
 namespace cvc {
 namespace world {
 
+namespace det = ::cvc::algo::det; // the same bits on every platform (det_math.h)
+
 double terrain_source::slope_deg(double x, double y, double h_m) const {
   const double dzdx = (sample(x + h_m, y) - sample(x - h_m, y)) / (2.0 * h_m);
   const double dzdy = (sample(x, y + h_m) - sample(x, y - h_m)) / (2.0 * h_m);
-  return std::atan(std::sqrt(dzdx * dzdx + dzdy * dzdy)) * 180.0 / 3.14159265358979323846;
+  return det::atan(std::sqrt(dzdx * dzdx + dzdy * dzdy)) * 180.0 / 3.14159265358979323846;
 }
 
 raster_heightfield::raster_heightfield(int rows, int cols, double min_x, double min_y, double max_x,
