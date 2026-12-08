@@ -1619,7 +1619,8 @@ jobs:
   # Content-Security-Policy (any violation fails): a document set from the page's origin must load
   # and run (on ari's terminal, its text must show), and a cross-origin or missing src must show
   # the error (src/arigl/web/test/arigl_web_smoke.mjs); and the context menu's Copy, Cut and Paste
-  # must go through the browser's clipboard (arigl_web_clipboard.mjs); on a Mac's platform Cmd
+  # must go through the browser's clipboard (arigl_web_clipboard.mjs); the Ariadne shell must take
+  # clicks through Apps › Counter › Add one and the Windows menu (the smoke); on a Mac's platform Cmd
   # must be the shortcut key (arigl_web_mac_keys.mjs); a picture's Save image...
   # and (save-url) must download the file (arigl_web_save.mjs). Two mounted applications with
   # relays must each join, mirror and call through their own connection (transfix/libcvc#1683),
@@ -1670,6 +1671,9 @@ jobs:
                    src/arisrv/tests/mounted_apps \
                    src/cvc/tests/data/ariadne_docset src/cvcGL/wasm cvcpkg/recipes/arigl-web \
                    src/cvcGL/Clipboard.cpp src/cvcGL/ariadne/ImGuiBackend.cpp \
+                   inc/cvc/gl/ariadne/ImGuiBackend.h src/cvc/ariadne/components/shell.ari \
+                   examples/ariadne/documents/apps/counter.ari \
+                   examples/ariadne/documents/json_feed.ari \
                    src/cvcGL/ImGuiOverlay.cpp src/cvcGL/ImGuiKeyNames.h src/cvcGL/SdlWindow.cpp \
                    src/cvcGL/Viewport.cpp inc/cvc/gl/Viewport.h src/cvcGL/ariadne/scene_views.cpp \
                    .github/workflows/ci.yml | grep -q .; then
