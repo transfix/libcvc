@@ -2774,3 +2774,350 @@ TEST(LockHomes, UnwoundWaitDeliversTheCancelsNotesFirst) {
     EXPECT_TRUE(mgr->table().empty());
   }
 }
+
+// --- S3c (L) ---
+// Protocol 4.16 and section 9 (threaded execution's S3-Q8): a holder's record moves with it to
+// another home, rekeyed by the source home inside the post of the moving process.
+
+namespace {
+
+/// A table of several homes (shared mode), each attached with a port of its own, so a note shows
+/// which home's port it carries.
+struct homes_table {
+  lock_table t;
+  std::vector<std::shared_ptr<detail::lock_port>> ports;
+  std::vector<detail::home_id> ids;
+
+  explicit homes_table(std::initializer_list<bool> prio, bool coalesce = true)
+      : t([&] {
+          lock_table::options o;
+          o.self_check = true;
+          o.one_home = false;
+          o.shared = true;
+          o.coalesce_relevels = coalesce;
+          return o;
+        }()) {
+    for (bool p : prio) {
+      ports.push_back(std::make_shared<detail::lock_port>(nullptr));
+      detail::lock_notes n;
+      ids.push_back(t.attach_home(p, ports.back(), nullptr, n));
+    }
+  }
+  detail::lock_pid pid(std::size_t home, int p) const { return {ids.at(home), p}; }
+  std::uint64_t acquire(detail::lock_pid p, lock_mode m, const std::vector<std::string> &keys,
+                        int base = 0) {
+    detail::lock_request r = request_of(m, keys);
+    const auto g = t.try_acquire(p, {"o", base}, r, {});
+    EXPECT_TRUE(g.has_value()) << "pid " << p.pid;
+    return g ? g->hold : 0;
+  }
+  std::uint64_t wait(detail::lock_pid p, lock_mode m, const std::vector<std::string> &keys,
+                     int base, detail::lock_notes &n) {
+    detail::lock_request r = request_of(m, keys);
+    const detail::block_result b = t.block(p, {"o", base}, r, {}, n);
+    EXPECT_EQ(b.state, ticket_state::queued) << "pid " << p.pid;
+    return b.tid;
+  }
+};
+
+/// The relevel notes of `n`, as (home, pid).
+std::vector<std::pair<detail::home_id, int>> relevels_of(const detail::lock_notes &n) {
+  std::vector<std::pair<detail::home_id, int>> out;
+  for (const detail::lock_note &x : n)
+    if (x.post.what == detail::lock_post::kind::relevel)
+      out.emplace_back(x.home, x.post.pid);
+  return out;
+}
+
+} // namespace
+
+TEST(LockTable, S3cMoveRekeysTheRecordAndEveryHold) {
+  // 4.16: the record and both holds of (H0, 7) become (H1, 7)'s; a waiter's edge follows them,
+  // and the release on the new key grants it. The old key owns nothing any more (I12).
+  homes_table w({false, false});
+  const detail::lock_pid p = w.pid(0, 7), p2 = w.pid(1, 7), q = w.pid(0, 8);
+  const std::uint64_t ha = w.acquire(p, X, {"a"});
+  const std::uint64_t hb = w.acquire(p, S, {"b"});
+  detail::lock_notes n;
+  w.wait(q, X, {"a"}, 0, n);
+  n.clear();
+  ASSERT_TRUE(w.t.move(p, w.ids[1], n));
+  EXPECT_TRUE(n.empty()); // H1 applies no priorities: no hint
+  w.t.check();
+  EXPECT_FALSE(w.t.rec_of(p).has_value());
+  const auto rec = w.t.rec_of(p2);
+  ASSERT_TRUE(rec.has_value());
+  EXPECT_EQ(rec->holds, (std::vector<std::uint64_t>{ha, hb}));
+  EXPECT_FALSE(rec->ticket.has_value());
+  EXPECT_EQ(w.t.hold_of(ha)->pid, p2);
+  EXPECT_EQ(w.t.hold_of(hb)->pid, p2);
+  EXPECT_EQ(w.t.blocking_sinks(q),
+            (std::vector<std::pair<detail::lock_pid, std::int64_t>>{{p2, 0}}));
+  EXPECT_NE(w.t.canonical().find("(" + std::to_string(w.ids[1]) + ",7)"), std::string::npos);
+  w.t.release(p, ha, n); // the old key: not its hold any more
+  EXPECT_TRUE(n.empty());
+  EXPECT_TRUE(w.t.hold_of(ha).has_value());
+  w.t.release(p2, ha, n); // the new key: the waiter is granted, its wake to H0
+  ASSERT_EQ(n.size(), 1u);
+  EXPECT_EQ(n[0].post.what, detail::lock_post::kind::wake);
+  EXPECT_EQ(n[0].home, w.ids[0]);
+  EXPECT_EQ(n[0].port, w.ports[0]);
+  w.t.check();
+  w.t.end(q, false, n);
+  w.t.end(p2, false, n);
+  EXPECT_TRUE(w.t.empty());
+}
+
+TEST(LockTable, S3cMoveToADetachedHomeIsRefused) {
+  // 4.16: a move to an attached home is taken, and one to a home no longer attached is refused,
+  // which changes nothing (I13).
+  homes_table w({false, true, false});
+  const detail::lock_pid p = w.pid(0, 7), p2 = w.pid(2, 7);
+  w.acquire(p, X, {"a"});
+  detail::lock_notes n;
+  ASSERT_TRUE(w.t.move(p, w.ids[2], n));
+  w.t.detach_home(w.ids[1], n);
+  const std::string before = w.t.canonical();
+  n.clear();
+  EXPECT_FALSE(w.t.move(p2, w.ids[1], n));
+  EXPECT_TRUE(n.empty());
+  EXPECT_EQ(w.t.canonical(), before);
+  EXPECT_TRUE(w.t.rec_of(p2).has_value());
+  EXPECT_FALSE(w.t.rec_of({w.ids[1], 7}).has_value());
+  w.t.check();
+  w.t.end(p2, false, n);
+  EXPECT_TRUE(w.t.empty());
+}
+
+TEST(LockTable, S3cMoveHintsAPriorityTarget) {
+  // 4.16: the record's inherited priority (-3, from a waiter on the priority home H1) is kept,
+  // nothing else is re-levelled, and a move to a home that applies priorities sends it one relevel
+  // note, with that home's port; a move to one that does not sends none.
+  homes_table w({false, true, false}, false);
+  const detail::lock_pid p = w.pid(0, 7), q = w.pid(1, 8);
+  w.acquire(p, X, {"a"});
+  detail::lock_notes n;
+  w.wait(q, X, {"a"}, -3, n);
+  ASSERT_EQ(w.t.rec_of(p)->inh, -3);
+  const lock_stats st0 = w.t.stats();
+  n.clear();
+  ASSERT_TRUE(w.t.move(p, w.ids[1], n)); // to the priority home
+  EXPECT_EQ(relevels_of(n), (std::vector<std::pair<detail::home_id, int>>{{w.ids[1], 7}}));
+  ASSERT_EQ(n.size(), 1u);
+  EXPECT_EQ(n[0].port, w.ports[1]);
+  EXPECT_EQ(w.t.rec_of({w.ids[1], 7})->inh, -3);
+  EXPECT_EQ(w.t.stats().relevels, st0.relevels + 1);
+  n.clear();
+  ASSERT_TRUE(w.t.move({w.ids[1], 7}, w.ids[2], n)); // on to the round-robin home
+  EXPECT_TRUE(n.empty());
+  EXPECT_EQ(w.t.rec_of({w.ids[2], 7})->inh, -3); // the manager's value, which H2 does not apply
+  w.t.check();
+  w.t.end(q, false, n);
+  w.t.end({w.ids[2], 7}, false, n);
+  EXPECT_TRUE(w.t.empty());
+}
+
+TEST(LockTable, S3cMoveCarriesTheCoalescingFlag) {
+  // 4.3 and 4.16: a relevel of (H0, 7) is pending (posted to H0, never applied there once the
+  // process has gone), so the flag moves with the record and the move's hint is coalesced. The
+  // adopt's re-read (read_inh) clears it, and the next change posts again.
+  homes_table w({true, true});
+  const detail::lock_pid p = w.pid(0, 7), p2 = w.pid(1, 7), q = w.pid(0, 8);
+  w.acquire(p, X, {"a"});
+  detail::lock_notes n;
+  w.wait(q, X, {"a"}, -3, n);
+  ASSERT_EQ(relevels_of(n), (std::vector<std::pair<detail::home_id, int>>{{w.ids[0], 7}}));
+  const lock_stats st0 = w.t.stats();
+  n.clear();
+  ASSERT_TRUE(w.t.move(p, w.ids[1], n));
+  EXPECT_TRUE(n.empty()) << "the flag was not carried: the hint went out";
+  EXPECT_EQ(w.t.stats().relevels_coalesced, st0.relevels_coalesced + 1);
+  EXPECT_EQ(w.t.read_inh(p2), -3); // the adopt's re-read clears the flag
+  n.clear();
+  w.t.set_base(q, -5, n);
+  EXPECT_EQ(relevels_of(n), (std::vector<std::pair<detail::home_id, int>>{{w.ids[1], 7}}));
+  EXPECT_EQ(w.t.rec_of(p2)->inh, -5);
+  w.t.check();
+  w.t.end(q, false, n);
+  w.t.end(p2, false, n);
+  EXPECT_TRUE(w.t.empty());
+}
+
+namespace {
+
+/// lock_test_hooks::in_table_move (a plain function, hence a global): it throws once at the armed
+/// point, 0 before the rekey and 1 after it (-1: none).
+int g_table_move_throw_at = -1;
+void throw_in_table_move(int pid, bool rekeyed) {
+  if (g_table_move_throw_at != (rekeyed ? 1 : 0))
+    return;
+  g_table_move_throw_at = -1;
+  throw std::runtime_error("injected into lock_table::move of pid " + std::to_string(pid));
+}
+
+} // namespace
+
+TEST(LockTable, S3cAMoveThatThrowsChangesNothing) {
+  // R3a F3: lock_table::move gives the strong guarantee. A throw before the rekey (begin_op's
+  // allocations or the insert's) or after it, its hint made (relevel_all's allocations, 4.16's
+  // self check, end_op's check()), leaves the record and its holds at (H0, 7), the caller's notes,
+  // the counters and the coalescing flag as they were, so the post can refuse the move (protocol
+  // 9.1). The move then goes through as if nothing had happened: one hint to the priority target.
+  for (const bool coalesce : {false, true})
+    for (const int at : {0, 1}) {
+      SCOPED_TRACE(std::string(coalesce ? "coalescing, " : "") +
+                   (at == 0 ? "before the rekey" : "after the rekey"));
+      homes_table w({false, true}, coalesce);
+      const detail::lock_pid p = w.pid(0, 7), p2 = w.pid(1, 7), q = w.pid(1, 8);
+      const std::uint64_t ha = w.acquire(p, X, {"a"});
+      const std::uint64_t hb = w.acquire(p, S, {"b"});
+      detail::lock_notes n;
+      w.wait(q, X, {"a"}, -3, n); // a waiter on the priority home: (H0, 7) inherits -3
+      ASSERT_EQ(w.t.rec_of(p)->inh, -3);
+      const std::string before = w.t.canonical();
+      const lock_stats st0 = w.t.stats();
+      detail::lock_test_hooks hooks;
+      hooks.in_table_move = throw_in_table_move;
+      n.clear();
+      n.push_back(detail::lock_note{w.ids[0], nullptr, {detail::lock_post::kind::wake, 99, 1}});
+      g_table_move_throw_at = at;
+      EXPECT_THROW(w.t.move(p, w.ids[1], n, &hooks), std::runtime_error);
+      EXPECT_EQ(g_table_move_throw_at, -1) << "the injection point was not reached";
+      g_table_move_throw_at = -1;
+      EXPECT_EQ(w.t.canonical(), before);
+      ASSERT_EQ(n.size(), 1u) << "the move's notes were left in the caller's";
+      EXPECT_EQ(n[0].post.pid, 99);
+      const lock_stats st1 = w.t.stats();
+      EXPECT_EQ(st1.relevels, st0.relevels);
+      EXPECT_EQ(st1.relevels_coalesced, st0.relevels_coalesced);
+      EXPECT_TRUE(w.t.rec_of(p).has_value());
+      EXPECT_FALSE(w.t.rec_of(p2).has_value());
+      EXPECT_EQ(w.t.hold_of(ha)->pid, p);
+      EXPECT_EQ(w.t.hold_of(hb)->pid, p);
+      EXPECT_NO_THROW(w.t.check());
+      n.clear();
+      ASSERT_TRUE(w.t.move(p, w.ids[1], n, &hooks)); // nothing armed
+      EXPECT_EQ(relevels_of(n), (std::vector<std::pair<detail::home_id, int>>{{w.ids[1], 7}}))
+          << "the hint was coalesced: the failed move left the record's flag set";
+      EXPECT_EQ(w.t.stats().relevels, st0.relevels + 1);
+      const auto rec = w.t.rec_of(p2);
+      ASSERT_TRUE(rec.has_value());
+      EXPECT_EQ(rec->holds, (std::vector<std::uint64_t>{ha, hb}));
+      EXPECT_EQ(rec->inh, -3);
+      w.t.check();
+      w.t.end(q, false, n);
+      w.t.end(p2, false, n);
+      EXPECT_TRUE(w.t.empty());
+    }
+}
+
+namespace {
+
+/// A scheduler side of a given policy (sched_side's are round-robin).
+struct policy_side {
+  fake_ops ops;
+  std::deque<std::string> written;
+  std::unique_ptr<detail::lock_home> home;
+  policy_side(std::shared_ptr<lock_manager> mgr, scheduling_policy policy)
+      : home(std::make_unique<detail::lock_home>(std::move(mgr), ops, policy)) {}
+  ~policy_side() { home.reset(); }
+  policy_side(const policy_side &) = delete;
+  policy_side &operator=(const policy_side &) = delete;
+  process &add(int pid, int priority = 0) {
+    process_ptr p = make_process();
+    p->pid = pid;
+    p->priority = priority;
+    p->status = process_status::ready;
+    return *ops.procs.insert(std::move(p));
+  }
+  detail::home_request request(lock_mode m, keys_t keys) {
+    home->begin_request();
+    detail::home_request r;
+    r.mode = m;
+    for (std::string_view k : keys) {
+      detail::home_request::key hk;
+      hk.written = written.emplace_back(k);
+      hk.node = home->lookup(0, hk.written);
+      if (!hk.node)
+        hk.absolute = hk.written;
+      r.keys.push_back(std::move(hk));
+    }
+    detail::canonicalize(r);
+    return r;
+  }
+  std::uint64_t take(process &p, lock_mode m, keys_t keys) {
+    detail::home_request r = request(m, keys);
+    const detail::enter_result e = home->try_enter(p, r, "");
+    EXPECT_NE(e.what, detail::enter_result::kind::busy) << "pid " << p.pid;
+    return e.hold;
+  }
+  bool wait(process &p, lock_mode m, keys_t keys) {
+    ops.procs.set_status(p, process_status::running);
+    detail::home_request r = request(m, keys);
+    return !home->wait(p, r, std::nullopt, "").has_value();
+  }
+};
+
+} // namespace
+
+TEST(LockHomes, S3cRekeyForMoveMovesAHoldersRecord) {
+  // Protocol 9.1 and 9.2 at the home level: the source home rekeys a holder's record to the
+  // target (rekey_for_move, which only the source home runs) and delivers the hint to the
+  // target's port; the process, adopted there with its inherited priority reset, re-reads -3;
+  // its release on the target grants the source's waiter, whose wake reaches the source's port.
+  for (const lock_threading mode : {lock_threading::single, lock_threading::shared}) {
+    SCOPED_TRACE(mode_name(mode));
+    const std::shared_ptr<lock_manager> mgr = make_manager(mode);
+    auto a = std::make_unique<policy_side>(mgr, scheduling_policy::round_robin);
+    auto b = std::make_unique<policy_side>(mgr, scheduling_policy::priority_rr);
+    EXPECT_TRUE(a->home->moves_holders());
+    process &p = a->add(1);
+    process &qa = a->add(2);
+    process &qb = b->add(3, -3);
+    const std::uint64_t h = a->take(p, X, {"k"});
+    ASSERT_TRUE(a->wait(qa, X, {"k"}));
+    ASSERT_TRUE(b->wait(qb, S, {"k"})); // lends -3 to p: b applies priorities
+    ASSERT_EQ(mgr->table().rec_of({a->home->id(), 1})->inh, -3);
+    a->home->drain_port();
+    b->home->drain_port();
+    // The move: out of A's table, the rekey in the post, into B's table (the adopt).
+    process_ptr moving = a->ops.procs.detach(1);
+    ASSERT_TRUE(moving);
+    ASSERT_TRUE(a->home->rekey_for_move(*moving, *b->home));
+    EXPECT_FALSE(mgr->table().rec_of({a->home->id(), 1}).has_value());
+    const auto rec = mgr->table().rec_of({b->home->id(), 1});
+    ASSERT_TRUE(rec.has_value());
+    EXPECT_EQ(rec->holds, (std::vector<std::uint64_t>{h}));
+    EXPECT_TRUE(b->home->port_pending()); // the hint
+    b->home->drain_port();                // before the adopt: no process 1 in B yet
+    process &q = *b->ops.procs.insert_ordered(std::move(moving));
+    q.inherited_priority = std::numeric_limits<int>::max();
+    b->home->apply_post(detail::lock_post{detail::lock_post::kind::relevel, 1, 0});
+    EXPECT_EQ(q.inherited_priority, -3);
+    try {
+      mgr->check();
+      a->home->check_quiescent();
+      b->home->check_quiescent();
+    } catch (const detail::lock_violation &v) {
+      ADD_FAILURE() << v.what();
+    }
+    b->home->release_frame(q, h, false);  // released as (B, 1)
+    EXPECT_TRUE(a->home->port_pending()); // qa's wake
+    a->home->drain_port();
+    EXPECT_EQ(a->ops.readies, (std::vector<int>{2}));
+    a->home->release_frame(qa, qa.locks->holds.back().id, false);
+    b->home->drain_port();
+    b->home->release_frame(qb, qb.locks->holds.back().id, false);
+    a->home->drain_port();
+    b->home->drain_port();
+    try {
+      mgr->check();
+    } catch (const detail::lock_violation &v) {
+      ADD_FAILURE() << v.what();
+    }
+    EXPECT_EQ(mgr->stats().holds, 0u);
+    a.reset();
+    b.reset();
+    EXPECT_TRUE(mgr->table().empty());
+  }
+}

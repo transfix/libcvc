@@ -67,6 +67,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_link_stats.h
   ../../inc/cvc/state/state_write_policy.h
   ../../inc/cvc/state/state_inbound_gate.h
+  ../../inc/cvc/state/relay_streams.h
   ../../inc/cvc/state/state_identity.h
   ../../inc/cvc/state/state_device_key.h
   ../../inc/cvc/state/state_distributed_metrics.h
@@ -96,6 +97,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/physics/immersion.h
   ../../inc/cvc/physics/ocean_surface.h
   ../../inc/cvc/physics/shore_mask.h
+  ../../inc/cvc/physics/wake_replica.h
   ../../inc/cvc/physics/vehicle.h
   ../../inc/cvc/physics/boat.h
   ../../inc/cvc/physics/body.h
@@ -202,6 +204,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/mol/molecule.h
   ../../inc/cvc/mol/molecule_intrinsics.h
   ../../inc/cvc/mol/surface.h
+  ../../inc/cvc/mol/skin.h
   ../../inc/cvc/mol/torsions.h
   ../../inc/cvc/mol/view.h
   ../../inc/cvc/volume/point_classes.h
@@ -319,6 +322,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/world/bundle.h
   ../../inc/cvc/world/generated_world.h
   ../../inc/cvc/world/world_spec.h
+  ../../inc/cvc/world/world_family.h
   ../../inc/cvc/world/terrain_lod.h
   ../../inc/cvc/world/road_grade.h
   ../../inc/cvc/world/cloud_layer.h
@@ -412,6 +416,7 @@ set(SOURCE_FILES
   mol/molecule_intrinsics.cpp
   mol/ses.cpp
   mol/surface.cpp
+  mol/skin.cpp
   mol/torsions.cpp
   mol/view.cpp
   volume/point_classes.cpp
@@ -493,6 +498,7 @@ set(SOURCE_FILES
   physics/hull.cpp
   physics/immersion.cpp
   physics/field_wake.cpp
+  physics/wake_replica.cpp
   physics/fluid_surface.cpp
   physics/flow_velocity.cpp
   physics/ocean_surface.cpp
@@ -547,6 +553,7 @@ set(SOURCE_FILES
   state/state_link_stats.cpp
   state/state_write_policy.cpp
   state/state_inbound_gate.cpp
+  state/relay_streams.cpp
   state/state_identity.cpp
   state/state_local_address.cpp
   state/state_device_key.cpp
@@ -610,6 +617,7 @@ set(SOURCE_FILES
   nav/geom_rollout.cpp
   nav/coef_mlp.cpp
   nav/coef_train.cpp
+  nav/coef_train_worlds.cpp
   nav/belief_occupancy.cpp
   nav/belief_material.cpp
   nav/policy_library.cpp
@@ -690,6 +698,7 @@ set(SOURCE_FILES
   world/bundle.cpp
   world/generated_world.cpp
   world/world_spec.cpp
+  world/world_family.cpp
   world/terrain_lod.cpp
   world/road_grade.cpp
   world/cloud_layer.cpp
@@ -756,8 +765,9 @@ endif()
 # (Clang's default on aarch64, macOS CI) rounds a grid point's position once instead of twice and
 # moves densities by up to 5e-5 relative (on MSVC, /fp:contract /arch:AVX2 gives the same misses),
 # so it is built without contraction. MSVC's /fp:strict, libcvc's default there, never contracts.
+# So are the SES field and the skin points, TexMol's to the bit the same way.
 if(NOT MSVC)
-  set_source_files_properties(mol/blur.cpp mol/ses.cpp PROPERTIES COMPILE_OPTIONS
+  set_source_files_properties(mol/blur.cpp mol/ses.cpp mol/skin.cpp PROPERTIES COMPILE_OPTIONS
                               "-ffp-contract=off")
 endif()
 
@@ -879,7 +889,7 @@ endforeach()
 set(_cvc_physics_exact_sources physics/world.cpp physics/vehicle.cpp physics/boat.cpp
     physics/field_step.cpp physics/field_wake.cpp physics/hull.cpp physics/immersion.cpp
     physics/fluid_surface.cpp physics/flow_velocity.cpp physics/ocean_surface.cpp
-    physics/shore_mask.cpp physics/null_backend.cpp
+    physics/shore_mask.cpp physics/wake_replica.cpp physics/null_backend.cpp
     physics/nav_plant.cpp
     physics/dyn_bike_plant.cpp physics/dyn_4w_plant.cpp physics/dyn_boat_plant.cpp
     physics/dyn_world.cpp
@@ -1905,6 +1915,8 @@ list(APPEND SOURCE_FILES ariadne/doc_link.cpp ariadne/aria.cpp)
 # The document a relay runs (arisrv --doc) and the namespaces it publishes.
 list(APPEND SOURCE_FILES ariadne/server_document.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/server_document.h)
+# The relay's wakes for its clients to mirror (ARIADNE_WORLDS.md 18.10, C6).
+list(APPEND SOURCE_FILES ariadne/conference/room_wakes.cpp)
 # Adaptive quality (OCEAN-AND-WEATHER-ROADMAP.md §10.10, O21): the frame-time loop and its tiers.
 list(APPEND SOURCE_FILES ariadne/scene_quality.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/scene_quality.h)

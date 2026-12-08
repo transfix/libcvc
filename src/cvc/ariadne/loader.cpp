@@ -1639,9 +1639,13 @@ CVC_ARI_NOINLINE void parse_menu_item(Ctx &ctx, const YAML::Node &n, const std::
     return;
   }
   const std::string on = action(n);
-  if (on.empty())
+  const std::string key = str(n, "key"); // ARIADNE_SHELL.md 4.7 (SH19c) its keys: binding
+  if (on.empty() && key.empty())
     ctx.warn("ari: menu_item '" + label + "' has neither bind: nor on: — it does nothing");
   w = menu_action(label, on);
+  w.key_action = key;
+  w.menu_group = str(n, "section"); // not group:, which makes a map a group widget
+  w.menu_order = num(n, "order", 0.0);
   // ARIADNE_SHELL.md 4.9 its icon: a picture as a button's (a URI, a published name, an
   // expression), a list of {src, size} as meta.icons writes them, or { bind: KEY }, a set a
   // program wrote on the state tree. The backend draws the size that fits its line, or, where it
@@ -2006,6 +2010,14 @@ parse_contributes(Ctx &ctx, const YAML::Node &n, const std::string &where) {
         ContributedMenu menu;
         menu.name = name;
         parse_seq(ctx, m.second, menu.items);
+        // ARIADNE_SHELL.md 4.7 (SH19c) sorted by section: (none first), then order:, then as
+        // written
+        std::stable_sort(menu.items.begin(), menu.items.end(),
+                         [](const Widget &a, const Widget &b) {
+                           if (a.menu_group != b.menu_group)
+                             return a.menu_group < b.menu_group;
+                           return a.menu_order < b.menu_order;
+                         });
         if (!menu.items.empty())
           into.push_back(std::move(menu));
       }
@@ -4290,8 +4302,9 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
       ctx.warn(not_held(uri, std::string(lane.key) + ":", lane.token));
   }
   if (frag.IsMap() && frag["keys"]) {
+    grants->declared_keys = parse_keys(ctx, frag["keys"]);
     if (grants->holds("delegate.keys"))
-      grants->keys = parse_keys(ctx, frag["keys"]);
+      grants->keys = grants->declared_keys;
     else
       ctx.warn(not_held(uri, "keys:", "delegate.keys"));
   }
@@ -4497,6 +4510,8 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
     } else {
       for (const auto &kv : op) {
         const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+        if (key.rfind("x-", 0) == 0)
+          continue; // an extension key: the schema allows it
         const YAML::Node v = kv.second;
         const auto flag = [&](bool &out) {
           if (!v.IsScalar() || (v.Scalar() != "true" && v.Scalar() != "false" &&
@@ -4533,6 +4548,8 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
     } else {
       for (const auto &kv : pr) {
         const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+        if (key.rfind("x-", 0) == 0)
+          continue; // an extension key: the schema allows it
         const YAML::Node v = kv.second;
         if (key == "bind" && v.IsScalar() && !v.Scalar().empty() && v.Scalar().front() != '(') {
           p->bind = v.Scalar();

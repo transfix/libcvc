@@ -432,6 +432,125 @@ def scenario_group_teardown():
     return 'ok'
 
 
+def mkm(mutation=None):
+    # rev 6 (protocol 9): moves between a priority home (H1) and a round-robin one (H2), each
+    # torn down as a group, in the destructor's order (export_traces.py's one-home worlds have no
+    # move: they stop here)
+    w = mk([(1, True), (2, False)], [(1, 1, 'o', 0), (2, 2, 'o', 0), (1, 3, 'o', -5)], [],
+           mutation=mutation, group_teardown=True, moves=2)
+    assert len(w.homes) == 2, 'a move needs two homes'
+    return w
+
+
+def home_steps(w, hid):
+    while w.homes[hid].pending:
+        w.do(('hstep', hid)); w.check()
+
+
+def scenario_move_holder(mutation=None):
+    # rev 6 (9): p1 holds X a on H1 and p3's wait boosts it to -5; moved to the round-robin H2 its
+    # record and hold are (H2, 1)'s, it shows no boost there, and its release on H2 grants p3
+    w = mkm(mutation)
+    run(w, [R(w, 1, ['a'], X), R(w, 3, ['a'], X)])
+    assert w.procs[3].status == 'parked' and w.procs[1].inherited == -5, outcome_of(w, 1)
+    w.do(('move', 1, 2)); w.check()
+    hid = w.procs[1].locks[0].id
+    assert w.procs[1].status == 'moving' and (1, 1) not in w.M.recs and w.M.holds[hid].pid == (2, 1)
+    w.do(('adopt', 2)); w.check()
+    p1 = w.procs[1]
+    assert p1.status == 'run' and p1.hid == 2 and p1.inherited == INF, (p1.status, p1.hid, p1.inherited)
+    assert w.M.recs[(2, 1)].inh == -5                   # the manager's value, which H2 does not apply
+    run(w, [('finish', 1)])
+    assert w.procs[3].status == 'run' and w.procs[3].frames[-1].outcome[0] == 'granted', outcome_of(w, 3)
+    w.drain()
+    return 'ok'
+
+
+def scenario_move_reread(mutation=None):
+    # rev 6 (9): p2 holds X a on the round-robin H2 and p3 (-5, H1) waits for it; moved to H1, the
+    # move's relevel reaches H1 before the adopt and finds no process; the adopt re-reads -5
+    w = mkm(mutation)
+    run(w, [R(w, 2, ['a'], X), R(w, 3, ['a'], X)])
+    assert w.procs[2].inherited == INF and w.M.recs[(2, 2)].inh == -5
+    w.do(('move', 2, 1)); w.check()
+    home_steps(w, 2)                                    # H2 posts the relevel to H1's port
+    assert w.homes[1].port.queue == [('relevel', 2)], w.homes[1].port.queue
+    w.do(('post', 1)); w.check()                        # no process 2 on H1 yet: ignored
+    assert w.procs[2].inherited == INF
+    w.do(('adopt', 1)); w.check()
+    assert w.procs[2].hid == 1 and w.procs[2].inherited == -5, (w.procs[2].hid, w.procs[2].inherited)
+    run(w, [('finish', 2)])
+    assert w.procs[3].status == 'run', outcome_of(w, 3)
+    w.drain()
+    return 'ok'
+
+
+def scenario_move_waiter_refused():
+    # rev 6 (9): a lock waiter never moves (check_locks): the move changes nothing
+    w = mkm()
+    run(w, [R(w, 1, ['a'], X), R(w, 2, ['a'], X)])
+    assert w.procs[2].status == 'parked'
+    before = w.key()
+    w.do(('move', 2, 1)); w.check()
+    assert w.key() == before and not w.homes[1].ingress
+    w.drain()
+    return 'ok'
+
+
+def scenario_move_source_destroyed(mutation=None):
+    # rev 6 (9): p1 holds X a on H1, p2 waits for it on H2; p1 moves to H2 and H1 is torn down
+    # before the adopt: its detach_home finds no record of p1 (rekeyed at the post), p1 is adopted
+    # holding a, and its release grants p2
+    w = mkm(mutation)
+    run(w, [R(w, 1, ['a'], X), R(w, 2, ['a'], X)])
+    w.do(('move', 1, 2)); w.check()
+    w.do(('destroy', 1)); w.check()
+    home_steps(w, 1)                                    # routed out, p3's kill, the detach
+    assert w.homes[1].destroyed and 1 not in w.M.homes and (2, 1) in w.M.recs
+    w.do(('adopt', 2)); w.check()
+    assert w.procs[1].status == 'run' and len(w.procs[1].locks) == 1, outcome_of(w, 1)
+    run(w, [('finish', 1)])
+    assert w.procs[2].status == 'run' and w.procs[2].frames[-1].outcome[0] == 'granted', outcome_of(w, 2)
+    w.drain()
+    return 'ok'
+
+
+def scenario_move_target_destroyed(mutation=None):
+    # rev 6 (9): p1 holds X a on H1, p3 waits for it; p1 moves to H2, which is torn down with the
+    # adopt queued: H2's detach_home ends the record rekeyed to it (abandon), the refusal kills
+    # p1, and p3 is granted a with the abandoned flag
+    w = mkm(mutation)
+    run(w, [R(w, 1, ['a'], X), R(w, 3, ['a'], X)])
+    w.do(('move', 1, 2)); w.check()
+    w.do(('destroy', 2)); w.check()
+    home_steps(w, 2)                                    # routed out, p2's kill, the detach, the refusal
+    assert w.procs[1].status == 'ended' and not w.M.recs.get((2, 1)) and not w.M.recs.get((1, 1))
+    settle(w)                                           # H1 applies p3's wake
+    run(w, [('enter_step', 3)])
+    p3 = w.procs[3]
+    assert p3.status == 'run' and p3.locks and p3.locks[0].abandoned, outcome_of(w, 3)
+    w.drain()
+    return 'ok'
+
+
+def scenario_move_refused_detached():
+    # rev 6 (4.16): move to a home that is no longer attached is refused and changes nothing
+    from lockmodel import Manager, Port, Cell
+    M = Manager()
+    for h in (1, 2, 3):
+        M.attach_home(h, h != 2, Port(), Cell())
+    r, _ = M.try_acquire((1, 1), ('o', 0), (K('a'),), X)
+    M.detach_home(2)
+    before = M.key()
+    r, N = M.move((1, 1), 2)
+    assert r == 'refused' and N == [] and M.key() == before, (r, N)
+    M.check()
+    r, N = M.move((1, 1), 3)
+    M.check()
+    assert r == 'ok' and N == [(3, ('relevel', 1))] and (3, 1) in M.recs and (1, 1) not in M.recs, (r, N)
+    return 'ok'
+
+
 def main():
     res = {}
     bad = 0
@@ -472,6 +591,15 @@ def main():
          scenario_lk25, {'cancel-marks-failed'}, 'I2'),
         ('query-first-gen (4.13: the first X grant\'s generation shown, not the latest)',
          scenario_query_visibility, {'query-first-gen'}, '4.13'),
+        # rev 6 (9): moves
+        ('rekey-at-adopt (9: rekeyed in the adopt, the source torn down between: locks lost, I3)',
+         scenario_move_source_destroyed, {'rekey-at-adopt'}, 'I3'),
+        ('rekey-at-adopt (9: rekeyed in the adopt, the target torn down with it queued: locks leaked, I10)',
+         scenario_move_target_destroyed, {'rekey-at-adopt'}, 'I10'),
+        ('adopt-no-reread (9: a moved holder\'s boost not re-read: I8 quiescent clause)',
+         scenario_move_reread, {'adopt-no-reread'}, 'I8'),
+        ('adopt-keeps-inh (9: a boost carried to a round-robin home: I8 quiescent clause, second half)',
+         scenario_move_holder, {'adopt-keeps-inh'}, 'I8'),
     ]
     for label, fn, m, want in muts:
         try:

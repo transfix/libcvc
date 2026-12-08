@@ -150,6 +150,40 @@ class KeyOf(unittest.TestCase):
         self.assertIn("shape=uneven", seb.key_of(uneven)[2])
         self.assertNotEqual(seb.key_of(cont), seb.key_of(old))
 
+    def test_s3c_heap_shape_and_force_process_move_match_records_without_them(self):
+        # Stage 3's S3c gave mt.groups.move a heap key (0 by default: its group moves) and
+        # mt.isolated_spawn shape and force_process_move keys (even and off by default): a base
+        # binary's points match the candidate's at those values.
+        old = rec("mt.groups.move", {"t": 2, "groups": 16, "prog": "fib", "runs": 5,
+                                     "steps": 2000})
+        new = rec("mt.groups.move", dict(old["params"], heap=0))
+        self.assertEqual(seb.key_of(old), seb.key_of(new))
+        self.assertEqual(seb.param(old, "heap"), "0")
+        moved = rec("mt.groups.move", dict(old["params"], heap=10000))
+        self.assertIn("heap=10000", seb.key_of(moved)[2])
+        old = rec("mt.isolated_spawn", {"t": 8, "k": 32, "fib": 18, "spawn": "isolated"})
+        new = rec("mt.isolated_spawn", dict(old["params"], shape="even", force_process_move="off"))
+        self.assertEqual(seb.key_of(old), seb.key_of(new))
+        self.assertEqual(seb.param(old, "force_process_move"), "off")
+        for extra in [{"shape": "uneven"}, {"force_process_move": "on"}]:
+            other = rec("mt.isolated_spawn", dict(new["params"], **extra))
+            self.assertNotEqual(seb.key_of(other), seb.key_of(old), extra)
+
+    def test_s3c_pump_steps_matches_records_without_it(self):
+        # mt.isolated_spawn's pump_steps key (slice by default: kGroupSlice, the pumps every point
+        # took before it; a number N: pumps of N steps, which forced points need to move anything)
+        # leaves a base binary's points matching the candidate's slice points.
+        old = rec("mt.isolated_spawn", {"t": 8, "k": 32, "fib": 18, "spawn": "isolated",
+                                        "shape": "even", "force_process_move": "off"})
+        new = rec("mt.isolated_spawn", dict(old["params"], pump_steps="slice"))
+        self.assertEqual(seb.key_of(old), seb.key_of(new))
+        self.assertEqual(seb.param(old, "pump_steps"), "slice")
+        narrow = rec("mt.isolated_spawn", dict(old["params"], pump_steps="20000"))
+        self.assertIn("pump_steps=20000", seb.key_of(narrow)[2])
+        self.assertNotEqual(seb.key_of(narrow), seb.key_of(old))
+        forced = rec("mt.isolated_spawn", dict(narrow["params"], force_process_move="on"))
+        self.assertNotEqual(seb.key_of(forced), seb.key_of(narrow))
+
 
 class ParsePair(unittest.TestCase):
     def test_parses(self):
@@ -677,14 +711,20 @@ class Gate(unittest.TestCase):
 
     # mt.groups.move: under 5 us a move, judged where force_move added moves (extra.moves).
     @staticmethod
-    def move_point(t, values, moves=400):
+    def move_point(t, values, moves=400, heap=None):
+        params = {"t": t, "groups": 16, "prog": "fib", "runs": 5, "steps": 2000}
+        if heap is not None:
+            params["heap"] = heap
         out = []
         for i, v in enumerate(values):
-            r = rec("mt.groups.move", {"t": t, "groups": 16, "prog": "fib", "runs": 5,
-                                       "steps": 2000}, rep=i, wall_ns=1)
-            r["extra"] = {"ns_per_move": v, "moves_off": 100, "moves_on": 100 + (moves or 0)}
-            if moves is not None:
-                r["extra"]["moves"] = moves
+            r = rec("mt.groups.move", dict(params), rep=i, wall_ns=1)
+            if heap:
+                # A process-move point (S3c) records its own metrics, none of the group moves'.
+                r["extra"] = {"ns_per_process_move": v, "process_moves": 20, "heap_nodes": heap}
+            else:
+                r["extra"] = {"ns_per_move": v, "moves_off": 100, "moves_on": 100 + (moves or 0)}
+                if moves is not None:
+                    r["extra"]["moves"] = moves
             out.append(r)
         return out
 
@@ -710,15 +750,35 @@ class Gate(unittest.TestCase):
                               "--min", "1")
         self.assertEqual(code, 0, out)
 
+    def test_groups_move_gate_leaves_process_moves_ungated(self):
+        # S3c's process moves (heap above 0) have no ns_per_move and no extra.moves: recorded, not
+        # gated, so they are n/a rather than vacuous.
+        p = self.move_point
+        run = p(2, [1200, 1300, 1250]) + p(2, [900, 950, 920], heap=0)
+        procs = p(2, [40000, 41000, 39000], heap=100) + p(2, [9e6, 9.1e6, 8.9e6], heap=100000)
+        code, out = self.gate(run + procs, *self.MOVE_GATE)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("PASS"), 1, out)  # heap=0 is the record without the key
+        self.assertIn("n/a (heap=100: recorded, not gated)", out)
+        self.assertIn("n/a (heap=100000: recorded, not gated)", out)
+        # A gate on process moves alone judged nothing: it fails.
+        code, out = self.gate(procs, *self.MOVE_GATE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("every point is n/a", out)
+        # Their own metric takes no guard.
+        code, out = self.gate(procs, "--scenario", "mt.groups.move", "--where", "heap=100",
+                              "--metric", "extra.ns_per_process_move", "--max", "50000")
+        self.assertEqual(code, 0, out)
+
     # mt.isolated_spawn: extra.of_groups at least 0.8 at t=8 (S3b), judged on spawn=isolated where
     # the children ran on at least two threads (extra.threads_seen) and did at least 1 ms of work
     # each (extra.child_ns).
     @staticmethod
-    def isolated_point(values, t=8, spawn="isolated", threads_seen=8, child_ns=12e6):
+    def isolated_point(values, t=8, spawn="isolated", threads_seen=8, child_ns=12e6, **modes):
         out = []
         for i, v in enumerate(values):
-            r = rec("mt.isolated_spawn", {"t": t, "k": 32, "fib": 18, "spawn": spawn}, rep=i,
-                    wall_ns=1)
+            r = rec("mt.isolated_spawn", dict({"t": t, "k": 32, "fib": 18, "spawn": spawn},
+                                              **modes), rep=i, wall_ns=1)
             r["extra"] = {"of_groups": v, "speedup": 6 * v, "baseline_speedup": 6.0}
             if threads_seen is not None:
                 r["extra"]["threads_seen"] = threads_seen
@@ -787,6 +847,40 @@ class Gate(unittest.TestCase):
                               *self.ISOLATED_GATE)
         self.assertEqual(code, 0, out)
         self.assertIn("n/a (spawn=plain: recorded, not gated)", out)
+
+    def test_isolated_spawn_gate_leaves_uneven_and_forced_points_ungated(self):
+        # S3c's uneven children and forced moves (S3-Q9's evidence) are recorded, not gated: n/a,
+        # whatever their ratio. The even, unforced points (the keys at their defaults, or left
+        # out by a base binary) are judged as before.
+        p = self.isolated_point
+        run = p([0.95, 0.97, 0.96]) + p([0.94, 0.95, 0.96], shape="even",
+                                             force_process_move="off")
+        modes = (p([0.3, 0.3, 0.3], shape="uneven") + p([0.5, 0.5, 0.5], force_process_move="on") +
+                 p([0.2, 0.2, 0.2], shape="uneven", force_process_move="on"))
+        code, out = self.gate(run + modes, *self.ISOLATED_GATE)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("PASS"), 1, out)
+        self.assertIn("n/a (shape=uneven: recorded, not gated)", out)
+        self.assertIn("n/a (force_process_move=on: recorded, not gated)", out)
+        code, out = self.gate(modes, *self.ISOLATED_GATE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("every point is n/a", out)
+
+    def test_isolated_spawn_gate_leaves_narrow_pumps_ungated(self):
+        # pump_steps=N (pumps of N steps, the forced points' and their unforced twins') is
+        # recorded, not gated: its many pump_all rounds are not the slice the gate is stated for.
+        # pump_steps=slice, or left out by a base binary, is judged as before.
+        p = self.isolated_point
+        run = p([0.95, 0.97, 0.96]) + p([0.94, 0.95, 0.96], pump_steps="slice")
+        narrow = (p([0.4, 0.4, 0.4], pump_steps="20000") +
+                  p([0.3, 0.3, 0.3], pump_steps="20000", force_process_move="on"))
+        code, out = self.gate(run + narrow, *self.ISOLATED_GATE)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("PASS"), 1, out)
+        self.assertIn("n/a (pump_steps=20000: recorded, not gated)", out)
+        code, out = self.gate(narrow, *self.ISOLATED_GATE)
+        self.assertEqual(code, 1, out)
+        self.assertIn("every point is n/a", out)
 
     # mt.cross_group_msg: wake latency p50 under 50 us across groups (S2b), judged on one pair's
     # pingpong across two groups; a point that timed no receipt is vacuous.

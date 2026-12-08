@@ -9241,6 +9241,30 @@ TEST(AriadneRuntime, SH19_TheWindowsMenuIsGroupedPerApplication) {
   EXPECT_EQ(in, want) << mb.dump();
 }
 
+// ARIADNE_SHELL.md 4.9 (SH19c) a menu's title from state: an expression, computed each frame in
+// its scope, with {i} filled in under repeat: (nicotina's submenu per site, titled by the site).
+TEST(AriadneRuntime, SH19_AMenusTitleComesFromState) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  cvc::state &st = cvc::state::instance(app);
+  st("ui.demo.slots.0.name").value(std::string("tx.wtf"));
+  st("ui.demo.slots.1.name").value(std::string("thistledown"));
+  Widget site = menu("(state-get \"slots.{i}.name\")", {menu_action("Home", "home")});
+  site.repeat = "(int 2)";
+  rt.set_root(group({menubar({menu("nicotina", {menu_action("Sign in", "signin"), site})})}));
+  rt.render();
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:thistledown")),
+            std::vector<std::string>{"nicotina"})
+      << mb.dump();
+  EXPECT_TRUE(mb.saw("begin_menu:tx.wtf")) << mb.dump();
+  st("ui.demo.slots.0.name").value(std::string("ncviz.com"));
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("begin_menu:ncviz.com")) << "each frame\n" << mb.dump();
+}
+
 // ARIADNE_SHELL.md 4.9 (SH19) Bring to front raises its application's open windows.
 TEST(AriadneRuntime, SH19_BringToFrontRaisesItsWindows) {
   cvc::app app;
@@ -15323,6 +15347,92 @@ root:
   ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "ui.shell.includes.s.count") == "5"; }))
       << be.dump();
   EXPECT_EQ(peek(app, "ui.shell.includes.s.seen"), "5");
+  fs::remove_all(dir);
+}
+
+// docs/ARIADNE.md §5.25 Restart starts an application again as when it was first loaded. Its
+// state went, so its command line (argv, args.*, ARIADNE_SHELL.md 4.6), its keys: defaults and
+// its data: links (4.3) are written at its sub-prefix again before its init: runs again: a load:
+// module's as a mounts: entry's.
+TEST(AriadneMounts, RestartWritesAModulesCommandLineKeysAndDataAgain) {
+  const TempPath dir("ariadne_mounts_restart");
+  write_doc(dir, "table.json", "{\"rows\": 3}");
+  const auto module = [](const std::string &name) {
+    return "meta: { name: " + name + R"(, min_libcvc: "0.0.0" }
+requires: [delegate.keys]
+args:
+  greeting: { type: string, default: hello }
+keys:
+  bump: { label: Bump, key: B, on: (state-set "bumped" "1") }
+data:
+  table: { uri: table.json, as: json }
+init: |
+  (state-set "ran" "1")
+  (state-set "said" (if (is-null (state-get "args.greeting")) "none" (state-get "args.greeting")))
+  (state-set "key" (if (is-null (state-get "keys.bump")) "none" (state-get "keys.bump")))
+  (state-set "data" (if (is-null (state-get "data.table.status")) "no" "yes"))
+menubar:
+  - menu: Tools
+    children:
+      - menu_item: Go
+)";
+  };
+  write_doc(dir, "static.ari", module("Static"));
+  const fs::path opened = write_doc(dir, "opened.ari", module("Opened"));
+  const fs::path shell = write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+menubar:
+  - menu: File
+    children:
+      - menu_item: New
+root:
+  - load: static.ari
+    as: st
+    argv: [--greeting, hi]
+    grants: [delegate.keys]
+  - mounts: apps
+    grants: [delegate.keys]
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.o.argv").value("--greeting bonjour");
+  tree("ui.shell.apps.o.uri").value(opened.generic_string());
+  const auto set_up = [&](const std::string &sub, const std::string &greeting) {
+    const std::string at = "ui.shell.includes." + sub + ".";
+    EXPECT_EQ(peek(app, at + "said"), greeting) << sub;
+    EXPECT_EQ(peek(app, at + "argv"), "--greeting " + greeting) << sub;
+    EXPECT_EQ(peek(app, at + "key"), "B") << sub;
+    EXPECT_EQ(peek(app, at + "keys.bump"), "B") << sub;
+    EXPECT_EQ(peek(app, at + "data"), "yes") << sub;
+    EXPECT_NE(tree.findDescendant(at + "data.table"), nullptr) << sub;
+  };
+  const auto both_ran = [&] {
+    return peek(app, "ui.shell.includes.st.ran") == "1" &&
+           peek(app, "ui.shell.includes.o.ran") == "1";
+  };
+  ASSERT_TRUE(pump_until(rt, both_ran)) << sval(app, "ui.shell.apps.o.error") << "\n" << be.dump();
+  set_up("st", "hi");
+  set_up("o", "bonjour");
+
+  for (const auto &[sub, name, greeting] :
+       {std::tuple<std::string, std::string, std::string>{"st", "Static", "hi"},
+        std::tuple<std::string, std::string, std::string>{"o", "Opened", "bonjour"}}) {
+    const std::string at = "ui.shell.includes." + sub + ".";
+    tree(at + "work").value("kept");
+    be.pick = "Restart " + name;
+    rt.render();
+    rt.drain();
+    be.pick.clear();
+    ASSERT_TRUE(pump_until(
+        rt, [&] { return peek(app, at + "work").empty() && peek(app, at + "ran") == "1"; }))
+        << name << ": its state went and its init: ran again\n"
+        << be.dump();
+    set_up(sub, greeting);
+  }
   fs::remove_all(dir);
 }
 

@@ -56,6 +56,10 @@ bool is_video_uri(const std::string &ref);
 // u8. Pure; an empty `src` or box gives an empty image.
 cvc::image fit_image(const cvc::image &src, int box_w, int box_h, Fit fit, Shape shape,
                      double scale = 2.0);
+// The most fit_image scales a `src_w` x `src_h` picture by, on either axis, for that box (1 when it
+// is not downscaled): the picture downscaled by this much first fits to the same raster, from
+// fewer pixels. A browser build has its pictures for a box decoded at that size too.
+double fit_scale(int src_w, int src_h, int box_w, int box_h, Fit fit, double scale = 2.0);
 
 // What an image widget shows while its picture loads (`failed` false) or after it failed (true):
 // a flat neutral raster with the box's aspect (a disc for Shape::Circle), so the layout does not
@@ -171,6 +175,7 @@ public:
     long requests = 0;          // image() calls
     long fetches = 0;           // a picture's bytes asked for (from the HTTP cache or the network)
     long decodes = 0;           // pictures decoded
+    long page_decodes = 0;      // of those, the ones the page decoded (cvc-image-worker.js)
     long fits = 0;              // rasters fitted (each box of each picture, each time)
     long dropped_idle = 0;      // rasters dropped for idle_seconds
     long dropped_cap = 0;       // rasters dropped for max_bytes
@@ -187,8 +192,10 @@ public:
   // In a build without threads, run the next waiting step (a fetch, a decode, or a fit), on this
   // thread: the Runtime calls it from drain(), between frames, never inside the walk. A fetch the
   // browser answers later queues its decode as a step, so a feed's pictures decode one a frame,
-  // never several in one stall. With threads the steps run on the app's background pool and this
-  // does nothing.
+  // never several in one stall. In a browser the page decodes a still picture itself, off its
+  // thread (createImageBitmap in cvc-image-worker.js, which the page serves beside its module's
+  // .js), and only its fit is a step; stb decodes it when the page can't. With threads the steps
+  // run on the app's background pool and this does nothing.
   void pump();
 
   // Relative file:// URIs resolve against `dir` (the document's directory).

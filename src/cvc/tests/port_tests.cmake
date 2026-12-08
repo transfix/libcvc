@@ -37,6 +37,7 @@ set(CVC_PORT_TESTS
   blur_test
   ses_test
   molecular_surface_test
+  skin_test
   f2d_test
   planar_test
   tiler_test
@@ -155,6 +156,13 @@ target_compile_definitions(ses_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 target_compile_definitions(molecular_surface_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(skin_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+# skin_test works out skin points' positions as skin.cpp does, which is built without contraction:
+# so is it, or clang fuses them into FMAs on aarch64 (the macOS arm64 lanes) and a float may differ.
+if(NOT MSVC)
+  target_compile_options(skin_test PRIVATE -ffp-contract=off)
+endif()
 target_compile_definitions(f2d_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 

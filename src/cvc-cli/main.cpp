@@ -66,6 +66,7 @@
 #include <cvc/mol/groups.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/ses.h>
+#include <cvc/mol/skin.h>
 #include <cvc/mol/surface.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
@@ -103,6 +104,7 @@
 #include <cvc/volume/volume_file_io.h>
 #include <cvc/volume/volume_filter.h>
 #include <cvc/volume/volume_ops.h>
+#include <cvc/world/world_family.h>
 #include <cvc/world/world_spec.h>
 #include <filesystem>
 #include <fstream>
@@ -1842,6 +1844,99 @@ static int cmd_mol_surface(cvc::app &app, int argc, char **argv) {
     cvc::write_geometry(app, s.mesh, out);
     std::cout << "Wrote " << s.mesh.num_tris() << " triangles to " << out << "\n";
   }
+  return 0;
+}
+
+static int cmd_mol_skin(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-skin - a receptor's skin points from its surface (cvc::mol::skin_points, TexMol's "
+      "SkinGenerator)\n\n"
+      "Each vertex of the surface, moved along its normal by --probe-radius plus --band-width, "
+      "is a skin point unless one already taken lies within --clash-distance. The surface is "
+      "--surface (any geometry with normals or faces), else the molecule's SES (cvc mol-ses's "
+      "defaults) contoured at its probe radius, which needs a build with isosurfacing. Writes "
+      "TexMol's points file (.xyz: the atoms' centres as I lines, then the skin as E lines), "
+      "which cvc mol-f2d reads.\n\n"
+      "Examples:\n"
+      "  cvc mol-skin receptor.pqr receptor.xyz --surface receptor_ses.rawn\n"
+      "  cvc mol-skin receptor.pqr receptor.xyz --probe-radius 1.1 --band-width 0.6\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule")(
+      "output,o", po::value<std::string>()->required(), "output points file (.xyz)")(
+      "surface,s", po::value<std::string>(), "the surface (a geometry file)");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::skin_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::skin_params> pk =
+      cvc::params_from_options<cvc::mol::skin_params>(vm);
+  if (!pk.ok())
+    throw std::runtime_error("cvc mol-skin: " + pk.message());
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-skin");
+  cvc::geometry surface;
+  std::string from;
+  if (vm.count("surface")) {
+    from = vm["surface"].as<std::string>();
+    surface = cvc::read_geometry(app, from);
+  } else {
+    const cvc::mol::ses_params ses{};
+    cvc::mol::surface_params sp;
+    sp.isovalue = ses.probe_radius;
+    surface = cvc::mol::surface(cvc::mol::ses(app, m, ses), sp).mesh;
+    from = "its SES";
+  }
+  const cvc::mol::f2d_points pts = cvc::mol::skin_points(m, surface, pk.value);
+  const std::string out = vm["output"].as<std::string>();
+  cvc::mol::write_f2d_points(app, pts, out);
+  std::cout << "Wrote " << out << ": " << m.atoms.size() << " atoms and "
+            << pts.points.size() - m.atoms.size() << " skin points from " << from << "'s "
+            << surface.num_points() << " vertices\n";
+  return 0;
+}
+
+static int cmd_mol_populate(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-populate - a receptor's skin points on a grid (cvc::mol::populate_skin, TexMol's "
+      "AtomPopulator)\n\n"
+      "The cells of a grid over the molecule that its solvent-accessible surface (each atom "
+      "grown by --probe-radius) crosses, visited in an order --seed shuffles, each become a skin "
+      "point at the cell's centre unless one already taken lies within the probe's reach. "
+      "Writes TexMol's points file (.xyz: the atoms' centres as I lines, then the skin as E "
+      "lines), which cvc mol-f2d reads.\n\n"
+      "Example:\n"
+      "  cvc mol-populate receptor.pqr receptor.xyz --dims 64,64,64 --seed 1\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule")(
+      "output,o", po::value<std::string>()->required(), "output points file (.xyz)");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::populate_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::populate_params> pp =
+      cvc::params_from_options<cvc::mol::populate_params>(vm);
+  if (!pp.ok())
+    throw std::runtime_error("cvc mol-populate: " + pp.message());
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-populate");
+  const cvc::mol::populated_skin s = cvc::mol::populate_skin(m, pp.value);
+  const std::string out = vm["output"].as<std::string>();
+  cvc::mol::write_f2d_points(app, s.points, out);
+  std::cout << "Wrote " << out << ": " << m.atoms.size() << " atoms and " << s.skin.size()
+            << " skin points from " << s.boundary.size() << " boundary cells of a " << s.dims[0]
+            << "x" << s.dims[1] << "x" << s.dims[2] << " grid\n";
   return 0;
 }
 
@@ -3762,8 +3857,8 @@ static int cmd_trace(cvc::app &app, int argc, char **argv) {
 
 static int cmd_terrain(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
-      "cvc terrain - a generated world's identity: its spec, its id and its digest\n"
-      "(docs/roadmap/WORLD_IDENTITY.md)\n\n"
+      "cvc terrain - a generated world's identity: its spec, its id and its digest; families,\n"
+      "splits and sealed sets of worlds (docs/roadmap/WORLD_IDENTITY.md)\n\n"
       "Operations:\n"
       "  hash <spec.json>     the spec's id (the SHA-256 of its canonical bytes); --params reads "
       "a\n"
@@ -3771,24 +3866,47 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
       "  resolve <id>         the spec of an id or an id prefix (at least 8 characters), from the\n"
       "                       --registry files\n"
       "  verify <id|spec>     make the world and print its digest and each layer's; exit 1 when\n"
-      "                       --digest is given and differs\n\n"
+      "                       --digest is given and differs\n"
+      "  family <family.json> its members, \"<index> <world id>\" a line (--range A..B for some;\n"
+      "                       --specs for one spec a line, a registry file); --id prints the\n"
+      "                       family's id\n"
+      "  split <split.json>   the split's id and each role's size, or --role R's world ids;\n"
+      "                       --family F.json checks it against its family (needed to list a\n"
+      "                       role of index ranges)\n"
+      "  seal <manifest.json> write a cvc.world_manifest/1 into --store DIR; prints its digest\n"
+      "  open <digest>        print a sealed manifest for --campaign NAME, logged in the store's\n"
+      "                       open.log; a campaign's second open is refused unless --again\n\n"
       "  cvc terrain hash world.json\n"
       "  cvc terrain hash --params params.json --input building_library=buildings.glb\n"
       "  cvc terrain resolve ad2ab8577294 --registry worlds.jsonl\n"
-      "  cvc terrain verify ad2ab8577294 --registry worlds.jsonl --digest <64 hex>\n");
-  std::string op, what, expect;
+      "  cvc terrain verify ad2ab8577294 --registry worlds.jsonl --digest <64 hex>\n"
+      "  cvc terrain family family.json --range 1..100 --specs > worlds.jsonl\n"
+      "  cvc terrain split split.json --family family.json --role train\n"
+      "  cvc terrain seal test.json --store /campaigns/sealed\n"
+      "  cvc terrain open <64 hex> --store /campaigns/sealed --campaign spring-run\n");
+  std::string op, what, expect, range, role, family_file, store, campaign;
   std::vector<std::string> registries, inputs;
-  bool params = false, canonical = false;
+  bool params = false, canonical = false, specs = false, family_id = false, again = false;
   desc.add_options()("help,h", "show help")("op", po::value<std::string>(&op)->required(),
-                                            "hash, resolve or verify")(
-      "what", po::value<std::string>(&what)->required(), "a spec file, an id or an id prefix")(
+                                            "hash, resolve, verify, family, split, seal or open")(
+      "what", po::value<std::string>(&what)->required(),
+      "a spec, family, split or manifest file, an id or an id prefix, or a sealed digest")(
       "params", po::bool_switch(&params), "hash/verify: the file is generated_world params JSON")(
       "input", po::value<std::vector<std::string>>(&inputs)->composing(),
       "NAME=PATH: an input file (building_library, terrain_file); repeatable")(
       "registry", po::value<std::vector<std::string>>(&registries)->composing(),
       "a JSON-lines file of specs (repeatable)")("digest", po::value<std::string>(&expect),
                                                  "verify: the digest the world must have")(
-      "canonical", po::bool_switch(&canonical), "hash: also print the canonical bytes");
+      "canonical", po::bool_switch(&canonical),
+      "hash, family --id, split: also print the canonical bytes")(
+      "range", po::value<std::string>(&range), "family: A..B, the members to list")(
+      "specs", po::bool_switch(&specs), "family: print each member's spec, one a line")(
+      "id", po::bool_switch(&family_id), "family: print the family's id")(
+      "role", po::value<std::string>(&role), "split: list this role's world ids")(
+      "family", po::value<std::string>(&family_file), "split: the split's family file")(
+      "store", po::value<std::string>(&store), "seal/open: the sealed store's directory")(
+      "campaign", po::value<std::string>(&campaign), "open: the campaign opening it")(
+      "again", po::bool_switch(&again), "open: open it though the campaign has (logged)");
   po::positional_options_description pos;
   pos.add("op", 1).add("what", 1);
   po::variables_map vm;
@@ -3811,12 +3929,15 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
   for (const std::string &r : registries)
     reg.load_jsonl(r);
 
-  // A spec from a file (a spec, or params plus --input files), else an id from the registry.
-  const auto spec_of_file = [&](const std::string &file) {
+  const auto read_text = [](const std::string &file) {
     std::ifstream f(file, std::ios::binary);
     if (!f)
       throw std::runtime_error("cannot read " + file);
-    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  // A spec from a file (a spec, or params plus --input files), else an id from the registry.
+  const auto spec_of_file = [&](const std::string &file) {
+    const std::string text = read_text(file);
     if (!params)
       return w::world_spec_from_json(text);
     std::map<std::string, w::world_input> in;
@@ -3840,8 +3961,86 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
     std::cout << w::world_spec_json(w::resolve_world(app, what)) << "\n";
     return 0;
   }
+  if (op == "family") {
+    const w::world_family f = w::world_family::from_json(read_text(what));
+    if (family_id) {
+      std::cout << f.id() << "\n";
+      if (canonical)
+        std::cout << f.canonical() << "\n";
+      return 0;
+    }
+    std::uint64_t first = f.first(), last = f.last();
+    if (!range.empty()) {
+      const auto index = [&](const std::string &t) {
+        if (t.empty() || t.size() > 20 || t.find_first_not_of("0123456789") != std::string::npos)
+          throw std::invalid_argument("--range is A..B, not " + range);
+        return std::uint64_t(std::stoull(t));
+      };
+      const std::size_t dots = range.find("..");
+      first = index(range.substr(0, dots));
+      last = dots == std::string::npos ? first : index(range.substr(dots + 2));
+      if (first > last || !f.contains(first) || !f.contains(last))
+        throw std::invalid_argument("--range " + range + " is not inside the family's seeds [" +
+                                    std::to_string(f.first()) + ", " + std::to_string(f.last()) +
+                                    "]");
+    }
+    for (std::uint64_t i = first;; ++i) {
+      const w::world_spec s = f.member(i);
+      if (specs)
+        std::cout << w::world_spec_json(s) << "\n";
+      else
+        std::cout << i << " " << w::world_id(s) << "\n";
+      if (i == last)
+        break;
+    }
+    return 0;
+  }
+  if (op == "split") {
+    const w::world_split sp = w::world_split_from_json(read_text(what));
+    std::optional<w::world_family> fam;
+    if (!family_file.empty()) {
+      fam = w::world_family::from_json(read_text(family_file));
+      w::world_split_check(sp, *fam);
+    }
+    if (!role.empty()) {
+      for (const std::string &id : w::world_split_members(sp, role, fam ? &*fam : nullptr))
+        std::cout << id << "\n";
+      return 0;
+    }
+    std::cout << "split   " << w::world_split_id(sp) << "\n";
+    if (!sp.family.empty())
+      std::cout << "family  " << sp.family << (fam ? " (checked)" : "") << "\n";
+    for (const auto &[name, r] : sp.roles) {
+      std::cout << "  " << name << std::string(name.size() < 12 ? 12 - name.size() : 1, ' ');
+      if (!r.sealed.empty())
+        std::cout << "sealed " << r.sealed << "\n";
+      else
+        std::cout << w::world_split_count(sp, name) << " worlds\n";
+    }
+    if (canonical)
+      std::cout << w::world_split_canonical(sp) << "\n";
+    return 0;
+  }
+  if (op == "seal" || op == "open") {
+    if (store.empty())
+      throw std::invalid_argument(op + " needs --store DIR");
+    w::sealed_store sealed(store);
+    if (op == "seal") {
+      std::cout << sealed.seal(read_text(what)) << "\n";
+      return 0;
+    }
+    if (campaign.empty())
+      throw std::invalid_argument("open needs --campaign NAME");
+    try {
+      std::cout << sealed.open(what, campaign, again);
+    } catch (const w::sealed_open_refused &e) {
+      throw std::runtime_error(std::string(e.what()) + "; --again opens it again");
+    }
+    return 0;
+  }
   if (op != "verify")
-    throw std::runtime_error("Unknown terrain operation: " + op + " (use hash, resolve or verify)");
+    throw std::runtime_error("Unknown terrain operation: " + op +
+                             " (use hash, resolve, verify, family, split, seal or open)");
   const w::world_spec s = looks_like_id(what) && !std::ifstream(what) ? w::resolve_world(app, what)
                                                                       : spec_of_file(what);
   const w::world_input_resolver here = [&](const std::string &name, const w::world_input &in) {
@@ -4974,6 +5173,8 @@ static const command_entry commands[] = {
   {"mol-blur",       "Molecules",       "a molecule's density as a volume",                cmd_mol_blur},
   {"mol-ses",        "Molecules",       "a molecule's solvent-excluded surface field",     cmd_mol_ses},
   {"mol-surface",    "Molecules",       "a molecule's surface, its area and volume",        cmd_mol_surface},
+  {"mol-skin",       "Molecules",       "a receptor's skin points from its surface",       cmd_mol_skin},
+  {"mol-populate",   "Molecules",       "a receptor's skin points on a grid",              cmd_mol_populate},
   {"mol-f2d",        "Molecules",       "F2Dock's input file from a molecule and its points", cmd_mol_f2d},
 
   // ── Volume arithmetic ──
@@ -5041,7 +5242,7 @@ static const command_entry commands[] = {
   {"nav",            "Replay",          "cvc::nav's lab: a run log's Stats, or scrub a training run's checkpoints", cmd_nav},
 
   // ── Worlds ──
-  {"terrain",        "Worlds",          "a generated world's identity: hash a spec, resolve an id, verify a digest", cmd_terrain},
+  {"terrain",        "Worlds",          "a generated world's identity: hash, resolve, verify; families, splits, sealed sets", cmd_terrain},
 
   // ── Network (legacy XMLRPC) ──
 #ifdef USING_XMLRPC

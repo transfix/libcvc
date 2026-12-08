@@ -1869,6 +1869,28 @@ struct OpenGate {
 } // namespace
 
 namespace {
+// ARIADNE_SHELL.md 4.7 (SH19c) a contributes: menus: key that names a menu's id rather than its
+// title: lower case, a letter first, then letters, digits and '_' ("help", "settings").
+bool is_menu_id(const std::string &k) {
+  if (k.empty() || k[0] < 'a' || k[0] > 'z')
+    return false;
+  for (const char c : k)
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+      return false;
+  return true;
+}
+// ARIADNE_SHELL.md 4.7 (SH19c) the keys a backend keeps for itself: the menu bar (F10), the
+// right-click menu (Shift+F10, Menu) and Escape (a menu's, a dialog's, the main view's).
+bool reserved_key(const std::string &key) {
+  const std::string k = canonical_key(key);
+  for (const char *r : {"F10", "Shift+F10", "Menu", "Escape"})
+    if (k == canonical_key(r))
+      return true;
+  return false;
+}
+} // namespace
+
+namespace {
 // ARIADNE_SHELL.md 4.14 the application a program at `scope` belongs to: the document's mount it is
 // in, outermost (a nested one's is its outer application's), as its prefix; "" for the document's
 // own programs.
@@ -3137,6 +3159,9 @@ struct Runtime::Impl {
   // Out of emit_node, so its frame (the stack one step of the walk takes) stays small:
   void emit_mounts(const Widget &w);      // ARIADNE_SHELL.md 4.2 a mounts: slot's mounts
   bool menu_item_action(const Widget &w); // a menu item, its label an expression or not
+  // ARIADNE_SHELL.md 4.7 (SH19c) a binding of the document's, or of a mount between it and
+  // `target`, has `key`: the key is theirs and never reaches the application at `target`.
+  bool key_bound_above(const std::string &target, const std::string &key) const;
   // ARIADNE_SHELL.md 4.9 how a menu item's icon: draws this frame: the picture it names, the icon
   // of its set that fits the backend's menu line, or for a set with none its label's first letter.
   MenuItemLook menu_look(const Widget &w, const std::string &shown);
@@ -3274,6 +3299,7 @@ struct Runtime::Impl {
   // (a title its parent has not got, or all of them without extend.menubar).
   std::vector<Widget> root_contributed_menus_;
   std::set<std::string> root_bar_menus_;
+  std::set<std::string> root_bar_menu_ids_; // SH19c
   std::map<std::string, std::vector<Widget>> own_contributed_menus_;
   bool contributed_menus_drawn = false; // this frame
   void emit_root_contributed_menus();
@@ -3281,13 +3307,16 @@ struct Runtime::Impl {
   bool contributes_now(const std::string &scope, const char *token) const; // running, granted
   // What joins the top-level menu `title` drawn in the current scope, and the right-click menu
   // over `w` (`over`), in order: the document's own (alone), then each granted mount's.
-  std::vector<Contribution> menu_contributions(const std::string &title) const;
+  // ARIADNE_SHELL.md 4.7 (SH19c) ... and, for a menu with an id, what is added by that id
+  std::vector<Contribution> menu_contributions(const std::string &title,
+                                               const std::string &id = std::string()) const;
   std::vector<Contribution> context_contributions(const Widget &w, ContextMenuOver over) const;
   // Whether the right-click menu over `w` opens: it has items, of its own or added to it.
   bool context_menu_shown(const Widget &w, ContextMenuOver over) const;
   // On the walk: each part, under a separator (when anything is above it) and its name.
   void emit_contributions(std::vector<Contribution> parts, bool after_items);
-  bool parent_has_menu(const std::string &parent, const std::string &title) const;
+  bool parent_has_menu(const std::string &parent, const std::string &title,
+                       const std::string &id = std::string()) const;
   std::vector<const Widget *> own_menus_for(const WindowsMenuPlan::App &a) const;
   void push_menus(const std::vector<const Widget *> &menus); // on the walk, in order
   void quit_app(const std::string &scope);
@@ -3309,6 +3338,7 @@ struct Runtime::Impl {
   };
   std::map<std::string, MirroredApp> mirrored_apps;
   std::string mirrored_name;
+  bool mirrored_mounted_ = false; // ariadne.mounted written for the document
   void mirror_apps();
 
   // ---- on-demand mounts (docs/roadmap/ARIADNE_SHELL.md 4.2, 4.11; docs/ARIADNE.md §6.8) ----
@@ -4222,15 +4252,54 @@ CVC_ARI_NOINLINE void Runtime::Impl::emit_mounts(const Widget &w) {
 // (ARIADNE_SHELL.md 4.9: the shell's Apps menu lists its catalog by name).
 CVC_ARI_NOINLINE bool Runtime::Impl::menu_item_action(const Widget &w) {
   const bool icon = (!w.button_icon.empty() || w.menu_icons) && backend->capabilities().menu_icon;
-  if (!is_expr(w.label) && !icon)
+  if (!is_expr(w.label) && !icon && w.key_action.empty())
     return backend->menu_item_action(w.label.c_str());
   const std::string shown = is_expr(w.label) ? eval_text_or_literal(w.label) : w.label;
-  if (icon) { // ARIADNE_SHELL.md 4.9; a backend that draws no pictures shows the label alone
-    const MenuItemLook look = menu_look(w, shown);
-    if (!look.icon.empty() || !look.letter.empty())
-      return backend->menu_item_with(shown.c_str(), look);
+  MenuItemLook look;
+  if (icon) // ARIADNE_SHELL.md 4.9; a backend that draws no pictures shows the label alone
+    look = menu_look(w, shown);
+  // ARIADNE_SHELL.md 4.7 (SH19c) its key: its document's binding of that id, the first of its keys
+  // now; shadowed when the shell (a binding above it) or the backend keeps the key.
+  const KeyBinding *bound = nullptr;
+  const std::string here = current_prefix();
+  if (!w.key_action.empty()) {
+    const std::vector<KeyBinding> *set = &key_bindings_;
+    bool held = true; // a mount's are live only while it holds delegate.keys
+    if (here != prefix) {
+      const MountGrants *g = grants_of(here);
+      held = g && g->holds("delegate.keys");
+      set = g ? &g->declared_keys : nullptr;
+    }
+    if (set)
+      for (const KeyBinding &b : *set)
+        if (b.id == w.key_action)
+          bound = &b;
+    if (!bound) {
+      warn_once("ari: menu_item '" + shown + "': key: '" + w.key_action +
+                "' is none of its document's keys: bindings");
+    } else {
+      const std::vector<std::string> keys = split_keys(read_or<std::string>(
+          app, resolve_bind(here, key_binding_path(*bound)), join_keys(bound->keys)));
+      if (!keys.empty()) {
+        look.shortcut = keys.front();
+        look.shortcut_shadowed = !held || reserved_key(look.shortcut) ||
+                                 (here != prefix && key_bound_above(here, look.shortcut));
+      }
+    }
   }
-  return backend->menu_item_action(shown.c_str());
+  const bool hit = !look.icon.empty() || !look.letter.empty() || !look.shortcut.empty()
+                       ? backend->menu_item_with(shown.c_str(), look)
+                       : backend->menu_item_action(shown.c_str());
+  // With no on: of its own, picking it does what its key does.
+  if (hit && bound && w.on.empty() && !bound->on.empty()) {
+    if (here == prefix) {
+      queued_events.push_back({bound->on, prefix});
+      queued_events.back().functions = doc_functions;
+    } else {
+      run_in_mount(here, bound->on, {});
+    }
+  }
+  return hit;
 }
 
 MenuItemLook Runtime::Impl::menu_look(const Widget &w, const std::string &shown) {
@@ -5224,7 +5293,12 @@ void Runtime::Impl::emit_node(const Widget &w) {
     // ARIADNE_SHELL.md 4.7 one of a bar's menus (the document's, or an application's in its menu)
     // takes what the granted documents it loads add to its title, after its own items.
     const bool top = menubar_depth > 0 && menu_depth == 0;
-    if (b.begin_menu(label)) {
+    // ARIADNE_SHELL.md 4.9 (SH19c) a title from state: text that starts with '(' is an expression,
+    // computed each frame in the menu's scope, as a menu item's label is (one that fails is shown
+    // as written). Under repeat: its {i} is filled in first: a submenu per site, titled by its
+    // site.
+    const std::string shown = is_expr(w.label) ? eval_text_or_literal(w.label) : w.label;
+    if (b.begin_menu(shown.c_str())) {
       ++menu_depth;
       WalkFrame after; // its items, then the Windows menu's when it merges, end_menu (leave_node)
       after.op = WalkFrame::Op::Node;
@@ -5233,7 +5307,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
       after.flag = merge;
       walk_.push_back(std::move(after));
       if (top)
-        emit_contributions(menu_contributions(w.label), !w.children.empty());
+        emit_contributions(menu_contributions(w.label, w.id), !w.children.empty());
       // ARIADNE_SHELL.md 4.9 (SH19) the menu that holds the applications: theirs after its items
       // (where its `- app_menus` has not placed them), before what is added to it.
       if (top && app_menu_depth == 0 && current_prefix() == prefix &&
@@ -7403,6 +7477,7 @@ void Runtime::Impl::plan_windows_menu() {
     shares[prefix] = root.shares;
   std::set<std::string> toggled;   // open-state paths a menu item of the document already toggles
   std::set<std::string> bar_menus; // the titles of the menus straight in a menubar
+  std::set<std::string> bar_menu_ids; // ... and their ids (SH19c)
   std::vector<WindowsMenuPlan::Item> windows;
   // ARIADNE_SHELL.md 4.3 the mounts with a scene or datasets (scene_plan_), and the open
   // mounts: entries' wrappers among them (a load: met in the walk is any other mount).
@@ -7539,6 +7614,10 @@ void Runtime::Impl::plan_windows_menu() {
       switch (w.kind) {
       case Kind::Menubar:
         in_menubar = true;
+        if (!mount) // SH19c the ids of the document's own menus, for contributions by id
+          for (const Widget &c : w.children)
+            if (c.kind == Kind::Menu && !c.id.empty())
+              bar_menu_ids.insert(c.id);
         if (mount) { // §5.25 a loaded document's: an application, once per mount
           bool seen = false;
           for (const WindowsMenuPlan::App &a : p.apps)
@@ -7665,17 +7744,30 @@ void Runtime::Impl::plan_windows_menu() {
   p.toggled = std::move(toggled);
   // ARIADNE_SHELL.md 4.7 the root's own contributed menus its bars have not got (empty: its items
   // join as they join any of its menus), and each contributor's menus for its application menu.
+  // SH19c a menu named by an id is titled by it, capitalised ("help": Help), where it has no home.
+  const auto titled = [](const ContributedMenu &m) {
+    Widget w = menu(m.name, {});
+    if (is_menu_id(m.name)) {
+      w.id = m.name;
+      w.label[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(w.label[0])));
+    }
+    return w;
+  };
   std::vector<Widget> root_menus;
   if (root.contributes)
     for (const ContributedMenu &m : root.contributes->menus)
-      if (!bar_menus.count(m.name))
-        root_menus.push_back(menu(m.name, {}));
+      if (!bar_menus.count(m.name) && !(is_menu_id(m.name) && bar_menu_ids.count(m.name)))
+        root_menus.push_back(titled(m));
   std::map<std::string, std::vector<Widget>> own_menus;
   for (const WindowsMenuPlan::Contributor &c : p.contributors)
-    for (const ContributedMenu &m : c.mount->contributes->menus)
-      own_menus[c.scope].push_back(menu(m.name, m.items));
+    for (const ContributedMenu &m : c.mount->contributes->menus) {
+      Widget w = titled(m);
+      w.children = m.items;
+      own_menus[c.scope].push_back(std::move(w));
+    }
   root_contributed_menus_ = std::move(root_menus);
   root_bar_menus_ = std::move(bar_menus);
+  root_bar_menu_ids_ = std::move(bar_menu_ids);
   own_contributed_menus_ = std::move(own_menus);
   windows_menu = std::move(p);
   mounts_widgets_ = std::move(mounts);
@@ -8088,9 +8180,12 @@ std::string app_key(const std::string &scope) {
 // from the prefix as (ps) writes a process's, and ariadne.name. Only what changed is written; an
 // application gone from the tree is taken out.
 void Runtime::Impl::mirror_apps() {
-  if (root.app_name != mirrored_name) {
+  if (root.app_name != mirrored_name || !mirrored_mounted_) {
     write<std::string>(app, resolve_bind(prefix, "ariadne.name"), root.app_name);
     mirrored_name = root.app_name;
+    // ARIADNE_SHELL.md 4.7 (SH19c) the outermost document is not mounted
+    write<std::string>(app, resolve_bind(prefix, "ariadne.mounted"), "0");
+    mirrored_mounted_ = true;
   }
   if (frame_apps.empty() && mirrored_apps.empty())
     return;
@@ -8319,7 +8414,7 @@ void Runtime::Impl::emit_app_bar(const Widget &bar) {
       --menu_depth;
       emit_path.pop_back();
     });
-    emit_contributions(menu_contributions(m.label), !m.children.empty());
+    emit_contributions(menu_contributions(m.label, m.id), !m.children.empty());
     emit_children(m);
   });
 }
@@ -8422,7 +8517,8 @@ void Runtime::Impl::quit_app(const std::string &scope) {
 }
 
 // §5.25 Restart: Quit, then a full reset. Its state is dropped, its notifications too, and it
-// starts again as when it was first loaded: its holes planted, its state: written (§5.3), its init:
+// starts again as when it was first loaded: its holes planted, its command line and keys' defaults
+// published (ARIADNE_SHELL.md 4.6), its data: linked (4.3), its state: written (§5.3), its init:
 // run, its on_tick: started.
 void Runtime::Impl::restart_app(const std::string &scope) {
   quit_app(scope);
@@ -8434,9 +8530,15 @@ void Runtime::Impl::restart_app(const std::string &scope) {
       cvc::state::instance(app)(scope.substr(0, dot)).removeChild(scope.substr(dot + 1));
   } catch (const std::exception &) {
   }
-  for (std::set<std::string> *done : {&wired_mounts, &ran_inits})
+  // What the walk writes under a mount once, before its init: (emit_container), it writes again
+  // now that its subtree went: for it and every load: inside it.
+  for (std::set<std::string> *done : {&wired_mounts, &ran_inits, &prepared_mounts_, &data_bound_})
     for (auto it = done->begin(); it != done->end();)
       it = path_under(*it, scope) ? done->erase(it) : std::next(it);
+  // A mounts: entry's command line is published as it opens (open_mount), not by the walk: again
+  // here, before the walk runs its init: again.
+  if (const auto s = mount_slots_.find(scope); s != mount_slots_.end() && s->second.wrapper)
+    publish_command_line(scope, *s->second.wrapper);
   clear_settings_holes(scope); // ARIADNE_SHELL.md 4.8 its subtree went: planted again as it draws
   cvc::notify_clear_under(app, scope);
   quit_apps.erase(scope);
@@ -10222,14 +10324,14 @@ bool Runtime::Impl::contributes_now(const std::string &scope, const char *token)
 }
 
 std::vector<Runtime::Impl::Contribution>
-Runtime::Impl::menu_contributions(const std::string &title) const {
+Runtime::Impl::menu_contributions(const std::string &title, const std::string &id) const {
   std::vector<Contribution> out;
   const std::string &here = current_prefix();
   const auto add = [&](const Contributions *c, const std::string &scope, const FunctionScope *fns,
                        const std::string &name) {
     if (c)
       for (const ContributedMenu &m : c->menus)
-        if (m.name == title)
+        if (m.name == title || (!id.empty() && is_menu_id(m.name) && m.name == id))
           out.push_back({&m.items, scope, fns, name});
   };
   if (here == prefix) // alone, what the document contributes joins its own menus
@@ -10306,16 +10408,17 @@ void Runtime::Impl::emit_contributions(std::vector<Contribution> parts, bool aft
     });
 }
 
-bool Runtime::Impl::parent_has_menu(const std::string &parent, const std::string &title) const {
+bool Runtime::Impl::parent_has_menu(const std::string &parent, const std::string &title,
+                                    const std::string &id) const {
   if (parent == prefix)
     return windows_menu.has_menubar &&
-           (root_bar_menus_.count(title) != 0 ||
+           (root_bar_menus_.count(title) != 0 || (!id.empty() && root_bar_menu_ids_.count(id)) ||
             std::any_of(root_contributed_menus_.begin(), root_contributed_menus_.end(),
                         [&](const Widget &m) { return m.label == title; }));
   for (const WindowsMenuPlan::App &p : frame_apps)
     if (p.scope == parent && p.bar)
       for (const Widget &c : p.bar->children)
-        if (c.kind == Kind::Menu && c.label == title)
+        if (c.kind == Kind::Menu && (c.label == title || (!id.empty() && c.id == id)))
           return true;
   return false;
 }
@@ -10327,7 +10430,7 @@ std::vector<const Widget *> Runtime::Impl::own_menus_for(const WindowsMenuPlan::
     return out;
   const bool extend = grant_holds(a.scope, "extend.menubar");
   for (const Widget &m : own->second)
-    if (!extend || !parent_has_menu(a.parent_scope, m.label))
+    if (!extend || !parent_has_menu(a.parent_scope, m.id.empty() ? m.label : std::string(), m.id))
       out.push_back(&m);
   return out;
 }
@@ -11259,6 +11362,8 @@ void Runtime::Impl::bind_open_verbs(const cvc::state_exec::environment_ptr &env,
 }
 
 void Runtime::Impl::publish_command_line(const std::string &sub, const Widget &wrapper) {
+  // ARIADNE_SHELL.md 4.7 (SH19c) it is mounted: ariadne.mounted, before its init: reads it.
+  write<std::string>(app, resolve_bind(sub, "ariadne.mounted"), "1");
   // Its keys: bindings' defaults too, where nothing has rebound them yet (keys.h): its keys live at
   // <sub>.keys.<id>, its own, as the document's live at keys.<id>.
   if (wrapper.grants)
@@ -11269,6 +11374,13 @@ void Runtime::Impl::publish_command_line(const std::string &sub, const Widget &w
           write<std::string>(app, at, join_keys(b.keys));
       } catch (const std::exception &) {
       }
+      // SH19c a key the shell or the backend keeps never reaches it: said once, as it opens.
+      for (const std::string &k : b.keys)
+        if (reserved_key(k) || key_bound_above(sub, k))
+          warn_once("ari: " + (wrapper.app_name.empty() ? sub : wrapper.app_name) + ": its key '" +
+                    k + "' for '" + b.id + "' is " +
+                    (reserved_key(k) ? "the host's" : "the document's that loads it") +
+                    "; it never reaches it");
     }
   if (!wrapper.command_line)
     return;
@@ -11384,6 +11496,21 @@ std::vector<std::pair<std::string, cvc::state_exec::value_t>> input_fields(const
 }
 } // namespace
 
+// A binding of the document's, or of a mount between it and `target`, that has `key`: the key is
+// theirs, and never reaches the application (4.6).
+bool Runtime::Impl::key_bound_above(const std::string &target, const std::string &key) const {
+  for (const KeyBinding &b : key_bindings_)
+    if (key_matches(read_or<std::string>(app, resolve_bind(prefix, key_binding_path(b)), ""), key))
+      return true;
+  for (std::string up = app_of(target.substr(0, target.rfind('.'))); !up.empty();
+       up = app_of(up.substr(0, up.rfind('.'))))
+    if (const MountGrants *g = grants_of(up))
+      for (const KeyBinding &b : g->keys)
+        if (key_matches(read_or<std::string>(app, resolve_bind(up, key_binding_path(b)), ""), key))
+          return true;
+  return false;
+}
+
 void Runtime::Impl::route_mount_input() {
   std::vector<InputEvent> events;
   {
@@ -11392,21 +11519,8 @@ void Runtime::Impl::route_mount_input() {
   }
   if (events.empty())
     return;
-  // A binding of the document's, or of a mount between it and `target`, that has `key`: the key
-  // is theirs, and never reaches the application (4.6).
   const auto bound_above = [this](const std::string &target, const std::string &key) {
-    for (const KeyBinding &b : key_bindings_)
-      if (key_matches(read_or<std::string>(app, resolve_bind(prefix, key_binding_path(b)), ""),
-                      key))
-        return true;
-    for (std::string up = app_of(target.substr(0, target.rfind('.'))); !up.empty();
-         up = app_of(up.substr(0, up.rfind('.'))))
-      if (const MountGrants *g = grants_of(up))
-        for (const KeyBinding &b : g->keys)
-          if (key_matches(read_or<std::string>(app, resolve_bind(up, key_binding_path(b)), ""),
-                          key))
-            return true;
-    return false;
+    return key_bound_above(target, key);
   };
   const bool capture = key_capture_pending(); // the Keys window waits for a key: it is its
   for (const InputEvent &ev : events) {

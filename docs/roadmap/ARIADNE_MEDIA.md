@@ -59,10 +59,40 @@ in the app's repository.
   - In single-threaded wasm there is no pool thread. The cache runs one step (a fetch, a
     decode, or a fit) per `Runtime::drain`, between frames and never inside the walk, so a feed's
     images arrive over several frames instead of stalling one. Since #914 the request is started
-    with `cvc::net::start`, so the frame loop keeps going while it is out, and the reply's decode
-    is queued as a step of its own: replies that arrive together decode one a frame. Each decode
-    still takes its frame (a 3000x2250 JPEG, about 0.3 s in wasm). Decoding in the browser
-    (`createImageBitmap`) would take the decode off the frame too, and is later work.
+    with `cvc::net::start`, so the frame loop keeps going while it is out.
+  - The browser decodes a still picture there itself, off the page's thread. When the reply
+    comes in, the cache reads its header (`cvc::read_image_header`: the format, the size, whether
+    it is animated, within the decoder's caps) and hands the bytes to a worker,
+    `cvc-image-worker.js`, which the page serves beside its module's .js (arigl-web and
+    ariglx-web ship it). `createImageBitmap` decodes and downscales the picture to 2048 px (the
+    browser runs that on threads of its own), and an `OffscreenCanvas` in the worker reads its
+    pixels back. The page copies them into the module (about 5 ms for 2048x1536), and the fit to
+    the box is a step. At most 4 pictures are out at once, so a feed's pictures are not all
+    decoded, full size, together. Before, each decode took its frame in wasm: a 3000x2250 JPEG,
+    about 0.3 s. `getImageData` on the page's own thread would still have been 70-85 ms a
+    picture, which is why it is read back in the worker.
+    - The fit's resample from 2048 px was then most of what was left on the page's thread, so
+      the worker also reads back a copy at the scale the box that asked takes the picture to
+      (`fit_scale`, a little over for rounding), and a box of a width and a height that copy has
+      the pixels for is fitted from it: the same raster from about an eighth of the pixels for
+      a feed's box. The 2048 px picture is still kept to fit other boxes (the viewer). A box of
+      a width alone takes the picture's aspect, which the copy's rounding would move by a pixel,
+      so it is fitted from the 2048 px picture.
+    - The size is asked for along the header's long side only: the browser applies a JPEG's
+      EXIF orientation (Chrome does even with `imageOrientation: 'none'`), and a turned photo's
+      long side is then the other one. It comes back over 2048, and the worker's canvas
+      downscales it the rest of the way. stb reads no EXIF, so natively, and where stb decodes in
+      a browser, such a photo shows as stored.
+    - stb still decodes, a step at a time, what the page doesn't: an animated GIF or WebP (stb
+      and libwebp keep its frames), a picture the browser can't decode, a format the header
+      doesn't say (TIFF, AVIF, HEIC through ImageMagick), and every picture on a page without
+      the worker file or whose Content-Security-Policy refuses it (a `blob:` worker would need
+      `worker-src blob:`; the file needs only `script-src 'self'`).
+    - Measured in headless Chromium 156 with 30 of cy-pca/nicotina's tests/web_media.py
+      pictures (3000x2250 JPEGs), from a Chrome trace's main-thread CPU time: each picture had a
+      task of 435-730 ms; now none is over 50 ms (the longest 40-43 ms), and the load's
+      main-thread CPU went from about 19 s to 3.7 s. web_media.py's feed phase: long tasks 9.5 s
+      -> 1.9 s, the longest frame 650 -> 233 ms, the viewer's original 517 -> 83 ms.
   - Each decode is bounded by a size cap: 8192 px a side and 64 MiB of encoded bytes.
   - The frame thread only publishes the finished raster (`set_image`) and draws it.
 - **Formats.** PNG, JPEG, GIF (first frame) and BMP decode with stb from memory, and WebP with
