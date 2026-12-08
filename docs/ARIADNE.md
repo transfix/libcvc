@@ -4727,9 +4727,9 @@ windows:
   ages nothing, so its pictures are all still there when it draws again, never fetched a second
   time. The decoded pictures they are fitted from (up to 2048 px) are kept to fit another box (a
   window resized) within 64 MiB of their own, the most recently fitted from first. In a browser
-  build without threads the decodes run one a frame, between frames. Two widgets that show the
-  same URL
-  share one fetch. The encoded bytes of an http(s) picture without `auth:` are also kept in the
+  build without threads the page decodes a still picture itself, off its thread (below), and the
+  decodes it can't run one a frame, between frames. Two widgets that show the same URL share one
+  fetch. The encoded bytes of an http(s) picture without `auth:` are also kept in the
   app's HTTP cache (§10.3), so a picture dropped here and drawn again later is decoded from the
   cache, with no request while it is fresh. `ari snapshot` and `arigl snapshot` wait for the
   pictures they draw, those
@@ -4811,9 +4811,15 @@ windows:
   reason under `<key>.error`. A document reads it to show something else when a picture is
   missing, and a test asserts on it.
 - **In a browser build without threads** (ari.html, arigl-web) a picture's http(s) request is
-  started, not sent in place (§10.2), so the frame loop goes on while it is out. The reply is
-  decoded when the browser hands it over, between frames. A `file://`, `cvc://` or `state://`
-  picture is read and decoded between two frames, one at a time.
+  started, not sent in place (§10.2), so the frame loop goes on while it is out. When the browser
+  hands the reply over, between frames, a still PNG, JPEG, GIF, BMP or WebP within the size caps
+  goes to `cvc-image-worker.js`, which the page serves beside its module's .js: the browser
+  decodes it there (`createImageBitmap`, downscaled to 2048 px), off the page's thread, and only
+  the copy of its pixels and its fit to the box run between frames. The browser applies a JPEG's
+  EXIF orientation there, which stb doesn't. An animated GIF or WebP (its frames), a picture the
+  browser can't decode, and every picture on a page without the worker file are decoded with stb
+  between two frames, one at a time, as are `file://`, `cvc://` and `state://` pictures, read in
+  place.
 - **Pictures in a line of text: `emoji:`.** A `text:` with `emoji:` names a state key that holds
   a map of shortcode names to picture URIs (a post's custom emoji, as a social site's API gives
   them) or to text. Each `:name:` in the text that the map names as a picture is drawn as that
