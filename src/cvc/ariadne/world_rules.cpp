@@ -297,6 +297,32 @@ std::string parse_vehicle_archetype(const std::string &id, const Value &a, vehic
       v.controls = val.as_string();
       if (v.controls != "car" && v.controls != "boat")
         return at + " controls: '" + v.controls + "' is not one (car, boat)";
+    } else if (key == "nav") { // OW7i: its own navigator settings (vehicle_nav)
+      if (!val.is_map())
+        return at + " nav: expects a map (goal_radius, rays, range, fov, sense_every)";
+      for (const auto &[k, x] : val.entries) {
+        double n = 0.0;
+        if (k != "goal_radius" && k != "rays" && k != "range" && k != "fov" && k != "sense_every") {
+          warn(warnings, at + " nav: unknown key '" + k + "', ignored");
+          continue;
+        }
+        if (!number(x, at + " nav: " + k + ":", n, why))
+          return why;
+        const bool whole = n == std::floor(n);
+        if (k == "goal_radius" || k == "range") {
+          if (!(n > 0.0))
+            return at + " nav: " + k + ": expects metres, more than 0";
+          (k == "goal_radius" ? v.nav.goal_radius : v.nav.range) = n;
+        } else if (k == "fov") {
+          if (!(n > 0.0 && n <= 360.0))
+            return at + " nav: fov: expects degrees, more than 0 and up to 360";
+          v.nav.fov = n * 3.14159265358979323846 / 180.0;
+        } else {
+          if (!(n >= 1.0 && n <= 4096.0) || !whole)
+            return at + " nav: " + k + ": expects a whole number from 1 to 4096";
+          (k == "rays" ? v.nav.rays : v.nav.sense_every) = static_cast<int>(n);
+        }
+      }
     } else {
       warn(warnings, at + " unknown key '" + key + "', ignored");
     }

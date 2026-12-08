@@ -553,8 +553,9 @@ Contract tests: `test_pycvc_exec.py`, `test_pycvc_state_exec.py`,
 ### Many programs at once: `ExecPool`
 
 `pycvc.ExecPool(app, threads=None, size=None, prefix="exec_pool", fresh_env=False,
-idle_timeout=60.0, spawn_groups=0)` runs batches of programs on the app's pool of execution groups
-(`docs/STATE_EXEC_THREADED.md` 4.1, 4.12). The app has one pool, sized by whoever builds it
+idle_timeout=60.0, spawn_groups=0, mode=None)` runs batches of programs on the app's pool of
+execution groups (`docs/STATE_EXEC_THREADED.md` 4.1, 4.12), in fork-join rounds (the default) or
+continuously (`mode="continuous"`, below). The app has one pool, sized by whoever builds it
 first: `threads` (workers besides the calling thread), else the tree's `state_exec.threads`; a
 later different request keeps the built size and logs a warning, and `pool.threads` is the real
 count. The pool holds `size` pooled `Exec`s (the real `pool.threads` by default, at least 1),
@@ -578,7 +579,8 @@ pool.close()
 - `run_all(programs)` takes a list of `str` and returns their results in program order, rendered
   as `Exec.run` renders them. Program `i` runs on pooled `Exec` `i % size`, each pooled `Exec`'s
   programs one at a time and in order; the groups are pumped together in fork-join rounds, on the
-  workers and the calling thread, until every program has ended. A failing program does not stop
+  workers and the calling thread (or continuously, below), until every program has ended. A
+  failing program does not stop
   the others: once all have ended, `run_all` raises the first failure in program order, as
   `Exec.run` would raise it. A program parked for `idle_timeout` seconds with nothing pending is
   killed, as in `Exec.run`. No kernel of the batch outlives it.
@@ -591,7 +593,7 @@ pool.close()
   awaiting the next frame) or idle limit among them, at most 50 ms. `stats()` returns the pool's
   counters since it was made, as a dict: `batch_waits`, the batch waits, and
   `batch_wait_timeouts`, those that ran out with work posted meanwhile (0 unless a post's wake was
-  lost).
+  lost); and `host_waits`, a continuous batch's waits (below).
 - `run_all` releases the GIL for the whole batch: pure-DSL programs run in parallel, and a
   registered Python function takes the GIL for its call, so such calls serialize on it.
 - One call at a time: `run`, `run_all`, `register_fn` or `register_async_fn` while another is in
@@ -663,6 +665,42 @@ pool.run("""(begin
   (set total 0)
   (for i (range 8) (set total (+ total (int (get-attr (msg-recv "done") "payload")))))
   total)""")                                   # '56'
+pool.close()
+```
+
+- **Continuous mode: `mode`** (`None`, `"fork_join"` or `"continuous"`; `None` is `"fork_join"`;
+  anything else raises `ValueError`; fixed for the pool's life, and `pool.mode` reports it). A
+  continuous pool's `run_all` and `run` take the same programs and give the same results and
+  errors, with the same `close()` rules; what changes is how the groups are pumped. There are no
+  rounds: the batch attaches its pooled groups, and their spawn sets' groups, to the app's pool,
+  whose workers pump each group whenever it has work (at `threads=0`, and without threads, the
+  calling thread pumps them), and detaches them before `run_all` returns. A pooled `Exec` whose
+  program ends starts its next one at once, without waiting for a round of the others, so a batch
+  of uneven programs finishes sooner: S2a's A/B measured continuous pumping 10.3% ahead of
+  fork-join on uneven groups (`docs/STATE_EXEC_THREADED.md` 6.3). The differences:
+  - The calling thread services the groups' host queue (a host function's body runs on it, as at a
+    fork-join round's join), and starts, reads and reaps programs between the workers' pumps,
+    under each group's token. Every program's end wakes it at once, whatever the end.
+  - The idle rule is the same rule, read at the batch's looks at each running program instead of
+    between rounds: at least every `idle_timeout / 4` (at most 1 s apart), and at each one whenever
+    the batch has had nothing to do for 50 ms. A program parked for `idle_timeout` with nothing
+    pending is killed at most a look's gap after its limit, never before it.
+  - A program waiting for the next frame (`(await <value>)`) is due again after the pool's 1 ms
+    beat rather than at the next round.
+  - A spawn set's groups are pumped for the whole batch, not only while their `Exec` runs a
+    program.
+  - Group 0 (the home of keys outside the chroots, `"/jobs"`) is drained on the calling thread at
+    each turn of the batch's loop; no post there wakes it, so it is drained at most 50 ms apart,
+    1 ms apart while posts keep coming. Programs that talk through such keys are slower than in
+    fork-join; keep a batch's channels under its pooled `Exec`s' chroots.
+  - `close()` from another thread wakes the batch with a query posted to each pooled group, then
+    kills what runs, as in fork-join.
+  - `stats()["host_waits"]` counts the batch's waits for work with nothing else to do; the
+    fork-join counters stay 0.
+
+```python
+pool = pycvc.ExecPool(app, threads=8, mode="continuous")
+pool.run_all(programs)                         # the same results as a fork-join pool's
 pool.close()
 ```
 

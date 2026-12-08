@@ -29,12 +29,15 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cvc/algo/det_math.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/lsys/forest.h>
 #include <cvc/lsys/rng.h>
 
 namespace cvc {
 namespace lsys {
+
+namespace det = ::cvc::algo::det; // the same bits on every platform (det_math.h)
 namespace {
 
 // ── tiny vec3 algebra (operates on the public cvc::lsys::vec3) ────────────────────────────────
@@ -75,7 +78,7 @@ Mat4 mMul(const Mat4 &a, const Mat4 &b) {
   return r;
 }
 Mat4 mRot(double ang, double x, double y, double z) {
-  const double c = std::cos(ang), s = std::sin(ang), k = 1.0 - c;
+  const double c = det::cos(ang), s = det::sin(ang), k = 1.0 - c;
   Mat4 M = mIdent();
   M.at(0, 0) = c + k * x * x;
   M.at(0, 1) = k * x * y - s * z;
@@ -193,7 +196,7 @@ CylTopo cyl_topo() {
   CylTopo c;
   for (int i = 0; i < BASE_TRI; ++i) {
     const double a = i * 2.0 * M_PI / BASE_TRI;
-    c.ringUnit.push_back({std::cos(a), 0.0, std::sin(a)});
+    c.ringUnit.push_back({det::cos(a), 0.0, det::sin(a)});
   }
   for (int i = 0; i < BASE_TRI; ++i) {
     const int b0 = 1 + i, b1 = 1 + (i + 1) % BASE_TRI;
@@ -215,7 +218,7 @@ std::vector<vec3> needle_ring() {
   std::vector<vec3> nring;
   for (int t = 0; t < NEEDLES; ++t) {
     const double a = t * 2.0 * M_PI / NEEDLES;
-    nring.push_back({std::cos(a), 0.0, std::sin(a)});
+    nring.push_back({det::cos(a), 0.0, det::sin(a)});
   }
   return nring;
 }
@@ -243,7 +246,7 @@ void push_tube(cvc::geometry &wood, const Mat4 &M, const Seg &s, int ring) {
   const std::uint64_t base = static_cast<std::uint64_t>(wood.points().size());
   for (int r = 0; r < ring; ++r) {
     const double a = r * 2.0 * M_PI / ring;
-    const double x = std::cos(a) * s.rad, z = std::sin(a) * s.rad;
+    const double x = det::cos(a) * s.rad, z = det::sin(a) * s.rad;
     push_point(wood, xform(M, xform(s.m, {x, 0.0, z})));
     push_point(wood, xform(M, xform(s.m, {x, s.len, z})));
     push_color(wood, C_WOOD_DARK);
@@ -265,8 +268,8 @@ void push_leaf_cone(cvc::geometry &wood, const Mat4 &M, const Leaf &lf, vec3 col
   push_color(wood, col);
   for (int t = 0; t < 3; ++t) {
     const double a = t * 2.0 * M_PI / 3.0;
-    push_point(wood, xform(M, xform(lf.m, {std::cos(a) * LEAF_RAD * lf.sc, LEAF_LEN * lf.sc,
-                                           std::sin(a) * LEAF_RAD * lf.sc})));
+    push_point(wood, xform(M, xform(lf.m, {det::cos(a) * LEAF_RAD * lf.sc, LEAF_LEN * lf.sc,
+                                           det::sin(a) * LEAF_RAD * lf.sc})));
     push_color(wood, col);
   }
   for (std::uint64_t t = 0; t < 3; ++t)
@@ -365,7 +368,7 @@ void add_cylinder(cvc::geometry &g, vec3 p0, vec3 p1, double r0, double r1, int 
   const std::uint64_t base = static_cast<std::uint64_t>(g.points().size());
   for (int k = 0; k < ring; ++k) {
     const double a = 2.0 * M_PI * k / ring;
-    const vec3 dir = u * std::cos(a) + v * std::sin(a);
+    const vec3 dir = u * det::cos(a) + v * det::sin(a);
     push_point(g, p0 + dir * r0);
     push_point(g, p1 + dir * r1);
     push_color(g, col);
@@ -427,8 +430,8 @@ void grow_branchy_rec(cvc::geometry &g, std::uint64_t seed, std::uint64_t node, 
     const double az = 2.0 * M_PI * (b + uni(seed, stream::param_jitter, node, d, -0.2, 0.2)) / n;
     const double tilt = uni(seed, stream::param_jitter, node, d + 1, 0.45, 0.80);
     const double lenFactor = uni(seed, stream::param_jitter, node, d + 2, 0.62, 0.78);
-    const vec3 out = u * std::cos(az) + v * std::sin(az);
-    const vec3 cdir = normalize3(dir * std::cos(tilt) + out * std::sin(tilt));
+    const vec3 out = u * det::cos(az) + v * det::sin(az);
+    const vec3 cdir = normalize3(dir * det::cos(tilt) + out * det::sin(tilt));
     if (blob) {
       const vec3 t = tip + cdir * (length * lenFactor);
       lo = {std::min(lo.x, t.x), std::min(lo.y, t.y), std::min(lo.z, t.z)};
@@ -535,7 +538,7 @@ forest_result grow_forest(const forest_params &p, const height_fn &height_at, cv
 void repose_forest(const forest_wind &w, double t, double wind_scale, std::vector<double> &wood_buf,
                    std::vector<double> &needle_buf) {
   for (const forest_wind::tree &tree : w.trees) {
-    const double a = tree.sway * wind_scale * std::sin(1.3 * t + tree.phase);
+    const double a = tree.sway * wind_scale * det::sin(1.3 * t + tree.phase);
     const Mat4 sway = mRot(a, 0.0, 1.0, 0.0); // tree-local +Y axis
     std::vector<Mat4> world(tree.mods.size());
     for (std::size_t i = 0; i < tree.mods.size(); ++i) {
@@ -590,7 +593,7 @@ void repose_forest_in_wind(const forest_wind &w, double t, double strength, doub
     // The world axis a downwind lean turns about: across the wind, horizontal (z tilts toward the
     // wind's way under a positive turn about it).
     const double ax = -dy, ay = dx;
-    const double a = tree.sway * s * g * (0.6 + 0.4 * std::sin(1.3 * t + tree.phase));
+    const double a = tree.sway * s * g * (0.6 + 0.4 * det::sin(1.3 * t + tree.phase));
     std::vector<Mat4> world(tree.mods.size());
     for (std::size_t i = 0; i < tree.mods.size(); ++i) {
       const forest_wind::mod_rec &m = tree.mods[i];

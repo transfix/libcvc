@@ -22,6 +22,7 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <cvc/core/text.h>
 #include <cvc/lsys/parse.h>
 #include <sstream>
 
@@ -46,6 +47,16 @@ std::string trim(const std::string &s) {
   while (b > a && std::isspace((unsigned char)s[b - 1]))
     --b;
   return s.substr(a, b - a);
+}
+
+// The number at the start of s (after any space), or 0, as strtod reads it but in the C form
+// whatever the locale (cvc::text::read_number), so a recipe means the same thing everywhere.
+double number(const std::string &s) {
+  std::size_t a = 0;
+  while (a < s.size() && std::isspace((unsigned char)s[a]))
+    ++a;
+  double v = 0.0;
+  return cvc::text::read_number(std::string_view(s).substr(a), v) ? v : 0.0;
 }
 
 // Split at top-level commas (parenthesis-aware).
@@ -260,8 +271,7 @@ struct parser {
           err("param needs '='");
           continue;
         }
-        rs.params.set(trim(body.substr(0, eq)),
-                      std::strtod(trim(body.substr(eq + 1)).c_str(), nullptr));
+        rs.params.set(trim(body.substr(0, eq)), number(trim(body.substr(eq + 1))));
         continue;
       }
       if (s.compare(0, 6, "axiom:") == 0) {
@@ -313,17 +323,17 @@ struct parser {
     } else if (key == "contain") {
       rs.contain = (val == "strict") ? containment::strict : containment::none;
     } else if (key == "angle")
-      rs.angle_deg = std::strtod(val.c_str(), nullptr);
+      rs.angle_deg = number(val);
     else if (key == "tilt")
-      rs.tilt_deg = std::strtod(val.c_str(), nullptr);
+      rs.tilt_deg = number(val);
     else if (key == "roll")
-      rs.roll_deg = std::strtod(val.c_str(), nullptr);
+      rs.roll_deg = number(val);
     else if (key == "step")
-      rs.step = std::strtod(val.c_str(), nullptr);
+      rs.step = number(val);
     else if (key == "width")
-      rs.width = std::strtod(val.c_str(), nullptr);
+      rs.width = number(val);
     else if (key == "taper")
-      rs.taper = std::strtod(val.c_str(), nullptr);
+      rs.taper = number(val);
     else if (key == "preview_gen")
       rs.preview_gen = std::atoi(val.c_str());
     else if (key == "build_gen")

@@ -6,7 +6,8 @@
 //   - nothing in the catalog is loaded at start;
 //   - picking each of the three from the Apps menu opens it: its menu joins the bar and its scene
 //     is realized at its own sub-prefix, with a viewport of its own, the others still running;
-//   - Close, picked from the application's own menu, frees it: its scene and viewport go, the
+//   - Close, picked from the application's own menu (Apps > its row > Close: ARIADNE_SHELL.md 4.9,
+//     SH19, the running application's row is its menu), frees it: its scene and viewport go, the
 //     other two run on, and its entry stays in the Apps menu;
 //   - picking it from the Apps menu again opens it again, its scene realized anew;
 //   - each catalog entry is drawn with an icon or its letter (menu.icon on ImGui).
@@ -220,7 +221,9 @@ int main() {
     return n ? n->value() : std::string();
   }();
   check(!name.empty(), "the application's name is mirrored (ariadne.apps.<id>.name)", name);
-  check(pick(name, "Close " + name), "its own menu's Close is picked", name);
+  // SH19 no title of its own in the bar: Apps > its row (the catalog's title) > Close.
+  check(click("Apps") && pick(closed.title, "Close " + name), "Apps > its row > Close is picked",
+        name);
   const bool freed = step_until([&] {
     return value(std::string("apps.") + closed.slug + ".uri").empty() &&
            !vm.hasViewport("mount:" + sub(closed.slug));

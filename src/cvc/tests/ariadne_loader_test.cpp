@@ -7179,6 +7179,24 @@ root:
   EXPECT_EQ(other->app_name, "other");
 }
 
+// ARIADNE_SHELL.md 4.9 (SH19) a menu's role: app is read; another role warns and is ignored.
+TEST(AriadneMount, AMenusRoleAppIsRead) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load("meta: { min_libcvc: \"4.0.0\" }\nmenubar:\n"
+                            "  - menu: Lab\n    role: app\n    items: [ { menu_item: A, on: a } ]\n"
+                            "  - menu: Other\n    items: [ { menu_item: B, on: b } ]\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *lab = find(r.root, Kind::Menu, "Lab");
+  ASSERT_NE(lab, nullptr);
+  EXPECT_TRUE(lab->app_role);
+  EXPECT_FALSE(find(r.root, Kind::Menu, "Other")->app_role);
+  EXPECT_TRUE(loader_warnings(r).empty());
+  LoadResult bad = fresh_load("menubar:\n  - menu: Lab\n    role: main\n");
+  ASSERT_TRUE(bad.ok) << bad.error;
+  EXPECT_TRUE(has_warning(bad, "role: 'main' is not a role")) << bad.warnings.size();
+  EXPECT_FALSE(find(bad.root, Kind::Menu, "Lab")->app_role);
+}
+
 // §5.25 a load:'s own name: (a key or an expression, `{i}` its instance) is kept for the Runtime
 // to work out; and a repeated mount whose module repeats widgets of its own is not a nested
 // repeat (the module's {i} is its own), so it loads without that warning.
@@ -9447,6 +9465,36 @@ root:
       fresh_load("meta: { min_libcvc: \"0.0.0\" }\ndata:\n  d: { uri: { arg: \"\" } }\n");
   ASSERT_TRUE(noarg.ok);
   EXPECT_TRUE(noarg.data.empty());
+}
+
+// A mounts: slot's opening: and processes: take x- keys without a word, as the schema does; a key
+// neither knows still warns.
+TEST(AriadneLoader, AMountsSlotsOpeningAndProcessesSkipXKeys) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(meta: { min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+    opening: { open: catalog, x-note: for tools }
+    processes: { own: true, x-note: { any: thing } }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.warnings.empty()) << ::testing::PrintToString(r.warnings);
+  EXPECT_TRUE(r.schema_issues.empty()) << r.schema_issues.front().text();
+  const Widget *m = find(r.root, Kind::Mounts);
+  ASSERT_NE(m, nullptr);
+  ASSERT_TRUE(m->mounts && m->mounts->opening && m->mounts->processes);
+  EXPECT_EQ(m->mounts->opening->open, "catalog");
+  EXPECT_TRUE(m->mounts->processes->own);
+  const LoadResult bad = fresh_load(R"(meta: { min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+    opening: { note: 1 }
+    processes: { note: 1 }
+)");
+  ASSERT_TRUE(bad.ok) << bad.error;
+  EXPECT_TRUE(has_warning(bad, "opening: 'note' is not one of"))
+      << ::testing::PrintToString(bad.warnings);
+  EXPECT_TRUE(has_warning(bad, "processes: 'note' is not one of"));
 }
 
 // load_mount: a mounts: entry's document through the static load:'s path, stateless: the wrapper

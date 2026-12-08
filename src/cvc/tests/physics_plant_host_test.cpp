@@ -298,3 +298,141 @@ TEST(ScrubPlant, OnAWorldsGeometryTheHumveeDrivesItsGroundAndMissesItsBuildings)
   EXPECT_EQ(cvc::nav::metrics_of(l).pen_steps, 0.0);
   EXPECT_GT(cvc::nav::metrics_of(l).path_m, 1.0);
 }
+
+namespace {
+
+// A world as plant_host builds its own on a flat ground (plant_host_options' defaults): the
+// ground's material and box, static, its top at z 0. `ground` gets its body.
+std::unique_ptr<world> flat_world(body_id &ground) {
+  auto w = std::make_unique<world>(world_config{});
+  const plant_host_options d;
+  const material_id m = w->add_material({"ground", static_cast<float>(d.ground_mu), 0.0f,
+                                         static_cast<float>(d.ground_rolling_resistance)});
+  body_desc g;
+  g.shape = box{{d.ground_half_size, d.ground_half_size, 0.5}};
+  g.motion = motion_type::static_;
+  g.position = {0.0, 0.0, d.ground_z - 0.5};
+  g.material = m;
+  ground = w->add_body(g);
+  return w;
+}
+
+// The owner's tick of a borrowed world: the plant's substeps, each wrapped in the host's hooks.
+plant_host::world_step owner_step(plant_host &host, world &w) {
+  return [&host, &w] {
+    const int k = host.active() ? host.active()->reference_substeps() : 0;
+    for (int s = 0; s < k; ++s) {
+      host.before_world_step();
+      w.step();
+      host.after_world_step();
+    }
+  };
+}
+
+} // namespace
+
+// In a world the host borrows, which its owner steps a tick at a time (the step function), each
+// plant drives as in a world of the host's own: the same poses every tick, bit for bit, and the
+// same world in the end.
+TEST(PlantHost, InABorrowedWorldTheVehiclesDriveAsInItsOwn) {
+  REQUIRE_JOLT();
+  for (const char *vehicle : {"dynamic4w", "dynamic", "humvee"}) {
+    SCOPED_TRACE(vehicle);
+    sim_world a = open_sim(), b = open_sim();
+    plant_host own;
+    body_id ground;
+    std::unique_ptr<world> w = flat_world(ground);
+    plant_host lent;
+    lent.borrow_world(w.get(), {ground}, owner_step(lent, *w));
+    EXPECT_EQ(own.use(a, vehicle), vehicle);
+    EXPECT_EQ(lent.use(b, vehicle), vehicle);
+    EXPECT_EQ(lent.physics(), w.get()) << "the vehicles are in the borrowed world";
+    EXPECT_EQ(lent.borrowed(), w.get());
+    for (int t = 0; t < 80; ++t) {
+      a.step();
+      b.step();
+      std::vector<float> pa(2 * a.size()), pb(2 * b.size()), ha(a.size()), hb(b.size());
+      a.snapshot(pa.data(), ha.data(), nullptr, nullptr, nullptr);
+      b.snapshot(pb.data(), hb.data(), nullptr, nullptr, nullptr);
+      ASSERT_EQ(pa, pb) << "tick " << t;
+      ASSERT_EQ(ha, hb) << "tick " << t;
+    }
+    EXPECT_EQ(lent.steps_last_tick(), lent.active()->reference_substeps());
+    EXPECT_GT(east_of(b, 1), east_of(open_sim(), 1) + 5.0f * static_cast<float>(kS))
+        << "it drove toward its goal";
+    EXPECT_EQ(own.physics()->state_hash(), w->state_hash()) << "the same world in the end";
+  }
+}
+
+// A switch takes the vehicles out of a borrowed world before the next ones go in, and so does the
+// host's end: what the world held besides is left as it was.
+TEST(PlantHost, ABorrowedWorldIsLeftAsItWas) {
+  REQUIRE_JOLT();
+  body_id ground;
+  std::unique_ptr<world> w = flat_world(ground);
+  const std::size_t bodies = w->body_count(), vehicles = w->vehicle_count();
+  {
+    sim_world sim = open_sim();
+    plant_host host;
+    host.borrow_world(w.get(), {ground}, owner_step(host, *w));
+    host.use(sim, "humvee");
+    EXPECT_EQ(w->vehicle_count(), vehicles + 3);
+    for (int t = 0; t < 5; ++t)
+      sim.step();
+    host.use(sim, "dynamic4w"); // the Humvees out, the chassis boxes in
+    EXPECT_EQ(w->vehicle_count(), vehicles);
+    EXPECT_EQ(w->body_count(), bodies + 3);
+    for (int t = 0; t < 5; ++t)
+      sim.step();
+    host.use(sim, "kinematic");
+    EXPECT_EQ(w->body_count(), bodies);
+    EXPECT_EQ(host.physics(), nullptr);
+    host.use(sim, "humvee");
+    EXPECT_EQ(w->vehicle_count(), vehicles + 3);
+  } // the host goes, its vehicles with it
+  EXPECT_EQ(w->vehicle_count(), vehicles);
+  EXPECT_EQ(w->body_count(), bodies);
+  // Without the owner's step function the host only lends its hooks: the owner steps when it
+  // steps, and before_world_step() refuses a world the vehicles are not in.
+  sim_world sim = open_sim();
+  plant_host host;
+  EXPECT_THROW(host.before_world_step(), cvc::physics_error);
+  host.borrow_world(w.get(), {ground});
+  host.use(sim, "dynamic4w");
+  for (int t = 0; t < 20; ++t) {
+    sim.step();
+    for (int s = 0; s < host.active()->reference_substeps(); ++s) {
+      host.before_world_step();
+      w->step();
+      host.after_world_step();
+    }
+  }
+  EXPECT_GT(east_of(sim, 1), east_of(open_sim(), 1)) << "it drove, a tick behind its world";
+}
+
+// The owner made its world afresh (a scene world's restart: its bodies gone): world_gone() drops
+// the plant without touching the world, and use() puts the vehicles in again.
+TEST(PlantHost, ABorrowedWorldMadeAfreshTakesTheVehiclesAgain) {
+  REQUIRE_JOLT();
+  body_id ground;
+  std::unique_ptr<world> w = flat_world(ground);
+  sim_world sim = open_sim();
+  plant_host host;
+  host.borrow_world(w.get(), {ground}, owner_step(host, *w));
+  host.use(sim, "dynamic4w");
+  for (int t = 0; t < 5; ++t)
+    sim.step();
+  std::unique_ptr<world> fresh = flat_world(ground);
+  *w = std::move(*fresh); // the same world object, made afresh
+  host.world_gone(sim);
+  EXPECT_EQ(sim.plant_type(), plant_kind::kinematic);
+  EXPECT_EQ(host.physics(), nullptr);
+  const std::size_t bodies = w->body_count();
+  host.borrow_world(w.get(), {ground}, owner_step(host, *w)); // its ground's id, anew
+  EXPECT_EQ(host.use(sim, "dynamic4w"), "dynamic4w");
+  EXPECT_EQ(w->body_count(), bodies + 3);
+  const float x0 = east_of(sim, 1);
+  for (int t = 0; t < 40; ++t)
+    sim.step();
+  EXPECT_GT(east_of(sim, 1), x0) << "it drives again";
+}

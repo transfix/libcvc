@@ -123,6 +123,9 @@ public:
   virtual mujoco_snapshot save() const = 0;
   virtual void restore(const mujoco_snapshot &s) = 0;
   virtual void reset() = 0;
+  // reset(), then the base placed over `ground` heading `yaw` as at the start, its books begun
+  // again.
+  virtual void reset_at(const mujoco_ground &ground, double yaw) = 0;
 };
 
 // Builds the robot: options' model, with `grid` (null: keep the model's floor) in place of

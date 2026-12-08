@@ -56,6 +56,10 @@ bool is_video_uri(const std::string &ref);
 // u8. Pure; an empty `src` or box gives an empty image.
 cvc::image fit_image(const cvc::image &src, int box_w, int box_h, Fit fit, Shape shape,
                      double scale = 2.0);
+// The most fit_image scales a `src_w` x `src_h` picture by, on either axis, for that box (1 when it
+// is not downscaled): the picture downscaled by this much first fits to the same raster, from
+// fewer pixels. A browser build has its pictures for a box decoded at that size too.
+double fit_scale(int src_w, int src_h, int box_w, int box_h, Fit fit, double scale = 2.0);
 
 // What an image widget shows while its picture loads (`failed` false) or after it failed (true):
 // a flat neutral raster with the box's aspect (a disc for Shape::Circle), so the layout does not
@@ -103,6 +107,9 @@ struct ImageView {
   std::string error; // why it failed (Failed); never holds a token
   // An animated GIF or WebP's frames (more than one), when Ready; null for a still picture.
   std::shared_ptr<const Animation> animation;
+  // The raster (and name) is another box's of the same picture, shown Ready while this box loads
+  // (ImageCache::Limits::settle_seconds).
+  bool stand_in = false;
 };
 
 // What a fetch brings back: the encoded bytes, or why there are none.
@@ -131,16 +138,48 @@ FetchResult fetch_bytes(cvc::app &app, const std::string &uri, const std::string
                         const std::string &scope = std::string());
 
 // The Runtime's cache of pictures by URI. Frame-thread API; its jobs run on the app's background
-// pool (or, in a build without threads, a step per image() call).
+// pool (or, in a build without threads, a step per pump()).
 class ImageCache {
 public:
+  // The times are drawing time (a page that draws nothing ages nothing), the failure's retry
+  // excepted.
   struct Limits {
     int max_image_px = 2048;                     // a decoded image's long side, after downscaling
-    std::size_t max_bytes = 64u * 1024u * 1024u; // decoded rasters kept, LRU beyond it
-    double idle_seconds = 30.0;                  // a picture no widget asked for is dropped
-    double retry_seconds = 30.0;                 // a failed picture is asked for again after it
-    double sweep_seconds = 1.0;                  // how often idle and over-cap pictures are dropped
-    image_decode_limits decode;                  // the decoder's size caps
+    std::size_t max_bytes = 64u * 1024u * 1024u; // fitted rasters kept, LRU beyond it
+    // Decoded pictures (up to max_image_px) kept to fit another box from (a window resized, the
+    // viewer's larger box), the least recently fitted from beyond it. A fitted raster outlives its
+    // decoded picture: a box asked for again after that is fetched and decoded again.
+    std::size_t max_base_bytes = 64u * 1024u * 1024u;
+    // A picture no widget asked for this long is dropped. Five minutes: a view another one covers
+    // (a feed under the picture viewer) keeps its pictures, within max_bytes.
+    double idle_seconds = 300.0;
+    // A picture asked for this recently is never dropped for max_bytes: what the screen shows
+    // stays, over the cap if it must, rather than dropped and loaded again every sweep.
+    double keep_seconds = 2.0;
+    // A new box of a picture another box of it already shows starts loading once it has been
+    // asked for this long, and that box's raster stands in, scaled, until it is ready. A layout
+    // that moves for a frame (a view's first frame back, a window resized past a step) costs no
+    // fetch, decode or fit, and a resize shows no placeholder.
+    double settle_seconds = 0.25;
+    double retry_seconds = 30.0; // a failed picture is asked for again after it (the wall's)
+    double sweep_seconds = 1.0;  // how often idle and over-cap pictures are dropped
+    image_decode_limits decode;  // the decoder's size caps
+  };
+
+  // What the cache holds and has done since it was made: for tests, and for a host that shows it.
+  struct Stats {
+    std::size_t entries = 0;    // fitted rasters kept (each box of each URI)
+    std::size_t bytes = 0;      // their size
+    std::size_t bases = 0;      // decoded pictures kept
+    std::size_t base_bytes = 0; // their size
+    long requests = 0;          // image() calls
+    long fetches = 0;           // a picture's bytes asked for (from the HTTP cache or the network)
+    long decodes = 0;           // pictures decoded
+    long page_decodes = 0;      // of those, the ones the page decoded (cvc-image-worker.js)
+    long fits = 0;              // rasters fitted (each box of each picture, each time)
+    long dropped_idle = 0;      // rasters dropped for idle_seconds
+    long dropped_cap = 0;       // rasters dropped for max_bytes
+    long dropped_bases = 0;     // decoded pictures dropped for max_base_bytes
   };
 
   explicit ImageCache(cvc::app &app);
@@ -150,9 +189,13 @@ public:
 
   // What `req` shows now. Starts the load on first sight; never waits.
   ImageView image(const ImageRequest &req);
-  // In a build without threads, run the next waiting step (a fetch with its decode, or a fit), on
-  // this thread: the Runtime calls it from drain(), between frames, never inside the walk. With
-  // threads the steps run on the app's background pool and this does nothing.
+  // In a build without threads, run the next waiting step (a fetch, a decode, or a fit), on this
+  // thread: the Runtime calls it from drain(), between frames, never inside the walk. A fetch the
+  // browser answers later queues its decode as a step, so a feed's pictures decode one a frame,
+  // never several in one stall. In a browser the page decodes a still picture itself, off its
+  // thread (createImageBitmap in cvc-image-worker.js, which the page serves beside its module's
+  // .js), and only its fit is a step; stb decodes it when the page can't. With threads the steps
+  // run on the app's background pool and this does nothing.
   void pump();
 
   // Relative file:// URIs resolve against `dir` (the document's directory).
@@ -178,6 +221,7 @@ public:
   bool busy() const;
   std::size_t entries() const; // pictures kept (each box of each URI)
   std::size_t bytes() const;   // their decoded rasters' size
+  Stats stats() const;
 
 private:
   struct Impl;

@@ -178,6 +178,19 @@ EM_ASYNC_JS(void, arigl_wait_frame, (), {
     requestAnimationFrame(go);
   });
 });
+// The page's view of the UI (arigl-web.js: ariadneWeb.watchUi), for a test that drives ImGui's
+// menus through the page's own input: the state keys the page asked for (Module.ariadneUiKeys,
+// one a line), or -1 while it asks for nothing; and each frame's report to Module.ariadneUi.
+EM_JS(int, arigl_page_ui_keys, (char *buf, int cap), {
+  if (typeof Module === 'undefined' || typeof Module.ariadneUi !== 'function' ||
+      !Array.isArray(Module.ariadneUiKeys))
+    return -1;
+  var s = Module.ariadneUiKeys.join('\n');
+  if (cap > 0)
+    stringToUTF8(s, buf, cap);
+  return lengthBytesUTF8(s);
+});
+EM_JS(void, arigl_tell_page_ui, (const char *json), { Module.ariadneUi(UTF8ToString(json)); });
 // clang-format on
 #endif
 #include "gallery.h" // the Demos menu over $CVC_ARIGL_GALLERY
@@ -224,6 +237,97 @@ namespace ari = cvc::ariadne;
 namespace gla = cvc::gl::ariadne;
 
 const char *const kDefaultPrefix = "ui.docs.ari"; // the same root ari uses, in both modes
+
+#ifdef __EMSCRIPTEN__
+// arigl-web's view of the UI, for a test that clicks ImGui's menus through the page's own input
+// (the arigl-web smoke's shell case), as cvcgl_ariadne_shell_apps does natively with the
+// backend's menu probe. Only once the page asks (arigl_page_ui_keys), each frame tells it, as
+// JSON: the frame's number; ImGui's screen size, the units of the rects; the window with the keys
+// (ImGuiBackend::focused_window); every menu title and item the frame drew, with its rect
+// [x0, y0, x1, y1]; and the value of each state key the page named, under the document's prefix
+// (null where there is none).
+struct PageUi {
+  struct Item {
+    std::string label;
+    float rect[4];
+  };
+  bool on = false;         // the page asked last frame, so the probe records this one
+  std::vector<Item> items; // what the probe reported this frame
+  long frame = 0;
+};
+
+void json_string(std::string &out, const std::string &s) {
+  out += '"';
+  for (const char c : s) {
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += c;
+    } else if (static_cast<unsigned char>(c) < 0x20) {
+      char hex[8];
+      std::snprintf(hex, sizeof hex, "\\u%04x", static_cast<unsigned>(c));
+      out += hex;
+    } else {
+      out += c;
+    }
+  }
+  out += '"';
+}
+
+// After each frame: the report, when the page has asked for one.
+void tell_page_ui(PageUi &ui, cvc::app &app, const std::string &prefix) {
+  ++ui.frame;
+  const int n = arigl_page_ui_keys(nullptr, 0);
+  if (n < 0) {
+    ui.on = false;
+    ui.items.clear();
+    return;
+  }
+  std::string keys(static_cast<std::size_t>(n) + 1, '\0');
+  arigl_page_ui_keys(keys.data(), n + 1);
+  keys.resize(static_cast<std::size_t>(n));
+  float w = 0.0f, h = 0.0f;
+  cvc::gl::ImGuiBackend::display_size(w, h);
+  const auto num = [](float v) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.1f", static_cast<double>(v));
+    return std::string(b);
+  };
+  std::string out = "{\"frame\":" + std::to_string(ui.frame) + ",\"display\":[" + num(w) + "," +
+                    num(h) + "],\"focus\":";
+  json_string(out, cvc::gl::ImGuiBackend::focused_window());
+  out += ",\"menus\":[";
+  for (std::size_t i = 0; i < ui.items.size(); ++i) {
+    const PageUi::Item &it = ui.items[i];
+    out += i ? ",{\"label\":" : "{\"label\":";
+    json_string(out, it.label);
+    out += ",\"rect\":[" + num(it.rect[0]) + "," + num(it.rect[1]) + "," + num(it.rect[2]) + "," +
+           num(it.rect[3]) + "]}";
+  }
+  out += "],\"state\":{";
+  cvc::state &tree = cvc::state::instance(app);
+  bool first = true;
+  std::size_t at = 0;
+  while (at <= keys.size() && !keys.empty()) {
+    const std::size_t nl = std::min(keys.find('\n', at), keys.size());
+    const std::string key = keys.substr(at, nl - at);
+    at = nl + 1;
+    if (key.empty())
+      continue;
+    out += first ? "" : ",";
+    first = false;
+    json_string(out, key);
+    out += ':';
+    if (cvc::state *s = tree.findDescendant(prefix.empty() ? key : prefix + "." + key))
+      json_string(out, s->value());
+    else
+      out += "null";
+  }
+  out += "}}";
+  arigl_tell_page_ui(out.c_str());
+  ui.on = true;
+  ui.items.clear();
+}
+#endif
 
 // The scripting engines arigl_main() makes before any app or runtime, so they outlive every
 // runtime they are lent, handed down to the runs that lend them. Nothing in arigl itself.
@@ -2463,7 +2567,16 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
   ui.attachCamera(cam);
   ui.setVisible(true);
 
+#ifdef __EMSCRIPTEN__
+  PageUi page_ui; // before rt: the probe below points at it
+#endif
   gla::AriRuntime rt(view, cam, ui);
+#ifdef __EMSCRIPTEN__
+  rt.backend().set_menu_item_probe([&page_ui](const std::string &label, const float r[4]) {
+    if (page_ui.on)
+      page_ui.items.push_back({label, {r[0], r[1], r[2], r[3]}});
+  });
+#endif
   if (const std::string error = rt.enable_net(o.net); !error.empty()) {
     std::fprintf(stderr, "arigl: %s\n", error.c_str());
     return 2;
@@ -2776,6 +2889,7 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       // frame (arigl_wait_frame): the display paces the loop. FrameYield::App above keeps VTK from
       // yielding twice.
       rt.step(1.0 / fps);
+      tell_page_ui(page_ui, app, sg.getStatePrefix());
       print_warnings(rt.take_warnings());
       switch_document();
 #ifndef __EMSCRIPTEN_PTHREADS__
