@@ -321,7 +321,9 @@ public:
   // window is shut can block there, as any write can (the write watchdog bounds it). A relay
   // finds a pid's connection as the inbound gate binds it (its holder), or, without a gate, the
   // first connection identified as that pid. In a browser a client's stream frames are written
-  // at once (its socket never blocks).
+  // at once (its socket never blocks). One writer thread per connection that carries streams is
+  // the first cut: a relay with hundreds of streaming connections would drain their links from a
+  // shared pool of writers instead.
   void set_stream_relay(std::shared_ptr<relay_streams> streams) override;
   std::size_t send_stream_frame(relay_stream_frame f) override;
   void set_on_stream_frame(stream_frame_fn fn) override { _on_stream_frame = std::move(fn); }

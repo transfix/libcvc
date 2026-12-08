@@ -1308,8 +1308,9 @@ int main(int argc, char **argv) {
   // Relay byte streams (RELAY_STREAMS.md, X8a): one table for the transports, so a stream may
   // cross between them (only the WebSocket transport carries streams yet). Its admit hook lets two
   // participants of this room stream to each other: streamJoined is the room's roster as of the
-  // loop's last pass. Only with bound writes. Declared before the transports, whose readers ask
-  // it, so it outlives them.
+  // loop's last pass (about 200 ms ago at most), so an open sent right after a join can be
+  // refused, and a client retries it once. Only with bound writes. Declared before the
+  // transports, whose readers ask it, so it outlives them.
   std::mutex streamJoinedMu;
   std::set<std::string> streamJoined;
   std::shared_ptr<cvc::relay_streams> streams;
