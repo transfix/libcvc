@@ -1308,9 +1308,9 @@ void stop_world_job(WorldRT &rt) {
   ari::write<std::string>(*rt.app, rt.k.phase, std::string());
 }
 
-// Start a rebuild of spec's world (rebuild) or a repaint of the shown one, in `color`, ending the
-// job that was running.
-void launch_world_job(WorldRT &rt, bool rebuild, const world::world_spec *spec, int color) {
+// Start a rebuild of the poll's world (rebuild: GeneratedWorldIdentity::made_from) or a repaint of
+// the shown one, in `color`, ending the job that was running.
+void launch_world_job(WorldRT &rt, bool rebuild, const ari::GeneratedWorldPoll *poll, int color) {
   cvc::app &a = *rt.app;
   stop_world_job(rt);
   auto job = std::make_shared<WorldJob>();
@@ -1326,8 +1326,7 @@ void launch_world_job(WorldRT &rt, bool rebuild, const world::world_spec *spec, 
   const world::building_library *library = nullptr;
   if (rebuild) {
     try { // its inputs found here and checked by their bytes, or it fails by name
-      rp = rt.identity.params_of(*spec, *file, &library);
-      job->spec = *spec;
+      rp = rt.identity.made_from(*poll, job->spec, *file, &library);
       job->has_spec = true;
     } catch (const std::exception &e) {
       job->error = e.what();
@@ -1583,11 +1582,13 @@ std::shared_ptr<GraphicsNode> realize_generated_world(SceneGraph &sg, const ari:
     if (poll.rebuild && !poll.error.empty()) {
       ari::write<std::string>(app, rt->k.status, "error: " + poll.error);
     } else if (poll.rebuild) {
-      launch_world_job(*rt, true, &poll.spec, c);
+      launch_world_job(*rt, true, &poll, c);
     } else if (!rt->job ? c != rt->color : !rt->job->rebuild && rt->job->color != c) {
       launch_world_job(*rt, false, nullptr, c);
     }
     tick_world(*rt, ren);
+    // world.verify: the world shown against the relay's, while joined to one (GB5 part 2).
+    rt->relay.check(app, rt->k, rt->id, rt->identity, rt->job && rt->job->rebuild);
   });
   return gn;
 }

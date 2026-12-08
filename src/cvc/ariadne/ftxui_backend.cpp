@@ -3238,13 +3238,24 @@ bool FtxuiBackend::menus_fit(const std::vector<std::string> &titles,
   return used <= m.term_w;
 }
 
-bool FtxuiBackend::menu_item_action(const char *label) {
+bool FtxuiBackend::menu_item_action(const char *label) { return menu_item_with(label, {}); }
+
+// ARIADNE_SHELL.md 4.7 (SH19c) an action item, its shortcut (if any) after its label, dimmed and in
+// parentheses when shadowed. No pictures in a terminal: the icon and the letter are not drawn.
+bool FtxuiBackend::menu_item_with(const char *label, const MenuItemLook &look) {
   Impl &m = *m_;
   if (m.ctx_collect) // §5.30 a context menu's document item
     return m.ctx_row(label, false, false);
   const std::string id = m.uid("mi|" + m.cur_menu + "/" + label);
   const bool hit = m.activated(id);
-  fx::Element el = fx::text(std::string(" ") + label + " ");
+  const std::string shortcut = look.shortcut.empty()    ? std::string()
+                               : look.shortcut_shadowed ? "(" + look.shortcut + ")"
+                                                        : look.shortcut;
+  fx::Element el = shortcut.empty()
+                       ? fx::text(std::string(" ") + label + " ")
+                       : fx::hbox({fx::text(std::string(" ") + label + "  "), fx::filler(),
+                                   look.shortcut_shadowed ? fx::text(shortcut + " ") | fx::dim
+                                                          : fx::text(shortcut + " ")});
   if (m.has_focus(id))
     el = el | fx::inverted;
   m.leaf(id, true, el);
@@ -3254,6 +3265,7 @@ bool FtxuiBackend::menu_item_action(const char *label) {
   if (m.opt.hosted && !m.cur_menu.empty()) {
     HostedMenuItem item{id, label, false, false, false};
     item.disabled = m.is_disabled(); // the host shows it dimmed, and it never runs
+    item.shortcut = shortcut;
     m.hosted_add(std::move(item));
   }
   return hit;
@@ -6262,6 +6274,7 @@ void FtxuiBackend::separator() {}
 bool FtxuiBackend::button(const char *) { return false; }
 bool FtxuiBackend::button_with(const char *, const ButtonLook &) { return false; }
 bool FtxuiBackend::menu_item_action(const char *) { return false; }
+bool FtxuiBackend::menu_item_with(const char *, const MenuItemLook &) { return false; }
 bool FtxuiBackend::item_clicked() { return false; }
 bool FtxuiBackend::item_hovered() { return false; }
 void FtxuiBackend::begin_item_group(const char *, const ItemGroupOptions &) {}

@@ -726,6 +726,9 @@
       "properties": {
         "menu_item": {"$ref": "#/$defs/label", "description": "The widget's label."},
         "bind": {"$ref": "#/$defs/string", "description": "A toggle item: the boolean key it flips."},
+        "key": {"$ref": "#/$defs/string", "description": "An action item: the id of one of its document's keys: bindings, whose key it shows and whose on: it runs when it has none (docs/roadmap/ARIADNE_SHELL.md 4.7)."},
+        "section": {"$ref": "#/$defs/string", "description": "In a contributes: menu, the section it sorts in among its application's items."},
+        "order": {"type": "number", "description": "In a contributes: menu, its place in its group."},
         "icon": {
           "description": "An action item's icon (ARIADNE_SHELL.md 4.9): a picture (a URI, a published image, or an expression), a list of {src, size} as meta.icons writes them, or { bind: KEY }, a set on the state tree.",
           "anyOf": [

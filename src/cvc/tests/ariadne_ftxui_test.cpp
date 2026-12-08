@@ -986,6 +986,31 @@ TEST(AriadneFtxui, SH19_ASubmenuRowKeepsItsIdentityAcrossPaths) {
   EXPECT_EQ(closed, 1);
 }
 
+// ARIADNE_SHELL.md 4.7 (SH19c) a menu item's key: shows its binding's key after its label, and
+// picking an item with no on: of its own runs the binding's.
+TEST(AriadneFtxui, SH19_AMenuItemShowsItsKey) {
+  REQUIRE_FTXUI();
+  Widget go = menu_action("Go", "");
+  go.key_action = "go";
+  Term t(group({menubar({menu("Run", {go})})}));
+  KeyBinding b;
+  b.id = "go";
+  b.keys = {"Ctrl+G"};
+  b.on = "went";
+  t.rt.set_key_bindings({b});
+  int went = 0;
+  t.rt.on("went", [&] { ++went; });
+  ASSERT_TRUE(t.click("Run")) << t.screen;
+  int gx = 0, gy = 0, kx = 0, ky = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Go", gx, gy)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "Ctrl+G", kx, ky)) << t.screen;
+  EXPECT_EQ(ky, gy) << "on its line\n" << t.screen;
+  EXPECT_GT(kx, gx) << t.screen;
+  ASSERT_TRUE(t.click("Go")) << t.screen;
+  t.rt.drain();
+  EXPECT_EQ(went, 1);
+}
+
 // A document's second bar continues the first on the one row: its menus after the first one's,
 // its tray left of the first one's tray (it used to replace the first bar).
 TEST(AriadneFtxui, ASecondBarContinuesTheFirst) {
