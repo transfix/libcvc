@@ -1851,6 +1851,7 @@
         "auth": {"$ref": "#/$defs/string"},
         "icon_size": {"type": "number", "minimum": 0},
         "selected": {"anyOf": [{"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}]},
+        "default": {"$ref": "#/$defs/flag"},
         "color": {"$ref": "#/$defs/color"}
       },
       "patternProperties": {

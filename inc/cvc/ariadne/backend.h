@@ -83,6 +83,9 @@ struct StringEdit {
   bool changed = false;
   bool committed = false;
   std::string value;
+  // The commit was the Enter key (or keypad Enter), not focus leaving: the field's window or group
+  // presses its `default: true` button (§5.10).
+  bool entered = false;
 };
 // A message field's edit (Kind::MessageInput). `submitted`: the user sent it (Enter), and `value`
 // is the message; the backend has cleared its field and keeps focus there. `committed` without
@@ -1122,10 +1125,10 @@ public:
   // A single-line text field bound to a string state key (Kind::InputText; Kind::InputInt reuses it
   // with the core coercing to/from an int). `key` is the stable per-widget id (the resolved state
   // path), like the sliders, so the backend can hold the in-progress text across frames; `current`
-  // is the value in state at frame start. Returns {changed, committed, value}, where committed is
-  // the write edge (Enter or focus-leave). A backend with no text entry still implements it — a
-  // terminal renders the field read-only and reports no edit. `masked` (`password: true`) shows a
-  // mask in place of the text, never the text itself.
+  // is the value in state at frame start. Returns {changed, committed, value, entered}, where
+  // committed is the write edge (Enter or focus-leave) and entered says it was Enter. A backend
+  // with no text entry still implements it — a terminal renders the field read-only and reports no
+  // edit. `masked` (`password: true`) shows a mask in place of the text, never the text itself.
   virtual StringEdit input_text(const char *label, const char *key, const std::string &current,
                                 bool masked) = 0;
 

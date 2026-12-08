@@ -4813,6 +4813,7 @@ StringEdit FtxuiBackend::input_text(const char *label, const char *key, const st
       e.value = it != m.edits.end() ? it->second.text : current;
       e.changed = e.value != current;
       e.committed = true;
+      e.entered = true; // §5.10 the form's default button presses
       if (it != m.edits.end()) {
         m.edits.erase(it);
         it = m.edits.end();
@@ -5932,6 +5933,12 @@ bool translate(fx::Event e, TermEvent &out) {
   }
   if (in.size() == 1 && in[0] >= 1 && in[0] <= 26) { // Ctrl-A .. Ctrl-Z
     out = TermEvent::key_event(std::string(1, static_cast<char>('A' + in[0] - 1)), false, true);
+    return true;
+  }
+  // Keypad Enter in the keypad's application mode (xterm's SS3 M), and the kitty keyboard
+  // protocol's: Enter. In numeric mode a terminal sends it as a plain Return.
+  if (in == "\x1bOM" || in == "\x1b[57414u") {
+    out = TermEvent::key_event("Return");
     return true;
   }
   if (in == "\x1b\r" || in == "\x1b\n") { // Alt-Return

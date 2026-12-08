@@ -68,6 +68,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional> // §5.10 the loader test walks the tree
 #include <gtest/gtest.h>
 #include <iostream> // the shipped examples budget test prints its table
 #include <map>
@@ -709,6 +710,184 @@ TEST(AriadneRuntime, InputTextCommitsValueAndFiresOn) {
   EXPECT_EQ(sent, 0);
   rt.drain();
   EXPECT_EQ(sent, 1);
+}
+
+// §5.10 Enter in a form. A mock that reports Enter in the field labelled `enter_in` (once, on the
+// next frame), and counts each handler the walk queues by name.
+namespace {
+struct EnterMock : MockBackend {
+  std::string enter_in;   // the field Enter is pressed in on the next render
+  std::string message_in; // the message field that sends on the next render
+  StringEdit input_text(const char *l, const char *k, const std::string &current,
+                        bool masked) override {
+    MockBackend::input_text(l, k, current, masked);
+    if (enter_in != l)
+      return {false, false, current};
+    enter_in.clear();
+    return {false, true, current, /*entered=*/true};
+  }
+  MessageEdit message_input(const char *l, const char *k, const std::string &current,
+                            const MessageInputOptions &o) override {
+    MockBackend::message_input(l, k, current, o);
+    MessageEdit e;
+    if (message_in == l) {
+      message_in.clear();
+      e.committed = e.submitted = true;
+      e.value = "hi";
+    }
+    return e;
+  }
+};
+
+struct EnterForm {
+  cvc::app app;
+  Runtime rt{app, ""};
+  EnterMock mb;
+  std::map<std::string, int> fired;
+  explicit EnterForm(Widget root, std::vector<std::string> events) {
+    rt.set_backend(&mb);
+    for (const std::string &e : events)
+      rt.on(e, [this, e] { ++fired[e]; });
+    rt.set_root(std::move(root));
+    rt.render();
+    rt.drain();
+  }
+  void enter(const std::string &field) {
+    mb.enter_in = field;
+    rt.render();
+    rt.drain();
+  }
+};
+
+Widget default_button(std::string label, std::string on) {
+  Widget b = button(std::move(label), std::move(on));
+  b.default_button = true;
+  return b;
+}
+} // namespace
+
+// Enter in either field of a sign-in window presses its default button once, as a click would; the
+// other button does nothing. The default may sit in a row of buttons under the fields.
+TEST(AriadneRuntime, EnterInAFieldPressesTheDefaultButton) {
+  Widget pw = input_text("Password", "auth.pass");
+  pw.password = true;
+  EnterForm f(
+      window("Sign in", {input_text("User", "auth.user"), pw,
+                         group({button("Cancel", "cancel"), default_button("Sign in", "signin")})}),
+      {"signin", "cancel"});
+  EXPECT_EQ(f.fired["signin"], 0) << "nothing until Enter";
+  f.enter("Password");
+  EXPECT_EQ(f.fired["signin"], 1);
+  f.enter("User");
+  EXPECT_EQ(f.fired["signin"], 2);
+  EXPECT_EQ(f.fired["cancel"], 0);
+  f.rt.render(); // no Enter this frame: nothing more
+  f.rt.drain();
+  EXPECT_EQ(f.fired["signin"], 2);
+}
+
+// A default drawn above the field presses too (in the same walk), after the field's own on:, which
+// sees the committed text.
+TEST(AriadneRuntime, EnterPressesADefaultDrawnBeforeTheField) {
+  EnterForm f(window("Search", {default_button("Go", "(state-set \"seen\" (state-get \"q\"))"),
+                                input_text("Query", "q", "(state-set \"q\" \"typed\")")}),
+              {});
+  f.enter("Query");
+  EXPECT_EQ(cvc::state::instance(f.app)("seen").value(), "typed");
+}
+
+// No default button: Enter commits the field and presses nothing.
+TEST(AriadneRuntime, EnterWithoutADefaultButtonDoesNothing) {
+  EnterForm f(window("Sign in", {input_text("User", "auth.user"), button("Sign in", "signin")}),
+              {"signin"});
+  f.enter("User");
+  EXPECT_EQ(f.fired["signin"], 0);
+}
+
+// The innermost group with a default takes its fields' Enter; a field in neither group goes to the
+// window's first default. A window is a boundary: another window's default is never pressed.
+TEST(AriadneRuntime, EnterGoesToTheInnermostFormWithADefault) {
+  EnterForm f(
+      group({window("Forms", {group({input_text("A", "a"), default_button("Save A", "save_a")}),
+                              group({input_text("B", "b"), default_button("Save B", "save_b")}),
+                              input_text("Both", "both")}),
+             window("Other", {input_text("Lone", "lone")}),
+             window("Elsewhere", {default_button("Far", "far")})}),
+      {"save_a", "save_b", "far"});
+  f.enter("B");
+  EXPECT_EQ(f.fired["save_b"], 1);
+  EXPECT_EQ(f.fired["save_a"], 0);
+  f.enter("A");
+  EXPECT_EQ(f.fired["save_a"], 1);
+  EXPECT_EQ(f.fired["save_b"], 1);
+  f.enter("Both");
+  EXPECT_EQ(f.fired["save_a"], 2) << "the window's first default";
+  f.enter("Lone");
+  EXPECT_EQ(f.fired["far"], 0) << "an Enter stops at its window";
+  EXPECT_EQ(f.fired["save_a"] + f.fired["save_b"], 3);
+}
+
+// A disabled default takes the Enter and does nothing, as it takes a click; a hidden one is not
+// there, so the Enter goes on out to the window's (its first default, drawn above the groups).
+TEST(AriadneRuntime, EnterSkipsNoDisabledDefaultButHiddenOnesAreGone) {
+  Widget off = default_button("Send", "send");
+  off.disabled_when = "(= (state-get \"busy\") \"1\")";
+  Widget hidden = default_button("Hidden", "hidden");
+  hidden.visible_when = "(= 1 2)";
+  EnterForm f(window("W", {default_button("Outer", "outer"), group({input_text("Msg", "msg"), off}),
+                           group({input_text("Note", "note"), hidden})}),
+              {"send", "hidden", "outer"});
+  cvc::state::instance(f.app)("busy").value(std::string("1"));
+  f.enter("Msg");
+  EXPECT_EQ(f.fired["send"], 0);
+  EXPECT_EQ(f.fired["outer"], 0) << "the disabled default took it";
+  cvc::state::instance(f.app)("busy").value(std::string("0"));
+  f.enter("Msg");
+  EXPECT_EQ(f.fired["send"], 1);
+  f.enter("Note");
+  EXPECT_EQ(f.fired["hidden"], 0);
+  EXPECT_EQ(f.fired["outer"], 1);
+}
+
+// An input_int's Enter presses the default too; a message field keeps its Enter, which sends it.
+TEST(AriadneRuntime, EnterInAMessageFieldIsNotTakenByTheDefault) {
+  EnterForm f(window("Chat", {message_input("Say", "draft", "said"), input_int("Count", "n"),
+                              default_button("Go", "go")}),
+              {"said", "go"});
+  f.mb.message_in = "Say";
+  f.rt.render();
+  f.rt.drain();
+  EXPECT_EQ(f.fired["said"], 1);
+  EXPECT_EQ(f.fired["go"], 0);
+  f.enter("Count");
+  EXPECT_EQ(f.fired["go"], 1);
+}
+
+// `default: true` on a button is read by the loader.
+TEST(AriadneRuntime, DefaultButtonLoads) {
+  cvc::app app;
+  const LoadResult r = load_string(app, R"(
+meta: { min_libcvc: "3.4.0" }
+windows:
+  - window: Sign in
+    children:
+      - { input_text: User, bind: auth.user }
+      - { button: Sign in, on: signin, default: true }
+      - { button: Cancel, on: cancel }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.warnings.empty()) << r.warnings.front();
+  std::vector<const Widget *> buttons;
+  std::function<void(const Widget &)> walk = [&](const Widget &w) {
+    if (w.kind == Kind::Button)
+      buttons.push_back(&w);
+    for (const Widget &c : w.children)
+      walk(c);
+  };
+  walk(r.root);
+  ASSERT_EQ(buttons.size(), 2u);
+  EXPECT_TRUE(buttons[0]->default_button);
+  EXPECT_FALSE(buttons[1]->default_button);
 }
 
 // A message_input sends on Enter: its on: program reads the message as (get-attr event "text"),
