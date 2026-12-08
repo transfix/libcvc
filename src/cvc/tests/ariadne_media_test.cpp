@@ -893,11 +893,13 @@ struct ImageBackend : Backend {
     drawn_w.push_back(width);
     return published.count(name) > 0;
   }
-  // §5.11 lazy loading: the first `near` pictures of a frame are near the view (every one, at -1);
+  // §5.11 lazy loading: the first `near_pictures` of a frame are near the view (every one, at -1);
   // each other one's room is recorded, (width, aspect), this frame.
-  int near = -1;
+  int near_pictures = -1; // (`near` is a macro in windows.h)
   mutable int asked_near = 0;
-  bool image_near_view(float, float) const override { return near < 0 || asked_near++ < near; }
+  bool image_near_view(float, float) const override {
+    return near_pictures < 0 || asked_near++ < near_pictures;
+  }
   std::vector<std::pair<float, float>> reserved;
   void reserve_image(float width, float aspect) override { reserved.emplace_back(width, aspect); }
   float avail = 0.0f;               // available_width: 0, as a terminal (the widget's own width)
@@ -1149,7 +1151,7 @@ TEST(MediaLazy, APictureFarFromTheViewIsNotAskedForAndKeepsItsRoom) {
   Runtime rt(app);
   rt.set_media_base(dir.string());
   ImageBackend b;
-  b.near = 2;
+  b.near_pictures = 2;
   rt.set_backend(&b);
   rt.set_root(std::move(lr.root));
   const auto st = [&](int i) { return read_state(app, "feed.items." + std::to_string(i) + ".st"); };
@@ -1171,12 +1173,12 @@ TEST(MediaLazy, APictureFarFromTheViewIsNotAskedForAndKeepsItsRoom) {
     EXPECT_FLOAT_EQ(r.second, 56.0f / 100.0f);
   }
 
-  b.near = -1; // scrolled to: they load
+  b.near_pictures = -1; // scrolled to: they load
   ASSERT_TRUE(settle([&] { rt.render(); }, [&] { return st(2) == "ready" && st(3) == "ready"; }));
   EXPECT_EQ(rt.media_cache()->stats().fetches, 4);
 
   // The portrait one away again: its room is its picture's shape, and it isn't asked for.
-  b.near = 3;
+  b.near_pictures = 3;
   s = rt.media_cache()->stats();
   rt.render();
   EXPECT_EQ(rt.media_cache()->stats().requests - s.requests, 3);
@@ -1214,7 +1216,7 @@ TEST(MediaLazy, AFarPictureKeepsItsMaxAspectBox) {
   ASSERT_EQ(read_state(app, "s"), "ready");
   ASSERT_EQ(b.drawn_w.size(), 1u);
   EXPECT_EQ(b.drawn_w[0], 50.0f); // the 1:3 box within 150 px
-  b.near = 0;
+  b.near_pictures = 0;
   rt.render();
   ASSERT_EQ(b.reserved.size(), 1u);
   EXPECT_FLOAT_EQ(b.reserved[0].second, 3.0f); // the box's shape, not 10
