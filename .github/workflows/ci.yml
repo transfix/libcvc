@@ -413,6 +413,119 @@ jobs:
           # 77 (no cross-platform-deterministic Jolt) fails here too: the job exists to compare.
           "$node" build-wasm/bin/physics_replay_test.js src/cvc/tests/data/physics_replay_trace.json
 
+  # ─────────────── A generated world, the same bits in wasm (WORLD_IDENTITY WI2) ───────────────
+  #
+  # world_identity_golden_test generates every spec in src/cvc/tests/data/world_identity_golden.json
+  # and requires its id and per-layer digests, recorded natively: every lane that runs ctest runs it
+  # (Linux gcc, Windows MSVC, macOS clang on push or with the `macos` label), and this one builds a
+  # minimal libcvc (no cvcGL, no Jolt) with Assimp for the building library, threaded (wasm-mt)
+  # and single-threaded (wasm), and runs it under the emsdk's node. Only when the generator, what it
+  # builds on, or this file changed: the emsdk is a big download.
+  world-wasm:
+    name: world goldens (${{ matrix.flavor }}, node)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [wasm-mt, wasm]
+    concurrency:
+      group: ci-${{ github.ref }}-world-${{ matrix.flavor }}
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash # -eo pipefail: a failed install is not hidden behind `| tail`
+    env:
+      WASM_DEPS: ${{ github.workspace }}/wasm-deps
+      FLAVOR: ${{ matrix.flavor }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Did the generator change?
+        id: paths
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          run=true
+          if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ] \
+             && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            if ! git diff --name-only "$base" HEAD -- src/cvc/world inc/cvc/world src/cvc/lsys \
+                   inc/cvc/lsys src/cvc/algo inc/cvc/algo src/cvc/geometry/height_field.cpp \
+                   inc/cvc/geometry/height_field.h src/cvc/geometry/geometry.cpp \
+                   inc/cvc/geometry/geometry.h src/cvc/core/text.cpp inc/cvc/core/text.h \
+                   src/cvc/model src/cvc/tests/world_identity_golden_test.cpp \
+                   src/cvc/tests/data/world_identity_golden.json \
+                   src/cvc/tests/data/world_identity_buildings.glb \
+                   src/cvc/tests/data/world_identity_dem.npy CMakeLists.txt src/cvc/CMakeLists.txt \
+                   CMake cvcpkg/recipes/libcvc .github/workflows/ci.yml | grep -q .; then
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "the generator changed: $run"
+
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
+      - name: Install cvcpkg, cmake/ninja and the Emscripten SDK from the catalog
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          cvcpkg install cmake ninja --prefix "$RUNNER_TEMP/tools" --config release --link shared
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+          cvcpkg install emsdk --platform linux --prefix "$RUNNER_TEMP/emsdk" \
+            --config release --link shared --no-fallback-to-source
+          test -f "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          echo "CVC_EMSDK_DIR=$RUNNER_TEMP/emsdk" >> "$GITHUB_ENV"
+
+      - name: Install the ${{ matrix.flavor }} deps (boost, pegtl, Assimp, the compression libraries)
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          mkdir -p "$WASM_DEPS"
+          for p in zlib bzip2 xz zstd boost pegtl assimp; do
+            echo "=== $p ==="
+            cvcpkg install "$p" --prefix "$WASM_DEPS" \
+              --platform "$FLAVOR" --arch wasm32 --config release --link static \
+              --no-fallback-to-source 2>&1 | tail -3
+          done
+
+      - name: Build libcvc (${{ matrix.flavor }}, no GL) and world_identity_golden_test
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          # shellcheck disable=SC1091
+          source "$CVC_EMSDK_DIR/emsdk_env.sh"
+          pthreads=OFF
+          [ "$FLAVOR" = wasm-mt ] && pthreads=ON
+          emcmake cmake -G Ninja -S . -B build-wasm \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_FIND_ROOT_PATH="$WASM_DEPS" -DCMAKE_PREFIX_PATH="$WASM_DEPS" \
+            -DCVC_ENABLE_CUDA=OFF -DCVC_BUILD_TESTS=OFF -DCVC_BUILD_WORLD_GOLDEN=ON \
+            -DCVC_BUILD_CLI=OFF -DCVC_ENABLE_OPENMP=OFF -DDISABLE_CGAL=ON -DCVC_USING_HDF5=OFF \
+            -DCVC_USING_IMOD_MRC=OFF -DCVC_ENABLE_IMAGEMAGICK=OFF -DCVC_ENABLE_FFTW=OFF \
+            -DCVC_FFT_PROVIDER=none -DCVC_ENABLE_ASSIMP=ON -DCVC_ENABLE_MESHER=OFF \
+            -DCVC_ENABLE_SDF=OFF -DCVC_ENABLE_LIBIGL=OFF -DCVC_BUILD_LSYS_TOOLS=OFF \
+            -DCVC_BUILD_CVCGL=OFF -DCVC_BUILD_EXAMPLES=OFF -DCVC_WASM_PTHREADS="$pthreads" \
+            | tee configure.log
+          cmake --build build-wasm --target world_identity_golden_test -j"$(nproc)"
+
+      - name: Check the goldens under node
+        if: steps.paths.outputs.run == 'true'
+        timeout-minutes: 30
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          "$node" --version
+          "$node" build-wasm/bin/world_identity_golden_test.js \
+            src/cvc/tests/data/world_identity_golden.json | tee golden.log
+          # Assimp is in this build, so the building library's cases must run here too.
+          grep -q ', 0 skipped' golden.log \
+            || { echo "::error::a case was skipped: this build did not read the building library"; exit 1; }
+
   # ─────────────── The VolumeRover ports' tests under node (wasm-mt) ───────────────
   #
   # docs/roadmap/VOLROVER-LIBRARY-PORTS-ROADMAP.md §1.8: every port's tests run as wasm-mt
@@ -3009,7 +3122,7 @@ jobs:
         net_engine_test ariadne_host_test param_table_test result_job_test job_intrinsics_test tet_complex_test
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test pocket_tunnel_intrinsics_test
-        secondary_structures_intrinsics_test
+        secondary_structures_intrinsics_test surface_curation_test surface_curation_intrinsics_test
         tiler_test molecule_view_test molecule_groups_test ses_test molecular_surface_test f2d_test
         tiler_legacy_test tiler_intrinsics_test segmentation_test segmentation_intrinsics_test
         gradient_vector_diffusion_test critical_points_test seed_generators_test

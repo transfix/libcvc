@@ -1,0 +1,21 @@
+# component_run.ari — surface_curation_intrinsics_test's document: the curation component
+# (cvc://components/mesh/curation.ari) over a dataset the app makes (the test's generator, the
+# committed `tunnel` input of tools/volrover-goldens), its job under `cu`. The test clicks Run once
+# the surface is ready; on_tick puts the curated surface in the dataset as its output `curated`.
+
+meta:
+  name: curation component test
+  min_libcvc: 4.0.0
+
+import:
+  - cvc://components/mesh/curation.ari
+
+data:
+  surface:
+    generate: curation_test_case
+
+on_tick: (curation-step "cu" "surface")
+
+windows:
+  - include: curation
+    args: { job: cu, title: Curation }

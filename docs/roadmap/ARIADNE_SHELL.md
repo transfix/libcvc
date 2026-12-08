@@ -986,13 +986,13 @@ Windows   the shell's windows, then a group per application
   of its own.
 - `false`: no application menus (their commands are still in *Windows > Applications*).
 - a title (`Apps`): the applications are submenus of that menu of the document's bar, which is
-  made at the bar's start when the bar has none. They go where its `- app_menus` entry stands,
+  made after the bar's menus when the bar has none. They go where its `- app_menus` entry stands,
   else after its items.
 - In that menu, `app_menu:` places one application by its mount id, `app: <id>`, a key or an
   expression (`shell.catalog.{i}.id`). While it runs it is that application's submenu, titled by
   the item's label and drawn with its `icon:`; while it does not, it is a plain item running the
   item's `on:` (the catalog's *open*). `- app_menus` then lists only the applications no
-  `app_menu:` placed. `shell.ari`'s catalog rows become `app_menu:` rows, so the catalog keeps its
+  `app_menu:` above it placed. `shell.ari`'s catalog rows become `app_menu:` rows, so the catalog keeps its
   order and its icons, and an open entry is reached in one step.
 
 **Nesting.** An application whose scope lies inside another's is drawn inside its parent's
@@ -1069,8 +1069,24 @@ bar's other entries), its contributed menus, `push_app_menus` for its children, 
 separator `app_commands`, which starts with *Bring to front* (the `front:` event: its open windows
 raised, and the focus when it takes input). A mounted document's bare `quit` event is turned into
 its innermost application's quit in `drain_begin`, and its `(quit)` into `Runtime::quit_mounted`,
-taken in `take_app_requests`. `ariadne.apps.<key>.parent` is mirrored. The rest of this section is
-SH19b and SH19c.
+taken in `take_app_requests`. `ariadne.apps.<key>.parent` is mirrored.
+
+**As built in SH19b** (ARIADNE.md §5.9, §5.25): `Kind::AppMenus` (the top-level setting, read by
+`plan_windows_menu` into `WindowsMenuPlan::app_menus`, and the `- app_menus` entry) and
+`Kind::AppMenu` (`app_menu:`, its mount id in `bind`); `emit_app_menus` draws nothing in the bar
+for a title, makes the menu after the bar's menus when the bar has none, and otherwise the
+document's menu of that title draws them (`emit_hosted_apps`) after its items or at its entry,
+leaving out the ones a row placed this frame (`apps_placed_`). A row's icon goes through
+`Backend::begin_menu_with` (ImGui: `BeginMenuEx`'s icon column, as `menu_item_with` uses
+`MenuItemEx`'s). `Widget::mount_menu` is a `load:`'s `menu:`. `emit_windows_menu_items` groups by
+`innermost_app`, with `RepeatedWindow::own_title` for an instance's windows. FTXUI's
+`Frame::Type::SubMenu`, `open_subs` and `flush_sub_popups` cascade a dropdown's submenus.
+`shell.ari` sets `app_menus: Apps`, writes each catalog entry's mount id at
+`shell.catalog.<i>.id` for its `app_menu:` row, lists the applications from elsewhere as rows too,
+and has a Settings menu holding *Shell settings...* (arigl's host Settings joins it by title).
+`apps/counter.ari`'s menu is `role: app`. Not done: the arigl-web smoke's click through Apps ›
+app › item (the page drives no ImGui menu yet); `cvcgl_ariadne_shell_apps` does it natively
+(Apps › Clip planes › Close). The rest of this section is SH19c.
 
 **Later (SH19d, optional).** `app_menus: { in: Apps, front: bar }` adds the front application's
 submenu as one more bar title, marked, and the application with the focus is listed first and

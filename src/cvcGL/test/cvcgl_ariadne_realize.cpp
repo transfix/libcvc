@@ -1802,10 +1802,31 @@ int main() {
           }
         return std::make_pair(lo, hi);
       };
-      view.setCamera(0, -60, 40, 0, 0, 0, 0, 0, 1, 40.0);
+      // Close by: the eye inside the biggest wood cell's bounds, so the check does not hang on
+      // where this world's trees stand (a generator version moves them: version 2 took the tree
+      // that stood by (0, -60) for a street).
+      std::shared_ptr<cvc::gl::LodGraphicsNode> near_cell;
+      double near_r = -1.0;
+      for (const auto &l : ladders)
+        if (l->rungTriangles(0) > 0) {
+          const cvc::bounding_box bb = l->getWorldBoundingBox();
+          const double dx = bb.maxx - bb.minx, dy = bb.maxy - bb.miny, dz = bb.maxz - bb.minz;
+          const double r = 0.5 * std::sqrt(dx * dx + dy * dy + dz * dz);
+          if (r > near_r) {
+            near_r = r;
+            near_cell = l;
+          }
+        }
+      if (near_cell) {
+        const cvc::bounding_box bb = near_cell->getWorldBoundingBox();
+        const double cx = 0.5 * (bb.minx + bb.maxx), cy = 0.5 * (bb.miny + bb.maxy),
+                     cz = 0.5 * (bb.minz + bb.maxz);
+        view.setCamera(cx, cy - 0.5 * near_r, cz + 0.5 * near_r, cx, cy, cz, 0, 0, 1, 40.0);
+      }
       view.render();
       cvc::gl::ariadne::tick_scene(realized, view.renderer(), 0.0);
-      chk(rungs().first == 0, "close by, the nearest cells draw the full trees");
+      chk(near_cell && near_cell->activeRung() == 0 && rungs().first == 0,
+          "close by, the nearest cells draw the full trees");
       view.setCamera(0, -4000, 3000, 0, 0, 0, 0, 0, 1, 40.0);
       view.render();
       cvc::gl::ariadne::tick_scene(realized, view.renderer(), 0.0);

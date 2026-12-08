@@ -61,7 +61,9 @@
 // occupied concrete wall, and trees and rocks keep off the roads and buildings. Water is everything
 // below water_level_m, and water_field fills it with a gently travelling wave.
 //
-// GL-free and deterministic: a pure function of the params and the library. Every mesh is one
+// GL-free and deterministic: a pure function of the params and the library, and the same bits on
+// every platform (Linux, Windows, macOS, wasm: docs/roadmap/WORLD_IDENTITY.md section 4; its
+// world_digest is checked by world_identity_golden_test on every CI lane). Every mesh is one
 // merged cvc::geometry, so a renderer draws the world in a handful of nodes. world_builder and
 // surface_painter make the same world and texture a step at a time, for a caller that must not
 // block (a big world takes seconds on single-threaded wasm).

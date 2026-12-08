@@ -911,6 +911,8 @@ world sections in mind:
 - [`ARIADNE_SCRIPTING_HOSTS.md`](ARIADNE_SCRIPTING_HOSTS.md): §6 (`arisrvx`, S0–S7), §6.5.3
   (server-published subtrees), §8 (wasm guests, G1–G5).
 - [`GENERATED-WORLD-ROADMAP.md`](GENERATED-WORLD-ROADMAP.md): G5 (the conference's world).
+- [`WORLD_IDENTITY.md`](WORLD_IDENTITY.md): a world's spec, id and digest, the same world on every client
+  and platform (WI1–WI7).
 - [`WORLD-GEOMETRY-ROADMAP.md`](WORLD-GEOMETRY-ROADMAP.md): one world representation for rendering,
   physics and navigation.
 - [`NAV-VEHICLE-PHYSICS-ROADMAP.md`](NAV-VEHICLE-PHYSICS-ROADMAP.md): the vehicle a second kernel
@@ -1714,13 +1716,23 @@ server status. Still open in GB5: the dataset's hash and revision in `world_on`,
 checks the world it made against the relay's, and fetches the bytes by content address when they
 differ or it has no generator; a regenerated world going in at a tick (`SceneColliders.from_tick`).
 
+Done (GB5, part 2: the check, through WORLD_IDENTITY.md's WI3): `world_on` carries each generated
+world's spec, id and the relay's digest, layer by layer (`g<i>.spec`, `.id`, `.digest`, `.layers`;
+the params' leaves stay for older clients). A client's replica (`world_replica`) and a joined lab
+(`GeneratedWorldRelay`) make the spec's world exactly, compare its digest with the relay's and say
+so in `world.verify`: `same`, `differs: <layers>`, `pending`, or `unchecked` for a relay that sends
+no digest. A client that cannot make the spec exactly (an input not here, or not its bytes) makes
+the world of its params with its own inputs and keeps running, and `world.verify` names the layers
+and the input (the owner's default for WORLD_IDENTITY.md Q5). `server.regenerate` answers with the
+new world's id. Still open: the bytes by content address, and a world going in at a tick.
+
 | Phase | What | Size |
 |---|---|---|
 | GB1 | **The bundle, version 2:** the manifest, glb export through assimp, `write_city_bundle` from a `world_geometry` and a generated world's extras, `load_city_bundle` reading version 2 (items, cell surfaces, water level, region, edge walls, hash). Tests: a world written and read back has the same terrain, cell surfaces, items and face surfaces, and writes the same bytes again; two loads simulate to the same state hash. | M |
 | GB2 | **One path in:** `data-generate`; a generated world as a dataset; `SceneWorld` reads only data nodes; `generated_world` as shorthand; the region and the water level on the data node. | L |
 | GB3 | **One renderer** for any world dataset. Part 1: everything the renderer draws is in the bundle (the props' rungs and cells, `streets.json`, `ground.png`), and `world_from_bundle` makes the drawn world from any bundle, version 1 included, rebuilding the terrain chunks and the water. Part 2: a data node whose dataset is a world (Austin, a saved or made world) draws with the generated-world renderer: the terrain's LOD chunks on the bundle's ground (a non-square aerial image included), the props' cells, the buildings, roads and water, made in a sliced job and put in a piece at a time. | L |
 | GB4 | **Save in the terrain lab:** a directory or zip natively, a zip download in the browser, the terrain mesh and height map for other software. Done: `world.request: save`, `data_save_files`, `archive::pack_zip`, `city_bundle_exports` (`export/`, outside the hash), 16-bit grey `encode_png`. | M |
-| GB5 | **Clients:** a world's bytes by content address, cached; a seed and a hash compare as the shortcut. After OW2 and with WD5, AD1. Part 1 done: a joined lab follows the relay's world, and an rcon admin's Regenerate makes it (`server.regenerate`, `GeneratedWorldRelay`). | M |
+| GB5 | **Clients:** a world's bytes by content address, cached; a seed and a hash compare as the shortcut. After OW2 and with WD5, AD1. Part 1 done: a joined lab follows the relay's world, and an rcon admin's Regenerate makes it (`server.regenerate`, `GeneratedWorldRelay`). Part 2 done, as [`WORLD_IDENTITY.md`](WORLD_IDENTITY.md)'s WI3: the spec, its id and the relay's digest in `world_on`, compared by every client (`world.verify`); a difference is reported, not fatal. Still open: the bytes by content address, and a world going in at a tick. | M |
 
 ### 18.9 A world's rate: the server chooses, the clients follow
 
@@ -1935,9 +1947,31 @@ beside walk, car and boat (OW6a); its hints are in the Controls window.
     steps it predicted in the old water), then the client floats where the server does, 0.5 m
     higher.
 
-  Not yet: the relay's wake (C6) is in its world's water and not the client's copy, so a boat's
-  wake rocks a swimmer on the relay alone; a sea's waves are read at the same tick on both but
-  their drift across platforms is not measured; not run live.
+  Not yet (then): the relay's wake (C6) in the client's water, built since (below); a sea's waves
+  are read at the same tick on both but their drift across platforms is not measured; not run
+  live.
+- **Built (2026-12-06): the relay's wake in its clients' water (C6).** A wake is the bodies that
+  made it (OCEAN-AND-WEATHER-ROADMAP.md R2), so a client regenerates the relay's waves from the
+  same bodies' poses rather than receiving them. The relay publishes a small record of each wake
+  (conference/room_wakes.h, `conf.rooms.<room>.wakes.w<i>`: its parameters and shore digest, its
+  window, the wave tick it moved at, its phase on the room's clock, and its wave-makers by relay
+  body id with the pid each rides the pose stream as), written only when it changes (3 writes in
+  8 s of a launch passing a moored one). A client's `world_replica` keeps a mirror of each
+  (`cvc::physics::wake_replica`: the relay's `fluid_wake` with the window pinned and the phase
+  given) and steps it to the tick the room's peers are shown at, hearing each source where the
+  client shows it: a boat of the room's entities by its preset's hull at its streamed origin, a
+  peer's avatar by its box. The client's water then has no wake of its own (which would come from
+  bodies it only holds where it shows them) and reads the mirror through `field::followed_wake`,
+  an input that is no world state (never saved or hashed, so a restore never refuses over it),
+  less its own body's waves, frames past the mirror's last stepped on with no sources: its
+  avatar world and a boat's model alike. Given the relay's own poses, the mirror is the relay's
+  wake to the bit over 240 wave steps; from a client's playout it is 3.3 mm off waves up to
+  8.8 cm, 3 ticks behind (`AriadneOneWorld`, `PhysicsWakeReplica`; quantized as the stream sends
+  poses, 0.78 mm at worst). Not yet: the world's people as wave-makers by pid (with OW3's
+  merge); a body only the relay knows (a scene's boat node, a crate) is missing from a client's
+  mirror; the last 0.1-0.25 s of other bodies' waves, which the playout has not shown yet; a
+  late joiner's mirror starts empty (the relay's older waves are missing until they leave through
+  the sponge); not run live.
 - **As built (OW9b, people float like people; 2026-11-26).** `avatar_body::density` (985 kg/m^3,
   the rules' `body: { density: }`, published with the archetypes) sets the share of an avatar's box
   that displaces water: `avatar_displacement`, mass over density over the box's volume, 0.167 for
@@ -2069,7 +2103,7 @@ beside walk, car and boat (OW6a); its hints are in the Controls window.
     gave 5 and 7 there, so the drawing's frame cost is not yet measured apart from the load.
 
   Not yet: a stroke animation and a splash; a swimmer's own wake; the relay's wake (C6) in the
-  drawn sea.
+  drawn sea (the client's water has it since 2026-12-06; the drawn sea does not draw it).
 
 **Open:**
 

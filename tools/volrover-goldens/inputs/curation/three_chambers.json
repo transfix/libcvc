@@ -1,0 +1,5 @@
+{
+  "input": "pockettunnel/three_chambers.pts",
+  "about": "three chambers, the largest pocket kept, the tunnel and the other pocket filled",
+  "parameters": {"mr": 9999, "keep_pockets_count": 1, "keep_tunnels_count": 0}
+}

@@ -940,6 +940,18 @@ each tree swap.
 
 The built-in Windows menu: `false` turns it off, and a string renames it. **Guide:** §5.9.
 
+#### `app_menus:`
+
+**Schema:** `$defs/document/properties/app_menus`. **When:** load step 7; planned again at each
+tree swap.
+
+Where the running applications' menus go (guide §5.25). `bar`, `true` or no value: each top-level
+application is a menu of the bar, after the document's menus (the default). `false`: none (their
+commands stay in *Windows > Applications*). Any other text: the title of the bar's menu that holds
+them, each a submenu, where its `app_menus` entry stands, else after its items; a bar without that
+menu gets one, after its menus. *Windows > Applications* is then left out. Only the outermost
+document's counts. **Guide:** §5.25.
+
 #### `clock:`
 
 **Schema:** `$defs/flag`. **When:** load step 7.
@@ -2403,9 +2415,9 @@ clock where they are not placed.
   outer document's bar (guide §5.25).
 - A nested application's menu is drawn in its parent's application menu, not in the bar (guide
   §5.25).
-- *Designed, not built (SH19b, SH19c):* the top-level `app_menus:` places the applications' menus
-  (`bar`, `false` or a menu title), with `app_menu:` and `- app_menus` entries; a `load:`'s
-  `menu:`, a menu item's `key:`, and
+- The top-level `app_menus:` (§8.4) places the applications' menus: the bar (the default), none,
+  or a menu of the bar, with `app_menu:` and `app_menus` entries in it.
+- *Designed, not built (SH19c):* a menu item's `key:`, and
   `group:` and `order:` on contributed items. Each enters this spec and the schema with the phase
   that builds it (ARIADNE_SHELL.md 4.7, 4.9).
 
@@ -2826,6 +2838,23 @@ A button: a click queues `on:`.
 A rule between the widgets before and after it, in a body or in a menu. Its value means nothing.
 
 **Guide:** §5.3.
+
+#### `app_menus:`
+
+**Schema:** `$defs/w_app_menus`.
+
+In the menu that holds the applications (`app_menus:` a title, §8.4): their menus here, each a
+submenu, except those an `app_menu:` above it has placed. Elsewhere it draws nothing. **Guide:**
+§5.25.
+
+#### `app_menu:`
+
+**Schema:** `$defs/w_app_menu`.
+
+One application in the menu that holds the applications: `app:` its mount id (a state key or an
+expression). While it runs it is that application's menu, titled by the label; otherwise it is an
+item, as a `menu_item:` action is, with its `icon:` and `on:` (the shell opens it). An `app_menus`
+entry after it leaves that application out. **Guide:** §5.25.
 
 #### `windows_menu:`
 
