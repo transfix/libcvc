@@ -2030,7 +2030,8 @@ int main(int argc, char **argv) {
       // document's generated_world NODE made again from PARAMS, a JSON object's text or a dict of
       // generated_world_params_json's fields, any left out the world's own now. A joined lab's
       // Regenerate sends it (GeneratedWorldRelay). The world is made at the document's next sync,
-      // and publish_world_on takes its params to every client.
+      // and publish_world_on takes its params and its identity to every client. The reply names
+      // the new world by its id (WORLD_IDENTITY.md section 6), "" when it cannot be made here.
       cvc::ariadne::SceneWorld *w = serverDoc ? serverDoc->runtime().scene_world() : nullptr;
       if (!w) {
         calls->fail(r, "unavailable", "this relay's document runs no world (--doc with a scene:)");
@@ -2103,6 +2104,7 @@ int main(int argc, char **argv) {
         return;
       }
       std::vector<std::string> warnings;
+      const std::string id = w->world_id_of(node, p);
       const bool asked = w->follow_generated(node, p, &warnings);
       for (const std::string &m : warnings)
         std::fprintf(stderr, "arisrv: %s\n", m.c_str());
@@ -2113,7 +2115,8 @@ int main(int argc, char **argv) {
       calls->result(r.pid, r.id,
                     se::make_dict({{"node", se::value_t(node)},
                                    {"asked", se::value_t(asked)},
-                                   {"seed", se::value_t(static_cast<std::int64_t>(p.seed))}}));
+                                   {"seed", se::value_t(static_cast<std::int64_t>(p.seed))},
+                                   {"id", se::value_t(id)}}));
       return;
     }
     if (r.fn == "server.clients") {

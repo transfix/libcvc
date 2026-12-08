@@ -64,7 +64,11 @@ class flow_velocity;
 
 namespace ariadne {
 
+namespace conference {
+struct room_generated_world;
+}
 struct GeneratedWorldKeys;
+struct GeneratedWorldPoll;
 struct ResolvedFile;
 struct SceneNode;
 
@@ -168,6 +172,16 @@ public:
   void follow(const cvc::world::world_spec &s);
   std::optional<cvc::world::world_spec> take_follow();
 
+  // What a poll's rebuild is made from here: params_of(poll.spec). A follow's spec that cannot be
+  // made exactly here (an input not here, or not its bytes) is not an error (WORLD_IDENTITY.md Q5):
+  // the world is made from the spec's params with this host's inputs, `spec` becomes that world's
+  // spec, and note() says which input was not the relay's until a world is made exactly again.
+  // Throws as params_of does for any other rebuild.
+  cvc::world::generated_world_params made_from(const GeneratedWorldPoll &poll,
+                                               cvc::world::world_spec &spec, ResolvedFile &file,
+                                               const cvc::world::building_library **library);
+  const std::string &note() const;
+
   // The world shown: made from `s` (registered in the app's world_registry), with digest `d`.
   // world.spec, world.id and world.digest say so.
   void shown(cvc::app &app, const GeneratedWorldKeys &k, const cvc::world::world_spec &s,
@@ -234,8 +248,9 @@ struct GeneratedWorldKeys {
   std::string server_status, server_password;
   // The world shown, by its identity (WORLD_IDENTITY.md section 6): world.spec (its spec's JSON),
   // world.id (its id; writing another id, or a prefix of 8 or more, loads that world from the
-  // app's registry) and world.digest (its digest).
-  std::string spec, id, digest;
+  // app's registry) and world.digest (its digest). While joined to a relay that runs the node,
+  // world.verify: the world shown against the relay's (verify_generated_world).
+  std::string spec, id, digest, verify;
 };
 
 // The keys for node n under `bind_prefix`, each seeded from `base` (and `color`, a
@@ -326,6 +341,15 @@ GeneratedWorldPoll poll_generated_world(cvc::app &app, const GeneratedWorldKeys 
 bool save_generated_world(cvc::app &app, const GeneratedWorldKeys &k, const std::string &data_path,
                           const std::string &base_dir);
 
+// A world shown against the relay's (WORLD_IDENTITY.md section 6, GB5 part 2), as world.verify says
+// it: "same" when its digest is the relay's; "differs: <layers>" (the layers whose digests are not
+// the relay's, comma-separated) when not, with the input that was not the relay's here in
+// brackets when there was one (GeneratedWorldIdentity::note); "pending" while the relay's world or
+// this one (`making`) is still being made; "unchecked: the relay sends no digest" for a relay from
+// before identities. A difference is reported, not an error (Q5).
+std::string verify_generated_world(const conference::room_generated_world &relay,
+                                   const GeneratedWorldIdentity &mine, bool making);
+
 // A generated_world node while this host is joined to a relay whose world document runs the same
 // node (ARIADNE_WORLDS section 18.8, GB5). The relay's world is the room's, so the panel edits it,
 // and the node shows what the relay made:
@@ -340,6 +364,11 @@ bool save_generated_world(cvc::app &app, const GeneratedWorldKeys &k, const std:
 //     world_on, to every client.
 //   - login(), on an "rcon" request: world.server.password to the relay as (room-call "server.rcon"
 //     PASSWORD), which makes this connection an admin; the key is cleared as it goes.
+//   - check(), each frame after the poll: world.verify, the world shown against the relay's
+//     (verify_generated_world).
+// The relay's world comes by its spec when the relay sends one (GB5 part 2): the node makes that
+// spec's world exactly (GeneratedWorldIdentity::follow), and from its params with this host's own
+// inputs where it cannot.
 // The room is the one room_call_client::for_app(app) joined. A host that joined none, or a relay
 // that runs no such node, leaves the node alone: it makes its worlds itself, as it always has.
 // The node is matched by its id alone.
@@ -363,6 +392,10 @@ public:
   // Log in as the relay's admin with world.server.password, clearing it. False when this host has
   // joined no relay (world.server.status says so).
   bool login(cvc::app &app, const GeneratedWorldKeys &k);
+  // world.verify for the world shown (`id`) against the relay's, `making` while a world is being
+  // made here; empty while this host is joined to no relay that runs `node`.
+  void check(cvc::app &app, const GeneratedWorldKeys &k, const std::string &node,
+             const GeneratedWorldIdentity &id, bool making);
 
 private:
   struct impl;

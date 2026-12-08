@@ -1716,13 +1716,23 @@ server status. Still open in GB5: the dataset's hash and revision in `world_on`,
 checks the world it made against the relay's, and fetches the bytes by content address when they
 differ or it has no generator; a regenerated world going in at a tick (`SceneColliders.from_tick`).
 
+Done (GB5, part 2: the check, through WORLD_IDENTITY.md's WI3): `world_on` carries each generated
+world's spec, id and the relay's digest, layer by layer (`g<i>.spec`, `.id`, `.digest`, `.layers`;
+the params' leaves stay for older clients). A client's replica (`world_replica`) and a joined lab
+(`GeneratedWorldRelay`) make the spec's world exactly, compare its digest with the relay's and say
+so in `world.verify`: `same`, `differs: <layers>`, `pending`, or `unchecked` for a relay that sends
+no digest. A client that cannot make the spec exactly (an input not here, or not its bytes) makes
+the world of its params with its own inputs and keeps running, and `world.verify` names the layers
+and the input (the owner's default for WORLD_IDENTITY.md Q5). `server.regenerate` answers with the
+new world's id. Still open: the bytes by content address, and a world going in at a tick.
+
 | Phase | What | Size |
 |---|---|---|
 | GB1 | **The bundle, version 2:** the manifest, glb export through assimp, `write_city_bundle` from a `world_geometry` and a generated world's extras, `load_city_bundle` reading version 2 (items, cell surfaces, water level, region, edge walls, hash). Tests: a world written and read back has the same terrain, cell surfaces, items and face surfaces, and writes the same bytes again; two loads simulate to the same state hash. | M |
 | GB2 | **One path in:** `data-generate`; a generated world as a dataset; `SceneWorld` reads only data nodes; `generated_world` as shorthand; the region and the water level on the data node. | L |
 | GB3 | **One renderer** for any world dataset. Part 1: everything the renderer draws is in the bundle (the props' rungs and cells, `streets.json`, `ground.png`), and `world_from_bundle` makes the drawn world from any bundle, version 1 included, rebuilding the terrain chunks and the water. Part 2: a data node whose dataset is a world (Austin, a saved or made world) draws with the generated-world renderer: the terrain's LOD chunks on the bundle's ground (a non-square aerial image included), the props' cells, the buildings, roads and water, made in a sliced job and put in a piece at a time. | L |
 | GB4 | **Save in the terrain lab:** a directory or zip natively, a zip download in the browser, the terrain mesh and height map for other software. Done: `world.request: save`, `data_save_files`, `archive::pack_zip`, `city_bundle_exports` (`export/`, outside the hash), 16-bit grey `encode_png`. | M |
-| GB5 | **Clients:** a world's bytes by content address, cached; a seed and a hash compare as the shortcut. After OW2 and with WD5, AD1. Part 1 done: a joined lab follows the relay's world, and an rcon admin's Regenerate makes it (`server.regenerate`, `GeneratedWorldRelay`). Part 2's hash and check are [`WORLD_IDENTITY.md`](WORLD_IDENTITY.md)'s WI3: the spec, its id and the relay's digest in `world_on`, compared by every client. | M |
+| GB5 | **Clients:** a world's bytes by content address, cached; a seed and a hash compare as the shortcut. After OW2 and with WD5, AD1. Part 1 done: a joined lab follows the relay's world, and an rcon admin's Regenerate makes it (`server.regenerate`, `GeneratedWorldRelay`). Part 2 done, as [`WORLD_IDENTITY.md`](WORLD_IDENTITY.md)'s WI3: the spec, its id and the relay's digest in `world_on`, compared by every client (`world.verify`); a difference is reported, not fatal. Still open: the bytes by content address, and a world going in at a tick. | M |
 
 ### 18.9 A world's rate: the server chooses, the clients follow
 
