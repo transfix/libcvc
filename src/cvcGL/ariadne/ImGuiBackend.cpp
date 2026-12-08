@@ -3361,6 +3361,7 @@ bool ImGuiBackend::item_pointer(float &x, float &y, float &dx, float &dy, int &b
 
 ariadne::BoolEdit ImGuiBackend::menu_item_toggle(const char *label, bool current) {
   const bool next = ui::MenuItemToggle(label, current); // discrete: commit immediately
+  probe_menu_item(label);
   const bool changed = next != current;
   return {changed, changed, next};
 }
@@ -4776,6 +4777,28 @@ void ImGuiBackend::setImGuiContext(ImGuiContext *ctx) {
   ImGui::SetCurrentContext(ctx);
 #else
   (void)ctx;
+#endif
+}
+
+std::string ImGuiBackend::focused_window() {
+#ifdef CVC_ENABLE_IMGUI
+  const ImGuiContext *g = ImGui::GetCurrentContext();
+  if (g == nullptr || g->NavWindow == nullptr)
+    return std::string();
+  const ImGuiWindow *w = g->NavWindow->RootWindow ? g->NavWindow->RootWindow : g->NavWindow;
+  return w->Name ? w->Name : "";
+#else
+  return std::string();
+#endif
+}
+
+void ImGuiBackend::display_size(float &w, float &h) {
+  w = h = 0.0f;
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext() == nullptr)
+    return;
+  w = ImGui::GetIO().DisplaySize.x;
+  h = ImGui::GetIO().DisplaySize.y;
 #endif
 }
 
