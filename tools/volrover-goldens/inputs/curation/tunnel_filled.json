@@ -1,0 +1,5 @@
+{
+  "input": "pockettunnel/tunnel.pts",
+  "about": "the tunnel ball with every feature filled",
+  "parameters": {"mr": 9999, "keep_pockets_count": 0, "keep_tunnels_count": 0}
+}

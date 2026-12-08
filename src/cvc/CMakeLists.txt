@@ -38,6 +38,9 @@ set(INCLUDE_FILES
   ../../inc/cvc/geometry/tight_cocone.h
   ../../inc/cvc/geometry/tight_cocone_params.h
   ../../inc/cvc/geometry/tight_cocone_intrinsics.h
+  ../../inc/cvc/geometry/surface_curation.h
+  ../../inc/cvc/geometry/surface_curation_params.h
+  ../../inc/cvc/geometry/surface_curation_intrinsics.h
   ../../inc/cvc/geometry/tiler.h
   ../../inc/cvc/geometry/tiler_params.h
   ../../inc/cvc/geometry/tiler_intrinsics.h
@@ -372,6 +375,7 @@ set(SOURCE_FILES
   geometry/cocone/tcocone.cpp
   geometry/cocone/rcocone.cpp
   geometry/cocone/surface.cpp
+  geometry/cocone/stable_manifolds.cpp
   geometry/skeleton/medax.cpp
   geometry/skeleton/u2.cpp
   geometry/skeleton/skel.cpp
@@ -385,6 +389,8 @@ set(SOURCE_FILES
   geometry/secondary/secondary_structures_intrinsics.cpp
   geometry/tight_cocone/tight_cocone.cpp
   geometry/tight_cocone/tight_cocone_intrinsics.cpp
+  geometry/curation/surface_curation.cpp
+  geometry/curation/surface_curation_intrinsics.cpp
   geometry/tiler/tile_contours.cpp
   geometry/tiler/tiler_intrinsics.cpp
   geometry/sliced_ldlt.cpp
