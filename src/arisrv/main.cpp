@@ -57,6 +57,7 @@
 #include <cvc/ariadne/conference/room_rules.h>      // the world's rules (write_room_rules)
 #include <cvc/ariadne/conference/room_rungs.h>      // each viewer's video rung, adapted to its link
 #include <cvc/ariadne/conference/room_scene.h>      // the room's world (write_room_world)
+#include <cvc/ariadne/conference/room_wakes.h>      // room_wake_relay (its water's wakes, C6)
 #include <cvc/ariadne/conference/room_write_gate.h> // bound writes: a client writes only itself
 #include <cvc/ariadne/holon.h>                      // server-authoritative avatar holon (H1)
 #include <cvc/ariadne/holon_sync.h>      // server_pump: intent -> holon -> authoritative pose
@@ -1606,6 +1607,9 @@ int main(int argc, char **argv) {
                 mediaLanes ? "on the lane" : "on the reliable connection (--lane-media off)");
     std::fflush(stdout);
   }
+  // The server document's water's wakes (C6): the record each client mirrors the relay's wake
+  // from (room_wakes.h), written when it changes.
+  cvc::ariadne::conference::room_wake_relay wake_relay;
   const auto room_start = std::chrono::steady_clock::now();
   // The room's entities (WD3): the vehicles the server document's world runs. Their identities go
   // into the room tree when they change, before this step's drain publishes it, and their poses
@@ -1630,6 +1634,7 @@ int main(int argc, char **argv) {
     // that build the same document (ARIADNE_WORLDS.md section 18.5, OW5f).
     if (docWorld)
       cvc::ariadne::publish_world_on(app, room, *docWorld);
+    wake_relay.step(app, room, docWorld, server_holon);
     cvc::ariadne::conference::relay_room_step(shard, planes, aoi_relay.get(), server_holon, now_s,
                                               trimJournal);
     const std::shared_ptr<const cvc::ariadne::conference::aoi_snapshot> tiers =
@@ -2025,7 +2030,8 @@ int main(int argc, char **argv) {
       // document's generated_world NODE made again from PARAMS, a JSON object's text or a dict of
       // generated_world_params_json's fields, any left out the world's own now. A joined lab's
       // Regenerate sends it (GeneratedWorldRelay). The world is made at the document's next sync,
-      // and publish_world_on takes its params to every client.
+      // and publish_world_on takes its params and its identity to every client. The reply names
+      // the new world by its id (WORLD_IDENTITY.md section 6), "" when it cannot be made here.
       cvc::ariadne::SceneWorld *w = serverDoc ? serverDoc->runtime().scene_world() : nullptr;
       if (!w) {
         calls->fail(r, "unavailable", "this relay's document runs no world (--doc with a scene:)");
@@ -2098,6 +2104,7 @@ int main(int argc, char **argv) {
         return;
       }
       std::vector<std::string> warnings;
+      const std::string id = w->world_id_of(node, p);
       const bool asked = w->follow_generated(node, p, &warnings);
       for (const std::string &m : warnings)
         std::fprintf(stderr, "arisrv: %s\n", m.c_str());
@@ -2108,7 +2115,8 @@ int main(int argc, char **argv) {
       calls->result(r.pid, r.id,
                     se::make_dict({{"node", se::value_t(node)},
                                    {"asked", se::value_t(asked)},
-                                   {"seed", se::value_t(static_cast<std::int64_t>(p.seed))}}));
+                                   {"seed", se::value_t(static_cast<std::int64_t>(p.seed))},
+                                   {"id", se::value_t(id)}}));
       return;
     }
     if (r.fn == "server.clients") {

@@ -1004,9 +1004,10 @@ and `children:` or a `root:` for a settings editor), drawn where that document p
 each runs in the contributing document's scope. A document running alone lists its own pages in
 its own `app_settings:` and adds its items to its own menus. **Guide:** §5.31, §6.3, §5.30.
 
-*Designed, not built (SH19c):* a lower-case key under `menus:` names a menu's `id:` (the shell's
-`help` and `settings`); items found by id are grouped per application and sorted by `group:` then
-`order:` (ARIADNE_SHELL.md 4.7).
+A lower-case key under `menus:` (a letter, then letters, digits and `_`) also names a menu's `id:`
+(the shell's `help` and `settings`), and with no such menu becomes a menu of the application's own,
+titled by the key capitalised. A menu's items sort by `section:` (none first), then `order:`, then
+as written (ARIADNE_SHELL.md 4.7).
 
 #### `shares:`
 
@@ -2417,9 +2418,6 @@ clock where they are not placed.
   §5.25).
 - The top-level `app_menus:` (§8.4) places the applications' menus: the bar (the default), none,
   or a menu of the bar, with `app_menu:` and `app_menus` entries in it.
-- *Designed, not built (SH19c):* a menu item's `key:`, and
-  `group:` and `order:` on contributed items. Each enters this spec and the schema with the phase
-  that builds it (ARIADNE_SHELL.md 4.7, 4.9).
 
 **Guide:** §5.22, §5.23, §5.25.
 
@@ -2435,6 +2433,8 @@ menu, or any widget.
   menu's items after its own, under a rule, in place of a second menu of that title.
 - A menu straight in a bar also takes the items the documents it loads add to its title
   (`contributes: menus:`, §8.4), after its own.
+- Its title may be an expression (text that starts with `(`), computed each frame in its scope as
+  a menu item's label is, with `{i}` filled in under `repeat:`; one that fails is shown as written.
 - `role: app` marks the application's own menu: in a mounted document's bar its items go straight
   into the application's menu, first, with no submenu of their own (guide §5.25). Alone it is an
   ordinary menu. Another role warns and is ignored.
@@ -2453,6 +2453,10 @@ One item of a menu, of two kinds.
 - **An action**, without `bind:`: a click queues `on:`. One with neither `bind:` nor `on:` warns,
   and does nothing. Its label may be an expression, text that starts with `(`, computed each frame;
   one that fails is shown as written.
+- An action's `key:` names one of its document's `keys:` bindings: its key is shown after the
+  label (dimmed, in parentheses, where the document that loads it or the backend keeps the key, or
+  it does not hold `delegate.keys`), and with no `on:` picking it runs the binding's. A name no
+  binding has warns once. `section:` and `order:` sort it among a `contributes:` menu's items.
 - An action's `icon:` is drawn before its label, where the backend draws menu icons: a picture (a
   URI, fetched as an `image:`'s is, a published image's name, or an expression giving either); a
   list of `{src, size}`, of which the reader draws the size that fits the line; or `{bind: KEY}`,
