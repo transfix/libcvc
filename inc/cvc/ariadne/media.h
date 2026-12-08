@@ -62,7 +62,8 @@ cvc::image fit_image(const cvc::image &src, int box_w, int box_h, Fit fit, Shape
 double fit_scale(int src_w, int src_h, int box_w, int box_h, Fit fit, double scale = 2.0);
 
 // The scale a picture is fitted at for a display that draws a px across `display_scale` of its
-// pixels (Backend::display_scale): in quarter steps, rounded up, within [1, 3]. Not a number: 1.
+// pixels (Backend::display_scale): in quarter steps, rounded up, within [1, 2] (a phone's 3x is
+// fitted at 2). Not a number: 1.
 double raster_scale(double display_scale);
 
 // What an image widget shows while its picture loads (`failed` false) or after it failed (true):

@@ -296,7 +296,7 @@ TEST(MediaFit, APictureDownscaledByTheFitScaleFitsToTheSameRaster) {
 }
 
 // On a 1x screen the raster is the box: twice it was four times the pixels the screen shows. The
-// scale a backend reports is used in quarter steps, rounded up, within [1, 3].
+// scale a backend reports is used in quarter steps, rounded up, within [1, 2].
 TEST(MediaFit, AtScaleOneTheRasterIsTheBox) {
   const cvc::image big = checker(400, 200);
   const cvc::image a = media::fit_image(big, 100, 0, media::Fit::Contain, media::Shape::Rect, 1);
@@ -317,7 +317,8 @@ TEST(MediaFit, AtScaleOneTheRasterIsTheBox) {
   EXPECT_EQ(media::raster_scale(1.1), 1.25);      // rounded up: never softer than the screen
   EXPECT_EQ(media::raster_scale(4.0 / 3.0), 1.5); // a browser at 133%
   EXPECT_EQ(media::raster_scale(2.0), 2.0);
-  EXPECT_EQ(media::raster_scale(3.5), 3.0);
+  EXPECT_EQ(media::raster_scale(2.2), 2.0);
+  EXPECT_EQ(media::raster_scale(3.0), 2.0); // a phone's 3x: held to 2
 }
 
 TEST(MediaFit, PlaceholderHasTheBoxAspect) {
@@ -1291,7 +1292,7 @@ TEST(MediaWidget, APictureIsFittedAtTheDisplaysScaleAndAgainWhenItChanges) {
   ASSERT_FALSE(at1.empty());
   EXPECT_EQ(b.published[at1].width(), 40); // the box, on a 1x screen
   EXPECT_EQ(b.published[at1].height(), 20);
-  for (const auto &[scale, w] : std::vector<std::pair<double, int>>{{2.0, 80}, {7.0, 120}}) {
+  for (const auto &[scale, w] : std::vector<std::pair<double, int>>{{1.5, 60}, {7.0, 80}}) {
     b.scale = scale; // the window moves to a denser screen
     bool placeholder = false;
     std::string now;
@@ -1304,7 +1305,7 @@ TEST(MediaWidget, APictureIsFittedAtTheDisplaysScaleAndAgainWhenItChanges) {
         [&] { return b.published.count(now) && b.published[now].width() == w; }))
         << scale;
     EXPECT_FALSE(placeholder) << scale;                   // the raster it had stood in
-    EXPECT_EQ(b.published[now].height(), w / 2) << scale; // 7 is held to 3
+    EXPECT_EQ(b.published[now].height(), w / 2) << scale; // 7 is held to 2
   }
 }
 

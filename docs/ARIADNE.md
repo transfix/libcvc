@@ -4741,9 +4741,10 @@ windows:
   picture's own shape at width `w`, and its placeholder is 16:9 (1:1 for a circle) until it loads.
   The fitted picture is made at the display's scale, where the source has the pixels: the box's
   size times the screen's pixels per px (`Backend::display_scale`), in quarter steps rounded up,
-  from 1 to 3. So it is sharp on a HiDPI screen and no larger than a 1x screen shows. ImGui's scale
-  is the UI size times the display's pixel ratio and framebuffer scale. A terminal that draws
-  pixels uses its cell's real width over the nominal 8 px, and half-blocks use 1. A window moved
+  from 1 to 2 (a phone's 3x screen gets 2x). So it is sharp on a HiDPI screen and no larger than a
+  1x screen shows. ImGui's scale is the UI size times the display's pixel ratio and framebuffer
+  scale. A terminal that draws pixels uses its cell's real width over the nominal 8 px, and
+  half-blocks use 1. A window moved
   to a screen of another scale fits its pictures again, from the decoded picture the cache keeps;
   the old raster stands in until then. Until 2026-12-07 every picture was made at twice the box,
   four times the pixels a 1x screen shows, and a large window of phone photos passed the cache's

@@ -108,7 +108,8 @@ in the app's repository.
   The raster is prepared at the display's scale, capped at the source size: the box times
   `Backend::display_scale` (ImGui: the UI's `ui_px` times `DisplayFramebufferScale`; a pixel-mode
   terminal: its cell's real width over `cell_px_w`; half-blocks: 1), through `media::raster_scale`
-  (quarter steps, rounded up, within [1, 3]). The scale is part of the cache key
+  (quarter steps, rounded up, within [1, 2]: a phone's 3x is fitted at 2, since 3 would be 2.25
+  times the bytes for a picture that looks the same). The scale is part of the cache key
   (`ImageRequest::scale`), so a move to a screen of another scale fits the picture again from
   its decoded copy, with the old raster standing in. Until 2026-12-07 it was always twice the box:
   on a 1x screen, four times the pixels shown. In a 1600x1000 page, a nicotina feed of 30 phone

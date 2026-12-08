@@ -283,8 +283,9 @@ double fit_scale(int sw, int sh, int box_w, int box_h, Fit fit, double scale) {
 double raster_scale(double display_scale) {
   if (!(display_scale > 1.0))
     return 1.0;
-  // A hair under a step is that step (1.25 computed as 1.2500001 is still 1.25).
-  return std::min(3.0, std::ceil(display_scale * 4.0 - 1e-3) / 4.0);
+  // A hair under a step is that step (1.25 computed as 1.2500001 is still 1.25). At most 2: a
+  // phone's 3x would be 2.25 times the bytes of 2x for a picture the eye can't tell from it.
+  return std::min(2.0, std::ceil(display_scale * 4.0 - 1e-3) / 4.0);
 }
 
 cvc::image placeholder_image(int box_w, int box_h, Shape shape, bool failed) {
