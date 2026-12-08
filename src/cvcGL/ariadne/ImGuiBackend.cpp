@@ -3190,15 +3190,20 @@ bool ImGuiBackend::menu_item_with(const char *label, const cvc::ariadne::MenuIte
 #ifdef CVC_ENABLE_IMGUI
   int W = 0, H = 0;
   const unsigned int tex = look.icon.empty() ? 0 : image_texture(look.icon.c_str(), W, H);
-  if ((tex == 0 || W <= 0 || H <= 0) && look.letter.empty())
+  const bool drawn = (tex != 0 && W > 0 && H > 0) || !look.letter.empty();
+  // SH19c its shortcut in ImGui's shortcut column (drawn dimmed already); shadowed, in parentheses.
+  const std::string shortcut =
+      look.shortcut.empty() || !look.shortcut_shadowed ? look.shortcut : "(" + look.shortcut + ")";
+  if (!drawn && shortcut.empty())
     return menu_item_action(label);
   // ImGui's menu item has an icon column before the label (MenuItemEx's `icon`, a text): a run of
   // spaces at least a line wide holds it open, and the picture is drawn over it, a line square.
   const ImVec2 at = ImGui::GetCursorScreenPos();
-  const bool clicked = ImGui::MenuItemEx(label, menu_icon_room().c_str());
+  const bool clicked = ImGui::MenuItemEx(label, drawn ? menu_icon_room().c_str() : nullptr,
+                                         shortcut.empty() ? nullptr : shortcut.c_str());
   probe_menu_item(label);
   copy_menu(label ? label : "", true); // §5.28 as menu_item_action
-  if (ImGui::IsItemVisible())
+  if (drawn && ImGui::IsItemVisible())
     draw_menu_look(ImGui::GetWindowDrawList(), at, tex, W, H, look.letter);
   return clicked;
 #else
