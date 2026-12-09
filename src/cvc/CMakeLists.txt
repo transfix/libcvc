@@ -746,9 +746,12 @@ endforeach()
 # sea into its state_hash (OCEAN-AND-WEATHER-ROADMAP.md B5), which a native run and a wasm run
 # must agree on. They call det_math, never libm's transcendentals, and are built without FMA
 # contraction, as for cvc::physics below.
+# So do the models a client predicts its vehicle with (vehicle_kinematics, vehicle_dynamics;
+# ARIADNE_WORLDS.md section 18.7's plant_gate_test holds their kernels to the bit).
 set(_cvc_exact_math_sources algo/det_math.cpp algo/wind_field.cpp ocean/spectrum.cpp ocean/h0.cpp ocean/shore.cpp
                             ocean/fft.cpp ocean/sea_surface.cpp ocean/ewave.cpp
-                            ocean/fetch.cpp ocean/sea_lag.cpp ocean/current.cpp)
+                            ocean/fetch.cpp ocean/sea_lag.cpp ocean/current.cpp
+                            ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp)
 if(NOT MSVC)
   set_source_files_properties(${_cvc_exact_math_sources}
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
@@ -3652,6 +3655,9 @@ endif()
 # (`node physics_replay_test.js <trace>`, ci.yml's physics-wasm job).
 option(CVC_BUILD_PHYSICS_REPLAY "Build physics_replay_test even with CVC_BUILD_TESTS off (the wasm replay gate)" OFF)
 set(CVC_PHYSICS_REPLAY_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/physics_replay_trace.json")
+# plant_gate_test, the determinism gate per vehicle plant as a client runs it (ARIADNE_WORLDS.md
+# sections 5 and 18.7), built and run beside it: its trace, recorded once.
+set(CVC_PLANT_GATE_TRACE "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/plant_gate_trace.json")
 function(cvc_setup_physics_replay target)
   target_link_libraries(${target} PRIVATE cvc)
   target_compile_features(${target} PRIVATE cxx_std_17)
@@ -3742,6 +3748,8 @@ else()
   if(CVC_BUILD_PHYSICS_REPLAY)
     add_executable(physics_replay_test tests/physics_replay.cpp)
     cvc_setup_physics_replay(physics_replay_test)
+    add_executable(plant_gate_test tests/plant_gate.cpp)
+    cvc_setup_physics_replay(plant_gate_test)
   endif()
   if(CVC_BUILD_WORLD_GOLDEN)
     add_executable(world_identity_golden_test tests/world_identity_golden_test.cpp)
