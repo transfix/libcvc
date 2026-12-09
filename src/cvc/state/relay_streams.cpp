@@ -313,26 +313,19 @@ struct relay_streams::impl {
 
   // Take S out of the table and tell its ends, except BY (the end that closed it), with CODE.
   // With KEEP_DATA (the opener's own close) the close follows the data queued for the receiver;
-  // otherwise that data is dropped. BY_RELAY: the relay closes it (StreamClose.by_relay), not an
-  // end whose close it forwards.
+  // otherwise that data is dropped. Never by_relay: only refuse() answers an open that way.
   void close(const std::shared_ptr<stream_rec> &s, relay_stream_code code,
-             const std::string &reason, const relay_stream_link *by, bool keep_data,
-             bool by_relay = true) {
+             const std::string &reason, const relay_stream_link *by, bool keep_data) {
     if (auto o = links.find(s->opener); o != links.end() && o->second.streams.erase(s->id) > 0)
       --o->second.out;
     if (auto r = links.find(s->receiver); r != links.end() && r->second.streams.erase(s->id) > 0)
       --r->second.in;
     if (!keep_data)
       s->receiver->drop(s->meter);
-    const auto told = [&] {
-      relay_stream_frame f = relay_stream_close(s->id, code, reason);
-      f.by_relay = by_relay;
-      return f;
-    };
     if (s->opener != by)
-      send(*s->opener, told());
+      send(*s->opener, relay_stream_close(s->id, code, reason));
     if (s->receiver != by)
-      send(*s->receiver, told());
+      send(*s->receiver, relay_stream_close(s->id, code, reason));
     self._closed[static_cast<std::size_t>(code)].fetch_add(1, std::memory_order_relaxed);
   }
 
@@ -496,8 +489,7 @@ struct relay_streams::impl {
       relay_stream_code code = f.code;
       if (code == relay_stream_code::none || code > relay_stream_code::error)
         code = relay_stream_code::error;
-      return close(s, code, clip_reason(std::move(f.reason)), &link, &link == s->opener,
-                   /*by_relay=*/false);
+      return close(s, code, clip_reason(std::move(f.reason)), &link, &link == s->opener);
     }
     case relay_stream_frame::kind::open:
       break;

@@ -43,7 +43,7 @@ namespace {
 const se::cbor_options kWire{nullptr, /*symbols=*/true};
 
 std::string hex_of(const std::string &bytes) {
-  static const char *digits = "0123456789abcdef";
+  constexpr char digits[] = "0123456789abcdef";
   std::string out;
   out.reserve(bytes.size() * 2);
   for (unsigned char c : bytes) {
@@ -96,21 +96,59 @@ relay_stream_code code_named(const std::string &name) {
   return relay_stream_code::none;
 }
 
-// FN after MS milliseconds: from the page's event loop in a browser, else from a thread of its own.
-void after(int ms, std::function<void()> fn) {
-#ifdef __EMSCRIPTEN__
-  emscripten_set_timeout(
-      [](void *p) {
-        std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()> *>(p));
-        (*f)();
-      },
-      ms, new std::function<void()>(std::move(fn)));
-#else
-  std::thread([ms, fn = std::move(fn)] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-    fn();
-  }).detach();
+// A client's timers: each function runs once its time comes, unless it was cancelled first. One
+// thread runs them all, started with the first; in a browser the page's event loop does. The
+// thread holds the queue too, so a timer that lets the client go cannot pull it out from under
+// the thread.
+struct timer_queue {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::multimap<std::chrono::steady_clock::time_point, std::uint64_t> due;
+  std::unordered_map<std::uint64_t, std::function<void()>> fns; // a cancelled one is not here
+  std::uint64_t next = 1;
+  bool stop = false;
+  std::thread thread;
+
+  // Take the function of `id` if it is still to run.
+  std::function<void()> take(std::uint64_t id) {
+    const auto it = fns.find(id);
+    if (it == fns.end())
+      return nullptr;
+    std::function<void()> fn = std::move(it->second);
+    fns.erase(it);
+    return fn;
+  }
+
+#ifndef __EMSCRIPTEN__
+  static void run(const std::shared_ptr<timer_queue> &q) {
+    std::unique_lock<std::mutex> lk(q->mu);
+    while (!q->stop) {
+      if (q->due.empty()) {
+        q->cv.wait(lk);
+        continue;
+      }
+      const auto first = q->due.begin();
+      if (first->first > std::chrono::steady_clock::now()) {
+        q->cv.wait_until(lk, first->first);
+        continue;
+      }
+      const std::uint64_t id = first->second;
+      q->due.erase(first);
+      if (std::function<void()> fn = q->take(id)) {
+        lk.unlock();
+        fn();
+        fn = nullptr; // what it holds goes without the lock held
+        lk.lock();
+      }
+    }
+  }
 #endif
+};
+
+// MS from now, clamped: past about 11 days a wait is as good as none.
+int timer_ms(double seconds) {
+  constexpr double kMaxSeconds = 1e6;
+  return static_cast<int>(std::min(std::max(seconds, 0.0), kMaxSeconds) * 1000.0);
 }
 
 } // namespace
@@ -171,6 +209,91 @@ bool parse_stream_meta(const std::string &wire, std::string &meta, std::string &
 
 struct room_stream_client::impl : std::enable_shared_from_this<room_stream_client::impl> {
   impl(std::string r, std::string p) : room(std::move(r)), pid(std::move(p)) {}
+  ~impl() {
+    std::shared_ptr<timer_queue> q;
+    {
+      std::lock_guard<std::mutex> lk(timers_mu);
+      q.swap(timers);
+    }
+    if (!q)
+      return;
+    std::thread t;
+    {
+      std::lock_guard<std::mutex> lk(q->mu);
+      q->stop = true;
+      q->fns.clear();
+      t.swap(q->thread);
+    }
+    q->cv.notify_all();
+    if (t.joinable()) {
+      if (t.get_id() == std::this_thread::get_id())
+        t.detach(); // a timer let the client go: its thread ends after it, holding the queue
+      else
+        t.join();
+    }
+  }
+
+  // The client's timers (timer_queue): FN in MS, unless cancel() comes first.
+  std::mutex timers_mu;
+  std::shared_ptr<timer_queue> timers;
+  std::uint64_t after(int ms, std::function<void()> fn) {
+    std::shared_ptr<timer_queue> q;
+    {
+      std::lock_guard<std::mutex> lk(timers_mu);
+      if (!timers)
+        timers = std::make_shared<timer_queue>();
+      q = timers;
+    }
+    std::uint64_t id = 0;
+    {
+      std::lock_guard<std::mutex> lk(q->mu);
+      if (q->stop)
+        return 0;
+      id = q->next++;
+      q->fns[id] = std::move(fn);
+#ifdef __EMSCRIPTEN__
+      struct due_one {
+        std::weak_ptr<timer_queue> q;
+        std::uint64_t id;
+      };
+      emscripten_set_timeout(
+          [](void *p) {
+            std::unique_ptr<due_one> d(static_cast<due_one *>(p));
+            const std::shared_ptr<timer_queue> tq = d->q.lock();
+            if (!tq)
+              return;
+            std::function<void()> fn;
+            {
+              std::lock_guard<std::mutex> lk(tq->mu);
+              fn = tq->take(d->id);
+            }
+            if (fn)
+              fn();
+          },
+          ms, new due_one{q, id});
+#else
+      q->due.emplace(std::chrono::steady_clock::now() + std::chrono::milliseconds(ms), id);
+      if (!q->thread.joinable())
+        q->thread = std::thread([q] { timer_queue::run(q); });
+#endif
+    }
+    q->cv.notify_all();
+    return id;
+  }
+  void cancel(std::uint64_t id) {
+    std::shared_ptr<timer_queue> q;
+    {
+      std::lock_guard<std::mutex> lk(timers_mu);
+      q = timers;
+    }
+    if (!q || id == 0)
+      return;
+    std::function<void()> fn;
+    {
+      std::lock_guard<std::mutex> lk(q->mu);
+      fn = q->take(id);
+    }
+  }
 
   const std::string room, pid;
 
@@ -196,15 +319,30 @@ struct room_stream_client::impl : std::enable_shared_from_this<room_stream_clien
     std::size_t head = 0; // bytes of inbox.front() already read
   };
 
-  // One watch: run serially, and never again once it has returned true.
+  // One watch: run serially, and never again once it has returned true. A change that comes
+  // while it runs, on another thread or from within it (its own read can end the stream), runs it
+  // again once it is through, rather than waiting on it.
   struct watcher {
     std::mutex mu;
-    bool done = false;
+    bool done = false, running = false, again = false;
     std::function<bool()> fn;
     bool run() {
-      std::lock_guard<std::mutex> lk(mu);
-      if (!done)
-        done = fn();
+      std::unique_lock<std::mutex> lk(mu);
+      if (done)
+        return true;
+      if (running) {
+        again = true;
+        return false;
+      }
+      running = true;
+      do {
+        again = false;
+        lk.unlock();
+        const bool through = fn();
+        lk.lock();
+        done = through;
+      } while (!done && again);
+      running = false;
       return done;
     }
   };
@@ -475,7 +613,7 @@ void room_stream_client::on_frame(cvc::relay_stream_frame &&f) {
   }
   if (retry) {
     std::weak_ptr<impl> w = _impl;
-    after(kStreamRetryMs, [w, id = reply_id] {
+    m.after(kStreamRetryMs, [w, id = reply_id] {
       if (const auto i = w.lock())
         i->resend_open(id);
     });
@@ -776,6 +914,14 @@ void room_stream_client::unwatch(std::uint64_t id) {
   _impl->watchers.erase(id);
 }
 
+std::uint64_t room_stream_client::after(std::chrono::milliseconds ms, std::function<void()> fn) {
+  return _impl->after(static_cast<int>(std::min<std::chrono::milliseconds::rep>(
+                          std::max<std::chrono::milliseconds::rep>(ms.count(), 0), 1000000000)),
+                      std::move(fn));
+}
+
+void room_stream_client::cancel_timer(std::uint64_t id) { _impl->cancel(id); }
+
 namespace {
 // The client a host installed, by app, and each mounted application's by scope (as room-call's).
 struct installed_streams {
@@ -957,7 +1103,20 @@ se::async_work wait_work(cvc::app &app, se::async_host &host, std::string prefix
                 on_timeout](const std::shared_ptr<se::async_call> &c) {
     const client_ptr client = client_for(app, prefix, verb);
     std::weak_ptr<se::async_call> wc = c;
-    const std::uint64_t wid = client->watch(h, [&host, wc, check] {
+    std::weak_ptr<room_stream_client> wclient = client;
+    // The deadline's timer: whichever of it and the answer comes first takes the other away.
+    struct deadline_box {
+      std::mutex mu;
+      bool over = false;
+      std::uint64_t timer = 0;
+      std::uint64_t end() {
+        std::lock_guard<std::mutex> lk(mu);
+        over = true;
+        return std::exchange(timer, 0);
+      }
+    };
+    auto deadline = std::make_shared<deadline_box>();
+    const std::uint64_t wid = client->watch(h, [&host, wc, wclient, deadline, check] {
       se::value_t v;
       std::exception_ptr error;
       try {
@@ -966,6 +1125,8 @@ se::async_work wait_work(cvc::app &app, se::async_host &host, std::string prefix
       } catch (...) {
         error = std::current_exception();
       }
+      if (const client_ptr cl = wclient.lock())
+        cl->cancel_timer(deadline->end());
       const std::shared_ptr<se::async_call> call = wc.lock();
       if (call && !call->cancel_requested() && call->settle(v, error))
         host.finish(call);
@@ -973,17 +1134,25 @@ se::async_work wait_work(cvc::app &app, se::async_host &host, std::string prefix
     });
     if (wid == 0)
       return;
-    std::weak_ptr<room_stream_client> wclient = client;
-    c->on_cancel([wclient, wid] {
-      if (const client_ptr cl = wclient.lock())
+    c->on_cancel([wclient, wid, deadline] {
+      if (const client_ptr cl = wclient.lock()) {
         cl->unwatch(wid);
+        cl->cancel_timer(deadline->end());
+      }
     });
-    if (seconds > 0)
-      after(static_cast<int>(seconds * 1000.0), [&host, wc, wclient, wid, on_timeout] {
-        if (const client_ptr cl = wclient.lock())
-          cl->unwatch(wid);
-        settle_with(host, wc.lock(), [&] { return on_timeout; });
-      });
+    if (seconds <= 0)
+      return;
+    const std::uint64_t timer = client->after(
+        std::chrono::milliseconds(timer_ms(seconds)), [&host, wc, wclient, wid, on_timeout] {
+          if (const client_ptr cl = wclient.lock())
+            cl->unwatch(wid);
+          settle_with(host, wc.lock(), [&] { return on_timeout; });
+        });
+    std::lock_guard<std::mutex> lk(deadline->mu);
+    if (deadline->over)
+      client->cancel_timer(timer); // answered while the timer was being set
+    else
+      deadline->timer = timer;
   };
   work.kernel = [&app, prefix, verb, h, check, seconds,
                  on_timeout](se::async_call &call) -> se::value_t {
@@ -1031,19 +1200,20 @@ se::async_work wait_work(cvc::app &app, se::async_host &host, std::string prefix
   return work;
 }
 
+constexpr const char *kOpenVerb = "room-stream-open";
+
 // room-stream-open's work: the handle once the receiver's first credit comes.
 se::async_work open_work(cvc::app &app, se::async_host &host, std::string prefix, std::string to,
                          std::string meta, room_stream_client::open_options opts) {
-  static const std::string verb = "room-stream-open";
   const auto answer = [](const room_stream_client::outcome &o) -> se::value_t {
     if (!o.ok)
-      raise(verb, o.code, o.reason);
+      raise(kOpenVerb, o.code, o.reason);
     return se::value_t(o.handle);
   };
   se::async_work work;
   work.start = [&app, &host, prefix, to, meta, opts,
                 answer](const std::shared_ptr<se::async_call> &c) {
-    const client_ptr client = client_for(app, prefix, verb);
+    const client_ptr client = client_for(app, prefix, kOpenVerb);
     std::weak_ptr<se::async_call> wc = c;
     std::string error;
     const std::string h = client->open(
@@ -1053,7 +1223,7 @@ se::async_work open_work(cvc::app &app, se::async_host &host, std::string prefix
         },
         &error);
     if (h.empty())
-      throw se::dsl_error("ValueError", verb + ": " + error);
+      throw se::dsl_error("ValueError", std::string(kOpenVerb) + ": " + error);
     std::weak_ptr<room_stream_client> wclient = client;
     c->on_cancel([wclient, h] {
       if (const client_ptr cl = wclient.lock())
@@ -1061,7 +1231,7 @@ se::async_work open_work(cvc::app &app, se::async_host &host, std::string prefix
     });
   };
   work.kernel = [&app, prefix, to, meta, opts, answer](se::async_call &call) -> se::value_t {
-    const client_ptr client = client_for(app, prefix, verb);
+    const client_ptr client = client_for(app, prefix, kOpenVerb);
     struct box {
       std::mutex mu;
       std::condition_variable cv;
@@ -1080,7 +1250,7 @@ se::async_work open_work(cvc::app &app, se::async_host &host, std::string prefix
         },
         &error);
     if (h.empty())
-      throw se::dsl_error("ValueError", verb + ": " + error);
+      throw se::dsl_error("ValueError", std::string(kOpenVerb) + ": " + error);
     // The relay refuses an open no one answers after 30 s; this waits a little past that.
     const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(40);
     std::unique_lock<std::mutex> lk(b->mu);
@@ -1089,8 +1259,8 @@ se::async_work open_work(cvc::app &app, se::async_host &host, std::string prefix
         lk.unlock();
         client->close(h, "refused", "the opener stopped waiting");
         if (call.cancelled())
-          throw se::dsl_error("RuntimeError", verb + ": cancelled");
-        throw se::dsl_error("TimeoutError", verb + ": no answer from " + to);
+          throw se::dsl_error("RuntimeError", std::string(kOpenVerb) + ": cancelled");
+        throw se::dsl_error("TimeoutError", std::string(kOpenVerb) + ": no answer from " + to);
       }
       b->cv.wait_for(lk, std::chrono::milliseconds(50));
     }

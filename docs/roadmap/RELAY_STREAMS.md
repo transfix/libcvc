@@ -113,6 +113,24 @@ the offset it needs, carried in `meta`.
 They work the same in arigl and arigl-web. In the browser the bytes go over the same relay-ws
 connection, and reading a picked file is asynchronous, as `http-upload`'s is.
 
+**As built (X8b, transfix/libcvc#1796).** `cvc::ariadne::conference::room_stream_client`
+(room_streams.h) is a host's end; ARIADNE.md §10.9 documents the verbs. What the table above did
+not settle:
+- `StreamOpen.meta` is a CBOR map, `{"meta": bytes, "tag": text}`. `meta` is the application's
+  value as typed CBOR, as room-call's arguments are. `tag` is the plain admission tag (§3).
+- The relay marks the opens it refuses as they come (`StreamClose.by_relay`, field 4): its
+  admission and its limits, not the 30 s credit deadline. The client sends such an open once more
+  after 300 ms. It never resends one the receiver refused.
+- `on-room-stream` and `on-room-stream-data` take the waiting offer, or the waiting bytes, and call
+  the function once per call. A program calls them from `on_tick`, or parks instead in
+  `room-stream-read` and `room-stream-writable`.
+- A receiver grants credit back after reading a quarter of its window, or once it has read
+  everything that came.
+- A stream that ended any way but `done` raises where it is read.
+- A client's timers (the retry, a wait's deadline) run on one thread of its own, or on the page's
+  event loop in a browser, and a wait's deadline goes when the wait is answered.
+- `room-stream-status` and `room-stream-list` were added.
+
 ## 2. X9: stream end-to-end encryption
 
 ### 2.1 What exists

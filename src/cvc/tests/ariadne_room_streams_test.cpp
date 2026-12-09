@@ -127,7 +127,9 @@ struct end_point {
     r.links[pid] = link.get();
     if (joined)
       r.join(pid);
-    client->attach([&r, l = link.get(), id = pid](relay_stream_frame f) {
+    client->attach([this, &r, l = link.get(), id = pid](relay_stream_frame f) {
+      if (down)
+        return std::size_t(0); // its link is gone, and the client not told yet
       r.table.on_frame(*l, id, std::string(), std::move(f));
       return std::size_t(1);
     });
@@ -146,6 +148,7 @@ struct end_point {
 
   test_relay &relay;
   std::string pid;
+  std::atomic<bool> down{false};
   std::shared_ptr<room_stream_client> client;
   std::unique_ptr<pipe_link> link;
 };
@@ -399,6 +402,88 @@ TEST(RoomStreamClient, AStreamWhoseOtherEndGoesEndsGone) {
   EXPECT_EQ(late.o.code, "gone");
 }
 
+// A read takes the last bytes and grants credit back, and the send fails (the host's link went
+// before it was told): the stream ends there, and a watcher that made the read is run again for
+// that end, from within itself. It must not wait on itself.
+TEST(RoomStreamClient, AReadWhoseCreditCannotGoEndsTheStreamWithoutWaitingOnItself) {
+  test_relay r;
+  end_point a(r, "alice"), b(r, "bob");
+  opened op;
+  const std::string h = a.client->open("bob", std::string(), {}, op.fn());
+  room_stream_client::offer o;
+  ASSERT_TRUE(wait_until([&] { return b.client->take_offer(o); }));
+  std::string error;
+  ASSERT_TRUE(b.client->accept(h, 4096, error));
+  ASSERT_TRUE(op.wait());
+  std::size_t taken = 0;
+  ASSERT_TRUE(a.client->send(h, pattern(4096), taken, error));
+  room_stream_client::status st;
+  ASSERT_TRUE(wait_until([&] { return b.client->status_of(h, st) && st.waiting == 4096; }));
+
+  b.down = true;
+  auto got = std::make_shared<std::string>();
+  auto runs = std::make_shared<std::atomic<int>>(0);
+  auto finished = std::make_shared<std::atomic<bool>>(false);
+  std::thread t([c = b.client, h, got, runs, finished] {
+    c->watch(h, [c, h, got, runs] {
+      ++*runs;
+      const room_stream_client::read_result rr = c->read(h);
+      *got += rr.bytes;
+      return !rr.bytes.empty() || rr.ended;
+    });
+    *finished = true;
+  });
+  if (!wait_until([&] { return finished->load(); }, 5000)) {
+    t.detach(); // stuck on itself: nothing will free it
+    FAIL() << "the watcher waited on itself";
+  }
+  t.join();
+  EXPECT_EQ(*got, pattern(4096)) << "the bytes that came are read";
+  EXPECT_EQ(runs->load(), 1) << "it was through once it had them";
+  ASSERT_TRUE(b.client->status_of(h, st));
+  EXPECT_EQ(st.state, "ended");
+  EXPECT_EQ(st.code, "gone");
+}
+
+// The relay refuses an offer no one answered in time (its credit deadline). Unlike a refusal of the
+// open as it came, that is not sent again: the opener hears `refused` at once.
+TEST(RoomStreamClient, AnOfferTheRelayGaveUpOnIsNotSentAgain) {
+  cvc::relay_stream_limits lim;
+  lim.credit_timeout = std::chrono::milliseconds(100);
+  test_relay r(lim);
+  end_point a(r, "alice"), b(r, "bob");
+  opened op;
+  a.client->open("bob", std::string(), {}, op.fn());
+  room_stream_client::offer o;
+  ASSERT_TRUE(wait_until([&] { return b.client->take_offer(o); }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_EQ(r.table.sweep(), 1u);
+  ASSERT_TRUE(op.wait(2000));
+  EXPECT_EQ(op.o.code, "refused");
+  std::this_thread::sleep_for(std::chrono::milliseconds(conf::kStreamRetryMs * 2));
+  EXPECT_FALSE(b.client->take_offer(o)) << "never offered again";
+  EXPECT_EQ(op.answers, 1);
+  EXPECT_EQ(r.table.total_opened(), 1u);
+}
+
+// A client's timers: each runs once its time comes, one cancelled first never does, and a client
+// that goes takes its timers with it.
+TEST(RoomStreamClient, TimersRunOnceAndACancelledOneNever) {
+  auto c = std::make_shared<room_stream_client>("room", "alice");
+  auto ran = std::make_shared<std::atomic<int>>(0);
+  auto cancelled = std::make_shared<std::atomic<int>>(0);
+  for (int i = 0; i < 100; ++i) {
+    c->after(std::chrono::milliseconds(20), [ran] { ++*ran; });
+    c->cancel_timer(c->after(std::chrono::milliseconds(20), [cancelled] { ++*cancelled; }));
+  }
+  ASSERT_TRUE(wait_until([&] { return ran->load() == 100; }, 5000));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_EQ(cancelled->load(), 0);
+  c->after(std::chrono::hours(1), [ran] { ++*ran; });
+  c.reset(); // its hour-long timer goes with it, and its thread
+  EXPECT_EQ(ran->load(), 100);
+}
+
 TEST(RoomStreamClient, OffersPastTheCapAndMetaPastFourKiBAreRefused) {
   cvc::relay_stream_limits lim;
   lim.streams_out = lim.streams_in = 64;
@@ -540,6 +625,31 @@ TEST(AriadneRoomStreams, TheVerbsCarryAPickedFileBetweenTwoDocuments) {
             cvc::sha256_hex(reinterpret_cast<const unsigned char *>(whole.data()), whole.size()));
   EXPECT_EQ(val(b.app, "ui.b.end"), "done");
   EXPECT_LE(r.table.peak_stream_queued(), 65536u);
+}
+
+// (room-stream-writable H SECONDS) with SECONDS past any timer's reach waits as if there were none.
+TEST(AriadneRoomStreams, AWaitPastAnyTimersReachStillWaits) {
+  test_relay r;
+  host a(r, "alice", "ui.a"), b(r, "bob", "ui.b");
+  a.start(R"((begin
+    (set h (room-stream-open "bob"))
+    (state-set "took" (room-stream-send h (string.encode (string.join (list "0123456789" "0123456789") ""))))
+    (state-set "again" (room-stream-send h "x"))
+    (state-set "writable" (room-stream-writable h 1e300))))");
+  room_stream_client::offer o;
+  ASSERT_TRUE(drain_until({&a, &b}, [&] { return b.end.client->take_offer(o); }));
+  std::string error;
+  ASSERT_TRUE(b.end.client->accept(o.handle, 16, error));
+  ASSERT_TRUE(drain_until({&a, &b}, [&] { return val(a.app, "ui.a.again") == "0"; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  for (int i = 0; i < 5; ++i)
+    a.art->drain();
+  EXPECT_FALSE(a.ended()) << "still waiting for credit: " << a.how;
+  b.end.client->read(o.handle); // the window's 16 bytes: their credit comes back
+  ASSERT_TRUE(drain_until({&a, &b}, [&] { return a.ended(); }));
+  EXPECT_EQ(a.how, "ok");
+  EXPECT_EQ(val(a.app, "ui.a.took"), "16");
+  EXPECT_EQ(val(a.app, "ui.a.writable"), "true");
 }
 
 TEST(AriadneRoomStreams, AStreamCutShortRaisesWhereItIsRead) {

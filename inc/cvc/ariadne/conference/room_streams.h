@@ -32,8 +32,9 @@
 //               application's, as bytes, with no tag.
 //   RETRY       a relay admits an open only when both ends are in its room's roster, which arisrv
 //               reads about five times a second, so an open sent just after either end joined can
-//               be refused. An open the RELAY refuses (StreamClose.by_relay) is sent once more,
-//               300 ms later; a receiver's refusal is final.
+//               be refused. An open the RELAY refuses as it comes (StreamClose.by_relay) is sent
+//               once more, 300 ms later; a receiver's refusal is final, and so is the relay's when
+//               no first credit came in time.
 //   CHUNKS      the opener cuts what it sends into frames of at most its max_chunk (64 KiB by
 //               default; the relay's --stream-chunk-max caps it, 256 KiB by default). A receiver
 //               grants 1 MiB at first by default and grants again as the program reads: once a
@@ -77,6 +78,7 @@
 //                                         credit waiting window unsent tag}, or nil.
 //   (room-stream-list)                    the status of each stream this host holds.
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cvc/state/relay_streams.h>
@@ -211,6 +213,12 @@ public:
   // until it returns true. Returns an id for unwatch (0 when FN returned true at once).
   std::uint64_t watch(const std::string &h, std::function<bool()> fn);
   void unwatch(std::uint64_t id);
+
+  // FN after MS (at most about 11 days) on this client's timer: one thread for all its timers,
+  // started with the first, or the page's event loop in a browser. Unless cancel_timer(id) comes
+  // first. Returns the timer's id (0: the client is going, and FN will not run).
+  std::uint64_t after(std::chrono::milliseconds ms, std::function<void()> fn);
+  void cancel_timer(std::uint64_t id);
 
   // The client a host installed for `app`, which the verbs use; null when it joined no relay.
   // As room_call_client's: an application mounted with a relay of its own has its own, by scope.

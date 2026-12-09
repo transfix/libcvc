@@ -125,6 +125,8 @@ def main() -> int:
                 return 1
             cred_args += ["--net-allow", port["asgi"]]
         peer = None
+        peer_lines = []
+        peer_reader = None
         if a.peer_arg:
             peer_env = dict(env)
             for kv in a.peer_env:
@@ -134,6 +136,10 @@ def main() -> int:
                                      *a.peer_arg],
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                     encoding="utf-8", errors="replace", env=peer_env)
+            # Read as it writes: a full pipe would stop the peer while the client runs.
+            peer_reader = threading.Thread(target=lambda: peer_lines.extend(peer.stdout),
+                                           daemon=True)
+            peer_reader.start()
         client = subprocess.run([a.client, a.client_command, "--relay", url, *cred_args,
                                  *a.client_arg],
                                 capture_output=True, text=True, encoding="utf-8",
@@ -143,10 +149,12 @@ def main() -> int:
         peer_out = ""
         if peer is not None:
             try:
-                peer_out, _ = peer.communicate(timeout=120)
+                peer.wait(timeout=120)
             except subprocess.TimeoutExpired:
                 peer.kill()
-                peer_out, _ = peer.communicate()
+                peer.wait()
+            peer_reader.join(10)
+            peer_out = "".join(peer_lines)
             print(f"--- peer ({url}): exit {peer.returncode}")
             print(peer_out)
         if a.client_only:

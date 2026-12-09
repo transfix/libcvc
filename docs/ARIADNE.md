@@ -11329,12 +11329,13 @@ and the relay's limits are in
   have ended on that host.
 - **Who may stream.** Stock arisrv lets two participants stream when both are in the room's
   roster (they joined it). It reads the roster about five times a second, so an open sent just
-  after either end joined can be refused. An open the relay refuses is sent once more, 300 ms
-  later. A receiver's own refusal is final.
+  after either end joined can be refused. An open the relay refuses as it comes is sent once more,
+  300 ms later. A receiver's own refusal is final, and so is the relay's refusal of an offer that
+  went unanswered.
 
 | verb | what |
 |---|---|
-| `(room-stream-open PID [META [OPTS]])`, `-async` | open a stream to the participant `PID` and wait for its answer: the handle once it accepts, else an error (below). `META` is any value that crosses as a room-call's arguments do, and the receiver gets it as it was. `OPTS`: `tag`, a plain admission tag for the relay's program; `max_chunk`, the largest frame this end sends (64 KiB; the relay caps it, at 256 KiB by default); `retry` `#f`, no second try. The meta and the tag take at most 4 KiB |
+| `(room-stream-open PID [META [OPTS]])`, `-async` | open a stream to the participant `PID` and wait for its answer: the handle once it accepts, else an error (below). `META` is any value that crosses as a room-call's arguments do, and the receiver gets it as it was. `OPTS`: `tag`, a plain admission tag for the relay's program; `max_chunk`, the largest frame this end sends (64 KiB; the relay refuses an open over its `--stream-chunk-max`, 256 KiB by default); `retry` `#f`, no second try. The meta and the tag take at most 4 KiB |
 | `(room-stream-send H DATA)` | send what credit allows of `DATA` (bytes, or a string's UTF-8) and return how many bytes it took. 0 means the window is full: wait for `room-stream-writable` |
 | `(room-stream-writable H [SECONDS])`, `-async` | wait until `H` has credit (`#t`), or has ended, or `SECONDS` pass (`#f`) |
 | `(room-stream-close H [CODE [REASON]])` | end `H`. `CODE` is `done`, `refused`, `flow`, `gone`, `limit` or `error`. The opener's default is `done`, which follows its data. A receiver's default is `refused` before it accepts and `done` after. `#t` when `H` was open |

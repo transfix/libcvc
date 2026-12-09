@@ -80,7 +80,7 @@ struct relay_stream_frame {
   // close
   relay_stream_code code = relay_stream_code::none;
   std::string reason;    // at most kRelayStreamReasonMax bytes
-  bool by_relay = false; // the relay closed it, not the other end (an end's value is ignored)
+  bool by_relay = false; // the relay refused the open as it came (an end's value is ignored)
 };
 
 relay_stream_frame relay_stream_open(std::string stream_id, std::string room, std::string to_pid,
