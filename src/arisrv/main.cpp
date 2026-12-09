@@ -741,8 +741,11 @@ int main(int argc, char **argv) {
     std::optional<cvc::net::call_key_set> keys =
         callKeysFile.empty() || !in ? std::nullopt : cvc::net::parse_call_keys(text, &why);
     if (!keys) {
-      std::fprintf(stderr, "arisrv: --call-keys: cannot read '%s'%s%s\n", callKeysFile.c_str(),
-                   why.empty() ? "" : ": ", why.c_str());
+      if (why.empty())
+        std::fprintf(stderr, "arisrv: --call-keys: cannot read '%s'\n", callKeysFile.c_str());
+      else
+        std::fprintf(stderr, "arisrv: --call-keys: '%s' is not a call key set: %s\n",
+                     callKeysFile.c_str(), why.c_str());
       return 2;
     }
     callKeys = std::move(*keys);
