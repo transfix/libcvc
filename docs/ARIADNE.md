@@ -4428,13 +4428,15 @@ Content that does not fit the window, whatever set its size, scrolls. A window g
 on each axis where it needs one, and never clips its content or shrinks to a stub.
 
 Where it opens: at its persisted position, else its `pos:`, measured from the work area below a
-main menu bar. A window with neither joins a column down the left edge of the view, in document
-order, below the window before it and below any window that stands where it is. When the next one
-would not fit below, it starts a new column to the right; a column never starts past the right
-edge, so on a crowded view the last one overlaps instead. A window the user drags leaves the
-column, and the windows after it close up. A window that opens later, such as one reopened from
-the Windows menu (§5.9), takes its place in the column again. A new document
-(`Runtime::forget_layout`) lays every window out afresh.
+main menu bar. A window with neither is placed in a column down the left edge of the view when it
+first opens, in document order, below the window before it and below any window already standing
+there. When the next one would not fit below, it starts a new column to the right; a column never
+starts past the right edge, so on a crowded view the last one overlaps instead. It is placed
+once: from then on it stays where it is, as any other window does. A window dragged, grown or
+opened over it covers it, and it does not move out of the way; a window that leaves the column
+leaves its room empty; a window closed and reopened (§5.9) opens where it was. A window that opens
+for the first time later goes where no window stands. A new document (`Runtime::forget_layout`)
+lays every window out afresh.
 
 How each backend does it:
 
@@ -6966,7 +6968,11 @@ How each host does it:
     page keeps SDL from cancelling Ctrl+V's (`src/cvcGL/Clipboard.cpp`).
   - Paste is `navigator.clipboard.readText()`, which answers later; the text goes into the field
     when it does. Chrome asks the user once for the permission. Firefox and Safari show their own
-    Paste button by the pointer each time, which the user clicks.
+    Paste button by the pointer each time, which the user clicks: for a text copied from another
+    page or program, no page can skip that button (Firefox's `document.execCommand("paste")`
+    shows it too). While the browser asks, a note under the field says "Click the browser's Paste
+    button to paste (or press Ctrl+V)". A read that has not answered in a minute is given up, and
+    its answer, should it come later, pastes nothing.
   - Safari allows these calls only inside the click itself, and ImGui sees a click a frame after
     the browser does. So the page makes the call in the pointer release over the menu item
     (`cvc::gl::clipboard::arm`).
