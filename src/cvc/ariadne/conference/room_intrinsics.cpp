@@ -9,6 +9,7 @@
 */
 
 #include <algorithm> // max
+#include <cctype>    // isspace: a room's name
 #include <chrono>    // the chat verbs' steady clock
 #include <cmath>     // atan2 (room-set-intent facing)
 #include <cstdint>
@@ -131,6 +132,9 @@ struct room_handle {
   // writes its presence, so it is never marked left from here.
   std::weak_ptr<relay_session> link;
   bool relay_joined = false;
+  // Made by a chat verb on a room or a link with no room-join (#1655): never joined here, so it
+  // writes no presence and is never marked left.
+  bool implicit = false;
   // What this participant holds of the room's chat (made by the first chat-* verb).
   std::unique_ptr<room_chat_client> chat;
   room_chat_client &chat_client(cvc::app &app) {
@@ -238,7 +242,7 @@ struct room_table {
     // clear()s the scope), so no lock; app + state tree are still alive here.
     if (app)
       for (auto &kv : by_token)
-        if (!kv.second->relay_joined)
+        if (!kv.second->relay_joined && !kv.second->implicit)
           room_leave(*app, kv.second->room_id, kv.second->self_pid);
   }
 };
@@ -249,44 +253,50 @@ room_table *doc_rooms(se::document_scope *doc) {
 
 // The room ARG names: a room-join handle's, a run-time link's (relay-open's handle), or ARG
 // itself, a room id.
-std::string room_of_arg(cvc::app &app, room_table &tbl, const se::value_t &arg) {
+std::string room_of_arg(cvc::app &app, const std::string &scope, room_table &tbl,
+                        const se::value_t &arg) {
   const std::string token = handle_token(arg);
   if (room_handle *rh = tbl.find(token))
     return rh->room_id;
-  if (const std::shared_ptr<relay_session> link = relay_link(app, token))
+  if (const std::shared_ptr<relay_session> link = relay_link(app, scope, token))
     return link->room();
   return token;
 }
 
 // The handle chat-* takes for NAME when no room-join gave one (#1655): a run-time link's handle
-// (its room, its participant), or a room id this host is joined to through a relay (its default
-// shard's participant, the relay: block's). A room's chat takes posts from its present
-// participants only, so it joins the room as room-join does (a call's link is joined by its relay
-// already), and is marked left as the document ends. Kept in TBL under "~" and NAME. Null for
-// neither.
-room_handle *implicit_handle(cvc::app &app, room_table &tbl, const std::string &name) {
+// that SCOPE opened (its room, its participant), or the name of a room of a relay this host is
+// joined to (its default shard's participant, the relay: block's). Its chat is read and asked for
+// as any handle's; a post is the relay's to take, which takes them only from a present
+// participant, so one that should post joins first (room-join; a call's link is joined by its
+// relay). It writes nothing to the room itself. Kept in TBL under "~" and NAME. Null for neither.
+room_handle *implicit_handle(cvc::app &app, const std::string &scope, room_table &tbl,
+                             const std::string &name) {
   if (name.empty())
     return nullptr;
   const std::string token = "~" + name;
   if (room_handle *rh = tbl.find(token))
     return rh;
   auto rh = std::make_unique<room_handle>();
-  if (const std::shared_ptr<relay_session> link = relay_link(app, name)) {
+  rh->implicit = true;
+  if (const std::shared_ptr<relay_session> link = relay_link(app, scope, name)) {
     rh->room_id = link->room();
     rh->self_pid = link->pid();
     rh->link = link;
     rh->relay_joined = rh->room_id.rfind(cvc::kCallRoomPrefix, 0) == 0;
   } else {
+    // One segment of conf.rooms, a room a relay this host is joined to has sent (its tree comes
+    // with its room).
+    const bool one = name.size() <= 64 && name.find(cvc::state::SEPARATOR) == std::string::npos &&
+                     std::none_of(name.begin(), name.end(), [](char c) {
+                       return std::isspace(static_cast<unsigned char>(c)) || c == '\0';
+                     });
     cvc::state_cluster_shard *shard = cvc::state_cluster_shard::default_for(app);
-    // A relay's room arrives with its tree, so a room there is one a relay this host joined has.
-    if (!shard || !shard->transport() || shard->local_node_id().empty() ||
+    if (!one || !shard || !shard->transport() || shard->local_node_id().empty() ||
         !app.root().findDescendant("conf.rooms." + name))
       return nullptr; // not a room of a relay this host is joined to
     rh->room_id = name;
     rh->self_pid = shard->local_node_id();
   }
-  if (!rh->relay_joined)
-    room_join(app, rh->room_id, rh->self_pid, std::string());
   rh->self_path = token;
   room_handle *out = rh.get();
   tbl.own(std::move(rh));
@@ -722,10 +732,11 @@ void register_room_intrinsics(cvc::app &app) {
   register_room_stream_intrinsics(app); // room-stream-* (room_streams.h): the same
   auto provider = [&app](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
     se::document_scope *doc = ictx.document; // per-document owner; null on the init: lane
+    const std::string scope = ictx.root_path; // a run-time link is its opener's (relay_links.h)
 
     // (room-join ENDPOINT ROOM-ID [PROFILE]) -> handle dict { ok room pid token endpoint }.
     se::builtins::register_fn(
-        env, "room-join", [&app, doc](std::span<const se::value_t> args) -> se::value_t {
+        env, "room-join", [&app, doc, scope](std::span<const se::value_t> args) -> se::value_t {
           if (!doc)
             return err("room-join: no document scope (join from an action or resident lane, "
                        "not the load-time init: lane)");
@@ -738,7 +749,7 @@ void register_room_intrinsics(cvc::app &app) {
           const std::string endpoint = get_str(&args[0]);
           std::string room_id = get_str(&args[1]);
           // A run-time link's handle (relay-open, relay_links.h): its room, as its participant.
-          const std::shared_ptr<relay_session> link = relay_link(app, endpoint);
+          const std::shared_ptr<relay_session> link = relay_link(app, scope, endpoint);
           if (link) {
             if (room_id.empty())
               room_id = link->room();
@@ -795,7 +806,7 @@ void register_room_intrinsics(cvc::app &app) {
     // in from another chat system, room_bridged) or "all" (the participants, then the bridged).
     // LIMIT: at most that many bridged users (a room may bridge in thousands).
     se::builtins::register_fn(
-        env, "room-roster", [&app, doc](std::span<const se::value_t> args) -> se::value_t {
+        env, "room-roster", [&app, doc, scope](std::span<const se::value_t> args) -> se::value_t {
           if (!doc)
             return err("room-roster: no document scope");
           room_table *tbl = doc_rooms(doc);
@@ -806,7 +817,7 @@ void register_room_intrinsics(cvc::app &app) {
           // Accept a (room-join) handle OR a bare room-id string, so an
           // N-party .ari can iterate with (room-roster (state-get
           // "conf.room")).
-          const std::string room_id = room_of_arg(app, *tbl, args[0]);
+          const std::string room_id = room_of_arg(app, scope, *tbl, args[0]);
           if (room_id.empty())
             return err("room-roster: ROOM must be a room-join handle or room-id");
           const std::string kind = args.size() > 1 ? get_str(&args[1]) : "participants";
@@ -868,24 +879,26 @@ void register_room_intrinsics(cvc::app &app) {
 
     // (room-bridged-count ROOM) -> how many bridged users are in the room.
     se::builtins::register_fn(
-        env, "room-bridged-count", [&app, doc](std::span<const se::value_t> args) -> se::value_t {
+        env, "room-bridged-count",
+        [&app, doc, scope](std::span<const se::value_t> args) -> se::value_t {
           room_table *tbl = doc ? doc_rooms(doc) : nullptr;
           if (!tbl || args.empty())
             return se::value_t(std::int64_t(0));
-          const auto bridged = tbl->bridged(app, room_of_arg(app, *tbl, args[0]));
+          const auto bridged = tbl->bridged(app, room_of_arg(app, scope, *tbl, args[0]));
           return se::value_t(static_cast<std::int64_t>(bridged ? bridged->size() : 0));
         });
 
     // (room-bridged-rev ROOM) -> the room's bridge.rev (room_bridge_rev): it moves whenever a
     // bridged user comes, goes or changes, so a document rebuilds what it shows of them only then.
-    se::builtins::register_fn(
-        env, "room-bridged-rev", [&app, doc](std::span<const se::value_t> args) -> se::value_t {
-          room_table *tbl = doc ? doc_rooms(doc) : nullptr;
-          if (!tbl || args.empty())
-            return se::value_t(std::int64_t(0));
-          const std::string room_id = room_of_arg(app, *tbl, args[0]);
-          return se::value_t(static_cast<std::int64_t>(room_bridge_rev(app, room_id)));
-        });
+    se::builtins::register_fn(env, "room-bridged-rev",
+                              [&app, doc, scope](std::span<const se::value_t> args) -> se::value_t {
+                                room_table *tbl = doc ? doc_rooms(doc) : nullptr;
+                                if (!tbl || args.empty())
+                                  return se::value_t(std::int64_t(0));
+                                const std::string room_id = room_of_arg(app, scope, *tbl, args[0]);
+                                return se::value_t(
+                                    static_cast<std::int64_t>(room_bridge_rev(app, room_id)));
+                              });
 
     // (room-leave ROOM) -> { ok #t/#f }.
     se::builtins::register_fn(env, "room-leave",
@@ -901,7 +914,7 @@ void register_room_intrinsics(cvc::app &app) {
                                 room_handle *rh = tbl->find(token);
                                 if (!rh)
                                   return se::make_dict({{"ok", se::value_t(false)}});
-                                if (!rh->relay_joined) {
+                                if (!rh->relay_joined && !rh->implicit) {
                                   tbl->keep_own(token,
                                                 room_own_state(app, rh->room_id, rh->self_pid));
                                   room_leave(app, rh->room_id, rh->self_pid);
@@ -1176,15 +1189,15 @@ void register_room_intrinsics(cvc::app &app) {
 
     // ---- chat (room_chat.h): CHANNEL is "" for the room, or a peer's pid for a DM ----
     // The handle's chat client, or null with ERROR set (each verb needs the caller's pid).
-    const auto chat_of = [&app, doc](std::span<const se::value_t> args, const char *verb,
-                                     std::string &error) -> room_chat_client * {
+    const auto chat_of = [&app, doc, scope](std::span<const se::value_t> args, const char *verb,
+                                            std::string &error) -> room_chat_client * {
       error.clear();
       room_table *tbl = doc ? doc_rooms(doc) : nullptr;
       room_handle *rh = tbl && !args.empty() ? tbl->find(handle_token(args[0])) : nullptr;
       // #1655: a run-time link's handle, or the room of the relay a relay: block joined, without
       // a room-join: the participant is the link's.
       if (!rh && tbl && !args.empty())
-        rh = implicit_handle(app, *tbl, handle_token(args[0]));
+        rh = implicit_handle(app, scope, *tbl, handle_token(args[0]));
       if (!rh) {
         error = std::string(verb) + ": ROOM must be a room-join handle, a relay link's handle or "
                                     "the room of a relay this document joined";

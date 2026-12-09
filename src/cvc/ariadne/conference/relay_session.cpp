@@ -333,6 +333,7 @@ struct relay_session::impl {
   std::vector<scope_use> uses;
   bool resubscribe = false; // a namespace added once joined: dial again for its snapshot
   bool own_writes = false;  // own_writes_only(): it sends only its participant's subtree
+  bool own_room = false;    // own_room_only(): it takes only its room's subtree and subscriptions
   // The shard first: a link (whose transport's destructor stops its reader) goes before it.
   std::unique_ptr<cvc::state_cluster_shard> shard;
   std::unique_ptr<link> live;
@@ -424,7 +425,9 @@ struct relay_session::impl {
     // As arigl's conference session: the shard replicates conf (this host's participant subtree)
     // and applies only what it subscribed to: conf, and the published namespaces.
     shard = std::make_unique<cvc::state_cluster_shard>(app, "conf", pid, "conf");
-    shard->add_interest("conf");
+    shard->add_interest(own_room ? "conf.rooms." + j.room : std::string("conf"));
+    if (own_writes)
+      shard->add_publish_prefix(room_participant_path(j.room, pid));
     for (const std::string &ns : j.subscribe)
       shard->add_interest(ns);
     shard->set_enforce_interest(true);
@@ -1015,11 +1018,25 @@ std::size_t relay_session::scopes() const { return _impl->uses.size(); }
 
 void relay_session::own_writes_only() {
   impl &s = *_impl;
-  if (s.own_writes || !s.shard)
+  if (s.own_writes)
     return;
-  s.own_writes = true;
-  s.shard->add_publish_prefix(room_participant_path(s.join.room, s.pid));
+  s.own_writes = true; // prepare() applies it to a shard made later
+  if (s.shard)
+    s.shard->add_publish_prefix(room_participant_path(s.join.room, s.pid));
 }
+
+void relay_session::own_room_only() {
+  impl &s = *_impl;
+  if (s.own_room)
+    return;
+  s.own_room = true; // prepare() applies it to a shard made later
+  if (s.shard) {
+    s.shard->add_interest("conf.rooms." + s.join.room);
+    s.shard->remove_interest("conf");
+  }
+}
+
+bool relay_session::dialing() const { return _impl->now == impl::phase::dialing; }
 
 void relay_session::set_scope_token_source(const std::string &scope) {
   cvc::app &app = _impl->app;

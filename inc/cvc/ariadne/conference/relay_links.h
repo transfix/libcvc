@@ -44,10 +44,15 @@
 //          or what went wrong
 //   pid    its participant id, which the relay binds to it
 //   room   its room
-// With more than one link, each sends only its own participant's subtree to its relay.
+// A link is its opener's: the document or the mounted application whose program opened it alone
+// uses it (relay-close, and a room verb given its handle), and it closes as that document loads
+// again or that application closes. With more than one relay in the app, each link, and the
+// relay: block's, sends only its own participant's subtree and takes only its own room's.
 //
 // A sandboxed application (file:, remote:) calls these only where its shell entry grants them by
-// name (sandbox.h, SH12).
+// name (sandbox.h, SH12). Even then it never signs with this device's keys or learns them
+// (device-sign-challenge, relay-device-key), and relay-open reaches only a relay its own network
+// does (a net.origin grant), as for its relay: block (#1715).
 
 #include <memory>
 #include <string>
@@ -65,11 +70,27 @@ class relay_session;
 // participant once a link opens. The links close as `rt` goes.
 void attach_relay_links(cvc::app &app, AppRuntime &rt, std::weak_ptr<relay_session> host);
 
-// The session of run-time link HANDLE on `app`; null for none (closed, or never opened).
-std::shared_ptr<relay_session> relay_link(cvc::app &app, const std::string &handle);
+// The session of run-time link HANDLE on `app`, opened under SCOPE (a program's root); null for
+// none (closed, never opened, or another scope's).
+std::shared_ptr<relay_session> relay_link(cvc::app &app, const std::string &scope,
+                                          const std::string &handle);
 
 // The bytes device-sign-challenge signs for the instance at URL.
 std::string guest_challenge_message(const std::string &url, const std::string &challenge);
+// device-sign-challenge's answer for the device whose seed is SEED: its key for URL and the
+// signature over guest_challenge_message(URL, CHALLENGE), both in base64url. Empty for an empty
+// URL or CHALLENGE, a NUL in either, or no device keys in this build.
+struct guest_signature {
+  std::string key, signature;
+};
+guest_signature sign_guest_challenge(const std::string &seed, const std::string &url,
+                                     const std::string &challenge);
+
+// Why a program under SCOPE may not call VERB (relay-open, relay-device-key,
+// device-sign-challenge) with URL; "" when it may. A local one may; a sandboxed one never uses the
+// device's keys, and opens a link only to a relay its own principal's network reaches.
+std::string relay_link_refusal(cvc::app &app, const std::string &scope, const std::string &verb,
+                               const std::string &url);
 
 } // namespace conference
 } // namespace ariadne

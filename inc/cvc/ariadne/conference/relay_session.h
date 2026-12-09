@@ -133,8 +133,16 @@ public:
   const std::string &room() const;
   cvc::state_cluster_shard *shard() const;
   // Send only this host's participant subtree (the client invariant a relay's bound writes keep):
-  // for an app with more than one session, whose shards all watch conf. After begin() or join().
+  // for an app with more than one session, whose shards all watch conf. Before or after begin() or
+  // join().
   void own_writes_only();
+  // Take only its room (conf.rooms.<room>) and its subscriptions from the relay, not all of conf:
+  // for an app with sessions to more than one relay, so none writes another's room. Before or
+  // after begin() or join().
+  void own_room_only();
+  // A dial is under way (its thread may still be waiting for the relay): destroying the session
+  // now waits for it.
+  bool dialing() const;
   // A credential's token from the credential store of the principal `scope` runs as (an
   // application's own: principal.h), in place of the host's.
   void set_scope_token_source(const std::string &scope);

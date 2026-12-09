@@ -16,6 +16,8 @@
 #include <cvc/ariadne/conference/call_rooms.h>
 #include <cvc/ariadne/conference/relay_links.h>
 #include <cvc/ariadne/conference/room_write_gate.h>
+#include <cvc/ariadne/principal.h> // set_scope_principal: a sandboxed scope
+#include <cvc/ariadne/sandbox.h>   // sandbox_safe_verbs
 #include <cvc/core/app.h>
 #include <cvc/net/oidc.h>
 #include <cvc/state/state.h>
@@ -33,6 +35,12 @@ namespace {
 
 namespace rc = cvc::ariadne::conference;
 namespace se = cvc::state_exec;
+
+// The guest-challenge vector (AGuestChallengeIsSignedOverItsInstancesUrl), which Python's
+// cryptography verifies too: the device's key for https://txwtf.test and its signature.
+const char *kGuestVectorKey = "VVZoNof3jTEanpDxOmqY6YEO3FViyjCyAUBPpMUg6Vs";
+const char *kGuestVectorSignature =
+    "llar6YkHhyT99GT9SEJPa3vPsGkIYsUsHC4F9dm6_HSVKlGD0aW_abrutwhGwNv1zWqYZIHRV2PuShDYWmbFCQ";
 
 const char *kIssuer = "https://txwtf.test";
 const char *kAudience = "wss://relay.test";
@@ -621,19 +629,65 @@ TEST(CallRoomsTest, AnEmptyKeySetRefusesEveryToken) {
   EXPECT_FALSE(f.member(*r, calls_fixture::claims{}, &reason));
   EXPECT_EQ(reason, "refused");
   EXPECT_NE(f.log.back().find("no call keys are loaded"), std::string::npos) << f.log.back();
+}
 
 // device-sign-challenge's bytes (relay_links.h, cy-pca/txwtf CALLS_AND_GUESTS.md §1): the label, a
-// NUL, the instance's URL, a NUL and the challenge, signed with the device's key for that URL.
+// NUL, the instance's URL, a NUL and the challenge, signed with the device's key for that URL. The
+// vector below is the one TX.WTF's C1a test checks too (cy-pca/txwtf#61): device seed the bytes
+// 0x41 to 0x60 (libcvc derives the key for the URL from it; TX.WTF needs only the key).
 TEST(CallRoomsTest, AGuestChallengeIsSignedOverItsInstancesUrl) {
   const std::string m = rc::guest_challenge_message("https://tx.test", "ch4llenge");
   EXPECT_EQ(m, std::string("txwtf-guest-v1\0https://tx.test\0ch4llenge", 40));
   if (!cvc::device_keys_available())
     GTEST_SKIP() << "no Ed25519 in this build";
-  const auto key = cvc::state_device_signer::derive(std::string(32, 's'), "https://tx.test");
-  ASSERT_TRUE(key);
-  const std::string sig = key->sign(m);
-  EXPECT_TRUE(cvc::verify_device_proof(key->public_key(), m, sig));
+  std::string seed;
+  for (int i = 0x41; i <= 0x60; ++i)
+    seed.push_back(static_cast<char>(i));
+  const std::string url = "https://txwtf.test";
+  const std::string challenge = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+  const rc::guest_signature g = rc::sign_guest_challenge(seed, url, challenge);
+  ASSERT_FALSE(g.key.empty());
+  EXPECT_EQ(g.key, kGuestVectorKey);
+  EXPECT_EQ(g.signature, kGuestVectorSignature);
+  const auto unb64 = [](const std::string &t) {
+    return cvc::net::oidc::base64url_decode(t).value_or("");
+  };
+  // Verified over exactly the bytes TX.WTF builds: "txwtf-guest-v1\0" + URL + "\0" + CHALLENGE.
+  const std::string bytes = std::string("txwtf-guest-v1", 14) + '\0' + url + '\0' + challenge;
+  EXPECT_TRUE(cvc::verify_device_proof(unb64(g.key), bytes, unb64(g.signature)));
+  EXPECT_FALSE(cvc::verify_device_proof(unb64(g.key), bytes + "x", unb64(g.signature)));
   EXPECT_FALSE(cvc::verify_device_proof(
-      key->public_key(), rc::guest_challenge_message("https://other.test", "ch4llenge"), sig))
+      unb64(g.key), rc::guest_challenge_message("https://other.test", challenge),
+      unb64(g.signature)))
       << "another instance's";
+  // Nothing with a NUL in it is signed: the message's fields are NUL-separated.
+  EXPECT_TRUE(rc::sign_guest_challenge(seed, url, std::string("a\0b", 3)).key.empty());
+  EXPECT_TRUE(
+      rc::sign_guest_challenge(seed, std::string("https://a\0b", 11), challenge).key.empty());
+  EXPECT_TRUE(rc::sign_guest_challenge(seed, url, "").key.empty());
+}
+
+// A sandboxed application never signs with this device's keys or learns them, and opens a link only
+// to a relay its own network reaches; a local program may do all of it.
+TEST(CallRoomsTest, ASandboxedApplicationIsHeldToItsOwn) {
+  for (const char *verb :
+       {"relay-open", "relay-close", "relay-device-key", "device-sign-challenge"})
+    for (const std::string_view safe : cvc::ariadne::sandbox_safe_verbs())
+      EXPECT_NE(safe, verb) << verb << " is no sandbox's unless its shell grants it";
+  cvc::app app;
+  cvc::ariadne::ScopePrincipal remote;
+  remote.principal = "remote:https://app.example.org";
+  ASSERT_EQ(cvc::ariadne::set_scope_principal(app, "shell.includes.app", remote), "");
+  for (const char *verb : {"relay-device-key", "device-sign-challenge"}) {
+    EXPECT_EQ(rc::relay_link_refusal(app, "", verb, "https://txwtf.test"), "") << verb;
+    EXPECT_NE(rc::relay_link_refusal(app, "shell.includes.app", verb, "https://txwtf.test"), "")
+        << verb;
+    EXPECT_NE(rc::relay_link_refusal(app, "shell.includes.app.inner", verb, "https://txwtf.test"),
+              "")
+        << verb << " under it";
+  }
+  EXPECT_EQ(rc::relay_link_refusal(app, "", "relay-open", "ws://relay.test:7702"), "");
+  EXPECT_NE(rc::relay_link_refusal(app, "shell.includes.app", "relay-open", "ws://relay.test:7702"),
+            "")
+      << "this host's network is off for it";
 }

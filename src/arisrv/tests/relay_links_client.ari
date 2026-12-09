@@ -44,7 +44,10 @@ tests:
       (let ((r (room-roster (state-get "t.h"))))
         (assert (= (length r) 1) r)
         (assert (= (get-attr (nth r 0) "pid") (state-get "relays.rl1.pid")) r)))
-  e_the_main_rooms_chat_without_a_room_join: |
+  e_the_main_rooms_chat_by_its_name: |
+    (let ((i (chat-info (state-get "calls.room"))))
+      (assert (not (= (get-attr i "rev") nil)) i)) ; read with no room-join
+    (assert (get-attr (room-join "" (state-get "calls.room")) "ok") "a post takes a present member")
     (let ((p (chat-post (state-get "calls.room") "hello from a relay: document")))
       (assert (get-attr p "ok") p))
     (begin (set n 0)

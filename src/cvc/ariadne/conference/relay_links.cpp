@@ -9,12 +9,17 @@
 */
 
 #include <cvc/ariadne/app_runtime.h>
-#include <cvc/ariadne/ariadne.h> // register_action_intrinsics
+#include <cvc/ariadne/ariadne.h> // register_action_intrinsics, Runtime::MountEvent
 #include <cvc/ariadne/conference/relay_links.h>
 #include <cvc/ariadne/conference/relay_session.h>
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path
+#include <cvc/ariadne/loader.h>                     // LoadResult
+#include <cvc/ariadne/net_host.h>                   // net_host_access: a sandbox's network
+#include <cvc/ariadne/net_intrinsics.h>             // NetAccess
+#include <cvc/ariadne/principal.h>                  // scope_principal: who calls
 #include <cvc/core/app.h>
 #include <cvc/net/call_token.h> // call_token_call: a call token's room
+#include <cvc/net/net_policy.h> // parse_origin
 #include <cvc/net/oidc.h>       // base64url_encode
 #include <cvc/state/state.h>
 #include <cvc/state/state_call_gate.h>  // kCallBearerPrefix, kCallRoomPrefix
@@ -27,6 +32,7 @@
 #include <mutex>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace cvc {
 namespace ariadne {
@@ -36,21 +42,33 @@ namespace {
 
 namespace se = cvc::state_exec;
 
-// One link a document opened, and what its status leaves last said.
+// One link a document opened: the scope that opened it (its document's root, or a mounted
+// application's), which alone may use or close it, and what its status leaves last said.
 struct link_entry {
   std::shared_ptr<relay_session> session;
-  std::string base; // <document root>.relays.<handle>
+  std::string scope;
+  std::string base; // <scope>.relays.<handle>
   bool call = false;
   std::map<std::string, std::string> shown; // leaf -> value written
 };
 
-// The links of one host's runtime: the frame hook holds it, so its links close as the runtime goes.
+// Whether SCOPE is at or under OWNER ("" is the app's root, which holds every scope).
+bool under(const std::string &scope, const std::string &owner) {
+  return owner.empty() || scope == owner ||
+         (scope.size() > owner.size() && scope.compare(0, owner.size(), owner) == 0 &&
+          scope[owner.size()] == cvc::state::SEPARATOR[0]);
+}
+
+// The links of one host's runtime: its hooks hold it, so its links close as the runtime goes.
 struct link_table {
   explicit link_table(cvc::app &a) : app(a) {}
   cvc::app &app;
   std::weak_ptr<relay_session> host;
   std::mutex mu;
   std::map<std::string, link_entry> links; // by handle
+  // Closed links whose dial is still under way: let go once it is over, so a close never waits
+  // for a dial's timeout.
+  std::vector<std::shared_ptr<relay_session>> closing;
   std::uint64_t next = 1;
   bool narrowed = false;
 
@@ -62,8 +80,7 @@ struct link_table {
       state = "ended";
       error = s.refusal();
       if (error.empty()) {
-        // "ended (why)" from status()
-        const std::string st = s.status();
+        const std::string st = s.status(); // "ended (why)"
         const std::size_t open = st.find(" (");
         error =
             open == std::string::npos ? std::string() : st.substr(open + 2, st.size() - open - 3);
@@ -93,12 +110,53 @@ struct link_table {
     cvc::state::instance(app)(e.base + cvc::state::SEPARATOR + leaf).value(value);
   }
 
-  // Each frame: keep every link (its dial, its writes, a lost one), and say where each stands.
-  void pump() {
+  // More than one relay in the app: each session sends only its own participant and takes only
+  // its own room (relay_session.h), the document's relay: block's too once it has started.
+  void narrow_host() {
+    if (narrowed || links.empty())
+      return;
+    if (const std::shared_ptr<relay_session> h = host.lock(); h && h->started()) {
+      h->own_writes_only();
+      h->own_room_only();
+      narrowed = true;
+    }
+  }
+
+  // Close link IT (under mu): its state says closed, and the session is let go.
+  void close(std::map<std::string, link_entry>::iterator it) {
+    put(it->second, "state", "closed");
+    closing.push_back(std::move(it->second.session));
+    links.erase(it);
+  }
+  // Close every link opened under SCOPE (its document loaded again, or its application closed).
+  void close_scope(const std::string &scope) {
     std::lock_guard<std::mutex> lk(mu);
+    for (auto it = links.begin(); it != links.end();) {
+      const auto next_it = std::next(it);
+      if (under(it->second.scope, scope))
+        close(it);
+      it = next_it;
+    }
+  }
+
+  // Each frame: keep every link (its dial, its writes, a lost one), say where each stands, and let
+  // a closed one go once its dial is over.
+  void pump() {
+    std::vector<std::shared_ptr<relay_session>> done; // they leave their relays after the lock
+    std::lock_guard<std::mutex> lk(mu);
+    narrow_host();
     for (auto &[h, e] : links) {
       e.session->pump();
       show(e);
+    }
+    for (auto it = closing.begin(); it != closing.end();) {
+      if ((*it)->dialing()) {
+        (*it)->pump(); // takes the dial's result once it is over
+        ++it;
+      } else {
+        done.push_back(std::move(*it));
+        it = closing.erase(it);
+      }
     }
   }
 };
@@ -126,25 +184,19 @@ std::string dict_text(const se::value_t &d, const char *key) {
   return s ? *s : std::string();
 }
 
-// This device's key for URL.
-std::shared_ptr<const cvc::state_device_signer> device_key_for(const char *verb,
-                                                               const std::string &url) {
-  if (url.empty())
-    throw se::dsl_error("ValueError", std::string(verb) + ": expected a URL first");
-  std::shared_ptr<const cvc::state_device_signer> k =
-      cvc::state_device_signer::derive(cvc::load_device_seed(), url);
-  if (!k)
-    throw se::dsl_error("RuntimeError", std::string(verb) +
-                                            ": this host has no device key (no OpenSSL, or no "
-                                            "seed could be read or made)");
-  return k;
+// relay_link_refusal, raised.
+void check_scope(cvc::app &app, const std::string &scope, const char *verb,
+                 const std::string &url) {
+  if (const std::string why = relay_link_refusal(app, scope, verb, url); !why.empty())
+    throw se::dsl_error("PermissionError", std::string(verb) + ": " + why);
 }
 
 // (relay-open URL OPTS): the handle.
-se::value_t open_link(link_table &t, const std::string &root, std::span<const se::value_t> args) {
+se::value_t open_link(link_table &t, const std::string &scope, std::span<const se::value_t> args) {
   const std::string url = text_arg(args, 0);
   if (url.empty())
     throw se::dsl_error("ValueError", "relay-open: expected the relay's URL first");
+  check_scope(t.app, scope, "relay-open", url);
   relay_join j;
   j.url = url;
   bool call = false;
@@ -179,38 +231,33 @@ se::value_t open_link(link_table &t, const std::string &root, std::span<const se
   auto s = std::make_shared<relay_session>(t.app);
   s->set_app_wide(false); // room-call's app-wide client stays the document's relay: link's
   s->set_once(call);
+  // More than one relay in the app: this one sends only its own participant and takes only its
+  // room, both set before its dial starts.
+  s->own_writes_only();
+  s->own_room_only();
   if (const std::string e = s->begin(j); !e.empty())
     throw se::dsl_error("ValueError", "relay-open: " + e);
   std::lock_guard<std::mutex> lk(t.mu);
-  // More than one link in the app: each sends only its own participant (relay_session.h).
-  s->own_writes_only();
-  if (!t.narrowed)
-    if (const std::shared_ptr<relay_session> host = t.host.lock(); host && host->started()) {
-      host->own_writes_only();
-      t.narrowed = true;
-    }
   const std::string handle = "rl" + std::to_string(t.next++);
   link_entry &e = t.links[handle];
   e.session = std::move(s);
+  e.scope = scope;
   e.call = call;
-  e.base = (root.empty() ? std::string() : root + cvc::state::SEPARATOR) + "relays" +
+  e.base = (scope.empty() ? std::string() : scope + cvc::state::SEPARATOR) + "relays" +
            cvc::state::SEPARATOR + handle;
+  t.narrow_host();
   t.show(e);
   return se::value_t(handle);
 }
 
-// (relay-close H): whether it was open.
-se::value_t close_link(link_table &t, std::span<const se::value_t> args) {
-  const std::string handle = text_arg(args, 0);
-  std::shared_ptr<relay_session> gone;
+// (relay-close H): whether it was open, and SCOPE's.
+se::value_t close_link(link_table &t, const std::string &scope, std::span<const se::value_t> args) {
   std::lock_guard<std::mutex> lk(t.mu);
-  const auto it = t.links.find(handle);
-  if (it == t.links.end())
+  const auto it = t.links.find(text_arg(args, 0));
+  if (it == t.links.end() || it->second.scope != scope)
     return se::value_t(false);
-  t.put(it->second, "state", "closed");
-  gone = std::move(it->second.session);
-  t.links.erase(it);
-  return se::value_t(true); // `gone` leaves the relay as it goes
+  t.close(it);
+  return se::value_t(true);
 }
 
 } // namespace
@@ -224,6 +271,43 @@ std::string guest_challenge_message(const std::string &url, const std::string &c
   return m;
 }
 
+guest_signature sign_guest_challenge(const std::string &seed, const std::string &url,
+                                     const std::string &challenge) {
+  if (url.empty() || challenge.empty() || url.find('\0') != std::string::npos ||
+      challenge.find('\0') != std::string::npos)
+    return {};
+  const std::shared_ptr<const cvc::state_device_signer> key =
+      cvc::state_device_signer::derive(seed, url);
+  const std::string sig = key ? key->sign(guest_challenge_message(url, challenge)) : std::string();
+  if (sig.empty())
+    return {};
+  return {cvc::net::oidc::base64url_encode(key->public_key()),
+          cvc::net::oidc::base64url_encode(sig)};
+}
+
+std::string relay_link_refusal(cvc::app &app, const std::string &scope, const std::string &verb,
+                               const std::string &url) {
+  const ScopePrincipal who = scope_principal(app, scope);
+  if (who.local())
+    return std::string();
+  // A sandboxed application never signs with this device's keys, nor learns them: a remote:
+  // application could otherwise sign another instance's challenge as this device.
+  if (verb != "relay-open")
+    return "this device's keys are the host's, which " + who.principal + " may not use";
+  // It reaches a relay only where its own principal's network does (#1715's rule for a mounted
+  // application's relay: block).
+  const std::optional<NetAccess> access = net_host_access(app, scope);
+  if (!access)
+    return who.principal + " runs with this host's network off";
+  std::string why;
+  const std::optional<cvc::net::Origin> to =
+      cvc::net::parse_origin(relay_credential_origin(url), &why);
+  if (!to || (access->policy && !access->policy->allows(*to)))
+    return who.principal + " may not reach " + url +
+           " (a net.origin grant names the origins it may)";
+  return std::string();
+}
+
 void attach_relay_links(cvc::app &app, AppRuntime &rt, std::weak_ptr<relay_session> host) {
   auto table = std::make_shared<link_table>(app);
   table->host = std::move(host);
@@ -233,53 +317,73 @@ void attach_relay_links(cvc::app &app, AppRuntime &rt, std::weak_ptr<relay_sessi
     slot.table = table;
   }
   rt.add_frame_hook([table] { table->pump(); });
+  // A link goes with the document or application that opened it: the document loading again, or
+  // an application closing.
+  const std::string prefix = rt.prefix();
+  rt.add_load_hook(
+      [table, prefix](LoadResult &, const std::string &) { table->close_scope(prefix); });
+  rt.add_mount_hook([table](const Runtime::MountEvent &e) {
+    if (!e.opened)
+      table->close_scope(e.scope);
+  });
   register_action_intrinsics(
       app, "cvc.ariadne.relay-links",
       [&app](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
-        const std::string root = ictx.root_path;
+        const std::string scope = ictx.root_path;
         se::builtins::register_fn(
-            env, "relay-device-key", [](std::span<const se::value_t> args) -> se::value_t {
-              return se::value_t(cvc::net::oidc::base64url_encode(
-                  device_key_for("relay-device-key", text_arg(args, 0))->public_key()));
+            env, "relay-device-key",
+            [&app, scope](std::span<const se::value_t> args) -> se::value_t {
+              const std::string url = text_arg(args, 0);
+              if (url.empty() || url.find('\0') != std::string::npos)
+                throw se::dsl_error("ValueError", "relay-device-key: expected a URL");
+              check_scope(app, scope, "relay-device-key", url);
+              const auto key = cvc::state_device_signer::derive(cvc::load_device_seed(), url);
+              if (!key)
+                throw se::dsl_error("RuntimeError", "relay-device-key: this host has no device "
+                                                    "key (no OpenSSL, or no seed)");
+              return se::value_t(cvc::net::oidc::base64url_encode(key->public_key()));
             });
         se::builtins::register_fn(
-            env, "device-sign-challenge", [](std::span<const se::value_t> args) -> se::value_t {
+            env, "device-sign-challenge",
+            [&app, scope](std::span<const se::value_t> args) -> se::value_t {
               const std::string url = text_arg(args, 0), challenge = text_arg(args, 1);
-              if (challenge.empty())
-                throw se::dsl_error("ValueError",
-                                    "device-sign-challenge: expected the instance's URL and its "
-                                    "challenge");
-              const auto key = device_key_for("device-sign-challenge", url);
-              const std::string sig = key->sign(guest_challenge_message(url, challenge));
-              if (sig.empty())
-                throw se::dsl_error("RuntimeError", "device-sign-challenge: signing failed");
+              if (url.empty() || challenge.empty() || url.find('\0') != std::string::npos ||
+                  challenge.find('\0') != std::string::npos)
+                throw se::dsl_error("ValueError", "device-sign-challenge: expected the instance's "
+                                                  "URL and its challenge, with no NUL in either");
+              check_scope(app, scope, "device-sign-challenge", url);
+              const guest_signature g =
+                  sign_guest_challenge(cvc::load_device_seed(), url, challenge);
+              if (g.key.empty())
+                throw se::dsl_error("RuntimeError", "device-sign-challenge: this host has no "
+                                                    "device key (no OpenSSL, or no seed)");
               return se::make_dict(
-                  {{"key", se::value_t(cvc::net::oidc::base64url_encode(key->public_key()))},
-                   {"signature", se::value_t(cvc::net::oidc::base64url_encode(sig))}});
+                  {{"key", se::value_t(g.key)}, {"signature", se::value_t(g.signature)}});
             });
         se::builtins::register_fn(
-            env, "relay-open", [&app, root](std::span<const se::value_t> args) -> se::value_t {
+            env, "relay-open", [&app, scope](std::span<const se::value_t> args) -> se::value_t {
               const std::shared_ptr<link_table> t = app.slot<link_slot>().get();
               if (!t)
                 throw se::dsl_error("RuntimeError", "relay-open: this host opens no relay links");
-              return open_link(*t, root, args);
+              return open_link(*t, scope, args);
             });
         se::builtins::register_fn(
-            env, "relay-close", [&app](std::span<const se::value_t> args) -> se::value_t {
+            env, "relay-close", [&app, scope](std::span<const se::value_t> args) -> se::value_t {
               const std::shared_ptr<link_table> t = app.slot<link_slot>().get();
-              return t ? close_link(*t, args) : se::value_t(false);
+              return t ? close_link(*t, scope, args) : se::value_t(false);
             });
       },
       se::provider_affinity::host_proxied);
 }
 
-std::shared_ptr<relay_session> relay_link(cvc::app &app, const std::string &handle) {
+std::shared_ptr<relay_session> relay_link(cvc::app &app, const std::string &scope,
+                                          const std::string &handle) {
   const std::shared_ptr<link_table> t = app.slot<link_slot>().get();
   if (!t)
     return nullptr;
   std::lock_guard<std::mutex> lk(t->mu);
   const auto it = t->links.find(handle);
-  return it == t->links.end() ? nullptr : it->second.session;
+  return it == t->links.end() || it->second.scope != scope ? nullptr : it->second.session;
 }
 
 } // namespace conference
