@@ -179,18 +179,21 @@ std::size_t relay_stream_link::queued_frames() const {
   return _q->items.size() + _q->writing;
 }
 
-void relay_stream_link::drop(const std::shared_ptr<relay_stream_meter> &meter) {
+std::uint64_t relay_stream_link::drop(const std::shared_ptr<relay_stream_meter> &meter) {
   std::lock_guard<std::mutex> lk(_q->mu);
+  std::uint64_t dropped = 0;
   for (auto i = _q->items.begin(); i != _q->items.end();) {
     if (i->meter == meter) {
       if (i->payload > 0)
         meter->queued.fetch_sub(i->payload, std::memory_order_relaxed);
+      dropped += i->payload;
       _q->bytes -= (std::min)(_q->bytes, i->cost);
       i = _q->items.erase(i);
     } else {
       ++i;
     }
   }
+  return dropped;
 }
 
 void relay_stream_link::close() {
@@ -227,6 +230,7 @@ struct stream_rec {
   std::uint64_t granted = 0; // credit the receiver granted, in all
   std::uint64_t sent = 0;    // data the opener sent; never more than `granted`
   std::uint64_t next_seq = 0;
+  std::uint64_t lost = 0; // data that found the receiver's link closed: never queued
   bool credited = false;
   bool closed = false; // out of the table
   std::int64_t opened_ns = 0;
@@ -241,11 +245,12 @@ struct stream_rec {
   std::int64_t tokens_ns = 0;
 };
 
-// An open that waits on the host's hook: its opener's link and pid, and the open as it will be
-// forwarded.
+// An open that waits on the host's hook: its opener's link, pid and principal, and the open as it
+// will be forwarded.
 struct pending_open {
   relay_stream_link *link = nullptr;
   std::string pid;
+  std::string principal;
   relay_stream_frame frame;
   std::int64_t asked_ns = 0;
 };
@@ -294,14 +299,15 @@ struct relay_streams::impl {
   relay_stream_limits limits;
   relay_stream_admit admit;
   relay_stream_host_admit host_admit;
+  relay_stream_host_forget host_forget;
   relay_stream_on_closed on_closed;
   std::vector<finder_rec> finders;
   std::unordered_map<relay_stream_link *, link_rec> links;
   std::unordered_map<std::uint64_t, pending_open> pending; // by ticket
   std::uint64_t next_ticket = 1;
 
-  // What to tell the host once the lock is let go: the opens to ask it about, and the streams
-  // that closed.
+  // What to tell the host once the lock is let go: the opens to ask it about, the tickets it
+  // need no longer answer, and the streams that closed.
   struct ask {
     std::uint64_t ticket = 0;
     relay_stream_request request;
@@ -309,11 +315,14 @@ struct relay_streams::impl {
   };
   struct mail {
     std::vector<ask> asks;
+    std::vector<std::uint64_t> forgets;
     std::vector<relay_stream_closed> closed;
     relay_stream_host_admit host_admit;
+    relay_stream_host_forget host_forget;
     relay_stream_on_closed on_closed;
   };
   std::vector<ask> asks;
+  std::vector<std::uint64_t> forgets;
   std::vector<relay_stream_closed> closed;
 
   explicit impl(relay_streams &s) : self(s) {}
@@ -321,16 +330,19 @@ struct relay_streams::impl {
   mail take_mail() {
     mail m;
     m.asks.swap(asks);
+    m.forgets.swap(forgets);
     m.closed.swap(closed);
     if (!m.asks.empty())
       m.host_admit = host_admit;
+    if (!m.forgets.empty())
+      m.host_forget = host_forget;
     if (!m.closed.empty())
       m.on_closed = on_closed;
     return m;
   }
 
-  // Without the lock: ask the host about each open, and tell it of each close. A hook that throws
-  // refuses its open.
+  // Without the lock: ask the host about each open, tell it which tickets it need not answer, and
+  // tell it of each close. A hook that throws refuses its open.
   void deliver(mail &m) {
     for (ask &a : m.asks) {
       a.request.meta = &a.meta;
@@ -352,6 +364,14 @@ struct relay_streams::impl {
         self.answer_admit(a.ticket, no);
       }
     }
+    for (const std::uint64_t t : m.forgets) {
+      try {
+        if (m.host_forget)
+          m.host_forget(t);
+      } catch (...) {
+        // nothing waits on the ticket here either way
+      }
+    }
     for (const relay_stream_closed &c : m.closed) {
       try {
         if (m.on_closed)
@@ -370,7 +390,7 @@ struct relay_streams::impl {
   }
 
   // Queue F on L. PAYLOAD (data bytes) is counted on S's meter while it is queued.
-  void send(relay_stream_link &l, relay_stream_frame &&f, const stream_rec *s = nullptr,
+  void send(relay_stream_link &l, relay_stream_frame &&f, stream_rec *s = nullptr,
             std::uint64_t payload = 0) {
     relay_stream_link::item it;
     it.cost = relay_stream_link::cost_of(f);
@@ -385,8 +405,10 @@ struct relay_streams::impl {
       raise_to(self._peak_queued, q);
     }
     std::shared_ptr<relay_stream_meter> meter = it.meter;
-    if (!l.push(std::move(it)) && meter)
+    if (!l.push(std::move(it)) && meter) {
       meter->queued.fetch_sub(payload, std::memory_order_relaxed);
+      s->lost += payload;
+    }
   }
 
   // Answer an open on L with a close, without a stream.
@@ -408,15 +430,14 @@ struct relay_streams::impl {
     if (auto r = links.find(s->receiver); r != links.end() && r->second.streams.erase(s->id) > 0)
       --r->second.in;
     s->closed = true;
-    if (!keep_data)
-      s->receiver->drop(s->meter);
+    const std::uint64_t dropped = keep_data ? 0 : s->receiver->drop(s->meter);
     if (on_closed) {
       relay_stream_closed c;
       c.stream_id = s->id;
       c.room = s->room;
       c.from_pid = s->from_pid;
       c.to_pid = s->to_pid;
-      c.bytes = s->sent;
+      c.bytes = s->sent - (std::min)(s->sent, s->lost + dropped);
       c.code = code;
       c.reason = reason;
       c.age_s = static_cast<double>(steady_now_ns() - s->opened_ns) * 1e-9;
@@ -510,25 +531,8 @@ struct relay_streams::impl {
                     std::to_string(limits.streams_out) + " streams open already");
     if (f.to_pid.empty() || f.to_pid == pid)
       return refuse(link, id, relay_stream_code::refused, "no one to send to");
-    if (admit) {
-      relay_stream_request req;
-      req.room = f.room;
-      req.from_pid = pid;
-      req.to_pid = f.to_pid;
-      req.from_principal = principal;
-      req.meta = &f.meta;
-      std::string why;
-      relay_stream_code verdict = relay_stream_code::refused;
-      try {
-        verdict = admit(req, why);
-      } catch (const std::exception &e) {
-        why = e.what();
-      }
-      if (verdict != relay_stream_code::none)
-        return refuse(link, id,
-                      verdict == relay_stream_code::limit ? verdict : relay_stream_code::refused,
-                      why.empty() ? std::string("not admitted") : why);
-    }
+    if (!admitted(link, pid, principal, f))
+      return;
     f.max_chunk = max_chunk;
     if (!host_admit)
       return forward_open(link, pid, std::move(f), 0);
@@ -550,9 +554,37 @@ struct relay_streams::impl {
     pending_open p;
     p.link = &link;
     p.pid = pid;
+    p.principal = principal;
     p.frame = std::move(f);
     p.asked_ns = steady_now_ns();
     pending.emplace(ticket, std::move(p));
+  }
+
+  // Whether the admit hook lets the open F from LINK (PID, PRINCIPAL) through; if not, the opener
+  // is answered.
+  bool admitted(relay_stream_link &link, const std::string &pid, const std::string &principal,
+                const relay_stream_frame &f) {
+    if (!admit)
+      return true;
+    relay_stream_request req;
+    req.room = f.room;
+    req.from_pid = pid;
+    req.to_pid = f.to_pid;
+    req.from_principal = principal;
+    req.meta = &f.meta;
+    std::string why;
+    relay_stream_code verdict = relay_stream_code::refused;
+    try {
+      verdict = admit(req, why);
+    } catch (const std::exception &e) {
+      why = e.what();
+    }
+    if (verdict == relay_stream_code::none)
+      return true;
+    refuse(link, f.stream_id,
+           verdict == relay_stream_code::limit ? verdict : relay_stream_code::refused,
+           why.empty() ? std::string("not admitted") : why);
+    return false;
   }
 
   // Forward the open F from LINK (whose pid is PID, its max_chunk settled) to its receiver, as a
@@ -592,8 +624,9 @@ struct relay_streams::impl {
     check_queue(*to);
   }
 
-  // The host's VERDICT on the open TICKET names: forward it or refuse it. False when no open
-  // waits on it.
+  // The host's VERDICT on the open TICKET names: forward it or refuse it. A yes goes through the
+  // admit hook again, since the roster may have changed while the open waited. False when no
+  // open waits on it.
   bool answer(std::uint64_t ticket, const relay_stream_verdict &verdict) {
     const auto it = pending.find(ticket);
     if (it == pending.end())
@@ -609,14 +642,18 @@ struct relay_streams::impl {
              verdict.reason.empty() ? std::string("not admitted") : verdict.reason);
       return true;
     }
-    forward_open(*p.link, p.pid, std::move(p.frame), verdict.rate);
+    if (admitted(*p.link, p.pid, p.principal, p.frame))
+      forward_open(*p.link, p.pid, std::move(p.frame), verdict.rate);
     return true;
   }
 
-  // The opens LINK made that wait on the host: forgotten (their tickets answer nothing).
+  // The opens LINK made that wait on the host: forgotten (their tickets answer nothing, and the
+  // host is told).
   void drop_pending(link_rec &l) {
-    for (const auto &e : l.pending)
+    for (const auto &e : l.pending) {
       pending.erase(e.second);
+      forgets.push_back(e.second);
+    }
     l.pending.clear();
   }
 
@@ -634,6 +671,7 @@ struct relay_streams::impl {
       const auto p = me->second.pending.find(f.stream_id);
       if (p != me->second.pending.end() && f.type == relay_stream_frame::kind::close) {
         pending.erase(p->second);
+        forgets.push_back(p->second);
         me->second.pending.erase(p);
       }
       return;
@@ -732,9 +770,10 @@ void relay_streams::set_admit(relay_stream_admit admit) {
   _impl->admit = std::move(admit);
 }
 
-void relay_streams::set_host_admit(relay_stream_host_admit hook) {
+void relay_streams::set_host_admit(relay_stream_host_admit hook, relay_stream_host_forget forget) {
   std::lock_guard<std::mutex> lk(_impl->mu);
   _impl->host_admit = std::move(hook);
+  _impl->host_forget = std::move(forget);
 }
 
 bool relay_streams::answer_admit(std::uint64_t ticket, const relay_stream_verdict &verdict) {
@@ -842,8 +881,10 @@ std::size_t relay_streams::sweep() {
     relay_stream_verdict no;
     no.code = relay_stream_code::refused;
     no.reason = "the relay did not decide in " + duration_text(_impl->limits.admit_timeout);
-    for (const std::uint64_t t : late)
+    for (const std::uint64_t t : late) {
       _impl->answer(t, no);
+      _impl->forgets.push_back(t);
+    }
     n += late.size();
     // The credit capped streams may have now.
     for (const auto &s : capped) {

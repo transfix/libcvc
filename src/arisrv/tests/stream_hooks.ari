@@ -3,12 +3,14 @@
 # (--role sender) and Bob (--role receiver), through src/arisrv/tests/relay_pair.py, against
 # arisrvx running src/arisrv/tests/stream_hooks.py. Both join the room.
 #
-#   sender    finds Bob in the roster and opens a stream to him with a tag the program refuses,
-#             "no-such-offer", and no retry, and checks the refusal and the program's reason
-#             (while the relay's roster lags Bob's join the roster refuses it first: it tries
-#             again). Then it opens one with the tag the program admits, "offer-1", sends 1 MiB as
-#             credit allows (the program caps the stream's rate, so this takes about a second),
-#             closes it `done` and waits until its transport has written every frame.
+#   sender    finds Bob in the roster and opens streams to him with the tags the program refuses
+#             (t-cases), one at a time and with no retry, and checks each refusal and its reason:
+#             the program's own, or, where the program failed (it raised, answered wrong or ran
+#             past --auth-timeout), that it could not judge it. While the relay's roster lags Bob's
+#             join the roster refuses an open first: it tries again. Then it opens one with the tag
+#             the program admits, "offer-1", sends 1 MiB as credit allows (the program caps the
+#             stream's rate, so this takes about a second), closes it `done` and waits until its
+#             transport has written every frame.
 #   receiver  takes the one offer that reaches it, accepts it with a 256 KiB window, reads to the
 #             end, and checks the sender, the tag, the length and the hash
 #
@@ -32,6 +34,15 @@ functions: |
     (for p (room-roster (state-get "conf.room"))
       (if (= (get-attr p "name") name) (set found (get-attr p "pid")) #f))
     found)
+  ; The tags the program refuses (stream_hooks.py), each with the reason the opener is given.
+  (defun t-cases ()
+    (set failed "the relay's program could not judge it")
+    (list (list "no-such-offer" "no offer no-such-offer")
+          (list "reason-only" "a dict without allow refuses")
+          (list "raise" failed)
+          (list "raise-async" failed)
+          (list "bad-answer" failed)
+          (list "slow" failed)))
   ; N bytes that are not all alike: 64 KiB of a pattern, repeated.
   (defun t-data (n)
     (set block (string.encode "0123456789abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ+"))
@@ -60,21 +71,26 @@ on_tick: |
   (if (and (= (state-get "t.phase") "find") (not (= (t-pid (state-get "args.peer")) "")))
       (begin
         (state-set "t.next" 0)
+        (state-set "t.i" 0)
         (t-phase "refused")))
-  ; A tag the program refuses, with no retry. While the relay's roster lags Bob's join, the roster
-  ; refuses it before the program is asked: once more, 15 frames on.
+  ; The tags the program refuses, one a tick, with no retry. While the relay's roster lags Bob's
+  ; join, the roster refuses an open before the program is asked: once more, 15 frames on.
   (if (and (= (state-get "t.phase") "refused")
            (>= (int (state-get "t.frames")) (int (state-get "t.next"))))
-      (let ((m (try (begin (room-stream-open (t-pid (state-get "args.peer")) nil
-                                             (dict "tag" "no-such-offer" "retry" #f))
+      (let ((c (nth (t-cases) (int (state-get "t.i")))))
+        (set m (try (begin (room-stream-open (t-pid (state-get "args.peer")) nil
+                                             (dict "tag" (nth c 0) "retry" #f))
                            "opened")
-                    (catch (RuntimeError e) (list (get-attr e "code") (get-attr e "reason"))))))
+                    (catch (RuntimeError e) (list (get-attr e "code") (get-attr e "reason")))))
         (if (= m (list "refused" "both ends must be joined in the room"))
             (state-set "t.next" (+ 15 (int (state-get "t.frames"))))
             (begin
-              (assert (= m (list "refused" "no offer no-such-offer")) m)
-              (t-say "refused, with the program's reason")
-              (t-phase "open")))))
+              (assert (= m (list "refused" (nth c 1))) (list (nth c 0) m))
+              (t-say (str-concat "refused " (nth c 0) ": " (nth c 1)))
+              (state-set "t.i" (+ 1 (int (state-get "t.i"))))
+              (if (= (int (state-get "t.i")) (length (t-cases)))
+                  (t-phase "open")
+                  #f)))))
   (if (= (state-get "t.phase") "open")
       (begin
         (set data (t-data (int (state-get "args.bytes"))))

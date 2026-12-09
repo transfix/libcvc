@@ -250,11 +250,15 @@ did not settle:
   with a ticket. The open waits in the table, holding its id and its place among its opener's
   streams, until `answer_admit(ticket, verdict)` comes, from any thread. An opener's close or its
   connection going takes it back. One unanswered after `relay_stream_limits::admit_timeout` is
-  refused at the next sweep.
+  refused at the next sweep. The table tells the host of each ticket it gave up on (the optional
+  forget hook), so arisrvx lets go of the answer it was waiting for. A yes goes through the admit
+  hook (the roster) again before the open is forwarded.
 - **In arisrvx** the ask is a `stream_admit` event to the script thread, `[principal id, from pid,
   to pid, tag]`. The relay reads the tag from the open's meta (`parse_stream_meta`). The answer is
-  `_arihost.stream_verdict`, and the timeout is `--auth-timeout` plus a second. Both hooks' events
-  are lists of str, so they need no pycvc. Without the hooks the roster decides, as in stock arisrv.
+  `_arihost.stream_verdict`, and the timeout is `--auth-timeout` plus a second. A dict admits only
+  with `"allow": True`, and `rate` is checked to be at most 2**40 (an int past 2**64 cannot wrap
+  to 0, no cap). Both hooks' events are lists of str, so they need no pycvc. Without the hooks the
+  roster decides, as in stock arisrv.
 - **A refusal** is the relay's: `refused` (or `limit`) with `by_relay` set and the program's reason.
   So the client's one retry asks the program again, unless the open was made with `retry #f`.
 - **The cap is per stream**, not per sender as §1.5's table has it. The relay holds back the
@@ -262,15 +266,21 @@ did not settle:
   once. The sweep (every 50 ms) and each credit and data frame pass on what has come due. So the
   opener cannot send faster, and the relay never queues more than the window. A credit that
   carries the X9 handshake goes whole, since it is the room for the opener's first message, and
-  the cap counts it. Data past the credit passed on is `flow`, as before.
+  the cap counts it. So a cap delays an encrypted stream's start by about 4 KiB over the rate.
+  Below about 80 bytes a second that outlasts the opener's wait (about 50 s), and the open fails.
+  Data past the credit passed on is `flow`, as before.
 - **`@stream_closed`** gets the stream's handle (`rs:` and its id in hex, as the ends name it), the
-  data bytes the opener sent (as they crossed the relay, encrypted with their overhead) and the
-  close code. `relay_streams::set_on_closed` reports each forwarded stream once, outside the lock;
+  data bytes the relay passed on to the receiver (encrypted, with their overhead) and the close
+  code. A close other than the opener's own drops what was still queued for the receiver, and
+  those bytes are not counted (`relay_stream_link::drop` returns them). `relay_streams::set_on_closed` reports each forwarded stream once, outside the lock;
   an open refused, or taken back while it waited, is not a stream.
 - **Tests:** relay_streams_test (the table's hook path: the ask after the roster, waiting, the
-  verdicts, the timeout, the opener taking an open back, the closes, and the cap), and the
-  arisrvx_stream_hooks_{grpc,ws} ctests (two arigl clients, a program that refuses one tag and
-  admits another at 512 KiB/s, and its @stream_closed checking the bytes and the pacing).
+  verdicts, the timeout, the opener taking an open back, the forget hook, the roster again after
+  the wait, the closes and their bytes, and the cap), and the arisrvx_stream_hooks_{grpc,ws}
+  ctests. In those, two arigl clients run against a program that refuses six tags (with a
+  reason, a dict without allow, a raise, a raise after an await, a wrong answer, an answer past
+  `--auth-timeout`) and admits another at 512 KiB/s. Its @stream_closed checks the bytes and the
+  pacing.
 
 ## 4. Phases
 

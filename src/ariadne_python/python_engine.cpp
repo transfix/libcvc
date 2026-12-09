@@ -1086,21 +1086,30 @@ PyObject *arihost_answer_error(PyObject *self, PyObject *args) {
 }
 
 // stream_verdict(id, admit, rate, reason): @host.stream_admit's answer to a "stream_admit" event,
-// as [admit, rate, reason] (no pycvc). False when nothing waits for it any more.
+// as [admit, rate, reason] (no pycvc). `rate` is an int from 0 (no cap) to 2**40 bytes a second;
+// anything else raises (an int past 2**64 must not wrap to 0, no cap). False when nothing waits
+// for it any more.
 PyObject *arihost_stream_verdict(PyObject *self, PyObject *args) {
-  unsigned long long id = 0, rate = 0;
+  constexpr unsigned long long kRateMax = 1ull << 40;
+  unsigned long long id = 0;
   int admit = 0;
+  PyObject *rate_arg = nullptr;
   const char *reason = "";
   Py_ssize_t len = 0;
-  if (!PyArg_ParseTuple(args, "KpKs#", &id, &admit, &rate, &reason, &len))
+  if (!PyArg_ParseTuple(args, "KpO!s#", &id, &admit, &PyLong_Type, &rate_arg, &reason, &len))
     return nullptr;
+  const unsigned long long rate = PyLong_AsUnsignedLongLong(rate_arg);
+  if (PyErr_Occurred())
+    return nullptr; // negative, or past 2**64
+  if (rate > kRateMax) {
+    PyErr_SetString(PyExc_ValueError, "stream_verdict: rate is at most 2**40 bytes a second");
+    return nullptr;
+  }
   ServerLink *link = server_link(self);
   if (!link)
     return nullptr;
   const se::value_t verdict =
-      se::make_list({se::value_t(admit != 0),
-                     se::value_t(static_cast<std::int64_t>(
-                         (std::min)(rate, static_cast<unsigned long long>(INT64_MAX)))),
+      se::make_list({se::value_t(admit != 0), se::value_t(static_cast<std::int64_t>(rate)),
                      se::value_t(std::string(reason, static_cast<std::size_t>(len)))});
   return answer_with(link, id, true, verdict, std::string());
 }

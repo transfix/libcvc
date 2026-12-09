@@ -148,7 +148,8 @@ public:
   std::uint64_t queued_bytes() const;
   std::size_t queued_frames() const;
   // Drop the queued items counted on `meter` (one stream's data); their bytes leave the queue.
-  void drop(const std::shared_ptr<relay_stream_meter> &meter);
+  // Returns their payload: the stream's data that will not be written.
+  std::uint64_t drop(const std::shared_ptr<relay_stream_meter> &meter);
   // Drop the queue and take nothing more; pop() returns false from now on.
   void close();
   bool closed() const;
@@ -191,9 +192,13 @@ struct relay_stream_verdict {
 // check, without the table's lock, on the thread that handed the table the open. The host
 // answers once, then or later and from any thread, with relay_streams::answer_admit(ticket, ...).
 // Until it does the open waits: its id is taken and it counts among its opener's streams. One
-// unanswered after limits.admit_timeout is refused.
+// unanswered after limits.admit_timeout is refused. A yes forwards it only if the admit hook
+// still lets it through.
 using relay_stream_host_admit =
     std::function<void(std::uint64_t ticket, const relay_stream_request &request)>;
+// Told, without the lock, of each ticket the table gave up on unanswered (the open ran out of
+// time, or its opener closed it or went), so the host can let go of what waits for its answer.
+using relay_stream_host_forget = std::function<void(std::uint64_t ticket)>;
 
 // A stream that closed, as the table tells its host (arisrvx's @stream_closed). Each stream
 // the table forwarded closes once; an open it refused or that waited on the host is no stream.
@@ -202,7 +207,10 @@ struct relay_stream_closed {
   std::string room;
   std::string from_pid;
   std::string to_pid;
-  std::uint64_t bytes = 0; // data the opener sent, all of it forwarded
+  // The data the relay passed on to the receiver: what the opener sent, less what was still
+  // queued for the receiver when the stream closed any way but the opener's own close (which its
+  // data follows), and so dropped.
+  std::uint64_t bytes = 0;
   relay_stream_code code = relay_stream_code::none;
   std::string reason;
   double age_s = 0.0;
@@ -263,9 +271,10 @@ public:
   // Who may open a stream to whom (arisrv: both joined in its room). Unset admits any two pids
   // whose connections the transports find. Called under the table's lock.
   void set_admit(relay_stream_admit admit);
-  // The host's say on each open that admit let through (arisrvx: its program's @stream_admit).
-  // Unset, admit's yes is enough.
-  void set_host_admit(relay_stream_host_admit hook);
+  // The host's say on each open that admit let through (arisrvx: its program's @stream_admit),
+  // and what it is told of the tickets the table gave up on (FORGET may be unset). Unset, admit's
+  // yes is enough.
+  void set_host_admit(relay_stream_host_admit hook, relay_stream_host_forget forget = nullptr);
   // The host's answer to the open `ticket` named. False when no open waits on it: answered, out of
   // time, or closed or gone with its opener.
   bool answer_admit(std::uint64_t ticket, const relay_stream_verdict &verdict);

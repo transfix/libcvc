@@ -10536,7 +10536,7 @@ def admit(principal, from_pid, to_pid, tag):   # sync or async
     offer = offers.get(tag)                    # tag: the opener's room-stream-open "tag"
     if offer is None or (offer.holder, offer.downloader) != (from_pid, to_pid):
         return {"allow": False, "reason": "no such offer"}
-    return {"rate": 8 << 20}                   # admitted, at most 8 MiB a second
+    return {"allow": True, "rate": 8 << 20}    # admitted, at most 8 MiB a second
 
 @host.stream_closed
 def closed(stream_id, from_pid, to_pid, nbytes, code):
@@ -10545,28 +10545,37 @@ def closed(stream_id, from_pid, to_pid, nbytes, code):
 
 - **When it is asked.** Once the relay's own check has passed: both ends are joined in its room
   and connected, and the opener is within the relay's limits (`--stream-*`). The open waits for
-  the answer. The relay's other work goes on meanwhile.
+  the answer. The relay's other work goes on meanwhile. A yes goes through the relay's own check
+  again, since either end may have left the room while it waited.
 - **What it gets.**
   - `principal` is the opener's, as a call's `ctx.principal` is: the dict `host.authenticate`
     gave, or `{"id": from_pid, "roles": []}` without that hook.
   - `tag` is the plain admission tag the opener gave (`room-stream-open`'s `tag` option), `""`
     without one. Unlike `META`, it stays readable on an encrypted stream.
 - **The verdict.**
-  - `True`, or a dict, admits the stream. A dict's `rate` caps it at that many bytes a second.
-  - `False`, `None` or `{"allow": False, "reason": why}` refuses it. The opener's
-    `room-stream-open` raises with `code` `refused` and the `reason` (`the relay's program refused
-    it` without one). The receiver hears nothing.
+  - `True`, or `{"allow": True}`, admits the stream. A `rate` beside it caps the stream at that
+    many bytes a second, from 1 to 2**40 (0, or none, is no cap).
+  - `False`, `None` or `{"allow": False, "reason": why}` refuses it. So does a dict without
+    `"allow": True`: `{"reason": why}` refuses. The opener's `room-stream-open` raises with `code`
+    `refused` and the `reason` (`the relay's program refused it` without one). The receiver hears
+    nothing.
   - A hook that raises, answers anything else, or has no answer within `--auth-timeout` seconds
-    (5) refuses the stream, and the program logs why.
+    (5) refuses the stream with `the relay's program could not judge it`, and the program logs
+    why.
 - **The refusal is the relay's.** It is marked `by_relay`, so a client sends the open once more
   300 ms later, and the hook is asked again. Open with `(dict "retry" #f)` for a single answer.
 - **The cap.** The relay passes the receiver's credit on to the opener no faster than `rate`, a
   second's worth at once, so the opener sends no faster and the relay holds no more bytes. The
   credit that carries the encryption handshake goes whole, since it is the room for the opener's
-  first message.
+  first message, and it counts against the cap. So a low cap delays an encrypted stream's start
+  by about 4 KiB over the rate: a second at 4 KiB a second. Below about 80 bytes a second the
+  delay outlasts the opener's wait (about 50 s), and its open fails.
 - **`stream_closed`** hears each stream the relay carried as it ends:
   - `stream_id`: its handle, `rs:` and its id in hex, as both ends name it;
-  - `nbytes`: what crossed the relay, encrypted and so a little more than the plaintext;
+  - `nbytes`: the bytes the relay passed on to the receiver, encrypted and so a little more than
+    the plaintext. When a stream ends any way but the opener's `done`, what was still queued for
+    the receiver is dropped and not counted. After a `done` the queued bytes follow the close and
+    are counted;
   - `code`: `done`, `refused` (the receiver's, or no first credit in 30 s), `flow`, `gone`,
     `limit` or `error`.
   - An open that was refused, or that its opener took back while it waited, is not a stream.

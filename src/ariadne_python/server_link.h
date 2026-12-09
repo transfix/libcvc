@@ -84,8 +84,12 @@ public:
   };
   void post(Event event);
   void post(std::string kind) { post(Event{std::move(kind), 0, {}}); }
-  // next() returns false once the queue is closed and empty: the waker thread ends.
+  // next() returns false once the queue is closed and empty: the waker thread ends. close() also
+  // answers everything that waits (await_answer) with false.
   void close();
+  // Whether close() has been called: the program is ending, and an answer awaited from now on
+  // never comes unless the relay gives it (answer()).
+  bool closed() const;
   // Block until an event, then true with it; false once closed.
   bool next(Event &event);
 

@@ -1374,8 +1374,15 @@ int main(int argc, char **argv) {
         std::chrono::milliseconds(static_cast<long long>(authTimeout * 1000) + 1000);
     streams->set_limits(lim);
     const std::weak_ptr<cvc::relay_streams> table = streams;
+    // The answers the script thread owes, by the table's ticket, so a ticket the table gives up on
+    // (out of time, or its opener closed it or went) lets go of its wait.
+    struct admit_waits {
+      std::mutex mu;
+      std::map<std::uint64_t, std::uint64_t> ids; // ticket -> the ServerLink wait's id
+    };
+    const auto waits = std::make_shared<admit_waits>();
     streams->set_host_admit(
-        [&scriptLink, table](std::uint64_t ticket, const cvc::relay_stream_request &r) {
+        [&scriptLink, table, waits](std::uint64_t ticket, const cvc::relay_stream_request &r) {
           const std::shared_ptr<cvc::relay_streams> t = table.lock();
           if (!t)
             return;
@@ -1384,7 +1391,7 @@ int main(int argc, char **argv) {
             t->answer_admit(ticket, v);
             return;
           }
-          if (scriptLink.finished()) {
+          if (scriptLink.finished() || scriptLink.closed()) {
             v.code = cvc::relay_stream_code::refused;
             v.reason = "the relay's Python program has stopped";
             t->answer_admit(ticket, v);
@@ -1394,7 +1401,11 @@ int main(int argc, char **argv) {
           if (r.meta)
             cvc::ariadne::conference::parse_stream_meta(*r.meta, meta, tag);
           const std::uint64_t id = scriptLink.await_answer(
-              [table, ticket](bool ok, const se::value_t &value, const std::string &error) {
+              [table, waits, ticket](bool ok, const se::value_t &value, const std::string &error) {
+                {
+                  std::lock_guard<std::mutex> lk(waits->mu);
+                  waits->ids.erase(ticket);
+                }
                 const std::shared_ptr<cvc::relay_streams> t = table.lock();
                 if (!t)
                   return;
@@ -1417,10 +1428,34 @@ int main(int argc, char **argv) {
                 }
                 t->answer_admit(ticket, v);
               });
+          {
+            std::lock_guard<std::mutex> lk(waits->mu);
+            waits->ids[ticket] = id;
+          }
           scriptLink.post(cvc::ariadne::python::ServerLink::Event{
               "stream_admit", id,
               se::make_list({se::value_t(r.from_principal), se::value_t(r.from_pid),
                              se::value_t(r.to_pid), se::value_t(std::move(tag))})});
+          // The program may have ended since the check above: its close() answered the waits it
+          // found, and this one, made after, would wait for nothing. (answer() is once: a wait
+          // close() took answers nothing here.)
+          if (scriptLink.closed()) {
+            scriptLink.answer(id, false, se::value_t(), "the relay's Python program has stopped");
+            std::lock_guard<std::mutex> lk(waits->mu);
+            waits->ids.erase(ticket);
+          }
+        },
+        [&scriptLink, waits](std::uint64_t ticket) {
+          std::uint64_t id = 0;
+          {
+            std::lock_guard<std::mutex> lk(waits->mu);
+            const auto it = waits->ids.find(ticket);
+            if (it == waits->ids.end())
+              return;
+            id = it->second;
+            waits->ids.erase(it);
+          }
+          scriptLink.forget(id); // its answer, when it comes, is dropped
         });
     streams->set_on_closed([&scriptLink](const cvc::relay_stream_closed &c) {
       if (!scriptLink.hears_stream_closes() || scriptLink.finished())

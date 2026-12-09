@@ -80,17 +80,22 @@ struct table_fixture {
       table.link_gone(*l.second);
   }
 
-  // Record each question, leaving it unanswered.
+  // Record each question, leaving it unanswered, and each ticket the table gives up on.
   void ask_later() {
-    table.set_host_admit([this](std::uint64_t ticket, const relay_stream_request &r) {
-      std::lock_guard<std::mutex> lk(mu);
-      asked a;
-      a.ticket = ticket;
-      a.request = r;
-      a.meta = r.meta ? *r.meta : std::string();
-      a.request.meta = nullptr;
-      questions.push_back(std::move(a));
-    });
+    table.set_host_admit(
+        [this](std::uint64_t ticket, const relay_stream_request &r) {
+          std::lock_guard<std::mutex> lk(mu);
+          asked a;
+          a.ticket = ticket;
+          a.request = r;
+          a.meta = r.meta ? *r.meta : std::string();
+          a.request.meta = nullptr;
+          questions.push_back(std::move(a));
+        },
+        [this](std::uint64_t ticket) {
+          std::lock_guard<std::mutex> lk(mu);
+          forgotten.push_back(ticket);
+        });
   }
   std::vector<asked> asked_now() {
     std::lock_guard<std::mutex> lk(mu);
@@ -115,6 +120,7 @@ struct table_fixture {
 
   std::mutex mu;
   std::vector<asked> questions;
+  std::vector<std::uint64_t> forgotten;
   std::map<std::string, std::unique_ptr<mem_link>> links;
   cvc::relay_streams table;
 };
@@ -174,6 +180,34 @@ TEST(RelayStreamsHostTest, HostIsAskedAfterTheRosterAndTheOpenWaits) {
   EXPECT_EQ(T.table.total_opened(), 1u);
   EXPECT_FALSE(T.table.answer_admit(a.ticket, relay_stream_verdict())) << "answered already";
   EXPECT_TRUE(T.take("B").empty());
+  EXPECT_TRUE(T.forgotten.empty()) << "an answered ticket is not given up on";
+}
+
+// The roster is asked again when the host says yes: an end that left the room while the open
+// waited is refused as the roster refuses it.
+TEST(RelayStreamsHostTest, RosterIsAskedAgainAfterTheWait) {
+  table_fixture T;
+  bool b_left = false;
+  T.table.set_admit([&](const relay_stream_request &r, std::string &why) {
+    if (b_left && r.to_pid == "B") {
+      why = "both ends must be joined";
+      return relay_stream_code::refused;
+    }
+    return relay_stream_code::none;
+  });
+  T.ask_later();
+  T.link("B");
+  T.open(1);
+  ASSERT_EQ(T.asked_now().size(), 1u);
+  b_left = true;
+  EXPECT_TRUE(T.table.answer_admit(T.asked_now()[0].ticket, relay_stream_verdict()));
+  const auto a = T.take("A");
+  ASSERT_NE(only(a, frame_kind::close), nullptr);
+  EXPECT_EQ(a[0].code, relay_stream_code::refused);
+  EXPECT_EQ(a[0].reason, "both ends must be joined");
+  EXPECT_TRUE(a[0].by_relay);
+  EXPECT_TRUE(T.take("B").empty());
+  EXPECT_EQ(T.table.total_opened(), 0u);
 }
 
 // The host's refusal answers the opener as the relay's (by_relay, so a client may send it once
@@ -273,10 +307,12 @@ TEST(RelayStreamsHostTest, WaitingOpenEndsWithItsOpener) {
   EXPECT_EQ(T.table.pending_count(), 1u);
   const auto q = T.asked_now();
   ASSERT_EQ(q.size(), 2u);
+  EXPECT_EQ(T.forgotten, std::vector<std::uint64_t>{q[0].ticket}) << "the host is told";
   EXPECT_FALSE(T.table.answer_admit(q[0].ticket, relay_stream_verdict()));
 
   T.table.link_gone(T.link("A"));
   EXPECT_EQ(T.table.pending_count(), 0u);
+  EXPECT_EQ(T.forgotten, (std::vector<std::uint64_t>{q[0].ticket, q[1].ticket}));
   EXPECT_FALSE(T.table.answer_admit(q[1].ticket, relay_stream_verdict()));
   EXPECT_TRUE(T.take("B").empty()) << "the receiver hears of no open that waited";
   EXPECT_EQ(T.table.total_opened(), 0u);
@@ -300,6 +336,8 @@ TEST(RelayStreamsHostTest, UnansweredOpenIsRefusedAfterTheTimeout) {
   EXPECT_EQ(a[0].reason, "the relay did not decide in 50 ms");
   EXPECT_TRUE(a[0].by_relay);
   ASSERT_EQ(T.asked_now().size(), 1u);
+  EXPECT_EQ(T.forgotten, std::vector<std::uint64_t>{T.asked_now()[0].ticket})
+      << "the host is told it need not answer";
   EXPECT_FALSE(T.table.answer_admit(T.asked_now()[0].ticket, relay_stream_verdict()));
   EXPECT_TRUE(T.take("B").empty());
 }
@@ -352,6 +390,44 @@ TEST(RelayStreamsHostTest, ClosedHookHearsEachStreamOnce) {
   T.from("A", cvc::relay_stream_open(stream_id(5), "r", "D"));
   T.from("A", cvc::relay_stream_close(stream_id(5), relay_stream_code::done));
   EXPECT_EQ(closed.size(), 3u) << "an open taken back while it waited is no stream";
+}
+
+// A close's bytes are what reached the receiver's connection: data still queued for it when the
+// stream ends any way but the opener's own close is dropped and not counted, and so is data that
+// found its link closed. After the opener's `done` the queued data follows, and counts.
+TEST(RelayStreamsHostTest, ClosedHookCountsWhatReachedTheReceiver) {
+  table_fixture T;
+  std::vector<relay_stream_closed> closed;
+  T.table.set_on_closed([&](const relay_stream_closed &c) { closed.push_back(c); });
+  T.link("B");
+
+  T.open(1);
+  T.from("B", cvc::relay_stream_credit(stream_id(1), 1000));
+  T.from("A", cvc::relay_stream_data(stream_id(1), 0, std::string(300, 'a')));
+  T.take("B"); // written: the open and the 300
+  T.from("A", cvc::relay_stream_data(stream_id(1), 1, std::string(200, 'b'))); // still queued
+  T.from("B", cvc::relay_stream_close(stream_id(1), relay_stream_code::error, "bad bytes"));
+  ASSERT_EQ(closed.size(), 1u);
+  EXPECT_EQ(closed[0].code, relay_stream_code::error);
+  EXPECT_EQ(closed[0].bytes, 300u) << "the 200 still queued were dropped";
+
+  T.open(2);
+  T.from("B", cvc::relay_stream_credit(stream_id(2), 1000));
+  T.from("A", cvc::relay_stream_data(stream_id(2), 0, std::string(100, 'c')));
+  T.from("A", cvc::relay_stream_close(stream_id(2), relay_stream_code::done));
+  ASSERT_EQ(closed.size(), 2u);
+  EXPECT_EQ(closed[1].bytes, 100u) << "a done's queued data follows it";
+
+  T.open(3);
+  T.from("B", cvc::relay_stream_credit(stream_id(3), 1000));
+  T.from("A", cvc::relay_stream_data(stream_id(3), 0, std::string(50, 'd')));
+  T.take("B");
+  T.link("B").close(); // its connection is ending: nothing more is queued for it
+  T.from("A", cvc::relay_stream_data(stream_id(3), 1, std::string(70, 'e')));
+  T.table.link_gone(T.link("B"));
+  ASSERT_EQ(closed.size(), 3u);
+  EXPECT_EQ(closed[2].code, relay_stream_code::gone);
+  EXPECT_EQ(closed[2].bytes, 50u) << "data that found the link closed never reached it";
 }
 
 // The host's cap holds back the receiver's credit and passes it on to the opener no faster than the
