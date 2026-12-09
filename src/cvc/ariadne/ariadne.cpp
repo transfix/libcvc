@@ -3128,6 +3128,7 @@ struct Runtime::Impl {
     std::unique_ptr<std::optional<Widget>> inst; // Instances, TableRows: the instance drawn now
     std::vector<std::string> keys;    // Instances: the children's names (repeat: {children: key})
     std::string path, path2;          // Container: tracks, columns; Node(Window): its open path
+    std::string fit_path;             // Container: a table that fills its window, tree.<id>.fit
     const MenuEvent *outer = nullptr; // ContextMenu: the menu event it took the place of
     // Children: these in place of w's children (what a contributes: adds, ARIADNE_SHELL.md 4.7)
     const std::vector<Widget> *list = nullptr;
@@ -4541,6 +4542,11 @@ void Runtime::Impl::step_walk() {
         if (!cur.empty())
           write<std::string>(app, f.path2, format_tracks(cur));
       }
+      // A table that fills its window: how many rows fit it, for the document's page (the write
+      // fires its observers only when the count changes).
+      if (!f.fit_path.empty())
+        if (const int fit = b.grid_fit_rows(); fit >= 0)
+          write<int>(app, f.fit_path, fit);
     }
     if (f.scoped)
       scope_stack.pop_back();
@@ -4897,6 +4903,8 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   after.w = &w;
   after.grid = true;
   after.path2 = std::move(columns_path);
+  if (w.layout.fill)
+    after.fit_path = resolve("tree." + id + ".fit");
   walk_.push_back(std::move(after));
   WalkFrame rows; // first: the rows
   rows.op = WalkFrame::Op::TableRows;
