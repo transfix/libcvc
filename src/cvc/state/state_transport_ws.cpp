@@ -1102,9 +1102,15 @@ bool state_transport_ws::connect_to_peer(const std::string &url,
     websocket::response_type res;
     conn->ws->handshake(res, host, target.empty() ? std::string("/") : target, ec);
     if (ec) {
-      if (res.result() == http::status::unauthorized)
-        std::fprintf(stderr, "cvc: ws: %s refused the connection: room token missing or wrong\n",
-                     url.c_str());
+      if (res.result() == http::status::unauthorized) {
+        // Its body says why: a call token's refusal (state_call_gate.h) is the reason itself.
+        std::string why = res.body();
+        while (!why.empty() && std::isspace(static_cast<unsigned char>(why.back())))
+          why.pop_back();
+        note_refusal(why);
+        std::fprintf(stderr, "cvc: ws: %s refused the connection: %s\n", url.c_str(),
+                     why.empty() ? "room token missing or wrong" : why.c_str());
+      }
       return false;
     }
   } catch (const std::exception &) {
@@ -1129,8 +1135,14 @@ void state_transport_ws::read_loop(std::shared_ptr<connection> conn) {
     beast::error_code ec;
     buffer.clear();
     conn->ws->read(buffer, ec);
-    if (ec)
+    if (ec) {
+      // A relay that closed a dialed connection with a reason (a call's refusal) says it.
+      if (ec == websocket::error::closed && !conn->accepted) {
+        const auto &r = conn->ws->reason().reason;
+        note_refusal(std::string(r.data(), r.size()));
+      }
       break; // peer closed, or socket closed by stop()
+    }
     std::string bytes = beast::buffers_to_string(buffer.data());
     deliver_inbound(conn.get(), bytes.data(), bytes.size());
   }
@@ -1224,10 +1236,12 @@ bool em_ws_on_message(int, const EmscriptenWebSocketMessageEvent *e, void *ud) {
     c->owner->deliver_inbound(c, e->data, e->numBytes);
   return true;
 }
-bool em_ws_on_close(int, const EmscriptenWebSocketCloseEvent *, void *ud) {
+bool em_ws_on_close(int, const EmscriptenWebSocketCloseEvent *e, void *ud) {
   auto *c = static_cast<state_transport_ws::connection *>(ud);
   c->open = false;
   c->alive.store(false);
+  if (e && c->owner)
+    c->owner->note_refusal(std::string(e->reason, strnlen(e->reason, sizeof(e->reason))));
   return true;
 }
 bool em_ws_on_error(int, const EmscriptenWebSocketErrorEvent *, void *ud) {
@@ -2249,6 +2263,18 @@ state_transport_ws::scope_for(const connection &c) const {
 void state_transport_ws::set_call_gate(std::shared_ptr<state_call_gate> gate) {
   std::lock_guard<std::mutex> lk(_inbound_gate_mu);
   _call_gate = std::move(gate);
+}
+
+void state_transport_ws::note_refusal(std::string why) {
+  if (why.empty())
+    return;
+  std::lock_guard<std::mutex> lk(_refusal_mu);
+  _refusal = std::move(why);
+}
+
+std::string state_transport_ws::refusal() const {
+  std::lock_guard<std::mutex> lk(_refusal_mu);
+  return _refusal;
 }
 
 std::shared_ptr<state_call_gate> state_transport_ws::call_gate() const {

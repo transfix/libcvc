@@ -1,0 +1,78 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+#ifndef __CVC_ARIADNE_CONFERENCE_RELAY_LINKS_H__
+#define __CVC_ARIADNE_CONFERENCE_RELAY_LINKS_H__
+
+// Relay links a document opens while it runs (docs/roadmap/ARIADNE_CALLS.md §3.1, CR2). A call's
+// relay URL and token come from TX.WTF as the user accepts the call, so the document opens the
+// link itself, beside the relay its relay: block joined. Every host that joins relays has them
+// (attach_relay): ari, arigl and arigl-web.
+//
+//   (relay-device-key URL)                this device's public key for the relay at URL, the key
+//                                         its device proof shows there, in base64url, without
+//                                         connecting. The app sends it to TX.WTF as it accepts a
+//                                         call, and TX.WTF names it in the call's token (dk).
+//   (relay-open URL OPTS)                 opens a link to the relay at URL and returns its handle,
+//                                         "rl1", "rl2", ... OPTS is a dict:
+//                                           call   a call token, sent as cvc-call.<jwt>. The room
+//                                                  is call-<call>, and the link is one connection:
+//                                                  refused or lost, it has ended (a new one needs a
+//                                                  new token).
+//                                           token  a room token, and room its room (standup).
+//                                           name   the start of its participant id (call, link).
+//   (relay-close H)                       closes the link; #t when it was open.
+//   (device-sign-challenge URL CHALLENGE) signs a TX.WTF instance's guest challenge with this
+//                                         device's key for URL, the instance's base URL, and
+//                                         returns {key, signature} in base64url. The signed
+//                                         bytes are "txwtf-guest-v1", a NUL, URL, a NUL and
+//                                         CHALLENGE (the text TX.WTF sent), built here, so a
+//                                         document can't sign anything else with the device's
+//                                         key (cy-pca/txwtf CALLS_AND_GUESTS.md §1).
+//
+// A link's status is under the document's root, at relays.<H>:
+//   state  connecting, joined (a call's link once the relay has written it into its room), ended
+//          or closed
+//   error  why it ended or is not joined: the relay's reason (a call's expired, full or refused),
+//          or what went wrong
+//   pid    its participant id, which the relay binds to it
+//   room   its room
+// With more than one link, each sends only its own participant's subtree to its relay.
+//
+// A sandboxed application (file:, remote:) calls these only where its shell entry grants them by
+// name (sandbox.h, SH12).
+
+#include <memory>
+#include <string>
+
+namespace cvc {
+class app;
+namespace ariadne {
+class AppRuntime;
+namespace conference {
+
+class relay_session;
+
+// The verbs above on `app`, and a frame hook on `rt` that keeps each link and writes its status.
+// HOST is the session of the document's relay: block (attach_relay's), narrowed to its own
+// participant once a link opens. The links close as `rt` goes.
+void attach_relay_links(cvc::app &app, AppRuntime &rt, std::weak_ptr<relay_session> host);
+
+// The session of run-time link HANDLE on `app`; null for none (closed, or never opened).
+std::shared_ptr<relay_session> relay_link(cvc::app &app, const std::string &handle);
+
+// The bytes device-sign-challenge signs for the instance at URL.
+std::string guest_challenge_message(const std::string &url, const std::string &challenge);
+
+} // namespace conference
+} // namespace ariadne
+} // namespace cvc
+
+#endif // __CVC_ARIADNE_CONFERENCE_RELAY_LINKS_H__

@@ -697,9 +697,16 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   if(CVC_ENABLE_WS AND Python3_EXECUTABLE)
     add_executable(arisrv_calls_e2e tests/calls_e2e.cpp)
     target_link_libraries(arisrv_calls_e2e PRIVATE cvc)
+    # With ari, an ari document then opens call links itself (CR2, ARIADNE_CALLS.md §3.1):
+    # tests/relay_links_client.ari.
+    set(_calls_ari)
+    if(TARGET ari)
+      set(_calls_ari --ari $<TARGET_FILE:ari> --ari-doc "${_srv_tests}/relay_links_client.ari")
+    endif()
     add_test(NAME arisrv_calls
              COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/calls_e2e.py"
-                     --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arisrv_calls_e2e>)
+                     --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arisrv_calls_e2e>
+                     ${_calls_ari})
     set_tests_properties(arisrv_calls PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
     # With --call-keys, call-* names the call rooms: a main room of that name is refused.
     # tests/call_keys.json is the test-only key of the TX.WTF interop vector.

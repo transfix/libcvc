@@ -1,0 +1,90 @@
+# The client for ctest arisrv_calls (docs/roadmap/ARIADNE_CALLS.md §3.1, CR2): an ari document
+# joined to stock arisrv's main room by its relay: link (--relay), which opens a call's link itself
+# at run time with tokens calls_e2e.py minted for this device (CVC_DEVICE_KEY) and passed with
+# --set: calls.url (the relay's URL the call link dials), calls.dk (this device's key for it),
+# calls.token and calls.token2 (two calls' tokens), calls.late (an expired one) and calls.room
+# (the relay's main room). It also posts to the main room's chat without a room-join (#1655).
+meta: { name: call links at run time, min_libcvc: 4.0.15 }
+tests:
+  a_the_verbs_are_there: |
+    (assert (has? "relay-open") "relay-open")
+    (assert (has? "relay-close") "relay-close")
+    (assert (has? "relay-device-key") "relay-device-key")
+    (assert (has? "device-sign-challenge") "device-sign-challenge")
+    (assert (has? "room-join") "room-join, on a relay: document (#1655)")
+    (assert (has? "chat-post") "chat-post")
+  b_the_device_key_is_the_tokens: |
+    (assert (= (relay-device-key (state-get "calls.url")) (state-get "calls.dk"))
+            (relay-device-key (state-get "calls.url")))
+    (assert (not (= (relay-device-key "ws://elsewhere:1") (state-get "calls.dk")))
+            "a key for each relay")
+  c_a_call_link_joins_its_room: |
+    (while (not (= (state-get "relay.status") "joined")) (sleep 0.05))
+    (let ((h (relay-open (state-get "calls.url") (dict "call" (state-get "calls.token")))))
+      (state-set "t.h" h)
+      (assert (= h "rl1") h)
+      (begin (set n 0)
+        (while (and (< n 400) (not (= (state-get (str-concat "relays." h ".state")) "joined")))
+          (sleep 0.05)
+          (set n (+ n 1))))
+      (assert (= (state-get (str-concat "relays." h ".state")) "joined")
+              (state-get (str-concat "relays." h ".error")))
+      (assert (= (state-get (str-concat "relays." h ".room")) "call-cr2call1"))
+      (let ((pid (state-get (str-concat "relays." h ".pid")))
+            (r (room-roster h)))
+        (assert (string.starts-with pid "call") pid)
+        (assert (= (length r) 1) r)
+        (assert (= (get-attr (nth r 0) "pid") pid) r)
+        (assert (= (get-attr (nth r 0) "name") "n77") "the relay names it from its token")))
+  d_room_join_on_a_call_link_takes_the_relays_join: |
+    (let ((j (room-join (state-get "t.h") "")))
+      (assert (get-attr j "ok") j)
+      (assert (= (get-attr j "room") "call-cr2call1") j)
+      (assert (= (get-attr j "pid") (state-get "relays.rl1.pid")) j)
+      (let ((r (room-roster (state-get "t.h"))))
+        (assert (= (length r) 1) r)
+        (assert (= (get-attr (nth r 0) "pid") (state-get "relays.rl1.pid")) r)))
+  e_the_main_rooms_chat_without_a_room_join: |
+    (let ((p (chat-post (state-get "calls.room") "hello from a relay: document")))
+      (assert (get-attr p "ok") p))
+    (begin (set n 0)
+      (while (and (< n 50) (= (length (chat-messages (state-get "calls.room"))) 0))
+        (chat-info (state-get "calls.room"))
+        (sleep 0.2)
+        (set n (+ n 1))))
+    (let ((m (chat-messages (state-get "calls.room"))))
+      (assert (> (length m) 0) m)
+      (assert (= (get-attr (nth m (- (length m) 1)) "text") "hello from a relay: document") m))
+  f_relay_close_closes_it: |
+    (assert (relay-close (state-get "t.h")))
+    (assert (= (state-get "relays.rl1.state") "closed"))
+    (assert (not (relay-close (state-get "t.h"))) "once")
+  g_an_expired_token_ends_its_link: |
+    (let ((h (relay-open (state-get "calls.url") (dict "call" (state-get "calls.late")))))
+      (begin (set n 0)
+        (while (and (< n 200) (not (= (state-get (str-concat "relays." h ".state")) "ended")))
+          (sleep 0.05)
+          (set n (+ n 1))))
+      (assert (= (state-get (str-concat "relays." h ".state")) "ended"))
+      (assert (= (state-get (str-concat "relays." h ".error")) "expired")
+              (state-get (str-concat "relays." h ".error"))))
+  h_another_call_with_its_own_token: |
+    (let ((h (relay-open (state-get "calls.url") (dict "call" (state-get "calls.token2")))))
+      (begin (set n 0)
+        (while (and (< n 400) (not (= (state-get (str-concat "relays." h ".state")) "joined")))
+          (sleep 0.05)
+          (set n (+ n 1))))
+      (assert (= (state-get (str-concat "relays." h ".state")) "joined")
+              (state-get (str-concat "relays." h ".error")))
+      (assert (= (state-get (str-concat "relays." h ".room")) "call-cr2call2"))
+      (relay-close h))
+  i_a_guest_challenge_is_signed_with_the_instances_key: |
+    (let ((s (device-sign-challenge "https://txwtf.test" "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")))
+      (assert (= (get-attr s "key") (relay-device-key "https://txwtf.test")) s)
+      (assert (= (string.length (get-attr s "signature")) 86) s))
+  j_bad_options_are_refused: |
+    (assert (= (try (begin (relay-open (state-get "calls.url") (dict "call" "not-a-token")) "no error")
+                    (catch (ValueError e) "ValueError"))
+               "ValueError"))
+    (assert (= (try (begin (relay-open "") "no error") (catch (ValueError e) "ValueError"))
+               "ValueError"))

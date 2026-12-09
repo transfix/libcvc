@@ -14,6 +14,7 @@
 // call_rooms_relay_test.cpp; stock arisrv's is the arisrv_calls ctest.
 
 #include <cvc/ariadne/conference/call_rooms.h>
+#include <cvc/ariadne/conference/relay_links.h>
 #include <cvc/ariadne/conference/room_write_gate.h>
 #include <cvc/core/app.h>
 #include <cvc/net/oidc.h>
@@ -620,4 +621,19 @@ TEST(CallRoomsTest, AnEmptyKeySetRefusesEveryToken) {
   EXPECT_FALSE(f.member(*r, calls_fixture::claims{}, &reason));
   EXPECT_EQ(reason, "refused");
   EXPECT_NE(f.log.back().find("no call keys are loaded"), std::string::npos) << f.log.back();
+
+// device-sign-challenge's bytes (relay_links.h, cy-pca/txwtf CALLS_AND_GUESTS.md §1): the label, a
+// NUL, the instance's URL, a NUL and the challenge, signed with the device's key for that URL.
+TEST(CallRoomsTest, AGuestChallengeIsSignedOverItsInstancesUrl) {
+  const std::string m = rc::guest_challenge_message("https://tx.test", "ch4llenge");
+  EXPECT_EQ(m, std::string("txwtf-guest-v1\0https://tx.test\0ch4llenge", 40));
+  if (!cvc::device_keys_available())
+    GTEST_SKIP() << "no Ed25519 in this build";
+  const auto key = cvc::state_device_signer::derive(std::string(32, 's'), "https://tx.test");
+  ASSERT_TRUE(key);
+  const std::string sig = key->sign(m);
+  EXPECT_TRUE(cvc::verify_device_proof(key->public_key(), m, sig));
+  EXPECT_FALSE(cvc::verify_device_proof(
+      key->public_key(), rc::guest_challenge_message("https://other.test", "ch4llenge"), sig))
+      << "another instance's";
 }

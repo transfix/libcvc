@@ -65,6 +65,7 @@
 
 namespace cvc {
 class app;
+class state_cluster_shard;
 namespace ariadne {
 class AppRuntime;
 struct HostOptions;
@@ -119,6 +120,18 @@ public:
   void add_scope(const std::string &scope, const std::vector<std::string> &subscribe);
   void remove_scope(const std::string &scope); // ... no longer (it closed)
   std::size_t scopes() const;
+  // One connection only (a call's link, docs/roadmap/ARIADNE_CALLS.md §3.1: its token is good for
+  // one): once it is refused or lost the session is ended, with the relay's reason when it gave one
+  // (refusal()), and never dials again. Before begin() or join().
+  void set_once(bool once);
+  bool ended() const;
+  // What the relay said as it closed or refused this session's connection (state_transport::
+  // refusal(): a call's "expired", "full" or "refused"), "" when it said nothing.
+  std::string refusal() const;
+  // The join's room (relay_join::room), and the shard this session replicates the room through:
+  // null before begin() or join(). Its transport is the live link's, while it is joined.
+  const std::string &room() const;
+  cvc::state_cluster_shard *shard() const;
   // Send only this host's participant subtree (the client invariant a relay's bound writes keep):
   // for an app with more than one session, whose shards all watch conf. After begin() or join().
   void own_writes_only();
@@ -129,7 +142,8 @@ public:
   bool joined() const;
   bool started() const; // join() succeeded or begin() was called
   // What the session is doing: "joined", "waiting for credential relaytok", "dialing",
-  // "lost; dialing again in 4 s (refused: unauthenticated...)".
+  // "lost; dialing again in 4 s (refused: unauthenticated...)", and once ended (set_once) "ended"
+  // or "ended (full)".
   std::string status() const;
   // Joins since it started: 1 after the first, 2 after a reconnect, ...
   std::uint64_t joins() const;
