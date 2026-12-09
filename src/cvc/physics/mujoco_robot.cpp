@@ -52,10 +52,38 @@ void validate(const mujoco_robot_options &o) {
     throw cvc::physics_error("mujoco_robot: kp and kd must be finite and >= 0");
   if (o.terrain && o.floor.empty())
     throw cvc::physics_error("mujoco_robot: a terrain needs the floor geom it replaces");
+  for (const mujoco_joint_setting &j : o.joints) {
+    if (j.joint.empty())
+      throw cvc::physics_error("mujoco_robot: a joint setting names no joint");
+    // NaN keeps the model's value; anything else must be finite, and all but the angle >= 0.
+    const auto bad = [](double v, bool signed_ok) {
+      return !std::isnan(v) && (!std::isfinite(v) || (!signed_ok && v < 0.0));
+    };
+    if (bad(j.angle, true) || bad(j.armature, false) || bad(j.damping, false) ||
+        bad(j.frictionloss, false) || bad(j.kp, false) || bad(j.kd, false))
+      throw cvc::physics_error("mujoco_robot: joint '" + j.joint +
+                               "': a setting must be NaN (keep) or finite, and all but the angle "
+                               ">= 0");
+  }
 }
 
 #ifdef CVC_WITH_MUJOCO
-// The height field as the engine takes it; and the ground under the start.
+// The ground under (x, y): the terrain's point and normal there, else the plane z = 0.
+detail::mujoco_ground ground_at(const cvc::height_field *terrain, double x, double y) {
+  detail::mujoco_ground g;
+  g.point = {x, y, 0.0};
+  if (terrain) {
+    const double z = terrain->height(x, y);
+    if (!std::isfinite(z))
+      throw cvc::physics_error("mujoco_robot: the start (x, y) is off the terrain");
+    const cvc::vector_t n = terrain->normal(x, y);
+    g.point.z = z;
+    g.normal = {n[0], n[1], n[2]};
+  }
+  return g;
+}
+
+// The height field as the engine takes it.
 detail::mujoco_grid grid_of(const cvc::height_field &f) {
   if (f.rows() < 2 || f.cols() < 2)
     throw cvc::physics_error("mujoco_robot: the terrain needs at least 2 x 2 samples");
@@ -96,19 +124,12 @@ std::string mujoco_robot::version() {
 mujoco_robot::mujoco_robot(const mujoco_robot_options &o) {
 #ifdef CVC_WITH_MUJOCO
   validate(o);
-  detail::mujoco_ground ground;
-  ground.point = {o.x, o.y, 0.0};
+  const detail::mujoco_ground ground = ground_at(o.terrain.get(), o.x, o.y);
   detail::mujoco_grid grid;
-  if (o.terrain) {
+  if (o.terrain)
     grid = grid_of(*o.terrain);
-    const double z = o.terrain->height(o.x, o.y);
-    if (!std::isfinite(z))
-      throw cvc::physics_error("mujoco_robot: the start (x, y) is off the terrain");
-    const cvc::vector_t n = o.terrain->normal(o.x, o.y);
-    ground.point.z = z;
-    ground.normal = {n[0], n[1], n[2]};
-  }
   _e = guarded([&] { return detail::make_mujoco_engine(o, o.terrain ? &grid : nullptr, ground); });
+  _terrain = o.terrain;
 #else
   validate(o);
   throw cvc::unsupported_exception("cvc::physics::mujoco_robot: this libcvc was built without "
@@ -343,6 +364,16 @@ void mujoco_robot::restore(const mujoco_snapshot &s) {
 }
 void mujoco_robot::reset() {
   guarded([&] { _e->reset(); });
+}
+void mujoco_robot::reset(double x, double y, double yaw) {
+#ifdef CVC_WITH_MUJOCO
+  if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(yaw))
+    throw cvc::physics_error("mujoco_robot: the start must be finite");
+  const detail::mujoco_ground ground = ground_at(_terrain.get(), x, y);
+  guarded([&] { _e->reset_at(ground, yaw); });
+#else
+  (void)x, (void)y, (void)yaw;
+#endif
 }
 
 mujoco_trial_result run_mujoco_trial(const mujoco_trial_options &t) {

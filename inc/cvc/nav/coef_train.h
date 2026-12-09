@@ -45,6 +45,7 @@
 #ifndef __CVC_NAV_COEF_TRAIN_H__
 #define __CVC_NAV_COEF_TRAIN_H__
 
+#include <cstddef>
 #include <cstdint>
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/detail/dyn_bike.h>  // diff::dyn_bike_params
@@ -55,10 +56,20 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cvc {
+class app;
+namespace world {
+class world_family;
+struct world_split;
+struct world_input;
+} // namespace world
 namespace nav {
+
+struct world_grid;
+class world_scene_cache;
 
 // A self-supervised training scene: a static occupancy world + the vehicle /
 // integration meta the differentiable rollout runs under, plus reachable
@@ -109,10 +120,100 @@ training_scene city_scene(int grid = 96);
 // An arbitrary caller-provided occupancy scene (0 = free). `occ` is copied. Use
 // this to train directly on the map you deploy into (e.g. a rasterized
 // lsystem_forest terrain) rather than the Python city.
+//
+// The frame: a point (x, y) of the extent is ((x - cx) * scale, (y - cy) * scale) normalized, with
+// cx = cy = 0, the world's own origin. cvc::nav::configure (world_grid.h) puts a sim_world's
+// centre at the grid's (cx, cy = its extent's middle) instead, so for a grid off the origin the
+// two frames differ by that translation times `scale`. Training does not see it: the SDF, the
+// starts and goals and a plant's batch all go through the scene's cx and cy, and the policy's
+// features (the SDF at the agent, the goal's distance and direction) do not change under a
+// translation. A normalized point taken from a scene (sample_starts_goals) is in the scene's
+// frame, though, and cvc::physics::reach_on_plant reads a scene in this frame (its sim_world takes
+// no centre). Keep a world's coordinates near its origin (a generated world's are) so the floats
+// stay fine.
 training_scene occupancy_scene(const std::uint8_t *occ, int rows, int cols, double min_x,
                                double min_y, double max_x, double max_y, double scale,
                                float rr = 0.15f, float d_hat = 0.35f, float dt = 0.06f,
                                float vmax = 0.9f);
+
+// A world as the navigator sees it (world_grid.h: make_grid of a generated world, a data bundle's
+// city, a flat square) as a training scene at its real size: the grid's occupancy (its edge wall
+// included) over its extent in metres, at `scale` normalized units per metre, in
+// occupancy_scene's frame. rr, d_hat and vmax are normalized (metres or m/s times scale), dt in
+// seconds. Nothing is rescaled to fit the policy: a 1 km world is 1 km.
+training_scene grid_scene(const world_grid &g, double scale, float rr, float d_hat, float dt,
+                          float vmax);
+
+// How a world becomes a training scene (train_worlds, world_scene in coef_train_worlds.h): its
+// generated geometry's grid (make_grid) and the scene's frame and vehicle, lengths in metres.
+struct world_scene_options {
+  double cell_m = 2.0; // the grid's samples
+  double half_m = 0.0; // > 0: a square this far either side of the terrain's centre; 0: all of it
+  int inflate = 0;     // obstacles dilated by this many cells
+  double scale = 0.05; // normalized units per metre (one unit is 20 m: the nav demos' and scrub's)
+  // The vehicle the scene's clearance and speed are for: nav_scrub's (grid_scenario's Humvee),
+  // so a world is trained on with the vehicle the scrubber deploys there.
+  double rr_m = 1.2, d_hat_m = 3.0, vmax_mps = 8.0;
+  float dt = 0.05f; // s a step
+};
+
+// The worlds a run trains on (docs/roadmap/WORLD_IDENTITY.md section 8, WI5): world ids, or a
+// split and one of its roles, held out by world, never by episode. With a list, train(app) trains
+// on it and train(scene) refuses it; the CUDA trainer (train_coef_mlp_cuda) takes one scene.
+//
+// Each fresh batch draws its world by the run's seed: batch b takes the list's
+// world_draw(seed, b, size)-th world, a permutation of the list for each pass over it, so every
+// world is drawn once a pass. A world's scene is built once (generate_world, its grid,
+// grid_scene) and kept by its id. The history (train_config::history_path) names them: its header
+// the family, the split, the role and the worlds the run draws; each step its world; each
+// checkpoint the split, and the held-out evaluation's worlds and losses.
+//
+// The held-out evaluation, at each checkpoint, when it has worlds: the training loss (no
+// gradient, nothing changes) of heldout_agents agents drawn with heldout_seed on each held-out
+// world, over the horizon. Its worlds are heldout_ids, or the first heldout_count of the split's
+// heldout_role ("" picks "validation" when the split lists that role). It is the CPU trainer's,
+// and not on rollout_kind::jolt, whose plant holds the batch being trained (score Jolt with a
+// fitness). It selects nothing unless select_heldout.
+struct train_worlds {
+  // World ids (the full 64 hex digits, or a prefix of at least 8), resolved through the app's
+  // world registry (cvc::world::resolve_world). An id it does not know throws
+  // std::invalid_argument naming it, before any training.
+  std::vector<std::string> ids;
+  // Or a split (cvc/world/world_family.h) and the role to train on. family is the split's family,
+  // needed when a role lists index ranges (its id must be the split's); a role's listed ids go
+  // through the registry as above. A sealed role cannot be trained or evaluated on.
+  std::shared_ptr<const cvc::world::world_split> split;
+  std::shared_ptr<const cvc::world::world_family> family;
+  std::string role = "train";
+  // The held-out evaluation's worlds (see above). heldout_ids must not be trained on.
+  std::vector<std::string> heldout_ids;
+  std::string heldout_role;
+  int heldout_count = 4; // the first this many of the role; 0 = all of it
+  int heldout_agents = 64;
+  unsigned heldout_seed = 0x4e1du;
+  // Without a fitness passed to train(): score each checkpoint by minus its mean held-out loss
+  // and end on the best (train_config::checkpoint_every, rollback_drop as with a fitness). A
+  // fitness given wins, and the held-out loss is recorded beside it.
+  bool select_heldout = false;
+  world_scene_options scene;
+  // Scenes kept, the most recently used: 0 keeps every one built. A long run over a big role
+  // holds rows*cols*17 bytes a world (2 m cells over a 1 km world: 4.3 MB).
+  std::size_t keep = 0;
+  // The scenes, shared with other trainers on the same app (made with this scene and keep); null:
+  // the trainer's own, kept across its train() calls.
+  std::shared_ptr<world_scene_cache> cache;
+  // Where a world's inputs are on this host (cvc::world::world_input_resolver; empty: each
+  // input's URI).
+  std::function<std::string(const std::string &name, const cvc::world::world_input &input)> resolve;
+
+  bool empty() const { return ids.empty() && !split; }
+};
+
+// The index (< count) of the world batch `batch` of a run with `seed` draws: pass p = batch /
+// count takes a permutation of 0..count-1 keyed on (seed, p), position batch % count. Integer work
+// only (a cycle-walking Feistel network over splitmix64), so the same on every platform, for any
+// count up to 2^62 with no memory. Throws std::invalid_argument for count 0 or past 2^62.
+std::uint64_t world_draw(unsigned seed, std::uint64_t batch, std::uint64_t count);
 
 // Which differentiable integrator the training rollout backprops through.
 //   surrogate — the smooth point-mass sdf_rollout (coef_train.py's choice); clean
@@ -311,6 +412,9 @@ struct train_config {
   std::string checkpoint_prefix;
   int probe_agents = 256;
   unsigned probe_seed = 0x5eedu;
+  // Many worlds instead of one scene (train(app); empty, the default: train(scene)). The probe
+  // is then drawn on the first batch's world.
+  train_worlds worlds;
 };
 
 // The trainable CoefMLP: its dense layers as flat params + Adam state. Distinct
@@ -337,6 +441,21 @@ public:
   // scores and selected_step() the winner. Ties keep the earlier checkpoint.
   void train(const training_scene &scene, bool verbose = false,
              const checkpoint_fitness &fitness = checkpoint_fitness());
+  // The same over train_config::worlds: `app` resolves their ids (its world registry) and makes
+  // them (generate_world). Throws std::invalid_argument for an empty list, a world the registry
+  // does not know (naming it), a sealed or unknown role, a family that is not the split's, or
+  // held-out worlds that are trained on.
+  void train(cvc::app &app, bool verbose = false,
+             const checkpoint_fitness &fitness = checkpoint_fitness());
+  // The last train(app)'s worlds: the id each batch drew, in order.
+  const std::vector<std::string> &batch_worlds() const { return batch_worlds_; }
+  // Its held-out evaluations, one per checkpoint (none without held-out worlds).
+  struct heldout_score {
+    int step;
+    double loss;                                        // the mean over the worlds
+    std::vector<std::pair<std::string, double>> worlds; // (id, loss), in the list's order
+  };
+  const std::vector<heldout_score> &heldout() const { return heldout_; }
   const std::vector<checkpoint_score> &checkpoints() const { return checkpoints_; }
   int selected_step() const { return selected_step_; }
   // The last train()'s rollbacks (train_config::rollback_drop), and the steps they came at.
@@ -412,8 +531,15 @@ private:
   int lrows_[3] = {0, 0, 0}, lcols_[3] = {0, 0, 0};
   float bias_[3] = {1.0f, 3.0f, 4.0f};           // the CoefMLP basin (alpha, beta, gamma)
   float last_grad_norm_ = 0.0f, last_lr_ = 0.0f; // last_grad_norm(), last_lr()
+  std::vector<std::string> batch_worlds_;        // batch_worlds()
+  std::vector<heldout_score> heldout_;           // heldout()
+  std::shared_ptr<world_scene_cache> scenes_;    // train(app)'s own, when worlds.cache is null
 
+  struct run_worlds;
   void adam_step(const std::vector<float> &grad);
+  // train()'s loop: `scene` for a single scene, or `w` for a world list.
+  void run(const training_scene *scene, run_worlds *w, bool verbose,
+           const checkpoint_fitness &fitness);
 };
 
 // "<prefix>.step000040.cvcnav": the name train_config::checkpoint_prefix gives a checkpoint.

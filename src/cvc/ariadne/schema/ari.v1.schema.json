@@ -76,6 +76,10 @@
           "anyOf": [{"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}],
           "description": "false turns the built-in Windows menu off; a string renames it."
         },
+        "app_menus": {
+          "anyOf": [{"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}],
+          "description": "Where the running applications' menus go: bar (the default), false for none, or the title of the bar's menu that holds them (docs/roadmap/ARIADNE_SHELL.md 4.9)."
+        },
         "clock": {"$ref": "#/$defs/flag", "description": "Show the tray's clock or not."},
         "notifications": {"anyOf": [{"$ref": "#/$defs/flag"}, {"enum": ["always"]}], "description": "Show the tray's bell or not; always shows it with an empty feed too."},
         "scene": {"$ref": "#/$defs/scene"},
@@ -654,6 +658,7 @@
         "children": {"$ref": "#/$defs/widget_list"},
         "layout": {"$ref": "#/$defs/layout"},
         "size": {"$ref": "#/$defs/size_box"},
+        "max_width": {"type": "number", "minimum": 0, "description": "Its children's line is at most this many px wide, the column centred where it has more room (§3.0.2)."},
         "background": {"$ref": "#/$defs/background"},
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
@@ -672,6 +677,7 @@
         "children": {"$ref": "#/$defs/widget_list"},
         "layout": {"$ref": "#/$defs/layout"},
         "size": {"$ref": "#/$defs/size_box"},
+        "max_width": {"type": "number", "minimum": 0, "description": "Its children's line is at most this many px wide, the column centred where it has more room (§3.0.2)."},
         "background": {"$ref": "#/$defs/background"},
         "context_menu": {"$ref": "#/$defs/context_menu"}
       },
@@ -703,6 +709,7 @@
       "allOf": [{"$ref": "#/$defs/widget_common"}],
       "properties": {
         "menu": {"$ref": "#/$defs/label", "description": "The widget's label."},
+        "role": {"enum": ["app"], "description": "app: in a mounted application's bar, its items go straight into the application's menu (ARIADNE_SHELL.md 4.9)."},
         "items": {"$ref": "#/$defs/widget_list"},
         "children": {"$ref": "#/$defs/widget_list"}
       },
@@ -719,6 +726,9 @@
       "properties": {
         "menu_item": {"$ref": "#/$defs/label", "description": "The widget's label."},
         "bind": {"$ref": "#/$defs/string", "description": "A toggle item: the boolean key it flips."},
+        "key": {"$ref": "#/$defs/string", "description": "An action item: the id of one of its document's keys: bindings, whose key it shows and whose on: it runs when it has none (docs/roadmap/ARIADNE_SHELL.md 4.7)."},
+        "section": {"$ref": "#/$defs/string", "description": "In a contributes: menu, the section it sorts in among its application's items."},
+        "order": {"type": "number", "description": "In a contributes: menu, its place in its group."},
         "icon": {
           "description": "An action item's icon (ARIADNE_SHELL.md 4.9): a picture (a URI, a published image, or an expression), a list of {src, size} as meta.icons writes them, or { bind: KEY }, a set on the state tree.",
           "anyOf": [
@@ -752,6 +762,33 @@
           "description": "A state_exec program run when the widget commits (the action lane), or a bare name the host handles."
         },
         "color": {"$ref": "#/$defs/color"}
+      },
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "w_app_menus": {
+      "type": "object",
+      "description": "The running applications' menus, placed here in the menu that holds them (docs/roadmap/ARIADNE_SHELL.md 4.9).",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {"app_menus": {"$ref": "#/$defs/label", "description": "Ignored: the menu is the one it is in."}},
+      "patternProperties": {
+        "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
+        "^x-": true
+      },
+      "additionalProperties": false
+    },
+    "w_app_menu": {
+      "type": "object",
+      "description": "One application's menu, by its mount id, while it runs; otherwise an item running on: (docs/roadmap/ARIADNE_SHELL.md 4.9).",
+      "allOf": [{"$ref": "#/$defs/widget_common"}],
+      "properties": {
+        "app_menu": {"$ref": "#/$defs/label", "description": "The widget's label: the submenu's title, and the item's."},
+        "app": {"$ref": "#/$defs/string", "description": "The application's mount id: a state key or an expression."},
+        "icon": {"$ref": "#/$defs/w_menu_item/properties/icon"},
+        "on": {"$ref": "#/$defs/w_menu_item/properties/on"}
       },
       "patternProperties": {
         "^(id|type|title|label|widget|tab|visible_when|enabled_when|disabled_when|tooltip|autofocus|repeat|on_click|on_hover|on_drag|on_drag_start|on_drag_end|on_hover_end|hover)$": true,
@@ -1206,6 +1243,10 @@
         },
         "rows": {"$ref": "#/$defs/repeat", "description": "How many rows: a number, a state key or an expression, as repeat: takes it."},
         "resizable": {"$ref": "#/$defs/flag"},
+        "fill": {
+          "$ref": "#/$defs/flag",
+          "description": "The table takes the rest of its window, both ways: its columns share the width past theirs in proportion to their widths, and its rows' area runs down to what the window draws after it. The rows that fit there are written to tree.<id>.fit (0 in a window that fits its content)."
+        },
         "borders": {"$ref": "#/$defs/borders"},
         "columns": {
           "type": "array",
@@ -1727,6 +1768,7 @@
         "status": {"$ref": "#/$defs/string"},
         "size": {"$ref": "#/$defs/media_size"},
         "max_height": {"type": "number"},
+        "max_aspect": {"type": "number", "minimum": 1, "description": "A picture whose height follows its shape is drawn in a box at most this many times as tall as wide or as wide as tall; one past it is fitted into that box by fit: (§5.11)."},
         "fit": {"enum": ["contain", "cover", "fill"]},
         "shape": {"enum": ["rect", "circle"]},
         "fullscreen": {"$ref": "#/$defs/flag"},
@@ -2328,6 +2370,7 @@
         "args": {"type": "object", "patternProperties": {"^.*$": {"$ref": "#/$defs/scalar"}}},
         "as": {"$ref": "#/$defs/scalar"},
         "name": {"$ref": "#/$defs/string", "description": "A state key or an expression, worked out each frame ({i} its instance under repeat:, {key} its child under repeat: {children: key}), that names the application instead when not empty."},
+        "menu": {"enum": ["submenu", "inline", "none"], "description": "How its application's menu shows in its parent's: a submenu (the default), its entries inline, or none (docs/roadmap/ARIADNE_SHELL.md 4.9)."},
         "functions": {
           "$ref": "#/$defs/strings",
           "description": "The functions it grants the module: names, or \"*\"."
@@ -2611,6 +2654,14 @@
           "then": {"$ref": "#/$defs/w_windows_menu"}
         },
         {
+          "if": {"properties": {"type": {"const": "app_menus"}}},
+          "then": {"$ref": "#/$defs/w_app_menus"}
+        },
+        {
+          "if": {"properties": {"type": {"const": "app_menu"}}},
+          "then": {"$ref": "#/$defs/w_app_menu"}
+        },
+        {
           "if": {"properties": {"type": {"const": "spinner"}}},
           "then": {"$ref": "#/$defs/w_spinner"}
         },
@@ -2692,8 +2743,10 @@
       "if": {"required": ["message_box"]}, "then": {"$ref": "#/$defs/w_message_box"}, "else": {
       "if": {"required": ["file_dialog"]}, "then": {"$ref": "#/$defs/w_file_dialog"}, "else": {
       "if": {"required": ["color"]}, "then": {"$ref": "#/$defs/w_color"}, "else": {
+      "if": {"required": ["app_menus"]}, "then": {"$ref": "#/$defs/w_app_menus"}, "else": {
+      "if": {"required": ["app_menu"]}, "then": {"$ref": "#/$defs/w_app_menu"}, "else": {
       "if": {"required": ["type"]}, "then": {"$ref": "#/$defs/custom_widget"}, "else": {"$ref": "#/$defs/w_group"}
-    }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
+    }}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}},
     "widget_map": {
       "if": {"required": ["include"]},
       "then": {"$ref": "#/$defs/include_site"},
@@ -2748,7 +2801,9 @@
                   "app_settings",
                   "message_box",
                   "file_dialog",
-                  "color"
+                  "color",
+                  "app_menus",
+                  "app_menu"
                 ]
               }
             }
@@ -2760,7 +2815,7 @@
       }
     },
     "widget": {
-      "description": "A widget: a map whose type is its first known key (slider_int: Speed) or type:, an include:, load: or mounts: entry, or a bare string (a text label, or separator, windows_menu, clock, bell, spinner).",
+      "description": "A widget: a map whose type is its first known key (slider_int: Speed) or type:, an include:, load: or mounts: entry, or a bare string (a text label, or separator, windows_menu, app_menus, clock, bell, spinner).",
       "type": ["object", "string", "number", "boolean"],
       "if": {"type": "object"},
       "then": {"$ref": "#/$defs/widget_map"}
@@ -6214,7 +6269,8 @@
               "properties": {
                 "source": {"$ref": "#/$defs/string"},
                 "cell": {"type": "number"},
-                "half": {"type": "number"}
+                "half": {"type": "number"},
+                "thread": {"type": "boolean", "description": "Step the world on a thread of its own where the host can (a local holon on a worker), as arigl's --world-thread."}
               },
               "patternProperties": {"^x-": true},
               "additionalProperties": false
@@ -6366,7 +6422,8 @@
               "properties": {
                 "source": {"$ref": "#/$defs/string"},
                 "cell": {"type": "number"},
-                "half": {"type": "number"}
+                "half": {"type": "number"},
+                "thread": {"type": "boolean", "description": "Step the world on a thread of its own where the host can (a local holon on a worker), as arigl's --world-thread."}
               },
               "patternProperties": {"^x-": true},
               "additionalProperties": false

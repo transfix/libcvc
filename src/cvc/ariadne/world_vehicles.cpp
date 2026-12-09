@@ -46,6 +46,7 @@
 #include <cvc/world/world_geometry.h>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -910,6 +911,7 @@ struct WorldVehicles::impl {
   struct fleet {
     std::string plant; // jolt, dynamic, dynamic4w or kinematic
     int group = -1;    // the fleet (start: fleet:) it navigates alone, -1 the plant's unnamed ones
+    std::uint32_t cgroup = 0; // its vehicles' collision group (OW7i), 0 none
     std::string sense; // known or fog: what it was made knowing
     // It plans with the trainer's vehicle (a fleet's metric: trained), else each plant's own; and
     // its vehicle radius, which its separation is sized by.
@@ -938,18 +940,22 @@ struct WorldVehicles::impl {
     // (sim_world::remove_agent), so a vehicle's kept index (entity::slot) is good while it holds.
     std::uint64_t agents_rev = 0;
   };
-  // A navigator's key, "<plant>" or a named fleet's "<plant>/<fleet>" (fleet_group::key), as its
-  // parts: fleets is searched by it without building the string. fleet_of() runs for each vehicle
-  // many times a tick.
+  // A navigator's key, "<plant>" or a named fleet's "<plant>/<fleet>" (fleet_group::key), then
+  // "~<group>" for its vehicles' collision group (OW7i: each group navigates alone), as its parts:
+  // fleets is searched by it without building the string. fleet_of() runs for each vehicle many
+  // times a tick.
   struct nav_ref {
     std::string_view plant, fleet;
-    bool named = false; // a named fleet's: "<plant>/<fleet>"
+    bool named = false;  // a named fleet's: "<plant>/<fleet>"
+    // "@<archetype>" for an archetype with navigator settings of its own (vehicle_nav), then
+    // "~<collision group>"; "" neither (entity::nav_suffix)
+    std::string_view cg;
   };
   // Key `k` against `r`'s string, ordered as std::string orders them.
   static int compare_key(std::string_view k, const nav_ref &r) {
-    const std::string_view parts[3] = {r.plant,
+    const std::string_view parts[4] = {r.plant,
                                        r.named ? std::string_view("/") : std::string_view(),
-                                       r.named ? r.fleet : std::string_view()};
+                                       r.named ? r.fleet : std::string_view(), r.cg};
     for (const std::string_view p : parts) {
       const std::size_t n = std::min(k.size(), p.size());
       if (const int c = k.compare(0, n, p, 0, n); c != 0)
@@ -1028,8 +1034,35 @@ struct WorldVehicles::impl {
     bool pose_paths = false;
     std::string table_key; // the poses table's entry it was spawned from ("" none)
     std::string table_ask; // and what that entry asked for (sync_pose_table)
+    // OW7i: its navigator's key's last part: "@<archetype>" when its archetype has navigator
+    // settings of its own (vehicle_nav), then "~<group>" for its collision group ("" neither);
+    // how near its goal it has arrived (its archetype's goal_radius, else kReach); and the chassis
+    // its collision group was put on (apply_collision_groups), while `grouped`.
+    std::string nav_suffix;
+    double goal_radius = kReach;
+    bool grouped = false;
+    std::uint64_t grouped_chassis = 0;
   };
   std::vector<entity> ents;
+  bool any_groups = false; // an entity was spawned in a collision group (OW7i)
+  // Whether vehicles in collision groups `a` and `b` meet: either in none, or both in one.
+  static bool groups_meet(std::uint32_t a, std::uint32_t b) { return a == 0 || b == 0 || a == b; }
+  // Each grouped entity's chassis in its collision group (physics::world::set_collision_group),
+  // once it has one, and again when it is another (a restart, a new placing).
+  void apply_collision_groups() {
+    if (!any_groups)
+      return;
+    for (entity &e : ents) {
+      if (e.spec.collision_group == 0)
+        continue;
+      pose p;
+      if (!where(e, p) || !p.chassis.valid() || (e.grouped && e.grouped_chassis == p.chassis.value))
+        continue;
+      world->set_collision_group(p.chassis, e.spec.collision_group);
+      e.grouped = true;
+      e.grouped_chassis = p.chassis.value;
+    }
+  }
 
   // The fleets (start: entries with fleet:): their vehicles laid out together from a seed, in
   // teams at rally points, published as one (vehicles.fleets.<name>.*).
@@ -1148,6 +1181,8 @@ struct WorldVehicles::impl {
 
   // The request keys as last seen (a change is a request).
   std::string seen_spawn, seen_remove, seen_clear, seen_sel;
+  std::string seen_pick;      // vehicles.pick.at as last read (WorldVehicles::poll)
+  std::uint64_t pick_rev = 0; // picks answered (vehicles.pick.rev)
 
   // Intents (S1). `mu` guards `intents` and `live`, which set_intent() reaches from any thread;
   // the rest is the stepping thread's.
@@ -1198,8 +1233,8 @@ struct WorldVehicles::impl {
   // The navigator key of an entity's: its plant's, or its fleet's own.
   nav_ref nav_key(const entity &e) const {
     if (e.group >= 0 && static_cast<std::size_t>(e.group) < groups.size())
-      return {e.plant, groups[static_cast<std::size_t>(e.group)].start.fleet, true};
-    return {e.plant, {}, false};
+      return {e.plant, groups[static_cast<std::size_t>(e.group)].start.fleet, true, e.nav_suffix};
+    return {e.plant, {}, false, e.nav_suffix};
   }
   fleet *fleet_of(const entity &e) const {
     if (e.posed) // a `pose` entity is no plant's
@@ -1402,16 +1437,19 @@ struct WorldVehicles::impl {
     return p.empty() ? g.base_plant : p;
   }
 
-  // The navigator on `plant` (a named fleet's own, `group`), made the first time an entity needs
-  // it.
-  fleet &fleet_for(const std::string &plant, int group = -1) {
+  // The navigator on `plant` (a named fleet's own, `group`; an archetype's own, with its settings
+  // `nav`, and collision group `cgroup`'s own, their key part `cg`), made the first time an entity
+  // needs it.
+  fleet &fleet_for(const std::string &plant, int group = -1, const std::string &cg = "",
+                   std::uint32_t cgroup = 0, const vehicle_nav *nav = nullptr) {
     std::unique_ptr<fleet> &slot =
-        fleets[group >= 0 ? groups[static_cast<std::size_t>(group)].key(plant) : plant];
+        fleets[(group >= 0 ? groups[static_cast<std::size_t>(group)].key(plant) : plant) + cg];
     if (slot)
       return *slot;
     auto f = std::make_unique<fleet>();
     f->plant = plant;
     f->group = group;
+    f->cgroup = cgroup;
     f->sense = sense_of(group);
     // A boat's navigator plans on the water deep enough for the deepest boat, land blocked.
     const std::shared_ptr<const cvc::nav::world_grid> plan =
@@ -1421,6 +1459,18 @@ struct WorldVehicles::impl {
     const std::vector<std::uint8_t> unknown(fog ? plan->occupancy.size() : 0, 0);
     cvc::nav::sim_world::config c = cfg;
     c.freeze_sense = !fog; // known: the world's grid; fog: sensed
+    if (nav) {             // an archetype's own (OW7i)
+      if (nav->goal_radius > 0.0)
+        c.reach_tol = static_cast<float>(nav->goal_radius * kScale);
+      if (nav->range > 0.0)
+        c.range_m = nav->range;
+      if (nav->fov > 0.0)
+        c.fov_rad = nav->fov;
+      if (nav->rays > 0)
+        c.n_rays = nav->rays;
+      if (nav->sense_every > 0)
+        c.sense_every = nav->sense_every;
+    }
     // Its vehicles kept apart (collide:), at the vehicles' own size whatever metric they plan with.
     if (group >= 0 && groups[static_cast<std::size_t>(group)].collide) {
       c.min_gap = kCollideGap * cfg.veh.rr;
@@ -1897,7 +1947,9 @@ struct WorldVehicles::impl {
     a.name = e.spec.name;
     fleet *made = nullptr;
     try {
-      fleet &f = fleet_for(e.plant, e.group);
+      const vehicle_archetype *arch = find(e.spec.archetype);
+      fleet &f = fleet_for(e.plant, e.group, e.nav_suffix, e.spec.collision_group,
+                           arch && arch->nav.any() ? &arch->nav : nullptr);
       made = &f;
       if (f.jolt)
         a.vehicle = f.jolt->add_desc(e.desc);
@@ -2895,7 +2947,8 @@ struct WorldVehicles::impl {
         if (!f || i < 0)
           continue;
         const pose p = pose_of(*f, i);
-        if (std::hypot(e.gx - p.position.x, e.gy - p.position.y) < kReach + e.desc.half_extents.x)
+        if (std::hypot(e.gx - p.position.x, e.gy - p.position.y) <
+            e.goal_radius + e.desc.half_extents.x)
           ++arrived;
         if (placed++ == 0) {
           fp->min_x = fp->max_x = p.position.x;
@@ -3121,7 +3174,8 @@ struct WorldVehicles::impl {
         }
         for (const entity &o : ents) {
           pose q;
-          if (fleet_of(o) == f.get() || !where(o, q))
+          if (fleet_of(o) == f.get() || !groups_meet(f->cgroup, o.spec.collision_group) ||
+              !where(o, q))
             continue;
           others.push_back(nx(q.position.x));
           others.push_back(ny(q.position.y));
@@ -3160,7 +3214,8 @@ struct WorldVehicles::impl {
       }
       // nav@1 wanders: one at its goal draws another (a fleet's goal is held).
       if (e.spec.controller == "nav@1" && wander && !e.hold &&
-          std::hypot(e.gx - p.position.x, e.gy - p.position.y) < kReach + e.desc.half_extents.x) {
+          std::hypot(e.gx - p.position.x, e.gy - p.position.y) <
+              e.goal_radius + e.desc.half_extents.x) {
         const double clearance = std::hypot(e.desc.half_extents.x, e.desc.half_extents.y) + 0.5;
         const std::array<double, 2> g = draw_point(clearance, &e);
         e.gx = g[0];
@@ -3180,7 +3235,7 @@ struct WorldVehicles::impl {
     out.spec.plant = e.plant;
     out.goal_x = e.gx;
     out.goal_y = e.gy;
-    out.reach = kReach + e.desc.half_extents.x;
+    out.reach = e.goal_radius + e.desc.half_extents.x;
     if (e.group >= 0 && static_cast<std::size_t>(e.group) < groups.size())
       out.fleet = groups[static_cast<std::size_t>(e.group)].start.fleet;
     out.rally = e.rally;
@@ -3849,9 +3904,19 @@ std::uint64_t WorldVehicles::spawn(const entity_spec &spec, std::string *why) {
   const vehicle_archetype *a = d.find(spec.archetype);
   if (!a)
     return refuse("no vehicle archetype '" + spec.archetype + "'");
+  if (spec.collision_group == 0xFFFFFFFFu)
+    return refuse("collision group 4294967295 is reserved");
   impl::entity e;
   e.id = d.next_id;
   e.spec = spec;
+  if (a->nav.any()) // its archetype's navigators (OW7i)
+    e.nav_suffix = "@" + a->id;
+  if (a->nav.goal_radius > 0.0)
+    e.goal_radius = a->nav.goal_radius;
+  if (spec.collision_group != 0) {
+    e.nav_suffix += "~" + std::to_string(spec.collision_group);
+    d.any_groups = true;
+  }
   e.plant = spec.plant.empty() ? a->plant : spec.plant;
   if (!vehicle_plant_known(e.plant))
     return refuse(spec.plant.empty()
@@ -4163,6 +4228,32 @@ void WorldVehicles::poll() {
   if (const std::string m = d.get("sense"); (m == "known" || m == "fog") && m != d.sense)
     set_sense(m);
   d.poll_groups();
+  // A pick (vehicles.pick.at "x,y", world metres, anything after a second comma ignored, so the
+  // same point picks again): the placed entity nearest it, of vehicles.pick.fleet's fleet when
+  // that names one, in vehicles.pick.id ("" none), and vehicles.pick.rev counts the answers. A
+  // map view's click follows a vehicle with it.
+  if (const std::string at = d.get("pick.at"); at != d.seen_pick) {
+    d.seen_pick = at;
+    char *end = nullptr;
+    const double x = std::strtod(at.c_str(), &end);
+    const bool have_x = end != at.c_str() && *end == ',';
+    const double y = have_x ? std::strtod(end + 1, &end) : 0.0;
+    if (have_x && std::isfinite(x) && std::isfinite(y)) {
+      const std::string fleet = d.get("pick.fleet");
+      std::uint64_t best = 0;
+      double bd = std::numeric_limits<double>::infinity();
+      for (const entity_info &e : entities())
+        if (e.placed && (fleet.empty() || e.fleet == fleet)) {
+          const double d2 = (e.x - x) * (e.x - x) + (e.y - y) * (e.y - y);
+          if (d2 < bd) {
+            bd = d2;
+            best = e.id;
+          }
+        }
+      d.put(d.vkey + ".pick.id", best ? std::to_string(best) : std::string());
+      d.put(d.vkey + ".pick.rev", std::to_string(++d.pick_rev));
+    }
+  }
   // A fleet's size (vehicles.fleets.<f>.size): vehicles added after its last or its last ones
   // taken off, to match, and the whole fleet laid out again from its seed.
   for (std::size_t gi = 0; gi < d.groups.size(); ++gi) {
@@ -4362,6 +4453,7 @@ void WorldVehicles::before_step() {
     d.pose_step();
     d.posing = true;
   }
+  d.apply_collision_groups(); // a `pose` entity's box, a vehicle placed since
   if (!d.ready)
     return;
   if (d.steps++ % static_cast<std::uint64_t>(d.every) == 0) {
@@ -4375,6 +4467,7 @@ void WorldVehicles::before_step() {
       }
     }
   }
+  d.apply_collision_groups(); // the vehicles the navigator's tick placed
   d.before_world_step();
   d.stepping = true;
 }
@@ -5007,7 +5100,9 @@ std::vector<entity_info> WorldVehicles::entities() const {
         if (it == grid.end())
           continue;
         for (const std::size_t b : it->second)
-          if (b > a && boxes_overlap(out[a], d.ents[a].desc, out[b], d.ents[b].desc))
+          if (b > a &&
+              impl::groups_meet(d.ents[a].spec.collision_group, d.ents[b].spec.collision_group) &&
+              boxes_overlap(out[a], d.ents[a].desc, out[b], d.ents[b].desc))
             out[a].vehicle_contact = out[b].vehicle_contact = true;
       }
   return out;

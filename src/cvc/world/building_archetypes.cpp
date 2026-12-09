@@ -23,6 +23,7 @@
 // building_archetypes.cpp — see building_archetypes.h. GL-free; no RNG (deterministic).
 
 #include <cmath>
+#include <cvc/algo/det_math.h>
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h> // read_model
 #include <cvc/world/building_archetypes.h>
@@ -33,6 +34,9 @@
 
 namespace cvc {
 namespace world {
+
+namespace det = ::cvc::algo::det; // the same bits on every platform (det_math.h)
+
 namespace {
 
 // The building id a mesh belongs to: its name up to the last '_'. "bldg_000123_walls" ->
@@ -110,7 +114,7 @@ cvc::geometry stamp_buildings(const building_library &lib,
       continue;
     const building_archetype &a = lib.archetypes[in.archetype];
     cvc::geometry g = a.mesh; // a transformed copy to merge in
-    const double c = std::cos(in.yaw), s = std::sin(in.yaw);
+    const double c = det::cos(in.yaw), s = det::sin(in.yaw);
     for (auto &p : g.points()) {
       const double x = p[0] * in.scale, y = p[1] * in.scale, z = p[2] * in.scale;
       p[0] = x * c - y * s + in.x; // scale -> yaw about +Z -> translate

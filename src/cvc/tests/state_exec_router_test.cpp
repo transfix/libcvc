@@ -4925,7 +4925,7 @@ TEST(MovesT, EachSingleCheckNamesItsRefusal) {
   EXPECT_EQ(a.check_locks(*p), se::move_refusal::lock_wait);
   p->locks->ticket.reset();
   p->locks->holds.emplace_back();
-  EXPECT_EQ(a.check_locks(*p), se::move_refusal::holder); // until S3c
+  EXPECT_EQ(a.check_locks(*p), se::move_refusal::none); // holders move since S3c (S3-Q8)
   p->locks->holds.clear();
   EXPECT_EQ(a.check_locks(*p), se::move_refusal::none);
   p->state.data_work = std::make_shared<se::pending_data_work>();
@@ -5876,3 +5876,267 @@ TEST(PoolKillOwnerGate, ARefusedCallNeverClosesTheGate) {
 }
 
 } // namespace
+
+// --- S3c: moves (S3.md 4) ---
+//
+// K's case (S3c.4: KO-4's forced-moves half), written against S3c.0's declarations before S3c.1.
+// S3b's KO04_KillOwnerDuringSpawnsAndMoves covers pool.kill_owner during a spawn burst and during
+// moves a thread of the case's posts by hand (S3a's move control); this one covers it during forced
+// moves (pool_options::force_process_move: the pool's own move controls, posted from its pumps
+// every 10 pumps of each spawn group; force_move's group half on with it).
+
+namespace {
+
+// KO-4's forced half, one drive: two parents (groups of owner "ko4f") spawning busy children
+// (movable: make_spawn_context's default) into a set of 4 groups, forced moves on; once the
+// children move, pool.kill_owner on the host thread. Attached: the set and the parents attached
+// (threads 4), the host servicing them; listed: one pump_all a frame of every group (threads 0).
+void ko4f_cell(bool attached, unsigned threads) {
+  cvc::pool_options po = rt_pool(threads);
+  po.pump_steps = 64;
+  po.pump_seconds = kRtInf;
+  po.force_process_move = true; // the trigger's process moves
+  po.force_move = true;         // and each pump on another thread than the group's last
+  rt_app a(po);
+  if (attached && a.pool().threads() == 0) {
+    std::printf("KO-4 (forced moves, attached): the pool has no worker; skipped\n");
+    return;
+  }
+  cvc::exec_pool &pool = a.pool();
+  s3b_noted noted;
+  rt_node pa(a.app, "ko4fa", {}, "ko4f"), pb(a.app, "ko4fb", {}, "ko4f");
+  noted.bind(pa.env());
+  noted.bind(pb.env());
+  std::unique_ptr<cvc::spawn_set> set = s3b_make_set(
+      a.app, "ko4f",
+      {.groups = 4,
+       .how = attached ? cvc::spawn_set::drive::attached : cvc::spawn_set::drive::listed});
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  ASSERT_EQ(gs.size(), 4u);
+  const std::string burst =
+      "(begin (for i (range 300) (begin (for j (range 10) nil) (try (note-child (spawn-isolated "
+      "\"(while #t nil)\")) (catch (RuntimeError e) (note-refused))))) \"burst done\")";
+  const int p1 = pa.submit(burst, "", "ko4f"), p2 = pb.submit(burst, "", "ko4f");
+  std::vector<exec_group *> all{pa.group(), pb.group()};
+  all.insert(all.end(), gs.begin(), gs.end());
+  if (attached) {
+    pool.attach(*pa.group());
+    pool.attach(*pb.group());
+  }
+  const auto frame = [&] {
+    if (attached) {
+      set->service();
+      pool.wait_for_work(0.0005);
+    } else {
+      pool.pump_all(all, {64, kRtInf}, kRtNoDeadline);
+    }
+  };
+  const auto read = [&](exec_group &g, const std::function<void()> &fn) {
+    if (attached)
+      pool.with_group(g, fn);
+    else
+      fn();
+  };
+  const auto sums = [&] {
+    std::uint64_t adopted = 0, spawned = 0;
+    for (exec_group *g : gs) {
+      adopted += g->sched().move_counters().adopted;
+      spawned += g->sched().move_counters().spawned;
+    }
+    return std::make_pair(adopted, spawned);
+  };
+  const auto live = [&] {
+    std::size_t n = pa.sched().live_processes() + pb.sched().live_processes();
+    for (exec_group *g : gs)
+      n += g->sched().live_processes();
+    return n;
+  };
+  const auto t0 = rt_clock::now();
+  while (!(noted.get().size() >= 24 && sums().first >= 8) && rt_since(t0) < kRtCeiling)
+    frame();
+  EXPECT_GE(noted.get().size(), 24u) << "the burst never began";
+  EXPECT_GE(sums().first, 8u) << "forced moves moved no child (" << pool.stats().forced_moves
+                              << " posted)";
+
+  std::atomic<bool> ko_returned{false};
+  std::thread watchdog;
+  if (threads_compiled_in)
+    watchdog = std::thread([&] {
+      if (!rt_wait_for([&] { return ko_returned.load(); }, 2 * kRtCeiling)) {
+        std::fprintf(stderr, "KO-4 (forced moves): pool.kill_owner never returned (hung)\n");
+        std::abort();
+      }
+    });
+  struct joiner {
+    std::atomic<bool> &flag;
+    std::thread &t;
+    ~joiner() {
+      flag.store(true);
+      if (t.joinable())
+        t.join();
+    }
+  } join_watchdog{ko_returned, watchdog};
+  const std::size_t placed_at_kill = noted.get().size();
+  const std::uint64_t forced_at_kill = pool.stats().forced_moves;
+  bool returned = false;
+  try {
+    pool.kill_owner("ko4f");
+    returned = true;
+  } catch (const std::exception &e) {
+    ADD_FAILURE() << "kill_owner threw: " << e.what();
+  }
+  ko_returned.store(true);
+  if (watchdog.joinable())
+    watchdog.join();
+  ASSERT_TRUE(returned);
+  // At its return: nothing of the owner live, no spawn entry waiting, nothing in flight.
+  EXPECT_EQ(live(), 0u) << "a process of the owner was live, or a spawn entry waited";
+  EXPECT_EQ(a.router().owner_gate("ko4f")->in_flight(), 0u);
+  const std::pair<std::uint64_t, std::uint64_t> at_return = sums();
+
+  // Later, the pool still forcing moves: none created or adopted since; none live.
+  for (int round = 0; round < 200; ++round)
+    frame();
+  EXPECT_EQ(live(), 0u);
+  EXPECT_EQ(sums().first, at_return.first) << "a process was adopted after kill_owner returned";
+  EXPECT_EQ(sums().second, at_return.second) << "a child was created after kill_owner returned";
+  const std::vector<int> kids = noted.get();
+  int killed = 0, never = 0;
+  for (const int c : kids) {
+    std::optional<process_status> status;
+    for (exec_group *g : gs)
+      read(*g, [&] {
+        if (const std::optional<process_info> i = g->sched().get_process_info(c))
+          status = i->status;
+      });
+    if (!status)
+      ++never;
+    else if (*status == process_status::killed)
+      ++killed;
+    else
+      ADD_FAILURE() << "child " << c << " is " << to_string(*status) << " after kill_owner";
+  }
+  read(*pa.group(), [&] { EXPECT_TRUE(rt_finished(pa.sched(), p1)); });
+  read(*pb.group(), [&] { EXPECT_TRUE(rt_finished(pb.sched(), p2)); });
+  std::uint64_t adopt_killed = 0;
+  for (exec_group *g : gs)
+    adopt_killed += g->sched().move_counters().adopt_killed;
+  std::printf("KO-4 (forced moves, %s): %zu children when kill_owner began, %zu in all (%d "
+              "killed, %d never created, %d refused); %llu forced moves posted before it, %llu "
+              "adopted, %llu adopts killed\n",
+              attached ? "attached" : "listed", placed_at_kill, kids.size(), killed, never,
+              noted.refused_count(), static_cast<unsigned long long>(forced_at_kill),
+              static_cast<unsigned long long>(at_return.first),
+              static_cast<unsigned long long>(adopt_killed));
+  set.reset();
+}
+
+} // namespace
+
+// KO-4, forced moves (S3-Q10; S3.md 4's KO-4 "during forced moves"): pool.kill_owner on the host
+// thread while the pool's forced moves move the owner's children between the set's groups (and
+// its parents still spawn): the call returns; when it does, no process of the owner is live in any
+// group and nothing is in flight (the gate's count is 0); after it, with the pool still forcing
+// moves, no child is created and none adopted (the set's spawned and adopted counts stay; an adopt
+// in flight when it closed the gate was killed where it landed: adopt_killed); every child the
+// parents were given a pid for is killed or was never created. Listed at threads 0, and attached
+// at threads 4 (with workers).
+TEST(Router, KO04_KillOwnerDuringForcedMoves) {
+  {
+    SCOPED_TRACE("listed, threads 0");
+    ko4f_cell(false, 0);
+  }
+  if (threads_compiled_in) {
+    SCOPED_TRACE("attached, threads 4");
+    ko4f_cell(true, 4);
+  }
+}
+
+// --- S3c: the forced-move leg's sentinel (S3.md 5; td 4.13) ---
+//
+// state_exec_router_test_force_process_move runs this suite whole with
+// CVC_EXEC_FORCE_PROCESS_MOVE=1, but only RT-2 and KO-4 have movable children living past their
+// groups' 10th pumps, and nothing there reports the forced moves. This case does, so a leg in
+// which nothing moved fails here, and the default run checks the knob is off.
+
+namespace {
+
+// CVC_EXEC_FORCE_PROCESS_MOVE as exec_pool reads it when a pool is built: exactly "1" is on.
+bool s3cf_knob() {
+  const char *v = std::getenv("CVC_EXEC_FORCE_PROCESS_MOVE");
+  return v && v[0] == '1' && v[1] == '\0';
+}
+
+} // namespace
+
+// The sentinel: a pool built with pool_options' defaults for the forced moves (force_process_move
+// false, so only the variable can turn the trigger on), threads 0; a parent in a group of its own
+// (prefix "s3cfr") spawning six movable children (make_spawn_context's default) into a listed set
+// of three groups, each child busy for 400 turns of a loop and sending the parent a message every
+// 100, routed from whichever group holds it then; every group pumped 50 steps at a time, so each
+// child lives well over 10 pumps of its group. pool_stats::forced_moves and the set's process moves
+// are above 0 exactly when CVC_EXEC_FORCE_PROCESS_MOVE=1, and 0 otherwise; either way the parent
+// receives all 24 messages and every child takes the same steps.
+TEST(Router, S3cF_ForcedMovesHappenExactlyUnderTheProcessKnob) {
+  const bool knob = s3cf_knob();
+  rt_app a(rt_pool(0));
+  cvc::exec_pool &pool = a.pool();
+  rt_node parent(a.app, "s3cfr", {"s3cfr"}, "s3cfr");
+  std::unique_ptr<cvc::spawn_set> set =
+      s3b_make_set(a.app, "s3cfr", {.groups = 3, .how = cvc::spawn_set::drive::listed});
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  ASSERT_EQ(gs.size(), 3u);
+  std::vector<exec_group *> all{parent.group()};
+  all.insert(all.end(), gs.begin(), gs.end());
+  const std::string child = R"((begin (set i 0) (set n 0)
+      (while (< i 400) (begin
+        (if (= (% i 100) 99) (begin (msg-send "s3cfr.up" "tick") (set n (+ n 1))))
+        (set i (+ i 1))))
+      n))";
+  const int pid = parent.submit("(begin (for i (range 6) (spawn-isolated " + s3b_lit(child) +
+                                    ")) (set got 0) (for i (range 24) (begin (msg-recv "
+                                    "\"s3cfr.up\") (set got (+ got 1)))) got)",
+                                "", "s3cfr");
+  const auto live = [&] {
+    std::size_t n = 0;
+    for (exec_group *g : gs)
+      n += g->sched().live_processes();
+    return n;
+  };
+  const auto t0 = rt_clock::now();
+  while ((!parent.finished(pid) || live() > 0) && rt_since(t0) < kRtCeiling)
+    pool.pump_all(all, {50, kRtInf}, kRtNoDeadline);
+  ASSERT_TRUE(parent.finished(pid)) << "the parent never ended: " << parent.outcome(pid);
+  ASSERT_EQ(live(), 0u) << "a child never ended";
+  EXPECT_EQ(parent.outcome(pid), "24");
+  std::vector<std::uint64_t> steps;
+  for (exec_group *g : gs)
+    for (const process_info &i : g->sched().list_processes()) {
+      EXPECT_EQ(i.status, process_status::terminated) << "child " << i.pid;
+      steps.push_back(i.step_count);
+    }
+  ASSERT_EQ(steps.size(), 6u) << "the children's rows";
+  EXPECT_GT(steps[0], 1000u) << "a child too short to live 10 pumps of 50 steps";
+  for (std::size_t k = 1; k < steps.size(); ++k)
+    EXPECT_EQ(steps[k], steps[0]) << "a child's steps";
+  std::uint64_t moved = 0, refused = 0;
+  for (exec_group *g : gs) {
+    moved += g->sched().move_counters().moves;
+    refused += g->sched().move_counters().moves_refused;
+  }
+  const std::uint64_t forced = pool.stats().forced_moves;
+  std::printf("S3c sentinel (router): CVC_EXEC_FORCE_PROCESS_MOVE %s; %llu forced moves posted, "
+              "%llu processes moved, %llu refused; each child %llu steps\n",
+              knob ? "on" : "off", static_cast<unsigned long long>(forced),
+              static_cast<unsigned long long>(moved), static_cast<unsigned long long>(refused),
+              static_cast<unsigned long long>(steps[0]));
+  if (knob) {
+    EXPECT_GT(forced, 0u) << "CVC_EXEC_FORCE_PROCESS_MOVE=1 posted no forced move";
+    EXPECT_GT(moved, 0u) << "CVC_EXEC_FORCE_PROCESS_MOVE=1 moved no child";
+  } else {
+    EXPECT_EQ(forced, 0u) << "a forced move without CVC_EXEC_FORCE_PROCESS_MOVE=1";
+    EXPECT_EQ(moved, 0u) << "a child moved without CVC_EXEC_FORCE_PROCESS_MOVE=1";
+  }
+}

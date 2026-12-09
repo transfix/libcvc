@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/core/app.h> // spawn-isolated's fallback note (app::log)
+#include <cvc/core/exception.h> // read_only_error, for state-set-typed
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h> // async calls' futures, for await/await-all
 #include <cvc/state/state_exec/builtins.h>
@@ -25,6 +26,7 @@
 #include <cvc/state/state_exec/parser.h> // detail::read_number_text, for state-incr
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/scheduler.h>
+#include <cvc/state/state_exec/state_inspect.h> // SDK-8: state-info, state-set-typed
 #include <cvc/state/state_json.h>
 #include <iostream>
 #include <limits>
@@ -368,6 +370,53 @@ value_t intrinsic_state_exists(intrinsics_context *ctx, std::span<const value_t>
   require_root(ctx, "state-exists");
   auto &path = as_string(args[0], "state-exists");
   return value_t(read_node(ctx, path) != nullptr);
+}
+
+// (state-child-names path): the names of the node's own children, in name order, read as
+// state-get reads (SDK-8): one level, where state-children gives every descendant by its full
+// path. An empty list when the node is absent.
+value_t intrinsic_state_child_names(intrinsics_context *ctx, std::span<const value_t> args) {
+  expect_exact(args, 1, "state-child-names");
+  require_root(ctx, "state-child-names");
+  auto &path = as_string(args[0], "state-child-names");
+  const state_ptr node = read_node(ctx, path);
+  if (!node)
+    return make_list();
+  std::vector<std::string> names = node->childNames();
+  std::vector<value_t> result;
+  result.reserve(names.size());
+  for (std::string &n : names)
+    result.emplace_back(std::move(n));
+  return make_list(std::move(result));
+}
+
+// (state-info path): the node's record (SDK-8, state_inspect.h): its value and type, data type,
+// comment, flags, properties, times, child count and link; nil when it is absent.
+value_t intrinsic_state_info(intrinsics_context *ctx, std::span<const value_t> args) {
+  expect_exact(args, 1, "state-info");
+  require_root(ctx, "state-info");
+  return state_info(pinned_root(ctx), as_string(args[0], "state-info"));
+}
+
+// (state-set-typed path text [type]): writes `text` as the node's own value type, keeping the type
+// name, or as `type` when given (SDK-8, the inspector's write-back; state_inspect.h). Text that is
+// not of the type is a ValueError, a read-only node a PermissionError, and neither writes. Returns
+// the text stored.
+value_t intrinsic_state_set_typed(intrinsics_context *ctx, std::span<const value_t> args) {
+  if (args.size() < 2 || args.size() > 3)
+    throw dsl_error("TypeError", "state-set-typed: expected 2 or 3 arguments, got " +
+                                     std::to_string(args.size()));
+  require_root(ctx, "state-set-typed");
+  auto &path = as_string(args[0], "state-set-typed");
+  const std::string text = atomic_scalar(args[1], "state-set-typed");
+  const std::string type = args.size() == 3 ? as_string(args[2], "state-set-typed") : "";
+  try {
+    return value_t(state_set_typed(pinned_root(ctx), path, text, type));
+  } catch (const cvc::read_only_error &e) {
+    throw dsl_error("PermissionError", std::string("state-set-typed: ") + e.what());
+  } catch (const std::invalid_argument &e) {
+    throw dsl_error("ValueError", "state-set-typed: " + path + ": " + e.what());
+  }
 }
 
 value_t intrinsic_state_delete(intrinsics_context *ctx, std::span<const value_t> args) {
@@ -1369,6 +1418,8 @@ value_t intrinsic_ps(intrinsics_context *ctx, std::span<const value_t> args) {
     entries.emplace_back("steps", value_t(static_cast<int64_t>(pi.step_count)));
     // Whose it is: its chroot relative to its owner's root (docs/roadmap/ARIADNE_SHELL.md 4.10).
     entries.emplace_back("scope", value_t(pi.scope));
+    // Its owner tag ("ari#<n>:<prefix>" for an Ariadne document's; "" unowned; SDK-9).
+    entries.emplace_back("owner", value_t(pi.owner));
     result.push_back(make_dict(std::move(entries)));
   }
   return make_list(std::move(result));
@@ -1425,6 +1476,7 @@ value_t inspect_elsewhere(const intrinsics_context *ctx, int pid) {
   entries.emplace_back("priority", value_t(static_cast<int64_t>(row->base_priority)));
   entries.emplace_back("uid", value_t(row->uid));
   entries.emplace_back("scope", value_t(row->scope));
+  entries.emplace_back("owner", value_t(row->owner));
   entries.emplace_back("steps", value_t(static_cast<int64_t>(row->steps)));
   entries.emplace_back("parent_pid", value_t(static_cast<int64_t>(row->parent_pid)));
   entries.emplace_back("locks_held", value_t(static_cast<int64_t>(row->locks_held.size())));
@@ -1455,6 +1507,7 @@ value_t intrinsic_inspect(intrinsics_context *ctx, std::span<const value_t> args
   entries.emplace_back("uid", value_t(info->uid));
   entries.emplace_back("gid", value_t(info->gid));
   entries.emplace_back("scope", value_t(info->scope));
+  entries.emplace_back("owner", value_t(info->owner));
   entries.emplace_back("steps", value_t(static_cast<int64_t>(info->step_count)));
   append_budget_usage(entries, *info);
   entries.emplace_back("elapsed_time", value_t(info->elapsed_time));
@@ -1877,6 +1930,9 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
   reg("state-set", intrinsic_state_set);
   reg("state-children", intrinsic_state_children);
   reg("state-exists", intrinsic_state_exists);
+  reg("state-child-names", intrinsic_state_child_names);
+  reg("state-info", intrinsic_state_info);
+  reg("state-set-typed", intrinsic_state_set_typed);
   reg("state-delete", intrinsic_state_delete);
   reg("state-data-get", intrinsic_state_data_get);
   reg("state-data-set", intrinsic_state_data_set);

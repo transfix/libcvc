@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cvc/core/app.h>
 #include <cvc/core/process.h>
+#include <cvc/core/text.h>
 #include <cvc/world/model_assets.h>
 #include <filesystem>
 #include <fstream>
@@ -69,8 +70,12 @@ std::string quoted(const std::string &s) {
 std::vector<double> triple(const ptree &pt, const std::string &key, const std::string &what) {
   std::vector<double> v;
   if (const auto c = pt.get_child_optional(key))
-    for (const auto &e : *c)
-      v.push_back(e.second.get_value<double>());
+    for (const auto &e : *c) {
+      double x = 0.0; // in the C form whatever the locale
+      if (!cvc::text::parse_number(e.second.data(), x))
+        throw std::runtime_error(what + ": " + key + " is not three numbers");
+      v.push_back(x);
+    }
   if (v.size() != 3)
     throw std::runtime_error(what + ": " + key + " is not three numbers");
   for (double x : v)
@@ -151,7 +156,10 @@ model_asset parse_model_asset(const std::string &json_text, const std::string &d
       model_lod l;
       l.file = e.second.get<std::string>("file", "");
       l.triangles = e.second.get<std::uint64_t>("triangles", 0);
-      l.world_error_m = e.second.get<double>("world_error_m", 0.0);
+      l.world_error_m = 0.0; // in the C form whatever the locale; missing or not a number is 0
+      if (const auto err = e.second.get_optional<std::string>("world_error_m"))
+        if (!cvc::text::parse_number(*err, l.world_error_m))
+          l.world_error_m = 0.0;
       l.texture_px = e.second.get_optional<int>("texture_px").value_or(0);
       if (l.file.empty())
         throw std::runtime_error(what + " '" + a.name + "': a LOD with no file");

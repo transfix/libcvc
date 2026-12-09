@@ -274,7 +274,7 @@ public:
       o.count = [this](const std::string &expr) { return count(expr); };
       o.physics_key = "scenes." + sc.id + ".physics";
       s->realized = realize_scene(*s->sg, sc, sub_prefix, warns, o);
-      s->realized.clock.present = false; // the mount's scene drives the clock they share
+      s->realized.follow_clock = true; // the mount's scene drives the clock they share
       m->scenes.push_back(std::move(s));
     }
     mounts_[id] = std::move(m);
@@ -469,25 +469,33 @@ public:
   // adapter draws, each in a holon of its own on its own clock: the main scene's, the document's
   // scenes: entries', and each mounted scene's and its scenes:'.
   void start_world_thread(bool live) {
-    // A thread asked for in a build without threads (single-thread wasm): the frame's thread.
-    const bool threaded = world_thread_ && live && ari::world_worker::available();
+    // A thread asked for: the host's --world-thread for every world, or a scene's own world: {
+    // thread: true } for its world. In a build without threads (single-thread wasm), and on a
+    // fixed clock, the frame's thread.
+    const bool can = live && ari::world_worker::available();
+    const auto threaded_for = [&](const RealizedScene &r) {
+      return can && (world_thread_ || r.world_thread);
+    };
+    const bool threaded = threaded_for(realized_);
     if (world_worker_ && (!world_worker_->error().empty() || world_worker_->threaded() != threaded))
       stop_local_user(); // before its worker
     drop_holon(realized_, world_worker_, world_thread_tried_, threaded);
     if (haveScene_)
       start_holon(realized_, world_worker_, world_thread_tried_, threaded, "the scene's world");
     for (auto &s : scenes_) {
-      drop_holon(s->realized, s->worker, s->worker_tried, threaded);
-      start_holon(s->realized, s->worker, s->worker_tried, threaded,
+      const bool t = threaded_for(s->realized);
+      drop_holon(s->realized, s->worker, s->worker_tried, t);
+      start_holon(s->realized, s->worker, s->worker_tried, t,
                   "the world of scenes: '" + s->id + "'");
     }
     for (auto &[id, m] : mounts_) {
-      drop_holon(m->realized, m->worker, m->worker_tried, threaded);
-      start_holon(m->realized, m->worker, m->worker_tried, threaded,
-                  "the world mounted at '" + id + "'");
+      const bool tm = threaded_for(m->realized);
+      drop_holon(m->realized, m->worker, m->worker_tried, tm);
+      start_holon(m->realized, m->worker, m->worker_tried, tm, "the world mounted at '" + id + "'");
       for (auto &s : m->scenes) {
-        drop_holon(s->realized, s->worker, s->worker_tried, threaded);
-        start_holon(s->realized, s->worker, s->worker_tried, threaded,
+        const bool ts = threaded_for(s->realized);
+        drop_holon(s->realized, s->worker, s->worker_tried, ts);
+        start_holon(s->realized, s->worker, s->worker_tried, ts,
                     "the world of scenes: '" + s->id + "' mounted at '" + id + "'");
       }
     }
@@ -657,10 +665,16 @@ public:
     if (haveScene_) // declarative stream / volren / volslice service, and the scene clock
       tick_scene(realized_, view_->renderer(), tick_dt_);
     if (!scenes_.empty() && !view_->isClosed()) {
+      // One scene drives the document's clock: its main scene when that runs on the clock, else
+      // the first scenes: entry that does. The others follow it, so it runs once a frame.
+      bool driven = haveScene_ && realized_.clock.present;
       ViewportManager &vm = view_->viewportManager();
       for (auto &s : scenes_)
-        if (vm.hasViewport(s->anchor))
+        if (vm.hasViewport(s->anchor)) {
+          s->realized.follow_clock = driven;
           tick_scene(s->realized, vm.viewport(s->anchor).renderer(), tick_dt_);
+          driven = driven || s->realized.clock.present;
+        }
     }
     // ARIADNE_SHELL.md 4.4 each mount's world steps on its own clock, in the background too,
     // unless it holds while no view drew its scene last frame.

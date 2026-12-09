@@ -286,6 +286,12 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
            COMMAND ari test --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/processes_component.ari"
            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  # The dev tools (components/dev/state_inspector.ari, exec_console.ari; VOLROVER-TEXMOL-APPS-ROADMAP
+  # §7.3): the demo's tests, typed seeds from init:, a node shown, and Set refusing text for an int.
+  add_test(NAME ari_dev_tools
+           COMMAND ari test --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/dev_tools.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   # A type: table's rows sorted, paged and cached (components/paged_table.ari): the sort string, rows
   # the document holds turned a page at a time, and the page cache's keys, LRU and expiry
   # (tests/paged_table_component.ari).
@@ -307,10 +313,30 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
   add_test(NAME ari_sandbox_mounted
            COMMAND ari test --mounted "${CMAKE_CURRENT_SOURCE_DIR}/tests/sandbox_component.ari"
            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  # ARIADNE_SHELL.md 4.9 (SH19) the bar line: the shell's (app_menus: Apps) holds its own menus and
+  # no application's, on each terminal backend; apps_demo.ari's (no app_menus:) is today's.
+  set(_sh19_bars "")
+  foreach(_backend ftxui tvision)
+    if(_backend STREQUAL "tvision" AND NOT CVC_ARIADNE_TVISION_ENABLED)
+      continue()
+    endif()
+    add_test(NAME ari_snapshot_shell_bar_${_backend}
+             COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>"
+                     "-DARGS=snapshot@@--backend@@${_backend}@@--width@@100@@--height@@6@@--frames@@10@@--component-path@@${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne@@${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components/shell.ari@@--catalog@@${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/shell_apps.json@@--open@@counter,json_feed"
+                     "-DEXPECT1= Apps  Settings  Help  Windows                    "
+                     "-DREJECT1= Windows  Counter"
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
+    add_test(NAME ari_snapshot_apps_demo_bar_${_backend}
+             COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>"
+                     "-DARGS=snapshot@@--backend@@${_backend}@@--width@@100@@--height@@4@@--frames@@5@@${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/apps_demo.ari"
+                     "-DEXPECT1= File  tray demo  Counter (counter)  Counter (counter_2)  Windows "
+                     -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
+    list(APPEND _sh19_bars ari_snapshot_shell_bar_${_backend} ari_snapshot_apps_demo_bar_${_backend})
+  endforeach()
   set_tests_properties(ari_docset ari_url_document ari_chat_component ari_processes_component
                        ari_paged_table_component
                        ari_rich_text ari_snapshot_click ari_grants_alone ari_grants_mounted
-                       ari_sandbox_mounted PROPERTIES
+                       ari_sandbox_mounted ${_sh19_bars} PROPERTIES
                        SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
 endif()
 
@@ -445,6 +471,15 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
                 "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/shell_apps.json"
                 "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne" ${_backend})
       set_tests_properties(ari_run_shell_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      # ARIADNE_SHELL_SH17.md 4.12 (SH17c): the shell with a sandboxed application in a process of
+      # its own: it works, what its process prints stays off the screen, and a Ctrl-C closes the
+      # shell and its process. Skipped in a build without ari-sandbox.
+      add_test(NAME ari_run_shell_sandboxed_${_backend}
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/shell_sandbox_tmux_test.sh" $<TARGET_FILE:ari>
+                "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components/shell.ari"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne" ${_backend})
+      set_tests_properties(ari_run_shell_sandboxed_${_backend} PROPERTIES SKIP_RETURN_CODE 77
+                           TIMEOUT 90)
       # The nicotina golden on a real terminal (ARIADNE_SHELL.md 4.12, SH15): a click on a fixture
       # feed's link opens the signed archive `ari pack` made, served from localhost, at once, with
       # its badge; a page comes back as kind other. shell_remote_golden checks the rest GL-free.

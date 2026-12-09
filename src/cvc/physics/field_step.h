@@ -134,6 +134,19 @@ private:
   std::exception_ptr _error;
 };
 
+// What the fields keep of a dynamic body's extent, from what it was added as (body_desc): its
+// cells' body-local box (their centres' bounds, with its hull's vertices) and a cell's size, as
+// field_set::body_added makes them (field_body::lo, hi and cell). A convex hull's cells are those
+// `inside` keeps (a world asks its backend, shape_interior); a sphere's and a box's need nothing.
+// False for a body the fields do not record (not dynamic, a mesh or terrain, no cells). A mirror of
+// a wake (wake_replica.h) boxes its bodies with it as the field step boxes them.
+bool cells_extent(const body_desc &d, const std::function<bool(const vec3 &)> &inside, vec3 &lo,
+                  vec3 &hi, vec3 &cell);
+// The world box round a body's cells at a pose (lo and hi in x, y and z): their body-local box
+// turned and moved, padded by half a cell. The field step's box of a body.
+void cells_box(const vec3 &cells_lo, const vec3 &cells_hi, const vec3 &cell, const vec3 &position,
+               const quat &rotation, double lo[3], double hi[3]);
+
 // Which of a fluid's wake's waves field_set::water_at adds (field::wake): none, or every body's
 // (`body` invalid), or the others' as `body` feels them, never its own. Outside field_set, so
 // water_at can default it: a nested class's member initializers are not usable in a default
@@ -189,9 +202,11 @@ public:
   // The water at `p` at field time `t`: the first fluid field, in id order, whose box holds `p`
   // in x and y and reaches below it. False if none does; `out` is then dry and still. With
   // `wake.on` its wake's waves too: their height in the top, their motion at p's depth below it
-  // in the velocity. It reads the surface held at t (held_at), as the step does. One caller at a
-  // time (world calls are, under the world's lock): it may hold the surface at a new time, and
-  // with a wake it makes the wake's depths when they are due.
+  // in the velocity; or a followed wake's frame at t (field::followed_wake), the same for every
+  // body (the frame already leaves out the waves of the body it is for). It reads the surface held
+  // at t (held_at), as the step does. One caller at a time (world calls are, under the world's
+  // lock): it may hold the surface or a followed wake's frame at a new time, and with a wake it
+  // makes the wake's depths when they are due.
   bool water_at(const vec3 &p, double t, physics::water_sample &out,
                 const wake_read &wake = {}) const;
 
@@ -236,11 +251,13 @@ public:
   // Wakes (field::wake). Whether any fluid has one; each wake field's id and its wake's state, in
   // id order, for world::save; and restoring them (throws cvc::physics_error if this world's
   // wakes differ from the state's). A wake's window and the height of all its waves at (x, y).
+  // A followed wake (field::followed_wake) is none of these: an input, never saved or hashed.
   bool has_wakes() const;
   void save_wakes(std::string &out) const;
   // `version`: the section's (CVCWAKE1 or CVCWAKE2; save_wakes writes 2).
   void restore_wakes(const std::string &in, std::size_t &pos, int version);
-  wake_info wake(field_id id) const;
+  // `fixed_dt`: the world's physics step (wake_info::period_steps).
+  wake_info wake(field_id id, double fixed_dt) const;
   double wake_height(field_id id, double x, double y) const;
 
 private:
@@ -257,6 +274,13 @@ private:
   // is often not the step's (a boat plant reads the water before it), and kept for the reads after
   // it until one at another time or the field changes. Not for several threads at once.
   const fluid_surface *held_at(const compiled_field &cf, double t) const;
+  // Field `cf`'s followed wake's frame at field time t (field::followed_wake), held: the follow is
+  // asked once per field and time, by the first read at t (often a boat plant's, before the step),
+  // and its frame kept for the reads after it until one at another time or the field changes. Null
+  // for no waves (or no follow). Not for several threads at once.
+  const wake_frame *frame_at(const compiled_field &cf, double t) const;
+  // The frame frame_at holds for `cf` at t, or null: read only, so the field workers may call it.
+  const wake_frame *held_frame(const compiled_field &cf, double t) const;
 
   std::map<std::uint32_t, compiled_field> _fields;
   std::map<std::uint32_t, field_body> _bodies;
@@ -272,6 +296,14 @@ private:
     std::shared_ptr<const fluid_surface> at; // null: the surface has no per-time work
   };
   mutable std::vector<held_surface> _held;
+  // Each followed wake's frame at one field time (frame_at), as _held keeps the surfaces.
+  struct held_frame_at {
+    const compiled_field *field = nullptr;
+    const wake_follow *follow = nullptr; // the field's follow it was asked of
+    double t = 0.0;
+    std::shared_ptr<const wake_frame> frame; // null: no waves then
+  };
+  mutable std::vector<held_frame_at> _frames;
 };
 
 } // namespace detail

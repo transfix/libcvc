@@ -10,6 +10,8 @@
 // holds, at the next frame. These tests check the loader, the arithmetic and the Runtime, on a
 // backend that draws nothing (the terminals' own are ariadne_ftxui_test's).
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cvc/ariadne/app_runtime.h>
@@ -31,6 +33,7 @@
 #include <vector>
 
 using namespace cvc::ariadne;
+using cvc_test::TempPath;
 namespace fs = std::filesystem;
 
 namespace {
@@ -104,6 +107,14 @@ struct ShellBackend : Backend {
   }
   bool menu_item_action(const char *l) override {
     log.push_back(std::string(disabled > 0 ? "name:" : "item:") + l);
+    return take(l);
+  }
+  // ARIADNE_SHELL.md 4.7 (SH19c) an item with its key: "item:<label> [<key>]", "[(<key>)]" shadowed
+  bool menu_item_with(const char *l, const MenuItemLook &look) override {
+    if (look.shortcut.empty())
+      return menu_item_action(l);
+    log.push_back(std::string("item:") + l + " [" +
+                  (look.shortcut_shadowed ? "(" + look.shortcut + ")" : look.shortcut) + "]");
     return take(l);
   }
   BoolEdit menu_item_toggle(const char *l, bool cur) override {
@@ -321,7 +332,7 @@ struct Shell {
   ShellBackend be;
   explicit Shell(const std::string &name, const char *shell = kShell, SceneAdapter *scene = nullptr)
       : art(app, "ui.shell", scene) {
-    dir = fs::temp_directory_path() / ("ariadne_contributes_" + name);
+    dir = cvc_test::own_temp_path("ariadne_contributes_" + name);
     fs::remove_all(dir);
     write_doc(dir, "lab.ari", kLab);
     art.set_backend(be);
@@ -391,8 +402,7 @@ root:
 }
 
 TEST(AriadneContributesLoader, AFragmentsContributesAndSharesAreOnItsMount) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_contributes_fragment";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_contributes_fragment");
   write_doc(dir, "lab.ari", kLab);
   write_doc(dir, "middle.ari", R"(meta: { name: Middle, min_libcvc: "0.0.0" }
 shares:
@@ -483,8 +493,7 @@ root:
 }
 
 TEST(AriadneContributesLoader, AMountsSlotAsksAndALoadDoesNot) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_contributes_ask_loader";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_contributes_ask_loader");
   write_doc(dir, "lab.ari", kLab);
   const fs::path doc = write_doc(dir, "doc.ari", R"(meta: { name: Doc, min_libcvc: "0.0.0" }
 root:
@@ -527,8 +536,7 @@ root:
 
 // The scene window the loader builds for a mount opens the shell's `scene` right-click menu.
 TEST(AriadneContributesLoader, TheSceneWindowsViewIsTheSceneMenu) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_contributes_scene_window";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_contributes_scene_window");
   write_doc(dir, "viewer.ari", R"(meta: { name: Viewer, min_libcvc: "0.0.0" }
 scene:
   nodes:
@@ -761,8 +769,7 @@ TEST(AriadneContributesRuntime, AWithdrawnTokenTakesItsItemsAwayAtTheNextFrame) 
 // own (no name: they are its own), a menu it has not got is added to its bar, and its `scene`
 // right-click items are the main view's menu, which opens without a context_menu: of its own.
 TEST(AriadneContributesRuntime, ADocumentAloneAddsTheSameItemsToItsOwnMenus) {
-  const fs::path dir = fs::temp_directory_path() / "ariadne_contributes_alone";
-  fs::remove_all(dir);
+  const TempPath dir("ariadne_contributes_alone");
   const fs::path doc = write_doc(dir, "lab.ari", R"(meta: { name: FE Lab, min_libcvc: "0.0.0" }
 requires: [extend.menubar, extend.context_menu]
 menubar:
@@ -1057,4 +1064,105 @@ root:
   EXPECT_EQ(peek(s.app, racer + ".answer"), "refused");
   EXPECT_EQ(peek(s.app, "ui.shell.shell.front"), "");
   EXPECT_EQ(peek(s.app, "ui.shell.apps.racer.status"), "open") << "withdrawn, not reopened";
+}
+
+// ── SH19c: menus by id, groups and order, an item's key, ariadne.mounted ────────────────────────
+
+namespace {
+// A shell with a Help menu by id, its own key (Ctrl+Q), and a slot that grants delegate.keys.
+const char *const kShellHelp = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+keys:
+  quit: { label: Quit the shell, key: Ctrl+Q, on: (state-set "quit" "yes") }
+menubar:
+  - menu: Help
+    id: help
+    items:
+      - { menu_item: Shell guide, on: (state-set "guide" "yes") }
+root:
+  - mounts: apps
+    grants: [extend.tray, extend.menubar, delegate.keys]
+)";
+// An application adding to Help by its id, in two groups, with keys of its own on its items.
+const char *const kHelpLab = R"(meta: { name: FE Lab, min_libcvc: "0.0.0" }
+requires:
+  - {name: extend.menubar, optional: true}
+  - {name: delegate.keys, optional: true}
+keys:
+  go: { label: Go, key: Ctrl+G, on: (state-set "went" "yes") }
+  stop: { label: Stop, key: Ctrl+Q, on: (state-set "stopped" "yes") }
+  leave: { label: Leave, key: Escape, on: (state-set "left" "yes") }
+contributes:
+  menus:
+    help:
+      - { menu_item: Lab guide, on: (state-set "lab_guide" "yes"), section: b, order: 2 }
+      - { menu_item: About FE Lab, on: (state-set "about" "yes"), section: a }
+      - { menu_item: Lab notes, on: (state-set "notes" "yes"), section: b, order: 1 }
+menubar:
+  - menu: Run
+    items:
+      - { menu_item: Go, key: go }
+      - { menu_item: Stop, key: stop }
+      - { menu_item: Leave, key: leave }
+root:
+  - text: lab
+)";
+} // namespace
+
+// ARIADNE_SHELL.md 4.7 (SH19c) a lower-case key under contributes: menus: names a menu's id: the
+// application's items join the shell's Help after its own, under its name, sorted by section: then
+// order:, and run in its scope.
+TEST(AriadneContributesRuntime, SH19_AnItemAddedByIdJoinsItsMenuGroupedAndSorted) {
+  Shell s("help_id", kShellHelp);
+  write_doc(s.dir, "help_lab.ari", kHelpLab);
+  s.open("lab", "help_lab.ari");
+  ASSERT_EQ(peek(s.app, "ui.shell.apps.lab.status"), "open")
+      << peek(s.app, "ui.shell.apps.lab.error");
+  s.rt().render();
+  EXPECT_EQ(s.be.menu({"Help"}),
+            (std::vector<std::string>{"item:Shell guide", "---", "name:FE Lab", "item:About FE Lab",
+                                      "item:Lab notes", "item:Lab guide"}))
+      << joined(s.be.log);
+  EXPECT_TRUE(s.be.menu({"FE Lab", "Help"}).empty()) << "it has a home: not in its own menu";
+  s.click("Lab notes", "Help");
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.lab.notes"), "yes") << "the application's scope";
+
+  // A shell with no menu of that id: the items go in the application's own menu, titled Help.
+  Shell bare("help_none");
+  write_doc(bare.dir, "help_lab.ari", kHelpLab);
+  bare.open("lab", "help_lab.ari");
+  bare.rt().render();
+  const std::vector<std::string> own = bare.be.menu({"FE Lab", "Help"});
+  EXPECT_TRUE(has(own, "item:About FE Lab")) << joined(bare.be.log);
+}
+
+// ARIADNE_SHELL.md 4.7 (SH19c) an item's key: shows its binding's key; a key the shell keeps
+// (Ctrl+Q) or the backend keeps (Escape) shows shadowed, and opening warns once; an item with no
+// on: runs its binding's. Without delegate.keys every key shows shadowed. ariadne.mounted is 1 in a
+// mount and 0 in the outermost document.
+TEST(AriadneContributesRuntime, SH19_AnItemShowsItsKeyAndTheShellsKeysWin) {
+  Shell s("keys", kShellHelp);
+  write_doc(s.dir, "help_lab.ari", kHelpLab);
+  s.open("lab", "help_lab.ari");
+  ASSERT_EQ(peek(s.app, "ui.shell.apps.lab.status"), "open")
+      << peek(s.app, "ui.shell.apps.lab.error");
+  s.rt().render();
+  EXPECT_EQ(s.be.menu({"FE Lab", "Run"}),
+            (std::vector<std::string>{"item:Go [Ctrl+G]", "item:Stop [(Ctrl+Q)]",
+                                      "item:Leave [(Escape)]"}))
+      << joined(s.be.log);
+  const std::vector<std::string> warnings = s.rt().take_reactive_warnings();
+  EXPECT_TRUE(warned(warnings, "its key 'Ctrl+Q' for 'stop' is the document's that loads it"))
+      << joined(warnings);
+  EXPECT_TRUE(warned(warnings, "its key 'Escape' for 'leave' is the host's")) << joined(warnings);
+  s.click("Go", "Run");
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.lab.went"), "yes") << "its binding's on:, in its scope";
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.mounted"), "0");
+  EXPECT_EQ(peek(s.app, "ui.shell.includes.lab.ariadne.mounted"), "1");
+
+  // Not granted delegate.keys: its keys never reach it, so each shows shadowed.
+  Shell held("keys_none");
+  write_doc(held.dir, "help_lab.ari", kHelpLab);
+  held.open("lab", "help_lab.ari");
+  held.rt().render();
+  EXPECT_TRUE(has(held.be.menu({"FE Lab", "Run"}), "item:Go [(Ctrl+G)]")) << joined(held.be.log);
 }

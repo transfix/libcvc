@@ -613,7 +613,7 @@ environment variable chooses it.
 | Ariadne `init:` | a private `scheduler`, run to completion on the loading thread (at most 10 million steps and 5 s), with an inline async host of its own (`ictx.host`), which runs async calls in the step and charges them to the script's process | `round_robin` | the app's manager, same thread; never waits for a lock |
 | Ariadne's read lane (`visible_when`, computed `bind:`, ...) | none: a long-lived `stackless_evaluator` (`ReactiveEngine`), during the render walk | - | - |
 | pycvc `Exec(app)` | a private `async_scheduler` per `Exec`, stepped by whichever Python thread calls `run()` | its `policy` argument, else `state_exec.policy` | the app's manager, `threaded_host_attach()` |
-| pycvc `ExecPool(app)`'s pooled `Exec`s | an `exec_group` each, pumped by the app's `exec_pool` on its workers and the thread calling `run_all` | `state_exec.policy` | the app's manager, in the manager's own mode |
+| pycvc `ExecPool(app)`'s pooled `Exec`s | an `exec_group` each, pumped by the app's `exec_pool` on its workers and the thread calling `run_all` (fork-join); with `mode="continuous"`, attached for each batch and pumped by the workers whenever it has work (at `threads=0` by the `run_all` thread's `pump_host`) | `state_exec.policy` | the app's manager, in the manager's own mode |
 | A program's `spawn-isolated` children, when its owner has a spawn set (an Ariadne document at `ariadne.exec.spawn_groups`, a pooled `Exec` at `ExecPool(spawn_groups=)`, a C++ host's `cvc::spawn_set`) | the set's `exec_group`s, driven as the host drives its own groups (frame groups, the host's `pump_all` list, or attached); without a set, the caller's own scheduler ([Isolated spawns](#isolated-spawns-spawn-isolated)) | `state_exec.policy` | the app's manager, in the manager's own mode |
 | A host's `exec_group` | the group's own `async_scheduler`, pumped by `app.exec_pool().pump_all` (or `app.exec_pump_frame()` for a registered frame group) on the pool's workers and the calling thread, or by `exec_group::pump` on the host's thread; attached (`exec_pool::attach`), by the pool's workers whenever it has work, or by its attaching thread's `pump_host` ([Continuous mode](#continuous-mode)) | `state_exec.policy` | the app's manager, in the manager's own mode |
 | `pycvc.scheduler(policy)`, `pycvc.async_scheduler(policy)`, or one built in C++ | the one built | the one passed (`round_robin` by default in C++) | private, unless given one with `set_lock_manager` |
@@ -1284,7 +1284,9 @@ thread's host queue instead ([Continuous mode](#continuous-mode)).
 whenever they have work (a server, a headless simulation) attaches them instead (threaded
 execution's S2a; STATE_EXEC_THREADED.md 4.4, 4.9, 4.12; APP_API.md, "Continuous mode", has the
 loop): `pool.attach(group)`, on the thread that will drive them, the group's **attaching thread**.
-Ariadne and pycvc's `ExecPool` stay fork-join.
+Ariadne stays fork-join, and so does pycvc's `ExecPool` by default;
+`ExecPool(..., mode="continuous")` attaches its pooled groups for each batch, its `run_all` thread
+their attaching thread ([`ExecPool` or several `Exec`s](#execpool-or-several-execs)).
 
 **What runs where.**
 - The group's processes run on the pool's workers, a pump at a time on the pool's budget
@@ -1428,8 +1430,11 @@ sends not yet drained (65536 by default, 0 for none). A program's `msg-send` ref
 **Control.** `pool.post_control(pid, cmd)` posts a host's command to the group `pid` is in (the
 app's pid directory has every pid from its creation to its reap), true once that group took it.
 `pool.kill_owner(owner)` kills an owner's processes in every group and returns once each group has
-done it (never from inside a pump of the pool). `pool.info(pid)` reads the row the process's group
-last published at the end of a run loop. From programs, the owner rule applies (section 4,
+done it (never from inside a pump of the pool, nor from a `done` or `on_end` that a `kill_owner`'s
+or `move`'s wait runs in its drain of an unattached group). `pool.info(pid)` reads the row the
+process's group last published at the end of a run loop. `pool.move(pid, group)` and
+`pool.post_move` move a process to another group of its spawn set ([Moving a process between
+groups](#moving-a-process-between-groups)). From programs, the owner rule applies (section 4,
 "Process Lifecycle"): a process with an owner reaches only its owner's processes, locally and in
 other groups, and owner `""` reaches nothing in another group.
 
@@ -1449,11 +1454,62 @@ messages and waits left in group 0 for a key that a new group then homes stay th
 
 Threaded execution's S3a (STATE_EXEC_THREADED.md 4.3, 4.7, 4.15; the rules are in the comment
 above `class async_scheduler` in `<cvc/state/state_exec/async_scheduler.h>`) moves a live process
-from one group's scheduler to another's, with its pid, its state and everything it holds. Nothing
-in the tree moves a process yet: S3b's `spawn-isolated` makes movable processes (a spawn set's
-children whose spawn context says so, [Isolated spawns](#isolated-spawns-spawn-isolated)), and S3c
-adds `pool.move(pid, group)` and forced moves. Until then a C++ host posts the move itself, of such
-a child or of a process it made movable itself:
+from one group's scheduler to another's, with its pid, its state and everything it holds. S3b's
+`spawn-isolated` makes movable processes (a spawn set's children whose spawn context says so,
+[Isolated spawns](#isolated-spawns-spawn-isolated)), and S3c moves them through the pool
+(`<cvc/core/exec_pool.h>`; STATE_EXEC_THREADED.md 4.15):
+
+```cpp
+cvc::exec_pool &pool = app.exec_pool();
+// kids is the owner's cvc::spawn_set; pid one of its children, now in kids.groups()[0].
+bool moved = pool.move(pid, *kids.groups()[1]);   // waits; true once the adopt is posted
+pool.post_move(pid, *kids.groups()[0],            // no wait, any thread
+               [](bool moved) { /* the drain that applies or refuses it */ });
+```
+
+- **`pool.move(pid, to)`** posts the move control below to the group the app's directory has
+  `pid` in and waits for its verdict, getting that group pumped as `kill_owner` does (drained on
+  this thread when it may be, else waited for while this thread services its host queue), so it
+  returns for every drive of a set and at threads 0. True means the adopt was posted to `to`.
+  False, with nothing posted, for a pid in no group or in group 0, a pool with no app, and a `to`
+  outside the process's spawn set or equal to its group (the target rule: the owner, its key homes
+  and its teardown stay the set's); false after the post when the source refused the move
+  (`can_move`, the walk, a closed target; counted in its `move_counters().moves_refused`) or was
+  torn down. Each try of the wait reads the directory again: while the pid has gone on to a live
+  group the wait goes on there (the control is forwarded to it), and it ends with false when the
+  group the directory names (the source, or where the pid went on to) is a failed attached group
+  (its pump threw; `take_failed`), or the source has failed and the directory names none. It
+  throws `std::logic_error` from inside a pump, a host body or a callback of the pool, the
+  source's own pump, or a `done` or `on_end` that the wait of a `kill_owner` or `move` runs in
+  its drain of an unattached group, before posting anything. A source attached to a thread that
+  never pumps it again keeps it waiting, as `kill_owner`.
+- **`pool.post_move(pid, to, done)`** posts the same control and returns at once: true when the
+  source took it, then `done` is called once with the verdict, by the group that applies or
+  refuses the control (the source, or the group its moved-to map forwards it to), or with false
+  by a destructor. False, `done` never called, for what `move` refuses before posting, and for a
+  post refused on the way (the handle's forward walk, `group_ref::post_control`: the source, or a
+  group the pid went on to, torn down). Any thread, inside pool work too.
+- **Forced moves** (`pool_options::force_process_move` or `CVC_EXEC_FORCE_PROCESS_MOVE=1`, a test
+  aid): every 10th pump of a spawn group whose set has two or more groups moves its movable ready
+  processes to the next group of the set, round robin, counted in `pool_stats::forced_moves`. It is
+  apart from `force_move` (`CVC_EXEC_FORCE_MOVE=1`), which gives each pump to another thread and
+  moves no process; either runs without the other. A move adds no step to the moved process and
+  leaves it as it was. Two forced runs in deterministic mode agree with each other; at threads 0
+  outside it they agree but for `math.random`'s draws, whose streams are then seeded from
+  `std::random_device` (unless a group is given a seed), forced or not. No test suite asserts
+  anything that depends on the schedule, so each passes under it with the same results. But a forced
+  run can differ from an unforced one wherever a result does depend on the schedule:
+  - `math.random` draws from the stream of the group that runs the call, seeded from the group's
+    name in deterministic mode, so a moved process, and every process sharing either group's
+    stream, draws other numbers;
+  - a move changes the schedule, so what can differ between pool sizes can differ here: the
+    arrival order across senders, a lock wait's steps (a section that waits takes 2 more steps)
+    and where a host-timed signal lands.
+- **Lock holders move** (since S3c): their lock records go with them, rekeyed to the target's lock
+  home inside the post (STATE_EXEC_LOCKS.md 9.3). A process waiting for a lock does not move.
+
+A C++ host can also post the move control itself, as the move core's tests do, of such a child or
+of a process it made movable itself (between groups the pool's target rule does not check):
 
 ```cpp
 // The process, made movable. Its context (ictx, the intrinsics_context its natives were registered
@@ -1506,11 +1562,11 @@ made and refused, and commands sent on.
 **What refuses a move.** `sched.can_move(pid)` (the scheduler's thread) says why a process can't
 move now, as a `move_refusal` that `to_string` names: `unknown`, `reap_marked`, `current`,
 `not_ready` (parked, paused, running or ended), `data_work` (a heap measurement included),
-`reading`, `async_call`, `watches`, `fork_family`, `lock_wait`, `holder` (until S3c moves lock
-holders), `on_complete`, `not_movable`, `shared_account` or `owner_closing`. Each is a public
-single check too (`check_status`, `check_locks`, ...). The move itself adds `other_manager`,
-`shared` (the walk refused) and `target_closed`. A refused move leaves the process where it was;
-its `done` gets false when nothing moved.
+`reading`, `async_call`, `watches`, `fork_family`, `lock_wait`, `holder` (only before S3c, which
+moves lock holders), `on_complete`, `not_movable`, `shared_account` or `owner_closing`. Each is a
+public single check too (`check_status`, `check_locks`, ...). The move itself adds
+`other_manager`, `shared` (the walk refused) and `target_closed`. A refused move leaves the process
+where it was; its `done` gets false when nothing moved.
 
 **The isolation walk** (`check_isolated(members, options, &census)`, `heap.h`) takes processes of
 one scheduler, on the thread holding its token, between steps. In `counts` mode (a move's) it
@@ -1588,8 +1644,8 @@ cvc::spawn_set kids(app, "sim", std::move(so)); // owner "sim": its programs' ch
   `make_spawn_context()` over its own base with no `after_register`, or a host's
   `make_spawn_context(base, hook, spawn_flags{true})`, its promise that its bindings capture no
   scheduler, host or group. Their scheduler is a forwarder that follows them
-  (`group_scheduler_ref`), and the move control above can move them. Ariadne's and pycvc's
-  children are never movable in Stage 3.
+  (`group_scheduler_ref`), and `pool.move`, forced moves and the move control above move them.
+  Ariadne's and pycvc's children are never movable in Stage 3.
 - **`inspect`** of a live child gives the row its group published; of an ended one, the set's row
   (status only) from its last 1024.
 - **Teardown**: `~spawn_set` closes the set (a spawn then raises `RuntimeError`), waits for spawns
@@ -1616,7 +1672,14 @@ From Python there are two ways to run programs at once (`bindings/pycvc/README.m
   app's pool, the GIL released once for the whole batch, on the pool's workers instead of Python
   threads. Its pooled `Exec`s are chrooted at `<prefix>.<i>` and reused, so their top-level
   definitions persist from program to program unless `fresh_env=True`, and they are not exposed.
-  Use it for many short programs, as a `concurrent.futures` executor would be used.
+  Use it for many short programs, as a `concurrent.futures` executor would be used. Its batches run
+  in fork-join rounds by default; with `mode="continuous"` there are no rounds: the batch attaches
+  the pooled groups to the app's pool, the workers pump each whenever it has work, and a pooled
+  `Exec` whose program ends starts its next at once, which suits batches of uneven programs (S2a's
+  A/B: 10.3% ahead on uneven groups). The results, errors and `close()` rules are the same; the
+  idle rule is read at the batch's looks, at least every `idle_timeout / 4`, and keys outside the
+  chroots (group 0) are drained at most 50 ms apart (`bindings/pycvc/README.md` has the
+  differences).
 
 Either way a registered Python function takes the GIL for its call, so programs that call Python
 serialize on it, and pure-DSL programs run in parallel.
