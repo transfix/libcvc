@@ -238,6 +238,35 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     PROPERTIES RESOURCE_LOCK cvcgl_gl_context
                SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
 
+  # `arigl test` end to end (arigl_test_command_test.cpp, docs/ARIADNE.md §13): the built arigl, run
+  # as a launcher would (../ari/ari_run.h), on documents with a scene: passing, failing, TAP, and
+  # tests that wait for a volume_grid's segmentation and a mesh_lab's decimation. Each run renders
+  # offscreen, so it takes the GL-context lock; it skips where nothing renders unless
+  # CVC_REQUIRE_RENDER is set.
+  if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN)
+    add_executable(arigl_test_command_test arigl_test_command_test.cpp)
+    target_link_libraries(arigl_test_command_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+    # Its check that the ImGui widgets draw needs an arigl with ImGui (cvcGL's CVC_ENABLE_IMGUI).
+    target_compile_definitions(arigl_test_command_test PRIVATE
+      $<$<IN_LIST:CVC_ENABLE_IMGUI,$<TARGET_PROPERTY:cvcGL,INTERFACE_COMPILE_DEFINITIONS>>:ARIGL_HAS_IMGUI>)
+    add_dependencies(arigl_test_command_test arigl)
+    # As src/ari/CMakeLists.txt does: discovery at test time on macOS and with a generous timeout
+    # on Windows.
+    include(GoogleTest)
+    if(APPLE)
+      macro(gtest_discover_tests)
+        _gtest_discover_tests(${ARGV} DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 120)
+      endmacro()
+    elseif(WIN32)
+      macro(gtest_discover_tests)
+        _gtest_discover_tests(${ARGV} DISCOVERY_TIMEOUT 120)
+      endmacro()
+    endif()
+    gtest_discover_tests(arigl_test_command_test
+                         PROPERTIES ENVIRONMENT "ARI_BINARY=$<TARGET_FILE:arigl>"
+                                    RESOURCE_LOCK cvcgl_gl_context)
+  endif()
+
   # arigl joins a relay from its document's relay: block, as ari does (attach_host_relay,
   # ARIADNE.md §9.8.3): an offscreen snapshot of src/arisrv/tests/relay_arigl.ari, against
   # arisrvx running tests/call_service.py beside tests/call_server.ari, mirrors the published svc
