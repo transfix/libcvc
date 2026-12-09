@@ -1,7 +1,8 @@
 # processes_component.ari — `ari test` for components/dev/processes.ari: its rows name each process's
 # application from its (ps) scope and the ariadne.apps mirror, the document's own by its
 # meta.name, it keeps to its row cap, its rows and the budgets' come in the order their tables'
-# sorts say, and its steps carry SI suffixes and its cpu column a percentage. ctest: ari_processes_component. (Kill, which the Runtime reports as a warning
+# sorts say, and its steps carry SI suffixes and its cpu column a percentage.
+# ctest: ari_processes_component. (Kill, which the Runtime reports as a warning
 # and `ari test` counts as a failure, is ariadne_runtime_test's.)
 #
 #   ari test --component-path src/cvc/ariadne src/ari/tests/processes_component.ari
