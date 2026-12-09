@@ -51,10 +51,10 @@ namespace conference {
 // admitted only with ttl_hops 0, which the relay takes without forwarding it to anyone.
 //
 // A call room's member (docs/roadmap/ARIADNE_CALLS.md §2.4, set_call_rooms) writes in its call's
-// room instead, conf.rooms.call-<call>.participants.<pid>, under the same rule, where the relay
-// also owns `call.sub`, `call.guest`, `call.token`, `presence` and all of `net` (call_rooms.h). It
-// writes its own `voice.talking`, `video.off`, `call.hello`, `call.keys.*` and `call.acks.*` there,
-// and nothing in the relay's main room.
+// room instead, conf.rooms.call-<call>.participants.<pid>, and there only its own `voice.talking`,
+// `video.off`, `call.hello`, and one entry of `call.keys` or `call.acks` (a delete may take all of
+// either). Everything else there is the relay's (call_rooms.h), and it writes nothing in the
+// relay's main room.
 class room_write_gate final : public cvc::state_inbound_gate {
 public:
   explicit room_write_gate(std::string room);

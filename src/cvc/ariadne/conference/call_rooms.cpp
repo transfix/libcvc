@@ -53,6 +53,13 @@ std::string who_of(const std::string &call, const std::string &sub) {
          (sub.empty() ? std::string("?") : sub);
 }
 
+// A pid the room tree takes as one segment of a path: an identifier (state names trim and skip
+// segments, so "a1." or " a1" would land on a1's keys), not a bridged user's ('_' first), and at
+// most 64 bytes.
+bool valid_member_pid(const std::string &pid) {
+  return pid.size() <= 64 && cvc::state::isValidStateName(pid) && pid[0] != '_';
+}
+
 } // namespace
 
 call_rooms::call_rooms(options o) : _opt(std::move(o)) {
@@ -111,8 +118,10 @@ std::shared_ptr<const state_call_member> call_rooms::check(const std::string &jw
       std::lock_guard<std::mutex> lk(_mu);
       ++(status == cvc::net::call_token_status::expired ? _stats.expired : _stats.refused);
     }
-    say(who_of(c.claims.call, c.claims.sub) + " refused (" + reason + ") over " + transport +
-        (peer.empty() ? std::string() : " from " + peer) + ": " + why);
+    // Before its signature verified, what it says is anyone's: marked so.
+    say(who_of(c.claims.call, c.claims.sub) + (c.verified ? "" : " (unverified)") + " refused (" +
+        reason + ") over " + transport + (peer.empty() ? std::string() : " from " + peer) + ": " +
+        why);
     return std::shared_ptr<const state_call_member>();
   };
   if (c.status != cvc::net::call_token_status::ok)
@@ -161,7 +170,12 @@ bool call_rooms::join(const state_call_member &m, const std::string &pid, const 
         std::min<std::size_t>(static_cast<std::size_t>(std::max(m.max, 1)), _opt.max_members);
     auto it = _rooms.find(m.room);
     const bool made = it == _rooms.end();
-    if (made && _rooms.size() >= _opt.rooms_max) {
+    if (!valid_member_pid(pid)) {
+      reason = "refused";
+      line = who_of(m.call, m.sub) +
+             " refused (refused): its Hello's pid is not an identifier of at "
+             "most 64 bytes";
+    } else if (made && _rooms.size() >= _opt.rooms_max) {
       reason = "full";
       line = who_of(m.call, m.sub) + " refused (full) as " + pid + ": the relay has " +
              std::to_string(_rooms.size()) + " call rooms (--call-rooms-max)";
@@ -172,10 +186,12 @@ bool call_rooms::join(const state_call_member &m, const std::string &pid, const 
       // The same member back on its pid, whose silent connection the inbound gate let this one
       // take over (it binds a pid with the member's call and sub): it replaces that one.
       const bool replaces = mem != r.members.end() && mem->second.present && mem->second.who != who;
-      if (replaces && mem->second.m->sub != m.sub) {
+      if (mem != r.members.end() && mem->second.m->sub != m.sub) {
+        // Another member's pid, present or within its grace: what it wrote (its hello, its keys)
+        // is still in the tree, and must never pass for this member's.
         reason = "refused";
-        line = who_of(m.call, m.sub) + " refused (refused) as " + pid + ": " + mem->second.m->sub +
-               " holds that pid in the room";
+        line = who_of(m.call, m.sub) + " refused (refused) as " + pid +
+               ": the pid is another member's in this call";
       } else if (!replaces && present_count(r) >= cap) {
         reason = "full";
         line = who_of(m.call, m.sub) + " refused (full) as " + pid + ": the call has " +
@@ -246,7 +262,7 @@ void call_rooms::refused(const state_call_member &m, const std::string &pid,
   }
   if (!why.empty())
     say(who_of(m.call, m.sub) + " refused (" + reason + ")" +
-        (pid.empty() ? std::string() : " as " + pid) + ": " + why);
+        (valid_member_pid(pid) ? " as " + pid : std::string()) + ": " + why);
 }
 
 void call_rooms::step(cvc::app &app) {

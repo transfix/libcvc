@@ -177,11 +177,11 @@ TEST(CallRoomsTest, RefusalsNameTheCallAndSubAndNeverTheToken) {
   EXPECT_FALSE(r->check(forged, "ws", "", reason));
   EXPECT_EQ(reason, "refused");
   ASSERT_EQ(f.log.size(), 2u);
-  for (const std::string &line : f.log) {
-    EXPECT_NE(line.find("call c1: 42 refused"), std::string::npos) << line;
+  for (const std::string &line : f.log)
     EXPECT_EQ(line.find(late.substr(0, 40)), std::string::npos) << "never the token: " << line;
-  }
-  EXPECT_NE(f.log[0].find("(expired)"), std::string::npos) << f.log[0];
+  EXPECT_NE(f.log[0].find("call c1: 42 refused (expired)"), std::string::npos) << f.log[0];
+  EXPECT_NE(f.log[1].find("call c1: 42 (unverified) refused (refused)"), std::string::npos)
+      << "what a token says before its signature verifies is anyone's: " << f.log[1];
   EXPECT_NE(f.log[1].find("signature"), std::string::npos) << f.log[1];
   EXPECT_EQ(r->totals().expired, 1u);
   EXPECT_EQ(r->totals().refused, 1u);
@@ -471,7 +471,8 @@ TEST(CallRoomsTest, AMemberWritesOnlyItsOwnParticipantInItsRoom) {
     EXPECT_TRUE(may("a1", part("call-c1", "a1", own))) << own;
   for (const char *relays :
        {"call.sub", "call.guest", "call.token", "presence.joined", "net.relay.rtt_ms",
-        "net.anything", "device", "device.key", "profile.name", "streams.camera.ready"})
+        "net.anything", "device", "device.key", "profile.name", "streams.camera.ready",
+        "profile.color", "call.other", "call.keys", "call.keys.a2.x", "voice", "media.x"})
     EXPECT_FALSE(may("a1", part("call-c1", "a1", relays))) << relays;
   EXPECT_FALSE(may("a1", part("call-c1", "a2", "voice.talking"))) << "another member";
   EXPECT_FALSE(may("a1", part("main", "a1", "voice.talking"))) << "the main room";
@@ -479,6 +480,8 @@ TEST(CallRoomsTest, AMemberWritesOnlyItsOwnParticipantInItsRoom) {
   EXPECT_FALSE(may("a1", "conf.rooms.call-c1.topic")) << "the room's own";
   const auto del = cvc::state_mutation_op::delete_subtree;
   EXPECT_TRUE(may("a1", part("call-c1", "a1", "call.keys"), del));
+  EXPECT_TRUE(may("a1", part("call-c1", "a1", "call.acks.a2"), del));
+  EXPECT_FALSE(may("a1", part("call-c1", "a1", "voice"), del));
   EXPECT_FALSE(may("a1", part("call-c1", "a1", "call"), del)) << "it holds call.sub";
   EXPECT_FALSE(may("a1", part("call-c1", "a1", "presence"), del));
   EXPECT_FALSE(may("a1", "conf.rooms.call-c1.participants.a1", del));
@@ -543,4 +546,78 @@ TEST(CallRoomsTest, AMembersMediaIsItsMicAndItsTokensCamera) {
   EXPECT_FALSE(meter.take(1, 80.0, 10 * s));
   EXPECT_EQ(meter.dropped(), 3u);
   EXPECT_TRUE(meter.take(1 << 20, 0.0, 0)) << "0: no limit";
+}
+
+// A pid is one segment of the room's paths: the tree trims and skips segments, so "a1." or " a1"
+// would land on a1's keys, which the relay owns.
+TEST(CallRoomsTest, OnlyAnIdentifierIsAPid) {
+  if (!cvc::device_keys_available())
+    GTEST_SKIP() << "no Ed25519 in this build";
+  calls_fixture f;
+  auto r = f.make();
+  cvc::app app;
+  std::string reason;
+  const auto a1 = f.member(*r, calls_fixture::claims{});
+  ASSERT_TRUE(r->join(*a1, "a1", &kConn1, reason));
+  for (const std::string &bad : {std::string("a1."), std::string(" a1"), std::string("a1 "),
+                                 std::string(""), std::string(" "), std::string("_x"),
+                                 std::string("1a"), std::string("a.b"), std::string(65, 'p')}) {
+    const auto m = f.member(*r, calls_fixture::claims{});
+    EXPECT_FALSE(r->join(*m, bad, &kConn2, reason)) << "'" << bad << "'";
+    EXPECT_EQ(reason, "refused") << "'" << bad << "'";
+  }
+  const auto ok = f.member(*r, calls_fixture::claims{});
+  EXPECT_TRUE(r->join(*ok, std::string(64, 'p'), &kConn2, reason)) << "64 bytes is one";
+  r->step(app);
+  EXPECT_EQ(value_at(app, part("call-c1", "a1", "call.sub")), "42");
+  EXPECT_EQ(r->present().at("call-c1").size(), 2u) << "no participant for a refused pid";
+}
+
+// A member's pid stays its own through its grace: what it wrote there (its hello, its keys) is
+// still in the tree, and another member taking the pid would pass for it.
+TEST(CallRoomsTest, AnotherMembersPidIsRefusedThroughItsGrace) {
+  if (!cvc::device_keys_available())
+    GTEST_SKIP() << "no Ed25519 in this build";
+  calls_fixture f;
+  auto r = f.make();
+  cvc::app app;
+  std::string reason;
+  calls_fixture::claims c;
+  const auto first = f.member(*r, c);
+  ASSERT_TRUE(r->join(*first, "p1", &kConn1, reason));
+  r->step(app);
+  r->leave(*first, "p1", &kConn1);
+  r->step(app);
+  c.sub = "77";
+  const auto other = f.member(*r, c);
+  EXPECT_FALSE(r->join(*other, "p1", &kConn2, reason)) << "within the grace";
+  EXPECT_EQ(reason, "refused");
+  c.sub = "42";
+  const auto back = f.member(*r, c);
+  EXPECT_TRUE(r->join(*back, "p1", &kConn3, reason)) << "the same member back";
+  r->leave(*back, "p1", &kConn3);
+  f.mono_s += 30;
+  r->step(app); // the grace has passed: its subtree goes, and the room with it
+  EXPECT_FALSE(exists(app, "conf.rooms.call-c1.participants.p1"));
+  c.sub = "77";
+  const auto later = f.member(*r, c);
+  EXPECT_TRUE(r->join(*later, "p1", &kConn4, reason)) << "after it, the pid is free";
+}
+
+// An empty key set is one: under it every token is refused, so a key is revoked by leaving it
+// out of the file.
+TEST(CallRoomsTest, AnEmptyKeySetRefusesEveryToken) {
+  if (!cvc::device_keys_available())
+    GTEST_SKIP() << "no Ed25519 in this build";
+  calls_fixture f;
+  auto r = f.make();
+  std::string reason;
+  EXPECT_TRUE(f.member(*r, calls_fixture::claims{}, &reason)) << reason;
+  const std::optional<cvc::net::call_key_set> none = cvc::net::parse_call_keys(R"({"keys":[]})");
+  ASSERT_TRUE(none);
+  r->set_keys(*none);
+  EXPECT_EQ(r->key_count(), 0u);
+  EXPECT_FALSE(f.member(*r, calls_fixture::claims{}, &reason));
+  EXPECT_EQ(reason, "refused");
+  EXPECT_NE(f.log.back().find("no call keys are loaded"), std::string::npos) << f.log.back();
 }

@@ -34,9 +34,10 @@ struct call_key_set {
 
 // A JWK Set's text read: each key with `kty` OKP, `crv` Ed25519, an `x` of 32 bytes in base64url
 // and a `kid` of 1 to 128 bytes. One that also says `alg` must say EdDSA, and one that says `use`
-// must say sig. A key of another type is skipped. nullopt, with ERROR, when the text is not a JSON
-// object with a `keys` array, a kid repeats, there are more than kCallKeysMax keys, or no key is
-// usable.
+// must say sig. A key of another type is skipped. A set with no Ed25519 key is one (every token
+// is refused under it: an operator revokes a key by leaving it out). nullopt, with ERROR, when the
+// text is not a JSON object with a `keys` array, a member repeats, a kid repeats, or there are more
+// than kCallKeysMax keys.
 constexpr std::size_t kCallKeysMax = 64;
 std::optional<call_key_set> parse_call_keys(const std::string &json, std::string *error = nullptr);
 
@@ -66,18 +67,19 @@ const char *call_token_status_name(call_token_status s) noexcept;
 
 struct call_token_check {
   call_token_status status = call_token_status::refused;
-  std::string why; // for the log, on a refusal
+  std::string why;       // for the log, on a refusal
+  bool verified = false; // its signature verified (the claims below are TX.WTF's)
   // The claims. On a refusal they are what could be read, unverified, for the log line (the call
   // id and the sub), and may be empty.
   call_claims claims;
 };
 
 // Check JWT against KEYS at NOW_S (Unix seconds), in order:
-//   1. its form (three base64url parts of at most kCallTokenMax bytes in all), `alg` EdDSA, `typ`
-//      cvc-call+jwt, no `crit`, and a `kid` in KEYS;
+//   1. its form (three base64url parts of at most kCallTokenMax bytes in all, JSON objects whose
+//      members don't repeat), `alg` EdDSA, `typ` cvc-call+jwt, no `crit`, and a `kid` in KEYS;
 //   2. the Ed25519 signature, under that key, over the header and the payload as sent;
-//   3. `iss` equal to ISSUER and `aud` (a string, or an array holding one) equal to AUDIENCE; `exp`
-//      not passed and `iat` (and an `nbf`) not in the future, each with kCallTokenSkewS of skew;
+//   3. `iss` equal to ISSUER and `aud` (a string) equal to AUDIENCE; `exp` not passed and `iat`
+//      (and an `nbf`) not in the future, each with kCallTokenSkewS of skew, all from 0 to 2^40;
 //      `exp - iat` from 1 to kCallTokenLifeMaxS;
 //   4. each claim's form, as call_claims says.
 // A `jti` used before is the caller's to refuse (a relay keeps each until its exp).

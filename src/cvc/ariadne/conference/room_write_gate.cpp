@@ -100,18 +100,18 @@ bool holds_relay_key(const std::vector<std::string> &rest) {
   return rest.size() == 2 && rest[0] == "streams";
 }
 
-// The same in a call's room (call_rooms.h), where the relay also writes call.sub, call.guest and
-// call.token from the member's token, presence.joined and all of net.
-bool call_relay_owned(const std::vector<std::string> &rest) {
-  if (relay_owned(rest))
-    return true;
-  if (!rest.empty() && (rest[0] == "presence" || rest[0] == "net"))
-    return true;
-  return rest.size() >= 2 && rest[0] == "call" &&
-         (rest[1] == "sub" || rest[1] == "guest" || rest[1] == "token");
+// What a call member writes in its own participant in its call's room (ARIADNE_CALLS.md §2.4):
+// voice.talking, video.off, call.hello, and one entry of call.keys or call.acks. Everything else
+// there is the relay's (call_rooms.h). A delete may also take all of call.keys or call.acks.
+bool call_member_key(const std::vector<std::string> &rest) {
+  if (rest.size() == 2)
+    return (rest[0] == "voice" && rest[1] == "talking") ||
+           (rest[0] == "video" && rest[1] == "off") || (rest[0] == "call" && rest[1] == "hello");
+  return rest.size() == 3 && rest[0] == "call" && (rest[1] == "keys" || rest[1] == "acks");
 }
-bool call_holds_relay_key(const std::vector<std::string> &rest) {
-  return holds_relay_key(rest) || (rest.size() == 1 && rest[0] == "call");
+bool call_member_delete(const std::vector<std::string> &rest) {
+  return call_member_key(rest) ||
+         (rest.size() == 2 && rest[0] == "call" && (rest[1] == "keys" || rest[1] == "acks"));
 }
 
 } // namespace
@@ -144,7 +144,7 @@ bool room_write_gate::own_path(const std::string &pid, const std::string &path) 
   std::vector<std::string> rest;
   const std::string call = call_room_of(pid);
   if (!call.empty())
-    return below_participant(call, pid, path, rest) && !call_relay_owned(rest);
+    return below_participant(call, pid, path, rest) && call_member_key(rest);
   return below_participant(_room, pid, path, rest) && !relay_owned(rest);
 }
 
@@ -154,8 +154,7 @@ bool room_write_gate::may_write(const std::string &pid, const std::string &path,
     std::vector<std::string> rest;
     const std::string call = call_room_of(pid);
     if (!call.empty())
-      return below_participant(call, pid, path, rest) && !rest.empty() && !call_relay_owned(rest) &&
-             !call_holds_relay_key(rest);
+      return below_participant(call, pid, path, rest) && call_member_delete(rest);
     return below_participant(_room, pid, path, rest) && !rest.empty() && !relay_owned(rest) &&
            !holds_relay_key(rest);
   }

@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio> // the write watchdog's report
+#include <cvc/state/state.h> // isValidStateName: a call member's pid
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_device_key.h>
 #include <cvc/state/state_identity.h> // constant_time_equal
@@ -1795,6 +1796,10 @@ void state_transport_grpc::call_join(connection &c) {
   const std::string *pid = c.peer_id();
   if (!calls || !pid || pid->empty() || c.local_id)
     return refuse_call(c, "refused", "its Hello named no pid of its own");
+  // One segment of the room's paths (the tree trims and skips segments): an identifier of at most
+  // 64 bytes, and not a bridged user's ('_' first).
+  if (pid->size() > 64 || !state::isValidStateName(*pid) || (*pid)[0] == '_')
+    return refuse_call(c, "refused", "its Hello's pid is not an identifier of at most 64 bytes");
   // Its pid first, as any stream's (one held by another connection is refused, not waited for),
   // then its room.
   if (c.gate) {

@@ -25,15 +25,43 @@ bool base64url_char(char c) {
          c == '_';
 }
 
-// TEXT decoded when it is base64url without padding, as JWS and JWK write it; nullopt otherwise.
+int base64url_value(char c) {
+  if (c >= 'A' && c <= 'Z')
+    return c - 'A';
+  if (c >= 'a' && c <= 'z')
+    return c - 'a' + 26;
+  if (c >= '0' && c <= '9')
+    return c - '0' + 52;
+  return c == '-' ? 62 : 63;
+}
+
+// TEXT decoded when it is base64url without padding, as JWS and JWK write it, in its one canonical
+// spelling (the bits past the last whole byte zero); nullopt otherwise.
 std::optional<std::string> strict_base64url(const std::string &text) {
   for (char c : text)
     if (!base64url_char(c))
       return std::nullopt;
-  if (text.size() % 4 == 1) // no whole byte in the last character
+  const std::size_t tail = text.size() % 4;
+  if (tail == 1) // no whole byte in the last character
+    return std::nullopt;
+  if (tail != 0 && (base64url_value(text.back()) & (tail == 2 ? 0x0F : 0x03)) != 0)
     return std::nullopt;
   return oidc::base64url_decode(text);
 }
+
+// Whether object V names each member once (json_lite keeps the last of a repeated one, and another
+// reader might keep the first).
+bool unique_members(const json_lite::Value &v) {
+  std::set<std::string> seen;
+  for (const json_lite::Value::Member &m : v.members)
+    if (!seen.insert(m.first).second)
+      return false;
+  return true;
+}
+
+// The latest time a token may name: 2^40 s is some 34,800 years, so sums and differences of two
+// of them never overflow.
+constexpr std::int64_t kTimeMax = std::int64_t(1) << 40;
 
 // Whether S is at most MAX bytes of valid UTF-8 with no control character (C0, DEL or C1).
 bool clean_text(const std::string &s, std::size_t max) {
@@ -122,11 +150,15 @@ std::optional<call_key_set> parse_call_keys(const std::string &json, std::string
   const json_lite::Value *list = doc->is_object() ? doc->get("keys") : nullptr;
   if (!list || list->kind != json_lite::Value::Kind::array)
     return fail("not a JWK Set: no \"keys\" array");
+  if (!unique_members(*doc))
+    return fail("a member of the set repeats");
   call_key_set out;
   std::set<std::string> kids;
   for (const json_lite::Value &k : list->items) {
     if (!k.is_object())
       return fail("a key is not a JSON object");
+    if (!unique_members(k))
+      return fail("a member of a key repeats");
     if (k.string_at("kty").value_or("") != "OKP" || k.string_at("crv").value_or("") != "Ed25519")
       continue; // another type of key: not a call key, and not an error
     const std::string kid = k.string_at("kid").value_or("");
@@ -145,9 +177,7 @@ std::optional<call_key_set> parse_call_keys(const std::string &json, std::string
       return fail("more than 64 keys");
     out.keys.push_back({kid, *x});
   }
-  if (out.keys.empty())
-    return fail("no Ed25519 key (kty OKP, crv Ed25519)");
-  return out;
+  return out; // with no key every token is refused: how a key is revoked
 }
 
 const char *call_token_status_name(call_token_status s) noexcept {
@@ -188,6 +218,8 @@ call_token_check check_call_token(const std::string &jwt, const call_key_set &ke
   const std::optional<json_lite::Value> p = json_lite::parse(*payload);
   if (!h || !h->is_object() || !p || !p->is_object())
     return refuse("its header or claims are not JSON objects");
+  if (!unique_members(*h) || !unique_members(*p))
+    return refuse("a member of its header or claims repeats");
   // What the claims say, unverified until the signature checks, for a refusal's log line.
   if (const std::optional<std::string> call = text(p->get("call")); call && valid_call_id(*call))
     out.claims.call = *call;
@@ -208,23 +240,16 @@ call_token_check check_call_token(const std::string &jwt, const call_key_set &ke
   if (signature->size() != kSignatureBytes ||
       !verify_device_proof(*key, jwt.substr(0, b), *signature))
     return refuse("the signature does not verify");
+  out.verified = true;
   // 3. Who it is from and for, and when.
   if (text(p->get("iss")).value_or("") != issuer)
     return refuse("iss is not " + issuer);
-  bool aud_ok = false;
-  if (const json_lite::Value *aud = p->get("aud")) {
-    if (aud->is_string())
-      aud_ok = aud->str == audience;
-    else if (aud->kind == json_lite::Value::Kind::array)
-      for (const json_lite::Value &v : aud->items)
-        aud_ok = aud_ok || (v.is_string() && v.str == audience);
-  }
-  if (!aud_ok)
+  if (text(p->get("aud")).value_or("") != audience)
     return refuse("aud is not " + audience);
   const std::optional<std::int64_t> iat = whole(p->get("iat"));
   const std::optional<std::int64_t> exp = whole(p->get("exp"));
-  if (!iat || !exp)
-    return refuse("iat or exp is not a whole number");
+  if (!iat || !exp || *iat < 0 || *exp < 0 || *iat >= kTimeMax || *exp >= kTimeMax)
+    return refuse("iat or exp is not a whole number of seconds from 0 to 2^40");
   if (*exp <= *iat || *exp - *iat > kCallTokenLifeMaxS)
     return refuse("exp - iat is not 1 to 300 s");
   if (now_s > *exp + kCallTokenSkewS) {
@@ -232,11 +257,11 @@ call_token_check check_call_token(const std::string &jwt, const call_key_set &ke
     out.why = "exp has passed";
     return out;
   }
-  if (*iat > now_s + kCallTokenSkewS)
+  if (*iat - kCallTokenSkewS > now_s)
     return refuse("iat is in the future");
   if (const json_lite::Value *nbf = p->get("nbf")) {
     const std::optional<std::int64_t> n = whole(nbf);
-    if (!n || *n > now_s + kCallTokenSkewS)
+    if (!n || *n >= kTimeMax || *n - kCallTokenSkewS > now_s)
       return refuse("nbf is in the future");
   }
   // 4. The rest of the claims.

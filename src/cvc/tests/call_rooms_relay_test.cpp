@@ -494,10 +494,10 @@ TEST(CallRoomsRelayTest, ABadTokenIsRefusedBeforeAnythingIsSent) {
   EXPECT_TRUE(wait_until([&] { return r.auth_rejected() >= 4; })) << r.auth_rejected();
   std::this_thread::sleep_for(300ms);
   EXPECT_FALSE(has(G1.app, "conf")) << "nothing";
-  EXPECT_TRUE(r.logged("call c1: 1 refused (refused)"));
+  EXPECT_TRUE(r.logged("call c1: 1 (unverified) refused (refused)")) << "before its signature";
   EXPECT_TRUE(r.logged("call c1: 2 refused (expired)"));
   EXPECT_TRUE(r.logged("call c1: 3 refused (refused)"));
-  EXPECT_TRUE(r.logged("call c1: 4 refused (refused) over grpc"));
+  EXPECT_TRUE(r.logged("call c1: 4 (unverified) refused (refused) over grpc"));
 }
 
 // Admitted by its token, a call connection still joins only once its device proves the token's

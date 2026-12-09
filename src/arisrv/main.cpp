@@ -759,6 +759,11 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "arisrv: --call-issuer and --call-audience go with --call-keys\n");
     return 2;
   }
+  if (callKeysFlag && room.rfind("call-", 0) == 0) {
+    std::fprintf(stderr, "arisrv: --room %s: with --call-keys, call-* names the call rooms\n",
+                 room.c_str());
+    return 2;
+  }
   long streamMax = 0, streamWindowMax = 0, streamQueueMax = 0, streamOpens = 0, streamChunkMax = 0;
   if (!check_count("--stream-max", streamMaxArg, streamMax) ||
       !check_count("--stream-window-max", streamWindowMaxArg, streamWindowMax) ||
@@ -1399,6 +1404,16 @@ int main(int argc, char **argv) {
       const se::value_t *id = se::field(verdict, "id");
       const std::string *text = id ? std::get_if<std::string>(&id->v) : nullptr;
       if (!text || text->empty()) {
+        why = "unauthenticated: the relay refused this connection";
+        return std::string();
+      }
+      // "call:" begins the principals the relay binds call members with (call_rooms.h), so a
+      // program's can't share one and take a member's pid over.
+      if (text->rfind("call:", 0) == 0) {
+        std::printf("[arisrvx] authenticate (%s %s): the program's principal id '%s' begins "
+                    "call:, which the relay keeps for call members; refused\n",
+                    c.transport.c_str(), c.peer.c_str(), text->c_str());
+        std::fflush(stdout);
         why = "unauthenticated: the relay refused this connection";
         return std::string();
       }

@@ -701,5 +701,12 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
              COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/calls_e2e.py"
                      --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arisrv_calls_e2e>)
     set_tests_properties(arisrv_calls PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+    # With --call-keys, call-* names the call rooms: a main room of that name is refused.
+    # tests/call_keys.json is the test-only key of the TX.WTF interop vector.
+    add_test(NAME arisrv_calls_room_name
+             COMMAND ${CMAKE_COMMAND} -DARISRV=$<TARGET_FILE:arisrv>
+                     "-DARGS=--room@@call-x@@--call-keys@@${_srv_tests}/call_keys.json@@--call-issuer@@https://txwtf.test@@--call-audience@@wss://relay.test"
+                     -DSTATUS=2 "-DEXPECT1=call-[*] names the call rooms"
+                     -P "${_srv_tests}/run_arisrv.cmake")
   endif()
 endif()

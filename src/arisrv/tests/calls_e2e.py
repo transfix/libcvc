@@ -27,11 +27,12 @@ EXPECT = [
     r"call e2e1: guest:42 joined as A2 \(a guest\)",
     r"call e2e2: 51 joined as B1: 1 of 8, the room made",
     r"call e2e1: 60 refused \(expired\) over ws",
-    r"call e2e1: 61 refused \(refused\) over grpc .*signature",
+    r"call e2e1: 61 \(unverified\) refused \(refused\) over grpc .*signature",
     r"call e2e1: guest:42 \(A2\) left",
     r"call room call-e2e2 dropped",
 ]
-EXPECT_HUP = r"calls: SIGHUP: 1 key\(s\) from"
+# The driver empties the key file before SIGHUP: an empty set is taken, refusing every token.
+EXPECT_HUP = r"calls: SIGHUP: 0 key\(s\) from"
 
 
 def main() -> int:
@@ -91,6 +92,8 @@ def main() -> int:
                     timeout=100)
                 status = client.returncode
                 if hasattr(signal, "SIGHUP"):
+                    with open(os.path.join(d, "keys.json"), "w") as f:
+                        f.write('{"keys":[]}\n')
                     relay.send_signal(signal.SIGHUP)
                     deadline = time.time() + 5
                     while time.time() < deadline and not any(

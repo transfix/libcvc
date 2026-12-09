@@ -10590,7 +10590,8 @@ arisrv --room standup --call-keys /etc/arisrv/call-keys.json \
 - **The keys.** `--call-keys` is a JWK Set of TX.WTF's Ed25519 call keys (`kty: OKP`, `crv:
   Ed25519`, `x`, `kid`), as TX.WTF serves it at `GET /calls/keys`. The deploy writes the file; the
   relay reads it again on SIGHUP and when it changes (checked each 10 s), and keeps the keys it
-  had when a new file doesn't parse.
+  had when a new file doesn't parse. A set with no key is one: every token is refused under it,
+  so a key is revoked by leaving it out.
 - **The token.** TX.WTF signs one for each member who accepts a call: an EdDSA JWT
   (`typ: cvc-call+jwt`) naming the call, the member (`sub`, `name`, `guest`), its device key for
   this relay (`dk`), the call's cap (`max`, 2 to 8), what it may send (`media`: `audio` or
@@ -10599,7 +10600,8 @@ arisrv --room standup --call-keys /etc/arisrv/call-keys.json \
 - **Admission.** Before anything is sent the relay checks the token's form, `alg` (EdDSA, from the
   key), `kid`, signature, `iss` (`--call-issuer`), `aud` (`--call-audience`), `exp` and `iat`
   (30 s of skew), and that its `jti` is new. After the Hello, the device must prove the key `dk`
-  names; its pid must be no other connection's; and the room must have space
+  names; its pid must be an identifier of at most 64 bytes, no other connection's, and not another
+  member's in that room until the grace has removed it; and the room must have space
   (`--call-max-members`, 8, or the token's `max`), or the relay space for another room
   (`--call-rooms-max`, 64). A connection that has not joined in 10 s is closed. A refusal closes
   it with `expired`, `full` or `refused` (an HTTP 401's body before the WebSocket upgrade, a close
@@ -10610,8 +10612,9 @@ arisrv --room standup --call-keys /etc/arisrv/call-keys.json \
   nothing else, and writes only its own participant there; no other connection reads any call
   room. The relay writes each member's `call.sub`, `call.guest`, `profile.name`, `call.token` (the
   token, for the other members to check) and `presence.joined`, and its `net.relay` and `device`
-  tag; the member writes the rest (`voice.talking`, `video.off`, `call.hello`, `call.keys.*`,
-  `call.acks.*`). A member gone `--call-grace-s` is removed from the tree.
+  tag; the member writes only `voice.talking`, `video.off`, `call.hello`, and one entry each of
+  `call.keys.<pid>` and `call.acks.<pid>`. A member gone `--call-grace-s` is removed from the
+  tree. With `--call-keys`, `--room` may not be a `call-*` name.
 - **Media and streams** stay in the room: a member's frames go to the room's other members only,
   with no area of interest and no rungs (they are end-to-end encrypted, CR3), and only `mic`, and
   `camera` when its token says `video`, at most `--call-kbps-max` (1500) kbit/s in. A relay

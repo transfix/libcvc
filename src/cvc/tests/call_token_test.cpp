@@ -12,6 +12,7 @@
 // signs too (cy-pca/txwtf CALLS_AND_GUESTS.md, C1e), so the two agree byte for byte, and a refusal
 // for each bad part. The vector is long expired: every check takes its clock.
 
+#include <climits>
 #include <cvc/net/call_token.h>
 #include <cvc/net/oidc.h>
 #include <cvc/state/state_device_key.h>
@@ -199,15 +200,41 @@ TEST(CallTokenTest, ItsFormIsChecked) {
         p.header + "." + p.payload + "." + p.signature + "+", std::string(4097, 'a')}) {
     EXPECT_EQ(check(bad).status, cn::call_token_status::refused) << bad.substr(0, 60);
   }
-  // The header: alg from the key, never from the token; typ; no crit.
+  // The signature's base64url in its one spelling: a last character with stray low bits is not.
+  {
+    std::string sig = p.signature;
+    ASSERT_EQ(sig.size() % 4, 2u);
+    sig.back() = sig.back() == 'A' ? 'B' : static_cast<char>(sig.back() + 1);
+    EXPECT_EQ(check(p.header + "." + p.payload + "." + sig).status, cn::call_token_status::refused)
+        << "the same bytes spelled another way";
+  }
+}
+
+// The header, with tokens signed by a key of the test's own, so only the header is wrong: alg from
+// the key, never from the token; typ; no crit; no member twice.
+TEST(CallTokenTest, ItsHeaderIsChecked) {
+  if (!cvc::device_keys_available())
+    GTEST_SKIP() << "no Ed25519 in this build";
+  const auto signer = cvc::state_device_signer::derive(std::string(32, 't'), "txwtf.test");
+  ASSERT_TRUE(signer);
+  cn::call_key_set keys;
+  keys.keys.push_back({"mint-1", signer->public_key()});
+  const auto run = [&](const std::string &header) {
+    return cn::check_call_token(mint(*signer, header, claims(1000, 1300)), keys, kIssuer, kAudience,
+                                1000);
+  };
+  ASSERT_EQ(run(kHeader).status, cn::call_token_status::ok) << "the good header, for contrast";
   for (const std::string &header :
-       {std::string(R"({"alg":"none","kid":"calls-test-1","typ":"cvc-call+jwt"})"),
-        std::string(R"({"alg":"HS256","kid":"calls-test-1","typ":"cvc-call+jwt"})"),
-        std::string(R"({"alg":"EdDSA","kid":"calls-test-1","typ":"JWT"})"),
-        std::string(R"({"alg":"EdDSA","kid":"calls-test-1"})"),
-        std::string(R"({"alg":"EdDSA","kid":"calls-test-1","typ":"cvc-call+jwt","crit":["x"]})")}) {
-    const cn::call_token_check c = check(b64(header) + "." + p.payload + "." + p.signature);
+       {std::string(R"({"alg":"none","typ":"cvc-call+jwt","kid":"mint-1"})"),
+        std::string(R"({"alg":"HS256","typ":"cvc-call+jwt","kid":"mint-1"})"),
+        std::string(R"({"alg":"EdDSA","typ":"JWT","kid":"mint-1"})"),
+        std::string(R"({"alg":"EdDSA","kid":"mint-1"})"),
+        std::string(R"({"alg":"EdDSA","typ":"cvc-call+jwt","kid":"mint-1","crit":["x"]})"),
+        std::string(R"({"alg":"EdDSA","typ":"cvc-call+jwt","kid":"mint-2"})"),
+        std::string(R"({"alg":"HS256","alg":"EdDSA","typ":"cvc-call+jwt","kid":"mint-1"})")}) {
+    const cn::call_token_check c = run(header);
     EXPECT_EQ(c.status, cn::call_token_status::refused) << header;
+    EXPECT_FALSE(c.verified) << header;
   }
 }
 
@@ -251,10 +278,20 @@ TEST(CallTokenTest, EachClaimsFormIsChecked) {
   EXPECT_EQ(with(kDk, "AAAA"), cn::call_token_status::refused) << "a short dk";
   EXPECT_EQ(with("\"jti\":\"j1\"", "\"jti\":\"\""), cn::call_token_status::refused);
   EXPECT_EQ(with("\"iat\":1000", "\"iat\":1000.5"), cn::call_token_status::refused);
-  EXPECT_EQ(with("\"aud\":\"wss://txwtf.test/relay\"",
-                 "\"aud\":[\"wss://other\",\"wss://txwtf.test/relay\"]"),
-            cn::call_token_status::ok)
-      << "aud as an array holding the relay's";
+  EXPECT_EQ(with("\"aud\":\"wss://txwtf.test/relay\"", "\"aud\":[\"wss://txwtf.test/relay\"]"),
+            cn::call_token_status::refused)
+      << "aud is a string";
+  EXPECT_EQ(with("\"sub\":\"guest:7\"", "\"sub\":\"guest:8\",\"sub\":\"guest:7\""),
+            cn::call_token_status::refused)
+      << "a claim twice";
+  EXPECT_EQ(run(claims(-100, 100), 0).status, cn::call_token_status::refused) << "iat before 0";
+  const std::int64_t far = std::int64_t(1) << 40;
+  EXPECT_EQ(run(claims(far - 10, far + 10), far).status, cn::call_token_status::refused)
+      << "past 2^40";
+  EXPECT_EQ(run(claims(1000, 1300), INT64_MAX).status, cn::call_token_status::expired)
+      << "no overflow at the clock's end";
+  EXPECT_EQ(run(claims(1000, 1300), INT64_MIN).status, cn::call_token_status::refused)
+      << "nor at its start";
   EXPECT_EQ(with("\"Bo\"", "\"Zoë\""), cn::call_token_status::ok) << "UTF-8 names";
 }
 
@@ -262,10 +299,15 @@ TEST(CallTokenTest, AKeySetIsReadStrictly) {
   std::string why;
   EXPECT_FALSE(cn::parse_call_keys("not json", &why));
   EXPECT_FALSE(cn::parse_call_keys(R"({"nokeys":[]})", &why));
-  EXPECT_FALSE(cn::parse_call_keys(R"({"keys":[]})", &why)) << "no usable key";
-  EXPECT_FALSE(
-      cn::parse_call_keys(R"({"keys":[{"kty":"RSA","n":"x","e":"AQAB","kid":"r"}]})", &why))
-      << "only an RSA key";
+  // A set with no Ed25519 key is one: every token is refused under it (a revoked key).
+  const std::optional<cn::call_key_set> none = cn::parse_call_keys(R"({"keys":[]})", &why);
+  ASSERT_TRUE(none) << why;
+  EXPECT_TRUE(none->keys.empty());
+  const std::optional<cn::call_key_set> rsa =
+      cn::parse_call_keys(R"({"keys":[{"kty":"RSA","n":"x","e":"AQAB","kid":"r"}]})", &why);
+  ASSERT_TRUE(rsa) << why;
+  EXPECT_TRUE(rsa->keys.empty()) << "only an RSA key";
+  EXPECT_FALSE(cn::parse_call_keys(R"({"keys":[],"keys":[]})", &why)) << "a member twice";
   const std::string x = R"("x":"ebVWLo_mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmQ")";
   const std::string okp = R"({"kty":"OKP","crv":"Ed25519",)" + x;
   EXPECT_FALSE(cn::parse_call_keys(R"({"keys":[)" + okp + "}]}", &why)) << "no kid";
@@ -277,6 +319,13 @@ TEST(CallTokenTest, AKeySetIsReadStrictly) {
   EXPECT_FALSE(
       cn::parse_call_keys(R"({"keys":[{"kty":"OKP","crv":"Ed25519","x":"AAAA","kid":"a"}]})", &why))
       << "x not 32 bytes";
+  EXPECT_FALSE(
+      cn::parse_call_keys(R"({"keys":[{"kty":"OKP","crv":"Ed25519",)"
+                          R"("x":"ebVWLo_mVPlAeLES6KmLp5AfhTrmlb7X4OORC60ElmR","kid":"a"}]})",
+                          &why))
+      << "x's last character with stray low bits";
+  EXPECT_FALSE(cn::parse_call_keys(R"({"keys":[)" + okp + R"(,"kid":"a","kid":"b"}]})", &why))
+      << "a member of a key twice";
   const std::optional<cn::call_key_set> two =
       cn::parse_call_keys(R"({"keys":[{"kty":"RSA","n":"x","e":"AQAB","kid":"r"},)" + okp +
                               R"(,"kid":"a"},)" + okp + R"(,"kid":"b","alg":"EdDSA"}]})",
