@@ -25,6 +25,9 @@
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/image/image.h>
+#include <cvc/net/credentials.h>
+#include <cvc/net/http_client.h>
+#include <cvc/net/net_policy.h>
 #include <cvc/state/state.h>
 #include <filesystem>
 #include <fstream>
@@ -33,6 +36,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -1656,4 +1660,455 @@ TEST(MainWindowSettings, ATerminalDrawsAPictureFromAPathAndTheColourForAVideo) {
   EXPECT_EQ(peek(app, "ui.shell.ariadne.main_window.shows"), "color");
   EXPECT_NE(screen.find("This host cannot show that here"), std::string::npos) << screen;
   EXPECT_EQ(peek(app, "ui.shell.ariadne.main_window.status"), "") << "no video is loaded";
+}
+
+// ---- docs/roadmap/ARIADNE_SHELL_SH18b.md 8: the hub's media relay ----
+
+namespace {
+
+constexpr char kHubToken[] = "hub-session-7f3a91";
+
+// The page's fetch, as a native test can have it: requests go out through the compiled client,
+// and the browser's same-origin rule holds. A reply from an origin other than the page's that
+// sends no Access-Control-Allow-Origin fails with no status, as the page's fetch sees it. `async`:
+// as in a page without threads, start() answers only when the test calls answer() between frames.
+class PageFetch : public cvc::net::HttpClient {
+public:
+  PageFetch(std::string page_origin, bool async)
+      : real_(cvc::net::make_http_client({})), page_(std::move(page_origin)), async_(async) {}
+  cvc::net::HttpResponse send(const cvc::net::HttpRequest &req) override {
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      urls_.push_back(req.url);
+    }
+    cvc::net::HttpResponse r = real_->send(req);
+    const std::optional<cvc::net::Origin> o = cvc::net::parse_origin(req.url);
+    if (r.ok && o && o->str() != page_ &&
+        cvc::net::response_header(r.headers, "Access-Control-Allow-Origin").empty()) {
+      cvc::net::HttpResponse refused;
+      refused.error = "the browser refused the reply from " + o->str() + " (no CORS headers)";
+      return refused;
+    }
+    return r;
+  }
+  std::shared_ptr<cvc::net::HttpTransfer> start(const cvc::net::HttpRequest &req,
+                                                cvc::net::HttpDone done) override {
+    if (!async_) {
+      done(send(req));
+      return nullptr;
+    }
+    auto p = std::make_shared<Pending>();
+    p->req = req;
+    p->done = std::move(done);
+    std::lock_guard<std::mutex> lock(m_);
+    pending_.push_back(p);
+    return p;
+  }
+  bool starts_async() const override { return async_; }
+  bool keeps_same_origin_rule() const override { return true; }
+  // Answer the requests started so far, on this thread, as the browser's event loop does.
+  void answer() {
+    std::vector<std::shared_ptr<Pending>> now;
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      now.swap(pending_);
+    }
+    for (const std::shared_ptr<Pending> &p : now)
+      if (!p->aborted)
+        p->done(send(p->req));
+  }
+  std::vector<std::string> urls() const {
+    std::lock_guard<std::mutex> lock(m_);
+    return urls_;
+  }
+
+private:
+  struct Pending : cvc::net::HttpTransfer {
+    cvc::net::HttpRequest req;
+    cvc::net::HttpDone done;
+    bool aborted = false;
+    void abort() override { aborted = true; }
+  };
+  std::unique_ptr<cvc::net::HttpClient> real_;
+  std::string page_;
+  bool async_;
+  mutable std::mutex m_;
+  std::vector<std::string> urls_;
+  std::vector<std::shared_ptr<Pending>> pending_;
+};
+
+// The sublevels hub as cy-pca/sublevels#191 serves it, on the page's own origin: its own picture
+// (/wall.png), and the media relay. POST /media/ticket takes {"url": ...} with the TX.WTF session
+// as its bearer and answers {"src": "/media/fetch/<ticket>", "expires": ...}; GET
+// /media/fetch/<ticket>, with no header, streams what the link holds (`files`, by link, standing
+// in for the hub's own fetch). Refusals are FastAPI's {"detail": ...}.
+struct FakeHub {
+  struct Seen {
+    std::string method, target, authorization, body;
+  };
+  mutable std::mutex m;
+  std::vector<Seen> seen;
+  std::map<std::string, std::string> files;   // a link -> the bytes the relay brings back
+  std::map<std::string, std::string> tickets; // a ticket -> its link
+  std::string wall_png;
+  std::string answer_src; // the src a ticket answers, when not the usual
+  cvc_test::LocalHttpServer server;
+
+  FakeHub()
+      : server([this](const cvc_test::LocalHttpServer::Request &req)
+                   -> cvc_test::LocalHttpServer::Reply { return handle(req); }) {}
+  cvc_test::LocalHttpServer::Reply handle(const cvc_test::LocalHttpServer::Request &req) {
+    std::lock_guard<std::mutex> lock(m);
+    seen.push_back({req.method, req.target, req.header("Authorization"), req.body});
+    const std::vector<std::string> json = {"Content-Type: application/json"};
+    if (req.method == "POST" && req.target == "/media/ticket") {
+      if (req.header("Authorization") != std::string("Bearer ") + kHubToken)
+        return {401, json, R"({"detail":"sign in to show pictures from other sites"})"};
+      std::string body = req.body, link;
+      if (!cvc::net::take_json_string(body, "url", link))
+        return {400, json, R"({"detail":"the body is {\"url\": \"<the link>\"}"})"};
+      if (link.find("page.html") != std::string::npos)
+        return {415, json, R"({"detail":"not a picture or a video: it is text/html"})"};
+      const std::string id = "t" + std::to_string(tickets.size() + 1) + ".sig";
+      tickets[id] = link;
+      const std::string src = answer_src.empty() ? "/media/fetch/" + id : answer_src;
+      return {200, json, R"({"src":")" + src + R"(","expires":1999999999})"};
+    }
+    if (req.method == "GET" && req.target.rfind("/media/fetch/", 0) == 0) {
+      const auto t = tickets.find(req.target.substr(std::strlen("/media/fetch/")));
+      if (t == tickets.end())
+        return {410, json, R"({"detail":"the ticket expired: ask for a new one"})"};
+      const auto f = files.find(t->second);
+      if (f == files.end())
+        return {502, json, R"({"detail":"the site did not answer"})"};
+      return {200, {"Content-Type: image/png", "X-Content-Type-Options: nosniff"}, f->second};
+    }
+    if (req.target == "/wall.png")
+      return {200, {"Content-Type: image/png"}, wall_png};
+    return {404, {}, "missing"};
+  }
+  std::vector<Seen> asked(const std::string &method, const std::string &prefix) const {
+    std::lock_guard<std::mutex> lock(m);
+    std::vector<Seen> out;
+    for (const Seen &s : seen)
+      if (s.method == method && s.target.rfind(prefix, 0) == 0)
+        out.push_back(s);
+    return out;
+  }
+  std::size_t ticket_requests() const { return asked("POST", "/media/ticket").size(); }
+};
+
+// A hub, and a site elsewhere: /away.png without CORS headers, /cors.png with them, /away.mp4, and
+// /page.html, which the hub's relay refuses. The policy file a sublevels page would have: the
+// hub's origin allowed, credential txwtf bound to it, and the relay named.
+struct RelaySites {
+  TempPath scratch;
+  FakeHub hub;
+  std::string far_png, cors_png;
+  const std::string far_mp4 = "the far site's video, as the relay streams it";
+  mutable std::mutex m;
+  std::vector<std::string> far_seen;
+  cvc_test::LocalHttpServer away;
+
+  explicit RelaySites(const std::string &name)
+      : scratch(name), away([this](const cvc_test::LocalHttpServer::Request &req)
+                                -> cvc_test::LocalHttpServer::Reply {
+          {
+            std::lock_guard<std::mutex> lock(m);
+            far_seen.push_back(req.target);
+          }
+          if (req.target == "/away.png")
+            return {200, {"Content-Type: image/png"}, far_png};
+          if (req.target == "/cors.png")
+            return {200, {"Content-Type: image/png", "Access-Control-Allow-Origin: *"}, cors_png};
+          if (req.target == "/away.mp4")
+            return {200, {"Content-Type: video/mp4"}, far_mp4};
+          if (req.target == "/page.html")
+            return {200, {"Content-Type: text/html"}, "<p>not a picture</p>"};
+          return {404, {}, "missing"};
+        }) {
+    fs::create_directories(fs::path(scratch));
+    cvc::app tmp;
+    write_picture(tmp, fs::path(scratch) / "wall.png", 30, 160, 60);
+    write_picture(tmp, fs::path(scratch) / "away.png", 200, 90, 10);
+    write_picture(tmp, fs::path(scratch) / "cors.png", 90, 30, 200);
+    hub.wall_png = read_bytes(fs::path(scratch) / "wall.png");
+    far_png = read_bytes(fs::path(scratch) / "away.png");
+    cors_png = read_bytes(fs::path(scratch) / "cors.png");
+    hub.files[away.url("/away.png")] = far_png;
+    hub.files[away.url("/away.mp4")] = far_mp4;
+  }
+  NetHostConfig net(const std::string &extra = std::string()) const {
+    const fs::path policy = fs::path(scratch) / "app.policy";
+    std::ofstream(policy) << "allow " << hub.server.origin() << "\ncredential txwtf "
+                          << hub.server.origin() << "\nmedia-relay " << hub.server.origin()
+                          << "/media/ txwtf\n"
+                          << extra;
+    NetHostConfig cfg;
+    cfg.enabled = true;
+    cfg.policy_files = {policy.string()};
+    return cfg;
+  }
+  std::size_t far_requests() const {
+    std::lock_guard<std::mutex> lock(m);
+    return far_seen.size();
+  }
+};
+
+// The page signed in to TX.WTF: its session held as credential txwtf, for the hub.
+void sign_in(cvc::app &app) {
+  const std::optional<NetAccess> a = net_host_access(app);
+  ASSERT_TRUE(a && a->credentials);
+  std::string why;
+  ASSERT_TRUE(a->credentials->provide("txwtf", kHubToken, &why)) << why;
+}
+
+// The page's fetch for `app`, the hub's origin the page's own.
+PageFetch &in_a_browser(cvc::app &app, const RelaySites &sites, bool async = false) {
+  auto fetch = std::make_unique<PageFetch>(sites.hub.server.origin(), async);
+  PageFetch &f = *fetch;
+  cvc::net::set_http_client(app, std::move(fetch));
+  return f;
+}
+
+} // namespace
+
+// In a browser, a picture from a site that sends no CORS headers comes through the hub: a ticket
+// for the link, with the user's TX.WTF session, then the ticket's link on the hub's own origin,
+// with no header. The page's own picture is fetched as it is. The leaf keeps what was typed.
+TEST(MainWindowRelay, APictureTheBrowserCannotReadComesThroughTheHub) {
+  RelaySites sites("ariadne_main_window_relay_pic_sites");
+  const NetHostConfig net = sites.net();
+  RealShell s("ariadne_main_window_relay_pic", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  sign_in(s.app);
+  in_a_browser(s.app, sites);
+
+  s.choose("image", "Picture", sites.hub.server.url("/wall.png"));
+  EXPECT_EQ(s.until_drawn(30, 160, 60), "") << "the page's own picture";
+  EXPECT_EQ(sites.hub.ticket_requests(), 0u) << "the page's own origin needs no relay";
+
+  const std::string link = sites.away.url("/away.png");
+  s.choose("image", "Picture", link);
+  EXPECT_EQ(s.until_drawn(200, 90, 10), "") << "through the hub";
+  EXPECT_EQ(s.mirror("status"), "ready");
+  EXPECT_EQ(s.leaf("image.src"), link) << "the leaf keeps what was typed";
+  EXPECT_EQ(sites.far_requests(), 0u) << "the page never asks the far site itself";
+  const std::vector<FakeHub::Seen> tickets = sites.hub.asked("POST", "/media/ticket");
+  ASSERT_EQ(tickets.size(), 1u);
+  EXPECT_EQ(tickets[0].authorization, std::string("Bearer ") + kHubToken);
+  std::string body = tickets[0].body, asked;
+  ASSERT_TRUE(cvc::net::take_json_string(body, "url", asked)) << tickets[0].body;
+  EXPECT_EQ(asked, link);
+  const std::vector<FakeHub::Seen> fetches = sites.hub.asked("GET", "/media/fetch/");
+  ASSERT_EQ(fetches.size(), 1u);
+  EXPECT_EQ(fetches[0].authorization, "") << "the ticket's link needs no header";
+}
+
+// A site the allowlist names but that sends no CORS headers fails with no status in the browser:
+// it is tried once more through the hub. One that sends them is read as it is.
+TEST(MainWindowRelay, AnAllowedSiteWithoutCorsIsTriedThroughTheHub) {
+  RelaySites sites("ariadne_main_window_relay_cors_sites");
+  const NetHostConfig net = sites.net("allow " + sites.away.origin() + "\n");
+  RealShell s("ariadne_main_window_relay_cors", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  sign_in(s.app);
+  in_a_browser(s.app, sites);
+
+  s.choose("image", "Picture", sites.away.url("/cors.png"));
+  EXPECT_EQ(s.until_drawn(90, 30, 200), "") << "CORS headers: read as it is";
+  EXPECT_EQ(sites.hub.ticket_requests(), 0u);
+
+  s.choose("image", "Picture", sites.away.url("/away.png"));
+  EXPECT_EQ(s.until_drawn(200, 90, 10), "") << "no CORS headers: through the hub";
+  EXPECT_EQ(sites.hub.ticket_requests(), 1u);
+  EXPECT_EQ(sites.far_requests(), 2u) << "/cors.png, and /away.png's direct try";
+}
+
+// A guest (not signed in) reads a site that sends CORS headers as it is; for one that does not,
+// the page says to sign in, and the hub is not asked. The hub's refusals reach the page in its
+// words: a link it won't fetch (not a picture), its reason with the status.
+TEST(MainWindowRelay, TheHubsRefusalIsSaidInItsWords) {
+  RelaySites sites("ariadne_main_window_relay_refusal_sites");
+  const NetHostConfig net = sites.net();
+  RealShell s("ariadne_main_window_relay_refusal", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  in_a_browser(s.app, sites);
+
+  s.choose("image", "Picture", sites.away.url("/cors.png"));
+  EXPECT_EQ(s.until_drawn(90, 30, 200), "") << "a guest, a site with CORS headers";
+  s.choose("image", "Picture", sites.away.url("/away.png"));
+  ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+  EXPECT_NE(s.mirror("error").find("sign in"), std::string::npos) << s.mirror("error");
+  EXPECT_EQ(sites.hub.ticket_requests(), 0u) << "no session, so nothing to ask the hub with";
+  EXPECT_TRUE(s.says_why());
+
+  sign_in(s.app);
+  const std::size_t far_before = sites.far_requests();
+  s.choose("image", "Picture", sites.away.url("/page.html"));
+  ASSERT_TRUE(pump_until(
+      s.rt(), [&] { return s.mirror("error").find("not a picture") != std::string::npos; }, 4000))
+      << "status=" << s.mirror("status") << " error=" << s.mirror("error");
+  EXPECT_NE(s.mirror("error").find("415"), std::string::npos) << s.mirror("error");
+  EXPECT_FALSE(s.be.draws(200, 90, 10));
+
+  // An answer whose link is on another origin is not followed.
+  {
+    std::lock_guard<std::mutex> lock(sites.hub.m);
+    sites.hub.answer_src = sites.away.url("/away.png");
+  }
+  s.choose("image", "Picture", sites.away.url("/away.png") + "?again");
+  ASSERT_TRUE(pump_until(
+      s.rt(), [&] { return s.mirror("error").find("another origin") != std::string::npos; }, 4000))
+      << "status=" << s.mirror("status") << " error=" << s.mirror("error");
+  EXPECT_EQ(sites.far_requests(), far_before) << "signed in: the hub is asked, not the site";
+}
+
+// Where the relay is not for: natively (no same-origin rule) a link goes straight to its server;
+// with `user-links allowlist` the user's links keep to the allowlist, the relay's too; a link a
+// program wrote keeps to it. The hub is asked for none of them.
+TEST(MainWindowRelay, OnlyAUsersLinkInABrowserGoesThroughTheHub) {
+  RelaySites sites("ariadne_main_window_relay_not_sites");
+  {
+    const NetHostConfig net = sites.net();
+    RealShell s("ariadne_main_window_relay_native", &net);
+    if (!s.skip.empty())
+      GTEST_SKIP() << s.skip;
+    sign_in(s.app);
+    s.choose("image", "Picture", sites.away.url("/away.png"));
+    EXPECT_EQ(s.until_drawn(200, 90, 10), "") << "natively: straight to the far site";
+    EXPECT_EQ(sites.far_requests(), 1u);
+  }
+  {
+    const NetHostConfig net = sites.net("user-links allowlist\n");
+    RealShell s("ariadne_main_window_relay_allowlist", &net);
+    sign_in(s.app);
+    in_a_browser(s.app, sites);
+    s.choose("image", "Picture", sites.away.url("/away.png"));
+    ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+    EXPECT_NE(s.mirror("error").find("refused"), std::string::npos) << s.mirror("error");
+  }
+  {
+    const NetHostConfig net = sites.net();
+    RealShell s("ariadne_main_window_relay_program", &net);
+    sign_in(s.app);
+    in_a_browser(s.app, sites);
+    put(s.app, "ui.shell.shell.settings.main_window.show", "image");
+    put(s.app, "ui.shell.shell.settings.main_window.image.src", sites.away.url("/away.png"));
+    ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+    EXPECT_NE(s.mirror("error").find("refused"), std::string::npos) << s.mirror("error");
+  }
+  EXPECT_EQ(sites.hub.ticket_requests(), 0u);
+  EXPECT_EQ(sites.far_requests(), 1u) << "only the native run's";
+}
+
+// In a page without threads requests are started, not sent: the ticket and the ticket's link each
+// answer later, from the browser's event loop. A picture and a video both come through the hub.
+TEST(MainWindowRelay, APageWithoutThreadsStartsTheTicketAndItsLink) {
+  RelaySites sites("ariadne_main_window_relay_async_sites");
+  const NetHostConfig net = sites.net();
+  RealShell s("ariadne_main_window_relay_async", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  sign_in(s.app);
+  std::vector<std::string> sources;
+  media::register_player_factory(s.app, [&](const media::PlayerSource &src) {
+    sources.push_back(src.uri);
+    return std::make_unique<FetchingPlayer>(src, sites.far_mp4);
+  });
+  PageFetch &page = in_a_browser(s.app, sites, /*async=*/true);
+
+  s.choose("image", "Picture", sites.away.url("/away.png"));
+  EXPECT_TRUE(pump_until(s.rt(),
+                         [&] {
+                           page.answer();
+                           return s.be.draws(200, 90, 10);
+                         }))
+      << "status=" << s.mirror("status") << " error=" << s.mirror("error");
+
+  s.choose("video", "Video", sites.away.url("/away.mp4"));
+  EXPECT_TRUE(pump_until(s.rt(),
+                         [&] {
+                           page.answer();
+                           return s.be.draws(20, 40, 230);
+                         }))
+      << "status=" << s.mirror("status") << " error=" << s.mirror("error");
+  ASSERT_FALSE(sources.empty());
+  EXPECT_EQ(sources.back().rfind(sites.hub.server.url("/media/fetch/"), 0), 0u)
+      << "the player plays the ticket's link: " << sources.back();
+  EXPECT_EQ(sites.hub.ticket_requests(), 2u);
+  EXPECT_EQ(sites.far_requests(), 0u);
+}
+
+// A video the browser can't read plays from the hub's link: the player is given the ticket's link
+// on the hub's origin, and reads it with no header. A refused one fails, saying why.
+TEST(MainWindowRelay, AVideoTheBrowserCannotReadPlaysFromTheHubsLink) {
+  RelaySites sites("ariadne_main_window_relay_video_sites");
+  const NetHostConfig net = sites.net();
+  RealShell s("ariadne_main_window_relay_video", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  std::vector<std::string> sources;
+  media::register_player_factory(s.app, [&](const media::PlayerSource &src) {
+    sources.push_back(src.uri);
+    return std::make_unique<FetchingPlayer>(src, sites.far_mp4);
+  });
+  in_a_browser(s.app, sites);
+
+  s.choose("video", "Video", sites.away.url("/away.mp4"));
+  ASSERT_TRUE(s.until_failed()) << "not signed in: status=" << s.mirror("status");
+  EXPECT_NE(s.mirror("error").find("sign in"), std::string::npos) << s.mirror("error");
+  EXPECT_EQ(sites.hub.ticket_requests(), 0u);
+  const std::size_t far_before = sites.far_requests();
+
+  sign_in(s.app);
+  {
+    std::lock_guard<std::mutex> lock(sites.hub.m);
+    sites.hub.files[sites.away.url("/away.mp4") + "?signed-in"] = sites.far_mp4;
+  }
+  s.choose("video", "Video", sites.away.url("/away.mp4") + "?signed-in");
+  EXPECT_EQ(s.until_drawn(20, 40, 230), "");
+  ASSERT_FALSE(sources.empty());
+  EXPECT_EQ(sources.back().rfind(sites.hub.server.url("/media/fetch/"), 0), 0u) << sources.back();
+  const std::vector<FakeHub::Seen> fetches = sites.hub.asked("GET", "/media/fetch/");
+  ASSERT_EQ(fetches.size(), 1u);
+  EXPECT_EQ(fetches[0].authorization, "");
+  EXPECT_EQ(sites.far_requests(), far_before) << "signed in: the hub is asked, not the site";
+}
+
+// The host checks the relay when it puts the policy together: its origin allowed, and its
+// credential bound there.
+TEST(MainWindowRelay, TheHostChecksTheRelaysOriginAndCredential) {
+  const TempPath scratch("ariadne_main_window_relay_check");
+  fs::create_directories(fs::path(scratch));
+  struct Case {
+    const char *policy, *expect;
+  } cases[] = {
+      {"media-relay https://hub.example/media/ txwtf\n", "is on an origin that is not allowed"},
+      {"allow https://hub.example\nmedia-relay https://hub.example/media/ txwtf\n",
+       "credential txwtf is not bound to https://hub.example"},
+      {"allow https://hub.example\nallow https://tx.wtf\ncredential txwtf https://tx.wtf\n"
+       "media-relay https://hub.example/media/ txwtf\n",
+       "credential txwtf is not bound to https://hub.example"},
+      {"allow https://hub.example\ncredential txwtf https://hub.example\n"
+       "media-relay https://hub.example/media/ txwtf\n",
+       ""},
+  };
+  int n = 0;
+  for (const Case &c : cases) {
+    const fs::path policy = fs::path(scratch) / ("p" + std::to_string(n++) + ".policy");
+    std::ofstream(policy) << c.policy;
+    cvc::app app;
+    NetHostConfig cfg;
+    cfg.enabled = true;
+    cfg.policy_files = {policy.string()};
+    const std::string why = enable_net(app, cfg);
+    if (*c.expect)
+      EXPECT_NE(why.find(c.expect), std::string::npos) << c.policy << "-> " << why;
+    else
+      EXPECT_EQ(why, "") << c.policy;
+  }
 }
