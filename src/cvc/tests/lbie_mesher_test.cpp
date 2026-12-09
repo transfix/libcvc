@@ -15,6 +15,8 @@
     - cvc/utility/algorithm.cpp volumetric mesh utility functions
 */
 
+#include "temp_path.h"
+
 #include <cvc/core/app.h>
 #include <cvc/core/types.h>
 #include <cvc/geometry/geometry.h>
@@ -176,7 +178,9 @@ LBIE::geoframe run_do_mesh(const volume &v, float iso_out, float iso_in, float e
                        dual, verbose);
 }
 
-std::string temp_path(const std::string &name) { return ::testing::TempDir() + name; }
+std::string temp_path(const std::string &name) {
+  return cvc_test::process_temp_path(name).string();
+}
 
 } // namespace
 

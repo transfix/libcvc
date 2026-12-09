@@ -607,7 +607,7 @@ settings as a state subtree.
     item 2, re-decided 2026-12-08), shaped like cy-pca/nicotina: `share/arirov/main.ari` with its
     icons (`meta.icons`), a launcher `bin/arirov` that runs it in a stock `arigl` (`ariglx` with
     `--python`), and a documents-only `recipes/arirov` for cvcpkg that depends on `arigl`. Its CI
-    installs the released hosts from cvcpkg.org, so it runs once a libcvc release (4.0.15) has
+    installs the released hosts from cvcpkg.org, so it runs once a libcvc release (4.0.16) has
     this part's libcvc pieces (`data-new`, `data-close`, the mesh encoder, `cvc://` loads,
     `python: optional:`, `volume/material_classes`; transfix/libcvc#1755).
   - **The document.** The File, View, Tools, Segmentation and Meshing menus, and Help through

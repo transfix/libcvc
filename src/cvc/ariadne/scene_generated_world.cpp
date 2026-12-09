@@ -406,6 +406,10 @@ world::world_spec GeneratedWorldIdentity::spec_of(const world::generated_world_p
       throw std::runtime_error(it->second.error);
     inputs[world::world_input_terrain_file] = it->second.input;
   }
+  // The theme's catalog assets the app has, by what the generator reads of each (F8).
+  if (d.app)
+    for (auto &[name, in] : world::theme_asset_inputs(*d.app, p.theme))
+      inputs[name] = std::move(in);
   world::generated_world_params q = p;
   q.terrain_file.clear(); // it is the terrain_file input
   return world::world_spec_of(q, std::move(inputs));
@@ -945,14 +949,27 @@ std::vector<cvc::archive::file> generated_world_dataset(DataDecode &d) {
   }
   // A preset first quick-sets its counts, relief and water level; the fields given then win (F5).
   const world::generated_world_params p = world::effective_world_params(text);
-  const world::building_library &library =
-      generated_world_library(d.app, j.get<std::string>("building_library", ""), d.spec.base,
-                              "data." + d.spec.name, nullptr);
+  const world::building_library_file library =
+      generated_world_library_file(d.app, j.get<std::string>("building_library", ""), d.spec.base,
+                                   "data." + d.spec.name, nullptr);
   ResolvedFile f;
-  auto w = std::make_shared<const world::generated_world>(world::generate_world(
-      d.app, resolve_generated_world_file(d.app, p, d.spec.base, f), &library));
+  const world::generated_world_params here = resolve_generated_world_file(d.app, p, d.spec.base, f);
+  // Its spec (the library, the DEM and the theme's assets by content), so its bundle names it.
+  std::map<std::string, world::world_input> inputs = world::theme_asset_inputs(d.app, p.theme);
+  if (!library.empty())
+    inputs[world::world_input_building_library] = library.input;
+  if (!here.terrain_file.empty()) {
+    inputs[world::world_input_terrain_file] = world::file_input(d.app, here.terrain_file);
+    inputs[world::world_input_terrain_file].uri = p.terrain_file;
+  }
+  const world::world_spec spec = world::world_spec_of(p, inputs);
+  world::generated_world_params made = world::world_params_of(spec);
+  made.terrain_file = here.terrain_file;
+  auto w = std::make_shared<const world::generated_world>(
+      world::generate_world(d.app, made, library.empty() ? nullptr : library.library.get()));
   put_generated(d, w);
-  return as_files(world::generated_world_bundle(d.app, *w, CVC_VERSION_STRING));
+  world::world_registry_of(d.app).add(spec);
+  return as_files(world::generated_world_bundle(d.app, *w, spec, world::world_digest(*w)));
 }
 
 std::string generated_world_data_name(const SceneNode &n) { return n.props.str("data", n.id); }
@@ -978,13 +995,17 @@ std::string publish_generated_world(cvc::app &app, const std::string &bind_prefi
   std::shared_ptr<DataStore> store = DataStore::of(app);
   if (bundle ? !bundle->empty() : cvc::can_write_model_to_memory(".glb")) {
     try {
-      return store->put(
-          bind_prefix, spec,
-          as_files(bundle ? *bundle : world::generated_world_bundle(app, *w, CVC_VERSION_STRING)),
-          [w, ident](DataDecode &d) {
-            put_generated(d, w);
-            put_identity(d, ident);
-          });
+      // Written here: by its identity when it has one (its manifest names its spec, id, digest).
+      const auto written = [&] {
+        return identity && !identity->id().empty()
+                   ? world::generated_world_bundle(app, *w, identity->spec(), identity->digest())
+                   : world::generated_world_bundle(app, *w, CVC_VERSION_STRING);
+      };
+      return store->put(bind_prefix, spec, as_files(bundle ? *bundle : written()),
+                        [w, ident](DataDecode &d) {
+                          put_generated(d, w);
+                          put_identity(d, ident);
+                        });
     } catch (const std::exception &e) {
       warn(warnings, "ari: generated_world '" + n.id + "': its world as a bundle: " + e.what() +
                          "; its physics is the world as made");

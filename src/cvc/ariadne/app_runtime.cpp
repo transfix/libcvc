@@ -2215,6 +2215,7 @@ void AppRuntime::restore_settings(LoadResult &lr, const std::string &path, bool 
     if (!seeded.count(at) && !kept_leaf(app_, at).empty())
       continue;
     write<std::string>(app_, at, value);
+    rt_.note_user_value(at, value); // ARIADNE_SHELL.md 4.14: the user's, as they left it
   }
 }
 

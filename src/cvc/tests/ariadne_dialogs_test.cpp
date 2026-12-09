@@ -284,6 +284,19 @@ TEST(AriadneMessageBox, ItsFieldEditsTheKeyEnterPressesTheFirstButtonAndItsClose
   EXPECT_EQ(sval(app, "pin"), "1234");
   mb.close_title = "Message";
   ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "b").empty(); }));
+  mb.close_title.clear();
+
+  // Enter in a password field presses the first button too.
+  run(rt, mb,
+      "(begin (state-set \"c\" \"waiting\") (state-set \"c\" (message-box \"PIN?\" (dict "
+      "\"input\" \"pin\" \"password\" #t \"buttons\" \"Unlock, Cancel\"))))");
+  frames(rt, 2);
+  ASSERT_TRUE(mb.shows("Message"));
+  mb.input_ret.committed = true;
+  mb.input_ret.entered = true;
+  mb.input_ret.value = "4321";
+  ASSERT_TRUE(pump_until(rt, [&] { return sval(app, "c") == "Unlock"; }));
+  EXPECT_EQ(sval(app, "pin"), "4321");
 }
 
 TEST(AriadneMessageBox, MisusedOptionsAreErrorsAtTheCall) {

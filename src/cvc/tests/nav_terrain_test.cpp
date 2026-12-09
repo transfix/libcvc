@@ -13,6 +13,8 @@
 // (H1), never entering infeasible slope, the slope feature (H3) and the climbing energy in the
 // route (H5). The Jolt plant's gates are in nav_plant_test.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -571,7 +573,8 @@ TEST(NavTerrain, TheSlopeFeatureAndItsFormat) {
   EXPECT_EQ(net.format_version(), coef_mlp::kFormatVersionSlope);
   EXPECT_TRUE(net.has_slope());
   EXPECT_FALSE(net.has_mu());
-  const std::string path = ::testing::TempDir() + "slope_net.cvcnav";
+  cvc_test::TempFiles files;
+  const std::string path = files.add("slope_net.cvcnav").string();
   net.save(path);
   const coef_mlp back = coef_mlp::load(path);
   EXPECT_TRUE(back.has_slope());

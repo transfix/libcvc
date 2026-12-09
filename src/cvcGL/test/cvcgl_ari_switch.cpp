@@ -3,6 +3,8 @@
 // type added beside its own), its free light, its lighting rig, its background and its shadows
 // gone -- and a reload of one document must not pile its nodes up. The host's menus
 // (set_host_menus) ride along into each document it loads.
+#include "../../cvc/tests/temp_path.h"
+
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -32,7 +34,7 @@ static void chk(bool ok, const std::string &what) {
 }
 
 static std::string write_doc(const std::string &name, const std::string &text) {
-  const std::filesystem::path p = std::filesystem::temp_directory_path() / name;
+  const std::filesystem::path p = cvc_test::process_temp_path(name);
   std::ofstream(p) << text;
   return p.string();
 }

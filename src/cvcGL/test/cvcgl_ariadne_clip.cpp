@@ -9,6 +9,7 @@
 //     animation stops at the clip's end;
 //   - the node's fit: holds for the posed points;
 //   - a clip the model does not have, and a node with no model file, are refused with a warning.
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <cmath>
@@ -144,7 +145,7 @@ bool warned(const std::vector<std::string> &w, const std::string &needle) {
 } // namespace
 
 int main() {
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_clip";
+  const cvc_test::TempPath dir("cvcgl_ariadne_clip");
   fs::create_directories(dir);
   const fs::path file = dir / "bar.gltf";
   std::ofstream(file, std::ios::binary) << skin_gltf();

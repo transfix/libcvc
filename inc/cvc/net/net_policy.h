@@ -22,11 +22,17 @@
 //   oidc https://id.example/realms/demo          # documents may sign in with this issuer only
 //   oidc https://accounts.example https://oauth2.example   # ... whose endpoints are also there
 //   oidc-client https://id.example/realms/demo nicotina    # the client the launcher registered
+//   user-links allowlist                         # the links a user types keep to the allowlist
 //
 // Every origin a credential line names must also be allowed (by the file or by the host's own
 // flags); the host checks that when it puts the policy together. An oidc or oidc-client line
 // allows the issuer's origin and the origins it lists, and pins sign-in (cvc/ariadne/oidc_host.h):
 // once a policy names any issuer, documents may sign in with those only.
+//
+// A link the user types for the Ariadne shell's main window (docs/roadmap/ARIADNE_SHELL.md 4.14) is
+// fetched past the allowlist, as an address bar's is, with no credential; `user-links allowlist`
+// keeps it to the allowlist as everything else is, and `user-links any` says the default. A line
+// saying allowlist holds over one saying any, in any file.
 
 #include <map>
 #include <optional>
@@ -90,10 +96,16 @@ public:
   // The issuer's entry, or null when the policy names it not.
   const OidcIssuer *oidc_issuer(const std::string &issuer) const;
 
+  // The links a user types (the shell's main window) keep to the allowlist from now on
+  // (`user-links allowlist`); by default they go past it.
+  void keep_user_links_to_allowlist() { user_links_allowlist_ = true; }
+  bool user_links_kept_to_allowlist() const { return user_links_allowlist_; }
+
 private:
   std::vector<Origin> allowed_;
   std::map<std::string, std::vector<Origin>> bindings_;
   std::vector<OidcIssuer> oidc_;
+  bool user_links_allowlist_ = false;
 };
 
 // Add a policy file's directives (format above) to `into`. False, with `error` naming the line, on

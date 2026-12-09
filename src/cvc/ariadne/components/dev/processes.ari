@@ -1,9 +1,11 @@
 # processes.ari — a REUSABLE Processes window: the document's running DSL programs, a row each,
-# named by the application each belongs to (docs/roadmap/ARIADNE_SHELL.md 4.10).
+# named by the application each belongs to (docs/roadmap/ARIADNE_SHELL.md 4.10). It is a
+# type: table (docs/ARIADNE.md §5.3, *Tables*), so every backend draws it.
 #
 # Import the file for its unit and the functions that fill and act on its rows:
-#   processes   a window with a table: application, pid, name, status, steps, what it waits on,
-#               memory, and a Kill button per row
+#   processes   a window with a table that fills it: application, pid, name, status, cpu, steps,
+#               what it waits on, memory, and a Kill button per row; under it, while any
+#               application has a budget, a table of each one's share
 #       args: id (processes), title (Processes), rows (processes)
 # `rows` is the state prefix the rows are written under, in the document's own state.
 #
@@ -13,23 +15,41 @@
 #       - include: processes
 #     on_tick: (processes-step "processes")       # every tick; it polls twice a second
 #
-# (processes-step ROWS) reads (ps), and (inspect PID) for each row it shows, at most once every
-# ROWS.every seconds (0.5), and writes at most ROWS.max rows (50), in pid order:
-#   ROWS.count, ROWS.<i>.{pid, scope, app, name, status, steps, waits, memory}
-#   ROWS.total how many processes there are, ROWS.more "and N more" past the rows shown, ROWS.at
+# (processes-step ROWS) reads (ps), and (inspect PID) for each row it writes, at most once every
+# ROWS.every seconds (0.5), and writes at most ROWS.max rows (50), in the order ROWS.sort says:
+#   ROWS.count, ROWS.<i>.{pid, scope, app, name, status, cpu, steps, waits, memory}
+#   ROWS.total how many processes there are, ROWS.more "and N more" past the rows written, ROWS.at
 #   when it last polled ((time-now))
+# A row's steps are its count with an SI suffix (243049 "243k", 2400000 "2.4M"). Its cpu is the
+# share of the time since the last poll the scheduler ran it, in percent: the change in its
+# (inspect) elapsed_time over the change in (time-now), "" until a second poll has sampled it
+# (ROWS.sample, "pid=seconds;...", and ROWS.sample_at hold the last poll's). Like top's, the shares
+# of processes in different execution groups, which run at once, can add up past 100%.
+# ROWS.sort is the table's sort (its bind:): "" in pid order, as (ps) gives them (the default),
+# "steps" ascending by a column's key, "-steps" descending. A click on a column's header writes it
+# and polls again at the next step. The keys: app, pid, name, status, cpu, steps (by the count),
+# waits and memory (by its bytes). The rows are sorted before the cap, so "-memory" writes the
+# ROWS.max biggest; a sort by cpu, waits or memory inspects every process, not only the rows
+# written.
 # A row's application is its `scope` (a (ps) row's: its chroot relative to the document's prefix)
 # looked up in ariadne.apps, the Runtime's mirror of the loaded documents (ARIADNE.md 5.25): the
 # deepest application whose scope holds it. The document's own rows (scope "") are named by
 # ariadne.name, its meta.name ("document" without one); any other row shows its scope.
 # (processes-kill ROWS I) kills row I's process, as its Kill button does, and polls again at the
-# next step. A killed resident (an on_tick:) is started again by the Runtime, with a new pid.
+# next step; (processes-kill-pid ROWS PID) kills process PID so (the table's menu does). A killed
+# resident (an on_tick:) is started again by the Runtime, with a new pid.
 #
-# Each application with a budget (a mounts: entry's, ARIADNE.md §6.8) gets a row of its share too,
-# from its mirror's ariadne.apps.<key>.budget.*:
+# The table: a click on a row selects it into ROWS.selected by its pid, so the selection stays on
+# its process as the rows move; a right-click on a row offers Kill. In a window with a size of its
+# own (one the user gave it, or maximized) the table shows the rows that fit it (the reader's
+# tree.<id>_table.fit), and the line under it says how many more there are.
+#
+# Each application with a budget (a mounts: entry's, ARIADNE.md §6.8) gets a row of its share in a
+# second table, from its mirror's ariadne.apps.<key>.budget.*, in the order ROWS.apps.sort says
+# (that table's bind:; keys name, principal, steps, time, memory, held):
 #   ROWS.apps.count, ROWS.apps.<i>.{name, principal, steps, time, memory, held}
-# steps "used / allowed" in the last frame, time in ms the same way, memory in MB, held "yes" while
-# it is held to its budget.
+# steps "used / allowed" in the last frame (SI, as a row's), time in ms the same way, memory in MB,
+# held "yes" while it is held to its budget. The steps, time and memory sort by what is used.
 #
 # It lists its Runtime's processes: the document's own and every mount's (since threaded
 # execution's S2b a program with an owner sees only its owner's, so other documents' in execution
@@ -49,6 +69,23 @@ functions: |
     (if (< n 1024) (str-concat (str n) " B")
       (if (< n 1048576) (str-concat (str (math.round (/ n 1024.0))) " KB")
         (str-concat (str (math.round (/ n 1048576.0))) " MB"))))
+  ; A count N with an SI suffix: 999 as it is, 1500 "1.5k", 243049 "243k", 2400000 "2.4M" (one
+  ; decimal under 10 of its unit, none from 10; k, M, G, T).
+  (defun processes-si (n)
+    (if (< n 999.5)
+      (str (int (math.round n)))
+      (begin
+        (set u (if (< n 999500) 1000.0 (if (< n 999500000) 1000000.0
+                 (if (< n 999500000000) 1000000000.0 1000000000000.0))))
+        (set x (/ n u))
+        (str-concat (if (< x 9.95) (str (/ (math.round (* x 10)) 10.0)) (str (int (math.round x))))
+                    (if (= u 1000.0) "k" (if (= u 1000000.0) "M" (if (= u 1000000000.0) "G" "T")))))))
+  ; A percentage P: one decimal under 10 ("0.4%"), none from 10 ("37%"); "" when P is below 0
+  ; (not known yet).
+  (defun processes-percent (p)
+    (if (< p 0) ""
+      (str-concat (if (< p 9.95) (str (/ (math.round (* p 10)) 10.0)) (str (int (math.round p))))
+                  "%")))
   ; What a process waits on, shorter for a resident: "msg ari#3:ui.doc#tick@ui.doc.includes.fe"
   ; is its lane's next delivery, "msg tick".
   (defun processes-waits (w)
@@ -57,31 +94,44 @@ functions: |
         (set parts (string.split w "#"))
         (str-concat "msg " (nth (string.split (nth parts (- (length parts) 1)) "@") 0)))
       w))
-  ; The application a process with scope SCOPE belongs to (ariadne.apps.<key>.{name, scope}).
+  ; The applications ariadne.apps mirrors (ARIADNE.md 5.25), a (dict "scope" S "name" N) each.
   ; state-children names every node under ariadne.apps by its full path: each entry's .scope,
   ; made relative to this document's root, finds the entry.
-  (defun processes-app (scope)
+  (defun processes-scopes ()
     (set root (state-root-path))
     (set skip (if (= root "") 0 (+ (string.length root) 1)))
-    (set best "")
-    (set best-len -1)
+    (set found (list))
     (for c (state-children "ariadne.apps")
       (if (string.ends-with c ".scope")
         (begin
           (set at (string.substring c skip (- (- (string.length c) skip) 6)))
           (set s (state-get (str-concat at ".scope")))
-          (if (and (not (is-null s)) (> (string.length s) best-len)
-                   (or (= scope s) (string.starts-with scope (str-concat s "."))))
-            (begin
-              (set best (state-get (str-concat at ".name")))
-              (set best-len (string.length s)))
-            #f))
+          (if (is-null s)
+            #f
+            (append found (dict "scope" s "name" (state-get (str-concat at ".name"))))))
+        #f))
+    found)
+  ; The application a process with scope SCOPE belongs to: the deepest of APPS (processes-scopes)
+  ; whose scope holds it; else the document's name for its own rows, else the scope.
+  (defun processes-app-in (scope apps)
+    (set best "")
+    (set best-len -1)
+    (for a apps
+      (set s (get-attr a "scope"))
+      (if (and (> (string.length s) best-len)
+               (or (= scope s) (string.starts-with scope (str-concat s "."))))
+        (begin
+          (set best (get-attr a "name"))
+          (set best-len (string.length s)))
         #f))
     (if (>= best-len 0) best
       (if (= scope "")
         (if (or (is-null (state-get "ariadne.name")) (= (state-get "ariadne.name") "")) "document"
           (state-get "ariadne.name"))
         scope)))
+  ; The application a process with scope SCOPE belongs to (ariadne.apps.<key>.{name, scope}).
+  (defun processes-app (scope)
+    (processes-app-in scope (processes-scopes)))
   ; The text at KEY, or "" ((str) would quote a string).
   (defun processes-text (key)
     (set v (state-get key))
@@ -90,66 +140,149 @@ functions: |
   (defun processes-n (key)
     (set v (state-get key))
     (if (or (is-null v) (= v "")) 0 (float v)))
-  ; Each application's share of its budget (a mounts: entry's: ariadne.apps.<key>.budget.*).
+  ; The field a table's sort at KEY sorts by: "steps" for "steps" and "-steps", "" for none.
+  (defun processes-sort-field (key)
+    (set s (processes-text key))
+    (if (string.starts-with s "-") (string.substring s 1) s))
+  ; ROWS (a list of dicts) in the order the sort at KEY says: "" as they are, "f" ascending by
+  ; field f, "-f" descending (a type: table's sort; collections.sort-by's order, stable, numbers
+  ; by value and text naturally).
+  (defun processes-sorted (rows key)
+    (set s (processes-text key))
+    (if (= s "")
+      rows
+      (if (string.starts-with s "-")
+        (collections.sort-by rows (string.substring s 1) #t)
+        (collections.sort-by rows s))))
+  ; The run times ROWS.sample holds ("pid=seconds;..."), as a dict by pid.
+  (defun processes-sample (rows)
+    (set d (dict))
+    (set s (processes-text (str-concat rows ".sample")))
+    (if (= s "")
+      d
+      (begin
+        (for e (string.split s ";")
+          (set kv (string.split e "="))
+          (if (= (length kv) 2) (set-attr d (nth kv 0) (float (nth kv 1))) #f))
+        d)))
+  ; Process R's waits, memory (its bytes; -1 when it has ended), run time (its elapsed_time: the
+  ; seconds the scheduler ran it; -1 when (inspect) gives none) and cpu from (inspect), into R. Its
+  ; cpu is the share of the last DT seconds it ran, in percent, from its run time then in PREV
+  ; (processes-sample); -1 when there is no earlier sample.
+  (defun processes-inspect (r prev dt)
+    (set info (inspect (get-attr r "pid")))
+    (set-attr r "waits" (if (is-null info) "" (processes-waits (processes-field info "waiting_on"))))
+    (set-attr r "memory" (if (is-null info) -1 (get-attr info "memory")))
+    (set run (if (is-null info) "" (processes-field info "elapsed_time")))
+    (set-attr r "run" (if (is-string run) -1 run))
+    (set was (processes-field prev (str (get-attr r "pid"))))
+    (set-attr r "cpu"
+              (if (or (is-string run) (is-string was) (<= dt 0)) -1
+                (math.max 0 (/ (* 100.0 (- run was)) dt))))
+    r)
+  ; A (ps) row P as a row of the table, a dict of its fields: its application from APPS, and with
+  ; DEEP what (inspect) says (processes-inspect, with PREV and DT).
+  (defun processes-row (p apps deep prev dt)
+    (set r (dict "pid" (get-attr p "pid") "scope" (get-attr p "scope")
+                 "app" (processes-app-in (get-attr p "scope") apps)
+                 "name" (get-attr p "name") "status" (get-attr p "status")
+                 "steps" (get-attr p "steps")))
+    (if deep (processes-inspect r prev dt) r))
+  ; Each application's share of its budget (a mounts: entry's: ariadne.apps.<key>.budget.*), in
+  ; the order ROWS.apps.sort says.
   (defun processes-apps (rows)
     (set root (state-root-path))
     (set skip (if (= root "") 0 (+ (string.length root) 1)))
-    (set k 0)
+    (set shares (list))
     (for c (state-children "ariadne.apps")
       (if (string.ends-with c ".budget.max_steps")
         (begin
           (set at (string.substring c skip (- (- (string.length c) skip) 17)))
           (set b (str-concat at ".budget."))
-          (set row (str-concat rows ".apps." (str k) "."))
-          (state-set (str-concat row "name") (processes-text (str-concat at ".name")))
-          (state-set (str-concat row "principal") (processes-text (str-concat at ".principal")))
-          (state-set (str-concat row "steps")
-                     (str-concat (str (int (processes-n (str-concat b "steps")))) " / "
-                                 (str (int (processes-n (str-concat b "max_steps"))))))
-          (state-set (str-concat row "time")
-                     (str-concat (str (math.round (* 1000 (processes-n (str-concat b "time"))))) " / "
-                                 (str (math.round (* 1000 (processes-n (str-concat b "max_time"))))) " ms"))
-          (state-set (str-concat row "memory")
-                     (str-concat (processes-bytes (int (processes-n (str-concat b "memory")))) " / "
-                                 (processes-bytes (int (processes-n (str-concat b "max_memory"))))))
-          (state-set (str-concat row "held") (if (= (processes-text (str-concat b "held")) "1") "yes" ""))
-          (set k (+ k 1)))
+          (append shares
+                  (dict "name" (processes-text (str-concat at ".name"))
+                        "principal" (processes-text (str-concat at ".principal"))
+                        "steps" (int (processes-n (str-concat b "steps")))
+                        "max_steps" (int (processes-n (str-concat b "max_steps")))
+                        "time" (processes-n (str-concat b "time"))
+                        "max_time" (processes-n (str-concat b "max_time"))
+                        "memory" (int (processes-n (str-concat b "memory")))
+                        "max_memory" (int (processes-n (str-concat b "max_memory")))
+                        "held" (if (= (processes-text (str-concat b "held")) "1") "yes" ""))))
         #f))
-    (state-set (str-concat rows ".apps.count") (str k)))
+    (set shares (processes-sorted shares (str-concat rows ".apps.sort")))
+    (for k (range 0 (length shares))
+      (set a (nth shares k))
+      (set row (str-concat rows ".apps." (str k) "."))
+      (state-set (str-concat row "name") (get-attr a "name"))
+      (state-set (str-concat row "principal") (get-attr a "principal"))
+      (state-set (str-concat row "steps")
+                 (str-concat (processes-si (get-attr a "steps")) " / "
+                             (processes-si (get-attr a "max_steps"))))
+      (state-set (str-concat row "time")
+                 (str-concat (str (math.round (* 1000 (get-attr a "time")))) " / "
+                             (str (math.round (* 1000 (get-attr a "max_time")))) " ms"))
+      (state-set (str-concat row "memory")
+                 (str-concat (processes-bytes (get-attr a "memory")) " / "
+                             (processes-bytes (get-attr a "max_memory"))))
+      (state-set (str-concat row "held") (get-attr a "held")))
+    (state-set (str-concat rows ".apps.count") (str (length shares))))
   (defun processes-step (rows)
     (if (< (- (time-now) (processes-num (str-concat rows ".at") 0))
            (processes-num (str-concat rows ".every") 0.5))
       #f
       (begin
-        (state-set (str-concat rows ".at") (str (time-now)))
+        (set now (time-now))
+        (state-set (str-concat rows ".at") (str now))
         (set procs (ps))
+        (set apps (processes-scopes))
+        ; The run times sampled at the last poll, for each row's cpu.
+        (set prev (processes-sample rows))
+        (set dt (- now (processes-num (str-concat rows ".sample_at") now)))
+        ; A sort by what (inspect) gives needs it for every process; otherwise only the rows
+        ; written are inspected.
+        (set field (processes-sort-field (str-concat rows ".sort")))
+        (set deep (or (= field "waits") (= field "memory") (= field "cpu")))
+        (set all (list))
+        (for p procs
+          (append all (processes-row p apps deep prev dt)))
+        (set all (processes-sorted all (str-concat rows ".sort")))
         (set cap (int (processes-num (str-concat rows ".max") 50)))
-        (set n (if (< (length procs) cap) (length procs) cap))
+        (set n (if (< (length all) cap) (length all) cap))
+        (set sample (list))
         (for i (range 0 n)
-          (set p (nth procs i))
-          (set pid (get-attr p "pid"))
-          (set info (inspect pid))
+          (set r (nth all i))
+          (if deep #f (processes-inspect r prev dt))
           (set row (str-concat rows "." (str i) "."))
-          (state-set (str-concat row "pid") (str pid))
-          (state-set (str-concat row "scope") (get-attr p "scope"))
-          (state-set (str-concat row "app") (processes-app (get-attr p "scope")))
-          (state-set (str-concat row "name") (get-attr p "name"))
-          (state-set (str-concat row "status") (get-attr p "status"))
-          (state-set (str-concat row "steps") (str (get-attr p "steps")))
-          (state-set (str-concat row "waits")
-                     (if (is-null info) "" (processes-waits (processes-field info "waiting_on"))))
+          (state-set (str-concat row "pid") (str (get-attr r "pid")))
+          (state-set (str-concat row "scope") (get-attr r "scope"))
+          (state-set (str-concat row "app") (get-attr r "app"))
+          (state-set (str-concat row "name") (get-attr r "name"))
+          (state-set (str-concat row "status") (get-attr r "status"))
+          (state-set (str-concat row "steps") (processes-si (get-attr r "steps")))
+          (state-set (str-concat row "cpu") (processes-percent (get-attr r "cpu")))
+          (state-set (str-concat row "waits") (get-attr r "waits"))
           (state-set (str-concat row "memory")
-                     (if (is-null info) "" (processes-bytes (get-attr info "memory")))))
+                     (if (< (get-attr r "memory") 0) "" (processes-bytes (get-attr r "memory")))))
+        ; This poll's run times, for the next one's cpu: every process's after a deep sort, else
+        ; the rows written.
+        (for i (range 0 (if deep (length all) n))
+          (set r (nth all i))
+          (if (< (get-attr r "run") 0) #f
+            (append sample (str-concat (str (get-attr r "pid")) "=" (str (get-attr r "run"))))))
+        (state-set (str-concat rows ".sample") (string.join sample ";"))
+        (state-set (str-concat rows ".sample_at") (str now))
         (state-set (str-concat rows ".count") (str n))
         (processes-apps rows)
         (state-set (str-concat rows ".total") (str (length procs)))
         (state-set (str-concat rows ".more")
                    (if (> (length procs) n) (str-concat "and " (str (- (length procs) n)) " more") ""))
         #t)))
-  (defun processes-kill (rows i)
-    (set pid (state-get (str-concat rows "." (str i) ".pid")))
+  (defun processes-kill-pid (rows pid)
     (state-set (str-concat rows ".at") "0")
     (if (or (is-null pid) (= pid "")) #f (kill (int pid))))
+  (defun processes-kill (rows i)
+    (processes-kill-pid rows (state-get (str-concat rows "." (str i) ".pid"))))
 
 units:
   processes:
@@ -160,23 +293,33 @@ units:
     children:
       - text: "processes"
         bind: "{rows}.total"
-      - separator
-      - type: group
-        id: "{id}_head"
-        layout: { kind: grid, col_widths: [110, 44, 110, 64, 64, 110, 64, 48] }
-        children:
-          - text: "application"
-          - text: "pid"
-          - text: "name"
-          - text: "status"
-          - text: "steps"
-          - text: "waits on"
-          - text: "memory"
-          - text: ""
-      - type: group
-        repeat: (if (is-null (state-get "{rows}.count")) 0 (int (state-get "{rows}.count")))
-        layout: { kind: grid, col_widths: [110, 44, 110, 64, 64, 110, 64, 48] }
-        children:
+      # The rows (processes-step's), sorted by a header click, the selection by pid. It fills the
+      # window: in one with a size of its own it shows the rows that fit (tree.{id}_table.fit),
+      # and the line under it counts the rest.
+      - type: table
+        id: "{id}_table"
+        bind: "{rows}.sort"
+        on: (state-set "{rows}.at" "0")
+        rows: >-
+          (let ((n (state-get "{rows}.count")) (f (state-get "tree.{id}_table.fit")))
+            (let ((n (if (or (is-null n) (= n "")) 0 (int n)))
+                  (f (if (or (is-null f) (= f "")) 0 (int f))))
+              (if (and (> f 0) (< f n)) f n)))
+        fill: true
+        select: single
+        selection: "{rows}.selected"
+        row_key: "{rows}.{i}.pid"
+        columns:
+          - { label: application, width: 110, sort: app }
+          - { label: pid, width: 44, sort: pid }
+          - { label: name, width: 110, sort: name }
+          - { label: status, width: 64, sort: status }
+          - { label: cpu, width: 48, sort: cpu }
+          - { label: steps, width: 56, sort: steps }
+          - { label: waits on, width: 110, sort: waits }
+          - { label: memory, width: 64, sort: memory }
+          - { label: "", width: 64 }
+        cells:
           - text: ""
             bind: "{rows}.{i}.app"
           - text: ""
@@ -186,6 +329,8 @@ units:
           - text: ""
             bind: "{rows}.{i}.status"
           - text: ""
+            bind: "{rows}.{i}.cpu"
+          - text: ""
             bind: "{rows}.{i}.steps"
           - text: ""
             bind: "{rows}.{i}.waits"
@@ -194,29 +339,45 @@ units:
           - button: Kill
             on: (processes-kill "{rows}" {i})
             tooltip: "Kill this process"
+        context_menu:
+          - menu_item: Kill
+            on: (processes-kill-pid "{rows}" (get-attr event "key"))
+      # The processes past the rows shown: past ROWS.max, or past the rows that fit.
       - text: ""
-        bind: "{rows}.more"
-        visible_when: (not (= (state-get "{rows}.more") ""))
+        bind: >-
+          (let ((all (state-get "{rows}.total")) (n (state-get "{rows}.count"))
+                (f (state-get "tree.{id}_table.fit")))
+            (let ((all (if (or (is-null all) (= all "")) 0 (int all)))
+                  (n (if (or (is-null n) (= n "")) 0 (int n)))
+                  (f (if (or (is-null f) (= f "")) 0 (int f))))
+              (let ((shown (if (and (> f 0) (< f n)) f n)))
+                (if (> all shown) (string.join (list "and " (str (- all shown)) " more") "") ""))))
+        visible_when: >-
+          (let ((all (state-get "{rows}.total")) (n (state-get "{rows}.count"))
+                (f (state-get "tree.{id}_table.fit")))
+            (let ((all (if (or (is-null all) (= all "")) 0 (int all)))
+                  (n (if (or (is-null n) (= n "")) 0 (int n)))
+                  (f (if (or (is-null f) (= f "")) 0 (int f))))
+              (or (> all n) (and (> f 0) (< f n)))))
       # Each application's share of its budget (ARIADNE.md §6.8), while any has one.
       - type: group
         id: "{id}_apps"
         visible_when: (> (if (is-null (state-get "{rows}.apps.count")) 0 (int (state-get "{rows}.apps.count"))) 0)
         children:
           - separator
-          - type: group
-            id: "{id}_apps_head"
-            layout: { kind: grid, col_widths: [110, 140, 110, 90, 130, 48] }
-            children:
-              - text: "application"
-              - text: "runs as"
-              - text: "steps a frame"
-              - text: "time a frame"
-              - text: "memory"
-              - text: "held"
-          - type: group
-            repeat: (if (is-null (state-get "{rows}.apps.count")) 0 (int (state-get "{rows}.apps.count")))
-            layout: { kind: grid, col_widths: [110, 140, 110, 90, 130, 48] }
-            children:
+          - type: table
+            id: "{id}_budgets"
+            bind: "{rows}.apps.sort"
+            on: (state-set "{rows}.at" "0")
+            rows: (if (is-null (state-get "{rows}.apps.count")) 0 (int (state-get "{rows}.apps.count")))
+            columns:
+              - { label: application, width: 110, sort: name }
+              - { label: runs as, width: 140, sort: principal }
+              - { label: steps a frame, width: 110, sort: steps }
+              - { label: time a frame, width: 90, sort: time }
+              - { label: memory, width: 130, sort: memory }
+              - { label: held, width: 48, sort: held }
+            cells:
               - text: ""
                 bind: "{rows}.apps.{i}.name"
               - text: ""
