@@ -3,6 +3,8 @@
   Tests geometry operations using the Stanford Bunny mesh.
 */
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -500,17 +502,19 @@ TEST_F(GeometryTest, WriteAndReadBackRAW) {
   original.tris().push_back({{0, 1, 2}});
 
   // Write to RAW format
-  original.write("test_output.raw");
+  cvc_test::TempFiles files;
+  const std::string raw = files.add("test_output.raw").string();
+  original.write(raw);
 
   // Read back
   geometry loaded(ctx);
-  loaded.read("test_output.raw");
+  loaded.read(raw);
 
   EXPECT_EQ(loaded.num_points(), 3);
   EXPECT_EQ(loaded.num_tris(), 1);
 
   // Clean up
-  std::remove("test_output.raw");
+  std::remove(raw.c_str());
 }
 
 // ============================================================================
