@@ -5816,11 +5816,15 @@ TEST(PoolMove, AMoveWhosePidLeftAFailedSourceGoesOnWaiting) {
     pool.pump_host(0.0);
     pool.wait_for_work(0.001);
   }
-  // Under the knob a forced move (every 10th pump of a set's group) may race the move, or take the
-  // pid on from its target while this thread pumps it waiting for the verdict: then only that the
-  // move returned, as AMoveReturnsForEachDrive.
-  if (!pm_knob()) {
-    EXPECT_EQ(verdict.load(), 1);
+  // The verdict is pool.move's own, given at the drain that posts the adopt to gs[1], before any
+  // forced move from there. Under the knob a forced move (every 10th pump of a set's group) may
+  // take the pid on from gs[1] while this thread pumps it waiting for the verdict: then it is still
+  // in one of the set's groups (the directory names the target from the post on), not lost.
+  EXPECT_EQ(verdict.load(), 1);
+  if (pm_knob()) {
+    const exec_group *g = ss_group_of(app, pid);
+    EXPECT_NE(std::find(gs.begin(), gs.end(), g), gs.end()) << "the pid is in no group of the set";
+  } else {
     EXPECT_EQ(ss_group_of(app, pid), gs[1]);
   }
   h3_step = 3;
