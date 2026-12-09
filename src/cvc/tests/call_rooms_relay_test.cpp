@@ -447,8 +447,8 @@ TEST(CallRoomsRelayTest, TwoCallsAndTheMainRoomStayApart) {
     })) << id;
     EXPECT_EQ(f.code, cvc::relay_stream_code::refused) << id;
   }
-  EXPECT_TRUE(
-      wait_until([&] { return M.stream_frame(sid("s-m"), cvc::relay_stream_frame::kind::close, f); }));
+  EXPECT_TRUE(wait_until(
+      [&] { return M.stream_frame(sid("s-m"), cvc::relay_stream_frame::kind::close, f); }));
   EXPECT_EQ(f.code, cvc::relay_stream_code::refused);
   EXPECT_FALSE(B1.stream_frame(sid("s-other"), cvc::relay_stream_frame::kind::open, f));
   EXPECT_FALSE(B1.stream_frame(sid("s-room"), cvc::relay_stream_frame::kind::open, f));
