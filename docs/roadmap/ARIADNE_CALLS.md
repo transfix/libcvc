@@ -189,13 +189,14 @@ Ed25519 (`alg: EdDSA`, RFC 8037). The header is `{"alg":"EdDSA","typ":"cvc-call+
 ### 3.1 Links opened at run time
 
 A call's relay URL and token arrive at run time, from TX.WTF, so a document needs to open a link
-itself.
+itself. And a guest signs in to TX.WTF by signing a challenge with its device key.
 
 | Verb | Does |
 |---|---|
 | `(relay-device-key URL)` | This device's public key for the relay at URL, base64url, without connecting. The app sends it to TX.WTF when it accepts a call, and TX.WTF puts it in the token as `dk`. |
 | `(relay-open URL OPTS)` | Opens a link and returns its handle. OPTS: `call` (a call token, sent as `cvc-call.`), or `token` (a room token). The link's status is at `relays.<h>.{state, error, pid, room}`, as a `relay:` block's is. |
 | `(relay-close H)` | Closes it. |
+| `(device-sign-challenge URL CHALLENGE)` | Signs TX.WTF's guest challenge with this device's key for URL (the TX.WTF instance's base URL), and returns `{key, signature}`. libcvc builds the signed bytes itself, `"txwtf-guest-v1\0"` ‖ URL ‖ NUL ‖ CHALLENGE, so a document can't use the verb to sign anything else, such as a device proof for a relay (cy-pca/txwtf CALLS_AND_GUESTS.md §1). |
 
 A sandboxed mounted app (file:, remote:) opens its own connection only, as #1715's rules say, and
 needs `relay-open` in its `requires:`.
