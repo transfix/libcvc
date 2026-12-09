@@ -332,8 +332,8 @@ struct room_stream_client::impl : std::enable_shared_from_this<room_stream_clien
     int key_tries = 0;
     // The opener's. Credit is counted in what goes on the wire (an encrypted chunk's plaintext
     // and its overhead), sent in plaintext.
-    std::string meta_wire; // the open, for its retry
-    std::string app_meta;  // encrypted: the stream's first message
+    std::string meta_wire;  // the open, for its retry
+    std::string app_meta;   // encrypted: the stream's first message
     bool meta_sent = false; // encrypted: the first message went, and the next credit accepts
     std::uint32_t max_chunk = kStreamChunkDefault;
     bool retry = true;
