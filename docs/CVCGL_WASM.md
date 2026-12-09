@@ -635,7 +635,14 @@ shows that it has ended. A warning while the document runs (a program that faile
 `Module.ariadneExit(status)`, which arigl calls, and keeps its state in `window.ariadneWeb`
 (`state` is `loading`, `running`, `ended`
 or `failed`, or `unsupported` from the browser gate, with its text in `needs`; `log` holds arigl's
-output, and `warnings` the warnings) for tests and the console.
+output, and `warnings` the warnings) for tests and the console. A test that drives the menus
+through the page's own input calls `ariadneWeb.watchUi(keys)`: from the next frame on,
+`ariadneWeb.ui` is what arigl drew in the last one (`Module.ariadneUi`), `{frame, display,
+focus, menus, state}`: ImGui's screen size (the units of the rects), the window that has the keys
+(`title###id`), each menu title and item drawn with its rect `[x0, y0, x1, y1]`
+(`ImGuiBackend::set_menu_item_probe`, as `cvcgl_ariadne_shell_apps` reads it natively), and the
+value of each named state key under the document's prefix. `watchUi(null)` stops it. The
+arigl-web smoke clicks Apps › Counter › Add one and a window in the Windows menu with it.
 
 **Content-Security-Policy.** Nothing in the page is inline, and nothing in the module
 evals: cvcGL's touch probe used `emscripten_run_script_int` and is now an `EM_JS`. The

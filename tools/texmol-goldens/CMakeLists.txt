@@ -130,3 +130,36 @@ if(MSVC)
 else()
   target_compile_options(f2d_legacy PRIVATE -w -ffp-contract=off)
 endif()
+
+# skin_legacy: GOAFileTypes' PQR reader with SkinGenerator (DPG's point grid) and AtomPopulator,
+# the skin points (cvc::mol::skin_points' and populate_skin's A/B). skin_rand.h is forced into
+# AtomPopulator.cpp so its shuffle draws what the port's does; cuckoo.cc keeps f2d_legacy's
+# properties (msvc_rand31.h on MSVC).
+add_executable(skin_legacy skin_driver.cpp
+  ${_pdbparser}
+  ${_usefulmath}
+  ${_goafiletypes}
+  ${TEXMOL_DIR}/src/Utility/utility.cpp
+  ${TEXMOL_DIR}/src/ByteOrder/ByteSwapping.cpp
+  ${TEXMOL_DIR}/src/ColorManager/Color.cpp
+  ${TEXMOL_DIR}/src/ColorManager/ColorGenerator.cpp
+  ${TEXMOL_DIR}/src/ColorManager/PastelColorGenerator.cpp
+  ${TEXMOL_DIR}/src/SimpleVolumeData/SimpleVolumeData.cpp
+  ${TEXMOL_DIR}/src/Blurmaps/SkinGenerator.cpp
+  ${TEXMOL_DIR}/src/Blurmaps/AtomPopulator.cpp
+  ${TEXMOL_DIR}/src/DPG/PG.cpp
+  ${TEXMOL_DIR}/src/DPG/cuckoo.cc
+  ${CMAKE_CURRENT_BINARY_DIR}/get_bounding_box.cpp)
+target_include_directories(skin_legacy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shim ${TEXMOL_DIR}/inc)
+if(WIN32)
+  target_compile_definitions(skin_legacy PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+endif()
+if(MSVC)
+  target_compile_options(skin_legacy PRIVATE /w /fp:precise)
+  set_source_files_properties(${TEXMOL_DIR}/src/Blurmaps/AtomPopulator.cpp PROPERTIES
+                              COMPILE_OPTIONS "/FI${CMAKE_CURRENT_SOURCE_DIR}/skin_rand.h")
+else()
+  target_compile_options(skin_legacy PRIVATE -w -ffp-contract=off)
+  set_source_files_properties(${TEXMOL_DIR}/src/Blurmaps/AtomPopulator.cpp PROPERTIES
+                              COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/skin_rand.h")
+endif()

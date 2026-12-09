@@ -3135,6 +3135,51 @@ TEST_F(CvcCliTest, MolSurfaceMeasuresAndMeshes) {
   EXPECT_TRUE(fs::exists(path("s.raw")));
 }
 
+// An octahedron about (cx, cy, cz), its vertices s from it on the axes and its faces wound
+// outwards, as an .off: faces and no normals.
+static void write_octahedron_off(const std::string &file, double cx, double cy, double cz,
+                                 double s) {
+  std::ofstream out(file);
+  out << "OFF\n6 8 0\n";
+  const double v[6][3] = {{s, 0, 0}, {-s, 0, 0}, {0, s, 0}, {0, -s, 0}, {0, 0, s}, {0, 0, -s}};
+  for (const auto &p : v)
+    out << cx + p[0] << " " << cy + p[1] << " " << cz + p[2] << "\n";
+  out << "3 0 2 4\n3 2 1 4\n3 1 3 4\n3 3 0 4\n3 2 0 5\n3 1 2 5\n3 3 1 5\n3 0 3 5\n";
+}
+
+// T1 part 2: skin points from a surface and on a grid, in TexMol's points file, which mol-f2d
+// reads.
+TEST_F(CvcCliTest, MolSkinAndPopulate) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  write_octahedron_off(path("cap.off"), 0, 0, 0, 20); // faces: each vertex's normal from them
+  auto s = cvc("mol-skin \"" + in + "\" \"" + path("s.xyz") + "\" --surface \"" + path("cap.off") +
+               "\" --clash-distance 0.5");
+  ASSERT_EQ(0, s.exit_code) << s.output;
+  EXPECT_NE(std::string::npos, s.output.find("12 atoms and ")) << s.output;
+  EXPECT_NE(std::string::npos, s.output.find("6 skin points from ")) << s.output;
+  auto f = cvc("mol-f2d \"" + in + "\" \"" + path("s.xyz") + "\" \"" + path("s.f2d") + "\"");
+  ASSERT_EQ(0, f.exit_code) << f.output;
+  auto p = cvc("mol-populate \"" + in + "\" \"" + path("p.xyz") + "\" --dims 40,40,40 --seed 3");
+  ASSERT_EQ(0, p.exit_code) << p.output;
+  EXPECT_NE(std::string::npos, p.output.find("boundary cells of a 40x40x40 grid")) << p.output;
+  auto again =
+      cvc("mol-populate \"" + in + "\" \"" + path("q.xyz") + "\" --dims 40,40,40 --seed 3");
+  ASSERT_EQ(0, again.exit_code) << again.output;
+  std::ifstream a(path("p.xyz")), b(path("q.xyz"));
+  std::stringstream sa, sb;
+  sa << a.rdbuf();
+  sb << b.rdbuf();
+  EXPECT_EQ(sa.str(), sb.str()); // a seed gives the same points
+  auto coarse = cvc("mol-populate \"" + in + "\" \"" + path("c.xyz") + "\" --dims 2,2,2");
+  EXPECT_NE(0, coarse.exit_code);
+  EXPECT_NE(std::string::npos, coarse.output.find("finer grid")) << coarse.output;
+  auto bad = cvc("mol-skin \"" + in + "\" \"" + path("b.xyz") + "\" --surface \"" +
+                 path("cap.off") + "\" --clash-distance 0");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("clash_distance")) << bad.output;
+}
+
 // T1 part 2: what the blobs carry, and a coloured map's four variables.
 TEST_F(CvcCliTest, MolBlurFunctionsAndColour) {
   const std::string in = path("pep.pdb");

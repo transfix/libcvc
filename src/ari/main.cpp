@@ -1261,8 +1261,12 @@ int main(int argc, char **argv) {
     }
     // The fullscreen screen is gone: every warning of the run, or how many went to stderr live.
     live.summarize(rt.take_warnings());
-    if (how.from_os) // an OS signal the document didn't handle: report it the way a shell expects
+    if (how.from_os) { // an OS signal the document didn't handle: report it the way a shell expects
+      // ARIADNE_SHELL_SH17.md 4.8: the applications in processes of their own run the handlers it
+      // reached there; they get 2 s, then their processes go.
+      rt.runtime().finish_signals(2.0);
       return 128 + ari::signal_number(how.signal);
+    }
     return rt.exit_code();
   };
 

@@ -317,7 +317,7 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
     add_test(NAME ari_snapshot_shell_bar_${_backend}
              COMMAND "${CMAKE_COMMAND}" "-DARI=$<TARGET_FILE:ari>"
                      "-DARGS=snapshot@@--backend@@${_backend}@@--width@@100@@--height@@6@@--frames@@10@@--component-path@@${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne@@${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components/shell.ari@@--catalog@@${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/shell_apps.json@@--open@@counter,json_feed"
-                     "-DEXPECT1= Apps  Settings  Windows                    "
+                     "-DEXPECT1= Apps  Settings  Help  Windows                    "
                      "-DREJECT1= Windows  Counter"
                      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_snapshot.cmake")
     add_test(NAME ari_snapshot_apps_demo_bar_${_backend}
@@ -465,6 +465,15 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
                 "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/shell_apps.json"
                 "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne" ${_backend})
       set_tests_properties(ari_run_shell_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      # ARIADNE_SHELL_SH17.md 4.12 (SH17c): the shell with a sandboxed application in a process of
+      # its own: it works, what its process prints stays off the screen, and a Ctrl-C closes the
+      # shell and its process. Skipped in a build without ari-sandbox.
+      add_test(NAME ari_run_shell_sandboxed_${_backend}
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/shell_sandbox_tmux_test.sh" $<TARGET_FILE:ari>
+                "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components/shell.ari"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne" ${_backend})
+      set_tests_properties(ari_run_shell_sandboxed_${_backend} PROPERTIES SKIP_RETURN_CODE 77
+                           TIMEOUT 90)
       # The nicotina golden on a real terminal (ARIADNE_SHELL.md 4.12, SH15): a click on a fixture
       # feed's link opens the signed archive `ari pack` made, served from localhost, at once, with
       # its badge; a page comes back as kind other. shell_remote_golden checks the rest GL-free.

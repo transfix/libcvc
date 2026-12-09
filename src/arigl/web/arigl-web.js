@@ -28,8 +28,8 @@
   const stderrTail = []; // what arigl said, for the error page
   let failed = false;
   let srcShown = '';
-  // For a test or a console: loading, running, ended or failed, what arigl printed, and the
-  // warnings while the document ran.
+  // For a test or a console: loading, running, ended or failed, what arigl printed, the warnings
+  // while the document ran, and the UI it drew once a test asks (watchUi, in boot).
   const warnings = [];
   const state = window.ariadneWeb = {state: 'loading', log: stderrTail, src: '', warnings};
   const warningEl = document.getElementById('warning');
@@ -436,6 +436,18 @@
         status(document.title + ' has ended. Reload the page to start it again.');
       },
       onAbort: what => fail(MODULE + ' stopped: ' + what),
+      // The UI's report, each frame once watchUi has asked for it (below).
+      ariadneUi(json) { state.ui = JSON.parse(json); },
+    };
+    // For a test that drives the UI through the page's own input (the arigl-web smoke): from the
+    // next frame on, ariadneWeb.ui is what arigl drew in the last one, {frame, display: [w, h],
+    // focus, menus: [{label, rect: [x0, y0, x1, y1]}], state: {key: value or null}}: ImGui's
+    // screen size (the rects' units), the window with the keys ("title###id"), each menu title and
+    // item it drew with its rect, and the value of each of KEYS (state keys under the document's
+    // prefix). watchUi() with no keys reports the rest; watchUi(null) stops the reports.
+    state.watchUi = keys => {
+      Module.ariadneUiKeys = keys === null ? undefined : [].concat(keys || []).map(String);
+      if (keys === null) state.ui = null;
     };
     await startModule(Module);
   }

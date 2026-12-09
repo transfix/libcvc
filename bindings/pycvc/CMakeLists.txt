@@ -365,6 +365,7 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_ariadne_bridge:test_pycvc_ariadne_bridge.py
              pycvc_net:test_pycvc_net.py
              pycvc_world_entities:test_pycvc_world_entities.py
+             pycvc_world_trace:test_pycvc_world_trace.py
              pycvc_world_poses:test_pycvc_world_poses.py
              pycvc_state_exec:test_pycvc_state_exec.py
              pycvc_state_exec_sched:test_pycvc_state_exec_sched.py
@@ -398,6 +399,7 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_world_geometry:test_pycvc_world_geometry.py
              pycvc_world_spec:test_pycvc_world_spec.py
              pycvc_world_family:test_pycvc_world_family.py
+             pycvc_nav_train_worlds:test_pycvc_nav_train_worlds.py
              pycvc_data:test_pycvc_data.py
              pycvc_raster:test_pycvc_raster.py)
     string(REPLACE ":" ";" _pair "${_t}")

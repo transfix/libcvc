@@ -63,6 +63,23 @@ image_animation decode_image_animation(const void *data, std::size_t size,
 // when they are none of those. Reads at most the first 16 bytes.
 std::string sniff_image_format(const void *data, std::size_t size);
 
+// What the header of a PNG, JPEG, GIF, BMP or WebP says, with no pixel decoded.
+struct image_header {
+  std::string format; // as sniff_image_format
+  int width = 0;
+  int height = 0;
+  // A GIF of more than one frame, an animated WebP: decode_image_animation keeps their frames.
+  bool animated = false;
+};
+
+// Read the header of `size` bytes at `data` into `*out`, for a decoder of another's (a browser's)
+// that must hold to `limits` before it decodes. True when it is a PNG, JPEG, GIF, BMP or WebP (WebP
+// where the build has libwebp) whose header parses, within `limits`: decode_image would decode
+// it. False, with `*why` when given, otherwise: decode_image refuses it on the same grounds, or
+// it is a format only decode_image knows (TIFF, AVIF, HEIC through ImageMagick).
+bool read_image_header(const void *data, std::size_t size, const image_decode_limits &limits,
+                       image_header *out, std::string *why = nullptr);
+
 // Whether this build decodes WebP (libwebp was found).
 bool have_webp_decoder();
 

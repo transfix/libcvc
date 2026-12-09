@@ -1255,10 +1255,25 @@ the loader only *captures*. The host wires them:
   capture, Tab and Return included. A group with an `id`, like each of those rows, scopes its
   children's identities as a window does, so every row's Change is its own.
 
-  *Designed, not built (SH19c, ARIADNE_SHELL.md 4.7):* a menu item's `key:` names one of its
-  document's `keys:` actions; the item shows that binding's key, and in a mounted application the
-  key is live only while it has the focus. The shell's reserved keys (Ctrl+Q) and the backend's
-  win, with a warning.
+  **A menu item's key** (SH19c, ARIADNE_SHELL.md 4.7): `key: <id>` on an action item names one of
+  its document's `keys:` bindings. The item shows the binding's key as it is now (after a change in
+  Controls too) and, with no `on:` of its own, runs the binding's `on:` when picked. In a mounted
+  application the key itself is live as a module's `keys:` are (§6.3): while that application has
+  the focus and holds `delegate.keys`. A key the document that loads it binds (the shell's Ctrl+Q)
+  or a backend keeps (F10, Shift+F10, Menu, Escape) never reaches it: the item shows it dimmed, in
+  parentheses, and opening the application warns once ("its key 'Ctrl+Q' for 'stop' is the
+  document's that loads it; it never reaches it"). Without `delegate.keys` every key of its shows
+  that way.
+
+  ```yaml
+  keys:
+    new_post: { label: New post, key: Ctrl+N, on: (state-set "ui.cmd" "compose") }
+  menubar:
+    - menu: Posts
+      items:
+        - menu_item: New post
+          key: new_post            # shows Ctrl+N; picking it runs the binding's on:
+  ```
 
   Documents a host loads in turn share its prefix, so a new document's `keys:` defaults replace
   what an earlier document left at the same `keys.<id>`; a reload of the same file keeps the
@@ -3977,13 +3992,21 @@ scene:
   `triangles`, `area` (Å²), `volume` (Å³, where the field is at least the isovalue) and
   `isovalue`, the field `mol.ses`'s or `mol.blur`'s, a data object or a state path (`isovalue`,
   default 1.4, the SES's probe; a blur's surface is at 1; `mesh` 0 measures only, which is
-  all a build without isosurfacing can do); `(mol.f2d m points [params])` F2Dock's
+  all a build without isosurfacing can do); `(mol.skin m surface [params])` a receptor's skin
+  points from its surface ([`skin.h`](../inc/cvc/mol/skin.h), TexMol's SkinGenerator): a dict of
+  `points` (an `f2d_points`: the atoms' centres, then each vertex moved out along its normal unless
+  one taken lies within `clash_distance`), `interior` and `skin` (the counts), the surface a
+  geometry with normals or faces (`mol.surface`'s `mesh`) or a state path holding one;
+  `(mol.populate m [params])` the skin points on a grid (TexMol's AtomPopulator): the same, with
+  `boundary` (how many cells the solvent-accessible surface crosses) and `dims` (`probe_radius`,
+  `dims`, `seed`; a seed gives the same points); `(mol.f2d m points [params])` F2Dock's
   input for the molecule and its points, in memory: a dict of `f2d` (the records and their kinds,
   which `data-save` writes as `.f2d`), `molecule` (the records, which it writes as a PQR) and the
   counts `records`, `interior`, `exterior` and `skin`. The points are a data object (a `data:`
   entry `as: f2d_points`, TexMol's `.xyz`) or a list of `("I" x y z)` and `("E" x y z)`
   (`role`: `receptor` or `ligand`; `skin_radius`); `(mol.view m [params])` the view's meshes
-  (`spheres`, `sticks`, `cartoon`) and its counts. All but `mol.info` and `mol.f2d` are jobs with
+  (`spheres`, `sticks`, `cartoon`) and its counts. `mol.skin`'s and `mol.populate`'s points are
+  what `mol.f2d` takes. All but `mol.info` and `mol.f2d` are jobs with
   the `-async` and `-start` forms. `m` is a data object or the state path of one:
   `data.grl.molecule`, or a molecule node's `molecule`.
 
@@ -4714,9 +4737,9 @@ windows:
   ages nothing, so its pictures are all still there when it draws again, never fetched a second
   time. The decoded pictures they are fitted from (up to 2048 px) are kept to fit another box (a
   window resized) within 64 MiB of their own, the most recently fitted from first. In a browser
-  build without threads the decodes run one a frame, between frames. Two widgets that show the
-  same URL
-  share one fetch. The encoded bytes of an http(s) picture without `auth:` are also kept in the
+  build without threads the page decodes a still picture itself, off its thread (below), and the
+  decodes it can't run one a frame, between frames. Two widgets that show the same URL share one
+  fetch. The encoded bytes of an http(s) picture without `auth:` are also kept in the
   app's HTTP cache (§10.3), so a picture dropped here and drawn again later is decoded from the
   cache, with no request while it is fresh. `ari snapshot` and `arigl snapshot` wait for the
   pictures they draw, those
@@ -4726,8 +4749,16 @@ windows:
   transparent bars), `cover` (all of the box, the middle of the picture) or `fill` (stretched).
   `shape: circle` makes the outside of the inscribed circle transparent. `size: w` keeps the
   picture's own shape at width `w`, and its placeholder is 16:9 (1:1 for a circle) until it loads.
-  The fitted picture is made at twice the box's size, where the source has the pixels, so it stays
-  sharp on a HiDPI screen.
+  The fitted picture is made at the display's scale, where the source has the pixels: the box's
+  size times the screen's pixels per px (`Backend::display_scale`), in quarter steps rounded up,
+  from 1 to 2 (a phone's 3x screen gets 2x). So it is sharp on a HiDPI screen and no larger than a
+  1x screen shows. ImGui's scale is the UI size times the display's pixel ratio and framebuffer
+  scale. A terminal that draws pixels uses its cell's real width over the nominal 8 px, and
+  half-blocks use 1. A window moved
+  to a screen of another scale fits its pictures again, from the decoded picture the cache keeps;
+  the old raster stands in until then. Until 2026-12-07 every picture was made at twice the box,
+  four times the pixels a 1x screen shows, and a large window of phone photos passed the cache's
+  cap.
 - **Filling the width.** `size: "N%"` makes the picture that share of the width it has on its
   line: `"100%"` is as wide as its window, or its cell of a grid, and grows and shrinks with it,
   the picture's own shape setting the height. `size: ["N%", h]` is a box that wide and `h` tall.
@@ -4798,9 +4829,15 @@ windows:
   reason under `<key>.error`. A document reads it to show something else when a picture is
   missing, and a test asserts on it.
 - **In a browser build without threads** (ari.html, arigl-web) a picture's http(s) request is
-  started, not sent in place (§10.2), so the frame loop goes on while it is out. The reply is
-  decoded when the browser hands it over, between frames. A `file://`, `cvc://` or `state://`
-  picture is read and decoded between two frames, one at a time.
+  started, not sent in place (§10.2), so the frame loop goes on while it is out. When the browser
+  hands the reply over, between frames, a still PNG, JPEG, GIF, BMP or WebP within the size caps
+  goes to `cvc-image-worker.js`, which the page serves beside its module's .js: the browser
+  decodes it there (`createImageBitmap`, downscaled to 2048 px), off the page's thread, and only
+  the copy of its pixels and its fit to the box run between frames. The browser applies a JPEG's
+  EXIF orientation there, which stb doesn't. An animated GIF or WebP (its frames), a picture the
+  browser can't decode, and every picture on a page without the worker file are decoded with stb
+  between two frames, one at a time, as are `file://`, `cvc://` and `state://` pictures, read in
+  place.
 - **Pictures in a line of text: `emoji:`.** A `text:` with `emoji:` names a state key that holds
   a map of shortcode names to picture URIs (a post's custom emoji, as a social site's API gives
   them) or to text. Each `:name:` in the text that the map names as a picture is drawn as that
@@ -6519,8 +6556,10 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
 - **Quit** takes the application away: its windows, its menu and its tray icons go, and its
   `on_tick:` and the programs it started stop. Its state stays.
 - **Restart** quits it, drops its state subtree and its notifications, and starts it again as when
-  it was first loaded: its `link:` holes are planted, its `state:` is written, its `init:` runs,
-  and its `on_tick:` starts.
+  it was first loaded: its `link:` holes are planted, its command line (`argv`, `args`) and its
+  `keys:` defaults are published, its `data:` is linked, its `state:` is written, its `init:` runs,
+  and its `on_tick:` starts. (Before libcvc 4.0.14, the command line, the `keys:` defaults and the
+  `data:` links were not written again, so a restarted `init:` did not see them.)
 - **Windows > Applications** lists every application, ticked while it runs. Untick one to quit it;
   tick a quit one to open it again as it was. A quit application's windows are not listed until it
   comes back. A quit stays for the run; nothing persists it.
@@ -6598,7 +6637,7 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
   lists them), or a menu title. With a title the top-level applications are submenus of that menu
   of the bar, where its `- app_menus` entry stands, else after its items; a bar without that menu
   gets one after its menus. *Windows > Applications* is then left out. `components/shell.ari` sets
-  `app_menus: Apps`, so its bar reads `Apps  Settings  Windows`:
+  `app_menus: Apps`, so its bar reads `Apps  Settings  Help  Windows` (Help is SH19c's):
 
   ```yaml
   app_menus: Apps
@@ -6625,8 +6664,14 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
 - **Terminals** (SH19b): FTXUI draws a submenu of a dropdown as a row, "Title ▸", that opens a
   popup beside it (Right, Return or a click), its items then the keys' list; Left or Escape closes
   it. tvision cascades natively (`TSubMenu`).
-- **Designed, not built (SH19c, ARIADNE_SHELL.md 4.9):** `ariadne.mounted` reads `1` in a mounted
-  document.
+- **A menu's title from state** (SH19c): a `menu:` whose title starts with `(` is an expression,
+  computed each frame in its scope, as a menu item's label is; under `repeat:` its `{i}` is filled
+  in first. nicotina's submenu per site:
+  `- menu: '(state-get "slots.{i}.ui.name")'` with `repeat: (int (state-get "slots.n"))`.
+- **`ariadne.mounted`** (SH19c): `1` at a mounted document's own `ariadne.mounted`, written as it
+  opens, before its `init:` runs; `0` at the outermost document's. A document hides what the shell
+  already gives it with it: nicotina's own *Quit*, `visible_when: (= (state-get "ariadne.mounted")
+  "0")`.
 - `ariadne_runtime_test`'s `ALoadedDocumentsMenubarIsOneMenuOfTheOuterBar`,
   `QuitKeepsALoadedDocumentsStateAndRestartResetsIt`, `TwoMountsOfOneDocumentAreToldApart`,
   `ADocumentWithoutAMenubarShowsItsLoadedDocumentsMenus`,
@@ -7675,6 +7720,20 @@ contributes:
   runs, so a module cannot pass an item off as the parent's. An item runs in the module's scope
   with its functions, never in the parent's. A title the parent has not got, and every title
   without `extend.menubar`, goes in the module's own application menu.
+- **... or by id** (SH19c, ARIADNE_SHELL.md 4.7): a lower-case key (`help`, `settings`: a letter,
+  then letters, digits and `_`) also matches a menu of the parent's bar whose `id:` it is, whatever
+  its title. `components/shell.ari`'s Help and Settings menus have the ids `help` and `settings`.
+  With no home, such a menu goes in the module's own menu titled by the key, capitalised (*Help*).
+  Within a module's part, items sort by `section:` (as text; none first), then `order:` (a
+  number, 0 by default), then as written:
+
+  ```yaml
+  contributes:
+    menus:
+      help:
+        - { menu_item: About FE Lab, on: ..., section: a }
+        - { menu_item: Lab notes, on: ..., section: b, order: 1 }
+  ```
 - **Right-click menus** are matched by id (`context_menu: { id: ... }`, §5.30), with
   `extend.context_menu`, the same way; their items get the menu's `event`.
 - **Alone**, a document adds the same items to its own menus (with no name: they are its own),
@@ -8348,7 +8407,15 @@ processes.max    the most such processes at once (16); past it, a document is re
   application's grants as they are now, its arguments at most 64 KiB, and at most 32 calls in
   flight, 100 a second and 8 open WebSockets. A refused call raises in the program, with the same
   text as in process. `(has? NAME)` follows a grant at once. The shell's own `(ps)` lists its
-  processes too, and the shell's `(kill PID)` stops one. What changes for a document:
+  processes too, and the shell's `(kill PID)` stops one.
+  - A file the user picked is a handle the shell gave the process, never a path. A call naming one
+    it was not given is refused, it holds at most 1024, and they are let go when its process stops.
+    A name it gives a file the user saves (`save-url`'s `name`, `data-save`'s FILE) is cleaned of
+    separators, reserved characters and device names, to at most 255 bytes.
+  - A request to end (SIGTERM) that reaches its `on_signal:` runs there. `ari` waits up to 2 s for
+    such handlers before it exits, then their processes go.
+
+  What changes for a document:
   - its windows wait as *starting* while its `init:` runs, at most 5 s;
   - a host verb called where its program cannot wait (a generator's body) raises a
     `RuntimeError` saying it needs the shell;

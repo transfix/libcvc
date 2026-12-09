@@ -275,6 +275,9 @@ public:
   // host loop; draw_image references it by the name a `- image:` widget's src/bind resolves to.
   void set_image(const std::string &name, const cvc::image &img) override;
   bool draw_image(const char *name, float width) override; // §raster viewer (ImGui::Image over GL)
+  // §5.11 a document px in framebuffer pixels: the UI's scale (ui_px) times the display's
+  // framebuffer scale.
+  double display_scale() const override;
   // Free the texture and pixels published as `name` (Runtime::render calls it, GL current).
   void drop_image(const std::string &name) override;
   // §5.12 a container's background: the content between the two goes on a draw-list channel above
@@ -301,11 +304,16 @@ public:
   // a shared imgui, it is not needed and harmless. Pass nullptr before destroying `ctx`.
   static void setImGuiContext(ImGuiContext *ctx);
 
-  // After each menu title (begin_menu) and action item of a menu bar's menus: its label and screen
-  // rect (x0, y0, x1, y1), for a test or a tool driving the menus of a backend it does not own (an
-  // AriRuntime's). Empty: none.
+  // After each menu title (begin_menu) and action or toggle item of a menu bar's menus (a Windows
+  // menu's windows are toggles): its label and screen rect (x0, y0, x1, y1), for a test or a tool
+  // driving the menus of a backend it does not own (an AriRuntime's). Empty: none.
   using MenuItemProbe = std::function<void(const std::string &label, const float rect[4])>;
   void set_menu_item_probe(MenuItemProbe probe) { m_menuItemProbe = std::move(probe); }
+  // For the same test or tool: the window ImGui gives the keys to, by its ImGui name ("title###id";
+  // the root of a child window's), "" with none; and the size of the screen ImGui lays out, whose
+  // units the probe's rects are in (0 x 0 before its first frame).
+  static std::string focused_window();
+  static void display_size(float &w, float &h);
 
 protected:
   // settings() calls this after each key's row, with the screen rects (x0, y0, x1, y1) of its
