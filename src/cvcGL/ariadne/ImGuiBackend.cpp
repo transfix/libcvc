@@ -4313,19 +4313,28 @@ unsigned int ImGuiBackend::image_texture(const char *name, int &W, int &H) {
 }
 #endif
 
+#ifdef CVC_ENABLE_IMGUI
+namespace {
+// The room draw_image takes for a picture `width` document px wide of shape `aspect` (height /
+// width), on a line with `room` px left: no wider than the room (a phone's narrow window),
+// smaller, its shape kept.
+ImVec2 image_room(float width, float aspect, float room) {
+  width = ui_px(width); // a document's px (the image widget's size:, a stream view's)
+  if (room > ImGui::GetFontSize() && width > room)
+    width = room;
+  return ImVec2(width, width * aspect);
+}
+} // namespace
+#endif
+
 bool ImGuiBackend::draw_image(const char *name, float width) {
 #ifdef CVC_ENABLE_IMGUI
   int W = 0, H = 0;
   const unsigned int tex = image_texture(name, W, H);
   if (tex == 0)
     return false;
-  width = ui_px(width); // a document's px (the image widget's size:, a stream view's)
-  // No wider than the line's room (a phone's narrow window): smaller, its shape kept.
-  const float room = line_room();
-  if (room > ImGui::GetFontSize() && width > room)
-    width = room;
-  const float h = width * static_cast<float>(H) / static_cast<float>(W);
-  ImGui::Image(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)), ImVec2(width, h));
+  ImGui::Image(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)),
+               image_room(width, static_cast<float>(H) / static_cast<float>(W), line_room()));
   return true;
 #else
   (void)name;
@@ -4344,6 +4353,35 @@ double ImGuiBackend::display_scale() const {
   return static_cast<double>(ui_px(1.0f)) * (fb > 0.0f ? fb : 1.0f);
 #else
   return 1.0;
+#endif
+}
+
+// §5.11 lazy loading: the room the picture would take at the cursor is within a display's width
+// and height of the window's clip rectangle (its view, within its parents'), so one scrolled into
+// view has loaded a screen before. A window that skips its items (collapsed, or a child its
+// parent clips away) shows none.
+bool ImGuiBackend::image_near_view(float width, float aspect) const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentWindowRead()->SkipItems)
+    return false;
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const ImVec2 room = image_room(width, aspect, line_room());
+  const ImVec2 margin = ImGui::GetMainViewport()->Size;
+  return ImGui::IsRectVisible(ImVec2(at.x - margin.x, at.y - margin.y),
+                              ImVec2(at.x + room.x + margin.x, at.y + room.y + margin.y));
+#else
+  (void)width;
+  (void)aspect;
+  return true;
+#endif
+}
+
+void ImGuiBackend::reserve_image(float width, float aspect) {
+#ifdef CVC_ENABLE_IMGUI
+  ImGui::Dummy(image_room(width, aspect, line_room()));
+#else
+  (void)width;
+  (void)aspect;
 #endif
 }
 

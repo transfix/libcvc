@@ -7,10 +7,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/media.h>
 #include <cvc/ariadne/media_player.h>
 #include <cvc/ariadne/uri.h>
 #include <cvc/core/app.h>
@@ -174,6 +176,166 @@ int main() {
     for (const auto &kv : be.drawn)
       failed_ph = failed_ph || kv.first == "media:placeholder:failed:96x32";
     chk(failed_ph, "the missing picture draws the failed placeholder of its box");
+  }
+  { // §5.11 lazy loading: a feed taller than its window asks the cache only for the pictures near
+    // its view (a screen of margin); the others keep their room, and load once scrolled to. Rows of
+    // two in a grid (an ImGui table, with its own clip rectangle), then pictures one under another,
+    // then rows of two again, as nicotina's posts are: grids below the view and above it.
+    constexpr int kRows = 8, kPlain = 16, kPictures = 2 * kRows + kPlain + 2 * kRows;
+    cvc::app app;
+    cvc::state &state = cvc::state::instance(app);
+    std::vector<std::string> status; // each picture's status path, top to bottom
+    int file = 0;
+    const auto picture = [&](const std::string &at) {
+      const std::string f = "f" + std::to_string(file++) + ".png";
+      cvc::write_image(app, src, (dir / f).string());
+      state("ui." + at).value("file://" + f);
+      status.push_back(at + "_st");
+    };
+    for (int i = 0; i < kRows; ++i) {
+      picture("feed.a." + std::to_string(i) + ".l");
+      picture("feed.a." + std::to_string(i) + ".r");
+    }
+    for (int i = 0; i < kPlain; ++i)
+      picture("feed.p." + std::to_string(i) + ".pic");
+    for (int i = 0; i < kRows; ++i) {
+      picture("feed.b." + std::to_string(i) + ".l");
+      picture("feed.b." + std::to_string(i) + ".r");
+    }
+    state("ui.feed.a").value(std::to_string(kRows));
+    state("ui.feed.p").value(std::to_string(kPlain));
+    state("ui.feed.b").value(std::to_string(kRows));
+    const auto rows = [](const char *list) {
+      const std::string l(list);
+      std::string out = "      - type: group\n"
+                        "        repeat: (state-get \"feed." +
+                        l +
+                        "\")\n"
+                        "        children:\n"
+                        "          - type: group\n"
+                        "            layout: {kind: grid, col_widths: [\"50%\", \"50%\"]}\n"
+                        "            children:\n";
+      for (const char *side : {"l", "r"})
+        out += std::string("              - image: \"\"\n") + "                bind: feed." + l +
+               ".{i}." + side + "\n" + "                size: [120, 60]\n" +
+               "                status: feed." + l + ".{i}." + side + "_st\n";
+      return out;
+    };
+    ari::Runtime rt(app, "ui");
+    rt.set_media_base(dir.string());
+    RecordingBackend be;
+    rt.set_backend(&be);
+    ari::LoadResult lr = ari::load_string(app, "windows:\n"
+                                               "  - window: Feed\n"
+                                               "    size: [300, 200]\n"
+                                               "    children:\n" +
+                                                   rows("a") +
+                                                   "      - type: group\n"
+                                                   "        repeat: (state-get \"feed.p\")\n"
+                                                   "        children:\n"
+                                                   "          - image: \"\"\n"
+                                                   "            bind: feed.p.{i}.pic\n"
+                                                   "            size: [120, 60]\n"
+                                                   "            status: feed.p.{i}.pic_st\n" +
+                                                   rows("b"));
+    chk(lr.ok, "the feed document loads");
+    rt.set_root(std::move(lr.root));
+    const auto frame = [&] {
+      be.drawn.clear();
+      io.DeltaTime = 1.0f / 60.0f;
+      ImGui::NewFrame();
+      rt.render();
+      ImGui::Render();
+    };
+    // As a snapshot does: draw until no picture drawn is still loading.
+    const auto settle = [&] {
+      const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      do {
+        frame();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      } while (rt.media_stale() && std::chrono::steady_clock::now() < end);
+      frame();
+    };
+    const auto st = [&](int i) {
+      try {
+        return state("ui." + status[static_cast<std::size_t>(i)]).value();
+      } catch (...) {
+        return std::string();
+      }
+    };
+    const auto feed = [&] {
+      for (ImGuiWindow *w : GImGui->Windows)
+        if (std::string(w->Name).rfind("Feed", 0) == 0 &&
+            !(w->Flags & ImGuiWindowFlags_ChildWindow))
+          return w;
+      return static_cast<ImGuiWindow *>(nullptr);
+    };
+    // The pictures loaded ("ready"), top to bottom, as runs of indices; the others were never asked
+    // for ("loading"). Empty when a status is neither.
+    const auto loaded = [&] {
+      std::vector<std::pair<int, int>> runs;
+      for (int i = 0; i < kPictures; ++i) {
+        const std::string s = st(i);
+        if (s == "ready") {
+          if (runs.empty() || runs.back().second != i - 1)
+            runs.emplace_back(i, i);
+          else
+            runs.back().second = i;
+        } else if (s != "loading") {
+          return std::vector<std::pair<int, int>>();
+        }
+      }
+      return runs;
+    };
+    const auto said = [](const std::vector<std::pair<int, int>> &runs) {
+      std::string out;
+      for (const auto &r : runs)
+        out +=
+            (out.empty() ? "" : ", ") + std::to_string(r.first) + ".." + std::to_string(r.second);
+      return out;
+    };
+    settle();
+    ImGuiWindow *win = feed();
+    const ari::media::ImageCache *cache = rt.media_cache();
+    std::vector<std::pair<int, int>> runs = loaded();
+    const int top = runs.size() == 1 && runs[0].first == 0 ? runs[0].second : -1;
+    chk(top >= 2 * kRows && top < 2 * kRows + kPlain - 1,
+        "the pictures near the top load, grids among them; the rest are never asked for (" +
+            said(runs) + " of " + std::to_string(kPictures) + ")");
+    const long entries = cache ? static_cast<long>(cache->stats().entries) : 0;
+    chk(entries == top + 1, "the cache holds just those (" + std::to_string(entries) + ")");
+    chk(!rt.media_stale(), "and the snapshot's wait is over");
+    const float scroll_max = win ? win->ScrollMax.y : 0.0f;
+    chk(win && scroll_max >= (kRows + kPlain + kRows) * 60.0f - 200.0f,
+        "the others keep their room: the window scrolls the whole feed (" +
+            std::to_string(scroll_max) + ")");
+    long before = cache ? cache->stats().requests : 0;
+    frame();
+    long asked = cache ? cache->stats().requests - before : 0;
+    chk(asked == top + 1 && static_cast<long>(be.drawn.size()) == asked,
+        "a frame asks for and draws only those (" + std::to_string(asked) + ")");
+
+    if (win)
+      ImGui::SetScrollY(win, win->ScrollMax.y); // to the end of the feed
+    settle();
+    runs = loaded();
+    const long entries2 = cache ? static_cast<long>(cache->stats().entries) : 0;
+    // The top's, still in the cache, and the end's, the last grid rows' among them.
+    chk(runs.size() == 2 && runs[0] == std::make_pair(0, top) && runs[1].second == kPictures - 1 &&
+            runs[1].first > top + 1 && runs[1].first < 2 * kRows + kPlain,
+        "the pictures scrolled to load; those passed on the way were never asked for (" +
+            said(runs) + ")");
+    chk(entries2 == top + 1 + (runs.size() == 2 ? runs[1].second - runs[1].first + 1 : 0),
+        "the cache holds the top's and the end's (" + std::to_string(entries2) + ")");
+    before = cache ? cache->stats().requests : 0;
+    frame();
+    asked = cache ? cache->stats().requests - before : 0;
+    chk(asked > 0 && asked == entries2 - entries && static_cast<long>(be.drawn.size()) == asked,
+        "the top's pictures, the grid rows' among them, far now, aren't asked for (" +
+            std::to_string(asked) + " asked)");
+    chk(win && std::abs(win->ScrollMax.y - scroll_max) < 0.5f,
+        "nothing moved as they loaded: the feed is as tall (" +
+            std::to_string(win ? win->ScrollMax.y : 0.0f) + ")");
   }
   { // §5.12 a window's and a group's background, around their content
     cvc::app app;

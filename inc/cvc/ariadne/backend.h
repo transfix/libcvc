@@ -1190,6 +1190,24 @@ public:
     (void)width;
     return false;
   }
+  // §5.11 lazy loading, as a browser's loading="lazy": whether a picture draw_image(name, width)
+  // would draw at the cursor, `aspect` (height / width) its shape, is in its window's view or
+  // within about a screen of it. The core neither asks the cache for a picture by URI that isn't
+  // (no fetch, no decode, not kept as one the screen shows) nor draws it, and reserve_image keeps
+  // its room. Default true: a backend that lays out after the walk (the terminals) can't tell, and
+  // every picture loads.
+  virtual bool image_near_view(float width, float aspect) const {
+    (void)width;
+    (void)aspect;
+    return true;
+  }
+  // The room draw_image(name, width) takes for a picture of shape `aspect`, taken with nothing
+  // drawn: a picture image_near_view says is far from the view. Default: nothing (a backend whose
+  // image_near_view is always true is never asked).
+  virtual void reserve_image(float width, float aspect) {
+    (void)width;
+    (void)aspect;
+  }
 
   // §5.11 how many of the display's pixels a document px covers where draw_image draws a picture:
   // the core fits a picture by URI at this scale (media::raster_scale), so its raster is as sharp

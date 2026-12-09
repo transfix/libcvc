@@ -4795,6 +4795,16 @@ windows:
   pictures they draw, those
   whose URL a reply puts in state included: they draw again until no picture is still loading
   (at most 10 s, as for requests).
+- **Only what is near the screen loads**, as a browser's `loading="lazy"`. In ImGui an `image:`
+  more than a screen (the display's height, and its width) from what its window shows, further
+  down a long feed or scrolled past, isn't asked for: it isn't fetched or decoded, and isn't kept
+  as one the screen shows. It keeps its room, at its placeholder's shape, or its picture's once
+  that has loaded (`max_aspect:`'s box, past it), so the window scrolls as far as with every
+  picture drawn and nothing moves as they load. Scrolled to within a screen, it loads, a screen before it shows. A collapsed window
+  loads none. A snapshot waits for the pictures near the view, which are all those it shows. The
+  terminal backends lay a window out after its widgets are drawn, so they can't tell: there every
+  picture loads. Videos, backgrounds, buttons' icons and the pictures in a line of text load
+  wherever they are.
 - **The box.** `size: [w, h]` is a box; `fit` says how the picture fills it: `contain` (all of it,
   transparent bars), `cover` (all of the box, the middle of the picture) or `fill` (stretched).
   `shape: circle` makes the outside of the inscribed circle transparent. `size: w` keeps the
