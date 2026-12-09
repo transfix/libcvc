@@ -71,9 +71,14 @@ struct city_bundle_options {
 // can make it again from its seed and compare hashes. params is a JSON object's text.
 struct city_bundle_generator {
   std::string name; // empty: not generated (a captured city)
+  // The generator's output version (world::generated_world_version), written as a JSON integer
+  // when it is one; a bundle from before world identities has libcvc's version string here.
   std::string version;
   std::uint64_t seed = 0;
   std::string params = "{}";
+  // The world by its identity (WORLD_IDENTITY.md section 6): its spec as JSON (world::
+  // world_spec_json, written as an object), its id and its digest. Empty for a bundle without.
+  std::string spec, id, digest;
 };
 
 // The part of the world kept (a crop): the grid, the colliders and the edge walls follow it.

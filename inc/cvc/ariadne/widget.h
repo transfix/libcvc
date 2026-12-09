@@ -472,6 +472,9 @@ struct WidgetNode {
   // `autofocus: true`: the widget takes keyboard focus each time it appears (a form's first field,
   // so a person can just type). If it cannot take focus, the next one that can does.
   bool autofocus = false;
+  // `default: true` on a button (§5.10): Enter in a one-line text field of the innermost window or
+  // group around the field that holds one presses it, as a click would.
+  bool default_button = false;
   // `password: true` on an input_text: the backend shows a mask, not the text. The value is still
   // in state, as any input_text's is.
   bool password = false;

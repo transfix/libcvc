@@ -83,6 +83,9 @@ struct StringEdit {
   bool changed = false;
   bool committed = false;
   std::string value;
+  // The commit was the Enter key (or keypad Enter), not focus leaving: the field's window or group
+  // presses its `default: true` button (§5.10).
+  bool entered = false;
 };
 // A message field's edit (Kind::MessageInput). `submitted`: the user sent it (Enter), and `value`
 // is the message; the backend has cleared its field and keeps focus there. `committed` without
@@ -1135,10 +1138,10 @@ public:
   // A single-line text field bound to a string state key (Kind::InputText; Kind::InputInt reuses it
   // with the core coercing to/from an int). `key` is the stable per-widget id (the resolved state
   // path), like the sliders, so the backend can hold the in-progress text across frames; `current`
-  // is the value in state at frame start. Returns {changed, committed, value}, where committed is
-  // the write edge (Enter or focus-leave). A backend with no text entry still implements it — a
-  // terminal renders the field read-only and reports no edit. `masked` (`password: true`) shows a
-  // mask in place of the text, never the text itself.
+  // is the value in state at frame start. Returns {changed, committed, value, entered}, where
+  // committed is the write edge (Enter or focus-leave) and entered says it was Enter. A backend
+  // with no text entry still implements it — a terminal renders the field read-only and reports no
+  // edit. `masked` (`password: true`) shows a mask in place of the text, never the text itself.
   virtual StringEdit input_text(const char *label, const char *key, const std::string &current,
                                 bool masked) = 0;
 
@@ -1186,6 +1189,24 @@ public:
     (void)name;
     (void)width;
     return false;
+  }
+  // §5.11 lazy loading, as a browser's loading="lazy": whether a picture draw_image(name, width)
+  // would draw at the cursor, `aspect` (height / width) its shape, is in its window's view or
+  // within about a screen of it. The core neither asks the cache for a picture by URI that isn't
+  // (no fetch, no decode, not kept as one the screen shows) nor draws it, and reserve_image keeps
+  // its room. Default true: a backend that lays out after the walk (the terminals) can't tell, and
+  // every picture loads.
+  virtual bool image_near_view(float width, float aspect) const {
+    (void)width;
+    (void)aspect;
+    return true;
+  }
+  // The room draw_image(name, width) takes for a picture of shape `aspect`, taken with nothing
+  // drawn: a picture image_near_view says is far from the view. Default: nothing (a backend whose
+  // image_near_view is always true is never asked).
+  virtual void reserve_image(float width, float aspect) {
+    (void)width;
+    (void)aspect;
   }
 
   // §5.11 how many of the display's pixels a document px covers where draw_image draws a picture:

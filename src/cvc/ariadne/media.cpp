@@ -342,11 +342,21 @@ static bool own_policy_allows(cvc::app &app, const NetAccess &access, const std:
 
 namespace {
 FetchResult fetch_unchecked(cvc::app &app, const std::string &uri, const std::string &auth,
-                            const std::string &base, const std::string &scope) {
+                            const std::string &base, const std::string &scope, bool user_link) {
   FetchResult r;
   const std::string scheme = scheme_of(uri);
   try {
     if (scheme == "http" || scheme == "https") {
+      // A link the user typed (ARIADNE_SHELL.md 4.14): past the allowlists, with no credential,
+      // and not through the cache, which keeps to the launcher's allowlist.
+      if (user_link)
+        if (const std::optional<NetAccess> u = net_user_link_access(app)) {
+          HostGet g = host_get(app, uri, std::string(), *u);
+          r.ok = g.ok;
+          r.bytes = std::move(g.body);
+          r.error = std::move(g.error);
+          return r;
+        }
       if (const std::optional<NetAccess> access = net_host_access(app, scope)) {
         // The widget's principal's (docs/roadmap/ARIADNE_SHELL.md 4.12): its allowlist holds
         // before the cache's (the launcher's), and a credential is found among its own only.
@@ -426,16 +436,16 @@ bool sandbox_refuses(cvc::app &app, const std::string &scope, const std::string 
 } // namespace
 
 FetchResult fetch_bytes(cvc::app &app, const std::string &uri, const std::string &auth,
-                        const std::string &base, const std::string &scope) {
+                        const std::string &base, const std::string &scope, bool user_link) {
   if (!sandboxed_scope(app, scope))
-    return fetch_unchecked(app, uri, auth, base, scope);
+    return fetch_unchecked(app, uri, auth, base, scope, user_link);
   if (std::string why = sandbox_media_refusal(app, scope, uri, base, /*notify=*/false);
       !why.empty()) {
     FetchResult r;
     r.error = std::move(why);
     return r;
   }
-  return checked_bytes(fetch_unchecked(app, uri, auth, base, scope), uri);
+  return checked_bytes(fetch_unchecked(app, uri, auth, base, scope, user_link), uri);
 }
 
 namespace {
@@ -446,10 +456,22 @@ namespace {
 // called later, from the browser's event loop. False when this can't start it (another scheme:
 // local, read in place).
 bool start_fetch(cvc::app &app, const std::string &uri, const std::string &auth,
-                 const std::string &base, const std::string &scope, FetchDone done) {
+                 const std::string &base, const std::string &scope, FetchDone done,
+                 bool user_link = false) {
   const std::string scheme = scheme_of(uri);
   if (!cvc::net::http_starts_async(app) || (scheme != "http" && scheme != "https"))
     return false;
+  if (user_link) // as fetch_bytes: past the allowlists, with no credential
+    if (const std::optional<NetAccess> u = net_user_link_access(app)) {
+      host_get_start(app, uri, std::string(), *u, [done](HostGet g) {
+        FetchResult r;
+        r.ok = g.ok;
+        r.bytes = std::move(g.body);
+        r.error = std::move(g.error);
+        done(std::move(r));
+      });
+      return true;
+    }
   if (const std::optional<NetAccess> access = net_host_access(app, scope)) {
     if (std::string why; !own_policy_allows(app, *access, uri, why)) {
       FetchResult r;
@@ -653,7 +675,11 @@ struct ImageCache::Impl {
   // launcher's own principal keys as before.
   std::string owner_of(const ImageRequest &r) const {
     const std::string scheme = scheme_of(r.uri);
-    if (r.scope.empty() || (scheme != "http" && scheme != "https"))
+    if (scheme != "http" && scheme != "https")
+      return std::string();
+    if (r.user_link && net_user_link_access(app))
+      return "(the user's link)"; // no principal's name has parentheses or spaces
+    if (r.scope.empty())
       return std::string();
     const std::optional<NetAccess> a = net_host_access(app, r.scope);
     return a && a->owner != cvc::net::kLocalPrincipal ? a->owner : std::string();
@@ -948,16 +974,17 @@ struct ImageCache::Impl {
       return;
     }
     const std::string uri = v->req.uri, auth = v->req.auth, dir = base_dir, scope = v->req.scope;
+    const bool user_link = v->req.user_link;
     // A browser build without threads starts the request, and the frame loop goes on while it is
     // out. The browser hands the reply over between frames, and its decode starts in the page, or
     // waits for a step of its own (decode_into), so replies that come together never decode all
     // in one stall.
     // The work runs on the app's background pool, which the app stops before it goes.
     cvc::app *const a = &app;
-    if (!kThreaded && start_fetch(*a, uri, auth, dir, scope, done))
+    if (!kThreaded && start_fetch(*a, uri, auth, dir, scope, done, user_link))
       return;
-    run([a, uri, auth, dir, scope, done = std::move(done)] {
-      done(fetch_bytes(*a, uri, auth, dir, scope));
+    run([a, uri, auth, dir, scope, user_link, done = std::move(done)] {
+      done(fetch_bytes(*a, uri, auth, dir, scope, user_link));
     });
   }
 
@@ -1176,6 +1203,29 @@ ImageView ImageCache::image(const ImageRequest &req) {
     m.start_base(b, v);
   if (start_v)
     m.start_variant(v, decoded, frames, delays);
+  return view;
+}
+
+ImageView ImageCache::peek(const ImageRequest &req) const {
+  const Impl &m = *m_;
+  const std::string vkey = Impl::variant_key(req, m.owner_of(req));
+  ImageView view;
+  std::lock_guard<std::mutex> lock(m.sh->mu);
+  const auto it = m.sh->variants.find(vkey);
+  if (it == m.sh->variants.end())
+    return view;
+  const Impl::Variant &v = *it->second;
+  // As image() shows it: another box's raster stands in while this one loads.
+  const std::shared_ptr<Impl::Variant> stand_in =
+      v.status == Status::Loading ? m.stand_in_for(v) : nullptr;
+  const Impl::Variant &shown = stand_in ? *stand_in : v;
+  view.status = shown.status;
+  view.name = shown.name;
+  view.image = shown.image;
+  view.animation = shown.animation;
+  view.gen = shown.gen;
+  view.error = shown.error;
+  view.stand_in = stand_in != nullptr;
   return view;
 }
 

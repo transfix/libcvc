@@ -2376,6 +2376,7 @@ CVC_ARI_NOINLINE void parse_button(Ctx &ctx, const YAML::Node &n, const std::str
   w.button_icon = str(n, "icon");
   w.media_auth = str(n, "auth");
   w.icon_size = static_cast<float>(std::max(0.0, num(n, "icon_size", 0.0)));
+  w.default_button = flag(n, "default", false); // §5.10 Enter in its form's text fields presses it
   if (has(n, "selected")) {
     const YAML::Node s = n["selected"];
     const std::string v = s.IsScalar() ? s.Scalar() : std::string();

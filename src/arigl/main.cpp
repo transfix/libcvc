@@ -121,6 +121,7 @@
 #include <cvc/ariadne/conference/room_intrinsics.h> // seed_client_state, room_join, room_reassert
 #include <cvc/ariadne/conference/room_lane.h>       // the fast lane (CVC_ARIADNE_LANE=1)
 #include <cvc/ariadne/conference/room_net.h>        // our link quality + voice activity to the room
+#include <cvc/ariadne/conference/room_streams.h>    // room-stream-*: byte streams to a participant
 #include <cvc/ariadne/conference/voice_monitor.h>   // the Audio window: jitter buffers
 #include <cvc/ariadne/holon.h>                 // the client replica of the room holon (avatars, H1)
 #include <cvc/ariadne/holon_sync.h>            // client_pump / propose_intent over the room tree
@@ -789,6 +790,10 @@ struct ConferenceSession {
   // room-call (room_calls.h): the document's calls of the relay's functions. After the shard, so it
   // unsubscribes from the shard's bus first.
   std::shared_ptr<cvc::ariadne::conference::room_call_client> calls_;
+  // room-stream-* (room_streams.h): the document's byte streams to other participants, through the
+  // relay. The transport hands it the relay's stream frames on its reader thread; it sends through
+  // the transport. Its streams end `gone` while the relay link is down.
+  std::shared_ptr<cvc::ariadne::conference::room_stream_client> streams_;
   // The fast lane (CVC_ARIADNE_LANE=1; docs/roadmap/CONFERENCE_UNRELIABLE_TRANSPORT.md): poses and
   // media on an unreliable WebRTC data channel to the relay, offered over tp_. Declared after the
   // shard and the transports, so it goes first. Until it opens, and whenever it is down, everything
@@ -1181,6 +1186,11 @@ struct ConferenceSession {
     const bool want_grpc = (relayUrl.rfind("grpc://", 0) == 0);
     relay_url_ = relayUrl;
     relay_grpc_ = want_grpc;
+    streams_ = std::make_shared<cvc::ariadne::conference::room_stream_client>(room, nodeId);
+    const auto on_stream = [w = std::weak_ptr(streams_)](cvc::relay_stream_frame &&f) {
+      if (const auto s = w.lock())
+        s->on_frame(std::move(f));
+    };
     // Who we are to the relay (§5f): the room token it may require (CVC_ARIADNE_ROOM_TOKEN; the
     // host page takes it from its URL fragment) and this device's default identity, a hash of
     // the machine id, host name and user (CVC_DEVICE_ID overrides it; the page keeps a random
@@ -1228,6 +1238,12 @@ struct ConferenceSession {
       grpc_->register_shard(shard.get());
       grpc_->set_on_media(on_media);
       grpc_->set_on_pose_snapshot(on_poses);
+      grpc_->set_on_stream_frame(on_stream);
+      streams_->attach(
+          [p = grpc_.get()](cvc::relay_stream_frame f) {
+            return p->send_stream_frame(std::move(f));
+          },
+          [p = grpc_.get()] { return p->stream_queued_bytes(); });
       tp_ = grpc_.get();
       send_media_ = [p = grpc_.get()](const cvc::media_frame &m) { p->publish_media_frame(m); };
       stop_ = [p = grpc_.get()] { p->stop(); };
@@ -1246,6 +1262,10 @@ struct ConferenceSession {
       ws_->register_shard(shard.get());
       ws_->set_on_media(on_media);
       ws_->set_on_pose_snapshot(on_poses);
+      ws_->set_on_stream_frame(on_stream);
+      streams_->attach(
+          [p = ws_.get()](cvc::relay_stream_frame f) { return p->send_stream_frame(std::move(f)); },
+          [p = ws_.get()] { return p->stream_queued_bytes(); });
       tp_ = ws_.get();
       send_media_ = [p = ws_.get()](const cvc::media_frame &m) { p->publish_media_frame(m); };
       stop_ = [p = ws_.get()] { p->stop(); };
@@ -1263,6 +1283,7 @@ struct ConferenceSession {
     shard->set_transport(tp_);
     calls_ = std::make_shared<cvc::ariadne::conference::room_call_client>(*shard, room, nodeId);
     cvc::ariadne::conference::room_call_client::install(app, calls_);
+    cvc::ariadne::conference::room_stream_client::install(app, streams_);
     if (const char *laneEnv = std::getenv("CVC_ARIADNE_LANE");
         laneEnv && *laneEnv && std::string(laneEnv) != "0") {
       if (!cvc::fast_lane_rtc_available()) {
@@ -1357,6 +1378,8 @@ struct ConferenceSession {
       }
     auto &st = cvc::state::instance(*app_);
     if (!relay) {
+      if (streams_) // a stream does not outlive its connection
+        streams_->fail_all("this host lost its relay link");
       st(prefix_ + ".self.ping").value(std::string("--"));
       if (ever_linked_ && now >= next_reconnect_s_)
         reconnect(now);
@@ -1983,6 +2006,11 @@ struct ConferenceSession {
     if (calls_ && app_) {
       cvc::ariadne::conference::room_call_client::install(*app_, nullptr);
       calls_->fail_all("the host left its relay");
+    }
+    if (streams_) { // before the transport stops: a send in progress finishes first
+      if (app_)
+        cvc::ariadne::conference::room_stream_client::install(*app_, nullptr);
+      streams_->detach("the host left its relay");
     }
     if (shard)
       shard->set_transport(nullptr); // a chat request after this stays local

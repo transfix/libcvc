@@ -9,11 +9,12 @@
 #include <cvc/ariadne/conference/relay_session.h>
 #include <cvc/ariadne/conference/room_calls.h>
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path
-#include <cvc/ariadne/host_cli.h>                   // HostOptions: a host's --relay flags
-#include <cvc/ariadne/loader.h>                     // register_ari_block, LoadResult
-#include <cvc/ariadne/net_host.h>                   // net_host_access: the host's credentials
-#include <cvc/ariadne/net_intrinsics.h>             // NetAccess
-#include <cvc/ariadne/principal.h> // scope_principal: who a mounted application runs as
+#include <cvc/ariadne/conference/room_streams.h>
+#include <cvc/ariadne/host_cli.h>       // HostOptions: a host's --relay flags
+#include <cvc/ariadne/loader.h>         // register_ari_block, LoadResult
+#include <cvc/ariadne/net_host.h>       // net_host_access: the host's credentials
+#include <cvc/ariadne/net_intrinsics.h> // NetAccess
+#include <cvc/ariadne/principal.h>      // scope_principal: who a mounted application runs as
 #include <cvc/ariadne/value.h>
 #include <cvc/core/app.h>
 #include <cvc/core/server_clock.h> // the relay's time, for the tray clock's tooltip
@@ -23,6 +24,7 @@
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_device_key.h> // load_device_seed, state_device_signer
 #include <cvc/state/state_identity.h>   // default_device_id, scoped_device_id, valid_bearer_token
+#include <cvc/state/state_transport.h>  // stream_frame_fn, send_stream_frame
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -333,6 +335,10 @@ struct relay_session::impl {
   std::unique_ptr<cvc::state_cluster_shard> shard;
   std::unique_ptr<link> live;
   std::shared_ptr<room_call_client> calls;
+  // Relay byte streams (room_streams.h): one client for the session, so a stream's handle
+  // outlives a reconnect (the stream ends `gone`). Each link's transport hands it the relay's
+  // stream frames, and it sends through the live one.
+  std::shared_ptr<room_stream_client> streams;
 
   std::chrono::steady_clock::time_point next_clock{}; // when the relay's time is read next
   std::chrono::steady_clock::time_point next_reap{};  // when a silent link is looked for next
@@ -410,6 +416,7 @@ struct relay_session::impl {
 #endif
     origin = relay_credential_origin(url);
     pid = node_id_for(j.name);
+    streams = std::make_shared<room_stream_client>(j.room, pid);
     // As arigl's conference session: the shard replicates conf (this host's participant subtree)
     // and applies only what it subscribed to: conf, and the published namespaces.
     shard = std::make_unique<cvc::state_cluster_shard>(app, "conf", pid, "conf");
@@ -450,6 +457,41 @@ struct relay_session::impl {
     return std::string();
   }
 
+  // Where a link's transport hands the relay's stream frames: the session's stream client.
+  cvc::state_transport::stream_frame_fn stream_sink() const {
+    std::weak_ptr<room_stream_client> w = streams;
+    return [w](cvc::relay_stream_frame &&f) {
+      if (const std::shared_ptr<room_stream_client> s = w.lock())
+        s->on_frame(std::move(f));
+    };
+  }
+
+  // The stream client sends through L from now on.
+  void attach_streams(link &l) {
+    if (!streams)
+      return;
+    room_stream_client::queued_fn queued;
+#ifdef CVC_ENABLE_GRPC
+    if (l.grpc)
+      queued = [p = l.grpc.get()] { return p->stream_queued_bytes(); };
+#endif
+#ifdef CVC_ENABLE_WS
+    if (l.ws)
+      queued = [p = l.ws.get()] { return p->stream_queued_bytes(); };
+#endif
+    streams->attach(
+        [tp = l.tp](cvc::relay_stream_frame f) { return tp->send_stream_frame(std::move(f)); },
+        std::move(queued));
+  }
+
+  // The stream client for the document (app_wide) and each application this session serves.
+  void install_streams(const std::shared_ptr<room_stream_client> &c) {
+    if (app_wide)
+      room_stream_client::install(app, c);
+    for (const scope_use &u : uses)
+      room_stream_client::install_scope(app, u.scope, c);
+  }
+
   // Connect with `token`: the link, or null with `o` unreachable. Its Hello is still to come.
   std::unique_ptr<link> open_link(const std::string &tok, std::chrono::milliseconds timeout,
                                   outcome &o) {
@@ -466,6 +508,7 @@ struct relay_session::impl {
       l->grpc->set_device_signer(device_key);
       l->grpc->start("127.0.0.1:0", pid, "conf"); // gRPC starts (an ephemeral port) even to dial
       l->grpc->register_shard(shard.get());
+      l->grpc->set_on_stream_frame(stream_sink());
       l->tp = l->grpc.get();
       ok = l->grpc->connect_to_peer(address, timeout);
     }
@@ -477,6 +520,7 @@ struct relay_session::impl {
       l->ws->set_device_id(device_id);
       l->ws->set_device_signer(device_key);
       l->ws->register_shard(shard.get());
+      l->ws->set_on_stream_frame(stream_sink());
       l->tp = l->ws.get();
       ok = l->ws->connect_to_peer(join.url, timeout);
     }
@@ -517,6 +561,8 @@ struct relay_session::impl {
     shard->set_transport(live->tp);
     calls = std::make_shared<room_call_client>(*shard, join.room, pid);
     install_calls(calls);
+    attach_streams(*live);
+    install_streams(streams);
     now = phase::joined;
     wait = std::chrono::seconds(1);
     rejected.clear();
@@ -540,6 +586,8 @@ struct relay_session::impl {
       calls->fail_all(fail);
       calls.reset();
     }
+    if (streams) // before the link goes: a send in progress finishes first
+      streams->detach("this host lost its relay");
     if (shard)
       shard->set_transport(nullptr);
     if (live)
@@ -676,6 +724,13 @@ struct relay_session::impl {
     for (const scope_use &u : uses)
       room_call_client::uninstall_scope(app, u.scope);
     calls.reset();
+    if (streams) {
+      if (app_wide && room_stream_client::for_app(app) == streams)
+        room_stream_client::install(app, nullptr);
+      for (const scope_use &u : uses)
+        room_stream_client::uninstall_scope(app, u.scope);
+      streams->detach("the host left its relay");
+    }
     if (dialed)
       dialed->stop(shard.get());
     dialed.reset();
@@ -900,6 +955,8 @@ void relay_session::add_scope(const std::string &scope, const std::vector<std::s
     link_namespace(s.app, scope, ns);
   }
   room_call_client::install_scope(s.app, scope, s.now == impl::phase::joined ? s.calls : nullptr);
+  if (s.now == impl::phase::joined)
+    room_stream_client::install_scope(s.app, scope, s.streams);
 }
 
 void relay_session::remove_scope(const std::string &scope) {
@@ -913,6 +970,7 @@ void relay_session::remove_scope(const std::string &scope) {
   s.shown.erase(at);
   cvc::state::instance(s.app)(at + ".status").value(std::string("not joined")); // it closed
   room_call_client::uninstall_scope(s.app, scope);
+  room_stream_client::uninstall_scope(s.app, scope);
 }
 
 std::size_t relay_session::scopes() const { return _impl->uses.size(); }
@@ -1171,6 +1229,7 @@ std::shared_ptr<relay_session> attach_relay(cvc::app &app, AppRuntime &rt, relay
                                             std::function<void(const std::string &)> note) {
   register_relay_block(app);
   register_room_call_intrinsics(app);
+  register_room_stream_intrinsics(app);
   auto session = std::make_shared<relay_session>(app);
   auto pool = std::make_shared<relay_pool>(app);
   pool->cli = cli;

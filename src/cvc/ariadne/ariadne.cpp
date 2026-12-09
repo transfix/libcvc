@@ -2342,6 +2342,30 @@ struct Runtime::Impl {
   // that becomes maximized comes to the front.
   std::set<std::string> maximized_shown, maximized_now;
   void autofocus(const Widget &inst, const std::string *key); // key: a repeat instance's
+  // §5.10 Enter in a form. Each window and group open on the walk, innermost last. Enter in a
+  // one-line text field marks the innermost one; its first `default: true` button, drawn before or
+  // after the field, then presses. One with none passes the Enter out to the group around it, up
+  // to a window, a mount or the root, where an unclaimed Enter ends.
+  struct EnterScope {
+    bool boundary = false;    // a window, a mount or the root: an Enter goes no further out
+    bool dis = false;         // it, or something around it, is disabled
+    bool pending = false;     // Enter in a field inside it, and no default met yet
+    bool has_default = false; // its first default button, drawn this walk:
+    bool default_dis = false; // ... disabled, so the Enter does nothing
+    QueuedAction press;       // ... its on:, in the button's scope
+  };
+  std::vector<EnterScope> enter_scopes_;
+  void push_enter_scope(bool boundary, bool dis) {
+    EnterScope e;
+    e.boundary = boundary;
+    e.dis = dis || (!enter_scopes_.empty() && enter_scopes_.back().dis);
+    enter_scopes_.push_back(std::move(e));
+  }
+  void pop_enter_scope();
+  void enter_pressed(); // a field's Enter, in the innermost scope
+  void default_button_drawn(const Widget &w, bool dis);
+  // Presses the scope's default when it has a pending Enter and a default.
+  void settle_enter(EnterScope &e);
   // §3: last successful repeat-count per expression. A reactive repeat-count eval fail-safes to 0
   // on a transient per-frame budget exhaustion (reactive eval is slow in wasm, and video decode can
   // eat the frame); collapsing a repeated list — the conference roster, the per-peer camera windows
@@ -3612,6 +3636,12 @@ struct Runtime::Impl {
   // a background:'s is.
   void emit_main_window();
   std::string main_window_picture(const MainWindow &mw);
+  // What the user gave each key this run (Runtime::note_user_value): a text field's committed
+  // edit, or what the saved settings brought back. Frame thread.
+  std::map<std::string, std::string> user_values;
+  // 4.14 how the main window's picture or video is doing, mirrored to ariadne.main_window.status
+  // ("", loading, ready, failed) and .error, so the Settings page can say why one does not show.
+  void main_window_status(const std::string &status, const std::string &error);
   MainWindow main_look(std::vector<std::string> *warns);
   std::string front_path() const; // the document's front: key, resolved ("" without one)
   // An application that quits or closes leaves the main window: the default comes back.
@@ -3673,6 +3703,7 @@ struct Runtime::Impl {
                        cvc::state_exec::async_host &host, const std::string &scope) const;
   std::uint64_t mounts_opened_ = 0; // 4.14 each mounts: entry's place in the order they opened
   std::string main_shown_written;   // 4.14 the kind last mirrored to ariadne.main_window.shows
+  std::string main_status_written, main_error_written; // and .status, .error (main_window_status)
 
   // ---- the main view: an application's scene in it (docs/roadmap/ARIADNE_SHELL.md 4.4, SH6) ----
   // The front application's sub-prefix while it can be shown (Runtime::front_scope), and while the
@@ -4216,6 +4247,7 @@ template <class Start> void Runtime::Impl::run_walk(Start &&start) {
   const std::size_t base = walk_.size();
   const std::size_t scopes = scope_stack.size();
   const std::size_t functions = fn_stack.size();
+  const std::size_t enters = enter_scopes_.size();
   const Widget *const repeat = emitting_repeat_;
   const int instance = emitting_instance_;
   const std::string key = emitting_key_;
@@ -4227,6 +4259,7 @@ template <class Start> void Runtime::Impl::run_walk(Start &&start) {
     walk_.resize(base);
     scope_stack.resize(scopes);
     fn_stack.resize(functions);
+    enter_scopes_.resize(enters);
     emitting_repeat_ = repeat;
     emitting_instance_ = instance;
     emitting_key_ = key;
@@ -5083,6 +5116,57 @@ void Runtime::Impl::autofocus(const Widget &inst, const std::string *instance) {
   autofocus_now.insert(std::move(key));
 }
 
+// §5.10 Enter in a form. A scope's end hands an Enter its own default did not take to the group
+// around it; a window, a mount and the root keep it, and it ends there unanswered.
+void Runtime::Impl::pop_enter_scope() {
+  if (enter_scopes_.empty())
+    return;
+  EnterScope done = std::move(enter_scopes_.back());
+  enter_scopes_.pop_back();
+  if (!done.pending || done.boundary || enter_scopes_.empty())
+    return;
+  EnterScope &out = enter_scopes_.back();
+  out.pending = true;
+  settle_enter(out);
+}
+
+void Runtime::Impl::enter_pressed() {
+  if (enter_scopes_.empty())
+    return;
+  EnterScope &e = enter_scopes_.back();
+  e.pending = true;
+  settle_enter(e); // its default was drawn before the field: it presses now
+}
+
+// The button is the first default of every scope around it that has none yet. A scope waiting on
+// an Enter presses it, the innermost first; it presses once a walk however many wait.
+void Runtime::Impl::default_button_drawn(const Widget &w, bool dis) {
+  if (enter_scopes_.empty() || w.on.empty())
+    return;
+  QueuedAction press{w.on, current_prefix()}; // as enqueue() takes it
+  press.functions = current_functions();
+  if (menu_event)
+    press.event_values = menu_event->fields;
+  const bool off = dis || enter_scopes_.back().dis;
+  for (auto it = enter_scopes_.rbegin(); it != enter_scopes_.rend(); ++it) {
+    if (it->has_default)
+      continue;
+    it->has_default = true;
+    it->default_dis = off;
+    it->press = press;
+  }
+  for (auto it = enter_scopes_.rbegin(); it != enter_scopes_.rend(); ++it)
+    settle_enter(*it);
+}
+
+void Runtime::Impl::settle_enter(EnterScope &e) {
+  if (!e.pending || !e.has_default)
+    return;
+  e.pending = false;
+  if (!e.default_dis) // a disabled default takes the Enter and does nothing, as it takes a click
+    queued_events.push_back(e.press);
+}
+
 void Runtime::Impl::emit(const Widget &w) {
   run_walk([&] { begin_emit(w); });
 }
@@ -5478,6 +5562,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
       after.path = open_path;
       after.backdrop = open_backdrop(w, /*window=*/true); // §5.12
       walk_.push_back(std::move(after));
+      push_enter_scope(/*boundary=*/true, dis); // §5.10 its fields' Enter stops at it
       emit_container(w); // §3.0.3b: the window body honours w.layout
       return;
     }
@@ -5517,6 +5602,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
     after.count = clicks_fired;
     after.backdrop = open_backdrop(w, /*window=*/false, cell); // §5.12, §5.26
     walk_.push_back(std::move(after));
+    // §5.10 a form of its own; the root and a mount (a loaded document) keep their Enter inside
+    push_enter_scope(&w == &root || !w.scope.empty(), dis);
     emit_container(w); // §3.0.3b: a group honours w.layout (grid / vertical)
     return;
   }
@@ -5888,9 +5975,12 @@ void Runtime::Impl::emit_node(const Widget &w) {
     note_text_field(b); // ARIADNE_SHELL.md 4.6 a field being typed into keeps keys from mounts
     if (e.committed) {
       write<std::string>(app, path, e.value);
+      user_values[path] = e.value; // the user's own (4.14: a main window link they typed)
       if (!w.on.empty()) // send-on-commit (e.g. a chat box's Enter) — fire AFTER the write so the
         enqueue(w.on);   // handler sees the committed value in state
     }
+    if (e.entered && !dis)
+      enter_pressed(); // §5.10 after its own on:, the form's default button
     break;
   }
 
@@ -5961,6 +6051,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
       if (!w.on.empty())
         enqueue(w.on);
     }
+    if (e.entered && !dis)
+      enter_pressed(); // §5.10
     break;
   }
 
@@ -6074,6 +6166,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
       enqueue(w.on);
       ++clicks_fired; // the click is the button's, not a group's around it (§4.6)
     }
+    if (w.default_button)
+      default_button_drawn(w, dis); // §5.10 Enter in its form's fields presses it
     break;
   }
 
@@ -6241,6 +6335,7 @@ void Runtime::Impl::leave_node(WalkFrame &f) {
         return;
       }
     }
+    pop_enter_scope();
     b.pop_id();
     b.end_window();
     if (w.closable)
@@ -6261,6 +6356,7 @@ void Runtime::Impl::leave_node(WalkFrame &f) {
         return;
       }
     }
+    pop_enter_scope();
     inner_click = f.flag;
     if (!w.id.empty())
       b.pop_id();
@@ -6404,6 +6500,36 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   // At the display's scale: twice the box was four times the pixels a 1x screen shows, and a large
   // window of phone photos passed the cache's cap (2026-12-06).
   rq.scale = media::raster_scale(backend->display_scale());
+  {
+    // Lazy loading, as a browser's loading="lazy": a picture more than about a screen from what
+    // its window shows isn't asked for, so it is neither fetched nor decoded, nor kept as one the
+    // screen shows. Its room is kept at the shape the cache knows, as drawn below, so nothing
+    // moves when it loads: its picture's once that has loaded (in max_aspect:'s box past it), else
+    // its placeholder's (the box's; 16:9 for a height that follows the picture).
+    const media::ImageView seen = image_cache().peek(rq);
+    float aspect = static_cast<float>(media::placeholder_height(rq.w, rq.h, rq.shape)) /
+                   static_cast<float>(rq.w);
+    if (seen.status == media::Status::Ready && seen.image.width() > 0 && seen.image.height() > 0) {
+      const double a = static_cast<double>(seen.image.height()) / seen.image.width();
+      aspect = static_cast<float>(a);
+      if (rq.h <= 0 && w.img_max_aspect >= 1.0) {
+        const double lo = 1.0 / w.img_max_aspect, hi = w.img_max_aspect;
+        if (a < lo || a > hi) { // the box below, as tall as it rounds
+          const long box_h = std::max(1L, std::lround(rq.w * std::clamp(a, lo, hi)));
+          aspect = static_cast<float>(box_h) / static_cast<float>(rq.w);
+        }
+      }
+    }
+    // A height that follows the picture stays within max_height: (narrower); an authored box's
+    // doesn't.
+    const float width =
+        within_height(static_cast<float>(draw_w), w.img_h > 0 ? 0.0f : aspect, w.img_max_h);
+    if (!backend->image_near_view(width, aspect)) {
+      backend->reserve_image(width, aspect);
+      write_media_status(w.media_status, seen);
+      return;
+    }
+  }
   media::ImageView v;
   std::string name = media_picture(rq, v);
   // §5.11 max_aspect: a picture whose shape is past it (a long screenshot, a banner a few px tall)
@@ -7372,6 +7498,7 @@ void Runtime::Impl::render() {
   emit_path.clear();
   scope_stack.clear(); // §12: start every frame at the document scope (run_walk keeps it balanced;
                        // this is belt-and-suspenders so one bad frame can't leak into the next)
+  enter_scopes_.clear(); // §5.10 likewise
   windows_menu_drawn = false;
   apps_drawn = false;
   apps_placed_.clear();
@@ -11866,24 +11993,48 @@ std::string Runtime::Impl::front_path() const {
   return root.front.empty() ? std::string() : resolve_bind(prefix, root.front);
 }
 
+void Runtime::Impl::main_window_status(const std::string &status, const std::string &error) {
+  if (status != main_status_written) {
+    main_status_written = status;
+    write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.status"), status);
+  }
+  if (error != main_error_written) {
+    main_error_written = error;
+    write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.error"), error);
+  }
+}
+
 std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
   const bool as_video = mw.show == MainWindowShow::Video;
-  const std::string &ref = as_video ? mw.video_src : mw.image_src;
-  if (ref.empty())
+  // As the cache and a player read it, from what the user typed or pasted: a path, a file URI as a
+  // browser writes it, in quotes or with a line break after it (main_window_source).
+  const std::string ref = main_window_source(as_video ? mw.video_src : mw.image_src);
+  // The user's own link (ARIADNE_SHELL.md 4.14): the leaf still holds what the user typed, or what
+  // the saved settings brought back. It goes past the allowlist; a program's keeps to it.
+  bool user_link = false;
+  if (const MainWindowSpec *spec = root.main_window.get(); spec && !spec->bind.empty()) {
+    const auto it = user_values.find(resolve_bind(prefix, spec->bind) +
+                                     (as_video ? ".video.src" : ".image.src"));
+    user_link = it != user_values.end() && it->second == (as_video ? mw.video_src : mw.image_src);
+  }
+  if (ref.empty()) {
+    main_window_status(std::string(), std::string());
     return std::string();
+  }
   if (as_video || media::is_video_uri(ref)) {
     // A player of its own, as a video background:'s (§5.13): silent and looping unless the leaves
     // say otherwise, its frames at their own shape (the backend fits them), as wide as a display.
     media::PlayerSource ps;
     ps.uri = ref;
     ps.scope = prefix; // fetched as the document's principal (ARIADNE_SHELL.md 4.12)
+    ps.user_link = user_link;
     ps.video = true;
     ps.frame_w = 1920;
     ps.frame_h = 1080;
     ps.loop = as_video ? mw.video_loop : true;
     ps.muted = as_video ? mw.video_muted : true;
     ps.audio = !ps.muted;
-    PlayerSlot &p = player_slot("main_window#" + ref, ps);
+    PlayerSlot &p = player_slot(std::string("main_window#") + (user_link ? "user#" : "") + ref, ps);
     // It has no controls, so it plays whenever it is shown: once its player is ready, and again
     // when it is back (players_end_walk paused it while it was not drawn, as while another kind
     // was chosen or an application had the main window).
@@ -11894,23 +12045,34 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
         p.player->play();
       }
     }
-    if (player_frame(p, 1920, 0, ImageFit::Contain, ImageShape::Rect, steady_seconds()))
-      return p.frame_name;
-    return std::string();
+    const bool shows =
+        player_frame(p, 1920, 0, ImageFit::Contain, ImageShape::Rect, steady_seconds());
+    // No player here, or one that cannot play it (its source refused, not found, not a video).
+    const bool failed = p.state == media::PlayerState::Failed ||
+                        p.state == media::PlayerState::Unsupported ||
+                        p.state == media::PlayerState::Remote;
+    main_window_status(shows    ? "ready"
+                       : failed ? "failed"
+                                : "loading",
+                       failed ? p.error : std::string());
+    return shows ? p.frame_name : std::string();
   }
   if (media::is_uri(ref)) { // the picture at its own size, up to the cache's cap
     media::ImageRequest rq;
     rq.uri = ref;
     rq.scope = prefix;
+    rq.user_link = user_link;
     rq.w = std::max(1, image_cache().limits().max_image_px);
     rq.h = 0;
     const media::ImageView v = image_cache().image(rq);
     drew_loading = drew_loading || v.status == media::Status::Loading;
+    main_window_status(media::status_name(v.status), v.error);
     if (v.status != media::Status::Ready)
       return std::string();
     publish_media(v);
     return v.name;
   }
+  main_window_status("ready", std::string());
   return ref; // a host-published image, by name
 }
 
@@ -11940,6 +12102,8 @@ void Runtime::Impl::emit_main_window() {
       main_shown_written = what;
       write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.shows"), what);
     }
+    if (what != "image" && what != "video") // no picture: nothing loading or failed
+      main_window_status(std::string(), std::string());
   };
   // ARIADNE_SHELL.md 4.4 (SH6) an application in front: the main view draws its scene, so the main
   // window draws nothing (and its video pauses: players_end_walk).
@@ -15726,6 +15890,7 @@ bool Runtime::media_busy() const {
   return false;
 }
 bool Runtime::media_stale() const { return m_->drew_loading || media_busy(); }
+const media::ImageCache *Runtime::media_cache() const { return m_->images.get(); }
 
 void Runtime::set_media_base(std::string dir) {
   m_->media_base = std::move(dir);
@@ -16400,6 +16565,10 @@ std::vector<Runtime::KeptApp> Runtime::kept_apps() const {
   for (auto &[at, k] : open)
     out.push_back(std::move(k));
   return out;
+}
+
+void Runtime::note_user_value(const std::string &key, const std::string &value) {
+  m_->user_values[key] = value;
 }
 
 void Runtime::set_app_opening(std::function<void(const KeptApp &)> fn) {
