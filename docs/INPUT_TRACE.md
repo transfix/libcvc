@@ -217,6 +217,66 @@ world as a handle. `bindings/pycvc/test_pycvc_input_trace.py` is a worked exampl
   goal, heading, speed, mode and reached flag (the float bits, in index order). Two worlds hash
   alike exactly when those are byte-identical.
 
+## A document's world (`cvc::ariadne::world_trace`)
+
+OW7j (`docs/roadmap/ARIADNE_WORLDS.md` §18.11) records the world an `AppRuntime` runs, its
+physics and its entities, the way `sim_world_trace.h` records a nav world. It is in
+`cvc/ariadne/world_trace.h`.
+
+- **Header.** `world_trace_header(runtime, options)` describes the world after the runtime's
+  first drain, which anchors it on the clock at tick 0, and before its first step. Its world
+  section names the document and the prefix:
+
+  ```text
+  {"kind":"cvc.ariadne.world/v1","document":"scrub.ari","sha256":"<hex>","prefix":"ari"}
+  ```
+
+  Its agents are the entities the document made, with `[x, y, yaw]` starts and `[x, y]` goals in
+  world metres. It refuses a world that has stepped, one that isn't anchored yet, and one stepped
+  on a worker's thread, whose tick lags the clock the recorder stamps by.
+- **Verbs.** `trace_spawn`, `trace_despawn`, `trace_set_intent`, `trace_clear_intent`,
+  `trace_set_goal`, `trace_set_policy`, `trace_set_pose`, `trace_command` and
+  `trace_set_wander` apply a `WorldVehicles` verb and, when it took, record it at the clock's
+  tick: `world.spawn` (with the whole `entity_spec` and the id it got), `world.despawn`,
+  `entity.intent`, `entity.clear_intent`, `entity.goal`, `entity.policy`, `entity.pose`,
+  `entity.command` and `world.wander`. `apply_world_trace_event` applies one to a world.
+- **What the recorder watches.** Nothing: the world's keys are its outputs, so a world trace's
+  recorder is made with empty `watch` and `ignore` lists, and the trace holds the verbs alone.
+- **State hash.** `world_state_hash(world)` is sha256 over the physics world's tick and
+  `state_hash` and, per entity by id, its archetype, whether it is placed, its pose, speed,
+  velocity, steering, goal, reached flag, the command its plant took and its intent. A verb
+  changes some of these at once (a goal, an intent), so a host checks right after a frame,
+  before that tick's verbs: the replay compares a tick's hash before it applies the tick's
+  events.
+- **Replay.** `replay_world_trace(app, trace)` makes an `AppRuntime` at the header's prefix,
+  loads the document (refusing one whose sha256 changed, unless told not to check), checks that
+  the world starts with the header's entities, anchors it at the start tick and plays the trace,
+  following the world on every quantum. `world_replay_options::policy_files` replays an entity
+  on another policy, as nav's does.
+
+```python
+rt = pycvc.AriApp(app, "ari"); rt.load(doc); rt.step(1 / 60)   # the first frame anchors it
+rec = pycvc.input_trace_recorder(app, app.world_clock(), [], [], True, False)
+rec.start(rt.world_trace_header(world_id="scrub", seed=7))
+ents = rt.entities(); ents.record(rec)      # spawn, set_goal, set_intent ... now recorded
+# ... each frame: rec.check(rt.world_state_hash()), then that tick's verbs ...
+rec.finish(rt.world_state_hash())
+r = pycvc.world_trace_replay(pycvc.make_app(), rec.trace())   # r["matched"]
+```
+
+World-trace limits:
+
+- **Tick 0.** The trace starts on the world its document builds. An entity a host spawned
+  before recording can't be described, and the replay refuses such a trace.
+- **The entities' verbs only.** A holon's participants (the people walking in it) and the
+  scene's own changes (a regenerated world, the water, the weather) are not recorded, and
+  neither are the world's input keys (`entities.<id>.intent.*` and the fleets' requests).
+- **No going backwards yet.** A world has no save and restore, so a replay seeks backwards by
+  loading the document again and replaying from tick 0.
+- **Determinism is the world's.** Jolt is deterministic across platforms, and its golden hash
+  pins that. The navigators' policies and the dynamic models are deterministic within one
+  build.
+
 ## Limits (v1)
 
 - **The kinematic plant only.** `trace_header` refuses a world v1 cannot rebuild, and says
