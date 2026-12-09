@@ -697,6 +697,19 @@ void client_pump(holon &h, cvc::app &app, const std::string &room, const std::st
   for (const std::string &pid : h.participants())
     if (!present.count(pid))
       h.remove_participant(pid);
+  // The room's people (OW3): peers the relay's world runs, pose-less until their first sample.
+  if (entities && entities->people_known()) {
+    std::set<std::string> listed;
+    for (const conference::room_person &p : entities->people()) {
+      const std::string pid = world_person_pid(p.id);
+      listed.insert(pid);
+      if (!h.has_participant(pid))
+        h.add_participant(pid, false, cvc::physics::body_state{}, /*pose_known=*/false);
+    }
+    for (const std::string &pid : h.people())
+      if (!listed.count(pid))
+        h.remove_participant(pid);
+  }
   hold_entities(h, app, room, self_pid, entities);
   h.advance(wall_dt);
 }
@@ -755,6 +768,11 @@ void entity_playout::pump(cvc::app &app, const std::string &room, double wall_dt
     _stamp = stamp;
     _entities = conference::read_room_entities(app, room);
     ++_rev;
+  }
+  const section_stamp people = conference::read_room_people_stamp(app, room);
+  if (!people.same(_people_stamp)) {
+    _people_stamp = people;
+    _people = conference::read_room_people(app, room);
   }
   // An entity the section has dropped leaves the playout; until the section is written at all
   // (it replicates after the first samples, perhaps), every sampled one stays.
@@ -1006,8 +1024,10 @@ void world_replica::pump(cvc::app &app, const std::string &room, const cvc::worl
         if (!r.ok) {
           _status = src.uri + ": " + r.error;
         } else {
-          // Its static world alone: the vehicles are the relay's to run (the room's entities).
+          // Its static world alone: the vehicles are the relay's to run (the room's entities), and
+          // so are its people (the room's people, OW3).
           r.scene.vehicles.clear();
+          r.scene.person_starts.clear();
           std::vector<std::string> warnings;
           // Its keys (the world switch, a dataset's) under a prefix of its own, apart from the
           // client's document.

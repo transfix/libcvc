@@ -16,6 +16,7 @@
 #include <cvc/ariadne/scene_wind.h>     // the scene's one wind (O14)
 #include <cvc/ariadne/scene_world.h>    // the scene's world: physics and bodies (core)
 #include <cvc/ariadne/uri.h> // §13.4 resolve a node source: URI to a local path (temp-file bridge)
+#include <cvc/ariadne/world_people.h>   // its people: their goal keys
 #include <cvc/ariadne/world_vehicles.h> // its vehicles: their intents key
 #include <cvc/core/app.h>
 #include <cvc/core/scene_clocks.h> // a mounted scene's own clock (ARIADNE_SHELL.md 4.4)
@@ -2348,6 +2349,10 @@ RealizedScene realize_scene(SceneGraph &sg, const cvc::ariadne::Scene &scene,
         v->set_poses_key(cvc::ariadne::resolve_bind(bind_prefix, scene.vehicle_poses));
         v->spawn_starts(scene.vehicle_starts, warnings);
       }
+      // Its people (world: avatars: start:, OW3), whom a holon that runs this world walks.
+      out.world->bind_people(scene.person_starts, cvc::ariadne::avatar_swim{}.swim_depth, warnings);
+      if (cvc::ariadne::WorldPeople *people = out.world->people())
+        people->set_keys(&sg.appContext(), cvc::ariadne::resolve_bind(bind_prefix, "people"));
       out.world->bind_wind(scene, bind_prefix); // the scene's wind pushes its bodies (O14)
       out.world->bind_weather(scene, bind_prefix); // the rain's friction, in the steps (O20)
     }

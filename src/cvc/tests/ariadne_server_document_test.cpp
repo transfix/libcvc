@@ -33,6 +33,7 @@
 #include <cvc/ariadne/script_engine.h> // a client guest's engine (client_guests:)
 #include <cvc/ariadne/server_document.h>
 #include <cvc/ariadne/value.h>
+#include <cvc/ariadne/world_people.h> // the world's people (OW3)
 #include <cvc/ariadne/world_vehicles.h>
 #include <cvc/core/app.h>
 #include <cvc/physics/backend.h>
@@ -518,6 +519,10 @@ traffic_run run_traffic(const fs::path &path, bool brake, bool walk_round = true
     return r;
   }
   vehicles->set_brake_for_people(brake);
+  // The scripted walkers alone: the world's own people (OW3) are another test's.
+  if (ari::WorldPeople *own = world->people())
+    for (const ari::person_info &p : own->people())
+      own->despawn(p.id);
   ari::holon_config cfg;
   cfg.physics = true;
   ari::holon h(ari::holon_role::server, cfg);
@@ -626,6 +631,80 @@ TEST(ServerDocumentTest, TheTrafficWorldHostsPeopleWalkingAmongItsCars) {
   EXPECT_GT(both.walked_least, braking.walked_least) << "and nobody stands against a car";
   EXPECT_EQ(braking.touches_moving, 0) << "braking alone, no moving car touches anyone";
   EXPECT_GT(steering.fastest, 5.0) << "steering alone, a car ran into one at speed";
+}
+
+// OW3 in the traffic world: six people the world runs (world: avatars: start:), their driver nav@1,
+// wander the streets among its 18 cars for a minute: each walks its route round the blocks, round
+// the cars in its way and waiting for moving ones, and the cars brake for them. No car touches one
+// while it moves; they walk on; the cars drive.
+TEST(ServerDocumentTest, TheTrafficWorldsOwnPeopleWalkAmongItsCars) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  const fs::path src =
+      fs::path(__FILE__).parent_path().parent_path() / "ariadne" / "worlds" / "traffic.ari";
+  if (!fs::exists(src))
+    GTEST_SKIP() << "no source tree beside this test: " << src.string();
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  const fs::path &path = src;
+
+  cvc::app app;
+  ari::ServerDocument doc(app, kRoom);
+  doc.runtime().add_load_hook(
+      [](ari::LoadResult &lr, const std::string &) { lr.scene.clock.hz = 120.0; });
+  for (const std::string &w : doc.load(path.string()))
+    ADD_FAILURE() << "traffic.ari warns: " << w;
+  ari::SceneWorld *world = doc.runtime().scene_world();
+  ASSERT_NE(world, nullptr);
+  ari::WorldVehicles *vehicles = world->vehicles();
+  ASSERT_NE(vehicles, nullptr);
+  ASSERT_NE(world->people(), nullptr);
+  ASSERT_EQ(world->people()->size(), 6u);
+  ari::holon_config cfg;
+  cfg.physics = true;
+  ari::holon h(ari::holon_role::server, cfg);
+  std::string why;
+  ASSERT_TRUE(h.attach_world(world, &why)) << why;
+  doc.runtime().set_world_external(true);
+  int touches = 0, touches_moving = 0;
+  std::vector<ari::entity_info> start;
+  std::map<std::string, double> walked;
+  std::map<std::string, cvc::physics::vec3> last;
+  for (int frame = 0; frame < 60 * 60; ++frame) {
+    h.advance(1.0 / 60.0);
+    doc.step(h.tick(), h.clock().t());
+    const std::vector<ari::entity_info> now = vehicles->entities();
+    if (frame == 60)
+      start = now;
+    for (const ari::entity_info &e : now)
+      if (e.placed && e.person_contact) {
+        ++touches;
+        if (std::fabs(e.speed) > 1.0)
+          ++touches_moving;
+      }
+    for (const std::string &pid : h.people()) {
+      const cvc::physics::vec3 p = h.state(pid).position;
+      if (const auto it = last.find(pid); it != last.end())
+        walked[pid] += std::hypot(p.x - it->second.x, p.y - it->second.y);
+      last[pid] = p;
+    }
+  }
+  ASSERT_EQ(h.people().size(), 6u);
+  int moving = 0;
+  const std::vector<ari::entity_info> end = vehicles->entities();
+  for (std::size_t i = 0; i < end.size() && i < start.size(); ++i)
+    moving += std::hypot(end[i].x - start[i].x, end[i].y - start[i].y) > 10.0 ? 1 : 0;
+  std::vector<double> ws;
+  for (const auto &[pid, d] : walked)
+    ws.push_back(d);
+  std::sort(ws.begin(), ws.end());
+  std::printf("  OW3 the traffic world's own 6 people for a minute: %d of 18 cars drove over 10 m; "
+              "car-person touches %d (%d while the car moved over 1 m/s); people walked %.1f m "
+              "at least, %.1f the median\n",
+              moving, touches, touches_moving, ws.front(), 0.5 * (ws[2] + ws[3]));
+  EXPECT_GE(moving, 12) << "the cars drove among them";
+  EXPECT_EQ(touches_moving, 0) << "no car touched a person while moving";
+  EXPECT_GT(0.5 * (ws[2] + ws[3]), 40.0) << "they walked on";
 }
 
 // The document's own state is never published, whatever prefix it binds under: an entry that is

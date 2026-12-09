@@ -377,6 +377,47 @@ constexpr int kMaxVehicleStartCount = 256;
 constexpr int kMaxFleetCount = 4096;
 constexpr int kMaxFleetRally = 64;
 
+// People the world starts with (world: avatars: start:; ARIADNE_WORLDS.md section 18.4, OW3): a
+// person the server owns, a body like a participant's, whose driver is a navigator (nav@1) or
+// nothing (none: it stands where it starts). `count` (1 to 256) of avatar archetype `archetype`
+// ("" the first person), named `name` (with " 1", " 2", ... when count is more than one), on
+// `team`, coloured `color` (rgb in [0, 1]; none: the team's), walking at up to `speed` m/s
+// (at most the policy's max_speed). At (`x`, `y`) facing `heading` (degrees from +x) when
+// `placed`, else at a free point drawn from `seed`. Where it walks: to `goal` and stays there,
+// along `route` (back to its first point and round again with `loop`), or, with neither, from one
+// free point to the next (wander). A point counts as reached within `reach` m. Its navigator is
+// nav@1 on the person's own size and pace, steering by `policy`: "" or builtin (the built-in net),
+// or a .cvcnav's path (as a vehicle's policy:).
+//
+//   world:
+//     avatars:
+//       start:
+//         - { count: 6, team: 1 }                                  # wanderers
+//         - { name: guard, at: [10, 4], route: [[10, 4], [40, 4]], loop: true, speed: 1.2 }
+//         - { name: waiter, at: [0, 0], driver: none }
+struct person_start {
+  std::string archetype, name;
+  int count = 1;
+  int team = 0;
+  bool has_color = false;
+  std::array<double, 3> color{0.8, 0.8, 0.8};
+  std::string driver = "nav@1"; // nav@1 | none
+  std::string policy;           // "" (builtin) or a .cvcnav's path
+  double speed = 1.4;
+  bool placed = false;
+  double x = 0.0, y = 0.0;
+  bool has_heading = false;
+  double heading = 0.0;
+  bool has_goal = false;
+  double gx = 0.0, gy = 0.0;
+  std::vector<std::array<double, 2>> route;
+  bool loop = false;
+  double reach = 1.0;
+  unsigned long long seed = 0;
+  bool operator==(const person_start &) const = default;
+};
+constexpr int kMaxPersonStartCount = 256;
+
 struct world_rules {
   world_physics physics;
   std::vector<avatar_archetype> archetypes{avatar_archetype{}};
@@ -397,6 +438,9 @@ struct world_rules {
   std::string vehicle_poses;
   // The vehicles the world starts with (world: vehicles: start:), in order; none by default.
   std::vector<vehicle_start> vehicle_starts;
+  // The people it starts with (world: avatars: start:), in order; none by default. Not one of the
+  // room's rules sections: the relay runs them, and clients see them as it shows them.
+  std::vector<person_start> person_starts;
   // Where they start (world: spawns:).
   spawn_rules spawns;
   // What avatar() and controller() give when the lists above are empty: the default person and
@@ -438,6 +482,8 @@ std::string check_world_rules(const world_rules &rules);
 //       archetypes:                 # replaces the default list; the first is every avatar's
 //         person: { body: { mass: 70, width: 0.5, height: 1.7, density: 985 },
 //                   controllers: [walker@2] }
+//       start:                      # people the world starts with (person_start)
+//         - { count: 6, team: 1, speed: 1.4 }
 //       policy:                     # each key given replaces the default
 //         max_speed: 4.0
 //         allow_vertical: false

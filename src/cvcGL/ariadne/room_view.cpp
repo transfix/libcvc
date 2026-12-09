@@ -396,6 +396,9 @@ void room_view::sync_avatars(cvc::ariadne::holon &h, double wall_dt) {
   for (const std::string &pid : h.participants())
     if (h.pose_known(pid))
       pids.push_back(pid);
+  for (const std::string &pid : h.people()) // the room's people (OW3), drawn as its avatars are
+    if (h.pose_known(pid))
+      pids.push_back(pid);
   const std::set<std::string> present(pids.begin(), pids.end());
 
   // Departed participants (or one re-registered pose-less under the same pid): drop their markers.

@@ -17,8 +17,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib> // strtoull
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/scene_world.h>
+#include <cvc/ariadne/world_people.h> // the world's people (OW3)
 #include <cvc/ariadne/world_spawns.h> // open_ground_spawn_points
 #include <cvc/ariadne/world_vehicles.h>
 #include <cvc/core/sim_tick.h> // holon_config_at: a world's rate
@@ -146,6 +148,10 @@ void holon::add_participant(const std::string &pid, bool local,
                             const cvc::physics::body_state &start, bool pose_known) {
   participant p;
   p.local = local;
+  // One of the world's people (its pid says so): the relay's world runs it, and a client shows it
+  // as a peer it never predicts; either way it is no participant (participants()).
+  if (std::uint64_t id = 0; world_person_id(pid, id))
+    p.person = id;
   p.pose_known = pose_known || _role == holon_role::server;
   p.sim.set_state(start);
   p.predicted = predicted_avatar(start);
@@ -348,8 +354,9 @@ void holon::respawn_if_lost(const std::string &pid, participant &p) {
                            : _cfg.respawn_below_z;
   if (now.position.z < floor) {
     // A spawn point when the world has avatar spawns, else where it joined; on the ground there.
+    // One of the world's people goes back to its start.
     const cvc::physics::body_state back =
-        avatar_points().empty() ? grounded(p.spawn) : spawn_for(pid);
+        p.person != 0 || avatar_points().empty() ? grounded(p.spawn) : spawn_for(pid);
     _world->place(pid, back);
     p.last_ground_z = back.position.z;
     p.stood = false;
@@ -363,6 +370,8 @@ void holon::respawn_all_on_new_ground() {
   _scene_ground = now;
   for (auto &kv : _participants) {
     participant &p = kv.second;
+    if (p.person != 0)
+      continue; // the world's people go back to their starts on it (sync_people)
     if (p.drives != 0 && p.drives != p.body)
       get_out(kv.first, p); // drives end; the vehicle is placed again by the world's vehicles
     if (!_world->has_avatar(kv.first))
@@ -687,8 +696,27 @@ void holon::update_rides() {
 
 std::vector<holon::entity> holon::entities() const {
   std::vector<entity> out;
+  std::map<std::uint64_t, person_info> people;
+  if (const WorldPeople *wp = _scene ? _scene->people() : nullptr)
+    for (person_info &pi : wp->people())
+      people[pi.id] = std::move(pi);
+  const std::string walker = rules().controller().id;
   for (const auto &kv : _participants) {
     entity e;
+    if (kv.second.person != 0) {
+      const auto it = people.find(kv.second.person);
+      e.id = "n" + std::to_string(kv.second.person);
+      e.kind = it == people.end() || it->second.archetype.empty() ? std::string("person")
+                                                                  : it->second.archetype;
+      e.controller = walker;
+      e.driver = it == people.end() ? std::string("none") : it->second.driver;
+      e.owner = "server";
+      e.policy = it == people.end() ? std::string() : it->second.policy;
+      e.in_world = !_world || _world->has_avatar(kv.first);
+      e.state = state(kv.first);
+      out.push_back(std::move(e));
+      continue;
+    }
     e.id = "p:" + kv.first;
     e.kind = "person";
     e.controller = "walker@1";
@@ -863,6 +891,7 @@ bool holon::attach_world(SceneWorld *world, std::string *why) {
   if (world && std::fabs(world->world().config().fixed_dt - _clock.fixed_dt()) > 1e-12)
     return fail("the world steps " + std::to_string(world->world().config().fixed_dt) +
                 " s, the holon's quantum is " + std::to_string(_clock.fixed_dt()) + " s");
+  drop_people(); // the old world's people stay with it (the new one's come at its next step)
   for (auto &kv : _participants) // out of the old world's vehicles first
     if (kv.second.drives != 0)
       get_out(kv.first, kv.second);
@@ -924,6 +953,7 @@ void holon::scene_step() {
     _world->move_to(_scene->world(), feet);
     _scene_world = &_scene->world();
   }
+  sync_people(); // the world's people's bodies, as its people are now
   // A body spawned before the world could place it (set_archetype): seated once it is placed.
   for (auto &kv : _participants)
     if (kv.second.body != 0 && kv.second.drives == 0)
@@ -943,6 +973,15 @@ void holon::scene_step() {
     }
     v->set_movers(std::move(movers));
     v->set_people(std::move(people));
+  }
+  // The world's people steer round the participants as round each other.
+  WorldPeople *wp = _scene->people();
+  if (wp) {
+    std::vector<std::array<double, 2>> others;
+    for (const auto &kv : _participants)
+      if (kv.second.person == 0 && _world->has_avatar(kv.first))
+        others.push_back({kv.second.last_feet.position.x, kv.second.last_feet.position.y});
+    wp->set_movers(std::move(others));
   }
   // A driver's drive axes in place of its vehicle's controller (section 18.4), after each step:
   // the intent in force at that step's tick and the vehicle as the step left it, for the
@@ -979,7 +1018,7 @@ void holon::scene_step() {
   };
   _scene->follow(
       _clock, nullptr,
-      [this](std::uint64_t tick) {
+      [this, wp](std::uint64_t tick) {
         world_rules_for(tick);
         for (auto &kv : _participants) {
           participant &p = kv.second;
@@ -987,17 +1026,23 @@ void holon::scene_step() {
             p.intent = p.queued.front().second;
             p.queued.pop_front();
           }
+          // One of the world's people: what its navigator asks of it until its next tick (it
+          // ticked just now, before this hook, when the step is a tick's).
+          if (avatar_intent in; p.person != 0 && wp && wp->intent(p.person, in))
+            p.intent = finite_intent(in);
           if (_world->has_avatar(kv.first))
             _world->drive(kv.first, veto(p.intent, _applied.policy, swims_under(_applied)));
         }
       },
-      [this, &drive](std::uint64_t) {
+      [this, &drive, wp](std::uint64_t) {
         respawn_all_on_new_ground(); // a switch or a Regenerate: everyone on the new ground
         for (auto &kv : _participants) {
           if (!_world->has_avatar(kv.first))
             continue;
           respawn_if_lost(kv.first, kv.second);
           kv.second.last_feet = _world->state(kv.first);
+          if (kv.second.person != 0 && wp) // where its navigator plans from at its next tick
+            wp->set_feet(kv.second.person, kv.second.last_feet);
         }
         if (WorldVehicles *v = _scene->vehicles())
           drive(*v);
@@ -1039,8 +1084,97 @@ std::vector<std::string> holon::participants() const {
   std::vector<std::string> out;
   out.reserve(_participants.size());
   for (const auto &kv : _participants)
-    out.push_back(kv.first);
+    if (kv.second.person == 0)
+      out.push_back(kv.first);
   return out;
+}
+
+std::vector<std::string> holon::people() const {
+  std::vector<std::string> out;
+  for (const auto &kv : _participants)
+    if (kv.second.person != 0)
+      out.push_back(kv.first);
+  return out;
+}
+
+void holon::drop_people() {
+  for (auto it = _participants.begin(); it != _participants.end();) {
+    if (it->second.person == 0) {
+      ++it;
+      continue;
+    }
+    if (_world)
+      _world->remove_avatar(it->first);
+    it = _participants.erase(it);
+  }
+  _people_rev = ~std::uint64_t{0};
+}
+
+void holon::sync_people() {
+  const WorldPeople *wp = _scene ? _scene->people() : nullptr;
+  if (!wp) {
+    if (_people_rev != ~std::uint64_t{0})
+      drop_people();
+    return;
+  }
+  if (wp->revision() == _people_rev)
+    return;
+  _people_rev = wp->revision();
+  const std::vector<person_info> ppl = wp->people();
+  std::map<std::uint64_t, const person_info *> by_id;
+  for (const person_info &pi : ppl)
+    if (pi.placed)
+      by_id[pi.id] = &pi;
+  // The bodies of people the world no longer has, or has off its ground.
+  for (auto it = _participants.begin(); it != _participants.end();) {
+    if (it->second.person == 0 || by_id.count(it->second.person)) {
+      ++it;
+      continue;
+    }
+    _world->remove_avatar(it->first);
+    it = _participants.erase(it);
+  }
+  // Each one's body at its start, on the ground there: a newcomer's, and one put back at its start
+  // (a new epoch).
+  for (const auto &[id, pi] : by_id) {
+    const std::string pid = world_person_pid(id);
+    auto it = _participants.find(pid);
+    if (it != _participants.end() && it->second.person_epoch == pi->epoch)
+      continue;
+    cvc::physics::body_state at;
+    at.position = {pi->x, pi->y, 0.0};
+    const double half = 0.5 * pi->yaw;
+    at.rotation = {std::cos(half), 0.0, 0.0, std::sin(half)};
+    at = grounded(at);
+    if (it == _participants.end()) {
+      add_participant(pid, false, at);
+      it = _participants.find(pid);
+      it->second.person = id;
+      it->second.archetype = pi->archetype;
+    } else {
+      _world->place(pid, at);
+      it->second.spawn = at;
+      it->second.queued.clear();
+    }
+    it->second.person_epoch = pi->epoch;
+    it->second.last_feet = at;
+    it->second.last_ground_z = at.position.z;
+    it->second.stood = false;
+    it->second.intent = avatar_intent{};
+    it->second.intent.yaw = pi->yaw;
+  }
+}
+
+std::string world_person_pid(std::uint64_t id) { return "~n" + std::to_string(id); }
+
+bool world_person_id(const std::string &pid, std::uint64_t &id) {
+  if (pid.size() <= 2 || pid[0] != '~' || pid[1] != 'n')
+    return false;
+  for (std::size_t i = 2; i < pid.size(); ++i)
+    if (pid[i] < '0' || pid[i] > '9')
+      return false;
+  id = std::strtoull(pid.c_str() + 2, nullptr, 10);
+  return true;
 }
 
 avatar_intent holon::finite_intent(const avatar_intent &in) {
