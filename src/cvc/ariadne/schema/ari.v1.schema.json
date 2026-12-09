@@ -726,6 +726,9 @@
       "properties": {
         "menu_item": {"$ref": "#/$defs/label", "description": "The widget's label."},
         "bind": {"$ref": "#/$defs/string", "description": "A toggle item: the boolean key it flips."},
+        "key": {"$ref": "#/$defs/string", "description": "An action item: the id of one of its document's keys: bindings, whose key it shows and whose on: it runs when it has none (docs/roadmap/ARIADNE_SHELL.md 4.7)."},
+        "section": {"$ref": "#/$defs/string", "description": "In a contributes: menu, the section it sorts in among its application's items."},
+        "order": {"type": "number", "description": "In a contributes: menu, its place in its group."},
         "icon": {
           "description": "An action item's icon (ARIADNE_SHELL.md 4.9): a picture (a URI, a published image, or an expression), a list of {src, size} as meta.icons writes them, or { bind: KEY }, a set on the state tree.",
           "anyOf": [
@@ -1240,6 +1243,10 @@
         },
         "rows": {"$ref": "#/$defs/repeat", "description": "How many rows: a number, a state key or an expression, as repeat: takes it."},
         "resizable": {"$ref": "#/$defs/flag"},
+        "fill": {
+          "$ref": "#/$defs/flag",
+          "description": "The table takes the rest of its window, both ways: its columns share the width past theirs in proportion to their widths, and its rows' area runs down to what the window draws after it. The rows that fit there are written to tree.<id>.fit (0 in a window that fits its content)."
+        },
         "borders": {"$ref": "#/$defs/borders"},
         "columns": {
           "type": "array",
@@ -1851,6 +1858,7 @@
         "auth": {"$ref": "#/$defs/string"},
         "icon_size": {"type": "number", "minimum": 0},
         "selected": {"anyOf": [{"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}]},
+        "default": {"$ref": "#/$defs/flag"},
         "color": {"$ref": "#/$defs/color"}
       },
       "patternProperties": {

@@ -15,6 +15,8 @@
 // so the panels at a tick are the same cell for cell; and the play head, the replay and the
 // state-tree layout do what the documents bind.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -113,7 +115,7 @@ std::unique_ptr<arms_run> three_arms(int n = 1, const std::string &log_path = ""
 }
 
 std::string tmp_path(const std::string &name) {
-  return (std::filesystem::temp_directory_path() / ("nav_arms_test_" + name)).string();
+  return cvc_test::process_temp_path("nav_arms_test_" + name).string();
 }
 
 bool same(double a, double b) { return (std::isnan(a) && std::isnan(b)) || a == b; }

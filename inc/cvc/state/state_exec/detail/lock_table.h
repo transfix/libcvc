@@ -209,6 +209,9 @@ struct lock_test_hooks {
   std::size_t home_cache_capacity = 0;               // 0: the default (1024); read once per home
   void (*cross_home_note)(const lock_note &) = nullptr; // deliver, for each note it hands to
                                                         // another home's port (LT-3b's count)
+  // lock_table::move (protocol 4.16) as lock_home::rekey_for_move calls it: before the rekey
+  // (`rekeyed` false) and after it, its hint included (true). A throw from it is the move's own.
+  void (*in_table_move)(int pid, bool rekeyed) = nullptr;
 };
 
 /// The manager's state and operations (protocol 2.1, 4).
@@ -291,6 +294,15 @@ public:
   /// A priority change (protocol 4.12): the record's base, then every inherited priority it
   /// reaches is recomputed (relevels in `out`).
   void set_base(lock_pid p, int base, lock_notes &out);
+  /// A holder moves to home `to` (protocol 4.16, S3c): p's record and every hold of it are
+  /// rekeyed to (to, p.pid), its coalescing flag with them; every inherited priority is
+  /// recomputed (nothing but the record's own can change); and when `to` applies priorities, one
+  /// relevel note to `to` (a hint: the adopt re-reads, protocol 9.2), coalesced as relevel_all's
+  /// are. False, changing nothing, when `to` is not attached; a throw changes nothing either (the
+  /// strong guarantee: the post then refuses the move). Requires p's home attached and not
+  /// `to`, a record of p with no ticket, and none of (to, p.pid). `hooks`: the caller's manager's
+  /// injection points (lock_test_hooks::in_table_move), null in production.
+  bool move(lock_pid p, home_id to, lock_notes &out, const lock_test_hooks *hooks = nullptr);
 
   // -- 4.13 -----------------------------------------------------------------------------------
   /// The record's inherited priority, lock_inf without one; clears the record's coalesced-relevel

@@ -82,6 +82,8 @@ void ComposedMessageBox::emit(Backend &b) {
           if (store_)
             store_(text_);
         }
+        if (e.entered) // Enter in it presses the first button, as in the plain field
+          pressed = 0;
       } else {
         // Enter in it presses the first button.
         MessageInputOptions o;

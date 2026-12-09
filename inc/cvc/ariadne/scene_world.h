@@ -113,6 +113,7 @@ class world_geometry;
 
 namespace ariadne {
 
+class GeneratedWorldIdentity;
 struct Scene;
 struct SceneClock;
 struct SceneNode;
@@ -315,6 +316,9 @@ public:
   void set_deferred(bool on, std::function<void()> capture = nullptr,
                     std::function<void()> restarted = nullptr);
   bool deferred() const;
+  // Whether follow() has anchored the world on a clock since it was built or restarted (its first
+  // call does, and runs no step). A world trace starts on an anchored world (world_trace.h).
+  bool anchored() const;
   // While deferred, on the host's thread: sync(), then the telemetry follow() leaves out when any
   // step ran since the last call, or, when none did and the host's clock held where it was, the
   // telemetry of where the world stopped, once (as follow() writes it). Returns how many ran.
@@ -391,6 +395,9 @@ public:
   // had).
   std::string world_id_of(const std::string &node,
                           const cvc::world::generated_world_params &params) const;
+  // A generated_world node this world runs (from_scene): its identity (its inputs, and the world
+  // shown's spec, id, digest and note). Null for any other node.
+  const GeneratedWorldIdentity *generated_identity(const std::string &node) const;
 
   // Take on the scene's vehicles (Scene::vehicles, the document's world: vehicles:): a
   // WorldVehicles under `vehicles_key` and `entities_key` (absolute state paths, <prefix>.vehicles

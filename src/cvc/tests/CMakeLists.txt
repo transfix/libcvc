@@ -291,11 +291,14 @@ add_executable(nav_binding_test nav_binding_test.cpp)
 add_executable(nav_trace_test nav_trace_test.cpp)
 add_executable(nav_arms_test nav_arms_test.cpp)
 add_executable(nav_scrub_test nav_scrub_test.cpp)
+add_executable(nav_coef_train_worlds_test nav_coef_train_worlds_test.cpp)
 add_executable(input_trace_test input_trace_test.cpp)
 add_executable(nav_sim_world_agents_test nav_sim_world_agents_test.cpp)
 add_executable(physics_parity_test physics_parity_test.cpp)
 add_executable(physics_replay_test physics_replay.cpp) # plain main(); see ../CMakeLists.txt
 cvc_setup_physics_replay(physics_replay_test)
+add_executable(plant_gate_test plant_gate.cpp) # plain main(), as physics_replay_test
+cvc_setup_physics_replay(plant_gate_test)
 add_executable(world_identity_golden_test world_identity_golden_test.cpp) # plain main()
 cvc_setup_world_golden(world_identity_golden_test)
 add_executable(permissive_libs_test permissive_libs_test.cpp) # plain main(); see ../CMakeLists.txt
@@ -656,10 +659,12 @@ set(TEST_TARGETS
   nav_trace_test
   nav_arms_test
   nav_scrub_test
+  nav_coef_train_worlds_test
   input_trace_test
   nav_sim_world_agents_test
   physics_parity_test
   physics_replay_test
+  plant_gate_test
   world_identity_golden_test
   permissive_libs_test
   physics_pose_tracker_test
@@ -2954,6 +2959,12 @@ target_link_libraries(nav_scrub_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(nav_coef_train_worlds_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 target_link_libraries(input_trace_test
   PRIVATE
     cvc
@@ -3417,6 +3428,7 @@ target_compile_features(nav_binding_test PRIVATE cxx_std_17)
 target_compile_features(nav_trace_test PRIVATE cxx_std_17)
 target_compile_features(nav_arms_test PRIVATE cxx_std_20)
 target_compile_features(nav_scrub_test PRIVATE cxx_std_20)
+target_compile_features(nav_coef_train_worlds_test PRIVATE cxx_std_17)
 target_compile_features(input_trace_test PRIVATE cxx_std_17)
 target_compile_features(nav_sim_world_agents_test PRIVATE cxx_std_17)
 target_compile_features(physics_parity_test PRIVATE cxx_std_17)
@@ -3997,6 +4009,30 @@ set_tests_properties(state_exec_async_test_slice256 PROPERTIES ENVIRONMENT "CVC_
 add_test(NAME ariadne_runtime_test_slice256 COMMAND ariadne_runtime_test)
 set_tests_properties(ariadne_runtime_test_slice256 PROPERTIES ENVIRONMENT "CVC_EXEC_SLICE_STEPS=256"
                                                               RUN_SERIAL TRUE)
+# Threaded Stage 3's S3c (S3.md section 5; td 4.13, 7): the groups, router, exec_pool and Ariadne
+# runtime suites again, whole, with CVC_EXEC_FORCE_PROCESS_MOVE=1 (read as a pool is made): every
+# 10 pumps of a spawn group of a set of two or more, each movable ready process moves on to the
+# next group of its set. Results and step counts must not change (S3c's exit; no suite asserts
+# what depends on the schedule). The process half alone: CVC_EXEC_FORCE_MOVE, the group half (each
+# pump on another thread), defeats td 4.4's small-frame rule, which GR-9 and three exec_pool_test
+# cases assert. The groups and router suites each have a sentinel, S3cF_ForcedMovesHappenExactly-
+# UnderTheProcessKnob, which fails a leg where nothing moved (and a default run where something
+# did). exec_pool_test's PoolMove cases turn the trigger on themselves and skip their zero checks
+# under the variable, which also moves their unforced runs' children. ariadne_runtime_test's leg
+# moves nothing: Ariadne's spawn context has a hook, so its children are not movable (S3-Q5), and
+# the suite builds no set of its own; it checks only that the variable disturbs nothing.
+# Ariadne's RUN_SERIAL as its slice-256 leg's: its time caps count the wall clock. Plain CTest
+# legs: the sanitizer jobs run each binary once.
+add_test(NAME state_exec_groups_test_force_process_move COMMAND state_exec_groups_test)
+add_test(NAME state_exec_router_test_force_process_move COMMAND state_exec_router_test)
+add_test(NAME exec_pool_test_force_process_move COMMAND exec_pool_test)
+add_test(NAME ariadne_runtime_test_force_process_move COMMAND ariadne_runtime_test)
+set_tests_properties(state_exec_groups_test_force_process_move
+                     state_exec_router_test_force_process_move
+                     exec_pool_test_force_process_move
+                     ariadne_runtime_test_force_process_move
+                     PROPERTIES ENVIRONMENT "CVC_EXEC_FORCE_PROCESS_MOVE=1" TIMEOUT 1800)
+set_tests_properties(ariadne_runtime_test_force_process_move PROPERTIES RUN_SERIAL TRUE)
 cvc_discover_tests(async_lane_test)
 cvc_discover_tests(state_exec_scheduler_test)
 cvc_discover_tests(state_exec_locks_test)
@@ -4099,6 +4135,7 @@ cvc_discover_tests(nav_binding_test)
 cvc_discover_tests(nav_trace_test)
 cvc_discover_tests(nav_arms_test)
 cvc_discover_tests(nav_scrub_test)
+cvc_discover_tests(nav_coef_train_worlds_test)
 cvc_discover_tests(input_trace_test)
 cvc_discover_tests(nav_sim_world_agents_test)
 cvc_discover_tests(physics_parity_test)
@@ -4158,6 +4195,12 @@ set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS procedural_geometry_
 add_test(NAME physics_replay_test COMMAND physics_replay_test ${CVC_PHYSICS_REPLAY_TRACE})
 set_tests_properties(physics_replay_test PROPERTIES SKIP_RETURN_CODE 77)
 set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS physics_replay_test)
+# plant_gate_test (plain main()): each vehicle plant as a client runs it against the checked-in
+# trace: an `exact` kernel step for step, a `bounded` one within its bounds; every kernel prints
+# its drift ([plant-gate] lines). 77 is its skip when no kernel can run.
+add_test(NAME plant_gate_test COMMAND plant_gate_test ${CVC_PLANT_GATE_TRACE})
+set_tests_properties(plant_gate_test PROPERTIES SKIP_RETURN_CODE 77)
+set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS plant_gate_test)
 # world_identity_golden_test (plain main()): every spec in data/world_identity_golden.json makes
 # its recorded id and digests (docs/roadmap/WORLD_IDENTITY.md section 4.4).
 add_test(NAME world_identity_golden_test COMMAND world_identity_golden_test

@@ -237,6 +237,47 @@ message Pong {
   int64 wall_ns = 3;
 }
 
+// Relay byte streams (docs/roadmap/RELAY_STREAMS.md, X8): bytes one way, from an opener to one
+// other participant of a room, through the relay both are joined to, with credit the receiver
+// grants. The relay keys a stream by (opener's connection, stream_id), forwards each frame to the
+// other end, checks the credit, and closes a stream itself with a StreamClose. Link-level, like
+// media: never journaled, and not shard state.
+enum StreamCloseCode {
+  STREAM_CLOSE_UNSPECIFIED = 0;
+  STREAM_CLOSE_DONE = 1;    // the opener sent everything (after its last StreamData)
+  STREAM_CLOSE_REFUSED = 2; // the receiver or the relay would not take it, or no first credit came
+  STREAM_CLOSE_FLOW = 3;    // StreamData past the credit
+  STREAM_CLOSE_GONE = 4;    // the other end's connection went
+  STREAM_CLOSE_LIMIT = 5;   // a relay limit: streams, opens a minute, window, chunk, queue
+  STREAM_CLOSE_ERROR = 6;   // anything else
+}
+
+message StreamOpen {
+  bytes stream_id = 1;    // 16 random bytes, the opener's
+  string room = 2;        // the room both ends are joined to
+  string to_pid = 3;      // the receiver
+  string from_pid = 4;    // the opener: set by the relay, a client's value is ignored
+  bytes meta = 5;         // the application's, opaque to the relay; at most 4 KiB
+  uint32 max_chunk = 6;   // the largest StreamData.bytes the opener sends; at most the relay's
+}
+
+message StreamCredit {
+  bytes stream_id = 1;
+  uint64 bytes = 2; // how many more bytes the receiver will take
+}
+
+message StreamData {
+  bytes stream_id = 1;
+  uint64 seq = 2;   // from 0, one more each frame
+  bytes bytes = 3;  // at most the stream's max_chunk
+}
+
+message StreamClose {
+  bytes stream_id = 1;
+  StreamCloseCode code = 2;
+  string reason = 3; // at most 200 bytes
+}
+
 // Single bidirectional frame envelope. Both client and server write
 // frames; same-cluster routing happens above this layer.
 message Frame {
@@ -254,6 +295,10 @@ message Frame {
     Pong pong = 11;
     DeviceProof device_proof = 12;
     PoseSnapshot pose_snapshot = 13;
+    StreamOpen stream_open = 14;
+    StreamCredit stream_credit = 15;
+    StreamData stream_data = 16;
+    StreamClose stream_close = 17;
   }
 }
 

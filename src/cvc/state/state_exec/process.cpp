@@ -265,6 +265,12 @@ std::optional<std::chrono::steady_clock::time_point> deadline_of(const process &
 struct timer_later {
   template <class T> bool operator()(const T &a, const T &b) const { return a.at > b.at; }
 };
+// Room for `n` more elements, so the pushes that follow allocate nothing. Geometric, as a push's
+// own growth is, so making room before each push stays amortized O(1).
+template <class V> void room_for(V &v, std::size_t n = 1) {
+  if (v.capacity() - v.size() < n)
+    v.reserve(std::max({v.size() + n, 2 * v.size(), std::size_t{8}}));
+}
 } // namespace
 
 process_table::process_table(bool by_priority) : by_priority_(by_priority) {
@@ -280,9 +286,19 @@ const process_ptr &process_table::insert(process_ptr p) {
   if (const auto old = map_.find(proc.pid); old != map_.end())
     assert(is_finished(old->second->status) && "process_table: insert replaces a live pid");
 #endif
+  // What it allocates, first, so a bad_alloc leaves the table as it was (skeptic1 N-2's guarantee
+  // for insert_ordered's append path, now insert's own): room for the slot, after the compaction
+  // a full run queue needs; what update() puts the process in (make_room). The map's node comes
+  // last: its insertion changes nothing when it fails, and nothing after it allocates. (The map
+  // took the process first before, so a failure after left it there with no slot, or with a slot
+  // or a wait position one past the end of its vector.)
+  const bool live = !is_finished(proc.status);
+  if (live)
+    room_for_slot();
+  make_room(proc);
   const auto [it, inserted] = map_.insert_or_assign(proc.pid, std::move(p));
   (void)inserted;
-  if (!is_finished(proc.status))
+  if (live)
     assign_slot(proc, &it->second);
   update(proc); // moves the generation
   return it->second;
@@ -352,20 +368,8 @@ const process_ptr &process_table::insert_ordered(process_ptr p, int *rr_index) {
   for (std::size_t s = slots_.size(); s-- > 0 && !last;)
     last = slots_[s];
   if (!last || (*last)->pid < proc.pid) {
-    // What insert allocates, first (skeptic1 N-2), so a failure leaves the table as it was and
-    // insert then allocates nothing past its map node: room for the slot, the trees at the size
-    // a compaction gives them, the map's bucket; the compaction itself (which may drop an empty
-    // level) before the newcomer's level.
-    const std::uint32_t live = static_cast<std::uint32_t>(slots_.size()) - dead_;
-    const std::uint32_t cap = cap_for(live + 1);
-    slots_.reserve(slots_.size() + 1);
-    for (level &l : levels_)
-      l.fen.reserve(static_cast<std::size_t>(cap) + 1);
-    map_.reserve(map_.size() + 1);
-    if (slots_.size() >= cap_)
-      regrow();
-    if (runnable)
-      level_for(key, true);
+    // insert allocates first, so a failure leaves the table as it was (skeptic1 N-2's guarantee,
+    // insert's own now; a failure after the index is read leaves it naming the same next pick).
     if (level *best = rr_index && runnable ? first_nonempty() : nullptr; best && best->key == key) {
       const int n = static_cast<int>(best->count);
       *rr_index = *rr_index >= 0 && *rr_index < n ? *rr_index : *rr_index % n;
@@ -377,10 +381,10 @@ const process_ptr &process_table::insert_ordered(process_ptr p, int *rr_index) {
   if (const auto old = map_.find(proc.pid); old != map_.end())
     assert(is_finished(old->second->status) && "process_table: insert_ordered replaces a live pid");
 #endif
-  // What can fail to allocate first, so a failure leaves the table as it was: the newcomer's level,
-  // room for its slot, the trees at their new size, the map's node.
-  if (runnable)
-    level_for(key, true);
+  // What can fail to allocate first, so a failure leaves the table as it was: what update() puts
+  // the newcomer in (its level, a channel's bucket, room among the waiters, timers and watchers:
+  // make_room), room for its slot, the trees at their new size, the map's node.
+  make_room(proc);
   const std::uint32_t live = static_cast<std::uint32_t>(slots_.size()) - dead_;
   const std::uint32_t cap = cap_for(live + 1);
   slots_.reserve(slots_.size() + 1);
@@ -411,6 +415,9 @@ void process_table::update(process &p) {
   // S2-Q9: every status change but ready <-> running (set_status), and every priority change (a
   // set-priority, a relevel), comes through here, so a publisher rebuilds its rows only when this
   // moved. One that changed nothing a row shows moves it too: a rebuild costs nothing wrong.
+  // What it may allocate comes first (make_room), so a bad_alloc leaves every index as it was;
+  // nothing below allocates. (Its caller changed p's fields first, and puts them back.)
+  const std::uint32_t recv_into = make_room(p);
   ++generation_;
   process::table_entry &e = p.table;
   const bool finished = is_finished(p.status);
@@ -461,9 +468,9 @@ void process_table::update(process &p) {
   if (e.recv_bucket != none && (!receiving || buckets_[e.recv_bucket].path != *p.recv_path))
     remove_receiver(p);
   if (receiving && e.recv_bucket == none)
-    add_receiver(p);
+    add_receiver(p, recv_into);
 
-  // Frame waiters.
+  // Frame waiters (make_room made room for a push, here and in the timers and watchers).
   const bool awaiting = waiting && p.awaiting_frame;
   if (awaiting && e.await_pos == none) {
     e.await_pos = static_cast<std::uint32_t>(awaiting_.size());
@@ -503,6 +510,44 @@ void process_table::update(process &p) {
     watchers_.pop_back();
     e.watch_pos = none;
   }
+}
+
+std::uint32_t process_table::make_room(const process &p) {
+  // As update() reads p's fields. Room first (no reader sees it), then what is made: the level,
+  // then the channel's bucket, the last that can fail.
+  const process::table_entry &e = p.table;
+  const bool finished = is_finished(p.status);
+  const bool waiting = p.status == process_status::waiting;
+  if (waiting && p.awaiting_frame && e.await_pos == none)
+    room_for(awaiting_);
+  if (const std::optional<clock::time_point> d = deadline_of(p);
+      d && (!e.timer || e.timer_at != *d))
+    room_for(heap_);
+  if (!finished && !p.watch_handlers.empty() && e.watch_pos == none)
+    room_for(watchers_);
+  if (!finished && runnable_status(p.status) && !e.frozen) {
+    const int key = level_key(p);
+    if (!e.queued || e.level != key)
+      level_for(key, true); // made empty if new: a level with nothing queued, as regrow drops
+  }
+  if (waiting && p.recv_path &&
+      (e.recv_bucket == none || buckets_[e.recv_bucket].path != *p.recv_path))
+    return receiver_bucket(*p.recv_path);
+  return none;
+}
+
+void process_table::room_for_slot() {
+  if (slots_.size() >= cap_) {
+    // A full run queue is compacted first. regrow allocates nothing once its trees have room for
+    // the size it gives them (it may drop an empty level; the newcomer's is made after it).
+    const std::uint32_t live = static_cast<std::uint32_t>(slots_.size()) - dead_;
+    const std::size_t tree = static_cast<std::size_t>(cap_for(live)) + 1;
+    for (level &l : levels_)
+      l.fen.reserve(tree);
+    regrow();
+  }
+  if (slots_.size() == slots_.capacity())
+    slots_.reserve(cap_); // the size the next compaction comes at (cap_ > size after a regrow)
 }
 
 // --- Run queue -------------------------------------------------------------
@@ -563,8 +608,8 @@ void process_table::fen_add(level &l, std::uint32_t slot, std::int32_t delta) {
 }
 
 void process_table::assign_slot(process &p, const process_ptr *pp) {
-  if (slots_.size() >= cap_)
-    regrow();
+  // Its caller made room (room_for_slot): this allocates nothing.
+  assert(slots_.size() < cap_ && slots_.size() < slots_.capacity());
   p.table.slot = static_cast<std::uint32_t>(slots_.size());
   slots_.push_back(pp);
 }
@@ -681,20 +726,42 @@ const process_ptr *process_table::pick_first() {
 
 // --- Receivers -------------------------------------------------------------
 
-void process_table::add_receiver(process &p) {
-  const auto [it, inserted] = bucket_of_.try_emplace(*p.recv_path, none);
-  if (inserted) {
-    if (free_buckets_.empty()) {
-      it->second = static_cast<std::uint32_t>(buckets_.size());
-      buckets_.emplace_back();
-    } else {
-      it->second = free_buckets_.back();
-      free_buckets_.pop_back();
-    }
-    buckets_[it->second].path = *p.recv_path;
+std::uint32_t process_table::receiver_bucket(const std::string &path) {
+  if (const auto it = bucket_of_.find(path); it != bucket_of_.end()) {
+    room_for(buckets_[it->second].procs);
+    return it->second;
   }
-  bucket &b = buckets_[it->second];
-  p.table.recv_bucket = it->second;
+  // A new channel: a free bucket, or one past the end, with room for a receiver; the bucket's name
+  // copied; then the map's entry, whose insertion changes nothing when it fails; nothing after it
+  // allocates. (The map's entry came first before, so a failure after left it naming no bucket.)
+  // free_buckets_ keeps room for every bucket, so freeing one (free_bucket) allocates nothing.
+  std::string name = path;
+  const bool reuse = !free_buckets_.empty();
+  const auto bi = reuse ? free_buckets_.back() : static_cast<std::uint32_t>(buckets_.size());
+  bucket made;
+  if (reuse) {
+    room_for(buckets_[bi].procs); // a free bucket's: nobody's
+  } else {
+    room_for(buckets_);
+    if (free_buckets_.capacity() < buckets_.capacity())
+      free_buckets_.reserve(buckets_.capacity());
+    room_for(made.procs);
+  }
+  bucket_of_.emplace(path, bi);
+  if (reuse) {
+    buckets_[bi].path = std::move(name);
+    free_buckets_.pop_back();
+  } else {
+    made.path = std::move(name);
+    buckets_.push_back(std::move(made));
+  }
+  return bi;
+}
+
+void process_table::add_receiver(process &p, std::uint32_t bi) {
+  // Into the bucket make_room found or made, with room for it: this allocates nothing.
+  bucket &b = buckets_[bi];
+  p.table.recv_bucket = bi;
   p.table.recv_pos = static_cast<std::uint32_t>(b.procs.size());
   b.procs.push_back(&p);
   ++receiving_;
@@ -718,7 +785,7 @@ void process_table::free_bucket(std::uint32_t bi) {
   bucket &b = buckets_[bi];
   bucket_of_.erase(b.path);
   b.path.clear();
-  free_buckets_.push_back(bi);
+  free_buckets_.push_back(bi); // within the room receiver_bucket keeps
 }
 
 void process_table::take_receivers(const std::string &path, std::vector<process *> &out) {
@@ -727,6 +794,9 @@ void process_table::take_receivers(const std::string &path, std::vector<process 
     return;
   const std::uint32_t bi = it->second;
   bucket &b = buckets_[bi];
+  // Room in `out` first, so a bad_alloc hands over none of them (it handed over some before, out
+  // of the bucket by their entries while the bucket still held them).
+  room_for(out, b.procs.size());
   for (process *p : b.procs) {
     p->table.recv_bucket = none;
     p->table.recv_pos = none;
@@ -738,6 +808,7 @@ void process_table::take_receivers(const std::string &path, std::vector<process 
 }
 
 void process_table::take_awaiting(std::vector<process *> &out) {
+  room_for(out, awaiting_.size()); // first, as take_receivers
   for (process *p : awaiting_) {
     p->table.await_pos = none;
     out.push_back(p);
@@ -779,11 +850,25 @@ std::size_t process_table::wake_due(clock::time_point now, std::vector<process *
   std::size_t woken = 0;
   while (!heap_.empty() && heap_.front().at <= now) {
     const timer_entry t = heap_.front();
+    process *const q = timer_live(t) ? find(t.pid) : nullptr;
+    if (q && q->status == process_status::waiting) {
+      // What its wake may allocate, before its entry leaves the heap and the process changes, so
+      // a bad_alloc leaves it waiting, still due: the level a woken process is queued at, room in
+      // `lock_expired`. (Before, it was left with its timer spent and its wait ended, out of the
+      // run queue, or its lock deadline gone and handed to nobody.)
+      const bool wakes = (q->wake_time && now >= *q->wake_time) ||
+                         (q->recv_path && q->recv_deadline && now >= *q->recv_deadline);
+      if (wakes && !q->table.frozen)
+        level_for(level_key(*q), true);
+      else if (!wakes && q->lock_waiting && q->lock_deadline && now >= *q->lock_deadline &&
+               lock_expired)
+        room_for(*lock_expired);
+    }
     std::pop_heap(heap_.begin(), heap_.end(), timer_later{});
     heap_.pop_back();
-    if (!timer_live(t))
+    if (!q)
       continue;
-    process &p = *find(t.pid);
+    process &p = *q;
     p.table.timer = false; // this entry is spent; update() pushes another if one is needed
     --timed_;
     if (p.status == process_status::waiting && p.wake_time && now >= *p.wake_time) {
@@ -817,6 +902,8 @@ std::size_t process_table::wake_due(clock::time_point now, std::vector<process *
 }
 
 void process_table::take_lock_expired(std::vector<process *> &out) {
+  // Room first, as take_receivers: what it hands over is what lock_expired_ counts.
+  room_for(out, lock_expired_);
   for (const auto &[pid, pp] : map_) {
     process &p = *pp;
     if (!p.lock_expired_pending)

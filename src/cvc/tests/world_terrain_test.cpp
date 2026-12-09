@@ -11,6 +11,8 @@
 
 // The terrain_source seam: the gridded relief, rasterizing any source, the .npy reader and a DEM.
 
+#include "temp_path.h"
+
 #include <cmath>
 #include <cstdio>
 #include <cvc/world/grid.h>
@@ -37,9 +39,7 @@ raster_heightfield ramp() {
   return raster_heightfield(3, 4, 0.0, 0.0, 30.0, 20.0, std::move(h));
 }
 
-std::string temp_path(const char *name) {
-  return (std::filesystem::temp_directory_path() / name).string();
-}
+std::string temp_path(const char *name) { return cvc_test::process_temp_path(name).string(); }
 
 } // namespace
 

@@ -883,8 +883,17 @@ conference::room_world_on world_on_of(const SceneWorld &world) {
        on.world.empty() ? world.generated_nodes() : world.world_nodes(on.world)) {
     conference::room_generated_world g;
     g.node = node;
-    if (world.generated_params(node, g.params))
+    if (world.generated_params(node, g.params)) {
+      // Its identity (GB5 part 2): a client makes the spec's world and checks its digest.
+      g.id = world.world_id(node);
+      if (!g.id.empty()) {
+        g.spec = cvc::world::world_spec_json(world.world_spec(node));
+        const cvc::world::world_digest_result d = world.world_digest(node);
+        g.digest = d.digest;
+        g.layers = d.layers;
+      }
       on.generated.push_back(std::move(g));
+    }
   }
   // Each water node's sea, its last keyframe (OW5q): a client's replica makes the same sea.
   for (const std::string &node : world.water_nodes()) {
@@ -938,8 +947,21 @@ void world_replica::follow(cvc::app &app, const std::string &room) {
   std::vector<std::string> warnings;
   if (!on.world.empty() && on.world != _world->world_on())
     _world->set_world(on.world, &warnings);
-  for (const conference::room_generated_world &g : on.generated)
-    _world->follow_generated(g.node, g.params, &warnings);
+  // Each generated world by its spec when the relay sends one (GB5 part 2), else by its params.
+  for (const conference::room_generated_world &g : on.generated) {
+    std::optional<cvc::world::world_spec> spec;
+    if (!g.spec.empty())
+      try {
+        spec = cvc::world::world_spec_from_json(g.spec);
+      } catch (const std::exception &e) {
+        warnings.push_back("world_replica: " + g.node + "'s spec: " + e.what());
+      }
+    if (spec)
+      _world->follow_generated(g.node, *spec, &warnings);
+    else
+      _world->follow_generated(g.node, g.params, &warnings);
+  }
+  _relay_worlds = on.generated;
   // The relay's storms (OW5q): its events and storm-wind peak; the air is made again at the sync.
   for (const conference::room_weather &x : on.weathers)
     if (_world->follow_weather(x.node, x.events, x.gust, x.gust_from)) {
@@ -980,6 +1002,8 @@ void world_replica::pump(cvc::app &app, const std::string &room, const cvc::worl
     _world.reset();
     _nodes.clear();
     _drawn.clear();
+    _relay_worlds.clear();
+    _verify.clear();
     _taken.clear();
     _statics.clear();
     _water.clear();
@@ -1062,6 +1086,7 @@ void world_replica::pump(cvc::app &app, const std::string &room, const cvc::worl
     _world->sync(*clock, &warnings);
   else
     _world->sync(&warnings);
+  check_worlds(app); // the worlds made against the relay's
   // Ready once every generated world has its colliders (its terrain is the ground); the statics
   // again whenever the world on or a node's colliders change.
   // A water node's colliders are its field, not statics: a new sea is the water alone (OW5q).
@@ -1098,6 +1123,23 @@ void world_replica::pump(cvc::app &app, const std::string &room, const cvc::worl
   _sea_from = 0;
   _ready = true;
   refresh_ground();
+}
+
+void world_replica::check_worlds(cvc::app &app) {
+  for (const conference::room_generated_world &g : _relay_worlds) {
+    const GeneratedWorldIdentity *mine = _world->generated_identity(g.node);
+    if (!mine)
+      continue;
+    const std::string now = verify_generated_world(g, *mine, false);
+    std::string &had = _verify[g.node];
+    if (now == had)
+      continue;
+    had = now;
+    for (const SceneNode &n : _drawn)
+      if (n.id == g.node && n.type == "generated_world")
+        cvc::state::instance(app)(resolve_bind(kReplicaPrefix, node_key(n, "world.verify")))
+            .value(now);
+  }
 }
 
 void world_replica::refresh_ground() {

@@ -13,6 +13,8 @@
 // on a model of their own). Without CVC_WITH_MUJOCO only the first test runs (the constructor
 // refuses); the rest skip.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -146,7 +148,8 @@ TEST(MujocoRobot, LoadsTheGo2OnAHeightField) {
 // triangle gives. The other diagonal would be centimetres off on these cells.
 TEST(MujocoRobot, TerrainIsTheHeightFieldsTriangles) {
   NEED_MUJOCO();
-  const std::string xml = ::testing::TempDir() + "/cvc_mujoco_ball.xml";
+  cvc_test::TempFiles files;
+  const std::string xml = files.add("cvc_mujoco_ball.xml").string();
   {
     std::ofstream f(xml);
     f << "<mujoco><option timestep='0.002'/><worldbody>"
@@ -446,11 +449,12 @@ TEST(MujocoRobot, RefusesWhatItCannotBuild) {
 
 namespace {
 
-// Written per test (named after it), so tests run in parallel (ctest -j) never share the file.
+// Written per test (named after it) and per process, so tests run in parallel (ctest -j), and two
+// copies of the binary, never share the file.
 std::string wind_model() {
   const ::testing::TestInfo *info = ::testing::UnitTest::GetInstance()->current_test_info();
-  const std::string p = ::testing::TempDir() + "cvc_mujoco_wind_" +
-                        (info ? std::string(info->name()) : std::string("model")) + ".xml";
+  const std::string name = info ? info->name() : "model";
+  const std::string p = cvc_test::process_temp_path("cvc_mujoco_wind_" + name + ".xml").string();
   {
     std::ofstream f(p, std::ios::binary);
     f << R"(<mujoco model="wind_test">

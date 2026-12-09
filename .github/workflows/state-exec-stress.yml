@@ -6,7 +6,11 @@ name: state_exec stress (nightly)
 # for no loss, no duplicate, no hang and no crash. ci.yml's sanitizer legs run its short form on
 # every PR. This workflow runs, in each of two builds, gcc's TSan and Release:
 #   - ST-1's long form (CVC_EXEC_STRESS_MINUTES=10);
-#   - ST-2 over 1000 CVC_EXEC_FUZZ seeds (CVC_EXEC_STRESS_SEEDS=1000).
+#   - ST-2 over 1000 CVC_EXEC_FUZZ seeds (CVC_EXEC_STRESS_SEEDS=1000);
+#   - ST-4's soak (threaded Stage 3's S3c; td 8.8, S3.md sections 4 and 5): Ariadne-shaped frames
+#     over four isolated documents, with document churn, isolated children and forced moves, for
+#     an hour in Release and 10 minutes under TSan (CVC_EXEC_STRESS_MINUTES=60 and 10), its
+#     registries, ingress queues, directory, owner gates and spawn sets back at their baseline.
 # Each run sets one of the two variables, so the binary's other cases run at their short size
 # beside it.
 #
@@ -38,23 +42,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # timeout: the job's minutes; st1 and st2: each run's. The rest is the deps and the build
-        # (about 25 minutes under TSan, which also runs the programs several times slower). ST-2's
-        # time is 1000 times a seed's, which the short form's few seeds show: tune st2 from the
-        # first runs.
+        # timeout: the job's minutes; st1, st2 and st4: each run's. The rest is the deps and the
+        # build (about 25 minutes under TSan, which also runs the programs several times slower).
+        # ST-2's time is 1000 times a seed's, which the short form's few seeds show: tune st2 from
+        # the first runs. st4_minutes: ST-4's soak (td 8.8: an hour; its TSan form 10 minutes),
+        # st4 that and its teardown's checks. The TSan job is at the hosted runners' 360.
         include:
           - lane: tsan
             flags: -fsanitize=thread
             build_type: RelWithDebInfo
-            timeout: 330
+            timeout: 360
             st1: 45
             st2: 240
+            st4_minutes: 10
+            st4: 25
           - lane: release
             flags: ''
             build_type: Release
-            timeout: 150
+            timeout: 240
             st1: 30
             st2: 90
+            st4_minutes: 60
+            st4: 80
     env:
       # ci.yml's sanitizer legs' TSan options and a report's first line (run.sh's), with their
       # suppressions file.
@@ -159,6 +168,26 @@ jobs:
           echo "| ST-2 (CVC_EXEC_STRESS_SEEDS=1000) | $st | $reports |" >> "$GITHUB_STEP_SUMMARY"
           if [ "$st" -ne 0 ] || [ "$reports" -ne 0 ]; then
             echo "::error::ST-2: exit $st, $reports sanitizer report(s) (the stress-${{ matrix.lane }}-logs artifact)"
+            exit 1
+          fi
+
+      # ST-4 (threaded Stage 3's S3c) takes ST-1's knob for its soak's minutes. A filter matching
+      # no case passes in gtest, so the run must show ST-4's own OK line.
+      - name: ST-4, ${{ matrix.st4_minutes }} minutes
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: ${{ matrix.st4 }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p stress-logs
+          log=stress-logs/st4.log
+          CVC_EXEC_STRESS_MINUTES=${{ matrix.st4_minutes }} build/bin/state_exec_stress_test --gtest_filter='*ST04*' 2>&1 | tee "$log"
+          st=${PIPESTATUS[0]}
+          reports=$(grep -cE "$SAN_REPORT" "$log" || true)
+          ran=$(grep -cE 'OK \] [A-Za-z0-9_/]*\.ST04' "$log" || true)
+          echo "| ST-4 (CVC_EXEC_STRESS_MINUTES=${{ matrix.st4_minutes }}) | $st | $reports |" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$st" -ne 0 ] || [ "$reports" -ne 0 ] || [ "$ran" -eq 0 ]; then
+            echo "::error::ST-4: exit $st, $reports sanitizer report(s), $ran ST-4 case(s) passed (the stress-${{ matrix.lane }}-logs artifact)"
             exit 1
           fi
 

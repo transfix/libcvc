@@ -4,7 +4,7 @@
 # The Ariadne shell (cvc://components/shell.ari, docs/roadmap/ARIADNE_SHELL.md SH1) on a real
 # terminal: `ari run --backend BACKEND` in a 160x40 tmux pane, on CATALOG (shell_apps.json) with
 # `--open counter,json_feed`, the component library at COMPONENTS.
-#   1. The bar is the shell's own, Apps, Settings and Windows: the two applications it opened at
+#   1. The bar is the shell's own, Apps, Settings, Help and Windows: the two applications it opened at
 #      start are submenus of Apps, not titles of the bar (app_menus: Apps, ARIADNE_SHELL.md 4.9,
 #      SH19; ARIADNE.md §6.8, §5.25).
 #   2. The JSON feed's window draws its title (the windows overlap, so the Counter's may be under
@@ -58,7 +58,7 @@ wait_for "★" || fail "the Counter application never started (its tray icon)"
 bar=$(screen | head -n 1)
 # The titles, before the tray at the right end: the shell's three, and no application's.
 titles=$(sed -E 's/ {3,}.*//; s/^ +//' <<<"$bar")
-[ "$titles" = "Apps  Settings  Windows" ] || fail "the bar's titles are not Apps  Settings  Windows: '$titles'"
+[ "$titles" = "Apps  Settings  Help  Windows" ] || fail "the bar's titles are not Apps  Settings  Help  Windows: '$titles'"
 echo "ari run --backend $backend: the shell's bar reads $titles"
 
 # The feed's window (the windows overlap: the Counter's may be under it, so its text is not

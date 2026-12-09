@@ -1,0 +1,192 @@
+# Relay byte streams and their end-to-end encryption (X8, X9)
+
+Status: PROPOSED, nothing built. Asked for by sublevels' D20 F3 (cy-pca/sublevels docs/FILES.md
+§3 "libcvc", P5 §6.5): moving file bytes between two Ariadne clients in a room, native or browser,
+through the relay. The relay carries ciphertext and never holds a key. The named sections below
+are the parts of libcvc this builds on, as they stand on master 285540984.
+
+## 0. What is asked
+
+1. **X8, a byte stream from one participant to another**, opened by either client through the
+   relay it is joined to, addressed by room and participant id, with backpressure, so that a slow
+   receiver slows its sender instead of growing a queue on the relay or losing bytes.
+2. **X9, end-to-end encryption of that stream**, in native and browser clients alike, keyed by the
+   two clients' device keys, so the relay (and so the hub that runs it) sees only sizes and timing.
+3. **A host hook** that lets the relay's program (arisrvx) admit or refuse each stream, and count
+   its bytes, without seeing its contents.
+
+Not asked: multicast, unreliable delivery, or resuming one stream across a reconnect. A transfer
+that breaks is resumed by opening a new stream at an offset (§1.6); the application knows the
+offset (sublevels asks for TTH-addressed ranges, checked by the Tiger tree).
+
+## 1. X8: relay byte streams
+
+### 1.1 What exists, and what is missing
+
+- **The transport.** `cvc.transport.v1.Frame` (proto/state_transport.proto) over relay-ws (one binary
+  WS message per Frame) and gRPC. The WS read cap is 64 MiB a message.
+- **Addressing.** A client is a pid in `conf.rooms.<room>.participants.<pid>`, bound to its
+  connection (room_write_gate.h, `--bind-writes`). Only the relay can unicast
+  (`send_message_to` / `send_message_to_holder`, state_transport.h). A client's own-path message
+  with ttl > 0 goes to every other connection; there is no client-to-client addressing. Chat DMs
+  (`{"op":"post","to":<pid>}`, room_chat.h) are the one participant-addressed flow, relayed and
+  capped at 2000 B.
+- **Room-calls** go client to relay only, with results capped at 1 MiB (`--call-result-max`) and
+  8 calls in flight per principal. ARIADNE_SCRIPTING_HOSTS.md §6.5.5 says "anything bigger belongs
+  behind HTTP".
+- **Backpressure.** Relay writes are synchronous under each connection's `write_mu`, with no send
+  queue. Mutations and broadcasts are skipped for a receiver more than 2 MB behind, and media and
+  poses are dropped. A write blocked for more than 3 s closes the connection (`kWriteStallNs`).
+  None of this suits a byte stream, which must neither drop nor stall the relay.
+- **Planned elsewhere:** ARIADNE_RESIDENT_GUESTS.md "Channels and streams: each side pays" (a
+  window of 8 chunks, a send into a full window refused) and CONFERENCE_SHARING.md SH2a (a
+  priority send queue on WS). X8 should share their queue and window where they meet.
+
+### 1.2 Frames
+
+Four new members of `Frame`'s oneof:
+
+| Frame | Fields | Sent by |
+|---|---|---|
+| `StreamOpen` | `stream_id` (16 random bytes, the opener's), `room`, `to_pid`, `from_pid` (set by the relay; a client's value is ignored), `meta` (opaque bytes, at most 4 KiB), `max_chunk` | the opener; forwarded to `to_pid` |
+| `StreamCredit` | `stream_id`, `bytes` (more the receiver will take) | the receiver; forwarded to the opener |
+| `StreamData` | `stream_id`, `seq` (from 0), `bytes` (at most `max_chunk`, at most 256 KiB) | the opener; forwarded to the receiver |
+| `StreamClose` | `stream_id`, `code` (`done`, `refused`, `flow`, `gone`, `limit`, `error`), `reason` (at most 200 B) | either end, or the relay |
+
+- A stream carries bytes one way, opener to receiver. A request-and-answer is two streams, or a
+  room-call and one stream (sublevels' case: the downloader asks by room-call, the holder opens).
+- The relay keys a stream by (opener's connection, `stream_id`), so ids from different clients
+  never collide.
+
+### 1.3 The relay
+
+- **Opening.** The relay forwards `StreamOpen` only when both pids are joined in `room` with live
+  holder connections, the opener is within its limits (§1.5), and the host hook admits it (§3).
+  Otherwise it answers `StreamClose` with `refused` or `limit`.
+- **Accepting.** The receiver accepts by sending a first `StreamCredit` (its window), or refuses with
+  `StreamClose refused`. An open stream with no credit after 30 s is closed `refused`.
+- **Credit.** The opener may have in flight at most the credit it was granted, less the bytes it has
+  sent. The relay checks this; `StreamData` past the credit closes the stream with `flow`. So the
+  bytes the relay holds for one stream are bounded by its window.
+- **Queues.** Stream frames go through a per-connection queue, drained by that connection's writer.
+  They are never skipped the way snapshots are, and never block the relay's other writes. A
+  receiver whose queued stream bytes pass a cap (§1.5) has its streams closed with `limit`, not its
+  connection.
+- **Teardown.** When either end's connection goes, the relay closes its streams and sends
+  `StreamClose gone` to the other end. A `done` close from the opener follows its last `StreamData`.
+- **Order.** Frames of one stream arrive in order; `seq` lets a receiver check that.
+
+### 1.4 Windows and chunks
+
+- The receiver chooses its window. Suggested defaults: 1 MiB initial credit, topped up as the
+  application consumes, so that about 1 MiB is in flight; chunks of 64 KiB.
+- These keep a stream polite next to the room's poses, audio and chat on the same connection. The
+  priority queue of SH2a would put stream frames below control, poses and audio.
+
+### 1.5 Limits (relay flags, with arisrvx able to lower them per principal)
+
+| Limit | Suggested |
+|---|---|
+| Open streams per connection, each way | 8 |
+| Window a receiver may grant per stream | 4 MiB |
+| Queued stream bytes per receiving connection | 16 MiB |
+| Opens per connection per minute | 60 |
+| Bytes per second per sender, all its streams | off (the host may set it) |
+
+### 1.6 Resume
+
+None in the stream. A broken stream closes `gone` or `error`. The application opens a new one at
+the offset it needs, carried in `meta`.
+
+### 1.7 In the client: Ariadne verbs
+
+| Verb | Does |
+|---|---|
+| `(room-stream-open pid meta)` | Opens a stream to `pid` in the joined room. Returns a handle once the receiver's first credit arrives, or an error (`refused`, `limit`, `gone`). |
+| `(room-stream-send h bytes)` | Sends within credit. Returns how many bytes were taken (0 when the window is full), so callers can wait for `room-stream-writable`. |
+| `(room-stream-writable h)` | An event when credit returns. |
+| `(room-stream-close h code)` | Closes. |
+| `(on-room-stream (lambda (h from-pid meta) ...))` | Offers an incoming stream. The handler accepts with `(room-stream-accept h window)` or refuses with `(room-stream-close h "refused")`. |
+| `(room-stream-read h)` / `on-room-stream-data` | Takes bytes, granting credit as they are taken. |
+| `(room-stream-file-send h file-handle offset length)` | Sends a range of a picked or host-held file (`FileSource::read`, files.h) without bringing it into the program. |
+
+They work the same in arigl and arigl-web. In the browser the bytes go over the same relay-ws
+connection, and reading a picked file is asynchronous, as `http-upload`'s is.
+
+## 2. X9: stream end-to-end encryption
+
+### 2.1 What exists
+
+- **libsodium** is linked in every build, wasm and wasm-mt included (static `libsodium.a`). E2EE.md
+  and `cvc::net::E2eeStore` reproduce TX.WTF's X3DH and Double Ratchet. `crypto_secretstream` isn't
+  used anywhere yet. The E2EE store doesn't open in a browser, but X9 needs no stored keys beyond the
+  device key.
+- **Device keys** (state_device_key.h): Ed25519 per relay, derived with HMAC, pinned by the relay on
+  first use, proven at join (`DeviceProof`), and present in wasm through `CVC_DEVICE_KEY`. Today the
+  relay checks them but publishes them nowhere a peer can read.
+
+### 2.2 What X9 adds
+
+1. **The relay publishes each verified device key**, at
+   `conf.rooms.<room>.participants.<pid>.device.key` (32 bytes, base64), written by the relay after
+   `DeviceProof` passes and read-only to clients.
+2. **A handshake in the first frames.**
+   - Each end makes an ephemeral X25519 key (`crypto_kx_keypair`). It signs `"cvc-x9-v1" ‖ stream_id ‖
+     role ‖ own pid ‖ peer pid ‖ ephemeral public key` with its device key.
+   - The opener's signed key rides in `StreamOpen.meta`'s X9 part. The receiver's rides in a field
+     of its first `StreamCredit`.
+   - Each end checks the other's signature against the published device key of that pid. A
+     mismatch closes the stream with `error`.
+3. **Keys and the stream cipher.**
+   - `crypto_kx_client_session_keys` (opener) and `crypto_kx_server_session_keys` (receiver) give
+     one key per direction. The opener's key encrypts the data with
+     `crypto_secretstream_xchacha20poly1305`.
+   - The secretstream header is the first 24 bytes of `StreamData` seq 0. The last chunk carries
+     `TAG_FINAL`, so a stream cut short is detected and never taken as complete.
+   - Each `StreamData` holds one secretstream message, so `max_chunk` counts plaintext plus 17
+     bytes.
+   - `StreamOpen.meta` carries only what must be plain: the X9 handshake, and an optional admission
+     tag for the host hook (§3). The application's own meta (for sublevels, the TTH and the range)
+     goes as the first encrypted message.
+4. **Forward secrecy per stream:** ephemeral keys, dropped at close.
+
+### 2.3 Trust, and its limit
+
+- The device keys are attested by the relay, which checked each `DeviceProof` and pins keys per
+  device id. That protects against anyone who can read relay traffic or logs, and against a relay
+  that is only curious.
+- A relay that lies, publishing its own key for a pid, can sit in the middle. The defence is to
+  compare: each end can show a short fingerprint of both device keys for the users to compare
+  (`(room-stream-fingerprint h)`).
+- The later fix is a key directory that doesn't depend on the relay: account-level keys that sign
+  device keys, as in ARIADNE_WORLDS.md §13. X9 must leave room for that: the signature covers the
+  device key, so a directory can vouch for it later without changing the stream.
+- For sublevels, the relay is the hub, so its operator could do this. sublevels documents it as
+  such: end-to-end against everyone but an actively malicious hub, unless the users compare
+  fingerprints.
+
+## 3. The host hook (arisrvx)
+
+`@stream_admit(from_principal, from_pid, to_pid, tag)`. `tag` is the plain admission tag in
+`StreamOpen.meta` (§2.2), if the application put one there. sublevels puts the offer id from its
+`sublevels.files.offer` room-call there, so the hub admits only streams it set up.
+The hook returns allow or deny, and may set a byte-rate cap. On close the relay calls
+`@stream_closed(stream_id, from_pid, to_pid, bytes, code)` for analytics.
+
+## 4. Phases
+
+1. **X8a:** the four frames, the relay's forwarding, credit checking and per-connection queue on WS
+   and gRPC, and the limits. Tests: two clients in a room stream 100 MiB with a slow receiver, and the
+   relay's memory stays within the window; a close on disconnect; refusals.
+2. **X8b:** the Ariadne verbs in arigl and arigl-web, and `room-stream-file-send`.
+3. **X9a:** publishing device keys, the handshake, secretstream, and the fingerprint. Tests: a relay
+   that swaps a key is caught, and a truncated stream is caught.
+4. **X8c:** the arisrvx hooks (§3).
+
+## 5. Open questions
+
+- **Q1:** the window and chunk defaults (§1.4), to be measured on catx and in browsers.
+- **Q2:** whether stream frames share SH2a's priority queue from the start, or X8a adds its own
+  queue and SH2a merges them later.
+- **Q3, decided (Joe, 2026-12-08):** X9 ships with relay-attested device keys and fingerprints. The
+  key directory (ARIADNE_WORLDS §13) comes later, without changing the stream format (§2.3).

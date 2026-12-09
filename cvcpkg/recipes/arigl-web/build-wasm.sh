@@ -148,6 +148,10 @@ install -m 644 "$BIN/arigl.js" "$BIN/arigl.wasm" "$BIN/arigl-web.js" "$BIN/arigl
 # The mic and speaker's AudioWorklets (cvc/media/web_audio.h): a page without the file loads the
 # copy compiled in, unless its Content-Security-Policy forbids a blob: script.
 install -m 644 "$BIN/cvc-audio-worklet.js" "$WEB/"
+# The media cache's picture decoder (cvc/ariadne/media.h), for arigl.js and ari's pages: the
+# browser decodes their pictures off the page's thread. A page without the file decodes them with
+# stb, on its thread.
+install -m 644 "$BIN/cvc-image-worker.js" "$WEB/"
 install -m 644 "$BIN/arigl-web.html" "$WEB/index.html"
 for p in ${ARI_PAGES[@]+"${ARI_PAGES[@]}"}; do
   install -m 644 "$BIN/$p.html" "$BIN/$p.js" "$BIN/$p.wasm" "$WEB/"
