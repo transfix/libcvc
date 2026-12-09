@@ -2483,8 +2483,8 @@ identity is its `id:`, else its label. §8.4 (`windows:`) gives where a window o
 - **Place.** `pos:` is `[x, y]` in px from the work area's top-left, below a main menu bar: where
   the window first opens.
 - **Size.** `size:` is `[w, h]`, or `{hint, min, max}`, each axis an extent; a percent is of the
-  view. A window with no size fits its content each frame, within `min:` and `max:`. Content that
-  does not fit scrolls.
+  view. A window with no size fits its content each frame, within `min:` and `max:`, until the user
+  resizes it: then it keeps the size they gave it. Content that does not fit scrolls.
 - **Geometry.** The window's place and size, as the backend reports them, persist at
   `tree.<id>.geometry`, and seed the window when it is next drawn, so a place the user gives it
   holds. While it is maximized they are not written.
@@ -3080,6 +3080,13 @@ One grid: a header row of `columns:` over `rows:` rows of `cells:`.
   the document does, in `on:`.
 - `resizable:` (default true) lets the user drag the column seams; the widths persist at
   `tree.<id>.columns`, as a resizable grid's (`group:`). `borders:` is a layout's.
+- `fill: true` makes the table take the rest of its window. Across, its px columns are their
+  widths at the least and share the width past them in proportion to those widths (unless the
+  table has `"N%"` columns, which take the spare width as they do anyway). Down, in a window with a
+  height of its own, its rows' area runs down to what the window draws after it. The reader
+  writes how many rows fit there to `tree.<id>.fit` (an int; 0 in a window that fits its content,
+  which has no room past the table's), so a document can page by it. In a window that fits its
+  content the table is drawn as without `fill:`.
 - `<id>` is its `id:`, else its label, else one made from its place in the tree.
 - Its own `on_click:`, `on_hover:` and `tooltip:` do nothing: they belong on its cells.
 - **Selection:** `select:` is `none` (the default), `single` or `multi` (`multiple` the same; a

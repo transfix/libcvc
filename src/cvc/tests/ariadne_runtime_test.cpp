@@ -146,6 +146,8 @@ struct MockBackend : Backend {
   std::vector<std::string> grid_ids; // the id the core gave each begin_grid, in walk order
   bool begin_grid(const Layout &L, const char *id) override {
     rec(std::string("begin_grid:cols=") + std::to_string(L.col_widths.size()));
+    if (L.fill)
+      rec("begin_grid:fill");
     grid_ids.push_back(id ? id : "");
     return true;
   }
@@ -247,6 +249,8 @@ struct MockBackend : Backend {
     rec("seed_grid_columns");
   }
   std::vector<float> grid_columns() const override { return grid_columns_ret; }
+  int grid_fit_rows_ret = -1; // Layout::fill: the rows that fit, as a backend measures them
+  int grid_fit_rows() const override { return grid_fit_rows_ret; }
   std::string click_toggle; // simulate the user clicking the menu item with this label
   int click_toggle_skip = 0;                // ... passing over this many items of that label first
   std::map<std::string, bool> toggle_shown; // label -> the tick it was drawn with
@@ -3183,6 +3187,38 @@ TEST(AriadneTable, ColumnWidthsPersistUnderItsId) {
   ASSERT_TRUE(mb.seeded_columns_called);
   EXPECT_EQ(mb.seeded_columns, (std::vector<float>{90.0f, 100.0f, 0.0f}));
   EXPECT_EQ(state_value(app, "tree.t.columns"), "64,230,0");
+}
+
+// fill: true reaches the backend as Layout::fill, and after the grid closes the rows that fit, as
+// the backend measured them, are written to tree.<id>.fit: nothing while it has not measured
+// (-1), 0 in a window that fits its content. A table without fill: writes no count.
+TEST(AriadneTable, FillWritesTheRowsThatFit) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  Widget t = sample_table();
+  t.layout.fill = true;
+  rt.set_root(group({t}));
+  rt.render();
+  EXPECT_TRUE(mb.saw("begin_grid:fill"));
+  EXPECT_EQ(state_value(app, "tree.t.fit"), "") << "not measured yet: nothing";
+  mb.grid_fit_rows_ret = 7;
+  rt.render();
+  EXPECT_EQ(state_value(app, "tree.t.fit"), "7");
+  mb.grid_fit_rows_ret = 0;
+  rt.render();
+  EXPECT_EQ(state_value(app, "tree.t.fit"), "0") << "a window that fits its content";
+
+  cvc::app app2;
+  Runtime rt2(app2, "");
+  MockBackend mb2;
+  rt2.set_backend(&mb2);
+  mb2.grid_fit_rows_ret = 5;
+  rt2.set_root(group({sample_table()}));
+  rt2.render();
+  EXPECT_FALSE(mb2.saw("begin_grid:fill"));
+  EXPECT_EQ(state_value(app2, "tree.t.fit"), "") << "no fill: no count";
 }
 
 // rows: is a count as repeat: takes it (here an expression), and a table that is itself repeated
