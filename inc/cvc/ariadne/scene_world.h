@@ -331,6 +331,11 @@ public:
   // now. The next follow() anchors on the clock again (sim.restart resets the clock to tick 0).
   // Problems warn, naming the node.
   void restart(std::vector<std::string> *warnings = nullptr);
+  // ... at another clock QUANTUM (a world's rate changed while it runs, ARIADNE_WORLDS.md section
+  // 18.9): each physics step the same whole number of quanta as build() made it, now of QUANTUM,
+  // and the vehicles' navigator tick again the whole steps nearest its 0.06 s. QUANTUM <= 0 keeps
+  // the world's own.
+  void restart(std::vector<std::string> *warnings, double quantum);
 
   // The telemetry, all of it, written now (as a frame that steps at the telemetry rate does).
   void publish_stats();

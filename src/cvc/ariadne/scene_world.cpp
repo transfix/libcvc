@@ -647,6 +647,7 @@ struct SceneWorld::impl {
   // How the world was built, for restart(): its config, its materials in order, and each body in
   // the order build() made it (a node's own, or a tracked node's colliders: its index).
   ph::world_config cfg;
+  double quanta_per_step = 1.0; // the clock's quanta in each physics step (cfg.fixed_dt's)
   std::vector<ph::material> materials;
   struct entry {
     int tracked = -1; // a tracked node's index, or -1 for a node's own body
@@ -892,6 +893,7 @@ std::unique_ptr<SceneWorld> SceneWorld::build(
   try {
     out->_impl->world = std::make_unique<ph::world>(cfg);
     out->_impl->cfg = cfg;
+    out->_impl->quanta_per_step = steps;
   } catch (const std::exception &e) {
     warn(warnings, std::string("ari: physics: ") + e.what());
     return nullptr;
@@ -1124,6 +1126,12 @@ std::unique_ptr<SceneWorld> SceneWorld::build(
     }
   }
   return out;
+}
+
+void SceneWorld::restart(std::vector<std::string> *warnings, double quantum) {
+  if (quantum > 0.0)
+    _impl->cfg.fixed_dt = _impl->quanta_per_step * quantum;
+  restart(warnings);
 }
 
 void SceneWorld::restart(std::vector<std::string> *warnings) {

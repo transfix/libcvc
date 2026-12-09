@@ -14566,6 +14566,66 @@ TEST(AriadneWorldVehicles, AnArchetypeHasNavigatorSettingsOfItsOwn) {
   EXPECT_GT(s_at, hi.reach) << "the scout arrived farther out than a Humvee may: " << s_at;
 }
 
+// A world's rate changed while it runs (ARIADNE_WORLDS.md section 18.9, server.sim-hz):
+// restart_world_at puts the clock on the new quantum and rebuilds the world on it: each physics
+// step the same whole number of quanta, and the navigators' tick the whole steps nearest 0.06 s
+// (7 at 120 Hz, 4 at 60); the vehicles back at their starts. Back at 120 Hz it is as it was.
+TEST(AriadneOneWorld, AWorldRestartsAtANewRate) {
+  REQUIRE_YAML();
+  const fs::path path = write_doc("rate_restart", R"(requires: [scene.physics]
+world:
+  vehicles:
+    archetypes:
+      v: { plant: kinematic, vehicle: humvee, controllers: [nav@1, none] }
+    start:
+      - { archetype: v, count: 4, name: v }
+scene:
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [80, 80, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)");
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(path.string());
+  art.drain();
+  SceneWorld *w = art.scene_world();
+  ASSERT_NE(w, nullptr);
+  ASSERT_NE(w->vehicles(), nullptr);
+  art.set_world_external(true); // this test steps it
+  // A navigator tick on the clock (QUANTA of it), after which kinematics() reports.
+  const auto step = [&](int quanta) {
+    app.world_clock().advance_ticks(static_cast<std::uint64_t>(quanta));
+    w->follow(app.world_clock());
+  };
+  const auto tick_steps = [&]() -> int { // the first vehicle's navigator tick, in physics steps
+    const std::vector<entity_info> es = w->vehicles()->entities();
+    kinematic_drive k;
+    return !es.empty() && w->vehicles()->kinematics(es[0].id, k) ? k.tick_steps : -1;
+  };
+  const double q120 = app.world_clock().fixed_dt();
+  EXPECT_DOUBLE_EQ(q120, cvc::kSimQuantum);
+  step(cvc::kSimTickQuanta);
+  EXPECT_EQ(tick_steps(), cvc::kSimTickQuanta);
+  ASSERT_TRUE(art.restart_world_at(60.0));
+  EXPECT_DOUBLE_EQ(app.world_clock().fixed_dt(), 1.0 / 60.0);
+  EXPECT_EQ(app.world_clock().tick(), 0u);
+  EXPECT_DOUBLE_EQ(w->world().config().fixed_dt, 1.0 / 60.0);
+  step(4);
+  EXPECT_EQ(tick_steps(), 4) << "4/60 s, the policies' 0.06 s";
+  EXPECT_EQ(w->vehicles()->size(), 4u) << "back at their starts";
+  EXPECT_FALSE(art.restart_world_at(59.5)) << "not a world's rate";
+  EXPECT_DOUBLE_EQ(app.world_clock().fixed_dt(), 1.0 / 60.0) << "left as it was";
+  ASSERT_TRUE(art.restart_world_at(120.0));
+  EXPECT_DOUBLE_EQ(w->world().config().fixed_dt, cvc::kSimQuantum);
+  step(cvc::kSimTickQuanta);
+  EXPECT_EQ(tick_steps(), cvc::kSimTickQuanta);
+}
+
 // ── The relay's world by its identity (WORLD_IDENTITY.md section 6, GB5 part 2) ─────────────────
 
 TEST(AriadneWorldIdentity, WorldOnCarriesEachWorldsIdentity) {

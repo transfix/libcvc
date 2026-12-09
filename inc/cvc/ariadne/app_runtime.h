@@ -421,6 +421,12 @@ public:
   // Problems warn (take_warnings). False when there was no world to rebuild (the clock and the
   // counter still restart).
   bool restart_world();
+  // The same at another rate (HZ, a world's rate; ARIADNE_WORLDS.md section 18.9): the world clock
+  // put on HZ's quantum (sim_clock_config, keeping its speed; at tick 0), then the world rebuilt
+  // on it (SceneWorld::restart at that quantum: its physics steps and the vehicles' navigator tick
+  // whole quanta of it). False for a rate that is not a world's (the world is left as it was), or
+  // no world to rebuild.
+  bool restart_world_at(double hz);
   // Pause or run the scene's clock through its pause key (<prefix>.sim.paused by default), as a
   // document's pause button does. Paused, it runs only the steps step_world asks for, so N
   // requests run the same N steps however fast the host drains (a gym, a test). Nothing happens

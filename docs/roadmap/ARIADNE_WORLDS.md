@@ -1591,7 +1591,7 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
 | OW5 | **Started** (2026-11-21, OW5a: the room's vehicles as kinematic boxes in the client's world; OW5b: the vehicle it drives predicted, on the kinematic plant; OW5c: the statics from the world document; OW5d: the dynamic plant predicted; OW5e: the dynamic4w plant predicted; OW5f: the relay's world switch and generated worlds followed; OW5g: the prediction on the world's ground; OW5h: the relay's surfaces; OW5i: the jolt plant predicted; OW5j: boats predicted; OW5k: the relay's document from a world pack; OW5l: a sea's waves under a predicted boat; OW5m: a vehicle's attitude in its pose; OW5n: a vehicle's spin and steering in its pose; OW5o: the room's vehicles in the car a client drives; OW5p: the room's avatars in it, and the room in a dynamic plant's car; OW5q: a sea the relay's storms grow; OW5r: a sample corrects all of a vehicle's motion). **Clients build the same world,** others kinematic at their playout, their own entity predicted by its controller. | L |
 | OW6 | **Started** (2026-11-20, OW6a: keyboard and mouse; OW6b: gamepads; OW6c: avatars that are vehicles). **Getting in and out of vehicles,** and avatars that are vehicles. OW6a: control schemes per kind (walk, car, boat), the drive axes as shares, brake and reverse apart, the jump, the ask and the rule, the client's prompt and chase camera. OW6b: gamepads (sticks, triggers, buttons per scheme), and their bindings in the Controls window. OW6c: an avatar archetype may be a vehicle, picked beside the look; a first-person walk under mouse look. | M |
 | OW7 | **Started** (2026-11-22, first part: a drawn host's world in a local server-role holon on a thread of its own, `world_worker`, arigl `--world-thread`; OW7a: the gym in a local server-role holon, with people, from Python too, a person hit a person's; OW7b: the traffic world hosting people among its cars, measured; OW7c: cars brake for people; OW7d: scripted people step around cars, and the live check, arisrv hosting traffic.ari with arigl clients over gRPC and WebSocket; §18.2). **The demos in the holon:** grl-snam and grl-snam-dbg on a local server-role holon, then `arisrv` hosting the traffic world with clients walking among the cars. The local half, the demos on a local server-role holon, is planned in §18.11 (OW7e to OW7k). | M |
-| OW8 | **Built** (2026-11-21, first part). **A world's rate:** the relay chooses it (a scene's `clock: hz`, `arisrv --sim-hz`) and publishes it, and the clients build their holons at it (§18.9). The policies hold at 60 Hz's 4/60 s tick. Not yet: a change while the relay runs. | S |
+| OW8 | **Built** (2026-11-21, first part). **A world's rate:** the relay chooses it (a scene's `clock: hz`, `arisrv --sim-hz`) and publishes it, and the clients build their holons at it (§18.9). The policies hold at 60 Hz's 4/60 s tick. A change while the relay runs (`server.sim-hz`) built 2026-12-04. | S |
 | OW9 | **Built** (2026-11-26 to 28, §18.10; OW9a: the room's water in the client's avatar world, replayed by tick; OW9b: a person's density, floating head-out; OW9c: walker@2, wading, swimming, diving, getting out; OW9d: drawn lying forward, the dive key, a live check; OW9e: a client draws the relay's generated world and its sea, on the relay's keyframe and clock). **Water: wading and swimming.** Today an avatar floats like a cork on the relay and walks on the bed in a client's prediction. OW9a: the same water in the client's avatar world; OW9b: a person's density, floating head-out; OW9c: walker@2, wading slower by depth, swimming at a swimmer's pace and cost, diving, climbing out; OW9d: the swimmer drawn, its controls, the live check. | M |
 
 **Open:**
@@ -1798,12 +1798,38 @@ compute are an issue." So a world's rate is a knob: the relay picks it, and its 
   - the untrained default: 0.522, then 0.517.
 
   Both are within the seeds' noise. No retraining.
-- **Not yet:**
-  - A rate change while a relay runs. It is a restart: the clients follow the new run's section.
-    In place it would be a world restart under a new epoch (§6, #1076) that every holon rebuilds
-    on.
-  - The scene swarm (`scene_swarm`) runs its own plant host and tick at 1/120 s and needs the
-    120 Hz clock: a scene with a swarm and a rate of its own is not supported yet.
+- **Built (2026-12-04): a rate change while a relay runs.** An admin's `server.sim-hz HZ` (rcon;
+  answers `{hz, from, restarted}`, `restarted` false at the rate it runs at; a rate that is not a
+  world's is `invalid`) is applied at the relay's next pass. A holon's rate is fixed when it is
+  built, so the relay builds it again (arisrv holds it behind a pointer):
+  - every avatar carried on where it stands, at rest, with its archetype and its reserve
+    (`carry_participants`, `restore_participants`, `holon::set_reserve`); a driver comes back on
+    foot;
+  - the document's world restarted at the new rate (`AppRuntime::restart_world_at`,
+    `SceneWorld::restart(warnings, quantum)`): each physics step the same whole number of quanta,
+    the navigators' tick the whole steps nearest 0.06 s, the bodies and vehicles where the
+    document puts them, `sim.restarts` counting it;
+  - the new holon's clock carrying on from the old one's tick, so the pose stream, the tree's
+    poses and the clients' stamped intents stay in order (world time jumps, as `sim.restarts`
+    says);
+  - every viewer's pose stream restarted with a keyframe at the new cadences
+    (`room_pose_relay::restart`);
+  - the room's clock section rewritten, from which every client builds its holon again at the
+    new rate (`on_room_clock`, as for a relay restarted at another rate).
+
+  The relay logs `[arisrv] clock: 60 Hz (was 120; server.sim-hz): the world restarted, N avatar(s)
+  carried on, from tick T (ms)`. Tests: `AriadneOneWorld.AWorldRestartsAtANewRate`,
+  `HolonSyncTest.AServerHolonsParticipantsCarryIntoOneAtAnotherRate`,
+  `PoseStream.TheRelayRestartsEveryViewersStream`, ctest `arisrv_sim_hz`. Not yet: a document's own
+  verb for it, and a rate that outlives the relay (a restart takes `--sim-hz` or the document's
+  again); the area of interest's push interval still counts 120 Hz ticks.
+- **Built (2026-12-04): the scene swarm at its scene's rate.** `scene_swarm` keeps a clock on a
+  world's rate (a scene's `clock: hz`) instead of putting it on 1/120 s, builds its plant host on
+  that quantum (again when the scene's rate moves), and steps its navigator every
+  `sim_tick(quantum)` (4/60 s at 60 Hz). A clock on no world's rate still goes on 1/120 s. cvcGL
+  puts the scene's clock on its rate before its nodes are made, so a swarm in a scene without
+  physics gets it too. Tests: `AriadneSceneSwarm.StepsAtItsScenesRate`,
+  `AriadneSceneSwarm.AnOddClockGoesOnTheSuitesQuantum`.
 
 ### 18.10 Water: wading and swimming (OW9, designed 2026-11-26)
 
