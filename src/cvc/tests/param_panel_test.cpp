@@ -40,12 +40,14 @@
 #include <cvc/geometry/pocket_tunnel_params.h>
 #include <cvc/geometry/secondary_structures_params.h>
 #include <cvc/geometry/skeleton_params.h>
+#include <cvc/geometry/surface_curation_params.h>
 #include <cvc/geometry/tight_cocone_params.h>
 #include <cvc/geometry/tiler_params.h>
 #include <cvc/mol/blur.h>
 #include <cvc/mol/f2d.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/ses.h>
+#include <cvc/mol/skin.h>
 #include <cvc/mol/surface.h>
 #include <cvc/mol/view.h>
 #include <cvc/state/state.h>
@@ -194,6 +196,8 @@ std::vector<table_panel> shipped_panels() {
             "inc/cvc/geometry/pocket_tunnel_params.h", ""),
       PANEL(cvc::secondary_params, "secondary_structures", "secondary_structures",
             "Secondary structures", "inc/cvc/geometry/secondary_structures_params.h", ""),
+      PANEL(cvc::surface_curation_params, "surface_curation", "surface_curation",
+            "Surface curation", "inc/cvc/geometry/surface_curation_params.h", ""),
       PANEL(cvc::material_params, "material_classes", "materials", "Material classes",
             "inc/cvc/volume/material_classes.h", ""),
       PANEL(cvc::tight_cocone_params, "tight_cocone", "tight_cocone.params", "Tight Cocone",
@@ -208,6 +212,10 @@ std::vector<table_panel> shipped_panels() {
             "inc/cvc/mol/ses.h", ""),
       PANEL(cvc::mol::surface_params, "mol_surface", "mol_surface", "Molecular surface",
             "inc/cvc/mol/surface.h", ""),
+      PANEL(cvc::mol::skin_params, "mol_skin", "mol_skin", "Skin points from a surface",
+            "inc/cvc/mol/skin.h", ""),
+      PANEL(cvc::mol::populate_params, "mol_populate", "mol_populate", "Skin points on a grid",
+            "inc/cvc/mol/skin.h", ""),
       PANEL(cvc::mol::f2d_params, "mol_f2d", "mol_f2d", "F2Dock input", "inc/cvc/mol/f2d.h", ""),
       PANEL(cvc::mol::molecule_read_params, "molecule_read", "molecule_read", "Molecule reading",
             "inc/cvc/mol/molecule.h", ""),

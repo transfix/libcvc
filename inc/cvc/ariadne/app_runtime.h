@@ -70,6 +70,8 @@ public:
   cvc::app &app() const { return app_; }
   // The state prefix the document binds under.
   const std::string &prefix() const { return prefix_; }
+  // The document load() last loaded, as it was given ("" before one).
+  const std::string &document_path() const { return docPath_; }
 
   // A search dir for cvc:// component imports; forwarded to register_cvc_uri_handler on load().
   void add_component_path(const std::string &dir);

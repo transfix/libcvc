@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cvc/algo/det_math.h>
 #include <cvc/algo/distance_transform.h>
 #include <cvc/world/terrain_source.h>
 #include <cvc/world/water_bodies.h>
@@ -34,6 +35,8 @@
 
 namespace cvc {
 namespace world {
+
+namespace det = ::cvc::algo::det; // the same bits on every platform (det_math.h)
 
 namespace {
 
@@ -255,7 +258,7 @@ water_bodies build_water_bodies(std::vector<float> ground, const grid_spec &grid
   // The signed distance to the shore: the exact distance transform of the wet samples and of the
   // dry ones (cvc::algo, one pass for both), in metres, half a sample short (the shore lies between
   // a wet sample and its dry neighbour).
-  const double diag = std::hypot(grid.max_x - grid.min_x, grid.max_y - grid.min_y);
+  const double diag = det::hypot(grid.max_x - grid.min_x, grid.max_y - grid.min_y);
   const double half = 0.5 * cw;
   wb.shore_m.resize(n);
   if (wetCount == 0 || wetCount == n) {
@@ -287,7 +290,7 @@ water_bodies build_water_bodies(std::vector<float> ground, const grid_spec &grid
     wb.normal_x.assign(n, 0.0f);
     wb.normal_y.assign(n, 0.0f);
     for (std::size_t i = 0; i < n; ++i) {
-      const double len = std::hypot(gx[i], gy[i]);
+      const double len = det::hypot(gx[i], gy[i]);
       if (len > 1e-6 && std::isfinite(len)) {
         wb.normal_x[i] = float(gx[i] / len);
         wb.normal_y[i] = float(gy[i] / len);
@@ -301,7 +304,7 @@ water_bodies build_water_bodies(std::vector<float> ground, const grid_spec &grid
     for (int c = 0; c < cols; ++c) {
       const double sx = diff(wb.ground, rows, cols, r, c, true, cw),
                    sy = diff(wb.ground, rows, cols, r, c, false, ch);
-      const double s = std::hypot(sx, sy);
+      const double s = det::hypot(sx, sy);
       wb.slope[std::size_t(r) * cols + c] = std::isfinite(s) ? float(s) : 0.0f;
     }
   return wb;
@@ -444,7 +447,8 @@ void water_bodies_debug_rgb(const water_bodies &wb, double x, double y, double b
     if (id < 0) {
       // Dry land in greys: low ground dark, high ground light.
       const double above = wb.sample(wb.ground, x, y) - wb.sample(wb.level, x, y);
-      const double t = std::isfinite(above) ? 0.5 + 0.5 * std::tanh(above / 40.0) : 0.0;
+      const double g = std::tanh(above / 40.0); // libm: render only (a debug view)
+      const double t = std::isfinite(above) ? 0.5 + 0.5 * g : 0.0;
       col[0] = col[1] = col[2] = 0.30 + 0.45 * t;
     } else {
       static const double hue[4][3] = {{0.10, 0.30, 0.80},  // sea
@@ -456,7 +460,8 @@ void water_bodies_debug_rgb(const water_bodies &wb, double x, double y, double b
       // A shade of its own, so neighbouring bodies of a kind tell apart; darker with depth.
       const double shade = 0.75 + 0.5 * double(mix32(std::uint32_t(id) + 0x9e37u) & 0xffu) / 255.0;
       const double d = wb.sample(wb.depth, x, y);
-      const double deep = std::exp(-std::max(0.0, std::isfinite(d) ? d : 0.0) / 25.0);
+      const double dd = std::isfinite(d) ? std::max(0.0, d) : 0.0;
+      const double deep = std::exp(-dd / 25.0); // libm: render only (a debug view)
       for (int q = 0; q < 3; ++q)
         col[q] = h[q] * shade * (0.45 + 0.55 * deep);
     }

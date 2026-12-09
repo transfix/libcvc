@@ -18,6 +18,7 @@
 // (swarm_nodes.cpp), posed in 3-D from each entity's pose rather than yawed on the plane.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -40,6 +41,8 @@
 #include <cvc/lod/select.h>
 #include <cvc/physics/pose_tracker.h>
 #include <exception>
+#include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -122,6 +125,7 @@ struct member {
   bool located = false; // x, y, z known (promote ranks it)
   double m[16] = {};    // its pose (row-major), the last given
   double x = 0.0, y = 0.0, z = 0.0;
+  double length = 4.8, height = 1.5; // its chassis's, which an overlay's marks are sized by
 };
 
 // An archetype's draw in a layer: its rungs and its members.
@@ -140,6 +144,79 @@ struct bodies_layer {
   std::vector<arch_draw> archs;
   bool instancing = false; // more than its threshold: the rungs draw the unpromoted
   std::vector<std::pair<float, int>> score;
+};
+
+// The other layers (entity_view.h): marks over the bodies layers' entities, or over the rally
+// points the view is given, one mesh each.
+enum class overlay_kind { flags, trails, path, dots, goals, targets };
+
+bool overlay_kind_of(const std::string &s, overlay_kind &k) {
+  if (s == "flags")
+    k = overlay_kind::flags;
+  else if (s == "trails")
+    k = overlay_kind::trails;
+  else if (s == "path")
+    k = overlay_kind::path;
+  else if (s == "dots")
+    k = overlay_kind::dots;
+  else if (s == "goals")
+    k = overlay_kind::goals;
+  else if (s == "targets")
+    k = overlay_kind::targets;
+  else
+    return false;
+  return true;
+}
+
+// A number prop, or { bind: KEY, default: N }: the key's number, read each time it is drawn.
+struct live_num {
+  double value = 0.0;
+  std::string key; // resolved under the document's prefix; "" a plain number
+  double read(cvc::app *app) const {
+    return key.empty() || !app ? value : ari::read_or<double>(*app, key, value);
+  }
+};
+
+live_num live_num_of(const ari::Value *v, double def, const std::string &prefix) {
+  live_num n;
+  n.value = def;
+  if (!v)
+    return n;
+  if (v->is_map()) {
+    n.value = v->num("default", def);
+    if (const std::string key = v->str("bind"); !key.empty())
+      n.key = ari::resolve_bind(prefix, key);
+  } else {
+    n.value = v->as_double(def);
+  }
+  return n;
+}
+
+struct overlay_layer {
+  overlay_kind kind = overlay_kind::flags;
+  layer_spec spec; // its of:, its node (material:)
+  std::weak_ptr<GraphicsNode> group;
+  std::weak_ptr<GeometryNode> mesh;
+  // flags, trails, path, dots: its entities, each one's (layer, member) in the bodies layers.
+  std::vector<std::pair<int, int>> items;
+  // goals, targets: the rally points it takes.
+  std::vector<entity_goal> goals;
+  // flags, dots: one copy of the mark (a vehicle 1 m long), its points and triangles.
+  std::vector<double> tmpl;
+  std::vector<std::uint32_t> tris;
+  std::vector<double> xyz;
+  double size = 0.0, height = 0.0; // 0: from the vehicle's length
+  double lift = 200.0;
+  live_num width;
+  int segments = 12, every = 3;
+  long frames = 0;
+  // trails, path: each item's ring of segments (two points a segment), its next segment, and
+  // where it was last sampled (NaN before).
+  std::vector<double> ring;
+  std::vector<int> wr;
+  std::vector<double> last;
+  std::uint64_t followed = 0; // path: whose trail it draws (0 none)
+  bool ring_changed = false;
 };
 
 unsigned char u8(float c) {
@@ -201,6 +278,24 @@ layer_spec spec_of(const ari::SceneNode &n, std::vector<std::string> *warnings) 
   s.promote = std::max(0, static_cast<int>(p.num("promote", s.promote)));
   s.threshold = std::max(0, static_cast<int>(p.num("threshold", s.threshold)));
   return s;
+}
+
+overlay_layer overlay_of(overlay_kind k, const ari::SceneNode &n,
+                         const std::shared_ptr<GraphicsNode> &group, const std::string &prefix,
+                         std::vector<std::string> *warnings) {
+  overlay_layer o;
+  o.kind = k;
+  o.spec = spec_of(n, warnings);
+  o.group = group;
+  const ari::Value &p = n.props;
+  o.size = std::max(0.0, p.num("size", 0.0));
+  o.height = std::max(0.0, p.num("height", 0.0));
+  o.lift = p.num("lift", o.lift);
+  const bool path = k == overlay_kind::path;
+  o.segments = std::clamp(static_cast<int>(p.num("segments", path ? 1024 : 12)), 1, 4096);
+  o.every = std::max(1, static_cast<int>(p.num("every", 3)));
+  o.width = live_num_of(p.find("width"), path ? 3.0 : 1.5, prefix);
+  return o;
 }
 
 std::string rung_name(const layer_spec &s, const arch_draw &a, std::size_t k) {
@@ -485,6 +580,316 @@ struct entity_view::impl {
       r.xyz[o + 2] = pz;
     }
   }
+
+  // ── The other layers ───────────────────────────────────────────────────────────────────────
+
+  std::vector<overlay_layer> overlays;
+  std::vector<entity_goal> goals; // the rally points set_goals gave
+  cvc::app *app = nullptr;        // the scene's (a bound width's key)
+  std::uint64_t followed = 0;     // the first entity promote() was told is followed
+
+  member &member_at(const std::pair<int, int> &at) {
+    return layers[static_cast<std::size_t>(at.first)].members[static_cast<std::size_t>(at.second)];
+  }
+
+  // The length a layer's marks are sized by when it gives none: its first entity's, else a
+  // Humvee's.
+  double reference_length() const {
+    for (const bodies_layer &L : layers)
+      if (!L.members.empty())
+        return L.members.front().length;
+    return 4.8;
+  }
+
+  // A mesh child of an overlay's node: its colours its own; of material: the opacity, and the
+  // shadow (an overlay casts none unless its node says so).
+  std::shared_ptr<GeometryNode> overlay_mesh(overlay_layer &o, const cvc::geometry &g,
+                                             double ambient, double diffuse) {
+    std::shared_ptr<GraphicsNode> grp = o.group.lock();
+    if (!grp)
+      return nullptr;
+    const std::string name = o.spec.id + "_mesh";
+    if (std::shared_ptr<GraphicsNode> old = grp->findChildByName(name))
+      grp->removeGraphicsChild(old);
+    std::shared_ptr<GeometryNode> node = grp->createChild<GeometryNode>(name, g);
+    if (!node)
+      return nullptr;
+    node->setUseSingleColor(false);
+    node->setAmbient(ambient);
+    node->setDiffuse(diffuse);
+    const ari::SceneNode &n = o.spec.node;
+    if (n.has_opacity && n.opacity_bind.empty())
+      node->setOpacity(std::clamp(static_cast<double>(n.opacity), 0.0, 1.0));
+    node->setCastsShadow(n.has_casts_shadow && n.casts_shadow);
+    o.mesh = node;
+    return node;
+  }
+
+  // Line pairs for `items` copies of `segments` segments each, in rgb[3k] (or one colour).
+  static cvc::geometry ring_lines(std::size_t items, int segments, const std::vector<double> &rgb) {
+    cvc::geometry g;
+    for (std::size_t i = 0; i < items; ++i)
+      for (int s = 0; s < segments; ++s)
+        for (int e = 0; e < 2; ++e) {
+          const std::size_t v = (i * static_cast<std::size_t>(segments) + s) * 2 + e;
+          g.points().push_back({0.0, 0.0, 0.0});
+          const std::size_t c = rgb.size() >= 3 * (i + 1) ? 3 * i : 0;
+          g.colors().push_back({rgb[c], rgb[c + 1], rgb[c + 2]});
+          if (e == 1)
+            g.lines().push_back({static_cast<cvc::geometry::index_t>(v - 1),
+                                 static_cast<cvc::geometry::index_t>(v)});
+        }
+    return g;
+  }
+
+  // An overlay's mesh, for its items (or its rally points) as they are now.
+  void build_overlay(overlay_layer &o) {
+    o.xyz.clear();
+    o.ring.clear();
+    o.wr.clear();
+    o.last.clear();
+    o.frames = 0;
+    o.mesh.reset();
+    if (std::shared_ptr<GraphicsNode> grp = o.group.lock()) // the last mesh goes, made or not
+      if (std::shared_ptr<GraphicsNode> old = grp->findChildByName(o.spec.id + "_mesh"))
+        grp->removeGraphicsChild(old);
+    const double lref = reference_length();
+    switch (o.kind) {
+    case overlay_kind::flags:
+    case overlay_kind::dots: {
+      if (o.kind == overlay_kind::flags) {
+        // A pole on the vehicle's top and a flag at its head, flying to its left (a 1 m vehicle).
+        const double ph = 1.5, pr = 0.03, fw = 0.7, fh = 0.4;
+        o.tmpl = {-pr, -pr, 0.0,     pr,  -pr, 0.0,     pr,  pr,  0.0, -pr, pr,  0.0,
+                  -pr, -pr, ph,      pr,  -pr, ph,      pr,  pr,  ph,  -pr, pr,  ph,
+                  0.0, 0.0, ph - fh, 0.0, -fw, ph - fh, 0.0, -fw, ph,  0.0, 0.0, ph};
+        o.tris = {0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5,  0, 5,  4,  1, 2,  6, 1, 6,  5,
+                  2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7, 8, 9, 10, 8, 10, 11, 8, 10, 9, 8, 11, 10};
+      } else { // a pentagon of radius 1, flat
+        o.tmpl.clear();
+        for (int k = 0; k < 5; ++k) {
+          const double a = k * (2.0 * kPi / 5.0) - kPi / 2.0;
+          o.tmpl.insert(o.tmpl.end(), {std::cos(a), std::sin(a), 0.0});
+        }
+        o.tris = {0, 1, 2, 0, 2, 3, 0, 3, 4};
+      }
+      const std::size_t V = o.tmpl.size() / 3;
+      cvc::geometry g;
+      for (std::size_t i = 0; i < o.items.size(); ++i) {
+        const member &mb = member_at(o.items[i]);
+        const auto base = static_cast<cvc::geometry::index_t>(i * V);
+        for (std::size_t k = 0; k < V; ++k) {
+          g.points().push_back({0.0, 0.0, 0.0});
+          g.colors().push_back({mb.c1[0] / 255.0, mb.c1[1] / 255.0, mb.c1[2] / 255.0});
+        }
+        for (std::size_t t = 0; t + 2 < o.tris.size(); t += 3)
+          g.tris().push_back({base + o.tris[t], base + o.tris[t + 1], base + o.tris[t + 2]});
+      }
+      o.xyz.assign(o.items.size() * V * 3, 0.0);
+      if (!o.items.empty())
+        overlay_mesh(o, g, o.kind == overlay_kind::dots ? 1.0 : 0.6,
+                     o.kind == overlay_kind::dots ? 0.0 : 0.7);
+      break;
+    }
+    case overlay_kind::trails:
+    case overlay_kind::path: {
+      std::vector<double> rgb;
+      if (o.kind == overlay_kind::path) {
+        rgb = {1.0, 0.85, 0.10}; // yellow
+      } else {
+        for (const auto &at : o.items) { // each its colour, dimmed
+          const member &mb = member_at(at);
+          for (int k = 0; k < 3; ++k)
+            rgb.push_back(0.45 * mb.c1[k] / 255.0);
+        }
+      }
+      if (o.items.empty())
+        break;
+      o.ring.assign(o.items.size() * static_cast<std::size_t>(o.segments) * 6, 0.0);
+      o.wr.assign(o.items.size(), 0);
+      o.last.assign(o.items.size() * 3, std::numeric_limits<double>::quiet_NaN());
+      if (std::shared_ptr<GeometryNode> nd =
+              overlay_mesh(o, ring_lines(o.items.size(), o.segments, rgb), 1.0, 0.0)) {
+        nd->setRenderMode(GeometryRenderMode::LINES);
+        nd->setLineWidth(o.width.read(app));
+        nd->setDepthOffset(o.kind == overlay_kind::path ? 2.0 : 1.0); // over the ground
+      }
+      break;
+    }
+    case overlay_kind::goals:
+    case overlay_kind::targets: {
+      o.goals.clear();
+      for (const entity_goal &gl : goals)
+        if (o.spec.of_kind == "all" || (o.spec.of_kind == "fleet" && gl.fleet == o.spec.of_value) ||
+            (o.spec.of_kind == "team" && std::to_string(gl.team) == o.spec.of_value))
+          o.goals.push_back(gl);
+      if (o.goals.empty())
+        break;
+      cvc::geometry g;
+      const auto add = [&g](double x, double y, double z, const double rgb[3]) {
+        g.points().push_back({x, y, z});
+        g.colors().push_back({rgb[0], rgb[1], rgb[2]});
+      };
+      for (const entity_goal &gl : o.goals) {
+        const double rgb[3] = {gl.color[0], gl.color[1], gl.color[2]};
+        const auto base = static_cast<cvc::geometry::index_t>(g.points().size());
+        if (o.kind == overlay_kind::goals) {
+          // A tall beacon, its apex on the rally point.
+          const double w = o.size > 0.0 ? o.size : 2.0 * lref;
+          const double h = o.height > 0.0 ? o.height : 20.0 * lref;
+          add(gl.x, gl.y, gl.z, rgb);
+          add(gl.x - w, gl.y - w, gl.z + h, rgb);
+          add(gl.x + w, gl.y - w, gl.z + h, rgb);
+          add(gl.x + w, gl.y + w, gl.z + h, rgb);
+          add(gl.x - w, gl.y + w, gl.z + h, rgb);
+          static const std::uint32_t t[] = {0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1, 1, 3, 2, 1, 4, 3};
+          for (std::size_t k = 0; k < 18; k += 3)
+            g.tris().push_back({base + t[k], base + t[k + 1], base + t[k + 2]});
+        } else {
+          // A disc in its colour on a dark ring, high over everything.
+          const double r = o.size > 0.0 ? o.size : 7.0 * lref, z = gl.z + o.lift;
+          static const double dark[3] = {0.03, 0.04, 0.055};
+          const auto disc = [&](double rad, double zz, const double c[3]) {
+            const auto b = static_cast<cvc::geometry::index_t>(g.points().size());
+            add(gl.x, gl.y, zz, c);
+            const int seg = 24;
+            for (int k = 0; k < seg; ++k) {
+              const double a = 2.0 * kPi * k / seg;
+              add(gl.x + rad * std::cos(a), gl.y + rad * std::sin(a), zz, c);
+            }
+            for (int k = 0; k < seg; ++k)
+              g.tris().push_back({b, static_cast<cvc::geometry::index_t>(b + 1 + k),
+                                  static_cast<cvc::geometry::index_t>(b + 1 + (k + 1) % seg)});
+          };
+          disc(1.3 * r, z, dark);
+          disc(r, z + 0.5, rgb);
+        }
+      }
+      overlay_mesh(o, g, o.kind == overlay_kind::targets ? 1.0 : 0.5,
+                   o.kind == overlay_kind::targets ? 0.0 : 0.75);
+      break;
+    }
+    }
+  }
+
+  // Each overlay's items: the entities (in a bodies layer) its of: takes; the path's, the one
+  // followed.
+  void build_overlays(const std::vector<entity_draw_info> &entities) {
+    for (overlay_layer &o : overlays) {
+      o.items.clear();
+      if (o.kind == overlay_kind::path) {
+        o.followed = 0; // chosen again at the next draw
+      } else if (o.kind != overlay_kind::goals && o.kind != overlay_kind::targets) {
+        for (const entity_draw_info &e : entities)
+          if (const auto it = where.find(e.id); it != where.end() && o.spec.takes(e))
+            o.items.push_back(it->second);
+      }
+      build_overlay(o);
+    }
+  }
+
+  // Samples item k's trail now: a segment from where it was, a fresh trail after a jump.
+  void sample_trail(overlay_layer &o, std::size_t k) {
+    const member &mb = member_at(o.items[k]);
+    if (!mb.located)
+      return;
+    const double x = mb.x, y = mb.y, z = mb.z - 0.5 * mb.height + 0.35;
+    double *last = &o.last[3 * k];
+    double *ring = &o.ring[k * static_cast<std::size_t>(o.segments) * 6];
+    const double dx = x - last[0], dy = y - last[1];
+    if (std::isnan(last[0]) || dx * dx + dy * dy > 9.0 * mb.length * mb.length) {
+      for (int s = 0; s < 2 * o.segments; ++s) { // a fresh trail: every segment a point here
+        ring[3 * s] = x;
+        ring[3 * s + 1] = y;
+        ring[3 * s + 2] = z;
+      }
+    } else if (dx * dx + dy * dy > 1e-6) {
+      double *seg = ring + static_cast<std::size_t>(o.wr[k]) * 6;
+      std::copy(last, last + 3, seg);
+      seg[3] = x;
+      seg[4] = y;
+      seg[5] = z;
+      o.wr[k] = (o.wr[k] + 1) % o.segments;
+    } else {
+      return;
+    }
+    last[0] = x;
+    last[1] = y;
+    last[2] = z;
+    o.ring_changed = true;
+  }
+
+  // Each frame, after the poses: the marks where their entities are.
+  void draw_overlay(overlay_layer &o) {
+    if (o.kind == overlay_kind::path) { // the followed one's trail, started again on a change
+      const auto it = where.find(followed);
+      const std::uint64_t now = it == where.end() ? 0 : followed;
+      if (now != o.followed || (now && o.mesh.expired())) {
+        o.followed = now;
+        o.items.clear();
+        if (now)
+          o.items.push_back(it->second);
+        build_overlay(o);
+      }
+    }
+    std::shared_ptr<GeometryNode> nd = o.mesh.lock();
+    if (!nd)
+      return;
+    switch (o.kind) {
+    case overlay_kind::flags:
+    case overlay_kind::dots: {
+      const std::size_t V = o.tmpl.size() / 3;
+      bool moved = o.frames == 0;
+      for (const auto &at : o.items)
+        moved = moved || member_at(at).moved;
+      ++o.frames;
+      if (!moved)
+        break;
+      for (std::size_t i = 0; i < o.items.size(); ++i) {
+        const member &mb = member_at(o.items[i]);
+        const double yaw = mb.posed ? std::atan2(mb.m[4], mb.m[0]) : 0.0;
+        const double c = std::cos(yaw), s = std::sin(yaw);
+        double scale = 0.0, z0 = 0.0;
+        if (o.kind == overlay_kind::flags) {
+          scale = o.size > 0.0 ? o.size / 1.5 : mb.length;
+          z0 = mb.z + 0.5 * mb.height;
+        } else {
+          scale = o.size > 0.0 ? o.size : 6.0 * mb.length;
+          z0 = mb.z + o.lift;
+        }
+        if (!mb.located)
+          z0 = -1e6; // not placed yet: out of sight
+        for (std::size_t k = 0; k < V; ++k) {
+          const double lx = o.tmpl[3 * k] * scale, ly = o.tmpl[3 * k + 1] * scale,
+                       lz = o.tmpl[3 * k + 2] * scale;
+          const std::size_t p = (i * V + k) * 3;
+          o.xyz[p] = mb.x + c * lx - s * ly;
+          o.xyz[p + 1] = mb.y + s * lx + c * ly;
+          o.xyz[p + 2] = z0 + lz;
+        }
+      }
+      nd->updateVertices(o.xyz);
+      stats.marked += o.items.size();
+      break;
+    }
+    case overlay_kind::trails:
+    case overlay_kind::path:
+      nd->setLineWidth(o.width.read(app));
+      if (o.frames++ % o.every == 0)
+        for (std::size_t k = 0; k < o.items.size(); ++k)
+          sample_trail(o, k);
+      if (o.ring_changed) {
+        nd->updateVertices(o.ring);
+        o.ring_changed = false;
+      }
+      stats.marked += o.items.size();
+      break;
+    case overlay_kind::goals:
+    case overlay_kind::targets:
+      stats.marked += o.goals.size();
+      break;
+    }
+  }
 };
 
 entity_view::entity_view(std::string implicit_id) : _impl(std::make_unique<impl>()) {
@@ -493,13 +898,17 @@ entity_view::entity_view(std::string implicit_id) : _impl(std::make_unique<impl>
 entity_view::~entity_view() = default;
 
 bool entity_view::add_layer(const ari::SceneNode &node, const std::shared_ptr<GraphicsNode> &group,
-                            std::vector<std::string> *warnings) {
+                            std::vector<std::string> *warnings, const std::string &prefix) {
   const std::string kind = node.props.str("layer", "bodies");
   if (kind != "bodies") {
-    warn(warnings, "ari: entity_layer '" + node.id + "': no layer '" + kind +
-                       "' yet (bodies; flags, goals, trails, path, belief, dots, targets and "
-                       "follow are to come)");
-    return false;
+    overlay_kind k;
+    if (!overlay_kind_of(kind, k)) {
+      warn(warnings, "ari: entity_layer '" + node.id + "': no layer '" + kind +
+                         "' (bodies, flags, trails, path, dots, goals or targets)");
+      return false;
+    }
+    _impl->overlays.push_back(overlay_of(k, node, group, prefix, warnings));
+    return true; // a bodies layer still comes of set_entities when the document declares none
   }
   bodies_layer L;
   L.spec = spec_of(node, warnings);
@@ -600,12 +1009,19 @@ void entity_view::set_entities(SceneGraph &sg, vehicle_model_cache &models,
     m.x = e.position[0];
     m.y = e.position[1];
     m.z = e.position[2];
+    m.length = std::max(e.shape.length, e.fit_length);
+    m.height = e.shape.height;
     L.archs[static_cast<std::size_t>(ai)].members.push_back(static_cast<int>(L.members.size()));
     d.where[e.id] = {li, static_cast<int>(L.members.size())};
     L.members.push_back(m);
   }
   for (std::size_t li = 0; li < d.layers.size(); ++li) {
     bodies_layer &L = d.layers[li];
+    // Every member is posed, the rungs' or not: the other layers mark where each one is.
+    for (std::size_t mi = 0; mi < L.members.size(); ++mi) {
+      d.posed.push_back(L.members[mi].id);
+      d.posed_at.push_back({static_cast<int>(li), static_cast<int>(mi)});
+    }
     if (L.members.size() <= static_cast<std::size_t>(L.spec.threshold))
       continue; // each drawn as its own node
     std::shared_ptr<GraphicsNode> group = L.group.lock();
@@ -620,11 +1036,10 @@ void entity_view::set_entities(SceneGraph &sg, vehicle_model_cache &models,
     L.instancing = true;
     for (arch_draw &a : L.archs)
       make_rungs(app, L, a, looks[a.id == "default" ? std::string() : a.id].mesh, *group);
-    for (std::size_t mi = 0; mi < L.members.size(); ++mi) {
-      d.posed.push_back(L.members[mi].id);
-      d.posed_at.push_back({static_cast<int>(li), static_cast<int>(mi)});
-    }
   }
+  d.app = &app;
+  d.build_overlays(entities);
+  d.stats.overlays = d.overlays.size();
 }
 
 const std::vector<std::uint64_t> &entity_view::posed_ids() const { return _impl->posed; }
@@ -641,6 +1056,7 @@ bool entity_view::pending_settled(cvc::app &app, vehicle_model_cache &models) {
 
 void entity_view::promote(vtkRenderer *renderer, const std::set<std::uint64_t> &followed) {
   impl &d = *_impl;
+  d.followed = followed.empty() ? 0 : *followed.begin(); // whose trail a path layer draws
   d.camera(renderer);
   std::set<std::uint64_t> now;
   std::vector<std::pair<double, int>> near;
@@ -727,13 +1143,26 @@ void entity_view::draw() {
   impl &d = *_impl;
   d.stats.instanced = 0;
   d.stats.sent = 0;
-  for (bodies_layer &L : d.layers) {
+  d.stats.marked = 0;
+  for (bodies_layer &L : d.layers)
     if (L.instancing)
       for (arch_draw &a : L.archs)
         d.draw_arch(L, a);
+  for (overlay_layer &o : d.overlays) // before the moved flags clear: a still mark is not resent
+    d.draw_overlay(o);
+  for (bodies_layer &L : d.layers)
     for (member &m : L.members)
       m.moved = false;
-  }
+}
+
+void entity_view::set_goals(const std::vector<entity_goal> &goals) {
+  impl &d = *_impl;
+  if (goals == d.goals)
+    return;
+  d.goals = goals;
+  for (overlay_layer &o : d.overlays)
+    if (o.kind == overlay_kind::goals || o.kind == overlay_kind::targets)
+      d.build_overlay(o);
 }
 
 entity_view_stats entity_view::stats() const { return _impl->stats; }
@@ -748,6 +1177,8 @@ struct scene_entities {
   const void *binding = nullptr; // the physics binding the group is on
   physics_scene_binding::group_id group = 0;
   bool grouped = false;
+  // Each fleet's teams' colours (fleet, team), as its entities have them: the rally points' own.
+  std::map<std::pair<std::string, int>, std::array<float, 3>> team_colors;
 };
 
 namespace {
@@ -760,7 +1191,7 @@ std::shared_ptr<GraphicsNode> realize_entity_layer(SceneGraph &sg, const ari::Sc
   std::shared_ptr<GraphicsNode> group = parent ? parent->createChild(n.id) : sg.addGraphics(n.id);
   if (!group)
     return nullptr;
-  if (!out.entities->view->add_layer(n, group, warnings)) {
+  if (!out.entities->view->add_layer(n, group, warnings, out.bind_prefix)) {
     if (parent)
       parent->removeGraphicsChild(group);
     else
@@ -862,6 +1293,13 @@ void update_entity_view(RealizedScene &r, vtkRenderer *renderer) {
       view.pending_settled(*r.app, *r.vehicle_models)) {
     const std::vector<ari::entity_info> ents = v->entities();
     view.set_entities(*r.sg, *r.vehicle_models, world_entities(*v, ents));
+    se.team_colors.clear();
+    for (const ari::entity_info &e : ents)
+      if (!e.fleet.empty() && e.rally >= 0)
+        se.team_colors.emplace(std::make_pair(e.fleet, e.rally),
+                               std::array<float, 3>{static_cast<float>(e.spec.color[0]),
+                                                    static_cast<float>(e.spec.color[1]),
+                                                    static_cast<float>(e.spec.color[2])});
     if (se.grouped && se.binding == r.physics_binding.get())
       binding.unbind_group(se.group);
     se.grouped = false;
@@ -901,6 +1339,24 @@ void update_entity_view(RealizedScene &r, vtkRenderer *renderer) {
     }
   }
   view.promote(renderer, followed_entity_ids(*r.app, r.bind_prefix));
+  // The fleets' rally points, each frame (a dragged one moves at once): on the ground, in their
+  // teams' colours. The view remakes its goals layers only when they change.
+  std::vector<entity_goal> goals;
+  for (const std::string &fleet : v->fleets())
+    for (int t = 0; t < 4096; ++t) {
+      entity_goal g;
+      if (!v->rally(fleet, t, g.x, g.y))
+        break;
+      g.fleet = fleet;
+      g.team = t;
+      g.z = v->ground_height(g.x, g.y);
+      if (!std::isfinite(g.z))
+        g.z = 0.0;
+      if (const auto it = se.team_colors.find({fleet, t}); it != se.team_colors.end())
+        g.color = it->second;
+      goals.push_back(g);
+    }
+  view.set_goals(goals);
 }
 
 bool entity_drawn_as_node(const RealizedScene &r, std::uint64_t id) {

@@ -1,0 +1,65 @@
+# mol_skin_panel.ari — GENERATED from cvc::param_table<cvc::mol::skin_params> (inc/cvc/mol/skin.h)
+# by cvc::param_panel_ari (inc/cvc/core/param_panel.h). Do not edit: src/cvc/tests/param_panel_test.cpp
+# fails when it is not current, and writes it again when run with CVC_WRITE_PARAM_PANELS=1.
+#
+# One widget per field, in table order, bound to <keys>.<field>: the keys the table's
+# params_to_state and params_from_state read and seed (docs/PORT_PARAMETERS.md).
+#
+# Units:
+#   mol_skin_panel   a window: args keys, title, id; slots before and after the widgets
+#   mol_skin_params  the widgets alone, to include in a window of your own: args keys
+#
+# Args (every one has a default, so a bare include works):
+#   keys   the key root the fields sit under (default mol_skin)
+#   title  the window's title (default Skin points from a surface)
+#   id     the instance id: the window's geometry persists under tree.<id> (default mol_skin_panel)
+#
+# Use it:
+#     import: cvc://components/params/mol_skin_panel.ari
+#     windows:
+#       - include: mol_skin_panel
+#         args: { keys: mol_skin }
+#         slots:
+#           after:
+#             - button: Run
+#               on: ...
+
+units:
+  mol_skin_params:
+    args: { keys: "mol_skin" }
+    type: group
+    children:
+      - slider_float: "Probe radius"
+        bind: "{keys}.probe_radius"
+        lo: 0
+        hi: 11
+        range: key
+        fmt: "%g"
+        def: 1.1
+        tooltip: "probe_radius: how far past the surface a skin point sits, before the band (Å; 0 .. ); the table sets no other end, so the slider's is a guess"
+      - slider_float: "Band width"
+        bind: "{keys}.band_width"
+        lo: 0
+        hi: 6
+        range: key
+        fmt: "%g"
+        def: 0.6
+        tooltip: "band_width: the floating band: how much further out the skin points sit (Å; 0 .. ); the table sets no other end, so the slider's is a guess"
+      - slider_float: "Clash distance"
+        bind: "{keys}.clash_distance"
+        lo: 0
+        hi: 11
+        range: key
+        fmt: "%g"
+        def: 1.1
+        tooltip: "clash_distance: the least distance between two skin points (Å; 0 .. ); the table sets no other end, so the slider's is a guess"
+
+  mol_skin_panel:
+    args: { keys: "mol_skin", title: "Skin points from a surface", id: mol_skin_panel }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - slot: before
+      - include: mol_skin_params
+        args: { keys: "{keys}" }
+      - slot: after

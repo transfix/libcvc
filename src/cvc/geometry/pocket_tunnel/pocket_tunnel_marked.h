@@ -10,31 +10,22 @@
 
 // pocket_tunnel with Tight Cocone's marking given instead of computed, internal to libcvc: for
 // the legacy A/B (pocket_tunnel_test, tools/volrover-goldens), which runs the port's own stages
-// (S_max, the mouths, the output) on the legacy library's marking and compares them exactly.
-//
-// Tight Cocone's peeling is greedy: it starts at the first infinite cell it meets and walks in
-// facet order, so where its choices are close, the cells it marks outside depend on that order.
-// The legacy library's order is its cells' addresses (CGAL reports a facet from the cell at the
-// lower address), which differ from run to run of one process and between platforms; the port's
-// is tet_complex's, a spatial order. The surface-hugging pockets of a cell or two are where they
-// differ. Given the same marking, the stages after it are compared bit for bit.
+// (S_max, the mouths, the output) on the legacy library's marking and compares them exactly
+// (../cocone/marking.h says why the markings differ). The surface-hugging pockets of a cell or two
+// are where they do.
 
 #ifndef CVC_GEOMETRY_POCKET_TUNNEL_MARKED_H
 #define CVC_GEOMETRY_POCKET_TUNNEL_MARKED_H
 
+#include "../cocone/marking.h"
+
 #include <array>
 #include <cvc/geometry/pocket_tunnel.h>
-#include <set>
 #include <vector>
 
 namespace cvc::pocket_tunnel_detail {
 
-// Cells and facets by their corners' input indices, ascending (a duplicate point by its first
-// occurrence).
-struct marking {
-  std::set<std::array<int, 4>> outside; // the finite cells outside the surface
-  std::set<std::array<int, 3>> cocone;  // the finite facets on it (both sides flagged)
-};
+using marking = cocone::marking;
 
 // pocket_tunnel(points, params), with `given` in place of Tight Cocone's marking. A cell or facet
 // of `given` that is not in the triangulation of `points` is an error (pocket_tunnel_error).

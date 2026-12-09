@@ -100,6 +100,53 @@ std::vector<vehicle_desc> descs_of(const std::string &vehicle) {
   return out;
 }
 
+// What sim drives when a borrowed world's owner gives its step: the plant, with that step run in
+// each of sim's ticks, so the tick ends where it would on a world of the host's own. A Jolt preset
+// (nav_plant) drives its vehicles from command() and reads them back in advance(), so the world
+// steps before it; a dynamic model or a boat begins the tick under its new command in advance(),
+// so the world steps after it.
+class stepped_plant final : public cvc::nav::vehicle_plant {
+public:
+  stepped_plant(cvc::nav::vehicle_plant &p, std::function<void()> step, bool stepFirst)
+      : _p(p), _step(std::move(step)), _first(stepFirst) {}
+  cvc::nav::plant_kind kind() const override { return _p.kind(); }
+  cvc::nav::plant_medium medium() const override { return _p.medium(); }
+  void attach(int n, const cvc::nav::plant_state *start,
+              const cvc::world_units::normalized_frame &f, double dt) override {
+    _p.attach(n, start, f, dt);
+  }
+  cvc::nav::plant_state state(int i) const override { return _p.state(i); }
+  cvc::nav::plant_limits limits(int i) const override { return _p.limits(i); }
+  void command(int i, float steer, float accel) override { _p.command(i, steer, accel); }
+  void advance() override {
+    if (_first) {
+      _step();
+      _p.advance();
+    } else {
+      _p.advance();
+      _step();
+    }
+  }
+  int reference_substeps() const override { return _p.reference_substeps(); }
+  void report_drift(int i, const cvc::nav::drift_sample &d) override { _p.report_drift(i, d); }
+  double energy_step(int i) const override { return _p.energy_step(i); }
+  int static_contacts_step(int i) const override { return _p.static_contacts_step(i); }
+  bool tracks_energy() const override { return _p.tracks_energy(); }
+  cvc::nav::plant_sample sample(int i) const override { return _p.sample(i); }
+  bool tracks_samples() const override { return _p.tracks_samples(); }
+  cvc::nav::plant_modulation modulation() const override { return _p.modulation(); }
+  bool resizable() const override { return _p.resizable(); }
+  int add_vehicle(const cvc::nav::plant_state &start, int vehicle) override {
+    return _p.add_vehicle(start, vehicle);
+  }
+  void remove_vehicle(int i) override { _p.remove_vehicle(i); }
+
+private:
+  cvc::nav::vehicle_plant &_p;
+  std::function<void()> _step;
+  bool _first;
+};
+
 template <class T> void write_val(cvc::app &ctx, const std::string &path, const T &v) {
   try {
     cvc::state::instance(ctx)(path).value(v);
@@ -111,14 +158,9 @@ template <class T> void write_val(cvc::app &ctx, const std::string &path, const 
 
 plant_host::plant_host(plant_host_options options) : _o(std::move(options)) {}
 
-// The plant goes before its world: it is the world's vehicles' owner of record.
-plant_host::~plant_host() {
-  _boat.reset();
-  _dyn4.reset();
-  _dyn.reset();
-  _plant.reset();
-  _world.reset();
-}
+// The plant goes before its world: it is the world's vehicles' owner of record. A borrowed world
+// keeps going, so the vehicles leave it.
+plant_host::~plant_host() { release(false); }
 
 bool plant_host::available() { return backend_available(backend::jolt); }
 
@@ -149,13 +191,92 @@ cvc::nav::vehicle_plant *plant_host::active() {
   return _plant.get();
 }
 
-void plant_host::drop(cvc::nav::sim_world &sim) {
-  sim.set_plant(nullptr);
+void plant_host::release(bool worldGone) {
+  _shim.reset();
+  if (_in && _in == _borrowed && !worldGone) {
+    // The Jolt presets' vehicles and the boats stay in a world when their plant goes; the
+    // dynamic models' chassis boxes leave with theirs.
+    for (cvc::nav::vehicle_plant *p : {static_cast<cvc::nav::vehicle_plant *>(_plant.get()),
+                                       static_cast<cvc::nav::vehicle_plant *>(_boat.get())})
+      if (p && p->resizable())
+        for (int i = (p == _plant.get() ? _plant->size() : _boat->size()) - 1; i >= 0; --i) {
+          try {
+            p->remove_vehicle(i);
+          } catch (const std::exception &) {
+          }
+        }
+  }
+  if (worldGone) { // nothing to take out of it: the bodies went with the old world
+    if (_dyn4)
+      _dyn4->world_gone();
+    if (_dyn)
+      _dyn->world_gone();
+    if (_boat)
+      _boat->world_gone();
+  }
   _boat.reset();
   _dyn4.reset();
   _dyn.reset();
   _plant.reset();
   _world.reset();
+  _in = nullptr;
+}
+
+void plant_host::drop(cvc::nav::sim_world &sim) {
+  sim.set_plant(nullptr);
+  release(false);
+}
+
+void plant_host::borrow_world(world *w, std::vector<body_id> ground, world_step step) {
+  _borrowed = w;
+  _borrowed_ground = w ? std::move(ground) : std::vector<body_id>{};
+  _step = w ? std::move(step) : world_step{};
+}
+
+void plant_host::before_world_step() {
+  if (!_in || _in != _borrowed)
+    throw cvc::physics_error(
+        "plant_host::before_world_step: the vehicles are in no borrowed world");
+  ++_steps;
+  if (_dyn4)
+    _dyn4->before_world_step();
+  else if (_dyn)
+    _dyn->before_world_step();
+  else if (_boat)
+    _boat->before_world_step();
+}
+
+void plant_host::after_world_step() {
+  if (!_in || _in != _borrowed)
+    throw cvc::physics_error("plant_host::after_world_step: the vehicles are in no borrowed world");
+  if (_dyn4)
+    _dyn4->after_world_step();
+  else if (_dyn)
+    _dyn->after_world_step();
+  else if (_boat)
+    _boat->after_world_step();
+}
+
+void plant_host::world_gone(cvc::nav::sim_world &sim) {
+  sim.set_plant(nullptr);
+  release(true);
+  _driving = "kinematic";
+}
+
+cvc::nav::vehicle_plant *plant_host::attachable() {
+  cvc::nav::vehicle_plant *p = active();
+  if (!p || !_step || _in != _borrowed)
+    return p;
+  // Count the owner's steps each tick (before_world_step), for steps_last_tick().
+  _shim = std::make_unique<stepped_plant>(
+      *p,
+      [this] {
+        _steps = 0;
+        _step();
+        _steps_last = _steps;
+      },
+      p == _plant.get());
+  return _shim.get();
 }
 
 std::unique_ptr<world> plant_host::build_world(const world_config &cfg,
@@ -230,22 +351,28 @@ std::string plant_host::use(cvc::nav::sim_world &sim, const std::string &vehicle
     }
     // A world of the geometry (no flat ground: the boats float) and the water, its contacts
     // every step's.
-    world_config cfg = _o.world;
-    cfg.contacts = contact_reporting::all;
-    auto w = std::make_unique<world>(cfg);
-    if (_geometry)
-      add_world_geometry(*w, *_geometry, 0.005, _nav_materials);
-    if (_water)
-      w->add_field(*_water);
+    // On a borrowed world, its own fluid fields and colliders.
+    std::unique_ptr<world> w;
+    if (!_borrowed) {
+      world_config cfg = _o.world;
+      cfg.contacts = contact_reporting::all;
+      w = std::make_unique<world>(cfg);
+      if (_geometry)
+        add_world_geometry(*w, *_geometry, 0.005, _nav_materials);
+      if (_water)
+        w->add_field(*_water);
+    }
     dyn_boat_plant_options o;
     o.plant = po;
-    o.physics = w.get();
-    auto b = std::make_unique<dyn_boat_plant>(std::move(boats), o);
+    o.physics = _borrowed ? _borrowed : w.get();
+    o.step_world = !_borrowed;
+    auto b = std::make_unique<dyn_boat_plant>(std::move(boats), o); // its boats go in at attach
     drop(sim);
     _world = std::move(w);
+    _in = _borrowed ? _borrowed : _world.get();
     _boat = std::move(b);
     try {
-      sim.set_plant(_boat.get());
+      sim.set_plant(attachable());
     } catch (...) {
       // A start with no water under it: back on the bicycle, as a fallback (so pull() does not
       // try again every call until the knob changes).
@@ -261,35 +388,42 @@ std::string plant_host::use(cvc::nav::sim_world &sim, const std::string &vehicle
     std::vector<vehicle_desc> descs = descs_of(dynamic_presets(vehicle)); // throws first
     // With Jolt, a world the chassis collide in; every step's contacts, since a vehicle pressed
     // against a wall stays in contact.
+    // On a borrowed world (its own contact reporting set to every step's by the plant), its own
+    // bodies; else, with Jolt, a world of the host's own.
     std::unique_ptr<world> w;
-    std::vector<body_id> ground;
-    if (available()) {
+    std::vector<body_id> ground = _borrowed ? _borrowed_ground : std::vector<body_id>{};
+    if (!_borrowed && available()) {
       world_config cfg = _o.world;
       cfg.contacts = contact_reporting::all;
       w = build_world(cfg, ground);
     }
+    world *in = _borrowed ? _borrowed : w.get();
     std::unique_ptr<dyn_bike_plant> d;
     std::unique_ptr<dyn_4w_plant> d4;
     if (is_dynamic4w(vehicle)) {
       dyn_4w_plant_options o;
       o.plant = po;
       o.mu = _o.ground_mu;
-      o.physics = w.get();
+      o.physics = in;
       o.ground_bodies = ground;
+      o.step_world = !_borrowed;
       d4 = std::make_unique<dyn_4w_plant>(std::move(descs), o);
     } else {
       dyn_bike_plant_options o;
       o.plant = po;
       o.mu = _o.ground_mu;
-      o.physics = w.get();
+      o.physics = in;
       o.ground_bodies = ground;
+      o.step_world = !_borrowed;
       d = std::make_unique<dyn_bike_plant>(std::move(descs), o);
     }
+    // The old plant's vehicles leave (a borrowed world) before the new ones go in, at attach.
     drop(sim);
     _world = std::move(w);
+    _in = in;
     _dyn = std::move(d);
     _dyn4 = std::move(d4);
-    sim.set_plant(active());
+    sim.set_plant(attachable());
     _asked = _driving = trim(vehicle);
     return _driving;
   }
@@ -300,15 +434,21 @@ std::string plant_host::use(cvc::nav::sim_world &sim, const std::string &vehicle
     _driving = "kinematic";
     return _driving;
   }
-  std::vector<body_id> ground;
-  auto w = build_world(_o.world, ground);
+  std::vector<body_id> ground = _borrowed ? _borrowed_ground : std::vector<body_id>{};
+  std::unique_ptr<world> w;
+  if (!_borrowed)
+    w = build_world(_o.world, ground);
+  world &in = _borrowed ? *_borrowed : *w;
   po.ground_bodies = ground;
-  auto p = std::make_unique<nav_plant>(*w, std::move(descs), po);
-  // Detach the old plant before its world goes; then attach the new one.
+  po.step_world = !_borrowed;
+  auto p = std::make_unique<nav_plant>(in, std::move(descs), po); // its vehicles go in at attach
+  // Detach the old plant before its world goes (and its vehicles leave a borrowed one); then
+  // attach the new one.
   drop(sim);
   _world = std::move(w);
+  _in = &in;
   _plant = std::move(p);
-  sim.set_plant(_plant.get());
+  sim.set_plant(attachable());
   _asked = _driving = trim(vehicle);
   return _driving;
 }

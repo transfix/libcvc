@@ -165,7 +165,7 @@ SecondaryStructures.
 | Library | What it computes | Own lines | Licence | Dependencies | VolumeRover2 menu | In libcvc |
 |---|---|---:|---|---|---|---|
 | TightCocone | A watertight surface from a point cloud (Tight Cocone, optionally Robust Cocone); also boundary points from a volume | about 825 unique, plus 3.3k cocone copies and 1.7k of GVF / segmentation code | UT LGPL-2.1, all 21 files | CGAL Delaunay_triangulation_3 (GPL); Boost | Tools › Tight Cocone | The core, with no public API and no surface extraction |
-| Curation | Tight Cocone, then pockets and tunnels by stable manifolds, then all but N filled | about 4.4k, plus cocone copies | UT LGPL-2.1, all 29 files | As TightCocone | Tools › Surface Curation | Part: PocketTunnel's private `grow_maximum`, `detect_handle`; no merge-ratio clubbing, no `curate_tr` |
+| Curation | Tight Cocone, then pockets and tunnels by stable manifolds, then all but N filled | about 4.4k, plus cocone copies | UT LGPL-2.1, all 29 files | As TightCocone | Tools › Surface Curation | Yes (V2, transfix/libcvc#1757): `cvc::surface_curation`, on the stable manifolds it shares with PocketTunnel |
 | SuperSecondaryStructures | Tight Cocone, then the inside cells split into stable-manifold segments; the N largest kept | about 2.6k, plus cocone copies | UT LGPL on 2 files, none on 22 | As TightCocone | Tools › SuperSecondary Structures | No |
 | HLevelSet | A cubic B-spline level-set surface from points (Xu–Li), and atoms' SES, as a volume | 10,755 compiled | UT LGPL-2.1 | VolMagick, Boost | Tools › HLS Surface | No (TexMol's T2 plans it as `mol.hls`) |
 | MMHLS | Multi-domain meshes with gaps: per-label HLS volumes, partition surfaces, non-intersecting meshes | about 6.8k (plus 2k of case tables) | LGPL-2.1 on 19 files, none on 9 | HLevelSet, FastContouring, Qt | MMHLS › GenerateRawV, GenerateMesh | Part: `cvc::class_surfaces` (no HLS, no gaps) |
@@ -269,12 +269,25 @@ continues from that plan's P11.
   changes nothing: no reader on the surface path, and Robust Cocone keeps every convex-hull vertex,
   so its points span the input's box anyway; the port keeps none (tools/volrover-goldens/README.md).
   The volume path is the follow-up.
-- **V2 Surface curation (S),** on V1 and PocketTunnel's stable manifolds:
+- **V2 Surface curation (S). Built in transfix/libcvc#1757,** on V1 and PocketTunnel's stable
+  manifolds:
   - the merge-ratio clubbing (`smax.cpp:139-170`), `curate_tr`, and the count of pockets and
     tunnels to keep;
   - the result is a new geometry on the state tree, and the input stays;
   - the legacy dialog stores the merge ratio as an `int` (`CurationDialog.cpp:110`), and the port
     takes a `double`.
+
+  `cvc::surface_curation` (`cvc curate`, `curation.compute`, pycvc, the mesh_lab request
+  `curation`, `mesh/curation.ari`). PocketTunnel's `grow_maximum`, `detect_handle` and the
+  cluster volumes moved out of `pocket_tunnel.cpp` into `cocone/stable_manifolds.h`, one copy for
+  PocketTunnel, Curation and V3, their differences as parameters; PocketTunnel's results are
+  unchanged. The legacy curated at most 100 tunnels and voids and 100 pockets; the port fills
+  every one beyond the counts kept. What #1757 found (tools/volrover-goldens/README.md): given
+  the legacy marking, the port's stages are the legacy's feature for feature and triangle for
+  triangle at the default merge ratio (9999), where every touching pair merges; at a ratio that
+  keeps neighbours apart (2), a cell that flows into two maxima joins the one that grows first, in
+  CGAL's cell order there and tet_complex's here, so a few cells (1%) move between neighbouring
+  features, every feature keeping its kind, mouths, maxima and kept flag.
 - **V3 Super-secondary structures (S),** on V1 and the same stable manifolds:
   - the segments come back as geometries on the state tree, not as `.off` and `.rawc` files in the
     current directory;
@@ -449,7 +462,7 @@ The TexMol plan's §8 stands; this table is its status on 2026-11-27.
 |---|---|---|
 | T0 decisions | Open | The library list, TexMol#7's relicensing, UT's rulings on `libmol` and `ElementInformation.h` (cyconv's D13) |
 | M0 molecules | Part 1 built (#1427). Part 2 (M0b) built: the molecular scene nodes (#1622), the group tree, torsions, writers, CLI, pycvc, intrinsics and the A/B against TexMol's parser (#1626), and the `mol` collection with its `molecule_view` component (#1624) | Molecular surfaces are T1 part 2's geometry, drawn as any mesh. arimol's view builds on part 2 (§6) |
-| T1 surfaces | Part 1 built (#1428, the blur density). Part 2 (T1b) started, merged with #1626: the hydrophobicity and charge densities, an explicit box and colour (#1636); the solvent-excluded surface's field, SkinRegion2 (#1642); F2D generation (#1643). The molecular surface as a job, with its area and enclosed volume from the contour spectrum, in review | **Part 2:** the skin points (SkinGenerator, AtomPopulator). The multilevel blur stays behind: broken in TexMol |
+| T1 surfaces | Part 1 built (#1428, the blur density). Part 2 (T1b) started, merged with #1626: the hydrophobicity and charge densities, an explicit box and colour (#1636); the solvent-excluded surface's field, SkinRegion2 (#1642); F2D generation (#1643). The molecular surface as a job, with its area and enclosed volume from the contour spectrum (#1743); the skin points (SkinGenerator, AtomPopulator, exact against TexMol), in review | **Part 2:** review. The multilevel blur stays behind: broken in TexMol |
 | T2 SES and pockets | Not started | HLevelSet is V4 here, ported once; Pocket on `cvc::sdf` and `cvc::iso` |
 | T3 docking analysis | Not started | InterfaceStats, MolecularCharacteristics, the shared `cvc::mol` filters (needs T0's rulings) |
 | T4 docking inputs and results | Not started | F2DockClient's parameter structs, `.inp` writers and `.out` parser |
@@ -559,7 +572,7 @@ serves them later; moving them is not part of this plan.
 | Tools › Segment Virus Map | `volume/virus_segmentation` | V7 |
 | Tools › Secondary Structure Elucidation | `mesh/secondary_structures`, both methods | T5's component, then V8 |
 | Tools › Show Histogram | `tf_editor`'s histogram layer | Built |
-| Tools › Surface Curation | `mesh/curation` | V2 |
+| Tools › Surface Curation | `mesh/curation` | Built (V2) |
 | Tools › HLS Surface | `volume/hls_surface` | V4 |
 | Tools › Pocket/Tunnel Detection | `mesh/pocket_tunnel` | T5's component |
 | Tools › Skeletonization | `mesh/mesh_tools`' Skeleton section | Built (P2) |

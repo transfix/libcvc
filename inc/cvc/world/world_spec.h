@@ -35,6 +35,7 @@
 #include <cvc/world/generated_world.h>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -45,8 +46,10 @@ class app;
 namespace world {
 
 // generate_world's output version: it changes exactly when some spec's world changes
-// (WORLD_IDENTITY.md section 5, and section 11's changelog). A build makes one version.
-constexpr int generated_world_version = 1;
+// (WORLD_IDENTITY.md section 5, and section 11's changelog). A build makes one version. Version 2
+// (WI2) is the first that is the same bits on every platform: world_identity_golden_test holds a
+// list of specs' digests, and every CI lane checks them.
+constexpr int generated_world_version = 2;
 
 // A file the generator reads, by its content.
 struct world_input {
@@ -158,6 +161,55 @@ generated_world generate_world(cvc::app &app, const world_spec &s,
 // The next seed for a Randomize: one rule everywhere (WORLD_IDENTITY.md F6), the full 64-bit step
 // of Knuth's MMIX generator.
 std::uint64_t next_world_seed(std::uint64_t seed);
+
+// ── what a host gives a spec (WORLD_IDENTITY.md section 6, WI3) ──
+
+// A seed as a state key or a document holds it (F2): its exact unsigned 64-bit decimal
+// (world_seed_text). A key or document written before seeds were exact may hold a real's text
+// ("5", "5.0", "1e+05"): one that is a whole number in [0, 2^64) is taken. Throws
+// std::invalid_argument for anything else.
+std::uint64_t world_seed_from_text(const std::string &text);
+std::string world_seed_text(std::uint64_t seed);
+
+// Params from a JSON object (generated_world_params_json's fields, any left out the defaults), as
+// a generated_world node takes its document's (F5): a `preset` (its index) first quick-sets the
+// counts, relief and water level (apply_world_preset), then the fields given win. Every host that
+// takes params from a dict or a file makes them this way, so the same fields are the same world.
+// Throws std::runtime_error when the text is not a JSON object.
+generated_world_params effective_world_params(const std::string &json);
+
+// Where a host looks for the building archetypes (F4), in this order: `given` (a path, when not
+// empty), then $CVC_NAV_BUNDLE (a buildings.glb, a directory holding one, or a scene directory
+// with austin_south/buildings.glb), then the wasm mount /bundle/buildings.glb. The node, the
+// terrain lab and pycvc all look here.
+std::vector<std::string> building_library_search(const std::string &given);
+
+// A building library file: its path, its bytes as an input (`uri` the path), and its archetypes,
+// loaded once per path and app (with the model handlers of the app) and kept in an app slot. The
+// library is never null; it is empty when the file holds none or cannot be read (input.sha256 is
+// then empty too).
+struct building_library_file {
+  std::string path;
+  world_input input;
+  std::shared_ptr<const building_library> library;
+  bool empty() const { return !library || library->empty(); }
+};
+building_library_file building_library_at(cvc::app &app, const std::string &path);
+// The first of building_library_search(given) that holds archetypes; an empty one (path "") when
+// none does. `given` that holds none is said in `why` when it is given.
+building_library_file find_building_library(cvc::app &app, const std::string &given,
+                                            std::string *why = nullptr);
+
+// A file's bytes as an input, its SHA-256 kept per app while the file's size and time are the
+// same (a big building library is read once). Throws std::runtime_error when it cannot be read.
+world_input file_input(cvc::app &app, const std::string &path);
+
+// Where each of a spec's inputs is on this host: found through `resolve` (default: the input's
+// URI as a path) and checked against its SHA-256. Throws std::invalid_argument naming an input the
+// generator does not read, one that is not here, or one whose bytes differ, and for another
+// generator or version: a spec never makes a different world quietly.
+std::map<std::string, std::string> world_input_paths(cvc::app &app, const world_spec &s,
+                                                     const world_input_resolver &resolve = {});
 
 } // namespace world
 } // namespace cvc

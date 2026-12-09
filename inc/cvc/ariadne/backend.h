@@ -547,6 +547,11 @@ struct ButtonLook {
 struct MenuItemLook {
   std::string icon;
   std::string letter;
+  // ARIADNE_SHELL.md 4.7 (SH19c) its shortcut, as its key: binding has it now ("Ctrl+N"; "" none),
+  // drawn after the label; shadowed: a key the shell or the backend keeps, which never reaches it
+  // (drawn dimmed, or in parentheses).
+  std::string shortcut;
+  bool shortcut_shadowed = false;
 };
 
 // The fullscreen view's area (Backend::begin_fullscreen_view): `shown` false where the backend has
@@ -971,6 +976,12 @@ public:
     (void)look;
     return menu_item_action(label);
   }
+  // ARIADNE_SHELL.md 4.9 (SH19) a submenu with an icon, as menu_item_with draws an item's (a
+  // running application's row in the Apps menu); returns open. Default: the label alone.
+  virtual bool begin_menu_with(const char *label, const MenuItemLook &look) {
+    (void)look;
+    return begin_menu(label);
+  }
   // How tall, in device pixels, menu_item_with draws an icon: a menu line at the display's scale,
   // the size the runtime picks an application's icon for (choose_icon). 0: it draws none.
   virtual int menu_icon_px() const { return 0; }
@@ -1043,6 +1054,13 @@ public:
     (void)at_least;
     return 0.0f;
   }
+  // §3.0.2 a group's `max_width:` (`px`, the document's): between begin_max_width and
+  // end_max_width (balanced, nested like begin_item_group) the line is at most `px` wide, so text
+  // wraps, a picture or a player that fills the width (`size: "N%"`) and a card's frame stop there,
+  // and the column is centred in a wider room. Default: nothing (a terminal's window is laid out
+  // after its widgets are drawn, so the line's room is its own).
+  virtual void begin_max_width(float px) { (void)px; }
+  virtual void end_max_width() {}
 
   // §4.6 widget-level on_drag_start / on_drag_end: one-shot EDGES for the LAST item drawn.
   // item_drag_started(): the item just became active this frame (a press/drag gesture began).
@@ -1161,6 +1179,11 @@ public:
     (void)width;
     return false;
   }
+
+  // §5.11 how many of the display's pixels a document px covers where draw_image draws a picture:
+  // the core fits a picture by URI at this scale (media::raster_scale), so its raster is as sharp
+  // as the screen shows it and no larger. The default, 1, is a px on a pixel.
+  virtual double display_scale() const { return 1.0; }
 
   // Draw image `name` inside a BOX_W x BOX_H px box, its aspect ratio kept ("contain"): scaled to
   // touch the box on one axis and centred, the spare width or height left as bars. The box keeps

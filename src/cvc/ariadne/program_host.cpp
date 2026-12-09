@@ -90,9 +90,9 @@ void ProgramHost::finish(ProgramContext &pc, cvc::state_exec::exec_group *group)
   if (hooks_.fill)
     hooks_.fill(pc, group);
   // ARIADNE_SHELL.md 4.12 a document from a file or the network: default deny (SH12).
-  HasFn has = hooks_.has ? hooks_.has(group, pc.held) : HasFn();
+  HasFn has = hooks_.has ? hooks_.has(pc, group) : HasFn();
   if (std::set<std::string> denied = confine(pc.env, pc.ictx, pc.scope, pc.sandbox_channels);
-      has && !denied.empty())
+      has && !denied.empty() && !hooks_.has_knows_denied)
     has = [has, denied = std::move(denied)](const std::string &n) {
       return !denied.count(n) && has(n);
     };
@@ -109,6 +109,19 @@ const std::set<std::string> &ProgramHost::core_names() {
       core_names_.insert(kv.first);
   });
   return core_names_;
+}
+
+const std::set<std::string> &ProgramHost::dsl_names() {
+  std::call_once(dsl_names_once_, [this] {
+    namespace se = cvc::state_exec;
+    se::intrinsics_context probe;
+    const se::environment_ptr env = se::builtins::make_default_environment();
+    se::register_intrinsics(env, &probe);
+    for (const se::environment *e = env.get(); e; e = e->outer.get())
+      for (const auto &kv : e->bindings)
+        dsl_names_.insert(kv.first);
+  });
+  return dsl_names_;
 }
 
 std::set<std::string>
@@ -197,18 +210,23 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
   // action group shares.
   for (const char *verb : {"kill", "pause", "resume"})
     if (se::native_fn fn = core_fn(verb))
-      se::builtins::register_fn(env, verb, [fn, c, mine, not_mine, verb](se::call_args args) {
-        const std::int64_t *n = args.size() == 1 ? std::get_if<std::int64_t>(&args[0].v) : nullptr;
-        if (n && c->sched) {
-          const std::optional<se::process_info> p =
-              c->sched->get_process_info(static_cast<int>(*n));
-          if (!p)
-            return se::value_t(false);
-          if (!mine(*p))
-            throw not_mine(verb, *n);
-        }
-        return fn(args);
-      });
+      se::builtins::register_fn(
+          env, verb,
+          [fn, c, mine, not_mine, verb, foreign = hooks_.foreign_pid](se::call_args args) {
+            const std::int64_t *n =
+                args.size() == 1 ? std::get_if<std::int64_t>(&args[0].v) : nullptr;
+            if (n && c->sched) {
+              const std::optional<se::process_info> p =
+                  c->sched->get_process_info(static_cast<int>(*n));
+              if (!p && foreign && foreign(*n))
+                throw not_mine(verb, *n);
+              if (!p)
+                return se::value_t(false);
+              if (!mine(*p))
+                throw not_mine(verb, *n);
+            }
+            return fn(args);
+          });
   // ... and at most kSandboxMaxProcesses of them live at once.
   for (const char *verb : {"spawn", "fork"})
     if (se::native_fn fn = core_fn(verb))

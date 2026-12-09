@@ -23,12 +23,16 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cvc/algo/det_math.h>
+#include <cvc/core/text.h>
 #include <cvc/lsys/expr.h>
 #include <cvc/lsys/grammar.h> // diagnostic
 #include <vector>
 
 namespace cvc {
 namespace lsys {
+
+namespace det = ::cvc::algo::det; // the same bits on every platform (det_math.h)
 
 namespace {
 
@@ -178,14 +182,13 @@ struct compiler {
       return;
     }
     if (std::isdigit((unsigned char)c) || c == '.') {
-      const char *start = s.c_str() + i;
-      char *end = nullptr;
-      double v = std::strtod(start, &end);
-      if (end == start) {
+      double v = 0.0;
+      const std::size_t n = cvc::text::read_number(std::string_view(s).substr(i), v);
+      if (n == 0) {
         err("bad number");
         return;
       }
-      i += (std::size_t)(end - start);
+      i += n;
       e.emit(expr::opcode::push_const, e.add_const(v));
       return;
     }
@@ -428,13 +431,13 @@ double expr::eval(const std::function<double(const std::string &)> &lookup) cons
       double r = 0.0;
       switch (fn) {
       case f_sin:
-        r = std::sin(a[0]);
+        r = det::sin(a[0]);
         break;
       case f_cos:
-        r = std::cos(a[0]);
+        r = det::cos(a[0]);
         break;
       case f_tan:
-        r = std::tan(a[0]);
+        r = det::tan(a[0]);
         break;
       case f_sqrt:
         r = std::sqrt(a[0] >= 0 ? a[0] : 0.0);
@@ -449,13 +452,13 @@ double expr::eval(const std::function<double(const std::string &)> &lookup) cons
         r = std::ceil(a[0]);
         break;
       case f_exp:
-        r = std::exp(a[0]);
+        r = det::exp(a[0]);
         break;
       case f_log:
-        r = std::log(a[0] > 0 ? a[0] : 2.220446049250313e-16);
+        r = det::log(a[0] > 0 ? a[0] : 2.220446049250313e-16);
         break;
       case f_pow:
-        r = std::pow(a[0], a[1]);
+        r = det::pow(a[0], a[1]);
         break;
       case f_min:
         r = a[0] < a[1] ? a[0] : a[1];

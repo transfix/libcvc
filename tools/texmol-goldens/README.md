@@ -26,7 +26,7 @@ You need git, cmake, a C++ compiler and Python 3.8 or later. Ninja is used when 
 
 CI's `texmol goldens` job runs `--check` on Linux whenever this directory, the goldens or the
 molecules (`examples/data/molecules`) change. When the check fails, it uploads the goldens it made
-(blur, parser, ses and f2d).
+(blur, parser, ses, f2d and skin).
 
 ## The parser and GOABlur
 
@@ -123,6 +123,33 @@ molecules (`examples/data/molecules`) change. When the check fails, it uploads t
   `.f2d` writer (`cvc/mol/f2d_io.h`), are TexMol's file byte for byte, and each record's chain is
   the one in the PQR TexMol wrote beside it. libcvc writes that PQR with its own molecule writer
   (`write_molecule`), so its layout is PDB2PQR's, not TexMol's.
+
+## The skin points (T1 part 2)
+
+- **What is built:** `skin_legacy` (`skin_driver.cpp`), TexMol's PQR reader (GOAFileTypes'
+  `GOALoader`) with Blurmaps' `SkinGenerator.cpp` (and DPG's point grid) and `AtomPopulator.cpp`,
+  as at the pinned sha. AtomPopulator shuffles its boundary cells with `rand()`; `skin_rand.h` is
+  forced into `AtomPopulator.cpp` alone, so its `rand()` is `cvc::mol::populate_skin`'s draw
+  (`std::mt19937` seeded by the case, its top 31 bits, `RAND_MAX` 2^31 - 1). Everything else in
+  TexMol keeps its own `rand()`.
+- **Cases**, on chain N of 1PNX (`examples/data/molecules/1pnx_n.pqr`):
+  - from a surface (SkinGenerator::populate, molsurf's `-populateSASUsingMesh`): `1pnx_n_mesh`
+    (probe 1.1, band 0.6, clash 1.1 Å, F2Dock's server's) and `1pnx_n_mesh_wide` (1.4, 0, 2.0).
+    The surface is made by a fixed rule (`mesh_for_skin`): for each atom, in file order, a vertex
+    at its centre plus its radius times each of 14 directions (the axes, then the cube's corners
+    halved), with that direction as its normal. Every product is exact, so a compiler that fuses
+    a multiply and an add makes the same surface; `skin_test` makes it the same way.
+  - from a grid (AtomPopulator::populateAtomList, probe 1.4 Å): `1pnx_n_grid64` (64^3, seed 1)
+    and `1pnx_n_grid_uneven` (56 x 72 x 96, seed 7), grids fine enough that a skin point's window
+    reaches the next cells.
+- **Goldens:** `src/cvc/tests/data/texmol-goldens/skin/`: `<case>.xyz`, SkinGenerator's own points
+  file (the atoms as I lines, then the skin as E lines, `%lf`); `<case>.txt`, the driver's account
+  of AtomPopulator's run (dims, box, the boundary cells ascending, then each skin point's cell and
+  position in the order it was taken, `%.9g`); and `1pnx_n.json`. `--check` compares them byte for
+  byte (line endings aside).
+- **What `skin_test` checks:** `cvc::mol::skin_points` gives SkinGenerator's points (the I points
+  in file order, the skin within the file's six decimals), and `cvc::mol::populate_skin` gives
+  AtomPopulator's box, boundary cells, skin cells in order and skin points, exactly.
 
 ## The parser's group tree and torsions
 

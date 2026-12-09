@@ -21,8 +21,8 @@
 */
 
 // Tight Cocone's stages for the ports that start from them (VOLROVER-TEXMOL-APPS-ROADMAP.md §2.4):
-// cvc::tight_cocone (V1), and next surface curation (V2) and super-secondary structures (V3),
-// which run their stable manifolds on the marked triangulation these stages leave.
+// cvc::tight_cocone (V1), surface curation (V2) and super-secondary structures (V3), which run
+// their stable manifolds (stable_manifolds.h) on the marked triangulation these stages leave.
 //
 //   tight_cocone_front    TightCocone's surfaceReconstruction() up to its surface: optionally
 //                         Robust Cocone, then the Delaunay triangulation, the Voronoi vertices and
@@ -35,6 +35,7 @@
 #define CVC_GEOMETRY_COCONE_TIGHT_COCONE_STAGES_H
 
 #include "cocone.h"
+#include "marking.h"
 #include "triangulate.h"
 
 #include <array>
@@ -118,21 +119,36 @@ step_task tight_cocone_front(std::vector<std::array<double, 3>> pts, tight_cocon
   SK_RUN(tcocone(P.cocone_phi, P.sharp_phi, P.flat_phi, P.flatness_ratio, triang));
 }
 
+// Tight Cocone's marking from `given` (marking.h), in place of tcocone's: a finite cell is outside
+// when listed, an infinite one always (as walk_wt leaves them); a finite facet's cocone flag is set
+// on both its sides when listed, every other flag cleared. `unmatched` counts the cells and facets
+// of `given` that are not in the triangulation (its points' indices are the vertices' `tc`). A unit
+// is a cell or a finite facet.
+step_task apply_marking(Triangulation &triang, const marking &given, std::size_t &unmatched);
+
 // What extract_surface found besides the surface.
 struct surface_counts {
   std::size_t one_sided = 0; // flagged facets with both cells on one side (legacy: asserted none)
   std::size_t inside_cells = 0;
 };
 
-// op.cpp's wt_to_geometry: the finite facets whose cocone flag is set, as triangles. A facet's
-// corners are its cell's in the legacy order; it faces out of its inside cell (counterclockwise
-// seen from outside), by an exact orientation test where the legacy took a determinant's sign in
-// doubles. The surface's points are the triangulation's points it uses, in point order, and
-// point_index gives each one's input index (input_of_point, or the point's own index when that is
-// empty). A unit is a facet or a point.
+// Which finite facets extract_surface takes.
+enum class surface_facets {
+  cocone, // those whose cocone flag is set (TightCocone's wt_to_geometry)
+  sides,  // those between an inside and an outside cell (Curation's write_smax_to_geom)
+};
+
+// op.cpp's wt_to_geometry: the finite facets whose cocone flag is set, as triangles; or, with
+// `which` sides, those between an inside cell and an outside one, as Curation's write_smax_to_geom
+// wrote the curated surface. A facet's corners are its cell's in the legacy order; it faces out of
+// its inside cell (counterclockwise seen from outside), by an exact orientation test where the
+// legacy took a determinant's sign in doubles. The surface's points are the triangulation's points
+// it uses, in point order, and point_index gives each one's input index (input_of_point, or the
+// point's own index when that is empty). A unit is a facet or a point.
 step_task extract_surface(const Triangulation &triang,
                           const std::vector<std::size_t> &input_of_point, geometry &surface,
-                          std::vector<std::size_t> &point_index, surface_counts &counts);
+                          std::vector<std::size_t> &point_index, surface_counts &counts,
+                          surface_facets which = surface_facets::cocone);
 
 } // namespace cvc::cocone
 

@@ -338,6 +338,7 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_tight_cocone:test_pycvc_tight_cocone.py
              pycvc_pocket_tunnel:test_pycvc_pocket_tunnel.py
              pycvc_secondary_structures:test_pycvc_secondary_structures.py
+             pycvc_surface_curation:test_pycvc_surface_curation.py
              pycvc_contours:test_pycvc_contours.py
              pycvc_point_classes:test_pycvc_point_classes.py
              pycvc_segmentation:test_pycvc_segmentation.py
@@ -364,6 +365,7 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_ariadne_bridge:test_pycvc_ariadne_bridge.py
              pycvc_net:test_pycvc_net.py
              pycvc_world_entities:test_pycvc_world_entities.py
+             pycvc_world_trace:test_pycvc_world_trace.py
              pycvc_world_poses:test_pycvc_world_poses.py
              pycvc_state_exec:test_pycvc_state_exec.py
              pycvc_state_exec_sched:test_pycvc_state_exec_sched.py
@@ -396,6 +398,8 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_lod:test_pycvc_lod.py
              pycvc_world_geometry:test_pycvc_world_geometry.py
              pycvc_world_spec:test_pycvc_world_spec.py
+             pycvc_world_family:test_pycvc_world_family.py
+             pycvc_nav_train_worlds:test_pycvc_nav_train_worlds.py
              pycvc_data:test_pycvc_data.py
              pycvc_raster:test_pycvc_raster.py)
     string(REPLACE ":" ";" _pair "${_t}")

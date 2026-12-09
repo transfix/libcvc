@@ -90,6 +90,8 @@ if(NOT EMSCRIPTEN AND CVC_SANDBOX_PROCESSES_ENABLED)
   add_executable(ariadne_sandbox_process_test ariadne_sandbox_process_test.cpp)
   add_executable(ariadne_sandbox_replica_test ariadne_sandbox_replica_test.cpp)
   add_executable(state_transport_pipe_test state_transport_pipe_test.cpp)
+  # SH17c: its programs in its process (define/start, ticks, the call gate, has?, ps and kill).
+  add_executable(ariadne_sandbox_programs_test ariadne_sandbox_programs_test.cpp)
 endif()
 add_executable(uri_http_cache_test uri_http_cache_test.cpp)
 add_executable(state_test state_test.cpp)
@@ -289,11 +291,14 @@ add_executable(nav_binding_test nav_binding_test.cpp)
 add_executable(nav_trace_test nav_trace_test.cpp)
 add_executable(nav_arms_test nav_arms_test.cpp)
 add_executable(nav_scrub_test nav_scrub_test.cpp)
+add_executable(nav_coef_train_worlds_test nav_coef_train_worlds_test.cpp)
 add_executable(input_trace_test input_trace_test.cpp)
 add_executable(nav_sim_world_agents_test nav_sim_world_agents_test.cpp)
 add_executable(physics_parity_test physics_parity_test.cpp)
 add_executable(physics_replay_test physics_replay.cpp) # plain main(); see ../CMakeLists.txt
 cvc_setup_physics_replay(physics_replay_test)
+add_executable(world_identity_golden_test world_identity_golden_test.cpp) # plain main()
+cvc_setup_world_golden(world_identity_golden_test)
 add_executable(permissive_libs_test permissive_libs_test.cpp) # plain main(); see ../CMakeLists.txt
 cvc_setup_permissive_libs_test(permissive_libs_test)
 add_executable(physics_pose_tracker_test physics_pose_tracker_test.cpp)
@@ -464,6 +469,7 @@ add_executable(world_road_raster_test world_road_raster_test.cpp)
 add_executable(world_raster_test world_raster_test.cpp)
 add_executable(world_generated_test world_generated_test.cpp)
 add_executable(world_spec_test world_spec_test.cpp)
+add_executable(world_family_test world_family_test.cpp)
 add_executable(world_bundle_v2_test world_bundle_v2_test.cpp)
 add_executable(world_cloud_test world_cloud_test.cpp)
 add_executable(world_weather_test world_weather_test.cpp)
@@ -651,10 +657,12 @@ set(TEST_TARGETS
   nav_trace_test
   nav_arms_test
   nav_scrub_test
+  nav_coef_train_worlds_test
   input_trace_test
   nav_sim_world_agents_test
   physics_parity_test
   physics_replay_test
+  world_identity_golden_test
   permissive_libs_test
   physics_pose_tracker_test
   physics_plant_host_test
@@ -766,6 +774,7 @@ set(TEST_TARGETS
   world_raster_test
   world_generated_test
   world_spec_test
+  world_family_test
   world_bundle_v2_test
   world_cloud_test
   world_weather_test
@@ -847,7 +856,7 @@ if(TARGET net_engine_test)
 endif()
 if(TARGET ariadne_sandbox_process_test)
   list(APPEND TEST_TARGETS ariadne_sandbox_process_test ariadne_sandbox_replica_test
-       state_transport_pipe_test)
+       state_transport_pipe_test ariadne_sandbox_programs_test)
 endif()
 if(TARGET state_exec_bench)
   list(APPEND TEST_TARGETS state_exec_bench)
@@ -1248,6 +1257,9 @@ if(TARGET ariadne_sandbox_process_test)
   target_link_libraries(ariadne_sandbox_replica_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_replica_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_replica_test ari-sandbox ari-sandbox-test)
+  target_link_libraries(ariadne_sandbox_programs_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_programs_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_programs_test ari-sandbox ari-sandbox-test)
   target_link_libraries(state_transport_pipe_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(state_transport_pipe_test PRIVATE cxx_std_20)
 endif()
@@ -1998,7 +2010,7 @@ target_link_libraries(vis_tiler_test
 foreach(_lsys_test lsys_rng_test lsys_expr_test lsys_parse_test lsys_derive_test
                    lsys_interp_test lsys_recipes_test lsys_svg_test lsys_forest_test
                    lsys_fields_test world_surface_test world_heightfield_test world_terrain_test world_scatter_test world_roads_test world_buildings_test world_theme_test world_sites_test world_road_mesh_test world_road_raster_test
-                   world_raster_test world_bundle_test world_bundle_v2_test world_generated_test world_spec_test world_cloud_test world_weather_test world_water_bodies_test algo_distance_transform_test algo_det_math_test ocean_spectrum_test ocean_shore_test ocean_sea_test ocean_ewave_test ocean_wind_test)
+                   world_raster_test world_bundle_test world_bundle_v2_test world_generated_test world_spec_test world_family_test world_cloud_test world_weather_test world_water_bodies_test algo_distance_transform_test algo_det_math_test ocean_spectrum_test ocean_shore_test ocean_sea_test ocean_ewave_test ocean_wind_test)
   target_link_libraries(${_lsys_test} PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(${_lsys_test} PRIVATE cxx_std_17)
 endforeach()
@@ -2944,6 +2956,12 @@ target_link_libraries(nav_scrub_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(nav_coef_train_worlds_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 target_link_libraries(input_trace_test
   PRIVATE
     cvc
@@ -3407,6 +3425,7 @@ target_compile_features(nav_binding_test PRIVATE cxx_std_17)
 target_compile_features(nav_trace_test PRIVATE cxx_std_17)
 target_compile_features(nav_arms_test PRIVATE cxx_std_20)
 target_compile_features(nav_scrub_test PRIVATE cxx_std_20)
+target_compile_features(nav_coef_train_worlds_test PRIVATE cxx_std_17)
 target_compile_features(input_trace_test PRIVATE cxx_std_17)
 target_compile_features(nav_sim_world_agents_test PRIVATE cxx_std_17)
 target_compile_features(physics_parity_test PRIVATE cxx_std_17)
@@ -3526,16 +3545,21 @@ if(APPLE)
   macro(gtest_discover_tests)
     _gtest_discover_tests(${ARGV} DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 120)
   endmacro()
-elseif(WIN32)
-  # Same 5 s-timeout failure mode as macOS, but here under nvcc CPU contention
-  # from the CUDA nav translation units (drive.cu / coef_train.cu): POST_BUILD
-  # discovery runs each freshly-built test exe at build time to list its cases,
-  # and on a saturated runner the exe finishes printing its --gtest_list_tests
-  # output but is killed before it *exits* within the 5 s default (observed on
-  # state_write_policy_test / state_brick_manifest_test — a timeout, not a real
-  # per-test hang; those exes exit promptly on an unloaded runner). Keep
-  # POST_BUILD (Windows relies on its build-time DLL-PATH setup for discovery)
-  # and just give it the same generous timeout.
+else()
+  # Windows and Linux: the same 5 s-timeout failure mode as macOS, from CPU
+  # contention on a saturated runner. POST_BUILD discovery runs each
+  # freshly-built test exe at build time to list its cases, and the exe
+  # finishes printing its --gtest_list_tests output but is killed before it
+  # *exits* within the 5 s default — a timeout, not a real per-test hang; those
+  # exes exit promptly on an unloaded runner. Observed:
+  #  - Windows, under nvcc contention from the CUDA nav translation units
+  #    (drive.cu / coef_train.cu): state_write_policy_test and
+  #    state_brick_manifest_test.
+  #  - Linux, sanitizers / asan-ubsan on transfix/libcvc#1712 (2026-12-07, run
+  #    47733368026): thread_pool_test at build step 702/780 while the runner
+  #    linked many ASan binaries ("Process terminated due to timeout").
+  # Keep POST_BUILD (Windows relies on its build-time DLL-PATH setup for
+  # discovery) and just give it the same generous timeout.
   macro(gtest_discover_tests)
     _gtest_discover_tests(${ARGV} DISCOVERY_TIMEOUT 120)
   endmacro()
@@ -3625,6 +3649,7 @@ if(TARGET ariadne_sandbox_process_test)
   # 16 processes at once in The17thIsRefusedNamingTheLimit, each loading libcvc.
   cvc_discover_tests(ariadne_sandbox_process_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_replica_test PROPERTIES TIMEOUT 600)
+  cvc_discover_tests(ariadne_sandbox_programs_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(state_transport_pipe_test)
 endif()
 if(TARGET net_engine_test)
@@ -3735,7 +3760,7 @@ cvc_discover_tests(vis_tiler_test)
 foreach(_lsys_test lsys_rng_test lsys_expr_test lsys_parse_test lsys_derive_test
                    lsys_interp_test lsys_recipes_test lsys_svg_test lsys_forest_test
                    lsys_fields_test world_surface_test world_heightfield_test world_terrain_test world_scatter_test world_roads_test world_buildings_test world_theme_test world_sites_test world_road_mesh_test world_road_raster_test
-                   world_raster_test world_bundle_test world_bundle_v2_test world_generated_test world_spec_test world_cloud_test world_weather_test world_water_bodies_test algo_distance_transform_test algo_det_math_test ocean_spectrum_test ocean_shore_test ocean_sea_test ocean_wind_test)
+                   world_raster_test world_bundle_test world_bundle_v2_test world_generated_test world_spec_test world_family_test world_cloud_test world_weather_test world_water_bodies_test algo_distance_transform_test algo_det_math_test ocean_spectrum_test ocean_shore_test ocean_sea_test ocean_wind_test)
   cvc_discover_tests(${_lsys_test})
 endforeach()
 # The water's long runs (a channel's walls, a thin wall, a moving source's wake) take 105-195 s
@@ -3981,6 +4006,30 @@ set_tests_properties(state_exec_async_test_slice256 PROPERTIES ENVIRONMENT "CVC_
 add_test(NAME ariadne_runtime_test_slice256 COMMAND ariadne_runtime_test)
 set_tests_properties(ariadne_runtime_test_slice256 PROPERTIES ENVIRONMENT "CVC_EXEC_SLICE_STEPS=256"
                                                               RUN_SERIAL TRUE)
+# Threaded Stage 3's S3c (S3.md section 5; td 4.13, 7): the groups, router, exec_pool and Ariadne
+# runtime suites again, whole, with CVC_EXEC_FORCE_PROCESS_MOVE=1 (read as a pool is made): every
+# 10 pumps of a spawn group of a set of two or more, each movable ready process moves on to the
+# next group of its set. Results and step counts must not change (S3c's exit; no suite asserts
+# what depends on the schedule). The process half alone: CVC_EXEC_FORCE_MOVE, the group half (each
+# pump on another thread), defeats td 4.4's small-frame rule, which GR-9 and three exec_pool_test
+# cases assert. The groups and router suites each have a sentinel, S3cF_ForcedMovesHappenExactly-
+# UnderTheProcessKnob, which fails a leg where nothing moved (and a default run where something
+# did). exec_pool_test's PoolMove cases turn the trigger on themselves and skip their zero checks
+# under the variable, which also moves their unforced runs' children. ariadne_runtime_test's leg
+# moves nothing: Ariadne's spawn context has a hook, so its children are not movable (S3-Q5), and
+# the suite builds no set of its own; it checks only that the variable disturbs nothing.
+# Ariadne's RUN_SERIAL as its slice-256 leg's: its time caps count the wall clock. Plain CTest
+# legs: the sanitizer jobs run each binary once.
+add_test(NAME state_exec_groups_test_force_process_move COMMAND state_exec_groups_test)
+add_test(NAME state_exec_router_test_force_process_move COMMAND state_exec_router_test)
+add_test(NAME exec_pool_test_force_process_move COMMAND exec_pool_test)
+add_test(NAME ariadne_runtime_test_force_process_move COMMAND ariadne_runtime_test)
+set_tests_properties(state_exec_groups_test_force_process_move
+                     state_exec_router_test_force_process_move
+                     exec_pool_test_force_process_move
+                     ariadne_runtime_test_force_process_move
+                     PROPERTIES ENVIRONMENT "CVC_EXEC_FORCE_PROCESS_MOVE=1" TIMEOUT 1800)
+set_tests_properties(ariadne_runtime_test_force_process_move PROPERTIES RUN_SERIAL TRUE)
 cvc_discover_tests(async_lane_test)
 cvc_discover_tests(state_exec_scheduler_test)
 cvc_discover_tests(state_exec_locks_test)
@@ -4083,6 +4132,7 @@ cvc_discover_tests(nav_binding_test)
 cvc_discover_tests(nav_trace_test)
 cvc_discover_tests(nav_arms_test)
 cvc_discover_tests(nav_scrub_test)
+cvc_discover_tests(nav_coef_train_worlds_test)
 cvc_discover_tests(input_trace_test)
 cvc_discover_tests(nav_sim_world_agents_test)
 cvc_discover_tests(physics_parity_test)
@@ -4142,6 +4192,12 @@ set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS procedural_geometry_
 add_test(NAME physics_replay_test COMMAND physics_replay_test ${CVC_PHYSICS_REPLAY_TRACE})
 set_tests_properties(physics_replay_test PROPERTIES SKIP_RETURN_CODE 77)
 set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS physics_replay_test)
+# world_identity_golden_test (plain main()): every spec in data/world_identity_golden.json makes
+# its recorded id and digests (docs/roadmap/WORLD_IDENTITY.md section 4.4).
+add_test(NAME world_identity_golden_test COMMAND world_identity_golden_test
+         ${CVC_WORLD_IDENTITY_GOLDEN})
+set_tests_properties(world_identity_golden_test PROPERTIES TIMEOUT 900)
+set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS world_identity_golden_test)
 # permissive_libs_test (plain main()): Qhull, Clipper2, CDT and Shewchuk's predicates on known
 # answers, against each other, and on two threads at once.
 add_test(NAME permissive_libs_test COMMAND permissive_libs_test)

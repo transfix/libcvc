@@ -158,6 +158,10 @@ public:
   // Register a host handler for an action event name (a Button / MenuItemAction
   // `on:`). The handler runs on the host thread inside drain(), never in the walk.
   void on(std::string event, std::function<void()> handler);
+  // ARIADNE_SHELL.md 4.9 (SH19) a program's (quit) at `scope` (its context's chroot): in a mount,
+  // queued to quit the application around it at the next drain (true); the document's own, false,
+  // and the caller quits as before. Any thread.
+  bool quit_mounted(const std::string &scope);
 
   // §5.30 a scene view's pick at the pointer, for a right-click menu's `event`: the fields an
   // `input: pick` viewport writes (x, y, z, hit, node, i, j, k, value, axis, view, mods) and the
@@ -226,6 +230,12 @@ public:
   // it), like post_input; the program runs in the next drain(). A host that catches an OS signal on
   // another thread hands it over.
   bool post_signal(const std::string &signal, const std::string &source = "host");
+  // docs/roadmap/ARIADNE_SHELL_SH17.md 4.8 (SH17c) before the host ends on a signal the document
+  // did not take (a SIGTERM): an application in a process of its own runs the handler the signal
+  // reached in that process, so this drains until each such handler has ended, at most `seconds`,
+  // then closes those processes, killing at once the ones whose handlers had not ended. True when
+  // every handler ended in time. Host thread, outside a pump.
+  bool finish_signals(double seconds = 2.0);
 
   // §12 channel enforcement (runtime backstop): install the document's channel policy so a program
   // `on:`/resident that sends or receives on an UNDECLARED channel is refused at run time — the

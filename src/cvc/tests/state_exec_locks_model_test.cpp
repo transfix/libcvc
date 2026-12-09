@@ -1171,6 +1171,47 @@ public:
     out = N_;
   }
 
+  // -- 4.16 (S3c, lockmodel.py's revision 6)
+  // ------------------------------------------------------------------------
+  /// A holder's record and every hold of it rekeyed from P to (H2, P.pid), by P's home inside the
+  /// detach's post (protocol 9.1); false, changing nothing, when H2 is not attached.
+  bool move(lock_pid P, home_id H2, spec_notes &out) {
+    begin();
+    out.clear();
+    if (!homes.count(H2))
+      return false;
+    require(homes.count(P.home) > 0 && H2 != P.home, "move: P's home is not attached, or is H2");
+    auto it = recs.find(P);
+    require(it != recs.end() && !it->second.ticket, "move: P has no rec, or has a ticket");
+    const lock_pid P2{H2, P.pid};
+    require(!recs.count(P2), "move: (H2, pid) has a rec"); // pids are pool-wide
+    spec_rec r = it->second;
+    recs.erase(it);
+    for (auto hid : r.holds)
+      holds.at(hid).pid = P2; // the trie lists hold ids: no count changes
+    auto &r2 = recs[P2] = r;
+    seeds_ = {P, P2};
+    relevel_all({P, P2});
+    // ghost (4.16): P has no edge out, so no other inherited priority changes, and P2's is P's
+    if (!N_.empty() || r2.inh != start_inh_.at(P))
+      fail("4.16", "move of " + pid_str(P) + ": relevel_all posted " + std::to_string(N_.size()) +
+                       " notes, or inh " + std::to_string(r2.inh) +
+                       " != " + std::to_string(start_inh_.at(P)) + " before");
+    if (applies(P2)) {
+      // a hint to H2, coalesced as relevel_all's are (4.3); the adopt re-reads (protocol 9.2)
+      if (opts.coalesce && r2.rl) {
+        ++relevels_coalesced;
+      } else {
+        if (opts.coalesce)
+          r2.rl = true;
+        N_.push_back({H2, dt::lock_post{dt::lock_post::kind::relevel, P.pid, 0}});
+        ++relevels;
+      }
+    }
+    out = N_;
+    return true;
+  }
+
   // -- 4.13
   // -----------------------------------------------------------------------------------------------
   int read_inh(lock_pid P) {
@@ -1829,6 +1870,26 @@ public:
     after(desc);
   }
 
+  /// 4.16 (S3c): the result (moved, or refused) and the notes must be equal.
+  bool move(lock_pid P, home_id H2, spec_notes &N) {
+    const std::string desc = "move " + pid_str(P) + " to H" + std::to_string(H2);
+    bool r = spec_call(
+        desc, [&] { return spec.move(P, H2, N); },
+        [&] {
+          dt::lock_notes rn;
+          real->move(P, H2, rn);
+        });
+    if (real) {
+      dt::lock_notes rn;
+      bool rr = real_call(desc, [&] { return real->move(P, H2, rn); });
+      if (r != rr)
+        mismatch(desc, "result", r ? "moved" : "refused", rr ? "moved" : "refused");
+      compare_notes(desc, N, rn);
+    }
+    after(desc);
+    return r;
+  }
+
   int read_inh(lock_pid P) {
     const std::string desc = "read_inh " + pid_str(P);
     int v = spec.read_inh(P);
@@ -2271,6 +2332,10 @@ enum world_mutation : std::uint32_t {
   no_set_base = 1u << 2,             // ('no-set-base') set-priority skips the home's set_base
   wait_unwind_drops_grant = 1u << 3, // 5.4 before the L3 review fix: the defensive path's resume
                                      // drops a grant another home made (its hold left unmirrored)
+  // S3c (lockmodel.py's revision 6, protocol 9): world.py's move mutations
+  rekey_at_adopt = 1u << 4,  // ('rekey-at-adopt') protocol 9's earlier sketch: rekeyed in the adopt
+  adopt_no_reread = 1u << 5, // ('adopt-no-reread') the adopt does not re-read a holder's level
+  adopt_keeps_inh = 1u << 6, // ('adopt-keeps-inh') the adopt keeps the source's inherited level
 };
 
 struct proc_cfg {
@@ -2280,8 +2345,7 @@ struct proc_cfg {
   int base = 0;
 };
 
-/// world.py's Config, without the parts of other phases (group teardown, L4's) and of
-/// explore_scripts.py (scripted processes).
+/// world.py's Config, without explore_scripts.py's parts (scripted processes).
 struct config {
   std::string name;
   std::vector<bool> homes; // prio of each home; its id is its index (attach order)
@@ -2323,6 +2387,13 @@ struct config {
   /// Set when the table refused this configuration's homes (one_home off, a second home): the
   /// world then runs the oracle alone.
   bool real_dropped = false;
+  /// world.py's group_teardown (5.7, L4): a destroy is a group's teardown, the port closed, a kill
+  /// per process, then the detach.
+  bool group_teardown = false;
+  /// world.py's moves (S3c, protocol 9): the moves each process may make to another home; 0: none.
+  /// A move is two actions, the source's (move) and the target's (adopt), and a group's teardown
+  /// leaves the router after its close and refuses the adopts still queued after its detach.
+  int moves = 0;
 };
 
 enum class ak : std::uint8_t {
@@ -2344,7 +2415,9 @@ enum class ak : std::uint8_t {
   frelease,
   fcancel,
   attach,
-  wraise // scenarios only, never enabled: a raise into a parked waiter (5.4's defensive path)
+  wraise, // scenarios only, never enabled: a raise into a parked waiter (5.4's defensive path)
+  move,   // S3c: a = pid, b = the target home (the source's part, one event)
+  adopt   // S3c: a = home (the target's part, which costs nothing, as a post)
 };
 /// One action: a = pid or home (or the capacity), b = request index, value or abandon, c = the
 /// request kind or a foreign id.
@@ -2359,7 +2432,9 @@ action act(ak k, int a = 0, int b = 0, std::uint64_t c = 0) {
   return action{k, static_cast<std::int8_t>(a), static_cast<std::int16_t>(b),
                 static_cast<std::uint32_t>(c)};
 }
-bool costs_event(ak k) { return k != ak::hstep && k != ak::post && k != ak::cachecap; }
+bool costs_event(ak k) {
+  return k != ak::hstep && k != ak::post && k != ak::cachecap && k != ak::adopt;
+}
 /// world.py's STEPS: the actions that run a step of a process, which advance its home's progress
 /// cell (a logical clock).
 bool steps_process(ak k) {
@@ -2388,7 +2463,10 @@ enum class pk : std::uint8_t {
   destroy_clear,
   defensive_resume,
   detach,
-  dlv_append // split_post: the post's critical section under the target port's mutex
+  dlv_append,   // split_post: the post's critical section under the target port's mutex
+  gkill,        // group_teardown: one kill of the teardown
+  route_out,    // moves: the group leaves the router (routed out: no post is accepted)
+  refuse_adopts // moves: ~async_scheduler refuses the adopts still queued (after the detach)
 };
 struct pending_op {
   pk k = pk::block;
@@ -2400,7 +2478,7 @@ struct pending_op {
 };
 bool local_op(pk k) {
   return k == pk::after_block || k == pk::end_clear || k == pk::exit_handler ||
-         k == pk::destroy_clear;
+         k == pk::destroy_clear || k == pk::refuse_adopts;
 }
 std::string pending_str(const pending_op &o) {
   switch (o.k) {
@@ -2428,6 +2506,12 @@ std::string pending_str(const pending_op &o) {
     return "detach";
   case pk::dlv_append:
     return "dlv_append to H" + std::to_string(o.tgt) + " " + post_str(o.post);
+  case pk::gkill:
+    return "gkill p" + std::to_string(o.pid);
+  case pk::route_out:
+    return "route_out";
+  case pk::refuse_adopts:
+    return "refuse_adopts";
   }
   return "?";
 }
@@ -2479,7 +2563,8 @@ struct mhold {
   bool in_handler = false;
 };
 
-enum class pstatus : std::uint8_t { run, parked, ended };
+/// moving (S3c): in no home's table, its adopt queued at `hid` (protocol 9).
+enum class pstatus : std::uint8_t { run, parked, ended, moving };
 
 struct proc {
   int hid = 0;
@@ -2497,6 +2582,8 @@ struct proc {
   std::vector<frame> frames;
   int req_left = 0, sig_left = 0, prio_left = 0;
   int pc = 0, hpc = 0;
+  int mv_from = -1;   // S3c: while moving, the source home (hid is the target); else -1
+  int moves_left = 0; // S3c: the moves it may still make
   lock_pid P() const { return lock_pid{home_id(hid), pid}; }
 };
 
@@ -2513,6 +2600,8 @@ struct home_t {
   /// With the real table: a lock_port the table captures in each notification for this home (the
   /// world's port above stands for it: the table only carries it, 4.14).
   port_ptr table_port;
+  std::deque<int> ingress; // S3c: the pids of the adopts queued in its scheduler, FIFO
+  bool routed_out = false; // S3c: its group has left the router (closed to posts)
 };
 
 /// Whether the real table accepts `n` homes with one_home off (the stale-wake scenarios need two
@@ -2568,6 +2657,7 @@ public:
       p.req_left = cfg.req_per_proc;
       p.sig_left = cfg.signals;
       p.prio_left = cfg.prio_changes;
+      p.moves_left = cfg.moves;
       procs.emplace(pc.pid, std::move(p));
     }
     if (!cfg.cache_choice)
@@ -2639,13 +2729,15 @@ public:
       }
       if (!h.port.empty())
         acts.push_back(act(ak::post, h.hid));
+      if (!h.ingress.empty())
+        acts.push_back(act(ak::adopt, h.hid));
       if (cfg.destroy)
         acts.push_back(act(ak::destroy, h.hid));
       if (cfg.cache_clear && !h.cache.empty())
         acts.push_back(act(ak::cclear, h.hid));
     }
     for (const auto &[pid, p] : procs) {
-      if (p.status == pstatus::ended || !idle(p.hid))
+      if (p.status == pstatus::ended || p.status == pstatus::moving || !idle(p.hid))
         continue;
       if (cfg.foreign)
         foreign_acts(p, acts);
@@ -2655,6 +2747,10 @@ public:
             acts.push_back(act(ak::prio, pid, v));
       for (bool ab : cfg.kills)
         acts.push_back(act(ak::kill, pid, ab ? 1 : 0));
+      if (p.moves_left > 0) // S3c: a move to every other attached home; a waiter's is refused
+        for (const auto &t : homes)
+          if (t.hid != p.hid && t.attached)
+            acts.push_back(act(ak::move, pid, t.hid));
       if (p.status == pstatus::parked) {
         if (p.lock_deadline)
           acts.push_back(act(ak::deadline, pid));
@@ -2750,6 +2846,14 @@ public:
       return "foreign p" + std::to_string(a.a) + " release hold " + std::to_string(a.c);
     case ak::fcancel:
       return "foreign p" + std::to_string(a.a) + " cancel ticket " + std::to_string(a.c);
+    case ak::move:
+      return "move p" + std::to_string(a.a) + " from H" + std::to_string(procs.at(a.a).hid) +
+             " to H" + std::to_string(a.b);
+    case ak::adopt:
+      return "H" + std::to_string(a.a) + " adopts " +
+             (homes.at(std::size_t(a.a)).ingress.empty()
+                  ? std::string("<none>")
+                  : "p" + std::to_string(homes.at(std::size_t(a.a)).ingress.front()));
     }
     return "?";
   }
@@ -2815,6 +2919,12 @@ public:
     case ak::wraise:
       a_wraise(a.a);
       return;
+    case ak::move:
+      a_move(a.a, a.b);
+      return;
+    case ak::adopt:
+      a_adopt(a.a);
+      return;
     }
   }
 
@@ -2841,12 +2951,20 @@ public:
       o += "] cache" + keys_br(h.cache) + " pending[";
       for (const auto &op : h.pending)
         o += pending_str(op) + ";";
-      o += "]\n";
+      o += "]";
+      if (cfg.moves) { // World.key()'s moves state, only where moves are on
+        o += std::string(" r") + (h.routed_out ? "1" : "0") + " in[";
+        for (int pid : h.ingress)
+          o += std::to_string(pid) + ";";
+        o += "]";
+      }
+      o += "\n";
     }
     for (const auto &[pid, p] : procs) {
       o += "p" + std::to_string(pid) + " h" + std::to_string(p.hid) + " " +
            (p.status == pstatus::run      ? "run"
             : p.status == pstatus::parked ? "parked"
+            : p.status == pstatus::moving ? "moving"
                                           : "ended") +
            " pr" + std::to_string(p.priority) + " in" + inh_str(p.inherited) + " L[";
       for (const auto &h : p.locks)
@@ -2864,7 +2982,10 @@ public:
              (f.ih ? "1" : "0") + ":" + (f.tid ? std::to_string(*f.tid) : std::string("-")) + ";";
       o += "] r" + std::to_string(p.req_left) + " s" + std::to_string(p.sig_left) + " q" +
            std::to_string(p.prio_left) + " pc" + std::to_string(p.pc) + " hpc" +
-           std::to_string(p.hpc) + "\n";
+           std::to_string(p.hpc);
+      if (cfg.moves)
+        o += " mf" + std::to_string(p.mv_from) + " ml" + std::to_string(p.moves_left);
+      o += "\n";
     }
     return o;
   }
@@ -2913,9 +3034,14 @@ public:
       if (home.destroyed || !home.pending.empty())
         continue;
       for (auto &[pid, p] : procs)
-        if (p.hid == home.hid)
+        if (p.hid == home.hid && p.status != pstatus::moving)
           check_proc(p);
     }
+    // S3c (protocol 9): a process in flight, while its target is attached (once the target's
+    // detach_home has ended its record, the refusal clears its mirror)
+    for (auto &[pid, p] : procs)
+      if (p.status == pstatus::moving && sp.homes.count(home_id(p.hid)))
+        check_moving(p);
     // I8 base clause: rec.base == p.priority
     for (const auto &[P, r] : sp.recs) {
       auto p = procs.find(P.pid);
@@ -2934,10 +3060,48 @@ public:
   }
 
   bool quiescent() const {
+    // S3c: an adopt queued is a drain still to come, as a post is
     for (const auto &h : homes)
-      if (!h.destroyed && (!h.pending.empty() || !h.port.empty()))
+      if (!h.destroyed && (!h.pending.empty() || !h.port.empty() || !h.ingress.empty()))
         return false;
     return true;
+  }
+
+  /// S3c (I3's home side, protocol 9): a moving process has no ticket and is not parked, and its
+  /// mirror is exactly the holds of its one record, rekeyed to the target at the post (under
+  /// rekey_at_adopt, protocol 9.6's sketch, still the source's until the adopt).
+  void check_moving(const proc &p) {
+    auto &sp = M.spec;
+    if (p.lock_ticket || p.lock_waiting)
+      fail("model", "p" + std::to_string(p.pid) + " moves with a ticket or parked");
+    std::vector<lock_pid> recs;
+    for (lock_pid Q : {lock_pid{home_id(p.hid), p.pid}, lock_pid{home_id(p.mv_from), p.pid}})
+      if (sp.recs.count(Q))
+        recs.push_back(Q);
+    const std::string who = "p" + std::to_string(p.pid) + ", moving from H" +
+                            std::to_string(p.mv_from) + " to H" + std::to_string(p.hid);
+    if (p.locks.empty()) {
+      if (!recs.empty())
+        fail("I3", who + ", holds nothing but has the record " + pid_str(recs[0]));
+      return;
+    }
+    std::set<std::uint64_t> mine;
+    for (const auto &h : p.locks)
+      mine.insert(h.id);
+    if (recs.empty())
+      fail("I3", who + ", has holds " + join_u64(mine) +
+                     " in its mirror but no record: its locks are lost");
+    const auto &rec = sp.recs.at(recs[0]);
+    if (mine != rec.holds)
+      fail("I3", who + ", mirror " + join_u64(mine) + " != the holds " + join_u64(rec.holds) +
+                     " of its record " + pid_str(recs[0]));
+    for (const auto &h : p.locks) {
+      const auto &mh = sp.holds.at(h.id);
+      if (mh.keys != h.keys || mh.mode != h.mode)
+        fail("mirror",
+             who + ", mirror hold " + std::to_string(h.id) + " does not match the manager");
+      M.check_hold_keys(h.id, h.keys);
+    }
   }
 
   void check_proc(proc &p) {
@@ -3187,6 +3351,12 @@ public:
             break;
           }
       if (!a)
+        for (const auto &h : homes)
+          if (!h.destroyed && h.attached && !h.ingress.empty()) {
+            a = act(ak::adopt, h.hid);
+            break;
+          }
+      if (!a)
         for (const auto &[pid, p] : procs) {
           if (p.status != pstatus::run)
             continue;
@@ -3226,8 +3396,8 @@ public:
     }
     while (!quiescent())
       for (const auto &h : homes)
-        if (!h.destroyed && (!h.pending.empty() || !h.port.empty())) {
-          do_(act(h.pending.empty() ? ak::post : ak::hstep, h.hid));
+        if (!h.destroyed && (!h.pending.empty() || !h.port.empty() || !h.ingress.empty())) {
+          do_(act(!h.pending.empty() ? ak::hstep : !h.port.empty() ? ak::post : ak::adopt, h.hid));
           check();
         }
     check();
@@ -3474,6 +3644,15 @@ private:
     case pk::dlv_append:
       op_dlv_append(hid, op.tgt, op.post);
       return;
+    case pk::gkill:
+      op_gkill(op.pid);
+      return;
+    case pk::route_out:
+      homes.at(std::size_t(hid)).routed_out = true; // leave_router, under the ingress mutex
+      return;
+    case pk::refuse_adopts:
+      op_refuse_adopts(hid);
+      return;
     }
   }
 
@@ -3590,15 +3769,49 @@ private:
     // 5.7: detach_home's precondition, asserted outside the operation
     if (!homes.at(std::size_t(hid)).closed)
       fail("5.7", "detach_home of H" + std::to_string(hid) + " called with its port open");
+    // group_teardown (5.7, L4): the kills ended every process of the group's table; a record left
+    // is a moving process's (S3c: rekeyed here at the post, its adopt queued, it is right to end
+    // it; one moving away, only under rekey_at_adopt, is ended too, and check_moving reports it)
+    if (cfg.group_teardown)
+      for (const auto &[P, r] : M.spec.recs)
+        if (int(P.home) == hid && procs.at(P.pid).status != pstatus::moving)
+          fail("5.7", "group teardown: detach_home of H" + std::to_string(hid) +
+                          " finds recs its kills left");
     spec_notes N;
     auto b = snap();
     M.detach_home(home_id(hid), N);
     transitions("detach_home", b);
     auto ops = dlv_ops(N);
+    if (cfg.moves) {
+      pending_op ra;
+      ra.k = pk::refuse_adopts;
+      ops.push_back(ra);
+    }
     pending_op dc;
     dc.k = pk::destroy_clear;
     ops.push_back(dc);
     push_front(hid, ops);
+  }
+
+  void op_gkill(int pid) {
+    // one kill of a group's teardown, on the group's thread (5.6, as a_kill)
+    if (procs.at(pid).status == pstatus::ended)
+      return;
+    a_kill(pid, true);
+  }
+
+  void op_refuse_adopts(int hid) {
+    // S3c (protocol 9.3): ~async_scheduler, after the home's reset, refuses what its ingress still
+    // holds: each queued adopt's process is killed in no table (end_untabled). Its record, rekeyed
+    // here at the post, was ended by this home's detach_home, so only its mirror is cleared
+    auto &h = homes.at(std::size_t(hid));
+    for (int pid : h.ingress) {
+      auto &p = procs.at(pid);
+      p.status = pstatus::ended;
+      p.mv_from = -1;
+      end_clear(p);
+    }
+    h.ingress.clear();
   }
 
   // -- 5.9 posts
@@ -3611,8 +3824,10 @@ private:
   }
 
   proc *proc_of_home(int hid, int pid) {
+    // S3c: a moving process is in no home's table (a post for it finds none, 5.9)
     auto it = procs.find(pid);
-    if (it == procs.end() || it->second.hid != hid || it->second.status == pstatus::ended)
+    if (it == procs.end() || it->second.hid != hid || it->second.status == pstatus::ended ||
+        it->second.status == pstatus::moving)
       return nullptr;
     return &it->second;
   }
@@ -3995,9 +4210,91 @@ private:
     // 5.7: ~lock_home first closes the port under port.mu; detach_home is a later action of the
     // same thread, so other homes may act (and post) in between
     homes.at(std::size_t(hid)).closed = true;
+    std::vector<pending_op> ops;
+    if (cfg.moves) {
+      // S3c (protocol 9.3): the group leaves the router after its close; until then it is open,
+      // and a move's post may still rekey a record to it and queue an adopt
+      pending_op ro;
+      ro.k = pk::route_out;
+      ops.push_back(ro);
+    }
+    if (cfg.group_teardown) {
+      // 5.7, L4 (design 9.2, td 4.2): with the group's token held, no pump runs; a kill per process
+      // of its table (end and its delivery: home steps between which other homes act and post),
+      // then ~lock_home finds the port closed and detaches the home
+      for (const auto &[pid, p] : procs)
+        if (p.hid == hid && p.status != pstatus::ended && p.status != pstatus::moving) {
+          pending_op gk;
+          gk.k = pk::gkill;
+          gk.pid = pid;
+          ops.push_back(gk);
+        }
+    }
     pending_op d;
     d.k = pk::detach;
-    push_front(hid, {d});
+    ops.push_back(d);
+    push_front(hid, ops);
+  }
+
+  // -- S3c: moves (lockmodel.py's revision 6, protocol 9)
+  // -------------------------------------------
+  void a_move(int pid, int to) {
+    // The source's part, in its drain (S3-Q7's detach and post, S3-Q8), one action: the post's
+    // critical section under both ingress mutexes. Refused, changing nothing, for a lock waiter
+    // (check_locks) or a target that is not open (routed out or destroyed), and for a holder
+    // whose target is no longer attached (move refused). Else a holder's record is rekeyed to the
+    // target (4.16), the process leaves the source's table, and its adopt is pushed into the
+    // target's ingress; the source delivers the move's notes after, as separate actions
+    auto &p = procs.at(pid);
+    auto &t = homes.at(std::size_t(to));
+    if (p.lock_ticket || p.lock_waiting)
+      return;
+    if (t.destroyed || t.routed_out)
+      return;
+    const int frm = p.hid;
+    spec_notes N;
+    if (!p.locks.empty() && !wmut(rekey_at_adopt)) {
+      auto b = snap();
+      const bool ok = M.move(p.P(), home_id(to), N);
+      transitions("move", b);
+      if (!ok)
+        return;
+    }
+    --p.moves_left;
+    p.status = pstatus::moving;
+    p.mv_from = frm;
+    p.hid = to;
+    t.ingress.push_back(pid);
+    push_front(frm, dlv_ops(N));
+  }
+
+  void a_adopt(int hid) {
+    // The target's part (S3-Q7's adopt), in its drain: its ingress's first adopt. The process
+    // enters its table with its inherited priority reset; a holder on a home that applies
+    // priorities then re-reads it at once (a relevel applied here, 5.9)
+    auto &h = homes.at(std::size_t(hid));
+    const int pid = h.ingress.front();
+    h.ingress.pop_front();
+    auto &p = procs.at(pid);
+    const int frm = p.mv_from;
+    if (!wmut(adopt_keeps_inh))
+      p.inherited = INF;
+    p.status = pstatus::run;
+    p.mv_from = -1;
+    if (p.locks.empty())
+      return;
+    if (wmut(rekey_at_adopt)) {
+      // protocol 9.6's sketch: the target rekeys the record in the adopt, and the move's relevel,
+      // to this home, is applied at once
+      spec_notes N;
+      auto b = snap();
+      M.move(lock_pid{home_id(frm), pid}, home_id(hid), N);
+      transitions("move", b);
+      push_front(hid, dlv_ops(N));
+      return;
+    }
+    if (h.prio && !wmut(adopt_no_reread))
+      apply(hid, post_t{false, pid, 0});
   }
 
   void a_wraise(int pid) {
@@ -4629,6 +4926,37 @@ config config_named(const std::string &full) {
                    {{{kA}, X}, {{kAB}, S}, {{kAB}, X}, {{kAC}, X}, {{kB}, X}, {{kAB, kB}, X}});
     c.destroy = true;
     c.cache = {1};
+  } else if (name == "gdestroy") {
+    // 'destroy' as L4's group teardown (5.7): the port closed, a kill per process, the detach
+    c = homes_base("gdestroy", {true, false}, {{0, 1, "o1", 0}, {1, 2, "o1", 1}, {0, 3, "o2", -2}},
+                   {{{kA}, X}, {{kAB}, S}, {{kAC}, X}, {{kB}, X}});
+    c.destroy = true;
+    c.cache = {1};
+    c.group_teardown = true;
+  } else if (name == "moves" || name == "moves_mut") {
+    // S3c (protocol 9, lockmodel.py's revision 6): one move per process to the other home, the
+    // source's part (the detach, and the post that rekeys a holder's record) and the target's
+    // (the adopt); a waiter's move refused; a group teardown with an adopt queued to it or a
+    // move from it in flight; a priority and a round-robin home. 'moves_mut' rekeys in the
+    // adopt (protocol 9.6): I3 (a source torn down meanwhile) and I10 (a target torn down)
+    c = homes_base(name == "moves" ? "moves" : "moves_mut", {true, false},
+                   {{0, 1, "o1", 0}, {1, 2, "o1", 1}, {0, 3, "o2", -2}},
+                   {{{kA}, X}, {{kAB}, S}, {{kAC}, X}, {{kB}, X}});
+    c.destroy = true;
+    c.group_teardown = true;
+    c.moves = 1;
+    if (name == "moves_mut")
+      c.world_mutations = rekey_at_adopt;
+  } else if (name == "moves3") {
+    // 'moves' over three homes of one process each (two priority homes and a round-robin one),
+    // relevel coalescing on (the flag travels with the rekeyed record)
+    c = homes_base("moves3", {true, false, true},
+                   {{0, 1, "o1", 0}, {1, 2, "o1", 1}, {2, 3, "o2", -2}},
+                   {{{kA}, X}, {{kAB}, S}, {{kAC}, X}, {{kB}, X}});
+    c.destroy = true;
+    c.group_teardown = true;
+    c.moves = 1;
+    c.coalesce = true;
   } else if (name == "l1") {
     c = l1_config();
   } else if (name == "l1x") {
@@ -4649,8 +4977,9 @@ config config_named(const std::string &full) {
 
 /// explore.py's two- and three-home configurations, in its order.
 const std::vector<std::string> kHomesConfigs = {
-    "core",    "wide",      "handlers",   "priority", "destroy", "coalesce",   "attach", "noinh",
-    "foreign", "splitpost", "splitpost2", "cache",    "two2",    "grantseeds", "three"};
+    "core",   "wide",       "handlers", "priority",  "destroy",    "coalesce",
+    "attach", "noinh",      "foreign",  "splitpost", "splitpost2", "cache",
+    "two2",   "grantseeds", "three",    "gdestroy",  "moves",      "moves3"};
 
 /// CVC_LOCKS_MODEL_COALESCE=1: the '+c' variant of each (coalescing on, the production setting).
 bool coalesce_variants() { return env_int("CVC_LOCKS_MODEL_COALESCE", 0) == 1; }
@@ -5294,6 +5623,132 @@ std::string scenario_unwound_wait_granted(std::uint32_t wmut = 0) {
   return "ok";
 }
 
+// -- S3c: moves (scenarios.py's move scenarios, lockmodel.py's revision 6, protocol 9) ------------
+
+/// scenarios.py's mkm: moves between a priority home (H0) and a round-robin one (H1), each torn
+/// down as a group in the destructor's order; p1 and p3 (base -5) on H0, p2 on H1.
+world mkm(std::uint32_t wmut = 0) {
+  config c;
+  c.name = "moves scenario";
+  c.homes = {true, false};
+  c.procs = {{0, 1, "o", 0}, {1, 2, "o", 0}, {0, 3, "o", -5}};
+  c.kinds = {rkind::wait, rkind::wait_dl, rkind::ifavail, rkind::t0};
+  c.max_depth = 3;
+  c.max_hdepth = 2;
+  c.signals = 2;
+  c.kills = {true, false};
+  c.destroy = true;
+  c.prio_values = {-10, -2, 0, 2, 5, 10};
+  c.world_mutations = wmut;
+  c.prio_changes = 3;
+  c.req_per_proc = 5;
+  c.group_teardown = true;
+  c.moves = 2;
+  c.real = use_real();
+  return world(std::move(c));
+}
+
+std::string scenario_move_holder(std::uint32_t wmut = 0) {
+  // p1 holds X a on H0 and p3's wait boosts it to -5; moved to the round-robin H1 its record and
+  // hold are (H1, 1)'s, it shows no boost there, and its release on H1 grants p3
+  auto w = mkm(wmut);
+  run(w, {R(w, 1, {"a"}, X), R(w, 3, {"a"}, X)});
+  MODEL_ASSERT(w.procs.at(3).status == pstatus::parked && w.procs.at(1).inherited == -5, "");
+  step(w, act(ak::move, 1, 1));
+  const std::uint64_t h = w.procs.at(1).locks.at(0).id;
+  MODEL_ASSERT(w.procs.at(1).status == pstatus::moving && !w.M.spec.recs.count(lock_pid{0, 1}) &&
+                   w.M.spec.holds.at(h).pid == (lock_pid{1, 1}),
+               "");
+  step(w, act(ak::adopt, 1));
+  const auto &p1 = w.procs.at(1);
+  MODEL_ASSERT(p1.status == pstatus::run && p1.hid == 1 && p1.inherited == INF,
+               "p1 " << p1.hid << " " << inh_str(p1.inherited));
+  MODEL_ASSERT(w.M.spec.recs.at(lock_pid{1, 1}).inh == -5, "the manager's value, not applied");
+  run(w, {act(ak::finish, 1)});
+  MODEL_ASSERT(w.procs.at(3).status == pstatus::run && top(w, 3).outcome.k == outcome_t::granted,
+               "p3 not granted a");
+  w.drain();
+  return "ok";
+}
+
+std::string scenario_move_reread(std::uint32_t wmut = 0) {
+  // p2 holds X a on the round-robin H1 and p3 (-5, H0) waits for it; moved to H0, the move's
+  // relevel reaches H0 before the adopt and finds no process; the adopt re-reads -5
+  auto w = mkm(wmut);
+  run(w, {R(w, 2, {"a"}, X), R(w, 3, {"a"}, X)});
+  MODEL_ASSERT(w.procs.at(2).inherited == INF && w.M.spec.recs.at(lock_pid{1, 2}).inh == -5, "");
+  step(w, act(ak::move, 2, 0));
+  while (!w.homes[1].pending.empty()) // H1 posts the relevel to H0's port
+    step(w, act(ak::hstep, 1));
+  MODEL_ASSERT(w.homes[0].port.size() == 1 && !w.homes[0].port.front().wake &&
+                   w.homes[0].port.front().pid == 2,
+               "");
+  step(w, act(ak::post, 0)); // no process 2 on H0 yet: ignored
+  MODEL_ASSERT(w.procs.at(2).inherited == INF, "");
+  step(w, act(ak::adopt, 0));
+  MODEL_ASSERT(w.procs.at(2).hid == 0 && w.procs.at(2).inherited == -5,
+               inh_str(w.procs.at(2).inherited));
+  run(w, {act(ak::finish, 2)});
+  MODEL_ASSERT(w.procs.at(3).status == pstatus::run, "p3 not granted a");
+  w.drain();
+  return "ok";
+}
+
+std::string scenario_move_waiter_refused() {
+  // a lock waiter never moves (check_locks): the move changes nothing
+  auto w = mkm();
+  run(w, {R(w, 1, {"a"}, X), R(w, 2, {"a"}, X)});
+  MODEL_ASSERT(w.procs.at(2).status == pstatus::parked, "");
+  const std::string before = w.dump();
+  step(w, act(ak::move, 2, 0));
+  MODEL_ASSERT(w.dump() == before && w.homes[0].ingress.empty(), "the refused move changed state");
+  w.drain();
+  return "ok";
+}
+
+std::string scenario_move_source_destroyed(std::uint32_t wmut = 0) {
+  // p1 holds X a on H0, p2 waits for it on H1; p1 moves to H1 and H0 is torn down before the
+  // adopt: its detach_home finds no record of p1 (rekeyed at the post), p1 is adopted holding a,
+  // and its release grants p2
+  auto w = mkm(wmut);
+  run(w, {R(w, 1, {"a"}, X), R(w, 2, {"a"}, X)});
+  step(w, act(ak::move, 1, 1));
+  step(w, act(ak::destroy, 0));
+  while (!w.homes[0].pending.empty()) // routed out, p3's kill, the detach
+    step(w, act(ak::hstep, 0));
+  MODEL_ASSERT(
+      w.homes[0].destroyed && !w.M.spec.homes.count(0) && w.M.spec.recs.count(lock_pid{1, 1}), "");
+  step(w, act(ak::adopt, 1));
+  MODEL_ASSERT(w.procs.at(1).status == pstatus::run && w.procs.at(1).locks.size() == 1, "");
+  run(w, {act(ak::finish, 1)});
+  MODEL_ASSERT(w.procs.at(2).status == pstatus::run && top(w, 2).outcome.k == outcome_t::granted,
+               "p2 not granted a");
+  w.drain();
+  return "ok";
+}
+
+std::string scenario_move_target_destroyed(std::uint32_t wmut = 0) {
+  // p1 holds X a on H0, p3 waits for it; p1 moves to H1, which is torn down with the adopt
+  // queued: H1's detach_home ends the record rekeyed to it (abandon), the refusal kills p1, and
+  // p3 is granted a with the abandoned flag
+  auto w = mkm(wmut);
+  run(w, {R(w, 1, {"a"}, X), R(w, 3, {"a"}, X)});
+  step(w, act(ak::move, 1, 1));
+  step(w, act(ak::destroy, 1));
+  while (!w.homes[1].pending.empty()) // routed out, p2's kill, the detach, the refusal
+    step(w, act(ak::hstep, 1));
+  MODEL_ASSERT(w.procs.at(1).status == pstatus::ended && !w.M.spec.recs.count(lock_pid{1, 1}) &&
+                   !w.M.spec.recs.count(lock_pid{0, 1}),
+               "");
+  settle(w); // H0 applies p3's wake
+  run(w, {act(ak::enter_step, 3)});
+  const auto &p3 = w.procs.at(3);
+  MODEL_ASSERT(p3.status == pstatus::run && !p3.locks.empty() && p3.locks[0].abandoned,
+               "p3 not granted a with the abandoned flag");
+  w.drain();
+  return "ok";
+}
+
 // =============================================================================================
 // 8. Random runs (random_runs.py: on one home of prio false, phase L1, or prio true, phase L2;
 //    over one to three homes, phase L3)
@@ -5874,6 +6329,9 @@ LT5_HOMES_CASES(Cache, "cache")
 LT5_HOMES_CASES(Two2, "two2")
 LT5_HOMES_CASES(Grantseeds, "grantseeds")
 LT5_HOMES_CASES(Three, "three")
+LT5_HOMES_CASES(Gdestroy, "gdestroy")
+LT5_HOMES_CASES(Moves, "moves")
+LT5_HOMES_CASES(Moves3, "moves3")
 #undef LT5_HOMES_CASES
 
 TEST(LocksModel, HomesSplitpostMut) {
@@ -5882,6 +6340,50 @@ TEST(LocksModel, HomesSplitpostMut) {
   // in flight across the close lands after it (port-race); it takes three events (two requests
   // and the destroy)
   expect_explored_violation("port-race", config_named("splitpost_mut"), 3);
+}
+
+// S3c (protocol 9.6): rekeying a moved holder's record in the adopt, protocol 9's earlier sketch.
+// A source torn down with the move in flight ends the record while the process goes on holding
+// its locks (I3: lost), and a target torn down with the adopt queued leaves the record of a
+// process its refusal kills (I10: leaked). Both take three events; the whole of bound 3 is
+// explored, and exactly those two are found (lockmodel.py's 'moves_mut').
+TEST(LocksModel, HomesMovesMut) {
+  LT5_NEEDS_TABLE();
+  const config cfg = config_named("moves_mut");
+  explore_options eo;
+  eo.bound = 3;
+  explore_result r;
+  try {
+    r = explore(cfg, eo);
+  } catch (const not_built &e) {
+    GTEST_SKIP() << kStubSkip << " (" << e.what() << ")";
+  }
+  print_result("explored", cfg, eo.bound, r);
+  EXPECT_TRUE(r.complete);
+  std::set<std::string> names;
+  for (const auto &[name, f] : r.violations)
+    names.insert(name);
+  EXPECT_EQ(names, (std::set<std::string>{"I10", "I10(drain)", "I3", "I3(drain)"}))
+      << report(cfg, r.violations);
+  std::printf("  caught as expected (I3, I10):\n%s", report(cfg, r.violations).c_str());
+}
+
+// S3c (protocol 9.2): the adopt's re-read and reset are what make a moved holder's level exact.
+// Without the re-read, the move's relevel applied before the adopt finds no process and the
+// adopted holder keeps INF (I8); keeping the source's copy carries a boost to a round-robin home
+// (I8's quiescent clause, second half). Each takes three events.
+TEST(LocksModel, HomesMovesAdoptNoReread) {
+  LT5_NEEDS_TABLE();
+  config cfg = config_named("moves");
+  cfg.world_mutations |= adopt_no_reread;
+  expect_explored_violation("I8", cfg, 3);
+}
+
+TEST(LocksModel, HomesMovesAdoptKeepsInh) {
+  LT5_NEEDS_TABLE();
+  config cfg = config_named("moves");
+  cfg.world_mutations |= adopt_keeps_inh;
+  expect_explored_violation("I8", cfg, 3);
 }
 
 TEST(LocksModel, HomesCoalesceNoClear) {
@@ -5896,7 +6398,7 @@ TEST(LocksModel, HomesCoalesceNoClear) {
 
 namespace {
 
-/// explore.py's counts (revision 5b of the model) of distinct states and of transitions. 'l1x' is
+/// explore.py's counts (revision 6 of the model) of distinct states and of transitions. 'l1x' is
 /// explore.py's 'l1' with signals=1 and foreign=True (tools/locks_model/README.md, "The C++ model
 /// check"); 'core' and the other configurations of two and three homes (L3.4) are explore.py's
 /// own; 'l2' is explore.py's (the same with coalesce=True, as here); 'noinh1' is explore.py's 'l2'
@@ -5917,7 +6419,8 @@ constexpr python_count kPythonCounts[] = {
     {"l2", 1, 121, 120},     {"l2", 2, 2587, 3624},     {"l2", 3, 42075, 63798},
     {"noinh1", 1, 121, 120}, {"noinh1", 2, 2323, 3360}, {"noinh1", 3, 33297, 55020},
 };
-/// L3.4's: explore.py's configurations of two and three homes ('core' is above).
+/// L3.4's: explore.py's configurations of two and three homes ('core' is above), and those of L4's
+/// group teardown and S3c's moves ('gdestroy', 'moves', 'moves3'; revision 6).
 constexpr python_count kPythonCountsHomes[] = {
     {"wide", 1, 40, 39},       {"wide", 2, 2612, 2683},     {"wide", 3, 97523, 145729},
     {"handlers", 1, 19, 33},   {"handlers", 2, 449, 754},   {"handlers", 3, 9857, 18248},
@@ -5933,6 +6436,9 @@ constexpr python_count kPythonCountsHomes[] = {
     {"two2", 1, 29, 28},       {"two2", 2, 747, 888},       {"two2", 3, 13959, 20516},
     {"grantseeds", 1, 25, 24}, {"grantseeds", 2, 663, 833}, {"grantseeds", 3, 15920, 25129},
     {"three", 1, 28, 27},      {"three", 2, 784, 945},      {"three", 3, 18382, 29205},
+    {"gdestroy", 1, 23, 22},   {"gdestroy", 2, 393, 496},   {"gdestroy", 3, 5640, 8425},
+    {"moves", 1, 31, 30},      {"moves", 2, 597, 847},      {"moves", 3, 9163, 15514},
+    {"moves3", 1, 40, 39},     {"moves3", 2, 951, 1483},    {"moves3", 3, 18221, 35484},
 };
 
 /// The world and the oracle against the Python model: on the oracle alone and with explore.py's
@@ -6488,4 +6994,47 @@ TEST(LocksModel, TwoHomesUnwoundWaitGrantedByAnotherHome) {
 TEST(LocksModel, TwoHomesMutationUnwoundWaitDropsGrant) {
   LT5_NEEDS_TABLE();
   expect_violation("I3", [] { return scenario_unwound_wait_granted(wait_unwind_drops_grant); });
+}
+
+// -- S3c: moves (scenarios.py's move scenarios and mutations; protocol 9) -------------------------
+
+TEST(LocksModel, MovesHolder) {
+  LT5_NEEDS_TABLE();
+  expect_ok([] { return scenario_move_holder(); });
+}
+TEST(LocksModel, MovesReread) {
+  LT5_NEEDS_TABLE();
+  expect_ok([] { return scenario_move_reread(); });
+}
+TEST(LocksModel, MovesWaiterRefused) {
+  LT5_NEEDS_TABLE();
+  expect_ok([] { return scenario_move_waiter_refused(); });
+}
+TEST(LocksModel, MovesSourceDestroyed) {
+  LT5_NEEDS_TABLE();
+  expect_ok([] { return scenario_move_source_destroyed(); });
+}
+TEST(LocksModel, MovesTargetDestroyed) {
+  LT5_NEEDS_TABLE();
+  expect_ok([] { return scenario_move_target_destroyed(); });
+}
+TEST(LocksModel, MovesMutationRekeyAtAdoptSourceDestroyed) {
+  LT5_NEEDS_TABLE();
+  // protocol 9.6: rekeyed in the adopt, the source torn down between: its locks lost (I3)
+  expect_violation("I3", [] { return scenario_move_source_destroyed(rekey_at_adopt); });
+}
+TEST(LocksModel, MovesMutationRekeyAtAdoptTargetDestroyed) {
+  LT5_NEEDS_TABLE();
+  // protocol 9.6: rekeyed in the adopt, the target torn down with it queued: locks leaked (I10)
+  expect_violation("I10", [] { return scenario_move_target_destroyed(rekey_at_adopt); });
+}
+TEST(LocksModel, MovesMutationAdoptNoReread) {
+  LT5_NEEDS_TABLE();
+  // protocol 9.2: a moved holder's boost not re-read (I8's quiescent clause)
+  expect_violation("I8", [] { return scenario_move_reread(adopt_no_reread); });
+}
+TEST(LocksModel, MovesMutationAdoptKeepsInh) {
+  LT5_NEEDS_TABLE();
+  // protocol 9.2: a boost carried to a round-robin home (I8's quiescent clause, second half)
+  expect_violation("I8", [] { return scenario_move_holder(adopt_keeps_inh); });
 }

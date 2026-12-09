@@ -22,6 +22,7 @@
 #include <cvc/state/state_exec/lock_manager.h>
 #include <cvc/state/state_exec/scheduler_base.h>
 #include <cvc/state/state_exec/types.h>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -328,12 +329,18 @@ public:
   void apply_post(const lock_post &post);
 
   // -- Stage 3 (S3-Q8; protocol 9): a holder's move between homes ------------------------------
-  /// Whether a holder may move between homes: false until the protocol's move is specified and
-  /// model-checked (S3c), so a move refuses a holder (move_refusal::holder).
+  /// Whether a holder may move between homes: true since S3c.3, the protocol's move specified and
+  /// model-checked (protocol 4.16 and 9; tools/locks_model's revision 6), so check_locks refuses
+  /// waiters only.
   bool moves_holders() const noexcept;
-  /// Inside the target's post_process (under its ingress mutex): rekey `p`'s record from this home
-  /// to `to` (lock_table::move). False when `to` is no longer attached: the post is then refused
-  /// and the process goes back to the source. Until S3c a stub: `p` holds nothing (asserted), true.
+  /// A source home action (protocol 9.1), run by the source's thread inside post_adopt's critical
+  /// section (both ingress mutexes held): rekey `p`'s record and holds from this home to `to`
+  /// (lock_table::move) and deliver the move's hint to `to`'s port. It reads `to`'s id only and
+  /// runs none of `to`'s actions. False, changing nothing, when `to` is no longer attached or the
+  /// table's move throws (it then changes nothing either): the post is then refused and the
+  /// process goes back to the source. True for a process that holds nothing (no record to rekey).
+  /// Nothing throws out of it, so the post never keeps a moved-to entry for a refused move, nor
+  /// puts back a process whose record has moved.
   bool rekey_for_move(process &p, lock_home &to);
 
   // -- the scheduler's per-step calls (protocol 5.9, design 8.4) --------------------------------
@@ -437,6 +444,10 @@ private:
   lock_sched_ops &ops_;
   home_id id_ = 0;
   bool prio_ = false; // protocol 2.1's Home.prio
+  // The first lock_violation a move's rekey turned into a refusal (rekey_for_move): check_quiescent
+  // rethrows it, so a protocol fault found in a move is reported, not only counted as a refused
+  // move (S3c skeptic 2). Written in this home's actions only.
+  std::exception_ptr move_fault_;
   std::shared_ptr<lock_port> port_;                     // Home.port
   std::shared_ptr<std::atomic<std::int64_t>> progress_; // Home.progress (lock_clock ticks)
   std::vector<lock_post> drained_;                      // drain_port's buffer, reused
