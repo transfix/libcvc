@@ -232,6 +232,7 @@ public:
   bool button(const char *label) override;
   bool button_with(const char *label, const ButtonLook &look) override; // §5.27 [>chosen<]
   bool menu_item_action(const char *label) override;
+  bool menu_item_with(const char *label, const MenuItemLook &look) override; // SH19c a shortcut
 
   bool item_clicked() override;
   bool item_hovered() override;
@@ -291,6 +292,9 @@ public:
   // §5.29 the picture just drawn offers Save image... / Save video... in its context menu.
   void item_save(const MediaSave &m) override;
   bool draw_image(const char *name, float width) override;
+  // §5.11 a pixel-mode cell's real pixels per document px (cell_w() over Options::cell_px_w); 1 in
+  // half-blocks, which show two of a picture's pixels a cell.
+  double display_scale() const override;
   // §5.12 a container's background: half-blocks behind the content (dimmed, text kept readable),
   // or the picture as a banner row above it (pixels where the terminal has them).
   void begin_backdrop(const Backdrop &bd) override;
@@ -411,6 +415,7 @@ public:
     bool submenu = false;
     int depth = 0;
     bool disabled = false; // shown, but it cannot be chosen (a context menu's Cut with no text)
+    std::string shortcut;  // SH19c its key, shown after it ("(Ctrl+Q)" when shadowed)
   };
   struct HostedMenu {
     std::string label;

@@ -3015,7 +3015,13 @@ bool FtxuiBackend::begin_menu(const char *label) {
   // ARIADNE_SHELL.md 4.9 (SH19) a submenu of an open dropdown: a row of its own, "Title ▸"; open,
   // its items are a popup beside the row (end_menu), and they are the keys' list.
   if (!m.opt.hosted && !m.cur_menu.empty()) {
-    const std::string id = m.uid("sub|" + m.cur_menu + "/" + label);
+    // Its id is its menu's and its title, as the user sees it, not the push-id path it was drawn
+    // under: an application the shell lists by its - app_menus entry and, a tick later, by its
+    // app_menu: row stays one row, so a click or an open submenu does not lose it. A second row of
+    // one title in one menu is told apart by its count, as uid does.
+    std::string id = "sub|" + m.cur_menu + "/" + label;
+    if (const int n = ++m.id_uses[id]; n > 1)
+      id += "#" + std::to_string(n);
     const std::size_t depth = m.sub_depth;
     if (m.activated(id)) {
       m.open_subs.resize(std::min(depth, m.open_subs.size()));
@@ -3232,13 +3238,24 @@ bool FtxuiBackend::menus_fit(const std::vector<std::string> &titles,
   return used <= m.term_w;
 }
 
-bool FtxuiBackend::menu_item_action(const char *label) {
+bool FtxuiBackend::menu_item_action(const char *label) { return menu_item_with(label, {}); }
+
+// ARIADNE_SHELL.md 4.7 (SH19c) an action item, its shortcut (if any) after its label, dimmed and in
+// parentheses when shadowed. No pictures in a terminal: the icon and the letter are not drawn.
+bool FtxuiBackend::menu_item_with(const char *label, const MenuItemLook &look) {
   Impl &m = *m_;
   if (m.ctx_collect) // §5.30 a context menu's document item
     return m.ctx_row(label, false, false);
   const std::string id = m.uid("mi|" + m.cur_menu + "/" + label);
   const bool hit = m.activated(id);
-  fx::Element el = fx::text(std::string(" ") + label + " ");
+  const std::string shortcut = look.shortcut.empty()    ? std::string()
+                               : look.shortcut_shadowed ? "(" + look.shortcut + ")"
+                                                        : look.shortcut;
+  fx::Element el = shortcut.empty()
+                       ? fx::text(std::string(" ") + label + " ")
+                       : fx::hbox({fx::text(std::string(" ") + label + "  "), fx::filler(),
+                                   look.shortcut_shadowed ? fx::text(shortcut + " ") | fx::dim
+                                                          : fx::text(shortcut + " ")});
   if (m.has_focus(id))
     el = el | fx::inverted;
   m.leaf(id, true, el);
@@ -3248,6 +3265,7 @@ bool FtxuiBackend::menu_item_action(const char *label) {
   if (m.opt.hosted && !m.cur_menu.empty()) {
     HostedMenuItem item{id, label, false, false, false};
     item.disabled = m.is_disabled(); // the host shows it dimmed, and it never runs
+    item.shortcut = shortcut;
     m.hosted_add(std::move(item));
   }
   return hit;
@@ -5505,6 +5523,13 @@ bool FtxuiBackend::draw_image(const char *name, float width) {
   return true;
 }
 
+double FtxuiBackend::display_scale() const {
+  // A pixel-mode picture's cells are cell_w() of the terminal's pixels wide for cell_px_w document
+  // px. A half-block cell shows a picture's pixel a column: coarser than a px, so 1.
+  const Impl &m = *m_;
+  return m.pixels() ? double(m.cell_w()) / double(m.opt.cell_px_w) : 1.0;
+}
+
 bool FtxuiBackend::draw_image_fit(const char *name, float box_w, float box_h) {
   // The width whose aspect-following height fits the box: no bars in a terminal, but the same
   // bound on the picture.
@@ -6256,6 +6281,7 @@ void FtxuiBackend::separator() {}
 bool FtxuiBackend::button(const char *) { return false; }
 bool FtxuiBackend::button_with(const char *, const ButtonLook &) { return false; }
 bool FtxuiBackend::menu_item_action(const char *) { return false; }
+bool FtxuiBackend::menu_item_with(const char *, const MenuItemLook &) { return false; }
 bool FtxuiBackend::item_clicked() { return false; }
 bool FtxuiBackend::item_hovered() { return false; }
 void FtxuiBackend::begin_item_group(const char *, const ItemGroupOptions &) {}
@@ -6310,6 +6336,7 @@ TextViewEvent FtxuiBackend::text_view(const char *, const char *, const std::str
 }
 void FtxuiBackend::focus_next_widget() {}
 bool FtxuiBackend::draw_image(const char *, float) { return false; }
+double FtxuiBackend::display_scale() const { return 1.0; }
 void FtxuiBackend::begin_backdrop(const Backdrop &) {}
 void FtxuiBackend::end_backdrop() {}
 bool FtxuiBackend::draw_image_fit(const char *, float, float) { return false; }

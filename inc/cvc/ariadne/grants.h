@@ -176,6 +176,9 @@ struct MountGrants {
   std::string on_pointer;
   std::string on_signal;
   std::vector<KeyBinding> keys; // its keys: block; its keys live at <its sub-prefix>.keys.<id>
+  // ... as written, held or not (ARIADNE_SHELL.md 4.7, SH19c): a menu item's key: shows its key
+  // from here, dimmed when it does not hold delegate.keys (`keys` is then empty).
+  std::vector<KeyBinding> declared_keys;
 
   bool holds(const std::string &token) const { return held.count(token) != 0; }
   bool takes_signal(const std::string &signal) const;

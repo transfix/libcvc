@@ -105,6 +105,9 @@ public:
   // arrives for its scheduler between runs.
   std::chrono::steady_clock::time_point run();
   void set_waker(std::function<void()> wake);
+  // What sends its programs' writes to the shell (the replica's shard), called before it reports a
+  // program's end or a tick: a program's writes reach the shell before its end does.
+  void set_flush(std::function<void()> flush);
 
   cvc::state_exec::async_scheduler &scheduler();
 

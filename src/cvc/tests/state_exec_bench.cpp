@@ -97,6 +97,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -4421,8 +4422,10 @@ struct pool_point {
   int caller_cpu = -1; // where the caller pumps for the point, or -1: floating
   int home = -1;       // where the driver was pinned before it
   bool moved = false;
-  pool_point(cvc::app &app, unsigned workers, point_ctx &pc)
-      : pool_point(build(app, workers), pc) {}
+  // force_process_move: pool_options::force_process_move (mt.isolated_spawn's
+  // force_process_move=on).
+  pool_point(cvc::app &app, unsigned workers, point_ctx &pc, bool force_process_move = false)
+      : pool_point(build(app, workers, force_process_move), pc) {}
   pool_point(cvc::exec_pool &built, point_ctx &pc) : pool(built) {
     home = caller_cpu = pc.pin_cpu;
     const std::vector<cvc::logical_cpu> cpus = cvc::placement_cpus(cvc::cpu_set::performance);
@@ -4439,10 +4442,11 @@ struct pool_point {
   }
   pool_point(const pool_point &) = delete;
   pool_point &operator=(const pool_point &) = delete;
-  static cvc::exec_pool &build(cvc::app &app, unsigned workers) {
+  static cvc::exec_pool &build(cvc::app &app, unsigned workers, bool force_process_move = false) {
     unpinned_scope u;
     cvc::pool_options o;
     o.threads = workers;
+    o.force_process_move = force_process_move;
     return app.exec_pool(o);
   }
 };
@@ -5115,24 +5119,61 @@ struct is_threads {
   }
 };
 
+// mt.groups.locks.isolated's handoff clock (td 6.3): (bench-end), a hot section's last form, notes
+// the time and its thread; (bench-got), the next section's first form, takes the gap since the
+// last section's end as a handoff, across threads (`cross`) or on one (`local`). Only while `on`:
+// the no-lock run calls them too, so both runs take the same steps.
+struct il_clock {
+  std::mutex mu;
+  bool on = false;                   // guarded by mu
+  int64_t last_end = 0;              // guarded by mu
+  std::thread::id last;              // guarded by mu
+  std::vector<int64_t> cross, local; // guarded by mu
+  void reset(bool timing) {
+    std::lock_guard<std::mutex> lk(mu);
+    on = timing;
+    last_end = 0;
+    last = std::thread::id();
+    cross.clear();
+    local.clear();
+  }
+  void got() {
+    const int64_t now = now_ns();
+    std::lock_guard<std::mutex> lk(mu);
+    if (on && last_end > 0)
+      (last == std::this_thread::get_id() ? local : cross).push_back(now - last_end);
+  }
+  void end() {
+    const int64_t now = now_ns();
+    std::lock_guard<std::mutex> lk(mu);
+    last_end = now;
+    last = std::this_thread::get_id();
+  }
+};
+
 // mt.isolated_spawn's parent group, named `name` and the home of the keys under it (a channel
 // prefix), so a child's msg-send reaches it from any group. Its programs see the intrinsics over
 // the app's frozen builtins (cg_world's), and their children get make_spawn_context over a frozen
 // base of the default builtins and (bench-tid), with the host's promise that they are movable
 // (spawn_flags, S3-Q5: the native captures no scheduler, host or group). A spawn set places a
 // spawn-isolated child with that context on a view of this one (S3-Q4); a plain spawn runs it here.
+// `more`, when given, binds more natives in the children's base before it is frozen (natives that
+// capture no scheduler, host or group, as the promise says).
 struct is_world {
   const std::shared_ptr<is_threads> seen = std::make_shared<is_threads>();
   se::intrinsics_context ctx;
   se::environment_ptr env;
   std::unique_ptr<se::exec_group> group; // after what its programs use: goes first
-  is_world(cvc::app &app, const std::string &name) {
+  is_world(cvc::app &app, const std::string &name,
+           const std::function<void(const se::environment_ptr &)> &more = {}) {
     se::environment_ptr base = se::builtins::make_default_environment();
     se::builtins::register_fn(base, "bench-tid",
                               [s = seen](std::span<const se::value_t>) -> se::value_t {
                                 s->note();
                                 return se::value_t(int64_t(0));
                               });
+    if (more)
+      more(base);
     base->frozen = true;
     se::spawn_flags flags;
     flags.movable = true;
@@ -5160,23 +5201,25 @@ struct is_world {
 
 // mt.isolated_spawn's run: `parent` submitted to w's group under `owner` (the spawn set's, so its
 // spawn-isolated finds the set), then pool.pump_all rounds of `round` (w's group first, then the
-// set's groups when there is one; kGroupSlice) until the parent has ended, which the meter, when
-// given, brackets. Then rounds until no group of `round` has a live process or a spawn entry not
-// yet applied (async_scheduler::live_processes), so out.steps holds every child's last steps (a
-// child's last steps can follow its msg-send). The parent's result is checked against `expect`.
+// set's groups when there is one; each pump `budget`, kGroupSlice unless mt.isolated_spawn's
+// pump_steps says otherwise) until the parent has ended, which the meter, when given, brackets.
+// Then rounds until no group of `round` has a live process or a spawn entry not yet applied
+// (async_scheduler::live_processes), so out.steps holds every child's last steps (a child's last
+// steps can follow its msg-send). The parent's result is checked against `expect`.
 // Then each group's processes are counted, the parent left out (children[g]), and reaped; after a
 // failure, what is still live is killed first, round by round, so no spawn entry is left in
 // flight for the set's teardown. Returns the time from the submit to the parent's end.
 int64_t run_isolated(cvc::exec_pool &pool, is_world &w, const std::vector<se::exec_group *> &round,
                      const se::value_t &parent, const std::string &owner, const std::string &expect,
-                     double timeout, meter *m, groups_out &out, std::vector<int64_t> &children) {
+                     double timeout, meter *m, groups_out &out, std::vector<int64_t> &children,
+                     se::pump_budget budget = kGroupSlice) {
   std::vector<uint64_t> steps0;
   for (se::exec_group *g : round)
     steps0.push_back(g->sched().get_stats().total_steps);
   const auto deadline = clk::now() + std::chrono::duration<double>(timeout);
   const auto pump = [&] {
     for (se::exec_group *g :
-         pool.pump_all(round, kGroupSlice, std::chrono::steady_clock::time_point::max()))
+         pool.pump_all(round, budget, std::chrono::steady_clock::time_point::max()))
       if (out.error.empty())
         out.error = g->opts().name + " failed: a C++ exception escaped its pump";
     ++out.rounds;
@@ -5259,6 +5302,118 @@ int64_t run_isolated(cvc::exec_pool &pool, is_world &w, const std::vector<se::ex
     }
   }
   return wall;
+}
+
+// mt.groups.move's process moves (heap above 0; threaded Stage 3's S3c, S3.md section 6): one
+// movable process holding a heap of `heap` list nodes (a list of heap - 1 one-element lists, given
+// as its spawn args, so its own copy), moved back and forth between the two groups of a spawn set
+// (drive listed, on the app's pool with no worker) by pool.move, which drains the source on this
+// thread (S3-Q9). So a move is the source's drain (the adopt of the move before, then the move:
+// can_move, the isolation walk of the heap in counts mode at the default cap, the detach and the
+// post; td 4.15) and pool.move's wait. The process runs (while #t 0), stepped only before the
+// moves: a move adds no step (S3.md's exit for S3c), so steps_total is the setup's pumps.
+constexpr char kPmOwner[] = "bench.pm";
+constexpr std::uint64_t kPmSetupSteps = 64;
+
+void run_process_moves(point_ctx &pc) {
+  const int64_t heap = std::max<int64_t>(1, pc.i("heap"));
+  // A rep's moves: about 2 * 10^6 nodes walked, from 20 to 2000 moves (10 in a smoke run).
+  const int64_t moves = pc.cfg.smoke ? 10 : std::clamp<int64_t>(2'000'000 / heap, 20, 2000);
+  auto app = make_app();
+  // Before the first group, as for the group points.
+  cvc::state::instance (*app)("state_exec.locks.threading").value(std::string("shared"));
+  pool_point pp(*app, 0, pc);
+  cvc::spawn_set::options so;
+  so.groups = 2;
+  so.how = cvc::spawn_set::drive::listed;
+  cvc::spawn_set set(*app, kPmOwner, std::move(so));
+  const std::vector<se::exec_group *> gs = set.groups();
+  std::vector<se::value_t> rows;
+  rows.reserve(std::size_t(heap - 1));
+  for (int64_t j = 1; j < heap; ++j)
+    rows.push_back(se::make_list({se::value_t(j)}));
+  const se::value_t data = se::make_list(std::move(rows));
+  // Steps only, so the setup's steps are the same in every rep and build.
+  const se::pump_budget setup{kPmSetupSteps, std::numeric_limits<double>::infinity()};
+  const auto counted = [&] {
+    se::async_scheduler::move_stats sum;
+    for (se::exec_group *g : gs) {
+      const se::async_scheduler::move_stats c = g->sched().move_counters();
+      sum.moves += c.moves;
+      sum.moves_refused += c.moves_refused;
+      sum.adopted += c.adopted;
+    }
+    return sum;
+  };
+  const auto steps = [&] {
+    uint64_t n = 0;
+    for (se::exec_group *g : gs)
+      n += g->sched().get_stats().total_steps;
+    return n;
+  };
+  pc.reps([&](meter &m, rep_out &o) {
+    m.widen = false;
+    const uint64_t steps0 = steps();
+    const int pid = set.spawn("(while #t 0)", se::execute_options{}, data);
+    // Its first steps: made at its group's drain, then past its script's reading.
+    std::size_t at = gs.size();
+    for (int round = 0; round < 100 && at == gs.size(); ++round) {
+      for (se::exec_group *g :
+           pp.pool.pump_all(gs, setup, std::chrono::steady_clock::time_point::max()))
+        o.fail(g->opts().name + " failed: a C++ exception escaped its pump");
+      for (std::size_t g = 0; g < gs.size(); ++g)
+        if (const std::optional<se::process_info> info = gs[g]->sched().get_process_info(pid);
+            info && info->eval_steps > 0 && info->status == se::process_status::ready)
+          at = g;
+    }
+    const se::async_scheduler::move_stats c0 = counted();
+    int64_t done = 0;
+    if (at == gs.size()) {
+      o.fail("the process, pid " + std::to_string(pid) + ", never ran in the set's groups");
+    } else {
+      m.begin();
+      for (int64_t j = 0; j < moves; ++j) {
+        se::exec_group &to = *gs[1 - at];
+        if (!pp.pool.move(pid, to)) {
+          o.fail("pool.move(" + std::to_string(pid) + ", " + to.opts().name +
+                 ") returned false at move " + istr(j + 1) + " of " + istr(moves));
+          break;
+        }
+        at = 1 - at;
+        ++done;
+      }
+      m.end();
+    }
+    const se::async_scheduler::move_stats c1 = counted();
+    // The last move's adopt is still queued at its target: kill_owner drains it there (killed, its
+    // owner's gate closing), then each group's ended processes are reaped.
+    pp.pool.kill_owner(kPmOwner);
+    int64_t live = 0;
+    for (se::exec_group *g : gs) {
+      se::async_scheduler &s = g->sched();
+      for (const se::process_info &p : s.list_processes()) {
+        if (!se::is_finished(p.status))
+          s.kill(p.pid);
+        s.reap(p.pid);
+      }
+      live += int64_t(s.live_processes());
+    }
+    const int64_t moved = int64_t(c1.moves - c0.moves);
+    if (o.ok && moved != done)
+      o.fail("pool.move moved " + istr(done) + " times, but the groups counted " + istr(moved) +
+             " moves");
+    if (o.ok && live != 0)
+      o.fail(istr(live) + " processes still live in the set's groups after kill_owner");
+    o.iterations = moves;
+    o.programs = 1;
+    o.steps_total = steps() - steps0;
+    o.extra.d("ns_per_process_move", done > 0 ? double(m.wall()) / double(done) : 0.0)
+        .i("process_moves", moved)
+        .i("process_moves_refused", int64_t(c1.moves_refused - c0.moves_refused))
+        .i("adopted", int64_t(c1.adopted - c0.adopted))
+        .i("moves_asked", moves)
+        .i("heap_nodes", heap);
+  });
 }
 
 // An .ari document written for a point (AppRuntime loads files only), removed when it ends.
@@ -7565,25 +7720,47 @@ std::vector<scenario> make_scenarios() {
         "rep, twice each, in the order off, on, on, off: extra.ns_per_move, the time force_move "
         "added over the moves it added (the pools' stats().moves; extra.moves), with each "
         "pool's time, moves and pumps, summed. Stage 2a's gate: at most 5000 ns, judged where "
-        "extra.moves is above 0 (td 6.3)";
+        "extra.moves is above 0 (td 6.3). heap=0 is those points; heap above 0 (Stage 3's S3c, "
+        "recorded) moves a process instead: one movable process holding `heap` list nodes, "
+        "moved back and forth between the two groups of a spawn set by pool.move (each move "
+        "its source's drain: the walk of its heap, its detach and post, the adopt before it), "
+        "about 2 * 10^6 nodes' worth of moves a rep (from 20 to 2000): "
+        "extra.ns_per_process_move (the moves' time over the moves done), extra.process_moves "
+        "(the groups' move_counters()), extra.heap_nodes. It uses no other key, so it runs at "
+        "their first values only";
     sc.executors = {"async"};
-    sc.sizes = {{"t", {"2", "4", "8"}},
-                {"groups", {"16"}},
-                {"prog", {"fib"}},
-                {"runs", {"5"}},
-                {"steps", {"2000"}}};
-    sc.smoke = {
-        {"t", {"2"}}, {"groups", {"4"}}, {"prog", {"fib"}}, {"runs", {"1"}}, {"steps", {"500"}}};
+    sc.sizes = {{"t", {"2", "4", "8"}}, {"groups", {"16"}},
+                {"prog", {"fib"}},      {"runs", {"5"}},
+                {"steps", {"2000"}},    {"heap", {"0", "100", "10000", "100000"}}};
+    sc.smoke = {{"t", {"2"}},    {"groups", {"4"}},  {"prog", {"fib"}},
+                {"runs", {"1"}}, {"steps", {"500"}}, {"heap", {"0", "100"}}};
     sc.spawns_threads = true;
     sc.accept = [](const std::string &exec, const point_ctx &pc) {
       const std::string prog = pc.s("prog");
-      if (prog == "fib" || prog == "exceptions" || prog == "cycle")
+      std::string why;
+      if (prog != "fib" && prog != "exceptions" && prog != "cycle")
+        why = "prog=" + prog + " is not fib, exceptions or cycle";
+      else if (const std::string heap = pc.s("heap", "0"); !is_integer(heap) || heap[0] == '-')
+        why = "heap=" + heap + " is not a node count";
+      else if (pc.i("heap", 0) > 0) {
+        // A process move uses none of the group points' keys: one point per heap, at their first
+        // values in the scenario's sweep.
+        for (const auto &[k, vals] : pc.cfg.smoke ? pc.sc.smoke : pc.sc.sizes)
+          if (k != "heap" && !vals.empty() && pc.s(k) != vals.front() && why.empty())
+            why = "heap=" + pc.s("heap") + " moves a process and uses no " + k + ": it runs at " +
+                  k + "=" + vals.front() + " only";
+      }
+      if (why.empty())
         return true;
-      std::printf("  %-28s %-9s %-34s skipped: prog=%s is not fib, exceptions or cycle\n",
-                  pc.sc.name.c_str(), exec.c_str(), params_text(pc.params).c_str(), prog.c_str());
+      std::printf("  %-28s %-9s %-34s skipped: %s\n", pc.sc.name.c_str(), exec.c_str(),
+                  params_text(pc.params).c_str(), why.c_str());
       return false;
     };
     sc.run = [](point_ctx &pc) {
+      if (pc.i("heap", 0) > 0) {
+        run_process_moves(pc);
+        return;
+      }
       const int64_t nt = std::max<int64_t>(1, pc.i("t")), ng = std::max<int64_t>(1, pc.i("groups"));
       const int64_t runs = std::max<int64_t>(1, pc.i("runs"));
       const int64_t steps = std::max<int64_t>(1, pc.i("steps"));
@@ -7889,38 +8066,102 @@ std::vector<scenario> make_scenarios() {
         "distinct threads the children ran on, is at least 2), extra.children_per_group (and its "
         "min and max), extra.child_ns (a child's work on one thread) and the pool's counters. "
         "With no pool threads (t=1, or a build without threads) every group is pumped on the "
-        "caller: no parallelism, and the point says so (td 6.3; the sanitizer jobs)";
+        "caller: no parallelism, and the point says so (td 6.3; the sanitizer jobs). Stage 3's "
+        "S3c, recorded (S3-Q9's evidence for a rebalancer): shape=uneven makes one child in four "
+        "(i % 4 = 0) do 8 times the work (fib `fib` 8 times; the one-thread run and the baseline "
+        "run the same total work, so extra.of_groups is the set against an even spread of it), "
+        "and force_process_move=on builds the pool with pool_options::force_process_move (its "
+        "forced process moves in the set's groups only; no group moves, so the one-thread run and "
+        "the baseline are untouched). The trigger moves a group's children on its every 10th "
+        "pump, and at the slice the children end within a pump or two: pump_steps=N pumps every "
+        "group N steps at a time (the default, slice, is kGroupSlice), so the children live "
+        "dozens of pumps and move. A forced point takes pump_steps=N (one at the slice, or at "
+        "t=1, a set of one group, would move nothing, and is skipped), and fails when spawn="
+        "isolated and no child moved; pump_steps=N with force_process_move=off is its unforced "
+        "twin. shape=uneven, force_process_move=on or pump_steps=N adds extra.forced_moves (the "
+        "pool's), extra.process_moves (the set's groups' move_counters()) and extra.work_units "
+        "(fib runs, all told)";
     sc.executors = {"async"};
-    sc.sizes = {
-        {"t", {"1", "2", "4", "8"}}, {"k", {"32"}}, {"fib", {"18"}}, {"spawn", {"isolated"}}};
-    sc.smoke = {{"t", {"1", "2"}}, {"k", {"4"}}, {"fib", {"10"}}, {"spawn", {"isolated"}}};
+    sc.sizes = {{"t", {"1", "2", "4", "8"}},
+                {"k", {"32"}},
+                {"fib", {"18"}},
+                {"spawn", {"isolated"}},
+                {"shape", {"even", "uneven"}},
+                {"force_process_move", {"off", "on"}},
+                {"pump_steps", {"slice", "20000"}}};
+    sc.smoke = {{"t", {"1", "2"}},
+                {"k", {"4"}},
+                {"fib", {"10"}},
+                {"spawn", {"isolated"}},
+                {"shape", {"even", "uneven"}},
+                {"force_process_move", {"off", "on"}},
+                {"pump_steps", {"slice", "256"}}};
     sc.spawns_threads = true;
     sc.accept = [](const std::string &exec, const point_ctx &pc) {
-      const std::string spawn = pc.s("spawn", "isolated");
-      if (spawn == "isolated" || spawn == "plain")
+      const std::string spawn = pc.s("spawn", "isolated"), shape = pc.s("shape", "even");
+      const std::string force = pc.s("force_process_move", "off");
+      const std::string pump = pc.s("pump_steps", "slice");
+      std::string why;
+      if (spawn != "isolated" && spawn != "plain")
+        why = "spawn=" + spawn + " is not isolated or plain";
+      else if (shape != "even" && shape != "uneven")
+        why = "shape=" + shape + " is not even or uneven";
+      else if (force != "off" && force != "on")
+        why = "force_process_move=" + force + " is not off or on";
+      else if (pump != "slice" && pc.i("pump_steps") < 1)
+        why = "pump_steps=" + pump + " is not slice or a step count";
+      else if (force == "on" && pump == "slice")
+        why = "force_process_move=on needs pump_steps=N: at the slice the children end before "
+              "their groups' 10th pumps, so nothing would move";
+      else if (force == "on" && pc.i("t") < 2)
+        why = "force_process_move=on needs t of 2 or more: a set of one group makes no forced "
+              "move";
+      if (why.empty())
         return true;
-      std::printf("  %-28s %-9s %-34s skipped: spawn=%s is not isolated or plain\n",
-                  pc.sc.name.c_str(), exec.c_str(), params_text(pc.params).c_str(), spawn.c_str());
+      std::printf("  %-28s %-9s %-34s skipped: %s\n", pc.sc.name.c_str(), exec.c_str(),
+                  params_text(pc.params).c_str(), why.c_str());
       return false;
     };
     sc.run = [](point_ctx &pc) {
       const int64_t nt = std::max<int64_t>(1, pc.i("t")), k = std::max<int64_t>(1, pc.i("k"));
       const int64_t n = std::max<int64_t>(0, pc.i("fib"));
       const bool isolated = pc.s("spawn", "isolated") == "isolated";
+      // S3c: shape=uneven, one child in four doing kUnevenWork times the work;
+      // force_process_move=on; pump_steps=N, pumps of N steps (accept took a positive N), the
+      // forced points' and their unforced twins'.
+      const bool uneven = pc.s("shape", "even") == "uneven";
+      const bool forced = pc.s("force_process_move", "off") == "on";
+      const bool narrow = pc.s("pump_steps", "slice") != "slice";
+      const se::pump_budget budget =
+          narrow
+              ? se::pump_budget{static_cast<std::uint64_t>(pc.i("pump_steps")), kGroupSlice.seconds}
+              : kGroupSlice;
+      constexpr int64_t kUnevenWork = 8;
+      const int64_t heavy = uneven ? (k + 3) / 4 : 0;      // children i with i % 4 == 0
+      const int64_t units = k + (kUnevenWork - 1) * heavy; // fib runs, all told
       const std::string owner = "bench.is", key = "bench.is.p.done";
       const std::string fib_def = "(defun fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))";
       // A child: its work, sent as text to the parent's key, its thread noted before and after.
       const std::string child = "(begin " + fib_def + " (bench-tid) (msg-send " + dsl_string(key) +
                                 " (str (fib " + istr(n) + "))) (bench-tid))";
+      // shape=uneven's heavy child: the same work kUnevenWork times, the sum sent.
+      const std::string heavy_child =
+          "(begin " + fib_def + " (bench-tid) (set r 0) (set j 0) (while (< j " +
+          istr(kUnevenWork) + ") (begin (set r (+ r (fib " + istr(n) +
+          "))) (set j (+ j 1)))) (msg-send " + dsl_string(key) + " (str r)) (bench-tid))";
       // The parent: k children, then k receipts' payloads, summed. Only the verb differs between
       // the modes.
       const std::string verb = isolated ? "spawn-isolated" : "spawn";
+      const std::string spawn_one = "(" + verb + " " + dsl_string(child) + ")";
       const se::value_t parent = se::parse(loop_src(
-          k, "", "(" + verb + " " + dsl_string(child) + ")",
+          k, "",
+          uneven ? "(if (= (% i 4) 0) (" + verb + " " + dsl_string(heavy_child) + ") " + spawn_one +
+                       ")"
+                 : spawn_one,
           loop_src(k, "(set s 0)",
                    "(set s (+ s (int (get-attr (msg-recv " + dsl_string(key) + ") \"payload\"))))",
                    "s")));
-      const std::string expect = istr(k * fib(n));
+      const std::string expect = istr(units * fib(n));
       // The children's work alone, as plain processes: the one-thread run's and the baseline's.
       const std::vector<se::value_t> work{
           se::parse("(begin " + fib_def + " (fib " + istr(n) + "))")};
@@ -7929,7 +8170,7 @@ std::vector<scenario> make_scenarios() {
       // It counts the threads its children ran on: the shared manager, as mt.groups.move sets it
       // (S3.md section 4), at every t.
       cvc::state::instance (*app)("state_exec.locks.threading").value(std::string("shared"));
-      pool_point pp(*app, pool_workers_for(nt, false), pc);
+      pool_point pp(*app, pool_workers_for(nt, false), pc, forced);
       const group_set refs(*app, nt); // the baseline's; the first alone is the one-thread run
       is_world w(*app, "bench.is.p");
       std::optional<cvc::spawn_set> set; // after the parent's group: goes first
@@ -7943,13 +8184,14 @@ std::vector<scenario> make_scenarios() {
           round.push_back(g);
       }
       const std::vector<se::exec_group *> one_g(refs.gs.begin(), refs.gs.begin() + 1);
-      // The baseline: group j runs the work k / t times, once more for j < k % t; with fewer
-      // children than groups, the first k groups once each.
+      // The baseline: group j runs the work units / t times, once more for j < units % t; with
+      // fewer units than groups, the first `units` groups once each (units = k but for
+      // shape=uneven).
       const std::vector<se::exec_group *> base_gs(refs.gs.begin(),
-                                                  refs.gs.begin() + std::min(nt, k));
+                                                  refs.gs.begin() + std::min(nt, units));
       std::vector<int64_t> base_runs;
       for (int64_t j = 0; j < int64_t(base_gs.size()); ++j)
-        base_runs.push_back(k / nt + (j < k % nt ? 1 : 0));
+        base_runs.push_back(units / nt + (j < units % nt ? 1 : 0));
       if (pp.pool.threads() == 0)
         std::printf("  %-28s %-9s %-34s note: no pool threads (t=1, or a build without "
                     "threads): every group is pumped on the caller, so no parallelism\n",
@@ -7960,7 +8202,7 @@ std::vector<scenario> make_scenarios() {
         // measured.
         groups_out ref, base, out;
         const int64_t one =
-            run_groups(pp.pool, one_g, work, work_expect, {k}, pc.cfg.timeout, nullptr, ref);
+            run_groups(pp.pool, one_g, work, work_expect, {units}, pc.cfg.timeout, nullptr, ref);
         if (!ref.error.empty())
           o.fail("the one-thread run: " + ref.error);
         const int64_t base_wall = run_groups(pp.pool, base_gs, work, work_expect, base_runs,
@@ -7969,11 +8211,32 @@ std::vector<scenario> make_scenarios() {
           o.fail("the baseline: " + base.error);
         w.seen->clear();
         std::vector<int64_t> children;
+        // The set's groups' process moves (S3c), summed.
+        const auto set_moves = [&] {
+          std::pair<uint64_t, uint64_t> sum{0, 0}; // moves, refused
+          for (std::size_t g = 1; set && g < round.size(); ++g) {
+            const se::async_scheduler::move_stats c = round[g]->sched().move_counters();
+            sum.first += c.moves;
+            sum.second += c.moves_refused;
+          }
+          return sum;
+        };
+        const std::pair<uint64_t, uint64_t> moves0 = set_moves();
         const cvc::pool_stats s0 = pp.pool.stats();
-        run_isolated(pp.pool, w, round, parent, owner, expect, pc.cfg.timeout, &m, out, children);
+        run_isolated(pp.pool, w, round, parent, owner, expect, pc.cfg.timeout, &m, out, children,
+                     budget);
         const cvc::pool_stats s1 = pp.pool.stats();
+        const std::pair<uint64_t, uint64_t> moves1 = set_moves();
         if (!out.error.empty())
           o.fail(out.error);
+        // A forced point whose children moved nothing measured no move (accept left only t of 2
+        // or more and pump_steps=N to it). The counter of a group's pumps carries across reps, so
+        // a rep's moves may differ from the next one's by a trigger a group.
+        if (o.ok && forced && isolated && moves1.first == moves0.first)
+          o.fail("force_process_move=on: no child moved (" +
+                 istr(int64_t(s1.forced_moves - s0.forced_moves)) + " forced moves posted, " +
+                 istr(int64_t(out.rounds)) + " rounds of " + istr(int64_t(budget.steps)) +
+                 " steps)");
         // The groups the children ran in: the set's (isolated), the parent's (plain).
         const std::vector<int64_t> per(children.begin() + (isolated ? 1 : 0),
                                        isolated ? children.end() : children.begin() + 1);
@@ -7985,7 +8248,7 @@ std::vector<scenario> make_scenarios() {
                  " children in the parent's group (its fallback: no spawn set for the owner)");
         else if (o.ok && ran != k)
           o.fail(istr(ran) + " children ran, not " + istr(k));
-        o.iterations = k * (2 * fib(n + 1) - 1); // fib's calls
+        o.iterations = units * (2 * fib(n + 1) - 1); // fib's calls
         o.programs = k + 1;
         o.steps_total = out.steps;
         const double wall = double(m.wall());
@@ -7998,7 +8261,7 @@ std::vector<scenario> make_scenarios() {
             .raw("children_per_group", json_ints(per))
             .i("children_min", per.empty() ? 0 : *std::min_element(per.begin(), per.end()))
             .i("children_max", per.empty() ? 0 : *std::max_element(per.begin(), per.end()))
-            .d("child_ns", double(one) / double(k))
+            .d("child_ns", double(one) / double(units))
             .i("one_thread_ns", one)
             .i("baseline_ns", base_wall)
             .i("set_groups", isolated ? nt : 0)
@@ -8012,6 +8275,194 @@ std::vector<scenario> make_scenarios() {
             .i("caller_cpu", pp.caller_cpu);
         if (isolated)
           o.extra.i("children_with_parent", children[0]);
+        // S3c's modes: the moves the pool forced, and those the set's groups made
+        // (children_per_group counts each child in the group it ended in).
+        if (uneven || forced || narrow)
+          o.extra.i("forced_moves", int64_t(s1.forced_moves - s0.forced_moves))
+              .i("process_moves", int64_t(moves1.first - moves0.first))
+              .i("process_moves_refused", int64_t(moves1.second - moves0.second))
+              .i("group_moves", int64_t(s1.moves - s0.moves))
+              .i("work_units", units)
+              .i("heavy_children", heavy);
+      });
+    };
+    all.push_back(std::move(sc));
+  }
+
+  // mt.groups.locks.isolated: spawn-isolated children locking their parent document's keys,
+  // disjoint keys, then one hot key (td 6.3's Stage 3 row, threaded Stage 3's S3c; S3.md section 6:
+  // recorded).
+  {
+    scenario sc;
+    sc.name = "mt.groups.locks.isolated";
+    sc.what =
+        "mt.isolated_spawn's world: one parent in a group of its own (the document, whose prefix "
+        "names its keys) spawning k spawn-isolated children into a spawn set of t groups (drive "
+        "listed, pump_all rounds on the app's exec_pool, t - 1 workers and the caller), each "
+        "child running `sections` sections of fib `fib` and reporting to the parent by message. "
+        "keys=disjoint: each child locks a key of its own under the parent's prefix in each "
+        "section; keys=hot: one key there for every child. In every rep the same children run "
+        "first with begin for with-lock (the same steps on the fast path), so ratio_to_nolock "
+        "(the no-lock run's time over the locked run's) comes from one rep; "
+        "extra.sections_per_s, the locked run's throughput; on the hot key each handoff, from a "
+        "section's last form to the next section's first on another thread "
+        "(extra.handoff_p50_ns, extra.handoff_p99_ns, latency_ns; extra.local_grants: the next "
+        "section on the same thread); the app's lock manager's grants, waits and posts, and the "
+        "pool's counters. Recorded (td 6.3)";
+    sc.executors = {"async"};
+    sc.sizes = {{"t", {"1", "2", "4", "8"}},
+                {"keys", {"disjoint", "hot"}},
+                {"k", {"32"}},
+                {"sections", {"50"}},
+                {"fib", {"8"}}};
+    sc.smoke = {{"t", {"1", "2"}},
+                {"keys", {"disjoint", "hot"}},
+                {"k", {"4"}},
+                {"sections", {"5"}},
+                {"fib", {"5"}}};
+    sc.spawns_threads = true;
+    sc.accept = [](const std::string &exec, const point_ctx &pc) {
+      const std::string keys = pc.s("keys");
+      if (keys == "disjoint" || keys == "hot")
+        return true;
+      std::printf("  %-28s %-9s %-34s skipped: keys=%s is not disjoint or hot\n",
+                  pc.sc.name.c_str(), exec.c_str(), params_text(pc.params).c_str(), keys.c_str());
+      return false;
+    };
+    sc.run = [](point_ctx &pc) {
+      const int64_t nt = std::max<int64_t>(1, pc.i("t")), k = std::max<int64_t>(1, pc.i("k"));
+      const int64_t per = std::max<int64_t>(1, pc.i("sections"));
+      const int64_t n = std::max<int64_t>(0, pc.i("fib"));
+      const bool hot = pc.s("keys") == "hot";
+      const std::string owner = "bench.il", doc = "bench.il.p", done = doc + ".done";
+      const std::string fib_def = "(defun fib (n) (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))";
+      // A child: its key (keys=disjoint: the parent's str-concat puts the child's index for the
+      // '@'), then `per` sections, each with-lock on the key (begin in the no-lock run) around fib
+      // n, timed on the hot key; its count sent to the parent's key.
+      const auto child = [&](bool locked) {
+        return "(begin " + fib_def + " (set key " +
+               (hot ? dsl_string(doc + ".hot") : "\"" + doc + ".k@\"") +
+               ") (bench-tid) (set c 0) (while (< c " + istr(per) + ") (begin (" +
+               (locked ? "with-lock key" : "begin") +
+               (hot ? " (bench-got) (fib " + istr(n) + ") (bench-end))"
+                    : " (fib " + istr(n) + "))") +
+               " (set c (+ c 1)))) (msg-send " + dsl_string(done) + " (str c)) (bench-tid))";
+      };
+      // The parent: k children, then their k counts, summed.
+      const auto parent_of = [&](bool locked) {
+        const std::string text = child(locked);
+        const std::size_t at = text.find('@');
+        const std::string spawn = at == std::string::npos
+                                      ? "(spawn-isolated " + dsl_string(text) + ")"
+                                      : "(spawn-isolated (str-concat " +
+                                            dsl_string(text.substr(0, at)) + " (str i) " +
+                                            dsl_string(text.substr(at + 1)) + "))";
+        return se::parse(loop_src(k, "", spawn,
+                                  loop_src(k, "(set s 0)",
+                                           "(set s (+ s (int (get-attr (msg-recv " +
+                                               dsl_string(done) + ") \"payload\"))))",
+                                           "s")));
+      };
+      const se::value_t nolock_parent = parent_of(false), locked_parent = parent_of(true);
+      const int64_t sections = k * per;
+      const std::string expect = istr(sections);
+      auto app = make_app();
+      // Children on several threads lock through one manager: the shared one, as
+      // mt.isolated_spawn sets it, at every t.
+      cvc::state::instance (*app)("state_exec.locks.threading").value(std::string("shared"));
+      pool_point pp(*app, pool_workers_for(nt, false), pc);
+      const auto clock = std::make_shared<il_clock>();
+      is_world w(*app, doc, [clock](const se::environment_ptr &base) {
+        se::builtins::register_fn(base, "bench-got",
+                                  [clock](std::span<const se::value_t>) -> se::value_t {
+                                    clock->got();
+                                    return se::value_t(int64_t(0));
+                                  });
+        se::builtins::register_fn(base, "bench-end",
+                                  [clock](std::span<const se::value_t>) -> se::value_t {
+                                    clock->end();
+                                    return se::value_t(int64_t(0));
+                                  });
+      });
+      cvc::spawn_set::options so;
+      so.groups = static_cast<int>(nt);
+      so.how = cvc::spawn_set::drive::listed;
+      cvc::spawn_set set(*app, owner, std::move(so)); // after the parent's group: goes first
+      std::vector<se::exec_group *> round{w.group.get()};
+      for (se::exec_group *g : set.groups())
+        round.push_back(g);
+      const std::shared_ptr<se::lock_manager> locks = app->lock_manager();
+      if (pp.pool.threads() == 0)
+        std::printf("  %-28s %-9s %-34s note: no pool threads (t=1, or a build without "
+                    "threads): every group is pumped on the caller, so no parallelism\n",
+                    pc.sc.name.c_str(), pc.executor.c_str(), params_text(pc.params).c_str());
+      pc.reps([&](meter &m, rep_out &o) {
+        m.widen = false; // the workers keep their CPUs (Linux)
+        // The no-lock run, then the locked run, measured.
+        groups_out nolock_out, out;
+        std::vector<int64_t> children;
+        clock->reset(false);
+        const int64_t nolock_ns = run_isolated(pp.pool, w, round, nolock_parent, owner, expect,
+                                               pc.cfg.timeout, nullptr, nolock_out, children);
+        if (!nolock_out.error.empty())
+          o.fail("the no-lock run: " + nolock_out.error);
+        w.seen->clear();
+        clock->reset(hot);
+        const se::lock_stats l0 = locks->stats();
+        const cvc::pool_stats s0 = pp.pool.stats();
+        const int64_t locked_ns = run_isolated(pp.pool, w, round, locked_parent, owner, expect,
+                                               pc.cfg.timeout, &m, out, children);
+        const cvc::pool_stats s1 = pp.pool.stats();
+        const se::lock_stats l1 = locks->stats();
+        if (!out.error.empty())
+          o.fail(out.error);
+        std::vector<int64_t> cross, local;
+        {
+          std::lock_guard<std::mutex> lk(clock->mu);
+          clock->on = false;
+          cross.swap(clock->cross);
+          local.swap(clock->local);
+        }
+        std::sort(cross.begin(), cross.end());
+        // Every section granted once, nothing left held or queued; disjoint keys never wait.
+        const int64_t grants = int64_t(l1.grants - l0.grants);
+        const int64_t waits = int64_t(l1.waits - l0.waits);
+        if (o.ok && (grants != sections || l1.holds || l1.queued || (!hot && waits != 0)))
+          o.fail("lock stats: " + istr(grants) + " grants, " + istr(waits) + " waits, " +
+                 istr(int64_t(l1.holds)) + " held, " + istr(int64_t(l1.queued)) +
+                 " queued; expected " + istr(sections) + " grants" +
+                 (hot ? std::string() : std::string(" and no wait")));
+        // run_isolated counts each group of `round`: the parent's first, then the set's.
+        if (o.ok && children[0] > 0)
+          o.fail("spawn-isolated ran " + istr(children[0]) +
+                 " children in the parent's group (its fallback: no spawn set for the owner)");
+        const std::vector<int64_t> per_group(children.begin() + 1, children.end());
+        o.iterations = sections;
+        o.programs = k + 1;
+        o.steps_total = out.steps;
+        o.extra.i("locked_ns", locked_ns)
+            .i("nolock_ns", nolock_ns)
+            .d("ratio_to_nolock", locked_ns > 0 ? double(nolock_ns) / double(locked_ns) : 0.0)
+            .d("sections_per_s", locked_ns > 0 ? double(sections) * 1e9 / double(locked_ns) : 0.0)
+            .d("nolock_sections_per_s",
+               nolock_ns > 0 ? double(sections) * 1e9 / double(nolock_ns) : 0.0)
+            .i("nolock_steps", int64_t(nolock_out.steps))
+            .i("grants", grants)
+            .i("waits", waits)
+            .i("posts", int64_t(l1.posts - l0.posts))
+            .i("handoffs", int64_t(cross.size()))
+            .i("local_grants", int64_t(local.size()))
+            .i("handoff_p50_ns", cross.empty() ? 0 : pct_at(cross, 0.50))
+            .i("handoff_p99_ns", cross.empty() ? 0 : pct_at(cross, 0.99))
+            .i("threads_seen", w.seen->count())
+            .raw("children_per_group", json_ints(per_group))
+            .i("set_groups", nt)
+            .i("pool_threads", int64_t(pp.pool.threads()))
+            .i("pumps", int64_t(s1.pumps - s0.pumps))
+            .i("worker_pumps", int64_t(s1.worker_pumps - s0.worker_pumps))
+            .i("effective_threads", s1.effective_threads)
+            .i("rounds", int64_t(out.rounds));
+        o.latency_ns = std::move(cross);
       });
     };
     all.push_back(std::move(sc));

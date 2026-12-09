@@ -547,6 +547,11 @@ struct ButtonLook {
 struct MenuItemLook {
   std::string icon;
   std::string letter;
+  // ARIADNE_SHELL.md 4.7 (SH19c) its shortcut, as its key: binding has it now ("Ctrl+N"; "" none),
+  // drawn after the label; shadowed: a key the shell or the backend keeps, which never reaches it
+  // (drawn dimmed, or in parentheses).
+  std::string shortcut;
+  bool shortcut_shadowed = false;
 };
 
 // The fullscreen view's area (Backend::begin_fullscreen_view): `shown` false where the backend has
@@ -1174,6 +1179,11 @@ public:
     (void)width;
     return false;
   }
+
+  // §5.11 how many of the display's pixels a document px covers where draw_image draws a picture:
+  // the core fits a picture by URI at this scale (media::raster_scale), so its raster is as sharp
+  // as the screen shows it and no larger. The default, 1, is a px on a pixel.
+  virtual double display_scale() const { return 1.0; }
 
   // Draw image `name` inside a BOX_W x BOX_H px box, its aspect ratio kept ("contain"): scaled to
   // touch the box on one axis and centred, the spare width or height left as bars. The box keeps

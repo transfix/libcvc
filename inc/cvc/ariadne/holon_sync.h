@@ -333,7 +333,8 @@ private:
 
 // SERVER: what the relay's world document has on now (room_world_on, ARIADNE_WORLDS.md section
 // 18.5, OW5f): its world on and the params each of that world's generated_world nodes made its
-// world from (every generated_world node's, in a scene without worlds).
+// world from (every generated_world node's, in a scene without worlds), with that world's
+// identity: its spec, id and digest, layer by layer (WORLD_IDENTITY.md section 6, GB5 part 2).
 conference::room_world_on world_on_of(const SceneWorld &world);
 // Write it to the room when it is not what the room has (a switch, a Regenerate, the first
 // call). True when it wrote. arisrv calls it every loop.
@@ -349,7 +350,10 @@ bool publish_world_on(cvc::app &app, const std::string &room, const SceneWorld &
 // are the relay's to run: the room's entities, not statics. A document it cannot resolve, or one
 // whose hash differs, leaves it not ready, and the statics stay the room scene's. It follows what
 // the relay has on (room_world_on, OW5f): the same world turned on, the same generated worlds
-// made, and the statics again from them.
+// made, and the statics again from them. A generated world the relay sends by its spec (GB5 part
+// 2) is made from that spec exactly, or, where an input is not the relay's here, from its params
+// with this client's inputs; its digest is compared with the relay's (verify()), and a difference
+// is reported, not an error (WORLD_IDENTITY.md Q5).
 //
 // Where the URI does not give the relay's bytes here, it looks for the document by its SHA-256 in
 // the world packs it is pointed at (OW5k, world_pack.h: CVC_WORLD_PACKS when it is made, then
@@ -409,6 +413,10 @@ public:
   const std::string &status() const { return _status; }
   // The world it built (null when not ready).
   const SceneWorld *world() const { return _world.get(); }
+  // Each of the relay's generated worlds against this client's (verify_generated_world: same,
+  // differs: <layers>, pending, unchecked), by node, as of the last pump; also written to the
+  // node's world.verify under the replica's keys (world_replica.<node's keys>.world.verify).
+  const std::map<std::string, std::string> &verify() const { return _verify; }
   // A count that moves each time it builds a document's world (a new source); 0 before the first.
   std::uint64_t world_revision() const { return _world_rev; }
   // The relay's document's nodes a client draws its world with (ARIADNE_WORLDS.md section 18.10,
@@ -438,6 +446,9 @@ private:
   void build_statics(cvc::app &app);
   void take_water(cvc::app &app);
   void follow(cvc::app &app, const std::string &room);
+  std::vector<conference::room_generated_world> _relay_worlds; // follow()'s, for verify()
+  std::map<std::string, std::string> _verify;
+  void check_worlds(cvc::app &app);
   bool _sea_new = false; // follow() gave a water node a new sea
   std::uint64_t _sea_from = 0;
   std::uint64_t _water_rev = 0, _water_from = 0;

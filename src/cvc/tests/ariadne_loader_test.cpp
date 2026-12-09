@@ -9467,6 +9467,36 @@ root:
   EXPECT_TRUE(noarg.data.empty());
 }
 
+// A mounts: slot's opening: and processes: take x- keys without a word, as the schema does; a key
+// neither knows still warns.
+TEST(AriadneLoader, AMountsSlotsOpeningAndProcessesSkipXKeys) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(meta: { min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+    opening: { open: catalog, x-note: for tools }
+    processes: { own: true, x-note: { any: thing } }
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.warnings.empty()) << ::testing::PrintToString(r.warnings);
+  EXPECT_TRUE(r.schema_issues.empty()) << r.schema_issues.front().text();
+  const Widget *m = find(r.root, Kind::Mounts);
+  ASSERT_NE(m, nullptr);
+  ASSERT_TRUE(m->mounts && m->mounts->opening && m->mounts->processes);
+  EXPECT_EQ(m->mounts->opening->open, "catalog");
+  EXPECT_TRUE(m->mounts->processes->own);
+  const LoadResult bad = fresh_load(R"(meta: { min_libcvc: "0.0.0" }
+root:
+  - mounts: apps
+    opening: { note: 1 }
+    processes: { note: 1 }
+)");
+  ASSERT_TRUE(bad.ok) << bad.error;
+  EXPECT_TRUE(has_warning(bad, "opening: 'note' is not one of"))
+      << ::testing::PrintToString(bad.warnings);
+  EXPECT_TRUE(has_warning(bad, "processes: 'note' is not one of"));
+}
+
 // load_mount: a mounts: entry's document through the static load:'s path, stateless: the wrapper
 // at includes.<as> with the fragment's init:, on_tick:, requires:, name and args substituted; why
 // one is not mounted; its sources for hot reload.

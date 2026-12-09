@@ -17,6 +17,8 @@
 //   pts = pycvc.read_f2d_points(app, "r.xyz")                      # TexMol's points
 //   f = pycvc.make_f2d(m, pts, role="ligand")       # F2Dock's input: f.atoms, f.kinds; or points
 //   pycvc.write_f2d(app, f, "r.f2d"); pycvc.write_molecule(app, f.atoms, "r_f2d.pqr") # as a list
+//   pts = pycvc.skin_points(m, s.mesh, clash_distance=1.1)   # SkinGenerator: atoms, then the skin
+//   g = pycvc.populate_skin(m, dims=[64, 64, 64], seed=1)    # AtomPopulator: g.points, g.boundary
 //
 // An enum keyword takes its name as text (style="cartoon", color_by="chain", radii=
 // "solvent_enlarged"), or the constant (pycvc.view_style_cartoon). The long ones (read and write,
@@ -32,6 +34,7 @@
 #include <sstream>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/ses.h>
+#include <cvc/mol/skin.h>
 #include <cvc/mol/surface.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
@@ -117,6 +120,19 @@ namespace std {
 %ignore cvc::mol::surface_stepper;
 %ignore cvc::mol::surface;
 %ignore cvc::mol::surface_job;
+// A copy Python owns (the %extend below): the member's own getter points into its surface, so
+// surface(f).mesh would outlive the surface it came from.
+%ignore cvc::mol::molecular_surface::mesh;
+%ignore cvc::mol::skin_stepper;
+%ignore cvc::mol::populate_stepper;
+%ignore cvc::mol::skin_points;
+%ignore cvc::mol::skin_points_job;
+%ignore cvc::mol::populate_skin;
+%ignore cvc::mol::populate_skin_job;
+// Its cells are size_t, which has no Python list here; the %extend below gives them as ints.
+%ignore cvc::mol::populated_skin::dims;
+%ignore cvc::mol::populated_skin::boundary;
+%ignore cvc::mol::populated_skin::skin;
 %ignore cvc::mol::blur_colors;
 %ignore cvc::mol::colored_density::density;
 %ignore cvc::mol::colored_density::colors;
@@ -168,6 +184,9 @@ namespace std {
 %naturalvar cvc::mol::ses_params::box;
 %naturalvar cvc::mol::view_params::b_range;
 %naturalvar cvc::mol::f2d_points::points;
+%naturalvar cvc::mol::populated_skin::points;
+%naturalvar cvc::mol::populated_skin::box;
+%naturalvar cvc::mol::populate_params::dims;
 
 // pycvc.view_params is cvc::lod's.
 %rename(molecule_view_params) cvc::mol::view_params;
@@ -178,6 +197,7 @@ namespace std {
 %include "cvc/mol/ses.h"
 %include "cvc/mol/surface.h"
 %include "cvc/mol/f2d.h"
+%include "cvc/mol/skin.h"
 %include "cvc/mol/groups.h"
 %include "cvc/mol/torsions.h"
 PYCVC_PARAM_TABLE(molecule_read_params, cvc::mol::molecule_read_params)
@@ -185,6 +205,8 @@ PYCVC_PARAM_TABLE(blur_params, cvc::mol::blur_params)
 PYCVC_PARAM_TABLE(ses_params, cvc::mol::ses_params)
 PYCVC_PARAM_TABLE(surface_params, cvc::mol::surface_params)
 PYCVC_PARAM_TABLE(f2d_params, cvc::mol::f2d_params)
+PYCVC_PARAM_TABLE(skin_params, cvc::mol::skin_params)
+PYCVC_PARAM_TABLE(populate_params, cvc::mol::populate_params)
 PYCVC_PARAM_TABLE(molecule_view_params, cvc::mol::view_params)
 
 %extend cvc::mol::molecule {
@@ -281,6 +303,47 @@ PYCVC_PARAM_TABLE(molecule_view_params, cvc::mol::view_params)
   %}
 }
 
+%extend cvc::mol::molecular_surface {
+  cvc::geometry mesh_copy() const { return $self->mesh; }
+  %pythoncode %{
+    mesh = property(mesh_copy, doc="Triangles and normals facing out (none with mesh=False).")
+  %}
+}
+
+%extend cvc::mol::populated_skin {
+  // which: 0 the grid's points along x, y, z; 1 the boundary cells; 2 the skin's cells.
+  std::vector<double> _numbers(int which) const {
+    std::vector<double> out;
+    if (which == 0)
+      out.assign($self->dims.begin(), $self->dims.end());
+    else if (which == 1)
+      out.assign($self->boundary.begin(), $self->boundary.end());
+    else
+      out.assign($self->skin.begin(), $self->skin.end());
+    return out;
+  }
+  %pythoncode %{
+    @property
+    def dims(self):
+        """The grid's points along x, y and z."""
+        return [int(n) for n in self._numbers(0)]
+
+    @property
+    def boundary(self):
+        """The boundary cells, ascending (cell x + y (nx-1) + z (nx-1)(ny-1))."""
+        return [int(n) for n in self._numbers(1)]
+
+    @property
+    def skin(self):
+        """The cells that got a skin point, in the order they got it."""
+        return [int(n) for n in self._numbers(2)]
+
+    def __repr__(self):
+        return "<populated_skin: %d skin points from %d boundary cells>" % (
+            len(self._numbers(2)), len(self._numbers(1)))
+  %}
+}
+
 // The view's parts are copies Python owns.
 %extend cvc::mol::molecule_view {
   cvc::geometry spheres_copy() const { return $self->spheres; }
@@ -355,6 +418,8 @@ PYCVC_MOL_LONG(_blur)
 PYCVC_MOL_LONG(_blur_with_colors)
 PYCVC_MOL_LONG(_ses)
 PYCVC_MOL_LONG(_surface)
+PYCVC_MOL_LONG(_skin_points)
+PYCVC_MOL_LONG(_populate_skin)
 PYCVC_MOL_FILE(_make_f2d)
 PYCVC_MOL_FILE(_f2d_points)
 PYCVC_MOL_FILE(read_f2d)
@@ -416,6 +481,14 @@ cvc::volume _ses(std::shared_ptr<cvc::app> app, const cvc::mol::molecule &m,
 cvc::mol::molecular_surface _surface(const cvc::volume &field,
                                      const cvc::mol::surface_params &p) {
   return cvc::mol::surface(field, p);
+}
+cvc::mol::f2d_points _skin_points(const cvc::mol::molecule &m, const cvc::geometry &surface,
+                                  const cvc::mol::skin_params &p) {
+  return cvc::mol::skin_points(m, surface, p);
+}
+cvc::mol::populated_skin _populate_skin(const cvc::mol::molecule &m,
+                                        const cvc::mol::populate_params &p) {
+  return cvc::mol::populate_skin(m, p);
 }
 cvc::mol::f2d_molecule _make_f2d(const cvc::mol::molecule &m, const cvc::mol::f2d_points &pts,
                                  const cvc::mol::f2d_params &p) {
@@ -517,6 +590,25 @@ def surface(field, params=None, **keywords):
     default isovalue 1.4 (the probe's); a blur's is at isovalue=1.0. mesh=True needs a build with
     isosurfacing (surface_meshing_available())."""
     return _surface(field, _params_from(surface_params, params, keywords, "surface"))
+
+
+def skin_points(molecule, surface, params=None, **keywords):
+    """A receptor's skin points from its surface (cvc::mol::skin_points, TexMol's SkinGenerator):
+    an f2d_points, the atoms' centres (I) then each vertex moved out along its normal (E) unless
+    one taken lies within clash_distance. surface is a geometry with normals (surface(...).mesh)
+    or faces to make them from. skin_points(m, mesh, probe_radius=1.1, band_width=0.6,
+    clash_distance=1.1) or with a skin_params. make_f2d takes the points."""
+    return _skin_points(molecule, surface,
+                        _params_from(skin_params, params, keywords, "skin_points"))
+
+
+def populate_skin(molecule, params=None, **keywords):
+    """A receptor's skin points on a grid (cvc::mol::populate_skin, TexMol's AtomPopulator): a
+    populated_skin, its points (the atoms, then a skin point at each boundary cell the shuffle
+    kept), dims, box, boundary and skin (cells). populate_skin(m, probe_radius=1.4,
+    dims=[64, 64, 64], seed=1) or with a populate_params; a seed gives the same points."""
+    return _populate_skin(molecule,
+                          _params_from(populate_params, params, keywords, "populate_skin"))
 
 
 def make_f2d(molecule, points, params=None, **keywords):

@@ -42,6 +42,7 @@
 #include <cvc/ariadne/world_people.h>
 #include <cvc/ariadne/world_rules.h>
 #include <cvc/ariadne/world_spawns.h>
+#include <cvc/ariadne/world_trace.h> // OW7j: a world trace
 #include <cvc/ariadne/world_vehicles.h>
 #include <cvc/ariadne/world_worker.h>
 #include <cvc/core/app.h>
@@ -14564,6 +14565,460 @@ TEST(AriadneWorldVehicles, AnArchetypeHasNavigatorSettingsOfItsOwn) {
   EXPECT_LE(h_at, hi.reach + 1e-9);
   EXPECT_LE(s_at, si.reach + 1e-9);
   EXPECT_GT(s_at, hi.reach) << "the scout arrived farther out than a Humvee may: " << s_at;
+}
+
+// ── The relay's world by its identity (WORLD_IDENTITY.md section 6, GB5 part 2) ─────────────────
+
+TEST(AriadneWorldIdentity, WorldOnCarriesEachWorldsIdentity) {
+  cvc::app app;
+  const std::string room = "ids";
+  conference::room_world_on on;
+  conference::room_generated_world g;
+  g.node = "land";
+  g.params.seed = 9;
+  g.spec = cvc::world::world_spec_json(cvc::world::world_spec_of(g.params));
+  g.id = cvc::world::world_id(cvc::world::world_spec_of(g.params));
+  g.digest = std::string(64, 'a');
+  g.layers = {{"terrain", std::string(64, 'b')}, {"raster", std::string(64, 'c')}};
+  on.generated.push_back(g);
+  conference::write_room_world_on(app, room, on);
+  conference::room_world_on back;
+  ASSERT_TRUE(conference::read_room_world_on(app, room, back));
+  ASSERT_EQ(back.generated.size(), 1u);
+  EXPECT_EQ(back.generated[0].spec, g.spec);
+  EXPECT_EQ(back.generated[0].id, g.id);
+  EXPECT_EQ(back.generated[0].digest, g.digest);
+  EXPECT_EQ(back.generated[0].layers, g.layers);
+  EXPECT_TRUE(back == on);
+  conference::room_world_on other = on;
+  other.generated[0].digest = std::string(64, 'd');
+  EXPECT_FALSE(other == on) << "a new digest is news";
+  // A relay from before identities writes none of these leaves: all empty, the params as before.
+  section_writer w(app, conference::room_world_on_path(room));
+  for (const char *leaf : {"spec", "id", "digest", "layers"})
+    ASSERT_TRUE(w.remove({"g0", leaf}));
+  w.commit();
+  conference::room_world_on old;
+  ASSERT_TRUE(conference::read_room_world_on(app, room, old));
+  ASSERT_EQ(old.generated.size(), 1u);
+  EXPECT_TRUE(old.generated[0].spec.empty() && old.generated[0].id.empty() &&
+              old.generated[0].digest.empty() && old.generated[0].layers.empty());
+  EXPECT_EQ(old.generated[0].params.seed, 9u);
+}
+
+namespace {
+
+// A world document with a generated world over a DEM beside it (dem.npy, `heights`), written to a
+// directory of its own, for the relay and a client's replica to build.
+fs::path write_dem_world(const std::string &name, const std::vector<float> &heights) {
+  const fs::path dir = fs::temp_directory_path() / ("cvc_world_identity_" + name);
+  fs::create_directories(dir);
+  cvc::world::write_npy((dir / "dem.npy").string(), heights, 3, 3);
+  const fs::path doc = dir / "land.ari";
+  std::ofstream(doc, std::ios::binary) << R"(meta: { name: land, min_libcvc: "0.0.0" }
+scene:
+  physics: {}
+  nodes:
+    - node: land
+      type: generated_world
+      seed: 5
+      half: 120
+      trees: 6
+      rocks: 3
+      buildings: 6
+      terrain: dem
+      terrain_file: dem.npy
+      body: {}
+)";
+  return doc;
+}
+
+} // namespace
+
+// One world (GB5 part 2): the relay sends its world by its spec, id and digest; a client's replica
+// makes the spec's world, and its digest is the relay's. A Regenerate on the relay: the same again.
+// A relay from before identities: the client makes the params' world and cannot check it.
+TEST(AriadneOneWorld, AClientsWorldIsTheRelaysByItsDigest) {
+  REQUIRE_YAML();
+  const fs::path doc = write_dem_world("same", {0.f, 2.f, 4.f, 1.f, 3.f, 5.f, 2.f, 4.f, 9.f});
+  cvc::app app;
+  register_world_block(app);
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  const std::string room = "land";
+  conference::write_room_world(app, room, conference::room_world_from_scene(r.scene));
+  conference::write_room_world_source(app, room,
+                                      {doc.string(), conference::file_sha256(doc.string())});
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> relay = SceneWorld::from_scene(app, r.scene, "relay", "", &warnings);
+  ASSERT_NE(relay, nullptr);
+  relay->sync(&warnings);
+  ASSERT_TRUE(publish_world_on(app, room, *relay));
+  conference::room_world_on on;
+  ASSERT_TRUE(conference::read_room_world_on(app, room, on));
+  ASSERT_EQ(on.generated.size(), 1u);
+  EXPECT_EQ(on.generated[0].id, relay->world_id("land"));
+  EXPECT_EQ(on.generated[0].digest, relay->world_digest("land").digest);
+  EXPECT_EQ(on.generated[0].layers.size(), 8u);
+
+  world_replica world;
+  for (int i = 0; i < 3; ++i)
+    world.pump(app, room);
+  ASSERT_TRUE(world.ready()) << world.status();
+  EXPECT_EQ(world.world()->world_id("land"), relay->world_id("land"));
+  EXPECT_EQ(world.world()->world_digest("land").digest, relay->world_digest("land").digest);
+  ASSERT_EQ(world.verify().count("land"), 1u);
+  EXPECT_EQ(world.verify().at("land"), "same");
+  EXPECT_EQ(val(app, "world_replica.world.verify"), "same");
+
+  // A Regenerate on the relay: the reply's id (server.regenerate's) is the world it makes.
+  cvc::world::generated_world_params want;
+  ASSERT_TRUE(relay->generated_params("land", want));
+  want.seed = 9;
+  const std::string nine = relay->world_id_of("land", want);
+  ASSERT_EQ(nine.size(), 64u);
+  ASSERT_TRUE(relay->follow_generated("land", want, &warnings));
+  relay->sync(&warnings);
+  EXPECT_EQ(relay->world_id("land"), nine);
+  EXPECT_TRUE(publish_world_on(app, room, *relay));
+  for (int i = 0; i < 3; ++i)
+    world.pump(app, room);
+  EXPECT_EQ(world.world()->world_id("land"), nine);
+  EXPECT_EQ(world.verify().at("land"), "same");
+
+  // A relay from before identities: the params alone. The client makes their world, unchecked.
+  ASSERT_TRUE(conference::read_room_world_on(app, room, on));
+  for (conference::room_generated_world &g : on.generated) {
+    g.params.seed = 11;
+    g.spec.clear();
+    g.id.clear();
+    g.digest.clear();
+    g.layers.clear();
+  }
+  conference::write_room_world_on(app, room, on);
+  for (int i = 0; i < 3; ++i)
+    world.pump(app, room);
+  EXPECT_EQ(world.world()->generated_world("land")->params.seed, 11u);
+  EXPECT_EQ(world.verify().at("land"), "unchecked: the relay sends no digest");
+}
+
+// A client whose input is not the relay's (its DEM's bytes differ) cannot make the relay's world
+// exactly: it makes the nearest one, from the relay's params with its own DEM, keeps running, and
+// says which layers differ and why (WORLD_IDENTITY.md Q5).
+TEST(AriadneOneWorld, AClientsChangedInputIsReportedAsDiffers) {
+  REQUIRE_YAML();
+  const fs::path doc = write_dem_world("differs", {0.f, 2.f, 4.f, 1.f, 3.f, 5.f, 2.f, 4.f, 9.f});
+  cvc::app app;
+  register_world_block(app);
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  const std::string room = "land";
+  conference::write_room_world(app, room, conference::room_world_from_scene(r.scene));
+  conference::write_room_world_source(app, room,
+                                      {doc.string(), conference::file_sha256(doc.string())});
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> relay = SceneWorld::from_scene(app, r.scene, "relay", "", &warnings);
+  ASSERT_NE(relay, nullptr);
+  relay->sync(&warnings);
+  ASSERT_TRUE(publish_world_on(app, room, *relay));
+  // The client's DEM: other heights (and another size, so its bytes are new).
+  cvc::world::write_npy(
+      (doc.parent_path() / "dem.npy").string(),
+      std::vector<float>{9.f, 7.f, 5.f, 3.f, 1.f, 0.f, 2.f, 4.f, 6.f, 8.f, 1.f, 1.f}, 3, 4);
+  world_replica world;
+  for (int i = 0; i < 3; ++i)
+    world.pump(app, room);
+  ASSERT_TRUE(world.ready()) << world.status();
+  ASSERT_NE(world.world()->generated_world("land"), nullptr) << "it keeps running";
+  EXPECT_NE(world.world()->world_id("land"), relay->world_id("land"));
+  const std::string verify = world.verify().at("land");
+  std::printf("  the client's world.verify: %s\n", verify.c_str());
+  EXPECT_EQ(verify.rfind("differs: terrain", 0), 0u) << verify;
+  EXPECT_NE(verify.find("raster"), std::string::npos) << verify;
+  EXPECT_EQ(verify.find("models"), std::string::npos) << "only the layers that differ: " << verify;
+  EXPECT_NE(verify.find("input 'terrain_file'"), std::string::npos) << "and why: " << verify;
+  EXPECT_EQ(val(app, "world_replica.world.verify"), verify);
+}
+
+// A joined lab (GeneratedWorldRelay) makes the relay's world by its spec and says it is the same.
+TEST(AriadneOneWorld, AJoinedLabChecksItsWorldAgainstTheRelays) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  // The relay: another app, whose world is seed 21's.
+  cvc::app relay_app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> relay = SceneWorld::from_scene(relay_app, r.scene, "", "", &warnings);
+  ASSERT_NE(relay, nullptr);
+  cvc::world::generated_world_params p;
+  ASSERT_TRUE(relay->generated_params("world", p));
+  p.seed = 21;
+  ASSERT_TRUE(relay->follow_generated("world", p, &warnings));
+  relay->sync(&warnings);
+  const conference::room_world_on on = world_on_of(*relay);
+  ASSERT_EQ(on.generated.size(), 1u);
+  ASSERT_FALSE(on.generated[0].digest.empty());
+
+  cvc::app app;
+  std::unique_ptr<SceneWorld> lab = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(lab, nullptr);
+  EXPECT_EQ(val(app, "world.verify"), "") << "joined to none";
+  const std::string room = "lab";
+  conference::write_room_world_on(app, room, on);
+  cvc::app host;
+  cvc::state_cluster_shard shard(host, "conf", "node");
+  const auto calls = std::make_shared<conference::room_call_client>(shard, room, "ann");
+  conference::room_call_client::install(app, calls);
+  lab->sync(&warnings);
+  lab->sync(&warnings);
+  EXPECT_EQ(lab->world_id("world"), relay->world_id("world"));
+  EXPECT_EQ(val(app, "world.verify"), "same");
+  EXPECT_NE(val(app, "world.server.status").find(cvc::world::world_short_id(on.generated[0].id)),
+            std::string::npos)
+      << val(app, "world.server.status");
+  conference::room_call_client::install(app, nullptr);
+  lab->sync(&warnings);
+  EXPECT_EQ(val(app, "world.verify"), "") << "no longer joined";
+}
+
+// OW7j (ARIADNE_WORLDS.md §18.11): a document's world recorded as an input trace and replayed,
+// in place of sim_world's nav_trace_*. A run whose host spawns entities (a Jolt Humvee among
+// them when the build has Jolt), sends them to goals, pushes one and sets another's pose
+// replays tick for tick in a fresh app: every hash it checked matches, through the trace's text
+// too. A goal moved half a metre diverges, at the first check after it and not before. The
+// header refuses a world it can't describe; the replay refuses a document that changed and a
+// world a host changed before recording.
+TEST(AriadneWorldTrace, AHostsRunReplaysTickForTickAndAChangeDiverges) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n"
+                                "world:\n"
+                                "  vehicles:\n"
+                                "    archetypes:\n"
+                                "      humvee: { plant: kinematic, vehicle: humvee, "
+                                "controllers: [nav@1, none] }\n"
+                                "    start:\n"
+                                "      - { archetype: humvee, at: [-30, -20], heading: 0 }\n") +
+                    kGymSquare;
+  doc.replace(doc.find("  physics: {}"), 0, "  clock: { paused: true }\n");
+  const fs::path path = write_doc("world_trace", doc);
+  const auto tick = [](AppRuntime &art, int n = 1) {
+    for (int i = 0; i < n; ++i) {
+      art.step_world(cvc::kSimTickQuanta);
+      art.drain();
+    }
+  };
+  cvc::input_trace_recorder::options quiet;
+  quiet.watch.clear(); // the verbs alone: the world's keys are its outputs
+  quiet.ignore.clear();
+
+  // The live run.
+  cvc::input_trace trace;
+  std::uint64_t pushed_at = 0, goal_at = 0;
+  {
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.load(path.string());
+    ASSERT_NE(art.scene_world(), nullptr);
+    EXPECT_THROW(world_trace_header(art), std::invalid_argument) << "not anchored yet";
+    art.drain(); // anchors the world at tick 0
+    WorldVehicles *v = art.scene_world()->vehicles();
+    ASSERT_NE(v, nullptr);
+    cvc::input_trace_recorder rec(app, app.world_clock(), quiet);
+    world_trace_options o;
+    o.world_id = "square";
+    o.seed = 7;
+    o.meta = "{\"test\":true}";
+    const cvc::input_trace_header h = world_trace_header(art, o);
+    EXPECT_NE(h.world.find(kWorldTraceKind), std::string::npos);
+    ASSERT_EQ(h.agents.size(), 1u) << "the document's own entity";
+    rec.start(h);
+    const auto check = [&] { rec.check(world_state_hash(*art.scene_world())); };
+
+    entity_spec s;
+    s.archetype = "humvee";
+    s.controller = "nav@1";
+    s.plant = "kinematic";
+    s.placed = true;
+    s.x = -30.0;
+    s.y = 10.0;
+    s.yaw = 0.0;
+    std::string why;
+    const std::uint64_t a = trace_spawn(*v, &rec, s, &why);
+    ASSERT_NE(a, 0u) << why;
+    s.plant = "jolt";
+    s.y = 30.0;
+    s.collision_group = 2; // OW7i (b): the spawn's record holds it
+    const std::uint64_t j = trace_spawn(*v, &rec, s, &why);
+    ASSERT_NE(j, 0u) << why;
+    EXPECT_EQ(trace_spawn(*v, &rec, entity_spec{}, &why), 0u) << "refused: not recorded";
+    tick(art, 3);
+    const std::uint64_t first = h.agents[0].id;
+    EXPECT_TRUE(trace_set_goal(*v, &rec, first, 30.0, -20.0));
+    EXPECT_TRUE(trace_set_goal(*v, &rec, a, 30.0, 10.0));
+    EXPECT_FALSE(trace_set_goal(*v, &rec, 999999, 0.0, 0.0)) << "no such entity: not recorded";
+    entity_intent ahead;
+    ahead.command = entity_intent::mode::replace;
+    ahead.accel = 2.0;
+    EXPECT_TRUE(trace_set_intent(*v, &rec, j, ahead));
+    for (int i = 0; i < 12; ++i) {
+      tick(art, 5);
+      check();
+    }
+    entity_intent push;
+    push.force_x = 0.0;
+    push.force_y = 3.0;
+    EXPECT_TRUE(trace_set_intent(*v, &rec, a, push));
+    pushed_at = app.world_clock().tick();
+    tick(art, 20);
+    check();
+    goal_at = app.world_clock().tick();
+    EXPECT_TRUE(trace_set_goal(*v, &rec, first, 0.0, 20.0));
+    EXPECT_TRUE(trace_clear_intent(*v, &rec, j));
+    trace_set_wander(*v, &rec, false);
+    for (int i = 0; i < 8; ++i) {
+      tick(art, 5);
+      check();
+    }
+    rec.finish(world_state_hash(*art.scene_world()));
+    trace = rec.trace();
+    EXPECT_THROW(world_trace_header(art), std::invalid_argument) << "the world has stepped";
+
+    // The entities moved: the trace replays a run, not a world standing still.
+    entity_info e{};
+    for (const entity_info &x : v->entities())
+      if (x.id == a)
+        e = x;
+    EXPECT_GT(e.x, -20.0) << "it drove toward its goal";
+  }
+  std::size_t events = 0;
+  for (const cvc::input_trace_record &r : trace.records)
+    events += r.type == cvc::input_trace_record::kind::event ? 1 : 0;
+  EXPECT_EQ(events, 9u);
+  ASSERT_TRUE(trace.end.present);
+  EXPECT_NE(trace.str().find("\"collision_group\":2"), std::string::npos)
+      << "the Jolt Humvee's spawn holds its collision group";
+
+  // Replayed in a fresh app, from memory and from its text.
+  {
+    cvc::app app;
+    world_replay_options ro;
+    ro.keep_poses = true;
+    const world_replay_result r = replay_world_trace(app, trace, ro);
+    EXPECT_TRUE(r.matched) << describe(r);
+    EXPECT_GE(r.compared, 21u) << describe(r); // 21 checks, and the end
+    EXPECT_EQ(r.hash, trace.end.hash);
+    EXPECT_EQ(r.ticks, trace.end.tick);
+    ASSERT_EQ(r.poses.size(), r.pose_ticks.size());
+    EXPECT_EQ(r.pose_ticks.back(), trace.end.tick);
+  }
+  {
+    cvc::app app;
+    const world_replay_result r = replay_world_trace(app, cvc::input_trace::parse(trace.str()));
+    EXPECT_TRUE(r.matched) << "through its text: " << describe(r);
+  }
+
+  // The last goal moved half a metre: the replay departs at the first check after it.
+  {
+    cvc::input_trace moved = trace;
+    bool found = false;
+    for (cvc::input_trace_record &r : moved.records)
+      if (r.type == cvc::input_trace_record::kind::event && r.name == "entity.goal" &&
+          r.tick == goal_at) {
+        const std::size_t at = r.args.find("[0,20]");
+        ASSERT_NE(at, std::string::npos) << r.args;
+        r.args.replace(at, 6, "[0.5,20]");
+        found = true;
+      }
+    ASSERT_TRUE(found);
+    cvc::app app;
+    const world_replay_result r = replay_world_trace(app, moved);
+    EXPECT_FALSE(r.matched);
+    EXPECT_TRUE(r.diverged);
+    EXPECT_GT(r.first_divergence, goal_at) << describe(r);
+    EXPECT_LE(r.first_divergence, goal_at + 5 * cvc::kSimTickQuanta) << describe(r);
+    EXPECT_GT(r.agreed, 0u) << "every check before it matched";
+  }
+  EXPECT_GT(goal_at, pushed_at);
+
+  // Recorded where a drawn host's world runs, in a holon on the frame's thread (OW7e), and
+  // replayed headless with none: the same steps, bit for bit.
+  {
+    cvc::input_trace held;
+    {
+      cvc::app app;
+      AppRuntime art(app, "");
+      art.set_world_holon(AppRuntime::world_holon::frame);
+      art.load(path.string());
+      art.drain();
+      ASSERT_NE(art.running_worker(), nullptr) << "the world is in its holon";
+      WorldVehicles *v = art.scene_world()->vehicles();
+      cvc::input_trace_recorder rec(app, app.world_clock(), quiet);
+      rec.start(world_trace_header(art));
+      entity_spec s;
+      s.archetype = "humvee";
+      s.plant = "jolt";
+      s.placed = true;
+      s.x = -30.0;
+      s.y = 10.0;
+      s.yaw = 0.0;
+      std::uint64_t a = 0;
+      {
+        const auto lock = art.lock_world();
+        a = trace_spawn(*v, &rec, s);
+      }
+      ASSERT_NE(a, 0u);
+      tick(art, 3);
+      {
+        const auto lock = art.lock_world();
+        EXPECT_TRUE(trace_set_goal(*v, &rec, a, 30.0, 10.0));
+      }
+      for (int i = 0; i < 6; ++i) {
+        tick(art, 5);
+        const auto lock = art.lock_world();
+        rec.check(world_state_hash(*art.scene_world()));
+      }
+      const auto lock = art.lock_world();
+      rec.finish(world_state_hash(*art.scene_world()));
+      held = rec.trace();
+    }
+    cvc::app app;
+    const world_replay_result r = replay_world_trace(app, held);
+    EXPECT_TRUE(r.matched) << "recorded in a holon: " << describe(r);
+    EXPECT_GE(r.compared, 6u);
+  }
+
+  // Refusals.
+  {
+    cvc::app app;
+    cvc::input_trace other = trace;
+    other.header.world.replace(other.header.world.find("\"sha256\":\"") + 10, 4, "0000");
+    EXPECT_THROW(replay_world_trace(app, other), std::runtime_error) << "a changed document";
+  }
+  {
+    cvc::app app;
+    cvc::input_trace nav = trace;
+    nav.header.world = "{\"kind\":\"cvc.nav.sim_world/v1\"}";
+    EXPECT_THROW(replay_world_trace(app, nav), std::runtime_error) << "not a world trace";
+  }
+  {
+    // A host's entity made before the recording: the document's world starts without it.
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.load(path.string());
+    art.drain();
+    entity_spec s;
+    s.archetype = "humvee";
+    s.plant = "kinematic";
+    s.placed = true;
+    ASSERT_NE(art.scene_world()->vehicles()->spawn(s), 0u);
+    cvc::input_trace_recorder rec(app, app.world_clock(), quiet);
+    rec.start(world_trace_header(art));
+    rec.finish(world_state_hash(*art.scene_world()));
+    cvc::app fresh;
+    EXPECT_THROW(replay_world_trace(fresh, rec.trace()), std::runtime_error);
+  }
 }
 
 // ----------------

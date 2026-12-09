@@ -381,8 +381,12 @@ public:
       return until([&] { return contains(screen_, s); }, 3000);
     };
     const std::string row = name + " \xE2\x96\xB8";
-    if (!click("Apps") || !drawn_now(row) || !click(row) || !drawn_now("Close " + name))
+    if (!click("Apps") || !drawn_now(row) || !click(row))
       return false;
+    if (!drawn_now("Close " + name)) {
+      ADD_FAILURE() << "Apps > " << name << " did not open its submenu\n" << screen_;
+      return false;
+    }
     return click("Close " + name);
   }
 
