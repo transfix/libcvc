@@ -327,9 +327,11 @@ public:
     // valueTypeName, so a typed write reaches the same target -- with the
     // same recorded type -- that a direct write on the target would.
     // Opaque links and non-writable transparent links accept writes on the
-    // link node itself (the historical default). resolveLink() locks each
+    // link node itself (the historical default). resolveWriteLink() locks each
     // node internally, so snapshot the link record under _mutex and RELEASE
-    // the lock before calling it (never resolveLink() while holding _mutex).
+    // the lock before calling it (never resolveWriteLink() while holding _mutex).
+    // It throws read_only_error when the chain leads nowhere or passes a link
+    // that does not write through.
     {
       link_mode mode_snapshot;
       bool writable_snapshot;
@@ -341,13 +343,9 @@ public:
         writable_snapshot = _linkWritable;
       }
       if (is_link_snapshot && mode_snapshot == link_mode::transparent && writable_snapshot) {
-        link_resolution r = resolveLink();
-        if (r.kind == link_resolution_kind::resolved && r.target != nullptr && r.target != this) {
-          r.target->value(v);
-          return *this;
-        }
-        throw read_only_error(boost::str(
-            boost::format("Cannot write through unresolvable transparent link: %1%") % fullName()));
+        link_resolution r = resolveWriteLink();
+        r.target->value(v);
+        return *this;
       }
     }
 
@@ -625,6 +623,11 @@ public:
     pin_vector target_pins;
     std::vector<std::string> visited; // ordered absolute paths
     std::size_t hops = 0;
+    // The first link on the walked chain, the start included, that a write may not go through: one
+    // that is not a writable transparent link (a read-only or an opaque one), by its absolute path.
+    // Empty when every link the walk followed writes through. A read follows it all the same; a
+    // write routed through the chain (resolveWriteLink) is refused at it.
+    std::string read_only_hop;
 
     // The target goes before its chain, as each node must die with its ancestors alive: an
     // assignment takes the members in order (target_owned, then target_pins, leaf first), and the
@@ -677,7 +680,9 @@ public:
   // Writable transparent links (Phase 8): when a node is a transparent
   // link AND linkWritable() is true, writes to this node (state::value())
   // are routed to the resolved target with the same cycle/budget
-  // semantics as resolvedValue(). The default is false, in which case
+  // semantics as resolvedValue(), when every link on the chain is a
+  // writable transparent one too, and refused (read_only_error) when one
+  // is not (resolveWriteLink). The default is false, in which case
   // writes land on the link node's own _value (the historical behavior).
   // Opaque links ignore this flag entirely — writes always land on the
   // link node itself. clearLink() resets the flag to false. Changing
@@ -722,6 +727,14 @@ public:
   // a target that does not exist returns kind=broken.
   link_resolution resolveLink(std::size_t hop_budget = 64);
 
+  // The chain a write routed through this writable transparent link follows: resolveLink(),
+  // checked, as value(v), data(d), the atomic updates and childThroughLinks use it. The write lands
+  // on the chain's terminal only when every link on the chain writes through. So it throws
+  // read_only_error when one does not (its read_only_hop: a read-only link on the chain, such as a
+  // read-only hole this link targets, or an opaque one), as when the chain leads nowhere (broken,
+  // a cycle, the budget spent). Otherwise the result is resolved, its target set and held.
+  link_resolution resolveWriteLink(std::size_t hop_budget = 64);
+
   // Resolve a path relative to the app root WITHOUT creating any
   // missing nodes. Returns nullptr when any segment is absent.
   // Useful for link resolution and any other read-only navigation.
@@ -757,8 +770,9 @@ public:
   std::uint64_t revision() const { return _revision.load(std::memory_order_acquire); }
 
   // childThroughLinks is the WRITE view, create-or-get like operator(): an interior hop on a
-  // WRITABLE transparent link continues at its target (a write that cannot be resolved throws
-  // read_only_error, as value(v) does), and one on a non-writable transparent link continues at the
+  // WRITABLE transparent link continues at its target (a write that cannot be resolved, or whose
+  // chain passes a link that does not write through, throws read_only_error, as value(v) does:
+  // resolveWriteLink), and one on a non-writable transparent link continues at the
   // link node's OWN children, so the write stays local and the target is never touched. With
   // `refuse_read_only`, that second case throws read_only_error instead (the atomics' rule: a write
   // must land on the node a read sees). The last hop is not followed: value(v)/data(d) route a

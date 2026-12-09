@@ -236,13 +236,19 @@ std::string MountWriteGate::check_apply(cvc::app &app, const cvc::state_mutation
       if (r.kind != cvc::state::link_resolution_kind::resolved || !r.target)
         return "a write through a link that leads nowhere (" + at + ")";
       const std::string target = r.target->fullName();
-      if (at_or_below(target, _root))
-        return std::string();
-      std::lock_guard<std::mutex> l(_mu);
-      for (const Hole &h : _holes)
-        if (h.path == at && h.writable)
-          return std::string(); // a settings hole planted read-write: as in process
-      return "a write through a link to outside its mount (" + at + " -> " + target + ")";
+      bool lands = at_or_below(target, _root);
+      {
+        std::lock_guard<std::mutex> l(_mu);
+        for (const Hole &h : _holes)
+          lands = lands || (h.path == at && h.writable); // a settings hole planted read-write
+      }
+      if (!lands)
+        return "a write through a link to outside its mount (" + at + " -> " + target + ")";
+      // As in process, a chain that passes a link a write may not go through is refused there
+      // (state::resolveWriteLink), and the apply would throw.
+      if (!r.read_only_hop.empty())
+        return "a write through a read-only link (" + at + " -> " + r.read_only_hop + ")";
+      return std::string();
     }
     cur = child;
   }
