@@ -6390,6 +6390,9 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   rq.h = w.img_h > 0 ? std::max(1, static_cast<int>(std::lround(w.img_h * rq.w / draw_w))) : 0;
   rq.fit = w.img_fit;
   rq.shape = w.img_shape;
+  // At the display's scale: twice the box was four times the pixels a 1x screen shows, and a large
+  // window of phone photos passed the cache's cap (2026-12-06).
+  rq.scale = media::raster_scale(backend->display_scale());
   media::ImageView v;
   std::string name = media_picture(rq, v);
   // §5.11 max_aspect: a picture whose shape is past it (a long screenshot, a banner a few px tall)

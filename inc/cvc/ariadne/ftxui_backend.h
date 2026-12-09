@@ -292,6 +292,9 @@ public:
   // §5.29 the picture just drawn offers Save image... / Save video... in its context menu.
   void item_save(const MediaSave &m) override;
   bool draw_image(const char *name, float width) override;
+  // §5.11 a pixel-mode cell's real pixels per document px (cell_w() over Options::cell_px_w); 1 in
+  // half-blocks, which show two of a picture's pixels a cell.
+  double display_scale() const override;
   // §5.12 a container's background: half-blocks behind the content (dimmed, text kept readable),
   // or the picture as a banner row above it (pixels where the terminal has them).
   void begin_backdrop(const Backdrop &bd) override;

@@ -275,6 +275,9 @@ public:
   // host loop; draw_image references it by the name a `- image:` widget's src/bind resolves to.
   void set_image(const std::string &name, const cvc::image &img) override;
   bool draw_image(const char *name, float width) override; // §raster viewer (ImGui::Image over GL)
+  // §5.11 a document px in framebuffer pixels: the UI's scale (ui_px) times the display's
+  // framebuffer scale.
+  double display_scale() const override;
   // Free the texture and pixels published as `name` (Runtime::render calls it, GL current).
   void drop_image(const std::string &name) override;
   // §5.12 a container's background: the content between the two goes on a draw-list channel above

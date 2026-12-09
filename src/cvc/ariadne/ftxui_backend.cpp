@@ -5523,6 +5523,13 @@ bool FtxuiBackend::draw_image(const char *name, float width) {
   return true;
 }
 
+double FtxuiBackend::display_scale() const {
+  // A pixel-mode picture's cells are cell_w() of the terminal's pixels wide for cell_px_w document
+  // px. A half-block cell shows a picture's pixel a column: coarser than a px, so 1.
+  const Impl &m = *m_;
+  return m.pixels() ? double(m.cell_w()) / double(m.opt.cell_px_w) : 1.0;
+}
+
 bool FtxuiBackend::draw_image_fit(const char *name, float box_w, float box_h) {
   // The width whose aspect-following height fits the box: no bars in a terminal, but the same
   // bound on the picture.
@@ -6329,6 +6336,7 @@ TextViewEvent FtxuiBackend::text_view(const char *, const char *, const std::str
 }
 void FtxuiBackend::focus_next_widget() {}
 bool FtxuiBackend::draw_image(const char *, float) { return false; }
+double FtxuiBackend::display_scale() const { return 1.0; }
 void FtxuiBackend::begin_backdrop(const Backdrop &) {}
 void FtxuiBackend::end_backdrop() {}
 bool FtxuiBackend::draw_image_fit(const char *, float, float) { return false; }
