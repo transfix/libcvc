@@ -1,0 +1,106 @@
+# Two participants stream bytes to each other through stock arisrv (RELAY_STREAMS.md §1.7, X8b): the
+# ctests arisrv_stream_arigl_* run it twice at once with `arigl snapshot` in conference mode
+# (CVC_ARIADNE_RELAY=URL, CVC_ARIADNE_ROOM=ctest), as Alice (--role sender) and Bob (--role
+# receiver), through src/arisrv/tests/relay_pair.py. Both join the room.
+#
+#   sender    finds Bob in the roster, opens a stream to him (its meta: the length and SHA-256 of
+#             what it sends; its tag "e2e"), sends --bytes bytes as credit allows, closes it `done`
+#             and waits until its transport has written every frame
+#   receiver  takes the offer, accepts it with a 256 KiB window, reads to the end, and checks the
+#             sender, the tag, the length and the hash
+#
+# Each prints "stream_arigl <role>: ok" and quits 0; a frame budget it runs out of quits 1, saying
+# where it was. The open may come before the relay's roster lists Bob (it reads it about five times
+# a second): the relay refuses it, and the client sends it once more.
+meta: { name: relay byte streams between two participants, min_libcvc: 4.0.14 }
+requires: [room-join, room-roster, room-stream-open, on-room-stream]
+
+args:
+  role: { type: string, default: sender, help: "sender | receiver" }
+  peer: { type: string, default: Bob, help: "the receiver's name, for the sender" }
+  bytes: { type: int, default: 2097152, help: "what the sender sends" }
+
+functions: |
+  (defun t-say (s) (print (str-concat "stream_arigl " (state-get "args.role") ": " s)))
+  (defun t-phase (p) (state-set "t.phase" p))
+  ; The pid of the participant named NAME, or "".
+  (defun t-pid (name)
+    (set found "")
+    (for p (room-roster (state-get "conf.room"))
+      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) #f))
+    found)
+  ; N bytes that are not all alike: 64 KiB of a pattern, repeated.
+  (defun t-data (n)
+    (set block (string.encode "0123456789abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJKLMNOPQRSTUVWXYZ+"))
+    (while (< (bytes.length block) 65536) (set block (bytes.concat block (bytes.slice block 7))))
+    (set all (bytes.slice block 0 0))
+    (while (< (bytes.length all) n) (set all (bytes.concat all block)))
+    (bytes.slice all 0 n))
+
+init: |
+  (state-set "t.frames" 0)
+  (t-phase "join")
+
+on_tick: |
+  (state-set "t.frames" (+ 1 (int (state-get "t.frames"))))
+  (if (> (int (state-get "t.frames")) 2400)
+      (begin
+        (t-say (str-concat "gave up at phase " (str (state-get "t.phase")) ", relay.status "
+                           (str (state-get "relay.status"))))
+        (quit 1)))
+  (if (= (state-get "t.phase") "join")
+      (begin
+        (room-join "" (state-get "conf.room") (dict "name" (state-get "conf.self")))
+        (t-phase (if (= (state-get "args.role") "sender") "find" "wait"))))
+
+  ; ── the sender ──
+  (if (and (= (state-get "t.phase") "find") (not (= (t-pid (state-get "args.peer")) "")))
+      (begin
+        (set data (t-data (int (state-get "args.bytes"))))
+        (set n (bytes.length data))
+        (set h (room-stream-open (t-pid (state-get "args.peer"))
+                                 (dict "length" n "sha" (sha256-hex data))
+                                 (dict "tag" "e2e")))
+        (t-phase "send")
+        (set at 0)
+        (while (< at n)
+          (set k (room-stream-send h (bytes.slice data at)))
+          (set at (+ at k))
+          (if (= k 0)
+              (assert (room-stream-writable h 30) (room-stream-status h))))
+        (assert (room-stream-close h) (room-stream-status h))
+        (state-set "t.h" h)
+        (t-phase "flush")))
+  (if (and (= (state-get "t.phase") "flush")
+           (= (get-attr (room-stream-status (state-get "t.h")) "unsent") 0))
+      (let ((s (room-stream-status (state-get "t.h"))))
+        (assert (= (get-attr s "code") "done") s)
+        (assert (= (get-attr s "sent") (int (state-get "args.bytes"))) s)
+        (t-say "ok")
+        (t-phase "done")
+        (quit 0)))
+
+  ; ── the receiver ──
+  (if (= (state-get "t.phase") "wait")
+      (on-room-stream (lambda (h from meta)
+        (assert (= from (t-pid "Alice")) from)
+        (assert (= (get-attr (room-stream-status h) "tag") "e2e") (room-stream-status h))
+        (state-set "t.length" (get-attr meta "length"))
+        (state-set "t.sha" (get-attr meta "sha"))
+        (state-set "t.h" h)
+        (room-stream-accept h 262144)
+        (t-phase "read"))))
+  (if (= (state-get "t.phase") "read")
+      (begin
+        (set h (state-get "t.h"))
+        (set all (string.encode ""))
+        (set chunk (room-stream-read h))
+        (while chunk
+          (set all (bytes.concat all chunk))
+          (set chunk (room-stream-read h)))
+        (assert (= (bytes.length all) (int (state-get "t.length"))) (room-stream-status h))
+        (assert (= (sha256-hex all) (state-get "t.sha")) "the bytes differ")
+        (assert (= (get-attr (room-stream-status h) "code") "done") (room-stream-status h))
+        (t-say (str-concat "ok, " (str (bytes.length all)) " bytes"))
+        (t-phase "done")
+        (quit 0)))

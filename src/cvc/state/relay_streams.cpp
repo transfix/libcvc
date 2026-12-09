@@ -306,12 +306,14 @@ struct relay_streams::impl {
   void refuse(relay_stream_link &l, const std::string &id, relay_stream_code code,
               std::string reason) {
     self._refused.fetch_add(1, std::memory_order_relaxed);
-    send(l, relay_stream_close(id, code, std::move(reason)));
+    relay_stream_frame f = relay_stream_close(id, code, std::move(reason));
+    f.by_relay = true;
+    send(l, std::move(f));
   }
 
   // Take S out of the table and tell its ends, except BY (the end that closed it), with CODE.
   // With KEEP_DATA (the opener's own close) the close follows the data queued for the receiver;
-  // otherwise that data is dropped.
+  // otherwise that data is dropped. Never by_relay: only refuse() answers an open that way.
   void close(const std::shared_ptr<stream_rec> &s, relay_stream_code code,
              const std::string &reason, const relay_stream_link *by, bool keep_data) {
     if (auto o = links.find(s->opener); o != links.end() && o->second.streams.erase(s->id) > 0)

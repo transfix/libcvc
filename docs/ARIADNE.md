@@ -11376,6 +11376,73 @@ Things to know:
   `ariadne_e2ee_test` runs the verbs in a document. `tools/e2ee/interop.sh` makes a live round
   trip with e2ee.js.
 
+### 10.9 Byte streams to another participant: the `room-stream-*` verbs
+
+A document whose host has joined a relay (arigl's conference mode, or a `relay:` block, §9.8.3)
+can send bytes to another participant of the room through the relay: a file's range, say, which
+is too big for a room-call. The relay forwards what the receiver has granted credit for and no
+more, so a slow receiver slows its sender rather than filling the relay. The design, the frames
+and the relay's limits are in
+[RELAY_STREAMS.md](roadmap/RELAY_STREAMS.md) §1; `cvc::ariadne::conference::room_stream_client`
+([`room_streams.h`](../inc/cvc/ariadne/conference/room_streams.h)) is the host's side.
+
+- **One way.** A stream carries bytes from the participant that opens it to one other. For a
+  request and its answer, ask with a room-call and have the holder open the stream.
+- **Handles.** `H` is a stream's handle, `"rs:"` and 32 hex digits: the stream's id, the same at
+  both ends. An ended stream's handle still answers `room-stream-status` until 64 more streams
+  have ended on that host.
+- **Who may stream.** Stock arisrv lets two participants stream when both are in the room's
+  roster (they joined it). It reads the roster about five times a second, so an open sent just
+  after either end joined can be refused. An open the relay refuses as it comes is sent once more,
+  300 ms later. A receiver's own refusal is final, and so is the relay's refusal of an offer that
+  went unanswered.
+
+| verb | what |
+|---|---|
+| `(room-stream-open PID [META [OPTS]])`, `-async` | open a stream to the participant `PID` and wait for its answer: the handle once it accepts, else an error (below). `META` is any value that crosses as a room-call's arguments do, and the receiver gets it as it was. `OPTS`: `tag`, a plain admission tag for the relay's program; `max_chunk`, the largest frame this end sends (64 KiB; the relay refuses an open over its `--stream-chunk-max`, 256 KiB by default); `retry` `#f`, no second try. The meta and the tag take at most 4 KiB |
+| `(room-stream-send H DATA)` | send what credit allows of `DATA` (bytes, or a string's UTF-8) and return how many bytes it took. 0 means the window is full: wait for `room-stream-writable` |
+| `(room-stream-writable H [SECONDS])`, `-async` | wait until `H` has credit (`#t`), or has ended, or `SECONDS` pass (`#f`) |
+| `(room-stream-close H [CODE [REASON]])` | end `H`. `CODE` is `done`, `refused`, `flow`, `gone`, `limit` or `error`. The opener's default is `done`, which follows its data. A receiver's default is `refused` before it accepts and `done` after. `#t` when `H` was open |
+| `(on-room-stream F)` | take the oldest stream offered to this host and return `(F H FROM-PID META)`; `nil` when none is waiting. `F` accepts with `room-stream-accept` or refuses with `(room-stream-close H "refused")`. The relay refuses an offer still unanswered after 30 s, and a host keeps at most 32 waiting |
+| `(room-stream-accept H [WINDOW])` | accept `H`, granting its first `WINDOW` bytes (1 MiB). Reads grant more as they take bytes |
+| `(room-stream-read H [MAX])`, `-async` | wait until bytes have come (at most `MAX` of them) or the stream has ended. At the end it returns `nil` after `done`, and raises after any other end |
+| `(on-room-stream-data H F)` | `(F H BYTES)` with the bytes waiting, `(F H nil)` once at a `done` end, and `nil` when there is nothing to take. Any other end raises each time, as a read does |
+| `(room-stream-file-send H FILE OFFSET LENGTH)`, `-async` | send `LENGTH` bytes of the picked file `FILE` (a `file-pick` handle, §10.8) from `OFFSET` as credit comes, and return how many it sent. The program never holds the bytes. Its progress (0 to 1) is posted to the call |
+| `(room-stream-status H)` | `{handle peer role state code reason sent received credit waiting window unsent tag}`, or `nil`. `state` is `opening`, `offered`, `open` or `ended`. `unsent` is what this host's transport has queued and not yet written, for all its streams |
+| `(room-stream-list)` | the status of each stream this host holds |
+
+- **An end is never mistaken for a whole stream.** A stream whose other end left (`gone`), or
+  that the relay closed (`limit`, `flow`, `error`), raises where it is read, with `code` and
+  `reason` fields. Only a `done` from the opener ends a read with `nil`.
+- **Errors.** `room-stream-open` raises a `RuntimeError` with `code` `refused`, `limit`, `gone` or
+  `error` and the `reason` the receiver or the relay gave. A handle this host does not hold
+  raises with `code` `unknown`. A host that has joined no relay raises with `unavailable`.
+- **Before quitting.** Frames are written by the transport after `room-stream-send` returns. A
+  sender that quits right after its close can lose the end of its stream, so it waits until
+  `unsent` in `room-stream-status` is 0.
+- **In a browser** (arigl-web), the frames go over the page's relay WebSocket, and a picked file
+  is read a slice at a time from the page's event loop, as `http-upload`'s is.
+
+```lisp
+; The holder: open, send a picked file's range, close.
+(set h (room-stream-open peer (dict "tth" tth "start" 0 "length" n) (dict "tag" offer-id)))
+(room-stream-file-send h file 0 n)
+(room-stream-close h)
+
+; The downloader, in on_tick: take an offer, then read what has come.
+(on-room-stream (lambda (h from meta)
+  (if (= (get-attr meta "tth") (state-get "want.tth"))
+      (begin (room-stream-accept h) (state-set "rx.h" h))
+      (room-stream-close h "refused"))))
+(if (state-get "rx.h")
+    (on-room-stream-data (state-get "rx.h")
+      (lambda (h data) (if data (keep data) (state-set "rx.done" 1)))))
+```
+
+`ariadne_room_streams_test` runs the hosts' stream clients through a relay's own stream table and
+the verbs in two documents. The ctests `arisrv_stream_arigl_grpc` and `arisrv_stream_arigl_ws` run
+two arigl clients through stock arisrv (`src/arisrv/tests/stream_arigl.ari`).
+
 ---
 
 ## 11. Caveats — what is not yet wired
