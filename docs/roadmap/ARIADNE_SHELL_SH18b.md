@@ -1,12 +1,12 @@
 # Ariadne shell SH18b: an application changes the main window, with the user's permission
 
 *Design, 2026-12-08, at master 4816d219b; sections 8 and 9 added 2026-12-09 from Joe's answers on
-the main-window bug. Nothing here is built. It amends section 4.14 of
-[ARIADNE_SHELL.md](ARIADNE_SHELL.md) ("the shell doc"), which it follows in its terms: the *main
-window* is what shows behind every window, the *default main window* what it shows while no
+the main-window bug. **Agreed 2026-12-09**: Joe took the recommended answer to every question
+(section 10). Nothing here is built yet; section 11 is the order it is built in. It amends section
+4.14 of [ARIADNE_SHELL.md](ARIADNE_SHELL.md) ("the shell doc"), which it follows in its terms: the
+*main window* is what shows behind every window, the *default main window* what it shows while no
 application has taken it over, and its *look* is every leaf of `shell.settings.main_window` but
-`override`: `show`, `image.*`, `video.*`, `color`, `gradient.*`. The open questions are section 10;
-Joe answers them before any of it is built.*
+`override`: `show`, `image.*`, `video.*`, `color`, `gradient.*`.*
 
 ## 1. Why
 
@@ -138,7 +138,7 @@ at once, SH16 keeps them across runs, and the user changes them there as any oth
 the leaves the shell writes `set_by` (the application's name) and keeps the look as it was before
 the change in `shell.settings.main_window.previous.*`, which *Put back* writes back and removes.
 Closing or quitting the application changes nothing; withdrawing its token changes nothing already
-made. (Q1 asks whether a change should instead last only while the application runs.)
+made. (Q1: a change lasts across runs, not only while the application runs.)
 
 **How often.** At most one change a second is applied per application; requests in between are
 held and the latest is applied at the end of the second. A look that flashes is not a look.
@@ -358,8 +358,8 @@ without a token only a file marked public and global.
   holds that credential for the source's origin. Otherwise the request is refused before anyone is
   asked (a new line in section 2's list). The dialog says *using your TX.WTF sign-in*.
 - In the browser the sign-in lives in the page's memory, so after a reload a private picture shows
-  the colour until the user signs in again, and the page says so. Q10 asks whether TX.WTF should
-  give the chosen file a link of its own instead.
+  the colour until the user signs in again, and the page says so. A link of the file's own, from
+  TX.WTF, is not part of the first cut (Q10).
 - A granted look is the application's, not the user's typing: its source keeps to the allowlist
   and never goes past it as a typed link does (Q12). On the sublevels page the TX.WTF instance is
   the page's own origin, so it is reached anyway; on another deployment its origin needs an `allow`
@@ -371,53 +371,71 @@ without a token only a file marked public and global.
 |---|---|
 | libcvc | SH18b itself (sections 2 to 7); `image.auth` and `video.auth` in the look, the main window's fetch with them, and the refusal; the dialog's *using your sign-in* line. |
 | nicotina | the picker: a component with the settings-page section and the picker window, its `requires:` line, and the call. Tests against a stub of `/social/files/search` (pages, the Pictures / Videos switch, no sign-in), and the look the call sends. |
-| txwtf | nothing for the first cut. For Q10 (b), a link of a file's own that the owner can revoke. |
+| txwtf | nothing (Q10). A link of a file's own that the owner can revoke would be a later change. |
 | sublevels | nothing beyond the grant `shell.ari`'s slot already gives. |
 
-## 10. Open questions for Joe
+## 10. Decisions
 
-The design above takes the recommended answer to each.
+Joe, 2026-12-09: "Take all recommended". Each question below was put to him with options; the
+answer is the one he took, and the design above is written to it.
 
-- **Q1. Where a change goes.** (a) Into the user's settings, kept across runs, with *Put back*
-  (recommended: what *Set as background* means everywhere). (b) Held over the user's look only
-  while the application runs, gone when it closes. (c) Both, the application choosing per request
-  (`"while_open" #t`).
-- **Q2. What an answer covers.** (a) *Allow* holds for the run, as the main view's answer does, and
-  *Remember* keeps it; *Don't allow* holds for the run too, so a refused application cannot ask
-  again until the user changes it in *Permissions...* (recommended). (b) Each request asks, unless
-  *Remember* is ticked. (c) As (a), but *Don't allow* only answers this request (as a dismissed
-  main-view notice does today).
-- **Q3. A setting for every application.** (a) *May change the main window: Never, Ask me, Always*
-  beside *May take over the main window* (recommended). (b) Only the per-application answers.
-- **Q4. Sound.** (a) An application's video is always muted; the user unmutes it on the page
-  (recommended). (b) It may ask for sound, and the dialog says *a video, with sound*.
-- **Q5. The dialog only after the application's own input.** (a) At once when the request follows
-  its input within a second, a notification otherwise (recommended). (b) Always the dialog. (c)
-  Always a notification first, as the main view's ask is today.
-- **Q6. Later, or now: looks an application offers.** A declarative `contributes: main_window:`
-  could list an application's looks as choices on the Settings page, which the user picks with no
-  question at all. Recommended: later, not part of SH18b.
-- **Q7. The relay's transport** (section 8.1). (a) An HTTP endpoint on the hub, with a ticket per
-  link (recommended: a `<video>` element and the image cache read it as any same-origin URL,
-  streamed and seekable). (b) relay-ws byte streams (RELAY_STREAMS.md X8), with the relay as the
-  opener.
-- **Q8. Which links go through the relay** (section 8.3). (a) In the browser, a user's link to an
-  origin that is neither the page's nor on the allowlist, and an allowed one that fails as CORS
-  failures do (recommended). (b) Only after a direct fetch fails. (c) Also links an application set
-  through SH18b.
-- **Q9. The relay's limits** (section 8.2): signed-in users only; tickets of ten minutes, one URL
-  each; 10 tickets a minute, 2 fetches at once and 1 GiB an hour per account; pictures to 16 MiB,
-  videos to 256 MiB; PNG, JPEG, GIF, WebP, MP4 and WebM by their bytes; ports 80 and 443; no
-  private, loopback or link-local address; 3 redirects. Recommended as written; each is a hub
-  setting the operator can change.
-- **Q10. A private attachment** (section 9.2). (a) The look gains `image.auth` and `video.auth`,
-  so the shell fetches it with the user's TX.WTF sign-in; in the browser it shows the colour after a
-  reload until the user signs in again (recommended for a first cut: no TX.WTF change). (b) TX.WTF
-  gives the chosen file a link of its own that the owner can revoke, and the look holds that link.
-- **Q11. Where the picker lives** (section 9.1). (a) A *Main window* section in nicotina's own
-  settings page (recommended: applications' settings pages exist today). (b) An entry on the
-  shell's Main window page that applications contribute to (`contributes: main_window_sources:`),
-  as Q6's later step.
-- **Q12. Whether a look an application set counts as the user's link.** (a) No: once the user
-  allows it, its source is still fetched on the allowlist, and the relay covers the browser
-  (recommended). (b) Yes: the user allowed it, so it goes past the allowlist as a typed link does.
+- **Q1. Where a change goes: into the user's settings**, kept across runs, with *Put back* (what
+  *Set as background* means everywhere). Not held only while the application runs, and the
+  application does not choose per request.
+- **Q2. What an answer covers: the run.** *Allow* holds for the run, as the main view's answer
+  does, and *Remember* keeps it. *Don't allow* holds for the run too, so a refused application
+  cannot ask again until the user changes it in *Permissions...*.
+- **Q3. A setting for every application: yes.** *May change the main window: Never, Ask me,
+  Always*, beside *May take over the main window*, as well as the per-application answers.
+- **Q4. Sound: always muted.** An application's video is muted; the user unmutes it on the page.
+- **Q5. When the dialog opens: after the application's own input.** At once when the request
+  follows its input within a second; a notification otherwise, whose click opens the dialog.
+- **Q6. Looks an application offers: later.** A declarative `contributes: main_window:` (choices on
+  the Settings page, picked with no question) is not part of SH18b.
+- **Q7. The relay's transport: an HTTP endpoint on the hub** with a ticket per link (section 8.1):
+  a `<video>` element and the image cache read it as any same-origin URL, streamed and seekable.
+  Not relay-ws byte streams.
+- **Q8. Which links go through the relay** (section 8.3): in the browser, a user's link to an origin
+  that is neither the page's nor on the allowlist, and an allowed one that fails as CORS failures
+  do. Not links an application set.
+- **Q9. The relay's limits, as written** (section 8.2): signed-in users only; tickets of ten
+  minutes, one URL each; 10 tickets a minute, 2 fetches at once and 1 GiB an hour per account;
+  pictures to 16 MiB, videos to 256 MiB; PNG, JPEG, GIF, WebP, MP4 and WebM by their bytes; ports
+  80 and 443; no private, loopback or link-local address; 3 redirects. Each is a hub setting the
+  operator can change.
+- **Q10. A private attachment: `image.auth` and `video.auth`** (section 9.2). The shell fetches it
+  with the user's TX.WTF sign-in; in the browser it shows the colour after a reload until the user
+  signs in again. No TX.WTF change for the first cut.
+- **Q11. Where the picker lives: nicotina's own settings page**, a *Main window* section (section
+  9.1). Not an entry applications contribute to on the shell's page.
+- **Q12. A look an application set is not the user's link.** Once the user allows it, its source is
+  still fetched on the allowlist, and the relay covers the browser.
+
+## 11. Building it: three libcvc PRs, then the hub and nicotina
+
+Each libcvc piece is its own PR, after the main-window fix (transfix/libcvc#1809) and this design
+(transfix/libcvc#1806) merge, in this order:
+
+1. **SH18b-1, the grant** (sections 2 to 7): `request.main_window`, `(app-set-main-window LOOK)`
+   and its answers, *May change the main window*, the asking dialog and notification, the answer
+   under the application's answers key, *Permissions...*'s row, `set_by`, `previous` and *Put back*,
+   the rate and the mute. Section 7's tests.
+2. **SH18b-2, a look's credential** (section 9.2): `image.auth` and `video.auth`, the main window's
+   fetch with them, the refusal when the application's principal does not hold that credential for
+   the source's origin, and the dialog's *using your TX.WTF sign-in*. Built on SH18b-1.
+3. **SH18b-3, the relay's client** (section 8.3): the `media-relay` policy line, the routing rule
+   in the image cache and the browser player, the ticket step, and the relay's refusals in words.
+   It needs #1809's user links, not SH18b-1 or -2.
+
+What each piece in another repository waits for:
+
+- **nicotina's picker** (section 9) calls `app-set-main-window`, so it needs SH18b-1. A user's
+  TX.WTF files are private unless marked public, so it needs SH18b-2 as well to show them. It can
+  be written against both once they merge; it ships with a libcvc release that holds both (its
+  `min_libcvc`).
+- **The hub's relay** (section 8): `POST /media/ticket` and `GET /media/fetch/<ticket>`, their
+  limits and Apache's rule need nothing from libcvc; section 8.1 and 8.2 are the contract, and they
+  can be built now. `client/web/build.sh` writing the `media-relay` line into `app.policy` waits for
+  SH18b-3 in the arigl-web the page serves: before it, a line the host does not know makes the
+  whole policy file fail, and arigl stops at start (`arigl: --net-policy: ...`), so the page would
+  not load at all.
