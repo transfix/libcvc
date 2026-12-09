@@ -24,6 +24,8 @@ set(CVC_PORT_TESTS
   secondary_structures_intrinsics_test
   tight_cocone_test
   tight_cocone_intrinsics_test
+  surface_curation_test
+  surface_curation_intrinsics_test
   contour_stack_test
   point_classes_test
   molecule_test
@@ -32,6 +34,8 @@ set(CVC_PORT_TESTS
   molecule_intrinsics_test
   blur_test
   ses_test
+  molecular_surface_test
+  skin_test
   f2d_test
   planar_test
   tiler_test
@@ -105,6 +109,14 @@ target_compile_definitions(tight_cocone_test PRIVATE
 target_compile_definitions(tight_cocone_intrinsics_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 
+# surface_curation_test compares the Curation port with the legacy library's goldens the same way,
+# and surface_curation_intrinsics_test reads PocketTunnel's inputs and loads the curation component
+# from the source tree.
+target_compile_definitions(surface_curation_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(surface_curation_intrinsics_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+
 # segmentation_test compares the GenSeg port with the legacy library's goldens the same way, and
 # critical_points_test the paper mode with SegMed's.
 target_compile_definitions(segmentation_test PRIVATE
@@ -132,6 +144,15 @@ target_compile_definitions(blur_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 target_compile_definitions(ses_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(molecular_surface_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(skin_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+# skin_test works out skin points' positions as skin.cpp does, which is built without contraction:
+# so is it, or clang fuses them into FMAs on aarch64 (the macOS arm64 lanes) and a float may differ.
+if(NOT MSVC)
+  target_compile_options(skin_test PRIVATE -ffp-contract=off)
+endif()
 target_compile_definitions(f2d_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 

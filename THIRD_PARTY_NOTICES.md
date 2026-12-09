@@ -42,7 +42,11 @@ Linked as its own library, never compiled into libcvc: MuJoCo (Apache-2.0, Googl
 comes from the cvcpkg `mujoco` package, whose licence and third-party notices install to
 `share/licenses/mujoco/`. The robot the tests load, the Unitree Go2 from the cvcpkg
 `mujoco-menagerie` bundle (BSD-3-Clause), is read from that package at run time and is not in this
-repository.
+repository, nor is the Unitree G1 the walking tests load from the same bundle.
+
+Compiled into libcvc when built with `CVC_WITH_MUJOCO` (`cvc::physics::g1_walk_policy`,
+`cvc/physics/walk_policy.h`; docs/MUJOCO.md, "Walking"): the weights of
+[unitree_rl_gym's pretrained G1 walking policy](#unitree_rl_gyms-g1-walking-policy) (BSD-3-Clause).
 
 Compiled into libcvc (its wave spectrum, `cvc/ocean/spectrum.h`, the wind's gusts and the currents,
 `cvc/algo/wind_field.h` and `cvc/ocean/current.h`, and the cumulonimbus maps of
@@ -963,6 +967,47 @@ those. The notice is kept here because a later phase (ARAP deformation, roadmap 
 Also packaged but not reached: `exact_geodesic.cpp` and `tri_tri_intersect.h` (MIT),
 `tinyply.h` (public domain) and `marching_cubes.cpp` (adapted from public-domain code). Their
 notices belong here once libcvc compiles them.
+
+## unitree_rl_gym's G1 walking policy
+
+`src/cvc/physics/g1_rlgym_weights.cpp` holds the weights of unitreerobotics/unitree_rl_gym's
+pretrained G1 walking policy (`deploy/pre_train/g1/motion.pt` at commit `276801e4`), by way of
+cy-pca/mujoco-characters 0.2.0 (`src/mjchar/policies/g1_rlgym.npz`), which converted the TorchScript
+file's float32 numbers unchanged: matrices transposed and the LSTM's two bias vectors summed.
+`tools/walk_policies/gen_g1_rlgym_weights.py` writes the file from that `.npz`. With
+`CVC_WITH_MUJOCO` the numbers are compiled into libcvc. The file carries this notice:
+
+```
+BSD 3-Clause License
+
+Copyright (c) 2016-2023 HangZhou YuShu TECHNOLOGY CO.,LTD. ("Unitree Robotics")
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived from
+   this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ## ABYSSAL
 

@@ -2,8 +2,12 @@
 // manipulation (flip/convert/resize), the image_file_io registry, and the
 // ImageMagick round-trip (guarded on CVC_ENABLE_IMAGEMAGICK).
 
+#include "temp_path.h"
+
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cvc/core/app.h>
 #include <cvc/image/image.h>
 #include <cvc/image/image.h> // include-twice: header must be idempotent
@@ -12,6 +16,7 @@
 #include <list>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #ifdef CVC_ENABLE_IMAGEMAGICK
 #include <Magick++.h> // for the CMYK-input regression test (synthesizes a CMYK file)
@@ -41,6 +46,55 @@ TEST(ImageTest, DefaultIsEmpty) {
   EXPECT_EQ(im.width(), 0);
   EXPECT_EQ(im.height(), 0);
   EXPECT_EQ(im.size_bytes(), 0u);
+}
+
+// The box downscale against the per-pixel average it replaced (each output pixel the rounded mean
+// of the source pixels its footprint covers): the same bytes, for even, odd and coprime ratios, one
+// to four channels, and down to a single pixel.
+TEST(ImageTest, BoxDownscaleMatchesThePerPixelAverage) {
+  const auto reference = [](const image &src, int w, int h) {
+    image out(w, h, src.format(), src.type());
+    const int nch = src.channels(), sw = src.width(), sh = src.height();
+    const unsigned char *s = src.data();
+    unsigned char *d = out.data();
+    for (int y = 0; y < h; ++y) {
+      const int sy0 = static_cast<int>(static_cast<long long>(y) * sh / h);
+      const int sy1 = std::max(sy0 + 1, static_cast<int>(static_cast<long long>(y + 1) * sh / h));
+      for (int x = 0; x < w; ++x) {
+        const int sx0 = static_cast<int>(static_cast<long long>(x) * sw / w);
+        const int sx1 = std::max(sx0 + 1, static_cast<int>(static_cast<long long>(x + 1) * sw / w));
+        for (int c = 0; c < nch; ++c) {
+          std::uint64_t acc = 0, cnt = 0;
+          for (int sy = sy0; sy < sy1; ++sy)
+            for (int sx = sx0; sx < sx1; ++sx, ++cnt)
+              acc += s[(static_cast<std::size_t>(sy) * sw + sx) * nch + c];
+          d[(static_cast<std::size_t>(y) * w + x) * nch + c] =
+              static_cast<unsigned char>((acc + cnt / 2) / cnt);
+        }
+      }
+    }
+    return out;
+  };
+  std::uint32_t seed = 12345;
+  for (const image::pixel_format f : {image::pixel_format::GRAY, image::pixel_format::GRAY_ALPHA,
+                                      image::pixel_format::RGB, image::pixel_format::RGBA}) {
+    image src(97, 61, f, image::data_type::u8);
+    unsigned char *p = src.data();
+    for (std::size_t i = 0; i < src.size_bytes(); ++i) {
+      seed = seed * 1664525u + 1013904223u;
+      p[i] = static_cast<unsigned char>(seed >> 24);
+    }
+    const image &csrc = src;
+    for (const auto &[w, h] : std::vector<std::pair<int, int>>{
+             {97, 61}, {48, 30}, {33, 20}, {50, 61}, {97, 7}, {13, 11}, {1, 1}, {96, 60}}) {
+      const image got = csrc.resized(w, h, image::resize_filter::box);
+      const image want = reference(csrc, w, h);
+      ASSERT_EQ(got.width(), w);
+      ASSERT_EQ(got.height(), h);
+      EXPECT_EQ(0, std::memcmp(got.data(), want.data(), want.size_bytes()))
+          << w << "x" << h << ", " << src.channels() << " channels";
+    }
+  }
 }
 
 TEST(ImageTest, DimensionsAndLayout) {
@@ -295,7 +349,8 @@ TEST(ImageTest, StbHandlerEncodesPngRoundTrip) {
   ASSERT_TRUE(h);
   ASSERT_EQ(h->id(), "stb_image_io");
   image a = make_rgba(5, 3);
-  const std::string path = std::string(::testing::TempDir()) + "/cvc_image_stb.png";
+  cvc_test::TempFiles files;
+  const std::string path = files.add("cvc_image_stb.png").string();
   h->write(a, path, 90);
   image b = h->read(path);
   ASSERT_EQ(b.width(), 5);
@@ -311,7 +366,8 @@ TEST(ImageTest, StbHandlerEncodesJpegDimensions) {
   ASSERT_TRUE(h);
   ASSERT_EQ(h->id(), "stb_image_io");
   image a = make_rgba(6, 4);
-  const std::string path = std::string(::testing::TempDir()) + "/cvc_image_stb.jpg";
+  cvc_test::TempFiles files;
+  const std::string path = files.add("cvc_image_stb.jpg").string();
   h->write(a, path, 90);
   image b = h->read(path);
   EXPECT_EQ(b.width(), 6);
@@ -324,9 +380,9 @@ TEST(ImageTest, StbHandlerEncodesJpegDimensions) {
 TEST(ImageTest, StbHandlerEncodesLosslessBmpAndTga) {
   cvc::app app;
   const image a = make_rgba(5, 3);
+  cvc_test::TempFiles files;
   for (const char *ext : {"bmp", "tga"}) {
-    const std::string path =
-        std::string(::testing::TempDir()) + "/cvc_image_stb_lossless." + std::string(ext);
+    const std::string path = files.add("cvc_image_stb_lossless." + std::string(ext)).string();
     auto h = cvc::image_file_io::for_read(app, std::string("x.") + ext);
     ASSERT_TRUE(h) << ext;
     ASSERT_EQ(h->id(), "stb_image_io") << ext;
@@ -356,7 +412,8 @@ TEST(ImageTest, StbHandlerRefusesGifWrite) {
 TEST(ImageTest, SavedPngHasPngMagicNotMiff) {
   cvc::app app;
   image a = make_rgba(4, 4);
-  const std::string path = std::string(::testing::TempDir()) + "/cvc_image_magic.png";
+  cvc_test::TempFiles files;
+  const std::string path = files.add("cvc_image_magic.png").string();
   a.save(app, path);
   std::ifstream f(path, std::ios::binary);
   ASSERT_TRUE(f.good());
@@ -377,6 +434,7 @@ TEST(ImageTest, SavedPngHasPngMagicNotMiff) {
 TEST(ImageTest, NoRegisteredExtensionSilentlyWritesMiff) {
   cvc::app app;
   const image a = make_rgba(4, 4);
+  cvc_test::TempFiles files;
   for (const std::string &ext : cvc::image_file_io::known_extensions(app)) {
     // Skip the synthetic "cvcfbk…" extensions the WriteDispatch* tests register into the
     // process-global, append-only io registry (there is no unregister — see the note by
@@ -387,7 +445,7 @@ TEST(ImageTest, NoRegisteredExtensionSilentlyWritesMiff) {
     // Scope the check to real encoders so it is robust to test order.
     if (ext.rfind("cvcfbk", 0) == 0)
       continue;
-    const std::string path = std::string(::testing::TempDir()) + "/cvc_image_notmiff." + ext;
+    const std::string path = files.add("cvc_image_notmiff." + ext).string();
     std::remove(path.c_str());
     try {
       a.save(app, path);
@@ -418,7 +476,8 @@ TEST(ImageTest, RegistryHasHandlers) {
 TEST(ImageTest, PngRoundTrip) {
   cvc::app app;
   image a = make_rgba(5, 3);
-  std::string path = std::string(::testing::TempDir()) + "/cvc_image_test.png";
+  cvc_test::TempFiles files;
+  std::string path = files.add("cvc_image_test.png").string();
   a.save(app, path);
   image b = image::load(app, path);
   ASSERT_EQ(b.width(), 5);
@@ -432,7 +491,8 @@ TEST(ImageTest, PngRoundTrip) {
 TEST(ImageTest, JpegRoundTripDimensions) {
   cvc::app app;
   image a = make_rgba(6, 4);
-  std::string path = std::string(::testing::TempDir()) + "/cvc_image_test.jpg";
+  cvc_test::TempFiles files;
+  std::string path = files.add("cvc_image_test.jpg").string();
   a.save(app, path, 90); // lossy: only check it decodes back to the same shape
   image b = image::load(app, path);
   EXPECT_EQ(b.width(), 6);
@@ -462,7 +522,8 @@ TEST(ImageTest, ReadsCmykInputAsRgb) {
   cyan.colorSpace(Magick::CMYKColorspace); // transforms the pixels to CMYK
   ASSERT_EQ(cyan.colorSpace(), Magick::CMYKColorspace);
 
-  const std::string path = std::string(::testing::TempDir()) + "/cvc_image_cmyk.tif";
+  cvc_test::TempFiles files;
+  const std::string path = files.add("cvc_image_cmyk.tif").string();
   try {
     cyan.write(path); // TIFF stores CMYK losslessly, no Adobe-inversion games
   } catch (const Magick::Exception &e) {

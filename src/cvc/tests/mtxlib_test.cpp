@@ -6,6 +6,7 @@
 #include "Geom3DParser.h"
 #include "bufferedio.h"
 #include "mtxlib.h"
+#include "temp_path.h"
 
 #include <cmath>
 #include <cstdio>
@@ -54,7 +55,9 @@ const float kSentinelFloor = kLibMaxFloat * 0.5f;
 // explicitly at every BufferedIO call so the default is never instantiated here.
 const int kNdb = 1;
 
-std::string tmpPath(const char *name) { return ::testing::TempDir() + "mtxlib_test_" + name; }
+std::string tmpPath(const char *name) {
+  return cvc_test::process_temp_path(std::string("mtxlib_test_") + name).string();
+}
 
 long fileSize(const std::string &path) {
   FILE *f = fopen(path.c_str(), "rb");

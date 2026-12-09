@@ -427,6 +427,7 @@ struct SceneWorld::impl {
   std::uint64_t telemetry_period = std::numeric_limits<std::uint64_t>::max();
   std::uint64_t telemetry_tick = std::numeric_limits<std::uint64_t>::max();
   double followed_at = std::numeric_limits<double>::quiet_NaN();
+  double published_at = std::numeric_limits<double>::quiet_NaN(); // publish_due's host clock
   // Whether this frame's steps crossed into a new period of the telemetry rate (kSceneTelemetryHz
   // while the key is unset or not a number >= 0; 0: every frame): a period is
   // round(1 / (rate x fixed_dt)) steps, counted from tick 0, so the lines are written at the same
@@ -1359,6 +1360,13 @@ std::unique_ptr<SceneWorld> SceneWorld::from_scene(cvc::app &app, const Scene &s
   return out;
 }
 
+std::vector<std::pair<std::string, ph::field_id>> SceneWorld::node_fields() const {
+  std::vector<std::pair<std::string, ph::field_id>> out;
+  for (const impl::node_field &f : _impl->node_fields)
+    out.emplace_back(f.node, f.id);
+  return out;
+}
+
 std::vector<ph::body_id> SceneWorld::bodies_of(const std::string &id) const {
   std::vector<ph::body_id> out;
   for (const SceneWorldBody &b : _impl->bodies)
@@ -1818,7 +1826,7 @@ void SceneWorld::publish_front(const cvc::world_clock &clock) {
   write_scene_wind_front(*d.app, d.wind_prefix, fx, fy);
 }
 
-bool SceneWorld::regenerate_world(double seed) {
+bool SceneWorld::regenerate_world(std::uint64_t seed) {
   impl &d = *_impl;
   const impl::world_def *w = d.find_world(d.on);
   if (!w || !d.app)
@@ -1828,9 +1836,13 @@ bool SceneWorld::regenerate_world(double seed) {
     if (std::find(w->nodes.begin(), w->nodes.end(), g->node()) == w->nodes.end())
       continue;
     const GeneratedWorldKeys &k = g->keys();
-    if (read_or<double>(*d.app, k.seed, std::nan("")) == seed)
-      continue;
-    write<double>(*d.app, k.seed, seed);
+    try {
+      if (cvc::world::world_seed_from_text(read_or<std::string>(*d.app, k.seed, std::string())) ==
+          seed)
+        continue;
+    } catch (const std::exception &) { // no seed there yet
+    }
+    write<std::string>(*d.app, k.seed, cvc::world::world_seed_text(seed));
     write<std::string>(*d.app, k.request, "regenerate");
     asked = true;
   }
@@ -1951,10 +1963,8 @@ bool SceneWorld::follow_generated(const std::string &node,
   for (const std::unique_ptr<GeneratedWorldRuntime> &g : d.generated) {
     if (g->node() != node)
       continue;
-    cvc::world::generated_world_params now;
-    if (generated_params(node, now) &&
-        generated_world_signature(now) == generated_world_signature(params))
-      return false;
+    if (g->world() && g->identity().request_of(params) == g->identity().id())
+      return false; // the world it has
     cvc::app &app = *d.app;
     const GeneratedWorldKeys &k = g->keys();
     // A new preset quick-sets the counts, relief and water level when the keys are next read: let
@@ -1969,6 +1979,94 @@ bool SceneWorld::follow_generated(const std::string &node,
     return true;
   }
   return false;
+}
+
+bool SceneWorld::follow_generated(const std::string &node, const cvc::world::world_spec &spec,
+                                  std::vector<std::string> *warnings) {
+  impl &d = *_impl;
+  if (!d.app)
+    return false;
+  for (const std::unique_ptr<GeneratedWorldRuntime> &g : d.generated) {
+    if (g->node() != node)
+      continue;
+    if (g->world() && cvc::world::world_id(spec) == g->identity().id())
+      return false; // the world it has
+    cvc::app &app = *d.app;
+    const GeneratedWorldKeys &k = g->keys();
+    // A new preset quick-sets the counts when the keys are next read: let it, then set them.
+    if (read_or<double>(app, k.preset, -1.0) != double(spec.params.preset)) {
+      write<double>(app, k.preset, double(spec.params.preset));
+      g->tick(warnings);
+    }
+    write_generated_world_spec_keys(app, k, spec);
+    g->identity().follow(spec); // that spec's world exactly, at the "follow"
+    write<std::string>(app, k.request, "follow");
+    return true;
+  }
+  return false;
+}
+
+cvc::world::world_spec SceneWorld::world_spec(const std::string &node) const {
+  const impl &d = *_impl;
+  for (const std::unique_ptr<GeneratedWorldRuntime> &g : d.generated)
+    if (g->node() == node)
+      return g->identity().spec();
+  if (d.app)
+    for (const impl::tracked &t : d.tracked_nodes)
+      if (t.node == node && !t.data_path.empty()) {
+        std::string spec;
+        if (dataset_world_identity(*d.app, t.data_path, &spec, nullptr, nullptr) && !spec.empty())
+          try {
+            return cvc::world::world_spec_from_json(spec);
+          } catch (const std::exception &) {
+          }
+      }
+  return {};
+}
+
+std::string SceneWorld::world_id(const std::string &node) const {
+  const impl &d = *_impl;
+  for (const std::unique_ptr<GeneratedWorldRuntime> &g : d.generated)
+    if (g->node() == node)
+      return g->identity().id();
+  std::string id;
+  if (d.app)
+    for (const impl::tracked &t : d.tracked_nodes)
+      if (t.node == node && !t.data_path.empty() &&
+          dataset_world_identity(*d.app, t.data_path, nullptr, &id, nullptr))
+        return id;
+  return {};
+}
+
+cvc::world::world_digest_result SceneWorld::world_digest(const std::string &node) const {
+  const impl &d = *_impl;
+  for (const std::unique_ptr<GeneratedWorldRuntime> &g : d.generated)
+    if (g->node() == node)
+      return g->identity().digest();
+  cvc::world::world_digest_result out;
+  if (d.app)
+    for (const impl::tracked &t : d.tracked_nodes)
+      if (t.node == node && !t.data_path.empty() &&
+          dataset_world_identity(*d.app, t.data_path, nullptr, nullptr, &out.digest))
+        return out;
+  return out;
+}
+
+const GeneratedWorldIdentity *SceneWorld::generated_identity(const std::string &node) const {
+  for (const std::unique_ptr<GeneratedWorldRuntime> &g : _impl->generated)
+    if (g->node() == node)
+      return &g->identity();
+  return nullptr;
+}
+
+std::string SceneWorld::world_id_of(const std::string &node,
+                                    const cvc::world::generated_world_params &params) const {
+  for (const std::unique_ptr<GeneratedWorldRuntime> &g : _impl->generated)
+    if (g->node() == node) {
+      std::string id = g->identity().request_of(params);
+      return id.size() == 64 && id.find(' ') == std::string::npos ? id : std::string();
+    }
+  return {};
 }
 
 bool SceneWorld::set_world(const std::string &name, std::vector<std::string> *warnings) {
@@ -2029,6 +2127,16 @@ void SceneWorld::publish_worlds(bool force) {
       kind = w->kinds[i]; // a world with a generated or data node is that
   }
   put("sources", names);
+  // The world on's generated worlds by their identity (WORLD_IDENTITY.md section 6).
+  std::string ids, digests;
+  for (std::size_t i = 0; i < w->nodes.size(); ++i)
+    if (w->kinds[i] == "generated") {
+      const std::string id = world_id(w->nodes[i]);
+      ids += (ids.empty() ? "" : ",") + id;
+      digests += (digests.empty() ? "" : ",") + world_digest(w->nodes[i]).digest;
+    }
+  put("id", ids);
+  put("digest", digests);
   cvc::state &source = root(d.world_key + cvc::state::SEPARATOR + "source");
   if (source.value() != d.on)
     source.value(d.on);
@@ -2216,13 +2324,27 @@ void SceneWorld::set_deferred(bool on, std::function<void()> capture,
 
 bool SceneWorld::deferred() const { return _impl->deferred; }
 
+bool SceneWorld::anchored() const { return _impl->follower.has_value(); }
+
 std::uint64_t SceneWorld::publish_due(std::vector<std::string> *warnings) {
   impl &d = *_impl;
   sync(warnings ? warnings : &d.warnings);
   const std::uint64_t n = d.unpublished;
   d.unpublished = 0;
+  // A world whose host's clock held where it was shows the telemetry of where it stopped, written
+  // once, as follow() writes it for a world it steps itself (OW7h): after the steps a holon's
+  // thread ran since the last call, which come to the host's thread a call late.
+  const cvc::world_clock *host = d.clock ? d.clock : d.app ? &d.app->world_clock() : nullptr;
+  const bool held = host && host->t() == d.published_at;
+  d.published_at = host ? host->t() : d.published_at;
   if (n > 0)
     publish_steps();
+  if (held && d.telemetry_tick != d.world->tick()) {
+    if (d.vehicles)
+      d.vehicles->publish(true);
+    d.publish_stats(true);
+    d.telemetry_tick = d.world->tick();
+  }
   return n;
 }
 

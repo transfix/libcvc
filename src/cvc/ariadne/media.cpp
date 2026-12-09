@@ -25,8 +25,16 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <thread>
 #include <utility>
+
+// A browser build without threads decodes its pictures in the page (cvc-image-worker.js), off its
+// one thread, where it can.
+#if defined(__EMSCRIPTEN__) && defined(CVC_NO_THREADS)
+#define CVC_MEDIA_PAGE_DECODE 1
+#include <emscripten/emscripten.h>
+#endif
 
 namespace cvc {
 namespace ariadne {
@@ -240,6 +248,46 @@ cvc::image fit_image(const cvc::image &src_in, int box_w, int box_h, Fit fit, Sh
   return out;
 }
 
+double fit_scale(int sw, int sh, int box_w, int box_h, Fit fit, double scale) {
+  if (sw <= 0 || sh <= 0 || box_w <= 0)
+    return 1.0;
+  scale = std::max(1.0, scale);
+  // fit_image's raster, then how much of the source goes into it.
+  if (box_h <= 0)
+    return std::min(sw, static_cast<int>(std::lround(box_w * scale))) / double(sw);
+  const double box_aspect = double(box_w) / double(box_h);
+  int rw = static_cast<int>(std::lround(box_w * scale));
+  int rh = static_cast<int>(std::lround(box_h * scale));
+  const int src_long = fit == Fit::Cover ? std::min(sw, static_cast<int>(sh * box_aspect))
+                                         : std::max(sw, static_cast<int>(sh * box_aspect));
+  if (rw > src_long) {
+    rw = std::max(1, src_long);
+    rh = std::max(1, static_cast<int>(std::lround(rw / box_aspect)));
+  }
+  double k;
+  if (fit == Fit::Fill) {
+    k = std::max(double(rw) / sw, double(rh) / sh);
+  } else if (fit == Fit::Cover) {
+    int cw = sw, ch = static_cast<int>(std::lround(sw / box_aspect));
+    if (ch > sh) {
+      ch = sh;
+      cw = std::max(1, static_cast<int>(std::lround(sh * box_aspect)));
+    }
+    k = std::max(double(rw) / cw, double(rh) / std::max(1, ch));
+  } else {
+    k = std::min(double(rw) / sw, double(rh) / sh);
+  }
+  return std::min(1.0, k);
+}
+
+double raster_scale(double display_scale) {
+  if (!(display_scale > 1.0))
+    return 1.0;
+  // A hair under a step is that step (1.25 computed as 1.2500001 is still 1.25). At most 2: a
+  // phone's 3x would be 2.25 times the bytes of 2x for a picture the eye can't tell from it.
+  return std::min(2.0, std::ceil(display_scale * 4.0 - 1e-3) / 4.0);
+}
+
 cvc::image placeholder_image(int box_w, int box_h, Shape shape, bool failed) {
   box_w = std::max(1, box_w);
   const int h_px = placeholder_height(box_w, box_h, shape);
@@ -434,6 +482,103 @@ bool start_fetch(cvc::app &app, const std::string &uri, const std::string &auth,
   return true;
 }
 
+#ifdef CVC_MEDIA_PAGE_DECODE
+
+// A picture the page is decoding, until it settles (cvc_image_pixels, cvc_image_settled below).
+struct PageDecode {
+  virtual ~PageDecode() = default;
+  // Where the page writes the w x h RGBA picture (`which` 0), or its copy for the box waiting
+  // (`which` 1): null when that size is not one asked for.
+  virtual unsigned char *pixels(int which, int w, int h) = 0;
+  virtual void settled(bool ok) = 0;
+};
+
+// The page's side: Module.cvcImages holds the worker (cvc-image-worker.js, beside the module's .js)
+// and the pictures handed to it, at most `max` out at once, the rest queued, so a feed's pictures
+// that come in together are not all decoded, full size, at once. The worker's answer comes in the
+// browser's event loop, between frames: the pixels are copied into `ctx`'s picture
+// (_cvc_image_pixels), and the box's copy when the worker made one (`k`, fit_scale: see
+// cvc-image-worker.js), then the picture settles (_cvc_image_settled). A worker that can't start
+// (no file beside the page, a Content-Security-Policy that refuses it) settles every picture it
+// had as not decoded, and the page decodes no more: stb does, as without it. 0 when the page
+// can't take the picture (no worker, createImageBitmap or OffscreenCanvas; the worker gone): then
+// nothing of `ctx` is kept.
+// clang-format off
+EM_JS(int, cvc_image_decode_start, (const unsigned char *bytes, int len, const char *type, int w,
+                                    int h, int max_px, double k, void *ctx), {
+  if (typeof Worker === 'undefined' || typeof createImageBitmap !== 'function' ||
+      typeof OffscreenCanvas === 'undefined')
+    return 0;
+  var reg = Module.cvcImages = Module.cvcImages ||
+      {worker: null, ready: false, dead: false, next: 1, jobs: {}, queue: [], out: 0, max: 4,
+       decoded: 0, refused: 0, fallback: 0, error: null};
+  if (reg.dead) return 0;
+  var post = function() {
+    while (reg.out < reg.max && reg.queue.length) {
+      var job = reg.jobs[reg.queue.shift()];
+      if (!job) continue;
+      ++reg.out;
+      reg.worker.postMessage(job.msg, [job.msg.bytes]);
+      job.msg = null;
+    }
+  };
+  if (!reg.worker) {
+    try {
+      var url = typeof locateFile === 'function' ? locateFile('cvc-image-worker.js')
+                                                 : 'cvc-image-worker.js';
+      reg.worker = new Worker(url);
+    } catch (e) {
+      reg.dead = true;
+      reg.error = String(e && e.message || e);
+      return 0;
+    }
+    reg.worker.onmessage = function(e) {
+      var m = e.data;
+      if (m.ready) { reg.ready = true; return; }
+      var job = reg.jobs[m.id];
+      if (!job) return;
+      delete reg.jobs[m.id];
+      --reg.out;
+      var ok = 0;
+      if (m.ok) {
+        var at = _cvc_image_pixels(job.ctx, 0, m.w, m.h);
+        if (at) {
+          HEAPU8.set(new Uint8Array(m.pixels), at); // the heap as it is now: the call may grow it
+          ok = 1;
+          if (m.fit && (at = _cvc_image_pixels(job.ctx, 1, m.fw, m.fh)))
+            HEAPU8.set(new Uint8Array(m.fit), at);
+        }
+      }
+      if (ok) ++reg.decoded;
+      else { ++reg.refused; reg.error = m.error || 'the picture is not the size asked for'; }
+      _cvc_image_settled(job.ctx, ok);
+      post();
+    };
+    reg.worker.onerror = function(e) {
+      reg.dead = true;
+      reg.error = (e && e.message) || 'cvc-image-worker.js did not start';
+      try { reg.worker.terminate(); } catch (x) {}
+      var jobs = reg.jobs;
+      reg.jobs = {};
+      reg.queue = [];
+      reg.out = 0;
+      for (var id in jobs) {
+        ++reg.fallback;
+        _cvc_image_settled(jobs[id].ctx, 0);
+      }
+    };
+  }
+  var id = reg.next++;
+  reg.jobs[id] = {ctx: ctx, msg: {id: id, bytes: HEAPU8.slice(bytes, bytes + len).buffer,
+                                   type: UTF8ToString(type), w: w, h: h, max: max_px, k: k}};
+  reg.queue.push(id);
+  post();
+  return 1;
+});
+// clang-format on
+
+#endif // CVC_MEDIA_PAGE_DECODE
+
 } // namespace
 
 // ---- the cache ----------------------------------------------------------------------------------
@@ -448,6 +593,7 @@ struct ImageCache::Impl {
     std::vector<int> delays;
     std::string error;
     double failed_at = 0.0;
+    double fitted_at = 0.0; // drawing time it last fitted a box (or its fetch started)
   };
   // One box (size, fit, shape) of a Base: the raster the widgets draw.
   struct Variant {
@@ -462,6 +608,9 @@ struct ImageCache::Impl {
     std::string error;
     double last_used = 0.0;
     double failed_at = 0.0;
+    double first_asked = 0.0; // drawing time it was first asked for
+    bool held = false;        // another box's raster stands in for it (image(), settle_seconds)
+    std::list<std::string>::iterator lru_at; // its place in Shared::lru
   };
 
   cvc::app &app;
@@ -477,10 +626,15 @@ struct ImageCache::Impl {
     std::list<std::string> lru; // variant keys, most recently drawn first
     std::vector<std::string> dropped;
     long gen = 0;
+    ImageCache::Stats counts; // its counters (the sizes are counted when asked)
+    // The box of each picture and shape fitted last (shown_key), what stands in for another box
+    // of it while that one loads (stand_in_for).
+    std::map<std::string, std::weak_ptr<Variant>> shown;
+    // A build without threads: the steps to run, one per pump() (Runtime::drain, between frames).
+    // Here, so a fetch's reply that comes after the cache went finds somewhere to queue.
+    std::deque<std::function<void()>> steps;
   };
   std::shared_ptr<Shared> sh = std::make_shared<Shared>();
-  // A build without threads: the steps to run, one per pump() (Runtime::drain, between frames).
-  std::deque<std::function<void()>> steps;
   double last_sweep = 0.0;
   // The cache's clock: drawing time, not the wall's. It moves with the time between two
   // requests, at most kMaxStep at a time, so a page that draws nothing for a while (a hidden
@@ -510,7 +664,7 @@ struct ImageCache::Impl {
   static std::string variant_key(const ImageRequest &r, const std::string &owner) {
     return base_key(r, owner) + '\n' + std::to_string(r.w) + 'x' + std::to_string(r.h) + '/' +
            std::to_string(static_cast<int>(r.fit)) + '/' +
-           std::to_string(static_cast<int>(r.shape));
+           std::to_string(static_cast<int>(r.shape)) + '@' + std::to_string(r.scale);
   }
 
   // Run `job` off the frame: on the app's background pool, or as a later step without threads.
@@ -519,7 +673,48 @@ struct ImageCache::Impl {
       app.submitPooled(std::move(job));
       return;
     }
-    steps.push_back(std::move(job));
+    std::lock_guard<std::mutex> lock(sh->mu);
+    sh->steps.push_back(std::move(job));
+  }
+
+  static std::string shown_key(const Variant &v) {
+    return v.base_key + '\n' + std::to_string(static_cast<int>(v.req.shape));
+  }
+  // Another box of `v`'s picture, of its shape, ready to show while `v` loads: the one fitted
+  // last, if it is about `v`'s shape. A box at the picture's own shape stands in for another at
+  // its own shape; a box for one within a quarter of its aspect (a tile a little wider). Not one
+  // for another shape: a picture at its own shape is no stand-in for the box max_aspect gives a
+  // long screenshot, which it would stretch the layout with until that box was fitted. Under
+  // sh->mu.
+  static bool alike(const Variant &v, const Variant &w) {
+    if (&v == &w || w.status != Status::Ready || w.image.empty() ||
+        (v.req.h <= 0) != (w.req.h <= 0))
+      return false;
+    if (v.req.h <= 0)
+      return true;
+    const double a = double(v.req.h) / v.req.w, b = double(w.req.h) / w.req.w;
+    return a <= 1.25 * b && b <= 1.25 * a;
+  }
+  std::shared_ptr<Variant> stand_in_for(const Variant &v) const {
+    const auto it = sh->shown.find(shown_key(v));
+    if (it == sh->shown.end())
+      return nullptr; // no box of it ready at all
+    if (std::shared_ptr<Variant> w = it->second.lock(); w && alike(v, *w))
+      return w;
+    // The one fitted last is another shape: the most recently drawn box of v's shape, if any.
+    std::shared_ptr<Variant> best;
+    for (const auto &kv : sh->variants)
+      if (kv.second->base_key == v.base_key && kv.second->req.shape == v.req.shape &&
+          alike(v, *kv.second) && (!best || kv.second->last_used > best->last_used))
+        best = kv.second;
+    return best;
+  }
+
+  static std::size_t size_of(const cvc::image &img, const std::vector<cvc::image> &frames) {
+    std::size_t size = img.size_bytes();
+    for (const cvc::image &f : frames)
+      size += f.size_bytes();
+    return size;
   }
 
   // Decode the bytes, downscaled to the cache's cap. Off the frame.
@@ -527,18 +722,20 @@ struct ImageCache::Impl {
   static void fit_into(const std::shared_ptr<Shared> &s, const std::shared_ptr<Variant> &v,
                        const cvc::image &decoded, const std::vector<cvc::image> &frames = {},
                        const std::vector<int> &delays = {}) {
-    cvc::image out = fit_image(decoded, v->req.w, v->req.h, v->req.fit, v->req.shape);
+    cvc::image out = fit_image(decoded, v->req.w, v->req.h, v->req.fit, v->req.shape, v->req.scale);
     std::shared_ptr<Animation> anim;
     if (frames.size() > 1 && !out.empty()) { // every frame fitted to the same box
       anim = std::make_shared<Animation>();
       anim->frames.reserve(frames.size());
       for (const cvc::image &f : frames)
-        anim->frames.push_back(fit_image(f, v->req.w, v->req.h, v->req.fit, v->req.shape));
+        anim->frames.push_back(
+            fit_image(f, v->req.w, v->req.h, v->req.fit, v->req.shape, v->req.scale));
       anim->delays_ms = delays;
       for (int d : delays)
         anim->total_ms += d;
     }
     std::lock_guard<std::mutex> lock(s->mu);
+    ++s->counts.fits;
     v->preparing = false;
     if (out.empty()) {
       v->status = Status::Failed;
@@ -549,13 +746,116 @@ struct ImageCache::Impl {
       v->image = std::move(out);
       v->animation = std::move(anim);
       v->gen = ++s->gen;
+      s->shown[shown_key(*v)] = v;
     }
   }
 
   // Decode the bytes, downscaled to the cache's cap, then fit them for `v`, the box that asked
-  // first. Off the frame.
+  // first. Off the frame: on the app's background pool. Without threads, as a step of its own
+  // (pump), so pictures that come in together decode one a frame; in a browser, the page decodes
+  // the ones it can (page_decode) off its thread, and only their fit is a step.
   static void decode_into(const std::shared_ptr<Shared> &s, const std::shared_ptr<Base> &b,
                           const std::shared_ptr<Variant> &v, FetchResult fr, const Limits &lim) {
+    if (kThreaded) {
+      decode_now(s, b, v, std::move(fr), lim);
+      return;
+    }
+#ifdef CVC_MEDIA_PAGE_DECODE
+    if (fr.ok && page_decode(s, b, v, fr, lim))
+      return;
+#endif
+    auto reply = std::make_shared<FetchResult>(std::move(fr));
+    std::lock_guard<std::mutex> lock(s->mu);
+    s->steps.push_back([s, b, v, reply, lim] { decode_now(s, b, v, std::move(*reply), lim); });
+  }
+
+#ifdef CVC_MEDIA_PAGE_DECODE
+  // A picture the page is decoding: the box that asked, and the bytes, which stb decodes when the
+  // page can't. Its pixels are written into `img`, and the box's copy into `box` (pixels());
+  // settled() queues the publish and fit, or stb's decode, as a step.
+  struct BrowserDecode : PageDecode {
+    std::shared_ptr<Shared> s;
+    std::shared_ptr<Base> b;
+    std::shared_ptr<Variant> v;
+    Limits lim;
+    FetchResult fr;
+    cvc::image img, box;
+
+    unsigned char *pixels(int which, int w, int h) override {
+      // The size the worker was asked for: the long side at most max_image_px, within the caps;
+      // the box's copy, smaller than that.
+      if (w <= 0 || h <= 0 || w > lim.decode.max_side || h > lim.decode.max_side ||
+          static_cast<std::size_t>(w) * static_cast<std::size_t>(h) > lim.decode.max_pixels ||
+          (lim.max_image_px > 0 && std::max(w, h) > lim.max_image_px) ||
+          (which == 1 && (img.empty() || w > img.width() || h > img.height())))
+        return nullptr;
+      // Not cleared: the page writes every byte.
+      std::shared_ptr<unsigned char[]> bytes(
+          new unsigned char[static_cast<std::size_t>(w) * h * 4]);
+      (which == 1 ? box : img) = cvc::image(w, h, cvc::image::pixel_format::RGBA,
+                                            cvc::image::data_type::u8, bytes.get(), bytes);
+      return bytes.get();
+    }
+    void settled(bool ok) override {
+      std::lock_guard<std::mutex> lock(s->mu);
+      if (ok && !img.empty()) {
+        ++s->counts.page_decodes;
+        s->steps.push_back([s = s, b = b, v = v, img = img, box = box] {
+          publish(s, b, v, img, {}, {}, std::string(), true, box);
+        });
+        return;
+      }
+      auto reply = std::make_shared<FetchResult>(std::move(fr));
+      s->steps.push_back(
+          [s = s, b = b, v = v, reply, lim = lim] { decode_now(s, b, v, std::move(*reply), lim); });
+    }
+  };
+
+  // Hand the bytes to the page to decode (cvc-image-worker.js), when its header says they are a
+  // still picture within the decoder's limits. False, `fr` untouched, when the page won't take
+  // them: stb decodes them (an animated GIF or WebP, whose frames stb and libwebp keep; a format
+  // the header doesn't say; no worker), and refuses them when the header does.
+  static bool page_decode(const std::shared_ptr<Shared> &s, const std::shared_ptr<Base> &b,
+                          const std::shared_ptr<Variant> &v, FetchResult &fr, const Limits &lim) {
+    cvc::image_header h;
+    if (!cvc::read_image_header(fr.bytes.data(), fr.bytes.size(), lim.decode, &h) || h.animated)
+      return false;
+    auto d = std::make_unique<BrowserDecode>();
+    d->s = s;
+    d->b = b;
+    d->v = v;
+    d->lim = lim;
+    d->fr = std::move(fr);
+    const std::string type = "image/" + h.format;
+    const std::string &bytes = d->fr.bytes;
+    // How much `v`'s box scales the decoded picture down (either way up: the browser may turn a
+    // photo, EXIF), for its copy at that size. Not for a box of a width alone: its raster takes the
+    // picture's aspect, which the copy's rounding would move by a pixel.
+    int w = h.width, ht = h.height;
+    if (lim.max_image_px > 0 && std::max(w, ht) > lim.max_image_px) {
+      const double k = double(lim.max_image_px) / std::max(w, ht);
+      w = std::max(1, static_cast<int>(std::lround(w * k)));
+      ht = std::max(1, static_cast<int>(std::lround(ht * k)));
+    }
+    const ImageRequest &r = v->req;
+    const double k = r.h > 0 ? std::max(fit_scale(w, ht, r.w, r.h, r.fit, r.scale),
+                                        fit_scale(ht, w, r.w, r.h, r.fit, r.scale))
+                             : 1.0;
+    if (!cvc_image_decode_start(reinterpret_cast<const unsigned char *>(bytes.data()),
+                                static_cast<int>(bytes.size()), type.c_str(), h.width, h.height,
+                                lim.max_image_px, k, d.get())) {
+      fr = std::move(d->fr);
+      return false;
+    }
+    d.release(); // the page's until it settles (cvc_image_settled)
+    return true;
+  }
+#endif
+
+  // The bytes decoded with stb (or libwebp, ImageMagick), downscaled to the cache's cap, then
+  // published (publish). Off the frame.
+  static void decode_now(const std::shared_ptr<Shared> &s, const std::shared_ptr<Base> &b,
+                         const std::shared_ptr<Variant> &v, FetchResult fr, const Limits &lim) {
     cvc::image img;
     std::vector<cvc::image> frames;
     std::vector<int> delays;
@@ -580,12 +880,26 @@ struct ImageCache::Impl {
         delays = anim.delays_ms;
       }
     }
+    publish(s, b, v, std::move(img), std::move(frames), std::move(delays), std::move(why), fr.ok);
+  }
+
+  // A decoded picture (`img`, its `frames` and `delays` when animated) kept for its base, and
+  // fitted for `v` and every other box waiting on it; `img` empty, the failure `why` for all of
+  // them. `decoded`: bytes came to decode (a decode is counted). `box`, when given, is `img`
+  // downscaled for `v`'s box (the page's, page_decode): a box of a width and a height it has the
+  // pixels for is fitted from it, the same raster from fewer pixels. Off the frame.
+  static void publish(const std::shared_ptr<Shared> &s, const std::shared_ptr<Base> &b,
+                      const std::shared_ptr<Variant> &v, cvc::image img,
+                      std::vector<cvc::image> frames, std::vector<int> delays, std::string why,
+                      bool decoded, const cvc::image &box = cvc::image()) {
     // The other boxes already waiting on this picture are fitted here too, so they need no
     // frame to start them (ari snapshot settles without drawing).
     // A failure reaches every box waiting on this picture at once, for the same reason.
     std::vector<std::shared_ptr<Variant>> waiting{v};
     {
       std::lock_guard<std::mutex> lock(s->mu);
+      if (decoded)
+        ++s->counts.decodes;
       for (const auto &kv : s->variants) {
         Variant &w = *kv.second;
         if (kv.second != v && w.status == Status::Loading && !w.preparing &&
@@ -611,8 +925,15 @@ struct ImageCache::Impl {
       for (const auto &w : waiting)
         w->preparing = true;
     }
-    for (const auto &w : waiting)
-      fit_into(s, w, img, frames, delays);
+    for (const auto &w : waiting) {
+      const ImageRequest &r = w->req;
+      const double k = fit_scale(img.width(), img.height(), r.w, r.h, r.fit, r.scale);
+      // (Not `small`: Windows' rpcndr.h defines it.)
+      const bool from_box = !box.empty() && frames.empty() && r.h > 0 &&
+                            box.width() >= std::ceil(img.width() * k) + 1 &&
+                            box.height() >= std::ceil(img.height() * k) + 1;
+      fit_into(s, w, from_box ? box : img, frames, delays);
+    }
   }
 
   // Under sh->mu: mark both busy; the caller starts the fetch outside the lock.
@@ -628,7 +949,9 @@ struct ImageCache::Impl {
     }
     const std::string uri = v->req.uri, auth = v->req.auth, dir = base_dir, scope = v->req.scope;
     // A browser build without threads starts the request, and the frame loop goes on while it is
-    // out; the reply is decoded when the browser hands it over, between frames.
+    // out. The browser hands the reply over between frames, and its decode starts in the page, or
+    // waits for a step of its own (decode_into), so replies that come together never decode all
+    // in one stall.
     // The work runs on the app's background pool, which the app stops before it goes.
     cvc::app *const a = &app;
     if (!kThreaded && start_fetch(*a, uri, auth, dir, scope, done))
@@ -644,8 +967,10 @@ struct ImageCache::Impl {
     run([s, v, decoded, frames, delays] { fit_into(s, v, decoded, frames, delays); });
   }
 
-  // Drop pictures no widget asked for lately, and the least recently drawn beyond the byte cap.
-  // Under sh->mu.
+  // Drop pictures no widget asked for lately, and the least recently drawn beyond the byte cap,
+  // but never one drawn in the last keep_seconds: a screen that shows more than the cap keeps it
+  // all, where dropping its least recent picture loaded it again on the next frame, and dropped
+  // another, every sweep (a feed in a large window, 2026-12-06). Under sh->mu.
   void sweep(double now) {
     std::size_t total = 0;
     for (auto it = sh->lru.begin(); it != sh->lru.end();) {
@@ -655,13 +980,24 @@ struct ImageCache::Impl {
         continue;
       }
       Variant &v = *vi->second;
+      // A box that was only ever stood in for, no longer asked for: nothing of it was published.
+      if (v.held && now - v.last_used > limits.keep_seconds) {
+        sh->variants.erase(vi);
+        it = sh->lru.erase(it);
+        continue;
+      }
       const bool busy = v.preparing;
-      std::size_t size = v.image.size_bytes();
-      if (v.animation)
-        for (const cvc::image &f : v.animation->frames)
-          size += f.size_bytes();
-      if (!busy && (now - v.last_used > limits.idle_seconds || total + size > limits.max_bytes)) {
+      const std::size_t size =
+          size_of(v.image, v.animation ? v.animation->frames : std::vector<cvc::image>{});
+      const double age = now - v.last_used;
+      const bool idle = age > limits.idle_seconds;
+      const bool over = total + size > limits.max_bytes && age > limits.keep_seconds;
+      if (!busy && (idle || over)) {
+        ++(idle ? sh->counts.dropped_idle : sh->counts.dropped_cap);
         sh->dropped.push_back(v.name);
+        if (const auto si = sh->shown.find(shown_key(v));
+            si != sh->shown.end() && si->second.lock() == vi->second)
+          sh->shown.erase(si);
         sh->variants.erase(vi);
         it = sh->lru.erase(it);
         continue;
@@ -669,16 +1005,38 @@ struct ImageCache::Impl {
       total += size;
       ++it;
     }
-    // A Base no variant uses any more goes too (it is the big one: up to max_image_px).
+    // The decoded pictures (the big ones: up to max_image_px). One no raster uses any more goes;
+    // the rest stay within max_base_bytes, the most recently fitted from first. One whose fetch
+    // is out stays.
+    std::set<std::string> used;
+    for (const auto &kv : sh->variants)
+      used.insert(kv.second->base_key);
+    std::vector<std::pair<double, std::string>> ready; // (fitted_at, key)
     for (auto it = sh->bases.begin(); it != sh->bases.end();) {
-      bool used = false;
-      for (const auto &kv : sh->variants)
-        if (kv.second->base_key == it->first) {
-          used = true;
-          break;
-        }
-      const bool busy = it->second->status == Status::Loading && it->second->started;
-      it = used || busy ? std::next(it) : sh->bases.erase(it);
+      const Base &b = *it->second;
+      if (b.status == Status::Loading && b.started) {
+        ++it;
+        continue;
+      }
+      if (!used.count(it->first)) {
+        it = sh->bases.erase(it);
+        continue;
+      }
+      if (b.status == Status::Ready)
+        ready.emplace_back(b.fitted_at, it->first);
+      ++it;
+    }
+    std::sort(ready.begin(), ready.end(), std::greater<>());
+    std::size_t base_total = 0;
+    for (const auto &[at, key] : ready) {
+      const Base &b = *sh->bases.at(key);
+      const std::size_t size = size_of(b.decoded, b.frames);
+      if (base_total + size > limits.max_base_bytes) {
+        ++sh->counts.dropped_bases;
+        sh->bases.erase(key);
+        continue;
+      }
+      base_total += size;
     }
   }
 };
@@ -710,10 +1068,14 @@ void ImageCache::set_limits(const Limits &limits) { m_->limits = limits; }
 const ImageCache::Limits &ImageCache::limits() const { return m_->limits; }
 
 void ImageCache::pump() {
-  if (m_->steps.empty())
-    return;
-  std::function<void()> step = std::move(m_->steps.front());
-  m_->steps.pop_front();
+  std::function<void()> step;
+  {
+    std::lock_guard<std::mutex> lock(m_->sh->mu);
+    if (m_->sh->steps.empty())
+      return;
+    step = std::move(m_->sh->steps.front());
+    m_->sh->steps.pop_front();
+  }
   step();
 }
 
@@ -737,18 +1099,18 @@ ImageView ImageCache::image(const ImageRequest &req) {
   ImageView view;
   {
     std::lock_guard<std::mutex> lock(m.sh->mu);
+    ++m.sh->counts.requests;
     auto &slot = m.sh->variants[vkey];
     if (!slot) {
       slot = std::make_shared<Impl::Variant>();
       slot->base_key = bkey;
       slot->req = req;
       slot->name = "media:" + hex64(fnv1a(vkey));
+      slot->first_asked = now;
       m.sh->lru.push_front(vkey);
-    } else {
-      // Most recently drawn first (an O(n) move; n is the pictures on screen).
-      auto it = std::find(m.sh->lru.begin(), m.sh->lru.end(), vkey);
-      if (it != m.sh->lru.end() && it != m.sh->lru.begin())
-        m.sh->lru.splice(m.sh->lru.begin(), m.sh->lru, it);
+      slot->lru_at = m.sh->lru.begin();
+    } else if (slot->lru_at != m.sh->lru.begin()) {
+      m.sh->lru.splice(m.sh->lru.begin(), m.sh->lru, slot->lru_at); // most recently drawn first
     }
     v = slot;
     v->last_used = now;
@@ -764,11 +1126,24 @@ ImageView ImageCache::image(const ImageRequest &req) {
         *b = Impl::Base{};
       }
     }
-    if (v->status == Status::Loading && !v->preparing) {
+    // A new box of a picture another box of it shows (a view laid out at other widths for its
+    // first frame back; a window resized past a 64 px step): that box's raster stands in, scaled,
+    // while this one loads, and this one starts only once it has been asked for settle_seconds.
+    // A box asked for once costs no fetch, decode or fit, where going back to a feed fetched and
+    // decoded every picture again for a frame laid out without its scroll bar (2026-12-06).
+    std::shared_ptr<Impl::Variant> stand_in;
+    if (v->status == Status::Loading)
+      stand_in = m.stand_in_for(*v);
+    v->held = stand_in && !v->preparing && now - v->first_asked < m.limits.settle_seconds;
+    if (stand_in)
+      stand_in->last_used = now;
+    if (!v->held && v->status == Status::Loading && !v->preparing) {
       if (!b->started) {
         start_b = true;
         b->started = true;
+        b->fitted_at = now;
         v->preparing = true;
+        ++m.sh->counts.fetches;
       } else if (b->status == Status::Failed) {
         v->status = Status::Failed;
         v->error = b->error;
@@ -776,6 +1151,7 @@ ImageView ImageCache::image(const ImageRequest &req) {
       } else if (b->status == Status::Ready) {
         start_v = true;
         v->preparing = true;
+        b->fitted_at = now;
         decoded = b->decoded;
         frames = b->frames;
         delays = b->delays;
@@ -786,12 +1162,14 @@ ImageView ImageCache::image(const ImageRequest &req) {
       m.last_sweep = now;
       m.sweep(now);
     }
-    view.status = v->status;
-    view.name = v->name;
-    view.image = v->image;
-    view.animation = v->animation;
-    view.gen = v->gen;
-    view.error = v->error;
+    const Impl::Variant &shown = stand_in ? *stand_in : *v;
+    view.status = shown.status;
+    view.name = shown.name;
+    view.image = shown.image;
+    view.animation = shown.animation;
+    view.gen = shown.gen;
+    view.error = shown.error;
+    view.stand_in = stand_in != nullptr;
   }
   // Outside the lock: a fetcher may answer at once, and its answer takes the lock.
   if (start_b)
@@ -821,11 +1199,11 @@ std::size_t Animation::frame_at(double seconds) const {
 }
 
 bool ImageCache::busy() const {
-  if (!m_->steps.empty())
-    return true;
   std::lock_guard<std::mutex> lock(m_->sh->mu);
+  if (!m_->sh->steps.empty())
+    return true;
   for (const auto &kv : m_->sh->variants)
-    if (kv.second->status == Status::Loading)
+    if (kv.second->status == Status::Loading && !kv.second->held)
       return true;
   return false;
 }
@@ -845,6 +1223,40 @@ std::size_t ImageCache::bytes() const {
   return total;
 }
 
+ImageCache::Stats ImageCache::stats() const {
+  std::lock_guard<std::mutex> lock(m_->sh->mu);
+  Stats out = m_->sh->counts;
+  out.entries = m_->sh->variants.size();
+  for (const auto &kv : m_->sh->variants) {
+    const Impl::Variant &v = *kv.second;
+    out.bytes +=
+        Impl::size_of(v.image, v.animation ? v.animation->frames : std::vector<cvc::image>{});
+  }
+  for (const auto &kv : m_->sh->bases)
+    if (kv.second->status == Status::Ready) {
+      ++out.bases;
+      out.base_bytes += Impl::size_of(kv.second->decoded, kv.second->frames);
+    }
+  return out;
+}
+
 } // namespace media
 } // namespace ariadne
 } // namespace cvc
+
+#ifdef CVC_MEDIA_PAGE_DECODE
+// The page calls here when a picture it was handed a `ctx` for (cvc_image_decode_start) is decoded:
+// where to write its w x h RGBA pixels (`which` 0), or its box's copy (1); null when that is not a
+// size it was asked for.
+extern "C" EMSCRIPTEN_KEEPALIVE unsigned char *cvc_image_pixels(void *ctx, int which, int w,
+                                                                int h) {
+  return static_cast<cvc::ariadne::media::PageDecode *>(ctx)->pixels(which, w, h);
+}
+
+// Then once, decoded or not: `ctx` goes with this call.
+extern "C" EMSCRIPTEN_KEEPALIVE void cvc_image_settled(void *ctx, int ok) {
+  std::unique_ptr<cvc::ariadne::media::PageDecode> d(
+      static_cast<cvc::ariadne::media::PageDecode *>(ctx));
+  d->settled(ok != 0);
+}
+#endif

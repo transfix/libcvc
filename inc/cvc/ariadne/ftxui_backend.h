@@ -185,6 +185,7 @@ public:
   std::vector<float> grid_tracks() const override;
   void seed_grid_columns(const std::vector<float> &widths) override;
   std::vector<float> grid_columns() const override;
+  int grid_fit_rows() const override;
 
   void begin_disabled() override;
   void end_disabled() override;
@@ -211,6 +212,19 @@ public:
   // Kind::Table: a header in bold. A sortable one is a stop in Tab order: a click, or Enter or
   // Space while it has focus (it is inverted then), sorts by it.
   bool table_header(const std::string &label, int dir, bool sortable) override;
+  // Kind::Table's selectable rows: a selected row is drawn inverted, and each row is a stop in Tab
+  // order, marked in a gutter column ahead of its first cell while it has the focus. A click on
+  // its text (or the gutter) or Space selects it (Ctrl / Shift held: toggle / range), Up / Down
+  // move the focus and the selection a row, Enter or a double-click activates it, and the Menu
+  // key, Shift+F10 or a right-click on it opens the table's menu for it.
+  TableRowEvent begin_table_row(const char *id, int row, const TableRowOptions &o) override;
+  void end_table_row() override;
+  // Kind::Tree: a line a node, its depth an indent, a branch marked open or closed (a click on the
+  // mark opens or closes it), the selected ones inverted; each a stop in Tab order. Up / Down move
+  // the focus and the selection, Right opens a node (or goes to its first child), Left closes it
+  // (or goes to its parent), Space selects (Ctrl: toggle), Enter or a double-click activates, the
+  // Menu key, Shift+F10 or a right-click asks for its menu. `rows` makes it a scrolling box.
+  TreeEvent tree(const char *label, const char *id, const TreeView &view) override;
   // §5.20 a paragraph laid out at its box's width; each link a stop in Tab order (Enter / Space or
   // a click activates it), underlined, inverted while it has focus.
   RichTextEvent rich_text(const std::vector<TextRun> &runs, const RichTextOptions &opts) override;
@@ -219,6 +233,7 @@ public:
   bool button(const char *label) override;
   bool button_with(const char *label, const ButtonLook &look) override; // §5.27 [>chosen<]
   bool menu_item_action(const char *label) override;
+  bool menu_item_with(const char *label, const MenuItemLook &look) override; // SH19c a shortcut
 
   bool item_clicked() override;
   bool item_hovered() override;
@@ -278,6 +293,9 @@ public:
   // §5.29 the picture just drawn offers Save image... / Save video... in its context menu.
   void item_save(const MediaSave &m) override;
   bool draw_image(const char *name, float width) override;
+  // §5.11 a pixel-mode cell's real pixels per document px (cell_w() over Options::cell_px_w); 1 in
+  // half-blocks, which show two of a picture's pixels a cell.
+  double display_scale() const override;
   // §5.12 a container's background: half-blocks behind the content (dimmed, text kept readable),
   // or the picture as a banner row above it (pixels where the terminal has them).
   void begin_backdrop(const Backdrop &bd) override;
@@ -398,6 +416,7 @@ public:
     bool submenu = false;
     int depth = 0;
     bool disabled = false; // shown, but it cannot be chosen (a context menu's Cut with no text)
+    std::string shortcut;  // SH19c its key, shown after it ("(Ctrl+Q)" when shadowed)
   };
   struct HostedMenu {
     std::string label;

@@ -286,6 +286,16 @@ public:
   // and for a vehicle's chassis (set_vehicle tunes a vehicle), changing nothing. Like
   // materials, the settings are not part of save().
   void set_body(body_id id, const body_settings &s);
+  // A body's collision group (OW7i, ARIADNE_WORLDS.md §18.11), from the next step: 0, the
+  // default, none. Two bodies in different groups, neither 0, make no contact and pass through
+  // each other; a body in a group meets those in none (the ground, the scene's bodies) and in its
+  // own as before. A vehicle's chassis takes its wheels with it: they find no ground on a body in
+  // another group. Like set_body's settings, not part of save(). The Jolt backend filters; one
+  // without the filter leaves every pair meeting. Throws cvc::physics_error for an unknown body
+  // and for group 4294967295 (reserved).
+  void set_collision_group(body_id id, std::uint32_t group);
+  // 0 for none, and for an unknown body.
+  std::uint32_t collision_group(body_id id) const;
 
   // --- fields (field.h) -----------------------------------------------------
 
@@ -319,7 +329,8 @@ public:
   // above the water's top it is dry with a negative depth. Its surface's height, density
   // and velocity, or its box's top and velocity volumes without a surface. With a wake
   // (field::wake) every body's waves are in it: their height in the top, their motion at
-  // p's depth below it in the velocity.
+  // p's depth below it in the velocity. With a followed wake (field::followed_wake) its frame at
+  // the field time is, the same for every body.
   water_sample water_at(const vec3 &p) const;
   // The water at p as body `self` feels it: a wake's waves less its own (as a boat's propeller
   // and rudder read it). Without a wake, or for a body with no waves in it, water_at(p).
@@ -328,7 +339,8 @@ public:
   rut_map field_ruts(field_id id) const;
   // A fluid's wake (field::wake): where its window is and which bodies make waves in it, and the
   // height (m) of all its bodies' waves at (x, y) (0 outside the window, or without a wake). For a
-  // renderer or a test; each body reads the others' waves, not this sum.
+  // renderer, a test or a relay's record of it (wake_replica.h); each body reads the others' waves,
+  // not this sum. A followed wake (field::followed_wake) is not this field's: none here.
   wake_info field_wake_info(field_id id) const;
   double field_wake_height(field_id id, double x, double y) const;
 

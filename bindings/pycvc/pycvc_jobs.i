@@ -308,6 +308,29 @@ def pocket_tunnel_job(geom, params=None, **keywords):
     return _pocket_tunnel_job(geom, _params_from(pocket_tunnel_params, params, keywords,
                                                  "pocket_tunnel_job"))
 %}
+// The surface curation job (cvc/geometry/surface_curation.h; pycvc_surface_curation.i wraps the
+// result and its parameters): pycvc.surface_curation_job(g, pockets=1, ...) or
+// (g, pycvc.surface_curation_params(...)).
+PYCVC_RESULT_JOB(result_job_surface_curation_result, cvc::surface_curation_result)
+%exception _surface_curation_job {
+  try {
+    $action
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%inline %{
+std::unique_ptr<cvc::result_job<cvc::surface_curation_result>>
+_surface_curation_job(const cvc::geometry &g, const cvc::surface_curation_params &p) {
+  return cvc::surface_curation_job(g, p);
+}
+%}
+%pythoncode %{
+def surface_curation_job(geom, params=None, **keywords):
+    """surface_curation as a resumable job: step(budget), progress(), phase(), cancel(), result()."""
+    return _surface_curation_job(geom, _params_from(surface_curation_params, params, keywords,
+                                                    "surface_curation_job"))
+%}
 // The tiler job (cvc/geometry/tiler.h; pycvc_tiler.i wraps the result and its parameters):
 // pycvc.tile_contours_job(stack, curation_delta=0.01, ...) or (stack, pycvc.tile_params(...)).
 PYCVC_RESULT_JOB(result_job_tile_result, cvc::tile_result)
@@ -412,6 +435,7 @@ def tile_grid_contours_job(contours, params=None, **keywords):
 // The molecule jobs (cvc/mol/; pycvc_mol.i wraps the results and their parameters):
 // pycvc.build_view_job(app, m, style="cartoon"), blur_job(app, m, resolution=2.0),
 // blur_with_colors_job(app, m, color_by="chain"), ses_job(app, m, dims=[64, 64, 64]),
+// surface_job(field, isovalue=1.4), skin_points_job(m, mesh), populate_skin_job(m, seed=1),
 // torsions_job(m) and group_tree_job(m). Each copies the molecule; build_view_job and blur_job keep
 // the app alive for as long as the job lives.
 %{
@@ -457,6 +481,36 @@ PYCVC_RESULT_JOB(result_job_molecule_view, cvc::mol::molecule_view)
 PYCVC_RESULT_JOB(result_job_colored_density, cvc::mol::colored_density)
 PYCVC_RESULT_JOB(result_job_residue_torsions, std::vector<cvc::mol::residue_torsions>)
 PYCVC_RESULT_JOB(result_job_group_tree, cvc::mol::group_tree)
+PYCVC_RESULT_JOB(result_job_molecular_surface, cvc::mol::molecular_surface)
+PYCVC_RESULT_JOB(result_job_f2d_points, cvc::mol::f2d_points)
+PYCVC_RESULT_JOB(result_job_populated_skin, cvc::mol::populated_skin)
+%exception _skin_points_job {
+  try {
+    $action
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%exception _populate_skin_job {
+  try {
+    $action
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%exception _surface_job {
+  try {
+    $action
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
 %exception _build_view_job {
   try {
     $action
@@ -526,6 +580,22 @@ std::unique_ptr<cvc::result_job<cvc::volume>> _ses_job(std::shared_ptr<cvc::app>
   return cvc::make_result_job(
       std::make_unique<pycvc::app_stepper<cvc::mol::ses_stepper>>(std::move(app), m, p));
 }
+// pycvc.surface_job(field): cvc::mol::surface as a resumable job (it holds the field's voxels).
+std::unique_ptr<cvc::result_job<cvc::mol::molecular_surface>>
+_surface_job(const cvc::volume &field, const cvc::mol::surface_params &p) {
+  return cvc::mol::surface_job(field, p);
+}
+// pycvc.skin_points_job(m, mesh) and populate_skin_job(m): the skin points as resumable jobs (each
+// copies the molecule, and the mesh's arrays are shared until written).
+std::unique_ptr<cvc::result_job<cvc::mol::f2d_points>>
+_skin_points_job(const cvc::mol::molecule &m, const cvc::geometry &surface,
+                 const cvc::mol::skin_params &p) {
+  return cvc::mol::skin_points_job(m, surface, p);
+}
+std::unique_ptr<cvc::result_job<cvc::mol::populated_skin>>
+_populate_skin_job(const cvc::mol::molecule &m, const cvc::mol::populate_params &p) {
+  return cvc::mol::populate_skin_job(m, p);
+}
 // pycvc.torsions_job(m): cvc::mol::torsions as a resumable job.
 std::unique_ptr<cvc::result_job<std::vector<cvc::mol::residue_torsions>>>
 torsions_job(const cvc::mol::molecule &m) {
@@ -551,6 +621,24 @@ def blur_job(app, molecule, params=None, **keywords):
 def ses_job(app, molecule, params=None, **keywords):
     """ses as a resumable job: step(budget), progress(), phase(), cancel(), result()."""
     return _ses_job(app, molecule, _params_from(ses_params, params, keywords, "ses_job"))
+
+
+def surface_job(field, params=None, **keywords):
+    """surface as a resumable job: step(budget), progress(), phase(), cancel(), result()."""
+    return _surface_job(field, _params_from(surface_params, params, keywords, "surface_job"))
+
+
+def skin_points_job(molecule, surface, params=None, **keywords):
+    """skin_points as a resumable job: step(budget), progress(), phase(), cancel(), result()."""
+    return _skin_points_job(molecule, surface,
+                            _params_from(skin_params, params, keywords, "skin_points_job"))
+
+
+def populate_skin_job(molecule, params=None, **keywords):
+    """populate_skin as a resumable job: step(budget), progress(), phase(), cancel(), result()."""
+    return _populate_skin_job(molecule,
+                              _params_from(populate_params, params, keywords,
+                                           "populate_skin_job"))
 
 
 def blur_with_colors_job(app, molecule, params=None, colors=None, **keywords):

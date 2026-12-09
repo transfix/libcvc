@@ -20,6 +20,7 @@
 
 #include "pose_snapshot_wire.h"
 #include "proto/state_transport.pb.h"
+#include "relay_stream_wire.h"
 
 #include <algorithm>
 #include <cctype>
@@ -569,10 +570,33 @@ public:
   // Set when the peer sends a SnapshotRequest: its next broadcast carries everything it is
   // delivered, not just the diff.
   std::atomic<bool> full_refresh{false};
+  // The transport it belongs to (the browser's C callbacks reach it through this too).
+  state_transport_ws *owner = nullptr;
+  // Its stream frames (relay_streams.h), drained by `writer`, which the first push starts
+  // (state_transport_ws::stream_writer). writer_mu guards starting and stopping it: once the
+  // connection's streams end (end_streams) none starts.
+  class stream_link final : public relay_stream_link {
+  public:
+    explicit stream_link(connection &c) : _c(c) {}
+
+  protected:
+    void ensure_writer() override {
+      if (_c.owner != nullptr)
+        _c.owner->start_stream_writer(_c);
+    }
+
+  private:
+    connection &_c;
+  };
+  stream_link streams{*this};
+  std::mutex writer_mu;
+  bool writer_started = false;
+  bool writer_stopped = false;
 
 #ifndef __EMSCRIPTEN__
   std::unique_ptr<websocket::stream<tcp::socket>> ws;
   std::thread reader;
+  std::thread writer;                   // the stream writer, once started
   std::atomic<bool> reader_done{false}; // the reader loop has returned: safe to join + erase
 
   bool can_write() const { return ws != nullptr; }
@@ -610,11 +634,9 @@ public:
     }
   }
 #else
-  // Browser WebSocket: the handle, a back-pointer to the owning transport (for the C callbacks),
-  // and an `open` flag — the browser cannot send until onopen has fired. There is no reader thread;
-  // the onmessage callback drives deliver_inbound().
+  // Browser WebSocket: the handle and an `open` flag — the browser cannot send until onopen has
+  // fired. There is no reader thread; the onmessage callback drives deliver_inbound().
   EMSCRIPTEN_WEBSOCKET_T em_socket = -1;
-  state_transport_ws *owner = nullptr;
   bool open = false;
 
   bool can_write() const { return em_socket >= 0 && open; }
@@ -755,7 +777,11 @@ struct state_transport_ws::impl {
 
 state_transport_ws::state_transport_ws() : _impl(new impl()) {}
 
-state_transport_ws::~state_transport_ws() { stop(); }
+state_transport_ws::~state_transport_ws() {
+  stop();
+  if (std::shared_ptr<relay_streams> r = stream_relay())
+    r->remove_finder(this); // its finder reads this transport's connections
+}
 
 // ── small url/addr parsing helpers ──
 namespace {
@@ -861,6 +887,7 @@ void state_transport_ws::accept_loop() {
       }
     }
     auto conn = std::make_shared<connection>();
+    conn->owner = this;
     conn->accepted = true;
     {
       std::lock_guard<std::mutex> lk(_inbound_gate_mu);
@@ -993,6 +1020,7 @@ bool state_transport_ws::connect_to_peer(const std::string &url,
     return false;
 
   auto conn = std::make_shared<connection>();
+  conn->owner = this;
   beast::error_code ec;
   try {
     tcp::resolver resolver(_impl->ioc);
@@ -1054,6 +1082,7 @@ void state_transport_ws::read_loop(std::shared_ptr<connection> conn) {
     deliver_inbound(conn.get(), bytes.data(), bytes.size());
   }
   conn->alive.store(false);
+  end_streams(*conn);
   // A peer closed this connection (not a relay shutdown): notify the owner so a relay can retract
   // the departed participant from the room. _running is cleared by stop(), so this fires only on a
   // real peer drop, and only when the peer identified itself (sent a Hello). Under an inbound gate,
@@ -1267,6 +1296,10 @@ void state_transport_ws::deliver_inbound(connection *c, const void *data, std::s
       c->link.note_rtt(rtt);
       c->link.note_peer_clock(in.pong().wall_ns(), rtt);
     }
+    return;
+  }
+  if (relay_stream_frame f; relay_stream_wire::decode(in, f)) {
+    on_stream_frame(*c, std::move(f));
     return;
   }
   if (in.has_hello()) {
@@ -1954,6 +1987,8 @@ void state_transport_ws::ping_loop() {
   while (_running.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     send_pings_if_due();
+    if (std::shared_ptr<relay_streams> r = stream_relay())
+      r->sweep(); // streams whose first credit is overdue
     std::vector<std::shared_ptr<connection>> conns, handshaking;
     {
       std::lock_guard<std::mutex> lk(_conns_mu);
@@ -2746,6 +2781,162 @@ std::size_t state_transport_ws::push_pose_snapshot_to(const std::string &node_id
     }
   }
   return n;
+}
+
+// ── Relay byte streams (docs/roadmap/RELAY_STREAMS.md, X8a) ──
+
+void state_transport_ws::set_stream_relay(std::shared_ptr<relay_streams> streams) {
+  std::shared_ptr<relay_streams> old;
+  {
+    std::lock_guard<std::mutex> lk(_stream_relay_mu);
+    old = _stream_relay;
+    _stream_relay = streams;
+  }
+  if (old && old != streams)
+    old->remove_finder(this);
+  if (streams)
+    streams->add_finder(this, [this](const std::string &pid) { return stream_link_of(pid); });
+}
+
+std::shared_ptr<relay_streams> state_transport_ws::stream_relay() const {
+  std::lock_guard<std::mutex> lk(_stream_relay_mu);
+  return _stream_relay;
+}
+
+relay_stream_link *state_transport_ws::stream_link_of(const std::string &pid) {
+  std::lock_guard<std::mutex> lk(_conns_mu);
+  for (const auto &c : _conns) {
+    if (!c || !c->accepted || !c->alive.load() || !c->can_write() || c->streams.closed())
+      continue;
+    const std::string *id = c->peer_id();
+    if (id == nullptr || *id != pid || c->local_id)
+      continue;
+    if (c->gate && c->gate->holder(pid) != c.get())
+      continue; // claims the id without holding it
+    return &c->streams;
+  }
+  return nullptr;
+}
+
+void state_transport_ws::on_stream_frame(connection &c, relay_stream_frame &&f) {
+  _stream_recv.fetch_add(1, std::memory_order_relaxed);
+  if (!c.accepted) { // from our relay: the client's
+    if (_on_stream_frame)
+      _on_stream_frame(std::move(f));
+    return;
+  }
+  const std::shared_ptr<relay_streams> table = stream_relay();
+  if (!table) {
+    if (f.type == relay_stream_frame::kind::open)
+      c.streams.push({relay_stream_close(std::move(f.stream_id), relay_stream_code::refused,
+                                         "this relay carries no streams")});
+    return;
+  }
+  // The pid it holds: under an inbound gate, only once it is bound to its Hello's id.
+  const std::string *pid = c.speaks() && !c.local_id ? c.peer_id() : nullptr;
+  table->on_frame(c.streams, pid ? *pid : std::string(), c.principal, std::move(f));
+}
+
+std::size_t state_transport_ws::send_stream_frame(relay_stream_frame f) {
+  std::vector<std::shared_ptr<connection>> conns;
+  {
+    std::lock_guard<std::mutex> lk(_conns_mu);
+    for (const auto &c : _conns)
+      if (c && !c->accepted && c->alive.load() && c->can_write())
+        conns.push_back(c);
+  }
+  std::size_t n = 0;
+  for (std::size_t i = 0; i < conns.size(); ++i) {
+    // The last connection takes the frame itself; a client has one, so its bytes are not copied.
+    relay_stream_frame mine = i + 1 < conns.size() ? f : std::move(f);
+#ifdef __EMSCRIPTEN__
+    pb::Frame out;
+    relay_stream_wire::encode(std::move(mine), out);
+    if (conns[i]->write_through_hold(out)) {
+      _sent_frames.fetch_add(1, std::memory_order_relaxed);
+      _stream_sent.fetch_add(1, std::memory_order_relaxed);
+      ++n;
+    }
+#else
+    relay_stream_link::item it;
+    it.frame = std::move(mine);
+    if (conns[i]->streams.push(std::move(it)))
+      ++n;
+#endif
+  }
+  return n;
+}
+
+std::uint64_t state_transport_ws::stream_queued_bytes() const {
+  std::lock_guard<std::mutex> lk(_conns_mu);
+  std::uint64_t n = 0;
+  for (const auto &c : _conns)
+    if (c && !c->accepted)
+      n += c->streams.queued_bytes();
+  return n;
+}
+
+void state_transport_ws::start_stream_writer(connection &c) {
+#ifndef __EMSCRIPTEN__
+  std::lock_guard<std::mutex> lk(c.writer_mu);
+  if (c.writer_started || c.writer_stopped)
+    return;
+  c.writer_started = true;
+  c.writer = std::thread([this, &c]() { stream_writer(c); });
+#else
+  (void)c; // a browser writes its stream frames at once (send_stream_frame)
+#endif
+}
+
+void state_transport_ws::stream_writer(connection &c) {
+#ifndef __EMSCRIPTEN__
+  relay_stream_link::item it;
+  while (c.streams.pop(it)) {
+    // Wait for the socket to drain below kStreamPaceBytes first (Linux; send_backlog is 0
+    // elsewhere), without write_mu, so the connection's other writers go first meanwhile.
+    for (int ms = 1; c.alive.load() && c.send_backlog() > kStreamPaceBytes;
+         ms = (std::min)(ms * 2, 8))
+      std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    pb::Frame f;
+    relay_stream_wire::encode(std::move(it.frame), f);
+    bool ok = false;
+    {
+      std::lock_guard<std::mutex> lk(c.write_mu);
+      ok = c.write_locked(f);
+    }
+    c.streams.done(it);
+    it = relay_stream_link::item();
+    if (ok) {
+      _sent_frames.fetch_add(1, std::memory_order_relaxed);
+      _stream_sent.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+#else
+  (void)c;
+#endif
+}
+
+void state_transport_ws::end_streams(connection &c) {
+  // The table first, while the link still takes frames: the other ends hear `gone`.
+  if (c.accepted)
+    if (const std::shared_ptr<relay_streams> table = stream_relay())
+      table->link_gone(c.streams);
+  c.streams.close();
+#ifndef __EMSCRIPTEN__
+  std::thread writer;
+  {
+    std::lock_guard<std::mutex> lk(c.writer_mu);
+    c.writer_stopped = true;
+    writer.swap(c.writer);
+  }
+  if (writer.joinable()) {
+    // A write the writer is blocked in would hold it until the watchdog: the connection is over,
+    // so end it now.
+    if (c.write_started_ns.load(std::memory_order_relaxed) != 0)
+      c.abort_io();
+    writer.join();
+  }
+#endif
 }
 
 void state_transport_ws::unregister_connection(connection *conn) {

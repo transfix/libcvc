@@ -52,6 +52,8 @@
 #include <cvc/geometry/secondary_structures_params.h>
 #include <cvc/geometry/skeleton.h>
 #include <cvc/geometry/skeleton_params.h>
+#include <cvc/geometry/surface_curation.h>
+#include <cvc/geometry/surface_curation_params.h>
 #include <cvc/geometry/tight_cocone.h>
 #include <cvc/geometry/tight_cocone_params.h>
 #include <cvc/geometry/tiler.h>
@@ -62,6 +64,8 @@
 #include <cvc/mol/groups.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/ses.h>
+#include <cvc/mol/skin.h>
+#include <cvc/mol/surface.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 #include <cvc/nav/coef_mlp.h>
@@ -98,11 +102,16 @@
 #include <cvc/volume/volume_file_io.h>
 #include <cvc/volume/volume_filter.h>
 #include <cvc/volume/volume_ops.h>
+#include <cvc/world/world_family.h>
+#include <cvc/world/world_spec.h>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1031,6 +1040,94 @@ static int cmd_pockets(cvc::app &app, int argc, char **argv) {
 }
 
 // ---------------------------------------------------------------------------
+// cvc curate: cvc::surface_curation (cvc/geometry/surface_curation.h), the Curation port
+// ---------------------------------------------------------------------------
+
+// The legacy library's main() was compiled out (#if 0 in src/Curation/main.cpp), so there are no
+// legacy flags to take.
+static int cmd_curate(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc curate - a surface with all but its largest pockets and tunnels filled (the "
+      "VolumeRover Curation port)\n\n"
+      "Reads the input's points (a closed mesh's vertices), finds the pockets, tunnels and voids "
+      "outside its Tight Cocone surface, fills every one but the largest --pockets pockets and "
+      "--tunnels tunnels and voids, and writes the curated surface, facing out, over the input "
+      "points it uses. Two neighbouring clusters merge into one feature when each maximum's "
+      "squared radius over the squared circumradius of the facet between them is below "
+      "--merge-ratio. Prints every feature, the largest first: its kind (a void has no mouth, a "
+      "pocket one, a tunnel more), mouths, volume, cells, and whether it was kept or filled; "
+      "--features writes the same lines to a file.\n\n"
+      "Example:\n"
+      "  cvc curate surface.off -o curated.off --pockets 1 --tunnels 0\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input geometry (only its points are read)")(
+      "output,o", po::value<std::string>()->required(), "output geometry for the curated surface")(
+      "features", po::value<std::string>(), "a text file listing every feature, a line each")(
+      "seconds", po::value<double>()->default_value(0.0),
+      "report progress every this many seconds (0: never)");
+  cvc::add_param_options<cvc::surface_curation_params>(desc);
+
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::surface_curation_params> pr =
+      cvc::params_from_options<cvc::surface_curation_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc curate: " + pr.message());
+
+  const std::string input = vm["input"].as<std::string>();
+  const std::string output = vm["output"].as<std::string>();
+  cvc::geometry in(app, input);
+  if (in.num_points() == 0)
+    throw std::runtime_error("cvc curate: " + input + " has no points");
+
+  // The stepper, so a long run can report its progress.
+  cvc::surface_curation_stepper stepper(in, pr.value);
+  const double every = vm["seconds"].as<double>();
+  auto last = std::chrono::steady_clock::now();
+  while (!stepper.step(4096)) {
+    if (every > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= every) {
+      std::cerr << "cvc curate: " << stepper.status() << "\n";
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  const cvc::surface_curation_result r = stepper.take();
+  cvc::write_geometry(app, r.surface, output);
+
+  std::ostringstream list;
+  list.precision(10);
+  for (std::size_t k = 0; k < r.features.size(); ++k) {
+    const cvc::curation_feature &f = r.features[k];
+    list << k << " " << cvc::to_string(f.kind) << " mouths " << f.mouths << " volume " << f.volume
+         << " cells " << f.cells << " maxima " << f.maxima << (f.kept ? " kept" : " filled")
+         << "\n";
+  }
+  if (vm.count("features")) {
+    const std::string path = vm["features"].as<std::string>();
+    std::ofstream f(path);
+    if (!f)
+      throw std::runtime_error("cvc curate: cannot write " + path);
+    f << "# cvc curate " << input << ": index kind mouths volume cells maxima kept|filled\n"
+      << list.str();
+  }
+  for (const std::string &w : r.warnings)
+    std::cerr << "cvc curate: warning: " << w << "\n";
+  std::cout << list.str();
+  std::cout << "Filled " << r.filled << " of " << r.features.size() << " features (" << r.tunnels
+            << " tunnels, " << r.pockets << " pockets, " << r.voids << " voids; " << r.filled_cells
+            << " cells); wrote " << r.surface.num_tris() << " triangles over "
+            << r.surface.num_points() << " of " << r.points << " points to " << output << "\n";
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
 // cvc secondary: cvc::find_secondary_structures (cvc/geometry/secondary_structures.h), the
 // SecondaryStructures port
 // ---------------------------------------------------------------------------
@@ -1532,6 +1629,170 @@ static int cmd_mol_ses(cvc::app &app, int argc, char **argv) {
   std::cout << "Wrote a " << field.XDim() << "x" << field.YDim() << "x" << field.ZDim()
             << " SES field of " << m.atoms.size() << " atoms (probe " << ps.value.probe_radius
             << " A) to " << out << "\n";
+  return 0;
+}
+
+static int cmd_mol_surface(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-surface - a molecule's surface, its area and the volume it encloses "
+      "(cvc::mol::surface)\n\n"
+      "A molecule is surfaced as TexMol did: its SES field (cvc mol-ses's flags) contoured at the "
+      "probe radius. Any other input is a field to contour at --isovalue (a cvc mol-blur density's "
+      "surface is at 1), its inside where it is at least that. Prints the area (A^2) and the "
+      "enclosed volume (A^3), and writes the triangles to the output, if one is given; --mesh "
+      "false only measures (a build without isosurfacing can do no more).\n\n"
+      "Examples:\n"
+      "  cvc mol-surface 1grl.pdb 1grl_ses.rawn --dims 65,65,65\n"
+      "  cvc mol-surface 1grl_blur.rawiv 1grl_blur.raw --isovalue 1\n"
+      "  cvc mol-surface 1grl.pdb --mesh false\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule, or a field (a volume)")(
+      "output,o", po::value<std::string>(), "output geometry (optional)");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::ses_params>(desc);
+  cvc::add_param_options<cvc::mol::surface_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::ses_params> ps =
+      cvc::params_from_options<cvc::mol::ses_params>(vm);
+  if (!ps.ok())
+    throw std::runtime_error("cvc mol-surface: " + ps.message());
+  cvc::param_result<cvc::mol::surface_params> pu =
+      cvc::params_from_options<cvc::mol::surface_params>(vm);
+  if (!pu.ok())
+    throw std::runtime_error("cvc mol-surface: " + pu.message());
+  const std::string in = vm["input"].as<std::string>();
+  const bool isovalue_given = vm.count("isovalue") && !vm["isovalue"].defaulted();
+  std::string ext = std::filesystem::path(in).extension().string();
+  for (char &c : ext)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  const std::vector<std::string> mol_exts = cvc::mol::molecule_read_extensions(app);
+  const bool is_molecule = std::find(mol_exts.begin(), mol_exts.end(), ext) != mol_exts.end();
+  std::string what;
+  std::optional<cvc::volume> field;
+  if (is_molecule) {
+    const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-surface");
+    field.emplace(cvc::mol::ses(app, m, ps.value));
+    if (!isovalue_given)
+      pu.value.isovalue = ps.value.probe_radius;
+    what = std::to_string(m.atoms.size()) + " atoms' SES";
+  } else {
+    field.emplace(app, in);
+    what = "the field";
+  }
+  const cvc::mol::molecular_surface s = cvc::mol::surface(*field, pu.value);
+  std::cout << "Surface of " << what << " at isovalue " << s.isovalue << ": area " << s.area
+            << " A^2, enclosed volume " << s.volume << " A^3";
+  if (pu.value.mesh)
+    std::cout << ", " << s.mesh.num_tris() << " triangles";
+  std::cout << "\n";
+  if (vm.count("output")) {
+    if (!pu.value.mesh)
+      throw std::runtime_error("cvc mol-surface: --mesh false makes no triangles to write");
+    const std::string out = vm["output"].as<std::string>();
+    cvc::write_geometry(app, s.mesh, out);
+    std::cout << "Wrote " << s.mesh.num_tris() << " triangles to " << out << "\n";
+  }
+  return 0;
+}
+
+static int cmd_mol_skin(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-skin - a receptor's skin points from its surface (cvc::mol::skin_points, TexMol's "
+      "SkinGenerator)\n\n"
+      "Each vertex of the surface, moved along its normal by --probe-radius plus --band-width, "
+      "is a skin point unless one already taken lies within --clash-distance. The surface is "
+      "--surface (any geometry with normals or faces), else the molecule's SES (cvc mol-ses's "
+      "defaults) contoured at its probe radius, which needs a build with isosurfacing. Writes "
+      "TexMol's points file (.xyz: the atoms' centres as I lines, then the skin as E lines), "
+      "which cvc mol-f2d reads.\n\n"
+      "Examples:\n"
+      "  cvc mol-skin receptor.pqr receptor.xyz --surface receptor_ses.rawn\n"
+      "  cvc mol-skin receptor.pqr receptor.xyz --probe-radius 1.1 --band-width 0.6\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule")(
+      "output,o", po::value<std::string>()->required(), "output points file (.xyz)")(
+      "surface,s", po::value<std::string>(), "the surface (a geometry file)");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::skin_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::skin_params> pk =
+      cvc::params_from_options<cvc::mol::skin_params>(vm);
+  if (!pk.ok())
+    throw std::runtime_error("cvc mol-skin: " + pk.message());
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-skin");
+  cvc::geometry surface;
+  std::string from;
+  if (vm.count("surface")) {
+    from = vm["surface"].as<std::string>();
+    surface = cvc::read_geometry(app, from);
+  } else {
+    const cvc::mol::ses_params ses{};
+    cvc::mol::surface_params sp;
+    sp.isovalue = ses.probe_radius;
+    surface = cvc::mol::surface(cvc::mol::ses(app, m, ses), sp).mesh;
+    from = "its SES";
+  }
+  const cvc::mol::f2d_points pts = cvc::mol::skin_points(m, surface, pk.value);
+  const std::string out = vm["output"].as<std::string>();
+  cvc::mol::write_f2d_points(app, pts, out);
+  std::cout << "Wrote " << out << ": " << m.atoms.size() << " atoms and "
+            << pts.points.size() - m.atoms.size() << " skin points from " << from << "'s "
+            << surface.num_points() << " vertices\n";
+  return 0;
+}
+
+static int cmd_mol_populate(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-populate - a receptor's skin points on a grid (cvc::mol::populate_skin, TexMol's "
+      "AtomPopulator)\n\n"
+      "The cells of a grid over the molecule that its solvent-accessible surface (each atom "
+      "grown by --probe-radius) crosses, visited in an order --seed shuffles, each become a skin "
+      "point at the cell's centre unless one already taken lies within the probe's reach. "
+      "Writes TexMol's points file (.xyz: the atoms' centres as I lines, then the skin as E "
+      "lines), which cvc mol-f2d reads.\n\n"
+      "Example:\n"
+      "  cvc mol-populate receptor.pqr receptor.xyz --dims 64,64,64 --seed 1\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input molecule")(
+      "output,o", po::value<std::string>()->required(), "output points file (.xyz)");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  cvc::add_param_options<cvc::mol::populate_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::mol::populate_params> pp =
+      cvc::params_from_options<cvc::mol::populate_params>(vm);
+  if (!pp.ok())
+    throw std::runtime_error("cvc mol-populate: " + pp.message());
+  const cvc::mol::molecule m = read_molecule_arg(app, vm, "mol-populate");
+  const cvc::mol::populated_skin s = cvc::mol::populate_skin(m, pp.value);
+  const std::string out = vm["output"].as<std::string>();
+  cvc::mol::write_f2d_points(app, s.points, out);
+  std::cout << "Wrote " << out << ": " << m.atoms.size() << " atoms and " << s.skin.size()
+            << " skin points from " << s.boundary.size() << " boundary cells of a " << s.dims[0]
+            << "x" << s.dims[1] << "x" << s.dims[2] << " grid\n";
   return 0;
 }
 
@@ -3448,6 +3709,213 @@ static int cmd_trace(cvc::app &app, int argc, char **argv) {
   return r.matched ? 0 : 1;
 }
 
+// ── terrain: a generated world's identity (docs/roadmap/WORLD_IDENTITY.md) ──
+
+static int cmd_terrain(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc terrain - a generated world's identity: its spec, its id and its digest; families,\n"
+      "splits and sealed sets of worlds (docs/roadmap/WORLD_IDENTITY.md)\n\n"
+      "Operations:\n"
+      "  hash <spec.json>     the spec's id (the SHA-256 of its canonical bytes); --params reads "
+      "a\n"
+      "                       generated_world params JSON (a bundle's generator params) instead\n"
+      "  resolve <id>         the spec of an id or an id prefix (at least 8 characters), from the\n"
+      "                       --registry files\n"
+      "  verify <id|spec>     make the world and print its digest and each layer's; exit 1 when\n"
+      "                       --digest is given and differs\n"
+      "  family <family.json> its members, \"<index> <world id>\" a line (--range A..B for some;\n"
+      "                       --specs for one spec a line, a registry file); --id prints the\n"
+      "                       family's id\n"
+      "  split <split.json>   the split's id and each role's size, or --role R's world ids;\n"
+      "                       --family F.json checks it against its family (needed to list a\n"
+      "                       role of index ranges)\n"
+      "  seal <manifest.json> write a cvc.world_manifest/1 into --store DIR; prints its digest\n"
+      "  open <digest>        print a sealed manifest for --campaign NAME, logged in the store's\n"
+      "                       open.log; a campaign's second open is refused unless --again\n\n"
+      "  cvc terrain hash world.json\n"
+      "  cvc terrain hash --params params.json --input building_library=buildings.glb\n"
+      "  cvc terrain resolve ad2ab8577294 --registry worlds.jsonl\n"
+      "  cvc terrain verify ad2ab8577294 --registry worlds.jsonl --digest <64 hex>\n"
+      "  cvc terrain family family.json --range 1..100 --specs > worlds.jsonl\n"
+      "  cvc terrain split split.json --family family.json --role train\n"
+      "  cvc terrain seal test.json --store /campaigns/sealed\n"
+      "  cvc terrain open <64 hex> --store /campaigns/sealed --campaign spring-run\n");
+  std::string op, what, expect, range, role, family_file, store, campaign;
+  std::vector<std::string> registries, inputs;
+  bool params = false, canonical = false, specs = false, family_id = false, again = false;
+  desc.add_options()("help,h", "show help")("op", po::value<std::string>(&op)->required(),
+                                            "hash, resolve, verify, family, split, seal or open")(
+      "what", po::value<std::string>(&what)->required(),
+      "a spec, family, split or manifest file, an id or an id prefix, or a sealed digest")(
+      "params", po::bool_switch(&params), "hash/verify: the file is generated_world params JSON")(
+      "input", po::value<std::vector<std::string>>(&inputs)->composing(),
+      "NAME=PATH: an input file (building_library, terrain_file); repeatable")(
+      "registry", po::value<std::vector<std::string>>(&registries)->composing(),
+      "a JSON-lines file of specs (repeatable)")("digest", po::value<std::string>(&expect),
+                                                 "verify: the digest the world must have")(
+      "canonical", po::bool_switch(&canonical),
+      "hash, family --id, split: also print the canonical bytes")(
+      "range", po::value<std::string>(&range), "family: A..B, the members to list")(
+      "specs", po::bool_switch(&specs), "family: print each member's spec, one a line")(
+      "id", po::bool_switch(&family_id), "family: print the family's id")(
+      "role", po::value<std::string>(&role), "split: list this role's world ids")(
+      "family", po::value<std::string>(&family_file), "split: the split's family file")(
+      "store", po::value<std::string>(&store), "seal/open: the sealed store's directory")(
+      "campaign", po::value<std::string>(&campaign), "open: the campaign opening it")(
+      "again", po::bool_switch(&again), "open: open it though the campaign has (logged)");
+  po::positional_options_description pos;
+  pos.add("op", 1).add("what", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+
+  namespace w = cvc::world;
+  std::map<std::string, std::string> paths; // name -> path
+  for (const std::string &i : inputs) {
+    const std::size_t eq = i.find('=');
+    if (eq == std::string::npos || eq == 0 || eq + 1 == i.size())
+      throw std::invalid_argument("--input is NAME=PATH, not " + i);
+    paths[i.substr(0, eq)] = i.substr(eq + 1);
+  }
+  w::world_registry &reg = w::world_registry_of(app);
+  for (const std::string &r : registries)
+    reg.load_jsonl(r);
+
+  const auto read_text = [](const std::string &file) {
+    std::ifstream f(file, std::ios::binary);
+    if (!f)
+      throw std::runtime_error("cannot read " + file);
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  };
+  // A spec from a file (a spec, or params plus --input files), else an id from the registry.
+  const auto spec_of_file = [&](const std::string &file) {
+    const std::string text = read_text(file);
+    if (!params)
+      return w::world_spec_from_json(text);
+    std::map<std::string, w::world_input> in;
+    for (const auto &[name, path] : paths)
+      in[name] = w::file_input(path);
+    return w::world_spec_of(w::generated_world_params_from_json(text), in);
+  };
+  const auto looks_like_id = [](const std::string &s) {
+    return s.size() >= 8 && s.size() <= 64 &&
+           s.find_first_not_of("0123456789abcdef") == std::string::npos;
+  };
+
+  if (op == "hash") {
+    const w::world_spec s = spec_of_file(what);
+    std::cout << w::world_id(s) << "\n";
+    if (canonical)
+      std::cout << w::world_spec_canonical(s) << "\n";
+    return 0;
+  }
+  if (op == "resolve") {
+    std::cout << w::world_spec_json(w::resolve_world(app, what)) << "\n";
+    return 0;
+  }
+  if (op == "family") {
+    const w::world_family f = w::world_family::from_json(read_text(what));
+    if (family_id) {
+      std::cout << f.id() << "\n";
+      if (canonical)
+        std::cout << f.canonical() << "\n";
+      return 0;
+    }
+    std::uint64_t first = f.first(), last = f.last();
+    if (!range.empty()) {
+      const auto index = [&](const std::string &t) {
+        if (t.empty() || t.size() > 20 || t.find_first_not_of("0123456789") != std::string::npos)
+          throw std::invalid_argument("--range is A..B, not " + range);
+        return std::uint64_t(std::stoull(t));
+      };
+      const std::size_t dots = range.find("..");
+      first = index(range.substr(0, dots));
+      last = dots == std::string::npos ? first : index(range.substr(dots + 2));
+      if (first > last || !f.contains(first) || !f.contains(last))
+        throw std::invalid_argument("--range " + range + " is not inside the family's seeds [" +
+                                    std::to_string(f.first()) + ", " + std::to_string(f.last()) +
+                                    "]");
+    }
+    for (std::uint64_t i = first;; ++i) {
+      const w::world_spec s = f.member(i);
+      if (specs)
+        std::cout << w::world_spec_json(s) << "\n";
+      else
+        std::cout << i << " " << w::world_id(s) << "\n";
+      if (i == last)
+        break;
+    }
+    return 0;
+  }
+  if (op == "split") {
+    const w::world_split sp = w::world_split_from_json(read_text(what));
+    std::optional<w::world_family> fam;
+    if (!family_file.empty()) {
+      fam = w::world_family::from_json(read_text(family_file));
+      w::world_split_check(sp, *fam);
+    }
+    if (!role.empty()) {
+      for (const std::string &id : w::world_split_members(sp, role, fam ? &*fam : nullptr))
+        std::cout << id << "\n";
+      return 0;
+    }
+    std::cout << "split   " << w::world_split_id(sp) << "\n";
+    if (!sp.family.empty())
+      std::cout << "family  " << sp.family << (fam ? " (checked)" : "") << "\n";
+    for (const auto &[name, r] : sp.roles) {
+      std::cout << "  " << name << std::string(name.size() < 12 ? 12 - name.size() : 1, ' ');
+      if (!r.sealed.empty())
+        std::cout << "sealed " << r.sealed << "\n";
+      else
+        std::cout << w::world_split_count(sp, name) << " worlds\n";
+    }
+    if (canonical)
+      std::cout << w::world_split_canonical(sp) << "\n";
+    return 0;
+  }
+  if (op == "seal" || op == "open") {
+    if (store.empty())
+      throw std::invalid_argument(op + " needs --store DIR");
+    w::sealed_store sealed(store);
+    if (op == "seal") {
+      std::cout << sealed.seal(read_text(what)) << "\n";
+      return 0;
+    }
+    if (campaign.empty())
+      throw std::invalid_argument("open needs --campaign NAME");
+    try {
+      std::cout << sealed.open(what, campaign, again);
+    } catch (const w::sealed_open_refused &e) {
+      throw std::runtime_error(std::string(e.what()) + "; --again opens it again");
+    }
+    return 0;
+  }
+  if (op != "verify")
+    throw std::runtime_error("Unknown terrain operation: " + op +
+                             " (use hash, resolve, verify, family, split, seal or open)");
+  const w::world_spec s = looks_like_id(what) && !std::ifstream(what) ? w::resolve_world(app, what)
+                                                                      : spec_of_file(what);
+  const w::world_input_resolver here = [&](const std::string &name, const w::world_input &in) {
+    const auto it = paths.find(name);
+    return it != paths.end() ? it->second : in.uri;
+  };
+  const w::world_digest_result d = w::world_digest(w::generate_world(app, s, here));
+  std::cout << "id      " << w::world_id(s) << "\n";
+  std::cout << "digest  " << d.digest << "\n";
+  for (const auto &[name, digest] : d.layers)
+    std::cout << "  " << name << std::string(name.size() < 10 ? 10 - name.size() : 1, ' ') << digest
+              << "\n";
+  if (!expect.empty() && expect != d.digest) {
+    std::cout << "differs from " << expect << "\n";
+    return 1;
+  }
+  return 0;
+}
+
 // ── mujoco: a MuJoCo robot (cvc::physics::mujoco_robot) on libcvc terrain ──
 
 static int cmd_mujoco(cvc::app &, int argc, char **argv) {
@@ -4550,6 +5018,7 @@ static const command_entry commands[] = {
   {"tile",           "Geometry",        "surfaces between a contour stack's slices",      cmd_tile},
   {"cocone",         "Geometry",        "watertight surface through a point cloud",       cmd_cocone},
   {"pockets",        "Geometry",        "pockets, tunnels and voids of a surface",        cmd_pockets},
+  {"curate",         "Geometry",        "fill a surface's small pockets and tunnels",     cmd_curate},
   {"secondary",      "Geometry",        "helices and sheets of a map's isosurface",       cmd_secondary},
 
   // ── Molecules ──
@@ -4558,6 +5027,9 @@ static const command_entry commands[] = {
   {"mol-view",       "Molecules",       "a molecule as a mesh: spheres, sticks, cartoon", cmd_mol_view},
   {"mol-blur",       "Molecules",       "a molecule's density as a volume",                cmd_mol_blur},
   {"mol-ses",        "Molecules",       "a molecule's solvent-excluded surface field",     cmd_mol_ses},
+  {"mol-surface",    "Molecules",       "a molecule's surface, its area and volume",        cmd_mol_surface},
+  {"mol-skin",       "Molecules",       "a receptor's skin points from its surface",       cmd_mol_skin},
+  {"mol-populate",   "Molecules",       "a receptor's skin points on a grid",              cmd_mol_populate},
   {"mol-f2d",        "Molecules",       "F2Dock's input file from a molecule and its points", cmd_mol_f2d},
 
   // ── Volume arithmetic ──
@@ -4623,6 +5095,9 @@ static const command_entry commands[] = {
   // ── Replay ──
   {"trace",          "Replay",          "an input trace: info, or verify by replaying it", cmd_trace},
   {"nav",            "Replay",          "cvc::nav's lab: a run log's Stats, or scrub a training run's checkpoints", cmd_nav},
+
+  // ── Worlds ──
+  {"terrain",        "Worlds",          "a generated world's identity: hash, resolve, verify; families, splits, sealed sets", cmd_terrain},
 
   // ── Network (legacy XMLRPC) ──
 #ifdef USING_XMLRPC

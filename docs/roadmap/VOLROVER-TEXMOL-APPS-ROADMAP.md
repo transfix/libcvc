@@ -160,7 +160,7 @@ SecondaryStructures.
 | Library | What it computes | Own lines | Licence | Dependencies | VolumeRover2 menu | In libcvc |
 |---|---|---:|---|---|---|---|
 | TightCocone | A watertight surface from a point cloud (Tight Cocone, optionally Robust Cocone); also boundary points from a volume | about 825 unique, plus 3.3k cocone copies and 1.7k of GVF / segmentation code | UT LGPL-2.1, all 21 files | CGAL Delaunay_triangulation_3 (GPL); Boost | Tools › Tight Cocone | The core, with no public API and no surface extraction |
-| Curation | Tight Cocone, then pockets and tunnels by stable manifolds, then all but N filled | about 4.4k, plus cocone copies | UT LGPL-2.1, all 29 files | As TightCocone | Tools › Surface Curation | Part: PocketTunnel's private `grow_maximum`, `detect_handle`; no merge-ratio clubbing, no `curate_tr` |
+| Curation | Tight Cocone, then pockets and tunnels by stable manifolds, then all but N filled | about 4.4k, plus cocone copies | UT LGPL-2.1, all 29 files | As TightCocone | Tools › Surface Curation | Yes (V2, transfix/libcvc#1757): `cvc::surface_curation`, on the stable manifolds it shares with PocketTunnel |
 | SuperSecondaryStructures | Tight Cocone, then the inside cells split into stable-manifold segments; the N largest kept | about 2.6k, plus cocone copies | UT LGPL on 2 files, none on 22 | As TightCocone | Tools › SuperSecondary Structures | No |
 | HLevelSet | A cubic B-spline level-set surface from points (Xu–Li), and atoms' SES, as a volume | 10,755 compiled | UT LGPL-2.1 | VolMagick, Boost | Tools › HLS Surface | No (TexMol's T2 plans it as `mol.hls`) |
 | MMHLS | Multi-domain meshes with gaps: per-label HLS volumes, partition surfaces, non-intersecting meshes | about 6.8k (plus 2k of case tables) | LGPL-2.1 on 19 files, none on 9 | HLevelSet, FastContouring, Qt | MMHLS › GenerateRawV, GenerateMesh | Part: `cvc::class_surfaces` (no HLS, no gaps) |
@@ -264,12 +264,25 @@ continues from that plan's P11.
   changes nothing: no reader on the surface path, and Robust Cocone keeps every convex-hull vertex,
   so its points span the input's box anyway; the port keeps none (tools/volrover-goldens/README.md).
   The volume path is the follow-up.
-- **V2 Surface curation (S),** on V1 and PocketTunnel's stable manifolds:
+- **V2 Surface curation (S). Built in transfix/libcvc#1757,** on V1 and PocketTunnel's stable
+  manifolds:
   - the merge-ratio clubbing (`smax.cpp:139-170`), `curate_tr`, and the count of pockets and
     tunnels to keep;
   - the result is a new geometry on the state tree, and the input stays;
   - the legacy dialog stores the merge ratio as an `int` (`CurationDialog.cpp:110`), and the port
     takes a `double`.
+
+  `cvc::surface_curation` (`cvc curate`, `curation.compute`, pycvc, the mesh_lab request
+  `curation`, `mesh/curation.ari`). PocketTunnel's `grow_maximum`, `detect_handle` and the
+  cluster volumes moved out of `pocket_tunnel.cpp` into `cocone/stable_manifolds.h`, one copy for
+  PocketTunnel, Curation and V3, their differences as parameters; PocketTunnel's results are
+  unchanged. The legacy curated at most 100 tunnels and voids and 100 pockets; the port fills
+  every one beyond the counts kept. What #1757 found (tools/volrover-goldens/README.md): given
+  the legacy marking, the port's stages are the legacy's feature for feature and triangle for
+  triangle at the default merge ratio (9999), where every touching pair merges; at a ratio that
+  keeps neighbours apart (2), a cell that flows into two maxima joins the one that grows first, in
+  CGAL's cell order there and tet_complex's here, so a few cells (1%) move between neighbouring
+  features, every feature keeping its kind, mouths, maxima and kept flag.
 - **V3 Super-secondary structures (S),** on V1 and the same stable manifolds:
   - the segments come back as geometries on the state tree, not as `.off` and `.rawc` files in the
     current directory;
@@ -444,11 +457,11 @@ The TexMol plan's §8 stands; this table is its status on 2026-11-27.
 |---|---|---|
 | T0 decisions | Open | The library list, TexMol#7's relicensing, UT's rulings on `libmol` and `ElementInformation.h` (cyconv's D13) |
 | M0 molecules | Part 1 built (#1427). Part 2 (M0b) built: the molecular scene nodes (#1622), the group tree, torsions, writers, CLI, pycvc, intrinsics and the A/B against TexMol's parser (#1626), and the `mol` collection with its `molecule_view` component (#1624) | Molecular surfaces are T1 part 2's geometry, drawn as any mesh. arimol's view builds on part 2 (§6) |
-| T1 surfaces | Part 1 built (#1428, the blur density). Part 2 (T1b) started, merged with #1626: the hydrophobicity and charge densities, an explicit box and colour (#1636); the solvent-excluded surface's field, SkinRegion2 (#1642); F2D generation (#1643) | **Part 2:** the molecular surface as a job (its area and enclosed volume come from the contour spectrum), the skin points (SkinGenerator, AtomPopulator). The multilevel blur stays behind: broken in TexMol |
+| T1 surfaces | Part 1 built (#1428, the blur density). Part 2 (T1b) started, merged with #1626: the hydrophobicity and charge densities, an explicit box and colour (#1636); the solvent-excluded surface's field, SkinRegion2 (#1642); F2D generation (#1643). The molecular surface as a job, with its area and enclosed volume from the contour spectrum (#1743); the skin points (SkinGenerator, AtomPopulator, exact against TexMol), in review | **Part 2:** review. The multilevel blur stays behind: broken in TexMol |
 | T2 SES and pockets | Not started | HLevelSet is V4 here, ported once; Pocket on `cvc::sdf` and `cvc::iso` |
 | T3 docking analysis | Not started | InterfaceStats, MolecularCharacteristics, the shared `cvc::mol` filters (needs T0's rulings) |
 | T4 docking inputs and results | Not started | F2DockClient's parameter structs, `.inp` writers and `.out` parser |
-| T5 tunnels and secondary structure | Cores built (#1439, #1440). T5b built (#1691): `cvc pockets` and `cvc secondary`, `pycvc.pocket_tunnel` and `find_secondary_structures` / `select_secondary_structures`, `pocket-tunnel.compute` and `secondary-structures.compute` / `.select`, mesh_lab's `pocket_tunnel` and `secondary_structures` requests, the components `mesh/pocket_tunnel.ari` and `mesh/secondary_structures.ari`, and the 1GRL demo `protein_features_lab.ari` with its golden | The golden's PNG from CI's first run |
+| T5 tunnels and secondary structure | Cores built (#1439, #1440). T5b built (#1691): `cvc pockets` and `cvc secondary`, `pycvc.pocket_tunnel` and `find_secondary_structures` / `select_secondary_structures`, `pocket-tunnel.compute` and `secondary-structures.compute` / `.select`, mesh_lab's `pocket_tunnel` and `secondary_structures` requests, the components `mesh/pocket_tunnel.ari` and `mesh/secondary_structures.ari`, and the 1GRL demo `protein_features_lab.ari` with its golden, in the gallery as `protein_features_lab_ari`; macOS has its own golden, `protein_features.macos.png` (its arm64 runner finds 30 pockets to llvmpipe's 29) | None |
 | T6 small pieces | Not started | Curvatures, ColorSurfaceByFunction, the DX volume reader |
 | J0, J1 jobs | Not started | `cvc::jobs`, then the server fronts and `jobs.ari` (the job panel, §7.5) |
 | R1–R3, C1 rooms | Not started | Many rooms, room features, science scenes, cyprty's rooms |
@@ -553,7 +566,7 @@ serves them later; moving them is not part of this plan.
 | Tools › Segment Virus Map | `volume/virus_segmentation` | V7 |
 | Tools › Secondary Structure Elucidation | `mesh/secondary_structures`, both methods | T5's component, then V8 |
 | Tools › Show Histogram | `tf_editor`'s histogram layer | Built |
-| Tools › Surface Curation | `mesh/curation` | V2 |
+| Tools › Surface Curation | `mesh/curation` | Built (V2) |
 | Tools › HLS Surface | `volume/hls_surface` | V4 |
 | Tools › Pocket/Tunnel Detection | `mesh/pocket_tunnel` | T5's component |
 | Tools › Skeletonization | `mesh/mesh_tools`' Skeleton section | Built (P2) |
@@ -677,7 +690,16 @@ also need, using cyconv's SDK numbers:
   (ARIADNE.md §5.32).
 - **SDK-3:** a toolbar, a status bar, menu shortcuts and icons.
 - **SDK-5:** `input_float` with step, decimals and suffix, and an editable `combo`.
-- **SDK-8, SDK-9:** state and exec introspection for the dev tools.
+- **SDK-8, SDK-9:** state and exec introspection for the dev tools. *Built* with DT1:
+  - SDK-8: `(state-child-names p)` (one level), `(state-info p)` (the inspector's record of a
+    node) and `(state-set-typed p x [type])` (the write-back that keeps a node's type), the first
+    two on the read lane; pycvc `state_info` and `state_set_typed` on a `pycvc.State`
+    (`state_inspect.h`). One-level names were already pycvc's `state_children` and
+    `State.childNames`.
+  - SDK-9: `owner` in `(ps)` and `(inspect)` (pycvc's `process_info.owner` had it), names on a
+    document's processes (`action` and the start of its program, `on_tick`, `init`), and
+    `(parse text)`, which with `eval` runs text and reports a syntax error where it is. The
+    owner-scoped `kill`, `pause` and `resume` were already built (S2-Q8, ARIADNE_SHELL.md 4.12).
 
 ### 7.3 Dev tools
 
@@ -685,6 +707,15 @@ cyconv §5's state inspector (a `tree` of the state with a property `table`, typ
 exec console (DSL input and `processes.ari`'s process table) are `dev/` components, written directly
 on SDK-7 instead of converted from volrover3's widgets. `py_console` (scripting P2) and
 `processes.ari` (SH0) exist already.
+
+*Built* (DT1): `dev/state_inspector.ari` (a `tree` of the document's state, the selected node's
+`state-info` as a property `table`, Set through `state-set-typed`, and Find) and
+`dev/exec_console.ari` (each entry a process of its own, `console N`, over `processes.ari`'s rows
+in a `table` with Pause, Resume and Kill), with
+[`dev_tools.ari`](../../examples/ariadne/documents/dev_tools.ari) as their demo (ARIADNE.md §6.5).
+Left: the thread monitor (volrover3's `ThreadMonitorWidget`, the app's pools rather than its
+processes), a filter that narrows the tree itself, and the console's history (SDK-6's key hook
+on `message_input`).
 
 ### 7.4 Opening files
 
@@ -783,7 +814,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | SDK-7 | L | `tree`, `table`, selection bound to state, in ImGui, FTXUI and tvision | — |
 | SDK-4 + open | M | `file_dialog`, `message_box`, modal windows, §7.4's open verb. *Built* (ARIADNE.md §5.32, §5.17) | — |
 | SDK-3, SDK-5 | M | Toolbar, status bar, shortcuts, icons; `input_float`, editable `combo` | — |
-| DT1 Dev tools | M | §7.3's state inspector and exec console in `dev/` | SDK-7, SDK-8, SDK-9 |
+| DT1 Dev tools | M | §7.3's state inspector and exec console in `dev/`. *Built*, with SDK-8 and SDK-9 | SDK-7, SDK-8, SDK-9 |
 | V0 Filter jobs | S | §2.4; merged in #1621 | — |
 | V1 Tight Cocone | S–M | §2.4; built in #1625 (the volume path follows) | — |
 | V2 Curation | S | §2.4 | V1 |

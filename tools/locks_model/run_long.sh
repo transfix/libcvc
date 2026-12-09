@@ -1,14 +1,14 @@
 #!/bin/sh
-# The long run of the design-time lock model (revision 5b; docs/STATE_EXEC_LOCKS_PROTOCOL.md
+# The long run of the design-time lock model (revision 6; docs/STATE_EXEC_LOCKS_PROTOCOL.md
 # section 7): every configuration, every scripted mode and three long random runs. See README.md.
 #
 # Run it from anywhere; it works in this directory. Phase 1 is bounded exploration (bound 4 for
-# every configuration, bound 5 for core, destroy, gdestroy, handlers, attach, cache and l2) beside
-# the first long random run; phases 2-4 explore every interleaving of scripted processes (single,
-# nested, pairs); phase 5 is two more random seeds. The bound-5 runs outlast the rest of phase 1
-# (cache and l2 by about an hour), so by default (OVERLAP=1) phases 2-5 start beside them. Markers
-# in $R: PHASE1A (bound 4 and the first random run), PHASE1B (bound 5), PHASE2, PHASE3, PHASE4,
-# ALLDONE; SUMMARY.txt lists every result.
+# every configuration, bound 5 for core, destroy, gdestroy, handlers, attach, cache, l2 and
+# moves) beside the first long random run; phases 2-4 explore every interleaving of scripted
+# processes (single, nested, pairs); phase 5 is two more random seeds. The bound-5 runs outlast
+# the rest of phase 1 (cache and l2 by about an hour), so by default (OVERLAP=1) phases 2-5 start
+# beside them. Markers in $R: PHASE1A (bound 4 and the first random run), PHASE1B (bound 5),
+# PHASE2, PHASE3, PHASE4, ALLDONE; SUMMARY.txt lists every result.
 #
 # Cost with the defaults: about 2 hours on 22 cores, and about 15 GB of memory at the peak (the
 # bound-5 explorations keep every state they visit).
@@ -23,7 +23,8 @@
 #
 # Expected: every scenario ok and every mutation caught by the violation it names (scenarios.py's
 # last line reports 0 unexpected); no violation in any result except splitpost_mut's port-race
-# (the mutation 'post-test-outside-mu'); every exploration complete; every result file present.
+# (the mutation 'post-test-outside-mu') and moves_mut's I3 and I10 (the mutation 'rekey-at-adopt');
+# every exploration complete; every result file present.
 # The exit status is 0 only then: SUMMARY.txt's last line is '0 unexpected'.
 py_ok() {
   v=$("$1" -I -c 'import sys; print(sys.version_info >= (3, 8))' 2>/dev/null | tr -d '\r')
@@ -47,8 +48,9 @@ W=${W:-16}
 OVERLAP=${OVERLAP:-1}
 R=${R:-results}
 # the bound-5 runs, longest first, and the bound-4 runs, longest first
-B5="cache l2 handlers core destroy gdestroy attach"
-B4="wide l2 priority cache three grantseeds coalesce l1 core two2 handlers noinh foreign destroy gdestroy splitpost2 attach splitpost splitpost_mut"
+B5="cache l2 handlers core moves destroy gdestroy attach"
+B4="wide l2 moves3 priority cache three grantseeds coalesce l1 core two2 handlers moves moves_mut"
+B4="$B4 noinh foreign destroy gdestroy splitpost2 attach splitpost splitpost_mut"
 cd "$(dirname "$0")"
 mkdir -p "$R"
 export PY R B4 B5
@@ -124,6 +126,8 @@ for f in sorted(glob.glob(os.path.join(R, '*.json'))):
     done = d.get('complete', True)          # explore.py; scripted modes report incomplete combos
     note = ' (%d combos stopped at 400k states)' % d['incomplete'] if d.get('incomplete') else ''
     expect = ['port-race', 'port-race(drain)'] if name.startswith('free_splitpost_mut') else []
+    if name.startswith('free_moves_mut'):
+        expect = ['I10', 'I10(drain)', 'I3', 'I3(drain)']
     ok = v == expect and done
     bad += not ok
     print('%-22s %-10s %10s states/steps %7ss complete=%s violations=%s%s'

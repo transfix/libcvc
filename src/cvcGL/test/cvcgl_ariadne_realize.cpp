@@ -7,6 +7,8 @@
 //   * directional -> non-positional (az/el) vs spot -> positional (pos/target),
 //   * a StageLighting rig actually adds lights,
 //   * a nested node's transform is LOCAL (world = parent ∘ local).
+#include "../../cvc/tests/temp_path.h"
+
 #include <algorithm>
 #include <array>
 #include <chrono> // mesh_lab test: bounded waits on the node's worker lane
@@ -204,7 +206,7 @@ static void test_lab_sandboxed_source(cvc::app &app) {
   namespace fs = std::filesystem;
   printf("== mesh_lab: a sandboxed document's source.file ==\n");
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_ari_lab_sandbox";
+  const cvc_test::TempPath dir("cvcgl_ari_lab_sandbox");
   fs::remove_all(dir, ec);
   fs::create_directories(dir / "app", ec);
   {
@@ -279,7 +281,7 @@ static void test_lab_sources(cvc::app &app) {
   using cvc::gl::GeometryNode;
   printf("== mesh_lab / fe_lab: sources, modes, intervals, elements ==\n");
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_ari_lab_sources";
+  const cvc_test::TempPath dir("cvcgl_ari_lab_sources");
   fs::create_directories(dir, ec);
   // An ellipsoid twice as tall along y as it is wide (a lat-long mesh), and a density ball.
   {
@@ -921,7 +923,8 @@ int main() {
 
     // The realizer loads volumes from source.file, so write a small density ball to
     // a temp rawiv (the app ctor registered the rawiv handler). n=32 keeps it fast.
-    const std::string volPath = "ari_realize_ball.rawiv";
+    cvc_test::TempFiles files;
+    const std::string volPath = files.add("ari_realize_ball.rawiv").string();
     {
       const unsigned n = 32;
       cvc::volume vol(app, cvc::dimension(n, n, n), cvc::Float,
@@ -1104,7 +1107,9 @@ int main() {
   {
     SceneGraph sg(app, "tex");
     SceneRenderer view(sg, 64, 64, /*offscreen=*/true, "main");
-    const std::string imgPath = "ari_realize_tex.png"; // a tiny RGBA image the realizer reads back
+    cvc_test::TempFiles files;
+    // a tiny RGBA image the realizer reads back
+    const std::string imgPath = files.add("ari_realize_tex.png").string();
     {
       cvc::image img(4, 4); // 4x4 RGBA u8 (ctor defaults)
       cvc::write_image(app, img, imgPath);
@@ -1165,7 +1170,7 @@ int main() {
     namespace fs = std::filesystem;
     printf("== relative paths resolve against the document's directory ==\n");
     std::error_code ec;
-    const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_ari_relative_paths";
+    const cvc_test::TempPath dir("cvcgl_ari_relative_paths");
     fs::create_directories(dir, ec);
     {
       cvc::geometry tet; // a closed tetrahedron, so its SDF has an inside
@@ -1802,10 +1807,31 @@ int main() {
           }
         return std::make_pair(lo, hi);
       };
-      view.setCamera(0, -60, 40, 0, 0, 0, 0, 0, 1, 40.0);
+      // Close by: the eye inside the biggest wood cell's bounds, so the check does not hang on
+      // where this world's trees stand (a generator version moves them: version 2 took the tree
+      // that stood by (0, -60) for a street).
+      std::shared_ptr<cvc::gl::LodGraphicsNode> near_cell;
+      double near_r = -1.0;
+      for (const auto &l : ladders)
+        if (l->rungTriangles(0) > 0) {
+          const cvc::bounding_box bb = l->getWorldBoundingBox();
+          const double dx = bb.maxx - bb.minx, dy = bb.maxy - bb.miny, dz = bb.maxz - bb.minz;
+          const double r = 0.5 * std::sqrt(dx * dx + dy * dy + dz * dz);
+          if (r > near_r) {
+            near_r = r;
+            near_cell = l;
+          }
+        }
+      if (near_cell) {
+        const cvc::bounding_box bb = near_cell->getWorldBoundingBox();
+        const double cx = 0.5 * (bb.minx + bb.maxx), cy = 0.5 * (bb.miny + bb.maxy),
+                     cz = 0.5 * (bb.minz + bb.maxz);
+        view.setCamera(cx, cy - 0.5 * near_r, cz + 0.5 * near_r, cx, cy, cz, 0, 0, 1, 40.0);
+      }
       view.render();
       cvc::gl::ariadne::tick_scene(realized, view.renderer(), 0.0);
-      chk(rungs().first == 0, "close by, the nearest cells draw the full trees");
+      chk(near_cell && near_cell->activeRung() == 0 && rungs().first == 0,
+          "close by, the nearest cells draw the full trees");
       view.setCamera(0, -4000, 3000, 0, 0, 0, 0, 0, 1, 40.0);
       view.render();
       cvc::gl::ariadne::tick_scene(realized, view.renderer(), 0.0);
@@ -3372,7 +3398,8 @@ int main() {
   // ── two top-level volren nodes share an id -> last wins, no leaked orphan ────
   {
     SceneGraph sg(app, "dup");
-    const std::string p = "ari_realize_dup.rawiv";
+    cvc_test::TempFiles files;
+    const std::string p = files.add("ari_realize_dup.rawiv").string();
     {
       const unsigned n = 16;
       cvc::volume vol(app, cvc::dimension(n, n, n), cvc::Float,
@@ -3964,7 +3991,8 @@ int main() {
       cvc::gl::ariadne::RealizeOptions opts;
       opts.lod = &cache;
       // A mesh file under lod_min_tris: a 12-triangle cube.
-      const std::string smallPath = "ari_realize_lod_small.off";
+      cvc_test::TempFiles files;
+      const std::string smallPath = files.add("ari_realize_lod_small.off").string();
       {
         cvc::geometry cube(app);
         for (int i = 0; i < 8; ++i) {
@@ -3978,7 +4006,7 @@ int main() {
         cvc::write_geometry(app, cube, smallPath);
       }
       // (The texture makes the node ineligible whether or not the image is readable.)
-      const std::string texPath = "ari_realize_lod_tex.png";
+      const std::string texPath = files.add("ari_realize_lod_tex.png").string();
       try {
         cvc::write_image(app, cvc::image(4, 4), texPath);
       } catch (const std::exception &) {

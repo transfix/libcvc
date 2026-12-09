@@ -6,6 +6,12 @@
 // page's <input type=file>, handed a File by the test) must send it in chunks to the page's origin
 // (/apps/up), every byte once, on both pages (docs/ARIADNE.md §10.8).
 //
+// The Ariadne shell (components/shell.ari) as the page's document, on a catalog of two small
+// applications, must take clicks through its menus (ARIADNE_SHELL.md 4.9, SH19): Apps › Counter ›
+// Add one must make Counter's count 1, and Windows › Count, in Counter's group, must raise its
+// window. The page's pointer goes where arigl says it drew each menu title and item
+// (ariadneWeb.watchUi: ImGuiBackend's menu probe, each frame).
+//
 // The same runs against ariglx-web (share/ariglx-web, the shell with an embedded Python): its page
 // must run the same document set, and with --pydocs (src/arigl/web/test/python) a document's
 // python: block with numpy and pycvc_gl, one with the stdlib's expat and SHA-2, a Python program
@@ -54,6 +60,14 @@
 //   /apps/silent/       the app again, with a page config that makes it a conference client of
 //                       /apps/silent-relay: a WebSocket "relay" that sends one empty frame, then
 //                       nothing, and keeps the connection open
+//   /apps/mounted/      with --arisrv: the app again, with a page config that runs
+//                       src/arisrv/tests/mounted_apps_web.ari, two mounted applications with
+//                       relays (transfix/libcvc#1683), on that arisrv (a stock relay, run here
+//                       with mounted_apps_server.ari) through /apps/mounted-relay, a WebSocket
+//                       passed through to it, so the page's CSP (connect-src 'self') holds
+//   /apps/shell/        the arigl-web files again, with a page config that runs the repository's
+//                       components/shell.ari on apps.json, a catalog of examples/ariadne/documents'
+//                       Counter and JSON feed, served from there
 //   /apps/py/           ariglx-web's files again, beside the --pydocs documents; /apps/pyprog/ the
 //                       same with a page config that runs program.py and preloads program.ari
 //   /apps/wasm/         ariglx-web's files again, beside the --wasmdocs documents and guests
@@ -74,6 +88,7 @@ import {execFileSync, spawn} from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -85,12 +100,13 @@ const opt = name => {
 };
 const WEB = opt('--web'), DOCSET = opt('--docset'), CHROME = opt('--chrome');
 const SHOTS = opt('--shots'), PYDOCS = opt('--pydocs'), WASMDOCS = opt('--wasmdocs');
+const ARISRV = opt('--arisrv'); // a relay for the mounted applications' case (any libcvc 4.x)
 const EXPECT_PIL = argv.includes('--expect-pil');
 const ISOLATED = argv.includes('--isolated');
 if (!WEB || !DOCSET || !CHROME || (EXPECT_PIL && !PYDOCS)) {
   console.error('usage: arigl_web_smoke.mjs --web DIR --docset DIR --chrome PATH ' +
-                '[--pydocs DIR [--expect-pil]] [--wasmdocs DIR] [--isolated] [--shots DIR] ' +
-                '[--keep]');
+                '[--pydocs DIR [--expect-pil]] [--wasmdocs DIR] [--arisrv PATH] [--isolated] ' +
+                '[--shots DIR] [--keep]');
   process.exit(2);
 }
 // ariglx-web's package (ariglx.js, python312.zip); --pydocs and --wasmdocs are for it alone.
@@ -195,6 +211,88 @@ function silentRelay(req, socket) {
   socket.on('data', d => { if (d.length && (d[0] & 0x0f) === 0x08) { silent.closes++; socket.end(); } });
   socket.on('error', () => {});
 }
+// /apps/mounted/ (--arisrv): two applications in a mounts: slot, each with a relay: block
+// (transfix/libcvc#1683): src/arisrv/tests/mounted_apps_web.ari and the documents it mounts, which
+// the page preloads (a mounts: entry's document is not a reference the page follows). The page's
+// --relay is the relay this test runs, through /apps/mounted-relay; beta's token is its own.
+const MOUNTED_DIR = fileURLToPath(new URL('../../../arisrv/tests/', import.meta.url));
+const MOUNTED_CONFIG = JSON.stringify({
+  src: 'mounted_apps_web.ari',
+  flags: ['--relay', '{ws_origin}/apps/mounted-relay', '--relay-room', 'ctest'],
+  env: {MOUNTED_BETA_TOKEN: 'beta-token-0123456789'},
+  preload: ['mounted_apps/alpha_web.ari', 'mounted_apps/beta_web.ari'],
+});
+const mountedRelay = {proc: null, ws: 0, lines: [], upgrades: 0, open: 0};
+// The relay: a stock arisrv on loopback ports, serving room ctest with mounted_apps_server.ari.
+async function startMountedRelay() {
+  const r = mountedRelay;
+  r.proc = spawn(ARISRV, ['--room', 'ctest', '--state-listen', '127.0.0.1:0', '--media-listen',
+                          '127.0.0.1:0', '--ws-listen', '127.0.0.1:0', '--doc',
+                          path.join(MOUNTED_DIR, 'mounted_apps_server.ari')],
+                 {stdio: ['ignore', 'pipe', 'pipe']});
+  let serving = false;
+  const take = d => {
+    for (const line of d.toString().split('\n')) {
+      if (!line) continue;
+      r.lines.push(line);
+      const m = /websocket \(browser\) clients: ws=\S+?:(\d+)/.exec(line);
+      if (m) r.ws = Number(m[1]);
+      if (line.includes("serving room '")) serving = true;
+    }
+  };
+  r.proc.stdout.on('data', take);
+  r.proc.stderr.on('data', take);
+  process.on('exit', () => { try { r.proc.kill(); } catch {} });
+  for (const until = Date.now() + 60000; Date.now() < until; await sleep(100))
+    if (r.ws && serving) return;
+  throw new Error('arisrv did not serve its room:\n' + r.lines.join('\n'));
+}
+// /apps/mounted-relay: the page's WebSocket, passed through to the relay's WebSocket port as it
+// came (its upgrade request, then both ways).
+function mountedRelayProxy(req, socket, head) {
+  mountedRelay.upgrades++;
+  mountedRelay.open++;
+  let closed = false;
+  const up = net.connect(mountedRelay.ws, '127.0.0.1', () => {
+    let raw = `GET / HTTP/1.1\r\n`;
+    for (let i = 0; i < req.rawHeaders.length; i += 2)
+      raw += req.rawHeaders[i].toLowerCase() === 'host'
+                 ? `Host: 127.0.0.1:${mountedRelay.ws}\r\n`
+                 : `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
+    up.write(raw + '\r\n');
+    if (head && head.length) up.write(head);
+    socket.pipe(up);
+    up.pipe(socket);
+  });
+  const end = () => {
+    if (!closed) mountedRelay.open--;
+    closed = true;
+    socket.destroy();
+    up.destroy();
+  };
+  up.on('error', end);
+  socket.on('error', end);
+  up.on('close', end);
+  socket.on('close', end);
+}
+// /apps/shell/: the Ariadne shell (components/shell.ari) as the page's document, as sublevels'
+// client page stages it (its src, with --catalog), on a catalog of two of the examples' small
+// applications: Counter, whose menu is Add one and Reset and whose window is Count, and JSON feed,
+// with a window of its own (Feed). Their documents and icons come from examples/ariadne/documents
+// and are preloaded with the catalog: the shell's catalog is data, not a reference the page
+// follows.
+const SHELL_DOC = fileURLToPath(new URL('../../../cvc/ariadne/components/shell.ari', import.meta.url));
+const SHELL_APPS = fileURLToPath(new URL('../../../../examples/ariadne/documents/', import.meta.url));
+const SHELL_CATALOG = JSON.stringify({demos: [
+  {slug: 'counter', title: 'Counter', desc: 'Add one', doc: 'apps/counter.ari'},
+  {slug: 'json_feed', title: 'JSON feed', desc: 'A window of its own', doc: 'json_feed.ari'},
+]});
+const SHELL_CONFIG = JSON.stringify({
+  src: 'shell.ari',
+  args: ['--catalog', 'apps.json'],
+  preload: ['apps.json', 'apps/counter.ari', 'json_feed.ari',
+            ...['counter', 'json_feed'].flatMap(a => [16, 32, 64].map(n => `icons/${a}-${n}.png`))],
+});
 const FLAKY_BLOB = Buffer.alloc(256 * 1024, 7);
 const flaky = {hits: 0, reloads: 0};
 function serveFlaky(req, res) {
@@ -214,6 +312,24 @@ function fileFor(urlPath) {
   if (rest === 'mol/ariadne.config.json') return {json: MOL_CONFIG};
   if (rest === 'flaky/ariadne.config.json') return {json: FLAKY_CONFIG};
   if (rest === 'silent/ariadne.config.json') return {json: SILENT_CONFIG};
+  if (ARISRV && rest === 'mounted/ariadne.config.json') return {json: MOUNTED_CONFIG};
+  if (ARISRV && rest.startsWith('mounted/')) {
+    const name = rest.slice('mounted/'.length);
+    if (name === '' || name === 'index.html') return path.join(WEB, 'index.html');
+    const shell = path.join(WEB, name);
+    if (fs.existsSync(shell) && fs.statSync(shell).isFile()) return shell;
+    return path.join(MOUNTED_DIR, name);
+  }
+  if (rest.startsWith('shell/')) {
+    const name = rest.slice('shell/'.length);
+    if (name === 'ariadne.config.json') return {json: SHELL_CONFIG};
+    if (name === 'apps.json') return {json: SHELL_CATALOG};
+    if (name === 'shell.ari') return SHELL_DOC;
+    if (name === '' || name === 'index.html') return path.join(WEB, 'index.html');
+    const shell = path.join(WEB, name);
+    if (fs.existsSync(shell) && fs.statSync(shell).isFile()) return shell;
+    return path.join(SHELL_APPS, name);
+  }
   if (rest === 'pix/ariadne.config.json') return {json: PIX_CONFIG};
   if (rest === 'pixsixel/ariadne.config.json') return {json: PIX_SIXEL_CONFIG};
   if (rest === 'pix/checker.png' || rest === 'pixsixel/checker.png') return CHECKER;
@@ -314,8 +430,10 @@ const server = http.createServer((req, res) => {
   res.writeHead(200, headers);
   fs.createReadStream(f).pipe(res);
 });
-server.on('upgrade', (req, socket) => {
+server.on('upgrade', (req, socket, head) => {
   if (new URL(req.url, 'http://x').pathname === '/apps/silent-relay') return silentRelay(req, socket);
+  if (ARISRV && new URL(req.url, 'http://x').pathname === '/apps/mounted-relay')
+    return mountedRelayProxy(req, socket, head);
   socket.destroy();
 });
 await new Promise(r => server.listen(0, '127.0.0.1', r));
@@ -540,7 +658,11 @@ async function openPage(url, inject) {
     fs.writeFileSync(file, Buffer.from(m.result.data, 'base64'));
     return true;
   };
-  return {evaluate, screenshot, close, events, targetId, stats: socket.stats, crashed};
+  // A mouse event as the page's own input (CSS px over the page), for a case that drives it.
+  const mouse = async params => {
+    await Promise.race([send('Input.dispatchMouseEvent', params, 10000), died]);
+  };
+  return {evaluate, screenshot, close, events, targetId, stats: socket.stats, crashed, mouse};
 }
 
 // The same page asked over a second channel while its own socket gets no answers: a session on the
@@ -707,6 +829,157 @@ if (HAS_WS)
   });
 else
   console.log('skip  a relay link silent for 10 s is closed (this package has no WebSocket transport)');
+// transfix/libcvc#1683: each application mirrors only its own namespace, under its own scope, and
+// each one's room-run and room-call reach the relay (whose answer to the call, "unavailable" naming
+// arisrvx --python, only a joined connection gets). alpha shares the page's connection (its
+// participant is the page's) and beta has its own (another participant): two sockets to the relay.
+const MOUNTED_LINE = new RegExp(
+    'mounted apps: alpha=joined beta=joined svc=up/- ops=-/open run=42/43 ' +
+    'calls=[^|]*arisrvx --python[^|]* \\| [^|]*arisrvx --python');
+// The participant each one joined as, from the page's log: the page's, alpha's and beta's.
+const participants = log => {
+  const as = re => (log.map(l => re.exec(l)).find(m => m) || [])[1];
+  return {page: as(/relay: joining \S+ \(room ctest\) as (\S+)/),
+          alpha: as(/relay: Alpha shares \S+ \(room ctest\) as (\S+?),/),
+          beta: as(/relay: Beta joining \S+ \(room ctest\) as (\S+?),/)};
+};
+// What the page prints (Module.print goes to the console).
+const CONSOLE = `(() => {
+window.__out = [];
+const log = console.log;
+console.log = function(...a) { window.__out.push(a.join(' ')); return log.apply(this, a); };
+})();`;
+const ownConnections = v => {
+  const p = participants(v.log);
+  return !!p.page && p.alpha === p.page && !!p.beta && p.beta !== p.page &&
+         mountedRelay.open === 2;
+};
+if (ARISRV && HAS_WS) {
+  await startMountedRelay();
+  cases.push({
+    name: 'two mounted applications join, mirror and call through their own relay connections',
+    url: `${ORIGIN}/apps/mounted/`,
+    inject: CONSOLE,
+    graceMs: 30000,
+    check: v => v.state === 'running' && v.out.some(l => MOUNTED_LINE.test(l)) && ownConnections(v),
+    report: v => [`relay sockets: ${mountedRelay.upgrades} opened, ${mountedRelay.open} open`,
+                  `participants: ${JSON.stringify(participants(v.log))}`,
+                  ...v.out.filter(l => /mounted apps:/.test(l)),
+                  ...v.log.filter(l => /relay:/.test(l)),
+                  ...mountedRelay.lines.slice(-15).map(l => 'arisrv: ' + l)],
+  });
+} else if (ARISRV) {
+  console.log('skip  two mounted applications\' relays (this package has no WebSocket transport)');
+}
+
+// The Ariadne shell's menus, clicked (ARIADNE_SHELL.md 4.9, SH19: each application's menu is a
+// submenu of Apps, and the Windows menu groups the windows per application): the page's own
+// pointer on the menu titles and items arigl says it drew (ariadneWeb.watchUi, the backend's menu
+// probe, which cvcgl_ariadne_shell_apps reads natively). Apps › Counter and Apps › JSON feed open
+// the two applications; Apps › Counter › Add one makes Counter's count 1; Windows › Feed, in JSON
+// feed's group, gives Feed the keys, and Windows › Count, in Counter's, raises Count over it.
+const SHELL_KEYS = ['shell.catalog', 'shell.apps.counter.status', 'shell.apps.json_feed.status',
+                    'includes.counter.count'];
+async function driveShell(page) {
+  const lines = [];
+  let last = null; // the UI as last read, for a step that fails
+  const ui = async () => {
+    const u = JSON.parse(
+        (await page.evaluate('JSON.stringify(window.ariadneWeb && ariadneWeb.ui || null)')) ||
+        'null');
+    if (u) last = u;
+    return u;
+  };
+  // The UI once a frame after `after` is in and done(it) holds; null after ms.
+  const until = async (done, ms, after = 0) => {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) {
+      const u = await ui();
+      if (u && u.frame > after && done(u)) return u;
+    }
+    return null;
+  };
+  const frames = async n => {
+    const u = await ui();
+    await until(x => x.frame >= (u ? u.frame : 0) + n, 10000);
+  };
+  const canvas = JSON.parse(await page.evaluate(
+      'JSON.stringify(document.getElementById("canvas").getBoundingClientRect())'));
+  // Where the last frame drew a menu title or item labelled `label` (its ImGui id, after ##, left
+  // off): the middle of its rect, in CSS px over the page; null where it drew none.
+  const at = (u, label) => {
+    const m = u.menus.filter(x => x.label.split('##')[0] === label).pop();
+    if (!m || !(u.display[0] > 0 && u.display[1] > 0)) return null;
+    const sx = canvas.width / u.display[0], sy = canvas.height / u.display[1];
+    return {x: canvas.left + (m.rect[0] + m.rect[2]) / 2 * sx,
+            y: canvas.top + (m.rect[1] + m.rect[3]) / 2 * sy};
+  };
+  // A click on `label` as the page's mouse: there, pressed, released, a few frames apart, as ImGui
+  // takes one event a frame. False when no frame in 10 s drew it.
+  const click = async label => {
+    const u = await until(x => !!at(x, label), 10000);
+    if (!u) return false;
+    const {x, y} = at(u, label);
+    await page.mouse({type: 'mouseMoved', x, y});
+    await frames(2);
+    await page.mouse({type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1});
+    await frames(2);
+    await page.mouse({type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1});
+    await frames(3);
+    return true;
+  };
+  const pick = async (...labels) => {
+    for (const l of labels)
+      if (!await click(l)) return `${labels.join(' › ')}: no frame drew "${l}"`;
+    return '';
+  };
+  const value = (u, key) => u && u.state ? u.state[key] : undefined;
+  const step = (ok, what, why = '') => {
+    lines.push(`${ok ? 'ok  ' : 'FAIL'} ${what}${ok || !why ? '' : ` (${why})`}`);
+    return ok;
+  };
+  const failed = () => {
+    if (last) {
+      lines.push(`  the last frame (${last.frame}): focus "${last.focus}", state ` +
+                 JSON.stringify(last.state));
+      lines.push('  its menus: ' + last.menus.map(m => JSON.stringify(m.label)).join(' '));
+    }
+    return {ok: false, lines};
+  };
+  const isWindow = (title, u) => !!u && u.focus.split('###')[0] === title;
+
+  await page.evaluate(`ariadneWeb.watchUi(${JSON.stringify(SHELL_KEYS)})`);
+  if (!step(!!await until(u => value(u, 'shell.catalog') === '2', 60000),
+            'the shell reads its catalog of two'))
+    return failed();
+  let why = await pick('Apps', 'Counter');
+  if (!step(!why && !!await until(u => value(u, 'shell.apps.counter.status') === 'open' &&
+                                       value(u, 'includes.counter.count') === '0', 60000),
+            'Apps › Counter opens Counter, its count 0', why))
+    return failed();
+  why = await pick('Apps', 'JSON feed');
+  if (!step(!why && !!await until(u => value(u, 'shell.apps.json_feed.status') === 'open', 60000),
+            'Apps › JSON feed opens JSON feed', why))
+    return failed();
+  why = await pick('Apps', 'Counter', 'Add one');
+  if (!step(!why && !!await until(u => value(u, 'includes.counter.count') === '1', 10000),
+            'Apps › Counter › Add one makes the count 1', why))
+    return failed();
+  why = await pick('Windows', 'Feed');
+  if (!step(!why && !!await until(u => isWindow('Feed', u), 10000),
+            'Windows › Feed (JSON feed\'s group) gives Feed the keys', why))
+    return failed();
+  why = await pick('Windows', 'Count');
+  if (!step(!why && !!await until(u => isWindow('Count', u), 10000),
+            'Windows › Count (Counter\'s group) raises Count: it has the keys', why))
+    return failed();
+  return {ok: true, lines};
+}
+cases.push({
+  name: 'the shell\'s Apps › Counter › Add one and Windows › Count, clicked (SH19)',
+  url: `${ORIGIN}/apps/shell/`,
+  check: v => v.state === 'running',
+  drive: driveShell,
+});
 
 // The browser gate. NO_JSPI runs before the page's own script, as a browser without JSPI would
 // be; IPHONE and IPAD make it Chrome on an iPhone, and Safari on an iPad (whose user agent is a
@@ -1191,10 +1464,14 @@ async function runCase(c, mayRetry) {
   caseStart = Date.now();
   const page = await openPage(c.url, c.inject);
   const v = await settle(page, ISOLATED ? x => x.isolated && c.check(x) : c.check, c.graceMs);
-  const ok = !!(v && c.check(v) && v.csp.length === 0 && (!ISOLATED || v.isolated));
+  let ok = !!(v && c.check(v) && v.csp.length === 0 && (!ISOLATED || v.isolated));
+  // A case that drives the page once it runs: its steps, each ok or FAIL.
+  const driven = ok && c.drive ? await c.drive(page) : null;
+  if (driven) ok = driven.ok && (await page.evaluate('window.__csp.length')) === 0;
   const took = v && v.runningMs ? `, running after ${(v.runningMs / 1000).toFixed(1)} s` : '';
   const word = ok ? 'PASS' : v && v.crash && mayRetry ? 'RETRY' : 'FAIL';
   console.log(`${word}  ${c.name}  [${v ? v.state : 'no state'}${took}]`);
+  if (driven) for (const l of driven.lines) console.log('  ' + l);
   if (c.report && v) for (const l of c.report(v)) console.log('  ' + l);
   if (ISOLATED && v && v.isolated === false)
     console.log(`  not cross-origin isolated (SharedArrayBuffer: ${v.sab})`);
@@ -1272,6 +1549,7 @@ for (const c of cases) {
 
 await closeChrome(chrome);
 server.close();
+if (mountedRelay.proc) mountedRelay.proc.kill();
 if (reran.length) {
   const said = `${reran.length} case(s) passed only on a second try, in a fresh Chrome, after ` +
                `their page's renderer died: ${reran.join('; ')}`;

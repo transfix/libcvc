@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cvc/core/app.h>
+#include <cvc/core/text.h>
 #include <cvc/lsys/rng.h>
 #include <cvc/world/model_assets.h>
 #include <cvc/world/world_theme.h>
@@ -205,9 +206,13 @@ std::string quoted(const std::string &s) {
   return o + "\"";
 }
 
-// A number from a JSON value; +-1e308 and beyond read as +-infinity.
+// A number from a JSON value, in the C form whatever the locale (cvc::text::parse_number); one
+// that is missing or not a number is dflt, and +-1e308 and beyond read as +-infinity.
 double jnum(const ptree &pt, const std::string &key, double dflt) {
-  const double v = pt.get<double>(key, dflt);
+  const auto s = pt.get_optional<std::string>(key);
+  double v = dflt;
+  if (!s || !cvc::text::parse_number(*s, v))
+    v = dflt;
   if (v >= 1e308)
     return kInf;
   if (v <= -1e308)

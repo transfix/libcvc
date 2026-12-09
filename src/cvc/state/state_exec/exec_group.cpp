@@ -116,6 +116,21 @@ std::size_t detail::live_groups(cvc::app &app) noexcept {
   return app.slot<app_groups>().live.load(std::memory_order_acquire);
 }
 
+namespace {
+// A TSan build, whose legs run the verify pump hook too (S3-Q15).
+#if defined(__SANITIZE_THREAD__)
+constexpr bool kThreadSanitizer = true;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+constexpr bool kThreadSanitizer = true;
+#else
+constexpr bool kThreadSanitizer = false;
+#endif
+#else
+constexpr bool kThreadSanitizer = false;
+#endif
+} // namespace
+
 struct exec_group::impl {
   // Declared first, so it goes last: collected and freed after the host, the scheduler and its
   // environments are gone (S1.5).
@@ -136,6 +151,12 @@ struct exec_group::impl {
   // An inline on_complete threw in this pump (as today, it ends the pump): pump() rethrows it
   // rather than failing the group.
   bool callback_threw = false;
+  // The verify pump hook (S3-Q15), under the token: whether it walks (the scheduler verifies, or
+  // a TSan build), the pumps it counted, what it walked and refused, and its scratch.
+  bool walks_movable = false;
+  std::uint64_t pumps = 0;
+  detail::verify_walk_counts_result walked;
+  std::vector<const process *> movable;
 };
 
 exec_group::exec_group(options o) : impl_(std::make_unique<impl>()) {
@@ -171,6 +192,7 @@ exec_group::exec_group(options o) : impl_(std::make_unique<impl>()) {
     base->frozen = true;
   }
   m.sched = std::make_unique<async_scheduler>(policy, std::move(base));
+  m.walks_movable = m.sched->verifies_pump_owner() || kThreadSanitizer;
   if (cvc::state *root = m.opts.watch_root ? m.opts.watch_root : tree)
     m.sched->set_watch_root(root);
   m.sched->set_parser_defaults(async_scheduler::host_parser_defaults());
@@ -390,6 +412,22 @@ pump_result exec_group::pump(const pump_budget &budget) {
     r.deadline_precise = left.precise;
     r.best_runnable = left.best_runnable;
     r.awaiting_frame = left.awaiting_frame;
+    // The verify pump hook (S3-Q15): every 1000th pump, each movable process walked on its own
+    // (counts mode, no census), between steps under the token. The walk itself stops an enforced
+    // build on an impossible count (fewer owners than references). Any other refusal is counted,
+    // its first logged, never asserted: two processes of one group may share a value (a broadcast's
+    // envelope, a host's value, a fork's frames). Off: one test of a bool.
+    if (m.walks_movable && ++m.pumps % 1000 == 0) {
+      s.movable_processes(m.movable);
+      for (const process *p : m.movable) {
+        const process *const members[] = {p};
+        const isolation_report v = check_isolated(members);
+        ++m.walked.walks;
+        if (!v && m.walked.refusals++ == 0)
+          note(m.opts.app, 2, "exec_group '" + m.opts.name + "': verify walk: " + v.message());
+      }
+      m.movable.clear();
+    }
   } catch (...) {
     if (m.callback_threw) {
       // An on_complete callback run inline threw: the host's exception, as today.
@@ -549,6 +587,14 @@ value_t proxy_on_worker(exec_context *ctx, cvc::exec_pool &pool, exec_group &gro
   return std::move(meet->value);
 }
 
+// The group a host_proxied wrapper's call belongs to: the one whose pump runs it (current), else
+// the group that installed it. Hosts install into the envs of their own group's processes, so
+// the two differ only for a movable child that moved on (S3-Q5).
+exec_group *holding_group(const exec_context *cx, exec_group *installed) noexcept {
+  exec_group *const pumping = exec_group::current(cx);
+  return pumping ? pumping : installed;
+}
+
 } // namespace
 
 void exec_group::install(const environment_ptr &env, const std::string &name, native_fn fn,
@@ -563,15 +609,18 @@ void exec_group::install(const environment_ptr &env, const std::string &name, na
   // host_proxied: inline where the caller of the pump_all (or no pump_all) runs the step, as
   // today, at threads 0 included; through the host-call queue on a worker.
   auto shared_fn = std::make_shared<const native_fn>(std::move(fn));
-  exec_group *const group = this;
-  builtins::register_fn(env, name, [group, name, shared_fn](call_args args) -> value_t {
+  exec_group *const installed = this;
+  builtins::register_fn(env, name, [installed, name, shared_fn](call_args args) -> value_t {
+    // The group whose pump runs the call (S3-Q5): a movable child keeps the env its first group
+    // installed this in, and may have moved on since. Outside a pump, the installing group.
+    exec_context *const cx = args.context();
+    exec_group *const group = holding_group(cx, installed);
     cvc::exec_pool *pool = cvc::detail::worker_pool(*group);
     if (!pool)
       return (*shared_fn)(args);
     // The body reads its arguments on the host thread while this worker steps the group's
     // other processes: it gets copies, made as deep-data work, as an async function's do.
     // (The copy finishes in a step of the same scheduler: its context.)
-    exec_context *const cx = args.context();
     auto start = [cx, group, name, shared_fn](value_t copied) -> value_t {
       const std::vector<value_t> &argv = *std::get<list_ptr>(copied.v);
       cvc::exec_pool *pool = cvc::detail::worker_pool(*group); // may end on the caller
@@ -590,6 +639,10 @@ void exec_group::install(const environment_ptr &env, const std::string &name, na
 bool exec_group::failed() const { return impl_->failed.load(std::memory_order_acquire); }
 
 cycle_registry *exec_group::registry() const { return impl_->registry.get(); }
+
+detail::verify_walk_counts_result detail::verify_walk_counts(const exec_group &group) noexcept {
+  return group.impl_->walked;
+}
 
 exec_group *exec_group::current(const exec_context *ctx) { return ctx ? ctx->group : nullptr; }
 

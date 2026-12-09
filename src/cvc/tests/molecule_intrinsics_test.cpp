@@ -22,6 +22,8 @@
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/molecule_intrinsics.h>
 #include <cvc/mol/ses.h>
+#include <cvc/mol/skin.h>
+#include <cvc/mol/surface.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
 #include <cvc/state/state.h>
@@ -127,6 +129,9 @@ protected:
     cvc::register_job_op(env, ictx, app, cvc::molecule_blur_op(GetParam()));
     cvc::register_job_op(env, ictx, app, cvc::molecule_colored_blur_op(GetParam()));
     cvc::register_job_op(env, ictx, app, cvc::molecule_ses_op(GetParam()));
+    cvc::register_job_op(env, ictx, app, cvc::molecule_surface_op(GetParam()));
+    cvc::register_job_op(env, ictx, app, cvc::molecule_skin_op(GetParam()));
+    cvc::register_job_op(env, ictx, app, cvc::molecule_populate_op(GetParam()));
     cvc::register_job_op(env, ictx, app, cvc::molecule_view_op(GetParam()));
     const std::string f = kRepo + "/examples/data/molecules/1grl.pdb";
     std::ifstream in(f, std::ios::binary);
@@ -305,6 +310,99 @@ TEST_P(MoleculeIntrinsics, SesIsTheSes) {
   const int bad = run("(mol.ses \"doc.mol\" (dict \"probe_radius\" -1.0))");
   ASSERT_TRUE(pump_until([&] { return finished(bad); }));
   EXPECT_NE(exit_error(bad).find("probe_radius"), std::string::npos) << exit_error(bad);
+}
+
+// T1 part 2: mol.surface is surface() of a field: mol.ses's passed on, and one at a state path.
+TEST_P(MoleculeIntrinsics, SurfaceIsTheSurface) {
+  mol::ses_params sp;
+  sp.dims = {20, 20, 20};
+  const cvc::volume field = mol::ses(app, *m, sp);
+  mol::surface_params p;
+  p.mesh = mol::surface_meshing_available();
+  const mol::molecular_surface want = mol::surface(field, p);
+  const int pid = run(std::string("(let ((s (mol.surface (mol.ses \"doc.mol\" (dict \"dims\" ") +
+                      "(list 20 20 20))) (dict \"mesh\" " + (p.mesh ? "1" : "0") + "))))" +
+                      "  (state-set \"r.area\" (get-attr s \"area\"))"
+                      "  (state-set \"r.volume\" (get-attr s \"volume\"))"
+                      "  (state-set \"r.triangles\" (get-attr s \"triangles\"))"
+                      "  (state-data-set \"r.mesh\" (get-attr s \"mesh\")))");
+  ASSERT_TRUE(pump_until([&] { return finished(pid); }));
+  EXPECT_EQ(exit_error(pid), "");
+  EXPECT_NEAR(std::stod(key("r.area")), want.area, 1e-5 * want.area);
+  EXPECT_NEAR(std::stod(key("r.volume")), want.volume, 1e-5 * want.volume);
+  EXPECT_EQ(key("r.triangles"), std::to_string(want.mesh.num_tris()));
+  const auto g = data<cvc::geometry>("r.mesh");
+  ASSERT_TRUE(g);
+  EXPECT_EQ(g->tris().size(), want.mesh.tris().size());
+
+  app.root()("doc.field").data(boost::any(std::make_shared<const cvc::volume>(field)));
+  const int path = run("(state-set \"r.area2\" (get-attr (mol.surface \"doc.field\" "
+                       "(dict \"mesh\" 0)) \"area\"))");
+  ASSERT_TRUE(pump_until([&] { return finished(path); }));
+  EXPECT_EQ(exit_error(path), "");
+  EXPECT_NEAR(std::stod(key("r.area2")), want.area, 1e-5 * want.area);
+  const int bad = run("(mol.surface \"doc.field\" (dict \"isovalue\" \"high\"))");
+  ASSERT_TRUE(pump_until([&] { return finished(bad); }));
+  EXPECT_NE(exit_error(bad).find("isovalue"), std::string::npos) << exit_error(bad);
+}
+
+// T1 part 2: mol.skin is skin_points and mol.populate populate_skin; their points are a data
+// object mol.f2d takes.
+TEST_P(MoleculeIntrinsics, SkinIsTheSkin) {
+  // An octahedron around the molecule, its faces wound outwards: normals made from them.
+  const std::array<double, 6> b = m->bounds();
+  const double c[3] = {(b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2};
+  const double s = (b[3] - b[0]) + (b[4] - b[1]) + (b[5] - b[2]);
+  cvc::geometry oct;
+  const double v[6][3] = {{s, 0, 0}, {-s, 0, 0}, {0, s, 0}, {0, -s, 0}, {0, 0, s}, {0, 0, -s}};
+  for (const auto &p : v)
+    oct.points().push_back({{c[0] + p[0], c[1] + p[1], c[2] + p[2]}});
+  const int t[8][3] = {{0, 2, 4}, {2, 1, 4}, {1, 3, 4}, {3, 0, 4},
+                       {2, 0, 5}, {1, 2, 5}, {3, 1, 5}, {0, 3, 5}};
+  for (const auto &f : t)
+    oct.tris().push_back(
+        {{static_cast<cvc::geometry::index_t>(f[0]), static_cast<cvc::geometry::index_t>(f[1]),
+          static_cast<cvc::geometry::index_t>(f[2])}});
+  app.root()("doc.surface").data(boost::any(std::make_shared<const cvc::geometry>(oct)));
+  const mol::f2d_points want = mol::skin_points(*m, oct, {});
+  const int pid =
+      run("(let ((k (mol.skin \"doc.mol\" \"doc.surface\" (dict \"clash_distance\" 1.1))))"
+          "  (state-data-set \"r.points\" (get-attr k \"points\"))"
+          "  (state-set \"r.counts\" (str-concat (str (get-attr k \"interior\")) \" \""
+          "    (str (get-attr k \"skin\"))))"
+          "  (state-set \"r.f2d\" (get-attr (mol.f2d \"doc.mol\" (get-attr k \"points\"))"
+          "    \"skin\")))");
+  ASSERT_TRUE(pump_until([&] { return finished(pid); }));
+  EXPECT_EQ(exit_error(pid), "");
+  const auto pts = data<mol::f2d_points>("r.points");
+  ASSERT_TRUE(pts);
+  ASSERT_EQ(pts->points.size(), want.points.size());
+  EXPECT_EQ(pts->points.back().x, want.points.back().x);
+  EXPECT_EQ(key("r.counts"), std::to_string(m->atoms.size()) + " 6");
+  EXPECT_EQ(key("r.f2d"), "6");
+
+  mol::populate_params pp;
+  pp.dims = {24, 24, 24};
+  pp.seed = 5;
+  const mol::populated_skin grid = mol::populate_skin(*m, pp);
+  const int pop =
+      run("(let ((g (mol.populate \"doc.mol\" (dict \"dims\" (list 24 24 24) \"seed\" 5))))"
+          "  (state-data-set \"r.grid\" (get-attr g \"points\"))"
+          "  (state-set \"r.cells\" (str-concat (str (get-attr g \"skin\")) \" \""
+          "    (str (get-attr g \"boundary\")))))");
+  ASSERT_TRUE(pump_until([&] { return finished(pop); }));
+  EXPECT_EQ(exit_error(pop), "");
+  const auto g = data<mol::f2d_points>("r.grid");
+  ASSERT_TRUE(g);
+  ASSERT_EQ(g->points.size(), grid.points.points.size());
+  for (std::size_t i = 0; i < g->points.size(); ++i)
+    ASSERT_EQ(g->points[i].x, grid.points.points[i].x) << i;
+  EXPECT_EQ(key("r.cells"),
+            std::to_string(grid.skin.size()) + " " + std::to_string(grid.boundary.size()));
+
+  const int bad = run("(mol.populate \"doc.mol\" (dict \"dims\" (list 24 24)))");
+  ASSERT_TRUE(pump_until([&] { return finished(bad); }));
+  EXPECT_NE(exit_error(bad).find("dims"), std::string::npos) << exit_error(bad);
 }
 
 // T1 part 2: mol.f2d is make_f2d, in memory: the records and their molecule as data objects, the

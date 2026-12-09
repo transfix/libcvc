@@ -16,8 +16,10 @@
 #ifndef SWIG
 #include <atomic>
 #include <cstdint>
-#include <cvc/state/state_exec/process_table.h> // detail::wakeup (run_all's batch wait)
+#include <cvc/state/state_exec/process_table.h>  // detail::wakeup (run_all's batch wait)
+#include <cvc/state/state_exec/scheduler_base.h> // process_info
 #include <exception>
+#include <optional>
 #include <span>
 #include <vector>
 #endif
@@ -51,6 +53,18 @@ struct batch_control {
   cvc::state_exec::detail::wakeup wake;
   std::atomic<std::uint64_t> waits{0};         // batch waits
   std::atomic<std::uint64_t> wait_timeouts{0}; // ... that ran out with work posted meanwhile
+  // Continuous mode (ExecPool(..., mode="continuous"), S2-Q6's follow-up):
+  // - `attached`: true while a continuous batch has its groups attached to the app's pool. A
+  //   program's on_end and close()'s wake query queue a host entry for the batch's thread only
+  //   then (exec_pool::run_on_host); shared, since either may outlive the batch's frame.
+  // - `host_waits`: the batch's waits for work with nothing else to do (exec_pool::wait_for_work).
+  // - `beat`: the longest of those waits, a backstop for work no wake reports (posts to group 0);
+  //   `look_cap`: the longest gap between the batch's looks at a running program (its idle rule).
+  //   50 ms and 1 s; CVC_PYCVC_TEST_POOL_BEAT_MS, read when the pool is made, sets both.
+  std::shared_ptr<std::atomic<bool>> attached = std::make_shared<std::atomic<bool>>(false);
+  std::atomic<std::uint64_t> host_waits{0};
+  double beat = 0.05;
+  double look_cap = 1.0;
 };
 #endif
 
@@ -228,11 +242,15 @@ private:
   // random stream are an exec_group's (the app pool's pid source, the app's lock manager), its
   // natives extend the frozen builtins (td 4.2), and its context is chrooted at `name`. Its
   // programs run with owner "pycvc:<name>" (S2-Q7), and its group is the home of the channels
-  // under `name` (its channel_prefixes, S2b).
+  // under `name` (its channel_prefixes, S2b). With `spawn_groups` above 0 it owns a spawn set of
+  // that many groups for its owner (S3-Q13; drive listed: run_batch pumps them), made here and
+  // destroyed before its group, where its programs' spawn-isolated children run.
   Exec(pooled_tag, const std::shared_ptr<cvc::app> &app, const std::string &name,
-       double idle_timeout);
+       double idle_timeout, unsigned spawn_groups = 0);
   // A pooled Exec's group.
   cvc::state_exec::exec_group &group() const;
+  // A pooled Exec's spawn set's groups, in creation order; none without a set.
+  std::vector<cvc::state_exec::exec_group *> spawn_groups() const;
   // A program's outcome in a batch: its result as run() renders it, or what run() would raise.
   struct batch_outcome {
     std::string result;
@@ -242,6 +260,9 @@ private:
   // execs[i % execs.size()], each pooled Exec's programs one at a time and in order, in its env
   // (a fresh extend of its natives with `fresh_env`). It pumps their groups on `pool` in fork-join
   // rounds until every program has ended or passed its idle limit, then waits for their kernels.
+  // A pooled Exec's spawn set's groups are pumped with its group while it runs a program, carry
+  // the batch's notifier, and their busy children count as its program's pending work (S3-Q13);
+  // their ended children are reaped between rounds and as the batch ends (R3a F4).
   // With nothing to pump between rounds it waits once for the batch, on `control`'s wakeup, which
   // its groups' posts notify for the batch (S2-Q6). Once `control.closing` is set, what runs is
   // killed and what has not started is not started. `app`'s group 0 (its exec scheduler), the home
@@ -250,6 +271,30 @@ private:
   static std::vector<batch_outcome> run_batch(cvc::exec_pool &pool, std::span<Exec *const> execs,
                                               std::span<const std::string> programs, bool fresh_env,
                                               batch_control &control, cvc::app &app);
+  // run_batch in continuous mode (S2-Q6's follow-up; exec_pool.h's continuous mode), with the GIL
+  // released, the same programs on the same pooled Execs with the same outcomes. The calling thread
+  // attaches every pooled group and their spawn sets' groups to `pool` for the batch, so the
+  // pool's workers pump each whenever it has work, with no rounds (at no workers, or in
+  // deterministic mode, this thread pumps them in pump_host). It services their host queue
+  // (pump_host, wait_for_work), and starts, reads, kills and reaps a program only under its
+  // group's token (with_group). A program's on_end queues a host entry for it, so every end wakes
+  // it at once; so does close()'s query (ExecPool::close). Its idle rule looks at each running
+  // program at least every idle_timeout / 4 (at most control.look_cap apart), and at every one
+  // when a wait ran its whole control.beat. Group 0 is drained each turn, as before each round.
+  // Every group is detached on each way out, then the kernels are waited for and the spawn sets'
+  // ended children reaped, as run_batch does.
+  static std::vector<batch_outcome> run_batch_continuous(cvc::exec_pool &pool,
+                                                         std::span<Exec *const> execs,
+                                                         std::span<const std::string> programs,
+                                                         bool fresh_env, batch_control &control,
+                                                         cvc::app &app);
+  // Whether program `pid` of `impl` (whose source is `source`) has ended: then its outcome is in
+  // `o`, as run() would report it (its result rendered; its uncaught exception; its kill's error,
+  // or the parse error a syntax error read inside the process re-parses to; "process vanished"),
+  // and its process is reaped (its calls cancelled). Else `info` holds its process info. On the
+  // thread that may touch its scheduler (between rounds, or under its group's token).
+  static bool take_outcome(ExecImpl &impl, int pid, const std::string &source, batch_outcome &o,
+                           std::optional<cvc::state_exec::process_info> &info);
 #endif
 };
 

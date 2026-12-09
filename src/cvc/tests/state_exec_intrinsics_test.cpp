@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <boost/any.hpp>
+#include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/thread/thread.hpp>
 #include <chrono>
 #include <cmath>
@@ -16,12 +17,15 @@
 #include <cvc/state/state_exec/detail/lock_home.h> // HZ-4: a lock wait's type name
 #include <cvc/state/state_exec/evaluator.h>
 #include <cvc/state/state_exec/exceptions.h>
+#include <cvc/state/state_exec/exec_group.h>          // S3b (I): the forwarder's groups
+#include <cvc/state/state_exec/group_scheduler_ref.h> // S3b (I)
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/resource_policy.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/stackless_evaluator.h>
+#include <cvc/state/state_exec/state_inspect.h> // SDK-8
 #include <cvc/state/state_exec/stdlib.h>
 #include <gtest/gtest.h>
 #include <string>
@@ -136,6 +140,215 @@ TEST_F(StateTreeIntrinsicsTest, StateChildrenNonexistent) {
   auto *lst = std::get_if<list_ptr>(&result.v);
   ASSERT_NE(lst, nullptr);
   EXPECT_TRUE((*lst)->empty());
+}
+
+// --- SDK-8: the state inspector's reads and write-back (state_inspect.h) ---------------------
+
+namespace {
+std::vector<std::string> strings_of(const value_t &v) {
+  std::vector<std::string> out;
+  for (const value_t &e : *std::get<list_ptr>(v.v))
+    out.push_back(std::get<std::string>(e.v));
+  return out;
+}
+// The field `key` of the dict `d`, or nil.
+value_t field_of(const value_t &d, const std::string &key) {
+  for (const auto &[k, v] : *std::get<dict_ptr>(d.v))
+    if (k == key)
+      return v;
+  return nil_value();
+}
+} // namespace
+
+TEST_F(StateTreeIntrinsicsTest, StateChildNamesIsOneLevelInNameOrder) {
+  call("state-set", {std::string("lib.b.x"), std::string("1")});
+  call("state-set", {std::string("lib.a"), std::string("2")});
+  call("state-set", {std::string("lib.c.y.z"), std::string("3")});
+  EXPECT_EQ(strings_of(call("state-child-names", {std::string("lib")})),
+            (std::vector<std::string>{"a", "b", "c"}))
+      << "names, not full paths, and no grandchildren";
+  EXPECT_TRUE(strings_of(call("state-child-names", {std::string("no.such")})).empty());
+  EXPECT_TRUE(strings_of(call("state-child-names", {std::string("lib.a")})).empty());
+  // Read as state-get reads: a transparent link lists its target's children.
+  cvc::state &root = cvc::state::instance(app_ctx);
+  root("hole").linkTo("lib", cvc::state::link_mode::transparent);
+  EXPECT_EQ(strings_of(call("state-child-names", {std::string("hole")})),
+            (std::vector<std::string>{"a", "b", "c"}));
+  EXPECT_EQ(strings_of(call("state-child-names", {std::string("hole.c")})),
+            std::vector<std::string>{"y"});
+}
+
+TEST_F(StateTreeIntrinsicsTest, StateInfoDescribesANode) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  root("rig.gain").value(3);
+  root("rig.gain").comment("the gain");
+  root("rig.gain").property("min", "0");
+  root("rig.gain").property("unit", "dB");
+  root("rig.gain.history").value(std::string("x"));
+  root("rig.gain").data(boost::any(std::string("blob")));
+  const value_t info = call("state-info", {std::string(" rig . gain ")});
+  ASSERT_TRUE(std::holds_alternative<dict_ptr>(info.v)) << to_string(info);
+  EXPECT_EQ(std::get<std::string>(field_of(info, "path").v), "rig.gain") << "normalized";
+  EXPECT_EQ(std::get<std::string>(field_of(info, "name").v), "gain");
+  EXPECT_EQ(std::get<std::string>(field_of(info, "value").v), "3");
+  EXPECT_EQ(std::get<std::string>(field_of(info, "type").v), "int") << "a native wrote it typed";
+  EXPECT_EQ(std::get<std::string>(field_of(info, "data_type").v), "std::string");
+  EXPECT_EQ(std::get<std::string>(field_of(info, "comment").v), "the gain");
+  EXPECT_FALSE(std::get<bool>(field_of(info, "read_only").v));
+  EXPECT_FALSE(std::get<bool>(field_of(info, "hidden").v));
+  EXPECT_EQ(std::get<int64_t>(field_of(info, "children").v), 1);
+  const value_t props = field_of(info, "properties");
+  EXPECT_EQ(std::get<std::string>(field_of(props, "min").v), "0");
+  EXPECT_EQ(std::get<std::string>(field_of(props, "unit").v), "dB");
+  EXPECT_GT(std::get<double>(field_of(info, "modified").v), 1.6e9) << "seconds since 1970";
+  EXPECT_GT(std::get<int64_t>(field_of(info, "revision").v), 0);
+  EXPECT_EQ(std::get<std::string>(field_of(info, "link").v), "");
+  EXPECT_TRUE(field_of(info, "expires").is_nil());
+  EXPECT_FALSE(std::get<bool>(field_of(info, "expired").v));
+  // A node never written: no type, never modified. An absent node: nil.
+  root("rig.empty");
+  const value_t empty = call("state-info", {std::string("rig.empty")});
+  EXPECT_EQ(std::get<std::string>(field_of(empty, "type").v), "");
+  EXPECT_EQ(std::get<double>(field_of(empty, "modified").v), 0.0);
+  EXPECT_EQ(std::get<std::string>(field_of(empty, "data_type").v), "");
+  EXPECT_TRUE(call("state-info", {std::string("rig.none")}).is_nil());
+  // The root itself.
+  EXPECT_EQ(std::get<std::string>(field_of(call("state-info", {std::string("")}), "path").v), "");
+}
+
+TEST_F(StateTreeIntrinsicsTest, StateInfoGivesTheLinkAndReadsThroughIt) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  root("real").value(std::string("target value"));
+  root("real.x").value(std::string("7"));
+  root("hole").linkTo("real", cvc::state::link_mode::transparent).setLinkWritable(true);
+  const value_t info = call("state-info", {std::string("hole")});
+  EXPECT_EQ(std::get<std::string>(field_of(info, "link").v), "real");
+  EXPECT_EQ(std::get<std::string>(field_of(info, "link_mode").v), "transparent");
+  EXPECT_TRUE(std::get<bool>(field_of(info, "link_writable").v));
+  EXPECT_EQ(std::get<std::string>(field_of(info, "value").v), "target value") << "read through";
+  EXPECT_EQ(std::get<int64_t>(field_of(info, "children").v), 1);
+  EXPECT_EQ(std::get<std::string>(field_of(info, "name").v), "hole") << "the last hop's name";
+  // A hop through the link to a child: the child, which is no link.
+  const value_t x = call("state-info", {std::string("hole.x")});
+  EXPECT_EQ(std::get<std::string>(field_of(x, "value").v), "7");
+  EXPECT_EQ(std::get<std::string>(field_of(x, "link").v), "");
+  // An opaque link: its own value, and the link named.
+  root("op").value(std::string("own")).linkTo("real", cvc::state::link_mode::opaque);
+  const value_t op = call("state-info", {std::string("op")});
+  EXPECT_EQ(std::get<std::string>(field_of(op, "value").v), "own");
+  EXPECT_EQ(std::get<std::string>(field_of(op, "link_mode").v), "opaque");
+  // Expiry, in seconds since 1970.
+  root("lease").value(std::string("v")).expireAfter(boost::posix_time::seconds(3600));
+  const value_t lease = call("state-info", {std::string("lease")});
+  EXPECT_GT(std::get<double>(field_of(lease, "expires").v),
+            std::get<double>(field_of(lease, "modified").v) + 3000.0);
+  EXPECT_FALSE(std::get<bool>(field_of(lease, "expired").v));
+}
+
+TEST_F(StateTreeIntrinsicsTest, StateSetTypedKeepsTheNodesType) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  root("t.i").value(5);
+  root("t.d").value(0.5);
+  root("t.b").value(true);
+  root("t.u").value(5u);
+  call("state-set", {std::string("t.s"), std::string("text")});
+  const auto set = [&](const char *path, value_t text) {
+    return std::get<std::string>(call("state-set-typed", {std::string(path), text}).v);
+  };
+  EXPECT_EQ(set("t.i", std::string("-42")), "-42");
+  EXPECT_EQ(set("t.i", value_t(int64_t{7})), "7") << "a number is its text";
+  EXPECT_EQ(set("t.d", std::string("2.50")), "2.5") << "shortest form";
+  EXPECT_EQ(set("t.b", std::string("False")), "0");
+  EXPECT_EQ(set("t.b", value_t(true)), "1");
+  EXPECT_EQ(set("t.u", std::string("+9")), "9");
+  EXPECT_EQ(set("t.s", std::string("anything at all")), "anything at all");
+  EXPECT_EQ(root("t.i").valueTypeName(), "int");
+  EXPECT_EQ(root("t.d").valueTypeName(), "double");
+  EXPECT_EQ(root("t.b").valueTypeName(), "bool");
+  EXPECT_EQ(root("t.b").value<bool>(), true) << "the stored 1 reads back as a bool";
+  EXPECT_EQ(root("t.u").valueTypeName(), "unsigned int");
+  EXPECT_EQ(root("t.s").valueTypeName(), "std::string");
+  // A new node: a string, as state-set makes it; with a type, that type.
+  EXPECT_EQ(set("t.new", std::string("x")), "x");
+  EXPECT_EQ(root("t.new").valueTypeName(), "std::string");
+  call("state-set-typed", {std::string("t.n"), std::string("12"), std::string("int")});
+  EXPECT_EQ(root("t.n").valueTypeName(), "int");
+  EXPECT_EQ(root("t.n").value<int>(), 12);
+  // A declared type replaces the one it held.
+  call("state-set-typed", {std::string("t.s"), std::string("1"), std::string("bool")});
+  EXPECT_EQ(root("t.s").valueTypeName(), "bool");
+}
+
+TEST_F(StateTreeIntrinsicsTest, StateSetTypedRefusesWhatIsNotOfTheType) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  root("t.i").value(5);
+  root("t.b").value(true);
+  root("t.u").value(5u);
+  root("t.c").value('c');
+  const auto refuses = [&](std::vector<value_t> args, const std::string &cls,
+                           const std::string &what) {
+    try {
+      call("state-set-typed", args);
+      ADD_FAILURE() << "accepted " << to_string(args[1]);
+    } catch (const dsl_error &e) {
+      EXPECT_EQ(e.class_name(), cls) << e.what();
+      EXPECT_NE(std::string(e.what()).find(what), std::string::npos) << e.what();
+    }
+  };
+  refuses({std::string("t.i"), std::string("4.5")}, "ValueError", "not an integer");
+  refuses({std::string("t.i"), std::string("")}, "ValueError", "not an integer");
+  refuses({std::string("t.i"), std::string("3000000000")}, "ValueError", "out of range for int");
+  refuses({std::string("t.u"), std::string("-1")}, "ValueError", "out of range");
+  refuses({std::string("t.b"), std::string("yes")}, "ValueError", "not a bool");
+  refuses({std::string("t.c"), std::string("ab")}, "ValueError", "not one character");
+  refuses({std::string("t.new"), std::string("x"), std::string("double")}, "ValueError",
+          "not a number");
+  refuses({std::string("t.i"), make_list({value_t(int64_t{1})})}, "TypeError", "scalar");
+  EXPECT_EQ(root("t.i").value(), "5") << "a refused write writes nothing";
+  EXPECT_EQ(root.findDescendant("t.new"), nullptr) << "nor makes the node";
+  root("t.i").readOnly(true);
+  refuses({std::string("t.i"), std::string("6")}, "PermissionError", "read-only");
+  EXPECT_EQ(root("t.i").value(), "5");
+  EXPECT_THROW(call("state-set-typed", {std::string("t.i")}), dsl_error);
+}
+
+TEST(StateInspect, TypedValueText) {
+  EXPECT_EQ(typed_value_text("bool", "TRUE"), "1");
+  EXPECT_EQ(typed_value_text("bool", "0"), "0");
+  EXPECT_EQ(typed_value_text("short", "-32768"), "-32768");
+  EXPECT_THROW(typed_value_text("short", "32768"), std::invalid_argument);
+  EXPECT_EQ(typed_value_text("unsigned short", "65535"), "65535");
+  EXPECT_EQ(typed_value_text("int64", "-9223372036854775808"), "-9223372036854775808");
+  EXPECT_EQ(typed_value_text("uint64", "18446744073709551615"), "18446744073709551615");
+  EXPECT_THROW(typed_value_text("uint64", "18446744073709551616"), std::invalid_argument);
+  EXPECT_THROW(typed_value_text("int", "12abc"), std::invalid_argument);
+  EXPECT_THROW(typed_value_text("int", " 12"), std::invalid_argument);
+  EXPECT_EQ(typed_value_text("float", "1e3"), "1000");
+  EXPECT_EQ(typed_value_text("double", "-0.125"), "-0.125");
+  EXPECT_THROW(typed_value_text("double", "1.2.3"), std::invalid_argument);
+  EXPECT_EQ(typed_value_text("char", "x"), "x");
+  EXPECT_EQ(typed_value_text("std::string", ""), "");
+  EXPECT_EQ(typed_value_text("cvc::bounding_box", "0 0 0 1 1 1"), "0 0 0 1 1 1") << "no rule";
+  EXPECT_EQ(typed_value_text("", "as is"), "as is");
+  // The Itanium codes an unregistered type's typeid gives.
+  EXPECT_EQ(typed_value_text("l", "-3"), "-3");
+  EXPECT_THROW(typed_value_text("i", "x"), std::invalid_argument);
+}
+
+// Two apps' inspectors read and write their own trees (no state outside the app).
+TEST(StateInspect, EachAppHasItsOwnTree) {
+  cvc::app a, b;
+  cvc::state::instance(a)("k").value(1);
+  cvc::state::instance(b)("k").value(std::string("b"));
+  EXPECT_EQ(std::get<std::string>(field_of(state_info(cvc::state::instance(a), "k"), "type").v),
+            "int");
+  EXPECT_EQ(std::get<std::string>(field_of(state_info(cvc::state::instance(b), "k"), "type").v),
+            "std::string");
+  EXPECT_EQ(state_set_typed(cvc::state::instance(a), "k", "2"), "2");
+  EXPECT_THROW(state_set_typed(cvc::state::instance(a), "k", "two"), std::invalid_argument);
+  EXPECT_EQ(state_set_typed(cvc::state::instance(b), "k", "two"), "two");
+  EXPECT_EQ(cvc::state::instance(a)("k").value(), "2");
+  EXPECT_TRUE(state_info(cvc::state::instance(b), "only.a").is_nil());
 }
 
 // --- §7.8.3 read-through: a transparent link node is a "named hole" a read sees through -----
@@ -747,6 +960,30 @@ TEST_F(SchedulerIntrinsicsTest, InspectProcess) {
 TEST_F(SchedulerIntrinsicsTest, InspectNonexistent) {
   auto result = call("inspect", {int64_t(9999)});
   EXPECT_TRUE(result.is_nil());
+}
+
+// SDK-9: ps and inspect give each process's owner tag, which a spawned child keeps; an unowned
+// process's is "".
+TEST_F(SchedulerIntrinsicsTest, PsAndInspectGiveTheOwner) {
+  const auto field = [](const value_t &d, const std::string &key) -> value_t {
+    for (const auto &[k, v] : *std::get<dict_ptr>(d.v))
+      if (k == key)
+        return v;
+    return nil_value();
+  };
+  const int64_t plain = std::get<int64_t>(call("spawn", {std::string("(+ 1 2)")}).v);
+  EXPECT_EQ(std::get<std::string>(field(call("inspect", {plain}), "owner").v), "");
+  proc->owner = "ari#7:ui.doc"; // this caller's owner, which its children keep
+  const int64_t owned =
+      std::get<int64_t>(call("spawn", {std::string("(+ 1 2)"), std::string("kid")}).v);
+  EXPECT_EQ(std::get<std::string>(field(call("inspect", {owned}), "owner").v), "ari#7:ui.doc");
+  // An owned caller lists only its owner's processes (S2-Q8), each with its owner.
+  const value_t rows = call("ps");
+  ASSERT_EQ(std::get<list_ptr>(rows.v)->size(), 1u) << to_string(rows);
+  const value_t row = (*std::get<list_ptr>(rows.v))[0];
+  EXPECT_EQ(std::get<int64_t>(field(row, "pid").v), owned);
+  EXPECT_EQ(std::get<std::string>(field(row, "owner").v), "ari#7:ui.doc");
+  EXPECT_EQ(std::get<std::string>(field(row, "name").v), "kid");
 }
 
 TEST_F(SchedulerIntrinsicsTest, SchedulerStats) {
@@ -2280,4 +2517,310 @@ TEST_F(StateTreeIntrinsicsTest, HZ04_StateDataSetRefusesNestedCallables) {
   const value_t again = call("state-data-get", {std::string("again")});
   EXPECT_EQ(class_of_instance(again).get(), exception_class("ValueError").get());
   EXPECT_EQ(exception_message(again), "v");
+}
+
+// --- S3b (I) ---
+
+// spawn-isolated's fallback, make_spawn_context's Stage 3 rules, make_movable and the forwarder,
+// check_future_owner through it, and the per-call register_async_fn (threaded-impl/S3.md S3-Q4,
+// S3-Q5; td 4.15).
+
+// The SpawnContext world (a synchronous scheduler: no router, so spawn-isolated always falls
+// back), counting the fallback's note on stderr.
+class IsolatedSpawn : public SpawnContext {
+protected:
+  // The parent's pid, as run() gives it, with what the scheduler wrote to stderr meanwhile.
+  int run_noting(const std::string &script, std::string &noted, execute_options opts = {}) {
+    testing::internal::CaptureStderr();
+    const int pid = run(script, std::move(opts));
+    noted = testing::internal::GetCapturedStderr();
+    return pid;
+  }
+  static std::size_t notes_in(const std::string &text) {
+    std::size_t n = 0;
+    for (std::size_t at = text.find("spawn-isolated: no spawn set"); at != std::string::npos;
+         at = text.find("spawn-isolated: no spawn set", at + 1))
+      ++n;
+    return n;
+  }
+  std::string result_of(int pid) {
+    const std::optional<value_t> r = sched.get_result(pid);
+    return r ? to_string(*r) : "<" + sched.get_exit_error(pid).value_or("no result") + ">";
+  }
+};
+
+// With no spawn set (no router at all), the child runs in the caller's scheduler, with `args` a
+// copy bound in its env: the parent's change to its list after the spawn is unseen. The fallback
+// is noted once per scheduler, not once per spawn.
+TEST_F(IsolatedSpawn, FallbackRunsHereWithACopyOfArgs) {
+  ictx.spawn_context = make_spawn_context();
+  std::string noted;
+  const int parent = run_noting("(begin (set l (list 1 (list 2 3))) "
+                                "(set c (spawn-isolated \"args\" \"kid\" 0 l)) "
+                                "(set-nth l 0 9) (set-nth (nth l 1) 0 8) c)",
+                                noted);
+  const int child = child_of(parent);
+  ASSERT_GT(child, parent);
+  EXPECT_EQ(result_of(child), "(1 (2 3))");
+  const std::optional<process_info> info = sched.get_process_info(child);
+  ASSERT_TRUE(info.has_value());
+  EXPECT_EQ(info->name, "kid");
+  EXPECT_EQ(info->parent_pid, parent);
+  EXPECT_EQ(notes_in(noted), 1u) << noted;
+  // A second parent spawning twice: the scheduler noted its fallback already.
+  const int again =
+      run_noting("(begin (spawn-isolated \"1\") (spawn-isolated \"args\" \"b\" 0 5))", noted);
+  EXPECT_EQ(result_of(child_of(again)), "5");
+  EXPECT_EQ(notes_in(noted), 0u) << noted;
+  EXPECT_FALSE(sched.first_isolated_fallback());
+}
+
+// Without args the pid comes back at once and `args` is unbound. Without a spawn context the
+// child still gets a fresh env with the intrinsics (make_spawn_context()'s default, as a set's
+// child does), and the parent's chroot.
+TEST_F(IsolatedSpawn, NoArgsAndNoSpawnContext) {
+  const int unbound = child_of(run("(spawn-isolated \"args\")"));
+  EXPECT_NE(result_of(unbound).find("NameError"), std::string::npos) << result_of(unbound);
+  const int child = child_of(run("(spawn-isolated \"(begin (state-set \\\"y\\\" \\\"2\\\") 7)\")"));
+  EXPECT_EQ(result_of(child), "7");
+  EXPECT_EQ(tree("doc.y").value(), "2");
+}
+
+// IS-4 at unit level: a closure in args, at any depth, raises before anything is drawn or posted:
+// no child, and no fallback (its note not consumed).
+TEST_F(IsolatedSpawn, AClosureInArgsRaisesAndMakesNoChild) {
+  ictx.spawn_context = make_spawn_context();
+  const std::pair<const char *, const char *> cases[] = {
+      {"(spawn-isolated \"1\" \"k\" 0 (list 1 (lambda (x) x)))",
+       "spawn-isolated: cannot store a closure (nested in a list)"},
+      {"(spawn-isolated \"1\" \"k\" 0 (dict \"f\" (lambda (x) x)))",
+       "spawn-isolated: cannot store a closure (nested in a dict)"},
+      {"(spawn-isolated \"1\" \"k\" 0 (lambda (x) x))", "spawn-isolated: cannot store a closure"},
+  };
+  for (const auto &[script, expected] : cases) {
+    SCOPED_TRACE(script);
+    const std::size_t before = sched.list_processes().size();
+    const int parent = run(script);
+    EXPECT_EQ(sched.list_processes().size(), before + 1) << "a child was made";
+    const std::string err = sched.get_exit_error(parent).value_or("");
+    EXPECT_NE(err.find(expected), std::string::npos) << err;
+  }
+  EXPECT_TRUE(sched.first_isolated_fallback()) << "the fallback ran";
+}
+
+// More than four arguments is an error; spawn's own checks apply to the name and priority.
+TEST_F(IsolatedSpawn, ArgumentChecks) {
+  const int five = run("(spawn-isolated \"1\" \"k\" 0 nil 5)");
+  EXPECT_NE(sched.get_exit_error(five).value_or("").find("at most 4"), std::string::npos);
+  const int name = run("(spawn-isolated \"1\" 5)");
+  EXPECT_NE(sched.get_exit_error(name).value_or("").find("spawn-isolated: expected string"),
+            std::string::npos);
+}
+
+// A spawn context may give no env (spawn_setup::env is optional: a plain spawn's child then runs
+// over its scheduler's base). The fallback still binds `args`, in an env over the builtins (R3a F2,
+// R3b F2: it crashed); with no args it leaves the env to the scheduler, as plain spawn does.
+TEST_F(IsolatedSpawn, FallbackWithAContextThatGivesNoEnvBindsArgs) {
+  ictx.spawn_context = [](const intrinsics_context &) { return spawn_setup{nullptr, nullptr}; };
+  EXPECT_EQ(result_of(child_of(run("(spawn \"(+ 1 2)\")"))), "3");
+  EXPECT_EQ(result_of(child_of(run("(spawn-isolated \"args\" \"kid\" 0 (list 1 2))"))), "(1 2)");
+  EXPECT_EQ(result_of(child_of(run("(spawn-isolated \"(+ 2 3)\")"))), "5");
+}
+
+// Each isolated child has an account of its own (S3-Q4): a plain spawn's child shares its
+// parent's frame account, a spawn-isolated child's has none. On the async scheduler, which keeps
+// accounts.
+TEST_F(IsolatedSpawn, AChildsAccountIsItsOwn) {
+  async_scheduler async;
+  ictx.sched = &async;
+  ictx.spawn_context =
+      make_spawn_context(nullptr, [](const environment_ptr &e, intrinsics_context &c) {
+        intrinsics_context *const cp = &c; // the child's, which its process keeps alive
+        builtins::register_fn(e, "has-account", [cp](std::span<const value_t>) {
+          const process_ptr &p = cp->sched->current_process();
+          return value_t(p && p->account != nullptr);
+        });
+      });
+  env = builtins::make_default_environment();
+  register_intrinsics(env, &ictx);
+  execute_options opts;
+  opts.env = env;
+  opts.account = std::make_shared<frame_account>();
+  const int parent = async.execute(
+      std::string("(list (spawn \"(has-account)\") (spawn-isolated \"(has-account)\"))"), opts);
+  async.sync_run(std::nullopt, 10.0);
+  const std::optional<value_t> r = async.get_result(parent);
+  ASSERT_TRUE(r.has_value()) << async.get_exit_error(parent).value_or("");
+  const auto &kids = *std::get<list_ptr>(r->v);
+  ASSERT_EQ(kids.size(), 2u);
+  const auto result = [&](const value_t &pid) {
+    const std::optional<value_t> v = async.get_result(static_cast<int>(std::get<int64_t>(pid.v)));
+    return v ? to_string(*v) : std::string("<none>");
+  };
+  EXPECT_EQ(result(kids[0]), "#t");
+  EXPECT_EQ(result(kids[1]), "#f");
+}
+
+// make_spawn_context's own default base is frozen and shared by its children, which are movable
+// only with no after_register (MV-1); a host's base is left as it is and its children are not
+// movable; spawn_flags{movable} is the host's promise, whatever the base and hook.
+TEST_F(SpawnContext, S3b_DefaultBaseFrozenAndMovableOnlyWithoutAHook) {
+  const auto hook = [](const environment_ptr &, intrinsics_context &) {};
+  const spawn_setup a = make_spawn_context()(ictx);
+  const auto sc = make_spawn_context();
+  const spawn_setup b1 = sc(ictx), b2 = sc(ictx);
+  ASSERT_TRUE(a.env && a.env->outer);
+  EXPECT_TRUE(a.env->outer->frozen);
+  EXPECT_FALSE(a.env->frozen);
+  EXPECT_EQ(b1.env->outer, b2.env->outer) << "one base for the callback's children";
+  EXPECT_TRUE(a.movable);
+  EXPECT_TRUE(b1.movable);
+  const spawn_setup hooked = make_spawn_context(nullptr, hook)(ictx);
+  EXPECT_TRUE(hooked.env->outer->frozen);
+  EXPECT_FALSE(hooked.movable);
+  const environment_ptr base = builtins::make_default_environment();
+  const spawn_setup given = make_spawn_context(base)(ictx);
+  EXPECT_FALSE(base->frozen);
+  EXPECT_EQ(given.env->outer, base);
+  EXPECT_FALSE(given.movable);
+  EXPECT_TRUE(make_spawn_context(nullptr, hook, spawn_flags{true})(ictx).movable);
+  EXPECT_TRUE(make_spawn_context(base, nullptr, spawn_flags{true})(ictx).movable);
+  EXPECT_FALSE(make_spawn_context(base, hook, spawn_flags{})(ictx).movable);
+}
+
+namespace {
+// Two exec_groups with no app, for the forwarder's cases: built from a frozen default base each.
+struct two_groups {
+  exec_group a{opts("s3b-i-a")};
+  exec_group b{opts("s3b-i-b")};
+  static exec_group::options opts(const std::string &name) {
+    exec_group::options o;
+    o.name = name;
+    return o;
+  }
+};
+} // namespace
+
+// A plain spawn from a context whose sched is a movable process's forwarder copies the concrete
+// scheduler (resolved()), never the forwarder (SI-5).
+TEST_F(SpawnContext, S3b_APlainChildOfAForwarderGetsTheGroupsScheduler) {
+  two_groups w;
+  group_scheduler_ref fwd(w.a);
+  ictx.sched = &fwd;
+  const spawn_setup s = make_spawn_context()(ictx);
+  const auto child = std::static_pointer_cast<intrinsics_context>(s.context);
+  EXPECT_EQ(child->sched, &w.a.sched());
+  EXPECT_EQ(&fwd.resolved(), &w.a.sched());
+}
+
+// make_movable (S3-Q5): the setup's context goes into a holder the setup alone owns, whose
+// forwarder the child's context uses as its sched, with the group's host and tracker; the rebind
+// follows another group (sched, host, tracker) and holds nothing that owns the holder. A setup
+// that is not movable is refused and left as it was.
+TEST_F(SpawnContext, S3b_MakeMovableWrapsTheContextAndRebinds) {
+  two_groups w;
+  ictx.sched = &w.a.sched();
+  spawn_setup s = make_spawn_context()(ictx);
+  const std::weak_ptr<void> inner = s.context;
+  auto *const child = static_cast<intrinsics_context *>(s.context.get());
+  const std::function<void(exec_group &)> rebind = make_movable(s, w.a);
+  ASSERT_TRUE(static_cast<bool>(rebind));
+  EXPECT_NE(s.context.get(), static_cast<void *>(child)) << "not wrapped";
+  EXPECT_EQ(s.context.use_count(), 1) << "the rebind or the forwarder owns the holder";
+  EXPECT_EQ(inner.use_count(), 1) << "only the holder owns the child's context";
+  scheduler_base *const fwd = child->sched;
+  ASSERT_NE(fwd, &w.a.sched()) << "the child's sched is not a forwarder";
+  EXPECT_EQ(static_cast<group_scheduler_ref *>(fwd)->group(), &w.a);
+  EXPECT_EQ(&child->sched->resolved(), &w.a.sched());
+  EXPECT_EQ(child->host, &w.a.host());
+  EXPECT_EQ(child->tracker, &w.a.sched().mem_tracker());
+  EXPECT_EQ(child->sched->app_router(), nullptr); // groups with no app route nothing
+  rebind(w.b);
+  EXPECT_EQ(child->sched, fwd);
+  EXPECT_EQ(&child->sched->resolved(), &w.b.sched());
+  EXPECT_EQ(child->host, &w.b.host());
+  EXPECT_EQ(child->tracker, &w.b.sched().mem_tracker());
+  EXPECT_EQ(s.context.use_count(), 1);
+  s.context.reset();
+  EXPECT_TRUE(inner.expired()) << "the holder kept the context alive";
+
+  spawn_setup hooked =
+      make_spawn_context(nullptr, [](const environment_ptr &, intrinsics_context &) {})(ictx);
+  const void *const was = hooked.context.get();
+  EXPECT_THROW(make_movable(hooked, w.a), std::logic_error);
+  EXPECT_EQ(hooked.context.get(), was);
+  group_scheduler_ref unbound; // resolves to itself, never to a group
+  EXPECT_EQ(&unbound.resolved(), static_cast<scheduler_base *>(&unbound));
+}
+
+// check_future_owner through a forwarder (section 0 row 2): a future made by the bound group's
+// scheduler is the process's own (here it times out at once, as an unfinished call does where
+// nothing can park); another scheduler's raises ForeignFuture. After a rebind, the other way.
+TEST_F(SpawnContext, S3b_CheckFutureOwnerSeesTheBoundScheduler) {
+  two_groups w;
+  group_scheduler_ref fwd(w.b);
+  ictx.sched = &fwd; // the context's natives read it per call
+  env = builtins::make_default_environment();
+  register_intrinsics(env, &ictx);
+  const auto call_a = std::make_shared<async_call>("fa", 1);
+  const auto call_b = std::make_shared<async_call>("fb", 1);
+  w.a.sched().track_async_call(call_a);
+  w.b.sched().track_async_call(call_b);
+  const auto awaited = [&](const std::shared_ptr<async_call> &call) -> std::string {
+    const environment_ptr e = environment::extend(env);
+    e->set("f", make_async_future(call));
+    stackless_evaluator ev(e);
+    try {
+      ev.evaluate_script("(await f 0)");
+      return "returned";
+    } catch (const std::exception &x) {
+      return x.what();
+    }
+  };
+  EXPECT_NE(awaited(call_b).find("no result within"), std::string::npos) << awaited(call_b);
+  EXPECT_NE(awaited(call_a).find(kForeignFutureError), std::string::npos) << awaited(call_a);
+  fwd.bind(w.a); // as a rebind does in an adopt
+  EXPECT_NE(awaited(call_a).find("no result within"), std::string::npos) << awaited(call_a);
+  EXPECT_NE(awaited(call_b).find(kForeignFutureError), std::string::npos) << awaited(call_b);
+  call_a->cancel();
+  call_b->cancel();
+}
+
+// The per-call register_async_fn (S3-Q5): the context's host is read at each call, so a call
+// follows a change of host (a shut host refuses; a null one raises RuntimeError naming the
+// function), and its async_options are kept (no -async variant here).
+TEST_F(SpawnContext, S3b_PerCallAsyncFnFollowsTheHost) {
+  async_host open(&sched), shut(&sched);
+  shut.shutdown();
+  env = builtins::make_default_environment();
+  register_intrinsics(env, &ictx);
+  async_options opts;
+  opts.where = executor::inline_call();
+  opts.future_variant = false;
+  register_async_fn(
+      env, &ictx, "triple",
+      [](std::span<const value_t> a) -> async_kernel {
+        const int64_t n = std::get<int64_t>(a[0].v);
+        return [n](async_call &) { return value_t(n * 3); };
+      },
+      opts);
+  EXPECT_EQ(env->lookup("triple-async"), nullptr);
+  const auto ran = [&]() -> std::string {
+    execute_options o;
+    o.env = environment::extend(env);
+    const int pid = sched.execute(std::string("(triple 5)"), o);
+    sched.run(std::nullopt, 10.0);
+    const std::optional<value_t> r = sched.get_result(pid);
+    return r ? to_string(*r) : sched.get_exit_error(pid).value_or("<none>");
+  };
+  ictx.host = &open;
+  EXPECT_EQ(ran(), "15");
+  ictx.host = &shut;
+  EXPECT_NE(ran().find("triple: its host has shut down"), std::string::npos) << ran();
+  ictx.host = nullptr;
+  const std::string none = ran();
+  EXPECT_NE(none.find("RuntimeError"), std::string::npos) << none;
+  EXPECT_NE(none.find("triple: no async host"), std::string::npos) << none;
+  ictx.host = &open;
+  EXPECT_EQ(ran(), "15");
 }

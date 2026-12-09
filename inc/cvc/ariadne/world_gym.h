@@ -59,7 +59,8 @@ class holon;
 // arigl to watch one.
 //
 // Keys, under `<prefix>.gym`: episode, step, time, return (the reward summed over the agents and
-// the episode), done (1 once terminated or truncated), agents, status.
+// the episode), done (1 once terminated or truncated), agents, world (the world's id: gym_
+// observation::world), status.
 //
 // LOCAL IS THE SAME (ARIADNE_WORLDS.md §18.2, OW7a). The world runs in a server-role holon of the
 // gym's own (local_holon()), as a relay's runs in its holon: the same world, the same entities,
@@ -83,6 +84,10 @@ struct gym_observation {
   std::uint64_t episode = 0; // resets so far
   std::uint64_t step = 0;    // steps since the reset
   double time = 0.0;         // s since the reset
+  // The world the agents are in, by its id (WORLD_IDENTITY.md section 6): the world on's generated
+  // worlds' ids (SceneWorld::world_id), comma-separated in its nodes' order; empty for a world
+  // with none.
+  std::string world;
   std::size_t n = 0;
   std::vector<std::uint64_t> id;  // the entity ids (WorldVehicles)
   std::vector<std::string> plant; // what drives each: jolt, kinematic, dynamic or dynamic4w
@@ -161,8 +166,9 @@ struct gym_options {
   std::map<std::string, std::string> set;
   // The scene's world to run ("" the document's).
   std::string world;
-  // Each reset makes a generated world on again from the reset's seed (its world.seed), so every
-  // episode has a world of its own; the same seed, the same world. Off: one world for all.
+  // Each reset makes a generated world on again from the reset's seed (its world.seed, exactly:
+  // every unsigned 64-bit seed is its own), so every episode has a world of its own; the same seed,
+  // the same world, and the observation and the log name it by its id. Off: one world for all.
   bool regenerate = false;
   // The agents each reset spawns, in this order (a spec's empty archetype: the document's first;
   // its plant: jolt, kinematic, dynamic or dynamic4w, "" the archetype's). Empty: `count` of the
@@ -207,6 +213,8 @@ struct gym_log {
   std::vector<std::uint64_t> episode, step, id;
   std::vector<double> time, x, y, yaw, speed, steer_cmd, accel_cmd, goal_dist, reward;
   std::vector<std::uint8_t> reached, collided;
+  // Each episode's world, by its id (gym_observation::world at its reset), by episode.
+  std::map<std::uint64_t, std::string> worlds;
   std::size_t size() const { return step.size(); }
   void clear();
 };
@@ -248,7 +256,8 @@ public:
 
   const gym_log &log() const;
   void clear_log();
-  // The log as CSV, a header and a row per entry. False when the file cannot be written.
+  // The log as CSV, a header and a row per entry, its last column the episode's world (its id).
+  // False when the file cannot be written.
   bool save_log(const std::string &path) const;
 
   // The seconds one step covers (the navigator's tick).

@@ -296,7 +296,9 @@ A controller is a pure step:
 
 - **A determinism gate per kernel.** The physics world already has one: a golden state hash on every
   target, wasm included. Each controller kernel gets the same gate: a scripted run whose state hash
-  is pinned and must never be re-baselined per platform.
+  is pinned and must never be re-baselined per platform. The vehicle plants a client predicts with
+  have theirs in `plant_gate_test` (section 18.7): `exact` (every step's hash) or `bounded` (within
+  1 um and 1 urad of the trace over 9 s), with each kernel's drift printed on every platform.
 - **Guests are metered the same on both sides.** That means the install-time gas transform (scripting
   §8.5, G2), not wasmtime's fuel, which exists only natively.
   Guests are built without relaxed SIMD, and NaNs are canonicalized. Guests run as scheduler citizens
@@ -911,6 +913,8 @@ world sections in mind:
 - [`ARIADNE_SCRIPTING_HOSTS.md`](ARIADNE_SCRIPTING_HOSTS.md): §6 (`arisrvx`, S0–S7), §6.5.3
   (server-published subtrees), §8 (wasm guests, G1–G5).
 - [`GENERATED-WORLD-ROADMAP.md`](GENERATED-WORLD-ROADMAP.md): G5 (the conference's world).
+- [`WORLD_IDENTITY.md`](WORLD_IDENTITY.md): a world's spec, id and digest, the same world on every client
+  and platform (WI1–WI7).
 - [`WORLD-GEOMETRY-ROADMAP.md`](WORLD-GEOMETRY-ROADMAP.md): one world representation for rendering,
   physics and navigation.
 - [`NAV-VEHICLE-PHYSICS-ROADMAP.md`](NAV-VEHICLE-PHYSICS-ROADMAP.md): the vehicle a second kernel
@@ -1592,9 +1596,27 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
 
 **Open:**
 
-- The dynamic plants are libcvc's own C++, not Jolt, so their cross-platform determinism is not
-  pinned; a client's prediction of a vehicle may drift and be corrected. A gate per kernel (§5)
-  says how much.
+- **Built (2026-12-04, first part): a determinism gate per vehicle plant.** `plant_gate_test`
+  (src/cvc/tests/plant_gate.cpp, a plain main like `physics_replay_test`) drives each kernel a
+  client predicts with as the holon drives it: kinematic (`kinematic_vehicle_step`), dynamic and
+  dynamic4w (`dynamic_vehicle_model`, flat ground), and jolt (in a world of its own, on a flat
+  ground). 1080 steps of 1/120 s, the navigator every 7, a scripted driver's axes through
+  `holon::drive_command` after each step, a correction through `at()` at step 540; the state hashed
+  after every step, and the position and heading every 12. The trace
+  (tests/data/plant_gate_trace.json) was recorded once, on x86_64 MSVC; ctest runs it natively on
+  every platform and CI's physics-wasm job under node. Each kernel prints a `[plant-gate]` line with
+  its first differing step and its drift. Each run also checks in-process that a copy from step
+  540 steps on to the same hashes (a restore). The boat plant keeps its native golden hash
+  (`DynBoatPlant.CrossPlatformGoldenHash`); it is not in this gate yet (it needs water).
+  Measured (2026-12-05, wasm against the MSVC trace, every gate then `bounded`): every plant within
+  the last bits, never bit for bit: kinematic 4.4e-16 m from step 385, dynamic 1.1e-16 m from step
+  245, dynamic4w 8.9e-16 m from step 247, jolt its heading 1 ULP from step 19. **Then (2026-12-08):**
+  the client models' libm calls go through `det::` (vehicle_kinematics.cpp, vehicle_dynamics.cpp:
+  the heading and its sines, the attitude, the reach), and both are built without FMA contraction,
+  so kinematic and jolt are `exact`; dynamic and dynamic4w stay `bounded` (1 um and 1 urad over the
+  9 s): their remaining libm calls are nav's shared model's (nav/detail/dyn_bike.h, dyn_4w.h),
+  whose `det::` would move the relay's trajectories at the last bit and wants the nav and GRL-SNAM
+  parity owners' OK.
 - The cost of 120 Hz with many vehicles, measured on the relay before the stock worlds grow. A
   world that does not need 120 Hz can run at 60 or less (§18.9).
 - **Built (2026-12-04): an area of interest for entities.** Each viewer is sent only the entities
@@ -1731,13 +1753,23 @@ server status. Still open in GB5: the dataset's hash and revision in `world_on`,
 checks the world it made against the relay's, and fetches the bytes by content address when they
 differ or it has no generator; a regenerated world going in at a tick (`SceneColliders.from_tick`).
 
+Done (GB5, part 2: the check, through WORLD_IDENTITY.md's WI3): `world_on` carries each generated
+world's spec, id and the relay's digest, layer by layer (`g<i>.spec`, `.id`, `.digest`, `.layers`;
+the params' leaves stay for older clients). A client's replica (`world_replica`) and a joined lab
+(`GeneratedWorldRelay`) make the spec's world exactly, compare its digest with the relay's and say
+so in `world.verify`: `same`, `differs: <layers>`, `pending`, or `unchecked` for a relay that sends
+no digest. A client that cannot make the spec exactly (an input not here, or not its bytes) makes
+the world of its params with its own inputs and keeps running, and `world.verify` names the layers
+and the input (the owner's default for WORLD_IDENTITY.md Q5). `server.regenerate` answers with the
+new world's id. Still open: the bytes by content address, and a world going in at a tick.
+
 | Phase | What | Size |
 |---|---|---|
 | GB1 | **The bundle, version 2:** the manifest, glb export through assimp, `write_city_bundle` from a `world_geometry` and a generated world's extras, `load_city_bundle` reading version 2 (items, cell surfaces, water level, region, edge walls, hash). Tests: a world written and read back has the same terrain, cell surfaces, items and face surfaces, and writes the same bytes again; two loads simulate to the same state hash. | M |
 | GB2 | **One path in:** `data-generate`; a generated world as a dataset; `SceneWorld` reads only data nodes; `generated_world` as shorthand; the region and the water level on the data node. | L |
 | GB3 | **One renderer** for any world dataset. Part 1: everything the renderer draws is in the bundle (the props' rungs and cells, `streets.json`, `ground.png`), and `world_from_bundle` makes the drawn world from any bundle, version 1 included, rebuilding the terrain chunks and the water. Part 2: a data node whose dataset is a world (Austin, a saved or made world) draws with the generated-world renderer: the terrain's LOD chunks on the bundle's ground (a non-square aerial image included), the props' cells, the buildings, roads and water, made in a sliced job and put in a piece at a time. | L |
 | GB4 | **Save in the terrain lab:** a directory or zip natively, a zip download in the browser, the terrain mesh and height map for other software. Done: `world.request: save`, `data_save_files`, `archive::pack_zip`, `city_bundle_exports` (`export/`, outside the hash), 16-bit grey `encode_png`. | M |
-| GB5 | **Clients:** a world's bytes by content address, cached; a seed and a hash compare as the shortcut. After OW2 and with WD5, AD1. Part 1 done: a joined lab follows the relay's world, and an rcon admin's Regenerate makes it (`server.regenerate`, `GeneratedWorldRelay`). | M |
+| GB5 | **Clients:** a world's bytes by content address, cached; a seed and a hash compare as the shortcut. After OW2 and with WD5, AD1. Part 1 done: a joined lab follows the relay's world, and an rcon admin's Regenerate makes it (`server.regenerate`, `GeneratedWorldRelay`). Part 2 done, as [`WORLD_IDENTITY.md`](WORLD_IDENTITY.md)'s WI3: the spec, its id and the relay's digest in `world_on`, compared by every client (`world.verify`); a difference is reported, not fatal. Still open: the bytes by content address, and a world going in at a tick. | M |
 
 ### 18.9 A world's rate: the server chooses, the clients follow
 
@@ -1952,9 +1984,31 @@ beside walk, car and boat (OW6a); its hints are in the Controls window.
     steps it predicted in the old water), then the client floats where the server does, 0.5 m
     higher.
 
-  Not yet: the relay's wake (C6) is in its world's water and not the client's copy, so a boat's
-  wake rocks a swimmer on the relay alone; a sea's waves are read at the same tick on both but
-  their drift across platforms is not measured; not run live.
+  Not yet (then): the relay's wake (C6) in the client's water, built since (below); a sea's waves
+  are read at the same tick on both but their drift across platforms is not measured; not run
+  live.
+- **Built (2026-12-06): the relay's wake in its clients' water (C6).** A wake is the bodies that
+  made it (OCEAN-AND-WEATHER-ROADMAP.md R2), so a client regenerates the relay's waves from the
+  same bodies' poses rather than receiving them. The relay publishes a small record of each wake
+  (conference/room_wakes.h, `conf.rooms.<room>.wakes.w<i>`: its parameters and shore digest, its
+  window, the wave tick it moved at, its phase on the room's clock, and its wave-makers by relay
+  body id with the pid each rides the pose stream as), written only when it changes (3 writes in
+  8 s of a launch passing a moored one). A client's `world_replica` keeps a mirror of each
+  (`cvc::physics::wake_replica`: the relay's `fluid_wake` with the window pinned and the phase
+  given) and steps it to the tick the room's peers are shown at, hearing each source where the
+  client shows it: a boat of the room's entities by its preset's hull at its streamed origin, a
+  peer's avatar by its box. The client's water then has no wake of its own (which would come from
+  bodies it only holds where it shows them) and reads the mirror through `field::followed_wake`,
+  an input that is no world state (never saved or hashed, so a restore never refuses over it),
+  less its own body's waves, frames past the mirror's last stepped on with no sources: its
+  avatar world and a boat's model alike. Given the relay's own poses, the mirror is the relay's
+  wake to the bit over 240 wave steps; from a client's playout it is 3.3 mm off waves up to
+  8.8 cm, 3 ticks behind (`AriadneOneWorld`, `PhysicsWakeReplica`; quantized as the stream sends
+  poses, 0.78 mm at worst). Not yet: the world's people as wave-makers by pid (with OW3's
+  merge); a body only the relay knows (a scene's boat node, a crate) is missing from a client's
+  mirror; the last 0.1-0.25 s of other bodies' waves, which the playout has not shown yet; a
+  late joiner's mirror starts empty (the relay's older waves are missing until they leave through
+  the sponge); not run live.
 - **As built (OW9b, people float like people; 2026-11-26).** `avatar_body::density` (985 kg/m^3,
   the rules' `body: { density: }`, published with the archetypes) sets the share of an avatar's box
   that displaces water: `avatar_displacement`, mass over density over the box's volume, 0.167 for
@@ -2086,7 +2140,7 @@ beside walk, car and boat (OW6a); its hints are in the Controls window.
     gave 5 and 7 there, so the drawing's frame cost is not yet measured apart from the load.
 
   Not yet: a stroke animation and a splash; a swimmer's own wake; the relay's wake (C6) in the
-  drawn sea.
+  drawn sea (the client's water has it since 2026-12-06; the drawn sea does not draw it).
 
 **Open:**
 
@@ -2156,10 +2210,10 @@ the rest.
 |---|---|---|---|
 | OW7e | **Built** (2026-12-03). **The host's world is a local holon.** The runtime's main world in a server-role holon whether or not a worker steps it; participants and the document's spawns in it; a server pump that publishes intents and poses without advancing (the holon's owner advances it). Test: the same poses as today's frame-thread follow, bit for bit, through a restart; a participant walks. | M | |
 | OW7f | **Built** (2026-12-04). **Walking without a relay.** Keys, intent, camera and avatar drawing out of `ConferenceSession`, so a relay-less arigl walks, wades and swims its user in the local holon; `room_view` draws markers and entities without realizing a room scene the document already has. | L | OW7e |
-| OW7g | **`scenes:` worlds in holons of their own.** One holon (and, threaded, one worker and lock) per world, restart per scene. | M | OW7e |
-| OW7h | **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
-| OW7i | **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
-| OW7j | **Record and replay on the holon world.** Input traces, a state hash, restore and seek, in place of sim_world's `nav_trace_*`. The scrub page's cached run logs come from `Cars`, so they are made again; their 82-logs-identical check does not carry over. | L | OW7h |
+| OW7g | **Built** (2026-12-05). **`scenes:` worlds in holons of their own.** One holon (and, threaded, one worker and lock) per world, restart per scene. | M | OW7e |
+| OW7h | **Built** (2026-12-04). **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
+| OW7i | **Built** (2026-12-07, in three parts: (a) a policy, telemetry and rays per entity; (b) collision groups; (c) an archetype's navigator settings). **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
+| OW7j | **In progress** (2026-12-06, in parts: (a) record and replay, built; (b) restore and keyframed seek; (c) what the run logs read per entity). **Record and replay on the holon world.** Input traces, a state hash, restore and seek, in place of sim_world's `nav_trace_*`. The scrub page's cached run logs come from `Cars`, so they are made again; their 82-logs-identical check does not carry over. | L | OW7h |
 | OW7k | **cars.py's own world retired.** CoPH over entities; `Cars`, `World`'s physics role, the world builders (`make_world`, `world_from_data`, `world_from_generated`, `flat_world`, `_rasterize`) and its own drawing deleted. `CarsState`, `CarsLog`, the rasters and the panels stay. | M | OW7i, OW7j |
 | ports | **The demos on it** (outside libcvc). GRL-SNAM: vehicle archetypes in live, fleet and scrub; `HostCars` for `Cars`; the torch squad as pose entities; `SimPacer` and the frame-locked ticks gone; traces on the world's. grl-snam-dbg: the convoy in `arisrvx`'s own holon through `WorldEntities`, its comm force as a force. | L | OW7k |
 
@@ -2227,6 +2281,200 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
   user's name over them; a worker made again (`set_world_thread` switched, rare) starts the user
   at a spawn again. Two AriRuntimes framing in turn in one process crash, with or without a world
   (seen while testing this; not from it).
+
+- **As built (OW7h, Python on the local holon; 2026-12-04).**
+  - **A headless runtime's world in a holon.** `AppRuntime::set_world_holon(none | frame | thread)`:
+    the world it runs itself (no adapter) in a `world_worker` of its own, made at the end of a
+    drain that followed it (so it is anchored on the clock), stepped in `drain()` where `follow()`
+    was (`frame`) or on its own thread between drains (`thread`; `drain()` holds the world from
+    `drain_begin()` to the end of `drain_end()`, and a thread fallen behind holds the clock).
+    `none`, the default, keeps the C++ hosts as they were: the gym and arisrv's server document have
+    holons of their own, and the terminal hosts follow. pycvc's `AriApp` asks for `frame`.
+    One difference from following, as the drawn host's holon already had: a restart anchors the
+    world at once, so the restart's first frame runs its quanta.
+  - **The world lock, for hosts.** `AppRuntime::running_worker()` (its own holon, else its
+    adapter's, `SceneAdapter::scene_worker`) and `AppRuntime::lock_world()`. A thread that holds
+    the world may take it again (`world_worker::frame_lock` counts its holds), so a host function
+    inside a frame that holds the world reaches it. `restart_world()` holds it.
+  - **Python.** `AriApp.set_world_thread`, and on it and on the drawn `pycvc_gl.AriRuntime` (whose
+    `set_world_thread` was already bound): `world_holon()` ("thread", "frame" or ""),
+    `world_tick()`, `wait_world(timeout)`. `pycvc.ari.Host(world_thread=)`, `Host.world_holon`,
+    `Host.world_tick`, `Host.wait_world()`. Every `WorldEntities` call holds the world while it
+    reaches it, and lets the GIL go while it waits, so a frame that holds the world and calls into
+    Python goes on.
+  - **`HostCars`** waits for the world to reach the host's tick before each read and each command,
+    so a command lands at the tick the host has reached and a state is one tick's, whichever
+    thread steps the world.
+  - **Telemetry where a world stopped.** A deferred world (in a holon, drawn or headless) now writes
+    the telemetry of where it stopped once when its host's clock holds, as `follow()` does
+    (`SceneWorld::publish_due`), after the steps a holon's thread ran since the last call.
+  - **Tests.** `AriadneWorldWorker.AHeadlessRuntimeStepsItsWorldInAHolonOfItsOwn`: 28 vehicles
+    (24 kinematic, 4 Jolt) through a restart, followed, in the runtime's holon each drain and on
+    its thread, with only the runtime's own calls: the same poses bit for bit, the same keys and
+    stats, 40 frames of quanta stepped. `AHostThreadMayHoldTheWorldTwice`: a nested hold goes on at
+    once, and the worker and another thread wait for the outer one. `test_pycvc_gl_host_cars`: the
+    host's world in its holon each frame, the frames' quanta on its tick, and the same cars, run
+    each frame and on the holon's thread, bit for bit (positions, headings, speeds, steering,
+    goals).
+
+  Not yet: participants for Python (people walking in an `AriApp`'s world, as `WorldGym(people=)`
+  has); the mounted documents' worlds (OW7g's).
+
+- **As built (OW7g, `scenes:` and mounted worlds in holons of their own; 2026-12-05).**
+  - **Drawn.** Every world the drawn host draws is in a local holon of its own, made as the main
+    scene's is (OW7e) at a frame's start, in the same mode, on the clock it follows: the main
+    scene's, each `scenes:` entry's, and each mounted document's scene's and its `scenes:`', each
+    on its mount's own clock (`RealizedScene::scene_world_clock`). With `set_world_thread`, each
+    world has a thread of its own. `frame()` holds every world from its start to its end (the main
+    scene's first), so each worker steps while the frame renders. A worker whose step threw goes
+    and its scene's physics stops, the others go on. `AriRuntime::scene_worker(mount, id)` is the
+    holon of a world other than the main scene's.
+  - **Headless.** The worlds of the mounted scenes a headless runtime runs itself (no adapter draws
+    them) are in holons of their own in its `set_world_holon` mode, each on its mount's clock, made
+    after a drain that followed it, stepped in `drain()` or on its own thread between drains, and
+    held by `drain()` as its own world is. `AppRuntime::mount_world(sub)` and `mount_worker(sub)`.
+  - **Restart per scene.** `sim.restart` rebuilds the main scene's world and the document's
+    `scenes:` worlds, which run on the clock it sends back to tick 0, each in its own holon under
+    its own lock. A mount's worlds run on the mount's own clock and go on (restarting the
+    application rebuilds them).
+  - **Tests.** `AriadneMounts.AHeadlessRuntimeStepsAMountedWorldInAHolonOfItsOwn`: 15 vehicles
+    (12 kinematic, 3 Jolt) in a mounted document's world, followed, in a holon each drain and on
+    its thread: the same poses bit for bit, the same keys at its sub-prefix, 20 frames of quanta.
+    `cvcgl_scene_holons`: a crate falling in the main scene, a `scenes:` entry and a mounted
+    document, three holons on the frame's thread and on threads of their own; the document's two
+    fall alike bit for bit, through a restart, while the mount's falls on at its own clock's tick.
+
+  Found: a document's `scenes:` entry with physics or animations drives the document's clock as
+  the main scene does, so with both the clock runs twice a frame (120 ticks in 15 frames at 30
+  fps where it should run 60). A mounted scene's `scenes:` don't (they leave their mount's scene
+  to drive it); a `scenes:` entry that shares a clock would need to follow it instead, so its
+  animations still step. Not changed here.
+
+  Fixed after OW7g: one scene drives a clock and the others on it follow it
+  (`RealizedScene::follow_clock`). The document's main scene drives its clock when it runs on it,
+  else the first `scenes:` entry that does (a `scenes:`-only document); a mounted scene drives its
+  mount's clock for its `scenes:`. A follower's step is the quanta the clock ran since its last
+  frame and the clock's banked fraction, so its physics and animations step once a tick.
+  `cvcgl_scene_holons` checks 60 ticks in 15 frames, and a `scenes:` entry's animation at the
+  clock's rate with the main scene or another entry driving.
+
+- **As built (OW7i (a), an entity's policy, drive and rays; 2026-12-06).** What the demo ports
+  read and set per vehicle on today's `nav_sim_world` (a survey of GRL-SNAM's live, scrub, fleet
+  and coph_cars and grl-snam-dbg's convoy, on their `origin/main` of 2026-12-05), on an entity.
+  - **A policy of its own after its spawn.** `WorldVehicles::set_policy(id, policy, sha256)`: a
+    `.cvcnav` (checked against its sha256 when one is given, loaded once per hash and shared)
+    from the entity's next tick, as `nav_sim_world_set_policy` gives one to a vehicle; "" its
+    fleet's again, else the built-in net. Refused, saying why, for an id that is no nav@1 entity
+    or a policy that cannot be loaded or run; the entity keeps the one it had. `policy_of(id)`:
+    the one it was given and the key its navigator drives it with (`nav_sim_world_policy_of`). A
+    spawn's (`entity_spec::policy`, which the world already took) from Python too.
+  - **Its navigator's drive.** `WorldVehicles::drive_telemetry(id)`: the whole
+    `cvc::nav::drive_telemetry` of its last tick (the coefficients, the barrier's clearance, the
+    U_nav terms and the tick's work against them) while the navigators keep it
+    (`set_drive_telemetry`), as `nav_sim_world_drive_telemetry` gives a vehicle's.
+  - **Rays on the world's grid.** `WorldVehicles::rays(count, range, fov, ids)`: each placed
+    entity's ranges to the first blocked sample of the grid, as `Cars`'s and the gym's
+    observation cast them (`grid_ray_range`, which the gym now calls too: its ranges are the
+    same bits).
+  - **Python.** `WorldEntities.spawn(policy=, sha256=)`, `set_policy`, `policy`,
+    `set_drive_telemetry`, `drive_telemetry()` (a dict of (N,) arrays named as
+    `nav_sim_world_drive_telemetry`'s, with the entities' `id`) and `rays(count=16, range=60,
+    fov=2 pi, ids=None)` (`id`, `angles`, `ranges` (N, count), `range`).
+  - **Tests.** `AriadneWorldVehicles.AnEntityTakesAPolicyAndReportsItsDriveAndRays`: a `.cvcnav`
+    given after the spawn and at it, a sha256 it isn't refused, back to the fleet's; the drive
+    as `plants()` reports it; rays equal to `grid_ray_range`'s from the gym's angles, and a
+    narrow fan. `test_pycvc_world_entities`: the Python calls and their refusals.
+
+  Not yet (OW7i (b), (c)): collision groups (the live and scrub arms are worlds of their own
+  today, drawn as ghosts; in one world they must neither touch nor steer around each other); an
+  archetype's own navigator settings (reach, sense rays) and plant settings. Not asked for by the
+  ports and left: the belief planes per entity (`nav_sim_world_belief_occ`, fleet's panels),
+  `nav_stats`' per-vehicle books, `override` and `retarget` beyond `set_intent` and `set_goal`.
+
+- **As built (OW7i (b), collision groups; 2026-12-06).** Training arms share one world (settled
+  2026-12-03): the live and scrub arms, worlds of their own today drawn as each other's ghosts, are
+  entities in collision groups of their own.
+  - **Physics.** `physics::world::set_collision_group(body, group)` (0 none) and
+    `collision_group(body)`: two bodies in different groups, neither none, make no contact; a body
+    in a group meets those in none (the ground, the scene's bodies) and its own. The Jolt backend
+    filters with a `JPH::GroupFilter` on the grouped bodies, and a vehicle's wheel tester finds
+    no ground on a body its chassis's group doesn't meet, so two arms' Humvees started in the
+    same place each stand on the ground, not on the other. Like `set_body`'s settings, not part of
+    `save()`.
+  - **Entities.** `entity_spec::collision_group`, at the spawn: the entity's chassis goes in its
+    group as it is placed (and again after a restart); each group has navigators of its own (its
+    group is a part of the navigator's key, `<plant>[/<fleet>]~<group>`), and an entity in
+    another group is none of a navigator's foreign agents, so they don't steer around each other;
+    kinematic boxes in two groups don't touch. The world's bodies, the people and the entities in
+    no group meet every entity.
+  - **Python.** `WorldEntities.spawn(collision_group=)`; `list()` gives each entity's.
+  - **Tests.** `AriadneWorldVehicles.EntitiesInOtherCollisionGroupsNeitherTouchNorSteerAround`:
+    Jolt Humvees overlapping side by side stay where they were put, both on the ground, in two
+    groups, and push apart in one; kinematic boxes overlapping touch only in one group (or with
+    one in none); nav@1 vehicles head on drive straight through each other in two groups (under
+    0.1 m off their line) and steer around each other in one.
+
+  Not yet: a document's `start:` entries in groups (the hosts spawn arms; a fleet's own
+  `collide:` keeps a fleet's vehicles apart), and changing an entity's group after its spawn.
+
+- **As built (OW7i (c), an archetype's navigator settings; 2026-12-06).** The demos keep one set
+  of navigator settings per vehicle type (coph_cars sets a RoboRacer's arrival radius; the squad
+  asks for sensors per agent, which the native world refuses). The plant and the body were an
+  archetype's already (`plant:`, `vehicle:` and its overrides, each entity's own envelope in its
+  navigator's columns); now its navigator's settings are too.
+  - **`nav:` on an archetype** (`vehicle_nav`): `goal_radius` (m), `rays`, `range` (m), `fov`
+    (degrees) and `sense_every`, each the world's when not given. Its vehicles have navigators of
+    their own (the archetype is a part of the navigator's key, `<plant>[/<fleet>]@<archetype>`,
+    before a collision group's `~<group>`), made with them: the arrival radius, and the sense
+    rays, range, field of view and rate under fog. An entity has arrived (`reached`, its `reach`)
+    by its archetype's radius.
+  - **Tests.** `AriadneWorldVehicles.AnArchetypeHasNavigatorSettingsOfItsOwn`: the block parsed,
+    and refused when wrong; a scout's navigator its own beside the Humvee's on the world's; the
+    scout arrives 12 m from its goal, farther out than the Humvee may.
+
+  Not yet: the settings per entity (a spawn's own, as `Cars`' per-agent overrides would be:
+  each one a navigator of its own), and the drive's other knobs (separation, min_gap) per
+  archetype.
+
+- **As built (OW7j (a), record and replay on the holon world; 2026-12-06).** A survey of what the
+  ports use (GRL-SNAM origin/main 9624728: only `live` records, through `_trace.py`'s Recorder and
+  Player over `nav_trace_*`; scrub reads cached run logs and never steps a world on a seek) and of
+  what libcvc has (`input_trace`'s recorder and player, `physics::world::save`/`restore`/
+  `state_hash`; nothing that saves or hashes a SceneWorld, its entities or its navigators) put
+  the record and the replay first, `cvc/ariadne/world_trace.h` (docs/INPUT_TRACE.md, "A
+  document's world").
+  - **A world trace.** `world_trace_header(runtime)` describes the world after the runtime's
+    first drain anchors it at tick 0: `cvc.ariadne.world/v1`, the document's path and sha256,
+    the prefix, and the entities the document made as the agents. Refused, saying why: no
+    document or world, a world not anchored or past tick 0, a world on a worker's thread (its
+    tick lags the recorder's clock).
+  - **The entities' verbs as events.** `trace_spawn` (the whole `entity_spec` and the id it
+    got), `trace_despawn`, `trace_set_intent`, `trace_clear_intent`, `trace_set_goal`,
+    `trace_set_policy`, `trace_set_pose`, `trace_command`, `trace_set_wander`: applied, and
+    recorded at the clock's tick when they took, as nav's `trace_retarget` is.
+    `apply_world_trace_event` plays one; a spawn that comes out with another id is refused. The
+    recorder watches no keys: the world's keys are its outputs.
+  - **A state hash.** `world_state_hash(world)`: the physics world's tick and `state_hash`, and
+    each entity's pose, speed, velocity, steering, goal, reached flag, command and intent, by id.
+  - **The replay.** `replay_world_trace(app, trace)` loads the document again at the header's
+    prefix (refusing one whose sha256 changed), checks its entities are the header's, anchors it
+    at the start tick and plays the trace quantum by quantum, comparing hashes; another policy
+    per entity (`policy_files`) for the departure test. A seek backwards loads the document
+    again, in process: a world's `restart()` keeps the entities a host spawned, so it can't.
+  - **Python.** `WorldEntities.record(rec)` records its verbs; `AriApp.world_trace_header`,
+    `world_state_hash`, `apply_trace_event`; `pycvc.world_trace_replay(app, trace, ...)`.
+  - **Tests.** `AriadneWorldTrace.AHostsRunReplaysTickForTickAndAChangeDiverges`: a host's run
+    (kinematic and Jolt entities, goals, a push, a goal moved, wander off) replays in a fresh app
+    with every check matching (21, the last at the end's tick), from memory and from its text;
+    recorded in a holon on the frame's thread and replayed with none, the same; a goal moved
+    half a metre departs at the first check after it; a changed document, a nav trace and a
+    host's entity made before recording are refused. `test_pycvc_world_trace`: the same from
+    Python, where a check made after a verb at its tick showed why a host checks before them.
+
+  Not yet: OW7j (b), restore and seek (a world snapshot: the physics world's save plus the
+  entities, their navigators and draws, so a seek needn't replay from tick 0); OW7j (c), what
+  the run logs read per entity per tick (`tick_arms`' drive telemetry, books and `nav_stats`).
+  The spawn's record holds the entity's collision group (OW7i (b)) too.
 
 **Open:**
 

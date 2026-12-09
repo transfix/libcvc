@@ -245,6 +245,20 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::secondary_params's widgets with no window: include it in a window"
     args: { keys: "secondary_structures" }
+  - component: surface_curation_panel
+    file: surface_curation_panel.ari
+    unit: surface_curation_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::surface_curation_params as a window"
+    args: { keys: "surface_curation", title: "Surface curation", id: surface_curation_panel }
+  - component: surface_curation_params
+    file: surface_curation_panel.ari
+    unit: surface_curation_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::surface_curation_params's widgets with no window: include it in a window"
+    args: { keys: "surface_curation" }
   - component: material_classes_panel
     file: material_classes_panel.ari
     unit: material_classes_panel
@@ -350,6 +364,48 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::mol::ses_params's widgets with no window: include it in a window"
     args: { keys: "mol_ses" }
+  - component: mol_surface_panel
+    file: mol_surface_panel.ari
+    unit: mol_surface_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::surface_params as a window"
+    args: { keys: "mol_surface", title: "Molecular surface", id: mol_surface_panel }
+  - component: mol_surface_params
+    file: mol_surface_panel.ari
+    unit: mol_surface_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::surface_params's widgets with no window: include it in a window"
+    args: { keys: "mol_surface" }
+  - component: mol_skin_panel
+    file: mol_skin_panel.ari
+    unit: mol_skin_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::skin_params as a window"
+    args: { keys: "mol_skin", title: "Skin points from a surface", id: mol_skin_panel }
+  - component: mol_skin_params
+    file: mol_skin_panel.ari
+    unit: mol_skin_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::skin_params's widgets with no window: include it in a window"
+    args: { keys: "mol_skin" }
+  - component: mol_populate_panel
+    file: mol_populate_panel.ari
+    unit: mol_populate_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::populate_params as a window"
+    args: { keys: "mol_populate", title: "Skin points on a grid", id: mol_populate_panel }
+  - component: mol_populate_params
+    file: mol_populate_panel.ari
+    unit: mol_populate_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::mol::populate_params's widgets with no window: include it in a window"
+    args: { keys: "mol_populate" }
   - component: mol_f2d_panel
     file: mol_f2d_panel.ari
     unit: mol_f2d_panel

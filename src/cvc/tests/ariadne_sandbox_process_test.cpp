@@ -21,6 +21,8 @@
 // from a thread that then ends, pings it, prints its own pid and the child's, and waits to be
 // killed.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -899,9 +901,9 @@ struct OwnProcessShell : ::testing::Test {
   ShellBackend be;
   std::unique_ptr<ca::AppRuntime> art;
   void SetUp() override {
-    dir = fs::temp_directory_path() /
-          ("ari_sandbox_shell_" +
-           std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
+    dir = cvc_test::own_temp_path(
+        "ari_sandbox_shell_" +
+        std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
     fs::remove_all(dir);
     fs::create_directories(dir);
   }
@@ -1073,6 +1075,8 @@ TEST_F(OwnProcessShell, ItOpensOnceItsProcessAnswers) {
   EXPECT_TRUE(key("boxed", "ran").empty());
   ASSERT_TRUE(process("boxed"));
   ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
+  // Its init: ran in its process, which sends a program's writes before its end, and the shell
+  // applies them before it takes the end that opens it: what init: wrote is here when it opens.
   EXPECT_EQ(key("boxed", "ran"), "1");
   const auto p = process("boxed");
   ASSERT_TRUE(p);
@@ -1193,9 +1197,11 @@ TEST_F(OwnProcessShell, UnderParallelActionsACrashQuitAndTheTeardownStillEndItsP
   const std::string ticks = key("alpha", "ticks");
   pump_for(300ms);
   EXPECT_EQ(key("alpha", "ticks"), ticks) << "its programs stopped with it";
+  // Its on_tick: runs in its process (SH17c), whose writes reach the shell's copy when they come:
+  // waited for, not a fixed time.
   const std::string beta_ticks = key("beta", "ticks");
-  pump_for(300ms);
-  EXPECT_NE(key("beta", "ticks"), beta_ticks) << "the other application runs on";
+  EXPECT_TRUE(pump_until([&] { return key("beta", "ticks") != beta_ticks; }, 10000))
+      << "the other application runs on";
   // Quit ends Beta's process; opening it again starts another, and it runs once that answers.
   const auto beta = process("beta");
   click_menu("Quit Beta");
@@ -1206,9 +1212,10 @@ TEST_F(OwnProcessShell, UnderParallelActionsACrashQuitAndTheTeardownStillEndItsP
     return status("beta") == "open" && process("beta") && process("beta") != beta &&
            process("beta")->state() == ca::SandboxState::running && be.toggles["Beta"];
   })) << status("beta");
+  // A new process starts its on_tick: after its init:, and its first ticks can take longer than a
+  // frame or two on a busy machine (0.3-0.7 s seen here under the parallel actions).
   const std::string again = key("beta", "ticks");
-  pump_for(300ms);
-  EXPECT_NE(key("beta", "ticks"), again) << "it runs again";
+  EXPECT_TRUE(pump_until([&] { return key("beta", "ticks") != again; }, 10000)) << "it runs again";
   // The teardown, with the action groups' kills: its processes closed and gone.
   const auto last = process("beta");
   const long long pid = last->os_pid();

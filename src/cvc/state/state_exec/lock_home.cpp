@@ -878,14 +878,54 @@ void lock_home::apply_relevel(int pid) {
 
 bool lock_home::holds_locks(const process &p) { return p.locks && !p.locks->holds.empty(); }
 
-// Stage 3 (S3-Q8): holders move only once the protocol's move is specified and model-checked
-// (S3c); until then a move refuses a holder, and the rekey a move's post would make is a stub.
-bool lock_home::moves_holders() const noexcept { return false; }
+// Stage 3 (S3-Q8; protocol 9): holders move, their records rekeyed in the post of the move.
+bool lock_home::moves_holders() const noexcept { return true; }
 
 bool lock_home::rekey_for_move(process &p, lock_home &to) {
-  (void)to;
-  assert(!holds_locks(p) && "lock_home::rekey_for_move: holders do not move before S3c");
-  return !holds_locks(p);
+  // Protocol 9.1: a source home action, run by the source's thread in its drain, inside
+  // post_adopt's critical section (both ingress mutexes held). It reads `to`'s id only and runs
+  // none of `to`'s actions, whose thread may be in one now (the home token, debug builds). The
+  // asserts: this home's token is this thread's, it is not inside one of `to`'s actions, and the
+  // process has left this home's table (the detach).
+  action a(*this);
+  if constexpr (kHomeToken)
+    assert(to.token_.load() != std::this_thread::get_id() &&
+           "lock_home::rekey_for_move: run as the target's action, not the source's");
+  assert(&to.table_ == &table_ && "lock_home::rekey_for_move: the homes have other managers");
+  assert(!ops_.find_process(p.pid) && "lock_home::rekey_for_move: before the source's detach");
+  if (!holds_locks(p))
+    return true; // no record to rekey (the scheduler asks for holders only)
+  assert(!p.locks->ticket && !p.lock_waiting && "lock_home::rekey_for_move: a waiter moves");
+  lock_notes notes;
+  // Protocol 4.16: refused, changing nothing, when `to` is no longer attached; the post is then
+  // refused and the process goes back here with its record. The destructor's order makes that
+  // unreachable while every target is a group of the source's spawn set (protocol 9.3): a group
+  // leaves the router, under the ingress mutex this post holds, before its scheduler's destructor
+  // resets its home, so the post's open test refuses first; group 0, destroyed without leaving
+  // the router first, is never a target. The manager's own refusal stays.
+  // A throw from the table's move (an allocation, or a lock_violation: a requirement broken, or
+  // one self_check found) changed nothing (its strong guarantee), and is a refusal too (R3a F3):
+  // the post's refusal then undoes its moved-to entry and the target's arriving row, which a
+  // throw out of here would leave behind. A lock_violation is kept for check_quiescent to report.
+  try {
+    if (!table_.move(pid_of(p), to.id_, notes, mgr_->test_hooks()))
+      return false;
+  } catch (const lock_violation &) {
+    if (!move_fault_)
+      move_fault_ = std::current_exception();
+    return false;
+  } catch (...) {
+    return false;
+  }
+  // The mirror names no home (hold ids and their nodes): from here the process's key is (to, pid),
+  // which `to`'s pid_of gives it once adopted. The note is the hint to `to`'s port (4.14, this home
+  // the caller); a failed post loses only a hint (the adopt re-reads, 9.2), and no throw may leave
+  // once the record has moved (the post would put the process back here).
+  try {
+    deliver_op(notes);
+  } catch (...) {
+  }
+  return true;
 }
 
 std::string lock_home::show(std::string_view abs, std::string_view root) {
@@ -924,6 +964,8 @@ std::string lock_home::waiting_key(const process &p) {
 
 void lock_home::check_quiescent() const {
   action a(*this);
+  if (move_fault_) // a move's rekey refused on a violation (rekey_for_move)
+    std::rethrow_exception(move_fault_);
   const auto fail = [](const char *inv, const std::string &what) {
     throw lock_violation(inv, what);
   };

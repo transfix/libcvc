@@ -21,6 +21,8 @@
 //     buses), written as a cvc-ph-system/1 file, against a fine-step RK4 reference;
 //   - the incidence pairing's signs, rewiring, malformed specs and files.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
@@ -600,7 +602,7 @@ TEST(PhCompose, FilesReportWhatIsWrong) {
 }
 
 TEST(PhCompose, ASystemRoundTripsThroughFiles) {
-  const fs::path dir = fs::temp_directory_path() / "ph_compose_test";
+  const cvc_test::TempPath dir("ph_compose_test");
   fs::create_directories(dir);
   pt::ptree sys;
   {

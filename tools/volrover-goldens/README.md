@@ -13,7 +13,7 @@ those outputs reproducibly:
    tests read them.
 
 GPL code may be built here, and only here. The libraries that need CGAL (Skeletonization,
-SecondaryStructures, ContourTiler, PocketTunnel, TightCocone) build against a CGAL where CMake finds it (cvcpkg's, in CI). Nothing built here is linked into
+SecondaryStructures, ContourTiler, PocketTunnel, TightCocone, Curation) build against a CGAL where CMake finds it (cvcpkg's, in CI). Nothing built here is linked into
 libcvc, cvcGL or pycvc, and nothing here is installed or packaged.
 
 ```bash
@@ -469,3 +469,60 @@ There the legacy's robust cases change from run to run: its heap orders the cell
 time, and five runs on `noisy_sphere` gave two surfaces 162 triangles apart. Linux's `noisy_sphere`
 is 162 triangles from the first Windows golden, which the port was within 8 triangles of; it shares
 3,321 of Linux's 3,486 (95%). The non-robust cases came out the same every run on both.
+
+## Curation
+
+Curation is `src/Curation`, VolumeRover2's Tools > Surface Curation: Tight Cocone, the pockets,
+tunnels and voids by the stable manifolds of the distance function's maxima, merged by a merge
+ratio, and all but the largest few filled (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §2.4, V2).
+It needs CGAL, as PocketTunnel does (`--libs curation` builds it alone); volrover's CI builds with
+`DISABLE_CGAL`, so this is its first build in years.
+
+- **What is built:** every legacy source, two of them from patched copies in the build tree (a
+  patch that does not apply fails the configure):
+  - **`tcocone.cpp`** is Skeletonization's, with the same two `CGAL_assertion()`s whose
+    `has_vertex()` calls fill the indices the code then uses: plain calls, as the port makes them;
+  - **`main.cpp`** (where `curate()` is) calls the driver's `curation_driver_report()` after
+    `detect_handle()` and `curation_driver_curated()` after `curate_tr()`. `curate()` keeps its
+    triangulation and clusters in locals; the hooks read them, and change nothing.
+- **What is shimmed:** `shim/cvcraw_geometry/cvcgeom.h`, as for PocketTunnel.
+- **Inputs:** `inputs/curation/<case>.json` names one of PocketTunnel's inputs and `curate()`'s
+  parameters (`mr`, `keep_pockets_count`, `keep_tunnels_count`; Curation.h's defaults are 9999, 3 and
+  3). `curation_driver.cpp` passes the points alone: `curate()` reads a mesh's triangles only for an
+  alignment and vertex normals nothing after uses, and its reader's edge lookups sit in `assert()`s
+  that a release build compiles out, leaving their indices at -1.
+- **Goldens:** for each case, in `src/cvc/tests/data/volrover-goldens/curation/`:
+  - `<case>.cur.txt`: every cluster outside the surface (kind, mouths, volume, cells, maxima, and
+    whether `curate_tr` kept or filled it), the geometry `curate()` returned (its points and
+    triangles), and Tight Cocone's marking; `curation_driver.cpp` gives the format;
+  - `<case>.json`: the counts, the volrover commit, the platform and the SHA-256.
+
+  `--check` compares a remade `.cur.txt` by content: the triangles as a set by their corners'
+  coordinates, volumes to within 1e-9.
+
+| Case | Input | Parameters | What it covers |
+|---|---|---|---|
+| `tunnel_kept` | `pockettunnel/tunnel` | 9999, 3, 3 | the defaults: the tunnel kept |
+| `tunnel_filled` | `pockettunnel/tunnel` | 9999, 0, 0 | every feature filled: a closed ball |
+| `pocket_filled` | `pockettunnel/pocket` | 9999, 0, 3 | the pocket filled |
+| `three_chambers` | `pockettunnel/three_chambers` | 9999, 1, 0 | the larger pocket kept, the tunnel and the smaller pocket filled |
+| `three_chambers_mr` | `pockettunnel/three_chambers` | 2, 1, 1 | a merge ratio that keeps neighbours apart: eight features, four of them voids |
+| `1grl` | `pockettunnel/1grl` | 9999, 1, 1 | PDB 1GRL's surface: the largest pocket and the tunnel kept, seven filled |
+
+`surface_curation_test` compares the port with these goldens at two levels:
+- **after Tight Cocone** (`MatchesTheLegacyLibraryAfterTightCocone`): given the legacy marking
+  (`../../src/cvc/geometry/curation/surface_curation_marked.h`), the port's own stages make every
+  feature with the same kind, mouths, cells, maxima and kept flag, volumes to 1e-12, and the same
+  curated surface triangle for triangle, on the five cases at the merge ratio 9999. On
+  `three_chambers_mr` a cell that flows into two maxima joins the one that grows first, in CGAL's
+  cell order in the legacy and tet_complex's in the port, and the merge ratio keeps those maxima's
+  clusters apart, so a few cells move between neighbouring features: every feature keeps its kind,
+  mouths, maxima and kept flag, its cells within 1% and its volume within 0.3%. At 9999 every
+  touching pair merges, so that order changes nothing (PocketTunnel's A/B found the same);
+- **end to end** (`MatchesTheLegacyLibrary`): Tight Cocone's own marking differs by the same cell
+  order on some cases (PocketTunnel's README section says where); every feature of more than a
+  hundred cells keeps its kind, mouths and kept flag, its cells and volume within 5%, and the curated
+  surfaces enclose the same volume within 2%.
+
+**Platforms:** the goldens were first made on Windows with MSVC 2022 and CGAL 6.0.1; the committed
+ones are CI's check's on ubuntu-24.04 with GCC, as for the other CGAL libraries.

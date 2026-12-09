@@ -1,9 +1,9 @@
 schema_version: 1
 recipe:
   name: arigl-web
-  upstream_version: "4.0.12"
+  upstream_version: "4.0.15"
   # Bumped 1 -> 2: the contour tiler (cvc::planar's clipper2, cdt and shewchuk-predicates).
-  # Reset to 1 for the 4.0.12 upstream version: a version bump restarts cvc_revision.
+  # Reset to 1 for the 4.0.15 upstream version: a version bump restarts cvc_revision.
   cvc_revision: 1
   maintainer: "cvcpkg group"
   maintainer_email: "info@cvcpkg.org"
@@ -62,13 +62,13 @@ depends:
     - name: ftxui
     - name: tvision
       platforms: [wasm]
-    # xterm.js and its fit, WebGL and image addons (cvcpkg's xterm-js, xterm-js-addon-fit,
-    # xterm-js-addon-webgl and xterm-js-addon-image, noarch, share/xterm.js/), which the ari pages
-    # serve beside them, are not listed: a wasm resolve is static, and cvcpkg (2.5.8) matches no
-    # static request to their noarch shared bundles. Install them into the deps prefix beside this
-    # list:
+    # xterm.js and its fit, WebGL, image and Unicode 11 addons (cvcpkg's xterm-js,
+    # xterm-js-addon-fit, xterm-js-addon-webgl, xterm-js-addon-image and xterm-js-addon-unicode11,
+    # noarch, share/xterm.js/), which the ari pages serve beside them, are not listed: a wasm resolve
+    # is static, and cvcpkg (2.5.8) matches no static request to their noarch shared bundles.
+    # Install them into the deps prefix beside this list:
     #   cvcpkg install xterm-js xterm-js-addon-fit xterm-js-addon-webgl xterm-js-addon-image \
-    #     --platform any --prefix <deps>
+    #     xterm-js-addon-unicode11 --platform any --prefix <deps>
     # src/ari/CMakeLists.txt takes them from there; without them it downloads the same pinned npm
     # packages.
     # cvcGL's conference video (mjpeg).

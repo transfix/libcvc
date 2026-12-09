@@ -26,7 +26,10 @@
 // %include'd from pycvc.i after pycvc_exec.h. NOTE: a SWIG interface file — do NOT run clang-format.
 %{
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/holon.h> // world_tick: the local holon (OW7h)
+#include <cvc/ariadne/world_trace.h> // OW7j: the entities' verbs recorded, a world trace
 #include <cvc/ariadne/world_vehicles.h>
+#include <cvc/core/input_trace.h>
 #include <cvc/nav/world_grid.h>
 #include <cvc/world/world_geometry.h>
 #include <cmath>
@@ -93,6 +96,8 @@ host_function make_host_function(const std::string &name, PyObject *fn, bool is_
 // the running world again on each call, so it follows a reload. list(), spawn() and despawn() run
 // on the thread that drains the runtime (a frame hook, a host function); set_intent(), intent(),
 // clear_intent(), set_pose(), set_poses() and pose() from any thread while the document is loaded.
+// Each call holds the world (AppRuntime::lock_world) while it reaches it, so a holon's thread
+// (set_world_thread) steps it between calls, never during one (OW7h).
 // Without a world with vehicles, list() is empty and the rest return False / 0 / None.
 class WorldEntities {
 public:
@@ -101,7 +106,17 @@ public:
     if (!app_ || !rt_)
       throw std::invalid_argument("pycvc.WorldEntities: no app or no runtime");
   }
-  bool available() const { return vehicles() != nullptr; }
+  bool available() const {
+    const auto held = hold();
+    return vehicles() != nullptr;
+  }
+  // OW7j: record the verbs below that take (spawn, despawn, set_intent, clear_intent, set_pose,
+  // set_poses, set_goal, set_wander, set_policy) as a world trace's events, on `recorder`
+  // (pycvc.input_trace_recorder over the app's world clock, started with
+  // AriApp.world_trace_header()); None stops. The recorder must outlive the recording (the
+  // binding keeps it alive).
+  void record(cvc::input_trace_recorder *recorder) { rec_ = recorder; }
+  bool recording() const { return rec_ != nullptr; }
 
   // One dict per entity: id, name, archetype, team, controller, plant, placed, x, y, z, yaw, speed,
   // power_kw, energy_wh, distance, gear, the command its plant took (steer, accel) and its intent;
@@ -110,6 +125,7 @@ public:
   // wheelbase (m), max_steer (rad), max_accel, max_decel (m/s^2), max_speed (m/s), and its wading
   // (pycvc.wading_desc.as_dict's form: enabled, fording_depth (m), ...).
   PyObject *list() const {
+    const auto held = hold();
     PyObject *out = PyList_New(0);
     if (!out)
       return nullptr;
@@ -120,6 +136,7 @@ public:
         put(d, "name", PyUnicode_FromString(e.spec.name.c_str()));
         put(d, "archetype", PyUnicode_FromString(e.spec.archetype.c_str()));
         put(d, "team", PyLong_FromLong(e.spec.team));
+        put(d, "collision_group", PyLong_FromUnsignedLong(e.spec.collision_group));
         put(d, "controller", PyUnicode_FromString(e.spec.controller.c_str()));
         put(d, "plant", PyUnicode_FromString(e.plant.c_str()));
         put(d, "placed", PyBool_FromLong(e.placed ? 1 : 0));
@@ -177,10 +194,17 @@ public:
     return out;
   }
   // A spawn (entity_spec): its id, or 0 when it was refused (why() says why). `at` is None (a
-  // spawn point, else a free point) or (x, y) / (x, y, yaw_degrees) in world metres.
+  // spawn point, else a free point) or (x, y) / (x, y, yaw_degrees) in world metres. `policy`
+  // (OW7i): its nav@1 policy, a .cvcnav path held to `sha256` when one is given ("" its fleet's,
+  // else the built-in net), as set_policy() gives one later. `collision_group` (OW7i): 0 none;
+  // entities in two different groups neither touch nor steer around each other (training arms
+  // in one world), and all meet the world and those in none.
   unsigned long long spawn(const std::string &archetype, const std::string &name = "",
                            const std::string &controller = "", int team = 0,
-                           PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0) {
+                           PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0,
+                           const std::string &policy = "", const std::string &sha256 = "",
+                           unsigned long collision_group = 0) {
+    const auto held = hold();
     why_.clear();
     cvc::ariadne::WorldVehicles *v = vehicles();
     if (!v) {
@@ -194,6 +218,12 @@ public:
     s.team = team;
     s.mass = mass;
     s.max_speed = max_speed;
+    if (collision_group > 0xFFFFFFFEul)
+      throw std::invalid_argument("pycvc.WorldEntities.spawn: collision_group must be below "
+                                  "4294967295");
+    s.collision_group = static_cast<std::uint32_t>(collision_group);
+    s.policy = policy;
+    s.policy_sha256 = policy.empty() ? std::string() : sha256;
     if (at && at != Py_None) {
       PyObject *seq = PySequence_Fast(at, "pycvc.WorldEntities.spawn: at must be (x, y[, yaw])");
       if (!seq)
@@ -215,12 +245,13 @@ public:
       if (n == 3)
         s.yaw = xyz[2] * 3.14159265358979323846 / 180.0;
     }
-    return v->spawn(s, &why_);
+    return cvc::ariadne::trace_spawn(*v, rec_, s, &why_);
   }
   std::string why() const { return why_; }
   bool despawn(unsigned long long id) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
-    return v && v->despawn(id);
+    return v && cvc::ariadne::trace_despawn(*v, rec_, id);
   }
   // An intent (entity_intent): `steer` (rad, + left) and `accel` (m/s^2) as the command, `mode`
   // "replace", "blend" (with `weight`) or "off" ("": replace when a steer or an accel is given,
@@ -228,6 +259,7 @@ public:
   bool set_intent(unsigned long long id, PyObject *steer = nullptr, PyObject *accel = nullptr,
                   const std::string &mode = "", double weight = 0.5, PyObject *force = nullptr,
                   bool force_steers = true) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     if (!v)
       return false;
@@ -259,15 +291,17 @@ public:
       }
     }
     in.force_steers = force_steers;
-    return v->set_intent(id, in);
+    return cvc::ariadne::trace_set_intent(*v, rec_, id, in);
   }
   PyObject *intent(unsigned long long id) const {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     return intent_dict(v ? v->intent(id) : cvc::ariadne::entity_intent{});
   }
   bool clear_intent(unsigned long long id) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
-    return v && v->clear_intent(id);
+    return v && cvc::ariadne::trace_clear_intent(*v, rec_, id);
   }
   // A `pose` entity's pose (entity_pose): (x, y) its chassis's centre in world metres, or its rear
   // axle with rear_axle=True; z None (standing on the ground) or metres; heading, pitch and roll in
@@ -278,6 +312,7 @@ public:
   bool set_pose(unsigned long long id, double x, double y, PyObject *z = nullptr,
                 double heading = 0.0, double pitch = 0.0, double roll = 0.0, double speed = 0.0,
                 double steer = 0.0, PyObject *t = nullptr, bool rear_axle = false) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     if (!v)
       return false;
@@ -296,13 +331,14 @@ public:
       if (!std::isfinite(u))
         throw std::invalid_argument("pycvc.WorldEntities.set_pose: x, y, the angles, speed and "
                                     "steer must be finite");
-    return v->set_pose(id, p);
+    return cvc::ariadne::trace_set_pose(*v, rec_, id, p);
   }
   // Many poses at once, under one lock: `ids` (N whole numbers) and `poses`, N rows of 2 to 9
   // numbers, x y [z heading pitch roll speed steer t] (NaN for z or t: not given; a short row
   // leaves the rest at set_pose's defaults), a numpy array or nested sequences. How many it took
   // (a row for an id that is not a `pose` entity, or with a number that is not finite, is left).
   unsigned long long set_poses(PyObject *ids, PyObject *poses, bool rear_axle = false) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     if (!v)
       return 0;
@@ -341,10 +377,17 @@ public:
     }
     Py_DECREF(ia);
     Py_DECREF(pa);
+    if (rec_) { // recorded one by one, each that took
+      unsigned long long took = 0;
+      for (const cvc::ariadne::entity_pose_update &u : batch)
+        took += cvc::ariadne::trace_set_pose(*v, rec_, u.id, u.pose) ? 1 : 0;
+      return took;
+    }
     return v->set_poses(batch);
   }
   // The pose last given to entity `id` (a dict as set_pose's arguments), or None.
   PyObject *pose(unsigned long long id) const {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     cvc::ariadne::entity_pose p;
     if (!v || !v->pose(id, p))
@@ -353,6 +396,7 @@ public:
   }
   // How far (m) a pose may be from the last for the entity to move there (farther: at once).
   bool set_pose_jump(double metres) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     if (!v)
       return false;
@@ -361,21 +405,141 @@ public:
   }
   // Entity `id`'s goal (world metres), which nav@1 drives to; False for an id that is not one.
   bool set_goal(unsigned long long id, double x, double y) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
-    return v && v->set_goal(id, x, y);
+    return v && cvc::ariadne::trace_set_goal(*v, rec_, id, x, y);
   }
   // Whether nav@1 draws another goal at each one it reaches (True by default); False holds them.
   bool set_wander(bool wander) {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     if (!v)
       return false;
-    v->set_wander(wander);
+    cvc::ariadne::trace_set_wander(*v, rec_, wander);
     return true;
+  }
+  // OW7i: entity `id`'s nav@1 policy from its next tick: a .cvcnav path, held to `sha256` (64 hex
+  // digits) when one is given; "" its fleet's again, else the built-in net. False when refused
+  // (why() says why: no such nav@1 entity, a policy that cannot be loaded or run here).
+  bool set_policy(unsigned long long id, const std::string &policy,
+                  const std::string &sha256 = "") {
+    const auto held = hold();
+    why_.clear();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    if (!v) {
+      why_ = "no world with vehicles";
+      return false;
+    }
+    return cvc::ariadne::trace_set_policy(*v, rec_, id, policy, sha256, &why_);
+  }
+  // Entity `id`'s policy: {"policy": the one it was given ("" its fleet's or the built-in net),
+  // "key": the one its navigator drives it with ("sha256:<hex>"; "" the built-in net, or not
+  // placed)}, or None for an id that is not an entity.
+  PyObject *policy(unsigned long long id) const {
+    const auto held = hold();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    std::string p, k;
+    if (!v || !v->policy_of(id, p, k))
+      Py_RETURN_NONE;
+    return Py_BuildValue("{s:s,s:s}", "policy", p.c_str(), "key", k.c_str());
+  }
+  // OW7i: whether the navigators keep their drive telemetry each tick (drive_telemetry()). Off by
+  // default; the drive steers the same either way. False without a world with vehicles.
+  bool set_drive_telemetry(bool on) {
+    const auto held = hold();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    if (!v)
+      return false;
+    v->set_drive_telemetry(on);
+    return true;
+  }
+  // OW7i: the navigators' drive on their last tick, for each entity a navigator drives, while
+  // they keep it (set_drive_telemetry): a dict of (N,) arrays named as
+  // pycvc.nav_sim_world_drive_telemetry names them (alpha, beta, gamma, lam_soft, lam_hard, mu,
+  // ..., clearance, potential, u_goal ... u_terrain, force_x, force_y, potential_end,
+  // projection_work, context_work; binding uint8), with "id" (N,) uint64 the entities' ids, in
+  // list() order. None while they don't keep it, or without a world with vehicles.
+  PyObject *drive_telemetry() const {
+    const auto held = hold();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    if (!v || !v->drive_telemetry())
+      Py_RETURN_NONE;
+    std::vector<unsigned long long> ids;
+    std::vector<cvc::nav::drive_telemetry> tel;
+    for (const cvc::ariadne::entity_info &e : v->entities()) {
+      cvc::nav::drive_telemetry t;
+      if (v->drive_telemetry(e.id, t)) {
+        ids.push_back(e.id);
+        tel.push_back(t);
+      }
+    }
+    PyObject *d = pycvc_telemetry::to_dict(tel.data(), static_cast<int>(tel.size()));
+    npy_intp n = static_cast<npy_intp>(ids.size());
+    PyObject *ia = PyArray_SimpleNew(1, &n, NPY_UINT64);
+    if (ia && n > 0)
+      std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject *>(ia)), ids.data(),
+                  ids.size() * sizeof(unsigned long long));
+    put(d, "id", ia);
+    return d;
+  }
+  // OW7i: ranges along `count` rays from each placed entity's chassis's centre, as
+  // pycvc.WorldGym's observation casts them: the distance (m) to the first blocked sample of the
+  // world's grid, up to `range` m. A full turn (`fov` >= 2 pi) puts them at -pi + 2 pi k / count
+  // off the heading; a narrower one spreads them from -fov / 2 to fov / 2. For the entities `ids`
+  // names (None: every placed one). A dict: id (N,) uint64, angles (count,), ranges (N, count)
+  // float32, range; N is 0 without a grid.
+  PyObject *rays(int count = 16, double range = 60.0, double fov = 6.283185307179586,
+                 PyObject *ids = nullptr) const {
+    if (count < 0 || !(range > 0.0) || !(fov > 0.0))
+      throw std::invalid_argument("pycvc.WorldEntities.rays: count must be >= 0, range and fov "
+                                  "> 0");
+    std::vector<std::uint64_t> want;
+    if (ids && ids != Py_None) {
+      PyArrayObject *ia = reinterpret_cast<PyArrayObject *>(
+          PyArray_FROMANY(ids, NPY_UINT64, 1, 1, NPY_ARRAY_IN_ARRAY | NPY_ARRAY_FORCECAST));
+      if (!ia) {
+        PyErr_Clear();
+        throw std::invalid_argument("pycvc.WorldEntities.rays: ids must be whole numbers");
+      }
+      const auto *p = static_cast<const unsigned long long *>(PyArray_DATA(ia));
+      want.assign(p, p + PyArray_DIM(ia, 0));
+      Py_DECREF(ia);
+      if (want.empty()) // none asked for: none, not every one
+        want.push_back(0);
+    }
+    cvc::ariadne::WorldVehicles::entity_rays r;
+    {
+      const auto held = hold();
+      if (cvc::ariadne::WorldVehicles *v = vehicles())
+        r = v->rays(count, range, fov, want);
+    }
+    PyObject *d = PyDict_New();
+    npy_intp n = static_cast<npy_intp>(r.id.size());
+    PyObject *ia = PyArray_SimpleNew(1, &n, NPY_UINT64);
+    if (ia && n > 0)
+      std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject *>(ia)), r.id.data(),
+                  r.id.size() * sizeof(std::uint64_t));
+    put(d, "id", ia);
+    npy_intp k = static_cast<npy_intp>(count);
+    PyObject *aa = PyArray_ZEROS(1, &k, NPY_DOUBLE, 0);
+    if (aa && !r.angles.empty())
+      std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject *>(aa)), r.angles.data(),
+                  r.angles.size() * sizeof(double));
+    put(d, "angles", aa);
+    npy_intp dims[2] = {n, k};
+    PyObject *ra = PyArray_ZEROS(2, dims, NPY_FLOAT, 0);
+    if (ra && !r.ranges.empty())
+      std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject *>(ra)), r.ranges.data(),
+                  r.ranges.size() * sizeof(float));
+    put(d, "ranges", ra);
+    put(d, "range", PyFloat_FromDouble(range));
+    return d;
   }
   // The navigator's grid of the world on, as pycvc.WorldGym.grid gives it: occupancy (rows, cols)
   // uint8 (1 blocked, row 0 at min_y), height (rows, cols) float32, bounds (min_x, min_y, max_x,
   // max_y). None without a world with vehicles, or before it has a grid.
   PyObject *grid() const {
+    const auto held = hold();
     cvc::ariadne::WorldVehicles *v = vehicles();
     std::shared_ptr<const cvc::nav::world_grid> g = v ? v->grid() : nullptr;
     if (!g)
@@ -397,6 +561,14 @@ public:
   }
 
 private:
+  // The world held while a call reaches it (OW7h): its holon's thread steps it otherwise. The GIL
+  // goes while it waits, so a frame that holds the world and calls into Python goes on.
+  cvc::ariadne::world_worker::frame_lock hold() const {
+    if (!rt_->running_worker())
+      return {};
+    pycvc::gil_release nogil;
+    return rt_->lock_world();
+  }
   cvc::ariadne::WorldVehicles *vehicles() const {
     cvc::ariadne::SceneWorld *w = rt_->running_world();
     return w ? w->vehicles() : nullptr;
@@ -451,6 +623,7 @@ private:
   std::shared_ptr<cvc::app> app_;
   cvc::ariadne::AppRuntime *rt_ = nullptr;
   std::string why_;
+  cvc::input_trace_recorder *rec_ = nullptr; // record(): the verbs' recorder, or none
 };
 
 // A GL-free Ariadne host: an AppRuntime over `app`'s state at `prefix`, with no backend and no
@@ -468,6 +641,9 @@ public:
     app_->exec_async_host();
     owned_ = std::make_unique<cvc::ariadne::AppRuntime>(*app_, prefix_);
     rt_ = owned_.get();
+    // OW7h: its world in a local holon, as a drawn host's is (on this thread until
+    // set_world_thread).
+    rt_->set_world_holon(cvc::ariadne::AppRuntime::world_holon::frame);
   }
   // Over a runtime someone else owns (ari_app_attach): `rt` outlives this AriApp.
   AriApp(std::shared_ptr<cvc::app> app, cvc::ariadne::AppRuntime *rt)
@@ -547,9 +723,71 @@ public:
     std::shared_ptr<const cvc::world::world_geometry> g = w->world_geometry(node);
     return g ? new cvc::world::world_geometry(*g) : nullptr;
   }
+  // OW7h (ARIADNE_WORLDS.md §18.11): the world in its local holon on a thread of its own, stepped
+  // between frames, or (False, the default) on this one in each frame where it was followed.
+  // From the next frame; a build without threads keeps it on this one.
+  void set_world_thread(bool on) {
+    rt_->set_world_holon(on ? cvc::ariadne::AppRuntime::world_holon::thread
+                            : cvc::ariadne::AppRuntime::world_holon::frame);
+  }
+  // Where the world steps: "thread", "frame" (in its holon, on the frame's thread), or "" (in no
+  // holon: no world, none stepped yet, or one no holon takes, followed as before).
+  std::string world_holon() const {
+    cvc::ariadne::world_worker *w = rt_->running_worker();
+    return !w ? std::string() : w->threaded() ? "thread" : "frame";
+  }
+  // The holon's tick (the world's quanta since its start), or -1 with none.
+  long long world_tick() {
+    if (!rt_->running_worker())
+      return -1;
+    cvc::ariadne::world_worker::frame_lock held;
+    {
+      pycvc::gil_release nogil;
+      held = rt_->lock_world();
+    }
+    cvc::ariadne::world_worker *w = rt_->running_worker();
+    return w ? static_cast<long long>(w->local_holon().tick()) : -1;
+  }
+  // Block until the world has run to the host's tick (a holon's thread steps it after each
+  // frame), or `timeout` seconds pass; True when it got there, and at once on the frame's thread.
+  bool wait_world(double timeout = 10.0) {
+    cvc::ariadne::world_worker *w = rt_->running_worker();
+    return !w || !w->threaded() || w->wait_caught_up(timeout);
+  }
   std::string prefix() const { return prefix_; }
   // The running world's entities (pycvc.WorldEntities), over this runtime.
   WorldEntities *entities() { return new WorldEntities(app_, rt_); }
+  // OW7j: a world trace's header for the world now (world_trace_header: after the first frame,
+  // before the first step), for pycvc.input_trace_recorder.start; ValueError, saying why, for a
+  // world it can't describe.
+  cvc::input_trace_header world_trace_header(const std::string &world_id = "",
+                                             unsigned long long seed = 0,
+                                             const std::string &meta = "{}") {
+    const auto held = rt_->lock_world();
+    cvc::ariadne::world_trace_options o;
+    o.world_id = world_id;
+    o.seed = seed;
+    o.meta = meta;
+    return cvc::ariadne::world_trace_header(*rt_, o);
+  }
+  // The world's state hash ("sha256:<hex>", world_state_hash), for a recorder's check() and
+  // finish(). RuntimeError without a world.
+  std::string world_state_hash() {
+    const auto held = rt_->lock_world();
+    cvc::ariadne::SceneWorld *w = rt_->scene_world();
+    if (!w)
+      throw std::runtime_error("AriApp.world_state_hash: no world here");
+    return cvc::ariadne::world_state_hash(*w);
+  }
+  // Apply a world trace's event (pycvc.input_trace_player.apply_due's) to the world's entities:
+  // a host that plays a trace itself. False for an event that isn't the world's.
+  bool apply_trace_event(const cvc::input_trace_record &e) {
+    const auto held = rt_->lock_world();
+    cvc::ariadne::SceneWorld *w = rt_->scene_world();
+    if (!w || !w->vehicles())
+      throw std::runtime_error("AriApp.apply_trace_event: no world with vehicles here");
+    return cvc::ariadne::apply_world_trace_event(*w->vehicles(), e);
+  }
   bool has_function(const std::string &name) { return rt_->runtime().has_function(name); }
   void wait_idle() {
     if (inFrame_)
@@ -578,6 +816,94 @@ WorldEntities *world_entities(std::shared_ptr<cvc::app> app, PyObject *runtime) 
         "pycvc.world_entities: the capsule is not a \"cvc.ariadne.AppRuntime\"");
   }
   return new WorldEntities(std::move(app), static_cast<cvc::ariadne::AppRuntime *>(p));
+}
+
+// OW7j: replay a world trace headlessly on `app` (a fresh one), as replay_world_trace does: the
+// document loaded again, the events played at their ticks, the hashes compared. `policy_files`
+// ({entity id: .cvcnav path}) replaces an entity's policy. Returns a dict: matched, has_end, ticks,
+// hash, expected, compared, agreed, diverged, first_divergence, notes, report and, with
+// keep_poses, pose_ticks and poses (a list, per quantum, of (n, 5) float64 arrays: id, x, y, yaw,
+// speed).
+PyObject *world_trace_replay(std::shared_ptr<cvc::app> app, const cvc::input_trace &trace,
+                             const std::string &document = "", bool check_document = true,
+                             PyObject *policy_files = nullptr, bool keep_poses = false) {
+  if (!app)
+    throw std::invalid_argument("world_trace_replay: app is None");
+  cvc::ariadne::world_replay_options o;
+  o.document = document;
+  o.check_document = check_document;
+  o.keep_poses = keep_poses;
+  if (policy_files && policy_files != Py_None) {
+    if (!PyDict_Check(policy_files))
+      throw std::invalid_argument("world_trace_replay: policy_files must be {id: path}");
+    PyObject *k = nullptr, *v = nullptr;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(policy_files, &pos, &k, &v)) {
+      const unsigned long long id = PyLong_AsUnsignedLongLong(k);
+      const char *s = PyUnicode_AsUTF8(v);
+      if (PyErr_Occurred() || !s) {
+        PyErr_Clear();
+        throw std::invalid_argument("world_trace_replay: policy_files must be {id: path}");
+      }
+      o.policy_files[id] = s;
+    }
+  }
+  cvc::ariadne::world_replay_result r;
+  std::string err;
+  Py_BEGIN_ALLOW_THREADS
+  try {
+    r = cvc::ariadne::replay_world_trace(*app, trace, o);
+  } catch (const std::exception &e) {
+    err = e.what();
+    if (err.empty())
+      err = "world_trace_replay failed";
+  }
+  Py_END_ALLOW_THREADS
+  if (!err.empty())
+    throw std::runtime_error(err);
+  PyObject *d = PyDict_New();
+  auto put = [&](const char *k, PyObject *v) {
+    PyDict_SetItemString(d, k, v);
+    Py_DECREF(v);
+  };
+  put("matched", PyBool_FromLong(r.matched));
+  put("has_end", PyBool_FromLong(r.has_end));
+  put("ticks", PyLong_FromUnsignedLongLong(r.ticks));
+  put("hash", PyUnicode_FromString(r.hash.c_str()));
+  put("expected", PyUnicode_FromString(r.expected.c_str()));
+  put("compared", PyLong_FromSize_t(r.compared));
+  put("agreed", PyLong_FromSize_t(r.agreed));
+  put("diverged", PyBool_FromLong(r.diverged));
+  put("first_divergence", PyLong_FromUnsignedLongLong(r.first_divergence));
+  PyObject *notes = PyList_New(static_cast<Py_ssize_t>(r.notes.size()));
+  for (std::size_t k = 0; k < r.notes.size(); ++k)
+    PyList_SET_ITEM(notes, static_cast<Py_ssize_t>(k), PyUnicode_FromString(r.notes[k].c_str()));
+  put("notes", notes);
+  put("report", PyUnicode_FromString(cvc::ariadne::describe(r).c_str()));
+  if (keep_poses) {
+    PyObject *ticks = PyList_New(static_cast<Py_ssize_t>(r.pose_ticks.size()));
+    PyObject *poses = PyList_New(static_cast<Py_ssize_t>(r.poses.size()));
+    for (std::size_t k = 0; k < r.pose_ticks.size(); ++k)
+      PyList_SET_ITEM(ticks, static_cast<Py_ssize_t>(k),
+                      PyLong_FromUnsignedLongLong(r.pose_ticks[k]));
+    for (std::size_t k = 0; k < r.poses.size(); ++k) {
+      npy_intp dims[2] = {static_cast<npy_intp>(r.poses[k].size() / 5), 5};
+      PyObject *a = PyArray_SimpleNew(2, dims, NPY_DOUBLE);
+      if (!a) {
+        Py_DECREF(ticks);
+        Py_DECREF(poses);
+        Py_DECREF(d);
+        throw std::runtime_error("world_trace_replay: alloc failed");
+      }
+      if (!r.poses[k].empty())
+        std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject *>(a)), r.poses[k].data(),
+                    r.poses[k].size() * sizeof(double));
+      PyList_SET_ITEM(poses, static_cast<Py_ssize_t>(k), a);
+    }
+    put("pose_ticks", ticks);
+    put("poses", poses);
+  }
+  return d;
 }
 
 // An AriApp over the AppRuntime in a "cvc.ariadne.AppRuntime" capsule (a scripting host's,
@@ -613,6 +939,7 @@ PYCVC_ARIADNE_NOGIL(pycvc::AriApp::frame)
 PYCVC_ARIADNE_NOGIL(pycvc::AriApp::step)
 PYCVC_ARIADNE_NOGIL(pycvc::AriApp::load)
 PYCVC_ARIADNE_NOGIL(pycvc::AriApp::wait_idle)
+PYCVC_ARIADNE_NOGIL(pycvc::AriApp::wait_world)
 PYCVC_ARIADNE_NOGIL(pycvc::AriApp::~AriApp)
 
 %feature("kwargs") pycvc::make_host_function;
@@ -624,6 +951,8 @@ PYCVC_ARIADNE_NOGIL(pycvc::AriApp::~AriApp)
 %feature("kwargs") pycvc::AriApp::run_program;
 %feature("kwargs") pycvc::AriApp::post_signal;
 %feature("kwargs") pycvc::AriApp::set_document_args;
+%feature("kwargs") pycvc::AriApp::world_trace_header;
+%feature("kwargs") pycvc::world_trace_replay;
 // AriApp keeps its app alive in C++ (a shared_ptr), and its handlers / functions their callables.
 // What SWIG sees: the data the C++ struct and class hold stay out of the proxy.
 namespace pycvc {
@@ -646,14 +975,24 @@ host_function make_host_function(const std::string &name, PyObject *fn, bool is_
 %feature("kwargs") WorldEntities::set_intent;
 %feature("kwargs") WorldEntities::set_pose;
 %feature("kwargs") WorldEntities::set_poses;
+%feature("kwargs") WorldEntities::set_policy;
+%feature("kwargs") WorldEntities::rays;
+// The recorder WorldEntities.record() is given lives as long as the WorldEntities that records.
+%pythonappend WorldEntities::record %{
+  self._recorder = recorder
+%}
 %nodefaultctor WorldEntities;
 class WorldEntities {
 public:
   bool available() const;
+  void record(cvc::input_trace_recorder *recorder);
+  bool recording() const;
   PyObject *list() const;
   unsigned long long spawn(const std::string &archetype, const std::string &name = "",
                            const std::string &controller = "", int team = 0,
-                           PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0);
+                           PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0,
+                           const std::string &policy = "", const std::string &sha256 = "",
+                           unsigned long collision_group = 0);
   std::string why() const;
   bool despawn(unsigned long long id);
   bool set_intent(unsigned long long id, PyObject *steer = nullptr, PyObject *accel = nullptr,
@@ -669,6 +1008,13 @@ public:
   bool set_pose_jump(double metres);
   bool set_goal(unsigned long long id, double x, double y);
   bool set_wander(bool wander);
+  bool set_policy(unsigned long long id, const std::string &policy,
+                  const std::string &sha256 = "");
+  PyObject *policy(unsigned long long id) const;
+  bool set_drive_telemetry(bool on);
+  PyObject *drive_telemetry() const;
+  PyObject *rays(int count = 16, double range = 60.0, double fov = 6.283185307179586,
+                 PyObject *ids = nullptr) const;
   PyObject *grid() const;
 };
 WorldEntities *world_entities(std::shared_ptr<cvc::app> app, PyObject *runtime);
@@ -696,13 +1042,25 @@ public:
   bool reload_if_changed();
   void step_world(unsigned long long n = 1);
   bool restart_world();
+  void set_world_thread(bool on);
+  std::string world_holon() const;
+  long long world_tick();
+  bool wait_world(double timeout = 10.0);
   world_grid *grid(const std::string &node, double cell, double half = 0.0);
   cvc::world::world_geometry *world_geometry(const std::string &node);
   std::string prefix() const;
   WorldEntities *entities();
+  cvc::input_trace_header world_trace_header(const std::string &world_id = "",
+                                             unsigned long long seed = 0,
+                                             const std::string &meta = "{}");
+  std::string world_state_hash();
+  bool apply_trace_event(const cvc::input_trace_record &e);
   bool has_function(const std::string &name);
   void wait_idle();
   static bool have_yaml();
 };
 AriApp *ari_app_attach(std::shared_ptr<cvc::app> app, PyObject *runtime);
+PyObject *world_trace_replay(std::shared_ptr<cvc::app> app, const cvc::input_trace &trace,
+                             const std::string &document = "", bool check_document = true,
+                             PyObject *policy_files = nullptr, bool keep_poses = false);
 } // namespace pycvc

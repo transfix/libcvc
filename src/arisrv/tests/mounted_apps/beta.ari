@@ -1,0 +1,20 @@
+# The second application of tests/mounted_apps.ari (transfix/libcvc#1683). Its relay: block names a
+# token of its own, so it does not share the host's connection: it gets one of its own, with a
+# participant id of its own. It mirrors ops. As alpha.ari, it calls echo and work on each round.
+meta: { name: Beta, min_libcvc: 4.0.12 }
+relay:
+  token: env:MOUNTED_BETA_TOKEN
+  subscribe: [ops]
+windows:
+  - window: Beta
+    children:
+      - text: '(state-get "relay.status")'
+on_tick: |
+  (if (and (= (state-get "relay.status") "joined") (state-get "round")
+           (not (= (state-get "round") (state-get "done"))))
+    (begin
+      (let ((r (room-call "echo" (state-get "round"))))
+        (state-set "caller" (get-attr r "caller"))
+        (state-set "value" (get-attr r "value")))
+      (room-call "work" 3)
+      (state-set "done" (state-get "round"))))

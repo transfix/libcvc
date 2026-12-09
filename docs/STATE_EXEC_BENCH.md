@@ -171,7 +171,7 @@ A scenario whose gate could pass without judging anything has an entry in the ru
 `GATE_GUARDS`, for the metrics it names (`mt.ariadne_docs`' `extra.helper_wakes`,
 `extra.wakes_per_frame` and `extra.worker_pumps`; `mt.groups`' `extra.of_ceiling` and
 `extra.speedup`; `mt.groups.move`'s `extra.ns_per_move`; `mt.cross_group_msg`'s
-`extra.wake_p50_ns`):
+`extra.wake_p50_ns`; `mt.isolated_spawn`'s `extra.of_groups`):
 
 - **vacuous**: metrics each row must hold at least at one of its params, else the point prints
   `FAIL (vacuous: ...)`. For `mt.ariadne_docs`, `extra.isolated` and `extra.any_groups` at `docs`:
@@ -183,7 +183,10 @@ A scenario whose gate could pass without judging anything has an entry in the ru
   least 1), else the gate fails: a pool whose helpers never pump would pass small frames too;
 - **applies**: params a point must have to be judged; any other point prints `n/a (K=V:
   recorded, not gated)`. `mt.groups`' speedup gates (`extra.of_ceiling`, `extra.speedup`) judge
-  `shape=even` only: an uneven point's speedup is bounded by its heavy group (S2a).
+  `shape=even` only: an uneven point's speedup is bounded by its heavy group (S2a). S3c's
+  recorded points are n/a the same way: `mt.groups.move`'s process moves (`heap` above 0) and
+  `mt.isolated_spawn`'s uneven or forced points and their pumps of N steps (`shape=uneven`,
+  `force_process_move=on`, `pump_steps=N`).
 
 Each key of an entry is optional, and a `vacuous` bound may be a number instead of a param:
 `mt.groups.move`'s `extra.ns_per_move` needs `extra.moves` at least 1, else the point fails as
@@ -191,6 +194,14 @@ vacuous (`force_move` added no move: no other worker to move to, or `CVC_EXEC_FO
 both pools). `mt.cross_group_msg`'s `extra.wake_p50_ns` judges `pattern=pingpong span=cross k=1`
 only (other points are n/a: one group, fan-out, broadcast, and several pairs, which at t=1 queue
 behind each other) and needs `extra.receipts` at least 1, else the point fails as vacuous.
+`mt.isolated_spawn`'s `extra.of_groups` judges `spawn=isolated` with `shape=even`,
+`force_process_move=off` and `pump_steps=slice` only (`spawn=plain`, the CTest pin's twin, and
+S3c's uneven and forced points and their pumps of N steps are n/a: recorded, not gated) and
+needs two bounds, else the point fails as vacuous:
+`extra.threads_seen` at least 2 (its children ran on fewer than two threads: no pool threads, or
+every child in one group, so there was no parallelism to compare) and `extra.child_ns` at least
+10^6 (its children did under 1 ms of work each on one thread, where the gate is stated for
+children of at least 1 ms, whose spawn costs little beside their work).
 
 It exits 1 when a point fails, a matching point has a failed rep or leaves the gate vacuous,
 nothing matches, every point is n/a, or a control fails. Otherwise it exits 2 when a point is
@@ -242,7 +253,19 @@ as `state_exec_bench_gates` (`src/cvc/tests/state_exec_bench_gates.cmake`, a `cm
   pump=fork_join,continuous`, then `compare RUN RUN --pair span=one:cross --metric steps_total
   --threshold 0 --fail-on-change`: the same programs take the same steps across groups, through
   the router, as in one group with it off (threaded execution's Stage 2b), 12 pairs. A
-  cross-group point that failed its checks (routing off included) fails it.
+  cross-group point that failed its checks (routing off included) fails it;
+- `mt.isolated_spawn --smoke` at `--size t=1,2 --size spawn=plain,isolated`, then `compare RUN RUN
+  --pair spawn=plain:isolated --metric steps_total --threshold 0 --fail-on-change`: a parent's
+  `spawn-isolated` children, placed in a spawn set's groups and reporting by message through the
+  router, take the steps the same children take spawned with `spawn` in the parent's group, at
+  threads 0 (t=1, every group pumped on the caller) and with a worker (t=2, the children on two
+  threads), point by point (threaded execution's Stage 3b: a spawn entry adds no step to a child).
+  An isolated point that failed its checks (a set that refused, or a child that fell back to the
+  parent's group) fails it. Since S3c the smoke sweep also takes `shape`, `force_process_move`
+  and `pump_steps` (20 points: forced points run at t=2 only, in pumps of 256 steps), and each
+  pair is matched within them. An isolated forced point fails its checks unless a child moved, so
+  with forced process moves on, isolated children must still take plain spawn's steps (S3c's
+  exit: a move adds no step).
 
 Every command must exit 0. The test is registered where the tool test is (a working Python 3),
 and only for Release and RelWithDebInfo: MSVC's Debug STL allocates for its iterator debugging,
@@ -276,8 +299,8 @@ so the allocation count is a Release number. With a single-config generator it e
   thread) would still inherit the pin, so on Linux the scenarios that start threads
   (`async.*`, `msg.ingress`, `mt.*`; `spawns_threads` in `--list-json`) run with the driver
   unpinned, and their records say `pin_cpu: -1`. The pool scenarios (`mt.groups`,
-  `mt.groups.async`, `mt.groups.move`, `mt.groups.flood`, `mt.state_tree`, `mt.ariadne_docs`) are
-  the exception: their `exec_pool`
+  `mt.groups.async`, `mt.groups.move`, `mt.groups.flood`, `mt.state_tree`, `mt.ariadne_docs`,
+  `mt.isolated_spawn`, `mt.groups.locks.isolated`) are the exception: their `exec_pool`
   places its workers, the region leaves them placed, and a pinned driver moves for the point to
   the CPU the pool keeps for its caller (mt.groups, "Placement").
 - **Keep the pinned core's SMT sibling idle.** The header and the records (`pin_sibling`) name the
@@ -1169,6 +1192,28 @@ than workers it is the heap work and the group's cache misses on its new core, w
 gate below judges. At smoke size the difference is noise (a negative `ns_per_move` happens); the
 gate is for the A/B's medians.
 
+**Process moves** (threaded execution's Stage 3, S3c; td 4.15, S3.md section 6: recorded). The
+key `heap` (implicit default `0`: every point above) above 0 measures a process's move between
+groups instead (`run_process_moves`). One movable process holding `heap` (100, 10^4, 10^5) list
+nodes, a list of `heap - 1` one-element lists given as its `spawn` args (so its own copy), runs
+`(while #t 0)` in a `cvc::spawn_set` of 2 groups (owner `bench.pm`, drive `listed`) on the app's
+pool with no worker, the app's manager shared. It is pumped (64 steps a pump, steps only) until it
+has run, then moved back and forth between the two groups by `pool.move`, which drains the source
+on the caller: so a move is the source's drain (the adopt of the move before it, `can_move`, the
+isolation walk of the heap in `counts` mode at the default cap of 2^20 nodes, the detach and the
+post) and `pool.move`'s wait. A rep makes about 2 * 10^6 nodes' worth of moves, clamped to 20-2000
+(100: 2000; 10^4: 200; 10^5: 20; smoke: 10). Smoke: `heap` 0 and 100. A process point uses no
+other key, so it runs only at their first values (`t=2` and the rest; a full run has 3), and says
+so for the others.
+
+It records `extra.ns_per_process_move` (the moves' time over the moves done), `process_moves` (the
+groups' `move_counters().moves`), `process_moves_refused`, `adopted` (one fewer than the moves:
+the last adopt is still queued when the rep ends, and `pool.kill_owner` kills it there),
+`moves_asked` and `heap_nodes`; `iterations` is the moves asked, `programs` 1, and `steps_total`
+the setup pumps' steps, since a move adds no step. A rep fails when a `pool.move` returns false,
+when the groups counted another number of moves than `pool.move` made, or when a process is still
+live after `kill_owner` and the reap.
+
 ### mt.cross_group_msg (async)
 
 Threaded execution's Stage 2b (td 4.6, 6.3; S2.md section 6): messages between exec_groups on the
@@ -1193,6 +1238,103 @@ pool's (`pumps`, `worker_pumps`, `helper_wakes`, `effective_threads`, and contin
 `m`, the timed receipts are 2km (pingpong, fanout) or km (broadcast), every receipt carries its
 send time, and the router is on exactly when `span=cross`. A cross-group point first checks that a
 send reaches its key's home (it fails at once while the router does not route).
+
+### mt.isolated_spawn (async)
+
+Threaded execution's Stage 3b (td 4.15, 6.3; S3.md section 6): one parent's `spawn-isolated`
+children in a spawn set's groups, against an `mt.groups`-shaped baseline doing their work in the
+same rep. The parent runs in an exec_group of its own whose channel prefix is its name, under the
+owner `bench.is`, on the app's `exec_pool` with `t - 1` workers and the caller (`t` 1, 2, 4, 8). It
+spawns `k` (32) children, each running fib `fib` (18: over 1 ms of CPU) and sending the result as
+text to a key the parent's group homes, then takes the `k` messages and sums them:
+
+- `spawn=isolated` spawns them with `spawn-isolated` into a spawn set (`cvc::spawn_set`) of `t`
+  groups for the owner, drive `listed`, pumped with the parent's group by `pump_all` rounds; each
+  child goes to the group with the fewest live processes. The children's spawn context is
+  `make_spawn_context` over a frozen base with `(bench-tid)`, which notes the calling thread, and
+  `spawn_flags{movable}` (the host's promise: the native captures no scheduler, host or group);
+- `spawn=plain` runs the same parent with `spawn`, its children in its own group: the CTest pin's
+  twin ("Gates in CTest"), recorded and never gated.
+
+Each rep also runs the children's work as `k` plain processes in one group (the one-thread run)
+and spread over `t` groups (the baseline: group j runs it `k / t` times, once more for j below
+`k % t`). The app's lock manager is shared (`state_exec.locks.threading=shared`) at every `t`.
+Smoke: t 1 and 2, k 4, fib 10.
+
+Records `extra.speedup` (the one-thread run's time over the parent's, from its submit to its end)
+and `extra.baseline_speedup` (the one-thread run's over the baseline's), and `extra.of_groups`, the
+first over the second: the ratio the gate below judges, taken in one rep so the machine's state
+falls on both alike. Also `extra.threads_seen` (the distinct threads the children ran on, from
+`(bench-tid)`), `extra.children_per_group` (the set's groups' child counts, or the parent's group's
+for `plain`) with `children_min` and `children_max`, `extra.child_ns` (a child's work on one
+thread: the one-thread run over `k`), `one_thread_ns`, `baseline_ns`, `set_groups`, `pool_threads`,
+the pool's `pumps`, `worker_pumps`, `helper_wakes` and `effective_threads`, `rounds`,
+`router_active`, `caller_cpu` and, for `isolated`, `children_with_parent` (0). A rep fails unless
+the parent returns `k` times fib(`fib`), all `k` children ran in the groups the mode names, and for
+`isolated` none fell back to the parent's group (no spawn set for the owner). `steps_total` is
+every group's steps over the parent's run and its children's last steps. With no pool threads
+(`t=1`, or a build without threads) every group is pumped on the caller: no parallelism, and the
+point prints a `note:` line. The sanitizer jobs run its point at `t=4 k=8 fib=14 shape=even
+force_process_move=off pump_steps=slice`.
+
+**Uneven children and forced moves** (threaded execution's Stage 3, S3c; S3-Q9's evidence for a
+rebalancer, recorded). Three keys, after `spawn`, all swept at full and smoke sizes:
+
+- `shape` (implicit default `even`): `uneven` makes one child in four (`i % 4 = 0`) run fib `fib`
+  8 times and send the sum, so `heavy_children` is `ceil(k / 4)` and the work is `work_units` =
+  `k + 7 * heavy_children` fib runs. The one-thread run and the baseline run the same `work_units`,
+  so `extra.of_groups` is the set against an even spread of the same work. Placement is by fewest
+  live processes, so at `k=32`, `t=8` the heavy children land on two groups: the imbalance a
+  rebalancer would fix;
+- `force_process_move` (implicit default `off`): `on` builds the app's pool with
+  `pool_options::force_process_move` only, whose forced process moves (td 4.13) move ready
+  children between the set's groups. It makes no group move (`force_move` stays off), so the
+  one-thread run and the baseline are untouched;
+- `pump_steps` (implicit default `slice`; full sizes `slice` and `20000`, smoke `slice` and `256`):
+  the parent's and the set's `pump_all` rounds take pumps of that many steps (still at most 50 ms
+  each) instead of `kGroupSlice`'s 2*10^6 steps or 50 ms. The trigger moves a group's ready
+  children on its every 10th pump, and at the slice the children end within a pump or two, so a
+  forced point at the slice would move nothing. Forced points take `pump_steps=N`, where the
+  children live dozens of pumps, and `pump_steps=N` with `force_process_move=off` is their
+  unforced twin, so S3.md 6's "forced moves off and on" compares two points with the same pumps.
+
+`accept` skips `force_process_move=on` at `pump_steps=slice`, and at `t=1`, whose set of one group
+makes no forced move (MV-2). A forced `isolated` point fails its checks when no child moved (the
+set's groups' `process_moves` delta is 0), so a forced point that measured no move never passes.
+The counter of a group's pumps carries across reps and warmups (the set is built once a point), so
+one rep's moves can differ from the next one's by a trigger a group. Any of the three modes adds
+`forced_moves` (the pool's `pool_stats::forced_moves`), `process_moves` and `process_moves_refused`
+(the set's groups' `move_counters()`), `group_moves` (`pool_stats::moves`), `work_units` and
+`heavy_children`; an `even`, `off`, `slice` point records exactly the fields it did before.
+
+### mt.groups.locks.isolated (async)
+
+Threaded execution's Stage 3 (td 6.3's row: `spawn-isolated` children locking their parent
+document's keys; S3c, recorded; [`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 11.2). It is
+`mt.isolated_spawn`'s world: one parent in a group of its own, the document, whose prefix
+(`bench.il.p`) names its keys, spawning `k` (32) `spawn-isolated` children into a spawn set of `t`
+(1, 2, 4, 8) groups (owner `bench.il`, drive `listed`), pumped by `pump_all` rounds on the app's
+`exec_pool` with `t - 1` workers and the caller. Each child runs `sections` (50) sections of fib
+`fib` (8), then sends its count to the parent, which sums the `k` counts:
+
+- `keys=disjoint`: each child's sections are `(with-lock key (fib n))` on a key of its own under
+  the parent's prefix (`bench.il.p.k<i>`);
+- `keys=hot`: one key there for every child (`bench.il.p.hot`), each section noting its first and
+  last form's time and thread.
+
+Each rep runs the same children first with `begin` in place of `with-lock` (the same steps on the
+uncontended fast path), then locked, metered, so `ratio_to_nolock` (the no-lock run's time over
+the locked run's) comes from one rep. Smoke: t 1 and 2, both keys, k 4, 5 sections, fib 5.
+
+Records `extra.ratio_to_nolock`, `extra.sections_per_s` (the locked run's throughput) and
+`nolock_sections_per_s`, `locked_ns`, `nolock_ns`, `nolock_steps`; on the hot key each handoff,
+from a section's last form to the next section's first on another thread (`handoff_p50_ns`,
+`handoff_p99_ns`, `handoffs`, `latency_ns`), with `local_grants` the next sections on the same
+thread; the app's lock manager's `grants`, `waits` and `posts`; `threads_seen`, `set_groups`,
+`pool_threads`, the pool's `pumps`, `worker_pumps` and `effective_threads`, and `rounds`.
+`iterations` is the sections, `programs` `k + 1`, `steps_total` the locked run's steps. A rep
+fails unless the parent's sum is `k * sections`, the manager granted `k * sections` locks with no
+hold or request left, the disjoint keys never waited, and no child ran in the parent's group.
 
 ### mt.groups.flood (async)
 
@@ -1282,7 +1424,9 @@ while a document is in it). Extras:
 - `effective_threads`, `ticks_per_frame` (1 when every document took every frame's tick) and
   `caller_cpu`;
 - `action_groups`: the action groups beside the documents' own (threaded Stage 3, S3d), 0 unless
-  `CVC_BENCH_PARALLEL_ACTIONS` is set.
+  `CVC_BENCH_PARALLEL_ACTIONS` is set;
+- `spawn_groups`: the groups of the documents' spawn sets (threaded Stage 3, S3b;
+  `Runtime::spawn_groups()`), 0 unless `CVC_BENCH_SPAWN_GROUPS` is set.
 
 Where libcvc was built without yaml-cpp (no `.ari` loader) every point is skipped.
 
@@ -1294,6 +1438,13 @@ parameters master's binary records and `compare` matches the two: keep such runs
 own, and tell them apart by `extra.action_groups`. `any_groups` and `wakeable` leave the action
 groups out (the small-frames gate reads them as without the knob). Unset: nothing is written, as
 before S3d.
+
+**`CVC_BENCH_SPAWN_GROUPS=k`** (S3b; S3.md sections 6 and 8) sets `ariadne.exec.spawn_groups: k`
+the same way, so each isolated `any` document gets a spawn set of k groups, pumped every frame
+beside its own. The documents spawn nothing, so the groups stay idle and the point records what
+idle spawn groups cost a frame; recorded, never gated. Tell such runs apart by
+`extra.spawn_groups`, and keep them in a file of their own. `any_groups` and `wakeable` leave the
+spawn groups out too. Unset: nothing is written, as before S3b.
 
 ### Threaded execution's Stage 1 gates
 
@@ -1512,6 +1663,59 @@ The method is Stage 2a's.
   CTest"); the sanitizer legs run `mt.cross_group_msg --size t=4 --size k=4 --size m=20` in both
   pump modes (12 points) and require its six cross-group points (`SAN_REQUIRED_S2B`;
   docs/TESTING.md, "The Sanitizer Jobs").
+
+### Threaded execution's Stage 3b gates
+
+S3b is isolated spawns (td 4.12, 4.15; threaded-impl/S3.md section 6). The method is Stage 2a's.
+
+- **Regression**: `steps_total` unchanged on the regression family against master (`compare
+  --metric steps_total --threshold 0 --fail-on-change`), and `msg.*` with no spawn set within 3 %
+  (as Stage 2b's): RT-1's fast path, the router never consulted without a spawn set, an action
+  group or a prefix.
+- **Isolated spawns' speedup**: `mt.isolated_spawn` at `t=8`, children of at least 1 ms of work,
+  `extra.of_groups` at least 0.8 (`GATE_GUARDS` judges `spawn=isolated` only, and fails as
+  vacuous a point whose children ran on fewer than two threads or did under 1 ms of work each):
+
+  ```sh
+  python3 $B run --scenario mt.isolated_spawn --size t=8 --reps 5 --out s3b_isolated.jsonl
+  python3 $B gate s3b_isolated.jsonl --scenario mt.isolated_spawn --where t=8 \
+      --metric extra.of_groups --min 0.8 --max-noise 10
+  ```
+
+- **Recorded**: `mt.isolated_spawn` at the other `t`; `mt.ariadne_docs` with spawn groups on
+  (`CVC_BENCH_SPAWN_GROUPS`, above: what idle spawn groups cost a frame).
+- **In CTest and CI**: `state_exec_bench_gates` pins isolated children's `steps_total` to plain
+  spawn's, point by point at t=1 and t=2 ("Gates in CTest"); the sanitizer legs run
+  `mt.isolated_spawn --size t=4 --size k=8 --size fib=14` and require its isolated point
+  (`SAN_REQUIRED_S3B`; docs/TESTING.md, "The Sanitizer Jobs").
+
+### Threaded execution's Stage 3c gates
+
+S3c is moves between groups (td 4.13, 4.15, 4.19; threaded-impl/S3.md section 6). The method is
+Stage 2a's.
+
+- **Regression**: `steps_total` unchanged on the regression family against master, as Stage 3b's.
+- **Group moves**: `mt.groups.move`'s group metric unchanged, Stage 2a's gate (`--max 5000`) at
+  `heap=0`; the process points are n/a there (`GATE_GUARDS`).
+- **Recorded**: `extra.ns_per_process_move` at heaps of 100, 10^4 and 10^5 nodes;
+  `mt.groups.locks.isolated` (td 6.3); and `mt.isolated_spawn` with uneven children, forced moves
+  off and on, S3-Q9's evidence for a rebalancer:
+
+  ```sh
+  python3 $B run --scenario mt.groups.move --reps 5 --out s3c_move.jsonl
+  python3 $B gate s3c_move.jsonl --scenario mt.groups.move --where heap=0 \
+      --metric extra.ns_per_move --max 5000
+  python3 $B run --scenario mt.groups.locks.isolated --reps 5 --out s3c_locks.jsonl
+  python3 $B run --scenario mt.isolated_spawn --size shape=even,uneven \
+      --size force_process_move=off,on --size pump_steps=20000 --reps 5 --out s3c_uneven.jsonl
+  ```
+
+  Each `force_process_move=on` point is read against its `off` twin at the same `pump_steps`; a
+  forced point whose children moved nothing fails.
+- **In CTest and CI**: `state_exec_bench_gates`' `mt.isolated_spawn` pin now pairs plain and
+  isolated with forced process moves on too, at `t=2` in pumps of 256 steps, where the isolated
+  children move ("Gates in CTest"); the sanitizer legs keep `mt.isolated_spawn`'s one point,
+  pinned to `shape=even`, `force_process_move=off` and `pump_steps=slice`.
 
 ### mt.pycvc_threads (pycvc)
 

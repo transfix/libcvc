@@ -107,13 +107,13 @@ struct block_table {
 };
 // The top-level keys the loader reads itself (builtin_ari_blocks).
 constexpr const char *kBuiltinBlocks[] = {
-    "meta",         "menubar", "windows",      "overlays",      "root",          "children",
-    "scene",        "customs", "init",         "on_tick",       "on_key",        "on_pointer",
-    "on_signal",    "units",   "import",       "channels",      "lint",          "args",
-    "requires",     "keys",    "windows_menu", "tests",         "functions",     "data",
-    "assets",       "scenes",  "clock",        "menu_collapse", "notifications", "prototypes",
-    "context_menu", "state",   "main_window",  "front",         "contributes",   "shares",
-    "saved"};
+    "meta",         "menubar",  "windows",      "overlays",      "root",          "children",
+    "scene",        "customs",  "init",         "on_tick",       "on_key",        "on_pointer",
+    "on_signal",    "units",    "import",       "channels",      "lint",          "args",
+    "requires",     "keys",     "windows_menu", "tests",         "functions",     "data",
+    "assets",       "scenes",   "clock",        "menu_collapse", "notifications", "prototypes",
+    "context_menu", "state",    "main_window",  "front",         "contributes",   "shares",
+    "saved",        "app_menus"};
 bool is_builtin_block(const std::string &k) {
   for (const char *b : kBuiltinBlocks)
     if (k == b)
@@ -399,16 +399,16 @@ namespace {
 // ORDER MATTERS: the short-form dispatch (widget_type) takes the FIRST of these present as a key,
 // so color comes last — a tf_editor's own config may carry a `color:` node list, and a text, radio,
 // button or menu item a `color:` of its own (§5.26) — and progress and plot precede overlay, their
-// caption. A chart's keys name no widget type, nor do a heatmap's, a settings editor's or a
-// table's.
+// caption. A chart's keys name no widget type, nor do a heatmap's, a settings editor's, a
+// table's or a tree's.
 constexpr const char *kBuiltinWidgetTypes[] = {
     "group",        "menubar",     "menu",         "menu_item", "window",    "progress",
     "plot",         "chart",       "settings",     "overlay",   "panel",     "text",
     "checkbox",     "slider_int",  "slider_float", "combo",     "radio",     "radio_row",
     "input_text",   "input_int",   "tf_editor",    "image",     "button",    "separator",
     "windows_menu", "spinner",     "video",        "audio",     "text_view", "message_input",
-    "tray_icon",    "tabs",        "list",         "heatmap",   "table",     "app_settings",
-    "message_box",  "file_dialog", "color"};
+    "tray_icon",    "tabs",        "list",         "heatmap",   "table",     "tree",
+    "app_settings", "message_box", "file_dialog",  "color",     "app_menus", "app_menu"};
 } // namespace
 
 bool is_builtin_widget_type(const std::string &type) {
@@ -527,6 +527,9 @@ struct Ctx {
   // grants:/deny: and argv: keys. Read for the top site alone; a sub-Ctx never has them.
   const GrantSet *site_grants = nullptr;
   const std::vector<std::string> *site_argv = nullptr;
+  // load_mount's: the fragment opens as a mounts: entry, an application, so its relay: block is
+  // carried for the host to join (transfix/libcvc#1683). Read for the top site alone.
+  bool site_is_app = false;
   // ARIADNE_SHELL.md 4.12 (SH12) who a mounts: entry's document runs as, when that is sandboxed:
   // every document, import and colour table it reads must be one sandbox_uri_refusal allows, and
   // a python: block in any of its fragments refuses it. Null: trusted, as before. A sub-Ctx keeps
@@ -1046,6 +1049,33 @@ double num(const YAML::Node &n, const char *key, double dflt) {
   return dflt;
 }
 
+// A scalar as a number into `out`: false, and `out` untouched, for anything else. A value of the
+// wrong type only warns (ARIADNE_SPEC.md 4.3; the schema check says where), so no read throws.
+bool number_into(const YAML::Node &v, double &out) {
+  if (!v || !v.IsScalar())
+    return false;
+  try {
+    out = v.as<double>();
+    return true;
+  } catch (const std::exception &) {
+    return false;
+  }
+}
+
+// The first `n` (at most 4) items of the list `v` as numbers into `out`: all of them, or none (a
+// short list, an item that is not a number), and the key keeps its default (§4.3).
+template <class T> bool numbers_into(const YAML::Node &v, std::size_t n, T *out) {
+  if (!v || !v.IsSequence() || v.size() < n || n > 4)
+    return false;
+  double d[4];
+  for (std::size_t i = 0; i < n; ++i)
+    if (!number_into(v[i], d[i]))
+      return false;
+  for (std::size_t i = 0; i < n; ++i)
+    out[i] = static_cast<T>(d[i]);
+  return true;
+}
+
 // A scalar as a flag (ARIADNE_SPEC.md 2.2); `dflt` for anything else.
 bool flag_scalar(const YAML::Node &v, bool dflt) {
   if (!v || !v.IsScalar())
@@ -1396,6 +1426,18 @@ std::string widget_type(const YAML::Node &n, std::string &label) {
   return std::string();
 }
 
+// ARIADNE_SHELL.md 4.9 (SH19) an `app_menus:` value: false / no / off turns the applications' menus
+// off, bar / true / empty keeps them in the bar, any other text names the menu that holds them.
+Widget app_menus_setting(const std::string &v) {
+  std::string l = v;
+  std::transform(l.begin(), l.end(), l.begin(), [](unsigned char c) { return std::tolower(c); });
+  if (l == "false" || l == "no" || l == "off")
+    return app_menus(std::string(), false);
+  if (l.empty() || l == "true" || l == "yes" || l == "on" || l == "bar")
+    return app_menus();
+  return app_menus(v);
+}
+
 // A `windows_menu:` value (§5.9): false / no / off turns the menu off, true / empty keeps the
 // default title, anything else is the title.
 Widget windows_menu_setting(const std::string &v) {
@@ -1428,11 +1470,11 @@ std::string menu_collapse_setting(Ctx &ctx, const YAML::Node &n) {
 }
 
 void parse_pos(const YAML::Node &n, Widget &w) {
-  const YAML::Node p = n["pos"];
-  if (p && p.IsSequence() && p.size() >= 2) {
+  float xy[2] = {};
+  if (numbers_into(n["pos"], 2, xy)) {
     w.has_pos = true;
-    w.pos_x = static_cast<float>(p[0].as<double>());
-    w.pos_y = static_cast<float>(p[1].as<double>());
+    w.pos_x = xy[0];
+    w.pos_y = xy[1];
   }
 }
 
@@ -1531,11 +1573,11 @@ void parse_borders(const YAML::Node &b, Layout &L) {
   else if (show == "all")
     L.borders = BorderShow::All;
   const YAML::Node col = b["color"];
-  if (col && col.IsSequence() && col.size() >= 3) {
+  float rgba[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+  if (col && col.IsSequence() && col.size() >= 3 &&
+      numbers_into(col, std::min<std::size_t>(4, col.size()), rgba)) {
     L.has_border_color = true;
-    L.border_color[3] = 1.0f;
-    for (std::size_t i = 0; i < 4 && i < col.size(); ++i)
-      L.border_color[i] = static_cast<float>(col[i].as<double>());
+    std::copy(rgba, rgba + 4, L.border_color);
   }
 }
 
@@ -1597,9 +1639,13 @@ CVC_ARI_NOINLINE void parse_menu_item(Ctx &ctx, const YAML::Node &n, const std::
     return;
   }
   const std::string on = action(n);
-  if (on.empty())
+  const std::string key = str(n, "key"); // ARIADNE_SHELL.md 4.7 (SH19c) its keys: binding
+  if (on.empty() && key.empty())
     ctx.warn("ari: menu_item '" + label + "' has neither bind: nor on: — it does nothing");
   w = menu_action(label, on);
+  w.key_action = key;
+  w.menu_group = str(n, "section"); // not group:, which makes a map a group widget
+  w.menu_order = num(n, "order", 0.0);
   // ARIADNE_SHELL.md 4.9 its icon: a picture as a button's (a URI, a published name, an
   // expression), a list of {src, size} as meta.icons writes them, or { bind: KEY }, a set a
   // program wrote on the state tree. The backend draws the size that fits its line, or, where it
@@ -1964,6 +2010,14 @@ parse_contributes(Ctx &ctx, const YAML::Node &n, const std::string &where) {
         ContributedMenu menu;
         menu.name = name;
         parse_seq(ctx, m.second, menu.items);
+        // ARIADNE_SHELL.md 4.7 (SH19c) sorted by section: (none first), then order:, then as
+        // written
+        std::stable_sort(menu.items.begin(), menu.items.end(),
+                         [](const Widget &a, const Widget &b) {
+                           if (a.menu_group != b.menu_group)
+                             return a.menu_group < b.menu_group;
+                           return a.menu_order < b.menu_order;
+                         });
         if (!menu.items.empty())
           into.push_back(std::move(menu));
       }
@@ -2252,6 +2306,12 @@ CVC_ARI_NOINLINE void parse_image(Ctx &ctx, const YAML::Node &n, const std::stri
   w.img_h = h_px;
   w.img_fill = fill;
   w.img_max_h = num(n, "max_height", 0.0);
+  w.img_max_aspect = num(n, "max_aspect", 0.0);
+  if (w.img_max_aspect != 0.0 && w.img_max_aspect < 1.0) {
+    ctx.warn("ari: image '" + label + "': max_aspect: " + str(n, "max_aspect") +
+             " is under 1 (a box's long side over its short one) — ignored");
+    w.img_max_aspect = 0.0;
+  }
   w.bind = str(n, "bind"); // optional: the image name or URI comes from this key instead of src
   w.media_auth = str(n, "auth");
   w.media_status = str(n, "status");
@@ -2316,6 +2376,7 @@ CVC_ARI_NOINLINE void parse_button(Ctx &ctx, const YAML::Node &n, const std::str
   w.button_icon = str(n, "icon");
   w.media_auth = str(n, "auth");
   w.icon_size = static_cast<float>(std::max(0.0, num(n, "icon_size", 0.0)));
+  w.default_button = flag(n, "default", false); // §5.10 Enter in its form's text fields presses it
   if (has(n, "selected")) {
     const YAML::Node s = n["selected"];
     const std::string v = s.IsScalar() ? s.Scalar() : std::string();
@@ -2343,6 +2404,8 @@ CVC_ARI_NOINLINE void parse_scalar_widget(const YAML::Node &n, Widget &w) {
     w = separator();
   else if (s == "windows_menu")
     w = windows_menu();
+  else if (s == "app_menus") // ARIADNE_SHELL.md 4.9 (SH19) the applications' menus, here
+    w = app_menus();
   else if (s == "clock") // §5.22: the tray's clock, placed here among a menubar's tray icons
     w = tray_clock();
   else if (s == "bell") // §5.24: the tray's bell, placed here among a menubar's tray icons
@@ -2415,7 +2478,15 @@ CVC_ARI_NOINLINE bool parse_leaf(Ctx &ctx, const YAML::Node &n, const std::strin
     w = separator();
   else if (type == "windows_menu") // §5.9: `windows_menu: View` puts the built-in Windows menu here
     w = windows_menu_setting(label);
-  else if (type == "menu_item")
+  else if (type == "app_menus") // ARIADNE_SHELL.md 4.9 (SH19) the applications' menus, here
+    w = app_menus();
+  else if (type == "app_menu") { // ... one application's, by its mount id
+    parse_menu_item(ctx, n, label, w);
+    w.kind = Kind::AppMenu;
+    w.bind = str(n, "app");
+    if (w.bind.empty())
+      ctx.warn("ari: app_menu '" + label + "' has no app: — it is a plain item");
+  } else if (type == "menu_item")
     parse_menu_item(ctx, n, label, w);
   else if (type == "text")
     parse_text(ctx, n, label, w);
@@ -2484,6 +2555,11 @@ CVC_ARI_NOINLINE void parse_menu(Ctx &ctx, const YAML::Node &n, const std::strin
                                  Widget &w) {
   w.kind = Kind::Menu;
   w.label = label;
+  // ARIADNE_SHELL.md 4.9 (SH19) the application's own menu, spliced into its menu when mounted
+  if (const std::string role = str(n, "role"); role == "app")
+    w.app_role = true;
+  else if (!role.empty())
+    ctx.warn("ari: menu '" + label + "': role: '" + role + "' is not a role (app); ignored");
   parse_seq(ctx, has(n, "items") ? n["items"] : n["children"], w.children);
 }
 
@@ -2522,6 +2598,7 @@ CVC_ARI_NOINLINE void window_keys(Ctx &ctx, const YAML::Node &n, const std::stri
   w.start_maximized = start_maximized(ctx, n, label); // §5.9 maximized: true | phone
   w.resizable = flag(n, "resizable", true);           // §5.9 the user resizes it by an edge
   w.modal = flag(n, "modal", false);                  // §5.32 the others take no input meanwhile
+  w.drag_anywhere = flag(n, "drag_anywhere", false);  // §5.9 its body moves it too
 }
 
 // A window or an overlay: its title (the label) and its children.
@@ -2597,9 +2674,35 @@ CVC_ARI_NOINLINE void parse_tabs(Ctx &ctx, const YAML::Node &n, const std::strin
   }
 }
 
+// A table's rows' or a tree's nodes' selection: `select:` (none, single or multi; a flag is single
+// or none; `dflt` without one, or single when a selection: key is given), the `selection:` key it
+// is kept at, and the `on_select:` and `on_activate:` handlers.
+CVC_ARI_NOINLINE void parse_row_select(Ctx &ctx, const YAML::Node &n, const std::string &name,
+                                       SelectMode dflt, RowSelect &out) {
+  out.selection = str(n, "selection");
+  out.on_select = str(n, "on_select");
+  out.on_activate = str(n, "on_activate");
+  out.mode = !out.selection.empty() && dflt == SelectMode::Off ? SelectMode::Single : dflt;
+  if (const YAML::Node s = n["select"]; s) {
+    const std::string v = s.IsScalar() ? s.Scalar() : std::string();
+    if (v == "none")
+      out.mode = SelectMode::Off;
+    else if (v == "single")
+      out.mode = SelectMode::Single;
+    else if (v == "multi" || v == "multiple")
+      out.mode = SelectMode::Multi;
+    else if (s.IsScalar() && (flag_scalar(s, false) || !flag_scalar(s, true)))
+      out.mode = flag_scalar(s, false) ? SelectMode::Single : SelectMode::Off;
+    else
+      ctx.warn(name + ": select: '" + v + "' is not none, single or multi — ignored");
+  }
+  if (out.mode == SelectMode::Off && !out.on_select.empty())
+    ctx.warn(name + ": on_select: with select: none never runs");
+}
+
 // A table's keys besides its cells: the sort's bind and on:, its columns (each a label, a width as
 // a col_widths entry takes it, and a sort key), rows:, and the grid they make (resizable: by
-// default, borders:, the header row).
+// default, borders:, the header row); and its rows' selection (parse_row_select) with row_key:.
 CVC_ARI_NOINLINE void table_keys(Ctx &ctx, const YAML::Node &n, const std::string &label,
                                  Widget &w) {
   const std::string name = "ari: table '" + (has(n, "id") ? str(n, "id") : label) + "'";
@@ -2627,8 +2730,45 @@ CVC_ARI_NOINLINE void table_keys(Ctx &ctx, const YAML::Node &n, const std::strin
             flag(n, "resizable", true));
   w.label = label;
   parse_borders(n["borders"], w.layout);
+  w.layout.fill = flag(n, "fill"); // the rest of its window, both ways
   if (!has(n, "rows"))
     ctx.warn(name + " has no rows: — it draws its header alone");
+  if (has(n, "select") || has(n, "selection") || has(n, "on_select") || has(n, "on_activate") ||
+      has(n, "row_key")) {
+    auto spec = std::make_shared<TableSpec>(*w.table);
+    parse_row_select(ctx, n, name, SelectMode::Off, spec->select);
+    spec->row_key = str(n, "row_key");
+    if (!spec->row_key.empty() && spec->select.mode == SelectMode::Off)
+      ctx.warn(name + ": row_key: names rows for a selection, and it has no select: — unused");
+    w.table = std::move(spec);
+  }
+}
+
+// A tree over the children of its bind: (each node opening onto its own), selected into a key,
+// with its label field, how deep it goes, its height and its handlers.
+CVC_ARI_NOINLINE void parse_tree(Ctx &ctx, const YAML::Node &n, const std::string &label,
+                                 Widget &w) {
+  const std::string name = "ari: tree '" + (has(n, "id") ? str(n, "id") : label) + "'";
+  w = tree(std::string(), str(n, "bind"));
+  w.label = label;
+  auto spec = std::make_shared<TreeSpec>();
+  parse_row_select(ctx, n, name, SelectMode::Single, spec->select);
+  spec->field = str(n, "field");
+  spec->on_expand = str(n, "on_expand");
+  spec->empty = str(n, "empty");
+  for (auto [key, out] : {std::pair<const char *, int *>{"depth", &spec->depth},
+                          std::pair<const char *, int *>{"rows", &spec->rows}}) {
+    if (!has(n, key))
+      continue;
+    const double v = num(n, key, -1.0);
+    if (v < 0.0)
+      ctx.warn(name + ": " + key + ": is a count, 0 or more — ignored");
+    else
+      *out = static_cast<int>(std::min(v, 1e6));
+  }
+  w.tree = std::move(spec);
+  if (w.bind.empty())
+    ctx.warn(name + " has no bind: — it has no root, and shows nothing");
 }
 
 // A table: its keys, then its cells (the row template, one per column), as many as it has columns.
@@ -2704,6 +2844,7 @@ CVC_ARI_NOINLINE void warn_unknown_widget_key(Ctx &ctx, const YAML::Node &n) {
 CVC_ARI_NOINLINE void group_keys(const YAML::Node &n, Widget &w) {
   w.layout = parse_layout(n["layout"]);
   w.size = parse_size(n["size"]);
+  w.max_width = std::max(0.0, num(n, "max_width", 0.0));
 }
 
 // A group or a panel, or a map with no widget type, `type` empty: a bare `{ children: [...] }` is a
@@ -2760,6 +2901,8 @@ void parse_widget_impl(Ctx &ctx, const YAML::Node &n, Widget &w) {
     parse_window(ctx, n, label, w);
   else if (type == "tabs")
     parse_tabs(ctx, n, label, w);
+  else if (type == "tree")
+    parse_tree(ctx, n, label, w);
   else if (type == "table")
     parse_table(ctx, n, label, w);
   else if (parse_leaf(ctx, n, type, label, w))
@@ -3009,15 +3152,16 @@ CVC_ARI_NOINLINE void common_keys(Ctx &ctx, const YAML::Node &n, Widget &w) {
   }
 }
 
-// §5.30 a right-click menu over a window, a group or a viewport (a scene view: any custom
-// widget is one item, and a viewport adds its pick to the menu's event).
+// §5.30 a right-click menu over a window, a group, a table, a tree or a viewport (a scene view: any
+// custom widget is one item, and a viewport adds its pick to the menu's event).
 CVC_ARI_NOINLINE void widget_context_menu(Ctx &ctx, const YAML::Node &n, Widget &w) {
-  if (w.kind == Kind::Window || w.kind == Kind::Group || w.kind == Kind::Custom)
+  if (w.kind == Kind::Window || w.kind == Kind::Group || w.kind == Kind::Custom ||
+      w.kind == Kind::Table || w.kind == Kind::Tree)
     parse_context_menu(ctx, n["context_menu"], w, "'" + (w.id.empty() ? w.label : w.id) + "': ");
   else
     ctx.warn("ari: '" + (w.id.empty() ? w.label : w.id) +
-             "': context_menu: goes on a window, a group, a viewport or the document — "
-             "ignored here");
+             "': context_menu: goes on a window, a group, a viewport, a table, a tree or the "
+             "document — ignored here");
 }
 
 // Nested repeat is single-level: only one `{i}` token exists, so an inner repeat cannot
@@ -3709,6 +3853,8 @@ CVC_ARI_NOINLINE void include_site_keys(Ctx &ctx, const YAML::Node &n, Widget &w
       w.resizable = flag(n, "resizable", true);
     if (n["modal"]) // §5.32 a component's window opened as a dialog
       w.modal = flag(n, "modal", false);
+    if (n["drag_anywhere"]) // §5.9
+      w.drag_anywhere = flag(n, "drag_anywhere", false);
   }
 }
 
@@ -4085,7 +4231,19 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
   // expression; `{i}` its instance under repeat:), which names it when not empty.
   if (has(n, "name"))
     w.app_name_bind = str(n, "name");
+  // ARIADNE_SHELL.md 4.9 (SH19) how its application's menu shows in its parent's
+  if (has(n, "menu")) {
+    w.mount_menu = str(n, "menu");
+    if (w.mount_menu == "submenu")
+      w.mount_menu.clear();
+    else if (w.mount_menu != "inline" && w.mount_menu != "none") {
+      ctx.warn("ari: load '" + uri + "': menu: '" + w.mount_menu +
+               "' is submenu, inline or none; submenu is used");
+      w.mount_menu.clear();
+    }
+  }
   w.functions = make_function_scope(std::move(sub.functions)); // only these, even if none
+  w.base_dir = sub.base_dir; // its programs' relative URIs resolve where its data: block's do
   // §12: carry the fragment's own init: so the Runtime can run it once at the sub-prefix (the
   // loader is state-free; it captures the script, the Runtime executes it). A non-scalar init: is
   // a malformed script — warn (matching the top-level document path), never silently drop it.
@@ -4108,6 +4266,17 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
     else
       ctx.warn("ari: load '" + uri +
                "': the fragment's on_tick: must be a scalar state_exec script string — ignored");
+  }
+  // ARIADNE.md §9.8.3 its relay: block (transfix/libcvc#1683): a mounts: entry's is carried for the
+  // host, which joins it as the application opens (relay_session.h's pool). A load: module is part
+  // of its document, which holds the relay: block.
+  if (frag.IsMap() && frag["relay"]) {
+    if (ctx.site_is_app)
+      w.relay = std::make_shared<const Value>(to_value(frag["relay"]));
+    else
+      ctx.warn("ari: load '" + uri +
+               "': the fragment's relay: block is joined only when it opens as an application (a "
+               "mounts: entry); as a load: module it is ignored");
   }
   // §7.6 and its requires: (parsed as it opened, open_mount), which AppRuntime checks against the
   // host like the document's, its grant tokens against what it was granted.
@@ -4135,8 +4304,9 @@ CVC_ARI_NOINLINE void finish_mount(Ctx &ctx, const YAML::Node &n, const std::str
       ctx.warn(not_held(uri, std::string(lane.key) + ":", lane.token));
   }
   if (frag.IsMap() && frag["keys"]) {
+    grants->declared_keys = parse_keys(ctx, frag["keys"]);
     if (grants->holds("delegate.keys"))
-      grants->keys = parse_keys(ctx, frag["keys"]);
+      grants->keys = grants->declared_keys;
     else
       ctx.warn(not_held(uri, "keys:", "delegate.keys"));
   }
@@ -4341,7 +4511,9 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
                "documents open with the defaults");
     } else {
       for (const auto &kv : op) {
-        const std::string key = kv.first.as<std::string>();
+        const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+        if (key.rfind("x-", 0) == 0)
+          continue; // an extension key: the schema allows it
         const YAML::Node v = kv.second;
         const auto flag = [&](bool &out) {
           if (!v.IsScalar() || (v.Scalar() != "true" && v.Scalar() != "false" &&
@@ -4377,7 +4549,9 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
                "this process");
     } else {
       for (const auto &kv : pr) {
-        const std::string key = kv.first.as<std::string>();
+        const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+        if (key.rfind("x-", 0) == 0)
+          continue; // an extension key: the schema allows it
         const YAML::Node v = kv.second;
         if (key == "bind" && v.IsScalar() && !v.Scalar().empty() && v.Scalar().front() != '(') {
           p->bind = v.Scalar();
@@ -4530,6 +4704,10 @@ void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w, LoadOutcome *outcome)
 // A document's settings that are widgets in its group, after its own widgets: the Windows menu's,
 // the tray clock's and the tray bell's.
 CVC_ARI_NOINLINE void document_settings(const YAML::Node &doc, std::vector<Widget> &roots) {
+  // ARIADNE_SHELL.md 4.9 (SH19) `app_menus:` where the applications' menus go: the bar, none, or
+  // a menu of that title.
+  if (const YAML::Node am = doc["app_menus"]; am.IsDefined() && am.IsScalar())
+    roots.push_back(app_menus_setting(am.Scalar()));
   // §5.9: `windows_menu: false` turns the built-in Windows menu off; a string renames it.
   const YAML::Node wm = doc["windows_menu"];
   if (wm.IsDefined() && wm.IsScalar())
@@ -4579,19 +4757,10 @@ void parse_document(Ctx &ctx, const YAML::Node &doc, Widget &w) {
   document_settings(doc, w.children);
 }
 
-void vec3(const YAML::Node &n, const char *key, float out[3]) {
-  const YAML::Node v = n[key];
-  if (v && v.IsSequence() && v.size() >= 3)
-    for (int i = 0; i < 3; ++i)
-      out[i] = static_cast<float>(v[i].as<double>());
-}
+// `key`'s three (two) numbers into out; anything else leaves out as it was (numbers_into).
+void vec3(const YAML::Node &n, const char *key, float out[3]) { numbers_into(n[key], 3, out); }
 
-void vec2(const YAML::Node &n, const char *key, float out[2]) {
-  const YAML::Node v = n[key];
-  if (v && v.IsSequence() && v.size() >= 2)
-    for (int i = 0; i < 2; ++i)
-      out[i] = static_cast<float>(v[i].as<double>());
-}
+void vec2(const YAML::Node &n, const char *key, float out[2]) { numbers_into(n[key], 2, out); }
 
 // Convert a YAML subtree into the backend-neutral Value tree (§ extensibility), so a
 // custom node's props / a custom block's content can be read without yaml-cpp. Keys
@@ -4775,6 +4944,7 @@ SceneWorldSpec parse_scene_world(const YAML::Node &w) {
   spec.source = str(w, "source");
   spec.cell = num(w, "cell", spec.cell);
   spec.half = num(w, "half", spec.half);
+  spec.thread = flag(w, "thread", spec.thread);
   return spec;
 }
 
@@ -4932,12 +5102,11 @@ SceneTransferFunction parse_scene_tf(Ctx &ctx, const YAML::Node &t, const std::s
                "alpha, isocontours, or the legacy points, window, auto_domain)");
   }
   tf.auto_domain = flag(t, "auto_domain", true);
-  const YAML::Node win = t["window"];
-  if (win && win.IsSequence() && win.size() >= 2) {
+  if (double win[2] = {}; numbers_into(t["window"], 2, win)) {
     tf.has_window = true;
     tf.auto_domain = false; // an explicit window fixes the domain
-    tf.window_min = win[0].as<double>();
-    tf.window_max = win[1].as<double>();
+    tf.window_min = win[0];
+    tf.window_max = win[1];
   }
   const YAML::Node pts = t["points"];
   if (pts && pts.IsSequence())
@@ -4946,8 +5115,7 @@ SceneTransferFunction parse_scene_tf(Ctx &ctx, const YAML::Node &t, const std::s
       tp.value = num(p, "value", 0.0);
       const YAML::Node c = p["color"];
       if (c && c.IsSequence())
-        for (std::size_t i = 0; i < 4 && i < c.size(); ++i)
-          tp.color[i] = static_cast<float>(c[i].as<double>());
+        numbers_into(c, std::min<std::size_t>(4, c.size()), tp.color);
       tf.points.push_back(tp);
     }
   if (!tf.has_model)
@@ -5405,25 +5573,24 @@ CVC_ARI_NOINLINE void scene_node_keys(Ctx &ctx, const YAML::Node &n, SceneNode &
         sn.source_primitive = "plane";
         if (plane.IsMap())
           sn.plane_size = static_cast<float>(num(plane, "size", sn.plane_size));
-        else if (plane.IsScalar())
-          sn.plane_size = static_cast<float>(plane.as<double>());
+        else if (double d = 0.0; number_into(plane, d))
+          sn.plane_size = static_cast<float>(d);
       } else if (const YAML::Node box = src["box"]) {
         // source: { box: { size: [x, y, z] } } or { box: <edge> } — a box centred on the origin.
         sn.source_primitive = "box";
         const YAML::Node size = box.IsMap() ? box["size"] : box;
-        if (size && size.IsSequence() && size.size() >= 3) {
-          for (std::size_t i = 0; i < 3; ++i)
-            sn.box_size[i] = static_cast<float>(size[i].as<double>());
-        } else if (size && size.IsScalar()) {
-          sn.box_size[0] = sn.box_size[1] = sn.box_size[2] = static_cast<float>(size.as<double>());
+        if (size && size.IsSequence()) {
+          numbers_into(size, 3, sn.box_size);
+        } else if (double d = 0.0; number_into(size, d)) {
+          sn.box_size[0] = sn.box_size[1] = sn.box_size[2] = static_cast<float>(d);
         }
       } else if (const YAML::Node sphere = src["sphere"]) {
         // source: { sphere: { radius } } or { sphere: <radius> } — a sphere about the origin.
         sn.source_primitive = "sphere";
         if (sphere.IsMap())
           sn.sphere_radius = static_cast<float>(num(sphere, "radius", sn.sphere_radius));
-        else if (sphere.IsScalar())
-          sn.sphere_radius = static_cast<float>(sphere.as<double>());
+        else if (double d = 0.0; number_into(sphere, d))
+          sn.sphere_radius = static_cast<float>(d);
       } else if (const YAML::Node sdf = src["sdf"]) {
         // source: { sdf: { mesh: <uri>, dim: N, algorithm: v1|v2|igl } } — a volren/volslice
         // volume computed as the signed distance field of a mesh (no pre-baked volume asset).
@@ -5470,10 +5637,7 @@ CVC_ARI_NOINLINE void scene_node_keys(Ctx &ctx, const YAML::Node &n, SceneNode &
             SceneHeightColorBand band;
             band.max_height =
                 static_cast<float>(num(c, "max_height", num(c, "below", band.max_height)));
-            const YAML::Node cc = c["color"];
-            if (cc && cc.IsSequence() && cc.size() >= 3)
-              for (int i = 0; i < 3; ++i)
-                band.color[i] = static_cast<float>(cc[i].as<double>());
+            numbers_into(c["color"], 3, band.color);
             sn.heightfield.colors.push_back(band);
           }
       } else if (src["data"]) {
@@ -5490,10 +5654,7 @@ CVC_ARI_NOINLINE void scene_node_keys(Ctx &ctx, const YAML::Node &n, SceneNode &
   const YAML::Node mat = n["material"];
   if (mat && mat.IsMap()) {
     sn.has_material = true;
-    const YAML::Node col = mat["color"];
-    if (col && col.IsSequence() && col.size() >= 3)
-      for (int i = 0; i < 3; ++i)
-        sn.color[i] = static_cast<float>(col[i].as<double>());
+    numbers_into(mat["color"], 3, sn.color);
     sn.ambient = static_cast<float>(num(mat, "ambient", sn.ambient));
     sn.diffuse = static_cast<float>(num(mat, "diffuse", sn.diffuse));
     sn.use_single_color = flag(mat, "single_color", true);
@@ -5560,12 +5721,10 @@ CVC_ARI_NOINLINE void scene_node_keys(Ctx &ctx, const YAML::Node &n, SceneNode &
       for (const char *key : {"scale", "offset"}) {
         float *out = std::string(key) == "scale" ? sn.uv_scale : sn.uv_offset;
         const YAML::Node v = uv[key];
-        if (v && v.IsSequence() && v.size() >= 2) {
-          out[0] = static_cast<float>(v[0].as<double>());
-          out[1] = static_cast<float>(v[1].as<double>());
-        } else if (v && v.IsScalar()) {
-          out[0] = out[1] = static_cast<float>(v.as<double>());
-        }
+        if (v && v.IsSequence())
+          numbers_into(v, 2, out);
+        else if (double d = 0.0; number_into(v, d))
+          out[0] = out[1] = static_cast<float>(d);
       }
     }
     sn.material_opaque = flag(mat, "opaque", false);
@@ -5627,13 +5786,10 @@ CVC_ARI_NOINLINE void scene_node_keys(Ctx &ctx, const YAML::Node &n, SceneNode &
     vec3(tf, "position", sn.position);
     vec3(tf, "rotation", sn.rotation);
     const YAML::Node sc = tf["scale"];
-    if (sc && sc.IsSequence() && sc.size() >= 3)
-      for (int i = 0; i < 3; ++i)
-        sn.scale[i] = static_cast<float>(sc[i].as<double>());
-    else if (sc && sc.IsScalar()) {
-      const float s = static_cast<float>(num(tf, "scale", 1.0));
-      sn.scale[0] = sn.scale[1] = sn.scale[2] = s; // scalar → uniform scale
-    }
+    if (sc && sc.IsSequence())
+      numbers_into(sc, 3, sn.scale);
+    else if (double s = 0.0; number_into(sc, s))
+      sn.scale[0] = sn.scale[1] = sn.scale[2] = static_cast<float>(s); // scalar → uniform scale
   }
   const YAML::Node fit = n["fit"];
   if (fit && fit.IsMap()) {
@@ -5684,10 +5840,7 @@ CVC_ARI_NOINLINE void scene_node_keys(Ctx &ctx, const YAML::Node &n, SceneNode &
         SceneIsosurface si;
         si.value = num(s, "value", 0.0);
         si.opacity = static_cast<float>(num(s, "opacity", 1.0));
-        const YAML::Node c = s["color"];
-        if (c && c.IsSequence() && c.size() >= 3)
-          for (int i = 0; i < 3; ++i)
-            si.color[i] = static_cast<float>(c[i].as<double>());
+        numbers_into(s["color"], 3, si.color);
         si.shininess = static_cast<float>(num(s, "shininess", 10.0));
         sn.volren.isosurfaces.push_back(si);
       }
@@ -6095,9 +6248,7 @@ Scene parse_scene(Ctx &ctx, const YAML::Node &s) {
       } else if (fo.IsMap()) {
         f.present = true;
         f.follow_camera = str(fo, "follow") == "camera";
-        if (const YAML::Node c = fo["center"]; c && c.IsSequence() && c.size() >= 3)
-          for (int i = 0; i < 3; ++i)
-            f.center[i] = c[i].as<double>();
+        numbers_into(fo["center"], 3, f.center);
         f.radius = num(fo, "radius", f.radius);
         f.min_radius = num(fo, "min_radius", f.min_radius);
         f.max_radius = num(fo, "max_radius", f.max_radius);
@@ -6118,17 +6269,13 @@ Scene parse_scene(Ctx &ctx, const YAML::Node &s) {
     // background: [r,g,b] (solid) OR { top: [r,g,b], bottom: [r,g,b] } (vertical gradient).
     sc.has_background = true;
     if (bg.IsSequence() && bg.size() >= 3) {
-      for (int i = 0; i < 3; ++i)
-        sc.background_top[i] = sc.background_bottom[i] = static_cast<float>(bg[i].as<double>());
+      if (numbers_into(bg, 3, sc.background_top))
+        std::copy(sc.background_top, sc.background_top + 3, sc.background_bottom);
       sc.background_gradient = false;
     } else if (bg.IsMap()) {
       sc.background_gradient = true;
-      if (const YAML::Node top = bg["top"]; top && top.IsSequence() && top.size() >= 3)
-        for (int i = 0; i < 3; ++i)
-          sc.background_top[i] = static_cast<float>(top[i].as<double>());
-      if (const YAML::Node bot = bg["bottom"]; bot && bot.IsSequence() && bot.size() >= 3)
-        for (int i = 0; i < 3; ++i)
-          sc.background_bottom[i] = static_cast<float>(bot[i].as<double>());
+      numbers_into(bg["top"], 3, sc.background_top);
+      numbers_into(bg["bottom"], 3, sc.background_bottom);
     }
   }
   if (const YAML::Node env = s["environment"]) {
@@ -7183,6 +7330,7 @@ MountResult load_mount(cvc::app &app, const MountRequest &req) {
     ctx.held = req.held_by;
     ctx.site_grants = req.grants.get(); // null: the site has no grants:, so the defaults
     ctx.site_argv = req.has_argv ? &req.argv : nullptr;
+    ctx.site_is_app = true;
     // ARIADNE_SHELL.md 4.12 who it runs as: a sandboxed one reads only what the sandbox lets it.
     if (!req.principal.empty() && sandboxed_principal(req.principal)) {
       auto who = std::make_shared<ScopePrincipal>();

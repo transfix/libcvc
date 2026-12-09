@@ -1,0 +1,15 @@
+# alpha.ari for a browser page (transfix/libcvc#1683; arigl_web_smoke.mjs --arisrv, with
+# mounted_apps_web.ari). It names no url, so the page's --relay is its relay, and it shares the
+# page's connection. It mirrors svc. A stock arisrv runs no functions, so once joined it runs a
+# client program (room-run) and keeps its value, and keeps the relay's answer to a room-call:
+# "unavailable" from the relay itself, which only a joined connection gets.
+meta: { name: Alpha, min_libcvc: 4.0.12 }
+relay:
+  subscribe: [svc]
+on_tick: |
+  (if (and (= (state-get "relay.status") "joined") (not (state-get "ran")))
+    (begin
+      (state-set "ran" "1")
+      (state-set "run" (room-run "(+ (car args) 1)" 41))
+      (state-set "call" (try (begin (room-call "echo" 1) "no error")
+                             (catch (RuntimeError e) (get-attr e "message"))))))

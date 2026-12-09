@@ -1475,6 +1475,7 @@ struct pycvc_py_conversion {
 %include "pycvc_mol.i"
 %include "pycvc_pocket_tunnel.i"        // after segmentation.i: it uses _params_from
 %include "pycvc_secondary_structures.i" // ... as this does
+%include "pycvc_surface_curation.i"     // ... and this
 
 // ── UTF-8 display-width utilities (cvc::text, roadmap §17) ───────────────
 // text_display_width / _pad_to_width / _truncate_to_width / … so a pycvc UI does
@@ -1604,6 +1605,7 @@ class AsyncStateObserver(state_observer):
 #include <cvc/state/state_exec/heap.h>
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/parser.h>
+#include <cvc/state/state_exec/state_inspect.h> // SDK-8: state_info, state_set_typed
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/resource_policy.h>
 #include <cvc/state/state_exec/scheduler.h>
@@ -4625,6 +4627,38 @@ const size_t kJsonMaxDepth = 512;
 const size_t kJsonMaxIndent = 10;
 std::unique_ptr<data_job> make_json_parse_job(std::string text);
 std::unique_ptr<data_job> make_json_encode_job(value_t v, size_t indent = 0);
+// (parse text) as a job: DSL text as code; a syntax error raises pycvc.parse_error.
+std::unique_ptr<data_job> make_parse_job(std::string text);
+
+// ── The state inspector's reads and write-back (SDK-8, state_inspect.h) ──
+// The DSL's (state-info PATH) and (state-set-typed PATH TEXT [TYPE]), on a pycvc.State (the app's
+// root is pycvc.State.instance(app)): state_info is a dict, or None when there is no node at the
+// path. Text that is not of the node's type raises ValueError, a read-only node PermissionError;
+// neither writes. state::childNames() is the one-level listing (pycvc.State.childNames,
+// state_children).
+%exception state_set_typed {
+  try {
+    $action
+  } catch (const cvc::read_only_error &e) {
+    PyErr_SetString(PyExc_PermissionError, e.what());
+    SWIG_fail;
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%exception typed_value_text {
+  try {
+    $action
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  }
+}
+value_t state_info(cvc::state &root, const std::string &path);
+std::string typed_value_text(const std::string &type, const std::string &text);
+std::string state_set_typed(cvc::state &root, const std::string &path, const std::string &text,
+                            const std::string &as_type = std::string());
 
 // ── stdlib_registry (stdlib.h) ──
 // A new registry holds the built-in modules; no registry is shared. register_function takes a
@@ -4881,11 +4915,13 @@ def register_intrinsics(env, ctx):
 %include "pycvc_exec.h"
 
 // pycvc.ExecPool(app, threads=None, size=None, prefix="exec_pool", fresh_env=False,
-// idle_timeout=60.0) (docs/STATE_EXEC_THREADED.md 4.12; S1-Q5): many programs at once on the app's
+// idle_timeout=60.0, spawn_groups=0, mode=None) (docs/STATE_EXEC_THREADED.md 4.12; S1-Q5; spawn
+// sets, S3-Q13; mode="continuous", S2-Q6's follow-up): many programs at once on the app's
 // exec_pool. Keywords, as Exec's: the constructor is one declaration. An argument it can't take
-// raises ValueError. run_all, register_fn, register_async_fn, stats() (a dict of run_all's batch
-// wait counters, S2a.8), info(pid) (a process's published row, S2b) and close() are methods;
-// threads and prefix (the one its pooled Execs use: the default's pick) are read-only properties.
+// raises ValueError. run_all, run (one program on pooled Exec 0), register_fn, register_async_fn,
+// stats() (a dict of run_all's wait counters, S2a.8), info(pid) (a process's published row, S2b)
+// and close() are methods; threads, prefix (the one its pooled Execs use: the default's pick) and
+// mode ("fork_join" or "continuous") are read-only properties.
 %feature("kwargs") pycvc::ExecPool::ExecPool;
 %feature("kwargs") pycvc::ExecPool::register_async_fn;
 %exception pycvc::ExecPool::ExecPool {
@@ -4898,6 +4934,7 @@ def register_intrinsics(env, ctx):
 }
 %rename(_threads) pycvc::ExecPool::threads;
 %rename(_prefix) pycvc::ExecPool::prefix;
+%rename(_mode) pycvc::ExecPool::mode;
 %include "pycvc_exec_pool.h"
 %extend pycvc::ExecPool {
   // info(pid): the process's row as its group last published it (S2-Q9; exec_pool::info), a dict
@@ -4954,6 +4991,8 @@ def register_intrinsics(env, ctx):
                        doc="The app pool's worker count (the real one).")
     prefix = property(lambda self: self._prefix(),
                       doc="The prefix its pooled Execs are chrooted under (the default's pick).")
+    mode = property(lambda self: self._mode(),
+                    doc='How its batches pump the pooled groups: "fork_join" or "continuous".')
   %}
 }
 

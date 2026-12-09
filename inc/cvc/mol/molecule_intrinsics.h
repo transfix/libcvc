@@ -32,11 +32,31 @@
 //   (mol.ses m [params])             its solvent-excluded surface's distance field, a cvc::volume
 //                                    (cvc/mol/ses.h; its isosurface at probe_radius is the SES);
 //                                    params ses_params' fields
+//   (mol.surface field [params])     a field's surface (cvc/mol/surface.h): a dict, mesh (a
+//                                    cvc::geometry; empty with mesh false), triangles, area (Å²),
+//                                    volume (Å³, where the field is at least the isovalue) and
+//                                    isovalue; field a cvc::volume (mol.ses's or mol.blur's) or a
+//                                    state path holding one; params surface_params' fields
+//                                    (isovalue, default 1.4, an SES's probe; a blur's surface is
+//                                    at 1; mesh, which needs a build with isosurfacing)
+//   (mol.skin m surface [params])    a receptor's skin points from its surface (cvc/mol/skin.h,
+//                                    TexMol's SkinGenerator): a dict, points (a
+//                                    cvc::mol::f2d_points: the atoms' centres, then each vertex
+//                                    moved out along its normal unless one taken lies within
+//                                    clash_distance), interior and skin (their counts); surface a
+//                                    cvc::geometry with normals or faces (mol.surface's mesh) or a
+//                                    state path holding one; params skin_params' fields
+//                                    (probe_radius, band_width, clash_distance)
+//   (mol.populate m [params])        the skin points on a grid (TexMol's AtomPopulator): a dict,
+//                                    points, interior and skin as mol.skin's, boundary (the cells
+//                                    the solvent-accessible surface crosses, a count) and dims;
+//                                    params populate_params' fields (probe_radius, dims, seed)
 //   (mol.view m [params])            a dict: spheres, sticks and cartoon (cvc::geometry, the meshes
 //                                    cvc/mol/view.h builds; spheres only with sphere_mesh), atoms,
 //                                    bonds and residues; params view_params' fields
 //
-// mol.torsions, mol.blur, mol.colored-blur, mol.ses and mol.view are jobs, each in
+// mol.torsions, mol.blur, mol.colored-blur, mol.ses, mol.surface, mol.skin, mol.populate and
+// mol.view are jobs, each in
 // cvc/core/job_intrinsics.h's three forms:
 // `(op ...)` waits, `(op-async ...)` gives a future, `(op-start ... target)` the task's pid at
 // once, the task publishing its keys under `target` and its result at `target.result` (the form for
@@ -65,6 +85,9 @@ job_op molecule_torsions_op(sliced_threading threading = sliced_threading::autom
 job_op molecule_blur_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_colored_blur_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_ses_op(sliced_threading threading = sliced_threading::automatic);
+job_op molecule_surface_op(sliced_threading threading = sliced_threading::automatic);
+job_op molecule_skin_op(sliced_threading threading = sliced_threading::automatic);
+job_op molecule_populate_op(sliced_threading threading = sliced_threading::automatic);
 job_op molecule_view_op(sliced_threading threading = sliced_threading::automatic);
 // mol.info, the three ops' forms, and job.cancel and params.*, in `env`.
 void register_molecule_intrinsics(state_exec::environment_ptr env,

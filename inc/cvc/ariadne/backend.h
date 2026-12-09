@@ -83,6 +83,9 @@ struct StringEdit {
   bool changed = false;
   bool committed = false;
   std::string value;
+  // The commit was the Enter key (or keypad Enter), not focus leaving: the field's window or group
+  // presses its `default: true` button (§5.10).
+  bool entered = false;
 };
 // A message field's edit (Kind::MessageInput). `submitted`: the user sent it (Enter), and `value`
 // is the message; the backend has cleared its field and keeps focus there. `committed` without
@@ -282,6 +285,58 @@ bool heatmap_color(const std::vector<HeatmapStop> &ramp, double v, float rgb[3])
 // A table's header text (Backend::table_header): `label`, and for the column the table is sorted
 // by (`dir` 1 ascending, -1 descending; 0 none) " ▲" or " ▼", or " ^" / " v" without `unicode`.
 std::string table_header_text(const std::string &label, int dir, bool unicode = true);
+// A table's row, as the core hands it to begin_table_row: whether it is selected, whether the
+// table's rows select (`select`, false: they only take a double-click or a menu) and whether many
+// may be (`multi`).
+struct TableRowOptions {
+  bool selected = false;
+  bool select = true;
+  bool multi = false;
+  int rows = 0; // how many rows the table has (a terminal's arrow keys stop at its ends)
+};
+// What the user did to a row this frame (begin_table_row). `clicked`: it was clicked somewhere
+// that takes no click of its own (not a button in a cell), or Space while it has the focus, with
+// Ctrl (`ctrl`: toggle it) or Shift (`shift`: the range to it) held. `activated`: double-clicked,
+// or Enter while it has the focus. `context`: a context menu was asked for on it (a right-click on
+// it, the Menu key or Shift+F10 while it has the focus). `step`: the focus moved off it to the row
+// above (-1) or below (+1) with the arrow keys, the selection going with it (Shift held: extended).
+struct TableRowEvent {
+  bool clicked = false;
+  bool ctrl = false, shift = false;
+  bool activated = false;
+  bool context = false;
+  int step = 0;
+};
+// A tree's visible node (Kind::Tree, Backend::tree): its key under the root (`id`, stable), its
+// text, how deep it is (0: a child of the root), whether it has children to open onto (`branch`),
+// whether it is open and whether it is selected. A node's children follow it, one deeper.
+struct TreeNodeView {
+  std::string id;
+  std::string label;
+  int depth = 0;
+  bool branch = false;
+  bool open = false;
+  bool selected = false;
+};
+struct TreeView {
+  std::vector<TreeNodeView> nodes; // the visible nodes, in order: an open node's children follow it
+  bool select = true;              // a click selects (false: select: none)
+  bool multi = false;              // several may be selected
+  int rows = 0;                    // lines tall where the backend scrolls (0: as tall as it is)
+  std::string empty;               // shown when there are no nodes ("" nothing)
+};
+// What the user did to a tree this frame, each an index into TreeView::nodes (-1: nothing).
+// `toggled`: open or close it (its arrow clicked; Right / Left in a terminal). `clicked`: selected
+// by a click on its text, or Space, with `ctrl` / `shift` held (toggle / range), or reached by the
+// arrow keys (the focus and the selection move together). `activated`: double-clicked, or Enter.
+// `context`: a context menu was asked for on it.
+struct TreeEvent {
+  int toggled = -1;
+  int clicked = -1;
+  bool ctrl = false, shift = false;
+  int activated = -1;
+  int context = -1;
+};
 // What the core hands a backend to draw a settings editor (Kind::Settings): the keys under its
 // root and the branches that hold them, in the order drawn, each key's editor chosen from its
 // metadata (settings_kind). A node's children follow it, one `depth` deeper.
@@ -495,6 +550,11 @@ struct ButtonLook {
 struct MenuItemLook {
   std::string icon;
   std::string letter;
+  // ARIADNE_SHELL.md 4.7 (SH19c) its shortcut, as its key: binding has it now ("Ctrl+N"; "" none),
+  // drawn after the label; shadowed: a key the shell or the backend keeps, which never reaches it
+  // (drawn dimmed, or in parentheses).
+  std::string shortcut;
+  bool shortcut_shadowed = false;
 };
 
 // The fullscreen view's area (Backend::begin_fullscreen_view): `shown` false where the backend has
@@ -632,6 +692,11 @@ public:
   // its edges or corners (a maximize still fills it). Called before every begin_window. Default:
   // ignored (a backend whose windows the user can't resize).
   virtual void next_window_resizable(bool resizable) { (void)resizable; }
+  // §5.9 `drag_anywhere:`, for the NEXT begin_window: true, and the window moves when dragged from
+  // anywhere in it, not only by its title bar (the default), and a drag over its body is the
+  // window's rather than a text selection's (§5.28). Called before every begin_window. Default:
+  // ignored (a backend whose windows move by their title bar or frame only: FTXUI, tvision).
+  virtual void next_window_drag_anywhere(bool anywhere) { (void)anywhere; }
   // §5.32 the NEXT begin_window is a modal window (a `modal:` window, a message box, a file
   // dialog): while it is open the core draws every other window and the menu bar disabled, so they
   // take no input, and raises it when it opens. A backend may also centre it when it first appears
@@ -705,6 +770,14 @@ public:
   // columns keep their proportions at another table width (the ImGui backend does).
   virtual void seed_grid_columns(const std::vector<float> &widths) { (void)widths; }
   virtual std::vector<float> grid_columns() const { return {}; }
+
+  // A table that fills its window (Layout::fill): how many of its rows, after the header, fit in
+  // the height it was given, for the core to write to tree.<id>.fit after the grid closes. The
+  // backend measures it as a text view's fill is measured: the window's height, less where the
+  // rows start and what the window drew after the grid the frame before. 0 where the window fits
+  // its content (it has no height of its own to fill); -1, the default, where the backend does not
+  // measure it (the core writes nothing). Like grid_columns(), it is the last grid's.
+  virtual int grid_fit_rows() const { return -1; }
 
   // Disabled scope (§4 read-lane enabled_when/disabled_when). The core wraps a widget
   // (and its subtree) that a reactive predicate has disabled in begin_disabled()/
@@ -855,6 +928,22 @@ public:
   // (its arrow ASCII where unicode_glyphs() is false) and item_clicked(), so every backend has one.
   // Defined in table_emit.cpp.
   virtual bool table_header(const std::string &label, int dir, bool sortable);
+  // A table row that selects, activates or has a menu (Kind::Table with select:, on_activate: or
+  // context_menu:): begin_table_row right after grid_next_cell opened the row's first cell, before
+  // its widgets, and end_table_row after its last cell's, before the next row's first cell. `id`
+  // is the row's identity (under its push_id). The backend draws the row selected or not and
+  // reports what the user did to it (TableRowEvent); a widget in a cell that takes clicks (a
+  // button) keeps them. By default a checkbox ahead of the first cell's widgets, its click a
+  // row's (a toggle when `multi`), so every backend selects; no activation or menu. Defined in
+  // table_emit.cpp.
+  virtual TableRowEvent begin_table_row(const char *id, int row, const TableRowOptions &o);
+  virtual void end_table_row() {}
+  // A tree (Kind::Tree) titled `label` ("" none), `id` its identity: TreeView's visible nodes,
+  // each indented by its depth, a branch with its open / closed mark. Returns what the user did
+  // (TreeEvent). By default each node is a button of its marks and text, drawn chosen when it is
+  // selected: a click on it selects it, and on a branch already selected opens or closes it, so
+  // every backend has one. Defined in tree_emit.cpp.
+  virtual TreeEvent tree(const char *label, const char *id, const TreeView &view);
   // A settings editor (Kind::Settings) titled `label` ("" none), `id` its identity; see
   // SettingsSpec. By default a flat list from this backend's own widgets, so every backend has
   // one: the search box, then each group as a "[title]" line (and a reset when it has keys to
@@ -897,6 +986,12 @@ public:
   virtual bool menu_item_with(const char *label, const MenuItemLook &look) {
     (void)look;
     return menu_item_action(label);
+  }
+  // ARIADNE_SHELL.md 4.9 (SH19) a submenu with an icon, as menu_item_with draws an item's (a
+  // running application's row in the Apps menu); returns open. Default: the label alone.
+  virtual bool begin_menu_with(const char *label, const MenuItemLook &look) {
+    (void)look;
+    return begin_menu(label);
   }
   // How tall, in device pixels, menu_item_with draws an icon: a menu line at the display's scale,
   // the size the runtime picks an application's icon for (choose_icon). 0: it draws none.
@@ -970,6 +1065,13 @@ public:
     (void)at_least;
     return 0.0f;
   }
+  // §3.0.2 a group's `max_width:` (`px`, the document's): between begin_max_width and
+  // end_max_width (balanced, nested like begin_item_group) the line is at most `px` wide, so text
+  // wraps, a picture or a player that fills the width (`size: "N%"`) and a card's frame stop there,
+  // and the column is centred in a wider room. Default: nothing (a terminal's window is laid out
+  // after its widgets are drawn, so the line's room is its own).
+  virtual void begin_max_width(float px) { (void)px; }
+  virtual void end_max_width() {}
 
   // §4.6 widget-level on_drag_start / on_drag_end: one-shot EDGES for the LAST item drawn.
   // item_drag_started(): the item just became active this frame (a press/drag gesture began).
@@ -1036,10 +1138,10 @@ public:
   // A single-line text field bound to a string state key (Kind::InputText; Kind::InputInt reuses it
   // with the core coercing to/from an int). `key` is the stable per-widget id (the resolved state
   // path), like the sliders, so the backend can hold the in-progress text across frames; `current`
-  // is the value in state at frame start. Returns {changed, committed, value}, where committed is
-  // the write edge (Enter or focus-leave). A backend with no text entry still implements it — a
-  // terminal renders the field read-only and reports no edit. `masked` (`password: true`) shows a
-  // mask in place of the text, never the text itself.
+  // is the value in state at frame start. Returns {changed, committed, value, entered}, where
+  // committed is the write edge (Enter or focus-leave) and entered says it was Enter. A backend
+  // with no text entry still implements it — a terminal renders the field read-only and reports no
+  // edit. `masked` (`password: true`) shows a mask in place of the text, never the text itself.
   virtual StringEdit input_text(const char *label, const char *key, const std::string &current,
                                 bool masked) = 0;
 
@@ -1088,6 +1190,11 @@ public:
     (void)width;
     return false;
   }
+
+  // §5.11 how many of the display's pixels a document px covers where draw_image draws a picture:
+  // the core fits a picture by URI at this scale (media::raster_scale), so its raster is as sharp
+  // as the screen shows it and no larger. The default, 1, is a px on a pixel.
+  virtual double display_scale() const { return 1.0; }
 
   // Draw image `name` inside a BOX_W x BOX_H px box, its aspect ratio kept ("contain"): scaled to
   // touch the box on one axis and centred, the spare width or height left as bars. The box keeps

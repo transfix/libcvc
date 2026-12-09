@@ -172,8 +172,8 @@ about 11 s.
 | Determinism | two runs, a run that reads the robot every step, a restored snapshot and a reset robot all end on the same bits |
 
 The wind's tests (`MujocoRobotWind.*`, on a model of their own: a 0.5 m, 1 kg crate free on the floor
-and a 0.6 × 0.8 m vane on a hinge; Windows, MSVC Release, MuJoCo 4.0.0 from cvcpkg; the Go2's tests
-above were not run on Windows, which had no Menagerie):
+and a 0.6 × 0.8 m vane on a hinge; Windows, MSVC Release, MuJoCo 4.0.0 from cvcpkg. The Go2's tests
+above give the same numbers on Windows, MSVC 19.44 Release, to the digits printed):
 
 | Test | Result |
 |---|---|
@@ -183,6 +183,96 @@ above were not run on Windows, which had no Menagerie):
 | Gusts and the time offset | gusty 10 m/s (gustiness 0.5): the push on the crate runs 5.3 to 15.3 N; air that starts at t = 5 pushes a robot given an offset of 5, not one given 0 |
 | The push ends with its step | one step of 20 m/s, then 1 s of still air: the crate within 0.5 mm of one never blown (9.25 m off with the push restore removed) |
 | What takes wind | a post welded to the world and a mocap body take none (the drag test's sum is the crate's and the vane's alone) |
+
+## Walking: the G1 on velocity commands (`cvc::physics::g1_walker`)
+
+The Unitree G1 humanoid from the Menagerie walks on velocity commands with a pretrained policy,
+evaluated in C++. Headers: `cvc/physics/walk_policy.h` (the policy and its controller, no MuJoCo
+in them) and `cvc/physics/g1_walker.h` (the two on a `mujoco_robot`). Test:
+`physics_g1_walk_test`.
+
+```cpp
+cvc::physics::g1_walker_options o;
+o.model = deps + "/share/mujoco-menagerie/unitree_g1/scene.xml";
+o.terrain = field;                    // as for mujoco_robot
+cvc::physics::g1_walker g1(o);        // standing at rest at (o.x, o.y), facing o.yaw
+g1.set_command(0.6, 0.0, 0.2);        // forward m/s, left m/s, yaw rate rad/s (heading frame)
+g1.step();                            // 20 ms: the policy, then 10 MuJoCo steps of 2 ms
+g1.joint_angles();                    // the 29 joints (Menagerie order), for drawing
+```
+
+- **The policy** is unitreerobotics/unitree_rl_gym's G1 (`deploy/pre_train/g1/motion.pt` at
+  `276801e4`, BSD-3-Clause), the default policy of cy-pca/mujoco-characters (`mjchar walk`,
+  0.2.0). It is an LSTM of 64 units over 47 inputs, then a 32-unit ELU layer, and it drives the 12
+  leg joints at 50 Hz. Its observation is the pelvis's spin, gravity in pelvis axes, the command,
+  the leg angles and speeds, its last action, and a 0.8 s gait clock. The waist and arms are held
+  at the stand pose.
+- **Its weights** are in `src/cvc/physics/g1_rlgym_weights.cpp`, under unitree_rl_gym's licence
+  notice. `tools/walk_policies/gen_g1_rlgym_weights.py` writes that file from mjchar's
+  `g1_rlgym.npz` (checked by its sha256), as float32 numbers unchanged. They are compiled in with
+  `CVC_WITH_MUJOCO` only; without it `g1_walk_policy::available()` is false and the constructors
+  throw `cvc::unsupported_exception`.
+- **The controller** around it is mjchar's `Walker`: the command is clipped to what the policy
+  tracks on the Menagerie's G1 (vx −0.8 to 1.0 m/s, vy ±0.5 m/s, wz ±1 rad/s) and ramped (1.5 m/s²,
+  3 rad/s²). An integral term on the low-passed tracking error is added to what the policy sees,
+  since g1-rlgym alone drifts 0.12 m/s at a zero command and turns 10 to 30 % slow.
+- **The robot** is built with the policy's servos: kp 100/100/100/150/40/40 and kd 2/2/2/4/2/2
+  per leg, the waist held at kp 200 and the arms at kp 40, armature 0.01, no joint friction,
+  targets not clamped to the joints' ranges, a 2 ms step. It starts standing at rest in the stand
+  pose, its feet on the ground (`rest_on_terrain`), upright on any slope.
+- **State.** The policy's memory and the controller's are plain members, so copying a
+  `g1_walk_controller` is a snapshot. `g1_walker::save()` and `restore()` hold the robot's and the
+  controller's state together and replay a run to the bit; `digest()` hashes that state, for a
+  world's snapshot. `reset(x, y, yaw)` stands it somewhere else (a respawn).
+- **Limits.** Flat ground only, no getting up after a fall (`fallen()` says when it has), arms
+  held.
+
+The `mujoco_robot` options this needed are general:
+
+- `joints`: per-joint settings by name, applied as the robot is built: the start angle (over the
+  keyframe's), armature, damping, friction loss, and the servo gains of the joint's actuator.
+- `clamp_targets` (on by default): off, a servo may aim past its joint's range, as a policy
+  trained without that limit expects. The joint's own limit and the force range still hold.
+- `rest_on_terrain` (off by default): a start that is clear of the terrain is also lowered until
+  its nearest geom is within 0.1 mm of it.
+- `reset(x, y, yaw)`: the start's state stood somewhere else, its books begun again.
+
+**Parity with mjchar.** `src/cvc/tests/gen_g1_walk_trace.py` runs mjchar's numpy walker on the
+Menagerie's G1 for 300 control periods (6 s) through five commands. Two of them are past the
+policy's range and get clipped. For each period it records what the controller read (the
+command, the pelvis's rotation and velocity, the leg angles and speeds) and what it wrote (the
+measured velocity, the command the policy got, the 12 targets) in
+`src/cvc/tests/data/g1_rlgym_walk_trace.json`. `G1WalkPolicy.ReplaysMjcharsTrace` feeds each
+period's inputs to `g1_walk_controller`, and the outputs must match. They do: over the 300
+periods the measured velocity and the policy's command are the same doubles, and the targets
+are within 9.4e-16 rad (the test allows 1e-12 and 1e-9 rad).
+
+**Walking in libcvc's MuJoCo.** Windows x86_64, MSVC 19.44 Release, MuJoCo 4.0.0 from cvcpkg, on
+the Menagerie's floor plane, as mjchar's bench runs (mujoco-characters
+`docs/evidence/walk/bench_g1-rlgym.json`, Python MuJoCo 4.0.0 on Windows). The runs are not the
+same bits as mjchar's, since the two MuJoCo builds differ, but they come out alike:
+
+| Test | `physics_g1_walk_test` | mjchar |
+|---|---|---|
+| Standing at a zero command, 3 s from the start | moves 0.139 m while the integral term takes out the drift, turns to −0.065 rad | 0.144 m, −0.063 rad |
+| 11 steady commands, 10 s each, the last 6 s averaged | within 0.025 m/s and 0.031 rad/s | within 0.023 m/s and 0.014 rad/s |
+| Random commands for 10 min (`CVC_G1_RANDOM_MINUTES=10`; the test runs 2) | 0 falls; 192 commands; per-command RMS error 0.164, 0.084 m/s, 0.072 rad/s; 318 m walked | 0 falls; 200 commands; 0.175, 0.092, 0.074; 320 m |
+| 10 N s pushes on the torso (0.1 s), 8 directions | survived from all of them, standing and walking at 0.5 m/s | the same |
+| Cost | 10 min of walking in 32 s (19 times real time): 1.07 ms per 20 ms control period | |
+
+**On a height field** (`WalksOnAHeightField`, a flat field in place of the floor) it tracks as on
+the plane (0.494 m/s for 0.5, 0.511 rad/s for 0.5), walks a minute of random commands without a
+fall, and survives the pushes standing. It recovers from a little less while walking: of the
+10 N s pushes at 0.5 m/s given at seven moments from 2.8 s to 3.4 s, it survived 51 of 56,
+against 56 of 56 on the plane. MuJoCo collides the feet with the field cell by cell (each cell's
+two triangles as prisms), and near the cells' edges a foot's contact normal tilts a little off
+vertical: walking at 0.5 m/s, the mean |n.z| is 0.99879, where the plane's is exactly 1. So a flat
+world is better given to the robot as the model's floor.
+
+A flat field's elevation range in MuJoCo (its hfield `size[2]`) is now 1 mm instead of 1 m. The
+surface is the same, but the field's bounding box no longer reaches a metre up, so only the geoms
+at the ground are tested against its cells: the G1 walked 3.6 times slower with the 1 m range, to
+the same bits.
 
 ## Python (`pycvc.mujoco_robot`)
 
@@ -243,12 +333,16 @@ cvc mujoco stand deps/share/mujoco-menagerie/unitree_go2/scene.xml --slope 10 --
   while nav plans as if it were driving, and the drift that `sim_world` measures would be all
   error. It fits once there is a policy that maps (vx, yaw rate) to joint targets: trained Go2
   checkpoints from the C-PHAST authors, or one trained on MuJoCo. Then `plant_kind::legged`
-  follows the dynamic plants' pattern.
+  follows the dynamic plants' pattern. The G1 has such a policy now (Walking, above); the Go2
+  does not.
 - **Coupling to the Jolt world.** The plan is a one-way kinematic proxy of the robot in Jolt, and
   the vehicles as mocap bodies in MuJoCo, over the shared height field. Two-way contact comes
   later.
 - **The gym itself.** The binding gives a gym's `reset` / `step` and readouts. A scenario
   registry (push recovery first), observation and reward conventions, and C-PHAST as the
   planning baseline come with the lab.
-- **Other platforms.** cvcpkg publishes `mujoco` for macOS, Windows, wasm and wasm-mt. Only
-  Linux x86_64 is built and tested here.
+- **Other platforms.** cvcpkg publishes `mujoco` for macOS, Windows, wasm and wasm-mt. CI builds
+  and tests Linux x86_64; Windows x86_64 has been built and tested locally. macOS and wasm are not
+  built yet.
+- **Walking beyond flat ground.** The G1's policy was trained on flat ground and does not get up
+  after a fall; rough terrain, getting up and arms that swing need other policies or training.

@@ -21,11 +21,13 @@
 #include <cvc/ariadne/avatar_sim.h>
 #include <cvc/ariadne/conference/room_entities.h> // room_entity
 #include <cvc/ariadne/conference/room_scene.h>    // room_world_on
+#include <cvc/ariadne/conference/room_wakes.h>    // room_wake
 #include <cvc/ariadne/holon.h>                    // holon_config
 #include <cvc/ariadne/pose_stream.h>              // pose_stream_decoder
 #include <cvc/ariadne/section.h>                  // section_stamp
 #include <cvc/core/namespace.h>
 #include <cvc/physics/body.h>
+#include <cvc/physics/wake_replica.h> // the relay's wakes, mirrored (C6)
 #include <cvc/state/pose_snapshot.h>
 #include <functional>
 #include <map>
@@ -315,6 +317,7 @@ public:
   // Bumps whenever the section's entities or the ones shown change (a view rebuilds on it).
   std::uint64_t revision() const { return _rev; }
   holon &playout() { return *_holon; }
+  const holon &playout() const { return *_holon; }
 
 private:
   std::unique_ptr<holon> _holon;
@@ -329,7 +332,8 @@ private:
 
 // SERVER: what the relay's world document has on now (room_world_on, ARIADNE_WORLDS.md section
 // 18.5, OW5f): its world on and the params each of that world's generated_world nodes made its
-// world from (every generated_world node's, in a scene without worlds).
+// world from (every generated_world node's, in a scene without worlds), with that world's
+// identity: its spec, id and digest, layer by layer (WORLD_IDENTITY.md section 6, GB5 part 2).
 conference::room_world_on world_on_of(const SceneWorld &world);
 // Write it to the room when it is not what the room has (a switch, a Regenerate, the first
 // call). True when it wrote. arisrv calls it every loop.
@@ -345,7 +349,10 @@ bool publish_world_on(cvc::app &app, const std::string &room, const SceneWorld &
 // are the relay's to run: the room's entities, not statics. A document it cannot resolve, or one
 // whose hash differs, leaves it not ready, and the statics stay the room scene's. It follows what
 // the relay has on (room_world_on, OW5f): the same world turned on, the same generated worlds
-// made, and the statics again from them.
+// made, and the statics again from them. A generated world the relay sends by its spec (GB5 part
+// 2) is made from that spec exactly, or, where an input is not the relay's here, from its params
+// with this client's inputs; its digest is compared with the relay's (verify()), and a difference
+// is reported, not an error (WORLD_IDENTITY.md Q5).
 //
 // Where the URI does not give the relay's bytes here, it looks for the document by its SHA-256 in
 // the world packs it is pointed at (OW5k, world_pack.h: CVC_WORLD_PACKS when it is made, then
@@ -383,12 +390,32 @@ public:
   // water_revision() moves, and the new water goes in after the relay's tick water_from_tick()
   // (holon::set_water), as the relay's world puts it in.
   const std::vector<cvc::physics::field> &water() const { return _water; }
+  // The relay's wakes (room_wakes.h; ARIADNE_WORLDS.md section 18.10, C6). Each frame: the room's
+  // wakes record read when it moves; for each, a mirror of the relay's wake
+  // (cvc::physics::wake_replica, on the relay's phase and window) taken to the tick the room's
+  // peers are shown at (the earliest of its sources'), hearing each source the record names where
+  // this client shows it: a boat of the room's entities by its hull (its preset's), a peer's avatar
+  // by its box. The water (water()) then has no wake of its own -- which would come from the
+  // bodies the client's worlds only hold where they are shown -- and reads, through
+  // field::followed_wake, each mirror's waves less this client's own body's (SELF_PID's avatar, or
+  // the vehicle it drives), in its avatar world and in a boat's model alike; water_revision() moves
+  // when what it follows does. A wake whose shore is not the client's water node's (another
+  // document) is not followed. client_pump calls it, given its world.
+  void follow_wakes(cvc::app &app, const std::string &room, const holon &h,
+                    const entity_playout *entities, const std::string &self_pid);
+  // The mirror of water node NODE's wake (null for none), and the wave steps the mirrors took.
+  const cvc::physics::wake_replica *wake_mirror(const std::string &node) const;
+  std::uint64_t wake_steps() const { return _wake_steps; }
   std::uint64_t water_revision() const { return _water_rev; }
   std::uint64_t water_from_tick() const { return _water_from; }
   // What it did with the source last: what it built (and from which pack), or why not.
   const std::string &status() const { return _status; }
   // The world it built (null when not ready).
   const SceneWorld *world() const { return _world.get(); }
+  // Each of the relay's generated worlds against this client's (verify_generated_world: same,
+  // differs: <layers>, pending, unchecked), by node, as of the last pump; also written to the
+  // node's world.verify under the replica's keys (world_replica.<node's keys>.world.verify).
+  const std::map<std::string, std::string> &verify() const { return _verify; }
   // A count that moves each time it builds a document's world (a new source); 0 before the first.
   std::uint64_t world_revision() const { return _world_rev; }
   // The relay's document's nodes a client draws its world with (ARIADNE_WORLDS.md section 18.10,
@@ -418,11 +445,27 @@ private:
   void build_statics(cvc::app &app);
   void take_water(cvc::app &app);
   void follow(cvc::app &app, const std::string &room);
+  std::vector<conference::room_generated_world> _relay_worlds; // follow()'s, for verify()
+  std::map<std::string, std::string> _verify;
+  void check_worlds(cvc::app &app);
   bool _sea_new = false; // follow() gave a water node a new sea
   std::uint64_t _sea_from = 0;
   std::uint64_t _water_rev = 0, _water_from = 0;
   std::map<std::string, node_keys> _water_keys, _weather_keys;
   std::shared_ptr<const cvc::physics::flow_velocity> _air; // the air taken with the water
+  // The relay's wakes (follow_wakes): each water node's mirror, its record, the relay body that is
+  // this client's own, and what the water reads.
+  struct followed {
+    conference::room_wake record;
+    cvc::physics::field_wake params;
+    std::unique_ptr<cvc::physics::wake_replica> mirror;
+    std::uint32_t own = cvc::physics::wake_replica::kNobody;
+    std::shared_ptr<const cvc::physics::wake_follow> follow;
+  };
+  std::map<std::string, followed> _wakes;
+  section_stamp _wakes_stamp;
+  std::map<std::string, std::shared_ptr<const cvc::physics::wake_shape>> _wake_shapes; // by pid
+  std::uint64_t _wake_steps = 0;
   section_stamp _source_stamp;
   section_stamp _on_stamp; // the room_world_on followed
   std::string _built_on;   // the world on when the statics were built

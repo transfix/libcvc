@@ -19,6 +19,9 @@
 //      same remainder. The GPU works in float and the CPU in double, so the two differ by
 //      round-off: the RMS difference over the RMS height must stay under 1e-3, for h and phi,
 //      and round the island.
+//   1b. A still window (nothing put in since init) renders nothing: its steps, a shift and
+//      sources of zeros run no pass, its time and remainder move on as the CPU window's do, and
+//      after a drop it gives the field, bit for bit, of a window that rendered every step.
 //   2. The wall on the GPU: the CPU test's ring off a half-plane wall (ocean_ewave_test,
 //      ARingReflectsOffAStraightWall), under no-flux walls (the even image, a crest returns a
 //      crest) and zero walls (O8a: the odd image, inverted), each against the CPU.
@@ -283,6 +286,89 @@ int main() {
         onWalls = std::max(onWalls,
                            std::max(double(std::fabs(z[c * 2])), double(std::fabs(z[c * 2 + 1]))));
     check(onWalls == 0.0, "the walls hold h = phi = 0 on the GPU after a step");
+  }
+
+  // ── 1b. A still window renders nothing ─────────────────────────────────────
+  // The water node's window (256^2 at 0.5 m, both dampings, a coast's no-flux walls): a lake no
+  // body has entered steps it every frame. `still` is still from init; `ran` holds zero too, but
+  // was given a state, so it renders its steps. Both step the frame dt of section 1 (steps of no
+  // substep and of two) beside the CPU window, then take the same drop and step on.
+  {
+    cvc::ocean::ewave_params q;
+    q.n = N;
+    q.dx = 0.5;
+    q.origin_x = q.origin_y = -64.0;
+    q.damping_k2 = 2e-3;
+    q.damping = 0.02;
+    q.sponge_cells = 16.0;
+    q.beach_rate = 10.0;
+    q.substep = 0.1;
+    cvc::ocean::ewave cpu(q);
+    EWave still(q), ran(q);
+    if (!still.init(ow) || !ran.init(ow)) {
+      check(false, "the still windows initialise");
+    } else {
+      std::vector<double> m(std::size_t(N) * N, 1.0); // walls over x >= 32 m
+      for (int j = 0; j < N; ++j)
+        for (int i = 0; i < N; ++i)
+          if (cpu.x_of(i) >= 32.0)
+            m[std::size_t(j) * N + std::size_t(i)] = 0.0;
+      still.setMask(m);
+      ran.setMask(m);
+      cpu.set_mask(m);
+      const std::vector<double> zero(std::size_t(N) * N, 0.0);
+      ran.setState(gaussian(cpu, 0.0, 0.0, 0.1, 1.0), zero);
+      ran.setState(zero, zero); // zero again, but not still: its steps render
+      const long long before = still.passesRun(), ranBefore = ran.passesRun();
+      bool planned = true, pending = true;
+      int zeroSteps = 0;
+      for (int s = 1; s <= 8; ++s) {
+        const double dt = s % 2 == 1 ? 0.03 : 0.17;
+        zeroSteps += still.substeps(dt) == 0;
+        planned = planned && still.passesPerStep(dt) == 0;
+        if (s == 4) {
+          still.shift(5, -3);
+          ran.shift(5, -3);
+          still.addHeights(zero);
+          still.addDrop(10.0, 10.0, 0.0, 1.0);
+          still.setState(zero, zero);
+        }
+        still.step(dt);
+        ran.step(dt);
+        cpu.step(dt);
+        pending = pending && still.pending() == cpu.pending() && ran.pending() == cpu.pending();
+      }
+      check(still.still() && !ran.still(), "a window nothing has been put in is still");
+      check(planned && still.passesRun() == before,
+            "a still window's steps, shift and sources of zeros render no pass");
+      check(ran.passesRun() > ranBefore, "a window given a state renders its steps, zero or not");
+      check(zeroSteps > 0 && pending && std::fabs(still.time() - cpu.time()) < 1e-12,
+            "a still window keeps the CPU window's time and remainder");
+      bool ranZero = true;
+      for (float v : ran.readbackState())
+        ranZero = ranZero && v == 0.0f;
+      check(ranZero, "rendered, a step of zero is zero (what a still window skips)");
+      still.addDrop(-8.0, 4.0, 0.1, 1.0);
+      ran.addDrop(-8.0, 4.0, 0.1, 1.0);
+      check(!still.still(), "a drop starts the window");
+      bool passes = true;
+      for (int s = 1; s <= 6; ++s) {
+        const double dt = s % 2 == 1 ? 0.03 : 0.17;
+        const long long a = still.passesRun(), b = ran.passesRun();
+        still.step(dt);
+        ran.step(dt);
+        passes = passes && still.passesRun() - a == ran.passesRun() - b;
+      }
+      const std::vector<float> zs = still.readbackState(), zr = ran.readbackState();
+      bool same = zs.size() == zr.size() && !zs.empty(), moved = false;
+      for (std::size_t c = 0; same && c < zs.size(); ++c) {
+        same = zs[c] == zr[c];
+        moved = moved || zs[c] != 0.0f;
+      }
+      check(passes && same && moved,
+            "after a drop it renders the passes and gives the field, bit for bit, of a window "
+            "that rendered every step");
+    }
   }
 
   // ── 2. The ring reflects off the wall on the GPU ───────────────────────────

@@ -4,6 +4,7 @@
 #   - the glsync census's node test       (wasm/devtools/tests/test_glsync.js)
 #   - serve.py's flag/injection tests     (wasm/devtools/tests/test_serve.py, python3)
 #   - cvcMedia's AudioWorklets' node test (src/cvcMedia/test/cvc_audio_worklet_test.js)
+#   - the media cache's picture decoder's node test (src/cvc/tests/js/cvc_image_worker_test.js)
 #
 # node comes from the Emscripten SDK (the cvcpkg emsdk bundle ships it), never a system one:
 #   CVC_EMSDK_DIR=<emsdk prefix> src/cvcGL/wasm/run-js-tests.sh
@@ -40,6 +41,8 @@ run glsync "$NODE" "$HERE/devtools/tests/test_glsync.js"
 run serve.py "$PYTHON" "$HERE/devtools/tests/test_serve.py"
 MEDIA="$(dirname "$CVCGL")/cvcMedia" # src/cvcMedia
 run cvc_audio_worklet "$NODE" "$MEDIA/test/cvc_audio_worklet_test.js" "$MEDIA/web/cvc-audio-worklet.js"
+CVC="$(dirname "$CVCGL")/cvc" # src/cvc
+run cvc_image_worker "$NODE" "$CVC/tests/js/cvc_image_worker_test.js" "$CVC/ariadne/web/cvc-image-worker.js"
 
 if [[ "$fail" -ne 0 ]]; then
     echo "run-js-tests: FAILED" >&2

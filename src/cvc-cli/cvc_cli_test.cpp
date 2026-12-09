@@ -33,6 +33,7 @@
 #include <cvc/core/world_clock.h>
 #include <cvc/geometry/contours.h>
 #include <cvc/geometry/geometry.h>
+#include <cvc/mol/surface.h>
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/coef_train.h>
 #include <cvc/nav/nav_arms.h>
@@ -3108,6 +3109,77 @@ TEST_F(CvcCliTest, MolSesWritesAField) {
   EXPECT_NE(std::string::npos, bad.output.find("probe")) << bad.output;
 }
 
+// T1 part 2: a molecule's surface (its SES contoured at the probe radius), and a field's.
+TEST_F(CvcCliTest, MolSurfaceMeasuresAndMeshes) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  auto m = cvc("mol-surface \"" + in + "\" --dims 33,33,33 --mesh false");
+  ASSERT_EQ(0, m.exit_code) << m.output;
+  EXPECT_NE(std::string::npos, m.output.find("Surface of 12 atoms' SES at isovalue 1.4"))
+      << m.output;
+  EXPECT_NE(std::string::npos, m.output.find("enclosed volume")) << m.output;
+  auto d = cvc("mol-blur \"" + in + "\" \"" + path("d.rawiv") + "\" --resolution 0.5");
+  ASSERT_EQ(0, d.exit_code) << d.output;
+  auto f = cvc("mol-surface \"" + path("d.rawiv") + "\" --isovalue 1 --mesh false");
+  ASSERT_EQ(0, f.exit_code) << f.output;
+  EXPECT_NE(std::string::npos, f.output.find("Surface of the field at isovalue 1:")) << f.output;
+  auto nothing =
+      cvc("mol-surface \"" + in + "\" \"" + path("n.raw") + "\" --dims 33,33,33 --mesh false");
+  EXPECT_NE(0, nothing.exit_code);
+  EXPECT_NE(std::string::npos, nothing.output.find("no triangles")) << nothing.output;
+  if (!cvc::mol::surface_meshing_available())
+    return; // no isosurfacing in this build
+  auto s = cvc("mol-surface \"" + in + "\" \"" + path("s.raw") + "\" --dims 33,33,33");
+  ASSERT_EQ(0, s.exit_code) << s.output;
+  EXPECT_NE(std::string::npos, s.output.find("triangles to")) << s.output;
+  EXPECT_TRUE(fs::exists(path("s.raw")));
+}
+
+// An octahedron about (cx, cy, cz), its vertices s from it on the axes and its faces wound
+// outwards, as an .off: faces and no normals.
+static void write_octahedron_off(const std::string &file, double cx, double cy, double cz,
+                                 double s) {
+  std::ofstream out(file);
+  out << "OFF\n6 8 0\n";
+  const double v[6][3] = {{s, 0, 0}, {-s, 0, 0}, {0, s, 0}, {0, -s, 0}, {0, 0, s}, {0, 0, -s}};
+  for (const auto &p : v)
+    out << cx + p[0] << " " << cy + p[1] << " " << cz + p[2] << "\n";
+  out << "3 0 2 4\n3 2 1 4\n3 1 3 4\n3 3 0 4\n3 2 0 5\n3 1 2 5\n3 3 1 5\n3 0 3 5\n";
+}
+
+// T1 part 2: skin points from a surface and on a grid, in TexMol's points file, which mol-f2d
+// reads.
+TEST_F(CvcCliTest, MolSkinAndPopulate) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  write_octahedron_off(path("cap.off"), 0, 0, 0, 20); // faces: each vertex's normal from them
+  auto s = cvc("mol-skin \"" + in + "\" \"" + path("s.xyz") + "\" --surface \"" + path("cap.off") +
+               "\" --clash-distance 0.5");
+  ASSERT_EQ(0, s.exit_code) << s.output;
+  EXPECT_NE(std::string::npos, s.output.find("12 atoms and ")) << s.output;
+  EXPECT_NE(std::string::npos, s.output.find("6 skin points from ")) << s.output;
+  auto f = cvc("mol-f2d \"" + in + "\" \"" + path("s.xyz") + "\" \"" + path("s.f2d") + "\"");
+  ASSERT_EQ(0, f.exit_code) << f.output;
+  auto p = cvc("mol-populate \"" + in + "\" \"" + path("p.xyz") + "\" --dims 40,40,40 --seed 3");
+  ASSERT_EQ(0, p.exit_code) << p.output;
+  EXPECT_NE(std::string::npos, p.output.find("boundary cells of a 40x40x40 grid")) << p.output;
+  auto again =
+      cvc("mol-populate \"" + in + "\" \"" + path("q.xyz") + "\" --dims 40,40,40 --seed 3");
+  ASSERT_EQ(0, again.exit_code) << again.output;
+  std::ifstream a(path("p.xyz")), b(path("q.xyz"));
+  std::stringstream sa, sb;
+  sa << a.rdbuf();
+  sb << b.rdbuf();
+  EXPECT_EQ(sa.str(), sb.str()); // a seed gives the same points
+  auto coarse = cvc("mol-populate \"" + in + "\" \"" + path("c.xyz") + "\" --dims 2,2,2");
+  EXPECT_NE(0, coarse.exit_code);
+  EXPECT_NE(std::string::npos, coarse.output.find("finer grid")) << coarse.output;
+  auto bad = cvc("mol-skin \"" + in + "\" \"" + path("b.xyz") + "\" --surface \"" +
+                 path("cap.off") + "\" --clash-distance 0");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("clash_distance")) << bad.output;
+}
+
 // T1 part 2: what the blobs carry, and a coloured map's four variables.
 TEST_F(CvcCliTest, MolBlurFunctionsAndColour) {
   const std::string in = path("pep.pdb");
@@ -3263,6 +3335,62 @@ TEST_F(CvcCliTest, PocketsOfAPlaneFails) {
   auto bad = cvc("pockets \"" + in + "\" -o \"" + path("p.rawc") + "\" --cocone-phi 5");
   EXPECT_NE(0, bad.exit_code);
   EXPECT_NE(std::string::npos, bad.output.find("cocone_phi")) << bad.output;
+}
+
+// cvc curate (the Curation port, V2): the same inputs as cvc pockets'.
+
+TEST_F(CvcCliTest, CurateHelp) {
+  auto r = cvc("curate --help");
+  EXPECT_EQ(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("--merge-ratio"));
+  EXPECT_NE(std::string::npos, r.output.find("--pockets"));
+  EXPECT_NE(std::string::npos, r.output.find("--tunnels"));
+  EXPECT_NE(std::string::npos, r.output.find("--cocone-phi"));
+  EXPECT_NE(std::string::npos, r.output.find("--features"));
+}
+
+TEST_F(CvcCliTest, CurateABallWithATunnel) {
+  // tunnel.pts: a ball with a chamber and two necks cut out; the chamber is the largest feature, a
+  // tunnel with two mouths. Kept by default (3 tunnels), filled with --tunnels 0.
+  const std::string in = path("tunnel.off"), out = path("curated.off");
+  if (!write_golden_input_off("pockettunnel/tunnel.pts", in))
+    GTEST_SKIP() << "tools/volrover-goldens/inputs not found";
+  auto kept = cvc("curate \"" + in + "\" -o \"" + out + "\"");
+  SKIP_WITHOUT_SKELETON(kept);
+  ASSERT_EQ(0, kept.exit_code) << kept.output;
+  EXPECT_NE(std::string::npos, kept.output.find("0 tunnel mouths 2 volume ")) << kept.output;
+  EXPECT_NE(std::string::npos, kept.output.find(" kept\n")) << kept.output;
+  EXPECT_NE(std::string::npos, kept.output.find("Filled ")) << kept.output;
+  cvc::app app;
+  cvc::geometry k(app, out);
+  EXPECT_GT(k.num_tris(), 0u);
+
+  auto filled = cvc("curate \"" + in + "\" -o \"" + path("filled.off") +
+                    "\" --tunnels 0 --pockets 0 --features \"" + path("f.txt") + "\"");
+  ASSERT_EQ(0, filled.exit_code) << filled.output;
+  EXPECT_NE(std::string::npos, filled.output.find("0 tunnel mouths 2 volume ")) << filled.output;
+  EXPECT_EQ(std::string::npos, filled.output.find(" kept\n")) << filled.output;
+  cvc::geometry f(app, path("filled.off"));
+  EXPECT_GT(f.num_tris(), 0u);
+  // The chamber filled, its walls go: fewer triangles, over fewer points.
+  EXPECT_LT(f.num_tris(), k.num_tris());
+  EXPECT_LT(f.num_points(), k.num_points());
+  // --features: a header, then the lines the command printed.
+  const std::string list = slurp(path("f.txt"));
+  EXPECT_EQ(0u, list.rfind("# cvc curate ", 0)) << list;
+  EXPECT_NE(std::string::npos, list.find("\n0 tunnel mouths 2 volume ")) << list;
+}
+
+TEST_F(CvcCliTest, CurateAPlaneFails) {
+  const std::string in = path("plane.off");
+  write_plane_off(in);
+  auto r = cvc("curate \"" + in + "\" -o \"" + path("p.off") + "\"");
+  SKIP_WITHOUT_SKELETON(r);
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("one plane")) << r.output;
+  auto bad = cvc("curate \"" + in + "\" -o \"" + path("p.off") + "\" --merge-ratio -1");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("merge_ratio")) << bad.output;
 }
 
 TEST_F(CvcCliTest, SecondaryHelp) {

@@ -97,6 +97,12 @@ std::span<const TokenRule> rules() {
       {{"image.fill", "image: and video: take size: \"N%\" (that share of the line's width, as "
                       "wide as the window where the backend can measure it) and max_height:"},
        [](const HostFacts &) { return true; }},
+      {{"image.max_aspect", "image: takes max_aspect: (a picture whose shape is past it is drawn "
+                            "in the box it allows, fitted by fit:)"},
+       [](const HostFacts &) { return true; }},
+      {{"group.max_width", "a group takes max_width: (its children's line at most that wide, the "
+                           "column centred; where the backend measures the line)"},
+       [](const HostFacts &) { return true; }},
       {{"image.fullscreen", "image: and video: take fullscreen: true: a click on the picture (a "
                             "video's Full screen button) shows it alone, filling the window or the "
                             "terminal, until Esc (not on the tvision desktop)"},
@@ -111,6 +117,9 @@ std::span<const TokenRule> rules() {
       {{"button.selected", "button: takes selected: (true, or an expression): the chosen button "
                            "of a row is drawn pressed in"},
        [](const HostFacts &f) { return f.caps.button_selected; }},
+      {{"button.default", "button: takes default: true: Enter in a one-line text field of its "
+                          "form (§5.10) presses it, as a click would"},
+       [](const HostFacts &) { return true; }},
       {{"menu.icon", "a menu_item: takes icon: (a picture, or an application's icon at several "
                      "sizes), drawn before its label at the size that fits the line; elsewhere "
                      "the label alone"},

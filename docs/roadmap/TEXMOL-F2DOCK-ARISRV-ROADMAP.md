@@ -72,13 +72,35 @@ scheduler in slices with progress for the UI, interactive on one thread (§1 ite
   records as a PQR are a molecule's. `mol.f2d`, `cvc mol-f2d` and pycvc's `make_f2d`. Its A/B
   (`f2d_legacy`, with TexMol's own PQR reader): the `.f2d` byte for byte and the side PQR's chains,
   for both roles, on 1PNX's chain N. F2Dock's own port (§3, F1 onward) builds on the same: in-memory
-  records, files through libcvc's handlers. Still to come in T1 part 2: the skin points themselves
-  (SkinGenerator from a surface mesh, AtomPopulator), the molecular surface as a job (the field's or
-  the blur's isosurface through mesher_stepper, which arigl-web builds too). SignDistanceMolSurface
-  (the "skin region" field) stays behind for now: it indexes its grid as i dim0^2 + j dim1 + k
-  (right for cubic grids only) and its interior test skips the first slabs of y and z. Left out:
-  TexMol's MultilevelBlur and RadiusOptimizer, broken there (an uninitialised radius array, a loop
-  over the wrong atom, a `memset` with '0'), so nothing to compare against.
+  records, files through libcvc's handlers. The skin points themselves came after (below).
+  SignDistanceMolSurface (the "skin region"
+  field) stays behind for now: it indexes its grid as i dim0^2 + j dim1 + k (right for cubic grids
+  only) and its interior test skips the first slabs of y and z. Left out: TexMol's MultilevelBlur
+  and RadiusOptimizer, broken there (an uninitialised radius array, a loop over the wrong atom, a
+  `memset` with '0'), so nothing to compare against.
+- **T1 part 2, the molecular surface** (2026-12-05, transfix/libcvc#1743): `cvc::mol::surface`
+  (`inc/cvc/mol/surface.h`), a field's isosurface as a resumable job: the SES field's at its probe
+  radius, which was TexMol's molecular surface (MolecularSurface::getMolecularSurface), or a blur's
+  at 1. The mesh is mesher_stepper::iso's, its triangles and normals turned to face out, in a build
+  with the mesher (arigl-web has it; the port tests' wasm lanes do not). The area and the enclosed
+  volume are the contour spectrum's at the isovalue, on every build, with or without a mesh;
+  TexMol's AreaVolume needs no port (it swapped two tetrahedra's corner values and gave 0 for
+  every area). `mol.surface`, `cvc mol-surface`, pycvc's `surface` and `surface_job`, and a
+  `mol_surface` panel.
+- **T1 part 2, the skin points** (2026-12-06, in review): `inc/cvc/mol/skin.h`, F2Dock's receptor
+  skin in memory, as `f2d_points` for `make_f2d`, both of TexMol's ways as resumable jobs.
+  `skin_points` is SkinGenerator: each vertex of a surface (cvc::mol::surface's mesh, or any with
+  normals or faces) moved out along its normal by the probe and the floating band, kept unless one
+  taken lies within the clash distance (F2Dock's server's 1.1, 0.6 and 1.1 Å by default); a hash
+  grid takes DPG's place. `populate_skin` is AtomPopulator: the cells of a grid over TexMol's box
+  that the solvent-accessible surface crosses, shuffled, each a skin point at its centre unless
+  one lies within the probe's reach in cells. TexMol shuffled with rand(); the port draws from a
+  seeded std::mt19937, so a seed gives the same points everywhere. The A/B (`skin_legacy`) is
+  exact for both: SkinGenerator on a surface made from 1PNX's chain N by a fixed rule, and
+  AtomPopulator with its rand() replaced by the port's generator, cell for cell and point for
+  point. Not kept: TexMol's byte counter of the spheres over a grid point, which wraps at 256.
+  `mol.skin`, `mol.populate`, `cvc mol-skin`, `cvc mol-populate`, pycvc's `skin_points` and
+  `populate_skin` (and their jobs), and `mol_skin` and `mol_populate` panels.
 **Asked for (Joe, 2026-11-09):** port TexMol's legacy libraries; port the F2Dock server to arisrv
 and Ariadne documents, with TexMol talking to it; consider conference mode for this; make arisrv
 general for TexMol and VolumeRover compute tasks; and load scientific visualizations and digital

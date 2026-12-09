@@ -1,0 +1,33 @@
+# tests/mounted_apps.ari for a browser page (transfix/libcvc#1683): arigl_web_smoke.mjs --arisrv
+# runs a stock arisrv with tests/mounted_apps_server.ari and serves this page with --relay to it.
+# alpha shares the page's connection and beta has its own (the page's log names each one's
+# participant, and the test counts the relay's sockets); each mirrors its own namespace under its
+# own scope; and each one's room-run and room-call reach the relay through its connection. Once all
+# of that has come, the page prints one line, which the smoke test matches.
+meta: { name: mounted applications' relays in a page, min_libcvc: 4.0.12 }
+state:
+  apps:
+    alpha: { uri: mounted_apps/alpha_web.ari }
+    beta: { uri: mounted_apps/beta_web.ari }
+root:
+  - mounts: apps
+    catalog: [mounted_apps/alpha_web.ari, mounted_apps/beta_web.ari]
+on_tick: |
+  (if (and (not (state-get "said")) (state-get "includes.alpha.call") (state-get "includes.beta.call")
+           (= (state-get "includes.alpha.svc.status") "up")
+           (= (state-get "includes.beta.ops.status") "open"))
+    (begin
+      (state-set "said" "1")
+      (print (string.join
+               (list "mounted apps:"
+                     (str-concat "alpha=" (or (state-get "includes.alpha.relay.status") "-"))
+                     (str-concat "beta=" (or (state-get "includes.beta.relay.status") "-"))
+                     (str-concat "svc=" (or (state-get "includes.alpha.svc.status") "-") "/"
+                                 (or (state-get "includes.beta.svc.status") "-"))
+                     (str-concat "ops=" (or (state-get "includes.alpha.ops.status") "-") "/"
+                                 (or (state-get "includes.beta.ops.status") "-"))
+                     (str-concat "run=" (or (state-get "includes.alpha.run") "-") "/"
+                                 (or (state-get "includes.beta.run") "-"))
+                     (str-concat "calls=" (state-get "includes.alpha.call") " | "
+                                 (state-get "includes.beta.call")))
+               " "))))

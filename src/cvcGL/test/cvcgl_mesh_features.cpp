@@ -8,12 +8,12 @@
   License version 2.1 as published by the Free Software Foundation.
 */
 
-// mesh_lab's `pocket_tunnel` and `secondary_structures` requests (mesh_nodes.h;
-// docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §3, T5b), run headless as cvcgl_mesh_skeleton runs
-// the skeleton: the node's ticks called directly and the app's scheduler pumped after them. The
-// meshes are Tight Cocone's surfaces through two committed inputs of tools/volrover-goldens: a ball
-// with a chamber and two necks cut out (a tunnel) and three capsules of a helix's radius beside a
-// slab of a sheet's thickness. Checked:
+// mesh_lab's `pocket_tunnel`, `secondary_structures` and `curation` requests (mesh_nodes.h;
+// docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §3, T5b, and §2.4, V2), run headless as
+// cvcgl_mesh_skeleton runs the skeleton: the node's ticks called directly and the app's scheduler
+// pumped after them. The meshes are Tight Cocone's surfaces through two committed inputs of
+// tools/volrover-goldens: a ball with a chamber and two necks cut out (a tunnel) and three capsules
+// of a helix's radius beside a slab of a sheet's thickness. Checked:
 //   - realize: both requests' parameter keys under <node>.mesh_ops.<request>, seeded from the
 //     node's prop of that name (else the defaults), with their properties; view.* on, info.* "-",
 //     status idle; the children <id>_pockets, <id>_helices and <id>_beta_sheets hidden and tagged
@@ -26,16 +26,21 @@
 //   - a secondary_structures run: the children hold exactly cvc::find_secondary_structures' helix
 //     and sheet geometries; info.* (the helices' lengths too); the data channel's three parts;
 //     the view keys;
+//   - a curation run: the child <id>_curated (tag `curated`) holds exactly cvc::surface_curation's
+//     curated surface of the mesh, beside the mesh, which is unchanged; info.* and status; the
+//     data channel at <node>.curation.surface; its view key;
 //   - one request at a time: "pocket_tunnel secondary_structures" runs the second after the first;
 //   - a stop before the first step ends it "stopped" and keeps the last result;
 //   - a value that does not parse is reported in status and nothing runs; a bad prop is a realize
 //     warning;
-//   - a new mesh (smooth) clears both;
+//   - a new mesh (smooth) clears them;
 //   - two apps in one process, each with its own node ticked in turn: each finds its own mesh's
 //     features, the same as cvc::pocket_tunnel alone (T6).
 // Without Shewchuk's predicates the requests report the cores' error, and the rest is skipped.
 // Without CVC_ENABLE_LIBIGL there is no mesh_lab: the test skips (rc 0). Plain main, non-zero on
 // failure (NDEBUG is defined in Release, so no assert()).
+
+#include "../../cvc/tests/temp_path.h"
 
 #include <algorithm>
 #include <array>
@@ -52,6 +57,7 @@
 #include <cvc/geometry/geometry_file_io.h>
 #include <cvc/geometry/pocket_tunnel.h>
 #include <cvc/geometry/secondary_structures.h>
+#include <cvc/geometry/surface_curation.h>
 #include <cvc/geometry/tet_complex.h> // tet_complex_available
 #include <cvc/geometry/tight_cocone.h>
 #include <cvc/gl/GeometryNode.h>
@@ -165,8 +171,8 @@ struct Lab {
   SceneGraph sg;
   std::vector<std::string> warnings;
   RealizedScene r;
-  std::shared_ptr<GeometryNode> mesh, pockets, helices, sheets;
-  std::string ops, pt, ss; // <node>.mesh_ops, .pocket_tunnel, .secondary_structures
+  std::shared_ptr<GeometryNode> mesh, pockets, helices, sheets, curated;
+  std::string ops, pt, ss, cu; // <node>.mesh_ops, .pocket_tunnel, .secondary_structures, .curation
 
   Lab(cvc::app &a, const std::string &prefix, const fs::path &dir, const std::string &file,
       Value props = {})
@@ -180,9 +186,11 @@ struct Lab {
     pockets = std::dynamic_pointer_cast<GeometryNode>(mesh->findChildByName("mesh_pockets"));
     helices = std::dynamic_pointer_cast<GeometryNode>(mesh->findChildByName("mesh_helices"));
     sheets = std::dynamic_pointer_cast<GeometryNode>(mesh->findChildByName("mesh_beta_sheets"));
+    curated = std::dynamic_pointer_cast<GeometryNode>(mesh->findChildByName("mesh_curated"));
     ops = mesh->stateName("mesh_ops");
     pt = ops + ".pocket_tunnel";
     ss = ops + ".secondary_structures";
+    cu = ops + ".curation";
   }
   std::string get(const std::string &key) const { return val(app, key); }
   void set(const std::string &key, const std::string &v) { put(app, key, v); }
@@ -251,7 +259,7 @@ int main() {
   }
   const bool exact = cvc::tet_complex_available();
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_mesh_features";
+  const cvc_test::TempPath dir("cvcgl_mesh_features");
   fs::create_directories(dir, ec);
   if (exact) {
     // The meshes: Tight Cocone's surfaces through the points (mesh_lab draws triangles).
@@ -287,18 +295,23 @@ int main() {
   std::printf("== realize: keys, children, tags ==\n");
   Lab lab(app, "mf", dir, "tunnel.off",
           props_with({{"pocket_tunnel", {{"pockets", "2"}, {"tunnels", "1"}}},
-                      {"secondary_structures", {{"helix_count", "5"}}}}));
-  chk(lab.mesh && lab.pockets && lab.helices && lab.sheets,
-      "mesh_lab realized its node and its pockets, helices and beta-sheets children");
-  if (!lab.mesh || !lab.pockets || !lab.helices || !lab.sheets)
+                      {"secondary_structures", {{"helix_count", "5"}}},
+                      {"curation", {{"pockets", "0"}, {"tunnels", "0"}}}}));
+  chk(lab.mesh && lab.pockets && lab.helices && lab.sheets && lab.curated,
+      "mesh_lab realized its node and its pockets, helices, beta-sheets and curated children");
+  if (!lab.mesh || !lab.pockets || !lab.helices || !lab.sheets || !lab.curated)
     return 1;
   chk(lab.warnings.empty(), "no realize warnings");
-  const std::string &ops = lab.ops, &pt = lab.pt, &ss = lab.ss;
+  const std::string &ops = lab.ops, &pt = lab.pt, &ss = lab.ss, &cu = lab.cu;
   chk(lab.get(pt + ".pockets") == "2" && lab.get(pt + ".tunnels") == "1" &&
           lab.get(ss + ".helix_count") == "5",
       "pocket_tunnel: and secondary_structures: seed their keys");
   chk(lab.get(ss + ".sheet_count") == "2" && num(app, ss + ".helix_max_width") == 3.0,
       "a field the prop leaves out is seeded with its default");
+  chk(lab.get(cu + ".pockets") == "0" && lab.get(cu + ".tunnels") == "0" &&
+          num(app, cu + ".merge_ratio") == 9999.0 && lab.get(cu + ".status") == "idle" &&
+          lab.get(cu + ".info.filled") == "-" && lab.get(cu + ".view.show") == "1",
+      "curation: seeds its keys, idle, info.* '-', view.show on");
   {
     cvc::state &phi = cvc::state::instance(app)(pt + ".cocone_phi");
     cvc::state &count = cvc::state::instance(app)(ss + ".helix_count");
@@ -314,7 +327,8 @@ int main() {
           lab.get(ss + ".view.sheets") == "1",
       "the view keys are seeded on");
   lab.tick();
-  chk(!lab.pockets->isVisible() && !lab.helices->isVisible() && !lab.sheets->isVisible(),
+  chk(!lab.pockets->isVisible() && !lab.helices->isVisible() && !lab.sheets->isVisible() &&
+          !lab.curated->isVisible(),
       "the children hide until a result is drawn");
   {
     const RealizedScene::TaggedNode *p = entry(lab.r, "mesh_pockets"),
@@ -323,6 +337,9 @@ int main() {
     const std::vector<std::string> pockets{"pockets"}, secondary{"secondary"};
     chk(p && p->tags == pockets && p->node.lock() == lab.pockets, "view tags: pockets");
     chk(h && h->tags == secondary && b && b->tags == secondary, "view tags: secondary");
+    const RealizedScene::TaggedNode *c = entry(lab.r, "mesh_curated");
+    const std::vector<std::string> curated{"curated"};
+    chk(c && c->tags == curated && c->node.lock() == lab.curated, "view tags: curated");
   }
 
   // ── pocket_tunnel ────────────────────────────────────────────────────────────────────────────
@@ -389,6 +406,48 @@ int main() {
   lab.tick();
   chk(lab.pockets->isVisible(), "view.show 1 shows them again");
 
+  // ── curation ─────────────────────────────────────────────────────────────────────────────────
+  std::printf("== curation: a run ==\n");
+  {
+    cvc::surface_curation_params cp;
+    cp.pockets = 0;
+    cp.tunnels = 0;
+    const cvc::surface_curation_result want = cvc::surface_curation(tunnel, cp);
+    const cvc::geometry before =
+        lab.mesh->getGeometry() ? *lab.mesh->getGeometry() : cvc::geometry();
+    lab.set(ops + ".request", "curation");
+    lab.tick();
+    chk(lab.get(cu + ".busy") == "1" && lab.get(ops + ".busy") == "1",
+        "while it runs: busy and mesh_ops.busy are 1");
+    chk(lab.settle(), "the run settles");
+    chk(want.filled > 0 && want.surface.num_tris() > 0, "the reference fills the tunnel");
+    chk(same(lab.curated.get(), want.surface) && lab.curated->isVisible(),
+        "the child holds surface_curation's curated surface of the mesh, exactly, shown");
+    chk(lab.mesh->getGeometry() && before.num_tris() > 0 && same(lab.mesh.get(), before),
+        "the mesh itself is unchanged: the curated surface is a new one");
+    int kept = 0;
+    for (const cvc::curation_feature &f : want.features)
+      kept += f.kept;
+    chk(num(app, cu + ".info.points") == double(tunnel.const_points().size()) &&
+            num(app, cu + ".info.tunnels") == want.tunnels &&
+            num(app, cu + ".info.pockets") == want.pockets &&
+            num(app, cu + ".info.voids") == want.voids &&
+            num(app, cu + ".info.filled") == want.filled && num(app, cu + ".info.kept") == kept &&
+            num(app, cu + ".info.triangles") == double(want.surface.num_tris()),
+        "info.* count it");
+    chk(starts(lab.get(cu + ".status"), "done: " + std::to_string(want.filled) + " of " +
+                                            std::to_string(want.features.size()) +
+                                            " features filled"),
+        "status: '" + lab.get(cu + ".status") + "'");
+    const auto s = lab.part("curation", "surface");
+    chk(s && same(*s, want.surface), "the data channel holds it at <node>.curation.surface");
+    lab.set(cu + ".view.show", "0");
+    lab.tick();
+    chk(!lab.curated->isVisible(), "view.show 0 hides it");
+    lab.set(cu + ".view.show", "1");
+    lab.tick();
+  }
+
   // ── stop ─────────────────────────────────────────────────────────────────────────────────────
   std::printf("== stop ==\n");
   lab.set(ops + ".request", "pocket_tunnel");
@@ -432,6 +491,9 @@ int main() {
   chk(starts(lab.get(pt + ".status"), "cleared") && lab.get(pt + ".info.tunnels") == "-" &&
           !lab.pockets->isVisible() && !lab.part("pocket_tunnel", "surface"),
       "a new mesh clears the features: status '" + lab.get(pt + ".status") + "'");
+  chk(starts(lab.get(cu + ".status"), "cleared") && lab.get(cu + ".info.filled") == "-" &&
+          !lab.curated->isVisible() && !lab.part("curation", "surface"),
+      "... and the curated surface: status '" + lab.get(cu + ".status") + "'");
 
   // ── secondary_structures, after a pocket_tunnel in one request ───────────────────────────────
   std::printf("== secondary_structures ==\n");

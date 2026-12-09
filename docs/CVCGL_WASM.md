@@ -621,7 +621,14 @@ shows that it has ended. A warning while the document runs (a program that faile
 `Module.ariadneRunning()`, `Module.ariadneWarning(text)` and `Module.ariadneExit(status)`, which
 arigl calls, and keeps its state in `window.ariadneWeb` (`state` is `loading`, `running`, `ended`
 or `failed`, or `unsupported` from the browser gate, with its text in `needs`; `log` holds arigl's
-output, and `warnings` the warnings) for tests and the console.
+output, and `warnings` the warnings) for tests and the console. A test that drives the menus
+through the page's own input calls `ariadneWeb.watchUi(keys)`: from the next frame on,
+`ariadneWeb.ui` is what arigl drew in the last one (`Module.ariadneUi`), `{frame, display,
+focus, menus, state}`: ImGui's screen size (the units of the rects), the window that has the keys
+(`title###id`), each menu title and item drawn with its rect `[x0, y0, x1, y1]`
+(`ImGuiBackend::set_menu_item_probe`, as `cvcgl_ariadne_shell_apps` reads it natively), and the
+value of each named state key under the document's prefix. `watchUi(null)` stops it. The
+arigl-web smoke clicks Apps › Counter › Add one and a window in the Windows menu with it.
 
 **Content-Security-Policy.** Nothing in the page is inline, and nothing in the module
 evals: cvcGL's touch probe used `emscripten_run_script_int` and is now an `EM_JS`. The
@@ -729,8 +736,8 @@ the first of these places:
 2. the deps prefix: cvcpkg's `xterm-js`, `xterm-js-addon-fit` and `xterm-js-addon-webgl`
    packages install them in `share/xterm.js/`. They are noarch, so they are installed beside a
    wasm prefix's deps rather than listed in its recipes (a wasm resolve is static, and no static
-   request matches a noarch bundle yet), with the image addon's package (below):
-   `cvcpkg install xterm-js xterm-js-addon-fit xterm-js-addon-webgl xterm-js-addon-image --platform any --prefix <deps>`;
+   request matches a noarch bundle yet), with the image and Unicode 11 addons' packages (below):
+   `cvcpkg install xterm-js xterm-js-addon-fit xterm-js-addon-webgl xterm-js-addon-image xterm-js-addon-unicode11 --platform any --prefix <deps>`;
 3. a download of the same npm packages from registry.npmjs.org, pinned by SHA-256, once per
    build tree.
 
