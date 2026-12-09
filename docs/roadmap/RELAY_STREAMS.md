@@ -197,8 +197,10 @@ not settle:
 - **The hello.** Each end's hello is 129 bytes: a version byte (1), the device key, the ephemeral
   key and the signature.
   - The signed bytes are `"cvc-x9-v1"`, then the stream id, `opener` or `receiver`, its own pid,
-    the peer's pid, its device key and the ephemeral key. Each part is length-prefixed, as
-    `device_proof_message` does it.
+    the peer's pid, its device key, the ephemeral key and the admission tag. Each part is
+    length-prefixed, as `device_proof_message` does it.
+  - Both ends sign the tag as they have it, so a relay that changes it fails the handshake. On a
+    plain stream the tag is not authenticated.
   - Since the hello names the device key, a key directory can vouch for that key later (§2.3).
   - The opener's hello is `meta`'s `x9` entry. The receiver's goes in the new
     `StreamCredit.handshake` (field 3, at most 4 KiB). The relay passes it on and refuses one on a
@@ -214,10 +216,16 @@ not settle:
     is outstanding.
   - The opener's `room-stream-open` returns on that accept.
   - The relay's 30 s first-credit deadline no longer applies once the handshake credit has gone, so
-    the receiver itself refuses an offer its program has not taken in 30 s.
-- **The last message.** The opener keeps 17 bytes of credit back so its last message always fits.
-  A `done` ends a read with nil only after that message has come; a `done` without it is
-  `error`.
+    the receiver itself refuses the stream if the first message and then the program's accept have
+    not both come 30 s after that credit.
+  - The first frame holds the header and the meta, so an encrypted open needs `max_chunk` of at
+    least 24 + 17 bytes and the meta. An open whose handshake is done is never sent again.
+- **The last message.** The opener keeps 17 bytes of credit back, and an encrypted window is at
+  least 1 KiB, so its last message always fits. A `done` ends a read with nil only after that
+  message has come; a `done` without it is `error`.
+- **Keys at the end.** The ephemeral secret key is wiped once the session key is made, the session
+  key once the secretstream holds it, and the secretstream's state when the stream ends. The device
+  keys stay, for the fingerprint.
 - **Refusals.** A host with a device key refuses a plain offer ("only end-to-end encrypted
   streams"). That includes one whose handshake a relay stripped. A host without one refuses an
   encrypted offer.

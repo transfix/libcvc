@@ -38,10 +38,16 @@
 //               kStreamKeyWaitMs for it to arrive; a mismatch closes the stream `error`. The
 //               application's meta then goes as the stream's first message, for which the receiver
 //               gives room at once (kStreamMetaCredit): the program is offered the stream with its
-//               meta decrypted, and its accept is the opener's answer. The opener's `done` follows
-//               its last message, which the receiver must see before a `done` ends a read with
-//               nil. Without a device key (no OpenSSL in the build, no seed) a client's streams are
-//               plain, and a client with one refuses them.
+//               meta decrypted, and its accept is the opener's answer. The first message, and then
+//               the program's answer, must come within kStreamOfferWaitMs of the handshake credit,
+//               or this end refuses the stream (the relay has had its first credit). Both ends sign
+//               the tag, so a relay that changes it fails the handshake; on a plain stream the tag
+//               is not authenticated, and a receiver must not trust it. The opener's `done`
+//               follows its last message, which the receiver must see before a `done` ends a read
+//               with nil; the opener keeps 17 bytes of credit for it, and an encrypted window is at
+//               least kStreamWindowMinE2ee. A stream's keys are wiped when it ends. Without a
+//               device key (no OpenSSL in the build, no seed) a client's streams are plain, and a
+//               client with one refuses them.
 //   RETRY       a relay admits an open only when both ends are in its room's roster, which arisrv
 //               reads about five times a second, so an open sent just after either end joined can
 //               be refused. An open the RELAY refuses as it comes (StreamClose.by_relay) is sent
@@ -72,8 +78,10 @@
 //                                         returns (F H FROM-PID META); nil when none is waiting.
 //                                         F accepts with (room-stream-accept H [WINDOW]) or
 //                                         refuses with (room-stream-close H "refused"); an offer
-//                                         left waiting 30 s is refused by the relay.
-//   (room-stream-accept H [WINDOW])       grants the first WINDOW bytes (1 MiB).
+//                                         left waiting 30 s is refused: by the relay, or for an
+//                                         encrypted stream by this host.
+//   (room-stream-accept H [WINDOW])       grants the first WINDOW bytes (1 MiB; at least
+//                                         kStreamWindowMinE2ee for an encrypted stream).
 //   (room-stream-read H [MAX])            parks until bytes have come (at most MAX of them, as
 //                                         bytes) or the stream has ended: nil after a `done`; any
 //                                         other end raises with its code and reason, so a stream
@@ -121,6 +129,9 @@ constexpr int kStreamKeyWaitMs = 5000;
 constexpr int kStreamKeyPollMs = 100;
 constexpr int kStreamOfferWaitMs = 30000;
 constexpr std::uint64_t kStreamMetaCredit = 24 + 17 + 4096;
+// The least window a receiver grants an encrypted stream (a smaller one is raised to it): room for
+// chunks beside the 17 bytes the opener keeps back for its last message.
+constexpr std::uint64_t kStreamWindowMinE2ee = 1024;
 // Offers waiting for on-room-stream at once; one more is refused `limit`.
 constexpr std::size_t kStreamOffersMax = 32;
 // Ended streams kept for room-stream-status before the oldest is forgotten.

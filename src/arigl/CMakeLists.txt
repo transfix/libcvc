@@ -278,7 +278,8 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        --peer-arg=--png
                        "--peer-arg=${CMAKE_CURRENT_BINARY_DIR}/stream_arigl_bob_${_scheme}.png"
                        "--peer-arg=${_srv_tests}/stream_arigl.ari" --peer-arg=--role
-                       --peer-arg=receiver "--peer-expect=stream_arigl receiver: ok, 2097152 bytes")
+                       --peer-arg=receiver "--peer-expect=stream_arigl receiver: ok, 2097152 bytes"
+                       "--same=stream_arigl [a-z]+: fingerprint ([0-9a-f ]+)")
       list(APPEND _stream_tests arisrv_stream_arigl_${_scheme})
     endforeach()
     set_tests_properties(${_stream_tests} PROPERTIES

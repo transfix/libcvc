@@ -26,9 +26,10 @@ class state_device_signer;
 // ----------------
 // The relay carries a stream's bytes and never holds a key that opens them:
 //   - Each end makes an ephemeral X25519 key and signs it with its device key (state_device_key.h),
-//     over "cvc-x9-v1", the stream id, its role, its own pid and the peer's, its device key and the
-//     ephemeral key. That is its HELLO: the opener's rides in StreamOpen.meta, the receiver's in
-//     its first StreamCredit.
+//     over "cvc-x9-v1", the stream id, its role, its own pid and the peer's, its device key, the
+//     ephemeral key and the stream's plain admission tag. That is its HELLO: the opener's rides in
+//     StreamOpen.meta, the receiver's in its first StreamCredit. Both sign the tag, so a relay
+//     that changes it fails the handshake.
 //   - Each end checks the other's hello against the device key the relay published for that pid
 //     (conf.rooms.<room>.participants.<pid>.device.key, room_net.h): a hello that names another
 //     key, or is not signed by it, fails, and the stream closes `error`.
@@ -36,8 +37,9 @@ class state_device_signer;
 //     crypto_secretstream_xchacha20poly1305 stream. Its 24-byte header starts StreamData seq 0,
 //     each StreamData holds one message, and the opener's last carries TAG_FINAL, so a stream cut
 //     short is never taken for a whole one.
-//   - The ephemeral secret keys are wiped once the session keys are made, and the session keys
-//     with the session: forward secrecy per stream.
+//   - The ephemeral secret key is wiped once the session key is made, the session key once the
+//     secretstream holds it, and the secretstream's state when the stream ends (wipe()): forward
+//     secrecy per stream.
 // The hello carries the device key it is signed by, so a key directory that vouches for device
 // keys (ARIADNE_WORLDS.md §13) can check it later without a change to the stream.
 //
@@ -54,20 +56,22 @@ constexpr std::size_t kX9HeaderBytes = 24;              // the secretstream's he
 constexpr std::size_t kX9ChunkOverhead = 17;            // what one message adds to its plaintext
 
 // The bytes an end signs: "cvc-x9-v1", then each of the stream id, its role ("opener" or
-// "receiver"), its own pid, the peer's pid, its device key and its ephemeral key, each prefixed
-// with its length (4 bytes, big-endian).
+// "receiver"), its own pid, the peer's pid, its device key, its ephemeral key and the stream's
+// admission tag ("" for none), each prefixed with its length (4 bytes, big-endian).
 std::string x9_signed_message(const std::string &stream_id, bool opener, const std::string &own_pid,
                               const std::string &peer_pid, const std::string &device_key,
-                              const std::string &ephemeral);
+                              const std::string &ephemeral, const std::string &tag);
 
 // One end of one stream's encryption: its half of the handshake, then the secretstream.
 class x9_session {
 public:
-  // This end's half: an ephemeral key and its hello, signed with SIGNER. Null when the build cannot
-  // encrypt (relay_stream_e2ee_available) or the signature could not be made.
+  // This end's half: an ephemeral key and its hello, signed with SIGNER, over TAG too (the stream's
+  // plain admission tag, as this end has it). Null when the build cannot encrypt
+  // (relay_stream_e2ee_available) or the signature could not be made.
   static std::unique_ptr<x9_session> start(const state_device_signer &signer,
                                            const std::string &stream_id, bool opener,
-                                           const std::string &own_pid, const std::string &peer_pid);
+                                           const std::string &own_pid, const std::string &peer_pid,
+                                           const std::string &tag = std::string());
   ~x9_session();
   x9_session(const x9_session &) = delete;
   x9_session &operator=(const x9_session &) = delete;
@@ -78,7 +82,8 @@ public:
 
   // The peer's half: its HELLO, checked against PEER_KEY, the device key the relay published for
   // the peer. "" once the session keys are made (and the ephemeral secret key wiped), else why not:
-  // the hello is malformed, names another device key than PEER_KEY, or is not signed by it.
+  // the hello is malformed, names another device key than PEER_KEY, or is not signed by it (over
+  // this stream, the peer's role and both pids, and the tag this end has).
   std::string finish(const std::string &peer_hello, const std::string &peer_key);
   bool ready() const;
   const std::string &peer_key() const; // the device key finish() checked the peer's hello against
@@ -95,6 +100,11 @@ public:
   // is not this stream's). FINAL says it was the opener's last.
   bool take_header(std::string_view header);
   bool open(std::string_view message, std::string &plaintext, bool &final);
+
+  // The stream has ended: wipe every secret it held (the ephemeral key, the session key, the
+  // secretstream's state). Nothing seals or opens after; device_key() and peer_key() stay, for the
+  // fingerprint.
+  void wipe();
 
 private:
   x9_session();

@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/conference/room_streams.h>
@@ -582,9 +583,14 @@ TEST(RoomStreamClient, MetaIsAMapOfTheApplicationsAndTheTag) {
 
 namespace {
 
+// A build configured with libsodium and OpenSSL runs these with CVC_REQUIRE_E2EE set (the tests'
+// CMakeLists): there they must run, never skip.
 #define REQUIRE_E2EE()                                                                             \
-  if (!cvc::relay_stream_e2ee_available())                                                         \
-  GTEST_SKIP() << "built without libsodium or device keys (OpenSSL)"
+  if (!cvc::relay_stream_e2ee_available()) {                                                       \
+    if (std::getenv("CVC_REQUIRE_E2EE"))                                                           \
+      FAIL() << "built with libsodium and OpenSSL, yet end-to-end encryption is unavailable";      \
+    GTEST_SKIP() << "built without libsodium or device keys (OpenSSL)";                            \
+  }
 
 // Open an encrypted stream from A to B and have B accept it: the handle, or "" (with A's outcome in
 // OP).
@@ -816,6 +822,134 @@ TEST(RoomStreamClient, AHandshakeWaitsForThePeersKeyAndEndsWithoutOne) {
   EXPECT_EQ(op2.o.code, "error");
   EXPECT_NE(op2.o.reason.find("no device key is published for alice"), std::string::npos)
       << op2.o.reason;
+}
+
+// A relay that strips the receiver's half of the handshake from its first credit, and one that
+// strips the opener's half from an open bound for a host without a device key: the opener ends the
+// stream before a byte of it goes, either way.
+TEST(RoomStreamClient, AStrippedHandshakeEndsTheStreamBeforeAnythingGoes) {
+  REQUIRE_E2EE();
+  test_relay r;
+  end_point a(r, "alice"), b(r, "bob");
+  a.encrypt('a');
+  b.encrypt('b');
+  a.set_tap(
+      [](relay_stream_frame &f) {
+        if (f.type == relay_stream_frame::kind::credit)
+          f.handshake.clear();
+        return true;
+      },
+      nullptr);
+  opened op;
+  a.client->open("bob", "secret meta", {}, op.fn());
+  ASSERT_TRUE(op.wait());
+  EXPECT_EQ(op.o.code, "error");
+  EXPECT_NE(op.o.reason.find("did not answer the end-to-end handshake"), std::string::npos)
+      << op.o.reason;
+  EXPECT_EQ(r.carried().find("secret meta"), std::string::npos);
+
+  // carol has no device key. The relay strips alice's hello so carol takes the open as plain and
+  // accepts it: alice, who asked for an encrypted stream, sends nothing on it.
+  end_point c(r, "carol");
+  a.set_tap(nullptr, [](relay_stream_frame &f) {
+    if (f.type == relay_stream_frame::kind::open) {
+      std::string meta, tag;
+      conf::parse_stream_meta(f.meta, meta, tag);
+      f.meta = conf::stream_meta_wire(meta, tag);
+    }
+    return true;
+  });
+  opened op2;
+  const std::string h = a.client->open("carol", "secret meta", {}, op2.fn());
+  room_stream_client::offer o;
+  ASSERT_TRUE(wait_until([&] { return c.client->take_offer(o); }));
+  std::string error;
+  ASSERT_TRUE(c.client->accept(o.handle, 0, error)) << error;
+  ASSERT_TRUE(op2.wait());
+  EXPECT_EQ(op2.o.code, "error");
+  room_stream_client::status st;
+  ASSERT_TRUE(wait_until([&] { return c.client->status_of(h, st) && st.state == "ended"; }));
+  EXPECT_EQ(st.received, 0u);
+  EXPECT_EQ(r.carried().find("secret meta"), std::string::npos);
+}
+
+// The opener's first message never comes after the handshake credit went: the receiver refuses the
+// stream once its offer wait is over, rather than keeping a place for it.
+TEST(RoomStreamClient, AStreamWhoseFirstMessageNeverComesIsRefused) {
+  REQUIRE_E2EE();
+  test_relay r;
+  end_point a(r, "alice"), b(r, "bob");
+  a.encrypt('a');
+  b.encrypt('b');
+  b.client->set_waits(std::chrono::milliseconds(conf::kStreamKeyWaitMs),
+                      std::chrono::milliseconds(300));
+  a.set_tap(nullptr,
+            [](relay_stream_frame &f) { return f.type != relay_stream_frame::kind::data; });
+  opened op;
+  const std::string h = a.client->open("bob", "m", {}, op.fn());
+  room_stream_client::status st;
+  ASSERT_TRUE(wait_until([&] { return b.client->status_of(h, st); }));
+  ASSERT_TRUE(op.wait(3000));
+  EXPECT_EQ(op.o.code, "refused");
+  ASSERT_TRUE(b.client->status_of(h, st));
+  EXPECT_EQ(st.state, "ended");
+  EXPECT_NE(st.reason.find("first message did not come"), std::string::npos) << st.reason;
+  room_stream_client::offer o;
+  EXPECT_FALSE(b.client->take_offer(o)) << "never offered";
+}
+
+// A relay that changes the admission tag on the way: the receiver's check of the opener's
+// handshake fails, since both sign the tag as they have it.
+TEST(RoomStreamClient, ATagChangedOnTheWayFailsTheHandshake) {
+  REQUIRE_E2EE();
+  test_relay r;
+  end_point a(r, "alice"), b(r, "bob");
+  a.encrypt('a');
+  b.encrypt('b');
+  a.set_tap(nullptr, [](relay_stream_frame &f) {
+    if (f.type == relay_stream_frame::kind::open) {
+      std::string meta, tag, hello;
+      conf::parse_stream_meta(f.meta, meta, tag, &hello);
+      f.meta = conf::stream_meta_wire(meta, "offer-for-someone-else", hello);
+    }
+    return true;
+  });
+  opened op;
+  room_stream_client::open_options opts;
+  opts.tag = "offer-1";
+  a.client->open("bob", "m", opts, op.fn());
+  ASSERT_TRUE(op.wait());
+  EXPECT_EQ(op.o.code, "error");
+  EXPECT_NE(op.o.reason.find("not signed"), std::string::npos) << op.o.reason;
+}
+
+// An encrypted stream's window is at least kStreamWindowMinE2ee, and its max_chunk must hold its
+// first frame (the header and the meta).
+TEST(RoomStreamClient, AnEncryptedStreamsWindowAndChunkHoldWhatItNeeds) {
+  REQUIRE_E2EE();
+  test_relay r;
+  end_point a(r, "alice"), b(r, "bob");
+  a.encrypt('a');
+  b.encrypt('b');
+  opened op;
+  const std::string h = open_and_accept(a, b, op, "m", /*window=*/20);
+  ASSERT_NE(h, "") << op.o.code << ": " << op.o.reason;
+  room_stream_client::status st;
+  ASSERT_TRUE(b.client->status_of(h, st));
+  EXPECT_EQ(st.window, conf::kStreamWindowMinE2ee);
+  std::size_t taken = 0;
+  std::string error;
+  ASSERT_TRUE(a.client->send(h, pattern(100), taken, error));
+  EXPECT_EQ(taken, 100u) << "a small window still moves bytes";
+  EXPECT_TRUE(a.client->close(h, std::string(), std::string()));
+  ASSERT_TRUE(wait_until([&] { return b.client->status_of(h, st) && st.state == "ended"; }));
+  EXPECT_EQ(st.code, "done") << "its last message fit";
+
+  room_stream_client::open_options small;
+  small.max_chunk = 64;
+  opened op2;
+  EXPECT_EQ(a.client->open("bob", std::string(100, 'm'), small, op2.fn(), &error), "");
+  EXPECT_NE(error.find("too small"), std::string::npos) << error;
 }
 
 // ── the verbs ──────────────────────────────────────────────────────────────────────────────────

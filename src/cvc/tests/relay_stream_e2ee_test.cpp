@@ -3,6 +3,7 @@
 // natively and, for the browser, as plain wasm under node (ci.yml's wasm-guests job), where it must
 // run rather than skip: libsodium and OpenSSL are in every build.
 
+#include <cstdlib>
 #include <cvc/state/relay_stream_e2ee.h>
 #include <cvc/state/state_device_key.h>
 #include <gtest/gtest.h>
@@ -29,9 +30,14 @@ struct pair_of_ends {
   }
 };
 
+// A build configured with libsodium and OpenSSL runs these with CVC_REQUIRE_E2EE set (the tests'
+// CMakeLists, and the wasm lane's check): there they must run, never skip.
 #define REQUIRE_E2EE()                                                                             \
-  if (!cvc::relay_stream_e2ee_available())                                                         \
-  GTEST_SKIP() << "built without libsodium or device keys (OpenSSL)"
+  if (!cvc::relay_stream_e2ee_available()) {                                                       \
+    if (std::getenv("CVC_REQUIRE_E2EE"))                                                           \
+      FAIL() << "built with libsodium and OpenSSL, yet end-to-end encryption is unavailable";      \
+    GTEST_SKIP() << "built without libsodium or device keys (OpenSSL)";                            \
+  }
 
 } // namespace
 
@@ -149,4 +155,38 @@ TEST(RelayStreamE2ee, AnAlteredDroppedOrReorderedChunkFailsAndNothingAfterIt) {
   const std::string b = q.opener->seal("b", false);
   (void)a; // dropped on the way
   EXPECT_FALSE(q.receiver->open(b, plain, final));
+}
+
+TEST(RelayStreamE2ee, BothEndsSignTheTagSoARelayCannotChangeIt) {
+  REQUIRE_E2EE();
+  const auto alice = device('a'), bob = device('b');
+  auto opener = x9_session::start(*alice, kStream, true, "alice", "bob", "offer-1");
+  // The relay hands bob the open with another tag: he checks alice's hello over the one he has.
+  auto fooled = x9_session::start(*bob, kStream, false, "bob", "alice", "offer-2");
+  const std::string why = fooled->finish(opener->hello(), alice->public_key());
+  EXPECT_NE(why.find("not signed"), std::string::npos) << why;
+  auto told = x9_session::start(*bob, kStream, false, "bob", "alice", "offer-1");
+  EXPECT_EQ(told->finish(opener->hello(), alice->public_key()), "");
+  EXPECT_EQ(opener->finish(told->hello(), bob->public_key()), "");
+  // And alice checks bob's answer over the tag she sent.
+  auto other = x9_session::start(*alice, kStream, true, "alice", "bob", "offer-1");
+  EXPECT_NE(other->finish(fooled->hello(), bob->public_key()), "");
+}
+
+TEST(RelayStreamE2ee, AnEndedStreamKeepsNoSecret) {
+  REQUIRE_E2EE();
+  pair_of_ends p;
+  ASSERT_EQ(p.receiver->finish(p.opener->hello(), p.alice->public_key()), "");
+  ASSERT_EQ(p.opener->finish(p.receiver->hello(), p.bob->public_key()), "");
+  ASSERT_TRUE(p.receiver->take_header(p.opener->header()));
+  const std::string m1 = p.opener->seal("one", false);
+  p.opener->wipe();
+  p.receiver->wipe();
+  EXPECT_EQ(p.opener->seal("two", false), "") << "nothing seals after";
+  std::string plain;
+  bool final = false;
+  EXPECT_FALSE(p.receiver->open(m1, plain, final)) << "nothing opens after";
+  EXPECT_EQ(cvc::x9_fingerprint(p.opener->device_key(), p.opener->peer_key()),
+            cvc::x9_fingerprint(p.alice->public_key(), p.bob->public_key()))
+      << "the device keys stay, for the fingerprint";
 }

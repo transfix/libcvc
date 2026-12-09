@@ -11482,14 +11482,17 @@ and the relay's limits are in
 - **End to end.** A host with a device key (`state_device_key.h`; every build with
   OpenSSL and libsodium, a browser's included) encrypts each stream it opens, and refuses any offer
   that is not encrypted. The relay carries only ciphertext, sizes and timing. The tag stays plain,
-  for the relay's program. `META` travels encrypted, and the receiving program still gets it as it
-  was, before it decides.
+  for the relay's program, and both ends sign it, so a relay that changes it fails the handshake.
+  `META` travels encrypted, and the receiving program still gets it as it was, before it decides.
+  On a plain stream the tag is not authenticated: a receiver must not trust it there.
   - Each end checks the other's handshake against the device key the relay publishes for that
     participant (`conf.rooms.<room>.participants.<pid>.device.key`). It waits up to 5 s for that
     key to arrive. A key that does not match ends the stream with `error`.
   - A relay that publishes its own key for both ends could still sit in the middle. To rule that
     out, the two users compare `(room-stream-fingerprint H)`, which is the same at both ends only
     when no one is between them.
+  - An encrypted stream's first frame holds its meta, so `max_chunk` must hold 24 + 17 bytes and
+    the meta. An encrypted window is at least 1 KiB. A stream's keys are wiped when it ends.
   - A host without a device key streams in the clear (`e2ee` `#f` in the status), and a host with
     one takes none of its streams. RELAY_STREAMS.md §2 has the design.
 
@@ -11499,8 +11502,8 @@ and the relay's limits are in
 | `(room-stream-send H DATA)` | send what credit allows of `DATA` (bytes, or a string's UTF-8) and return how many bytes it took. 0 means the window is full: wait for `room-stream-writable` |
 | `(room-stream-writable H [SECONDS])`, `-async` | wait until `H` has credit (`#t`), or has ended, or `SECONDS` pass (`#f`) |
 | `(room-stream-close H [CODE [REASON]])` | end `H`. `CODE` is `done`, `refused`, `flow`, `gone`, `limit` or `error`. The opener's default is `done`, which follows its data. A receiver's default is `refused` before it accepts and `done` after. `#t` when `H` was open |
-| `(on-room-stream F)` | take the oldest stream offered to this host and return `(F H FROM-PID META)`; `nil` when none is waiting. `F` accepts with `room-stream-accept` or refuses with `(room-stream-close H "refused")`. The relay refuses an offer still unanswered after 30 s, and a host keeps at most 32 waiting |
-| `(room-stream-accept H [WINDOW])` | accept `H`, granting its first `WINDOW` bytes (1 MiB). Reads grant more as they take bytes |
+| `(on-room-stream F)` | take the oldest stream offered to this host and return `(F H FROM-PID META)`; `nil` when none is waiting. `F` accepts with `room-stream-accept` or refuses with `(room-stream-close H "refused")`. An offer still unanswered after 30 s is refused (by the relay, or for an encrypted stream by this host, counting from its handshake), and a host keeps at most 32 waiting |
+| `(room-stream-accept H [WINDOW])` | accept `H`, granting its first `WINDOW` bytes (1 MiB; at least 1 KiB for an encrypted stream). Reads grant more as they take bytes |
 | `(room-stream-read H [MAX])`, `-async` | wait until bytes have come (at most `MAX` of them) or the stream has ended. At the end it returns `nil` after `done`, and raises after any other end |
 | `(on-room-stream-data H F)` | `(F H BYTES)` with the bytes waiting, `(F H nil)` once at a `done` end, and `nil` when there is nothing to take. Any other end raises each time, as a read does |
 | `(room-stream-file-send H FILE OFFSET LENGTH)`, `-async` | send `LENGTH` bytes of the picked file `FILE` (a `file-pick` handle, §10.8) from `OFFSET` as credit comes, and return how many it sent. The program never holds the bytes. Its progress (0 to 1) is posted to the call |

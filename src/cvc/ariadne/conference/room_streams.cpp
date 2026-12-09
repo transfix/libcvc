@@ -408,6 +408,8 @@ struct room_stream_client::impl : std::enable_shared_from_this<room_stream_clien
   void end(stream &s, relay_stream_code code, std::string reason, after_change &out) {
     if (s.now == phase::ended)
       return;
+    if (s.x9)
+      s.x9->wipe(); // its keys go with it; the device keys stay, for the fingerprint
     s.now = phase::ended;
     s.code = code;
     s.reason = std::move(reason);
@@ -494,10 +496,13 @@ struct room_stream_client::impl : std::enable_shared_from_this<room_stream_clien
     }
     s.peer_hello.clear();
     if (why.empty() && !s.opener) {
-      // Room for the opener's first message, the header and the application's meta.
+      // Room for the opener's first message, the header and the application's meta. From here
+      // the relay has had its first credit and waits for nothing, so this end does: the first
+      // message and then the program's answer must come within offer_wait.
       s.now = phase::meta;
       s.given = kStreamMetaCredit;
       frames.push_back(relay_stream_credit(s.id, kStreamMetaCredit, s.x9->hello()));
+      schedule_expiry(s.id);
       return true;
     }
     if (why.empty()) {
@@ -548,8 +553,9 @@ struct room_stream_client::impl : std::enable_shared_from_this<room_stream_clien
     finish(out);
   }
 
-  // An encrypted offer the program has not taken (it was given room for the meta, so the relay
-  // has no first credit to wait for) is refused after offer_wait.
+  // An encrypted offer whose first message has not come, or that the program has not taken, is
+  // refused offer_wait after its handshake credit went (the relay has had its first credit, so it
+  // waits for nothing).
   void schedule_expiry(const std::string &id) {
     std::weak_ptr<impl> w = weak_from_this();
     after(static_cast<int>(offer_wait.count()), [w, id] {
@@ -563,9 +569,11 @@ struct room_stream_client::impl : std::enable_shared_from_this<room_stream_clien
         {
           std::lock_guard<std::mutex> lk(i->mu);
           const auto s = i->find(id);
-          if (!s || s->now != phase::offered)
+          if (!s || (s->now != phase::meta && s->now != phase::offered))
             return;
-          const std::string why = "the offer was not taken in time";
+          const std::string why = s->now == phase::meta
+                                      ? "the stream's first message did not come in time"
+                                      : "the offer was not taken in time";
           f = relay_stream_close(id, relay_stream_code::refused, why);
           i->end(*s, relay_stream_code::refused, why, out);
         }
@@ -665,7 +673,7 @@ void room_stream_client::on_frame(cvc::relay_stream_frame &&f) {
   impl::after_change out;
   std::vector<relay_stream_frame> reply; // what this end answers with: a close, a credit, data
   std::string reply_id;
-  bool retry = false, check = false, expire = false;
+  bool retry = false, check = false;
   {
     std::lock_guard<std::mutex> lk(m.mu);
     const std::shared_ptr<impl::stream> s = m.find(f.stream_id);
@@ -717,7 +725,7 @@ void room_stream_client::on_frame(cvc::relay_stream_frame &&f) {
       }
       // Encrypted: the opener's hello first, then room for its first message.
       n->now = impl::phase::verifying;
-      n->x9 = x9_session::start(*m.signer, n->id, /*opener=*/false, m.pid, n->peer);
+      n->x9 = x9_session::start(*m.signer, n->id, /*opener=*/false, m.pid, n->peer, n->tag);
       if (!n->x9) {
         fail(*n, relay_stream_code::error, "this host could not sign its end of the handshake");
         break;
@@ -798,8 +806,6 @@ void room_stream_client::on_frame(cvc::relay_stream_frame &&f) {
         s->meta = std::move(plain);
         s->now = impl::phase::offered;
         m.offers.push_back(s->id);
-        expire = true;
-        reply_id = s->id;
         out.ids.push_back(std::string());
         out.ids.push_back(s->id);
         break;
@@ -828,7 +834,8 @@ void room_stream_client::on_frame(cvc::relay_stream_frame &&f) {
         break;
       // The relay refused an open (its roster may lag a join): once more, a little later.
       if (s->opener && s->now == impl::phase::opening && f.by_relay &&
-          f.code == relay_stream_code::refused && s->retry && s->tries == 0) {
+          f.code == relay_stream_code::refused && s->retry && s->tries == 0 && !s->meta_sent &&
+          !(s->x9 && s->x9->ready())) {
         s->tries = 1;
         retry = true;
         reply_id = s->id;
@@ -866,8 +873,6 @@ void room_stream_client::on_frame(cvc::relay_stream_frame &&f) {
   }
   if (check)
     m.schedule_check(reply_id);
-  if (expire)
-    m.schedule_expiry(reply_id);
   m.finish(out);
 }
 
@@ -894,8 +899,13 @@ std::string room_stream_client::open(const std::string &to_pid, const std::strin
   s->peer = to_pid;
   s->tag = opts.tag;
   s->max_chunk = opts.max_chunk == 0 ? kStreamChunkDefault : opts.max_chunk;
-  if (e2ee && s->max_chunk <= 2 * kX9ChunkOverhead)
-    return refuse("max_chunk is too small for an end-to-end encrypted stream");
+  // Encrypted, the first frame is the header and the meta in one message, and a chunk needs room
+  // for more than its overhead.
+  if (e2ee && (s->max_chunk <= 2 * kX9ChunkOverhead ||
+               s->max_chunk < kX9HeaderBytes + kX9ChunkOverhead + meta.size()))
+    return refuse("max_chunk " + std::to_string(s->max_chunk) +
+                  " is too small for this end-to-end encrypted stream: its first frame takes " +
+                  std::to_string(kX9HeaderBytes + kX9ChunkOverhead + meta.size()));
   s->retry = opts.retry;
   s->done = std::move(done);
   impl::after_change out;
@@ -909,8 +919,9 @@ std::string room_stream_client::open(const std::string &to_pid, const std::strin
       while (m.streams.count(s->id) > 0);
       s->handle = stream_handle(s->id);
       if (e2ee) {
-        s->x9 = m.signer ? x9_session::start(*m.signer, s->id, /*opener=*/true, m.pid, to_pid)
-                         : nullptr;
+        s->x9 = m.signer
+                    ? x9_session::start(*m.signer, s->id, /*opener=*/true, m.pid, to_pid, opts.tag)
+                    : nullptr;
         if (!s->x9)
           return refuse("this host could not sign its end of the handshake");
         s->app_meta = meta;
@@ -1011,6 +1022,8 @@ bool room_stream_client::accept(const std::string &h, std::uint64_t window, std:
         return false;
       }
       m.offers.erase(std::remove(m.offers.begin(), m.offers.end(), id), m.offers.end());
+      if (s->x9) // room for chunks beside the 17 bytes the opener keeps for its last message
+        window = std::max<std::uint64_t>(window, kStreamWindowMinE2ee);
       s->now = impl::phase::open;
       s->window = window;
       // Encrypted, the room left from the meta's credit counts toward the window (but a credit
@@ -1573,8 +1586,10 @@ se::async_work open_work(cvc::app &app, se::async_host &host, std::string prefix
         &error);
     if (h.empty())
       throw se::dsl_error("ValueError", std::string(kOpenVerb) + ": " + error);
-    // The relay refuses an open no one answers after 30 s; this waits a little past that.
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(40);
+    // An unanswered open is refused after kStreamOfferWaitMs (by the relay, or for an encrypted
+    // stream by the receiver, after up to two waits for a published key): a little past that.
+    const auto until = std::chrono::steady_clock::now() +
+                       std::chrono::milliseconds(kStreamOfferWaitMs + 2 * kStreamKeyWaitMs + 10000);
     std::unique_lock<std::mutex> lk(b->mu);
     while (!b->done) {
       if (call.cancelled() || std::chrono::steady_clock::now() >= until) {

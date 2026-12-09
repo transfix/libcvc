@@ -26,6 +26,7 @@
 #include <initializer_list>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace cvc {
 namespace ariadne {
@@ -268,8 +269,11 @@ void write_participant_device_key(cvc::app &app, const std::string &room, const 
 
 std::string read_participant_device_key(cvc::app &app, const std::string &room,
                                         const std::string &pid) {
-  cvc::state *n =
-      app.root().findDescendant(sub(room_participant_path(room, pid), {"device", "key"}));
+  // Pinned (findDescendantShared): a stream's reader or timer thread asks while the frame's
+  // thread may be applying the relay's changes to the tree.
+  std::vector<cvc::state::state_ptr> pins;
+  const cvc::state::state_ptr n = app.root().findDescendantShared(
+      sub(room_participant_path(room, pid), {"device", "key"}), &pins);
   std::string key;
   if (!n || !gfx::base64_decode(n->value(), key) || key.size() != kDeviceKeyBytes)
     return std::string();
