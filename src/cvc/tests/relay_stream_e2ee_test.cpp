@@ -189,4 +189,20 @@ TEST(RelayStreamE2ee, AnEndedStreamKeepsNoSecret) {
   EXPECT_EQ(cvc::x9_fingerprint(p.opener->device_key(), p.opener->peer_key()),
             cvc::x9_fingerprint(p.alice->public_key(), p.bob->public_key()))
       << "the device keys stay, for the fingerprint";
+
+  // Wiped before its stream began: it starts none, with the key it no longer has.
+  pair_of_ends q;
+  ASSERT_EQ(q.receiver->finish(q.opener->hello(), q.alice->public_key()), "");
+  ASSERT_EQ(q.opener->finish(q.receiver->hello(), q.bob->public_key()), "");
+  const std::string header = q.opener->header();
+  q.opener->wipe();
+  q.receiver->wipe();
+  EXPECT_EQ(q.opener->header(), "");
+  EXPECT_EQ(q.opener->seal("x", false), "");
+  EXPECT_FALSE(q.receiver->take_header(header));
+  pair_of_ends r;
+  ASSERT_EQ(r.receiver->finish(r.opener->hello(), r.alice->public_key()), "");
+  ASSERT_EQ(r.opener->finish(r.receiver->hello(), r.bob->public_key()), "");
+  r.opener->wipe();
+  EXPECT_EQ(r.opener->header(), "") << "no header from a wiped session";
 }

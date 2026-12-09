@@ -168,7 +168,7 @@ std::string x9_session::finish(const std::string &peer_hello, const std::string 
 std::string x9_session::header() {
 #ifdef CVC_HAVE_SODIUM
   impl &m = *_impl;
-  if (!m.ready || !m.opener || m.has_header)
+  if (!m.ready || !m.opener || m.has_header || m.failed) // failed: wiped, its key with it
     return std::string();
   std::string h(crypto_secretstream_xchacha20poly1305_HEADERBYTES, '\0');
   static_assert(crypto_secretstream_xchacha20poly1305_HEADERBYTES == kX9HeaderBytes);
@@ -186,7 +186,7 @@ std::string x9_session::header() {
 std::string x9_session::seal(std::string_view plaintext, bool final) {
 #ifdef CVC_HAVE_SODIUM
   impl &m = *_impl;
-  if (!m.has_header || !m.opener)
+  if (!m.has_header || !m.opener || m.failed)
     return std::string();
   static_assert(crypto_secretstream_xchacha20poly1305_ABYTES == kX9ChunkOverhead);
   std::string out(plaintext.size() + crypto_secretstream_xchacha20poly1305_ABYTES, '\0');
@@ -208,7 +208,7 @@ std::string x9_session::seal(std::string_view plaintext, bool final) {
 bool x9_session::take_header(std::string_view header) {
 #ifdef CVC_HAVE_SODIUM
   impl &m = *_impl;
-  if (!m.ready || m.opener || m.has_header || header.size() != kX9HeaderBytes)
+  if (!m.ready || m.opener || m.has_header || m.failed || header.size() != kX9HeaderBytes)
     return false;
   const int made = crypto_secretstream_xchacha20poly1305_init_pull(&m.st, u8(header), m.key);
   sodium_memzero(m.key, sizeof m.key);

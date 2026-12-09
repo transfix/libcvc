@@ -873,6 +873,24 @@ TEST(RoomStreamClient, AStrippedHandshakeEndsTheStreamBeforeAnythingGoes) {
   EXPECT_EQ(r.carried().find("secret meta"), std::string::npos);
 }
 
+// A host without a device key, offered an encrypted stream as it was sent: it refuses it, since it
+// could not answer the handshake, and the opener hears why.
+TEST(RoomStreamClient, AHostWithoutADeviceKeyRefusesAnEncryptedOffer) {
+  REQUIRE_E2EE();
+  test_relay r;
+  end_point a(r, "alice"), b(r, "bob");
+  a.encrypt('a');
+  opened op;
+  a.client->open("bob", "secret meta", {}, op.fn());
+  ASSERT_TRUE(op.wait());
+  EXPECT_EQ(op.o.code, "refused");
+  EXPECT_NE(op.o.reason.find("cannot open an end-to-end encrypted stream"), std::string::npos)
+      << op.o.reason;
+  room_stream_client::offer o;
+  EXPECT_FALSE(b.client->take_offer(o)) << "never offered to its program";
+  EXPECT_EQ(r.carried().find("secret meta"), std::string::npos);
+}
+
 // The opener's first message never comes after the handshake credit went: the receiver refuses the
 // stream once its offer wait is over, rather than keeping a place for it.
 TEST(RoomStreamClient, AStreamWhoseFirstMessageNeverComesIsRefused) {

@@ -619,7 +619,8 @@ struct room_stream_client::impl : std::enable_shared_from_this<room_stream_clien
       {
         std::lock_guard<std::mutex> lk(mu);
         const auto s = find(id);
-        if (!s || s->now != phase::opening)
+        // Still waiting on its open: not one whose handshake has gone on since.
+        if (!s || s->now != phase::opening || s->meta_sent || (s->x9 && s->x9->ready()))
           return;
         f = relay_stream_open(s->id, room, s->peer, s->meta_wire, s->max_chunk);
       }
