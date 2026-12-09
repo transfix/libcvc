@@ -945,10 +945,10 @@ TEST(RoomStreamClient, AnEncryptedStreamsWindowAndChunkHoldWhatItNeeds) {
   ASSERT_TRUE(wait_until([&] { return b.client->status_of(h, st) && st.state == "ended"; }));
   EXPECT_EQ(st.code, "done") << "its last message fit";
 
-  room_stream_client::open_options small;
-  small.max_chunk = 64;
+  room_stream_client::open_options tiny; // not `small`: Windows' rpcndr.h defines it as char
+  tiny.max_chunk = 64;
   opened op2;
-  EXPECT_EQ(a.client->open("bob", std::string(100, 'm'), small, op2.fn(), &error), "");
+  EXPECT_EQ(a.client->open("bob", std::string(100, 'm'), tiny, op2.fn(), &error), "");
   EXPECT_NE(error.find("too small"), std::string::npos) << error;
 }
 
