@@ -230,7 +230,7 @@ CORS headers for the page's origin, and most of the web's pictures and videos do
 out drawing them as DOM elements behind the canvas ("it should be through the hub relay"): the
 renderer must get real pixels, as a texture.
 
-**What the user's links already do** (the main-window fix, transfix/libcvc PR for Part 1): a link
+**What the user's links already do** (the main-window fix, transfix/libcvc#1809): a link
 the user types on the Settings page is fetched past the page's allowlist, with no credential, unless
 the operator's policy says `user-links allowlist`. That reaches every server that sends CORS
 headers. This section is for the rest.
