@@ -14689,6 +14689,112 @@ TEST(AriadneComponents, ProcessesListsByApplicationAndKillsARow) {
   EXPECT_FALSE(se::is_finished(still->status)) << "the document's on_tick still runs";
 }
 
+// The Processes window's rows are one type: table: eight columns, all but Kill (a button a row)
+// sorting by a key of the rows', filling its window, its rows selected by pid, Kill on its menu
+// too. A click on a header writes the sort to ROWS.sort, and the next step writes the rows in that
+// order. Where the window has room for fewer rows than there are (tree.<id>_table.fit), the table
+// draws those, and the line under it counts the rest.
+TEST(AriadneComponents, ProcessesIsATableSortedByItsHeadersShowingTheRowsThatFit) {
+  namespace fs = std::filesystem;
+  const fs::path file = fs::path(__FILE__).parent_path().parent_path() / "ariadne" / "components" /
+                        "dev" / "processes.ari";
+  if (!fs::exists(file))
+    GTEST_SKIP() << "component sources not found at " << file.string();
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  MockBackend be;
+  rt.set_backend(&be);
+  LoadResult r =
+      load_string(app, "meta: { name: Shell, min_libcvc: \"0.0.0\" }\nimport: " + file.string() +
+                           "\nwindows:\n  - include: processes\n    args: { rows: procs }\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  std::function<const Widget *(const Widget &)> find_id = [&](const Widget &w) -> const Widget * {
+    if (w.id == "processes_table")
+      return &w;
+    for (const Widget &c : w.children)
+      if (const Widget *f = find_id(c))
+        return f;
+    return nullptr;
+  };
+  const Widget *t = find_id(r.root);
+  ASSERT_NE(t, nullptr);
+  EXPECT_EQ(t->kind, Kind::Table);
+  ASSERT_TRUE(t->table);
+  std::vector<std::string> labels, sorts;
+  for (const TableColumn &c : t->table->columns) {
+    labels.push_back(c.label);
+    sorts.push_back(c.sort);
+  }
+  EXPECT_EQ(labels, (std::vector<std::string>{"application", "pid", "name", "status", "cpu",
+                                              "steps", "waits on", "memory", ""}));
+  EXPECT_EQ(sorts, (std::vector<std::string>{"app", "pid", "name", "status", "cpu", "steps",
+                                             "waits", "memory", ""}));
+  EXPECT_TRUE(t->layout.fill);
+  EXPECT_EQ(t->bind, "procs.sort");
+  EXPECT_EQ(t->table->select.mode, SelectMode::Single);
+  EXPECT_EQ(t->table->select.selection, "procs.selected");
+  EXPECT_EQ(t->table->row_key, "procs.{i}.pid");
+  ASSERT_EQ(t->children.size(), 9u);
+  EXPECT_EQ(t->children[8].kind, Kind::Button);
+  EXPECT_EQ(t->children[8].label, "Kill");
+  ASSERT_EQ(t->context_items.size(), 1u);
+  EXPECT_EQ(t->context_items[0].label, "Kill");
+
+  cvc::state::instance(app)("ui.demo.procs.every").value("0"); // a poll every tick
+  rt.set_tick_program("(processes-step \"procs\")");
+  rt.set_root(std::move(r.root));
+  for (int i = 0; i < 4; ++i) // four sleeping actions beside the tick
+    rt.run_program("(sleep 60)", [](const std::string &) {});
+  const auto count = [&] {
+    const std::string n = sval(app, "ui.demo.procs.count");
+    return n.empty() ? 0 : std::stoi(n);
+  };
+  const auto pids = [&] {
+    std::vector<int> v;
+    for (int i = 0; i < count(); ++i)
+      v.push_back(std::stoi(sval(app, ("ui.demo.procs." + std::to_string(i) + ".pid").c_str())));
+    return v;
+  };
+  ASSERT_TRUE(pump_until(rt, [&] { return count() >= 5; })) << "count " << count();
+  EXPECT_TRUE(be.saw("table_header:pid:0:s")) << "pid sorts, unsorted yet";
+  EXPECT_TRUE(be.saw("table_header::0")) << "Kill's column does not sort";
+
+  be.click_header = "pid";
+  rt.render();
+  be.click_header.clear();
+  EXPECT_EQ(sval(app, "ui.demo.procs.sort"), "pid");
+  EXPECT_TRUE(pump_until(rt, [&] {
+    const std::vector<int> v = pids();
+    return v.size() >= 5 && std::is_sorted(v.begin(), v.end());
+  }));
+  be.click_header = "pid";
+  rt.render();
+  be.click_header.clear();
+  EXPECT_EQ(sval(app, "ui.demo.procs.sort"), "-pid") << "the same header again: descending";
+  EXPECT_TRUE(pump_until(rt, [&] {
+    const std::vector<int> v = pids();
+    return v.size() >= 5 && std::is_sorted(v.rbegin(), v.rend());
+  }));
+
+  // Room for two rows: the table draws two, and the line under it says how many more there are.
+  be.grid_fit_rows_ret = 2;
+  rt.render();
+  EXPECT_EQ(sval(app, "ui.demo.tree.processes_table.fit"), "2");
+  be.log.clear();
+  rt.render();
+  const int total = std::stoi(sval(app, "ui.demo.procs.total"));
+  EXPECT_EQ(be.times("button:Kill"), 2) << "a Kill a row, for the two rows that fit";
+  EXPECT_TRUE(be.saw("text_value:=and " + std::to_string(total - 2) + " more"))
+      << "total " << total;
+  // A window that fits its content (0): every row written.
+  be.grid_fit_rows_ret = 0;
+  rt.render();
+  be.log.clear();
+  rt.render();
+  EXPECT_EQ(be.times("button:Kill"), count());
+  EXPECT_FALSE(be.saw_prefix("text_value:=and ")) << "none past the rows written";
+}
+
 namespace {
 // The source tree's ariadne directory (components/, worlds/), for cvc:// in a component test.
 std::filesystem::path ariadne_source_dir() {
@@ -14809,8 +14915,9 @@ TEST(AriadneComponents, StateInspectorShowsANodeAndWritesItBackTyped) {
 
 // The exec console (components/dev/exec_console.ari; §7.3, SDK-9): each entry runs as a process
 // named "console N" and comes back as its value, its exception or a parse error; a long one is in
-// the process table (with the document's own on_tick, named since SDK-9), where Kill ends it and
-// the console says so. Pause and resume act on the selected row.
+// the process table (with the document's own on_tick, named since SDK-9), where it has a share of
+// the scheduler's time (its cpu), a click on the cpu header twice puts it first, and Kill ends it
+// and the console says so. Pause and resume act on the selected row.
 TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
   namespace se = cvc::state_exec;
   namespace fs = std::filesystem;
@@ -14826,6 +14933,29 @@ TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
                                   "import: cvc://components/dev/exec_console.ari\n"
                                   "windows:\n  - include: exec_console\n    args: { id: con }\n");
   ASSERT_TRUE(r.ok) << r.error;
+  // Its process table sorts by its headers (processes-step reads con.procs.sort) and has a cpu
+  // column.
+  std::function<const Widget *(const Widget &)> find_id = [&](const Widget &w) -> const Widget * {
+    if (w.id == "con_procs")
+      return &w;
+    for (const Widget &c : w.children)
+      if (const Widget *f = find_id(c))
+        return f;
+    return nullptr;
+  };
+  const Widget *table = find_id(r.root);
+  ASSERT_NE(table, nullptr);
+  ASSERT_TRUE(table->table);
+  EXPECT_EQ(table->bind, "con.procs.sort");
+  std::vector<std::string> labels, sorts;
+  for (const TableColumn &c : table->table->columns) {
+    labels.push_back(c.label);
+    sorts.push_back(c.sort);
+  }
+  EXPECT_EQ(labels, (std::vector<std::string>{"pid", "application", "name", "status", "cpu",
+                                              "steps", "waits on", "memory"}));
+  EXPECT_EQ(sorts, (std::vector<std::string>{"pid", "app", "name", "status", "cpu", "steps",
+                                             "waits", "memory"}));
   cvc::state::instance(app)("ui.doc.con.procs.every").value("0"); // a poll every tick
   rt.set_tick_program("(exec-console-step \"con\")");
   rt.set_root(std::move(r.root));
@@ -14867,6 +14997,32 @@ TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
   const int row = row_named("console 5");
   const std::string pid = sval(app, ("ui.doc.con.procs." + std::to_string(row) + ".pid").c_str());
   EXPECT_EQ(sval(app, ("ui.doc.con.procs." + std::to_string(row) + ".app").c_str()), "Lab");
+  // Busy, it runs whenever the scheduler gets to it: its cpu, its share of the time since the last
+  // poll, is well above nothing.
+  const auto cpu_text = [&](int i) {
+    return sval(app, ("ui.doc.con.procs." + std::to_string(i) + ".cpu").c_str());
+  };
+  const auto cpu_of = [&](int i) {
+    const std::string c = cpu_text(i);
+    return c.empty() || c.back() != '%' ? -1.0 : std::stod(c.substr(0, c.size() - 1));
+  };
+  EXPECT_TRUE(pump_until(rt,
+                         [&] {
+                           const int i = row_named("console 5");
+                           return i >= 0 && cpu_of(i) > 1.0;
+                         }))
+      << "cpu " << cpu_text(row_named("console 5"));
+  // The cpu header clicked twice: by cpu, descending, the busy entry first.
+  for (const char *want : {"cpu", "-cpu"}) {
+    be.click_header = "cpu";
+    rt.render();
+    be.click_header.clear();
+    EXPECT_EQ(sval(app, "ui.doc.con.procs.sort"), want);
+  }
+  EXPECT_TRUE(pump_until(rt, [&] { return row_named("console 5") == 0; }))
+      << "first row " << sval(app, "ui.doc.con.procs.0.name") << " at " << cpu_text(0)
+      << ", console 5 at " << cpu_text(row_named("console 5"));
+  cvc::state::instance(app)("ui.doc.con.procs.sort").value("");
   // Pause and resume the selected row; then Kill it.
   cvc::state::instance(app)("ui.doc.con.proc").value(pid);
   se::async_scheduler &sched = app.exec_scheduler();
