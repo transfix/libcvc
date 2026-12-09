@@ -2448,6 +2448,7 @@
         "access.settings",
         "access.settings.read",
         "request.main_view",
+        "request.main_window",
         "request.open",
         "net.origin"
       ],

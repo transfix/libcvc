@@ -536,6 +536,7 @@ root:
 | `extend.settings` | adds its settings as a page of the parent's Settings window (4.7) | its page is not shown |
 | `access.settings` | reads and writes the settings the parent shares (4.8); `access.settings.read` reads only | they are not reachable |
 | `request.main_view` | may ask to be shown in the main view (4.4) | it stays in its window |
+| `request.main_window` | may ask the user to change the main window's look (a picture, a video, a colour, a gradient, or back to the scene; ARIADNE_SHELL_SH18b.md) | it cannot; `(app-set-main-window)` returns `refused` |
 | `request.open` | may ask its shell to open a document as the shell's own application (4.12) | it cannot; nicotina copies the link instead |
 
 - **Asking.** A required token that is not granted refuses the mount, naming it, as a missing

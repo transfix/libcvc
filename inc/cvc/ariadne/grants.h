@@ -20,6 +20,7 @@
 //                       host.settings.<name>; a list ({access.settings: [theme]}) limits which;
 //   access.settings.read  ... reads only (a list of its own limits which it reads)
 //   request.main_view   it may ask to be shown in the main view (SH6)
+//   request.main_window it may ask the user to change the main window's look (SH18b)
 //   request.open        it may ask its shell to open a document as the shell's own (SH14)
 //   net.origin          it reaches the network origins it names in requires:
 //                       ({name: net.origin, origins: [...]}) beyond its own (SH11)

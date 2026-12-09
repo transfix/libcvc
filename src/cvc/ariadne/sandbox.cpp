@@ -30,9 +30,14 @@ constexpr std::string_view kSafeVerbs[] = {
     "app-close",
     "app-info",
     "app-open",
+    // The main window's look (ARIADNE_SHELL_SH18b.md): Put back is the document's own and raises
+    // for a mount; a request to change it is answered by request.main_window and the user, its
+    // sources checked as the document's own reach.
+    "app-put-back-main-window",
     // The main window (4.14): an application's request is answered by its request.main_view
     // token and the document's override; app-view is the document's own and raises for a mount.
     "app-request-view",
+    "app-set-main-window",
     "app-view",
     // The network, which SH11 binds to the principal's own origin and the origins it was granted,
     // with its own credentials (net_host.h).

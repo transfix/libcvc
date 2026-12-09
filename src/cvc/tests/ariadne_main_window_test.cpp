@@ -45,12 +45,13 @@ namespace fs = std::filesystem;
 namespace {
 
 // A backend that draws nothing and records what the walk hands it: each frame's main window, the
-// sections begun, the windows, the checkboxes and the bound texts. It opens every menu, and picks
-// the menu item whose label holds `click` (a notification in the bell's menu).
+// sections begun, the windows, the checkboxes, the choices (a combo's or a radio's label) and the
+// bound texts. It opens every menu, picks the menu item whose label holds `click` (a notification
+// in the bell's menu), and presses the button whose label holds `press`, once each.
 struct RecordingBackend : Backend {
   std::vector<MainWindowDraw> drawn; // this frame's draw_main_window calls
-  std::vector<std::string> sections, windows, checkboxes, texts;
-  std::string click;
+  std::vector<std::string> sections, windows, checkboxes, choices, texts;
+  std::string click, press;
   // What it says it draws: a GL window by default (colour, real pixels); `terminal` a colour
   // terminal without pixels (half-blocks); `mono` a terminal without colour.
   bool terminal = false, mono = false;
@@ -69,6 +70,7 @@ struct RecordingBackend : Backend {
     sections.clear();
     windows.clear();
     checkboxes.clear();
+    choices.clear();
     texts.clear();
   }
   void draw_main_window(const MainWindowDraw &mw) override { drawn.push_back(mw); }
@@ -95,7 +97,12 @@ struct RecordingBackend : Backend {
     texts.push_back(std::string(l) + ": " + v);
   }
   void separator() override {}
-  bool button(const char *) override { return false; }
+  bool button(const char *label) override {
+    if (press.empty() || std::string(label).rfind(press, 0) != 0)
+      return false;
+    press.clear();
+    return true;
+  }
   bool menu_item_action(const char *label) override {
     if (click.empty() || std::string(label).find(click) == std::string::npos)
       return false;
@@ -112,7 +119,10 @@ struct RecordingBackend : Backend {
                            const char *) override {
     return {};
   }
-  IndexEdit combo(const char *, int, const std::vector<std::string> &) override { return {}; }
+  IndexEdit combo(const char *label, int, const std::vector<std::string> &) override {
+    choices.emplace_back(label);
+    return {};
+  }
   StringEdit input_text(const char *, const char *, const std::string &current, bool) override {
     StringEdit e;
     e.value = current;
@@ -678,11 +688,13 @@ struct Shell {
   AppRuntime art{app, "ui.shell", &scene};
   RecordingBackend be;
   explicit Shell(const std::string &name, const std::string &racer = kRacerDoc,
-                 const std::string &slot = kGrantingSlot)
+                 const std::string &slot = kGrantingSlot, const NetHostConfig *net = nullptr)
       : dir(cvc_test::own_temp_path(name)) {
     fs::remove_all(dir);
     const fs::path shell = write_doc(dir, "shell.ari", std::string(kShellDoc) + slot);
     racer_uri = write_doc(dir, "racer.ari", with_scene(racer)).generic_string();
+    if (net)
+      EXPECT_EQ(art.enable_net(*net), "");
     art.set_backend(be);
     art.load(shell.string());
   }
@@ -843,6 +855,407 @@ TEST(MainWindowGate, OnlyTheDocumentMovesApplicationsAndClosingGivesTheMainWindo
   cvc::state::instance(s.app)("ui.shell.shell.apps").removeChild("racer");
   ASSERT_TRUE(pump_until(s.rt(), [&] { return s.front().empty(); }))
       << "the default main window comes back";
+}
+
+// ---- docs/roadmap/ARIADNE_SHELL_SH18b.md: an application changes the main window's look ----
+
+namespace {
+
+// What shell.ari's slot grants (SH18b): request.main_window beside request.main_view.
+const char *const kLookSlot =
+    "    grants: [extend.tray, extend.settings, request.main_view, request.main_window]\n";
+constexpr char kRed[] = "(dict \"show\" \"color\" \"color\" \"1,0,0\")";
+constexpr char kBlue[] = "(dict \"show\" \"color\" \"color\" \"0,0,1\")";
+// Racer asking for request.main_window, with a window whose button asks for `look`: the user's own
+// input just before its request, as a photo viewer's Set as background is.
+std::string look_racer(const std::string &look = kRed) {
+  return "meta: { name: Racer, min_libcvc: \"0.0.0\" }\n"
+         "requires:\n"
+         "  - {name: request.main_view, optional: true}\n"
+         "  - {name: request.main_window, optional: true}\n"
+         "windows:\n"
+         "  - window: Racer\n"
+         "    children:\n"
+         "      - button: Set as background\n"
+         "        on: '(state-set \"pressed\" (app-set-main-window " +
+         look +
+         "))'\n"
+         "root:\n"
+         "  - text: racing\n";
+}
+std::string file_uri(const fs::path &p); // below, with the Settings page's tests
+const std::string kLook = "ui.shell.shell.settings.main_window.";
+const std::string kRacerAnswer = "ui.shell.ariadne.grants.racer.main_window";
+std::string look_leaf(Shell &s, const std::string &k) { return peek(s.app, kLook + k); }
+// (app-set-main-window LOOK) from Racer's own program, with no input of its own before it.
+std::string set_look(Shell &s, const std::string &look = std::string()) {
+  const std::string how = run_in(s.rt(), "ui.shell.includes.racer",
+                                 "(state-set \"answer\" (app-set-main-window " + look + "))");
+  return how.empty() ? peek(s.app, "ui.shell.includes.racer.answer") : how;
+}
+// Racer's button pressed: its request, a moment after its own input. Its answer.
+std::string press_set(Shell &s) {
+  put(s.app, "ui.shell.includes.racer.pressed", "");
+  s.be.press = "Set as background";
+  pump_until(s.rt(), [&] { return !peek(s.app, "ui.shell.includes.racer.pressed").empty(); });
+  return peek(s.app, "ui.shell.includes.racer.pressed");
+}
+int notices(Shell &s, const std::string &text) {
+  int n = 0;
+  for (const cvc::notification_entry &e : cvc::notifications(s.app))
+    n += e.text.find(text) != std::string::npos;
+  return n;
+}
+// What was warned in Racer's scope.
+std::string warned_in_racer(Shell &s) {
+  std::string out;
+  for (const cvc::notification_entry &e : cvc::notifications(s.app))
+    if (e.path == "ui.shell.includes.racer" && e.level == 1)
+      out += e.text + "\n";
+  return out;
+}
+bool says(const RecordingBackend &be, const std::string &text) {
+  for (const std::string &t : be.texts)
+    if (t.find(text) != std::string::npos)
+      return true;
+  return false;
+}
+// The look's leaves, as main_window_leaves gives them, at `key`.
+std::vector<std::pair<std::string, std::string>> leaves_at(cvc::app &app, const std::string &key) {
+  return main_window_leaves(read_main_window(app, key));
+}
+
+} // namespace
+
+// SH18b test 1: without the token, nothing is written and the user is not asked; with it, the
+// user's Never refuses too. With no LOOK the verb only answers what a request would get.
+TEST(MainWindowLook, WithoutTheTokenOrUnderNeverItIsRefused) {
+  {
+    Shell s("ariadne_main_window_look_ungranted", look_racer(), kGrantingSlot);
+    ASSERT_TRUE(s.open("racer"));
+    put(s.app, kLook + "change", "always");
+    EXPECT_EQ(set_look(s), "refused") << "it does not hold request.main_window";
+    EXPECT_EQ(set_look(s, kRed), "refused");
+    for (int i = 0; i < 3; ++i)
+      s.rt().render();
+    EXPECT_EQ(look_leaf(s, "show"), "");
+    EXPECT_EQ(look_leaf(s, "set_by"), "");
+    EXPECT_EQ(notices(s, "asks to change the main window"), 0);
+    EXPECT_NE(warned_in_racer(s).find("does not hold request.main_window"), std::string::npos)
+        << warned_in_racer(s);
+  }
+  Shell s("ariadne_main_window_look_never", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  EXPECT_EQ(set_look(s), "asked") << "ask, the default";
+  put(s.app, kLook + "change", "always");
+  EXPECT_EQ(set_look(s), "granted");
+  put(s.app, kLook + "change", "never");
+  EXPECT_EQ(set_look(s), "refused");
+  EXPECT_EQ(set_look(s, kRed), "refused");
+  for (int i = 0; i < 3; ++i)
+    s.rt().render();
+  EXPECT_EQ(look_leaf(s, "show"), "") << "asking for nothing writes nothing; Never neither";
+  EXPECT_EQ(notices(s, "asks to change the main window"), 0);
+  EXPECT_NE(warned_in_racer(s).find("May change the main window is Never"), std::string::npos);
+}
+
+// SH18b test 2: under Always the look is the user's at once, with set_by and the look before it in
+// previous.*, and a notice says so; Put back writes the look before back, exactly, and previous
+// goes.
+TEST(MainWindowLook, UnderAlwaysTheLookIsWrittenAndPutBackRestoresIt) {
+  Shell s("ariadne_main_window_look_always", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  // The user's own look: a gradient of three colours at an angle.
+  put(s.app, kLook + "show", "gradient");
+  put(s.app, kLook + "gradient.colors.0", "0.1,0.2,0.3");
+  put(s.app, kLook + "gradient.colors.1", "0.4,0.5,0.6");
+  put(s.app, kLook + "gradient.colors.2", "0.7,0.8,0.9");
+  put(s.app, kLook + "gradient.angle", "45");
+  const auto before = leaves_at(s.app, "ui.shell.shell.settings.main_window");
+  put(s.app, kLook + "change", "always");
+  const std::string pic = file_uri(s.dir / "today.png");
+  EXPECT_EQ(set_look(s, "(dict \"show\" \"image\" \"image.src\" \"" + pic +
+                            "\" \"image.fit\" \"contain\")"),
+            "granted");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "set_by") == "Racer"; }));
+  EXPECT_EQ(look_leaf(s, "show"), "image");
+  EXPECT_EQ(look_leaf(s, "image.src"), main_window_source(pic)) << "as the main window reads it";
+  EXPECT_EQ(look_leaf(s, "image.fit"), "contain");
+  EXPECT_EQ(look_leaf(s, "gradient.colors.2"), "0.7,0.8,0.9") << "a leaf it leaves out stays";
+  EXPECT_EQ(look_leaf(s, "previous.show"), "gradient");
+  EXPECT_EQ(notices(s, "Racer changed the main window. Click to put it back."), 1);
+  EXPECT_EQ(notices(s, "asks to change"), 0) << "Always asks no one";
+  // A gradient of its own: its list, not the user's third colour after it.
+  EXPECT_EQ(set_look(s, "(dict \"show\" \"gradient\" \"gradient.colors.0\" \"1,1,1\" "
+                        "\"gradient.colors.1\" \"0,0,0\")"),
+            "granted");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "show") == "gradient"; }));
+  EXPECT_EQ(look_leaf(s, "gradient.colors.2"), "") << "its gradient is its whole list";
+  EXPECT_EQ(look_leaf(s, "previous.show"), "gradient") << "previous is still the user's";
+  EXPECT_EQ(look_leaf(s, "previous.gradient.colors.2"), "0.7,0.8,0.9");
+  EXPECT_EQ(notices(s, "changed the main window"), 1) << "one notice, the latest";
+  // Put back, the document's own: the user's look exactly.
+  std::string how = "unset";
+  s.art.run_program("(state-set \"put_back\" (if (app-put-back-main-window) \"yes\" \"no\"))",
+                    [&](const std::string &h) { how = h; });
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return how != "unset"; }));
+  EXPECT_EQ(how, "");
+  EXPECT_EQ(peek(s.app, "ui.shell.put_back"), "yes");
+  EXPECT_EQ(leaves_at(s.app, "ui.shell.shell.settings.main_window"), before);
+  EXPECT_EQ(look_leaf(s, "set_by"), "");
+  EXPECT_EQ(look_leaf(s, "previous.show"), "");
+  EXPECT_EQ(notices(s, "changed the main window"), 0) << "its notice goes";
+  // Nothing to put back now, and a mounted document cannot.
+  how = "unset";
+  s.art.run_program("(state-set \"put_back\" (if (app-put-back-main-window) \"yes\" \"no\"))",
+                    [&](const std::string &h) { how = h; });
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return how != "unset"; }));
+  EXPECT_EQ(peek(s.app, "ui.shell.put_back"), "no");
+  const std::string err = run_in(s.rt(), "ui.shell.includes.racer", "(app-put-back-main-window)");
+  EXPECT_NE(err.find("PermissionError"), std::string::npos) << err;
+}
+
+// SH18b test 3: under Ask, a request a moment after the application's own input opens the dialog
+// at once, naming it, the kind and where it is from; Allow writes the look and holds for the run
+// (its next request is granted, no dialog); Don't allow writes nothing and holds for the run too
+// (its next request is refused, Q2).
+TEST(MainWindowLook, AfterItsOwnInputTheDialogAsksAndTheAnswerHoldsForTheRun) {
+  Shell s("ariadne_main_window_look_dialog", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  EXPECT_EQ(press_set(s), "asked");
+  s.rt().render();
+  EXPECT_TRUE(s.be.has(s.be.windows, "Racer asks")) << s.be.dump();
+  EXPECT_TRUE(says(s.be, "Racer asks to change the picture behind your windows"));
+  EXPECT_TRUE(says(s.be, "to a colour"));
+  EXPECT_EQ(notices(s, "asks to change the main window"), 0) << "the dialog, not a notice";
+  EXPECT_EQ(look_leaf(s, "show"), "") << "nothing yet";
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.apps.racer.main_window"), "asked");
+  s.be.press = "Allow";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "color") == "1,0,0"; }));
+  EXPECT_EQ(look_leaf(s, "show"), "color");
+  EXPECT_EQ(look_leaf(s, "set_by"), "Racer");
+  EXPECT_EQ(peek(s.app, kRacerAnswer), "allowed");
+  s.rt().render();
+  EXPECT_FALSE(s.be.has(s.be.windows, "Racer asks")) << "answered: the dialog goes";
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.apps.racer.main_window"), "allowed");
+  EXPECT_EQ(set_look(s, kBlue), "granted") << "allowed for the run";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "color") == "0,0,1"; }));
+
+  // Ask each time (Permissions...'s row), then Don't allow.
+  put(s.app, kRacerAnswer, "ask");
+  EXPECT_EQ(press_set(s), "asked");
+  s.rt().render();
+  ASSERT_TRUE(s.be.has(s.be.windows, "Racer asks"));
+  s.be.press = "Don't allow";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return peek(s.app, kRacerAnswer) == "denied"; }));
+  for (int i = 0; i < 3; ++i)
+    s.rt().render();
+  EXPECT_EQ(look_leaf(s, "color"), "0,0,1") << "Don't allow writes nothing";
+  EXPECT_FALSE(s.be.has(s.be.windows, "Racer asks"));
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.apps.racer.main_window"), "refused");
+  EXPECT_EQ(set_look(s, kRed), "refused") << "refused for the run";
+  EXPECT_EQ(press_set(s), "refused") << "its own input changes nothing";
+}
+
+// SH18b test 4: a request with no input of its own before it puts no window in front of the user:
+// a notice asks, and its click opens the dialog. A later request while one waits posts nothing
+// more, and the latest look is the one asked for; a dismissed notice may be asked again.
+TEST(MainWindowLook, WithoutInputANoticeAsksAndTheLatestLookWaits) {
+  Shell s("ariadne_main_window_look_notice", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  EXPECT_EQ(set_look(s, kRed), "asked");
+  s.rt().render();
+  EXPECT_FALSE(s.be.has(s.be.windows, "Racer asks")) << "no window in front of the user";
+  EXPECT_EQ(notices(s, "Racer asks to change the main window. Click to answer."), 1);
+  EXPECT_EQ(set_look(s, kBlue), "asked");
+  EXPECT_EQ(notices(s, "asks to change the main window"), 1) << "nothing more while one waits";
+  s.be.click = "asks to change the main window";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.be.has(s.be.windows, "Racer asks"); }));
+  EXPECT_EQ(notices(s, "asks to change the main window"), 0) << "clicked: the notice goes";
+  s.be.press = "Allow";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "set_by") == "Racer"; }));
+  EXPECT_EQ(look_leaf(s, "color"), "0,0,1") << "the latest look";
+
+  // Dismissed: the look stays, and it may ask again.
+  put(s.app, kRacerAnswer, "ask");
+  EXPECT_EQ(set_look(s, kRed), "asked");
+  ASSERT_EQ(notices(s, "asks to change the main window"), 1);
+  for (const cvc::notification_entry &e : cvc::notifications(s.app))
+    if (e.text.find("asks to change the main window") != std::string::npos)
+      cvc::notify_clear(s.app, e.id);
+  s.rt().render();
+  EXPECT_EQ(look_leaf(s, "color"), "0,0,1");
+  EXPECT_EQ(set_look(s, kRed), "asked");
+  EXPECT_EQ(notices(s, "asks to change the main window"), 1) << "asked again";
+}
+
+// SH18b test 6: Permissions... lists the token with the others and, under it, Change the main
+// window; Not allowed, or the token withdrawn, refuses the next request and takes a waiting
+// question away; Ask each time asks again.
+TEST(MainWindowLook, PermissionsShowsTheRowAndNotAllowedTakesTheQuestionAway) {
+  Shell s("ariadne_main_window_look_permissions", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  put(s.app, "ui.shell.ariadne.permissions.app", "ui.shell.includes.racer");
+  put(s.app, "ui.shell.tree._permissions.open", "1");
+  s.rt().render();
+  EXPECT_TRUE(s.be.has(s.be.checkboxes, "change the picture, video or colour behind your windows "
+                                        "(request.main_window)=1"))
+      << s.be.dump();
+  EXPECT_TRUE(s.be.has(s.be.choices, "Change the main window"));
+
+  EXPECT_EQ(set_look(s, kRed), "asked");
+  ASSERT_EQ(notices(s, "asks to change the main window"), 1);
+  put(s.app, kRacerAnswer, "denied"); // Not allowed
+  s.rt().render();
+  EXPECT_EQ(notices(s, "asks to change the main window"), 0) << "the question goes";
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.apps.racer.main_window"), "refused");
+  EXPECT_EQ(set_look(s, kRed), "refused");
+  put(s.app, kRacerAnswer, "ask"); // Ask each time
+  EXPECT_EQ(set_look(s, kRed), "asked");
+  ASSERT_EQ(notices(s, "asks to change the main window"), 1);
+
+  // The token withdrawn (its checkbox unticked): the question goes, the next request is refused.
+  put(s.app, "ui.shell.ariadne.grants.racer.denied", "request.main_window");
+  s.rt().render();
+  s.rt().render();
+  EXPECT_EQ(notices(s, "asks to change the main window"), 0);
+  EXPECT_EQ(set_look(s, kRed), "refused");
+  for (int i = 0; i < 3; ++i)
+    s.rt().render();
+  EXPECT_EQ(look_leaf(s, "show"), "");
+}
+
+// SH18b test 7: a request the shell could not show as asked, or that asks for what the
+// application could not read itself, is refused before anyone is asked: nothing posted, nothing
+// written, the reason warned once in its scope.
+TEST(MainWindowLook, ARequestIsRefusedBeforeAnyoneIsAsked) {
+  NetHostConfig net;
+  net.enabled = true;
+  net.allow = {"http://127.0.0.1:9"};
+  Shell s("ariadne_main_window_look_refusals", look_racer(), kLookSlot, &net);
+  ASSERT_TRUE(s.open("racer"));
+  const std::string principal = peek(s.app, "ui.shell.ariadne.apps.racer.principal");
+  const fs::path elsewhere = cvc_test::own_temp_path("ariadne_main_window_look_elsewhere");
+  struct Case {
+    std::string look, why;
+  };
+  std::vector<Case> cases = {
+      {"(dict \"override\" \"always\")", "names override"},
+      {"(dict \"shadow\" \"1\")", "'shadow' is not a leaf"},
+      {"(dict \"image.fit\" \"sideways\")", "image.fit"},
+      {"(dict \"show\" \"image\" \"image.src\" \"frame0\")", "a published image's name"},
+      {"(dict \"show\" \"image\" \"image.src\" \"state://scene/frame\")", "a state:// URI"},
+      {"(dict \"show\" \"image\" \"image.src\" \"http://127.0.0.1:7/far.png\")", "127.0.0.1:7"},
+      {"(dict \"color\" (list 1 2))", "not a string, a number or a boolean"},
+  };
+  // A file outside its directory, when it runs sandboxed (SH12).
+  if (principal != "local")
+    cases.push_back(
+        {"(dict \"show\" \"image\" \"image.src\" \"" + file_uri(elsewhere / "secret.png") + "\")",
+         ""});
+  for (const Case &c : cases) {
+    EXPECT_EQ(set_look(s, c.look), "refused") << c.look;
+    s.rt().render(); // the frame posts the warning
+    EXPECT_NE(warned_in_racer(s).find(c.why), std::string::npos) << c.look << " warned:\n"
+                                                                 << warned_in_racer(s);
+  }
+  for (int i = 0; i < 3; ++i)
+    s.rt().render();
+  EXPECT_EQ(notices(s, "asks to change the main window"), 0) << "no one was asked";
+  EXPECT_EQ(look_leaf(s, "show"), "");
+  EXPECT_EQ(look_leaf(s, "image.src"), "");
+  EXPECT_EQ(look_leaf(s, "override"), "");
+  const std::string once = warned_in_racer(s);
+  EXPECT_EQ(set_look(s, cases.front().look), "refused");
+  s.rt().render();
+  EXPECT_EQ(warned_in_racer(s), once) << "warned once";
+  // A file of its own is asked for; a link on its principal's list too, when it runs as local (a
+  // sandboxed one reaches only its own origin and those it was granted, SH11).
+  EXPECT_EQ(
+      set_look(s, "(dict \"show\" \"image\" \"image.src\" \"" + file_uri(s.dir / "a.png") + "\")"),
+      "asked")
+      << principal << "\n"
+      << warned_in_racer(s);
+  if (principal == "local")
+    EXPECT_EQ(set_look(s, "(dict \"show\" \"image\" \"image.src\" \"http://127.0.0.1:9/a.png\")"),
+              "asked");
+}
+
+// SH18b test 8: at most one change a second for each application: ten requests in one frame write
+// one look, the last; the next is written a second after.
+TEST(MainWindowLook, OneChangeASecondAndTheLatestWins) {
+  Shell s("ariadne_main_window_look_rate", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  put(s.app, kLook + "change", "always");
+  std::string burst = "(begin";
+  for (int i = 1; i <= 10; ++i)
+    burst += " (app-set-main-window (dict \"show\" \"color\" \"color\" \"0," + std::to_string(i) +
+             ",0\"))";
+  burst += ")";
+  EXPECT_EQ(run_in(s.rt(), "ui.shell.includes.racer", burst), "");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "set_by") == "Racer"; }));
+  const auto first = std::chrono::steady_clock::now();
+  EXPECT_EQ(look_leaf(s, "color"), "0,10,0") << "one look, the last";
+  EXPECT_EQ(set_look(s, kRed), "granted");
+  s.rt().render();
+  EXPECT_EQ(look_leaf(s, "color"), "0,10,0") << "held until its second is up";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "color") == "1,0,0"; }, 4000));
+  EXPECT_GE(std::chrono::duration<double>(std::chrono::steady_clock::now() - first).count(), 0.9);
+}
+
+// SH18b test 9: an application's video is muted (Q4): LOOK's video.muted is written as 1.
+TEST(MainWindowLook, AnApplicationsVideoIsMuted) {
+  Shell s("ariadne_main_window_look_muted", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  put(s.app, kLook + "change", "always");
+  put(s.app, kLook + "video.muted", "0"); // the user's, unmuted
+  EXPECT_EQ(set_look(s, "(dict \"show\" \"video\" \"video.src\" \"" + file_uri(s.dir / "sea.mp4") +
+                            "\" \"video.muted\" 0)"),
+            "granted");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "show") == "video"; }));
+  EXPECT_EQ(look_leaf(s, "video.muted"), "1");
+}
+
+// SH18b test 10: with an application in front the change is written, and drawn once the main
+// window is the default one again; neither front: nor override changes.
+TEST(MainWindowLook, WithAnApplicationInFrontTheChangeShowsWhenItLeaves) {
+  Shell s("ariadne_main_window_look_front", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+  ASSERT_EQ(s.ask("racer"), "granted");
+  ASSERT_EQ(s.front(), "racer");
+  // The host draws its scene in the main view once the scene adapter has realized it (drain).
+  const auto frame = [&] {
+    s.rt().render();
+    s.art.drain();
+  };
+  const auto until = [&](auto pred) {
+    for (int i = 0; i < 200; ++i) {
+      frame();
+      if (pred())
+        return true;
+    }
+    return false;
+  };
+  ASSERT_TRUE(
+      until([&] { return peek(s.app, "ui.shell.includes.racer.ariadne.scene") == "main"; }));
+  // The dialog says it waits for Racer to leave.
+  EXPECT_EQ(set_look(s, kRed), "asked");
+  s.be.click = "asks to change the main window";
+  ASSERT_TRUE(until([&] { return s.be.has(s.be.windows, "Racer asks"); }));
+  EXPECT_TRUE(says(s.be, "It shows when Racer leaves the main window.")) << s.be.dump();
+  s.be.press = "Allow";
+  ASSERT_TRUE(until([&] { return look_leaf(s, "color") == "1,0,0"; }));
+  frame();
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "front");
+  EXPECT_EQ(s.front(), "racer");
+  EXPECT_EQ(look_leaf(s, "override"), "always");
+  ASSERT_EQ(s.ask("racer", "window"), "granted");
+  ASSERT_TRUE(until([&] {
+    return !s.be.drawn.empty() && s.be.drawn[0].look.show == MainWindowShow::Color &&
+           s.be.drawn[0].look.color == std::array<float, 3>{1.0f, 0.0f, 0.0f};
+  }));
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "color");
 }
 
 // An application's pages show while it runs, in its scope: its applications page in the shell's
@@ -1111,11 +1524,13 @@ TEST(MainWindowTerminal, TheShellsSettingsAndAnApplicationsPageWorkInATerminal) 
   put(app, "ui.shell.includes.racer.settings.hud", "1");
   put(app, "ui.shell.tree.settings.open", "1");
   put(app, "ui.shell.tree.settings.raise", "1");
+  // Maximized: the whole page in the 90 rows, the applications' pages below the shell's own.
+  put(app, "ui.shell.tree.settings.maximized", "1");
   be.render_to_string(rt, 120, 90);
   const std::string screen = be.render_to_string(rt, 120, 90);
   for (const char *want :
-       {"Main window", "A 3D scene", "May take over the main window", "Ask me",
-        "Racer \xE2\x80\x94 Display", "Show the HUD", "This host cannot show that here"})
+       {"Main window", "A 3D scene", "May take over the main window", "May change the main window",
+        "Ask me", "Racer \xE2\x80\x94 Display", "Show the HUD", "This host cannot show that here"})
     EXPECT_NE(screen.find(want), std::string::npos) << "missing '" << want << "'\n" << screen;
   EXPECT_EQ(peek(app, "ui.shell.ariadne.main_window.shows"), "color")
       << "ari draws no scene: the colour";
@@ -1148,6 +1563,7 @@ struct SettingsBackend : RecordingBackend {
     return false;
   }
   IndexEdit radio(const char *label, int current, const std::vector<std::string> &, bool) override {
+    choices.emplace_back(label);
     IndexEdit e;
     e.index = current;
     if (take(picking, label, e.index))
@@ -1246,8 +1662,10 @@ struct RealShell {
   SettingsBackend be;
   std::string skip; // why it could not start, or ""
 
+  // `racer`: a catalog application's document, opened at the start (--open racer).
   explicit RealShell(const std::string &name, const NetHostConfig *net = nullptr,
-                     std::shared_ptr<SettingsStore> store = nullptr)
+                     std::shared_ptr<SettingsStore> store = nullptr,
+                     const std::string &racer = std::string())
       : dir(name) {
     const fs::path root =
         fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
@@ -1257,14 +1675,23 @@ struct RealShell {
       return;
     }
     fs::create_directories(dir);
-    const fs::path catalog = write_doc(dir, "apps.json", R"({"demos": []})");
+    const fs::path catalog = write_doc(
+        dir, "apps.json",
+        racer.empty() ? R"({"demos": []})"
+                      : R"({"demos": [{"slug": "racer", "title": "Racer", "desc": "drives", )"
+                        R"("doc": "racer.ari"}]})");
+    std::vector<std::string> args{"--catalog", catalog.string()};
+    if (!racer.empty()) {
+      write_doc(dir, "racer.ari", racer);
+      args.insert(args.end(), {"--open", "racer"});
+    }
     art.add_component_path((root / "src" / "cvc" / "ariadne").string());
     if (net)
       EXPECT_EQ(art.enable_net(*net), "");
     if (store)
       art.set_settings_store(store);
     art.set_backend(be);
-    art.set_document_args({"--catalog", catalog.string()}, "arigl --shell", true);
+    art.set_document_args(args, "arigl --shell", true);
     for (const std::string &w : art.load(shell.string()))
       ADD_FAILURE() << "load warning: " << w;
     put(app, "ui.shell.tree.settings.open", "1");
@@ -1656,4 +2083,123 @@ TEST(MainWindowSettings, ATerminalDrawsAPictureFromAPathAndTheColourForAVideo) {
   EXPECT_EQ(peek(app, "ui.shell.ariadne.main_window.shows"), "color");
   EXPECT_NE(screen.find("This host cannot show that here"), std::string::npos) << screen;
   EXPECT_EQ(peek(app, "ui.shell.ariadne.main_window.status"), "") << "no video is loaded";
+}
+
+// SH18b test 12, on the real shell.ari: its Settings window's May change the main window; Racer,
+// from the catalog, asks right after its button is pressed; the dialog is answered with a click,
+// the picture (a file of Racer's) is drawn in the main window, the page says who set it, and its
+// Put back puts the user's look back.
+TEST(MainWindowLook, TheRealShellAsksDrawsTheLookAndPutsItBack) {
+  RealShell s("ariadne_main_window_look_real", nullptr, nullptr,
+              look_racer("(dict \"show\" \"image\" \"image.src\" \"today.png\")"));
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  write_picture(s.app, fs::path(s.dir) / "today.png", 210, 120, 30);
+  ASSERT_TRUE(pump_until(s.rt(), [&] {
+    return peek(s.app, "ui.shell.shell.apps.racer.status") == "open";
+  })) << peek(s.app, "ui.shell.shell.apps.racer.error");
+  s.rt().render();
+  EXPECT_TRUE(s.be.has(s.be.choices, "May change the main window")) << s.be.dump();
+  const std::string before = s.leaf("show");
+  put(s.app, "ui.shell.includes.racer.pressed", "");
+  s.be.press = "Set as background";
+  ASSERT_TRUE(pump_until(s.rt(), [&] {
+    return peek(s.app, "ui.shell.includes.racer.pressed") == "asked";
+  })) << peek(s.app, "ui.shell.includes.racer.pressed");
+  s.rt().render();
+  EXPECT_TRUE(s.be.has(s.be.windows, "Racer asks")) << s.be.dump();
+  EXPECT_TRUE(says(s.be, "to a picture, a file of Racer's (cover)"));
+  s.be.press = "Allow";
+  EXPECT_EQ(s.until_drawn(210, 120, 30), "");
+  EXPECT_EQ(s.leaf("set_by"), "Racer");
+  EXPECT_EQ(s.leaf("image.src"), main_window_source(file_uri(fs::path(s.dir) / "today.png")));
+  s.rt().render();
+  EXPECT_TRUE(says(s.be, "Set by"));
+  EXPECT_TRUE(says(s.be, "Racer"));
+  s.be.press = "Put back";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.leaf("set_by").empty(); }));
+  EXPECT_EQ(s.leaf("show"), before);
+  s.rt().render();
+  EXPECT_FALSE(says(s.be, "Set by"));
+}
+
+// SH18b test 12, in a terminal (FTXUI) on the real shell.ari: Racer's button is clicked, so the
+// dialog asks at once; Allow is clicked, the colour is the main window's; the Settings page says
+// who set it, and its Put back is clicked.
+TEST(MainWindowLook, TheRealShellAsksAndPutsBackInATerminal) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+  if (!fs::exists(shell))
+    GTEST_SKIP() << "sources not found at " << shell.string();
+  const TempPath dir("ariadne_main_window_look_term");
+  write_doc(dir, "racer.ari", look_racer());
+  const fs::path catalog = write_doc(
+      dir, "apps.json",
+      R"({"demos": [{"slug": "racer", "title": "Racer", "desc": "drives", "doc": "racer.ari"}]})");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+  FtxuiBackend be;
+  art.set_backend(be);
+  art.set_document_args({"--catalog", catalog.string(), "--open", "racer"}, "ari run shell.ari",
+                        true);
+  for (const std::string &w : art.load(shell.string()))
+    ADD_FAILURE() << "load warning: " << w;
+  Runtime &rt = art.runtime();
+  constexpr int kW = 120, kH = 60;
+  std::string screen;
+  // Left-click the first cell of `needle` on the screen last drawn.
+  const auto click = [&](const std::string &needle) {
+    std::size_t start = 0;
+    for (int row = 0; start < screen.size(); ++row) {
+      const std::size_t nl = screen.find('\n', start);
+      const std::string line = screen.substr(start, nl == std::string::npos ? nl : nl - start);
+      if (const std::size_t at = line.find(needle); at != std::string::npos) {
+        int col = 0;
+        for (std::size_t i = 0; i < at; ++i)
+          col += (static_cast<unsigned char>(line[i]) & 0xC0) != 0x80;
+        be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Press, col, row));
+        be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Release, col, row));
+        return true;
+      }
+      if (nl == std::string::npos)
+        break;
+      start = nl + 1;
+    }
+    return false;
+  };
+  const auto until_shows = [&](const std::string &text) {
+    return term_until(be, rt, kW, kH, [&] {
+      screen = be.render_to_string(rt, kW, kH);
+      return screen.find(text) != std::string::npos;
+    });
+  };
+  ASSERT_TRUE(term_until(be, rt, kW, kH, [&] {
+    return peek(app, "ui.shell.shell.apps.racer.status") == "open";
+  })) << peek(app, "ui.shell.shell.apps.racer.error");
+  ASSERT_TRUE(until_shows("Set as background")) << screen;
+  ASSERT_TRUE(click("Set as background"));
+  ASSERT_TRUE(until_shows("Racer asks to change the picture behind your windows")) << screen;
+  EXPECT_NE(screen.find("to a colour"), std::string::npos) << screen;
+  EXPECT_EQ(peek(app, "ui.shell.includes.racer.pressed"), "asked");
+  ASSERT_TRUE(click("Allow")) << screen;
+  ASSERT_TRUE(term_until(be, rt, kW, kH, [&] {
+    return peek(app, "ui.shell.shell.settings.main_window.color") == "1,0,0";
+  }));
+  EXPECT_EQ(peek(app, "ui.shell.shell.settings.main_window.set_by"), "Racer");
+  EXPECT_EQ(peek(app, "ui.shell.shell.settings.main_window.show"), "color");
+  put(app, "ui.shell.tree.settings.open", "1");
+  put(app, "ui.shell.tree.settings.raise", "1");
+  put(app, "ui.shell.tree.settings.maximized", "1");
+  ASSERT_TRUE(until_shows("Put back")) << screen;
+  EXPECT_NE(screen.find("Set by"), std::string::npos) << screen;
+  ASSERT_TRUE(click("Put back"));
+  ASSERT_TRUE(term_until(be, rt, kW, kH, [&] {
+    return peek(app, "ui.shell.shell.settings.main_window.set_by").empty();
+  }));
+  EXPECT_NE(peek(app, "ui.shell.shell.settings.main_window.show"), "color") << "the look before";
+  screen = be.render_to_string(rt, kW, kH);
+  EXPECT_EQ(screen.find("Put back"), std::string::npos) << screen;
 }
