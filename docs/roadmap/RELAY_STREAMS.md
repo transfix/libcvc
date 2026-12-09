@@ -243,6 +243,35 @@ not settle:
 The hook returns allow or deny, and may set a byte-rate cap. On close the relay calls
 `@stream_closed(stream_id, from_pid, to_pid, bytes, code)` for analytics.
 
+**As built (X8c).** ARIADNE.md §9.8.8 documents the hooks for a program. What the paragraph above
+did not settle:
+- **The table asks, and the open waits.** `relay_streams::set_host_admit` (relay_streams.h) asks the
+  host about each open its admit hook (the roster) let through, once the table's lock is let go,
+  with a ticket. The open waits in the table, holding its id and its place among its opener's
+  streams, until `answer_admit(ticket, verdict)` comes, from any thread. An opener's close or its
+  connection going takes it back. One unanswered after `relay_stream_limits::admit_timeout` is
+  refused at the next sweep.
+- **In arisrvx** the ask is a `stream_admit` event to the script thread, `[principal id, from pid,
+  to pid, tag]`. The relay reads the tag from the open's meta (`parse_stream_meta`). The answer is
+  `_arihost.stream_verdict`, and the timeout is `--auth-timeout` plus a second. Both hooks' events
+  are lists of str, so they need no pycvc. Without the hooks the roster decides, as in stock arisrv.
+- **A refusal** is the relay's: `refused` (or `limit`) with `by_relay` set and the program's reason.
+  So the client's one retry asks the program again, unless the open was made with `retry #f`.
+- **The cap is per stream**, not per sender as §1.5's table has it. The relay holds back the
+  receiver's credit and passes it on to the opener at no more than the rate, a second's worth at
+  once. The sweep (every 50 ms) and each credit and data frame pass on what has come due. So the
+  opener cannot send faster, and the relay never queues more than the window. A credit that
+  carries the X9 handshake goes whole, since it is the room for the opener's first message, and
+  the cap counts it. Data past the credit passed on is `flow`, as before.
+- **`@stream_closed`** gets the stream's handle (`rs:` and its id in hex, as the ends name it), the
+  data bytes the opener sent (as they crossed the relay, encrypted with their overhead) and the
+  close code. `relay_streams::set_on_closed` reports each forwarded stream once, outside the lock;
+  an open refused, or taken back while it waited, is not a stream.
+- **Tests:** relay_streams_test (the table's hook path: the ask after the roster, waiting, the
+  verdicts, the timeout, the opener taking an open back, the closes, and the cap), and the
+  arisrvx_stream_hooks_{grpc,ws} ctests (two arigl clients, a program that refuses one tag and
+  admits another at 512 KiB/s, and its @stream_closed checking the bytes and the pacing).
+
 ## 4. Phases
 
 1. **X8a:** the four frames, the relay's forwarding, credit checking and per-connection queue on WS

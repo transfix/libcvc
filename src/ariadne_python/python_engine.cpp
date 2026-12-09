@@ -573,8 +573,9 @@ PyObject *arihost_ready(PyObject *self, PyObject *args) {
 // next_event(): the relay's next event for the loop, waited for without the GIL, as (kind, id,
 // value): the value a capsule for pycvc.value_from_capsule, or None when the event has none (a
 // "shutdown", which so needs no pycvc). A "room_chat" event's is a str, and the registry's
-// ("clients_answer", "client_close", "geolocate") a list of str, so they need no pycvc either.
-// None once the link is closed. The waker thread's only call.
+// ("clients_answer", "client_close", "geolocate") and the streams' ("stream_admit",
+// "stream_closed") a list of str, so they need no pycvc either. None once the link is closed. The
+// waker thread's only call.
 PyObject *arihost_next_event(PyObject *self, PyObject *) {
   ServerLink *link = server_link(self);
   if (!link)
@@ -598,7 +599,8 @@ PyObject *arihost_next_event(PyObject *self, PyObject *) {
   } else if (const se::list_ptr *strings = std::get_if<se::list_ptr>(&event.value.v);
              strings && *strings &&
              (event.kind == "clients_answer" || event.kind == "client_close" ||
-              event.kind == "geolocate")) {
+              event.kind == "geolocate" || event.kind == "stream_admit" ||
+              event.kind == "stream_closed")) {
     if (!(value = PyList_New(0)))
       return nullptr;
     for (const se::value_t &e : **strings) {
@@ -864,6 +866,19 @@ PyObject *arihost_set_geolocates(PyObject *self, PyObject *args) {
   Py_RETURN_NONE;
 }
 
+// set_stream_hooks(admit, closed): the program has a stream_admit hook, which the relay asks about
+// each stream opened, and a stream_closed hook, which it tells of each stream's end.
+PyObject *arihost_set_stream_hooks(PyObject *self, PyObject *args) {
+  int admit = 0, closed = 0;
+  if (!PyArg_ParseTuple(args, "pp", &admit, &closed))
+    return nullptr;
+  ServerLink *link = server_link(self);
+  if (!link)
+    return nullptr;
+  link->set_stream_hooks(admit != 0, closed != 0);
+  Py_RETURN_NONE;
+}
+
 // guest_password_ok(bearer): whether a credential's bearer is the one the relay's guest password
 // makes (compared here, in constant time: Python never sees the expected one).
 PyObject *arihost_guest_password_ok(PyObject *self, PyObject *args) {
@@ -1069,6 +1084,26 @@ PyObject *arihost_answer_error(PyObject *self, PyObject *args) {
   return answer_with(link, id, false, se::value_t(),
                      std::string(message, static_cast<std::size_t>(len)));
 }
+
+// stream_verdict(id, admit, rate, reason): @host.stream_admit's answer to a "stream_admit" event,
+// as [admit, rate, reason] (no pycvc). False when nothing waits for it any more.
+PyObject *arihost_stream_verdict(PyObject *self, PyObject *args) {
+  unsigned long long id = 0, rate = 0;
+  int admit = 0;
+  const char *reason = "";
+  Py_ssize_t len = 0;
+  if (!PyArg_ParseTuple(args, "KpKs#", &id, &admit, &rate, &reason, &len))
+    return nullptr;
+  ServerLink *link = server_link(self);
+  if (!link)
+    return nullptr;
+  const se::value_t verdict =
+      se::make_list({se::value_t(admit != 0),
+                     se::value_t(static_cast<std::int64_t>(
+                         (std::min)(rate, static_cast<unsigned long long>(INT64_MAX)))),
+                     se::value_t(std::string(reason, static_cast<std::size_t>(len)))});
+  return answer_with(link, id, true, verdict, std::string());
+}
 #endif // CVC_ARIADNE_PYTHON_SERVER
 
 const PyMethodDef kArihostMethods[] = {
@@ -1110,6 +1145,10 @@ const PyMethodDef kArihostMethods[] = {
      "client_geo(client_id, seq, country, region, city, asn): where a native connection is."},
     {"set_geolocates", arihost_set_geolocates, METH_VARARGS,
      "set_geolocates(ok): the program has a geolocate hook."},
+    {"set_stream_hooks", arihost_set_stream_hooks, METH_VARARGS,
+     "set_stream_hooks(admit, closed): the program has stream_admit and stream_closed hooks."},
+    {"stream_verdict", arihost_stream_verdict, METH_VARARGS,
+     "stream_verdict(id, admit, rate, reason): stream_admit's answer about an open."},
     {"guest_password_ok", arihost_guest_password_ok, METH_VARARGS,
      "guest_password_ok(bearer): the bearer is the relay's guest password's."},
     {"set_converts", arihost_set_converts, METH_VARARGS,

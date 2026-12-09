@@ -308,6 +308,44 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        "--same=stream_arigl [a-z]+: fingerprint ([0-9a-f ]+)")
       list(APPEND _stream_tests arisrv_stream_arigl_${_scheme})
     endforeach()
+    # The relay's program decides who streams (RELAY_STREAMS.md §3, X8c): the same two clients run
+    # src/arisrv/tests/stream_hooks.ari against arisrvx with tests/stream_hooks.py beside it. Its
+    # @stream_admit refuses one tag (Alice sees `refused` and the program's reason; she opens it
+    # with no retry, so the program is asked once) and admits another, capped at 512 KiB a second;
+    # its @stream_closed checks the bytes the relay carried and that the cap paced them.
+    if(TARGET arisrvx)
+      foreach(_scheme IN LISTS _stream_schemes)
+        add_test(NAME arisrvx_stream_hooks_${_scheme}
+                 COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/relay_pair.py"
+                         --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:arigl>
+                         --client-command snapshot --scheme ${_scheme} --relay-arg=--python
+                         "--relay-arg=${_srv_tests}/stream_hooks.py" --relay-arg=--room
+                         --relay-arg=ctest --relay-arg=--state-listen --relay-arg=127.0.0.1:0
+                         --relay-arg=--media-listen --relay-arg=127.0.0.1:0 --relay-arg=--ws-listen
+                         --relay-arg=127.0.0.1:0 --client-only
+                         "--client-env=CVC_ARIADNE_RELAY={url}" --client-env=CVC_ARIADNE_ROOM=ctest
+                         --client-env=CVC_ARIADNE_NAME=Alice
+                         --client-env=CVC_DEVICE_KEY=${_alice_key}
+                         --client-env=CVC_DEVICE_ID=alice-device --client-arg=--frames
+                         --client-arg=2400 --client-arg=--png
+                         "--client-arg=${CMAKE_CURRENT_BINARY_DIR}/stream_hooks_alice_${_scheme}.png"
+                         "--client-arg=${_srv_tests}/stream_hooks.ari" --client-arg=--role
+                         --client-arg=sender
+                         "--client-expect=stream_hooks sender: refused, with the program's reason"
+                         "--client-expect=stream_hooks sender: ok"
+                         --peer-env=CVC_ARIADNE_NAME=Bob --peer-env=CVC_DEVICE_KEY=${_bob_key}
+                         --peer-env=CVC_DEVICE_ID=bob-device --peer-arg=--frames --peer-arg=2400
+                         --peer-arg=--png
+                         "--peer-arg=${CMAKE_CURRENT_BINARY_DIR}/stream_hooks_bob_${_scheme}.png"
+                         "--peer-arg=${_srv_tests}/stream_hooks.ari" --peer-arg=--role
+                         --peer-arg=receiver
+                         "--peer-expect=stream_hooks receiver: ok, 1048576 bytes"
+                         "--expect=stream_hooks: refused 'no-such-offer', the stream asked about #1, principal ok"
+                         "--expect=stream_hooks: admitted 'offer-1' at 524288 bytes a second, principal ok"
+                         "--expect=stream_hooks: closed done: [0-9]+ bytes in [0-9.]+ s, size ok, paced, handle ok, principal ok")
+        list(APPEND _stream_tests arisrvx_stream_hooks_${_scheme})
+      endforeach()
+    endif()
     set_tests_properties(${_stream_tests} PROPERTIES
                          RESOURCE_LOCK cvcgl_gl_context TIMEOUT 120
                          SKIP_REGULAR_EXPRESSION "built without yaml-cpp")

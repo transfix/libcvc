@@ -93,6 +93,24 @@ after which that principal's connections are sent what they can newly read and a
 they no longer can. It needs ``host.authenticate``. Conference media and avatar poses are not tree
 state and are not scoped.
 
+``@host.stream_admit`` decides each byte stream one participant opens to another through the relay
+(RELAY_STREAMS.md §3; ARIADNE.md 9.8.8), after the relay has checked that both are in its room, and
+``@host.stream_closed`` hears each one end::
+
+    @host.stream_admit
+    def admit(principal, from_pid, to_pid, tag):     # tag: the opener's plain admission tag
+        offer = offers.get(tag)
+        if offer is None or (offer.holder, offer.downloader) != (from_pid, to_pid):
+            return False                             # refused
+        return {"rate": 8 << 20}                     # admitted, at most 8 MiB a second
+
+    @host.stream_closed
+    def closed(stream_id, from_pid, to_pid, nbytes, code):
+        bytes_relayed[from_pid] += nbytes
+
+The open waits for the verdict, within ``--auth-timeout``, while the relay's other work goes on.
+Their events are lists of str, so they need no pycvc.
+
 Bridged users put another chat system's users (an NMDC hub's, say) in the relay's room, where
 Ariadne clients see them in the roster and chat with them both ways (ARIADNE_CHAT.md, "Bridged
 users"; ARIADNE.md 9.8.7)::
@@ -604,6 +622,33 @@ class ClientRefused(Exception):
         self.message = message
 
 
+def _stream_verdict(verdict) -> tuple[bool, int, str]:
+    """host.stream_admit's answer as (admit, rate, reason): True, a dict (``allow``, ``rate`` in
+    bytes a second, ``reason``), or False or None. Raises TypeError or ValueError for anything
+    else."""
+    if verdict is True:
+        return True, 0, ""
+    if verdict is False or verdict is None:
+        return False, 0, ""
+    if not isinstance(verdict, Mapping):
+        raise TypeError(f"host.stream_admit returned {type(verdict).__name__}: True, False, None "
+                        "or a dict")
+    unknown = set(verdict) - {"allow", "rate", "reason"}
+    if unknown:
+        raise ValueError(f"host.stream_admit's dict: no key {sorted(unknown)[0]!r} (allow, rate, "
+                         "reason)")
+    allow = verdict.get("allow", True)
+    rate = verdict.get("rate", 0) or 0
+    reason = verdict.get("reason", "") or ""
+    if not isinstance(allow, bool):
+        raise TypeError("host.stream_admit's allow is a bool")
+    if isinstance(rate, bool) or not isinstance(rate, int) or rate < 0:
+        raise ValueError(f"host.stream_admit's rate is a count of bytes a second, not {rate!r}")
+    if not isinstance(reason, str):
+        raise TypeError("host.stream_admit's reason is a str")
+    return allow, (rate if allow else 0), reason
+
+
 def _strs(values, what) -> list[str]:
     if isinstance(values, (str, bytes)) or not all(isinstance(v, str) for v in values):
         raise TypeError(f"host.clients: {what} must be a list of str")
@@ -871,6 +916,8 @@ class Host:
         self.clients = _Clients(self)  # the relay's client list, and the program's connections
         self._geolocate = None  # @host.geolocate's hook
         self._geo_cache: dict[str, dict] = {}  # its answers, by address (the newest 4096)
+        self._stream_admit = None  # @host.stream_admit's hook
+        self._stream_closed = None  # @host.stream_closed's hook
         self._stop_code = None  # stop()'s, once asked
         self._stop_event = None  # made on the loop by main()
         self._exit_code = 0
@@ -1223,6 +1270,70 @@ class Host:
         if any(geo.values()) and self._link is not None:
             self._link.client_geo(client_id, int(seq), geo["country"], geo["region"], geo["city"],
                                   geo["asn"])
+
+    # -- relay byte streams (RELAY_STREAMS.md §3) --------------------------------------------------
+
+    def stream_admit(self, fn):
+        """Decorator: ``fn(principal, from_pid, to_pid, tag)`` (sync or async) decides each byte
+        stream a participant opens to another through the relay, once the relay has checked that
+        both are in its room. ``principal`` is the opener's, as a call's ``ctx.principal`` is;
+        ``tag`` is the plain admission tag the opener gave (``room-stream-open``'s ``tag``), ""
+        without one. It returns True to admit the stream, a dict ``{"rate": n}`` to admit it at
+        most ``n`` bytes a second, and False, None or ``{"allow": False, "reason": why}`` to
+        refuse it (``refused``). One that raises, or answers nothing in ``--auth-timeout`` seconds,
+        refuses it. The open waits meanwhile; the relay's other work does not. One per program,
+        declared before it serves."""
+        if not callable(fn):
+            raise TypeError(f"Host.stream_admit: {fn!r} is not callable")
+        self._stream_admit = fn
+        self._stream_hooks()
+        return fn
+
+    def stream_closed(self, fn):
+        """Decorator: ``fn(stream_id, from_pid, to_pid, nbytes, code)`` (sync or async) hears each
+        stream the relay carried as it closes: its handle (``rs:`` and its id in hex, as both ends
+        name it), its ends, the bytes it carried (as they crossed the relay: encrypted, with their
+        overhead) and how it ended (``done``, ``refused``, ``flow``, ``gone``, ``limit`` or
+        ``error``). One that raises is logged. One per program, declared before it serves."""
+        if not callable(fn):
+            raise TypeError(f"Host.stream_closed: {fn!r} is not callable")
+        self._stream_closed = fn
+        self._stream_hooks()
+        return fn
+
+    def _stream_hooks(self) -> None:
+        if self._link is not None:
+            self._link.set_stream_hooks(self._stream_admit is not None,
+                                        self._stream_closed is not None)
+
+    def _principal_of(self, principal_id: str, pid: str) -> dict:
+        """The principal a connection was admitted as, as a call's ctx.principal has it: the one
+        authenticate gave, or, without that hook, ``{"id": pid, "roles": []}``."""
+        principal = self._principals.get(principal_id) if principal_id else None
+        if principal is None:
+            return {"id": principal_id or pid, "roles": []}
+        return dict(principal)
+
+    def _stream_ended(self, value) -> None:
+        parts = list(value or ())
+        if len(parts) != 5 or self._stream_closed is None:
+            return
+        handle, from_pid, to_pid, nbytes, code = parts
+        try:
+            done = self._stream_closed(handle, from_pid, to_pid, int(nbytes), code)
+        except Exception:  # noqa: BLE001 - logged, not raised into the loop
+            log.exception("host.stream_closed(%r) raised", handle)
+            return
+        if inspect.isawaitable(done):
+            task = self.loop.create_task(self._stream_ending(handle, done))
+            self._chat_tasks.add(task)
+            task.add_done_callback(self._chat_tasks.discard)
+
+    async def _stream_ending(self, handle, awaitable) -> None:
+        try:
+            await awaitable
+        except Exception:  # noqa: BLE001
+            log.exception("host.stream_closed(%r) raised", handle)
 
     # -- what each principal reads (6.5.6) ---------------------------------------------------------
 
@@ -1786,6 +1897,13 @@ class _Program:
                 else:
                     _current._locate(value)
             return
+        if kind == "stream_admit":  # lists of str too
+            self.spawn(self.stream_admit(ident, value))
+            return
+        if kind == "stream_closed":
+            if _current is not None:
+                _current._stream_ended(value)
+            return
         if kind == "room_chat":  # JSON, not a DSL value: no pycvc needed
             if _current is not None:
                 import json
@@ -1922,6 +2040,29 @@ class _Program:
         except Exception as e:  # noqa: BLE001 - a principal that is not a DSL value
             log.error("authenticate's principal is not a DSL value: %s", e)
             self.link.answer_error(ident, "authenticate's principal is not a DSL value")
+
+    async def stream_admit(self, ident: int, value) -> None:
+        """The relay asks whether a stream may open: host.stream_admit's verdict."""
+        host = _current
+        fn = host._stream_admit if host is not None else None
+        if fn is None:
+            self.link.stream_verdict(ident, True, 0, "")
+            return
+        parts = [str(v) for v in (value or ())] + [""] * 4
+        principal_id, from_pid, to_pid, tag = parts[:4]
+        try:
+            verdict = fn(host._principal_of(principal_id, from_pid), from_pid, to_pid, tag)
+            if inspect.isawaitable(verdict):
+                verdict = await asyncio.wait_for(verdict, self.auth_timeout)
+            admit, rate, reason = _stream_verdict(verdict)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - refused; the traceback stays here
+            log.exception("stream_admit failed for a stream from %s to %s (tag %r)", from_pid,
+                          to_pid, tag)
+            self.link.stream_verdict(ident, False, 0, "the relay's program could not judge it")
+            return
+        self.link.stream_verdict(ident, admit, rate, reason)
 
     def limited(self, who: str) -> str:
         """Why the principal ``who`` may not make another call now ("" when it may)."""
