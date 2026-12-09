@@ -285,4 +285,106 @@ TEST(NavSimWorld, SetTruthIsSensedFromTheNextSenseTick) {
   EXPECT_THROW(w.set_truth(nullptr), std::invalid_argument);
 }
 
+// save_state / restore_state (OW7j): a world saved mid-run and restored, onto itself or onto
+// another made the same way (the same agents added and removed in order), steps on as the run did,
+// bit for bit: poses, headings, speeds, modes, arrivals and the belief planes. One of another size,
+// or a world with nav_stats armed, is refused.
+TEST(NavSimWorld, ARestoredWorldStepsOnAsTheSavedOneDid) {
+  const int n = 24;
+  const training_scene ts = city_scene(96);
+  struct agent_poses {
+    std::vector<float> pos, head, spd;
+    std::vector<int> mode;
+    std::vector<std::uint8_t> reached, belief0, belief1;
+    long tick = 0;
+    bool operator==(const agent_poses &) const = default;
+  };
+  const auto read = [&](const sim_world &w) {
+    agent_poses a;
+    const auto k = static_cast<std::size_t>(w.size());
+    a.pos.resize(2 * k);
+    a.head.resize(k);
+    a.spd.resize(k);
+    a.mode.resize(k);
+    a.reached.resize(k);
+    w.snapshot(a.pos.data(), a.head.data(), a.spd.data(), a.mode.data(), a.reached.data());
+    const std::size_t hw = static_cast<std::size_t>(ts.rows) * ts.cols;
+    a.belief0.assign(w.belief_occ(0), w.belief_occ(0) + hw);
+    a.belief1.assign(w.belief_occ(1), w.belief_occ(1) + hw);
+    a.tick = w.tick();
+    return a;
+  };
+  // A world made as a host makes one (each agent's own top speed, as WorldVehicles gives them),
+  // and one agent added and another removed after some steps.
+  const auto made = [&] {
+    sim_world w = build(n, sim_world::belief_mode::clustered, 2);
+    w.set_capture_drive_telemetry(true);
+    std::vector<float> vmax(n);
+    for (int i = 0; i < n; ++i)
+      vmax[static_cast<std::size_t>(i)] = static_cast<float>(ts.vmax) * (0.6f + 0.02f * i);
+    w.set_vehicle_kinematics(vmax.data(), nullptr, nullptr, n);
+    return w;
+  };
+  const auto reshape = [&](sim_world &w) {
+    std::vector<float> pos(2 * n);
+    w.snapshot(pos.data(), nullptr, nullptr, nullptr, nullptr);
+    const auto s = static_cast<float>(ts.scale);
+    sim_world::agent_spec extra;
+    extra.x = pos[6] * s;
+    extra.y = pos[7] * s;
+    extra.goal_x = pos[10] * s;
+    extra.goal_y = pos[11] * s;
+    extra.plane = 1;
+    ASSERT_NE(w.add_agent(extra), 0u);
+    ASSERT_TRUE(w.remove_agent(w.id_of(2)));
+  };
+
+  sim_world::saved_state saved;
+  agent_poses at_save, run;
+  {
+    sim_world a = made();
+    for (int k = 0; k < 10; ++k)
+      a.step(1);
+    reshape(a);
+    for (int k = 0; k < 10; ++k)
+      a.step(1);
+    saved = a.save_state();
+    ASSERT_TRUE(saved);
+    EXPECT_EQ(saved.step_count(), a.tick());
+    EXPECT_EQ(saved.size(), n);
+    at_save = read(a);
+    for (int k = 0; k < 25; ++k)
+      a.step(1);
+    run = read(a);
+    ASSERT_NE(run.pos, at_save.pos) << "the agents moved after the save";
+
+    // Onto itself: back to the save, and on again the same.
+    a.restore_state(saved);
+    EXPECT_TRUE(read(a) == at_save);
+    for (int k = 0; k < 25; ++k)
+      a.step(1);
+    EXPECT_TRUE(read(a) == run) << "restored onto itself";
+  }
+
+  // Onto another made the same way, the world it was saved from gone.
+  sim_world b = made();
+  reshape(b);
+  b.restore_state(saved);
+  EXPECT_TRUE(read(b) == at_save);
+  for (int k = 0; k < 25; ++k)
+    b.step(1);
+  EXPECT_TRUE(read(b) == run) << "restored onto a world made the same way";
+
+  // Refused: no state, another size, and nav_stats armed.
+  EXPECT_THROW(b.restore_state(sim_world::saved_state{}), std::invalid_argument);
+  const training_scene coarse = city_scene(64);
+  sim_world c =
+      sim_world::from_occupancy(make_cfg(coarse), coarse.occ.data(), coef_mlp::default_biased(), n,
+                                7, sim_world::belief_mode::clustered, 2);
+  EXPECT_THROW(c.restore_state(saved), std::invalid_argument);
+  b.begin_nav_stats();
+  EXPECT_THROW(b.restore_state(saved), std::logic_error);
+  EXPECT_THROW(b.save_state(), std::logic_error);
+}
+
 } // namespace
