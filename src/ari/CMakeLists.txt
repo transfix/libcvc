@@ -349,13 +349,14 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
   target_compile_definitions(ari_net_test PRIVATE ARI_TESTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
   add_dependencies(ari_net_test ari)
   # As src/cvc-cli/CMakeLists.txt does (its note explains): GoogleTest in this directory's scope,
-  # discovery at test time on macOS and with a generous timeout on Windows.
+  # discovery at test time on macOS and with a generous timeout on Windows and Linux (the full
+  # note is in src/cvc/tests/CMakeLists.txt).
   include(GoogleTest)
   if(APPLE)
     macro(gtest_discover_tests)
       _gtest_discover_tests(${ARGV} DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 120)
     endmacro()
-  elseif(WIN32)
+  else()
     macro(gtest_discover_tests)
       _gtest_discover_tests(${ARGV} DISCOVERY_TIMEOUT 120)
     endmacro()

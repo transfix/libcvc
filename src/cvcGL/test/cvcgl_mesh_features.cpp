@@ -40,6 +40,8 @@
 // Without CVC_ENABLE_LIBIGL there is no mesh_lab: the test skips (rc 0). Plain main, non-zero on
 // failure (NDEBUG is defined in Release, so no assert()).
 
+#include "../../cvc/tests/temp_path.h"
+
 #include <algorithm>
 #include <array>
 #include <boost/any.hpp>
@@ -257,7 +259,7 @@ int main() {
   }
   const bool exact = cvc::tet_complex_available();
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_mesh_features";
+  const cvc_test::TempPath dir("cvcgl_mesh_features");
   fs::create_directories(dir, ec);
   if (exact) {
     // The meshes: Tight Cocone's surfaces through the points (mesh_lab draws triangles).

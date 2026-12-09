@@ -19,6 +19,8 @@
 //   - 1GRL, a GroEL subunit, read whole: its atoms, hydrogens, helices and sheets;
 //   - read_molecule by extension through the app's handlers, which are each app's own (T6).
 
+#include "temp_path.h"
+
 #include <cmath>
 #include <cvc/core/app.h>
 #include <cvc/mol/molecule.h>
@@ -81,8 +83,8 @@ template <class F> std::string error_of(F f) {
 
 fs::path temp_dir() {
   const fs::path d =
-      fs::temp_directory_path() / (std::string("cvc_molecule_test_") +
-                                   ::testing::UnitTest::GetInstance()->current_test_info()->name());
+      cvc_test::process_temp_path(std::string("cvc_molecule_test_") +
+                                  ::testing::UnitTest::GetInstance()->current_test_info()->name());
   fs::create_directories(d);
   return d;
 }

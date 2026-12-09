@@ -2832,9 +2832,15 @@ A button: a click queues `on:`.
 - `selected:` is `true`, `false` or an expression. While it holds, the button is drawn pressed in;
   `false` marks a button of such a row that is never the chosen one. It is a look only.
 - `color:` tints the label (§10.2).
+- `default:` is a flag: the button is its form's default. Enter in a one-line text field
+  (`input_text:`, `input_int:`) of the innermost group or window around the field that holds a
+  default button presses that button, as a click would, after the field's text is committed. A
+  group without one passes the Enter out; a window, a mount and the root stop it, and an Enter no
+  default takes only commits the field. A disabled default takes the Enter and does nothing. A
+  `message_input:` keeps its own Enter.
 - No `on:` warns. An `icon:` with no label warns. A `selected:` that is none of its forms warns.
 
-**Guide:** §5.27.
+**Guide:** §5.10, §5.27.
 
 #### `separator:`
 
@@ -4640,9 +4646,9 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
   `input.keyboard`, `input.on_change`, `raster.bitmap`, `term`, `term.kitty`, `term.sixel`,
   `net`, `net.auth`, `net.auth.persist`, `image.url`, `image.background`, `image.animated`,
   `image.fill`, `image.fullscreen`, `image.badge`, `button.icon`, `button.selected`,
-  `menu.icon`, `text.emoji`, `text.runs`, `video.decorative`, `media`, `media.player`, `oidc`,
-  `oidc.loopback`, `oidc.device`, `oidc.redirect`, `browser`, `relay`, `python`,
-  `python.<module>`, `wasm`, `wasm.<module>`. The guide's §5.7 says when each holds.
+  `button.default`, `menu.icon`, `text.emoji`, `text.runs`, `video.decorative`, `media`,
+  `media.player`, `oidc`, `oidc.loopback`, `oidc.device`, `oidc.redirect`, `browser`, `relay`,
+  `python`, `python.<module>`, `wasm`, `wasm.<module>`. The guide's §5.7 says when each holds.
 - **A function**: a special form, or a name the program's environment binds (§11.2 to §11.8).
   Names a document defines itself (its `functions:`, a `defun`) do not count.
 - **A widget type**, built in or registered.

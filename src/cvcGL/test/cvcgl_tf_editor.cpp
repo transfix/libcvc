@@ -31,6 +31,8 @@
 // widget leaves as ImGui's last item (the zoom strip sits one item spacing above it). The pointer
 // moves in whole pixels, like a real one.
 
+#include "../../cvc/tests/temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -518,8 +520,8 @@ void vinay_files() {
   const tf::layout l = h.layout();
   const tf::view v;
   const std::string before = h.get("ui.tf_a");
-  const std::string path =
-      (std::filesystem::temp_directory_path() / "cvcgl_tf_editor_test.vinay").string();
+  cvc_test::TempFiles files;
+  const std::string path = files.add("cvcgl_tf_editor_test.vinay").string();
   std::remove(path.c_str());
   const float x = tf::x_of(l, v, 0.55), y = tf::y_of(l, 0.85f);
 

@@ -505,6 +505,57 @@ TEST(AriadneFtxui, PasswordFieldShowsAMask) {
   EXPECT_FALSE(t.shows("s3cret")) << "masked when not focused too:\n" << t.screen;
 }
 
+// §5.10 Enter in a sign-in form's field presses its `default: true` button, as a click would: the
+// field's text is committed first, so the button's program reads it. Without a default, Enter only
+// commits the field.
+TEST(AriadneFtxui, EnterInAFieldPressesTheDefaultButton) {
+  REQUIRE_FTXUI();
+  Widget pw = input_text("Password", "auth.pass");
+  pw.password = true;
+  Widget signin = button("Sign in", "(state-set \"signed\" (state-get \"auth.pass\"))");
+  signin.default_button = true;
+  Term t(group(
+      {window("Sign in", {input_text("User", "auth.user"), pw,
+                          group({button("Cancel", "(state-set \"cancelled\" 1)"), signin})})}));
+  t.key("Tab");
+  t.type("joe");
+  t.key("Tab"); // to Password: User's text is committed as focus leaves
+  t.type("pw");
+  t.key("Return");
+  t.rt.drain();
+  EXPECT_EQ(val(t.app, "auth.user"), "joe");
+  EXPECT_EQ(val(t.app, "signed"), "pw");
+  EXPECT_EQ(val(t.app, "cancelled"), "") << "only the default";
+
+  Term u(group({window("Sign in", {input_text("User", "auth.user"),
+                                   button("Sign in", "(state-set \"signed\" 1)")})}));
+  u.key("Tab");
+  u.type("joe");
+  u.key("Return");
+  u.rt.drain();
+  EXPECT_EQ(val(u.app, "auth.user"), "joe");
+  EXPECT_EQ(val(u.app, "signed"), "") << "no default button: Enter presses nothing";
+}
+
+// A message field keeps its Enter: Alt+Enter adds a line and Enter sends the message, never
+// pressing the form's default button.
+TEST(AriadneFtxui, EnterInAMessageFieldIsNotTakenByTheDefault) {
+  REQUIRE_FTXUI();
+  Widget msg = message_input("Say", "draft", "(state-set \"sent\" (get-attr event \"text\"))");
+  Widget go = button("Go", "(state-set \"pressed\" 1)");
+  go.default_button = true;
+  Term t(group({window("Chat", {msg, go})}));
+  t.key("Tab");
+  t.type("hi");
+  EXPECT_TRUE(t.be.feed(t.rt, TermEvent::key_event("Return", false, false, /*alt=*/true)));
+  t.type("there");
+  t.key("Return");
+  for (int i = 0; i < 50; ++i)
+    t.rt.drain();
+  EXPECT_EQ(val(t.app, "sent"), "hi\nthere");
+  EXPECT_EQ(val(t.app, "pressed"), "");
+}
+
 // A spinner in a terminal: braille dots turned by the frame clock, the label after them; ASCII
 // with glyphs: ascii. (The tvision host draws the same widgets; tests/spinner_test.sh runs both
 // under tmux.)
@@ -2252,6 +2303,26 @@ TEST(AriadneFtxuiHosted, InputGoesToTheWindowItIsFedFor) {
   t.be.feed_window(t.rt, "A", TermEvent::mouse_event(TermEvent::Mouse::Press, 1, 0));
   t.be.feed_window(t.rt, "A", TermEvent::mouse_event(TermEvent::Mouse::Release, 1, 0));
   EXPECT_EQ(val(t.app, "one"), "1");
+}
+
+// §5.10 on the tvision desktop: Enter in a window's field presses that window's default button.
+TEST(AriadneFtxuiHosted, EnterInAFieldPressesItsWindowsDefault) {
+  REQUIRE_FTXUI();
+  Widget ok = button("Sign in", "(state-set \"signed\" (state-get \"user\"))");
+  ok.default_button = true;
+  Widget other = button("Other", "(state-set \"other\" 1)");
+  other.default_button = true;
+  Term t(group({window("A", {input_text("User", "user"), ok}), window("B", {other})}),
+         hosted_opts());
+  t.be.render_window("A", 30, 4);
+  t.be.render_window("B", 30, 4);
+  t.be.feed_window(t.rt, "A", TermEvent::key_event("Tab"));
+  for (const char c : std::string("joe"))
+    t.be.feed_window(t.rt, "A", TermEvent::text_event(std::string(1, c)));
+  t.be.feed_window(t.rt, "A", TermEvent::key_event("Return"));
+  t.rt.drain();
+  EXPECT_EQ(val(t.app, "signed"), "joe");
+  EXPECT_EQ(val(t.app, "other"), "") << "another window's default";
 }
 
 // §5.8 on the tvision desktop too, the wheel scrolls a window body taller than the window.

@@ -18,6 +18,8 @@
 //   order:     reads give the same answers in any order and on any app, and making apps between
 //              them changes nothing.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <atomic>
 #include <boost/shared_ptr.hpp>
@@ -122,7 +124,7 @@ std::map<std::string, int> census(cvc::app &a) {
 }
 
 std::string temp_path(const std::string &name) {
-  return (fs::temp_directory_path() / ("cvc_file_io_registry_" + name)).string();
+  return cvc_test::process_temp_path("cvc_file_io_registry_" + name).string();
 }
 
 } // namespace

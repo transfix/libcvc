@@ -14,6 +14,8 @@
 // ratchet advances before it authenticates), the window of skipped keys, the file (owner-only,
 // locked to one process, there after a restart), and no error quoting a key.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -582,9 +584,7 @@ TEST(E2eeVectors, BackupsAreTxwtfs) {
 TEST(E2eeStore, TheFileKeepsTheKeysForOneProcess) {
   if (!have_e2ee())
     GTEST_SKIP() << "libcvc built without libsodium";
-  const fs::path dir =
-      fs::temp_directory_path() /
-      ("cvc_e2ee_test_" + std::to_string(::testing::UnitTest::GetInstance()->random_seed()));
+  const cvc_test::TempPath dir("cvc_e2ee_test");
   fs::remove_all(dir);
   const fs::path file = dir / "keys" / "store";
   std::string why;

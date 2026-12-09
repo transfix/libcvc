@@ -3,6 +3,8 @@
 // RGBA raster fitted to its box, under the cache's name, and drawn at the box's width; until then
 // (and on failure) a placeholder of the same box is. GL texture upload is draw_image's existing
 // path (cvcgl_stream_texture covers it), so this backend records draw_image instead of calling GL.
+#include "../../cvc/tests/temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -87,8 +89,7 @@ int main() {
 #ifndef _WIN32
   setenv("SDL_AUDIO_DRIVER", "dummy", 0); // the player's sound, with no sound card
 #endif
-  const std::filesystem::path dir =
-      std::filesystem::temp_directory_path() / "cvcgl_imgui_media_test";
+  const cvc_test::TempPath dir("cvcgl_imgui_media_test");
   std::filesystem::create_directories(dir);
   cvc::image src(64, 32, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
   for (int i = 0; i < 64 * 32; ++i) {
