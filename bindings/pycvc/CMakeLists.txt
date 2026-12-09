@@ -366,6 +366,7 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_ariadne_bridge:test_pycvc_ariadne_bridge.py
              pycvc_net:test_pycvc_net.py
              pycvc_world_entities:test_pycvc_world_entities.py
+             pycvc_world_trace:test_pycvc_world_trace.py
              pycvc_world_poses:test_pycvc_world_poses.py
              pycvc_state_exec:test_pycvc_state_exec.py
              pycvc_state_exec_sched:test_pycvc_state_exec_sched.py

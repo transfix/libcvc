@@ -41,6 +41,7 @@
 #include <cvc/ariadne/world_pack.h>
 #include <cvc/ariadne/world_rules.h>
 #include <cvc/ariadne/world_spawns.h>
+#include <cvc/ariadne/world_trace.h> // OW7j: a world trace
 #include <cvc/ariadne/world_vehicles.h>
 #include <cvc/ariadne/world_worker.h>
 #include <cvc/core/app.h>
@@ -14777,4 +14778,244 @@ TEST(AriadneOneWorld, AJoinedLabChecksItsWorldAgainstTheRelays) {
   conference::room_call_client::install(app, nullptr);
   lab->sync(&warnings);
   EXPECT_EQ(val(app, "world.verify"), "") << "no longer joined";
+}
+
+// OW7j (ARIADNE_WORLDS.md §18.11): a document's world recorded as an input trace and replayed,
+// in place of sim_world's nav_trace_*. A run whose host spawns entities (a Jolt Humvee among
+// them when the build has Jolt), sends them to goals, pushes one and sets another's pose
+// replays tick for tick in a fresh app: every hash it checked matches, through the trace's text
+// too. A goal moved half a metre diverges, at the first check after it and not before. The
+// header refuses a world it can't describe; the replay refuses a document that changed and a
+// world a host changed before recording.
+TEST(AriadneWorldTrace, AHostsRunReplaysTickForTickAndAChangeDiverges) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n"
+                                "world:\n"
+                                "  vehicles:\n"
+                                "    archetypes:\n"
+                                "      humvee: { plant: kinematic, vehicle: humvee, "
+                                "controllers: [nav@1, none] }\n"
+                                "    start:\n"
+                                "      - { archetype: humvee, at: [-30, -20], heading: 0 }\n") +
+                    kGymSquare;
+  doc.replace(doc.find("  physics: {}"), 0, "  clock: { paused: true }\n");
+  const fs::path path = write_doc("world_trace", doc);
+  const auto tick = [](AppRuntime &art, int n = 1) {
+    for (int i = 0; i < n; ++i) {
+      art.step_world(cvc::kSimTickQuanta);
+      art.drain();
+    }
+  };
+  cvc::input_trace_recorder::options quiet;
+  quiet.watch.clear(); // the verbs alone: the world's keys are its outputs
+  quiet.ignore.clear();
+
+  // The live run.
+  cvc::input_trace trace;
+  std::uint64_t pushed_at = 0, goal_at = 0;
+  {
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.load(path.string());
+    ASSERT_NE(art.scene_world(), nullptr);
+    EXPECT_THROW(world_trace_header(art), std::invalid_argument) << "not anchored yet";
+    art.drain(); // anchors the world at tick 0
+    WorldVehicles *v = art.scene_world()->vehicles();
+    ASSERT_NE(v, nullptr);
+    cvc::input_trace_recorder rec(app, app.world_clock(), quiet);
+    world_trace_options o;
+    o.world_id = "square";
+    o.seed = 7;
+    o.meta = "{\"test\":true}";
+    const cvc::input_trace_header h = world_trace_header(art, o);
+    EXPECT_NE(h.world.find(kWorldTraceKind), std::string::npos);
+    ASSERT_EQ(h.agents.size(), 1u) << "the document's own entity";
+    rec.start(h);
+    const auto check = [&] { rec.check(world_state_hash(*art.scene_world())); };
+
+    entity_spec s;
+    s.archetype = "humvee";
+    s.controller = "nav@1";
+    s.plant = "kinematic";
+    s.placed = true;
+    s.x = -30.0;
+    s.y = 10.0;
+    s.yaw = 0.0;
+    std::string why;
+    const std::uint64_t a = trace_spawn(*v, &rec, s, &why);
+    ASSERT_NE(a, 0u) << why;
+    s.plant = "jolt";
+    s.y = 30.0;
+    s.collision_group = 2; // OW7i (b): the spawn's record holds it
+    const std::uint64_t j = trace_spawn(*v, &rec, s, &why);
+    ASSERT_NE(j, 0u) << why;
+    EXPECT_EQ(trace_spawn(*v, &rec, entity_spec{}, &why), 0u) << "refused: not recorded";
+    tick(art, 3);
+    const std::uint64_t first = h.agents[0].id;
+    EXPECT_TRUE(trace_set_goal(*v, &rec, first, 30.0, -20.0));
+    EXPECT_TRUE(trace_set_goal(*v, &rec, a, 30.0, 10.0));
+    EXPECT_FALSE(trace_set_goal(*v, &rec, 999999, 0.0, 0.0)) << "no such entity: not recorded";
+    entity_intent ahead;
+    ahead.command = entity_intent::mode::replace;
+    ahead.accel = 2.0;
+    EXPECT_TRUE(trace_set_intent(*v, &rec, j, ahead));
+    for (int i = 0; i < 12; ++i) {
+      tick(art, 5);
+      check();
+    }
+    entity_intent push;
+    push.force_x = 0.0;
+    push.force_y = 3.0;
+    EXPECT_TRUE(trace_set_intent(*v, &rec, a, push));
+    pushed_at = app.world_clock().tick();
+    tick(art, 20);
+    check();
+    goal_at = app.world_clock().tick();
+    EXPECT_TRUE(trace_set_goal(*v, &rec, first, 0.0, 20.0));
+    EXPECT_TRUE(trace_clear_intent(*v, &rec, j));
+    trace_set_wander(*v, &rec, false);
+    for (int i = 0; i < 8; ++i) {
+      tick(art, 5);
+      check();
+    }
+    rec.finish(world_state_hash(*art.scene_world()));
+    trace = rec.trace();
+    EXPECT_THROW(world_trace_header(art), std::invalid_argument) << "the world has stepped";
+
+    // The entities moved: the trace replays a run, not a world standing still.
+    entity_info e{};
+    for (const entity_info &x : v->entities())
+      if (x.id == a)
+        e = x;
+    EXPECT_GT(e.x, -20.0) << "it drove toward its goal";
+  }
+  std::size_t events = 0;
+  for (const cvc::input_trace_record &r : trace.records)
+    events += r.type == cvc::input_trace_record::kind::event ? 1 : 0;
+  EXPECT_EQ(events, 9u);
+  ASSERT_TRUE(trace.end.present);
+  EXPECT_NE(trace.str().find("\"collision_group\":2"), std::string::npos)
+      << "the Jolt Humvee's spawn holds its collision group";
+
+  // Replayed in a fresh app, from memory and from its text.
+  {
+    cvc::app app;
+    world_replay_options ro;
+    ro.keep_poses = true;
+    const world_replay_result r = replay_world_trace(app, trace, ro);
+    EXPECT_TRUE(r.matched) << describe(r);
+    EXPECT_GE(r.compared, 21u) << describe(r); // 21 checks, and the end
+    EXPECT_EQ(r.hash, trace.end.hash);
+    EXPECT_EQ(r.ticks, trace.end.tick);
+    ASSERT_EQ(r.poses.size(), r.pose_ticks.size());
+    EXPECT_EQ(r.pose_ticks.back(), trace.end.tick);
+  }
+  {
+    cvc::app app;
+    const world_replay_result r = replay_world_trace(app, cvc::input_trace::parse(trace.str()));
+    EXPECT_TRUE(r.matched) << "through its text: " << describe(r);
+  }
+
+  // The last goal moved half a metre: the replay departs at the first check after it.
+  {
+    cvc::input_trace moved = trace;
+    bool found = false;
+    for (cvc::input_trace_record &r : moved.records)
+      if (r.type == cvc::input_trace_record::kind::event && r.name == "entity.goal" &&
+          r.tick == goal_at) {
+        const std::size_t at = r.args.find("[0,20]");
+        ASSERT_NE(at, std::string::npos) << r.args;
+        r.args.replace(at, 6, "[0.5,20]");
+        found = true;
+      }
+    ASSERT_TRUE(found);
+    cvc::app app;
+    const world_replay_result r = replay_world_trace(app, moved);
+    EXPECT_FALSE(r.matched);
+    EXPECT_TRUE(r.diverged);
+    EXPECT_GT(r.first_divergence, goal_at) << describe(r);
+    EXPECT_LE(r.first_divergence, goal_at + 5 * cvc::kSimTickQuanta) << describe(r);
+    EXPECT_GT(r.agreed, 0u) << "every check before it matched";
+  }
+  EXPECT_GT(goal_at, pushed_at);
+
+  // Recorded where a drawn host's world runs, in a holon on the frame's thread (OW7e), and
+  // replayed headless with none: the same steps, bit for bit.
+  {
+    cvc::input_trace held;
+    {
+      cvc::app app;
+      AppRuntime art(app, "");
+      art.set_world_holon(AppRuntime::world_holon::frame);
+      art.load(path.string());
+      art.drain();
+      ASSERT_NE(art.running_worker(), nullptr) << "the world is in its holon";
+      WorldVehicles *v = art.scene_world()->vehicles();
+      cvc::input_trace_recorder rec(app, app.world_clock(), quiet);
+      rec.start(world_trace_header(art));
+      entity_spec s;
+      s.archetype = "humvee";
+      s.plant = "jolt";
+      s.placed = true;
+      s.x = -30.0;
+      s.y = 10.0;
+      s.yaw = 0.0;
+      std::uint64_t a = 0;
+      {
+        const auto lock = art.lock_world();
+        a = trace_spawn(*v, &rec, s);
+      }
+      ASSERT_NE(a, 0u);
+      tick(art, 3);
+      {
+        const auto lock = art.lock_world();
+        EXPECT_TRUE(trace_set_goal(*v, &rec, a, 30.0, 10.0));
+      }
+      for (int i = 0; i < 6; ++i) {
+        tick(art, 5);
+        const auto lock = art.lock_world();
+        rec.check(world_state_hash(*art.scene_world()));
+      }
+      const auto lock = art.lock_world();
+      rec.finish(world_state_hash(*art.scene_world()));
+      held = rec.trace();
+    }
+    cvc::app app;
+    const world_replay_result r = replay_world_trace(app, held);
+    EXPECT_TRUE(r.matched) << "recorded in a holon: " << describe(r);
+    EXPECT_GE(r.compared, 6u);
+  }
+
+  // Refusals.
+  {
+    cvc::app app;
+    cvc::input_trace other = trace;
+    other.header.world.replace(other.header.world.find("\"sha256\":\"") + 10, 4, "0000");
+    EXPECT_THROW(replay_world_trace(app, other), std::runtime_error) << "a changed document";
+  }
+  {
+    cvc::app app;
+    cvc::input_trace nav = trace;
+    nav.header.world = "{\"kind\":\"cvc.nav.sim_world/v1\"}";
+    EXPECT_THROW(replay_world_trace(app, nav), std::runtime_error) << "not a world trace";
+  }
+  {
+    // A host's entity made before the recording: the document's world starts without it.
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.load(path.string());
+    art.drain();
+    entity_spec s;
+    s.archetype = "humvee";
+    s.plant = "kinematic";
+    s.placed = true;
+    ASSERT_NE(art.scene_world()->vehicles()->spawn(s), 0u);
+    cvc::input_trace_recorder rec(app, app.world_clock(), quiet);
+    rec.start(world_trace_header(art));
+    rec.finish(world_state_hash(*art.scene_world()));
+    cvc::app fresh;
+    EXPECT_THROW(replay_world_trace(fresh, rec.trace()), std::runtime_error);
+  }
 }

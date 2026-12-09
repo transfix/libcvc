@@ -1380,6 +1380,7 @@ row, and a drag resizes one of them.
         on: (state-set "req.search" "1")  # runs after the user changes the sort (not on load)
         rows: (state-get "search.count")  # how many rows: a count, as repeat: takes one
         resizable: true                   # the default: the columns' seams drag
+        fill: true                        # optional: the rest of its window, both ways
         borders: { show: inner }          # optional, as a grid layout's borders:
         columns:                          # one entry per column
           - { label: "", width: 64 }                # no sort: key: its header does not sort
@@ -1452,6 +1453,25 @@ row, and a drag resizes one of them.
   the document's own `type: table` (its `table` slot) over a Prev / Next pager. A header click or
   a page turn of 10 rows costs about 400 to 600 steps of an `on:` action's 5000, whatever the
   total: the sort, the JSON and the state writes are native, and each row shown adds about 10.
+- **Filling its window.** `fill: true` makes a table take the rest of its window, as a
+  viewport's `fill:` does, so a window the user makes bigger (or maximizes) shows more of it:
+  - *Across*, its px columns are their widths at the least and share the width past those out in
+    proportion to them, so a wider window widens every column. A table with `"N%"` columns gives
+    the spare width to those instead, as it always does, and a column with no width keeps its
+    content's. A seam's drag moves the columns on either side of it, and what persists is their
+    widths at the least, so the table is as wide as before in a window that fits it.
+  - *Down*, in a window with a height of its own (a `size:`, one the user gave it, or maximized),
+    its rows' area runs down to what the window draws after the table, blank past the last row,
+    so a pager under it stays at the window's bottom. It is measured on the frame before, as a
+    text view's `height: 0` is, and settles in a frame.
+  - **The rows that fit** are written to `tree.<id>.fit` after each frame (an int, observed only
+    when it changes): how many rows of the table's cells fit under its header. A window that fits
+    its content has no more room than the table takes, and there it is 0. A document's page can
+    follow it, so the rows fill the window: `paged_table`'s `(table-fit T FIT DEFAULT)` sets
+    `T.page_size` to `FIT`, or to `DEFAULT` where it is 0 (§6.5).
+  - In a window that fits its content, a filling table is the size it is without `fill:`.
+  (`ariadne_runtime_test` `AriadneTable.FillWritesTheRowsThatFit`, `ariadne_ftxui_test`
+  `ATableFillsItsWindow`.)
 - **Its id.** A table's widths persist as a resizable grid's do (*Grid sizes* in §7.1), under
   its id: its `id:`, else its label (`table: Results`), else one made from where it sits in the
   document, which moves when the document above it changes. Give a table an `id:`.
@@ -4403,7 +4423,10 @@ A window needs neither `pos:` nor `size:`. Its size:
   resize it, unless it is `resizable: false` (§5.9), and that size is the one persisted.
 - A window with no `size:` fits its content every frame, so it grows and shrinks with what it
   shows. It stops at the edge of the view, measured from where it stands, and never goes below an
-  authored `min:` or past a `max:`. Its persisted geometry places it but does not size it.
+  authored `min:` or past a `max:`. Its persisted geometry places it but does not size it. The
+  user may still resize it, by an edge or a corner, unless it is `resizable: false` (§5.9): from
+  then on it keeps the size they gave it, and content that wants more room (a table that fills
+  its window, `fill:` in §5.3's *Tables*) has it.
 - A window that closes and opens again in the same run (§5.9, or its `visible_when` turning true
   again) is sized as on its first opening: by its `size:`, else by what it shows now, rows it
   gained while closed included. Only a size the user gave it holds.
@@ -4568,9 +4591,12 @@ it selects (§5.28), over a slider it slides, and over nothing it does nothing.
     to its `min:` and `max:` and to the screen. A press there without a drag changes nothing.
     `resizable: false`: a drag on its edge does nothing. FTXUI draws no handle: the frame is it.
     `ariadne_ftxui_test`'s `AWindowResizesByAnEdgeOrACorner` drags each.
-- A window with no `size:` fits its content (§5.8). Under ImGui that is every frame, so the user
-  can't resize it either way. On the tvision desktop and under FTXUI the user may resize one, and
-  from then on it keeps that size; `resizable: false` stops that as well.
+- A window with no `size:` fits its content (§5.8), and the user may resize it as well, in every
+  backend: from then on it keeps that size; `resizable: false` stops that as well. ImGui, which
+  gives a window that fits its content no edges or corner of its own to drag, has the backend's:
+  its right edge, its bottom edge and its bottom-right corner (drawn while the pointer is on it).
+  There a double click on the corner fits the window to its content again, as ImGui's own corner
+  does for a window with a size. A new document (`reset_layout`) fits it again too.
 - A maximize still fills a window that isn't resizable, and a restore puts it back at its size.
 
 **Maximizing.**
@@ -4756,8 +4782,16 @@ windows:
   transparent bars), `cover` (all of the box, the middle of the picture) or `fill` (stretched).
   `shape: circle` makes the outside of the inscribed circle transparent. `size: w` keeps the
   picture's own shape at width `w`, and its placeholder is 16:9 (1:1 for a circle) until it loads.
-  The fitted picture is made at twice the box's size, where the source has the pixels, so it stays
-  sharp on a HiDPI screen.
+  The fitted picture is made at the display's scale, where the source has the pixels: the box's
+  size times the screen's pixels per px (`Backend::display_scale`), in quarter steps rounded up,
+  from 1 to 2 (a phone's 3x screen gets 2x). So it is sharp on a HiDPI screen and no larger than a
+  1x screen shows. ImGui's scale is the UI size times the display's pixel ratio and framebuffer
+  scale. A terminal that draws pixels uses its cell's real width over the nominal 8 px, and
+  half-blocks use 1. A window moved
+  to a screen of another scale fits its pictures again, from the decoded picture the cache keeps;
+  the old raster stands in until then. Until 2026-12-07 every picture was made at twice the box,
+  four times the pixels a 1x screen shows, and a large window of phone photos passed the cache's
+  cap.
 - **Filling the width.** `size: "N%"` makes the picture that share of the width it has on its
   line: `"100%"` is as wide as its window, or its cell of a grid, and grows and shrinks with it,
   the picture's own shape setting the height. `size: ["N%", h]` is a box that wide and `h` tall.
@@ -7829,7 +7863,7 @@ document imports one by its path there: `cvc://components/<collection>/<file>.ar
 | `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function`, `volume_filters` |
 | `mesh/` | `mesh_tools`, `fe_controls`, `contour_tiler`, `tight_cocone` |
 | `mol/` | `molecule_view` (arimol's windows; TexMol's later phases add theirs) |
-| `dev/` | `processes`, `py_console` |
+| `dev/` | `processes`, `py_console`, `state_inspector`, `exec_console` |
 | `params/` | a generated panel for each parameter table (*Parameter panels*, below) |
 
 - **The indexes.** The top [`INDEX.ari`](../src/cvc/ariadne/components/INDEX.ari) lists the
@@ -7889,7 +7923,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `super_secondary` (`cvc://components/mesh/super_secondary.ari`) | no node: a point set or surface the app holds, a dataset's geometry (args `source`, default `surface`, and `item`, default `geometry`; only its points are read), and its super-secondary structures ([`super_secondary.h`](../inc/cvc/geometry/super_secondary.h), VolumeRover's SuperSecondaryStructures): the inside split into the stable manifolds of the distance function's maxima, merged where they meet wide. Run starts `super-secondary.compute-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `super_secondary`), shown in PP1's generated panel (Robust and Tight Cocone, the merge ratio, the segments returned; [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(super-secondary-step JOB RESULT)` from `on_tick`: once a run is done it puts the largest segments in one geometry, a colour each, the one `<job>.view.segment` names alone (the Segment slider), and Tight Cocone's watertight surface in the dataset RESULT (arg `result`, default the source) as the outputs `segments`, `segment` and `watertight`, beside the input, and the counts and the segments' volumes under `<job>.info.*`; the legacy library wrote them as `.off` and `.rawc` files in the current directory |
 | `scene_view` | a window holding a view of the scene (the `viewport` widget, §5.18), from a camera of its own or a named one (args `view`, `scene`, `show`, `hide`, `mode`, `camera`, `chrome`, `shadows`, `caption`, `width`, `height`, `title`, `id`) |
 | `card` | a card in a list: avatar / title / subtitle / timestamp header, body, `media` and `actions` slots; its args are state keys, so a `repeat:` includes one per item (not a window: embed it) |
-| `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
+| `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; `(table-fit T FIT DEFAULT)` for a page of the rows that fit a table with `fill: true`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
 | `transfer_function`, `transfer_function_editor` (`volume/`) | any node's `transfer_function` model (args `node`, `id`): the ColorTable2 editor with histogram / contour spectrum / contour tree layers — see [`TRANSFER_FUNCTIONS.md`](TRANSFER_FUNCTIONS.md) |
 | `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) (`volume/`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
 | `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) (`volume/`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
@@ -7898,6 +7932,8 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `shell` | not a unit but a document of its own: the Ariadne shell, which runs a catalog of documents as applications on demand (§6.8). `ari run cvc://components/shell.ari --catalog shell_apps.json [--open SLUG,...]` |
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |
 | `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10): the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, steps, what it waits on, memory, and a Kill button (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5) |
+| `state_inspector` (`dev/`) | the state inspector (VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3): a tree of the document's state from arg `root` (default `.`, the document's own; args `id`, `title`), the selected node's `(state-info)` record as a property table (path, value, type, data type, comment, flags, children, when it changed, revision, link, expiry, each property), an edit line that Set writes back with `(state-set-typed)` as the node's own type (a value not of the type is refused, with the reason), and a Find box that lists nodes by path. Call `(state-inspector-step ID)` from `on_tick` to follow the shown node. It reads and writes through the document's own verbs, so it sees the document's state and its holes. Demo: `dev_tools.ari` |
+| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` and run with `(eval)` (an entry that does not parse is reported at once, with where), its value or exception in a scrollback, over the document's process table (`processes`' rows) with Pause, Resume and Kill on the selected row (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
 | `audio_buffers` | a conference's Audio window: each person's jitter buffer as a graph (what it holds and its target over the last 30 s) with how often it ran dry, and the buffers' tuning (args `id`, `title`, `rows`; the rows are `room_users`') |
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
@@ -8407,7 +8443,15 @@ processes.max    the most such processes at once (16); past it, a document is re
   application's grants as they are now, its arguments at most 64 KiB, and at most 32 calls in
   flight, 100 a second and 8 open WebSockets. A refused call raises in the program, with the same
   text as in process. `(has? NAME)` follows a grant at once. The shell's own `(ps)` lists its
-  processes too, and the shell's `(kill PID)` stops one. What changes for a document:
+  processes too, and the shell's `(kill PID)` stops one.
+  - A file the user picked is a handle the shell gave the process, never a path. A call naming one
+    it was not given is refused, it holds at most 1024, and they are let go when its process stops.
+    A name it gives a file the user saves (`save-url`'s `name`, `data-save`'s FILE) is cleaned of
+    separators, reserved characters and device names, to at most 255 bytes.
+  - A request to end (SIGTERM) that reaches its `on_signal:` runs there. `ari` waits up to 2 s for
+    such handlers before it exits, then their processes go.
+
+  What changes for a document:
   - its windows wait as *starting* while its `init:` runs, at most 5 s;
   - a host verb called where its program cannot wait (a generator's body) raises a
     `RuntimeError` saying it needs the shell;

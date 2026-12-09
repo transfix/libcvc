@@ -768,6 +768,14 @@ public:
   virtual void seed_grid_columns(const std::vector<float> &widths) { (void)widths; }
   virtual std::vector<float> grid_columns() const { return {}; }
 
+  // A table that fills its window (Layout::fill): how many of its rows, after the header, fit in
+  // the height it was given, for the core to write to tree.<id>.fit after the grid closes. The
+  // backend measures it as a text view's fill is measured: the window's height, less where the
+  // rows start and what the window drew after the grid the frame before. 0 where the window fits
+  // its content (it has no height of its own to fill); -1, the default, where the backend does not
+  // measure it (the core writes nothing). Like grid_columns(), it is the last grid's.
+  virtual int grid_fit_rows() const { return -1; }
+
   // Disabled scope (§4 read-lane enabled_when/disabled_when). The core wraps a widget
   // (and its subtree) that a reactive predicate has disabled in begin_disabled()/
   // end_disabled(): it is still drawn but non-interactive (greyed). Balanced like the
@@ -1179,6 +1187,11 @@ public:
     (void)width;
     return false;
   }
+
+  // §5.11 how many of the display's pixels a document px covers where draw_image draws a picture:
+  // the core fits a picture by URI at this scale (media::raster_scale), so its raster is as sharp
+  // as the screen shows it and no larger. The default, 1, is a px on a pixel.
+  virtual double display_scale() const { return 1.0; }
 
   // Draw image `name` inside a BOX_W x BOX_H px box, its aspect ratio kept ("contain"): scaled to
   // touch the box on one axis and centred, the spare width or height left as bars. The box keeps

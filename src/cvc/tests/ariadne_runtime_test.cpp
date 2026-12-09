@@ -146,6 +146,8 @@ struct MockBackend : Backend {
   std::vector<std::string> grid_ids; // the id the core gave each begin_grid, in walk order
   bool begin_grid(const Layout &L, const char *id) override {
     rec(std::string("begin_grid:cols=") + std::to_string(L.col_widths.size()));
+    if (L.fill)
+      rec("begin_grid:fill");
     grid_ids.push_back(id ? id : "");
     return true;
   }
@@ -247,6 +249,8 @@ struct MockBackend : Backend {
     rec("seed_grid_columns");
   }
   std::vector<float> grid_columns() const override { return grid_columns_ret; }
+  int grid_fit_rows_ret = -1; // Layout::fill: the rows that fit, as a backend measures them
+  int grid_fit_rows() const override { return grid_fit_rows_ret; }
   std::string click_toggle; // simulate the user clicking the menu item with this label
   int click_toggle_skip = 0;                // ... passing over this many items of that label first
   std::map<std::string, bool> toggle_shown; // label -> the tick it was drawn with
@@ -3183,6 +3187,38 @@ TEST(AriadneTable, ColumnWidthsPersistUnderItsId) {
   ASSERT_TRUE(mb.seeded_columns_called);
   EXPECT_EQ(mb.seeded_columns, (std::vector<float>{90.0f, 100.0f, 0.0f}));
   EXPECT_EQ(state_value(app, "tree.t.columns"), "64,230,0");
+}
+
+// fill: true reaches the backend as Layout::fill, and after the grid closes the rows that fit, as
+// the backend measured them, are written to tree.<id>.fit: nothing while it has not measured
+// (-1), 0 in a window that fits its content. A table without fill: writes no count.
+TEST(AriadneTable, FillWritesTheRowsThatFit) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  Widget t = sample_table();
+  t.layout.fill = true;
+  rt.set_root(group({t}));
+  rt.render();
+  EXPECT_TRUE(mb.saw("begin_grid:fill"));
+  EXPECT_EQ(state_value(app, "tree.t.fit"), "") << "not measured yet: nothing";
+  mb.grid_fit_rows_ret = 7;
+  rt.render();
+  EXPECT_EQ(state_value(app, "tree.t.fit"), "7");
+  mb.grid_fit_rows_ret = 0;
+  rt.render();
+  EXPECT_EQ(state_value(app, "tree.t.fit"), "0") << "a window that fits its content";
+
+  cvc::app app2;
+  Runtime rt2(app2, "");
+  MockBackend mb2;
+  rt2.set_backend(&mb2);
+  mb2.grid_fit_rows_ret = 5;
+  rt2.set_root(group({sample_table()}));
+  rt2.render();
+  EXPECT_FALSE(mb2.saw("begin_grid:fill"));
+  EXPECT_EQ(state_value(app2, "tree.t.fit"), "") << "no fill: no count";
 }
 
 // rows: is a count as repeat: takes it (here an expression), and a table that is itself repeated
@@ -14452,6 +14488,10 @@ TEST(AriadneComponents, ProcessesListsByApplicationAndKillsARow) {
   const int row = row_of("FE Lab", "sleep");
   EXPECT_EQ(field(row, "scope"), "includes.fe_lab");
   EXPECT_EQ(field(row, "status"), "waiting");
+  // SDK-9: an action is named "action" and the start of its program, one line.
+  EXPECT_EQ(field(row, "name").rfind("action (begin (state-set \"remeshed\"", 0), 0u)
+      << field(row, "name");
+  EXPECT_EQ(field(row_of("Shell", ""), "name"), "on_tick");
   const int pid = std::stoi(field(row, "pid"));
   const int ticker = std::stoi(field(row_of("Shell", ""), "pid"));
   be.kill_row = row; // its Kill
@@ -14468,6 +14508,218 @@ TEST(AriadneComponents, ProcessesListsByApplicationAndKillsARow) {
   const std::optional<se::process_info> still = sched.get_process_info(ticker);
   ASSERT_TRUE(still.has_value());
   EXPECT_FALSE(se::is_finished(still->status)) << "the document's on_tick still runs";
+}
+
+namespace {
+// The source tree's ariadne directory (components/, worlds/), for cvc:// in a component test.
+std::filesystem::path ariadne_source_dir() {
+  return std::filesystem::path(__FILE__).parent_path().parent_path() / "ariadne";
+}
+
+// Run `program` in rt's document as an action, and pump until it ends: "" when it finished.
+std::string run_to_end(Runtime &rt, const std::string &program) {
+  std::string how = "not run";
+  rt.run_program(program, [&](const std::string &h) { how = h; });
+  pump_until(rt, [&] { return how != "not run"; });
+  return how;
+}
+
+// The value of the row of `field` in the state inspector `insp`'s table (under `root`).
+std::string inspector_row(cvc::app &app, const std::string &insp, const std::string &field) {
+  const std::string n = sval(app, (insp + ".props.count").c_str());
+  for (int i = 0; i < (n.empty() ? 0 : std::stoi(n)); ++i) {
+    const std::string row = insp + ".props." + std::to_string(i) + ".";
+    if (sval(app, (row + "field").c_str()) == field)
+      return sval(app, (row + "value").c_str());
+  }
+  return "<no row " + field + ">";
+}
+} // namespace
+
+// The state inspector (components/dev/state_inspector.ari; VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3,
+// SDK-8): a node shown is its (state-info) record's rows; Set writes the edit line back as the
+// node's own type, refuses text that is not one and a read-only node, and keeps the type; the step
+// follows a change made elsewhere; Find lists nodes by path; a node that goes clears it. A second
+// app's inspector is its own.
+TEST(AriadneComponents, StateInspectorShowsANodeAndWritesItBackTyped) {
+  namespace fs = std::filesystem;
+  const fs::path ariadne = ariadne_source_dir();
+  if (!fs::exists(ariadne / "components" / "dev" / "state_inspector.ari"))
+    GTEST_SKIP() << "component sources not found under " << ariadne.string();
+  const std::string doc = "meta: { min_libcvc: \"0.0.0\" }\n"
+                          "import: cvc://components/dev/state_inspector.ari\n"
+                          "windows:\n  - include: state_inspector\n    args: { id: insp }\n";
+  cvc::app app, other;
+  register_cvc_uri_handler(app, {ariadne.string()});
+  register_cvc_uri_handler(other, {ariadne.string()});
+  Runtime rt(app, "ui.doc"), rt2(other, "ui.doc");
+  MockBackend be, be2;
+  rt.set_backend(&be);
+  rt2.set_backend(&be2);
+  LoadResult r = load_string(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  LoadResult r2 = load_string(other, doc);
+  ASSERT_TRUE(r2.ok) << r2.error;
+  cvc::state &st = cvc::state::instance(app);
+  st("ui.doc.rig.gain").value(3); // an int, as a native writes it
+  st("ui.doc.rig.gain").comment("the gain");
+  st("ui.doc.rig.gain").property("max", "10");
+  st("ui.doc.rig.name").value(std::string("left"));
+  cvc::state::instance(other)("ui.doc.rig.gain").value(3);
+  st("ui.doc.insp.every").value("0"); // follow every tick
+  rt.set_tick_program("(state-inspector-step \"insp\")");
+  rt.set_root(std::move(r.root));
+  rt2.set_root(std::move(r2.root));
+  rt.render();
+  rt.drain();
+  rt2.render();
+  rt2.drain();
+  // The tree at "." names a node "..rig.gain" in its events (its bind, then the key).
+  ASSERT_EQ(run_to_end(rt, "(state-inspector-show \"insp\" \"..rig.gain\")"), "");
+  EXPECT_EQ(sval(app, "ui.doc.insp.path"), "rig.gain");
+  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "path"), "rig.gain");
+  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "value"), "3");
+  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "type"), "int");
+  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "comment"), "the gain");
+  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "property max"), "10");
+  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "read-only"), "no");
+  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "children"), "0");
+  EXPECT_EQ(sval(app, "ui.doc.insp.draft"), "3") << "the value in the edit line";
+  // Set: text is refused for an int, with the reason; an integer is taken, and the type stays.
+  st("ui.doc.insp.draft").value(std::string("lots"));
+  ASSERT_EQ(run_to_end(rt, "(state-set \"r\" (state-inspector-apply \"insp\"))"), "");
+  EXPECT_EQ(sval(app, "ui.doc.r"), "") << "#f, which state-set writes as nil does";
+  EXPECT_NE(sval(app, "ui.doc.insp.error").find("not an integer"), std::string::npos)
+      << sval(app, "ui.doc.insp.error");
+  EXPECT_EQ(st("ui.doc.rig.gain").value(), "3");
+  st("ui.doc.insp.draft").value(std::string("7"));
+  ASSERT_EQ(run_to_end(rt, "(state-set \"r\" (state-inspector-apply \"insp\"))"), "");
+  EXPECT_EQ(sval(app, "ui.doc.r"), "true");
+  EXPECT_EQ(st("ui.doc.rig.gain").value(), "7");
+  EXPECT_EQ(st("ui.doc.rig.gain").valueTypeName(), "int") << "Set keeps the node's type";
+  EXPECT_EQ(sval(app, "ui.doc.insp.error"), "");
+  // The step follows a change made elsewhere, and so does an edit line nobody edited.
+  st("ui.doc.rig.gain").value(9);
+  EXPECT_TRUE(pump_until(rt, [&] { return inspector_row(app, "ui.doc.insp", "value") == "9"; }));
+  EXPECT_EQ(sval(app, "ui.doc.insp.draft"), "9");
+  // A read-only node can't be set.
+  st("ui.doc.rig.gain").readOnly(true);
+  EXPECT_TRUE(pump_until(rt, [&] { return sval(app, "ui.doc.insp.read_only") == "1"; }));
+  st("ui.doc.insp.draft").value(std::string("8"));
+  ASSERT_EQ(run_to_end(rt, "(state-inspector-apply \"insp\")"), "");
+  EXPECT_NE(sval(app, "ui.doc.insp.error").find("read-only"), std::string::npos)
+      << sval(app, "ui.doc.insp.error");
+  EXPECT_EQ(st("ui.doc.rig.gain").value(), "9");
+  // Find: the nodes whose path holds the text, any case, not the inspector's own.
+  st("ui.doc.insp.find").value(std::string("IG.NA"));
+  ASSERT_EQ(run_to_end(rt, "(state-inspector-find \"insp\" \".\")"), "");
+  EXPECT_EQ(sval(app, "ui.doc.insp.found.count"), "1");
+  EXPECT_EQ(sval(app, "ui.doc.insp.found.0.path"), "rig.name");
+  // A node that goes clears the inspector at the next step.
+  ASSERT_EQ(run_to_end(rt, "(state-inspector-show \"insp\" \"rig.name\")"), "");
+  // A step that read the old path before the show may write its rows once more: the next shows it.
+  EXPECT_TRUE(pump_until(rt, [&] { return inspector_row(app, "ui.doc.insp", "value") == "left"; }));
+  ASSERT_EQ(run_to_end(rt, "(state-delete \"rig.name\")"), "");
+  EXPECT_TRUE(pump_until(rt, [&] { return sval(app, "ui.doc.insp.path").empty(); }));
+  EXPECT_EQ(sval(app, "ui.doc.insp.props.count"), "0");
+  // The other app's inspector and state are its own.
+  EXPECT_EQ(cvc::state::instance(other)("ui.doc.rig.gain").value(), "3");
+  EXPECT_EQ(sval(other, "ui.doc.insp.path"), "");
+  EXPECT_TRUE(rt.take_reactive_warnings().empty());
+}
+
+// The exec console (components/dev/exec_console.ari; §7.3, SDK-9): each entry runs as a process
+// named "console N" and comes back as its value, its exception or a parse error; a long one is in
+// the process table (with the document's own on_tick, named since SDK-9), where Kill ends it and
+// the console says so. Pause and resume act on the selected row.
+TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
+  namespace se = cvc::state_exec;
+  namespace fs = std::filesystem;
+  const fs::path ariadne = ariadne_source_dir();
+  if (!fs::exists(ariadne / "components" / "dev" / "exec_console.ari"))
+    GTEST_SKIP() << "component sources not found under " << ariadne.string();
+  cvc::app app;
+  register_cvc_uri_handler(app, {ariadne.string()});
+  Runtime rt(app, "ui.doc");
+  MockBackend be;
+  rt.set_backend(&be);
+  LoadResult r = load_string(app, "meta: { name: Lab, min_libcvc: \"0.0.0\" }\n"
+                                  "import: cvc://components/dev/exec_console.ari\n"
+                                  "windows:\n  - include: exec_console\n    args: { id: con }\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::state::instance(app)("ui.doc.con.procs.every").value("0"); // a poll every tick
+  rt.set_tick_program("(exec-console-step \"con\")");
+  rt.set_root(std::move(r.root));
+  rt.render();
+  rt.drain();
+  const auto log = [&] { return sval(app, "ui.doc.con.log"); };
+  const auto logged = [&](const std::string &text) {
+    return pump_until(rt, [&] { return log().find(text) != std::string::npos; });
+  };
+  // A value, printed.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(+ 1 2)\")"), "");
+  EXPECT_TRUE(logged("[1] = 3")) << log();
+  EXPECT_NE(log().find("[1] > (+ 1 2)"), std::string::npos) << log();
+  // A string comes back printed, a comment at the end of an entry ends there, and the entry runs
+  // in the document's state.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(state-set \\\"x\\\" \\\"hi\\\")\n"
+                           "(state-get \\\"x\\\") ; the value\")"),
+            "");
+  EXPECT_TRUE(logged("[2] = \"hi\"")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.x"), "hi");
+  // An exception, by its class and message; a syntax error at once.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(int \\\"abc\\\")\")"), "");
+  EXPECT_TRUE(logged("[3] ! ValueError: ")) << log();
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(+ 1\")"), "");
+  EXPECT_TRUE(logged("[4] ! ParseError")) << log();
+  // A long entry is in the table as "console 5", beside the document's on_tick. It is busy, not
+  // asleep: only a ready or running process pauses.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(while t (set i 1))\")"), "");
+  const auto row_named = [&](const std::string &name) {
+    const std::string n = sval(app, "ui.doc.con.procs.count");
+    for (int i = 0; i < (n.empty() ? 0 : std::stoi(n)); ++i)
+      if (sval(app, ("ui.doc.con.procs." + std::to_string(i) + ".name").c_str()) == name)
+        return i;
+    return -1;
+  };
+  ASSERT_TRUE(pump_until(rt, [&] { return row_named("console 5") >= 0; }))
+      << "rows: " << sval(app, "ui.doc.con.procs.count");
+  EXPECT_GE(row_named("on_tick"), 0) << "the document's on_tick is named (SDK-9)";
+  const int row = row_named("console 5");
+  const std::string pid = sval(app, ("ui.doc.con.procs." + std::to_string(row) + ".pid").c_str());
+  EXPECT_EQ(sval(app, ("ui.doc.con.procs." + std::to_string(row) + ".app").c_str()), "Lab");
+  // Pause and resume the selected row; then Kill it.
+  cvc::state::instance(app)("ui.doc.con.proc").value(pid);
+  se::async_scheduler &sched = app.exec_scheduler();
+  ASSERT_EQ(run_to_end(rt, "(exec-console-signal \"con\" \"pause\")"), "");
+  EXPECT_TRUE(pump_until(rt, [&] {
+    const std::optional<se::process_info> i = sched.get_process_info(std::stoi(pid));
+    return i && i->status == se::process_status::paused;
+  }));
+  ASSERT_EQ(run_to_end(rt, "(exec-console-signal \"con\" \"resume\")"), "");
+  EXPECT_TRUE(pump_until(rt, [&] {
+    const std::optional<se::process_info> i = sched.get_process_info(std::stoi(pid));
+    return i && i->status != se::process_status::paused;
+  }));
+  ASSERT_EQ(run_to_end(rt, "(exec-console-signal \"con\" \"kill\")"), "");
+  EXPECT_TRUE(logged("[5] killed")) << log();
+  // A sleeping entry refuses a pause, and the console says so; Kill still ends it.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(sleep 600)\")"), "");
+  ASSERT_TRUE(pump_until(rt, [&] { return row_named("console 6") >= 0; }));
+  cvc::state::instance(app)("ui.doc.con.proc")
+      .value(sval(app,
+                  ("ui.doc.con.procs." + std::to_string(row_named("console 6")) + ".pid").c_str()));
+  ASSERT_EQ(run_to_end(rt, "(exec-console-signal \"con\" \"pause\")"), "");
+  EXPECT_NE(log().find(": refused)"), std::string::npos) << log();
+  ASSERT_EQ(run_to_end(rt, "(exec-console-signal \"con\" \"kill\")"), "");
+  EXPECT_TRUE(logged("[6] killed")) << log();
+  EXPECT_TRUE(pump_until(rt, [&] {
+    return row_named("console 5") < 0 && row_named("console 6") < 0;
+  })) << "their rows went";
+  EXPECT_EQ(sval(app, "ui.doc.con.pending"), "");
+  // Clear empties the scrollback.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-clear \"con\")"), "");
+  EXPECT_EQ(log(), "");
 }
 
 // The conference's Audio window (components/audio_buffers.ari): a name, a graph and a line per

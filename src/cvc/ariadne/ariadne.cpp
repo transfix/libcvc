@@ -87,6 +87,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread> // SH17c finish_signals waits a moment between drains
 #include <unordered_map>
 #include <unordered_set>
 #include <utility> // exchange
@@ -842,6 +843,7 @@ std::string run_scoped_program(cvc::app &app, const std::string &prefix, const s
     // at the cap) AND the run loop (breaks out even when the sole process is blocked, which
     // check_limits can't catch).
     se::execute_options opts;
+    opts.name = "init"; // SDK-9: (ps) names it
     opts.env = env;
     opts.max_steps = max_steps;
     opts.max_time = max_seconds;
@@ -916,6 +918,8 @@ constexpr const char *kReadLaneBuiltins[] = {
     // state-json writes its document as sliced data steps, under the allocation limit)
     "state-get", "state-exists", "state-children", "state-data-get", "state-json",
     "state-root-path", "state-has-expiry", "state-is-expired",
+    // SDK-8: one level of names, and a node's record (the state inspector's reads)
+    "state-child-names", "state-info",
     // JSON text to values and back: pure, sliced data steps under the allocation limit
     "json-parse", "json-encode",
     // the wall clock (a post's "2h ago"): one read, nothing written
@@ -1460,8 +1464,8 @@ private:
                   return inner(args);
                 })));
     };
-    for (const char *name :
-         {"state-get", "state-exists", "state-children", "state-data-get", "state-json"})
+    for (const char *name : {"state-get", "state-exists", "state-children", "state-data-get",
+                             "state-json", "state-child-names", "state-info"})
       wrap(name, false);
     for (const char *name : {"time-now", "state-is-expired", "state-has-expiry"})
       wrap(name, true);
@@ -3127,6 +3131,7 @@ struct Runtime::Impl {
     std::unique_ptr<std::optional<Widget>> inst; // Instances, TableRows: the instance drawn now
     std::vector<std::string> keys;    // Instances: the children's names (repeat: {children: key})
     std::string path, path2;          // Container: tracks, columns; Node(Window): its open path
+    std::string fit_path;             // Container: a table that fills its window, tree.<id>.fit
     const MenuEvent *outer = nullptr; // ContextMenu: the menu event it took the place of
     // Children: these in place of w's children (what a contributes: adds, ARIADNE_SHELL.md 4.7)
     const std::vector<Widget> *list = nullptr;
@@ -3372,6 +3377,7 @@ struct Runtime::Impl {
     struct Pending {
       std::string kind, scope, script;
       std::function<void(const std::string &)> done;
+      bool signal = false; // a handler of a signal passed on to it (SH7): finish_signals waits
     };
     std::map<std::int64_t, Pending> pending;
     // Its init:'s start, until it ends or 5 s pass: its windows wait as starting (4.3).
@@ -3383,8 +3389,12 @@ struct Runtime::Impl {
       std::int64_t id = 0;
       std::string verb;
       std::shared_ptr<ProgramContext> ctx;
+      std::vector<std::string> files; // the picked files it names (file-forget lets one go)
     };
     std::map<int, Call> calls;
+    // SH17c-3 the picked files it was given (handles, file:N): the only ones its calls may name,
+    // let go when the process stops (4.5).
+    std::set<std::string> files;
     std::int64_t frame = 0;
     std::map<std::string, Runtime::MountBudget> budgets; // as last sent, by mount scope
     std::map<std::string, std::uint64_t> bytes; // its processes' memory, by mount, its last ack's
@@ -4535,6 +4545,11 @@ void Runtime::Impl::step_walk() {
         if (!cur.empty())
           write<std::string>(app, f.path2, format_tracks(cur));
       }
+      // A table that fills its window: how many rows fit it, for the document's page (the write
+      // fires its observers only when the count changes).
+      if (!f.fit_path.empty())
+        if (const int fit = b.grid_fit_rows(); fit >= 0)
+          write<int>(app, f.fit_path, fit);
     }
     if (f.scoped)
       scope_stack.pop_back();
@@ -4891,6 +4906,8 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   after.w = &w;
   after.grid = true;
   after.path2 = std::move(columns_path);
+  if (w.layout.fill)
+    after.fit_path = resolve("tree." + id + ".fit");
   walk_.push_back(std::move(after));
   WalkFrame rows; // first: the rows
   rows.op = WalkFrame::Op::TableRows;
@@ -6384,6 +6401,9 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   rq.h = w.img_h > 0 ? std::max(1, static_cast<int>(std::lround(w.img_h * rq.w / draw_w))) : 0;
   rq.fit = w.img_fit;
   rq.shape = w.img_shape;
+  // At the display's scale: twice the box was four times the pixels a 1x screen shows, and a large
+  // window of phone photos passed the cache's cap (2026-12-06).
+  rq.scale = media::raster_scale(backend->display_scale());
   media::ImageView v;
   std::string name = media_picture(rq, v);
   // §5.11 max_aspect: a picture whose shape is past it (a long screenshot, a banner a few px tall)
@@ -9451,7 +9471,6 @@ void Runtime::Impl::feed_replica(const std::string &sub, MountSlot &slot) {
 // tree's other writes are applied (this thread), so a write that came before the frame is drawn
 // in it. The first refusal is posted once.
 void Runtime::Impl::apply_sandboxes() {
-  take_programs(); // SH17c what their programs sent: calls, ends, acks, rows
   for (auto &[sub, slot] : mount_slots_) {
     if (!slot.replica)
       continue;
@@ -9465,6 +9484,9 @@ void Runtime::Impl::apply_sandboxes() {
       cvc::notify(app, std::move(n));
     }
   }
+  // SH17c then what their programs sent: calls, ends, acks, rows. A program's writes came before
+  // its end, so they are in the tree when its caller is told it ended, as in process.
+  take_programs();
 }
 
 // At the drain's end, once this frame's programs and widgets have written: what the shell wrote
@@ -9521,6 +9543,23 @@ cvc::state_exec::cbor_options cbor_symbols() {
   o.symbols = true;
   return o;
 }
+// SH17c-3 every picked file's handle (file:N) `v` holds, in its lists and dicts too.
+void picked_handles(const cvc::state_exec::value_t &v, std::vector<std::string> &out,
+                    int depth = 0) {
+  namespace se = cvc::state_exec;
+  if (depth > 64)
+    return;
+  if (const auto *s = std::get_if<std::string>(&v.v)) {
+    if (sandbox_file_handle(*s))
+      out.push_back(*s);
+  } else if (const auto *l = std::get_if<se::list_ptr>(&v.v); l && *l) {
+    for (const se::value_t &e : **l)
+      picked_handles(e, out, depth + 1);
+  } else if (const auto *d = std::get_if<se::dict_ptr>(&v.v); d && *d) {
+    for (const auto &[k, e] : **d)
+      picked_handles(e, out, depth + 1);
+  }
+}
 } // namespace
 
 Runtime::Impl::ProgramLink *Runtime::Impl::link_for(const std::string &scope, std::string *sub,
@@ -9574,6 +9613,8 @@ void Runtime::Impl::sync_link(const std::string &sub, MountSlot &slot) {
     for (auto &[s, t] : mount_ticks_) // its residents start again in the next process
       if (path_under(s, sub) && t.resident.remote)
         t.resident = Resident{};
+    for (const std::string &h : gone->files) // SH17c-3 the files it was given are let go
+      picked_files(app).forget(h);
     std::lock_guard<std::mutex> lock(remote_->m);
     remote_->apps.erase(sub);
   }
@@ -9839,10 +9880,10 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
   const auto *args = std::get_if<se::bytes_value>(&raw.v);
   if (!args)
     return refuse("TypeError", verb + ": its arguments did not come as CBOR");
-  // The top-level mount's grants as they are now, for every call from its process (4.3).
-  if (const std::optional<SandboxCallGate::Refusal> no =
-          l.gate.admit(scope_principal(app, sub), verb, args->data.size()))
-    return refuse(no->cls, no->message);
+  if (args->data.size() > kSandboxCallArgsMax) // the gate refuses it, before it is read
+    if (const std::optional<SandboxCallGate::Refusal> no =
+            l.gate.admit(scope_principal(app, sub), verb, args->data.size()))
+      return refuse(no->cls, no->message);
   std::vector<se::value_t> values;
   try {
     const se::value_t list = se::decode_cbor(args->data, cbor_symbols());
@@ -9851,9 +9892,34 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
       throw std::invalid_argument("not a list");
     values = **items;
   } catch (const std::exception &e) {
-    l.gate.answered(verb, false);
     return refuse("TypeError", verb + ": its arguments are not CBOR it can read: " + e.what());
   }
+  // SH17c-3 a picked file is a capability: only the handles it was given (4.5).
+  std::vector<std::string> files;
+  for (const se::value_t &v : values)
+    picked_handles(v, files);
+  for (const std::string &h : files)
+    if (!l.files.count(h))
+      return refuse("PermissionError",
+                    verb + ": the file '" + h +
+                        "' is not one this application was given (ARIADNE_SHELL_SH17.md 4.5)");
+  // ... and a name it gives a file the user saves is cleaned.
+  if (verb == "save-url" && values.size() > 1)
+    if (const auto *opts = std::get_if<se::dict_ptr>(&values[1].v); opts && *opts) {
+      std::vector<std::pair<std::string, se::value_t>> cleaned;
+      for (const auto &[k, v] : **opts) {
+        const auto *name = k == "name" ? std::get_if<std::string>(&v.v) : nullptr;
+        cleaned.emplace_back(k, name ? se::value_t(sandbox_clean_file_name(*name)) : v);
+      }
+      values[1] = se::make_dict(std::move(cleaned));
+    }
+  if ((verb == "data-save" || verb == "data-save-files") && values.size() > 1)
+    if (const auto *name = std::get_if<std::string>(&values[1].v))
+      values[1] = se::value_t(sandbox_clean_file_name(*name));
+  // The top-level mount's grants as they are now, for every call from its process (4.3).
+  if (const std::optional<SandboxCallGate::Refusal> no =
+          l.gate.admit(scope_principal(app, sub), verb, args->data.size()))
+    return refuse(no->cls, no->message);
   try {
     cvc::state &root = cvc::state::instance(app);
     std::shared_ptr<ActionContext> ac = make_action_context(scope, action_lock_timeout(root));
@@ -9875,7 +9941,7 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
     opts.max_time = action_max_time(root);
     opts.max_memory = action_max_memory(root);
     const int pid = current_sched().execute(program, opts);
-    l.calls[pid] = ProgramLink::Call{id, verb, std::move(ac)};
+    l.calls[pid] = ProgramLink::Call{id, verb, std::move(ac), std::move(files)};
   } catch (const std::exception &e) {
     l.gate.answered(verb, false);
     refuse("RuntimeError", verb + ": " + e.what());
@@ -9907,14 +9973,31 @@ void Runtime::Impl::answer_calls(MountSlot &slot) {
     };
     bool ok = false;
     if (info && info->status == se::process_status::terminated) {
-      try {
-        answer.emplace_back("value",
-                            se::value_t(se::bytes_value{se::encode_cbor(
-                                sched.get_result(pid).value_or(se::value_t()), cbor_symbols())}));
-        ok = true;
-      } catch (const std::invalid_argument &e) {
-        error("TypeError", call.verb + ": its result does not cross to the application: " +
-                               e.what() + " (ARIADNE_SHELL_SH17.md 4.5)");
+      const se::value_t result = sched.get_result(pid).value_or(se::value_t());
+      // SH17c-3 the picked files it is given: its own from now on, at most kSandboxHandlesMax.
+      std::vector<std::string> given;
+      picked_handles(result, given);
+      std::erase_if(given, [&](const std::string &h) { return l.files.count(h) != 0; });
+      if (l.files.size() + given.size() > kSandboxHandlesMax) {
+        for (const std::string &h : given)
+          picked_files(app).forget(h);
+        error("RuntimeError",
+              call.verb + ": resource_exhausted: " + std::to_string(kSandboxHandlesMax) +
+                  " files held, the most an application may hold; (file-forget H) some first "
+                  "(ARIADNE_SHELL_SH17.md 4.5)");
+      } else {
+        try {
+          answer.emplace_back(
+              "value", se::value_t(se::bytes_value{se::encode_cbor(result, cbor_symbols())}));
+          ok = true;
+          l.files.insert(given.begin(), given.end());
+          if (call.verb == "file-forget")
+            for (const std::string &h : call.files)
+              l.files.erase(h);
+        } catch (const std::invalid_argument &e) {
+          error("TypeError", call.verb + ": its result does not cross to the application: " +
+                                 e.what() + " (ARIADNE_SHELL_SH17.md 4.5)");
+        }
       }
     } else if (info && info->status == se::process_status::failed) {
       const se::value_t exc = sched.get_exit_exception(pid).value_or(se::value_t());
@@ -14890,6 +14973,43 @@ void Runtime::Impl::finish_save(const SaveJob &job, const SaveOutcome &o) {
     job.done(o);
 }
 
+namespace {
+// A program's process name, as (ps) and the Processes window show it (SDK-9): its lane, then for a
+// handler the start of its program on one line, whitespace collapsed, at most 48 bytes cut at a
+// character's start ("action (processes-kill \"procs\" 3)").
+std::string program_process_name(const std::string &lane, const std::string &program) {
+  constexpr std::size_t kMax = 48;
+  std::string text;
+  bool space = false;
+  for (const char c : program) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      space = !text.empty();
+      continue;
+    }
+    if (space)
+      text += ' ';
+    space = false;
+    text += c;
+  }
+  if (text.size() > kMax) {
+    std::size_t cut = kMax;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80)
+      --cut; // not inside a UTF-8 sequence
+    text = text.substr(0, cut) + "...";
+  }
+  return text.empty() ? lane : lane + " " + text;
+}
+
+// A resident's process name: on_<what its channel delivers> ("<owner>#tick@<mount>" is on_tick).
+std::string resident_process_name(const std::string &channel) {
+  const std::size_t hash = channel.rfind('#');
+  std::string kind = hash == std::string::npos ? channel : channel.substr(hash + 1);
+  if (const std::size_t at = kind.find('@'); at != std::string::npos)
+    kind.resize(at);
+  return "on_" + kind;
+}
+} // namespace
+
 cvc::state_exec::spawn_setup
 Runtime::Impl::spawn_child(const cvc::state_exec::intrinsics_context &parent,
                            std::shared_ptr<const NotifyScope> notify,
@@ -14939,8 +15059,13 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     }
     if (!event.empty())
       fields.emplace_back("event", se::make_dict(std::move(event)));
-    start_remote(*l, "action", action_prefix, action.functions, script, std::move(fields),
-                 action.done);
+    const std::int64_t id = start_remote(*l, "action", action_prefix, action.functions, script,
+                                         std::move(fields), action.done);
+    for (const auto &[k, v] : action.event_values) // SH7 a signal passed on: finish_signals waits
+      if (const auto *kind = std::get_if<std::string>(&v.v);
+          k == "kind" && kind && *kind == "signal")
+        if (const auto p = l->pending.find(id); p != l->pending.end())
+          p->second.signal = true;
     return;
   }
   // §7.4 per-activation caps, tree settings read on every submission (action_max_steps,
@@ -14988,6 +15113,7 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     se::execute_options opts;
     opts.env = ac->env;
     opts.owner = owner_; // so ~Impl's kill_owner reaps exactly this document's processes
+    opts.name = program_process_name("action", script); // SDK-9: (ps) names it
     own_scope(opts, *ac);
     opts.max_steps = action_max_steps(root);
     opts.max_time = action_max_time(root);
@@ -15312,6 +15438,7 @@ void Runtime::Impl::ensure_resident(const std::string &channel, const std::strin
     se::execute_options opts;
     opts.env = ac->env;
     opts.owner = owner_; // reaped by ~Impl's kill_owner(owner_) on teardown
+    opts.name = resident_process_name(channel); // SDK-9: on_tick, on_key ...
     own_scope(opts, *ac);
     opts.max_steps = 0;  // unlimited total — a resident loops forever (see above)
     opts.max_time = 0.0; // unlimited TOTAL run-time; the per-STEP cap below is the hang backstop
@@ -15711,6 +15838,40 @@ bool Runtime::post_signal(const std::string &signal, const std::string &source) 
   if (resident)
     m_->current_sched().post_message(m_->signal_channel(), se::make_dict(std::move(f)));
   return true;
+}
+
+bool Runtime::finish_signals(double seconds) {
+  const auto running = [this](const Impl::MountSlot &slot) {
+    if (slot.link)
+      for (const auto &[id, p] : slot.link->pending)
+        if (p.signal)
+          return true;
+    return false;
+  };
+  const auto any = [&] {
+    for (const auto &[sub, slot] : m_->mount_slots_)
+      if (running(slot))
+        return true;
+    return false;
+  };
+  const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+  drain(); // the handlers the signal reached start here: sent to their processes
+  bool done = !any();
+  while (!done && std::chrono::steady_clock::now() < until) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    drain();
+    done = !any();
+  }
+  drain(); // what the last of them wrote, applied before their processes go
+  for (auto &[sub, slot] : m_->mount_slots_)
+    if (slot.process) {
+      if (running(slot))
+        slot.process->kill("killed: its handler of a request to end ran past " +
+                           std::to_string(seconds) + " s");
+      else
+        slot.process->close();
+    }
+  return done;
 }
 
 void Runtime::set_event_tap(unsigned kinds, EventTap tap) {

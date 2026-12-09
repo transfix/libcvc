@@ -88,6 +88,11 @@ value_t builtin_json_parse(call_args args);  // (json-parse text) -> value
 value_t builtin_json_encode(call_args args); // (json-encode v [indent]) -> text
 /// @}
 
+/// DSL text as code: one form as it is, several (or none) in a begin; a syntax error is a
+/// ParseError with its `line` and `col`. With eval, "evaluate this string" (make_parse_job in
+/// data_job.h).
+value_t builtin_parse(call_args args); // (parse text) -> code
+
 /// @name List
 /// @{
 value_t builtin_list(std::span<const value_t> args);

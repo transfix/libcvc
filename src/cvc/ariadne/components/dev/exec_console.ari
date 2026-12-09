@@ -1,0 +1,244 @@
+# exec_console.ari — a REUSABLE exec console: a DSL input line whose every entry runs as a process
+# of its own, its result in a scrollback, over a table of the document's processes with Pause,
+# Resume and Kill (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3; the Ariadne form of
+# volrover3's Exec Console and its process table). It is plain widgets on SDK-7's table, so every
+# backend draws it.
+#
+# Import the file for its unit and the functions behind it:
+#   exec_console   a window: the scrollback, the input line, Clear, and the process table
+#       args: id (exec_console), title (Exec)
+#
+# Use it:
+#     import: cvc://components/dev/exec_console.ari
+#     windows:
+#       - include: exec_console
+#         args: { id: console, title: Exec }
+#     on_tick: (exec-console-step "console")       # the results, and the table twice a second
+#
+# Enter (or Run, under ImGui) runs the entry; Shift+Enter (Alt+Enter or Ctrl+J in a terminal) adds
+# a line to it. An entry that does not parse is reported at once ("[N] ! ParseError: ..." with its
+# line and column). Otherwise entry N runs as a process named "console N", spawned in the
+# document's scope, which reads it with (parse) and runs it with (eval): it has the DSL, the state
+# verbs and the host's verbs, but not the document's functions:, which are defined in each of the
+# document's own programs and not in a spawned one. Its value, printed, comes back as
+# "[N] = value", an exception as "[N] ! Class: message", and a process killed or stopped at a
+# limit as "[N] killed". A long entry runs beside the frame, as every process does,
+# and shows in the table, where Pause, Resume and Kill act on the selected process (a right-click
+# on a row too). The scrollback keeps the last ID.max_lines lines (500).
+#
+# The table is processes.ari's: (processes-step ROWS) writes its rows, here under ID.procs, and
+# names each process's application. Since SDK-9 every process of a document has a name: "action"
+# and the start of its program, "on_tick", "init", or a spawn's own.
+#
+# The functions (any program of the document may call them):
+#   (exec-console-run ID SOURCE)   run SOURCE as console ID's next entry: its pid, or #f when it
+#                                  did not start (a syntax error, shown in the scrollback)
+#   (exec-console-step ID)         from on_tick: report the entries that ended, and poll the table
+#   (exec-console-signal ID VERB)  pause, resume or kill the selected process ("pause", "resume",
+#                                  "kill"): what the verb returned, #f with nothing selected. Only
+#                                  a ready or running process pauses (a sleeping or waiting one
+#                                  does not) and only a paused one resumes; a refusal is said in
+#                                  the scrollback
+#   (exec-console-clear ID)        empty the scrollback
+#
+# State, with C = the include's id:
+#   C.log           the scrollback; C.draft the entry being written (the input's bind)
+#   C.n             the last entry's number; C.runs.<n>.{source, pid, status, value, error}
+#                   (status: running, done, error or killed); C.pending the entries still running
+#   C.procs.*       the process table's rows (processes.ari: count, <i>.{pid, app, name, status,
+#                   steps, waits, memory}, total, more, every, max)
+#   C.proc          the selected row's pid
+
+import: cvc://components/dev/processes.ari
+
+functions: |
+  ; A number at KEY, or DEFAULT when it is unset or empty.
+  (defun exec-console-num (key default)
+    (set v (state-get key))
+    (if (or (is-null v) (= v "")) default (float v)))
+  ; The text at KEY, or "".
+  (defun exec-console-text (key)
+    (set v (state-get key))
+    (if (is-null v) "" (if (is-string v) v (str v))))
+  ; Add TEXT's lines to console C's scrollback, keeping its last C.max_lines.
+  (defun exec-console-say (c text)
+    (set key (str-concat c ".log"))
+    (set old (exec-console-text key))
+    (set log (if (= old "") text (str-concat old "\n" text)))
+    (set lines (string.split log "\n"))
+    (set cap (int (exec-console-num (str-concat c ".max_lines") 500)))
+    (if (> (length lines) cap)
+      (set log (string.join (slice lines (- (length lines) cap)) "\n"))
+      #f)
+    (state-set key log))
+  ; SOURCE's lines as the scrollback shows them after "[N] > ": each line after the first indented.
+  (defun exec-console-echo (source)
+    (string.join (string.split source "\n") "\n      "))
+  ; An exception E as "Class: message".
+  (defun exec-console-error (e)
+    (str-concat (get-attr (get-attr e "__class__") "__name__") ": " (get-attr e "message")))
+  ; The program entry RUN (its state key) runs as: RUN.source parsed and evaluated, its value
+  ; printed into RUN.value, or its exception into RUN.error, then RUN.status. The entry's text is
+  ; never spliced into the program, so nothing in it can change what the program around it does.
+  (defun exec-console-program (run)
+    (str-concat
+      "(try (begin (state-set \"" run ".value\""
+      " (str (eval (parse (state-get \"" run ".source\")))))"
+      " (state-set \"" run ".status\" \"done\"))"
+      " (catch (e) (state-set \"" run ".error\""
+      " (str-concat (get-attr (get-attr e \"__class__\") \"__name__\") \": \""
+      " (get-attr e \"message\")))"
+      " (state-set \"" run ".status\" \"error\")))"))
+  (defun exec-console-run (c source)
+    (set src (string.trim (if (is-null source) "" source)))
+    (if (= src "")
+      #f
+      (begin
+        (set n (+ 1 (int (exec-console-num (str-concat c ".n") 0))))
+        (state-set (str-concat c ".n") (str n))
+        (set run (str-concat c ".runs." (str n)))
+        (state-set (str-concat run ".source") src)
+        (state-set (str-concat run ".status") "running")
+        (exec-console-say c (str-concat "[" (str n) "] > " (exec-console-echo src)))
+        (try
+          (begin
+            (parse src) ; a syntax error is reported now, with where it is
+            (set pid (spawn (exec-console-program run) (str-concat "console " (str n))))
+            (state-set (str-concat run ".pid") (str pid))
+            (set pending (exec-console-text (str-concat c ".pending")))
+            (state-set (str-concat c ".pending")
+                       (if (= pending "") (str n) (str-concat pending " " (str n))))
+            (state-set (str-concat c ".procs.at") "0")  ; the table shows it at the next step
+            pid)
+          (catch (e)
+            (state-set (str-concat run ".status") "error")
+            (state-set (str-concat run ".error") (exec-console-error e))
+            (exec-console-say c (str-concat "[" (str n) "] ! " (exec-console-error e)))
+            #f)))))
+  ; Entry N of console C, if it ended: its line in the scrollback, and #t; #f while it runs.
+  (defun exec-console-report (c n)
+    (set run (str-concat c ".runs." n))
+    (set status (exec-console-text (str-concat run ".status")))
+    (if (= status "running")
+      (begin
+        ; Not written yet: still running, or ended without a word (killed, or at a limit).
+        (set info (inspect (int (exec-console-num (str-concat run ".pid") -1))))
+        (if (or (is-null info)
+                (string.contains " killed failed terminated "
+                                 (str-concat " " (get-attr info "status") " ")))
+          (begin
+            ; It may have written its status since it was read.
+            (set status (exec-console-text (str-concat run ".status")))
+            (if (= status "running")
+              (begin (state-set (str-concat run ".status") "killed") (set status "killed"))
+              #f))
+          #f))
+      #f)
+    (if (= status "done")
+      (exec-console-say c (str-concat "[" n "] = " (exec-console-text (str-concat run ".value"))))
+      (if (= status "error")
+        (exec-console-say c (str-concat "[" n "] ! " (exec-console-text (str-concat run ".error"))))
+        (if (= status "killed")
+          (exec-console-say c (str-concat "[" n "] killed"))
+          #f)))
+    (not (= status "running")))
+  (defun exec-console-step (c)
+    (set pending (exec-console-text (str-concat c ".pending")))
+    (if (= pending "")
+      #f
+      (begin
+        (set left (list))
+        (for n (string.split pending " ")
+          (if (exec-console-report c n) #f (append left n)))
+        (state-set (str-concat c ".pending") (string.join left " "))))
+    (processes-step (str-concat c ".procs")))
+  (defun exec-console-signal (c verb)
+    (set pid (exec-console-text (str-concat c ".proc")))
+    (if (= pid "")
+      #f
+      (begin
+        (set r (if (= verb "pause") (pause (int pid))
+                 (if (= verb "resume") (resume (int pid)) (kill (int pid)))))
+        (if r #f (exec-console-say c (str-concat "(" verb " " pid ": refused)")))
+        (state-set (str-concat c ".procs.at") "0")  ; poll again at the next step
+        r)))
+  (defun exec-console-clear (c)
+    (state-set (str-concat c ".log") ""))
+
+units:
+  exec_console:
+    args: { id: exec_console, title: Exec }
+    window: "{title}"
+    id: "{id}"
+    closable: true
+    children:
+      - text_view: "##{id}_log"
+        bind: "{id}.log"
+        height: 200
+      - message_input: "##{id}_in"
+        bind: "{id}.draft"
+        hint: "DSL (Shift+Enter: a new line)"
+        max_lines: 6
+        send: Run
+        on: (exec-console-run "{id}" (get-attr event "text"))
+      - button: Clear
+        on: (exec-console-clear "{id}")
+      - separator
+      - text: "processes"
+        bind: "{id}.procs.total"
+      - type: table
+        id: "{id}_procs"
+        rows: "{id}.procs.count"
+        select: single
+        selection: "{id}.proc"
+        row_key: "{id}.procs.{i}.pid"
+        borders: { show: inner }
+        columns:
+          - { label: pid, width: 44 }
+          - { label: application, width: 100 }
+          - { label: name, width: 150 }
+          - { label: status, width: 64 }
+          - { label: steps, width: 64 }
+          - { label: waits on, width: 100 }
+          - { label: memory, width: 64 }
+        cells:
+          - text: ""
+            bind: "{id}.procs.{i}.pid"
+          - text: ""
+            bind: "{id}.procs.{i}.app"
+          - text: ""
+            bind: "{id}.procs.{i}.name"
+          - text: ""
+            bind: "{id}.procs.{i}.status"
+          - text: ""
+            bind: "{id}.procs.{i}.steps"
+          - text: ""
+            bind: "{id}.procs.{i}.waits"
+          - text: ""
+            bind: "{id}.procs.{i}.memory"
+        context_menu:
+          - menu_item: Pause
+            on: (exec-console-signal "{id}" "pause")
+          - menu_item: Resume
+            on: (exec-console-signal "{id}" "resume")
+          - menu_item: Kill
+            on: (exec-console-signal "{id}" "kill")
+      - text: ""
+        bind: "{id}.procs.more"
+        visible_when: (not (or (is-null (state-get "{id}.procs.more")) (= (state-get "{id}.procs.more") "")))
+      - type: group
+        id: "{id}_actions"
+        layout: { kind: grid, col_widths: [80, 96, 80] }
+        children:
+          - button: Pause
+            on: (exec-console-signal "{id}" "pause")
+            enabled_when: (not (or (is-null (state-get "{id}.proc")) (= (state-get "{id}.proc") "")))
+            tooltip: "pause the selected process"
+          - button: Resume
+            on: (exec-console-signal "{id}" "resume")
+            enabled_when: (not (or (is-null (state-get "{id}.proc")) (= (state-get "{id}.proc") "")))
+            tooltip: "resume the selected process"
+          - button: Kill
+            on: (exec-console-signal "{id}" "kill")
+            enabled_when: (not (or (is-null (state-get "{id}.proc")) (= (state-get "{id}.proc") "")))
+            tooltip: "kill the selected process"
