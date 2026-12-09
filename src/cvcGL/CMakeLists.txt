@@ -1537,6 +1537,9 @@ endif()
 if(NOT EMSCRIPTEN)
   add_executable(cvcgl_ariadne_main_window test/cvcgl_ariadne_main_window.cpp)
   target_link_libraries(cvcgl_ariadne_main_window PRIVATE cvcGL)
+  # local_http_server.h: a picture by a link on the host's network
+  target_include_directories(cvcgl_ariadne_main_window
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cvc/tests)
   add_test(NAME cvcgl_ariadne_main_window COMMAND cvcgl_ariadne_main_window)
 endif()
 

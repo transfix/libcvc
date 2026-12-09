@@ -206,6 +206,32 @@ TEST(NetPolicyFile, ErrorsNameTheLine) {
   EXPECT_NE(why.find("cannot read"), std::string::npos) << why;
 }
 
+// docs/ARIADNE.md 10.3: `user-links allowlist` keeps the links a user types (the shell's main
+// window, ARIADNE_SHELL.md 4.14) to the allowlist; `user-links any`, the default, lets them go
+// past it. Anything else is an error naming the line.
+TEST(NetPolicyFile, UserLinksLine) {
+  for (const char *text : {"user-links allowlist\n", "user-links any\n",
+                           "allow https://tx.wtf\nuser-links allowlist # the page's own site\n"}) {
+    NetPolicy p;
+    std::string why;
+    EXPECT_TRUE(cvc::net::parse_net_policy(text, p, &why, "policy")) << text << ": " << why;
+  }
+  struct Case {
+    const char *text, *expect;
+  } cases[] = {
+      {"user-links\n", "policy:1: user-links takes allowlist or any"},
+      {"allow https://tx.wtf\nuser-links sometimes\n",
+       "policy:2: user-links takes allowlist or any"},
+      {"user-links allowlist any\n", "policy:1: user-links takes allowlist or any"},
+  };
+  for (const Case &c : cases) {
+    NetPolicy p;
+    std::string why;
+    EXPECT_FALSE(cvc::net::parse_net_policy(c.text, p, &why, "policy")) << c.text;
+    EXPECT_NE(why.find(c.expect), std::string::npos) << why;
+  }
+}
+
 TEST(NetPolicyFile, LoadsAFile) {
   TempDir dir;
   const fs::path file = dir.path / "net.policy";

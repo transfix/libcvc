@@ -7304,9 +7304,9 @@ main_window:
 | Leaf | Values | Default |
 |---|---|---|
 | `show` | `scene`, `image`, `video`, `color`, `gradient` | `scene` |
-| `image.src` (`image:` alone in the block) | a URI (§5.11) or a published image's name | none |
+| `image.src` (`image:` alone in the block) | a URI (§5.11), a local path, or a published image's name | none |
 | `image.fit` | `cover` (the window filled, cropped), `contain` (all of it, the colour around it), `fill` or `stretch`, `tile` (its own size, repeated from the top left), `center` | `cover` |
-| `video.src` (`video:` alone), `video.fit` | a video URI (§5.13); `fit` as `image.fit` | none, `cover` |
+| `video.src` (`video:` alone), `video.fit` | a video URI (§5.13) or a local path; `fit` as `image.fit` | none, `cover` |
 | `video.loop`, `video.muted` | `1` / `0` | `1`, `1` |
 | `color` | a colour as §5.26 writes one (`r,g,b`, `#rrggbb`) | `0.09,0.10,0.12` |
 | `gradient.colors.<i>` | colour `i`, from 0, as many as are set in a row | `#2b3a55`, `#0b0f18` |
@@ -7325,6 +7325,23 @@ main_window:
   (`scene`, `image`, `video`, `color`, `gradient`, `none`, or empty without a block, and `front`
   while an application's scene is in the main view, below), so a settings page can say when the
   host shows the colour in place of what was chosen.
+- **A source is read as a user pastes it** (`main_window_source`): the spaces and line breaks
+  around it and the quotes Windows' *Copy as path* adds are taken off; a local path (`C:\...`,
+  `C:/...`, `\\host\share\...`, `/...`) is read as a file; a file URI as a browser or a file
+  manager writes it (`file:///C:/...`, `file://localhost/...`, `%20` for a space) is read as the
+  file it names. The leaf keeps what was written. How its picture or video is doing is mirrored to
+  `ariadne.main_window.status` (`loading`, `ready`, `failed`, or empty when no picture is shown)
+  and `.error` (why it failed: not found, the network off, no player on this host), so a settings
+  page can say why one does not show.
+- **A link the user types is fetched past the allowlist**, as an address bar's is: the value a
+  user committed in a text field bound to the leaf, or the saved settings brought back
+  (`saved:`, below), goes to any origin, with no credential and not through the HTTP cache. The
+  host's operator keeps it to the allowlist with a policy line, `user-links allowlist` (§10.3). A
+  value a program wrote keeps to the allowlist of the outermost document's principal, as every
+  other fetch does. With the network off (arigl and `ari` without `--net`, `--net-allow` or
+  `--net-policy`; arigl-web without them in its page's `flags`) nothing is fetched. In the
+  browser the link's server must also let the page's origin read it (CORS). A link that does not
+  load fails, and `.error` says why.
 - **Every other kind covers the main view.** The host stops drawing it, and its camera stops taking
   the pointer (`SceneAdapter::show_main_view`); the scene stays realized, its world runs on, and the
   other views of it still draw. The colour fills the window first, so it shows around a `contain`ed
@@ -10598,7 +10615,7 @@ against a local test server. `ari snapshot` prints the programs' warnings after 
 |---|---|
 | `--net` | turn the network on (off by default); in a browser the page's own origin is allowed |
 | `--net-allow ORIGIN` | allow requests to `ORIGIN`, `scheme://host[:port]` (repeatable; implies `--net`) |
-| `--net-policy FILE` | read `allow` and `credential` lines from `FILE` (repeatable; implies `--net`) |
+| `--net-policy FILE` | read `allow`, `credential` and `user-links` lines from `FILE` (repeatable; implies `--net`) |
 | `--credential-store S` | keep credentials across runs in `S` (implies `--net`; not in a browser) |
 | `--credential-env N=V` | credential `N` is the token in environment variable `V`, for this run (repeatable; a policy `credential` line must bind `N`; not in a browser) |
 | `--e2ee-store S` | keep end-to-end encryption keys in `S`, a name or a path, for the `e2ee-*` verbs (§10.8; implies `--net`; not in a browser) |
@@ -10775,13 +10792,18 @@ A policy file holds one directive a line, `#` starting a comment:
 allow https://tx.wtf
 allow https://media.tx.wtf
 credential txwtf https://tx.wtf https://api.tx.wtf   # where credential txwtf may go
+user-links allowlist                                 # the links a user types keep to it too
 ```
 
-Every origin a `credential` line names must also be allowed. A document says it needs the
-network with the capability tokens `net` (the host turned it on), `net.auth` (it keeps
-credentials) and `net.auth.persist` (it keeps them across runs), in `requires:` or with
-`(has? "net")` (§5.7). `ari info` and `arigl info` show the allowlist and where credentials
-are kept.
+Every origin a `credential` line names must also be allowed. A link the user types for the
+shell's main window (§5.31) is fetched past the allowlist, as an address bar's is, with no
+credential; `user-links allowlist` keeps it to the allowlist as everything else is, and
+`user-links any` says the default. A line saying `allowlist` holds over one saying `any`.
+
+A document says it needs the network with the capability tokens `net` (the host turned it on),
+`net.auth` (it keeps credentials) and `net.auth.persist` (it keeps them across runs), in
+`requires:` or with `(has? "net")` (§5.7). `ari info` and `arigl info` show the allowlist and
+where credentials are kept.
 
 **The HTTP cache.** With the network on, the app keeps what it reads over http(s) in a cache
 ([`uri_http_cache.h`](../inc/cvc/ariadne/uri_http_cache.h)), so a large file the document asks

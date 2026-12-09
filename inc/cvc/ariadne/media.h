@@ -95,6 +95,11 @@ struct ImageRequest {
   // 4.12), on its allowlist and with its credential, and is not shared with another principal's
   // widget. "" = the launcher's.
   std::string scope;
+  // docs/roadmap/ARIADNE_SHELL.md 4.14: a link the user typed (the shell's main window): an http(s)
+  // picture fetched past the allowlists, with no credential (net_host.h net_user_link_access),
+  // and never shared with a widget's fetch of the same URI. As any other where the host's policy
+  // keeps the user's links to its allowlist, or the network is off.
+  bool user_link = false;
 };
 
 // An animated picture's frames, fitted to the widget's box like ImageView::image (its first).
@@ -142,9 +147,11 @@ using Fetcher =
 // `auth` on anything but http(s), or with no credential store, is an error. A reply that is not 2xx
 // is an error ("http 404"). An http(s) URI is fetched as `scope`'s principal (ImageRequest::scope):
 // its allowlist holds first, and `auth` names one of its credentials. "" = the launcher's.
+// `user_link`: the user typed it (ImageRequest::user_link): an http(s) URI goes past the
+// allowlists, with no credential, where net_user_link_access gives an access.
 FetchResult fetch_bytes(cvc::app &app, const std::string &uri, const std::string &auth,
                         const std::string &base = std::string(),
-                        const std::string &scope = std::string());
+                        const std::string &scope = std::string(), bool user_link = false);
 
 // The Runtime's cache of pictures by URI. Frame-thread API; its jobs run on the app's background
 // pool (or, in a build without threads, a step per pump()).
