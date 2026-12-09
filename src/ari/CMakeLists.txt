@@ -286,6 +286,12 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
            COMMAND ari test --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/processes_component.ari"
            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  # The dev tools (components/dev/state_inspector.ari, exec_console.ari; VOLROVER-TEXMOL-APPS-ROADMAP
+  # §7.3): the demo's tests, typed seeds from init:, a node shown, and Set refusing text for an int.
+  add_test(NAME ari_dev_tools
+           COMMAND ari test --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/dev_tools.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   # A type: table's rows sorted, paged and cached (components/paged_table.ari): the sort string, rows
   # the document holds turned a page at a time, and the page cache's keys, LRU and expiry
   # (tests/paged_table_component.ari).

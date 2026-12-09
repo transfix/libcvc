@@ -843,6 +843,7 @@ std::string run_scoped_program(cvc::app &app, const std::string &prefix, const s
     // at the cap) AND the run loop (breaks out even when the sole process is blocked, which
     // check_limits can't catch).
     se::execute_options opts;
+    opts.name = "init"; // SDK-9: (ps) names it
     opts.env = env;
     opts.max_steps = max_steps;
     opts.max_time = max_seconds;
@@ -917,6 +918,8 @@ constexpr const char *kReadLaneBuiltins[] = {
     // state-json writes its document as sliced data steps, under the allocation limit)
     "state-get", "state-exists", "state-children", "state-data-get", "state-json",
     "state-root-path", "state-has-expiry", "state-is-expired",
+    // SDK-8: one level of names, and a node's record (the state inspector's reads)
+    "state-child-names", "state-info",
     // JSON text to values and back: pure, sliced data steps under the allocation limit
     "json-parse", "json-encode",
     // the wall clock (a post's "2h ago"): one read, nothing written
@@ -1461,8 +1464,8 @@ private:
                   return inner(args);
                 })));
     };
-    for (const char *name :
-         {"state-get", "state-exists", "state-children", "state-data-get", "state-json"})
+    for (const char *name : {"state-get", "state-exists", "state-children", "state-data-get",
+                             "state-json", "state-child-names", "state-info"})
       wrap(name, false);
     for (const char *name : {"time-now", "state-is-expired", "state-has-expiry"})
       wrap(name, true);
@@ -3128,6 +3131,7 @@ struct Runtime::Impl {
     std::unique_ptr<std::optional<Widget>> inst; // Instances, TableRows: the instance drawn now
     std::vector<std::string> keys;    // Instances: the children's names (repeat: {children: key})
     std::string path, path2;          // Container: tracks, columns; Node(Window): its open path
+    std::string fit_path;             // Container: a table that fills its window, tree.<id>.fit
     const MenuEvent *outer = nullptr; // ContextMenu: the menu event it took the place of
     // Children: these in place of w's children (what a contributes: adds, ARIADNE_SHELL.md 4.7)
     const std::vector<Widget> *list = nullptr;
@@ -4541,6 +4545,11 @@ void Runtime::Impl::step_walk() {
         if (!cur.empty())
           write<std::string>(app, f.path2, format_tracks(cur));
       }
+      // A table that fills its window: how many rows fit it, for the document's page (the write
+      // fires its observers only when the count changes).
+      if (!f.fit_path.empty())
+        if (const int fit = b.grid_fit_rows(); fit >= 0)
+          write<int>(app, f.fit_path, fit);
     }
     if (f.scoped)
       scope_stack.pop_back();
@@ -4897,6 +4906,8 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   after.w = &w;
   after.grid = true;
   after.path2 = std::move(columns_path);
+  if (w.layout.fill)
+    after.fit_path = resolve("tree." + id + ".fit");
   walk_.push_back(std::move(after));
   WalkFrame rows; // first: the rows
   rows.op = WalkFrame::Op::TableRows;
@@ -14962,6 +14973,43 @@ void Runtime::Impl::finish_save(const SaveJob &job, const SaveOutcome &o) {
     job.done(o);
 }
 
+namespace {
+// A program's process name, as (ps) and the Processes window show it (SDK-9): its lane, then for a
+// handler the start of its program on one line, whitespace collapsed, at most 48 bytes cut at a
+// character's start ("action (processes-kill \"procs\" 3)").
+std::string program_process_name(const std::string &lane, const std::string &program) {
+  constexpr std::size_t kMax = 48;
+  std::string text;
+  bool space = false;
+  for (const char c : program) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      space = !text.empty();
+      continue;
+    }
+    if (space)
+      text += ' ';
+    space = false;
+    text += c;
+  }
+  if (text.size() > kMax) {
+    std::size_t cut = kMax;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80)
+      --cut; // not inside a UTF-8 sequence
+    text = text.substr(0, cut) + "...";
+  }
+  return text.empty() ? lane : lane + " " + text;
+}
+
+// A resident's process name: on_<what its channel delivers> ("<owner>#tick@<mount>" is on_tick).
+std::string resident_process_name(const std::string &channel) {
+  const std::size_t hash = channel.rfind('#');
+  std::string kind = hash == std::string::npos ? channel : channel.substr(hash + 1);
+  if (const std::size_t at = kind.find('@'); at != std::string::npos)
+    kind.resize(at);
+  return "on_" + kind;
+}
+} // namespace
+
 cvc::state_exec::spawn_setup
 Runtime::Impl::spawn_child(const cvc::state_exec::intrinsics_context &parent,
                            std::shared_ptr<const NotifyScope> notify,
@@ -15065,6 +15113,7 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     se::execute_options opts;
     opts.env = ac->env;
     opts.owner = owner_; // so ~Impl's kill_owner reaps exactly this document's processes
+    opts.name = program_process_name("action", script); // SDK-9: (ps) names it
     own_scope(opts, *ac);
     opts.max_steps = action_max_steps(root);
     opts.max_time = action_max_time(root);
@@ -15389,6 +15438,7 @@ void Runtime::Impl::ensure_resident(const std::string &channel, const std::strin
     se::execute_options opts;
     opts.env = ac->env;
     opts.owner = owner_; // reaped by ~Impl's kill_owner(owner_) on teardown
+    opts.name = resident_process_name(channel); // SDK-9: on_tick, on_key ...
     own_scope(opts, *ac);
     opts.max_steps = 0;  // unlimited total — a resident loops forever (see above)
     opts.max_time = 0.0; // unlimited TOTAL run-time; the per-STEP cap below is the hang backstop

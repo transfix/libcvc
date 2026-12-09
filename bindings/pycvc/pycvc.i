@@ -1605,6 +1605,7 @@ class AsyncStateObserver(state_observer):
 #include <cvc/state/state_exec/heap.h>
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/parser.h>
+#include <cvc/state/state_exec/state_inspect.h> // SDK-8: state_info, state_set_typed
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/resource_policy.h>
 #include <cvc/state/state_exec/scheduler.h>
@@ -4626,6 +4627,38 @@ const size_t kJsonMaxDepth = 512;
 const size_t kJsonMaxIndent = 10;
 std::unique_ptr<data_job> make_json_parse_job(std::string text);
 std::unique_ptr<data_job> make_json_encode_job(value_t v, size_t indent = 0);
+// (parse text) as a job: DSL text as code; a syntax error raises pycvc.parse_error.
+std::unique_ptr<data_job> make_parse_job(std::string text);
+
+// ── The state inspector's reads and write-back (SDK-8, state_inspect.h) ──
+// The DSL's (state-info PATH) and (state-set-typed PATH TEXT [TYPE]), on a pycvc.State (the app's
+// root is pycvc.State.instance(app)): state_info is a dict, or None when there is no node at the
+// path. Text that is not of the node's type raises ValueError, a read-only node PermissionError;
+// neither writes. state::childNames() is the one-level listing (pycvc.State.childNames,
+// state_children).
+%exception state_set_typed {
+  try {
+    $action
+  } catch (const cvc::read_only_error &e) {
+    PyErr_SetString(PyExc_PermissionError, e.what());
+    SWIG_fail;
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%exception typed_value_text {
+  try {
+    $action
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  }
+}
+value_t state_info(cvc::state &root, const std::string &path);
+std::string typed_value_text(const std::string &type, const std::string &text);
+std::string state_set_typed(cvc::state &root, const std::string &path, const std::string &text,
+                            const std::string &as_type = std::string());
 
 // ── stdlib_registry (stdlib.h) ──
 // A new registry holds the built-in modules; no registry is shared. register_function takes a

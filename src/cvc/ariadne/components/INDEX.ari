@@ -43,7 +43,7 @@ collections:
     for: "molecules: arimol's windows, starting with the molecule view of a `type: molecule` node (style, colouring, chains, the atom a pick landed on)"
   - collection: dev
     index: dev/INDEX.ari
-    for: "tools for working on a document: the running programs and a Python console"
+    for: "tools for working on a document: the running programs, a Python console, the state inspector and the exec console"
   - collection: params
     index: params/INDEX.ari
     for: "a panel for each cvc::param_table, generated from the table: a port's window starts from one (its INDEX.ari is generated too)"
