@@ -18,6 +18,8 @@
 // registry resolves ids, and a world made from a spec has a stable digest and refuses inputs that
 // are missing or are not the spec's.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -72,7 +74,7 @@ void set_env(const char *name, const char *value) {
 }
 
 fs::path temp_file(const std::string &name, const std::string &bytes) {
-  const fs::path p = fs::temp_directory_path() / ("world_spec_test_" + name);
+  const fs::path p = cvc_test::process_temp_path("world_spec_test_" + name);
   std::ofstream(p, std::ios::binary) << bytes;
   return p;
 }
@@ -215,7 +217,8 @@ TEST(WorldSpec, TheRegistryResolvesIdsAndPrefixes) {
   generated_world_params q = small_params();
   q.seed = 8;
   r.add(world_spec_of(q));
-  const fs::path f = fs::temp_directory_path() / "world_spec_test_registry.jsonl";
+  cvc_test::TempFiles files;
+  const fs::path f = files.add("world_spec_test_registry.jsonl");
   r.save_jsonl(f.string());
   world_registry again;
   EXPECT_EQ(again.load_jsonl(f.string()), 2u);

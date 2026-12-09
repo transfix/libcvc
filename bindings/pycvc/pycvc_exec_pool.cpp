@@ -1,5 +1,6 @@
 // pycvc_exec_pool.cpp — pycvc.ExecPool (pycvc_exec_pool.h): pooled Execs, each an Exec in group
-// mode (pycvc_exec.cpp), run in fork-join batches on the app's exec_pool (S1.12, S1-Q5).
+// mode (pycvc_exec.cpp), run in fork-join batches on the app's exec_pool (S1.12, S1-Q5), or in
+// continuous ones (mode="continuous", S2-Q6's follow-up).
 
 // clang-format off
 #include <Python.h>
@@ -11,6 +12,7 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cvc/core/app.h>
 #include <cvc/core/exec_pool.h>
 #include <cvc/state/state_exec/async_scheduler.h> // kernel_runs_here
@@ -22,6 +24,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -52,6 +55,33 @@ std::optional<unsigned> optional_count(PyObject *o, long long min, const char *w
   return static_cast<unsigned>(v);
 }
 
+// `mode` as ExecPool takes it: true for "continuous", false for "fork_join" or None (or no
+// argument). Anything else is a ValueError (std::invalid_argument).
+bool continuous_mode(PyObject *o) {
+  if (o == nullptr || o == Py_None)
+    return false;
+  const char *s = PyUnicode_Check(o) ? PyUnicode_AsUTF8(o) : nullptr;
+  if (s == nullptr)
+    PyErr_Clear();
+  else if (std::string_view(s) == "fork_join")
+    return false;
+  else if (std::string_view(s) == "continuous")
+    return true;
+  throw std::invalid_argument("pycvc.ExecPool: mode must be None, \"fork_join\" or \"continuous\"");
+}
+
+// CVC_PYCVC_TEST_POOL_BEAT_MS, for the continuous cases of test_pycvc_exec_pool.py only: a
+// continuous batch's beat and look cap (batch_control), in milliseconds, read when the pool is
+// made. 0 when unset or not a positive number.
+long test_pool_beat_ms() {
+  const char *v = std::getenv("CVC_PYCVC_TEST_POOL_BEAT_MS");
+  if (v == nullptr)
+    return 0;
+  char *end = nullptr;
+  const long ms = std::strtol(v, &end, 10);
+  return end != v && *end == '\0' && ms > 0 ? ms : 0;
+}
+
 } // namespace
 
 struct ExecPool::ExecPoolImpl {
@@ -59,6 +89,8 @@ struct ExecPool::ExecPoolImpl {
   cvc::exec_pool *pool = nullptr;
   std::string prefix; // the one its pooled Execs are chrooted under (the default's pick)
   bool fresh_env = false;
+  // mode="continuous": its batches attach their groups (Exec::run_batch_continuous).
+  bool continuous = false;
   // The pooled Execs; empty once closed. Destroyed with the GIL held (~Exec releases it while
   // its kernels finish).
   std::vector<std::unique_ptr<Exec>> execs;
@@ -103,7 +135,7 @@ struct ExecPool::ExecPoolImpl {
 
 ExecPool::ExecPool(const std::shared_ptr<cvc::app> &app, PyObject *threads, PyObject *size,
                    const std::string &prefix, bool fresh_env, double idle_timeout,
-                   PyObject *spawn_groups) {
+                   PyObject *spawn_groups, PyObject *mode) {
   if (!app)
     throw std::runtime_error("pycvc.ExecPool: null app handle");
   if (!(idle_timeout >= 0.0)) // NaN too
@@ -111,6 +143,7 @@ ExecPool::ExecPool(const std::shared_ptr<cvc::app> &app, PyObject *threads, PyOb
         "pycvc.ExecPool: idle_timeout must be a number of seconds, 0 or more");
   if (prefix.empty())
     throw std::invalid_argument("pycvc.ExecPool: prefix must not be empty");
+  const bool continuous = continuous_mode(mode); // before any group (and its prefix) is made
   // One prefix per live pool of the app (R2b S-M2): its pooled Execs' chroots are their groups'
   // channel prefixes, and of equal prefixes the first registered is the home, so a second pool's
   // own channels would wait in the first's groups (its tags and state keys would collide too). The
@@ -136,6 +169,9 @@ ExecPool::ExecPool(const std::shared_ptr<cvc::app> &app, PyObject *threads, PyOb
   if (want_spawns > static_cast<unsigned>(std::numeric_limits<int>::max()))
     throw std::invalid_argument("pycvc.ExecPool: spawn_groups must be None or an int, 0 or more");
   impl->fresh_env = fresh_env;
+  impl->continuous = continuous;
+  if (const long beat_ms = test_pool_beat_ms(); beat_ms > 0)
+    impl->batch.beat = impl->batch.look_cap = static_cast<double>(beat_ms) / 1000.0;
   // The app's one pool (S1-Q5): the first caller that builds it sets its size.
   if (want_threads) {
     cvc::pool_options opts;
@@ -194,7 +230,9 @@ PyObject *ExecPool::run_all(PyObject *programs) {
       PyThreadState *ts;
       ~gil_back() { PyEval_RestoreThread(ts); }
     } restore{ts};
-    out = Exec::run_batch(*p.pool, execs, sources, p.fresh_env, p.batch, *p.app);
+    out = p.continuous
+              ? Exec::run_batch_continuous(*p.pool, execs, sources, p.fresh_env, p.batch, *p.app)
+              : Exec::run_batch(*p.pool, execs, sources, p.fresh_env, p.batch, *p.app);
   }
   // The first failing program's error, in program order, once every program has ended.
   for (Exec::batch_outcome &o : out)
@@ -228,8 +266,11 @@ std::string ExecPool::run(const std::string &program) {
       PyThreadState *ts;
       ~gil_back() { PyEval_RestoreThread(ts); }
     } restore{ts};
-    out = Exec::run_batch(*p.pool, std::span<Exec *const>(&first, 1),
-                          std::span<const std::string>(&program, 1), p.fresh_env, p.batch, *p.app);
+    const std::span<Exec *const> execs(&first, 1);
+    const std::span<const std::string> sources(&program, 1);
+    out = p.continuous
+              ? Exec::run_batch_continuous(*p.pool, execs, sources, p.fresh_env, p.batch, *p.app)
+              : Exec::run_batch(*p.pool, execs, sources, p.fresh_env, p.batch, *p.app);
   }
   if (out.front().error)
     std::rethrow_exception(out.front().error);
@@ -256,6 +297,8 @@ unsigned ExecPool::threads() const { return impl_->pool->threads(); }
 
 std::string ExecPool::prefix() const { return impl_->prefix; }
 
+std::string ExecPool::mode() const { return impl_->continuous ? "continuous" : "fork_join"; }
+
 std::optional<cvc::state_exec::published_process> ExecPool::published(int pid) const {
   return impl_->pool->info(pid);
 }
@@ -272,7 +315,8 @@ PyObject *ExecPool::stats() const {
     return ok;
   };
   if (!put("batch_waits", b.waits.load(std::memory_order_relaxed)) ||
-      !put("batch_wait_timeouts", b.wait_timeouts.load(std::memory_order_relaxed))) {
+      !put("batch_wait_timeouts", b.wait_timeouts.load(std::memory_order_relaxed)) ||
+      !put("host_waits", b.host_waits.load(std::memory_order_relaxed))) {
     Py_DECREF(d);
     return nullptr;
   }
@@ -303,6 +347,26 @@ void ExecPool::close() {
       // is taken back.
       p.batch.closing.store(true, std::memory_order_release);
       p.batch.wake.notify();
+      // A continuous batch waits in exec_pool::wait_for_work, which a post does not end: a query
+      // posted to each pooled group runs in the group's next pump (a worker's; at threads=0 the
+      // post itself queues the group for the batch's thread) and queues a host entry for the
+      // batch's thread, which wakes it, while the batch has its groups attached.
+      if (p.continuous)
+        for (const std::unique_ptr<Exec> &e : p.execs) {
+          cvc::state_exec::exec_group &g = e->group();
+          cvc::state_exec::control_cmd cmd;
+          cmd.what = cvc::state_exec::control_cmd::kind::query;
+          cmd.query = [pool = p.pool, &g,
+                       attached = p.batch.attached](cvc::state_exec::scheduler_base &) {
+            if (!attached->load(std::memory_order_acquire))
+              return;
+            try {
+              pool->run_on_host(g, [] {});
+            } catch (...) {
+            }
+          };
+          (void)g.sched().post_control(-1, std::move(cmd));
+        }
       struct gil_released_until_unlocked {
         std::unique_lock<std::mutex> &lock;
         PyThreadState *ts = PyEval_SaveThread();

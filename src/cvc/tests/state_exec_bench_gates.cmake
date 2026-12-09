@@ -27,7 +27,11 @@
 #     through the router, take the steps the same children take spawned with `spawn` in the
 #     parent's group (a spawn entry adds no step to a child; S3.md section 6), at threads 0 (t=1),
 #     where every group is pumped on the caller, and with a worker (t=2), where the children run
-#     on two threads: which thread steps a child, and when, changes no program's steps.
+#     on two threads: which thread steps a child, and when, changes no program's steps. The smoke
+#     sweep takes shape, force_process_move and pump_steps too, and pairs within them. Its forced
+#     points (t=2, pumps of 256 steps, so the children live past their groups' 10th pumps) fail
+#     their checks unless a child moved, so the pin also holds S3c's exit for this program: a
+#     forced move adds no step.
 #
 # Run by CTest as
 #   cmake -DBENCH=<state_exec_bench> -DPYTHON=<python3> -DRUNNER=<tools/bench/state_exec_bench.py>
@@ -141,7 +145,8 @@ gate_step("compare mt.cross_group_msg span=one:cross steps_total unchanged"
 # Isolated children take the steps plain ones do, point by point, at t=1 and t=2 (paired on
 # spawn: an isolated point that failed its checks, a set that refused or a spawn-isolated that fell
 # back to the parent's group included, fails the pin): neither a spawn entry nor a routed message
-# adds a step.
+# adds a step, and nor does a forced process move (an isolated forced point whose children moved
+# nothing fails its checks, so fails the pin too).
 gate_step("compare mt.isolated_spawn spawn=plain:isolated steps_total unchanged"
   "${PYTHON}" -I "${RUNNER}" compare "${ISOLATED_RUN}" "${ISOLATED_RUN}"
   --pair spawn=plain:isolated --metric steps_total --threshold 0 --fail-on-change)

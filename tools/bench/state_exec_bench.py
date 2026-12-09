@@ -47,11 +47,12 @@ the same exit statuses. A scenario in GATE_GUARDS has its gate judge only points
 it: mt.ariadne_docs' points with documents outside `any` groups of their own fail as vacuous,
 points that can wake no helper are n/a (a gate with nothing but n/a fails), and the run's heavy
 points must show a worker pumping (the control); mt.groups' speedup gates judge even groups only
-(shape=uneven is n/a), and mt.groups.move's points where force_move added no move fail as vacuous;
-mt.cross_group_msg's wake gate judges one pair's pingpong across groups only (other points are n/a),
-and its points that timed no receipt fail as vacuous; mt.isolated_spawn's gate judges spawn=isolated
-only, and its points whose children ran on fewer than two threads, or did under 1 ms of work each,
-fail as vacuous.
+(shape=uneven is n/a), and mt.groups.move's points where force_move added no move fail as vacuous
+(its process moves, heap above 0, are n/a); mt.cross_group_msg's wake gate judges one pair's
+pingpong across groups only (other points are n/a), and its points that timed no receipt fail as
+vacuous; mt.isolated_spawn's gate judges spawn=isolated with even children, no forced moves and
+the slice's pumps only, and its points whose children ran on fewer than two threads, or did under
+1 ms of work each, fail as vacuous.
 
 Standard library only.
 """
@@ -129,9 +130,15 @@ def load(path):
 # there (spin, the bare scheduler's loop), so its new value, group, needs no default. Stage S added
 # slice_steps (sched.single.*'s and limits.*'s async points): 1 is the loop every point ran before.
 # Stage 2a added mt.groups' pump (fork_join, Stage 1's pump_all rounds; continuous, attached groups)
-# and shape (even, every group alike; uneven, S2-Q6's evidence point).
+# and shape (even, every group alike; uneven, S2-Q6's evidence point). Stage 3's S3c added
+# mt.groups.move's heap (0, its group moves; above 0, a process's moves at that heap size) and
+# mt.isolated_spawn's shape (even; uneven, one child in four doing 8 times the work),
+# force_process_move (off; on, pool_options::force_process_move's forced process moves) and
+# pump_steps (slice, kGroupSlice's pumps; a number N, pumps of N steps, which forced points take so
+# their children live past their groups' 10th pumps).
 IMPLICIT_DEFAULTS = {"policy": "rr", "locks": "none", "chroot": "0", "writes": "none",
-                     "base": "own", "slice_steps": "1", "pump": "fork_join", "shape": "even"}
+                     "base": "own", "slice_steps": "1", "pump": "fork_join", "shape": "even",
+                     "heap": "0", "force_process_move": "off", "pump_steps": "slice"}
 
 
 def param(r, name):
@@ -427,7 +434,8 @@ def parse_pair(text):
 #   is S2-Q6's evidence, recorded and never gated: the heavy group bounds its speedup.
 # mt.groups.move's move cost (S2a: under 5 us a move): a point where force_move added no move
 # (extra.moves 0: no other worker to move to, or CVC_EXEC_FORCE_MOVE set for both pools) has no
-# cost to judge, and fails as vacuous.
+# cost to judge, and fails as vacuous. Its process moves (heap above 0, S3c) are recorded, not
+# gated: they are n/a.
 # mt.cross_group_msg's wake latency (S2b: p50 under 50 us across groups): judged on one pair's
 # pingpong across two groups (pattern=pingpong span=cross k=1); one group's points (the router
 # off), fan-out, broadcast and several pairs (whose receipts queue behind the others' on t
@@ -439,6 +447,9 @@ def parse_pair(text):
 # threads, or every child in one group) showed no parallelism to compare, and fails as vacuous; so
 # does one whose children did under 1 ms of work each on one thread (extra.child_ns below 10^6 ns:
 # the gate is stated for children of at least 1 ms, whose spawn costs little beside their work).
+# S3c's uneven children and forced moves (shape=uneven, force_process_move=on: S3-Q9's evidence
+# for a rebalancer), and the pumps of N steps forced points take (pump_steps=N, with their unforced
+# twins), are recorded, not gated: they are n/a.
 GATE_GUARDS = {
     "mt.ariadne_docs": {
         "metrics": ("extra.helper_wakes", "extra.wakes_per_frame", "extra.worker_pumps"),
@@ -452,6 +463,7 @@ GATE_GUARDS = {
     },
     "mt.groups.move": {
         "metrics": ("extra.ns_per_move",),
+        "applies": {"heap": "0"},
         "vacuous": (("extra.moves", 1),),
     },
     "mt.cross_group_msg": {
@@ -461,7 +473,8 @@ GATE_GUARDS = {
     },
     "mt.isolated_spawn": {
         "metrics": ("extra.of_groups",),
-        "applies": {"spawn": "isolated"},
+        "applies": {"spawn": "isolated", "shape": "even", "force_process_move": "off",
+                    "pump_steps": "slice"},
         "vacuous": (("extra.threads_seen", 2), ("extra.child_ns", 1000000)),
     },
 }

@@ -87,6 +87,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread> // SH17c finish_signals waits a moment between drains
 #include <unordered_map>
 #include <unordered_set>
 #include <utility> // exchange
@@ -842,6 +843,7 @@ std::string run_scoped_program(cvc::app &app, const std::string &prefix, const s
     // at the cap) AND the run loop (breaks out even when the sole process is blocked, which
     // check_limits can't catch).
     se::execute_options opts;
+    opts.name = "init"; // SDK-9: (ps) names it
     opts.env = env;
     opts.max_steps = max_steps;
     opts.max_time = max_seconds;
@@ -916,6 +918,8 @@ constexpr const char *kReadLaneBuiltins[] = {
     // state-json writes its document as sliced data steps, under the allocation limit)
     "state-get", "state-exists", "state-children", "state-data-get", "state-json",
     "state-root-path", "state-has-expiry", "state-is-expired",
+    // SDK-8: one level of names, and a node's record (the state inspector's reads)
+    "state-child-names", "state-info",
     // JSON text to values and back: pure, sliced data steps under the allocation limit
     "json-parse", "json-encode",
     // the wall clock (a post's "2h ago"): one read, nothing written
@@ -1460,8 +1464,8 @@ private:
                   return inner(args);
                 })));
     };
-    for (const char *name :
-         {"state-get", "state-exists", "state-children", "state-data-get", "state-json"})
+    for (const char *name : {"state-get", "state-exists", "state-children", "state-data-get",
+                             "state-json", "state-child-names", "state-info"})
       wrap(name, false);
     for (const char *name : {"time-now", "state-is-expired", "state-has-expiry"})
       wrap(name, true);
@@ -2338,6 +2342,30 @@ struct Runtime::Impl {
   // that becomes maximized comes to the front.
   std::set<std::string> maximized_shown, maximized_now;
   void autofocus(const Widget &inst, const std::string *key); // key: a repeat instance's
+  // §5.10 Enter in a form. Each window and group open on the walk, innermost last. Enter in a
+  // one-line text field marks the innermost one; its first `default: true` button, drawn before or
+  // after the field, then presses. One with none passes the Enter out to the group around it, up
+  // to a window, a mount or the root, where an unclaimed Enter ends.
+  struct EnterScope {
+    bool boundary = false;    // a window, a mount or the root: an Enter goes no further out
+    bool dis = false;         // it, or something around it, is disabled
+    bool pending = false;     // Enter in a field inside it, and no default met yet
+    bool has_default = false; // its first default button, drawn this walk:
+    bool default_dis = false; // ... disabled, so the Enter does nothing
+    QueuedAction press;       // ... its on:, in the button's scope
+  };
+  std::vector<EnterScope> enter_scopes_;
+  void push_enter_scope(bool boundary, bool dis) {
+    EnterScope e;
+    e.boundary = boundary;
+    e.dis = dis || (!enter_scopes_.empty() && enter_scopes_.back().dis);
+    enter_scopes_.push_back(std::move(e));
+  }
+  void pop_enter_scope();
+  void enter_pressed(); // a field's Enter, in the innermost scope
+  void default_button_drawn(const Widget &w, bool dis);
+  // Presses the scope's default when it has a pending Enter and a default.
+  void settle_enter(EnterScope &e);
   // §3: last successful repeat-count per expression. A reactive repeat-count eval fail-safes to 0
   // on a transient per-frame budget exhaustion (reactive eval is slow in wasm, and video decode can
   // eat the frame); collapsing a repeated list — the conference roster, the per-peer camera windows
@@ -3127,6 +3155,7 @@ struct Runtime::Impl {
     std::unique_ptr<std::optional<Widget>> inst; // Instances, TableRows: the instance drawn now
     std::vector<std::string> keys;    // Instances: the children's names (repeat: {children: key})
     std::string path, path2;          // Container: tracks, columns; Node(Window): its open path
+    std::string fit_path;             // Container: a table that fills its window, tree.<id>.fit
     const MenuEvent *outer = nullptr; // ContextMenu: the menu event it took the place of
     // Children: these in place of w's children (what a contributes: adds, ARIADNE_SHELL.md 4.7)
     const std::vector<Widget> *list = nullptr;
@@ -3372,6 +3401,7 @@ struct Runtime::Impl {
     struct Pending {
       std::string kind, scope, script;
       std::function<void(const std::string &)> done;
+      bool signal = false; // a handler of a signal passed on to it (SH7): finish_signals waits
     };
     std::map<std::int64_t, Pending> pending;
     // Its init:'s start, until it ends or 5 s pass: its windows wait as starting (4.3).
@@ -3383,8 +3413,12 @@ struct Runtime::Impl {
       std::int64_t id = 0;
       std::string verb;
       std::shared_ptr<ProgramContext> ctx;
+      std::vector<std::string> files; // the picked files it names (file-forget lets one go)
     };
     std::map<int, Call> calls;
+    // SH17c-3 the picked files it was given (handles, file:N): the only ones its calls may name,
+    // let go when the process stops (4.5).
+    std::set<std::string> files;
     std::int64_t frame = 0;
     std::map<std::string, Runtime::MountBudget> budgets; // as last sent, by mount scope
     std::map<std::string, std::uint64_t> bytes; // its processes' memory, by mount, its last ack's
@@ -4206,6 +4240,7 @@ template <class Start> void Runtime::Impl::run_walk(Start &&start) {
   const std::size_t base = walk_.size();
   const std::size_t scopes = scope_stack.size();
   const std::size_t functions = fn_stack.size();
+  const std::size_t enters = enter_scopes_.size();
   const Widget *const repeat = emitting_repeat_;
   const int instance = emitting_instance_;
   const std::string key = emitting_key_;
@@ -4217,6 +4252,7 @@ template <class Start> void Runtime::Impl::run_walk(Start &&start) {
     walk_.resize(base);
     scope_stack.resize(scopes);
     fn_stack.resize(functions);
+    enter_scopes_.resize(enters);
     emitting_repeat_ = repeat;
     emitting_instance_ = instance;
     emitting_key_ = key;
@@ -4535,6 +4571,11 @@ void Runtime::Impl::step_walk() {
         if (!cur.empty())
           write<std::string>(app, f.path2, format_tracks(cur));
       }
+      // A table that fills its window: how many rows fit it, for the document's page (the write
+      // fires its observers only when the count changes).
+      if (!f.fit_path.empty())
+        if (const int fit = b.grid_fit_rows(); fit >= 0)
+          write<int>(app, f.fit_path, fit);
     }
     if (f.scoped)
       scope_stack.pop_back();
@@ -4891,6 +4932,8 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   after.w = &w;
   after.grid = true;
   after.path2 = std::move(columns_path);
+  if (w.layout.fill)
+    after.fit_path = resolve("tree." + id + ".fit");
   walk_.push_back(std::move(after));
   WalkFrame rows; // first: the rows
   rows.op = WalkFrame::Op::TableRows;
@@ -5064,6 +5107,57 @@ void Runtime::Impl::autofocus(const Widget &inst, const std::string *instance) {
   if (!autofocus_shown.count(key))
     backend->focus_next_widget();
   autofocus_now.insert(std::move(key));
+}
+
+// §5.10 Enter in a form. A scope's end hands an Enter its own default did not take to the group
+// around it; a window, a mount and the root keep it, and it ends there unanswered.
+void Runtime::Impl::pop_enter_scope() {
+  if (enter_scopes_.empty())
+    return;
+  EnterScope done = std::move(enter_scopes_.back());
+  enter_scopes_.pop_back();
+  if (!done.pending || done.boundary || enter_scopes_.empty())
+    return;
+  EnterScope &out = enter_scopes_.back();
+  out.pending = true;
+  settle_enter(out);
+}
+
+void Runtime::Impl::enter_pressed() {
+  if (enter_scopes_.empty())
+    return;
+  EnterScope &e = enter_scopes_.back();
+  e.pending = true;
+  settle_enter(e); // its default was drawn before the field: it presses now
+}
+
+// The button is the first default of every scope around it that has none yet. A scope waiting on
+// an Enter presses it, the innermost first; it presses once a walk however many wait.
+void Runtime::Impl::default_button_drawn(const Widget &w, bool dis) {
+  if (enter_scopes_.empty() || w.on.empty())
+    return;
+  QueuedAction press{w.on, current_prefix()}; // as enqueue() takes it
+  press.functions = current_functions();
+  if (menu_event)
+    press.event_values = menu_event->fields;
+  const bool off = dis || enter_scopes_.back().dis;
+  for (auto it = enter_scopes_.rbegin(); it != enter_scopes_.rend(); ++it) {
+    if (it->has_default)
+      continue;
+    it->has_default = true;
+    it->default_dis = off;
+    it->press = press;
+  }
+  for (auto it = enter_scopes_.rbegin(); it != enter_scopes_.rend(); ++it)
+    settle_enter(*it);
+}
+
+void Runtime::Impl::settle_enter(EnterScope &e) {
+  if (!e.pending || !e.has_default)
+    return;
+  e.pending = false;
+  if (!e.default_dis) // a disabled default takes the Enter and does nothing, as it takes a click
+    queued_events.push_back(e.press);
 }
 
 void Runtime::Impl::emit(const Widget &w) {
@@ -5461,6 +5555,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
       after.path = open_path;
       after.backdrop = open_backdrop(w, /*window=*/true); // §5.12
       walk_.push_back(std::move(after));
+      push_enter_scope(/*boundary=*/true, dis); // §5.10 its fields' Enter stops at it
       emit_container(w); // §3.0.3b: the window body honours w.layout
       return;
     }
@@ -5500,6 +5595,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
     after.count = clicks_fired;
     after.backdrop = open_backdrop(w, /*window=*/false, cell); // §5.12, §5.26
     walk_.push_back(std::move(after));
+    // §5.10 a form of its own; the root and a mount (a loaded document) keep their Enter inside
+    push_enter_scope(&w == &root || !w.scope.empty(), dis);
     emit_container(w); // §3.0.3b: a group honours w.layout (grid / vertical)
     return;
   }
@@ -5874,6 +5971,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
       if (!w.on.empty()) // send-on-commit (e.g. a chat box's Enter) — fire AFTER the write so the
         enqueue(w.on);   // handler sees the committed value in state
     }
+    if (e.entered && !dis)
+      enter_pressed(); // §5.10 after its own on:, the form's default button
     break;
   }
 
@@ -5944,6 +6043,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
       if (!w.on.empty())
         enqueue(w.on);
     }
+    if (e.entered && !dis)
+      enter_pressed(); // §5.10
     break;
   }
 
@@ -6057,6 +6158,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
       enqueue(w.on);
       ++clicks_fired; // the click is the button's, not a group's around it (§4.6)
     }
+    if (w.default_button)
+      default_button_drawn(w, dis); // §5.10 Enter in its form's fields presses it
     break;
   }
 
@@ -6224,6 +6327,7 @@ void Runtime::Impl::leave_node(WalkFrame &f) {
         return;
       }
     }
+    pop_enter_scope();
     b.pop_id();
     b.end_window();
     if (w.closable)
@@ -6244,6 +6348,7 @@ void Runtime::Impl::leave_node(WalkFrame &f) {
         return;
       }
     }
+    pop_enter_scope();
     inner_click = f.flag;
     if (!w.id.empty())
       b.pop_id();
@@ -6384,6 +6489,9 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   rq.h = w.img_h > 0 ? std::max(1, static_cast<int>(std::lround(w.img_h * rq.w / draw_w))) : 0;
   rq.fit = w.img_fit;
   rq.shape = w.img_shape;
+  // At the display's scale: twice the box was four times the pixels a 1x screen shows, and a large
+  // window of phone photos passed the cache's cap (2026-12-06).
+  rq.scale = media::raster_scale(backend->display_scale());
   media::ImageView v;
   std::string name = media_picture(rq, v);
   // §5.11 max_aspect: a picture whose shape is past it (a long screenshot, a banner a few px tall)
@@ -7352,6 +7460,7 @@ void Runtime::Impl::render() {
   emit_path.clear();
   scope_stack.clear(); // §12: start every frame at the document scope (run_walk keeps it balanced;
                        // this is belt-and-suspenders so one bad frame can't leak into the next)
+  enter_scopes_.clear(); // §5.10 likewise
   windows_menu_drawn = false;
   apps_drawn = false;
   apps_placed_.clear();
@@ -8517,7 +8626,8 @@ void Runtime::Impl::quit_app(const std::string &scope) {
 }
 
 // §5.25 Restart: Quit, then a full reset. Its state is dropped, its notifications too, and it
-// starts again as when it was first loaded: its holes planted, its state: written (§5.3), its init:
+// starts again as when it was first loaded: its holes planted, its command line and keys' defaults
+// published (ARIADNE_SHELL.md 4.6), its data: linked (4.3), its state: written (§5.3), its init:
 // run, its on_tick: started.
 void Runtime::Impl::restart_app(const std::string &scope) {
   quit_app(scope);
@@ -8529,9 +8639,15 @@ void Runtime::Impl::restart_app(const std::string &scope) {
       cvc::state::instance(app)(scope.substr(0, dot)).removeChild(scope.substr(dot + 1));
   } catch (const std::exception &) {
   }
-  for (std::set<std::string> *done : {&wired_mounts, &ran_inits})
+  // What the walk writes under a mount once, before its init: (emit_container), it writes again
+  // now that its subtree went: for it and every load: inside it.
+  for (std::set<std::string> *done : {&wired_mounts, &ran_inits, &prepared_mounts_, &data_bound_})
     for (auto it = done->begin(); it != done->end();)
       it = path_under(*it, scope) ? done->erase(it) : std::next(it);
+  // A mounts: entry's command line is published as it opens (open_mount), not by the walk: again
+  // here, before the walk runs its init: again.
+  if (const auto s = mount_slots_.find(scope); s != mount_slots_.end() && s->second.wrapper)
+    publish_command_line(scope, *s->second.wrapper);
   clear_settings_holes(scope); // ARIADNE_SHELL.md 4.8 its subtree went: planted again as it draws
   cvc::notify_clear_under(app, scope);
   quit_apps.erase(scope);
@@ -9444,7 +9560,6 @@ void Runtime::Impl::feed_replica(const std::string &sub, MountSlot &slot) {
 // tree's other writes are applied (this thread), so a write that came before the frame is drawn
 // in it. The first refusal is posted once.
 void Runtime::Impl::apply_sandboxes() {
-  take_programs(); // SH17c what their programs sent: calls, ends, acks, rows
   for (auto &[sub, slot] : mount_slots_) {
     if (!slot.replica)
       continue;
@@ -9458,6 +9573,9 @@ void Runtime::Impl::apply_sandboxes() {
       cvc::notify(app, std::move(n));
     }
   }
+  // SH17c then what their programs sent: calls, ends, acks, rows. A program's writes came before
+  // its end, so they are in the tree when its caller is told it ended, as in process.
+  take_programs();
 }
 
 // At the drain's end, once this frame's programs and widgets have written: what the shell wrote
@@ -9514,6 +9632,23 @@ cvc::state_exec::cbor_options cbor_symbols() {
   o.symbols = true;
   return o;
 }
+// SH17c-3 every picked file's handle (file:N) `v` holds, in its lists and dicts too.
+void picked_handles(const cvc::state_exec::value_t &v, std::vector<std::string> &out,
+                    int depth = 0) {
+  namespace se = cvc::state_exec;
+  if (depth > 64)
+    return;
+  if (const auto *s = std::get_if<std::string>(&v.v)) {
+    if (sandbox_file_handle(*s))
+      out.push_back(*s);
+  } else if (const auto *l = std::get_if<se::list_ptr>(&v.v); l && *l) {
+    for (const se::value_t &e : **l)
+      picked_handles(e, out, depth + 1);
+  } else if (const auto *d = std::get_if<se::dict_ptr>(&v.v); d && *d) {
+    for (const auto &[k, e] : **d)
+      picked_handles(e, out, depth + 1);
+  }
+}
 } // namespace
 
 Runtime::Impl::ProgramLink *Runtime::Impl::link_for(const std::string &scope, std::string *sub,
@@ -9567,6 +9702,8 @@ void Runtime::Impl::sync_link(const std::string &sub, MountSlot &slot) {
     for (auto &[s, t] : mount_ticks_) // its residents start again in the next process
       if (path_under(s, sub) && t.resident.remote)
         t.resident = Resident{};
+    for (const std::string &h : gone->files) // SH17c-3 the files it was given are let go
+      picked_files(app).forget(h);
     std::lock_guard<std::mutex> lock(remote_->m);
     remote_->apps.erase(sub);
   }
@@ -9832,10 +9969,10 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
   const auto *args = std::get_if<se::bytes_value>(&raw.v);
   if (!args)
     return refuse("TypeError", verb + ": its arguments did not come as CBOR");
-  // The top-level mount's grants as they are now, for every call from its process (4.3).
-  if (const std::optional<SandboxCallGate::Refusal> no =
-          l.gate.admit(scope_principal(app, sub), verb, args->data.size()))
-    return refuse(no->cls, no->message);
+  if (args->data.size() > kSandboxCallArgsMax) // the gate refuses it, before it is read
+    if (const std::optional<SandboxCallGate::Refusal> no =
+            l.gate.admit(scope_principal(app, sub), verb, args->data.size()))
+      return refuse(no->cls, no->message);
   std::vector<se::value_t> values;
   try {
     const se::value_t list = se::decode_cbor(args->data, cbor_symbols());
@@ -9844,9 +9981,34 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
       throw std::invalid_argument("not a list");
     values = **items;
   } catch (const std::exception &e) {
-    l.gate.answered(verb, false);
     return refuse("TypeError", verb + ": its arguments are not CBOR it can read: " + e.what());
   }
+  // SH17c-3 a picked file is a capability: only the handles it was given (4.5).
+  std::vector<std::string> files;
+  for (const se::value_t &v : values)
+    picked_handles(v, files);
+  for (const std::string &h : files)
+    if (!l.files.count(h))
+      return refuse("PermissionError",
+                    verb + ": the file '" + h +
+                        "' is not one this application was given (ARIADNE_SHELL_SH17.md 4.5)");
+  // ... and a name it gives a file the user saves is cleaned.
+  if (verb == "save-url" && values.size() > 1)
+    if (const auto *opts = std::get_if<se::dict_ptr>(&values[1].v); opts && *opts) {
+      std::vector<std::pair<std::string, se::value_t>> cleaned;
+      for (const auto &[k, v] : **opts) {
+        const auto *name = k == "name" ? std::get_if<std::string>(&v.v) : nullptr;
+        cleaned.emplace_back(k, name ? se::value_t(sandbox_clean_file_name(*name)) : v);
+      }
+      values[1] = se::make_dict(std::move(cleaned));
+    }
+  if ((verb == "data-save" || verb == "data-save-files") && values.size() > 1)
+    if (const auto *name = std::get_if<std::string>(&values[1].v))
+      values[1] = se::value_t(sandbox_clean_file_name(*name));
+  // The top-level mount's grants as they are now, for every call from its process (4.3).
+  if (const std::optional<SandboxCallGate::Refusal> no =
+          l.gate.admit(scope_principal(app, sub), verb, args->data.size()))
+    return refuse(no->cls, no->message);
   try {
     cvc::state &root = cvc::state::instance(app);
     std::shared_ptr<ActionContext> ac = make_action_context(scope, action_lock_timeout(root));
@@ -9868,7 +10030,7 @@ void Runtime::Impl::run_call(const std::string &sub, MountSlot &slot,
     opts.max_time = action_max_time(root);
     opts.max_memory = action_max_memory(root);
     const int pid = current_sched().execute(program, opts);
-    l.calls[pid] = ProgramLink::Call{id, verb, std::move(ac)};
+    l.calls[pid] = ProgramLink::Call{id, verb, std::move(ac), std::move(files)};
   } catch (const std::exception &e) {
     l.gate.answered(verb, false);
     refuse("RuntimeError", verb + ": " + e.what());
@@ -9900,14 +10062,31 @@ void Runtime::Impl::answer_calls(MountSlot &slot) {
     };
     bool ok = false;
     if (info && info->status == se::process_status::terminated) {
-      try {
-        answer.emplace_back("value",
-                            se::value_t(se::bytes_value{se::encode_cbor(
-                                sched.get_result(pid).value_or(se::value_t()), cbor_symbols())}));
-        ok = true;
-      } catch (const std::invalid_argument &e) {
-        error("TypeError", call.verb + ": its result does not cross to the application: " +
-                               e.what() + " (ARIADNE_SHELL_SH17.md 4.5)");
+      const se::value_t result = sched.get_result(pid).value_or(se::value_t());
+      // SH17c-3 the picked files it is given: its own from now on, at most kSandboxHandlesMax.
+      std::vector<std::string> given;
+      picked_handles(result, given);
+      std::erase_if(given, [&](const std::string &h) { return l.files.count(h) != 0; });
+      if (l.files.size() + given.size() > kSandboxHandlesMax) {
+        for (const std::string &h : given)
+          picked_files(app).forget(h);
+        error("RuntimeError",
+              call.verb + ": resource_exhausted: " + std::to_string(kSandboxHandlesMax) +
+                  " files held, the most an application may hold; (file-forget H) some first "
+                  "(ARIADNE_SHELL_SH17.md 4.5)");
+      } else {
+        try {
+          answer.emplace_back(
+              "value", se::value_t(se::bytes_value{se::encode_cbor(result, cbor_symbols())}));
+          ok = true;
+          l.files.insert(given.begin(), given.end());
+          if (call.verb == "file-forget")
+            for (const std::string &h : call.files)
+              l.files.erase(h);
+        } catch (const std::invalid_argument &e) {
+          error("TypeError", call.verb + ": its result does not cross to the application: " +
+                                 e.what() + " (ARIADNE_SHELL_SH17.md 4.5)");
+        }
       }
     } else if (info && info->status == se::process_status::failed) {
       const se::value_t exc = sched.get_exit_exception(pid).value_or(se::value_t());
@@ -14883,6 +15062,43 @@ void Runtime::Impl::finish_save(const SaveJob &job, const SaveOutcome &o) {
     job.done(o);
 }
 
+namespace {
+// A program's process name, as (ps) and the Processes window show it (SDK-9): its lane, then for a
+// handler the start of its program on one line, whitespace collapsed, at most 48 bytes cut at a
+// character's start ("action (processes-kill \"procs\" 3)").
+std::string program_process_name(const std::string &lane, const std::string &program) {
+  constexpr std::size_t kMax = 48;
+  std::string text;
+  bool space = false;
+  for (const char c : program) {
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+      space = !text.empty();
+      continue;
+    }
+    if (space)
+      text += ' ';
+    space = false;
+    text += c;
+  }
+  if (text.size() > kMax) {
+    std::size_t cut = kMax;
+    while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80)
+      --cut; // not inside a UTF-8 sequence
+    text = text.substr(0, cut) + "...";
+  }
+  return text.empty() ? lane : lane + " " + text;
+}
+
+// A resident's process name: on_<what its channel delivers> ("<owner>#tick@<mount>" is on_tick).
+std::string resident_process_name(const std::string &channel) {
+  const std::size_t hash = channel.rfind('#');
+  std::string kind = hash == std::string::npos ? channel : channel.substr(hash + 1);
+  if (const std::size_t at = kind.find('@'); at != std::string::npos)
+    kind.resize(at);
+  return "on_" + kind;
+}
+} // namespace
+
 cvc::state_exec::spawn_setup
 Runtime::Impl::spawn_child(const cvc::state_exec::intrinsics_context &parent,
                            std::shared_ptr<const NotifyScope> notify,
@@ -14932,8 +15148,13 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     }
     if (!event.empty())
       fields.emplace_back("event", se::make_dict(std::move(event)));
-    start_remote(*l, "action", action_prefix, action.functions, script, std::move(fields),
-                 action.done);
+    const std::int64_t id = start_remote(*l, "action", action_prefix, action.functions, script,
+                                         std::move(fields), action.done);
+    for (const auto &[k, v] : action.event_values) // SH7 a signal passed on: finish_signals waits
+      if (const auto *kind = std::get_if<std::string>(&v.v);
+          k == "kind" && kind && *kind == "signal")
+        if (const auto p = l->pending.find(id); p != l->pending.end())
+          p->second.signal = true;
     return;
   }
   // §7.4 per-activation caps, tree settings read on every submission (action_max_steps,
@@ -14981,6 +15202,7 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     se::execute_options opts;
     opts.env = ac->env;
     opts.owner = owner_; // so ~Impl's kill_owner reaps exactly this document's processes
+    opts.name = program_process_name("action", script); // SDK-9: (ps) names it
     own_scope(opts, *ac);
     opts.max_steps = action_max_steps(root);
     opts.max_time = action_max_time(root);
@@ -15305,6 +15527,7 @@ void Runtime::Impl::ensure_resident(const std::string &channel, const std::strin
     se::execute_options opts;
     opts.env = ac->env;
     opts.owner = owner_; // reaped by ~Impl's kill_owner(owner_) on teardown
+    opts.name = resident_process_name(channel); // SDK-9: on_tick, on_key ...
     own_scope(opts, *ac);
     opts.max_steps = 0;  // unlimited total — a resident loops forever (see above)
     opts.max_time = 0.0; // unlimited TOTAL run-time; the per-STEP cap below is the hang backstop
@@ -15704,6 +15927,40 @@ bool Runtime::post_signal(const std::string &signal, const std::string &source) 
   if (resident)
     m_->current_sched().post_message(m_->signal_channel(), se::make_dict(std::move(f)));
   return true;
+}
+
+bool Runtime::finish_signals(double seconds) {
+  const auto running = [this](const Impl::MountSlot &slot) {
+    if (slot.link)
+      for (const auto &[id, p] : slot.link->pending)
+        if (p.signal)
+          return true;
+    return false;
+  };
+  const auto any = [&] {
+    for (const auto &[sub, slot] : m_->mount_slots_)
+      if (running(slot))
+        return true;
+    return false;
+  };
+  const auto until = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds);
+  drain(); // the handlers the signal reached start here: sent to their processes
+  bool done = !any();
+  while (!done && std::chrono::steady_clock::now() < until) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    drain();
+    done = !any();
+  }
+  drain(); // what the last of them wrote, applied before their processes go
+  for (auto &[sub, slot] : m_->mount_slots_)
+    if (slot.process) {
+      if (running(slot))
+        slot.process->kill("killed: its handler of a request to end ran past " +
+                           std::to_string(seconds) + " s");
+      else
+        slot.process->close();
+    }
+  return done;
 }
 
 void Runtime::set_event_tap(unsigned kinds, EventTap tap) {

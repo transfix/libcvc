@@ -2376,6 +2376,7 @@ CVC_ARI_NOINLINE void parse_button(Ctx &ctx, const YAML::Node &n, const std::str
   w.button_icon = str(n, "icon");
   w.media_auth = str(n, "auth");
   w.icon_size = static_cast<float>(std::max(0.0, num(n, "icon_size", 0.0)));
+  w.default_button = flag(n, "default", false); // §5.10 Enter in its form's text fields presses it
   if (has(n, "selected")) {
     const YAML::Node s = n["selected"];
     const std::string v = s.IsScalar() ? s.Scalar() : std::string();
@@ -2729,6 +2730,7 @@ CVC_ARI_NOINLINE void table_keys(Ctx &ctx, const YAML::Node &n, const std::strin
             flag(n, "resizable", true));
   w.label = label;
   parse_borders(n["borders"], w.layout);
+  w.layout.fill = flag(n, "fill"); // the rest of its window, both ways
   if (!has(n, "rows"))
     ctx.warn(name + " has no rows: — it draws its header alone");
   if (has(n, "select") || has(n, "selection") || has(n, "on_select") || has(n, "on_activate") ||
@@ -4510,6 +4512,8 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
     } else {
       for (const auto &kv : op) {
         const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+        if (key.rfind("x-", 0) == 0)
+          continue; // an extension key: the schema allows it
         const YAML::Node v = kv.second;
         const auto flag = [&](bool &out) {
           if (!v.IsScalar() || (v.Scalar() != "true" && v.Scalar() != "false" &&
@@ -4546,6 +4550,8 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
     } else {
       for (const auto &kv : pr) {
         const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
+        if (key.rfind("x-", 0) == 0)
+          continue; // an extension key: the schema allows it
         const YAML::Node v = kv.second;
         if (key == "bind" && v.IsScalar() && !v.Scalar().empty() && v.Scalar().front() != '(') {
           p->bind = v.Scalar();

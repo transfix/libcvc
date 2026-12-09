@@ -10,6 +10,8 @@
 
 // The shell's call gate (sandbox_calls.h; docs/roadmap/ARIADNE_SHELL_SH17.md 4.5, SH17c).
 
+#include <algorithm>
+#include <cctype>
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/sandbox_calls.h>
@@ -22,6 +24,53 @@ std::string exhausted(const std::string &verb, const std::string &what) {
   return verb + ": resource_exhausted: " + what + " (ARIADNE_SHELL_SH17.md 4.5)";
 }
 } // namespace
+
+bool sandbox_file_handle(std::string_view s) {
+  constexpr std::string_view kPrefix = "file:";
+  if (s.size() <= kPrefix.size() || s.substr(0, kPrefix.size()) != kPrefix)
+    return false;
+  return std::all_of(s.begin() + kPrefix.size(), s.end(),
+                     [](char c) { return c >= '0' && c <= '9'; });
+}
+
+std::string sandbox_clean_file_name(std::string_view name) {
+  std::string out;
+  for (const char ch : name) {
+    const auto c = static_cast<unsigned char>(ch);
+    if (c < 0x20 || c == 0x7f || std::string_view("/\\:*?\"<>|").find(ch) != std::string_view::npos)
+      out += '_';
+    else
+      out += ch;
+  }
+  const auto trim = [&out] {
+    while (!out.empty() && (out.back() == '.' || out.back() == ' '))
+      out.pop_back();
+    std::size_t lead = 0;
+    while (lead < out.size() && (out[lead] == '.' || out[lead] == ' '))
+      ++lead;
+    out.erase(0, lead);
+  };
+  trim();
+  // A reserved device name, alone or before an extension, is the device on Windows.
+  std::string stem = out.substr(0, out.find('.'));
+  while (!stem.empty() && stem.back() == ' ')
+    stem.pop_back();
+  for (char &c : stem)
+    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  const bool numbered = stem.size() == 4 &&
+                        (stem.compare(0, 3, "COM") == 0 || stem.compare(0, 3, "LPT") == 0) &&
+                        stem[3] >= '1' && stem[3] <= '9';
+  if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || numbered)
+    out = "_" + out;
+  if (out.size() > 255) { // whole UTF-8 characters
+    std::size_t cut = 255;
+    while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80)
+      --cut;
+    out.resize(cut);
+    trim();
+  }
+  return out;
+}
 
 std::optional<SandboxCallGate::Refusal> SandboxCallGate::admit(const ScopePrincipal &top,
                                                                const std::string &verb,

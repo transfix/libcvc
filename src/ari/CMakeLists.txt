@@ -286,6 +286,12 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT EMSCRIPTEN)
            COMMAND ari test --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/processes_component.ari"
            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+  # The dev tools (components/dev/state_inspector.ari, exec_console.ari; VOLROVER-TEXMOL-APPS-ROADMAP
+  # §7.3): the demo's tests, typed seeds from init:, a node shown, and Set refusing text for an int.
+  add_test(NAME ari_dev_tools
+           COMMAND ari test --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/dev_tools.ari"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
   # A type: table's rows sorted, paged and cached (components/paged_table.ari): the sort string, rows
   # the document holds turned a page at a time, and the page cache's keys, LRU and expiry
   # (tests/paged_table_component.ari).
@@ -343,13 +349,14 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
   target_compile_definitions(ari_net_test PRIVATE ARI_TESTS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests")
   add_dependencies(ari_net_test ari)
   # As src/cvc-cli/CMakeLists.txt does (its note explains): GoogleTest in this directory's scope,
-  # discovery at test time on macOS and with a generous timeout on Windows.
+  # discovery at test time on macOS and with a generous timeout on Windows and Linux (the full
+  # note is in src/cvc/tests/CMakeLists.txt).
   include(GoogleTest)
   if(APPLE)
     macro(gtest_discover_tests)
       _gtest_discover_tests(${ARGV} DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 120)
     endmacro()
-  elseif(WIN32)
+  else()
     macro(gtest_discover_tests)
       _gtest_discover_tests(${ARGV} DISCOVERY_TIMEOUT 120)
     endmacro()
@@ -465,6 +472,15 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
                 "${CMAKE_CURRENT_SOURCE_DIR}/../../examples/ariadne/documents/shell_apps.json"
                 "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne" ${_backend})
       set_tests_properties(ari_run_shell_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      # ARIADNE_SHELL_SH17.md 4.12 (SH17c): the shell with a sandboxed application in a process of
+      # its own: it works, what its process prints stays off the screen, and a Ctrl-C closes the
+      # shell and its process. Skipped in a build without ari-sandbox.
+      add_test(NAME ari_run_shell_sandboxed_${_backend}
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/shell_sandbox_tmux_test.sh" $<TARGET_FILE:ari>
+                "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components/shell.ari"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne" ${_backend})
+      set_tests_properties(ari_run_shell_sandboxed_${_backend} PROPERTIES SKIP_RETURN_CODE 77
+                           TIMEOUT 90)
       # The nicotina golden on a real terminal (ARIADNE_SHELL.md 4.12, SH15): a click on a fixture
       # feed's link opens the signed archive `ari pack` made, served from localhost, at once, with
       # its badge; a page comes back as kind other. shell_remote_golden checks the rest GL-free.

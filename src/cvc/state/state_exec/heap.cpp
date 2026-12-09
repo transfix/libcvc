@@ -326,15 +326,22 @@ public:
   };
   static constexpr std::size_t npos = static_cast<std::size_t>(-1);
 
-  // A reference to `sp`, from a root or from a node found: its node is added when new.
+  // A reference to `sp`, from a root or from a node found: its node is added when new. The node
+  // and its index entry commit together: a bad_alloc leaves neither, so the index never names a
+  // node past the end (no census outlives a throw today: its job or walk is dropped).
   template <class T> void add(node_kind k, const std::shared_ptr<T> &sp, bool from_root) {
     auto [it, inserted] = index_.try_emplace(sp.get(), nodes_.size());
     if (inserted) {
       const long owners = sp.use_count(); // read before the census holds it
-      if constexpr (Holds)
-        nodes_.push_back(node{k, std::shared_ptr<void>(sp), owners});
-      else
-        nodes_.push_back(node{k, sp.get(), owners});
+      try {
+        if constexpr (Holds)
+          nodes_.push_back(node{k, std::shared_ptr<void>(sp), owners});
+        else
+          nodes_.push_back(node{k, sp.get(), owners});
+      } catch (...) {
+        index_.erase(it);
+        throw;
+      }
     }
     node &n = nodes_[it->second];
     ++n.in;
@@ -523,10 +530,36 @@ struct cycle_registry {
   // The closure bodies this registry's closures share (closure_body.h).
   detail::body_slots bodies;
 
-  void reindex() {
-    index.clear();
-    for (std::size_t i = 0; i < objects.size(); ++i)
-      index.emplace(objects[i].raw, i);
+  // Drop the entries of dead objects, and a second entry at one address, with the index rebuilt
+  // to match. What allocates comes first (which entries stay, and their index, in a map of its
+  // own), so a bad_alloc leaves both as they were; the commit moves entries within `objects` and
+  // swaps the index in, allocating nothing.
+  void compact() {
+    const std::size_t n = objects.size();
+    std::vector<char> keep(n, 0);
+    std::size_t live = 0;
+    for (std::size_t i = 0; i < n; ++i)
+      if (!objects[i].ptr.expired()) {
+        keep[i] = 1;
+        ++live;
+      }
+    std::unordered_map<const void *, std::size_t> fresh;
+    fresh.reserve(live);
+    std::size_t at = 0;
+    for (std::size_t i = 0; i < n; ++i)
+      if (keep[i] && !fresh.try_emplace(objects[i].raw, at++).second) {
+        keep[i] = 0;
+        --at;
+      }
+    at = 0;
+    for (std::size_t i = 0; i < n; ++i)
+      if (keep[i]) {
+        if (at != i)
+          objects[at] = std::move(objects[i]);
+        ++at;
+      }
+    objects.erase(objects.begin() + static_cast<std::ptrdiff_t>(at), objects.end());
+    index.swap(fresh);
   }
 };
 
@@ -545,13 +578,19 @@ template <class T> void track_in(cycle_registry &r, node_kind k, const std::shar
     ++r.since_last;
     return;
   }
-  if (r.objects.size() >= 2 * (r.survivors + r.since_last) + 1024) {
-    // Most entries died young: drop them before their (weak) control blocks pile up.
-    std::erase_if(r.objects, [](const tracked_object &t) { return t.ptr.expired(); });
-    r.reindex();
-  }
-  r.index.emplace(p.get(), r.objects.size());
+  if (r.objects.size() >= 2 * (r.survivors + r.since_last) + 1024)
+    r.compact(); // most entries died young: drop them before their (weak) control blocks pile up
+  // The entry, then its index entry, taken back if that fails: the two commit together, so a
+  // bad_alloc leaves `r` as it was (an index entry first, then a failed push, named a place one
+  // past the end, which the next new object took, and a later track of the first took that
+  // object's entry over).
   r.objects.push_back(tracked_object{k, std::weak_ptr<void>(p), p.get()});
+  try {
+    r.index.emplace(p.get(), r.objects.size() - 1);
+  } catch (...) {
+    r.objects.pop_back();
+    throw;
+  }
   ++r.since_last;
 }
 
@@ -710,18 +749,17 @@ cycle_stats collect(cycle_registry &r) {
   std::vector<gc_node> nodes;
   std::unordered_map<const void *, std::size_t> index;
 
-  // The candidates: tracked objects still alive, once each.
-  std::vector<tracked_object> alive;
-  alive.reserve(r.objects.size());
-  for (tracked_object &t : r.objects) {
+  // The candidates: tracked objects still alive, once each. The entries stay as they are until
+  // the compaction at the end, so a bad_alloc on the way leaves them and their index as they were
+  // (they were replaced here, with the index rebuilt only at the end: a failure in between left
+  // it naming the old places).
+  for (const tracked_object &t : r.objects) {
     std::shared_ptr<void> p = t.ptr.lock();
     if (!p || !index.try_emplace(p.get(), nodes.size()).second)
       continue;
     const long owners = p.use_count() - 1; // less `p`
     nodes.push_back(gc_node{t.kind, std::move(p), owners});
-    alive.push_back(std::move(t));
   }
-  r.objects = std::move(alive);
   stats.candidates = nodes.size();
 
   // Everything they reach, and how many references each gets from the others.
@@ -768,8 +806,7 @@ cycle_stats collect(cycle_registry &r) {
     }
   nodes.clear();
 
-  std::erase_if(r.objects, [](const tracked_object &t) { return t.ptr.expired(); });
-  r.reindex();
+  r.compact(); // the entries of what died (the garbage with them) go, the index with them
   r.survivors = r.objects.size();
   r.last_examined = stats.examined;
   return stats;
@@ -1469,7 +1506,7 @@ moved_tracking take_tracking(cycle_registry &from, const isolation_census &censu
   }
   auto m = std::make_unique<moved_tracking::impl>();
   if (taken > 0) {
-    // What allocates comes first (the entries' room, and the index of what stays, as reindex()
+    // What allocates comes first (the entries' room, and the index of what stays, as compact()
     // builds it), so a bad_alloc leaves `from` as it was; the commit below allocates nothing
     // (C-8).
     const std::size_t n = from.objects.size();
