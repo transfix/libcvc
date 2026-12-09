@@ -204,6 +204,8 @@ static PyObject *gym_observation_dict(const cvc::ariadne::gym_observation &o) {
     gym_put(d, "episode", PyLong_FromUnsignedLongLong(o.episode));
     gym_put(d, "step", PyLong_FromUnsignedLongLong(o.step));
     gym_put(d, "time", PyFloat_FromDouble(o.time));
+    // The world the agents are in, by its id (docs/roadmap/WORLD_IDENTITY.md).
+    gym_put(d, "world", PyUnicode_FromString(o.world.c_str()));
     gym_put(d, "n", PyLong_FromSize_t(o.n));
     gym_put(d, "id", gym_u64(o.id));
     {
@@ -578,6 +580,16 @@ public:
         gym_put(d, c.first, gym_f64(*c.second));
       gym_put(d, "reached", gym_bool(l.reached));
       gym_put(d, "collided", gym_bool(l.collided));
+      // Each episode's world, by its id: {episode: id}.
+      PyObject *worlds = PyDict_New();
+      for (const auto &[episode, id] : l.worlds) {
+        PyObject *k = PyLong_FromUnsignedLongLong(episode), *v = PyUnicode_FromString(id.c_str());
+        if (k && v)
+          PyDict_SetItem(worlds, k, v);
+        Py_XDECREF(k);
+        Py_XDECREF(v);
+      }
+      gym_put(d, "worlds", worlds);
     } catch (...) {
       Py_DECREF(d);
       throw;

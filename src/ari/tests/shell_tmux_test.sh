@@ -4,14 +4,15 @@
 # The Ariadne shell (cvc://components/shell.ari, docs/roadmap/ARIADNE_SHELL.md SH1) on a real
 # terminal: `ari run --backend BACKEND` in a 160x40 tmux pane, on CATALOG (shell_apps.json) with
 # `--open counter,json_feed`, the component library at COMPONENTS.
-#   1. The shell's own Apps menu is in the bar, and so are the two applications it opened at start:
-#      Counter's own menu bar folded into one menu named Counter, and JSON feed, which has no bar,
-#      as a menu of its own (ARIADNE.md §6.8, §5.25). Tray demo, in the catalog but not opened,
-#      has none.
+#   1. The bar is the shell's own, Apps, Settings, Help and Windows: the two applications it opened at
+#      start are submenus of Apps, not titles of the bar (app_menus: Apps, ARIADNE_SHELL.md 4.9,
+#      SH19; ARIADNE.md §6.8, §5.25).
 #   2. The JSON feed's window draws its title (the windows overlap, so the Counter's may be under
 #      it).
 #   3. On FTXUI, the Apps menu (F10) lists the catalog by name alone, with no icon or letter tile
 #      (SH10: a terminal draws no pictures in a menu).
+#   4. Apps › Counter › Add one runs in Counter's scope: its tray badge comes to 1 (SH19: the
+#      submenu cascades, and Counter's role: app menu is spliced into it).
 # The AppRuntime stand-in (ariadne_runtime_test's AriadneComponents.ShellOpensItsCatalogOnDemand)
 # covers the same document with Close and Open again. Exits 77 (skipped) without tmux or without
 # the backend in this ari.
@@ -53,14 +54,12 @@ fail() {
 }
 
 wait_for "Apps" || fail "the shell's Apps menu never showed"
-wait_for "Counter" || fail "the Counter application's menu never joined the bar"
-wait_for "JSON feed" || fail "the JSON feed application never got a menu"
+wait_for "★" || fail "the Counter application never started (its tray icon)"
 bar=$(screen | head -n 1)
-grep -qF "Apps" <<<"$bar" || fail "Apps is not in the menu bar: $bar"
-grep -qF "Counter" <<<"$bar" || fail "Counter is not in the menu bar: $bar"
-grep -qF "JSON feed" <<<"$bar" || fail "JSON feed is not in the menu bar: $bar"
-grep -qF "tray demo" <<<"$bar" && fail "Tray demo has a menu, though nothing opened it"
-echo "ari run --backend $backend: the shell's bar holds Apps, Counter and JSON feed"
+# The titles, before the tray at the right end: the shell's three, and no application's.
+titles=$(sed -E 's/ {3,}.*//; s/^ +//' <<<"$bar")
+[ "$titles" = "Apps  Settings  Help  Windows" ] || fail "the bar's titles are not Apps  Settings  Help  Windows: '$titles'"
+echo "ari run --backend $backend: the shell's bar reads $titles"
 
 # The feed's window (the windows overlap: the Counter's may be under it, so its text is not
 # looked for).
@@ -80,3 +79,26 @@ if [ "$backend" = ftxui ]; then
   tmux -L "$sock" send-keys -t ari Escape
   echo "ari run --backend $backend: the Apps menu lists the catalog by name alone"
 fi
+
+# 4. Apps › Counter › Add one. Counter is the last row of Apps, so Up from its first reaches it; a
+# submenu opens with Return. FTXUI focuses the submenu's first item; tvision opens it with
+# nothing selected, and its bar's F10 only selects Apps, so Down opens the menu first.
+keys() {
+  for k in "$@"; do
+    tmux -L "$sock" send-keys -t ari "$k"
+    sleep 0.4
+  done
+}
+if [ "$backend" = ftxui ]; then
+  keys F10 Up Enter
+else
+  keys F10 Down Up Enter Down
+fi
+wait_for "Add one" || fail "Apps › Counter did not open its submenu"
+keys Enter
+for _ in $(seq 1 50); do
+  grep -qF "★1" <<<"$(screen | head -n 1)" && break
+  sleep 0.1
+done
+grep -qF "★1" <<<"$(screen | head -n 1)" || fail "Apps › Counter › Add one did not count"
+echo "ari run --backend $backend: Apps › Counter › Add one ran in Counter's scope"

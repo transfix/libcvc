@@ -900,9 +900,115 @@ TEST(AriadneFtxui, ANarrowBarFoldsItsMenusIntoOne) {
   EXPECT_TRUE(t.shows("View")) << t.screen;
   int quit = 0;
   t.rt.on("quit", [&] { ++quit; });
-  ASSERT_TRUE(t.click("Quit")) << t.screen;
+  ASSERT_FALSE(t.shows("Quit")) << "a menu in it is a submenu, closed\n" << t.screen;
+  ASSERT_TRUE(t.click("File")) << t.screen;
+  ASSERT_TRUE(t.click("Quit")) << "beside it (ARIADNE_SHELL.md 4.9, SH19)\n" << t.screen;
   t.rt.drain();
   EXPECT_EQ(quit, 1);
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) a submenu of a dropdown is a row of its own; it opens beside the row
+// (Right, Return or a click), its items then the keys' list, and Left or Escape closes it.
+TEST(AriadneFtxui, SH19_ASubmenuCascadesBesideItsRow) {
+  REQUIRE_FTXUI();
+  Term t(group(
+      {menubar({menu("Apps", {menu_action("Launcher", "launch"),
+                              menu("Lab", {menu_action("Remesh", "remesh"),
+                                           menu("Deep", {menu_action("Inner", "inner")})})})})}));
+  int inner = 0;
+  t.rt.on("inner", [&] { ++inner; });
+  t.key("F10");
+  t.draw();
+  ASSERT_TRUE(t.shows("Lab \xE2\x96\xB8")) << t.screen;
+  EXPECT_FALSE(t.shows("Remesh")) << "closed until opened\n" << t.screen;
+  t.key("Down"); // Launcher -> Lab
+  t.draw();
+  t.key("Right");
+  t.draw();
+  int lx = 0, ly = 0, rx = 0, ry = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Lab", lx, ly)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "Remesh", rx, ry)) << t.screen;
+  EXPECT_GT(rx, lx + 3) << "beside its row\n" << t.screen;
+  EXPECT_LE(std::abs(ry - ly), 1) << t.screen;
+  t.key("Down"); // Remesh -> Deep
+  t.draw();
+  t.key("Right");
+  t.draw();
+  ASSERT_TRUE(t.shows("Inner")) << t.screen;
+  t.key("Left");
+  t.draw();
+  EXPECT_FALSE(t.shows("Inner")) << "Left closed it\n" << t.screen;
+  EXPECT_TRUE(t.shows("Remesh")) << t.screen;
+  t.key("Return"); // on Deep: opens it again
+  t.draw();
+  ASSERT_TRUE(t.shows("Inner")) << t.screen;
+  t.key("Return"); // Inner runs, and the menu closes
+  t.draw();
+  t.rt.drain();
+  EXPECT_EQ(inner, 1);
+  EXPECT_FALSE(t.shows("Remesh")) << t.screen;
+  // Escape closes the innermost first, then the menu.
+  t.key("F10");
+  t.draw();
+  ASSERT_TRUE(t.click("Lab")) << t.screen;
+  ASSERT_TRUE(t.shows("Remesh")) << t.screen;
+  t.key("Escape");
+  t.draw();
+  EXPECT_FALSE(t.shows("Remesh")) << t.screen;
+  EXPECT_TRUE(t.shows("Launcher")) << t.screen;
+  t.key("Escape");
+  t.draw();
+  EXPECT_FALSE(t.shows("Launcher")) << t.screen;
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19c) a submenu row is its menu's and its title: drawn under another
+// path a frame later (the shell lists an application by - app_menus, then by its app_menu: row),
+// it is the same row, so a click across the switch still opens it.
+TEST(AriadneFtxui, SH19_ASubmenuRowKeepsItsIdentityAcrossPaths) {
+  REQUIRE_FTXUI();
+  Widget direct = menu("Orrery", {menu_action("Close Orrery", "close")});
+  direct.visible_when = "(= (state-get \"via\") \"direct\")";
+  Widget repeated = menu("Orrery", {menu_action("Close Orrery", "close")});
+  repeated.repeat = "(int 1)";
+  repeated.visible_when = "(= (state-get \"via\") \"row\")";
+  Term t(group({menubar({menu("Apps", {menu_action("Launcher", "l"), direct, repeated})})}));
+  cvc::state::instance(t.app)("via").value(std::string("direct"));
+  int closed = 0;
+  t.rt.on("close", [&] { ++closed; });
+  ASSERT_TRUE(t.click("Apps")) << t.screen;
+  ASSERT_TRUE(t.shows("Orrery \xE2\x96\xB8")) << t.screen;
+  // The click lands on the row as drawn; the walk that takes it draws it under the repeat.
+  cvc::state::instance(t.app)("via").value(std::string("row"));
+  ASSERT_TRUE(t.click("Orrery \xE2\x96\xB8")) << t.screen;
+  ASSERT_TRUE(t.shows("Close Orrery")) << "the submenu opened\n" << t.screen;
+  ASSERT_TRUE(t.click("Close Orrery")) << t.screen;
+  t.rt.drain();
+  EXPECT_EQ(closed, 1);
+}
+
+// ARIADNE_SHELL.md 4.7 (SH19c) a menu item's key: shows its binding's key after its label, and
+// picking an item with no on: of its own runs the binding's.
+TEST(AriadneFtxui, SH19_AMenuItemShowsItsKey) {
+  REQUIRE_FTXUI();
+  Widget go = menu_action("Go", "");
+  go.key_action = "go";
+  Term t(group({menubar({menu("Run", {go})})}));
+  KeyBinding b;
+  b.id = "go";
+  b.keys = {"Ctrl+G"};
+  b.on = "went";
+  t.rt.set_key_bindings({b});
+  int went = 0;
+  t.rt.on("went", [&] { ++went; });
+  ASSERT_TRUE(t.click("Run")) << t.screen;
+  int gx = 0, gy = 0, kx = 0, ky = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Go", gx, gy)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "Ctrl+G", kx, ky)) << t.screen;
+  EXPECT_EQ(ky, gy) << "on its line\n" << t.screen;
+  EXPECT_GT(kx, gx) << t.screen;
+  ASSERT_TRUE(t.click("Go")) << t.screen;
+  t.rt.drain();
+  EXPECT_EQ(went, 1);
 }
 
 // A document's second bar continues the first on the one row: its menus after the first one's,
@@ -1881,6 +1987,60 @@ TEST(AriadneFtxui, ATableColumnDraggedOnAnyRowMovesInEveryRowAndPersists) {
   EXPECT_EQ(val(app, "tree.t.columns"), "112,48");
 }
 
+// fill: true in a window with a size (Layout::fill): its px columns share the window's width in
+// proportion to their widths, its rows' area runs down to what the window draws after it (a line
+// that stays at the window's bottom), and the rows that fit are written to tree.<id>.fit. Measured
+// on the frame before: the first frame lays it out as without fill:. A seam's drag follows the
+// pointer, and the widths that persist are the columns' least ones. In a window that fits its
+// content the table is as it is without fill:, and no rows fit past it (0).
+TEST(AriadneFtxui, ATableFillsItsWindow) {
+  REQUIRE_FTXUI();
+  Widget tbl = sort_table(); // two 80 px (10-cell) columns, inner borders, two rows
+  tbl.layout.fill = true;
+  Widget w = window("Sized", {tbl, text("after")});
+  w.id = "sized";
+  w.size.w = {Unit::Px, 480.0f}; // 60 cells: 58 inside the frame
+  w.size.h = {Unit::Px, 320.0f}; // 20 rows: 18 inside it
+  Term t(group({w}));
+  t.draw();
+  int nx = 0, ny = 0, sx = 0, sy = 0, ax = 0, ay = 0, wx = 0, wy = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Sized", wx, wy)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "name", nx, ny)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "size", sx, sy)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "after", ax, ay)) << t.screen;
+  // 58 cells: the seam's 1 and 37 past the columns' 20, shared 18 and 19.
+  EXPECT_EQ(sx, nx + 29) << t.screen;
+  EXPECT_EQ(ay, wy + 18) << "the line after the table, on the window's last row\n" << t.screen;
+  // 17 rows for the table under its 1-row header, a row and its rule 2 each.
+  EXPECT_EQ(val(t.app, "tree.t.fit"), "8") << t.screen;
+  EXPECT_EQ(val(t.app, "tree.t.columns"), "80,80") << "their least widths, not as drawn";
+
+  // A drag of the seam by 4 cells moves it about 4 cells (a cell of least width draws 2.85 here):
+  // the columns' least widths by 1 each.
+  t.mouse(TermEvent::Mouse::Press, sx - 1, sy + 2);
+  t.mouse(TermEvent::Mouse::Move, sx + 3, sy + 2);
+  t.mouse(TermEvent::Mouse::Release, sx + 3, sy + 2);
+  t.draw();
+  int s2x = 0, s2y = 0;
+  ASSERT_TRUE(find_cell(t.screen, "size", s2x, s2y)) << t.screen;
+  EXPECT_NEAR(s2x, sx + 4, 1) << t.screen;
+  EXPECT_EQ(val(t.app, "tree.t.columns"), "88,72") << "11 and 9 cells at the least";
+
+  // The same table in a window that fits its content: as without fill:.
+  Widget tbl2 = sort_table();
+  tbl2.layout.fill = true;
+  Widget w2 = window("Fits", {tbl2, text("after")});
+  w2.id = "fits";
+  Term f(group({w2}));
+  f.draw();
+  ASSERT_TRUE(find_cell(f.screen, "name", nx, ny)) << f.screen;
+  ASSERT_TRUE(find_cell(f.screen, "size", sx, sy)) << f.screen;
+  ASSERT_TRUE(find_cell(f.screen, "after", ax, ay)) << f.screen;
+  EXPECT_EQ(sx, nx + 11) << f.screen;
+  EXPECT_EQ(ay, ny + 5) << "under the header, two rows and their rules\n" << f.screen;
+  EXPECT_EQ(val(f.app, "tree.t.fit"), "0");
+}
+
 TEST(AriadneFtxui, ResizableTableWithoutBordersStillHasAGrabbableSeam) {
   REQUIRE_FTXUI();
   Widget g = group({text("a1"), text("b1")});
@@ -1926,6 +2086,35 @@ FtxuiBackend::Options hosted_opts() {
 }
 
 } // namespace
+
+// A table that fills its window, in a window a host draws (tvision): the host's cells are the
+// window's room, measured from the render before, and the rows that fit go to tree.<id>.fit.
+TEST(AriadneFtxuiHosted, ATableFillsTheHostsWindow) {
+  REQUIRE_FTXUI();
+  Widget tbl = sort_table();
+  tbl.layout.fill = true;
+  Widget w = window("Sized", {tbl, text("after")});
+  w.id = "sized";
+  w.size.w = {Unit::Px, 320.0f};
+  w.size.h = {Unit::Px, 192.0f};
+  Term t(group({w}), hosted_opts());
+  t.be.render_window("sized", 40, 12);
+  t.draw();
+  const TermRows rows = t.be.render_window("sized", 40, 12);
+  ASSERT_EQ(rows.size(), 12u);
+  EXPECT_NE(row_text(rows, 11).find("after"), std::string::npos)
+      << "the line after the table on the last row:\n"
+      << row_text(rows, 10) << "\n"
+      << row_text(rows, 11);
+  // 40 cells: the seam's 1 and 19 and 20 for the columns ("│" is 3 bytes of the row's text).
+  std::string all;
+  for (std::size_t y = 0; y < rows.size(); ++y)
+    all += row_text(rows, y) + "|\n";
+  const std::string head = row_text(rows, 0);
+  EXPECT_EQ(head.find("\xE2\x94\x82"), 19u) << all;
+  EXPECT_EQ(head.find("size"), 19u + 3u) << all;
+  EXPECT_EQ(val(t.app, "tree.t.fit"), "5"); // 11 rows under the line: a 1-row header, 2 a row
+}
 
 TEST(AriadneFtxuiHosted, KeepsWindowBodiesAndAMenuModel) {
   REQUIRE_FTXUI();

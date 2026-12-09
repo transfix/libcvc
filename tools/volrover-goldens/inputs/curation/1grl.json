@@ -1,0 +1,5 @@
+{
+  "input": "pockettunnel/1grl.pts",
+  "about": "PDB 1GRL's surface, the largest pocket and tunnel kept",
+  "parameters": {"mr": 9999, "keep_pockets_count": 1, "keep_tunnels_count": 1}
+}

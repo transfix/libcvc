@@ -1,5 +1,12 @@
 """Executable model of docs/STATE_EXEC_LOCKS_PROTOCOL.md (its round-5 revision of 2026-10-27).
 
+Revision 6 of the model (S3c.2, threaded execution's S3-Q8; README.md names it): the protocol's
+`move` (4.16), which rekeys a holder's record and holds to the target home inside the detach's
+post, refused when the target is not attached; the world moves a process in two actions, the
+source's (the detach and the post) and the target's (the adopt), behind the configuration flag
+`moves`, and tears a group down in the destructor's order with an adopt queued (9). The mutation
+'rekey-at-adopt' is protocol 9's earlier sketch, which rekeys in the adopt.
+
 Revision 5b of the model (round-5 spec; README.md names it): lock-query's generation is the
 largest gen among the X holds with the key (4.13, mutation 'query-first-gen'), checked by the world
 at quiescence; L4's group teardown (5.7) is a world configuration.
@@ -1042,6 +1049,39 @@ class Manager(object):
         self._seeds = {P}
         self.relevel_all(set())
         return self.N
+
+    # -- 4.16 (rev 6) --------------------------------------------------------------------------------
+    def move(self, P, H2):
+        """4.16: a holder's record and every hold of it rekeyed from P to (H2, P.pid), by P's home
+        inside the detach's post (9); refused, changing nothing, when H2 is not attached."""
+        self._begin()
+        if H2 not in self.homes:
+            return 'refused', []
+        self.require(P[0] in self.homes and H2 != P[0], 'move: P\'s home is not attached, or is H2')
+        r = self.recs.get(P)
+        self.require(r is not None and r.ticket is None, 'move: P has no rec, or has a ticket')
+        P2 = (H2, P[1])
+        self.require(P2 not in self.recs, 'move: (H2, pid) has a rec')     # pids are pool-wide
+        del self.recs[P]
+        self.recs[P2] = r
+        for hid in r.holds:
+            self.holds[hid].pid = P2            # the trie lists hold ids: no count changes
+        self._seeds = {P, P2}
+        self.relevel_all({P, P2})
+        # ghost (4.16): P has no edge out, so no other inherited priority changes, and P2's is P's
+        if self.N or r.inh != self._start_inh[P]:
+            self.fail('4.16', 'move of %r: relevel_all posted %r, or inh %s != %s before'
+                      % (P, self.N, r.inh, self._start_inh[P]))
+        if self.applies(P2):
+            # a hint to H2, coalesced as relevel_all's are (4.3); the adopt re-reads (9)
+            if self.coalesce and r.rl:
+                STATS['relevel_coalesced'] += 1
+            else:
+                if self.coalesce:
+                    r.rl = True
+                self.N.append((H2, ('relevel', P2[1])))
+        STATS['move_rekeyed'] += 1
+        return 'ok', self.N
 
     # -- 4.13 ---------------------------------------------------------------------------------------
     def blocking_sinks(self, P):

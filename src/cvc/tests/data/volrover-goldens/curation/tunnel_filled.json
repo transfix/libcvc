@@ -1,0 +1,24 @@
+{
+  "library": "Curation",
+  "volrover": "1cf0fbd72c7539e415a4f0fbc58c6bfce3d3caf8",
+  "case": "tunnel_filled",
+  "input": "tools/volrover-goldens/inputs/pockettunnel/tunnel.pts",
+  "input_sha256": "4450ab15cd5bad27d36247ef94ab842d3075582c64c89df758fc863a2cd7fdd6",
+  "parameters": {
+    "mr": 9999,
+    "keep_pockets_count": 0,
+    "keep_tunnels_count": 0
+  },
+  "counts": {
+    "pockets": 0,
+    "tunnels": 1,
+    "voids": 0,
+    "filled": 1,
+    "points": 2074,
+    "triangles": 2530,
+    "debug_files": []
+  },
+  "cur_sha256": "b3d897451b82925afa025f077dfe2914d4293ec8b14efdecd72f73ff4c8c0e48",
+  "made_by": "tools/volrover-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-11, Python 3.13.3"
+}

@@ -260,6 +260,51 @@ text. The guide's §6 explains each with examples.
 - The mount's own keys (`as`, `name`, `args`, `functions`, `link`, `channels`) are evaluated in
   the scope it stands in. Its `args:` are substituted into the fragment before it is parsed, as an
   `include:`'s are.
+- `name:`, a state key or a read-lane expression worked out each frame, names the module as an
+  application (the guide's §5.25) when it gives text that is not empty. Otherwise the fragment's
+  `meta.name` names it, or else its mount id.
+- `argv:` is the module's command line, which the fragment's own `args:` block parses (§8.1,
+  `args:`).
+- `repeat:` mounts the fragment once per instance, each in a scope of its own (§7.2, and §10.2's
+  `repeat:`).
+- `grants:` and `deny:` say what the module is granted (*Grants*, below).
+- `view:` says where the module's scene (§9) is drawn: `window`, its own scene window (the
+  default), or `main`, the main view. With `main`, the first frame the module is drawn makes it
+  the document's front application (§8.4, `front:`). That needs the document's `front:` key, and a
+  scene of the module's that this host draws; without either, the reader warns and the scene stays
+  in its window. A `load:` under `repeat:`, or inside another mount, is never put in the main
+  view. Any other value warns and means `window`.
+- `in_background:` says whether the module's world keeps stepping while its scene is drawn
+  nowhere: `run` (the default) or `hold`. Held, the module's scene clock (§9.10), and with it its
+  world, holds while no view drew its scene in the last frame (its scene window closed or
+  collapsed, and the module not in the main view), and runs again once a view draws it. Its
+  programs run either way. Any other value warns and means `run`.
+
+**Grants.** A `load:` site's `grants:` and `deny:` say what its module may reach beyond its scope,
+of what the module's `requires:` asks for (§11.9). A `mounts:` slot's are the most any of its
+entries may get (below).
+
+- Without `grants:`, the defaults are granted: `extend.tray` and `extend.settings`. `grants: []`,
+  or `grants:` with no value, grants nothing. Otherwise `grants:` is a list of grant tokens. An
+  item `{delegate.signals: [...]}`, `{net.origin: [...]}`, `{access.settings: [...]}` or
+  `{access.settings.read: [...]}` grants that token for only the signals, origins or shared
+  settings it lists, unless the list also holds the token bare.
+- `deny:`, a token or a list of them, takes those tokens away from what `grants:` grants, or from
+  the defaults.
+- An item that is not a grant token, a list on any other token, an origin that cannot be read, or
+  a `deny:` entry that is not a grant token warns and is ignored. A `grants:` that is neither a
+  list nor a map warns, and the defaults are granted.
+- What a document grants is bounded by what it holds itself: a module grants its own mounts only
+  the tokens it holds, only the signals it takes and only the origins it holds by `net.origin`, so
+  a grant never widens down the tree. The outermost document is not bounded. It grants `access.*`
+  and `request.*` tokens though it holds none of them itself, since it is the one that answers
+  them.
+- A mount holds a granted token only when its `requires:` asks for it, except the defaults, which
+  it holds whenever they are granted. `access.settings` grants `access.settings.read` too. A
+  `net.origin` entry that lists origins holds those of them that the grant covers.
+- A required grant token, or a required origin, that is not granted refuses as a missing required
+  entry does (§5.1): a `load:` module's refuses the document, and a `mounts:` entry's refuses that
+  entry. An optional one warns.
 
 **`functions:`** are `(defun …)` forms every program of the document can call. Imported
 functions come first, then the document's own. A document's own function replaces an imported
@@ -271,13 +316,68 @@ is loaded when it opens, as a `load:` fragment is, with its own version gate (§
 `requires:` check (§5.1). An entry that is refused is not mounted; the document goes on. A
 document has at most 256 mounts open, nested at most 32 deep.
 
+Each child of the slot's state key is an entry, which the document's programs write: its `uri`,
+the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `grants`, `catalog`,
+`background` and `view` (the guide's §6.8 lists them all). A key that a slot's field names with
+`bind:` is resolved in the slot's scope.
+
+- **`allow:`** is the URI prefixes that may be mounted: one, a list, or `{ bind: <key> }`, the
+  key's children's values, or else its own value, read each time an entry opens. Absent or empty,
+  any URI may be mounted. Otherwise an entry whose URI starts with none of them is refused before
+  any of its document is read. A local path, the entry's and each prefix's, is compared made
+  absolute against the directory of the slot's document and canonical, and a prefix that ends in
+  `/` matches only under that directory. Any other URI is compared as written.
+- **`catalog:`**, in the same three forms, lists the local files that are the document's
+  catalog, which run as `local` (*Principals*, below).
+- **`grants:`** and **`deny:`** are the most any entry is granted, as a `load:`'s are what its
+  module is granted (*Grants*, above). An entry's own `grants` (a child per token, or one value
+  split at spaces and commas) picks from them: of the tokens it names, only those the slot grants
+  are granted, and only those the slot asks for are asked. An entry whose `grants` change is closed
+  and opened again with them, its state kept and its `init:` not run again.
+- **`grants: { grant: [...], ask: [...] }`** grants its `grant:` list (the defaults when it is
+  absent) and puts the tokens in `ask:` to the user when an entry's `requires:` asks for them. A
+  reader asks the user and keeps the answers for the run, with the mount's. An entry that requires
+  an asked token is held, its `status` `asking`, before any of its programs runs, until the user
+  answers: allowed, it opens holding the token; denied, it is refused, naming it. An entry that
+  asks for one as optional opens without it, and is opened again holding it, its state kept, if
+  the user allows it later. A token both granted and asked is granted. Any key but `grant` and
+  `ask` warns. A slot with `opening:` asks on its sheet instead, for the entries it opens (below).
+  A `load:` site asks no one: there `ask:` warns, and its tokens are not granted.
+- **`in_background:`** says for each entry what a `load:`'s `in_background:` says for its module,
+  unless the entry's own `background` is `run` or `hold`: `run` (the default), `hold`, or
+  `{ bind: <key> }`, read each frame, where a key holding `hold`, `1` or `true` means `hold` and
+  anything else `run`. Any other value warns and means `run`.
+- **`processes:`** says whether an entry runs with an operating-system process of its own. `own:`,
+  a flag, is off by default; `max:`, 0 to 127 (16 by default), is the most such processes at once.
+  With `bind:`, each is read from that key's leaf of the same name each time an entry opens, and
+  the written field is only the default for a leaf that holds no such value. It applies to an
+  entry that runs sandboxed in a slot whose own document runs as `local`: what a sandboxed document
+  mounts runs where that document does.
+  - With `own` on, such an entry is held, its `status` `starting`, until its process has started
+    and answered. Nothing of its document runs before then, its `init:` included. Past `max`, the
+    entry is refused, naming the limit.
+  - A process that fails to start, or stops, stops the entry: its `status` is `stopped` and its
+    `error` the reason. An open entry's programs, windows and menus go, as at Quit, and its state
+    stays. The entry is never opened in the reader's own process instead. Nothing restarts it;
+    opening it again starts another process.
+  - A reader that cannot start such processes opens the entry in its own process, sandboxed as
+    any `file:` or `remote:` entry is, and adds *not isolated* to its badge.
+  - A malformed `processes:` warns. One that is not a map runs every entry in the reader's own
+    process; a field that cannot be read keeps its default.
+
+**Principals.** Each entry runs as a principal, from where its document came. It runs as `local`
+when its URI is a `cvc://` or `state://` one, or a local file that the slot's `catalog:` lists (a
+listed path that ends in `/` lists every file under it) or that the entry's own `catalog` marks;
+but in a slot whose document is itself sandboxed, such an entry runs as that document's principal.
+A link (`http://`, `https://`) always runs as `remote:`, and any other local file as `file:`. A
+`file:` or `remote:` entry runs sandboxed (§11.1). In a slot whose document is sandboxed, an entry
+whose URI that document may not read itself is refused before any of its document is read. An
+entry whose `catalog` changes while it is open is opened again, its state kept, when that changes
+its principal.
+
 A slot's `opening:` decides how an entry opens whose document runs sandboxed, as a `file:` or
-`remote:` principal (§11.1). It does nothing for an entry that runs as `local`, and a slot without
-it opens every entry as above. An entry runs as `local` when its URI is a `cvc://` or `state://`
-one, or a local file that the slot's `catalog:` lists (a listed path that ends in `/` lists every
-file under it) or that the entry's own `catalog` marks; but in a slot whose document is itself
-sandboxed, such an entry runs as that document's principal. A link (`http://`, `https://`) is
-always `remote:`, and any other local file is `file:`.
+`remote:` principal. It does nothing for an entry that runs as `local`, and a slot without it opens
+every entry as above.
 
 - **Its settings** are `open:`, `any` (the default) or `catalog`, and the flags `ask:` and
   `refuse_unsigned:`, off by default. With `bind:`, a state key resolved in the slot's scope, each
@@ -396,8 +496,9 @@ Restart applies to an application, a document mounted as one (the guide's §5.25
 1. stops the application's resident handlers and its running actions;
 2. removes its state subtree and clears its notifications.
 
-The next frame then plants its holes again, writes its `state:`, runs its `init:` and starts its
-`on_tick:`, as at its first mount.
+The next frame then plants its holes again, publishes its command line (`argv`, `args.<name>`) and
+its `keys:` defaults, links its `data:` at `data.<name>`, writes its `state:`, runs its `init:`
+and starts its `on_tick:`, as at its first mount.
 
 ## 6. Frames
 
@@ -840,6 +941,18 @@ each tree swap.
 
 The built-in Windows menu: `false` turns it off, and a string renames it. **Guide:** §5.9.
 
+#### `app_menus:`
+
+**Schema:** `$defs/document/properties/app_menus`. **When:** load step 7; planned again at each
+tree swap.
+
+Where the running applications' menus go (guide §5.25). `bar`, `true` or no value: each top-level
+application is a menu of the bar, after the document's menus (the default). `false`: none (their
+commands stay in *Windows > Applications*). Any other text: the title of the bar's menu that holds
+them, each a submenu, where its `app_menus` entry stands, else after its items; a bar without that
+menu gets one, after its menus. *Windows > Applications* is then left out. Only the outermost
+document's counts. **Guide:** §5.25.
+
 #### `clock:`
 
 **Schema:** `$defs/flag`. **When:** load step 7.
@@ -892,9 +1005,10 @@ and `children:` or a `root:` for a settings editor), drawn where that document p
 each runs in the contributing document's scope. A document running alone lists its own pages in
 its own `app_settings:` and adds its items to its own menus. **Guide:** §5.31, §6.3, §5.30.
 
-*Designed, not built (SH19c):* a lower-case key under `menus:` names a menu's `id:` (the shell's
-`help` and `settings`); items found by id are grouped per application and sorted by `group:` then
-`order:` (ARIADNE_SHELL.md 4.7).
+A lower-case key under `menus:` (a letter, then letters, digits and `_`) also names a menu's `id:`
+(the shell's `help` and `settings`), and with no such menu becomes a menu of the application's own,
+titled by the key capitalised. A menu's items sort by `section:` (none first), then `order:`, then
+as written (ARIADNE_SHELL.md 4.7).
 
 #### `shares:`
 
@@ -2301,11 +2415,10 @@ clock where they are not placed.
 - The clock and the bell are the document's first bar's only.
 - A menu bar inside a mounted document is not drawn as a bar: it is that application's menu in the
   outer document's bar (guide §5.25).
-- *Designed, not built (SH19):* the top-level `app_menus:` places the applications' menus (`bar`,
-  `false` or a menu title), with `app_menu:` and `- app_menus` entries; a nested application's menu
-  is drawn in its parent's; a menu's `role: app`, a `load:`'s `menu:`, a menu item's `key:`, and
-  `group:` and `order:` on contributed items. Each enters this spec and the schema with the phase
-  that builds it (ARIADNE_SHELL.md 4.7, 4.9).
+- A nested application's menu is drawn in its parent's application menu, not in the bar (guide
+  §5.25).
+- The top-level `app_menus:` (§8.4) places the applications' menus: the bar (the default), none,
+  or a menu of the bar, with `app_menu:` and `app_menus` entries in it.
 
 **Guide:** §5.22, §5.23, §5.25.
 
@@ -2321,6 +2434,11 @@ menu, or any widget.
   menu's items after its own, under a rule, in place of a second menu of that title.
 - A menu straight in a bar also takes the items the documents it loads add to its title
   (`contributes: menus:`, §8.4), after its own.
+- Its title may be an expression (text that starts with `(`), computed each frame in its scope as
+  a menu item's label is, with `{i}` filled in under `repeat:`; one that fails is shown as written.
+- `role: app` marks the application's own menu: in a mounted document's bar its items go straight
+  into the application's menu, first, with no submenu of their own (guide §5.25). Alone it is an
+  ordinary menu. Another role warns and is ignored.
 
 **Guide:** §5.9, §5.30.
 
@@ -2336,6 +2454,10 @@ One item of a menu, of two kinds.
 - **An action**, without `bind:`: a click queues `on:`. One with neither `bind:` nor `on:` warns,
   and does nothing. Its label may be an expression, text that starts with `(`, computed each frame;
   one that fails is shown as written.
+- An action's `key:` names one of its document's `keys:` bindings: its key is shown after the
+  label (dimmed, in parentheses, where the document that loads it or the backend keeps the key, or
+  it does not hold `delegate.keys`), and with no `on:` picking it runs the binding's. A name no
+  binding has warns once. `section:` and `order:` sort it among a `contributes:` menu's items.
 - An action's `icon:` is drawn before its label, where the backend draws menu icons: a picture (a
   URI, fetched as an `image:`'s is, a published image's name, or an expression giving either); a
   list of `{src, size}`, of which the reader draws the size that fits the line; or `{bind: KEY}`,
@@ -2361,8 +2483,8 @@ identity is its `id:`, else its label. §8.4 (`windows:`) gives where a window o
 - **Place.** `pos:` is `[x, y]` in px from the work area's top-left, below a main menu bar: where
   the window first opens.
 - **Size.** `size:` is `[w, h]`, or `{hint, min, max}`, each axis an extent; a percent is of the
-  view. A window with no size fits its content each frame, within `min:` and `max:`. Content that
-  does not fit scrolls.
+  view. A window with no size fits its content each frame, within `min:` and `max:`, until the user
+  resizes it: then it keeps the size they gave it. Content that does not fit scrolls.
 - **Geometry.** The window's place and size, as the backend reports them, persist at
   `tree.<id>.geometry`, and seed the window when it is next drawn, so a place the user gives it
   holds. While it is maximized they are not written.
@@ -2722,6 +2844,23 @@ A rule between the widgets before and after it, in a body or in a menu. Its valu
 
 **Guide:** §5.3.
 
+#### `app_menus:`
+
+**Schema:** `$defs/w_app_menus`.
+
+In the menu that holds the applications (`app_menus:` a title, §8.4): their menus here, each a
+submenu, except those an `app_menu:` above it has placed. Elsewhere it draws nothing. **Guide:**
+§5.25.
+
+#### `app_menu:`
+
+**Schema:** `$defs/w_app_menu`.
+
+One application in the menu that holds the applications: `app:` its mount id (a state key or an
+expression). While it runs it is that application's menu, titled by the label; otherwise it is an
+item, as a `menu_item:` action is, with its `icon:` and `on:` (the shell opens it). An `app_menus`
+entry after it leaves that application out. **Guide:** §5.25.
+
 #### `windows_menu:`
 
 **Schema:** `$defs/w_windows_menu`.
@@ -2941,6 +3080,13 @@ One grid: a header row of `columns:` over `rows:` rows of `cells:`.
   the document does, in `on:`.
 - `resizable:` (default true) lets the user drag the column seams; the widths persist at
   `tree.<id>.columns`, as a resizable grid's (`group:`). `borders:` is a layout's.
+- `fill: true` makes the table take the rest of its window. Across, its px columns are their
+  widths at the least and share the width past them in proportion to those widths (unless the
+  table has `"N%"` columns, which take the spare width as they do anyway). Down, in a window with a
+  height of its own, its rows' area runs down to what the window draws after it. The reader
+  writes how many rows fit there to `tree.<id>.fit` (an int; 0 in a window that fits its content,
+  which has no room past the table's), so a document can page by it. In a window that fits its
+  content the table is drawn as without `fill:`.
 - `<id>` is its `id:`, else its label, else one made from its place in the tree.
 - Its own `on_click:`, `on_hover:` and `tooltip:` do nothing: they belong on its cells.
 - **Selection:** `select:` is `none` (the default), `single` or `multi` (`multiple` the same; a
@@ -3345,8 +3491,9 @@ program can catch with `try`.
 **The read-lane built-ins** are `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=`, `>=`, `=`, `!=`, `int`,
 `float`, `str`, `is-int`, `is-float`, `is-string`, `is-null`, `is-list`, `type-of`, `not`, `and`,
 `or`, `list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
-`state-exists`, `state-children`, `state-data-get`, `state-json`, `state-root-path`,
-`state-has-expiry`, `state-is-expired`, `json-parse`, `json-encode`, `time-now`, and every
+`state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
+`state-json`, `state-root-path`, `state-has-expiry`, `state-is-expired`, `json-parse`,
+`json-encode`, `time-now`, and every
 standard-library function (§11.4) except `math.random`.
 
 **Async verbs.** An async verb starts work that may take a while (a network request, a job). A
@@ -3509,6 +3656,17 @@ keep the built-in.
 
 - An object is a dict in the document's key order, an array a list, a string a string, `true` and
   `false` the booleans, `null` nil.
+
+#### Code
+
+| Call | Result |
+|---|---|
+| `(parse text)` | DSL `text` as code: one form as it is, several (or none) in a `begin` |
+
+- With `eval`, `parse` runs text: `(eval (parse "(+ 1 2)"))` is 3. It runs nothing itself, and a
+  program could already run text with `spawn`; the exec console runs each entry this way.
+- Text that does not parse is a `ParseError` with its `line` and `col`. The text is read a slice
+  at a time, as a program's text is read inside its process.
 - A number with no fraction and no exponent is an int when it fits in 64 bits, and otherwise a
   float. Any other number is a float. A number too large for a double is an error.
 - A repeated key keeps its first place and takes its last value.
@@ -3795,6 +3953,8 @@ absent.
 | `(state-get p)` | the node's text; nil when it is absent |
 | `(state-exists p)` | whether the node exists |
 | `(state-children p)` | a list of every node under `p`, its descendants included, in pre-order, each by its full name from the application's root; `()` when `p` is absent |
+| `(state-child-names p)` | the names of `p`'s own children, in name order; `()` when `p` is absent |
+| `(state-info p)` | the node's record, a dict (below); nil when it is absent |
 | `(state-root-path)` | the program's scope, as a path from the application's root; `""` for none |
 | `(state-json p)` | the subtree's values as JSON text, keyed by paths relative to `p` (`""` for `p`'s own); nil when absent |
 | `(state-data-get p)` | a copy of what the node's data channel holds; nil when nothing |
@@ -3803,6 +3963,15 @@ absent.
   removing `(state-root-path)` and the dot after it.
 - `state-data-get` returns a value the program stored as a deep copy, octets stored there as
   bytes, and any other host value as a data object.
+- `state-info`'s record is what the state inspector shows: `path` (normalized), `name`, `value`,
+  `type` (the value's type name: `"std::string"` for text, `"int"`, `"double"`, `"bool"` and so
+  on for a value the host wrote typed, `""` for a node never written), `data_type` (`""` for
+  none), `comment`, `hidden`, `read_only`, `properties` (a dict of strings: `min`, `max`, `unit`
+  ...), `modified` (seconds since 1970 UTC, 0 for never), `revision` (a count that moves with
+  each change of its value or data), `children` (a count), `link`, `link_mode` and
+  `link_writable` (the last hop's own: `""`, `"transparent"` or `"opaque"`), `expires` (seconds
+  since 1970 UTC, or nil) and `expired`. The value, type and children are those of the node a
+  read lands on, a hole's target.
 
 #### Writing
 
@@ -3813,6 +3982,7 @@ absent.
 | `(state-data-set p x)` | stores `x` on the node's data channel; nil |
 | `(state-set-tree p x)` | writes a value of dicts, lists and scalars as the subtree at `p`; nil |
 | `(state-from-json p text)` | sets each value of JSON `text` (as `state-json` writes it) under `p`; nil |
+| `(state-set-typed p x [type])` | writes `x` as a value of the node's own type, or of `type`, keeping the type; the text stored |
 
 - `state-set` writes a string as it is, an int as its digits, a float in its shortest form
   (§11.1), a bool as `true` or `false`, nil as `""`, and any other value in its printed form.
@@ -3831,6 +4001,13 @@ absent.
   nesting deeper than 512, and an empty path are `ValueError`s.
 - `state-from-json` checks the whole document first; a malformed one changes nothing and is an
   error naming the line.
+- `state-set-typed` is the state inspector's write-back. An integer type (`int`, `unsigned int`,
+  `int64` ...) takes an integer in its range, stored as its digits; `float` and `double` a
+  number, in its shortest form; `bool` `true`, `false`, `1` or `0`, stored as `1` or `0`; `char`
+  one character; any other type the text as it is. The node keeps its type, where `state-set`
+  makes it `"std::string"`; with `type`, it takes that one. An absent node with no `type` is
+  written as `state-set` writes it. A value not of the type is a `ValueError` and a read-only node
+  a `PermissionError`; neither writes anything.
 
 #### Atomic updates
 
@@ -3929,12 +4106,16 @@ Each reads and writes one node with no other write between: not another program,
 | `(fork)` | the child's pid in the parent, 0 in the child |
 | `(self-pid)`, `(self-uid)` | the program's pid; its user id |
 | `(kill pid)`, `(pause pid)`, `(resume pid)` | true when done or requested; false for a pid the program cannot reach |
-| `(ps)` | a list of `{pid name status priority uid steps scope}` |
+| `(ps)` | a list of `{pid name status priority uid steps scope owner}` |
 | `(inspect pid)` | a dict of the process's status, budgets and use, or nil |
 | `(set-priority [pid] p)` | true when applied, false for a pid the program cannot see |
 | `(get-priority [pid])` | `{base effective floor policy}`, or nil |
 
 - A program sees and controls only its document's processes, its mounts' included.
+- A document's processes are named for what runs them: `action` and the start of its program,
+  `on_tick` (`on_key`, `on_pointer`, `on_signal`), `init`, or what `spawn` named.
+  `owner` is the document's owner tag (`"ari#<n>:<prefix>"`), which every process it starts
+  keeps.
 - `spawn-isolated`'s `args` is copied as `state-data-set` copies a value: a closure, a native
   function, a generator, a future, a lock form or an instance of a class (other than a built-in
   exception class), at any depth, is a `RuntimeError`, and no process starts. Without `args` the
@@ -4012,17 +4193,20 @@ Anything else is a `TypeError`. Sandbox-safe. **Guide:** §5.7.
 
 #### Applications
 
-**Registered:** `bind_mount_verbs` (`ariadne.cpp`); every runtime. **Lanes:** action, not
+**Registered:** `bind_mount_verbs` (`ariadne.cpp`); every runtime. A mounted document's
+`app-open` and `app-info` are `bind_open_verbs`' (`ariadne.cpp`) instead. **Lanes:** action, not
 `init:`.
 
-These act on the document's `mounts:` slots (§4.4) and its `front:` (§8.4). Called from a mounted
-document's program, every one but `app-request-view` is a `PermissionError`.
+These act on the document's `mounts:` slots (§4.4) and its `front:` (§8.4). The document's own
+programs have each verb as the first table says. A mounted document's programs have
+`app-request-view` as that table says, and `app-open` and `app-info` as the second table says;
+from them `app-close`, `app-view`, `app-focus` and `app-signal` are a `PermissionError`.
 
 | Verb | Arguments | Result | Errors | Needs |
 |---|---|---|---|---|
 | `app-open` | uri [as [args]] | the mount id | no `mounts:` slot (`RuntimeError`); `as` not an id (`ValueError`); `args` not a dict | sandbox-safe |
 | `app-close` | as | true when the entry existed | no slot | sandbox-safe |
-| `app-info` | uri | `{ok uri name description icons}`, `icons` a list of `{src size}`; `{ok: false, error}` when it cannot be read | | |
+| `app-info` | uri | `{ok uri name description icons}`, `icons` a list of `{src size}`; `{ok: false, error}` when it cannot be read | | sandbox-safe |
 | `app-request-view` | `"main"` or `"window"` | `"granted"`, `"asked"` or `"refused"` | | `request.main_view` for `"main"`, from a mount; sandbox-safe |
 | `app-view` | as, `"main"` or `"window"` | true | no `front:` key; `"main"` for an application with no scene, or on a host without `gl.scene` (`RuntimeError`) | sandbox-safe |
 | `app-focus` | as, `""` for none | true; the focus moves at the next drain | `as` not an id | |
@@ -4031,6 +4215,32 @@ document's program, every one but `app-request-view` is a `PermissionError`.
 - `app-request-view` from the document's own program is `"granted"` and does nothing; `"window"`
   is always `"granted"`.
 - `app-info` of an `http(s)` URI gives `ok: false`.
+
+From a mounted document's program, `app-open` and `app-info` ask the shell: the nearest document
+around the mount that has a `mounts:` slot. Both are async (§11.1) and need `request.open`, which
+a mount holds only while there is such a document (§11.9); without it each is a
+`PermissionError`.
+
+| Verb | Arguments | Result | Needs |
+|---|---|---|---|
+| `app-open` (async) | uri [opts] | `{opened kind error}` | `request.open`; sandbox-safe |
+| `app-info` (async) | uri | `{ok kind name description icons origin pinned publisher signature size error}` | `request.open`; sandbox-safe |
+
+- `kind` is `ari`, `aria` or `other`: a link's media type, then its extension; a local document's
+  extension.
+- `app-open` writes an entry in the first `mounts:` slot of that document, with `requested_by`,
+  the requesting application's name, and `from`, the text of `opts`'s `"from"`. When the slot
+  already has an entry for the same URI, it writes none, and `opened` is still true. The entry
+  then opens through that slot's `allow:`, `opening:` and sheet (§4.4). Nothing opens for `other`,
+  or on an error.
+- `app-open` is taken only within a second of the requesting application's own input (a click, a
+  key, or a link in its window), counted to the call. Otherwise its result has `opened` false and
+  an `error` saying it was dropped.
+- `app-info` reads the document's `meta:` without running any of it; a link's is read once it is
+  fetched.
+- A URI that is not a link must be one the requesting application may read itself, and a
+  relative one resolves against its own document. Any other, and any failure, is reported in
+  `error`, not raised.
 
 **Guide:** §6.8, §5.31.
 
@@ -4105,7 +4315,7 @@ has stopped a call is a `RuntimeError`.
 
 | Verb | Arguments | Result |
 |---|---|---|
-| `data-load` | name uri [as [path]] | the dataset's path; it loads in the background, and a failure shows in its status |
+| `data-load` | name uri [as [path]] | the dataset's path; it loads in the background, and a failure shows in its status. For a sandboxed caller, a URI it may not read or a format off the sandbox's list is a `PermissionError` |
 | `data-generate` | name generator [params] | the dataset's path; `params` is JSON text, `{}` by default |
 | `data-open` | name file [as] | the dataset's path; `file` is a `file-dialog` or `file-pick` handle, or the dict they return; it is read in the background, its `uri` `picked:N/<name>`. A handle the app does not hold is a `ValueError`; a format off the sandbox's list, for a sandboxed caller, a `PermissionError` |
 | `data-reload` | name | the dataset's path, or `""` when `name` names none |
@@ -4421,8 +4631,9 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
   `delegate.pointer`, `delegate.signals`, `extend.menubar`, `extend.context_menu`,
   `extend.settings`, `extend.tray`, `access.settings`, `access.settings.read`,
   `request.main_view`, `request.open`, `net.origin`. A mount holds a token when it asked for it
-  and its slot granted it. The outermost document holds every `delegate.*` and `extend.*` token
-  and `net.origin`, and no `access.*` or `request.*` token.
+  and its slot granted it (§4.4, *Grants*); `request.open` holds only while a document around the
+  mount has a `mounts:` slot to open a document in. The outermost document holds every
+  `delegate.*` and `extend.*` token and `net.origin`, and no `access.*` or `request.*` token.
 - **A capability token**, a fact about the host: `gl.scene`, `gl.scene.shaders`, `scene.physics`,
   `gl.ui.shaders`, `gl.shaders`, `gl.view`, `ui.windows`, `ui.menubar`, `ui.color`,
   `ui.group_click`, `ui.fullscreen`, `ui.maximize`, `ui.context_menu`, `input.mouse`,
@@ -4462,3 +4673,6 @@ These are normative only through the schema, for now; the guide describes them.
 - The direction a directional light's azimuth measures from (the guide's §5.4 and the code
   disagree on it).
 - How a `kinematic` body moves between the poses it is given.
+- Where the programs of a `mounts:` entry with a process of its own (§4.4, `processes:`) run, and
+  what confines that process. libcvc 4.0.12 starts the process, watches it, and keeps a copy of the
+  entry's state in it (the guide's §6.8).

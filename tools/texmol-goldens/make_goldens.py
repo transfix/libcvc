@@ -29,10 +29,15 @@ The goldens:
                         (f2d_driver.cpp), with the _f2d.pqr it writes beside it and a .json
   parser/1grl.tree.txt  the parser's group tree, a line a group, each residue with its phi and psi
                         (parser_driver.cpp), and 1grl.tree.json beside it
+  skin/<case>.xyz       SkinGenerator's points from 1pnx_n.pqr and a surface made from it by
+                        mesh_for_skin() below (skin_driver.cpp's mesh mode)
+  skin/<case>.txt       AtomPopulator's grid, boundary cells and skin from 1pnx_n.pqr, its rand()
+                        the port's generator (skin_driver.cpp's grid mode)
+  skin/1pnx_n.json      the cases, the TexMol sha, the platform and the files' SHA-256
 
---check compares the atoms, grids and tree exactly, each density to within 1e-5 relative, each
-torsion to within 1e-6 and the colours at all but 0.1% of the points, since a compiler may round a
-float sum, an exp or an acos differently.
+--check compares the atoms, grids, tree and skins exactly, each density to within 1e-5 relative,
+each torsion to within 1e-6 and the colours at all but 0.1% of the points, since a compiler may
+round a float sum, an exp or an acos differently.
 
     python3 tools/texmol-goldens/make_goldens.py            # write the goldens
     python3 tools/texmol-goldens/make_goldens.py --check    # they must not change
@@ -47,6 +52,7 @@ import json
 import os
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -81,6 +87,20 @@ SES_CASES = {
 # F2D generation (f2d_legacy): the roles, a skin atom radius of 1.1 Å (molsurf's default).
 F2D_ROLES = ("receptor", "ligand")
 F2D_SKIN_RADIUS = 1.1
+# Skin points (skin_legacy), on 1pnx_n.pqr. From a surface (mesh_for_skin's): name: (probe radius,
+# band width, clash distance), in Å. From a grid: name: (grid points along x, y, z, probe radius,
+# the shuffle's seed).
+SKIN_MESH_CASES = {
+    "1pnx_n_mesh": (1.1, 0.6, 1.1),  # F2Dock's server's (molsurf -populateSASUsingMesh)
+    "1pnx_n_mesh_wide": (1.4, 0.0, 2.0),
+}
+SKIN_GRID_CASES = {  # grids fine enough that a skin point's window reaches the next cells
+    "1pnx_n_grid64": ((64, 64, 64), 1.4, 1),
+    "1pnx_n_grid_uneven": ((56, 72, 96), 1.4, 7),  # each axis its own size
+}
+# mesh_for_skin's directions, in order: the axes, then the cube's corners, halved.
+SKIN_DIRECTIONS = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)] + [
+    (sx * 0.5, sy * 0.5, sz * 0.5) for sx in (1, -1) for sy in (1, -1) for sz in (1, -1)]
 FUNCTIONS = {"atom_hydro": "per-atom hydrophobicity", "residue_hydro": "per-residue hydrophobicity",
              "charge": "charge (ELECTROSTATIC_POTENTIAL)"}
 TOLERANCE = 1e-5
@@ -226,6 +246,39 @@ def points_for_f2d(pqr, out):
         f.write("\n".join(lines) + "\n")
 
 
+def pqr_atoms(pqr):
+    """A PQR file's atoms, in file order: (x, y, z, radius) as the file writes them."""
+    atoms = []
+    with open(pqr) as f:
+        for line in f:
+            if line.startswith(("ATOM", "HETATM")):
+                t = line.split()
+                atoms.append((t[-5], t[-4], t[-3], t[-1]))
+    return atoms
+
+
+def f32(text):
+    """A number as a float (float32), held as a Python float."""
+    return struct.unpack("<f", struct.pack("<f", float(text)))[0]
+
+
+def mesh_for_skin(pqr, out):
+    """SkinGenerator's surface (a .rawn: vertices and normals, no triangles) by a fixed rule: a
+    vertex for each atom, in file order, and each direction d of SKIN_DIRECTIONS, in order, at the
+    atom's centre plus its radius times d (centre and radius as floats), with d as its normal. Each
+    product is exact (d's parts are 0, 0.5 and 1), so a compiler that fuses a multiply and an add
+    makes the same mesh. skin_test makes it the same way from libcvc's molecule."""
+    lines = []
+    for x, y, z, r in pqr_atoms(pqr):
+        c, rr = (f32(x), f32(y), f32(z)), f32(r)
+        for d in SKIN_DIRECTIONS:
+            v = [c[k] + rr * d[k] for k in range(3)]
+            lines.append(" ".join(repr(float(u)) for u in v + list(d)))
+    with open(out, "w", newline="\n") as f:
+        f.write("%d 0\n" % len(lines))
+        f.write("\n".join(lines) + "\n")
+
+
 def colors_differ(made, kept):
     """Why two colour grids (.rgb) differ at more than COLOR_TOLERANCE of their points, or None:
     another compiler's exp() may tip two atoms' nearly equal blobs the other way."""
@@ -251,6 +304,8 @@ def main():
                                                        "texmol-goldens", "ses"))
     ap.add_argument("--f2d-out", default=os.path.join(REPO, "src", "cvc", "tests", "data",
                                                        "texmol-goldens", "f2d"))
+    ap.add_argument("--skin-out", default=os.path.join(REPO, "src", "cvc", "tests", "data",
+                                                        "texmol-goldens", "skin"))
     ap.add_argument("--check", action="store_true",
                     help="make the goldens in a scratch directory and compare them with --out")
     args = ap.parse_args()
@@ -263,12 +318,14 @@ def main():
     parser_exe = build(texmol, work, "parser_legacy")
     ses_exe = build(texmol, work, "ses_legacy")
     f2d_exe = build(texmol, work, "f2d_legacy")
+    skin_exe = build(texmol, work, "skin_legacy")
 
     out = os.path.join(work, "check") if args.check else args.out
     parser_out = os.path.join(work, "check-parser") if args.check else args.parser_out
     ses_out = os.path.join(work, "check-ses") if args.check else args.ses_out
     f2d_out = os.path.join(work, "check-f2d") if args.check else args.f2d_out
-    for d in (out, parser_out, ses_out, f2d_out):
+    skin_out = os.path.join(work, "check-skin") if args.check else args.skin_out
+    for d in (out, parser_out, ses_out, f2d_out, skin_out):
         if args.check and os.path.exists(d):
             shutil.rmtree(d)
         os.makedirs(d, exist_ok=True)
@@ -374,9 +431,41 @@ def main():
         }, f, indent=2)
         f.write("\n")
 
+    # Skin points (skin_driver.cpp): SkinGenerator on a surface made by a fixed rule, and
+    # AtomPopulator with the port's generator for rand().
+    mesh = os.path.join(work, "1pnx_n_skin.rawn")
+    mesh_for_skin(pqr, mesh)
+    skin_files = []
+    for case, (probe, band, clash) in sorted(SKIN_MESH_CASES.items()):
+        xyz = os.path.join(skin_out, case + ".xyz")
+        run([skin_exe, "mesh", pqr, mesh, repr(probe), repr(band), repr(clash), xyz])
+        os.remove(xyz + "r")  # the .xyzr SkinGenerator writes beside it: the same points, radii
+        skin_files.append(case + ".xyz")
+    for case, (dims, probe, seed) in sorted(SKIN_GRID_CASES.items()):
+        txt = os.path.join(skin_out, case + ".txt")
+        run([skin_exe, "grid", pqr] + [str(n) for n in dims] + [repr(probe), str(seed), txt])
+        skin_files.append(case + ".txt")
+    with open(os.path.join(skin_out, "1pnx_n.json"), "w", newline="\n") as f:
+        json.dump({
+            "library": "TexMol GOAFileTypes (PQR) + Blurmaps SkinGenerator (DPG) and "
+                       "AtomPopulator (rand() replaced by std::mt19937, skin_rand.h)",
+            "texmol": sha,
+            "input": "examples/data/molecules/1pnx_n.pqr",
+            "input_sha256": sha256(pqr, text=True),
+            "mesh_sha256": sha256(mesh, text=True),
+            "mesh_cases": {c: {"probe_radius": v[0], "band_width": v[1], "clash_distance": v[2]}
+                           for c, v in sorted(SKIN_MESH_CASES.items())},
+            "grid_cases": {c: {"dims": list(v[0]), "probe_radius": v[1], "seed": v[2]}
+                           for c, v in sorted(SKIN_GRID_CASES.items())},
+            "sha256": {n: sha256(os.path.join(skin_out, n), text=True) for n in skin_files},
+            "made_by": "tools/texmol-goldens/make_goldens.py",
+            "platform": describe_platform(),
+        }, f, indent=2)
+        f.write("\n")
+
     if not args.check:
-        print("wrote the goldens to " + out + ", " + parser_out + ", " + ses_out + " and " +
-              f2d_out)
+        print("wrote the goldens to " + out + ", " + parser_out + ", " + ses_out + ", " +
+              f2d_out + " and " + skin_out)
         return
     problems = []
     why = trees_differ(tree, os.path.join(args.parser_out, "1grl.tree.txt"))
@@ -411,6 +500,11 @@ def main():
                 open(os.path.join(args.f2d_out, name), "rb") as g:
             if f.read().replace(b"\r\n", b"\n") != g.read().replace(b"\r\n", b"\n"):
                 problems.append("f2d/" + name + " differs")
+    for name in skin_files:
+        with open(os.path.join(skin_out, name), "rb") as f, \
+                open(os.path.join(args.skin_out, name), "rb") as g:
+            if f.read().replace(b"\r\n", b"\n") != g.read().replace(b"\r\n", b"\n"):
+                problems.append("skin/" + name + " differs")
     if problems:
         raise SystemExit("the goldens changed (the new ones are in %s):\n  %s" %
                          (out, "\n  ".join(problems)))

@@ -238,6 +238,36 @@ fx::Decorator layout_box(fx::Box &box) {
   return [&box](fx::Element e) { return std::make_shared<LayoutBox>(std::move(e), box); };
 }
 
+// A cell of a table that fills its window (Layout::fill): `least` cells wide whatever its content
+// (what runs past its column is cut, as fx::size(WIDTH, EQUAL) cuts it), and growing by `grow`
+// with the table's room. FTXUI's gridbox gives a column the least grow of its cells, and shares
+// the width past the columns' out in proportion to it.
+class FillCell : public fx::Node {
+public:
+  FillCell(fx::Element child, int least, int grow)
+      : fx::Node(fx::Elements{std::move(child)}), least_(least), grow_(grow) {}
+
+  void ComputeRequirement() override {
+    children_[0]->ComputeRequirement();
+    requirement_ = children_[0]->requirement();
+    requirement_.min_x = least_;
+    requirement_.flex_grow_x = grow_;
+    requirement_.flex_shrink_x = 0;
+  }
+
+  void SetBox(fx::Box box) override {
+    fx::Node::SetBox(box);
+    children_[0]->SetBox(box);
+  }
+
+private:
+  int least_, grow_;
+};
+
+fx::Element fill_cell(fx::Element e, int least, int grow) {
+  return std::make_shared<FillCell>(std::move(e), least, grow);
+}
+
 // §5.20 where a rich text's links are on the screen, as of the frame last drawn: each piece of a
 // link (one a line, for a link that wraps) and its cells. The hit-test reads it (Impl::link_at).
 struct RichHits {
@@ -883,6 +913,7 @@ struct FtxuiBackend::Impl {
       Menubar,
       Menu,
       InlineMenu,
+      SubMenu, // ARIADNE_SHELL.md 4.9 (SH19) an open submenu of a dropdown: a popup beside its row
       Window,
       Grid,
       Backdrop,
@@ -973,6 +1004,8 @@ struct FtxuiBackend::Impl {
     std::vector<std::string> focus_order; // focusable leaves outside any dropdown, in walk order
     std::vector<std::string> menu_titles; // menubar menus, left to right
     std::map<std::string, std::vector<std::string>> menu_items; // dropdown -> its items
+    std::set<std::string> subs; // SH19 the submenu rows drawn in the open dropdown (their ids)
+    std::vector<fx::Element> sub_popups; // ... and the open ones' popups, innermost first
     std::vector<std::string> windows;                           // windows, in emit order
     std::set<std::string> closable;                             // windows drawn with an [x]
     std::set<std::string> maximizable;                          // ... with a maximize marker
@@ -1097,6 +1130,7 @@ struct FtxuiBackend::Impl {
   std::vector<float> pending_columns;
   bool have_columns = false;
   std::vector<float> last_columns;
+  int last_fit_rows = -1; // grid_fit_rows: the last grid's, -1 when it does not fill
   int term_w = 80, term_h = 24;
 
   // ---- across frames ---------------------------------------------------------------------------
@@ -1242,6 +1276,10 @@ struct FtxuiBackend::Impl {
     std::vector<int> size;
     std::vector<bool> fixed;
     bool seeded = false;
+    // A table that fills its window (Layout::fill): its columns are `size` (else `authored`) at
+    // the least, and grow in proportion to it with the table's room.
+    bool fill = false;
+    std::vector<int> authored; // each column's authored width in cells, 0 for none
   };
   struct SeamDrag {
     bool active = false;
@@ -1250,6 +1288,10 @@ struct FtxuiBackend::Impl {
     bool rows = true;
     int origin = 0;     // pointer row / column when the drag began
     int a0 = 0, b0 = 0; // the two tracks' sizes then
+    // Drawn cells per cell of size: a filling table draws its columns wider than their sizes, so
+    // a drag of the seam by d cells moves d / scale of size between them, and the seam follows
+    // the pointer.
+    float scale = 1.0f;
   };
 
   std::string focused;
@@ -1276,6 +1318,11 @@ struct FtxuiBackend::Impl {
     return dbl;
   }
   std::string open_menu;
+  // ARIADNE_SHELL.md 4.9 (SH19) the submenus open in it, outermost first (their rows' ids), and
+  // whether the innermost takes the focus on its first item when it is next drawn.
+  std::vector<std::string> open_subs;
+  bool sub_focus_first = false;
+  std::size_t sub_depth = 0; // walk: the open submenus the items being emitted are in
   std::string focus_before_menu;
   std::string open_combo;
   int combo_hi = 0;
@@ -1501,6 +1548,14 @@ struct FtxuiBackend::Impl {
   }
   bool activated(const std::string &id) {
     return pressed(id) || key(id, "Return") || key(id, "Space");
+  }
+
+  // SH19 the open submenus' popups, after their dropdown's, the outermost first (each over the one
+  // it opened from).
+  void flush_sub_popups() {
+    for (auto p = walk.sub_popups.rbegin(); p != walk.sub_popups.rend(); ++p)
+      popups.push_back(std::move(*p));
+    walk.sub_popups.clear();
   }
 
   // Hosted: an item of the menu being emitted, into the model: a tray menu's (§5.22), else the
@@ -1843,6 +1898,7 @@ struct FtxuiBackend::Impl {
     if (open_menu.empty())
       focus_before_menu = focused;
     open_menu = title;
+    open_subs.clear();
     const auto it = last.menu_items.find(title);
     focused = (it != last.menu_items.end() && !it->second.empty()) ? it->second.front() : "";
   }
@@ -1851,6 +1907,7 @@ struct FtxuiBackend::Impl {
     if (open_menu.empty())
       return;
     open_menu.clear();
+    open_subs.clear();
     focused = focus_before_menu;
   }
 
@@ -2334,7 +2391,16 @@ struct FtxuiBackend::Impl {
 
   void route_menu_key(const TermEvent &e) {
     const std::vector<std::string> &titles = last.menu_titles;
-    if (e.key == "Escape" || e.key == "F10" || e.key == "Tab") {
+    // ARIADNE_SHELL.md 4.9 (SH19) a submenu: Right (or Return, in the walk) on its row opens it,
+    // Left or Escape closes the innermost and puts the focus back on its row.
+    if (e.key == "Right" && last.subs.count(focused) &&
+        (open_subs.empty() || open_subs.back() != focused)) {
+      open_subs.push_back(focused);
+      sub_focus_first = true;
+    } else if ((e.key == "Left" || e.key == "Escape") && !open_subs.empty()) {
+      focused = open_subs.back();
+      open_subs.pop_back();
+    } else if (e.key == "Escape" || e.key == "F10" || e.key == "Tab") {
       close_menu();
     } else if (e.key == "Left" || e.key == "Right") {
       const auto at = std::find(titles.begin(), titles.end(), open_menu);
@@ -2344,7 +2410,7 @@ struct FtxuiBackend::Impl {
         open_menu_at(titles[static_cast<std::size_t>(i)]);
       }
     } else if (e.key == "Up" || e.key == "Down") {
-      const auto mi = last.menu_items.find(open_menu);
+      const auto mi = last.menu_items.find(open_subs.empty() ? open_menu : open_subs.back());
       if (mi != last.menu_items.end() && !mi->second.empty()) {
         const std::vector<std::string> &v = mi->second;
         const int n = static_cast<int>(v.size());
@@ -2498,6 +2564,18 @@ struct FtxuiBackend::Impl {
       return b != boxes.end() && inside(b->second, x, y);
     };
     if (!open_menu.empty()) {
+      // SH19 an open submenu's popup, innermost first: a click there is its item's
+      for (std::size_t i = open_subs.size(); i-- > 0;) {
+        const auto sd = boxes.find("menud|" + open_subs[i]);
+        if (sd != boxes.end() && inside(sd->second, x, y)) {
+          if (const Item *it = item_at(x, y, "", open_subs[i])) {
+            focused = it->id;
+            press_id = it->id;
+          }
+          open_subs.resize(i + 1);
+          return;
+        }
+      }
       const auto dd = boxes.find("menud|" + open_menu);
       if (shown.menu_popup == open_menu && dd != boxes.end() && inside(dd->second, x, y)) {
         if (const Item *it = item_at(x, y, "", open_menu)) {
@@ -2658,12 +2736,20 @@ struct FtxuiBackend::Impl {
                       b = static_cast<std::size_t>(sm.index);
     if (b >= gs.size.size())
       return;
+    // A filling table's two columns keep their least widths (authored, else as drawn) and share
+    // the drag in proportion to how much wider than those they are drawn.
+    const int drawn = drawn_size(sm, static_cast<int>(a)) + drawn_size(sm, static_cast<int>(b));
     for (std::size_t t : {a, b})
       if (!gs.fixed[t]) {
-        gs.size[t] = drawn_size(sm, static_cast<int>(t));
+        gs.size[t] = gs.fill && t < gs.authored.size() && gs.authored[t] > 0
+                         ? gs.authored[t]
+                         : drawn_size(sm, static_cast<int>(t));
         gs.fixed[t] = true;
       }
     seam_drag = SeamDrag{true, sm.sizes, sm.index, sm.rows, at, gs.size[a], gs.size[b]};
+    if (gs.fill && gs.size[a] + gs.size[b] > 0)
+      seam_drag.scale =
+          std::max(1.0f, static_cast<float>(drawn) / static_cast<float>(gs.size[a] + gs.size[b]));
   }
   void drag_seam(int at) {
     GridSizes &gs = grid_sizes[seam_drag.sizes];
@@ -2672,7 +2758,9 @@ struct FtxuiBackend::Impl {
     if (b >= gs.size.size())
       return;
     const int total = seam_drag.a0 + seam_drag.b0;
-    const int na = std::clamp(seam_drag.a0 + (at - seam_drag.origin), 1, std::max(1, total - 1));
+    const int moved =
+        static_cast<int>(std::lround(static_cast<float>(at - seam_drag.origin) / seam_drag.scale));
+    const int na = std::clamp(seam_drag.a0 + moved, 1, std::max(1, total - 1));
     gs.size[a] = na;
     gs.size[b] = std::max(1, total - na);
   }
@@ -2765,9 +2853,18 @@ struct FtxuiBackend::Impl {
           walk.menu_titles.end()) {
         close_menu(); // its menu is gone
       } else {
-        const std::vector<std::string> &v = walk.menu_items[open_menu];
-        if (!v.empty() && std::find(v.begin(), v.end(), focused) == v.end())
+        // SH19 a submenu whose row went closes, and the ones in it
+        for (std::size_t i = 0; i < open_subs.size(); ++i)
+          if (!walk.subs.count(open_subs[i])) {
+            open_subs.resize(i);
+            sub_focus_first = false;
+            break;
+          }
+        const std::vector<std::string> &v =
+            walk.menu_items[open_subs.empty() ? open_menu : open_subs.back()];
+        if (!v.empty() && (sub_focus_first || std::find(v.begin(), v.end(), focused) == v.end()))
           focused = v.front();
+        sub_focus_first = false;
       }
     }
     if (!open_combo.empty() && walk.combo_popup != open_combo)
@@ -2964,6 +3061,39 @@ bool FtxuiBackend::begin_menu(const char *label) {
     m.cur_menu = mid;
     return true;
   }
+  // ARIADNE_SHELL.md 4.9 (SH19) a submenu of an open dropdown: a row of its own, "Title ▸"; open,
+  // its items are a popup beside the row (end_menu), and they are the keys' list.
+  if (!m.opt.hosted && !m.cur_menu.empty()) {
+    // Its id is its menu's and its title, as the user sees it, not the push-id path it was drawn
+    // under: an application the shell lists by its - app_menus entry and, a tick later, by its
+    // app_menu: row stays one row, so a click or an open submenu does not lose it. A second row of
+    // one title in one menu is told apart by its count, as uid does.
+    std::string id = "sub|" + m.cur_menu + "/" + label;
+    if (const int n = ++m.id_uses[id]; n > 1)
+      id += "#" + std::to_string(n);
+    const std::size_t depth = m.sub_depth;
+    if (m.activated(id)) {
+      m.open_subs.resize(std::min(depth, m.open_subs.size()));
+      m.open_subs.push_back(id);
+      m.sub_focus_first = true;
+    }
+    const bool open = m.open_subs.size() > depth && m.open_subs[depth] == id;
+    fx::Element el = fx::text(std::string(" ") + label + " \xE2\x96\xB8 "); // U+25B8
+    if (m.has_focus(id) || open)
+      el = el | fx::inverted;
+    m.leaf(id, true, el);
+    m.walk.subs.insert(id);
+    if (!open)
+      return false;
+    Impl::Frame f;
+    f.type = Impl::Frame::Type::SubMenu;
+    f.id = id;
+    f.title = m.cur_menu; // the dropdown it is in, back when it ends
+    m.stack.push_back(std::move(f));
+    m.cur_menu = id;
+    ++m.sub_depth;
+    return true;
+  }
   // A submenu, or a menu outside the bar: an always-open list under a header line. Hosted, a
   // submenu's title goes into the model, and its items after it, one deeper.
   m.add(fx::text(std::string(label) + " ▸") | fx::bold);
@@ -2992,12 +3122,23 @@ void FtxuiBackend::end_menu() {
     m.cur_menu.clear();
     return;
   }
+  if (f.type == Impl::Frame::Type::SubMenu) { // SH19 beside its row, over the dropdown
+    m.cur_menu = f.title;
+    --m.sub_depth;
+    fx::Element dd = (f.items.empty() ? fx::text(" (empty) ") : fx::vbox(std::move(f.items))) |
+                     fx::border | fx::reflect(m.boxes["menud|" + f.id]) | fx::clear_under;
+    const fx::Box &row = m.boxes[f.id];
+    m.walk.sub_popups.push_back(
+        place(isolated(std::move(dd)), row.x_max + 1, std::max(0, row.y_min - 1)));
+    return;
+  }
   if (f.type == Impl::Frame::Type::Menu) {
     m.cur_menu.clear();
     fx::Element dd = (f.items.empty() ? fx::text(" (empty) ") : fx::vbox(std::move(f.items))) |
                      fx::border | fx::reflect(m.boxes["menud|" + f.id]) | fx::clear_under;
     const fx::Box &title = m.boxes[f.id];
     m.popups.push_back(place(isolated(std::move(dd)), title.x_min, title.y_max + 1));
+    m.flush_sub_popups();
     m.walk.menu_popup = f.id;
     return;
   }
@@ -3120,6 +3261,7 @@ void FtxuiBackend::end_tray_menu() {
   const fx::Box &title = m.boxes[f.id];
   m.popups.push_back(
       place(isolated(std::move(dd)), std::max(0, title.x_max + 1 - w), title.y_max + 1));
+  m.flush_sub_popups();
   m.walk.menu_popup = f.id;
 }
 
@@ -3145,13 +3287,24 @@ bool FtxuiBackend::menus_fit(const std::vector<std::string> &titles,
   return used <= m.term_w;
 }
 
-bool FtxuiBackend::menu_item_action(const char *label) {
+bool FtxuiBackend::menu_item_action(const char *label) { return menu_item_with(label, {}); }
+
+// ARIADNE_SHELL.md 4.7 (SH19c) an action item, its shortcut (if any) after its label, dimmed and in
+// parentheses when shadowed. No pictures in a terminal: the icon and the letter are not drawn.
+bool FtxuiBackend::menu_item_with(const char *label, const MenuItemLook &look) {
   Impl &m = *m_;
   if (m.ctx_collect) // §5.30 a context menu's document item
     return m.ctx_row(label, false, false);
   const std::string id = m.uid("mi|" + m.cur_menu + "/" + label);
   const bool hit = m.activated(id);
-  fx::Element el = fx::text(std::string(" ") + label + " ");
+  const std::string shortcut = look.shortcut.empty()    ? std::string()
+                               : look.shortcut_shadowed ? "(" + look.shortcut + ")"
+                                                        : look.shortcut;
+  fx::Element el = shortcut.empty()
+                       ? fx::text(std::string(" ") + label + " ")
+                       : fx::hbox({fx::text(std::string(" ") + label + "  "), fx::filler(),
+                                   look.shortcut_shadowed ? fx::text(shortcut + " ") | fx::dim
+                                                          : fx::text(shortcut + " ")});
   if (m.has_focus(id))
     el = el | fx::inverted;
   m.leaf(id, true, el);
@@ -3161,6 +3314,7 @@ bool FtxuiBackend::menu_item_action(const char *label) {
   if (m.opt.hosted && !m.cur_menu.empty()) {
     HostedMenuItem item{id, label, false, false, false};
     item.disabled = m.is_disabled(); // the host shows it dimmed, and it never runs
+    item.shortcut = shortcut;
     m.hosted_add(std::move(item));
   }
   return hit;
@@ -3770,6 +3924,7 @@ void FtxuiBackend::end_grid() {
     return;
   }
   m.last_tracks.clear();
+  m.last_fit_rows = -1;
 
   // A table: cells flow row-major into col_widths.size() columns (one per cell for a bare
   // horizontal layout, one column for a bare grid). px tracks fix a width, percent tracks stretch.
@@ -3811,6 +3966,31 @@ void FtxuiBackend::end_grid() {
     }
     report(m.last_columns);
   }
+  // Layout::fill across: each column with a width is that wide at the least (the user's, else the
+  // authored px) and grows with the table's room in proportion to it, unless the table has "N%"
+  // columns, which take the spare width as they always do. A column with no width keeps its
+  // content's.
+  bool fill_w = L.fill;
+  for (const Track &t : L.col_widths)
+    if (t.unit == Unit::Percent)
+      fill_w = false;
+  std::vector<int> least(static_cast<std::size_t>(cols), 0);
+  if (fill_w)
+    for (int c = 0; c < cols; ++c) {
+      const std::size_t k = static_cast<std::size_t>(c);
+      if (k < L.col_widths.size() && L.col_widths[k].unit == Unit::Px)
+        least[k] = std::max(1, m.px_to_cols(L.col_widths[k].value));
+      if (cs) {
+        cs->fill = true;
+        cs->authored.resize(static_cast<std::size_t>(cols), 0);
+        cs->authored[k] = least[k];
+        if (cs->fixed[k])
+          least[k] = cs->size[k];
+      }
+    }
+  else if (cs)
+    cs->fill = false;
+  constexpr int kAnyGrow = 1 << 20; // a rule's: the column grows by its cells', the least
   std::vector<fx::Elements> lines;
   for (int r = 0; r < rows; ++r) {
     if (inner && r > 0) {
@@ -3818,7 +3998,9 @@ void FtxuiBackend::end_grid() {
       for (int c = 0; c < cols; ++c) {
         if (c > 0)
           rule.push_back(fx::separator() | tint);
-        rule.push_back(fx::separator() | tint);
+        rule.push_back(fill_w && least[static_cast<std::size_t>(c)] > 0
+                           ? fill_cell(fx::separator() | tint, 0, kAnyGrow)
+                           : fx::separator() | tint);
       }
       lines.push_back(std::move(rule));
     }
@@ -3830,7 +4012,10 @@ void FtxuiBackend::end_grid() {
       fx::Element cell = i < n ? cells[static_cast<std::size_t>(i)] : fx::emptyElement();
       if (lit)
         cell = cell | fx::inverted;
-      if (cs && cs->fixed[static_cast<std::size_t>(c)]) {
+      if (fill_w && least[static_cast<std::size_t>(c)] > 0) {
+        const int w = least[static_cast<std::size_t>(c)];
+        cell = fill_cell(std::move(cell), w, w);
+      } else if (cs && cs->fixed[static_cast<std::size_t>(c)]) {
         cell = cell | fx::size(fx::WIDTH, fx::EQUAL, cs->size[static_cast<std::size_t>(c)]);
       } else if (c < static_cast<int>(L.col_widths.size())) {
         const Track &t = L.col_widths[static_cast<std::size_t>(c)];
@@ -3845,6 +4030,8 @@ void FtxuiBackend::end_grid() {
                                m.px_to_rows(L.row_heights[static_cast<std::size_t>(r)].value));
       if (r == 0 && cs) // a column's drawn width, for the drag that fixes it
         cell = cell | fx::reflect(m.boxes["col|" + key + "#" + std::to_string(c)]);
+      if (L.fill && c == 0 && r < 2) // the header's height and a row's, for the rows that fit
+        cell = cell | layout_box(m.boxes[(r == 0 ? "fhead|" : "frow|") + gid]);
       if (c > 0 && (inner || resizable)) {
         fx::Element sep = inner ? fx::separator() : fx::separatorEmpty();
         line.push_back(resizable
@@ -3857,10 +4044,42 @@ void FtxuiBackend::end_grid() {
     lines.push_back(std::move(line));
   }
   fx::Element box = lines.empty() ? fx::emptyElement() : fx::gridbox(std::move(lines));
+  // Layout::fill down: in a window with a height of its own (authored, the user's, maximized), the
+  // rows' area runs down to what the window draws after the table, blank past the last row, and
+  // the rows that fit there are reported (grid_fit_rows). Measured on the frame before, as a text
+  // view's fill is under ImGui: where the table starts in the window's body, what the body has
+  // after it (its content's height, not its box, which a frame stretches to the view), and the
+  // view's height. In a window that fits its content there is no more room: 0.
+  if (L.fill) {
+    const auto wi = m.windows.find(win);
+    const bool own_h = wi != m.windows.end() && (wi->second.maximized || wi->second.h > 0);
+    const auto at = [&](const std::string &k) -> const fx::Box * {
+      const auto it = m.boxes.find(k);
+      return it == m.boxes.end() ? nullptr : &it->second;
+    };
+    const fx::Box *g = at("fgrid|" + gid), *body = at("wbody|" + win), *view = at("wview|" + win),
+                  *head = at("fhead|" + gid), *row = at("frow|" + gid);
+    if (!own_h) {
+      m.last_fit_rows = 0;
+    } else if (g && body && view && head && wi->second.content_h > 0) {
+      const int top = g->y_min - body->y_min;
+      const int below = (body->y_min + wi->second.content_h - 1) - g->y_max;
+      // The grid's own height, inside any frame: the frame's lines are above `g` and in `below`.
+      const int room = (view->y_max - view->y_min + 1) - top - std::max(0, below);
+      const int head_h = std::max(1, head->y_max - head->y_min + 1);
+      const int row_h = (row ? std::max(1, row->y_max - row->y_min + 1) : 1) + (inner ? 1 : 0);
+      m.last_fit_rows = std::max(0, (room - head_h) / row_h);
+      if (room > 0)
+        box = box | fx::size(fx::HEIGHT, fx::GREATER_THAN, room);
+    } // else not laid out yet: the next frame measures it (-1, nothing reported)
+    box = box | layout_box(m.boxes["fgrid|" + gid]);
+  }
   if (outer)
     box = box | frame;
   m.add(box);
 }
+
+int FtxuiBackend::grid_fit_rows() const { return m_->last_fit_rows; }
 
 // ---- disabled / tooltip / pointer queries
 // ---------------------------------------------------------
@@ -5418,6 +5637,13 @@ bool FtxuiBackend::draw_image(const char *name, float width) {
   return true;
 }
 
+double FtxuiBackend::display_scale() const {
+  // A pixel-mode picture's cells are cell_w() of the terminal's pixels wide for cell_px_w document
+  // px. A half-block cell shows a picture's pixel a column: coarser than a px, so 1.
+  const Impl &m = *m_;
+  return m.pixels() ? double(m.cell_w()) / double(m.opt.cell_px_w) : 1.0;
+}
+
 bool FtxuiBackend::draw_image_fit(const char *name, float box_w, float box_h) {
   // The width whose aspect-following height fits the box: no bars in a terminal, but the same
   // bound on the picture.
@@ -6141,6 +6367,7 @@ void FtxuiBackend::seed_grid_tracks(const std::vector<float> &) {}
 std::vector<float> FtxuiBackend::grid_tracks() const { return {}; }
 void FtxuiBackend::seed_grid_columns(const std::vector<float> &) {}
 std::vector<float> FtxuiBackend::grid_columns() const { return {}; }
+int FtxuiBackend::grid_fit_rows() const { return -1; }
 void FtxuiBackend::begin_disabled() {}
 void FtxuiBackend::end_disabled() {}
 void FtxuiBackend::set_tooltip(const char *) {}
@@ -6169,6 +6396,7 @@ void FtxuiBackend::separator() {}
 bool FtxuiBackend::button(const char *) { return false; }
 bool FtxuiBackend::button_with(const char *, const ButtonLook &) { return false; }
 bool FtxuiBackend::menu_item_action(const char *) { return false; }
+bool FtxuiBackend::menu_item_with(const char *, const MenuItemLook &) { return false; }
 bool FtxuiBackend::item_clicked() { return false; }
 bool FtxuiBackend::item_hovered() { return false; }
 void FtxuiBackend::begin_item_group(const char *, const ItemGroupOptions &) {}
@@ -6223,6 +6451,7 @@ TextViewEvent FtxuiBackend::text_view(const char *, const char *, const std::str
 }
 void FtxuiBackend::focus_next_widget() {}
 bool FtxuiBackend::draw_image(const char *, float) { return false; }
+double FtxuiBackend::display_scale() const { return 1.0; }
 void FtxuiBackend::begin_backdrop(const Backdrop &) {}
 void FtxuiBackend::end_backdrop() {}
 bool FtxuiBackend::draw_image_fit(const char *, float, float) { return false; }

@@ -175,6 +175,19 @@ struct vehicle_look {
   bool operator==(const vehicle_look &) const = default;
 };
 
+// An archetype's own navigator settings (`nav:`, OW7i, ARIADNE_WORLDS.md §18.11), each 0 for the
+// world's: `goal_radius`, how near (m) its goal nav@1 has arrived (the world's 3 m); and what its
+// navigator senses under fog: `rays` rays out to `range` m over `fov` rad, every `sense_every`
+// navigator ticks (the world's 120 rays out to 60 m a Humvee's length, all round, every 4).
+struct vehicle_nav {
+  double goal_radius = 0.0, range = 0.0, fov = 0.0;
+  int rays = 0, sense_every = 0;
+  bool any() const {
+    return goal_radius > 0.0 || range > 0.0 || fov > 0.0 || rays > 0 || sense_every > 0;
+  }
+  bool operator==(const vehicle_nav &) const = default;
+};
+
 // A vehicle the world offers (ARIADNE_WORLDS.md §14, L2), beside the avatars' archetypes:
 //
 //   plant        what drives it, in the world's own physics: jolt (the Jolt vehicle), kinematic
@@ -194,6 +207,8 @@ struct vehicle_look {
 //                holon::set_driver), from within `reach` metres of its chassis box (3 m)
 //   controls     the control scheme a driver drives it with (controls.h): car or boat; "" by its
 //                plant (a dynamicboat's boat, every other car)
+//   nav          its own navigator settings (vehicle_nav; OW7i), as one per vehicle type: its
+//                vehicles then have navigators of their own
 struct vehicle_archetype {
   std::string id;
   std::string plant = "jolt";
@@ -205,6 +220,7 @@ struct vehicle_archetype {
   bool drivable = false;
   double reach = 3.0;
   std::string controls;
+  vehicle_nav nav;
   bool operator==(const vehicle_archetype &) const = default;
 };
 // The control scheme a driver drives A with: its controls, or by its plant (boat or car).

@@ -23,6 +23,7 @@
 #include <cvc/ariadne/conference/room_intrinsics.h>
 #include <cvc/ariadne/conference/room_rules.h> // write_room_rules
 #include <cvc/ariadne/conference/room_scene.h> // room_world_source
+#include <cvc/ariadne/conference/room_wakes.h> // C6: the relay's wake record
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/holon_sync.h>
 #include <cvc/ariadne/loader.h>
@@ -42,6 +43,7 @@
 #include <cvc/ariadne/world_pack.h>
 #include <cvc/ariadne/world_rules.h>
 #include <cvc/ariadne/world_spawns.h>
+#include <cvc/ariadne/world_trace.h> // OW7j: a world trace
 #include <cvc/ariadne/world_vehicles.h>
 #include <cvc/ariadne/world_worker.h>
 #include <cvc/core/app.h>
@@ -61,14 +63,16 @@
 #include <cvc/physics/backend.h>
 #include <cvc/physics/dyn_boat_plant.h> // StepBench: the tactical hull
 #include <cvc/physics/g1_walker.h>
-#include <cvc/physics/nav_plant.h>     // nav_plant_options
-#include <cvc/physics/ocean_surface.h> // StepBench: the water node's sea
+#include <cvc/physics/nav_plant.h>      // nav_plant_options
+#include <cvc/physics/ocean_surface.h>  // StepBench: the water node's sea
+#include <cvc/physics/wake_replica.h>   // C6: the wake mirror
 #include <cvc/physics/world.h>
 #include <cvc/physics/world_geometry.h> // wet_friction
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h> // GB5: a joined lab's room_call_client
 #include <cvc/world/city_bundle.h>         // SC1: Austin's joiners, on a real bundle
 #include <cvc/world/model_assets.h>        // a theme's models as catalog entries
+#include <cvc/world/npy.h>                 // a DEM for a world identity test
 #include <cvc/world/surface.h>
 #include <cvc/world/weather.h>
 #include <cvc/world/world_geometry.h>
@@ -1155,6 +1159,14 @@ TEST(AriadneSceneWorld, AWorldNodesVisibilityFollowsItsWorld) {
   EXPECT_TRUE(r.scene.world.present);
   EXPECT_EQ(r.scene.world.source, "flat");
   EXPECT_DOUBLE_EQ(r.scene.world.cell, 4.0);
+  EXPECT_FALSE(r.scene.world.thread); // the frame's thread unless the document asks
+  {
+    std::string threaded = kWorlds;
+    threaded.replace(threaded.find("cell: 4 }"), 9, "cell: 4, thread: true }");
+    const LoadResult t = fresh_load(threaded);
+    ASSERT_TRUE(t.ok) << t.error;
+    EXPECT_TRUE(t.scene.world.thread);
+  }
   ASSERT_EQ(r.scene.nodes.size(), 4u);
   EXPECT_EQ(r.scene.nodes[0].world, "generated");
   EXPECT_EQ(r.scene.nodes[0].visible_bind, "scene.world.on.land");
@@ -3529,6 +3541,75 @@ TEST(AriadneWorldVehicles, TwoJoltHumveesMeetingHeadOnInAStreetBothGetPast) {
 // A fleet's size key (vehicles.fleets.<f>.size) starts at its count: writing it adds vehicles
 // after its last or takes its last ones off, and the fleet is laid out again from its seed. A
 // size out of range is held to 1..256, and the key says what the fleet holds.
+// vehicles.pick.at "x,y" answers in vehicles.pick.id with the placed vehicle nearest the point (of
+// vehicles.pick.fleet's fleet when it names one), and counts its answers in pick.rev: a map view's
+// click follows a vehicle with it. The same point again (a third field after it) picks again.
+TEST(AriadneWorldVehicles, APickFindsTheNearestVehicle) {
+  REQUIRE_YAML();
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("fleet_pick", R"(requires: [scene.physics]
+world:
+  vehicles:
+    archetypes:
+      v: { plant: kinematic, vehicle: humvee, controllers: [nav@1, none] }
+    start:
+      - { fleet: pack, archetype: v, count: 12, spawn: scattered, seed: 3, rally: { count: 3 },
+          policy: builtin }
+      - { fleet: lone, archetype: v, count: 1, spawn: scattered, seed: 9, policy: builtin }
+scene:
+  clock: { paused: true }
+  physics: {}
+  world: { source: square, cell: 2 }
+  nodes:
+    - node: square
+      world: square
+      source: { box: { size: [160, 160, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)")
+               .string());
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  const auto settle = [&] {
+    art.drain();
+    art.step_world(1);
+    art.drain();
+  };
+  settle();
+  const std::vector<entity_info> ents = v->entities();
+  ASSERT_EQ(ents.size(), 13u);
+  const entity_info *target = nullptr, *lone = nullptr;
+  for (const entity_info &e : ents) {
+    if (e.fleet == "pack" && !target)
+      target = &e;
+    if (e.fleet == "lone")
+      lone = &e;
+  }
+  ASSERT_TRUE(target && lone && target->placed && lone->placed);
+  EXPECT_EQ(val(app, "vehicles.pick.id"), ""); // nothing asked yet
+  cvc::state &at = cvc::state::instance(app)("vehicles.pick.at");
+  at.value(std::to_string(target->x + 0.5) + "," + std::to_string(target->y - 0.5));
+  settle();
+  EXPECT_EQ(val(app, "vehicles.pick.id"), std::to_string(target->id));
+  EXPECT_EQ(val(app, "vehicles.pick.rev"), "1");
+  // Only the lone fleet's, however near the pack's is.
+  cvc::state::instance(app)("vehicles.pick.fleet").value(std::string("lone"));
+  at.value(std::to_string(target->x) + "," + std::to_string(target->y) + ",2");
+  settle();
+  EXPECT_EQ(val(app, "vehicles.pick.id"), std::to_string(lone->id));
+  EXPECT_EQ(val(app, "vehicles.pick.rev"), "2");
+  // No such fleet: no vehicle.
+  cvc::state::instance(app)("vehicles.pick.fleet").value(std::string("none"));
+  at.value(std::to_string(target->x) + "," + std::to_string(target->y) + ",3");
+  settle();
+  EXPECT_EQ(val(app, "vehicles.pick.id"), "");
+  // Not a point: nothing changes.
+  at.value(std::string("here"));
+  settle();
+  EXPECT_EQ(val(app, "vehicles.pick.rev"), "3");
+}
+
 TEST(AriadneWorldVehicles, AFleetsSizeKeyAddsAndTakesOffVehicles) {
   REQUIRE_YAML();
   cvc::app app;
@@ -13292,6 +13373,257 @@ TEST(AriadneOneWorld, AClientsReplicaHasTheRelaysWater) {
   fs::remove_all(dir, ec);
 }
 
+// ----------------
+// The relay's wake on its clients (ARIADNE_WORLDS.md section 18.10, C6): the relay publishes a
+// record of each wake (conference::room_wakes), and a client regenerates the waves from the same
+// bodies' poses (cvc::physics::wake_replica), never making a wake of its own.
+// ----------------
+namespace {
+
+// kBoatDrivable's lake with its wake on.
+std::string boat_wake_doc() {
+  std::string doc = kBoatDrivable;
+  const std::string at = "      wave_amp: 0\n";
+  doc.insert(doc.find(at) + at.size(), "      wake_push: 1\n");
+  return doc;
+}
+
+// The lake's world as a relay runs it: two launches, one running east at full throttle past the
+// other, moored, 6 m off its line; a server holon running the world on its clock.
+struct wake_relay_run {
+  cvc::app app;
+  LoadResult r;
+  std::unique_ptr<SceneWorld> w;
+  std::unique_ptr<holon> h;
+  std::uint64_t runner = 0, moored = 0;
+  cvc::physics::field_id water;
+  bool ok = false;
+  explicit wake_relay_run(const std::string &doc) {
+    r = load_vehicles(doc.c_str());
+    if (!r.ok)
+      return;
+    std::vector<std::string> warnings;
+    w = SceneWorld::from_scene(app, r.scene, "", "physics", &warnings);
+    if (!w)
+      return;
+    w->sync(&warnings);
+    WorldVehicles &v = *w->vehicles();
+    runner = spawn_kind(v, "launch", -25.0, 0.0);
+    moored = spawn_kind(v, "launch", -5.0, 6.0);
+    entity_intent go;
+    go.command = entity_intent::mode::replace;
+    go.steer = 0.0;
+    go.accel = 3.0;
+    v.set_intent(runner, go);
+    h = std::make_unique<holon>(holon_role::server, one_world_holon());
+    std::string why;
+    if (!h->attach_world(w.get(), &why))
+      return;
+    for (const auto &[node, id] : w->node_fields())
+      if (node == "water")
+        water = id;
+    ok = water.valid();
+  }
+};
+
+} // namespace
+
+// The relay's record (room_wake_relay): its water's wake with the window where the boats are, the
+// phase on the room's clock and the two launches by their entity pids. A mirror given the record
+// and the relay's own poses of the launches at its wave ticks has the relay's waves to the bit:
+// the record's phase, window and body ids, and a boat's hull from its preset at its streamed
+// origin, are what the relay's wake heard.
+TEST(AriadneOneWorld, TheRelaysWakeRecordMirrorsItsWavesToTheBit) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  wake_relay_run run(boat_wake_doc());
+  ASSERT_TRUE(run.ok);
+  conference::room_wake_relay relay;
+  const std::string room = "lake";
+  const double dt = run.h->clock().fixed_dt();
+  const vehicle_archetype &launch = run.r.scene.vehicles[0];
+  std::unique_ptr<cvc::physics::wake_replica> mirror;
+  conference::room_wake pinned;
+  pinned.cells = -1;
+  std::map<std::uint32_t, cvc::physics::body_state> prev; // the launches at the step before
+  std::vector<std::array<double, 2>> probes;
+  for (double x = -30.0; x <= 20.0; x += 5.0)
+    for (double y = -10.0; y <= 15.0; y += 5.0)
+      probes.push_back({x, y});
+  double worst = 0.0, peak = 0.0;
+  int compared = 0;
+  for (int i = 0; i < 120 * 8; ++i) {
+    run.h->advance(dt);
+    relay.step(run.app, room, run.w.get(), *run.h);
+    const std::uint64_t tick = run.h->tick();
+    ASSERT_EQ(relay.wakes().size(), 1u);
+    const conference::room_wake &rec = relay.wakes()[0];
+    if (!mirror) {
+      const cvc::physics::field f = run.w->world().get_field(run.water);
+      mirror = std::make_unique<cvc::physics::wake_replica>(rec.params(f.wake.shore), dt);
+      mirror->set_phase(rec.phase);
+    }
+    if (!(rec == pinned)) { // the record's window, as a client takes it when the record moves
+      mirror->pin(rec.placed, rec.ci, rec.cj, rec.moved_at);
+      pinned = rec;
+    }
+    // The wave tick the relay's last step stepped at (its poses those at the tick before).
+    if (tick >= 1 &&
+        (tick - 1 + rec.period_steps - rec.phase % rec.period_steps) % rec.period_steps == 0 &&
+        !prev.empty()) {
+      std::vector<cvc::physics::wake_source> sources;
+      for (const conference::room_wake_source &s : rec.sources) {
+        const auto it = prev.find(s.body);
+        if (it == prev.end())
+          continue;
+        cvc::physics::wake_source src;
+        src.id = s.body;
+        src.shape = cvc::physics::wake_shape::of(boat_desc_of(launch).boat.hull);
+        src.position = it->second.position;
+        src.rotation = it->second.rotation;
+        sources.push_back(src);
+      }
+      mirror->step(tick - 1, static_cast<double>(tick - 1) * dt, sources,
+                   run.w->world().get_field(run.water));
+      for (const std::array<double, 2> &p : probes) {
+        const double relay_h = run.w->world().field_wake_height(run.water, p[0], p[1]);
+        peak = std::max(peak, std::fabs(relay_h));
+        worst = std::max(worst, std::fabs(mirror->height(p[0], p[1]) - relay_h));
+      }
+      ++compared;
+    }
+    // The launches' hull bodies now, by body id (the record's).
+    prev.clear();
+    for (const entity_info &e : run.w->vehicles()->entities())
+      if (e.placed)
+        prev[e.chassis.value] = run.w->world().state(e.chassis);
+  }
+  const conference::room_wake &rec = relay.wakes()[0];
+  std::printf("[wake record] %s window at (%lld, %lld), phase %llu of %llu, %zu sources (%s %s); "
+              "%d wave steps compared, the mirror off the relay by %.3g m (waves up to %.4f m); "
+              "%llu record writes\n",
+              rec.placed ? "placed" : "no", static_cast<long long>(rec.ci),
+              static_cast<long long>(rec.cj), static_cast<unsigned long long>(rec.phase),
+              static_cast<unsigned long long>(rec.period_steps), rec.sources.size(),
+              rec.sources.empty() ? "" : rec.sources[0].pid.c_str(),
+              rec.sources.size() < 2 ? "" : rec.sources[1].pid.c_str(), compared, worst, peak,
+              static_cast<unsigned long long>(relay.writes()));
+  EXPECT_EQ(rec.node, "water");
+  EXPECT_TRUE(rec.placed);
+  ASSERT_EQ(rec.sources.size(), 2u) << "both launches make waves";
+  EXPECT_EQ(rec.sources[0].pid, conference::entity_pid(run.runner));
+  EXPECT_EQ(rec.sources[1].pid, conference::entity_pid(run.moored));
+  EXPECT_GT(compared, 100);
+  EXPECT_GT(peak, 0.01) << "the runner made waves";
+  EXPECT_EQ(worst, 0.0) << "the mirror is the relay's wake to the bit";
+  EXPECT_LT(relay.writes(), 20u) << "written when it changes, not every step";
+
+  // The section round-trips.
+  const std::vector<conference::room_wake> back = conference::read_room_wakes(run.app, room);
+  ASSERT_EQ(back.size(), 1u);
+  EXPECT_TRUE(back[0] == rec);
+  // A world the holon does not run publishes none.
+  conference::room_wake_relay other;
+  holon lone(holon_role::server, one_world_holon());
+  other.step(run.app, "elsewhere", run.w.get(), lone);
+  EXPECT_TRUE(other.wakes().empty());
+}
+
+// A client's replica of the relay's document follows the relay's wake: its water has no wake of
+// its own and reads the mirror (field::followed_wake), which steps on the relay's wave ticks from
+// the launches as the client's playout shows them, near the relay's waves.
+TEST(AriadneOneWorld, AClientsWaterFollowsTheRelaysWake) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  namespace fs = std::filesystem;
+  const fs::path dir = fs::temp_directory_path() / "cvc_c6_wake";
+  fs::create_directories(dir);
+  const fs::path doc = dir / "lake.ari";
+  {
+    std::ofstream out(doc, std::ios::binary);
+    out << "meta: { name: lake, min_libcvc: \"0.0.0\" }" << boat_wake_doc();
+  }
+  wake_relay_run run(boat_wake_doc());
+  ASSERT_TRUE(run.ok);
+  cvc::app &app = run.app;
+  register_world_block(app);
+  const std::string room = "lake";
+  conference::write_room_world_source(app, room,
+                                      {doc.string(), conference::file_sha256(doc.string())});
+  world_replica world;
+  for (int i = 0; i < 5 && !world.ready(); ++i)
+    world.pump(app, room);
+  ASSERT_TRUE(world.ready()) << world.status();
+  ASSERT_EQ(world.water().size(), 1u);
+  EXPECT_FALSE(world.water()[0].wake.on()) << "no wake of the client's own";
+  EXPECT_FALSE(world.water()[0].followed_wake) << "none to follow yet";
+
+  conference::room_wake_relay relay;
+  conference::room_entity_relay entities; // the launches' identities, as the relay sends them
+  entity_playout playout;
+  holon client(holon_role::client, room_holon_config());
+  conference::room_join(app, room, "ann");
+  cvc::physics::body_state feet;
+  feet.position = {60.0, 0.0, 1.0};
+  write_pose(app, room, "ann", feet, 1);
+  const double dt = run.h->clock().fixed_dt();
+  std::map<std::uint64_t, std::vector<double>> relay_heights; // by tick, at the probes
+  std::vector<std::array<double, 2>> probes;
+  for (double x = -30.0; x <= 20.0; x += 5.0)
+    for (double y = -10.0; y <= 15.0; y += 5.0)
+      probes.push_back({x, y});
+  for (int i = 0; i < 120 * 8; ++i) {
+    run.h->advance(dt);
+    relay.step(app, room, run.w.get(), *run.h);
+    entities.step(app, room, run.w->vehicles());
+    const std::uint64_t tick = run.h->tick();
+    // The relay's waves at the tick its last wave step heard, and the launches' poses as the stream
+    // sends them.
+    std::vector<double> hs;
+    for (const std::array<double, 2> &p : probes)
+      hs.push_back(run.w->world().field_wake_height(run.water, p[0], p[1]));
+    relay_heights[tick] = hs;
+    for (const entity_info &e : run.w->vehicles()->entities())
+      if (e.placed)
+        playout.apply(conference::entity_pid(e.id), entity_ride(e, &run.w->world()), tick);
+    if (i % 2 == 1) { // the client's frames at 60 Hz
+      playout.pump(app, room, 2.0 * dt);
+      client_pump(client, app, room, "ann", 2.0 * dt, &playout, &world);
+    }
+  }
+  ASSERT_EQ(world.water().size(), 1u);
+  EXPECT_FALSE(world.water()[0].wake.on());
+  EXPECT_TRUE(world.water()[0].followed_wake) << "the relay's wake, mirrored";
+  const cvc::physics::wake_replica *mirror = world.wake_mirror("water");
+  ASSERT_NE(mirror, nullptr);
+  EXPECT_GT(world.wake_steps(), 100u);
+  ASSERT_TRUE(mirror->stepped());
+  // The mirror at its last wave step against the relay's waves after that step.
+  const std::uint64_t at = mirror->last_step() + 1;
+  ASSERT_TRUE(relay_heights.count(at));
+  double worst = 0.0, peak = 0.0;
+  for (std::size_t k = 0; k < probes.size(); ++k) {
+    const double relay_h = relay_heights[at][k];
+    peak = std::max(peak, std::fabs(relay_h));
+    worst = std::max(worst, std::fabs(mirror->height(probes[k][0], probes[k][1]) - relay_h));
+  }
+  std::printf("[wake follow] the client's mirror at tick %llu (the relay at %llu): off the relay's "
+              "waves by %.4f m at most, the waves up to %.4f m; %llu wave steps\n",
+              static_cast<unsigned long long>(mirror->last_step()),
+              static_cast<unsigned long long>(run.h->tick()), worst, peak,
+              static_cast<unsigned long long>(world.wake_steps()));
+  EXPECT_GT(peak, 0.01);
+  // Measured on x86_64 MSVC (2026-12-06): 3.3 mm off waves up to 8.8 cm; pinned at twice that
+  // share.
+  EXPECT_LT(worst, 0.075 * peak) << "the relay's waves, from the launches as the client shows them";
+  // And the holon's water is that water.
+  EXPECT_EQ(client.water_revision(), world.water_revision());
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
 // The relay's sea through the room (OW5q): the relay publishes each water node's last keyframe with
 // what it has on (room_world_on's seas), and a client's replica of its document makes the same sea
 // (WaterRuntime::follow_sea) and hands the holon the new water with the tick it goes in after
@@ -13946,4 +14278,844 @@ TEST(AriadneWorldVehicles, EntitiesInOtherCollisionGroupsNeitherTouchNorSteerAro
   EXPECT_GT(passed, 10.0) << "and past it";
   head_on(1, 1, swerve, passed);
   EXPECT_GT(swerve, 0.3) << "in one group they steer around each other";
+}
+
+// ── A generated world's identity on its hosts (WORLD_IDENTITY.md section 6, WI3) ────────────────
+
+namespace {
+
+// The spec any host makes of kGenerated's settings with `seed` (no building library, no DEM): the
+// preset's counts and relief first, then the document's, as pycvc and the terrain lab now make it.
+cvc::world::world_spec generated_doc_spec(std::uint64_t seed) {
+  cvc::world::generated_world_params p;
+  p.preset = 0;
+  cvc::world::apply_world_preset(p);
+  p.seed = seed;
+  p.half_m = 150.0;
+  p.trees = 6;
+  p.rocks = 3;
+  p.buildings = 6;
+  return cvc::world::world_spec_of(p);
+}
+
+} // namespace
+
+TEST(AriadneWorldIdentity, TheNodePublishesItsWorldsSpecIdAndDigest) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  ASSERT_NE(w->generated_world("world"), nullptr);
+  const cvc::world::world_spec want = generated_doc_spec(5);
+  const std::string id = cvc::world::world_id(want);
+  EXPECT_EQ(val(app, "world.id"), id) << "the spec every host makes of the same settings";
+  EXPECT_EQ(w->world_id("world"), id);
+  EXPECT_EQ(cvc::world::world_id(cvc::world::world_spec_from_json(val(app, "world.spec"))), id);
+  EXPECT_EQ(cvc::world::world_id(w->world_spec("world")), id);
+  // The digest is the world's: made again from its spec (elsewhere), the same, layer by layer.
+  cvc::app elsewhere;
+  const cvc::world::world_digest_result again =
+      cvc::world::world_digest(cvc::world::generate_world(elsewhere, want));
+  EXPECT_EQ(val(app, "world.digest"), again.digest);
+  EXPECT_EQ(w->world_digest("world").digest, again.digest);
+  EXPECT_EQ(w->world_digest("world").layers, again.layers);
+  ASSERT_EQ(again.layers.size(), 8u);
+  // The app knows it by its id, and its dataset records it.
+  EXPECT_EQ(cvc::world::world_id(cvc::world::resolve_world(app, id.substr(0, 12))), id);
+  std::string recorded;
+  EXPECT_TRUE(dataset_world_identity(app, resolve_bind("", std::string(kDataRoot) + ".world"),
+                                     nullptr, &recorded, nullptr));
+  EXPECT_EQ(recorded, id);
+  // An unknown node has none.
+  EXPECT_EQ(w->world_id("ball"), "");
+  EXPECT_TRUE(w->world_digest("ball").digest.empty());
+}
+
+TEST(AriadneWorldIdentity, TheSeedIsExactAndRandomizeIsTheOneStep) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  // A seed past 2^53, which a double does not hold (F2), as the panel's field writes it.
+  const std::uint64_t big = (std::uint64_t(1) << 63) + 12345;
+  cvc::state::instance(app)("world.seed").value(std::string("9223372036854788153"));
+  cvc::state::instance(app)("world.request").value("regenerate");
+  w->sync(&warnings);
+  EXPECT_EQ(w->generated_world("world")->params.seed, big);
+  EXPECT_EQ(val(app, "world.seed"), "9223372036854788153");
+  EXPECT_EQ(w->world_id("world"), cvc::world::world_id(generated_doc_spec(big)));
+  // Randomize: the one rule, the full 64-bit step (F6).
+  cvc::state::instance(app)("world.request").value("randomize");
+  w->sync(&warnings);
+  EXPECT_EQ(w->generated_world("world")->params.seed, cvc::world::next_world_seed(big));
+  EXPECT_EQ(w->world_id("world"),
+            cvc::world::world_id(generated_doc_spec(cvc::world::next_world_seed(big))));
+}
+
+TEST(AriadneWorldIdentity, AWorldLoadsByItsId) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  const std::string five = w->world_id("world");
+  cvc::state::instance(app)("world.seed").value(std::string("9"));
+  cvc::state::instance(app)("world.request").value("regenerate");
+  w->sync(&warnings);
+  const std::string nine = w->world_id("world");
+  ASSERT_NE(nine, five);
+  EXPECT_EQ(val(app, "world.id"), nine);
+  // Writing an id (here its first 12 characters, as the panel shows it) loads that world.
+  cvc::state::instance(app)("world.id").value(five.substr(0, 12));
+  w->sync(&warnings);
+  EXPECT_EQ(w->world_id("world"), five);
+  EXPECT_EQ(val(app, "world.id"), five);
+  EXPECT_EQ(val(app, "world.seed"), "5") << "its params in the keys";
+  EXPECT_EQ(w->generated_world("world")->params.seed, 5u);
+  EXPECT_EQ(val(app, "world.pending"), "0");
+  // One the app does not know: it says so, and the world stays.
+  cvc::state::instance(app)("world.id").value("feedfacefeed");
+  w->sync(&warnings);
+  EXPECT_EQ(w->world_id("world"), five);
+  EXPECT_EQ(val(app, "world.id"), five);
+  EXPECT_NE(val(app, "world.status").find("no world 'feedfacefeed'"), std::string::npos)
+      << val(app, "world.status");
+}
+
+TEST(AriadneWorldIdentity, TheRebuildCheckComparesIds) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::app app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  cvc::state::instance(app)("world.auto").value("1");
+  const auto shown = w->generated_world("world");
+  const double amp = std::stod(val(app, "world.amp"));
+  // Below a millionth of a metre: the same spec, so the same world (F7).
+  cvc::state::instance(app)("world.amp").value(amp + 1e-8);
+  w->sync(&warnings);
+  EXPECT_EQ(w->generated_world("world"), shown) << "no new world for the same id";
+  EXPECT_EQ(val(app, "world.pending"), "0");
+  cvc::state::instance(app)("world.amp").value(amp + 1.0);
+  w->sync(&warnings);
+  EXPECT_NE(w->generated_world("world"), shown);
+  EXPECT_EQ(w->generated_world("world")->params.amp_m, amp + 1.0);
+}
+
+TEST(AriadneWorldIdentity, ADocumentNamesItsWorldByItsId) {
+  REQUIRE_YAML();
+  // A registry beside the document, holding a world of seed 23 that the document names by id.
+  cvc::world::world_registry reg;
+  const cvc::world::world_spec s23 = generated_doc_spec(23);
+  const std::string id = reg.add(s23);
+  const fs::path dir = write_doc("world_by_id", "").parent_path();
+  reg.save_jsonl((dir / "worlds.jsonl").string());
+  std::ofstream(dir / "world23.json") << cvc::world::world_spec_json(s23);
+  for (const std::string &named : {"{ id: " + id.substr(0, 12) + ", registry: worlds.jsonl }",
+                                   std::string("{ spec: world23.json }")}) {
+    const fs::path doc = write_doc("world_by_id", R"(scene:
+  physics: {}
+  nodes:
+    - node: world
+      type: generated_world
+      seed: 5
+      world: )" + named + "\n");
+    cvc::app app;
+    LoadResult r = load_file(app, doc.string());
+    ASSERT_TRUE(r.ok) << r.error;
+    std::vector<std::string> warnings;
+    std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+    ASSERT_NE(w, nullptr);
+    EXPECT_TRUE(warnings.empty()) << named << ": " << warnings.front();
+    EXPECT_EQ(w->world_id("world"), id) << named;
+    EXPECT_EQ(w->generated_world("world")->params.seed, 23u) << "the named world, not seed: 5";
+    EXPECT_EQ(val(app, "world.seed"), "23");
+    EXPECT_EQ(val(app, "world.trees"), "6");
+  }
+  // One it cannot resolve warns, and the node makes its settings' world.
+  const fs::path doc = write_doc("world_by_id", R"(scene:
+  physics: {}
+  nodes:
+    - node: world
+      type: generated_world
+      seed: 5
+      half: 150
+      trees: 6
+      rocks: 3
+      buildings: 6
+      world: { id: feedfacefeed }
+)");
+  cvc::app app;
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  EXPECT_TRUE(any_contains(warnings, "no world 'feedfacefeed'"));
+  EXPECT_EQ(w->world_id("world"), cvc::world::world_id(generated_doc_spec(5)));
+}
+
+TEST(AriadneWorldIdentity, ATerrainFileIsAnInputByItsBytesNotItsPath) {
+  REQUIRE_YAML();
+  // The same DEM in two directories: one world, whichever host's path it is read from (F3).
+  const fs::path base = fs::temp_directory_path() / "ariadne_world_identity_dem";
+  std::string ids[2];
+  for (int i = 0; i < 2; ++i) {
+    const fs::path dir = base / std::to_string(i);
+    fs::create_directories(dir);
+    cvc::world::write_npy((dir / "dem.npy").string(),
+                          std::vector<float>{0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f}, 3, 3);
+    const fs::path doc = dir / "dem.ari";
+    std::ofstream(doc) << R"(scene:
+  physics: {}
+  nodes:
+    - node: world
+      type: generated_world
+      seed: 3
+      half: 100
+      trees: 2
+      rocks: 1
+      buildings: 0
+      terrain: dem
+      terrain_file: dem.npy
+)";
+    cvc::app app;
+    LoadResult r = load_file(app, doc.string());
+    ASSERT_TRUE(r.ok) << r.error;
+    std::vector<std::string> warnings;
+    std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+    ASSERT_NE(w, nullptr);
+    EXPECT_EQ(w->generated_world("world")->params.terrain, "dem");
+    const cvc::world::world_spec s = w->world_spec("world");
+    ASSERT_EQ(s.inputs.count(cvc::world::world_input_terrain_file), 1u) << val(app, "world.status");
+    EXPECT_EQ(s.inputs.at(cvc::world::world_input_terrain_file).uri, "dem.npy")
+        << "the name the document gives it, not this host's path";
+    EXPECT_TRUE(s.params.terrain_file.empty());
+    EXPECT_EQ(val(app, "world.spec").find(dir.string()), std::string::npos);
+    ids[i] = w->world_id("world");
+  }
+  EXPECT_EQ(ids[0], ids[1]);
+  fs::remove_all(base);
+}
+
+TEST(AriadneWorldGym, EachEpisodeNamesItsWorldById) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  const std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles +
+                          R"(scene:
+  physics: {}
+  world: { source: land, cell: 4 }
+  nodes:
+    - node: land
+      type: generated_world
+      world: land
+      seed: 5
+      half: 100
+      trees: 6
+      rocks: 3
+      buildings: 8
+      body: {}
+)";
+  gym_options o;
+  o.regenerate = true;
+  const fs::path path = write_doc("gym_world_ids", doc);
+  WorldGym gym(path.string(), o);
+  const std::uint64_t big = (std::uint64_t(1) << 62) + 7;
+  const std::string a = gym.reset(11).world;
+  EXPECT_EQ(a.size(), 64u);
+  EXPECT_EQ(a, gym.world().world_id("land"));
+  EXPECT_EQ(val(gym.app(), "gym.world"), a);
+  EXPECT_EQ(val(gym.app(), "scene.world.id"), a) << "the world on's, as a document reads it";
+  gym.step({kNaN}, {kNaN});
+  EXPECT_EQ(gym.observe().world, a);
+  const std::string b = gym.reset(big).world;
+  EXPECT_NE(b, a);
+  EXPECT_EQ(gym.world().generated_world("land")->params.seed, big) << "the seed, exactly";
+  EXPECT_EQ(gym.reset(11).world, a) << "the same seed, the same world";
+  const gym_log &log = gym.log();
+  ASSERT_EQ(log.worlds.size(), 3u);
+  EXPECT_EQ(log.worlds.at(1), a);
+  EXPECT_EQ(log.worlds.at(2), b);
+  const fs::path csv = path.parent_path() / "gym_world_ids.csv";
+  ASSERT_TRUE(gym.save_log(csv.string()));
+  std::ifstream in(csv);
+  std::string header, row;
+  std::getline(in, header);
+  std::getline(in, row);
+  EXPECT_EQ(header.substr(header.rfind(',') + 1), "world");
+  EXPECT_EQ(row.substr(row.rfind(',') + 1), a);
+}
+
+// OW7i (ARIADNE_WORLDS.md §18.11): an archetype's own navigator settings (`nav:`, vehicle_nav), as
+// the demos keep one per vehicle type: how near its goal nav@1 has arrived, and what its navigator
+// senses. Its vehicles have navigators of their own, made with them; the others keep the world's.
+TEST(AriadneWorldVehicles, AnArchetypeHasNavigatorSettingsOfItsOwn) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  // What is wrong is said.
+  const auto error = [](const std::string &archetype) {
+    cvc::app app;
+    register_world_block(app);
+    LoadResult bad =
+        load_string(app, "world:\n  vehicles:\n    archetypes:\n      v: " + archetype +
+                             "\nscene:\n  nodes: []\n");
+    world_rules x = default_world_rules();
+    const Value *block = find_world_block(bad);
+    return block ? parse_world_block(*block, x) : std::string("no world: block");
+  };
+  EXPECT_EQ(error("{ nav: { goal_radius: 9, rays: 40, range: 30, fov: 180, sense_every: 2 } }"),
+            "");
+  EXPECT_NE(error("{ nav: { rays: 0 } }").find("nav: rays: expects a whole number"),
+            std::string::npos);
+  EXPECT_NE(error("{ nav: { sense_every: 1.5 } }").find("whole number"), std::string::npos);
+  EXPECT_NE(error("{ nav: { fov: 400 } }").find("nav: fov:"), std::string::npos);
+  EXPECT_NE(error("{ nav: { goal_radius: -1 } }").find("nav: goal_radius:"), std::string::npos);
+  EXPECT_NE(error("{ nav: 3 }").find("nav: expects a map"), std::string::npos);
+
+  const std::string doc =
+      std::string("requires: [scene.physics]\n") +
+      "world:\n"
+      "  vehicles:\n"
+      "    archetypes:\n"
+      "      humvee: { plant: kinematic, vehicle: humvee, controllers: [nav@1] }\n"
+      "      scout: { plant: kinematic, vehicle: humvee, controllers: [nav@1],\n"
+      "               nav: { goal_radius: 12, rays: 40, range: 30, fov: 180,\n"
+      "                      sense_every: 2 } }\n" +
+      kGymSquare;
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("archetype_nav", doc).string());
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  bool parsed = false;
+  for (const vehicle_archetype &a : v->archetypes())
+    if (a.id == "scout") {
+      parsed = true;
+      EXPECT_EQ(a.nav.goal_radius, 12.0);
+      EXPECT_EQ(a.nav.rays, 40);
+      EXPECT_EQ(a.nav.range, 30.0);
+      EXPECT_DOUBLE_EQ(a.nav.fov, 3.14159265358979323846);
+      EXPECT_EQ(a.nav.sense_every, 2);
+    } else {
+      EXPECT_FALSE(a.nav.any()) << a.id;
+    }
+  ASSERT_TRUE(parsed);
+  v->set_wander(false);
+  const auto spawn = [&](const std::string &arch, double y) {
+    entity_spec s;
+    s.archetype = arch;
+    s.placed = true;
+    s.x = -30.0;
+    s.y = y;
+    s.yaw = 0.0;
+    std::string why;
+    const std::uint64_t id = v->spawn(s, &why);
+    EXPECT_NE(id, 0u) << why;
+    return id;
+  };
+  const std::uint64_t h = spawn("humvee", -20.0), s = spawn("scout", 20.0);
+  const auto tick = [&] {
+    art.step_world(cvc::kSimTickQuanta);
+    art.drain();
+  };
+  tick();
+  tick();
+  const auto info = [&](std::uint64_t id) {
+    for (const entity_info &e : v->entities())
+      if (e.id == id)
+        return e;
+    return entity_info{};
+  };
+  const entity_info hi = info(h), si = info(s);
+  ASSERT_TRUE(hi.placed && si.placed);
+  EXPECT_NEAR(si.reach - hi.reach, 12.0 - 3.0, 1e-9) << "its goal radius, not the world's 3 m";
+  std::vector<std::uint8_t> occ;
+  int rows = 0, cols = 0;
+  EXPECT_TRUE(v->belief("kinematic@scout", occ, rows, cols)) << "a navigator of its own";
+  EXPECT_TRUE(v->belief("kinematic", occ, rows, cols)) << "the others' is the world's";
+
+  // Arriving: each drives at a goal 40 m ahead; the scout is there 12 m out, the Humvee 3 m out.
+  ASSERT_TRUE(v->set_goal(h, 10.0, -20.0));
+  ASSERT_TRUE(v->set_goal(s, 10.0, 20.0));
+  double h_at = -1.0, s_at = -1.0; // how far from its goal each was when it first arrived
+  for (int i = 0; i < 400 && (h_at < 0.0 || s_at < 0.0); ++i) {
+    tick();
+    const entity_info a = info(h), b = info(s);
+    if (h_at < 0.0 && a.reached)
+      h_at = std::hypot(a.goal_x - a.x, a.goal_y - a.y);
+    if (s_at < 0.0 && b.reached)
+      s_at = std::hypot(b.goal_x - b.x, b.goal_y - b.y);
+  }
+  ASSERT_GE(h_at, 0.0) << "the Humvee arrived";
+  ASSERT_GE(s_at, 0.0) << "the scout arrived";
+  EXPECT_LE(h_at, hi.reach + 1e-9);
+  EXPECT_LE(s_at, si.reach + 1e-9);
+  EXPECT_GT(s_at, hi.reach) << "the scout arrived farther out than a Humvee may: " << s_at;
+}
+
+// ── The relay's world by its identity (WORLD_IDENTITY.md section 6, GB5 part 2) ─────────────────
+
+TEST(AriadneWorldIdentity, WorldOnCarriesEachWorldsIdentity) {
+  cvc::app app;
+  const std::string room = "ids";
+  conference::room_world_on on;
+  conference::room_generated_world g;
+  g.node = "land";
+  g.params.seed = 9;
+  g.spec = cvc::world::world_spec_json(cvc::world::world_spec_of(g.params));
+  g.id = cvc::world::world_id(cvc::world::world_spec_of(g.params));
+  g.digest = std::string(64, 'a');
+  g.layers = {{"terrain", std::string(64, 'b')}, {"raster", std::string(64, 'c')}};
+  on.generated.push_back(g);
+  conference::write_room_world_on(app, room, on);
+  conference::room_world_on back;
+  ASSERT_TRUE(conference::read_room_world_on(app, room, back));
+  ASSERT_EQ(back.generated.size(), 1u);
+  EXPECT_EQ(back.generated[0].spec, g.spec);
+  EXPECT_EQ(back.generated[0].id, g.id);
+  EXPECT_EQ(back.generated[0].digest, g.digest);
+  EXPECT_EQ(back.generated[0].layers, g.layers);
+  EXPECT_TRUE(back == on);
+  conference::room_world_on other = on;
+  other.generated[0].digest = std::string(64, 'd');
+  EXPECT_FALSE(other == on) << "a new digest is news";
+  // A relay from before identities writes none of these leaves: all empty, the params as before.
+  section_writer w(app, conference::room_world_on_path(room));
+  for (const char *leaf : {"spec", "id", "digest", "layers"})
+    ASSERT_TRUE(w.remove({"g0", leaf}));
+  w.commit();
+  conference::room_world_on old;
+  ASSERT_TRUE(conference::read_room_world_on(app, room, old));
+  ASSERT_EQ(old.generated.size(), 1u);
+  EXPECT_TRUE(old.generated[0].spec.empty() && old.generated[0].id.empty() &&
+              old.generated[0].digest.empty() && old.generated[0].layers.empty());
+  EXPECT_EQ(old.generated[0].params.seed, 9u);
+}
+
+namespace {
+
+// A world document with a generated world over a DEM beside it (dem.npy, `heights`), written to a
+// directory of its own, for the relay and a client's replica to build.
+fs::path write_dem_world(const std::string &name, const std::vector<float> &heights) {
+  const fs::path dir = fs::temp_directory_path() / ("cvc_world_identity_" + name);
+  fs::create_directories(dir);
+  cvc::world::write_npy((dir / "dem.npy").string(), heights, 3, 3);
+  const fs::path doc = dir / "land.ari";
+  std::ofstream(doc, std::ios::binary) << R"(meta: { name: land, min_libcvc: "0.0.0" }
+scene:
+  physics: {}
+  nodes:
+    - node: land
+      type: generated_world
+      seed: 5
+      half: 120
+      trees: 6
+      rocks: 3
+      buildings: 6
+      terrain: dem
+      terrain_file: dem.npy
+      body: {}
+)";
+  return doc;
+}
+
+} // namespace
+
+// One world (GB5 part 2): the relay sends its world by its spec, id and digest; a client's replica
+// makes the spec's world, and its digest is the relay's. A Regenerate on the relay: the same again.
+// A relay from before identities: the client makes the params' world and cannot check it.
+TEST(AriadneOneWorld, AClientsWorldIsTheRelaysByItsDigest) {
+  REQUIRE_YAML();
+  const fs::path doc = write_dem_world("same", {0.f, 2.f, 4.f, 1.f, 3.f, 5.f, 2.f, 4.f, 9.f});
+  cvc::app app;
+  register_world_block(app);
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  const std::string room = "land";
+  conference::write_room_world(app, room, conference::room_world_from_scene(r.scene));
+  conference::write_room_world_source(app, room,
+                                      {doc.string(), conference::file_sha256(doc.string())});
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> relay = SceneWorld::from_scene(app, r.scene, "relay", "", &warnings);
+  ASSERT_NE(relay, nullptr);
+  relay->sync(&warnings);
+  ASSERT_TRUE(publish_world_on(app, room, *relay));
+  conference::room_world_on on;
+  ASSERT_TRUE(conference::read_room_world_on(app, room, on));
+  ASSERT_EQ(on.generated.size(), 1u);
+  EXPECT_EQ(on.generated[0].id, relay->world_id("land"));
+  EXPECT_EQ(on.generated[0].digest, relay->world_digest("land").digest);
+  EXPECT_EQ(on.generated[0].layers.size(), 8u);
+
+  world_replica world;
+  for (int i = 0; i < 3; ++i)
+    world.pump(app, room);
+  ASSERT_TRUE(world.ready()) << world.status();
+  EXPECT_EQ(world.world()->world_id("land"), relay->world_id("land"));
+  EXPECT_EQ(world.world()->world_digest("land").digest, relay->world_digest("land").digest);
+  ASSERT_EQ(world.verify().count("land"), 1u);
+  EXPECT_EQ(world.verify().at("land"), "same");
+  EXPECT_EQ(val(app, "world_replica.world.verify"), "same");
+
+  // A Regenerate on the relay: the reply's id (server.regenerate's) is the world it makes.
+  cvc::world::generated_world_params want;
+  ASSERT_TRUE(relay->generated_params("land", want));
+  want.seed = 9;
+  const std::string nine = relay->world_id_of("land", want);
+  ASSERT_EQ(nine.size(), 64u);
+  ASSERT_TRUE(relay->follow_generated("land", want, &warnings));
+  relay->sync(&warnings);
+  EXPECT_EQ(relay->world_id("land"), nine);
+  EXPECT_TRUE(publish_world_on(app, room, *relay));
+  for (int i = 0; i < 3; ++i)
+    world.pump(app, room);
+  EXPECT_EQ(world.world()->world_id("land"), nine);
+  EXPECT_EQ(world.verify().at("land"), "same");
+
+  // A relay from before identities: the params alone. The client makes their world, unchecked.
+  ASSERT_TRUE(conference::read_room_world_on(app, room, on));
+  for (conference::room_generated_world &g : on.generated) {
+    g.params.seed = 11;
+    g.spec.clear();
+    g.id.clear();
+    g.digest.clear();
+    g.layers.clear();
+  }
+  conference::write_room_world_on(app, room, on);
+  for (int i = 0; i < 3; ++i)
+    world.pump(app, room);
+  EXPECT_EQ(world.world()->generated_world("land")->params.seed, 11u);
+  EXPECT_EQ(world.verify().at("land"), "unchecked: the relay sends no digest");
+}
+
+// A client whose input is not the relay's (its DEM's bytes differ) cannot make the relay's world
+// exactly: it makes the nearest one, from the relay's params with its own DEM, keeps running, and
+// says which layers differ and why (WORLD_IDENTITY.md Q5).
+TEST(AriadneOneWorld, AClientsChangedInputIsReportedAsDiffers) {
+  REQUIRE_YAML();
+  const fs::path doc = write_dem_world("differs", {0.f, 2.f, 4.f, 1.f, 3.f, 5.f, 2.f, 4.f, 9.f});
+  cvc::app app;
+  register_world_block(app);
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  const std::string room = "land";
+  conference::write_room_world(app, room, conference::room_world_from_scene(r.scene));
+  conference::write_room_world_source(app, room,
+                                      {doc.string(), conference::file_sha256(doc.string())});
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> relay = SceneWorld::from_scene(app, r.scene, "relay", "", &warnings);
+  ASSERT_NE(relay, nullptr);
+  relay->sync(&warnings);
+  ASSERT_TRUE(publish_world_on(app, room, *relay));
+  // The client's DEM: other heights (and another size, so its bytes are new).
+  cvc::world::write_npy(
+      (doc.parent_path() / "dem.npy").string(),
+      std::vector<float>{9.f, 7.f, 5.f, 3.f, 1.f, 0.f, 2.f, 4.f, 6.f, 8.f, 1.f, 1.f}, 3, 4);
+  world_replica world;
+  for (int i = 0; i < 3; ++i)
+    world.pump(app, room);
+  ASSERT_TRUE(world.ready()) << world.status();
+  ASSERT_NE(world.world()->generated_world("land"), nullptr) << "it keeps running";
+  EXPECT_NE(world.world()->world_id("land"), relay->world_id("land"));
+  const std::string verify = world.verify().at("land");
+  std::printf("  the client's world.verify: %s\n", verify.c_str());
+  EXPECT_EQ(verify.rfind("differs: terrain", 0), 0u) << verify;
+  EXPECT_NE(verify.find("raster"), std::string::npos) << verify;
+  EXPECT_EQ(verify.find("models"), std::string::npos) << "only the layers that differ: " << verify;
+  EXPECT_NE(verify.find("input 'terrain_file'"), std::string::npos) << "and why: " << verify;
+  EXPECT_EQ(val(app, "world_replica.world.verify"), verify);
+}
+
+// A joined lab (GeneratedWorldRelay) makes the relay's world by its spec and says it is the same.
+TEST(AriadneOneWorld, AJoinedLabChecksItsWorldAgainstTheRelays) {
+  REQUIRE_YAML();
+  LoadResult r = fresh_load(kGenerated);
+  ASSERT_TRUE(r.ok) << r.error;
+  // The relay: another app, whose world is seed 21's.
+  cvc::app relay_app;
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> relay = SceneWorld::from_scene(relay_app, r.scene, "", "", &warnings);
+  ASSERT_NE(relay, nullptr);
+  cvc::world::generated_world_params p;
+  ASSERT_TRUE(relay->generated_params("world", p));
+  p.seed = 21;
+  ASSERT_TRUE(relay->follow_generated("world", p, &warnings));
+  relay->sync(&warnings);
+  const conference::room_world_on on = world_on_of(*relay);
+  ASSERT_EQ(on.generated.size(), 1u);
+  ASSERT_FALSE(on.generated[0].digest.empty());
+
+  cvc::app app;
+  std::unique_ptr<SceneWorld> lab = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(lab, nullptr);
+  EXPECT_EQ(val(app, "world.verify"), "") << "joined to none";
+  const std::string room = "lab";
+  conference::write_room_world_on(app, room, on);
+  cvc::app host;
+  cvc::state_cluster_shard shard(host, "conf", "node");
+  const auto calls = std::make_shared<conference::room_call_client>(shard, room, "ann");
+  conference::room_call_client::install(app, calls);
+  lab->sync(&warnings);
+  lab->sync(&warnings);
+  EXPECT_EQ(lab->world_id("world"), relay->world_id("world"));
+  EXPECT_EQ(val(app, "world.verify"), "same");
+  EXPECT_NE(val(app, "world.server.status").find(cvc::world::world_short_id(on.generated[0].id)),
+            std::string::npos)
+      << val(app, "world.server.status");
+  conference::room_call_client::install(app, nullptr);
+  lab->sync(&warnings);
+  EXPECT_EQ(val(app, "world.verify"), "") << "no longer joined";
+}
+
+// OW7j (ARIADNE_WORLDS.md §18.11): a document's world recorded as an input trace and replayed,
+// in place of sim_world's nav_trace_*. A run whose host spawns entities (a Jolt Humvee among
+// them when the build has Jolt), sends them to goals, pushes one and sets another's pose
+// replays tick for tick in a fresh app: every hash it checked matches, through the trace's text
+// too. A goal moved half a metre diverges, at the first check after it and not before. The
+// header refuses a world it can't describe; the replay refuses a document that changed and a
+// world a host changed before recording.
+TEST(AriadneWorldTrace, AHostsRunReplaysTickForTickAndAChangeDiverges) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n"
+                                "world:\n"
+                                "  vehicles:\n"
+                                "    archetypes:\n"
+                                "      humvee: { plant: kinematic, vehicle: humvee, "
+                                "controllers: [nav@1, none] }\n"
+                                "    start:\n"
+                                "      - { archetype: humvee, at: [-30, -20], heading: 0 }\n") +
+                    kGymSquare;
+  doc.replace(doc.find("  physics: {}"), 0, "  clock: { paused: true }\n");
+  const fs::path path = write_doc("world_trace", doc);
+  const auto tick = [](AppRuntime &art, int n = 1) {
+    for (int i = 0; i < n; ++i) {
+      art.step_world(cvc::kSimTickQuanta);
+      art.drain();
+    }
+  };
+  cvc::input_trace_recorder::options quiet;
+  quiet.watch.clear(); // the verbs alone: the world's keys are its outputs
+  quiet.ignore.clear();
+
+  // The live run.
+  cvc::input_trace trace;
+  std::uint64_t pushed_at = 0, goal_at = 0;
+  {
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.load(path.string());
+    ASSERT_NE(art.scene_world(), nullptr);
+    EXPECT_THROW(world_trace_header(art), std::invalid_argument) << "not anchored yet";
+    art.drain(); // anchors the world at tick 0
+    WorldVehicles *v = art.scene_world()->vehicles();
+    ASSERT_NE(v, nullptr);
+    cvc::input_trace_recorder rec(app, app.world_clock(), quiet);
+    world_trace_options o;
+    o.world_id = "square";
+    o.seed = 7;
+    o.meta = "{\"test\":true}";
+    const cvc::input_trace_header h = world_trace_header(art, o);
+    EXPECT_NE(h.world.find(kWorldTraceKind), std::string::npos);
+    ASSERT_EQ(h.agents.size(), 1u) << "the document's own entity";
+    rec.start(h);
+    const auto check = [&] { rec.check(world_state_hash(*art.scene_world())); };
+
+    entity_spec s;
+    s.archetype = "humvee";
+    s.controller = "nav@1";
+    s.plant = "kinematic";
+    s.placed = true;
+    s.x = -30.0;
+    s.y = 10.0;
+    s.yaw = 0.0;
+    std::string why;
+    const std::uint64_t a = trace_spawn(*v, &rec, s, &why);
+    ASSERT_NE(a, 0u) << why;
+    s.plant = "jolt";
+    s.y = 30.0;
+    s.collision_group = 2; // OW7i (b): the spawn's record holds it
+    const std::uint64_t j = trace_spawn(*v, &rec, s, &why);
+    ASSERT_NE(j, 0u) << why;
+    EXPECT_EQ(trace_spawn(*v, &rec, entity_spec{}, &why), 0u) << "refused: not recorded";
+    tick(art, 3);
+    const std::uint64_t first = h.agents[0].id;
+    EXPECT_TRUE(trace_set_goal(*v, &rec, first, 30.0, -20.0));
+    EXPECT_TRUE(trace_set_goal(*v, &rec, a, 30.0, 10.0));
+    EXPECT_FALSE(trace_set_goal(*v, &rec, 999999, 0.0, 0.0)) << "no such entity: not recorded";
+    entity_intent ahead;
+    ahead.command = entity_intent::mode::replace;
+    ahead.accel = 2.0;
+    EXPECT_TRUE(trace_set_intent(*v, &rec, j, ahead));
+    for (int i = 0; i < 12; ++i) {
+      tick(art, 5);
+      check();
+    }
+    entity_intent push;
+    push.force_x = 0.0;
+    push.force_y = 3.0;
+    EXPECT_TRUE(trace_set_intent(*v, &rec, a, push));
+    pushed_at = app.world_clock().tick();
+    tick(art, 20);
+    check();
+    goal_at = app.world_clock().tick();
+    EXPECT_TRUE(trace_set_goal(*v, &rec, first, 0.0, 20.0));
+    EXPECT_TRUE(trace_clear_intent(*v, &rec, j));
+    trace_set_wander(*v, &rec, false);
+    for (int i = 0; i < 8; ++i) {
+      tick(art, 5);
+      check();
+    }
+    rec.finish(world_state_hash(*art.scene_world()));
+    trace = rec.trace();
+    EXPECT_THROW(world_trace_header(art), std::invalid_argument) << "the world has stepped";
+
+    // The entities moved: the trace replays a run, not a world standing still.
+    entity_info e{};
+    for (const entity_info &x : v->entities())
+      if (x.id == a)
+        e = x;
+    EXPECT_GT(e.x, -20.0) << "it drove toward its goal";
+  }
+  std::size_t events = 0;
+  for (const cvc::input_trace_record &r : trace.records)
+    events += r.type == cvc::input_trace_record::kind::event ? 1 : 0;
+  EXPECT_EQ(events, 9u);
+  ASSERT_TRUE(trace.end.present);
+  EXPECT_NE(trace.str().find("\"collision_group\":2"), std::string::npos)
+      << "the Jolt Humvee's spawn holds its collision group";
+
+  // Replayed in a fresh app, from memory and from its text.
+  {
+    cvc::app app;
+    world_replay_options ro;
+    ro.keep_poses = true;
+    const world_replay_result r = replay_world_trace(app, trace, ro);
+    EXPECT_TRUE(r.matched) << describe(r);
+    EXPECT_GE(r.compared, 21u) << describe(r); // 21 checks, and the end
+    EXPECT_EQ(r.hash, trace.end.hash);
+    EXPECT_EQ(r.ticks, trace.end.tick);
+    ASSERT_EQ(r.poses.size(), r.pose_ticks.size());
+    EXPECT_EQ(r.pose_ticks.back(), trace.end.tick);
+  }
+  {
+    cvc::app app;
+    const world_replay_result r = replay_world_trace(app, cvc::input_trace::parse(trace.str()));
+    EXPECT_TRUE(r.matched) << "through its text: " << describe(r);
+  }
+
+  // The last goal moved half a metre: the replay departs at the first check after it.
+  {
+    cvc::input_trace moved = trace;
+    bool found = false;
+    for (cvc::input_trace_record &r : moved.records)
+      if (r.type == cvc::input_trace_record::kind::event && r.name == "entity.goal" &&
+          r.tick == goal_at) {
+        const std::size_t at = r.args.find("[0,20]");
+        ASSERT_NE(at, std::string::npos) << r.args;
+        r.args.replace(at, 6, "[0.5,20]");
+        found = true;
+      }
+    ASSERT_TRUE(found);
+    cvc::app app;
+    const world_replay_result r = replay_world_trace(app, moved);
+    EXPECT_FALSE(r.matched);
+    EXPECT_TRUE(r.diverged);
+    EXPECT_GT(r.first_divergence, goal_at) << describe(r);
+    EXPECT_LE(r.first_divergence, goal_at + 5 * cvc::kSimTickQuanta) << describe(r);
+    EXPECT_GT(r.agreed, 0u) << "every check before it matched";
+  }
+  EXPECT_GT(goal_at, pushed_at);
+
+  // Recorded where a drawn host's world runs, in a holon on the frame's thread (OW7e), and
+  // replayed headless with none: the same steps, bit for bit.
+  {
+    cvc::input_trace held;
+    {
+      cvc::app app;
+      AppRuntime art(app, "");
+      art.set_world_holon(AppRuntime::world_holon::frame);
+      art.load(path.string());
+      art.drain();
+      ASSERT_NE(art.running_worker(), nullptr) << "the world is in its holon";
+      WorldVehicles *v = art.scene_world()->vehicles();
+      cvc::input_trace_recorder rec(app, app.world_clock(), quiet);
+      rec.start(world_trace_header(art));
+      entity_spec s;
+      s.archetype = "humvee";
+      s.plant = "jolt";
+      s.placed = true;
+      s.x = -30.0;
+      s.y = 10.0;
+      s.yaw = 0.0;
+      std::uint64_t a = 0;
+      {
+        const auto lock = art.lock_world();
+        a = trace_spawn(*v, &rec, s);
+      }
+      ASSERT_NE(a, 0u);
+      tick(art, 3);
+      {
+        const auto lock = art.lock_world();
+        EXPECT_TRUE(trace_set_goal(*v, &rec, a, 30.0, 10.0));
+      }
+      for (int i = 0; i < 6; ++i) {
+        tick(art, 5);
+        const auto lock = art.lock_world();
+        rec.check(world_state_hash(*art.scene_world()));
+      }
+      const auto lock = art.lock_world();
+      rec.finish(world_state_hash(*art.scene_world()));
+      held = rec.trace();
+    }
+    cvc::app app;
+    const world_replay_result r = replay_world_trace(app, held);
+    EXPECT_TRUE(r.matched) << "recorded in a holon: " << describe(r);
+    EXPECT_GE(r.compared, 6u);
+  }
+
+  // Refusals.
+  {
+    cvc::app app;
+    cvc::input_trace other = trace;
+    other.header.world.replace(other.header.world.find("\"sha256\":\"") + 10, 4, "0000");
+    EXPECT_THROW(replay_world_trace(app, other), std::runtime_error) << "a changed document";
+  }
+  {
+    cvc::app app;
+    cvc::input_trace nav = trace;
+    nav.header.world = "{\"kind\":\"cvc.nav.sim_world/v1\"}";
+    EXPECT_THROW(replay_world_trace(app, nav), std::runtime_error) << "not a world trace";
+  }
+  {
+    // A host's entity made before the recording: the document's world starts without it.
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.load(path.string());
+    art.drain();
+    entity_spec s;
+    s.archetype = "humvee";
+    s.plant = "kinematic";
+    s.placed = true;
+    ASSERT_NE(art.scene_world()->vehicles()->spawn(s), 0u);
+    cvc::input_trace_recorder rec(app, app.world_clock(), quiet);
+    rec.start(world_trace_header(art));
+    rec.finish(world_state_hash(*art.scene_world()));
+    cvc::app fresh;
+    EXPECT_THROW(replay_world_trace(fresh, rec.trace()), std::runtime_error);
+  }
 }

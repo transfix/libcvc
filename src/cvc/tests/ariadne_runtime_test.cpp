@@ -146,6 +146,8 @@ struct MockBackend : Backend {
   std::vector<std::string> grid_ids; // the id the core gave each begin_grid, in walk order
   bool begin_grid(const Layout &L, const char *id) override {
     rec(std::string("begin_grid:cols=") + std::to_string(L.col_widths.size()));
+    if (L.fill)
+      rec("begin_grid:fill");
     grid_ids.push_back(id ? id : "");
     return true;
   }
@@ -247,12 +249,15 @@ struct MockBackend : Backend {
     rec("seed_grid_columns");
   }
   std::vector<float> grid_columns() const override { return grid_columns_ret; }
+  int grid_fit_rows_ret = -1; // Layout::fill: the rows that fit, as a backend measures them
+  int grid_fit_rows() const override { return grid_fit_rows_ret; }
   std::string click_toggle; // simulate the user clicking the menu item with this label
+  int click_toggle_skip = 0;                // ... passing over this many items of that label first
   std::map<std::string, bool> toggle_shown; // label -> the tick it was drawn with
   BoolEdit menu_item_toggle(const char *l, bool cur) override {
     rec(std::string("toggle:") + l);
     toggle_shown[l] = cur;
-    if (click_toggle == l)
+    if (click_toggle == l && click_toggle_skip-- <= 0)
       return {true, true, !cur};
     return {};
   }
@@ -3182,6 +3187,38 @@ TEST(AriadneTable, ColumnWidthsPersistUnderItsId) {
   ASSERT_TRUE(mb.seeded_columns_called);
   EXPECT_EQ(mb.seeded_columns, (std::vector<float>{90.0f, 100.0f, 0.0f}));
   EXPECT_EQ(state_value(app, "tree.t.columns"), "64,230,0");
+}
+
+// fill: true reaches the backend as Layout::fill, and after the grid closes the rows that fit, as
+// the backend measured them, are written to tree.<id>.fit: nothing while it has not measured
+// (-1), 0 in a window that fits its content. A table without fill: writes no count.
+TEST(AriadneTable, FillWritesTheRowsThatFit) {
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  Widget t = sample_table();
+  t.layout.fill = true;
+  rt.set_root(group({t}));
+  rt.render();
+  EXPECT_TRUE(mb.saw("begin_grid:fill"));
+  EXPECT_EQ(state_value(app, "tree.t.fit"), "") << "not measured yet: nothing";
+  mb.grid_fit_rows_ret = 7;
+  rt.render();
+  EXPECT_EQ(state_value(app, "tree.t.fit"), "7");
+  mb.grid_fit_rows_ret = 0;
+  rt.render();
+  EXPECT_EQ(state_value(app, "tree.t.fit"), "0") << "a window that fits its content";
+
+  cvc::app app2;
+  Runtime rt2(app2, "");
+  MockBackend mb2;
+  rt2.set_backend(&mb2);
+  mb2.grid_fit_rows_ret = 5;
+  rt2.set_root(group({sample_table()}));
+  rt2.render();
+  EXPECT_FALSE(mb2.saw("begin_grid:fill"));
+  EXPECT_EQ(state_value(app2, "tree.t.fit"), "") << "no fill: no count";
 }
 
 // rows: is a count as repeat: takes it (here an expression), and a table that is itself repeated
@@ -8779,9 +8816,10 @@ TEST(AriadneRuntime, ARepeatedLoadedDocumentIsAnApplicationPerInstance) {
 }
 
 // §5.25, transfix/libcvc#1683's comment: a repeated mount's windows are in the Windows menu, each
-// after its instance's application name, so one behind a maximized window can be brought back
-// (nicotina's client per site, mounted by sublevels' hub). Picking one opens it and raises it in
-// its instance's scope; a quit instance's windows are not listed.
+// under its instance's application name (ARIADNE_SHELL.md 4.9, SH19: a group per application), so
+// one behind a maximized window can be brought back (nicotina's client per site, mounted by
+// sublevels' hub). Picking one opens it and raises it in its instance's scope; a quit instance's
+// windows are not listed.
 TEST(AriadneRuntime, WindowsMenuListsARepeatedMountsWindowsPerInstance) {
   cvc::app app;
   Runtime rt(app, "ui.demo");
@@ -8793,11 +8831,24 @@ TEST(AriadneRuntime, WindowsMenuListsARepeatedMountsWindowsPerInstance) {
   m.app_name = "Camera";
   rt.set_root(group({menubar({menu("File", {})}), m}));
   rt.render();
-  ASSERT_TRUE(mb.saw("toggle:Camera 1: FE")) << mb.dump();
-  ASSERT_TRUE(mb.saw("toggle:Camera 2: FE")) << mb.dump();
+  const int windows = log_index(mb, "begin_menu:Windows");
+  ASSERT_GE(windows, 0) << mb.dump();
+  const auto after = [&](const std::string &s, int from) {
+    for (int i = from + 1; i < static_cast<int>(mb.log.size()); ++i)
+      if (mb.log[i] == s)
+        return i;
+    return -1;
+  };
+  const int one = after("menu_action:Camera 1", windows), two = after("menu_action:Camera 2", one);
+  ASSERT_GT(one, windows) << "its group's name\n" << mb.dump();
+  ASSERT_GT(two, one) << mb.dump();
+  EXPECT_GT(after("toggle:FE", one), one);
+  EXPECT_GT(after("toggle:FE", two), two) << mb.dump();
+  EXPECT_FALSE(mb.saw("toggle:Camera 1: FE")) << "no name before it: its group says whose it is";
   cvc::state &st = cvc::state::instance(app);
   st("ui.demo.includes.cam.1.tree.fe.open").value(std::string("0"));
-  mb.click_toggle = "Camera 2: FE";
+  mb.click_toggle = "FE";
+  mb.click_toggle_skip = 1; // Camera 2's
   mb.log.clear();
   rt.render();
   mb.click_toggle.clear();
@@ -8809,9 +8860,9 @@ TEST(AriadneRuntime, WindowsMenuListsARepeatedMountsWindowsPerInstance) {
   mb.pick.clear();
   mb.log.clear();
   rt.render();
-  EXPECT_TRUE(mb.saw("toggle:Camera 1: FE")) << mb.dump();
-  EXPECT_FALSE(mb.saw("toggle:Camera 2: FE")) << "a quit instance's windows go with it\n"
-                                              << mb.dump();
+  EXPECT_EQ(mb.times("toggle:FE"), 1) << mb.dump();
+  EXPECT_FALSE(mb.saw("menu_action:Camera 2")) << "a quit instance's windows go with it\n"
+                                               << mb.dump();
 }
 
 // §5.25 a mount's name: names its application, worked out each frame in the loader's scope: one
@@ -8860,6 +8911,412 @@ TEST(AriadneRuntime, AMountsNameNamesEachInstancesApplication) {
   rt2.set_root(group({menubar({menu("File", {})}), one}));
   rt2.render();
   EXPECT_TRUE(mb2.saw("begin_menu:Lab 7")) << mb2.dump();
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) the menus open around the log's entry `at`, outermost first.
+std::vector<std::string> menus_around(const TrayBackend &mb, int at) {
+  std::vector<std::string> open;
+  for (int i = 0; i < at && i < static_cast<int>(mb.log.size()); ++i) {
+    const std::string &s = mb.log[i];
+    if (s.rfind("begin_menu:", 0) == 0)
+      open.push_back(s.substr(11));
+    else if (s == "end_menu" && !open.empty())
+      open.pop_back();
+  }
+  return open;
+}
+
+// A loaded document named `name` at `scope` with a bar of `bar`'s entries, and `inner` inside it.
+Widget app_mount(const std::string &name, const std::string &scope, std::vector<Widget> bar,
+                 std::vector<Widget> inner = {}) {
+  std::vector<Widget> kids{menubar(std::move(bar))};
+  for (Widget &w : inner)
+    kids.push_back(std::move(w));
+  Widget m = group({group(std::move(kids))});
+  m.scope = scope;
+  m.app_name = name;
+  return m;
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) an application inside another is drawn in its parent's menu, after
+// the parent's own entries and before its commands, never as a title of the bar; a repeated mount's
+// instances are its parent's too. The bar keeps one title per top-level application.
+TEST(AriadneRuntime, SH19_ANestedApplicationIsDrawnInItsParentsMenu) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  Widget site = app_mount("Site", "includes.site", {menu("Feed", {menu_action("Home", "home")})});
+  site.repeat = "(int 2)";
+  rt.set_root(group(
+      {menubar({menu("File", {})}),
+       app_mount("Lab", "includes.lab", {menu("Mesh", {menu_action("Remesh", "remesh")})},
+                 {app_mount("Tools", "includes.tools", {menu("Do", {menu_action("Run", "run")})}),
+                  site})}));
+  rt.render();
+  const int tools = log_index(mb, "begin_menu:Tools");
+  ASSERT_GE(tools, 0) << mb.dump();
+  EXPECT_EQ(menus_around(mb, tools), std::vector<std::string>{"Lab"}) << mb.dump();
+  EXPECT_EQ(menus_around(mb, log_index(mb, "menu_action:Run")),
+            (std::vector<std::string>{"Lab", "Tools", "Do"}));
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:Site 2")), std::vector<std::string>{"Lab"})
+      << mb.dump();
+  EXPECT_LT(log_index(mb, "menu_action:Remesh"), tools) << "its own entries first";
+  EXPECT_LT(log_index(mb, "begin_menu:Site 2"), log_index(mb, "menu_action:Quit Lab"))
+      << "its commands last";
+  EXPECT_EQ(menus_around(mb, log_index(mb, "menu_action:Quit Tools")),
+            (std::vector<std::string>{"Lab", "Tools"}));
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:Windows")), std::vector<std::string>{});
+  // Its commands start with Bring to front, under a separator.
+  const int front = log_index(mb, "menu_action:Bring to front");
+  ASSERT_GT(front, 0);
+  EXPECT_EQ(mb.log[front - 1], "separator") << mb.dump();
+  // Windows > Applications names a nested one by its path.
+  EXPECT_TRUE(mb.toggle_shown.count("Lab \xE2\x80\xBA Tools")) << mb.dump();
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.lab_tools.parent"), "lab");
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.lab.parent"), "");
+  // Quit the parent and its nested applications go with it.
+  mb.pick = "Quit Lab";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  mb.log.clear();
+  rt.render();
+  EXPECT_FALSE(mb.saw("begin_menu:Lab")) << mb.dump();
+  EXPECT_FALSE(mb.saw("begin_menu:Tools")) << mb.dump();
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) names are unique among siblings only: two applications of one name
+// under different parents keep it; under one parent they are told apart.
+TEST(AriadneRuntime, SH19_ApplicationNamesAreUniqueAmongSiblings) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  const auto site = [](const std::string &scope) {
+    return app_mount("tx.wtf", scope, {menu("Feed", {menu_action("Home", "home")})});
+  };
+  rt.set_root(group(
+      {menubar({menu("File", {})}),
+       app_mount("A", "includes.a", {menu("M", {})}, {site("includes.s")}),
+       app_mount("B", "includes.b", {menu("M", {})}, {site("includes.s"), site("includes.t")})}));
+  rt.render();
+  // Alone under A it keeps its name; two under B are told apart by their mount ids (§5.25).
+  EXPECT_EQ(mb.times("begin_menu:tx.wtf"), 1) << mb.dump();
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:tx.wtf")), std::vector<std::string>{"A"});
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:tx.wtf (t)")),
+            std::vector<std::string>{"B"});
+  EXPECT_TRUE(mb.saw("begin_menu:tx.wtf (s)")) << mb.dump();
+  EXPECT_TRUE(mb.toggle_shown.count("A \xE2\x80\xBA tx.wtf")) << mb.dump();
+  EXPECT_TRUE(mb.toggle_shown.count("B \xE2\x80\xBA tx.wtf (t)")) << mb.dump();
+  // A name: that two siblings come to is numbered; under another parent it is kept.
+  cvc::app app2;
+  Runtime rt2(app2, "ui.demo");
+  TrayBackend mb2;
+  rt2.set_backend(&mb2);
+  Widget sites = site("includes.site");
+  sites.repeat = "(int 2)";
+  sites.app_name_bind = "nm"; // read in the scope it sits in
+  Widget one = site("includes.one");
+  one.app_name_bind = "nm";
+  cvc::state::instance(app2)("ui.demo.includes.a.nm").value(std::string("tx.wtf"));
+  cvc::state::instance(app2)("ui.demo.includes.b.nm").value(std::string("tx.wtf"));
+  rt2.set_root(
+      group({menubar({menu("File", {})}), app_mount("A", "includes.a", {menu("M", {})}, {one}),
+             app_mount("B", "includes.b", {menu("M", {})}, {sites})}));
+  rt2.render();
+  EXPECT_EQ(mb2.times("begin_menu:tx.wtf"), 2) << mb2.dump();
+  EXPECT_EQ(menus_around(mb2, log_index(mb2, "begin_menu:tx.wtf 2")), std::vector<std::string>{"B"})
+      << mb2.dump();
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) a menu marked role: app has its items straight in its application's
+// menu, first, with no submenu of its own; a menu titled like the application without the role is
+// an ordinary submenu. Alone, a role: app menu is an ordinary menu of its bar.
+TEST(AriadneRuntime, SH19_ARoleAppMenuIsSplicedIntoItsApplicationsMenu) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  Widget own = menu("Lab", {menu_action("Sign in", "(state-set \"signed\" \"1\")"), separator()});
+  own.app_role = true;
+  rt.set_root(group(
+      {menubar({menu("File", {})}),
+       app_mount("Lab", "includes.lab", {menu("Mesh", {menu_action("Remesh", "remesh")}), own}),
+       app_mount("Two", "includes.two", {menu("Two", {menu_action("Hello", "hello")})})}));
+  rt.render();
+  EXPECT_EQ(menus_around(mb, log_index(mb, "menu_action:Sign in")), std::vector<std::string>{"Lab"})
+      << mb.dump();
+  EXPECT_EQ(mb.times("begin_menu:Lab"), 1) << "no Lab > Lab\n" << mb.dump();
+  EXPECT_LT(log_index(mb, "menu_action:Sign in"), log_index(mb, "begin_menu:Mesh"))
+      << "spliced first";
+  EXPECT_EQ(menus_around(mb, log_index(mb, "menu_action:Hello")),
+            (std::vector<std::string>{"Two", "Two"}))
+      << "by its title alone it is a submenu\n"
+      << mb.dump();
+  // Picking a spliced item runs it in its application's scope.
+  mb.pick = "Sign in";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  EXPECT_TRUE(pump_until(rt, [&] { return sval(app, "ui.demo.includes.lab.signed") == "1"; }));
+
+  // Alone, it is a menu of the bar.
+  cvc::app app2;
+  Runtime rt2(app2, "ui.demo");
+  TrayBackend mb2;
+  rt2.set_backend(&mb2);
+  rt2.set_root(group({menubar({own})}));
+  rt2.render();
+  EXPECT_EQ(menus_around(mb2, log_index(mb2, "menu_action:Sign in")),
+            std::vector<std::string>{"Lab"});
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) a mounted application's `on: quit` quits that application alone,
+// the innermost around it; the host's quit handler is not run. The document's own still is.
+TEST(AriadneRuntime, SH19_AMountedApplicationsQuitQuitsItAlone) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  int host_quits = 0;
+  rt.on("quit", [&] { ++host_quits; });
+  rt.set_root(group({menubar({menu("File", {menu_action("Exit", "quit")})}),
+                     app_mount("Lab", "includes.lab", {menu("Mesh", {})},
+                               {app_mount("Tools", "includes.tools",
+                                          {menu("Do", {menu_action("Stop", "quit")})})}),
+                     window_with_id("Main", "main", true)}));
+  rt.render();
+  mb.pick = "Stop";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  EXPECT_EQ(host_quits, 0) << "the shell stays";
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.lab_tools.running"), "0");
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.lab.running"), "1") << "its parent runs on";
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("begin_menu:Lab")) << mb.dump();
+  EXPECT_FALSE(mb.saw("begin_menu:Tools")) << mb.dump();
+  // The document's own Exit is the host's.
+  mb.pick = "Exit";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  EXPECT_EQ(host_quits, 1);
+  // A program's (quit) in a mount is queued for its application too.
+  EXPECT_TRUE(rt.quit_mounted("ui.demo.includes.lab"));
+  EXPECT_FALSE(rt.quit_mounted("ui.demo")) << "the document's own";
+  rt.drain();
+  EXPECT_EQ(sval(app, "ui.demo.ariadne.apps.lab.running"), "0");
+  EXPECT_EQ(host_quits, 1);
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) the bar's own titles, in order: its top-level begin_menu entries.
+std::vector<std::string> bar_titles(const TrayBackend &mb) {
+  std::vector<std::string> out;
+  for (int i = 0; i < static_cast<int>(mb.log.size()); ++i)
+    if (mb.log[i].rfind("begin_menu:", 0) == 0 && menus_around(mb, i).empty())
+      out.push_back(mb.log[i].substr(11));
+  return out;
+}
+
+// An app_menu: row placing application `id` (a key's value) under `label`.
+Widget app_menu_row(const std::string &label, const std::string &id_key, const std::string &on) {
+  Widget r = menu_action(label, on);
+  r.kind = Kind::AppMenu;
+  r.bind = id_key;
+  return r;
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) `app_menus: Apps`: the applications are submenus of the bar's Apps
+// menu, after its items (or at its `- app_menus`), nested ones in their parents'; the bar holds
+// the document's menus and Windows only, and Windows has no Applications.
+TEST(AriadneRuntime, SH19_AppMenusInAMenuHostsTheApplications) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  rt.set_root(
+      group({app_menus("Apps"),
+             menubar({menu("Apps", {menu_action("Launcher...", "launch"), separator(), app_menus(),
+                                    menu_action("Last", "last")}),
+                      menu("Help", {})}),
+             app_mount("Lab", "includes.lab", {menu("Mesh", {menu_action("Remesh", "remesh")})},
+                       {app_mount("Tools", "includes.tools", {menu("Do", {})})}),
+             app_mount("Cam", "includes.cam", {menu("View", {})}),
+             window_with_id("Main", "main", true)}));
+  rt.render();
+  EXPECT_EQ(bar_titles(mb), (std::vector<std::string>{"Apps", "Help", "Windows"})) << mb.dump();
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:Lab")), std::vector<std::string>{"Apps"});
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:Tools")),
+            (std::vector<std::string>{"Apps", "Lab"}));
+  EXPECT_LT(log_index(mb, "menu_action:Launcher..."), log_index(mb, "begin_menu:Lab"));
+  EXPECT_LT(log_index(mb, "begin_menu:Cam"), log_index(mb, "menu_action:Last"))
+      << "at its - app_menus\n"
+      << mb.dump();
+  EXPECT_FALSE(mb.saw("text_line:Applications")) << "Apps holds them\n" << mb.dump();
+  // Without the entry they come after its items.
+  mb.log.clear();
+  rt.set_root(group({app_menus("Apps"), menubar({menu("Apps", {menu_action("Launcher...", "l")})}),
+                     app_mount("Cam", "includes.cam", {menu("View", {})})}));
+  rt.render();
+  EXPECT_LT(log_index(mb, "menu_action:Launcher..."), log_index(mb, "begin_menu:Cam")) << mb.dump();
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:Cam")), std::vector<std::string>{"Apps"});
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) an app_menu: row is its application's menu, titled by the row, while
+// it runs, and an item running its on: while it does not; `- app_menus` after it leaves it out.
+TEST(AriadneRuntime, SH19_AnAppMenuRowPlacesItsApplication) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("ui.demo.ids.cam").value(std::string("cam"));
+  cvc::state::instance(app)("ui.demo.ids.gone").value(std::string("gone"));
+  rt.set_root(group({app_menus("Apps"),
+                     menubar({menu("Apps", {app_menu_row("Camera", "ids.cam", "open-cam"),
+                                            app_menu_row("Gone", "ids.gone", "open-gone"),
+                                            separator(), app_menus()})}),
+                     app_mount("Lab", "includes.lab", {menu("Mesh", {})}),
+                     app_mount("Cam", "includes.cam", {menu("View", {})})}));
+  rt.render();
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:View")),
+            (std::vector<std::string>{"Apps", "Camera"}))
+      << mb.dump();
+  EXPECT_FALSE(mb.saw("begin_menu:Cam")) << "placed once, by its row\n" << mb.dump();
+  EXPECT_TRUE(mb.saw("menu_action:Gone")) << "not running: an item\n" << mb.dump();
+  EXPECT_LT(log_index(mb, "begin_menu:Camera"), log_index(mb, "begin_menu:Lab"));
+  // Quit, it is the row's item again.
+  mb.pick = "Quit Cam";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("menu_action:Camera")) << mb.dump();
+  EXPECT_FALSE(mb.saw("begin_menu:Camera")) << mb.dump();
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) a bar without the menu gets one, after its menus; `app_menus:
+// false` draws none, and Windows > Applications still lists them.
+TEST(AriadneRuntime, SH19_AppMenusMakesItsMenuOrTurnsThemOff) {
+  {
+    cvc::app app;
+    Runtime rt(app, "ui.demo");
+    TrayBackend mb;
+    rt.set_backend(&mb);
+    rt.set_root(group({app_menus("Apps"), menubar({menu("File", {})}),
+                       app_mount("Cam", "includes.cam", {menu("View", {})})}));
+    rt.render();
+    EXPECT_EQ(bar_titles(mb), (std::vector<std::string>{"File", "Apps", "Windows"})) << mb.dump();
+    EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:Cam")), std::vector<std::string>{"Apps"});
+  }
+  {
+    cvc::app app;
+    Runtime rt(app, "ui.demo");
+    TrayBackend mb;
+    rt.set_backend(&mb);
+    rt.set_root(group({app_menus("", false), menubar({menu("File", {})}),
+                       app_mount("Cam", "includes.cam", {menu("View", {})})}));
+    rt.render();
+    EXPECT_FALSE(mb.saw("begin_menu:Cam")) << mb.dump();
+    EXPECT_TRUE(mb.toggle_shown.count("Cam")) << mb.dump();
+  }
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) a load:'s menu: inline puts its application's entries straight in its
+// parent's menu, without its title or commands; menu: none gives it no menu.
+TEST(AriadneRuntime, SH19_ALoadsMenuShapesItsApplicationsMenu) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  Widget in = app_mount("Inner", "includes.inner", {menu("Sites", {menu_action("Home", "home")})});
+  in.mount_menu = "inline";
+  Widget none = app_mount("Hidden", "includes.hidden", {menu("Secret", {})});
+  none.mount_menu = "none";
+  rt.set_root(group({menubar({menu("File", {})}),
+                     app_mount("Lab", "includes.lab", {menu("Mesh", {})}, {in, none})}));
+  rt.render();
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:Sites")), (std::vector<std::string>{"Lab"}))
+      << mb.dump();
+  EXPECT_FALSE(mb.saw("begin_menu:Inner")) << mb.dump();
+  EXPECT_FALSE(mb.saw("menu_action:Quit Inner")) << mb.dump();
+  EXPECT_FALSE(mb.saw("begin_menu:Hidden")) << mb.dump();
+  EXPECT_FALSE(mb.saw("begin_menu:Secret")) << mb.dump();
+  EXPECT_TRUE(mb.saw("menu_action:Quit Lab")) << mb.dump();
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) the Windows menu: the document's own windows, then a group per
+// application under its name, its nested ones after it, by path.
+TEST(AriadneRuntime, SH19_TheWindowsMenuIsGroupedPerApplication) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  rt.set_root(group({menubar({menu("File", {})}), window_with_id("Main", "main", true),
+                     app_mount("Lab", "includes.lab", {menu("Mesh", {})},
+                               {window_with_id("Bench", "bench", true),
+                                app_mount("Tools", "includes.tools", {menu("Do", {})},
+                                          {window_with_id("Box", "box", true)})})}));
+  rt.render();
+  const int windows = log_index(mb, "begin_menu:Windows");
+  ASSERT_GE(windows, 0) << mb.dump();
+  std::vector<std::string> in;
+  for (int i = windows + 1; i < static_cast<int>(mb.log.size()) && mb.log[i] != "end_menu"; ++i)
+    if (mb.log[i].rfind("toggle:", 0) == 0 || mb.log[i].rfind("menu_action:", 0) == 0)
+      in.push_back(mb.log[i]);
+  const std::vector<std::string> want{"toggle:Main",
+                                      "menu_action:Lab",
+                                      "toggle:Bench",
+                                      "menu_action:Lab \xE2\x80\xBA Tools",
+                                      "toggle:Box",
+                                      "toggle:Lab",
+                                      "toggle:Lab \xE2\x80\xBA Tools"};
+  EXPECT_EQ(in, want) << mb.dump();
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19c) a menu's title from state: an expression, computed each frame in
+// its scope, with {i} filled in under repeat: (nicotina's submenu per site, titled by the site).
+TEST(AriadneRuntime, SH19_AMenusTitleComesFromState) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  cvc::state &st = cvc::state::instance(app);
+  st("ui.demo.slots.0.name").value(std::string("tx.wtf"));
+  st("ui.demo.slots.1.name").value(std::string("thistledown"));
+  Widget site = menu("(state-get \"slots.{i}.name\")", {menu_action("Home", "home")});
+  site.repeat = "(int 2)";
+  rt.set_root(group({menubar({menu("nicotina", {menu_action("Sign in", "signin"), site})})}));
+  rt.render();
+  EXPECT_EQ(menus_around(mb, log_index(mb, "begin_menu:thistledown")),
+            std::vector<std::string>{"nicotina"})
+      << mb.dump();
+  EXPECT_TRUE(mb.saw("begin_menu:tx.wtf")) << mb.dump();
+  st("ui.demo.slots.0.name").value(std::string("ncviz.com"));
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("begin_menu:ncviz.com")) << "each frame\n" << mb.dump();
+}
+
+// ARIADNE_SHELL.md 4.9 (SH19) Bring to front raises its application's open windows.
+TEST(AriadneRuntime, SH19_BringToFrontRaisesItsWindows) {
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  TrayBackend mb;
+  rt.set_backend(&mb);
+  rt.set_root(group({menubar({menu("File", {})}), fe_lab_mount()}));
+  rt.render();
+  rt.drain();
+  rt.render(); // the raise the window's first frame takes is spent
+  cvc::state::instance(app)("ui.demo.includes.fe_lab.tree.fe.raise").value(std::string(""));
+  mb.pick = "Bring to front";
+  rt.render();
+  rt.drain();
+  mb.pick.clear();
+  EXPECT_EQ(sval(app, "ui.demo.includes.fe_lab.tree.fe.raise"), "1");
 }
 
 // §3 repeat: {children: key}: an instance per child of the key, in name order, `{key}` its name
@@ -14031,6 +14488,10 @@ TEST(AriadneComponents, ProcessesListsByApplicationAndKillsARow) {
   const int row = row_of("FE Lab", "sleep");
   EXPECT_EQ(field(row, "scope"), "includes.fe_lab");
   EXPECT_EQ(field(row, "status"), "waiting");
+  // SDK-9: an action is named "action" and the start of its program, one line.
+  EXPECT_EQ(field(row, "name").rfind("action (begin (state-set \"remeshed\"", 0), 0u)
+      << field(row, "name");
+  EXPECT_EQ(field(row_of("Shell", ""), "name"), "on_tick");
   const int pid = std::stoi(field(row, "pid"));
   const int ticker = std::stoi(field(row_of("Shell", ""), "pid"));
   be.kill_row = row; // its Kill
@@ -14047,6 +14508,218 @@ TEST(AriadneComponents, ProcessesListsByApplicationAndKillsARow) {
   const std::optional<se::process_info> still = sched.get_process_info(ticker);
   ASSERT_TRUE(still.has_value());
   EXPECT_FALSE(se::is_finished(still->status)) << "the document's on_tick still runs";
+}
+
+namespace {
+// The source tree's ariadne directory (components/, worlds/), for cvc:// in a component test.
+std::filesystem::path ariadne_source_dir() {
+  return std::filesystem::path(__FILE__).parent_path().parent_path() / "ariadne";
+}
+
+// Run `program` in rt's document as an action, and pump until it ends: "" when it finished.
+std::string run_to_end(Runtime &rt, const std::string &program) {
+  std::string how = "not run";
+  rt.run_program(program, [&](const std::string &h) { how = h; });
+  pump_until(rt, [&] { return how != "not run"; });
+  return how;
+}
+
+// The value of the row of `field` in the state inspector `insp`'s table (under `root`).
+std::string inspector_row(cvc::app &app, const std::string &insp, const std::string &field) {
+  const std::string n = sval(app, (insp + ".props.count").c_str());
+  for (int i = 0; i < (n.empty() ? 0 : std::stoi(n)); ++i) {
+    const std::string row = insp + ".props." + std::to_string(i) + ".";
+    if (sval(app, (row + "field").c_str()) == field)
+      return sval(app, (row + "value").c_str());
+  }
+  return "<no row " + field + ">";
+}
+} // namespace
+
+// The state inspector (components/dev/state_inspector.ari; VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3,
+// SDK-8): a node shown is its (state-info) record's rows; Set writes the edit line back as the
+// node's own type, refuses text that is not one and a read-only node, and keeps the type; the step
+// follows a change made elsewhere; Find lists nodes by path; a node that goes clears it. A second
+// app's inspector is its own.
+TEST(AriadneComponents, StateInspectorShowsANodeAndWritesItBackTyped) {
+  namespace fs = std::filesystem;
+  const fs::path ariadne = ariadne_source_dir();
+  if (!fs::exists(ariadne / "components" / "dev" / "state_inspector.ari"))
+    GTEST_SKIP() << "component sources not found under " << ariadne.string();
+  const std::string doc = "meta: { min_libcvc: \"0.0.0\" }\n"
+                          "import: cvc://components/dev/state_inspector.ari\n"
+                          "windows:\n  - include: state_inspector\n    args: { id: insp }\n";
+  cvc::app app, other;
+  register_cvc_uri_handler(app, {ariadne.string()});
+  register_cvc_uri_handler(other, {ariadne.string()});
+  Runtime rt(app, "ui.doc"), rt2(other, "ui.doc");
+  MockBackend be, be2;
+  rt.set_backend(&be);
+  rt2.set_backend(&be2);
+  LoadResult r = load_string(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  LoadResult r2 = load_string(other, doc);
+  ASSERT_TRUE(r2.ok) << r2.error;
+  cvc::state &st = cvc::state::instance(app);
+  st("ui.doc.rig.gain").value(3); // an int, as a native writes it
+  st("ui.doc.rig.gain").comment("the gain");
+  st("ui.doc.rig.gain").property("max", "10");
+  st("ui.doc.rig.name").value(std::string("left"));
+  cvc::state::instance(other)("ui.doc.rig.gain").value(3);
+  st("ui.doc.insp.every").value("0"); // follow every tick
+  rt.set_tick_program("(state-inspector-step \"insp\")");
+  rt.set_root(std::move(r.root));
+  rt2.set_root(std::move(r2.root));
+  rt.render();
+  rt.drain();
+  rt2.render();
+  rt2.drain();
+  // The tree at "." names a node "..rig.gain" in its events (its bind, then the key).
+  ASSERT_EQ(run_to_end(rt, "(state-inspector-show \"insp\" \"..rig.gain\")"), "");
+  EXPECT_EQ(sval(app, "ui.doc.insp.path"), "rig.gain");
+  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "path"), "rig.gain");
+  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "value"), "3");
+  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "type"), "int");
+  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "comment"), "the gain");
+  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "property max"), "10");
+  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "read-only"), "no");
+  EXPECT_EQ(inspector_row(app, "ui.doc.insp", "children"), "0");
+  EXPECT_EQ(sval(app, "ui.doc.insp.draft"), "3") << "the value in the edit line";
+  // Set: text is refused for an int, with the reason; an integer is taken, and the type stays.
+  st("ui.doc.insp.draft").value(std::string("lots"));
+  ASSERT_EQ(run_to_end(rt, "(state-set \"r\" (state-inspector-apply \"insp\"))"), "");
+  EXPECT_EQ(sval(app, "ui.doc.r"), "") << "#f, which state-set writes as nil does";
+  EXPECT_NE(sval(app, "ui.doc.insp.error").find("not an integer"), std::string::npos)
+      << sval(app, "ui.doc.insp.error");
+  EXPECT_EQ(st("ui.doc.rig.gain").value(), "3");
+  st("ui.doc.insp.draft").value(std::string("7"));
+  ASSERT_EQ(run_to_end(rt, "(state-set \"r\" (state-inspector-apply \"insp\"))"), "");
+  EXPECT_EQ(sval(app, "ui.doc.r"), "true");
+  EXPECT_EQ(st("ui.doc.rig.gain").value(), "7");
+  EXPECT_EQ(st("ui.doc.rig.gain").valueTypeName(), "int") << "Set keeps the node's type";
+  EXPECT_EQ(sval(app, "ui.doc.insp.error"), "");
+  // The step follows a change made elsewhere, and so does an edit line nobody edited.
+  st("ui.doc.rig.gain").value(9);
+  EXPECT_TRUE(pump_until(rt, [&] { return inspector_row(app, "ui.doc.insp", "value") == "9"; }));
+  EXPECT_EQ(sval(app, "ui.doc.insp.draft"), "9");
+  // A read-only node can't be set.
+  st("ui.doc.rig.gain").readOnly(true);
+  EXPECT_TRUE(pump_until(rt, [&] { return sval(app, "ui.doc.insp.read_only") == "1"; }));
+  st("ui.doc.insp.draft").value(std::string("8"));
+  ASSERT_EQ(run_to_end(rt, "(state-inspector-apply \"insp\")"), "");
+  EXPECT_NE(sval(app, "ui.doc.insp.error").find("read-only"), std::string::npos)
+      << sval(app, "ui.doc.insp.error");
+  EXPECT_EQ(st("ui.doc.rig.gain").value(), "9");
+  // Find: the nodes whose path holds the text, any case, not the inspector's own.
+  st("ui.doc.insp.find").value(std::string("IG.NA"));
+  ASSERT_EQ(run_to_end(rt, "(state-inspector-find \"insp\" \".\")"), "");
+  EXPECT_EQ(sval(app, "ui.doc.insp.found.count"), "1");
+  EXPECT_EQ(sval(app, "ui.doc.insp.found.0.path"), "rig.name");
+  // A node that goes clears the inspector at the next step.
+  ASSERT_EQ(run_to_end(rt, "(state-inspector-show \"insp\" \"rig.name\")"), "");
+  // A step that read the old path before the show may write its rows once more: the next shows it.
+  EXPECT_TRUE(pump_until(rt, [&] { return inspector_row(app, "ui.doc.insp", "value") == "left"; }));
+  ASSERT_EQ(run_to_end(rt, "(state-delete \"rig.name\")"), "");
+  EXPECT_TRUE(pump_until(rt, [&] { return sval(app, "ui.doc.insp.path").empty(); }));
+  EXPECT_EQ(sval(app, "ui.doc.insp.props.count"), "0");
+  // The other app's inspector and state are its own.
+  EXPECT_EQ(cvc::state::instance(other)("ui.doc.rig.gain").value(), "3");
+  EXPECT_EQ(sval(other, "ui.doc.insp.path"), "");
+  EXPECT_TRUE(rt.take_reactive_warnings().empty());
+}
+
+// The exec console (components/dev/exec_console.ari; §7.3, SDK-9): each entry runs as a process
+// named "console N" and comes back as its value, its exception or a parse error; a long one is in
+// the process table (with the document's own on_tick, named since SDK-9), where Kill ends it and
+// the console says so. Pause and resume act on the selected row.
+TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
+  namespace se = cvc::state_exec;
+  namespace fs = std::filesystem;
+  const fs::path ariadne = ariadne_source_dir();
+  if (!fs::exists(ariadne / "components" / "dev" / "exec_console.ari"))
+    GTEST_SKIP() << "component sources not found under " << ariadne.string();
+  cvc::app app;
+  register_cvc_uri_handler(app, {ariadne.string()});
+  Runtime rt(app, "ui.doc");
+  MockBackend be;
+  rt.set_backend(&be);
+  LoadResult r = load_string(app, "meta: { name: Lab, min_libcvc: \"0.0.0\" }\n"
+                                  "import: cvc://components/dev/exec_console.ari\n"
+                                  "windows:\n  - include: exec_console\n    args: { id: con }\n");
+  ASSERT_TRUE(r.ok) << r.error;
+  cvc::state::instance(app)("ui.doc.con.procs.every").value("0"); // a poll every tick
+  rt.set_tick_program("(exec-console-step \"con\")");
+  rt.set_root(std::move(r.root));
+  rt.render();
+  rt.drain();
+  const auto log = [&] { return sval(app, "ui.doc.con.log"); };
+  const auto logged = [&](const std::string &text) {
+    return pump_until(rt, [&] { return log().find(text) != std::string::npos; });
+  };
+  // A value, printed.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(+ 1 2)\")"), "");
+  EXPECT_TRUE(logged("[1] = 3")) << log();
+  EXPECT_NE(log().find("[1] > (+ 1 2)"), std::string::npos) << log();
+  // A string comes back printed, a comment at the end of an entry ends there, and the entry runs
+  // in the document's state.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(state-set \\\"x\\\" \\\"hi\\\")\n"
+                           "(state-get \\\"x\\\") ; the value\")"),
+            "");
+  EXPECT_TRUE(logged("[2] = \"hi\"")) << log();
+  EXPECT_EQ(sval(app, "ui.doc.x"), "hi");
+  // An exception, by its class and message; a syntax error at once.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(int \\\"abc\\\")\")"), "");
+  EXPECT_TRUE(logged("[3] ! ValueError: ")) << log();
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(+ 1\")"), "");
+  EXPECT_TRUE(logged("[4] ! ParseError")) << log();
+  // A long entry is in the table as "console 5", beside the document's on_tick. It is busy, not
+  // asleep: only a ready or running process pauses.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(while t (set i 1))\")"), "");
+  const auto row_named = [&](const std::string &name) {
+    const std::string n = sval(app, "ui.doc.con.procs.count");
+    for (int i = 0; i < (n.empty() ? 0 : std::stoi(n)); ++i)
+      if (sval(app, ("ui.doc.con.procs." + std::to_string(i) + ".name").c_str()) == name)
+        return i;
+    return -1;
+  };
+  ASSERT_TRUE(pump_until(rt, [&] { return row_named("console 5") >= 0; }))
+      << "rows: " << sval(app, "ui.doc.con.procs.count");
+  EXPECT_GE(row_named("on_tick"), 0) << "the document's on_tick is named (SDK-9)";
+  const int row = row_named("console 5");
+  const std::string pid = sval(app, ("ui.doc.con.procs." + std::to_string(row) + ".pid").c_str());
+  EXPECT_EQ(sval(app, ("ui.doc.con.procs." + std::to_string(row) + ".app").c_str()), "Lab");
+  // Pause and resume the selected row; then Kill it.
+  cvc::state::instance(app)("ui.doc.con.proc").value(pid);
+  se::async_scheduler &sched = app.exec_scheduler();
+  ASSERT_EQ(run_to_end(rt, "(exec-console-signal \"con\" \"pause\")"), "");
+  EXPECT_TRUE(pump_until(rt, [&] {
+    const std::optional<se::process_info> i = sched.get_process_info(std::stoi(pid));
+    return i && i->status == se::process_status::paused;
+  }));
+  ASSERT_EQ(run_to_end(rt, "(exec-console-signal \"con\" \"resume\")"), "");
+  EXPECT_TRUE(pump_until(rt, [&] {
+    const std::optional<se::process_info> i = sched.get_process_info(std::stoi(pid));
+    return i && i->status != se::process_status::paused;
+  }));
+  ASSERT_EQ(run_to_end(rt, "(exec-console-signal \"con\" \"kill\")"), "");
+  EXPECT_TRUE(logged("[5] killed")) << log();
+  // A sleeping entry refuses a pause, and the console says so; Kill still ends it.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-run \"con\" \"(sleep 600)\")"), "");
+  ASSERT_TRUE(pump_until(rt, [&] { return row_named("console 6") >= 0; }));
+  cvc::state::instance(app)("ui.doc.con.proc")
+      .value(sval(app,
+                  ("ui.doc.con.procs." + std::to_string(row_named("console 6")) + ".pid").c_str()));
+  ASSERT_EQ(run_to_end(rt, "(exec-console-signal \"con\" \"pause\")"), "");
+  EXPECT_NE(log().find(": refused)"), std::string::npos) << log();
+  ASSERT_EQ(run_to_end(rt, "(exec-console-signal \"con\" \"kill\")"), "");
+  EXPECT_TRUE(logged("[6] killed")) << log();
+  EXPECT_TRUE(pump_until(rt, [&] {
+    return row_named("console 5") < 0 && row_named("console 6") < 0;
+  })) << "their rows went";
+  EXPECT_EQ(sval(app, "ui.doc.con.pending"), "");
+  // Clear empties the scrollback.
+  ASSERT_EQ(run_to_end(rt, "(exec-console-clear \"con\")"), "");
+  EXPECT_EQ(log(), "");
 }
 
 // The conference's Audio window (components/audio_buffers.ari): a name, a graph and a line per
@@ -14926,6 +15599,92 @@ root:
   ASSERT_TRUE(pump_until(rt, [&] { return peek(app, "ui.shell.includes.s.count") == "5"; }))
       << be.dump();
   EXPECT_EQ(peek(app, "ui.shell.includes.s.seen"), "5");
+  fs::remove_all(dir);
+}
+
+// docs/ARIADNE.md §5.25 Restart starts an application again as when it was first loaded. Its
+// state went, so its command line (argv, args.*, ARIADNE_SHELL.md 4.6), its keys: defaults and
+// its data: links (4.3) are written at its sub-prefix again before its init: runs again: a load:
+// module's as a mounts: entry's.
+TEST(AriadneMounts, RestartWritesAModulesCommandLineKeysAndDataAgain) {
+  const TempPath dir("ariadne_mounts_restart");
+  write_doc(dir, "table.json", "{\"rows\": 3}");
+  const auto module = [](const std::string &name) {
+    return "meta: { name: " + name + R"(, min_libcvc: "0.0.0" }
+requires: [delegate.keys]
+args:
+  greeting: { type: string, default: hello }
+keys:
+  bump: { label: Bump, key: B, on: (state-set "bumped" "1") }
+data:
+  table: { uri: table.json, as: json }
+init: |
+  (state-set "ran" "1")
+  (state-set "said" (if (is-null (state-get "args.greeting")) "none" (state-get "args.greeting")))
+  (state-set "key" (if (is-null (state-get "keys.bump")) "none" (state-get "keys.bump")))
+  (state-set "data" (if (is-null (state-get "data.table.status")) "no" "yes"))
+menubar:
+  - menu: Tools
+    children:
+      - menu_item: Go
+)";
+  };
+  write_doc(dir, "static.ari", module("Static"));
+  const fs::path opened = write_doc(dir, "opened.ari", module("Opened"));
+  const fs::path shell = write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+menubar:
+  - menu: File
+    children:
+      - menu_item: New
+root:
+  - load: static.ari
+    as: st
+    argv: [--greeting, hi]
+    grants: [delegate.keys]
+  - mounts: apps
+    grants: [delegate.keys]
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.o.argv").value("--greeting bonjour");
+  tree("ui.shell.apps.o.uri").value(opened.generic_string());
+  const auto set_up = [&](const std::string &sub, const std::string &greeting) {
+    const std::string at = "ui.shell.includes." + sub + ".";
+    EXPECT_EQ(peek(app, at + "said"), greeting) << sub;
+    EXPECT_EQ(peek(app, at + "argv"), "--greeting " + greeting) << sub;
+    EXPECT_EQ(peek(app, at + "key"), "B") << sub;
+    EXPECT_EQ(peek(app, at + "keys.bump"), "B") << sub;
+    EXPECT_EQ(peek(app, at + "data"), "yes") << sub;
+    EXPECT_NE(tree.findDescendant(at + "data.table"), nullptr) << sub;
+  };
+  const auto both_ran = [&] {
+    return peek(app, "ui.shell.includes.st.ran") == "1" &&
+           peek(app, "ui.shell.includes.o.ran") == "1";
+  };
+  ASSERT_TRUE(pump_until(rt, both_ran)) << sval(app, "ui.shell.apps.o.error") << "\n" << be.dump();
+  set_up("st", "hi");
+  set_up("o", "bonjour");
+
+  for (const auto &[sub, name, greeting] :
+       {std::tuple<std::string, std::string, std::string>{"st", "Static", "hi"},
+        std::tuple<std::string, std::string, std::string>{"o", "Opened", "bonjour"}}) {
+    const std::string at = "ui.shell.includes." + sub + ".";
+    tree(at + "work").value("kept");
+    be.pick = "Restart " + name;
+    rt.render();
+    rt.drain();
+    be.pick.clear();
+    ASSERT_TRUE(pump_until(
+        rt, [&] { return peek(app, at + "work").empty() && peek(app, at + "ran") == "1"; }))
+        << name << ": its state went and its init: ran again\n"
+        << be.dump();
+    set_up(sub, greeting);
+  }
   fs::remove_all(dir);
 }
 
@@ -16069,6 +16828,10 @@ struct IconBackend : TrayBackend {
     rec(std::string("menu_icon:") + label + "|" + look.icon + "|" + look.letter);
     return !pick.empty() && std::string(label).rfind(pick, 0) == 0;
   }
+  bool begin_menu_with(const char *label, const MenuItemLook &look) override { // SH19 a row's
+    rec(std::string("menu_icon:") + label + "|" + look.icon + "|" + look.letter);
+    return TrayBackend::begin_menu(label);
+  }
   void set_image(const std::string &name, const cvc::image &img) override {
     TrayBackend::set_image(name, img);
     images[name] = img;
@@ -16200,8 +16963,8 @@ menubar:
 // The shell's Apps menu (components/shell.ari, SH10): each catalog entry with its document's icon,
 // read from its meta: without running it ((app-info URI)), and a tile with its first letter for one
 // with none; an application opened from elsewhere (--open naming a document, not a slug) listed
-// under a separator while it runs and gone when it closes; and picking an open one brings it to the
-// front, its windows raised.
+// under a separator while it runs and gone when it closes; and an open one is its menu (SH19),
+// whose Bring to front raises its windows.
 TEST(AriadneComponents, TheShellsAppsMenuShowsIconsAndAppsFromElsewhere) {
   const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
   const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
@@ -16288,14 +17051,17 @@ TEST(AriadneComponents, TheShellsAppsMenuShowsIconsAndAppsFromElsewhere) {
     rule = rule || be.log[static_cast<std::size_t>(i)] == "separator";
   EXPECT_TRUE(rule) << "under a separator\n" << be.dump();
 
-  // Picking Counter while it runs brings it to the front: its window is raised.
+  // A running one is its menu (SH19): Counter's holds its own items, spliced (role: app), and its
+  // Bring to front raises its window.
+  EXPECT_TRUE(be.saw("menu_action:Add one")) << be.dump();
   cvc::state::instance(app)("ui.shell.includes.counter.tree.count.raise").value("0");
-  be.pick = "Counter";
+  be.pick = "Bring to front";
   rt.render();
   rt.drain();
   be.pick.clear();
+  // Raised: "1", or "" once its window has been drawn and took it.
   EXPECT_TRUE(pump_until(
-      rt, [&] { return peek(app, "ui.shell.includes.counter.tree.count.raise") == "1"; }))
+      rt, [&] { return peek(app, "ui.shell.includes.counter.tree.count.raise") != "0"; }))
       << "raise " << peek(app, "ui.shell.includes.counter.tree.count.raise");
   EXPECT_EQ(peek(app, "ui.shell.shell.apps.counter.status"), "open") << "still the one";
 

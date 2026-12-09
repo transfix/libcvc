@@ -246,6 +246,11 @@ std::unique_ptr<data_job> make_json_parse_job(std::string text);
 /// float, a string that isn't UTF-8 or a list or dict that contains itself.
 std::unique_ptr<data_job> make_json_encode_job(value_t v, std::size_t indent = 0);
 
+/// (parse text): DSL text read as code a slice at a time, as script_reader reads a program inside
+/// its process: one form as it is, several (or none) in a begin. A syntax error is a parse_error.
+/// About a node per kDataNodeBytes of text.
+std::unique_ptr<data_job> make_parse_job(std::string text);
+
 /// Count `nodes` units of deep-data work done in the evaluator step running in `ctx` (a walk run
 /// to completion counts itself; the release backlog counts what it frees). Null `ctx`, or no
 /// step: counted nowhere.

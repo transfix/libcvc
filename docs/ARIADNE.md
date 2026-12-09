@@ -1255,10 +1255,25 @@ the loader only *captures*. The host wires them:
   capture, Tab and Return included. A group with an `id`, like each of those rows, scopes its
   children's identities as a window does, so every row's Change is its own.
 
-  *Designed, not built (SH19c, ARIADNE_SHELL.md 4.7):* a menu item's `key:` names one of its
-  document's `keys:` actions; the item shows that binding's key, and in a mounted application the
-  key is live only while it has the focus. The shell's reserved keys (Ctrl+Q) and the backend's
-  win, with a warning.
+  **A menu item's key** (SH19c, ARIADNE_SHELL.md 4.7): `key: <id>` on an action item names one of
+  its document's `keys:` bindings. The item shows the binding's key as it is now (after a change in
+  Controls too) and, with no `on:` of its own, runs the binding's `on:` when picked. In a mounted
+  application the key itself is live as a module's `keys:` are (§6.3): while that application has
+  the focus and holds `delegate.keys`. A key the document that loads it binds (the shell's Ctrl+Q)
+  or a backend keeps (F10, Shift+F10, Menu, Escape) never reaches it: the item shows it dimmed, in
+  parentheses, and opening the application warns once ("its key 'Ctrl+Q' for 'stop' is the
+  document's that loads it; it never reaches it"). Without `delegate.keys` every key of its shows
+  that way.
+
+  ```yaml
+  keys:
+    new_post: { label: New post, key: Ctrl+N, on: (state-set "ui.cmd" "compose") }
+  menubar:
+    - menu: Posts
+      items:
+        - menu_item: New post
+          key: new_post            # shows Ctrl+N; picking it runs the binding's on:
+  ```
 
   Documents a host loads in turn share its prefix, so a new document's `keys:` defaults replace
   what an earlier document left at the same `keys.<id>`; a reload of the same file keeps the
@@ -1365,6 +1380,7 @@ row, and a drag resizes one of them.
         on: (state-set "req.search" "1")  # runs after the user changes the sort (not on load)
         rows: (state-get "search.count")  # how many rows: a count, as repeat: takes one
         resizable: true                   # the default: the columns' seams drag
+        fill: true                        # optional: the rest of its window, both ways
         borders: { show: inner }          # optional, as a grid layout's borders:
         columns:                          # one entry per column
           - { label: "", width: 64 }                # no sort: key: its header does not sort
@@ -1437,6 +1453,25 @@ row, and a drag resizes one of them.
   the document's own `type: table` (its `table` slot) over a Prev / Next pager. A header click or
   a page turn of 10 rows costs about 400 to 600 steps of an `on:` action's 5000, whatever the
   total: the sort, the JSON and the state writes are native, and each row shown adds about 10.
+- **Filling its window.** `fill: true` makes a table take the rest of its window, as a
+  viewport's `fill:` does, so a window the user makes bigger (or maximizes) shows more of it:
+  - *Across*, its px columns are their widths at the least and share the width past those out in
+    proportion to them, so a wider window widens every column. A table with `"N%"` columns gives
+    the spare width to those instead, as it always does, and a column with no width keeps its
+    content's. A seam's drag moves the columns on either side of it, and what persists is their
+    widths at the least, so the table is as wide as before in a window that fits it.
+  - *Down*, in a window with a height of its own (a `size:`, one the user gave it, or maximized),
+    its rows' area runs down to what the window draws after the table, blank past the last row,
+    so a pager under it stays at the window's bottom. It is measured on the frame before, as a
+    text view's `height: 0` is, and settles in a frame.
+  - **The rows that fit** are written to `tree.<id>.fit` after each frame (an int, observed only
+    when it changes): how many rows of the table's cells fit under its header. A window that fits
+    its content has no more room than the table takes, and there it is 0. A document's page can
+    follow it, so the rows fill the window: `paged_table`'s `(table-fit T FIT DEFAULT)` sets
+    `T.page_size` to `FIT`, or to `DEFAULT` where it is 0 (§6.5).
+  - In a window that fits its content, a filling table is the size it is without `fill:`.
+  (`ariadne_runtime_test` `AriadneTable.FillWritesTheRowsThatFit`, `ariadne_ftxui_test`
+  `ATableFillsItsWindow`.)
 - **Its id.** A table's widths persist as a resizable grid's do (*Grid sizes* in §7.1), under
   its id: its `id:`, else its label (`table: Results`), else one made from where it sits in the
   document, which moves when the document above it changes. Give a table an `id:`.
@@ -2704,6 +2739,11 @@ scene:
       - { node: square, source: { box: { size: [200, 200, 1] } }, world: flat, body: static }
   ```
 
+  - **Its own thread.** `world: { thread: true }` steps the world on a thread of its own where the
+    host can: arigl in a window, natively or in a browser built with threads, runs its local holon
+    on a worker (`world_worker.h`), as `--world-thread` asks for any document. Elsewhere (a
+    browser without threads, a snapshot's fixed clock, a headless host) the world steps on the
+    frame's thread as always. A navigator for hundreds of vehicles at a fast clock wants it.
   - **Switching.** `<prefix>.scene.world.source` names the world on. It starts as the block's
     `source:`, else the first node's world. Writing another name switches at the next step,
     headless or drawn (`SceneWorld::bind_worlds` / `set_world`).
@@ -2749,12 +2789,21 @@ scene:
           plant: dynamic4w:humvee                            # the four-wheel model, a Humvee
         boat:
           plant: dynamicboat:launch                          # a boat: launch or jonboat
+        scout:
+          plant: kinematic
+          nav: { goal_radius: 12, rays: 40, range: 30, fov: 180, sense_every: 2 } # its navigator's
   ```
 
   - **Archetypes.** Each names its plant, its body (a preset, with `mass`, `max_speed`,
     `max_accel`, `max_decel` or `max_steer` over it), its look, the ranges a spawn's settings are
     held to, and its controllers: `nav@1`, the navigator, `none`, `external` (its intent
     alone drives it), or `pose` (an outside simulation places it; below).
+  - **An archetype's navigator.** `nav:` gives its vehicles navigators of their own, set as the
+    world's but for what it names: `goal_radius`, how near its goal (m) nav@1 has arrived (the
+    world's 3 m; an entity's `reach` is it plus half its length); and what the navigator senses
+    under fog: `rays` rays out to `range` m over `fov` degrees, every `sense_every` navigator
+    ticks (the world's 120 rays out to 60 m a Humvee's length, all round, every 4). One per vehicle
+    type, as the demos keep them.
   - **Plants.** Every plant runs in the scene's world, on its clock, and meets its bodies (the
     buildings, the props, the other vehicles):
 
@@ -3038,6 +3087,11 @@ scene:
       seed. `size` (the entry's `count:` to start) is how many it has: writing it adds vehicles
       or takes its last ones off (1 to 256), and the fleet is laid out again from its seed.
       `vehicles.fleets.names` lists the fleets.
+    - **A pick.** Writing `vehicles.pick.at` (`"x,y"`, world metres; anything after a second
+      comma is ignored, so the same point picks again) answers in `vehicles.pick.id` with the
+      placed vehicle nearest it (of `vehicles.pick.fleet`'s fleet when that names one; `""` none),
+      and `vehicles.pick.rev` counts the answers. A map view's click follows a vehicle with it:
+      the camera's `track.target` set to `vehicle_<id>`.
     - `keys: summary` (a fleet's default) writes no per-entity keys for its vehicles but for those
       `vehicles.watch` names (entity ids joined by `,`: the one a camera follows, the one a panel
       shows) and those with an intent; `entities.ids` lists the entities with keys, and
@@ -3130,11 +3184,38 @@ scene:
     - node: city_bodies
       type: entity_layer
       of: { fleet: city }                     # or { archetype: humvee } | { team: 3 } | all
-      layer: bodies                           # the bodies (flags, goals, trails, ... are to come)
+      layer: bodies                           # bodies (the default), or one of the marks below
       lod: { near_cap: 10, px: [24, 8, 3] }   # or lod: false
       promote: 8                              # their own nodes: the followed, then the nearest
       threshold: 32                           # a layer of at most this many: each its own node
+    - { node: city_flags, type: entity_layer, layer: flags, of: { fleet: city } }
+    - { node: city_trails, type: entity_layer, layer: trails, visible: show.trails,
+        width: { bind: view.path_width, default: 1.5 } }
+    - { node: city_dots, type: entity_layer, layer: dots, tags: [minimap] }
+    - { node: city_goals, type: entity_layer, layer: goals }
     ```
+
+    - **The marks.** The other layers draw over the entities the bodies layers take (their
+      `of:` picks among those), each as one mesh posed from where its entities are, each frame:
+      - `flags`: a pole and a flag in each entity's colour on its top, so a fleet reads from far
+        above (`size:` the pole's height; 1.5 times the vehicle's length).
+      - `trails`: each entity's last `segments:` (12) moves, sampled every `every:` (3) frames,
+        dimmed in its colour; a move of over three lengths is a jump, and the trail starts again.
+        `width:` (px, 1.5) is a number or `{ bind: KEY, default: N }`, read each frame.
+      - `path`: the followed entity's trail (the camera's track target, else the first
+        `vehicles.watch` names), yellow (`width:` 3, `segments:` 1024).
+      - `dots`: a pentagon in each entity's colour `lift:` (200 m) over it, for a map view
+        (`size:` its radius; 6 lengths).
+      - `goals`: a beacon on each rally point of the scene's fleets, in its team's colour, its
+        apex on the ground there (`size:` its half-width, 2 lengths; `height:`, 20). A rally point
+        moved (dragged, its keys written) moves its beacon at once.
+      - `targets`: a disc on a dark ring over each rally point, `lift:` (200 m) up, for a map
+        view (`size:` its radius, 7 lengths).
+
+      An overlay casts no shadow unless its node says `casts_shadow: true`, takes a material's
+      `opacity`, and `visible:` and `tags:` as any node does (a minimap's marks are `tags:
+      [minimap]`, which the main view hides). A document that declares only marks still gets
+      the implicit bodies layer.
 
     - A fitted model look (a file with `fit`, a data look) has four rungs: the model, textured,
       and three quadric-decimated copies in each entity's colour. An entity on screen takes the
@@ -3387,7 +3468,7 @@ down), centres it in x and y, sits it on z = 0 and scales its largest extent to 
 
 | key | meaning | seeded from prop |
 |---|---|---|
-| `request` | `smooth`, `decimate`, `repair`, `orient`, `curvature`, `reset`, `load`, `reload`, `skeleton`, `pocket_tunnel`, `secondary_structures`, `stop` (§5.5); several separated by spaces run in order, as in `load smooth` or `decimate skeleton` | — |
+| `request` | `smooth`, `decimate`, `repair`, `orient`, `curvature`, `reset`, `load`, `reload`, `skeleton`, `pocket_tunnel`, `secondary_structures`, `curation`, `stop` (§5.5); several separated by spaces run in order, as in `load smooth` or `decimate skeleton` | — |
 | `busy`, `status`, `stats.vertices`, `stats.faces` | published | — |
 | `stats.work_ms` | published: the wall time of the last run of commands, from the first to idle | — |
 | `source.file` | the mesh `load` reads: a path or URI, a relative path resolved against the document's directory (`stanford.bunny` is built in). A molecule file (`.pdb`, `.ent`, `.pqr`, `.xyzr`; `cvc::mol`) is read as atoms, and its surface is the isosurface of its blur map, as the next row says | `source: { file }` |
@@ -3412,6 +3493,9 @@ down), centres it in x and y, sits it on z = 0 and scales its largest extent to 
 | `secondary_structures.<field>` | `cvc::secondary_params`' table ([`secondary_structures_params.h`](../inc/cvc/geometry/secondary_structures_params.h)): the Tight Cocone and medial-axis fields, then `helix_*` and `sheet_*`, with their properties. Read when a `secondary_structures` run starts | `secondary_structures: { <field>: <value>, ... }` |
 | `secondary_structures.busy`, `.stoppable`, `.status`, `.progress`, `.phase`, `.pid`; `secondary_structures.info.points`, `.helices`, `.sheets`, `.helix_candidates`, `.sheet_candidates`, `.helix_lengths` (longest first), `.sheet_areas`, `secondary_structures.warnings` | published by the run, as the skeleton's | — |
 | `secondary_structures.view.helices`, `.view.sheets` | 1 shows that part — followed live | — |
+| `curation.<field>` | `cvc::surface_curation_params`' table ([`surface_curation_params.h`](../inc/cvc/geometry/surface_curation_params.h)): `merge_ratio`, `pockets`, `tunnels`, `cocone_phi`, `sharp_phi`, `flat_phi`, `flatness_ratio`, with their properties. Read when a `curation` run starts | `curation: { <field>: <value>, ... }` |
+| `curation.busy`, `.stoppable`, `.status`, `.progress`, `.phase`, `.pid`; `curation.info.points`, `.tunnels`, `.pockets`, `.voids`, `.filled`, `.kept`, `.triangles`, `curation.warnings` | published by the run, as the skeleton's | — |
+| `curation.view.show` | 1 shows the curated surface — followed live | — |
 
 **Field colours (both node types).** The values a node shows are coloured through a transfer
 function at `<node>.field_colors` (a `cvc::tf::model` string, outside `mesh_ops.*` / `fe.*`), so
@@ -3473,9 +3557,13 @@ drawn in the child `<id>_pockets` (tagged `pockets`) and put on the data channel
 `<node>.pocket_tunnel.surface`. SecondaryStructures' helices (magenta cylinders) and sheets (a
 colour per sheet) are drawn in `<id>_helices` and `<id>_beta_sheets` (tagged `secondary`) and put at
 `<node>.secondary_structures.helices`, `.sheets` and `.skeleton` (the skeleton graph's edges as
-lines). Lengths are the mesh's: Å for a molecule's surface. mesh_tools has a section for each
-(`cvcgl_mesh_features`). The same cores run over a dataset the app holds through the
-`pocket_tunnel` and `secondary_structures` components (§6.5).
+lines). Lengths are the mesh's: Å for a molecule's surface. `curation` runs
+`cvc::surface_curation` ([`surface_curation.h`](../inc/cvc/geometry/surface_curation.h), the
+Curation port) the same way: every pocket but the largest `pockets` and every tunnel and void but
+the largest `tunnels` filled, the curated surface a new mesh drawn in the child `<id>_curated`
+(tagged `curated`) beside the node's, which stays, and put at `<node>.curation.surface`. mesh_tools
+has a section for each (`cvcgl_mesh_features`). The same cores run over a dataset the app holds
+through the `pocket_tunnel`, `secondary_structures` and `curation` components (§6.5).
 
 **`type: fe_lab`** reads a volume like a `volren` node (`source: { file }` or `{ sdf }`) and
 meshes it with the in-tree LBIE mesher (`CVC_ENABLE_MESHER`): tetrahedra
@@ -3922,13 +4010,21 @@ scene:
   `triangles`, `area` (Å²), `volume` (Å³, where the field is at least the isovalue) and
   `isovalue`, the field `mol.ses`'s or `mol.blur`'s, a data object or a state path (`isovalue`,
   default 1.4, the SES's probe; a blur's surface is at 1; `mesh` 0 measures only, which is
-  all a build without isosurfacing can do); `(mol.f2d m points [params])` F2Dock's
+  all a build without isosurfacing can do); `(mol.skin m surface [params])` a receptor's skin
+  points from its surface ([`skin.h`](../inc/cvc/mol/skin.h), TexMol's SkinGenerator): a dict of
+  `points` (an `f2d_points`: the atoms' centres, then each vertex moved out along its normal unless
+  one taken lies within `clash_distance`), `interior` and `skin` (the counts), the surface a
+  geometry with normals or faces (`mol.surface`'s `mesh`) or a state path holding one;
+  `(mol.populate m [params])` the skin points on a grid (TexMol's AtomPopulator): the same, with
+  `boundary` (how many cells the solvent-accessible surface crosses) and `dims` (`probe_radius`,
+  `dims`, `seed`; a seed gives the same points); `(mol.f2d m points [params])` F2Dock's
   input for the molecule and its points, in memory: a dict of `f2d` (the records and their kinds,
   which `data-save` writes as `.f2d`), `molecule` (the records, which it writes as a PQR) and the
   counts `records`, `interior`, `exterior` and `skin`. The points are a data object (a `data:`
   entry `as: f2d_points`, TexMol's `.xyz`) or a list of `("I" x y z)` and `("E" x y z)`
   (`role`: `receptor` or `ligand`; `skin_radius`); `(mol.view m [params])` the view's meshes
-  (`spheres`, `sticks`, `cartoon`) and its counts. All but `mol.info` and `mol.f2d` are jobs with
+  (`spheres`, `sticks`, `cartoon`) and its counts. `mol.skin`'s and `mol.populate`'s points are
+  what `mol.f2d` takes. All but `mol.info` and `mol.f2d` are jobs with
   the `-async` and `-start` forms. `m` is a data object or the state path of one:
   `data.grl.molecule`, or a molecule node's `molecule`.
 
@@ -4318,7 +4414,10 @@ A window needs neither `pos:` nor `size:`. Its size:
   resize it, unless it is `resizable: false` (§5.9), and that size is the one persisted.
 - A window with no `size:` fits its content every frame, so it grows and shrinks with what it
   shows. It stops at the edge of the view, measured from where it stands, and never goes below an
-  authored `min:` or past a `max:`. Its persisted geometry places it but does not size it.
+  authored `min:` or past a `max:`. Its persisted geometry places it but does not size it. The
+  user may still resize it, by an edge or a corner, unless it is `resizable: false` (§5.9): from
+  then on it keeps the size they gave it, and content that wants more room (a table that fills
+  its window, `fill:` in §5.3's *Tables*) has it.
 - A window that closes and opens again in the same run (§5.9, or its `visible_when` turning true
   again) is sized as on its first opening: by its `size:`, else by what it shows now, rows it
   gained while closed included. Only a size the user gave it holds.
@@ -4372,6 +4471,23 @@ How each backend does it:
   that cannot shrink into it scroll there behind arrows, and the ones scrolled out are not the
   line's width, so a side panel with many tabs stays beside its views. So a phone's window, a
   little over 400 px wide, has no horizontal scroll bar for a document laid out for 600.
+- **A column at most so wide (`max_width:`, ImGui).** A group's `max_width: N` (px, the document's)
+  makes its children's line at most N wide, centred where the group has more room: text wraps
+  there, and a picture or a player that fills the width (`size: "N%"`), a card's frame and a grid
+  stop at the column's edge. In a narrower room the line is the room, as without it. A feed's
+  cards stay a readable width in a maximized window instead of stretching its pictures across
+  the screen:
+
+  ```yaml
+  - type: group
+    max_width: 680
+    children:
+      - include: card_list
+  ```
+
+  The terminal backends lay a window out after its widgets are drawn, so the line is the
+  window's there. The capability token `group.max_width` (§5.7) says a host understands the key;
+  an older host warns that it is unknown and draws the group at the room it has.
 - **The terminal backends** lay a window with no size out at its content's size every frame,
   and cascade new windows instead of flowing them. That size is the content's natural one: content
   that stretches to the line's end (a clickable group's card, a message field) takes the window's
@@ -4466,9 +4582,12 @@ it selects (§5.28), over a slider it slides, and over nothing it does nothing.
     to its `min:` and `max:` and to the screen. A press there without a drag changes nothing.
     `resizable: false`: a drag on its edge does nothing. FTXUI draws no handle: the frame is it.
     `ariadne_ftxui_test`'s `AWindowResizesByAnEdgeOrACorner` drags each.
-- A window with no `size:` fits its content (§5.8). Under ImGui that is every frame, so the user
-  can't resize it either way. On the tvision desktop and under FTXUI the user may resize one, and
-  from then on it keeps that size; `resizable: false` stops that as well.
+- A window with no `size:` fits its content (§5.8), and the user may resize it as well, in every
+  backend: from then on it keeps that size; `resizable: false` stops that as well. ImGui, which
+  gives a window that fits its content no edges or corner of its own to drag, has the backend's:
+  its right edge, its bottom edge and its bottom-right corner (drawn while the pointer is on it).
+  There a double click on the corner fits the window to its content again, as ImGui's own corner
+  does for a window with a size. A new document (`reset_layout`) fits it again too.
 - A maximize still fills a window that isn't resizable, and a restore puts it back at its size.
 
 **Maximizing.**
@@ -4560,11 +4679,11 @@ host's menu bar all show it, and its items write the same state the close button
 state lives in the document's state tree like the geometry (§11.4): it holds for the run and
 across a reload, but not across runs.
 
-*Designed, not built (SH19, ARIADNE_SHELL.md 4.9):* the applications' windows (§5.25) are grouped
-per application, after the document's own, each group under a dimmed header with the
-application's name, a nested one's or an instance's by its path (`nicotina › tx.wtf`) in place of
-today's "tx.wtf: Sign in" prefix. *Applications* is left out when `app_menus:` hosts the
-applications in a menu (§5.25).
+**Grouped per application** (SH19b, ARIADNE_SHELL.md 4.9): the document's own windows come first,
+then each application's (§5.25) under its name, dimmed, a nested one's after its parent's and by
+its path (`nicotina › tx.wtf`). A repeated mount's instance's windows go under the instance's name
+(they were "tx.wtf: Sign in" before). *Applications* follows, the applications ticked while they
+run, except when `app_menus:` hosts them in a menu (§5.25), which holds the same.
 
 ### 5.10 Forms: `autofocus:` and `password:`
 
@@ -4633,12 +4752,18 @@ windows:
 - **Off the frame.** The first frame that draws the widget starts the load, and the widget shows a
   neutral placeholder of the same box until the picture arrives, so nothing moves. The fetch, the
   decode and the fit run on the app's background pool. A failure shows a darker placeholder, says
-  why in its tooltip, and is tried again after 30 s. Pictures are kept in memory per runtime, up to
-  64 MiB, and dropped once 30 s of drawing has passed without a frame that drew them. That is
-  drawing time, not the wall's: a page that draws nothing for a while (a hidden browser tab, a
-  phone put away) ages nothing, so its pictures are all still there when it draws again, never
-  fetched a second time. Two widgets that show the same URL
-  share one fetch. The encoded bytes of an http(s) picture without `auth:` are also kept in the
+  why in its tooltip, and is tried again after 30 s. Fitted pictures are kept in memory per
+  runtime, up to 64 MiB, the least recently drawn dropped beyond it, but never one drawn in the
+  last 2 s: what the screen shows stays, over the cap if it must. A picture is also dropped once
+  5 minutes of drawing have passed without a frame that drew it, so a view another covers for a
+  while (a feed under the picture viewer) has its pictures back at once. That is drawing time,
+  not the wall's: a page that draws nothing for a while (a hidden browser tab, a phone put away)
+  ages nothing, so its pictures are all still there when it draws again, never fetched a second
+  time. The decoded pictures they are fitted from (up to 2048 px) are kept to fit another box (a
+  window resized) within 64 MiB of their own, the most recently fitted from first. In a browser
+  build without threads the page decodes a still picture itself, off its thread (below), and the
+  decodes it can't run one a frame, between frames. Two widgets that show the same URL share one
+  fetch. The encoded bytes of an http(s) picture without `auth:` are also kept in the
   app's HTTP cache (§10.3), so a picture dropped here and drawn again later is decoded from the
   cache, with no request while it is fresh. `ari snapshot` and `arigl snapshot` wait for the
   pictures they draw, those
@@ -4648,14 +4773,27 @@ windows:
   transparent bars), `cover` (all of the box, the middle of the picture) or `fill` (stretched).
   `shape: circle` makes the outside of the inscribed circle transparent. `size: w` keeps the
   picture's own shape at width `w`, and its placeholder is 16:9 (1:1 for a circle) until it loads.
-  The fitted picture is made at twice the box's size, where the source has the pixels, so it stays
-  sharp on a HiDPI screen.
+  The fitted picture is made at the display's scale, where the source has the pixels: the box's
+  size times the screen's pixels per px (`Backend::display_scale`), in quarter steps rounded up,
+  from 1 to 2 (a phone's 3x screen gets 2x). So it is sharp on a HiDPI screen and no larger than a
+  1x screen shows. ImGui's scale is the UI size times the display's pixel ratio and framebuffer
+  scale. A terminal that draws pixels uses its cell's real width over the nominal 8 px, and
+  half-blocks use 1. A window moved
+  to a screen of another scale fits its pictures again, from the decoded picture the cache keeps;
+  the old raster stands in until then. Until 2026-12-07 every picture was made at twice the box,
+  four times the pixels a 1x screen shows, and a large window of phone photos passed the cache's
+  cap.
 - **Filling the width.** `size: "N%"` makes the picture that share of the width it has on its
   line: `"100%"` is as wide as its window, or its cell of a grid, and grows and shrinks with it,
   the picture's own shape setting the height. `size: ["N%", h]` is a box that wide and `h` tall.
   A small picture is scaled up to the width; a large one keeps its pixels up to the cache's 2048.
   `max_height: h` keeps a picture whose height follows its shape (a phone's portrait video, say)
   no taller than `h`: it is drawn narrower instead. `video:` takes both too (§5.13).
+  `max_aspect: r` (at least 1) keeps such a picture's box within `r` times as tall as it is wide,
+  and `r` times as wide as it is tall: a long screenshot or a banner a few pixels tall is drawn in
+  the box that limit allows, fitted by `fit:` (`contain` letterboxes it, `cover` shows its
+  middle), and its placeholder is that box's while the box is fitted. A picture inside the limit
+  keeps its own shape. The capability token `image.max_aspect` (§5.7) says a host understands it.
   - ImGui measures the line where the picture is drawn. A window with no `size:` is as wide as its
     other content makes it, and at least the widget's own width (256 px for `image:`, 480 for
     `video:`), so a window holding only the picture still has room for it. While a window is
@@ -4715,9 +4853,15 @@ windows:
   reason under `<key>.error`. A document reads it to show something else when a picture is
   missing, and a test asserts on it.
 - **In a browser build without threads** (ari.html, arigl-web) a picture's http(s) request is
-  started, not sent in place (§10.2), so the frame loop goes on while it is out. The reply is
-  decoded when the browser hands it over, between frames. A `file://`, `cvc://` or `state://`
-  picture is read and decoded between two frames, one at a time.
+  started, not sent in place (§10.2), so the frame loop goes on while it is out. When the browser
+  hands the reply over, between frames, a still PNG, JPEG, GIF, BMP or WebP within the size caps
+  goes to `cvc-image-worker.js`, which the page serves beside its module's .js: the browser
+  decodes it there (`createImageBitmap`, downscaled to 2048 px), off the page's thread, and only
+  the copy of its pixels and its fit to the box run between frames. The browser applies a JPEG's
+  EXIF orientation there, which stb doesn't. An animated GIF or WebP (its frames), a picture the
+  browser can't decode, and every picture on a page without the worker file are decoded with stb
+  between two frames, one at a time, as are `file://`, `cvc://` and `state://` pictures, read in
+  place.
 - **Pictures in a line of text: `emoji:`.** A `text:` with `emoji:` names a state key that holds
   a map of shortcode names to picture URIs (a post's custom emoji, as a social site's API gives
   them) or to text. Each `:name:` in the text that the map names as a picture is drawn as that
@@ -4911,7 +5055,8 @@ has loaded, or when it failed, nothing is drawn behind the content.
 - **Capability tokens** (§5.7): `media` means the media plays here, and `media.player` means
   the host has a player at all. `video.decorative` means `controls: false` and video URLs in
   `image:` and `background:` are understood, `image.animated` means GIF and WebP animate,
-  `image.fill` means `size: "N%"` and `max_height:` are understood, `image.fullscreen` means
+  `image.fill` means `size: "N%"` and `max_height:` are understood, `image.max_aspect` means
+  `max_aspect:` is, `image.fullscreen` means
   `fullscreen: true` is (below), and `image.badge` means `badge:` is (§5.11). A video's
   `badge:` is drawn over its frames, above the controls.
 - A player whose widget a frame did not draw (its window closed, its item scrolled out of a
@@ -5406,7 +5551,10 @@ or host can write as well.
 
 **Document logic.**
 - `(data-load NAME URI [AS [PATH]])` points `data.NAME` at a new request and starts it. The
-  nodes bound to `NAME` keep drawing the old dataset until the new one is ready.
+  nodes bound to `NAME` keep drawing the old dataset until the new one is ready. A sandboxed
+  document granted the verb loads only what its `data:` block may: a URI it may read, in a format
+  on the sandbox's list, and what arrives is checked again (ARIADNE_SHELL.md 4.12). Anything else
+  is a `PermissionError` at the call.
 - `(data-generate NAME GENERATOR [PARAMS])` points `data.NAME` at a made dataset, PARAMS a JSON
   object string: `(data-generate "world" "generated_world" "{\"seed\": 7}")`.
 - Both resolve a relative path against the directory of the calling program's document: a mounted
@@ -6403,13 +6551,27 @@ root:
 ```
 
 gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as submenus, then
-*Restart FE Lab* and *Quit FE Lab*.
+under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit FE Lab*.
 
 - **Its name** is the loaded document's `meta.name`, else its mount id (`as:`, or the one the
   loader derives). Two mounts of one document are told apart by their mount ids: "Counter
   (counter)", "Counter (counter_2)". Its notifications are named the same way (§5.24).
 - **Where it goes:** after the outer document's menus, before the Windows menu (§5.9), in tree
-  order, nested mounts included. The menus fold into `≡` with the rest (§5.23).
+  order. The menus fold into `≡` with the rest (§5.23).
+- **Nested applications** (SH19a, ARIADNE_SHELL.md 4.9): an application inside another (a mount
+  in a mounted document, a repeated mount's instances) is drawn inside its parent's menu, after
+  the parent's own entries and before its commands, never as a title of the bar. Quitting the
+  parent takes them with it. `ariadne.apps.<key>.parent` names the parent's key (`""` at the top),
+  and *Windows > Applications* names a nested one by its path (`Lab › Tools`).
+- **Its own menu, `role: app`** (SH19a): a menu of its bar marked `role: app` has its items
+  straight in the application's menu, first, so nicotina's `- menu: nicotina` with `role: app`
+  gives `nicotina ▸ Sign in to another site` rather than `nicotina ▸ nicotina ▸ ...`. A menu titled
+  like its application without the role is an ordinary submenu. Alone, the document draws it as an
+  ordinary menu of its bar.
+- **Quit from inside** (SH19a): a mounted document's `on: quit` and `(quit)` quit its application,
+  the innermost one around the action, as its *Quit* does; the outer document goes on. (Before,
+  they reached the host's quit handler and ended the outer document, the shell included.) A
+  `load:` with no bar is no application, so its `quit` is still the outer document's.
 - **What it holds:** the loaded bar's entries, drawn in the mount's scope and with its functions,
   so its items bind and run as they would in its own bar. A `windows_menu`, `clock` or `bell` entry
   in a loaded bar is ignored: those are the outer document's.
@@ -6418,8 +6580,10 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
 - **Quit** takes the application away: its windows, its menu and its tray icons go, and its
   `on_tick:` and the programs it started stop. Its state stays.
 - **Restart** quits it, drops its state subtree and its notifications, and starts it again as when
-  it was first loaded: its `link:` holes are planted, its `state:` is written, its `init:` runs,
-  and its `on_tick:` starts.
+  it was first loaded: its `link:` holes are planted, its command line (`argv`, `args`) and its
+  `keys:` defaults are published, its `data:` is linked, its `state:` is written, its `init:` runs,
+  and its `on_tick:` starts. (Before libcvc 4.0.14, the command line, the `keys:` defaults and the
+  `data:` links were not written again, so a restarted `init:` did not see them.)
 - **Windows > Applications** lists every application, ticked while it runs. Untick one to quit it;
   tick a quit one to open it again as it was. A quit application's windows are not listed until it
   comes back. A quit stays for the run; nothing persists it.
@@ -6439,7 +6603,8 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   worked out each frame in the loader's scope: a state key, or an expression on the read lane
   (`'(string.join (list "Lab" (state-get "lab.n")) " ")'`), with `{i}` the instance under
   `repeat:`. An empty value leaves the name above. A name two applications both come to is told
-  apart by a number: "tx.wtf", "tx.wtf 2". Its notifications go by it too. nicotina's main.ari
+  apart by a number among its siblings: "tx.wtf", "tx.wtf 2"; under different parents both keep
+  "tx.wtf" (SH19a). Its notifications go by it too. nicotina's main.ari
   opens a copy of its client per site and names each by its site:
 
   ```yaml
@@ -6491,21 +6656,58 @@ gives the bar `File  FE Lab  Windows`, where *FE Lab* holds FE Lab's menus as su
   `components/dev/processes.ari` lists them by application (§6.5). With its chroot recorded, an
   action's async calls post their progress under its chroot, as
   [STATE_EXEC_EXCEPTIONS.md](STATE_EXEC_EXCEPTIONS.md) 3.10 says they do.
-- **Designed, not built (SH19, ARIADNE_SHELL.md 4.9):**
-  - a nested application, and a repeated mount's instances, are drawn inside their parent's menu,
-    not as titles of their own; names are unique among siblings only;
-  - `app_menus:` (top level: `bar`, the default and today's, `false`, or a menu title) hosts the
-    applications as submenus of one menu, placed by `- app_menus` and `app_menu: { app: <id> }`;
-  - an application's menu marked `role: app` is spliced into its submenu, then its other menus,
-    its contributed ones, its nested applications, and its commands under a separator;
-  - a `load:`'s `menu:` (`submenu`, `inline`, `none`) shapes its instances' menus;
-  - a mounted document's `on: quit` and `(quit)` quit that application, not the outer document
-    (today they reach the host's quit handler);
-  - `ariadne.mounted` reads `1` in a mounted document.
+- **Where the menus go, `app_menus:`** (SH19b, ARIADNE_SHELL.md 4.9), a top-level key of the
+  outermost document: `bar` (the default, as above), `false` (none; *Windows > Applications* still
+  lists them), or a menu title. With a title the top-level applications are submenus of that menu
+  of the bar, where its `- app_menus` entry stands, else after its items; a bar without that menu
+  gets one after its menus. *Windows > Applications* is then left out. `components/shell.ari` sets
+  `app_menus: Apps`, so its bar reads `Apps  Settings  Help  Windows` (Help is SH19c's):
+
+  ```yaml
+  app_menus: Apps
+  menubar:
+    - menu: Apps
+      items:
+        - menu_item: Launcher...
+          on: ...
+        - app_menu: '(state-get "shell.catalog.{i}.title")'   # its menu while it runs,
+          app: shell.catalog.{i}.id                            # by its mount id;
+          icon: { bind: shell.catalog.{i}.icons }              # otherwise this item
+          repeat: (int (state-get "shell.catalog"))
+          on: (shell-open {i})
+        - app_menus                                            # the rest
+  ```
+
+  An `app_menu:` row places one application by its mount id (`app:`, a key or an expression): while
+  it runs it is that application's menu, titled by the row and drawn with its icon (where the
+  backend draws menu icons: `Backend::begin_menu_with`); otherwise it is an item running its `on:`.
+  `- app_menus` lists the top-level applications no row above it placed.
+- **A `load:`'s `menu:`** (SH19b) shapes its application's menu in its parent's: `submenu` (the
+  default), `inline` (its entries straight in its parent's menu, without its title or commands:
+  for a mount with one instance) or `none` (no menu; its windows are still in the Windows menu).
+- **Terminals** (SH19b): FTXUI draws a submenu of a dropdown as a row, "Title ▸", that opens a
+  popup beside it (Right, Return or a click), its items then the keys' list; Left or Escape closes
+  it. tvision cascades natively (`TSubMenu`).
+- **A menu's title from state** (SH19c): a `menu:` whose title starts with `(` is an expression,
+  computed each frame in its scope, as a menu item's label is; under `repeat:` its `{i}` is filled
+  in first. nicotina's submenu per site:
+  `- menu: '(state-get "slots.{i}.ui.name")'` with `repeat: (int (state-get "slots.n"))`.
+- **`ariadne.mounted`** (SH19c): `1` at a mounted document's own `ariadne.mounted`, written as it
+  opens, before its `init:` runs; `0` at the outermost document's. A document hides what the shell
+  already gives it with it: nicotina's own *Quit*, `visible_when: (= (state-get "ariadne.mounted")
+  "0")`.
 - `ariadne_runtime_test`'s `ALoadedDocumentsMenubarIsOneMenuOfTheOuterBar`,
   `QuitKeepsALoadedDocumentsStateAndRestartResetsIt`, `TwoMountsOfOneDocumentAreToldApart`,
   `ADocumentWithoutAMenubarShowsItsLoadedDocumentsMenus`,
-  `TheApplicationsAreMirroredUnderTheDocumentsPrefix`, `ProcessRowsSayWhoseTheyAre` and
+  `TheApplicationsAreMirroredUnderTheDocumentsPrefix`, SH19a's `SH19_ANestedApplicationIsDrawnInItsParentsMenu`,
+  `SH19_ApplicationNamesAreUniqueAmongSiblings`, `SH19_ARoleAppMenuIsSplicedIntoItsApplicationsMenu`,
+  `SH19_AMountedApplicationsQuitQuitsItAlone` and `SH19_BringToFrontRaisesItsWindows`, SH19b's
+  `SH19_AppMenusInAMenuHostsTheApplications`, `SH19_AnAppMenuRowPlacesItsApplication`,
+  `SH19_AppMenusMakesItsMenuOrTurnsThemOff`, `SH19_ALoadsMenuShapesItsApplicationsMenu` and
+  `SH19_TheWindowsMenuIsGroupedPerApplication`, `ariadne_ftxui_test`'s
+  `SH19_ASubmenuCascadesBesideItsRow`, ctest `ari_snapshot_shell_bar_{ftxui,tvision}` and
+  `ari_snapshot_apps_demo_bar_{ftxui,tvision}` (the bar lines) and `ari_run_shell_{ftxui,tvision}`
+  (Apps › Counter › Add one in tmux), `ProcessRowsSayWhoseTheyAre` and
   `ProcessesListsByApplicationAndKillsARow`, the loader's `ALoadedDocumentIsNamedByItsMeta`, and
   `ari test src/ari/tests/processes_component.ari` (ctest `ari_processes_component`) check it. `examples/ariadne/documents/apps_demo.ari` loads
   `tray_demo.ari` and `apps/counter.ari` twice.
@@ -7542,6 +7744,20 @@ contributes:
   runs, so a module cannot pass an item off as the parent's. An item runs in the module's scope
   with its functions, never in the parent's. A title the parent has not got, and every title
   without `extend.menubar`, goes in the module's own application menu.
+- **... or by id** (SH19c, ARIADNE_SHELL.md 4.7): a lower-case key (`help`, `settings`: a letter,
+  then letters, digits and `_`) also matches a menu of the parent's bar whose `id:` it is, whatever
+  its title. `components/shell.ari`'s Help and Settings menus have the ids `help` and `settings`.
+  With no home, such a menu goes in the module's own menu titled by the key, capitalised (*Help*).
+  Within a module's part, items sort by `section:` (as text; none first), then `order:` (a
+  number, 0 by default), then as written:
+
+  ```yaml
+  contributes:
+    menus:
+      help:
+        - { menu_item: About FE Lab, on: ..., section: a }
+        - { menu_item: Lab notes, on: ..., section: b, order: 1 }
+  ```
 - **Right-click menus** are matched by id (`context_menu: { id: ... }`, §5.30), with
   `extend.context_menu`, the same way; their items get the menu's `event`.
 - **Alone**, a document adds the same items to its own menus (with no name: they are its own),
@@ -7638,7 +7854,7 @@ document imports one by its path there: `cvc://components/<collection>/<file>.ar
 | `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function`, `volume_filters` |
 | `mesh/` | `mesh_tools`, `fe_controls`, `contour_tiler`, `tight_cocone` |
 | `mol/` | `molecule_view` (arimol's windows; TexMol's later phases add theirs) |
-| `dev/` | `processes`, `py_console` |
+| `dev/` | `processes`, `py_console`, `state_inspector`, `exec_console` |
 | `params/` | a generated panel for each parameter table (*Parameter panels*, below) |
 
 - **The indexes.** The top [`INDEX.ari`](../src/cvc/ariadne/components/INDEX.ari) lists the
@@ -7694,9 +7910,10 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `molecule_view` (`mol/`) | a `molecule` node (§5.4; args `node`, default `molecule`, `title`, `id` and `pick`, an `input: pick` viewport's key, default `molecule_pick`): the entry and its counts, the build's progress, style, colouring, which atoms, the sizes the style uses, a row per chain to show or hide it, and the atom a pick landed on. It loads no file; `examples/ariadne/documents/molecule_view.ari` is the demo (1GRL and 4HVP) |
 | `pocket_tunnel` (`cvc://components/mesh/pocket_tunnel.ari`) | no node: a surface the app holds, a dataset's geometry (args `source`, default `surface`, and `item`, default `geometry`; only its points are read), and its pockets, tunnels and voids ([`pocket_tunnel.h`](../inc/cvc/geometry/pocket_tunnel.h), VolumeRover's and TexMol's PocketTunnel). Run starts `pocket-tunnel.compute-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `pocket_tunnel`), shown in PP1's generated panel (§7.5 of the apps roadmap; the table's fields, [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(pocket-tunnel-step JOB RESULT)` from `on_tick`: once a run is done it puts the shown features' facets, in the legacy colours, in the dataset RESULT (arg `result`, default the source) as the output `pockets`, and the counts and each shown feature's mouths and volume under `<job>.info.*`. `examples/ariadne/documents/protein_features_lab.ari` is the demo |
 | `secondary_structures` (`cvc://components/mesh/secondary_structures.ari`) | no node: a surface the app holds (a map's isosurface, in Å for a molecule; args `source`, default `surface`, and `item`, default `geometry`), and its helices and sheets ([`secondary_structures.h`](../inc/cvc/geometry/secondary_structures.h), VolumeRover's and TexMol's SecondaryStructures). Run starts `secondary-structures.compute-start` on it; Select runs `secondary-structures.select-start` on the skeleton the last run kept, with the helix and sheet parameters as they are now (keys under `<job>.select`). The parameters are at `<job>.params.*` (arg `job`, default `secondary_structures`) in PP1's generated panel. Call `(secondary-structures-step JOB RESULT)` from `on_tick`: it puts a finished run's or Select's helices (cylinders), sheets (polygons) and skeleton (lines) in the dataset RESULT as the outputs `helices`, `sheets` and `skeleton`, and the counts, the helices' lengths and the sheets' areas under `<job>.info.*`. `examples/ariadne/documents/protein_features_lab.ari` is the demo |
+| `curation` (`cvc://components/mesh/curation.ari`) | no node: a surface the app holds, a dataset's geometry (args `source`, default `surface`, and `item`, default `geometry`; only its points are read), with all but its largest pockets and tunnels filled ([`surface_curation.h`](../inc/cvc/geometry/surface_curation.h), VolumeRover's Curation). Run starts `curation.compute-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `curation`), shown in PP1's generated panel (the merge ratio, the pockets and tunnels kept, Tight Cocone's angles; [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(curation-step JOB RESULT)` from `on_tick`: once a run is done it puts the curated surface, a new geometry, in the dataset RESULT (arg `result`, default the source) as the output `curated`, beside the input, and the counts and every feature's mouths, volume and whether it was kept under `<job>.info.*` |
 | `scene_view` | a window holding a view of the scene (the `viewport` widget, §5.18), from a camera of its own or a named one (args `view`, `scene`, `show`, `hide`, `mode`, `camera`, `chrome`, `shadows`, `caption`, `width`, `height`, `title`, `id`) |
 | `card` | a card in a list: avatar / title / subtitle / timestamp header, body, `media` and `actions` slots; its args are state keys, so a `repeat:` includes one per item (not a window: embed it) |
-| `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
+| `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; `(table-fit T FIT DEFAULT)` for a page of the rows that fit a table with `fill: true`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
 | `transfer_function`, `transfer_function_editor` (`volume/`) | any node's `transfer_function` model (args `node`, `id`): the ColorTable2 editor with histogram / contour spectrum / contour tree layers — see [`TRANSFER_FUNCTIONS.md`](TRANSFER_FUNCTIONS.md) |
 | `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) (`volume/`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
 | `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) (`volume/`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
@@ -7705,6 +7922,8 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `shell` | not a unit but a document of its own: the Ariadne shell, which runs a catalog of documents as applications on demand (§6.8). `ari run cvc://components/shell.ari --catalog shell_apps.json [--open SLUG,...]` |
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |
 | `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10): the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, steps, what it waits on, memory, and a Kill button (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5) |
+| `state_inspector` (`dev/`) | the state inspector (VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3): a tree of the document's state from arg `root` (default `.`, the document's own; args `id`, `title`), the selected node's `(state-info)` record as a property table (path, value, type, data type, comment, flags, children, when it changed, revision, link, expiry, each property), an edit line that Set writes back with `(state-set-typed)` as the node's own type (a value not of the type is refused, with the reason), and a Find box that lists nodes by path. Call `(state-inspector-step ID)` from `on_tick` to follow the shown node. It reads and writes through the document's own verbs, so it sees the document's state and its holes. Demo: `dev_tools.ari` |
+| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` and run with `(eval)` (an entry that does not parse is reported at once, with where), its value or exception in a scrollback, over the document's process table (`processes`' rows) with Pause, Resume and Kill on the selected row (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
 | `audio_buffers` | a conference's Audio window: each person's jitter buffer as a graph (what it holds and its target over the last 30 s) with how often it ran dry, and the buffers' tuning (args `id`, `title`, `rows`; the rows are `room_users`') |
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
@@ -8154,13 +8373,14 @@ opening.trusted.<i>.publisher, .key, .asks, .name   the publishers the user alwa
   when `ask` is on and the user has not let this URI open yet. The Runtime draws the sheet over
   every window: the document's own words, where it comes from, who published it, who asked to
   open it, what it asks for in words, its size; *Allow*, *Open without them* (everything optional),
-  *Cancel* (the entry goes, nothing of it ran) and, signed, *Always trust this publisher*. The
-  answers are kept with SH9's (`ariadne.grants.<id>.allowed`, `denied`, `consent`), and the entry
-  opens with them. A trusted publisher's document asking no more than it was trusted with opens
-  without the sheet.
+  *Cancel* (the entry goes, nothing of it ran) and, when it is signed and `opening:` has a `bind:`
+  to keep the trusted rows in, *Always trust this publisher*. The answers are kept with SH9's
+  (`ariadne.grants.<id>.allowed`, `denied`, `consent`), and the entry opens with them. A trusted
+  publisher's document asking no more than it was trusted with opens without the sheet.
 - **The badge**: where it comes from and how far it is trusted (`127.0.0.1, pinned, signed by
-  alice, opened from Feed`), in the entry's `badge`, after each of its windows' titles and as the
-  first line of its application menu.
+  alice, opened from Feed`), in the entry's `badge`, after each of its windows' titles, and in its
+  application menu as an item that runs nothing, among the commands at the end: before
+  *Permissions...*, after *Show in the main view* or *Show in a window* when that is offered.
 - A catalog (`local`) document never shows a sheet or a badge, and a slot without `opening:` opens
   every document at once, as before.
 
@@ -8205,10 +8425,30 @@ processes.max    the most such processes at once (16); past it, a document is re
 - **Without sandbox processes.** A libcvc built without protobuf has no `ari-sandbox`
   (`CVC_SANDBOX_PROCESSES`): its shell runs such a document in its own process, under the sandbox
   above, and the entry's `badge` says *not isolated*.
-- In this phase the process is not yet confined by the OS (SH17e), and the document's programs
-  still run in the shell's process (SH17c moves them). What it gives today is the process's life
-  (start, Hello, ping, close, crash and hang detection, the limit) and the application's state
-  across its pipe.
+- **Its programs** (SH17c). Every program the shell starts for the application runs in its
+  process: its `init:`, its `on_tick:`, each handler (a widget's, a menu's, a delegated key, pointer
+  event or signal, a notification's click), and what those spawn and fork. Its pids come from a
+  range of its own. Its host verbs (`notify`, the network verbs, the mount verbs and the rest) are
+  calls to the shell, which checks each one before it runs: the verb against the sandbox and the
+  application's grants as they are now, its arguments at most 64 KiB, and at most 32 calls in
+  flight, 100 a second and 8 open WebSockets. A refused call raises in the program, with the same
+  text as in process. `(has? NAME)` follows a grant at once. The shell's own `(ps)` lists its
+  processes too, and the shell's `(kill PID)` stops one.
+  - A file the user picked is a handle the shell gave the process, never a path. A call naming one
+    it was not given is refused, it holds at most 1024, and they are let go when its process stops.
+    A name it gives a file the user saves (`save-url`'s `name`, `data-save`'s FILE) is cleaned of
+    separators, reserved characters and device names, to at most 255 bytes.
+  - A request to end (SIGTERM) that reaches its `on_signal:` runs there. `ari` waits up to 2 s for
+    such handlers before it exits, then their processes go.
+
+  What changes for a document:
+  - its windows wait as *starting* while its `init:` runs, at most 5 s;
+  - a host verb called where its program cannot wait (a generator's body) raises a
+    `RuntimeError` saying it needs the shell;
+  - a grant withdrawn while a program runs refuses at its next call, not only in programs started
+    after it;
+  - Quit ends its spawned children too, with its process.
+- In this phase the process is not yet confined by the OS (SH17e).
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one
@@ -10465,12 +10705,12 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   `.cvcc` contours, `.vgr` point classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages,
   which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
   source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
-  A dataset made by a generator is refused (native code over its parameters). A picture's or a
-  video's fetched bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's
-  (`isom`, `mp41`, ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one. A
-  dataset or a scene file off the list refuses the mount, named (a heightfield's DEM among them);
-  a picture or a video fails in its widget (arigl-web's player too), and the refusal is posted to
-  the feed once.
+  A `data:` entry that names a generator refuses the mount (native code over its parameters); a
+  granted `(data-generate)` runs, as it does for a local document. A picture's or a video's fetched
+  bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's (`isom`, `mp41`,
+  ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one. A dataset or a scene
+  file off the list refuses the mount, named (a heightfield's DEM among them); a picture or a video
+  fails in its widget (arigl-web's player too), and the refusal is posted to the feed once.
 - **What it fetched**, not only its URI. A dataset's bytes that are an archive or a compressed
   file (a `.glb` holding a zip) are not unpacked, and each file is checked again by the name it
   arrived under (a redirect's) before a decoder picks its reader by it. A model is read as a
