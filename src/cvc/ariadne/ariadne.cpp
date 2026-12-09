@@ -3540,8 +3540,9 @@ struct Runtime::Impl {
   void step_moves();
   std::string try_move(const std::string &sub, MountSlot &slot);
   void finish_move(const std::string &sub, MountSlot &slot);
-  void roll_back_move(const std::string &sub, MountSlot &slot, const std::string &why);
-  void restart_move(const std::string &sub, MountSlot &slot, const std::string &why);
+  // `why` by value: it may be the move's own (MoveOut::why), which they destroy.
+  void roll_back_move(const std::string &sub, MountSlot &slot, std::string why);
+  void restart_move(const std::string &sub, MountSlot &slot, std::string why);
   bool move_holds(const std::string &scope) const;
   bool hold_for_move(const QueuedAction &action);
   void feed_move_replica(const std::string &sub, MountSlot &slot);
@@ -10529,8 +10530,7 @@ void Runtime::Impl::finish_move(const std::string &sub, MountSlot &slot) {
 
 // The move ends without moving it: its family runs on here as it was, and whatever waited for the
 // move is started here.
-void Runtime::Impl::roll_back_move(const std::string &sub, MountSlot &slot,
-                                   const std::string &why) {
+void Runtime::Impl::roll_back_move(const std::string &sub, MountSlot &slot, std::string why) {
   MoveOut &m = *slot.move;
   if (m.phase == MoveOut::Phase::sent && (group_ || used_scheduler_)) {
     cvc::state_exec::async_scheduler &sched = current_sched();
@@ -10557,11 +10557,11 @@ void Runtime::Impl::roll_back_move(const std::string &sub, MountSlot &slot,
 
 // A try made void after its snapshot went (restart_move's caller says why): its family runs on
 // here, and a new process takes the next try, within the same second as the first.
-void Runtime::Impl::restart_move(const std::string &sub, MountSlot &slot, const std::string &why) {
+void Runtime::Impl::restart_move(const std::string &sub, MountSlot &slot, std::string why) {
   MoveOut &m = *slot.move;
   if (std::chrono::steady_clock::now() - m.first >=
       std::chrono::duration<double>(kMoveTrySeconds)) {
-    roll_back_move(sub, slot, why);
+    roll_back_move(sub, slot, std::move(why));
     return;
   }
   for (const int pid : m.pids)
@@ -10574,7 +10574,7 @@ void Runtime::Impl::restart_move(const std::string &sub, MountSlot &slot, const 
   begin_move(sub, slot, by_setting);
   if (slot.move) {
     slot.move->first = first;
-    slot.move->why = why;
+    slot.move->why = std::move(why);
   }
   for (const QueuedAction &a : held) // the family runs here meanwhile
     submit_action(a);

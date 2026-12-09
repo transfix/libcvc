@@ -16,8 +16,9 @@
 //   - scopes and values that forks share stay shared;
 //   - parked receivers get their messages, those waiting on their keys included, and one taken
 //     here while the snapshot crossed;
-//   - a move is refused while a call is in flight, a lock is held, or an object is shared with a
-//     process of the shell's, and made once it is free; after a second it is given up, saying why;
+//   - a move is refused while a call is in flight, a lock is held, or an object is shared with the
+//     shell (a message of its own holds it), and made once it is free; after a second it is given
+//     up, saying why;
 //   - a failure (the process refuses, or does not answer in 5 s) leaves the family running here;
 //   - turning the setting on moves a running application, its on_tick: resident with it, and the
 //     shell's (kill pid) for a moved pid reaches it there.
@@ -175,7 +176,7 @@ root:
 constexpr const char *kMove = "Move to its own process";
 
 // How a program the test started ended.
-struct Run {
+struct Ending {
   bool ended = false;
   std::string how = "unset";
 };
@@ -201,6 +202,7 @@ struct Shell {
     cvc::state &t = cvc::state::instance(app);
     t("ui.shell.settings.processes.own").value("0");
     t("ariadne.limits.action_max_time").value(30.0);
+    t("ariadne.limits.action_max_steps").value(std::string("100000000"));
     std::string joined;
     for (const std::string &v : verbs)
       joined += (joined.empty() ? "" : ",") + v;
@@ -239,9 +241,9 @@ struct Shell {
     cvc::state::instance(app)("ui.shell.apps.boxed.uri").value(p.generic_string());
     return pump_until([&] { return status() == "open"; });
   }
-  // Starts `program` in the application, as a host's program; `Run` says how it ended.
-  std::shared_ptr<Run> start(const std::string &program) {
-    auto r = std::make_shared<Run>();
+  // Starts `program` in the application, as a host's program; `Ending` says how it ended.
+  std::shared_ptr<Ending> start(const std::string &program) {
+    auto r = std::make_shared<Ending>();
     if (!rt().run_program_in_mount("boxed", program, [r](const std::string &h) {
           r->ended = true;
           r->how = h;
@@ -251,7 +253,7 @@ struct Shell {
   }
   // Runs `program` to its end: "" or how it failed.
   std::string run(const std::string &program, int ms = 30000) {
-    const std::shared_ptr<Run> r = start(program);
+    const std::shared_ptr<Ending> r = start(program);
     if (!pump_until([&] { return r->ended; }, ms))
       return "timed out";
     return r->how;
@@ -320,7 +322,7 @@ TEST_F(Move, AFamilyMovedMidRunEndsAsAnUnmovedOneDoes) {
   s.load();
   ASSERT_TRUE(s.open()) << s.status();
   EXPECT_FALSE(s.process()) << "it runs in the shell's process until it moves";
-  const std::shared_ptr<Run> r = s.start(kCounting);
+  const std::shared_ptr<Ending> r = s.start(kCounting);
   s.pump_for(50ms);
   ASSERT_FALSE(r->ended);
   s.pick_move();
@@ -342,12 +344,12 @@ TEST_F(Move, ScopesThatForksShareStayShared) {
   Shell s(dir);
   s.load();
   ASSERT_TRUE(s.open()) << s.status();
-  const std::shared_ptr<Run> r = s.start(
+  const std::shared_ptr<Ending> r = s.start(
       "(begin (set shared (list 0)) "
       "(set box (let ((cell (list 0))) (lambda (v) (if (< v 0) (car cell) (set-nth cell 0 v))))) "
       "(set child (fork)) "
       "(if (= child 0) "
-      "  (begin (msg-recv \"go.c\") (set-nth shared 0 1) (box 7) (msg-send \"go.p\" 1)) "
+      "  (begin (msg-recv \"go.c\") (set-nth shared 0 1) (box 7) (msg-send \"go.p\" \"1\")) "
       "  (begin (msg-recv \"go.p\") "
       "    (state-set \"seen\" (json-encode (list (car shared) (box -1)))))))");
   s.pump_for(100ms);
@@ -356,7 +358,7 @@ TEST_F(Move, ScopesThatForksShareStayShared) {
   ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
       << posted(s.app, "was not moved");
   EXPECT_EQ(s.shell_processes_in_app(), 0u);
-  EXPECT_EQ(s.run("(msg-send \"go.c\" 1)"), "");
+  EXPECT_EQ(s.run("(msg-send \"go.c\" \"1\")"), "");
   ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000));
   EXPECT_EQ(r->how, "");
   EXPECT_TRUE(s.pump_until([&] { return !s.get("seen").empty(); }));
@@ -365,35 +367,36 @@ TEST_F(Move, ScopesThatForksShareStayShared) {
 }
 
 // FM-3 through the shell: a receiver parked when it moved gets, in order, the messages that waited
-// on its keys (sent in the shell before the move) and those sent there after it.
+// on its keys (sent in the shell before the move) and those sent there after it. (msg-send delivers
+// an envelope: {status, path, content_type, payload}.)
 TEST_F(Move, ParkedReceiversGetTheirMessages) {
   Shell s(dir);
   s.load();
   ASSERT_TRUE(s.open()) << s.status();
-  const std::shared_ptr<Run> r =
-      s.start("(begin (msg-recv \"gate\") "
-              "(set got (list (msg-recv \"box\") (msg-recv \"box\") (msg-recv \"box\"))) "
+  const std::shared_ptr<Ending> r =
+      s.start("(begin (msg-recv \"gate\") (set take (lambda () (get-attr (msg-recv \"box\") "
+              "\"payload\"))) (set got (list (take) (take) (take))) "
               "(state-set \"got\" (json-encode got)))");
   EXPECT_EQ(s.run("(begin (msg-send \"box\" \"a\") (msg-send \"box\" \"b\"))"), "");
   ASSERT_FALSE(r->ended) << r->how;
   s.pick_move();
   ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
       << posted(s.app, "was not moved");
-  EXPECT_EQ(s.run("(begin (msg-send \"box\" \"c\") (msg-send \"gate\" 1))"), "");
+  EXPECT_EQ(s.run("(begin (msg-send \"box\" \"c\") (msg-send \"gate\" \"1\"))"), "");
   ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000));
   EXPECT_EQ(r->how, "");
   EXPECT_TRUE(s.pump_until([&] { return !s.get("got").empty(); }));
   EXPECT_EQ(s.get("got"), "[\"a\",\"b\",\"c\"]");
 }
 
-// A message that reaches a receiver here while its snapshot crosses (a frozen receiver still takes
-// one) is not lost: that try is void, the receiver runs here with it, and the next try moves what
-// is left.
+// A message the shell posts to a receiver here while its snapshot crosses (a frozen receiver still
+// takes one) is not lost: that try is void, the receiver runs here with it, and the next try moves
+// what is left.
 TEST_F(Move, AMessageTakenWhileItCrossesIsNotLost) {
   Shell s(dir, {}, {"--test-slow-adopt", "400"});
   s.load();
   ASSERT_TRUE(s.open()) << s.status();
-  const std::shared_ptr<Run> r =
+  const std::shared_ptr<Ending> r =
       s.start("(begin (set got (msg-recv \"box\")) (state-set \"got\" (json-encode got)))");
   int pid = -1;
   ASSERT_TRUE(s.pump_until(
@@ -410,7 +413,7 @@ TEST_F(Move, AMessageTakenWhileItCrossesIsNotLost) {
   // it in the same frame.
   ASSERT_TRUE(s.pump_until([&] { return s.app.exec_scheduler().is_frozen(pid); }, 30000))
       << posted(s.app, "was not moved");
-  s.shell_program("(msg-send \"/ui.shell.includes.boxed.channels.box\" \"x\")", "sender");
+  s.app.exec_scheduler().post_message(s.sub + ".channels.box", se::value_t(std::string("x")));
   ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000)) << "its message was lost";
   EXPECT_EQ(r->how, "");
   EXPECT_TRUE(s.pump_until([&] { return !s.get("got").empty(); }));
@@ -438,7 +441,7 @@ TEST_F(Move, RefusedWhileACallIsInFlightThenMadeOnceItEnds) {
       });
   s.load();
   ASSERT_TRUE(s.open()) << s.status();
-  const std::shared_ptr<Run> r =
+  const std::shared_ptr<Ending> r =
       s.start("(begin (slow-wait) (state-set \"after\" 1) (while t (await #f)))");
   ASSERT_TRUE(s.pump_until([&] { return started->load() || r->ended; }, 10000)) << r->how;
   ASSERT_FALSE(r->ended) << r->how;
@@ -458,7 +461,7 @@ TEST_F(Move, RefusedWhileALockIsHeldThenMadeOnceItIsLetGo) {
   Shell s(dir);
   s.load();
   ASSERT_TRUE(s.open()) << s.status();
-  const std::shared_ptr<Run> r =
+  const std::shared_ptr<Ending> r =
       s.start("(begin (with-lock \"l\" (begin (state-set \"holding\" 1) (sleep 0.6))) "
               "(state-set \"released\" 1) (while t (await #f)))");
   ASSERT_TRUE(s.pump_until([&] { return s.get("holding") == "1" || r->ended; }, 10000)) << r->how;
@@ -470,29 +473,32 @@ TEST_F(Move, RefusedWhileALockIsHeldThenMadeOnceItIsLetGo) {
   EXPECT_EQ(s.shell_processes_in_app(), 0u);
 }
 
-// Refused while it holds an object a process of the shell's holds too (a list the shell sent to
-// its channel), and made once the shell's process has let go of it; the list arrives intact.
+// Refused while it holds an object that a message of the shell's holds too (a list the shell
+// posted both to its channel and to one of its own, where it waits), and made once the shell's
+// program has taken that message; the list arrives intact.
 TEST_F(Move, RefusedWhileAnObjectIsSharedWithTheShellThenMadeOnceItIsNot) {
   Shell s(dir);
   s.load();
   ASSERT_TRUE(s.open()) << s.status();
-  const std::shared_ptr<Run> r = s.start("(begin (set got (msg-recv \"box\")) (msg-recv \"more\") "
-                                         "(state-set \"got\" (json-encode got)))");
-  s.shell_program("(begin (set shared (list 1 2 3)) "
-                  "(msg-send \"/ui.shell.includes.boxed.channels.box\" shared) "
-                  "(msg-recv \"release\") (set shared nil) (state-set \"dropped\" 1) "
-                  "(while t (await #f)))",
-                  "sharer");
+  const std::shared_ptr<Ending> r = s.start("(begin (set got (msg-recv \"box\")) "
+                                            "(msg-recv \"more\") (state-set \"got\" "
+                                            "(json-encode got)))");
+  {
+    const se::value_t shared = se::make_list(
+        {se::value_t(std::int64_t{1}), se::value_t(std::int64_t{2}), se::value_t(std::int64_t{3})});
+    s.app.exec_scheduler().post_message(s.sub + ".channels.box", shared);
+    s.app.exec_scheduler().post_message("ui.shell.channels.keep", shared);
+  }
   s.pump_for(100ms);
   ASSERT_FALSE(r->ended) << r->how;
   s.pick_move();
   s.pump_for(400ms);
-  EXPECT_FALSE(s.process()) << "not while the shell's process holds what it holds";
-  s.shell_program("(msg-send \"release\" 1)", "releaser");
+  EXPECT_FALSE(s.process()) << "not while a message of the shell's holds what it holds";
+  s.shell_program("(begin (msg-recv \"keep\") (state-set \"dropped\" 1))", "taker");
   ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
       << posted(s.app, "was not moved");
   EXPECT_EQ(val(s.app, "ui.shell.dropped"), "1");
-  EXPECT_EQ(s.run("(msg-send \"more\" 1)"), "");
+  EXPECT_EQ(s.run("(msg-send \"more\" \"1\")"), "");
   ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000));
   EXPECT_EQ(r->how, "");
   EXPECT_TRUE(s.pump_until([&] { return !s.get("got").empty(); }));
@@ -504,7 +510,7 @@ TEST_F(Move, GivenUpAfterASecondWithTheReason) {
   Shell s(dir);
   s.load();
   ASSERT_TRUE(s.open()) << s.status();
-  const std::shared_ptr<Run> r =
+  const std::shared_ptr<Ending> r =
       s.start("(begin (with-lock \"l\" (begin (state-set \"holding\" 1) (sleep 2.5))) "
               "(state-set \"released\" 1))");
   ASSERT_TRUE(s.pump_until([&] { return s.get("holding") == "1" || r->ended; }, 10000)) << r->how;
@@ -527,7 +533,7 @@ TEST_F(Move, AFailureLeavesTheInProcessFamilyRunning) {
   Shell s(dir, {}, {"--test-refuse-adopt"});
   s.load();
   ASSERT_TRUE(s.open()) << s.status();
-  const std::shared_ptr<Run> r = s.start(kCounting);
+  const std::shared_ptr<Ending> r = s.start(kCounting);
   s.pump_for(50ms);
   s.pick_move();
   ASSERT_TRUE(s.pump_until([&] { return !posted(s.app, "was not moved").empty(); }, 30000));
@@ -546,7 +552,7 @@ TEST_F(Move, NoAnswerIn5sRollsItBack) {
   Shell s(dir, {}, {"--test-ignore-adopt"});
   s.load();
   ASSERT_TRUE(s.open()) << s.status();
-  const std::shared_ptr<Run> r =
+  const std::shared_ptr<Ending> r =
       s.start("(begin (set i 0) (while (< i 100000) (state-set \"i\" i) (set i (+ i 1)) "
               "(await #f)))");
   s.pump_for(50ms);

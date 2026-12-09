@@ -1758,7 +1758,9 @@ SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as sec
    - each member is frozen (MC.3a), then one `snapshot_family` writes them all with the mount's
      subtree and its residents' tick channels as the key roots. Any refusal (MC.6's checks: a
      call in flight, data work, a lock held or waited for, an outsider sharing an object) thaws
-     them all, and the reason is kept;
+     them all, and the reason is kept. (A program's `msg-send` carries text or bytes in a new
+     envelope, so a family shares an object with an outsider only through the host: a value the
+     shell posted both on the family's key and on another, where it waits.)
    - after `kMoveTrySeconds` from the first try, the move is given up with the last reason.
 3. **Sent.** The snapshot is a state subtree, which the move carries as CBOR
    (`encode_move_snapshot`: a flat pre-order list, so depth costs no stack). A node holding a host
@@ -1795,7 +1797,7 @@ member parked on a channel waited for at the snapshot. If, at the answer, one no
 it, the try is void (`restart_move`): the family is thawed and runs on here with the message, the
 process is killed, and a new one takes the next try within the same second. The shell's own posts
 on the family's keys are only its tick wakes, which `move_holds` stops while it is frozen; this
-covers a send from one of the shell's programs.
+covers a post from the host and a send from one of the shell's programs.
 
 **Tested** in `ariadne_sandbox_move_test`, against a real `ari-sandbox-test`, through the shell:
 
@@ -1805,9 +1807,11 @@ covers a send from one of the shell's programs.
   share a list and a closure's scope;
 - `ParkedReceiversGetTheirMessages`: a receiver moved while parked gets, in order, the messages
   that waited on its key and those sent after; `AMessageTakenWhileItCrossesIsNotLost`, with
-  `--test-slow-adopt`, a message sent while the snapshot crosses;
+  `--test-slow-adopt`, a message the shell posts while the snapshot crosses;
 - `RefusedWhileACallIsInFlightThenMadeOnceItEnds`, `RefusedWhileALockIsHeldThenMadeOnceItIsLetGo`
-  and `RefusedWhileAnObjectIsSharedWithTheShellThenMadeOnceItIsNot`;
+  and `RefusedWhileAnObjectIsSharedWithTheShellThenMadeOnceItIsNot` (a list the shell posted to
+  the application and to a channel of its own: moved once a program of the shell's took the
+  other message);
 - `GivenUpAfterASecondWithTheReason`;
 - `AFailureLeavesTheInProcessFamilyRunning` (`--test-refuse-adopt`) and `NoAnswerIn5sRollsItBack`
   (`--test-ignore-adopt`);

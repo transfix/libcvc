@@ -8422,7 +8422,8 @@ processes.max    the most such processes at once (16); past it, a document is re
   they are, mid-run, with their pids, the values they share and the messages waiting for them; its
   `init:` does not run again. A program in the middle of something that cannot cross holds the
   move back: an async call or data work in flight, a lock held or waited for, or a value it shares
-  with a program outside the application (one the shell sent it, say). The shell tries each frame
+  with something outside the application (one the shell posted both to it and to a channel of its
+  own, say). The shell tries each frame
   for a second, then gives up and says why (*&lt;name&gt; was not moved to its own process:
   &lt;why&gt;*), and the application runs on in the shell's process. So it does when its new
   process refuses it or does not answer in 5 s. Its programs never run in both processes at once.
