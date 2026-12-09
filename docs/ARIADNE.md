@@ -10705,12 +10705,12 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   `.cvcc` contours, `.vgr` point classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages,
   which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
   source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
-  A dataset made by a generator is refused (native code over its parameters). A picture's or a
-  video's fetched bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's
-  (`isom`, `mp41`, ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one. A
-  dataset or a scene file off the list refuses the mount, named (a heightfield's DEM among them);
-  a picture or a video fails in its widget (arigl-web's player too), and the refusal is posted to
-  the feed once.
+  A `data:` entry that names a generator refuses the mount (native code over its parameters); a
+  granted `(data-generate)` runs, as it does for a local document. A picture's or a video's fetched
+  bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's (`isom`, `mp41`,
+  ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one. A dataset or a scene
+  file off the list refuses the mount, named (a heightfield's DEM among them); a picture or a video
+  fails in its widget (arigl-web's player too), and the refusal is posted to the feed once.
 - **What it fetched**, not only its URI. A dataset's bytes that are an archive or a compressed
   file (a `.glb` holding a zip) are not unpacked, and each file is checked again by the name it
   arrived under (a redirect's) before a decoder picks its reader by it. A model is read as a
