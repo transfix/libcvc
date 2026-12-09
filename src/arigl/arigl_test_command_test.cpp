@@ -44,6 +44,9 @@ std::string cannot_test(bool gl = true) {
   return "";
 }
 
+// Whether arigl draws its widgets with ImGui (cvcGL built with it): `arigl info` names its backend.
+bool draws_with_imgui() { return has(arigl("info"), ", backend imgui"); }
+
 #define REQUIRE_ARIGL()                                                                            \
   do {                                                                                             \
     const std::string why = cannot_test();                                                         \
@@ -83,16 +86,15 @@ std::string scene_doc(const std::string &extra) {
 TEST(AriglTest, PassingDocumentWithItsScene) {
   REQUIRE_ARIGL();
   TempDir dir;
-  std::string tests = "tests:\n"
-                      "  reads_init: (assert (= (state-get \"x\") \"2\") \"init ran first\")\n"
-                      "  scene: (assert (= (state-get \"ariadne.scene\") \"1\") \"no scene\")\n"
-                      "  waits: (sleep 0.05)\n";
-#ifdef ARIGL_HAS_IMGUI
-  tests += "  drawn: (assert (= (int (state-get \"count\")) 4) \"the slider was not drawn\")\n";
-  const char *const ran = " (4 tests, ";
-#else
-  const char *const ran = " (3 tests, ";
-#endif
+  // The slider's test comes first: the first test starts after a frame that drew the widgets.
+  std::string tests = "tests:\n";
+  const bool imgui = draws_with_imgui();
+  if (imgui)
+    tests += "  drawn: (assert (= (int (state-get \"count\")) 4) \"the slider was not drawn\")\n";
+  tests += "  reads_init: (assert (= (state-get \"x\") \"2\") \"init ran first\")\n"
+           "  scene: (assert (= (state-get \"ariadne.scene\") \"1\") \"no scene\")\n"
+           "  waits: (sleep 0.05)\n";
+  const char *const ran = imgui ? " (4 tests, " : " (3 tests, ";
   const fs::path p = dir.write("scene.ari", scene_doc("init: (state-set \"x\" \"2\")\n" + tests));
   const AriRun r = arigl("test --width 320 --height 240 " + quoted(p));
   EXPECT_EQ(r.status, 0) << r.output;

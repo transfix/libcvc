@@ -246,9 +246,6 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN)
     add_executable(arigl_test_command_test arigl_test_command_test.cpp)
     target_link_libraries(arigl_test_command_test PRIVATE cvc GTest::gtest GTest::gtest_main)
-    # Its check that the ImGui widgets draw needs an arigl with ImGui (cvcGL's CVC_ENABLE_IMGUI).
-    target_compile_definitions(arigl_test_command_test PRIVATE
-      $<$<IN_LIST:CVC_ENABLE_IMGUI,$<TARGET_PROPERTY:cvcGL,INTERFACE_COMPILE_DEFINITIONS>>:ARIGL_HAS_IMGUI>)
     add_dependencies(arigl_test_command_test arigl)
     # As src/ari/CMakeLists.txt does: discovery at test time on macOS and with a generous timeout
     # on Windows and Linux.

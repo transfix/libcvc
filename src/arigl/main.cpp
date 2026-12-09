@@ -3073,6 +3073,10 @@ ari::TestOutcome run_test_window(const ari::HostOptions &o, const std::string &p
         realized && !realized->rigs.empty() ? realized->rigs.front().get() : nullptr;
     gla::register_scene_panels(rt.backend(), sg, rig, [&rt] { return rt.focused_scene(); });
     ari::apply_state_sets(app, sg.getStatePrefix(), ari::view_state_sets(o.sets));
+    // A widget seeds its def: when it is drawn, and a window's widgets are not drawn by the first
+    // frame (a slider's def is still unset after it, set after the second). So one frame here,
+    // and the tests start, as in ari test, after a frame that drew them.
+    rt.step(1.0 / 30.0);
     return warnings;
   };
   host.frame = [&] { rt.step(1.0 / 30.0); };
