@@ -11652,9 +11652,10 @@ Measured in CI (2026-10-20):
   2026-12-04. Their goldens are the release jobs' frame. The debug job's material_classes is 19
   pixels apart, none beyond 23.
 - protein_features (T5b on 1GRL, 2026-12-04) had 4,969 pixels beyond 40, the release-grpc and
-  release-grpc-static jobs the same to the byte. Not only edges: on the arm64 runner the blurred
-  surface has 7,192 triangles to llvmpipe's 7,188, so PocketTunnel finds 30 pockets to 29 and the
-  largest tunnel 14 mouths to 13 (the 20 helices and 2 sheets are the same).
+  release-grpc-static jobs the same to the byte. Not only edges: on the arm64 runner PocketTunnel
+  finds 30 pockets to llvmpipe's 29, the largest tunnel has 14 mouths to 13, and the shown features
+  have 7,192 boundary facets to 7,188 (`pt.info.triangles`, not the blurred surface's triangles).
+  The 20 helices and 2 sheets are the same.
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
   `molecule`, `molecule_view`, `material_classes`, `volume_filters` and `protein_features` have
   `<name>.macos.png` goldens, and macOS compares them against its own renderer.
