@@ -5816,8 +5816,13 @@ TEST(PoolMove, AMoveWhosePidLeftAFailedSourceGoesOnWaiting) {
     pool.pump_host(0.0);
     pool.wait_for_work(0.001);
   }
-  EXPECT_EQ(verdict.load(), 1);
-  EXPECT_EQ(ss_group_of(app, pid), gs[1]);
+  // Under the knob a forced move (every 10th pump of a set's group) may race the move, or take the
+  // pid on from its target while this thread pumps it waiting for the verdict: then only that the
+  // move returned, as AMoveReturnsForEachDrive.
+  if (!pm_knob()) {
+    EXPECT_EQ(verdict.load(), 1);
+    EXPECT_EQ(ss_group_of(app, pid), gs[1]);
+  }
   h3_step = 3;
   h3.join();
   mover.join();
