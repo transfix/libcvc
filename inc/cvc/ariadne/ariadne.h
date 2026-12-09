@@ -646,6 +646,11 @@ public:
   // seeds and before its init: (`seeded`). AppRuntime writes what it kept for the application back
   // here. None by default.
   void set_app_opening(std::function<void(const KeptApp &)> fn);
+  // docs/roadmap/ARIADNE_SHELL.md 4.14: `value` at `key` (a full state path) is the user's own, as
+  // a text field's committed edit is; AppRuntime says so of what the saved settings (SH16) bring
+  // back. A main window source that still holds the user's value is the user's link
+  // (media::ImageRequest::user_link), fetched past the allowlist; a program's keeps to it.
+  void note_user_value(const std::string &key, const std::string &value);
   // transfix/libcvc#1683: told on the host thread as each mounts: entry opens (a reopen and a
   // reparse too), once its principal is recorded and before its state: seeds and init:, and as it
   // closes. `relay` is its document's relay: block (null for none), which the host's relay pool

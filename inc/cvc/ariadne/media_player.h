@@ -56,6 +56,9 @@ struct PlayerSource {
   // The scope of the widget that plays it: an http(s) source is fetched as its principal
   // (media.h fetch_bytes; docs/roadmap/ARIADNE_SHELL.md 4.12). "" = the launcher's.
   std::string scope;
+  // A link the user typed (the shell's main window, ARIADNE_SHELL.md 4.14): fetched past the
+  // allowlists with no credential, as media.h's ImageRequest::user_link.
+  bool user_link = false;
 };
 
 // One source being played. Created by a PlayerFactory, driven from the frame thread: every method

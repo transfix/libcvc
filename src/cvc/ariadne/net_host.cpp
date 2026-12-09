@@ -361,6 +361,15 @@ std::optional<NetAccess> net_host_access(cvc::app &app) {
   return h.access;
 }
 
+std::optional<NetAccess> net_user_link_access(cvc::app &app) {
+  const std::optional<NetAccess> host = net_host_access(app);
+  if (!host || (host->policy && host->policy->user_links_kept_to_allowlist()))
+    return std::nullopt;
+  NetAccess a; // no policy (any origin, its redirects too) and no credentials
+  a.live = host->live;
+  return a;
+}
+
 std::optional<NetAccess> net_host_access(cvc::app &app, const std::string &scope) {
   const ScopePrincipal p = scope_principal(app, scope); // its own lock, not under ours
   net_host_slot &s = app.slot<net_host_slot>();

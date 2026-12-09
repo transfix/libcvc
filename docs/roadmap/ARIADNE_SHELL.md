@@ -1955,9 +1955,9 @@ main_window:
 | Leaf | Values | Default |
 |---|---|---|
 | `show` | `scene`, `image`, `video`, `color`, `gradient` | `scene` |
-| `image.src` | a URI (§5.11) or a published image's name | none |
+| `image.src` | a URI (§5.11), a local path, or a published image's name | none |
 | `image.fit` | `cover` (*Fill*: aspect kept, cropped), `contain` (*Fit*: all of it, the colour around it), `fill` (*Stretch*; `stretch` is accepted), `tile` (its own size, repeated from the top left), `center` (its own size, centred) | `cover` |
-| `video.src`, `video.fit` | a video URI (§5.13); `fit` as `image.fit` | none, `cover` |
+| `video.src`, `video.fit` | a video URI (§5.13) or a local path; `fit` as `image.fit` | none, `cover` |
 | `video.loop`, `video.muted` | `1` / `0` | `1`, `1` |
 | `color` | a colour as §5.26 writes one (`r,g,b`, `#rrggbb`) | `0.09,0.10,0.12` |
 | `gradient.colors.<i>` | colour `i`, from 0, as many as are set in a row | `#2b3a55`, `#0b0f18` |
@@ -2026,6 +2026,15 @@ is read on every other.
 - **What is drawn is mirrored** to `ariadne.main_window.shows` (`scene`, `image`, `video`, `color`,
   `gradient`, `none`, or empty without a block), so the Settings page can say *This host cannot
   show that here: it shows the colour instead*, and keep the user's choice for the hosts that can.
+  How the picture or video is doing is mirrored to `ariadne.main_window.status` (`loading`,
+  `ready`, `failed`) and `.error`, so the page says *The picture could not be shown* and why.
+- **A link the user types goes past the allowlist** (Joe, 2026-12-09: "Yes, unless policy
+  forbids"), as an address bar's does: what the user committed in the page's field, or what the
+  saved settings brought back, is fetched from any origin, with no credential. An application's
+  fetches, and a value a program wrote into the leaf, keep to the allowlist. The operator keeps
+  the user's links to it with a policy line, `user-links allowlist` (docs/ARIADNE.md §10.3). With
+  the network off nothing is fetched. In the browser a server that does not send CORS headers
+  still cannot be read; a relay on the hub's own origin is the plan for those (SH18b).
 - **The Settings page and the applications' pages are widgets every backend has** (a radio, a
   combo, a text field, a checkbox, a colour field, a slider, and `app_settings:`'s sections, a rule
   and a title where there is no collapsing header), so they work in FTXUI and tvision as in arigl.
