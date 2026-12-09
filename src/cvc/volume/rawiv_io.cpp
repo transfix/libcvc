@@ -20,6 +20,8 @@
   Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
+#include "volume_bytes.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cvc/core/app.h>
@@ -28,6 +30,7 @@
 #include <errno.h>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <math.h>
 #include <stddef.h>
 #include <string.h>
@@ -119,116 +122,13 @@ struct rawiv_io : public volume_file_io {
   // ---- Change History ----
   // ??/??/2007 -- Joe R. -- Creation.
   // 11/13/2009 -- Joe R. -- Converted to a volume_file_io class.
+  // 12/08/2026 -- Joe R. -- read_header reads it, from a file or from memory.
   virtual void getVolumeFileInfo(app &ctx, volume_file_info::data &data,
                                  const std::string &filename) const {
     thread_info ti(ctx, BOOST_CURRENT_FUNCTION);
-
-    char buf[256];
-    rawiv_header rawivHeader;
-
-    FILE *input;
-    size_t i;
+    const volume_bytes in(filename);
     data_type vt;
-
-    memset(buf, 0, 256);
-
-    if ((input = fopen(filename.c_str(), "rb")) == NULL) {
-      geterrstr(errno, buf, 256);
-      std::string errStr = "Error opening file '" + filename + "': " + buf;
-      throw read_error(errStr);
-    }
-
-    if (fread(&rawivHeader, sizeof(rawivHeader), 1, input) != 1) {
-      geterrstr(errno, buf, 256);
-      std::string errStr = "Error reading file '" + filename + "': " + buf;
-      fclose(input);
-      throw read_error(errStr);
-    }
-
-    if (!big_endian()) {
-      for (i = 0; i < 3; i++)
-        SWAP_32(&(rawivHeader.min[i]));
-      for (i = 0; i < 3; i++)
-        SWAP_32(&(rawivHeader.max[i]));
-      SWAP_32(&(rawivHeader.numVerts));
-      SWAP_32(&(rawivHeader.numCells));
-      for (i = 0; i < 3; i++)
-        SWAP_32(&(rawivHeader.dim[i]));
-      for (i = 0; i < 3; i++)
-        SWAP_32(&(rawivHeader.origin[i]));
-      for (i = 0; i < 3; i++)
-        SWAP_32(&(rawivHeader.span[i]));
-    }
-
-    struct stat s;
-    if (stat(filename.c_str(), &s) == -1) {
-      geterrstr(errno, buf, 256);
-      std::string errStr = "Error stat-ing file '" + filename + "': " + buf;
-      fclose(input);
-      throw read_error(errStr);
-    }
-
-    /* error checking */
-    if (rawivHeader.dim[0] == 0 || rawivHeader.dim[1] == 0 || rawivHeader.dim[2] == 0) {
-      fclose(input);
-      throw invalid_rawiv_header("Dimension values cannot be zero");
-    }
-    if (rawivHeader.numVerts != (rawivHeader.dim[0] * rawivHeader.dim[1] * rawivHeader.dim[2])) {
-      fclose(input);
-      throw invalid_rawiv_header("Number of vertices does not match calculated value");
-    }
-    if (rawivHeader.numCells !=
-        ((rawivHeader.dim[0] - 1) * (rawivHeader.dim[1] - 1) * (rawivHeader.dim[2] - 1))) {
-      fclose(input);
-      throw invalid_rawiv_header("Number of cells does not match calculated value");
-    }
-
-    if (_strictSpan)
-      for (i = 0; i < 3; i++)
-        if (fabs(rawivHeader.span[i] -
-                 ((rawivHeader.max[i] - rawivHeader.min[i]) / (rawivHeader.dim[i] - 1))) > 0.01f) {
-          SNPRINTF(buf, 256, "Span value (%f) does not match calculation (%f)", rawivHeader.span[i],
-                   ((rawivHeader.max[i] - rawivHeader.min[i]) / (rawivHeader.dim[i] - 1)));
-          fclose(input);
-          throw invalid_rawiv_header(buf);
-        }
-
-    /* get voxel type */
-    uint64 voxelTypeSize =
-        uint64(uint64(s.st_size - 68) / (uint64(rawivHeader.dim[0]) * uint64(rawivHeader.dim[1]) *
-                                         uint64(rawivHeader.dim[2])));
-    switch (voxelTypeSize) {
-    case 1:
-      vt = UChar;
-      break;
-    case 2:
-      vt = UShort;
-      break;
-    case 4:
-      vt = Float;
-      break;
-    case 8:
-      vt = Double;
-      break;
-    default:
-      fclose(input);
-      SNPRINTF(buf, 256, "Cannot determine voxel type (size %lld)",
-               (long long unsigned int)voxelTypeSize);
-      throw invalid_rawiv_header(buf);
-    }
-
-    if (uint64(s.st_size - 68) != (uint64(rawivHeader.dim[0]) * uint64(rawivHeader.dim[1]) *
-                                   uint64(rawivHeader.dim[2]) * uint64(data_type_sizes[vt]))) {
-      SNPRINTF(buf, 256,
-               "Volume dimensions do not match filesize. (file size: %lld, calculated size: %lld)",
-               (long long unsigned int)uint64(s.st_size),
-               (long long unsigned int)(uint64(rawivHeader.dim[0]) * uint64(rawivHeader.dim[1]) *
-                                            uint64(rawivHeader.dim[2]) *
-                                            uint64(data_type_sizes[vt]) +
-                                        68));
-      fclose(input);
-      throw invalid_rawiv_header(buf);
-    }
+    const rawiv_header rawivHeader = read_header(in, vt);
 
     /**** at this point, the volume header has no errors, so we may start modifiying this object
      * ****/
@@ -250,38 +150,27 @@ struct rawiv_io : public volume_file_io {
 
     data._minIsSet.clear();
     data._minIsSet.resize(data._numVariables);
-    for (i = 0; i < data._minIsSet.size(); i++)
+    for (size_t i = 0; i < data._minIsSet.size(); i++)
       data._minIsSet[i].resize(data._numTimesteps);
     data._min.clear();
     data._min.resize(data._numVariables);
-    for (i = 0; i < data._min.size(); i++)
+    for (size_t i = 0; i < data._min.size(); i++)
       data._min[i].resize(data._numTimesteps);
     data._maxIsSet.clear();
     data._maxIsSet.resize(data._numVariables);
-    for (i = 0; i < data._maxIsSet.size(); i++)
+    for (size_t i = 0; i < data._maxIsSet.size(); i++)
       data._maxIsSet[i].resize(data._numTimesteps);
     data._max.clear();
     data._max.resize(data._numVariables);
-    for (i = 0; i < data._max.size(); i++)
+    for (size_t i = 0; i < data._max.size(); i++)
       data._max[i].resize(data._numTimesteps);
 
-    /*
-       Check if min/max is available.
-
-       Here we use an extension to the rawiv format if it's available.  Since the origin values are
-       not really used, we can use them to encode the min and max density values.  If the origin X
-       value has the bytes 0xBAADBEEF, then origin y is the minimum density value and origin z is
-       the maximum.
-    */
-    unsigned int *tmp_int =
-        (unsigned int *)(&(rawivHeader.origin[0])); /* use a pointer so the compiler doesn't try to
-                                                       convert the float value to int */
-    if (*tmp_int == 0xBAADBEEF) {
-      data._min[0][0] = rawivHeader.origin[1];
-      data._max[0][0] = rawivHeader.origin[2];
+    float minmax[2];
+    if (header_min_max(rawivHeader, minmax)) {
+      data._min[0][0] = minmax[0];
+      data._max[0][0] = minmax[1];
       data._minIsSet[0][0] = data._maxIsSet[0][0] = true;
     }
-    fclose(input);
   }
 
   // ------------------------
@@ -292,217 +181,37 @@ struct rawiv_io : public volume_file_io {
   // ---- Change History ----
   // ??/??/2007 -- Joe R. -- Creation.
   // 11/13/2009 -- Joe R. -- Converted to a volume_file_io class
+  // 12/08/2026 -- Joe R. -- read_header and read_voxels read it, from a file or from memory.
   virtual void readVolumeFile(app &ctx, volume &vol, const std::string &filename, unsigned int var,
                               unsigned int time, uint64 off_x, uint64 off_y, uint64 off_z,
                               const dimension &subvoldim) const {
     thread_info ti(ctx, BOOST_CURRENT_FUNCTION);
-
-    char buf[256];
-    rawiv_header rawivHeader;
-
-    FILE *input;
-    size_t i, j, k;
-    data_type vt;
-
-    memset(buf, 0, 256);
-
-    if (var > 0)
-      throw index_out_of_bounds("Variable index out of bounds.");
-    if (time > 0)
-      throw index_out_of_bounds("Timestep index out of bounds.");
+    check_indices(var, time);
     if (subvoldim.isNull())
       throw index_out_of_bounds("Specified subvolume dimension is null.");
+    const volume_bytes in(filename);
+    data_type vt;
+    const rawiv_header rawivHeader = read_header(in, vt);
+    read_voxels(in, rawivHeader, vt, vol, off_x, off_y, off_z, subvoldim);
+  }
 
-    if ((input = fopen(filename.c_str(), "rb")) == NULL) {
-      geterrstr(errno, buf, 256);
-      std::string errStr = "Error opening file '" + filename + "': " + buf;
-      throw read_error(errStr);
-    }
-
-    if (fread(&rawivHeader, sizeof(rawivHeader), 1, input) != 1) {
-      geterrstr(errno, buf, 256);
-      std::string errStr = "Error reading file '" + filename + "': " + buf;
-      fclose(input);
-      throw read_error(errStr);
-    }
-
-    if (!big_endian()) {
-      for (i = 0; i < 3; i++)
-        SWAP_32(&(rawivHeader.min[i]));
-      for (i = 0; i < 3; i++)
-        SWAP_32(&(rawivHeader.max[i]));
-      SWAP_32(&(rawivHeader.numVerts));
-      SWAP_32(&(rawivHeader.numCells));
-      for (i = 0; i < 3; i++)
-        SWAP_32(&(rawivHeader.dim[i]));
-      for (i = 0; i < 3; i++)
-        SWAP_32(&(rawivHeader.origin[i]));
-      for (i = 0; i < 3; i++)
-        SWAP_32(&(rawivHeader.span[i]));
-    }
-
-    struct stat s;
-    stat(filename.c_str(), &s);
-
-    /* error checking */
-    if (rawivHeader.dim[0] == 0 || rawivHeader.dim[1] == 0 || rawivHeader.dim[2] == 0) {
-      fclose(input);
-      throw invalid_rawiv_header("Dimension values cannot be zero");
-    }
-    if (rawivHeader.numVerts != (rawivHeader.dim[0] * rawivHeader.dim[1] * rawivHeader.dim[2])) {
-      fclose(input);
-      throw invalid_rawiv_header("Number of vertices does not match calculated value");
-    }
-    if (rawivHeader.numCells !=
-        ((rawivHeader.dim[0] - 1) * (rawivHeader.dim[1] - 1) * (rawivHeader.dim[2] - 1))) {
-      fclose(input);
-      throw invalid_rawiv_header("Number of cells does not match calculated value");
-    }
-
-    if (_strictSpan)
-      for (i = 0; i < 3; i++)
-        if (fabs(rawivHeader.span[i] -
-                 ((rawivHeader.max[i] - rawivHeader.min[i]) / (rawivHeader.dim[i] - 1))) > 0.01f) {
-          SNPRINTF(buf, 256, "Span value (%f) does not match calculation (%f)", rawivHeader.span[i],
-                   ((rawivHeader.max[i] - rawivHeader.min[i]) / (rawivHeader.dim[i] - 1)));
-          fclose(input);
-          throw invalid_rawiv_header(buf);
-        }
-
-    /* get voxel type */
-    uint64 voxelTypeSize =
-        uint64(uint64(s.st_size - 68) / (uint64(rawivHeader.dim[0]) * uint64(rawivHeader.dim[1]) *
-                                         uint64(rawivHeader.dim[2])));
-    switch (voxelTypeSize) {
-    case 1:
-      vt = UChar;
-      break;
-    case 2:
-      vt = UShort;
-      break;
-    case 4:
-      vt = Float;
-      break;
-    case 8:
-      vt = Double;
-      break;
-    default:
-      fclose(input);
-      SNPRINTF(buf, 256, "Cannot determine voxel type (size %lld)",
-               (long long unsigned int)voxelTypeSize);
-      throw invalid_rawiv_header(buf);
-    }
-
-    if (uint64(s.st_size - 68) != (uint64(rawivHeader.dim[0]) * uint64(rawivHeader.dim[1]) *
-                                   uint64(rawivHeader.dim[2]) * uint64(data_type_sizes[vt]))) {
-      SNPRINTF(buf, 256,
-               "Volume dimensions do not match filesize. (file size: %lld, calculated size: %lld)",
-               (long long unsigned int)uint64(s.st_size),
-               (long long unsigned int)(uint64(rawivHeader.dim[0]) * uint64(rawivHeader.dim[1]) *
-                                            uint64(rawivHeader.dim[2]) *
-                                            uint64(data_type_sizes[vt]) +
-                                        68));
-      fclose(input);
-      throw invalid_rawiv_header(buf);
-    }
-
-    if ((off_x + subvoldim[0] - 1 >= rawivHeader.dim[0]) ||
-        (off_y + subvoldim[1] - 1 >= rawivHeader.dim[1]) ||
-        (off_z + subvoldim[2] - 1 >= rawivHeader.dim[2])) {
-      fclose(input);
-      throw index_out_of_bounds("Subvolume specified is outside volume dimensions");
-    }
-
-    /**** all errors have been checked for, at this point the rawiv file should be valid... we may
-     * now write to 'vol' ****/
-    try {
-      vol.voxelType(vt);
-
-      /*
-         Check if min/max is available.
-
-         Here we use an extension to the rawiv format if it's available.  Since the origin values
-         are not really used, we can use them to encode the min and max density values.  If the
-         origin X value has the bytes 0xBAADBEEF, then origin y is the minimum density value and
-         origin z is the maximum.
-      */
-      unsigned int *tmp_int =
-          (unsigned int *)(&(rawivHeader.origin[0])); /* use a pointer so the compiler doesn't try
-                                                         to convert the float value to int */
-      if (*tmp_int == 0xBAADBEEF) {
-        vol.min(rawivHeader.origin[1]);
-        vol.max(rawivHeader.origin[2]);
-      }
-
-      vol.voxel_dimensions(subvoldim);
-      bounding_box subvolbox;
-      // sometimes the span value is slightly incorrect in some headers, so lets calculate it
-      // ourselves
-      double span[3] = {(rawivHeader.max[0] - rawivHeader.min[0]) / double(rawivHeader.dim[0] - 1),
-                        (rawivHeader.max[1] - rawivHeader.min[1]) / double(rawivHeader.dim[1] - 1),
-                        (rawivHeader.max[2] - rawivHeader.min[2]) / double(rawivHeader.dim[2] - 1)};
-      subvolbox.setMin(rawivHeader.min[0] + span[0] * double(off_x),
-                       rawivHeader.min[1] + span[1] * double(off_y),
-                       rawivHeader.min[2] + span[2] * double(off_z));
-      subvolbox.setMax(rawivHeader.min[0] + span[0] * double(off_x + subvoldim[0] - 1),
-                       rawivHeader.min[1] + span[1] * double(off_y + subvoldim[1] - 1),
-                       rawivHeader.min[2] + span[2] * double(off_z + subvoldim[2] - 1));
-      vol.boundingBox(subvolbox);
-    } catch (memory_allocation_error &e) {
-      fclose(input);
-      throw e;
-    }
-
-    /*
-      read the volume data
-    */
-    off_t file_offx, file_offy, file_offz;
-    for (k = off_z; k <= (off_z + subvoldim[2] - 1); k++) {
-      file_offz = 68 + k * rawivHeader.dim[0] * rawivHeader.dim[1] * vol.voxelSize();
-      for (j = off_y; j <= (off_y + subvoldim[1] - 1); j++) {
-        file_offy = j * rawivHeader.dim[0] * vol.voxelSize();
-        file_offx = off_x * vol.voxelSize();
-        // seek and read a scanline at a time
-        if (FSEEK(input, file_offx + file_offy + file_offz, SEEK_SET) == -1) {
-          geterrstr(errno, buf, 256);
-          std::string errStr = "Error reading volume data in file '" + filename + "': " + buf;
-          fclose(input);
-          throw read_error(errStr);
-        }
-        if (fread(*vol + (k - off_z) * vol.XDim() * vol.YDim() * vol.voxelSize() +
-                      (j - off_y) * vol.XDim() * vol.voxelSize(),
-                  vol.voxelSize(), vol.XDim(), input) != vol.XDim()) {
-          geterrstr(errno, buf, 256);
-          std::string errStr = "Error reading volume data in file '" + filename + "': " + buf;
-          fclose(input);
-          throw read_error(errStr);
-        }
-      }
-    }
-
-    /* swap the volume data if on little endian machine */
-    if (!big_endian()) {
-      size_t len = vol.XDim() * vol.YDim() * vol.ZDim();
-      switch (vol.voxelType()) {
-      case UShort:
-        for (i = 0; i < len; i++)
-          SWAP_16(*vol + i * vol.voxelSize());
-        break;
-      case Float:
-        for (i = 0; i < len; i++)
-          SWAP_32(*vol + i * vol.voxelSize());
-        break;
-      case Double:
-        for (i = 0; i < len; i++)
-          SWAP_64(*vol + i * vol.voxelSize());
-        break;
-      default:
-        break; /* no swapping needed for unsigned char data, and unsigned int is not defined for
-                  rawiv */
-      }
-    }
-
-    fclose(input);
+  // ---------------------------------
+  // rawiv_io::read_volume_from_memory
+  // ---------------------------------
+  // Purpose:
+  //   The whole volume in a RawIV file's bytes, read as readVolumeFile reads a file.
+  // ---- Change History ----
+  // 12/08/2026 -- Joe R. -- Creation.
+  virtual bool can_read_from_memory() const { return true; }
+  virtual void read_volume_from_memory(app &ctx, volume &vol, const unsigned char *data,
+                                       std::size_t size, const std::string &name, unsigned int var,
+                                       unsigned int time) const {
+    thread_info ti(ctx, BOOST_CURRENT_FUNCTION);
+    check_indices(var, time);
+    const volume_bytes in(data, size, name);
+    data_type vt;
+    const rawiv_header rawivHeader = read_header(in, vt);
+    read_voxels(in, rawivHeader, vt, vol, 0, 0, 0, dimension(rawivHeader.dim));
   }
 
   // --------------------------
@@ -886,6 +595,208 @@ struct rawiv_io : public volume_file_io {
       geterrstr(errno, buf, 256);
       std::string errStr = "Error closing file '" + filename + "': " + buf;
       throw write_error(errStr);
+    }
+  }
+
+private:
+  static void check_indices(unsigned int var, unsigned int time) {
+    if (var > 0)
+      throw index_out_of_bounds("Variable index out of bounds.");
+    if (time > 0)
+      throw index_out_of_bounds("Timestep index out of bounds.");
+  }
+
+  // ---------------------
+  // rawiv_io::read_header
+  // ---------------------
+  // Purpose:
+  //   The header at the start of `in`, in this machine's byte order, checked against the
+  //   size of `in`. vt is the voxel type that size implies.
+  // ---- Change History ----
+  // ??/??/2007 -- Joe R. -- Creation (in getVolumeFileInfo and readVolumeFile).
+  // 12/08/2026 -- Joe R. -- One reader for a file and for memory. Dimensions whose product passes
+  //                         64 bits are refused (they divided by zero, or wrapped).
+  rawiv_header read_header(const volume_bytes &in, data_type &vt) const {
+    char buf[256];
+    rawiv_header rawivHeader;
+    size_t i;
+
+    memset(buf, 0, 256);
+    in.read(0, &rawivHeader, sizeof(rawivHeader));
+
+    if (!big_endian()) {
+      for (i = 0; i < 3; i++)
+        SWAP_32(&(rawivHeader.min[i]));
+      for (i = 0; i < 3; i++)
+        SWAP_32(&(rawivHeader.max[i]));
+      SWAP_32(&(rawivHeader.numVerts));
+      SWAP_32(&(rawivHeader.numCells));
+      for (i = 0; i < 3; i++)
+        SWAP_32(&(rawivHeader.dim[i]));
+      for (i = 0; i < 3; i++)
+        SWAP_32(&(rawivHeader.origin[i]));
+      for (i = 0; i < 3; i++)
+        SWAP_32(&(rawivHeader.span[i]));
+    }
+
+    /* error checking */
+    if (rawivHeader.dim[0] == 0 || rawivHeader.dim[1] == 0 || rawivHeader.dim[2] == 0)
+      throw invalid_rawiv_header("Dimension values cannot be zero");
+    if (rawivHeader.numVerts != (rawivHeader.dim[0] * rawivHeader.dim[1] * rawivHeader.dim[2]))
+      throw invalid_rawiv_header("Number of vertices does not match calculated value");
+    if (rawivHeader.numCells !=
+        ((rawivHeader.dim[0] - 1) * (rawivHeader.dim[1] - 1) * (rawivHeader.dim[2] - 1)))
+      throw invalid_rawiv_header("Number of cells does not match calculated value");
+
+    if (_strictSpan)
+      for (i = 0; i < 3; i++)
+        if (fabs(rawivHeader.span[i] -
+                 ((rawivHeader.max[i] - rawivHeader.min[i]) / (rawivHeader.dim[i] - 1))) > 0.01f) {
+          SNPRINTF(buf, 256, "Span value (%f) does not match calculation (%f)", rawivHeader.span[i],
+                   ((rawivHeader.max[i] - rawivHeader.min[i]) / (rawivHeader.dim[i] - 1)));
+          throw invalid_rawiv_header(buf);
+        }
+
+    // Each dimension is under 2^32, so the last two's product fits in 64 bits.
+    const uint64 plane = uint64(rawivHeader.dim[1]) * uint64(rawivHeader.dim[2]);
+    if (plane > std::numeric_limits<uint64>::max() / uint64(rawivHeader.dim[0]))
+      throw invalid_rawiv_header("Volume dimensions do not match filesize. (their product passes "
+                                 "64 bits)");
+    const uint64 voxels = uint64(rawivHeader.dim[0]) * plane;
+
+    /* get voxel type */
+    uint64 voxelTypeSize = uint64(in.size() - 68) / voxels;
+    switch (voxelTypeSize) {
+    case 1:
+      vt = UChar;
+      break;
+    case 2:
+      vt = UShort;
+      break;
+    case 4:
+      vt = Float;
+      break;
+    case 8:
+      vt = Double;
+      break;
+    default:
+      SNPRINTF(buf, 256, "Cannot determine voxel type (size %lld)",
+               (long long unsigned int)voxelTypeSize);
+      throw invalid_rawiv_header(buf);
+    }
+
+    if (uint64(in.size() - 68) != voxels * uint64(data_type_sizes[vt])) {
+      SNPRINTF(buf, 256,
+               "Volume dimensions do not match filesize. (file size: %lld, calculated size: %lld)",
+               (long long unsigned int)in.size(),
+               (long long unsigned int)(voxels * uint64(data_type_sizes[vt]) + 68));
+      throw invalid_rawiv_header(buf);
+    }
+    return rawivHeader;
+  }
+
+  // ------------------------
+  // rawiv_io::header_min_max
+  // ------------------------
+  // Purpose:
+  //   Check if min/max is available.
+  //
+  //   Here we use an extension to the rawiv format if it's available.  Since the origin values
+  //   are not really used, we can use them to encode the min and max density values.  If the
+  //   origin X value has the bytes 0xBAADBEEF, then origin y is the minimum density value and
+  //   origin z is the maximum.
+  // ---- Change History ----
+  // 12/08/2026 -- Joe R. -- Taken out of getVolumeFileInfo and readVolumeFile.
+  static bool header_min_max(const rawiv_header &rawivHeader, float minmax[2]) {
+    unsigned int tag = 0; /* copy the bytes so the compiler doesn't try to convert the float */
+    memcpy(&tag, &(rawivHeader.origin[0]), sizeof(tag));
+    if (tag != 0xBAADBEEF)
+      return false;
+    minmax[0] = rawivHeader.origin[1];
+    minmax[1] = rawivHeader.origin[2];
+    return true;
+  }
+
+  // ---------------------
+  // rawiv_io::read_voxels
+  // ---------------------
+  // Purpose:
+  //   The subvolume of `subvoldim` voxels at (off_x, off_y, off_z), from `in`, whose header
+  //   is rawivHeader.
+  // ---- Change History ----
+  // ??/??/2007 -- Joe R. -- Creation (in readVolumeFile).
+  // 12/08/2026 -- Joe R. -- One reader for a file and for memory.
+  static void read_voxels(const volume_bytes &in, const rawiv_header &rawivHeader, data_type vt,
+                          volume &vol, uint64 off_x, uint64 off_y, uint64 off_z,
+                          const dimension &subvoldim) {
+    size_t i, j, k;
+
+    if ((off_x + subvoldim[0] - 1 >= rawivHeader.dim[0]) ||
+        (off_y + subvoldim[1] - 1 >= rawivHeader.dim[1]) ||
+        (off_z + subvoldim[2] - 1 >= rawivHeader.dim[2]))
+      throw index_out_of_bounds("Subvolume specified is outside volume dimensions");
+
+    /**** all errors have been checked for, at this point the rawiv file should be valid... we may
+     * now write to 'vol' ****/
+    vol.voxelType(vt);
+
+    float minmax[2];
+    if (header_min_max(rawivHeader, minmax)) {
+      vol.min(minmax[0]);
+      vol.max(minmax[1]);
+    }
+
+    vol.voxel_dimensions(subvoldim);
+    bounding_box subvolbox;
+    // sometimes the span value is slightly incorrect in some headers, so lets calculate it
+    // ourselves
+    double span[3] = {(rawivHeader.max[0] - rawivHeader.min[0]) / double(rawivHeader.dim[0] - 1),
+                      (rawivHeader.max[1] - rawivHeader.min[1]) / double(rawivHeader.dim[1] - 1),
+                      (rawivHeader.max[2] - rawivHeader.min[2]) / double(rawivHeader.dim[2] - 1)};
+    subvolbox.setMin(rawivHeader.min[0] + span[0] * double(off_x),
+                     rawivHeader.min[1] + span[1] * double(off_y),
+                     rawivHeader.min[2] + span[2] * double(off_z));
+    subvolbox.setMax(rawivHeader.min[0] + span[0] * double(off_x + subvoldim[0] - 1),
+                     rawivHeader.min[1] + span[1] * double(off_y + subvoldim[1] - 1),
+                     rawivHeader.min[2] + span[2] * double(off_z + subvoldim[2] - 1));
+    vol.boundingBox(subvolbox);
+
+    /*
+      read the volume data, a scanline at a time
+    */
+    for (k = off_z; k <= (off_z + subvoldim[2] - 1); k++) {
+      const uint64 file_offz =
+          68 + uint64(k) * rawivHeader.dim[0] * rawivHeader.dim[1] * vol.voxelSize();
+      for (j = off_y; j <= (off_y + subvoldim[1] - 1); j++) {
+        const uint64 file_offy = uint64(j) * rawivHeader.dim[0] * vol.voxelSize();
+        const uint64 file_offx = off_x * vol.voxelSize();
+        in.read(file_offx + file_offy + file_offz,
+                *vol + (k - off_z) * vol.XDim() * vol.YDim() * vol.voxelSize() +
+                    (j - off_y) * vol.XDim() * vol.voxelSize(),
+                vol.voxelSize() * vol.XDim(), true);
+      }
+    }
+
+    /* swap the volume data if on little endian machine */
+    if (!big_endian()) {
+      size_t len = vol.XDim() * vol.YDim() * vol.ZDim();
+      switch (vol.voxelType()) {
+      case UShort:
+        for (i = 0; i < len; i++)
+          SWAP_16(*vol + i * vol.voxelSize());
+        break;
+      case Float:
+        for (i = 0; i < len; i++)
+          SWAP_32(*vol + i * vol.voxelSize());
+        break;
+      case Double:
+        for (i = 0; i < len; i++)
+          SWAP_64(*vol + i * vol.voxelSize());
+        break;
+      default:
+        break; /* no swapping needed for unsigned char data, and unsigned int is not defined for
+                  rawiv */
+      }
     }
   }
 

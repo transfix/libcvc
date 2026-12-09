@@ -11,6 +11,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
@@ -1461,6 +1462,49 @@ TEST(AriadneSandbox, AnEmbeddedTextureIsReadByItsBytes) {
   // A GIF that says it is a PNG is still a GIF.
   const std::string lying = glb(R"({"bufferView":3,"mimeType":"image/png"})", kGif1x1);
   EXPECT_FALSE(textured(lying, stranger));
+}
+
+// A trusted model's embedded PNG, JPEG, GIF, BMP or WebP texture is decoded from its bytes, with no
+// temporary file (a sandbox process may open none: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d):
+// with nowhere to write one, it still decodes, its pixels as the file's.
+TEST(AriadneSandbox, ATrustedModelsEmbeddedTextureNeedsNoTemporaryFile) {
+  if (!cvc::can_read_model_from_memory(".glb"))
+    GTEST_SKIP() << "libcvc built without Assimp";
+  const TempPath dir("ariadne_sandbox_no_temp");
+  write_file(dir, "a_file", "x");
+  const std::string nowhere = (dir / "a_file" / "tmp").string(); // under a file: nothing goes there
+  std::map<std::string, std::string> saved; // the variables decode_embedded_compressed reads
+  const auto set = [](const char *k, const std::string &v) {
+#ifdef _WIN32
+    _putenv_s(k, v.c_str());
+#else
+    if (v.empty())
+      unsetenv(k);
+    else
+      setenv(k, v.c_str(), 1);
+#endif
+  };
+  for (const char *k : {"TMPDIR", "TMP", "TEMP"}) {
+    const char *v = std::getenv(k);
+    saved[k] = v ? v : "";
+    set(k, nowhere);
+  }
+  cvc::app app;
+  for (const std::string &pic : {png_1x1(), kGif1x1}) {
+    const std::string bytes = glb(R"({"bufferView":3,"mimeType":"image/png"})", pic);
+    const cvc::model m = cvc::read_model_from_memory(app, bytes.data(), bytes.size(), "glb");
+    const cvc::material *mat = drawn_with(m);
+    EXPECT_TRUE(mat && mat->has_base_color_texture()); // not ASSERT: the variables go back
+    if (!mat || !mat->has_base_color_texture())
+      continue;
+    const cvc::image &tex = mat->base_color_texture;
+    EXPECT_EQ(tex.format(), cvc::image::pixel_format::RGBA);
+    EXPECT_EQ(tex.type(), cvc::image::data_type::u8);
+    if (pic == png_1x1())
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(tex.data()), 4), "\xc8\x64\x32\xff");
+  }
+  for (const auto &[k, v] : saved)
+    set(k.c_str(), v);
 }
 
 // An AVIF or HEIC picture has an ftyp box as an MP4 does; neither is a video, so neither passes
