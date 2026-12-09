@@ -7,10 +7,10 @@ have merged: PP1 (#1620), V1 (#1625), M0b (#1622), V0 (#1621) and CC1 (#1619). C
 `mesh/` and V0's `volume_filters` in `volume/`. V11a has started, and Joe added per-case FUMPE data
 packages to it (§2.4). V11b, T5b, SDK-4 and SDK-7 have merged too. **AR1 part 1 is built**
 (§5.3): arirov, its data browser and every tool window master has. On 2026-12-08 Joe moved the
-apps to their legacy repos (§9 item 2): arirov is a thin layer of documents in transfix/volrover,
-beside the legacy code until parity, and arimol will be in transfix/TexMol; libcvc keeps the
-pieces arirov needed (transfix/libcvc#1755). Part 2 gives `arigl` a `test` for its tool runs and
-mesh_lab and fe_lab a dataset source.
+apps to their legacy repos (§9 item 2): arirov is a thin layer of documents in transfix/volrover
+(transfix/volrover#54), beside the legacy code until parity, and arimol will be in
+transfix/TexMol; libcvc keeps the pieces arirov needed (transfix/libcvc#1755). Part 2 gives
+`arigl` a `test` for its tool runs and mesh_lab and fe_lab a dataset source.
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
 in volrover and texmol that we havent ported, then we need new versions of both volrover and texmol
@@ -603,13 +603,13 @@ settings as a state subtree.
   - standalone in `arigl`, `ariglx` and arigl-web, with a golden of its main window and a scripted
     run of each tool.
   *AR1 part 1, built* (ARIADNE.md §6.5, *Applications*):
-  - **Where.** transfix/volrover, beside the legacy code it replaces (§9 item 2, re-decided
-    2026-12-08), shaped like cy-pca/nicotina: `share/arirov/main.ari` with its icons
-    (`meta.icons`), a launcher `bin/arirov` that runs it in a stock `arigl` (`ariglx` with
+  - **Where.** transfix/volrover (transfix/volrover#54), beside the legacy code it replaces (§9
+    item 2, re-decided 2026-12-08), shaped like cy-pca/nicotina: `share/arirov/main.ari` with its
+    icons (`meta.icons`), a launcher `bin/arirov` that runs it in a stock `arigl` (`ariglx` with
     `--python`), and a documents-only `recipes/arirov` for cvcpkg that depends on `arigl`. Its CI
-    installs the released hosts from cvcpkg.org, so it runs once a libcvc release has this part's
-    libcvc pieces (`data-new`, `data-close`, the mesh encoder, `cvc://` loads, `python: optional:`,
-    `volume/material_classes`; transfix/libcvc#1755).
+    installs the released hosts from cvcpkg.org, so it runs once a libcvc release (4.0.15) has
+    this part's libcvc pieces (`data-new`, `data-close`, the mesh encoder, `cvc://` loads,
+    `python: optional:`, `volume/material_classes`; transfix/libcvc#1755).
   - **The document.** The File, View, Tools, Segmentation and Meshing menus, and Help through
     `contributes: menus:` (alone it is the app's own Help; mounted, it joins the shell's, SH9 and
     SH19). The main view starts empty: it shows the current volume, raycast, and each shown
@@ -871,7 +871,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | M0b | L | M0 part 2 with the molecular scene nodes | — |
 | T1b | M–L | T1 part 2 | — |
 | T2–T4, T6, J0, R, F, C | | As the TexMol plan's §8, each ending in its `mol/` component | As there |
-| AR1 arirov v1 | M | §5.3; part 1 built (transfix/volrover `share/arirov/`, its libcvc pieces transfix/libcvc#1755), part 2 `arigl test` and the lab nodes' dataset source | CC1, PP1, SDK-7, SDK-4 + open, DT1, V0, T5b |
+| AR1 arirov v1 | M | §5.3; part 1 built (transfix/volrover#54, its libcvc pieces transfix/libcvc#1755), part 2 `arigl test` and the lab nodes' dataset source | CC1, PP1, SDK-7, SDK-4 + open, DT1, V0, T5b |
 | AR2 arirov v2 | rolling | §5.3, a window per V phase | AR1 and each V phase |
 | AR3 arirov in the shell, retirement | M | §5.3 | AR2's parity, SH3, SH6, SH7, SH10 |
 | AM1 arimol v1 | M–L | §6.3 | CC1, M0b, T1b, V4, T5b, AR1's data browser |
