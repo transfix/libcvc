@@ -3909,7 +3909,8 @@ ariadne::StringEdit ImGuiBackend::input_text(const char *label, const char *key,
   m_fieldKeyboard = ImGui::IsItemActive(); // being typed into (ARIADNE_SHELL.md 4.6)
   cm.field_menu(id, buf, masked);
   const bool committed = entered || ImGui::IsItemDeactivatedAfterEdit();
-  return {buf != current, committed, buf};
+  // Enter or keypad Enter (ImGui takes both): §5.10 the form's default button presses
+  return {buf != current, committed, buf, entered};
 #else
   (void)label;
   (void)key;
