@@ -2001,6 +2001,53 @@ channel; 3b, the routing.
   registry decodes from a `std::vector`). Generators (`data-generate`) and `DataStore::put` still
   run in the shell: they are the host's code, not a reader of a stranger's bytes.
 
+**SH17d-4a: a mount's pictures decoded in its process.** 4.6's second reader: the image cache's
+decode, for every `ImageRequest` whose scope is a mount's that runs in a process of its own.
+
+- **Routing.** `ImageCache::set_decode_route(scope, route)` (`media.h`). `start_sandbox` registers
+  the mount's `SandboxDecodeRoute` for its scope (`picture_route_of`), beside the data store's
+  route; `image_cache()` is unchanged. A request whose scope is the mount's or under it (the
+  innermost route's) is still fetched in the shell, through the sandbox's checks (4.12: its own
+  directory, PNG, JPEG), then its bytes go to the route instead of the decoder. The picture keys
+  apart: its base and boxes carry "decoded by <scope>" as an owner, so the same URI shown by the
+  shell or another mount is fetched and decoded on its own, and never shares a raster with it.
+  The browser page never decodes a routed picture.
+- **One decoder, both sides.** `media::decode_picture(bytes, ask)` is what the cache ran before
+  (`decode_image_animation`, each frame downscaled with a box filter to the cache's long side,
+  2048 px), moved out of the cache. The shell runs it for its own pictures, and `ari-sandbox` for
+  a mount's, so a routed picture is the same pixels as one decoded here.
+- **What crosses.** The route offers the bytes and asks
+  `{k: picture, job, buffer, max_px, max_side, max_pixels, max_bytes}` (the cache's long side and
+  decoder caps). The process replies `{frames, delays}`, each frame a `cvc.image.v1` buffer and
+  the delays only for an animation, or `{error}` in the decoder's own words. The route refuses past
+  1 to 512 frames, delays that don't match them, and a frame of another type. It pulls each frame
+  with `sandbox_buffer_caps()` narrowed to the long side asked for and the decoder's pixel cap, and
+  what is left of the mount's memory cap. Bytes past the decoder's byte cap are refused before they
+  are offered, in `decode_image`'s words. The cache checks the answer again before it keeps it
+  (`routed_refusal`: frames present, RGBA8, within the long side and the pixel cap, delays
+  matching), so it takes no route's word for its pictures. Then it fits the boxes as for any
+  picture.
+- **Memory.** `ImageCache::routed_bytes(scope)` is what the cache keeps of the scope's pictures,
+  decoded and fitted. `measure_mounts` adds it to the mount's weighed state. With its process
+  stopped, a picture fails with "its sandbox process is not running", and is asked for again
+  after the cache's retry (30 s).
+- **Capability.** The process names `pictures` in its Hello; the route asks only one that does.
+  `decode.done` ends a picture's job as it ends a decode's.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: a PNG and an animated GIF decoded in the process come back
+    as `decode_picture` gives them here, frame for frame and delay for delay. The shell refuses
+    by name bytes no decoder takes (the decoder's words), bytes past its cap, a frame past the
+    long side asked for, a malformed header, and a frame past the memory cap's rest. The cache
+    sends a mount's scope's pictures to its process, fits them to the same raster as here, keeps
+    them apart from the same picture elsewhere, and counts them for the scope. With the process
+    gone, a picture of it fails saying so;
+  - in `ariadne_sandbox_replica_test`: a mount's `image:` widget shows a picture its process
+    decoded, and the mount's memory counts it.
+- **Left for later (SH17d-4b).** Icons decoded before any sandbox process exists (`meta.icons`, the
+  Launcher, the Apps menu), in a short-lived `ari-sandbox --decode`, and `ari` showing a picture
+  that way. SH17f's move-out gives a moved application no route yet: a later SH17d PR adds it
+  once SH17f has landed.
+
 ## 6. state_exec prerequisites: Stage M's codec part
 
 The commits below are Stage M's codec part (td 4.20, 7), extended to families. They are labelled

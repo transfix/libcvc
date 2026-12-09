@@ -146,6 +146,29 @@ FetchResult fetch_bytes(cvc::app &app, const std::string &uri, const std::string
                         const std::string &base = std::string(),
                         const std::string &scope = std::string());
 
+// What the cache decodes a picture's bytes to (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6): its long
+// side at most `max_px` (0: as it is), within the decoder's caps.
+struct PictureAsk {
+  int max_px = 2048;
+  image_decode_limits decode;
+};
+// A decoded picture: its frames (one for a still picture), each downscaled to the long side, and an
+// animation's delays (one per frame, only when there is more than one); or why there is none.
+struct PictureDecoded {
+  std::vector<cvc::image> frames;
+  std::vector<int> delays_ms;
+  std::string error;
+};
+// `size` bytes at `data` decoded as the cache decodes them (decode_image_animation, each frame
+// downscaled with a box filter): here, and in a sandbox process for a mount's pictures. Never
+// throws.
+PictureDecoded decode_picture(const void *data, std::size_t size, const PictureAsk &ask);
+// SH17d a picture's bytes decoded elsewhere (a sandboxed mount's process, sandbox_readers.h), off
+// the frame; it may block. Its answer is checked as a decode's would be (the long side, the caps,
+// the frames and their delays) before the cache keeps it.
+using PictureRoute =
+    std::function<PictureDecoded(std::shared_ptr<const std::string> bytes, const PictureAsk &ask)>;
+
 // The Runtime's cache of pictures by URI. Frame-thread API; its jobs run on the app's background
 // pool (or, in a build without threads, a step per pump()).
 class ImageCache {
@@ -185,6 +208,7 @@ public:
     long fetches = 0;           // a picture's bytes asked for (from the HTTP cache or the network)
     long decodes = 0;           // pictures decoded
     long page_decodes = 0;      // of those, the ones the page decoded (cvc-image-worker.js)
+    long routed_decodes = 0;    // of those, the ones a route decoded (set_decode_route)
     long fits = 0;              // rasters fitted (each box of each picture, each time)
     long dropped_idle = 0;      // rasters dropped for idle_seconds
     long dropped_cap = 0;       // rasters dropped for max_bytes
@@ -220,6 +244,15 @@ public:
              FetchDone done);
   void set_limits(const Limits &limits);
   const Limits &limits() const;
+
+  // SH17d (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6) the pictures of `scope`, a request whose scope
+  // is it or under it (the innermost route's), decoded by `route`, never here: still fetched and
+  // fitted here, and kept apart from any other scope's, never shared by content. A picture whose
+  // route has gone by the time it decodes fails. Null: decoded here again.
+  void set_decode_route(const std::string &scope, PictureRoute route);
+  // What the cache holds of the pictures `scope`'s route decoded (decoded pictures and fitted
+  // rasters), in bytes: what its mount's memory counts.
+  std::size_t routed_bytes(const std::string &scope) const;
 
   // The names whose rasters the cache dropped since the last call, so the caller unpublishes them
   // (Backend::drop_image).

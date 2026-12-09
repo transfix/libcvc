@@ -89,6 +89,8 @@
 #include <cvc/ariadne/data.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/image/image.h>
+#include <cvc/state/state_codec_registry.h>
+#include <cvc/state/state_volume_codec.h>
 #endif
 
 #if defined(_WIN32)
@@ -470,9 +472,17 @@ int main(int argc, char **argv) {
       if (how.empty()) {
         readers.set_tamper(nullptr);
       } else {
-        readers.set_tamper([how](const std::string &type, std::string &bytes) {
+        readers.set_tamper([how, a = &readers.app()](const std::string &type, std::string &bytes) {
           if (how == "magic" && type != "state" && type != "bytes" && !bytes.empty())
             bytes[0] = static_cast<char>(bytes[0] ^ 0x5a); // a malformed header
+          if (how == "big_picture" && type == "cvc::image") { // past the long side asked for
+            cvc::state_codec_registry codecs;
+            cvc::register_volume_geometry_codecs(*a, codecs);
+            const std::vector<unsigned char> v = codecs.encode(
+                "cvc::image", boost::any(cvc::image(4096, 1, cvc::image::pixel_format::RGBA,
+                                                    cvc::image::data_type::u8)));
+            bytes.assign(v.begin(), v.end());
+          }
           if (how == "status" && type == "state") // an output named for one of the store's keys
             bytes = se::encode_cbor(se::make_list({se::make_list(
                 {se::value_t(std::string("status")), se::value_t(std::string("forged")),

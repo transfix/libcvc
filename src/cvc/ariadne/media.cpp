@@ -581,6 +581,28 @@ EM_JS(int, cvc_image_decode_start, (const unsigned char *bytes, int len, const c
 
 } // namespace
 
+PictureDecoded decode_picture(const void *data, std::size_t size, const PictureAsk &ask) {
+  PictureDecoded out;
+  cvc::image_animation anim = cvc::decode_image_animation(data, size, ask.decode, &out.error);
+  const auto shrink = [&](const cvc::image &f) {
+    const int lng = std::max(f.width(), f.height());
+    if (lng <= ask.max_px || ask.max_px <= 0)
+      return f;
+    const double k = double(ask.max_px) / lng;
+    return f.resized(std::max(1, static_cast<int>(std::lround(f.width() * k))),
+                     std::max(1, static_cast<int>(std::lround(f.height() * k))),
+                     cvc::image::resize_filter::box);
+  };
+  out.frames.reserve(anim.frames.size());
+  for (const cvc::image &f : anim.frames)
+    out.frames.push_back(shrink(f));
+  if (out.frames.size() > 1)
+    out.delays_ms = std::move(anim.delays_ms);
+  if (!out.frames.empty())
+    out.error.clear();
+  return out;
+}
+
 // ---- the cache ----------------------------------------------------------------------------------
 
 struct ImageCache::Impl {
@@ -594,6 +616,7 @@ struct ImageCache::Impl {
     std::string error;
     double failed_at = 0.0;
     double fitted_at = 0.0; // drawing time it last fitted a box (or its fetch started)
+    std::string routed;     // SH17d the scope whose route decodes it ("": here); in its key
   };
   // One box (size, fit, shape) of a Base: the raster the widgets draw.
   struct Variant {
@@ -611,6 +634,7 @@ struct ImageCache::Impl {
     double first_asked = 0.0; // drawing time it was first asked for
     bool held = false;        // another box's raster stands in for it (image(), settle_seconds)
     std::list<std::string>::iterator lru_at; // its place in Shared::lru
+    std::string routed;                      // as its Base's
   };
 
   cvc::app &app;
@@ -633,6 +657,10 @@ struct ImageCache::Impl {
     // A build without threads: the steps to run, one per pump() (Runtime::drain, between frames).
     // Here, so a fetch's reply that comes after the cache went finds somewhere to queue.
     std::deque<std::function<void()>> steps;
+    // SH17d the routes that decode a scope's pictures (set_decode_route), by scope. Under their
+    // own lock, never held while a route runs.
+    std::mutex routes_mu;
+    std::map<std::string, PictureRoute> routes;
   };
   std::shared_ptr<Shared> sh = std::make_shared<Shared>();
   double last_sweep = 0.0;
@@ -651,12 +679,31 @@ struct ImageCache::Impl {
   // A picture is fetched as its widget's principal (net_host_access(app, scope)): one fetched
   // with a credential, or on an allowlist, of one principal is never shown to another. The
   // launcher's own principal keys as before.
-  std::string owner_of(const ImageRequest &r) const {
+  // SH17d one a route decodes (`routed`, routed_scope) is that scope's alone, whatever its URI.
+  std::string owner_of(const ImageRequest &r) const { return owner_of(r, routed_scope(r.scope)); }
+  std::string owner_of(const ImageRequest &r, const std::string &routed) const {
+    std::string owner;
     const std::string scheme = scheme_of(r.uri);
-    if (r.scope.empty() || (scheme != "http" && scheme != "https"))
-      return std::string();
-    const std::optional<NetAccess> a = net_host_access(app, r.scope);
-    return a && a->owner != cvc::net::kLocalPrincipal ? a->owner : std::string();
+    if (!r.scope.empty() && (scheme == "http" || scheme == "https"))
+      if (const std::optional<NetAccess> a = net_host_access(app, r.scope);
+          a && a->owner != cvc::net::kLocalPrincipal)
+        owner = a->owner;
+    if (!routed.empty())
+      owner += "\ndecoded by " + routed;
+    return owner;
+  }
+  // The innermost scope with a route (set_decode_route) that `scope` is or is under; "" for none.
+  std::string routed_scope(const std::string &scope) const {
+    std::lock_guard<std::mutex> lock(sh->routes_mu);
+    std::string best;
+    for (const auto &kv : sh->routes) {
+      const std::string &k = kv.first;
+      if (k.size() > best.size() &&
+          (scope == k || (scope.size() > k.size() && scope.compare(0, k.size(), k) == 0 &&
+                          scope[k.size()] == '.')))
+        best = k;
+    }
+    return best;
   }
   static std::string base_key(const ImageRequest &r, const std::string &owner) {
     return r.uri + '\n' + r.auth + (owner.empty() ? std::string() : '\n' + owner);
@@ -754,19 +801,22 @@ struct ImageCache::Impl {
   // first. Off the frame: on the app's background pool. Without threads, as a step of its own
   // (pump), so pictures that come in together decode one a frame; in a browser, the page decodes
   // the ones it can (page_decode) off its thread, and only their fit is a step.
+  // `routed`: the scope whose route decodes it (SH17d), "" for here.
   static void decode_into(const std::shared_ptr<Shared> &s, const std::shared_ptr<Base> &b,
-                          const std::shared_ptr<Variant> &v, FetchResult fr, const Limits &lim) {
+                          const std::shared_ptr<Variant> &v, FetchResult fr, const Limits &lim,
+                          const std::string &routed) {
     if (kThreaded) {
-      decode_now(s, b, v, std::move(fr), lim);
+      decode_now(s, b, v, std::move(fr), lim, routed);
       return;
     }
 #ifdef CVC_MEDIA_PAGE_DECODE
-    if (fr.ok && page_decode(s, b, v, fr, lim))
+    if (fr.ok && routed.empty() && page_decode(s, b, v, fr, lim))
       return;
 #endif
     auto reply = std::make_shared<FetchResult>(std::move(fr));
     std::lock_guard<std::mutex> lock(s->mu);
-    s->steps.push_back([s, b, v, reply, lim] { decode_now(s, b, v, std::move(*reply), lim); });
+    s->steps.push_back(
+        [s, b, v, reply, lim, routed] { decode_now(s, b, v, std::move(*reply), lim, routed); });
   }
 
 #ifdef CVC_MEDIA_PAGE_DECODE
@@ -806,8 +856,9 @@ struct ImageCache::Impl {
         return;
       }
       auto reply = std::make_shared<FetchResult>(std::move(fr));
-      s->steps.push_back(
-          [s = s, b = b, v = v, reply, lim = lim] { decode_now(s, b, v, std::move(*reply), lim); });
+      s->steps.push_back([s = s, b = b, v = v, reply, lim = lim] {
+        decode_now(s, b, v, std::move(*reply), lim, std::string());
+      });
     }
   };
 
@@ -852,35 +903,99 @@ struct ImageCache::Impl {
   }
 #endif
 
-  // The bytes decoded with stb (or libwebp, ImageMagick), downscaled to the cache's cap, then
-  // published (publish). Off the frame.
+  // The bytes decoded with stb (or libwebp, ImageMagick), downscaled to the cache's cap
+  // (decode_picture), or by `routed`'s route (SH17d), then published (publish). Off the frame.
   static void decode_now(const std::shared_ptr<Shared> &s, const std::shared_ptr<Base> &b,
-                         const std::shared_ptr<Variant> &v, FetchResult fr, const Limits &lim) {
+                         const std::shared_ptr<Variant> &v, FetchResult fr, const Limits &lim,
+                         const std::string &routed) {
     cvc::image img;
     std::vector<cvc::image> frames;
     std::vector<int> delays;
     std::string why = fr.error;
     if (fr.ok) {
-      cvc::image_animation anim =
-          cvc::decode_image_animation(fr.bytes.data(), fr.bytes.size(), lim.decode, &why);
-      const auto shrink = [&](const cvc::image &f) {
-        const int lng = std::max(f.width(), f.height());
-        if (lng <= lim.max_image_px || lim.max_image_px <= 0)
-          return f;
-        const double k = double(lim.max_image_px) / lng;
-        return f.resized(std::max(1, static_cast<int>(std::lround(f.width() * k))),
-                         std::max(1, static_cast<int>(std::lround(f.height() * k))),
-                         cvc::image::resize_filter::box);
-      };
-      if (!anim.frames.empty())
-        img = shrink(anim.frames.front());
-      if (anim.frames.size() > 1) {
-        for (const cvc::image &f : anim.frames)
-          frames.push_back(shrink(f));
-        delays = anim.delays_ms;
+      const PictureAsk ask{lim.max_image_px, lim.decode};
+      PictureDecoded d =
+          routed.empty()
+              ? decode_picture(fr.bytes.data(), fr.bytes.size(), ask)
+              : decode_routed(s, routed, std::make_shared<const std::string>(std::move(fr.bytes)),
+                              ask);
+      why = std::move(d.error);
+      if (!d.frames.empty())
+        img = d.frames.front();
+      if (d.frames.size() > 1) {
+        frames = std::move(d.frames);
+        delays = std::move(d.delays_ms);
       }
     }
     publish(s, b, v, std::move(img), std::move(frames), std::move(delays), std::move(why), fr.ok);
+  }
+
+  // SH17d a picture `routed`'s route decoded, checked as decode_picture's answer would hold before
+  // it is kept: the route is a mount's process, whose word the shell does not take.
+  static PictureDecoded decode_routed(const std::shared_ptr<Shared> &s, const std::string &routed,
+                                      std::shared_ptr<const std::string> bytes,
+                                      const PictureAsk &ask) {
+    PictureRoute route;
+    {
+      std::lock_guard<std::mutex> lock(s->routes_mu);
+      if (const auto it = s->routes.find(routed); it != s->routes.end())
+        route = it->second;
+    }
+    PictureDecoded d;
+    if (!route) {
+      d.error = "no route decodes its pictures (" + routed + ")";
+      return d;
+    }
+    try {
+      d = route(std::move(bytes), ask);
+    } catch (const std::exception &e) {
+      d = PictureDecoded{};
+      d.error = e.what();
+    }
+    if (d.error.empty())
+      d.error = routed_refusal(d, ask);
+    if (!d.error.empty()) {
+      d.frames.clear();
+      d.delays_ms.clear();
+      return d;
+    }
+    std::lock_guard<std::mutex> lock(s->mu);
+    ++s->counts.routed_decodes;
+    return d;
+  }
+
+  // Why a route's answer is not one decode_picture could have given: "" when it is.
+  static std::string routed_refusal(const PictureDecoded &d, const PictureAsk &ask) {
+    constexpr std::size_t kMaxFrames = 512; // decode_image_animation's
+    if (d.frames.empty())
+      return "its decoder sent no picture";
+    if (d.frames.size() > kMaxFrames)
+      return "its decoder sent " + std::to_string(d.frames.size()) + " frames, past the " +
+             std::to_string(kMaxFrames) + " a picture may have";
+    if (d.frames.size() > 1 && d.delays_ms.size() != d.frames.size())
+      return "its decoder sent " + std::to_string(d.frames.size()) + " frames with " +
+             std::to_string(d.delays_ms.size()) + " delays";
+    for (const int ms : d.delays_ms)
+      if (ms < 0)
+        return "its decoder sent a frame shown for " + std::to_string(ms) + " ms";
+    const int side =
+        ask.max_px > 0 ? std::min(ask.max_px, ask.decode.max_side) : ask.decode.max_side;
+    for (const cvc::image &f : d.frames) {
+      if (f.empty())
+        return "its decoder sent a picture with no pixels";
+      if (f.format() != cvc::image::pixel_format::RGBA || f.type() != cvc::image::data_type::u8)
+        return "its decoder sent a picture that is not RGBA8";
+      if (std::max(f.width(), f.height()) > side)
+        return "its decoder sent a picture " + std::to_string(f.width()) + " x " +
+               std::to_string(f.height()) + ", past the " + std::to_string(side) +
+               " px a side it was asked for";
+      if (static_cast<std::size_t>(f.width()) * static_cast<std::size_t>(f.height()) >
+          ask.decode.max_pixels)
+        return "its decoder sent a picture of " +
+               std::to_string(static_cast<std::size_t>(f.width()) * f.height()) +
+               " pixels, past the " + std::to_string(ask.decode.max_pixels) + " it may have";
+    }
+    return std::string();
   }
 
   // A decoded picture (`img`, its `frames` and `delays` when animated) kept for its base, and
@@ -940,7 +1055,9 @@ struct ImageCache::Impl {
   void start_base(const std::shared_ptr<Base> &b, const std::shared_ptr<Variant> &v) {
     std::shared_ptr<Shared> s = sh;
     const Limits lim = limits;
-    FetchDone done = [s, b, v, lim](FetchResult fr) { decode_into(s, b, v, std::move(fr), lim); };
+    FetchDone done = [s, b, v, lim, routed = v->routed](FetchResult fr) {
+      decode_into(s, b, v, std::move(fr), lim, routed);
+    };
     if (sandbox_refuses(app, v->req.scope, v->req.uri, base_dir, done, /*notify=*/true))
       return;
     if (fetcher) {
@@ -1065,6 +1182,29 @@ void ImageCache::fetch(const std::string &uri, const std::string &auth, const st
   });
 }
 void ImageCache::set_limits(const Limits &limits) { m_->limits = limits; }
+
+void ImageCache::set_decode_route(const std::string &scope, PictureRoute route) {
+  std::lock_guard<std::mutex> lock(m_->sh->routes_mu);
+  if (route)
+    m_->sh->routes[scope] = std::move(route);
+  else
+    m_->sh->routes.erase(scope);
+}
+
+std::size_t ImageCache::routed_bytes(const std::string &scope) const {
+  if (scope.empty())
+    return 0;
+  std::lock_guard<std::mutex> lock(m_->sh->mu);
+  std::size_t n = 0;
+  for (const auto &kv : m_->sh->bases)
+    if (kv.second->routed == scope)
+      n += Impl::size_of(kv.second->decoded, kv.second->frames);
+  for (const auto &kv : m_->sh->variants)
+    if (kv.second->routed == scope)
+      n += Impl::size_of(kv.second->image, kv.second->animation ? kv.second->animation->frames
+                                                                : std::vector<cvc::image>{});
+  return n;
+}
 const ImageCache::Limits &ImageCache::limits() const { return m_->limits; }
 
 void ImageCache::pump() {
@@ -1086,7 +1226,8 @@ ImageView ImageCache::image(const ImageRequest &req) {
     m.clock += std::min(std::max(0.0, wall - m.last_request), Impl::kMaxStep);
   m.last_request = wall;
   const double now = m.clock; // drawing time (Impl::clock)
-  const std::string owner = m.owner_of(req);
+  const std::string routed = m.routed_scope(req.scope); // SH17d decoded by its route
+  const std::string owner = m.owner_of(req, routed);
   const std::string vkey = Impl::variant_key(req, owner);
   const std::string bkey = Impl::base_key(req, owner);
   std::shared_ptr<Impl::Variant> v;
@@ -1107,6 +1248,7 @@ ImageView ImageCache::image(const ImageRequest &req) {
       slot->req = req;
       slot->name = "media:" + hex64(fnv1a(vkey));
       slot->first_asked = now;
+      slot->routed = routed;
       m.sh->lru.push_front(vkey);
       slot->lru_at = m.sh->lru.begin();
     } else if (slot->lru_at != m.sh->lru.begin()) {
@@ -1115,8 +1257,10 @@ ImageView ImageCache::image(const ImageRequest &req) {
     v = slot;
     v->last_used = now;
     auto &bslot = m.sh->bases[bkey];
-    if (!bslot)
+    if (!bslot) {
       bslot = std::make_shared<Impl::Base>();
+      bslot->routed = routed;
+    }
     b = bslot;
     // A failure is asked again after retry_seconds, of the wall (the jobs stamp failed_at with it).
     if (v->status == Status::Failed && wall - v->failed_at > m.limits.retry_seconds) {
@@ -1124,6 +1268,7 @@ ImageView ImageCache::image(const ImageRequest &req) {
       v->error.clear();
       if (b->status == Status::Failed) {
         *b = Impl::Base{};
+        b->routed = routed;
       }
     }
     // A new box of a picture another box of it shows (a view laid out at other widths for its

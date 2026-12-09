@@ -1252,6 +1252,10 @@ void register_volume_geometry_codecs(app &ctx, state_codec_registry &registry) {
                           "cvc.height_field.v1");
 }
 
+image image_from_codec(const std::vector<unsigned char> &bytes) {
+  return boost::any_cast<image>(decode_image(bytes));
+}
+
 buffer_caps sandbox_buffer_caps() {
   buffer_caps c;
   c.max_vertices = std::uint64_t{16} << 20;

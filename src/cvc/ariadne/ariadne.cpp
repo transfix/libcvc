@@ -9291,11 +9291,13 @@ std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
   std::string why;
   slot.process = sandboxes_->start(slot.as, &why);
   slot.responding = true;
-  // SH17d what it binds is decoded in its process: the store sends its scope's requests there.
+  // SH17d what it binds is decoded in its process: the store sends its scope's requests there, and
+  // the image cache its widgets' pictures.
   if (!slot.decodes) {
     slot.decodes = std::make_shared<SandboxDecodeRoute>();
-    DataStore::of(app)->set_decode_route(resolve_bind(slot.parent_scope, "includes." + slot.as),
-                                         SandboxDecodeRoute::route_of(slot.decodes));
+    const std::string scope = resolve_bind(slot.parent_scope, "includes." + slot.as);
+    DataStore::of(app)->set_decode_route(scope, SandboxDecodeRoute::route_of(slot.decodes));
+    image_cache().set_decode_route(scope, SandboxDecodeRoute::picture_route_of(slot.decodes));
   }
   slot.decodes->set_process(slot.process);
   return slot.process ? std::string() : why;
@@ -11777,7 +11779,8 @@ void Runtime::Impl::measure_mounts() {
     // memory they hold as much as their heap is. Weighed once a second, and at most
     // kSandboxStateNodes nodes of it: past that it is over any cap (sandbox.h). SH17d adds the
     // buffers its process put there (the write gate's ledger: names and values weigh, data not),
-    // and what its process decoded for the data store.
+    // what its process decoded for the data store, and what the image cache keeps of the pictures
+    // its process decoded.
     if (mount_state_weighed_at_ < 0.0 || frame_t - mount_state_weighed_at_ >= 1.0 ||
         frame_t < mount_state_weighed_at_) {
       mount_state_weighed_at_ = frame_t;
@@ -11786,7 +11789,8 @@ void Runtime::Impl::measure_mounts() {
         if (slot.account && sandboxed_principal(slot.principal))
           mount_state_bytes_[sub] = sandbox_state_bytes(app, sub, slot.budget.memory) +
                                     (slot.replica ? slot.replica->gate().data_bytes() : 0) +
-                                    (slot.decodes ? slot.decodes->held_bytes() : 0);
+                                    (slot.decodes ? slot.decodes->held_bytes() : 0) +
+                                    (images ? images->routed_bytes(sub) : 0);
     }
     for (const auto &[sub, slot] : mount_slots_) // SH17c what their processes' programs hold
       if (slot.link)
