@@ -633,8 +633,8 @@ TEST(CallRoomsTest, AnEmptyKeySetRefusesEveryToken) {
 
 // device-sign-challenge's bytes (relay_links.h, cy-pca/txwtf CALLS_AND_GUESTS.md §1): the label, a
 // NUL, the instance's URL, a NUL and the challenge, signed with the device's key for that URL. The
-// vector below is the one TX.WTF's C1a test checks too (cy-pca/txwtf#61): device seed the bytes
-// 0x41 to 0x60 (libcvc derives the key for the URL from it; TX.WTF needs only the key).
+// vector below is libcvc's (device seed the bytes 0x41 to 0x60, from which libcvc derives the key
+// for the URL); TX.WTF's own (cy-pca/txwtf#61) is checked against the same bytes after it.
 TEST(CallRoomsTest, AGuestChallengeIsSignedOverItsInstancesUrl) {
   const std::string m = rc::guest_challenge_message("https://tx.test", "ch4llenge");
   EXPECT_EQ(m, std::string("txwtf-guest-v1\0https://tx.test\0ch4llenge", 40));
@@ -660,6 +660,24 @@ TEST(CallRoomsTest, AGuestChallengeIsSignedOverItsInstancesUrl) {
       unb64(g.key), rc::guest_challenge_message("https://other.test", challenge),
       unb64(g.signature)))
       << "another instance's";
+  // TX.WTF's side of the same vector (cy-pca/txwtf#61, C1a's test_the_shared_signature_vector),
+  // signed there with the raw Ed25519 seed 0x21..0x40: the same message, byte for byte, and its key
+  // and signature verify over the message built here.
+  std::string hex;
+  for (const unsigned char ch : rc::guest_challenge_message(url, challenge)) {
+    static constexpr char digits[] = "0123456789abcdef";
+    hex.push_back(digits[ch >> 4]);
+    hex.push_back(digits[ch & 15]);
+  }
+  EXPECT_EQ(hex, "74787774662d67756573742d76310068747470733a2f2f74787774662e7465"
+                 "73740041414543417751464267634943516f4c4441304f4478415245684d55"
+                 "4652595847426b6147787764486838");
+  EXPECT_TRUE(cvc::verify_device_proof(
+      unb64("5_FioQvsVZr-oZXk3OhLaVaNXSywlj60RsBoXisX8vA"),
+      rc::guest_challenge_message(url, challenge),
+      unb64("BlEWqqBK-"
+            "bTYVXvaiJFHFEoauUD7Ejx4PjTYVxFg8mA9t27LS4H7v3SqHWoV9vbmjAXptXZNTWx9Ea2wWAyaBg")))
+      << "TX.WTF's signature over libcvc's bytes";
   // Nothing with a NUL in it is signed: the message's fields are NUL-separated.
   EXPECT_TRUE(rc::sign_guest_challenge(seed, url, std::string("a\0b", 3)).key.empty());
   EXPECT_TRUE(
