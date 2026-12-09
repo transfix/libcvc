@@ -25,11 +25,11 @@
 // Each model asset (cvc/world/model_assets.h) is read once into a LOD ladder in the world frame:
 // rung k is the asset's LOD k glb (read with the app's model handlers, merged, turned from glTF's
 // +Y up to the world's +Z up by model_to_world) with its base-colour texture, and its switch error
-// the asset's world_error_m. Every placed copy is a LodGraphicsNode posed by its instance's
-// transform, whose rungs draw from the first copy's VTK arrays and texture
-// (GeometryNode::shareArraysFrom, shareTexture), so a hundred palms hold one palm's buffers; each
-// chooses its own rung from its distance (LodGraphicsNode::select), so only the copies near the
-// camera draw at full resolution.
+// the asset's world_error_m. A world's copies of an asset are one model_batch: each copy chooses
+// its own rung from its distance, as a LodGraphicsNode would, so only the copies near the camera
+// draw at full resolution; and the copies at a rung are drawn together, as one mesh of them posed,
+// so a town of fifty models is a draw per asset and rung in use, not fifty (each its own draw, and
+// in the shadows' too, they held a browser's frame to 30 fps).
 
 #ifndef CVC_GL_ARIADNE_WORLD_MODELS_H
 #define CVC_GL_ARIADNE_WORLD_MODELS_H
@@ -44,10 +44,12 @@
 
 namespace cvc {
 class app;
+namespace lod {
+struct view_params;
+}
 namespace gl {
 class GeometryNode;
 class GraphicsNode;
-class LodGraphicsNode;
 namespace ariadne {
 
 // One asset, ready to draw.
@@ -55,8 +57,6 @@ struct model_mesh {
   std::string name;
   cvc::lod::mesh_pyramid pyr;       // rungs in the world frame, world_error_m from the asset
   std::vector<cvc::image> textures; // per rung: its base colour (empty: none)
-  // Per rung, the first node drawing it: the others share its arrays and texture. Frame thread.
-  std::vector<std::weak_ptr<GeometryNode>> donors;
 };
 
 // A mesh in glTF's frame (+Y up, front +Z) turned into the world's (+Z up, front +Y), points and
@@ -74,12 +74,56 @@ std::shared_ptr<model_mesh> load_model_mesh(cvc::app &app, const cvc::world::mod
 // The row-major 4x4 transform of an instance: scale, yaw about +Z, then translate.
 void model_instance_matrix(const cvc::world::generated_world::model_instance &m, double out[16]);
 
-// An instance as a LOD ladder under `parent`, hidden, posed by its transform, its rungs' errors
-// scaled with it, drawing from `mesh`'s shared arrays and textures. `soft` is the world's look.
-// Frame thread.
-std::shared_ptr<LodGraphicsNode>
-make_model_instance(GraphicsNode &parent, const std::string &name, model_mesh &mesh,
-                    const cvc::world::generated_world::model_instance &m, bool soft);
+// A world's copies of one asset, drawn: a group under its parent holding a GeometryNode per rung
+// in use (<name>_lod<k>), each the copies whose choice is that rung, posed by their transforms and
+// merged into one mesh with the rung's texture. Each copy chooses its rung as a LodGraphicsNode
+// posed by its transform would (its rungs' errors scaled with it, the same hysteresis); a rung's
+// mesh is made again only when a copy comes to it or leaves it. Frame thread.
+class model_batch {
+public:
+  // The group <name> under `parent`, hidden, holding nothing yet. `soft` is the world's look.
+  model_batch(GraphicsNode &parent, const std::string &name, std::shared_ptr<model_mesh> mesh,
+              bool soft);
+  ~model_batch();
+  model_batch(const model_batch &) = delete;
+  model_batch &operator=(const model_batch &) = delete;
+
+  // A copy, at rung 0 until it first chooses (select).
+  void add(const cvc::world::generated_world::model_instance &m);
+  // Each copy's rung for `view`, then the rungs whose copies changed made again (settle). Returns
+  // how many copies changed rung.
+  int select(const cvc::lod::view_params &view);
+  // The rungs whose copies changed made again: drawn as they are now (rung 0 for a copy that has
+  // not chosen yet). Returns how many rung meshes were made or removed.
+  int settle();
+
+  // Its group (null once the scene let it go): what is shown, hidden and retired.
+  std::shared_ptr<GraphicsNode> group() const;
+  const std::string &name() const { return _name; }
+  std::size_t size() const { return _copies.size(); }
+  // Copy i's rung: its last choice, 0 before one.
+  int rung_of(std::size_t i) const;
+  // Rung k's node, null while no copy draws at it.
+  std::shared_ptr<GeometryNode> rung_node(int k) const;
+  const model_mesh &mesh() const { return *_mesh; }
+
+private:
+  struct copy {
+    double matrix[16];          // row-major: the instance's transform (model_instance_matrix)
+    std::vector<double> errors; // the asset's rungs' errors, scaled with the copy
+    int current = -1;           // its choice (-1: none yet, drawn at rung 0)
+  };
+  void make_rung(int k);
+
+  std::weak_ptr<GraphicsNode> _group;
+  std::string _name;
+  std::shared_ptr<model_mesh> _mesh;
+  bool _soft = true;
+  double _box[6] = {0, 0, 0, 0, 0, 0}; // rung 0's extent, xmin xmax ymin ymax zmin zmax
+  std::vector<copy> _copies;
+  std::vector<std::weak_ptr<GeometryNode>> _rungs; // per rung: its node, while copies draw at it
+  std::vector<char> _dirty;                        // per rung: its copies changed
+};
 
 } // namespace ariadne
 } // namespace gl

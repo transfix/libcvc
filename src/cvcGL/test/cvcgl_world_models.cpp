@@ -26,11 +26,14 @@
 //     normals, and an instance's matrix scales, yaws and translates;
 //   * an asset's LODs read from its glbs into one ladder, with the sidecar's errors, cached on
 //     the app by file; a missing coarse rung ends the ladder, a missing LOD 0 is an error;
-//   * every placed copy is a LodGraphicsNode on that ladder whose rungs draw from the first copy's
-//     arrays, its errors scaled with it, choosing its rung by its own distance.
+//   * a world's copies of an asset are a model_batch: each chooses its rung by its own distance,
+//     its errors scaled with it, as a ladder posed where it is would; the copies at a rung are one
+//     mesh of them posed, made again only when a copy comes or goes, and none at a rung is no node.
 //
 // Headless: a bare scene graph, nothing rendered. NOT assert() (Release builds drop it).
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -39,7 +42,6 @@
 #include <cvc/ariadne/world_model_packages.h>
 #include <cvc/core/app.h>
 #include <cvc/gl/GeometryNode.h>
-#include <cvc/gl/LodGraphicsNode.h>
 #include <cvc/gl/SceneGraph.h>
 #include <cvc/gl/ariadne/world_models.h>
 #include <cvc/lod/select.h>
@@ -54,7 +56,6 @@
 #include <vtkRenderer.h>
 
 namespace fs = std::filesystem;
-using cvc::gl::LodGraphicsNode;
 using cvc::gl::SceneGraph;
 namespace gla = cvc::gl::ariadne;
 
@@ -185,7 +186,7 @@ void test_loading(cvc::app &app) {
   CHECK(mesh->pyr.rungs.size() == 2);
   CHECK(mesh->pyr.world_error_m.size() == 2);
   CHECK(mesh->pyr.world_error_m[0] == 0.0 && mesh->pyr.world_error_m[1] == 0.5);
-  CHECK(mesh->donors.size() == 2 && mesh->textures.size() == 2);
+  CHECK(mesh->textures.size() == 2);
   if (mesh->pyr.rungs.size() == 2) {
     CHECK(mesh->pyr.rungs[0].num_tris() == 12);
     CHECK(mesh->pyr.rungs[1].num_tris() == 2);
@@ -212,8 +213,25 @@ void test_loading(cvc::app &app) {
   fs::remove_all(d1, ec);
 }
 
-void test_instances(cvc::app &app) {
-  std::printf("instances\n");
+// The copies a rung mesh draws: each `per` points of it, their centres.
+std::vector<std::array<double, 3>> copy_centres(const cvc::gl::GeometryNode *n, std::size_t per) {
+  std::vector<std::array<double, 3>> out;
+  const cvc::geometry *g = n ? n->getGeometry() : nullptr;
+  if (!g || per == 0)
+    return out;
+  const auto &pts = g->const_points();
+  for (std::size_t c = 0; (c + 1) * per <= pts.size(); ++c) {
+    std::array<double, 3> m{0.0, 0.0, 0.0};
+    for (std::size_t k = 0; k < per; ++k)
+      for (int a = 0; a < 3; ++a)
+        m[a] += pts[c * per + k][a] / double(per);
+    out.push_back(m);
+  }
+  return out;
+}
+
+void test_batches(cvc::app &app) {
+  std::printf("batches\n");
   const fs::path d = box_asset("inst");
   const cvc::world::model_asset a = cvc::world::read_model_asset((d / "Box.asset.json").string());
   std::shared_ptr<gla::model_mesh> mesh = gla::load_model_mesh(app, a);
@@ -221,36 +239,89 @@ void test_instances(cvc::app &app) {
     std::printf("  SKIP: the asset did not read\n");
     return;
   }
+  const std::size_t per0 = mesh->pyr.rungs[0].const_points().size(),
+                    per1 = mesh->pyr.rungs[1].const_points().size();
   vtkNew<vtkRenderer> ren;
   SceneGraph sg(app, "models");
   sg.setRenderer(ren);
   auto group = sg.addGraphics("group");
-  cvc::world::generated_world::model_instance m1, m2;
-  m1.x = 100.0;
-  m2.x = -5000.0; // far enough that its coarser rung is under the pixel budget from m1
-  m2.scale = 3.0;
-  std::shared_ptr<LodGraphicsNode> n1 = gla::make_model_instance(*group, "m1", *mesh, m1, true);
-  std::shared_ptr<LodGraphicsNode> n2 = gla::make_model_instance(*group, "m2", *mesh, m2, true);
-  CHECK(n1 && n2);
-  if (!n1 || !n2)
-    return;
-  CHECK(!n1->isVisible() && !n2->isVisible()); // hidden until the world swaps in
-  CHECK(n1->rungCount() == 2 && n2->rungCount() == 2);
-  CHECK(n1->rungError(1) == 0.5);
-  CHECK(std::fabs(n2->rungError(1) - 1.5) < 1e-12); // three times the size, three times the error
-  // The second copy draws from the first's arrays, rung by rung.
-  CHECK(n2->rung(0)->sharesArrays() && n2->rung(1)->sharesArrays());
-  CHECK(mesh->donors[0].lock() == n1->rung(0));
-  // Posed: its world bounds are around its place.
-  const cvc::bounding_box bb = n1->getWorldBoundingBox();
-  CHECK(bb.minx > 98.0 && bb.maxx < 102.0);
-  // Each chooses by its own distance: near m1, m1 draws LOD 0 and m2 (5 km off) its coarser rung.
-  n1->setVisible(true);
-  n2->setVisible(true);
-  const cvc::lod::view_params near1 = view_at(100.0, -2.0, 1.0);
-  CHECK(n1->select(near1) == 0);
-  CHECK(n2->select(near1) == 1);
-  CHECK(n1->select(view_at(100.0, -20000.0, 1.0)) == 1); // far: the coarser rung
+  // From an eye at the origin, a rung of error e is affordable past switch_radius_m(e): a copy
+  // of scale 1 two such radii off draws its coarser rung, one of scale 3 (three times the error)
+  // its finest.
+  const cvc::lod::view_params origin = view_at(0.0, 0.0, 0.5);
+  const double r1 = cvc::lod::switch_radius_m(0.5, origin);
+  CHECK(r1 > 1.0);
+  cvc::world::generated_world::model_instance small, big, near;
+  small.x = 2.0 * r1;
+  big.y = 2.0 * r1;
+  big.scale = 3.0;
+  big.yaw = 0.5 * 3.14159265358979323846;
+  near.x = 2.0;
+  near.y = 2.0;
+  gla::model_batch b(*group, "box", mesh, true);
+  std::shared_ptr<cvc::gl::GraphicsNode> g = b.group();
+  CHECK(g && !g->isVisible()); // hidden until the world swaps in
+  b.add(small);
+  b.add(big);
+  b.add(near);
+  CHECK(b.size() == 3);
+  // Before a choice every copy is at rung 0, as a ladder is: one mesh of all three.
+  CHECK(b.settle() == 1);
+  CHECK(b.rung_node(0) && !b.rung_node(1));
+  if (auto n0 = b.rung_node(0)) {
+    CHECK(n0->getGeometry()->num_tris() == 3 * mesh->pyr.rungs[0].num_tris());
+    const auto c = copy_centres(n0.get(), per0);
+    CHECK(c.size() == 3 && std::fabs(c[0][0] - 2.0 * r1) < 1.0 &&
+          std::fabs(c[1][1] - 2.0 * r1) < 2.0);
+  }
+  CHECK(group->getGraphicsChildren().size() == 1 && g->getGraphicsChildren().size() == 1);
+  g->setVisible(true);
+  // Each by its own distance and size: the small one far off coarser, the big one and the near one
+  // at full detail; one copy changed rung, so both rungs are made, a mesh each.
+  CHECK(b.select(origin) == 1);
+  CHECK(b.rung_of(0) == 1 && b.rung_of(1) == 0 && b.rung_of(2) == 0);
+  std::shared_ptr<cvc::gl::GeometryNode> n0 = b.rung_node(0), n1 = b.rung_node(1);
+  CHECK(n0 && n1);
+  if (n0 && n1) {
+    CHECK(n0->getGeometry()->num_tris() == 2 * mesh->pyr.rungs[0].num_tris());
+    CHECK(n1->getGeometry()->num_tris() == mesh->pyr.rungs[1].num_tris());
+    const auto c1 = copy_centres(n1.get(), per1);
+    CHECK(c1.size() == 1 && std::fabs(c1[0][0] - 2.0 * r1) < 1.0 && std::fabs(c1[0][1]) < 1.0);
+    // The big one posed: three times the box, turned, at its place; its normals unit.
+    const cvc::geometry *g0 = n0->getGeometry();
+    double lo = 1e30, hi = -1e30;
+    for (std::size_t i = 0; i < per0; ++i) {
+      lo = std::min(lo, g0->const_points()[i][2]);
+      hi = std::max(hi, g0->const_points()[i][2]);
+    }
+    CHECK(std::fabs(hi - lo - 3.0) < 1e-6); // scale 3: three metres tall
+    bool unit = g0->const_normals().size() == g0->const_points().size();
+    for (const auto &nv : g0->const_normals())
+      unit = unit && std::fabs(nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2] - 1.0) < 1e-9;
+    CHECK(unit);
+  }
+  // Nothing changed: no mesh made again.
+  const cvc::geometry *before = n0 ? n0->getGeometry() : nullptr;
+  CHECK(b.select(origin) == 0);
+  CHECK(b.rung_node(0) == n0 && (!n0 || n0->getGeometry() == before));
+  // Far off, all three coarser: rung 0 has no node, rung 1 all three.
+  CHECK(b.select(view_at(0.0, -1.0e7, 0.5)) == 2);
+  CHECK(!b.rung_node(0) && b.rung_node(1));
+  if (auto m1 = b.rung_node(1))
+    CHECK(m1->getGeometry()->num_tris() == 3 * mesh->pyr.rungs[1].num_tris());
+  CHECK(g->getGraphicsChildren().size() == 1);
+
+  // A batch under a moved group measures its copies where the group puts them: a copy at its
+  // origin, the group 100 km east, is near an eye there and far from one at the origin.
+  auto moved = sg.addGraphics("moved");
+  const double east[16] = {1, 0, 0, 1.0e5, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  moved->setTransform(east);
+  gla::model_batch e(*moved, "box", mesh, true);
+  e.add(cvc::world::generated_world::model_instance{});
+  e.select(view_at(1.0e5, -2.0, 1.0));
+  CHECK(e.rung_of(0) == 0);
+  e.select(view_at(0.0, -2.0, 1.0));
+  CHECK(e.rung_of(0) == 1);
   std::error_code ec;
   fs::remove_all(d, ec);
 }
@@ -312,7 +383,7 @@ int main() {
   cvc::app app;
   test_frames(app);
   test_loading(app);
-  test_instances(app);
+  test_batches(app);
   test_fetched(app);
   std::printf("%s: cvcgl_world_models (%d check%s failed)\n", g_failures == 0 ? "PASS" : "FAIL",
               g_failures, g_failures == 1 ? "" : "s");

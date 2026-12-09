@@ -3081,7 +3081,9 @@ scene:
       with rally points; `colors: spawn` keeps the spawn's). Without rally points each vehicle's
       goal is its own, held as well.
     - Its keys are `vehicles.fleets.<fleet>.*`: `count`, `placed`, `arrived`, `teams`, `seed` and
-      `status`, and `rally.count` with `rally.<t>.x`, `.y` and `.color`. Writing a rally point's
+      `status`; `ids`, its vehicles' entity ids in member order joined by `,` (a vehicle's node is
+      `vehicle_<id>`, and an id is not its place once the fleet has shrunk and grown again); and
+      `rally.count` with `rally.<t>.x`, `.y` and `.color`. Writing a rally point's
       `x` and `y` moves its team (held to the grid). A change of `restart.request` lays the fleet
       out again from its seed, every vehicle back at its start; `reseed.request` from the next
       seed. `size` (the entry's `count:` to start) is how many it has: writing it adds vehicles

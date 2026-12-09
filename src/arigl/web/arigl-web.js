@@ -1,8 +1,10 @@
 // arigl-web.js — the arigl-web page's loader (arigl-web.html, which documents the config): read
 // the config, resolve ?src= against the page, then start arigl.js on arigl.wasm with the command
 // line `arigl run <config flags> <src URL> <document args>`. arigl fetches the document and the
-// files it imports (cvc/ariadne/web_document.h) and calls back: Module.ariadneRunning when the
-// document is loaded, Module.ariadneWarning(text) for each warning while it runs (shown in the
+// files it imports (cvc/ariadne/web_document.h) and calls back: Module.ariadneLoading(text) for
+// each step of the load (the loading screen's status, cvc/ariadne/web_loading.h),
+// Module.ariadneRunning when the document is loaded and its first frame drawn,
+// Module.ariadneWarning(text) for each warning while it runs (shown in the
 // corner for a few seconds; a click dismisses it), Module.ariadneExit(status) when it stops. A
 // failure shows the error screen with everything arigl printed.
 //
@@ -396,7 +398,15 @@
       setStatus: t => { if (t && !failed) status(t); },
       preRun: [() => { for (const [k, v] of Object.entries(env)) ENV[k] = String(v); }],
       onRuntimeInitialized() { status('Loading ' + srcUrl.pathname + '…'); },
-      // The document is loaded (cvc/ariadne/web_document.h): take the loading screen down.
+      // While the document loads (cvc/ariadne/web_loading.h): the step it is on. A document loaded
+      // in place of a running one brings the loading screen back until it runs.
+      ariadneLoading(text) {
+        if (failed) return;
+        overlay.classList.remove('hidden');
+        status(text);
+      },
+      // The document is loaded and its first frame drawn (cvc/ariadne/web_document.h): take the
+      // loading screen down.
       ariadneRunning() {
         if (failed) return;
         state.state = 'running';
