@@ -2342,6 +2342,30 @@ struct Runtime::Impl {
   // that becomes maximized comes to the front.
   std::set<std::string> maximized_shown, maximized_now;
   void autofocus(const Widget &inst, const std::string *key); // key: a repeat instance's
+  // §5.10 Enter in a form. Each window and group open on the walk, innermost last. Enter in a
+  // one-line text field marks the innermost one; its first `default: true` button, drawn before or
+  // after the field, then presses. One with none passes the Enter out to the group around it, up
+  // to a window, a mount or the root, where an unclaimed Enter ends.
+  struct EnterScope {
+    bool boundary = false;    // a window, a mount or the root: an Enter goes no further out
+    bool dis = false;         // it, or something around it, is disabled
+    bool pending = false;     // Enter in a field inside it, and no default met yet
+    bool has_default = false; // its first default button, drawn this walk:
+    bool default_dis = false; // ... disabled, so the Enter does nothing
+    QueuedAction press;       // ... its on:, in the button's scope
+  };
+  std::vector<EnterScope> enter_scopes_;
+  void push_enter_scope(bool boundary, bool dis) {
+    EnterScope e;
+    e.boundary = boundary;
+    e.dis = dis || (!enter_scopes_.empty() && enter_scopes_.back().dis);
+    enter_scopes_.push_back(std::move(e));
+  }
+  void pop_enter_scope();
+  void enter_pressed(); // a field's Enter, in the innermost scope
+  void default_button_drawn(const Widget &w, bool dis);
+  // Presses the scope's default when it has a pending Enter and a default.
+  void settle_enter(EnterScope &e);
   // §3: last successful repeat-count per expression. A reactive repeat-count eval fail-safes to 0
   // on a transient per-frame budget exhaustion (reactive eval is slow in wasm, and video decode can
   // eat the frame); collapsing a repeated list — the conference roster, the per-peer camera windows
@@ -4216,6 +4240,7 @@ template <class Start> void Runtime::Impl::run_walk(Start &&start) {
   const std::size_t base = walk_.size();
   const std::size_t scopes = scope_stack.size();
   const std::size_t functions = fn_stack.size();
+  const std::size_t enters = enter_scopes_.size();
   const Widget *const repeat = emitting_repeat_;
   const int instance = emitting_instance_;
   const std::string key = emitting_key_;
@@ -4227,6 +4252,7 @@ template <class Start> void Runtime::Impl::run_walk(Start &&start) {
     walk_.resize(base);
     scope_stack.resize(scopes);
     fn_stack.resize(functions);
+    enter_scopes_.resize(enters);
     emitting_repeat_ = repeat;
     emitting_instance_ = instance;
     emitting_key_ = key;
@@ -5083,6 +5109,57 @@ void Runtime::Impl::autofocus(const Widget &inst, const std::string *instance) {
   autofocus_now.insert(std::move(key));
 }
 
+// §5.10 Enter in a form. A scope's end hands an Enter its own default did not take to the group
+// around it; a window, a mount and the root keep it, and it ends there unanswered.
+void Runtime::Impl::pop_enter_scope() {
+  if (enter_scopes_.empty())
+    return;
+  EnterScope done = std::move(enter_scopes_.back());
+  enter_scopes_.pop_back();
+  if (!done.pending || done.boundary || enter_scopes_.empty())
+    return;
+  EnterScope &out = enter_scopes_.back();
+  out.pending = true;
+  settle_enter(out);
+}
+
+void Runtime::Impl::enter_pressed() {
+  if (enter_scopes_.empty())
+    return;
+  EnterScope &e = enter_scopes_.back();
+  e.pending = true;
+  settle_enter(e); // its default was drawn before the field: it presses now
+}
+
+// The button is the first default of every scope around it that has none yet. A scope waiting on
+// an Enter presses it, the innermost first; it presses once a walk however many wait.
+void Runtime::Impl::default_button_drawn(const Widget &w, bool dis) {
+  if (enter_scopes_.empty() || w.on.empty())
+    return;
+  QueuedAction press{w.on, current_prefix()}; // as enqueue() takes it
+  press.functions = current_functions();
+  if (menu_event)
+    press.event_values = menu_event->fields;
+  const bool off = dis || enter_scopes_.back().dis;
+  for (auto it = enter_scopes_.rbegin(); it != enter_scopes_.rend(); ++it) {
+    if (it->has_default)
+      continue;
+    it->has_default = true;
+    it->default_dis = off;
+    it->press = press;
+  }
+  for (auto it = enter_scopes_.rbegin(); it != enter_scopes_.rend(); ++it)
+    settle_enter(*it);
+}
+
+void Runtime::Impl::settle_enter(EnterScope &e) {
+  if (!e.pending || !e.has_default)
+    return;
+  e.pending = false;
+  if (!e.default_dis) // a disabled default takes the Enter and does nothing, as it takes a click
+    queued_events.push_back(e.press);
+}
+
 void Runtime::Impl::emit(const Widget &w) {
   run_walk([&] { begin_emit(w); });
 }
@@ -5478,6 +5555,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
       after.path = open_path;
       after.backdrop = open_backdrop(w, /*window=*/true); // §5.12
       walk_.push_back(std::move(after));
+      push_enter_scope(/*boundary=*/true, dis); // §5.10 its fields' Enter stops at it
       emit_container(w); // §3.0.3b: the window body honours w.layout
       return;
     }
@@ -5517,6 +5595,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
     after.count = clicks_fired;
     after.backdrop = open_backdrop(w, /*window=*/false, cell); // §5.12, §5.26
     walk_.push_back(std::move(after));
+    // §5.10 a form of its own; the root and a mount (a loaded document) keep their Enter inside
+    push_enter_scope(&w == &root || !w.scope.empty(), dis);
     emit_container(w); // §3.0.3b: a group honours w.layout (grid / vertical)
     return;
   }
@@ -5891,6 +5971,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
       if (!w.on.empty()) // send-on-commit (e.g. a chat box's Enter) — fire AFTER the write so the
         enqueue(w.on);   // handler sees the committed value in state
     }
+    if (e.entered && !dis)
+      enter_pressed(); // §5.10 after its own on:, the form's default button
     break;
   }
 
@@ -5961,6 +6043,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
       if (!w.on.empty())
         enqueue(w.on);
     }
+    if (e.entered && !dis)
+      enter_pressed(); // §5.10
     break;
   }
 
@@ -6074,6 +6158,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
       enqueue(w.on);
       ++clicks_fired; // the click is the button's, not a group's around it (§4.6)
     }
+    if (w.default_button)
+      default_button_drawn(w, dis); // §5.10 Enter in its form's fields presses it
     break;
   }
 
@@ -6241,6 +6327,7 @@ void Runtime::Impl::leave_node(WalkFrame &f) {
         return;
       }
     }
+    pop_enter_scope();
     b.pop_id();
     b.end_window();
     if (w.closable)
@@ -6261,6 +6348,7 @@ void Runtime::Impl::leave_node(WalkFrame &f) {
         return;
       }
     }
+    pop_enter_scope();
     inner_click = f.flag;
     if (!w.id.empty())
       b.pop_id();
@@ -7372,6 +7460,7 @@ void Runtime::Impl::render() {
   emit_path.clear();
   scope_stack.clear(); // §12: start every frame at the document scope (run_walk keeps it balanced;
                        // this is belt-and-suspenders so one bad frame can't leak into the next)
+  enter_scopes_.clear(); // §5.10 likewise
   windows_menu_drawn = false;
   apps_drawn = false;
   apps_placed_.clear();

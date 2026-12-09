@@ -21,6 +21,7 @@
 //     CUDA every view's job runs on the device; a view released, or gone, takes its raycast and
 //     quad with it.
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <array>
@@ -286,7 +287,7 @@ Counts count(const std::vector<unsigned char> &rgb, int w, int h, const double r
 
 int main() {
   const bool require = std::getenv("CVC_REQUIRE_RENDER") != nullptr;
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_views";
+  const cvc_test::TempPath dir("cvcgl_ariadne_views");
   fs::create_directories(dir);
   const fs::path doc = dir / "views.ari", other = dir / "other.ari";
   std::ofstream(doc) << kDoc;

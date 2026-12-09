@@ -1301,6 +1301,11 @@ add_test(NAME cvcgl_imgui_fonts COMMAND cvcgl_imgui_fonts)
 add_executable(cvcgl_imgui_chat_widgets test/cvcgl_imgui_chat_widgets.cpp)
 target_link_libraries(cvcgl_imgui_chat_widgets PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_chat_widgets COMMAND cvcgl_imgui_chat_widgets)
+# §5.10 Enter (and keypad Enter) in a form's field presses its default button; a message field
+# keeps its own Enter. No window, no GL.
+add_executable(cvcgl_imgui_default_button test/cvcgl_imgui_default_button.cpp)
+target_link_libraries(cvcgl_imgui_default_button PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_default_button COMMAND cvcgl_imgui_default_button)
 # The context menus (§5.28): Cut, Copy, Paste and Select all on a field, Copy and Select text... on
 # a text, Copy line on a text view, a notification's whole message, a touch screen's long press.
 # ImGui's own clipboard; no window, no GL.

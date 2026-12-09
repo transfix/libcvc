@@ -9,6 +9,8 @@
 // asset, kept across a re-realize; the default room has none), the room's entities are drawn
 // from a client's playout of them (built from their identity, posed, rebuilt on a change, gone
 // when dropped), and teardown removes every node room_view made.
+#include "../../cvc/tests/temp_path.h"
+
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -843,7 +845,7 @@ int main() {
     if (!h.physics()) {
       printf("  SKIP  the relay's world drawn (no Jolt in this build)\n");
     } else {
-      const fs::path dir = fs::temp_directory_path() / "cvcgl_room_view_ow9e";
+      const cvc_test::TempPath dir("cvcgl_room_view_ow9e");
       fs::create_directories(dir);
       const fs::path doc = dir / "isle.ari";
       {

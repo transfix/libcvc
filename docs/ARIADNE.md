@@ -917,7 +917,8 @@ Three backends ship:
   - **keyboard** — Tab / Shift-Tab (or Up / Down) move focus; Enter / Space activate;
     Left / Right step a slider or cycle a combo or radio; text fields edit in place; Esc
     reverts an edit or closes a popup; F10 opens the menu bar. An `autofocus:` widget has focus
-    when it appears (§5.10).
+    when it appears, and Enter in a form's text field presses its `default: true` button
+    (§5.10).
   - **mouse** — click to focus or activate, pick a radio's option, drag a slider, drag a
     window by its title bar, click `[x]` to close it or `[↑]` to maximize it (§5.9), click a menu
     title to open it.
@@ -4303,6 +4304,7 @@ entry warns. An entry is one of:
   | `button.icon` | `button:` takes `icon:`, a picture drawn in place of its label (§5.27); ImGui |
   | `menu.icon` | a `menu_item:` takes `icon:`, a picture or an application's icon at several sizes, drawn before its label at the size that fits the line (§6.8, *Icons*); ImGui. Elsewhere the label alone |
   | `button.selected` | `button:` takes `selected:`, the chosen button of a row drawn pressed in (§5.27); ImGui, FTXUI and tvision |
+  | `button.default` | `button:` takes `default: true`: Enter in a one-line text field of its form presses it (§5.10); every backend |
   | `input.mouse`, `input.keyboard` | pointer input; key and text input |
   | `ui.group_click` | a group with `on_click:` is one item over its whole area, and `hover: highlight` lights it (§5.19); ImGui, FTXUI and tvision |
   | `ui.context_menu` | `context_menu:` on a window, a group, a viewport or the document opens a menu: a right-click or a long press in a window, the Menu key or Shift+F10 in a terminal (§5.30); ImGui, FTXUI and tvision |
@@ -4685,7 +4687,7 @@ its path (`nicotina › tx.wtf`). A repeated mount's instance's windows go under
 (they were "tx.wtf: Sign in" before). *Applications* follows, the applications ticked while they
 run, except when `app_menus:` hosts them in a menu (§5.25), which holds the same.
 
-### 5.10 Forms: `autofocus:` and `password:`
+### 5.10 Forms: `autofocus:`, `password:` and the default button
 
 ```yaml
 windows:
@@ -4694,7 +4696,7 @@ windows:
     children:
       - { input_text: User, bind: auth.user, autofocus: true }
       - { input_text: Password, bind: auth.pass, password: true }
-      - { button: Sign in, on: auth.submit }
+      - { button: Sign in, on: auth.submit, default: true }   # Enter in either field presses it
 ```
 
 - **`autofocus: true`** on any widget gives keyboard focus to it, or to the first focusable
@@ -4709,6 +4711,30 @@ windows:
   is masking only. The text is the bound state key's value like any field's, so it is as readable
   to scripts, `state://`, replication and the persisted tree as any other key; a document keeps a
   secret out of shared state by clearing the key once it has used it.
+- **`default: true`** on a `button:` makes it its form's Enter key. Enter (or keypad Enter) in a
+  one-line text field (`input_text:`, `input_int:`) presses it, exactly as a click would: its `on:`
+  runs, in the button's scope. The field's text is committed first, and the field's own `on:`
+  queued, so the button's program reads what was typed.
+  - **Which button.** The field's form is the innermost group or window around it that holds a
+    default button, at any depth (so the button may sit in a row of buttons under the fields).
+    Two forms in one window are two groups, each with its default; a field in neither goes to the
+    window's first default. A group without one passes the Enter out to the group around it.
+  - **Where it stops.** A window, a loaded document (a `load:` or `mounts:` entry) and the
+    document's root keep their Enter: a field never presses another window's or another
+    document's button. Where no default is found, Enter only commits the field, as before.
+  - A disabled default (`enabled_when:`, `disabled_when:`, a modal window over it) takes the Enter
+    and does nothing, as it takes a click. A hidden one (`visible_when:`) is not there, and the
+    Enter goes on out. The button may be drawn before or after the field.
+  - **What keeps its Enter.** A `message_input:` sends on Enter and adds a line on Shift+Enter
+    (§5.15), so it never presses the default. A combo, a checkbox or a focused button takes Enter
+    for itself in a terminal, as before.
+  - The backends: ImGui (`arigl`, and `arigl-web`, which draws with it) reads Enter and keypad
+    Enter. FTXUI reads Return, and keypad Enter whether the terminal sends it as Return or in the
+    keypad's application mode (`ESC O M`, and the kitty keyboard protocol's). tvision presses it
+    on its own Enter key (`kbEnter`). The default button looks like any other button.
+  - A message box's password field (§5.32) presses its first button on Enter too, as its plain
+    field does.
+  - The capability token `button.default` (§5.7) says a host understands the key.
 
 ### 5.11 Pictures by URL: `image:` with a URI
 
@@ -10705,12 +10731,12 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   `.cvcc` contours, `.vgr` point classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages,
   which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
   source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
-  A dataset made by a generator is refused (native code over its parameters). A picture's or a
-  video's fetched bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's
-  (`isom`, `mp41`, ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one. A
-  dataset or a scene file off the list refuses the mount, named (a heightfield's DEM among them);
-  a picture or a video fails in its widget (arigl-web's player too), and the refusal is posted to
-  the feed once.
+  A `data:` entry that names a generator refuses the mount (native code over its parameters); a
+  granted `(data-generate)` runs, as it does for a local document. A picture's or a video's fetched
+  bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's (`isom`, `mp41`,
+  ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one. A dataset or a scene
+  file off the list refuses the mount, named (a heightfield's DEM among them); a picture or a video
+  fails in its widget (arigl-web's player too), and the refusal is posted to the feed once.
 - **What it fetched**, not only its URI. A dataset's bytes that are an archive or a compressed
   file (a `.glb` holding a zip) are not unpacked, and each file is checked again by the name it
   arrived under (a redirect's) before a decoder picks its reader by it. A model is read as a
