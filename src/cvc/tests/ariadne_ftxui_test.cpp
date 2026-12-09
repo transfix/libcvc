@@ -20,12 +20,15 @@
 #include <cvc/core/notify.h> // §5.28 a notification's entry
 #include <cvc/image/image.h>
 #include <cvc/state/state.h>
-#include <cvc/tf/model.h> // §10 the tf_editor's model
+#include <cvc/state/state_exec/async_scheduler.h> // the Processes window's Kill: get_process_info
+#include <cvc/tf/model.h>                         // §10 the tf_editor's model
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -3907,6 +3910,231 @@ TEST(AriadneTvision, JsonFeedDocumentFillsItsHostedWindow) {
         checked = true;
       }
   EXPECT_TRUE(checked) << body;
+}
+
+// ---- the Processes window (components/dev/processes.ari) -------------------------------------
+
+namespace {
+
+std::filesystem::path processes_ari() {
+  return std::filesystem::path(__FILE__).parent_path().parent_path() / "ariadne" / "components" /
+         "dev" / "processes.ari";
+}
+
+// A document of the Processes window alone, in a window `w` x `h` px, polling its rows every tick:
+// its root, loaded on `app` (whose Runtime's prefix is "ui").
+Widget processes_doc(cvc::app &app, float w, float h) {
+  LoadResult r = load_string(
+      app, "meta: { name: Procs, min_libcvc: \"0.0.0\" }\nimport: " + processes_ari().string() +
+               "\nwindows:\n  - include: processes\n");
+  EXPECT_TRUE(r.ok) << r.error;
+  std::function<void(Widget &)> size = [&](Widget &x) {
+    if (x.kind == Kind::Window && x.id == "processes") {
+      x.size.w = {Unit::Px, w};
+      x.size.h = {Unit::Px, h};
+    }
+    for (Widget &c : x.children)
+      size(c);
+  };
+  size(r.root);
+  cvc::state::instance(app)("ui.processes.every").value("0");
+  return std::move(r.root);
+}
+
+int int_at(cvc::app &app, const std::string &path) {
+  const std::string v = val(app, path);
+  return v.empty() ? 0 : std::stoi(v);
+}
+
+// How many times `needle` appears on `screen`.
+int occurrences(const std::string &screen, const std::string &needle) {
+  int n = 0;
+  for (std::size_t at = screen.find(needle); at != std::string::npos;
+       at = screen.find(needle, at + needle.size()))
+    ++n;
+  return n;
+}
+
+// The row of the screen where `needle` appears for the n-th time (from 0), and its column, as
+// find_cell gives them.
+bool find_nth(const std::string &screen, const std::string &needle, int n, int &x, int &y) {
+  int row = 0;
+  std::size_t start = 0;
+  while (start <= screen.size()) {
+    const std::size_t nl = screen.find('\n', start);
+    const std::string line =
+        screen.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
+    if (line.find(needle) != std::string::npos && n-- == 0)
+      return find_cell(line, needle, x, y) && ((y = row), true);
+    if (nl == std::string::npos)
+      break;
+    start = nl + 1;
+    ++row;
+  }
+  return false;
+}
+
+// The rows' pids under prefix ui.processes, in their order.
+std::vector<int> processes_pids(cvc::app &app) {
+  std::vector<int> v;
+  for (int i = 0; i < int_at(app, "ui.processes.count"); ++i)
+    v.push_back(int_at(app, "ui.processes." + std::to_string(i) + ".pid"));
+  return v;
+}
+
+} // namespace
+
+// The Processes window is a type: table on a terminal: its headers, a Kill button a row, as many
+// rows as fit a window with a size of its own and the rest counted under them. A click on a header
+// sorts the rows by it, a click on a row selects it by its pid, and a row's Kill kills its process.
+TEST(AriadneFtxui, TheProcessesWindowIsATableThatFillsItAndSortsByItsHeaders) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  if (!std::filesystem::exists(processes_ari()))
+    GTEST_SKIP() << "component sources not found at " << processes_ari().string();
+  cvc::app app;
+  FtxuiBackend be;
+  Runtime rt(app, "ui");
+  rt.set_backend(&be);
+  rt.set_tick_program("(processes-step \"processes\")");
+  rt.set_root(processes_doc(app, 800.0f, 224.0f)); // 100 x 14 cells
+  std::string screen;
+  const auto settle = [&](const std::function<bool()> &pred) {
+    for (int f = 0; f < 1000; ++f) {
+      screen = be.render_to_string(rt, 120, 30);
+      rt.drain();
+      if (pred())
+        return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+  };
+  ASSERT_TRUE(settle([&] { return int_at(app, "ui.processes.count") >= 1; })) << screen;
+  // Twelve sleeping actions, started after the tick: the newest processes.
+  for (int i = 0; i < 12; ++i)
+    rt.run_program("(sleep 60)", [](const std::string &) {});
+  const auto fit = [&] { return int_at(app, "ui.tree.processes_table.fit"); };
+  ASSERT_TRUE(settle([&] {
+    return int_at(app, "ui.processes.count") >= 13 && fit() > 0 &&
+           screen.find(" more") != std::string::npos;
+  })) << "count "
+      << val(app, "ui.processes.count") << ", fit " << fit() << "\n"
+      << screen;
+  for (int f = 0; f < 5; ++f) // the line under the table drawn, the rows that fit measured again
+    settle([] { return true; });
+  // A click at (x, y), and the frame after it.
+  const auto click_at = [&](int cx, int cy) {
+    be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Press, cx, cy));
+    be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Release, cx, cy));
+    settle([] { return true; });
+  };
+  for (const char *h :
+       {"application", "pid", "name", "status", "cpu", "steps", "waits on", "memory"})
+    EXPECT_NE(screen.find(h), std::string::npos) << h << "\n" << screen;
+  const int shown = std::min(fit(), int_at(app, "ui.processes.count"));
+  EXPECT_GE(shown, 5) << screen;
+  EXPECT_LT(shown, 13) << "fewer rows fit than there are\n" << screen;
+  EXPECT_EQ(occurrences(screen, "[ Kill ]"), shown) << "a Kill a row that fits\n" << screen;
+  const int total = int_at(app, "ui.processes.total");
+  EXPECT_NE(screen.find("and " + std::to_string(total - shown) + " more"), std::string::npos)
+      << "the rest counted under the table, " << total << " in all\n"
+      << screen;
+
+  // A click on the pid header sorts by it; another, descending.
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(screen, "pid", x, y)) << screen;
+  click_at(x, y);
+  EXPECT_EQ(val(app, "ui.processes.sort"), "pid");
+  EXPECT_TRUE(settle([&] {
+    const std::vector<int> v = processes_pids(app);
+    return v.size() >= 13 && std::is_sorted(v.begin(), v.end());
+  })) << screen;
+  ASSERT_TRUE(find_cell(screen, "pid", x, y)) << screen;
+  click_at(x, y);
+  EXPECT_EQ(val(app, "ui.processes.sort"), "-pid");
+  ASSERT_TRUE(settle([&] {
+    const std::vector<int> v = processes_pids(app);
+    return v.size() >= 13 && std::is_sorted(v.rbegin(), v.rend()) &&
+           val(app, "ui.processes.0.name").rfind("action (sleep", 0) == 0 &&
+           screen.find("pid \xE2\x96\xBC") != std::string::npos;
+  })) << screen;
+
+  // A click on the second row's application selects that row, by its pid.
+  ASSERT_TRUE(find_nth(screen, "Procs", 1, x, y)) << screen; // each row's application
+  const std::string second = val(app, "ui.processes.1.pid");
+  click_at(x, y);
+  EXPECT_EQ(val(app, "ui.processes.selected"), second) << screen;
+
+  // The first row's Kill: the newest sleeping action is killed, the rest go on.
+  const int newest = int_at(app, "ui.processes.0.pid");
+  const int next = int_at(app, "ui.processes.1.pid");
+  ASSERT_TRUE(find_cell(screen, "[ Kill ]", x, y)) << screen;
+  click_at(x + 2, y);
+  cvc::state_exec::async_scheduler &sched = app.exec_scheduler();
+  EXPECT_TRUE(settle([&] {
+    const std::optional<cvc::state_exec::process_info> info = sched.get_process_info(newest);
+    return !info || info->status == cvc::state_exec::process_status::killed;
+  })) << "pid "
+      << newest << "\n"
+      << screen;
+  const std::optional<cvc::state_exec::process_info> other = sched.get_process_info(next);
+  ASSERT_TRUE(other.has_value());
+  EXPECT_FALSE(cvc::state_exec::is_finished(other->status)) << "the next row's process sleeps on";
+}
+
+// The same window drawn by tvision, whose desktop has the shared layout draw a window's body
+// (render_window) in the cells it gives it: the headers, a Kill a row that fits, the rest counted.
+TEST(AriadneTvision, TheProcessesWindowIsATableThatFillsItsHostedWindow) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  if (!std::filesystem::exists(processes_ari()))
+    GTEST_SKIP() << "component sources not found at " << processes_ari().string();
+  cvc::app app;
+  TvisionBackend be;
+  Runtime rt(app, "ui");
+  rt.set_backend(&be);
+  rt.set_tick_program("(processes-step \"processes\")");
+  rt.set_root(processes_doc(app, 800.0f, 192.0f));
+  for (int i = 0; i < 12; ++i)
+    rt.run_program("(sleep 60)", [](const std::string &) {});
+  std::string body;
+  const auto frame = [&] {
+    be.render_to_string(rt, 120, 30); // the walk that collects the windows
+    const TermRows rows = be.render_window("processes", 100, 12);
+    body.clear();
+    for (std::size_t y = 0; y < rows.size(); ++y)
+      body += row_text(rows, y) + "\n";
+    rt.drain();
+  };
+  const auto fit = [&] { return int_at(app, "ui.tree.processes_table.fit"); };
+  bool ready = false;
+  for (int f = 0; f < 1000 && !ready; ++f) {
+    frame();
+    ready = int_at(app, "ui.processes.count") >= 13 && fit() > 0 &&
+            body.find(" more") != std::string::npos;
+    if (!ready)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(ready) << "count " << val(app, "ui.processes.count") << ", fit " << fit() << "\n"
+                     << body;
+  for (int f = 0; f < 3; ++f)
+    frame();
+  for (const char *h :
+       {"application", "pid", "name", "status", "cpu", "steps", "waits on", "memory"})
+    EXPECT_NE(body.find(h), std::string::npos) << h << "\n" << body;
+  const int shown = std::min(fit(), int_at(app, "ui.processes.count"));
+  EXPECT_GE(shown, 4) << body;
+  EXPECT_LT(shown, 13) << body;
+  EXPECT_EQ(occurrences(body, "[ Kill ]"), shown) << body;
+  EXPECT_NE(body.find("and " + std::to_string(int_at(app, "ui.processes.total") - shown) + " more"),
+            std::string::npos)
+      << body;
+  const std::size_t last = body.rfind(" more");
+  EXPECT_EQ(std::count(body.begin() + static_cast<std::ptrdiff_t>(last), body.end(), '\n'), 1)
+      << "the count on the window's last row\n"
+      << body;
 }
 
 // ---- §10 tf_editor: the editor the core composes on a terminal --------------------------------

@@ -1133,7 +1133,12 @@ marked in Apps (4.9's first list).
 - **`components/dev/processes.ari`** is a window with a table: application (its `scope` looked up in
   `ariadne.apps`), pid, name, status, steps, what it waits on, memory, and a Kill button. Its
   `on_tick:` polls `(ps)` twice a second into its own state, with a cap on the rows. The outermost
-  document's rows are named by its `meta.name`.
+  document's rows are named by its `meta.name`. Since SDK-7 and the table's `fill:` it is one
+  `type: table` that fills the window: a click on a header sorts the rows by that column (before
+  the cap), a click on a row selects it by its pid, and its right-click menu has Kill as well as
+  the row's button; a window with a size of its own shows the rows that fit and counts the rest.
+  Each row's cpu column is its share of the time since the last poll that the scheduler ran it
+  (from `(inspect)`'s `elapsed_time`), and its steps carry an SI suffix (`243k`).
 - **What it sees.** It runs on its document's scheduler, so it lists that document's processes,
   every mount's included. Since the threaded plan's S2b a process sees only its owner's, in group
   0 too; the shell's mounts share the shell's owner, so the view keeps them. Another document's

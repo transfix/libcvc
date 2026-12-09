@@ -1393,6 +1393,14 @@ add_test(NAME cvcgl_imgui_window_fit COMMAND cvcgl_imgui_window_fit)
 add_executable(cvcgl_imgui_table_fill test/cvcgl_imgui_table_fill.cpp)
 target_link_libraries(cvcgl_imgui_table_fill PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_table_fill COMMAND cvcgl_imgui_table_fill)
+# The Processes window (components/dev/processes.ari, from the source tree) under ImGui: one
+# type: table filling a sized window, a Kill a row, the rest counted on its last line; a header's
+# click sorts, a row's click selects, a row's Kill kills. No window, no GL.
+if(NOT EMSCRIPTEN)
+  add_executable(cvcgl_imgui_processes test/cvcgl_imgui_processes.cpp)
+  target_link_libraries(cvcgl_imgui_processes PRIVATE cvcGL)
+  add_test(NAME cvcgl_imgui_processes COMMAND cvcgl_imgui_processes)
+endif()
 # ImGuiBackend at a phone's UI size: a document's px scale with the UI (its windows, columns and
 # persisted geometry), and a window laid out for a laptop opens inside a phone's view. No window,
 # no GL.

@@ -1,7 +1,8 @@
 # processes_component.ari — `ari test` for components/dev/processes.ari: its rows name each process's
 # application from its (ps) scope and the ariadne.apps mirror, the document's own by its
-# meta.name, and it keeps to its row cap. ctest: ari_processes_component. (Kill, which the Runtime
-# reports as a warning and `ari test` counts as a failure, is ariadne_runtime_test's.)
+# meta.name, it keeps to its row cap, its rows and the budgets' come in the order their tables'
+# sorts say, and its steps carry SI suffixes and its cpu column a percentage. ctest: ari_processes_component. (Kill, which the Runtime reports as a warning
+# and `ari test` counts as a failure, is ariadne_runtime_test's.)
 #
 #   ari test --component-path src/cvc/ariadne src/ari/tests/processes_component.ari
 
@@ -28,6 +29,37 @@ functions: |
       (sleep 0.1)
       (set tries (+ tries 1)))
     (pred))
+  ; FIELD of each of the rows under PREFIX (PREFIX.count, PREFIX.<i>.FIELD), as a list.
+  (defun column (prefix field)
+    (set xs (list))
+    (for i (range 0 (int (processes-num (str-concat prefix ".count") 0)))
+      (append xs (state-get (str-concat prefix "." (str i) "." field))))
+    xs)
+  ; Whether XS is in collections.sort-by's order, descending with DESC: sorting it changes nothing.
+  (defun in-order (xs desc)
+    (set rows (collections.map xs (lambda (x) (dict "v" x))))
+    (= (collections.map (collections.sort-by rows "v" desc) (lambda (r) (get-attr r "v"))) xs))
+  ; The pid PICK (math.max or math.min) chooses of every process's, as an int.
+  (defun pid-of (pick)
+    (int (collections.reduce (ps) (lambda (m p) (if (is-null m) (get-attr p "pid") (pick m (get-attr p "pid"))))
+                             nil)))
+  ; Whether the process rows are in the order of FIELD (descending with DESC), at least two of them.
+  (defun rows-in-order (field desc)
+    (set xs (column "processes" field))
+    (and (>= (length xs) 2) (in-order xs desc)))
+  ; A budget share in the ariadne.apps mirror, as a mounts: entry's (ARIADNE.md §6.8): KEY named
+  ; NAME, using STEPS of 100 steps a frame. It has no scope, so it names no process's application.
+  (defun fake-share (key name steps)
+    (set b (str-concat "ariadne.apps." key ".budget."))
+    (state-set (str-concat "ariadne.apps." key ".name") name)
+    (state-set (str-concat "ariadne.apps." key ".principal") "local")
+    (state-set (str-concat b "steps") (str steps))
+    (state-set (str-concat b "max_steps") "100")
+    (state-set (str-concat b "time") "0.001")
+    (state-set (str-concat b "max_time") "0.025")
+    (state-set (str-concat b "memory") "2048")
+    (state-set (str-concat b "max_memory") "1048576")
+    (state-set (str-concat b "held") "0"))
 
 windows:
   - include: processes
@@ -71,3 +103,101 @@ tests:
     (assert (string.starts-with (state-get "processes.more") "and ") "the rest are counted")
     (assert (> (int (state-get "processes.total")) 1))
     (state-set "processes.max" "50")
+  sorts_by_its_columns: |
+    ; The table's sort (its bind:, processes.sort): "" in (ps)'s order, "key" ascending, "-key"
+    ; descending, numbers by value and text naturally.
+    (assert (wait-until (lambda () (rows-in-order "pid" #f))) "no sort: in pid order")
+    (state-set "processes.sort" "-pid")
+    (assert (wait-until (lambda () (rows-in-order "pid" #t))) (str (column "processes" "pid")))
+    ; (A step writes its rows one at a time, so each wait is for the whole order.)
+    (state-set "processes.sort" "app")
+    (assert (wait-until (lambda () (and (= (state-get "processes.0.app") "Process monitor test")
+                                        (rows-in-order "app" #f))))
+            (str-concat "by application, the document's own first: " (str (column "processes" "app"))))
+    (state-set "processes.sort" "-app")
+    (assert (wait-until (lambda () (and (= (state-get "processes.0.app") "Worker")
+                                        (rows-in-order "app" #t))))
+            (str-concat "by application, descending, Worker's first: " (str (column "processes" "app"))))
+    (state-set "processes.sort" "name")
+    (assert (wait-until (lambda () (rows-in-order "name" #f))) (str (column "processes" "name")))
+    ; By memory, which (inspect) gives: every row has it.
+    (state-set "processes.sort" "-memory")
+    (assert (wait-until (lambda () (= (state-get "processes.sort") "-memory"))))
+    (assert (wait-until (lambda ()
+                          (= (length (collections.filter (column "processes" "memory")
+                                                         (lambda (m) (string.ends-with m "B"))))
+                             (length (column "processes" "memory"))))))
+    (state-set "processes.sort" "")
+  sorts_before_the_cap: |
+    ; With one row, "-pid" writes the newest process and "pid" the oldest, of all of them.
+    (state-set "processes.max" "1")
+    (state-set "processes.sort" "-pid")
+    (assert (wait-until (lambda () (= (int (processes-num "processes.0.pid" -1)) (pid-of math.max))))
+            (str-concat (state-get "processes.0.pid") " for " (str (pid-of math.max))))
+    (state-set "processes.sort" "pid")
+    (assert (wait-until (lambda () (= (int (processes-num "processes.0.pid" -1)) (pid-of math.min))))
+            (str-concat (state-get "processes.0.pid") " for " (str (pid-of math.min))))
+    (state-set "processes.sort" "")
+    (state-set "processes.max" "50")
+  sorts_the_budgets: |
+    ; Each application's share, in the order processes.apps.sort says (its table's bind:).
+    (fake-share "zz_one" "Beta" 30)
+    (fake-share "zz_two" "Alpha" 70)
+    (state-set "processes.apps.sort" "name")
+    (assert (wait-until (lambda () (and (= (state-get "processes.apps.count") "2")
+                                        (= (state-get "processes.apps.0.name") "Alpha"))))
+            (str (column "processes.apps" "name")))
+    (assert (= (state-get "processes.apps.0.steps") "70 / 100"))
+    (assert (= (state-get "processes.apps.0.time") "1 / 25 ms"))
+    (assert (= (state-get "processes.apps.0.memory") "2 KB / 1 MB"))
+    (state-set "processes.apps.sort" "steps")
+    (assert (wait-until (lambda () (= (state-get "processes.apps.0.name") "Beta"))) "fewer steps first")
+    (state-set "processes.apps.sort" "-steps")
+    (assert (wait-until (lambda () (= (state-get "processes.apps.0.name") "Alpha"))) "more steps first")
+    (state-delete "ariadne.apps.zz_one")
+    (state-delete "ariadne.apps.zz_two")
+    (state-set "processes.apps.sort" "")
+    (assert (wait-until (lambda () (= (state-get "processes.apps.count") "0"))) "gone with them")
+  shows_steps_with_si_suffixes: |
+    ; A count past 999 is shortened with k, M, G or T: one decimal under 10 of its unit.
+    (assert (= (processes-si 0) "0"))
+    (assert (= (processes-si 999) "999"))
+    (assert (= (processes-si 1000) "1k") (processes-si 1000))
+    (assert (= (processes-si 1500) "1.5k") (processes-si 1500))
+    (assert (= (processes-si 24300) "24k") (processes-si 24300))
+    (assert (= (processes-si 243049) "243k") (processes-si 243049))
+    (assert (= (processes-si 999600) "1M") (processes-si 999600))
+    (assert (= (processes-si 2400000) "2.4M") (processes-si 2400000))
+    (assert (= (processes-si 7300000000) "7.3G") (processes-si 7300000000))
+    (assert (= (processes-si 5000000000000) "5T") (processes-si 5000000000000))
+    ; The rows' steps are written so: every one is digits, with at most a decimal and a suffix.
+    (assert (wait-until (lambda () (> (length (column "processes" "steps")) 0))))
+    (for v (column "processes" "steps")
+      (assert (and (> (string.length v) 0) (<= (string.length v) 4)) v))
+  shows_each_rows_cpu: |
+    ; A percentage: one decimal under 10, none from 10, "" while not known.
+    (assert (= (processes-percent -1) ""))
+    (assert (= (processes-percent 0) "0%") (processes-percent 0))
+    (assert (= (processes-percent 0.42) "0.4%") (processes-percent 0.42))
+    (assert (= (processes-percent 37.4) "37%") (processes-percent 37.4))
+    ; From the second poll, every row has its share of the time since the last one.
+    (assert (wait-until (lambda ()
+                          (and (> (length (column "processes" "cpu")) 0)
+                               (= (length (collections.filter (column "processes" "cpu")
+                                                              (lambda (c) (string.ends-with c "%"))))
+                                  (length (column "processes" "cpu"))))))
+            (str (column "processes" "cpu")))
+    ; A sort by cpu samples every process, so each poll has every one's run time.
+    (state-set "processes.max" "1")
+    (state-set "processes.sort" "-cpu")
+    (assert (wait-until (lambda ()
+                          (= (length (string.split (state-get "processes.sample") ";"))
+                             (int (state-get "processes.total")))))
+            (state-get "processes.sample"))
+    (assert (wait-until (lambda () (string.ends-with (state-get "processes.0.cpu") "%"))))
+    (state-set "processes.sort" "")
+    (state-set "processes.max" "50")
+  kill_needs_a_pid: |
+    ; The table's menu kills the row it was asked for by its key, the pid; with no row, nothing.
+    (assert (not (processes-kill-pid "processes" "")) "no pid: nothing killed")
+    (assert (not (processes-kill-pid "processes" nil)))

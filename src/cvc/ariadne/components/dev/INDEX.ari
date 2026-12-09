@@ -39,10 +39,10 @@ catalog:
     file: processes.ari
     unit: processes
     nodes: []
-    binds: "<prefix>.{rows}.* rows (count, total, more, at, every, max, <i>.{pid,scope,app,name,status,steps,waits,memory}); reads <prefix>.ariadne.apps.* and <prefix>.ariadne.name (the Runtime's mirror)"
-    for: "the document's running DSL programs, a row each: the application each belongs to (from its (ps) scope), pid, name, status, steps, what it waits on, memory, and a Kill button (docs/roadmap/ARIADNE_SHELL.md 4.10)"
+    binds: "<prefix>.{rows}.* rows (count, total, more, at, every, max, sort, selected, sample, sample_at, <i>.{pid,scope,app,name,status,cpu,steps,waits,memory}, apps.sort); <prefix>.tree.{id}_table.* and tree.{id}_budgets.* (the tables'); reads <prefix>.ariadne.apps.* and <prefix>.ariadne.name (the Runtime's mirror)"
+    for: "the document's running DSL programs, a row each, in a type: table that fills its window: the application each belongs to (from its (ps) scope), pid, name, status, cpu (its share of the scheduler's time since the last poll), steps (SI: 243k), what it waits on, memory, and a Kill button (docs/roadmap/ARIADNE_SHELL.md 4.10)"
     args: { id: processes, title: Processes, rows: processes }   # defaults
-    note: "call (processes-step ROWS) from on_tick: it polls (ps) twice a second (ROWS.every), at most ROWS.max rows (50); (processes-kill ROWS I) is the Kill button; each mounts: application's share of its budget goes in ROWS.apps.<i>.{name,principal,steps,time,memory,held}, from ariadne.apps.<key>.budget.*"
+    note: "call (processes-step ROWS) from on_tick: it polls (ps) twice a second (ROWS.every), at most ROWS.max rows (50), in the order of ROWS.sort (a header's click: app, pid, name, status, cpu, steps, waits, memory; - for descending); (processes-kill ROWS I) is the Kill button, (processes-kill-pid ROWS PID) the row menu's; a row's click selects its pid into ROWS.selected; each mounts: application's share of its budget goes in ROWS.apps.<i>.{name,principal,steps,time,memory,held}, from ariadne.apps.<key>.budget.*, in a second table sorted by ROWS.apps.sort"
   - component: state_inspector
     file: state_inspector.ari
     unit: state_inspector
