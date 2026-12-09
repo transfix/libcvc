@@ -1,7 +1,7 @@
 // ImGuiBackend's chart (Kind::Chart) on a bare ImGui context (no GL): the canvas is the last item
 // and as tall as `height`, it draws its series, a click on a legend entry hides that series (and
 // another shows it again), hovering adds a crosshair, and with `pick:` a click at the plot's right
-// edge writes the last x.
+// edge writes the last x, on a numeric axis and on a time axis (x_time:).
 #include <cmath>
 #include <cstdio>
 #include <cvc/ariadne/ariadne.h>
@@ -154,6 +154,31 @@ int main() {
   s.click(ImVec2(s.be.canvas_max.x - 15.0f, mid.y));
   chk(st("ui.seek").value() == "100",
       "a click picks the nearest x (" + st("ui.seek").value() + ")");
+
+  // A time axis (x_time: utc): an hour of Unix seconds draws its curve, ticks and hover as times,
+  // and a pick still writes the x (seconds).
+  {
+    ari::Widget tc = ari::chart("Requests", "", {{"rps", "all", ""}});
+    tc.x_time = "utc";
+    tc.pick = "seek";
+    ari::Widget tw = ari::window("Traffic", {tc});
+    tw.has_pos = true;
+    tw.size.w = {ari::Unit::Px, 600.0f};
+    tw.size.h = {ari::Unit::Px, 400.0f};
+    Session ts(tw);
+    cvc::state &tst = cvc::state::instance(ts.app);
+    tst("ui.rps.x").value("1796738400,1796740200,1796742000"); // 2026-12-08 14:00..15:00 UTC
+    tst("ui.rps.y").value("1,2,3");
+    for (int f = 0; f < 3; ++f)
+      ts.frame();
+    chk(ts.be.vertices > 100,
+        "a time axis draws its ticks and curve (" + std::to_string(ts.be.vertices) + " vertices)");
+    const ImVec2 tmid(0.5f * (ts.be.canvas_min.x + ts.be.canvas_max.x),
+                      0.5f * (ts.be.canvas_min.y + ts.be.canvas_max.y));
+    ts.click(ImVec2(ts.be.canvas_max.x - 15.0f, tmid.y));
+    chk(tst("ui.seek").value() == "1796742000",
+        "a click on a time axis picks the nearest x in seconds (" + tst("ui.seek").value() + ")");
+  }
 
   std::printf("%s\n", failures ? "FAILED" : "PASSED");
   return failures ? 1 : 0;

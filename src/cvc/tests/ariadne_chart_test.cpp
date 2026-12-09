@@ -1,10 +1,12 @@
 // Ariadne chart: (Kind::Chart) through the real Runtime walk, with a backend that records the
 // ChartSpec it is handed and can report a pick. Covers each series' own x, gaps, the log axis
 // dropping what it cannot show, bands, markers, the cursor, a pick's write and its on:, the parse
-// cache, `series:` entries over plain comma text, the loader's keys, and the default text chart
-// every backend without one draws.
+// cache, `series:` entries over plain comma text, the loader's keys, the default text chart every
+// backend without one draws, and a time x axis (x_time:): its ticks, readouts and heading.
 
 #include <cmath>
+#include <cstdlib>
+#include <ctime>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/loader.h>
@@ -381,6 +383,159 @@ TEST(AriadneChart, TheDefaultIsATextChart) {
   EXPECT_EQ(l[3], "cursor: x=150");
 }
 
+namespace {
+
+// 2026-12-08 14:00:00 UTC (a Tuesday), and the units.
+constexpr double kT = 1796738400.0;
+constexpr double kMin = 60.0, kHour = 3600.0, kDay = 86400.0;
+
+std::vector<std::string> tick_texts(const std::vector<ChartTick> &ticks) {
+  std::vector<std::string> out;
+  for (const ChartTick &t : ticks)
+    out.push_back(t.text);
+  return out;
+}
+
+// TZ set for a scope (POSIX), then put back.
+struct ScopedTz {
+  std::string old;
+  bool had = false;
+  explicit ScopedTz(const char *tz) {
+    if (const char *o = std::getenv("TZ")) {
+      had = true;
+      old = o;
+    }
+    set(tz);
+  }
+  ~ScopedTz() { set(had ? old.c_str() : nullptr); }
+  static void set(const char *tz) {
+#ifndef _WIN32
+    if (tz)
+      setenv("TZ", tz, 1);
+    else
+      unsetenv("TZ");
+    tzset();
+#else
+    (void)tz;
+#endif
+  }
+};
+
+} // namespace
+
+// A time axis ticks on a nice step for its span: ten minutes over an hour, three hours over a day
+// (midnight shows the date), days over a week (weekday and day), Mondays over a month, months over
+// a year, decades over decades, seconds under a minute.
+TEST(AriadneChart, TimeTicksOnANiceStep) {
+  const ChartTime u = ChartTime::Utc;
+  std::vector<ChartTick> t = chart_time_ticks(kT, kT + kHour, u, 8);
+  EXPECT_EQ(tick_texts(t), (std::vector<std::string>{"14:00", "14:10", "14:20", "14:30", "14:40",
+                                                     "14:50", "15:00"}));
+  ASSERT_EQ(t.size(), 7u);
+  EXPECT_EQ(t[0].at, kT);
+  EXPECT_EQ(t[6].at, kT + kHour);
+  EXPECT_EQ(tick_texts(chart_time_ticks(kT - 23 * kHour, kT + kHour, u, 8)),
+            (std::vector<std::string>{"15:00", "18:00", "21:00", "Dec 08", "03:00", "06:00",
+                                      "09:00", "12:00", "15:00"}));
+  EXPECT_EQ(tick_texts(chart_time_ticks(kT + kHour - 7 * kDay, kT + kHour, u, 8)),
+            (std::vector<std::string>{"Wed 02", "Thu 03", "Fri 04", "Sat 05", "Sun 06", "Mon 07",
+                                      "Tue 08"}));
+  EXPECT_EQ(tick_texts(chart_time_ticks(kT + kHour - 30 * kDay, kT + kHour, u, 8)),
+            (std::vector<std::string>{"Nov 09", "Nov 16", "Nov 23", "Nov 30", "Dec 07"}));
+  // 2026-01-01 00:00 UTC to Dec 08: every other month, from the first.
+  EXPECT_EQ(tick_texts(chart_time_ticks(1767225600.0, kT, u, 6)),
+            (std::vector<std::string>{"Jan 2026", "Mar 2026", "May 2026", "Jul 2026", "Sep 2026",
+                                      "Nov 2026"}));
+  // 2000-01-01 00:00 UTC to now: decades.
+  EXPECT_EQ(tick_texts(chart_time_ticks(946684800.0, kT, u, 5)),
+            (std::vector<std::string>{"2000", "2010", "2020"}));
+  EXPECT_EQ(tick_texts(chart_time_ticks(kT, kT + kMin, u, 8)),
+            (std::vector<std::string>{"14:00:00", "14:00:10", "14:00:20", "14:00:30", "14:00:40",
+                                      "14:00:50", "14:01:00"}));
+  EXPECT_TRUE(chart_time_ticks(kT, kT, u, 8).empty()) << "no span";
+  EXPECT_TRUE(chart_time_ticks(kT, kT + kHour, ChartTime::None, 8).empty());
+  EXPECT_TRUE(chart_time_ticks(0.0, 1e300, u, 8).empty()) << "not a time";
+}
+
+// A readout is the date and the time in its zone (seconds on a span under ten minutes); a range
+// is times within a day, dates and times over two days or less, dates beyond.
+TEST(AriadneChart, TimeTextsAndRanges) {
+  const ChartTime u = ChartTime::Utc;
+  EXPECT_EQ(chart_time_text(kT + 32 * kMin + 5, u, kHour), "Dec 08 14:32 UTC");
+  EXPECT_EQ(chart_time_text(kT + 32 * kMin + 5, u, 5 * kMin), "Dec 08 14:32:05 UTC");
+  EXPECT_EQ(chart_time_range(kT, kT + kHour, u), "14:00..15:00 UTC");
+  EXPECT_EQ(chart_time_range(kT - 23 * kHour, kT + kHour, u), "Dec 07 15:00..Dec 08 15:00 UTC");
+  EXPECT_EQ(chart_time_range(kT + kHour - 30 * kDay, kT + kHour, u), "Nov 08..Dec 08 UTC");
+  EXPECT_EQ(chart_time_range(kT + 5, kT + 5 * kMin, u), "14:00:05..14:05:00 UTC");
+  EXPECT_EQ(chart_time_range(946684800.0, kT, u), "Jan 01 2000..Dec 08 2026 UTC");
+  EXPECT_EQ(chart_time_named(" UTC "), ChartTime::Utc);
+  EXPECT_EQ(chart_time_named("Local"), ChartTime::Local);
+  EXPECT_EQ(chart_time_named("true"), ChartTime::Utc);
+  EXPECT_EQ(chart_time_named("none"), ChartTime::None);
+  EXPECT_EQ(chart_time_named(""), ChartTime::None);
+  EXPECT_EQ(chart_time_named("0"), ChartTime::None);
+}
+
+// The local zone: ticks on its own wall clock, named by its abbreviation (or its offset).
+TEST(AriadneChart, TimeAxisInTheLocalZone) {
+#ifdef _WIN32
+  GTEST_SKIP() << "sets TZ the POSIX way";
+#else
+  {
+    ScopedTz tz("IST-5:30");
+    const ChartTime l = ChartTime::Local;
+    EXPECT_EQ(chart_time_range(kT, kT + kHour, l), "19:30..20:30 IST");
+    const std::vector<ChartTick> t = chart_time_ticks(kT, kT + kHour, l, 8);
+    EXPECT_EQ(tick_texts(t), (std::vector<std::string>{"19:30", "19:40", "19:50", "20:00", "20:10",
+                                                       "20:20", "20:30"}));
+    ASSERT_FALSE(t.empty());
+    EXPECT_EQ(t[0].at, kT);
+    // Its midnight, not UTC's: 18:30 UTC is 00:00 here.
+    EXPECT_EQ(tick_texts(chart_time_ticks(kT + 4 * kHour, kT + 5 * kHour, l, 2)),
+              (std::vector<std::string>{"23:30", "Dec 09", "00:30"}));
+    EXPECT_EQ(chart_time_text(kT, l, kHour), "Dec 08 19:30 IST");
+  }
+  {
+    ScopedTz tz("<+0530>-5:30");
+    EXPECT_EQ(chart_time_text(kT, ChartTime::Local, kHour), "Dec 08 19:30 +0530");
+  }
+#endif
+}
+
+// With x_time: the text chart's heading is the time range (no x label: the times name the axis),
+// and the markers and the cursor are times. A path's value says the zone each frame; without x_time
+// the numbers stay numbers.
+TEST(AriadneChart, TheTextChartOnATimeAxis) {
+  Widget w = chart("Requests a second", "p");
+  w.x_label = "time (UTC)"; // left out of the heading: the range names the axis
+  w.x_time = "view.zone";
+  w.cursor = "t";
+  Doc d(std::move(w));
+  d.be.use_default_chart = true;
+  const std::string xs = std::to_string(static_cast<long long>(kT)) + "," +
+                         std::to_string(static_cast<long long>(kT + 30 * kMin)) + "," +
+                         std::to_string(static_cast<long long>(kT + kHour));
+  put(d.app, "doc.p.s.0.label", "all");
+  put(d.app, "doc.p.s.0.x", xs);
+  put(d.app, "doc.p.s.0.y", "1,2,3");
+  put(d.app, "doc.p.m.0.x", std::to_string(static_cast<long long>(kT + 30 * kMin)));
+  put(d.app, "doc.p.m.0.label", "deploy");
+  put(d.app, "doc.t", std::to_string(static_cast<long long>(kT + 45 * kMin)));
+  put(d.app, "doc.view.zone", "utc");
+  EXPECT_EQ(d.frame().x_time, ChartTime::Utc);
+  const std::vector<std::string> &l = d.be.lines;
+  ASSERT_EQ(l.size(), 4u);
+  EXPECT_EQ(l[0], "Requests a second (14:00..15:00 UTC)");
+  EXPECT_EQ(l[1], "all: [_               =              #] 3 (1..3)");
+  EXPECT_EQ(l[2], "note: Dec 08 14:30 UTC deploy");
+  EXPECT_EQ(l[3], "cursor: Dec 08 14:45 UTC");
+  d.be.lines.clear();
+  put(d.app, "doc.view.zone", "none");
+  EXPECT_EQ(d.frame().x_time, ChartTime::None);
+  ASSERT_FALSE(d.be.lines.empty());
+  EXPECT_EQ(d.be.lines[0], "Requests a second (time (UTC) 1.797e+09..1.797e+09)");
+}
+
 // has? sees the built-in type, so a document can fall back to plot: where a host predates it.
 TEST(AriadneChart, HasChart) {
   cvc::app app;
@@ -406,6 +561,7 @@ windows:
         log_y: true
         legend: right
         x_label: step
+        x_time: local
         cursor: play.t
         pick: play.seek
         height: 220
@@ -428,6 +584,7 @@ windows:
   EXPECT_TRUE(s.log_y);
   EXPECT_EQ(s.legend, ChartLegend::Right);
   EXPECT_EQ(s.x_label, "step");
+  EXPECT_EQ(s.x_time, ChartTime::Local);
   EXPECT_TRUE(s.has_cursor);
   EXPECT_TRUE(s.pick);
   EXPECT_FLOAT_EQ(s.height, 220.0f);

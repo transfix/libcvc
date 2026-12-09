@@ -629,6 +629,7 @@ document can check for it with `(has? "chart")`. The series come from a plot sub
   log_y: true                  # or a state path / computed expression read each frame
   legend: top                  # top | right | none
   x_label: step
+  x_time: utc                  # optional: x is Unix seconds, shown as times (utc | local)
   cursor: play.t               # a vertical play-head at this x
   pick: play.seek              # a click writes the nearest x here, then on: runs
   on: seek
@@ -647,6 +648,27 @@ document can check for it with `(has? "chart")`. The series come from a plot sub
   is drawn muted rather than cycling.
 - **`log_y`**: a y <= 0 is dropped (a gap), and so is a band point whose `hi` is <= 0; a band `lo`
   <= 0 reaches the axis' bottom. The ticks are whole decades when the curves span one or more.
+- **`x_time`** makes the x axis time: every x (the series', the markers', the cursor's and a
+  pick's) is Unix seconds, shown in `utc` or the `local` zone. It is also a flag (`true` is
+  `utc`), `none`, or a state path or computed expression read each frame whose value says which.
+  Without it x is plain numbers, as before. The ticks fall on a nice step for the span (1, 5, 10,
+  15 or 30 seconds or minutes; 1, 2, 3, 6 or 12 hours; a day; a week, from Monday; 1, 2, 3 or 6
+  months; years) in the axis' zone. Under a day a tick reads `14:30` (`14:30:15` under a minute)
+  and one at midnight its date (`Dec 08`); daily ticks read `Mon 08` over ten days or less, else
+  `Dec 08`; a month `Dec 2026`, a year `2026`. Names are English whatever the locale. Hovering reads
+  out the time under the pointer (`Dec 08 14:32 UTC`), and a terminal's heading prints the range:
+
+```text
+Requests a second (14:00..15:00 UTC)
+all: [_               =              #] 3 (1..3)
+cursor: Dec 08 14:45 UTC
+```
+
+  A range within one day is two times; over two days or less, dates and times
+  (`Dec 07 15:00..Dec 08 15:00 UTC`); beyond, dates (`Nov 09..Dec 08 UTC`), with the years over
+  180 days. The heading leaves `x_label` out (the times name the axis); ImGui still draws it under
+  the axis. The local zone is named by its abbreviation (`CST`), or its offset (`UTC+05:30`)
+  where the system has none.
 - **Markers** (`<bind>.m.<j>`): an x, a label and a kind, `best`, `elbow`, `plateau` or `note`
   (the default; another kind warns). Each is a vertical rule (solid for best, dashed for elbow,
   dotted for the others) with its label at the top.
@@ -656,7 +678,7 @@ document can check for it with `(has? "chart")`. The series come from a plot sub
   the pointer, with its band. The canvas is the widget's item, so `tooltip:` and `on_click:` attach
   to it.
 - **A terminal** (FTXUI, tvision; any backend without a chart of its own) prints a heading with the
-  x range, one 32-column sparkline for each series on the shared axes (a space where a column has
+  x range (the time range on a time axis), one 32-column sparkline for each series on the shared axes (a space where a column has
   no finite value), its newest value and its range, then a line for each marker and the cursor:
 
 ```text

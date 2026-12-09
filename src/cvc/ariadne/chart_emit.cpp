@@ -259,6 +259,17 @@ bool chart_log_y(ChartContext &ctx, const Widget &w) {
   return truthy(is_expr(v) ? ctx.eval_text(v) : read_text(ctx.app, ctx.resolve(v)));
 }
 
+ChartTime chart_x_time(ChartContext &ctx, const Widget &w) {
+  const std::string &v = w.x_time;
+  if (v.empty())
+    return ChartTime::None;
+  if (v == "utc")
+    return ChartTime::Utc;
+  if (v == "local")
+    return ChartTime::Local;
+  return chart_time_named(is_expr(v) ? ctx.eval_text(v) : read_text(ctx.app, ctx.resolve(v)));
+}
+
 } // namespace
 
 std::vector<double> parse_chart_numbers(const std::string &text) {
@@ -388,9 +399,17 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
   if (b.ok) {
     if (!notes.empty())
       notes += "; ";
-    notes += (spec.x_label.empty() ? std::string("x") : spec.x_label) + " " + short_number(b.x0) +
-             ".." + short_number(b.x1);
+    if (spec.x_time != ChartTime::None) // the times name the axis: no x_label
+      notes += chart_time_range(b.x0, b.x1, spec.x_time);
+    else
+      notes += (spec.x_label.empty() ? std::string("x") : spec.x_label) + " " + short_number(b.x0) +
+               ".." + short_number(b.x1);
   }
+  // An x for a marker's or the cursor's line: a time on a time axis, else x=<number>.
+  const auto x_text = [&](double x) {
+    return spec.x_time != ChartTime::None ? chart_time_text(x, spec.x_time, b.x1 - b.x0)
+                                          : "x=" + short_number(x);
+  };
   if (!notes.empty())
     head += head.empty() ? notes : " (" + notes + ")";
   if (!head.empty())
@@ -442,9 +461,9 @@ ChartEvent Backend::chart(const char *label, const ChartSpec &spec) {
   }
   for (const ChartMarker &m : spec.markers)
     text_value(chart_marker_kind_name(m.kind),
-               "x=" + short_number(m.x) + (m.label.empty() ? "" : " " + m.label));
+               x_text(m.x) + (m.label.empty() ? "" : " " + m.label));
   if (spec.has_cursor)
-    text_value("cursor", "x=" + short_number(spec.cursor));
+    text_value("cursor", x_text(spec.cursor));
   return {};
 }
 
@@ -506,6 +525,7 @@ void emit_chart(ChartContext &ctx, const Widget &w) {
   ChartSpec &spec = cache.spec;
   spec.legend = w.legend;
   spec.x_label = w.x_label;
+  spec.x_time = chart_x_time(ctx, w);
   spec.height = static_cast<float>(w.plot_height);
   spec.pick = !w.pick.empty();
   spec.has_cursor = false;

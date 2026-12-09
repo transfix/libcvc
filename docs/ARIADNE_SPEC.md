@@ -2560,6 +2560,10 @@ and a play-head.
   0 is a gap.
 - **Markers** are a vertical rule at `x` with its label: `kind` `best`, `elbow`, `plateau` or
   `note` (the default).
+- **`x_time:`** is `utc` or `local` (any case), a flag (`true` is `utc`), `none`, or a key or an
+  expression read each frame whose value is one of those. With it every x is Unix seconds, ticked
+  on a time step in that zone and read out as a time; without it x is plain numbers. A value that
+  is not a scalar warns and is ignored.
 - `legend:` is `top` (the default), `right` or `none`; another value warns and is `top`.
   `x_label:` names the x axis. `cursor:` is a key or an expression whose value is the x of a
   vertical play-head. `height:` is px, 160 by default; one not above 0 warns and is 160.
@@ -2568,9 +2572,9 @@ and a play-head.
 - A chart with neither `bind:` nor `series:` warns, and draws nothing. A `series:` entry with no
   bind warns and is skipped. A series whose x and y, or whose band, differ in length, a style
   word not known, and a marker kind not known each warn once.
-- Without a chart of its own, the backend shows a heading with the x range, a 32-column sparkline
-  per series on the shared axes with its newest value and range, then a line per marker and for
-  the cursor.
+- Without a chart of its own, the backend shows a heading with the x range (the time range, with
+  `x_time:`), a 32-column sparkline per series on the shared axes with its newest value and range,
+  then a line per marker and for the cursor.
 
 **Guide:** §4.
 
