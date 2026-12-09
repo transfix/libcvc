@@ -686,6 +686,7 @@ false)` is the old drain-and-publish exactly); arisrv and arigl turn them on.
 |---|---|---|
 | `arisrv --s7 on\|off` / `CVC_ARISRV_S7=0\|1\|on\|off` | on | **master kill switch**: off forces `--aoi off`, gate off, journal keep, stall drop 0, no admission hold — the pre-S7 relay (plus the disabled `aoi.*` leaves) |
 | `--aoi off\|conference\|hall` / `CVC_ARISRV_AOI` | conference (hall with `--scene large`) | off: no filters, pushes or media gate; `aoi.enabled` 0 |
+| `--entity-aoi-m M` | the `--doc`'s `server: entity_aoi_m:`, else 250 (only with an AOI) | each viewer's pose stream carries only the world's entities within M m of it (in plan), and drops one past M + max(10, M/10) after the downgrade dwell; the ones a participant drives or is stay on every stream; 0 = every entity to every viewer (ARIADNE_WORLDS.md §18.7) |
 | `--aoi-video-max K` | 0 (all) | opt-in nearest-*K* full-rate cameras; the rest of the inner peers as thumbnails |
 | `--relay-gate on\|off` | on | off: forward every client frame |
 | `--relay-journal trim\|keep` | trim | keep: journal backfill on connect, no trim |
