@@ -188,6 +188,43 @@ not settle:
   such: end-to-end against everyone but an actively malicious hub, unless the users compare
   fingerprints.
 
+### 2.4 As built (X9a)
+
+- **The code.** `cvc/state/relay_stream_e2ee.h` holds the handshake and the cipher. The client
+  (room_streams.h) uses it whenever its host has a device key (`set_e2ee`).
+- **What the relay publishes.** It writes `device.key` beside the device tag, from the same link
+  and under the same rule (room_net.h's `write_link_devices`). Its value is base64.
+- **The hello.** Each end's hello is 129 bytes: a version byte (1), the device key, the ephemeral
+  key and the signature.
+  - The signed bytes are `"cvc-x9-v1"`, then the stream id, `opener` or `receiver`, its own pid,
+    the peer's pid, its device key and the ephemeral key. Each part is length-prefixed, as
+    `device_proof_message` does it.
+  - Since the hello names the device key, a key directory can vouch for that key later (§2.3).
+  - The opener's hello is `meta`'s `x9` entry. The receiver's goes in the new
+    `StreamCredit.handshake` (field 3, at most 4 KiB). The relay passes it on and refuses one on a
+    later credit.
+- **Waiting for a key.** A hello may arrive before the peer's published key does: the tree and the
+  stream go by different paths. The end looks again every 100 ms, for up to 5 s, and then closes
+  the stream with `error`.
+- **The meta, before the accept.** The application's meta is the first message. The receiver's
+  first credit is the handshake plus room for that message: 24 + 17 + 4096 bytes. The program is
+  offered the stream only once that message has been decrypted, so `on-room-stream` hands it the
+  meta as before.
+  - The program's accept is the receiver's next credit, sized so that the window it named is what
+    is outstanding.
+  - The opener's `room-stream-open` returns on that accept.
+  - The relay's 30 s first-credit deadline no longer applies once the handshake credit has gone, so
+    the receiver itself refuses an offer its program has not taken in 30 s.
+- **The last message.** The opener keeps 17 bytes of credit back so its last message always fits.
+  A `done` ends a read with nil only after that message has come; a `done` without it is
+  `error`.
+- **Refusals.** A host with a device key refuses a plain offer ("only end-to-end encrypted
+  streams"). That includes one whose handshake a relay stripped. A host without one refuses an
+  encrypted offer.
+- **The fingerprint.** `(room-stream-fingerprint h)` is a BLAKE2b hash (`crypto_generichash`) of
+  "cvc-x9-fingerprint-v1" and the two device keys in sorted order. It is shown as 40 hex digits in
+  groups of 5, as `e2ee-fingerprint` is.
+
 ## 3. The host hook (arisrvx)
 
 `@stream_admit(from_principal, from_pid, to_pid, tag)`. `tag` is the plain admission tag in

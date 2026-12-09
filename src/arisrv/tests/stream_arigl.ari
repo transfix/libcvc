@@ -9,6 +9,10 @@
 #   receiver  takes the offer, accepts it with a 256 KiB window, reads to the end, and checks the
 #             sender, the tag, the length and the hash
 #
+# Each has a device key (CVC_DEVICE_KEY), so the stream is end to end encrypted (RELAY_STREAMS.md
+# §2.2): each checks the other's handshake against the key the relay publishes, and both print the
+# fingerprint their users would compare.
+#
 # Each prints "stream_arigl <role>: ok" and quits 0; a frame budget it runs out of quits 1, saying
 # where it was. The open may come before the relay's roster lists Bob (it reads it about five times
 # a second): the relay refuses it, and the client sends it once more.
@@ -68,6 +72,7 @@ on_tick: |
           (set at (+ at k))
           (if (= k 0)
               (assert (room-stream-writable h 30) (room-stream-status h))))
+        (state-set "t.fp" (room-stream-fingerprint h))
         (assert (room-stream-close h) (room-stream-status h))
         (state-set "t.h" h)
         (t-phase "flush")))
@@ -76,6 +81,8 @@ on_tick: |
       (let ((s (room-stream-status (state-get "t.h"))))
         (assert (= (get-attr s "code") "done") s)
         (assert (= (get-attr s "sent") (int (state-get "args.bytes"))) s)
+        (assert (get-attr s "e2ee") s)
+        (t-say (str-concat "fingerprint " (state-get "t.fp")))
         (t-say "ok")
         (t-phase "done")
         (quit 0)))
@@ -101,6 +108,8 @@ on_tick: |
         (assert (= (bytes.length all) (int (state-get "t.length"))) (room-stream-status h))
         (assert (= (sha256-hex all) (state-get "t.sha")) "the bytes differ")
         (assert (= (get-attr (room-stream-status h) "code") "done") (room-stream-status h))
+        (assert (get-attr (room-stream-status h) "e2ee") (room-stream-status h))
+        (t-say (str-concat "fingerprint " (room-stream-fingerprint h)))
         (t-say (str-concat "ok, " (str (bytes.length all)) " bytes"))
         (t-phase "done")
         (quit 0)))

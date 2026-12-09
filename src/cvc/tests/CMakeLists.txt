@@ -57,6 +57,9 @@ add_executable(e2ee_test e2ee_test.cpp)
 add_executable(ariadne_e2ee_test ariadne_e2ee_test.cpp)
 # Relay byte streams in a client (cvc/ariadne/conference/room_streams.h, RELAY_STREAMS.md X8b).
 add_executable(ariadne_room_streams_test ariadne_room_streams_test.cpp)
+# Their end-to-end encryption (cvc/state/relay_stream_e2ee.h, X9); also built as plain wasm for node
+# (../CMakeLists.txt, CVC_BUILD_WASM_GUEST_TESTS).
+add_executable(relay_stream_e2ee_test relay_stream_e2ee_test.cpp)
 add_executable(net_oidc_test net_oidc_test.cpp)
 # The network, credentials, end-to-end keys and sign-ins per principal (ARIADNE_SHELL.md 4.12).
 add_executable(ariadne_net_principal_test ariadne_net_principal_test.cpp)
@@ -553,6 +556,7 @@ set(TEST_TARGETS
   e2ee_test
   ariadne_e2ee_test
   ariadne_room_streams_test
+  relay_stream_e2ee_test
   net_oidc_test
   ariadne_net_principal_test
   ariadne_main_window_test
@@ -1303,6 +1307,13 @@ target_link_libraries(ariadne_e2ee_test
 )
 
 target_link_libraries(ariadne_room_streams_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(relay_stream_e2ee_test
   PRIVATE
     cvc
     GTest::gtest
@@ -3649,6 +3660,7 @@ cvc_discover_tests(net_policy_test)
 cvc_discover_tests(e2ee_test)
 cvc_discover_tests(ariadne_e2ee_test)
 cvc_discover_tests(ariadne_room_streams_test)
+cvc_discover_tests(relay_stream_e2ee_test)
 cvc_discover_tests(net_oidc_test)
 cvc_discover_tests(ariadne_net_principal_test)
 cvc_discover_tests(ariadne_main_window_test)

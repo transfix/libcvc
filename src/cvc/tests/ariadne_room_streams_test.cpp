@@ -5,13 +5,16 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/conference/room_streams.h>
 #include <cvc/ariadne/files.h>
 #include <cvc/core/app.h>
+#include <cvc/state/relay_stream_e2ee.h>
 #include <cvc/state/relay_streams.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex
+#include <cvc/state/state_device_key.h>
 #include <functional>
 #include <gtest/gtest.h>
 #include <map>
@@ -108,10 +111,27 @@ struct test_relay {
     std::lock_guard<std::mutex> lk(mu);
     joined.insert(pid);
   }
+  // The device key it publishes for PID (room_net.h's participants.<pid>.device.key).
+  void publish(const std::string &pid, const std::string &key) {
+    std::lock_guard<std::mutex> lk(mu);
+    published[pid] = key;
+  }
+  std::string published_key(const std::string &pid) {
+    std::lock_guard<std::mutex> lk(mu);
+    const auto it = published.find(pid);
+    return it == published.end() ? std::string() : it->second;
+  }
+  // Every StreamOpen meta and StreamData bytes the relay carried.
+  std::string carried() {
+    std::lock_guard<std::mutex> lk(mu);
+    return seen;
+  }
 
   cvc::relay_streams table;
   std::mutex mu;
   std::set<std::string> joined;
+  std::map<std::string, std::string> published;
+  std::string seen;
   std::map<std::string, cvc::relay_stream_link *> links; // set up before any frame
 };
 
@@ -120,7 +140,9 @@ struct end_point {
   end_point(test_relay &r, std::string p, bool joined = true) : relay(r), pid(std::move(p)) {
     client = std::make_shared<room_stream_client>("room", pid);
     std::weak_ptr<room_stream_client> w = client;
-    link = std::make_unique<pipe_link>([w](relay_stream_frame &&f) {
+    link = std::make_unique<pipe_link>([this, w](relay_stream_frame &&f) {
+      if (!tapped(tap_in, f))
+        return; // a relay that drops it on the way
       if (const auto c = w.lock())
         c->on_frame(std::move(f));
     });
@@ -130,9 +152,33 @@ struct end_point {
     client->attach([this, &r, l = link.get(), id = pid](relay_stream_frame f) {
       if (down)
         return std::size_t(0); // its link is gone, and the client not told yet
+      if (!tapped(tap_out, f))
+        return std::size_t(1);
+      {
+        std::lock_guard<std::mutex> lk(r.mu);
+        r.seen += f.meta + f.bytes;
+      }
       r.table.on_frame(*l, id, std::string(), std::move(f));
       return std::size_t(1);
     });
+  }
+  // This end encrypts its streams with a device key the relay publishes for it.
+  void encrypt(char seed) {
+    key = cvc::state_device_signer::derive(std::string(32, seed), "ws://relay.test:7700");
+    relay.publish(pid, key ? key->public_key() : std::string());
+    client->set_e2ee(key, [&r = relay](const std::string &p) { return r.published_key(p); });
+  }
+  // What a relay that lies does to a frame on its way from this end (tap_out) or to it (tap_in):
+  // false drops it. Set before the frames it means to change.
+  using tap_fn = std::function<bool(relay_stream_frame &)>;
+  bool tapped(const tap_fn &tap, relay_stream_frame &f) {
+    std::lock_guard<std::mutex> lk(tap_mu);
+    return !tap || tap(f);
+  }
+  void set_tap(tap_fn in, tap_fn out) {
+    std::lock_guard<std::mutex> lk(tap_mu);
+    tap_in = std::move(in);
+    tap_out = std::move(out);
   }
   ~end_point() { gone(); }
   // Its connection goes, as a transport's does: the table tells the other ends, and the client
@@ -149,29 +195,39 @@ struct end_point {
   test_relay &relay;
   std::string pid;
   std::atomic<bool> down{false};
+  std::shared_ptr<const cvc::state_device_signer> key;
+  std::mutex tap_mu;
+  tap_fn tap_in, tap_out;
   std::shared_ptr<room_stream_client> client;
   std::unique_ptr<pipe_link> link;
 };
 
-// What an open came to.
+// What an open came to. Its answer is kept where the callback can still reach it after the test
+// is through with this (an open still waiting is answered `gone` as its hosts go).
 struct opened {
-  std::mutex mu;
-  bool done = false;
-  int answers = 0;
-  room_stream_client::outcome o;
+  struct box {
+    std::mutex mu;
+    bool done = false;
+    int answers = 0;
+    room_stream_client::outcome o;
+  };
+  std::shared_ptr<box> b = std::make_shared<box>();
+  bool &done = b->done;
+  int &answers = b->answers;
+  room_stream_client::outcome &o = b->o;
   room_stream_client::open_done fn() {
-    return [this](const room_stream_client::outcome &out) {
-      std::lock_guard<std::mutex> lk(mu);
-      done = true;
-      ++answers;
-      o = out;
+    return [b = b](const room_stream_client::outcome &out) {
+      std::lock_guard<std::mutex> lk(b->mu);
+      b->done = true;
+      ++b->answers;
+      b->o = out;
     };
   }
   bool wait(int ms = 10000) {
     return wait_until(
         [&] {
-          std::lock_guard<std::mutex> lk(mu);
-          return done;
+          std::lock_guard<std::mutex> lk(b->mu);
+          return b->done;
         },
         ms);
   }
@@ -522,6 +578,246 @@ TEST(RoomStreamClient, MetaIsAMapOfTheApplicationsAndTheTag) {
   EXPECT_EQ(conf::stream_handle("short"), "");
 }
 
+// ── end to end (X9) ────────────────────────────────────────────────────────────────────────────
+
+namespace {
+
+#define REQUIRE_E2EE()                                                                             \
+  if (!cvc::relay_stream_e2ee_available())                                                         \
+  GTEST_SKIP() << "built without libsodium or device keys (OpenSSL)"
+
+// Open an encrypted stream from A to B and have B accept it: the handle, or "" (with A's outcome in
+// OP).
+std::string open_and_accept(end_point &a, end_point &b, opened &op, const std::string &meta,
+                            std::uint64_t window = 0) {
+  const std::string h = a.client->open(b.pid, meta, {}, op.fn());
+  room_stream_client::offer o;
+  if (!wait_until([&] { return b.client->take_offer(o) || op.done; }) || op.done)
+    return std::string();
+  std::string error;
+  if (!b.client->accept(o.handle, window, error))
+    return std::string();
+  return op.wait() && op.o.ok ? h : std::string();
+}
+
+} // namespace
+
+TEST(RoomStreamClient, AnEncryptedStreamCarriesOnlyCiphertextAndBothEndsShowOneFingerprint) {
+  REQUIRE_E2EE();
+  test_relay r;
+  end_point a(r, "alice"), b(r, "bob");
+  a.encrypt('a');
+  b.encrypt('b');
+  ASSERT_TRUE(a.client->e2ee() && b.client->e2ee());
+
+  opened op;
+  room_stream_client::open_options opts;
+  opts.tag = "offer-9";
+  opts.max_chunk = 16 * 1024;
+  const std::string h = a.client->open("bob", "secret meta", opts, op.fn());
+  room_stream_client::offer o;
+  ASSERT_TRUE(wait_until([&] { return b.client->take_offer(o); }));
+  EXPECT_EQ(o.meta, "secret meta") << "the program gets the meta, decrypted";
+  EXPECT_EQ(o.tag, "offer-9") << "the tag stays plain, for the relay's program";
+  EXPECT_FALSE(op.done) << "the open waits for the program's accept";
+  std::string error;
+  ASSERT_TRUE(b.client->accept(h, 64 * 1024, error)) << error;
+  ASSERT_TRUE(op.wait());
+  ASSERT_TRUE(op.o.ok) << op.o.code << ": " << op.o.reason;
+
+  const std::string data = "MARKER-" + pattern(512 * 1024);
+  std::string got, end_code;
+  std::thread reader([&] {
+    for (;;) {
+      const room_stream_client::read_result rr = b.client->read(h);
+      got += rr.bytes;
+      if (!rr.known || rr.ended) {
+        end_code = rr.code;
+        return;
+      }
+      if (rr.bytes.empty())
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+  });
+  std::size_t at = 0;
+  while (at < data.size()) {
+    std::size_t taken = 0;
+    ASSERT_TRUE(a.client->send(h, std::string_view(data).substr(at), taken, error)) << error;
+    at += taken;
+    if (taken == 0)
+      ASSERT_TRUE(wait_until([&] { return a.client->room_for(h) > 0; }));
+  }
+  EXPECT_TRUE(a.client->close(h, std::string(), std::string()));
+  reader.join();
+  EXPECT_TRUE(got == data) << got.size() << " of " << data.size();
+  EXPECT_EQ(end_code, "done") << "its last message came";
+  EXPECT_LE(r.table.peak_stream_queued(), 64u * 1024u);
+
+  const std::string carried = r.carried();
+  EXPECT_EQ(carried.find("secret meta"), std::string::npos) << "the relay never saw the meta";
+  EXPECT_EQ(carried.find("MARKER-"), std::string::npos) << "nor the bytes";
+  EXPECT_NE(carried.find("offer-9"), std::string::npos) << "only the tag";
+
+  const std::string fp = a.client->fingerprint(h);
+  EXPECT_EQ(fp.size(), 47u);
+  EXPECT_EQ(fp, b.client->fingerprint(h));
+  EXPECT_EQ(fp, cvc::x9_fingerprint(a.key->public_key(), b.key->public_key()));
+  room_stream_client::status st;
+  ASSERT_TRUE(b.client->status_of(h, st));
+  EXPECT_TRUE(st.e2ee);
+  EXPECT_EQ(st.received, data.size()) << "counted in plaintext";
+}
+
+TEST(RoomStreamClient, ARelayThatPublishesAnotherDeviceKeyIsCaughtAtEitherEnd) {
+  REQUIRE_E2EE();
+  test_relay r;
+  end_point a(r, "alice"), b(r, "bob");
+  a.encrypt('a');
+  b.encrypt('b');
+  const auto mallory =
+      cvc::state_device_signer::derive(std::string(32, 'm'), "ws://relay.test:7700");
+
+  // It publishes its own key for alice: bob checks her hello against it, and closes the stream.
+  r.publish("alice", mallory->public_key());
+  opened op;
+  a.client->open("bob", "meta", {}, op.fn());
+  ASSERT_TRUE(op.wait());
+  EXPECT_EQ(op.o.code, "error");
+  EXPECT_NE(op.o.reason.find("not the one the relay published"), std::string::npos) << op.o.reason;
+  room_stream_client::offer o;
+  EXPECT_FALSE(b.client->take_offer(o)) << "the program is never offered it";
+
+  // It publishes its own key for bob: alice checks bob's answer, and ends it before any meta goes.
+  r.publish("alice", a.key->public_key());
+  r.publish("bob", mallory->public_key());
+  opened op2;
+  const std::string h = a.client->open("bob", "the meta", {}, op2.fn());
+  ASSERT_TRUE(op2.wait());
+  EXPECT_EQ(op2.o.code, "error");
+  EXPECT_NE(op2.o.reason.find("bob"), std::string::npos) << op2.o.reason;
+  EXPECT_EQ(r.carried().find("the meta"), std::string::npos);
+  room_stream_client::status st;
+  ASSERT_TRUE(wait_until([&] { return b.client->status_of(h, st) && st.state == "ended"; }));
+  EXPECT_EQ(st.code, "error") << "and bob hears why";
+}
+
+TEST(RoomStreamClient, AnEncryptedStreamCutShortOrMissingAChunkIsCaught) {
+  REQUIRE_E2EE();
+  test_relay r;
+  end_point a(r, "alice"), b(r, "bob");
+  a.encrypt('a');
+  b.encrypt('b');
+
+  // A relay that passes the opener's `done` on but drops its last message.
+  opened op;
+  const std::string h = open_and_accept(a, b, op, "m");
+  ASSERT_NE(h, "");
+  std::size_t taken = 0;
+  std::string error;
+  ASSERT_TRUE(a.client->send(h, "most of it", taken, error));
+  room_stream_client::status st;
+  ASSERT_TRUE(wait_until([&] { return b.client->status_of(h, st) && st.waiting == 10; }));
+  a.set_tap(nullptr,
+            [](relay_stream_frame &f) { return f.type != relay_stream_frame::kind::data; });
+  EXPECT_TRUE(a.client->close(h, "done", std::string()));
+  ASSERT_TRUE(wait_until([&] { return b.client->status_of(h, st) && st.state == "ended"; }));
+  room_stream_client::read_result rr = b.client->read(h);
+  EXPECT_EQ(rr.bytes, "most of it");
+  rr = b.client->read(h);
+  ASSERT_TRUE(rr.ended);
+  EXPECT_EQ(rr.code, "error") << "a `done` without its last message is not whole";
+  EXPECT_NE(rr.reason.find("cut short"), std::string::npos) << rr.reason;
+
+  // A relay that drops a chunk and numbers the rest to hide it.
+  a.set_tap(nullptr, nullptr);
+  opened op2;
+  const std::string h2 = open_and_accept(a, b, op2, "m");
+  ASSERT_NE(h2, "");
+  int data_seen = 0;
+  b.set_tap(
+      [&data_seen](relay_stream_frame &f) {
+        if (f.type != relay_stream_frame::kind::data)
+          return true;
+        ++data_seen;
+        if (data_seen == 2) // seq 0 is the meta; this is the first chunk sent
+          return false;
+        if (data_seen > 2)
+          --f.seq;
+        return true;
+      },
+      nullptr);
+  for (const char *part : {"one", "two", "three"}) {
+    ASSERT_TRUE(a.client->send(h2, part, taken, error));
+    ASSERT_EQ(taken, std::strlen(part));
+  }
+  ASSERT_TRUE(wait_until([&] { return b.client->status_of(h2, st) && st.state == "ended"; }));
+  EXPECT_EQ(st.code, "error");
+  EXPECT_NE(st.reason.find("did not decrypt"), std::string::npos) << st.reason;
+  ASSERT_TRUE(wait_until([&] { return a.client->status_of(h2, st) && st.state == "ended"; }))
+      << "the opener hears it";
+  EXPECT_EQ(st.code, "error");
+}
+
+TEST(RoomStreamClient, AnEncryptingHostRefusesAPlainOrStrippedOffer) {
+  REQUIRE_E2EE();
+  test_relay r;
+  end_point a(r, "alice"), b(r, "bob");
+  b.encrypt('b');
+  // alice has no device key: her stream is plain, and bob takes none.
+  opened op;
+  a.client->open("bob", "m", {}, op.fn());
+  ASSERT_TRUE(op.wait());
+  EXPECT_EQ(op.o.code, "refused");
+  EXPECT_NE(op.o.reason.find("only end-to-end encrypted"), std::string::npos) << op.o.reason;
+
+  // A relay that strips the handshake from an encrypted open, to read it: refused the same.
+  a.encrypt('a');
+  a.set_tap(nullptr, [](relay_stream_frame &f) {
+    if (f.type == relay_stream_frame::kind::open) {
+      std::string meta, tag;
+      conf::parse_stream_meta(f.meta, meta, tag);
+      f.meta = conf::stream_meta_wire(meta, tag);
+    }
+    return true;
+  });
+  opened op2;
+  a.client->open("bob", "m", {}, op2.fn());
+  ASSERT_TRUE(op2.wait());
+  EXPECT_EQ(op2.o.code, "refused");
+}
+
+TEST(RoomStreamClient, AHandshakeWaitsForThePeersKeyAndEndsWithoutOne) {
+  REQUIRE_E2EE();
+  test_relay r;
+  end_point a(r, "alice"), b(r, "bob");
+  a.encrypt('a');
+  b.encrypt('b');
+  a.client->set_waits(std::chrono::milliseconds(400), std::chrono::milliseconds(30000));
+  b.client->set_waits(std::chrono::milliseconds(400), std::chrono::milliseconds(30000));
+
+  // alice's key is published a little after her open reaches bob: he waits for it.
+  const std::string alice_key = r.published_key("alice");
+  r.publish("alice", std::string());
+  opened op;
+  const std::string h = a.client->open("bob", "m", {}, op.fn());
+  room_stream_client::status st;
+  ASSERT_TRUE(wait_until([&] { return b.client->status_of(h, st); }));
+  EXPECT_EQ(st.state, "opening") << "checking alice's handshake";
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  r.publish("alice", alice_key);
+  room_stream_client::offer o;
+  ASSERT_TRUE(wait_until([&] { return b.client->take_offer(o); }));
+
+  // Never published: the stream ends once the wait is over.
+  r.publish("alice", std::string());
+  opened op2;
+  a.client->open("bob", "m", {}, op2.fn());
+  ASSERT_TRUE(op2.wait(3000));
+  EXPECT_EQ(op2.o.code, "error");
+  EXPECT_NE(op2.o.reason.find("no device key is published for alice"), std::string::npos)
+      << op2.o.reason;
+}
+
 // ── the verbs ──────────────────────────────────────────────────────────────────────────────────
 
 namespace {
@@ -650,6 +946,44 @@ TEST(AriadneRoomStreams, AWaitPastAnyTimersReachStillWaits) {
   EXPECT_EQ(a.how, "ok");
   EXPECT_EQ(val(a.app, "ui.a.took"), "16");
   EXPECT_EQ(val(a.app, "ui.a.writable"), "true");
+}
+
+TEST(AriadneRoomStreams, WithDeviceKeysTheVerbsEncryptAndShowOneFingerprint) {
+  REQUIRE_E2EE();
+  test_relay r;
+  host a(r, "alice", "ui.a"), b(r, "bob", "ui.b");
+  a.end.encrypt('a');
+  b.end.encrypt('b');
+  a.start(R"((begin
+    (set h (room-stream-open "bob" (dict "tth" "T" "length" 6) (dict "tag" "offer-3")))
+    (state-set "e2ee" (get-attr (room-stream-status h) "e2ee"))
+    (state-set "fp" (room-stream-fingerprint h))
+    (room-stream-send h "secret")
+    (room-stream-close h)))");
+  ASSERT_TRUE(drain_until({&a, &b}, [&] { return !b.end.client->statuses().empty(); }));
+  b.start(R"((begin
+    (set h (on-room-stream (lambda (h from meta)
+      (state-set "tth" (get-attr meta "tth"))
+      (room-stream-accept h)
+      h)))
+    (while (not h)
+      (sleep 0.01)
+      (set h (on-room-stream (lambda (h from meta) (state-set "tth" (get-attr meta "tth"))
+                                                   (room-stream-accept h) h))))
+    (state-set "fp" (room-stream-fingerprint h))
+    (state-set "got" (bytes.decode (room-stream-read h)))
+    (state-set "end" (if (room-stream-read h) "more" "done"))))");
+  ASSERT_TRUE(drain_until({&a, &b}, [&] { return a.ended() && b.ended(); }))
+      << "a: " << a.how << ", b: " << b.how;
+  EXPECT_EQ(a.how, "ok");
+  EXPECT_EQ(b.how, "ok");
+  EXPECT_EQ(val(a.app, "ui.a.e2ee"), "true");
+  EXPECT_EQ(val(b.app, "ui.b.tth"), "T") << "the meta, decrypted for the program";
+  EXPECT_EQ(val(b.app, "ui.b.got"), "secret");
+  EXPECT_EQ(val(b.app, "ui.b.end"), "done");
+  EXPECT_EQ(val(a.app, "ui.a.fp").size(), 47u);
+  EXPECT_EQ(val(a.app, "ui.a.fp"), val(b.app, "ui.b.fp")) << "what the two users compare";
+  EXPECT_EQ(r.carried().find("secret"), std::string::npos);
 }
 
 TEST(AriadneRoomStreams, AStreamCutShortRaisesWhereItIsRead) {

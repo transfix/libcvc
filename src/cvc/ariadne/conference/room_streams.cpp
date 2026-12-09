@@ -9,7 +9,9 @@
 #include <cvc/ariadne/conference/room_streams.h>
 #include <cvc/ariadne/files.h> // picked_files: room-stream-file-send's file
 #include <cvc/core/app.h>
+#include <cvc/state/relay_stream_e2ee.h> // X9: the handshake, the stream's cipher
 #include <cvc/state/state.h>
+#include <cvc/state/state_device_key.h>
 #include <cvc/state/state_exec/async_call.h>
 #include <cvc/state/state_exec/async_host.h>
 #include <cvc/state/state_exec/builtins.h> // register_fn
@@ -159,18 +161,24 @@ std::string stream_handle(const std::string &stream_id) {
   return "rs:" + hex_of(stream_id);
 }
 
-std::string stream_meta_wire(const std::string &meta, const std::string &tag) {
+std::string stream_meta_wire(const std::string &meta, const std::string &tag,
+                             const std::string &hello) {
   se::value_t m = se::make_dict();
   if (!meta.empty())
     se::set_field(m, "meta", se::make_bytes(meta));
   if (!tag.empty())
     se::set_field(m, "tag", se::value_t(tag));
+  if (!hello.empty())
+    se::set_field(m, "x9", se::make_bytes(hello));
   return se::encode_cbor(m);
 }
 
-bool parse_stream_meta(const std::string &wire, std::string &meta, std::string &tag) {
+bool parse_stream_meta(const std::string &wire, std::string &meta, std::string &tag,
+                       std::string *hello) {
   meta.clear();
   tag.clear();
+  if (hello)
+    hello->clear();
   if (wire.empty())
     return true;
   se::value_t v;
@@ -186,15 +194,17 @@ bool parse_stream_meta(const std::string &wire, std::string &meta, std::string &
     return false;
   }
   for (const auto &[key, value] : **d)
-    if (key != "meta" && key != "tag") {
+    if (key != "meta" && key != "tag" && key != "x9") {
       meta = wire;
       return false;
     }
   const se::value_t *m = se::field(v, "meta");
   const se::value_t *t = se::field(v, "tag");
+  const se::value_t *x = se::field(v, "x9");
   const se::bytes_value *mb = m ? std::get_if<se::bytes_value>(&m->v) : nullptr;
   const std::string *ts = t ? std::get_if<std::string>(&t->v) : nullptr;
-  if ((m && !mb) || (t && !ts)) {
+  const se::bytes_value *xb = x ? std::get_if<se::bytes_value>(&x->v) : nullptr;
+  if ((m && !mb) || (t && !ts) || (x && !xb)) {
     meta = wire;
     return false;
   }
@@ -202,6 +212,8 @@ bool parse_stream_meta(const std::string &wire, std::string &meta, std::string &
     meta = mb->data;
   if (ts)
     tag = *ts;
+  if (xb && hello)
+    *hello = xb->data;
   return true;
 }
 
@@ -297,7 +309,16 @@ struct room_stream_client::impl : std::enable_shared_from_this<room_stream_clien
 
   const std::string room, pid;
 
-  enum class phase { opening, offered, open, ended };
+  // A stream's course. An encrypted one (X9) has two more steps before it is offered (receiver) or
+  // open (opener): `verifying`, while the peer's hello waits for the device key the relay
+  // publishes for the peer, and the receiver's `meta`, while it waits for the opener's first
+  // message (the stream's header and the application's meta) for its first credit.
+  enum class phase { opening, verifying, meta, offered, open, ended };
+  // What came and has not been read: its plaintext, and what it took of the credit.
+  struct chunk {
+    std::string bytes;
+    std::uint64_t wire = 0;
+  };
   struct stream {
     std::string id, handle, peer, tag;
     bool opener = false;
@@ -305,17 +326,26 @@ struct room_stream_client::impl : std::enable_shared_from_this<room_stream_clien
     relay_stream_code code = relay_stream_code::none;
     std::string reason;
     bool end_read = false; // a read has found its end once
-    // The opener's.
+    // End to end (X9): this end's session, and the peer's hello while its key is looked for.
+    std::unique_ptr<x9_session> x9;
+    std::string peer_hello;
+    int key_tries = 0;
+    // The opener's. Credit is counted in what goes on the wire (an encrypted chunk's plaintext
+    // and its overhead), sent in plaintext.
     std::string meta_wire; // the open, for its retry
+    std::string app_meta;  // encrypted: the stream's first message
+    bool meta_sent = false; // encrypted: the first message went, and the next credit accepts
     std::uint32_t max_chunk = kStreamChunkDefault;
     bool retry = true;
     int tries = 0;
-    std::uint64_t granted = 0, sent = 0, seq = 0;
-    open_done done; // until the first credit or the end
-    // The receiver's.
+    std::uint64_t granted = 0, sent = 0, sent_wire = 0, seq = 0;
+    open_done done; // until the receiver accepts, or the end
+    // The receiver's: `received` and `waiting` in plaintext, the credit in wire bytes.
     std::string meta;
-    std::uint64_t window = 0, given = 0, received = 0, ungranted = 0, next_seq = 0, waiting = 0;
-    std::deque<std::string> inbox;
+    bool final_in = false; // encrypted: the opener's last message came
+    std::uint64_t window = 0, given = 0, received = 0, received_wire = 0, ungranted = 0,
+                  next_seq = 0, waiting = 0;
+    std::deque<chunk> inbox;
     std::size_t head = 0; // bytes of inbox.front() already read
   };
 
@@ -359,6 +389,10 @@ struct room_stream_client::impl : std::enable_shared_from_this<room_stream_clien
   send_fn send;
   queued_fn queued;
   mutable std::mutex mu;
+  // End to end (set_e2ee): this device's key, and the key the relay published for a pid.
+  std::shared_ptr<const cvc::state_device_signer> signer;
+  key_lookup_fn lookup;
+  std::chrono::milliseconds key_wait{kStreamKeyWaitMs}, offer_wait{kStreamOfferWaitMs};
   std::unordered_map<std::string, std::shared_ptr<stream>> streams; // by id
   std::deque<std::string> offers;                                   // ids not taken yet
   std::deque<std::string> ended;                                    // ids, oldest first
@@ -441,6 +475,121 @@ struct room_stream_client::impl : std::enable_shared_from_this<room_stream_clien
       }
   }
 
+  // Look S's peer's hello over (under mu): its key found and the hello good (true, and FRAMES has
+  // what follows: the receiver's first credit, or the opener's first message), its key not
+  // published yet (false, `wait`), or it ended (false; FRAMES has the close).
+  bool check_hello(stream &s, std::vector<relay_stream_frame> &frames, bool &wait,
+                   after_change &out) {
+    wait = false;
+    const std::string key = lookup ? lookup(s.peer) : std::string();
+    std::string why;
+    if (key.empty()) {
+      if (++s.key_tries * kStreamKeyPollMs < key_wait.count()) {
+        wait = true;
+        return false;
+      }
+      why = "no device key is published for " + s.peer + " (an end-to-end stream checks it)";
+    } else {
+      why = s.x9->finish(s.peer_hello, key);
+    }
+    s.peer_hello.clear();
+    if (why.empty() && !s.opener) {
+      // Room for the opener's first message, the header and the application's meta.
+      s.now = phase::meta;
+      s.given = kStreamMetaCredit;
+      frames.push_back(relay_stream_credit(s.id, kStreamMetaCredit, s.x9->hello()));
+      return true;
+    }
+    if (why.empty()) {
+      std::string first = s.x9->header();
+      first += s.x9->seal(s.app_meta, false);
+      if (first.size() > s.granted - s.sent_wire)
+        why = "the receiver's first credit leaves no room for the stream's meta";
+      else {
+        s.sent_wire += first.size();
+        s.meta_sent = true;
+        s.now = phase::opening;
+        s.app_meta.clear();
+        frames.push_back(relay_stream_data(s.id, s.seq++, std::move(first)));
+        return true;
+      }
+    }
+    frames.push_back(relay_stream_close(s.id, relay_stream_code::error, why));
+    end(s, relay_stream_code::error, why, out);
+    return false;
+  }
+
+  // Look S's peer's hello over again after a while; schedule_check keeps at it until its key is
+  // published or key_wait passes.
+  void schedule_check(const std::string &id) {
+    std::weak_ptr<impl> w = weak_from_this();
+    after(kStreamKeyPollMs, [w, id] {
+      if (const auto i = w.lock())
+        i->recheck(id);
+    });
+  }
+  void recheck(const std::string &id) {
+    after_change out;
+    std::vector<relay_stream_frame> frames;
+    bool wait = false;
+    {
+      std::lock_guard<std::mutex> sl(send_mu);
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        const auto s = find(id);
+        if (!s || s->now != phase::verifying)
+          return;
+        check_hello(*s, frames, wait, out);
+      }
+      put_all(id, std::move(frames), out);
+    }
+    if (wait)
+      schedule_check(id);
+    finish(out);
+  }
+
+  // An encrypted offer the program has not taken (it was given room for the meta, so the relay
+  // has no first credit to wait for) is refused after offer_wait.
+  void schedule_expiry(const std::string &id) {
+    std::weak_ptr<impl> w = weak_from_this();
+    after(static_cast<int>(offer_wait.count()), [w, id] {
+      const auto i = w.lock();
+      if (!i)
+        return;
+      after_change out;
+      {
+        std::lock_guard<std::mutex> sl(i->send_mu);
+        relay_stream_frame f;
+        {
+          std::lock_guard<std::mutex> lk(i->mu);
+          const auto s = i->find(id);
+          if (!s || s->now != phase::offered)
+            return;
+          const std::string why = "the offer was not taken in time";
+          f = relay_stream_close(id, relay_stream_code::refused, why);
+          i->end(*s, relay_stream_code::refused, why, out);
+        }
+        i->put(std::move(f));
+      }
+      i->finish(out);
+    });
+  }
+
+  // The plaintext the opener may send on S now, in chunks of max_chunk, keeping room for the
+  // encrypted stream's last message (under mu).
+  std::uint64_t room_of(const stream &s) const {
+    if (s.now != phase::open)
+      return 0;
+    const std::uint64_t credit = s.granted - s.sent_wire;
+    if (!s.x9)
+      return credit;
+    // Whole chunks of max_chunk on the wire, then what is left after one more message's overhead.
+    const std::uint64_t left = credit > kX9ChunkOverhead ? credit - kX9ChunkOverhead : 0;
+    const std::uint64_t whole = left / s.max_chunk, rest = left % s.max_chunk;
+    return whole * (s.max_chunk - kX9ChunkOverhead) +
+           (rest > kX9ChunkOverhead ? rest - kX9ChunkOverhead : 0);
+  }
+
   // The receiver read N bytes of S (under mu): the credit to grant now, or 0.
   std::uint64_t regrant(stream &s, std::uint64_t n) {
     s.ungranted += n;
@@ -514,45 +663,93 @@ void room_stream_client::fail_all(const std::string &why) {
 void room_stream_client::on_frame(cvc::relay_stream_frame &&f) {
   impl &m = *_impl;
   impl::after_change out;
-  std::vector<relay_stream_frame> reply; // a close this end answers with
+  std::vector<relay_stream_frame> reply; // what this end answers with: a close, a credit, data
   std::string reply_id;
-  bool retry = false;
+  bool retry = false, check = false, expire = false;
   {
     std::lock_guard<std::mutex> lk(m.mu);
     const std::shared_ptr<impl::stream> s = m.find(f.stream_id);
+    // The end of S: it closes here and tells the other end why.
+    const auto fail = [&](impl::stream &st, relay_stream_code code, const std::string &why) {
+      reply_id = st.id;
+      reply.push_back(relay_stream_close(st.id, code, why));
+      m.end(st, code, why, out);
+    };
     switch (f.type) {
     case relay_stream_frame::kind::open: {
       if (s || f.stream_id.size() != kRelayStreamIdBytes)
         break; // a duplicate: the relay never forwards one
       std::size_t waiting = 0;
-      for (const std::string &id : m.offers)
-        if (const auto o = m.find(id); o && o->now == impl::phase::offered)
+      for (const auto &[id, o] : m.streams)
+        if (!o->opener && (o->now == impl::phase::verifying || o->now == impl::phase::meta ||
+                           o->now == impl::phase::offered))
           ++waiting;
+      std::string hello, why;
+      auto n = std::make_shared<impl::stream>();
+      parse_stream_meta(f.meta, n->meta, n->tag, &hello);
+      relay_stream_code code = relay_stream_code::none;
       if (waiting >= kStreamOffersMax) {
+        code = relay_stream_code::limit;
+        why = std::to_string(kStreamOffersMax) + " streams are waiting to be taken here";
+      } else if (m.signer && hello.empty()) {
+        code = relay_stream_code::refused;
+        why = "this host takes only end-to-end encrypted streams";
+      } else if (!m.signer && !hello.empty()) {
+        code = relay_stream_code::refused;
+        why = "this host cannot open an end-to-end encrypted stream (no device key)";
+      }
+      if (code != relay_stream_code::none) {
         reply_id = f.stream_id;
-        reply.push_back(relay_stream_close(f.stream_id, relay_stream_code::limit,
-                                           std::to_string(kStreamOffersMax) +
-                                               " streams are waiting to be taken here"));
+        reply.push_back(relay_stream_close(f.stream_id, code, why));
         break;
       }
-      auto n = std::make_shared<impl::stream>();
       n->id = f.stream_id;
       n->handle = stream_handle(n->id);
       n->peer = f.from_pid;
-      n->now = impl::phase::offered;
       n->max_chunk = f.max_chunk;
-      parse_stream_meta(f.meta, n->meta, n->tag);
       m.streams[n->id] = n;
-      m.offers.push_back(n->id);
-      out.ids.push_back(std::string()); // the offer watchers
-      out.ids.push_back(n->id);
+      if (!m.signer) {
+        n->now = impl::phase::offered;
+        m.offers.push_back(n->id);
+        out.ids.push_back(std::string()); // the offer watchers
+        out.ids.push_back(n->id);
+        break;
+      }
+      // Encrypted: the opener's hello first, then room for its first message.
+      n->now = impl::phase::verifying;
+      n->x9 = x9_session::start(*m.signer, n->id, /*opener=*/false, m.pid, n->peer);
+      if (!n->x9) {
+        fail(*n, relay_stream_code::error, "this host could not sign its end of the handshake");
+        break;
+      }
+      n->peer_hello = std::move(hello);
+      bool wait = false;
+      reply_id = n->id;
+      m.check_hello(*n, reply, wait, out);
+      check = wait;
       break;
     }
     case relay_stream_frame::kind::credit: {
       if (!s || !s->opener || s->now == impl::phase::ended || f.credit == 0)
         break;
       s->granted += f.credit;
-      if (s->now == impl::phase::opening) {
+      if (s->x9 && !s->x9->ready()) {
+        // The receiver's first credit carries its hello.
+        if (s->now != impl::phase::opening || f.handshake.empty()) {
+          fail(*s, relay_stream_code::error,
+               "the receiver did not answer the end-to-end handshake");
+          break;
+        }
+        s->now = impl::phase::verifying;
+        s->peer_hello = std::move(f.handshake);
+        bool wait = false;
+        reply_id = s->id;
+        m.check_hello(*s, reply, wait, out);
+        check = wait;
+        break;
+      }
+      // A plain stream's first credit accepts it; an encrypted one's, the one after its meta.
+      if (s->now == impl::phase::opening && (!s->x9 || s->meta_sent)) {
         s->now = impl::phase::open;
         if (s->done) {
           outcome o;
@@ -566,24 +763,63 @@ void room_stream_client::on_frame(cvc::relay_stream_frame &&f) {
       break;
     }
     case relay_stream_frame::kind::data: {
-      if (!s || s->opener || s->now != impl::phase::open)
+      if (!s || s->opener ||
+          (s->now != impl::phase::open && !(s->x9 && s->now == impl::phase::meta)))
         break;
       const std::uint64_t n = f.bytes.size();
-      if (f.seq != s->next_seq || s->received + n > s->given) {
-        const relay_stream_code code =
-            f.seq != s->next_seq ? relay_stream_code::error : relay_stream_code::flow;
-        const std::string why =
-            f.seq != s->next_seq ? "data out of order" : "data past the credit granted";
-        reply_id = s->id;
-        reply.push_back(relay_stream_close(s->id, code, why));
-        m.end(*s, code, why, out);
+      if (f.seq != s->next_seq) {
+        fail(*s, relay_stream_code::error, "data out of order");
+        break;
+      }
+      if (s->received_wire + n > s->given) {
+        fail(*s, relay_stream_code::flow, "data past the credit granted");
         break;
       }
       ++s->next_seq;
-      s->received += n;
-      s->waiting += n;
-      if (n > 0)
-        s->inbox.push_back(std::move(f.bytes));
+      s->received_wire += n;
+      if (!s->x9) {
+        s->received += n;
+        s->waiting += n;
+        if (n > 0)
+          s->inbox.push_back({std::move(f.bytes), n});
+        out.ids.push_back(s->id);
+        break;
+      }
+      std::string plain;
+      bool final = false;
+      if (s->now == impl::phase::meta) {
+        // The header, then the application's meta: then the program is offered the stream.
+        if (n < kX9HeaderBytes ||
+            !s->x9->take_header(std::string_view(f.bytes).substr(0, kX9HeaderBytes)) ||
+            !s->x9->open(std::string_view(f.bytes).substr(kX9HeaderBytes), plain, final) || final) {
+          fail(*s, relay_stream_code::error, "the stream's first message did not decrypt");
+          break;
+        }
+        s->meta = std::move(plain);
+        s->now = impl::phase::offered;
+        m.offers.push_back(s->id);
+        expire = true;
+        reply_id = s->id;
+        out.ids.push_back(std::string());
+        out.ids.push_back(s->id);
+        break;
+      }
+      if (s->final_in) {
+        fail(*s, relay_stream_code::error, "data after the stream's last message");
+        break;
+      }
+      if (!s->x9->open(f.bytes, plain, final)) {
+        fail(*s, relay_stream_code::error,
+             "a chunk did not decrypt: it was altered, dropped or reordered on the way");
+        break;
+      }
+      s->final_in = final;
+      s->received += plain.size();
+      s->waiting += plain.size();
+      if (!plain.empty())
+        s->inbox.push_back({std::move(plain), n});
+      else
+        s->ungranted += n; // nothing to read, so nothing waits to grant it back
       out.ids.push_back(s->id);
       break;
     }
@@ -599,17 +835,27 @@ void room_stream_client::on_frame(cvc::relay_stream_frame &&f) {
         break;
       }
       relay_stream_code code = f.code;
+      std::string why = f.reason;
       if (code == relay_stream_code::none)
         code = relay_stream_code::error;
-      m.end(*s, code, f.reason, out);
+      // An encrypted stream is whole only when its last message came: a `done` without it was
+      // cut short on the way.
+      if (code == relay_stream_code::done && !s->opener && s->x9 && !s->final_in) {
+        code = relay_stream_code::error;
+        why = "the stream was cut short: it ended without its last message";
+      }
+      m.end(*s, code, why, out);
       break;
     }
     }
   }
   if (!reply.empty()) {
     std::lock_guard<std::mutex> sl(m.send_mu);
-    for (relay_stream_frame &r : reply)
-      m.put(std::move(r));
+    if (reply.front().type == relay_stream_frame::kind::close)
+      for (relay_stream_frame &r : reply)
+        m.put(std::move(r)); // the stream has ended here either way
+    else
+      m.put_all(reply_id, std::move(reply), out);
   }
   if (retry) {
     std::weak_ptr<impl> w = _impl;
@@ -618,25 +864,38 @@ void room_stream_client::on_frame(cvc::relay_stream_frame &&f) {
         i->resend_open(id);
     });
   }
+  if (check)
+    m.schedule_check(reply_id);
+  if (expire)
+    m.schedule_expiry(reply_id);
   m.finish(out);
 }
 
 std::string room_stream_client::open(const std::string &to_pid, const std::string &meta,
                                      const open_options &opts, open_done done, std::string *error) {
   impl &m = *_impl;
-  std::string wire = stream_meta_wire(meta, opts.tag);
-  if (wire.size() > kRelayStreamMetaMax) {
+  const auto refuse = [&](std::string why) {
     if (error)
-      *error = "the meta and tag take " + std::to_string(wire.size()) +
-               " bytes; a stream's open carries at most 4096";
+      *error = std::move(why);
     return std::string();
-  }
+  };
+  const bool e2ee = this->e2ee();
+  // Encrypted, the application's meta is the stream's first message, which the receiver gives
+  // room for (kStreamMetaCredit); in the open, only the handshake and the tag.
+  if (e2ee && meta.size() > kRelayStreamMetaMax)
+    return refuse("the meta takes " + std::to_string(meta.size()) + " bytes, past 4096");
+  std::string wire = stream_meta_wire(e2ee ? std::string() : meta, opts.tag,
+                                      e2ee ? std::string(kX9HelloBytes, '\0') : std::string());
+  if (wire.size() > kRelayStreamMetaMax)
+    return refuse("the meta and tag take " + std::to_string(wire.size()) +
+                  " bytes; a stream's open carries at most 4096");
   auto s = std::make_shared<impl::stream>();
   s->opener = true;
   s->peer = to_pid;
   s->tag = opts.tag;
-  s->meta_wire = std::move(wire);
   s->max_chunk = opts.max_chunk == 0 ? kStreamChunkDefault : opts.max_chunk;
+  if (e2ee && s->max_chunk <= 2 * kX9ChunkOverhead)
+    return refuse("max_chunk is too small for an end-to-end encrypted stream");
   s->retry = opts.retry;
   s->done = std::move(done);
   impl::after_change out;
@@ -649,6 +908,15 @@ std::string room_stream_client::open(const std::string &to_pid, const std::strin
         s->id = random_id();
       while (m.streams.count(s->id) > 0);
       s->handle = stream_handle(s->id);
+      if (e2ee) {
+        s->x9 = m.signer ? x9_session::start(*m.signer, s->id, /*opener=*/true, m.pid, to_pid)
+                         : nullptr;
+        if (!s->x9)
+          return refuse("this host could not sign its end of the handshake");
+        s->app_meta = meta;
+        wire = stream_meta_wire(std::string(), opts.tag, s->x9->hello());
+      }
+      s->meta_wire = std::move(wire);
       m.streams[s->id] = s;
       f = relay_stream_open(s->id, m.room, to_pid, s->meta_wire, s->max_chunk);
     }
@@ -677,13 +945,16 @@ bool room_stream_client::send(const std::string &h, std::string_view bytes, std:
         error = s ? h + " is a stream this host receives" : "no stream " + h + " here";
         return false;
       }
-      if (s->now != impl::phase::open)
-        return true;
-      const std::uint64_t room = s->granted - s->sent;
+      const std::uint64_t room = m.room_of(*s);
       const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(room, bytes.size()));
-      for (std::size_t at = 0; at < n; at += s->max_chunk) {
-        const std::size_t len = std::min<std::size_t>(s->max_chunk, n - at);
-        frames.push_back(relay_stream_data(s->id, s->seq++, std::string(bytes.substr(at, len))));
+      // Plain, a chunk is max_chunk of the bytes; encrypted, one message that fits in it.
+      const std::size_t per = s->x9 ? s->max_chunk - kX9ChunkOverhead : s->max_chunk;
+      for (std::size_t at = 0; at < n; at += per) {
+        const std::size_t len = std::min<std::size_t>(per, n - at);
+        std::string chunk =
+            s->x9 ? s->x9->seal(bytes.substr(at, len), false) : std::string(bytes.substr(at, len));
+        s->sent_wire += chunk.size();
+        frames.push_back(relay_stream_data(s->id, s->seq++, std::move(chunk)));
       }
       s->sent += n;
       taken = n;
@@ -697,9 +968,7 @@ bool room_stream_client::send(const std::string &h, std::string_view bytes, std:
 std::uint64_t room_stream_client::room_for(const std::string &h) const {
   std::lock_guard<std::mutex> lk(_impl->mu);
   const auto s = _impl->find(id_of(h));
-  if (!s || !s->opener || s->now != impl::phase::open)
-    return 0;
-  return s->granted - s->sent;
+  return s && s->opener ? _impl->room_of(*s) : 0;
 }
 
 bool room_stream_client::take_offer(offer &out) {
@@ -744,8 +1013,12 @@ bool room_stream_client::accept(const std::string &h, std::uint64_t window, std:
       m.offers.erase(std::remove(m.offers.begin(), m.offers.end(), id), m.offers.end());
       s->now = impl::phase::open;
       s->window = window;
-      s->given = window;
-      frames.push_back(relay_stream_credit(s->id, window));
+      // Encrypted, the room left from the meta's credit counts toward the window (but a credit
+      // goes either way: it is what tells the opener it was accepted).
+      const std::uint64_t outstanding = s->given - s->received_wire;
+      const std::uint64_t grant = window > outstanding ? window - outstanding : 1;
+      s->given += grant;
+      frames.push_back(relay_stream_credit(s->id, grant));
       out.ids.push_back(s->id);
     }
     m.put_all(id, std::move(frames), out);
@@ -769,22 +1042,29 @@ room_stream_client::read_result room_stream_client::read(const std::string &h, s
         return r;
       r.known = true;
       const std::size_t want = max == 0 ? static_cast<std::size_t>(s->waiting) : max;
+      // What the reads free of the credit: plain, each byte; encrypted, a chunk's wire bytes once
+      // the whole chunk has been read.
+      std::uint64_t freed = 0;
       while (r.bytes.size() < want && !s->inbox.empty()) {
-        std::string &front = s->inbox.front();
-        const std::size_t size = front.size(); // before its bytes are moved out
+        impl::chunk &front = s->inbox.front();
+        const std::size_t size = front.bytes.size();
         const std::size_t len = std::min(size - s->head, want - r.bytes.size());
         if (s->head == 0 && len == size && r.bytes.empty())
-          r.bytes = std::move(front);
+          r.bytes = std::move(front.bytes);
         else
-          r.bytes.append(front, s->head, len);
+          r.bytes.append(front.bytes, s->head, len);
         s->head += len;
+        if (!s->x9)
+          freed += len;
         if (s->head >= size) {
+          if (s->x9)
+            freed += front.wire;
           s->inbox.pop_front();
           s->head = 0;
         }
       }
       s->waiting -= r.bytes.size();
-      if (const std::uint64_t g = m.regrant(*s, r.bytes.size()); g > 0)
+      if (const std::uint64_t g = m.regrant(*s, freed); g > 0)
         frames.push_back(relay_stream_credit(s->id, g));
       if (r.bytes.empty() && s->now == impl::phase::ended) {
         r.ended = true;
@@ -807,7 +1087,8 @@ bool room_stream_client::close(const std::string &h, const std::string &code,
   impl::after_change out;
   {
     std::lock_guard<std::mutex> sl(m.send_mu);
-    relay_stream_frame f;
+    relay_stream_frame f, final;
+    bool has_final = false;
     {
       std::lock_guard<std::mutex> lk(m.mu);
       const auto s = m.find(id);
@@ -822,10 +1103,20 @@ bool room_stream_client::close(const std::string &h, const std::string &code,
         c = s->opener || s->now != impl::phase::offered ? relay_stream_code::done
                                                         : relay_stream_code::refused;
       m.offers.erase(std::remove(m.offers.begin(), m.offers.end(), id), m.offers.end());
+      // An encrypted stream the opener ends `done` ends with its last message, which marks it
+      // whole (send keeps credit for it).
+      if (s->opener && s->x9 && c == relay_stream_code::done && s->now == impl::phase::open) {
+        std::string last = s->x9->seal(std::string_view(), true);
+        s->sent_wire += last.size();
+        final = relay_stream_data(s->id, s->seq++, std::move(last));
+        has_final = true;
+      }
       f = relay_stream_close(s->id, c, reason);
       m.end(*s, c, reason.empty() ? std::string("closed here") : reason, out);
       s->end_read = true;
     }
+    if (has_final)
+      m.put(std::move(final));
     m.put(std::move(f)); // the stream has ended here whether or not it reaches the relay
   }
   m.finish(out);
@@ -849,6 +1140,8 @@ bool room_stream_client::status_of(const std::string &h, status &out) const {
   out.opener = s->opener;
   switch (s->now) {
   case impl::phase::opening:
+  case impl::phase::verifying:
+  case impl::phase::meta:
     out.state = "opening";
     break;
   case impl::phase::offered:
@@ -865,12 +1158,40 @@ bool room_stream_client::status_of(const std::string &h, status &out) const {
   out.reason = s->reason;
   out.sent = s->sent;
   out.received = s->received;
-  out.credit = s->opener ? s->granted - s->sent : s->given - s->received;
+  out.credit = s->opener ? _impl->room_of(*s) : s->given - s->received_wire;
   out.waiting = s->waiting;
   out.window = s->window;
   out.unsent = unsent;
   out.tag = s->tag;
+  out.e2ee = s->x9 != nullptr;
   return true;
+}
+
+void room_stream_client::set_e2ee(std::shared_ptr<const cvc::state_device_signer> signer,
+                                  key_lookup_fn lookup) {
+  std::lock_guard<std::mutex> lk(_impl->mu);
+  _impl->signer = signer && relay_stream_e2ee_available() ? std::move(signer) : nullptr;
+  _impl->lookup = std::move(lookup);
+}
+
+bool room_stream_client::e2ee() const {
+  std::lock_guard<std::mutex> lk(_impl->mu);
+  return _impl->signer != nullptr;
+}
+
+void room_stream_client::set_waits(std::chrono::milliseconds key_wait,
+                                   std::chrono::milliseconds offer_wait) {
+  std::lock_guard<std::mutex> lk(_impl->mu);
+  _impl->key_wait = key_wait;
+  _impl->offer_wait = offer_wait;
+}
+
+std::string room_stream_client::fingerprint(const std::string &h) const {
+  std::lock_guard<std::mutex> lk(_impl->mu);
+  const auto s = _impl->find(id_of(h));
+  if (!s || !s->x9 || !s->x9->ready())
+    return std::string();
+  return x9_fingerprint(s->x9->device_key(), s->x9->peer_key());
 }
 
 std::vector<room_stream_client::status> room_stream_client::statuses() const {
@@ -1066,7 +1387,8 @@ se::value_t status_value(const room_stream_client::status &s) {
                         {"waiting", n(s.waiting)},
                         {"window", n(s.window)},
                         {"unsent", n(s.unsent)},
-                        {"tag", se::value_t(s.tag)}});
+                        {"tag", se::value_t(s.tag)},
+                        {"e2ee", se::value_t(s.e2ee)}});
 }
 
 // The end of a stream as a read finds it: nil after `done`, else what it raises.
@@ -1708,6 +2030,15 @@ void register_room_stream_intrinsics(cvc::app &app) {
                                     if (!client_for(app, prefix, verb)->status_of(h, st))
                                       return se::value_t();
                                     return status_value(st);
+                                  });
+        // (room-stream-fingerprint H) -> 40 hex digits in groups of 5, or nil for a plain stream
+        se::builtins::register_fn(env, "room-stream-fingerprint",
+                                  [&app, prefix](std::span<const se::value_t> args) -> se::value_t {
+                                    const char *verb = "room-stream-fingerprint";
+                                    const std::string h = handle_arg(args, verb);
+                                    const std::string fp =
+                                        client_for(app, prefix, verb)->fingerprint(h);
+                                    return fp.empty() ? se::value_t() : se::value_t(fp);
                                   });
         se::builtins::register_fn(env, "room-stream-list",
                                   [&app, prefix](std::span<const se::value_t> args) -> se::value_t {
