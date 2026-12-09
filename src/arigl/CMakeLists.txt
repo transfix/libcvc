@@ -361,6 +361,8 @@ if(EMSCRIPTEN)
        INPUT "${CMAKE_CURRENT_SOURCE_DIR}/web/cyprty.html")
   file(GENERATE OUTPUT "$<TARGET_FILE_DIR:cyprty>/cvc-audio-worklet.js"
        INPUT "${CMAKE_CURRENT_SOURCE_DIR}/../cvcMedia/web/cvc-audio-worklet.js")
+  file(GENERATE OUTPUT "$<TARGET_FILE_DIR:cyprty>/cvc-image-worker.js"
+       INPUT "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/web/cvc-image-worker.js")
   if(TARGET wasm-extra-demos)
     add_dependencies(wasm-extra-demos cyprty)
   endif()
@@ -468,6 +470,11 @@ if(EMSCRIPTEN)
     # cvcMedia's AudioWorklets (cvc/media/web_audio.h), served beside the page.
     file(GENERATE OUTPUT "$<TARGET_FILE_DIR:arigl>/cvc-audio-worklet.js"
          INPUT "${CMAKE_CURRENT_SOURCE_DIR}/../cvcMedia/web/cvc-audio-worklet.js")
+    # The media cache's picture decoder (cvc/ariadne/media.h), served beside the module's .js, for
+    # arigl.js and for ari's pages beside it: a page without it decodes its pictures with stb, on
+    # its own thread.
+    file(GENERATE OUTPUT "$<TARGET_FILE_DIR:arigl>/cvc-image-worker.js"
+         INPUT "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/web/cvc-image-worker.js")
 
     # ariglx-web: the same shell with an embedded Python (cvcpkg/recipes/ariglx-web;
     # docs/roadmap/ARIADNE_SCRIPTING_HOSTS.md §5): a document's python: block, and a Python program

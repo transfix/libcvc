@@ -10,8 +10,9 @@ code lands.
 operation over the state of section 2, and its `check()` asserts the manager-side invariants of
 section 6 after every operation. `world.py` adds the homes, processes, ports and posts of section
 5 as a step relation, and checks the home-side invariants after every action. The other scripts
-drive that world. This is revision 5b of the model, the one the design's review ran, with one
-later fix (see "Revisions" below).
+drive that world. This is revision 6 of the model: revision 5b, the one the design's review ran,
+with one later fix, and protocol 9's moves between homes (threaded execution's S3c.2; see
+"Revisions" below).
 
 What the model abstracts (shared mode only, no time, canonical keys, the parts of section 5 that
 are not modelled, and so on) is listed in protocol section 7 and is not repeated here.
@@ -46,7 +47,7 @@ violation it must produce:
 
 Every scenario prints `ok` or its expected outcome (a `DeadlockError` cycle, a refusal), and each
 mutation line says `caught as expected (NAME)`. The last line is
-`scenarios.py: 26 scenarios, 13 mutations, 0 unexpected`; the exit status is 1 if anything is
+`scenarios.py: 32 scenarios, 17 mutations, 0 unexpected`; the exit status is 1 if anything is
 unexpected.
 
 **Bounded exploration.** Every reachable state of one configuration (below) within a bound on
@@ -57,9 +58,10 @@ which checks liveness:
     python -I explore.py CONFIG BOUND [MAX_STATES]
 
 It prints JSON on stdout: `states`, `transitions`, `seconds`, `complete` (false if `MAX_STATES`,
-default 10^8, stopped it), and `violations` and `soft`, each with the shortest trace found. Bound 3
-takes seconds (`core` at 3: 15,746 states in 12 s). Each step of the bound multiplies the states;
-bound 5 for `cache` and `l2` is the longest part of the long run.
+default 10^8, stopped it), `violations` and `soft`, each with the shortest trace found, and (from
+revision 6) `coverage`, the summed `STATS` counters. Bound 3 takes seconds (`core` at 3: 15,746
+states in 12 s). Each step of the bound multiplies the states; bound 5 for `cache` and `l2` is the
+longest part of the long run.
 
 **Scripted exploration.** Each process runs a fixed script of nested requests; everything else (the
 order of the homes, the delivery of posts, and the faults) is explored exhaustively for each
@@ -98,8 +100,8 @@ JSON: `steps`, `episodes`, `violations`, `soft` and `coverage`.
 
 **The long run.** Everything above at the sizes the design's review used: `scenarios.py`;
 `explore.py` at bound 4 for every configuration and at bound 5 for `core`, `destroy`, `gdestroy`,
-`handlers`, `attach`, `cache` and `l2`; `explore_scripts.py` `single`, `nested 1500` and
-`pairs 1200`; and three `random_runs.py` runs of 4-6 million steps.
+`handlers`, `attach`, `cache`, `l2` and (revision 6) `moves`; `explore_scripts.py` `single`,
+`nested 1500` and `pairs 1200`; and three `random_runs.py` runs of 4-6 million steps.
 
     sh run_long.sh                    # or PY=/path/to/python sh run_long.sh
 
@@ -113,7 +115,7 @@ script's header describes them. It writes one file per run into `results/` (or `
 `R` is taken from this directory, where the script runs), and `SUMMARY.txt` there checks them
 all: its last line is `0 unexpected` when every scenario is ok, every mutation is caught, every
 exploration is complete and no result has a violation except `splitpost_mut`'s expected
-`port-race`. The script exits 0 only then.
+`port-race` and `moves_mut`'s expected `I3` and `I10`. The script exits 0 only then.
 
 ## The configurations of explore.py
 
@@ -141,6 +143,9 @@ deadlines on waits, unless it says otherwise.
 | `two2` | two homes of two processes each, one request each, a key cache of 3 |
 | `grantseeds` | 4.3's seeds without the granted processes, an equivalent mutation: must pass |
 | `three` | three homes of one process each |
+| `moves` | rev 6, protocol 9: one move per process between a `priority_rr` and a `round_robin` home, as two actions (the source's detach and post, which rekeys a holder's record, then the target's adopt); a waiter's move refused; either home torn down as a group with a move in flight (the close, the route-out, the kills, the detach, the refusal of queued adopts) |
+| `moves3` | `moves` over three homes of one process each (two `priority_rr`, one `round_robin`), relevel coalescing on |
+| `moves_mut` | `moves` with the record rekeyed in the adopt (protocol 9.6): must report `I3` (a source torn down meanwhile: the moved holder's locks lost) and `I10` (a target torn down with the adopt queued: its locks leaked) |
 
 ## Coverage counters
 
@@ -148,7 +153,11 @@ deadlines on waits, unless it says otherwise.
 `explore_scripts.py` and `random_runs.py` print them as `coverage`. Among them:
 `destroy_with_lock_state` and `detach_with_lock_state` (a home destroyed, or detached, while the
 manager holds records of its processes), `group_teardown`, `post_dropped_closed_port`,
-`posted_wake`, `posted_relevel`, `stale_wake_ignored`, `boosted` and `deadlock_len_N`.
+`posted_wake`, `posted_relevel`, `stale_wake_ignored`, `boosted` and `deadlock_len_N`. Revision 6's
+moves add `moved_holder`, `move_refused_waiter`, `move_refused_closed` (a target routed out or
+destroyed), `move_refused_detached` (never in the destructor's order, 9.3), `adopt_reread_boost`,
+`destroy_with_adopt_queued`, `destroy_with_move_from_it`, `adopt_refused_holder` and
+`moved_to_closed_port` (a post in the window between a group's close and its route-out).
 
 ## The C++ model check (LT-5)
 
@@ -258,7 +267,18 @@ oracle together, as `explore.py` sets it (G-39); `CVC_LOCKS_MODEL_COALESCE=1` tu
 implementation note with seeds that leave out the processes granted ('no-granted-seeds', the
 oracle's check alone). `LocksModel.RandomHomes` runs `random_runs.py`'s episodes over one to three
 homes (a home attached late in 30% of the worlds of several, coalescing per seed; L4's group
-teardown, and with it `gdestroy`, is left out).
+teardown and S3c's moves are left out).
+
+Threaded execution's S3c.3 adds L4's group teardown and revision 6's moves to the port: the world
+has `world.py`'s `group_teardown` (the close, a kill per process, the detach) and `moves` (the
+source's `move`, the target's `adopt`, the route-out after a group's close, the refusal of the
+adopts still queued after its detach, and I3's clause for a process in flight), the oracle has
+`Manager.move` with its '4.16' check, and the lockstep runs `lock_table::move` beside it. Its
+configurations `gdestroy`, `moves` and `moves3` are `explore.py`'s (`LocksModel.Homes<Name>` and
+`LocksModelStress.Homes<Name>`, as above). `LocksModel.HomesMovesMut` explores `moves_mut` at
+bound 3 and must find exactly `I3` and `I10` (with their drains); `HomesMovesAdoptNoReread` and
+`HomesMovesAdoptKeepsInh` must find `I8`; and `scenarios.py`'s move scenarios and their four
+mutations run as `LocksModel.Moves*`.
 
 `scenarios.py`'s scenarios also run as written, on two `priority_rr` homes (`TwoHomes*`): the L1
 and L2 ones above, with posts between the homes, and `CacheDetach`, `CacheClear`,
@@ -303,6 +323,9 @@ counts, both copied and replayed:
 | `two2` | 29, 28 | 747, 888 | 13,959, 20,516 |
 | `grantseeds` | 25, 24 | 663, 833 | 15,920, 25,129 |
 | `three` | 28, 27 | 784, 945 | 18,382, 29,205 |
+| `gdestroy` | 23, 22 | 393, 496 | 5,640, 8,425 |
+| `moves` | 31, 30 | 597, 847 | 9,163, 15,514 |
+| `moves3` | 40, 39 | 951, 1,483 | 18,221, 35,484 |
 
 **`explore.py` used to under-count `l2`.** It deduplicated states on `hash(World.key())`, and in
 CPython `hash(-1) == hash(-2)`, so two states that differed only in a priority of -1 against -2
@@ -440,6 +463,12 @@ fewer than `explore.py`'s FIFO counts above):
 | `three` | 784, 0.23 s | 18,279, 13 s / 6.1 s | 314,250, 121 s, 54 MB | |
 
 Peak memory is under 35 MB where none is shown. Every run reported no violation.
+
+**S3c.3, the group teardown and moves.** Taken on 2026-12-06 on the same machine, at 100% CPU from
+other sessions, over the real table in Release: `gdestroy` 5,640 states in 1.3 s at bound 3 and
+62,376 in 22 s at bound 4; `moves` 9,163 in 1.6 s, 108,384 in 37 s and, at bound 5, 976,878 in
+334 s (99 MB); `moves3` 18,221 in 4.2 s and 287,122 in 109 s (40 MB). Every run reported no
+violation, and the states equal `explore.py`'s at each bound.
 
 Without optimization (`/Od`, asserts on, the test file alone against the Release library, as
 above), bound 3 took 1.4 to 2.3 times the first Release column (`core` 12.7 s, `cache` 24 s, `three`
@@ -1206,3 +1235,59 @@ pairs). Runs of earlier revisions do not cover those clauses.
 used the default fault kinds, which have no `destroy`, so none of its runs destroyed a home. Its
 destroy combinations now add `destroy` to their fault kinds; every combination is otherwise
 unchanged. The long run's `nested` phase takes longer than it did.
+
+### Revision 6: moves between homes (S3c.2)
+
+Threaded execution's S3c.2 (S3-Q8, approved 2026-12-01) put protocol 9's moves into the
+specification, with the rekey in the source's post of the moving process rather than in the
+target's adopt, and checked them here before holders move in the code (S3c.3):
+
+- `lockmodel.py`: `Manager.move` (protocol 4.16), with a ghost check of 4.16's claims that
+  `relevel_all` posts nothing for a move and leaves the moved record's inherited value as it was.
+- `world.py`, behind the configuration flag `moves` (0 everywhere else): a move is two actions.
+  The source's part (`move`, an external event) refuses a waiter and a target that is routed out
+  or destroyed, and otherwise rekeys a holder's record (refused if the target is detached), takes
+  the process out of the source's table and pushes its adopt into the target's ingress, as one
+  action; the source delivers the move's notes after. The target's part (`adopt`, which costs
+  nothing, like a post) resets the inherited priority and re-reads it on a home that applies
+  priorities. A group's teardown is then the close, the route-out (until which the group still
+  accepts posts), the kills, the detach and the refusal of the adopts still queued, which kills
+  their processes in no table. A process in flight is checked against its record (I3's clause,
+  9.5); quiescence needs every adopt applied.
+- `explore.py`: the configurations `moves`, `moves3` and `moves_mut`, and `coverage` in the
+  result; `scenarios.py`: six move scenarios and four mutations (`rekey-at-adopt` with the source
+  torn down, I3, and with the target torn down, I10; `adopt-no-reread`, I8; `adopt-keeps-inh`, I8's
+  second half); `run_long.sh`: `moves` at bound 5, and the three at bound 4.
+
+Every other configuration's states and transitions are unchanged, since the moves' state is in a
+world's key only where moves are on. All 19 at bound 3 had the counts of the table above before
+and after, and a 20,000-step random run and six scripted `pairs` combinations gave the same
+results.
+
+The moves runs, on the locks work's Windows box under load (several builds beside them), with the
+process's peak working set:
+
+| Configuration | Bound 3 | Bound 4 | Bound 5 |
+|---|---|---|---|
+| `moves` | 9,163 states, 15,514 transitions, 18 s | 108,384, 206,395, 276 s, 83 MB | 976,878, 2,011,725, 1,730 s, 789 MB |
+| `moves3` | 18,221, 35,484, 24 s | 287,122, 650,903, 736 s, 153 MB | |
+| `moves_mut` | 8,663, 14,448, 14 s: `I3`, `I10` | 99,074, 185,507, 203 s: `I3`, `I10` | |
+
+Each state's transitions are counted once, at the lowest cost it is found at, as the C++ explorer
+counts them: until S3c.3 `explore.py` counted again those of a state expanded at the bound and
+found later at a lower cost (only `gdestroy` and the moves configurations have such states;
+`gdestroy` had 8,433 transitions at bound 3, now 8,425). Peak memory is under 25 MB where none is
+shown. `moves` and `moves3` reported no violation, and
+every moves counter above was reached in them but `move_refused_detached`, which the destructor's
+order never reaches (protocol 9.3). Two variants of `moves` at bound 4 were clean too: two moves per
+process (112,974 states) and relevel coalescing on (107,282). `moves` at bound 6 (about 9 million
+states, 5 hours and 7 GB, by the growth from bound 4 to 5) and `moves3` at bound 5 (about 3.5
+million states, 3 hours and 4 GB) were not run.
+
+`moves_mut`'s shortest counterexamples, both of three events: `req p1 X{a}`, `move p1 from H1 to
+H2`, `destroy H1` (its route-out, its kill of p3, its detach, which ends p1's record while p1 is
+in flight holding `a`: I3); and `destroy H1` (the close), `req p2 X{a}`, `move p2 from H2 to H1`
+(H1 is still open until its route-out), then H1's route-out, kills and detach, which leaves
+`(H2, 2)`'s record, and the refusal kills p2 holding it (I10). S3c.3 ported the moves and the
+group teardown to the C++ model check, whose counts of `gdestroy`, `moves` and `moves3` equal these
+("The C++ model check", above).

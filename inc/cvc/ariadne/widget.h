@@ -226,6 +226,11 @@ struct Layout {
   // The first row of cells is a header (a Kind::Table's column headers): a backend that has a
   // header row draws it as one (ImGui's), the others as any row.
   bool header_row = false;
+  // A Kind::Table's `fill: true`: the grid takes the rest of its window, both ways. Its columns
+  // share any width past theirs in proportion to their widths, and its rows' area runs down to
+  // what the window draws after it, the rows that fit there reported (Backend::grid_fit_rows). A
+  // window that fits its content has no more room: there the grid is its own size.
+  bool fill = false;
   bool is_set() const {
     return kind != LayoutKind::Vertical || !col_widths.empty() || !row_heights.empty() ||
            resizable || borders != BorderShow::Off;
@@ -454,6 +459,12 @@ struct WidgetNode {
   // items go straight into the application's menu rather than under a submenu of its own; alone
   // it is an ordinary menu.
   bool app_role = false;
+  // Kind::MenuItemAction (ARIADNE_SHELL.md 4.7, SH19c): `key:`, the id of one of its document's
+  // keys: bindings, whose key it shows (and whose on: it runs when it has none of its own); and in
+  // a contributed menu `section:` and `order:`, which sort it among its application's items.
+  std::string key_action;
+  std::string menu_group;
+  double menu_order = 0.0;
   // Kind::Menubar: when its menus fold into one ≡ menu (§5.23): "auto" (or empty) when they and
   // the tray do not fit across the bar, "never", or "always".
   std::string collapse;
@@ -461,6 +472,9 @@ struct WidgetNode {
   // `autofocus: true`: the widget takes keyboard focus each time it appears (a form's first field,
   // so a person can just type). If it cannot take focus, the next one that can does.
   bool autofocus = false;
+  // `default: true` on a button (§5.10): Enter in a one-line text field of the innermost window or
+  // group around the field that holds one presses it, as a click would.
+  bool default_button = false;
   // `password: true` on an input_text: the backend shows a mask, not the text. The value is still
   // in state, as any input_text's is.
   bool password = false;

@@ -1,5 +1,7 @@
 # dev/INDEX.ari — the dev collection of the Ariadne component library (docs/ARIADNE.md §6.5):
-# the document's running programs (processes) and a Python console (py_console).
+# the document's running programs (processes), a Python console (py_console), and the dev tools
+# built on the tree and the table: the state inspector (state_inspector) and the exec console
+# (exec_console).
 #
 # Import a component by its path in the collection and include its unit:
 #
@@ -41,3 +43,23 @@ catalog:
     for: "the document's running DSL programs, a row each: the application each belongs to (from its (ps) scope), pid, name, status, steps, what it waits on, memory, and a Kill button (docs/roadmap/ARIADNE_SHELL.md 4.10)"
     args: { id: processes, title: Processes, rows: processes }   # defaults
     note: "call (processes-step ROWS) from on_tick: it polls (ps) twice a second (ROWS.every), at most ROWS.max rows (50); (processes-kill ROWS I) is the Kill button; each mounts: application's share of its budget goes in ROWS.apps.<i>.{name,principal,steps,time,memory,held}, from ariadne.apps.<key>.budget.*"
+  - component: state_inspector
+    file: state_inspector.ari
+    unit: state_inspector
+    nodes: []
+    binds: "<prefix>.{id}.* (path, props.<i>.{field,value}, draft, error, type, read_only, find, found.*) and <prefix>.tree.{id}_tree.expanded; reads and writes the node shown"
+    for: "a tree of the document's state from {root}, the selected node's record as a property table (path, value, type, data type, comment, flags, children, when it changed, revision, link, expiry, properties), its value written back as the node's own type, and a Find box (volrover3's StateTreeWidget)"
+    args: { id: state_inspector, title: State, root: "." }   # defaults
+    verbs: [state-info, state-set-typed, state-child-names]
+    note: "call (state-inspector-step ID) from on_tick to follow the shown node (4 a second); the table and Set see what the document's programs see, its own state and its link: holes"
+    demos: [dev_tools.ari]
+  - component: exec_console
+    file: exec_console.ari
+    unit: exec_console
+    nodes: []
+    binds: "<prefix>.{id}.* (log, draft, n, runs.<n>.*, pending, proc) and processes.ari's rows at <prefix>.{id}.procs.*"
+    for: "a DSL console whose every entry runs as a process of its own (\"console N\"), its value or exception in the scrollback, over the document's process table with Pause, Resume and Kill (volrover3's Exec Console)"
+    args: { id: exec_console, title: Exec }   # defaults
+    verbs: [parse, eval, spawn, inspect, ps, pause, resume, kill]
+    note: "imports processes.ari; call (exec-console-step ID) from on_tick; an entry runs in the document's scope without its functions:"
+    demos: [dev_tools.ari]

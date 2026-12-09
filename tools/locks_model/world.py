@@ -1,4 +1,4 @@
-"""Homes, processes and the step relation (docs/STATE_EXEC_LOCKS_PROTOCOL.md sections 5 and 7)."""
+"""Homes, processes and the step relation (docs/STATE_EXEC_LOCKS_PROTOCOL.md sections 5, 7 and 9)."""
 
 import os as _os, sys as _sys
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
@@ -54,9 +54,9 @@ class Frame(object):
 class Proc(object):
     __slots__ = ('hid', 'pid', 'owner', 'status', 'priority', 'inherited', 'locks', 'lock_ticket',
                  'lock_waiting', 'lock_deadline', 'in_handler', 'hbase', 'frames',
-                 'req_left', 'sig_left', 'prio_left', 'pc', 'hpc')
+                 'req_left', 'sig_left', 'prio_left', 'pc', 'hpc', 'mv_from', 'moves_left')
 
-    def __init__(self, hid, pid, owner, priority, req_left, sig_left, prio_left):
+    def __init__(self, hid, pid, owner, priority, req_left, sig_left, prio_left, moves_left=0):
         self.hid = hid
         self.pid = pid
         self.owner = owner
@@ -75,6 +75,10 @@ class Proc(object):
         self.prio_left = prio_left
         self.pc = 0
         self.hpc = 0
+        # rev 6 (protocol 9): while the process moves (status 'moving'), hid is the target and
+        # mv_from the source; the moves it may still make
+        self.mv_from = None
+        self.moves_left = moves_left
 
     def clone(self):
         p = Proc.__new__(Proc)
@@ -96,6 +100,8 @@ class Proc(object):
         p.prio_left = self.prio_left
         p.pc = self.pc
         p.hpc = self.hpc
+        p.mv_from = self.mv_from
+        p.moves_left = self.moves_left
         return p
 
     def key(self):
@@ -110,7 +116,8 @@ class Proc(object):
 
 
 class Home(object):
-    __slots__ = ('hid', 'prio', 'port', 'pending', 'destroyed', 'attached', 'cache', 'progress')
+    __slots__ = ('hid', 'prio', 'port', 'pending', 'destroyed', 'attached', 'cache', 'progress',
+                 'ingress', 'routed_out')
 
     def __init__(self, hid, prio, attached=True):
         self.hid = hid
@@ -121,6 +128,10 @@ class Home(object):
         self.attached = attached
         self.cache = ()         # rev 4: the key cache, FIFO, at most World.cache_cap keys
         self.progress = Cell()  # rev 5: last_progress (2.1), shared with M.homes; not in key()
+        # rev 6 (protocol 9): the pids of the adopts queued in its scheduler's ingress, FIFO, and
+        # whether its group has left the router (closed to posts); World.key() has both with moves
+        self.ingress = []
+        self.routed_out = False
 
     def clone(self):
         h = Home.__new__(Home)
@@ -132,6 +143,8 @@ class Home(object):
         h.attached = self.attached
         h.cache = self.cache
         h.progress = Cell(self.progress.value)
+        h.ingress = list(self.ingress)
+        h.routed_out = self.routed_out
         return h
 
     def key(self):
@@ -145,7 +158,7 @@ class Config(object):
                  mutation=None, prio_changes=0, req_per_proc=2, scripts=None, handler_script=(),
                  faults=0, fault_kinds=('kill', 'raise', 'signal', 'deadline', 'prio', 'terminate'),
                  coalesce=False, late_homes=(), split_post=False, foreign=False, cache=0,
-                 cache_clear=False, one_home=False, group_teardown=False):
+                 cache_clear=False, one_home=False, group_teardown=False, moves=0):
         self.homes = homes            # list of (hid, prio)
         self.procs = procs            # list of (hid, pid, owner, base)
         self.requests = requests      # list of (keys, mode)
@@ -176,10 +189,11 @@ class Config(object):
         self.cache_clear = cache_clear    # rev 5: a host may clear its cache (unref_nodes, 4.15)
         self.one_home = one_home          # rev 5: a manager before L3, which accepts one home (4.4)
         self.group_teardown = group_teardown  # rev 5b: destroy is a group's teardown (5.7, L4)
+        self.moves = moves                # rev 6: moves per process between homes (9); 0: none
 
 
 EXTERNAL = ('req', 'enter_step', 'finish', 'raise', 'hraise', 'signal', 'hend', 'prio', 'kill',
-            'deadline', 'destroy', 'attach', 'foreign', 'cclear', 'wraise')
+            'deadline', 'destroy', 'attach', 'foreign', 'cclear', 'wraise', 'move')
 
 # rev 5: actions that run a process's step, which advance its home's progress cell (a logical clock)
 STEPS = ('req', 'enter_step', 'finish', 'raise', 'hraise', 'signal', 'hend', 'wraise')
@@ -198,7 +212,8 @@ class World(object):
             self.homes[hid] = Home(hid, prio, attached=False)
         self.procs = {}
         for hid, pid, owner, base in cfg.procs:
-            self.procs[pid] = Proc(hid, pid, owner, base, cfg.req_per_proc, cfg.signals, cfg.prio_changes)
+            self.procs[pid] = Proc(hid, pid, owner, base, cfg.req_per_proc, cfg.signals, cfg.prio_changes,
+                                   cfg.moves)
         self.soft = []
         self.events = 0
         self.faults_left = cfg.faults
@@ -222,8 +237,15 @@ class World(object):
         return w
 
     def key(self):
-        return (self.M.key(), tuple(self.homes[h].key() for h in sorted(self.homes)),
-                tuple(self.procs[p].key() for p in sorted(self.procs)), self.faults_left, self.cache_cap)
+        k = (self.M.key(), tuple(self.homes[h].key() for h in sorted(self.homes)),
+             tuple(self.procs[p].key() for p in sorted(self.procs)), self.faults_left, self.cache_cap)
+        if self.cfg.moves:
+            # rev 6: the moves' state, only where moves are on, so every other configuration's
+            # keys (and counts) are as they were
+            k += (tuple((self.homes[h].routed_out, tuple(self.homes[h].ingress)) for h in sorted(self.homes)),
+                  tuple((self.procs[p].hid, self.procs[p].mv_from, self.procs[p].moves_left)
+                        for p in sorted(self.procs)))
+        return k
 
     # ------------------------------------------------------------------------------------------
     def fail(self, name, detail):
@@ -269,8 +291,9 @@ class World(object):
                 self.fail('I10', 'hold %d dropped by %s' % (i, op))
 
     def proc_of_home(self, hid, pid):
+        # rev 6: a moving process is in no home's table (a post for it finds none, 5.9)
         p = self.procs.get(pid)
-        if p is None or p.hid != hid or p.status == 'ended':
+        if p is None or p.hid != hid or p.status in ('ended', 'moving'):
             return None
         return p
 
@@ -299,13 +322,15 @@ class World(object):
                 continue
             if h.port.queue:
                 acts.append(('post', hid))
+            if h.ingress:
+                acts.append(('adopt', hid))
             if cfg.destroy:
                 acts.append(('destroy', hid))
             if cfg.cache_clear and h.cache:
                 acts.append(('cclear', hid))
         for pid in sorted(self.procs):
             p = self.procs[pid]
-            if p.status == 'ended' or not self.idle(p.hid):
+            if p.status in ('ended', 'moving') or not self.idle(p.hid):
                 continue
             if cfg.foreign:
                 acts.extend(self.foreign_acts(p))
@@ -315,6 +340,11 @@ class World(object):
                         acts.append(('prio', pid, v))
             for ab in cfg.kills:
                 acts.append(('kill', pid, ab))
+            if p.moves_left > 0:
+                # rev 6 (9): a move to every other attached home; a waiter's is refused
+                for to in sorted(self.homes):
+                    if to != p.hid and self.homes[to].attached:
+                        acts.append(('move', pid, to))
             if p.status == 'parked':
                 if p.lock_deadline:
                     acts.append(('deadline', pid))
@@ -420,6 +450,10 @@ class World(object):
             return 'key caches of %d entries' % a[1]
         if a[0] == 'cclear':
             return 'H%s clears its key cache %s' % (a[1], [kstr(k) for k in self.homes[a[1]].cache])
+        if a[0] == 'move':
+            return 'move p%d from H%s to H%s' % (a[1], self.procs[a[1]].hid, a[2])
+        if a[0] == 'adopt':
+            return 'H%s adopts p%d' % (a[1], self.homes[a[1]].ingress[0])
         if a[0] in ('hstep', 'post', 'destroy', 'attach'):
             h = self.homes[a[1]]
             if a[0] == 'hstep':
@@ -450,7 +484,7 @@ class World(object):
         return [('dlv', tgt, post) for (tgt, post) in N]
 
     # -- home steps ---------------------------------------------------------------------------
-    LOCAL_OPS = ('after_block', 'end_clear', 'exit_handler', 'destroy_clear')
+    LOCAL_OPS = ('after_block', 'end_clear', 'exit_handler', 'destroy_clear', 'refuse_adopts')
 
     def cache_plan(self, hid, keys):
         """4.15: the home probes its key cache; a miss adds an entry (and its reference), and
@@ -908,12 +942,98 @@ class World(object):
             # holds the group's token, so no pump runs from here on (the home's processes take no
             # action), then kills each process (end(P, abandon) and its delivery: home steps
             # between which other homes act and post), and then ~lock_home finds the port closed
-            # and detaches a home with no rec left
+            # and detaches a home with no rec left (rev 6: but the records a move rekeyed here
+            # whose adopt is still queued, 9)
             live = [pid for pid in sorted(self.procs)
-                    if self.procs[pid].hid == hid and self.procs[pid].status != 'ended']
+                    if self.procs[pid].hid == hid and self.procs[pid].status not in ('ended', 'moving')]
             ops = [('gkill', pid) for pid in live] + ops
             STATS['group_teardown'] += 1
+        if self.cfg.moves:
+            # rev 6 (9): the group leaves the router after the close (exec_group's teardown); until
+            # then it is open, and a move's post may still rekey a record to it and queue an adopt
+            ops = [('route_out',)] + ops
+            if self.homes[hid].ingress:
+                STATS['destroy_with_adopt_queued'] += 1
+            if any(p.status == 'moving' and p.mv_from == hid for p in self.procs.values()):
+                STATS['destroy_with_move_from_it'] += 1
         self.push_front(hid, ops)
+
+    def op_route_out(self, hid):
+        # rev 6 (9): leave_router sets routed_out under the ingress mutex: no post lands from here
+        self.homes[hid].routed_out = True
+
+    def op_refuse_adopts(self, hid):
+        # rev 6 (9; S3-Q7's never-dropped rule): ~async_scheduler, after the home's reset, refuses
+        # what its ingress still holds: each queued adopt's process is killed in no table
+        # (end_untabled). Its record, rekeyed here at the post, was ended by this home's
+        # detach_home, so only its mirror is cleared
+        h = self.homes[hid]
+        for pid in h.ingress:
+            p = self.procs[pid]
+            STATS['adopt_refused_holder' if p.locks else 'adopt_refused'] += 1
+            p.status = 'ended'
+            p.mv_from = None
+            self.op_end_clear(hid, pid)
+        h.ingress = []
+
+    # -- moves (rev 6, protocol 9) ------------------------------------------------------------------
+    def a_move(self, pid, to):
+        # The source's part, in its drain (S3-Q7's detach and post, S3-Q8), one action: the post's
+        # critical section under both ingress mutexes. Refused, changing nothing, for a lock waiter
+        # (check_locks) or a target that is not open (routed out or destroyed), and for a holder
+        # whose target is no longer attached (move refused). Else a holder's record is rekeyed to
+        # the target (4.16), the process leaves the source's table, and its adopt is pushed into
+        # the target's ingress; the source delivers the move's notes after, as separate actions
+        p = self.procs[pid]
+        t = self.homes[to]
+        if p.lock_ticket is not None or p.lock_waiting:
+            STATS['move_refused_waiter'] += 1
+            return
+        if t.destroyed or t.routed_out:
+            STATS['move_refused_closed'] += 1
+            return
+        frm = p.hid
+        N = []
+        if p.locks and 'rekey-at-adopt' not in self.cfg.mutation:
+            r, N = self.mcall(self.M.move, p.P, to)
+            if r == 'refused':
+                STATS['move_refused_detached'] += 1
+                return
+        STATS['moved_holder' if p.locks else 'moved'] += 1
+        if t.port.closed:
+            STATS['moved_to_closed_port'] += 1
+        p.moves_left -= 1
+        p.status = 'moving'
+        p.mv_from = frm
+        p.hid = to
+        t.ingress.append(pid)
+        self.push_front(frm, self.dlv_ops(N))
+
+    def a_adopt(self, hid):
+        # The target's part (S3-Q7's adopt), in its drain: its ingress's first adopt. The process
+        # enters its table with its inherited priority reset; a holder on a home that applies
+        # priorities then re-reads it at once (a relevel applied here, 5.9)
+        h = self.homes[hid]
+        pid = h.ingress.pop(0)
+        p = self.procs[pid]
+        frm = p.mv_from
+        if 'adopt-keeps-inh' not in self.cfg.mutation:
+            p.inherited = INF
+        p.status = 'run'
+        p.mv_from = None
+        STATS['adopted'] += 1
+        if not p.locks:
+            return
+        if 'rekey-at-adopt' in self.cfg.mutation:
+            # protocol 9's sketch before S3-Q8: the target rekeys the record in the adopt, and the
+            # move's relevel, to this home, is applied at once
+            r, N = self.mcall(self.M.move, (frm, pid), hid)
+            self.push_front(hid, self.dlv_ops(N))
+            return
+        if h.prio and 'adopt-no-reread' not in self.cfg.mutation:
+            if self.M.peek_inh(p.P) != INF:
+                STATS['adopt_reread_boost'] += 1
+            self.apply(hid, ('relevel', pid))
 
     def op_gkill(self, hid, pid):
         # rev 5b: one kill of a group's teardown, on the group's thread (5.6, as a_kill)
@@ -932,10 +1052,18 @@ class World(object):
             self.fail('5.7', 'detach_home of H%s called with its port open' % hid)
         if any(P[0] == hid for P in self.M.recs):
             STATS['detach_with_lock_state'] += 1
-            if self.cfg.group_teardown:
+            # rev 6 (9): the kills ended every process in its table; a record left is a moving
+            # process's: rekeyed here at the post, its adopt queued, it is right to end it. One
+            # moving away (only under 'rekey-at-adopt') is ended too, and check_moving reports
+            # the locks lost
+            if self.cfg.group_teardown and any(P[0] == hid and self.procs[P[1]].status != 'moving'
+                                               for P in self.M.recs):
                 self.fail('5.7', 'group teardown: detach_home of H%s finds recs its kills left' % hid)
+            if self.cfg.moves:
+                STATS['detach_ends_moved_record'] += 1
         N = self.mcall(self.M.detach_home, hid)
-        self.push_front(hid, self.dlv_ops(N) + [('destroy_clear',)])
+        tail = [('refuse_adopts',)] if self.cfg.moves else []
+        self.push_front(hid, self.dlv_ops(N) + tail + [('destroy_clear',)])
 
     # ------------------------------------------------------------------------------------------
     # invariants
@@ -949,10 +1077,11 @@ class World(object):
         return False
 
     def quiescent(self):
+        # rev 6: an adopt queued is a drain still to come, as a post is
         for h in self.homes.values():
             if h.destroyed:
                 continue
-            if h.pending or h.port.queue:
+            if h.pending or h.port.queue or h.ingress:
                 return False
         return True
 
@@ -989,9 +1118,14 @@ class World(object):
             if home.destroyed or home.pending:
                 continue
             for p in self.procs.values():
-                if p.hid != hid:
+                if p.hid != hid or p.status == 'moving':
                     continue
                 self.check_proc(p)
+        # rev 6 (9): a process in flight, while its target is attached (once the target's
+        # detach_home has ended its record, the refusal clears its mirror)
+        for p in self.procs.values():
+            if p.status == 'moving' and p.hid in M.homes:
+                self.check_moving(p)
         # I8 base clause (rev 5: at every action boundary, every home): rec.base == p.priority
         for P, r in M.recs.items():
             p = self.procs.get(P[1])
@@ -1064,6 +1198,31 @@ class World(object):
             f = p.frames[-1] if p.frames else None
             if f is None or f.kind != 'enter' or f.outcome is not None:
                 self.fail('model', 'parked %r without a pending lock_enter frame' % (P,))
+
+    def check_moving(self, p):
+        # rev 6 (I3's home side, 9): a moving process has no ticket and is not parked, and its
+        # mirror is exactly the holds of its one record, rekeyed to the target at the post (under
+        # 'rekey-at-adopt', protocol 9's earlier sketch, still the source's until the adopt)
+        M = self.M
+        if p.lock_ticket is not None or p.lock_waiting:
+            self.fail('model', 'p%d moves with a ticket or parked' % p.pid)
+        recs = [Q for Q in ((p.hid, p.pid), (p.mv_from, p.pid)) if Q in M.recs]
+        if not p.locks:
+            if recs:
+                self.fail('I3', 'p%d, moving from H%s to H%s, holds nothing but has the record %r'
+                          % (p.pid, p.mv_from, p.hid, recs[0]))
+            return
+        if not recs:
+            self.fail('I3', 'p%d, moving from H%s to H%s, has holds %r in its mirror but no record: '
+                      'its locks are lost' % (p.pid, p.mv_from, p.hid, sorted(h.id for h in p.locks)))
+        rec = M.recs[recs[0]]
+        if set(h.id for h in p.locks) != rec.holds:
+            self.fail('I3', 'p%d, moving, mirror %r != the holds %r of its record %r'
+                      % (p.pid, sorted(h.id for h in p.locks), sorted(rec.holds), recs[0]))
+        for h in p.locks:
+            mh = M.holds[h.id]
+            if mh.keys != h.keys or mh.mode != h.mode:
+                self.fail('mirror', 'p%d, moving, mirror hold %d does not match the manager' % (p.pid, h.id))
 
     def check_quiescent(self):
         M = self.M
@@ -1175,6 +1334,12 @@ class World(object):
                         act = ('post', hid)
                         break
             if act is None:
+                for hid in sorted(self.homes):
+                    h = self.homes[hid]
+                    if not h.destroyed and h.attached and h.ingress:
+                        act = ('adopt', hid)
+                        break
+            if act is None:
                 for pid in sorted(self.procs):
                     p = self.procs[pid]
                     if p.status != 'run':
@@ -1206,8 +1371,8 @@ class World(object):
         while not self.quiescent():
             for hid in sorted(self.homes):
                 h = self.homes[hid]
-                if not h.destroyed and (h.pending or h.port.queue):
-                    self.do(('hstep', hid) if h.pending else ('post', hid))
+                if not h.destroyed and (h.pending or h.port.queue or h.ingress):
+                    self.do(('hstep', hid) if h.pending else ('post', hid) if h.port.queue else ('adopt', hid))
                     self.check()
         self.check()
         M = self.M

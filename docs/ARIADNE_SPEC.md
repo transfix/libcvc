@@ -496,8 +496,9 @@ Restart applies to an application, a document mounted as one (the guide's §5.25
 1. stops the application's resident handlers and its running actions;
 2. removes its state subtree and clears its notifications.
 
-The next frame then plants its holes again, writes its `state:`, runs its `init:` and starts its
-`on_tick:`, as at its first mount.
+The next frame then plants its holes again, publishes its command line (`argv`, `args.<name>`) and
+its `keys:` defaults, links its `data:` at `data.<name>`, writes its `state:`, runs its `init:`
+and starts its `on_tick:`, as at its first mount.
 
 ## 6. Frames
 
@@ -1004,9 +1005,10 @@ and `children:` or a `root:` for a settings editor), drawn where that document p
 each runs in the contributing document's scope. A document running alone lists its own pages in
 its own `app_settings:` and adds its items to its own menus. **Guide:** §5.31, §6.3, §5.30.
 
-*Designed, not built (SH19c):* a lower-case key under `menus:` names a menu's `id:` (the shell's
-`help` and `settings`); items found by id are grouped per application and sorted by `group:` then
-`order:` (ARIADNE_SHELL.md 4.7).
+A lower-case key under `menus:` (a letter, then letters, digits and `_`) also names a menu's `id:`
+(the shell's `help` and `settings`), and with no such menu becomes a menu of the application's own,
+titled by the key capitalised. A menu's items sort by `section:` (none first), then `order:`, then
+as written (ARIADNE_SHELL.md 4.7).
 
 #### `shares:`
 
@@ -2417,9 +2419,6 @@ clock where they are not placed.
   §5.25).
 - The top-level `app_menus:` (§8.4) places the applications' menus: the bar (the default), none,
   or a menu of the bar, with `app_menu:` and `app_menus` entries in it.
-- *Designed, not built (SH19c):* a menu item's `key:`, and
-  `group:` and `order:` on contributed items. Each enters this spec and the schema with the phase
-  that builds it (ARIADNE_SHELL.md 4.7, 4.9).
 
 **Guide:** §5.22, §5.23, §5.25.
 
@@ -2435,6 +2434,8 @@ menu, or any widget.
   menu's items after its own, under a rule, in place of a second menu of that title.
 - A menu straight in a bar also takes the items the documents it loads add to its title
   (`contributes: menus:`, §8.4), after its own.
+- Its title may be an expression (text that starts with `(`), computed each frame in its scope as
+  a menu item's label is, with `{i}` filled in under `repeat:`; one that fails is shown as written.
 - `role: app` marks the application's own menu: in a mounted document's bar its items go straight
   into the application's menu, first, with no submenu of their own (guide §5.25). Alone it is an
   ordinary menu. Another role warns and is ignored.
@@ -2453,6 +2454,10 @@ One item of a menu, of two kinds.
 - **An action**, without `bind:`: a click queues `on:`. One with neither `bind:` nor `on:` warns,
   and does nothing. Its label may be an expression, text that starts with `(`, computed each frame;
   one that fails is shown as written.
+- An action's `key:` names one of its document's `keys:` bindings: its key is shown after the
+  label (dimmed, in parentheses, where the document that loads it or the backend keeps the key, or
+  it does not hold `delegate.keys`), and with no `on:` picking it runs the binding's. A name no
+  binding has warns once. `section:` and `order:` sort it among a `contributes:` menu's items.
 - An action's `icon:` is drawn before its label, where the backend draws menu icons: a picture (a
   URI, fetched as an `image:`'s is, a published image's name, or an expression giving either); a
   list of `{src, size}`, of which the reader draws the size that fits the line; or `{bind: KEY}`,
@@ -2478,8 +2483,8 @@ identity is its `id:`, else its label. §8.4 (`windows:`) gives where a window o
 - **Place.** `pos:` is `[x, y]` in px from the work area's top-left, below a main menu bar: where
   the window first opens.
 - **Size.** `size:` is `[w, h]`, or `{hint, min, max}`, each axis an extent; a percent is of the
-  view. A window with no size fits its content each frame, within `min:` and `max:`. Content that
-  does not fit scrolls.
+  view. A window with no size fits its content each frame, within `min:` and `max:`, until the user
+  resizes it: then it keeps the size they gave it. Content that does not fit scrolls.
 - **Geometry.** The window's place and size, as the backend reports them, persist at
   `tree.<id>.geometry`, and seed the window when it is next drawn, so a place the user gives it
   holds. While it is maximized they are not written.
@@ -2827,9 +2832,15 @@ A button: a click queues `on:`.
 - `selected:` is `true`, `false` or an expression. While it holds, the button is drawn pressed in;
   `false` marks a button of such a row that is never the chosen one. It is a look only.
 - `color:` tints the label (§10.2).
+- `default:` is a flag: the button is its form's default. Enter in a one-line text field
+  (`input_text:`, `input_int:`) of the innermost group or window around the field that holds a
+  default button presses that button, as a click would, after the field's text is committed. A
+  group without one passes the Enter out; a window, a mount and the root stop it, and an Enter no
+  default takes only commits the field. A disabled default takes the Enter and does nothing. A
+  `message_input:` keeps its own Enter.
 - No `on:` warns. An `icon:` with no label warns. A `selected:` that is none of its forms warns.
 
-**Guide:** §5.27.
+**Guide:** §5.10, §5.27.
 
 #### `separator:`
 
@@ -3075,6 +3086,13 @@ One grid: a header row of `columns:` over `rows:` rows of `cells:`.
   the document does, in `on:`.
 - `resizable:` (default true) lets the user drag the column seams; the widths persist at
   `tree.<id>.columns`, as a resizable grid's (`group:`). `borders:` is a layout's.
+- `fill: true` makes the table take the rest of its window. Across, its px columns are their
+  widths at the least and share the width past them in proportion to those widths (unless the
+  table has `"N%"` columns, which take the spare width as they do anyway). Down, in a window with a
+  height of its own, its rows' area runs down to what the window draws after it. The reader
+  writes how many rows fit there to `tree.<id>.fit` (an int; 0 in a window that fits its content,
+  which has no room past the table's), so a document can page by it. In a window that fits its
+  content the table is drawn as without `fill:`.
 - `<id>` is its `id:`, else its label, else one made from its place in the tree.
 - Its own `on_click:`, `on_hover:` and `tooltip:` do nothing: they belong on its cells.
 - **Selection:** `select:` is `none` (the default), `single` or `multi` (`multiple` the same; a
@@ -3479,8 +3497,9 @@ program can catch with `try`.
 **The read-lane built-ins** are `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=`, `>=`, `=`, `!=`, `int`,
 `float`, `str`, `is-int`, `is-float`, `is-string`, `is-null`, `is-list`, `type-of`, `not`, `and`,
 `or`, `list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
-`state-exists`, `state-children`, `state-data-get`, `state-json`, `state-root-path`,
-`state-has-expiry`, `state-is-expired`, `json-parse`, `json-encode`, `time-now`, and every
+`state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
+`state-json`, `state-root-path`, `state-has-expiry`, `state-is-expired`, `json-parse`,
+`json-encode`, `time-now`, and every
 standard-library function (§11.4) except `math.random`.
 
 **Async verbs.** An async verb starts work that may take a while (a network request, a job). A
@@ -3643,6 +3662,17 @@ keep the built-in.
 
 - An object is a dict in the document's key order, an array a list, a string a string, `true` and
   `false` the booleans, `null` nil.
+
+#### Code
+
+| Call | Result |
+|---|---|
+| `(parse text)` | DSL `text` as code: one form as it is, several (or none) in a `begin` |
+
+- With `eval`, `parse` runs text: `(eval (parse "(+ 1 2)"))` is 3. It runs nothing itself, and a
+  program could already run text with `spawn`; the exec console runs each entry this way.
+- Text that does not parse is a `ParseError` with its `line` and `col`. The text is read a slice
+  at a time, as a program's text is read inside its process.
 - A number with no fraction and no exponent is an int when it fits in 64 bits, and otherwise a
   float. Any other number is a float. A number too large for a double is an error.
 - A repeated key keeps its first place and takes its last value.
@@ -3929,6 +3959,8 @@ absent.
 | `(state-get p)` | the node's text; nil when it is absent |
 | `(state-exists p)` | whether the node exists |
 | `(state-children p)` | a list of every node under `p`, its descendants included, in pre-order, each by its full name from the application's root; `()` when `p` is absent |
+| `(state-child-names p)` | the names of `p`'s own children, in name order; `()` when `p` is absent |
+| `(state-info p)` | the node's record, a dict (below); nil when it is absent |
 | `(state-root-path)` | the program's scope, as a path from the application's root; `""` for none |
 | `(state-json p)` | the subtree's values as JSON text, keyed by paths relative to `p` (`""` for `p`'s own); nil when absent |
 | `(state-data-get p)` | a copy of what the node's data channel holds; nil when nothing |
@@ -3937,6 +3969,15 @@ absent.
   removing `(state-root-path)` and the dot after it.
 - `state-data-get` returns a value the program stored as a deep copy, octets stored there as
   bytes, and any other host value as a data object.
+- `state-info`'s record is what the state inspector shows: `path` (normalized), `name`, `value`,
+  `type` (the value's type name: `"std::string"` for text, `"int"`, `"double"`, `"bool"` and so
+  on for a value the host wrote typed, `""` for a node never written), `data_type` (`""` for
+  none), `comment`, `hidden`, `read_only`, `properties` (a dict of strings: `min`, `max`, `unit`
+  ...), `modified` (seconds since 1970 UTC, 0 for never), `revision` (a count that moves with
+  each change of its value or data), `children` (a count), `link`, `link_mode` and
+  `link_writable` (the last hop's own: `""`, `"transparent"` or `"opaque"`), `expires` (seconds
+  since 1970 UTC, or nil) and `expired`. The value, type and children are those of the node a
+  read lands on, a hole's target.
 
 #### Writing
 
@@ -3947,6 +3988,7 @@ absent.
 | `(state-data-set p x)` | stores `x` on the node's data channel; nil |
 | `(state-set-tree p x)` | writes a value of dicts, lists and scalars as the subtree at `p`; nil |
 | `(state-from-json p text)` | sets each value of JSON `text` (as `state-json` writes it) under `p`; nil |
+| `(state-set-typed p x [type])` | writes `x` as a value of the node's own type, or of `type`, keeping the type; the text stored |
 
 - `state-set` writes a string as it is, an int as its digits, a float in its shortest form
   (§11.1), a bool as `true` or `false`, nil as `""`, and any other value in its printed form.
@@ -3965,6 +4007,13 @@ absent.
   nesting deeper than 512, and an empty path are `ValueError`s.
 - `state-from-json` checks the whole document first; a malformed one changes nothing and is an
   error naming the line.
+- `state-set-typed` is the state inspector's write-back. An integer type (`int`, `unsigned int`,
+  `int64` ...) takes an integer in its range, stored as its digits; `float` and `double` a
+  number, in its shortest form; `bool` `true`, `false`, `1` or `0`, stored as `1` or `0`; `char`
+  one character; any other type the text as it is. The node keeps its type, where `state-set`
+  makes it `"std::string"`; with `type`, it takes that one. An absent node with no `type` is
+  written as `state-set` writes it. A value not of the type is a `ValueError` and a read-only node
+  a `PermissionError`; neither writes anything.
 
 #### Atomic updates
 
@@ -4063,12 +4112,16 @@ Each reads and writes one node with no other write between: not another program,
 | `(fork)` | the child's pid in the parent, 0 in the child |
 | `(self-pid)`, `(self-uid)` | the program's pid; its user id |
 | `(kill pid)`, `(pause pid)`, `(resume pid)` | true when done or requested; false for a pid the program cannot reach |
-| `(ps)` | a list of `{pid name status priority uid steps scope}` |
+| `(ps)` | a list of `{pid name status priority uid steps scope owner}` |
 | `(inspect pid)` | a dict of the process's status, budgets and use, or nil |
 | `(set-priority [pid] p)` | true when applied, false for a pid the program cannot see |
 | `(get-priority [pid])` | `{base effective floor policy}`, or nil |
 
 - A program sees and controls only its document's processes, its mounts' included.
+- A document's processes are named for what runs them: `action` and the start of its program,
+  `on_tick` (`on_key`, `on_pointer`, `on_signal`), `init`, or what `spawn` named.
+  `owner` is the document's owner tag (`"ari#<n>:<prefix>"`), which every process it starts
+  keeps.
 - `spawn-isolated`'s `args` is copied as `state-data-set` copies a value: a closure, a native
   function, a generator, a future, a lock form or an instance of a class (other than a built-in
   exception class), at any depth, is a `RuntimeError`, and no process starts. Without `args` the
@@ -4593,9 +4646,9 @@ A document lists what it cannot run without in `requires:` (§8.1), and asks at 
   `input.keyboard`, `input.on_change`, `raster.bitmap`, `term`, `term.kitty`, `term.sixel`,
   `net`, `net.auth`, `net.auth.persist`, `image.url`, `image.background`, `image.animated`,
   `image.fill`, `image.fullscreen`, `image.badge`, `button.icon`, `button.selected`,
-  `menu.icon`, `text.emoji`, `text.runs`, `video.decorative`, `media`, `media.player`, `oidc`,
-  `oidc.loopback`, `oidc.device`, `oidc.redirect`, `browser`, `relay`, `python`,
-  `python.<module>`, `wasm`, `wasm.<module>`. The guide's §5.7 says when each holds.
+  `button.default`, `menu.icon`, `text.emoji`, `text.runs`, `video.decorative`, `media`,
+  `media.player`, `oidc`, `oidc.loopback`, `oidc.device`, `oidc.redirect`, `browser`, `relay`,
+  `python`, `python.<module>`, `wasm`, `wasm.<module>`. The guide's §5.7 says when each holds.
 - **A function**: a special form, or a name the program's environment binds (§11.2 to §11.8).
   Names a document defines itself (its `functions:`, a `defun`) do not count.
 - **A widget type**, built in or registered.

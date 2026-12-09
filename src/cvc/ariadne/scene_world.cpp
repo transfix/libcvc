@@ -2052,6 +2052,13 @@ cvc::world::world_digest_result SceneWorld::world_digest(const std::string &node
   return out;
 }
 
+const GeneratedWorldIdentity *SceneWorld::generated_identity(const std::string &node) const {
+  for (const std::unique_ptr<GeneratedWorldRuntime> &g : _impl->generated)
+    if (g->node() == node)
+      return &g->identity();
+  return nullptr;
+}
+
 std::string SceneWorld::world_id_of(const std::string &node,
                                     const cvc::world::generated_world_params &params) const {
   for (const std::unique_ptr<GeneratedWorldRuntime> &g : _impl->generated)
@@ -2316,6 +2323,8 @@ void SceneWorld::set_deferred(bool on, std::function<void()> capture,
 }
 
 bool SceneWorld::deferred() const { return _impl->deferred; }
+
+bool SceneWorld::anchored() const { return _impl->follower.has_value(); }
 
 std::uint64_t SceneWorld::publish_due(std::vector<std::string> *warnings) {
   impl &d = *_impl;

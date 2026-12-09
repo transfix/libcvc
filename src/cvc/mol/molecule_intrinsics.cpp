@@ -15,6 +15,7 @@
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/molecule_intrinsics.h>
 #include <cvc/mol/ses.h>
+#include <cvc/mol/skin.h>
 #include <cvc/mol/surface.h>
 #include <cvc/mol/torsions.h>
 #include <cvc/mol/view.h>
@@ -236,6 +237,51 @@ job_op molecule_surface_op(sliced_threading threading) {
   return op;
 }
 
+// mol.skin's and mol.populate's points: a data object (what mol.f2d takes), and their counts.
+std::vector<std::pair<std::string, se::value_t>> points_entries(mol::f2d_points &&p) {
+  std::int64_t skin = 0;
+  for (const mol::f2d_point &q : p.points)
+    skin += q.interior ? 0 : 1;
+  const auto all = static_cast<std::int64_t>(p.points.size());
+  return {{"points", object(std::shared_ptr<const mol::f2d_points>(
+                                std::make_shared<mol::f2d_points>(std::move(p))),
+                            "cvc::mol::f2d_points")},
+          {"interior", se::value_t(all - skin)},
+          {"skin", se::value_t(skin)}};
+}
+
+job_op molecule_skin_op(sliced_threading threading) {
+  job_op op = make_job_op<mol::skin_params, mol::f2d_points>(
+      "mol.skin", 2,
+      [](const job_call &c, const mol::skin_params &p) {
+        return mol::skin_points_job(*c.input_as<mol::molecule>(0), *c.input_as<geometry>(1), p);
+      },
+      [](mol::f2d_points &&p) { return se::make_dict(points_entries(std::move(p))); },
+      [](const job_call &c, const mol::skin_params &) { return subject_of(c, "a molecule"); });
+  op.threading = threading;
+  return op;
+}
+
+job_op molecule_populate_op(sliced_threading threading) {
+  job_op op = make_job_op<mol::populate_params, mol::populated_skin>(
+      "mol.populate", 1,
+      [](const job_call &c, const mol::populate_params &p) {
+        return mol::populate_skin_job(*c.input_as<mol::molecule>(0), p);
+      },
+      [](mol::populated_skin &&s) {
+        std::vector<std::pair<std::string, se::value_t>> d = points_entries(std::move(s.points));
+        std::vector<se::value_t> dims;
+        for (int n : s.dims)
+          dims.emplace_back(static_cast<std::int64_t>(n));
+        d.push_back({"boundary", se::value_t(static_cast<std::int64_t>(s.boundary.size()))});
+        d.push_back({"dims", se::make_list(std::move(dims))});
+        return se::make_dict(std::move(d));
+      },
+      [](const job_call &c, const mol::populate_params &) { return subject_of(c, "a molecule"); });
+  op.threading = threading;
+  return op;
+}
+
 job_op molecule_view_op(sliced_threading threading) {
   job_op op = make_job_op<mol::view_params, mol::molecule_view>(
       "mol.view", 1,
@@ -262,6 +308,8 @@ void register_molecule_intrinsics(se::environment_ptr env, se::intrinsics_contex
   register_job_op(env, ictx, app, molecule_colored_blur_op());
   register_job_op(env, ictx, app, molecule_ses_op());
   register_job_op(env, ictx, app, molecule_surface_op());
+  register_job_op(env, ictx, app, molecule_skin_op());
+  register_job_op(env, ictx, app, molecule_populate_op());
   register_job_op(env, ictx, app, molecule_view_op());
   register_job_intrinsics(env, app);
   cvc::app *const a = &app;

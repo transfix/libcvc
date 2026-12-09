@@ -137,6 +137,9 @@ struct result {
   std::size_t snap_largest = 0;
   double entries_per_snapshot = 0;
   int moved = 0; // vehicles that went 5 m or more over the measured steps
+  // For the smoke's failure line: who the relay saw, and what its pose stream did with them.
+  std::size_t roster = 0, participants = 0;
+  std::uint64_t st_snapshots = 0, st_unsent = 0;
 };
 
 std::string document(const scenario &sc) {
@@ -305,6 +308,11 @@ result run(const scenario &sc, double warmup_s, double seconds, const fs::path &
   const std::vector<ari::entity_info> end = vehicles->entities();
   for (std::size_t i = 0; i < end.size() && i < start.size(); ++i)
     r.moved += std::hypot(end[i].x - start[i].x, end[i].y - start[i].y) >= 5.0 ? 1 : 0;
+  r.roster = rc::room_roster(app, kRoom).size();
+  r.participants = h.participants().size();
+  const rc::room_pose_relay::stats st = poses.take_stats();
+  r.st_snapshots = st.snapshots;
+  r.st_unsent = st.unsent;
   r.ok = true;
   return r;
 }
@@ -419,7 +427,12 @@ int main(int argc, char **argv) {
     // Nonsense would be: no steps timed, no snapshots, a vehicle-less stream, no navigator tick.
     if (r.steps != 60 || r.snap_bytes <= 0.0 || r.entries_per_snapshot < 1.0 || r.nav_ticks == 0 ||
         !(r.mean > 0.0)) {
-      std::printf("FAIL relay_world_bench --smoke: implausible numbers\n");
+      std::printf("FAIL relay_world_bench --smoke: implausible numbers (steps %zu, nav ticks %llu, "
+                  "%zu in the roster, %zu participants, %llu snapshots sent, %llu unsent, %.2f "
+                  "entries a snapshot)\n",
+                  r.steps, static_cast<unsigned long long>(r.nav_ticks), r.roster,
+                  r.participants, static_cast<unsigned long long>(r.st_snapshots),
+                  static_cast<unsigned long long>(r.st_unsent), r.entries_per_snapshot);
       return 1;
     }
     std::printf("ok relay_world_bench --smoke\n");

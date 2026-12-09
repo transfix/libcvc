@@ -1438,7 +1438,61 @@ void batch_notify(void *ctx) noexcept {
   c.wake.notify();
 }
 
+std::string pid_text(int pid) { return " (pid " + std::to_string(pid) + ")"; }
+
 } // namespace
+
+bool Exec::take_outcome(ExecImpl &impl, int pid, const std::string &source, batch_outcome &o,
+                        std::optional<process_info> &info) {
+  async_scheduler &sched = impl.sched;
+  const auto fail = [&o](const std::string &what) {
+    o.error = std::make_exception_ptr(std::runtime_error(what));
+  };
+  // The program ended: its calls cancelled, its process reaped and freed here, the GIL released
+  // (what it holds of Python is freed under the GIL its owner takes).
+  const auto reap = [&sched, pid] {
+    sched.cancel_async_calls_of(pid);
+    process_ptr gone;
+    sched.reap(pid, &gone);
+  };
+  if (std::optional<value_t> result = sched.get_result(pid)) {
+    o.result = render_result(*result);
+    reap();
+    return true;
+  }
+  info = sched.get_process_info(pid);
+  if (!info) {
+    fail("pycvc.ExecPool.run_all: process vanished" + pid_text(pid));
+    return true;
+  }
+  if (info->status == process_status::failed) {
+    // Its uncaught exception, as run() raises it.
+    try {
+      sched.raise_exit_exception(pid);
+      fail("pycvc.ExecPool.run_all: program produced no result" + pid_text(pid));
+    } catch (const dsl_exception &) {
+      o.error = std::current_exception();
+    }
+    reap();
+    return true;
+  }
+  if (info->status == process_status::killed) {
+    const std::optional<std::string> ex = sched.get_exit_error(pid);
+    const std::string error =
+        ex && !ex->empty() ? *ex : "pycvc.ExecPool.run_all: program killed" + pid_text(pid);
+    reap();
+    // A syntax error read inside the process is only its exit error's text: re-parsed, it
+    // raises pycvc.parse_error with its position, as run() does.
+    try {
+      (void)parse_all(source, parse_options_from_state(*impl.root, {}, sched.parser_defaults()));
+      fail(error);
+    } catch (...) {
+      o.error = std::current_exception();
+    }
+    return true;
+  }
+  return false;
+}
 
 std::vector<Exec::batch_outcome> Exec::run_batch(cvc::exec_pool &pool, std::span<Exec *const> execs,
                                                  std::span<const std::string> programs,
@@ -1477,7 +1531,6 @@ std::vector<Exec::batch_outcome> Exec::run_batch(cvc::exec_pool &pool, std::span
   const auto fail = [&](std::size_t prog, const std::string &what) {
     out[prog].error = std::make_exception_ptr(std::runtime_error(what));
   };
-  const auto pid_text = [](int pid) { return " (pid " + std::to_string(pid) + ")"; };
   static constexpr const char *kClosed = "pycvc.ExecPool.run_all: the pool was closed";
   // The program ended: its calls cancelled, its process reaped and freed here, the GIL released
   // (what it holds of Python is freed under the GIL its owner takes).
@@ -1527,42 +1580,9 @@ std::vector<Exec::batch_outcome> Exec::run_batch(cvc::exec_pool &pool, std::span
   const auto settle = [&](slot &s) -> bool {
     async_scheduler &sched = s.impl->sched;
     const int pid = s.pid;
-    if (std::optional<value_t> result = sched.get_result(pid)) {
-      out[s.prog].result = render_result(*result);
-      reap(s);
-      return false;
-    }
-    const std::optional<process_info> info = sched.get_process_info(pid);
-    if (!info) {
-      fail(s.prog, "pycvc.ExecPool.run_all: process vanished" + pid_text(pid));
+    std::optional<process_info> info;
+    if (take_outcome(*s.impl, pid, programs[s.prog], out[s.prog], info)) {
       s.pid = -1;
-      return false;
-    }
-    if (info->status == process_status::failed) {
-      // Its uncaught exception, as run() raises it.
-      try {
-        sched.raise_exit_exception(pid);
-        fail(s.prog, "pycvc.ExecPool.run_all: program produced no result" + pid_text(pid));
-      } catch (const dsl_exception &) {
-        out[s.prog].error = std::current_exception();
-      }
-      reap(s);
-      return false;
-    }
-    if (info->status == process_status::killed) {
-      const std::optional<std::string> ex = sched.get_exit_error(pid);
-      const std::string error =
-          ex && !ex->empty() ? *ex : "pycvc.ExecPool.run_all: program killed" + pid_text(pid);
-      reap(s);
-      // A syntax error read inside the process is only its exit error's text: re-parsed, it
-      // raises pycvc.parse_error with its position, as run() does.
-      try {
-        (void)parse_all(programs[s.prog],
-                        parse_options_from_state(*s.impl->root, {}, sched.parser_defaults()));
-        fail(s.prog, error);
-      } catch (...) {
-        out[s.prog].error = std::current_exception();
-      }
       return false;
     }
     if (closing.load(std::memory_order_acquire)) {
@@ -1835,6 +1855,383 @@ std::vector<Exec::batch_outcome> Exec::run_batch(cvc::exec_pool &pool, std::span
   wait_spawns_idle();
   try {
     reap_spawns(true);
+  } catch (...) {
+    std::string what = "an unknown error";
+    try {
+      throw;
+    } catch (const std::exception &e) {
+      what = e.what();
+    } catch (...) {
+    }
+    try {
+      app.log(1, "pycvc.ExecPool: reaping its spawn groups' ended children: " + what);
+    } catch (...) {
+    }
+  }
+  return out;
+}
+
+std::vector<Exec::batch_outcome> Exec::run_batch_continuous(cvc::exec_pool &pool,
+                                                            std::span<Exec *const> execs,
+                                                            std::span<const std::string> programs,
+                                                            bool fresh_env, batch_control &control,
+                                                            cvc::app &app) {
+  using clock = std::chrono::steady_clock;
+  using cvc::state_exec::detail::time_after;
+  // pump_host's time a turn: where this thread pumps the groups (no workers, deterministic mode),
+  // an ended program is settled and the next one started between pumps, as the bench's host does.
+  static constexpr double kHostSlice = 1e-3;
+  static constexpr const char *kClosed = "pycvc.ExecPool.run_all: the pool was closed";
+  const std::atomic<bool> &closing = control.closing;
+  std::vector<batch_outcome> out(programs.size());
+  if (execs.empty())
+    return out;
+  // Per slot, whether its program ended: set by the host entry its on_end queues for this thread
+  // (a worker's pump), or by the on_end itself where it runs inline (this thread's pump or kill).
+  // Shared with the on_ends, which their processes keep until they are reaped.
+  struct ends_state {
+    explicit ends_state(std::size_t n) : ended(n) {}
+    std::vector<std::atomic<bool>> ended;
+  };
+  const auto ends = std::make_shared<ends_state>(execs.size());
+  const std::shared_ptr<std::atomic<bool>> attached = control.attached;
+  struct slot {
+    ExecImpl *impl;
+    exec_group *group;
+    std::vector<exec_group *> spawn_groups; // its pooled Exec's spawn set's (S3-Q13)
+    std::deque<std::size_t> queue;          // its programs not started yet, in order
+    std::size_t prog = 0;                   // the program running
+    int pid = -1;                           // its process; -1 while none runs
+    bool failed = false; // its group failed (take_failed): its programs not started fail
+    clock::time_point idle_deadline{};
+    clock::time_point next_look{};
+    std::uint64_t steps_seen = 0; // its groups' total steps at its last look
+  };
+  std::vector<slot> slots;
+  slots.reserve(execs.size());
+  for (Exec *e : execs)
+    slots.push_back({e->impl_.get(), e->impl_->group.get(), e->spawn_groups(), {}});
+  for (std::size_t i = 0; i < programs.size(); ++i)
+    slots[i % slots.size()].queue.push_back(i);
+  const auto fail = [&](std::size_t prog, const std::string &what) {
+    out[prog].error = std::make_exception_ptr(std::runtime_error(what));
+  };
+  // The longest gap between two looks at a slot's running program: a quarter of its idle limit,
+  // at least 1 ms, at most control.look_cap. A parked program is killed at most that long after
+  // its limit.
+  const auto look_every = [&control](const slot &s) {
+    return std::clamp(s.impl->idle_timeout / 4, 1e-3, control.look_cap);
+  };
+  // The program ended: its calls cancelled, its process reaped and freed here, the GIL released.
+  const auto reap = [](slot &s) {
+    s.impl->sched.cancel_async_calls_of(s.pid);
+    process_ptr gone;
+    s.impl->sched.reap(s.pid, &gone);
+    s.pid = -1;
+  };
+
+  // Every group attached for the batch, this thread their attaching thread, and detached on each
+  // way out. `attached` is cleared first: an on_end or close()'s query that runs from then on
+  // queues no host entry.
+  struct attach_scope {
+    cvc::exec_pool &pool;
+    std::atomic<bool> &attached;
+    std::vector<exec_group *> groups;
+    void detach_all() noexcept {
+      attached.store(false, std::memory_order_release);
+      for (exec_group *g : groups)
+        try {
+          if (pool.attached(*g))
+            pool.detach(*g);
+        } catch (...) {
+        }
+      groups.clear();
+    }
+    ~attach_scope() { detach_all(); }
+  } att{pool, *attached, {}};
+  for (const slot &s : slots) {
+    pool.attach(*s.group);
+    att.groups.push_back(s.group);
+    for (exec_group *g : s.spawn_groups) {
+      pool.attach(*g);
+      att.groups.push_back(g);
+    }
+  }
+  attached->store(true, std::memory_order_release);
+
+  // Slot k's next programs, under its group's token, as run_batch starts them; its program's
+  // on_end marks the slot ended, through a host entry when a worker pumps its group.
+  const auto start = [&](std::size_t k) {
+    slot &s = slots[k];
+    const auto refuse = [&](const std::string &why) {
+      for (std::size_t prog : s.queue)
+        fail(prog, why);
+      s.queue.clear();
+    };
+    if (closing.load(std::memory_order_acquire))
+      return refuse(kClosed);
+    if (s.failed)
+      return refuse("pycvc.ExecPool.run_all: pooled group '" + s.group->opts().name +
+                    "' failed (a C++ exception escaped its pump)");
+    pool.with_group(*s.group, [&] {
+      while (s.pid < 0 && !s.queue.empty()) {
+        s.prog = s.queue.front();
+        s.queue.pop_front();
+        ends->ended[k].store(false, std::memory_order_relaxed);
+        try {
+          execute_options opts;
+          opts.name = "pycvc";
+          opts.owner = s.group->opts().owner; // its pooled Exec's tag (S2-Q7)
+          opts.env = fresh_env ? environment::extend(s.impl->natives) : s.impl->env;
+          opts.on_end = [ends, k, pool = &pool, group = s.group, attached](const process &) {
+            const auto mark = [ends, k] { ends->ended[k].store(true, std::memory_order_release); };
+            if (!attached->load(std::memory_order_acquire))
+              return mark();
+            try {
+              pool->run_on_host(*group, mark); // inline unless a worker pumps the group
+            } catch (...) {
+              mark(); // found at its next look
+            }
+          };
+          s.pid = s.group->execute(programs[s.prog], opts);
+          const clock::time_point now = clock::now();
+          s.idle_deadline = time_after(now, s.impl->idle_timeout);
+          s.next_look = time_after(now, look_every(s));
+          s.steps_seen = s.impl->sched.get_stats().total_steps;
+        } catch (...) {
+          out[s.prog].error = std::current_exception();
+        }
+      }
+    });
+  };
+
+  // Slot s's spawn set's groups, each under its token: their total steps and whether a child is
+  // busy (runnable, a post its group has not applied, waiting for the next frame, a kernel in
+  // flight) are added to `steps` and `busy`, for its program's idle rule (S3-Q13: busy children
+  // keep their parent alive, merely live ones do not); and their ended children are reaped
+  // (R3a F4), from a group whose table holds more processes than live ones.
+  const auto visit_spawns = [&pool](const slot &s, std::uint64_t &steps, bool &busy) {
+    for (exec_group *g : s.spawn_groups)
+      pool.with_group(*g, [&] {
+        async_scheduler &sched = g->sched();
+        steps += sched.get_stats().total_steps;
+        busy = busy || sched.has_runnable() || sched.has_pending_ingress() ||
+               sched.awaiting_frame_count() > 0 || g->host().in_flight() > 0;
+        if (static_cast<std::size_t>(sched.process_count()) <= sched.live_processes())
+          return;
+        for (const process_info &info : sched.list_processes())
+          if (is_finished(info.status))
+            sched.reap(info.pid); // freed here, the GIL taken for what it holds of Python
+      });
+  };
+  // A look at slot s's program, under its group's token: ended (its outcome taken: true); else
+  // run()'s idle rule (docs/STATE_EXEC_LOCKS.md 8.4, 9.2), read under the tokens where fork-join
+  // reads it between rounds. Running, with work pending (a kernel in flight, a runnable process, a
+  // frame waiter, a post or a lock post not applied, a busy child), or its groups stepped since
+  // its last look: its deadline moves on. Else it is parked with nothing pending, and killed once
+  // past its idle limit (true). A process that steps between two looks moves its group's steps,
+  // so a program is killed only after its limit, and at most a look's gap after it.
+  const auto look = [&](slot &s) -> bool {
+    std::uint64_t steps = 0;
+    bool busy = false;
+    visit_spawns(s, steps, busy);
+    bool ended = false;
+    pool.with_group(*s.group, [&] {
+      std::optional<process_info> info;
+      if (take_outcome(*s.impl, s.pid, programs[s.prog], out[s.prog], info)) {
+        s.pid = -1;
+        ended = true;
+        return;
+      }
+      async_scheduler &sched = s.impl->sched;
+      lock_home &home = *sched.locks();
+      const double idle_timeout = s.impl->idle_timeout;
+      steps += sched.get_stats().total_steps;
+      const bool stepped = steps != s.steps_seen;
+      s.steps_seen = steps;
+      const clock::time_point now = clock::now();
+      if (stepped || busy || info->status == process_status::ready ||
+          info->status == process_status::running || s.impl->host->in_flight() > 0 ||
+          sched.has_runnable() || sched.awaiting_frame_count() > 0 || sched.has_pending_ingress() ||
+          home.port_pending()) {
+        s.idle_deadline = time_after(now, idle_timeout);
+        home.store_progress(now);
+        return;
+      }
+      std::vector<int> lock_waiters;
+      if (sched.lock_waiting_count() > 0) {
+        sched.lock_waiting_pids(lock_waiters);
+        if (const std::optional<clock::time_point> progress =
+                progress_waited_for(home, lock_waiters, idle_timeout, now))
+          s.idle_deadline = std::max(s.idle_deadline, time_after(*progress, idle_timeout));
+      }
+      if (clock::now() <= s.idle_deadline)
+        return;
+      const std::optional<std::pair<int, std::string>> named =
+          lock_wait_named(sched, *info, lock_waiters);
+      sched.kill(s.pid);
+      std::string error =
+          "pycvc.ExecPool.run_all: parked with no pending work (pid " + std::to_string(s.pid);
+      if (named)
+        error +=
+            (named->first == s.pid ? std::string(",") : ", pid " + std::to_string(named->first)) +
+            " waiting for lock " + lock_home::show(named->second, s.impl->ictx.root_path);
+      fail(s.prog, error + ")");
+      reap(s);
+      ended = true;
+    });
+    s.next_look = time_after(clock::now(), look_every(s));
+    return ended;
+  };
+  // ExecPool.close() from another thread: slot s's program, unless it ended already, is killed.
+  const auto close_slot = [&](slot &s) {
+    pool.with_group(*s.group, [&] {
+      std::optional<process_info> info;
+      if (take_outcome(*s.impl, s.pid, programs[s.prog], out[s.prog], info)) {
+        s.pid = -1;
+        return;
+      }
+      s.impl->sched.kill(s.pid);
+      fail(s.prog, kClosed);
+      reap(s);
+    });
+  };
+
+  // Group 0, the home of the programs' keys outside every chroot, drained by this thread each turn
+  // while it has posts, as run_batch drains it before each round (the same rules: its pump owner
+  // taken in a try, never from inside one of its own steps, its processes not stepped). No wake
+  // reaches this thread for a post there, so while group 0 exists the batch waits at most
+  // `group0_wait`: 1 ms after a turn whose drain applied posts, doubling each turn without one, up
+  // to control.beat.
+  async_scheduler *group0 = nullptr;
+  bool leave_group0 = false;
+  const auto group0_now = [&]() -> async_scheduler * {
+    if (group0 == nullptr)
+      group0 = app.exec_scheduler_probe(); // once built, it lives as long as the app
+    return leave_group0 ? nullptr : group0;
+  };
+  const auto group0_posted = [&] {
+    async_scheduler *const g = group0_now();
+    return g != nullptr && g->has_pending_ingress() && !g->pumped_elsewhere();
+  };
+  const auto drain_group0 = [&]() -> bool {
+    async_scheduler *const g = group0_now();
+    if (g == nullptr || !g->has_pending_ingress())
+      return false;
+    std::optional<async_scheduler::pump_owner_scope> owner;
+    try {
+      owner.emplace(*g);
+    } catch (const std::runtime_error &e) {
+      if (std::string_view(e.what()) != kPumpedElsewhereError)
+        throw;
+      return false;
+    }
+    if (g->current_pid() >= 0) {
+      leave_group0 = true;
+      return false;
+    }
+    g->drain_ingress();
+    return true;
+  };
+  const clock::duration beat =
+      std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(control.beat));
+  clock::duration group0_wait = beat;
+
+  try {
+    bool poll_all = false; // the last wait ran its whole beat: look at every running program
+    for (;;) {
+      for (std::size_t k = 0; k < slots.size(); ++k)
+        if (slots[k].pid < 0 && !slots[k].queue.empty())
+          start(k);
+      if (std::none_of(slots.begin(), slots.end(), [](const slot &s) { return s.pid >= 0; }))
+        break;
+      bool did = drain_group0();
+      group0_wait = did ? clock::duration(std::chrono::milliseconds(1))
+                        : std::min<clock::duration>(group0_wait * 2, beat);
+      // The host queue's entries (host bodies, the on_ends' marks), and at no workers the groups'
+      // pumps; then the groups that failed (their processes killed with "internal error").
+      did = pool.pump_host(kHostSlice) || did;
+      for (exec_group *g : pool.take_failed())
+        for (slot &s : slots)
+          if (s.group == g) {
+            s.failed = true;
+            s.next_look = clock::time_point::min();
+          }
+      const bool close_now = closing.load(std::memory_order_acquire);
+      const clock::time_point now = clock::now();
+      for (std::size_t k = 0; k < slots.size(); ++k) {
+        slot &s = slots[k];
+        const bool ended = ends->ended[k].exchange(false, std::memory_order_acq_rel);
+        if (s.pid < 0)
+          continue;
+        if (close_now) {
+          close_slot(s);
+          did = true;
+        } else if (ended || poll_all || now >= s.next_look) {
+          did = look(s) || did;
+        }
+      }
+      poll_all = false;
+      if (did || group0_posted())
+        continue;
+      // Nothing to do: wait for work (an entry, a group this thread pumps), until the next look,
+      // group 0's wait, or the beat. A wait that ran its whole beat looks at every program next.
+      clock::time_point until = time_after(now, control.beat);
+      bool whole_beat = true;
+      const auto sooner = [&](clock::time_point t) {
+        if (t < until) {
+          until = t;
+          whole_beat = false;
+        }
+      };
+      if (group0_now() != nullptr)
+        sooner(now + group0_wait);
+      for (const slot &s : slots)
+        if (s.pid >= 0)
+          sooner(s.next_look);
+      control.host_waits.fetch_add(1, std::memory_order_relaxed);
+      const double left = std::chrono::duration<double>(until - clock::now()).count();
+      if (!pool.wait_for_work(std::max(0.0, left)) && whole_beat)
+        poll_all = true;
+    }
+  } catch (...) {
+    // As run_batch's catch: no worker pumps a group once they are detached; what runs is killed,
+    // no kernel outlives the batch, and the processes are reaped.
+    att.detach_all();
+    for (slot &s : slots)
+      if (s.pid >= 0)
+        try {
+          s.impl->sched.kill(s.pid);
+        } catch (...) {
+        }
+    for (Exec *e : execs)
+      e->impl_->host->wait_idle();
+    for (const slot &s : slots)
+      for (exec_group *g : s.spawn_groups)
+        g->host().wait_idle();
+    for (slot &s : slots)
+      if (s.pid >= 0)
+        try {
+          reap(s);
+        } catch (...) {
+        }
+    throw;
+  }
+  // Every program has ended. Its groups detached (this thread their only driver again), no kernel
+  // of the batch outlives it, and the spawn sets' ended children go, as run_batch's last reap: a
+  // throw there is logged, never the outcomes'.
+  att.detach_all();
+  for (Exec *e : execs)
+    e->impl_->host->wait_idle();
+  for (const slot &s : slots)
+    for (exec_group *g : s.spawn_groups)
+      g->host().wait_idle();
+  try {
+    for (const slot &s : slots)
+      for (exec_group *g : s.spawn_groups)
+        for (const process_info &info : g->sched().list_processes())
+          if (is_finished(info.status))
+            g->sched().reap(info.pid);
   } catch (...) {
     std::string what = "an unknown error";
     try {
