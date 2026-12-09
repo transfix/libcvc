@@ -102,6 +102,10 @@ public:
     std::string key;     // the program's key for it (ID5b); "" for a transport's
     client_info client;
     geo_info geo;
+    // A call connection's (docs/roadmap/ARIADNE_CALLS.md §2.5): the call it joined, and its
+    // token's sub and guest; "" for any other connection.
+    std::string call, sub;
+    bool guest = false;
   };
 
   // A client's own caps, where an admin set them (server.limits); an unset field keeps the
@@ -292,7 +296,8 @@ public:
 
   // Every record, active ones first, then the latest seen (server.clients): a list of
   // {client_id, username, active, admin, banned, verified, device, first_seen, last_seen, kind,
-  // capabilities}.
+  // capabilities, call, sub, guest}, the last three its newest open call connection's ("" and
+  // false without one). They are mirrored under kRoot too, and each connection's in its log.
   cvc::state_exec::value_t list_value() const;
   // One record (server.client): the list's fields, its limits, its rcon failures and its
   // connection log. Nil for an unknown id.
@@ -323,6 +328,8 @@ private:
   bool record_admin(const std::string &id) const;
   // REC's client: its newest active connection's, else its newest connection's.
   static void take_client(record &rec);
+  // REC's newest open call connection; nullptr without one.
+  static const connection *call_connection(const record &rec);
   static std::string engine_key(const std::string &key);
   static bool valid_program_key(const std::string &key);
   cvc::state_exec::value_t summary(const record &rec) const;

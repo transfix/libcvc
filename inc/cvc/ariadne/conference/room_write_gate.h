@@ -49,6 +49,12 @@ namespace conference {
 // refuses is dropped and counted (state_transport::total_inbound_rejected), and the relay's own
 // writes are unaffected. A chat request (room_chat.h, a message on participants.<pid>.chat) is
 // admitted only with ttl_hops 0, which the relay takes without forwarding it to anyone.
+//
+// A call room's member (docs/roadmap/ARIADNE_CALLS.md §2.4, set_call_rooms) writes in its call's
+// room instead, conf.rooms.call-<call>.participants.<pid>, under the same rule, where the relay
+// also owns `call.sub`, `call.guest`, `call.token`, `presence` and all of `net` (call_rooms.h). It
+// writes its own `voice.talking`, `video.off`, `call.hello`, `call.keys.*` and `call.acks.*` there,
+// and nothing in the relay's main room.
 class room_write_gate final : public cvc::state_inbound_gate {
 public:
   explicit room_write_gate(std::string room);
@@ -65,6 +71,12 @@ public:
   using name_request_fn = std::function<void(const std::string &pid, const std::string &name)>;
   void set_name_requests(name_request_fn fn) { _name_requests = std::move(fn); }
 
+  // The call room PID is a member of ("call-<call>"), or "" for none (call_rooms::room_of): `fn`
+  // runs on transport reader threads, for each write. Set it before the relay listens; null (the
+  // default) has no call rooms.
+  using call_room_fn = std::function<std::string(const std::string &pid)>;
+  void set_call_rooms(call_room_fn fn) { _call_room = std::move(fn); }
+
   bool admit(const std::string &node_id, const cvc::state_mutation &m) const override;
   bool admit(const std::string &node_id, const cvc::state_message &m) const override;
   // A participant is the source of every value it may write (its participant subtree minus the
@@ -72,15 +84,18 @@ public:
   bool sources(const std::string &node_id, const std::string &path) const override;
 
 private:
-  // PATH's segments below PID's participant node (none for the node itself) in REST; false when
-  // PATH is not at or below it, or is not canonical.
-  bool below_participant(const std::string &pid, const std::string &path,
+  // PATH's segments below PID's participant node in ROOM (none for the node itself) in REST; false
+  // when PATH is not at or below it, or is not canonical.
+  bool below_participant(const std::string &room, const std::string &pid, const std::string &path,
                          std::vector<std::string> &rest) const;
+  // PID's call room, or "" (the main room).
+  std::string call_room_of(const std::string &pid) const;
   bool own_path(const std::string &pid, const std::string &path) const;
 
   std::string _room;
 
   name_request_fn _name_requests;
+  call_room_fn _call_room;
 };
 
 } // namespace conference

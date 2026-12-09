@@ -10403,7 +10403,9 @@ async def auth(cred):                 # cred.bearer, cred.transport ("grpc" | "w
 
 - **The bearer.** It is gRPC's `authorization: Bearer` header, or the WebSocket's `cvc-token.<t>`
   subprotocol, as for a room token. A client presents it with `relay: token:` or
-  `CVC_ARIADNE_ROOM_TOKEN`; it may be up to 4096 characters, an OIDC access token for one.
+  `CVC_ARIADNE_ROOM_TOKEN`; it may be up to 4096 characters, an OIDC access token for one. On a
+  relay with call rooms a call token (`cvc-call.<jwt>`) is the relay's own to check, and the hook
+  never sees it (§9.8.8).
 - **The verdict.** It is a principal, a dict with a str `id` (and whatever else the service keeps:
   `roles`, `name`), or None.
   - The hook runs on the program's loop, before the connection is admitted.
@@ -10573,6 +10575,52 @@ async def to_user(msg):               # a participant wrote to a hub user
   `room_users.ari` shows them in rows of their own; their messages carry `via`, which `chat.ari`
   shows after the name (§5.16). Bridged users linger as absent nodes, as participants do, until the
   relay restarts.
+
+#### 9.8.8 Call rooms: `arisrv --call-keys`
+
+A relay can hold short-lived call rooms beside its main room, for end-to-end encrypted calls of up
+to 8 that TX.WTF rings (docs/roadmap/ARIADNE_CALLS.md §2, CR1). Stock arisrv does it, with no
+program:
+
+```bash
+arisrv --room standup --call-keys /etc/arisrv/call-keys.json \
+       --call-issuer https://tx.example.com --call-audience wss://tx.example.com/relay
+```
+
+- **The keys.** `--call-keys` is a JWK Set of TX.WTF's Ed25519 call keys (`kty: OKP`, `crv:
+  Ed25519`, `x`, `kid`), as TX.WTF serves it at `GET /calls/keys`. The deploy writes the file; the
+  relay reads it again on SIGHUP and when it changes (checked each 10 s), and keeps the keys it
+  had when a new file doesn't parse.
+- **The token.** TX.WTF signs one for each member who accepts a call: an EdDSA JWT
+  (`typ: cvc-call+jwt`) naming the call, the member (`sub`, `name`, `guest`), its device key for
+  this relay (`dk`), the call's cap (`max`, 2 to 8), what it may send (`media`: `audio` or
+  `video`), and at most 5 minutes of life (`iat`, `exp`, `jti`). A client presents it as gRPC's
+  `authorization: Bearer cvc-call.<jwt>` or the WebSocket subprotocol `cvc-call.<jwt>`.
+- **Admission.** Before anything is sent the relay checks the token's form, `alg` (EdDSA, from the
+  key), `kid`, signature, `iss` (`--call-issuer`), `aud` (`--call-audience`), `exp` and `iat`
+  (30 s of skew), and that its `jti` is new. After the Hello, the device must prove the key `dk`
+  names; its pid must be no other connection's; and the room must have space
+  (`--call-max-members`, 8, or the token's `max`), or the relay space for another room
+  (`--call-rooms-max`, 64). A connection that has not joined in 10 s is closed. A refusal closes
+  it with `expired`, `full` or `refused` (an HTTP 401's body before the WebSocket upgrade, a close
+  reason after it; a gRPC status message), and the relay logs the call, the `sub` and why, never
+  the token. Under arisrvx the authenticate hook never sees a call token.
+- **The room** is `conf.rooms.call-<call>`, made at its first member's join and dropped
+  `--call-grace-s` (30) after its last member left. A call connection reads that subtree and
+  nothing else, and writes only its own participant there; no other connection reads any call
+  room. The relay writes each member's `call.sub`, `call.guest`, `profile.name`, `call.token` (the
+  token, for the other members to check) and `presence.joined`, and its `net.relay` and `device`
+  tag; the member writes the rest (`voice.talking`, `video.off`, `call.hello`, `call.keys.*`,
+  `call.acks.*`). A member gone `--call-grace-s` is removed from the tree.
+- **Media and streams** stay in the room: a member's frames go to the room's other members only,
+  with no area of interest and no rungs (they are end-to-end encrypted, CR3), and only `mic`, and
+  `camera` when its token says `video`, at most `--call-kbps-max` (1500) kbit/s in. A relay
+  byte stream (docs/roadmap/RELAY_STREAMS.md) between members names the room. There is no chat or `room-call` in a
+  call room: a call's text chat is TX.WTF's.
+- **An admin** (§9.8.1's rcon) sees the members in `server.clients` (`call`, `sub`, `guest`) and
+  `server.kick` works on them; `server.calls` lists the live rooms (`id`, `members`, `present`,
+  `age_s`, `bytes_in`, `bytes_out`).
+- Without `--call-keys` the relay is as it was.
 
 ---
 

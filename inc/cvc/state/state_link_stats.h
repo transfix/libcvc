@@ -21,11 +21,14 @@
 #include <cstdint>
 #include <cvc/core/namespace.h>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 namespace cvc {
+
+struct state_call_member; // state_call_gate.h
 
 // ----------------
 // cvc::state_link_stats
@@ -112,6 +115,9 @@ struct state_link_report {
   double age_s = 0.0;         // since the connection opened
   double idle_s = 0.0;        // since the last inbound frame
   state_link_stats::counters stats;
+  // A call connection's member (state_call_gate.h), once it has joined its call's room; null for
+  // any other link.
+  std::shared_ptr<const state_call_member> call;
 };
 
 // Turns successive cumulative link reports into rates. update() is called periodically (say once a

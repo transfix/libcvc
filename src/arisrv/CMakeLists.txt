@@ -683,4 +683,23 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                            TIMEOUT 120)
     endif()
   endif()
+
+  # Call rooms (docs/roadmap/ARIADNE_CALLS.md §2, CR1) end to end through stock arisrv:
+  # tests/calls_e2e.py has tests/calls_e2e.cpp write a test TX.WTF key set, starts arisrv with
+  # --call-keys on loopback ports, and runs the client against it: two members of one call (one
+  # over gRPC, one over the WebSocket) and one of another, admitted by tokens it mints, and a client
+  # of the main room. Nothing crosses between the rooms; an expired and a forged token are refused;
+  # server.calls and server.clients show the calls; a room is dropped after its grace; SIGHUP
+  # reloads the keys; and the relay never logs a token.
+  if(NOT Python3_EXECUTABLE)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+  endif()
+  if(CVC_ENABLE_WS AND Python3_EXECUTABLE)
+    add_executable(arisrv_calls_e2e tests/calls_e2e.cpp)
+    target_link_libraries(arisrv_calls_e2e PRIVATE cvc)
+    add_test(NAME arisrv_calls
+             COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/calls_e2e.py"
+                     --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arisrv_calls_e2e>)
+    set_tests_properties(arisrv_calls PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+  endif()
 endif()

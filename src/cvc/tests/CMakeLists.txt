@@ -61,6 +61,10 @@ add_executable(ariadne_room_streams_test ariadne_room_streams_test.cpp)
 # (../CMakeLists.txt, CVC_BUILD_WASM_GUEST_TESTS).
 add_executable(relay_stream_e2ee_test relay_stream_e2ee_test.cpp)
 add_executable(net_oidc_test net_oidc_test.cpp)
+# Call tokens and call rooms (docs/roadmap/ARIADNE_CALLS.md §2, CR1): the token, the relay's rooms
+# without transports, and on both transports (gRPC and WebSocket, bridged).
+add_executable(call_token_test call_token_test.cpp)
+add_executable(call_rooms_test call_rooms_test.cpp)
 # The network, credentials, end-to-end keys and sign-ins per principal (ARIADNE_SHELL.md 4.12).
 add_executable(ariadne_net_principal_test ariadne_net_principal_test.cpp)
 # Application settings: the main window, taking it over, applications' pages (ARIADNE_SHELL.md 4.14).
@@ -382,6 +386,9 @@ endif()
 if(CVC_ENABLE_GRPC OR CVC_ENABLE_WS)
   add_executable(room_relay_integration_test room_relay_integration_test.cpp)
 endif()
+if(CVC_ENABLE_GRPC AND CVC_ENABLE_WS)
+  add_executable(call_rooms_relay_test call_rooms_relay_test.cpp)
+endif()
 add_executable(voxels_test voxels_test.cpp)
 add_executable(volume_test volume_test.cpp)
 add_executable(volren_math_test volren_math_test.cpp)
@@ -558,6 +565,8 @@ set(TEST_TARGETS
   ariadne_room_streams_test
   relay_stream_e2ee_test
   net_oidc_test
+  call_token_test
+  call_rooms_test
   ariadne_net_principal_test
   ariadne_main_window_test
   ariadne_saved_settings_test
@@ -1238,6 +1247,20 @@ target_link_libraries(ariadne_world_dataset_test
 )
 
 target_link_libraries(net_oidc_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(call_token_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(call_rooms_test
   PRIVATE
     cvc
     GTest::gtest
@@ -3197,6 +3220,17 @@ if(TARGET room_relay_integration_test)
   list(APPEND TEST_TARGETS room_relay_integration_test)
 endif()
 
+if(TARGET call_rooms_relay_test)
+  target_link_libraries(call_rooms_relay_test
+    PRIVATE
+      cvc
+      GTest::gtest
+      GTest::gtest_main
+  )
+  target_compile_features(call_rooms_relay_test PRIVATE cxx_std_17)
+  list(APPEND TEST_TARGETS call_rooms_relay_test)
+endif()
+
 if(TARGET state_stream_transport_grpc_test)
   target_link_libraries(state_stream_transport_grpc_test
     PRIVATE
@@ -3669,6 +3703,8 @@ else()
   cvc_discover_tests(relay_stream_e2ee_test)
 endif()
 cvc_discover_tests(net_oidc_test)
+cvc_discover_tests(call_token_test)
+cvc_discover_tests(call_rooms_test)
 cvc_discover_tests(ariadne_net_principal_test)
 cvc_discover_tests(ariadne_main_window_test)
 cvc_discover_tests(ariadne_saved_settings_test)
@@ -4198,6 +4234,9 @@ if(TARGET state_transport_grpc_test)
 endif()
 if(TARGET state_transport_ws_test)
   cvc_discover_tests(state_transport_ws_test)
+endif()
+if(TARGET call_rooms_relay_test)
+  cvc_discover_tests(call_rooms_relay_test)
 endif()
 if(TARGET room_relay_integration_test)
   # Its suite is RoomRelayLoopbackTest, not *Integration*: CI's PR and recipe runs exclude names

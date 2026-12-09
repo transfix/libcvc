@@ -707,6 +707,12 @@ false)` is the old drain-and-publish exactly); arisrv and arigl turn them on.
 | `--stream-queue-max BYTES` | 16777216 | the stream bytes queued for one connection: past it, every stream of that connection closes `limit`, and the connection stays |
 | `--stream-opens-per-minute N` | 60 | the streams one connection may open a minute |
 | `--stream-chunk-max BYTES` | 262144 | the most one frame of a stream carries (at most 16 MiB) |
+| `--call-keys PATH` | unset (no call rooms) | call rooms (ARIADNE_CALLS.md §2, CR1): TX.WTF's Ed25519 call keys, a JWK Set, read again on SIGHUP and when the file changes (checked each 10 s). A connection presenting a call token (`Bearer cvc-call.<jwt>`, or the `cvc-call.<jwt>` subprotocol) is admitted into `call-<call>` beside the main room, once its device proves the token's `dk`. Needs `--bind-writes on`, `--call-issuer` and `--call-audience`. Unset: a call token is any bad bearer. Not an S7 switch |
+| `--call-issuer URL` / `--call-audience URL` | none (required with `--call-keys`) | the one `iss` (TX.WTF's base URL) and the one `aud` (this relay's public URL) a call token may name |
+| `--call-max-members N` | 8 | a call room's members, 2 to 8; a token's `max` may be lower |
+| `--call-rooms-max N` | 64 | the call rooms at once; past it a new call's first member is refused `full` |
+| `--call-grace-s N` | 30 | a call room is dropped N s after its last member left, and a member's subtree removed N s after it left, unless they come back |
+| `--call-kbps-max N` | 1500 | a call member's media in, kbit/s (a one-second bucket); 0 = no limit |
 | `CVC_ARISRV_ROOM_DEBUG=1` | off | adds an `[arisrv] aoi` stats line every ~5 s |
 | `CVC_ARIGL_REPLICATE_ROOT` (arigl) | unset = `conf` | empty or `*`: replicate the whole tree (the S6 A/B) |
 | `CVC_ARIGL_LOD=0` (arigl) | LOD on | every room mesh at full detail (the LOD A/B) |
