@@ -16,20 +16,28 @@
 // admitted write (the gate's checks against a tree with a settings hole and a link to outside, the
 // memory weight, the apply). Control messages go through decode_sandbox_control's strict CBOR.
 //
-// SH17c adds the call gate's CBOR arguments, and SH17d the buffer validators, to this target as
-// they are written; in SH17b no buffer codec is admitted (MountWriteGate::set_codecs is empty).
+// SH17c adds the call gate's CBOR arguments to this target as they are written. SH17d's buffer
+// checks run here as the shell runs them: the gate admits the buffer codecs
+// (MountWriteGate::sandbox_codecs), checks each set_data's bytes, and the shard decodes what it
+// admits; fuzz_sh17_buffers fuzzes the checks and the decoders behind them directly.
 
 #include "fuzz_harness.h"
 
+#include <boost/any.hpp>
 #include <cvc/ariadne/mount_write_gate.h>
 #include <cvc/ariadne/sandbox.h> // sandbox_state_bytes
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/core/app.h>
+#include <cvc/geometry/geometry.h>
+#include <cvc/image/image.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
+#include <cvc/state/state_codec_registry.h>
 #include <cvc/state/state_exec/value_cbor.h>
 #include <cvc/state/state_peer_registry.h>
 #include <cvc/state/state_transport_pipe.h>
+#include <cvc/state/state_volume_codec.h>
+#include <cvc/volume/volume.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -105,6 +113,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
   auto gate = std::make_shared<ca::MountWriteGate>(kRoot);
   gate->set_holes({{std::string(kRoot) + ".host.settings.theme", "shared.theme", true}});
   gate->set_world_running(true);
+  gate->set_codecs(ca::MountWriteGate::sandbox_codecs());
   cvc::state_cluster_shard shard(app, ca::kSandboxCluster, ca::kSandboxShellNode, kRoot);
   std::size_t written = 0;
   cvc::state_transport_pipe pipe(
@@ -147,7 +156,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
   pipe.feed(bytes.data() + cut, bytes.size() - cut);
 
   // The shell's thread, as SandboxReplica::apply does it.
-  std::uint64_t weight = ca::sandbox_state_bytes(app, kRoot, 1u << 20);
+  std::uint64_t weight = ca::sandbox_state_bytes(app, kRoot, 1u << 20) + gate->data_bytes();
   std::uint64_t seq = 0;
   for (cvc::state_mutation &m : pipe.take_inbound()) {
     if (!gate->check_apply(app, m).empty())
@@ -157,8 +166,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
       continue;
     m.sequence = ++seq;
     m.hlc_time = shard.clock().now().packed();
-    if (shard.ingest_remote(m).applied)
+    if (shard.ingest_remote(m).applied) {
+      gate->applied(m);
       weight += add;
+    }
   }
   shard.drain_local();
   pipe.unregister_shard(&shard);
@@ -166,8 +177,9 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *data, std::size_t size
 }
 
 // Streams a sandbox process could send: its state's mutations of each kind, under the mount and
-// outside it, through the hole and the link, a delegation, a message, control messages, the
-// snapshot and chunk requests, a ping, and frames of kinds the pipe does not take.
+// outside it, through the hole and the link, a delegation, buffers in each codec (and one replaced,
+// one forged), a message, control messages, the snapshot and chunk requests, a ping, and frames of
+// kinds the pipe does not take.
 std::vector<std::string> cvc_fuzz_seeds() {
   namespace se = cvc::state_exec;
   const auto seed = [](const std::vector<cvc::state_pipe_frame> &frames) {
@@ -196,6 +208,31 @@ std::vector<std::string> cvc_fuzz_seeds() {
     cvc::state_pipe_frame spoof = mutation(root + ".s", "x");
     spoof.mutation.origin_node_id = "shell";
     out.push_back(seed({typed, data, spoof}));
+  }
+  {
+    cvc::app app;
+    cvc::state_codec_registry reg;
+    cvc::register_volume_geometry_codecs(app, reg);
+    const auto buffer = [&](const std::string &path, const char *type, const boost::any &v) {
+      cvc::state_pipe_frame f = mutation(path, "", cvc::state_mutation_op::set_data);
+      f.mutation.type_name = type;
+      f.mutation.payload = cvc::state_payload::inline_data(reg.encode(type, v));
+      return f;
+    };
+    cvc::dimension d;
+    d.xdim = d.ydim = d.zdim = 4;
+    cvc::geometry geo(app);
+    geo.points() = {{{0, 0, 0}}, {{1, 0, 0}}, {{0, 1, 0}}};
+    geo.tris().push_back({{0, 1, 2}});
+    cvc::state_pipe_frame forged = buffer(root + ".f", "cvc::geometry", boost::any(geo));
+    forged.mutation.payload.inline_bytes[8] = 0xff; // 255 points, in bytes that hold 4
+    out.push_back(
+        seed({buffer(root + ".v", "cvc::volume", boost::any(cvc::volume(app, d, cvc::UChar))),
+              buffer(root + ".g", "cvc::geometry", boost::any(geo)),
+              buffer(root + ".i", "cvc::image",
+                     boost::any(cvc::image(2, 2, cvc::image::pixel_format::RGB))),
+              buffer(root + ".g", "cvc::geometry", boost::any(geo)), forged,
+              mutation(root + ".v", "", cvc::state_mutation_op::delete_subtree)}));
   }
   {
     cvc::state_pipe_frame msg;

@@ -11755,14 +11755,16 @@ void Runtime::Impl::measure_mounts() {
     }
     // 4.12 (SH12) a sandboxed mount's state counts too: what its programs keep on the tree is
     // memory they hold as much as their heap is. Weighed once a second, and at most
-    // kSandboxStateNodes nodes of it: past that it is over any cap (sandbox.h).
+    // kSandboxStateNodes nodes of it: past that it is over any cap (sandbox.h). SH17d adds the
+    // buffers its process put there (the write gate's ledger: names and values weigh, data not).
     if (mount_state_weighed_at_ < 0.0 || frame_t - mount_state_weighed_at_ >= 1.0 ||
         frame_t < mount_state_weighed_at_) {
       mount_state_weighed_at_ = frame_t;
       mount_state_bytes_.clear();
       for (const auto &[sub, slot] : mount_slots_)
         if (slot.account && sandboxed_principal(slot.principal))
-          mount_state_bytes_[sub] = sandbox_state_bytes(app, sub, slot.budget.memory);
+          mount_state_bytes_[sub] = sandbox_state_bytes(app, sub, slot.budget.memory) +
+                                    (slot.replica ? slot.replica->gate().data_bytes() : 0);
     }
     for (const auto &[sub, slot] : mount_slots_) // SH17c what their processes' programs hold
       if (slot.link)

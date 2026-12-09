@@ -103,6 +103,8 @@ SandboxReplica::SandboxReplica(cvc::app &app, std::shared_ptr<SandboxProcess> pr
                                std::string root)
     : m_(std::make_unique<Impl>(app, std::move(process), std::move(root))) {
   m_->gate = std::make_shared<MountWriteGate>(m_->root);
+  // SH17d the buffer codecs, each checked before its decoder runs (mount_write_gate.h).
+  m_->gate->set_codecs(MountWriteGate::sandbox_codecs());
   m_->shard =
       std::make_unique<cvc::state_cluster_shard>(app, kSandboxCluster, kSandboxShellNode, m_->root);
 }
@@ -329,8 +331,10 @@ std::size_t SandboxReplica::apply(std::size_t max) {
   std::vector<cvc::state_mutation> admitted = t->take_inbound(max);
   if (admitted.empty())
     return 0;
-  // The shell's copy of the mount weighed once (SH12's weight), then each write's share added.
-  std::uint64_t weight = m_->cap ? sandbox_state_bytes(m_->app, m_->root, m_->cap) : 0;
+  // The shell's copy of the mount weighed once (SH12's weight, and the data the child put there),
+  // then each write's share added.
+  std::uint64_t weight =
+      m_->cap ? sandbox_state_bytes(m_->app, m_->root, m_->cap) + m_->gate->data_bytes() : 0;
   std::size_t applied = 0;
   for (cvc::state_mutation &m : admitted) {
     std::string why = m_->gate->check_apply(m_->app, m);
@@ -354,6 +358,7 @@ std::size_t SandboxReplica::apply(std::size_t max) {
     m.cluster_id = kSandboxCluster;
     const cvc::state_cluster_shard::ingest_result r = m_->shard->ingest_remote(m);
     if (r.applied) {
+      m_->gate->applied(m);
       weight += add;
       ++applied;
     }
