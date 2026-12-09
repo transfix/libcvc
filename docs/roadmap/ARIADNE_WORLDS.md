@@ -1617,8 +1617,48 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
   9 s): their remaining libm calls are nav's shared model's (nav/detail/dyn_bike.h, dyn_4w.h),
   whose `det::` would move the relay's trajectories at the last bit and wants the nav and GRL-SNAM
   parity owners' OK.
-- The cost of 120 Hz with many vehicles, measured on the relay before the stock worlds grow. A
-  world that does not need 120 Hz can run at 60 or less (§18.9).
+- **Measured (2026-12-04): the cost of 120 Hz with many vehicles, on the relay.** `relay_world_bench`
+  (src/cvc/tests/relay_world_bench.cpp; `relay_world_bench_smoke` keeps it from rotting) runs
+  arisrv's room step with no network, in its order: the server document's step, the server pump
+  (the holon, which steps the document's world: physics and the navigators' tick), then the
+  entities and the pose stream to every person as a viewer (20 ms round trip: a snapshot every
+  room step), each snapshot encoded as the transports send it. A fleet of Humvees on one plant
+  drives between rally points on a flat square; P people walk in it. The holon runs lockstep at the
+  room's 60 Hz (two quanta a room step at 120 Hz). arisrv logs the same split once a minute
+  (`[arisrv] room step: p50 p99 max | doc pump room | navigator`), and `WorldVehicles::
+  navigator_time()` counts the navigators' ticks.
+
+  Windows, Release, 20 hardware threads, 10 s measured after 2 s; the room step's mean and p99 in
+  ms against its 16.67 (the `room` column is the entities and the pose stream):
+
+  | plant, vehicles | people | 120 Hz mean / p99 | room | 60 Hz mean / p99 |
+  |---|---|---|---|---|
+  | kinematic 50 | 0 | 0.54 / 0.97 | 0.12 | 0.38 / 0.81 |
+  | kinematic 200 | 0 | 1.54 / 3.90 | 0.45 | 1.12 / 2.82 |
+  | kinematic 500 | 0 | 3.49 / 8.68 | 1.19 | 2.54 / 6.45 |
+  | kinematic 1000 | 0 | 7.11 / 18.05 | 2.52 | 4.54 / 10.55 |
+  | kinematic 50 | 64 | 10.46 / 15.97 | 4.87 | 8.41 / 13.20 |
+  | kinematic 200 | 64 | 16.82 / 25.40 | 11.06 | 14.04 / 21.64 |
+  | kinematic 500 | 64 | 35.49 / 50.31 | 28.24 | 37.84 / 70.57 |
+  | dynamic 50 / 200 / 500 | 0 | 1.24 / 3.90 / 7.76 | 0.1-0.8 | 1.71 / 5.85 / 16.46 |
+  | dynamic4w 50 | 0 | 3.97 / 6.08 | 0.32 | 7.78 / 42.45 |
+  | jolt 50 / 120 / 240 | 0 | 12.40 / 26.65 / 45.81 | 0.4-3.3 | 5.77 / 8.10 / 28.85 |
+
+  The kinematic rows ran at a core or more of the process's CPU; the box was shared with other
+  builds during the dynamic, dynamic4w and Jolt rows (0.3-0.8 cores), so those are upper bounds,
+  and the 60 Hz ones that read above 120 Hz's are that noise. What it shows:
+  - **Vehicles alone keep up:** 1000 kinematic vehicles are 43% of the room step at 120 Hz, 27% at
+    60 Hz; their navigators' tick, 7.5 ms at 1000, is the p99. Dynamic bicycles keep up to about
+    500. Jolt vehicles are the dearest (the FLEETS_AND_NIGHT_ROADMAP FL0 numbers: about 6 ms a
+    step at 240), so a world of them runs at 60 Hz (§18.9).
+  - **The viewers are the wall, not the vehicles:** 64 people add about 5 ms to the pump (their
+    avatars and intents) and, with 200 vehicles, 11 ms to the room step, nearly all of it the pose
+    stream's per-viewer encoding (each viewer's snapshot built from every entity: viewers times
+    entities, each step). 64 people and 200 kinematic vehicles fill the room step at 120 Hz.
+    The levers, in order: each viewer's area of interest for entities (§18.7 above, which cuts the
+    entities each viewer is sent), encoding each entity's quantized pose once a step rather than
+    once a viewer (pose_stream.cpp's per-viewer copies), and 60 Hz for a world that does not need
+    120.
 - An area of interest for entities: today every client gets every one.
 
 ### 18.8 World contents: a generated world is a bundle
