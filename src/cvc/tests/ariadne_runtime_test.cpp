@@ -14915,8 +14915,9 @@ TEST(AriadneComponents, StateInspectorShowsANodeAndWritesItBackTyped) {
 
 // The exec console (components/dev/exec_console.ari; §7.3, SDK-9): each entry runs as a process
 // named "console N" and comes back as its value, its exception or a parse error; a long one is in
-// the process table (with the document's own on_tick, named since SDK-9), where Kill ends it and
-// the console says so. Pause and resume act on the selected row.
+// the process table (with the document's own on_tick, named since SDK-9), where it has a share of
+// the scheduler's time (its cpu), a click on the cpu header twice puts it first, and Kill ends it
+// and the console says so. Pause and resume act on the selected row.
 TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
   namespace se = cvc::state_exec;
   namespace fs = std::filesystem;
@@ -14932,6 +14933,29 @@ TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
                                   "import: cvc://components/dev/exec_console.ari\n"
                                   "windows:\n  - include: exec_console\n    args: { id: con }\n");
   ASSERT_TRUE(r.ok) << r.error;
+  // Its process table sorts by its headers (processes-step reads con.procs.sort) and has a cpu
+  // column.
+  std::function<const Widget *(const Widget &)> find_id = [&](const Widget &w) -> const Widget * {
+    if (w.id == "con_procs")
+      return &w;
+    for (const Widget &c : w.children)
+      if (const Widget *f = find_id(c))
+        return f;
+    return nullptr;
+  };
+  const Widget *table = find_id(r.root);
+  ASSERT_NE(table, nullptr);
+  ASSERT_TRUE(table->table);
+  EXPECT_EQ(table->bind, "con.procs.sort");
+  std::vector<std::string> labels, sorts;
+  for (const TableColumn &c : table->table->columns) {
+    labels.push_back(c.label);
+    sorts.push_back(c.sort);
+  }
+  EXPECT_EQ(labels, (std::vector<std::string>{"pid", "application", "name", "status", "cpu",
+                                              "steps", "waits on", "memory"}));
+  EXPECT_EQ(sorts, (std::vector<std::string>{"pid", "app", "name", "status", "cpu", "steps",
+                                             "waits", "memory"}));
   cvc::state::instance(app)("ui.doc.con.procs.every").value("0"); // a poll every tick
   rt.set_tick_program("(exec-console-step \"con\")");
   rt.set_root(std::move(r.root));
@@ -14973,6 +14997,32 @@ TEST(AriadneComponents, ExecConsoleRunsEachEntryAsAProcess) {
   const int row = row_named("console 5");
   const std::string pid = sval(app, ("ui.doc.con.procs." + std::to_string(row) + ".pid").c_str());
   EXPECT_EQ(sval(app, ("ui.doc.con.procs." + std::to_string(row) + ".app").c_str()), "Lab");
+  // Busy, it runs whenever the scheduler gets to it: its cpu, its share of the time since the last
+  // poll, is well above nothing.
+  const auto cpu_text = [&](int i) {
+    return sval(app, ("ui.doc.con.procs." + std::to_string(i) + ".cpu").c_str());
+  };
+  const auto cpu_of = [&](int i) {
+    const std::string c = cpu_text(i);
+    return c.empty() || c.back() != '%' ? -1.0 : std::stod(c.substr(0, c.size() - 1));
+  };
+  EXPECT_TRUE(pump_until(rt,
+                         [&] {
+                           const int i = row_named("console 5");
+                           return i >= 0 && cpu_of(i) > 1.0;
+                         }))
+      << "cpu " << cpu_text(row_named("console 5"));
+  // The cpu header clicked twice: by cpu, descending, the busy entry first.
+  for (const char *want : {"cpu", "-cpu"}) {
+    be.click_header = "cpu";
+    rt.render();
+    be.click_header.clear();
+    EXPECT_EQ(sval(app, "ui.doc.con.procs.sort"), want);
+  }
+  EXPECT_TRUE(pump_until(rt, [&] { return row_named("console 5") == 0; }))
+      << "first row " << sval(app, "ui.doc.con.procs.0.name") << " at " << cpu_text(0)
+      << ", console 5 at " << cpu_text(row_named("console 5"));
+  cvc::state::instance(app)("ui.doc.con.procs.sort").value("");
   // Pause and resume the selected row; then Kill it.
   cvc::state::instance(app)("ui.doc.con.proc").value(pid);
   se::async_scheduler &sched = app.exec_scheduler();
