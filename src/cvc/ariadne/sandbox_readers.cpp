@@ -1,0 +1,715 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// sandbox_readers.cpp — a sandboxed mount's data decoded in its own process (sandbox_readers.h).
+
+#include <algorithm>
+#include <atomic>
+#include <boost/any.hpp>
+#include <cvc/ariadne/sandbox.h> // kSandboxStateNodes
+#include <cvc/ariadne/sandbox_process.h>
+#include <cvc/ariadne/sandbox_readers.h>
+#include <cvc/core/app.h>
+#include <cvc/geometry/contours.h>
+#include <cvc/geometry/geometry.h>
+#include <cvc/geometry/height_field.h>
+#include <cvc/image/image.h>
+#include <cvc/state/state.h>
+#include <cvc/state/state_codec_registry.h>
+#include <cvc/state/state_exec/value_cbor.h>
+#include <cvc/state/state_volume_codec.h>
+#include <cvc/volume/point_classes.h>
+#include <cvc/volume/volume.h>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <thread>
+#include <typeinfo>
+#include <utility>
+
+#if defined(CVC_SANDBOX_PROCESSES) && !defined(__EMSCRIPTEN__)
+#include <cvc/state/state_transport_pipe.h>
+#define CVC_SANDBOX_READERS_PIPE 1
+#endif
+
+namespace se = cvc::state_exec;
+
+namespace cvc::ariadne {
+
+namespace {
+
+constexpr std::uint64_t kNoCap = std::numeric_limits<std::uint64_t>::max();
+// The most bytes of one file the sandbox process pulls (the data store's own cap is larger; the
+// process's memory cap ends it first).
+constexpr std::uint64_t kFileMax = std::uint64_t{2} << 30;
+// The store node's own keys, which no output may name (DataStore::set_output says the same).
+const std::set<std::string> kStoreKeys = {"status", "error", "progress",  "bytes",
+                                          "sha256", "uri",   "canonical", "as",
+                                          "size",   "rev",   "files"};
+
+// Views into `v`, which must outlive them (never a temporary: sandbox_field returns one).
+const std::string *string_of(const se::value_t &v) { return std::get_if<std::string>(&v.v); }
+const std::string *string_of(const se::value_t &&) = delete;
+const se::list_ptr *list_of(const se::value_t &v) { return std::get_if<se::list_ptr>(&v.v); }
+const se::list_ptr *list_of(const se::value_t &&) = delete;
+
+// An output's name under the store node: words joined by '.', none empty, the first not one of the
+// store's own keys. "" when it is one, else why not.
+std::string output_path_refusal(const std::string &path) {
+  if (path.empty() || path.size() > 1024)
+    return "an output with a name of " + std::to_string(path.size()) + " characters";
+  std::size_t at = 0;
+  bool first = true;
+  for (;;) {
+    const std::size_t dot = path.find('.', at);
+    const std::string word = path.substr(at, dot == std::string::npos ? dot : dot - at);
+    if (word.empty())
+      return "an output named '" + path + "', with an empty word";
+    for (const char c : word)
+      if (static_cast<unsigned char>(c) < 0x20)
+        return "an output named with a control character";
+    if (first && kStoreKeys.count(word))
+      return "an output named '" + path + "', one of the store's own keys";
+    first = false;
+    if (dot == std::string::npos)
+      return std::string();
+    at = dot + 1;
+  }
+}
+
+// ── What crosses as a typed buffer ──
+
+// The codec type of a decoder's output data, and whether the decoder held it by a shared_ptr; ""
+// for a payload no buffer carries.
+template <class T> bool held_as(const boost::any &a, bool &shared) {
+  if (a.type() == typeid(T)) {
+    shared = false;
+    return true;
+  }
+  if (a.type() == typeid(std::shared_ptr<const T>) || a.type() == typeid(std::shared_ptr<T>)) {
+    shared = true;
+    return true;
+  }
+  return false;
+}
+
+std::string payload_type(const boost::any &a, bool &shared) {
+  if (a.type() == typeid(DataBytes) || a.type() == typeid(std::shared_ptr<std::string>)) {
+    shared = true;
+    return kSandboxBytes;
+  }
+  if (held_as<cvc::volume>(a, shared))
+    return "cvc::volume";
+  if (held_as<cvc::geometry>(a, shared))
+    return "cvc::geometry";
+  if (held_as<cvc::image>(a, shared))
+    return "cvc::image";
+  if (held_as<cvc::point_classes>(a, shared))
+    return "cvc::point_classes";
+  if (held_as<cvc::contour_stack>(a, shared))
+    return "cvc::contour_stack";
+  if (held_as<cvc::height_field>(a, shared))
+    return "cvc::height_field";
+  return std::string();
+}
+
+// The decoded T in `v` (as its codec returns it), held as the decoder held it.
+template <class T> boost::any as_held(boost::any v, bool shared) {
+  if (!shared)
+    return v;
+  return boost::any(
+      std::shared_ptr<const T>(std::make_shared<T>(std::move(boost::any_cast<T &>(v)))));
+}
+
+boost::any held_payload(const std::string &type, boost::any v, bool shared) {
+  if (type == "cvc::volume")
+    return as_held<cvc::volume>(std::move(v), shared);
+  if (type == "cvc::geometry")
+    return as_held<cvc::geometry>(std::move(v), shared);
+  if (type == "cvc::image")
+    return as_held<cvc::image>(std::move(v), shared);
+  if (type == "cvc::point_classes")
+    return as_held<cvc::point_classes>(std::move(v), shared);
+  if (type == "cvc::contour_stack")
+    return as_held<cvc::contour_stack>(std::move(v), shared);
+  if (type == "cvc::height_field")
+    return as_held<cvc::height_field>(std::move(v), shared);
+  throw std::runtime_error("a buffer of a type the shell does not take ('" + type + "')");
+}
+
+} // namespace
+
+bool sandbox_readers_kind(const std::string &kind) {
+  return kind == "decode" || kind == "decode.done";
+}
+
+// ── The shell's end ──
+
+struct SandboxDecodeRoute::Impl {
+  mutable std::mutex mu;
+  std::weak_ptr<SandboxProcess> process;
+  std::shared_ptr<SandboxBuffers> buffers; // the files offered to that process
+  std::atomic<std::uint64_t> room{kNoCap};
+  std::map<std::string, std::uint64_t> held; // by store node
+  SandboxDecodeStats stats;
+  std::uint64_t next_job = 0; // what names each decode to the process, for its decode.done
+};
+
+SandboxDecodeRoute::SandboxDecodeRoute() : m_(std::make_shared<Impl>()) {}
+
+SandboxDecodeRoute::~SandboxDecodeRoute() { set_process(nullptr); }
+
+void SandboxDecodeRoute::set_process(const std::shared_ptr<SandboxProcess> &process) {
+  std::shared_ptr<SandboxBuffers> old;
+  {
+    std::lock_guard<std::mutex> l(m_->mu);
+    old = std::move(m_->buffers);
+    m_->process = process;
+#if defined(CVC_SANDBOX_READERS_PIPE)
+    if (const std::shared_ptr<cvc::state_transport_pipe> t =
+            process ? process->transport() : nullptr) {
+      // Its chunks ride the pipe's ChunkRequest: the transport answers the process's requests
+      // from what this offers, and this asks the process for its own. Neither holds the other.
+      std::weak_ptr<cvc::state_transport_pipe> wt = t;
+      m_->buffers = std::make_shared<SandboxBuffers>(
+          [wt](const std::string &digest, std::vector<unsigned char> &out) {
+            const std::shared_ptr<cvc::state_transport_pipe> pipe = wt.lock();
+            return pipe &&
+                   pipe->fetch_chunk(
+                       digest, [&out](const std::string &,
+                                      const std::vector<unsigned char> &bytes) { out = bytes; });
+          },
+          kNoCap); // the files are the store's bytes already: offering them copies nothing
+      std::weak_ptr<SandboxBuffers> wb = m_->buffers;
+      t->set_chunk_source([wb](const std::string &digest, std::vector<unsigned char> &out) {
+        const std::shared_ptr<SandboxBuffers> b = wb.lock();
+        return b && b->chunk(digest, out);
+      });
+    }
+#endif
+  }
+  if (old)
+    old->stop(); // a decode still pulling from the last process ends
+}
+
+void SandboxDecodeRoute::set_room(std::uint64_t bytes) {
+  m_->room.store(bytes, std::memory_order_relaxed);
+}
+
+std::uint64_t SandboxDecodeRoute::room() const { return m_->room.load(std::memory_order_relaxed); }
+
+std::uint64_t SandboxDecodeRoute::held_bytes() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  std::uint64_t n = 0;
+  for (const auto &[node, bytes] : m_->held)
+    n += bytes;
+  return n;
+}
+
+SandboxDecodeStats SandboxDecodeRoute::stats() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return m_->stats;
+}
+
+namespace {
+
+struct Output {
+  std::string path, value;
+  std::int64_t buffer = -1;
+  bool shared = true;
+};
+
+// A decode's reply, pulled and checked: what writes its outputs.
+struct Decoded {
+  std::vector<Output> outputs;
+  std::vector<SandboxBufferRef> refs;
+  std::vector<std::string> bytes; // each buffer's, by index
+  std::uint64_t total = 0;
+};
+
+std::vector<Output> read_outputs(const se::value_t &list, std::size_t buffers) {
+  const se::list_ptr *items = list_of(list);
+  if (!items || !*items)
+    throw std::runtime_error("a decode reply whose outputs are not a list");
+  if ((*items)->size() > kSandboxStateNodes)
+    throw std::runtime_error(std::to_string((*items)->size()) + " outputs, past the " +
+                             std::to_string(kSandboxStateNodes) + " a decode may write");
+  std::vector<Output> out;
+  out.reserve((*items)->size());
+  std::vector<bool> named(buffers, false);
+  for (const se::value_t &item : **items) {
+    const se::list_ptr *e = list_of(item);
+    const auto *path = e && *e && (*e)->size() == 4 ? string_of((**e)[0]) : nullptr;
+    const auto *value = path ? string_of((**e)[1]) : nullptr;
+    const auto *buffer = value ? std::get_if<std::int64_t>(&(**e)[2].v) : nullptr;
+    const auto *held = buffer ? std::get_if<std::int64_t>(&(**e)[3].v) : nullptr;
+    if (!held || (*held != 0 && *held != 1))
+      throw std::runtime_error("a decode reply with a malformed output");
+    if (std::string why = output_path_refusal(*path); !why.empty())
+      throw std::runtime_error(why);
+    if (*buffer < -1 || *buffer >= static_cast<std::int64_t>(buffers))
+      throw std::runtime_error("an output naming buffer " + std::to_string(*buffer) + " of " +
+                               std::to_string(buffers));
+    if (*buffer >= 0) {
+      if (named[static_cast<std::size_t>(*buffer)])
+        throw std::runtime_error("two outputs naming buffer " + std::to_string(*buffer));
+      named[static_cast<std::size_t>(*buffer)] = true;
+    }
+    out.push_back(Output{*path, *value, *buffer, *held == 1});
+  }
+  for (std::size_t i = 0; i < buffers; ++i)
+    if (!named[i])
+      throw std::runtime_error("buffer " + std::to_string(i) + ", which no output names");
+  return out;
+}
+
+} // namespace
+
+DataDecoder SandboxDecodeRoute::decode(const DataSpec &spec,
+                                       const std::vector<cvc::archive::file> &files) {
+  std::shared_ptr<SandboxProcess> p;
+  std::shared_ptr<SandboxBuffers> b;
+  std::string job;
+  {
+    std::lock_guard<std::mutex> l(m_->mu);
+    p = m_->process.lock();
+    b = m_->buffers;
+    ++m_->stats.asked;
+    job = std::to_string(++m_->next_job);
+  }
+  const std::shared_ptr<Impl> m = m_;
+  const auto failed = [&m](const std::string &why) {
+    std::lock_guard<std::mutex> l(m->mu);
+    ++m->stats.failed;
+    return std::runtime_error(why);
+  };
+  if (!p || !b || p->state() != SandboxState::running)
+    throw failed("its sandbox process is not running");
+  {
+    const std::vector<std::string> caps = p->hello().capabilities;
+    if (std::find(caps.begin(), caps.end(), kSandboxReadersCapability) == caps.end())
+      throw failed("its sandbox process does not decode (its Hello names no readers)");
+  }
+  if (files.size() > kSandboxDecodeFiles)
+    throw failed(std::to_string(files.size()) + " files, past the " +
+                 std::to_string(kSandboxDecodeFiles) + " one decode sends");
+
+  // The files, offered as they are (views of the store's bytes), until the decode is over.
+  std::vector<std::uint64_t> offered;
+  struct Release {
+    SandboxBuffers &b;
+    std::vector<std::uint64_t> &ids;
+    ~Release() {
+      for (const std::uint64_t id : ids)
+        b.release(id);
+    }
+  } release{*b, offered};
+  std::vector<se::value_t> entries;
+  for (const cvc::archive::file &f : files) {
+    SandboxBufferRef ref;
+    std::string why;
+    if (!f.bytes || !b->offer(kSandboxBytes, f.bytes, ref, why))
+      throw failed("its file " + f.path + " was not offered (" + why + ")");
+    offered.push_back(ref.id);
+    entries.push_back(se::make_dict({{"path", se::value_t(f.path)}, {"buffer", ref.to_value()}}));
+  }
+  const se::value_t msg = se::make_dict({{"k", se::value_t(std::string("decode"))},
+                                         {"job", se::value_t(job)},
+                                         {"as", se::value_t(spec.as)},
+                                         {"uri", se::value_t(spec.uri)},
+                                         {"sandbox", se::value_t(spec.sandbox)},
+                                         {"files", se::make_list(std::move(entries))}});
+  // Whatever comes back, or none, the process may drop what it offered once this is done.
+  struct Done {
+    SandboxProcess &p;
+    const std::string &job;
+    ~Done() {
+      p.send(se::make_dict(
+          {{"k", se::value_t(std::string("decode.done"))}, {"job", se::value_t(job)}}));
+    }
+  } done{*p, job};
+  const std::optional<se::value_t> reply = p->request(msg, kSandboxDecodeWait);
+  if (!reply) {
+    if (p->state() == SandboxState::stopped)
+      throw failed("its sandbox process stopped (" + p->reason() + ")");
+    throw failed("its sandbox process did not answer in " +
+                 std::to_string(static_cast<int>(kSandboxDecodeWait)) + " s");
+  }
+  const se::value_t error = sandbox_field(*reply, "error");
+  if (const auto *words = string_of(error))
+    throw failed(*words); // the decoder's own words, as it would have said them here
+
+  auto d = std::make_shared<Decoded>();
+  std::string why;
+  SandboxBufferRef state;
+  if (!SandboxBufferRef::from_value(sandbox_field(*reply, "state"), state, why))
+    throw failed("a decode reply with " + why);
+  if (state.type != kSandboxBytes)
+    throw failed("a decode reply whose outputs are not bytes ('" + state.type + "')");
+  const se::value_t buffers = sandbox_field(*reply, "buffers");
+  const se::list_ptr *refs = list_of(buffers);
+  if (!refs || !*refs)
+    throw failed("a decode reply with no buffers list");
+  if ((*refs)->size() > kSandboxDecodeBuffers)
+    throw failed("a decode reply with " + std::to_string((*refs)->size()) + " buffers, past the " +
+                 std::to_string(kSandboxDecodeBuffers) + " it may name");
+  for (const se::value_t &r : **refs) {
+    SandboxBufferRef ref;
+    if (!SandboxBufferRef::from_value(r, ref, why))
+      throw failed("a decode reply with " + why);
+    d->refs.push_back(std::move(ref));
+  }
+
+  // The outputs' names and values, then each buffer: refused past what the mount may still take.
+  std::uint64_t room = this->room();
+  const cvc::buffer_caps caps = cvc::sandbox_buffer_caps();
+  std::string list;
+  if (!b->pull(state, std::min(room, kSandboxDecodeStateMax), caps, list, why))
+    throw failed(why);
+  room -= std::min(room, static_cast<std::uint64_t>(list.size()));
+  se::value_t outputs;
+  try {
+    outputs = se::decode_cbor(list);
+  } catch (const std::exception &e) {
+    throw failed(std::string("a decode reply whose outputs are not CBOR (") + e.what() + ")");
+  }
+  list = std::string();
+  try {
+    d->outputs = read_outputs(outputs, d->refs.size());
+  } catch (const std::exception &e) {
+    throw failed(e.what());
+  }
+  for (const Output &o : d->outputs)
+    if (o.buffer >= 0 && d->refs[static_cast<std::size_t>(o.buffer)].type == kSandboxBytes &&
+        !o.shared)
+      throw failed("an output '" + o.path + "' of bytes not held as the store holds bytes");
+  d->bytes.resize(d->refs.size());
+  for (std::size_t i = 0; i < d->refs.size(); ++i) {
+    if (!b->pull(d->refs[i], room, caps, d->bytes[i], why))
+      throw failed(why);
+    room -= d->bytes[i].size();
+    d->total += d->bytes[i].size();
+  }
+  {
+    std::lock_guard<std::mutex> l(m->mu);
+    ++m->stats.decoded;
+    m->stats.bytes += d->total;
+  }
+
+  // Written as the decoder would have written them, under the store node, holding the app.
+  return [d, wm = std::weak_ptr<Impl>(m)](DataDecode &out) {
+    cvc::state_codec_registry codecs;
+    cvc::register_volume_geometry_codecs(out.app, codecs);
+    std::set<std::string> fresh; // each output's first word, cleared before it is written
+    for (const Output &o : d->outputs) {
+      const std::string top = o.path.substr(0, o.path.find('.'));
+      if (fresh.insert(top).second)
+        out.out(top).reset();
+    }
+    for (const Output &o : d->outputs) {
+      cvc::state &n = out.out(o.path);
+      if (o.buffer >= 0) {
+        const std::size_t i = static_cast<std::size_t>(o.buffer);
+        const std::string &type = d->refs[i].type;
+        std::string bytes = std::move(d->bytes[i]);
+        if (type == kSandboxBytes) {
+          n.data(boost::any(DataBytes(std::make_shared<const std::string>(std::move(bytes)))));
+        } else {
+          std::vector<unsigned char> v(bytes.begin(), bytes.end());
+          bytes = std::string();
+          n.data(held_payload(type, codecs.decode(type, v), o.shared));
+        }
+      }
+      n.value(o.value);
+    }
+    if (const std::shared_ptr<Impl> m = wm.lock()) {
+      std::lock_guard<std::mutex> l(m->mu);
+      m->held[out.node] = d->total;
+    }
+  };
+}
+
+DataDecodeRoute SandboxDecodeRoute::route_of(const std::shared_ptr<SandboxDecodeRoute> &route) {
+  return [w = std::weak_ptr<SandboxDecodeRoute>(route)](
+             const DataSpec &spec, const std::vector<cvc::archive::file> &files) {
+    const std::shared_ptr<SandboxDecodeRoute> r = w.lock();
+    if (!r)
+      throw std::runtime_error("its sandbox process is not running");
+    return r->decode(spec, files);
+  };
+}
+
+// ── The sandbox process's end ──
+
+struct SandboxReaders::Impl {
+  struct Job {
+    std::thread worker;
+    std::atomic<bool> done{false};
+    bool cancelled = false, released = false;
+    std::vector<std::uint64_t> offers;
+  };
+
+  Impl(Send s, SandboxBuffers::Fetch f) : send(std::move(s)), buffers(std::move(f)) {}
+
+  Send send;
+  SandboxBuffers buffers;
+  cvc::app app;
+  // `mu` holds the jobs (by the shell's job name) and the tamper; `decode_mu` lets one decoder
+  // run at a time, as the store runs them.
+  std::mutex mu;
+  std::mutex decode_mu;
+  std::map<std::string, std::shared_ptr<Job>> jobs;
+  std::function<void(const std::string &, std::string &)> tamper;
+  std::uint64_t scratch = 0;
+
+  void reap() { // join the decodes that are over (caller holds mu)
+    for (auto it = jobs.begin(); it != jobs.end();) {
+      if (it->second->done && it->second->released) {
+        if (it->second->worker.joinable())
+          it->second->worker.join();
+        it = jobs.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  void release(Job &job) { // caller holds mu
+    for (const std::uint64_t id : job.offers)
+      buffers.release(id);
+    job.offers.clear();
+    job.released = true;
+  }
+
+  void run(const std::shared_ptr<Job> &job, se::value_t id, DataSpec spec,
+           std::vector<std::pair<std::string, SandboxBufferRef>> files);
+};
+
+void SandboxReaders::Impl::run(const std::shared_ptr<Job> &job, se::value_t id, DataSpec spec,
+                               std::vector<std::pair<std::string, SandboxBufferRef>> files) {
+  std::vector<std::uint64_t> offers;
+  std::vector<std::pair<std::string, se::value_t>> fields;
+  std::string node;
+  try {
+    std::vector<cvc::archive::file> in;
+    in.reserve(files.size());
+    for (const auto &[path, ref] : files) {
+      std::string bytes, why;
+      if (!buffers.pull(ref, kFileMax, cvc::buffer_caps{}, bytes, why))
+        throw std::runtime_error("its file " + path + " did not arrive (" + why + ")");
+      in.push_back(cvc::archive::file{path, std::make_shared<const std::string>(std::move(bytes))});
+    }
+    std::lock_guard<std::mutex> one(decode_mu);
+    node = "decode." + std::to_string(++scratch);
+    run_data_decoder(app, spec, node, in);
+    in.clear();
+
+    // Its outputs: each node's name and value, and each one's data as a typed buffer.
+    cvc::state_codec_registry codecs;
+    cvc::register_volume_geometry_codecs(app, codecs);
+    std::function<void(const std::string &, std::string &)> tamper_now;
+    {
+      std::lock_guard<std::mutex> l(mu);
+      tamper_now = tamper;
+    }
+    std::vector<se::value_t> outputs, refs;
+    const std::function<void(cvc::state &, const std::string &)> walk =
+        [&](cvc::state &n, const std::string &rel) {
+          for (const std::string &child : n.childNames()) {
+            cvc::state &c = n(child);
+            const std::string path = rel.empty() ? child : rel + "." + child;
+            std::int64_t buffer = -1;
+            bool shared = true;
+            const boost::any data = c.data();
+            if (!data.empty()) {
+              const std::string type = payload_type(data, shared);
+              if (type.empty())
+                throw std::runtime_error("its output " + path + " holds a " + c.dataTypeName() +
+                                         ", which no buffer carries");
+              std::shared_ptr<const std::string> bytes;
+              if (type == kSandboxBytes && data.type() == typeid(DataBytes) && !tamper_now) {
+                bytes = boost::any_cast<DataBytes>(data);
+              } else if (type == kSandboxBytes) {
+                const auto *b = boost::any_cast<DataBytes>(&data);
+                const auto *mb = boost::any_cast<std::shared_ptr<std::string>>(&data);
+                std::string copy = b && *b ? **b : (mb && *mb ? **mb : std::string());
+                if (tamper_now)
+                  tamper_now(type, copy);
+                bytes = std::make_shared<const std::string>(std::move(copy));
+              } else {
+                const std::vector<unsigned char> v = codecs.encode(type, data);
+                std::string s(v.begin(), v.end());
+                if (tamper_now)
+                  tamper_now(type, s);
+                bytes = std::make_shared<const std::string>(std::move(s));
+              }
+              SandboxBufferRef ref;
+              std::string why;
+              if (!buffers.offer(type, std::move(bytes), ref, why))
+                throw std::runtime_error("its output " + path + " was not offered (" + why + ")");
+              offers.push_back(ref.id);
+              buffer = static_cast<std::int64_t>(refs.size());
+              refs.push_back(ref.to_value());
+            }
+            outputs.push_back(
+                se::make_list({se::value_t(path), se::value_t(c.value()), se::value_t(buffer),
+                               se::value_t(std::int64_t{shared ? 1 : 0})}));
+            walk(c, path);
+          }
+        };
+    walk(cvc::state::instance(app)(node), std::string());
+    cvc::state::instance(app)("decode").removeChild(node.substr(7)); // its objects go now
+
+    std::string list = se::encode_cbor(se::make_list(std::move(outputs)));
+    if (tamper_now)
+      tamper_now("state", list);
+    SandboxBufferRef state;
+    std::string why;
+    if (!buffers.offer(kSandboxBytes, std::make_shared<const std::string>(std::move(list)), state,
+                       why))
+      throw std::runtime_error("its outputs were not offered (" + why + ")");
+    offers.push_back(state.id);
+    fields = {{"state", state.to_value()}, {"buffers", se::make_list(std::move(refs))}};
+  } catch (const std::exception &e) {
+    for (const std::uint64_t o : offers)
+      buffers.release(o);
+    offers.clear();
+    if (!node.empty())
+      cvc::state::instance(app)("decode").removeChild(node.substr(7));
+    fields = {{"error", se::value_t(std::string(e.what()))}};
+  }
+  bool reply = true;
+  {
+    std::lock_guard<std::mutex> l(mu);
+    job->offers = std::move(offers);
+    job->done = true;
+    if (job->cancelled) { // the shell gave up on it: nothing waits
+      release(*job);
+      reply = false;
+    }
+  }
+  if (reply) {
+    fields.emplace_back("k", se::value_t(std::string("reply")));
+    fields.emplace_back("id", std::move(id));
+    send(se::make_dict(std::move(fields)));
+  }
+}
+
+SandboxReaders::SandboxReaders(Send send, SandboxBuffers::Fetch fetch)
+    : m_(std::make_shared<Impl>(std::move(send), std::move(fetch))) {}
+
+SandboxReaders::~SandboxReaders() {
+  m_->buffers.stop(); // a pull in progress ends
+  std::map<std::string, std::shared_ptr<Impl::Job>> jobs;
+  {
+    std::lock_guard<std::mutex> l(m_->mu);
+    jobs.swap(m_->jobs);
+  }
+  for (auto &[id, job] : jobs)
+    if (job->worker.joinable())
+      job->worker.join();
+}
+
+cvc::app &SandboxReaders::app() { return m_->app; }
+
+bool SandboxReaders::chunk(const std::string &digest, std::vector<unsigned char> &out) {
+  return m_->buffers.chunk(digest, out);
+}
+
+std::size_t SandboxReaders::running() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  std::size_t n = 0;
+  for (const auto &[id, job] : m_->jobs)
+    if (!job->done)
+      ++n;
+  return n;
+}
+
+void SandboxReaders::set_tamper(std::function<void(const std::string &, std::string &)> tamper) {
+  std::lock_guard<std::mutex> l(m_->mu);
+  m_->tamper = std::move(tamper);
+}
+
+bool SandboxReaders::on_control(const std::string &kind, const se::value_t &msg, std::string &why) {
+  // A decode is named by the shell's job (decode.done names it too), and answered by its id.
+  const se::value_t job_v = sandbox_field(msg, "job");
+  const std::string *named = string_of(job_v);
+  if (!named || named->empty() || named->size() > 64) {
+    why = "a " + kind + " with no job";
+    return false;
+  }
+  const std::string key = *named;
+  const se::value_t id = sandbox_field(msg, "id");
+  std::lock_guard<std::mutex> l(m_->mu);
+  m_->reap();
+  if (kind == "decode.done") {
+    const auto at = m_->jobs.find(key);
+    if (at != m_->jobs.end()) {
+      if (at->second->done)
+        m_->release(*at->second);
+      else
+        at->second->cancelled = true;
+    }
+    m_->reap();
+    return true;
+  }
+  if (kind != "decode") {
+    why = "a control message of kind " + kind + " for the readers";
+    return false;
+  }
+  DataSpec spec;
+  const se::value_t as_v = sandbox_field(msg, "as"), uri_v = sandbox_field(msg, "uri"),
+                    sandbox_v = sandbox_field(msg, "sandbox"),
+                    files_v = sandbox_field(msg, "files");
+  const std::string *as = string_of(as_v);
+  const std::string *uri = string_of(uri_v);
+  const std::string *sandbox = string_of(sandbox_v);
+  const se::list_ptr *files = list_of(files_v);
+  if (std::holds_alternative<std::monostate>(id.v) || !as || as->empty() || as->size() > 64 ||
+      !uri || !sandbox || !files || !*files || (*files)->size() > kSandboxDecodeFiles) {
+    why = "a malformed decode";
+    return false;
+  }
+  spec.as = *as;
+  spec.uri = *uri;
+  spec.sandbox = *sandbox;
+  std::vector<std::pair<std::string, SandboxBufferRef>> in;
+  for (const se::value_t &f : **files) {
+    const se::value_t path_v = sandbox_field(f, "path");
+    const std::string *path = string_of(path_v);
+    SandboxBufferRef ref;
+    if (!path || path->empty() ||
+        !SandboxBufferRef::from_value(sandbox_field(f, "buffer"), ref, why)) {
+      if (why.empty())
+        why = "a decode with a malformed file";
+      return false;
+    }
+    if (ref.type != kSandboxBytes) {
+      why = "a decode with a file of type '" + ref.type + "'";
+      return false;
+    }
+    in.emplace_back(*path, std::move(ref));
+  }
+  if (m_->jobs.count(key)) {
+    why = "a decode with the job of one it has (" + key + ")";
+    return false;
+  }
+  auto job = std::make_shared<Impl::Job>();
+  m_->jobs[key] = job;
+  job->worker =
+      std::thread([m = m_.get(), job, id, spec = std::move(spec), in = std::move(in)]() mutable {
+        m->run(job, std::move(id), std::move(spec), std::move(in));
+      });
+  return true;
+}
+
+} // namespace cvc::ariadne

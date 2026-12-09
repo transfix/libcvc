@@ -51,6 +51,7 @@
 #include <cvc/ariadne/sandbox_calls.h>     // SH17c: the call gate for its host verbs
 #include <cvc/ariadne/sandbox_process.h>   // SH17a: ... in a process of its own
 #include <cvc/ariadne/sandbox_programs.h>  // SH17c: ... and its programs there
+#include <cvc/ariadne/sandbox_readers.h>   // SH17d: ... and its data decoded there
 #include <cvc/ariadne/sandbox_replica.h>   // SH17b: ... its state across the pipe
 #include <cvc/ariadne/stream_intrinsics.h> // retarget_document_streams: a move takes its streams
 #include <cvc/ariadne/uri.h>               // parse_uri: a mount's principal (ARIADNE_SHELL.md 4.12)
@@ -3468,6 +3469,8 @@ struct Runtime::Impl {
     // whether it asked for a process this shell cannot start (SH17-Q9: it runs here, "not
     // isolated").
     std::unique_ptr<SandboxReplica> replica;
+    // SH17d its data, decoded in that process: the route the data store sends its requests to.
+    std::shared_ptr<SandboxDecodeRoute> decodes;
     bool not_isolated = false;
     std::shared_ptr<const ProcessesSpec> processes;
     std::string stopped;
@@ -9288,6 +9291,13 @@ std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
   std::string why;
   slot.process = sandboxes_->start(slot.as, &why);
   slot.responding = true;
+  // SH17d what it binds is decoded in its process: the store sends its scope's requests there.
+  if (!slot.decodes) {
+    slot.decodes = std::make_shared<SandboxDecodeRoute>();
+    DataStore::of(app)->set_decode_route(resolve_bind(slot.parent_scope, "includes." + slot.as),
+                                         SandboxDecodeRoute::route_of(slot.decodes));
+  }
+  slot.decodes->set_process(slot.process);
   return slot.process ? std::string() : why;
 }
 
@@ -9343,6 +9353,8 @@ void Runtime::Impl::stop_sandboxed(const std::string &sub, MountSlot &slot,
                                    const std::string &why) {
   slot.replica.reset();
   slot.process.reset();
+  if (slot.decodes) // a decode in progress fails; what it held stays the store's
+    slot.decodes->set_process(nullptr);
   slot.holding = false;
   slot.stopped = why.empty() ? std::string("it stopped") : why;
   if (slot.hang_notice != 0)
@@ -11764,7 +11776,8 @@ void Runtime::Impl::measure_mounts() {
     // 4.12 (SH12) a sandboxed mount's state counts too: what its programs keep on the tree is
     // memory they hold as much as their heap is. Weighed once a second, and at most
     // kSandboxStateNodes nodes of it: past that it is over any cap (sandbox.h). SH17d adds the
-    // buffers its process put there (the write gate's ledger: names and values weigh, data not).
+    // buffers its process put there (the write gate's ledger: names and values weigh, data not),
+    // and what its process decoded for the data store.
     if (mount_state_weighed_at_ < 0.0 || frame_t - mount_state_weighed_at_ >= 1.0 ||
         frame_t < mount_state_weighed_at_) {
       mount_state_weighed_at_ = frame_t;
@@ -11772,7 +11785,8 @@ void Runtime::Impl::measure_mounts() {
       for (const auto &[sub, slot] : mount_slots_)
         if (slot.account && sandboxed_principal(slot.principal))
           mount_state_bytes_[sub] = sandbox_state_bytes(app, sub, slot.budget.memory) +
-                                    (slot.replica ? slot.replica->gate().data_bytes() : 0);
+                                    (slot.replica ? slot.replica->gate().data_bytes() : 0) +
+                                    (slot.decodes ? slot.decodes->held_bytes() : 0);
     }
     for (const auto &[sub, slot] : mount_slots_) // SH17c what their processes' programs hold
       if (slot.link)
@@ -11784,6 +11798,11 @@ void Runtime::Impl::measure_mounts() {
         slot.account->memory.store(bytes[sub] +
                                        (weighed == mount_state_bytes_.end() ? 0 : weighed->second),
                                    std::memory_order_relaxed);
+        if (slot.decodes) { // SH17d what its process may still decode into the shell
+          const std::uint64_t cap = slot.account->max_memory.load(std::memory_order_relaxed);
+          const std::uint64_t used = slot.account->memory.load(std::memory_order_relaxed);
+          slot.decodes->set_room(cap == 0 ? ~std::uint64_t{0} : (cap > used ? cap - used : 0));
+        }
       }
   }
   for (auto &[sub, slot] : mount_slots_) {
@@ -16380,6 +16399,11 @@ std::shared_ptr<SandboxProcess> Runtime::sandbox_process(const std::string &scop
 SandboxReplica *Runtime::sandbox_replica(const std::string &scope) const {
   const auto s = m_->mount_slots_.find(scope);
   return s == m_->mount_slots_.end() ? nullptr : s->second.replica.get();
+}
+
+std::shared_ptr<SandboxDecodeRoute> Runtime::sandbox_decodes(const std::string &scope) const {
+  const auto s = m_->mount_slots_.find(scope);
+  return s == m_->mount_slots_.end() ? nullptr : s->second.decodes;
 }
 
 std::vector<Runtime::MountState> Runtime::mounts() const {

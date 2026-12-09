@@ -98,6 +98,11 @@ struct DataSpec {
   // as a stranger's (model_read_options::untrusted). It is part of the request, so a sandboxed load
   // shares no store node with a trusted one.
   std::string sandbox;
+  // SH17d (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6) the scope of the sandbox process that decodes
+  // it: a mount whose application runs in a process of its own (DataStore::set_decode_route). bind
+  // fills it in for a request made under that scope; "" decodes here. It is part of the request,
+  // so what a process decoded is kept apart for its mount, and no other request shares it.
+  std::string process;
   // A file the user picked ((data-open NAME FILE), docs/ARIADNE.md §5.17): read in place of `uri`,
   // which only names it ("picked:N/<name>", never its path), a slice at a time. Natively, and on a
   // build's worker thread, each slice is waited for; in a browser build without threads the page's
@@ -149,6 +154,24 @@ void register_data_decoder(cvc::app &app, const std::string &as, DataDecoder dec
 // that only a handler an application added reads (a molecule or F2D format, say). Thread-safe.
 std::uint64_t data_decode_spills(cvc::app &app);
 bool has_data_decoder(cvc::app &app, const std::string &as);
+
+// Runs `app`'s decoder spec.as on `files`, writing its outputs under the state node `node` (made
+// when absent), as a load's decoding does but with no store: what a sandbox process does for the
+// shell (SH17d, sandbox_readers.h). Throws std::exception as the decoder does, or for no decoder
+// of that name.
+void run_data_decoder(cvc::app &app, const DataSpec &spec, const std::string &node,
+                      const std::vector<cvc::archive::file> &files);
+
+// The decoders that parse nothing (files, bytes, text): a request whose decoder is one of these is
+// decoded here even when its process would decode it.
+bool data_decoder_parses(const std::string &as);
+
+// SH17d where a request with a process decodes (DataSpec::process): given the request (its `as`
+// filled in) and its files, on the load's worker thread and holding nothing of the store's, it
+// returns what writes the outputs, which the store runs as a decoder (holding the app). Throws
+// std::exception, saying why, to fail the load.
+using DataDecodeRoute =
+    std::function<DataDecoder(const DataSpec &spec, const std::vector<cvc::archive::file> &files)>;
 std::vector<std::string> data_decoders(cvc::app &app);
 
 // What a request with `generate:` runs in place of a fetch: it makes the dataset's files from
@@ -258,6 +281,12 @@ public:
   // it, "" when none is (the document's own programs: its directory is its host's to say).
   void set_base(const std::string &scope, std::string dir);
   std::string base_of(const std::string &scope) const;
+
+  // SH17d the requests bound under `scope` (a mount's absolute sub-prefix) or below it decode
+  // through `route`, in the scope's sandbox process: bind sets their DataSpec::process to `scope`.
+  // The Runtime sets one as a mount's process starts; an empty route forgets it, and a request
+  // whose process has no route fails ("its sandbox process is not running"). Thread-safe.
+  void set_decode_route(const std::string &scope, DataDecodeRoute route);
 
   // A dataset its owner has already made (a generated_world node's world, as its bundle's files):
   // `also` first (outputs of the owner's own, such as the made world), then `files` decoded as a

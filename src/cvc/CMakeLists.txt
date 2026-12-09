@@ -1948,6 +1948,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/program_host.h
 # chunk requests carry them, but the class does not need the pipe.
 list(APPEND SOURCE_FILES ariadne/sandbox_buffers.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_buffers.h)
+# SH17d: a sandboxed mount's data decoded in its process: the shell's route and the process's
+# readers (4.6). Without sandbox processes the route has no process and every decode fails.
+list(APPEND SOURCE_FILES ariadne/sandbox_readers.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_readers.h)
 # The world's rules (ARIADNE_WORLDS.md WD2): revisioned sections, the world: block, and the four
 # rules sections on a room's wire.
 list(APPEND SOURCE_FILES ariadne/section.cpp ariadne/world_rules.cpp ariadne/conference/room_rules.cpp)

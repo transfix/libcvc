@@ -42,6 +42,7 @@ class Backend;
 struct SandboxOptions; // sandbox_process.h (Runtime::set_sandbox_options)
 class SandboxProcess;  // sandbox_process.h (Runtime::sandbox_process)
 class SandboxReplica;  // sandbox_replica.h (Runtime::sandbox_replica)
+class SandboxDecodeRoute; // sandbox_readers.h (Runtime::sandbox_decodes)
 } // namespace ariadne
 namespace state_exec {
 // Runtime::document_scope() return type; full definition in <cvc/state/state_exec/intrinsics.h>.
@@ -667,6 +668,8 @@ public:
   // this process, its process is not running, or it is quit). Host thread; valid until the next
   // frame.
   SandboxReplica *sandbox_replica(const std::string &scope) const;
+  // SH17d: where its data decodes, in its process (null once it has run in none). Host thread.
+  std::shared_ptr<SandboxDecodeRoute> sandbox_decodes(const std::string &scope) const;
 
 private:
   struct Impl;
