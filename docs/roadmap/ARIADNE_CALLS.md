@@ -1,12 +1,13 @@
 # Call rooms and end-to-end encrypted call media (CR1 to CR4)
 
-Status: PROPOSED, nothing built. Asked for by sublevels' D21 (cy-pca/sublevels docs/CALLS.md §5.2,
-§5.3, §9 C2): private audio and video calls of up to 8 people, in nicotina alone or in a sublevels
-hub. TX.WTF rings the call and signs a call token for each member who accepts. An arisrv relay
-admits each token's holder into a call room, routes media among that room's members only, and never
-sees the media, which is end-to-end encrypted. The TX.WTF half is cy-pca/txwtf
-docs/roadmap/CALLS_AND_GUESTS.md. The named sections below are the parts of libcvc this builds on,
-as they stand on master 87b564733, with X8b and X9a (transfix/libcvc#1796, #1798) taken as merged.
+Status: AGREED (Joe, 2026-12-09), nothing built; CR1 is starting. Asked for by sublevels' D21
+(cy-pca/sublevels docs/CALLS.md §5.2, §5.3, §9 C2): private audio and video calls of up to 8 people,
+in nicotina alone or in a sublevels hub. TX.WTF rings the call and signs a call token for each
+member who accepts. An arisrv relay admits each token's holder into a call room, routes media among
+that room's members only, and never sees the media, which is end-to-end encrypted. The TX.WTF half
+is cy-pca/txwtf docs/roadmap/CALLS_AND_GUESTS.md. The named sections below are the parts of libcvc
+this builds on, as they stand on master 87b564733, with X8b and X9a (transfix/libcvc#1796, #1798)
+taken as merged.
 
 ## 0. What is asked
 
@@ -314,10 +315,12 @@ is meant to stay.
 nothing of TX.WTF: the app that rang does the signalling, and hands the component a relay URL, a
 token and what to show.
 
-- **`call_incoming`** (args: `id`, `from`, `guest`, `video`, `group`): who is calling, a guest
-  badge, Accept with audio, Accept with video (shown only when `video` is true), and Decline. It
-  writes `<id>.choice` as `audio`, `video` or `decline`, and the app acts on that. It rings with a
-  short tone through the mixer unless the app mutes it.
+- **`call_incoming`** (args: `id`, `from`, `guest`, `video`, `group`, `warn`): who is calling, a
+  guest badge, `warn` when the app sets it, Accept with audio, Accept with video (shown only when
+  `video` is true), and Decline. `warn` is for TX.WTF's `blocked_present`: someone the user blocked
+  is in the call, and the user is told before accepting (Joe, 2026-12-09). It writes `<id>.choice`
+  as `audio`, `video` or `decline`, and the app acts on that. It rings with a short tone through the
+  mixer unless the app mutes it.
 - **`call_window`** (args: `id`, `title`): a tile for each member, showing its camera's
   `stream_view`, or its name and a talking dot when its camera is off. Then Mute, Camera, Hang up,
   and the safety code, shown on demand and marked when it changes. The tiles are laid out for 1 to 8
