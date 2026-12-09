@@ -7309,6 +7309,7 @@ main_window:
 | `image.fit` | `cover` (the window filled, cropped), `contain` (all of it, the colour around it), `fill` or `stretch`, `tile` (its own size, repeated from the top left), `center` | `cover` |
 | `video.src` (`video:` alone), `video.fit` | a video URI (§5.13) or a local path; `fit` as `image.fit` | none, `cover` |
 | `video.loop`, `video.muted` | `1` / `0` | `1`, `1` |
+| `image.auth`, `video.auth` | the name of the credential an http(s) source is fetched with, as an `image:`'s `auth:` (§5.11): only to an origin it is bound to, so never past the allowlist as a typed link is | none |
 | `color` | a colour as §5.26 writes one (`r,g,b`, `#rrggbb`) | `0.09,0.10,0.12` |
 | `gradient.colors.<i>` | colour `i`, from 0, as many as are set in a row | `#2b3a55`, `#0b0f18` |
 | `gradient.at.<i>` | where colour `i` sits, 0..1 | spread evenly |
@@ -7399,8 +7400,9 @@ photo viewer's *Set as background* does. Taking the main window over is apart fr
 token gives nothing of the other.
 
 - **`(app-set-main-window LOOK)`**, from an application's own programs, asks to change the look to
-  LOOK, a dict of the block's leaves (`show`, `image.src`, `image.fit`, `video.src`, `video.fit`,
-  `video.loop`, `color`, `gradient.colors.N`, `gradient.at.N`, `gradient.angle`); a leaf it leaves
+  LOOK, a dict of the block's leaves (`show`, `image.src`, `image.fit`, `image.auth`, `video.src`,
+  `video.fit`, `video.auth`, `video.loop`, `color`, `gradient.colors.N`, `gradient.at.N`,
+  `gradient.angle`); a leaf it leaves
   out keeps the user's value, and a gradient's colours in LOOK are its whole list. It returns
   `granted` (written at the next frame), `asked` or `refused`. With no LOOK it asks for nothing
   and answers what a request would get now. From the document's own programs it raises
@@ -7429,6 +7431,15 @@ token gives nothing of the other.
   A leaf the user changes on the page afterwards makes the look theirs again (`set_by` and
   `previous` go). **`(app-put-back-main-window)`**, the document's own (the Settings page's *Put
   back*), writes `previous` back and removes it; `#f` when no application's change stands.
+- **A private file** (SH18b 9.2): LOOK's `image.auth` or `video.auth` names a credential the shell
+  fetches the source with, as an `image:`'s `auth:` is fetched. LOOK must name the source it goes
+  with, an http(s) one, and the application's principal must hold that credential for the source's
+  origin; otherwise the request is refused before anyone is asked. The dialog says *using your
+  sign-in to <host>*. A source in LOOK without a credential writes the leaf empty, so the user's
+  sign-in never goes with an application's link, and a source the user types on the page drops the
+  credential too. While the shell has no token for it (a browser after a reload, before the user
+  signs in again) nothing is fetched: the colour shows, and `ariadne.main_window.error` says *it
+  needs your sign-in to <host>*.
 
 **Applications' settings pages.** A document adds pages of its own to the Settings window of the
 document that loads it with `contributes: settings:`, read with it when it loads:

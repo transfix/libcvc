@@ -1925,13 +1925,14 @@ CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ct
         continue;
       }
       if (!v.IsMap()) {
-        ctx.warn("ari: main_window: " + key + ": is a URI or { src, fit" +
+        ctx.warn("ari: main_window: " + key + ": is a URI or { src, fit, auth" +
                  (key == "video" ? ", loop, muted" : "") + " } — ignored");
         continue;
       }
       for (const auto &f : v) {
         const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
-        if (fk == "src" || fk == "fit" || (key == "video" && (fk == "loop" || fk == "muted")))
+        if (fk == "src" || fk == "fit" || fk == "auth" ||
+            (key == "video" && (fk == "loop" || fk == "muted")))
           put(key + "." + fk, f.second);
         else if (!ext(fk))
           ctx.warn("ari: main_window: " + key + ": has no key '" + fk + "' — ignored");
