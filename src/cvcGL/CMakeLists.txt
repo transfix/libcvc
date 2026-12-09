@@ -1636,17 +1636,6 @@ if(NOT EMSCRIPTEN)
   add_test(NAME cvcgl_ariadne_shared_volume COMMAND cvcgl_ariadne_shared_volume)
 endif()
 
-# arirov (cvc://apps/arirov/main.ari, VOLROVER-TEXMOL-APPS-ROADMAP.md §5.3) through AriRuntime: it
-# loads clean; a volume, a surface and contours open into datasets with the first of each kind
-# current; rename, show and hide, save and close; and a scripted run of each tool on those fixtures,
-# each data tool's result a dataset of its own. Offscreen; skips where nothing rasterises unless
-# CVC_REQUIRE_RENDER=1.
-if(NOT EMSCRIPTEN)
-  add_executable(cvcgl_arirov test/cvcgl_arirov.cpp)
-  target_link_libraries(cvcgl_arirov PRIVATE cvcGL)
-  add_test(NAME cvcgl_arirov COMMAND cvcgl_arirov)
-endif()
-
 # The volume_render node (VolumeRenderNode.h, volume_render_nodes.h) and the volume_grid's 3D volume
 # (grid.display.render): the renderer (VTK's mapper, volren, volslice, none) switched by its key,
 # one transfer-function model bound to whichever draws, the volume followed at its source's key
@@ -2115,5 +2104,4 @@ cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden 
                         cvcgl_ariadne_prototypes cvcgl_ari_record
                         cvcgl_imgui_colors cvcgl_contour_lab cvcgl_ariadne_volume_grid
                         cvcgl_volume_grid cvcgl_volume_grid_contours cvcgl_ariadne_shared_volume
-                        cvcgl_arirov
                         cvcgl_molecule_pick)

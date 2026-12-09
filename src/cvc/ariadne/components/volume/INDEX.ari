@@ -82,4 +82,4 @@ catalog:
     for: "V11b's material classification (cvc::classify_materials): a volume the app holds (data.{data}.volume) fitted by EM into materials, named by role when the values look like HU, run as volume.materials-start beside the frame, with PP1's parameter panel, Run, Stop, Defaults and each class's role, mean and share"
     args: { data: volume, result: volume, job: material_classes, title: Material classes, id: material_classes }   # defaults
     note: "no node: call (material-classes-step JOB RESULT) from on_tick, which puts each run's labels in the dataset RESULT as its outputs `labels` (the class of each voxel) and `roles` (its role index, 0 air .. 6 bone, when the classes have roles) (data-put), where a scene node draws them (source: { data: ct, item: roles })"
-    demos: []   # arirov (cvc://apps/arirov/main.ari) includes it; material_classes.ari runs the op itself
+    demos: []   # an application includes it (arirov, transfix/volrover); material_classes.ari runs the op itself

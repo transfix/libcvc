@@ -1693,8 +1693,8 @@ const std::vector<std::pair<std::string, std::string>> &AppRuntime::tests() cons
 
 std::vector<std::string> AppRuntime::load(const std::string &requested) {
   register_cvc_uri_handler(app_, componentPaths_); // BEFORE load (cvc:// import resolver)
-  // A shipped document named by its cvc:// URI (`arigl run cvc://apps/arirov/main.ari`, the
-  // browser page's ?src=cvc://...): the file the component search list finds, loaded as itself.
+  // A document named by its cvc:// URI (`arigl run cvc://components/shell.ari`, the browser
+  // page's ?src=cvc://...): the file the component search list finds, loaded as itself.
   std::string path = requested;
   if (requested.rfind("cvc://", 0) == 0) {
     const UriResult found = resolve(app_, requested);

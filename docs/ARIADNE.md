@@ -7840,32 +7840,24 @@ through the twenty items of [FEM_GALLERY.md](FEM_GALLERY.md). Run them from the 
 root, where the component path resolves:
 `arigl run --component-path src/cvc/ariadne examples/ariadne/documents/fem_gallery.ari`.
 
-**Applications.** Beside `components/` and `worlds/`, `src/cvc/ariadne/apps/` holds the
-applications built from the library, each a directory reached as `cvc://apps/<app>/main.ari`
-with the icons its `meta.icons` names, installed beside the components
-(`share/libcvc/ariadne/apps`) and embedded in arigl-web and ariglx-web the same way.
-[`apps/INDEX.ari`](../src/cvc/ariadne/apps/INDEX.ari) lists them. A host runs one by its URI
-(`arigl run cvc://apps/arirov/main.ari`, the arigl-web page's `?src=cvc://apps/arirov/main.ari`):
-`AppRuntime::load` takes a `cvc://` document and loads the file the component search list finds,
-as if named by its path. An application is a document and nothing else: every node type, job and
-verb it uses is libcvc's
-([VOLROVER-TEXMOL-APPS-ROADMAP.md](roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md) §1, rule 3).
+**Applications.** An application built from the library lives in a repository of its own, as
+documents and nothing else, with a cvcpkg recipe that installs them beside the stock hosts and a
+launcher that runs them in one: nicotina (cy-pca/nicotina), sublevels (cy-pca/sublevels), and
+arirov, VolumeRover rebuilt from these collections, in transfix/volrover beside the legacy code it
+replaces ([VOLROVER-TEXMOL-APPS-ROADMAP.md](roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md) §9, item 2).
+Every node type, job and verb an application uses is libcvc's (that roadmap's §1, rule 3), so a
+feature one needs lands here and ships in a libcvc release before the application uses it; its
+CI runs the released hosts. A host runs one by its path, or by its `cvc://` URI when a package put
+it on the component search path: `AppRuntime::load` takes a `cvc://` document
+(`arigl run cvc://components/shell.ari`, the arigl-web page's `?src=cvc://...`) and loads the file
+the list finds, as if named by its path.
 
-- **arirov** (`arigl run cvc://apps/arirov/main.ari`; that roadmap's §5) is VolumeRover: its
-  datasets are `data.d0`, `data.d1`, ... under its prefix, which File > Open fills from a file the
-  user picks (`file_dialog:`, `data-open`) and its data browser lists (a `table` with Show,
-  Rename, Save and Close, the selected one's outputs in a `tree`). The *current volume* is a
-  dataset of the app's own, `data.volume`, whose volume is the chosen one's (`data-put` of the
-  same pointer), so the main view's raycast, `volume_grid`'s node, `volume_filters` and
-  `material_classes` all follow the data browser's choice; `data.geometry` does the same for
-  `tight_cocone`, `pocket_tunnel` and `secondary_structures`, and `data.contours` for the contour
-  tiler's node. Each data tool puts its results in an
-  output dataset of its own (`data.<tool>_out`), and the app takes each one into a new dataset
-  (`data-new`, then `data-put`). The Tools, Segmentation and Meshing menus open the collections'
-  windows, a Jobs window lists every tool's progress with Stop, and View > Dev tools has
-  `processes` and, where a scripting host runs its optional `python:` block (§9.6), `py_console`.
-  `cvcgl_arirov` runs each tool on a fixture through the app; `cvcgl_ari_golden` keeps a golden of
-  its main window.
+arirov shows what the data verbs are for: each dataset the user opens is `data.d0`, `data.d1`, ...
+under its prefix (`file_dialog:`, `data-open`), listed in a `table`; the *current volume* is a
+dataset of the app's own, `data.volume`, whose volume is the chosen one's (`data-put` of the same
+pointer), so a raycast, `volume_grid`'s node, `volume_filters` and `material_classes` all follow
+the choice; and each tool's result, put in an output dataset of the tool's own, is taken into a
+new dataset (`data-new`, then `data-put`) and freed again with `data-close`.
 
 ---
 

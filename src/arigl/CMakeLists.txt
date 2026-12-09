@@ -216,13 +216,16 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
            COMMAND arigl snapshot --terminal --width 120 --height 12 --frames 120 --fps 60
                    --component-path "${_arigl_components}" --shell "${_arigl_shell_catalog}"
                    --open counter,json_feed)
-  set_tests_properties(arigl_shell PROPERTIES PASS_REGULAR_EXPRESSION "Apps.*Counter.*JSON feed")
+  # ARIADNE_SHELL.md 4.9 (SH19) the applications' menus are under Apps, so the bar holds the shell's
+  # own titles; Counter's tray icon (its star) and the feed's window say both opened.
+  set_tests_properties(arigl_shell PROPERTIES
+                       PASS_REGULAR_EXPRESSION "Apps  Settings  (Help  )?Windows +★.*feed: tx.wtf/public")
   add_test(NAME arigl_gallery_opens_the_shell
            COMMAND arigl snapshot --terminal --width 120 --height 12 --frames 120 --fps 60
                    --component-path "${_arigl_components}" "${_arigl_examples}/apps/counter.ari")
   set_tests_properties(arigl_gallery_opens_the_shell PROPERTIES
                        ENVIRONMENT "CVC_ARIGL_GALLERY=${_arigl_shell_catalog}"
-                       PASS_REGULAR_EXPRESSION "Apps.*Counter")
+                       PASS_REGULAR_EXPRESSION "Apps  Settings  (Help  )?Windows +★")
   add_test(NAME arigl_shell_needs_a_catalog
            COMMAND arigl snapshot --terminal --component-path "${_arigl_components}" --shell)
   set_tests_properties(arigl_shell_needs_a_catalog PROPERTIES ENVIRONMENT "CVC_ARIGL_GALLERY="
@@ -358,6 +361,8 @@ if(EMSCRIPTEN)
        INPUT "${CMAKE_CURRENT_SOURCE_DIR}/web/cyprty.html")
   file(GENERATE OUTPUT "$<TARGET_FILE_DIR:cyprty>/cvc-audio-worklet.js"
        INPUT "${CMAKE_CURRENT_SOURCE_DIR}/../cvcMedia/web/cvc-audio-worklet.js")
+  file(GENERATE OUTPUT "$<TARGET_FILE_DIR:cyprty>/cvc-image-worker.js"
+       INPUT "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/web/cvc-image-worker.js")
   if(TARGET wasm-extra-demos)
     add_dependencies(wasm-extra-demos cyprty)
   endif()
@@ -379,10 +384,6 @@ if(EMSCRIPTEN)
   endif()
   set(_arigl_components "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components")
   file(GLOB_RECURSE _arigl_component_files CONFIGURE_DEPENDS "${_arigl_components}/*.ari")
-  # The applications beside them (cvc://apps/<app>/main.ari: arirov), with their icons.
-  set(_arigl_apps "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/apps")
-  file(GLOB_RECURSE _arigl_app_files CONFIGURE_DEPENDS "${_arigl_apps}/*.ari"
-       "${_arigl_apps}/*.png")
 
   # In the examples' browser gallery (examples/web), arigl is the gallery's Ariadne app: every
   # .ari demo there is arigl opened on its document (<gallery>/arigl/?doc=<name>), and its Demos
@@ -399,15 +400,13 @@ if(EMSCRIPTEN)
       # --preload-file with --embed-file, and the datasets are too big to embed in the module.
       "--preload-file=${_arigl_examples}/ariadne/documents@/ariadne/documents"
       "--preload-file=${_arigl_components}@/components"
-      "--preload-file=${_arigl_apps}@/apps"
       ${_arigl_wasm_link})
     if(EXISTS "${_arigl_examples}/data") # the FEM gallery's datasets
       target_link_options(arigl PRIVATE "--preload-file=${_arigl_examples}/data@/data")
     endif()
-    # Re-embed when a document, a component or an application changes.
+    # Re-embed when a document or component changes.
     file(GLOB_RECURSE _arigl_embedded CONFIGURE_DEPENDS
          "${_arigl_examples}/ariadne/documents/*.ari" "${_arigl_components}/*.ari")
-    list(APPEND _arigl_embedded ${_arigl_app_files})
     set_property(TARGET arigl APPEND PROPERTY LINK_DEPENDS ${_arigl_embedded})
     if(COMMAND cvcgl_wasm_app)
       cvcgl_wasm_app(arigl)
@@ -433,7 +432,6 @@ if(EMSCRIPTEN)
         "--preload-file=${_arigl_examples}/ariadne/documents@/ariadne/documents"
         "--preload-file=${_arigl_examples}/ariadne/terminal@/ariadne/terminal"
         "--preload-file=${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/components@/components"
-        "--preload-file=${_arigl_apps}@/apps"
         -sJSPI
         -sALLOW_MEMORY_GROWTH=1
         -sMAXIMUM_MEMORY=4GB
@@ -453,17 +451,15 @@ if(EMSCRIPTEN)
     # arigl-web: the stock browser host (cvcpkg/recipes/arigl-web). It carries no documents of its
     # own: its page, web/arigl-web.{html,js,css} (the html shipped as index.html), runs the one
     # ?src= names, which arigl fetches with the files it imports into MEMFS at their URL paths
-    # (cvc/ariadne/web_document.h). Only the component library and the applications built from it
-    # are built in, embedded where an install keeps them (<prefix>/share/libcvc/ariadne), so
-    # cvc://components/... and cvc://apps/... resolve with no download.
+    # (cvc/ariadne/web_document.h). Only the component library is built in, embedded where an
+    # install keeps it (<prefix>/share/libcvc/ariadne), so cvc://components/... resolves with no
+    # download.
     target_link_options(arigl PRIVATE
       "--embed-file=${_arigl_components}@/usr/share/libcvc/ariadne/components"
-      "--embed-file=${_arigl_apps}@/usr/share/libcvc/ariadne/apps"
       ${_arigl_font_embed} ${_arigl_wasm_link})
     target_compile_definitions(arigl PRIVATE
                                CVC_ARIGL_COMPONENT_DIR="/usr/share/libcvc/ariadne")
-    set_property(TARGET arigl APPEND PROPERTY LINK_DEPENDS ${_arigl_component_files}
-                                                         ${_arigl_app_files})
+    set_property(TARGET arigl APPEND PROPERTY LINK_DEPENDS ${_arigl_component_files})
     if(COMMAND cvcgl_wasm_app)
       cvcgl_wasm_app(arigl)
     endif()
@@ -474,6 +470,11 @@ if(EMSCRIPTEN)
     # cvcMedia's AudioWorklets (cvc/media/web_audio.h), served beside the page.
     file(GENERATE OUTPUT "$<TARGET_FILE_DIR:arigl>/cvc-audio-worklet.js"
          INPUT "${CMAKE_CURRENT_SOURCE_DIR}/../cvcMedia/web/cvc-audio-worklet.js")
+    # The media cache's picture decoder (cvc/ariadne/media.h), served beside the module's .js, for
+    # arigl.js and for ari's pages beside it: a page without it decodes its pictures with stb, on
+    # its own thread.
+    file(GENERATE OUTPUT "$<TARGET_FILE_DIR:arigl>/cvc-image-worker.js"
+         INPUT "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne/web/cvc-image-worker.js")
 
     # ariglx-web: the same shell with an embedded Python (cvcpkg/recipes/ariglx-web;
     # docs/roadmap/ARIADNE_SCRIPTING_HOSTS.md §5): a document's python: block, and a Python program
@@ -516,12 +517,10 @@ if(EMSCRIPTEN)
       endif()
       target_link_options(ariglx PRIVATE
         "--embed-file=${_arigl_components}@/usr/share/libcvc/ariadne/components"
-        "--embed-file=${_arigl_apps}@/usr/share/libcvc/ariadne/apps"
         ${_arigl_font_embed} ${_ariglx_wasm_link} -sINITIAL_MEMORY=67108864)
       target_compile_definitions(ariglx PRIVATE
                                  CVC_ARIGL_COMPONENT_DIR="/usr/share/libcvc/ariadne")
-      set_property(TARGET ariglx APPEND PROPERTY LINK_DEPENDS ${_arigl_component_files}
-                                                            ${_arigl_app_files})
+      set_property(TARGET ariglx APPEND PROPERTY LINK_DEPENDS ${_arigl_component_files})
       if(COMMAND cvcgl_wasm_app)
         cvcgl_wasm_app(ariglx)
       endif()

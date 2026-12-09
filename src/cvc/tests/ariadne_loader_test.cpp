@@ -5998,66 +5998,8 @@ TEST(AriadneComponents, TheMoleculeCollectionLoadsClean) {
   EXPECT_GE(checked, 1); // molecule_view
 }
 
-// The applications (src/cvc/ariadne/apps, cvc://apps/<app>/main.ari: arirov): apps/INDEX.ari lists
-// every directory there, each application resolves through cvc:// to its source file and loads
-// clean (its imports resolve, every unit it includes is there, no warning at all), and the icons
-// its meta.icons names are beside it, at increasing sizes, as the shell reads them (read_app_info).
-TEST(AriadneApps, ShippedAppsLoadClean) {
-  SKIP_WITHOUT_YAML();
-  cvc::app app;
-  namespace fs = std::filesystem;
-  const fs::path ariadne_dir = fs::path(__FILE__).parent_path().parent_path() / "ariadne";
-  const fs::path apps = ariadne_dir / "apps";
-  if (!fs::is_directory(apps))
-    GTEST_SKIP() << "application sources not found at " << apps.string();
-  register_known_widget_type(app, "viewport"); // cvcGL's (volume_grid's views), not this test's
-  {
-    ScopedEnv hermetic("CVC_ARIADNE_PATH", nullptr); // the source tree only
-    register_cvc_uri_handler(app, {ariadne_dir.string()});
-  }
-  const ComponentIndex index = read_component_index(apps / "INDEX.ari");
-  ASSERT_TRUE(index.ok) << "apps/INDEX.ari: " << index.error;
-  ASSERT_TRUE(index.catalog.is_seq()) << "apps/INDEX.ari has no catalog: list";
-  std::set<std::string> listed;
-  int checked = 0;
-  for (const Value &entry : index.catalog.items) {
-    const std::string name = entry.str("app");
-    const std::string file = entry.str("file");
-    SCOPED_TRACE("app " + name);
-    ASSERT_FALSE(name.empty());
-    EXPECT_EQ(file, name + "/main.ari");
-    EXPECT_TRUE(listed.insert(name).second) << "listed twice";
-    const UriResult src = resolve(app, "cvc://apps/" + file);
-    std::error_code eq_ec;
-    ASSERT_TRUE(src.ok && fs::equivalent(fs::path(src.canonical), apps / file, eq_ec))
-        << "cvc://apps/" << file << " resolved to '" << src.canonical << "'";
-    const LoadResult r = load_file(app, (apps / file).string());
-    ASSERT_TRUE(r.ok) << r.error;
-    EXPECT_TRUE(r.schema_issues.empty()) << r.schema_issues.front().text();
-    for (const std::string &w : r.warnings)
-      ADD_FAILURE() << file << ": " << w;
-    EXPECT_FALSE(r.root.children.empty()) << "it has windows";
-    const AppInfo info = read_app_info(app, "cvc://apps/" + file);
-    ASSERT_TRUE(info.ok) << info.error;
-    EXPECT_EQ(info.meta.name, name);
-    EXPECT_GE(info.meta.icons.size(), 3u) << "an icon at several sizes";
-    int last = 0;
-    for (const AppIcon &icon : r.meta.icons) {
-      EXPECT_GT(icon.size, last) << "the sizes go up";
-      last = icon.size;
-      EXPECT_TRUE(fs::is_regular_file(apps / name / icon.src)) << icon.src << " is missing";
-    }
-    ++checked;
-  }
-  for (const fs::directory_entry &e : fs::directory_iterator(apps))
-    if (e.is_directory())
-      EXPECT_EQ(listed.count(e.path().filename().string()), 1u)
-          << e.path().filename().string() << " is not an application apps/INDEX.ari lists";
-  EXPECT_GE(checked, 1); // arirov
-}
-
-// A python: block warns where there is no Python, unless it says it is optional (an app's console,
-// arirov's): then a host without Python skips it without a word, and a host with Python runs it.
+// A python: block warns where there is no Python, unless it says it is optional (an application's
+// console): then a host without Python skips it without a word, and a host with Python runs it.
 TEST(AriadneLoader, AnOptionalPythonBlockIsSkippedQuietly) {
   SKIP_WITHOUT_YAML();
   cvc::app app;
