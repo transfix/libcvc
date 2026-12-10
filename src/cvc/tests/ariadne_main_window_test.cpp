@@ -2119,7 +2119,10 @@ TEST(MainWindowLook, TheRealShellAsksDrawsTheLookAndPutsItBack) {
   s.be.press = "Allow";
   EXPECT_EQ(s.until_drawn(210, 120, 30), "");
   EXPECT_EQ(s.leaf("set_by"), "Racer");
-  EXPECT_EQ(s.leaf("image.src"), main_window_source(file_uri(fs::path(s.dir) / "today.png")));
+  // Resolved in Racer's directory as the shell found it (canonical), so the long path where TEMP
+  // is a short one (C:/Users/RUNNER~1/...).
+  EXPECT_EQ(s.leaf("image.src"),
+            main_window_source(file_uri(fs::canonical(fs::path(s.dir) / "today.png"))));
   s.rt().render();
   EXPECT_TRUE(says(s.be, "Set by"));
   EXPECT_TRUE(says(s.be, "Racer"));
