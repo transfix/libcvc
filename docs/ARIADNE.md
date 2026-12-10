@@ -8767,7 +8767,11 @@ transparent link on every hop of the path; Ariadne binds (`bind.h`) and the stat
 
 - `rw`: a write under the hole (`state-set`, `state-set-tree`, `state-data-set`,
   `state-from-json`, the atomics, a widget commit) lands on the target's descendant, created
-  when absent.
+  when absent. A write through a chain of links lands only when every link on it writes through:
+  a read-write hole whose target is a read-only one (the document's own read-only hole, such as
+  its read-only settings hole, `host.settings.<name>`) or an opaque link refuses the write
+  (`read_only_error`, naming that link), since following it would write what the parent may only
+  read (`state::resolveWriteLink`).
 - `ro`: a write under the hole lands on the hole's own local child and never touches the
   target. Reads keep seeing the target, so the local copy is shadowed. The atomics
   (`state-cas`, `state-swap`, `state-incr`) refuse instead (`read_only_error`), since their
