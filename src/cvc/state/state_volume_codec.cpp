@@ -8,12 +8,16 @@
   License version 2.1 as published by the Free Software Foundation.
 */
 
+#include <algorithm>
 #include <boost/any.hpp>
+#include <cmath>
 #include <cstring>
 #include <cvc/core/app.h>
 #include <cvc/geometry/geometry.h>
+#include <cvc/image/image.h>
 #include <cvc/state/state_volume_codec.h>
 #include <cvc/volume/volume.h>
+#include <initializer_list>
 #include <stdexcept>
 
 namespace cvc {
@@ -80,16 +84,296 @@ bool read_str(const unsigned char *&p, const unsigned char *end, std::string &v)
   std::uint32_t len;
   if (!read_u32(p, end, len))
     return false;
-  if (p + len > end)
+  if (len > static_cast<std::size_t>(end - p))
     return false;
   v.assign(reinterpret_cast<const char *>(p), len);
   p += len;
   return true;
 }
 
-// ---- volume codec ----
+std::uint64_t u64_at(const unsigned char *p) {
+  std::uint64_t v = 0;
+  for (int i = 0; i < 8; ++i)
+    v |= static_cast<std::uint64_t>(p[i]) << (8 * i);
+  return v;
+}
 
 constexpr unsigned char VOL_MAGIC[4] = {'C', 'V', 'V', '1'};
+constexpr unsigned char GEO_MAGIC[4] = {'C', 'V', 'G', '1'};
+constexpr unsigned char GEO_FACE_MATERIALS_TAG[4] = {'F', 'M', '0', '1'};
+constexpr unsigned char IMG_MAGIC[4] = {'C', 'V', 'I', '1'};
+
+// ---- checks, before anything is allocated (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6) ----
+
+constexpr const char kClaimsMore[] = "a header that claims more than its bytes hold";
+
+// The product of `factors`, when it is at most `limit` (no overflow on the way); false when it is
+// more.
+bool product_within(std::initializer_list<std::uint64_t> factors, std::uint64_t limit,
+                    std::uint64_t &out) {
+  for (const std::uint64_t f : factors)
+    if (f == 0) {
+      out = 0;
+      return true;
+    }
+  std::uint64_t p = 1;
+  for (const std::uint64_t f : factors) {
+    if (p > limit / f)
+      return false;
+    p *= f;
+  }
+  out = p;
+  return true;
+}
+
+std::string past(const std::string &what, std::uint64_t n, std::uint64_t cap) {
+  return std::to_string(n) + " " + what + ", past its cap of " + std::to_string(cap);
+}
+
+// The checks common to every kind once its body is measured: what the object holds against
+// max_bytes, and in a strict check no byte left over.
+void finish_check(buffer_check &c, std::uint64_t left_over, const buffer_caps &caps) {
+  if (!c.refusal.empty())
+    return;
+  if (caps.strict && left_over != 0)
+    c.refusal = std::to_string(left_over) + " bytes after its body";
+  else if (caps.max_bytes && c.bytes > caps.max_bytes)
+    c.refusal = "a buffer of " + std::to_string(c.bytes) + " bytes, past the " +
+                std::to_string(caps.max_bytes) + " it may hold";
+}
+
+buffer_check check_volume(const unsigned char *data, std::size_t size, const buffer_caps &caps) {
+  buffer_check c;
+  const unsigned char *p = data;
+  const unsigned char *const end = data + size;
+  if (size < 4 || std::memcmp(p, VOL_MAGIC, 4) != 0) {
+    c.refusal = "not a volume (its magic)";
+    return c;
+  }
+  p += 4;
+  std::uint64_t dims[3];
+  std::uint32_t vtype;
+  double box[6];
+  std::uint32_t desc_len;
+  if (!read_u64(p, end, dims[0]) || !read_u64(p, end, dims[1]) || !read_u64(p, end, dims[2]) ||
+      !read_u32(p, end, vtype)) {
+    c.refusal = "a truncated header";
+    return c;
+  }
+  if (vtype >= static_cast<std::uint32_t>(Undefined)) {
+    c.refusal = "an unknown voxel type (" + std::to_string(vtype) + ")";
+    return c;
+  }
+  for (double &b : box)
+    if (!read_f64(p, end, b)) {
+      c.refusal = "a truncated header";
+      return c;
+    }
+  if (!read_u32(p, end, desc_len)) {
+    c.refusal = "a truncated header";
+    return c;
+  }
+  if (desc_len > static_cast<std::size_t>(end - p)) {
+    c.refusal = std::string(kClaimsMore) + " (its description)";
+    return c;
+  }
+  p += desc_len;
+  if (caps.strict) {
+    for (const std::uint64_t d : dims)
+      if (d == 0) {
+        c.refusal = "a dimension of 0";
+        return c;
+      }
+    for (const double b : box)
+      if (!std::isfinite(b)) {
+        c.refusal = "bounds that are not finite";
+        return c;
+      }
+    for (int i = 0; i < 3; ++i)
+      if (box[i] > box[i + 3]) { // as bounding_box refuses them, when the decoder makes one
+        c.refusal = "bounds whose minimum passes their maximum";
+        return c;
+      }
+  }
+  const std::uint64_t left = static_cast<std::uint64_t>(end - p);
+  const std::uint64_t voxel_size = data_type_sizes[vtype];
+  std::uint64_t voxels = 0, bytes = 0;
+  if (!product_within({dims[0], dims[1], dims[2]}, ~std::uint64_t{0}, voxels) ||
+      !product_within({voxels, voxel_size}, left, bytes)) {
+    c.refusal = std::string(kClaimsMore) + " (" + std::to_string(dims[0]) + " x " +
+                std::to_string(dims[1]) + " x " + std::to_string(dims[2]) + " voxels of " +
+                std::to_string(voxel_size) + " bytes in " + std::to_string(left) + ")";
+    return c;
+  }
+  if (caps.max_voxels && voxels > caps.max_voxels) {
+    c.refusal = past("voxels", voxels, caps.max_voxels);
+    return c;
+  }
+  c.bytes = bytes + desc_len;
+  finish_check(c, left - bytes, caps);
+  return c;
+}
+
+buffer_check check_geometry(const unsigned char *data, std::size_t size, const buffer_caps &caps) {
+  buffer_check c;
+  const unsigned char *p = data;
+  const unsigned char *const end = data + size;
+  if (size < 4 || std::memcmp(p, GEO_MAGIC, 4) != 0) {
+    c.refusal = "not a mesh (its magic)";
+    return c;
+  }
+  p += 4;
+  std::uint32_t gtype;
+  std::uint64_t n[8]; // points, normals, colours, triangles, quads, tetrahedra, hexahedra, lines
+  if (!read_u32(p, end, gtype)) {
+    c.refusal = "a truncated header";
+    return c;
+  }
+  for (std::uint64_t &k : n)
+    if (!read_u64(p, end, k)) {
+      c.refusal = "a truncated header";
+      return c;
+    }
+  if (gtype > static_cast<std::uint32_t>(geometry::MIXED)) {
+    c.refusal = "an unknown mesh type (" + std::to_string(gtype) + ")";
+    return c;
+  }
+  // Each array against what is left, in order: no count is trusted before its bytes are there.
+  constexpr std::uint64_t each[8] = {24, 24, 24, 24, 32, 32, 64, 16};
+  constexpr const char *names[8] = {"points", "normals",    "colours",   "triangles",
+                                    "quads",  "tetrahedra", "hexahedra", "lines"};
+  const unsigned char *at[8];
+  std::uint64_t left = static_cast<std::uint64_t>(end - p);
+  std::uint64_t body = 0;
+  for (int i = 0; i < 8; ++i) {
+    if (n[i] > left / each[i]) {
+      c.refusal = std::string(kClaimsMore) + " (" + std::to_string(n[i]) + " " + names[i] + " in " +
+                  std::to_string(left) + " bytes)";
+      return c;
+    }
+    at[i] = p;
+    p += n[i] * each[i];
+    left -= n[i] * each[i];
+    body += n[i] * each[i];
+  }
+  const std::uint64_t points = n[0];
+  if (caps.max_vertices && points > caps.max_vertices) {
+    c.refusal = past("vertices", points, caps.max_vertices);
+    return c;
+  }
+  const std::uint64_t triangles = n[3] + 2 * n[4]; // bounded by the bytes: no overflow
+  if (caps.max_triangles && triangles > caps.max_triangles) {
+    c.refusal = past("triangles", triangles, caps.max_triangles);
+    return c;
+  }
+  if (caps.strict) {
+    for (int i : {1, 2})
+      if (n[i] != 0 && n[i] != points) {
+        c.refusal = std::string(names[i]) + " that are not one per vertex (" +
+                    std::to_string(n[i]) + " for " + std::to_string(points) + ")";
+        return c;
+      }
+    for (std::uint64_t k = 0; k < 3 * points; ++k) {
+      double v;
+      std::memcpy(&v, at[0] + 8 * k, 8); // little-endian, as write_f64 wrote it
+      if (!std::isfinite(v)) {
+        c.refusal = "a vertex that is not finite (" + std::to_string(k / 3) + ")";
+        return c;
+      }
+    }
+  }
+  // Every index below the vertex count: triangles, quads, tetrahedra, hexahedra, lines.
+  constexpr const char *one[5] = {"triangle", "quad", "tetrahedron", "hexahedron", "line"};
+  for (int i = 3; i < 8; ++i) {
+    const std::uint64_t corners = each[i] / 8;
+    for (std::uint64_t e = 0; e < n[i]; ++e)
+      for (std::uint64_t k = 0; k < corners; ++k) {
+        const std::uint64_t v = u64_at(at[i] + 8 * (e * corners + k));
+        if (v >= points) {
+          c.refusal = "an index out of range (" + std::string(one[i - 3]) + " " +
+                      std::to_string(e) + " names vertex " + std::to_string(v) + " of " +
+                      std::to_string(points) + ")";
+          return c;
+        }
+      }
+  }
+  // The optional face-material trailer.
+  if (left >= 4 && std::memcmp(p, GEO_FACE_MATERIALS_TAG, 4) == 0) {
+    p += 4;
+    left -= 4;
+    std::uint64_t nf = 0;
+    const bool counted = read_u64(p, end, nf);
+    if (counted)
+      left -= 8;
+    if (!counted || nf != n[3] + n[4] || nf > left / 2) {
+      c.refusal = "bad face materials";
+      return c;
+    }
+    left -= 2 * nf;
+    body += 2 * nf;
+  }
+  c.bytes = body;
+  finish_check(c, left, caps);
+  return c;
+}
+
+buffer_check check_image(const unsigned char *data, std::size_t size, const buffer_caps &caps) {
+  buffer_check c;
+  const unsigned char *p = data;
+  const unsigned char *const end = data + size;
+  if (size < 4 || std::memcmp(p, IMG_MAGIC, 4) != 0) {
+    c.refusal = "not a picture (its magic)";
+    return c;
+  }
+  p += 4;
+  std::uint32_t format, type, w, h;
+  if (!read_u32(p, end, format) || !read_u32(p, end, type) || !read_u32(p, end, w) ||
+      !read_u32(p, end, h)) {
+    c.refusal = "a truncated header";
+    return c;
+  }
+  constexpr std::uint32_t channels[] = {1, 2, 3, 4}; // GRAY, GRAY_ALPHA, RGB, RGBA
+  constexpr std::uint32_t widths[] = {1, 2, 4};      // u8, u16, f32
+  if (format > 3 || type > 2) {
+    c.refusal =
+        "an unknown pixel format (" + std::to_string(format) + ", " + std::to_string(type) + ")";
+    return c;
+  }
+  if (w > 0x7fffffffu || h > 0x7fffffffu || (caps.strict && (w == 0 || h == 0))) {
+    c.refusal = "a picture " + std::to_string(w) + " x " + std::to_string(h);
+    return c;
+  }
+  if (caps.max_side && (w > caps.max_side || h > caps.max_side)) {
+    c.refusal = "a picture " + std::to_string(w) + " x " + std::to_string(h) +
+                ", past its cap of " + std::to_string(caps.max_side) + " px a side";
+    return c;
+  }
+  const std::uint64_t pixels = static_cast<std::uint64_t>(w) * h; // < 2^62
+  if (caps.max_pixels && pixels > caps.max_pixels) {
+    c.refusal = past("pixels", pixels, caps.max_pixels);
+    return c;
+  }
+  const std::uint64_t left = static_cast<std::uint64_t>(end - p);
+  std::uint64_t bytes = 0;
+  if (!product_within({pixels, std::uint64_t{channels[format]} * widths[type]}, left, bytes)) {
+    c.refusal = std::string(kClaimsMore) + " (" + std::to_string(w) + " x " + std::to_string(h) +
+                " pixels in " + std::to_string(left) + " bytes)";
+    return c;
+  }
+  c.bytes = bytes;
+  finish_check(c, left - bytes, caps);
+  return c;
+}
+
+void check_or_throw(const char *who,
+                    buffer_check (*check)(const unsigned char *, std::size_t, const buffer_caps &),
+                    const std::vector<unsigned char> &bytes) {
+  const buffer_check c = check(bytes.data(), bytes.size(), buffer_caps{});
+  if (!c.refusal.empty())
+    throw std::runtime_error(std::string(who) + ": " + c.refusal);
+}
+
+// ---- volume codec ----
 
 std::vector<unsigned char> encode_volume(const boost::any &val) {
   const volume &vol = boost::any_cast<const volume &>(val);
@@ -125,6 +409,7 @@ std::vector<unsigned char> encode_volume(const boost::any &val) {
 }
 
 boost::any decode_volume(app &ctx, const std::vector<unsigned char> &bytes) {
+  check_or_throw("decode_volume", check_volume, bytes); // before anything is allocated
   const unsigned char *p = bytes.data();
   const unsigned char *end = p + bytes.size();
 
@@ -170,9 +455,6 @@ boost::any decode_volume(app &ctx, const std::vector<unsigned char> &bytes) {
 }
 
 // ---- geometry codec ----
-
-constexpr unsigned char GEO_MAGIC[4] = {'C', 'V', 'G', '1'};
-constexpr unsigned char GEO_FACE_MATERIALS_TAG[4] = {'F', 'M', '0', '1'};
 
 std::vector<unsigned char> encode_geometry(const boost::any &val) {
   const geometry &geo = boost::any_cast<const geometry &>(val);
@@ -268,6 +550,7 @@ std::vector<unsigned char> encode_geometry(const boost::any &val) {
 }
 
 boost::any decode_geometry(app &ctx, const std::vector<unsigned char> &bytes) {
+  check_or_throw("decode_geometry", check_geometry, bytes); // before any array is sized
   const unsigned char *p = bytes.data();
   const unsigned char *end = p + bytes.size();
 
@@ -363,6 +646,39 @@ boost::any decode_geometry(app &ctx, const std::vector<unsigned char> &bytes) {
   return boost::any(geo);
 }
 
+// ---- image codec ----
+
+std::vector<unsigned char> encode_image(const boost::any &val) {
+  const image &img = boost::any_cast<const image &>(val);
+  const bool empty = img.empty();
+  std::vector<unsigned char> out;
+  out.reserve(20 + (empty ? 0 : img.size_bytes()));
+  out.insert(out.end(), IMG_MAGIC, IMG_MAGIC + 4);
+  write_u32(out, static_cast<std::uint32_t>(img.format()));
+  write_u32(out, static_cast<std::uint32_t>(img.type()));
+  write_u32(out, empty ? 0u : static_cast<std::uint32_t>(img.width()));
+  write_u32(out, empty ? 0u : static_cast<std::uint32_t>(img.height()));
+  if (!empty)
+    write_raw(out, img.data(), img.size_bytes());
+  return out;
+}
+
+boost::any decode_image(const std::vector<unsigned char> &bytes) {
+  check_or_throw("decode_image", check_image, bytes); // before the pixels are allocated
+  const unsigned char *p = bytes.data() + 4;
+  const unsigned char *end = bytes.data() + bytes.size();
+  std::uint32_t format = 0, type = 0, w = 0, h = 0;
+  read_u32(p, end, format);
+  read_u32(p, end, type);
+  read_u32(p, end, w);
+  read_u32(p, end, h);
+  if (w == 0 || h == 0)
+    return boost::any(image());
+  return boost::any(image(static_cast<int>(w), static_cast<int>(h),
+                          static_cast<image::pixel_format>(format),
+                          static_cast<image::data_type>(type), p));
+}
+
 } // anonymous namespace
 
 void register_volume_geometry_codecs(app &ctx, state_codec_registry &registry) {
@@ -375,6 +691,40 @@ void register_volume_geometry_codecs(app &ctx, state_codec_registry &registry) {
       "cvc::geometry", encode_geometry,
       [a](const std::vector<unsigned char> &bytes) { return decode_geometry(*a, bytes); },
       "cvc.geometry.v1");
+  registry.register_codec("cvc::image", encode_image, decode_image, "cvc.image.v1");
+}
+
+buffer_caps sandbox_buffer_caps() {
+  buffer_caps c;
+  c.max_vertices = std::uint64_t{16} << 20;
+  c.max_triangles = std::uint64_t{32} << 20;
+  c.max_voxels = std::uint64_t{1} << 30; // 1024^3
+  c.max_side = 8192;                     // image_decode_limits'
+  c.max_pixels = 40u * 1000u * 1000u;
+  c.strict = true;
+  return c;
+}
+
+buffer_check check_buffer(const std::string &type_name, const unsigned char *data, std::size_t size,
+                          const buffer_caps &caps) {
+  if (type_name == "cvc::volume")
+    return check_volume(data, size, caps);
+  if (type_name == "cvc::geometry")
+    return check_geometry(data, size, caps);
+  if (type_name == "cvc::image")
+    return check_image(data, size, caps);
+  buffer_check c;
+  c.refusal = "no check for data of type '" + type_name.substr(0, 64) + "'";
+  return c;
+}
+
+bool has_buffer_check(const std::string &type_name) {
+  const std::vector<std::string> known = buffer_check_types();
+  return std::find(known.begin(), known.end(), type_name) != known.end();
+}
+
+std::vector<std::string> buffer_check_types() {
+  return {"cvc::volume", "cvc::geometry", "cvc::image"};
 }
 
 } // namespace cvc
