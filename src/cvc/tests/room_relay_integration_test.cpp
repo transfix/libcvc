@@ -253,6 +253,8 @@ struct relay_options {
   // arisrv's pose stream (room_pose_relay) on both planes, with the room's entities: the vehicles
   // the server document's world runs (room_entity_relay), each step as arisrv steps them.
   bool pose_stream = false;
+  // Each viewer's area of interest for the entities (arisrv --entity-aoi-m; 0: every one).
+  double entity_aoi_m = 0.0;
 };
 
 // The relay, as arisrv builds it, stepped by the test.
@@ -349,7 +351,13 @@ public:
       ra::write_aoi_params(app, kRoom, opt.aoi);
     }
     if (opt.pose_stream) {
-      poses = std::make_unique<ra::room_pose_relay>();
+      ra::room_pose_relay::config pc;
+      if (opt.entity_aoi_m > 0.0) {
+        pc.entity_enter_m = opt.entity_aoi_m;
+        pc.entity_exit_m = opt.entity_aoi_m + 10.0;
+        pc.entity_dwell_ticks = 24;
+      }
+      poses = std::make_unique<ra::room_pose_relay>(pc);
       for (cvc::state_transport *tp : planes)
         poses->add_transport(tp);
     }
@@ -1595,6 +1603,65 @@ scene:
     cvc::physics::pose p;
     ASSERT_TRUE(A.entities.pose(e.id, p));
     EXPECT_LT(std::hypot(p.position.x - e.x, p.position.y - e.y), 3.0) << "entity " << e.id;
+  }
+}
+
+// Each viewer's area of interest for the world's entities (ARIADNE_WORLDS.md section 18.7): a
+// client is sent only the vehicles near it -- the section still lists them all -- and when it
+// moves to the other one, the first goes from its playout and the other comes, where it is.
+TEST(RoomRelayLoopbackTest, AClientGetsOnlyTheVehiclesNearIt) {
+  if (!cvc::ariadne::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  relay_options o;
+  o.pose_stream = true;
+  o.entity_aoi_m = 100.0;
+  o.doc = R"(meta: { name: two parked rovers, min_libcvc: 4.0.11 }
+requires: [relay, scene.physics]
+world:
+  vehicles:
+    archetypes:
+      rover: { plant: kinematic, vehicle: { preset: roboracer, max_speed: 6 }, controllers: [none, nav@1] }
+    start:
+      - { archetype: rover, name: near, at: [3, 3], controller: none }
+      - { archetype: rover, name: far, at: [250, 0], controller: none }
+scene:
+  physics: {}
+  world: { source: plane, cell: 4 }
+  nodes:
+    - node: plane
+      world: plane
+      source: { box: { size: [600, 600, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      body: static
+)";
+  test_relay r(o);
+  ASSERT_FALSE(HasFailure());
+  ASSERT_NE(r.doc, nullptr);
+  {
+    client_list own;
+    own.push_back(std::make_unique<test_client>("A", link_kinds()[0]));
+    own[0]->stream = true;
+    const std::vector<test_client *> cs = ptrs(own);
+    test_client &A = *cs[0];
+    ASSERT_NO_FATAL_FAILURE(bring_up(r, cs));
+    const auto shows_only = [&](const std::string &name) {
+      const std::vector<std::uint64_t> shown = A.entities.shown();
+      return A.entities.entities().size() == 2 && shown.size() == 1 &&
+             A.entities.find(shown[0]) != nullptr && A.entities.find(shown[0])->name == name;
+    };
+    ASSERT_TRUE(run_room(r, cs, 8.0, {}, [&] { return shows_only("near"); }))
+        << "A shows " << A.entities.shown().size() << " of the " << A.entities.entities().size()
+        << " the section lists";
+    run_room(r, cs, 1.0);
+    EXPECT_TRUE(shows_only("near")) << "the far one never comes";
+    // A goes to the far one: the near one leaves A's stream, the far one comes.
+    r.place("A", 245.0, 0.0);
+    ASSERT_TRUE(run_room(r, cs, 8.0, {}, [&] { return shows_only("far"); }))
+        << "A shows " << A.entities.shown().size();
+    cvc::physics::pose p;
+    const std::uint64_t far_id = A.entities.shown()[0];
+    ASSERT_TRUE(A.entities.pose(far_id, p));
+    EXPECT_LT(std::hypot(p.position.x - 250.0, p.position.y), 3.0) << "where it is";
   }
 }
 

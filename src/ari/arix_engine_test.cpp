@@ -5,6 +5,7 @@
 // And two documents on one app, each with its own runtime: each one's cells and exports are its
 // own. Each case boots an interpreter of its own, so each is a ctest entry of its own.
 
+#include "../cvc/tests/temp_path.h"
 #include "python_engine.h"
 
 #include <cvc/ariadne/app_runtime.h>
@@ -26,7 +27,7 @@ std::string val(cvc::app &app, const std::string &path) {
 }
 
 fs::path test_file(const std::string &name) {
-  const fs::path dir = fs::temp_directory_path() / "arix_engine_test";
+  const fs::path dir = cvc_test::process_temp_path("arix_engine_test");
   fs::create_directories(dir);
   return dir / name;
 }

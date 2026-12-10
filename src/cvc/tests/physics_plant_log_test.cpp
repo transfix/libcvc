@@ -22,6 +22,8 @@
 //   - nav_plant's plant_sample (nav_stats' plant ledger) agrees with the log's planar_sample on
 //     the fields they share, and a Humvee laid on its side reads up_z ~ 0 and has rolled over.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -231,8 +233,8 @@ TEST(PlantLog, CutsFlightsAndWritesThemAsNpy) {
   EXPECT_EQ(cut_flights(runs, 26, 25, 1.0, steer_input::command).data[(1 * f.rows + 3) * 8 + 7],
             q.steer_cmd);
 
-  const std::string path =
-      (std::filesystem::temp_directory_path() / "cvc_plant_log_test.npy").string();
+  cvc_test::TempFiles files;
+  const std::string path = files.add("cvc_plant_log_test.npy").string();
   write_npy(path, f.data, {f.flights, f.rows, static_cast<std::size_t>(kPlanarWidth)});
   std::vector<char> bytes;
   {
@@ -718,7 +720,8 @@ TEST(PlantLogScene, DrivesTheSwerveTheSameTwiceAndWritesItsDirectory) {
   }
   EXPECT_GT(a.runs[0].back().vx, 1.0); // it drove
 
-  o.out = (std::filesystem::temp_directory_path() / "cvc_plant_log_scene_test").string();
+  const cvc_test::TempPath out("cvc_plant_log_scene_test");
+  o.out = out.string();
   std::error_code ec;
   std::filesystem::remove_all(o.out, ec);
   write_plant_log(o, a);

@@ -78,7 +78,9 @@ public:
   }
 
   /// Add `p` and index it. A live process's pid must be higher than every pid added before it
-  /// (the run queue's slots are in pid order). Its table entry starts afresh.
+  /// (the run queue's slots are in pid order). Its table entry starts afresh. A bad_alloc leaves
+  /// the table as it was (but for a compaction of the run queue, and an empty level or channel
+  /// bucket made ready for it), and `p` in no index.
   const process_ptr &insert(process_ptr p);
   /// Drop an ended process. False (nothing done) for an unknown pid or a live one.
   bool erase(int pid);
@@ -91,11 +93,14 @@ public:
   /// Fenwick trees, so the run queue stays in pid order whatever pid it brings (a spawn entry's
   /// drawn pid, an adopted process). O(n). With `rr_index` given (the scheduler's round-robin
   /// index), it moves past the insert point, so the next pick is the one it would have been.
-  /// Its table entry starts afresh, as insert's does.
+  /// Its table entry starts afresh, as insert's does. A bad_alloc leaves the table as insert's
+  /// does.
   const process_ptr &insert_ordered(process_ptr p, int *rr_index = nullptr);
 
   /// Bring the indexes in line with `p`'s status, priority, wake_time, recv_path,
-  /// recv_deadline, awaiting_frame and watch_handlers. Call it after changing any of them.
+  /// recv_deadline, awaiting_frame and watch_handlers. Call it after changing any of them. It
+  /// allocates before it changes any index, so a bad_alloc leaves the indexes as they were (an
+  /// empty level or channel bucket may be made ready): the caller puts back the fields it changed.
   void update(process &p);
   /// Set `p`'s status. Between ready and running no index changes.
   void set_status(process &p, process_status s) {
@@ -176,16 +181,18 @@ public:
   /// (expire_await: its call raises TimeoutError) and becomes ready. A lock wait whose deadline
   /// passed loses its deadline and stays waiting: it is appended to `lock_expired` for the lock
   /// home to time out (lock_home::wait_expired), or, with no vector, flagged
-  /// (lock_expired_pending) for take_lock_expired. Returns how many woke or expired.
+  /// (lock_expired_pending) for take_lock_expired. Returns how many woke or expired. A bad_alloc
+  /// leaves the wait it was ending as it was, still due (those before it ended).
   std::size_t wake_due(clock::time_point now, std::vector<process *> *lock_expired = nullptr);
   /// Append every live flagged lock expiry to `out` and clear the flags (O(n); call it only while
-  /// lock_expired_count() is not zero).
+  /// lock_expired_count() is not zero). A bad_alloc hands over none.
   void take_lock_expired(std::vector<process *> &out);
 
   // --- Waiters ---
 
   /// Move the processes waiting on `path` to `out` (appended), out of the receiver index. The
-  /// caller resets their recv_path and readies them (set_status), which updates the rest.
+  /// caller resets their recv_path and readies them (set_status), which updates the rest. A
+  /// bad_alloc hands over none.
   void take_receivers(const std::string &path, std::vector<process *> &out);
   /// Move the frame waiters to `out` likewise; the caller clears awaiting_frame and readies them.
   void take_awaiting(std::vector<process *> &out);
@@ -215,6 +222,9 @@ private:
   // The queued processes of `l` in the slots before `slot` (Stage 3: insert_ordered's rr shift).
   std::uint32_t rank(const level &l, std::uint32_t slot) const;
   void fen_add(level &l, std::uint32_t slot, std::int32_t delta);
+  // Room for one more slot, so assign_slot allocates nothing: a full run queue compacted (regrow,
+  // its trees given room first, so it allocates nothing either), then room in slots_.
+  void room_for_slot();
   void assign_slot(process &p, const process_ptr *pp);
   void release_slot(process &p);
   // With `add` (insert_ordered's newcomer), it goes in at its pid's place, and no level goes.
@@ -223,7 +233,15 @@ private:
   static std::uint32_t cap_for(std::uint32_t live);
   void enqueue(process &p, int key);
   void dequeue(process &p);
-  void add_receiver(process &p);
+  // What update(p) may allocate, so that it then allocates nothing: room among the frame waiters,
+  // the timers and the watchers it enters, its level, its channel's bucket (made, empty, if the
+  // channel has none) with room for it. Returns that bucket, or none (it enters no channel). A
+  // bad_alloc leaves every index as it was, but for an empty level or bucket made.
+  std::uint32_t make_room(const process &p);
+  // The bucket of channel `path`, made (empty) if it has none, with room for one more receiver;
+  // a bad_alloc leaves the buckets as they were.
+  std::uint32_t receiver_bucket(const std::string &path);
+  void add_receiver(process &p, std::uint32_t bi);
   void remove_receiver(process &p);
   void free_bucket(std::uint32_t b);
   void push_timer(clock::time_point at, int pid);

@@ -14,6 +14,7 @@
 // (every draw becomes an inert stub, mirroring the cvc::gl::ui:: layer).
 
 #include <cvc/ariadne/backend.h>
+#include <cvc/gl/Clipboard.h>
 #include <cvc/image/image.h> // set_image publishes a cvc::image for the Kind::Image raster viewer
 #include <functional>
 #include <memory>
@@ -73,6 +74,7 @@ public:
   std::vector<float> grid_tracks() const override;                   // §11.4 (post end_grid)
   void seed_grid_columns(const std::vector<float> &widths) override; // §11.4 (pre begin_grid)
   std::vector<float> grid_columns() const override;                  // §11.4 (post end_grid)
+  int grid_fit_rows() const override; // Layout::fill: the rows that fit (post end_grid)
   void begin_disabled() override; // §4: ImGui::BeginDisabled (greyed, non-interactive)
   void end_disabled() override;
   void set_tooltip(const char *text) override; // §4: hover tooltip on the last item
@@ -278,6 +280,10 @@ public:
   // §5.11 a document px in framebuffer pixels: the UI's scale (ui_px) times the display's
   // framebuffer scale.
   double display_scale() const override;
+  // §5.11 lazy loading: ImGui::IsRectVisible on the room draw_image would take at the cursor, grown
+  // by the display's size each way; false in a window that skips its items (collapsed).
+  bool image_near_view(float width, float aspect) const override;
+  void reserve_image(float width, float aspect) override; // ImGui::Dummy of that room
   // Free the texture and pixels published as `name` (Runtime::render calls it, GL current).
   void drop_image(const std::string &name) override;
   // §5.12 a container's background: the content between the two goes on a draw-list channel above
@@ -330,6 +336,13 @@ protected:
     (void)label;
     (void)rect;
   }
+  // §5.28 how a field's Paste reads the clipboard: cvc::gl::clipboard's readIsAsync, beginRead
+  // and pollRead. In a browser the read answers later, once the browser has asked the user (its
+  // own Paste button in Firefox and Safari, a permission in Chrome), or is refused. A test stands
+  // in for a browser's here.
+  virtual bool clipboard_read_is_async();
+  virtual int clipboard_begin_read();
+  virtual cvc::gl::clipboard::ReadState clipboard_poll_read(int ticket, std::string &text);
 
 private:
   // §10.8 the file dialog out (pick_files), shared with SDL's callback until it answers.
@@ -374,8 +387,32 @@ private:
     unsigned int flow_key = 0;
     float flow_left = 0.0f;
     float flow_right = 0.0f;
+    // table mode, Layout::fill: its FillTable's key (an ImGuiID), whether its px columns stretch
+    // (fill_w), whether its window has a height of its own to fill and how much of it the table
+    // was given (room), and the screen y its first rows started at (header, rows 1 and 2).
+    bool fill = false;
+    bool fill_w = false;
+    bool fill_room = false;
+    float room = 0.0f;
+    unsigned int fill_key = 0;
+    std::vector<float> row_y;
   };
   std::vector<GridState> m_grids;
+  // A table that fills its window (Layout::fill), kept across frames under its ImGui id: its px
+  // columns' least widths (logical px: authored, persisted, or as the user's drag left them, in
+  // proportion, totalling what they did), each column's width last frame (screen px), the
+  // header's and a row's heights last frame, and, as a text view's height 0 does, what its window
+  // drew after it (below; end_y is the window's cursor right after the table).
+  struct FillTable {
+    std::vector<float> least;
+    std::vector<float> drawn;
+    float head_h = 0.0f, row_h = 0.0f;
+    float below = 0.0f, end_y = 0.0f;
+  };
+  std::unordered_map<unsigned int, FillTable> m_fillTables;
+  unsigned int m_lastFillTable = 0; // the last filling table drawn in m_lastFillWindow
+  void *m_lastFillWindow = nullptr; // an ImGuiWindow*
+  int m_lastFitRows = -1;           // grid_fit_rows(): the last grid's
   // Whether the next widget is a cell of a horizontal row with no col_widths (its cells side by
   // side): a slider there leaves the cells after it their room.
   bool in_flow_row() const { return !m_grids.empty() && m_grids.back().flow; }
@@ -425,11 +462,13 @@ private:
   bool m_haveColumns = false;
   std::vector<float> m_lastGridColumns;
 
-  // Windows that came with no place of their own (no authored pos, nothing persisted) flow down
-  // the left of the viewport, one under another, in columns. Each window id maps to where it was
-  // put last frame; one the user drags elsewhere leaves the flow. The cursor restarts each frame.
-  // The windows that stand where they are (authored, persisted or moved) are in the flow's way, as
-  // last frame drew them: a flowing window goes below one it would cover.
+  // Windows that came with no place of their own (no authored pos, nothing persisted) are placed
+  // down the left of the viewport, one under another, in columns: once, when they open. Each window
+  // id maps to where it was put last frame, until it is placed measured (its second frame); then it
+  // leaves the flow and stays where it is, as any other window does. One the user drags before that
+  // leaves it too. The cursor restarts each frame. The windows that stand where they are (every
+  // window not being placed) are in the flow's way, as last frame drew them: a window being placed
+  // goes below one it would cover.
   struct FlowSpot {
     float x = -1.0f, y = -1.0f;
     unsigned int window = 0; // its ImGuiID, to tell it from the windows in the flow's way
@@ -466,6 +505,22 @@ private:
   bool m_relayout = false;
   std::unordered_set<std::string> m_relaid;
   std::unordered_set<std::string> m_relaidGrids; // ... and grids: their authored sizes again
+  // §5.8 windows that fit their content which the user has resized by an edge or the corner
+  // (fit_grips): the size is theirs from then on, as FTXUI's and tvision's are, until a double
+  // click on the corner fits the window again, or a new document (reset_layout).
+  std::unordered_set<std::string> m_userSized;
+  // The drag of one of those grips: the grip's ImGui id, its window, the window's size and the
+  // pointer where it began, and which way it resizes (1 or 0 on each axis).
+  struct FitDrag {
+    unsigned int grip = 0;
+    std::string window;
+    float w0 = 0.0f, h0 = 0.0f, x0 = 0.0f, y0 = 0.0f;
+    float ax = 0.0f, ay = 0.0f;
+  };
+  FitDrag m_fitDrag;
+  // After Begin, for a window that fits its content: its right edge, bottom edge and bottom-right
+  // corner, which ImGui gives such a window none of (an AlwaysAutoResize window has no resize).
+  void fit_grips(const std::string &id);
   int m_resetFrame = -1; // the frame reset_layout() came before: nothing is in the flow's way yet
 
   // Host-registered raw-ImGui draw fns for custom widget types (register_widget).

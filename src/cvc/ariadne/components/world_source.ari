@@ -84,6 +84,7 @@ units:
             bind: "{world}.file"
             tooltip: "a city bundle: a directory, a file, or a package URI (cvcpkg://...)"
           - button: Load
+            default: true # Enter in Bundle loads it
             on: (data-load "{data}" (state-get "{world}.file") "{as}")
             enabled_when: (!= (state-get "{world}.file") "")
             tooltip: "load that bundle as the data world; the world changes once it is ready"

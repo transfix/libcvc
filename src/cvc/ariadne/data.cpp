@@ -497,6 +497,10 @@ void decode_city_bundle(DataDecode &d) {
   gen("version").value(city.generator.version);
   gen("seed").value(std::to_string(city.generator.seed));
   gen("params").value(city.generator.params);
+  // The world by its identity (WORLD_IDENTITY.md section 6), "" for a bundle without.
+  gen("spec").value(city.generator.spec);
+  gen("id").value(city.generator.id);
+  gen("digest").value(city.generator.digest);
   // The aerial image, decoded here off the frame thread: the scene drapes it over the terrain.
   cvc::state &satellite = d.out("satellite");
   satellite.value(std::string());
