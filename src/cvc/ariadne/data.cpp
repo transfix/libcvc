@@ -1080,13 +1080,15 @@ std::string slug(const std::string &uri) {
 }
 
 std::string canonical_request(const DataSpec &spec) {
-  if (!spec.generate.empty()) // a made dataset: named by its uri when it has one, else its params
+  const std::string sandbox = spec.sandbox.empty() ? std::string() : "\nsandbox " + spec.sandbox;
+  // A made dataset: named by its uri when it has one, else its params; and by the directory its
+  // generator resolves their relative paths in, so callers in two directories get one each.
+  if (!spec.generate.empty())
     return "generate\n" + spec.generate + "\n" + (spec.uri.empty() ? spec.params : spec.uri) +
-           "\n" + spec.as;
+           "\n" + spec.as + "\nbase " + spec.base + sandbox;
   const Uri u = parse_uri(spec.uri);
   const std::string source = u.scheme == "file" ? resolve_file_path(u.path, spec.base) : spec.uri;
-  return source + "\n" + cvc::archive::safe_path(spec.path) + "\n" + spec.as +
-         (spec.sandbox.empty() ? std::string() : "\nsandbox " + spec.sandbox);
+  return source + "\n" + cvc::archive::safe_path(spec.path) + "\n" + spec.as + sandbox;
 }
 
 } // namespace
