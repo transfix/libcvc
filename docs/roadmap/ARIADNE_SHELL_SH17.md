@@ -1832,7 +1832,7 @@ target, the shell's setting. This was read from the code, not tested. Out of pro
 refused: the child holds the hole as a plain node, and the gate refuses a write on a read-only
 hole. It is recorded in the libcvc workstream.
 
-### 5.4 As built in SH17f
+### 5.5 As built in SH17f
 
 SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as section 6 left them
 (#1767 changed none of them), and adds one field to `restore_env`.
@@ -1878,7 +1878,10 @@ SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as sec
    resident with its channel, body and functions; a started program with the id its end is
    reported under, whose `done` the link's pending table now holds; or a child). The family stays
    frozen in the shell (`sent`). An action started under the application meanwhile is held, and its
-   resident is neither restarted nor woken (`move_holds`).
+   resident is neither restarted nor woken (`move_holds`). Until the move finishes, the new
+   process's replica is the move's (`MoveOut::replica`), not the slot's. Each frame
+   `feed_move_replica` lends it to the slot for one `feed_replica`, so whatever that function gives
+   a replica (the holes, 5.4's links, the world's keys) reaches it as it reaches a slot's.
 4. **Restored** in the child: `restore_family(..., family_pids::keep)`, each member in a context
    its program host builds for the member's scope, as a started program's (MC.7), charged to that
    scope's frame account (`restore_env::account`, which `restore_with` and `restore_family` now
@@ -1934,6 +1937,14 @@ covers a post from the host and a send from one of the shell's programs.
   groups first.
 - Of the controls the router forwards for a moved pid, only a kill reaches the process: the
   protocol has no pause, resume, signal or priority for one pid, so the forwarder refuses those.
+- SH17d's decode route. A moved application keeps its data as the shell decoded it, and a data
+  entry it opens after the move gets no decode route in its process. SH17d wires it once SH17d-3
+  and this have landed:
+  - The hook goes in `finish_move`, after the slot takes the process, replica and link and is
+    marked as its own process, and before `thaw`: bind the mount's data through the process's
+    decode route, as `bind_mount_data` does for a slot that started in its own process.
+  - Before that, in the sent phase, per-replica work keyed by `slot.replica` in `pump_sandboxes`
+    does not reach the move's replica. Work added to `feed_replica` does.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 
