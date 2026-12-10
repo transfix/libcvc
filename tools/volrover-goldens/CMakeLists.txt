@@ -13,7 +13,8 @@ if(NOT EXISTS "${VOLROVER_DIR}/src/Segmentation/GenSeg/segment.cpp" AND
    NOT EXISTS "${VOLROVER_DIR}/src/ContourTiler/tiler.cpp" AND
    NOT EXISTS "${VOLROVER_DIR}/src/PocketTunnel/pocket_tunnel.cpp" AND
    NOT EXISTS "${VOLROVER_DIR}/src/TightCocone/tight_cocone.cpp" AND
-   NOT EXISTS "${VOLROVER_DIR}/src/Curation/curat.cpp")
+   NOT EXISTS "${VOLROVER_DIR}/src/Curation/curat.cpp" AND
+   NOT EXISTS "${VOLROVER_DIR}/src/HLevelSet/HLevelSet_Recon2.cpp")
   message(FATAL_ERROR "VOLROVER_DIR (${VOLROVER_DIR}) is not a volrover checkout with a library "
                       "this directory builds")
 endif()
@@ -548,5 +549,22 @@ if(EXISTS "${VOLROVER_DIR}/src/Curation/curat.cpp")
     message(STATUS "volrover-goldens: Curation with CGAL ${CGAL_VERSION}")
   else()
     message(STATUS "volrover-goldens: no CGAL or Boost, so no Curation")
+  endif()
+endif()
+
+# HLevelSet (src/HLevelSet/HLevelSet_Recon2.cpp), the points method of VolumeRover2's Tools > HLS
+# Surface and MMHLS's, as it is: hls_driver.cpp stands in for the dialog (CVCMainWindow.cpp). Its
+# own shim directory (shim-hls: a VolMagick Volume it fills, boost::tuple as std::tuple) comes
+# first, so the other targets keep shim/VolMagick and the real Boost. No floating-point
+# contraction, as cvc::hls_surface's sources are built (src/cvc/CMakeLists.txt), so the two make
+# the same sums.
+if(EXISTS "${VOLROVER_DIR}/src/HLevelSet/HLevelSet_Recon2.cpp")
+  add_executable(hls_legacy hls_driver.cpp ${VOLROVER_DIR}/src/HLevelSet/HLevelSet_Recon2.cpp)
+  volrover_legacy(hls_legacy)
+  target_include_directories(hls_legacy BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shim-hls)
+  if(MSVC)
+    target_compile_options(hls_legacy PRIVATE /fp:precise)
+  else()
+    target_compile_options(hls_legacy PRIVATE -ffp-contract=off)
   endif()
 endif()

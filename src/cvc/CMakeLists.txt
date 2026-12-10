@@ -210,6 +210,9 @@ set(INCLUDE_FILES
   ../../inc/cvc/volume/segmentation_params.h
   ../../inc/cvc/volume/gradient_vector_diffusion.h
   ../../inc/cvc/volume/gradient_vector_diffusion_params.h
+  ../../inc/cvc/volume/hls_surface.h
+  ../../inc/cvc/volume/hls_surface_params.h
+  ../../inc/cvc/volume/hls_surface_intrinsics.h
   ../../inc/cvc/volume/seed_generators.h
   ../../inc/cvc/volume/seed_generators_params.h
   ../../inc/cvc/volume/segmentation_intrinsics.h
@@ -421,6 +424,10 @@ set(SOURCE_FILES
   volume/segmentation/seed_generators.cpp
   volume/segmentation/segmentation.cpp
   volume/gradient_vector_diffusion.cpp
+  volume/hls/hls_surface.cpp
+  volume/hls/points_kernels.cpp
+  volume/hls/ses_kernels.cpp
+  volume/hls/hls_surface_intrinsics.cpp
   volume/segmentation/segmentation_intrinsics.cpp
   volume/volume_filter.cpp
   volume/volume_filter_intrinsics.cpp
@@ -932,6 +939,20 @@ if(NOT MSVC)
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 else()
   set_source_files_properties(${_cvc_filter_exact_sources}
+                              PROPERTIES COMPILE_OPTIONS "/fp:precise")
+endif()
+
+# The HLS surface (volume/hls/, docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md V4) keeps HLevelSet's
+# float expressions, and its flow tests float thresholds (the narrow band, the shell's distance):
+# a contracted multiply-add would move a voxel across one, so it is built without contraction, as
+# tools/volrover-goldens and tools/texmol-goldens build the legacy code.
+set(_cvc_hls_exact_sources volume/hls/hls_surface.cpp volume/hls/points_kernels.cpp
+                           volume/hls/ses_kernels.cpp)
+if(NOT MSVC)
+  set_source_files_properties(${_cvc_hls_exact_sources}
+                              PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+else()
+  set_source_files_properties(${_cvc_hls_exact_sources}
                               PROPERTIES COMPILE_OPTIONS "/fp:precise")
 endif()
 

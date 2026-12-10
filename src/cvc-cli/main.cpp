@@ -90,6 +90,8 @@
 #include <cvc/utility/algorithm.h>
 #include <cvc/utility/utility.h>
 #include <cvc/volume/dicom.h>
+#include <cvc/volume/hls_surface.h>
+#include <cvc/volume/hls_surface_params.h>
 #include <cvc/volume/mat_file.h>
 #include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
@@ -939,6 +941,96 @@ static int cmd_cocone(cvc::app &app, int argc, char **argv) {
   std::cout << "Wrote " << r.surface.num_tris() << " triangles over " << r.surface.num_points()
             << " of " << r.points << " points to " << output << " (" << r.inside_cells << " of "
             << r.cells << " Delaunay cells inside)\n";
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// cvc hls: cvc::hls_surface (cvc/volume/hls_surface.h), the HLevelSet port
+// ---------------------------------------------------------------------------
+
+// VolumeRover2's HLS Surface had a dialog, TexMol's T2 a menu item and MMHLS a command line of its
+// own (its multi-domain scheme, here --scheme multi_domain), so there are no legacy flags to take.
+// A molecule's file, read with the read flags (defined with the molecule commands below).
+static cvc::mol::molecule read_molecule_arg(cvc::app &app, const po::variables_map &vm,
+                                            const char *cmd);
+
+static int cmd_hls(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc hls - a higher-order level set's field through a point cloud or a molecule's atoms "
+      "(cvc::hls_surface; the HLevelSet port, VolumeRover2's Tools > HLS Surface and TexMol's "
+      "T2)\n\n"
+      "Writes the level-set function as a volume, larger outside; its isosurface at the printed "
+      "isovalue is the surface (cvc iso OUTPUT surface.off --isovalue X draws it). Points: the "
+      "Xu-Li method, --edge-length their spacing; atoms: each atom's Gaussian at its radius, "
+      "TexMol's SES, --dim the grid's size. --source auto reads a molecule file (PDB, PQR, XYZR) "
+      "as atoms and anything else, a .pts included, as points.\n\n"
+      "Examples:\n"
+      "  cvc hls scan.off scan_hls.rawiv --iterations 2 --edge-length 0.8 --max-dim 64\n"
+      "  cvc hls 1grl.pdb 1grl_hls.rawiv --dim 64 --iterations 2\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input geometry (its points) or molecule (its atoms)")(
+      "output,o", po::value<std::string>()->required(),
+      "output volume")("source", po::value<std::string>()->default_value("auto"),
+                       "auto, points or atoms: how the input is read")(
+      "seconds", po::value<double>()->default_value(0.0),
+      "report progress every this many seconds (0: never)");
+  cvc::add_param_options<cvc::hls_surface_params>(desc);
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::hls_surface_params> pr =
+      cvc::params_from_options<cvc::hls_surface_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc hls: " + pr.message());
+
+  const std::string input = vm["input"].as<std::string>();
+  const std::string output = vm["output"].as<std::string>();
+  std::string source = vm["source"].as<std::string>();
+  if (source == "auto") {
+    std::string ext = std::filesystem::path(input).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return char(std::tolower(c)); });
+    const std::vector<std::string> mol_exts = cvc::mol::molecule_read_extensions(app);
+    const bool molecule =
+        ext != ".pts" && std::find(mol_exts.begin(), mol_exts.end(), ext) != mol_exts.end();
+    source = molecule ? "atoms" : "points";
+  }
+  if (source != "points" && source != "atoms")
+    throw std::runtime_error("cvc hls: --source is auto, points or atoms, not '" + source + "'");
+
+  // The stepper, so a long run can report its progress.
+  std::unique_ptr<cvc::hls_surface_stepper> stepper;
+  if (source == "atoms") {
+    stepper = std::make_unique<cvc::hls_surface_stepper>(app, read_molecule_arg(app, vm, "hls"),
+                                                         pr.value);
+  } else {
+    cvc::geometry in(app, input);
+    if (in.num_points() == 0)
+      throw std::runtime_error("cvc hls: " + input + " has no points");
+    stepper = std::make_unique<cvc::hls_surface_stepper>(app, in, pr.value);
+  }
+  const double every = vm["seconds"].as<double>();
+  auto last = std::chrono::steady_clock::now();
+  while (!stepper->step(4096)) {
+    if (every > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= every) {
+      std::cerr << "cvc hls: " << stepper->status() << "\n";
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  cvc::hls_surface_result r = stepper->take();
+  r.field.write(output);
+  std::cout << "Wrote a " << r.field.XDim() << "x" << r.field.YDim() << "x" << r.field.ZDim()
+            << " level-set field of " << r.inputs << " " << cvc::to_string(r.source) << " ("
+            << r.iterations << " iterations) to " << output << "; its surface is at isovalue "
+            << std::setprecision(9) << r.isovalue << "\n";
   return 0;
 }
 
@@ -5017,6 +5109,7 @@ static const command_entry commands[] = {
 #endif
   {"tile",           "Geometry",        "surfaces between a contour stack's slices",      cmd_tile},
   {"cocone",         "Geometry",        "watertight surface through a point cloud",       cmd_cocone},
+  {"hls",            "Geometry",        "level-set field through points or a molecule's atoms", cmd_hls},
   {"pockets",        "Geometry",        "pockets, tunnels and voids of a surface",        cmd_pockets},
   {"curate",         "Geometry",        "fill a surface's small pockets and tunnels",     cmd_curate},
   {"secondary",      "Geometry",        "helices and sheets of a map's isosurface",       cmd_secondary},

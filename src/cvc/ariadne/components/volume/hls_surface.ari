@@ -1,0 +1,166 @@
+# hls_surface.ari — a REUSABLE Ariadne component: a higher-order level set surface as a volume
+# (cvc::hls_surface, the HLevelSet port; docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §2.4, V4).
+# VolumeRover2's Tools > HLS Surface, and TexMol's HLS molecular surface (its T2).
+#
+# It views data the app put on the state tree and never loads a file: opening one is the app's job
+# (a `data:` entry). The input is a dataset's geometry (only its points are read: a point cloud, or
+# a mesh's vertices; Xu and Li's method, as VolumeRover2's dialog ran it) or its molecule (a
+# cvc::mol::molecule, every atom at its radius; TexMol's method). Run starts hls.surface-start on
+# it, a sliced job beside the frame (on single-threaded wasm too), its progress in the window; Stop
+# ends it at its next step. When the job is done, (hls-surface-step) puts the level-set function on
+# the same tree as a new volume, the output `hls` of the result dataset (data-put), beside the
+# input, which stays as it was. Each run replaces it (the dataset's rev goes up, so every node
+# viewing it redraws).
+#
+# The surface is the volume's isosurface at JOB.info.isovalue, the field larger outside: -1.4 for
+# atoms (TexMol's level, the water probe's radius), and for points a level in [0, 1] that each run
+# finds. A volren draws it:
+#     - node: hls
+#       type: volren
+#       source: { data: mol, item: hls }      # drawn once the first run is done
+#       volren:
+#         distance_field: true
+#         isosurfaces: [{ value: -1.4, color: [0.85, 0.82, 0.88], opacity: 1.0 }]
+# (for points, the transfer_function component's isocontour bar places it at the run's isovalue).
+#
+# The parameters are hls_surface_params' (cvc/volume/hls_surface_params.h), under <job>.params.*,
+# in PP1's generated panel (cvc://components/params/hls_surface_panel.ari), seeded from the op's
+# table (params.defaults "hls.surface") the first time. Iterations is the flow's steps for both
+# inputs; Edge length, Max dim, Scheme, Box, Dims and Volrover quirks are the points'; Dim and
+# Weight the atoms'.
+#
+# Import the file for its unit and its functions:
+#   hls_surface   the window
+#       args: source (points)   the dataset holding the input (data.<source>)
+#             item (geometry)   its output with the points, or `molecule` for a molecule's atoms
+#             result (points)   the dataset the volume goes in, as its output `hls`
+#             job (hls_surface)  the state prefix of the job's keys: busy, status, progress,
+#                               phase, pid, result (cvc/core/job_keys.h), params.*, info.*
+#             title (HLS Surface), id (hls_surface)
+#   (hls-surface-step JOB RESULT)   call from on_tick: seeds JOB.params once, and once a run is
+#                               done puts its volume in the dataset RESULT and its numbers under
+#                               JOB.info.{isovalue, source, inputs, iterations, dims, min, max,
+#                               offset, band, time}
+#   (hls-surface-run JOB SOURCE ITEM)   the Run button: starts a run on data.SOURCE.ITEM with
+#                               JOB.params; returns the task's pid
+#   (hls-surface-defaults JOB)  the Defaults button: the table's defaults back in JOB.params
+#
+# Use it:
+#     import: cvc://components/volume/hls_surface.ari
+#     data:
+#       mol: 1grl.pdb
+#     on_tick: (hls-surface-step "hls_surface" "mol")
+#     windows:
+#       - include: hls_surface
+#         args: { source: mol, item: molecule, result: mol }
+#     scene:
+#       nodes:
+#         - node: hls
+#           type: volren
+#           source: { data: mol, item: hls }
+#           volren: { distance_field: true, isosurfaces: [{ value: -1.4 }] }
+
+import: cvc://components/params/hls_surface_panel.ari
+
+functions: |
+  ; The table's fields, in its order (hls_surface_params).
+  (defun hls-surface-fields ()
+    (list "iterations" "edge_length" "max_dim" "scheme" "box" "dims" "volrover_quirks" "dim"
+          "weight"))
+  ; The table's defaults in JOB.params.*: a bool as 1 or 0, a list as [a, b], a name (the scheme)
+  ; as it is, a number as its shortest text.
+  (defun hls-surface-text (k v)
+    (if (= k "volrover_quirks")
+      (if v "1" "0")
+      (if (is-list v)
+        (begin
+          (set s "")
+          (for e v (set s (if (= s "") (str e) (str-concat s ", " (str e)))))
+          (str-concat "[" s "]"))
+        (if (is-string v) v (str v)))))
+  (defun hls-surface-defaults (job)
+    (set d (params.defaults "hls.surface"))
+    (for k (hls-surface-fields)
+      (state-set (str-concat job ".params." k) (hls-surface-text k (get-attr d k)))))
+  ; JOB.params.* seeded from the table the first time.
+  (defun hls-surface-seed (job)
+    (set v (state-get (str-concat job ".params.iterations")))
+    (if (or (is-null v) (= v "")) (hls-surface-defaults job) #f))
+  ; Start a run on data.SOURCE.ITEM with JOB.params: its keys under JOB, its pid returned.
+  (defun hls-surface-run (job source item)
+    (hls-surface-seed job)
+    (set p (dict))
+    (for k (hls-surface-fields)
+      (set-attr p k (state-get (str-concat job ".params." k))))
+    (hls.surface-start (str-concat "data." source "." item) p job))
+  ; From on_tick: once the run JOB last started is done, its volume as RESULT's output `hls` and
+  ; its numbers under JOB.info.*. JOB.stored names the last run taken in.
+  (defun hls-surface-step (job result)
+    (hls-surface-seed job)
+    (set pid (state-get (str-concat job ".pid")))
+    (if (and (not (is-null pid)) (!= pid "")
+             (= (state-get (str-concat job ".busy")) "0")
+             (!= pid (state-get (str-concat job ".stored"))))
+      (begin
+        (state-set (str-concat job ".stored") pid)
+        (set r (state-data-get (str-concat job ".result")))
+        (if r
+          (begin
+            (data-put result "hls" (get-attr r "volume"))
+            (state-set (str-concat job ".info.source") (get-attr r "source"))
+            (for k (list "isovalue" "inputs" "iterations" "min" "max" "offset" "band" "time")
+              (state-set (str-concat job ".info." k) (str (get-attr r k))))
+            (set n (get-attr r "dims"))
+            (state-set (str-concat job ".info.dims")
+                       (str-concat (str (nth n 0)) " x " (str (nth n 1)) " x " (str (nth n 2)))))
+          #f))
+      #f))
+
+units:
+  hls_surface:
+    args: { source: points, item: geometry, result: points, job: hls_surface, title: HLS Surface, id: hls_surface }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - text: "input"
+        bind: data.{source}.status
+        tooltip: "the dataset the points or atoms come from (data.{source}.{item}): ready once the app has it"
+      - text: "status"
+        bind: "{job}.status"
+      - progress: progress
+        bind: "{job}.progress"
+        hi: 100
+        overlay: "{job}.phase"
+      - text: "read"
+        bind: "{job}.info.source"
+        tooltip: "points (Xu and Li's method, VolumeRover2's) or atoms (TexMol's)"
+      - text: "inputs"
+        bind: "{job}.info.inputs"
+        tooltip: "the points or atoms read"
+      - text: "grid"
+        bind: "{job}.info.dims"
+        tooltip: "the volume's points along x, y and z"
+      - text: "isovalue"
+        bind: "{job}.info.isovalue"
+        tooltip: "the surface's level in the volume, the field larger outside"
+      - text: "range"
+        bind: "{job}.info.min"
+        tooltip: "the volume's least value; its greatest is {job}.info.max"
+      - separator
+      - include: hls_surface_params
+        args: { keys: "{job}.params" }
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - button: Run
+            on: (hls-surface-run "{job}" "{source}" "{item}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the level-set function of the points or atoms, with these parameters, as a job beside the frame"
+          - button: Stop
+            on: (job.cancel (int (state-get "{job}.pid")))
+            enabled_when: (= (state-get "{job}.stoppable") "1")
+            tooltip: "end the run at its next step; the volume from the last run stays"
+          - button: Defaults
+            on: (hls-surface-defaults "{job}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the parameters' defaults (VolumeRover2's dialog's for points, TexMol's for atoms)"

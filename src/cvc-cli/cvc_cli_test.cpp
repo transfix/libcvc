@@ -43,6 +43,7 @@
 #include <cvc/ph/se2_train.h>
 #include <cvc/physics/scrub_plant.h>
 #include <cvc/state/state.h>
+#include <cvc/volume/hls_surface.h>
 #include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
@@ -3249,6 +3250,91 @@ TEST_F(CvcCliTest, CoconeOfAPlaneFails) {
   auto bad = cvc("cocone \"" + in + "\" -o \"" + path("p.off") + "\" --cocone-phi 5");
   EXPECT_NE(0, bad.exit_code);
   EXPECT_NE(std::string::npos, bad.output.find("cocone_phi")) << bad.output;
+}
+
+// ===========================================================================
+// cvc hls (the HLevelSet port, V4)
+// ===========================================================================
+
+// A jittered Fibonacci sample of a sphere of radius 5, as an OFF file of points (no faces).
+static void write_sphere_points_off(const std::string &file, int n = 500) {
+  const double golden = 3.14159265358979323846 * (3.0 - std::sqrt(5.0));
+  std::ofstream f(file);
+  f << "OFF\n" << n << " 0 0\n";
+  f.precision(17);
+  for (int i = 0; i < n; ++i) {
+    const double z = 1.0 - 2.0 * (i + 0.5) / n, w = std::sqrt(1.0 - z * z);
+    const double ph = i * golden, j = 0.01 * std::sin(7.0 * i);
+    f << 5 * (w * std::cos(ph) + j) << " " << 5 * (w * std::sin(ph) - j) << " " << 5 * (z + j)
+      << "\n";
+  }
+}
+
+TEST_F(CvcCliTest, HlsHelp) {
+  auto r = cvc("hls --help");
+  EXPECT_EQ(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("--edge-length"));
+  EXPECT_NE(std::string::npos, r.output.find("--max-dim"));
+  EXPECT_NE(std::string::npos, r.output.find("--weight"));
+  EXPECT_NE(std::string::npos, r.output.find("--source"));
+}
+
+TEST_F(CvcCliTest, HlsOfASphereOfPoints) {
+  const std::string in = path("sphere.off"), out = path("sphere_hls.rawiv");
+  write_sphere_points_off(in);
+  auto r = cvc("hls \"" + in + "\" \"" + out + "\" --max-dim 24 --edge-length 0.8");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("level-set field of 500 points (1 iterations)"))
+      << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("its surface is at isovalue ")) << r.output;
+  // The field reads back: the one-shot's, on the same points, value for value.
+  cvc::app app;
+  const cvc::volume v(app, out);
+  cvc::geometry g(app, in);
+  cvc::hls_surface_params p;
+  p.max_dim = 24;
+  p.edge_length = 0.8;
+  const cvc::hls_surface_result want = cvc::hls_surface(app, g, p);
+  ASSERT_EQ(v.XDim(), want.field.XDim());
+  ASSERT_EQ(v.YDim(), want.field.YDim());
+  ASSERT_EQ(v.ZDim(), want.field.ZDim());
+  ASSERT_EQ(v.voxelType(), cvc::Float);
+  const auto *got = reinterpret_cast<const float *>(*v);
+  const auto *exp = reinterpret_cast<const float *>(*want.field);
+  std::size_t differ = 0;
+  for (std::size_t i = 0, n = std::size_t(v.XDim()) * v.YDim() * v.ZDim(); i < n; ++i)
+    differ += got[i] != exp[i];
+  EXPECT_EQ(differ, 0u);
+}
+
+TEST_F(CvcCliTest, HlsOfAMoleculesAtoms) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  auto r = cvc("hls \"" + in + "\" \"" + path("pep_hls.rawiv") + "\" --dim 16 --iterations 1");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("16x16x16 level-set field of 12 atoms")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("isovalue -1.4")) << r.output;
+  auto bad = cvc("hls \"" + in + "\" \"" + path("b.rawiv") + "\" --source nope");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("--source is auto, points or atoms")) << bad.output;
+}
+
+TEST_F(CvcCliTest, HlsBadInputFails) {
+  const std::string in = path("sphere.off");
+  write_sphere_points_off(in);
+  auto bad = cvc("hls \"" + in + "\" \"" + path("b.rawiv") + "\" --max-dim 5");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("max_dim")) << bad.output;
+  const std::string flat = path("ring.off");
+  {
+    std::ofstream f(flat);
+    f << "OFF\n40 0 0\n";
+    for (int i = 0; i < 40; ++i)
+      f << std::cos(i * 0.157) << " " << std::sin(i * 0.157) << " 0\n";
+  }
+  auto thin = cvc("hls \"" + flat + "\" \"" + path("t.rawiv") + "\"");
+  EXPECT_NE(0, thin.exit_code);
+  EXPECT_NE(std::string::npos, thin.output.find("the points")) << thin.output;
 }
 
 // ===========================================================================

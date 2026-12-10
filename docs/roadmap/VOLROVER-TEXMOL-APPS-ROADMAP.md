@@ -1,11 +1,13 @@
 # VolumeRover and TexMol as Ariadne Applications — Roadmap (sketch)
 
-**Status:** 2026-12-02. Joe accepted every §9 recommendation, then moved PEDetection from "left
+**Status:** 2026-12-09. Joe accepted every §9 recommendation, then moved PEDetection from "left
 behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b were built in parallel sessions, and all five
 have merged: PP1 (#1620), V1 (#1625), M0b (#1622), V0 (#1621) and CC1 (#1619). CC1 (§4.2, ARIADNE.md
 §6.5) came with §7.6's fixes, and lists PP1's `params/` as a collection, V1's `tight_cocone` in
 `mesh/` and V0's `volume_filters` in `volume/`. V11a has started, and Joe added per-case FUMPE data
-packages to it (§2.4).
+packages to it (§2.4). V2 (#1757) has merged, and V3 (#1759) is in review. V4, the HLS surface, is
+built in #V4PR: one port for VolumeRover's Tools › HLS Surface and TexMol's T2 HLevelSet, which V5
+can start on.
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
 in volrover and texmol that we havent ported, then we need new versions of both volrover and texmol
@@ -162,7 +164,7 @@ SecondaryStructures.
 | TightCocone | A watertight surface from a point cloud (Tight Cocone, optionally Robust Cocone); also boundary points from a volume | about 825 unique, plus 3.3k cocone copies and 1.7k of GVF / segmentation code | UT LGPL-2.1, all 21 files | CGAL Delaunay_triangulation_3 (GPL); Boost | Tools › Tight Cocone | The core, with no public API and no surface extraction |
 | Curation | Tight Cocone, then pockets and tunnels by stable manifolds, then all but N filled | about 4.4k, plus cocone copies | UT LGPL-2.1, all 29 files | As TightCocone | Tools › Surface Curation | Yes (V2, transfix/libcvc#1757): `cvc::surface_curation`, on the stable manifolds it shares with PocketTunnel |
 | SuperSecondaryStructures | Tight Cocone, then the inside cells split into stable-manifold segments; the N largest kept | about 2.6k, plus cocone copies | UT LGPL on 2 files, none on 22 | As TightCocone | Tools › SuperSecondary Structures | No |
-| HLevelSet | A cubic B-spline level-set surface from points (Xu–Li), and atoms' SES, as a volume | 10,755 compiled | UT LGPL-2.1 | VolMagick, Boost | Tools › HLS Surface | No (TexMol's T2 plans it as `mol.hls`) |
+| HLevelSet | A cubic B-spline level-set surface from points (Xu–Li), and atoms' SES, as a volume | 10,755 compiled | UT LGPL-2.1 | VolMagick, Boost | Tools › HLS Surface | Yes (V4, transfix/libcvc#V4PR): `cvc::hls_surface`, points and atoms; TexMol's T2 `mol.hls` |
 | MMHLS | Multi-domain meshes with gaps: per-label HLS volumes, partition surfaces, non-intersecting meshes | about 6.8k (plus 2k of case tables) | LGPL-2.1 on 19 files, none on 9 | HLevelSet, FastContouring, Qt | MMHLS › GenerateRawV, GenerateMesh | Part: `cvc::class_surfaces` (no HLS, no gaps) |
 | MSLevelSet, HigherOrderSegmentation, MultiphaseSegmentation | Mumford–Shah (Chan–Vese) level-set segmentation: two-phase, with higher-order terms, and multiphase (n functions, 2^n phases); one inheritance chain | 1,623 + 1,791 + 1,270 | LGPL-2.1, © Technical University of Denmark | CUDA only (legacy cutil, texture references) | MSLevelSet, HOLevelSet and MultiPhase Segmentation | No |
 | SegCapsid, SegMonomer, SegSubunit | Virus maps: capsid layers from icosahedral symmetry, monomers, subunits by local symmetry | 8.7k + 3.8k + 11.7k | The CVC "LGPL" notice with a commercial-licence clause and no version; some Xcode "All rights reserved" stubs | XmlRpc++ for parameters | Tools › Segment Virus Map | Building blocks: gradient vector diffusion, GenSeg's critical points and fast marching |
@@ -290,8 +292,8 @@ continues from that plan's P11.
     (`supersecondary_structures.cpp:214-216, 332`). The port uses the parameters, and the A/B runs
     with the constants;
   - licence: 22 of its files have no header (§9 item 3).
-- **V4 HLS surface (M).** HLevelSet, ported once for VolumeRover's HLS Surface and TexMol's T2
-  (`mol.hls`):
+- **V4 HLS surface (M). Built in transfix/libcvc#V4PR.** HLevelSet, ported once for VolumeRover's
+  HLS Surface and TexMol's T2 (`mol.hls`):
   - the Xu–Li surface from points and the atoms' SES, each a stepper over the narrow band, with the
     iteration count a parameter;
   - the file-scope statics (`HLevelSet_Recon2.cpp:139-143`) go into a context, the 12 MB of stack
@@ -300,6 +302,20 @@ continues from that plan's P11.
     starts from a diff of the two and keeps the superset;
   - VolumeRover2's dialog computes the surface and then discards it (`CVCMainWindow.cpp:2027,
     2056-2072`). In arirov the result is a volume on the state tree, with its isosurface in the view.
+
+  As built: `cvc::hls_surface` (`inc/cvc/volume/hls_surface.h`) takes a geometry's points
+  (volrover's `HLevelSet_Recon2.cpp`, with MMHLS's `multi_domain` scheme for V5) or a molecule's
+  atoms (TexMol's `HLevelSet_SES.cpp`, the newer copy: its grid, iterations and weight are
+  parameters; volrover's fixed-65^3 copy was called by nothing). A stepper, the blocking call and a
+  job; `hls_surface_params` and its panel; `hls.surface` and `mol.hls` with `-async` and `-start`;
+  `cvc hls`; `pycvc.hls_surface` and its job; and `cvc://components/volume/hls_surface.ari`, which
+  puts the volume beside its input with `data-put` for a volren's isosurface (demo
+  `hls_surface.ari`, 1GRL). The A/B is bit for bit with MSVC on four point clouds (both schemes) and
+  on 1GRL's atoms (tools/volrover-goldens, tools/texmol-goldens); other libms are held to 1e-4
+  (wasm's `pow` moves the sphere's field 1.8e-5). The legacy points method wrote its shell list past
+  its output array and its prefilter read past the distance array where the grid's x and z sizes
+  differ; the port bounds each axis by its own size, and keeps the legacy bounds behind
+  `volrover_quirks` for the A/B.
 - **V5 Multi-domain meshes (M),** MMHLS on V4 and `cvc::class_surfaces`:
   - a label volume gives per-label HLS volumes, then non-intersecting meshes with a gap;
   - no manifest files and no `.rawiv`-suffix stripping (`generateRawV/main.cpp:192-194`); inputs and
@@ -458,7 +474,7 @@ The TexMol plan's §8 stands; this table is its status on 2026-11-27.
 | T0 decisions | Open | The library list, TexMol#7's relicensing, UT's rulings on `libmol` and `ElementInformation.h` (cyconv's D13) |
 | M0 molecules | Part 1 built (#1427). Part 2 (M0b) built: the molecular scene nodes (#1622), the group tree, torsions, writers, CLI, pycvc, intrinsics and the A/B against TexMol's parser (#1626), and the `mol` collection with its `molecule_view` component (#1624) | Molecular surfaces are T1 part 2's geometry, drawn as any mesh. arimol's view builds on part 2 (§6) |
 | T1 surfaces | Part 1 built (#1428, the blur density). Part 2 (T1b) started, merged with #1626: the hydrophobicity and charge densities, an explicit box and colour (#1636); the solvent-excluded surface's field, SkinRegion2 (#1642); F2D generation (#1643). The molecular surface as a job, with its area and enclosed volume from the contour spectrum (#1743); the skin points (SkinGenerator, AtomPopulator, exact against TexMol), in review | **Part 2:** review. The multilevel blur stays behind: broken in TexMol |
-| T2 SES and pockets | Not started | HLevelSet is V4 here, ported once; Pocket on `cvc::sdf` and `cvc::iso` |
+| T2 SES and pockets | HLevelSet built as V4 (#V4PR): `mol.hls`, `cvc::hls_surface` on a molecule's atoms, bit for bit against TexMol | Pocket on `cvc::sdf` and `cvc::iso`, and `mol/`'s component |
 | T3 docking analysis | Not started | InterfaceStats, MolecularCharacteristics, the shared `cvc::mol` filters (needs T0's rulings) |
 | T4 docking inputs and results | Not started | F2DockClient's parameter structs, `.inp` writers and `.out` parser |
 | T5 tunnels and secondary structure | Cores built (#1439, #1440). T5b built (#1691): `cvc pockets` and `cvc secondary`, `pycvc.pocket_tunnel` and `find_secondary_structures` / `select_secondary_structures`, `pocket-tunnel.compute` and `secondary-structures.compute` / `.select`, mesh_lab's `pocket_tunnel` and `secondary_structures` requests, the components `mesh/pocket_tunnel.ari` and `mesh/secondary_structures.ari`, and the 1GRL demo `protein_features_lab.ari` with its golden, in the gallery as `protein_features_lab_ari`; macOS has its own golden, `protein_features.macos.png` (its arm64 runner finds 30 pockets to llvmpipe's 29) | None |
@@ -471,7 +487,8 @@ The arisrvx stages S0, S1, S2, S3 and S5 are built (ARIADNE_SCRIPTING_HOSTS.md's
 
 This plan adds two things to the TexMol plan:
 - each T phase ends in a component in `mol/` (§1 rule 1), which is arimol's window for it;
-- T2's HLevelSet is V4, shared with arirov.
+- T2's HLevelSet is V4, shared with arirov: built in #V4PR (`mol.hls`, and the
+  `volume/hls_surface` component with a molecule's atoms).
 
 The TexMol plan's open decisions (its §9 items 1, 2, 3, 5 and 6, and T0) stay open there.
 
@@ -819,7 +836,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | V1 Tight Cocone | S–M | §2.4; built in #1625 (the volume path follows) | — |
 | V2 Curation | S | §2.4 | V1 |
 | V3 Super-secondary structures | S | §2.4 | V1, §9 item 3 |
-| V4 HLS surface | M | §2.4; also TexMol's T2 HLevelSet | — |
+| V4 HLS surface | M | §2.4; also TexMol's T2 HLevelSet. *Built* in #V4PR | — |
 | V5 Multi-domain meshes | M | §2.4 | V4, §9 item 3 |
 | V6 Level-set segmentation | L | §2.4, CPU first | — |
 | V7 Virus-map segmentation | L | §2.4 | §9 item 3 |

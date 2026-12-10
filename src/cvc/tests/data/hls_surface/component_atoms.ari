@@ -1,0 +1,21 @@
+# component_atoms.ari — hls_surface_intrinsics_test's document: the hls_surface component
+# (cvc://components/volume/hls_surface.ari) over a molecule the app makes (the test's generator,
+# 1GRL as TexMol read it), its atoms read (item: molecule), its job under `hs`. The test clicks Run
+# once the molecule is ready; on_tick puts the volume in the dataset as its output `hls`.
+
+meta:
+  name: hls surface component test (atoms)
+  min_libcvc: 4.0.0
+
+import:
+  - cvc://components/volume/hls_surface.ari
+
+data:
+  mol:
+    generate: hls_surface_test_molecule
+
+on_tick: (hls-surface-step "hs" "mol")
+
+windows:
+  - include: hls_surface
+    args: { source: mol, item: molecule, result: mol, job: hs, title: Molecular surface }

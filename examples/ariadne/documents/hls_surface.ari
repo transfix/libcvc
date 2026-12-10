@@ -1,0 +1,103 @@
+# hls_surface.ari — a molecule's HLS surface, declared in Ariadne: cvc::hls_surface (the HLevelSet
+# port, docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §2.4, V4; TexMol's T2) through its component,
+# cvc://components/volume/hls_surface.ari.
+#
+# The app holds the molecule: 1GRL (GroEL, 4,186 atoms), a data: entry. The component never loads a
+# file; it views the dataset. When the molecule is ready the document starts a run, as the
+# component's Run button does: each atom's sphere grown by a water probe makes a Gaussian on a grid
+# over the atoms, and the sum flows by a weighted mean curvature flow on its cubic B-spline, a slice
+# at a time on the app's scheduler, so the frame never waits (the bar names the phase and Stop ends
+# it). The level-set function goes back into the dataset as its output `hls`, a volume, and a volren
+# draws its isosurface at -1.4, TexMol's level; each run replaces it. View > Atoms shows the
+# molecule's cartoon inside the surface. No host C++ (docs/ARIADNE.md §5.4).
+#
+# A point set works the same way: give the component a dataset's geometry (item: geometry) and its
+# isovalue, a level in [0, 1] each run finds, is at hls_surface.info.isovalue.
+#
+# Run from the repository root:
+#   arigl run --component-path src/cvc/ariadne examples/ariadne/documents/hls_surface.ari
+
+meta:
+  name: HLS surface (Ariadne + cvc::hls_surface)
+  author: cvc
+  min_libcvc: 4.0.0
+
+requires:
+  - gl.scene                       # a scene renderer realizes the scene: block (arigl; not ari)
+
+import:
+  - cvc://components/volume/hls_surface.ari
+  - cvc://components/stage_lighting.ari
+  - cvc://components/camera_controls.ari
+
+data:
+  grl: ../../data/molecules/1grl.pdb
+
+state:
+  view.atoms: 0
+
+# The first run once the molecule is ready (TexMol's two iterations), the volume into the dataset
+# whenever a run is done, and, once, the main view framed on the molecule.
+on_tick: |
+  (if (and (= (state-get "data.grl.status") "ready") (!= (state-get "lab.started") "1"))
+      (begin (state-set "lab.started" "1")
+             (hls-surface-seed "hls_surface")
+             (state-set "hls_surface.params.iterations" "2")
+             (hls-surface-run "hls_surface" "grl" "molecule"))
+      #f)
+  (hls-surface-step "hls_surface" "grl")
+  (if (and (!= (state-get "lab.framed") "1")
+           (!= (or (state-get "graphics.root.children.protein.info.bounds") "") ""))
+      (begin (state-set "viewers.main.camera.frame"
+                        (state-get "graphics.root.children.protein.info.bounds"))
+             (state-set "lab.framed" "1"))
+      #f)
+
+menubar:
+  - menu: File
+    items:
+      - menu_item: Quit
+        on: quit
+  - menu: View
+    items:
+      - menu_item: Atoms
+        bind: view.atoms
+
+windows:
+  - include: hls_surface
+    args: { source: grl, item: molecule, result: grl, title: HLS molecular surface }
+    pos: [12, 30]
+    size: [380, 620]
+  - include: stage_lighting
+    pos: [960, 470]
+    size: [420, 160]
+  - include: camera_controls
+    pos: [960, 640]
+    size: [420, 120]
+
+scene:
+  chrome: false
+  background: { top: [0.10, 0.12, 0.16], bottom: [0.02, 0.02, 0.03] }
+  nodes:
+    # The surface: the volume's isosurface at TexMol's level, once a run has put it in the dataset.
+    - node: hls
+      type: volren
+      source: { data: grl, item: hls }
+      volren:
+        distance_field: true
+        ambient: 0.3
+        steps: 384
+        isosurfaces:
+          - { value: -1.4, color: [0.72, 0.70, 0.78], opacity: 1.0, shininess: 24 }
+        lights:
+          - { color: [1.0, 1.0, 1.0], direction: [-0.4, -0.3, -0.85] }
+    # The molecule inside it (View > Atoms).
+    - node: protein
+      type: molecule
+      source: { data: grl }
+      style: cartoon
+      color_by: structure
+      visible: view.atoms
+  lights:
+    - rig: three_point
+      key: { intensity: 1.4, azimuth: -38, elevation: 52 }

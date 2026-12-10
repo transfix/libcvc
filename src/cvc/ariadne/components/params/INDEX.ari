@@ -287,6 +287,20 @@ catalog:
     binds: "<prefix>.{keys}.*"
     for: "cvc::tight_cocone_params's widgets with no window: include it in a window"
     args: { keys: "tight_cocone.params" }
+  - component: hls_surface_panel
+    file: hls_surface_panel.ari
+    unit: hls_surface_panel
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::hls_surface_params as a window"
+    args: { keys: "hls_surface.params", title: "HLS surface", id: hls_surface_panel }
+  - component: hls_surface_params
+    file: hls_surface_panel.ari
+    unit: hls_surface_params
+    nodes: []
+    binds: "<prefix>.{keys}.*"
+    for: "cvc::hls_surface_params's widgets with no window: include it in a window"
+    args: { keys: "hls_surface.params" }
   - component: volume_filter_panel
     file: volume_filter_panel.ari
     unit: volume_filter_panel

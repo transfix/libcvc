@@ -9,7 +9,7 @@ declarations printed by `cvc::params_markdown<P>()`, the generator that ships wi
 `cvc::param_table`. They are not written by hand.
 
 **Generated** on 2026-11-27 from transfix/libcvc master at fc507d7e0, `tight_cocone_params`
-on 2026-11-28 with V1, and `surface_curation_params` on 2026-12-06 with V2. Each table is the generator's output exactly; the headings and the "Read
+on 2026-11-28 with V1, `surface_curation_params` on 2026-12-06 with V2, and `hls_surface_params` on 2026-12-09 with V4. Each table is the generator's output exactly; the headings and the "Read
 by" lines are not generated.
 `port_parameters_doc_test` ([`src/cvc/tests/port_parameters_doc_test.cpp`](../src/cvc/tests/port_parameters_doc_test.cpp))
 keeps them current: it checks each `### <struct>` table against `cvc::params_markdown<P>()`, and
@@ -51,6 +51,7 @@ state key take it. An empty string default prints as two backticks.
 | [`material_params`](#material_params) | [`material_classes.h`](../inc/cvc/volume/material_classes.h) | `cvc::classify_materials` and its job, `cvc materials`, `volume.materials`, `pycvc.material_params` |
 | [`tight_cocone_params`](#tight_cocone_params) | [`tight_cocone_params.h`](../inc/cvc/geometry/tight_cocone_params.h) | `cvc::tight_cocone`, `cvc cocone`, `cocone.tight`, `pycvc.tight_cocone_params`, the tight_cocone component's `<job>.params.*` keys ([ARIADNE.md](ARIADNE.md) §6.5) |
 | [`surface_curation_params`](#surface_curation_params) | [`surface_curation_params.h`](../inc/cvc/geometry/surface_curation_params.h) | `cvc::surface_curation` and its job, `cvc curate`, `curation.compute`, `pycvc.surface_curation_params`, mesh_lab's `mesh_ops.curation.*` keys and the curation component's `<job>.params.*` keys ([ARIADNE.md](ARIADNE.md) §6.5) |
+| [`hls_surface_params`](#hls_surface_params) | [`hls_surface_params.h`](../inc/cvc/volume/hls_surface_params.h) | `cvc::hls_surface` and its stepper and job, `cvc hls`, `hls.surface` and `mol.hls`, `pycvc.hls_surface_params`, the hls_surface component's `<job>.params.*` keys ([ARIADNE.md](ARIADNE.md) §6.5) |
 
 The shared types' tables (`contour_read_params`, `contour_component`, `point_class_read_params`,
 `point_class`) are in [PORT_SHARED_TYPES.md](PORT_SHARED_TYPES.md).
@@ -341,3 +342,19 @@ branch, after the rest of this page.
 | `sharp_phi` | number | `2.0943951023931953` | rad | 0 .. 3.141592653589793 | Tight Cocone: facets meeting at more than this dihedral angle make a sharp edge |
 | `flat_phi` | number | `1.0471975511965976` | rad | 0 .. 1.5707963267948966 | Tight Cocone: the normal deviation allowed between cocone neighbours of a flat point |
 | `flatness_ratio` | number | `1.44` |  | 0 .. 1e+300 | Tight Cocone: the squared thinness factor of a flat point |
+
+## HLS surface
+
+### hls_surface_params
+
+| Key | Type | Default | Unit | Range | Description |
+|---|---|---|---|---|---|
+| `iterations` | int | `1` |  | 0 .. 10000 | the flow's time steps, each followed by a re-initialisation (VolumeRover2's Iterations; MMHLS used 3, TexMol 2) |
+| `edge_length` | number | `1` |  | 1e-06 .. 1e+06 | points: their spacing; it sets the grid's padding, the shell 0.9 of it outside the points and the flow's weight |
+| `max_dim` | int | `100` |  | 16 .. 1024 | points, dialog scheme: the grid's points along the cloud's longest side |
+| `scheme` | enum: `dialog`, `multi_domain` | `dialog` |  |  | points: dialog (VolumeRover2's HLS Surface) or multi_domain (MMHLS's per-label volumes, on the given box and dims) |
+| `box` | list of number | `[]` |  |  | points, multi_domain scheme: the grid's box, min x y z then max x y z |
+| `dims` | list of int | `[]` |  |  | points, multi_domain scheme: the grid's points along x, y and z |
+| `volrover_quirks` | bool | `0` |  |  | points: bound the spline prefilter's taps along z by the grid's x size and along x by its z size, as the legacy HLevelSet did |
+| `dim` | int | `64` |  | 8 .. 1024 | atoms: the grid's points along each side of the atoms' padded cube |
+| `weight` | number | `1e-05` |  | 0 .. 1e+06 | atoms: the flow's weight (TexMol's): how far curvature moves the surface where the atoms' Gaussians are flat |
