@@ -242,8 +242,14 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   # conference mode, Alice and Bob, run src/arisrv/tests/stream_arigl.ari at once (relay_pair.py
   # --peer-arg). Both join the room; Alice opens a stream to Bob, which the relay may refuse once
   # while its roster lags the join (the client retries), and sends 2 MiB through Bob's 256 KiB
-  # window; Bob checks the length and the hash. Over gRPC and the WebSocket. relay_pair.py needs
-  # only an interpreter, which a build without ariglx has not looked up (as in src/arisrv).
+  # window; Bob checks the length and the hash. Over gRPC and the WebSocket. Each client has a
+  # device id of its own (CVC_DEVICE_ID): two clients started on one machine share the default one,
+  # and the relay keeps one record, so one username, per device id (client_registry.h). Both would
+  # then show under whichever name was asked for last, and neither would find the other by name.
+  # Each client gives up by itself (the document's 1500 ticks, then --frames 1800: 75 s and 90 s at
+  # snapshot's 20 frames a second), and relay_pair.py stops any still running at 100 s, inside the
+  # ctest's 120, so a failure prints what each wrote. relay_pair.py needs only an interpreter, which
+  # a build without ariglx has not looked up (as in src/arisrv).
   if(TARGET arisrv AND NOT Python3_EXECUTABLE)
     find_package(Python3 QUIET COMPONENTS Interpreter)
   endif()
@@ -263,13 +269,13 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        --relay-arg=127.0.0.1:0 --relay-arg=--media-listen --relay-arg=127.0.0.1:0
                        --relay-arg=--ws-listen --relay-arg=127.0.0.1:0 --client-only
                        "--client-env=CVC_ARIADNE_RELAY={url}" --client-env=CVC_ARIADNE_ROOM=ctest
-                       --client-env=CVC_ARIADNE_NAME=Alice --client-arg=--frames
-                       --client-arg=2400 --client-arg=--png
+                       --client-env=CVC_ARIADNE_NAME=Alice --client-env=CVC_DEVICE_ID=alice-device
+                       --timeout 100 --client-arg=--frames --client-arg=1800 --client-arg=--png
                        "--client-arg=${CMAKE_CURRENT_BINARY_DIR}/stream_arigl_alice_${_scheme}.png"
                        "--client-arg=${_srv_tests}/stream_arigl.ari" --client-arg=--role
                        --client-arg=sender "--client-expect=stream_arigl sender: ok"
-                       --peer-env=CVC_ARIADNE_NAME=Bob --peer-arg=--frames --peer-arg=2400
-                       --peer-arg=--png
+                       --peer-env=CVC_ARIADNE_NAME=Bob --peer-env=CVC_DEVICE_ID=bob-device
+                       --peer-arg=--frames --peer-arg=1800 --peer-arg=--png
                        "--peer-arg=${CMAKE_CURRENT_BINARY_DIR}/stream_arigl_bob_${_scheme}.png"
                        "--peer-arg=${_srv_tests}/stream_arigl.ari" --peer-arg=--role
                        --peer-arg=receiver "--peer-expect=stream_arigl receiver: ok, 2097152 bytes")
