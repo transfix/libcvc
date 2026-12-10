@@ -12,6 +12,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+// HLevelSet_Recon2.cpp calls memcpy without including <cstring>, relying on its headers to bring
+// it in: MSVC's <string> does, libstdc++'s does not.
+#include <cstring>
 #include <string>
 #include <vector>
 
