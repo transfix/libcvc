@@ -232,6 +232,50 @@ TEST(NetPolicyFile, UserLinksLine) {
   }
 }
 
+// docs/roadmap/ARIADNE_SHELL_SH18b.md 8.3: `media-relay URL NAME` names the hub's relay and the
+// credential its ticket request carries; the URL is kept ending in '/'.
+TEST(NetPolicyFile, MediaRelayLine) {
+  {
+    NetPolicy p;
+    std::string why;
+    ASSERT_TRUE(cvc::net::parse_net_policy(
+        "allow https://hub.example\nmedia-relay https://hub.example/media/ txwtf # the hub\n", p,
+        &why, "policy"))
+        << why;
+    EXPECT_EQ(p.media_relay().url, "https://hub.example/media/");
+    EXPECT_EQ(p.media_relay().credential, "txwtf");
+  }
+  {
+    NetPolicy p;
+    std::string why;
+    ASSERT_TRUE(cvc::net::parse_net_policy("media-relay http://127.0.0.1:8411/media txwtf.hub\n", p,
+                                           &why, "policy"))
+        << why;
+    EXPECT_EQ(p.media_relay().url, "http://127.0.0.1:8411/media/") << "kept ending in '/'";
+  }
+  EXPECT_TRUE(NetPolicy().media_relay().empty());
+  struct Case {
+    const char *text, *expect;
+  } cases[] = {
+      {"media-relay https://hub.example/media/\n",
+       "policy:1: media-relay takes a URL and a credential name"},
+      {"media-relay https://hub.example/media/ txwtf extra\n",
+       "policy:1: media-relay takes a URL and a credential name"},
+      {"media-relay ftp://hub.example/media/ txwtf\n", "policy:1: media-relay"},
+      {"media-relay https://hub.example txwtf\n", "needs a path"},
+      {"media-relay https://hub.example/media/?x=1 txwtf\n", "has a query"},
+      {"media-relay https://hub.example/media/ tx/wtf\n", "is not a credential name"},
+      {"media-relay https://a.example/media/ a\nmedia-relay https://b.example/media/ b\n",
+       "policy:2: a second media-relay (one relay per host)"},
+  };
+  for (const Case &c : cases) {
+    NetPolicy p;
+    std::string why;
+    EXPECT_FALSE(cvc::net::parse_net_policy(c.text, p, &why, "policy")) << c.text;
+    EXPECT_NE(why.find(c.expect), std::string::npos) << c.text << ": " << why;
+  }
+}
+
 TEST(NetPolicyFile, LoadsAFile) {
   TempDir dir;
   const fs::path file = dir.path / "net.policy";
