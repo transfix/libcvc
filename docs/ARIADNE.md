@@ -1080,7 +1080,7 @@ notifications  context_menu  main_window  front  contributes
 ```
 
 `state:` is the document's starting values, written just before `init:` runs (§5.3).
-`tests:` is read only by `ari test` (§13). `clock:` is the tray's clock (§5.22).
+`tests:` is read only by `ari test` and `arigl test` (§13). `clock:` is the tray's clock (§5.22).
 `menu_collapse:` says when the menu bar's menus fold into one (§5.23). `notifications:` shows
 the tray's bell or not (§5.24). `assets:` and
 `scenes:` are §5.18's shared meshes and scenes of their own. `context_menu:` adds the document's
@@ -8887,6 +8887,7 @@ arigl snapshot --png out.png [flags] doc.ari [document args...]       # offscree
 arigl snapshot --mp4 out.mp4 --seconds S [flags] doc.ari [...]        # the scene running, recorded
 arigl snapshot --terminal [--ansi] [--png scene.png] doc.ari [...]    # a terminal frame as text
 arigl check    [flags] doc.ari
+arigl test     [--tap] [--timeout S] [flags] doc.ari...              # tests:, offscreen (§13)
 ```
 
 `arigl` registers cvcGL's bundles before it loads a document
@@ -11826,8 +11827,8 @@ exception's traceback:
 AssertionError: assertion failed: one and one (at (assert (= (+ 1 1) 3) "one and one"))
 ```
 
-**The `tests:` block.** A map of test name to program, run by `ari test` and ignored by every
-other host:
+**The `tests:` block.** A map of test name to program, run by `ari test` and `arigl test` and
+ignored by every other host:
 
 ```yaml
 meta: {min_libcvc: 3.7.5}
@@ -11909,6 +11910,47 @@ TAP version 13 instead: the plan, `ok N - doc # detail` or `not ok N - doc # det
 failure as a `# ` line, with no summary. A document's own `(print ...)` output goes to stdout
 between the lines. `ari test` exits 0 when every document passed, 1 when any failed, and 2 on a
 usage error.
+
+**`arigl test [flags] doc.ari...`.** The same run on the GL runtime, for a document whose tests
+need its scene: a `volume_grid`'s segmentation, a `mesh_lab` or `fe_lab` request, a `contour_lab`
+tile, a `volren` node, a `viewport` widget. Each document runs offscreen in a window of its own at
+`--width` x `--height` (1024 x 768), as `arigl run` would run it, with no input: its scene
+realized (`requires: gl.scene` holds), its nodes serviced and its ImGui widgets drawn every frame.
+The frames move the camera and the scene clock by the wall time, as `run`'s do, and go on between
+the steps of the document's programs, so a test can start a node's job and wait for its result:
+
+```yaml
+meta: {min_libcvc: 4.0.16}
+requires: [gl.scene]
+data:
+  ball: ball.rawiv
+  seeds: seeds.vgr
+scene:
+  nodes:
+    - node: grid
+      type: volume_grid
+      source: { data: ball }
+      points: { data: seeds }
+tests:
+  segments: |
+    (set g "graphics.root.children.grid.grid.")
+    (while (!= (state-get "data.ball.status") "ready") (sleep 0.02))
+    (state-set (str-concat g "request") "segment")      ; held until the volume is there
+    (while (or (!= (state-get (str-concat g "request")) "")
+               (!= (state-get (str-concat g "busy")) "0"))
+      (sleep 0.02))
+    (assert (> (int (state-get (str-concat g "segment.info.labelled"))) 0)
+            (state-get (str-concat g "status")))
+```
+
+What a test is, when a document fails, the flags (`--tap`, `--mounted`, `--timeout`, `--frames`,
+`--action-time`, `--net`...) and the report are `ari test`'s: both hosts run a document through
+[`host_test.h`](../inc/cvc/ariadne/host_test.h)'s `DocumentTest`, and the report's summary names
+the host (`arigl test: 2 documents, 0 failed`). `--terminal`, `--png`, `--mp4` and `--shell` are
+refused with `test`. A job that takes longer than 30 s wants a longer `--timeout`. The released
+`arigl` package runs it, so an application that lives in its own repository (arirov in
+transfix/volrover) tests its tools on the stock host; it needs a GL context, as `snapshot` does
+(llvmpipe on a CI runner). `src/arigl/arigl_test_command_test.cpp` covers it.
 
 Interactive behaviour, keys and both terminal backends are tested by driving `ari run` in tmux,
 as `src/ari/tests/run_in_tmux_test.sh` (transfix/libcvc#883) does. Scripted input for `snapshot` and `test`, and file
