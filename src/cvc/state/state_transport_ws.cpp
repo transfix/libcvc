@@ -2827,9 +2827,12 @@ void state_transport_ws::on_stream_frame(connection &c, relay_stream_frame &&f) 
   }
   const std::shared_ptr<relay_streams> table = stream_relay();
   if (!table) {
-    if (f.type == relay_stream_frame::kind::open)
-      c.streams.push({relay_stream_close(std::move(f.stream_id), relay_stream_code::refused,
-                                         "this relay carries no streams")});
+    if (f.type == relay_stream_frame::kind::open) {
+      relay_stream_frame no = relay_stream_close(std::move(f.stream_id), relay_stream_code::refused,
+                                                 "this relay carries no streams");
+      no.by_relay = true;
+      c.streams.push({std::move(no)});
+    }
     return;
   }
   // The pid it holds: under an inbound gate, only once it is bound to its Hello's id.

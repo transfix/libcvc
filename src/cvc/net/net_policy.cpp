@@ -277,9 +277,14 @@ bool parse_net_policy(const std::string &text, NetPolicy &into, std::string *err
         return fail(error, where + "oidc-client takes an issuer and a client_id");
       if (const std::string bad = into.set_oidc_client(w[1], w[2]); !bad.empty())
         return fail(error, where + bad);
+    } else if (w[0] == "user-links") {
+      if (w.size() != 2 || (w[1] != "allowlist" && w[1] != "any"))
+        return fail(error, where + "user-links takes allowlist or any");
+      if (w[1] == "allowlist")
+        into.keep_user_links_to_allowlist();
     } else {
       return fail(error, where + "unknown directive '" + w[0] +
-                             "' (allow, credential, oidc or oidc-client)");
+                             "' (allow, credential, oidc, oidc-client or user-links)");
     }
   }
   return true;

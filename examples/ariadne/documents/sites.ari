@@ -41,6 +41,7 @@ windows:
       - input_text: Site (a name without dots)
         bind: new_site
       - button: Add
+        default: true # Enter in the field adds the site
         enabled_when: (!= (state-get "new_site") "")
         on: |
           (begin

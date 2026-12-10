@@ -55,6 +55,8 @@ add_executable(net_policy_test net_policy_test.cpp)
 # End-to-end encrypted DMs (cvc/net/e2ee.h): e2ee.js's vectors replayed, and the e2ee-* verbs.
 add_executable(e2ee_test e2ee_test.cpp)
 add_executable(ariadne_e2ee_test ariadne_e2ee_test.cpp)
+# Relay byte streams in a client (cvc/ariadne/conference/room_streams.h, RELAY_STREAMS.md X8b).
+add_executable(ariadne_room_streams_test ariadne_room_streams_test.cpp)
 add_executable(net_oidc_test net_oidc_test.cpp)
 # The network, credentials, end-to-end keys and sign-ins per principal (ARIADNE_SHELL.md 4.12).
 add_executable(ariadne_net_principal_test ariadne_net_principal_test.cpp)
@@ -299,6 +301,8 @@ add_executable(nav_sim_world_agents_test nav_sim_world_agents_test.cpp)
 add_executable(physics_parity_test physics_parity_test.cpp)
 add_executable(physics_replay_test physics_replay.cpp) # plain main(); see ../CMakeLists.txt
 cvc_setup_physics_replay(physics_replay_test)
+add_executable(plant_gate_test plant_gate.cpp) # plain main(), as physics_replay_test
+cvc_setup_physics_replay(plant_gate_test)
 add_executable(world_identity_golden_test world_identity_golden_test.cpp) # plain main()
 cvc_setup_world_golden(world_identity_golden_test)
 add_executable(permissive_libs_test permissive_libs_test.cpp) # plain main(); see ../CMakeLists.txt
@@ -550,6 +554,7 @@ set(TEST_TARGETS
   net_policy_test
   e2ee_test
   ariadne_e2ee_test
+  ariadne_room_streams_test
   net_oidc_test
   ariadne_net_principal_test
   ariadne_main_window_test
@@ -664,6 +669,7 @@ set(TEST_TARGETS
   nav_sim_world_agents_test
   physics_parity_test
   physics_replay_test
+  plant_gate_test
   world_identity_golden_test
   permissive_libs_test
   physics_pose_tracker_test
@@ -1294,6 +1300,13 @@ target_link_libraries(e2ee_test
 )
 
 target_link_libraries(ariadne_e2ee_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_room_streams_test
   PRIVATE
     cvc
     GTest::gtest
@@ -3639,6 +3652,7 @@ cvc_discover_tests(net_ws_client_test)
 cvc_discover_tests(net_policy_test)
 cvc_discover_tests(e2ee_test)
 cvc_discover_tests(ariadne_e2ee_test)
+cvc_discover_tests(ariadne_room_streams_test)
 cvc_discover_tests(net_oidc_test)
 cvc_discover_tests(ariadne_net_principal_test)
 cvc_discover_tests(ariadne_main_window_test)
@@ -4197,6 +4211,12 @@ set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS procedural_geometry_
 add_test(NAME physics_replay_test COMMAND physics_replay_test ${CVC_PHYSICS_REPLAY_TRACE})
 set_tests_properties(physics_replay_test PROPERTIES SKIP_RETURN_CODE 77)
 set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS physics_replay_test)
+# plant_gate_test (plain main()): each vehicle plant as a client runs it against the checked-in
+# trace: an `exact` kernel step for step, a `bounded` one within its bounds; every kernel prints
+# its drift ([plant-gate] lines). 77 is its skip when no kernel can run.
+add_test(NAME plant_gate_test COMMAND plant_gate_test ${CVC_PLANT_GATE_TRACE})
+set_tests_properties(plant_gate_test PROPERTIES SKIP_RETURN_CODE 77)
+set_property(DIRECTORY APPEND PROPERTY CVC_REGISTERED_TESTS plant_gate_test)
 # world_identity_golden_test (plain main()): every spec in data/world_identity_golden.json makes
 # its recorded id and digests (docs/roadmap/WORLD_IDENTITY.md section 4.4).
 add_test(NAME world_identity_golden_test COMMAND world_identity_golden_test

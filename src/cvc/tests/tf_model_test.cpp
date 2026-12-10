@@ -20,6 +20,8 @@
 // cvc::tf::model (presets, normalize, sampling, bake, the JSON state string, lowering, CSV) and
 // the ColorTable2 .vinay / .ctbl codecs.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <clocale>
 #include <cmath>
@@ -1305,7 +1307,8 @@ TEST(TfVinay, WriteReadRoundTripIsExact) {
 
 TEST(TfVinay, FileReadWrite) {
   namespace fs = std::filesystem;
-  const fs::path path = fs::temp_directory_path() / "cvc_tf_model_test_roundtrip.vinay";
+  cvc_test::TempFiles files;
+  const fs::path path = files.add("cvc_tf_model_test_roundtrip.vinay");
   const model m = model::preset("hot");
   write_vinay_file(path.string(), m);
   EXPECT_EQ(read_vinay_file(path.string()), m);
@@ -1314,7 +1317,7 @@ TEST(TfVinay, FileReadWrite) {
   EXPECT_THROW(read_vinay_file((fs::temp_directory_path() / "cvc_tf_no_such_file.vinay").string()),
                vinay_error);
   // A file error names the path as well as the line.
-  const fs::path bad = fs::temp_directory_path() / "cvc_tf_model_test_bad.vinay";
+  const fs::path bad = files.add("cvc_tf_model_test_bad.vinay");
   {
     std::ofstream out(bad.string(), std::ios::binary);
     out << "Anthony and Vinay are Great.\nAlphamap\nNumber of nodes\nx\n";

@@ -13,6 +13,8 @@
 // itself included. The two-node test uses room_intrinsics_test's harness (two apps + two shards +
 // an inproc transport).
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cvc/ariadne/app_runtime.h> // AppRuntime: the conference library's steps
 #include <cvc/ariadne/ariadne.h>     // Runtime: the avatar verbs' test
@@ -654,7 +656,8 @@ TEST(RoomAvatar, TheConferenceLibrarysStepsJoinAndKeepTheAvatarPickers) {
   rover.id = "rover";
   rover.vehicle = "kart";
   conf::write_avatar_archetypes(app, "room", {person, rover}, 0);
-  const fs::path doc = fs::temp_directory_path() / "room_avatar_conference_steps.ari";
+  cvc_test::TempFiles files;
+  const fs::path doc = files.add("room_avatar_conference_steps.ari");
   {
     std::ofstream o(doc, std::ios::binary);
     o << "meta: { min_libcvc: \"0.0.0\" }\n"
