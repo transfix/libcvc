@@ -4340,6 +4340,7 @@ entry warns. An entry is one of:
   | `extend.tray` | has its tray icons join the parent's tray |
   | `access.settings`, `access.settings.read` | reads and writes, or reads, the settings the parent's `shares:` names, at `host.settings.<name>` (§6.3); `{access.settings: [theme]}` in `grants:` limits which |
   | `request.main_view`, `request.open` | may ask for the main view (SH6), or ask its shell to open a document (SH14) |
+  | `request.main_window` | may ask the user to change the main window's look: a picture, a video, a colour, a gradient, or back to the scene (§5.31; ARIADNE_SHELL_SH18b.md) |
   | `net.origin` | reaches the origins it names, `{name: net.origin, origins: [https://api.example.org]}`, beyond its own (SH11); each written as a network policy writes one, `scheme://host[:port]`, and one with a path is refused |
 
   A token holds when the document asked for it and the loading document granted it (`grants:`
@@ -7340,8 +7341,10 @@ main_window:
   value a program wrote keeps to the allowlist of the outermost document's principal, as every
   other fetch does. With the network off (arigl and `ari` without `--net`, `--net-allow` or
   `--net-policy`; arigl-web without them in its page's `flags`) nothing is fetched. In the
-  browser the link's server must also let the page's origin read it (CORS). A link that does not
-  load fails, and `.error` says why.
+  browser the link's server must also let the page's origin read it (CORS); where it does not,
+  a host whose policy names a media relay (`media-relay`, §10.3) gets the picture or video
+  through the hub instead. A link that does not load fails, and `.error` says why (the hub's
+  own words when its relay refuses).
 - **Every other kind covers the main view.** The host stops drawing it, and its camera stops taking
   the pointer (`SceneAdapter::show_main_view`); the scene stays realized, its world runs on, and the
   other views of it still draw. The colour fills the window first, so it shows around a `contain`ed
@@ -7391,6 +7394,43 @@ next frame, with the reason posted, and the verbs below refuse it by name.
 - `request.main_view` is read when the request is made, not when the program started: once a
   grant is withdrawn (SH9's *Permissions...*), the application's next request is refused, a notice
   still asking for it goes, and if a request put it in front it goes back, as `never` sends it.
+
+**Changing the main window's look** (docs/roadmap/ARIADNE_SHELL_SH18b.md). An application that
+holds `request.main_window` may ask the user to change what the default main window shows, as a
+photo viewer's *Set as background* does. Taking the main window over is apart from it: holding one
+token gives nothing of the other.
+
+- **`(app-set-main-window LOOK)`**, from an application's own programs, asks to change the look to
+  LOOK, a dict of the block's leaves (`show`, `image.src`, `image.fit`, `video.src`, `video.fit`,
+  `video.loop`, `color`, `gradient.colors.N`, `gradient.at.N`, `gradient.angle`); a leaf it leaves
+  out keeps the user's value, and a gradient's colours in LOOK are its whole list. It returns
+  `granted` (written at the next frame), `asked` or `refused`. With no LOOK it asks for nothing
+  and answers what a request would get now. From the document's own programs it raises
+  `PermissionError`: those write the leaves themselves.
+- **Refused, with nothing posted** and the reason warned once in the application's scope: it does
+  not hold the token; the leaf `change` (beside `override`) is `never`, or the user did not allow
+  it; LOOK names `override`, a key that is not a leaf, or a value that does not parse; a source is
+  one the application could not read itself (a `file:` URI outside a sandboxed document's
+  directory, an origin its principal may not reach, a link with the network off), or a published
+  image's name or a `state://` URI, which go with the application while the change outlives it. A
+  relative path is a file of the application's, resolved in its directory.
+- **The user's answer.** `change: always` grants every request; `ask` (the default) asks: at once,
+  in the Runtime's asking dialog (who asks, the look in words and drawn small, *Remember*, *Allow*,
+  *Don't allow*), when the request comes within a second of the application's own input, else in a
+  notice, *<name> asks to change the main window. Click to answer.*, whose click opens the dialog.
+  A later request while one waits replaces the look asked for and posts nothing more. The answer,
+  `allowed` or `denied`, holds for the run under the application's answers
+  (`ariadne.grants.<key>.main_window`, kept across runs with *Remember*); *Permissions...* shows it
+  as *Change the main window: Ask each time, Allowed, Not allowed*. A withdrawn token, *Not
+  allowed* or `never` takes a waiting question away.
+- **The change is the user's.** The shell writes LOOK's leaves under the block's `bind:` key, as if
+  the user had picked them, with `set_by` (the application's name) and the look as it was in
+  `previous.*`; a notice says *<name> changed the main window. Click to put it back.* At most one
+  change a second is written for each application, the latest. A video's `video.muted` is written
+  as `1`. Its source is fetched as the shell's on the allowlist: never as a link the user typed.
+  A leaf the user changes on the page afterwards makes the look theirs again (`set_by` and
+  `previous` go). **`(app-put-back-main-window)`**, the document's own (the Settings page's *Put
+  back*), writes `previous` back and removes it; `#f` when no application's change stands.
 
 **Applications' settings pages.** A document adds pages of its own to the Settings window of the
 document that loads it with `contributes: settings:`, read with it when it loads:
@@ -10615,7 +10655,7 @@ against a local test server. `ari snapshot` prints the programs' warnings after 
 |---|---|
 | `--net` | turn the network on (off by default); in a browser the page's own origin is allowed |
 | `--net-allow ORIGIN` | allow requests to `ORIGIN`, `scheme://host[:port]` (repeatable; implies `--net`) |
-| `--net-policy FILE` | read `allow`, `credential` and `user-links` lines from `FILE` (repeatable; implies `--net`) |
+| `--net-policy FILE` | read `allow`, `credential`, `user-links` and `media-relay` lines from `FILE` (repeatable; implies `--net`) |
 | `--credential-store S` | keep credentials across runs in `S` (implies `--net`; not in a browser) |
 | `--credential-env N=V` | credential `N` is the token in environment variable `V`, for this run (repeatable; a policy `credential` line must bind `N`; not in a browser) |
 | `--e2ee-store S` | keep end-to-end encryption keys in `S`, a name or a path, for the `e2ee-*` verbs (§10.8; implies `--net`; not in a browser) |
@@ -10793,6 +10833,7 @@ allow https://tx.wtf
 allow https://media.tx.wtf
 credential txwtf https://tx.wtf https://api.tx.wtf   # where credential txwtf may go
 user-links allowlist                                 # the links a user types keep to it too
+media-relay https://hub.example/media/ txwtf         # what a page can't read, through the hub
 ```
 
 Every origin a `credential` line names must also be allowed. A link the user types for the
@@ -10800,6 +10841,20 @@ shell's main window (§5.31) is fetched past the allowlist, as an address bar's 
 credential; `user-links allowlist` keeps it to the allowlist as everything else is, and
 `user-links any` says the default. A line saying `allowlist` holds over one saying `any`.
 
+In the browser such a link reaches only a server that sends CORS headers. `media-relay URL NAME`
+names a relay on the hub's own origin that fetches the rest for a signed-in user
+([ARIADNE_SHELL_SH18b.md](roadmap/ARIADNE_SHELL_SH18b.md) §8; the sublevels hub serves it). The
+host asks `URL`ticket for a ticket (`POST` with `{"url": LINK}` and credential NAME's bearer
+token), then loads the link the answer's `src` gives, on the relay's origin and with no header,
+so a `<video>` element can load it too and seek. A signed-in user's link goes through the relay
+when its origin is neither the page's nor allowed; any other user's link that fails as a reply
+without CORS headers does is tried once more through it. A guest (no token for NAME) still reads
+a server that sends CORS headers, and for one that does not the page says to sign in, without
+asking the hub. Only in the browser (where the transport keeps the same-origin rule): natively a
+link goes straight to its server. Not with `user-links allowlist`, and never a value a program
+wrote. The relay's origin must be allowed and NAME bound to it; the host checks that, and one
+relay is allowed. The relay should be on the page's own origin, so the page can read a video's
+frames from it.
 A document says it needs the network with the capability tokens `net` (the host turned it on),
 `net.auth` (it keeps credentials) and `net.auth.persist` (it keeps them across runs), in
 `requires:` or with `(has? "net")` (§5.7). `ari info` and `arigl info` show the allowlist and

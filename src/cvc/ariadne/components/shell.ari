@@ -45,7 +45,10 @@
 # or a picture, a video, a colour, or a gradient at an angle, from shell.settings.main_window.
 # Whether an application may take the main window over is the user's answer there too (override:
 # never, ask, always): an application asks with (app-request-view "main") when it holds
-# request.main_view, and the one in front is shell.front. Each running application adds its own
+# request.main_view, and the one in front is shell.front. Whether an application may change the
+# main window's look is the user's answer too (change: never, ask, always; ARIADNE_SHELL_SH18b.md):
+# one holding request.main_window asks with (app-set-main-window LOOK), the user allows it, and
+# the look is theirs, with Set by ... Put back on the page. Each running application adds its own
 # pages (its contributes: settings:), the one in front its main-window pages beside the main
 # window's.
 #
@@ -479,12 +482,30 @@ windows:
             hi: 360
             def: 180
             tooltip: "Degrees: 0 runs from the bottom up, 90 from left to right, 180 from the top down"
+      # ARIADNE_SHELL_SH18b.md 4 the look an application set (with the user's permission): who,
+      # and the look as it was before.
+      - type: group
+        visible_when: '(not (= (if (is-null (state-get "shell.settings.main_window.set_by")) "" (state-get "shell.settings.main_window.set_by")) ""))'
+        layout: {kind: horizontal}
+        children:
+          - text: "Set by"
+          - text: ""
+            bind: shell.settings.main_window.set_by
+          - button: Put back
+            on: (app-put-back-main-window)
+            tooltip: "The look you had before the application changed it"
       # The front application's own main-window options, while it holds the main window.
       - app_settings: main_window
       - separator
       - text: Applications
       - radio: May take over the main window
         bind: shell.settings.main_window.override
+        options: [Never, Ask me, Always]
+        values: [never, ask, always]
+        def: ask
+      # ARIADNE_SHELL_SH18b.md 3 whether one holding request.main_window may change its look.
+      - radio: May change the main window
+        bind: shell.settings.main_window.change
         options: [Never, Ask me, Always]
         values: [never, ask, always]
         def: ask
@@ -545,14 +566,16 @@ root:
   - mounts: shell.apps
     # What its applications may hold (ARIADNE_SHELL.md 4.5): the two every mount has had;
     # request.main_view, so one that asks for it may ask to take over the main window (the
-    # Settings window's "May take over the main window" answers each request, 4.14); and
+    # Settings window's "May take over the main window" answers each request, 4.14);
+    # request.main_window, so one may ask to change the main window's look (the user answers, "May
+    # change the main window" for every application, ARIADNE_SHELL_SH18b.md); and
     # request.open, so one may ask this shell to open a document beside it (4.12: each request is
     # taken only within a second of its own input, and opens as any document from a file or a link
     # does, below). What the user is asked for: keys and the pointer while it has the focus, its
     # items in this shell's menus and right-click menus, more network origins than its own. A
     # catalog application is asked in a dialog; a document from a file or the network on its sheet.
     grants:
-      grant: [extend.tray, extend.settings, request.main_view, request.open]
+      grant: [extend.tray, extend.settings, request.main_view, request.main_window, request.open]
       ask: [delegate.keys, delegate.pointer, extend.menubar, extend.context_menu, net.origin]
     # How a document from a file or the network opens (4.12, 4.13): at once in the sandbox, with
     # its badge in its windows' titles and its menu; its sheet first only when it asks for more

@@ -23,6 +23,7 @@
 //   oidc https://accounts.example https://oauth2.example   # ... whose endpoints are also there
 //   oidc-client https://id.example/realms/demo nicotina    # the client the launcher registered
 //   user-links allowlist                         # the links a user types keep to the allowlist
+//   media-relay https://hub.example/media/ txwtf # the hub that fetches what a page cannot read
 //
 // Every origin a credential line names must also be allowed (by the file or by the host's own
 // flags); the host checks that when it puts the policy together. An oidc or oidc-client line
@@ -33,6 +34,12 @@
 // fetched past the allowlist, as an address bar's is, with no credential; `user-links allowlist`
 // keeps it to the allowlist as everything else is, and `user-links any` says the default. A line
 // saying allowlist holds over one saying any, in any file.
+//
+// In a browser such a link reaches only servers that send CORS headers. `media-relay URL NAME`
+// names a relay on the hub's own origin that fetches the rest for a signed-in user
+// (docs/roadmap/ARIADNE_SHELL_SH18b.md 8): the host asks `URL`ticket for a ticket with credential
+// NAME, then loads the link it answers, which needs no header. The relay's origin must be allowed
+// and NAME bound to it, as for a credential line; the host checks that. One relay per host.
 
 #include <map>
 #include <optional>
@@ -41,6 +48,14 @@
 
 namespace cvc {
 namespace net {
+
+// The relay a `media-relay` line names: its base URL (ending in '/') and the credential its ticket
+// request is sent with. Empty when there is none.
+struct MediaRelay {
+  std::string url;
+  std::string credential;
+  bool empty() const { return url.empty(); }
+};
 
 struct Origin {
   std::string scheme; // "http" or "https"
@@ -101,11 +116,18 @@ public:
   void keep_user_links_to_allowlist() { user_links_allowlist_ = true; }
   bool user_links_kept_to_allowlist() const { return user_links_allowlist_; }
 
+  // The media relay (`media-relay URL NAME`): "" or why `url` cannot be one (not an http(s) URL
+  // with a path, a query in it) or `credential` is no credential name; a second relay is refused.
+  // `url` is kept ending in '/'.
+  std::string set_media_relay(const std::string &url, const std::string &credential);
+  const MediaRelay &media_relay() const { return relay_; }
+
 private:
   std::vector<Origin> allowed_;
   std::map<std::string, std::vector<Origin>> bindings_;
   std::vector<OidcIssuer> oidc_;
   bool user_links_allowlist_ = false;
+  MediaRelay relay_;
 };
 
 // Add a policy file's directives (format above) to `into`. False, with `error` naming the line, on
