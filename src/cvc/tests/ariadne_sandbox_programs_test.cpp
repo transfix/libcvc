@@ -14,6 +14,8 @@
 // runs sandboxed documents in their own process):
 //   - its init: and on_tick: run there, and nothing of it runs in the shell's process;
 //   - every SH12 refusal holds out of process with the same text as in process;
+//   - a load:'s read-write link to a read-only settings hole writes nothing of the shell's, out
+//     of process as in (SH12);
 //   - a granted verb works, and a withdrawn one refuses at its next call; has? follows at once;
 //   - a granted data-load is checked as in process (#1758's URI and format checks, same text);
 //   - each quantity of the call gate refuses its excess;
@@ -21,7 +23,10 @@
 //   - a busy loop leaves the shell's frame time unchanged and posts the notice;
 //   - init:'s windows are held as starting, then shown;
 //   - 4.3's differences: a call where its program cannot park says it needs the shell; Quit kills
-//     its spawned children with it.
+//     its spawned children with it;
+//   - 5.4 a nested load:'s links behave the same out of process as in: its module reads through
+//     them, the shell's writes to their targets reach it, and writes through them land where they
+//     land in process, with nothing refused.
 
 #include "temp_path.h"
 
@@ -38,6 +43,7 @@
 #include <cvc/ariadne/sandbox_calls.h>
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_programs.h>
+#include <cvc/ariadne/sandbox_replica.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/core/process.h>
@@ -344,6 +350,73 @@ TEST_F(Programs, EverySH12RefusalHoldsWithTheSameText) {
     EXPECT_TRUE(contains(in[i], "PermissionError") || contains(in[i], "[false,true,false]"))
         << "a refusal: " << in[i];
   }
+}
+
+// ariadne_sandbox_test's ALinkThroughAReadOnlyHoleDoesNotWriteItsTarget, out of process: a load:
+// inside the application links what it loads read-write to its read-only settings hole. The writes
+// its process makes through the link are refused where they land, the seed of a widget bound below
+// the link (which the shell draws, from its copy) is refused as in process, and the shell's setting
+// is as it was.
+TEST_F(Programs, ALinkThroughAReadOnlyHoleDoesNotWriteItsTargetOutOfProcess) {
+  const char *const shell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+shares:
+  settings:
+    theme: settings.theme
+state:
+  settings.theme: light
+root:
+  - mounts: apps
+    processes: { bind: settings.processes }
+    grants: [access.settings.read]
+)";
+  write_doc(dir, "apps/inner.ari", R"(meta: { name: Inner, min_libcvc: "0.0.0" }
+root:
+  - checkbox: mine
+    bind: own.flag
+    def: true
+  - checkbox: theirs
+    bind: s.flag
+    def: true
+)");
+  Shell s(dir, true);
+  cvc::state &tree = cvc::state::instance(s.app);
+  tree("ui.shell.apps.boxed.grants").value("access.settings.read");
+  s.load(shell);
+  const char *const boxed = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+requires: [{name: access.settings.read, optional: true}]
+state: { mine: m }
+root:
+  - load: ./inner.ari
+    as: inner
+    link:
+      s: { to: host.settings.theme, mode: rw }
+      own: mine
+)";
+  ASSERT_TRUE(s.open(boxed)) << s.status() << ": " << s.error();
+  ASSERT_TRUE(s.process()) << "in a process of its own";
+  const std::string hole = s.sub + ".host.settings.theme";
+  ASSERT_TRUE(s.pump_until([&] {
+    cvc::state *l = tree.findDescendant(s.sub + ".includes.inner.s");
+    cvc::state *h = tree.findDescendant(hole);
+    return l && l->isLink() && h && h->isLink() && val(s.app, s.sub + ".mine.flag") == "1";
+  })) << "the hole, the load:'s links, and its widgets drawn";
+  const ca::SandboxReplica *r = s.rt().sandbox_replica(s.sub);
+  ASSERT_TRUE(r);
+  const std::uint64_t refused0 = r->stats().refused;
+  std::uint64_t writes = 0;
+  for (const std::string program :
+       {"(state-set \"includes.inner.s\" \"dark\")", "(state-set \"includes.inner.s.x\" \"1\")"}) {
+    EXPECT_EQ(s.run(program), "") << program << ": taken in its process";
+    ++writes;
+    EXPECT_TRUE(s.pump_until([&] { return r->stats().refused >= refused0 + writes; }, 30000))
+        << program << ": refused " << r->stats().refused - refused0;
+  }
+  EXPECT_EQ(val(s.app, "ui.shell.settings.theme"), "light") << "the shell's setting is as it was";
+  EXPECT_EQ(tree.findDescendant("ui.shell.settings.theme.x"), nullptr) << "nothing below it";
+  EXPECT_EQ(tree.findDescendant("ui.shell.settings.theme.flag"), nullptr) << "nor its seed";
+  EXPECT_EQ(s.run("(state-set \"includes.inner.own\" \"x\")"), "");
+  EXPECT_TRUE(s.pump_until([&] { return val(s.app, s.sub + ".mine") == "x"; }, 30000))
+      << "the read-write link to its own key writes it: " << r->stats().last_refusal;
 }
 
 // A granted verb works; a grant withdrawn while a program runs refuses at its next call, with
@@ -862,4 +935,101 @@ root:
     return val(s.app, s.sub + ".a") == "2";
   })) << "the new functions: reached its process";
   EXPECT_EQ(s.process(), p) << "in the same process";
+}
+
+// 5.4 a nested load:'s links behave the same out of process as in. Its module reads through them
+// (a read-write one to a key, a read-only one to a subtree); the shell's write to a target reaches
+// its read; the application's writes through them land where they land in process (on the target
+// through the read-write one, on the link node's own value and children through the read-only
+// one); and nothing is refused. The same document runs in process and out, and what each run
+// sees, and what it leaves in the shell's tree, are compared.
+TEST_F(Programs, ANestedLoadsLinksBehaveTheSameOutOfProcess) {
+  const char *const nested = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+state: { counter: 1, prefs: { color: red } }
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: "boxed"
+  - load: ./inner.ari
+    as: inner
+    link:
+      count: counter
+      cfg: { to: prefs, mode: ro }
+)";
+  write_doc(dir, "apps/inner.ari", R"(meta: { name: Inner, min_libcvc: "0.0.0" }
+on_tick: |
+  (state-set "seen" (state-get "count"))
+  (state-set "color" (state-get "cfg.color"))
+root:
+  - text: inner
+)");
+  const auto outcomes = [&](bool own) {
+    Shell s(dir, own);
+    s.load();
+    std::vector<std::string> out;
+    EXPECT_TRUE(s.open(nested)) << s.status() << ": " << s.error();
+    EXPECT_EQ(bool(s.process()), own);
+    const std::string in = s.sub + ".includes.inner";
+    const auto seen = [&](const std::string &v) {
+      return s.pump_until([&] { return val(s.app, in + ".seen") == v; }, 30000);
+    };
+    // What the shell has of it, when a step fails: its mounts' warnings and its keys.
+    const auto shown = [&] {
+      std::string out;
+      for (const ca::Runtime::MountState &m : s.rt().mounts())
+        for (const std::string &w : m.warnings)
+          out += "\n  warning (" + m.scope + "): " + w;
+      cvc::state::instance(s.app)(s.sub).traverse(
+          [&](std::string path) { out += "\n  " + path + " = " + val(s.app, path); });
+      return out;
+    };
+    // Its module reads through both links.
+    EXPECT_TRUE(seen("1")) << "seen=" << val(s.app, in + ".seen") << shown();
+    EXPECT_TRUE(s.pump_until([&] { return val(s.app, in + ".color") == "red"; }, 30000));
+    // The shell writes a target (as a widget bound to it would): the read follows.
+    cvc::state::instance(s.app)(s.sub + ".counter").value("7");
+    EXPECT_TRUE(seen("7")) << "seen=" << val(s.app, in + ".seen");
+    // The application writes through them.
+    out.push_back(s.run("(state-set \"includes.inner.count\" 8)"));
+    out.push_back(s.run("(state-set \"includes.inner.cfg.color\" \"blue\")"));
+    out.push_back(s.run("(state-set \"includes.inner.cfg\" \"mine\")"));
+    EXPECT_TRUE(seen("8")) << "seen=" << val(s.app, in + ".seen");
+    // What a program reads there, through them and not.
+    out.push_back(s.run("(raise (ValueError (json-encode (list (state-get \"includes.inner.count\")"
+                        " (state-get \"includes.inner.cfg.color\") (state-get \"counter\")"
+                        " (state-get \"prefs.color\") (state-get \"includes.inner.color\")))))"));
+    // What the shell's tree holds.
+    for (const std::string key :
+         {s.sub + ".counter", s.sub + ".prefs.color", in + ".cfg", in + ".cfg.color", in + ".seen"})
+      out.push_back(key.substr(s.sub.size()) + "=" + val(s.app, key));
+    cvc::state *count = cvc::state::instance(s.app).findDescendant(in + ".count");
+    out.push_back(count && count->isLink() ? count->linkTarget().substr(s.sub.size()) : "no link");
+    if (own) {
+      const ca::SandboxReplica *r = s.rt().sandbox_replica(s.sub);
+      EXPECT_TRUE(r);
+      if (r) {
+        EXPECT_EQ(r->links().size(), 2u);
+        EXPECT_EQ(r->stats().refused, 0u) << r->stats().last_refusal;
+      }
+    }
+    EXPECT_FALSE(posted(s.app, "refused")) << "nothing was refused";
+    return out;
+  };
+  const std::vector<std::string> in = outcomes(false), out = outcomes(true);
+  ASSERT_EQ(in.size(), out.size());
+  for (std::size_t i = 0; i < in.size(); ++i)
+    EXPECT_EQ(in[i], out[i]) << i;
+  // And each is what the tree does in process.
+  ASSERT_EQ(in.size(), 10u);
+  EXPECT_EQ(in[0], "");
+  EXPECT_EQ(in[1], "");
+  EXPECT_EQ(in[2], "");
+  EXPECT_TRUE(contains(in[3], "[\"8\",\"red\",\"8\",\"red\",\"red\"]")) << in[3];
+  EXPECT_EQ(in[4], ".counter=8");
+  EXPECT_EQ(in[5], ".prefs.color=red");
+  EXPECT_EQ(in[6], ".includes.inner.cfg=mine") << "the read-only link's own value";
+  EXPECT_EQ(in[7], ".includes.inner.cfg.color=blue") << "its own child";
+  EXPECT_EQ(in[8], ".includes.inner.seen=8");
+  EXPECT_EQ(in[9], ".counter");
 }

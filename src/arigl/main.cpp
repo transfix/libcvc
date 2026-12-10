@@ -23,6 +23,7 @@
 //   arigl run      [flags] doc.ari [document args...]
 //   arigl snapshot [flags] doc.ari [document args...]
 //   arigl check    [flags] doc.ari
+//   arigl test     [flags] doc.ari...
 //
 // In the browser shell (arigl-web, web/arigl-web.html) doc.ari is a URL: arigl fetches it and the
 // files it imports first (cvc/ariadne/web_document.h).
@@ -50,6 +51,11 @@
 // time; --mp4 FILE records those frames as a video (gla::record_frames, cvc::media::VideoWriter:
 // in process through cvcMedia's FFmpeg, else an ffmpeg program on PATH).
 // check loads the document as run would, offscreen, and prints its warnings.
+// test runs each document's tests: block as ari test does (cvc/ariadne/host_test.h; docs/ARIADNE.md
+// "Testing a document"), but offscreen in a window: its scene realized, its scene nodes serviced
+// and its ImGui widgets drawn each frame, the frames going on between its programs' steps, so a
+// test can start a node's job and wait for its result. One line per document (TAP with --tap);
+// exit 1 when any failed.
 //
 // run in a window adds a Settings menu after the document's own (the scene's shadows, grid, axis
 // and bounding boxes).
@@ -86,6 +92,7 @@
 #include <cvc/ariadne/host_cli.h>
 #include <cvc/ariadne/host_info.h>
 #include <cvc/ariadne/host_signals.h>
+#include <cvc/ariadne/host_test.h> // arigl test: DocumentTest, as ari test runs one
 #include <cvc/ariadne/host_warnings.h>
 #include <cvc/ariadne/keys.h>   // split_keys, MouseControls
 #include <cvc/ariadne/loader.h> // load_string, LoadResult
@@ -418,10 +425,14 @@ void set_log_verbosity(cvc::app &app) {
 int usage(int code) {
   std::fprintf(code ? stderr : stdout,
                "usage: arigl run|snapshot|check [flags] doc.ari [document args...]\n"
+               "       arigl test [flags] [--tap] [--mounted] [--timeout S] [--frames N]\n"
+               "                  [--action-time S] doc.ari...\n"
                "       arigl info [--terminal] [--json] [--functions] [--backend B]\n"
                "\n"
                "flags (before the document):\n"
                "  --terminal             run in the terminal, the scene drawn behind the widgets\n"
+               "  --tap                  test: print TAP\n"
+               "  --mounted              test: run each document as a shell's application\n"
                "  --world-thread         run: step the scene's world on a thread of its own, in a\n"
                "                         local holon (not in a browser, or with --terminal)\n"
                "  --walk                 walk in the scene's world (its local holon), even one\n"
@@ -439,6 +450,17 @@ int usage(int code) {
                "--width x --height, each frame 1/fps of scene time however long it takes to\n"
                "render. H.264 where this build's FFmpeg has an H.264 encoder, else an ffmpeg\n"
                "program on PATH, else MPEG-4 Part 2; --png FILE also writes the last frame.\n"
+               "\n"
+               "test runs each document's tests: block as ari test does, but offscreen in a\n"
+               "window at --width x --height (1024 x 768): its scene realized and its scene\n"
+               "nodes serviced, its ImGui widgets drawn every frame, and frames between the\n"
+               "steps of its programs, so a test can start a node's job and wait for the\n"
+               "result. A document runs until it calls (quit code), its tests: have run,\n"
+               "--frames N frames, or --timeout S seconds (default 30). It fails when it quits\n"
+               "non-zero, a program raises an error nothing catches (an assert, say), its load\n"
+               "fails or warns, or it times out. One line per document, with what failed and in\n"
+               "which program; --tap prints TAP. Exits 1 if any failed. A program may run as\n"
+               "long as the timeout, or --action-time S.\n"
                "\n"
                "info prints what this host provides, in a window or with --terminal: the GL it\n"
                "renders with, the terminal (size, colours, kitty / Sixel), what libcvc was built\n"
@@ -2984,6 +3006,83 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
 #endif
 }
 
+// ── arigl test (offscreen, the scene realized) ──────────────────────────────────────────────────
+
+// One document under test (ari::DocumentTest, as ari test runs one), in an offscreen window at
+// --width x --height (1024 x 768): the scene realized, its nodes serviced and the ImGui widgets
+// drawn every frame, as run would, with no input. The frames move the camera and the scene clock
+// by the wall time, as run's do, so a node's job and the document's programs go on between them.
+ari::TestOutcome run_test_window(const ari::HostOptions &o, const std::string &path,
+                                 [[maybe_unused]] const Scripting &scripting) {
+  ari::DocumentTest test(o, path); // the clock starts before the load
+  const int width = o.width ? o.width : 1024, height = o.height ? o.height : 768;
+  cvc::app app;
+  ari::apply_exec_policy(app, o); // --exec-policy, before anything builds the scheduler
+  setup_media(app, o);
+  set_log_verbosity(app);
+  test.limit_action_time(app);
+  cvc::gl::SceneGraph sg(app, o.prefix.empty() ? kDefaultPrefix : o.prefix);
+  cvc::gl::SceneRenderer view(sg, width, height, /*offscreen=*/true, "main");
+  view.setBackground(0.09, 0.10, 0.12);
+  cvc::gl::CameraController cam(view);
+  cam.setMode(cvc::gl::CameraController::Mode::Orbit);
+  cvc::gl::ImGuiOverlay ui(view);
+  ui.attachCamera(cam);
+  ui.setVisible(true);
+  gla::AriRuntime rt(view, cam, ui);
+  if (const std::string error = rt.enable_net(o.net); !error.empty()) {
+    test.fail(error);
+    return test.finish();
+  }
+  gla::register_gl_basics(app);
+  gla::register_streaming(app);
+  gla::register_window_widgets(rt.backend(), app);
+  for (const auto &[name, file] : o.images) {
+    try {
+      rt.backend().set_image(name, cvc::image::load(app, file));
+    } catch (const std::exception &e) {
+      test.fail("--image " + file + ": " + e.what());
+      return test.finish();
+    }
+  }
+  std::string relay_error;
+  const auto relay = cvc::ariadne::conference::attach_host_relay(
+      app, rt.app_runtime(), o, kRuntimeName, /*join=*/true, relay_error,
+      [](const std::string &n) { std::fprintf(stderr, "%s: %s\n", kRuntimeName, n.c_str()); });
+  if (!relay) {
+    test.fail(relay_error);
+    return test.finish();
+  }
+  for (const std::string &d : o.component_paths)
+    rt.add_component_path(d);
+  rt.app_runtime().register_quit();
+  // No command line of its own: declared arguments take their defaults, as in a check.
+  rt.app_runtime().set_document_args({}, "arigl test " + path, /*validate=*/false);
+#ifdef CVC_ARIADNE_PYTHON
+  const ari::python::Attachment lent =
+      lend_python(scripting, app, rt, view, cam, ui, "offscreen", nullptr);
+#endif
+  ari::apply_state_sets(app, sg.getStatePrefix(), o.sets); // --set: before the nodes seed theirs
+  ari::TestHost host;
+  host.load = [&](const std::string &p) {
+    std::vector<std::string> warnings = rt.load(p);
+    // As run: the rich scene panels on the realized lighting rig, and --set's view keys again
+    // (realizing the scene framed the camera over the pose they set).
+    const gla::RealizedScene *realized = rt.realized();
+    cvc::gl::StageLighting *rig =
+        realized && !realized->rigs.empty() ? realized->rigs.front().get() : nullptr;
+    gla::register_scene_panels(rt.backend(), sg, rig, [&rt] { return rt.focused_scene(); });
+    ari::apply_state_sets(app, sg.getStatePrefix(), ari::view_state_sets(o.sets));
+    // A widget seeds its def: when it is drawn, and a window's widgets are not drawn by the first
+    // frame (a slider's def is still unset after it, set after the second). So one frame here,
+    // and the tests start, as in ari test, after a frame that drew them.
+    rt.step(1.0 / 30.0);
+    return warnings;
+  };
+  host.frame = [&] { rt.step(1.0 / 30.0); };
+  return test.run(rt.app_runtime(), host);
+}
+
 // ── the terminal (FTXUI / tvision widgets, the scene rendered behind them) ──────────────────────
 
 // TerminalScene plus the scene-node customs check a GL host makes before realizing.
@@ -3297,9 +3396,10 @@ int arigl_main(int argc, char **argv) {
   std::vector<const char *> args(argv, argv + argc);
   if (argc >= 2 && std::string(argv[1]) == "--shell")
     args.insert(args.begin() + 1, "run");
-  ari::HostOptions o = ari::parse_host_args(
-      static_cast<int>(args.size()), args.data(),
-      {"--terminal", "--json", "--functions", "--world-thread", "--shell", "--walk", "--no-walk"});
+  ari::HostOptions o =
+      ari::parse_host_args(static_cast<int>(args.size()), args.data(),
+                           {"--terminal", "--json", "--functions", "--world-thread", "--shell",
+                            "--walk", "--no-walk", "--tap", "--mounted"});
   if (has_flag(o, "--shell") && o.doc.empty() && o.error == "no document given")
     o.error.clear();
   if (o.help)
@@ -3309,9 +3409,28 @@ int arigl_main(int argc, char **argv) {
     return usage(2);
   }
   if (o.command != "run" && o.command != "snapshot" && o.command != "check" &&
-      o.command != "info") {
+      o.command != "info" && o.command != "test") {
     std::fprintf(stderr, "arigl: unknown command '%s'\n", o.command.c_str());
     return usage(2);
+  }
+  if (o.command != "test" && (has_flag(o, "--tap") || has_flag(o, "--mounted") || o.timeout > 0)) {
+    std::fprintf(stderr, "arigl: --tap, --mounted and --timeout are for arigl test\n");
+    return usage(2);
+  }
+  if (o.command == "test") { // offscreen in a window, one document after another
+    const char *wrong = has_flag(o, "--terminal")         ? "--terminal"
+                        : has_flag(o, "--shell")          ? "--shell"
+                        : !o.png.empty()                  ? "--png"
+                        : !o.mp4.empty() || o.seconds > 0 ? "--mp4 and --seconds"
+                        : kTerminalOnly                   ? "this terminal build"
+                                                          : nullptr;
+    if (wrong) {
+      std::fprintf(stderr,
+                   "arigl: test runs each document offscreen in a window, its scene realized "
+                   "(ari test lays one out in a terminal): not with %s\n",
+                   wrong);
+      return 2;
+    }
   }
   if (!o.backend.empty() && o.backend != "ftxui" && o.backend != "tvision") {
     std::fprintf(stderr, "arigl: --backend is ftxui or tvision, not '%s'\n", o.backend.c_str());
@@ -3368,6 +3487,10 @@ int arigl_main(int argc, char **argv) {
                  kRuntimeName);
     return 2;
   }
+  if (o.command == "test" && is_python_program(staged.doc)) {
+    std::fprintf(stderr, "%s: test takes .ari documents, each with a tests: block\n", kRuntimeName);
+    return 2;
+  }
   // Before any app or runtime: the interpreter outlives every runtime it is lent.
   ari::python::Engine python({kRuntimeName, o.python_path});
   if (!python.ok()) {
@@ -3387,6 +3510,10 @@ int arigl_main(int argc, char **argv) {
   }
   const Scripting scripting{};
 #endif
+  if (o.command == "test")
+    return ari::run_test_documents(staged, "arigl", [&](const std::string &doc) {
+      return run_test_window(staged, doc, scripting);
+    });
   return terminal ? run_terminal(staged, scripting) : run_window(staged, scripting);
 }
 

@@ -339,6 +339,7 @@ if(CVC_BUILD_PYCVC_CORE)
              pycvc_pocket_tunnel:test_pycvc_pocket_tunnel.py
              pycvc_secondary_structures:test_pycvc_secondary_structures.py
              pycvc_surface_curation:test_pycvc_surface_curation.py
+             pycvc_super_secondary:test_pycvc_super_secondary.py
              pycvc_hls_surface:test_pycvc_hls_surface.py
              pycvc_contours:test_pycvc_contours.py
              pycvc_point_classes:test_pycvc_point_classes.py

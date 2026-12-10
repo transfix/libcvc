@@ -55,6 +55,16 @@ inputs and curate()'s parameters):
                       triangles as a set by their corners' coordinates), not byte for byte
   <case>.json         the case, the volrover sha, the platform, the counts and the SHA-256
 
+SuperSecondaryStructures (src/SuperSecondaryStructures), per case (inputs/supersecondary/<case>.json
+names an input of another library and the legacy Parameters):
+  <case>.sss.txt      what supersecondary_driver.cpp writes: every segment, the triangulation's
+                      vertices, the watertight surface's and each written segment's facets, and
+                      Tight Cocone's marking; --check compares it by content (volumes to within
+                      1e-9, the facets as sets of corner coordinates), not byte for byte, and
+                      1grl, which the legacy does not repeat, within the spread seen
+                      (SSS_UNREPEATABLE)
+  <case>.json         the case, the volrover sha, the platform, the counts and the SHA-256
+
 HLevelSet (src/HLevelSet/HLevelSet_Recon2.cpp), the points method, per case (inputs/hls/<case>.json
 names the points and cvc::hls_surface_params' values):
   <case>.f32          the volume hls_driver.cpp writes (float32 little-endian, x fastest)
@@ -92,13 +102,16 @@ SPARSE = {
     "pockettunnel": ["src/PocketTunnel", "inc/PocketTunnel", "LICENSE", "COPYING"],
     "tightcocone": ["src/TightCocone", "inc/TightCocone", "LICENSE", "COPYING"],
     "curation": ["src/Curation", "inc/Curation", "LICENSE", "COPYING"],
+    "supersecondary": ["src/SuperSecondaryStructures", "inc/SuperSecondaryStructures", "LICENSE",
+                       "COPYING"],
     "hls": ["src/HLevelSet/HLevelSet_Recon2.cpp", "inc/HLevelSet", "LICENSE", "COPYING"],
 }
 # The executable each library's legacy build makes (CMakeLists.txt).
 TARGETS = {"genseg": "genseg_legacy", "segmed": "segmed_legacy", "skeleton": "skeleton_legacy",
            "secondary": "secondary_legacy", "tiler": "tiler_legacy",
            "pockettunnel": "pockettunnel_legacy", "tightcocone": "tightcocone_legacy",
-           "curation": "curation_legacy", "hls": "hls_legacy"}
+           "curation": "curation_legacy", "supersecondary": "supersecondary_legacy",
+           "hls": "hls_legacy"}
 # The largest difference --check allows between a made and a committed SegMed field: the legacy
 # code's exp() is the platform's expf, which may round a last bit differently.
 FIELD_TOLERANCE = 1e-6
@@ -646,6 +659,130 @@ def cur_problems(made, kept):
     return out
 
 
+def supersecondary_case(exe, case, out_dir):
+    """Run the legacy SuperSecondaryStructures on the points inputs/supersecondary/<case>.json
+    names with its parameters; write <case>.sss.txt (what supersecondary_driver.cpp writes) and
+    return the case's metadata and its counts. The legacy writers' own files (seg.surf,
+    seg_NN_seg.off and .rawc) stay in the scratch directory; their names are recorded."""
+    with open(os.path.join(HERE, "inputs", "supersecondary", case + ".json")) as f:
+        meta = json.load(f)
+    args = ["%s=%s" % (k, v) for k, v in sorted(meta.get("parameters", {}).items())]
+    with tempfile.TemporaryDirectory(prefix="supersecondary-") as tmp:
+        shutil.copy(os.path.join(HERE, "inputs", meta["input"]), os.path.join(tmp, "in.pts"))
+        run([exe, "in.pts", "out.txt"] + args, cwd=tmp, quiet=True)
+        with open(os.path.join(tmp, "out.txt"), "rb") as f:
+            text = f.read().replace(b"\r\n", b"\n")
+        legacy_files = sorted(n for n in os.listdir(tmp) if n not in ("in.pts", "out.txt"))
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, case + ".sss.txt"), "wb") as f:
+        f.write(text)
+    sss = read_sss(os.path.join(out_dir, case + ".sss.txt"))
+    return meta, {"segments": len(sss["segments"]), "written": len(sss["segment_tris"]),
+                  "points": len(sss["points"]), "surface_triangles": len(sss["surface"]),
+                  "legacy_files": legacy_files}
+
+
+def read_sss(path):
+    """A supersecondary_driver.cpp output: segments (volume, cells, maxima), points (x, y, z),
+    the surface's facets (a, b, c), each written segment's facets (by segment), outside cells and
+    cocone facets (vertex indices)."""
+    segments, points, surface, outside, cocone = [], [], [], [], []
+    segment_tris = {}
+    with open(path) as f:
+        for line in f:
+            w = line.split()
+            if not w:
+                continue
+            if w[0] == "F":
+                segments.append((float(w[1]), int(w[2]), int(w[3])))
+            elif w[0] == "V":
+                points.append(tuple(float(v) for v in w[1:4]))
+            elif w[0] == "S":
+                surface.append((int(w[1]), int(w[2]), int(w[3])))
+            elif w[0] == "G":
+                segment_tris.setdefault(int(w[1]), []).append((int(w[2]), int(w[3]), int(w[4])))
+            elif w[0] == "O":
+                outside.append(tuple(int(v) for v in w[1:5]))
+            elif w[0] == "K":
+                cocone.append(tuple(int(v) for v in w[1:4]))
+    return {"segments": segments, "points": points, "surface": surface,
+            "segment_tris": segment_tris, "outside": outside, "cocone": cocone}
+
+
+# The SuperSecondaryStructures cases the legacy does not repeat. On 1GRL four runs of one Windows
+# build made two Tight Cocone markings: the committed golden's (35,592 outside cells, 19,170 surface
+# facets; 201 segments) once, and three times another (35,667 outside cells, 19,166 facets; 288 of
+# the committed surface's facets not in it, 284 new), from which Windows merged 186 segments and
+# CI's Linux check 187, the same 29,867 cells and 1,078 maxima grouped differently (club_segment is
+# order-dependent). The cause is not found. --check compares these cases within the spread seen,
+# with margin (SSS_SPREAD): as many segments to 10%, the segmented cells to 1%, their maxima to 5%
+# and their volume to 0.1%, and the surface's facets and the outside cells differing in at most 5%
+# of the committed ones. The committed golden's marking is the closer to the port's (8 surface
+# triangles apart). The small cases repeat exactly on both platforms.
+SSS_UNREPEATABLE = {"1grl"}
+SSS_SPREAD = {"segments": 0.10, "cells": 0.01, "maxima": 0.05, "volume": 1e-3, "marking": 0.05}
+
+
+def sss_spread_problems(a, b):
+    """What is outside SSS_SPREAD between two read_sss() goldens of an unrepeatable case."""
+    out = []
+
+    def near(what, x, y, tolerance):
+        if abs(x - y) > tolerance * abs(y):
+            out.append("%s: %s, not %s to %g" % (what, x, y, tolerance))
+    near("segments", len(a["segments"]), len(b["segments"]), SSS_SPREAD["segments"])
+    for what, k, key in (("segmented volume", 0, "volume"), ("segmented cells", 1, "cells"),
+                         ("maxima", 2, "maxima")):
+        near(what, sum(s[k] for s in a["segments"]), sum(s[k] for s in b["segments"]),
+             SSS_SPREAD[key])
+
+    def corners(g, key):
+        pts = g["points"]
+        return set(tuple(sorted(pts[i] for i in c)) for c in g[key])
+    for what, key in (("surface facets", "surface"), ("outside cells", "outside")):
+        x, y = corners(a, key), corners(b, key)
+        if len(x ^ y) > SSS_SPREAD["marking"] * len(y):
+            out.append("%d %s of %d differ, more than %g" % (len(x ^ y), what, len(y),
+                                                             SSS_SPREAD["marking"]))
+    return out
+
+
+def sss_problems(made, kept, exact=True):
+    """What differs between two SuperSecondaryStructures goldens, by content: the segments in
+    order (volumes to within PTV_TOLERANCE), the surface's and each written segment's facets as
+    sets of corner coordinates, and Tight Cocone's marking by coordinates. Not `exact` (a case in
+    SSS_UNREPEATABLE): what is outside SSS_SPREAD."""
+    a, b = read_sss(made), read_sss(kept)
+    if not exact:
+        return sss_spread_problems(a, b)
+    out = []
+    if len(a["segments"]) != len(b["segments"]):
+        return ["%d segments, not %d" % (len(a["segments"]), len(b["segments"]))]
+    for k, (x, y) in enumerate(zip(a["segments"], b["segments"])):
+        if x[1:] != y[1:] or abs(x[0] - y[0]) > PTV_TOLERANCE * max(1.0, abs(y[0])):
+            out.append("segment %d: %s, not %s" % (k, x, y))
+
+    def facets(g, tris):
+        pts = g["points"]
+        return sorted(tuple(sorted(pts[i] for i in t)) for t in tris)
+    if facets(a, a["surface"]) != facets(b, b["surface"]):
+        out.append("the surfaces differ")
+    if sorted(a["segment_tris"]) != sorted(b["segment_tris"]):
+        out.append("other segments are written")
+    else:
+        for k in sorted(a["segment_tris"]):
+            if facets(a, a["segment_tris"][k]) != facets(b, b["segment_tris"][k]):
+                out.append("segment %d's facets differ" % k)
+
+    def marking(g, key):
+        pts = g["points"]
+        return sorted(tuple(sorted(pts[i] for i in c)) for c in g[key])
+    if marking(a, "outside") != marking(b, "outside") or \
+            marking(a, "cocone") != marking(b, "cocone"):
+        out.append("Tight Cocone's marking differs")
+    return out
+
+
 # The largest difference --check allows between a made and a committed HLevelSet field or
 # isovalue (the fields are normalised to [0, 1]): another compiler's powf may round a last bit
 # differently, and the flow carries it on.
@@ -715,10 +852,10 @@ def main():
                     help="make the goldens in a scratch directory and compare them with --out")
     ap.add_argument("--libs",
                     default="genseg,segmed,skeleton,secondary,tiler,pockettunnel,tightcocone,"
-                            "curation,hls",
+                            "curation,supersecondary,hls",
                     help="the libraries, comma-separated (genseg, segmed, skeleton, secondary, "
-                         "tiler, pockettunnel, tightcocone, curation, hls; all but genseg, segmed "
-                         "and hls need CGAL)")
+                         "tiler, pockettunnel, tightcocone, curation, supersecondary, hls; all "
+                         "but genseg, segmed and hls need CGAL)")
     args = ap.parse_args()
 
     sha = pinned_sha()
@@ -966,6 +1103,31 @@ def main():
                   (case, counts["pockets"], counts["tunnels"], counts["voids"], counts["filled"],
                    counts["triangles"]))
 
+    near_sss = []  # (library dir, file name) pairs --check compares by content (sss_problems)
+    if "supersecondary" in libs:
+        inputs_dir = os.path.join(HERE, "inputs", "supersecondary")
+        out_dir = os.path.join(target, "supersecondary")
+        for case in sorted(f[:-5] for f in os.listdir(inputs_dir) if f.endswith(".json")):
+            meta, counts = supersecondary_case(exes["supersecondary"], case, out_dir)
+            golden = {
+                "library": "SuperSecondaryStructures",
+                "volrover": sha,
+                "case": case,
+                "input": "tools/volrover-goldens/inputs/" + meta["input"],
+                "input_sha256": sha256(os.path.join(HERE, "inputs", meta["input"])),
+                "parameters": meta.get("parameters", {}),
+                "counts": counts,
+                "sss_sha256": sha256(os.path.join(out_dir, case + ".sss.txt")),
+                "made_by": "tools/volrover-goldens/make_goldens.py",
+                "platform": describe_platform(),
+            }
+            with open(os.path.join(out_dir, case + ".json"), "w", newline="\n") as f:
+                json.dump(golden, f, indent=2)
+                f.write("\n")
+            near_sss.append(("supersecondary", case + ".sss.txt"))
+            print("SuperSecondaryStructures %s: %d segments, %d written; %d surface triangles" %
+                  (case, counts["segments"], counts["written"], counts["surface_triangles"]))
+
     near_hls = []  # (library dir, case) pairs --check compares by content (hls_problems)
     if "hls" in libs:
         inputs_dir = os.path.join(HERE, "inputs", "hls")
@@ -1046,6 +1208,15 @@ def main():
                 bad.append("%s/%s: not committed" % (lib_dir, name))
             else:
                 bad += ["%s/%s: %s" % (lib_dir, name, p) for p in cur_problems(made, kept)]
+        for lib_dir, name in near_sss:
+            made = os.path.join(target, lib_dir, name)
+            kept = os.path.join(args.out, lib_dir, name)
+            if not os.path.exists(kept):
+                bad.append("%s/%s: not committed" % (lib_dir, name))
+            else:
+                exact = name.split(".")[0] not in SSS_UNREPEATABLE
+                bad += ["%s/%s: %s" % (lib_dir, name, p)
+                        for p in sss_problems(made, kept, exact)]
         for lib_dir, case in near_hls:
             made = os.path.join(target, lib_dir, case)
             kept = os.path.join(args.out, lib_dir, case)
@@ -1059,7 +1230,7 @@ def main():
             return 1
         print("the goldens match (%d files: %s)" % (len(compared) + len(near) + len(near_tiles) +
                                                     len(near_ptv) + len(near_tc) + len(near_cur) +
-                                                    2 * len(near_hls),
+                                                    len(near_sss) + 2 * len(near_hls),
                                                     ", ".join(libs)))
     return 0
 

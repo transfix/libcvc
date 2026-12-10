@@ -76,7 +76,6 @@
 #include <cvc/ariadne/conference/relay_session.h> // --relay, a relay: block
 #include <cvc/ariadne/doc_args.h>
 #include <cvc/ariadne/ftxui_backend.h>
-#include <cvc/ariadne/grants.h> // ari test --mounted: the tokens a document alone holds
 #include <cvc/ariadne/host_cli.h>
 #include <cvc/ariadne/host_info.h>
 #include <cvc/ariadne/media_player.h> // §5.13 the play policy (--media-play)
@@ -87,6 +86,7 @@
 #include <cvc/media/playback/audio_output.h> // ari-media: sound through SDL3's audio subsystem
 #endif
 #include <cvc/ariadne/host_signals.h>
+#include <cvc/ariadne/host_test.h> // ari test: DocumentTest
 #include <cvc/ariadne/host_warnings.h>
 #include <cvc/ariadne/loader.h> // ari validate, ari schema
 #include <cvc/ariadne/stream/stream_view.h>
@@ -106,7 +106,6 @@
 #include <cvc/core/app.h>
 #include <cvc/image/image.h>
 #include <cvc/net/browser.h>
-#include <cvc/state/state.h> // ari test: the run's action time backstop
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -395,75 +394,33 @@ int print_info(const cvc::ariadne::HostOptions &o) {
 
 // ── ari test ──────────────────────────────────────────────────────────────────────────────────
 
-constexpr double kTestTimeoutSeconds = 30.0;
-
-// How one document's test run went.
-struct TestOutcome {
-  std::vector<std::string> failures; // each: what failed, and in which program
-  std::size_t tests = 0;             // tests: cases that ran to an end
-  double seconds = 0;
-  bool passed() const { return failures.empty(); }
-};
-
-// A warning, without the "ari: " every runtime warning starts with.
-std::string trim_ari(std::string w) {
-  if (w.rfind("ari: ", 0) == 0)
-    w.erase(0, 5);
-  return w;
-}
-
-// Run one document headless: load it, then drain frames until it quits, its tests: have all run,
-// --frames N frames have run, or the timeout. Each frame is laid out (as snapshot does) so its
-// bound expressions run, but nothing is drawn.
-TestOutcome run_test_document(const cvc::ariadne::HostOptions &o, const std::string &path,
-                              [[maybe_unused]] const Scripting &scripting) {
+// Run one document headless (cvc::ariadne::DocumentTest): load it, then drain frames until it
+// quits, its tests: have all run, --frames N frames have run, or the timeout. Each frame is laid
+// out (as snapshot does) so its bound expressions run, but nothing is drawn.
+cvc::ariadne::TestOutcome run_test_document(const cvc::ariadne::HostOptions &o,
+                                            const std::string &path,
+                                            [[maybe_unused]] const Scripting &scripting) {
   namespace ari = cvc::ariadne;
-  using clock = std::chrono::steady_clock;
-  TestOutcome out;
-  const auto start = clock::now();
-  const double timeout = o.timeout > 0 ? o.timeout : kTestTimeoutSeconds;
-  const auto deadline = start + std::chrono::duration<double>(timeout);
-  const auto fail = [&](std::string why) { out.failures.push_back(std::move(why)); };
-  // --mounted (docs/roadmap/ARIADNE_SHELL.md 4.2, 4.5): the document runs as the one application
-  // of a shell document made for the run, whose mounts: slot grants it what it would hold alone,
-  // and its tests: run in its scope. A document passes alone and mounted when it runs the same.
-  const bool mounted = has_flag(o, "--mounted");
-  std::filesystem::path shell_dir;
-  const auto finish = [&] {
-    out.seconds = std::chrono::duration<double>(clock::now() - start).count();
-    if (!shell_dir.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(shell_dir, ec);
-    }
-    return out;
-  };
-
+  ari::DocumentTest test(o, path); // the clock starts before the load
   cvc::app app;
   ari::apply_exec_policy(app, o); // --exec-policy, before anything builds the scheduler
   setup_media(app, o);
-  // A test checks what a document does, not how fast: a program's time backstop
-  // (ariadne.limits.action_max_time, 0.1 s in a running app) is the run's own timeout here, so a
-  // Debug build or a slow CI runner doesn't kill one that is merely slow. The step cap still stops
-  // a runaway. --action-time S sets it (0.1 holds a document to an app's).
-  char action_time[32];
-  std::snprintf(action_time, sizeof action_time, "%g",
-                o.action_time >= 0 ? o.action_time : timeout);
-  cvc::state::instance(app)("ariadne.limits.action_max_time").value(std::string(action_time));
+  test.limit_action_time(app);
   ari::FtxuiBackend backend{ari::FtxuiBackend::Options{}};
   for (const auto &[name, file] : o.images) {
     try {
       backend.set_image(name, cvc::image::load(app, file));
     } catch (const std::exception &e) {
-      fail("--image " + file + ": " + e.what());
-      return finish();
+      test.fail("--image " + file + ": " + e.what());
+      return test.finish();
     }
   }
   ari::register_stream_view_widget(backend, app);
   ari::AppRuntime rt(app, o.prefix.empty() ? "ui.docs.ari" : o.prefix);
   rt.set_backend(backend);
   if (const std::string error = rt.enable_net(o.net); !error.empty()) {
-    fail(error);
-    return finish();
+    test.fail(error);
+    return test.finish();
   }
   for (const std::string &d : o.component_paths)
     rt.add_component_path(d);
@@ -473,171 +430,29 @@ TestOutcome run_test_document(const cvc::ariadne::HostOptions &o, const std::str
   std::string relayError;
   const auto relay = join_relay(app, rt, o, /*join=*/true, relayError);
   if (!relay) {
-    fail(relayError);
-    return finish();
+    test.fail(relayError);
+    return test.finish();
   }
 #ifdef CVC_ARIADNE_PYTHON
   const cvc::ariadne::python::Attachment lent = lend_python(scripting, app, rt, "headless");
 #endif
-  ari::apply_state_sets(app, o.prefix.empty() ? "ui.docs.ari" : o.prefix, o.sets);
-  std::string load_path = path;
-  if (mounted) {
-    std::error_code ec;
-    const std::filesystem::path doc = std::filesystem::absolute(path, ec);
-    shell_dir = std::filesystem::temp_directory_path(ec) /
-                ("ari_test_mounted_" + std::to_string(clock::now().time_since_epoch().count()));
-    std::filesystem::create_directories(shell_dir, ec);
-    std::string grants;
-    for (const ari::GrantToken &t : ari::grant_tokens())
-      if (ari::held_alone(t.name))
-        grants += std::string(grants.empty() ? "" : ", ") + t.name;
-    const std::filesystem::path shell = shell_dir / "shell.ari";
-    std::ofstream(shell, std::ios::binary)
-        << "meta: { name: ari test --mounted, min_libcvc: \"0.0.0\" }\n"
-        << "root:\n  - mounts: ari_test.apps\n    grants: [" << grants << "]\n";
-    load_path = shell.string();
-    cvc::state::instance(app)((o.prefix.empty() ? std::string("ui.docs.ari") : o.prefix) +
-                              ".ari_test.apps.doc.uri")
-        .value((ec ? std::filesystem::path(path) : doc).generic_string());
-  }
-  try {
-    for (const std::string &w : rt.load(load_path))
-      fail("load warning: " + trim_ari(w));
-  } catch (const std::exception &e) {
-    fail("load failed: " + trim_ari(e.what()));
-  }
-  if (!out.passed())
-    return finish();
-
-  // Mounted, its tests are the mount's, once it has opened.
-  std::vector<std::pair<std::string, std::string>> tests = mounted ? decltype(tests){} : rt.tests();
-  bool opened = !mounted;
-  std::size_t next = 0; // the next tests: case to start
-  bool running = false; // one is running
-  bool ended = false;   // ... and has ended, with `how`
-  std::string how;      // "" = it finished normally
+  ari::apply_state_sets(app, rt.prefix(), o.sets);
   const int width = std::max(10, o.width ? o.width : 100);
   const int height = o.height ? o.height : 30;
-  bool by_frames = false;
-  for (int frame = 0; !rt.should_close(); ++frame) {
-    if (o.frames > 0 && frame >= o.frames) {
-      by_frames = true;
-      break;
-    }
-    if (clock::now() >= deadline) {
-      char after[64];
-      std::snprintf(after, sizeof after, "timed out after %g s", timeout);
-      std::string what = after;
-      if (running)
-        what += " in test '" + tests[next - 1].first + "'";
-      else if (tests.empty())
-        what += " (a document with no tests: block ends with (quit code), or pass --frames N)";
-      fail(what);
-      break;
-    }
+  ari::TestHost host;
+  host.load = [&](const std::string &p) { return rt.load(p); };
+  host.frame = [&] {
     rt.drain();
     backend.render_to_string(rt.runtime(), width, height, false);
-    bool warned = false; // a program nothing caught, a bad expression: the document stops
-    for (const std::string &w : rt.take_warnings()) {
-      fail(trim_ari(w));
-      warned = true;
-    }
-    if (warned)
-      break;
-    if (!opened) { // --mounted: it opens as the slot's first frame reconciles, or is refused
-      const std::vector<ari::Runtime::MountState> ms = rt.runtime().mounts();
-      const auto m = std::find_if(ms.begin(), ms.end(),
-                                  [](const ari::Runtime::MountState &s) { return s.as == "doc"; });
-      if (m != ms.end() && m->mounted) {
-        opened = true;
-        tests = m->tests;
-        for (const std::string &w : m->warnings)
-          fail("load warning: " + trim_ari(w));
-        if (!out.passed())
-          break;
-      } else if (m != ms.end() && !m->refused.empty()) {
-        fail("not mounted: " + trim_ari(m->refused));
-        break;
-      } else {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        continue;
-      }
-    }
-    if (ended) {
-      if (!how.empty())
-        fail("test '" + tests[next - 1].first + "' " + how);
-      ++out.tests;
-      running = ended = false;
-    }
-    if (!running && next < tests.size()) { // after the first frame: init: has run, residents too
-      running = true;
-      const auto done = [&](const std::string &h) {
-        how = h;
-        ended = true;
-      };
-      if (mounted)
-        rt.runtime().run_program_in_mount("doc", tests[next++].second, done);
-      else
-        rt.runtime().run_program(tests[next++].second, done);
-    } else if (!running && !tests.empty()) {
-      break; // every test has run
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  // As snapshot: what the document asked for comes back first, and its pictures.
-  if (by_frames && (o.net.enabled || rt.runtime().media_stale())) {
-    rt.settle([&] { rt.drain(); }, o.settle > 0 ? o.settle : ari::kDefaultSettleSeconds);
-    for (const std::string &w : rt.take_warnings())
-      fail(trim_ari(w));
-  }
-  if (rt.should_close()) {
-    if (rt.exit_code() != 0)
-      fail("(quit " + std::to_string(rt.exit_code()) + ")");
-    if (out.tests < tests.size())
-      fail("quit with " + std::to_string(tests.size() - out.tests) + " of " +
-           std::to_string(tests.size()) + " tests not finished");
-  }
-  return finish();
+  };
+  host.settle_step = [&] { rt.drain(); };
+  return test.run(rt, host);
 }
 
 // `ari test`: each document in turn, one line each (or TAP), then a summary. 1 if any failed.
 int run_tests(const cvc::ariadne::HostOptions &o, const Scripting &scripting) {
-  std::vector<std::string> docs{o.doc};
-  docs.insert(docs.end(), o.doc_args.begin(), o.doc_args.end());
-  for (const std::string &d : docs)
-    if (!d.empty() && d[0] == '-') {
-      std::fprintf(stderr, "ari: test: '%s' comes after a document; flags go before them\n",
-                   d.c_str());
-      return 2;
-    }
-  const bool tap = has_flag(o, "--tap");
-  if (tap)
-    std::printf("TAP version 13\n1..%zu\n", docs.size());
-  std::size_t failed = 0;
-  for (std::size_t i = 0; i < docs.size(); ++i) {
-    const TestOutcome r = run_test_document(o, docs[i], scripting);
-    failed += r.passed() ? 0 : 1;
-    char took[64];
-    std::snprintf(took, sizeof took, "%.2f s", r.seconds);
-    std::string detail = took;
-    if (r.tests)
-      detail = std::to_string(r.tests) + (r.tests == 1 ? " test, " : " tests, ") + detail;
-    if (tap) {
-      std::printf("%s %zu - %s # %s\n", r.passed() ? "ok" : "not ok", i + 1, docs[i].c_str(),
-                  detail.c_str());
-      for (const std::string &f : r.failures)
-        std::printf("# %s\n", f.c_str());
-    } else {
-      std::printf("%s %s (%s)\n", r.passed() ? "ok  " : "FAIL", docs[i].c_str(), detail.c_str());
-      for (const std::string &f : r.failures)
-        std::printf("     %s\n", f.c_str());
-    }
-    std::fflush(stdout);
-  }
-  if (!tap)
-    std::printf("ari test: %zu document%s, %zu failed\n", docs.size(), docs.size() == 1 ? "" : "s",
-                failed);
-  return failed ? 1 : 0;
+  return cvc::ariadne::run_test_documents(
+      o, "ari", [&](const std::string &doc) { return run_test_document(o, doc, scripting); });
 }
 
 // ---- ari validate (docs/ARIADNE.md §14) --------------------------------------------------------

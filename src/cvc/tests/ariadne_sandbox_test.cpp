@@ -240,6 +240,10 @@ TEST(AriadneSandbox, TheSafeVerbsAreSortedAndNamed) {
   EXPECT_TRUE(sandbox_safe_verb("http-get")) << "SH11 binds it to its own origin";
   EXPECT_TRUE(sandbox_safe_verb("app-request-view")) << "its own gate: request.main_view (4.14)";
   EXPECT_TRUE(sandbox_safe_verb("app-view")) << "the document's own; a mount's call raises";
+  EXPECT_TRUE(sandbox_safe_verb("app-set-main-window"))
+      << "its own gate: request.main_window and the user (ARIADNE_SHELL_SH18b.md)";
+  EXPECT_TRUE(sandbox_safe_verb("app-put-back-main-window"))
+      << "the document's own; a mount's call raises";
   EXPECT_TRUE(sandbox_safe_verb("app-open")) << "its shell answers it, under request.open (SH14)";
   EXPECT_TRUE(sandbox_safe_verb("app-info")) << "its shell answers it, under request.open (SH14)";
   for (const char *grant : {"clipboard-set", "open-url", "file-pick", "http-upload", "quit",
@@ -581,12 +585,13 @@ struct MountFixture : ::testing::Test {
   cvc::app app;
   std::unique_ptr<AppRuntime> art;
   NullBackend be;
+  const char *shell_doc = kShellDoc; // the shell's document: a derived fixture's, set before SetUp
   void SetUp() override {
     dir = cvc_test::own_temp_path(
         "ariadne_sandbox_" +
         std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
     fs::remove_all(dir);
-    const fs::path shell = write_file(dir, "shell.ari", kShellDoc);
+    const fs::path shell = write_file(dir, "shell.ari", shell_doc);
     art = std::make_unique<AppRuntime>(app, "ui.shell");
     art->set_backend(be);
     art->load(shell.string());
@@ -611,6 +616,18 @@ struct MountFixture : ::testing::Test {
     return val(app, "ui.shell.apps." + as + ".status");
   }
   std::string error(const std::string &as) { return val(app, "ui.shell.apps." + as + ".error"); }
+  // Run `program` in mount `as`, as a host's program, to its end: "" or how it failed.
+  std::string run(const std::string &as, const std::string &program) {
+    bool ended = false;
+    std::string how = "unset";
+    if (!rt().run_program_in_mount(as, program, [&](const std::string &h) {
+          ended = true;
+          how = h;
+        }))
+      return "not running";
+    pump_until(rt(), [&] { return ended; }, 20000);
+    return ended ? how : "timed out";
+  }
 };
 
 TEST_F(MountFixture, APythonBlockRefusesASandboxedMount) {
@@ -1195,6 +1212,94 @@ root:
     for (const std::string &w : m.warnings)
       named = named || (contains(w, "'/shell.settings'") && contains(w, "app root"));
   EXPECT_TRUE(named) << "the link is skipped, named";
+}
+
+// ---- a link through a read-only hole --------------------------------------------------------
+
+// A shell that shares its theme, for reading only: each application it opens may hold
+// access.settings.read, and reaches the theme at host.settings.theme, read-only.
+const char *const kReadOnlySettingsShellDoc = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+shares:
+  settings:
+    theme: settings.theme
+state:
+  settings.theme: light
+root:
+  - mounts: apps
+    grants: [access.settings.read]
+)";
+
+struct ReadOnlySettingsFixture : MountFixture {
+  ReadOnlySettingsFixture() { shell_doc = kReadOnlySettingsShellDoc; }
+};
+
+// A sandboxed document's own load: links what it loads read-write to its read-only settings hole.
+// The link reads the shell's setting through the hole, but a write through it is refused at the
+// hole, with the hole named: from a program (on the link, below it, atomically, as data) or a
+// widget's seed, it never reaches the shell's key. It did in process: the write followed the
+// whole chain, whatever each link on it allowed (found by reading the code for #1789). A
+// read-write link to the document's own key still writes it, and a write straight to the
+// read-only hole still stays on the hole.
+TEST_F(ReadOnlySettingsFixture, ALinkThroughAReadOnlyHoleDoesNotWriteItsTarget) {
+  write_file(dir, "apps/inner.ari", R"(meta: { name: Inner, min_libcvc: "0.0.0" }
+root:
+  - checkbox: mine
+    bind: own.flag
+    def: true
+  - checkbox: theirs
+    bind: s.flag
+    def: true
+)");
+  const char *const outer = R"(meta: { name: Outer, min_libcvc: "0.0.0" }
+requires: [{name: access.settings.read, optional: true}]
+state: { mine: m }
+root:
+  - load: ./inner.ari
+    as: inner
+    link:
+      s: { to: host.settings.theme, mode: rw }
+      own: mine
+)";
+  const fs::path doc = write_file(dir, "apps/outer.ari", outer);
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.outer.grants").value("access.settings.read");
+  ASSERT_EQ(open("outer", doc), "open") << error("outer");
+  const std::string sub = "ui.shell.includes.outer";
+  const std::string hole = sub + ".host.settings.theme";
+  ASSERT_TRUE(pump_until(rt(), [&] {
+    cvc::state *s = tree.findDescendant(sub + ".includes.inner.s");
+    cvc::state *h = tree.findDescendant(hole);
+    return s && s->isLink() && h && h->isLink() && val(app, sub + ".mine.flag") == "1";
+  })) << "the hole, the load:'s links, and its widgets drawn";
+  ASSERT_FALSE(tree.findDescendant(hole)->linkWritable()) << "the settings hole is read-only";
+  // The shell's setting as it was: its value, no keys below it, no data.
+  cvc::state &theme = tree("ui.shell.settings.theme");
+  const auto untouched = [&](const std::string &what) {
+    EXPECT_EQ(theme.value(), "light") << what;
+    EXPECT_TRUE(theme.childNames().empty()) << what;
+    EXPECT_TRUE(theme.data().empty()) << what;
+  };
+  untouched("a widget's seed below the link");
+  EXPECT_EQ(run("outer", "(state-set \"seen\" (state-get \"includes.inner.s\"))"), "");
+  EXPECT_EQ(val(app, sub + ".seen"), "light") << "it reads the shell's setting through the hole";
+  // The writes through the link to the read-only hole.
+  const std::vector<std::string> writes = {
+      "(state-set \"includes.inner.s\" \"dark\")",
+      "(state-set \"includes.inner.s.x\" \"1\")",
+      "(state-swap \"includes.inner.s\" \"dark\")",
+      "(state-data-set \"includes.inner.s\" \"dark\")",
+      "(state-set-tree \"includes.inner.s\" (dict \"k\" 1))",
+  };
+  for (const std::string &program : writes) {
+    const std::string how = run("outer", program);
+    EXPECT_TRUE(contains(how, "Cannot write through read-only link: " + hole)) << program << how;
+    untouched(program);
+  }
+  // The read-write link to its own key writes it; a write straight to the hole stays on it.
+  EXPECT_EQ(run("outer", "(state-set \"includes.inner.own\" \"x\")"), "");
+  EXPECT_EQ(val(app, sub + ".mine"), "x");
+  EXPECT_EQ(run("outer", "(state-set \"host.settings.theme\" \"dark\")"), "");
+  EXPECT_EQ(val(app, "ui.shell.settings.theme"), "light");
 }
 
 // A scene node's bind at the app root refuses the mount, named, as its files off the list do.

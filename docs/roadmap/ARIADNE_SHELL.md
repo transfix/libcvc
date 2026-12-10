@@ -536,6 +536,7 @@ root:
 | `extend.settings` | adds its settings as a page of the parent's Settings window (4.7) | its page is not shown |
 | `access.settings` | reads and writes the settings the parent shares (4.8); `access.settings.read` reads only | they are not reachable |
 | `request.main_view` | may ask to be shown in the main view (4.4) | it stays in its window |
+| `request.main_window` | may ask the user to change the main window's look (a picture, a video, a colour, a gradient, or back to the scene; ARIADNE_SHELL_SH18b.md) | it cannot; `(app-set-main-window)` returns `refused` |
 | `request.open` | may ask its shell to open a document as the shell's own application (4.12) | it cannot; nicotina copies the link instead |
 
 - **Asking.** A required token that is not granted refuses the mount, naming it, as a missing
@@ -1416,6 +1417,22 @@ in the code, each now with a test in `ariadne_sandbox_test` that failed before i
   host thread with no owner and no account of its own, so a sandboxed `init:` can still hold the
   shell's frame for up to its 5 s (SH17c runs it in the child).
 
+*A link through a read-only hole* (2026-12-08; found by reading the code for SH17's links inside
+the mount, `ARIADNE_SHELL_SH17.md` 5.4). A `load:` inside a sandboxed document that linked what it
+loads read-write to the document's read-only settings hole (`link: {s: {to: host.settings.theme,
+mode: rw}}`) wrote the shell's setting in process: a write through a writable transparent link
+followed the whole chain of links, whatever each link on it allowed. A write through a chain now
+lands on its terminal only when every link on the chain writes through, and is refused at the
+first that does not, a read-only or an opaque link (`state::resolveWriteLink`, a
+`read_only_error` naming it): on the link, below it, atomically, as data, as a tree, or as a
+widget's seed. Out of process the shell's gate already refused it where the write lands; one
+whose chain passes a read-only link and ends inside the mount, which it took, is refused there
+too (`MountWriteGate::check_apply`, "a write through a read-only link"). A write straight on a
+read-only hole still stays on the hole. Tests: `ariadne_sandbox_test`'s
+`ALinkThroughAReadOnlyHoleDoesNotWriteItsTarget` (failed before), its out-of-process twin in
+`ariadne_sandbox_programs_test`, and `state_writable_link_test`'s chains past a read-only and an
+opaque link.
+
 **Untrusted bytes in native readers.** A sandboxed document's datasets, scene sources, pictures
 and videos are a stranger's bytes handed to native readers: VTK's, the mesh and image decoders,
 the media player. Those are not memory-safe. So a sandboxed document may load only the formats
@@ -2042,7 +2059,8 @@ is read on every other.
   fetches, and a value a program wrote into the leaf, keep to the allowlist. The operator keeps
   the user's links to it with a policy line, `user-links allowlist` (docs/ARIADNE.md §10.3). With
   the network off nothing is fetched. In the browser a server that does not send CORS headers
-  still cannot be read; a relay on the hub's own origin is the plan for those (SH18b).
+  cannot be read by the page; a host whose policy names the hub's media relay
+  (`media-relay URL NAME`, docs/ARIADNE.md §10.3; SH18b §8) gets those through the hub.
 - **The Settings page and the applications' pages are widgets every backend has** (a radio, a
   combo, a text field, a checkbox, a colour field, a slider, and `app_settings:`'s sections, a rule
   and a title where there is no collapsing header), so they work in FTXUI and tvision as in arigl.

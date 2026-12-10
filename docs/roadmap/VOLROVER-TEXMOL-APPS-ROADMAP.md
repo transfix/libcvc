@@ -1,13 +1,13 @@
 # VolumeRover and TexMol as Ariadne Applications — Roadmap (sketch)
 
-**Status:** 2026-12-09. Joe accepted every §9 recommendation, then moved PEDetection from "left
+**Status:** 2026-12-10. Joe accepted every §9 recommendation, then moved PEDetection from "left
 behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b were built in parallel sessions, and all five
 have merged: PP1 (#1620), V1 (#1625), M0b (#1622), V0 (#1621) and CC1 (#1619). CC1 (§4.2, ARIADNE.md
 §6.5) came with §7.6's fixes, and lists PP1's `params/` as a collection, V1's `tight_cocone` in
 `mesh/` and V0's `volume_filters` in `volume/`. V11a has started, and Joe added per-case FUMPE data
-packages to it (§2.4). V2 (#1757) has merged, and V3 (#1759) is in review. V4, the HLS surface, is
-built in #1816: one port for VolumeRover's Tools › HLS Surface and TexMol's T2 HLevelSet, which V5
-can start on.
+packages to it (§2.4). V2 (#1757) and V3 (#1759) have merged. V4, the HLS surface, is built in
+#1816: one port for VolumeRover's Tools › HLS Surface and TexMol's T2 HLevelSet, which V5 can start
+on.
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
 in volrover and texmol that we havent ported, then we need new versions of both volrover and texmol
@@ -163,7 +163,7 @@ SecondaryStructures.
 |---|---|---:|---|---|---|---|
 | TightCocone | A watertight surface from a point cloud (Tight Cocone, optionally Robust Cocone); also boundary points from a volume | about 825 unique, plus 3.3k cocone copies and 1.7k of GVF / segmentation code | UT LGPL-2.1, all 21 files | CGAL Delaunay_triangulation_3 (GPL); Boost | Tools › Tight Cocone | The core, with no public API and no surface extraction |
 | Curation | Tight Cocone, then pockets and tunnels by stable manifolds, then all but N filled | about 4.4k, plus cocone copies | UT LGPL-2.1, all 29 files | As TightCocone | Tools › Surface Curation | Yes (V2, transfix/libcvc#1757): `cvc::surface_curation`, on the stable manifolds it shares with PocketTunnel |
-| SuperSecondaryStructures | Tight Cocone, then the inside cells split into stable-manifold segments; the N largest kept | about 2.6k, plus cocone copies | UT LGPL on 2 files, none on 22 | As TightCocone | Tools › SuperSecondary Structures | No |
+| SuperSecondaryStructures | Tight Cocone, then the inside cells split into stable-manifold segments; the N largest kept | about 2.6k, plus cocone copies | UT LGPL on 2 files, none on 22 (Joe, 2026-11-28: LGPL-2.1 like the rest, §9 item 3) | As TightCocone | Tools › SuperSecondary Structures | Yes (V3, transfix/libcvc#1759): `cvc::super_secondary_structures` |
 | HLevelSet | A cubic B-spline level-set surface from points (Xu–Li), and atoms' SES, as a volume | 10,755 compiled | UT LGPL-2.1 | VolMagick, Boost | Tools › HLS Surface | Yes (V4, transfix/libcvc#1816): `cvc::hls_surface`, points and atoms; TexMol's T2 `mol.hls` |
 | MMHLS | Multi-domain meshes with gaps: per-label HLS volumes, partition surfaces, non-intersecting meshes | about 6.8k (plus 2k of case tables) | LGPL-2.1 on 19 files, none on 9 | HLevelSet, FastContouring, Qt | MMHLS › GenerateRawV, GenerateMesh | Part: `cvc::class_surfaces` (no HLS, no gaps) |
 | MSLevelSet, HigherOrderSegmentation, MultiphaseSegmentation | Mumford–Shah (Chan–Vese) level-set segmentation: two-phase, with higher-order terms, and multiphase (n functions, 2^n phases); one inheritance chain | 1,623 + 1,791 + 1,270 | LGPL-2.1, © Technical University of Denmark | CUDA only (legacy cutil, texture references) | MSLevelSet, HOLevelSet and MultiPhase Segmentation | No |
@@ -285,13 +285,27 @@ continues from that plan's P11.
   keeps neighbours apart (2), a cell that flows into two maxima joins the one that grows first, in
   CGAL's cell order there and tet_complex's here, so a few cells (1%) move between neighbouring
   features, every feature keeping its kind, mouths, maxima and kept flag.
-- **V3 Super-secondary structures (S),** on V1 and the same stable manifolds:
+- **V3 Super-secondary structures (S). Built in transfix/libcvc#1759** (stacked on V2's #1757),
+  on V1 and the same stable manifolds:
   - the segments come back as geometries on the state tree, not as `.off` and `.rawc` files in the
     current directory;
   - the legacy code reads flatness, cocone φ and flat φ but calls `tcocone` with constants
     (`supersecondary_structures.cpp:214-216, 332`). The port uses the parameters, and the A/B runs
     with the constants;
-  - licence: 22 of its files have no header (§9 item 3).
+  - licence: 22 of its files have no header (§9 item 3). Joe's ruling of 2026-11-28 makes them
+    LGPL-2.1 like the rest; recorded in `super_secondary.h` and tools/volrover-goldens/README.md.
+
+  `cvc::super_secondary_structures` (`cvc supersecondary`, `super-secondary.compute`, pycvc, the
+  mesh_lab request `super_secondary`, `mesh/super_secondary.ari`). The merge ratio and segment
+  count default to VolumeRover2's dialog's (1.2 and 10): the legacy Parameters' 0.3², squared
+  again, merges nothing. What #1759 found (tools/volrover-goldens/README.md): given the legacy
+  marking the port is the legacy's segment for segment and facet for facet on the small cases; on
+  1GRL, where the largest segments merge 140 and more maxima, which neighbours merge depends on
+  the order club_segment meets their facets (CGAL's cell order there, tet_complex's here), so the
+  same segmented cells and maxima group into 206 segments to 201. The legacy robust mode ran Robust
+  Cocone before computing the cells' Voronoi vertices (supersecondary_structures.cpp:273, the
+  vertices at 315), measuring its big balls from unset points; the port runs it as TightCocone
+  does.
 - **V4 HLS surface (M). Built in transfix/libcvc#1816.** HLevelSet, ported once for VolumeRover's
   HLS Surface and TexMol's T2 (`mol.hls`):
   - the Xu–Li surface from points and the atoms' SES, each a stepper over the narrow band, with the
@@ -590,7 +604,7 @@ serves them later; moving them is not part of this plan.
 | Tools › Tight Cocone | `mesh/tight_cocone` | V1 |
 | Tools › Contour Tiler | `mesh/contour_tiler` and `volume_grid`'s Contours tab | Built (P4, P10) |
 | Tools › LBIE Mesh Generation, Quality Improvement | `mesh/fe_controls` | Built; hex meshes are V9 |
-| Tools › SuperSecondary Structures | `mesh/super_secondary` | V3 |
+| Tools › SuperSecondary Structures | `mesh/super_secondary` | Built (V3) |
 | MMHLS › GenerateRawV, GenerateMesh | `volume/multi_domain_mesh` | V5 |
 | MSLevelSet, HOLevelSet, MultiPhase Segmentation | `volume/level_set` | V6 |
 | GenSeg (VolumeGridRover's segmentation) | `volume_grid`'s Segmentation tab, with paper mode | Built (P5, P6, P9) |

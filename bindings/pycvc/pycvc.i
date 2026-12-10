@@ -1476,6 +1476,7 @@ struct pycvc_py_conversion {
 %include "pycvc_pocket_tunnel.i"        // after segmentation.i: it uses _params_from
 %include "pycvc_secondary_structures.i" // ... as this does
 %include "pycvc_surface_curation.i"     // ... and this
+%include "pycvc_super_secondary.i"      // ... and this
 %include "pycvc_hls_surface.i"          // after mol.i: it takes a molecule
 
 // ── UTF-8 display-width utilities (cvc::text, roadmap §17) ───────────────

@@ -331,6 +331,30 @@ def surface_curation_job(geom, params=None, **keywords):
     return _surface_curation_job(geom, _params_from(surface_curation_params, params, keywords,
                                                     "surface_curation_job"))
 %}
+// The super-secondary structures job (cvc/geometry/super_secondary.h; pycvc_super_secondary.i
+// wraps the result and its parameters): pycvc.super_secondary_job(g, segments=5, ...) or
+// (g, pycvc.super_secondary_params(...)).
+PYCVC_RESULT_JOB(result_job_super_secondary_result, cvc::super_secondary_result)
+%exception _super_secondary_job {
+  try {
+    $action
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%inline %{
+std::unique_ptr<cvc::result_job<cvc::super_secondary_result>>
+_super_secondary_job(const cvc::geometry &g, const cvc::super_secondary_params &p) {
+  return cvc::super_secondary_job(g, p);
+}
+%}
+%pythoncode %{
+def super_secondary_job(geom, params=None, **keywords):
+    """super_secondary_structures as a resumable job: step(budget), progress(), phase(), cancel(),
+    result()."""
+    return _super_secondary_job(geom, _params_from(super_secondary_params, params, keywords,
+                                                   "super_secondary_job"))
+%}
 // The tiler job (cvc/geometry/tiler.h; pycvc_tiler.i wraps the result and its parameters):
 // pycvc.tile_contours_job(stack, curation_delta=0.01, ...) or (stack, pycvc.tile_params(...)).
 PYCVC_RESULT_JOB(result_job_tile_result, cvc::tile_result)

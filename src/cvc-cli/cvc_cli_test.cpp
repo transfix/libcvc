@@ -3479,6 +3479,68 @@ TEST_F(CvcCliTest, CurateAPlaneFails) {
   EXPECT_NE(std::string::npos, bad.output.find("merge_ratio")) << bad.output;
 }
 
+// cvc supersecondary (the SuperSecondaryStructures port, V3).
+
+TEST_F(CvcCliTest, SupersecondaryHelp) {
+  auto r = cvc("supersecondary --help");
+  EXPECT_EQ(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("--merge-ratio"));
+  EXPECT_NE(std::string::npos, r.output.find("--segments"));
+  EXPECT_NE(std::string::npos, r.output.find("--robust"));
+  EXPECT_NE(std::string::npos, r.output.find("--each"));
+  EXPECT_NE(std::string::npos, r.output.find("-opc"));
+}
+
+TEST_F(CvcCliTest, SupersecondaryOfADumbbell) {
+  // dumbbell.pts: two balls joined by a narrow neck; the two largest segments are the balls.
+  const std::string in = path("dumbbell.off"), out = path("segments.rawc");
+  if (!write_golden_input_off("skeleton/dumbbell.pts", in))
+    GTEST_SKIP() << "tools/volrover-goldens/inputs not found";
+  auto r = cvc("supersecondary \"" + in + "\" -o \"" + out + "\" --segments 2 --each --surface \"" +
+               path("wt.off") + "\" --features \"" + path("f.txt") + "\"");
+  SKIP_WITHOUT_SKELETON(r);
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("0 volume ")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find(" shown 1\n")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("Wrote 2 of ")) << r.output;
+  cvc::app app;
+  cvc::geometry all(app, out), first(app, path("segments_00.rawc")),
+      second(app, path("segments_01.rawc")), wt(app, path("wt.off"));
+  EXPECT_GT(first.num_tris(), 0u);
+  EXPECT_GT(second.num_tris(), 0u);
+  EXPECT_EQ(all.num_tris(), first.num_tris() + second.num_tris());
+  EXPECT_EQ(all.const_colors().size(), all.num_points());
+  EXPECT_GT(wt.num_tris(), 0u);
+  EXPECT_FALSE(fs::exists(path("segments_02.rawc")));
+  const std::string list = slurp(path("f.txt"));
+  EXPECT_EQ(0u, list.rfind("# cvc supersecondary ", 0)) << list;
+}
+
+TEST_F(CvcCliTest, SupersecondaryTakesTheLegacyFlags) {
+  const std::string in = path("dumbbell.off");
+  if (!write_golden_input_off("skeleton/dumbbell.pts", in))
+    GTEST_SKIP() << "tools/volrover-goldens/inputs not found";
+  auto r = cvc("supersecondary \"" + in + "\" -o \"" + path("s.rawc") +
+               "\" -mr 0 -opc 1 -thif 5 -thff 10 -L");
+  SKIP_WITHOUT_SKELETON(r);
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("-L is accepted and ignored")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("Wrote 1 of ")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find(" maxima 1 ")) << r.output;
+}
+
+TEST_F(CvcCliTest, SupersecondaryOfAPlaneFails) {
+  const std::string in = path("plane.off");
+  write_plane_off(in);
+  auto r = cvc("supersecondary \"" + in + "\" -o \"" + path("p.rawc") + "\"");
+  SKIP_WITHOUT_SKELETON(r);
+  EXPECT_NE(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("one plane")) << r.output;
+  auto bad = cvc("supersecondary \"" + in + "\" -o \"" + path("p.rawc") + "\" --segments -1");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("segments")) << bad.output;
+}
+
 TEST_F(CvcCliTest, SecondaryHelp) {
   auto r = cvc("secondary --help");
   EXPECT_EQ(0, r.exit_code);

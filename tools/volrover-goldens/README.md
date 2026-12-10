@@ -13,7 +13,7 @@ those outputs reproducibly:
    tests read them.
 
 GPL code may be built here, and only here. The libraries that need CGAL (Skeletonization,
-SecondaryStructures, ContourTiler, PocketTunnel, TightCocone, Curation) build against a CGAL where CMake finds it (cvcpkg's, in CI). Nothing built here is linked into
+SecondaryStructures, ContourTiler, PocketTunnel, TightCocone, Curation, SuperSecondaryStructures) build against a CGAL where CMake finds it (cvcpkg's, in CI). Nothing built here is linked into
 libcvc, cvcGL or pycvc, and nothing here is installed or packaged.
 
 ```bash
@@ -524,8 +524,104 @@ It needs CGAL, as PocketTunnel does (`--libs curation` builds it alone); volrove
   hundred cells keeps its kind, mouths and kept flag, its cells and volume within 5%, and the curated
   surfaces enclose the same volume within 2%.
 
-**Platforms:** the goldens were first made on Windows with MSVC 2022 and CGAL 6.0.1; the committed
-ones are CI's check's on ubuntu-24.04 with GCC, as for the other CGAL libraries.
+**Platforms:** the goldens were made on Windows with MSVC 2022 and CGAL 6.0.1. CI's check on
+ubuntu-24.04 with GCC makes the same files (transfix/libcvc#1757's run).
+
+## SuperSecondaryStructures
+
+SuperSecondaryStructures is `src/SuperSecondaryStructures`, VolumeRover2's Tools > SuperSecondary
+Structures: Tight Cocone (optionally after Robust Cocone), then the inside split into the stable
+manifolds of the distance function's maxima inside the surface, merged by a merge ratio, the
+largest few written as segments (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §2.4, V3). It needs
+CGAL (`--libs supersecondary` builds it alone); volrover's CI builds with `DISABLE_CGAL`, so this
+is its first build in years. Two of its files carry UT's LGPL-2.1 header and 22 none; Joe ruled
+on 2026-11-28 that those are LGPL-2.1 like the rest of the UT CVC code.
+
+- **What is built:** every legacy source but `main.cpp.unused` and `segment.cpp.unused`, two of
+  them from patched copies in the build tree (a patch that does not apply fails the configure):
+  - **`tcocone.cpp`**, with the same two `CGAL_assertion()`s whose `has_vertex()` calls fill the
+    indices the code then uses: plain calls, as the port makes them;
+  - **`supersecondary_structures.cpp`** calls the driver's `supersecondary_driver_report()` after
+    `compute_smax()`; it keeps its triangulation in a local and its clusters in a global, and the
+    hook reads them and changes nothing.
+
+- **What is shimmed:** `shim/cvcraw_geometry/cvcgeom.h`, and `shim/VolMagick/VolMagick.h` for the
+  `Volume` the header names. `shim/supersecondary_huge.h`, force-included, makes the legacy's
+  `HUGE` `HUGE_VAL` (+infinity) after `math.h` on every platform: the legacy build's
+  `-DHUGE=1000000` breaks MSVC's own `HUGE` (the C runtime's +infinity), and glibc 2.27 and later
+  define none. The legacy never ran with 1000000: older glibc redefined it as `FLT_MAX`. Every
+  use starts a search for a largest volume or radius or a least squared circumradius.
+- **Inputs:** `inputs/supersecondary/<case>.json` names an input of another library and the legacy
+  `Parameters` (`merge_ratio`, which `surfaceReconstruction` squares; `seg_number`; `robust`,
+  `bb_ratio`, `theta_if`, `theta_ff`; the Parameters' own defaults where left out: merge ratio 0.09,
+  30 segments). The legacy reads `flatness_ratio`, `cocone_phi` and `flat_phi` and runs Tight Cocone
+  with its constants, so the driver takes none of them and the port's A/B runs with the constants
+  (its defaults).
+- **Goldens:** for each case, in `src/cvc/tests/data/volrover-goldens/supersecondary/`:
+  - `<case>.sss.txt`: every segment (volume, cells, maxima), the triangulation's vertices, the
+    facets `write_wt` writes (the watertight surface) and `write_smax` writes for each segment, and
+    Tight Cocone's marking; `supersecondary_driver.cpp` gives the format. The legacy writers still
+    write `seg.surf` and `seg_NN_seg.off` / `.rawc` in the scratch directory; `<case>.json` lists
+    them;
+  - `<case>.json`: the counts, the volrover commit, the platform and the SHA-256.
+
+  `--check` compares a remade `.sss.txt` by content: the facets as sets of corner coordinates (the
+  legacy writers face them either way), volumes to within 1e-9. `1grl`, which the legacy does not
+  repeat (below), it compares within the spread seen.
+
+| Case | Input | Parameters | What it covers |
+|---|---|---|---|
+| `dumbbell` | `skeleton/dumbbell` | 1.2, 10 | two balls and a neck: the balls the two largest segments |
+| `capsule` | `skeleton/capsule` | 1.2, 10 | one capsule |
+| `helices_and_sheet` | `secondary/helices_and_sheet` | 1.2, 10 | three capsules of a helix's radius beside a slab of a sheet's thickness |
+| `helices_and_sheet_legacy_defaults` | `secondary/helices_and_sheet` | 0.09, 30 | the legacy Parameters' defaults: the merge ratio, squared again, merges nothing |
+| `1grl` | `secondary/1grl` | 1.2, 10 | PDB 1GRL's surface at a 2 Å map's resolution |
+| `noisy_sphere_robust` | `tightcocone/noisy_sphere` | robust, 1/16, 1.2, 10 | Robust Cocone first |
+
+The 1.2 and 10 are VolumeRover2's dialog's merge ratio and segment count, the port's defaults.
+
+`super_secondary_test` compares the port with these goldens at two levels:
+- **after Tight Cocone** (`MatchesTheLegacyLibraryAfterTightCocone`): given the legacy marking
+  (`../../src/cvc/geometry/super_secondary/super_secondary_marked.h`), the port's own stages make
+  the same surface, and on `dumbbell`, `capsule` and both `helices_and_sheet` cases every segment
+  with the same cells and maxima, volumes to 1e-12, and every written segment's facets. On `1grl`
+  the largest segments merge 140 and more maxima, and `club_segment` compares a merged segment by
+  its larger maximum, so which neighbours merge depends on the order it meets their facets in
+  (CGAL's cell order in the legacy, tet_complex's in the port): the same 29,897 segmented cells,
+  1,092 maxima and volume, in 206 segments to the legacy's 201;
+- **end to end** (`MatchesTheLegacyLibrary`): on the four small cases the port's Tight Cocone marks
+  the legacy's cells, and the surface and segments are the legacy's. On `1grl` the surfaces differ
+  by 8 triangles of 19,170 and the segmented volume by 0.02% (214 segments to 201).
+
+**The legacy robust mode measures its big balls from unset points.** `surfaceReconstruction` calls
+`robust_cocone` right after inserting the points (`supersecondary_structures.cpp:273`), and
+computes the cells' Voronoi vertices only after it (`initialize` and
+`compute_voronoi_vertex_and_cell_radius` at 315); TightCocone computes them first
+(`tight_cocone.cpp:643-652`). Robust Cocone's `compute_cell_radius` reads each cell's Voronoi
+vertex, so it marks big balls from unset points and keeps other points. On `noisy_sphere_robust`
+its surface has 1,780 triangles; the port runs Robust Cocone as Tight Cocone does and makes Tight
+Cocone's robust surface, 3,486 triangles (V1's golden for the same input). `super_secondary_test`
+prints the legacy's numbers for that case and compares it with nothing.
+
+**The legacy does not repeat itself on `1grl`.** Four runs of one Windows build on the same input
+made two Tight Cocone markings: the committed golden's (35,592 outside cells, a surface of 19,170
+facets, 201 segments) once, and three times another (35,667 outside cells, 19,166 facets, of which
+284 are not in the committed surface). From that second marking Windows merged 186 segments and
+CI's Linux check 187: the same 29,867 cells and 1,078 maxima, grouped differently because
+`club_segment` depends on the order it meets facets in. The cause is not found: not `HUGE` (186
+segments with 1000000, +infinity and MSVC's own) and not medax's unpatched assertions (their
+writes do not change from run to run). `--check` compares `1grl` within that spread, with margin
+(`SSS_UNREPEATABLE` and `SSS_SPREAD` in `make_goldens.py`): as many segments to 10%, the segmented
+cells to 1%, their maxima to 5% and their volume to 0.1%, and the surface's facets and the outside
+cells differing in at most 5% of the committed ones. The committed golden stays: its marking is
+the closer to the port's (8 surface triangles apart), and `super_secondary_test`'s numbers above
+are against it. The port's 214 segments are 15% and 14% more than the other marking's 186 and 187,
+outside the end-to-end test's 10%. The five small cases repeat exactly, run to run and on both
+platforms.
+
+**Platforms:** the goldens were made on Windows with MSVC 2022 and CGAL 6.0.1. CI's check on
+ubuntu-24.04 with GCC makes the same files for the five small cases and, for `1grl`, the second
+marking's 187 segments (transfix/libcvc#1759's run).
 
 ## HLevelSet
 
@@ -540,7 +636,9 @@ by nothing.
   `getHigherOrderLevelSetSurface_Xu_Li_N` (MMHLS's multi-domain scheme: the box and size given).
   It is built without FMA contraction (`/fp:precise`, `-ffp-contract=off`), as the port is.
 - **What is shimmed:** `shim-hls/VolMagick/VolMagick.h`, the `Volume` the method fills (floats, x
-  fastest), and `shim-hls/boost/tuple/tuple.hpp`, `std::tuple` for the `boost::tuple` it returns.
+  fastest; it includes `<cstring>` for the legacy's `memcpy`, which MSVC's headers bring in and
+  libstdc++'s do not), and `shim-hls/boost/tuple/tuple.hpp`, `std::tuple` for the `boost::tuple`
+  it returns.
 - **The driver:** `hls_driver.cpp` replaces the global `operator new` with zeroed blocks four times
   the size asked: the legacy writes its shell list past the output array when more than a third of
   the grid lies on the shell (`InitialData_Scatter`), and its prefilter reads past the distance

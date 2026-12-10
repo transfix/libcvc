@@ -55,6 +55,7 @@
 // verbs are absent without a compiled cvc::net backend; fetch is always there.
 
 #include <atomic>
+#include <cvc/net/http_client.h>
 #include <functional>
 #include <memory>
 #include <string>
@@ -132,6 +133,16 @@ HostGet host_get(cvc::app &app, const std::string &url, const std::string &auth,
 // this thread. Elsewhere it is host_get, and `done` is called before this returns.
 void host_get_start(cvc::app &app, const std::string &url, const std::string &auth,
                     const NetAccess &access, std::function<void(HostGet)> done);
+
+// A request the host makes for itself with a method, headers and a body (the media relay's ticket,
+// media.h), on host_get's terms for `req.url` and `auth`. Unlike host_get's, the result's `body`
+// and `content_type` are the reply's whatever its status, so a caller can read a refusal's words;
+// `ok` is still for a 2xx only.
+HostGet host_send(cvc::app &app, cvc::net::HttpRequest req, const std::string &auth,
+                  const NetAccess &access);
+// host_send without blocking where `app`'s transport starts requests, as host_get_start.
+void host_send_start(cvc::app &app, cvc::net::HttpRequest req, const std::string &auth,
+                     const NetAccess &access, std::function<void(HostGet)> done);
 
 } // namespace ariadne
 } // namespace cvc

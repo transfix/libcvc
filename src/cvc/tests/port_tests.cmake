@@ -26,6 +26,8 @@ set(CVC_PORT_TESTS
   tight_cocone_intrinsics_test
   surface_curation_test
   surface_curation_intrinsics_test
+  super_secondary_test
+  super_secondary_intrinsics_test
   contour_stack_test
   point_classes_test
   molecule_test
@@ -117,6 +119,14 @@ target_compile_definitions(tight_cocone_intrinsics_test PRIVATE
 target_compile_definitions(surface_curation_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 target_compile_definitions(surface_curation_intrinsics_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+
+# super_secondary_test compares the SuperSecondaryStructures port with the legacy library's goldens
+# the same way, and super_secondary_intrinsics_test reads the skeleton's inputs and loads the
+# super_secondary component from the source tree.
+target_compile_definitions(super_secondary_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+target_compile_definitions(super_secondary_intrinsics_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 
 # hls_surface_test compares the HLevelSet port with the legacy library's goldens the same way: the

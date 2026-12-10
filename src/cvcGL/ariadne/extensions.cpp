@@ -24,6 +24,7 @@
 
 #include <cvc/geometry/pocket_tunnel_intrinsics.h>        // install_pocket_tunnel_intrinsics
 #include <cvc/geometry/secondary_structures_intrinsics.h> // install_secondary_structures_intrinsics
+#include <cvc/geometry/super_secondary_intrinsics.h>      // install_super_secondary_intrinsics
 #include <cvc/geometry/surface_curation_intrinsics.h>     // install_surface_curation_intrinsics
 #include <cvc/geometry/tight_cocone_intrinsics.h> // install_tight_cocone_intrinsics
 #include <cvc/gl/ariadne/contour_lab_nodes.h>
@@ -75,6 +76,7 @@ void register_cvcgl_extensions(cvc::app &app) {
   cvc::install_pocket_tunnel_intrinsics(app);        // (pocket-tunnel.compute g) likewise
   cvc::install_secondary_structures_intrinsics(app); // (secondary-structures.compute g) likewise
   cvc::install_surface_curation_intrinsics(app);     // (curation.compute g) likewise
+  cvc::install_super_secondary_intrinsics(app);      // (super-secondary.compute g) likewise
   cvc::install_hls_surface_intrinsics(app);          // (hls.surface g), (mol.hls m) likewise
   register_swarm_node_types(app);       // "nav_swarm", "swarm_layer"
   register_entity_node_types(app);      // "entity_layer"

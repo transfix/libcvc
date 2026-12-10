@@ -238,6 +238,32 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     PROPERTIES RESOURCE_LOCK cvcgl_gl_context
                SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
 
+  # `arigl test` end to end (arigl_test_command_test.cpp, docs/ARIADNE.md §13): the built arigl, run
+  # as a launcher would (../ari/ari_run.h), on documents with a scene: passing, failing, TAP, and
+  # tests that wait for a volume_grid's segmentation and a mesh_lab's decimation. Each run renders
+  # offscreen, so it takes the GL-context lock; it skips where nothing renders unless
+  # CVC_REQUIRE_RENDER is set.
+  if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN)
+    add_executable(arigl_test_command_test arigl_test_command_test.cpp)
+    target_link_libraries(arigl_test_command_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+    add_dependencies(arigl_test_command_test arigl)
+    # As src/ari/CMakeLists.txt does: discovery at test time on macOS and with a generous timeout
+    # on Windows and Linux.
+    include(GoogleTest)
+    if(APPLE)
+      macro(gtest_discover_tests)
+        _gtest_discover_tests(${ARGV} DISCOVERY_MODE PRE_TEST DISCOVERY_TIMEOUT 120)
+      endmacro()
+    else()
+      macro(gtest_discover_tests)
+        _gtest_discover_tests(${ARGV} DISCOVERY_TIMEOUT 120)
+      endmacro()
+    endif()
+    gtest_discover_tests(arigl_test_command_test
+                         PROPERTIES ENVIRONMENT "ARI_BINARY=$<TARGET_FILE:arigl>"
+                                    RESOURCE_LOCK cvcgl_gl_context)
+  endif()
+
   # Relay byte streams (RELAY_STREAMS.md §1.7, X8b) through stock arisrv: two arigl clients in
   # conference mode, Alice and Bob, run src/arisrv/tests/stream_arigl.ari at once (relay_pair.py
   # --peer-arg). Both join the room; Alice opens a stream to Bob, which the relay may refuse once

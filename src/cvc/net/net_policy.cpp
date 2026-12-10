@@ -229,6 +229,29 @@ const OidcIssuer *NetPolicy::oidc_issuer(const std::string &issuer) const {
   return nullptr;
 }
 
+std::string NetPolicy::set_media_relay(const std::string &url, const std::string &credential) {
+  if (!relay_.empty())
+    return "a second media-relay (one relay per host)";
+  std::string why;
+  const std::optional<Origin> o = parse_origin(url, &why);
+  if (!o)
+    return "media-relay: " + why;
+  if (o->scheme != "http" && o->scheme != "https")
+    return "media-relay takes an http(s) URL";
+  const std::size_t path = url.find('/', url.find("//") + 2);
+  if (path == std::string::npos)
+    return "media-relay: '" + url + "' needs a path (https://hub.example/media/)";
+  if (url.find_first_of("?#") != std::string::npos)
+    return "media-relay: '" + url + "' has a query";
+  if (credential.empty() || credential.size() > 64 ||
+      credential.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                                   "0123456789._-") != std::string::npos)
+    return "media-relay: '" + credential + "' is not a credential name (1-64 of A-Z a-z 0-9 . _ -)";
+  relay_.url = url.back() == '/' ? url : url + "/";
+  relay_.credential = credential;
+  return std::string();
+}
+
 bool parse_net_policy(const std::string &text, NetPolicy &into, std::string *error,
                       const std::string &source) {
   std::istringstream in(text);
@@ -282,9 +305,14 @@ bool parse_net_policy(const std::string &text, NetPolicy &into, std::string *err
         return fail(error, where + "user-links takes allowlist or any");
       if (w[1] == "allowlist")
         into.keep_user_links_to_allowlist();
+    } else if (w[0] == "media-relay") {
+      if (w.size() != 3)
+        return fail(error, where + "media-relay takes a URL and a credential name");
+      if (const std::string bad = into.set_media_relay(w[1], w[2]); !bad.empty())
+        return fail(error, where + bad);
     } else {
       return fail(error, where + "unknown directive '" + w[0] +
-                             "' (allow, credential, oidc, oidc-client or user-links)");
+                             "' (allow, credential, oidc, oidc-client, user-links or media-relay)");
     }
   }
   return true;

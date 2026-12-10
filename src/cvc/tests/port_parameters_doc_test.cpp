@@ -26,6 +26,7 @@
 #include <cvc/geometry/pocket_tunnel_params.h>
 #include <cvc/geometry/secondary_structures_params.h>
 #include <cvc/geometry/skeleton_params.h>
+#include <cvc/geometry/super_secondary_params.h>
 #include <cvc/geometry/surface_curation_params.h>
 #include <cvc/geometry/tight_cocone_params.h>
 #include <cvc/geometry/tiler_params.h>
@@ -90,6 +91,7 @@ std::vector<generated_table> generated() {
       table<cvc::material_params>("material_params"),
       table<cvc::tight_cocone_params>("tight_cocone_params"),
       table<cvc::surface_curation_params>("surface_curation_params"),
+      table<cvc::super_secondary_params>("super_secondary_params"),
       table<cvc::hls_surface_params>("hls_surface_params"),
   };
 }

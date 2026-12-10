@@ -531,12 +531,15 @@ value_t intrinsic_state_data_set(intrinsics_context *ctx, call_args args) {
 namespace {
 
 // A writable transparent link routes a write to its target, as state-set's value() does: the
-// target, its chain added to `pins`.
+// target, its chain added to `pins`. A chain that passes a link a write may not go through is
+// refused, as value() refuses it (read_only_error, naming that link).
 state_ptr write_through_link(state_ptr node, std::vector<state_ptr> &pins) {
   if (node && node->isLink() && node->linkMode() == cvc::state::link_mode::transparent &&
       node->linkWritable()) {
     cvc::state::link_resolution lr = node->resolveLink();
     if (lr.kind == cvc::state::link_resolution_kind::resolved && lr.target_owned) {
+      if (!lr.read_only_hop.empty())
+        lr = node->resolveWriteLink(); // throws, unless the chain writes through by now
       for (state_ptr &p : lr.target_pins)
         pins.push_back(std::move(p));
       return std::move(lr.target_owned);
