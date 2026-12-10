@@ -1226,6 +1226,11 @@ struct ConferenceSession {
                    "device's tag\n",
                    cvc::device_keys_available() ? "no seed could be read or made"
                                                 : "no OpenSSL in this build");
+    // Streams are end to end encrypted with it, each end checked against the key the relay
+    // publishes for the other (RELAY_STREAMS.md §2.2); without it they are plain.
+    streams_->set_e2ee(deviceKey, [&app, room](const std::string &pid) {
+      return cvc::ariadne::conference::read_participant_device_key(app, room, pid);
+    });
     bool ok = false;
     if (want_grpc) {
 #if CVC_ENABLE_GRPC

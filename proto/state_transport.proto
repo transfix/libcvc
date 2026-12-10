@@ -263,7 +263,9 @@ message StreamOpen {
 
 message StreamCredit {
   bytes stream_id = 1;
-  uint64 bytes = 2; // how many more bytes the receiver will take
+  uint64 bytes = 2;     // how many more bytes the receiver will take
+  bytes handshake = 3;  // the first credit's: the receiver's half of the end-to-end handshake
+                        // (RELAY_STREAMS.md §2.2, X9), opaque to the relay; at most 4 KiB
 }
 
 message StreamData {

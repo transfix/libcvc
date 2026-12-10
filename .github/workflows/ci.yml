@@ -709,6 +709,7 @@ jobs:
              && git cat-file -e "${base}^{commit}" 2>/dev/null; then
             if ! git diff --name-only "$base" HEAD -- src/ariadne_wasm \
                    src/cvc/tests/ariadne_wasm_browser_test.cpp                    src/cvc/tests/ariadne_saved_settings_web_test.cpp \
+                   src/cvc/tests/relay_stream_e2ee_test.cpp \
                    src/cvc/ariadne inc/cvc/ariadne src/cvc/state inc/cvc/state \
                    CMakeLists.txt src/cvc/CMakeLists.txt CMake cvcpkg/recipes/libcvc \
                    .github/workflows/ci.yml | grep -q .; then
@@ -734,11 +735,13 @@ jobs:
           test -f "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           echo "CVC_EMSDK_DIR=$RUNNER_TEMP/emsdk" >> "$GITHUB_ENV"
 
-      - name: Install the wasm deps (boost, pegtl, yaml-cpp, the compression libraries)
+      # libsodium and openssl: a relay byte stream's end-to-end encryption, as a page runs it
+      # (relay_stream_e2ee_test below).
+      - name: Install the wasm deps (boost, pegtl, yaml-cpp, the compression libraries, libsodium, openssl)
         if: steps.paths.outputs.run == 'true'
         run: |
           mkdir -p "$WASM_DEPS"
-          for p in zlib bzip2 xz zstd boost pegtl yaml-cpp; do
+          for p in zlib bzip2 xz zstd boost pegtl yaml-cpp libsodium openssl; do
             echo "=== $p ==="
             cvcpkg install "$p" --prefix "$WASM_DEPS" \
               --platform wasm --arch wasm32 --config release --link static \
@@ -767,7 +770,11 @@ jobs:
           # Without yaml-cpp no document loads, and every case that runs a guest skips.
           grep -q "Ariadne: .ari YAML loader ENABLED" configure.log \
             || { echo "::error::the wasm configure did not find yaml-cpp (the .ari loader is a stub)"; exit 1; }
-          cmake --build build-wasm --target ariadne_wasm_browser_test             ariadne_saved_settings_web_test -j"$(nproc)"
+          grep -q "cvc::net: E2EE with" configure.log \
+            || { echo "::error::the wasm configure did not find libsodium"; exit 1; }
+          grep -q "cvc::state: device keys ENABLED" configure.log \
+            || { echo "::error::the wasm configure did not find OpenSSL (no device keys)"; exit 1; }
+          cmake --build build-wasm --target ariadne_wasm_browser_test             ariadne_saved_settings_web_test relay_stream_e2ee_test -j"$(nproc)"
 
       - name: Run the guests on the browser backend under node
         if: steps.paths.outputs.run == 'true'
@@ -775,6 +782,20 @@ jobs:
           node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
           "$node" --version
           "$node" build-wasm/bin/ariadne_wasm_browser_test.js --gtest_color=no
+
+      # RELAY_STREAMS.md §2.2 (X9): a stream's handshake and cipher in the browser's build. It must
+      # run, not skip: a page has libsodium and device keys.
+      - name: A relay stream's end-to-end encryption, as a page runs it (under node)
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          out=$("$node" build-wasm/bin/relay_stream_e2ee_test.js --gtest_color=no) \
+            || { echo "$out"; exit 1; }
+          echo "$out"
+          if grep -q "SKIPPED" <<<"$out"; then
+            echo "::error::relay_stream_e2ee_test skipped in the wasm build"
+            exit 1
+          fi
 
       # docs/roadmap/ARIADNE_SHELL.md 4.13 (SH16): the shell's settings in the page's localStorage,
       # across a reload. A reload is two node processes on one --localstorage-file (node's Web
