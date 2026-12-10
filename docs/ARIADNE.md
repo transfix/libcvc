@@ -4340,6 +4340,7 @@ entry warns. An entry is one of:
   | `extend.tray` | has its tray icons join the parent's tray |
   | `access.settings`, `access.settings.read` | reads and writes, or reads, the settings the parent's `shares:` names, at `host.settings.<name>` (§6.3); `{access.settings: [theme]}` in `grants:` limits which |
   | `request.main_view`, `request.open` | may ask for the main view (SH6), or ask its shell to open a document (SH14) |
+  | `request.main_window` | may ask the user to change the main window's look: a picture, a video, a colour, a gradient, or back to the scene (§5.31; ARIADNE_SHELL_SH18b.md) |
   | `net.origin` | reaches the origins it names, `{name: net.origin, origins: [https://api.example.org]}`, beyond its own (SH11); each written as a network policy writes one, `scheme://host[:port]`, and one with a path is refused |
 
   A token holds when the document asked for it and the loading document granted it (`grants:`
@@ -7393,6 +7394,43 @@ next frame, with the reason posted, and the verbs below refuse it by name.
 - `request.main_view` is read when the request is made, not when the program started: once a
   grant is withdrawn (SH9's *Permissions...*), the application's next request is refused, a notice
   still asking for it goes, and if a request put it in front it goes back, as `never` sends it.
+
+**Changing the main window's look** (docs/roadmap/ARIADNE_SHELL_SH18b.md). An application that
+holds `request.main_window` may ask the user to change what the default main window shows, as a
+photo viewer's *Set as background* does. Taking the main window over is apart from it: holding one
+token gives nothing of the other.
+
+- **`(app-set-main-window LOOK)`**, from an application's own programs, asks to change the look to
+  LOOK, a dict of the block's leaves (`show`, `image.src`, `image.fit`, `video.src`, `video.fit`,
+  `video.loop`, `color`, `gradient.colors.N`, `gradient.at.N`, `gradient.angle`); a leaf it leaves
+  out keeps the user's value, and a gradient's colours in LOOK are its whole list. It returns
+  `granted` (written at the next frame), `asked` or `refused`. With no LOOK it asks for nothing
+  and answers what a request would get now. From the document's own programs it raises
+  `PermissionError`: those write the leaves themselves.
+- **Refused, with nothing posted** and the reason warned once in the application's scope: it does
+  not hold the token; the leaf `change` (beside `override`) is `never`, or the user did not allow
+  it; LOOK names `override`, a key that is not a leaf, or a value that does not parse; a source is
+  one the application could not read itself (a `file:` URI outside a sandboxed document's
+  directory, an origin its principal may not reach, a link with the network off), or a published
+  image's name or a `state://` URI, which go with the application while the change outlives it. A
+  relative path is a file of the application's, resolved in its directory.
+- **The user's answer.** `change: always` grants every request; `ask` (the default) asks: at once,
+  in the Runtime's asking dialog (who asks, the look in words and drawn small, *Remember*, *Allow*,
+  *Don't allow*), when the request comes within a second of the application's own input, else in a
+  notice, *<name> asks to change the main window. Click to answer.*, whose click opens the dialog.
+  A later request while one waits replaces the look asked for and posts nothing more. The answer,
+  `allowed` or `denied`, holds for the run under the application's answers
+  (`ariadne.grants.<key>.main_window`, kept across runs with *Remember*); *Permissions...* shows it
+  as *Change the main window: Ask each time, Allowed, Not allowed*. A withdrawn token, *Not
+  allowed* or `never` takes a waiting question away.
+- **The change is the user's.** The shell writes LOOK's leaves under the block's `bind:` key, as if
+  the user had picked them, with `set_by` (the application's name) and the look as it was in
+  `previous.*`; a notice says *<name> changed the main window. Click to put it back.* At most one
+  change a second is written for each application, the latest. A video's `video.muted` is written
+  as `1`. Its source is fetched as the shell's on the allowlist: never as a link the user typed.
+  A leaf the user changes on the page afterwards makes the look theirs again (`set_by` and
+  `previous` go). **`(app-put-back-main-window)`**, the document's own (the Settings page's *Put
+  back*), writes `previous` back and removes it; `#f` when no application's change stands.
 
 **Applications' settings pages.** A document adds pages of its own to the Settings window of the
 document that loads it with `contributes: settings:`, read with it when it loads:
