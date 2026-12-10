@@ -7,7 +7,7 @@
                          [--client-env NAME=VALUE ...] [--client-credential NAME=TOKEN]
                          [--client-net-asgi]
                          [--peer-arg A ... [--peer-env NAME=VALUE ...] [--peer-expect REGEX ...]
-                          [--same REGEX ...]]
+                          [--same REGEX ...]] [--timeout SECONDS]
 
 The relay listens on ephemeral loopback ports; this reads the one the scheme dials from its
 output, waits for it to say it serves its room (after its --doc has loaded), then runs the
@@ -22,8 +22,10 @@ as an OIDC sign-in's would be. --client-net-asgi lets the client reach the ASGI 
 program serves (--net-allow the origin its "serving ASGI on" line names). --peer-arg runs a second
 client beside the first, with the same command, URL and environment (and --peer-env over it) and its
 own args; with --client-only it too must exit 0 and match each --peer-expect, and each --same
-REGEX's first group must capture the same text in both outputs (what two ends both print). Every
-output is printed either way.
+REGEX's first group must capture the same text in both outputs (what two ends both print).
+--timeout (120) is how long the clients may run, from the client's start: one still running then
+is stopped, which fails the run (keep it under the ctest's TIMEOUT, so what each wrote is
+printed). Every output is printed either way.
 """
 
 import argparse
@@ -60,6 +62,8 @@ def main() -> int:
                     help="a regex whose first group must capture the same text from both clients")
     ap.add_argument("--client-net-asgi", action="store_true",
                     help="allow the client to reach the relay's ASGI server (--net-allow its origin)")
+    ap.add_argument("--timeout", type=float, default=120,
+                    help="seconds the clients may run before they are stopped (a failure)")
     a = ap.parse_args()
 
     relay = subprocess.Popen([a.relay, *a.relay_arg], stdout=subprocess.PIPE,
@@ -144,23 +148,38 @@ def main() -> int:
             peer_reader = threading.Thread(target=lambda: peer_lines.extend(peer.stdout),
                                            daemon=True)
             peer_reader.start()
-        client = subprocess.run([a.client, a.client_command, "--relay", url, *cred_args,
-                                 *a.client_arg],
-                                capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", timeout=120, env=env)
+        deadline = time.monotonic() + a.timeout
+        overran = []  # the clients stopped at --timeout
+        try:
+            client = subprocess.run([a.client, a.client_command, "--relay", url, *cred_args,
+                                     *a.client_arg],
+                                    capture_output=True, text=True, encoding="utf-8",
+                                    errors="replace", timeout=a.timeout, env=env)
+        except subprocess.TimeoutExpired as e:
+            # run() has stopped it; what it wrote is on the exception (as bytes, on POSIX).
+            def text(b):
+                return b.decode("utf-8", "replace") if isinstance(b, bytes) else (b or "")
+            client = subprocess.CompletedProcess(e.cmd, None, text(e.stdout), text(e.stderr))
+            overran.append("client")
         print(f"--- client ({url}): exit {client.returncode}")
         print(client.stdout + client.stderr)
         peer_out = ""
         if peer is not None:
             try:
-                peer.wait(timeout=120)
+                peer.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 peer.kill()
                 peer.wait()
+                overran.append("peer")
             peer_reader.join(10)
             peer_out = "".join(peer_lines)
             print(f"--- peer ({url}): exit {peer.returncode}")
             print(peer_out)
+        for who in overran:
+            print(f"relay_pair: the {who} still ran after {a.timeout:g} s; it was stopped",
+                  file=sys.stderr)
+        if overran:
+            relay.kill()  # a stopped client never said its bye
         if a.client_only:
             relay.kill()
             relay.wait(30)
@@ -168,7 +187,7 @@ def main() -> int:
             print("--- relay")
             print("".join(lines))
             status = 0 if client.returncode == a.client_status else 1
-            if status:
+            if status and "client" not in overran:
                 print(f"relay_pair: the client exited {client.returncode}, expected "
                       f"{a.client_status}", file=sys.stderr)
             for regex in a.client_expect:
@@ -178,7 +197,8 @@ def main() -> int:
                     status = 1
             if peer is not None:
                 if peer.returncode != 0:
-                    print(f"relay_pair: the peer exited {peer.returncode}", file=sys.stderr)
+                    if "peer" not in overran:
+                        print(f"relay_pair: the peer exited {peer.returncode}", file=sys.stderr)
                     status = 1
                 for regex in a.peer_expect:
                     if not re.search(regex, peer_out):
