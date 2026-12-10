@@ -3260,7 +3260,14 @@ scene:
     rear_axle=False)`, or many at once `set_poses(ids, poses, rear_axle=False)` with `poses` N rows
     of 2 to 9 numbers (`x y z heading pitch roll speed steer t`, NaN for no `z` or `t`; a numpy
     array or nested lists), and `pose(id)` and `set_pose_jump(metres)`. `list`, `spawn` and
-    `despawn` run on the thread that runs frames; the intents and the poses from any thread. `pycvc_gl.cars.HostCars` drives a host's world's vehicles with the cars template's
+    `despawn` run on the thread that runs frames; the intents and the poses from any thread.
+    What a run log reads per entity per tick: `set_policy(id, policy, sha256=)` and `policy(id)`,
+    `drive_telemetry()` (each nav@1 entity's drive on the last tick, while
+    `set_drive_telemetry(True)`), `rays(count=, range=, fov=, ids=)`, and a leg of nav_stats:
+    `begin_nav_stats(id, ...)` (`pycvc.nav_sim_world_begin_nav_stats`' arguments) arms one on the
+    entity's navigator, every entity on it starting with it (a collision group's entities have a
+    navigator of their own), and `nav_stats(id)` is the leg's JSON with `per_vehicle` the entity's
+    own record. `pycvc_gl.cars.HostCars` drives a host's world's vehicles with the cars template's
     interface.
   - **One runtime per world.** Each `SceneWorld` has its own physics world, vehicles, policies
     and keys, with nothing process-wide, so a host that runs several worlds runs one each.
