@@ -690,7 +690,16 @@ also need, using cyconv's SDK numbers:
   (ARIADNE.md §5.32).
 - **SDK-3:** a toolbar, a status bar, menu shortcuts and icons.
 - **SDK-5:** `input_float` with step, decimals and suffix, and an editable `combo`.
-- **SDK-8, SDK-9:** state and exec introspection for the dev tools.
+- **SDK-8, SDK-9:** state and exec introspection for the dev tools. *Built* with DT1:
+  - SDK-8: `(state-child-names p)` (one level), `(state-info p)` (the inspector's record of a
+    node) and `(state-set-typed p x [type])` (the write-back that keeps a node's type), the first
+    two on the read lane; pycvc `state_info` and `state_set_typed` on a `pycvc.State`
+    (`state_inspect.h`). One-level names were already pycvc's `state_children` and
+    `State.childNames`.
+  - SDK-9: `owner` in `(ps)` and `(inspect)` (pycvc's `process_info.owner` had it), names on a
+    document's processes (`action` and the start of its program, `on_tick`, `init`), and
+    `(parse text)`, which with `eval` runs text and reports a syntax error where it is. The
+    owner-scoped `kill`, `pause` and `resume` were already built (S2-Q8, ARIADNE_SHELL.md 4.12).
 
 ### 7.3 Dev tools
 
@@ -698,6 +707,15 @@ cyconv §5's state inspector (a `tree` of the state with a property `table`, typ
 exec console (DSL input and `processes.ari`'s process table) are `dev/` components, written directly
 on SDK-7 instead of converted from volrover3's widgets. `py_console` (scripting P2) and
 `processes.ari` (SH0) exist already.
+
+*Built* (DT1): `dev/state_inspector.ari` (a `tree` of the document's state, the selected node's
+`state-info` as a property `table`, Set through `state-set-typed`, and Find) and
+`dev/exec_console.ari` (each entry a process of its own, `console N`, over `processes.ari`'s rows
+in a `table` with Pause, Resume and Kill), with
+[`dev_tools.ari`](../../examples/ariadne/documents/dev_tools.ari) as their demo (ARIADNE.md §6.5).
+Left: the thread monitor (volrover3's `ThreadMonitorWidget`, the app's pools rather than its
+processes), a filter that narrows the tree itself, and the console's history (SDK-6's key hook
+on `message_input`).
 
 ### 7.4 Opening files
 
@@ -796,7 +814,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | SDK-7 | L | `tree`, `table`, selection bound to state, in ImGui, FTXUI and tvision | — |
 | SDK-4 + open | M | `file_dialog`, `message_box`, modal windows, §7.4's open verb. *Built* (ARIADNE.md §5.32, §5.17) | — |
 | SDK-3, SDK-5 | M | Toolbar, status bar, shortcuts, icons; `input_float`, editable `combo` | — |
-| DT1 Dev tools | M | §7.3's state inspector and exec console in `dev/` | SDK-7, SDK-8, SDK-9 |
+| DT1 Dev tools | M | §7.3's state inspector and exec console in `dev/`. *Built*, with SDK-8 and SDK-9 | SDK-7, SDK-8, SDK-9 |
 | V0 Filter jobs | S | §2.4; merged in #1621 | — |
 | V1 Tight Cocone | S–M | §2.4; built in #1625 (the volume path follows) | — |
 | V2 Curation | S | §2.4 | V1 |

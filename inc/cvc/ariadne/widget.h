@@ -226,6 +226,11 @@ struct Layout {
   // The first row of cells is a header (a Kind::Table's column headers): a backend that has a
   // header row draws it as one (ImGui's), the others as any row.
   bool header_row = false;
+  // A Kind::Table's `fill: true`: the grid takes the rest of its window, both ways. Its columns
+  // share any width past theirs in proportion to their widths, and its rows' area runs down to
+  // what the window draws after it, the rows that fit there reported (Backend::grid_fit_rows). A
+  // window that fits its content has no more room: there the grid is its own size.
+  bool fill = false;
   bool is_set() const {
     return kind != LayoutKind::Vertical || !col_widths.empty() || !row_heights.empty() ||
            resizable || borders != BorderShow::Off;
@@ -467,6 +472,9 @@ struct WidgetNode {
   // `autofocus: true`: the widget takes keyboard focus each time it appears (a form's first field,
   // so a person can just type). If it cannot take focus, the next one that can does.
   bool autofocus = false;
+  // `default: true` on a button (§5.10): Enter in a one-line text field of the innermost window or
+  // group around the field that holds one presses it, as a click would.
+  bool default_button = false;
   // `password: true` on an input_text: the backend shows a mask, not the text. The value is still
   // in state, as any input_text's is.
   bool password = false;

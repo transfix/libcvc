@@ -117,6 +117,9 @@ std::span<const TokenRule> rules() {
       {{"button.selected", "button: takes selected: (true, or an expression): the chosen button "
                            "of a row is drawn pressed in"},
        [](const HostFacts &f) { return f.caps.button_selected; }},
+      {{"button.default", "button: takes default: true: Enter in a one-line text field of its "
+                          "form (§5.10) presses it, as a click would"},
+       [](const HostFacts &) { return true; }},
       {{"menu.icon", "a menu_item: takes icon: (a picture, or an application's icon at several "
                      "sizes), drawn before its label at the size that fits the line; elsewhere "
                      "the label alone"},

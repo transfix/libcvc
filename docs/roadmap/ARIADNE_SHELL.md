@@ -1133,7 +1133,12 @@ marked in Apps (4.9's first list).
 - **`components/dev/processes.ari`** is a window with a table: application (its `scope` looked up in
   `ariadne.apps`), pid, name, status, steps, what it waits on, memory, and a Kill button. Its
   `on_tick:` polls `(ps)` twice a second into its own state, with a cap on the rows. The outermost
-  document's rows are named by its `meta.name`.
+  document's rows are named by its `meta.name`. Since SDK-7 and the table's `fill:` it is one
+  `type: table` that fills the window: a click on a header sorts the rows by that column (before
+  the cap), a click on a row selects it by its pid, and its right-click menu has Kill as well as
+  the row's button; a window with a size of its own shows the rows that fit and counts the rest.
+  Each row's cpu column is its share of the time since the last poll that the scheduler ran it
+  (from `(inspect)`'s `elapsed_time`), and its steps carry an SI suffix (`243k`).
 - **What it sees.** It runs on its document's scheduler, so it lists that document's processes,
   every mount's included. Since the threaded plan's S2b a process sees only its owner's, in group
   0 too; the shell's mounts share the shell's owner, so the view keeps them. Another document's
@@ -1971,9 +1976,9 @@ main_window:
 | Leaf | Values | Default |
 |---|---|---|
 | `show` | `scene`, `image`, `video`, `color`, `gradient` | `scene` |
-| `image.src` | a URI (§5.11) or a published image's name | none |
+| `image.src` | a URI (§5.11), a local path, or a published image's name | none |
 | `image.fit` | `cover` (*Fill*: aspect kept, cropped), `contain` (*Fit*: all of it, the colour around it), `fill` (*Stretch*; `stretch` is accepted), `tile` (its own size, repeated from the top left), `center` (its own size, centred) | `cover` |
-| `video.src`, `video.fit` | a video URI (§5.13); `fit` as `image.fit` | none, `cover` |
+| `video.src`, `video.fit` | a video URI (§5.13) or a local path; `fit` as `image.fit` | none, `cover` |
 | `video.loop`, `video.muted` | `1` / `0` | `1`, `1` |
 | `color` | a colour as §5.26 writes one (`r,g,b`, `#rrggbb`) | `0.09,0.10,0.12` |
 | `gradient.colors.<i>` | colour `i`, from 0, as many as are set in a row | `#2b3a55`, `#0b0f18` |
@@ -1990,7 +1995,10 @@ main_window:
   the shell's own programs. An application only through `shares:` and `access.settings` (4.8), and
   only what the shell shares: a theme application might be shared `show`, `color` and `gradient`.
   `override` is never shared: it is the user's answer to applications, so SH9's `shares:` refuses
-  an entry at or above the key `main_window:` reads `override` from.
+  an entry at or above the key `main_window:` reads `override` from. *Agreed, not built yet*:
+  [ARIADNE_SHELL_SH18b.md](ARIADNE_SHELL_SH18b.md) adds the user's own permission, an application
+  holding `request.main_window` asking with `(app-set-main-window LOOK)` and the user answering,
+  remembered per application, shown and revoked in *Permissions...*.
 
 **How each kind is drawn.** The Runtime reads the block once a frame, before the menu bar, into a
 pure description (`MainWindow`, in a new `main_window.h`), resolves its picture, and hands the
@@ -2042,6 +2050,15 @@ is read on every other.
 - **What is drawn is mirrored** to `ariadne.main_window.shows` (`scene`, `image`, `video`, `color`,
   `gradient`, `none`, or empty without a block), so the Settings page can say *This host cannot
   show that here: it shows the colour instead*, and keep the user's choice for the hosts that can.
+  How the picture or video is doing is mirrored to `ariadne.main_window.status` (`loading`,
+  `ready`, `failed`) and `.error`, so the page says *The picture could not be shown* and why.
+- **A link the user types goes past the allowlist** (Joe, 2026-12-09: "Yes, unless policy
+  forbids"), as an address bar's does: what the user committed in the page's field, or what the
+  saved settings brought back, is fetched from any origin, with no credential. An application's
+  fetches, and a value a program wrote into the leaf, keep to the allowlist. The operator keeps
+  the user's links to it with a policy line, `user-links allowlist` (docs/ARIADNE.md §10.3). With
+  the network off nothing is fetched. In the browser a server that does not send CORS headers
+  still cannot be read; a relay on the hub's own origin is the plan for those (SH18b).
 - **The Settings page and the applications' pages are widgets every backend has** (a radio, a
   combo, a text field, a checkbox, a colour field, a slider, and `app_settings:`'s sections, a rule
   and a title where there is no collapsing header), so they work in FTXUI and tvision as in arigl.
@@ -2223,6 +2240,7 @@ ship drawn under the UI.
 | SH16 | The shell's settings saved across runs (4.13): a document's top-level `saved:` (`shell.ari`: `saved: [shell.settings]`); the owner-only file natively (the credential store's writer, refused when another user owns it or others can write it, on POSIX and Windows), the page's `localStorage` in the browser; with them each application's record under its principal and document: remembered answers (*Remember* in the asking dialog and *Permissions...*), its budget, its settings pages' values; `ari run` and `arigl` keep them (`--no-saved-settings`, `--settings-dir`) | settings survive a restart, back before `init:`; a file another user can write is refused and not written over; an application's record comes back as it opens, and not for another document at its id; two apps keep apart; the browser keeps them across a reload (two node processes on one `--localstorage-file`) |
 | SH17 | Sandboxed applications out of the process: each application of a `remote:` (or `file:`) principal, that is each top-level mount, in a process of its own, talking to the shell over a state transport. Its DSL processes start there when the mount opens; they are not moved there (decision 13 as amended, SH17-Q1). state_exec's migration (pause, serialize, send, resume; STATE_EXEC_DEVELOPER_GUIDE.md section 9) is used only to move an application already running in the shell out (SH17f). Design: [ARIADNE_SHELL_SH17.md](ARIADNE_SHELL_SH17.md) (phases SH17a-SH17g; its decisions approved by Joe 2026-11-30). SH17a (`ari-sandbox`, its launcher and its life; the slot's `processes:`) is built (that doc's 5.1), and SH17b (the pipe's `Frame` wire, `state_transport_pipe`, the application's state across it through the `mount_write_gate`; without protobuf, in process and *not isolated*) (5.2) | set by its design (that doc's section 5) |
 | SH18 | Application settings (4.14): `main_window:` and `MainWindow` (scene, image, video, colour, gradient; cover, contain, fill, tile, centre), `Backend::draw_main_window` (ImGui, the terminals), `SceneAdapter::show_main_view`; `front:`, `(app-request-view)` and the `override` gate (never, ask, always); `contributes: settings:` and `app_settings:`; `shell.ari`'s *Main window* page and its own scene | runtime: the settings round-trip through the state tree (written, read back, copied leaf by leaf to a fresh app, read the same), the literal block's defaults under a bound subtree, a mounted document's block ignored; each kind handed to the backend as written, the picture once loaded, the video's frame; the gate: no token refused, `never` refused, `always` granted, `ask` posts once and Allow grants, `never` sends a requested front application back and leaves one the user put there; an application's page listed while it runs, in its scope, in `main_window` only while it is in front, and gone after Close, Quit and a withdrawn `extend.settings`, its values kept for reopening; cvcGL: each kind's pixels in the main window (a colour, a gradient at 0, 90 and 135 degrees, a picture in each fit, a video frame), the main view not drawn under them; without GL: each kind's fallback on a terminal and none without colour, FTXUI's cells and tvision's desktop for each kind it draws, the real `shell.ari` in FTXUI with its Settings window and an application's page |
+| SH18b | An application changes the main window's look with the user's permission ([ARIADNE_SHELL_SH18b.md](ARIADNE_SHELL_SH18b.md), designed 2026-12-08, agreed with Joe 2026-12-09): `request.main_window`, `(app-set-main-window LOOK)`, the *May change the main window* setting, the question in SH9's asking dialog, the answer under the application's answers key (SH16 keeps it), *Permissions...*'s row, *Put back* | set by that doc's section 7 |
 | SH19 | The Apps menu as the applications' host (4.9, *The Apps menu as the applications' host*; 4.7, *Menus by id*). SH19a: nesting by parent application in every placement, names unique among siblings, `role: app` spliced, the commands last, a mounted document's `quit` quitting it alone. SH19b: `app_menus:`, `app_menu:` and `- app_menus`; `shell.ari`'s Apps-hosted menus and its Settings menu; the Windows menu grouped per application, *Applications* dropped under `app_menus`; a `load:`'s `menu:`; FTXUI's cascading submenus. SH19c: `contributes: menus:` by id with `section:` and `order:`; `shell.ari`'s Help; a menu item's `key:` and the reserved keys; `ariadne.mounted`. SH19d (optional, later): the front application's title | set by 4.9's *Tests*: bar-line goldens in FTXUI and tvision with and without `app_menus`; `ariadne_runtime_test` on the menu tree; the shell's tmux runs through Apps › app › item; the arigl-web smoke |
 
 SH11 comes before SH12 to SH15, and before the shell hosts nicotina beside any other

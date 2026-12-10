@@ -27,7 +27,16 @@
 //     shell's own clock and sequence, never the child's;
 //   - a refused write is counted and named, and the first is posted once (take_notice). One under
 //     the mount is answered with the key's current value, so the replica does not drift; one
-//     outside it is answered with nothing, so the gate cannot be used to read the shell's state.
+//     outside it is answered with nothing, so the gate cannot be used to read the shell's state;
+//   - the links inside the mount (a nested load:'s holes, ARIADNE_SHELL_SH17.md 5.4) are made in
+//     the child's replica too, so a program there reads and writes through them as in process.
+//     A link is no write: neither shard journals one, and the wire has no operation for it. The
+//     shell sends each link node the Runtime planted under the mount (set_links) whose target lies
+//     inside it, as a "links" control message on the pipe's own path (@sandbox.links): after the
+//     snapshot at open, and as they change (pump: the links cleared before the frame's journal,
+//     the links made after it). The child makes them outside its journal (apply_sandbox_links).
+//     The child sends none back: the shell takes no "links" from it, and the gate judges the writes
+//     it makes through them where they land (mount_write_gate.h).
 //
 // Host thread for everything but the counters.
 #ifndef CVC_ARIADNE_SANDBOX_REPLICA_H
@@ -36,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cvc/ariadne/mount_write_gate.h>
+#include <cvc/state/state_exec/types.h>
 #include <cvc/state/state_transport.h>
 #include <map>
 #include <memory>
@@ -50,6 +60,29 @@ class state_cluster_shard;
 namespace cvc::ariadne {
 
 class SandboxProcess;
+
+// A link inside the mount, as the child makes it: its node and its target (both absolute, at or
+// below the mount's root), whether a write goes through it, and whether a read does.
+struct SandboxLink {
+  std::string path, target;
+  bool writable = false;
+  bool transparent = true;
+  bool operator==(const SandboxLink &) const = default;
+};
+
+constexpr std::size_t kSandboxLinksPerMessage = 256; // a "links" message's entries, at most
+
+// A "links" control message: the links to make (or make again, changed) and the link nodes to
+// clear. One CBOR map: {k: "links", set: [[path, target, writable, transparent] ...],
+// clear: [path ...]}.
+cvc::state_exec::value_t encode_sandbox_links(const std::vector<SandboxLink> &set,
+                                              const std::vector<std::string> &clear);
+// The child's side: makes and clears what `msg` says in `app`'s tree, outside `shard`'s journal
+// (its adapter's suppression scope), so nothing of it crosses back. Each path and target must be
+// canonical and at or below `root`; anything else, or a message that is not one, is refused
+// (false, with why) and nothing is changed.
+bool apply_sandbox_links(cvc::app &app, cvc::state_cluster_shard &shard, const std::string &root,
+                         const cvc::state_exec::value_t &msg, std::string &why);
 
 constexpr std::size_t kSandboxApplyPerFrame = 2000; // 4.5: the child's writes applied a frame
 constexpr std::size_t kSandboxBacklogMax = 10000;   // 4.5: waiting past this stops it
@@ -83,6 +116,12 @@ public:
   void set_holes(std::vector<MountWriteGate::Hole> holes);
   void set_world_running(bool running);
   void set_memory_cap(std::uint64_t bytes); // 0: none
+  // The link nodes the shell planted under the mount (a nested load:'s holes). Each one that is a
+  // link now, is no settings hole and lies under none, and whose target lies inside the mount (a
+  // settings hole's own node included, nothing below one) is made in the child's replica.
+  void set_links(std::vector<std::string> nodes);
+  // The links the child holds now, as the shell sent them.
+  std::vector<SandboxLink> links() const;
 
   // Each frame, on the shell's thread: the child's admitted writes, at most `max` (applied, or
   // refused and answered), and the refusals the pipe made since (answered); then the shell's own
@@ -90,7 +129,9 @@ public:
   std::size_t apply(std::size_t max = kSandboxApplyPerFrame);
   std::size_t pump();
 
-  // The snapshot open() sends: the subtree, following no link, each hole as its value.
+  // The snapshot open() sends: the subtree, following no link, each hole as its value. A node the
+  // child holds as a link that writes through is left out (its own value would land on the target
+  // there); its own value crosses when its link is cleared.
   std::vector<cvc::state_transport::snapshot_entry> snapshot() const;
 
   SandboxReplicaStats stats() const;

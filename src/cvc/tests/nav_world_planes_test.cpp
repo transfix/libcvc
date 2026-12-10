@@ -11,6 +11,8 @@
 // One world representation, G4 (docs/roadmap/WORLD-GEOMETRY-ROADMAP.md): the
 // navigator's planes from world_geometry, and land cover as world surfaces.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -202,7 +204,7 @@ TEST(NavLandCover, PaletteAndSurfacesMeet) {
 
 TEST(NavLandCover, AProviderWithNothingToClassifySaysNothing) {
   cvc::app app;
-  const fs::path dir = fs::temp_directory_path() / "cvc_nav_land_cover_none";
+  const cvc_test::TempPath dir("cvc_nav_land_cover_none");
   fs::create_directories(dir);
   const auto provide = cvc::nav::land_cover_provider(app, surface_registry::builtin());
   EXPECT_TRUE(provide(dir.string(), 4, 4).empty());
