@@ -2043,7 +2043,8 @@ is read on every other.
   fetches, and a value a program wrote into the leaf, keep to the allowlist. The operator keeps
   the user's links to it with a policy line, `user-links allowlist` (docs/ARIADNE.md §10.3). With
   the network off nothing is fetched. In the browser a server that does not send CORS headers
-  still cannot be read; a relay on the hub's own origin is the plan for those (SH18b).
+  cannot be read by the page; a host whose policy names the hub's media relay
+  (`media-relay URL NAME`, docs/ARIADNE.md §10.3; SH18b §8) gets those through the hub.
 - **The Settings page and the applications' pages are widgets every backend has** (a radio, a
   combo, a text field, a checkbox, a colour field, a slider, and `app_settings:`'s sections, a rule
   and a title where there is no collapsing header), so they work in FTXUI and tvision as in arigl.

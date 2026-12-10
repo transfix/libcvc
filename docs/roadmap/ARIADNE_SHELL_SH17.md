@@ -1,8 +1,8 @@
 # Ariadne shell SH17: sandboxed applications in processes of their own
 
 *Design and plan, 2026-11-30, at master b02b33470. Joe approved its decisions (section 7) on
-2026-11-30, as recommended. SH17a, SH17b and SH17c are built (5.1, 5.2, 5.3; SH17c in three PRs,
-with links inside the mount left for a follow-up). The rest is not. It is the
+2026-11-30, as recommended. SH17a, SH17b and SH17c are built (5.1, 5.2, 5.3; SH17c in three PRs),
+and so are the links inside the mount that they left (5.4). The rest is not. It is the
 "design of its own" that phase SH17 of [ARIADNE_SHELL.md](ARIADNE_SHELL.md) asks for ("the shell
 doc" below). Other short names: td = [STATE_EXEC_THREADED.md](../STATE_EXEC_THREADED.md), the
 guide = [STATE_EXEC_DEVELOPER_GUIDE.md](../STATE_EXEC_DEVELOPER_GUIDE.md), locks =
@@ -1513,7 +1513,7 @@ test prints and records which. 4.5's numbers stay as proposed: 2000 writes a fra
 - A value under the mount larger than a frame (4 MiB) is not sent, and counted
   (`frames_unsent`): the replica lacks it. SH17d's chunks carry large buffers.
 - Links inside the mount (a nested `load:`'s holes) cross as their nodes' own values. SH17c, whose
-  programs read through them, reproduces them in the child.
+  programs read through them, reproduces them in the child. (Built after SH17c: 5.4.)
 - The `Frame` codec is now in three files (gRPC, WS, the pipe), byte for byte. Extracting it is
   the WS plan's step 1.
 
@@ -1723,6 +1723,114 @@ SH17c is three PRs, each reviewable alone and each leaving the shell working:
     them. A link operation is one the write gate refuses (and posts), so the replica needs a way
     to apply a link outside its journal. That is a change to `state_cluster_shard` or the
     replica, and it is a follow-up of its own.
+  - Built in a PR of its own after SH17c: 5.4. A link turned out not to be journaled at all.
+
+### 5.4 As built: links inside the mount
+
+One PR after SH17c, for what SH17b and SH17c left. A nested `load:`'s holes that lead inside the
+mount crossed to the process as their nodes' own values. So in the process:
+
+- a read through one saw the node's own value (most often empty), not its target's;
+- a write through a read-write one landed on a plain node. The shell took it on to the target,
+  but the child's copy of the target never had it;
+- a write on a read-only one, or below it, which lands on the link node in process, was refused
+  and posted.
+
+**What the code says** (it corrects 5.3's note). A link is not journaled. `state_sync_adapter`
+connects no slot to `linkChanged`, and `state_mutation_op` has no link operation, so the wire has
+none. A link made in the child's replica crosses back as nothing, not as an operation the gate
+refuses. What crosses are the writes made through it, each at the path where it lands. So the work
+is two things: send the child the links, and judge the writes it makes through them where they
+land.
+
+**The link path.**
+
+- **Which links.** Each frame the Runtime gives the replica the hole nodes it planted under the
+  mount (`planted_holes`; `feed_replica`, `SandboxReplica::set_links`). The replica makes in the
+  child each one that:
+  - is a link now;
+  - is neither a settings hole nor under one;
+  - has its target inside the mount (a settings hole's own node may be the target, nothing below
+    one may).
+
+  A link that leads anywhere else crosses as its node's own value, as before. A data store link
+  (`<scope>.data.<name>` to `data.<key>` at the app root) is one of those.
+- **How they cross.** As a control message on the pipe's own path, `@sandbox.links`:
+  `{k: links, set: [[path, target, writable, transparent] ...], clear: [path ...]}`, at most 256
+  entries a message. Not as state: a link is the shell's record, not a write of the application's,
+  and the write gate never sees it. It is SH17c's choice for calls and ticks (5.3).
+- **Order.**
+  - At open: the snapshot, then every link.
+  - Each frame, in pump, three steps:
+    1. the links that went or changed are cleared, each cleared node's own value sent after its
+       clear;
+    2. the frame's journal;
+    3. the links that came or changed are made.
+
+  So a write of a node's own value reaches the child while the node is plain there too: one made
+  before it became a link, or after it stopped being one. Through a writable link that value
+  would land on the target.
+- **A node the child holds as a link that writes through** keeps its own value out of later
+  snapshots. A refused reset or delete is answered with the subtree, and the links in it are sent
+  again after it. A refused write on such a node is answered with its link, not its value.
+- **In the child**, ari-sandbox makes them with `apply_sandbox_links`, under its shard adapter's
+  suppression scope, so nothing of a link, or of the node made for one, is journaled. It checks the
+  whole message first: each path and target canonical and inside its root, no link at the root
+  itself. Anything else closes its pipe ("the shell sent ...").
+- **From the child**, the shell takes no `links`. It is a control kind the shell does not take, so
+  it stops the process ("a control message the shell does not take (links)").
+
+**The gate judges a write where it lands**, as in process (`state::childThroughLinks`,
+`value(v)`):
+
+- **Through a writable transparent link**, it lands on the target.
+  - A value on one is taken only when the target is inside the mount, or the link is a settings
+    hole planted read-write, as SH17b built.
+  - A write below one is refused. A child that holds the link writes where it leads.
+- **Through any other link** (read-only or opaque), it lands on the link node itself, on its own
+  value or its own children. That is inside the mount wherever the link leads, so it is taken.
+  SH17b refused it.
+- **A reset or a delete** of a link node is taken when the link leads inside the mount, and refused
+  otherwise. A settings hole keeps SH17b's rule. The search for links to outside in what a reset
+  or delete takes now looks under link nodes' own children too.
+
+This is 4.5's rule ("a write that would land outside the mount is admitted only through a settings
+hole planted read-write"), where SH17b refused more than it. It changes none of SH17-Q1 to Q19.
+
+**What a link the child makes of its own reaches.** Only the child's own tree.
+
+- A read through it sees the child's tree, never the shell's.
+- A write through it is journaled where it lands. Outside the mount nothing crosses, since the
+  shard is rooted at the mount. Inside the mount it crosses at that key, and the gate judges it as
+  any other write there.
+- The link node itself never reaches the shell.
+
+**Tested.**
+
+- `ariadne_sandbox_replica_test`, against a real ari-sandbox-test (two new hooks: `test.read` reads
+  through links, `test.link` makes a link of the child's own):
+  - `Replicated.ALinkInsideTheMountIsMadeInTheProcess`;
+  - `Replicated.ALinkClearedChangedOrPlantedAgainFollowsInTheProcess`, including a refused reset
+    whose answer lands no node's own value on a target;
+  - `Replicated.ALinkTheChildMakesOfItsOwnIsRefused`: to outside the mount, to `args`, below the
+    read-write link the shell gave, and a links message of the child's own;
+  - `SandboxLinks.TheChildMakesThemOutsideItsJournalAndOnlyInsideItsMount`;
+  - `MountWriteGateLinks.AWriteIsJudgedWhereItLands`.
+- `ariadne_sandbox_programs_test`: `Programs.ANestedLoadsLinksBehaveTheSameOutOfProcess`. The same
+  document, with a nested `load:` that has a read-write link to a key and a read-only one to a
+  subtree, runs in process and out. The two runs are compared on: what its module reads; the
+  shell's write to a target reaching it; writes through both links; what a program reads; and the
+  shell's tree afterwards. Nothing is refused.
+- Each piece was turned off in turn: sending the links, the gate's new rules, and the snapshot's
+  filter. Each time, one or more of these tests failed.
+
+**Found here, not fixed (an SH12 gap).** `state::value(v)` and `childThroughLinks` follow a
+writable transparent link with `resolveLink`, which walks the whole chain whatever each hop's mode
+and writability. So in process, a nested `load:`'s read-write link whose target is the parent's
+read-only settings hole (`link: {s: {to: host.settings.theme, mode: rw}}`) writes the hole's
+target, the shell's setting. This was read from the code, not tested. Out of process the write is
+refused: the child holds the hole as a plain node, and the gate refuses a write on a read-only
+hole. It is recorded in the libcvc workstream.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 

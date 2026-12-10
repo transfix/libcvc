@@ -7342,8 +7342,10 @@ main_window:
   value a program wrote keeps to the allowlist of the outermost document's principal, as every
   other fetch does. With the network off (arigl and `ari` without `--net`, `--net-allow` or
   `--net-policy`; arigl-web without them in its page's `flags`) nothing is fetched. In the
-  browser the link's server must also let the page's origin read it (CORS). A link that does not
-  load fails, and `.error` says why.
+  browser the link's server must also let the page's origin read it (CORS); where it does not,
+  a host whose policy names a media relay (`media-relay`, §10.3) gets the picture or video
+  through the hub instead. A link that does not load fails, and `.error` says why (the hub's
+  own words when its relay refuses).
 - **Every other kind covers the main view.** The host stops drawing it, and its camera stops taking
   the pointer (`SceneAdapter::show_main_view`); the scene stays realized, its world runs on, and the
   other views of it still draw. The colour fills the window first, so it shows around a `contain`ed
@@ -10664,7 +10666,7 @@ against a local test server. `ari snapshot` prints the programs' warnings after 
 |---|---|
 | `--net` | turn the network on (off by default); in a browser the page's own origin is allowed |
 | `--net-allow ORIGIN` | allow requests to `ORIGIN`, `scheme://host[:port]` (repeatable; implies `--net`) |
-| `--net-policy FILE` | read `allow`, `credential` and `user-links` lines from `FILE` (repeatable; implies `--net`) |
+| `--net-policy FILE` | read `allow`, `credential`, `user-links` and `media-relay` lines from `FILE` (repeatable; implies `--net`) |
 | `--credential-store S` | keep credentials across runs in `S` (implies `--net`; not in a browser) |
 | `--credential-env N=V` | credential `N` is the token in environment variable `V`, for this run (repeatable; a policy `credential` line must bind `N`; not in a browser) |
 | `--e2ee-store S` | keep end-to-end encryption keys in `S`, a name or a path, for the `e2ee-*` verbs (§10.8; implies `--net`; not in a browser) |
@@ -10842,6 +10844,7 @@ allow https://tx.wtf
 allow https://media.tx.wtf
 credential txwtf https://tx.wtf https://api.tx.wtf   # where credential txwtf may go
 user-links allowlist                                 # the links a user types keep to it too
+media-relay https://hub.example/media/ txwtf         # what a page can't read, through the hub
 ```
 
 Every origin a `credential` line names must also be allowed. A link the user types for the
@@ -10849,6 +10852,20 @@ shell's main window (§5.31) is fetched past the allowlist, as an address bar's 
 credential; `user-links allowlist` keeps it to the allowlist as everything else is, and
 `user-links any` says the default. A line saying `allowlist` holds over one saying `any`.
 
+In the browser such a link reaches only a server that sends CORS headers. `media-relay URL NAME`
+names a relay on the hub's own origin that fetches the rest for a signed-in user
+([ARIADNE_SHELL_SH18b.md](roadmap/ARIADNE_SHELL_SH18b.md) §8; the sublevels hub serves it). The
+host asks `URL`ticket for a ticket (`POST` with `{"url": LINK}` and credential NAME's bearer
+token), then loads the link the answer's `src` gives, on the relay's origin and with no header,
+so a `<video>` element can load it too and seek. A signed-in user's link goes through the relay
+when its origin is neither the page's nor allowed; any other user's link that fails as a reply
+without CORS headers does is tried once more through it. A guest (no token for NAME) still reads
+a server that sends CORS headers, and for one that does not the page says to sign in, without
+asking the hub. Only in the browser (where the transport keeps the same-origin rule): natively a
+link goes straight to its server. Not with `user-links allowlist`, and never a value a program
+wrote. The relay's origin must be allowed and NAME bound to it; the host checks that, and one
+relay is allowed. The relay should be on the page's own origin, so the page can read a video's
+frames from it.
 A document says it needs the network with the capability tokens `net` (the host turned it on),
 `net.auth` (it keeps credentials) and `net.auth.persist` (it keeps them across runs), in
 `requires:` or with `(has? "net")` (§5.7). `ari info` and `arigl info` show the allowlist and
@@ -11701,9 +11718,10 @@ Measured in CI (2026-10-20):
   2026-12-04. Their goldens are the release jobs' frame. The debug job's material_classes is 19
   pixels apart, none beyond 23.
 - protein_features (T5b on 1GRL, 2026-12-04) had 4,969 pixels beyond 40, the release-grpc and
-  release-grpc-static jobs the same to the byte. Not only edges: on the arm64 runner the blurred
-  surface has 7,192 triangles to llvmpipe's 7,188, so PocketTunnel finds 30 pockets to 29 and the
-  largest tunnel 14 mouths to 13 (the 20 helices and 2 sheets are the same).
+  release-grpc-static jobs the same to the byte. Not only edges: on the arm64 runner PocketTunnel
+  finds 30 pockets to llvmpipe's 29, the largest tunnel has 14 mouths to 13, and the shown features
+  have 7,192 boundary facets to 7,188 (`pt.info.triangles`, not the blurred surface's triangles).
+  The 20 helices and 2 sheets are the same.
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
   `molecule`, `molecule_view`, `material_classes`, `volume_filters` and `protein_features` have
   `<name>.macos.png` goldens, and macOS compares them against its own renderer.
