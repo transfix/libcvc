@@ -153,6 +153,40 @@ FetchResult fetch_bytes(cvc::app &app, const std::string &uri, const std::string
                         const std::string &base = std::string(),
                         const std::string &scope = std::string(), bool user_link = false);
 
+// docs/roadmap/ARIADNE_SHELL_SH18b.md 8: the hub's media relay, for a link the user typed that a
+// browser page cannot read itself (a server that sends no CORS headers). The host's policy names
+// it (`media-relay URL NAME`, cvc/net/net_policy.h). It is used only where the transport keeps the
+// browser's same-origin rule (cvc::net::http_keeps_same_origin_rule: the page's fetch), with the
+// network on and the user's links free to leave the allowlist (net_user_link_access); natively a
+// link goes straight to its server. fetch_bytes, the cache's fetches and make_player
+// (media_player.h) use it for a user's link (`user_link`):
+//   - a signed-in user's link (a token for NAME) to an origin the launcher's allowlist does not
+//     name (the page's own is on it) goes through the relay (relay_takes);
+//   - any other link that fails with no status, as a reply without CORS headers does, is tried
+//     once more through it (relay_retries): a guest's then fails saying to sign in, and a server
+//     that sends CORS headers is read by a guest as it is.
+// Through the relay: POST URL + "ticket" with {"url": LINK} and credential NAME's bearer token,
+// never following a redirect; its answer {"src": "/media/fetch/..."} is a link on the relay's own
+// origin that needs no header (a <video> element can load it); then that link is loaded with no
+// credential, not through the HTTP cache. A refusal's words are the hub's (`detail`), with its
+// status. With no token for NAME the hub is not asked: "sign in" says why.
+bool relay_takes(cvc::app &app, const std::string &uri);
+bool relay_retries(cvc::app &app, const std::string &uri);
+// The relay's ticket for `link`: `src`, the link that loads it, or `error`, in words.
+struct RelayTicket {
+  bool ok = false;
+  std::string src;
+  std::string error;
+};
+RelayTicket relay_ticket(cvc::app &app, const std::string &link);
+// relay_ticket without blocking where `app`'s transport starts requests (a browser build without
+// threads): `done` gets the ticket later, from the browser's event loop. Elsewhere it is
+// relay_ticket, and `done` is called before this returns.
+void relay_ticket_start(cvc::app &app, const std::string &link,
+                        std::function<void(RelayTicket)> done);
+// `link`'s bytes through the relay: its ticket, then what the ticket's link loads.
+FetchResult relay_fetch(cvc::app &app, const std::string &link);
+
 // The Runtime's cache of pictures by URI. Frame-thread API; its jobs run on the app's background
 // pool (or, in a build without threads, a step per pump()).
 class ImageCache {

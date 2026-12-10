@@ -429,7 +429,13 @@ Each libcvc piece is its own PR, after the main-window fix (transfix/libcvc#1809
    the source's origin, and the dialog's *using your TX.WTF sign-in*. Built on SH18b-1.
 3. **SH18b-3, the relay's client** (section 8.3): the `media-relay` policy line, the routing rule
    in the image cache and the browser player, the ticket step, and the relay's refusals in words.
-   It needs #1809's user links, not SH18b-1 or -2.
+   It needs #1809's user links, not SH18b-1 or -2. *Built* against the hub's endpoints in
+   cy-pca/sublevels#191: the routing is in `fetch_bytes`, the cache's started fetches and
+   `make_player` (a video waits for its ticket), so it works with every player; it applies where
+   the transport keeps the browser's same-origin rule (`HttpClient::keeps_same_origin_rule`),
+   which native tests stand in for. A video on an allowed origin that sends no CORS headers is not
+   retried through the hub: the page's `<video>` element loads it itself, and only a picture's
+   failure can be seen as a CORS one.
 
 What each piece in another repository waits for:
 
