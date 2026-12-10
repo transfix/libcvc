@@ -284,6 +284,14 @@ jobs:
   # --skip-existing: a rerun builds only what is not published yet.
   # A wait past --wait-timeout with nothing failed exits 75: the builds go on on
   # the fleet and publish when they finish, so this job passes with a notice.
+  #
+  # OpenBSD goes in its own DAGs, with pycvc-cp312 submitted only after the rest
+  # of the family has finished there. cvcgl and pycvc-cp312 both need only
+  # libcvc, so in one DAG they start together on the single OpenBSD builder,
+  # and on v4.0.13 that killed both compilers twice ("Killed", out of memory;
+  # fleet jobs #30415/#30417 and #30428/#30430); one at a time they built
+  # (#30431, #30432).
+  # FreeBSD and NetBSD keep one DAG, waited on alongside the OpenBSD chain.
   fleet-bsd-haiku:
     needs: [compute-revisions, push-recipes]
     if: ${{ github.event_name == 'push' || github.event.inputs.dry_run == 'false' }}
@@ -313,30 +321,67 @@ jobs:
         id: dag
         shell: bash
         run: |
-          set -uo pipefail
-          dag="libcvc-${GITHUB_REF_NAME//[^A-Za-z0-9._-]/-}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          dag="${dag:0:64}"
-          echo "DAG_ID=$dag" >> "$GITHUB_ENV"
-          echo "DAG $dag: $CVCPKG_SERVER/v1/builds?dag_id=$dag"
-          cvcpkg builds submit-dag \
-            --server "$CVCPKG_SERVER" --token "$CVCPKG_TOKEN" --org "$CVCPKG_ORG" \
-            --platform freebsd,openbsd,netbsd --arch x86_64 \
-            --config release --link shared \
-            --recipes-dir "$RUNNER_TEMP/recipes" \
-            --dag-id "$dag" --no-deps --skip-existing \
-            --wait --wait-timeout 6000 \
-            libcvc ari arisrv ari-media arix arisrvx cvcgl arigl pycvc-cp312
-          rc=$?
-          if [ "$rc" = 75 ]; then
-            echo "::notice::Still building on the fleet after 100 min, nothing failed; the bundles publish when they finish ($CVCPKG_SERVER/v1/builds?dag_id=$dag)."
-            exit 0
+          # +e: GitHub runs bash with -e, which would end the step at the first
+          # non-zero submit, before its exit code (75 = still building) is read.
+          set +e -uo pipefail
+          base="libcvc-${GITHUB_REF_NAME//[^A-Za-z0-9._-]/-}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          base="${base:0:56}"
+          family="libcvc ari arisrv ari-media arix arisrvx cvcgl arigl"
+          submit() {  # submit <dag-id> <platforms> <wait-timeout> <recipe>...
+            local dag="$1" platforms="$2" timeout="$3"; shift 3
+            cvcpkg builds submit-dag \
+              --server "$CVCPKG_SERVER" --token "$CVCPKG_TOKEN" --org "$CVCPKG_ORG" \
+              --platform "$platforms" --arch x86_64 \
+              --config release --link shared \
+              --recipes-dir "$RUNNER_TEMP/recipes" \
+              --dag-id "$dag" --no-deps --skip-existing \
+              --wait --wait-timeout "$timeout" \
+              "$@"
+          }
+          deadline=$((SECONDS + 6000))
+          # submit-dag appends the variant (-release-shared) to each DAG id, so the
+          # cancel step below matches this prefix.
+          echo "DAG_PREFIX=$base" >> "$GITHUB_ENV"
+
+          # FreeBSD + NetBSD: the whole family in one DAG, in the background.
+          submit "$base-fn" freebsd,netbsd 6000 $family pycvc-cp312 \
+            > fn.log 2>&1 &
+          fn_pid=$!
+
+          # OpenBSD: the family, then pycvc-cp312 on its own.
+          submit "$base-ob" openbsd 6000 $family
+          ob=$?
+          if [ "$ob" = 75 ]; then
+            py=skipped
+            echo "::error::OpenBSD was still building after 100 min, so pycvc-cp312 (openbsd) was not submitted; once $base-ob finishes, rerun this job (--skip-existing builds only what is missing)."
+          else
+            left=$((deadline - SECONDS)); [ "$left" -lt 60 ] && left=60
+            submit "$base-ob-py" openbsd "$left" pycvc-cp312
+            py=$?
+          fi
+
+          wait "$fn_pid"; fn=$?
+          echo "::group::FreeBSD + NetBSD DAG output"; cat fn.log; echo "::endgroup::"
+          echo "freebsd+netbsd rc=$fn, openbsd rc=$ob, openbsd pycvc-cp312 rc=$py"
+
+          rc=0; pending=0
+          for r in "$fn" "$ob" "$py"; do
+            case "$r" in
+              0) ;;
+              75) pending=1 ;;
+              skipped) rc=1 ;;
+              *) rc=1 ;;
+            esac
+          done
+          if [ "$rc" = 0 ] && [ "$pending" = 1 ]; then
+            echo "::notice::Still building on the fleet after 100 min, nothing failed; the bundles publish when they finish (DAGs $base-fn, $base-ob, $base-ob-py at $CVCPKG_SERVER/v1/builds)."
           fi
           exit "$rc"
       # A cancelled run cancels its queued fleet jobs; running ones finish and publish.
       - name: Cancel this run's queued fleet jobs
-        if: cancelled() && env.DAG_ID != ''
+        if: cancelled() && env.DAG_PREFIX != ''
         shell: bash
-        run: cvcpkg builds cancel-dag "$DAG_ID" --server "$CVCPKG_SERVER" --token "$CVCPKG_TOKEN" || true
+        run: cvcpkg builds cancel-dag "$DAG_PREFIX-*" --server "$CVCPKG_SERVER" --token "$CVCPKG_TOKEN" || true
 
   compute-revisions:
     needs: ensure-org

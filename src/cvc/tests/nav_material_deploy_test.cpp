@@ -7,6 +7,8 @@
 // These tests are that guarantee, plus the fused material+ext drive (drive_step_material_ext) that
 // lets a run steer on the learned grip/risk policy WHILE an external force also pushes.
 
+#include "temp_path.h"
+
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -121,7 +123,7 @@ static coef_mlp make_net(int in, int out, std::uint32_t flags, float lam = 0.0f)
 }
 
 static std::string tmp_cvcnav(const char *tag) {
-  return (fs::temp_directory_path() / (std::string("cvc_deploy_") + tag + ".cvcnav")).string();
+  return cvc_test::process_temp_path(std::string("cvc_deploy_") + tag + ".cvcnav").string();
 }
 
 // The two-head sigmoid (v2) twin of make_net: a single-layer net with ZERO linear weights whose

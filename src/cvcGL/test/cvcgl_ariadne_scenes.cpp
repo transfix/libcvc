@@ -14,6 +14,7 @@
 //     stride, when something moved while it was unseen;
 //   - a new document takes the scenes' viewports down.
 // Part 2 skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <cmath>
@@ -239,7 +240,7 @@ int main() {
 
   // â”€â”€ part 2: the document in a host
   // â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_scenes";
+  const cvc_test::TempPath dir("cvcgl_ariadne_scenes");
   fs::create_directories(dir);
   const fs::path doc = dir / "scenes.ari", other = dir / "other.ari";
   std::ofstream(doc) << kDoc;

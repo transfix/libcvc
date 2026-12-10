@@ -1470,7 +1470,7 @@ chunks by digest, link reports, the read scope, the inbound gate), it has what t
   header allocate in the shell. **The buffer codecs arrive in SH17d**, each added to the list
   (`MountWriteGate::set_codecs`) in the same commit as the validator that checks its header
   against the bytes before anything is allocated (4.6). The SH17d row in section 5 says so.
-  (They did, in SH17d-1: 5.4.)
+  (They did, in SH17d-1: 5.5.)
 - **Owner**: `tree`, `ariadne`, `args`, `argv`; while a world runs (in SH17b: the mount carries a
   scene or a world block) `scene.world`, `physics`, `vehicles`, `entities`, `spawns`; a reset or
   delete that would take one of these with it. `viewers.main.camera.*` is admitted.
@@ -1833,7 +1833,7 @@ target, the shell's setting. This was read from the code, not tested. Out of pro
 refused: the child holds the hole as a plain node, and the gate refuses a write on a read-only
 hole. It is recorded in the libcvc workstream.
 
-### 5.4 As built in SH17d
+### 5.5 As built in SH17d
 
 SH17d lands in eight PRs, SH17d-1 to SH17d-8, each with its tests, and each adds its part here.
 

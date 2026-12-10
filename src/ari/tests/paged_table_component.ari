@@ -106,6 +106,17 @@ tests:
     (table-turn "builds" 1)
     (table-turn "builds" 1)
     (assert (= (shown) "b") "a nil size last, descending")
+  page_follows_the_fit: |
+    (reset-builds)
+    (state-set "builds.sort" "")
+    (table-resort "builds")
+    (assert (not (table-fit "builds" 0 2)) "no fit (a window that fits its content): the page asked for")
+    (assert (table-fit "builds" 4 2) "the rows that fit")
+    (assert (= (int (state-get "builds.page_size")) 4))
+    (assert (= (int (state-get "builds.count")) 4) (str-concat "the page shown again: " (shown)))
+    (assert (not (table-fit "builds" "4" 2)) "the same fit: nothing changes")
+    (assert (table-fit "builds" nil 2) "no fit any more: the page asked for")
+    (assert (= (int (state-get "builds.count")) 2) (shown))
   new_rows_keep_the_page: |
     (state-set "builds.sort" "name")
     (table-resort "builds")

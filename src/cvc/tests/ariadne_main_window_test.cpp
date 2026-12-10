@@ -1,18 +1,24 @@
 // Application settings (docs/roadmap/ARIADNE_SHELL.md 4.14, docs/ARIADNE.md §5.31): the main
 // window's description and its leaves, its geometry, each kind handed to the backend, the override
 // gate, and the settings pages applications add.
+#include "local_http_server.h"
 #include "temp_path.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/main_window.h>
+#include <cvc/ariadne/media.h>
 #include <cvc/ariadne/media_player.h>
+#include <cvc/ariadne/net_host.h>
+#include <cvc/ariadne/saved_settings.h>
 #include <cvc/ariadne/scene_adapter.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/ariadne/widget.h>
@@ -24,6 +30,10 @@
 #include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -298,6 +308,45 @@ TEST(MainWindowLeaves, ABadLeafWarnsAndKeepsTheDefault) {
   MainWindowShow s;
   ASSERT_TRUE(parse_main_window_show("colour", s));
   EXPECT_EQ(s, MainWindowShow::Color);
+}
+
+// What a user pastes into the Settings page's field, as the picture cache and a player read it
+// (main_window_source): the file or the link it names, whichever way it was written.
+TEST(MainWindowLeaves, APastedSourceIsReadAsTheFileOrLinkItNames) {
+  // Left as they are: links, a relative file URI (beside the document), a published name.
+  EXPECT_EQ(main_window_source("https://example.com/a b.jpg"), "https://example.com/a b.jpg");
+  EXPECT_EQ(main_window_source("file://wall.png"), "file://wall.png");
+  EXPECT_EQ(main_window_source("cvc://share/backgrounds/dunes.png"),
+            "cvc://share/backgrounds/dunes.png");
+  EXPECT_EQ(main_window_source("wallpaper"), "wallpaper");
+  EXPECT_EQ(main_window_source(""), "");
+  EXPECT_EQ(main_window_source("  \n"), "");
+  // Spaces, line breaks and quotes around it go.
+  EXPECT_EQ(main_window_source("  https://example.com/a.jpg\r\n"), "https://example.com/a.jpg");
+  EXPECT_EQ(main_window_source("\"https://example.com/a.jpg\""), "https://example.com/a.jpg");
+  EXPECT_EQ(main_window_source("'wallpaper'"), "wallpaper");
+  EXPECT_EQ(main_window_source("\"wallpaper"), "\"wallpaper") << "a quote with no pair stays";
+  // A local path from a root is a file.
+  EXPECT_EQ(main_window_source(R"(C:\Users\me\My Pictures\a.png)"),
+            R"(file://C:\Users\me\My Pictures\a.png)");
+  EXPECT_EQ(main_window_source(R"("C:\Users\me\a.png")"), R"(file://C:\Users\me\a.png)")
+      << "Windows' Copy as path";
+  EXPECT_EQ(main_window_source("c:/pics/a.png"), "file://c:/pics/a.png");
+  EXPECT_EQ(main_window_source(R"(\\nas\share\a.png)"), R"(file://\\nas\share\a.png)");
+  EXPECT_EQ(main_window_source("/home/me/a.png"), "file:///home/me/a.png");
+  // A file URI as a browser or a file manager writes it: the file's own path.
+  EXPECT_EQ(main_window_source("file:///C:/Users/me/My%20Pictures/a.png"),
+            "file://C:/Users/me/My Pictures/a.png");
+  EXPECT_EQ(main_window_source("FILE:///c:/a.png"), "file://c:/a.png");
+  EXPECT_EQ(main_window_source("file:///home/me/caf%C3%A9.png"), "file:///home/me/caf\xC3\xA9.png");
+  EXPECT_EQ(main_window_source("file://localhost/home/me/a.png"), "file:///home/me/a.png");
+  EXPECT_EQ(main_window_source("file://localhost/C:/a.png"), "file://C:/a.png");
+  EXPECT_EQ(main_window_source("file:/home/me/a.png"), "file:///home/me/a.png");
+  EXPECT_EQ(main_window_source("file://C:/a.png"), "file://C:/a.png");
+  // A '%' that starts no escape, and %00, stay as they are.
+  EXPECT_EQ(main_window_source("file:///tmp/100%.png"), "file:///tmp/100%.png");
+  EXPECT_EQ(main_window_source("file:///tmp/a%00b.png"), "file:///tmp/a%00b.png");
+  EXPECT_EQ(main_window_source("file:///tmp/50%25.png"), "file:///tmp/50%.png");
 }
 
 // ---- geometry ----------------------------------------------------------------------------------
@@ -1072,4 +1121,539 @@ TEST(MainWindowTerminal, TheShellsSettingsAndAnApplicationsPageWorkInATerminal) 
       << "ari draws no scene: the colour";
   EXPECT_EQ(screen.find("Racer \xE2\x80\x94 Driving"), std::string::npos) << "not in front";
   fs::remove_all(dir);
+}
+
+// ---- a picture or a video chosen on the shell's Settings page ----------------------------------
+// Joe (2026-12-08): on the real shell's Settings window, a picture or a video pasted into the Main
+// window page's field never showed, where a colour and a gradient did. These drive that page as a
+// user does (its Shows radio, then the field, committed as Enter or leaving it commits it), and
+// check the picture the main window hands the backend is the file's or the link's.
+
+namespace {
+
+// The Settings window's radio and fields answer with what the test set, once; every picture
+// published to it is kept, so the one the main window draws can be checked.
+struct SettingsBackend : RecordingBackend {
+  std::map<std::string, int> picking;        // a radio's label -> the option picked
+  std::map<std::string, std::string> typing; // a field's label -> the text committed in it
+  std::map<std::string, cvc::image> images;  // published pictures, by name
+
+  template <class V> static bool take(std::map<std::string, V> &m, const char *label, V &out) {
+    for (auto it = m.begin(); it != m.end(); ++it)
+      if (std::string(label).rfind(it->first, 0) == 0) {
+        out = it->second;
+        m.erase(it);
+        return true;
+      }
+    return false;
+  }
+  IndexEdit radio(const char *label, int current, const std::vector<std::string> &, bool) override {
+    IndexEdit e;
+    e.index = current;
+    if (take(picking, label, e.index))
+      e.changed = e.committed = true;
+    return e;
+  }
+  StringEdit input_text(const char *label, const char *, const std::string &current,
+                        bool) override {
+    StringEdit e;
+    e.value = current;
+    if (take(typing, label, e.value))
+      e.changed = e.committed = true;
+    return e;
+  }
+  void set_image(const std::string &name, const cvc::image &img) override { images[name] = img; }
+  void drop_image(const std::string &name) override { images.erase(name); }
+
+  // The picture this frame's main window draws (empty when it draws none).
+  cvc::image drawn_picture() const {
+    if (drawn.empty() || drawn[0].image.empty())
+      return cvc::image();
+    const auto it = images.find(drawn[0].image);
+    return it == images.end() ? cvc::image() : it->second;
+  }
+  // Whether the main window draws a picture whose first pixel is (r, g, b).
+  bool draws(int r, int g, int b) const {
+    const cvc::image p = drawn_picture();
+    if (p.width() <= 0 || p.height() <= 0)
+      return false;
+    const cvc::image rgba = p.converted(cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+    const unsigned char *d = rgba.data();
+    return std::abs(d[0] - r) <= 2 && std::abs(d[1] - g) <= 2 && std::abs(d[2] - b) <= 2;
+  }
+};
+
+// A picture of one colour, w x h, written as a PNG at `p`.
+void write_picture(cvc::app &app, const fs::path &p, int r, int g, int b, int w = 8, int h = 4) {
+  fs::create_directories(p.parent_path());
+  cvc::image img(w, h, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+  for (int i = 0; i < w * h; ++i) {
+    unsigned char *px = img.data() + 4 * i;
+    px[0] = static_cast<unsigned char>(r);
+    px[1] = static_cast<unsigned char>(g);
+    px[2] = static_cast<unsigned char>(b);
+    px[3] = 255;
+  }
+  cvc::write_image(app, img, p.string(), 95);
+}
+
+std::string read_bytes(const fs::path &p) {
+  std::ifstream in(p, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+// A file URI as a browser or a file manager writes one: file:/// and the path with forward
+// slashes (file:///C:/Users/... on Windows), spaces and other bytes percent-encoded.
+std::string file_uri(const fs::path &p) {
+  std::string path = p.generic_string();
+  if (path.empty() || path.front() != '/')
+    path.insert(path.begin(), '/');
+  std::string out = "file://";
+  constexpr char hex[] = "0123456789ABCDEF";
+  for (unsigned char c : path) {
+    if (std::isalnum(c) || std::strchr("/:-._~", c) != nullptr)
+      out += static_cast<char>(c);
+    else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 15];
+    }
+  }
+  return out;
+}
+
+// The real shell.ari, its Settings window open, on a SettingsBackend.
+// The saved settings (SH16) kept in memory, for a test's two runs.
+struct MemoryStore : SettingsStore {
+  std::map<std::string, std::string> texts;
+  std::optional<std::string> read(const std::string &name, std::string *) override {
+    const auto it = texts.find(name);
+    if (it == texts.end())
+      return std::nullopt;
+    return it->second;
+  }
+  bool write(const std::string &name, const std::string &text, std::string *) override {
+    texts[name] = text;
+    return true;
+  }
+  std::string where(const std::string &name) const override { return "memory:" + name; }
+};
+
+struct RealShell {
+  TempPath dir;
+  cvc::app app;
+  AppRuntime art{app, "ui.shell"};
+  SettingsBackend be;
+  std::string skip; // why it could not start, or ""
+
+  explicit RealShell(const std::string &name, const NetHostConfig *net = nullptr,
+                     std::shared_ptr<SettingsStore> store = nullptr)
+      : dir(name) {
+    const fs::path root =
+        fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+    const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+    if (!fs::exists(shell)) {
+      skip = "sources not found at " + shell.string();
+      return;
+    }
+    fs::create_directories(dir);
+    const fs::path catalog = write_doc(dir, "apps.json", R"({"demos": []})");
+    art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+    if (net)
+      EXPECT_EQ(art.enable_net(*net), "");
+    if (store)
+      art.set_settings_store(store);
+    art.set_backend(be);
+    art.set_document_args({"--catalog", catalog.string()}, "arigl --shell", true);
+    for (const std::string &w : art.load(shell.string()))
+      ADD_FAILURE() << "load warning: " << w;
+    put(app, "ui.shell.tree.settings.open", "1");
+  }
+  Runtime &rt() { return art.runtime(); }
+  std::string leaf(const std::string &l) {
+    return peek(app, "ui.shell.shell.settings.main_window." + l);
+  }
+  std::string mirror(const std::string &l) {
+    return peek(app, "ui.shell.ariadne.main_window." + l);
+  }
+  // What the page's Shows radio offers, in order (shell.ari's values:).
+  static int option(const std::string &show) {
+    const char *values[] = {"scene", "image", "video", "color", "gradient"};
+    for (int i = 0; i < 5; ++i)
+      if (show == values[i])
+        return i;
+    return -1;
+  }
+  // Pick `show` on the Shows radio, then commit `text` in the field labelled `field`, as a user
+  // does: a frame for each, and the leaves are the page's to write.
+  void choose(const std::string &show, const std::string &field, const std::string &text) {
+    be.picking["Shows"] = option(show);
+    rt().render();
+    rt().drain();
+    be.typing[field] = text;
+    rt().render();
+    rt().drain();
+  }
+  // Frames until the picture or the video is mirrored as failed.
+  bool until_failed() {
+    return pump_until(rt(), [&] { return mirror("status") == "failed"; }, 4000);
+  }
+  // The Settings page says the picture (or the video) could not be shown, and why: its .error.
+  bool says_why() {
+    rt().render();
+    const std::string why = mirror("error");
+    for (const std::string &t : be.texts)
+      if (!why.empty() && t.find("could not be shown") != std::string::npos &&
+          t.find(why) != std::string::npos)
+        return true;
+    return false;
+  }
+  // Frames until the main window draws a picture of (r, g, b): "" or what it showed instead.
+  std::string until_drawn(int r, int g, int b, int budget_ms = 4000) {
+    if (pump_until(rt(), [&] { return be.draws(r, g, b); }, budget_ms))
+      return std::string();
+    return "show=" + leaf("show") + " src='" + leaf("image.src") + leaf("video.src") +
+           "' shows=" + mirror("shows") + " status=" + mirror("status") +
+           " error=" + mirror("error") +
+           " handed=" + (be.drawn.empty() ? std::string("nothing") : "'" + be.drawn[0].image + "'");
+  }
+};
+
+// A player that reads its source as cvcMedia's FFmpeg player does (fetch_bytes, as the widget's
+// principal), and shows one blue frame once the bytes are `want`; otherwise it fails, saying why.
+class FetchingPlayer : public media::Player {
+public:
+  FetchingPlayer(media::PlayerSource src, std::string want)
+      : src_(std::move(src)), want_(std::move(want)) {}
+  void play() override {
+    if (state_ != media::PlayerState::Failed)
+      state_ = media::PlayerState::Playing;
+  }
+  void pause() override {
+    if (state_ != media::PlayerState::Failed)
+      state_ = media::PlayerState::Paused;
+  }
+  void seek(double) override {}
+  void set_muted(bool) override {}
+  media::PlayerState state() const override {
+    fetch();
+    return state_;
+  }
+  double position() const override { return 0.0; }
+  double duration() const override { return 1.0; }
+  std::string error() const override { return error_; }
+  bool frame(cvc::image &out, long &gen) override {
+    fetch();
+    if (state_ == media::PlayerState::Failed || gen >= 1)
+      return false;
+    out = cvc::image(8, 4, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+    for (int i = 0; i < 8 * 4; ++i) {
+      unsigned char *px = out.data() + 4 * i;
+      px[0] = 20;
+      px[1] = 40;
+      px[2] = 230;
+      px[3] = 255;
+    }
+    gen = 1;
+    return true;
+  }
+
+private:
+  void fetch() const {
+    if (fetched_)
+      return;
+    fetched_ = true;
+    const media::FetchResult r =
+        media::fetch_bytes(*src_.app, src_.uri, src_.auth, src_.base, src_.scope, src_.user_link);
+    if (!r.ok || r.bytes != want_) {
+      state_ = media::PlayerState::Failed;
+      error_ = r.ok ? "not the video's bytes" : r.error;
+    }
+  }
+  media::PlayerSource src_;
+  std::string want_;
+  mutable bool fetched_ = false;
+  mutable media::PlayerState state_ = media::PlayerState::Ready;
+  mutable std::string error_;
+};
+
+} // namespace
+
+// A local picture, whichever way its place is pasted: a file URI as a browser or a file manager
+// writes it (file:///C:/... on Windows, a space as %20), the bare path, the path in quotes as
+// Windows' Copy as path gives it, and a path with spaces or a line break around it.
+TEST(MainWindowSettings, APictureFromAFileIsDrawnHoweverItsPlaceIsPasted) {
+  RealShell s("ariadne_main_window_settings_file");
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  const fs::path pics = fs::path(s.dir) / "My Pictures";
+  struct Case {
+    const char *how;
+    std::string text;
+    int red;
+  };
+  std::vector<Case> cases;
+  int red = 100;
+  for (const char *how : {"a file URI", "the bare path", "the path in quotes",
+                          "the path with spaces and a line break around it"}) {
+    const fs::path p = pics / ("wall" + std::to_string(red) + ".png");
+    write_picture(s.app, p, red, 40, 40);
+    const std::string native = p.string();
+    const std::string h = how;
+    cases.push_back({how,
+                     h == "a file URI"           ? file_uri(p)
+                     : h == "the bare path"      ? native
+                     : h == "the path in quotes" ? "\"" + native + "\""
+                                                 : "  " + native + "\n",
+                     red});
+    red += 20;
+  }
+  for (const Case &c : cases) {
+    s.choose("image", "Picture", c.text);
+    ASSERT_EQ(s.leaf("show"), "image") << "the radio writes the leaf";
+    ASSERT_EQ(s.leaf("image.src"), c.text) << "the field writes the leaf as it was typed";
+    EXPECT_EQ(s.until_drawn(c.red, 40, 40), "") << c.how << ": " << c.text;
+    EXPECT_EQ(s.mirror("shows"), "image");
+  }
+}
+
+// Two pictures of their own colours, served from two origins: `here` on the host's allowlist,
+// `elsewhere` not on it (as arigl-web's page on the sublevels hub, whose --net-policy lists only
+// the hub's own site, and a picture from anywhere else on the web).
+struct TwoSites {
+  std::string near_png, far_png;
+  cvc_test::LocalHttpServer here, elsewhere;
+  explicit TwoSites(const std::string &name)
+      : here([this](const cvc_test::LocalHttpServer::Request &req)
+                 -> cvc_test::LocalHttpServer::Reply {
+          if (req.target == "/wall.png")
+            return {200, {"Content-Type: image/png"}, near_png};
+          return {404, {}, "missing"};
+        }),
+        elsewhere([this](const cvc_test::LocalHttpServer::Request &req)
+                      -> cvc_test::LocalHttpServer::Reply {
+          if (req.target.rfind("/far", 0) == 0)
+            return {200, {"Content-Type: image/png"}, far_png};
+          return {404, {}, "missing"};
+        }) {
+    const TempPath scratch(name);
+    cvc::app tmp;
+    write_picture(tmp, fs::path(scratch) / "near.png", 30, 160, 60);
+    write_picture(tmp, fs::path(scratch) / "far.png", 200, 90, 10);
+    near_png = read_bytes(fs::path(scratch) / "near.png");
+    far_png = read_bytes(fs::path(scratch) / "far.png");
+  }
+  NetHostConfig allow_here() const {
+    NetHostConfig net;
+    net.enabled = true;
+    net.allow = {here.origin()};
+    return net;
+  }
+};
+
+// A picture from a link the user types: drawn, as an address bar loads what is typed into it, even
+// from an origin the host's allowlist does not name, with no credential. A link that does not load
+// shows the colour, and the page says why.
+TEST(MainWindowSettings, APictureFromALinkTheUserTypesIsDrawnPastTheAllowlist) {
+  TwoSites sites("ariadne_main_window_settings_link_pic");
+  ASSERT_FALSE(sites.near_png.empty());
+  const NetHostConfig net = sites.allow_here();
+  RealShell s("ariadne_main_window_settings_link", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  s.choose("image", "Picture", sites.here.url("/wall.png"));
+  EXPECT_EQ(s.until_drawn(30, 160, 60), "") << "a link on the allowlist";
+  EXPECT_EQ(s.mirror("status"), "ready");
+  s.choose("image", "Picture", sites.elsewhere.url("/far.png"));
+  EXPECT_EQ(s.until_drawn(200, 90, 10), "") << "a link the allowlist does not name";
+  EXPECT_EQ(s.mirror("status"), "ready");
+
+  s.choose("image", "Picture", sites.here.url("/missing.png"));
+  ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+  EXPECT_NE(s.mirror("error").find("404"), std::string::npos) << s.mirror("error");
+  EXPECT_TRUE(s.be.drawn_picture().width() <= 0) << "no picture: the colour";
+  EXPECT_TRUE(s.says_why()) << "the Settings page says the picture failed, and why";
+}
+
+// The host's operator keeps the user's links to its allowlist with a policy line,
+// `user-links allowlist`: a link elsewhere is then refused, and the page says why.
+TEST(MainWindowSettings, APolicyCanKeepTheUsersLinksToTheAllowlist) {
+  TwoSites sites("ariadne_main_window_settings_policy_pic");
+  const TempPath scratch("ariadne_main_window_settings_policy_file");
+  fs::create_directories(fs::path(scratch));
+  const fs::path policy = fs::path(scratch) / "page.policy";
+  std::ofstream(policy) << "allow " << sites.here.origin() << "\nuser-links allowlist\n";
+  NetHostConfig net;
+  net.enabled = true;
+  net.policy_files = {policy.string()};
+  RealShell s("ariadne_main_window_settings_policy", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  s.choose("image", "Picture", sites.here.url("/wall.png"));
+  EXPECT_EQ(s.until_drawn(30, 160, 60), "") << "a link on the allowlist";
+  s.choose("image", "Picture", sites.elsewhere.url("/far.png"));
+  ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+  EXPECT_FALSE(s.mirror("error").empty());
+  EXPECT_FALSE(s.be.draws(200, 90, 10));
+  EXPECT_TRUE(s.says_why()) << "the Settings page says the picture failed, and why";
+}
+
+// Only what the user typed goes past the allowlist: a link a program writes into the leaf keeps to
+// it, and so does any other fetch of the shell's; the page says why. The same link typed by the
+// user is drawn.
+TEST(MainWindowSettings, ALinkTheUserDidNotTypeKeepsToTheAllowlist) {
+  TwoSites sites("ariadne_main_window_settings_program_pic");
+  const NetHostConfig net = sites.allow_here();
+  RealShell s("ariadne_main_window_settings_program", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  s.choose("image", "Picture", sites.here.url("/wall.png"));
+  EXPECT_EQ(s.until_drawn(30, 160, 60), "");
+  put(s.app, "ui.shell.shell.settings.main_window.image.src", sites.elsewhere.url("/far.png"));
+  ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+  EXPECT_FALSE(s.be.draws(200, 90, 10)) << "a program's link keeps to the allowlist";
+  EXPECT_TRUE(s.says_why());
+  EXPECT_FALSE(media::fetch_bytes(s.app, sites.elsewhere.url("/far.png"), "", "", "ui.shell").ok)
+      << "the shell's own fetches keep to the allowlist";
+
+  s.choose("image", "Picture", sites.elsewhere.url("/far.png"));
+  EXPECT_EQ(s.until_drawn(200, 90, 10), "") << "the same link, typed by the user";
+}
+
+// With the network off (arigl or ari without --net), nothing is fetched, typed or not, and the
+// page says so.
+TEST(MainWindowSettings, WithTheNetworkOffALinkSaysSo) {
+  TwoSites sites("ariadne_main_window_settings_off_pic");
+  RealShell s("ariadne_main_window_settings_off");
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  s.choose("image", "Picture", sites.elsewhere.url("/far.png"));
+  ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+  EXPECT_NE(s.mirror("error").find("network"), std::string::npos) << s.mirror("error");
+  EXPECT_TRUE(s.says_why());
+}
+
+// A link the user typed is still theirs in the next run: the saved settings (SH16) bring it back,
+// and it is drawn past the allowlist again.
+TEST(MainWindowSettings, AUsersLinkKeptForTheNextRunIsStillTheirs) {
+  TwoSites sites("ariadne_main_window_settings_kept_pic");
+  const NetHostConfig net = sites.allow_here();
+  auto store = std::make_shared<MemoryStore>();
+  const std::string link = sites.elsewhere.url("/far.png");
+  {
+    RealShell s("ariadne_main_window_settings_kept1", &net, store);
+    if (!s.skip.empty())
+      GTEST_SKIP() << s.skip;
+    s.choose("image", "Picture", link);
+    EXPECT_EQ(s.until_drawn(200, 90, 10), "");
+    EXPECT_EQ(s.art.save_settings(), "");
+  }
+  ASSERT_FALSE(store->texts.empty()) << "the shell saved its settings";
+  RealShell s("ariadne_main_window_settings_kept2", &net, store);
+  ASSERT_EQ(s.leaf("image.src"), link);
+  EXPECT_EQ(s.until_drawn(200, 90, 10), "") << "the next run's main window";
+}
+
+// A video, from a file however its place is pasted, and from a link, on the allowlist or not: its
+// player reads the source as the shell's principal, and its frame is drawn. A link a program
+// writes keeps to the allowlist; it is not drawn, and the page says why.
+TEST(MainWindowSettings, AVideoFromAFileOrALinkIsDrawnAndAFailedOneSaysWhy) {
+  const TempPath scratch("ariadne_main_window_settings_video_srv");
+  const std::string bytes = "not really a video, but the player's own bytes";
+  cvc_test::LocalHttpServer srv(
+      [&](const cvc_test::LocalHttpServer::Request &req) -> cvc_test::LocalHttpServer::Reply {
+        if (req.target == "/sea.mp4")
+          return {200, {"Content-Type: video/mp4"}, bytes};
+        return {404, {}, "missing"};
+      });
+  cvc_test::LocalHttpServer elsewhere(
+      [&](const cvc_test::LocalHttpServer::Request &) -> cvc_test::LocalHttpServer::Reply {
+        return {200, {"Content-Type: video/mp4"}, bytes};
+      });
+  NetHostConfig net;
+  net.enabled = true;
+  net.allow = {srv.origin()};
+  RealShell s("ariadne_main_window_settings_video", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  std::vector<std::string> sources;
+  media::register_player_factory(s.app, [&](const media::PlayerSource &src) {
+    sources.push_back(src.uri);
+    return std::make_unique<FetchingPlayer>(src, bytes);
+  });
+  const fs::path dir = fs::path(s.dir) / "My Videos";
+  fs::create_directories(dir);
+  int n = 0;
+  const auto video = [&] {
+    const fs::path p = dir / ("sea" + std::to_string(n++) + ".mp4");
+    std::ofstream(p, std::ios::binary) << bytes;
+    return p;
+  };
+  const fs::path a = video(), b = video(), c = video();
+  for (const std::string &text : {file_uri(a), b.string(), "\"" + c.string() + "\"",
+                                  srv.url("/sea.mp4"), elsewhere.url("/sea.mp4")}) {
+    s.choose("video", "Video", text);
+    ASSERT_EQ(s.leaf("video.src"), text);
+    EXPECT_EQ(s.until_drawn(20, 40, 230), "") << text;
+    EXPECT_EQ(s.mirror("shows"), "video");
+  }
+  EXPECT_GE(sources.size(), 5u);
+
+  put(s.app, "ui.shell.shell.settings.main_window.video.src", elsewhere.url("/far.mp4"));
+  ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+  EXPECT_FALSE(s.mirror("error").empty());
+  EXPECT_TRUE(s.says_why()) << "the Settings page says the video failed, and why";
+  media::register_player_factory(s.app, nullptr);
+}
+
+// On a terminal (ari on FTXUI), the real shell draws a picture from a pasted path in its cells
+// (half-blocks), and shows the colour for a video, whose Settings page says so (4.14's table). The
+// leaves are written as the page writes them; the page itself in FTXUI is the test above's.
+TEST(MainWindowSettings, ATerminalDrawsAPictureFromAPathAndTheColourForAVideo) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+  if (!fs::exists(shell))
+    GTEST_SKIP() << "sources not found at " << shell.string();
+  const TempPath dir("ariadne_main_window_settings_term");
+  fs::create_directories(dir);
+  const fs::path catalog = write_doc(dir, "apps.json", R"({"demos": []})");
+  cvc::app app;
+  const fs::path wall = fs::path(dir) / "My Pictures" / "wall.png";
+  write_picture(app, wall, 240, 10, 10);
+  AppRuntime art(app, "ui.shell");
+  art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+  FtxuiBackend::Options o;
+  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  FtxuiBackend be(o);
+  art.set_backend(be);
+  art.set_document_args({"--catalog", catalog.string()}, "ari run shell.ari", true);
+  for (const std::string &w : art.load(shell.string()))
+    ADD_FAILURE() << "load warning: " << w;
+  Runtime &rt = art.runtime();
+  put(app, "ui.shell.shell.settings.main_window.show", "image");
+  put(app, "ui.shell.shell.settings.main_window.image.fit", "fill");
+  put(app, "ui.shell.shell.settings.main_window.image.src", "\"" + wall.string() + "\"");
+  std::string ansi;
+  ASSERT_TRUE(term_until(be, rt, 60, 16,
+                         [&] {
+                           ansi = be.render_to_string(rt, 60, 16, /*ansi=*/true);
+                           return ansi.find(";2;240;10;10") != std::string::npos;
+                         }))
+      << "the picture's red in the cells; status="
+      << peek(app, "ui.shell.ariadne.main_window.status")
+      << " error=" << peek(app, "ui.shell.ariadne.main_window.error");
+  EXPECT_EQ(peek(app, "ui.shell.ariadne.main_window.shows"), "image");
+
+  // A video: no video on a terminal, so the colour, and the page says so.
+  put(app, "ui.shell.shell.settings.main_window.show", "video");
+  put(app, "ui.shell.shell.settings.main_window.video.src", wall.string());
+  put(app, "ui.shell.tree.settings.open", "1");
+  put(app, "ui.shell.tree.settings.raise", "1");
+  be.render_to_string(rt, 120, 90);
+  const std::string screen = be.render_to_string(rt, 120, 90);
+  EXPECT_EQ(peek(app, "ui.shell.ariadne.main_window.shows"), "color");
+  EXPECT_NE(screen.find("This host cannot show that here"), std::string::npos) << screen;
+  EXPECT_EQ(peek(app, "ui.shell.ariadne.main_window.status"), "") << "no video is loaded";
 }

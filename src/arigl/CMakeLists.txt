@@ -238,6 +238,48 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     PROPERTIES RESOURCE_LOCK cvcgl_gl_context
                SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
 
+  # Relay byte streams (RELAY_STREAMS.md §1.7, X8b) through stock arisrv: two arigl clients in
+  # conference mode, Alice and Bob, run src/arisrv/tests/stream_arigl.ari at once (relay_pair.py
+  # --peer-arg). Both join the room; Alice opens a stream to Bob, which the relay may refuse once
+  # while its roster lags the join (the client retries), and sends 2 MiB through Bob's 256 KiB
+  # window; Bob checks the length and the hash. Over gRPC and the WebSocket. relay_pair.py needs
+  # only an interpreter, which a build without ariglx has not looked up (as in src/arisrv).
+  if(TARGET arisrv AND NOT Python3_EXECUTABLE)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+  endif()
+  if(TARGET arisrv AND Python3_EXECUTABLE)
+    set(_srv_tests "${CMAKE_CURRENT_SOURCE_DIR}/../arisrv/tests")
+    set(_stream_schemes grpc)
+    if(CVC_ENABLE_WS)
+      list(APPEND _stream_schemes ws)
+    endif()
+    set(_stream_tests)
+    foreach(_scheme IN LISTS _stream_schemes)
+      add_test(NAME arisrv_stream_arigl_${_scheme}
+               COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/relay_pair.py"
+                       --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arigl>
+                       --client-command snapshot --scheme ${_scheme}
+                       --relay-arg=--room --relay-arg=ctest --relay-arg=--state-listen
+                       --relay-arg=127.0.0.1:0 --relay-arg=--media-listen --relay-arg=127.0.0.1:0
+                       --relay-arg=--ws-listen --relay-arg=127.0.0.1:0 --client-only
+                       "--client-env=CVC_ARIADNE_RELAY={url}" --client-env=CVC_ARIADNE_ROOM=ctest
+                       --client-env=CVC_ARIADNE_NAME=Alice --client-arg=--frames
+                       --client-arg=2400 --client-arg=--png
+                       "--client-arg=${CMAKE_CURRENT_BINARY_DIR}/stream_arigl_alice_${_scheme}.png"
+                       "--client-arg=${_srv_tests}/stream_arigl.ari" --client-arg=--role
+                       --client-arg=sender "--client-expect=stream_arigl sender: ok"
+                       --peer-env=CVC_ARIADNE_NAME=Bob --peer-arg=--frames --peer-arg=2400
+                       --peer-arg=--png
+                       "--peer-arg=${CMAKE_CURRENT_BINARY_DIR}/stream_arigl_bob_${_scheme}.png"
+                       "--peer-arg=${_srv_tests}/stream_arigl.ari" --peer-arg=--role
+                       --peer-arg=receiver "--peer-expect=stream_arigl receiver: ok, 2097152 bytes")
+      list(APPEND _stream_tests arisrv_stream_arigl_${_scheme})
+    endforeach()
+    set_tests_properties(${_stream_tests} PROPERTIES
+                         RESOURCE_LOCK cvcgl_gl_context TIMEOUT 120
+                         SKIP_REGULAR_EXPRESSION "built without yaml-cpp")
+  endif()
+
   # arigl joins a relay from its document's relay: block, as ari does (attach_host_relay,
   # ARIADNE.md §9.8.3): an offscreen snapshot of src/arisrv/tests/relay_arigl.ari, against
   # arisrvx running tests/call_service.py beside tests/call_server.ari, mirrors the published svc

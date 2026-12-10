@@ -799,6 +799,8 @@ struct ImageBackend : Backend {
   void begin_frame() override {
     drawn.clear();
     drawn_w.clear();
+    asked_near = 0;
+    reserved.clear();
     runs.clear();
     tooltips.clear();
     texts.clear();
@@ -891,6 +893,15 @@ struct ImageBackend : Backend {
     drawn_w.push_back(width);
     return published.count(name) > 0;
   }
+  // §5.11 lazy loading: the first `near_pictures` of a frame are near the view (every one, at -1);
+  // each other one's room is recorded, (width, aspect), this frame.
+  int near_pictures = -1; // (`near` is a macro in windows.h)
+  mutable int asked_near = 0;
+  bool image_near_view(float, float) const override {
+    return near_pictures < 0 || asked_near++ < near_pictures;
+  }
+  std::vector<std::pair<float, float>> reserved;
+  void reserve_image(float width, float aspect) override { reserved.emplace_back(width, aspect); }
   float avail = 0.0f;               // available_width: 0, as a terminal (the widget's own width)
   mutable float avail_floor = 0.0f; // the at_least the core asked for, last
   float available_width(float at_least) const override {
@@ -1108,6 +1119,110 @@ TEST(MediaWidget, BindNamesAUrlPerItemAndAPlainNameStillWorks) {
   for (const auto &r : srv.requests())
     targets.insert(r.target);
   EXPECT_EQ(targets, (std::set<std::string>{"/0.png", "/1.png"}));
+}
+
+// §5.11 lazy loading: a picture the backend says is far from its window's view isn't asked for
+// (no fetch, and nothing a snapshot waits for), and its room is kept: at its placeholder's shape
+// until the picture has loaded, then at the picture's own. One that comes near loads.
+TEST(MediaLazy, APictureFarFromTheViewIsNotAskedForAndKeepsItsRoom) {
+  const TempPath dir("ariadne_media_test_lazy");
+  std::filesystem::create_directories(dir);
+  cvc::app app;
+  cvc::state &root = cvc::state::instance(app);
+  for (int i = 0; i < 4; ++i) {
+    const std::string n = std::to_string(i);
+    // The last one is portrait, 1:2; the others landscape, 2:1.
+    std::ofstream(dir / (n + ".png"), std::ios::binary)
+        << encode(i == 3 ? checker(20, 40) : checker(40, 20), "png");
+    root("feed.items." + n + ".pic").value("file://" + n + ".png");
+  }
+  root("feed.items").value(std::string("4"));
+  LoadResult lr = load_string(app, "windows:\n"
+                                   "  - window: Feed\n"
+                                   "    children:\n"
+                                   "      - type: group\n"
+                                   "        repeat: (state-get \"feed.items\")\n"
+                                   "        children:\n"
+                                   "          - image: \"\"\n"
+                                   "            bind: feed.items.{i}.pic\n"
+                                   "            size: 100\n"
+                                   "            status: feed.items.{i}.st\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  Runtime rt(app);
+  rt.set_media_base(dir.string());
+  ImageBackend b;
+  b.near_pictures = 2;
+  rt.set_backend(&b);
+  rt.set_root(std::move(lr.root));
+  const auto st = [&](int i) { return read_state(app, "feed.items." + std::to_string(i) + ".st"); };
+  ASSERT_TRUE(settle([&] { rt.render(); }, [&] { return !rt.media_stale(); }));
+  rt.render();
+  EXPECT_EQ(st(0), "ready");
+  EXPECT_EQ(st(1), "ready");
+  EXPECT_EQ(st(2), "loading"); // never asked for: what a placeholder would say
+  EXPECT_EQ(st(3), "loading");
+  EXPECT_FALSE(rt.media_stale()); // a snapshot doesn't wait for them
+  ASSERT_NE(rt.media_cache(), nullptr);
+  media::ImageCache::Stats s = rt.media_cache()->stats();
+  EXPECT_EQ(s.entries, 2u);
+  EXPECT_EQ(s.fetches, 2);
+  EXPECT_EQ(b.drawn.size(), 2u);
+  ASSERT_EQ(b.reserved.size(), 2u);
+  for (const auto &r : b.reserved) { // the 16:9 placeholder's room, 100 wide
+    EXPECT_EQ(r.first, 100.0f);
+    EXPECT_FLOAT_EQ(r.second, 56.0f / 100.0f);
+  }
+
+  b.near_pictures = -1; // scrolled to: they load
+  ASSERT_TRUE(settle([&] { rt.render(); }, [&] { return st(2) == "ready" && st(3) == "ready"; }));
+  EXPECT_EQ(rt.media_cache()->stats().fetches, 4);
+
+  // The portrait one away again: its room is its picture's shape, and it isn't asked for.
+  b.near_pictures = 3;
+  s = rt.media_cache()->stats();
+  rt.render();
+  EXPECT_EQ(rt.media_cache()->stats().requests - s.requests, 3);
+  ASSERT_EQ(b.reserved.size(), 1u);
+  EXPECT_EQ(b.reserved[0].first, 100.0f);
+  EXPECT_FLOAT_EQ(b.reserved[0].second, 2.0f);
+  EXPECT_EQ(st(3), "ready"); // still in the cache
+  std::filesystem::remove_all(dir);
+}
+
+// §5.11 lazy loading and max_aspect: a long picture far from the view keeps the room of the box
+// the limit draws it in (and of max_height:, narrower), not its own shape's.
+TEST(MediaLazy, AFarPictureKeepsItsMaxAspectBox) {
+  const TempPath dir("ariadne_media_test_lazy_max_aspect");
+  std::filesystem::create_directories(dir);
+  std::ofstream(dir / "long.png", std::ios::binary) << encode(checker(10, 100), "png"); // 1:10
+  cvc::app app;
+  LoadResult lr = load_string(app, "windows:\n"
+                                   "  - window: W\n"
+                                   "    children:\n"
+                                   "      - image: long\n"
+                                   "        src: file://long.png\n"
+                                   "        size: 100\n"
+                                   "        max_aspect: 3\n"
+                                   "        max_height: 150\n"
+                                   "        status: s\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  Runtime rt(app);
+  rt.set_media_base(dir.string());
+  ImageBackend b;
+  rt.set_backend(&b);
+  rt.set_root(std::move(lr.root));
+  ASSERT_TRUE(settle([&] { rt.render(); }, [&] { return !rt.media_stale(); }));
+  rt.render();
+  ASSERT_EQ(read_state(app, "s"), "ready");
+  ASSERT_EQ(b.drawn_w.size(), 1u);
+  EXPECT_EQ(b.drawn_w[0], 50.0f); // the 1:3 box within 150 px
+  b.near_pictures = 0;
+  rt.render();
+  ASSERT_EQ(b.reserved.size(), 1u);
+  EXPECT_FLOAT_EQ(b.reserved[0].second, 3.0f); // the box's shape, not 10
+  EXPECT_EQ(b.reserved[0].first, 50.0f);       // as wide as it is drawn
+  EXPECT_TRUE(b.drawn.empty());
+  std::filesystem::remove_all(dir);
 }
 
 // The host's GET for a picture (fetch_bytes, which a native video's download uses too) goes

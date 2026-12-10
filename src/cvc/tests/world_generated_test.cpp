@@ -24,6 +24,8 @@
 // relief, props and buildings stand on dry land, the water fills what is below water_level, and
 // the world_geometry carries the terrain and the buildings for physics and nav.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -474,8 +476,8 @@ TEST(WorldGenerated, GeneratorsOfAppsOnThreads) {
 // amp_m and anchored as every generator's is, world_sea_share of it below sea level.
 TEST(WorldGenerated, DemTerrainFromAFile) {
   cvc::app app;
-  const std::string f =
-      (std::filesystem::temp_directory_path() / "cvc_world_generated_test_dem.npy").string();
+  cvc_test::TempFiles files;
+  const std::string f = files.add("cvc_world_generated_test_dem.npy").string();
   const int n = 65;
   std::vector<float> h;
   for (int r = 0; r < n; ++r)

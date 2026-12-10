@@ -43,6 +43,9 @@ struct SandboxOptions; // sandbox_process.h (Runtime::set_sandbox_options)
 class SandboxProcess;  // sandbox_process.h (Runtime::sandbox_process)
 class SandboxReplica;  // sandbox_replica.h (Runtime::sandbox_replica)
 class SandboxDecodeRoute; // sandbox_readers.h (Runtime::sandbox_decodes)
+namespace media {
+class ImageCache; // media.h (Runtime::media_cache)
+} // namespace media
 } // namespace ariadne
 namespace state_exec {
 // Runtime::document_scope() return type; full definition in <cvc/state/state_exec/intrinsics.h>.
@@ -149,6 +152,9 @@ public:
   // §5.11: whether the last frame drew a picture that was still loading (a placeholder), so a
   // later frame shows more once media_busy() is false: a snapshot waits, then draws again.
   bool media_stale() const;
+  // §5.11 the cache of pictures by URI, null until the document draws one: its stats() (what it
+  // was asked for, fetched and decoded) for a test, or a host that shows them.
+  const media::ImageCache *media_cache() const;
 
   // Set/replace the widget tree. The swap is applied at the next frame boundary
   // (the top of render(), before any node is emitted), never mid-walk — the P0
@@ -647,6 +653,11 @@ public:
   // seeds and before its init: (`seeded`). AppRuntime writes what it kept for the application back
   // here. None by default.
   void set_app_opening(std::function<void(const KeptApp &)> fn);
+  // docs/roadmap/ARIADNE_SHELL.md 4.14: `value` at `key` (a full state path) is the user's own, as
+  // a text field's committed edit is; AppRuntime says so of what the saved settings (SH16) bring
+  // back. A main window source that still holds the user's value is the user's link
+  // (media::ImageRequest::user_link), fetched past the allowlist; a program's keeps to it.
+  void note_user_value(const std::string &key, const std::string &value);
   // transfix/libcvc#1683: told on the host thread as each mounts: entry opens (a reopen and a
   // reparse too), once its principal is recorded and before its state: seeds and init:, and as it
   // closes. `relay` is its document's relay: block (null for none), which the host's relay pool

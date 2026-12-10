@@ -2,6 +2,8 @@
 // manipulation (flip/convert/resize), the image_file_io registry, and the
 // ImageMagick round-trip (guarded on CVC_ENABLE_IMAGEMAGICK).
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -347,7 +349,8 @@ TEST(ImageTest, StbHandlerEncodesPngRoundTrip) {
   ASSERT_TRUE(h);
   ASSERT_EQ(h->id(), "stb_image_io");
   image a = make_rgba(5, 3);
-  const std::string path = std::string(::testing::TempDir()) + "/cvc_image_stb.png";
+  cvc_test::TempFiles files;
+  const std::string path = files.add("cvc_image_stb.png").string();
   h->write(a, path, 90);
   image b = h->read(path);
   ASSERT_EQ(b.width(), 5);
@@ -363,7 +366,8 @@ TEST(ImageTest, StbHandlerEncodesJpegDimensions) {
   ASSERT_TRUE(h);
   ASSERT_EQ(h->id(), "stb_image_io");
   image a = make_rgba(6, 4);
-  const std::string path = std::string(::testing::TempDir()) + "/cvc_image_stb.jpg";
+  cvc_test::TempFiles files;
+  const std::string path = files.add("cvc_image_stb.jpg").string();
   h->write(a, path, 90);
   image b = h->read(path);
   EXPECT_EQ(b.width(), 6);
@@ -376,9 +380,9 @@ TEST(ImageTest, StbHandlerEncodesJpegDimensions) {
 TEST(ImageTest, StbHandlerEncodesLosslessBmpAndTga) {
   cvc::app app;
   const image a = make_rgba(5, 3);
+  cvc_test::TempFiles files;
   for (const char *ext : {"bmp", "tga"}) {
-    const std::string path =
-        std::string(::testing::TempDir()) + "/cvc_image_stb_lossless." + std::string(ext);
+    const std::string path = files.add("cvc_image_stb_lossless." + std::string(ext)).string();
     auto h = cvc::image_file_io::for_read(app, std::string("x.") + ext);
     ASSERT_TRUE(h) << ext;
     ASSERT_EQ(h->id(), "stb_image_io") << ext;
@@ -408,7 +412,8 @@ TEST(ImageTest, StbHandlerRefusesGifWrite) {
 TEST(ImageTest, SavedPngHasPngMagicNotMiff) {
   cvc::app app;
   image a = make_rgba(4, 4);
-  const std::string path = std::string(::testing::TempDir()) + "/cvc_image_magic.png";
+  cvc_test::TempFiles files;
+  const std::string path = files.add("cvc_image_magic.png").string();
   a.save(app, path);
   std::ifstream f(path, std::ios::binary);
   ASSERT_TRUE(f.good());
@@ -429,6 +434,7 @@ TEST(ImageTest, SavedPngHasPngMagicNotMiff) {
 TEST(ImageTest, NoRegisteredExtensionSilentlyWritesMiff) {
   cvc::app app;
   const image a = make_rgba(4, 4);
+  cvc_test::TempFiles files;
   for (const std::string &ext : cvc::image_file_io::known_extensions(app)) {
     // Skip the synthetic "cvcfbk…" extensions the WriteDispatch* tests register into the
     // process-global, append-only io registry (there is no unregister — see the note by
@@ -439,7 +445,7 @@ TEST(ImageTest, NoRegisteredExtensionSilentlyWritesMiff) {
     // Scope the check to real encoders so it is robust to test order.
     if (ext.rfind("cvcfbk", 0) == 0)
       continue;
-    const std::string path = std::string(::testing::TempDir()) + "/cvc_image_notmiff." + ext;
+    const std::string path = files.add("cvc_image_notmiff." + ext).string();
     std::remove(path.c_str());
     try {
       a.save(app, path);
@@ -470,7 +476,8 @@ TEST(ImageTest, RegistryHasHandlers) {
 TEST(ImageTest, PngRoundTrip) {
   cvc::app app;
   image a = make_rgba(5, 3);
-  std::string path = std::string(::testing::TempDir()) + "/cvc_image_test.png";
+  cvc_test::TempFiles files;
+  std::string path = files.add("cvc_image_test.png").string();
   a.save(app, path);
   image b = image::load(app, path);
   ASSERT_EQ(b.width(), 5);
@@ -484,7 +491,8 @@ TEST(ImageTest, PngRoundTrip) {
 TEST(ImageTest, JpegRoundTripDimensions) {
   cvc::app app;
   image a = make_rgba(6, 4);
-  std::string path = std::string(::testing::TempDir()) + "/cvc_image_test.jpg";
+  cvc_test::TempFiles files;
+  std::string path = files.add("cvc_image_test.jpg").string();
   a.save(app, path, 90); // lossy: only check it decodes back to the same shape
   image b = image::load(app, path);
   EXPECT_EQ(b.width(), 6);
@@ -514,7 +522,8 @@ TEST(ImageTest, ReadsCmykInputAsRgb) {
   cyan.colorSpace(Magick::CMYKColorspace); // transforms the pixels to CMYK
   ASSERT_EQ(cyan.colorSpace(), Magick::CMYKColorspace);
 
-  const std::string path = std::string(::testing::TempDir()) + "/cvc_image_cmyk.tif";
+  cvc_test::TempFiles files;
+  const std::string path = files.add("cvc_image_cmyk.tif").string();
   try {
     cyan.write(path); // TIFF stores CMYK losslessly, no Adobe-inversion games
   } catch (const Magick::Exception &e) {
