@@ -1,10 +1,11 @@
 # Relay byte streams and their end-to-end encryption (X8, X9)
 
-Status: X8a, X8b and X9a built; X8c pending transfix/libcvc#1803. X8a (2026-12-08): the frames, the
-relay's stream table, its queues and limits, over WebSocket (transfix/libcvc#1782) and gRPC
-(transfix/libcvc#1783). X8b (2026-12-09): the Ariadne verbs in arigl and arigl-web
-(transfix/libcvc#1796; §1.7). X9a: end-to-end encryption with relay-published device keys and
-fingerprints (transfix/libcvc#1798; §2.4). Asked for by sublevels' D20 F3 (cy-pca/sublevels
+Status: X8a, X8b, X9a and X8c built. X8a (2026-12-08): the frames, the relay's stream table, its
+queues and limits, over WebSocket (transfix/libcvc#1782) and gRPC (transfix/libcvc#1783). X8b
+(2026-12-09): the Ariadne verbs in arigl and arigl-web (transfix/libcvc#1796; §1.7). X9a: end-to-end
+encryption with relay-published device keys and fingerprints (transfix/libcvc#1798; §2.4). X8c: the
+arisrvx hooks, `@stream_admit` with a per-stream rate cap and `@stream_closed`
+(transfix/libcvc#1803; §3). Asked for by sublevels' D20 F3 (cy-pca/sublevels
 docs/FILES.md §3 "libcvc", P5 §6.5): moving file bytes between two Ariadne clients in a room, native
 or browser, through the relay. The relay carries ciphertext and never holds a key. The named
 sections below are the parts of libcvc this builds on, as they stand on master 285540984.
