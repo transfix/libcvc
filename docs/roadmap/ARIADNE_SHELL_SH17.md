@@ -1954,7 +1954,11 @@ SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as sec
    resident is neither restarted nor woken (`move_holds`). Until the move finishes, the new
    process's replica is the move's (`MoveOut::replica`), not the slot's. Each frame
    `feed_move_replica` lends it to the slot for one `feed_replica`, so whatever that function gives
-   a replica (the holes, 5.4's links, the world's keys) reaches it as it reaches a slot's.
+   a replica (the holes, 5.4's links, the world's keys) reaches it as it reaches a slot's. The
+   move's replica is made as a slot's is, so it checks SH17d-1's buffer codecs (5.5) from the
+   start. `measure_mounts` weighs a replica's buffers through `slot.replica` only, so it does not
+   weigh the move's until the move finishes; there is nothing to weigh before then, since the
+   child restores the family frozen until `thaw`.
 4. **Restored** in the child: `restore_family(..., family_pids::keep)`, each member in a context
    its program host builds for the member's scope, as a started program's (MC.7), charged to that
    scope's frame account (`restore_env::account`, which `restore_with` and `restore_family` now
