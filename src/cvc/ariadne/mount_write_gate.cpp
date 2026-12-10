@@ -225,13 +225,29 @@ std::string MountWriteGate::check_apply(cvc::app &app, const cvc::state_mutation
       break; // the rest is made by the write: no link below
     if (child->isLink()) {
       const std::string at = _root + cvc::state::SEPARATOR + join(rest, i + 1);
-      if (i + 1 < rest.size())
-        return "a write below a link (" + at + ")";
+      // A write lands where a writable transparent link leads, and on the link node itself (its
+      // own value, its own children) through any other link, as in process
+      // (state::childThroughLinks, value(v)); that is inside the mount, wherever the link leads.
+      const bool through =
+          child->linkMode() == cvc::state::link_mode::transparent && child->linkWritable();
+      if (i + 1 < rest.size()) {
+        if (through)
+          return "a write below a link (" + at + ")";
+        cur = child; // on its own children, which may hold links of their own
+        continue;
+      }
+      if (subtree_op(m.op)) {
+        // 5.4 a link inside the mount (a nested load:'s hole) may go, as in process; the scan
+        // below sees what it takes with it. One that leads outside is the shell's.
+        if (!at_or_below(child->linkTarget(), _root))
+          return std::string(op_words(m.op)) + " on a link (" + at + ")";
+        cur = child;
+        break;
+      }
       if (m.op != cvc::state_mutation_op::set_value)
         return std::string(op_words(m.op)) + " on a link (" + at + ")";
-      // A value lands where a writable transparent link leads, and on the link node otherwise.
-      if (child->linkMode() != cvc::state::link_mode::transparent || !child->linkWritable())
-        return "a write on a link it may not write through (" + at + ")";
+      if (!through)
+        return std::string(); // on the link node's own value: its target is never written
       const cvc::state::link_resolution r = child->resolveLink();
       if (r.kind != cvc::state::link_resolution_kind::resolved || !r.target)
         return "a write through a link that leads nowhere (" + at + ")";
@@ -259,8 +275,8 @@ std::string MountWriteGate::check_apply(cvc::app &app, const cvc::state_mutation
           if (!at_or_below(target, _root))
             return std::string(op_words(m.op)) + " that takes a link to outside its mount (" +
                    n->fullName() + ")";
-          continue;
         }
+        // A link node's own children go with it too (not its target's).
         for (const std::string &c : n->childNames())
           if (cvc::state *child = n->findDescendant(c))
             todo.push_back(child);

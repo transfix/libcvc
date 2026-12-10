@@ -9588,6 +9588,14 @@ void Runtime::Impl::feed_replica(const std::string &sub, MountSlot &slot) {
     for (const SettingsHole &one : h->second)
       holes.push_back({resolve_bind(sub, "host.settings." + one.name), one.target, one.writable});
   slot.replica->set_holes(std::move(holes));
+  // ARIADNE_SHELL_SH17.md 5.4 the links planted under it (its nested load:s' holes): the replica
+  // makes each one that leads inside it in its process too.
+  std::vector<std::string> links;
+  for (const std::string &hole : planted_holes)
+    if (hole.size() > sub.size() && hole.compare(0, sub.size(), sub) == 0 &&
+        hole[sub.size()] == cvc::state::SEPARATOR[0])
+      links.push_back(hole);
+  slot.replica->set_links(std::move(links));
   // 4.5 the world's keys, while a world runs: the mount carries a scene or a world block.
   const std::shared_ptr<const MountScene> &scene = slot.wrapper->mount_scene;
   slot.replica->set_world_running(scene && (scene->has_world || scene->has_scene()));
