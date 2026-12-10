@@ -419,7 +419,11 @@ Each libcvc piece is its own PR, after the main-window fix (transfix/libcvc#1809
 1. **SH18b-1, the grant** (sections 2 to 7): `request.main_window`, `(app-set-main-window LOOK)`
    and its answers, *May change the main window*, the asking dialog and notification, the answer
    under the application's answers key, *Permissions...*'s row, `set_by`, `previous` and *Put back*,
-   the rate and the mute. Section 7's tests.
+   the rate and the mute. Section 7's tests. *Built*: the gate lives beside SH18's in the Runtime
+   (`MainViewGate::looks`), written by the frame (`refresh_look_gate`). *Put back* on the page is
+   the document's own verb, `(app-put-back-main-window)`. A leaf the user changes on the page after
+   an application's change makes the look theirs again (`set_by` and `previous` go), and while
+   `set_by` stands a saved look's link is not the user's (Q12, across runs too).
 2. **SH18b-2, a look's credential** (section 9.2): `image.auth` and `video.auth`, the main window's
    fetch with them, the refusal when the application's principal does not hold that credential for
    the source's origin, and the dialog's *using your TX.WTF sign-in*. Built on SH18b-1.
