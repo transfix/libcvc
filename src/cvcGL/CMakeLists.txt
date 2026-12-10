@@ -1301,6 +1301,11 @@ add_test(NAME cvcgl_imgui_fonts COMMAND cvcgl_imgui_fonts)
 add_executable(cvcgl_imgui_chat_widgets test/cvcgl_imgui_chat_widgets.cpp)
 target_link_libraries(cvcgl_imgui_chat_widgets PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_chat_widgets COMMAND cvcgl_imgui_chat_widgets)
+# §5.10 Enter (and keypad Enter) in a form's field presses its default button; a message field
+# keeps its own Enter. No window, no GL.
+add_executable(cvcgl_imgui_default_button test/cvcgl_imgui_default_button.cpp)
+target_link_libraries(cvcgl_imgui_default_button PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_default_button COMMAND cvcgl_imgui_default_button)
 # The context menus (§5.28): Cut, Copy, Paste and Select all on a field, Copy and Select text... on
 # a text, Copy line on a text view, a notification's whole message, a touch screen's long press.
 # ImGui's own clipboard; no window, no GL.
@@ -1387,6 +1392,20 @@ add_test(NAME cvcgl_molecule_pick COMMAND cvcgl_molecule_pick)
 add_executable(cvcgl_imgui_window_fit test/cvcgl_imgui_window_fit.cpp)
 target_link_libraries(cvcgl_imgui_window_fit PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_window_fit COMMAND cvcgl_imgui_window_fit)
+# ImGuiBackend's tables that fill their window (fill:), and a window that fits its content resized
+# by its corner: its columns share the window's width, its rows run to the window's bottom, and
+# the rows that fit are written. No window, no GL.
+add_executable(cvcgl_imgui_table_fill test/cvcgl_imgui_table_fill.cpp)
+target_link_libraries(cvcgl_imgui_table_fill PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_table_fill COMMAND cvcgl_imgui_table_fill)
+# The Processes window (components/dev/processes.ari, from the source tree) under ImGui: one
+# type: table filling a sized window, a Kill a row, the rest counted on its last line; a header's
+# click sorts, a row's click selects, a row's Kill kills. No window, no GL.
+if(NOT EMSCRIPTEN)
+  add_executable(cvcgl_imgui_processes test/cvcgl_imgui_processes.cpp)
+  target_link_libraries(cvcgl_imgui_processes PRIVATE cvcGL)
+  add_test(NAME cvcgl_imgui_processes COMMAND cvcgl_imgui_processes)
+endif()
 # ImGuiBackend at a phone's UI size: a document's px scale with the UI (its windows, columns and
 # persisted geometry), and a window laid out for a laptop opens inside a phone's view. No window,
 # no GL.
@@ -1526,6 +1545,9 @@ endif()
 if(NOT EMSCRIPTEN)
   add_executable(cvcgl_ariadne_main_window test/cvcgl_ariadne_main_window.cpp)
   target_link_libraries(cvcgl_ariadne_main_window PRIVATE cvcGL)
+  # local_http_server.h: a picture by a link on the host's network
+  target_include_directories(cvcgl_ariadne_main_window
+                             PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cvc/tests)
   add_test(NAME cvcgl_ariadne_main_window COMMAND cvcgl_ariadne_main_window)
 endif()
 

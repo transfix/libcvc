@@ -103,7 +103,7 @@ int *cache_int(const char *key, int seed, bool active) {
 // §5.28 what a field's context menu asked of it, done once the field has the focus again, in its
 // own callback, so ImGui's undo has it: Cut deletes [a, b) (the whole text when it is empty), Paste
 // puts `text` there, Select all selects it all, Focus only puts the cursor back at b. A Paste in a
-// browser waits for the clipboard's answer first (`ticket`).
+// browser waits for the clipboard's answer first (`ticket`), since `waiting` (ImGui's time).
 struct FieldAction {
   enum class Op { None, Focus, Cut, Paste, SelectAll };
   Op op = Op::None;
@@ -111,10 +111,16 @@ struct FieldAction {
   int a = 0, b = 0;
   std::string text;
   int ticket = 0;
+  double waiting = -1.0;
   int frames = 0; // frames waited for the field to take the focus, which ends at kFocusFrames
   bool asked = false;
 };
 constexpr int kFocusFrames = 30;
+// A browser's read answers once the user has answered the browser: Firefox and Safari show their
+// own Paste button at the pointer each time, which must be clicked too, and Chrome asks once for
+// the permission. Past kAskHint s without an answer the field says so; past kReadGiveUp s the
+// Paste is given up (its answer, should it come, pastes nothing).
+constexpr double kAskHint = 0.3, kReadGiveUp = 60.0;
 
 // TEXT without its line breaks (a one-line field's paste), or with CR LF as LF (a multi-line
 // field's).
@@ -808,8 +814,8 @@ struct ImGuiBackend::ContextMenus {
       arm_item(nullptr, true);
       if (paste) {
         start(FieldAction::Op::Paste);
-        if (clipboard::readIsAsync()) {
-          action.ticket = clipboard::beginRead();
+        if (be->clipboard_read_is_async()) {
+          action.ticket = be->clipboard_begin_read();
         } else {
           const char *t = ImGui::GetClipboardText();
           action.text = t ? t : "";
@@ -888,16 +894,34 @@ struct ImGuiBackend::ContextMenus {
   }
 
   // Before field ID is drawn: the action its menu asked of it, once it can be done (a browser's
-  // Paste: once the clipboard answered), the focus asked back for it. Null: none.
+  // Paste: once the clipboard answered; while the browser asks the user, the field says so), the
+  // focus asked back for it. Null: none.
   FieldAction *field_action(ImGuiID id) {
     if (action.op == FieldAction::Op::None || action.field != id)
       return nullptr;
     if (action.ticket != 0) {
       std::string t;
-      const clipboard::ReadState st = clipboard::pollRead(action.ticket, t);
-      if (st == clipboard::ReadState::Pending)
+      const clipboard::ReadState st = be->clipboard_poll_read(action.ticket, t);
+      const double now = ImGui::GetTime();
+      if (action.waiting < 0.0)
+        action.waiting = now;
+      const bool waited = now - action.waiting >= kAskHint;
+      if (st == clipboard::ReadState::Pending && now - action.waiting > kReadGiveUp) {
+        action = FieldAction{}; // never answered: given up
+        hint_until = -1.0;
         return nullptr;
+      }
+      if (st == clipboard::ReadState::Pending) {
+        if (waited) { // the browser is asking: say so, under the field, while it does
+          hint = std::string("Click the browser's Paste button to paste (or press ") + mod() + "V)";
+          hint_until = now + 0.25;
+          hint_at = ImVec2(field_min.x, field_max.y + 2.0f);
+        }
+        return nullptr;
+      }
       action.ticket = 0;
+      if (waited)
+        hint_until = -1.0; // answered: that hint goes
       if (st == clipboard::ReadState::Done) {
         action.text = t;
       } else { // refused: the field takes the focus, for the keyboard's paste
@@ -1019,6 +1043,7 @@ struct ImGuiBackend::ContextMenus {
       ImGui::SetNextWindowPos(hint_at);
       if (ImGui::BeginTooltip()) {
         ImGui::TextUnformatted(hint.c_str());
+        drawn(hint.c_str());
         ImGui::EndTooltip();
       }
     }
@@ -1626,7 +1651,7 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   // A window with no authored size fits its widgets every frame, so it grows and shrinks with what
   // it shows, up to the viewport's edge, past which it scrolls. One with a size keeps it (the user
   // may resize it) and scrolls, both ways, when its widgets need more.
-  const bool fits = !size.w.is_set() && !size.h.is_set();
+  const bool fits = !size.w.is_set() && !size.h.is_set() && !m_userSized.count(id);
   // After reset_layout() a window's first draw is a new document's: ImGui's window of the same id
   // (the last document's) counts as none, so the authored place and size apply again.
   const bool relaid = m_relayout && m_relaid.insert(id).second;
@@ -1700,8 +1725,11 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   if (seededSize || !fits)
     ImGui::SetNextWindowSize(openSize, once);
 
-  // A new window with no place of its own joins the flow down the left of the viewport (m_flow);
-  // one the user has dragged since it was put there leaves it.
+  // A new window with no place of its own joins the flow down the left of the viewport (m_flow)
+  // until it has its place: once ImGui has measured it (its second frame), it is put where no
+  // other window stands and leaves the flow. From then on it stays where it is, as any other
+  // window does: a window moved, grown or opened over it covers it. One the user drags before
+  // then leaves the flow at once.
   if (ImGui::GetFrameCount() != m_flowFrame) {
     m_flowFrame = ImGui::GetFrameCount();
     m_flowX = work.Min.x + gap;
@@ -1746,7 +1774,7 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
       at = in;
     }
   }
-  // A window in the flow is placed again every frame anyway; the others keep inside the view.
+  // A window still in the flow is placed below; the others keep inside the view.
   if (existing && spot == m_flow.end()) {
     auto home = m_home.find(id);
     // The view got smaller since this window was last drawn (a browser window made smaller, a
@@ -1831,9 +1859,14 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
     // Never past the right edge: a column that would start beyond it overlaps the last instead.
     at = ImTrunc(ImVec2(ImMax(left, ImMin(m_flowX, right - want.x - gap)), m_flowY));
     ImGui::SetNextWindowPos(at, ImGuiCond_Always);
-    spot->second = FlowSpot{at.x, at.y, ImHashStr(name.c_str())};
     m_flowY = at.y + ImMin(want.y, ImMax(bottom - at.y, fitFloor)) + gap;
     m_flowColumnW = ImMax(m_flowColumnW, want.x);
+    // Measured, this is its place: it leaves the flow, and no window opened, moved or resized
+    // later moves it. Not yet, it is placed again next frame, measured.
+    if (existing)
+      m_flow.erase(spot);
+    else
+      spot->second = FlowSpot{at.x, at.y, ImHashStr(name.c_str())};
   }
 
   ImVec2 mn(size.min_w.is_set() ? px(size.min_w, avail.x) : 0.0f,
@@ -1936,6 +1969,19 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   const ImGuiWindowFlags flags = ImGuiWindowFlags_HorizontalScrollbar |
                                  (!maximized && fits ? ImGuiWindowFlags_AlwaysAutoResize : 0) |
                                  (resizable ? 0 : ImGuiWindowFlags_NoResize);
+  // §5.8 a drag of a fitting window's edge or corner (fit_grips), going on: the size the pointer
+  // gives it. Begun on a frame the window still fitted, it is the user's size from the next.
+  if (m_fitDrag.grip != 0 && m_fitDrag.window == id) {
+    if (ImGui::GetActiveID() != m_fitDrag.grip) {
+      m_fitDrag = FitDrag{};
+    } else if (m_userSized.count(id)) {
+      const ImVec2 d = g.IO.MousePos - ImVec2(m_fitDrag.x0, m_fitDrag.y0);
+      ImGui::SetNextWindowSize(
+          ImMax(ImVec2(m_fitDrag.w0 + d.x * m_fitDrag.ax, m_fitDrag.h0 + d.y * m_fitDrag.ay),
+                g.Style.WindowMinSize),
+          ImGuiCond_Always);
+    } // else held, not moved yet: it still fits
+  }
   // §5.32 a new modal window with no place of its own opens in the middle of the view, and one
   // whose shade took the keyboard (a click on it) gets it back.
   if (modal && !existing && !seededPos && !maximized)
@@ -1945,7 +1991,23 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   // With a maximize button the title is drawn after Begin, short of that button (title_text): the
   // window is begun as "###<id>", which is the same ImGui window (its id hashes from the "###").
   const bool own_title = maximize != nullptr && *title;
+  // Where its bottom-right corner was before Begin, which may fit or resize it (below).
+  const ImVec2 far_before = existing ? existing->Pos + existing->Size : ImVec2(-FLT_MAX, -FLT_MAX);
   vis = ImGui::Begin(own_title ? (std::string("###") + id).c_str() : name.c_str(), p_open, flags);
+  if (!maximized && resizable && !phone_view() && !ImGui::IsWindowCollapsed() &&
+      (fits || (m_fitDrag.grip != 0 && m_fitDrag.window == id)))
+    fit_grips(id);
+  // A window the user sized whose bottom-right corner they double-click, where ImGui's own grip
+  // fits it once (inside Begin, so the corner is where it was before): it fits its content again
+  // from now on.
+  if (!fits && m_userSized.count(id) && g.IO.MouseClicked[0] && g.IO.MouseClickedCount[0] == 2) {
+    const ImGuiWindow *win = ImGui::GetCurrentWindow();
+    const float c =
+        IM_TRUNC(ImMax(g.FontSize * 1.10f, win->WindowRounding + 1.0f + g.FontSize * 0.2f));
+    const ImRect grip(far_before - ImVec2(c, c), far_before + ImVec2(4.0f, 4.0f));
+    if (g.HoveredWindow == win && grip.Contains(g.IO.MousePos))
+      m_userSized.erase(id);
+  }
   // §5.9 a window moves by its title bar (ImGuiOverlay sets io.ConfigWindowsMoveFromTitleBarOnly),
   // a `drag_anywhere:` one from its body too: ImGui keeps that per window, reset by each Begin.
   if (drag_anywhere)
@@ -2014,7 +2076,80 @@ bool ImGuiBackend::begin_window(const char *title, const char *id, const ariadne
   return vis;
 }
 
+// §5.8 a window that fits its content is resized as any other is, from its right edge, its bottom
+// edge or its bottom-right corner, and the size the user leaves it at is theirs: it no longer fits
+// (m_userSized), as under FTXUI and tvision. A double click on the corner fits it again. ImGui
+// gives an AlwaysAutoResize window no resize of its own, so these grips are the backend's, inside
+// the window's edge (a window that fits has no hover padding outside it). The corner is drawn while
+// the pointer is on it, as ImGui draws its own.
+void ImGuiBackend::fit_grips(const std::string &id) {
+#ifdef CVC_ENABLE_IMGUI
+  ImGuiContext &g = *GImGui;
+  ImGuiWindow *win = ImGui::GetCurrentWindow();
+  const ImRect r = win->Rect();
+  const float corner =
+      IM_TRUNC(ImMax(g.FontSize * 1.10f, win->WindowRounding + 1.0f + g.FontSize * 0.2f));
+  const float edge = ImMax(4.0f, win->WindowBorderSize + 3.0f);
+  const float top = r.Min.y + win->TitleBarHeight;
+  struct Grip {
+    ImRect rect;
+    const char *name;
+    ImGuiMouseCursor cursor;
+    float ax, ay;
+  };
+  const Grip grips[] = {
+      {ImRect(r.Max - ImVec2(corner, corner), r.Max), "#fitgrip.corner",
+       ImGuiMouseCursor_ResizeNWSE, 1.0f, 1.0f},
+      {ImRect(ImVec2(r.Max.x - edge, top), ImVec2(r.Max.x, r.Max.y - corner)), "#fitgrip.right",
+       ImGuiMouseCursor_ResizeEW, 1.0f, 0.0f},
+      {ImRect(ImVec2(r.Min.x, r.Max.y - edge), ImVec2(r.Max.x - corner, r.Max.y)),
+       "#fitgrip.bottom", ImGuiMouseCursor_ResizeNS, 0.0f, 1.0f},
+  };
+  ImGui::PushClipRect(r.Min, r.Max, false);
+  for (const Grip &gr : grips) {
+    if (gr.rect.GetWidth() <= 0.0f || gr.rect.GetHeight() <= 0.0f)
+      continue;
+    const ImGuiID gid = win->GetID(gr.name);
+    ImGui::KeepAliveID(gid);
+    bool hovered = false, held = false;
+    const bool pressed = ImGui::ButtonBehavior(
+        gr.rect, gid, &hovered, &held,
+        ImGuiButtonFlags_FlattenChildren | ImGuiButtonFlags_NoNavFocus |
+            ImGuiButtonFlags_PressedOnClick | ImGuiButtonFlags_PressedOnDoubleClick);
+    if (hovered || held)
+      ImGui::SetMouseCursor(gr.cursor);
+    if (pressed && g.IO.MouseClickedCount[0] == 2) { // fit it again
+      m_userSized.erase(id);
+      m_fitDrag = FitDrag{};
+      ImGui::ClearActiveID();
+      continue;
+    }
+    if (held && m_fitDrag.grip != gid) // pressed: a drag may begin
+      m_fitDrag =
+          FitDrag{gid,   id,   win->SizeFull.x, win->SizeFull.y, g.IO.MousePos.x, g.IO.MousePos.y,
+                  gr.ax, gr.ay};
+    // Moved while held: the size is the user's from now (a press with no drag changes nothing).
+    if (held && m_fitDrag.grip == gid &&
+        (g.IO.MousePos.x != m_fitDrag.x0 || g.IO.MousePos.y != m_fitDrag.y0))
+      m_userSized.insert(id);
+    if (gr.ax > 0.0f && gr.ay > 0.0f && (hovered || held)) {
+      const float b = win->WindowBorderSize;
+      win->DrawList->PathLineTo(ImVec2(r.Max.x - b, r.Max.y - corner));
+      win->DrawList->PathLineTo(ImVec2(r.Max.x - corner, r.Max.y - b));
+      win->DrawList->PathLineTo(ImVec2(r.Max.x - b, r.Max.y - b));
+      win->DrawList->PathFillConvex(
+          ImGui::GetColorU32(held ? ImGuiCol_ResizeGripActive : ImGuiCol_ResizeGripHovered));
+    }
+  }
+  ImGui::PopClipRect();
+#else
+  (void)id;
+#endif
+}
+
 void ImGuiBackend::reset_layout() {
+  m_userSized.clear();
+  m_fitDrag = FitDrag{};
   m_flow.clear();
   m_placedUnmeasured.clear();
   m_lastView.clear();
@@ -2038,9 +2173,15 @@ void ImGuiBackend::end_window() {
   // A text view of height 0 fills the window less what follows it: what that is, for next frame.
   if (m_lastTextView && m_lastTextViewWindow == ImGui::GetCurrentWindow())
     m_lastTextView->below = ImMax(0.0f, ImGui::GetCursorPosY() - m_lastTextView->end_y);
+  // And a table that fills it (Layout::fill), the same way.
+  if (m_lastFillTable && m_lastFillWindow == ImGui::GetCurrentWindow())
+    if (const auto ft = m_fillTables.find(m_lastFillTable); ft != m_fillTables.end())
+      ft->second.below = ImMax(0.0f, ImGui::GetCursorPosY() - ft->second.end_y);
 #endif
   m_lastTextView.reset();
   m_lastTextViewWindow = nullptr;
+  m_lastFillTable = 0;
+  m_lastFillWindow = nullptr;
   ui::End(); // unconditional per ImGui's contract
   if (!m_windowStylePushes.empty()) {
     const int n = m_windowStylePushes.back();
@@ -2146,7 +2287,53 @@ bool ImGuiBackend::begin_grid(const ariadne::Layout &layout, const char *id) {
   if (relaid) // its columns' widths again from TableSetupColumn below
     if (ImGuiTable *old = ImGui::TableFindByID(ImGui::GetID(tid.c_str())))
       ImGui::TableResetSettings(old);
-  const bool open = ImGui::BeginTable(tid.c_str(), gs.cols, flags);
+  // Layout::fill (a type: table's fill:): the table takes the rest of its window. Across, its px
+  // columns stretch from their least widths in proportion to them (a table with "N%" columns
+  // leaves the spare width to those, as always): in a window that fits its content they are given
+  // just those widths, so the window fits them as it fits fixed ones, and a window with a width of
+  // its own shares the rest out. Down, in a window with a height of its own, the rows' area runs
+  // to what the window drew after the table last frame, as a text view's height 0 does, and the
+  // rows that fit are reported (grid_fit_rows). A window that fits its content has no more room.
+  FillTable *ft = nullptr;
+  ImVec2 outer(0.0f, 0.0f);
+  if (layout.fill) {
+    const ImGuiID key = ImGui::GetID(tid.c_str());
+    ft = &m_fillTables[key];
+    if (relaid || ft->least.size() != static_cast<std::size_t>(gs.cols)) {
+      *ft = FillTable{};
+      ft->least.assign(static_cast<std::size_t>(gs.cols), 0.0f);
+      ft->drawn.assign(static_cast<std::size_t>(gs.cols), 0.0f);
+      for (int i = 0; i < gs.cols && i < static_cast<int>(layout.col_widths.size()); ++i)
+        if (layout.col_widths[static_cast<std::size_t>(i)].unit == ariadne::Unit::Px)
+          ft->least[static_cast<std::size_t>(i)] =
+              layout.resizable && haveColumnSeed && i < static_cast<int>(m_pendingColumns.size()) &&
+                      m_pendingColumns[static_cast<std::size_t>(i)] > 0.0f
+                  ? m_pendingColumns[static_cast<std::size_t>(i)]
+                  : layout.col_widths[static_cast<std::size_t>(i)].value;
+    }
+    gs.fill = true;
+    gs.fill_key = key;
+    gs.fill_w =
+        std::none_of(layout.col_widths.begin(), layout.col_widths.end(),
+                     [](const ariadne::Track &t) { return t.unit == ariadne::Unit::Percent; });
+    const ImGuiWindow *host = ImGui::GetCurrentWindow();
+    const bool fits = (host->RootWindow->Flags & ImGuiWindowFlags_AlwaysAutoResize) != 0;
+    if (gs.fill_w) {
+      const ImGuiStyle &st = ImGui::GetStyle();
+      float natural = 0.0f; // the columns at their least widths, with their padding and borders
+      for (std::size_t i = 0; i < ft->least.size(); ++i)
+        natural += (ft->least[i] > 0.0f ? ui_px(ft->least[i]) : ft->drawn[i]) +
+                   2.0f * st.CellPadding.x + 1.0f;
+      outer.x = fits || availW < natural ? natural : 0.0f; // 0: the room there is
+    }
+    if (!fits) {
+      gs.fill_room = true;
+      gs.room = ImGui::GetContentRegionAvail().y - ft->below;
+      if (gs.room > 0.0f)
+        outer.y = gs.room; // a table with no ScrollY is at least that tall
+    }
+  }
+  const bool open = ImGui::BeginTable(tid.c_str(), gs.cols, flags, outer);
   if (open) {
     gs.resizable = layout.resizable;
     gs.header = layout.header_row;
@@ -2155,7 +2342,10 @@ bool ImGuiBackend::begin_grid(const ariadne::Layout &layout, const char *id) {
       float w = 1.0f;
       if (i < static_cast<int>(layout.col_widths.size())) {
         const ariadne::Track &t = layout.col_widths[i];
-        if (t.unit == ariadne::Unit::Px) {
+        if (t.unit == ariadne::Unit::Px && gs.fill_w) { // filling: from its least width, by it
+          cf = ImGuiTableColumnFlags_WidthStretch;
+          w = ui_px(ft->least[static_cast<std::size_t>(i)]);
+        } else if (t.unit == ariadne::Unit::Px) {
           cf = ImGuiTableColumnFlags_WidthFixed;
           w = ui_px(t.value);
         } else if (t.unit == ariadne::Unit::Percent) {
@@ -2170,7 +2360,8 @@ bool ImGuiBackend::begin_grid(const ariadne::Layout &layout, const char *id) {
       // which ImGui applies only when it creates the table, so a live drag wins. A fixed column
       // takes it as its width; a stretch column as its weight, so the stretch columns keep their
       // persisted proportions at any table width.
-      if (layout.resizable && haveColumnSeed && i < static_cast<int>(m_pendingColumns.size()) &&
+      if (layout.resizable && haveColumnSeed && !gs.fill_w && // a filling table's are in `least`
+          i < static_cast<int>(m_pendingColumns.size()) &&
           m_pendingColumns[static_cast<std::size_t>(i)] > 0.0f)
         w = ui_px(m_pendingColumns[static_cast<std::size_t>(i)]);
       ImGui::TableSetupColumn("", cf, w);
@@ -2262,6 +2453,9 @@ void ImGuiBackend::grid_next_cell() {
     const float h = (row < static_cast<int>(g.row_px.size())) ? g.row_px[row] : 0.0f;
     ImGui::TableNextRow(row == 0 && g.header ? ImGuiTableRowFlags_Headers : ImGuiTableRowFlags_None,
                         h);
+    if (g.fill && row < 3) // where the header and the first rows start, for their heights
+      if (const ImGuiTable *t = ImGui::GetCurrentTable())
+        g.row_y.push_back(t->RowPosY1);
   }
   ImGui::TableSetColumnIndex(col);
   ++g.cell;
@@ -2278,6 +2472,7 @@ void ImGuiBackend::end_grid() {
   // non-split grid so a stale split's sizes are never reported against it.
   m_lastGridTracks.clear();
   m_lastGridColumns.clear();
+  m_lastFitRows = -1;
   if (g.flow) {
     if (g.cell > 0) {
       ImGui::EndGroup();
@@ -2298,10 +2493,53 @@ void ImGuiBackend::end_grid() {
     // value TableSetupColumn takes back), read before EndTable while the table is current. Not
     // before its layout is locked (its first row), when the widths are not computed yet.
     const ImGuiTable *t = ImGui::GetCurrentTable();
+    FillTable *ft = nullptr;
+    if (g.fill) {
+      ft = &m_fillTables[g.fill_key];
+      if (t && t->IsLayoutLocked && static_cast<int>(ft->least.size()) == t->ColumnsCount) {
+        // A drag of a seam (this frame or the last) moves the px columns' least widths with it:
+        // the proportions drawn, totalling what they did, so a window that fits the table stays
+        // as wide, and the user's columns are what persists.
+        if (g.fill_w && (t->ResizedColumn != -1 || t->LastResizedColumn != -1)) {
+          float least = 0.0f, drawn = 0.0f;
+          for (int i = 0; i < t->ColumnsCount; ++i)
+            if (ft->least[static_cast<std::size_t>(i)] > 0.0f) {
+              least += ft->least[static_cast<std::size_t>(i)];
+              drawn += t->Columns[i].WidthGiven;
+            }
+          if (drawn > 0.0f)
+            for (int i = 0; i < t->ColumnsCount; ++i)
+              if (ft->least[static_cast<std::size_t>(i)] > 0.0f)
+                ft->least[static_cast<std::size_t>(i)] = t->Columns[i].WidthGiven * least / drawn;
+        }
+        for (int i = 0; i < t->ColumnsCount; ++i)
+          ft->drawn[static_cast<std::size_t>(i)] = t->Columns[i].WidthGiven;
+      }
+      // The header's height and a row's: from where the rows started (the one row's own end when
+      // there is only one).
+      if (g.row_y.size() >= 2)
+        ft->head_h = g.row_y[1] - g.row_y[0];
+      if (g.row_y.size() >= 3)
+        ft->row_h = g.row_y[2] - g.row_y[1];
+      else if (g.row_y.size() == 2 && t)
+        ft->row_h = t->RowPosY2 - g.row_y[1];
+      if (!g.fill_room)
+        m_lastFitRows = 0;
+      else if (ft->head_h > 0.0f && ft->row_h > 0.0f) // else not measured yet: next frame
+        m_lastFitRows = ImMax(0, static_cast<int>((g.room - ft->head_h - 2.0f) / ft->row_h));
+    }
     if (g.resizable && t && t->IsLayoutLocked)
       for (int i = 0; i < t->ColumnsCount; ++i)
-        m_lastGridColumns.push_back(t->Columns[i].WidthGiven / ui_px(1.0f));
+        m_lastGridColumns.push_back(
+            g.fill_w && ft->least[static_cast<std::size_t>(i)] > 0.0f
+                ? ft->least[static_cast<std::size_t>(i)] // logical px already
+                : t->Columns[i].WidthGiven / ui_px(1.0f));
     ImGui::EndTable();
+    if (ft) { // what the window draws after it, measured at end_window
+      ft->end_y = ImGui::GetCursorPosY();
+      m_lastFillTable = g.fill_key;
+      m_lastFillWindow = ImGui::GetCurrentWindow();
+    }
     if (g.color_pushes)
       ImGui::PopStyleColor(g.color_pushes);
   }
@@ -2321,6 +2559,7 @@ void ImGuiBackend::seed_grid_columns(const std::vector<float> &widths) {
 }
 
 std::vector<float> ImGuiBackend::grid_columns() const { return m_lastGridColumns; }
+int ImGuiBackend::grid_fit_rows() const { return m_lastFitRows; }
 void ImGuiBackend::begin_disabled() {
 #ifdef CVC_ENABLE_IMGUI
   ImGui::BeginDisabled(true); // §4 enabled_when/disabled_when: grey + non-interactive
@@ -3703,7 +3942,8 @@ ariadne::StringEdit ImGuiBackend::input_text(const char *label, const char *key,
   m_fieldKeyboard = ImGui::IsItemActive(); // being typed into (ARIADNE_SHELL.md 4.6)
   cm.field_menu(id, buf, masked);
   const bool committed = entered || ImGui::IsItemDeactivatedAfterEdit();
-  return {buf != current, committed, buf};
+  // Enter or keypad Enter (ImGui takes both): §5.10 the form's default button presses
+  return {buf != current, committed, buf, entered};
 #else
   (void)label;
   (void)key;
@@ -4106,24 +4346,75 @@ unsigned int ImGuiBackend::image_texture(const char *name, int &W, int &H) {
 }
 #endif
 
+#ifdef CVC_ENABLE_IMGUI
+namespace {
+// The room draw_image takes for a picture `width` document px wide of shape `aspect` (height /
+// width), on a line with `room` px left: no wider than the room (a phone's narrow window),
+// smaller, its shape kept.
+ImVec2 image_room(float width, float aspect, float room) {
+  width = ui_px(width); // a document's px (the image widget's size:, a stream view's)
+  if (room > ImGui::GetFontSize() && width > room)
+    width = room;
+  return ImVec2(width, width * aspect);
+}
+} // namespace
+#endif
+
 bool ImGuiBackend::draw_image(const char *name, float width) {
 #ifdef CVC_ENABLE_IMGUI
   int W = 0, H = 0;
   const unsigned int tex = image_texture(name, W, H);
   if (tex == 0)
     return false;
-  width = ui_px(width); // a document's px (the image widget's size:, a stream view's)
-  // No wider than the line's room (a phone's narrow window): smaller, its shape kept.
-  const float room = line_room();
-  if (room > ImGui::GetFontSize() && width > room)
-    width = room;
-  const float h = width * static_cast<float>(H) / static_cast<float>(W);
-  ImGui::Image(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)), ImVec2(width, h));
+  ImGui::Image(static_cast<ImTextureID>(static_cast<std::intptr_t>(tex)),
+               image_room(width, static_cast<float>(H) / static_cast<float>(W), line_room()));
   return true;
 #else
   (void)name;
   (void)width;
   return false;
+#endif
+}
+
+double ImGuiBackend::display_scale() const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentContext() == nullptr)
+    return 1.0;
+  // draw_image's width is ui_px of the document's, and ImGui's units are DisplayFramebufferScale
+  // pixels (2 on a Retina Mac, whose window is in points).
+  const float fb = ImGui::GetIO().DisplayFramebufferScale.y;
+  return static_cast<double>(ui_px(1.0f)) * (fb > 0.0f ? fb : 1.0f);
+#else
+  return 1.0;
+#endif
+}
+
+// §5.11 lazy loading: the room the picture would take at the cursor is within a display's width
+// and height of the window's clip rectangle (its view, within its parents'), so one scrolled into
+// view has loaded a screen before. A window that skips its items (collapsed, or a child its
+// parent clips away) shows none.
+bool ImGuiBackend::image_near_view(float width, float aspect) const {
+#ifdef CVC_ENABLE_IMGUI
+  if (ImGui::GetCurrentWindowRead()->SkipItems)
+    return false;
+  const ImVec2 at = ImGui::GetCursorScreenPos();
+  const ImVec2 room = image_room(width, aspect, line_room());
+  const ImVec2 margin = ImGui::GetMainViewport()->Size;
+  return ImGui::IsRectVisible(ImVec2(at.x - margin.x, at.y - margin.y),
+                              ImVec2(at.x + room.x + margin.x, at.y + room.y + margin.y));
+#else
+  (void)width;
+  (void)aspect;
+  return true;
+#endif
+}
+
+void ImGuiBackend::reserve_image(float width, float aspect) {
+#ifdef CVC_ENABLE_IMGUI
+  ImGui::Dummy(image_room(width, aspect, line_room()));
+#else
+  (void)width;
+  (void)aspect;
 #endif
 }
 
@@ -4152,6 +4443,14 @@ struct ImGuiBackend::ItemGroupFrame {};
 
 bool ImGuiBackend::set_clipboard(cvc::app &app, const std::string &text) {
   return cvc::gl::clipboard::set(app, text);
+}
+
+bool ImGuiBackend::clipboard_read_is_async() { return cvc::gl::clipboard::readIsAsync(); }
+
+int ImGuiBackend::clipboard_begin_read() { return cvc::gl::clipboard::beginRead(); }
+
+cvc::gl::clipboard::ReadState ImGuiBackend::clipboard_poll_read(int ticket, std::string &text) {
+  return cvc::gl::clipboard::pollRead(ticket, text);
 }
 
 // §10.8 the file dialog: what SDL answers (on its thread, under `m`), and what it needs until then

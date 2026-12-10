@@ -2695,31 +2695,19 @@ struct stream_relay_fixture {
   cvc::state_transport_ws S;
 };
 
-// A participant dialed to the relay as PID. Each stream frame the relay sends it is kept for the
-// test to wait on, unless `hook` (set before connecting, called on the reader) takes it.
-class stream_peer {
+// The stream frames a participant was sent, kept for the test to wait on, unless `hook` (set
+// before connecting, called on the transport's reader) takes one.
+class stream_inbox {
 public:
-  explicit stream_peer(const std::string &pid) : _pid(pid), _shard(_app, "C", pid) {
-    _shard.attach();
-    t.register_shard(&_shard);
-    t.set_on_stream_frame([this](relay_stream_frame &&f) {
-      if (hook && hook(f))
-        return;
-      {
-        std::lock_guard<std::mutex> lk(_mu);
-        _frames.push_back(std::move(f));
-      }
-      _cv.notify_all();
-    });
+  void take(relay_stream_frame &&f) {
+    if (hook && hook(f))
+      return;
+    {
+      std::lock_guard<std::mutex> lk(_mu);
+      _frames.push_back(std::move(f));
+    }
+    _cv.notify_all();
   }
-  ~stream_peer() { t.stop(); }
-
-  bool connect(stream_relay_fixture &r) {
-    return t.connect_to_peer(ws(r.S.listen_address()), ms(2000)) &&
-           wait_until([&] { return r.gate->holder(_pid) != nullptr; }, ms(3000));
-  }
-  void send(relay_stream_frame f) { ASSERT_EQ(t.send_stream_frame(std::move(f)), 1u); }
-
   // The first frame of kind K for stream ID, waiting up to TO.
   bool wait(frame_kind k, const std::string &id, relay_stream_frame *out = nullptr,
             ms to = ms(10000)) {
@@ -2754,15 +2742,35 @@ public:
   }
 
   std::function<bool(relay_stream_frame &)> hook;
+
+private:
+  std::mutex _mu;
+  std::condition_variable _cv;
+  std::vector<relay_stream_frame> _frames;
+};
+
+// A participant dialed to the relay over WebSocket as PID.
+class stream_peer : public stream_inbox {
+public:
+  explicit stream_peer(const std::string &pid) : _pid(pid), _shard(_app, "C", pid) {
+    _shard.attach();
+    t.register_shard(&_shard);
+    t.set_on_stream_frame([this](relay_stream_frame &&f) { take(std::move(f)); });
+  }
+  ~stream_peer() { t.stop(); }
+
+  bool connect(stream_relay_fixture &r) {
+    return t.connect_to_peer(ws(r.S.listen_address()), ms(2000)) &&
+           wait_until([&] { return r.gate->holder(_pid) != nullptr; }, ms(3000));
+  }
+  void send(relay_stream_frame f) { ASSERT_EQ(t.send_stream_frame(std::move(f)), 1u); }
+
   cvc::state_transport_ws t;
 
 private:
   std::string _pid;
   cvc::app _app;
   cvc::state_cluster_shard _shard;
-  std::mutex _mu;
-  std::condition_variable _cv;
-  std::vector<relay_stream_frame> _frames;
 };
 
 } // namespace
@@ -3168,3 +3176,218 @@ TEST(StateTransportWsTest, StreamQueueLimitClosesTheStreamsNotTheConnection) {
   EXPECT_TRUE(B.wait(frame_kind::open, stream_id(2)));
   EXPECT_EQ(R.table->total_closed(relay_stream_code::limit), 1u);
 }
+
+#if defined(CVC_ENABLE_GRPC)
+// ── Relay byte streams over gRPC, and between a WebSocket and a gRPC client ──
+
+namespace {
+
+// A participant dialed to the relay over gRPC as PID.
+class grpc_stream_peer : public stream_inbox {
+public:
+  explicit grpc_stream_peer(const std::string &pid) : _pid(pid), _shard(_app, "C", pid) {
+    _shard.attach();
+    t.set_on_stream_frame([this](relay_stream_frame &&f) { take(std::move(f)); });
+    t.start("127.0.0.1:0", pid, "C");
+    t.register_shard(&_shard);
+  }
+  ~grpc_stream_peer() { t.stop(); }
+
+  bool connect(const std::string &addr, cvc::state_inbound_gate &gate) {
+    return t.connect_to_peer(addr, ms(2000)) &&
+           wait_until([&] { return gate.holder(_pid) != nullptr; }, ms(3000));
+  }
+  void send(relay_stream_frame f) { ASSERT_EQ(t.send_stream_frame(std::move(f)), 1u); }
+
+  cvc::state_transport_grpc t;
+
+private:
+  std::string _pid;
+  cvc::app _app;
+  cvc::state_cluster_shard _shard;
+};
+
+// A relay with a WebSocket and a gRPC transport, one stream table and one inbound gate.
+struct mixed_stream_relay : stream_relay_fixture {
+  explicit mixed_stream_relay(cvc::relay_stream_limits limits = cvc::relay_stream_limits())
+      : stream_relay_fixture(limits) {
+    G.set_inbound_gate(gate);
+    G.set_stream_relay(table);
+    G.start("127.0.0.1:0", "S", "C");
+  }
+  ~mixed_stream_relay() { G.stop(); }
+  cvc::state_transport_grpc G;
+};
+
+// Byte I of every test stream.
+char stream_byte(std::uint64_t i) { return static_cast<char>(((i * 2654435761u) >> 13) & 0xff); }
+
+// One peer's part in test transfers, as its hook (set before it connects): a credit adds to what
+// it may send on that stream, and a data chunk is checked to be the next bytes of its stream and
+// is granted back at once, so the receiver's window stays as first granted.
+struct stream_flow {
+  std::function<void(relay_stream_frame)> send; // the peer's send_stream_frame
+  std::mutex mu;
+  std::condition_variable cv;
+  std::map<std::string, std::uint64_t> credit, received, seq;
+  bool inOrder = true;
+
+  bool hook(relay_stream_frame &f) {
+    if (f.type == frame_kind::credit) {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        credit[f.stream_id] += f.credit;
+      }
+      cv.notify_all();
+      return true;
+    }
+    if (f.type != frame_kind::data)
+      return false;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      std::uint64_t &at = received[f.stream_id];
+      if (f.seq != seq[f.stream_id]++)
+        inOrder = false;
+      for (std::size_t i = 0; i < f.bytes.size(); ++i)
+        if (f.bytes[i] != stream_byte(at + i)) {
+          inOrder = false;
+          break;
+        }
+      at += f.bytes.size();
+    }
+    send(cvc::relay_stream_credit(f.stream_id, f.bytes.size()));
+    return true;
+  }
+  // Send TOTAL bytes on stream ID within the credit granted, in CHUNK pieces, then `done`. False
+  // when the credit stopped coming.
+  bool push(const std::string &id, std::uint64_t total, std::uint64_t chunk) {
+    std::uint64_t sent = 0, s = 0;
+    while (sent < total) {
+      std::uint64_t n = 0;
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        if (!cv.wait_for(lk, ms(10000), [&] { return credit[id] > 0; }))
+          return false;
+        n = (std::min)({credit[id], total - sent, chunk});
+        credit[id] -= n;
+      }
+      std::string bytes(static_cast<std::size_t>(n), '\0');
+      for (std::size_t i = 0; i < bytes.size(); ++i)
+        bytes[i] = stream_byte(sent + i);
+      send(cvc::relay_stream_data(id, s++, std::move(bytes)));
+      sent += n;
+    }
+    send(cvc::relay_stream_close(id, relay_stream_code::done));
+    return true;
+  }
+  std::uint64_t received_on(const std::string &id) {
+    std::lock_guard<std::mutex> lk(mu);
+    return received[id];
+  }
+};
+
+} // namespace
+
+// Two gRPC clients stream through a gRPC relay: 16 MiB within a 256 KiB window, in order, `done`
+// after the data; then a receiver that goes leaves its opener a `gone`.
+TEST(RelayStreamsGrpcTest, StreamBetweenGrpcClientsWithinTheWindow) {
+  constexpr std::uint64_t kTotal = 16ull << 20, kWindow = 256u << 10;
+  mixed_stream_relay R;
+  R.join("A");
+  R.join("B");
+  stream_flow fa, fb;
+  grpc_stream_peer A("A"), B("B");
+  fa.send = [&](relay_stream_frame f) { A.send(std::move(f)); };
+  fb.send = [&](relay_stream_frame f) { B.send(std::move(f)); };
+  A.hook = [&](relay_stream_frame &f) { return fa.hook(f); };
+  B.hook = [&](relay_stream_frame &f) { return fb.hook(f); };
+  ASSERT_TRUE(A.connect(R.G.listen_address(), *R.gate));
+  ASSERT_TRUE(B.connect(R.G.listen_address(), *R.gate));
+
+  const std::string id = stream_id(1);
+  A.send(cvc::relay_stream_open(id, "r", "B", std::string(), 64u << 10));
+  relay_stream_frame open;
+  ASSERT_TRUE(B.wait(frame_kind::open, id, &open));
+  EXPECT_EQ(open.from_pid, "A");
+  B.send(cvc::relay_stream_credit(id, kWindow));
+  ASSERT_TRUE(fa.push(id, kTotal, 64u << 10));
+  EXPECT_EQ(B.wait_close(id), relay_stream_code::done);
+  EXPECT_EQ(fb.received_on(id), kTotal);
+  {
+    std::lock_guard<std::mutex> lk(fb.mu);
+    EXPECT_TRUE(fb.inOrder);
+  }
+  EXPECT_LE(R.table->peak_stream_queued(), kWindow);
+  EXPECT_EQ(R.table->total_bytes(), kTotal);
+
+  // The receiver goes: the opener hears `gone`.
+  const std::string id2 = stream_id(2);
+  A.send(cvc::relay_stream_open(id2, "r", "B"));
+  ASSERT_TRUE(B.wait(frame_kind::open, id2));
+  B.send(cvc::relay_stream_credit(id2, 100));
+  ASSERT_TRUE(wait_until(
+      [&] {
+        std::lock_guard<std::mutex> lk(fa.mu);
+        return fa.credit[id2] > 0;
+      },
+      ms(5000)));
+  B.t.stop();
+  EXPECT_EQ(A.wait_close(id2), relay_stream_code::gone);
+  EXPECT_TRUE(wait_until([&] { return R.table->open_count() == 0; }, ms(3000)));
+}
+
+// A stream crosses the relay's two transports both ways through one table: from a WebSocket
+// client to a gRPC client, and back. An open to a gRPC client that is not joined is refused.
+TEST(RelayStreamsGrpcTest, StreamCrossesBetweenWebSocketAndGrpc) {
+  constexpr std::uint64_t kTotal = 4ull << 20, kWindow = 1ull << 20;
+  mixed_stream_relay R;
+  R.join("W");
+  R.join("G");
+  stream_flow fw, fg;
+  stream_peer W("W");
+  grpc_stream_peer G("G"), C("C");
+  fw.send = [&](relay_stream_frame f) { W.send(std::move(f)); };
+  fg.send = [&](relay_stream_frame f) { G.send(std::move(f)); };
+  W.hook = [&](relay_stream_frame &f) { return fw.hook(f); };
+  G.hook = [&](relay_stream_frame &f) { return fg.hook(f); };
+  ASSERT_TRUE(W.connect(R));
+  ASSERT_TRUE(G.connect(R.G.listen_address(), *R.gate));
+  ASSERT_TRUE(C.connect(R.G.listen_address(), *R.gate));
+
+  // WebSocket to gRPC.
+  const std::string wg = stream_id(1);
+  W.send(cvc::relay_stream_open(wg, "r", "G"));
+  relay_stream_frame open;
+  ASSERT_TRUE(G.wait(frame_kind::open, wg, &open));
+  EXPECT_EQ(open.from_pid, "W");
+  G.send(cvc::relay_stream_credit(wg, kWindow));
+  ASSERT_TRUE(fw.push(wg, kTotal, 64u << 10));
+  EXPECT_EQ(G.wait_close(wg), relay_stream_code::done);
+  EXPECT_EQ(fg.received_on(wg), kTotal);
+
+  // gRPC to WebSocket.
+  const std::string gw = stream_id(2);
+  G.send(cvc::relay_stream_open(gw, "r", "W"));
+  ASSERT_TRUE(W.wait(frame_kind::open, gw, &open));
+  EXPECT_EQ(open.from_pid, "G");
+  W.send(cvc::relay_stream_credit(gw, kWindow));
+  ASSERT_TRUE(fg.push(gw, kTotal, 64u << 10));
+  EXPECT_EQ(W.wait_close(gw), relay_stream_code::done);
+  EXPECT_EQ(fw.received_on(gw), kTotal);
+  {
+    std::lock_guard<std::mutex> lk(fg.mu);
+    EXPECT_TRUE(fg.inOrder);
+  }
+  {
+    std::lock_guard<std::mutex> lk(fw.mu);
+    EXPECT_TRUE(fw.inOrder);
+  }
+
+  // A gRPC client that is not joined.
+  W.send(cvc::relay_stream_open(stream_id(3), "r", "C"));
+  EXPECT_EQ(W.wait_close(stream_id(3)), relay_stream_code::refused);
+  EXPECT_EQ(C.count(frame_kind::open, stream_id(3)), 0u);
+  EXPECT_EQ(R.table->total_closed(relay_stream_code::done), 2u);
+  EXPECT_LE(R.table->peak_stream_queued(), kWindow);
+}
+#endif // CVC_ENABLE_GRPC

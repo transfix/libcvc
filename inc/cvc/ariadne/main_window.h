@@ -88,6 +88,15 @@ MainWindow read_main_window(cvc::app &app, const std::string &key,
                             std::vector<std::string> *warns = nullptr);
 void write_main_window(cvc::app &app, const std::string &key, const MainWindow &mw);
 
+// What `image.src` or `video.src` names, as the picture cache and a player read it, from the text
+// a user typed or pasted into the Settings page's field: the spaces and line breaks around it, and
+// the quotes Windows' Copy as path puts around it, taken off; a local path (C:\..., C:/...,
+// \\host\share\..., /...) made a file URI; and a file URI as a browser or a file manager writes one
+// (file:///C:/..., file://localhost/..., file:/..., a space as %20) made one whose path is the
+// file's own. Anything else (another URI, a relative file:// one, a published image's name) is left
+// as it is.
+std::string main_window_source(std::string_view typed);
+
 // ── geometry, in the area's own pixels (0,0 its top left; y down) ──────────────────────────────
 
 // A gradient's colours and where each sits (0..1, non-decreasing), as CSS places them: a colour

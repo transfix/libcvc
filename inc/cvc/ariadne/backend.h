@@ -83,6 +83,9 @@ struct StringEdit {
   bool changed = false;
   bool committed = false;
   std::string value;
+  // The commit was the Enter key (or keypad Enter), not focus leaving: the field's window or group
+  // presses its `default: true` button (§5.10).
+  bool entered = false;
 };
 // A message field's edit (Kind::MessageInput). `submitted`: the user sent it (Enter), and `value`
 // is the message; the backend has cleared its field and keeps focus there. `committed` without
@@ -768,6 +771,14 @@ public:
   virtual void seed_grid_columns(const std::vector<float> &widths) { (void)widths; }
   virtual std::vector<float> grid_columns() const { return {}; }
 
+  // A table that fills its window (Layout::fill): how many of its rows, after the header, fit in
+  // the height it was given, for the core to write to tree.<id>.fit after the grid closes. The
+  // backend measures it as a text view's fill is measured: the window's height, less where the
+  // rows start and what the window drew after the grid the frame before. 0 where the window fits
+  // its content (it has no height of its own to fill); -1, the default, where the backend does not
+  // measure it (the core writes nothing). Like grid_columns(), it is the last grid's.
+  virtual int grid_fit_rows() const { return -1; }
+
   // Disabled scope (§4 read-lane enabled_when/disabled_when). The core wraps a widget
   // (and its subtree) that a reactive predicate has disabled in begin_disabled()/
   // end_disabled(): it is still drawn but non-interactive (greyed). Balanced like the
@@ -1127,10 +1138,10 @@ public:
   // A single-line text field bound to a string state key (Kind::InputText; Kind::InputInt reuses it
   // with the core coercing to/from an int). `key` is the stable per-widget id (the resolved state
   // path), like the sliders, so the backend can hold the in-progress text across frames; `current`
-  // is the value in state at frame start. Returns {changed, committed, value}, where committed is
-  // the write edge (Enter or focus-leave). A backend with no text entry still implements it — a
-  // terminal renders the field read-only and reports no edit. `masked` (`password: true`) shows a
-  // mask in place of the text, never the text itself.
+  // is the value in state at frame start. Returns {changed, committed, value, entered}, where
+  // committed is the write edge (Enter or focus-leave) and entered says it was Enter. A backend
+  // with no text entry still implements it — a terminal renders the field read-only and reports no
+  // edit. `masked` (`password: true`) shows a mask in place of the text, never the text itself.
   virtual StringEdit input_text(const char *label, const char *key, const std::string &current,
                                 bool masked) = 0;
 
@@ -1179,6 +1190,29 @@ public:
     (void)width;
     return false;
   }
+  // §5.11 lazy loading, as a browser's loading="lazy": whether a picture draw_image(name, width)
+  // would draw at the cursor, `aspect` (height / width) its shape, is in its window's view or
+  // within about a screen of it. The core neither asks the cache for a picture by URI that isn't
+  // (no fetch, no decode, not kept as one the screen shows) nor draws it, and reserve_image keeps
+  // its room. Default true: a backend that lays out after the walk (the terminals) can't tell, and
+  // every picture loads.
+  virtual bool image_near_view(float width, float aspect) const {
+    (void)width;
+    (void)aspect;
+    return true;
+  }
+  // The room draw_image(name, width) takes for a picture of shape `aspect`, taken with nothing
+  // drawn: a picture image_near_view says is far from the view. Default: nothing (a backend whose
+  // image_near_view is always true is never asked).
+  virtual void reserve_image(float width, float aspect) {
+    (void)width;
+    (void)aspect;
+  }
+
+  // §5.11 how many of the display's pixels a document px covers where draw_image draws a picture:
+  // the core fits a picture by URI at this scale (media::raster_scale), so its raster is as sharp
+  // as the screen shows it and no larger. The default, 1, is a px on a pixel.
+  virtual double display_scale() const { return 1.0; }
 
   // Draw image `name` inside a BOX_W x BOX_H px box, its aspect ratio kept ("contain"): scaled to
   // touch the box on one axis and centred, the spare width or height left as bars. The box keeps

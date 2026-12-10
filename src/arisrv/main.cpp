@@ -258,6 +258,14 @@ int main(int argc, char **argv) {
   //                              runs its holon at it. Poses still go out at 60, 30 or 20 Hz by
   //                              round trip and the room steps at 60 Hz: a lower rate saves the
   //                              relay's CPU more than bandwidth
+  //   --entity-aoi-m M           each viewer's area of interest for the world's entities
+  //                              (ARIADNE_WORLDS.md section 18.7): only the entities within M
+  //                              metres of it (in plan) are on its pose stream, and one goes off it
+  //                              once past M + max(10, M/10) for the area of interest's downgrade
+  //                              dwell. The ones any participant drives or is are always on every
+  //                              stream. 0 sends every entity to every viewer. Default: the server
+  //                              document's server: entity_aoi_m:, else 250. Needs the area of
+  //                              interest (--aoi off sends them all)
   // Debugging (repeatable, in order):
   //   --set KEY=VALUE            write VALUE to the state key KEY (from the app's root, e.g.
   //                              conf.rooms.main.topic) once the room's world and policies are
@@ -307,8 +315,9 @@ int main(int argc, char **argv) {
   // Relay byte streams (docs/roadmap/RELAY_STREAMS.md, X8a; not an S7 switch). A participant may
   // open a stream of bytes to another participant of the room, through the relay, which forwards
   // only as much as the receiver granted, so a slow receiver slows its sender. Only with bound
-  // writes, as a stream's ends are the connections holding its two pids; WebSocket clients only
-  // for now. The bytes are the clients' own (X9 encrypts them end to end).
+  // writes, as a stream's ends are the connections holding its two pids; native (gRPC) and
+  // browser (WebSocket) clients alike, and a stream may cross between them. The bytes are the
+  // clients' own (X9 encrypts them end to end).
   //   --stream-max N             the streams one connection may have open as opener, and as
   //                              receiver (default 8 each; 0 = no streams)
   //   --stream-window-max BYTES  the credit a stream may have outstanding (default 4194304, 4 MiB)
@@ -432,6 +441,7 @@ int main(int argc, char **argv) {
   std::string laneListen, laneAdvertise, laneMediaArg = "off";
   std::string avatarEnergyArg, avatarEmptyArg; // "": the world's
   std::string simHzArg;                        // --sim-hz ("": the world's)
+  std::string entityAoiArg;                    // --entity-aoi-m ("": the document's, else 250)
   bool sceneFlag = false; // --scene was given (a --doc with a scene: is the world instead)
   bool leaveGraceFlag = false; // --leave-grace-s was given (it overrides the document's)
   std::string docPath;
@@ -541,6 +551,8 @@ int main(int argc, char **argv) {
       avatarEmptyArg = next("rest");
     else if (!std::strcmp(a, "--sim-hz"))
       simHzArg = next("");
+    else if (!std::strcmp(a, "--entity-aoi-m"))
+      entityAoiArg = next("");
     else if (!std::strcmp(a, "--doc")) {
       docFlag = true;
       docPath = next("");
@@ -641,6 +653,16 @@ int main(int argc, char **argv) {
   if (clientsMax < 1 || clientLogMax < 1) {
     std::fprintf(stderr, "arisrv: --clients-max and --client-log-max must be at least 1\n");
     return 2;
+  }
+  double entityAoiM = -1.0; // < 0: the document's, else the default
+  if (!entityAoiArg.empty()) {
+    char *end = nullptr;
+    entityAoiM = std::strtod(entityAoiArg.c_str(), &end);
+    if (end == entityAoiArg.c_str() || *end != '\0' || !(entityAoiM >= 0.0) ||
+        !std::isfinite(entityAoiM)) {
+      std::fprintf(stderr, "arisrv: --entity-aoi-m must be a number of metres, 0 or more\n");
+      return 2;
+    }
   }
   long streamMax = 0, streamWindowMax = 0, streamQueueMax = 0, streamOpens = 0, streamChunkMax = 0;
   if (!check_count("--stream-max", streamMaxArg, streamMax) ||
@@ -1306,8 +1328,8 @@ int main(int argc, char **argv) {
     departed.push_back(node_id);
   };
 
-  // Relay byte streams (RELAY_STREAMS.md, X8a): one table for the transports, so a stream may
-  // cross between them (only the WebSocket transport carries streams yet). Its admit hook lets two
+  // Relay byte streams (RELAY_STREAMS.md, X8a): one table for both transports, so a stream may
+  // cross between them. Its admit hook lets two
   // participants of this room stream to each other: streamJoined is the room's roster as of the
   // loop's last pass (about 200 ms ago at most), so an open sent right after a join can be
   // refused, and a client retries it once. Only with bound writes. Declared before the
@@ -1315,7 +1337,6 @@ int main(int argc, char **argv) {
   std::mutex streamJoinedMu;
   std::set<std::string> streamJoined;
   std::shared_ptr<cvc::relay_streams> streams;
-#if CVC_ENABLE_WS
   if (bindGate && streamMax > 0) {
     cvc::relay_stream_limits lim;
     lim.streams_out = lim.streams_in = static_cast<std::size_t>(streamMax);
@@ -1338,7 +1359,6 @@ int main(int argc, char **argv) {
       return cvc::relay_stream_code::none;
     });
   }
-#endif
 
   // Room-tree (state) plane: serve + RELAY (forward frames between clients). The shard ingests the
   // room tree into app.root() so the media relay below can watch it.
@@ -1365,6 +1385,7 @@ int main(int argc, char **argv) {
 #endif
   state_tp.set_device_pins(devicePins);
   state_tp.set_media_shaper(shape);
+  state_tp.set_stream_relay(streams);
   if (!tlsCertPem.empty())
     state_tp.set_tls_config({tlsCertPem, tlsKeyPem, std::string(), false, false});
   state_tp.start(stateListen, nodeId, "conf");
@@ -1572,13 +1593,12 @@ int main(int argc, char **argv) {
               chatLimits.dms ? " and direct messages" : " only (direct messages need bound writes)",
               chatLimits.room_keep, chatLimits.dm_keep);
   if (streams)
-    std::printf("[arisrv] streams: on, WebSocket clients | %ld open each way | window %ld | queue "
-                "%ld | %ld opens a minute | chunk %ld\n",
+    std::printf("[arisrv] streams: on | %ld open each way | window %ld | queue %ld | %ld opens a "
+                "minute | chunk %ld\n",
                 streamMax, streamWindowMax, streamQueueMax, streamOpens, streamChunkMax);
   else
-    std::printf("[arisrv] streams: off%s\n", !bindGate        ? " (streams need bound writes)"
-                                             : streamMax == 0 ? " (--stream-max 0)"
-                                                              : " (no WebSocket in this build)");
+    std::printf("[arisrv] streams: off%s\n",
+                bindGate ? " (--stream-max 0)" : " (streams need bound writes)");
   if (!cvc::device_keys_available())
     std::printf("[arisrv] device keys: unavailable (no OpenSSL in this build): no device tags\n");
   else if (devicePins->path().empty())
@@ -1632,6 +1652,24 @@ int main(int argc, char **argv) {
   if (aoi_relay) {
     pose_cfg.entity_near_m = aoiParams.inner_enter_m;
     pose_cfg.entity_far_m = aoiParams.middle_enter_m;
+    // Each viewer's area of interest for the entities (section 18.7): --entity-aoi-m, else the
+    // document's server: entity_aoi_m:, else 250 m. Out past the radius plus a margin for the
+    // area of interest's downgrade dwell, so one at the edge does not flicker.
+    constexpr double kEntityAoiDefaultM = 250.0;
+    const double r = entityAoiM >= 0.0 ? entityAoiM
+                     : serverDoc && serverDoc->block().entity_aoi_m >= 0.0
+                         ? serverDoc->block().entity_aoi_m
+                         : kEntityAoiDefaultM;
+    if (r > 0.0) {
+      pose_cfg.entity_enter_m = r;
+      pose_cfg.entity_exit_m = r + std::max(10.0, 0.1 * r);
+      pose_cfg.entity_dwell_ticks = static_cast<std::uint64_t>(std::llround(
+          std::max(0.0, aoiParams.downgrade_dwell_s) / server_holon.clock().fixed_dt()));
+      std::printf("[arisrv] entities: area of interest %.0f m (out past %.0f m)\n", r,
+                  pose_cfg.entity_exit_m);
+    } else {
+      std::printf("[arisrv] entities: every one to every viewer (--entity-aoi-m 0)\n");
+    }
   }
   cvc::ariadne::conference::room_pose_relay pose_relay(pose_cfg);
   pose_relay.add_transport(&state_tp);
@@ -2905,10 +2943,11 @@ int main(int argc, char **argv) {
       const auto ps = pose_relay.take_stats();
       std::printf(
           "[arisrv] poses: %llu snapshot(s) (%llu on pose lanes, %llu acks), %llu entries, "
-          "%llu unsent |",
+          "%llu unsent, entities %llu in / %llu out of interest |",
           static_cast<unsigned long long>(ps.snapshots), static_cast<unsigned long long>(ps.lane),
           static_cast<unsigned long long>(ps.acks), static_cast<unsigned long long>(ps.entries),
-          static_cast<unsigned long long>(ps.unsent));
+          static_cast<unsigned long long>(ps.unsent), static_cast<unsigned long long>(ps.entity_in),
+          static_cast<unsigned long long>(ps.entity_out));
       for (const auto &p : cvc::ariadne::conference::room_roster(app, room))
         std::printf(" %s %u Hz", p.pid.c_str(),
                     60u / std::max(1u, pose_relay.interval_steps(p.pid)));

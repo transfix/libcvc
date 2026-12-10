@@ -22,6 +22,7 @@
 #include <cvc/ariadne/conference/room_intrinsics.h>
 #include <cvc/ariadne/conference/room_net.h> // the roster entries carry each link's quality
 #include <cvc/ariadne/conference/room_rules.h> // room-avatar: the policy (stamina)
+#include <cvc/ariadne/conference/room_streams.h>    // room-stream-*
 #include <cvc/ariadne/conference/room_write_gate.h> // room_own_state: the relay's keys
 #include <cvc/ariadne/holon_sync.h>          // write_intent (room-set-intent verb)
 #include <cvc/core/app.h>                    // app.root()
@@ -651,7 +652,8 @@ std::uint64_t room_bridge_rev(cvc::app &app, const std::string &room_id) {
 // -------- the DSL surface (thin wrappers over the model + a document-scoped handle) --------
 
 void register_room_intrinsics(cvc::app &app) {
-  register_room_call_intrinsics(app); // room-call (room_calls.h): a host that joined a relay
+  register_room_call_intrinsics(app);   // room-call (room_calls.h): a host that joined a relay
+  register_room_stream_intrinsics(app); // room-stream-* (room_streams.h): the same
   auto provider = [&app](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
     se::document_scope *doc = ictx.document; // per-document owner; null on the init: lane
 

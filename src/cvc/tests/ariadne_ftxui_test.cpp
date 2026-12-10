@@ -20,12 +20,15 @@
 #include <cvc/core/notify.h> // §5.28 a notification's entry
 #include <cvc/image/image.h>
 #include <cvc/state/state.h>
-#include <cvc/tf/model.h> // §10 the tf_editor's model
+#include <cvc/state/state_exec/async_scheduler.h> // the Processes window's Kill: get_process_info
+#include <cvc/tf/model.h>                         // §10 the tf_editor's model
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -503,6 +506,57 @@ TEST(AriadneFtxui, PasswordFieldShowsAMask) {
   t.draw();
   EXPECT_EQ(val(t.app, "pw"), "s3cret");
   EXPECT_FALSE(t.shows("s3cret")) << "masked when not focused too:\n" << t.screen;
+}
+
+// §5.10 Enter in a sign-in form's field presses its `default: true` button, as a click would: the
+// field's text is committed first, so the button's program reads it. Without a default, Enter only
+// commits the field.
+TEST(AriadneFtxui, EnterInAFieldPressesTheDefaultButton) {
+  REQUIRE_FTXUI();
+  Widget pw = input_text("Password", "auth.pass");
+  pw.password = true;
+  Widget signin = button("Sign in", "(state-set \"signed\" (state-get \"auth.pass\"))");
+  signin.default_button = true;
+  Term t(group(
+      {window("Sign in", {input_text("User", "auth.user"), pw,
+                          group({button("Cancel", "(state-set \"cancelled\" 1)"), signin})})}));
+  t.key("Tab");
+  t.type("joe");
+  t.key("Tab"); // to Password: User's text is committed as focus leaves
+  t.type("pw");
+  t.key("Return");
+  t.rt.drain();
+  EXPECT_EQ(val(t.app, "auth.user"), "joe");
+  EXPECT_EQ(val(t.app, "signed"), "pw");
+  EXPECT_EQ(val(t.app, "cancelled"), "") << "only the default";
+
+  Term u(group({window("Sign in", {input_text("User", "auth.user"),
+                                   button("Sign in", "(state-set \"signed\" 1)")})}));
+  u.key("Tab");
+  u.type("joe");
+  u.key("Return");
+  u.rt.drain();
+  EXPECT_EQ(val(u.app, "auth.user"), "joe");
+  EXPECT_EQ(val(u.app, "signed"), "") << "no default button: Enter presses nothing";
+}
+
+// A message field keeps its Enter: Alt+Enter adds a line and Enter sends the message, never
+// pressing the form's default button.
+TEST(AriadneFtxui, EnterInAMessageFieldIsNotTakenByTheDefault) {
+  REQUIRE_FTXUI();
+  Widget msg = message_input("Say", "draft", "(state-set \"sent\" (get-attr event \"text\"))");
+  Widget go = button("Go", "(state-set \"pressed\" 1)");
+  go.default_button = true;
+  Term t(group({window("Chat", {msg, go})}));
+  t.key("Tab");
+  t.type("hi");
+  EXPECT_TRUE(t.be.feed(t.rt, TermEvent::key_event("Return", false, false, /*alt=*/true)));
+  t.type("there");
+  t.key("Return");
+  for (int i = 0; i < 50; ++i)
+    t.rt.drain();
+  EXPECT_EQ(val(t.app, "sent"), "hi\nthere");
+  EXPECT_EQ(val(t.app, "pressed"), "");
 }
 
 // A spinner in a terminal: braille dots turned by the frame clock, the label after them; ASCII
@@ -1987,6 +2041,60 @@ TEST(AriadneFtxui, ATableColumnDraggedOnAnyRowMovesInEveryRowAndPersists) {
   EXPECT_EQ(val(app, "tree.t.columns"), "112,48");
 }
 
+// fill: true in a window with a size (Layout::fill): its px columns share the window's width in
+// proportion to their widths, its rows' area runs down to what the window draws after it (a line
+// that stays at the window's bottom), and the rows that fit are written to tree.<id>.fit. Measured
+// on the frame before: the first frame lays it out as without fill:. A seam's drag follows the
+// pointer, and the widths that persist are the columns' least ones. In a window that fits its
+// content the table is as it is without fill:, and no rows fit past it (0).
+TEST(AriadneFtxui, ATableFillsItsWindow) {
+  REQUIRE_FTXUI();
+  Widget tbl = sort_table(); // two 80 px (10-cell) columns, inner borders, two rows
+  tbl.layout.fill = true;
+  Widget w = window("Sized", {tbl, text("after")});
+  w.id = "sized";
+  w.size.w = {Unit::Px, 480.0f}; // 60 cells: 58 inside the frame
+  w.size.h = {Unit::Px, 320.0f}; // 20 rows: 18 inside it
+  Term t(group({w}));
+  t.draw();
+  int nx = 0, ny = 0, sx = 0, sy = 0, ax = 0, ay = 0, wx = 0, wy = 0;
+  ASSERT_TRUE(find_cell(t.screen, "Sized", wx, wy)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "name", nx, ny)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "size", sx, sy)) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "after", ax, ay)) << t.screen;
+  // 58 cells: the seam's 1 and 37 past the columns' 20, shared 18 and 19.
+  EXPECT_EQ(sx, nx + 29) << t.screen;
+  EXPECT_EQ(ay, wy + 18) << "the line after the table, on the window's last row\n" << t.screen;
+  // 17 rows for the table under its 1-row header, a row and its rule 2 each.
+  EXPECT_EQ(val(t.app, "tree.t.fit"), "8") << t.screen;
+  EXPECT_EQ(val(t.app, "tree.t.columns"), "80,80") << "their least widths, not as drawn";
+
+  // A drag of the seam by 4 cells moves it about 4 cells (a cell of least width draws 2.85 here):
+  // the columns' least widths by 1 each.
+  t.mouse(TermEvent::Mouse::Press, sx - 1, sy + 2);
+  t.mouse(TermEvent::Mouse::Move, sx + 3, sy + 2);
+  t.mouse(TermEvent::Mouse::Release, sx + 3, sy + 2);
+  t.draw();
+  int s2x = 0, s2y = 0;
+  ASSERT_TRUE(find_cell(t.screen, "size", s2x, s2y)) << t.screen;
+  EXPECT_NEAR(s2x, sx + 4, 1) << t.screen;
+  EXPECT_EQ(val(t.app, "tree.t.columns"), "88,72") << "11 and 9 cells at the least";
+
+  // The same table in a window that fits its content: as without fill:.
+  Widget tbl2 = sort_table();
+  tbl2.layout.fill = true;
+  Widget w2 = window("Fits", {tbl2, text("after")});
+  w2.id = "fits";
+  Term f(group({w2}));
+  f.draw();
+  ASSERT_TRUE(find_cell(f.screen, "name", nx, ny)) << f.screen;
+  ASSERT_TRUE(find_cell(f.screen, "size", sx, sy)) << f.screen;
+  ASSERT_TRUE(find_cell(f.screen, "after", ax, ay)) << f.screen;
+  EXPECT_EQ(sx, nx + 11) << f.screen;
+  EXPECT_EQ(ay, ny + 5) << "under the header, two rows and their rules\n" << f.screen;
+  EXPECT_EQ(val(f.app, "tree.t.fit"), "0");
+}
+
 TEST(AriadneFtxui, ResizableTableWithoutBordersStillHasAGrabbableSeam) {
   REQUIRE_FTXUI();
   Widget g = group({text("a1"), text("b1")});
@@ -2032,6 +2140,35 @@ FtxuiBackend::Options hosted_opts() {
 }
 
 } // namespace
+
+// A table that fills its window, in a window a host draws (tvision): the host's cells are the
+// window's room, measured from the render before, and the rows that fit go to tree.<id>.fit.
+TEST(AriadneFtxuiHosted, ATableFillsTheHostsWindow) {
+  REQUIRE_FTXUI();
+  Widget tbl = sort_table();
+  tbl.layout.fill = true;
+  Widget w = window("Sized", {tbl, text("after")});
+  w.id = "sized";
+  w.size.w = {Unit::Px, 320.0f};
+  w.size.h = {Unit::Px, 192.0f};
+  Term t(group({w}), hosted_opts());
+  t.be.render_window("sized", 40, 12);
+  t.draw();
+  const TermRows rows = t.be.render_window("sized", 40, 12);
+  ASSERT_EQ(rows.size(), 12u);
+  EXPECT_NE(row_text(rows, 11).find("after"), std::string::npos)
+      << "the line after the table on the last row:\n"
+      << row_text(rows, 10) << "\n"
+      << row_text(rows, 11);
+  // 40 cells: the seam's 1 and 19 and 20 for the columns ("│" is 3 bytes of the row's text).
+  std::string all;
+  for (std::size_t y = 0; y < rows.size(); ++y)
+    all += row_text(rows, y) + "|\n";
+  const std::string head = row_text(rows, 0);
+  EXPECT_EQ(head.find("\xE2\x94\x82"), 19u) << all;
+  EXPECT_EQ(head.find("size"), 19u + 3u) << all;
+  EXPECT_EQ(val(t.app, "tree.t.fit"), "5"); // 11 rows under the line: a 1-row header, 2 a row
+}
 
 TEST(AriadneFtxuiHosted, KeepsWindowBodiesAndAMenuModel) {
   REQUIRE_FTXUI();
@@ -2169,6 +2306,26 @@ TEST(AriadneFtxuiHosted, InputGoesToTheWindowItIsFedFor) {
   t.be.feed_window(t.rt, "A", TermEvent::mouse_event(TermEvent::Mouse::Press, 1, 0));
   t.be.feed_window(t.rt, "A", TermEvent::mouse_event(TermEvent::Mouse::Release, 1, 0));
   EXPECT_EQ(val(t.app, "one"), "1");
+}
+
+// §5.10 on the tvision desktop: Enter in a window's field presses that window's default button.
+TEST(AriadneFtxuiHosted, EnterInAFieldPressesItsWindowsDefault) {
+  REQUIRE_FTXUI();
+  Widget ok = button("Sign in", "(state-set \"signed\" (state-get \"user\"))");
+  ok.default_button = true;
+  Widget other = button("Other", "(state-set \"other\" 1)");
+  other.default_button = true;
+  Term t(group({window("A", {input_text("User", "user"), ok}), window("B", {other})}),
+         hosted_opts());
+  t.be.render_window("A", 30, 4);
+  t.be.render_window("B", 30, 4);
+  t.be.feed_window(t.rt, "A", TermEvent::key_event("Tab"));
+  for (const char c : std::string("joe"))
+    t.be.feed_window(t.rt, "A", TermEvent::text_event(std::string(1, c)));
+  t.be.feed_window(t.rt, "A", TermEvent::key_event("Return"));
+  t.rt.drain();
+  EXPECT_EQ(val(t.app, "signed"), "joe");
+  EXPECT_EQ(val(t.app, "other"), "") << "another window's default";
 }
 
 // §5.8 on the tvision desktop too, the wheel scrolls a window body taller than the window.
@@ -3824,6 +3981,231 @@ TEST(AriadneTvision, JsonFeedDocumentFillsItsHostedWindow) {
         checked = true;
       }
   EXPECT_TRUE(checked) << body;
+}
+
+// ---- the Processes window (components/dev/processes.ari) -------------------------------------
+
+namespace {
+
+std::filesystem::path processes_ari() {
+  return std::filesystem::path(__FILE__).parent_path().parent_path() / "ariadne" / "components" /
+         "dev" / "processes.ari";
+}
+
+// A document of the Processes window alone, in a window `w` x `h` px, polling its rows every tick:
+// its root, loaded on `app` (whose Runtime's prefix is "ui").
+Widget processes_doc(cvc::app &app, float w, float h) {
+  LoadResult r = load_string(
+      app, "meta: { name: Procs, min_libcvc: \"0.0.0\" }\nimport: " + processes_ari().string() +
+               "\nwindows:\n  - include: processes\n");
+  EXPECT_TRUE(r.ok) << r.error;
+  std::function<void(Widget &)> size = [&](Widget &x) {
+    if (x.kind == Kind::Window && x.id == "processes") {
+      x.size.w = {Unit::Px, w};
+      x.size.h = {Unit::Px, h};
+    }
+    for (Widget &c : x.children)
+      size(c);
+  };
+  size(r.root);
+  cvc::state::instance(app)("ui.processes.every").value("0");
+  return std::move(r.root);
+}
+
+int int_at(cvc::app &app, const std::string &path) {
+  const std::string v = val(app, path);
+  return v.empty() ? 0 : std::stoi(v);
+}
+
+// How many times `needle` appears on `screen`.
+int occurrences(const std::string &screen, const std::string &needle) {
+  int n = 0;
+  for (std::size_t at = screen.find(needle); at != std::string::npos;
+       at = screen.find(needle, at + needle.size()))
+    ++n;
+  return n;
+}
+
+// The row of the screen where `needle` appears for the n-th time (from 0), and its column, as
+// find_cell gives them.
+bool find_nth(const std::string &screen, const std::string &needle, int n, int &x, int &y) {
+  int row = 0;
+  std::size_t start = 0;
+  while (start <= screen.size()) {
+    const std::size_t nl = screen.find('\n', start);
+    const std::string line =
+        screen.substr(start, nl == std::string::npos ? std::string::npos : nl - start);
+    if (line.find(needle) != std::string::npos && n-- == 0)
+      return find_cell(line, needle, x, y) && ((y = row), true);
+    if (nl == std::string::npos)
+      break;
+    start = nl + 1;
+    ++row;
+  }
+  return false;
+}
+
+// The rows' pids under prefix ui.processes, in their order.
+std::vector<int> processes_pids(cvc::app &app) {
+  std::vector<int> v;
+  for (int i = 0; i < int_at(app, "ui.processes.count"); ++i)
+    v.push_back(int_at(app, "ui.processes." + std::to_string(i) + ".pid"));
+  return v;
+}
+
+} // namespace
+
+// The Processes window is a type: table on a terminal: its headers, a Kill button a row, as many
+// rows as fit a window with a size of its own and the rest counted under them. A click on a header
+// sorts the rows by it, a click on a row selects it by its pid, and a row's Kill kills its process.
+TEST(AriadneFtxui, TheProcessesWindowIsATableThatFillsItAndSortsByItsHeaders) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  if (!std::filesystem::exists(processes_ari()))
+    GTEST_SKIP() << "component sources not found at " << processes_ari().string();
+  cvc::app app;
+  FtxuiBackend be;
+  Runtime rt(app, "ui");
+  rt.set_backend(&be);
+  rt.set_tick_program("(processes-step \"processes\")");
+  rt.set_root(processes_doc(app, 800.0f, 224.0f)); // 100 x 14 cells
+  std::string screen;
+  const auto settle = [&](const std::function<bool()> &pred) {
+    for (int f = 0; f < 1000; ++f) {
+      screen = be.render_to_string(rt, 120, 30);
+      rt.drain();
+      if (pred())
+        return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+  };
+  ASSERT_TRUE(settle([&] { return int_at(app, "ui.processes.count") >= 1; })) << screen;
+  // Twelve sleeping actions, started after the tick: the newest processes.
+  for (int i = 0; i < 12; ++i)
+    rt.run_program("(sleep 60)", [](const std::string &) {});
+  const auto fit = [&] { return int_at(app, "ui.tree.processes_table.fit"); };
+  ASSERT_TRUE(settle([&] {
+    return int_at(app, "ui.processes.count") >= 13 && fit() > 0 &&
+           screen.find(" more") != std::string::npos;
+  })) << "count "
+      << val(app, "ui.processes.count") << ", fit " << fit() << "\n"
+      << screen;
+  for (int f = 0; f < 5; ++f) // the line under the table drawn, the rows that fit measured again
+    settle([] { return true; });
+  // A click at (x, y), and the frame after it.
+  const auto click_at = [&](int cx, int cy) {
+    be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Press, cx, cy));
+    be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Release, cx, cy));
+    settle([] { return true; });
+  };
+  for (const char *h :
+       {"application", "pid", "name", "status", "cpu", "steps", "waits on", "memory"})
+    EXPECT_NE(screen.find(h), std::string::npos) << h << "\n" << screen;
+  const int shown = std::min(fit(), int_at(app, "ui.processes.count"));
+  EXPECT_GE(shown, 5) << screen;
+  EXPECT_LT(shown, 13) << "fewer rows fit than there are\n" << screen;
+  EXPECT_EQ(occurrences(screen, "[ Kill ]"), shown) << "a Kill a row that fits\n" << screen;
+  const int total = int_at(app, "ui.processes.total");
+  EXPECT_NE(screen.find("and " + std::to_string(total - shown) + " more"), std::string::npos)
+      << "the rest counted under the table, " << total << " in all\n"
+      << screen;
+
+  // A click on the pid header sorts by it; another, descending.
+  int x = 0, y = 0;
+  ASSERT_TRUE(find_cell(screen, "pid", x, y)) << screen;
+  click_at(x, y);
+  EXPECT_EQ(val(app, "ui.processes.sort"), "pid");
+  EXPECT_TRUE(settle([&] {
+    const std::vector<int> v = processes_pids(app);
+    return v.size() >= 13 && std::is_sorted(v.begin(), v.end());
+  })) << screen;
+  ASSERT_TRUE(find_cell(screen, "pid", x, y)) << screen;
+  click_at(x, y);
+  EXPECT_EQ(val(app, "ui.processes.sort"), "-pid");
+  ASSERT_TRUE(settle([&] {
+    const std::vector<int> v = processes_pids(app);
+    return v.size() >= 13 && std::is_sorted(v.rbegin(), v.rend()) &&
+           val(app, "ui.processes.0.name").rfind("action (sleep", 0) == 0 &&
+           screen.find("pid \xE2\x96\xBC") != std::string::npos;
+  })) << screen;
+
+  // A click on the second row's application selects that row, by its pid.
+  ASSERT_TRUE(find_nth(screen, "Procs", 1, x, y)) << screen; // each row's application
+  const std::string second = val(app, "ui.processes.1.pid");
+  click_at(x, y);
+  EXPECT_EQ(val(app, "ui.processes.selected"), second) << screen;
+
+  // The first row's Kill: the newest sleeping action is killed, the rest go on.
+  const int newest = int_at(app, "ui.processes.0.pid");
+  const int next = int_at(app, "ui.processes.1.pid");
+  ASSERT_TRUE(find_cell(screen, "[ Kill ]", x, y)) << screen;
+  click_at(x + 2, y);
+  cvc::state_exec::async_scheduler &sched = app.exec_scheduler();
+  EXPECT_TRUE(settle([&] {
+    const std::optional<cvc::state_exec::process_info> info = sched.get_process_info(newest);
+    return !info || info->status == cvc::state_exec::process_status::killed;
+  })) << "pid "
+      << newest << "\n"
+      << screen;
+  const std::optional<cvc::state_exec::process_info> other = sched.get_process_info(next);
+  ASSERT_TRUE(other.has_value());
+  EXPECT_FALSE(cvc::state_exec::is_finished(other->status)) << "the next row's process sleeps on";
+}
+
+// The same window drawn by tvision, whose desktop has the shared layout draw a window's body
+// (render_window) in the cells it gives it: the headers, a Kill a row that fits, the rest counted.
+TEST(AriadneTvision, TheProcessesWindowIsATableThatFillsItsHostedWindow) {
+  REQUIRE_FTXUI();
+  if (!AppRuntime::have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  if (!std::filesystem::exists(processes_ari()))
+    GTEST_SKIP() << "component sources not found at " << processes_ari().string();
+  cvc::app app;
+  TvisionBackend be;
+  Runtime rt(app, "ui");
+  rt.set_backend(&be);
+  rt.set_tick_program("(processes-step \"processes\")");
+  rt.set_root(processes_doc(app, 800.0f, 192.0f));
+  for (int i = 0; i < 12; ++i)
+    rt.run_program("(sleep 60)", [](const std::string &) {});
+  std::string body;
+  const auto frame = [&] {
+    be.render_to_string(rt, 120, 30); // the walk that collects the windows
+    const TermRows rows = be.render_window("processes", 100, 12);
+    body.clear();
+    for (std::size_t y = 0; y < rows.size(); ++y)
+      body += row_text(rows, y) + "\n";
+    rt.drain();
+  };
+  const auto fit = [&] { return int_at(app, "ui.tree.processes_table.fit"); };
+  bool ready = false;
+  for (int f = 0; f < 1000 && !ready; ++f) {
+    frame();
+    ready = int_at(app, "ui.processes.count") >= 13 && fit() > 0 &&
+            body.find(" more") != std::string::npos;
+    if (!ready)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(ready) << "count " << val(app, "ui.processes.count") << ", fit " << fit() << "\n"
+                     << body;
+  for (int f = 0; f < 3; ++f)
+    frame();
+  for (const char *h :
+       {"application", "pid", "name", "status", "cpu", "steps", "waits on", "memory"})
+    EXPECT_NE(body.find(h), std::string::npos) << h << "\n" << body;
+  const int shown = std::min(fit(), int_at(app, "ui.processes.count"));
+  EXPECT_GE(shown, 4) << body;
+  EXPECT_LT(shown, 13) << body;
+  EXPECT_EQ(occurrences(body, "[ Kill ]"), shown) << body;
+  EXPECT_NE(body.find("and " + std::to_string(int_at(app, "ui.processes.total") - shown) + " more"),
+            std::string::npos)
+      << body;
+  const std::size_t last = body.rfind(" more");
+  EXPECT_EQ(std::count(body.begin() + static_cast<std::ptrdiff_t>(last), body.end(), '\n'), 1)
+      << "the count on the window's last row\n"
+      << body;
 }
 
 // ---- §10 tf_editor: the editor the core composes on a terminal --------------------------------
