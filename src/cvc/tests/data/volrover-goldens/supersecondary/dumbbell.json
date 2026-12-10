@@ -1,0 +1,31 @@
+{
+  "library": "SuperSecondaryStructures",
+  "volrover": "1cf0fbd72c7539e415a4f0fbc58c6bfce3d3caf8",
+  "case": "dumbbell",
+  "input": "tools/volrover-goldens/inputs/skeleton/dumbbell.pts",
+  "input_sha256": "4141a123c283e3327fb8573b574a1f1f62b6f42c38dd7657eb47efe01eec4b83",
+  "parameters": {
+    "merge_ratio": 1.2,
+    "seg_number": 10
+  },
+  "counts": {
+    "segments": 4,
+    "written": 4,
+    "points": 1236,
+    "surface_triangles": 2468,
+    "legacy_files": [
+      "seg.surf",
+      "seg_00_seg.off",
+      "seg_00_seg.rawc",
+      "seg_01_seg.off",
+      "seg_01_seg.rawc",
+      "seg_02_seg.off",
+      "seg_02_seg.rawc",
+      "seg_03_seg.off",
+      "seg_03_seg.rawc"
+    ]
+  },
+  "sss_sha256": "5170147d19c9c7dcc6265413ec345be49f0adb4bb6f988589c1d49f5b445baa4",
+  "made_by": "tools/volrover-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-11, Python 3.13.3"
+}

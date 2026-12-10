@@ -1,0 +1,8 @@
+{
+  "input": "secondary/helices_and_sheet.pts",
+  "about": "three capsules of a helix's radius beside a slab of a sheet's thickness, the dialog's merge ratio and segment count",
+  "parameters": {
+    "merge_ratio": 1.2,
+    "seg_number": 10
+  }
+}

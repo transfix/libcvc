@@ -3169,6 +3169,7 @@ jobs:
         skeleton_test pocket_tunnel_test contour_stack_test point_classes_test planar_test
         tight_cocone_test tight_cocone_intrinsics_test pocket_tunnel_intrinsics_test
         secondary_structures_intrinsics_test surface_curation_test surface_curation_intrinsics_test
+        super_secondary_test super_secondary_intrinsics_test
         tiler_test molecule_view_test molecule_groups_test ses_test molecular_surface_test skin_test
         f2d_test
         tiler_legacy_test tiler_intrinsics_test segmentation_test segmentation_intrinsics_test
