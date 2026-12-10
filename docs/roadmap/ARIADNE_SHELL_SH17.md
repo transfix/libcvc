@@ -1470,6 +1470,7 @@ chunks by digest, link reports, the read scope, the inbound gate), it has what t
   header allocate in the shell. **The buffer codecs arrive in SH17d**, each added to the list
   (`MountWriteGate::set_codecs`) in the same commit as the validator that checks its header
   against the bytes before anything is allocated (4.6). The SH17d row in section 5 says so.
+  (They did, in SH17d-1: 5.5.)
 - **Owner**: `tree`, `ariadne`, `args`, `argv`; while a world runs (in SH17b: the mount carries a
   scene or a world block) `scene.world`, `physics`, `vehicles`, `entities`, `spawns`; a reset or
   delete that would take one of these with it. `viewers.main.camera.*` is admitted.
@@ -1832,7 +1833,79 @@ target, the shell's setting. This was read from the code, not tested. Out of pro
 refused: the child holds the hole as a plain node, and the gate refuses a write on a read-only
 hole. It is recorded in the libcvc workstream.
 
-### 5.5 As built in SH17f
+### 5.5 As built in SH17d
+
+SH17d lands in eight PRs, SH17d-1 to SH17d-8, each with its tests, and each adds its part here.
+
+**SH17d-1: the buffer codecs, checked, and the write gate admits them.**
+
+- **A check before each decoder.** `check_buffer(type_name, bytes, size, caps)`
+  (`state_volume_codec.h`) reads a `cvc::volume`, `cvc::geometry` or `cvc::image` buffer's header
+  and walks its body without allocating:
+  - every count against the bytes left, in order, through no product that can overflow. A
+    100-byte mesh whose header claims 2^40 points is refused as "a header that claims more than
+    its bytes hold (1099511627776 points in 28 bytes)";
+  - a known voxel type, mesh type and pixel format;
+  - every index of every triangle, quad, tetrahedron, hexahedron and line below the vertex count;
+  - the face-material trailer's count against the faces.
+
+  The three decoders call it first, without caps, so a forged header throws before any array is
+  sized. Before SH17d-1, `decode_geometry` sized each array before it compared the counts with the
+  bytes, and took any index. Where 4.6's table says the codec checks only truncation, it describes
+  master before SH17d-1.
+- **The sandbox's caps** (`sandbox_buffer_caps()`) are 4.6's, settled as proposed:
+  - 16 Mi vertices;
+  - 32 Mi triangles, a quad counting two;
+  - 1024³ voxels;
+  - 8192 px a side and 40 MP.
+
+  The sandbox's check is also strict; the decoders' stays lenient, for files already saved. Strict
+  means normals and colours none or one per vertex, finite vertices and bounds, no minimum past its
+  maximum (`decode_volume`'s `bounding_box` throws on one), no dimension of 0, no empty picture,
+  and no byte after the body.
+- **Pictures get a codec**: `cvc.image.v1` for `cvc::image` (its format, channel type, width and
+  height, then the dense pixels), registered with the other two. `cvc::app` registers `cvc::image`
+  as a data type, so a picture node's `dataTypeName()` names it. Any pixel format crosses, not only
+  4.6's RGBA8: the bytes are checked against channels × channel width × width × height.
+- **The write gate** lists the three (`MountWriteGate::sandbox_codecs()`) and the replica sets
+  them. The list holds the registry's type names (`cvc::geometry`), not codec ids
+  (`cvc.geometry.v1`), because the shard's adapter decodes by type name. A `set_data` is admitted
+  when:
+  - its type is listed;
+  - its payload is inline, so at most 1 MiB with its value and type name (the gate's size rule);
+  - its bytes pass the strict check with the sandbox's caps.
+
+  Each refusal names why, for example "data of type 'cvc::geometry' (an index out of range
+  (triangle 0 names vertex 9 of 3))" and "data of type 'cvc::volume' that is not inline". A blob
+  reference is refused because the hydrator waits for its chunks on the shell's thread. Larger
+  buffers arrive by 4.6's announce and pull, in SH17d-3.
+- **The memory cap counts buffers.** SH12's weight counts names and values, not data, so the gate
+  keeps a ledger: the decoded bytes of each `set_data` it saw applied, by path. A delete or reset
+  that takes the path drops its entry.
+  - The replica adds the ledger to the mount's weight once a batch.
+  - `added_bytes` counts a buffer's decoded bytes past what its path already held, so a replaced
+    buffer is not counted twice.
+  - `measure_mounts` (`ariadne.cpp`) adds the ledger to the mount's memory account.
+- **Fuzzing.** `fuzz_sh17_buffers`, built on every platform, runs each kind through both checks
+  and its decoder. It holds three things:
+  - what the strict check admits, the lenient check admits;
+  - the decoder throws `std::runtime_error` for what the lenient check refuses, and never for what
+    the strict check admits;
+  - what the decoder returns, encoded again, passes the strict check.
+
+  `fuzz_sh17_pipe`'s gate now lists the codecs. Its seeds carry a buffer of each kind, a replaced
+  one, a forged one and a delete.
+- **Tested**:
+  - in `state_volume_codec_test`: `ImageCodec`, `ChecksAdmitWhatTheCodecsWrite`,
+    `AHeaderThatClaimsMoreThanItsBytesIsRefused`, `TruncatedBuffersAreRefused`,
+    `AnIndexOutOfRangeIsRefused`, `StrictChecks` and `CapsRefuseByName`;
+  - in `ariadne_sandbox_replica_test`: `ACheckedBufferIsDecodedInTheShell`,
+    `AForgedBufferIsRefusedByName` and `BuffersCountAgainstTheMemoryCap`.
+- **Left for later: the shell's own deletes.** The ledger forgets a buffer when the child's delete
+  or reset takes it. A delete the shell makes under the mount leaves the buffer counted until the
+  mount closes: an overcount, never an undercount.
+
+### 5.6 As built in SH17f
 
 SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as section 6 left them
 (#1767 changed none of them), and adds one field to `restore_env`.

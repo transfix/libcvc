@@ -4,8 +4,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cvc/ariadne/media.h>
 #include <cvc/ariadne/media_player.h>
 #include <cvc/core/app.h>
+#include <memory>
 #include <mutex>
 #include <utility>
 
@@ -27,6 +29,102 @@ bool set_env(const char *name) {
   const char *v = std::getenv(name);
   return v && *v;
 }
+
+// docs/roadmap/ARIADNE_SHELL_SH18b.md 8.3: a video the user linked that the page can't read itself
+// (media.h relay_takes). Loading while the hub's media relay answers the ticket request; then the
+// factory's player for the link the ticket gives (on the relay's origin, loaded with no header),
+// with what was asked of it meanwhile; or Failed, saying why. The ticket comes on the frame
+// thread: at once where requests are sent, later from the browser's event loop where they start.
+class RelayedPlayer : public Player {
+public:
+  RelayedPlayer(cvc::app &app, const PlayerSource &src, PlayerFactory factory)
+      : st_(std::make_shared<State>()) {
+    st_->muted = src.muted;
+    st_->loop = src.loop;
+    std::weak_ptr<State> weak = st_;
+    relay_ticket_start(app, src.uri, [weak, src, factory = std::move(factory)](RelayTicket t) {
+      const std::shared_ptr<State> st = weak.lock();
+      if (!st)
+        return; // the player went away first
+      if (!t.ok) {
+        st->error = std::move(t.error);
+        return;
+      }
+      PlayerSource s = src;
+      s.uri = std::move(t.src);
+      s.user_link = false; // the relay's own origin, on the allowlist
+      s.auth.clear();
+      s.scope.clear(); // the launcher's access, which names the relay
+      st->inner = factory(s);
+      if (!st->inner) {
+        st->error = "no player for the relay's link";
+        return;
+      }
+      st->inner->set_muted(st->muted);
+      st->inner->set_loop(st->loop);
+      if (st->box_w > 0)
+        st->inner->set_frame_box(st->box_w, st->box_h);
+      if (st->seek >= 0.0)
+        st->inner->seek(st->seek);
+      if (st->playing)
+        st->inner->play();
+    });
+  }
+  void play() override {
+    if (st_->inner)
+      st_->inner->play();
+    st_->playing = true;
+  }
+  void pause() override {
+    if (st_->inner)
+      st_->inner->pause();
+    st_->playing = false;
+  }
+  void seek(double t) override {
+    if (st_->inner)
+      st_->inner->seek(t);
+    else
+      st_->seek = t;
+  }
+  void set_muted(bool m) override {
+    st_->muted = m;
+    if (st_->inner)
+      st_->inner->set_muted(m);
+  }
+  void set_loop(bool on) override {
+    st_->loop = on;
+    if (st_->inner)
+      st_->inner->set_loop(on);
+  }
+  void set_frame_box(int w, int h) override {
+    st_->box_w = w;
+    st_->box_h = h;
+    if (st_->inner)
+      st_->inner->set_frame_box(w, h);
+  }
+  PlayerState state() const override {
+    if (st_->inner)
+      return st_->inner->state();
+    return st_->error.empty() ? PlayerState::Loading : PlayerState::Failed;
+  }
+  double position() const override { return st_->inner ? st_->inner->position() : 0.0; }
+  double duration() const override { return st_->inner ? st_->inner->duration() : 0.0; }
+  std::string error() const override { return st_->inner ? st_->inner->error() : st_->error; }
+  std::string notice() const override { return st_->inner ? st_->inner->notice() : std::string(); }
+  bool frame(cvc::image &out, long &gen) override {
+    return st_->inner && st_->inner->frame(out, gen);
+  }
+
+private:
+  struct State {
+    std::unique_ptr<Player> inner;
+    std::string error;
+    bool playing = false, muted = false, loop = false;
+    double seek = -1.0;
+    int box_w = 0, box_h = 0;
+  };
+  std::shared_ptr<State> st_;
+};
 
 } // namespace
 
@@ -77,6 +175,8 @@ std::unique_ptr<Player> make_player(cvc::app &app, const PlayerSource &src) {
     return nullptr;
   PlayerSource s = src;
   s.app = &app; // whose network and resolver fetch it
+  if (s.user_link && relay_takes(app, s.uri)) // SH18b 8.3: through the hub's media relay
+    return std::make_unique<RelayedPlayer>(app, s, std::move(f));
   return f(s);
 }
 

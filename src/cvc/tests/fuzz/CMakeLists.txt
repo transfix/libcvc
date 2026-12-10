@@ -2,7 +2,8 @@
 # ARIADNE_SHELL.md 4.12, SH12; fuzz_harness.h), in the order of their exposure: the media player
 # (FFmpeg, where it is found), the image decoders, the glTF and mesh readers, the volume readers,
 # the YAML parser with the .ari loader, and the archive reader; then what the shell parses from a
-# sandbox process (ARIADNE_SHELL_SH17.md 4.13: its pipe's frames and the write gate).
+# sandbox process (ARIADNE_SHELL_SH17.md 4.13: its pipe's frames and the write gate, and the
+# buffers it sends).
 #
 # Without libFuzzer each harness links the standalone driver (fuzz_driver.cpp) and ctest runs a
 # short smoke pass of it, fuzz_<name>_smoke (label `fuzz`): its own seeds, then
@@ -81,9 +82,11 @@ cvc_add_fuzzer(fuzz_data_volume)
 cvc_add_fuzzer(fuzz_ari_yaml)
 cvc_add_fuzzer(fuzz_archive)
 
-# 7. What the shell parses from a sandbox process (docs/roadmap/ARIADNE_SHELL_SH17.md 4.13, SH17b):
-# its pipe's frames through the transport and the write gate. Only where libcvc has sandbox
+# 7. What the shell parses from a sandbox process (docs/roadmap/ARIADNE_SHELL_SH17.md 4.13): the
+# buffers it sends, through their checks and decoders (SH17d, everywhere: no pipe needed); its
+# pipe's frames through the transport and the write gate (SH17b), only where libcvc has sandbox
 # processes (protobuf).
+cvc_add_fuzzer(fuzz_sh17_buffers)
 if(CVC_SANDBOX_PROCESSES_ENABLED)
   cvc_add_fuzzer(fuzz_sh17_pipe)
 endif()
