@@ -14,6 +14,8 @@
 // shows checkpoint k beside step 0 as its controls pick it; a scenario names its plant, which a
 // hook attaches, and the view shows the same checkpoint on each plant it was deployed on.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -62,7 +64,7 @@ struct trained {
 
 trained train_once(const std::string &name) {
   trained t;
-  t.dir = (fs::path(::testing::TempDir()) / ("nav_scrub_" + name)).string();
+  t.dir = cvc_test::process_temp_path("nav_scrub_" + name).string();
   fs::remove_all(t.dir);
   fs::create_directories(t.dir);
   t.cfg = small_cfg(t.dir);
@@ -124,7 +126,8 @@ TEST(NavScrub, AHistoryNamesItsCheckpointsAndCurves) {
 
 TEST(NavScrub, AHistoryOfAnotherTrainerAndSeveralRuns) {
   const trained t = train_here();
-  const std::string dir = (fs::path(::testing::TempDir()) / "nav_scrub_other").string();
+  const cvc_test::TempPath other("nav_scrub_other");
+  const std::string dir = other.string();
   fs::create_directories(dir);
   fs::copy_file(t.dir + "/coef.step000005.cvcnav", dir + "/a.cvcnav",
                 fs::copy_options::overwrite_existing);
@@ -176,7 +179,8 @@ TEST(NavScrub, TheScenarioAndItsHash) {
   EXPECT_EQ(default_scenario(1, 0, 10).name, "blocks, 1 agent, seed 0");
   EXPECT_THROW(default_scenario(0, 0, 10), std::invalid_argument);
   // a recorded trace's world
-  const std::string trace = (fs::path(::testing::TempDir()) / "nav_scrub_scenario.trace").string();
+  cvc_test::TempFiles files;
+  const std::string trace = files.add("nav_scrub_scenario.trace").string();
   {
     cvc::input_trace tr;
     tr.header = s.world;

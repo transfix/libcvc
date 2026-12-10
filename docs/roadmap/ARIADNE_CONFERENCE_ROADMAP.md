@@ -686,6 +686,7 @@ false)` is the old drain-and-publish exactly); arisrv and arigl turn them on.
 |---|---|---|
 | `arisrv --s7 on\|off` / `CVC_ARISRV_S7=0\|1\|on\|off` | on | **master kill switch**: off forces `--aoi off`, gate off, journal keep, stall drop 0, no admission hold — the pre-S7 relay (plus the disabled `aoi.*` leaves) |
 | `--aoi off\|conference\|hall` / `CVC_ARISRV_AOI` | conference (hall with `--scene large`) | off: no filters, pushes or media gate; `aoi.enabled` 0 |
+| `--entity-aoi-m M` | the `--doc`'s `server: entity_aoi_m:`, else 250 (only with an AOI) | each viewer's pose stream carries only the world's entities within M m of it (in plan), and drops one past M + max(10, M/10) after the downgrade dwell; the ones a participant drives or is stay on every stream; 0 = every entity to every viewer (ARIADNE_WORLDS.md §18.7) |
 | `--aoi-video-max K` | 0 (all) | opt-in nearest-*K* full-rate cameras; the rest of the inner peers as thumbnails |
 | `--relay-gate on\|off` | on | off: forward every client frame |
 | `--relay-journal trim\|keep` | trim | keep: journal backfill on connect, no trim |
@@ -701,7 +702,7 @@ false)` is the old drain-and-publish exactly); arisrv and arigl turn them on.
 | `--adapt on\|off` | on | adapt each viewer's video rung to its link (§5j); off: every viewer at `--video-max`. Not an S7 switch |
 | `--video-max RUNG` / `--video-floor RUNG` | full / thumb | the best rung any viewer gets, and the lowest adaptation goes (§5j) |
 | `--viewer-kbps-max N` | 0 (none) | a viewer's budget, kbit/s: above it, it steps down (§5j) |
-| `--stream-max N` | 8 | relay byte streams (RELAY_STREAMS.md, X8a): the streams one connection may have open as opener, and as receiver; 0 = no streams. Streams need `--bind-writes on`, and are WebSocket only for now. Not an S7 switch |
+| `--stream-max N` | 8 | relay byte streams (RELAY_STREAMS.md, X8a): the streams one connection may have open as opener, and as receiver; 0 = no streams. Streams need `--bind-writes on`; gRPC and WebSocket clients alike, and a stream may cross between them. Not an S7 switch |
 | `--stream-window-max BYTES` | 4194304 | the credit a stream may have outstanding; a receiver's credit past it closes the stream `limit` |
 | `--stream-queue-max BYTES` | 16777216 | the stream bytes queued for one connection: past it, every stream of that connection closes `limit`, and the connection stays |
 | `--stream-opens-per-minute N` | 60 | the streams one connection may open a minute |

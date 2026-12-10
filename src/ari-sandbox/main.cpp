@@ -25,6 +25,9 @@
 // shell's subtree, in a cvc::app of its own: the shell's snapshot, then the shell's writes there,
 // come in on the pipe, and its own writes there go back (the shell's mount_write_gate judges each).
 //
+// The links inside the mount (a nested load:'s holes) are made in the replica as the shell sends
+// them ("links", after the snapshot), outside its journal (ARIADNE_SHELL_SH17.md 5.4).
+//
 // SH17c: the application's programs run here, over the replica (cvc/ariadne/sandbox_programs.h):
 // the shell sends each program it would start as a start, with its scope's description and its
 // functions first, and each frame a tick; every host verb is a call to the shell. A reader thread
@@ -53,6 +56,10 @@
 //                                  application's trivial reaction to the shell's write
 //   {k: test.dump, id: I}          reply with every key of its app tree and its value
 //   {k: test.echo, id: I}          reply at once (a call's round trip, the bench)
+//   {k: test.read, id: I, path: P} reply with P's value as a program's read sees it (through
+//                                  links), nil when there is none
+//   {k: test.link, path: P, target: T, writable: W}  make P a transparent link to T in its
+//                                  replica, of its own making (not one the shell sent)
 
 #include <atomic>
 #include <chrono>
@@ -64,6 +71,7 @@
 #include <cvc/ariadne/sandbox_build.h>
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_programs.h>
+#include <cvc/ariadne/sandbox_replica.h> // apply_sandbox_links
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
@@ -372,6 +380,13 @@ int main(int argc, char **argv) {
           [&transport, shard = replica->shard.get()] { transport.pump_shard(*shard); });
       return true;
     }
+    if (kind == "links") { // 5.4 the links inside the mount, made outside its journal
+      if (!replica) {
+        why = "a links before open";
+        return false;
+      }
+      return ca::apply_sandbox_links(replica->app, *replica->shard, replica->root, msg, why);
+    }
     if (ca::sandbox_program_kind(kind)) { // SH17c the shell's programs, ticks and answers
       if (!replica) {
         why = "a " + kind + " before open";
@@ -439,6 +454,22 @@ int main(int argc, char **argv) {
     if (kind == "test.write") {
       cvc::state::instance(replica->app)(text_of(ca::sandbox_field(msg, "path")))
           .value(text_of(ca::sandbox_field(msg, "value")));
+      return true;
+    }
+    if (kind == "test.read") { // what a program's read of the key sees, through links
+      se::value_t got;
+      if (cvc::state *n = cvc::state::instance(replica->app)
+                              .findThroughLinks(text_of(ca::sandbox_field(msg, "path"))))
+        got = se::value_t(n->value());
+      reply(ca::sandbox_field(msg, "id"), {{"value", std::move(got)}});
+      return true;
+    }
+    if (kind == "test.link") { // a link of its own making, not one the shell sent
+      const se::value_t w = ca::sandbox_field(msg, "writable");
+      const auto *writable = std::get_if<bool>(&w.v);
+      cvc::state &n = cvc::state::instance(replica->app)(text_of(ca::sandbox_field(msg, "path")));
+      n.linkTo(text_of(ca::sandbox_field(msg, "target")), cvc::state::link_mode::transparent);
+      n.setLinkWritable(writable && *writable);
       return true;
     }
     if (kind == "test.flood") {

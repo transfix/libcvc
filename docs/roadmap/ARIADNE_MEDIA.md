@@ -105,7 +105,15 @@ in the app's repository.
   - `cover` crops the centre;
   - `fill` stretches;
   - `shape: circle` sets alpha outside the inscribed circle.
-  The raster is prepared at twice the box size for HiDPI, capped at the source size.
+  The raster is prepared at the display's scale, capped at the source size: the box times
+  `Backend::display_scale` (ImGui: the UI's `ui_px` times `DisplayFramebufferScale`; a pixel-mode
+  terminal: its cell's real width over `cell_px_w`; half-blocks: 1), through `media::raster_scale`
+  (quarter steps, rounded up, within [1, 2]: a phone's 3x is fitted at 2, since 3 would be 2.25
+  times the bytes for a picture that looks the same). The scale is part of the cache key
+  (`ImageRequest::scale`), so a move to a screen of another scale fits the picture again from
+  its decoded copy, with the old raster standing in. Until 2026-12-07 it was always twice the box:
+  on a 1x screen, four times the pixels shown. In a 1600x1000 page, a nicotina feed of 30 phone
+  photos needed about 98 MB of rasters, over the 64 MiB cap.
 - **Placeholder and error states.** While loading, the widget draws a neutral raster the size
   of the box (a disc for `circle`), so the layout doesn't move. On failure it draws a darker
   one, and the error goes in the tooltip, never with a token in it. `status: KEY` (optional)
@@ -127,6 +135,12 @@ in the app's repository.
     30 phone photos in a feed kept 30 of them, 12 MiB each.
   - Requests for the same URL share one fetch (single-flight). A failed entry is retried after
     30 s, or when the URL changes.
+  - "Drawn" is near the screen. ImGui walks every widget of a scrolled window, so until
+    2026-12-07 a feed asked for, fetched and decoded all its pictures on its first frame, and every
+    one counted as on screen for `keep_seconds`. The Runtime asks the backend first
+    (`Backend::image_near_view`: in ImGui, `IsRectVisible` on the picture's room at the cursor,
+    grown by the display's size). A picture that isn't near is only looked up (`ImageCache::peek`,
+    for its shape), and its room is taken with nothing drawn (`Backend::reserve_image`).
 - **Transparency in terminals.** Half-blocks leave a transparent pixel's half of the cell at
   the terminal's own background, so a circle avatar has no black corners on a light terminal.
   Kitty sends RGBA (`f=32`). Sixel and iTerm (JPEG) composite onto black.

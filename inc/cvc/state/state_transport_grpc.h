@@ -326,6 +326,21 @@ public:
     return _device_proofs_refused.load();
   }
 
+  // ── Relay byte streams (state_transport::set_stream_relay, docs/roadmap/RELAY_STREAMS.md) ──
+  // As state_transport_ws: each connection's stream frames wait on its stream link for its own
+  // writer thread (started with its first), which writes one at a time under write_mu, and a
+  // relay finds a pid's stream as the inbound gate binds it (its holder). A gRPC Write blocks
+  // while the peer's HTTP/2 window is shut, and there is no send buffer to pace on: a receiver
+  // that grants credit and stops reading holds its writer, and the write watchdog closes its
+  // stream after 3 s, unless it reads again first.
+  void set_stream_relay(std::shared_ptr<relay_streams> streams) override;
+  std::size_t send_stream_frame(relay_stream_frame f) override;
+  void set_on_stream_frame(stream_frame_fn fn) override { _on_stream_frame = std::move(fn); }
+  // A client: the stream bytes queued on its connections and not yet written.
+  std::uint64_t stream_queued_bytes() const;
+  std::uint64_t total_stream_frames_sent() const noexcept { return _stream_sent.load(); }
+  std::uint64_t total_stream_frames_received() const noexcept { return _stream_recv.load(); }
+
   // Diagnostics.
   std::size_t shard_count() const;
   std::size_t connection_count() const;
@@ -410,8 +425,19 @@ public:
   void answer_device_challenge(connection &c, const std::string &nonce,
                                const std::string &relay_node_id);
   void on_device_proof(connection &c, const std::string &public_key, const std::string &signature);
+  // A stream frame from `c` (its reader), and the end of `c`'s streams when its stream ends (its
+  // reader, last: the other ends hear `gone`, and its writer is joined).
+  void on_stream_frame(connection &c, ::cvc::relay_stream_frame &&f);
+  void end_streams(connection &c);
+  void start_stream_writer(connection &c);
 
 private:
+  // The table (under _stream_relay_mu), the live link of the accepted stream holding `pid` (the
+  // table's finder), and `c`'s writer.
+  std::shared_ptr<relay_streams> stream_relay() const;
+  relay_stream_link *stream_link_of(const std::string &pid);
+  void stream_writer(connection &c);
+
   // The read scope's answer for the scoped stream `c` (nothing when it fails or was turned off).
   std::shared_ptr<const state_delivery_filter> scope_for(const connection &c) const;
   // send_message_to / send_message_to_holder.
@@ -478,6 +504,11 @@ private:
 
   media_sink_fn _media_sink; // media_router ingress (relay) OR set_on_media leaf sugar
   pose_snapshot_fn _on_pose_snapshot;
+  mutable std::mutex _stream_relay_mu;
+  std::shared_ptr<relay_streams> _stream_relay; // under _stream_relay_mu
+  stream_frame_fn _on_stream_frame;             // set before connecting
+  std::atomic<std::uint64_t> _stream_sent{0};
+  std::atomic<std::uint64_t> _stream_recv{0};
   std::atomic<std::uint64_t> _poses_sent{0};
   std::atomic<std::uint64_t> _poses_skipped{0};
   std::atomic<std::uint64_t> _poses_recv{0};

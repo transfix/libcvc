@@ -112,6 +112,7 @@ inline bool decode(pb::Frame &in, relay_stream_frame &out) {
     out.stream_id = std::move(*c->mutable_stream_id());
     out.code = decode_code(c->code());
     out.reason = std::move(*c->mutable_reason());
+    out.by_relay = c->by_relay();
     return true;
   }
   default:
@@ -153,6 +154,8 @@ inline void encode(relay_stream_frame &&in, pb::Frame &out) {
     c->set_code(encode_code(in.code));
     if (!in.reason.empty())
       c->set_reason(std::move(in.reason));
+    if (in.by_relay)
+      c->set_by_relay(true);
     break;
   }
   }

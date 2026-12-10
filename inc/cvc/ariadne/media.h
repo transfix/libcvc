@@ -51,15 +51,20 @@ bool is_uri(const std::string &ref);
 bool is_video_uri(const std::string &ref);
 
 // The decoded image `src` as a raster with the box's aspect (`box_w` x `box_h` px, as `fit` and
-// `shape` say), `scale` times the box's size (2: sharp on a HiDPI screen) but no larger than the
-// source's pixels allow. `box_h` <= 0: the image's own aspect at width `box_w` (`fit` unused). RGBA
-// u8. Pure; an empty `src` or box gives an empty image.
+// `shape` say), `scale` times the box's size (the display's pixels per px, raster_scale; at least
+// 1) but no larger than the source's pixels allow. `box_h` <= 0: the image's own aspect at width
+// `box_w` (`fit` unused). RGBA u8. Pure; an empty `src` or box gives an empty image.
 cvc::image fit_image(const cvc::image &src, int box_w, int box_h, Fit fit, Shape shape,
                      double scale = 2.0);
 // The most fit_image scales a `src_w` x `src_h` picture by, on either axis, for that box (1 when it
 // is not downscaled): the picture downscaled by this much first fits to the same raster, from
 // fewer pixels. A browser build has its pictures for a box decoded at that size too.
 double fit_scale(int src_w, int src_h, int box_w, int box_h, Fit fit, double scale = 2.0);
+
+// The scale a picture is fitted at for a display that draws a px across `display_scale` of its
+// pixels (Backend::display_scale): in quarter steps, rounded up, within [1, 2] (a phone's 3x is
+// fitted at 2). Not a number: 1.
+double raster_scale(double display_scale);
 
 // What an image widget shows while its picture loads (`failed` false) or after it failed (true):
 // a flat neutral raster with the box's aspect (a disc for Shape::Circle), so the layout does not
@@ -81,11 +86,20 @@ struct ImageRequest {
   int h = 0;        // <= 0: the image's own aspect at width w
   Fit fit = Fit::Contain;
   Shape shape = Shape::Rect;
+  // The raster is `scale` times the box (fit_image), the display's pixels per px (raster_scale).
+  // Part of the box: a window moved to a screen of another scale fits its pictures again. image:
+  // sets it; a button's icon, an emoji and a backdrop keep 2.
+  double scale = 2.0;
   // The scope of the widget that shows it (the Runtime's prefix there): an http(s) picture is
   // fetched as that scope's principal (net_host_access(app, scope); docs/roadmap/ARIADNE_SHELL.md
   // 4.12), on its allowlist and with its credential, and is not shared with another principal's
   // widget. "" = the launcher's.
   std::string scope;
+  // docs/roadmap/ARIADNE_SHELL.md 4.14: a link the user typed (the shell's main window): an http(s)
+  // picture fetched past the allowlists, with no credential (net_host.h net_user_link_access),
+  // and never shared with a widget's fetch of the same URI. As any other where the host's policy
+  // keeps the user's links to its allowlist, or the network is off.
+  bool user_link = false;
 };
 
 // An animated picture's frames, fitted to the widget's box like ImageView::image (its first).
@@ -133,9 +147,11 @@ using Fetcher =
 // `auth` on anything but http(s), or with no credential store, is an error. A reply that is not 2xx
 // is an error ("http 404"). An http(s) URI is fetched as `scope`'s principal (ImageRequest::scope):
 // its allowlist holds first, and `auth` names one of its credentials. "" = the launcher's.
+// `user_link`: the user typed it (ImageRequest::user_link): an http(s) URI goes past the
+// allowlists, with no credential, where net_user_link_access gives an access.
 FetchResult fetch_bytes(cvc::app &app, const std::string &uri, const std::string &auth,
                         const std::string &base = std::string(),
-                        const std::string &scope = std::string());
+                        const std::string &scope = std::string(), bool user_link = false);
 
 // The Runtime's cache of pictures by URI. Frame-thread API; its jobs run on the app's background
 // pool (or, in a build without threads, a step per pump()).
@@ -189,6 +205,11 @@ public:
 
   // What `req` shows now. Starts the load on first sight; never waits.
   ImageView image(const ImageRequest &req);
+  // What image(req) would show now, without asking for it: no load starts, and the picture isn't
+  // counted as drawn (its idle and keep_seconds run on). Loading for a request never asked. For a
+  // widget far outside its window's view, which keeps its room at the shape the picture has (§5.11
+  // lazy loading).
+  ImageView peek(const ImageRequest &req) const;
   // In a build without threads, run the next waiting step (a fetch, a decode, or a fit), on this
   // thread: the Runtime calls it from drain(), between frames, never inside the walk. A fetch the
   // browser answers later queues its decode as a step, so a feed's pictures decode one a frame,

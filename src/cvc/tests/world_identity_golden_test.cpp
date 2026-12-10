@@ -27,9 +27,10 @@
 //
 // The inputs (a tiny building library and a tiny DEM) are committed beside the goldens and made
 // by tests/data/world_identity_inputs.py. The theme's model assets are catalog entries made here,
-// with no files: placing them reads only their bounds. A build with no model loader (no Assimp:
-// the single-threaded wasm build) cannot read the building library; it checks every other case
-// and says which it left out.
+// with no files: placing them reads only their bounds. The themed case's spec names them as inputs
+// (theme_asset_inputs, WORLD_IDENTITY.md F8), as every host's spec of a themed world does. A build
+// with no model loader (no Assimp: the single-threaded wasm build) cannot read the building
+// library; it checks every other case and says which it left out.
 //
 // A plain main(), not googletest: googletest has no wasm build. Exit codes: 0 when every case it
 // can check matches, 1 on a mismatch or a bad file, 2 on a usage error.
@@ -185,8 +186,8 @@ void add_theme_assets(cvc::app &app) {
   }
 }
 
-world_spec spec_of(const golden_case &c, const std::string &dir) {
-  std::map<std::string, world_input> inputs;
+world_spec spec_of(cvc::app &app, const golden_case &c, const std::string &dir) {
+  std::map<std::string, world_input> inputs = theme_asset_inputs(app, c.p.theme);
   if (c.library)
     inputs[world_input_building_library] = file_input(dir + "/" + kLibrary);
   return world_spec_of(c.p, inputs);
@@ -231,7 +232,7 @@ int record(const std::string &path) {
     if (c.library && !kReadsModels)
       throw std::runtime_error("recording needs a build that reads glb (Assimp): case " + c.name);
     const auto t0 = std::chrono::steady_clock::now();
-    const world_spec s = spec_of(c, dir);
+    const world_spec s = spec_of(app, c, dir);
     const generated_world w = generate_world(app, s);
     const world_digest_result d = world_digest(w);
     // What the world holds, so a reader sees each case makes what its name says (and a case
@@ -303,7 +304,7 @@ int check(const std::string &path) {
       continue;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    const world_spec s = spec_of(c, dir);
+    const world_spec s = spec_of(app, c, dir);
     ++checked;
     bool ok = true;
     if (world_spec_canonical(s) != r.get<std::string>("spec")) {

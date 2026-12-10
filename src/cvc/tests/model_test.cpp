@@ -5,6 +5,8 @@
 // (model::nodes, instances(), placed()): meshes placed and repeated by their
 // nodes, a mirror rewound, and glTF, glb and Collada files read with theirs.
 
+#include "temp_path.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cvc/core/app.h>
@@ -436,12 +438,13 @@ namespace {
 // Returns "" (with a skip flag set) if the PNG could not be written (no image
 // delegate) — the caller GTEST_SKIP()s in that case.
 std::string write_obj_fixture(cvc::app &app, bool &texture_ok) {
-  // A directory per test case: ctest runs the cases as parallel processes, and two cases writing
-  // the same fixture files raced (one read the PNG while the other was rewriting it, "unknown
-  // image type"). The file names inside stay the same, so the .mtl/.obj references do too.
+  // A directory per test case and process: ctest runs the cases as parallel processes, and two
+  // cases writing the same fixture files raced (one read the PNG while the other was rewriting it,
+  // "unknown image type"); two copies of the binary run the same case at once. The file names
+  // inside stay the same, so the .mtl/.obj references do too.
   const ::testing::TestInfo *test = ::testing::UnitTest::GetInstance()->current_test_info();
-  const std::string dir =
-      ::testing::TempDir() + "cvc_model_test_" + (test ? test->name() : "fixture") + "/";
+  const std::string name = test ? test->name() : "fixture";
+  const std::string dir = cvc_test::process_temp_path("cvc_model_test_" + name).string() + "/";
   std::filesystem::create_directories(dir);
   const std::string obj = dir + "cvc_model_test_mesh.obj";
   const std::string mtl = dir + "cvc_model_test_mesh.mtl";
@@ -567,8 +570,8 @@ TEST(ModelTest, ReadGeometryObjFlatten) {
 
 TEST(ModelTest, StlNoUvs) {
   cvc::app app;
-  const std::string dir = ::testing::TempDir();
-  const std::string stl = dir + "cvc_model_test_tri.stl";
+  cvc_test::TempFiles files;
+  const std::string stl = files.add("cvc_model_test_tri.stl").string();
   {
     std::ofstream os(stl.c_str());
     os << "solid cvc\n";
@@ -682,7 +685,8 @@ TEST(ModelNodes, AGltfFilesNodesPlaceItsMeshes) {
 
   // read_geometry (the flattening handler) draws the same, through the default import.
   const ::testing::TestInfo *test = ::testing::UnitTest::GetInstance()->current_test_info();
-  const std::string dir = ::testing::TempDir() + "cvc_model_test_" + test->name() + "/";
+  const std::string dir =
+      cvc_test::process_temp_path(std::string("cvc_model_test_") + test->name()).string() + "/";
   std::filesystem::create_directories(dir);
   const std::string path = dir + "three_nodes.gltf";
   std::ofstream(path, std::ios::binary) << text;

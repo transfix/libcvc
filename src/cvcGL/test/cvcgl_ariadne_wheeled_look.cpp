@@ -34,6 +34,7 @@
 //      is; as its box where neither is.
 // The dynamics need Jolt and YAML (5: and a .glb writer and reader); the pixels skip (rc 0) where
 // nothing rasterises, unless CVC_REQUIRE_RENDER=1. Synthetic meshes only.
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <array>
@@ -789,7 +790,8 @@ void test_default_humvee(const fixture &f) {
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   std::error_code ec;
-  const fixture f = write_fixture(fs::temp_directory_path(ec) / "cvcgl_ariadne_wheeled_look");
+  const cvc_test::TempPath dir("cvcgl_ariadne_wheeled_look");
+  const fixture f = write_fixture(dir);
   test_pose_entity_wheels(f);
   test_poses_from_a_plant();
   test_parts_from_a_package(f);
