@@ -285,8 +285,8 @@ TEST(CallTokenTest, EachClaimsFormIsChecked) {
             cn::call_token_status::refused)
       << "a claim twice";
   EXPECT_EQ(run(claims(-100, 100), 0).status, cn::call_token_status::refused) << "iat before 0";
-  const std::int64_t far = std::int64_t(1) << 40;
-  EXPECT_EQ(run(claims(far - 10, far + 10), far).status, cn::call_token_status::refused)
+  const std::int64_t big = std::int64_t(1) << 40;
+  EXPECT_EQ(run(claims(big - 10, big + 10), big).status, cn::call_token_status::refused)
       << "past 2^40";
   EXPECT_EQ(run(claims(1000, 1300), INT64_MAX).status, cn::call_token_status::expired)
       << "no overflow at the clock's end";

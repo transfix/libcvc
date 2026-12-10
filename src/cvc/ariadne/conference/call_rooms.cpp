@@ -167,7 +167,7 @@ bool call_rooms::join(const state_call_member &m, const std::string &pid, const 
   {
     std::lock_guard<std::mutex> lk(_mu);
     const std::size_t cap =
-        std::min<std::size_t>(static_cast<std::size_t>(std::max(m.max, 1)), _opt.max_members);
+        (std::min)(static_cast<std::size_t>((std::max)(m.max, 1)), _opt.max_members);
     auto it = _rooms.find(m.room);
     const bool made = it == _rooms.end();
     if (!valid_member_pid(pid)) {
