@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <boost/any.hpp>
+#include <boost/date_time/posix_time/posix_time.hpp>
 #include <boost/thread/thread.hpp>
 #include <chrono>
 #include <cmath>
@@ -24,6 +25,7 @@
 #include <cvc/state/state_exec/resource_policy.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/stackless_evaluator.h>
+#include <cvc/state/state_exec/state_inspect.h> // SDK-8
 #include <cvc/state/state_exec/stdlib.h>
 #include <gtest/gtest.h>
 #include <string>
@@ -138,6 +140,215 @@ TEST_F(StateTreeIntrinsicsTest, StateChildrenNonexistent) {
   auto *lst = std::get_if<list_ptr>(&result.v);
   ASSERT_NE(lst, nullptr);
   EXPECT_TRUE((*lst)->empty());
+}
+
+// --- SDK-8: the state inspector's reads and write-back (state_inspect.h) ---------------------
+
+namespace {
+std::vector<std::string> strings_of(const value_t &v) {
+  std::vector<std::string> out;
+  for (const value_t &e : *std::get<list_ptr>(v.v))
+    out.push_back(std::get<std::string>(e.v));
+  return out;
+}
+// The field `key` of the dict `d`, or nil.
+value_t field_of(const value_t &d, const std::string &key) {
+  for (const auto &[k, v] : *std::get<dict_ptr>(d.v))
+    if (k == key)
+      return v;
+  return nil_value();
+}
+} // namespace
+
+TEST_F(StateTreeIntrinsicsTest, StateChildNamesIsOneLevelInNameOrder) {
+  call("state-set", {std::string("lib.b.x"), std::string("1")});
+  call("state-set", {std::string("lib.a"), std::string("2")});
+  call("state-set", {std::string("lib.c.y.z"), std::string("3")});
+  EXPECT_EQ(strings_of(call("state-child-names", {std::string("lib")})),
+            (std::vector<std::string>{"a", "b", "c"}))
+      << "names, not full paths, and no grandchildren";
+  EXPECT_TRUE(strings_of(call("state-child-names", {std::string("no.such")})).empty());
+  EXPECT_TRUE(strings_of(call("state-child-names", {std::string("lib.a")})).empty());
+  // Read as state-get reads: a transparent link lists its target's children.
+  cvc::state &root = cvc::state::instance(app_ctx);
+  root("hole").linkTo("lib", cvc::state::link_mode::transparent);
+  EXPECT_EQ(strings_of(call("state-child-names", {std::string("hole")})),
+            (std::vector<std::string>{"a", "b", "c"}));
+  EXPECT_EQ(strings_of(call("state-child-names", {std::string("hole.c")})),
+            std::vector<std::string>{"y"});
+}
+
+TEST_F(StateTreeIntrinsicsTest, StateInfoDescribesANode) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  root("rig.gain").value(3);
+  root("rig.gain").comment("the gain");
+  root("rig.gain").property("min", "0");
+  root("rig.gain").property("unit", "dB");
+  root("rig.gain.history").value(std::string("x"));
+  root("rig.gain").data(boost::any(std::string("blob")));
+  const value_t info = call("state-info", {std::string(" rig . gain ")});
+  ASSERT_TRUE(std::holds_alternative<dict_ptr>(info.v)) << to_string(info);
+  EXPECT_EQ(std::get<std::string>(field_of(info, "path").v), "rig.gain") << "normalized";
+  EXPECT_EQ(std::get<std::string>(field_of(info, "name").v), "gain");
+  EXPECT_EQ(std::get<std::string>(field_of(info, "value").v), "3");
+  EXPECT_EQ(std::get<std::string>(field_of(info, "type").v), "int") << "a native wrote it typed";
+  EXPECT_EQ(std::get<std::string>(field_of(info, "data_type").v), "std::string");
+  EXPECT_EQ(std::get<std::string>(field_of(info, "comment").v), "the gain");
+  EXPECT_FALSE(std::get<bool>(field_of(info, "read_only").v));
+  EXPECT_FALSE(std::get<bool>(field_of(info, "hidden").v));
+  EXPECT_EQ(std::get<int64_t>(field_of(info, "children").v), 1);
+  const value_t props = field_of(info, "properties");
+  EXPECT_EQ(std::get<std::string>(field_of(props, "min").v), "0");
+  EXPECT_EQ(std::get<std::string>(field_of(props, "unit").v), "dB");
+  EXPECT_GT(std::get<double>(field_of(info, "modified").v), 1.6e9) << "seconds since 1970";
+  EXPECT_GT(std::get<int64_t>(field_of(info, "revision").v), 0);
+  EXPECT_EQ(std::get<std::string>(field_of(info, "link").v), "");
+  EXPECT_TRUE(field_of(info, "expires").is_nil());
+  EXPECT_FALSE(std::get<bool>(field_of(info, "expired").v));
+  // A node never written: no type, never modified. An absent node: nil.
+  root("rig.empty");
+  const value_t empty = call("state-info", {std::string("rig.empty")});
+  EXPECT_EQ(std::get<std::string>(field_of(empty, "type").v), "");
+  EXPECT_EQ(std::get<double>(field_of(empty, "modified").v), 0.0);
+  EXPECT_EQ(std::get<std::string>(field_of(empty, "data_type").v), "");
+  EXPECT_TRUE(call("state-info", {std::string("rig.none")}).is_nil());
+  // The root itself.
+  EXPECT_EQ(std::get<std::string>(field_of(call("state-info", {std::string("")}), "path").v), "");
+}
+
+TEST_F(StateTreeIntrinsicsTest, StateInfoGivesTheLinkAndReadsThroughIt) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  root("real").value(std::string("target value"));
+  root("real.x").value(std::string("7"));
+  root("hole").linkTo("real", cvc::state::link_mode::transparent).setLinkWritable(true);
+  const value_t info = call("state-info", {std::string("hole")});
+  EXPECT_EQ(std::get<std::string>(field_of(info, "link").v), "real");
+  EXPECT_EQ(std::get<std::string>(field_of(info, "link_mode").v), "transparent");
+  EXPECT_TRUE(std::get<bool>(field_of(info, "link_writable").v));
+  EXPECT_EQ(std::get<std::string>(field_of(info, "value").v), "target value") << "read through";
+  EXPECT_EQ(std::get<int64_t>(field_of(info, "children").v), 1);
+  EXPECT_EQ(std::get<std::string>(field_of(info, "name").v), "hole") << "the last hop's name";
+  // A hop through the link to a child: the child, which is no link.
+  const value_t x = call("state-info", {std::string("hole.x")});
+  EXPECT_EQ(std::get<std::string>(field_of(x, "value").v), "7");
+  EXPECT_EQ(std::get<std::string>(field_of(x, "link").v), "");
+  // An opaque link: its own value, and the link named.
+  root("op").value(std::string("own")).linkTo("real", cvc::state::link_mode::opaque);
+  const value_t op = call("state-info", {std::string("op")});
+  EXPECT_EQ(std::get<std::string>(field_of(op, "value").v), "own");
+  EXPECT_EQ(std::get<std::string>(field_of(op, "link_mode").v), "opaque");
+  // Expiry, in seconds since 1970.
+  root("lease").value(std::string("v")).expireAfter(boost::posix_time::seconds(3600));
+  const value_t lease = call("state-info", {std::string("lease")});
+  EXPECT_GT(std::get<double>(field_of(lease, "expires").v),
+            std::get<double>(field_of(lease, "modified").v) + 3000.0);
+  EXPECT_FALSE(std::get<bool>(field_of(lease, "expired").v));
+}
+
+TEST_F(StateTreeIntrinsicsTest, StateSetTypedKeepsTheNodesType) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  root("t.i").value(5);
+  root("t.d").value(0.5);
+  root("t.b").value(true);
+  root("t.u").value(5u);
+  call("state-set", {std::string("t.s"), std::string("text")});
+  const auto set = [&](const char *path, value_t text) {
+    return std::get<std::string>(call("state-set-typed", {std::string(path), text}).v);
+  };
+  EXPECT_EQ(set("t.i", std::string("-42")), "-42");
+  EXPECT_EQ(set("t.i", value_t(int64_t{7})), "7") << "a number is its text";
+  EXPECT_EQ(set("t.d", std::string("2.50")), "2.5") << "shortest form";
+  EXPECT_EQ(set("t.b", std::string("False")), "0");
+  EXPECT_EQ(set("t.b", value_t(true)), "1");
+  EXPECT_EQ(set("t.u", std::string("+9")), "9");
+  EXPECT_EQ(set("t.s", std::string("anything at all")), "anything at all");
+  EXPECT_EQ(root("t.i").valueTypeName(), "int");
+  EXPECT_EQ(root("t.d").valueTypeName(), "double");
+  EXPECT_EQ(root("t.b").valueTypeName(), "bool");
+  EXPECT_EQ(root("t.b").value<bool>(), true) << "the stored 1 reads back as a bool";
+  EXPECT_EQ(root("t.u").valueTypeName(), "unsigned int");
+  EXPECT_EQ(root("t.s").valueTypeName(), "std::string");
+  // A new node: a string, as state-set makes it; with a type, that type.
+  EXPECT_EQ(set("t.new", std::string("x")), "x");
+  EXPECT_EQ(root("t.new").valueTypeName(), "std::string");
+  call("state-set-typed", {std::string("t.n"), std::string("12"), std::string("int")});
+  EXPECT_EQ(root("t.n").valueTypeName(), "int");
+  EXPECT_EQ(root("t.n").value<int>(), 12);
+  // A declared type replaces the one it held.
+  call("state-set-typed", {std::string("t.s"), std::string("1"), std::string("bool")});
+  EXPECT_EQ(root("t.s").valueTypeName(), "bool");
+}
+
+TEST_F(StateTreeIntrinsicsTest, StateSetTypedRefusesWhatIsNotOfTheType) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  root("t.i").value(5);
+  root("t.b").value(true);
+  root("t.u").value(5u);
+  root("t.c").value('c');
+  const auto refuses = [&](std::vector<value_t> args, const std::string &cls,
+                           const std::string &what) {
+    try {
+      call("state-set-typed", args);
+      ADD_FAILURE() << "accepted " << to_string(args[1]);
+    } catch (const dsl_error &e) {
+      EXPECT_EQ(e.class_name(), cls) << e.what();
+      EXPECT_NE(std::string(e.what()).find(what), std::string::npos) << e.what();
+    }
+  };
+  refuses({std::string("t.i"), std::string("4.5")}, "ValueError", "not an integer");
+  refuses({std::string("t.i"), std::string("")}, "ValueError", "not an integer");
+  refuses({std::string("t.i"), std::string("3000000000")}, "ValueError", "out of range for int");
+  refuses({std::string("t.u"), std::string("-1")}, "ValueError", "out of range");
+  refuses({std::string("t.b"), std::string("yes")}, "ValueError", "not a bool");
+  refuses({std::string("t.c"), std::string("ab")}, "ValueError", "not one character");
+  refuses({std::string("t.new"), std::string("x"), std::string("double")}, "ValueError",
+          "not a number");
+  refuses({std::string("t.i"), make_list({value_t(int64_t{1})})}, "TypeError", "scalar");
+  EXPECT_EQ(root("t.i").value(), "5") << "a refused write writes nothing";
+  EXPECT_EQ(root.findDescendant("t.new"), nullptr) << "nor makes the node";
+  root("t.i").readOnly(true);
+  refuses({std::string("t.i"), std::string("6")}, "PermissionError", "read-only");
+  EXPECT_EQ(root("t.i").value(), "5");
+  EXPECT_THROW(call("state-set-typed", {std::string("t.i")}), dsl_error);
+}
+
+TEST(StateInspect, TypedValueText) {
+  EXPECT_EQ(typed_value_text("bool", "TRUE"), "1");
+  EXPECT_EQ(typed_value_text("bool", "0"), "0");
+  EXPECT_EQ(typed_value_text("short", "-32768"), "-32768");
+  EXPECT_THROW(typed_value_text("short", "32768"), std::invalid_argument);
+  EXPECT_EQ(typed_value_text("unsigned short", "65535"), "65535");
+  EXPECT_EQ(typed_value_text("int64", "-9223372036854775808"), "-9223372036854775808");
+  EXPECT_EQ(typed_value_text("uint64", "18446744073709551615"), "18446744073709551615");
+  EXPECT_THROW(typed_value_text("uint64", "18446744073709551616"), std::invalid_argument);
+  EXPECT_THROW(typed_value_text("int", "12abc"), std::invalid_argument);
+  EXPECT_THROW(typed_value_text("int", " 12"), std::invalid_argument);
+  EXPECT_EQ(typed_value_text("float", "1e3"), "1000");
+  EXPECT_EQ(typed_value_text("double", "-0.125"), "-0.125");
+  EXPECT_THROW(typed_value_text("double", "1.2.3"), std::invalid_argument);
+  EXPECT_EQ(typed_value_text("char", "x"), "x");
+  EXPECT_EQ(typed_value_text("std::string", ""), "");
+  EXPECT_EQ(typed_value_text("cvc::bounding_box", "0 0 0 1 1 1"), "0 0 0 1 1 1") << "no rule";
+  EXPECT_EQ(typed_value_text("", "as is"), "as is");
+  // The Itanium codes an unregistered type's typeid gives.
+  EXPECT_EQ(typed_value_text("l", "-3"), "-3");
+  EXPECT_THROW(typed_value_text("i", "x"), std::invalid_argument);
+}
+
+// Two apps' inspectors read and write their own trees (no state outside the app).
+TEST(StateInspect, EachAppHasItsOwnTree) {
+  cvc::app a, b;
+  cvc::state::instance(a)("k").value(1);
+  cvc::state::instance(b)("k").value(std::string("b"));
+  EXPECT_EQ(std::get<std::string>(field_of(state_info(cvc::state::instance(a), "k"), "type").v),
+            "int");
+  EXPECT_EQ(std::get<std::string>(field_of(state_info(cvc::state::instance(b), "k"), "type").v),
+            "std::string");
+  EXPECT_EQ(state_set_typed(cvc::state::instance(a), "k", "2"), "2");
+  EXPECT_THROW(state_set_typed(cvc::state::instance(a), "k", "two"), std::invalid_argument);
+  EXPECT_EQ(state_set_typed(cvc::state::instance(b), "k", "two"), "two");
+  EXPECT_EQ(cvc::state::instance(a)("k").value(), "2");
+  EXPECT_TRUE(state_info(cvc::state::instance(b), "only.a").is_nil());
 }
 
 // --- §7.8.3 read-through: a transparent link node is a "named hole" a read sees through -----
@@ -749,6 +960,30 @@ TEST_F(SchedulerIntrinsicsTest, InspectProcess) {
 TEST_F(SchedulerIntrinsicsTest, InspectNonexistent) {
   auto result = call("inspect", {int64_t(9999)});
   EXPECT_TRUE(result.is_nil());
+}
+
+// SDK-9: ps and inspect give each process's owner tag, which a spawned child keeps; an unowned
+// process's is "".
+TEST_F(SchedulerIntrinsicsTest, PsAndInspectGiveTheOwner) {
+  const auto field = [](const value_t &d, const std::string &key) -> value_t {
+    for (const auto &[k, v] : *std::get<dict_ptr>(d.v))
+      if (k == key)
+        return v;
+    return nil_value();
+  };
+  const int64_t plain = std::get<int64_t>(call("spawn", {std::string("(+ 1 2)")}).v);
+  EXPECT_EQ(std::get<std::string>(field(call("inspect", {plain}), "owner").v), "");
+  proc->owner = "ari#7:ui.doc"; // this caller's owner, which its children keep
+  const int64_t owned =
+      std::get<int64_t>(call("spawn", {std::string("(+ 1 2)"), std::string("kid")}).v);
+  EXPECT_EQ(std::get<std::string>(field(call("inspect", {owned}), "owner").v), "ari#7:ui.doc");
+  // An owned caller lists only its owner's processes (S2-Q8), each with its owner.
+  const value_t rows = call("ps");
+  ASSERT_EQ(std::get<list_ptr>(rows.v)->size(), 1u) << to_string(rows);
+  const value_t row = (*std::get<list_ptr>(rows.v))[0];
+  EXPECT_EQ(std::get<int64_t>(field(row, "pid").v), owned);
+  EXPECT_EQ(std::get<std::string>(field(row, "owner").v), "ari#7:ui.doc");
+  EXPECT_EQ(std::get<std::string>(field(row, "name").v), "kid");
 }
 
 TEST_F(SchedulerIntrinsicsTest, SchedulerStats) {

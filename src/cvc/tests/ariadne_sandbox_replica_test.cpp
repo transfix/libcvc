@@ -16,9 +16,18 @@
 //     a shell-owned key, a delegation, an unlisted type_name, an oversize frame, an oversize value,
 //     a write past the memory cap; a refused write outside the mount gets no value back, one
 //     under it gets the key's value;
+//   - SH17d: a checked buffer (a mesh, a picture) is decoded in the shell and counted in the
+//     mount's data; a forged header, an index out of range, normals not one per vertex and a
+//     buffer that is not inline are refused by name; buffers count against the memory cap;
 //   - a far-future HLC is restamped;
 //   - a write through a granted read-write hole lands, one through a read-only hole does not; a
 //     hole's target change reaches the child;
+//   - 5.4 a link inside the mount is made in the child: a read there sees through it, a write
+//     through it lands where it would in process, and the link itself never comes back; a link
+//     the shell clears, changes or plants again follows by the next pump, and a refused reset's
+//     answer lands no node's own value on its target; a link the child makes of its own reaches
+//     nothing of the shell's, a write below a link that writes through is refused, and a links
+//     message of the child's stops it;
 //   - through the shell (a Runtime): the backlog limit stops the application; a reopened mount's
 //     state arrives, with no key from outside the mount; a click's write is in the shell's copy by
 //     the next frame (N+2 allowed, and recorded); the terminal hosts (FTXUI, tvision) draw what the
@@ -44,11 +53,16 @@
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/core/process.h>
+#include <cvc/geometry/geometry.h>
+#include <cvc/image/image.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
+#include <cvc/state/state_codec_registry.h>
 #include <cvc/state/state_exec/value_cbor.h>
 #include <cvc/state/state_hybrid_time.h>
 #include <cvc/state/state_transport_pipe.h>
+#include <cvc/state/state_volume_codec.h>
+#include <cvc/volume/volume.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -172,6 +186,30 @@ struct Replicated : ::testing::Test {
       return "<no answer>";
     const auto it = t->find(path);
     return it == t->end() ? std::string("<none>") : it->second;
+  }
+  // What a program's read of `path` sees in the child, through links (test.read).
+  std::string child_read(const std::string &path) {
+    const std::optional<se::value_t> got =
+        p->request(dict({{"k", se::value_t("test.read")}, {"path", se::value_t(path)}}), 30.0);
+    if (!got)
+      return "<no answer>";
+    const se::value_t v = ca::sandbox_field(*got, "value");
+    const auto *s = std::get_if<std::string>(&v.v);
+    return s ? *s : std::string("<none>");
+  }
+  // Has the child make a link of its own in its replica (test.link).
+  bool child_link(const std::string &path, const std::string &target, bool writable) {
+    return p->send(dict({{"k", se::value_t("test.link")},
+                         {"path", se::value_t(path)},
+                         {"target", se::value_t(target)},
+                         {"writable", se::value_t(writable)}}));
+  }
+  // A transparent link planted in the shell's tree, as wire_holes plants a nested load:'s hole.
+  cvc::state &plant(const std::string &path, const std::string &target, bool writable) {
+    cvc::state &n = tree()(path);
+    n.linkTo(target, cvc::state::link_mode::transparent);
+    n.setLinkWritable(writable);
+    return n;
   }
   // A mutation as the child would send it, under its own node id.
   cvc::state_pipe_frame from_child(const std::string &path, const std::string &value,
@@ -334,6 +372,144 @@ TEST_F(Replicated, AWritePastTheMemoryCapIsRefused) {
   EXPECT_GE(r->stats().applied, 1u);
 }
 
+// ── SH17d: buffers the child writes, checked before the shell's decoder sees them ──
+
+namespace {
+
+std::vector<unsigned char> encoded(cvc::app &app, const std::string &type, const boost::any &v) {
+  cvc::state_codec_registry reg;
+  cvc::register_volume_geometry_codecs(app, reg);
+  return reg.encode(type, v);
+}
+
+cvc::geometry triangle_mesh(cvc::app &app) {
+  cvc::geometry geo(app);
+  geo.set_geometry_type(cvc::geometry::SURFACE_TRI);
+  geo.points() = {{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}};
+  geo.tris().push_back({{0, 1, 2}});
+  return geo;
+}
+
+cvc::volume cube_volume(cvc::app &app, std::uint64_t side) {
+  cvc::dimension d;
+  d.xdim = d.ydim = d.zdim = side;
+  return cvc::volume(app, d, cvc::UChar);
+}
+
+// The data the shell's tree holds at `path`, without making the node.
+boost::any data_at(cvc::app &app, const std::string &path) {
+  cvc::state *n = cvc::state::instance(app).findDescendant(path);
+  return n ? n->data() : boost::any();
+}
+
+} // namespace
+
+TEST_F(Replicated, ACheckedBufferIsDecodedInTheShell) {
+  open();
+  auto send_data = [&](const std::string &path, const std::string &type, const boost::any &v) {
+    cvc::state_pipe_frame f = from_child(path, "", cvc::state_mutation_op::set_data);
+    f.mutation.type_name = type;
+    f.mutation.payload = cvc::state_payload::inline_data(encoded(app, type, v));
+    return child_sends(*p, f);
+  };
+  ASSERT_TRUE(send_data("apps.x.mesh", "cvc::geometry", boost::any(triangle_mesh(app))));
+  ASSERT_TRUE(until([&] { return !data_at(app, "apps.x.mesh").empty(); })) << refusals();
+  const cvc::geometry geo = boost::any_cast<cvc::geometry>(data_at(app, "apps.x.mesh"));
+  EXPECT_EQ(geo.num_points(), 3u);
+  EXPECT_EQ(geo.num_tris(), 1u);
+  EXPECT_EQ(&geo.ctx(), &app);
+  EXPECT_EQ(r->gate().data_bytes(), 3u * 24 + 24);
+
+  cvc::image picture(2, 2, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+  ASSERT_TRUE(send_data("apps.x.picture", "cvc::image", boost::any(picture)));
+  ASSERT_TRUE(until([&] { return !data_at(app, "apps.x.picture").empty(); })) << refusals();
+  EXPECT_EQ(boost::any_cast<cvc::image>(data_at(app, "apps.x.picture")).width(), 2);
+  EXPECT_EQ(tree()("apps.x.picture").dataTypeName(), "cvc::image");
+  EXPECT_EQ(r->gate().data_bytes(), 3u * 24 + 24 + 2 * 2 * 4);
+  EXPECT_EQ(r->stats().refused, 0u) << refusals();
+
+  // A delete takes its data out of the mount's account.
+  ASSERT_TRUE(
+      child_sends(*p, from_child("apps.x.mesh", "", cvc::state_mutation_op::delete_subtree)));
+  ASSERT_TRUE(until([&] { return r->gate().data_bytes() == 2u * 2 * 4; })) << refusals();
+}
+
+TEST_F(Replicated, AForgedBufferIsRefusedByName) {
+  open();
+  auto send_bytes = [&](const std::string &path, const std::string &type,
+                        const std::vector<unsigned char> &bytes) {
+    cvc::state_pipe_frame f = from_child(path, "", cvc::state_mutation_op::set_data);
+    f.mutation.type_name = type;
+    f.mutation.payload = cvc::state_payload::inline_data(bytes);
+    return child_sends(*p, f);
+  };
+  // 100 bytes whose header claims 2^40 points.
+  std::vector<unsigned char> forged = encoded(app, "cvc::geometry", boost::any(cvc::geometry(app)));
+  forged.resize(100, 0);
+  for (int i = 0; i < 8; ++i)
+    forged[8 + i] = static_cast<unsigned char>((std::uint64_t{1} << 40) >> (8 * i));
+  ASSERT_TRUE(send_bytes("apps.x.forged", "cvc::geometry", forged));
+  // An index past the vertices, and normals that are not one per vertex.
+  cvc::geometry bad_index = triangle_mesh(app);
+  bad_index.tris()[0][1] = 9;
+  ASSERT_TRUE(send_bytes("apps.x.index", "cvc::geometry",
+                         encoded(app, "cvc::geometry", boost::any(bad_index))));
+  cvc::geometry two_normals = triangle_mesh(app);
+  two_normals.normals() = {{{0, 0, 1}}, {{0, 0, 1}}};
+  ASSERT_TRUE(send_bytes("apps.x.normals", "cvc::geometry",
+                         encoded(app, "cvc::geometry", boost::any(two_normals))));
+  // A buffer that is not inline: the shell does not fetch for the child.
+  cvc::state_pipe_frame blob = from_child("apps.x.blob", "", cvc::state_mutation_op::set_data);
+  blob.mutation.type_name = "cvc::volume";
+  blob.mutation.payload =
+      cvc::state_payload::blob_ref({"sha256:00", std::uint64_t{1} << 30, "cvc.volume.v1"});
+  ASSERT_TRUE(child_sends(*p, blob));
+  ASSERT_TRUE(until([&] { return r->stats().refused == 4; })) << refusals();
+  EXPECT_EQ(refused("data of type 'cvc::geometry' (a header that claims more than its bytes hold "
+                    "(1099511627776 points in 28 bytes))"),
+            1u)
+      << refusals();
+  EXPECT_EQ(refused("data of type 'cvc::geometry' (an index out of range (triangle 0 names vertex "
+                    "9 of 3))"),
+            1u)
+      << refusals();
+  EXPECT_EQ(refused("data of type 'cvc::geometry' (normals that are not one per vertex (2 for 3))"),
+            1u)
+      << refusals();
+  EXPECT_EQ(refused("data of type 'cvc::volume' that is not inline"), 1u) << refusals();
+  for (const char *path : {"apps.x.forged", "apps.x.index", "apps.x.normals", "apps.x.blob"})
+    EXPECT_TRUE(data_at(app, path).empty()) << path;
+  EXPECT_EQ(r->gate().data_bytes(), 0u);
+  EXPECT_EQ(p->state(), ca::SandboxState::running) << "a buffer is refused, not the process";
+}
+
+// The data the child put under its mount counts against its memory cap: a second 13.8 KB volume
+// does not fit in 16 KiB, one that replaces the first does.
+TEST_F(Replicated, BuffersCountAgainstTheMemoryCap) {
+  open();
+  r->set_memory_cap(16 * 1024);
+  const std::vector<unsigned char> vol =
+      encoded(app, "cvc::volume", boost::any(cube_volume(app, 24)));
+  auto send_vol = [&](const std::string &path) {
+    cvc::state_pipe_frame f = from_child(path, "", cvc::state_mutation_op::set_data);
+    f.mutation.type_name = "cvc::volume";
+    f.mutation.payload = cvc::state_payload::inline_data(vol);
+    return child_sends(*p, f);
+  };
+  ASSERT_TRUE(send_vol("apps.x.first"));
+  ASSERT_TRUE(until([&] { return !data_at(app, "apps.x.first").empty(); })) << refusals();
+  EXPECT_EQ(r->gate().data_bytes(), 24u * 24 * 24 + 7); // its voxels and "No Name"
+  ASSERT_TRUE(send_vol("apps.x.second"));
+  ASSERT_TRUE(until([&] { return refused("a write past its memory cap (16 KiB)") == 1; }))
+      << refusals();
+  EXPECT_TRUE(data_at(app, "apps.x.second").empty());
+  const std::uint64_t applied = r->stats().applied;
+  ASSERT_TRUE(send_vol("apps.x.first"));
+  ASSERT_TRUE(until([&] { return r->stats().applied > applied; })) << refusals();
+  EXPECT_EQ(refused("a write past its memory cap (16 KiB)"), 1u) << refusals();
+  EXPECT_EQ(r->gate().data_bytes(), 24u * 24 * 24 + 7);
+}
+
 TEST_F(Replicated, AFarFutureHlcIsRestamped) {
   open();
   const std::uint64_t now_ms =
@@ -383,6 +559,225 @@ TEST_F(Replicated, HolesTakeWhatTheirGrantAllowsAndTheirTargetsReachTheChild) {
   ASSERT_TRUE(until([&] { return r->stats().refused == 3; })) << refusals();
   EXPECT_EQ(refused("a key below a settings hole"), 1u) << refusals();
   EXPECT_EQ(refused("a delete that takes a settings hole with it"), 1u) << refusals();
+}
+
+// 5.4 the links inside the mount (a nested load:'s holes) are made in the child's replica: a read
+// there sees through them, a write through one lands where it would in process (a read-write
+// link's on its target, a read-only one's on its own node), and the link itself never comes back.
+// A link to outside the mount crosses as its node's own value, as before.
+TEST_F(Replicated, ALinkInsideTheMountIsMadeInTheProcess) {
+  tree()("secret.key").value("s3cret");
+  tree()("apps.x.counter").value("1");
+  tree()("apps.x.settings.color").value("red");
+  tree()("apps.x.inner.cfg").value("own");
+  tree()("apps.x.inner.door").value("closed");
+  plant("apps.x.inner.count", "apps.x.counter", true);
+  plant("apps.x.inner.cfg", "apps.x.settings", false);
+  plant("apps.x.inner.door", "secret.key", true);
+  r = std::make_unique<ca::SandboxReplica>(app, p, root);
+  r->set_links({"apps.x.inner.count", "apps.x.inner.cfg", "apps.x.inner.door"});
+  ASSERT_TRUE(r->open());
+  step();
+  ASSERT_EQ(r->links().size(), 2u) << "not the link to outside its mount";
+  EXPECT_EQ(child_read("apps.x.inner.count"), "1");
+  EXPECT_EQ(child_read("apps.x.inner.cfg.color"), "red");
+  EXPECT_EQ(child_read("apps.x.inner.door"), "closed") << "its node's own value";
+  EXPECT_EQ(child("apps.x.inner.cfg"), "own") << "a link node's own value, from the snapshot";
+  // The shell's write to a target reaches a read through the link.
+  tree()("apps.x.counter").value("7");
+  ASSERT_TRUE(until([&] { return child_read("apps.x.inner.count") == "7"; }));
+  EXPECT_EQ(r->stats().applied, 0u) << "nothing came back for the links";
+  // Through the read-write link: on its target, in both trees.
+  ASSERT_TRUE(child_write(*p, "apps.x.inner.count", "8"));
+  ASSERT_TRUE(until([&] { return val(app, "apps.x.counter") == "8"; })) << refusals();
+  EXPECT_EQ(child("apps.x.counter"), "8");
+  // Through the read-only one: on its node, its own value and its own children, as in process.
+  ASSERT_TRUE(child_write(*p, "apps.x.inner.cfg", "mine"));
+  ASSERT_TRUE(child_write(*p, "apps.x.inner.cfg.color", "blue"));
+  ASSERT_TRUE(until([&] { return val(app, "apps.x.inner.cfg.color") == "blue"; })) << refusals();
+  EXPECT_EQ(val(app, "apps.x.inner.cfg"), "mine");
+  EXPECT_EQ(val(app, "apps.x.settings.color"), "red") << "its target is never written";
+  EXPECT_EQ(child_read("apps.x.inner.cfg.color"), "red") << "a read still sees through it";
+  EXPECT_EQ(r->stats().refused, 0u) << refusals();
+  cvc::state *count = tree().findDescendant("apps.x.inner.count");
+  ASSERT_TRUE(count && count->isLink());
+  EXPECT_EQ(count->linkTarget(), "apps.x.counter");
+  EXPECT_EQ(val(app, "secret.key"), "s3cret");
+}
+
+// 5.4 a link the shell clears, changes or plants again (a reload's reconcile) is so in the child by
+// the next pump; a cleared node's own value follows it. A refused reset of the mount is answered
+// with the subtree, and then the links again, and no node's own value lands on a target there.
+TEST_F(Replicated, ALinkClearedChangedOrPlantedAgainFollowsInTheProcess) {
+  tree()("apps.x.a").value("A");
+  tree()("apps.x.b").value("B");
+  tree()("apps.x.inner.h").value("own");
+  cvc::state &h = plant("apps.x.inner.h", "apps.x.a", true);
+  r = std::make_unique<ca::SandboxReplica>(app, p, root);
+  r->set_links({"apps.x.inner.h"});
+  ASSERT_TRUE(r->open());
+  step();
+  EXPECT_EQ(child_read("apps.x.inner.h"), "A");
+  h.linkTo("apps.x.b", cvc::state::link_mode::transparent);
+  ASSERT_TRUE(until([&] { return child_read("apps.x.inner.h") == "B"; }));
+  h.clearLink();
+  ASSERT_TRUE(until([&] { return child_read("apps.x.inner.h") == "own"; }))
+      << "plain again, with its own value";
+  EXPECT_TRUE(r->links().empty());
+  plant("apps.x.inner.h", "apps.x.a", true);
+  ASSERT_TRUE(until([&] { return child_read("apps.x.inner.h") == "A"; }));
+  ASSERT_TRUE(child_sends(*p, from_child("apps.x", "", cvc::state_mutation_op::reset_node)));
+  ASSERT_TRUE(until([&] { return refused("a reset of its mount's root") == 1; })) << refusals();
+  step();
+  EXPECT_EQ(child("apps.x.a"), "A") << "the link node's own value did not land on its target";
+  EXPECT_EQ(child("apps.x.b"), "B");
+  EXPECT_EQ(child_read("apps.x.inner.h"), "A");
+  EXPECT_EQ(val(app, "apps.x.a"), "A");
+}
+
+// 5.4 the child holds the links the shell sent and no other. A link it makes of its own reaches
+// nothing of the shell's: a read through one sees its own tree, never the shell's; a write through
+// one is judged where it lands (outside the mount it never crosses; on a key the shell owns it is
+// refused and answered). A write below a link that writes through is refused (the child writes
+// where it leads), and a links message of the child's own stops it.
+TEST_F(Replicated, ALinkTheChildMakesOfItsOwnIsRefused) {
+  tree()("secret.key").value("s3cret");
+  tree()("apps.x.args").value("a b");
+  tree()("apps.x.counter").value("1");
+  plant("apps.x.inner.count", "apps.x.counter", true);
+  r = std::make_unique<ca::SandboxReplica>(app, p, root);
+  r->set_links({"apps.x.inner.count"});
+  ASSERT_TRUE(r->open());
+  step();
+  // To outside its mount: its own tree there, never the shell's; and nothing crosses.
+  ASSERT_TRUE(child_write(*p, "secret.key", "its own"));
+  ASSERT_TRUE(child_link("apps.x.peek", "secret.key", true));
+  EXPECT_EQ(child_read("apps.x.peek"), "its own");
+  ASSERT_TRUE(child_write(*p, "apps.x.peek", "pwned"));
+  ASSERT_TRUE(child_write(*p, "apps.x.sync", "1"));
+  ASSERT_TRUE(until([&] { return val(app, "apps.x.sync") == "1"; })) << refusals();
+  EXPECT_EQ(val(app, "secret.key"), "s3cret");
+  EXPECT_EQ(tree().findDescendant("apps.x.peek"), nullptr) << "its link never reached the shell";
+  EXPECT_EQ(r->stats().refused, 0u) << refusals();
+  // Inside it, to a key the shell owns: the write lands there, and is refused and answered.
+  ASSERT_TRUE(child_link("apps.x.own", "apps.x.args", true));
+  ASSERT_TRUE(child_write(*p, "apps.x.own", "evil"));
+  ASSERT_TRUE(until([&] { return refused("a key the shell owns (args)") == 1; })) << refusals();
+  ASSERT_TRUE(until([&] { return child("apps.x.args") == "a b"; })) << "answered";
+  EXPECT_EQ(val(app, "apps.x.args"), "a b");
+  // Below the read-write link the shell gave it.
+  ASSERT_TRUE(child_write(*p, "apps.x.inner.count.x", "1"));
+  ASSERT_TRUE(until([&] { return refused("a write below a link (apps.x.inner.count)") == 1; }))
+      << refusals();
+  // A link record of its own.
+  cvc::state_pipe_frame f;
+  f.kind = 3; // Message
+  f.message.cluster_id = ca::kSandboxCluster;
+  f.message.origin_node_id = p->node_id();
+  f.message.path = std::string(cvc::state_transport_pipe::kControlPrefix) + "links";
+  f.message.bytes = ca::encode_sandbox_control(
+      ca::encode_sandbox_links({{"apps.x.inner.count", "secret.key", true, true}}, {}));
+  ASSERT_TRUE(child_sends(*p, f));
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_TRUE(contains(p->reason(), "a control message the shell does not take (links)"))
+      << p->reason();
+  EXPECT_EQ(val(app, "secret.key"), "s3cret");
+  EXPECT_EQ(tree().findDescendant("apps.x.inner.count")->linkTarget(), "apps.x.counter");
+}
+
+// 5.4 the child's side alone: what a links message makes, outside its shard's journal; a message
+// naming anything outside its mount changes nothing.
+TEST(SandboxLinks, TheChildMakesThemOutsideItsJournalAndOnlyInsideItsMount) {
+  cvc::app app;
+  cvc::state_cluster_shard shard(app, ca::kSandboxCluster, "sandbox_1", "apps.x");
+  shard.attach();
+  cvc::state &tree = cvc::state::instance(app);
+  tree("apps.x.a").value("A");
+  shard.drain_local();
+  std::string why;
+  ASSERT_TRUE(ca::apply_sandbox_links(
+      app, shard, "apps.x",
+      ca::encode_sandbox_links(
+          {{"apps.x.in.h", "apps.x.a", true, true}, {"apps.x.in.ro", "apps.x.a", false, true}}, {}),
+      why))
+      << why;
+  cvc::state *h = tree.findDescendant("apps.x.in.h");
+  ASSERT_TRUE(h && h->isLink());
+  EXPECT_TRUE(h->linkWritable());
+  EXPECT_EQ(h->resolvedValue(), "A");
+  EXPECT_FALSE(tree.findDescendant("apps.x.in.ro")->linkWritable());
+  EXPECT_TRUE(shard.drain_local().empty()) << "nothing journaled for a link";
+  ASSERT_TRUE(ca::apply_sandbox_links(app, shard, "apps.x",
+                                      ca::encode_sandbox_links({}, {"apps.x.in.h"}), why))
+      << why;
+  EXPECT_FALSE(h->isLink());
+  EXPECT_TRUE(shard.drain_local().empty());
+  for (const ca::SandboxLink &bad : {ca::SandboxLink{"apps.x.in.z", "secret.key", true, true},
+                                     ca::SandboxLink{"apps.y.z", "apps.x.a", true, true},
+                                     ca::SandboxLink{"apps.x", "apps.x.a", true, true},
+                                     ca::SandboxLink{"apps.x..z", "apps.x.a", true, true}}) {
+    why.clear();
+    EXPECT_FALSE(ca::apply_sandbox_links(
+        app, shard, "apps.x",
+        ca::encode_sandbox_links({{"apps.x.in.ok", "apps.x.a", true, true}, bad}, {}), why))
+        << bad.path << " -> " << bad.target;
+    EXPECT_FALSE(why.empty());
+    EXPECT_EQ(tree.findDescendant("apps.x.in.ok"), nullptr) << "nothing of it was made";
+  }
+  EXPECT_FALSE(ca::apply_sandbox_links(app, shard, "apps.x",
+                                       ca::encode_sandbox_links({}, {"secret.key"}), why));
+  EXPECT_FALSE(ca::apply_sandbox_links(app, shard, "apps.x", se::value_t("links"), why));
+}
+
+// 5.4 the gate judges a write on or below a link node by where it lands, as in process: through a
+// writable transparent link on its target, through any other on the link node itself.
+TEST(MountWriteGateLinks, AWriteIsJudgedWhereItLands) {
+  cvc::app app;
+  cvc::state &tree = cvc::state::instance(app);
+  tree("secret.key").value("s3cret");
+  tree("apps.x.counter").value("1");
+  tree("apps.x.settings.color").value("red");
+  const auto plant = [&](const std::string &path, const std::string &target, bool writable) {
+    cvc::state &n = tree(path);
+    n.linkTo(target, cvc::state::link_mode::transparent);
+    n.setLinkWritable(writable);
+  };
+  plant("apps.x.in.count", "apps.x.counter", true);
+  plant("apps.x.in.cfg", "apps.x.settings", false);
+  plant("apps.x.in.door", "secret.key", true);
+  plant("apps.x.in.ro_out", "secret.key", false); // a data link's shape: to outside, read-only
+  ca::MountWriteGate gate("apps.x");
+  const auto check = [&](const std::string &path,
+                         cvc::state_mutation_op op = cvc::state_mutation_op::set_value) {
+    cvc::state_mutation m;
+    m.path = path;
+    m.op = op;
+    m.string_value = "v";
+    return gate.check_apply(app, m);
+  };
+  EXPECT_EQ(check("apps.x.in.count"), "");
+  EXPECT_EQ(check("apps.x.in.count.below"), "a write below a link (apps.x.in.count)");
+  EXPECT_EQ(check("apps.x.in.cfg"), "") << "on its own value";
+  EXPECT_EQ(check("apps.x.in.cfg.color"), "") << "on its own child";
+  EXPECT_EQ(check("apps.x.in.ro_out"), "") << "on its own value; its target is never written";
+  EXPECT_EQ(check("apps.x.in.ro_out.x"), "");
+  EXPECT_EQ(check("apps.x.in.door"),
+            "a write through a link to outside its mount (apps.x.in.door -> secret.key)");
+  EXPECT_EQ(check("apps.x.in.door.x"), "a write below a link (apps.x.in.door)");
+  // A link inside the mount may go, as in process; one to outside may not, nor what holds one.
+  EXPECT_EQ(check("apps.x.in.count", cvc::state_mutation_op::delete_subtree), "");
+  EXPECT_EQ(check("apps.x.in.cfg", cvc::state_mutation_op::reset_node), "");
+  EXPECT_EQ(check("apps.x.in.door", cvc::state_mutation_op::delete_subtree),
+            "a delete on a link (apps.x.in.door)");
+  EXPECT_TRUE(contains(check("apps.x.in", cvc::state_mutation_op::delete_subtree),
+                       "a delete that takes a link to outside its mount (apps.x.in."));
+  // ... searched under a link node's own children too.
+  plant("apps.x.box.inner", "apps.x.counter", false);
+  plant("apps.x.box.inner.deep", "secret.key", false);
+  EXPECT_EQ(check("apps.x.box", cvc::state_mutation_op::delete_subtree),
+            "a delete that takes a link to outside its mount (apps.x.box.inner.deep)");
+  EXPECT_EQ(check("apps.x.in.count", cvc::state_mutation_op::touch),
+            "a touch on a link (apps.x.in.count)");
 }
 
 // ── Through the shell: a Runtime with the shell's own document and an application in a process ──

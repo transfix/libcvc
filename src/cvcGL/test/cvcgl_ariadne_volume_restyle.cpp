@@ -21,6 +21,7 @@
 //     own camera in a view from another camera: its pixels are those the main view draws from
 //     that camera, not the main camera's.
 // Skips (rc 0) where nothing rasterises, unless CVC_REQUIRE_RENDER=1.
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <algorithm>
@@ -330,7 +331,7 @@ std::pair<vtkMTimeType, const void *> upload_of(vtkSmartVolumeMapper *m) {
 
 int main() {
   const bool require = std::getenv("CVC_REQUIRE_RENDER") != nullptr;
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_volume_restyle";
+  const cvc_test::TempPath dir("cvcgl_ariadne_volume_restyle");
   fs::create_directories(dir);
 
   cvc::app app;

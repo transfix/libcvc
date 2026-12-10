@@ -428,6 +428,11 @@ windows:
         children:
           - input_text: Picture (a file or a link)
             bind: shell.settings.main_window.image.src
+          # Why it does not show (ariadne.main_window.status and .error): not found, the network
+          # off, not a picture.
+          - text: "The picture could not be shown"
+            bind: ariadne.main_window.error
+            visible_when: '(= (state-get "ariadne.main_window.status") "failed")'
           - combo: Fit
             bind: shell.settings.main_window.image.fit
             options: [Fill, Fit, Stretch, Tile, Centre]
@@ -438,6 +443,9 @@ windows:
         children:
           - input_text: Video (a file or a link)
             bind: shell.settings.main_window.video.src
+          - text: "The video could not be shown"
+            bind: ariadne.main_window.error
+            visible_when: '(= (state-get "ariadne.main_window.status") "failed")'
           - combo: Fit
             bind: shell.settings.main_window.video.fit
             options: [Fill, Fit, Stretch, Tile, Centre]

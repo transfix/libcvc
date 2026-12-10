@@ -1,16 +1,24 @@
 /*
   Copyright 2026 The University of Texas at Austin
-  Tests for cvc::volume and cvc::geometry codec registration.
+  Tests for the cvc::volume, cvc::geometry and cvc::image codecs, and the checks that run before
+  they decode (check_buffer).
 */
 
 #include <boost/any.hpp>
+#include <cstring>
 #include <cvc/core/app.h>
 #include <cvc/geometry/geometry.h>
+#include <cvc/image/image.h>
 #include <cvc/state/state_codec_registry.h>
 #include <cvc/state/state_volume_codec.h>
 #include <cvc/volume/volume.h>
 #include <gtest/gtest.h>
+#include <limits>
+#include <new>
+#include <stdexcept>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace cvc;
@@ -249,4 +257,263 @@ TEST(VolumeCodecApps, DecodedObjectsBelongToTheRegisteringApp) {
     t.join();
   for (int i = 0; i < kApps; ++i)
     EXPECT_TRUE(ok[i]) << "app " << i;
+}
+
+// ---- the image codec ----
+
+TEST_F(VolumeCodecTest, ImageCodec) {
+  EXPECT_TRUE(reg.has("cvc::image"));
+  EXPECT_EQ(reg.codec_id_for("cvc::image"), "cvc.image.v1");
+
+  image rgba(3, 2, image::pixel_format::RGBA, image::data_type::u8);
+  unsigned char *px = rgba.data();
+  for (std::size_t i = 0; i < rgba.size_bytes(); ++i)
+    px[i] = static_cast<unsigned char>(i * 7);
+  const auto bytes = reg.encode("cvc::image", boost::any(rgba));
+  EXPECT_EQ(bytes.size(), 20u + 3 * 2 * 4);
+  const image back = boost::any_cast<image>(reg.decode("cvc::image", bytes));
+  ASSERT_EQ(back.width(), 3);
+  ASSERT_EQ(back.height(), 2);
+  EXPECT_EQ(back.format(), image::pixel_format::RGBA);
+  EXPECT_EQ(back.type(), image::data_type::u8);
+  ASSERT_EQ(back.size_bytes(), rgba.size_bytes());
+  EXPECT_EQ(0, std::memcmp(back.data(), rgba.data(), rgba.size_bytes()));
+
+  image gray(5, 1, image::pixel_format::GRAY, image::data_type::f32);
+  const image g =
+      boost::any_cast<image>(reg.decode("cvc::image", reg.encode("cvc::image", boost::any(gray))));
+  EXPECT_EQ(g.width(), 5);
+  EXPECT_EQ(g.type(), image::data_type::f32);
+  EXPECT_EQ(g.size_bytes(), 5u * 4);
+
+  EXPECT_TRUE(boost::any_cast<image>(
+                  reg.decode("cvc::image", reg.encode("cvc::image", boost::any(image()))))
+                  .empty());
+}
+
+// ---- buffer checks (SH17d: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6) ----
+
+namespace {
+
+// The u64 or u32 at `at`, little-endian as the codecs write them.
+void put_u64(std::vector<unsigned char> &b, std::size_t at, std::uint64_t v) {
+  for (int i = 0; i < 8; ++i)
+    b[at + i] = static_cast<unsigned char>(v >> (8 * i));
+}
+
+void put_u32(std::vector<unsigned char> &b, std::size_t at, std::uint32_t v) {
+  for (int i = 0; i < 4; ++i)
+    b[at + i] = static_cast<unsigned char>(v >> (8 * i));
+}
+
+// A mesh's counts sit after its magic and type: points at 8, normals 16, colours 24, triangles 32.
+constexpr std::size_t kPointsAt = 8;
+constexpr std::size_t kMeshBody = 72; // the first vertex
+
+geometry triangle(app &ctx) {
+  geometry geo(ctx);
+  geo.set_geometry_type(geometry::SURFACE_TRI);
+  geo.points() = {{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}};
+  geo.tris().push_back({{0, 1, 2}});
+  return geo;
+}
+
+volume small_volume(app &ctx) {
+  dimension d;
+  d.xdim = d.ydim = d.zdim = 4;
+  volume vol(ctx, d, UChar);
+  vol.desc("four");
+  return vol;
+}
+
+buffer_check sandboxed(const std::string &type, const std::vector<unsigned char> &b) {
+  return check_buffer(type, b.data(), b.size(), sandbox_buffer_caps());
+}
+
+buffer_check lenient(const std::string &type, const std::vector<unsigned char> &b) {
+  return check_buffer(type, b.data(), b.size());
+}
+
+// What decoding `b` throws, or "" when it decodes. A refusal is a runtime_error naming why; a
+// bad_alloc (a header believed) fails the test instead of passing as a refusal.
+std::string decode_error(const state_codec_registry &reg, const std::string &type,
+                         const std::vector<unsigned char> &b) {
+  try {
+    (void)reg.decode(type, b);
+  } catch (const std::bad_alloc &) {
+    ADD_FAILURE() << type << ": decoding allocated what its header claimed";
+    return "bad_alloc";
+  } catch (const std::runtime_error &e) {
+    return e.what();
+  }
+  return "";
+}
+
+} // namespace
+
+TEST_F(VolumeCodecTest, ChecksAdmitWhatTheCodecsWrite) {
+  const auto vol = reg.encode("cvc::volume", boost::any(small_volume(ctx)));
+  const buffer_check v = sandboxed("cvc::volume", vol);
+  EXPECT_EQ(v.refusal, "");
+  EXPECT_EQ(v.bytes, 64u + 4); // the voxels and the description
+
+  const auto mesh = reg.encode("cvc::geometry", boost::any(triangle(ctx)));
+  const buffer_check m = sandboxed("cvc::geometry", mesh);
+  EXPECT_EQ(m.refusal, "");
+  EXPECT_EQ(m.bytes, 3u * 24 + 24);
+
+  image rgb(2, 2, image::pixel_format::RGB, image::data_type::u16);
+  const auto pic = reg.encode("cvc::image", boost::any(rgb));
+  const buffer_check p = sandboxed("cvc::image", pic);
+  EXPECT_EQ(p.refusal, "");
+  EXPECT_EQ(p.bytes, 2u * 2 * 3 * 2);
+
+  EXPECT_TRUE(has_buffer_check("cvc::geometry"));
+  EXPECT_FALSE(has_buffer_check("cvc.geometry.v1")); // checks go by type name, not codec id
+  EXPECT_EQ(lenient("cvc::state", mesh).refusal, "no check for data of type 'cvc::state'");
+}
+
+// A 100-byte mesh whose header claims 2^40 points is refused by its check, and its decoder throws
+// the same refusal without sizing an array.
+TEST_F(VolumeCodecTest, AHeaderThatClaimsMoreThanItsBytesIsRefused) {
+  std::vector<unsigned char> mesh = reg.encode("cvc::geometry", boost::any(geometry(ctx)));
+  ASSERT_EQ(mesh.size(), kMeshBody);
+  mesh.resize(100, 0);
+  put_u64(mesh, kPointsAt, std::uint64_t{1} << 40);
+  const std::string why = "a header that claims more than its bytes hold (1099511627776 points in "
+                          "28 bytes)";
+  EXPECT_EQ(lenient("cvc::geometry", mesh).refusal, why);
+  EXPECT_EQ(sandboxed("cvc::geometry", mesh).refusal, why);
+  EXPECT_EQ(decode_error(reg, "cvc::geometry", mesh), "decode_geometry: " + why);
+
+  // A volume whose dimensions multiply past 2^64, and one whose voxels need more than are there.
+  std::vector<unsigned char> vol = reg.encode("cvc::volume", boost::any(small_volume(ctx)));
+  for (const std::size_t at : {4u, 12u, 20u})
+    put_u64(vol, at, std::uint64_t{1} << 32);
+  EXPECT_NE(lenient("cvc::volume", vol).refusal.find("claims more than its bytes hold"),
+            std::string::npos);
+  EXPECT_NE(decode_error(reg, "cvc::volume", vol).find("decode_volume: a header that claims"),
+            std::string::npos);
+  put_u64(vol, 4, 5);
+  put_u64(vol, 12, 4);
+  put_u64(vol, 20, 4);
+  EXPECT_EQ(lenient("cvc::volume", vol).refusal,
+            "a header that claims more than its bytes hold (5 x 4 x 4 voxels of 1 bytes in 64)");
+
+  // A picture 60000 x 60000 in no bytes at all, checked without caps.
+  std::vector<unsigned char> pic = reg.encode("cvc::image", boost::any(image()));
+  put_u32(pic, 12, 60000);
+  put_u32(pic, 16, 60000);
+  EXPECT_EQ(lenient("cvc::image", pic).refusal,
+            "a header that claims more than its bytes hold (60000 x 60000 pixels in 0 bytes)");
+  EXPECT_NE(decode_error(reg, "cvc::image", pic), "");
+}
+
+// Every prefix of a buffer the codecs wrote is refused, and so is a wrong magic.
+TEST_F(VolumeCodecTest, TruncatedBuffersAreRefused) {
+  image rgba(2, 3, image::pixel_format::RGBA, image::data_type::u8);
+  const std::pair<std::string, std::vector<unsigned char>> whole[] = {
+      {"cvc::volume", reg.encode("cvc::volume", boost::any(small_volume(ctx)))},
+      {"cvc::geometry", reg.encode("cvc::geometry", boost::any(triangle(ctx)))},
+      {"cvc::image", reg.encode("cvc::image", boost::any(rgba))},
+  };
+  for (const auto &[type, bytes] : whole) {
+    for (std::size_t n = 0; n < bytes.size(); ++n) {
+      const std::vector<unsigned char> part(bytes.begin(), bytes.begin() + n);
+      EXPECT_NE(lenient(type, part).refusal, "") << type << " cut to " << n;
+      EXPECT_NE(decode_error(reg, type, part), "") << type << " cut to " << n;
+    }
+    std::vector<unsigned char> wrong = bytes;
+    wrong[0] = 'X';
+    EXPECT_NE(lenient(type, wrong).refusal.find("(its magic)"), std::string::npos) << type;
+  }
+}
+
+TEST_F(VolumeCodecTest, AnIndexOutOfRangeIsRefused) {
+  geometry geo = triangle(ctx);
+  geo.tris()[0][2] = 7;
+  const auto mesh = reg.encode("cvc::geometry", boost::any(geo));
+  const std::string why = "an index out of range (triangle 0 names vertex 7 of 3)";
+  EXPECT_EQ(lenient("cvc::geometry", mesh).refusal, why);
+  EXPECT_EQ(decode_error(reg, "cvc::geometry", mesh), "decode_geometry: " + why);
+
+  geometry lines(ctx);
+  lines.points().push_back({{0, 0, 0}});
+  lines.lines().push_back({{0, 1}});
+  EXPECT_EQ(lenient("cvc::geometry", reg.encode("cvc::geometry", boost::any(lines))).refusal,
+            "an index out of range (line 0 names vertex 1 of 1)");
+}
+
+// The sandbox's checks are strict: one normal and colour per vertex or none, finite vertices and
+// bounds, no minimum past its maximum, no empty dimension, no byte after the body. The codecs' own
+// decoders stay lenient.
+TEST_F(VolumeCodecTest, StrictChecks) {
+  geometry two_normals = triangle(ctx);
+  two_normals.normals() = {{{0, 0, 1}}, {{0, 0, 1}}};
+  const auto mesh = reg.encode("cvc::geometry", boost::any(two_normals));
+  EXPECT_EQ(sandboxed("cvc::geometry", mesh).refusal,
+            "normals that are not one per vertex (2 for 3)");
+  EXPECT_EQ(lenient("cvc::geometry", mesh).refusal, "");
+  EXPECT_EQ(decode_error(reg, "cvc::geometry", mesh), "");
+
+  geometry nan = triangle(ctx);
+  nan.points()[1][1] = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_EQ(sandboxed("cvc::geometry", reg.encode("cvc::geometry", boost::any(nan))).refusal,
+            "a vertex that is not finite (1)");
+
+  std::vector<unsigned char> vol = reg.encode("cvc::volume", boost::any(small_volume(ctx)));
+  vol.insert(vol.end(), {1, 2, 3});
+  EXPECT_EQ(sandboxed("cvc::volume", vol).refusal, "3 bytes after its body");
+  EXPECT_EQ(lenient("cvc::volume", vol).refusal, "");
+
+  vol.resize(vol.size() - 3);
+  const double inf = std::numeric_limits<double>::infinity();
+  std::memcpy(vol.data() + 72, &inf, 8); // its zmax: magic, dimensions, type, then the bounds
+  EXPECT_EQ(sandboxed("cvc::volume", vol).refusal, "bounds that are not finite");
+  EXPECT_EQ(lenient("cvc::volume", vol).refusal, "");
+  const double past = 1e9;
+  std::memcpy(vol.data() + 72, &past, 8);
+  std::memcpy(vol.data() + 48, &past, 8); // zmin = zmax: admitted
+  EXPECT_EQ(sandboxed("cvc::volume", vol).refusal, "");
+  const double further = 2e9;
+  std::memcpy(vol.data() + 48, &further, 8); // zmin past zmax
+  EXPECT_EQ(sandboxed("cvc::volume", vol).refusal, "bounds whose minimum passes their maximum");
+
+  EXPECT_EQ(sandboxed("cvc::image", reg.encode("cvc::image", boost::any(image()))).refusal,
+            "a picture 0 x 0");
+}
+
+TEST_F(VolumeCodecTest, CapsRefuseByName) {
+  const auto mesh = reg.encode("cvc::geometry", boost::any(triangle(ctx)));
+  buffer_caps caps;
+  caps.max_vertices = 2;
+  EXPECT_EQ(check_buffer("cvc::geometry", mesh.data(), mesh.size(), caps).refusal,
+            "3 vertices, past its cap of 2");
+  caps = {};
+  caps.max_triangles = 0;
+  caps.max_bytes = 50;
+  EXPECT_EQ(check_buffer("cvc::geometry", mesh.data(), mesh.size(), caps).refusal,
+            "a buffer of 96 bytes, past the 50 it may hold");
+
+  const auto vol = reg.encode("cvc::volume", boost::any(small_volume(ctx)));
+  caps = {};
+  caps.max_voxels = 63;
+  EXPECT_EQ(check_buffer("cvc::volume", vol.data(), vol.size(), caps).refusal,
+            "64 voxels, past its cap of 63");
+
+  // The sandbox's own caps: 8192 px a side and 40 megapixels, refused from the header alone.
+  std::vector<unsigned char> pic = reg.encode("cvc::image", boost::any(image()));
+  put_u32(pic, 12, 9000);
+  put_u32(pic, 16, 1);
+  EXPECT_EQ(sandboxed("cvc::image", pic).refusal,
+            "a picture 9000 x 1, past its cap of 8192 px a side");
+  put_u32(pic, 12, 7000);
+  put_u32(pic, 16, 7000);
+  EXPECT_EQ(sandboxed("cvc::image", pic).refusal, "49000000 pixels, past its cap of 40000000");
+
+  const buffer_caps s = sandbox_buffer_caps();
+  EXPECT_EQ(s.max_vertices, 16u << 20);
+  EXPECT_EQ(s.max_triangles, 32u << 20);
+  EXPECT_EQ(s.max_voxels, 1u << 30);
+  EXPECT_TRUE(s.strict);
 }
