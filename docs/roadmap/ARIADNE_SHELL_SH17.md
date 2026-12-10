@@ -1824,13 +1824,19 @@ hole planted read-write"), where SH17b refused more than it. It changes none of 
 - Each piece was turned off in turn: sending the links, the gate's new rules, and the snapshot's
   filter. Each time, one or more of these tests failed.
 
-**Found here, not fixed (an SH12 gap).** `state::value(v)` and `childThroughLinks` follow a
-writable transparent link with `resolveLink`, which walks the whole chain whatever each hop's mode
-and writability. So in process, a nested `load:`'s read-write link whose target is the parent's
-read-only settings hole (`link: {s: {to: host.settings.theme, mode: rw}}`) writes the hole's
-target, the shell's setting. This was read from the code, not tested. Out of process the write is
-refused: the child holds the hole as a plain node, and the gate refuses a write on a read-only
-hole. It is recorded in the libcvc workstream.
+**Found here, fixed in transfix/libcvc#1802 (an SH12 gap).** `state::value(v)` and
+`childThroughLinks` followed a writable transparent link with `resolveLink`, which walks the whole
+chain whatever each hop's mode and writability. So in process, a nested `load:`'s read-write link
+whose target is the parent's read-only settings hole (`link: {s: {to: host.settings.theme, mode:
+rw}}`) wrote the hole's target, the shell's setting. Out of process the gate refused the writes
+the application's process made, but the seed of a widget bound below the link, which the shell
+draws from its copy, wrote the setting too. #1802 refuses a write through a chain at its first
+link that does not write through, a read-only or an opaque one (`state::resolveWriteLink`), and
+the gate refuses one whose chain passes a read-only link and ends inside the mount ("a write
+through a read-only link"). Tests: `ariadne_sandbox_test`'s
+`ALinkThroughAReadOnlyHoleDoesNotWriteItsTarget` and its out-of-process twin,
+`Programs.ALinkThroughAReadOnlyHoleDoesNotWriteItsTargetOutOfProcess`. `ARIADNE_SHELL.md`'s SH12
+follow-up, *A link through a read-only hole*, has the rest.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 
