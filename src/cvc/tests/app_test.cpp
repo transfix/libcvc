@@ -10,6 +10,8 @@
   License version 2.1 as published by the Free Software Foundation.
 */
 
+#include "temp_path.h"
+
 #include <atomic> // compute_async: the fan-out accumulator
 #include <chrono> // compute_async: bounded wait for the completion callback
 #include <condition_variable>
@@ -729,8 +731,8 @@ TEST_F(AppTest, ReadDataWithReaders) {
 // ===========================
 
 TEST_F(AppTest, PropertyMapSaveLoad) {
-  std::string temp_file =
-      (std::filesystem::temp_directory_path() / "test_property_map.info").string();
+  cvc_test::TempFiles files;
+  std::string temp_file = files.add("test_property_map.info").string();
 
   // Set up some properties
   ctx.properties("io.test.prop1", "value1");

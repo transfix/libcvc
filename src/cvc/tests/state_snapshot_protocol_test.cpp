@@ -9,6 +9,7 @@
 */
 
 #include "ipc_socket_path.h"
+#include "temp_path.h"
 
 #include <chrono>
 #include <cvc/core/app.h>
@@ -28,7 +29,8 @@
 namespace {
 
 std::string make_socket_path(const std::string &label) {
-  return cvc_test::ipc_socket_path("cvc_snap_test_" + label + ".sock");
+  return cvc_test::ipc_socket_path("cvc_snap_test_" + label + "_" + cvc_test::process_id() +
+                                   ".sock");
 }
 
 } // namespace

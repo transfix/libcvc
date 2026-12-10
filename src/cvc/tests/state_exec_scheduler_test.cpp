@@ -50,6 +50,10 @@
 #include <type_traits>
 #include <vector>
 
+// clang-format off
+#include "state_exec_alloc_fault.h" // last: on Windows it brings in windows.h
+// clang-format on
+
 using namespace cvc::state_exec;
 
 // ===========================================================================
@@ -4344,4 +4348,354 @@ TEST(ProcessTableS3a, RandomOrderedInsertsKeepPidOrder) {
       ASSERT_TRUE(table.check()) << "op " << op;
     }
   }
+}
+
+// --- No memory: process_table's changes commit whole ---
+
+// An insert (execute's, a fork's, a restore's, which may bring a parked process), an ordered
+// insert (a move's adopt, a spawn entry, a restore at a kept pid), an update, a wake and a
+// hand-over of waiters that run out of memory at any of their allocations (bad_alloc, from the
+// test-only fault hook) leave the indexes as they were: check() holds, every count is unchanged,
+// and a newcomer is in no index. (skeptic1 N-2 argued it for insert_ordered's append path; these
+// sweep it.) Before, an insert could leave its newcomer in the map with no slot, a slot or wait
+// position one past the end of its vector, or a process out of the run queue its fields put it in.
+
+namespace {
+
+using oom_clock = std::chrono::steady_clock;
+
+// What the indexes show, as text for readable failures.
+std::string oom_view(const detail::process_table &t) {
+  const std::optional<int> best = t.best_runnable();
+  return "size " + std::to_string(t.size()) + ", runnable " + std::to_string(t.runnable_count()) +
+         ", sleeping " + std::to_string(t.sleeping_count()) + ", receiving " +
+         std::to_string(t.receiving_count()) + ", timed " + std::to_string(t.timed_count()) +
+         ", awaiting " + std::to_string(t.awaiting_count()) + ", watchers " +
+         std::to_string(t.watchers().size()) + ", lock waiting " +
+         std::to_string(t.lock_waiting_count()) + ", lock expired " +
+         std::to_string(t.lock_expired_count()) + ", best " +
+         (best ? std::to_string(*best) : std::string("none"));
+}
+
+// The shapes a process is put in or changed to: each enters other indexes.
+enum class oom_kind {
+  ready,
+  ready_new_level, // a priority no level has yet (by priority)
+  paused,
+  receiver_new_channel, // a channel nobody waits on, named past a short-string buffer
+  receiver_old_channel, // with a deadline
+  sleeper,
+  frame_waiter,
+  watcher,
+  ended,
+};
+const oom_kind kOomKinds[] = {oom_kind::ready,
+                              oom_kind::ready_new_level,
+                              oom_kind::paused,
+                              oom_kind::receiver_new_channel,
+                              oom_kind::receiver_old_channel,
+                              oom_kind::sleeper,
+                              oom_kind::frame_waiter,
+                              oom_kind::watcher,
+                              oom_kind::ended};
+const char *const kOomKindNames[] = {"ready",
+                                     "ready at a new level",
+                                     "paused",
+                                     "receiver on a new channel",
+                                     "receiver on an old channel",
+                                     "sleeper",
+                                     "frame waiter",
+                                     "watcher",
+                                     "ended"};
+
+// The fields oom_shape sets: what an update's caller changes, and puts back after a failure.
+struct oom_fields {
+  process_status status = process_status::ready;
+  int priority = 0;
+  std::optional<std::string> recv_path;
+  std::optional<oom_clock::time_point> recv_deadline, wake_time;
+  bool awaiting_frame = false;
+  std::unordered_map<int, process::watch_handler_entry> watch_handlers;
+
+  static oom_fields of(const process &p) {
+    return {p.status,    p.priority,       p.recv_path,     p.recv_deadline,
+            p.wake_time, p.awaiting_frame, p.watch_handlers};
+  }
+  void put(process &p) const {
+    p.status = status;
+    p.priority = priority;
+    p.recv_path = recv_path;
+    p.recv_deadline = recv_deadline;
+    p.wake_time = wake_time;
+    p.awaiting_frame = awaiting_frame;
+    p.watch_handlers = watch_handlers;
+  }
+};
+
+oom_fields oom_shape(oom_kind k, oom_clock::time_point t0) {
+  oom_fields f;
+  const auto later = t0 + std::chrono::hours(1);
+  switch (k) {
+  case oom_kind::ready:
+    break;
+  case oom_kind::ready_new_level:
+    f.priority = 7;
+    break;
+  case oom_kind::paused:
+    f.status = process_status::paused;
+    break;
+  case oom_kind::receiver_new_channel:
+    f.status = process_status::waiting;
+    f.recv_path = "oom.a-channel-nobody-waits-on-yet";
+    break;
+  case oom_kind::receiver_old_channel:
+    f.status = process_status::waiting;
+    f.recv_path = "oom.old";
+    f.recv_deadline = later;
+    break;
+  case oom_kind::sleeper:
+    f.status = process_status::waiting;
+    f.wake_time = later;
+    break;
+  case oom_kind::frame_waiter:
+    f.status = process_status::waiting;
+    f.awaiting_frame = true;
+    break;
+  case oom_kind::watcher:
+    f.watch_handlers[1] = {};
+    break;
+  case oom_kind::ended:
+    f.status = process_status::killed;
+    break;
+  }
+  return f;
+}
+
+process_ptr oom_proc(int pid, oom_kind k, oom_clock::time_point t0) {
+  auto p = make_process();
+  p->pid = pid;
+  oom_shape(k, t0).put(*p);
+  return p;
+}
+
+// n processes at pids 10, 20, ...: the old kinds in turn, every third ended after its insert (dead
+// slots in the run queue).
+void oom_fill(detail::process_table &t, int n, oom_clock::time_point t0) {
+  static const oom_kind kinds[] = {
+      oom_kind::ready,   oom_kind::paused,       oom_kind::receiver_old_channel,
+      oom_kind::sleeper, oom_kind::frame_waiter, oom_kind::watcher,
+      oom_kind::ended,   oom_kind::ready};
+  for (int i = 0; i < n; ++i) {
+    process &p = *t.insert(oom_proc(10 * (i + 1), kinds[i % 8], t0));
+    if (i % 3 == 2 && !is_finished(p.status))
+      t.set_status(p, process_status::killed);
+  }
+}
+
+} // namespace
+
+TEST(ProcessTableOom, AnInsertThatRunsOutLeavesTheTableAsItWas) {
+  const auto t0 = oom_clock::now();
+  std::size_t failures = 0;
+  for (const bool by_priority : {false, true})
+    for (int n = 0; n < 24; ++n)
+      for (std::size_t ki = 0; ki < std::size(kOomKinds); ++ki) {
+        SCOPED_TRACE(std::string(by_priority ? "by priority" : "round robin") + ", " +
+                     std::to_string(n) + " before, a " + kOomKindNames[ki]);
+        detail::process_table t(by_priority);
+        oom_fill(t, n, t0);
+        const int pid = 10 * (n + 1);
+        const process_ptr p = oom_proc(pid, kOomKinds[ki], t0);
+        const std::string before = oom_view(t);
+        failures += cvc_test::sweep_alloc_faults([&] { t.insert(p); },
+                                                 [&](std::size_t) {
+                                                   EXPECT_EQ(oom_view(t), before);
+                                                   EXPECT_EQ(t.find(pid), nullptr);
+                                                   EXPECT_TRUE(t.check());
+                                                 });
+        EXPECT_EQ(t.find(pid), p.get());
+        EXPECT_TRUE(t.check());
+        if (HasFailure())
+          return;
+      }
+  if (failures == 0)
+    GTEST_SKIP() << "no allocation failed: the fault hook does not reach this build";
+}
+
+TEST(ProcessTableOom, AnOrderedInsertThatRunsOutLeavesTheTableAsItWas) {
+  // At a pid among the live ones (the insert at its place) and above them (the append).
+  const auto t0 = oom_clock::now();
+  std::size_t failures = 0;
+  for (const bool by_priority : {false, true})
+    for (const bool among : {true, false})
+      for (int n = 0; n < 24; ++n)
+        for (std::size_t ki = 0; ki < std::size(kOomKinds); ++ki) {
+          SCOPED_TRACE(std::string(by_priority ? "by priority" : "round robin") + ", " +
+                       (among ? "among " : "above ") + std::to_string(n) + ", a " +
+                       kOomKindNames[ki]);
+          detail::process_table t(by_priority);
+          oom_fill(t, n, t0);
+          const int pid = among ? 5 + 10 * (n / 2) : 10 * (n + 1) + 5;
+          const process_ptr p = oom_proc(pid, kOomKinds[ki], t0);
+          const std::string before = oom_view(t);
+          int rr = 3;
+          failures += cvc_test::sweep_alloc_faults([&] { t.insert_ordered(p, &rr); },
+                                                   [&](std::size_t) {
+                                                     EXPECT_EQ(oom_view(t), before);
+                                                     EXPECT_EQ(t.find(pid), nullptr);
+                                                     EXPECT_TRUE(t.check());
+                                                   });
+          EXPECT_EQ(t.find(pid), p.get());
+          EXPECT_TRUE(t.check());
+          if (HasFailure())
+            return;
+        }
+  if (failures == 0)
+    GTEST_SKIP() << "no allocation failed: the fault hook does not reach this build";
+}
+
+TEST(ProcessTableOom, AnUpdateThatRunsOutLeavesTheIndexesAsTheyWere) {
+  // A process changed from one shape to another; after a failure its caller puts its fields back,
+  // and the indexes agree with them as they were.
+  const auto t0 = oom_clock::now();
+  std::size_t failures = 0;
+  for (const bool by_priority : {false, true})
+    for (int n = 0; n < 12; ++n)
+      for (std::size_t fi = 0; fi < std::size(kOomKinds); ++fi)
+        for (std::size_t ki = 0; ki < std::size(kOomKinds); ++ki) {
+          if (fi == ki || kOomKinds[fi] == oom_kind::ended)
+            continue;
+          SCOPED_TRACE(std::string(by_priority ? "by priority" : "round robin") + ", " +
+                       std::to_string(n) + " others, a " + kOomKindNames[fi] + " becomes a " +
+                       kOomKindNames[ki]);
+          detail::process_table t(by_priority);
+          oom_fill(t, n, t0);
+          const int pid = 10 * (n + 1);
+          process &s = *t.insert(oom_proc(pid, kOomKinds[fi], t0));
+          const oom_fields was = oom_fields::of(s);
+          const oom_fields to = oom_shape(kOomKinds[ki], t0);
+          const std::string before = oom_view(t);
+          to.put(s);
+          failures += cvc_test::sweep_alloc_faults([&] { t.update(s); },
+                                                   [&](std::size_t) {
+                                                     was.put(s); // the caller's part
+                                                     EXPECT_EQ(oom_view(t), before);
+                                                     EXPECT_TRUE(t.check());
+                                                     to.put(s);
+                                                   });
+          EXPECT_TRUE(t.check());
+          if (HasFailure())
+            return;
+        }
+  if (failures == 0)
+    GTEST_SKIP() << "no allocation failed: the fault hook does not reach this build";
+}
+
+TEST(ProcessTableOom, AWakeThatRunsOutLeavesTheWaitItHadNotEnded) {
+  // A sleeper at a priority no level has, a timed wait on a channel of its own, and a lock wait,
+  // all due. Each is woken whole or left as it was, still due: the wakes that run out are taken up
+  // by the next, and every one ends once.
+  const auto t0 = oom_clock::now();
+  std::size_t failures = 0;
+  for (const bool by_priority : {false, true})
+    for (int n = 0; n < 12; ++n) {
+      SCOPED_TRACE(std::string(by_priority ? "by priority" : "round robin") + ", " +
+                   std::to_string(n) + " others");
+      detail::process_table t(by_priority);
+      oom_fill(t, n, t0);
+      const int base = 10 * (n + 1);
+      auto sleeper = oom_proc(base, oom_kind::sleeper, t0);
+      sleeper->priority = 5;
+      sleeper->wake_time = t0;
+      t.insert(std::move(sleeper));
+      auto timed = oom_proc(base + 1, oom_kind::receiver_new_channel, t0);
+      timed->recv_deadline = t0;
+      t.insert(std::move(timed));
+      auto locker = oom_proc(base + 2, oom_kind::ready, t0);
+      locker->status = process_status::waiting;
+      locker->lock_waiting = true;
+      locker->lock_deadline = t0;
+      t.insert(std::move(locker));
+      std::vector<process *> expired;
+      std::size_t woken = 0;
+      failures += cvc_test::sweep_alloc_faults([&] { woken += t.wake_due(t0, &expired); },
+                                               [&](std::size_t) { EXPECT_TRUE(t.check()); });
+      EXPECT_EQ(t.find(base)->status, process_status::ready);
+      EXPECT_EQ(t.find(base + 1)->status, process_status::ready);
+      EXPECT_FALSE(t.find(base + 1)->recv_path.has_value());
+      ASSERT_EQ(expired.size(), 1u);
+      EXPECT_EQ(expired[0], t.find(base + 2));
+      EXPECT_FALSE(t.find(base + 2)->lock_deadline.has_value());
+      EXPECT_TRUE(t.check());
+      if (HasFailure())
+        return;
+    }
+  if (failures == 0)
+    GTEST_SKIP() << "no allocation failed: the fault hook does not reach this build";
+}
+
+TEST(ProcessTableOom, AHandOverOfWaitersThatRunsOutLeavesThemWaiting) {
+  // take_receivers, take_awaiting and take_lock_expired: a failure hands over none of them.
+  const auto t0 = oom_clock::now();
+  std::size_t failures = 0;
+  for (int m = 1; m < 20; ++m) {
+    SCOPED_TRACE(std::to_string(m) + " of each");
+    detail::process_table t;
+    for (int i = 0; i < m; ++i) {
+      t.insert(oom_proc(10 * i + 1, oom_kind::receiver_old_channel, t0));
+      t.insert(oom_proc(10 * i + 2, oom_kind::frame_waiter, t0));
+      auto locker = oom_proc(10 * i + 3, oom_kind::ready, t0);
+      locker->status = process_status::waiting;
+      locker->lock_waiting = true;
+      locker->lock_deadline = t0;
+      t.insert(std::move(locker));
+    }
+    ASSERT_EQ(t.wake_due(t0), static_cast<std::size_t>(m)); // flagged, with no vector
+    ASSERT_EQ(t.lock_expired_count(), static_cast<std::size_t>(m));
+    const std::string before = oom_view(t);
+    std::vector<process *> out;
+    const auto none_handed = [&](std::size_t) {
+      EXPECT_TRUE(out.empty());
+      EXPECT_EQ(oom_view(t), before);
+      EXPECT_TRUE(t.check());
+    };
+    failures +=
+        cvc_test::sweep_alloc_faults([&] { t.take_receivers("oom.old", out); }, none_handed);
+    EXPECT_EQ(out.size(), static_cast<std::size_t>(m));
+    for (process *p : out) { // the caller's part
+      p->recv_path.reset();
+      p->recv_deadline.reset();
+      t.set_status(*p, process_status::ready);
+    }
+    out.clear();
+    EXPECT_TRUE(t.check());
+    const std::string before_frames = oom_view(t);
+    failures += cvc_test::sweep_alloc_faults([&] { t.take_awaiting(out); },
+                                             [&](std::size_t) {
+                                               EXPECT_TRUE(out.empty());
+                                               EXPECT_EQ(oom_view(t), before_frames);
+                                               EXPECT_TRUE(t.check());
+                                             });
+    EXPECT_EQ(out.size(), static_cast<std::size_t>(m));
+    for (process *p : out) {
+      p->awaiting_frame = false;
+      t.set_status(*p, process_status::ready);
+    }
+    out.clear();
+    EXPECT_TRUE(t.check());
+    const std::string before_locks = oom_view(t);
+    failures += cvc_test::sweep_alloc_faults([&] { t.take_lock_expired(out); },
+                                             [&](std::size_t) {
+                                               EXPECT_TRUE(out.empty());
+                                               EXPECT_EQ(oom_view(t), before_locks);
+                                               EXPECT_TRUE(t.check());
+                                             });
+    EXPECT_EQ(out.size(), static_cast<std::size_t>(m));
+    EXPECT_EQ(t.lock_expired_count(), 0u);
+    EXPECT_TRUE(t.check());
+    if (HasFailure())
+      return;
+  }
+  if (failures == 0)
+    GTEST_SKIP() << "no allocation failed: the fault hook does not reach this build";
 }

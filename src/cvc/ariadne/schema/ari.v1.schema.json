@@ -1858,6 +1858,7 @@
         "auth": {"$ref": "#/$defs/string"},
         "icon_size": {"type": "number", "minimum": 0},
         "selected": {"anyOf": [{"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}]},
+        "default": {"$ref": "#/$defs/flag"},
         "color": {"$ref": "#/$defs/color"}
       },
       "patternProperties": {
@@ -2447,6 +2448,7 @@
         "access.settings",
         "access.settings.read",
         "request.main_view",
+        "request.main_window",
         "request.open",
         "net.origin"
       ],

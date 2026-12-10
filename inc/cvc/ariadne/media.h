@@ -95,6 +95,11 @@ struct ImageRequest {
   // 4.12), on its allowlist and with its credential, and is not shared with another principal's
   // widget. "" = the launcher's.
   std::string scope;
+  // docs/roadmap/ARIADNE_SHELL.md 4.14: a link the user typed (the shell's main window): an http(s)
+  // picture fetched past the allowlists, with no credential (net_host.h net_user_link_access),
+  // and never shared with a widget's fetch of the same URI. As any other where the host's policy
+  // keeps the user's links to its allowlist, or the network is off.
+  bool user_link = false;
 };
 
 // An animated picture's frames, fitted to the widget's box like ImageView::image (its first).
@@ -142,9 +147,45 @@ using Fetcher =
 // `auth` on anything but http(s), or with no credential store, is an error. A reply that is not 2xx
 // is an error ("http 404"). An http(s) URI is fetched as `scope`'s principal (ImageRequest::scope):
 // its allowlist holds first, and `auth` names one of its credentials. "" = the launcher's.
+// `user_link`: the user typed it (ImageRequest::user_link): an http(s) URI goes past the
+// allowlists, with no credential, where net_user_link_access gives an access.
 FetchResult fetch_bytes(cvc::app &app, const std::string &uri, const std::string &auth,
                         const std::string &base = std::string(),
-                        const std::string &scope = std::string());
+                        const std::string &scope = std::string(), bool user_link = false);
+
+// docs/roadmap/ARIADNE_SHELL_SH18b.md 8: the hub's media relay, for a link the user typed that a
+// browser page cannot read itself (a server that sends no CORS headers). The host's policy names
+// it (`media-relay URL NAME`, cvc/net/net_policy.h). It is used only where the transport keeps the
+// browser's same-origin rule (cvc::net::http_keeps_same_origin_rule: the page's fetch), with the
+// network on and the user's links free to leave the allowlist (net_user_link_access); natively a
+// link goes straight to its server. fetch_bytes, the cache's fetches and make_player
+// (media_player.h) use it for a user's link (`user_link`):
+//   - a signed-in user's link (a token for NAME) to an origin the launcher's allowlist does not
+//     name (the page's own is on it) goes through the relay (relay_takes);
+//   - any other link that fails with no status, as a reply without CORS headers does, is tried
+//     once more through it (relay_retries): a guest's then fails saying to sign in, and a server
+//     that sends CORS headers is read by a guest as it is.
+// Through the relay: POST URL + "ticket" with {"url": LINK} and credential NAME's bearer token,
+// never following a redirect; its answer {"src": "/media/fetch/..."} is a link on the relay's own
+// origin that needs no header (a <video> element can load it); then that link is loaded with no
+// credential, not through the HTTP cache. A refusal's words are the hub's (`detail`), with its
+// status. With no token for NAME the hub is not asked: "sign in" says why.
+bool relay_takes(cvc::app &app, const std::string &uri);
+bool relay_retries(cvc::app &app, const std::string &uri);
+// The relay's ticket for `link`: `src`, the link that loads it, or `error`, in words.
+struct RelayTicket {
+  bool ok = false;
+  std::string src;
+  std::string error;
+};
+RelayTicket relay_ticket(cvc::app &app, const std::string &link);
+// relay_ticket without blocking where `app`'s transport starts requests (a browser build without
+// threads): `done` gets the ticket later, from the browser's event loop. Elsewhere it is
+// relay_ticket, and `done` is called before this returns.
+void relay_ticket_start(cvc::app &app, const std::string &link,
+                        std::function<void(RelayTicket)> done);
+// `link`'s bytes through the relay: its ticket, then what the ticket's link loads.
+FetchResult relay_fetch(cvc::app &app, const std::string &link);
 
 // The Runtime's cache of pictures by URI. Frame-thread API; its jobs run on the app's background
 // pool (or, in a build without threads, a step per pump()).
@@ -198,6 +239,11 @@ public:
 
   // What `req` shows now. Starts the load on first sight; never waits.
   ImageView image(const ImageRequest &req);
+  // What image(req) would show now, without asking for it: no load starts, and the picture isn't
+  // counted as drawn (its idle and keep_seconds run on). Loading for a request never asked. For a
+  // widget far outside its window's view, which keeps its room at the shape the picture has (§5.11
+  // lazy loading).
+  ImageView peek(const ImageRequest &req) const;
   // In a build without threads, run the next waiting step (a fetch, a decode, or a fit), on this
   // thread: the Runtime calls it from drain(), between frames, never inside the walk. A fetch the
   // browser answers later queues its decode as a step, so a feed's pictures decode one a frame,

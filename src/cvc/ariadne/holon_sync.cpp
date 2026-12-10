@@ -713,6 +713,11 @@ std::size_t apply_pose_samples(holon &h, const std::vector<pose_sample> &samples
                                std::uint64_t server_tick, entity_playout *entities) {
   std::size_t applied = 0;
   for (const pose_sample &s : samples) {
+    if (s.gone) {
+      if (entities && conference::is_entity_pid(s.pid))
+        entities->forget(s.pid);
+      continue; // a participant: the roster decides
+    }
     if (conference::is_entity_pid(s.pid)) {
       if (entities && entities->apply(s.pid, s.state, server_tick))
         ++applied;
@@ -746,6 +751,18 @@ bool entity_playout::apply(const std::string &pid, const cvc::physics::body_stat
     ++_rev;
   }
   _holon->apply_authoritative(pid, state, server_tick);
+  std::uint64_t &last = _sampled[pid];
+  last = std::max(last, server_tick);
+  _newest = std::max(_newest, server_tick);
+  return true;
+}
+
+bool entity_playout::forget(const std::string &pid) {
+  _sampled.erase(pid);
+  if (!_holon->has_participant(pid))
+    return false;
+  _holon->remove_participant(pid);
+  ++_rev;
   return true;
 }
 
@@ -763,10 +780,16 @@ void entity_playout::pump(cvc::app &app, const std::string &room, double wall_dt
     for (const conference::room_entity &e : _entities)
       present.insert(conference::entity_pid(e.id));
     for (const std::string &pid : _holon->participants())
-      if (!present.count(pid)) {
-        _holon->remove_participant(pid);
-        ++_rev;
-      }
+      if (!present.count(pid))
+        forget(pid);
+  }
+  // One with no sample for kStaleS behind the newest: no longer on this client's stream.
+  const double dt = _holon->clock().fixed_dt();
+  const auto stale = static_cast<std::uint64_t>(std::llround(kStaleS / (dt > 0.0 ? dt : 1.0)));
+  for (const std::string &pid : _holon->participants()) {
+    const auto it = _sampled.find(pid);
+    if (it != _sampled.end() && _newest > it->second + stale)
+      forget(pid);
   }
   _holon->advance(wall_dt);
 }
