@@ -1042,6 +1042,95 @@ TEST(AriadneHostVerbs, DataPutPutsADataObjectAsADatasetsOutput) {
   EXPECT_EQ(val(app, node + ".rev"), std::to_string(rev + 1));
 }
 
+// A document named by its cvc:// URI (`arigl run cvc://components/nicotina/feed.ari`, a package's
+// documents in the same prefix): the file the component search list finds loads as itself, its
+// relative imports and data beside it; one the list does not have fails the load, naming it.
+TEST(AriadneHostVerbs, ADocumentLoadsByItsCvcUri) {
+  REQUIRE_YAML();
+  const fs::path dir = test_dir("cvc_uri_doc");
+  fs::create_directories(dir / "components" / "demo");
+  write(dir / "components" / "demo", "part.ari", "units:\n  hello: { text: Hello }\n");
+  write(dir / "components" / "demo", "main.ari",
+        "meta: {min_libcvc: 3.4.0}\nimport: part.ari\ninit: (state-set \"ran\" \"1\")\n"
+        "root:\n  - include: hello\n");
+  cvc::app app;
+  FtxuiBackend be;
+  AppRuntime art(app, "ui.docs.cu");
+  art.set_backend(be);
+  art.add_component_path(dir.string());
+  for (const std::string &w : art.load("cvc://components/demo/main.ari"))
+    ADD_FAILURE() << w;
+  EXPECT_TRUE(drain_until(art, [&] { return val(app, "ui.docs.cu.ran") == "1"; }));
+  EXPECT_THROW(art.load("cvc://components/none/main.ari"), std::runtime_error);
+}
+
+// (data-new NAME): data.NAME becomes a new, empty dataset held in memory, ready with rev 1 and no
+// source. data-put fills it, a reload does nothing, a second (data-new NAME) makes another and
+// leaves the first as it was, and a bad name raises. Two apps each keep their own.
+TEST(AriadneHostVerbs, DataNewMakesAnEmptyDatasetInMemory) {
+  REQUIRE_YAML();
+  const fs::path dir = test_dir("data_new");
+  const fs::path doc = write(dir, "n.ari", "meta: {min_libcvc: 3.4.0}\nroot:\n  - text: hi\n");
+  cvc::app app, other;
+  FtxuiBackend be, other_be;
+  AppRuntime art(app, "ui.docs.dn");
+  art.set_backend(be);
+  art.load(doc.string());
+  AppRuntime other_art(other, "ui.docs.dn");
+  other_art.set_backend(other_be);
+  other_art.load(doc.string());
+  const auto run = [](AppRuntime &rt, const std::string &prog) {
+    std::string how = "running";
+    rt.run_program(prog, [&](const std::string &h) { how = h; });
+    EXPECT_TRUE(drain_until(rt, [&] { return how != "running"; }));
+    return how;
+  };
+  EXPECT_EQ(run(art, R"((state-set "where" (data-new "result")))"), "");
+  const std::string first = val(app, "ui.docs.dn.where");
+  const std::shared_ptr<cvc::ariadne::DataStore> store = cvc::ariadne::DataStore::of(app);
+  EXPECT_EQ(first.rfind("data.new-result-", 0), 0u) << first;
+  EXPECT_EQ(store->resolve("ui.docs.dn.data.result"), first);
+  EXPECT_EQ(val(app, first + ".status"), "ready");
+  EXPECT_EQ(val(app, first + ".rev"), "1");
+  EXPECT_EQ(cvc::ariadne::data_status(app, "ui.docs.dn.data.result"), "ready");
+
+  // data-put fills it: the payload itself, no copy, its rev up.
+  cvc::volume v(app, cvc::dimension(2, 2, 2), cvc::Float);
+  v.fill(3.0);
+  const auto payload = std::make_shared<const cvc::volume>(v);
+  cvc::state::instance(app)("ui.docs.dn.work.result").data(boost::any(payload));
+  EXPECT_EQ(run(art, R"((data-put "result" "volume" (state-data-get "work.result")))"), "");
+  const boost::any put = cvc::state::instance(app)(first + ".volume").data();
+  const auto *got = boost::any_cast<std::shared_ptr<const cvc::volume>>(&put);
+  ASSERT_NE(got, nullptr);
+  EXPECT_EQ(got->get(), payload.get());
+  EXPECT_EQ(val(app, first + ".rev"), "2");
+
+  // It has no source, so a reload makes nothing.
+  EXPECT_EQ(run(art, R"((state-set "again" (data-reload "result")))"), "");
+  EXPECT_EQ(val(app, "ui.docs.dn.again"), "");
+  EXPECT_EQ(val(app, first + ".rev"), "2");
+
+  // Another under the same name: a node of its own; the first keeps its volume.
+  EXPECT_EQ(run(art, R"((state-set "where" (data-new "result")))"), "");
+  const std::string second = val(app, "ui.docs.dn.where");
+  EXPECT_NE(second, first);
+  EXPECT_EQ(store->resolve("ui.docs.dn.data.result"), second);
+  EXPECT_FALSE(cvc::state::instance(app)(first + ".volume").data().empty());
+  EXPECT_TRUE(cvc::state::instance(app)(second + ".volume").data().empty());
+
+  // The other app's store saw none of it.
+  EXPECT_EQ(cvc::ariadne::DataStore::of(other)->resolve("ui.docs.dn.data.result"), "");
+  EXPECT_EQ(run(other_art, R"((state-set "where" (data-new "result")))"), "");
+  EXPECT_EQ(cvc::ariadne::DataStore::of(other)->resolve("ui.docs.dn.data.result"),
+            val(other, "ui.docs.dn.where"));
+  EXPECT_EQ(store->resolve("ui.docs.dn.data.result"), second);
+
+  for (const char *bad :
+       {R"((data-new "a.b"))", R"((data-new ""))", R"((data-new))", R"((data-new "x" "y"))"})
+    EXPECT_NE(run(art, bad), "") << bad;
+}
+
 // The (data-*) verbs act on data.<name> in the calling program's scope (§7.3, §11.7): a mounted
 // document's are its mount's, so it sees none of the document's datasets, a dataset it loads is
 // bound at its mount, and its (data-save) names no key outside its mount with a leading '/'. The

@@ -5453,7 +5453,10 @@ mesh. It takes `generated_world_params`' fields by name (`seed`, `half_m`, `tree
 and `building_library`. A generated world is then the same kind of dataset as a loaded city, and
 its `world` is the bundle read back, so the physics is the same on every host that decodes it.
 Beside the decoder's outputs, `generated` holds the world as made (its raster, roads and props).
-The same params name the same dataset; a host adds generators with `register_data_generator`.
+The same params from the same directory name the same dataset: a relative path in them (a
+`terrain_file`, a `building_library`) is read from the asking document's directory, so two
+documents in different directories get a dataset each. A host adds generators with
+`register_data_generator`.
 
 A `type: generated_world` node is shorthand for this: each world it makes, at load and on each
 Regenerate, is its dataset `data.<id>` (or the node's `data:` prop), replaced in place with its
@@ -5521,6 +5524,7 @@ when it registers their schema (§14.5).
 |---|---|
 | `bytes` | the bytes (a `DataBytes` or a string) as they are |
 | `volume` | a `cvc::volume`, in the format FILE's extension names (`.rawiv`, `.mrc`, ...); or a `std::vector<cvc::volume>` as one file's variables, in a format that holds several (`.rawv`) |
+| `mesh` | a `cvc::geometry` (a surface, a point set, lines), in the format FILE's extension names (`.off`, `.ply`, `.raw`, ...), as the `mesh` decoder reads it back |
 | `point_classes` | `cvc::point_classes` as a `.vgr` |
 | `volume_grid_session` | a `cvc::volume_grid_session` as its JSON |
 | `contours` | a `cvc::contour_stack` in a one-file format, by FILE's extension: `.cvcc`, `.contour` or `.pcd` (a `.ser` or `.config` writes files beside it, and is refused) |
@@ -5627,6 +5631,19 @@ or host can write as well.
   the store path. A `state-data-set` of `data.NAME.ITEM` would make a key under the document's link
   instead. ITEM is one word and not one of the store's own keys (`status`, `rev`, ...). Reloading
   the dataset makes it again from its source.
+- `(data-new NAME)` points `data.NAME` at a new, empty dataset held in memory: `ready` at once,
+  `rev` 1, no outputs and no source, so `data-reload` does nothing to it. A program fills it with
+  `data-put`, which is how a tool's result becomes a dataset of its own, beside its input rather
+  than an output of it (arirov, §6.5). Each call makes another, at a store node no request shares
+  (`data.new-NAME-N`), and the dataset `data.NAME` named before is left as it was. It returns the
+  store path.
+- `(data-close NAME)` takes `data.NAME` away: it is no longer one of the program's datasets, and
+  every node viewing it draws nothing. A dataset that is the program's own, one `data-new` made or
+  a file the user picked (`data-open`), goes from the store too, with its outputs and their
+  memory, unless another of the store's entries still names it; a picked file still being read is
+  left to finish. A dataset loaded from a URI (`data:`, `data-load`) stays in the store, where
+  other documents and hosts share it by its path, and the next load of it is quick. It returns
+  `#f` when `NAME` named no dataset, else `#t`.
 - `(data-status NAME)` returns its status.
 - `(data-files NAME)` lists its file paths.
 - `(data-file NAME PATH)` returns one file's bytes, or nil.
@@ -7318,6 +7335,7 @@ main_window:
 | `image.fit` | `cover` (the window filled, cropped), `contain` (all of it, the colour around it), `fill` or `stretch`, `tile` (its own size, repeated from the top left), `center` | `cover` |
 | `video.src` (`video:` alone), `video.fit` | a video URI (§5.13) or a local path; `fit` as `image.fit` | none, `cover` |
 | `video.loop`, `video.muted` | `1` / `0` | `1`, `1` |
+| `image.auth`, `video.auth` | the name of the credential an http(s) source is fetched with, as an `image:`'s `auth:` (§5.11): only to an origin it is bound to, so never past the allowlist as a typed link is | none |
 | `color` | a colour as §5.26 writes one (`r,g,b`, `#rrggbb`) | `0.09,0.10,0.12` |
 | `gradient.colors.<i>` | colour `i`, from 0, as many as are set in a row | `#2b3a55`, `#0b0f18` |
 | `gradient.at.<i>` | where colour `i` sits, 0..1 | spread evenly |
@@ -7410,8 +7428,9 @@ photo viewer's *Set as background* does. Taking the main window over is apart fr
 token gives nothing of the other.
 
 - **`(app-set-main-window LOOK)`**, from an application's own programs, asks to change the look to
-  LOOK, a dict of the block's leaves (`show`, `image.src`, `image.fit`, `video.src`, `video.fit`,
-  `video.loop`, `color`, `gradient.colors.N`, `gradient.at.N`, `gradient.angle`); a leaf it leaves
+  LOOK, a dict of the block's leaves (`show`, `image.src`, `image.fit`, `image.auth`, `video.src`,
+  `video.fit`, `video.auth`, `video.loop`, `color`, `gradient.colors.N`, `gradient.at.N`,
+  `gradient.angle`); a leaf it leaves
   out keeps the user's value, and a gradient's colours in LOOK are its whole list. It returns
   `granted` (written at the next frame), `asked` or `refused`. With no LOOK it asks for nothing
   and answers what a request would get now. From the document's own programs it raises
@@ -7440,6 +7459,15 @@ token gives nothing of the other.
   A leaf the user changes on the page afterwards makes the look theirs again (`set_by` and
   `previous` go). **`(app-put-back-main-window)`**, the document's own (the Settings page's *Put
   back*), writes `previous` back and removes it; `#f` when no application's change stands.
+- **A private file** (SH18b 9.2): LOOK's `image.auth` or `video.auth` names a credential the shell
+  fetches the source with, as an `image:`'s `auth:` is fetched. LOOK must name the source it goes
+  with, an http(s) one, and the application's principal must hold that credential for the source's
+  origin; otherwise the request is refused before anyone is asked. The dialog says *using your
+  sign-in to <host>*. A source in LOOK without a credential writes the leaf empty, so the user's
+  sign-in never goes with an application's link, and a source the user types on the page drops the
+  credential too. While the shell has no token for it (a browser after a reload, before the user
+  signs in again) nothing is fetched: the colour shows, and `ariadne.main_window.error` says *it
+  needs your sign-in to <host>*.
 
 **Applications' settings pages.** A document adds pages of its own to the Settings window of the
 document that loads it with `contributes: settings:`, read with it when it loads:
@@ -8027,6 +8055,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) (`volume/`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
 | `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) (`volume/`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
 | `volume_filters` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) and VolumeRover2's four filters on it as a `volume.filter-start` job (§5.17): bilateral, contrast enhancement, anisotropic diffusion and GDTV, each with only its own parameters shown (`volume_filter_params`' keys under arg `keys`, default `volume_filters`), Run, Stop, Apply (the result put back with `data-put`, so every view of the dataset redraws), Original (`data-reload`), and a progress bar naming the filter's pass. Its functions come with the import: call `(volume-filters-step KEYS DATA)` from `on_tick` to apply each result once its job ends (`KEYS.apply`, the *Apply when done* box). Demo: `volume_filters.ari` |
+| `material_classes` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) classified into materials by V11b's EM fit ([MATERIAL_CLASSES.md](MATERIAL_CLASSES.md)) as a `volume.materials-start` job, with PP1's generated panel over the parameters at `<job>.params.*` (arg `job`, default `material_classes`), Run, Stop, Defaults and each class's role, mean and share. Call `(material-classes-step JOB RESULT)` from `on_tick`: once a run is done it puts the labels in the dataset RESULT (arg `result`, default `volume`) as the outputs `labels` (each voxel's class) and `roles` (its role index, 0 air .. 6 bone, when the values look like HU). arirov includes it |
 | `chat`, `chat_panel` | a room's chat and direct messages through the chat verbs (args `id`, `title`, `room`); its functions come with the import: call `(chat-ui-step ID ROOM)` from `on_tick` (§5.16) |
 | `shell` | not a unit but a document of its own: the Ariadne shell, which runs a catalog of documents as applications on demand (§6.8). `ari run cvc://components/shell.ari --catalog shell_apps.json [--open SLUG,...]` |
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |
@@ -8152,6 +8181,25 @@ including the component twice. A component may also carry `functions:` (§6.6), 
 through the twenty items of [FEM_GALLERY.md](FEM_GALLERY.md). Run them from the repository
 root, where the component path resolves:
 `arigl run --component-path src/cvc/ariadne examples/ariadne/documents/fem_gallery.ari`.
+
+**Applications.** An application built from the library lives in a repository of its own, as
+documents and nothing else, with a cvcpkg recipe that installs them beside the stock hosts and a
+launcher that runs them in one: nicotina (cy-pca/nicotina), sublevels (cy-pca/sublevels), and
+arirov, VolumeRover rebuilt from these collections, in transfix/volrover beside the legacy code it
+replaces ([VOLROVER-TEXMOL-APPS-ROADMAP.md](roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md) §9, item 2).
+Every node type, job and verb an application uses is libcvc's (that roadmap's §1, rule 3), so a
+feature one needs lands here and ships in a libcvc release before the application uses it; its
+CI runs the released hosts. A host runs one by its path, or by its `cvc://` URI when a package put
+it on the component search path: `AppRuntime::load` takes a `cvc://` document
+(`arigl run cvc://components/shell.ari`, the arigl-web page's `?src=cvc://...`) and loads the file
+the list finds, as if named by its path.
+
+arirov shows what the data verbs are for: each dataset the user opens is `data.d0`, `data.d1`, ...
+under its prefix (`file_dialog:`, `data-open`), listed in a `table`; the *current volume* is a
+dataset of the app's own, `data.volume`, whose volume is the chosen one's (`data-put` of the same
+pointer), so a raycast, `volume_grid`'s node, `volume_filters` and `material_classes` all follow
+the choice; and each tool's result, put in an output dataset of the tool's own, is taken into a
+new dataset (`data-new`, then `data-put`) and freed again with `data-close`.
 
 ---
 
@@ -9623,7 +9671,7 @@ init: (state-set-tree "hist" (histogram (list 1 2 2 3)))
 ```
 
 - The block is its source alone (`python: |`), or a map of `source:`, `modules:`, `path:`,
-  `export:` and `console:` (below).
+  `export:`, `console:` (below) and `optional:`.
 - **When.** It runs on every load (a reload too), after the document parses and before its
   `requires:` is checked and `init:` runs, in a module of its own, fresh each load. A reload also
   reloads the modules it imports from the document's own directories.
@@ -9644,6 +9692,12 @@ init: (state-set-tree "hist" (histogram (list 1 2 2 3)))
   `<module>` is importable (`python.numpy`): list them in `requires:`, or ask with
   `(has? "python.numpy")`. A stock host fails a document that requires `python` with an error that
   names the scripting hosts, and ignores a `python:` block with a warning.
+- **Optional.** `optional: true` says the document runs without its Python too, as an app keeps
+  its console for the hosts that have one (arirov, VOLROVER-TEXMOL-APPS-ROADMAP.md §1 rule 5): a
+  stock host then skips the block without the warning, and the load's check of what programs call
+  does not warn about the console's natives (`python-console`, `python-console-clear`) that a
+  skipped `console: true` block would have given. The document must not list `python` in its
+  `requires:`, and no feature of it may need the block.
 - **Trust.** Natively the block runs with the user's authority, like any program they start (it
   can `import os`), so run a document with Python only when you would run the program.
 
@@ -10462,6 +10516,7 @@ assert alice.get("cyprov.public.status") == "up"     # what the relay would send
   - The relay's result cap (`--call-result-max`).
   - The room's own tree (`conf`), where each participant's own subtree is, and the chat's rate limit
     and pages.
+  - Byte streams, and so the `stream_admit` and `stream_closed` hooks (§9.8.8).
 
 #### 9.8.7 Another chat system in the room: bridged users
 
@@ -10522,6 +10577,65 @@ async def to_user(msg):               # a participant wrote to a hub user
   `room_users.ari` shows them in rows of their own; their messages carry `via`, which `chat.ari`
   shows after the name (§5.16). Bridged users linger as absent nodes, as participants do, until the
   relay restarts.
+
+#### 9.8.8 Who streams to whom: `host.stream_admit` and `host.stream_closed`
+
+A program can decide which byte streams (§10.9, `room-stream-open`) the relay carries, cap their
+rate, and count their bytes ([roadmap/RELAY_STREAMS.md](roadmap/RELAY_STREAMS.md) §3). It never
+sees what they carry:
+
+```python
+@host.stream_admit
+def admit(principal, from_pid, to_pid, tag):   # sync or async
+    offer = offers.get(tag)                    # tag: the opener's room-stream-open "tag"
+    if offer is None or (offer.holder, offer.downloader) != (from_pid, to_pid):
+        return {"allow": False, "reason": "no such offer"}
+    return {"allow": True, "rate": 8 << 20}    # admitted, at most 8 MiB a second
+
+@host.stream_closed
+def closed(stream_id, from_pid, to_pid, nbytes, code):
+    relayed[from_pid] += nbytes
+```
+
+- **When it is asked.** Once the relay's own check has passed: both ends are joined in its room
+  and connected, and the opener is within the relay's limits (`--stream-*`). The open waits for
+  the answer. The relay's other work goes on meanwhile. A yes goes through the relay's own check
+  again, since either end may have left the room while it waited.
+- **What it gets.**
+  - `principal` is the opener's, as a call's `ctx.principal` is: the dict `host.authenticate`
+    gave, or `{"id": from_pid, "roles": []}` without that hook.
+  - `tag` is the plain admission tag the opener gave (`room-stream-open`'s `tag` option), `""`
+    without one. Unlike `META`, it stays readable on an encrypted stream.
+- **The verdict.**
+  - `True`, or `{"allow": True}`, admits the stream. A `rate` beside it caps the stream at that
+    many bytes a second, from 1 to 2**40 (0, or none, is no cap).
+  - `False`, `None` or `{"allow": False, "reason": why}` refuses it. So does a dict without
+    `"allow": True`: `{"reason": why}` refuses. The opener's `room-stream-open` raises with `code`
+    `refused` and the `reason` (`the relay's program refused it` without one). The receiver hears
+    nothing.
+  - A hook that raises, answers anything else, or has no answer within `--auth-timeout` seconds
+    (5) refuses the stream with `the relay's program could not judge it`, and the program logs
+    why.
+- **The refusal is the relay's.** It is marked `by_relay`, so a client sends the open once more
+  300 ms later, and the hook is asked again. Open with `(dict "retry" #f)` for a single answer.
+- **The cap.** The relay passes the receiver's credit on to the opener no faster than `rate`, a
+  second's worth at once, so the opener sends no faster and the relay holds no more bytes. The
+  credit that carries the encryption handshake goes whole, since it is the room for the opener's
+  first message, and it counts against the cap. So a low cap delays an encrypted stream's start
+  by about 4 KiB over the rate: a second at 4 KiB a second. Below about 80 bytes a second the
+  delay outlasts the opener's wait (about 50 s), and its open fails.
+- **`stream_closed`** hears each stream the relay carried as it ends:
+  - `stream_id`: its handle, `rs:` and its id in hex, as both ends name it;
+  - `nbytes`: the bytes the relay passed on to the receiver, encrypted and so a little more than
+    the plaintext. When a stream ends any way but the opener's `done`, what was still queued for
+    the receiver is dropped and not counted. After a `done` the queued bytes follow the close and
+    are counted;
+  - `code`: `done`, `refused` (the receiver's, or no first credit in 30 s), `flow`, `gone`,
+    `limit` or `error`.
+  - An open that was refused, or that its opener took back while it waited, is not a stream.
+  - The hook may be sync or async. One that raises is logged.
+- **Rules.** One of each per program, declared before it serves. Their events are lists of str, so
+  they need no pycvc beside arisrvx. `ServerHarness` does not model streams.
 
 ---
 
@@ -11493,7 +11607,24 @@ and the relay's limits are in
   roster (they joined it). It reads the roster about five times a second, so an open sent just
   after either end joined can be refused. An open the relay refuses as it comes is sent once more,
   300 ms later. A receiver's own refusal is final, and so is the relay's refusal of an offer that
-  went unanswered.
+  went unanswered. In arisrvx the program may decide too, by the stream's tag, and cap its rate
+  (§9.8.8).
+- **End to end.** A host with a device key (`state_device_key.h`; every build with
+  OpenSSL and libsodium, a browser's included) encrypts each stream it opens, and refuses any offer
+  that is not encrypted. The relay carries only ciphertext, sizes and timing. The tag stays plain,
+  for the relay's program, and both ends sign it, so a relay that changes it fails the handshake.
+  `META` travels encrypted, and the receiving program still gets it as it was, before it decides.
+  On a plain stream the tag is not authenticated: a receiver must not trust it there.
+  - Each end checks the other's handshake against the device key the relay publishes for that
+    participant (`conf.rooms.<room>.participants.<pid>.device.key`). It waits up to 5 s for that
+    key to arrive. A key that does not match ends the stream with `error`.
+  - A relay that publishes its own key for both ends could still sit in the middle. To rule that
+    out, the two users compare `(room-stream-fingerprint H)`, which is the same at both ends only
+    when no one is between them.
+  - An encrypted stream's first frame holds its meta, so `max_chunk` must hold 24 + 17 bytes and
+    the meta. An encrypted window is at least 1 KiB. A stream's keys are wiped when it ends.
+  - A host without a device key streams in the clear (`e2ee` `#f` in the status), and a host with
+    one takes none of its streams. RELAY_STREAMS.md §2 has the design.
 
 | verb | what |
 |---|---|
@@ -11501,12 +11632,13 @@ and the relay's limits are in
 | `(room-stream-send H DATA)` | send what credit allows of `DATA` (bytes, or a string's UTF-8) and return how many bytes it took. 0 means the window is full: wait for `room-stream-writable` |
 | `(room-stream-writable H [SECONDS])`, `-async` | wait until `H` has credit (`#t`), or has ended, or `SECONDS` pass (`#f`) |
 | `(room-stream-close H [CODE [REASON]])` | end `H`. `CODE` is `done`, `refused`, `flow`, `gone`, `limit` or `error`. The opener's default is `done`, which follows its data. A receiver's default is `refused` before it accepts and `done` after. `#t` when `H` was open |
-| `(on-room-stream F)` | take the oldest stream offered to this host and return `(F H FROM-PID META)`; `nil` when none is waiting. `F` accepts with `room-stream-accept` or refuses with `(room-stream-close H "refused")`. The relay refuses an offer still unanswered after 30 s, and a host keeps at most 32 waiting |
-| `(room-stream-accept H [WINDOW])` | accept `H`, granting its first `WINDOW` bytes (1 MiB). Reads grant more as they take bytes |
+| `(on-room-stream F)` | take the oldest stream offered to this host and return `(F H FROM-PID META)`; `nil` when none is waiting. `F` accepts with `room-stream-accept` or refuses with `(room-stream-close H "refused")`. An offer still unanswered after 30 s is refused (by the relay, or for an encrypted stream by this host, counting from its handshake), and a host keeps at most 32 waiting |
+| `(room-stream-accept H [WINDOW])` | accept `H`, granting its first `WINDOW` bytes (1 MiB; at least 1 KiB for an encrypted stream). Reads grant more as they take bytes |
 | `(room-stream-read H [MAX])`, `-async` | wait until bytes have come (at most `MAX` of them) or the stream has ended. At the end it returns `nil` after `done`, and raises after any other end |
 | `(on-room-stream-data H F)` | `(F H BYTES)` with the bytes waiting, `(F H nil)` once at a `done` end, and `nil` when there is nothing to take. Any other end raises each time, as a read does |
 | `(room-stream-file-send H FILE OFFSET LENGTH)`, `-async` | send `LENGTH` bytes of the picked file `FILE` (a `file-pick` handle, §10.8) from `OFFSET` as credit comes, and return how many it sent. The program never holds the bytes. Its progress (0 to 1) is posted to the call |
-| `(room-stream-status H)` | `{handle peer role state code reason sent received credit waiting window unsent tag}`, or `nil`. `state` is `opening`, `offered`, `open` or `ended`. `unsent` is what this host's transport has queued and not yet written, for all its streams |
+| `(room-stream-status H)` | `{handle peer role state code reason sent received credit waiting window unsent tag e2ee}`, or `nil`. `state` is `opening`, `offered`, `open` or `ended`. `unsent` is what this host's transport has queued and not yet written, for all its streams. `e2ee` is `#t` for an encrypted stream |
+| `(room-stream-fingerprint H)` | what the two users compare to know no relay sits between their devices: 40 hex digits in groups of 5, the same at both ends. `nil` for a plain stream |
 | `(room-stream-list)` | the status of each stream this host holds |
 
 - **An end is never mistaken for a whole stream.** A stream whose other end left (`gone`), or
@@ -11538,7 +11670,9 @@ and the relay's limits are in
 ```
 
 `ariadne_room_streams_test` runs the hosts' stream clients through a relay's own stream table and
-the verbs in two documents. The ctests `arisrv_stream_arigl_grpc` and `arisrv_stream_arigl_ws` run
+the verbs in two documents, with relays that lie: one that publishes another key, drops a stream's
+last message or a chunk, or strips the handshake. `relay_stream_e2ee_test` runs the handshake and
+the cipher natively and, as a page would, in a wasm build under node. The ctests `arisrv_stream_arigl_grpc` and `arisrv_stream_arigl_ws` run
 two arigl clients through stock arisrv (`src/arisrv/tests/stream_arigl.ari`).
 
 ---

@@ -467,7 +467,7 @@ void sim_world::step(int num_threads) {
     std::vector<std::int32_t> flips(n_);
     sense_batch(truth_.data(), rows_, cols_, cfg_.min_x, cfg_.min_y, cfg_.max_x, cfg_.max_y, ag,
                 nullptr, 0, nullptr, 0, pl, cfg_.l_occ, cfg_.l_free, cfg_.l_clamp, flips.data(),
-                num_threads, pool_, &sense_scratch_);
+                num_threads, pool_, &sense_scratch_.v);
     if (mat_belief && mat_bp_.rule == seen_rule::disc) {
       const double R = mat_bp_.material_range_m > 0.0 ? mat_bp_.material_range_m : cfg_.range_m;
       for (int i = 0; i < n_; ++i)
@@ -1273,7 +1273,7 @@ void sim_world::step(int num_threads) {
   // minclr_ was filled by the drive. snapshot() gives the world-metre arrays;
   // clearance must be METRES-double (min_clearance_world / scale), not the raw
   // normalized minclr_.
-  if (stats_) {
+  if (stats_.v) {
     // The feed's scratch follows the agent count (add_agent, remove_agent).
     st_pos_.resize(static_cast<std::size_t>(2) * n_);
     st_head_.resize(n_);
@@ -1308,8 +1308,8 @@ void sim_world::step(int num_threads) {
       st_coph_.resize(n_);
     st_smp_.coph = st_coph_fed_ ? st_coph_.data() : nullptr;
     st_coph_fed_ = false;
-    stats_->step(st_pos_.data(), st_head_.data(), st_spd_.data(), st_mode_.data(),
-                 st_reached_.data(), st_smp_);
+    stats_.v->step(st_pos_.data(), st_head_.data(), st_spd_.data(), st_mode_.data(),
+                   st_reached_.data(), st_smp_);
   }
 
   if (prof_.on) {
@@ -2115,20 +2115,20 @@ void sim_world::begin_nav_stats(const nav_stats_params &p, const budget_policy &
       return false;
     return truth_[static_cast<std::size_t>(r) * cols_ + c] != 0;
   };
-  stats_ = std::make_unique<nav_stats_collector>(p);
-  stats_->begin_episode(n_, static_cast<double>(cfg_.veh.dt), st_pos_.data(), goalw.data(), b,
-                        std::move(scene_id), seed, std::move(checkpoint));
+  stats_.v = std::make_unique<nav_stats_collector>(p);
+  stats_.v->begin_episode(n_, static_cast<double>(cfg_.veh.dt), st_pos_.data(), goalw.data(), b,
+                          std::move(scene_id), seed, std::move(checkpoint));
 }
 
 episode_nav_stats sim_world::nav_stats() const {
-  if (!stats_)
+  if (!stats_.v)
     throw std::runtime_error(
         "cvc::nav::sim_world::nav_stats: not armed (call begin_nav_stats first)");
-  return stats_->finish();
+  return stats_.v->finish();
 }
 
 void sim_world::feed_coph(std::span<const coph_sample> samples) {
-  if (!stats_)
+  if (!stats_.v)
     return; // nav_stats is not armed: the run is untouched
   st_coph_.assign(samples.begin(), samples.end());
   st_coph_fed_ = true;
@@ -2390,6 +2390,67 @@ void sim_world::refresh_columns() {
   cfg_.veh.L_col = col(L_col_);
 }
 
+long sim_world::saved_state::step_count() const { return w_ ? w_->gstep_ : 0; }
+int sim_world::saved_state::size() const { return w_ ? w_->n_ : 0; }
+
+sim_world::saved_state sim_world::save_state() const {
+  if (stats_.v)
+    throw std::logic_error("sim_world::save_state: nav_stats is armed (its record is not saved)");
+  saved_state s;
+  s.w_ = std::shared_ptr<const sim_world>(new sim_world(*this));
+  return s;
+}
+
+void sim_world::restore_state(const saved_state &s) {
+  if (!s.w_)
+    throw std::invalid_argument("sim_world::restore_state: no saved state");
+  if (stats_.v)
+    throw std::logic_error("sim_world::restore_state: nav_stats is armed");
+  const sim_world &from = *s.w_;
+  if (from.rows_ != rows_ || from.cols_ != cols_)
+    throw std::invalid_argument("sim_world::restore_state: the saved world is " +
+                                std::to_string(from.rows_) + "x" + std::to_string(from.cols_) +
+                                ", this one " + std::to_string(rows_) + "x" +
+                                std::to_string(cols_));
+  // The host's wiring, and what this world last published, stay this world's.
+  cvc::thread_pool *const pool = pool_;
+  vehicle_plant *const plant = plant_;
+  const ext_force ext = ext_;
+  intent_channel *const chan = yield_chan_;
+  const step_profile prof = prof_;
+  nav_samplers smp = std::move(st_smp_);
+  std::string pub_prefix = std::move(pub_agents_prefix_);
+  const long pub_rev = pub_agents_rev_;
+  std::vector<std::uint64_t> pub_ids = std::move(pub_agents_ids_);
+  *this = from;
+  pool_ = pool;
+  plant_ = plant;
+  ext_ = ext;
+  yield_chan_ = chan;
+  prof_ = prof;
+  st_smp_ = std::move(smp);
+  pub_agents_prefix_ = std::move(pub_prefix);
+  pub_agents_rev_ = pub_rev;
+  pub_agents_ids_ = std::move(pub_ids);
+  // The vehicle's per-agent columns point at this world's own (the saved copy's still point at the
+  // world it was copied from).
+  const auto repoint = [](const float *&p, const std::vector<float> &mine) {
+    if (p)
+      p = mine.empty() ? nullptr : mine.data();
+  };
+  repoint(cfg_.veh.rr_col, rr_col_);
+  repoint(cfg_.veh.body_rr_col, body_rr_col_);
+  repoint(cfg_.veh.mass_col, mass_col_);
+  repoint(cfg_.veh.vmax_col, vmax_col_);
+  repoint(cfg_.veh.a_max_col, a_max_col_);
+  repoint(cfg_.veh.L_col, L_col_);
+  if (terrain_on_ || ter_drive_.stack) {
+    ter_view_.data = ter_stack_.data();
+    ter_drive_.stack = &ter_view_;
+    ter_slope_.data = ter_.slope.data();
+  }
+}
+
 namespace {
 void check_resizable(const vehicle_plant *plant, const char *who) {
   if (plant && !plant->resizable())
@@ -2462,12 +2523,12 @@ std::uint64_t sim_world::add_agent(const agent_spec &a) {
   if (plant_)
     plant_read(); // its pose, speed and limits as the plant has them
   ++ident_rev_;
-  if (stats_) { // nav_stats counts it from here, from where it stands toward its goal
+  if (stats_.v) { // nav_stats counts it from here, from where it stands toward its goal
     std::vector<float> pos(static_cast<std::size_t>(2) * n_), goal(pos.size());
     snapshot(pos.data(), nullptr, nullptr, nullptr, nullptr);
     goals_world(goal.data());
-    stats_->add_agent(&pos[static_cast<std::size_t>(2) * i],
-                      &goal[static_cast<std::size_t>(2) * i]);
+    stats_.v->add_agent(&pos[static_cast<std::size_t>(2) * i],
+                        &goal[static_cast<std::size_t>(2) * i]);
   }
   return ids_[i];
 }
@@ -2477,8 +2538,8 @@ bool sim_world::remove_agent(std::uint64_t id) {
   const int i = index_of(id);
   if (i < 0)
     return false;
-  if (stats_) // nav_stats keeps its record and moves the indices after it down
-    stats_->remove_agent(i);
+  if (stats_.v) // nav_stats keeps its record and moves the indices after it down
+    stats_.v->remove_agent(i);
   if (plant_)
     plant_->remove_vehicle(i);
   const int plane = map_id_[static_cast<std::size_t>(i)];

@@ -319,6 +319,29 @@ public:
   // Whether follow() has anchored the world on a clock since it was built or restarted (its first
   // call does, and runs no step). A world trace starts on an anchored world (world_trace.h).
   bool anchored() const;
+
+  // The world as it is between two follows, kept in memory (OW7j, world_trace.h's keyframes): its
+  // vehicles' state (WorldVehicles::save_state, which holds the physics world's) or, with none, the
+  // physics world's (physics::world::save), and where it follows its clock from.
+  // restore_state(s) puts it back on a world made the same way (the same document, its entities
+  // spawned and despawned in the same order), anchored on the same clock: the next follow() steps
+  // from there as the saved world did. Both throw std::runtime_error, saying why, for a world
+  // whose state they don't hold: one not anchored, deferred to a holon's worker, with water, a
+  // scene wind or weather (which step on their own), or with people's bodies in it; restore_state
+  // also for a world not made the same way.
+  class saved_state {
+  public:
+    explicit operator bool() const { return static_cast<bool>(d_); }
+    std::uint64_t clock_tick() const;   // the clock tick the world had stepped to
+    std::uint64_t physics_tick() const; // the physics world's
+
+  private:
+    friend class SceneWorld;
+    struct data;
+    std::shared_ptr<const data> d_;
+  };
+  saved_state save_state() const;
+  void restore_state(const saved_state &s);
   // While deferred, on the host's thread: sync(), then the telemetry follow() leaves out when any
   // step ran since the last call, or, when none did and the host's clock held where it was, the
   // telemetry of where the world stopped, once (as follow() writes it). Returns how many ran.

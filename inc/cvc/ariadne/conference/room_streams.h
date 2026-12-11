@@ -25,11 +25,29 @@
 //               set_on_stream_frame callback (on_frame()), and ends every stream `gone` when the
 //               host loses its relay (fail_all()). Thread-safe: frames arrive on a reader thread
 //               (or a browser's event loop), the verbs run on the program's.
-//   META        a StreamOpen's meta is a CBOR map, {"meta": bytes, "tag": text}: the application's
-//               own (the opener's value, typed CBOR as room-call's arguments are) and an optional
-//               plain admission tag for the relay's program (RELAY_STREAMS.md §3). An open whose
-//               meta is not that map came from another kind of client: its meta is the
-//               application's, as bytes, with no tag.
+//   META        a StreamOpen's meta is a CBOR map, {"meta": bytes, "tag": text, "x9": bytes}: the
+//               application's own (the opener's value, typed CBOR as room-call's arguments are),
+//               an optional plain admission tag for the relay's program (RELAY_STREAMS.md §3), and
+//               the opener's half of the end-to-end handshake. An open whose meta is not that map
+//               came from another kind of client: its meta is the application's, as bytes, with
+//               no tag.
+//   E2EE        a client given its device key (set_e2ee) encrypts every stream it opens end to end
+//               (RELAY_STREAMS.md §2.2, X9; relay_stream_e2ee.h) and refuses every offer that is
+//               not. Each end checks the other's handshake against the device key the relay
+//               published for it (participants.<pid>.device.key, room_net.h), waiting up to
+//               kStreamKeyWaitMs for it to arrive; a mismatch closes the stream `error`. The
+//               application's meta then goes as the stream's first message, for which the receiver
+//               gives room at once (kStreamMetaCredit): the program is offered the stream with its
+//               meta decrypted, and its accept is the opener's answer. The first message, and then
+//               the program's answer, must come within kStreamOfferWaitMs of the handshake credit,
+//               or this end refuses the stream (the relay has had its first credit). Both ends sign
+//               the tag, so a relay that changes it fails the handshake; on a plain stream the tag
+//               is not authenticated, and a receiver must not trust it. The opener's `done`
+//               follows its last message, which the receiver must see before a `done` ends a read
+//               with nil; the opener keeps 17 bytes of credit for it, and an encrypted window is at
+//               least kStreamWindowMinE2ee. A stream's keys are wiped when it ends. Without a
+//               device key (no OpenSSL in the build, no seed) a client's streams are plain, and a
+//               client with one refuses them.
 //   RETRY       a relay admits an open only when both ends are in its room's roster, which arisrv
 //               reads about five times a second, so an open sent just after either end joined can
 //               be refused. An open the RELAY refuses as it comes (StreamClose.by_relay) is sent
@@ -60,8 +78,10 @@
 //                                         returns (F H FROM-PID META); nil when none is waiting.
 //                                         F accepts with (room-stream-accept H [WINDOW]) or
 //                                         refuses with (room-stream-close H "refused"); an offer
-//                                         left waiting 30 s is refused by the relay.
-//   (room-stream-accept H [WINDOW])       grants the first WINDOW bytes (1 MiB).
+//                                         left waiting 30 s is refused: by the relay, or for an
+//                                         encrypted stream by this host.
+//   (room-stream-accept H [WINDOW])       grants the first WINDOW bytes (1 MiB; at least
+//                                         kStreamWindowMinE2ee for an encrypted stream).
 //   (room-stream-read H [MAX])            parks until bytes have come (at most MAX of them, as
 //                                         bytes) or the stream has ended: nil after a `done`; any
 //                                         other end raises with its code and reason, so a stream
@@ -75,7 +95,10 @@
 //                                         sent; the program never holds them. A browser's file is
 //                                         read slice by slice from the page's event loop. -async.
 //   (room-stream-status H)                {handle peer role state code reason sent received
-//                                         credit waiting window unsent tag}, or nil.
+//                                         credit waiting window unsent tag e2ee}, or nil.
+//   (room-stream-fingerprint H)           what the two users compare to know no relay sits
+//                                         between their devices: 40 hex digits in groups of 5,
+//                                         the same at both ends. Nil for a plain stream.
 //   (room-stream-list)                    the status of each stream this host holds.
 
 #include <chrono>
@@ -90,6 +113,7 @@
 
 namespace cvc {
 class app;
+class state_device_signer;
 namespace ariadne {
 namespace conference {
 
@@ -98,6 +122,16 @@ namespace conference {
 constexpr std::uint64_t kStreamWindowDefault = 1u << 20;
 constexpr std::uint32_t kStreamChunkDefault = 64u << 10;
 constexpr int kStreamRetryMs = 300;
+// End to end: how long a handshake waits for the peer's published key (looked for every
+// kStreamKeyPollMs), an offer for the program to take it, and the room a receiver gives the
+// opener's first message (the header, and at most 4 KiB of meta in one message).
+constexpr int kStreamKeyWaitMs = 5000;
+constexpr int kStreamKeyPollMs = 100;
+constexpr int kStreamOfferWaitMs = 30000;
+constexpr std::uint64_t kStreamMetaCredit = 24 + 17 + 4096;
+// The least window a receiver grants an encrypted stream (a smaller one is raised to it): room for
+// chunks beside the 17 bytes the opener keeps back for its last message.
+constexpr std::uint64_t kStreamWindowMinE2ee = 1024;
 // Offers waiting for on-room-stream at once; one more is refused `limit`.
 constexpr std::size_t kStreamOffersMax = 32;
 // Ended streams kept for room-stream-status before the oldest is forgotten.
@@ -105,10 +139,13 @@ constexpr std::size_t kStreamEndedKept = 64;
 
 // "rs:" and the stream id in hex; "" for an id that is not kRelayStreamIdBytes long.
 std::string stream_handle(const std::string &stream_id);
-// A StreamOpen's meta from the application's (META) and the admission tag (TAG), and back. A meta
-// that is not one decodes as the application's with no tag (and false).
-std::string stream_meta_wire(const std::string &meta, const std::string &tag);
-bool parse_stream_meta(const std::string &wire, std::string &meta, std::string &tag);
+// A StreamOpen's meta from the application's (META), the admission tag (TAG) and the opener's half
+// of the handshake (HELLO), and back. A meta that is not one decodes as the application's with no
+// tag (and false).
+std::string stream_meta_wire(const std::string &meta, const std::string &tag,
+                             const std::string &hello = std::string());
+bool parse_stream_meta(const std::string &wire, std::string &meta, std::string &tag,
+                       std::string *hello = nullptr);
 
 class room_stream_client {
 public:
@@ -136,6 +173,21 @@ public:
   void fail_all(const std::string &why);
   // A stream frame from the relay: the transport's set_on_stream_frame callback.
   void on_frame(cvc::relay_stream_frame &&f);
+
+  // ── end to end ──
+  // The device key the relay published for PID (32 raw bytes, room_net.h's
+  // read_participant_device_key), or "" when there is none yet. Called on any thread.
+  using key_lookup_fn = std::function<std::string(const std::string &pid)>;
+  // Encrypt every stream from now on with SIGNER, this device's key for the relay, and check each
+  // peer's handshake against LOOKUP; refuse offers that are not encrypted. A null SIGNER, or a
+  // build without relay_stream_e2ee_available(), leaves the streams plain.
+  void set_e2ee(std::shared_ptr<const cvc::state_device_signer> signer, key_lookup_fn lookup);
+  bool e2ee() const;
+  // How long a handshake waits for a peer's key, and an offer for the program (tests shorten them).
+  void set_waits(std::chrono::milliseconds key_wait, std::chrono::milliseconds offer_wait);
+  // What the users of both ends compare (x9_fingerprint of both device keys); "" for a plain
+  // stream, or one whose handshake is not done.
+  std::string fingerprint(const std::string &h) const;
 
   // ── the opener ──
   struct open_options {
@@ -205,6 +257,7 @@ public:
     std::uint64_t window = 0;   // receiver: the window it granted
     std::uint64_t unsent = 0;   // the stream bytes this host's transport has not written yet
     std::string tag;            // the admission tag
+    bool e2ee = false;          // encrypted end to end
   };
   bool status_of(const std::string &h, status &out) const;
   std::vector<status> statuses() const;

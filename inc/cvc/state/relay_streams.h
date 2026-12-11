@@ -72,8 +72,10 @@ struct relay_stream_frame {
   std::string from_pid;        // the relay sets it; an opener's value is ignored
   std::string meta;            // the application's, at most kRelayStreamMetaMax bytes
   std::uint32_t max_chunk = 0; // 0: the relay's chunk limit
-  // credit: how many more bytes the receiver will take
+  // credit: how many more bytes the receiver will take, and with the first, the receiver's half of
+  // the end-to-end handshake (X9; at most kRelayStreamMetaMax bytes, opaque to the relay)
   std::uint64_t credit = 0;
+  std::string handshake;
   // data
   std::uint64_t seq = 0; // from 0, one more each frame
   std::string bytes;
@@ -85,7 +87,8 @@ struct relay_stream_frame {
 
 relay_stream_frame relay_stream_open(std::string stream_id, std::string room, std::string to_pid,
                                      std::string meta = std::string(), std::uint32_t max_chunk = 0);
-relay_stream_frame relay_stream_credit(std::string stream_id, std::uint64_t bytes);
+relay_stream_frame relay_stream_credit(std::string stream_id, std::uint64_t bytes,
+                                       std::string handshake = std::string());
 relay_stream_frame relay_stream_data(std::string stream_id, std::uint64_t seq, std::string bytes);
 relay_stream_frame relay_stream_close(std::string stream_id, relay_stream_code code,
                                       std::string reason = std::string());
@@ -101,6 +104,8 @@ struct relay_stream_limits {
   std::uint32_t chunk_max = 256u << 10;            // the largest data a frame may carry
   std::chrono::milliseconds credit_timeout{30000}; // an open with no first credit after this:
                                                    // `refused`
+  std::chrono::milliseconds admit_timeout{5000};   // an open the host's hook has not answered
+                                                   // after this: `refused`
 };
 
 // What one stream holds queued on its receiver's link: payload bytes now, and the most at once.
@@ -143,7 +148,8 @@ public:
   std::uint64_t queued_bytes() const;
   std::size_t queued_frames() const;
   // Drop the queued items counted on `meter` (one stream's data); their bytes leave the queue.
-  void drop(const std::shared_ptr<relay_stream_meter> &meter);
+  // Returns their payload: the stream's data that will not be written.
+  std::uint64_t drop(const std::shared_ptr<relay_stream_meter> &meter);
   // Drop the queue and take nothing more; pop() returns false from now on.
   void close();
   bool closed() const;
@@ -162,8 +168,8 @@ private:
   std::unique_ptr<queue> _q;
 };
 
-// What the relay's admit hook is asked about an open (RELAY_STREAMS.md §3 adds the host's hook
-// here). `from_principal` is the opener's connection's principal ("" without an authenticator).
+// What the relay's admit hooks are asked about an open. `from_principal` is the opener's
+// connection's principal ("" without an authenticator).
 struct relay_stream_request {
   std::string room;
   std::string from_pid;
@@ -176,6 +182,42 @@ struct relay_stream_request {
 using relay_stream_admit =
     std::function<relay_stream_code(const relay_stream_request &request, std::string &reason)>;
 
+// The host's answer about an open (RELAY_STREAMS.md §3: arisrvx's @stream_admit).
+struct relay_stream_verdict {
+  relay_stream_code code = relay_stream_code::none; // none admits; `refused` or `limit` does not
+  std::string reason;                               // a refusal's
+  std::uint64_t rate = 0; // an admitted stream's cap, in data bytes a second (0: none)
+};
+// The host's hook. The table asks it about each open its admit hook let through, after that
+// check, without the table's lock, on the thread that handed the table the open. The host
+// answers once, then or later and from any thread, with relay_streams::answer_admit(ticket, ...).
+// Until it does the open waits: its id is taken and it counts among its opener's streams. One
+// unanswered after limits.admit_timeout is refused. A yes forwards it only if the admit hook
+// still lets it through.
+using relay_stream_host_admit =
+    std::function<void(std::uint64_t ticket, const relay_stream_request &request)>;
+// Told, without the lock, of each ticket the table gave up on unanswered (the open ran out of
+// time, or its opener closed it or went), so the host can let go of what waits for its answer.
+using relay_stream_host_forget = std::function<void(std::uint64_t ticket)>;
+
+// A stream that closed, as the table tells its host (arisrvx's @stream_closed). Each stream
+// the table forwarded closes once; an open it refused or that waited on the host is no stream.
+struct relay_stream_closed {
+  std::string stream_id;
+  std::string room;
+  std::string from_pid;
+  std::string to_pid;
+  // The data the relay passed on to the receiver: what the opener sent, less what was still
+  // queued for the receiver when the stream closed any way but the opener's own close (which its
+  // data follows), and so dropped.
+  std::uint64_t bytes = 0;
+  relay_stream_code code = relay_stream_code::none;
+  std::string reason;
+  double age_s = 0.0;
+};
+// Called without the table's lock, on the thread that closed the stream. It must not block.
+using relay_stream_on_closed = std::function<void(const relay_stream_closed &closed)>;
+
 // One open stream, as the relay sees it.
 struct relay_stream_report {
   std::string stream_id;
@@ -186,6 +228,8 @@ struct relay_stream_report {
   std::uint64_t sent = 0;        // data the opener sent
   std::uint64_t queued = 0;      // data queued for the receiver now
   std::uint64_t queued_peak = 0; // the most queued at once
+  std::uint64_t rate = 0;        // the host's cap, data bytes a second (0: none)
+  std::uint64_t held = 0;        // granted credit the cap holds back from the opener now
   bool credited = false;         // the receiver's first credit came
   double age_s = 0.0;
 };
@@ -198,8 +242,12 @@ struct relay_stream_report {
 // stream frame an accepted connection sends, with the pid that connection holds, and calls
 // link_gone() when the connection ends. The table:
 //   - forwards an open to the link of the connection holding `to_pid`, with `from_pid` set to the
-//     opener's, when the admit hook says both are joined in `room`, the receiver's link is live,
-//     and the opener is within its limits; otherwise it answers the opener `refused` or `limit`;
+//     opener's, when the admit hook says both are joined in `room`, the host's hook (if any)
+//     admits it, the receiver's link is live, and the opener is within its limits; otherwise it
+//     answers the opener `refused` or `limit`;
+//   - holds back the credit of a stream the host capped (relay_stream_verdict::rate), passing it
+//     on to the opener no faster than the cap (a credit that carries the X9 handshake goes
+//     whole), so the opener sends no faster;
 //   - forwards credit from the receiver to the opener, and data from the opener to the receiver,
 //     checking that the data stays within the credit (`flow`) and in order (`error`), and that
 //     the credit outstanding stays within window_max (`limit`);
@@ -209,7 +257,8 @@ struct relay_stream_report {
 //   - closes a connection's streams when it goes, and sends the other end `gone`.
 // A close from the opener follows its data to the receiver; any other close drops the data still
 // queued for the receiver. A stream id is unique among the streams of both its ends, so a client
-// names a stream by its id alone. Thread-safe: one lock over the table, never held across a write.
+// names a stream by its id alone. Thread-safe: one lock over the table, never held across a write
+// or a call of the host's hooks (set_host_admit, set_on_closed).
 class relay_streams {
 public:
   explicit relay_streams(relay_stream_limits limits = relay_stream_limits());
@@ -220,8 +269,17 @@ public:
   relay_stream_limits limits() const;
   void set_limits(const relay_stream_limits &limits);
   // Who may open a stream to whom (arisrv: both joined in its room). Unset admits any two pids
-  // whose connections the transports find.
+  // whose connections the transports find. Called under the table's lock.
   void set_admit(relay_stream_admit admit);
+  // The host's say on each open that admit let through (arisrvx: its program's @stream_admit),
+  // and what it is told of the tickets the table gave up on (FORGET may be unset). Unset, admit's
+  // yes is enough.
+  void set_host_admit(relay_stream_host_admit hook, relay_stream_host_forget forget = nullptr);
+  // The host's answer to the open `ticket` named. False when no open waits on it: answered, out of
+  // time, or closed or gone with its opener.
+  bool answer_admit(std::uint64_t ticket, const relay_stream_verdict &verdict);
+  // Told of each stream as it closes (arisrvx: its program's @stream_closed).
+  void set_on_closed(relay_stream_on_closed on_closed);
 
   // A transport's way to find the live link of the connection holding `pid` (nullptr when none
   // does). Called under the table's lock: it must not call back into the table.
@@ -236,12 +294,14 @@ public:
   // The connection of `link` went: its streams close, and their other ends are sent `gone`. The
   // table never touches `link` again.
   void link_gone(relay_stream_link &link);
-  // Close each stream whose first credit is overdue. Returns how many. Call it periodically (a
-  // transport's probe thread does).
+  // Close each stream whose first credit is overdue, refuse each open whose host's answer is
+  // overdue, and pass on the credit capped streams may have now. Returns how many it closed or
+  // refused. Call it periodically (a transport's probe thread does, every 50 ms).
   std::size_t sweep();
 
   std::vector<relay_stream_report> reports() const;
   std::size_t open_count() const;
+  std::size_t pending_count() const; // opens waiting on the host's hook
   std::uint64_t total_opened() const noexcept { return _opened.load(); }
   std::uint64_t total_refused() const noexcept { return _refused.load(); } // opens answered
   // Streams that closed with `code` (each stream once, by whatever closed it first).
