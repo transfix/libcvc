@@ -367,6 +367,19 @@ int main() {
       chk(node_xyz(sga, "avatar_A", body) && near(body[2], 0.5 * 2.2, 1e-3) &&
               sga.getGraphics("avatar_A_part1") != nullptr,
           "a taller archetype stands the marker taller, still wearing its hat");
+      // A participant's own pick (ARIADNE_WORLDS.md section 18.12, as the relay ruled it): its
+      // marker on its person's body, everyone else's on the room's.
+      cvc::ariadne::avatar_archetype small;
+      small.id = "small";
+      small.body.height = 1.32;
+      h.set_archetypes({tall, small}, cvc::ariadne::section_stamp{1, 2, 0});
+      h.take_archetype("B", "small");
+      frames(1);
+      chk(node_xyz(sga, "avatar_B", crown) && near(crown[2], 0.5 * 1.32, 1e-3) &&
+              node_xyz(sgb, "avatar_B", crown) && near(crown[2], 0.5 * 1.32, 1e-3),
+          "B's own pick stands its marker at its person's height, to A and to itself");
+      chk(node_xyz(sga, "avatar_A", body) && near(body[2], 0.5 * 2.2, 1e-3),
+          "and A's stays the room's person's");
 
       rs::write_avatar_choice(app, "looks", "A", rs::avatar_choice{"crimson", "none"});
       frames(20);

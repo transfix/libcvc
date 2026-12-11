@@ -343,13 +343,17 @@ archetype_status read_archetype_status(cvc::app &app, const std::string &room,
 void serve_archetype(holon &h, cvc::app &app, const std::string &room, const std::string &pid) {
   const std::string want = read_requested_archetype(app, room, pid);
   const archetype_status st = read_archetype_status(app, room, pid);
-  if (st.answered && st.archetype == want)
-    return; // ruled on already (a refusal waits for a new ask)
+  // Ruled on already (a refusal waits for a new ask) -- unless it is a person granted that this
+  // holon does not have it as (one built again: a new rate), which it is given again.
+  const avatar_archetype *person = want.empty() ? nullptr : h.rules().find_avatar(want);
+  const bool lost = st.ok && person && person->vehicle.empty() && h.archetype_of(pid) != want;
+  if (st.answered && st.archetype == want && !lost)
+    return;
   std::string why;
   const bool ok = h.set_archetype(pid, want, &why);
-  // Said when it was asked for, refused, or made a vehicle: a person who never asked writes
-  // nothing.
-  if (!want.empty() || !ok || h.embodies(pid) != 0)
+  // Said when it was asked for, refused, made a vehicle, or back to the first after another: a
+  // person who never asked writes nothing.
+  if (!want.empty() || !ok || h.embodies(pid) != 0 || st.answered)
     set_replicated(app, leaf(room, pid, {"archetype_status"}),
                    want + (ok ? std::string(":ok") : ":refused: " + why));
 }
@@ -680,6 +684,10 @@ void client_pump(holon &h, cvc::app &app, const std::string &room, const std::st
     if (!h.has_participant(p.pid))
       h.add_participant(p.pid, local, have ? s : cvc::physics::body_state{},
                         /*pose_known=*/have);
+    // Its person as the relay ruled (a G1 among people, section 18.12): our prediction's body and
+    // controller, or a peer's box. A refusal leaves what it had.
+    if (const archetype_status st = read_archetype_status(app, room, p.pid); st.answered && st.ok)
+      h.take_archetype(p.pid, st.archetype);
     if (ride && ride->drive.valid())
       h.predict_vehicle(p.pid, ride->drive); // a no-op while its numbers stay the same
     else if (ride)
@@ -1315,7 +1323,6 @@ void world_replica::follow_wakes(cvc::app &app, const std::string &room, const h
   const std::uint64_t driving = read_driving(app, room, self_pid);
   const std::string own_pid = driving != 0 ? conference::entity_pid(driving) : self_pid;
   const holon *shown_entities = entities ? &entities->playout() : nullptr;
-  const avatar_body &body = h.body();
   for (auto &[node, f] : _wakes) {
     std::uint32_t own = ph::wake_replica::kNobody;
     for (const conference::room_wake_source &s : f.record.sources)
@@ -1349,8 +1356,10 @@ void world_replica::follow_wakes(cvc::app &app, const std::string &room, const h
     const std::uint64_t tick = static_cast<std::uint64_t>(std::floor(shown));
     std::vector<ph::wake_source> sources;
     for (const heard &w : who) {
-      // Its shape: a boat's hull (its preset's), or an avatar's box; made once per pid.
+      // Its shape: a boat's hull (its preset's), or an avatar's box (its person's body); made once
+      // per pid.
       std::shared_ptr<const ph::wake_shape> &shape = _wake_shapes[w.pid];
+      const avatar_body &body = h.avatar_body_of(w.pid);
       bool avatar = false;
       if (std::uint64_t id = 0; conference::parse_entity_pid(w.pid, id)) {
         const conference::room_entity *e = entities ? entities->find(id) : nullptr;

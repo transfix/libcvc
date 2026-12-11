@@ -912,8 +912,9 @@ const avatar_controller *world_rules::find_controller(const std::string &id) con
   return nullptr;
 }
 
-const avatar_controller &world_rules::controller() const {
-  const avatar_archetype &a = avatar();
+const avatar_controller &world_rules::controller() const { return controller_of(avatar()); }
+
+const avatar_controller &world_rules::controller_of(const avatar_archetype &a) const {
   const avatar_controller *c = a.controllers.empty() ? nullptr : find_controller(a.controllers[0]);
   return c ? *c : fallback_controller;
 }

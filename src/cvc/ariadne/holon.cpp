@@ -84,16 +84,14 @@ quat unit(quat q) {
   return n > 0.0 && std::isfinite(n) ? quat{q.w / n, q.x / n, q.y / n, q.z / n} : quat{};
 }
 
-// The walker's jump speed (m/s) under R: its controller's jump_speed, 4 m/s (about 0.8 m) when it
+// The walker's jump speed (m/s) under controller C: its jump_speed, 4 m/s (about 0.8 m) when it
 // names none.
-double jump_speed_of(const world_rules &r) { return r.controller().param("jump_speed", 4.0); }
+double jump_speed_of(const avatar_controller &c) { return c.param("jump_speed", 4.0); }
 
-// The swimming R's controller does (OW9c): walker@2's knobs, off for anything else.
-avatar_swim swim_of(const world_rules &r) {
-  const avatar_controller &c = r.controller();
+// The swimming C does (OW9c): walker@2's knobs, off for anything else.
+avatar_swim swim_of(const avatar_controller &c) {
   return c.kernel == "walker" && c.version == 2 ? avatar_swim_of(c.params) : avatar_swim{};
 }
-bool swims_under(const world_rules &r) { return swim_of(r).on; }
 
 // The robot's MuJoCo ground (humanoid@1): a height field it can take whole, holes-free and at
 // most this many samples (a generated world's 1200 m at 5 m is 241 x 241); else null, a flat
@@ -144,12 +142,11 @@ std::shared_ptr<const cvc::height_field> terrain_of(SceneWorld *scene,
   return robot_terrain(f);
 }
 
-// humanoid@1 under R (section 18.12): the robot's knobs, model and ground (TERRAIN); off for any
-// other controller, for a client that predicts with the walker, and where the model cannot be
-// found or run (WHY says which, for the last two).
-avatar_humanoid humanoid_of(const world_rules &r, const holon_config &cfg, holon_role role,
+// humanoid@1 as controller C (section 18.12): the robot's knobs, model and ground (TERRAIN); off
+// for any other controller, for a client that predicts with the walker, and where the model cannot
+// be found or run (WHY says which, for the last two).
+avatar_humanoid humanoid_of(const avatar_controller &c, const holon_config &cfg, holon_role role,
                             std::shared_ptr<const cvc::height_field> terrain, std::string &why) {
-  const avatar_controller &c = r.controller();
   if (!(c.kernel == "humanoid" && c.version == 1))
     return {};
   if (role == holon_role::client && !cfg.humanoid_prediction)
@@ -169,6 +166,20 @@ avatar_humanoid humanoid_of(const world_rules &r, const holon_config &cfg, holon
   h.terrain = std::move(terrain);
   return h;
 }
+
+// An avatar that is person A under R (avatar_world's kind): A's body, and its controller's jump,
+// swimming and robot (humanoid_of; WHY as there).
+avatar_kind kind_of(const avatar_archetype &a, const world_rules &r, const holon_config &cfg,
+                    holon_role role, const std::shared_ptr<const cvc::height_field> &terrain,
+                    std::string &why) {
+  const avatar_controller &c = r.controller_of(a);
+  avatar_kind k;
+  k.body = a.body;
+  k.jump_speed = jump_speed_of(c);
+  k.swim = swim_of(c);
+  k.humanoid = humanoid_of(c, cfg, role, terrain, why);
+  return k;
+}
 } // namespace
 
 std::string find_mujoco_menagerie(const std::string &given) {
@@ -187,14 +198,36 @@ std::string find_mujoco_menagerie(const std::string &given) {
   return std::string();
 }
 
-void holon::apply_humanoid(avatar_world &w, const world_rules &r, SceneWorld *scene) {
+void holon::apply_kinds(avatar_world &w, const world_rules &r, SceneWorld *scene) {
   std::string why;
-  const avatar_humanoid h = humanoid_of(r, _cfg, _role, terrain_of(scene, _statics_list), why);
+  const std::shared_ptr<const cvc::height_field> terrain = terrain_of(scene, _statics_list);
+  // The room's person, every avatar's kind but those whose participants picked another.
+  const avatar_kind room = kind_of(r.avatar(), r, _cfg, _role, terrain, why);
+  w.set_body(room.body);
+  w.set_jump_speed(room.jump_speed);
+  w.set_swim(room.swim);
   try {
-    w.set_humanoid(h);
+    w.set_humanoid(room.humanoid);
   } catch (const std::exception &e) {
     why = e.what();
     w.set_humanoid(avatar_humanoid{});
+  }
+  for (const auto &[pid, p] : _participants) {
+    if (!w.has_avatar(pid))
+      continue;
+    const avatar_archetype &a = person_of(p, r);
+    if (a.id == r.avatar().id) {
+      w.clear_kind(pid);
+      continue;
+    }
+    avatar_kind k = kind_of(a, r, _cfg, _role, terrain, why);
+    try {
+      w.set_kind(pid, k);
+    } catch (const std::exception &e) { // its robot cannot be made: the box
+      why = e.what();
+      k.humanoid = avatar_humanoid{};
+      w.set_kind(pid, k);
+    }
   }
   if (!why.empty() && why != _humanoid_note)
     std::fprintf(stderr, "holon: humanoid@1's avatars walk as boxes (%s)\n", why.c_str());
@@ -235,9 +268,7 @@ holon::holon(holon_role role, holon_config cfg)
       _world = std::make_unique<avatar_world>(_clock.fixed_dt(), _cfg.rules.avatar().body,
                                               _cfg.rules.policy.energy);
       _world->set_gravity(_cfg.rules.physics.gravity);
-      _world->set_jump_speed(jump_speed_of(_cfg.rules));
-      _world->set_swim(swim_of(_cfg.rules));
-      apply_humanoid(*_world, _cfg.rules, nullptr);
+      apply_kinds(*_world, _cfg.rules, nullptr);
       const world_physics &wp = _cfg.rules.physics; // the room's wind (O14)
       _world->set_wind(
           {wp.wind_speed, wp.wind_dir * 3.14159265358979323846 / 180.0, wp.wind_gustiness},
@@ -273,7 +304,7 @@ void holon::add_participant(const std::string &pid, bool local,
     return;
   const bool dynamic = _role == holon_role::server || local;
   if (dynamic || p.pose_known)
-    _world->add_avatar(pid, start, dynamic);
+    add_body(pid, start, dynamic);
   else
     _world->remove_avatar(pid); // re-registered pose-less: no body left at its old pose
 }
@@ -474,7 +505,7 @@ void holon::respawn_all_on_new_ground() {
   if (now == _scene_ground)
     return;
   _scene_ground = now;
-  apply_humanoid(*_world, _applied, _scene); // the robots on the new ground's terrain
+  apply_kinds(*_world, _applied, _scene); // the robots on the new ground's terrain
   for (auto &kv : _participants) {
     participant &p = kv.second;
     if (p.drives != 0 && p.drives != p.body)
@@ -724,7 +755,7 @@ bool holon::set_archetype(const std::string &pid, const std::string &archetype, 
     std::string refused;
     const std::uint64_t body = v->spawn(spec, &refused);
     if (body == 0) { // back on its feet, as it was
-      _world->add_avatar(pid, p.parked_feet, /*dynamic=*/true);
+      add_body(pid, p.parked_feet, /*dynamic=*/true);
       _world->set_reserve(pid, p.parked_reserve);
       return fail("the world will not spawn vehicle '" + want->vehicle + "': " + refused);
     }
@@ -732,7 +763,52 @@ bool holon::set_archetype(const std::string &pid, const std::string &archetype, 
     set_driver(pid, body); // not placed yet (no grid): scene_step seats it once it is
   }
   p.archetype = id;
+  if (_world) // a person's body and controller: its own, or the room's again
+    apply_kinds(*_world, _applied, _scene);
   return true;
+}
+
+bool holon::take_archetype(const std::string &pid, const std::string &archetype) {
+  if (_role != holon_role::client)
+    return false;
+  const auto it = _participants.find(pid);
+  if (it == _participants.end())
+    return false;
+  if (it->second.archetype == archetype)
+    return true;
+  it->second.archetype = archetype;
+  if (_world)
+    apply_kinds(*_world, _applied, _scene);
+  return true;
+}
+
+const avatar_archetype &holon::person_of(const participant &p, const world_rules &r) {
+  if (!p.archetype.empty())
+    if (const avatar_archetype *a = r.find_avatar(p.archetype); a && a->vehicle.empty())
+      return *a;
+  return r.avatar();
+}
+
+const avatar_body &holon::avatar_body_of(const std::string &pid) const {
+  const auto it = _participants.find(pid);
+  return it == _participants.end() ? body() : person_of(it->second, rules()).body;
+}
+
+const avatar_controller &holon::controller_of(const std::string &pid) const {
+  const auto it = _participants.find(pid);
+  const world_rules &r = rules();
+  return it == _participants.end() ? r.controller() : r.controller_of(person_of(it->second, r));
+}
+
+bool holon::dives(const participant &p, const world_rules &r) const {
+  return _world && swim_of(r.controller_of(person_of(p, r))).on;
+}
+
+void holon::add_body(const std::string &pid, const cvc::physics::body_state &feet, bool dynamic) {
+  _world->add_avatar(pid, feet, dynamic);
+  const auto it = _participants.find(pid);
+  if (it != _participants.end() && person_of(it->second, _applied).id != _applied.avatar().id)
+    apply_kinds(*_world, _applied, _scene);
 }
 
 std::string holon::archetype_of(const std::string &pid) const {
@@ -764,13 +840,13 @@ void holon::get_out(const std::string &pid, participant &p) {
         }
         break;
       }
-    const double out = half_w + 0.5 * _applied.avatar().body.width + 0.5;
+    const double out = half_w + 0.5 * person_of(p, _applied).body.width + 0.5;
     feet = cvc::physics::body_state{};
     feet.position = {e.x - std::sin(e.yaw) * out, e.y + std::cos(e.yaw) * out, e.ground_z};
     feet.rotation = {std::cos(0.5 * e.yaw), 0.0, 0.0, std::sin(0.5 * e.yaw)};
   }
   if (_world && !_world->has_avatar(pid)) {
-    _world->add_avatar(pid, feet, /*dynamic=*/true);
+    add_body(pid, feet, /*dynamic=*/true);
     _world->set_reserve(pid, p.parked_reserve);
   }
   p.last_feet = feet;
@@ -839,7 +915,7 @@ void holon::set_statics(const std::vector<avatar_static> &statics, const section
   ++_water_gen;          // the avatars' water again at their next step (avatar_water_for)
   if (_world && !_scene) { // with a world attached, its bodies are the statics
     _world->set_statics(statics);
-    apply_humanoid(*_world, _applied, nullptr); // the robots on the statics' terrain
+    apply_kinds(*_world, _applied, nullptr); // the robots on the statics' terrain
   }
   // A jolt vehicle's or a boat's model runs on the statics (OW5i, OW5j), and a dynamic plant's
   // meets them (OW5p): its world again, the vehicle where it is (a dynamic plant's with its drive
@@ -939,10 +1015,10 @@ std::vector<vehicle_obstacle> holon::held_obstacles() const {
   // avatar is a frictionless box of the avatar body's mass that a car shoves; so is this one.
   if (_role != holon_role::client || !_world)
     return out;
-  const avatar_body &body = _applied.avatar().body;
   for (const auto &[pid, p] : _participants) {
     if (p.local || p.aboard || !_world->has_avatar(pid))
       continue;
+    const avatar_body &body = person_of(p, _applied).body;
     const cvc::physics::pose feet = display_pose(pid);
     vehicle_obstacle o;
     o.key = p.obstacle_key;
@@ -996,16 +1072,10 @@ bool holon::attach_world(SceneWorld *world, std::string *why) {
   if (world) {
     next = std::make_unique<avatar_world>(world->world(), _applied.avatar().body,
                                           _applied.policy.energy);
-    next->set_jump_speed(jump_speed_of(_applied));
-    next->set_swim(swim_of(_applied));
-    apply_humanoid(*next, _applied, world);
   } else {
     next = std::make_unique<avatar_world>(_clock.fixed_dt(), _applied.avatar().body,
                                           _applied.policy.energy);
     next->set_gravity(_applied.physics.gravity);
-    next->set_jump_speed(jump_speed_of(_applied));
-    next->set_swim(swim_of(_applied));
-    apply_humanoid(*next, _applied, nullptr);
     const world_physics &wp = _applied.physics; // the room's wind (O14)
     next->set_wind({wp.wind_speed, wp.wind_dir * 3.14159265358979323846 / 180.0, wp.wind_gustiness},
                    wp.wind_base);
@@ -1019,6 +1089,7 @@ bool holon::attach_world(SceneWorld *world, std::string *why) {
     next->set_reserve(kv.first, energy[kv.first].reserve);
     kv.second.last_feet = it->second;
   }
+  apply_kinds(*next, _applied, world); // their kinds, robots on the new ground
   if (_scene && _scene != world)
     if (WorldVehicles *v = _scene->vehicles()) {
       v->set_movers({}); // the avatars have left that world
@@ -1106,7 +1177,7 @@ void holon::scene_step() {
             p.queued.pop_front();
           }
           if (_world->has_avatar(kv.first))
-            _world->drive(kv.first, veto(p.intent, _applied.policy, swims_under(_applied)));
+            _world->drive(kv.first, veto(p.intent, _applied.policy, dives(p, _applied)));
         }
       },
       [this, &drive](std::uint64_t) {
@@ -1180,8 +1251,8 @@ avatar_intent holon::finite_intent(const avatar_intent &in) {
   return out;
 }
 
-avatar_intent holon::blown(const avatar_intent &in, const cvc::physics::vec3 &feet,
-                           std::uint64_t tick) {
+avatar_intent holon::blown(const avatar_intent &in, const avatar_body &body,
+                           const cvc::physics::vec3 &feet, std::uint64_t tick) {
   const world_rules &r = rules_at(tick);
   const world_physics &wp = r.physics;
   if (!(wp.wind_speed > 0.0))
@@ -1194,9 +1265,8 @@ avatar_intent holon::blown(const avatar_intent &in, const cvc::physics::vec3 &fe
     _kinematic_wind_for = wp;
   }
   avatar_intent out = in;
-  out.move =
-      out.move + avatar_wind_drift(*_kinematic_wind, r.avatar().body, r.policy.energy.force_max,
-                                   feet, double(tick) * _clock.fixed_dt());
+  out.move = out.move + avatar_wind_drift(*_kinematic_wind, body, r.policy.energy.force_max, feet,
+                                          double(tick) * _clock.fixed_dt());
   return out;
 }
 
@@ -1214,7 +1284,7 @@ avatar_intent holon::veto(const avatar_intent &in, const avatar_policy &p, bool 
 }
 
 avatar_intent holon::sanitize_intent(const avatar_intent &in) const {
-  return veto(finite_intent(in), rules().policy, _world && swims_under(rules()));
+  return veto(finite_intent(in), rules().policy, _world && swim_of(rules().controller()).on);
 }
 
 namespace {
@@ -1346,8 +1416,6 @@ void holon::set_energy_policy(const avatar_energy_policy &p, std::uint64_t revis
 void holon::apply_world_rules(const world_rules &r) {
   if (!_world)
     return;
-  if (r.avatar().body != _applied.avatar().body)
-    _world->set_body(r.avatar().body);
   if (!(r.physics == _applied.physics)) {
     _world->set_gravity(r.physics.gravity);
     const world_physics &wp = r.physics; // the room's wind (O14)
@@ -1357,9 +1425,7 @@ void holon::apply_world_rules(const world_rules &r) {
   }
   if (r.policy.energy != _applied.policy.energy)
     _world->set_energy_policy(r.policy.energy);
-  _world->set_jump_speed(jump_speed_of(r));
-  _world->set_swim(swim_of(r));
-  apply_humanoid(*_world, r, _scene);
+  apply_kinds(*_world, r, _scene); // the room's person, and each participant's own
   _applied = r;
 }
 
@@ -1491,7 +1557,7 @@ void holon::queue_intent(const std::string &pid, const avatar_intent &in, std::u
   if (!p.queued.empty() && at < p.queued.back().first)
     at = p.queued.back().first;
   const avatar_intent ok = finite_intent(in);
-  if (!same_intent(in, veto(ok, rules_at(at).policy, _world && swims_under(rules_at(at)))))
+  if (!same_intent(in, veto(ok, rules_at(at).policy, dives(p, rules_at(at)))))
     ++_vetoes;
   p.queued.emplace_back(at, ok); // the policy's part applies at its step
 }
@@ -1585,7 +1651,7 @@ void holon::apply_authoritative(const std::string &pid, const cvc::physics::body
     // A peer registered before its pose was known has no body yet: its first sample is the first
     // place it can be held (world_step_client keeps it at its shown pose from here on).
     if (_world && !_world->has_avatar(pid))
-      _world->add_avatar(pid, auth, /*dynamic=*/false);
+      add_body(pid, auth, /*dynamic=*/false);
     receive_peer_sample(p, auth, server_tick);
     p.last_sample_tick = server_tick;
   }
@@ -1796,7 +1862,9 @@ void holon::world_step_client(const std::string &self, const avatar_intent &in,
         kv.first, e.half_extents,
         cvc::physics::pose{e.at.position + e.at.linear_velocity * t, e.at.rotation});
   }
-  _world->drive(self, veto(in, _applied.policy, swims_under(_applied)));
+  const auto me = _participants.find(self);
+  _world->drive(
+      self, veto(in, _applied.policy, me != _participants.end() && dives(me->second, _applied)));
   _world->set_time(double(tick) * _clock.fixed_dt()); // the wind's gusts at the tick's time
   avatar_water_for(tick); // the water this step ends in, as the relay's (OW9a)
   _world->step();
@@ -1883,7 +1951,7 @@ void holon::on_step(const cvc::clock_driver::clock_frame &f) {
             p.intent = p.queued.front().second;
             p.queued.pop_front();
           }
-          _world->drive(kv.first, veto(p.intent, _applied.policy, swims_under(_applied)));
+          _world->drive(kv.first, veto(p.intent, _applied.policy, dives(p, _applied)));
         }
         _world->set_time(double(tick) * dt); // the wind's gusts at the tick's time, as the clients
         avatar_water_for(tick);              // and the water, as theirs (OW9a)
@@ -1930,7 +1998,9 @@ void holon::on_step(const cvc::clock_driver::clock_frame &f) {
           p.intent = p.queued.front().second;
           p.queued.pop_front();
         }
-        p.sim.step(blown(veto(p.intent, rules_at(tick).policy), p.sim.state().position, tick), dt);
+        p.sim.step(blown(veto(p.intent, rules_at(tick).policy), person_of(p, rules_at(tick)).body,
+                         p.sim.state().position, tick),
+                   dt);
       }
     } else if (p.local) {
       // Client prediction: predict the local avatar one quantum at a time, tagging
@@ -1943,9 +2013,11 @@ void holon::on_step(const cvc::clock_driver::clock_frame &f) {
         }
         p.render_prev = p.predicted.state();
         p.have_render_prev = true;
-        p.predicted.predict(
-            tick, blown(veto(p.intent, rules_at(tick).policy), p.predicted.state().position, tick),
-            dt);
+        p.predicted.predict(tick,
+                            blown(veto(p.intent, rules_at(tick).policy),
+                                  person_of(p, rules_at(tick)).body, p.predicted.state().position,
+                                  tick),
+                            dt);
       }
     }
     // Peers integrate nothing: they are driven by apply_authoritative samples.

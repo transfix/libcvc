@@ -2543,7 +2543,7 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - `walk_speed` (what a client's walk keys ask) should be within max_vx, so that the walker's
     prediction asks what the robot does.
 - **The kernel** (`avatar_world::set_humanoid`, `avatar_humanoid`, `cvc/ariadne/avatar_physics.h`).
-  - Every dynamic avatar is a `g1_walker`: the Menagerie's G1 in MuJoCo, on its own MuJoCo
+  - Each dynamic avatar whose person is on humanoid@1 is a `g1_walker`: the Menagerie's G1 in MuJoCo, on its own MuJoCo
     ground. That ground is the world's terrain when the holon has one (a generated world's height
     field, a terrain node's body, or the room statics' height field: `terrain_of` in holon.cpp),
     else the model's floor plane raised to the feet the robot is stood on
@@ -2569,7 +2569,8 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     cannot get up. A teleport or respawn (`place`) stands the robot afresh.
 - **Where it runs** (`holon_config`).
   - A server holon, and so a host's local holon (OW7e's worker holon is a server-role holon),
-    runs it whenever its rules' controller is humanoid@1.
+    runs it for each avatar whose person's controller is humanoid@1: the room's person's, or a
+    participant's own pick (below).
   - A client holon runs it only with `humanoid_prediction`; otherwise it predicts its avatar
     with the walker's box.
   - The robot's model is the Menagerie's `unitree_g1/scene.xml`, where `find_mujoco_menagerie`
@@ -2580,6 +2581,41 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     the program (a cvcpkg prefix with `mujoco-menagerie` installed). A holon that finds none, a
     model that does not load, or a build without MuJoCo walks the avatars as walker@1's boxes and
     says so on stderr, once per reason; nothing throws.
+- **A per-person pick** (Joe, 2026-12-11: "A per-person pick", over making every avatar in the
+  room a G1). The rules offer the room's person first and the G1 beside it, and each participant
+  picks with the Avatar window's Body picker, which lists the world's archetypes:
+
+  ```yaml
+  world:
+    avatars:
+      archetypes:
+        person: { body: { mass: 70, width: 0.5, height: 1.7, density: 985 },
+                  controllers: [walker@2] }
+        g1: { body: { mass: 35, width: 0.45, height: 1.32 }, controllers: [humanoid@1] }
+    controllers:
+      humanoid@1: { kernel: humanoid, version: 1, params: { max_vx: 1.0, walk_speed: 0.8 } }
+  ```
+
+  - A pick goes through the room as a vehicle archetype's does (section 18.6, OW6c): the client
+    asks (`request_archetype`, `participants.<pid>.avatar.archetype`), the relay's
+    `serve_archetype` rules (`holon::set_archetype`) and says so in `archetype_status`.
+  - An avatar has a kind of its own in the physics world (`avatar_kind`: its body, the walker's
+    jump and swimming, and its robot; `avatar_world::set_kind`), in place of the world's, which
+    the room's person sets. A participant whose person is another gets its own, made again
+    where it stands: a G1 among people is a robot with the G1's box, the people walker@2's boxes
+    around it (`holon::apply_kinds`). Picking the room's person again gives it the world's kind
+    back, a box at the robot's feet.
+  - Each client takes the relay's ruling for every participant (`client_pump` ->
+    `holon::take_archetype`): its own prediction runs its pick's body and controller (the
+    walker's box for a G1, unless `humanoid_prediction`), and a peer's box is its pick's. A
+    refusal leaves what it had.
+  - `holon::avatar_body_of(pid)` and `controller_of(pid)` are a participant's own; `body()` and
+    `controller()` stay the room's person's. The Avatar window, the walk keys (the G1's
+    `walk_speed`), the first-person eye and `room_view`'s markers use the participant's own.
+  - Two gaps closed with it: a pick of the first again after another (`""`) is now said in the
+    status (it was not, so clients kept the old pick), and a relay holon built again (a new rate)
+    gives a granted person pick again (a vehicle's is left as it was).
+  - The relay runs MuJoCo only for the robots there are: a room of people pays nothing for it.
 - **State.** Each robot is one object, `holon::walker(pid)`, with `save()`, `restore()` and
   `digest()`, which OW7j's world snapshots can take; world traces do not record participants in
   v1. Two server holons given the same inputs end on the same robot digest and box, bit for bit.
@@ -2650,6 +2686,15 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     the user joined through a local room as OW7f's local user is, walks the G1 at the asked
     pace, its joints the local holon's own robot's (no relay, nothing in the room tree): 3.32 m in
     5.19 s at 0.6 m/s asked, 0.18 m off its line.
+  - The per-person pick: `HolonHumanoidTest.AnAvatarWorldHasARobotAmongItsBoxes` (one avatar's
+    own kind is a robot; the world's robot settings leave it alone; back to the world's, a box
+    at its feet), `AParticipantPicksTheG1AmongPeople` (a server holon: the picker a robot where
+    it stood, the person beside it a box: in 2 s the person walks 1.96 m at 1 m/s asked, the G1
+    0.82 m at 0.5 m/s), `AClientTakesItsPickAsTheServerRuled`,
+    `HolonSyncTest.APickedPersonIsItsBodyOnTheRelayAndEachClient` (through the room tree to two
+    clients, a relay holon built again, the first again) and
+    `RoomRelayLoopbackTest.AClientPicksTheG1AmongPeople` (over gRPC and WebSocket: the picker's
+    G1 walks, every client has its joints and no one else's).
   - `AG1StandsOnTheFloorItIsPlacedOn` (a slab at z = 1.5), `AG1WalksOnTheRoomsTerrain` (a 1 in
     25 slope in the room's statics: 2.95 m up it in 6 s, its feet on the terrain),
     `AWallStopsAG1` (4.97 m in 8 s in the open, stopped at 1.79 m by a wall at 2 m) and

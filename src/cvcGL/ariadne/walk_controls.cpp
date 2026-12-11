@@ -93,7 +93,6 @@ void walk_controls::detach() {
 walk_controls::input walk_controls::read(const room_view &view, const ari::holon &h,
                                          const std::string &self_pid, std::uint64_t driving,
                                          const std::string &ride_controls, double wall_dt) {
-  (void)self_pid;
   input out;
   if (!_cam || !_app || !_view)
     return out;
@@ -200,7 +199,7 @@ walk_controls::input walk_controls::read(const room_view &view, const ari::holon
   if (orbit_mode && driving == 0) {
     // As fast as the stick is pushed; a key is a full push.
     in = intent_from_axes(walk_f, walk_r, _facing_yaw,
-                          h.controller().param("walk_speed", kWalkSpeed));
+                          h.controller_of(self_pid).param("walk_speed", kWalkSpeed));
     in.jump = _controls.held("jump");
     in.move.z = _controls.held("dive") ? -1.0 : 0.0; // a swimmer's dive (walker@2)
   } else if (driving != 0) {
@@ -253,7 +252,7 @@ void walk_controls::follow(room_view &view, const ari::holon &h, const std::stri
   const double ahead = over * std::min(kAimAhead, cam.orbitDistance() / 3.0);
   const double side = over * kShoulder;
   const double fx = std::cos(_facing_yaw), fy = std::sin(_facing_yaw); // right is (fy, -fx)
-  const double rise = first_person ? kEyeShare * h.body().height : kEyeHeight;
+  const double rise = first_person ? kEyeShare * h.avatar_body_of(self_pid).height : kEyeHeight;
   const double c[3] = {p[0] + ahead * fx + side * fy, p[1] + ahead * fy - side * fx, p[2] + rise};
   if (std::fabs(c[0] - _orbit_center[0]) + std::fabs(c[1] - _orbit_center[1]) +
           std::fabs(c[2] - _orbit_center[2]) >

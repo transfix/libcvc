@@ -248,7 +248,8 @@ private:
   void clear_world();
   void sync_avatars(cvc::ariadne::holon &h, double wall_dt);
   void sync_looks(const std::vector<std::string> &pids);
-  void build_marker(const std::string &pid, const cvc::ariadne::conference::avatar_look &look);
+  void build_marker(const std::string &pid, const cvc::ariadne::conference::avatar_look &look,
+                    const cvc::ariadne::avatar_body &body);
   void remove_marker(const std::string &pid);
   // humanoid@1: PID's joints now (holon::humanoid_pose, while they are fresh), and
   // its skeleton's boxes, built in LOOK's colours and removed.
@@ -277,7 +278,9 @@ private:
   cvc::lod::quality_preset _lod_preset;
   std::map<std::string, cvc::ariadne::conference::avatar_look>
       _avatars;                    // pid -> look it was built with
-  cvc::ariadne::avatar_body _body; // the body the markers were built with (holon::body())
+  // pid -> the body its marker was built with (holon::avatar_body_of: its person's, a G1's among
+  // people).
+  std::map<std::string, cvc::ariadne::avatar_body> _bodies;
   // pid -> the pose matrix its marker shows (sync_avatars re-poses it only once it has moved).
   std::map<std::string, std::array<double, 16>> _posed;
   // pid -> the skeleton it is drawn as, and its boxes' pose matrices as shown.

@@ -82,8 +82,8 @@ avatar_panel::avatar_panel(double period, std::size_t capacity)
 void avatar_panel::update(const holon &h, cvc::app &app, const std::string &room,
                           const std::string &pid, double wall_dt) {
   _policy = h.energy_policy();
-  _body = h.body();
-  _controller = h.controller().id;
+  _body = h.avatar_body_of(pid); // its own person's (a G1 among people, section 18.12)
+  _controller = h.controller_of(pid).id;
   if (!h.motion(pid, _motion))
     _motion = avatar_motion::walking;
   const cvc::physics::vec3 g = h.rules().physics.gravity;

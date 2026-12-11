@@ -2961,6 +2961,34 @@ TEST(RoomRelayLoopbackTest, ChurnSmoke) {
 // G1 and gets its joint blocks, and its peer's, in its pose stream (PoseEntry.joints), and the
 // relay's room tree carries none. The relay finds the robot's model as a host does
 // (CVC_MUJOCO_MENAGERIE here; arisrv --mujoco-menagerie or beside the program in a deployment).
+namespace {
+// CVC_MUJOCO_MENAGERIE for a test, put back as it was.
+struct menagerie_env {
+  std::string was;
+  bool had = false;
+  menagerie_env() {
+    if (const char *e = std::getenv("CVC_MUJOCO_MENAGERIE")) {
+      was = e;
+      had = true;
+    }
+    set(CVC_MUJOCO_MENAGERIE_DIR);
+  }
+  ~menagerie_env() { set(had ? was.c_str() : nullptr); }
+  menagerie_env(const menagerie_env &) = delete;
+  menagerie_env &operator=(const menagerie_env &) = delete;
+  static void set(const char *v) {
+#ifdef _WIN32
+    _putenv_s("CVC_MUJOCO_MENAGERIE", v ? v : "");
+#else
+    if (v)
+      setenv("CVC_MUJOCO_MENAGERIE", v, 1);
+    else
+      unsetenv("CVC_MUJOCO_MENAGERIE");
+#endif
+  }
+};
+} // namespace
+
 TEST(RoomRelayLoopbackTest, AClientWalksItsG1AndGetsItsJointsOnTheStream) {
   if (!cvc::ariadne::AppRuntime::have_yaml())
     GTEST_SKIP() << "built without yaml-cpp";
@@ -2968,28 +2996,7 @@ TEST(RoomRelayLoopbackTest, AClientWalksItsG1AndGetsItsJointsOnTheStream) {
     GTEST_SKIP() << "no Jolt in this build";
   if (!cvc::physics::g1_walker::available() || std::string(CVC_MUJOCO_MENAGERIE_DIR).empty())
     GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
-  struct menagerie_env { // CVC_MUJOCO_MENAGERIE for the test, put back as it was
-    std::string was;
-    bool had = false;
-    menagerie_env() {
-      if (const char *e = std::getenv("CVC_MUJOCO_MENAGERIE")) {
-        was = e;
-        had = true;
-      }
-      set(CVC_MUJOCO_MENAGERIE_DIR);
-    }
-    ~menagerie_env() { set(had ? was.c_str() : nullptr); }
-    static void set(const char *v) {
-#ifdef _WIN32
-      _putenv_s("CVC_MUJOCO_MENAGERIE", v ? v : "");
-#else
-      if (v)
-        setenv("CVC_MUJOCO_MENAGERIE", v, 1);
-      else
-        unsetenv("CVC_MUJOCO_MENAGERIE");
-#endif
-    }
-  } menagerie;
+  const menagerie_env menagerie;
   relay_options o;
   o.pose_stream = true;
   test_relay r(o);
@@ -3037,4 +3044,80 @@ TEST(RoomRelayLoopbackTest, AClientWalksItsG1AndGetsItsJointsOnTheStream) {
     EXPECT_EQ(r.app.root().findDescendant(participants_prefix() + c->pid + ".joints"), nullptr)
         << "the relay's tree carries no joint block";
   }
+}
+
+// The G1 as a per-person pick (section 18.12): the room's rules offer the person first and the G1
+// beside it, as the Body picker lists them. One client picks the G1 (request_archetype, the
+// picker's ask); the relay makes it a robot where it stands and leaves the others people, and every
+// client draws it from the joints in its stream and its peers' persons without any.
+TEST(RoomRelayLoopbackTest, AClientPicksTheG1AmongPeople) {
+  if (!cvc::ariadne::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  if (!cvc::physics::g1_walker::available() || std::string(CVC_MUJOCO_MENAGERIE_DIR).empty())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  const menagerie_env menagerie;
+  relay_options o;
+  o.pose_stream = true;
+  test_relay r(o);
+  ASSERT_FALSE(HasFailure());
+  cvc::ariadne::world_rules rules = cvc::ariadne::default_world_rules();
+  rules.controllers.push_back(cvc::ariadne::avatar_controller{
+      "humanoid@1", "humanoid", 1, {{"max_vx", 1.0}, {"walk_speed", 0.8}}});
+  cvc::ariadne::avatar_archetype g1;
+  g1.id = "g1";
+  g1.body = cvc::ariadne::avatar_body{35.0, 0.45, 1.32};
+  g1.controllers = {"humanoid@1"};
+  rules.archetypes.push_back(g1);
+  ra::write_room_rules(r.app, kRoom, rules);
+  client_list own;
+  for (const link_kind kind : link_kinds()) {
+    own.push_back(std::make_unique<test_client>(kind == link_kind::ws ? "W" : "G", kind));
+    own.back()->stream = true;
+  }
+  if (own.size() < 2) // a peer on the same transport, when the build has one
+    own.push_back(std::make_unique<test_client>("P", own.front()->kind));
+  own.back()->stream = true;
+  const std::vector<test_client *> cs = ptrs(own);
+  ASSERT_NO_FATAL_FAILURE(bring_up(r, cs));
+  run_room(r, cs, 1.0);
+  for (const test_client *c : cs)
+    EXPECT_EQ(r.server.walker(c->pid), nullptr) << c->pid << ": the room's person until it picks";
+  test_client &picker = *cs.front();
+  cvc::ariadne::request_archetype(picker.app, kRoom, picker.pid, "g1");
+  run_room(r, cs, 1.0);
+  const cvc::ariadne::archetype_status st =
+      cvc::ariadne::read_archetype_status(picker.app, kRoom, picker.pid);
+  EXPECT_TRUE(st.answered && st.ok) << st.why;
+  ASSERT_NE(r.server.walker(picker.pid), nullptr) << "the relay made the picker a G1";
+  for (const test_client *c : cs) {
+    if (c != &picker)
+      EXPECT_EQ(r.server.walker(c->pid), nullptr) << c->pid << " stays a person";
+    EXPECT_DOUBLE_EQ(c->h.avatar_body_of(picker.pid).height, 1.32)
+        << c->pid << " has the picker's person from the relay's ruling";
+  }
+  EXPECT_EQ(picker.h.controller_of(picker.pid).id, "humanoid@1") << "its own prediction's";
+  std::map<std::string, cvc::physics::vec3> start;
+  for (test_client *c : cs) {
+    cvc::ariadne::avatar_intent walk;
+    walk.move = {0.6, 0.0, 0.0};
+    cvc::ariadne::write_intent(c->app, kRoom, c->pid, walk);
+    start[c->pid] = r.position(c->pid);
+  }
+  run_room(r, cs, 3.0);
+  const double walked = r.position(picker.pid).x - start[picker.pid].x;
+  std::printf("relay: the picked G1 walked %.3f m in 3 s at 0.6 m/s asked\n", walked);
+  EXPECT_GT(walked, 0.9) << "the G1 walked " << walked << " m";
+  for (const test_client *viewer : cs)
+    for (const test_client *c : cs) {
+      cvc::ariadne::humanoid_pose seen;
+      const bool has = viewer->h.humanoid_pose(c->pid, seen);
+      if (c == &picker) {
+        EXPECT_TRUE(has) << viewer->pid << " has the G1's joints from its stream";
+        EXPECT_EQ(seen.joints.size(), 29u);
+      } else {
+        EXPECT_FALSE(has) << viewer->pid << ": " << c->pid << " is a person, with no joints";
+      }
+    }
 }

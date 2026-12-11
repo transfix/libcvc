@@ -1932,6 +1932,18 @@ int main(int argc, char **argv) {
                 : e.empty == cvc::ariadne::avatar_energy_policy::when_empty::stop
                     ? "on; an empty reserve stops"
                     : "on; an empty reserve rests");
+    // The others a participant may pick (the Avatar window's Body picker): another person (a G1
+    // beside the room's person, ARIADNE_WORLDS.md section 18.12) or a vehicle (section 18.6).
+    for (const cvc::ariadne::avatar_archetype &o : rules.archetypes) {
+      if (o.id == a.id)
+        continue;
+      if (!o.vehicle.empty())
+        std::printf("[arisrv] rules: or picked: %s, vehicle %s\n", o.id.c_str(), o.vehicle.c_str());
+      else
+        std::printf("[arisrv] rules: or picked: %s (%.0f kg, %.2f x %.2f x %.2f m) on %s\n",
+                    o.id.c_str(), o.body.mass, o.body.width, o.body.width, o.body.height,
+                    rules.controller_of(o).id.c_str());
+    }
     std::fflush(stdout);
   }
   // The AOI's parameters, once, under conf.rooms.<room>.aoi: clients derive their audio gain from

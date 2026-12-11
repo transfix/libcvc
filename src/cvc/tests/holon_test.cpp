@@ -3192,6 +3192,157 @@ TEST(HolonHumanoidTest, AHostFindsTheMenagerie) {
   set(e ? was.c_str() : nullptr);
 }
 
+// AN AVATAR OF ITS OWN KIND: one robot among boxes in an avatar world. Its kind is its own: the
+// world's robot settings, on or off, leave it as it is, and back to the world's kind it is a box.
+TEST(HolonHumanoidTest, AnAvatarWorldHasARobotAmongItsBoxes) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt backend in this build";
+  cvc::ariadne::avatar_world w(1.0 / 120.0, cvc::ariadne::avatar_body{});
+  w.set_statics({floor_at(0.0)});
+  w.add_avatar("A", at(0.0, 0.0, 0.0), true);
+  w.add_avatar("B", at(3.0, 0.0, 0.0), true);
+  cvc::ariadne::avatar_kind g1;
+  g1.body = g1_body();
+  g1.humanoid = g1_humanoid();
+  w.set_kind("B", g1);
+  EXPECT_FALSE(w.has_own_kind("A"));
+  EXPECT_TRUE(w.has_own_kind("B"));
+  EXPECT_EQ(w.walker_of("A"), nullptr) << "A is the world's kind: a box";
+  const cvc::physics::g1_walker *g = w.walker_of("B");
+  ASSERT_NE(g, nullptr) << "B is a G1";
+  EXPECT_DOUBLE_EQ(w.kind_of("B").body.height, 1.32);
+  EXPECT_DOUBLE_EQ(w.kind_of("A").body.height, cvc::ariadne::avatar_body{}.height);
+  EXPECT_NEAR(w.state("B").position.x, 3.0, 0.02) << "a robot where it stood";
+  for (int i = 0; i < 240; ++i) { // 2 s, both walking east
+    w.drive("A", toward(1.0, 0.0, 0.0));
+    w.drive("B", toward(0.5, 0.0, 0.0));
+    w.step();
+  }
+  EXPECT_GT(w.state("A").position.x, 1.5) << "the box walks";
+  EXPECT_GT(w.state("B").position.x, 3.4) << "and so does the robot";
+  EXPECT_FALSE(g->fallen());
+  w.set_humanoid(g1_humanoid()); // the world's robot: A is one now, and B is as it was
+  EXPECT_NE(w.walker_of("A"), nullptr);
+  EXPECT_EQ(w.walker_of("B"), g);
+  w.set_humanoid(cvc::ariadne::avatar_humanoid{});
+  EXPECT_EQ(w.walker_of("A"), nullptr);
+  EXPECT_EQ(w.walker_of("B"), g) << "the world's setting leaves B's own kind alone";
+  w.set_body(cvc::ariadne::avatar_body{80.0, 0.5, 1.8});
+  EXPECT_DOUBLE_EQ(w.kind_of("B").body.mass, 35.0);
+  const double x = w.state("B").position.x;
+  w.clear_kind("B");
+  EXPECT_EQ(w.walker_of("B"), nullptr) << "the world's kind again: a box";
+  EXPECT_DOUBLE_EQ(w.kind_of("B").body.height, 1.8);
+  EXPECT_NEAR(w.state("B").position.x, x, 0.05) << "at the robot's feet";
+  EXPECT_THROW(w.set_kind("nobody", g1), std::out_of_range);
+}
+
+namespace {
+// The room's person, and a G1 beside it (section 18.12): every avatar is the person until its
+// participant picks the G1.
+holon_config people_and_g1_config() {
+  holon_config cfg = physics_config();
+  cfg.mujoco_menagerie = CVC_MUJOCO_MENAGERIE_DIR;
+  cvc::ariadne::world_rules &r = cfg.rules;
+  r.controllers.push_back(cvc::ariadne::avatar_controller{
+      "humanoid@1", "humanoid", 1, {{"max_vx", 1.0}, {"walk_speed", 0.8}}});
+  cvc::ariadne::avatar_archetype g1;
+  g1.id = "g1";
+  g1.body = cvc::ariadne::avatar_body{35.0, 0.45, 1.32};
+  g1.controllers = {"humanoid@1"};
+  r.archetypes.push_back(g1);
+  return cfg;
+}
+} // namespace
+
+// A participant picks the G1 (the Body picker): its avatar is a robot where it stands, with the
+// G1's body and controller, while the others walk on as people; and the person again, a box.
+TEST(HolonHumanoidTest, AParticipantPicksTheG1AmongPeople) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  holon server(holon_role::server, people_and_g1_config());
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  ASSERT_EQ(cvc::ariadne::check_world_rules(server.rules()), "");
+  server.set_statics(room_statics(), 1);
+  server.add_participant("A", false, at(4.0, 0.0));
+  server.add_participant("B", false, at(-4.0, 0.0));
+  EXPECT_EQ(server.walker("A"), nullptr) << "the room's person is walker@2's box";
+  EXPECT_EQ(server.walker("B"), nullptr);
+  std::string why;
+  EXPECT_FALSE(server.set_archetype("B", "dragon", &why));
+  EXPECT_NE(why.find("no avatar archetype 'dragon'"), std::string::npos) << why;
+  ASSERT_TRUE(server.set_archetype("B", "g1", &why)) << why;
+  EXPECT_EQ(server.archetype_of("B"), "g1");
+  EXPECT_EQ(server.walker("A"), nullptr) << "A is still a person";
+  ASSERT_NE(server.walker("B"), nullptr) << "B is a G1";
+  EXPECT_NEAR(server.state("B").position.x, -4.0, 0.02) << "where it stood";
+  EXPECT_DOUBLE_EQ(server.avatar_body_of("B").mass, 35.0);
+  EXPECT_DOUBLE_EQ(server.avatar_body_of("A").mass, server.body().mass);
+  EXPECT_EQ(server.controller_of("B").id, "humanoid@1");
+  EXPECT_EQ(server.controller_of("A").id, "walker@2");
+  EXPECT_EQ(server.controller().id, "walker@2") << "the room's person is the person still";
+  cvc::ariadne::humanoid_pose pose;
+  EXPECT_TRUE(server.humanoid_pose("B", pose));
+  EXPECT_FALSE(server.humanoid_pose("A", pose)) << "a person has no joints";
+  run(server, 60);
+  server.set_intent("A", toward(1.0, 0.0, 0.0));
+  server.set_intent("B", toward(0.5, 0.0, 0.0));
+  run(server, 240); // 2 s
+  const body_state a = server.state("A"), b = server.state("B");
+  std::printf("humanoid: a G1 among people, 2 s: the person %.3f m, the G1 %.3f m\n",
+              a.position.x - 4.0, b.position.x + 4.0);
+  EXPECT_GT(a.position.x, 5.5) << "A walks as a person";
+  EXPECT_GT(b.position.x, -3.6) << "B walks as the G1";
+  ASSERT_NE(server.walker("B"), nullptr);
+  EXPECT_FALSE(server.walker("B")->fallen());
+  // A change of the rules (each re-applies every avatar's kind): B stays the G1 it is.
+  const cvc::physics::g1_walker *g = server.walker("B");
+  cvc::ariadne::avatar_policy p = server.rules().policy;
+  p.max_speed = 3.5;
+  server.set_policy(p, cvc::ariadne::section_stamp{1, 1, 0});
+  run(server, 1);
+  EXPECT_EQ(server.rules().policy.max_speed, 3.5);
+  EXPECT_EQ(server.walker("B"), g);
+  // The person again: the box, at the robot's feet.
+  ASSERT_TRUE(server.set_archetype("B", "", &why)) << why;
+  EXPECT_EQ(server.walker("B"), nullptr);
+  EXPECT_NEAR(server.state("B").position.x, b.position.x, 0.3);
+  EXPECT_DOUBLE_EQ(server.avatar_body_of("B").mass, server.body().mass);
+}
+
+// A client takes its participants' persons as the server ruled (client_pump reads
+// archetype_status): its prediction runs its own pick's body and controller, and a peer's box is
+// its pick's.
+TEST(HolonHumanoidTest, AClientTakesItsPickAsTheServerRuled) {
+  holon client(holon_role::client, people_and_g1_config());
+  if (!client.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  client.set_statics(room_statics(), 1);
+  client.add_participant("A", true, at(4.0, 0.0));
+  client.add_participant("B", false, at(-4.0, 0.0));
+  std::string why;
+  EXPECT_FALSE(client.set_archetype("A", "g1", &why)) << "the server's to set";
+  EXPECT_TRUE(client.take_archetype("A", "g1"));
+  EXPECT_TRUE(client.take_archetype("B", "g1"));
+  EXPECT_FALSE(client.take_archetype("C", "g1")) << "no such participant";
+  EXPECT_EQ(client.archetype_of("A"), "g1");
+  EXPECT_DOUBLE_EQ(client.avatar_body_of("A").height, 1.32);
+  EXPECT_DOUBLE_EQ(client.avatar_body_of("B").height, 1.32);
+  EXPECT_EQ(client.controller_of("A").id, "humanoid@1");
+  EXPECT_EQ(client.walker("A"), nullptr) << "predicted with the walker unless asked";
+  // The walk keys ask for the G1's walk_speed; the local avatar walks at it.
+  client.set_intent("A", toward(client.controller_of("A").param("walk_speed", 0.0), 0.0, 0.0));
+  run(client, 240);
+  EXPECT_GT(client.state("A").position.x, 5.0);
+  EXPECT_TRUE(client.take_archetype("A", ""));
+  EXPECT_DOUBLE_EQ(client.avatar_body_of("A").height, client.body().height) << "the person again";
+  holon server(holon_role::server, people_and_g1_config());
+  EXPECT_FALSE(server.take_archetype("A", "g1")) << "a server rules; it does not take";
+}
+
 // The G1 drawn as boxes: always the same 30 (23 links, 7 blocks), standing on its feet with its
 // head at a G1's height, each link's box as long as the link, and a knee bend moving the shin and
 // foot but not the thigh.

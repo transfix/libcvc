@@ -226,8 +226,10 @@ g1.joint_angles();                    // the 29 joints (Menagerie order), for dr
   world's snapshot. `reset(x, y, yaw)` stands it somewhere else (a respawn).
 - **Limits.** Flat ground only, no getting up after a fall (`fallen()` says when it has), arms
   held.
-- **As an avatar** (`humanoid@1`, ARIADNE_WORLDS.md section 18.12): a holon whose rules give the
-  person that controller makes each avatar a `g1_walker`. The robot steps `advance(n)`, n being
+- **As an avatar** (`humanoid@1`, ARIADNE_WORLDS.md section 18.12): a holon makes each avatar
+  whose person has that controller a `g1_walker` -- every avatar when it is the room's person's,
+  or one participant's when it picked a G1 archetype beside the room's person (the Avatar
+  window's Body picker). The robot steps `advance(n)`, n being
   the 2 ms steps the holon's time has reached, so the policy keeps its rates on a 120 Hz holon.
   - Its ground is the world's terrain (a height field), or the model's floor raised to where it
     stands (`floor_height`) in a flat world.

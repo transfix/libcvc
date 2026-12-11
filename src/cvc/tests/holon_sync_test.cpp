@@ -2049,3 +2049,95 @@ TEST(HolonSyncTest, TheRoomTreeCarriesNoJointBlock) {
   EXPECT_EQ(server_app.root().findDescendant(rc::room_participant_path(room, "A") + ".joints"),
             nullptr);
 }
+
+// A participant's pick of another person (ARIADNE_WORLDS.md section 18.12) goes through the room
+// as a vehicle's does: the relay's server holon makes it that person (a G1 among people, its robot
+// where MuJoCo runs), says so in its archetype status, and each client takes it (client_pump) for
+// its prediction and its peer's box. A server holon built again (a new rate) gives it again, and a
+// pick of the first again is said too.
+TEST(HolonSyncTest, APickedPersonIsItsBodyOnTheRelayAndEachClient) {
+  namespace rc = cvc::ariadne::conference;
+  cvc::ariadne::holon_config cfg;
+  cfg.physics = true;
+  cfg.mujoco_menagerie = CVC_MUJOCO_MENAGERIE_DIR;
+  holon server(holon_role::server, cfg), a(holon_role::client, cfg), b(holon_role::client, cfg);
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  const bool robots =
+      cvc::physics::g1_walker::available() && std::string(CVC_MUJOCO_MENAGERIE_DIR) != "";
+  cvc::app server_app, a_app, b_app;
+  cvc::state_transport_inproc tp;
+  cvc::state_cluster_shard ss(server_app, "conf", "server");
+  cvc::state_cluster_shard as(a_app, "conf", "A");
+  cvc::state_cluster_shard bs(b_app, "conf", "B");
+  for (cvc::state_cluster_shard *s : {&ss, &as, &bs}) {
+    s->attach();
+    tp.register_shard(s);
+  }
+  const std::string room = "r";
+  rc::seed_default_scene(server_app, room);
+  cvc::ariadne::world_rules rules = cvc::ariadne::default_world_rules();
+  rules.controllers.push_back(cvc::ariadne::avatar_controller{
+      "humanoid@1", "humanoid", 1, {{"max_vx", 1.0}, {"walk_speed", 0.8}}});
+  cvc::ariadne::avatar_archetype g1;
+  g1.id = "g1";
+  g1.body = cvc::ariadne::avatar_body{35.0, 0.45, 1.32};
+  g1.controllers = {"humanoid@1"};
+  rules.archetypes.push_back(g1);
+  rc::write_room_rules(server_app, room, rules);
+  rc::room_join(a_app, room, "A");
+  rc::room_join(b_app, room, "B");
+  tp.pump_all();
+  const double dt = server.clock().fixed_dt();
+  holon *relay = &server;
+  const auto pump = [&](int n) {
+    for (int i = 0; i < n; ++i) {
+      cvc::ariadne::server_pump(*relay, server_app, room, dt);
+      tp.pump_all();
+      cvc::ariadne::client_pump(a, a_app, room, "A", dt);
+      cvc::ariadne::client_pump(b, b_app, room, "B", dt);
+      tp.pump_all();
+    }
+  };
+  pump(4);
+  const double person = cvc::ariadne::avatar_body{}.height;
+  for (holon *h : {&server, &a, &b})
+    EXPECT_DOUBLE_EQ(h->avatar_body_of("B").height, person) << "the room's person until it picks";
+
+  cvc::ariadne::request_archetype(b_app, room, "B", "g1");
+  pump(4);
+  const cvc::ariadne::archetype_status st = cvc::ariadne::read_archetype_status(a_app, room, "B");
+  EXPECT_TRUE(st.answered && st.ok) << st.why;
+  EXPECT_EQ(st.archetype, "g1");
+  for (holon *h : {&server, &a, &b}) {
+    EXPECT_DOUBLE_EQ(h->avatar_body_of("B").height, 1.32);
+    EXPECT_EQ(h->controller_of("B").id, "humanoid@1");
+    EXPECT_EQ(h->controller_of("A").id, "walker@2");
+    EXPECT_DOUBLE_EQ(h->avatar_body_of("A").height, person);
+  }
+  if (robots) {
+    EXPECT_NE(server.walker("B"), nullptr) << "B is a G1 on the relay";
+    EXPECT_EQ(server.walker("A"), nullptr) << "A is a person";
+  }
+
+  // The relay's holon built again: B is the G1 there too.
+  holon again(holon_role::server, cfg);
+  relay = &again;
+  pump(4);
+  EXPECT_EQ(again.archetype_of("B"), "g1");
+  EXPECT_DOUBLE_EQ(again.avatar_body_of("B").height, 1.32);
+  if (robots)
+    EXPECT_NE(again.walker("B"), nullptr);
+
+  // The first again (""): said, so every client has the person again.
+  cvc::ariadne::request_archetype(b_app, room, "B", "");
+  pump(4);
+  for (holon *h : {&again, &a, &b})
+    EXPECT_DOUBLE_EQ(h->avatar_body_of("B").height, person);
+  EXPECT_EQ(again.walker("B"), nullptr);
+
+  for (cvc::state_cluster_shard *s : {&ss, &as, &bs}) {
+    tp.unregister_shard(s);
+    s->detach();
+  }
+}

@@ -43,10 +43,12 @@ struct Value;
 //   policy       the movement veto (max_speed, allow_vertical) and the energy budget
 //   controllers  what turns an intent into forces: a kernel by name and version, and its params
 //
-// Every avatar has the first archetype and moves with the first controller it allows (WD2; a
-// participant's own pick comes with WD4 and WD6). default_world_rules() is what the conference
-// had compiled in before: a 70 kg, 0.5 x 0.5 x 1.7 m person, a 4 m/s cap, and the walker, now
-// walker@2 (walker@1 on land; wading and swimming in water, OW9c).
+// An avatar has the first person archetype and moves with the first controller it allows (WD2),
+// until its participant picks another (holon::set_archetype, the Avatar window's Body picker): a
+// vehicle (section 18.6), or another person -- its own body and controller, a G1 on humanoid@1
+// among people on walker@2 (ARIADNE_WORLDS.md section 18.12). default_world_rules() is what the
+// conference had compiled in before: a 70 kg, 0.5 x 0.5 x 1.7 m person, a 4 m/s cap, and the
+// walker, now walker@2 (walker@1 on land; wading and swimming in water, OW9c).
 
 struct world_physics {
   cvc::physics::vec3 gravity{0.0, 0.0, -9.80665}; // m/s^2
@@ -408,15 +410,18 @@ struct world_rules {
   bool operator==(const world_rules &) const = default;
   const vehicle_archetype *find_vehicle(const std::string &id) const;
 
-  // The person every avatar's body is: the first archetype that is not a vehicle (the default
-  // person when there is none). A participant whose archetype is a vehicle drives that instead
-  // (holon::set_archetype), and is this person when it gets out of it.
+  // The room's person: the first archetype that is not a vehicle (the default person when there
+  // is none), every avatar's body until its participant picks another person (holon::body_of). A
+  // participant whose archetype is a vehicle drives that instead (holon::set_archetype), and is
+  // its person when it gets out of it.
   const avatar_archetype &avatar() const;
   // An archetype by id; null for none.
   const avatar_archetype *find_avatar(const std::string &id) const;
-  // The avatar's controller: the first its archetype allows, as `controllers` defines it (the
-  // default walker@2 when that is missing).
+  // The room's person's controller (controller_of(avatar())).
   const avatar_controller &controller() const;
+  // An archetype's controller: the first it allows, as `controllers` defines it (the default
+  // walker@2 when that is missing).
+  const avatar_controller &controller_of(const avatar_archetype &a) const;
   const avatar_controller *find_controller(const std::string &id) const;
 };
 
@@ -439,7 +444,8 @@ std::string check_world_rules(const world_rules &rules);
 //
 //   world:
 //     avatars:
-//       archetypes:                 # replaces the default list; the first is every avatar's
+//       archetypes:                 # replaces the default list; the first person is every
+//                                   # avatar's until its participant picks another
 //         person: { body: { mass: 70, width: 0.5, height: 1.7, density: 985 },
 //                   controllers: [walker@2] }
 //       policy:                     # each key given replaces the default
