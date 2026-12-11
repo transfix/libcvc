@@ -62,6 +62,8 @@ depends:
     - name: libopus
       platforms: [wasm]
     - name: openssl
+    # Relay byte streams' end-to-end encryption (RELAY_STREAMS.md §2.2), beside the device keys.
+    - name: libsodium
     - name: assimp
     - name: eigen
     - name: libigl

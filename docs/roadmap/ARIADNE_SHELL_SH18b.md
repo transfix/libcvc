@@ -419,13 +419,29 @@ Each libcvc piece is its own PR, after the main-window fix (transfix/libcvc#1809
 1. **SH18b-1, the grant** (sections 2 to 7): `request.main_window`, `(app-set-main-window LOOK)`
    and its answers, *May change the main window*, the asking dialog and notification, the answer
    under the application's answers key, *Permissions...*'s row, `set_by`, `previous` and *Put back*,
-   the rate and the mute. Section 7's tests.
+   the rate and the mute. Section 7's tests. *Built*: the gate lives beside SH18's in the Runtime
+   (`MainViewGate::looks`), written by the frame (`refresh_look_gate`). *Put back* on the page is
+   the document's own verb, `(app-put-back-main-window)`. A leaf the user changes on the page after
+   an application's change makes the look theirs again (`set_by` and `previous` go), and while
+   `set_by` stands a saved look's link is not the user's (Q12, across runs too).
 2. **SH18b-2, a look's credential** (section 9.2): `image.auth` and `video.auth`, the main window's
    fetch with them, the refusal when the application's principal does not hold that credential for
-   the source's origin, and the dialog's *using your TX.WTF sign-in*. Built on SH18b-1.
+   the source's origin, and the dialog's *using your TX.WTF sign-in*. Built on SH18b-1. *Built*:
+   LOOK names the source a credential goes with (an http(s) one), and the check is the
+   application's principal's store (`CredentialStore::has(name, origin)`). The main window fetches
+   with the shell's own, which for a catalog application is the same principal's. The dialog says
+   *using your sign-in to <host>*. A source in LOOK without a credential, or one the user types,
+   drops the one before. Until the shell holds the token nothing is fetched: the colour shows and
+   the page's error says the sign-in is needed.
 3. **SH18b-3, the relay's client** (section 8.3): the `media-relay` policy line, the routing rule
    in the image cache and the browser player, the ticket step, and the relay's refusals in words.
-   It needs #1809's user links, not SH18b-1 or -2.
+   It needs #1809's user links, not SH18b-1 or -2. *Built* against the hub's endpoints in
+   cy-pca/sublevels#191: the routing is in `fetch_bytes`, the cache's started fetches and
+   `make_player` (a video waits for its ticket), so it works with every player; it applies where
+   the transport keeps the browser's same-origin rule (`HttpClient::keeps_same_origin_rule`),
+   which native tests stand in for. A video on an allowed origin that sends no CORS headers is not
+   retried through the hub: the page's `<video>` element loads it itself, and only a picture's
+   failure can be seen as a CORS one.
 
 What each piece in another repository waits for:
 

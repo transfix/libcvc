@@ -55,6 +55,7 @@
 #include <cvc/core/input_trace.h>
 #include <cvc/core/namespace.h>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -166,6 +167,58 @@ world_replay_result replay_world_trace(cvc::app &app, const input_trace &t,
 
 // What a replay found, as `cvc-cli trace verify` prints a nav replay.
 std::string describe(const world_replay_result &r);
+
+// ---------------
+// cvc::ariadne::world_replay (OW7j (b))
+// ---------------
+// A world trace's replay that seeks, as a scrub bar does. It loads the document as
+// replay_world_trace does and stands at the trace's start tick; seek(t) moves the world to tick t.
+// Forward, it plays the quanta between. Backward, it takes up the latest keyframe at or before t
+// and plays on from there:
+//   - A keyframe is the world as it was on its tick, after that tick's frame and before its events
+//     (SceneWorld::save_state), kept in memory: every `keyframe_every` ticks as it plays (0: none
+//     but those keyframe() keeps), and at the start.
+//   - With nothing spawned, despawned, posed or given a policy since the keyframe, the world is
+//     put back as it was there in place.
+//   - Otherwise the document is loaded again, the events before the keyframe are applied with no
+//     step between them (so the world makes the same bodies in the same order), and the keyframe is
+//     put back onto it.
+// Either way the world steps on from there as it did, bit for bit, so the hashes the trace holds
+// match again. The state tree's settings are not taken back: a world trace watches no keys.
+// Throws std::runtime_error as replay_world_trace does, and for a world SceneWorld::save_state
+// can't keep while keyframes are asked for.
+class world_replay {
+public:
+  world_replay(cvc::app &app, input_trace trace, world_replay_options o = {},
+               std::uint64_t keyframe_every = 0);
+  ~world_replay();
+  world_replay(const world_replay &) = delete;
+  world_replay &operator=(const world_replay &) = delete;
+
+  std::uint64_t tick() const;       // the clock tick the world stands at
+  std::uint64_t start_tick() const; // the trace's
+  std::uint64_t last_tick() const;  // the trace's
+  void seek(std::uint64_t tick);    // clamped to [start_tick(), last_tick()]
+  void run();                       // seek(last_tick())
+  void keyframe();                  // keep one at the tick it stands at
+
+  // What the seeks cost: the keyframes kept, the quanta played, the keyframes taken up in place,
+  // and the documents loaded (the first among them).
+  std::size_t keyframes() const;
+  std::uint64_t quanta_played() const;
+  std::size_t restored_in_place() const;
+  std::size_t loads() const;
+
+  // Every hash compared so far, as replay_world_trace's result: a check passed again after a seek
+  // back is compared again. `ticks` is quanta_played(); `hash` the world's state hash now.
+  world_replay_result result() const;
+  SceneWorld &world();
+  const input_trace &trace() const;
+
+private:
+  struct impl;
+  std::unique_ptr<impl> _impl;
+};
 
 } // namespace ariadne
 } // namespace cvc

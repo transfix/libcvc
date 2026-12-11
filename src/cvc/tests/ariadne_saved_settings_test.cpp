@@ -595,6 +595,39 @@ TEST(SavedSettingsRuntime, ARecordIsTheDocumentsNotTheIds) {
   }
 }
 
+// ARIADNE_SHELL_SH18b.md test 5: the user's answer to an application's request to change the
+// main window (its answers' main_window leaf, which the dialog and Permissions... write) is kept
+// with its other answers while Remember is set: back when the same document opens again, never for
+// another document opened at the same id.
+TEST(SavedSettingsRuntime, TheMainWindowAnswerIsKeptWithTheOthers) {
+  TempDir dir("ariadne_saved_settings_main_window");
+  const fs::path doc = write_doc(dir.path, "shell.ari", kShellDoc);
+  const std::string racer = write_doc(dir.path, "racer.ari", kRacerDoc).generic_string();
+  const std::string other = write_doc(dir.path / "other", "racer.ari", kRacerDoc).generic_string();
+  const std::shared_ptr<SettingsStore> store = memory_settings_store();
+  {
+    ShellRun run(doc, store);
+    ASSERT_TRUE(run.open("racer", racer));
+    put(run.app, "ui.shell.ariadne.grants.racer.main_window", "allowed"); // Allow, Remember
+    put(run.app, "ui.shell.ariadne.grants.racer.remember", "1");
+    run.rt().render();
+    EXPECT_EQ(run.art.save_settings(), "");
+  }
+  {
+    ShellRun run(doc, store);
+    EXPECT_EQ(peek(run.app, "ui.shell.ariadne.grants.racer.main_window"), "")
+        << "nothing goes back before it opens";
+    ASSERT_TRUE(run.open("racer", racer));
+    EXPECT_EQ(peek(run.app, "ui.shell.ariadne.grants.racer.main_window"), "allowed");
+  }
+  {
+    ShellRun run(doc, store);
+    ASSERT_TRUE(run.open("racer", other));
+    EXPECT_EQ(peek(run.app, "ui.shell.ariadne.grants.racer.main_window"), "")
+        << "another document at the same id";
+  }
+}
+
 // A slot with opening: (SH14): when another document takes an id, SH14 clears the answers the first
 // one left there (its Remember stays), and then the new one's own saved answers come back, before
 // its request is built.

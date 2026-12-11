@@ -416,6 +416,11 @@ public:
   detail::data_step_scope *data = nullptr; ///< the stackless evaluator step's data side
   std::size_t native_depth = 0;            ///< levels of native nesting (detail::native_nesting)
   detail::await_slot *await = nullptr;     ///< the native call that may park (can_await)
+  /// The environment of the frame applying the native call in progress, or null: a call no frame
+  /// makes (a host's). The stackless evaluator sets it for each native call it makes, and for
+  /// the calls a deep-data job makes (the frame waiting on the job). state-data-get finds the
+  /// reader's classes there (DI-1, docs/STATE_EXEC_DEVELOPER_GUIDE.md "The data channel").
+  const environment_ptr *call_env = nullptr;
   int step_depth = 0;                      ///< stackless evaluator steps nested in it
   bool park_forbidden = false;             ///< parking is forbidden (park_forbidden_scope)
   /// Its steps are a scheduler's process steps, which a native call may park (can_await): a

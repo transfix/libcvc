@@ -17,9 +17,11 @@
 #include <cvc/state/state_exec/data_job.h>
 #include <cvc/state/state_exec/detail/lock_home.h> // lock_ops, the lock objects' type names
 #include <cvc/state/state_exec/evaluator.h>        // evaluation_stats
+#include <cvc/state/state_exec/exceptions.h>       // class_chain, field
 #include <cvc/state/state_exec/generator.h>
 #include <cvc/state/state_exec/scheduler.h>           // the settings' key prefixes
 #include <cvc/state/state_exec/stackless_evaluator.h> // detail::awaitable, kAwaitableType
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <typeinfo>
@@ -384,13 +386,19 @@ const char *refused_object(const data_object &obj) {
 // the same sharing, disjoint from the original) and a cycle is copied as a cycle. A deadline
 // poll per node aborts a huge payload at the time budget.
 //
-// copy_mode::isolate is state-data-set's copy (td 4.3): it refuses, at any depth, what cannot
-// cross a thread, and shares the built-in class dicts, which are read-only (S0.1). It throws
-// from step(), so a refusal in any slice leaves no result to write.
+// copy_mode::isolate is spawn-isolated's copy and copy_mode::store state-data-set's (td 4.3,
+// DI-3): they refuse, at any depth, what cannot cross a thread, and share the built-in class
+// dicts, which are read-only (S0.1); store keeps a user-class instance by its class's names. They
+// throw from step(), so a refusal in any slice leaves no result to write. With a lookup
+// (make_read_copy_job, state-data-get's), share mode rebuilds each instance with the reader's
+// class (DI-1..DI-6).
 class copy_walk final : public data_job {
 public:
   copy_walk(value_t v, copy_mode mode, const char *who)
       : root_(std::move(v)), mode_(mode), who_(who) {}
+  copy_walk(value_t v, class_lookup lookup, const char *who)
+      : root_(std::move(v)), mode_(copy_mode::share), who_(who), rebuild_(true),
+        lookup_(std::move(lookup)) {}
 
   void release_inputs(detail::release_backlog &backlog) noexcept override {
     backlog.add(std::move(root_));
@@ -435,7 +443,7 @@ private:
     // with state-data-get can be stored again.
     if (const auto *d = std::get_if<dict_ptr>(&v.v); d && *d && detail::is_builtin_class(**d))
       return v;
-    if (mode_ == copy_mode::isolate)
+    if (mode_ != copy_mode::share)
       isolate_refuse(v, in);
     std::optional<cursor> c = open_cursor(v);
     if (!c) {
@@ -452,8 +460,12 @@ private:
                               : static_cast<const void *>(c->dict.get());
     if (auto found = memo_.find(key); found != memo_.end())
       return found->second.copy; // shared node / cycle already copied -> reuse (bounds the walk)
-    if (mode_ == copy_mode::isolate && c->dict)
+    if (mode_ != copy_mode::share && c->dict)
       isolate_dict(v, in); // once per dict: a dict reached again was checked
+    // A user-class instance's class, when this copy keeps it by name (store) or rebuilds it
+    // (read): its copy's "__class__" is made here, and its other fields are copied as any dict's.
+    const dict_ptr cls =
+        c->dict && (mode_ == copy_mode::store || rebuild_) ? instance_class(*c->dict) : nullptr;
     value_t out;
     if (c->list) {
       auto l = std::make_shared<std::vector<value_t>>();
@@ -462,6 +474,11 @@ private:
     } else {
       auto d = std::make_shared<ordered_map>();
       d->reserve(c->dict->size());
+      if (cls) {
+        d->emplace_back("__class__", mode_ == copy_mode::store ? names_of(cls, in) : rebuilt(cls));
+        c->next = 1; // the "__class__" entry, done
+        ++nodes_;
+      }
       out = value_t{d};
     }
     // Registered before its elements are copied, with its source held (memo_entry).
@@ -469,6 +486,83 @@ private:
                                           : std::shared_ptr<const void>(c->dict),
                                   out});
     open_.emplace_back(std::move(*c), out);
+    return out;
+  }
+
+  // The class of a user-class instance, by shape: "__class__" first, holding a class dict whose
+  // "__name__" is first (a class of any size) and which is not a built-in class. Null for any
+  // other dict, a built-in exception's instance included (its class is shared as it is).
+  static dict_ptr instance_class(const ordered_map &d) {
+    if (d.empty() || d.front().first != "__class__")
+      return nullptr;
+    const auto *cls = std::get_if<dict_ptr>(&d.front().second.v);
+    if (!cls || !*cls || (*cls)->empty() || (*cls)->front().first != "__name__" ||
+        detail::is_builtin_class(**cls))
+      return nullptr;
+    return *cls;
+  }
+
+  // Store mode (DI-3): `cls` as a class dict of names only, {"__name__": N, "__super__": ...}
+  // down its chain, ending at the root or at a built-in class (shared). One per class per copy
+  // (names_). Refuses a class whose "__name__" is not a string or whose chain loops.
+  value_t names_of(const dict_ptr &cls, const char *in) {
+    std::vector<dict_ptr> chain; // the classes not made yet, most derived first
+    value_t top;                 // what the last of them goes under: nil (the root) or a class
+    std::unordered_set<const void *> seen;
+    for (dict_ptr at = cls; at;) {
+      if (auto found = names_.find(at.get()); found != names_.end()) {
+        top = found->second.copy;
+        break;
+      }
+      if (detail::is_builtin_class(*at)) {
+        top = value_t{at};
+        break;
+      }
+      if (!seen.insert(at.get()).second || at->empty() || at->front().first != "__name__" ||
+          !std::holds_alternative<std::string>(at->front().second.v))
+        refuse("object instance", in);
+      chain.push_back(at);
+      const value_t *super = field(value_t{at}, "__super__");
+      const auto *next = super ? std::get_if<dict_ptr>(&super->v) : nullptr;
+      at = next ? *next : nullptr;
+    }
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+      auto names = std::make_shared<ordered_map>();
+      names->emplace_back("__name__", (*it)->front().second);
+      if (!top.is_nil())
+        names->emplace_back("__super__", std::move(top));
+      top = value_t{std::move(names)};
+      names_.emplace(it->get(), memo_entry{*it, top});
+      ++nodes_;
+    }
+    return top;
+  }
+
+  // Read mode (DI-1, DI-2, DI-4): the "__class__" an instance of `cls` gets in the reader's copy:
+  // the reader's class of its most-derived name when that class's chain of names is cls's, else
+  // the chain of names as a list of strings. Once per class and once per chain per copy.
+  value_t rebuilt(const dict_ptr &cls) {
+    if (auto found = rebuilt_.find(cls.get()); found != rebuilt_.end())
+      return found->second.copy;
+    std::vector<std::string> chain = class_chain(cls);
+    value_t out;
+    if (auto found = by_chain_.find(chain); found != by_chain_.end()) {
+      out = found->second;
+    } else {
+      const dict_ptr mine = lookup_ ? lookup_(chain.front()) : nullptr;
+      ++nodes_;
+      if (mine && class_chain(mine) == chain) {
+        out = value_t{mine};
+      } else {
+        auto names = std::make_shared<std::vector<value_t>>();
+        names->reserve(chain.size());
+        for (const std::string &name : chain)
+          names->push_back(value_t{name});
+        out = value_t{std::move(names)};
+      }
+      by_chain_.emplace(std::move(chain), out);
+    }
+    rebuilt_.emplace(cls.get(), memo_entry{cls, out});
     return out;
   }
 
@@ -494,26 +588,22 @@ private:
         refuse(kind, in);
   }
 
-  // Isolate mode, a dict seen for the first time: an async call's future is refused, and so is
-  // an instance of a user class, whose methods hold the defining program's live environment
-  // (S0-Q4). An instance has the shape defclass and make_exception give it: "__class__" first,
-  // holding a class dict whose "__name__" is first (a class of any size). A built-in exception's
-  // instance is copied, its class shared, and any other dict is data.
+  // Isolate and store modes, a dict seen for the first time: an async call's future is refused.
+  // Isolate mode refuses an instance of a user class too, whose methods hold the defining
+  // program's live environment (S0-Q4); store mode keeps it by its class's names (names_of). A
+  // built-in exception's instance is copied, its class shared, and any other dict is data.
   void isolate_dict(const value_t &v, const char *in) const {
     if (is_async_future(v))
       refuse("future", in);
-    const ordered_map &d = *std::get<dict_ptr>(v.v); // not empty: it has a cursor
-    if (d.front().first != "__class__")
-      return;
-    const auto *cls = std::get_if<dict_ptr>(&d.front().second.v);
-    if (cls && *cls && !(*cls)->empty() && (*cls)->front().first == "__name__" &&
-        !detail::is_builtin_class(**cls))
+    if (mode_ == copy_mode::isolate && instance_class(*std::get<dict_ptr>(v.v)))
       refuse("object instance", in);
   }
 
   value_t root_;
   copy_mode mode_;
   const char *who_; // a string literal: the deadline's and the refusals' label
+  bool rebuild_ = false; // make_read_copy_job's: share mode, rebuilding instances
+  class_lookup lookup_;  // the reader's classes, by name (null: none)
   bool started_ = false;
   value_t result_;
   // A source list or dict's copy, by the source's address. The entry holds the source as well:
@@ -524,6 +614,11 @@ private:
     value_t copy;
   };
   std::unordered_map<const void *, memo_entry> memo_;
+  // Store mode: a class's names-only dict, by the class's address (its source held, as memo_'s).
+  std::unordered_map<const void *, memo_entry> names_;
+  // Read mode: an instance's rebuilt "__class__", by its class's address, and by chain of names.
+  std::unordered_map<const void *, memo_entry> rebuilt_;
+  std::map<std::vector<std::string>, value_t> by_chain_;
   std::vector<std::pair<cursor, value_t>> open_;
 };
 
@@ -791,6 +886,10 @@ std::unique_ptr<data_job> make_print_job(value_t v) {
 
 std::unique_ptr<data_job> make_copy_job(value_t v, copy_mode mode, const char *who) {
   return std::make_unique<copy_walk>(std::move(v), mode, who);
+}
+
+std::unique_ptr<data_job> make_read_copy_job(value_t v, class_lookup lookup, const char *who) {
+  return std::make_unique<copy_walk>(std::move(v), std::move(lookup), who);
 }
 
 std::unique_ptr<data_job> make_substitute_job(value_t tmpl,

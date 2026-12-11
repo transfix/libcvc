@@ -232,8 +232,8 @@ TEST(AriadneGrants, TheTokensAndWhatADocumentAloneHolds) {
   for (const char *t : {"delegate.keys", "delegate.pointer", "delegate.signals", "extend.menubar",
                         "extend.tray", "extend.context_menu", "extend.settings", "net.origin"})
     EXPECT_TRUE(held_alone(t)) << t;
-  for (const char *t :
-       {"access.settings", "access.settings.read", "request.main_view", "request.open"})
+  for (const char *t : {"access.settings", "access.settings.read", "request.main_view",
+                        "request.main_window", "request.open"})
     EXPECT_FALSE(held_alone(t)) << t << ": no one shares or opens for the outermost document";
   EXPECT_EQ(default_grants(), (std::vector<std::string>{"extend.tray", "extend.settings"}));
   for (const GrantToken &t : grant_tokens()) {

@@ -1,6 +1,7 @@
 # mesh/INDEX.ari — the mesh collection of the Ariadne component library (docs/ARIADNE.md §6.5):
 # mesh_lab's tools and the skeleton, LBIE finite elements (fe_lab), the contour tiler (contour_lab), Tight
-# Cocone, PocketTunnel's and SecondaryStructures' features of a surface, and surface curation.
+# Cocone, PocketTunnel's and SecondaryStructures' features of a surface, surface curation and
+# super-secondary structures.
 #
 # Import a component by its path in the collection and include its unit:
 #
@@ -23,7 +24,7 @@ catalog:
     unit: mesh_tools
     nodes: [mesh_lab]
     binds: "<prefix>.graphics.root.children.{node}.mesh_ops.*"   # the cvcGL mesh_lab realizer
-    for: "a `type: mesh_lab` node (load a mesh; smooth / decimate / repair / orient; colour by curvature, geodesic distance or a Laplace-Beltrami eigenfunction; the skeleton of its vertices, its pockets and tunnels, its helices and sheets, and the surface with its small pockets and tunnels filled, each with a progress bar and Stop)"
+    for: "a `type: mesh_lab` node (load a mesh; smooth / decimate / repair / orient; colour by curvature, geodesic distance or a Laplace-Beltrami eigenfunction; the skeleton of its vertices, its pockets and tunnels, its helices and sheets, the surface with its small pockets and tunnels filled, and its inside's super-secondary segments, each with a progress bar and Stop)"
     args: { node: mesh, title: Mesh tools, id: mesh_tools }   # defaults
     note: "needs a CVC_ENABLE_LIBIGL build; commands are written to mesh_ops.request and run off the render thread"
     demos: [mesh_lab.ari, skeleton_lab.ari]   # skeleton_lab: the skeleton of 1GRL's blurred surface
@@ -79,3 +80,11 @@ catalog:
     for: "Surface curation (VolumeRover's Curation): a surface the app holds (data.{source}.{item}, only its points read) with all but its largest pockets and tunnels filled, run as curation.compute-start beside the frame, with PP1's parameter panel (the merge ratio and the counts kept), Run, Stop, Defaults, the counts and every feature's mouths, volume and whether it was kept"
     args: { source: surface, item: geometry, result: surface, job: curation, title: Surface curation, id: curation }   # defaults
     note: "no node: call (curation-step JOB RESULT) from on_tick, which puts each run's curated surface in the dataset RESULT as its output `curated` (data-put), beside the input, where a scene node draws it (source: { data: surface, item: curated })"
+  - component: super_secondary
+    file: super_secondary.ari
+    unit: super_secondary
+    nodes: []
+    binds: "<prefix>.{job}.* (busy, status, progress, phase, pid, result, params.*, info.*, view.segment) and the dataset data.{result}'s outputs segments, segment and watertight"
+    for: "Super-secondary structures (VolumeRover's SuperSecondaryStructures): the inside of a shape the app holds (data.{source}.{item}, only its points read) split into the stable manifolds of the distance function's maxima, merged where they meet wide, run as super-secondary.compute-start beside the frame, with PP1's parameter panel (Robust and Tight Cocone, the merge ratio, the segments returned), Run, Stop, Defaults, the counts and the segments' volumes"
+    args: { source: surface, item: geometry, result: surface, job: super_secondary, title: Super-secondary structures, id: super_secondary }   # defaults
+    note: "no node: call (super-secondary-step JOB RESULT) from on_tick, which puts each run's segments (one geometry, a colour each), the segment JOB.view.segment names and Tight Cocone's watertight surface in the dataset RESULT as its outputs `segments`, `segment` and `watertight` (data-put), beside the input, where scene nodes draw them"

@@ -20,6 +20,8 @@
 #include <cvc/ariadne/loader.h>
 #include <cvc/core/app.h>
 #include <cvc/geometry/contours.h>
+#include <cvc/geometry/geometry.h>
+#include <cvc/geometry/geometry_file_io.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
 #include <cvc/image/image_decode.h>
@@ -464,6 +466,45 @@ TEST(AriadneData, AMeshDecodesFromItsBytesInMemory) {
   EXPECT_EQ(cvc::read_model_from_memory(app, obj.data(), obj.size(), "obj").merged().num_points(),
             3u);
   EXPECT_THROW(cvc::read_model_from_memory(app, "x", 1, ".nope"), std::exception);
+}
+
+// The mesh encoder: a geometry (a tool's surface, arirov's File > Save) is saved in the format its
+// file's extension names and is the default for a geometry payload, and a load of what was saved
+// through the mesh decoder is the same surface.
+TEST(AriadneData, AGeometrySavesAsAMeshAndLoadsBack) {
+  cvc::app app;
+  TempDir t;
+  auto store = DataStore::of(app);
+  cvc::state &root = cvc::state::instance(app);
+  cvc::geometry g(app);
+  g.points() = {{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}, {{0.0, 0.0, 1.0}}};
+  g.tris() = {{{0, 2, 1}}, {{0, 1, 3}}, {{0, 3, 2}}, {{1, 2, 3}}};
+  root("work.surface").data(boost::any(std::make_shared<const cvc::geometry>(g)));
+  EXPECT_EQ(cvc::ariadne::default_data_encoder(root("work.surface").data()), "mesh");
+  cvc::ariadne::data_save(app, "work.surface", "tet.off", "", t.dir.generic_string());
+  ASSERT_TRUE(fs::exists(t.dir / "tet.off"));
+  const cvc::geometry back = cvc::read_geometry(app, (t.dir / "tet.off").generic_string());
+  EXPECT_EQ(back.const_points().size(), 4u);
+  EXPECT_EQ(back.const_tris().size(), 4u);
+  DataSpec spec;
+  spec.name = "tet";
+  spec.uri = (t.dir / "tet.off").generic_string();
+  const std::string node = store->load(spec);
+  ASSERT_TRUE(store->wait(node, 30)) << root(node + ".error").value();
+  const auto loaded =
+      boost::any_cast<std::shared_ptr<const cvc::geometry>>(root(node + ".geometry").data());
+  ASSERT_TRUE(loaded);
+  EXPECT_EQ(loaded->const_tris().size(), 4u);
+  EXPECT_DOUBLE_EQ(loaded->const_points()[3][2], 1.0);
+  // A geometry held by value saves too; a volume named as a mesh does not.
+  root("work.copy").data(boost::any(g));
+  cvc::ariadne::data_save(app, "work.copy", (t.dir / "copy.off").generic_string(), "mesh");
+  EXPECT_TRUE(fs::exists(t.dir / "copy.off"));
+  root("work.volume")
+      .data(boost::any(std::make_shared<const cvc::volume>(app, cvc::dimension(2, 2, 2))));
+  EXPECT_THROW(
+      cvc::ariadne::data_save(app, "work.volume", (t.dir / "v.off").generic_string(), "mesh"),
+      std::runtime_error);
 }
 
 // A node that edits data reads and writes no file: the app loads its data (the point_classes and

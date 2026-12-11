@@ -1,0 +1,8 @@
+{
+  "input": "secondary/1grl.pts",
+  "about": "PDB 1GRL's surface at a 2 A map's resolution (SecondaryStructures' input), the dialog's merge ratio and segment count",
+  "parameters": {
+    "merge_ratio": 1.2,
+    "seg_number": 10
+  }
+}

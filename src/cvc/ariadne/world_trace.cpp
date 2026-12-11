@@ -22,6 +22,7 @@
 #include <cvc/core/app.h>
 #include <cvc/core/world_clock.h>
 #include <cvc/physics/world.h>
+#include <cvc/state/state.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex
 #include <fstream>
 #include <iterator>
@@ -552,77 +553,239 @@ bool apply_world_trace_event(WorldVehicles &v, const input_trace_record &e,
 
 // ── the replay ───────────────────────────────────────────────────────────────
 
-world_replay_result replay_world_trace(cvc::app &app, const input_trace &t,
-                                       const world_replay_options &o) {
-  const auto fail = [](const std::string &why) {
-    throw std::runtime_error("cvc::ariadne::replay_world_trace: " + why);
+// ---------------
+// world_replay
+// ---------------
+namespace {
+// An event after which a world can't be put back in place: it made or removed a body, or changed
+// what a navigator holds.
+bool reshapes(const input_trace_record &r) {
+  return r.type == input_trace_record::kind::event &&
+         (r.name == "world.spawn" || r.name == "world.despawn" || r.name == "entity.pose" ||
+          r.name == "entity.policy");
+}
+} // namespace
+
+struct world_replay::impl {
+  cvc::app &app;
+  input_trace t;
+  world_replay_options o;
+  std::uint64_t every = 0;
+  std::string doc, prefix;
+  std::vector<std::string> notes;
+  std::unique_ptr<AppRuntime> rt;
+  SceneWorld *w = nullptr;
+  std::unique_ptr<input_trace_player> play;
+  struct keyframe {
+    std::uint64_t tick = 0;
+    SceneWorld::saved_state state;
   };
-  const input_trace_header &h = t.header;
-  const tj::value wj = tj::parse(h.world);
-  if (!wj.is_object() || rd_str(wj, "kind") != kWorldTraceKind)
-    fail("not a world trace (its world is not " + std::string(kWorldTraceKind) + ")");
-  world_replay_result r;
-  std::string doc = rd_str(wj, "document");
-  if (!o.document.empty() && o.document != doc) {
-    r.notes.push_back("document " + o.document + ", not the recorded " + doc);
-    doc = o.document;
-  }
-  const std::string sha = file_sha256(doc);
-  if (sha.empty())
-    fail("can't read the document '" + doc + "'");
-  if (sha != rd_str(wj, "sha256")) {
-    if (o.check_document)
-      fail("the document '" + doc + "' is not the one recorded (its sha256 differs)");
-    r.notes.push_back("the document's sha256 differs from the recorded one");
-  }
-  for (const auto &[id, file] : o.policy_files)
-    r.notes.push_back("entity " + std::to_string(id) + "'s policy from " + file +
-                      ", not the recorded one");
+  std::vector<keyframe> keys; // by tick
+  std::uint64_t played = 0;
+  std::size_t in_place = 0, loads = 0;
+  std::vector<std::uint64_t> pose_ticks;
+  std::vector<std::vector<double>> poses;
 
-  AppRuntime rt(app, rd_str(wj, "prefix"));
-  rt.load(doc);
-  SceneWorld *w = rt.scene_world();
-  if (!w || (!w->vehicles() && !h.agents.empty()))
-    fail("the document '" + doc + "' runs no world with entities here");
+  impl(cvc::app &a, input_trace tr, world_replay_options op, std::uint64_t k)
+      : app(a), t(std::move(tr)), o(std::move(op)), every(k) {}
 
-  cvc::world_clock &clock = app.world_clock();
-  input_trace_player play(app, clock, t);
-  play.on_event([&](const input_trace_record &e) {
-    if (!w->vehicles() || !apply_world_trace_event(*w->vehicles(), e, o.policy_files))
+  [[noreturn]] static void fail(const std::string &why) {
+    throw std::runtime_error("cvc::ariadne::world_replay: " + why);
+  }
+
+  void apply(const input_trace_record &e) {
+    if (!w || !w->vehicles() || !apply_world_trace_event(*w->vehicles(), e, o.policy_files))
       fail("the event " + e.name + " at tick " + std::to_string(e.tick) +
            " is not the world's; the host that recorded it replays it");
-  });
-  play.set_state_hash([&] { return world_state_hash(*w); });
-  play.rewind();
-  w->follow(clock); // anchored at the start tick, as the recording's world was
+  }
 
-  const std::vector<entity_info> start = by_id(w->vehicles());
-  bool same = start.size() == h.agents.size();
-  for (std::size_t k = 0; same && k < start.size(); ++k)
-    same = start[k].id == h.agents[k].id;
-  if (!same)
-    fail("the document's world starts with " + std::to_string(start.size()) +
-         " entities here, not the trace's " + std::to_string(h.agents.size()));
+  // The document loaded (again), its world anchored at the trace's start tick with its entities
+  // checked against the header's.
+  void load() {
+    w = nullptr;
+    rt.reset();
+    rt = std::make_unique<AppRuntime>(app, prefix);
+    rt->load(doc);
+    w = rt->scene_world();
+    if (!w || (!w->vehicles() && !t.header.agents.empty()))
+      fail("the document '" + doc + "' runs no world with entities here");
+    cvc::world_clock &clock = app.world_clock();
+    if (!play) {
+      play = std::make_unique<input_trace_player>(app, clock, t);
+      play->on_event([this](const input_trace_record &e) { apply(e); });
+      play->set_state_hash([this] { return world_state_hash(*w); });
+      play->rewind();
+    } else {
+      play->reposition(t.header.start_tick);
+    }
+    w->follow(clock); // anchored at the start tick, as the recording's world was
+    const std::vector<entity_info> start = by_id(w->vehicles());
+    bool same = start.size() == t.header.agents.size();
+    for (std::size_t k = 0; same && k < start.size(); ++k)
+      same = start[k].id == t.header.agents[k].id;
+    if (!same)
+      fail("the document's world starts with " + std::to_string(start.size()) +
+           " entities here, not the trace's " + std::to_string(t.header.agents.size()));
+    ++loads;
+  }
 
-  r.ticks = play.run([&](std::uint64_t tick) {
-    w->follow(clock);
+  std::uint64_t now() const { return app.world_clock().tick(); }
+
+  void keep() {
+    const std::uint64_t at = now();
+    const auto it = std::lower_bound(keys.begin(), keys.end(), at,
+                                     [](const keyframe &k, std::uint64_t x) { return k.tick < x; });
+    if (it != keys.end() && it->tick == at)
+      return;
+    SceneWorld::saved_state s;
+    try {
+      s = w->save_state();
+    } catch (const std::exception &ex) {
+      fail(std::string("no keyframe at tick ") + std::to_string(at) + ": " + ex.what());
+    }
+    keys.insert(it, keyframe{at, std::move(s)});
+  }
+
+  void quantum(std::uint64_t tick) {
+    w->follow(app.world_clock());
+    ++played;
     if (o.keep_poses) {
-      r.pose_ticks.push_back(tick);
+      pose_ticks.push_back(tick);
       std::vector<double> q;
       for (const entity_info &e : by_id(w->vehicles()))
         q.insert(q.end(), {static_cast<double>(e.id), e.x, e.y, e.yaw, e.speed});
-      r.poses.push_back(std::move(q));
+      poses.push_back(std::move(q));
     }
-  });
-  r.hash = world_state_hash(*w);
-  r.has_end = t.end.present;
-  r.expected = t.end.present ? t.end.hash : std::string();
-  r.compared = play.compared();
-  r.agreed = play.matched_count();
-  r.diverged = play.diverged();
-  r.first_divergence = play.first_divergence();
-  r.matched = play.matched();
+  }
+
+  void forward(std::uint64_t to) {
+    for (;;) {
+      if (every > 0 && (now() - t.header.start_tick) % every == 0)
+        keep();
+      if (now() >= to)
+        break;
+      play->advance(1, [this](std::uint64_t tick) { quantum(tick); });
+    }
+  }
+
+  void back(std::uint64_t to) {
+    const auto it = std::upper_bound(keys.begin(), keys.end(), to,
+                                     [](std::uint64_t x, const keyframe &k) { return x < k.tick; });
+    if (it == keys.begin()) { // no keyframe at or before it: from the start
+      load();
+      return;
+    }
+    const keyframe &k = *std::prev(it);
+    bool in_place = true;
+    for (const input_trace_record &r : t.records)
+      if (r.tick >= k.tick && r.tick < now() && reshapes(r)) {
+        in_place = false;
+        break;
+      }
+    if (!in_place) {
+      // The same bodies made in the same order: the events before the keyframe, with no step.
+      load();
+      for (const input_trace_record &r : t.records) {
+        if (r.tick >= k.tick)
+          break;
+        if (r.type == input_trace_record::kind::event)
+          apply(r);
+        else if (r.type == input_trace_record::kind::set)
+          app.root()(r.path).value(r.value);
+      }
+    }
+    try {
+      w->restore_state(k.state);
+    } catch (const std::exception &ex) {
+      fail(std::string("the keyframe at tick ") + std::to_string(k.tick) +
+           " can't be put back: " + ex.what());
+    }
+    play->reposition(k.tick);
+    if (in_place)
+      ++this->in_place;
+  }
+};
+
+world_replay::world_replay(cvc::app &app, input_trace trace, world_replay_options o,
+                           std::uint64_t keyframe_every)
+    : _impl(std::make_unique<impl>(app, std::move(trace), std::move(o), keyframe_every)) {
+  impl &d = *_impl;
+  const input_trace_header &h = d.t.header;
+  const tj::value wj = tj::parse(h.world);
+  if (!wj.is_object() || rd_str(wj, "kind") != kWorldTraceKind)
+    d.fail("not a world trace (its world is not " + std::string(kWorldTraceKind) + ")");
+  d.doc = rd_str(wj, "document");
+  if (!d.o.document.empty() && d.o.document != d.doc) {
+    d.notes.push_back("document " + d.o.document + ", not the recorded " + d.doc);
+    d.doc = d.o.document;
+  }
+  const std::string sha = file_sha256(d.doc);
+  if (sha.empty())
+    d.fail("can't read the document '" + d.doc + "'");
+  if (sha != rd_str(wj, "sha256")) {
+    if (d.o.check_document)
+      d.fail("the document '" + d.doc + "' is not the one recorded (its sha256 differs)");
+    d.notes.push_back("the document's sha256 differs from the recorded one");
+  }
+  for (const auto &[id, file] : d.o.policy_files)
+    d.notes.push_back("entity " + std::to_string(id) + "'s policy from " + file +
+                      ", not the recorded one");
+  d.prefix = rd_str(wj, "prefix");
+  d.load();
+  if (d.every > 0)
+    d.keep();
+}
+
+world_replay::~world_replay() {
+  // The world before the player, which drives the app's clock.
+  _impl->w = nullptr;
+  _impl->rt.reset();
+}
+
+std::uint64_t world_replay::tick() const { return _impl->now(); }
+std::uint64_t world_replay::start_tick() const { return _impl->t.header.start_tick; }
+std::uint64_t world_replay::last_tick() const { return _impl->play->last_tick(); }
+
+void world_replay::seek(std::uint64_t tick) {
+  impl &d = *_impl;
+  tick = std::clamp(tick, start_tick(), last_tick());
+  if (tick < d.now())
+    d.back(tick);
+  d.forward(tick);
+}
+
+void world_replay::run() { seek(last_tick()); }
+void world_replay::keyframe() { _impl->keep(); }
+std::size_t world_replay::keyframes() const { return _impl->keys.size(); }
+std::uint64_t world_replay::quanta_played() const { return _impl->played; }
+std::size_t world_replay::restored_in_place() const { return _impl->in_place; }
+std::size_t world_replay::loads() const { return _impl->loads; }
+SceneWorld &world_replay::world() { return *_impl->w; }
+const input_trace &world_replay::trace() const { return _impl->t; }
+
+world_replay_result world_replay::result() const {
+  const impl &d = *_impl;
+  world_replay_result r;
+  r.ticks = d.played;
+  r.hash = world_state_hash(*d.w);
+  r.has_end = d.t.end.present;
+  r.expected = d.t.end.present ? d.t.end.hash : std::string();
+  r.compared = d.play->compared();
+  r.agreed = d.play->matched_count();
+  r.diverged = d.play->diverged();
+  r.first_divergence = d.play->first_divergence();
+  r.matched = d.play->matched();
+  r.notes = d.notes;
+  r.pose_ticks = d.pose_ticks;
+  r.poses = d.poses;
   return r;
+}
+
+world_replay_result replay_world_trace(cvc::app &app, const input_trace &t,
+                                       const world_replay_options &o) {
+  world_replay r(app, t, o);
+  r.run();
+  return r.result();
 }
 
 std::string describe(const world_replay_result &r) {

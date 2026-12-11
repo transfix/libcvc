@@ -1,0 +1,27 @@
+{
+  "library": "SuperSecondaryStructures",
+  "volrover": "1cf0fbd72c7539e415a4f0fbc58c6bfce3d3caf8",
+  "case": "noisy_sphere_robust",
+  "input": "tools/volrover-goldens/inputs/tightcocone/noisy_sphere.pts",
+  "input_sha256": "3d4e8d0c695bbf2782fc4f932325150fbb8bbaa6efcfa05f2e31def04b9f7516",
+  "parameters": {
+    "robust": 1,
+    "bb_ratio": 0.0625,
+    "merge_ratio": 1.2,
+    "seg_number": 10
+  },
+  "counts": {
+    "segments": 1,
+    "written": 1,
+    "points": 892,
+    "surface_triangles": 1780,
+    "legacy_files": [
+      "seg.surf",
+      "seg_00_seg.off",
+      "seg_00_seg.rawc"
+    ]
+  },
+  "sss_sha256": "d4c666a3a133e80732cbf54dfe32153171ede64418f76a63dbec86723f103785",
+  "made_by": "tools/volrover-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-11, Python 3.13.3"
+}

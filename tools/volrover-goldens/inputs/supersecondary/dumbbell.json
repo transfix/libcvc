@@ -1,0 +1,8 @@
+{
+  "input": "skeleton/dumbbell.pts",
+  "about": "two balls and a neck, VolumeRover2's dialog's merge ratio and segment count",
+  "parameters": {
+    "merge_ratio": 1.2,
+    "seg_number": 10
+  }
+}

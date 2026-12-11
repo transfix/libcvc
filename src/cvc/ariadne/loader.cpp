@@ -1338,9 +1338,9 @@ void parse_context_menu(Ctx &ctx, const YAML::Node &n, Widget &w, const std::str
 // docs/roadmap/ARIADNE_SHELL.md 4.8 `shares: { settings: { name: key } }`: the settings a document
 // lets the mounts holding access.settings reach, each at host.settings.<name> in theirs. A name is
 // one key segment; a key is the document's own (relative: never app-root-absolute, never empty,
-// never an expression). An entry at or above the key the document's main_window: reads `override`
-// from (its bind: + ".override", 4.14) is refused: that is the user's answer to applications, never
-// theirs to change. Null when it shares nothing.
+// never an expression). An entry at or above a key the document's main_window: reads the user's
+// answers to applications from (its bind: + ".override", 4.14, and + ".change", SH18b) is refused:
+// never theirs to change. Null when it shares nothing.
 CVC_ARI_NOINLINE std::shared_ptr<const Shares> parse_shares(Ctx &ctx, const YAML::Node &n,
                                                             const YAML::Node &main_window,
                                                             const std::string &where) {
@@ -1350,11 +1350,16 @@ CVC_ARI_NOINLINE std::shared_ptr<const Shares> parse_shares(Ctx &ctx, const YAML
     ctx.warn("ari: " + where + "shares: must be a map (settings:) — ignored");
     return nullptr;
   }
-  std::string guarded; // the override key, without a leading '/'
+  // The override and change keys, without a leading '/': whether applications may take over the
+  // main window, and change its look.
+  std::vector<std::pair<std::string, const char *>> guarded;
   if (main_window && main_window.IsMap())
     if (const YAML::Node b = main_window["bind"];
-        b && b.IsScalar() && !b.Scalar().empty() && b.Scalar().front() != '(')
-      guarded = (b.Scalar().front() == '/' ? b.Scalar().substr(1) : b.Scalar()) + ".override";
+        b && b.IsScalar() && !b.Scalar().empty() && b.Scalar().front() != '(') {
+      const std::string at = b.Scalar().front() == '/' ? b.Scalar().substr(1) : b.Scalar();
+      guarded.emplace_back(at + ".override", "take over the main window");
+      guarded.emplace_back(at + ".change", "change the main window");
+    }
   auto out = std::make_shared<Shares>();
   for (const auto &kv : n) {
     const std::string key = kv.first.IsScalar() ? kv.first.Scalar() : std::string();
@@ -1385,10 +1390,14 @@ CVC_ARI_NOINLINE std::shared_ptr<const Shares> parse_shares(Ctx &ctx, const YAML
                  "expression) — refused");
         continue;
       }
-      if (!guarded.empty() && (to == guarded || guarded.rfind(to + ".", 0) == 0)) {
-        ctx.warn("ari: " + where + what + " (" + to + ") is at or above " + guarded +
-                 ", which main_window: reads override from — refused: whether applications may "
-                 "take over the main window is the user's answer, never shared");
+      const auto above = std::find_if(guarded.begin(), guarded.end(), [&](const auto &g) {
+        return to == g.first || g.first.rfind(to + ".", 0) == 0;
+      });
+      if (above != guarded.end()) {
+        const std::string leaf = above->first.substr(above->first.rfind('.') + 1);
+        ctx.warn("ari: " + where + what + " (" + to + ") is at or above " + above->first +
+                 ", which main_window: reads " + leaf + " from — refused: whether applications " +
+                 "may " + above->second + " is the user's answer, never shared");
         continue;
       }
       if (std::any_of(out->settings.begin(), out->settings.end(),
@@ -1916,13 +1925,14 @@ CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ct
         continue;
       }
       if (!v.IsMap()) {
-        ctx.warn("ari: main_window: " + key + ": is a URI or { src, fit" +
+        ctx.warn("ari: main_window: " + key + ": is a URI or { src, fit, auth" +
                  (key == "video" ? ", loop, muted" : "") + " } — ignored");
         continue;
       }
       for (const auto &f : v) {
         const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
-        if (fk == "src" || fk == "fit" || (key == "video" && (fk == "loop" || fk == "muted")))
+        if (fk == "src" || fk == "fit" || fk == "auth" ||
+            (key == "video" && (fk == "loop" || fk == "muted")))
           put(key + "." + fk, f.second);
         else if (!ext(fk))
           ctx.warn("ari: main_window: " + key + ": has no key '" + fk + "' — ignored");
@@ -7274,10 +7284,21 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
       const AriBlockParser parser = find_ari_block(app, key);
       if (parser)
         parser(to_value(kv.second), r);
-      else if (key == "python")
-        r.warnings.push_back("ari: this document's python: block needs a scripting host (arix or "
-                             "ariglx); this host has no Python, so it was ignored");
-      else if (key == "wasm")
+      else if (key == "python") {
+        // `optional: true`: the document runs without its Python too (an app's console, rule 5 of
+        // docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §1), so a host without Python skips the
+        // block without a word.
+        const bool optional = kv.second.IsMap() && kv.second["optional"] &&
+                              kv.second["optional"].IsScalar() &&
+                              kv.second["optional"].Scalar() == "true";
+        if (!optional)
+          r.warnings.push_back("ari: this document's python: block needs a scripting host (arix "
+                               "or ariglx); this host has no Python, so it was ignored");
+        else if (kv.second["console"] && kv.second["console"].IsScalar() &&
+                 kv.second["console"].Scalar() == "true")
+          r.optional_functions.insert(r.optional_functions.end(),
+                                      {"python-console", "python-console-clear"});
+      } else if (key == "wasm")
         r.warnings.push_back("ari: this document's wasm: block needs a scripting host (arix or "
                              "ariglx); this host runs no WebAssembly, so it was ignored");
       else if (key == "server")

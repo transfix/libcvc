@@ -321,6 +321,10 @@ std::shared_ptr<HttpTransfer> start(cvc::app &app, const HttpRequest &in,
 
 bool http_starts_async(cvc::app &app) { return current_client(app)->starts_async(); }
 
+bool http_keeps_same_origin_rule(cvc::app &app) {
+  return current_client(app)->keeps_same_origin_rule();
+}
+
 std::string response_header(const std::vector<std::string> &lines, const std::string &name) {
   for (const std::string &line : lines) {
     const std::size_t colon = line.find(':');

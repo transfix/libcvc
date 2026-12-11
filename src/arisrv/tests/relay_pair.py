@@ -6,7 +6,8 @@
                          [--client-only [--client-status N] [--client-expect REGEX]]
                          [--client-env NAME=VALUE ...] [--client-credential NAME=TOKEN]
                          [--client-net-asgi]
-                         [--peer-arg A ... [--peer-env NAME=VALUE ...] [--peer-expect REGEX ...]]
+                         [--peer-arg A ... [--peer-env NAME=VALUE ...] [--peer-expect REGEX ...]
+                          [--same REGEX ...]]
 
 The relay listens on ephemeral loopback ports; this reads the one the scheme dials from its
 output, waits for it to say it serves its room (after its --doc has loaded), then runs the
@@ -20,8 +21,9 @@ holding TOKEN (--relay-credential), bound to the relay's origin by a policy file
 as an OIDC sign-in's would be. --client-net-asgi lets the client reach the ASGI app the relay's
 program serves (--net-allow the origin its "serving ASGI on" line names). --peer-arg runs a second
 client beside the first, with the same command, URL and environment (and --peer-env over it) and its
-own args; with --client-only it too must exit 0 and match each --peer-expect. Every output is
-printed either way.
+own args; with --client-only it too must exit 0 and match each --peer-expect, and each --same
+REGEX's first group must capture the same text in both outputs (what two ends both print). Every
+output is printed either way.
 """
 
 import argparse
@@ -54,6 +56,8 @@ def main() -> int:
                     help="run a second client with these args beside the first")
     ap.add_argument("--peer-env", action="append", default=[])
     ap.add_argument("--peer-expect", action="append", default=[])
+    ap.add_argument("--same", action="append", default=[],
+                    help="a regex whose first group must capture the same text from both clients")
     ap.add_argument("--client-net-asgi", action="store_true",
                     help="allow the client to reach the relay's ASGI server (--net-allow its origin)")
     a = ap.parse_args()
@@ -179,6 +183,14 @@ def main() -> int:
                 for regex in a.peer_expect:
                     if not re.search(regex, peer_out):
                         print(f"relay_pair: the peer's output does not match: {regex}",
+                              file=sys.stderr)
+                        status = 1
+                for regex in a.same:
+                    mine = re.search(regex, client.stdout + client.stderr)
+                    theirs = re.search(regex, peer_out)
+                    if not mine or not theirs or mine.group(1) != theirs.group(1):
+                        print(f"relay_pair: the two clients differ on {regex}: "
+                              f"{mine and mine.group(1)!r} and {theirs and theirs.group(1)!r}",
                               file=sys.stderr)
                         status = 1
             for regex in a.expect:

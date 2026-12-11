@@ -340,6 +340,229 @@ static bool own_policy_allows(cvc::app &app, const NetAccess &access, const std:
   return access.policy->allows_url(uri, &why);
 }
 
+// docs/roadmap/ARIADNE_SHELL_SH18b.md 8: the hub's media relay (media.h).
+namespace {
+
+bool http_link(const std::string &uri) {
+  const std::string scheme = scheme_of(uri);
+  return scheme == "http" || scheme == "https";
+}
+
+// The relay a user's link may go through, with the launcher's access it is reached with.
+struct Relay {
+  cvc::net::MediaRelay where;
+  cvc::net::Origin origin;
+  NetAccess access;
+};
+
+std::optional<Relay> relay_of(cvc::app &app) {
+  if (!cvc::net::http_keeps_same_origin_rule(app) || !net_user_link_access(app))
+    return std::nullopt;
+  std::optional<NetAccess> host = net_host_access(app);
+  if (!host || !host->policy || host->policy->media_relay().empty())
+    return std::nullopt;
+  const cvc::net::MediaRelay &where = host->policy->media_relay();
+  const std::optional<cvc::net::Origin> origin = cvc::net::parse_origin(where.url);
+  if (!origin)
+    return std::nullopt;
+  return Relay{where, *origin, std::move(*host)};
+}
+
+std::string json_quoted(const std::string &s) {
+  std::string out = "\"";
+  for (const unsigned char c : s) {
+    if (c == '"' || c == '\\') {
+      out += '\\';
+      out += static_cast<char>(c);
+    } else if (c < 0x20) {
+      char hex[8];
+      std::snprintf(hex, sizeof hex, "\\u%04x", c);
+      out += hex;
+    } else {
+      out += static_cast<char>(c);
+    }
+  }
+  return out + "\"";
+}
+
+// The JSON string at `field` in `body`, "" when there is none.
+std::string json_field(std::string body, const std::string &field) {
+  std::string value;
+  return cvc::net::take_json_string(body, field, value) ? value : std::string();
+}
+
+// What the relay's refusal says: the hub's own words (its `detail`), else the status's.
+std::string relay_words(const HostGet &g) {
+  if (g.status == 0)
+    return "the hub's media relay: " + g.error;
+  std::string detail = json_field(g.body, "detail");
+  for (char &c : detail)
+    if (static_cast<unsigned char>(c) < 0x20)
+      c = ' ';
+  if (detail.size() > 200)
+    detail.resize(200);
+  const struct {
+    long status;
+    const char *words;
+  } said[] = {{401, "sign in to show pictures from other sites"},
+              {403, "it does not fetch from there"},
+              {404, "this hub has no media relay"},
+              {410, "the ticket expired"},
+              {413, "too large"},
+              {415, "not a picture or video it shows"},
+              {429, "too many links; try again later"},
+              {502, "the site did not answer it"},
+              {504, "the site did not answer it"}};
+  for (const auto &s : said)
+    if (detail.empty() && s.status == g.status)
+      detail = s.words;
+  if (detail.empty())
+    detail = "it refused";
+  return "the hub's media relay: " + detail + " (http " + std::to_string(g.status) + ")";
+}
+
+// Why the ticket request can't be made at all ("" when it can): no token to send.
+std::string relay_refusal(const Relay &r) {
+  if (!r.access.credentials || !r.access.credentials->token_for(r.where.credential, r.origin))
+    return "sign in to show pictures from other sites (the hub's media relay needs your " +
+           r.where.credential + " sign-in)";
+  return std::string();
+}
+
+cvc::net::HttpRequest ticket_request(const Relay &r, const std::string &link) {
+  cvc::net::HttpRequest req;
+  req.url = r.where.url + "ticket";
+  req.method = "POST";
+  req.headers = {"Content-Type: application/json", "Accept: application/json"};
+  req.body = "{\"url\": " + json_quoted(link) + "}";
+  req.follow_redirects = false;
+  req.max_bytes = 64 * 1024;
+  return req;
+}
+
+// The ticket in the relay's answer: its `src`, on the relay's own origin.
+RelayTicket ticket_result(const Relay &r, const HostGet &g) {
+  RelayTicket t;
+  if (!g.ok) {
+    t.error = relay_words(g);
+    return t;
+  }
+  std::string src = json_field(g.body, "src");
+  if (src.size() > 1 && src[0] == '/' && src[1] != '/')
+    src = r.origin.str() + src;
+  const std::optional<cvc::net::Origin> o = cvc::net::parse_origin(src);
+  if (src.empty() || !o)
+    t.error = "the hub's media relay: its answer has no link";
+  else if (!(*o == r.origin))
+    t.error = "the hub's media relay: its answer is a link on another origin (" + o->str() + ")";
+  else {
+    t.ok = true;
+    t.src = std::move(src);
+  }
+  return t;
+}
+
+RelayTicket relay_ticket_with(cvc::app &app, const Relay &r, const std::string &link) {
+  if (std::string no = relay_refusal(r); !no.empty()) {
+    RelayTicket t;
+    t.error = std::move(no);
+    return t;
+  }
+  return ticket_result(r, host_send(app, ticket_request(r, link), r.where.credential, r.access));
+}
+
+FetchResult relay_loaded(const HostGet &g) {
+  FetchResult f;
+  if (!g.ok) {
+    f.error = relay_words(g);
+    return f;
+  }
+  f.ok = true;
+  f.bytes = g.body;
+  return f;
+}
+
+// relay_fetch, started: the ticket, then its link, each without blocking where requests start.
+void relay_fetch_start(cvc::app &app, const std::string &link, FetchDone done) {
+  relay_ticket_start(app, link, [&app, done](RelayTicket t) {
+    if (!t.ok) {
+      FetchResult f;
+      f.error = std::move(t.error);
+      done(std::move(f));
+      return;
+    }
+    const std::optional<Relay> r = relay_of(app);
+    if (!r) {
+      FetchResult f;
+      f.error = "the host's media relay went away";
+      done(std::move(f));
+      return;
+    }
+    cvc::net::HttpRequest req;
+    req.url = t.src;
+    host_send_start(app, std::move(req), std::string(), r->access,
+                    [done](HostGet g) { done(relay_loaded(g)); });
+  });
+}
+
+} // namespace
+
+bool relay_takes(cvc::app &app, const std::string &uri) {
+  if (!http_link(uri))
+    return false;
+  const std::optional<Relay> r = relay_of(app);
+  return r && !r->access.policy->allows_url(uri) && relay_refusal(*r).empty();
+}
+
+bool relay_retries(cvc::app &app, const std::string &uri) {
+  return http_link(uri) && relay_of(app).has_value();
+}
+
+RelayTicket relay_ticket(cvc::app &app, const std::string &link) {
+  const std::optional<Relay> r = relay_of(app);
+  if (!r) {
+    RelayTicket t;
+    t.error = "the host has no media relay";
+    return t;
+  }
+  return relay_ticket_with(app, *r, link);
+}
+
+void relay_ticket_start(cvc::app &app, const std::string &link,
+                        std::function<void(RelayTicket)> done) {
+  const std::optional<Relay> r = relay_of(app);
+  if (!r || !cvc::net::http_starts_async(app)) {
+    done(relay_ticket(app, link));
+    return;
+  }
+  if (std::string no = relay_refusal(*r); !no.empty()) {
+    RelayTicket t;
+    t.error = std::move(no);
+    done(std::move(t));
+    return;
+  }
+  host_send_start(app, ticket_request(*r, link), r->where.credential, r->access,
+                  [r = *r, done = std::move(done)](HostGet g) { done(ticket_result(r, g)); });
+}
+
+FetchResult relay_fetch(cvc::app &app, const std::string &link) {
+  const std::optional<Relay> r = relay_of(app);
+  if (!r) {
+    FetchResult f;
+    f.error = "the host has no media relay";
+    return f;
+  }
+  const RelayTicket t = relay_ticket_with(app, *r, link);
+  if (!t.ok) {
+    FetchResult f;
+    f.error = t.error;
+    return f;
+  }
+  cvc::net::HttpRequest req;
+  req.url = t.src;
+  return relay_loaded(host_send(app, std::move(req), std::string(), r->access));
+}
+
 namespace {
 FetchResult fetch_unchecked(cvc::app &app, const std::string &uri, const std::string &auth,
                             const std::string &base, const std::string &scope, bool user_link) {
@@ -348,10 +571,15 @@ FetchResult fetch_unchecked(cvc::app &app, const std::string &uri, const std::st
   try {
     if (scheme == "http" || scheme == "https") {
       // A link the user typed (ARIADNE_SHELL.md 4.14): past the allowlists, with no credential,
-      // and not through the cache, which keeps to the launcher's allowlist.
+      // and not through the cache, which keeps to the launcher's allowlist. In a browser, one
+      // the page can't read goes through the hub's media relay (SH18b 8.3).
       if (user_link)
         if (const std::optional<NetAccess> u = net_user_link_access(app)) {
+          if (relay_takes(app, uri))
+            return relay_fetch(app, uri);
           HostGet g = host_get(app, uri, std::string(), *u);
+          if (!g.ok && g.status == 0 && relay_retries(app, uri))
+            return relay_fetch(app, uri);
           r.ok = g.ok;
           r.bytes = std::move(g.body);
           r.error = std::move(g.error);
@@ -461,9 +689,17 @@ bool start_fetch(cvc::app &app, const std::string &uri, const std::string &auth,
   const std::string scheme = scheme_of(uri);
   if (!cvc::net::http_starts_async(app) || (scheme != "http" && scheme != "https"))
     return false;
-  if (user_link) // as fetch_bytes: past the allowlists, with no credential
+  if (user_link) // as fetch_bytes: past the allowlists, with no credential; or the relay
     if (const std::optional<NetAccess> u = net_user_link_access(app)) {
-      host_get_start(app, uri, std::string(), *u, [done](HostGet g) {
+      if (relay_takes(app, uri)) {
+        relay_fetch_start(app, uri, done);
+        return true;
+      }
+      host_get_start(app, uri, std::string(), *u, [&app, uri, done](HostGet g) {
+        if (!g.ok && g.status == 0 && relay_retries(app, uri)) {
+          relay_fetch_start(app, uri, done);
+          return;
+        }
         FetchResult r;
         r.ok = g.ok;
         r.bytes = std::move(g.body);
