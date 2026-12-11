@@ -93,8 +93,9 @@ Every episode's world becomes columns: `world.half_m`, `world.amp_m`, `world.bui
 `world.family` (its name when it has one), `world.member` and `world.role`.
 
 - They come from the spec: family + member → `world_family::member(i)` → the params. **No world is generated to list
-  or aggregate.** A public `world_spec_params(spec) → map<name, value>` replaces `world_family.cpp`'s file-local
-  `canonical_params`.
+  or aggregate.** RC1 reads them from the spec's JSON (`world_spec_json`'s `params` object); WF1 adds a public
+  `world_spec_params(spec) → map<name, value>` in place of `world_family.cpp`'s file-local `canonical_params`, and
+  RC1 moves to it once both are in.
 - **What a policy meets is not always what the params ask for.** A districts city in a 600 m world keeps one core
   whatever `buildings` says when the relief holds water (GRL-SNAM's `docs/learning-validation.md` §12.2). So a
   collection may also carry **measured world columns**, computed once per world id from the generated world and kept
@@ -264,16 +265,17 @@ form writes every effective parameter (WORLD_IDENTITY §2.2). Two ways:
 
 | # | What | Where | Size | Needs |
 |---|---|---|---|---|
-| RC1 | **The format and the library**: `cvc.nav.runs/1`, `run_collection` (open, index, world columns, where, group, aggregate, contrast, trend, the seeded cluster bootstrap), `world_spec_params`, the run log header's `world.id`/`world.spec`/`world.digest` and an exact seed, `read_training_history` keeping the header's world fields, `cvc nav runs index\|ls\|agg\|contrast\|measure`, pycvc. Tests: the bootstrap's numbers golden, a contrast pairs only on its keys, a directory of run logs and histories indexes with no producer change, an unresolved world is listed | libcvc | M | — |
+| RC1 | **The format and the library**: `cvc.nav.runs/1`, `run_collection` (open, index, world columns, where, group, aggregate, contrast, trend, the seeded cluster bootstrap), the run log header's `world.id`/`world.spec`/`world.digest` and an exact seed, `read_training_history` keeping the header's world fields, `cvc nav runs index\|ls\|agg\|contrast\|measure`, pycvc. Tests: the bootstrap's numbers golden, a contrast pairs only on its keys, a directory of run logs and histories indexes with no producer change, an unresolved world is listed | libcvc | M | — |
 | RC2 | **The component**: `runs_view`, `nav_lab_runs.ari` (Runs, By terrain, Map, Training, World), the `nav_runs` data decoder, `examples/ariadne/nav_runs`, `pycvc_gl.nav_lab runs` | libcvc | M | RC1 |
 | RC3 | **Open a run**: replay and scrub on the common world from the row's id, digest checked | libcvc | S–M | RC2 |
 | RC4 | **The run log's extension points**: `columns.pair`, events, drawn by replay (a link line between agents, a zone on the map, a span on the timeline) | libcvc | S–M | RC1 |
 | RC5 | **The browser**: the gallery page reads a published collection over https; worlds rebuilt from ids | libcvc | S | RC2, RC3 |
-| WF1 | **Families in libcvc by name**, the existing seven byte for byte, the golden name → id test, `cvc terrain families` | libcvc | S | — |
+| WF1 | **Families in libcvc by name**, the existing seven byte for byte, the golden name → id test, `cvc terrain families`, a public `world_spec_params` | libcvc | S | — |
 | WF2 | **Wider families** (§6.2), each checked on 32 members | libcvc | S–M | WF1 |
 | WF3 | **New generator parameters** (§6.3) | libcvc | M | the owner's Q5 |
 
-**Order and parallel work.** RC1 and WF1 are independent and can run side by side, each in its own worktree. RC2
+**Order and parallel work.** RC1 and WF1 are independent and can run side by side, each in its own worktree (RC1 in
+`cvc/nav` and the run log, WF1 in `cvc/world`; both add `cvc-cli` subcommands, in separate blocks). RC2
 follows RC1; RC3 and RC4 can run side by side after RC2 (different files: RC3 the view's open path, RC4 the run log
 and replay). WF2 follows WF1. An application's own producer (writing `cvc.nav.runs/1` from its trainer or harness) can
 start once RC1's format is merged, before the component exists.
