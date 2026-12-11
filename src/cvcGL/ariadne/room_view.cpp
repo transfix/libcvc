@@ -627,9 +627,9 @@ void room_view::build_marker(const std::string &pid, const rs::avatar_look &look
 
 bool room_view::joints_of(cvc::ariadne::holon &h, const std::string &pid,
                           cvc::ariadne::humanoid_pose &out) {
-  if (h.humanoid_pose(pid, out)) // its robot runs here: a host's local holon, a predicting client
-    return true;
-  if (!rs::read_avatar_joints(_app, _room, pid, out))
+  // Its robot's, where it runs here (a host's local holon, a predicting client), else the relay's
+  // newest from the pose stream.
+  if (!h.humanoid_pose(pid, out))
     return false;
   // A block well behind the holon's clock is from before the rules changed: no robot now.
   constexpr double kStaleS = 2.0;

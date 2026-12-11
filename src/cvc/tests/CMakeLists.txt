@@ -346,6 +346,7 @@ target_compile_definitions(physics_g1_walk_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR
 # holon_test walks humanoid@1's G1 avatars when it has MuJoCo (skipped without).
 target_compile_definitions(holon_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 target_compile_definitions(holon_sync_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+target_compile_definitions(pose_stream_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 target_compile_definitions(ariadne_scene_world_test
   PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 # ph_mech_test checks the Go2 legs' chains against MuJoCo's Go2 when it has it (skipped without).

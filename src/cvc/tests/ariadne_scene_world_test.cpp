@@ -17,7 +17,7 @@
 #include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/bind.h>
-#include <cvc/ariadne/conference/room_avatar.h> // read_avatar_joints
+#include <cvc/ariadne/conference/room_avatar.h>
 #include <cvc/ariadne/conference/room_calls.h>  // GB5: a joined lab's room_call_client
 #include <cvc/ariadne/conference/room_entities.h>
 #include <cvc/ariadne/conference/room_intrinsics.h>
@@ -10531,9 +10531,14 @@ scene:
   EXPECT_LT(walked, 1.15 * 0.6 * seconds);
   EXPECT_LT(std::fabs(now.position.y - first.y), 0.3);
   EXPECT_FALSE(g->fallen());
+  // No relay: its joints are the local holon's own robot's, which the host's view draws from
+  // (holon::humanoid_pose); nothing goes into the local room's tree for them.
   humanoid_pose joints;
-  ASSERT_TRUE(conference::read_avatar_joints(app, room, "me", joints));
-  EXPECT_LT(h.tick() - joints.tick, 4u);
+  ASSERT_TRUE(h.humanoid_pose("me", joints));
+  EXPECT_EQ(joints.tick, h.tick());
+  EXPECT_EQ(joints.joints.size(), 29u);
+  EXPECT_EQ(app.root().findDescendant(conference::room_participant_path(room, "me") + ".joints"),
+            nullptr);
   EXPECT_EQ(ww.error(), "");
 }
 

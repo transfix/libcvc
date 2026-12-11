@@ -19,7 +19,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cvc/ariadne/avatar_physics.h> // avatar_energy_policy
-#include <cvc/ariadne/humanoid_pose.h>
 #include <string>
 #include <vector>
 
@@ -184,23 +183,6 @@ void write_avatar_motion(cvc::app &app, const std::string &room_id, const std::s
 // not know.
 bool read_avatar_motion(cvc::app &app, const std::string &room_id, const std::string &pid,
                         avatar_motion &out);
-
-// ----------------
-// A humanoid's joint block (humanoid@1, ARIADNE_WORLDS.md section 18.12)
-// ----------------
-//   conf.rooms.<room>.participants.<pid>.joints   "<skeleton> <tick> <base64>", relay-owned
-//
-// What a client draws a humanoid's body from, beside its pose (humanoid_pose.h): its pelvis and
-// its joints' angles at a tick. The relay writes it about 30 times a second (EVERY_TICKS apart),
-// never for an avatar without a robot, so a world without humanoids has no such key.
-
-// Write POSE (taken at its own tick) unless the block published for PID is fewer than
-// EVERY_TICKS older.
-void write_avatar_joints(cvc::app &app, const std::string &room_id, const std::string &pid,
-                         const humanoid_pose &pose, std::uint64_t every_ticks);
-// False when the relay has published none for PID, or one this build cannot read.
-bool read_avatar_joints(cvc::app &app, const std::string &room_id, const std::string &pid,
-                        humanoid_pose &out);
 
 } // namespace conference
 } // namespace ariadne

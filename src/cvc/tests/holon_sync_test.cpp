@@ -2016,9 +2016,9 @@ TEST(HolonSyncTest, TheClientPumpPredictsTheBoatWeDriveOnTheWater) {
   EXPECT_NEAR(client.state("ann").position.z, 0.0, 0.5) << "afloat at the water's top";
 }
 
-// humanoid@1 (ARIADNE_WORLDS.md section 18.12): the relay publishes a G1's joint block about 30
-// times a second beside its pose (participants.<pid>.joints), and it reads back as the robot was.
-TEST(HolonSyncTest, TheRelayPublishesAHumanoidsJoints) {
+// humanoid@1 (ARIADNE_WORLDS.md section 18.12): a G1's joint block rides the pose stream
+// (room_pose_relay; pose_stream_test has it), so server_pump puts none in the room tree.
+TEST(HolonSyncTest, TheRoomTreeCarriesNoJointBlock) {
   if (!cvc::physics::g1_walker::available() || std::string(CVC_MUJOCO_MENAGERIE_DIR).empty())
     GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
   namespace rc = cvc::ariadne::conference;
@@ -2040,20 +2040,12 @@ TEST(HolonSyncTest, TheRelayPublishesAHumanoidsJoints) {
   rc::room_join(server_app, room, "A");
   cvc::ariadne::write_intent(server_app, room, "A", avatar_intent{vec3{0.5, 0.0, 0.0}});
   const double dt = server.clock().fixed_dt();
-  std::set<std::uint64_t> published;
-  for (int step = 0; step < 240; ++step) { // 2 s
+  for (int step = 0; step < 240; ++step) // 2 s
     cvc::ariadne::server_pump(server, server_app, room, dt);
-    cvc::ariadne::humanoid_pose p;
-    if (rc::read_avatar_joints(server_app, room, "A", p))
-      published.insert(p.tick);
-  }
   ASSERT_NE(server.walker("A"), nullptr) << "the room's rules made A a robot";
-  cvc::ariadne::humanoid_pose last, now;
-  ASSERT_TRUE(rc::read_avatar_joints(server_app, room, "A", last));
+  cvc::ariadne::humanoid_pose now;
   ASSERT_TRUE(server.humanoid_pose("A", now));
-  EXPECT_LT(now.tick - last.tick, 4u);
-  ASSERT_EQ(last.joints.size(), 29u);
-  std::printf("humanoid joints: %zu blocks in 2 s\n", published.size());
-  EXPECT_GE(published.size(), 58u); // 30 a second
-  EXPECT_LE(published.size(), 61u);
+  EXPECT_EQ(now.tick, server.tick());
+  EXPECT_EQ(server_app.root().findDescendant(rc::room_participant_path(room, "A") + ".joints"),
+            nullptr);
 }

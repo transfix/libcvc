@@ -27,9 +27,9 @@
 //     the box: the robot's links as boxes (humanoid_pose.h: humanoid_bones, the G1's kinematics
 //     with no MuJoCo), in its look's colours (the head, hands and feet in the visor's), standing on
 //     the shown pose. The joints are the holon's own robot's where it runs one (a host's local
-//     holon, a client that predicts with it), else the joint block the relay publishes
-//     (participants.<pid>.joints, about 30 Hz). A block 2 s older than the holon's clock is a robot
-//     no longer (the room's rules changed): the box again.
+//     holon, a client that predicts with it), else the joint block the relay sends in the pose
+//     stream (about 30 Hz; holon::humanoid_pose). A block 2 s older than the holon's clock is a
+//     robot no longer (the room's rules changed): the box again.
 //   * A swimmer (walker@2, ARIADNE_WORLDS.md section 18.10.3, OW9d) is drawn lying forward along
 //     its facing while it swims across, upright while it wades or treads water: swim_pitch eases
 //     the marker between the two, and avatar_marker_matrix lays it with its top where the floating
@@ -250,7 +250,7 @@ private:
   void sync_looks(const std::vector<std::string> &pids);
   void build_marker(const std::string &pid, const cvc::ariadne::conference::avatar_look &look);
   void remove_marker(const std::string &pid);
-  // humanoid@1: PID's joints now (its robot's in H, else the relay's block while it is fresh), and
+  // humanoid@1: PID's joints now (holon::humanoid_pose, while they are fresh), and
   // its skeleton's boxes, built in LOOK's colours and removed.
   bool joints_of(cvc::ariadne::holon &h, const std::string &pid, cvc::ariadne::humanoid_pose &out);
   void build_skeleton(const std::string &pid, const std::string &skeleton,

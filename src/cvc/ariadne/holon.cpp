@@ -1393,8 +1393,13 @@ const cvc::physics::g1_walker *holon::walker(const std::string &pid) const {
 
 bool holon::humanoid_pose(const std::string &pid, cvc::ariadne::humanoid_pose &out) const {
   const cvc::physics::g1_walker *g = walker(pid);
-  if (!g)
-    return false;
+  if (!g) { // not run here: the relay's
+    const auto it = _participants.find(pid);
+    if (it == _participants.end() || !it->second.have_relay_joints)
+      return false;
+    out = it->second.relay_joints;
+    return true;
+  }
   const cvc::physics::body_state feet = _world->state(pid);
   out.skeleton = "g1";
   out.tick = tick();
@@ -1403,6 +1408,17 @@ bool holon::humanoid_pose(const std::string &pid, cvc::ariadne::humanoid_pose &o
   const cvc::physics::g1_joints a = g->joint_angles();
   out.joints.assign(a.begin(), a.end());
   return true;
+}
+
+void holon::apply_humanoid_pose(const std::string &pid, const cvc::ariadne::humanoid_pose &pose) {
+  const auto it = _participants.find(pid);
+  if (it == _participants.end())
+    return;
+  participant &p = it->second;
+  if (p.have_relay_joints && pose.tick < p.relay_joints.tick)
+    return; // an older one, out of order (the fast lane)
+  p.relay_joints = pose;
+  p.have_relay_joints = true;
 }
 
 bool holon::motion(const std::string &pid, avatar_motion &out) const {

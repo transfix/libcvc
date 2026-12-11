@@ -380,8 +380,9 @@ int main() {
   }
 
   // ── a humanoid is drawn as its skeleton, from the relay's joint block ────────
-  // B's block (humanoid@1, participants.B.joints) stands a G1 of boxes on B's pose in place of its
-  // box; A, with none, stays a box. A block 2 s behind the clock is a robot no longer: the box.
+  // B's block (humanoid@1, from the pose stream into the holon) stands a G1 of boxes on B's pose
+  // in place of its box; A, with none, stays a box. A block 2 s behind the clock is a robot no
+  // longer: the box.
   {
     SceneGraph sg(app, "room_skeleton");
     SceneRenderer view(sg, 64, 64, /*offscreen=*/true, "main");
@@ -409,7 +410,7 @@ int main() {
       g1.tick = h.tick();
       g1.pelvis = vec3{0.0, 0.0, 0.793}; // the Menagerie's G1 standing straight, joints at zero
       g1.joints.assign(29, 0.0);
-      rs::write_avatar_joints(app, "skel", "B", g1, 0);
+      h.apply_humanoid_pose("B", g1); // as a snapshot's block reaches it (apply_pose_samples)
       frames(1);
       chk(rv.avatar_skeleton("B") == "g1", "B's block draws it as a G1");
       chk(rv.avatar_skeleton("A").empty(), "A, with no block, stays a box");

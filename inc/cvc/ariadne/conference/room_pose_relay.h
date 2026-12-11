@@ -71,6 +71,9 @@ public:
     std::uint64_t push_interval_ticks = 24; // middle/outer pairs (aoi_pose_push_interval_ticks)
     std::uint64_t keyframe_ticks = 240;     // a restart of each viewer's stream, this often
     std::uint64_t entity_interval_ticks = 4; // an entity's entry, at most this often (30 Hz)
+    // A humanoid's joint block (humanoid@1) in its entries, at most this often to each viewer (30
+    // Hz at 120 Hz; pose_stream_encoder::set_joints_interval).
+    std::uint64_t joints_interval_ticks = 4;
     double entity_near_m = 0.0;              // 0: every entity is near (aoi_params' inner)
     double entity_far_m = 0.0;               // aoi_params' middle
     std::uint64_t entity_beyond_factor = 4;

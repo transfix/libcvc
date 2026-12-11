@@ -447,10 +447,14 @@ public:
   bool motion(const std::string &pid, avatar_motion &out) const;
   // HUMANOID@1: PID's robot (null when it has none: another controller, no physics, no model);
   // its save(), restore() and digest() are what a snapshot of the world takes. And its joint block
-  // now (humanoid_pose.h: the pelvis less the feet, the 29 angles, at the holon's tick); false for
-  // an avatar without a robot.
+  // (humanoid_pose.h: the pelvis less the feet, the 29 angles): its robot's now, at the holon's
+  // tick, when this holon runs one; else the newest the relay sent in the pose stream
+  // (apply_humanoid_pose), at its tick; false when there is neither.
   const cvc::physics::g1_walker *walker(const std::string &pid) const;
   bool humanoid_pose(const std::string &pid, cvc::ariadne::humanoid_pose &out) const;
+  // A joint block the relay sent for PID (its pose stream's entries: apply_pose_samples), at
+  // POSE.tick. An older one than PID has is ignored, as is one for a pid that is not here.
+  void apply_humanoid_pose(const std::string &pid, const cvc::ariadne::humanoid_pose &pose);
   // CLIENT: the server's reserve for the local avatar PID as of SERVER_TICK. The prediction is
   // corrected by how far it was off at that tick (its log of what it predicted then), and the
   // inputs replayed since keep their spending on top; with no log entry for that tick it takes
@@ -702,6 +706,10 @@ private:
     cvc::physics::quat ease_rot;
     bool have_shown = false;
     cvc::physics::pose shown;
+    // humanoid@1: the relay's newest joint block for it (apply_humanoid_pose), and whether there is
+    // one.
+    cvc::ariadne::humanoid_pose relay_joints;
+    bool have_relay_joints = false;
     // physics: where it joined, and the CLIENT-local avatar's
     // prediction log -- predicted_avatar's, over the Jolt world instead of avatar_sim.
     cvc::physics::body_state spawn;

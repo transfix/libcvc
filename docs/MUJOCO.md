@@ -234,18 +234,20 @@ g1.joint_angles();                    // the 29 joints (Menagerie order), for dr
   - Its body in the Jolt world is a proxy: a dynamic box of its mass, set where the robot is at
     each drive. The velocity a touch gave the proxy in the last step comes back to the robot as a
     push on its torso, so the coupling is two-way: a car knocks it over, a wall stops it.
-  - The relay publishes a joint block (`cvc/ariadne/humanoid_pose.h`), and clients draw the G1
-    from it with its kinematic tree (`g1_body_poses`, no MuJoCo; within 1.2e-15 m of MuJoCo's
+  - The relay sends a joint block in the pose stream (`cvc/ariadne/humanoid_pose.h`, at most 30
+    a second to each viewer), and clients draw the G1 from it with its kinematic tree (`g1_body_poses`, no MuJoCo; within 1.2e-15 m of MuJoCo's
     bodies) as boxes on its links (`humanoid_bones`).
   - The model is found by `find_mujoco_menagerie`: the host's setting (arisrv
     `--mujoco-menagerie DIR`, the app property `system.mujoco_menagerie`), else
     `CVC_MUJOCO_MENAGERIE`, else `share/mujoco-menagerie` beside the program.
-- **In a browser**: ariglx-web links MuJoCo and ships the G1 in `mujoco-menagerie/unitree_g1/`
-  beside the page. A page whose world walks a G1 merges `mujoco-menagerie/unitree_g1.preload.json`
-  into its `ariadne.config.json`: its `preload` (the scene, the MJCF and its 35 meshes, 19.7 MB,
-  relative to a document served beside the page) and its `env`, `CVC_MUJOCO_MENAGERIE:
-  "{doc_dir}mujoco-menagerie"`. A conference page draws other people's robots from the relay's
-  blocks without either.
+- **In a browser**: a conference page draws other people's robots from the relay's blocks
+  without MuJoCo. ariglx-web can link MuJoCo and ship the G1 in `mujoco-menagerie/unitree_g1/`
+  beside the page (`CVC_ARIGLX_WEB_MUJOCO=on`); a page whose world walks a G1 then merges
+  `mujoco-menagerie/unitree_g1.preload.json` into its `ariadne.config.json`: its `preload` (the
+  scene, the MJCF and its 35 meshes, 19.7 MB, relative to a document served beside the page) and
+  its `env`, `CVC_MUJOCO_MENAGERIE: "{doc_dir}mujoco-menagerie"`. It is off by default: cvcpkg's
+  wasm `mujoco` and `assimp` bundles both define miniz, so their static link fails
+  (ARIADNE_WORLDS.md section 18.12, "In a browser").
 
 The `mujoco_robot` options this needed are general:
 
@@ -363,7 +365,8 @@ cvc mujoco stand deps/share/mujoco-menagerie/unitree_go2/scene.xml --slope 10 --
   registry (push recovery first), observation and reward conventions, and C-PHAST as the
   planning baseline come with the lab.
 - **Other platforms.** cvcpkg publishes `mujoco` for macOS, Windows, wasm and wasm-mt. CI builds
-  and tests Linux x86_64; Windows x86_64 has been built and tested locally. ariglx-web's recipe
-  links the wasm and wasm-mt builds (CI's ariglx-web job); macOS is not built yet.
+  and tests Linux x86_64; Windows x86_64 has been built and tested locally. wasm waits on a
+  `mujoco` bundle whose miniz does not clash with assimp's (In a browser, above); macOS is not
+  built yet.
 - **Walking beyond flat ground.** The G1's policy was trained on flat ground and does not get up
   after a fall; rough terrain, getting up and arms that swing need other policies or training.

@@ -24,14 +24,16 @@ namespace ariadne {
 // ----------------
 // What a client needs, beside the avatar's root in the pose stream (its feet: the box's), to draw
 // a humanoid's body: its pelvis's pose and its joints' angles, tagged with the skeleton they are
-// of. Clients do the forward kinematics. The relay publishes it at about 30 Hz
-// (conference::write_avatar_joints).
+// of. Clients do the forward kinematics. The relay sends it in the pose stream itself, as an
+// optional block in the participant's entries (pose_entry::joints, pose_stream.h), at most about
+// 30 times a second to each viewer; a reader that does not know the block reads the root as
+// before.
 //
-// On the wire it is one string, "<skeleton> <tick> <base64>", the base64 of little-endian int16s:
-// the pelvis's offset from the feet in millimetres (x, y, z, world axes), its rotation's
+// The block is bytes: the skeleton's name's length (one byte) and its name, then little-endian
+// int16s: the pelvis's offset from the feet in millimetres (x, y, z, world axes), its rotation's
 // components times 32767 (w, x, y, z), then each joint's angle over its range, -32767 at its low
-// end and 32767 at its high one (about 9e-5 rad a step for the G1's widest joint). 72 bytes of
-// numbers for the G1, 96 characters of base64.
+// end and 32767 at its high one (about 9e-5 rad a step for the G1's widest joint). 75 bytes for
+// the G1. It carries no tick: it is at its snapshot's (pose_snapshot::server_tick).
 
 struct humanoid_pose {
   std::string skeleton = "g1"; // "g1": the Menagerie's G1, 29 joints in g1_joint_name's order
@@ -46,11 +48,12 @@ struct humanoid_pose {
 int humanoid_joint_count(const std::string &skeleton);
 bool humanoid_joint_range(const std::string &skeleton, int i, double &lo, double &hi);
 
-// The wire form. Encoding clamps an angle to its joint's range and an offset to +-32.767 m; it
-// throws std::invalid_argument for an unknown skeleton or the wrong number of joints.
+// The block. Encoding clamps an angle to its joint's range and an offset to +-32.767 m; it throws
+// std::invalid_argument for an unknown skeleton or the wrong number of joints. Decoding leaves
+// OUT's tick as it was, and returns false (OUT untouched) for anything that is not a block of a
+// skeleton this build knows.
 std::string encode_humanoid_pose(const humanoid_pose &pose);
-// False (OUT untouched) for anything that is not a block of a skeleton this build knows.
-bool decode_humanoid_pose(const std::string &text, humanoid_pose &out);
+bool decode_humanoid_pose(const std::string &bytes, humanoid_pose &out);
 
 // A humanoid drawn as boxes (humanoid_bones): a box's centre and rotation in the world, its size
 // (m, along its own x, y and z), and whether it takes a look's accent colour (the head, hands and

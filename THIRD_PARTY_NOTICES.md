@@ -42,9 +42,10 @@ Linked as its own library, never compiled into libcvc: MuJoCo (Apache-2.0, Googl
 comes from the cvcpkg `mujoco` package, whose licence and third-party notices install to
 `share/licenses/mujoco/`. The robot the tests load, the Unitree Go2 from the cvcpkg
 `mujoco-menagerie` bundle (BSD-3-Clause), is read from that package at run time and is not in this
-repository, nor is the Unitree G1 the walking tests load from the same bundle. The ariglx-web page
-(cvcpkg/recipes/ariglx-web) links MuJoCo into its WebAssembly module and ships the Menagerie's G1
-files beside the page, with the Menagerie's LICENSE for them in `mujoco-menagerie/unitree_g1/`.
+repository, nor is the Unitree G1 the walking tests load from the same bundle. Built with
+`CVC_ARIGLX_WEB_MUJOCO=on`, the ariglx-web page (cvcpkg/recipes/ariglx-web) links MuJoCo into its
+WebAssembly module and ships the Menagerie's G1 files beside the page, with the Menagerie's
+LICENSE for them in `mujoco-menagerie/unitree_g1/`.
 
 Compiled into libcvc when built with `CVC_WITH_MUJOCO` (`cvc::physics::g1_walk_policy`,
 `cvc/physics/walk_policy.h`; docs/MUJOCO.md, "Walking"): the weights of

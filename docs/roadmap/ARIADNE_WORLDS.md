@@ -2518,14 +2518,27 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   feet) in the pose stream.
   - It holds the pelvis's offset from the feet and its rotation, then the 29 joint angles in the
     Menagerie's (and the Unitree SDK's) order, each an int16 over its joint's range, about 9e-5
-    rad a step. It is tagged with a skeleton id (`g1`) and the tick.
+    rad a step, after the skeleton's name (`g1`): 75 bytes. Its tick is its snapshot's.
   - Clients do the forward kinematics.
-  - The relay publishes it about 30 times a second at `participants.<pid>.joints`, as
-    `"<skeleton> <tick> <base64>"` (104 characters for the G1). The key is relay-owned
-    (`room_write_gate`) and written only for an avatar that is a robot.
-  - Open for Joe: this key of its own is backward compatible, since an older client ignores it.
-    The alternative is an optional block in the pose stream's entries beside the root, which
-    would cost less per update but changes the stream's format.
+  - **In the pose stream** (Joe, 2026-12-08: "Move joints to stream", over a room key of its
+    own). It is an optional block in the participant's entries (`pose_entry::joints`, the wire's
+    `PoseEntry.joints`, field 17), absolute rather than a difference. A relay puts it in a
+    viewer's stream with the participant's first entry, with a keyframe, and when it changed and
+    at least `joints_interval_ticks` (4 at 120 Hz: 30 a second) have passed since the last one it
+    sent that viewer, in an entry of its own if the pose has not moved
+    (`pose_stream_encoder::set_joints_interval`). `PoseSnapshot.carries` bit 1
+    (`kCarriesJoints`) marks a relay that sends them.
+  - An older client skips the unknown field (protobuf's rule) and reads the root as before. A
+    client of this build reading an older relay gets the poses and no blocks, and draws boxes.
+    The client keeps each participant's newest block in its holon (`apply_pose_samples` ->
+    `holon::apply_humanoid_pose`, an older one arriving late ignored), and `humanoid_pose`
+    returns it where the holon does not run that robot itself.
+  - Bytes per update, measured for one viewer (`PoseStream.TheRelaySendsAG1sJointsToItsViewers`):
+    a walking G1's update entry is 13.6 bytes without a block and 91.8 with one, so the block
+    adds 78 bytes about 30 times a second. Before, the block was a 103-character
+    `participants.<pid>.joints` leaf written into the room tree at 30 Hz, for every client
+    whatever it saw. Now it reaches only the viewers that are sent that participant's entries,
+    at their area-of-interest rate, with no tree write.
 - **Drawing** (`room_view`, so arigl, ariglx and the web pages alike: they are the same C++).
   - A participant with joints is drawn as the robot instead of its box: 30 boxes, each of the
     G1's links from joint to joint plus blocks for its pelvis, torso, head, hands and feet, sized
@@ -2538,12 +2551,18 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - The joints are the holon's own robot's where it runs one (a host's local holon, a client
     that predicts with it), else the relay's block. A block 2 s behind the holon's clock is from
     before the rules changed: the box again.
-- **In a browser** (`cvcpkg/recipes/ariglx-web`). ariglx-web links MuJoCo, so a page's local
-  holon walks the G1, and ships the Menagerie's G1 (37 files, 19.7 MB) in
-  `mujoco-menagerie/unitree_g1/` with `unitree_g1.preload.json`: the `preload` and `env` a page
+- **In a browser** (`cvcpkg/recipes/ariglx-web`). A conference page draws a G1 from the relay's
+  blocks without MuJoCo or the model. Running the robot in a page's own holon is opt-in
+  (`CVC_ARIGLX_WEB_MUJOCO=on`, with `mujoco` and `mujoco-menagerie` installed in the deps prefix
+  by hand): it links MuJoCo and ships the Menagerie's G1 (37 files, 19.7 MB) in
+  `mujoco-menagerie/unitree_g1/` with `unitree_g1.preload.json`, the `preload` and `env` a page
   config takes to load it (`CVC_MUJOCO_MENAGERIE` is `{doc_dir}mujoco-menagerie`, the page's new
-  placeholder for where the document's files land). A conference client draws a G1 from the
-  relay's block without MuJoCo or the model.
+  placeholder for where the document's files land). It is off by default because that link fails
+  today: cvcpkg's wasm `mujoco` bundle carries its own miniz (`lib/mujoco/libminiz.a`) and the
+  wasm `assimp` bundle has miniz built into its `zip.c`, so every `mz_*`/`tdefl_*`/`tinfl_*`
+  symbol is defined twice. Letting one copy win would hand the other library a miniz it was not
+  built against. The fix is a `mujoco` wasm bundle whose miniz is renamed or left out
+  (cy-pca/cvcpkg).
 - **Tests.**
   - `HolonHumanoidTest.AG1WalksWhereItsIntentSays`: a server holon at 120 Hz. Asked for 0.6 m/s
     east, the G1 walks 3.12 m in 5 s, 0.12 m off its line, its box on the pelvis. Asked for
@@ -2552,12 +2571,16 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - `TwoServersWalkTheSameG1ToTheBit`, `AClientPredictsWithTheWalkerUnlessAsked`,
     `WithoutItsModelAHumanoidWalksAsABox`, `AnIntentIsTheWalkersCommand`,
     `TheRulesTakeHumanoid1WithinThePolicysRange`, and `HumanoidPoseTest`.
-  - `HolonSyncTest.TheRelayPublishesAHumanoidsJoints`: server_pump with the room's rules
-    publishes 60 blocks in 2 s.
+  - The stream (`pose_stream_test`): `PoseStream.TheRelaySendsAG1sJointsToItsViewers` (a G1
+    in the server holon through `room_pose_relay` to a viewer's client: 30 blocks a second per
+    robot, the client's copy at most one block behind), `AHumanoidsJointsRideItsEntries`,
+    `AReaderWithoutTheBlockReadsThePoseAsBefore` (the block stripped, the poses identical; an
+    older relay's snapshot gives poses and no joints) and `AClientTakesAHumanoidsJointsFromItsStream`.
+    `HolonSyncTest.TheRoomTreeCarriesNoJointBlock`: server_pump writes none.
   - `AriadneWorldWorker.AG1WalksInTheHostsLocalHolon`: the host's local holon over a flat scene,
     the user joined through a local room as OW7f's local user is, walks the G1 at the asked
-    pace, and the room tree has its joint block: 3.32 m in 5.19 s at 0.6 m/s asked, 0.18 m off
-    its line.
+    pace, its joints the local holon's own robot's (no relay, nothing in the room tree): 3.32 m in
+    5.19 s at 0.6 m/s asked, 0.18 m off its line.
   - `AG1StandsOnTheFloorItIsPlacedOn` (a slab at z = 1.5), `AG1WalksOnTheRoomsTerrain` (a 1 in
     25 slope in the room's statics: 2.95 m up it in 6 s, its feet on the terrain),
     `AWallStopsAG1` (4.97 m in 8 s in the open, stopped at 1.79 m by a wall at 2 m) and
@@ -2580,5 +2603,5 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   - A ground that is neither a height field nor flat (a mesh) is the floor at the feet.
   - A join costs about 0.3 s (301 ms measured: the G1's MJCF parsed and compiled, its meshes
     included). A compiled model shared between avatars would make a join cheaper.
-  - wasm: ariglx-web's recipe links MuJoCo and ships the model, but it has not been built on a
-    workstation; CI's ariglx-web job builds and smoke-tests it.
+  - wasm: MuJoCo in ariglx-web waits on a cvcpkg `mujoco` wasm bundle without a clashing miniz
+    (In a browser, above).

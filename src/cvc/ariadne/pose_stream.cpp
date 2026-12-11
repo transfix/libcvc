@@ -86,11 +86,14 @@ pose_sample sample_of(const std::string &pid, const pose_q &q, bool motion) {
   return s;
 }
 
-// One connection's view of a participant: its slot and what it was last sent.
+// One connection's view of a participant: its slot and what it was last sent, and the joint block
+// it was last sent and when.
 struct sent_state {
   std::uint32_t slot = 0;
   pose_q q;
   std::uint64_t tick = 0;
+  std::string joints;
+  std::uint64_t joints_tick = 0;
 };
 } // namespace
 
@@ -152,6 +155,7 @@ struct pose_stream_encoder::impl {
   };
   bool acked = false;
   std::uint32_t issued = 0; // the last seq handed out in acked mode
+  std::uint64_t joints_every = 0; // set_joints_interval
   std::uint64_t order = 0, base_order = 0;
   std::deque<unacked> ring;
 };
@@ -172,7 +176,7 @@ cvc::pose_snapshot pose_stream_encoder::encode(std::uint64_t tick,
   else
     out.seq = m.seq + 1 == 0 ? 1 : m.seq + 1; // 0 is reserved for "restart"
   out.base_seq = m.restart ? 0 : m.seq;
-  out.carries = cvc::pose_snapshot::kCarriesMotion;
+  out.carries = cvc::pose_snapshot::kCarriesMotion | cvc::pose_snapshot::kCarriesJoints;
   std::map<std::string, sent_state> next = m.restart ? std::map<std::string, sent_state>{} : m.sent;
   std::uint32_t next_slot = m.next_slot;
   std::set<std::string> present;
@@ -183,26 +187,36 @@ cvc::pose_snapshot pose_stream_encoder::encode(std::uint64_t tick,
       continue;
     const pose_q q = quantize_pose(subject.state, subject.steer);
     cvc::pose_entry e;
-    if (it == next.end()) { // new to the connection: named, absolute
+    if (it == next.end()) { // new to the connection: named, absolute, with its joints
       sent_state st;
       st.slot = next_slot++;
       st.q = q;
       st.tick = tick;
-      next.emplace(subject.pid, st);
+      st.joints = subject.joints;
+      st.joints_tick = tick;
       e.slot = st.slot;
       e.pid = subject.pid;
+      e.joints = subject.joints;
+      next.emplace(subject.pid, std::move(st));
       put_absolute(e, q);
       out.entries.push_back(std::move(e));
       continue;
     }
     sent_state &st = it->second;
     const bool moved = q != st.q;
-    if (!moved && tick < st.tick + heartbeat_ticks)
+    const bool joints = !subject.joints.empty() && subject.joints != st.joints &&
+                        tick >= st.joints_tick + m.joints_every;
+    if (!moved && !joints && tick < st.tick + heartbeat_ticks)
       continue;
     e.slot = st.slot;
     put_difference(e, q, st.q);
     st.q = q;
     st.tick = tick;
+    if (joints) {
+      e.joints = subject.joints;
+      st.joints = subject.joints;
+      st.joints_tick = tick;
+    }
     out.entries.push_back(std::move(e));
   }
   for (auto it = next.begin(); it != next.end();) {
@@ -276,6 +290,8 @@ bool pose_stream_encoder::ack(std::uint32_t seq) {
   return false;
 }
 
+void pose_stream_encoder::set_joints_interval(std::uint64_t ticks) { _impl->joints_every = ticks; }
+
 std::uint64_t pose_stream_encoder::last_sent_tick(const std::string &pid) const {
   const auto it = _impl->sent.find(pid);
   return it == _impl->sent.end() ? 0 : it->second.tick;
@@ -345,6 +361,7 @@ bool pose_stream_decoder::decode(const cvc::pose_snapshot &snap, std::vector<pos
         add_difference(st->q, e);
       }
       samples.push_back(sample_of(st->pid, st->q, motion));
+      samples.back().joints = e.joints;
     }
     if (m.bases.emplace(snap.seq, std::move(slots)).second) {
       m.base_seqs.push_back(snap.seq);
@@ -387,6 +404,7 @@ bool pose_stream_decoder::decode(const cvc::pose_snapshot &snap, std::vector<pos
       add_difference(st->q, e);
     }
     out.push_back(sample_of(st->pid, st->q, motion));
+    out.back().joints = e.joints;
   }
   return true;
 }

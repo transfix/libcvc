@@ -2905,11 +2905,10 @@ TEST(HolonHumanoidTest, AG1WalksWhereItsIntentSays) {
   cvc::ariadne::humanoid_pose back;
   const std::string wire = cvc::ariadne::encode_humanoid_pose(p);
   ASSERT_TRUE(cvc::ariadne::decode_humanoid_pose(wire, back));
-  EXPECT_EQ(back.tick, p.tick);
   for (int i = 0; i < 29; ++i)
     EXPECT_NEAR(back.joints[i], p.joints[i], 1e-4) << cvc::physics::g1_joint_name(i);
   EXPECT_NEAR(back.pelvis.z, p.pelvis.z, 6e-4);
-  std::printf("humanoid: joint block %zu characters\n", wire.size());
+  std::printf("humanoid: joint block %zu bytes\n", wire.size());
 }
 
 // The same inputs, the same bits: two server holons walking a G1 the same way end on the same
@@ -3234,7 +3233,7 @@ TEST(HumanoidPoseTest, TheG1IsDrawnAsBoxesOnItsLinks) {
   EXPECT_TRUE(cvc::ariadne::humanoid_bones(wrong, feet).empty());
 }
 
-TEST(HumanoidPoseTest, TheWireFormKeepsThePoseToItsSteps) {
+TEST(HumanoidPoseTest, TheBlockKeepsThePoseToItsSteps) {
   cvc::ariadne::humanoid_pose p;
   p.tick = 123456789;
   p.pelvis = vec3{0.012, -0.034, 0.781};
@@ -3247,10 +3246,13 @@ TEST(HumanoidPoseTest, TheWireFormKeepsThePoseToItsSteps) {
   }
   p.joints[3] = 10.0; // past the knee's range: sent as its end
   const std::string w = cvc::ariadne::encode_humanoid_pose(p);
-  EXPECT_EQ(w.rfind("g1 123456789 ", 0), 0u);
+  // Its skeleton's name and 36 int16s: 75 bytes, no tick (its snapshot's).
+  ASSERT_EQ(w.size(), 1u + 2u + 2u * (7u + 29u));
+  EXPECT_EQ(w.substr(0, 3), std::string("\x02g1", 3));
   cvc::ariadne::humanoid_pose q;
+  q.tick = 77;
   ASSERT_TRUE(cvc::ariadne::decode_humanoid_pose(w, q));
-  EXPECT_EQ(q.tick, p.tick);
+  EXPECT_EQ(q.tick, 77u) << "the block's tick is the snapshot's: decoding keeps OUT's";
   EXPECT_NEAR(q.pelvis.x, 0.012, 5e-4);
   EXPECT_NEAR(q.pelvis.z, 0.781, 5e-4);
   EXPECT_NEAR(q.pelvis_rotation.w, s, 1e-4);
@@ -3262,11 +3264,13 @@ TEST(HumanoidPoseTest, TheWireFormKeepsThePoseToItsSteps) {
     EXPECT_NEAR(q.joints[i], want, 0.5 * (hi - lo) / 65534.0 + 1e-12) << i;
   }
   cvc::ariadne::humanoid_pose untouched = q;
-  EXPECT_FALSE(cvc::ariadne::decode_humanoid_pose("g1 12", untouched));
-  EXPECT_FALSE(cvc::ariadne::decode_humanoid_pose("h2 12 AAAA", untouched));
-  EXPECT_FALSE(cvc::ariadne::decode_humanoid_pose("g1 x " + w.substr(13), untouched));
-  EXPECT_FALSE(cvc::ariadne::decode_humanoid_pose(w.substr(0, w.size() - 8), untouched));
-  EXPECT_EQ(untouched.tick, q.tick);
+  EXPECT_FALSE(cvc::ariadne::decode_humanoid_pose("", untouched));
+  EXPECT_FALSE(
+      cvc::ariadne::decode_humanoid_pose(std::string("\x02h2", 3) + w.substr(3), untouched));
+  EXPECT_FALSE(cvc::ariadne::decode_humanoid_pose(std::string("\x09g1", 3), untouched));
+  EXPECT_FALSE(cvc::ariadne::decode_humanoid_pose(w.substr(0, w.size() - 2), untouched));
+  EXPECT_FALSE(cvc::ariadne::decode_humanoid_pose(w + "x", untouched));
+  EXPECT_EQ(untouched.joints, q.joints);
   p.joints.pop_back();
   EXPECT_THROW(cvc::ariadne::encode_humanoid_pose(p), std::invalid_argument);
   p.skeleton = "h2";

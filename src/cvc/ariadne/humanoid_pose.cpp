@@ -12,8 +12,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cvc/ariadne/humanoid_pose.h>
-#include <cvc/ariadne/term_graphics.h> // base64
-#include <cvc/physics/walk_policy.h>   // the G1's joints
+#include <cvc/physics/walk_policy.h> // the G1's joints
 #include <stdexcept>
 #include <utility>
 
@@ -67,38 +66,34 @@ std::string encode_humanoid_pose(const humanoid_pose &p) {
     const double a = std::clamp(p.joints[static_cast<std::size_t>(i)], lo, hi);
     v.push_back(clamp16((a - lo) / (hi - lo) * 65534.0 - 32767.0));
   }
-  std::vector<unsigned char> bytes;
-  bytes.reserve(2 * v.size());
+  std::string bytes;
+  bytes.reserve(1 + p.skeleton.size() + 2 * v.size());
+  bytes.push_back(static_cast<char>(p.skeleton.size())); // a known one's name is short
+  bytes += p.skeleton;
   for (std::int16_t x : v) {
     const auto u = static_cast<std::uint16_t>(x);
-    bytes.push_back(static_cast<unsigned char>(u & 0xff));
-    bytes.push_back(static_cast<unsigned char>(u >> 8));
+    bytes.push_back(static_cast<char>(u & 0xff));
+    bytes.push_back(static_cast<char>(u >> 8));
   }
-  return p.skeleton + " " + std::to_string(p.tick) + " " +
-         gfx::base64_encode(bytes.data(), bytes.size());
+  return bytes;
 }
 
-bool decode_humanoid_pose(const std::string &text, humanoid_pose &out) {
-  const std::size_t a = text.find(' ');
-  const std::size_t b = a == std::string::npos ? a : text.find(' ', a + 1);
-  if (b == std::string::npos)
+bool decode_humanoid_pose(const std::string &bytes, humanoid_pose &out) {
+  if (bytes.empty())
+    return false;
+  const std::size_t len = static_cast<unsigned char>(bytes[0]);
+  if (bytes.size() < 1 + len)
     return false;
   humanoid_pose p;
-  p.skeleton = text.substr(0, a);
+  p.skeleton = bytes.substr(1, len);
   const int n = humanoid_joint_count(p.skeleton);
-  if (n == 0)
+  if (n == 0 || bytes.size() != 1 + len + 2 * static_cast<std::size_t>(kHeader + n))
     return false;
-  const std::string tick = text.substr(a + 1, b - a - 1);
-  if (tick.empty() || tick.find_first_not_of("0123456789") != std::string::npos)
-    return false;
-  p.tick = std::strtoull(tick.c_str(), nullptr, 10);
-  std::string bytes;
-  if (!gfx::base64_decode(text.substr(b + 1), bytes) ||
-      bytes.size() != 2 * static_cast<std::size_t>(kHeader + n))
-    return false;
-  const auto at = [&bytes](int k) {
-    const auto lo = static_cast<unsigned char>(bytes[2 * static_cast<std::size_t>(k)]);
-    const auto hi = static_cast<unsigned char>(bytes[2 * static_cast<std::size_t>(k) + 1]);
+  p.tick = out.tick;
+  const std::size_t base = 1 + len;
+  const auto at = [&bytes, base](int k) {
+    const auto lo = static_cast<unsigned char>(bytes[base + 2 * static_cast<std::size_t>(k)]);
+    const auto hi = static_cast<unsigned char>(bytes[base + 2 * static_cast<std::size_t>(k) + 1]);
     return static_cast<double>(static_cast<std::int16_t>(static_cast<std::uint16_t>(lo | hi << 8)));
   };
   p.pelvis = {at(0) / 1000.0, at(1) / 1000.0, at(2) / 1000.0};

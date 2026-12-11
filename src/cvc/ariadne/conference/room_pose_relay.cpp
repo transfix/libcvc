@@ -122,12 +122,18 @@ void room_pose_relay::step(const holon &server, std::uint64_t step, const aoi_sn
   struct pose_of {
     std::string pid;
     cvc::physics::body_state state;
-    double steer; // a driver's vehicle's (OW5n)
+    double steer;       // a driver's vehicle's (OW5n)
+    std::string joints; // a humanoid's joint block (humanoid@1)
   };
   std::vector<pose_of> poses;
   poses.reserve(pids.size());
-  for (const std::string &pid : pids)
-    poses.push_back(pose_of{pid, server.state(pid), server.steer(pid)});
+  for (const std::string &pid : pids) {
+    pose_of p{pid, server.state(pid), server.steer(pid), std::string()};
+    humanoid_pose joints;
+    if (server.humanoid_pose(pid, joints))
+      p.joints = encode_humanoid_pose(joints);
+    poses.push_back(std::move(p));
+  }
   const std::uint64_t tick = server.tick();
 
   std::vector<pose_subject> subjects;
@@ -139,6 +145,7 @@ void room_pose_relay::step(const holon &server, std::uint64_t step, const aoi_sn
       v.rtt_ms = r == m.rtts.end() ? -1.0 : r->second;
       v.interval = pose_send_interval_steps(v.rtt_ms);
       v.phase = m.next_phase++;
+      v.enc.set_joints_interval(m.cfg.joints_interval_ticks);
     }
     // On its lane or on its connection: a switch restarts the stream (a keyframe on the new path).
     const bool lane_now = m.lane && m.lane->carries(pid);
@@ -159,6 +166,7 @@ void room_pose_relay::step(const holon &server, std::uint64_t step, const aoi_sn
       s.pid = subject;
       s.state = each.state;
       s.steer = each.steer;
+      s.joints = each.joints;
       const aoi_tier tier = aoi ? aoi->tier(pid, subject) : aoi_tier::inner;
       if (!key && tier != aoi_tier::inner) {
         const std::uint64_t last = v.enc.last_sent_tick(subject);
