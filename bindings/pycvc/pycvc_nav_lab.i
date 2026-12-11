@@ -879,6 +879,10 @@ inline cvc::nav::run_ci ci_of(int resamples, unsigned long long seed, double lev
 } // namespace pycvc_nav_lab
 %}
 
+%feature("kwargs") pycvc::nav_runs_episodes;
+%feature("kwargs") pycvc::nav_runs_aggregate;
+%feature("kwargs") pycvc::nav_runs_contrast;
+
 %inline %{
 namespace pycvc {
 

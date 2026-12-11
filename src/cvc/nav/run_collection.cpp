@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cvc/nav/nav_scrub.h>
 #include <cvc/nav/run_collection.h>
 #include <cvc/nav/run_log.h>
@@ -553,6 +554,13 @@ void holm(std::vector<run_cell> &cells) {
 
 // ── bins ──
 
+// An edge for a bin's label: six significant digits (the edge itself keeps every digit).
+std::string short_text(double d) {
+  char buf[32];
+  std::snprintf(buf, sizeof buf, "%.6g", d);
+  return buf;
+}
+
 struct bin_key {
   std::string label;
   double lo = kNaN, hi = kNaN;
@@ -613,8 +621,7 @@ public:
         k.lo = edges_[i];
         k.hi = edges_[i + 1];
         k.order = k.lo;
-        k.label = "[" + run_value::number(k.lo).as_text() + ", " +
-                  run_value::number(k.hi).as_text() + (last ? "]" : ")");
+        k.label = "[" + short_text(k.lo) + ", " + short_text(k.hi) + (last ? "]" : ")");
         return true;
       }
     }
@@ -935,6 +942,10 @@ void run_collection::finish_row(run_row &r) {
   }
   if (!id.empty())
     r.cells["world.short"] = run_value::string(world::world_short_id(id));
+  // the episode's place in its family and split, beside the world's parameters
+  for (const char *k : {"family", "member", "split", "role"})
+    if (const run_value *v = r.get(k))
+      r.cells[std::string("world.") + k] = *v;
   auto it = worlds_.find(id);
   if (it == worlds_.end()) {
     r.cells["world.resolved"] = run_value::number(0.0);

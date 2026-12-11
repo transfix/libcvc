@@ -96,6 +96,8 @@ TEST(NavRunCollection, MembersResolveToTheirWorldsParams) {
     EXPECT_EQ(r.num("world.seed"), 10000.0 + k);
     EXPECT_EQ(r.text("world.city"), "districts");
     EXPECT_EQ(r.text("world.short"), cvc::world::world_short_id(r.text("world")));
+    EXPECT_EQ(r.text("world.role"), "validation");
+    EXPECT_EQ(r.num("world.member"), 10000.0 + k);
     EXPECT_EQ(r.num("metrics.reach"), 1.0);
   }
   // an id nothing resolves is kept, and says so
@@ -291,8 +293,10 @@ TEST(NavRunCollection, TheBootstrapsNumbersAreGolden) {
   const run_aggregate g = aggregate(c, c.all(), "metrics.reach", {}, {}, ci);
   ASSERT_EQ(g.cells.size(), 1u);
   EXPECT_NEAR(g.cells[0].mean, 0.43333333333333335, 1e-12);
-  EXPECT_NEAR(g.cells[0].lo, 0.0, 1e-12);
-  EXPECT_NEAR(g.cells[0].hi, 0.0, 1e-12);
+  // computed independently: the same draws in Python integers (splitmix64, the unbiased draw),
+  // worlds in id order, percentiles interpolated between order statistics
+  EXPECT_NEAR(g.cells[0].lo, 0.32222222222222224, 1e-12);
+  EXPECT_NEAR(g.cells[0].hi, 0.5347916666666668, 1e-12);
 }
 
 TEST(NavRunCollection, ADirectoryOfRunLogsAndHistoriesIndexesItself) {
