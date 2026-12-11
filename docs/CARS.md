@@ -1,15 +1,16 @@
 # Your own multi-car controller (`pycvc_gl.cars`)
 
-`pycvc_gl.cars` drives N Ackermann cars with a controller you write, in Python. The cars run on
-one of these plants:
+`pycvc_gl.cars` drives N Ackermann cars with a controller you write, in Python. The cars are the
+vehicles of the template document's own world (`world: vehicles:`), in its physics world on its
+clock, drawn as the world draws its vehicles. They run on one of these plants:
 
 - nav's kinematic bicycle;
 - Jolt vehicles;
-- the dynamic single track.
+- the dynamic single track, or the four-wheel model.
 
-They drive in one of three worlds:
+They drive in one of the document's three worlds:
 
-- a city, from an Ariadne document's `data:` block;
+- a city, from its `data:` block;
 - a world from libcvc's terrain generator;
 - a flat square.
 
@@ -48,9 +49,10 @@ Contents:
 Edit `controller(s, p)` in `cars.py`. It runs every tick (0.06 s, libcvc's one simulation tick,
 `pycvc.SIM_TICK`), once for all the cars, and
 returns `(steer, accel)`: one front-wheel angle (rad, + left) and one acceleration along the
-heading (m/s²) per car, as numpy arrays. Each car's plant takes them in the navigator's place
-(`pycvc.nav_sim_world_override`), held to the car's steering lock, its acceleration and braking,
-and its top speed. A NaN leaves that car to the navigator for the tick.
+heading (m/s²) per car, as numpy arrays. Each car takes them as its intent, in place of its
+navigator's command (`pycvc.WorldEntities.set_intent`, a replace), held to the car's steering
+lock, its acceleration and braking, and its top speed. A NaN leaves that car to the navigator
+(nav@1) for the tick.
 
 `s` holds every car's state as (n,) arrays, in SI units:
 
@@ -83,71 +85,65 @@ The shipped controller heads for the goal, keeps a spacing from the other cars, 
 anything blocked along its rays, slows into turns, for the goal and for what is ahead, and backs
 out when wedged. It is a starting point, not a planner: in a city it can stall in a dead end.
 
-### CoPH, natively
+### CoPH
 
 `--controller coph` (or the Run panel's Controller: CoPH) drives every car with libcvc's CoPH
-fleet ([NAV-COPH-ROADMAP.md](roadmap/NAV-COPH-ROADMAP.md)) in place of your controller. Each car
+fleet ([NAV-COPH-ROADMAP.md](roadmap/NAV-COPH-ROADMAP.md)) in place of your controller, as a
+controller over the cars' state (`C.CophControl`, on `pycvc.NavCophFleet`; no torch). Each car
 carries an online learner of its navigation energy, and the cars share what they learn as
-packets. It runs in C++ (`pycvc.NavCophDriver`, the twin of GRL-SNAM's cars controller), with
-no torch.
+packets.
 - CoPH steps on its own cadence, 0.12 √s s, and holds its force between steps.
-- Each tick, each car's plant takes that force allocated to a steer and an acceleration.
+- Each tick, each car takes that force allocated to a steer and an acceleration, as its intent.
 - `s`, the Froude scale, is CoPH's length in metres. By default it is the car's length over a
-  RoboRacer's (`Cars.coph_froude()`): 1 for a RoboRacer, about 9 for a Humvee. `--coph-scale`
-  sets it.
+  RoboRacer's: 1 for a RoboRacer, about 9 for a Humvee. `--coph-scale` sets it.
 - The coefficient plots show each car's account: the allocation residual (the share of CoPH's
   force the car could not take), the work, the risk cost and the CoPH steps.
-- A car that reaches its goal brakes until it gets a new one (`run.regoal`, New goals), then runs
-  again. Its learner keeps what it learned.
-- With `--gym` or `--world-doc` the cars are the world document's, not a `sim_world`, so CoPH runs
-  as a controller over their state: `C.CophControl`. It senses the risk as a constant (or a
-  `risk(x, y)` you give it) and the obstacles from the cars' rays. On the template's own worlds
-  the native driver senses the world's grid and material layer instead.
+- It senses the risk as a constant (or a `risk(x, y)` you give it) and the obstacles from the
+  cars' rays.
+
+`Cars(..., coph=...)` (below, "From a script") runs the same fleet natively on a `sim_world` of its
+own (`pycvc.NavCophDriver`), which senses that world's grid and material layer.
 
 ## The world
 
-`run.world` (the Run window's World combo, or `--world`) picks one:
+The world is the document's scene (docs/ARIADNE.md, the scene's worlds): one node per world, each
+with `world: <name>`, and `scene.world.source` the one on. `run.world` (the Run window's World
+combo, or `--world`) sets it:
 
-- **`data` (the default)**: the document's `data.city`.
+- **`data` (the default)**: the `city` node, the document's `data.city`.
   - `cars.ari`'s `data:` block names `cvcpkg://cy-pca/scene-austin-south-small`, Austin at its
-    real size.
+    real size. The node's `region:` keeps 600 m of it around its centre.
   - The scene draws its terrain with the aerial image draped, and its buildings.
   - Run's URI field and Load button point `data.city` at another source: a `cvcpkg://ORG/NAME`
     package, an https archive, or a local bundle directory (`terrain.json` and `buildings.glb`).
     `--uri` does the same from the command line.
-  - `run.crop` (m) crops it to a square around its centre.
-- **`generated`**: libcvc's terrain generator (`pycvc.generate_world`, terrain_lab's world).
+- **`generated`**: the `gen` node, libcvc's terrain generator (terrain_lab's world).
   - The World window sets its parameters, the `world.*` keys: `seed`, `half`, `amp` (relief),
     `water_level`, `buildings`, `trees`, `rocks`, `city` (`districts` or `none`) and `terrain`.
-  - Regenerate builds the world again, and the run with it.
-  - Python generates the world for the cars, the navigator and the physics. The scene's
-    `generated_world` node draws the same world from the same keys: the generator is a pure
-    function of them and of the building library (`$CVC_NAV_BUNDLE`'s, else procedural).
-- **`flat`**: an open square 40 car lengths across, walled at its edge.
+  - Regenerate makes the world again, and the cars spawn again on it.
+- **`flat`**: the `square` and its walls, an open square 40 Humvee lengths across.
 
-Every world gives the cars the same things:
-- an occupancy grid (`pycvc.nav_world_rasterize`: buildings, hard ground and deep water blocked);
-- the terrain's height;
-- the `world_geometry` the physics collides with: the city's terrain and buildings, or the
-  generated world's.
-
-So a controller cannot tell a package from a generated world. The cars start on free ground and get
+Every world gives the cars the same things: its navigators' occupancy grid (buildings, hard
+ground and deep water blocked) and height, and its bodies in the physics world (the city's terrain
+and buildings, the generated world's, the square's walls). So a controller cannot tell a package
+from a generated world. The cars start on free ground and get
 goals at least 0.3 of the world's span away; a car that reaches its goal gets a new one while
 `run.regoal` is on.
 
 ## The plant
 
-`nav_plant.vehicle` picks the plant. It is libcvc's `plant_host` knob (`pycvc.plant_host`):
-- `kinematic`: nav's bicycle;
+`nav_plant.vehicle` picks the plant, over the document's archetypes (`cars.ari` has `humvee` and
+`roboracer`):
+- `kinematic`: nav's bicycle, with a Humvee's body;
 - `humvee` or `roboracer`: Jolt vehicles;
 - a comma list, cycled over the cars (`humvee,roboracer`);
-- `dynamic` or `dynamic:<presets>`: the presets' dynamic single track;
-- `dynamic4w[:presets]`: their four-wheel model with suspension.
+- `dynamic` or `dynamic:<archetypes>`: the dynamic single track;
+- `dynamic4w[:archetypes]`: the four-wheel model with suspension;
+- or an archetype's name, on its own plant.
 
 The Vehicle combo, the document's `init:`, `--vehicle`, `--set nav_plant.vehicle=...` and Python
-(`host.set`) all set it. A change switches the plant on the next tick: the cars keep their poses,
-start at rest in a new physics world, and the readouts and drawn bodies follow. The physics world
-holds the world's own terrain and buildings, so the vehicles drive the relief and collide with the
+(`host.set`) all set it. A change spawns the cars again on that plant. They are in the world's
+one physics world with its terrain and buildings, so they drive the relief and collide with the
 buildings and with each other.
 
 The Humvee is the default because Austin is at its real size. The RoboRacer, the lab's 1/10 car
@@ -189,8 +185,11 @@ The Humvee is the default because Austin is at its real size. The RoboRacer, the
 ## Settings: the state tree
 
 Every setting a researcher tunes is a state-tree node under the document's prefix. They are
-libcvc's own keys: `sim_world::pull` reads `nav.*` and `nav.vehicle.*`, and `plant_host` reads
-`nav_plant.*`. Each key carries its comment, unit and range (`pycvc.state_comment`,
+libcvc's own keys: the world's navigators read `nav.*` and `nav.vehicle.*` before each tick
+(`sim_world::pull`, through `WorldEntities.set_nav_keys`). An archetype's own vehicle (its top
+speed, wheelbase and steering lock) is each car's, which a `nav.vehicle.*` scalar does not
+override. The `nav_plant.*` knobs are `plant_host`'s, for `Cars`' plants; the world's vehicles do
+not read them. Each key carries its comment, unit and range (`pycvc.state_comment`,
 `state_property`; `pycvc_gl.cars.settings(app, prefix)` lists them). You can set them in four
 places:
 - in the document's `init:`, with `(state-set "nav.vehicle.vmax" "12")`, so a `.ari` file carries
@@ -205,10 +204,10 @@ When a change applies:
 
 | keys | applies |
 |---|---|
-| `nav.*`, `nav.vehicle.*`, `nav_plant.*` (but `vehicle`), `ctl.*`, `run.ticks`, `run.regoal`, `run.paused`, `view.*` | on the next tick |
-| `nav_plant.vehicle` | the plant switches on the next tick; the cars keep their poses |
-| `run.cars`, `run.world`, `run.controller`, a new `data.city` (Load) | the run is rebuilt: new cars, starts and goals |
-| `world.*` | when Regenerate is pressed (or the world is next built) |
+| `nav.*`, `nav.vehicle.*`, `ctl.*`, `run.ticks`, `run.regoal`, `run.paused`, `view.*` | on the next tick |
+| `nav_plant.vehicle`, `run.cars`, `run.controller` | the cars spawn again: new starts and goals |
+| `run.world`, a new `data.city` (Load) | the world switches, then the cars spawn again on it |
+| `world.*` | when Regenerate is pressed (or the world is next made) |
 
 An unset key is seeded with the built world's value, so the panel starts at the effective setting.
 The run log records every key's value at the end of the run.
@@ -496,19 +495,10 @@ are built this way.
 
 ## Known limits
 
-- **A window loads Austin at start, whatever the world.** The scene's city node asks for its
-  dataset when the document opens. It comes from the cache after the first run.
-- **One shared steering lock and wheelbase on the bicycle.** With a mixed list of presets, nav's
-  bicycle (for the navigator) uses one wheelbase and lock: the mean wheelbase and the smallest
-  lock. Each vehicle on a plant has its own.
-- **CoPH on a world document senses less.** Under `--gym` or `--world-doc`, `CophControl` sees
-  obstacles only where the cars' rays hit them, and reads a constant risk unless given a
-  `risk(x, y)`. The native driver on the template's own worlds reads the grid and the material
-  layer.
+- **CoPH senses less than its native driver.** `CophControl` sees obstacles only where the
+  cars' rays hit them, and reads a constant risk unless given a `risk(x, y)`. The native driver on
+  a `Cars` `sim_world` reads the grid and the material layer.
+- **The settings are not in a world trace.** A replay of the world steps its navigators with the
+  values they were made with, not those a run's `nav.*` keys set along the way.
 - **The navigator is tuned for its policy's bodies.** As a baseline on vehicles it often does
   worse than a controller made for them. GRL-SNAM's docs/PLANTS.md says why.
-- **The template hides the unused world itself.** Before transfix/libcvc#1037, a scene node's
-  `visible:` hid that node alone: cvcGL kept what a data node drew (its children), and the
-  generated_world node's meshes (nodes beside it), on screen. So `show_world()` clears
-  `data.city` and hides the generated world's nodes by name, which libcvc builds with #1037 no
-  longer need but which does no harm.

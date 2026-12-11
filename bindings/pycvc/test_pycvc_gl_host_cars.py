@@ -26,8 +26,8 @@ if not C.has_cars():
 
 import pycvc  # noqa: E402
 
-if not hasattr(pycvc, "WorldEntities") or not hasattr(pycvc.WorldEntities, "set_goal"):
-    print("SKIP test_pycvc_gl_host_cars: this pycvc's WorldEntities has no set_goal")
+if not hasattr(pycvc, "WorldEntities") or not hasattr(pycvc.WorldEntities, "set_nav_keys"):
+    print("SKIP test_pycvc_gl_host_cars: this pycvc's WorldEntities has no set_nav_keys")
     raise SystemExit(0)
 if "jolt" not in pycvc.physics_backends() or not pycvc.physics_backend_info("jolt")["available"]:
     print("SKIP test_pycvc_gl_host_cars: no Jolt in this build")
@@ -95,7 +95,8 @@ t0 = host.world_tick
 frames(3)
 check(host.world_tick == t0 + 6, f"the holon ran the frames' quanta: {t0} -> {host.world_tick}")
 check(cars.archetype == "car" and cars.driving == "kinematic", f"{cars.archetype} {cars.driving}")
-check(cars.world.kind == "host" and cars.world.occ.any(), "the world is its grid, the block in it")
+check(cars.world.kind == "square" and cars.world.occ.any(),
+      f"the world is its grid, the block in it ({cars.world.kind})")
 s = cars.state()
 check(s.n == 4 and s.ranges.shape == (4, 16), f"a CarsState with rays: {s.ranges.shape}")
 check(np.all(np.isfinite(s.goal)) and np.all(s.goal_dist > 0.0), "each has a goal")
@@ -128,6 +129,53 @@ cars.new_goals()
 check(not np.allclose(before, cars.goals), "new goals")
 cars.reset(seed=5)
 check(len(cars.ids) == 4 and len(host.entities.list()) == 4, "reset: four again, the old ones gone")
+
+# OW7k: what Cars gave its callers. Starts and goals placed (the rear axle), facing the goals; a
+# plant named as Cars names them over the document's archetypes; the world's rays from each
+# chassis; the navigator's drive telemetry and belief; its settings read from <prefix>.nav.
+for i in cars.ids:
+    host.entities.despawn(i)
+starts, goals = [[-40.0, -10.0], [-40.0, 10.0]], [[40.0, -10.0], [40.0, 10.0]]
+check(C.host_vehicles("kinematic", 2, ["car"]) == [("", "")] * 2,
+      "a plant over archetypes the document lacks: none")  # fmt: skip
+check(C.host_vehicles("car", 2, ["car"]) == [("car", "")] * 2, "an archetype: its own plant")
+check(C.host_vehicles("dynamic:car", 3, ["car"]) == [("car", "dynamic")] * 3,
+      "dynamic:<archetype>: that archetype on the dynamic plant")  # fmt: skip
+check(C.host_vehicles("humvee,roboracer", 3, ["humvee", "roboracer"])
+      == [("humvee", "jolt"), ("roboracer", "jolt"), ("humvee", "jolt")], "a comma list, cycled")
+placed = C.HostCars(host, 2, "dynamic:car", starts=starts, goals=goals, navigator=True,
+                    prefix=host.prefix)  # fmt: skip
+frames(2)
+s = placed.state()
+check(placed.driving == "dynamic" and placed.plants == ["dynamic", "dynamic"],
+      f"spawned on the plant asked for: {placed.plants}")  # fmt: skip
+check(np.allclose(s.pos, starts, atol=0.6) and np.allclose(s.goal, goals),
+      f"at their starts, to their goals: {s.pos} {s.goal}")  # fmt: skip
+check(np.allclose(s.heading, 0.0, atol=0.05), f"facing their goals: {s.heading}")
+# The world's rays, from each chassis's centre: as the grid casts them there (the square's wall
+# 20 m behind each car), to a cell or two.
+grid = C.ranges(placed.world, s.x, s.y, s.heading, s.ray_angles, s.range_max,
+                0.5 * float(np.mean(s.wheelbase)))  # fmt: skip
+check(s.ranges.shape == (2, 16) and np.abs(s.ranges - grid).max() <= 2.0 * placed.world.cell
+      and s.ranges.min() < 30.0, f"the world's rays: {s.ranges[0]} vs {grid[0]}")  # fmt: skip
+for _ in range(30):
+    placed.step_navigator()
+    frames(1)
+s = placed.state()
+check(set(s.nav) >= {"alpha", "potential"} and s.nav["alpha"].shape == (2,),
+      f"the navigator's drive telemetry: {sorted(s.nav)}")  # fmt: skip
+b = placed.belief()
+check(b is not None and b.shape == placed.world.occ.shape and b.any(),
+      "the occupancy its navigator plans on")  # fmt: skip
+check(host.get("nav.reach_tol") not in (None, ""),
+      "the navigators seed the settings they read (<prefix>.nav)")  # fmt: skip
+host.set("nav.reach_tol", "40")  # m: arrived from afar
+for _ in range(3):
+    placed.step_navigator()
+    frames(1)
+check(host.get("nav.reach_tol") == "40", "a setting stays as the host set it")
+for i in placed.ids:
+    host.entities.despawn(i)
 
 host.close()
 
@@ -182,7 +230,8 @@ rc = C.run(T.controller, T.PARAMS,
 check(rc == 0 and os.path.exists(out), f"--world-doc runs the template headless ({rc})")
 z = np.load(out)
 meta = __import__("json").loads(str(z["meta"]))
-check(z["x"].shape[1] == 3 and meta["world"]["source"] == "host", f"and logs it: {meta['world']}")
+check(z["x"].shape[1] == 3 and meta["world"]["source"] == "square",
+      f"and logs it: {meta['world']}")
 moved = float(np.max(np.hypot(z["x"][-1] - z["x"][0], z["y"][-1] - z["y"][0])))
 check(moved > 1.0, f"headless, the world steps lockstep with the template's ticks: {moved:.2f} m")
 rc = C.run(T.controller, T.PARAMS, argv=["--headless", "--frames", "2", "--world-doc", path,
