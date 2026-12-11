@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cvc/ariadne/conference/room_calls.h>
+#include <cvc/ariadne/conference/room_net.h> // read_participant_device_key
 #include <cvc/core/app.h>
 #include <cvc/net/oidc.h>
 #include <cvc/state/state.h>
@@ -302,6 +303,11 @@ int run(const std::string &dir, const std::string &grpc_addr, const std::string 
         "the relay wrote A2's sub, guest, name and token in the room");
   CHECK(wait_until([&] { return !value_at(A1.app, part("call-e2e1", "A2", "device")).empty(); }),
         "and its device tag");
+  CHECK(wait_until([&] {
+          return cvc::ariadne::conference::read_participant_device_key(A1.app, "call-e2e1", "A2") ==
+                 A2.signer->public_key();
+        }),
+        "and its device key, the one its token named (dk)");
 
   A1.write(part("call-e2e1", "A1", "call.hello"), "h1");
   CHECK(wait_until([&] { return value_at(A2.app, part("call-e2e1", "A1", "call.hello")) == "h1"; }),

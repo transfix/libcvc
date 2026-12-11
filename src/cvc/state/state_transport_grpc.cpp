@@ -2113,6 +2113,10 @@ void state_transport_grpc::on_device_proof(connection &c, const std::string &pub
       _device_proofs_refused.fetch_add(1, std::memory_order_relaxed);
       return refuse_call(c, "refused", "its device key is not its token's dk");
     }
+    {
+      std::lock_guard<std::mutex> lk(c.proof_mu);
+      c.device_key = public_key; // the relay publishes it in the call's room (device.key)
+    }
     c.device_verified.store(true, std::memory_order_relaxed);
     _devices_verified.fetch_add(1, std::memory_order_relaxed);
     return call_join(c);

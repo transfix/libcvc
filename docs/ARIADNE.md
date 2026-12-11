@@ -10611,8 +10611,8 @@ arisrv --room standup --call-keys /etc/arisrv/call-keys.json \
   `--call-grace-s` (30) after its last member left. A call connection reads that subtree and
   nothing else, and writes only its own participant there; no other connection reads any call
   room. The relay writes each member's `call.sub`, `call.guest`, `profile.name`, `call.token` (the
-  token, for the other members to check) and `presence.joined`, and its `net.relay` and `device`
-  tag; the member writes only `voice.talking`, `video.off`, `call.hello`, and one entry each of
+  token, for the other members to check) and `presence.joined`, its `net.relay`, and its `device`
+  tag and `device.key` (the key its device proved, its token's `dk`); the member writes only `voice.talking`, `video.off`, `call.hello`, and one entry each of
   `call.keys.<pid>` and `call.acks.<pid>`. A member gone `--call-grace-s` is removed from the
   tree. With `--call-keys`, `--room` may not be a `call-*` name.
 - **Media and streams** stay in the room: a member's frames go to the room's other members only,
