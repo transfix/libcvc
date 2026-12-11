@@ -202,6 +202,14 @@ training_history read_training_history(const std::string &path, int run) {
     const std::string kind = rec.get("kind") ? str_member(rec, "kind") : "record";
     if (kind == "header") {
       h.schema = str_member(rec, "schema");
+      h.header = rec.dump();
+      h.family = str_member(rec, "family");
+      h.split = str_member(rec, "split");
+      h.role = str_member(rec, "role");
+      if (const tj::value *w = rec.get("worlds"); w && w->is_array())
+        for (const tj::value &id : w->a)
+          if (id.is_string())
+            h.worlds.push_back(id.s);
       continue;
     }
     std::string axis = "step";

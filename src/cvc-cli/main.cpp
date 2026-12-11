@@ -73,6 +73,7 @@
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/nav_panels.h>
 #include <cvc/nav/nav_scrub.h>
+#include <cvc/nav/run_collection.h>
 #include <cvc/nav/run_log.h>
 #include <cvc/nav/sim_world_trace.h>
 #include <cvc/ph/compose.h>
@@ -4503,14 +4504,250 @@ static void print_run_log(const cvc::nav::run_log &log, std::ostream &out) {
     out << "  note: " << n << "\n";
 }
 
+// ── nav runs: run collections (docs/roadmap/NAV_RUN_COLLECTIONS.md) ──
+
+static std::vector<std::string> nav_runs_list(const std::string &csv) {
+  std::vector<std::string> out;
+  std::stringstream ss(csv);
+  std::string item;
+  while (std::getline(ss, item, ','))
+    if (!item.empty())
+      out.push_back(item);
+  return out;
+}
+
+static std::string nav_runs_num(double d) {
+  if (std::isnan(d))
+    return "-";
+  std::ostringstream o;
+  o << std::setprecision(4) << d;
+  return o.str();
+}
+
+static void nav_runs_table(const std::vector<std::string> &head,
+                           const std::vector<std::vector<std::string>> &rows, std::ostream &out) {
+  std::vector<std::size_t> w(head.size());
+  for (std::size_t c = 0; c < head.size(); ++c) {
+    w[c] = head[c].size();
+    for (const auto &r : rows)
+      w[c] = std::max(w[c], r[c].size());
+  }
+  for (std::size_t c = 0; c < head.size(); ++c)
+    out << (c ? "  " : "") << std::left << std::setw(static_cast<int>(w[c])) << head[c];
+  out << std::right << "\n";
+  for (const auto &r : rows) {
+    for (std::size_t c = 0; c < r.size(); ++c)
+      out << (c ? "  " : "") << std::left << std::setw(static_cast<int>(w[c])) << r[c];
+    out << std::right << "\n";
+  }
+}
+
+static int cmd_nav_runs(int argc, char **argv) {
+  po::options_description desc(
+      "cvc nav runs - read many training runs and episodes by world "
+      "(docs/roadmap/NAV_RUN_COLLECTIONS.md)\n\n"
+      "Operations:\n"
+      "  index DIR            write DIR's cvc.nav.runs/1 index from its run logs and histories\n"
+      "  ls RUNS...           the episodes (and trainings), filtered with --where\n"
+      "  agg RUNS...          a metric's mean per group and bin, the interval over worlds\n"
+      "  contrast RUNS...     B - A on a metric, paired on the collection's keys, per bin\n\n"
+      "RUNS are cvc.nav.runs/1 indexes, directories, run logs or histories.\n\n"
+      "  cvc nav runs index runs/b2 --out runs/b2/index.jsonl\n"
+      "  cvc nav runs ls runs/b2 --where \"world.role == 'test'\" --columns "
+      "world.short,policy,metrics.reach\n"
+      "  cvc nav runs agg runs/b2 --metric metrics.reach --group policy --bin world.amp_m --each\n"
+      "  cvc nav runs contrast runs/b2 --metric metrics.reach --a const --b state --bin "
+      "world.buildings "
+      "--quantiles 4 --trend world.buildings\n");
+  std::string op, where, metric, columns, group, bin, edges, a, b, by = "policy", trend, json, out,
+                                                                   cluster = "world";
+  std::vector<std::string> paths;
+  bool each = false;
+  int quantiles = 0, resamples = 2000, limit = 50;
+  std::uint64_t seed = 1;
+  double level = 0.95;
+  desc.add_options()("help,h", "show help")("op", po::value<std::string>(&op)->required(),
+                                            "index, ls, agg or contrast")(
+      "paths", po::value<std::vector<std::string>>(&paths)->required(), "the runs")(
+      "where", po::value<std::string>(&where), "keep the episodes for which this holds")(
+      "metric", po::value<std::string>(&metric), "agg, contrast: the column to average")(
+      "columns", po::value<std::string>(&columns), "ls: the columns to print (comma-separated)")(
+      "limit", po::value<int>(&limit)->default_value(50), "ls: at most this many rows (0: all)")(
+      "group", po::value<std::string>(&group), "agg: group by these columns (comma-separated)")(
+      "bin", po::value<std::string>(&bin), "agg, contrast: bin on this column")(
+      "each", po::bool_switch(&each), "each value of --bin its own bin")(
+      "edges", po::value<std::string>(&edges), "the bins' edges (comma-separated)")(
+      "quantiles", po::value<int>(&quantiles)->default_value(0),
+      "bins at this many quantiles of the per-world values")(
+      "a", po::value<std::string>(&a), "contrast: the baseline (a value of --by)")(
+      "b", po::value<std::string>(&b), "contrast: the one compared with it")(
+      "by", po::value<std::string>(&by)->default_value(by), "contrast: the column naming A and B")(
+      "trend", po::value<std::string>(&trend), "contrast: the slope of B - A against this column")(
+      "resamples", po::value<int>(&resamples)->default_value(2000), "bootstrap resamples")(
+      "seed", po::value<std::uint64_t>(&seed)->default_value(1),
+      "bootstrap seed")("level", po::value<double>(&level)->default_value(0.95), "interval level")(
+      "cluster", po::value<std::string>(&cluster)->default_value(cluster),
+      "the column whose values the bootstrap resamples")(
+      "json", po::value<std::string>(&json), "agg, contrast: also write the result here")(
+      "out", po::value<std::string>(&out), "index: the file to write (default: stdout)");
+  po::positional_options_description pos;
+  pos.add("op", 1).add("paths", -1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+
+  if (op == "index") {
+    if (paths.size() != 1)
+      throw std::invalid_argument("index takes one directory");
+    const std::string text = cvc::nav::index_directory(paths[0]);
+    if (out.empty()) {
+      std::cout << text;
+    } else {
+      std::ofstream f(out);
+      if (!f)
+        throw std::runtime_error("cannot write " + out);
+      f << text;
+      std::cerr << "wrote " << out << "\n";
+    }
+    return 0;
+  }
+
+  const cvc::nav::run_collection c = cvc::nav::run_collection::open(paths);
+  const std::vector<std::size_t> rows = c.where(where);
+  for (const std::string &n : c.notes())
+    std::cerr << "note: " << n << "\n";
+  cvc::nav::run_bins bins;
+  bins.column = bin;
+  bins.each = each;
+  bins.quantiles = quantiles;
+  for (const std::string &e : nav_runs_list(edges))
+    bins.edges.push_back(std::stod(e));
+  cvc::nav::run_ci ci;
+  ci.resamples = resamples;
+  ci.seed = seed;
+  ci.level = level;
+  ci.cluster = cluster;
+  auto write_json = [&](const std::string &text) {
+    if (json.empty())
+      return;
+    std::ofstream f(json);
+    if (!f)
+      throw std::runtime_error("cannot write " + json);
+    f << text << "\n";
+  };
+
+  if (op == "ls") {
+    std::vector<std::string> cols = nav_runs_list(columns);
+    if (cols.empty())
+      cols = {"world.short", "world.role", "policy", "seed"};
+    if (columns.empty())
+      for (const cvc::nav::run_metric &m : c.metrics())
+        cols.push_back("metrics." + m.name);
+    std::vector<std::vector<std::string>> table;
+    for (std::size_t i : rows) {
+      if (limit > 0 && static_cast<int>(table.size()) >= limit)
+        break;
+      std::vector<std::string> r;
+      for (const std::string &col : cols) {
+        const cvc::nav::run_value *v = c.episodes()[i].get(col);
+        r.push_back(!v ? "-" : (v->text ? v->str : nav_runs_num(v->num)));
+      }
+      table.push_back(std::move(r));
+    }
+    std::cout << rows.size() << " of " << c.episodes().size() << " episodes, "
+              << c.trainings().size() << " trainings\n";
+    nav_runs_table(cols, table, std::cout);
+    return 0;
+  }
+  if (metric.empty())
+    throw std::invalid_argument(op + " needs --metric");
+  const std::string lvl = nav_runs_num(100.0 * level) + "%";
+  if (op == "agg") {
+    const cvc::nav::run_aggregate g =
+        cvc::nav::aggregate(c, rows, metric, nav_runs_list(group), bins, ci);
+    std::vector<std::string> head = nav_runs_list(group);
+    if (!bin.empty())
+      head.push_back(bin);
+    for (const char *h : {"worlds", "n", "mean"})
+      head.push_back(h);
+    head.push_back(lvl + " interval");
+    std::vector<std::vector<std::string>> table;
+    for (const cvc::nav::run_cell &cell : g.cells) {
+      std::vector<std::string> r = cell.group;
+      if (!bin.empty())
+        r.push_back(cell.bin);
+      r.push_back(std::to_string(cell.clusters));
+      r.push_back(std::to_string(cell.n));
+      r.push_back(nav_runs_num(cell.mean));
+      r.push_back("[" + nav_runs_num(cell.lo) + ", " + nav_runs_num(cell.hi) + "]");
+      table.push_back(std::move(r));
+    }
+    std::cout << metric << " over " << rows.size() << " episodes (" << g.missing
+              << " without it)\n";
+    nav_runs_table(head, table, std::cout);
+    write_json(g.to_json());
+    return 0;
+  }
+  if (op == "contrast") {
+    if (a.empty() || b.empty())
+      throw std::invalid_argument("contrast needs --a and --b");
+    const cvc::nav::run_contrast k = cvc::nav::contrast(c, rows, metric, a, b, bins, ci, trend, by);
+    std::vector<std::string> head;
+    if (!bin.empty())
+      head.push_back(bin);
+    for (const char *h : {"worlds", "pairs", "B - A"})
+      head.push_back(h);
+    head.push_back(lvl + " interval");
+    head.push_back("p");
+    head.push_back("p (Holm)");
+    head.push_back("all bins together");
+    std::vector<std::vector<std::string>> table;
+    for (const cvc::nav::run_cell &cell : k.cells) {
+      std::vector<std::string> r;
+      if (!bin.empty())
+        r.push_back(cell.bin);
+      r.push_back(std::to_string(cell.clusters));
+      r.push_back(std::to_string(cell.n));
+      r.push_back(nav_runs_num(cell.mean));
+      r.push_back("[" + nav_runs_num(cell.lo) + ", " + nav_runs_num(cell.hi) + "]");
+      r.push_back(nav_runs_num(cell.p));
+      r.push_back(nav_runs_num(cell.p_holm));
+      r.push_back("[" + nav_runs_num(cell.lo_all) + ", " + nav_runs_num(cell.hi_all) + "]");
+      table.push_back(std::move(r));
+    }
+    std::cout << metric << ": " << b << " - " << a << " by " << by << ", paired on";
+    for (const std::string &key : k.keys)
+      std::cout << " " << key;
+    std::cout << " (" << k.unpaired_a << " of " << a << " and " << k.unpaired_b << " of " << b
+              << " unpaired, " << k.duplicate << " repeated)\n";
+    nav_runs_table(head, table, std::cout);
+    if (!trend.empty())
+      std::cout << "trend over " << trend << ": slope " << nav_runs_num(k.trend.slope) << " ["
+                << nav_runs_num(k.trend.lo) << ", " << nav_runs_num(k.trend.hi) << "] per unit, "
+                << k.trend.clusters << " worlds, " << k.trend.n << " pairs\n";
+    write_json(k.to_json());
+    return 0;
+  }
+  throw std::runtime_error("Unknown nav runs operation: " + op +
+                           " (use index, ls, agg or contrast)");
+}
+
 static int cmd_nav(cvc::app &, int argc, char **argv) {
+  if (argc >= 2 && std::string(argv[1]) == "runs")
+    return cmd_nav_runs(argc - 1, argv + 1);
   po::options_description desc(
       "cvc nav - cvc::nav's lab: policies side by side, and watching one learn "
       "(docs/NAV_LAB.md)\n\n"
       "Operations:\n"
       "  log <file>        a run log (cvc.nav.run_log/v1): its arms, legs and Stats rows\n"
       "  scrub <history>   deploy every checkpoint a training history names on one scenario\n"
-      "                    (cached at <history>.scrub/), and print each one's metrics\n\n"
+      "                    (cached at <history>.scrub/), and print each one's metrics\n"
+      "  runs <op> ...     many runs and episodes by world: index, ls, agg, contrast\n"
+      "                    (cvc nav runs --help)\n\n"
       "  cvc nav log run.cvcrun\n"
       "  cvc nav scrub run/history.jsonl --agents 8 --ticks 900 --report scrub.json\n"
       "  cvc nav scrub run/history.jsonl --plant kinematic\n");
