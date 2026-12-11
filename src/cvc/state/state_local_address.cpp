@@ -46,13 +46,24 @@ bool split_target(std::string t, std::string &host, std::string &port) {
     if (close == std::string::npos)
       return false;
     host = t.substr(1, close - 1);
-    if (close + 1 < t.size() && t[close + 1] == ':')
+    // RFC 6874: in a URL, a zone id's "%" is written "%25" ("[fe80::1%25eth0]").
+    if (const std::size_t zone = host.find("%25"); zone != std::string::npos)
+      host.replace(zone, 3, "%");
+    if (close + 1 < t.size()) {
+      if (t[close + 1] != ':')
+        return false; // only ":port" may follow the brackets
       port = t.substr(close + 2);
+    }
   } else if (const std::size_t colon = t.rfind(':'); colon != std::string::npos) {
     host = t.substr(0, colon);
     port = t.substr(colon + 1);
   } else {
     host = t;
+  }
+  if (!port.empty()) { // a number, 0 to 65535
+    if (port.size() > 5 || port.find_first_not_of("0123456789") != std::string::npos ||
+        std::stoul(port) > 65535)
+      return false;
   }
   return !host.empty();
 }

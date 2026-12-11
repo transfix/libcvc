@@ -10384,8 +10384,11 @@ relay:
   hook's `peer` and the logs. `[::1]:PORT`, or any other IPv6 address, is IPv6 only. arisrvx's
   `--http-listen [::]:PORT` (and `serve_asgi(host="::")`) binds a socket for each family on one
   port, since uvicorn alone would bind `::` IPv6 only. Clients dial `grpc://[2001:db8::1]:7700`
-  or `ws://[2001:db8::1]:7702/`. The client registry's address fallback id and the rcon guard
-  count an IPv6 address as its /64, since one host can use any address in its /64.
+  or `ws://[2001:db8::1]:7702/` (a zone id as `%25`, RFC 6874: `ws://[fe80::1%25eth0]:7702/`). A
+  malformed listen address (an unclosed bracket, anything but `:PORT` after one, a port past
+  65535) is refused at start. The client registry's address fallback id takes a public IPv6
+  address as its /64, since one host can use any address in its /64, and keeps the local address
+  whole; the rcon guard counts an IPv6 address as its /64.
 - **In a browser page** (`arigl-web`), the page's own WebSocket dials `ws://` or `wss://` (its TLS
   is the browser's). Nothing in a page may wait for the socket, which the page's event loop opens,
   so every join, a token's too, is begun at the load and made from the frames: the load does not

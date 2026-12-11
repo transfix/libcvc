@@ -73,8 +73,10 @@ bool valid_reported_address(const std::string &address) noexcept;
 
 // TARGET's host and port, from "host:port", "[v6]:port", a gRPC target ("dns:///host:port",
 // "ipv4:1.2.3.4:5", "ipv6:[::1]:5") or a URL ("ws://host:port/path"). An IPv6 host comes back
-// without its brackets ("[::]:7702" is "::" and "7702"); PORT is "" when TARGET has none. False
-// when it names no host.
+// without its brackets ("[::]:7702" is "::" and "7702"), and a URL's zone id "%25eth0" as
+// "%eth0" (RFC 6874); PORT is "" when TARGET has none. False when it names no host, when a
+// bracket is not closed or anything but ":port" follows it, or when the port is not a number from
+// 0 to 65535.
 bool split_target(std::string target, std::string &host, std::string &port);
 
 // ADDRESS with an IPv4-mapped IPv6 address ("::ffff:203.0.113.7", how a dual-stack socket names an

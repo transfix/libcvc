@@ -304,6 +304,36 @@ TEST(StateTransportWsTest, Ipv6LoopbackListenDialAndStop) {
   bare.stop();
 }
 
+// A malformed listen address is refused, not bound somewhere else: an unclosed bracket, anything
+// but ":port" after one, a port that is not 0-65535. And the client refuses such a URL.
+TEST(StateTransportWsTest, AMalformedListenAddressThrows) {
+  for (const char *bad :
+       {"[::1:7702", "[::1]7702", "[::1]x:7702", "127.0.0.1:65536", "127.0.0.1:x", ":7702"}) {
+    cvc::state_transport_ws t;
+    EXPECT_THROW(t.start(bad, "A", "C"), std::runtime_error) << bad;
+    EXPECT_TRUE(t.listen_address().empty()) << bad;
+  }
+  cvc::state_transport_ws c;
+  EXPECT_FALSE(c.connect_to_peer("ws://[::1]x:7702/", std::chrono::milliseconds(300)));
+  EXPECT_FALSE(c.connect_to_peer("ws://127.0.0.1:70000/", std::chrono::milliseconds(300)));
+  c.stop();
+}
+
+// stop()'s wake goes to the first address that takes a connection: where one refuses (::1 on a
+// host with IPv6 turned off, or nothing listening there), the next is tried. A dual-stack "::"
+// is woken through 127.0.0.1 first, so it can't hang where ::1 is missing. Runs everywhere.
+TEST(StateTransportWsTest, TheWakeTriesEachAddressInTurn) {
+  boost::asio::io_context io;
+  boost::asio::ip::tcp::acceptor a(
+      io, boost::asio::ip::tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+  const unsigned short port = a.local_endpoint().port();
+  EXPECT_TRUE(cvc::state_transport_ws::wake_listener({"::1", "not an address", "127.0.0.1"}, port));
+  boost::asio::ip::tcp::socket woken(io);
+  a.accept(woken); // the wake arrived
+  EXPECT_FALSE(cvc::state_transport_ws::wake_listener({"::1", "not an address"}, port));
+  EXPECT_FALSE(cvc::state_transport_ws::wake_listener({}, port));
+}
+
 // "[::]:0" is both families on one port. The authenticate hook's peer for an IPv4 client is its
 // IPv4 address, not the dual-stack socket's ::ffff: form.
 TEST(StateTransportWsTest, ADualStackListenTakesBothFamilies) {
@@ -344,7 +374,9 @@ TEST(StateTransportWsTest, ADualStackListenTakesBothFamilies) {
   }
   c4.stop();
   c6.stop();
-  S.stop();
+  const auto t0 = std::chrono::steady_clock::now();
+  S.stop(); // woken through 127.0.0.1
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::seconds(5));
 }
 
 TEST(StateTransportWsTest, ConnectFailsWhenPeerMissing) {

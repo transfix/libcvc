@@ -250,6 +250,34 @@ def has_ipv6():
         return False
 
 
+def check_no_ipv6_fallback():
+    """On a kernel without IPv6, "::" is IPv4 alone (socket.socket refuses AF_INET6 there)."""
+    import types
+
+    from pycvc import ariadne
+
+    real = socket.socket
+
+    def no_v6(family=socket.AF_INET, *args, **kwargs):
+        if family == socket.AF_INET6:
+            raise OSError(97, "Address family not supported by protocol")
+        return real(family, *args, **kwargs)
+
+    socket.socket = no_v6
+    try:
+        socks = ariadne._any_family_sockets(
+            types.SimpleNamespace(host="::", port=0, uds=None, fd=None))
+    finally:
+        socket.socket = real
+    try:
+        check([s.family for s in socks] == [socket.AF_INET],
+              f'"::" without IPv6 is IPv4 alone: {socks}')
+    finally:
+        for s in socks:
+            s.close()
+
+
+check_no_ipv6_fallback()
 dual_clients = []
 
 

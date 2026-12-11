@@ -792,13 +792,15 @@ state_transport_ws::~state_transport_ws() {
 namespace {
 
 // "host:port" or "[v6]:port" -> (host, port), an IPv6 host without its brackets (split_target,
-// state_identity.h); a missing port defaults to `dflt`.
-void split_host_port(const std::string &hp, std::string &host, std::string &port,
+// state_identity.h); a missing port defaults to `dflt`. False for anything split_target refuses
+// (no host, an unclosed bracket, something but ":port" after one, a port that is not 0-65535).
+bool split_host_port(const std::string &hp, std::string &host, std::string &port,
                      const char *dflt) {
   if (!split_target(hp, host, port))
-    host.clear();
+    return false;
   if (port.empty())
     port = dflt;
+  return true;
 }
 
 // "ws://host:port/path", "host:port/path", or "host:port" -> host, port, target; the host may be an
@@ -814,8 +816,7 @@ bool parse_ws_url(const std::string &url, std::string &host, std::string &port,
   auto slash = s.find('/');
   std::string hostport = (slash == std::string::npos) ? s : s.substr(0, slash);
   target = (slash == std::string::npos) ? std::string("/") : s.substr(slash);
-  split_host_port(hostport, host, port, "80");
-  return !host.empty();
+  return split_host_port(hostport, host, port, "80");
 }
 
 } // namespace
@@ -831,7 +832,9 @@ void state_transport_ws::start(const std::string &listen_addr, const std::string
   _cluster_id = cluster_id;
 
   std::string host, port;
-  split_host_port(listen_addr, host, port, "0");
+  if (!split_host_port(listen_addr, host, port, "0"))
+    throw std::runtime_error("state_transport_ws::start: '" + listen_addr +
+                             "' is not ADDR:PORT (an IPv6 address in brackets, a port 0-65535)");
 
   beast::error_code ec;
   tcp::resolver resolver(_impl->ioc);
@@ -1099,6 +1102,24 @@ void state_transport_ws::read_loop(std::shared_ptr<connection> conn) {
   conn->reader_done.store(true, std::memory_order_release); // reap_idle may now join + erase this
 }
 
+bool state_transport_ws::wake_listener(const std::vector<std::string> &addresses,
+                                       unsigned short port) {
+  net::io_context io;
+  for (const std::string &a : addresses) {
+    beast::error_code ec;
+    const net::ip::address ip = net::ip::make_address(a, ec);
+    if (ec)
+      continue;
+    tcp::socket s(io);
+    s.connect(tcp::endpoint(ip, port), ec);
+    if (!ec) {
+      s.close(ec);
+      return true;
+    }
+  }
+  return false;
+}
+
 void state_transport_ws::stop() {
   if (!_running.exchange(false))
     return;
@@ -1106,20 +1127,29 @@ void state_transport_ws::stop() {
   // Wake the accept loop. A synchronous acceptor.accept() already blocked in another thread is NOT
   // interrupted by closing the acceptor, so make a throwaway connection to it: accept() returns
   // it, the loop sees _running == false and breaks. Then close the acceptor. The connection goes
-  // to the bound address, or for a wildcard bind to the loopback of its family: 127.0.0.1 is not
-  // listening when the acceptor is IPv6 only ("::1", or "::" where the OS keeps it IPv6 only).
+  // to the bound address; for a wildcard bind, to a loopback it takes: 127.0.0.1 for "0.0.0.0";
+  // 127.0.0.1, then ::1, for a dual-stack "::" (a host with IPv6 turned off has no ::1, yet "::"
+  // binds and takes IPv4); ::1 for an IPv6-only "::".
   if (_impl->acceptor && _impl->acceptor->is_open()) {
     beast::error_code ec;
     auto ep = _impl->acceptor->local_endpoint(ec);
     if (!ec) {
-      net::ip::address wake = ep.address();
-      if (wake.is_unspecified())
-        wake = wake.is_v6() ? net::ip::address(net::ip::address_v6::loopback())
-                            : net::ip::address(net::ip::address_v4::loopback());
+      const net::ip::address bound = ep.address();
+      std::vector<std::string> wake;
+      if (!bound.is_unspecified()) {
+        wake = {bound.to_string()};
+      } else if (bound.is_v4()) {
+        wake = {"127.0.0.1"};
+      } else {
+        net::ip::v6_only only;
+        _impl->acceptor->get_option(only, ec);
+        if (!ec && !only.value())
+          wake = {"127.0.0.1", "::1"};
+        else
+          wake = {"::1"};
+      }
       try {
-        tcp::socket waker(_impl->ioc);
-        waker.connect(tcp::endpoint(wake, ep.port()), ec);
-        waker.close(ec);
+        (void)wake_listener(wake, ep.port());
       } catch (const std::exception &) {
       }
     }

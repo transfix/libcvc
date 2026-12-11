@@ -1569,11 +1569,25 @@ def _split_address(address: str) -> tuple[str, int]:
 def _any_family_sockets(config) -> list[socket.socket] | None:
     """For a server on ``::`` (``[::]:PORT``), a listening socket for each family on one port:
     uvicorn binds through asyncio, which makes a socket on ``::`` IPv6 only, so ``::`` alone would
-    take no IPv4 client. Port 0 is one free port for both. None (uvicorn binds as usual) for any
-    other host, a ``uds`` or an ``fd``. Raises OSError when the port can't be bound."""
+    take no IPv4 client. Port 0 is one free port for both. On a kernel without IPv6, the IPv4
+    socket alone. None (uvicorn binds as usual) for any other host, a ``uds`` or an ``fd``. Raises
+    OSError when the port can't be bound."""
     if config.host != "::" or config.uds or config.fd is not None:
         return None
     reuse = sys.platform != "win32"  # as asyncio's create_server: SO_REUSEADDR off Windows
+    try:
+        socket.socket(socket.AF_INET6, socket.SOCK_STREAM).close()
+    except OSError:  # a kernel without IPv6: "::" is IPv4 alone
+        log.warning("serve_asgi on [::]:%s: no IPv6 here, listening on IPv4 only", config.port)
+        v4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if reuse:
+                v4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            v4.bind(("0.0.0.0", config.port))
+        except OSError:
+            v4.close()
+            raise
+        return [v4]
     for _ in range(20):
         v6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
         try:

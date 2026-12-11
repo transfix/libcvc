@@ -201,10 +201,12 @@ std::string client_registry::client_id(const std::string &device_id,
     append_field(in, "device");
     append_field(in, device_id);
   } else {
-    // By address_group: an IPv6 address's /64, so a host moving within it keeps its id. An IPv4
-    // address (every id before IPv6) hashes as it always did.
+    // The public address by address_group: an IPv6 address's /64, so a host moving within it
+    // keeps its id. The local address stays whole, so two devices behind one IPv6 /64 (one LAN)
+    // stay two clients. An IPv4 address (every id before IPv6) hashes as it always did; an
+    // IPv4-mapped one as its IPv4 address.
     append_field(in, "address");
-    append_field(in, address_group(local_address));
+    append_field(in, unmapped_address(local_address));
     append_field(in, address_group(public_address));
   }
   // "c" first, so the id is a state name (a letter, then letters and digits) and keys a node.

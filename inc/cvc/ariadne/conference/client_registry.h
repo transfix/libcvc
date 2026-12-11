@@ -42,8 +42,9 @@ namespace conference {
 // Every client that connects gets a client id: "c" and 31 hex digits of a salted hash of its
 // device id (state_identity.h's default_device_id, scoped to the relay, as its Hello carries it),
 // so it is also a state name. A client that sends no device id is hashed on its addresses
-// instead, an IPv6 address as its /64 (address_group, state_identity.h: one host can use any
-// address in its /64). Each id gets a record: its username, its device tag, and
+// instead, the public one by its /64 when it is IPv6 (address_group, state_identity.h: one host
+// can use any address in its /64), the local one whole. Each id gets a record: its username,
+// its device tag, and
 // a log of its connections with their addresses and whether each is still open.
 //
 // The id is an identifier, not a credential: anyone who knows a device's inputs can compute its
@@ -146,8 +147,8 @@ public:
 
   explicit client_registry(options o);
 
-  // The client id for a device id, or, when DEVICE_ID is "", for its two addresses (each by
-  // address_group: an IPv4 address as it is, an IPv6 one as its /64).
+  // The client id for a device id, or, when DEVICE_ID is "", for its two addresses: the local one
+  // as it is, the public one by address_group (an IPv4 address as it is, an IPv6 one as its /64).
   std::string client_id(const std::string &device_id, const std::string &local_address,
                         const std::string &public_address) const;
 

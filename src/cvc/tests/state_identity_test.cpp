@@ -147,6 +147,16 @@ TEST(StateIdentity, SplitTargetTakesBracketedIpv6) {
   EXPECT_EQ(port, "");
   EXPECT_FALSE(cvc::split_target("[::1", host, port));
   EXPECT_FALSE(cvc::split_target(":7702", host, port));
+  // Only ":port" may follow a bracket, and a port is a number from 0 to 65535.
+  for (const char *bad : {"[::1:7702", "[::1]7702", "[::1]x:7702", "[::1]:70000", "[::1]:x",
+                          "127.0.0.1:65536", "127.0.0.1:12a", "127.0.0.1:-1", "h:000001"})
+    EXPECT_FALSE(cvc::split_target(bad, host, port)) << bad;
+  ASSERT_TRUE(cvc::split_target("127.0.0.1:65535", host, port));
+  EXPECT_EQ(port, "65535");
+  // RFC 6874: a URL's zone id has its "%" as "%25".
+  ASSERT_TRUE(cvc::split_target("ws://[fe80::1%25eth0]:7702/", host, port));
+  EXPECT_EQ(host, "fe80::1%eth0");
+  EXPECT_EQ(port, "7702");
 }
 
 #if !defined(__EMSCRIPTEN__) && !defined(__wasi__)

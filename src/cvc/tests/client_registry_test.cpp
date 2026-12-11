@@ -95,12 +95,19 @@ TEST(ClientRegistry, TheIdIsTheDeviceAndAddressesAreItsFallback) {
   EXPECT_NE(b, reg.client_id("", "10.0.0.2", "203.0.113.8"));
   // The fields can't run into each other.
   EXPECT_NE(reg.client_id("", "1.2", "3.4"), reg.client_id("", "1.23", ".4"));
-  // An IPv6 address counts as its /64: a host moving within it (privacy addresses) keeps its id.
-  const std::string v6 = reg.client_id("", "2001:db8:1:2::7", "2001:db8:1:2::7");
-  EXPECT_EQ(v6, reg.client_id("", "2001:db8:1:2:aaaa::9", "2001:db8:1:2:ffff::1"));
-  EXPECT_NE(v6, reg.client_id("", "2001:db8:1:3::7", "2001:db8:1:3::7"));
+  // IPv4 fallback ids are what they were before IPv6 grouping: the hash, worked out by hand.
+  EXPECT_EQ(b, "c5a0b716f8652968ad2450dc0da20a79");
+  // A public IPv6 address counts as its /64: a host moving within it (privacy addresses) keeps
+  // its id.
+  const std::string v6 = reg.client_id("", "fd00::7", "2001:db8:1:2::7");
+  EXPECT_EQ(v6, reg.client_id("", "fd00::7", "2001:db8:1:2:ffff::1"));
+  EXPECT_NE(v6, reg.client_id("", "fd00::7", "2001:db8:1:3::7"));
+  // The local address stays whole: two devices on one IPv6 LAN, behind one /64, are two clients.
+  EXPECT_NE(reg.client_id("", "2001:db8:1:2::a", "2001:db8:1:2::a"),
+            reg.client_id("", "2001:db8:1:2::b", "2001:db8:1:2::b"));
   // A dual-stack listener's IPv4 peer is its IPv4 address.
   EXPECT_EQ(b, reg.client_id("", "10.0.0.2", "::ffff:203.0.113.7"));
+  EXPECT_EQ(b, reg.client_id("", "::ffff:10.0.0.2", "203.0.113.7"));
   // Another salt (another relay, or a restart) gives another id.
   reg_t::options o = opts();
   o.salt = "other";
