@@ -5521,6 +5521,7 @@ when it registers their schema (§14.5).
 |---|---|
 | `bytes` | the bytes (a `DataBytes` or a string) as they are |
 | `volume` | a `cvc::volume`, in the format FILE's extension names (`.rawiv`, `.mrc`, ...); or a `std::vector<cvc::volume>` as one file's variables, in a format that holds several (`.rawv`) |
+| `mesh` | a `cvc::geometry` (a surface, a point set, lines), in the format FILE's extension names (`.off`, `.ply`, `.raw`, ...), as the `mesh` decoder reads it back |
 | `point_classes` | `cvc::point_classes` as a `.vgr` |
 | `volume_grid_session` | a `cvc::volume_grid_session` as its JSON |
 | `contours` | a `cvc::contour_stack` in a one-file format, by FILE's extension: `.cvcc`, `.contour` or `.pcd` (a `.ser` or `.config` writes files beside it, and is refused) |
@@ -5627,6 +5628,19 @@ or host can write as well.
   the store path. A `state-data-set` of `data.NAME.ITEM` would make a key under the document's link
   instead. ITEM is one word and not one of the store's own keys (`status`, `rev`, ...). Reloading
   the dataset makes it again from its source.
+- `(data-new NAME)` points `data.NAME` at a new, empty dataset held in memory: `ready` at once,
+  `rev` 1, no outputs and no source, so `data-reload` does nothing to it. A program fills it with
+  `data-put`, which is how a tool's result becomes a dataset of its own, beside its input rather
+  than an output of it (arirov, §6.5). Each call makes another, at a store node no request shares
+  (`data.new-NAME-N`), and the dataset `data.NAME` named before is left as it was. It returns the
+  store path.
+- `(data-close NAME)` takes `data.NAME` away: it is no longer one of the program's datasets, and
+  every node viewing it draws nothing. A dataset that is the program's own, one `data-new` made or
+  a file the user picked (`data-open`), goes from the store too, with its outputs and their
+  memory, unless another of the store's entries still names it; a picked file still being read is
+  left to finish. A dataset loaded from a URI (`data:`, `data-load`) stays in the store, where
+  other documents and hosts share it by its path, and the next load of it is quick. It returns
+  `#f` when `NAME` named no dataset, else `#t`.
 - `(data-status NAME)` returns its status.
 - `(data-files NAME)` lists its file paths.
 - `(data-file NAME PATH)` returns one file's bytes, or nil.
@@ -8038,6 +8052,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) (`volume/`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
 | `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) (`volume/`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
 | `volume_filters` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) and VolumeRover2's four filters on it as a `volume.filter-start` job (§5.17): bilateral, contrast enhancement, anisotropic diffusion and GDTV, each with only its own parameters shown (`volume_filter_params`' keys under arg `keys`, default `volume_filters`), Run, Stop, Apply (the result put back with `data-put`, so every view of the dataset redraws), Original (`data-reload`), and a progress bar naming the filter's pass. Its functions come with the import: call `(volume-filters-step KEYS DATA)` from `on_tick` to apply each result once its job ends (`KEYS.apply`, the *Apply when done* box). Demo: `volume_filters.ari` |
+| `material_classes` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) classified into materials by V11b's EM fit ([MATERIAL_CLASSES.md](MATERIAL_CLASSES.md)) as a `volume.materials-start` job, with PP1's generated panel over the parameters at `<job>.params.*` (arg `job`, default `material_classes`), Run, Stop, Defaults and each class's role, mean and share. Call `(material-classes-step JOB RESULT)` from `on_tick`: once a run is done it puts the labels in the dataset RESULT (arg `result`, default `volume`) as the outputs `labels` (each voxel's class) and `roles` (its role index, 0 air .. 6 bone, when the values look like HU). arirov includes it |
 | `chat`, `chat_panel` | a room's chat and direct messages through the chat verbs (args `id`, `title`, `room`); its functions come with the import: call `(chat-ui-step ID ROOM)` from `on_tick` (§5.16) |
 | `shell` | not a unit but a document of its own: the Ariadne shell, which runs a catalog of documents as applications on demand (§6.8). `ari run cvc://components/shell.ari --catalog shell_apps.json [--open SLUG,...]` |
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |
@@ -8163,6 +8178,25 @@ including the component twice. A component may also carry `functions:` (§6.6), 
 through the twenty items of [FEM_GALLERY.md](FEM_GALLERY.md). Run them from the repository
 root, where the component path resolves:
 `arigl run --component-path src/cvc/ariadne examples/ariadne/documents/fem_gallery.ari`.
+
+**Applications.** An application built from the library lives in a repository of its own, as
+documents and nothing else, with a cvcpkg recipe that installs them beside the stock hosts and a
+launcher that runs them in one: nicotina (cy-pca/nicotina), sublevels (cy-pca/sublevels), and
+arirov, VolumeRover rebuilt from these collections, in transfix/volrover beside the legacy code it
+replaces ([VOLROVER-TEXMOL-APPS-ROADMAP.md](roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md) §9, item 2).
+Every node type, job and verb an application uses is libcvc's (that roadmap's §1, rule 3), so a
+feature one needs lands here and ships in a libcvc release before the application uses it; its
+CI runs the released hosts. A host runs one by its path, or by its `cvc://` URI when a package put
+it on the component search path: `AppRuntime::load` takes a `cvc://` document
+(`arigl run cvc://components/shell.ari`, the arigl-web page's `?src=cvc://...`) and loads the file
+the list finds, as if named by its path.
+
+arirov shows what the data verbs are for: each dataset the user opens is `data.d0`, `data.d1`, ...
+under its prefix (`file_dialog:`, `data-open`), listed in a `table`; the *current volume* is a
+dataset of the app's own, `data.volume`, whose volume is the chosen one's (`data-put` of the same
+pointer), so a raycast, `volume_grid`'s node, `volume_filters` and `material_classes` all follow
+the choice; and each tool's result, put in an output dataset of the tool's own, is taken into a
+new dataset (`data-new`, then `data-put`) and freed again with `data-close`.
 
 ---
 
@@ -9634,7 +9668,7 @@ init: (state-set-tree "hist" (histogram (list 1 2 2 3)))
 ```
 
 - The block is its source alone (`python: |`), or a map of `source:`, `modules:`, `path:`,
-  `export:` and `console:` (below).
+  `export:`, `console:` (below) and `optional:`.
 - **When.** It runs on every load (a reload too), after the document parses and before its
   `requires:` is checked and `init:` runs, in a module of its own, fresh each load. A reload also
   reloads the modules it imports from the document's own directories.
@@ -9655,6 +9689,12 @@ init: (state-set-tree "hist" (histogram (list 1 2 2 3)))
   `<module>` is importable (`python.numpy`): list them in `requires:`, or ask with
   `(has? "python.numpy")`. A stock host fails a document that requires `python` with an error that
   names the scripting hosts, and ignores a `python:` block with a warning.
+- **Optional.** `optional: true` says the document runs without its Python too, as an app keeps
+  its console for the hosts that have one (arirov, VOLROVER-TEXMOL-APPS-ROADMAP.md §1 rule 5): a
+  stock host then skips the block without the warning, and the load's check of what programs call
+  does not warn about the console's natives (`python-console`, `python-console-clear`) that a
+  skipped `console: true` block would have given. The document must not list `python` in its
+  `requires:`, and no feature of it may need the block.
 - **Trust.** Natively the block runs with the user's authority, like any program they start (it
   can `import os`), so run a document with Python only when you would run the program.
 
