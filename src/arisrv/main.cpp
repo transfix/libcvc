@@ -844,17 +844,17 @@ int main(int argc, char **argv) {
   cvc::ariadne::conference::room_rung_controller rung_ctl(rungs);
   cvc::fast_lane_server_config laneCfg;
   if (!laneListen.empty()) {
-    const std::size_t colon = laneListen.rfind(':');
+    // ADDR:PORT, an IPv6 address in brackets ("[::]:7703"); the bind address without them.
+    std::string laneHost, lanePort;
     long port = 0;
-    if (colon == std::string::npos ||
-        !check_count("--lane-listen (port)", laneListen.substr(colon + 1), port) || port < 1 ||
-        port > 65535)
+    if (!cvc::split_target(laneListen, laneHost, lanePort) ||
+        !check_count("--lane-listen (port)", lanePort, port) || port < 1 || port > 65535)
       return 2;
     if (!cvc::fast_lane_rtc_available()) {
       std::fprintf(stderr, "arisrv: --lane-listen: this build has no WebRTC (CVC_ENABLE_RTC)\n");
       return 2;
     }
-    laneCfg.bind_address = laneListen.substr(0, colon);
+    laneCfg.bind_address = laneHost;
     laneCfg.port = static_cast<std::uint16_t>(port);
     for (std::size_t at = 0; at < laneAdvertise.size();) {
       const std::size_t comma = laneAdvertise.find(',', at);

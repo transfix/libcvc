@@ -9,6 +9,7 @@ code runs and is tested without arisrvx:
     guest_password_ok;
   * serve_asgi + run(): a FastAPI app served on host.loop, a request (with a full garbage
     collection while it is in flight), and stop() from the loop, with the app's shutdown run;
+    serve_asgi on "::" listening on IPv4 and IPv6, one port (where the host has IPv6);
     skipped where fastapi or uvicorn is not installed.
 """
 
@@ -16,6 +17,7 @@ import asyncio
 import contextlib
 import gc
 import json
+import socket
 import sys
 
 import pycvc
@@ -239,26 +241,102 @@ async def ping():
     return {"pong": True}
 
 
-async def client():
-    while not host.listening():
-        await asyncio.sleep(0.01)
-    port = host.listening()[0][1]
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+def has_ipv6():
+    try:
+        with socket.socket(socket.AF_INET6) as s:
+            s.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
+def check_no_ipv6_fallback():
+    """On a kernel without IPv6, "::" is IPv4 alone (socket.socket refuses AF_INET6 there)."""
+    import types
+
+    from pycvc import ariadne
+
+    real = socket.socket
+
+    def no_v6(family=socket.AF_INET, *args, **kwargs):
+        if family == socket.AF_INET6:
+            raise OSError(97, "Address family not supported by protocol")
+        return real(family, *args, **kwargs)
+
+    socket.socket = no_v6
+    try:
+        socks = ariadne._any_family_sockets(
+            types.SimpleNamespace(host="::", port=0, uds=None, fd=None))
+    finally:
+        socket.socket = real
+    try:
+        check([s.family for s in socks] == [socket.AF_INET],
+              f'"::" without IPv6 is IPv4 alone: {socks}')
+    finally:
+        for s in socks:
+            s.close()
+
+
+check_no_ipv6_fallback()
+dual_clients = []
+
+
+async def dual_app(scope, receive, send):
+    """A bare ASGI app for the "::" server: it notes each client's address."""
+    dual_clients.append(scope["client"][0])
+    await send({"type": "http.response.start", "status": 200,
+                "headers": [(b"content-length", b"4")]})
+    await send({"type": "http.response.body", "body": b"dual"})
+
+
+async def get(address, port):
+    reader, writer = await asyncio.open_connection(address, port)
     writer.write(b"GET /ping HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
     await writer.drain()
     head, _, body = (await reader.read()).partition(b"\r\n\r\n")
     writer.close()
-    events.append((int(head.split()[1]), json.loads(body)))
+    return int(head.split()[1]), body
+
+
+client_failed = []
+
+
+async def client():
+    # A failed check in here ends this task, not run(): it is kept and the host stopped, so the test
+    # fails instead of hanging.
+    try:
+        await client_requests()
+    except BaseException as e:  # noqa: BLE001
+        client_failed.append(e)
     host.stop(7)
+
+
+async def client_requests():
+    while not all(s.started for s in host.servers):
+        await asyncio.sleep(0.01)
+    status, body = await get("127.0.0.1", server.servers[0].sockets[0].getsockname()[1])
+    events.append((status, json.loads(body)))
+    if dual is not None:
+        # "::" is both families on one port: a socket each, so an IPv4 client is plain IPv4.
+        socks = [s for srv in dual.servers for s in srv.sockets]
+        check(sorted(s.family for s in socks) == sorted([socket.AF_INET, socket.AF_INET6]),
+              f'serve_asgi on "::" listens on IPv4 and IPv6: {socks}')
+        port = socks[0].getsockname()[1]
+        check(all(s.getsockname()[1] == port for s in socks), "on one port")
+        for address in ("127.0.0.1", "::1"):
+            check(await get(address, port) == (200, b"dual"), f'"::" answers over {address}')
+        check(dual_clients == ["127.0.0.1", "::1"], f"the clients' addresses: {dual_clients}")
 
 
 server = serve_asgi(app, host="127.0.0.1", port=0)
 check(host.servers == [server], "serve_asgi returns its uvicorn server")
+dual = serve_asgi(dual_app, host="::", port=0, lifespan="off") if has_ipv6() else None
 # Kept: the loop holds a task only weakly, and client() then waits on a stream that nothing else
 # references, so a collection during the wait would free the task, stop(7) would never run, and
 # run() would never return.
 client_task = host.loop.create_task(client())
 status = host.run()
+check(not client_failed, f"the client's requests: {client_failed}")
 check(status == 7, f"run() returns stop()'s code, not {status}")
 check(events == ["startup", (200, {"pong": True}), "shutdown"], f"served and shut down: {events}")
 check(host.get("svc.status") == "down", "the app's shutdown wrote the tree")

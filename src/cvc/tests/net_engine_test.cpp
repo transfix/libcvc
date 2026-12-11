@@ -68,11 +68,12 @@ struct client {
   asio::io_context ctx;
   tcp::socket s{ctx};
 
-  explicit client(std::uint16_t port, int receive_buffer = 0) {
-    s.open(tcp::v4());
+  explicit client(std::uint16_t port, int receive_buffer = 0, const char *host = "127.0.0.1") {
+    const asio::ip::address address = asio::ip::make_address(host);
+    s.open(address.is_v6() ? tcp::v6() : tcp::v4());
     if (receive_buffer)
       s.set_option(asio::socket_base::receive_buffer_size(receive_buffer));
-    s.connect({asio::ip::make_address("127.0.0.1"), port});
+    s.connect({address, port});
     s.set_option(tcp::no_delay(true));
     s.non_blocking(true);
   }
@@ -238,6 +239,61 @@ std::string be(std::size_t n, int bytes) {
   for (int i = bytes - 1; i >= 0; --i)
     out.push_back(static_cast<char>((n >> (8 * i)) & 0xff));
   return out;
+}
+
+// Whether this host can bind IPv6 loopback (a CI container may have IPv6 off).
+bool have_ipv6_loopback() {
+  asio::io_context io;
+  tcp::acceptor a(io);
+  boost::system::error_code ec;
+  a.open(tcp::v6(), ec);
+  if (!ec)
+    a.bind({asio::ip::address_v6::loopback(), 0}, ec);
+  return !ec;
+}
+
+// ── IPv6 ─────────────────────────────────────────────────────────────────────────────────────
+
+TEST(NetEngineIpv6, AListenerOnIpv6LoopbackNamesItsPeers) {
+  if (!have_ipv6_loopback())
+    GTEST_SKIP() << "no IPv6 loopback";
+  net_engine e;
+  program p(e);
+  listener_options o = local(framing::delimited('|'));
+  o.address = "::1";
+  const auto l = e.listen(o);
+  ASSERT_NE(l, 0u);
+  client c(e.port(l), 0, "::1");
+  const conn_id id = p.accept_one();
+  EXPECT_EQ(p.s.info[id].peer_address, "::1");
+  EXPECT_EQ(p.s.info[id].local_address, "::1");
+  c.write("hi|");
+  ASSERT_TRUE(p.until([&] { return p.s.frames[id].size() == 1; }));
+  EXPECT_EQ(p.frames_of(id), std::vector<std::string>{"hi|"});
+}
+
+// "::" takes both families, and an IPv4 client reads as its IPv4 address, not ::ffff:127.0.0.1.
+TEST(NetEngineIpv6, ADualStackListenerTakesBothFamilies) {
+  if (!have_ipv6_loopback())
+    GTEST_SKIP() << "no IPv6 loopback";
+  net_engine e;
+  program p(e);
+  listener_options o = local(framing::delimited('|'));
+  o.address = "::";
+  const auto l = e.listen(o);
+  ASSERT_NE(l, 0u);
+  client c4(e.port(l), 0, "127.0.0.1");
+  client c6(e.port(l), 0, "::1");
+  const conn_id id4 = p.id_of(c4);
+  const conn_id id6 = p.id_of(c6);
+  ASSERT_NE(id4, 0u);
+  ASSERT_NE(id6, 0u);
+  EXPECT_EQ(p.s.info[id4].peer_address, "127.0.0.1");
+  EXPECT_EQ(p.s.info[id4].local_address, "127.0.0.1");
+  EXPECT_EQ(p.s.info[id6].peer_address, "::1");
+  c4.write("four|");
+  c6.write("six|");
+  ASSERT_TRUE(p.until([&] { return p.s.frames[id4].size() == 1 && p.s.frames[id6].size() == 1; }));
 }
 
 // ── framing ──────────────────────────────────────────────────────────────────────────────────
