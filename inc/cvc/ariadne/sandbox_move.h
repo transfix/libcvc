@@ -65,6 +65,13 @@ std::string encode_move_snapshot(cvc::state &node);
 // std::runtime_error for bytes that are not such a snapshot.
 void decode_move_snapshot(const std::string &bytes, cvc::state &into);
 
+// Why the application's state at `top` (its mount) cannot move yet, or empty. The move carries its
+// nodes' values through the replica, which carries no node's data channel, so a node under it
+// (links not followed) holding data refuses the move: what state-data-set stored (an object
+// instance, bytes, any value) or a host put there. The reason names the node's full path. A tree
+// past kSandboxStateNodes nodes refuses it too.
+std::string move_state_refusal(cvc::state &top);
+
 // The moved-away pids' forwarder (exec_router::set_moved_away_forwarder), one per app: each place
 // (a moved application's "sandbox:<as>") with where a control for one of its pids goes, called on
 // any thread with the pid there. Installed at the first place, and kept for the app's life.

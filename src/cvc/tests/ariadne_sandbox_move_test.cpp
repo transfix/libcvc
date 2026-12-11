@@ -596,6 +596,80 @@ TEST_F(Move, TurningTheSettingOnMovesARunningApplication) {
       << "restarted there, with a pid from its own range";
 }
 
+// The writer's Point (DI's tests'), with its constructor and a method naming the class it ran in.
+const char *const kPoint =
+    "(defclass Point (init (self x y) (set-attr self \"x\" x) (set-attr self \"y\" y) self) "
+    "(describe (self) (list \"global\" (get-attr self \"x\")))) ";
+
+// Object instances (DI-1..DI-7) across a move: one in the family's heap keeps its class and its
+// methods there, and one state-data-set stores there is rebuilt by state-data-get with the class
+// its name means where it is called, in a frame the move restored. The same as an unmoved run.
+TEST_F(Move, AnObjectInstanceKeepsItsClassAndIsRebuiltWithTheReadersThere) {
+  const std::string program =
+      std::string("(begin ") + kPoint +
+      "(set p (Point 5 6)) "
+      "(defun local-read () (begin (defclass Point (describe (self) (list \"local\" "
+      "(get-attr self \"x\")))) (msg-recv \"go\") (state-data-set \"kept\" p) "
+      "(send (state-data-get \"kept\") \"describe\"))) "
+      "(set seen (list (local-read) (send p \"describe\") "
+      "(send (state-data-get \"kept\") \"describe\") "
+      "(isinstance (state-data-get \"kept\") Point))) "
+      "(state-set \"seen\" (json-encode seen)))";
+  const std::string expected = R"([["local",5],["global",5],["global",5],true])";
+  for (const bool moved : {false, true}) {
+    SCOPED_TRACE(moved ? "moved" : "unmoved");
+    Shell s(dir / (moved ? "moved" : "unmoved"));
+    s.load();
+    ASSERT_TRUE(s.open()) << s.status();
+    const std::shared_ptr<Ending> r = s.start(program);
+    s.pump_for(100ms);
+    ASSERT_FALSE(r->ended) << r->how;
+    if (moved) {
+      s.pick_move();
+      ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+          << posted(s.app, "was not moved");
+      EXPECT_EQ(s.shell_processes_in_app(), 0u);
+    }
+    EXPECT_EQ(s.run("(msg-send \"go\" \"1\")"), "");
+    ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000));
+    EXPECT_EQ(r->how, "");
+    EXPECT_TRUE(s.pump_until([&] { return !s.get("seen").empty(); }));
+    EXPECT_EQ(s.get("seen"), expected);
+  }
+}
+
+// What an application stored on a node's data channel (state-data-set's: here an object
+// instance) does not cross with its state, which the replica carries as values: the move is
+// given up with the node's path, and the family runs on here with it. Once it is deleted the
+// application moves.
+TEST_F(Move, DataItStoredHoldsTheMoveUntilItIsDeleted) {
+  Shell s(dir);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  const std::shared_ptr<Ending> r =
+      s.start(std::string("(begin ") + kPoint +
+              "(state-data-set \"kept\" (Point 7 8)) (state-set \"stored\" 1) (msg-recv \"go\") "
+              "(state-set \"x\" (json-encode (get-attr (state-data-get \"kept\") \"x\"))) "
+              "(state-delete \"kept\") (msg-recv \"go\") (state-set \"done\" 1))");
+  ASSERT_TRUE(s.pump_until([&] { return s.get("stored") == "1" || r->ended; }, 10000)) << r->how;
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return !posted(s.app, "was not moved").empty(); }, 10000));
+  const std::string notice = posted(s.app, "was not moved");
+  EXPECT_TRUE(contains(notice, "data at " + s.sub + ".kept")) << notice;
+  EXPECT_FALSE(s.process());
+  EXPECT_EQ(s.run("(msg-send \"go\" \"1\")"), "");
+  ASSERT_TRUE(s.pump_until([&] { return s.get("x") == "7" || r->ended; }, 10000)) << r->how;
+  EXPECT_FALSE(r->ended) << r->how;
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  EXPECT_EQ(s.shell_processes_in_app(), 0u);
+  EXPECT_EQ(s.run("(msg-send \"go\" \"1\")"), "");
+  ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000));
+  EXPECT_EQ(r->how, "");
+  EXPECT_TRUE(s.pump_until([&] { return s.get("done") == "1"; }));
+}
+
 // The snapshot's bytes: a subtree crosses as it is; a host object refuses it, naming its type.
 TEST(MoveSnapshot, ASubtreeCrossesAndAHostObjectDoesNot) {
   cvc::app app;
@@ -619,4 +693,18 @@ TEST(MoveSnapshot, ASubtreeCrossesAndAHostObjectDoesNot) {
   } catch (const std::runtime_error &e) {
     EXPECT_TRUE(contains(e.what(), "cvc.volume.v1")) << e.what();
   }
+}
+
+// The application's state at its mount moves as values: data on a node under it (bytes, a value,
+// a host's object) refuses a move, naming the node; a link under it is not followed.
+TEST(MoveSnapshot, DataUnderTheMountRefusesAMoveAndALinkIsNotFollowed) {
+  cvc::app app;
+  cvc::state &t = cvc::state::instance(app);
+  t("m.a.b").value(std::string("1"));
+  t("outside").data(boost::any(2));
+  t("m.hole").linkTo("outside");
+  EXPECT_EQ(ca::move_state_refusal(t("m")), "");
+  t("m.a.b").data(boost::any(std::string("bytes")));
+  const std::string why = ca::move_state_refusal(t("m"));
+  EXPECT_TRUE(contains(why, "data at m.a.b")) << why;
 }

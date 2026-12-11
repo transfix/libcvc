@@ -10821,6 +10821,12 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
     }
     frozen.push_back(pid);
   }
+  // Its state crosses as its nodes' values: data on one (state-data-set's) waits (5.6).
+  if (cvc::state *top = root.findDescendant(sub))
+    if (std::string why = move_state_refusal(*top); !why.empty()) {
+      thaw();
+      return why;
+    }
   // Its keys: everything under its scope (its channels, its nested mounts'), and its residents'
   // tick channels (runtime channels, never scoped).
   std::vector<std::string> keys{sub};

@@ -1948,6 +1948,12 @@ SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as sec
      them all, and the reason is kept. (A program's `msg-send` carries text or bytes in a new
      envelope, so a family shares an object with an outsider only through the host: a value the
      shell posted both on the family's key and on another, where it waits.)
+   - before the snapshot, the mount's subtree is walked (`move_state_refusal`, links not
+     followed): a node holding data refuses the try, naming the node. The mount's state crosses
+     as values through the replica, which carries no node's data, so what the application stored
+     with `state-data-set` (bytes, a value, an object instance as DI-3 stores it) or a host put
+     there would be lost in the process. The family runs on here with it. A data entry is not
+     under the mount (the data store's root), so it does not hold a move;
    - after `kMoveTrySeconds` from the first try, the move is given up with the last reason.
 3. **Sent.** The snapshot is a state subtree, which the move carries as CBOR
    (`encode_move_snapshot`: a flat pre-order list, so depth costs no stack). A node holding a host
@@ -2012,10 +2018,20 @@ covers a post from the host and a send from one of the shell's programs.
 - `TurningTheSettingOnMovesARunningApplication`: the resident moves with its pid, `init:` does not
   run again, and the shell's `(kill PID)` for the moved pid reaches it, after which the process
   restarts the resident with a pid of its own range;
-- `MoveSnapshot.ASubtreeCrossesAndAHostObjectDoesNot`.
+- `AnObjectInstanceKeepsItsClassAndIsRebuiltWithTheReadersThere` (DI-1 to DI-7, #1764): an
+  instance in the family's heap keeps its class and methods in the process, and one stored there
+  after the move is rebuilt with the class its name means in a frame the move restored, as in an
+  unmoved run;
+- `DataItStoredHoldsTheMoveUntilItIsDeleted`: an instance stored with `state-data-set` before the
+  move gives it up, naming the node; once deleted, the application moves;
+- `MoveSnapshot.ASubtreeCrossesAndAHostObjectDoesNot` and
+  `MoveSnapshot.DataUnderTheMountRefusesAMoveAndALinkIsNotFollowed`.
 
 **Left for later.**
 
+- Data stored under the mount holds the move rather than crossing with it. Carrying it means
+  sending each node's data with the state (a stored value through the value codec, bytes as
+  they are) and admitting it on the process's side.
 - A family with a member in an action or spawn group is refused rather than gathered from its
   groups first.
 - Of the controls the router forwards for a moved pid, only a kill reaches the process: the

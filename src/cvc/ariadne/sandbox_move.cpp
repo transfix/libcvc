@@ -12,6 +12,7 @@
 // SH17f): the snapshot's bytes and the moved-away pids' forwarder. The move itself is the
 // Runtime's (ariadne.cpp) and the sandbox process's (sandbox_programs.cpp).
 
+#include <cvc/ariadne/sandbox.h> // kSandboxStateNodes
 #include <cvc/ariadne/sandbox_move.h>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
@@ -69,6 +70,24 @@ std::string encode_move_snapshot(cvc::state &node) {
         todo.push_back({child, index, *k});
   }
   return se::encode_cbor(se::make_list(std::move(entries)));
+}
+
+std::string move_state_refusal(cvc::state &top) {
+  std::size_t nodes = 0;
+  std::vector<cvc::state *> todo{&top};
+  while (!todo.empty()) {
+    cvc::state *n = todo.back();
+    todo.pop_back();
+    if (++nodes > kSandboxStateNodes)
+      return "its state is past " + std::to_string(kSandboxStateNodes) + " nodes";
+    if (!n->data().empty())
+      return "it keeps data at " + n->fullName() +
+             " (state-data-set's), which a move does not carry yet";
+    for (const std::string &c : n->childNames())
+      if (cvc::state *child = n->findDescendant(c); child && !child->isLink())
+        todo.push_back(child);
+  }
+  return std::string();
 }
 
 void decode_move_snapshot(const std::string &bytes, cvc::state &into) {
