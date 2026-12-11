@@ -912,6 +912,57 @@ TEST(AriadneData, AGeneratorThatWritesItsOutputsNeedsNoDecoder) {
   EXPECT_EQ(answer->value(), "42");
 }
 
+// A generated dataset is its caller's: the generator reads what its params name relative to the
+// request's directory, so two callers in different directories with the same generator and params
+// get a dataset each, and so do a sandboxed caller and a local one, or two sandboxes. The same
+// request again, from the same directory, shares the one dataset.
+TEST(AriadneData, AGeneratedDatasetIsKeyedByItsDirectoryAndSandbox) {
+  cvc::app app;
+  auto runs = std::make_shared<std::atomic<int>>(0);
+  cvc::ariadne::register_data_generator(app, "where", [runs](cvc::ariadne::DataDecode &d) {
+    ++*runs;
+    d.out("base").value(d.spec.base);
+    d.out("sandbox").value(d.spec.sandbox);
+    return std::vector<cvc::archive::file>();
+  });
+  auto store = DataStore::of(app);
+  const auto request = [](const std::string &name, const std::string &base,
+                          const std::string &sandbox) {
+    DataSpec s;
+    s.name = name;
+    s.generate = "where";
+    s.params = R"({"terrain_file": "hills.raw"})";
+    s.base = base;
+    s.sandbox = sandbox;
+    return s;
+  };
+  const auto out = [&](const std::string &name, const char *item) {
+    cvc::state *n =
+        cvc::state::instance(app).findThroughLinks("data." + name + "." + std::string(item));
+    return n ? n->value() : std::string("(none)");
+  };
+  const std::string one = store->bind("", request("one", "/docs/one", ""));
+  const std::string two = store->bind("", request("two", "/docs/two", ""));
+  const std::string boxed = store->bind("", request("boxed", "/docs/one", "mount:a"));
+  const std::string other = store->bind("", request("other", "/docs/one", "mount:b"));
+  EXPECT_NE(one, two) << "two directories";
+  EXPECT_NE(one, boxed) << "a sandboxed caller and a local one";
+  EXPECT_NE(boxed, other) << "two sandboxes";
+  for (const char *name : {"one", "two", "boxed", "other"})
+    ASSERT_TRUE(store->wait(std::string("data.") + name, 30))
+        << name << ": "
+        << cvc::state::instance(app)("data." + std::string(name) + ".error").value();
+  EXPECT_EQ(out("one", "base"), "/docs/one");
+  EXPECT_EQ(out("two", "base"), "/docs/two");
+  EXPECT_EQ(out("one", "sandbox"), "");
+  EXPECT_EQ(out("boxed", "sandbox"), "mount:a");
+  EXPECT_EQ(out("other", "sandbox"), "mount:b");
+  // The same request from the same directory: the same dataset, made once.
+  EXPECT_EQ(store->bind("", request("again", "/docs/one", "")), one);
+  EXPECT_EQ(store->bind("", request("boxed_again", "/docs/one", "mount:a")), boxed);
+  EXPECT_EQ(runs->load(), 4);
+}
+
 // A load running is what a host's settle waits for besides its requests (AppRuntime::idle;
 // ARIADNE_SHELL.md SH15): a snapshot shows the dataset an opened document started, loaded.
 TEST(AriadneData, AHostIsNotIdleWhileALoadRuns) {
