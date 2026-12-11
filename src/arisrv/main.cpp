@@ -57,6 +57,7 @@
 #include <cvc/ariadne/conference/room_rules.h>      // the world's rules (write_room_rules)
 #include <cvc/ariadne/conference/room_rungs.h>      // each viewer's video rung, adapted to its link
 #include <cvc/ariadne/conference/room_scene.h>      // the room's world (write_room_world)
+#include <cvc/ariadne/conference/room_streams.h>    // the stream hooks' tag and handle (X8c)
 #include <cvc/ariadne/conference/room_wakes.h>      // room_wake_relay (its water's wakes, C6)
 #include <cvc/ariadne/conference/room_write_gate.h> // bound writes: a client writes only itself
 #include <cvc/ariadne/holon.h>                      // server-authoritative avatar holon (H1)
@@ -1359,6 +1360,115 @@ int main(int argc, char **argv) {
       return cvc::relay_stream_code::none;
     });
   }
+#ifdef CVC_ARIADNE_PYTHON
+  // The program's say on streams (RELAY_STREAMS.md §3, X8c). @stream_admit decides each open the
+  // roster let through: the table asks it with its lock let go, and the open waits in the table
+  // for the script thread's answer, which may cap the stream's rate. One unanswered a second past
+  // --auth-timeout is refused. @stream_closed hears each stream's end. Without the hooks the
+  // roster decides, as in stock arisrv. The answers hold the table weakly: one that comes after
+  // the relay has gone is dropped.
+  if (streams && scriptThread.joinable()) {
+    namespace se = cvc::state_exec;
+    cvc::relay_stream_limits lim = streams->limits();
+    lim.admit_timeout =
+        std::chrono::milliseconds(static_cast<long long>(authTimeout * 1000) + 1000);
+    streams->set_limits(lim);
+    const std::weak_ptr<cvc::relay_streams> table = streams;
+    // The answers the script thread owes, by the table's ticket, so a ticket the table gives up on
+    // (out of time, or its opener closed it or went) lets go of its wait.
+    struct admit_waits {
+      std::mutex mu;
+      std::map<std::uint64_t, std::uint64_t> ids; // ticket -> the ServerLink wait's id
+    };
+    const auto waits = std::make_shared<admit_waits>();
+    streams->set_host_admit(
+        [&scriptLink, table, waits](std::uint64_t ticket, const cvc::relay_stream_request &r) {
+          const std::shared_ptr<cvc::relay_streams> t = table.lock();
+          if (!t)
+            return;
+          cvc::relay_stream_verdict v;
+          if (!scriptLink.admits_streams()) {
+            t->answer_admit(ticket, v);
+            return;
+          }
+          if (scriptLink.finished() || scriptLink.closed()) {
+            v.code = cvc::relay_stream_code::refused;
+            v.reason = "the relay's Python program has stopped";
+            t->answer_admit(ticket, v);
+            return;
+          }
+          std::string meta, tag;
+          if (r.meta)
+            cvc::ariadne::conference::parse_stream_meta(*r.meta, meta, tag);
+          const std::uint64_t id = scriptLink.await_answer(
+              [table, waits, ticket](bool ok, const se::value_t &value, const std::string &error) {
+                {
+                  std::lock_guard<std::mutex> lk(waits->mu);
+                  waits->ids.erase(ticket);
+                }
+                const std::shared_ptr<cvc::relay_streams> t = table.lock();
+                if (!t)
+                  return;
+                // [admit, rate, reason] (_arihost.stream_verdict), or the program's end.
+                cvc::relay_stream_verdict v;
+                const se::list_ptr *l = std::get_if<se::list_ptr>(&value.v);
+                if (!ok || !l || !*l || (*l)->size() != 3) {
+                  v.code = cvc::relay_stream_code::refused;
+                  v.reason = ok ? "the relay's program could not judge it" : error;
+                } else {
+                  const bool *admit = std::get_if<bool>(&(**l)[0].v);
+                  const std::int64_t *rate = std::get_if<std::int64_t>(&(**l)[1].v);
+                  const std::string *why = std::get_if<std::string>(&(**l)[2].v);
+                  if (!admit || !*admit) {
+                    v.code = cvc::relay_stream_code::refused;
+                    v.reason = why && !why->empty() ? *why : "the relay's program refused it";
+                  } else if (rate && *rate > 0) {
+                    v.rate = static_cast<std::uint64_t>(*rate);
+                  }
+                }
+                t->answer_admit(ticket, v);
+              });
+          {
+            std::lock_guard<std::mutex> lk(waits->mu);
+            waits->ids[ticket] = id;
+          }
+          scriptLink.post(cvc::ariadne::python::ServerLink::Event{
+              "stream_admit", id,
+              se::make_list({se::value_t(r.from_principal), se::value_t(r.from_pid),
+                             se::value_t(r.to_pid), se::value_t(std::move(tag))})});
+          // The program may have ended since the check above: its close() answered the waits it
+          // found, and this one, made after, would wait for nothing. (answer() is once: a wait
+          // close() took answers nothing here.)
+          if (scriptLink.closed()) {
+            scriptLink.answer(id, false, se::value_t(), "the relay's Python program has stopped");
+            std::lock_guard<std::mutex> lk(waits->mu);
+            waits->ids.erase(ticket);
+          }
+        },
+        [&scriptLink, waits](std::uint64_t ticket) {
+          std::uint64_t id = 0;
+          {
+            std::lock_guard<std::mutex> lk(waits->mu);
+            const auto it = waits->ids.find(ticket);
+            if (it == waits->ids.end())
+              return;
+            id = it->second;
+            waits->ids.erase(it);
+          }
+          scriptLink.forget(id); // its answer, when it comes, is dropped
+        });
+    streams->set_on_closed([&scriptLink](const cvc::relay_stream_closed &c) {
+      if (!scriptLink.hears_stream_closes() || scriptLink.finished())
+        return;
+      scriptLink.post(cvc::ariadne::python::ServerLink::Event{
+          "stream_closed", 0,
+          se::make_list({se::value_t(cvc::ariadne::conference::stream_handle(c.stream_id)),
+                         se::value_t(c.from_pid), se::value_t(c.to_pid),
+                         se::value_t(std::to_string(c.bytes)),
+                         se::value_t(std::string(cvc::relay_stream_code_name(c.code)))})});
+    });
+  }
+#endif
 
   // Room-tree (state) plane: serve + RELAY (forward frames between clients). The shard ingests the
   // room tree into app.root() so the media relay below can watch it.
