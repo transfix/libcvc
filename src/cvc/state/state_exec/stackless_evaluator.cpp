@@ -332,20 +332,33 @@ value_t loop_body(std::span<const value_t> args, std::size_t first) {
 }
 
 // RAII: while alive, the native call a step applies may leave deep-data work behind
-// (run_data_job), in the step's data scope.
+// (run_data_job), in the step's data scope, and sees the environment of the frame it is called
+// from as exec_context::call_env (null: none), where state-data-get finds classes (DI-1).
 struct native_call_scope {
-  explicit native_call_scope(detail::data_step_scope *data) : data(data) {
+  native_call_scope(exec_context &cx, detail::data_step_scope *data, const environment_ptr *env)
+      : cx(cx), data(data), outer_env(cx.call_env) {
+    cx.call_env = env;
     if (data)
       data->allow_defer(true);
   }
   ~native_call_scope() {
+    cx.call_env = outer_env;
     if (data)
       data->allow_defer(false);
   }
   native_call_scope(const native_call_scope &) = delete;
   native_call_scope &operator=(const native_call_scope &) = delete;
+  exec_context &cx;
   detail::data_step_scope *data;
+  const environment_ptr *outer_env;
 };
+
+// The environment of the frame `work` waits on (stack[base - 1]), for the native calls its job
+// makes, or null when it waits on none.
+const environment_ptr *waiting_env(evaluator_state &state, const pending_data_work &work) {
+  return work.base > 0 && work.base <= state.stack.size() ? &state.stack[work.base - 1].env
+                                                          : nullptr;
+}
 
 // New innermost deep-data work, waiting on stack[base - 1].
 std::shared_ptr<pending_data_work>
@@ -847,7 +860,7 @@ bool stackless_evaluator::step_data(evaluator_state &state) {
     await_slot parked(cx);
     state.native_site = "native"; // a function the job called: no call site at hand (S2a.7)
     {
-      native_call_scope scope(data);
+      native_call_scope scope(cx, data, waiting_env(state, *work));
       value = (*fn)(call_args(call->args, &cx));
     }
     if (parked.request) {
@@ -889,7 +902,7 @@ bool stackless_evaluator::step_data(evaluator_state &state) {
     return false;
   }
   if (work->then) {
-    native_call_scope call(data); // `then` may end in another job, or park
+    native_call_scope call(cx, data, waiting_env(state, *work)); // may end in a job, or park
     await_slot parked(cx);
     state.native_site = "native"; // the job's native call finishing (S2a.7)
     result = work->then(std::move(result));
@@ -1659,7 +1672,7 @@ void stackless_evaluator::apply_native(evaluator_state &state, eval_frame &frame
   value_t result;
   await_slot parked(cx);
   {
-    native_call_scope call(data);
+    native_call_scope call(cx, data, &frame.env);
     result = fn(call_args(args, &cx));
   }
   if (parked.request) {

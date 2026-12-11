@@ -785,12 +785,26 @@ clone:
   cannot store a closure (nested in a list)". The kinds are `closure`, `native function`,
   `generator`, `future` (a future's dict or its `async_call` handle), `lock form` (`with-lock`'s
   form, which holds its context's raw pointer), `lock wait` (a lock wait's handle), and `object
-  instance` (S0-Q4). An object instance is known by its shape, the one `defclass` and
-  `make_exception` build: a dict whose first key is `__class__`, holding a dict whose first key
-  is `__name__` and which is not a built-in class. Any other dict is data, a `__class__` key or
-  not; plain data of exactly that shape (parsed JSON `{"__class__": {"__name__": "P"}}`) is
-  refused too. An environment is reachable only through a closure or generator, so it needs no
-  kind of its own. This replaced `state-data-set`'s check of a top-level callable.
+  instance` (S0-Q4) in this mode. An object instance is known by its shape, the one `defclass`
+  and `make_exception` build: a dict whose first key is `__class__`, holding a dict whose first
+  key is `__name__` and which is not a built-in class. Any other dict is data, a `__class__` key
+  or not. An environment is reachable only through a closure or generator, so it needs no kind of
+  its own. This replaced `state-data-set`'s check of a top-level callable.
+- `state-data-set` copies in a mode of its own, `copy_mode::store` (DI-3): the isolating copy,
+  except that an object instance is stored by its class's names. Its fields are copied, and its
+  `__class__` becomes a class dict of names only (`{"__name__": "P", "__super__": {...}}` down
+  the chain, ending at the root or at a shared built-in class), one per class per stored value;
+  methods, natives and class-level fields are left behind. A class whose name is not a string,
+  whose `__super__` is a dict that is not a class, or whose chain loops, is still refused as an
+  object instance. `spawn-isolated`'s `args` keep
+  `copy_mode::isolate`, which refuses instances (DI-7). `state-data-get` reads with
+  `make_read_copy_job` (DI-1..DI-6): the share-mode copy, except that every instance it meets is
+  rebuilt with the reader's class of its most-derived name, looked up from the frame that calls
+  `state-data-get` (`exec_context::call_env`, which the stackless evaluator sets for each native
+  call), if that class's chain of names is the stored one, and otherwise becomes a plain dict whose
+  `__class__` is the chain of names as a list of strings. No constructor or `init` runs. The
+  lookup runs in the reader's own steps, on its thread: a process with data work in flight cannot
+  move (S3-Q7).
 - The copy runs as a sliced data job, charged to the process that makes it, as async arguments
   are (3.7). A refusal in any slice throws before anything is written. The memo of the lists and
   dicts already copied holds each source until the copy ends, in both modes, so a list another
@@ -800,7 +814,7 @@ clone:
 
 | Crossing | What happens | Stage |
 |---|---|---|
-| `state-data-set` | stores an isolating copy; `state-data-get` keeps its copy on the way out (`intrinsic_state_data_get`, a share-mode copy) | 0 (built) |
+| `state-data-set` | stores an isolating copy, an object instance by its class's names (DI-3); `state-data-get` keeps its copy on the way out (`intrinsic_state_data_get`, a share-mode copy that rebuilds each instance with the reader's class, DI-1..DI-6) | 0 (built); instances: the data-channel item (built) |
 | A host `post_message` to another group | the host hands the value over (moved in); the router makes an isolating copy for each extra receiving group | 1-2 |
 | A cross-group `msg-send` | the payload is a string or bytes (`as_string_or_bytes`, `intrinsics.cpp:966`); each receiving group gets a fresh 4-entry envelope | 2 |
 | `execute(value_t)` into a group | `exec_group::execute` copies the AST's lists and dicts, keeping their sharing, since `quote` returns the AST's own node; it copies always, as the caller's reference is always there (4.12). `async_scheduler::execute` is unchanged. Scripts are read inside their process already | 1a (built) |
@@ -821,13 +835,17 @@ with the natives inside, which capture an `intrinsics_context` (B11, B31).
   comment).
 - A nested closure in stored data was a hole, not a feature.
 - Closures are refused, not copied (Q3).
-- **Object instances** are refused for the same reason (S0-Q4): a user class's methods are
+- **Object instances** were refused for the same reason (S0-Q4): a user class's methods are
   closures over the environment `defclass` ran in, so an instance carries the writer's live
   environment inside its class dict. With two pycvc `Exec`s on one app, B could read A's stored
   instance and call its methods against A's environment, with no state write, emit or watch.
   Sharing a class dict needs a read-only dict whose methods hold nothing mutable, as the built-in
-  classes are (5 item 1); a user class is neither. Rebuilding an instance by its class's name on
-  read is a roadmap item (`docs/roadmap/STATE_EXEC_ROADMAP.md`, "Planned").
+  classes are (5 item 1); a user class is neither. So no class dict crosses: since the
+  data-channel roadmap item (DI-1..DI-7, 2026-12-06) `state-data-set` stores an instance as its
+  fields and its class's chain of names, and `state-data-get` rebuilds it with the reader's own
+  class of that name, so the methods that run are the reader's, in the reader's environment
+  (`docs/STATE_EXEC_DEVELOPER_GUIDE.md`, "The data channel"). `spawn-isolated`'s `args` still
+  refuse an instance.
 
 **The isolation walk** (Stage 3, built in S3a, S3-Q2; `check_isolated`, under "The isolation
 walk" in `heap.h`, whose comment is its contract). It asks whether a set of processes, taken
@@ -4483,14 +4501,16 @@ Each item says when it applies. "Always" items land whether or not a host enable
      refused). An ordinary `data_object` is shared.
    - Refused at any depth, with `runtime_error` (the DSL's `RuntimeError`) "state-data-set: cannot
      store a `kind`" ("an" before a vowel), plus " (nested in a list)" or " (nested in a dict)":
-     a closure, native function, generator, future, lock form or lock wait, and an object
-     instance, an instance of a user class (S0-Q4: its methods hold the writer's live
-     environment). An instance is known by its shape: a dict whose first key is `__class__`,
-     holding a dict whose first key is `__name__` and which is not a built-in class. Before, only
-     a top-level callable was refused. A refused value leaves the node as it was.
-   - Any other dict is data, `__class__` key or not. Plain data of exactly an instance's shape is
-     refused, though: `(json-parse "{\"__class__\": {\"__name__\": \"P\"}}")` cannot be
-     stored.
+     a closure, native function, generator, future, lock form or lock wait. Before, only a
+     top-level callable was refused. A refused value leaves the node as it was.
+   - An object instance, an instance of a user class, was refused too (S0-Q4: its methods hold
+     the writer's live environment). Since the data-channel roadmap item (DI-1..DI-7) it is
+     stored as its fields and its class's chain of names, and `state-data-get` rebuilds it with
+     the reader's class of that name, or gives a plain dict (4.3). An instance is known by its
+     shape: a dict whose first key is `__class__`, holding a dict whose first key is `__name__`
+     and which is not a built-in class. Any other dict is data, `__class__` key or not; plain
+     data of exactly an instance's shape (`(json-parse "{\"__class__\": {\"__name__\":
+     \"P\"}}")`) is stored as an instance of `P`.
    - A built-in exception's instance is copied, its class dict shared (item 1), so an exception
      read back with `state-data-get` can be stored again. So can one restored from a snapshot and
      one that passed through Python (a Python function's return value, alone or in a list, and
@@ -4501,9 +4521,9 @@ Each item says when it applies. "Always" items land whether or not a host enable
      class dicts too: a read-back exception's `__class__` is the shared read-only class, so
      `set-attr` on it raises `TypeError` (it changed a private copy before), and the copy costs
      fewer data nodes.
-   - A built-in exception that holds an instance is refused too: one whose `cause`, set
-     automatically, is a user-class exception gives "state-data-set: cannot store an object
-     instance (nested in a dict)". A program stores the fields it needs instead.
+   - A built-in exception that holds an instance (one whose `cause`, set automatically, is a
+     user-class exception) was refused too ("state-data-set: cannot store an object instance
+     (nested in a dict)"); it is stored now, its cause by its class's names (DI-7).
    - The copy is deep-data work charged to the writer: `data_nodes` grows by one per element, with
      a deadline check per element. With `data.step_nodes` 0 (the bare schedulers' default) it adds
      no step. On the hosts (`data.step_nodes` 1024: the app's scheduler, pycvc's `Exec`, Ariadne)
@@ -6089,6 +6109,8 @@ Stage 0's plan added six decisions, which the user approved on 2026-11-01:
 - **S0-Q4.** `state-data-set` refuses user-class instances and the internal objects (`with-lock`'s
   form, a lock wait, an async call) at any depth; built-in exception instances are stored with
   their class dict shared (4.3, 5 item 2). Rebuilding an instance by class name is a roadmap item.
+  (Superseded for instances on 2026-12-06: the data-channel item stores an instance by its
+  class's names and rebuilds it with the reader's class, DI-1..DI-7, approved as recommended.)
 - **S0-Q5.** pycvc's raw scheduler mutators are the pump thread's; only `stop()` is made safe
   from any thread (4.12).
 - **S0-Q6.** No foreign-future `RuntimeError` in Stage 0; it comes with Stage 1's per-group host
