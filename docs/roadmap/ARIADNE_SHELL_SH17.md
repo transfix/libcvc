@@ -2044,6 +2044,11 @@ covers a post from the host and a send from one of the shell's programs.
     decode route, as `bind_mount_data` does for a slot that started in its own process.
   - Before that, in the sent phase, per-replica work keyed by `slot.replica` in `pump_sandboxes`
     does not reach the move's replica. Work added to `feed_replica` does.
+  - SH17d-3a's `SandboxBuffers` (#1794) is not attached to a process yet, so nothing is on offer
+    while an application moves. Once it is, the new process's buffers belong to the move as its
+    replica does: made when `try_move` opens the replica, the slot's in `finish_move`, and
+    stopped with the process by `roll_back_move` and `restart_move`. The move's own parts are
+    control messages, not chunk requests, so they do not count against what is on offer.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 
