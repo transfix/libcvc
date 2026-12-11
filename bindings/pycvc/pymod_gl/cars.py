@@ -21,16 +21,18 @@ this module is everything under it:
   spawn points. Your controller runs on it unchanged; ``--gym DOC`` runs the template on it.
 - :class:`HostCars`: the same cars in the world a host's own document runs, so a drawn host shows
   them as the document draws its world: your ``(steer, accel)`` as each car's intent, nav@1
-  otherwise (``pycvc.WorldEntities``). ``--world-doc DOC`` runs the template on it: DOC is the
-  host's document, drawn as it draws its world and vehicles (headless, the world steps a tick per
-  frame, lockstep).
+  otherwise (``pycvc.WorldEntities``). The template runs on it (OW7k, ARIADNE_WORLDS.md §18.11):
+  ``cars.ari`` carries its worlds as its scene's and its cars as its ``world: vehicles:``, and
+  ``--world-doc DOC`` runs the template on another document's world (headless, the world steps a
+  tick per frame, lockstep).
 - :class:`CophControl`: CoPH's fleet as a controller for any of these cars, from their state
-  (``--controller coph`` on :class:`GymCars` and :class:`HostCars`).
+  (``--controller coph``).
 - :class:`CarsState`: what a controller reads each tick, as numpy arrays (SI units).
 - :func:`rollout`: a controller's own predicted paths, on nav's bicycle.
 - :func:`local_raster`: the occupancy and signed distance around a car, heading up.
 - :class:`CarsLog`: every tick's state and command, the rasters and the settings, to .npz or .csv.
-- :func:`run`: the Ariadne host the template calls (panels, sliders, callbacks, headless).
+- :func:`run`: the Ariadne host the template calls (panels, sliders, callbacks, headless), its
+  cars a :class:`HostCars` in its document's world (or a :class:`GymCars` with ``--gym``).
 
 A host of your own reuses the rest: the panels as units (``cars_panels.ari``, imported by
 ``cvc://`` with :data:`COMPONENTS` as a component path), the flags and settings
@@ -39,10 +41,12 @@ a state from cars stepped some other way (:func:`state_from`), the pictures and 
 (:func:`raster_arrays`, :func:`raster_pictures`, :func:`plot_coefficients`) and the end of a run
 (:func:`save_log`, :func:`exit_code`). docs/CARS.md, "Your own host".
 
-Every navigator, vehicle and plant setting is a state-tree node the document can set in its
-``init:``, bind to a slider, or that Python sets: libcvc's own keys, ``<prefix>.nav.*`` and
-``<prefix>.nav.vehicle.*`` (``sim_world::pull``) and ``<prefix>.nav_plant.*`` (``plant_host``:
-``vehicle`` switches the plant live). :func:`settings` lists them with their units and ranges.
+Every navigator and vehicle setting is a state-tree node the document can set in its ``init:``,
+bind to a slider, or that Python sets: libcvc's own keys, ``<prefix>.nav.*`` and
+``<prefix>.nav.vehicle.*`` (``sim_world::pull``, which the world's navigators run before each
+tick), and ``<prefix>.nav_plant.*`` for :class:`Cars`' plants (``plant_host``);
+``nav_plant.vehicle`` names the cars' plant. :func:`settings` lists them with their units and
+ranges.
 """
 
 from __future__ import annotations
@@ -1100,6 +1104,52 @@ class GymCars:
         )  # fmt: skip
 
 
+def _grid_height(g):
+    """A sampler of a world grid's height ((rows, cols), row 0 at min_y) at its nearest cell, as
+    :attr:`World.height` takes one; None without heights."""
+    h = g.get("height")
+    if h is None or np.asarray(h).size == 0:
+        return None
+    h = np.asarray(h, float)
+    rows, cols = h.shape
+    mnx, mny, mxx, mxy = g["bounds"]
+    cx = (mxx - mnx) / max(1, cols - 1)
+    cy = (mxy - mny) / max(1, rows - 1)
+
+    def height(x, y):
+        c = min(max(int(round((x - mnx) / cx)), 0), cols - 1)
+        r = min(max(int(round((y - mny) / cy)), 0), rows - 1)
+        return float(h[r, c])
+
+    return height
+
+
+def host_vehicles(spec, n, archetypes) -> list[tuple[str, str]]:
+    """Each of ``n`` cars' (archetype, plant) in a world document whose archetypes are
+    ``archetypes`` (names), from ``spec``: an archetype's name (its own plant), or one of
+    ``pycvc.plant_host``'s names as :class:`Cars` takes them, over the archetypes of the same
+    names: ``kinematic`` (nav's bicycle, a Humvee's body), ``humvee``, ``roboracer`` or a comma
+    list of them (Jolt vehicles, cycled over the cars), ``dynamic[:presets]`` and
+    ``dynamic4w[:presets]`` (the dynamic plants; a Humvee without presets). None or "": the
+    document's first archetype, its own plant. ("", "") for a car with no such archetype."""
+    names = [a for a in archetypes if a]
+    spec = str(spec or "").strip()
+    if not spec:
+        return [(names[0] if names else "", "")] * n
+    if spec in names:
+        return [(spec, "")] * n
+    plant, _, presets = spec.partition(":")
+    if plant in ("dynamic", "dynamic4w", "kinematic"):
+        wanted = [p.strip() for p in presets.split(",") if p.strip()] or ["humvee"]
+    else:
+        plant, wanted = "jolt", [p.strip() for p in spec.split(",") if p.strip()]
+    out = []
+    for k in range(n):
+        a = wanted[k % len(wanted)]
+        out.append((a, plant) if a in names else ("", ""))
+    return out
+
+
 class HostCars:
     """``n`` cars in the world the host's own document runs (its ``world: vehicles:``), so a drawn
     host shows them as it shows that world: the same interface as :class:`Cars` and
@@ -1107,17 +1157,32 @@ class HostCars:
     ``world``). The world steps on the host's clock with each frame, not with :meth:`step`:
     :meth:`step` hands each car's ``steer`` and ``accel`` to the world as its intent (a replace
     command, kept until the next call; a NaN leaves that car to nav@1), and
-    :meth:`step_navigator` clears them. ``vehicle`` names the archetype (None: the document's
-    first that allows nav@1). The rays are cast on the world's grid (:func:`ranges`).
+    :meth:`step_navigator` clears them.
+
+    ``vehicle`` names an archetype, or a plant as :class:`Cars` names them (:func:`host_vehicles`:
+    ``kinematic``, ``humvee,roboracer``, ``dynamic:roboracer``, ... over the archetypes of those
+    names); None, the document's first that allows nav@1. ``starts`` and ``goals`` ((n, 2) world
+    positions, the rear axle) place the cars and their goals, facing their goals; else free points
+    of the world's grid (``seed``). ``nav_weights`` is a ``.cvcnav`` policy for every car's nav@1
+    (held to ``sha256`` when given; "" the built-in net), ``collision_group`` puts them in one
+    (OW7i: arms in one world that do not meet). With ``prefix`` (the host's document prefix) the
+    world's navigators read the settings under ``<prefix>.nav`` before each tick
+    (``WorldEntities.set_nav_keys``), so the template's Settings apply live. The rays are the
+    world's (``WorldEntities.rays``, from each chassis's centre); with ``navigator`` each tick's
+    drive telemetry is :attr:`CarsState.nav`.
 
     The world runs in the host's local holon (OW7h, ARIADNE_WORLDS.md §18.11): each frame there,
     or between frames on a thread of its own (``Host(world_thread=True)``). Each call waits for it
     to reach the host's tick first, so a command lands at the tick the host has reached and a state
     is one tick's, whichever runs it."""
 
+    #: The drive telemetry :attr:`CarsState.nav` carries under the navigator, as :class:`Cars`'.
+    NAV_KEYS = ("alpha", "beta", "gamma", "lam_soft", "lam_hard", "potential", "clearance",
+                "curvature", "v_risk", "mu")  # fmt: skip
+
     def __init__(self, host, n=6, vehicle=None, *, seed=0, navigator=False, rays=16,
-                 range_m=60.0):  # fmt: skip
-        _require()
+                 range_m=60.0, starts=None, goals=None, nav_weights="", sha256="",
+                 collision_group=0, prefix=None):  # fmt: skip
         self.host = host
         self.ents = host.entities
         if not self.ents.available():
@@ -1128,13 +1193,22 @@ class HostCars:
         self.rays = int(rays)
         self.range_m = float(range_m)
         self.ray_angles = np.linspace(-np.pi, np.pi, self.rays, endpoint=False)
-        self.archetype = str(vehicle or "")
+        self.vehicle = vehicle
+        self.nav_weights, self.sha256 = str(nav_weights or ""), str(sha256 or "")
+        self.collision_group = int(collision_group)
+        self.starts = None if starts is None else np.asarray(starts, float).reshape(self.n, 2)
+        self.goals0 = None if goals is None else np.asarray(goals, float).reshape(self.n, 2)
         self.ents.set_wander(False)
         g = self.ents.grid()
         if g is None:
             raise RuntimeError("the host's world has no grid yet (step a frame after load)")
         occ = np.ascontiguousarray(g["occupancy"], np.uint8)
-        self.world = World("host", occ, tuple(g["bounds"]), None, None, {"source": "host"})
+        kind = host.get("scene.world.source") or "host"
+        self.world = World(kind, occ, tuple(g["bounds"]), _grid_height(g), None,
+                           {"source": kind})  # fmt: skip
+        if prefix is not None:
+            self.ents.set_nav_keys(True, str(prefix))
+        self.ents.set_drive_telemetry(self.navigator)
         self.arrivals = 0
         self.ids = []
         self._spawn()
@@ -1145,19 +1219,30 @@ class HostCars:
         if wait is not None and not wait():
             raise RuntimeError("the host's world did not reach the host's tick in 10 s")
 
+    def _archetypes(self):
+        return [a for a in (self.host.get("vehicles.archetypes.names") or "").split("\n") if a]
+
     def _spawn(self):
         self._sync()
         for i in self.ids:
             self.ents.despawn(int(i))
         self.ids = []
+        names = self._archetypes()
+        plan = host_vehicles(self.vehicle, self.n, names)
+        if self.starts is not None:
+            gx = self.goals0 if self.goals0 is not None else self.starts + [1.0, 0.0]
+            yaw = np.degrees(np.arctan2(gx[:, 1] - self.starts[:, 1], gx[:, 0] - self.starts[:, 0]))
         for k in range(self.n):
-            i = self.ents.spawn(self.archetype, controller="nav@1") if self.archetype else 0
-            if not self.archetype:
-                for e in (self.host.get("vehicles.archetypes.names") or "").split("\n"):
-                    i = self.ents.spawn(e, controller="nav@1")
-                    if i:
-                        self.archetype = e
-                        break
+            archetype, plant = plan[k]
+            if not archetype:
+                raise RuntimeError(f"car {k}: the document has no archetype for '{self.vehicle}' "
+                                   f"(it has {', '.join(names) or 'none'})")  # fmt: skip
+            at = None
+            if self.starts is not None:
+                at = (float(self.starts[k, 0]), float(self.starts[k, 1]), float(yaw[k]))
+            i = self.ents.spawn(archetype, controller="nav@1", at=at, policy=self.nav_weights,
+                                sha256=self.sha256, collision_group=self.collision_group,
+                                plant=plant)  # fmt: skip
             if not i:
                 raise RuntimeError(f"car {k}: {self.ents.why()}")
             self.ids.append(int(i))
@@ -1165,25 +1250,39 @@ class HostCars:
         for k in ("length", "width", "wheelbase", "max_steer", "max_accel", "max_decel",
                   "max_speed"):  # fmt: skip
             setattr(self, k, np.array([d[k] for d in e], float))
-        self.driving = e[0]["plant"] if e else ""
+        #: Each car's archetype (its look: humvee, roboracer, ...).
+        self.preset = [d["archetype"] for d in e]
+        self.archetype = self.preset[0] if self.preset else ""
+        self.plants = [d["plant"] for d in e]
+        self.driving = ",".join(dict.fromkeys(self.plants))
         self.reach = max(3.0, 1.5 * float(np.max(self.length)))
         self.t, self.tick = 0.0, 0
         self.last_command = (np.zeros(self.n), np.zeros(self.n))
         self.collisions = np.zeros(self.n, int)
-        self.new_goals()
+        if self.goals0 is not None:
+            for k, i in enumerate(self.ids):
+                self.ents.set_goal(i, float(self.goals0[k, 0]), float(self.goals0[k, 1]))
+        else:
+            self.new_goals()
 
     def reset(self, seed=0) -> CarsState:
-        """The cars spawned again, at free points (or the world's spawn points), with new goals."""
+        """The cars spawned again, where they started (``starts``) or at new free points, with new
+        goals (or ``goals``)."""
         self.rng = np.random.default_rng(seed)
         self.arrivals = 0
         self._spawn()
         return self.state()
 
     def pull(self):
-        pass
+        """Nothing: the world's navigators read ``<prefix>.nav`` themselves (``prefix``)."""
 
     def publish(self):
-        pass
+        """Nothing: the world publishes its vehicles (``vehicles.*``, ``entities.*``)."""
+
+    def belief(self):
+        """The occupancy the first car's navigator plans on now ((rows, cols) uint8, the grid
+        under known, its belief under fog), or None."""
+        return self.ents.belief(self.plants[0]) if self.plants else None
 
     def _entries(self):
         by = {d["id"]: d for d in self.ents.list()}
@@ -1241,6 +1340,31 @@ class HostCars:
         self.tick += 1
         return s
 
+    def _ranges(self):
+        r = self.ents.rays(count=self.rays, range=self.range_m, ids=self.ids)
+        out = np.full((self.n, self.rays), self.range_m, float)
+        if r is not None:
+            at = {int(i): j for j, i in enumerate(np.asarray(r["id"]))}
+            for k, i in enumerate(self.ids):
+                if i in at:
+                    out[k] = np.asarray(r["ranges"][at[i]], float)
+        return out
+
+    def _nav(self):
+        if not self.navigator:
+            return {}
+        tel = self.ents.drive_telemetry()
+        if not tel or "id" not in tel:
+            return {}
+        at = {int(i): j for j, i in enumerate(np.asarray(tel["id"]))}
+        rows = [at.get(i, -1) for i in self.ids]
+        out = {}
+        for k in self.NAV_KEYS:
+            if k in tel:
+                v = np.asarray(tel[k], float)
+                out[k] = np.array([v[j] if j >= 0 else np.nan for j in rows], float)
+        return out
+
     def state(self) -> CarsState:
         self._sync()
         e = self._entries()
@@ -1252,19 +1376,18 @@ class HostCars:
         goal = np.array([[d["goal_x"], d["goal_y"]] for d in e], float).reshape(-1, 2)
         dist = np.hypot(goal[:, 0] - x, goal[:, 1] - y)
         self.t = float(self.host.get_float("sim.time", self.t) or self.t)
-        r = ranges(self.world, x, y, th, self.ray_angles, self.range_m)
         return CarsState(
             t=self.t, tick=self.tick, dt=DT, x=x, y=y, heading=th,
             speed=np.array([d["speed"] for d in e], float),
             steer=np.array([d["steer"] for d in e], float),
             vx=np.array([d["vx"] for d in e], float), vy=np.array([d["vy"] for d in e], float),
-            goal=goal, goal_dist=dist, reached=dist < self.reach, ranges=r,
+            goal=goal, goal_dist=dist, reached=dist < self.reach, ranges=self._ranges(),
             ray_angles=self.ray_angles, range_max=self.range_m,
             collided=np.array([d["collided"] for d in e], bool),
             length=self.length, width=self.width, wheelbase=self.wheelbase,
             max_steer=self.max_steer, max_accel=self.max_accel, max_decel=self.max_decel,
             max_speed=self.max_speed, reach=self.reach, driving=self.driving,
-            world=self.world.kind, nav={},
+            world=self.world.kind, nav=self._nav(),
         )  # fmt: skip
 
 
@@ -1637,8 +1760,8 @@ def _parse(argv, doc_default):
                         "(default: the car's length over a RoboRacer's)")  # fmt: skip
     p.add_argument("--nav-weights", default="", help="a .cvcnav policy for the navigator")
     p.add_argument("--nav-scale", type=float, default=SCALE,
-                   help="the navigator's normalized units per metre: the frame its policy was "
-                        "trained in (default 0.05)")  # fmt: skip
+                   help="unused: the world's navigators plan in nav's own frame (0.05 normalized "
+                        "units per metre), which a policy for them was trained in")  # fmt: skip
     p.add_argument("--seed", type=int, default=0, help="the starts and goals")
     p.add_argument("--gym", default=None, metavar="DOC",
                    help="drive the cars in a world document (pycvc.WorldGym, headless): its world, "
@@ -1717,7 +1840,9 @@ def run(controller, params: dict, *, cost=None, doc=None, argv=None) -> int:
             print("cars: --copy DIR", file=sys.stderr)
             return 2
         return copy_template(argv[k + 1], force="--force" in argv)
-    _require()
+    if pycvc is None or not hasattr(getattr(pycvc, "WorldEntities", None), "set_nav_keys"):
+        raise RuntimeError("pycvc_gl.cars needs pycvc with WorldEntities.set_nav_keys (libcvc "
+                           "after 4.0.16)")  # fmt: skip
     doc = doc or str(template_files()[1])
     args = _parse(argv, doc)
     from pycvc_gl.ariadne import Host
@@ -1735,8 +1860,9 @@ def run(controller, params: dict, *, cost=None, doc=None, argv=None) -> int:
     for k, v in PARAMS_DEFAULTS(params).items():
         if host.get(f"ctl.{k}") in (None, ""):
             host.set(f"ctl.{k}", v)
-    apply_settings(host, args, {"run.cars": args.cars, "nav_plant.vehicle": args.vehicle,
-                                "run.controller": args.controller})  # fmt: skip
+    overrides = apply_settings(host, args, {"run.cars": args.cars,
+                                            "nav_plant.vehicle": args.vehicle,
+                                            "run.controller": args.controller})  # fmt: skip
 
     drawn = host.mode != "headless"
     if args.gym and drawn:
@@ -1750,97 +1876,116 @@ def run(controller, params: dict, *, cost=None, doc=None, argv=None) -> int:
 
     def build(seed=None):
         n = max(1, host.get_int("run.cars", 6))
-        # CoPH on a world document's cars (not a sim_world): the fleet from their state.
-        st["coph"] = None
-        if host.get("run.controller", "yours") == "coph" and (args.world_doc or args.gym):
-            st["coph"] = CophControl(args.coph_scale, seed=args.seed if seed is None else seed)
-        if args.world_doc:
-            # The host's own world: wait for its grid (a frame or a few), then spawn the cars in it.
-            nav = host.get("run.controller", "yours") == "navigator"
-            for _ in range(30):
-                if host.entities.available() and host.entities.grid() is not None:
-                    break
-                host.step(1.0 / 60.0)
-            if isinstance(st.get("cars"), HostCars):  # a rebuild: the old cars go first
-                for i in st["cars"].ids:
-                    host.entities.despawn(int(i))
-            cars = HostCars(host, n, args.vehicle, seed=args.seed if seed is None else seed,
-                            navigator=nav)  # fmt: skip
-            st.update(cars=cars, speed=[], gap=[], coef={}, world=cars.world)
-            if log is not None:
-                log.meta.update(world={"source": "host", "document": str(args.world_doc)}, cars=n,
-                                seed=args.seed if seed is None else seed,
-                                controller=host.get("run.controller", "yours") or "yours")  # fmt: skip
-            return
+        ctl = host.get("run.controller", "yours") or "yours"
+        seed = args.seed if seed is None else seed
+        # CoPH's fleet from the cars' state (CophControl), on either world.
+        st["coph"] = CophControl(args.coph_scale, seed=seed) if ctl == "coph" else None
+        nav = ctl == "navigator"
         if args.gym:
-            nav = host.get("run.controller", "yours") == "navigator"
-            cars = GymCars(args.gym, n, args.vehicle, seed=args.seed if seed is None else seed,
-                           navigator=nav)  # fmt: skip
+            cars = GymCars(args.gym, n, args.vehicle, seed=seed, navigator=nav)
             st.update(cars=cars, speed=[], gap=[], coef={}, world=cars.world)
             if log is not None:
                 log.meta.update(world={"source": "gym", "document": str(args.gym)}, cars=n,
-                                seed=args.seed if seed is None else seed,
-                                controller=host.get("run.controller", "yours") or "yours")  # fmt: skip
+                                seed=seed, controller=ctl)  # fmt: skip
             return
-        kind = host.get("run.world", "data") or "data"
-        try:
-            world = make_world(host, kind)
-        except Exception as e:  # noqa: BLE001 - say why, and fall back to a world that loads
-            host.set("stats.note", f"{kind} world: {e}")
-            print(f"cars: the {kind} world failed ({e}); flat ground instead", file=sys.stderr)
-            world = flat_world(4.84)
-        vehicle = host.get("nav_plant.vehicle", "humvee") or "humvee"
-        ctl = host.get("run.controller", "yours") or "yours"
-        nav = ctl == "navigator"
-        coph = {"froude": args.coph_scale, "seed": args.seed if seed is None else seed} \
-            if ctl == "coph" else None  # fmt: skip
-        cars = Cars(world, n, vehicle, seed=args.seed if seed is None else seed, navigator=nav,
-                    nav_weights=args.nav_weights, scale=args.nav_scale, app=host.app,
-                    prefix=pre, coph=coph)  # fmt: skip
-        st.update(cars=cars, speed=[], gap=[], coef={}, world=world)
-        show_world(host, world.kind, args.doc)
+        # The document's own world (the template's, or --world-doc's): its vehicles, drawn as it
+        # draws them, its navigators reading the Settings (nav.*) before each tick.
+        if isinstance(st.get("cars"), HostCars):  # a rebuild: the old cars go first
+            for i in st["cars"].ids:
+                host.entities.despawn(int(i))
+        vehicle = args.vehicle if args.world_doc else host.get("nav_plant.vehicle") or None
+        cars = HostCars(host, n, vehicle, seed=seed, navigator=nav, nav_weights=args.nav_weights,
+                        prefix=pre)  # fmt: skip
+        st.update(cars=cars, speed=[], gap=[], coef={}, world=cars.world, camera=None,
+                  tracks=[], own=True)  # fmt: skip
         if log is not None:
-            log.meta.update(
-                world=world.info,
-                cars=n,
-                seed=args.seed if seed is None else seed,
-                controller=ctl,
-                nav_weights=args.nav_weights,
-                nav_scale=args.nav_scale,
-            )
-            if coph is not None:
-                log.meta["coph_froude"] = coph["froude"] or cars.coph_froude()
-        if drawn:
-            draw_world(host, st)
-            draw_cars(host, st)
+            world = {"source": cars.world.kind, "document": str(args.world_doc or args.doc),
+                     "bounds": [float(v) for v in cars.world.bounds]}
+            if cars.world.kind == "generated":  # the generator's settings it was made from
+                world["params"] = {k: host.get(f"world.{k}") for k in WORLD_KEYS
+                                   if host.get(f"world.{k}") not in (None, "")}  # fmt: skip
+            if cars.world.kind == "data":
+                world["uri"] = host.get("run.uri") or ""
+            log.meta.update(world=world, cars=n, seed=seed, controller=ctl,
+                            nav_weights=args.nav_weights, vehicle=vehicle or "",
+                            plant=cars.driving)  # fmt: skip
+            if st["coph"] is not None:
+                log.meta["coph_froude"] = args.coph_scale
+
+    def world_rev():
+        return host.get("scene.world.rev") or ""
+
+    def world_ready(rev0=None):
+        """The document's world is up (its grid made), and not the one at rev0 (a switch)."""
+        return (host.get("scene.world.ready") == "1" and (rev0 is None or world_rev() != rev0)
+                and host.entities.available() and host.entities.grid() is not None)  # fmt: skip
+
+    def switch_world(kind=None, request=None):
+        """Switch the template's world to ``kind`` (run.world: data, generated, flat) or ask its
+        generated world for ``request``; the cars are spawned again once it is up."""
+        if args.world_doc or args.gym:
+            return
+        rev0 = world_rev()
+        if kind is not None and host.get("scene.world.source") != kind:
+            host.set("scene.world.source", kind)
+        elif request is None and kind is not None:
+            return  # already on it
+        if request is not None:
+            host.set("world.request", request)  # the scene's generated_world node makes it anew
+        st["pending"] = rev0
 
     def regenerate():
         if (host.get("run.world") or "data") != "generated":
-            host.set("run.world", "generated")  # the watch rebuilds
+            host.set("run.world", "generated")  # the watch switches to it
         else:
-            build()
-        if drawn:
-            host.set("world.request", "regenerate")  # the scene's generated_world node redraws it
+            switch_world(request="regenerate")
+
+    def load_world():
+        load_data_world(host, host.get("run.uri", AUSTIN), host.get("run.data_path", ""))
+        if host.get("run.world") != "data":
+            host.set("run.world", "data")
+        else:
+            st["pending"] = world_rev()
 
     host.on("new_goals", lambda: st["cars"].new_goals())
     host.on("reset", lambda: build(int(np.random.default_rng().integers(1 << 30))))
     host.on("regenerate_world", regenerate)
-    host.on(
-        "load_world",
-        lambda: (
-            load_data_world(host, host.get("run.uri", AUSTIN), host.get("run.data_path", "")),
-            host.set("run.world", "data") if host.get("run.world") != "data" else build(),
-        ),
-    )
+    host.on("load_world", load_world)
+
+    @host.watch("run.world")
+    def _world(v):
+        if st["cars"] is not None:
+            switch_world(str(v or "data"))
 
     @host.watch("run.cars")
-    @host.watch("run.world")
     @host.watch("run.controller")
+    @host.watch("nav_plant.vehicle")
     def _rebuild(_v):
-        if st["cars"] is not None:
+        if st["cars"] is not None and st.get("pending") is None:
             build()
 
     try:
+        rev0 = None
+        if not args.world_doc and not args.gym:
+            # The template's world: run.world's, made from the world.* keys as the run set them
+            # (the generated_world node read the document's at load; an edit waits for a request).
+            want = host.get("run.world") or "data"
+            regen = want == "generated" and any(k.startswith("world.") for k in overrides)
+            if host.get("scene.world.source") != want or regen:
+                rev0 = world_rev()
+            host.set("scene.world.source", want)
+            if regen:
+                host.set("world.request", "regenerate")
+        if not args.gym:
+            # Wait for the document's world (Austin comes from cvcpkg.org on its first run).
+            import time
+
+            t0 = time.monotonic()
+            while not world_ready(rev0) and time.monotonic() - t0 < 180.0:
+                host.step(1.0 / 60.0)
+            if not world_ready(rev0):
+                why = host.get("scene.world.status") or "no status"
+                raise RuntimeError(f"the document's world did not come up in 180 s ({why})")
         build()
     except Exception as e:  # noqa: BLE001
         print(f"cars: {e}", file=sys.stderr)
@@ -1852,7 +1997,7 @@ def run(controller, params: dict, *, cost=None, doc=None, argv=None) -> int:
     # catching up at most CATCHUP s of world time a frame. Headless and captured runs (--frames)
     # step lockstep, run.ticks ticks a frame, so their logs do not depend on the machine's pace.
     clock = follower = None
-    if drawn and not args.frames and pycvc is not None and hasattr(pycvc, "clock_follower"):
+    if args.gym and drawn and not args.frames and hasattr(pycvc, "clock_follower"):
         clock = pycvc.world_clock(QUANTUM, 1.0, int(round(CATCHUP / QUANTUM)), 1, True)
         follower = pycvc.clock_follower.for_step(clock, DT)
 
@@ -1865,24 +2010,30 @@ def run(controller, params: dict, *, cost=None, doc=None, argv=None) -> int:
 
     @host.on_frame
     def tick(dt):
+        if st.get("pending") is not None:  # the world is switching: the cars wait for it
+            if not world_ready(st["pending"]):
+                return
+            st["pending"] = None
+            build()  # the old cars go, new ones spawn on it
         cars = st["cars"]
         try:
             cars.pull()
             if not host.get_bool("run.paused"):
                 p = {k: host.get_float(f"ctl.{k}", v) for k, v in PARAMS_DEFAULTS(params).items()}
-                # The host's world steps on its own clock with the frame: one command a frame.
-                # Headless, it steps a tick of world time for each, lockstep, as Cars steps.
-                for _ in range(1 if args.world_doc else ticks_due(dt)):
-                    if args.world_doc and not drawn and hasattr(host.runtime, "step_world"):
+                # The document's world steps on its own clock with the frame: one command a frame.
+                # Headless, it steps a tick of world time for each (run.ticks a frame), lockstep.
+                if args.gym:
+                    due = ticks_due(dt)
+                else:
+                    due = 1 if drawn else max(1, host.get_int("run.ticks", 1))
+                for _ in range(due):
+                    if not args.gym and not drawn and hasattr(host.runtime, "step_world"):
                         host.runtime.step_world(max(1, int(round(DT / QUANTUM))))
                     s = cars.state()
                     info = {}
                     if cars.navigator:
                         s = cars.step_navigator()
                         coeffs = s.nav
-                    elif getattr(cars, "coph", None) is not None:
-                        s = cars.step_coph()
-                        coeffs = cars.coph_coeffs()
                     elif st.get("coph") is not None:
                         r = st["coph"](s)
                         s = cars.step(r[0], r[1])
@@ -1907,9 +2058,7 @@ def run(controller, params: dict, *, cost=None, doc=None, argv=None) -> int:
             st["frame"] += 1
             if drawn or st["frame"] % 3 == 0:
                 show_rasters(host, cars, controller, cost, st, params)
-            if drawn and not args.world_doc:  # a world document draws its world and vehicles
-                if st["frame"] % 15 == 1:
-                    show_world(host, cars.world.kind, args.doc, city=False)
+            if drawn and not args.gym:  # the world draws its vehicles; the goals, paths here
                 update_scene(host, cars, st)
         except Exception as e:  # noqa: BLE001 - a broken controller ends the run with its reason
             import traceback
@@ -2083,9 +2232,11 @@ def humvee_model(host, length):
     return _HUMVEE["models"][key]
 
 
-def draw_cars(host, st):
+def draw_cars(host, st, own=True):
     """Each car: the Humvee's model for a Humvee (or nav's bicycle, which has a Humvee's body),
-    with a tag in the car's colour above it; a box its size for another preset. Its goal post."""
+    with a tag in the car's colour above it; a box its size for another preset. Its goal post.
+    Not ``own`` (a :class:`HostCars`' cars, which the document's world draws): the goal posts
+    alone."""
     cars = st["cars"]
     for name in st["nodes"]:
         if host.scene.hasGraphics(name):
@@ -2096,12 +2247,14 @@ def draw_cars(host, st):
     for i in range(cars.n):
         col = COLORS[i % len(COLORS)]
         preset = cars.preset[i] if i < len(getattr(cars, "preset", [])) else None
-        model = humvee_model(host, cars.length[i]) if preset in (None, "humvee") else None
-        if model is not None:
+        model = humvee_model(host, cars.length[i]) if own and preset in (None, "humvee") else None
+        if not own:
+            pass
+        elif model is not None:
             model.add(host.scene, f"car_{i}", col)
             host.lab.add_mesh(f"tag_{i}", *_box(-0.35, -0.35, 0.35, 0.35, 0.0, 0.5), color=col)
             st["nodes"].append(f"tag_{i}")
-        else:
+        else:  # noqa: PLR5501 - a box its size
             host.lab.add_mesh(
                 f"car_{i}", *_car_mesh(cars.length[i], cars.width[i], 0.4 * cars.length[i]),
                 color=col,
@@ -2110,8 +2263,9 @@ def draw_cars(host, st):
         host.lab.add_mesh(
             f"goal_{i}", *_box(-0.08 * u, -0.08 * u, 0.08 * u, 0.08 * u, 0, 2 * u), color=col
         )
-        st["nodes"] += [f"car_{i}", f"goal_{i}"]
+        st["nodes"] += [f"car_{i}", f"goal_{i}"] if own else [f"goal_{i}"]
     st["modeled"] = modeled
+    st["own"] = own
 
 
 def update_scene(host, cars, st):
@@ -2120,7 +2274,11 @@ def update_scene(host, cars, st):
 
     s, w = cars.state(), cars.world
     sampler = None if w.height is None else w.z
-    if (
+    own = not isinstance(cars, HostCars)  # a HostCars' cars are drawn by the document's world
+    if not own:
+        if len(st.get("tracks", [])) != s.n or st.get("own", True):
+            draw_cars(host, st, own=False)
+    elif (
         len(st.get("modeled", [])) != s.n
         or len(st.get("sized", [])) != s.n
         or st.get("sized") != list(cars.length)
@@ -2131,10 +2289,11 @@ def update_scene(host, cars, st):
         st["sized"] = list(cars.length)
     c = s.center
     for i in range(s.n):
-        host.scene.getGraphics(f"car_{i}").setTransform(
-            seat_transform(c[i, 0], c[i, 1], s.heading[i], sampler)
-        )
-        if st["modeled"][i]:
+        if own:
+            host.scene.getGraphics(f"car_{i}").setTransform(
+                seat_transform(c[i, 0], c[i, 1], s.heading[i], sampler)
+            )
+        if own and st["modeled"][i]:
             host.scene.getGraphics(f"tag_{i}").setTransform(
                 seat_transform(c[i, 0], c[i, 1], s.heading[i], sampler, lift=2.3)
             )
@@ -2184,7 +2343,12 @@ def rasters(cars, s, p, controller, cost, host, st, for_log=False):
     k = chosen(host, s.n)
     size = raster_size(host, np.max(cars.length))
     sim = getattr(cars, "sim", None)  # a GymCars has no navigator of its own to read
-    belief = np.asarray(pycvc.nav_sim_world_belief_occ(sim, 0)) if cars.navigator and sim else None
+    belief = None
+    if cars.navigator and sim:
+        belief = np.asarray(pycvc.nav_sim_world_belief_occ(sim, 0))
+    elif cars.navigator and hasattr(cars, "belief"):  # HostCars: its world's navigator
+        b = cars.belief()
+        belief = None if b is None else np.asarray(b)
     field = None
     if not cars.navigator and cost is not None:
         def field(X, Y):  # noqa: E306 - the controller's cost around car k
