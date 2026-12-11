@@ -1,10 +1,10 @@
 # Call rooms and end-to-end encrypted call media (CR1 to CR4)
 
-Status: AGREED (Joe, 2026-12-09). CR1 is built in transfix/libcvc#1805 (§2.6), and CR2's run-time
-links (§3.1) in #1807, both in review; CR2's media, CR3 and CR4 are not started. Asked for by
-sublevels' D21 (cy-pca/sublevels docs/CALLS.md §5.2, §5.3, §9 C2): private audio and video calls of
-up to 8 people, in nicotina alone or in a sublevels hub. TX.WTF rings the call and signs a call
-token for each member who accepts. An arisrv relay admits each token's holder into a call room,
+Status: AGREED (Joe, 2026-12-09). CR1 is built (transfix/libcvc#1805, merged 2026-12-11; §2.6).
+CR2's run-time links (§3.1) are in review in #1807; CR2's media, CR3 and CR4 are not started. Asked
+for by sublevels' D21 (cy-pca/sublevels docs/CALLS.md §5.2, §5.3, §9 C2): private audio and video
+calls of up to 8 people, in nicotina alone or in a sublevels hub. TX.WTF rings the call and signs a
+call token for each member who accepts. An arisrv relay admits each token's holder into a call room,
 routes media among that room's members only, and never sees the media, which is end-to-end
 encrypted. The TX.WTF half is cy-pca/txwtf docs/roadmap/CALLS_AND_GUESTS.md. The named sections
 below are the parts of libcvc this builds on, as they stand on master 87b564733, with X8b and X9a
@@ -239,7 +239,9 @@ section left open, as CR1 settled it:
   refused. `server.clients` and the `host.clients` mirror show `call`, `sub` and `guest`. The
   principal dict `{id: sub, name, roles: ["call"], call, guest}` is not put in arisrvx's
   principals, where it would replace a main-room principal of the same id; a call member makes no
-  `room-call` in CR1, so nothing reads it.
+  `room-call` in CR1, so nothing reads it. Nor do `@host.stream_admit` and `@host.stream_closed` see
+  a call room's byte streams: the tokens and the room decide them (§2.4), and their pids, kinds and
+  bytes are the call's. A program's say on a call would be a later `@host.call_admit`.
 - **The room's name** `call-<call>` is not a C identifier. The tree takes it; a document reads it by
   a string path. With `--call-keys`, `--room` may not be a `call-*` name.
 - **SIGHUP** is blocked, and taken by a thread that reloads the keys, only with `--call-keys`;
