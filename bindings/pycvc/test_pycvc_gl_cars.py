@@ -185,7 +185,7 @@ try:
     rows = open(log.save(os.path.join(TMP, "log.csv"))).read().splitlines()
     check(rows[0].startswith("tick,t,car,x,y") and len(rows) == 1 + 5 * 3, "the csv")
 
-    # 6. the template, headless
+    # 6. the template, headless: its cars are its own document's world's vehicles (HostCars, OW7k)
     out = os.path.join(TMP, "run.npz")
     rc = C.run(T.controller, T.PARAMS, cost=T.cost,
                argv=["--headless", "--frames", "40", "--world", "flat", "--log", out,
@@ -210,12 +210,14 @@ try:
                                              "--set", "world.half=150", "--set", "world.trees=0",
                                              "--set", "world.seed=9", "--log", out])  # fmt: skip
     meta = json.loads(str(np.load(out)["meta"]))
+    w = meta["world"]
     check(
         rc == 0
-        and meta["world"]["source"] == "generated"
-        and meta["world"]["seed"] == 9
-        and meta["world"]["half_m"] == 150.0,
-        "a generated world, its params logged",
+        and w["source"] == "generated"
+        and w["params"]["seed"] == "9"
+        and w["params"]["half"] == "150"
+        and abs(w["bounds"][2] - w["bounds"][0] - 300.0) < 20.0,
+        f"a generated world, its params logged ({w})",
     )
     out = os.path.join(TMP, "town.npz")
     rc = C.run(T.controller, T.PARAMS, argv=["--headless", "--frames", "10", "--uri",
