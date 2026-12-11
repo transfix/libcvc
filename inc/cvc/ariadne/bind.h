@@ -66,7 +66,9 @@ inline cvc::state *read_node(cvc::app &ctx, const std::string &path) {
 
 // The node a write (or seed) of the absolute bind `path` lands on, made when absent: under a
 // read-write hole the target's descendant, under a read-only hole the hole's own local child, so
-// the target is never scribbled (cvc::state::childThroughLinks).
+// the target is never scribbled (cvc::state::childThroughLinks). A read-write hole whose target is
+// a read-only one (a load:'s link to its document's read-only hole) throws read_only_error, as a
+// write on it does: the writes below swallow it, so the key keeps its value.
 inline cvc::state &write_node(cvc::app &ctx, const std::string &path) {
   return cvc::state::instance(ctx).childThroughLinks(path);
 }

@@ -140,10 +140,21 @@ void write_participant_device(cvc::app &app, const std::string &room, const std:
                               const std::string &tag);
 // "" when never written.
 std::string read_participant_device(cvc::app &app, const std::string &room, const std::string &pid);
-// A relay's device tags from its LINKS (state_transport::link_reports): each PRESENT participant's,
-// written from an accepted link that holds its pid at the inbound gate, carried a device id and
-// proved that device's key against its pin (state_link_report::device_verified). A present pid
-// whose holding link proved no key has its tag cleared, so a takeover does not keep the last one.
+// conf.rooms.<room>.participants.<pid>.device.key -- the device key that participant's link proved
+// (32 raw Ed25519 bytes, written in base64), RELAY-written beside its tag and under the same rule
+// (room_write_gate refuses a client's write). A stream's ends check each other's end-to-end
+// handshake against it (RELAY_STREAMS.md §2.2, X9). KEY "" (or not 32 bytes) clears it.
+constexpr std::size_t kDeviceKeyBytes = 32;
+void write_participant_device_key(cvc::app &app, const std::string &room, const std::string &pid,
+                                  const std::string &key);
+// The 32 raw bytes, or "" when none is published (or what is there is not a key).
+std::string read_participant_device_key(cvc::app &app, const std::string &room,
+                                        const std::string &pid);
+// A relay's device tags and keys from its LINKS (state_transport::link_reports): each PRESENT
+// participant's, written from an accepted link that holds its pid at the inbound gate, carried a
+// device id and proved that device's key against its pin (state_link_report::device_verified). A
+// present pid whose holding link proved no key has its tag and key cleared, so a takeover does not
+// keep the last ones.
 void write_link_devices(cvc::app &app, const std::string &room,
                         const std::vector<cvc::state_link_report> &links,
                         const std::set<std::string> &present);
