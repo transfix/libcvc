@@ -563,6 +563,7 @@ set(SOURCE_FILES
   state/state_write_policy.cpp
   state/state_inbound_gate.cpp
   state/relay_streams.cpp
+  state/relay_stream_e2ee.cpp
   state/state_identity.cpp
   state/state_local_address.cpp
   state/state_device_key.cpp
@@ -3815,6 +3816,13 @@ else()
     target_compile_features(ariadne_saved_settings_web_test PRIVATE cxx_std_20)
     target_link_options(ariadne_saved_settings_web_test PRIVATE -sEXIT_RUNTIME=1
       -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=4mb -sFETCH=1)
+    # A relay byte stream's end-to-end encryption (RELAY_STREAMS.md §2.2, X9) as a page runs it:
+    # libsodium's key exchange and secretstream, and the device keys' signatures (OpenSSL).
+    add_executable(relay_stream_e2ee_test tests/relay_stream_e2ee_test.cpp)
+    target_link_libraries(relay_stream_e2ee_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+    target_compile_features(relay_stream_e2ee_test PRIVATE cxx_std_20)
+    target_link_options(relay_stream_e2ee_test PRIVATE -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
+      -sSTACK_SIZE=4mb -sFETCH=1)
   endif()
 endif()
 

@@ -1,13 +1,18 @@
 # VolumeRover and TexMol as Ariadne Applications — Roadmap (sketch)
 
-**Status:** 2026-12-10. Joe accepted every §9 recommendation, then moved PEDetection from "left
+**Status:** 2026-12-11. Joe accepted every §9 recommendation, then moved PEDetection from "left
 behind" to a port, V11 (§9). CC1, PP1, V0, V1 and M0b were built in parallel sessions, and all five
 have merged: PP1 (#1620), V1 (#1625), M0b (#1622), V0 (#1621) and CC1 (#1619). CC1 (§4.2, ARIADNE.md
 §6.5) came with §7.6's fixes, and lists PP1's `params/` as a collection, V1's `tight_cocone` in
 `mesh/` and V0's `volume_filters` in `volume/`. V11a has started, and Joe added per-case FUMPE data
-packages to it (§2.4). V2 (#1757) and V3 (#1759) have merged. V4, the HLS surface, is built in
-#1816: one port for VolumeRover's Tools › HLS Surface and TexMol's T2 HLevelSet, which V5 can start
-on.
+packages to it (§2.4). V11b, T5b, SDK-4, SDK-7 and DT1 have merged too. **AR1 part 1 is built**
+(§5.3): arirov, its data browser and every tool window master has. On 2026-12-08 Joe moved the
+apps to their legacy repos (§9 item 2): arirov is a thin layer of documents in transfix/volrover
+(transfix/volrover#54), beside the legacy code until parity, and arimol will be in
+transfix/TexMol; libcvc keeps the pieces arirov needed (transfix/libcvc#1755). Part 2 gives
+`arigl` a `test` for its tool runs and mesh_lab and fe_lab a dataset source. V2 (#1757) and V3
+(#1759) have merged. V4, the HLS surface, is built in #1816: one port for VolumeRover's Tools ›
+HLS Surface and TexMol's T2 HLevelSet, which V5 can start on.
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
 in volrover and texmol that we havent ported, then we need new versions of both volrover and texmol
@@ -568,7 +573,7 @@ serves them later; moving them is not part of this plan.
 
 ### 5.1 What it is
 
-- **A document,** `arirov/main.ari` (where it lives is §9 item 2), that:
+- **A document,** `share/arirov/main.ari` in transfix/volrover (§9 item 2), that:
   - opens with an empty main view and the File, View, Tools, Segmentation, Meshing and Help menus;
   - keeps the app's datasets on the state tree under its prefix: volumes, geometries, contour
     stacks, label volumes;
@@ -578,8 +583,9 @@ serves them later; moving them is not part of this plan.
   - opens each tool as a window `include:`d from a collection, bound to the current dataset;
   - runs each tool as a lab request or a `-start` job, with its progress in the window and in a jobs
     window, and its result as a new dataset.
-- **Running it:** `arigl arirov/main.ari`, `ariglx run arirov/main.ari` (with Python), an arigl-web
-  page, and the shell's catalog once SH3 and SH6 are built.
+- **Running it:** `bin/arirov` (a stock `arigl`; `ariglx` with `--python`), `cvcpkg install
+  arirov`, an arigl-web page served beside its documents, and the shell's catalog once SH3 and
+  SH6 are built.
 - **volrover3's dev tools come with it:** the state inspector, the exec console with its process
   table, and the jobs window from `dev/`, and `py_console` where Python runs.
 
@@ -587,11 +593,11 @@ serves them later; moving them is not part of this plan.
 
 | VolumeRover2 | arirov | Status |
 |---|---|---|
-| File › Open, Save, Close | The data browser and `file_dialog` (§7.2), reading through the app's file handlers onto the state tree (§7.4) | Needs SDK-4 and §7.4 |
+| File › Open, Save, Close | The data browser and `file_dialog` (§7.2), reading through the app's file handlers onto the state tree (§7.4) | Built (AR1); Save asks for a name, not a place |
 | File › Save / Load Property Map | Save and load the app's settings subtree | New, small |
 | File › Save Image | "Save image..." in a view's right-click menu (#1533) | Built |
 | File › Options | `viewer_settings`; the shell's Settings once built | Built in part |
-| View › Select Current Volume | The data browser's current volume | Needs SDK-7 |
+| View › Select Current Volume | The data browser's current volume | Built (AR1) |
 | View › Show Volume Grid Rover | `volume/volume_grid` with its Probe, Segmentation and Contours tabs | Built (P8–P10) |
 | View › background colours, geometry view options, wire cube, clip to bounding box | `viewer_settings` (grid, axis, scene bounds), `mesh_tools` | Grid, axis and bounds built; the background colour, wire cube and clipping to the box are small additions |
 | Tools › the four filters | `volume/volume_filters` | Built (V0) |
@@ -611,7 +617,7 @@ serves them later; moving them is not part of this plan.
 | GenSeg (VolumeGridRover's segmentation) | `volume_grid`'s Segmentation tab, with paper mode | Built (P5, P6, P9) |
 | ET Reconstruction | — | Left behind (§2.3) |
 | Ray Traced Image, Sync Multi-Tile Server | — | Left behind (§2.3) |
-| Help › About | A window from the app's `meta:` | Small |
+| Help › About | A window from the app's `meta:` | Built (AR1) |
 
 **From volrover3** (cyconv's Appendix B): the grid, axis and bounding box; camera settings and
 rigs (`camera_controls`); SDF and isosurface (the `sdf` data generator, `mesh_tools`); procedural
@@ -628,6 +634,55 @@ settings as a state subtree.
   - the data browser, File › Open and the dev tools;
   - standalone in `arigl`, `ariglx` and arigl-web, with a golden of its main window and a scripted
     run of each tool.
+  *AR1 part 1, built* (ARIADNE.md §6.5, *Applications*):
+  - **Where.** transfix/volrover (transfix/volrover#54), beside the legacy code it replaces (§9
+    item 2, re-decided 2026-12-08), shaped like cy-pca/nicotina: `share/arirov/main.ari` with its
+    icons (`meta.icons`), a launcher `bin/arirov` that runs it in a stock `arigl` (`ariglx` with
+    `--python`), and a documents-only `recipes/arirov` for cvcpkg that depends on `arigl`. Its CI
+    installs the released hosts from cvcpkg.org, so it runs once a libcvc release (4.0.16) has
+    this part's libcvc pieces (`data-new`, `data-close`, the mesh encoder, `cvc://` loads,
+    `python: optional:`, `volume/material_classes`; transfix/libcvc#1755).
+  - **The document.** The File, View, Tools, Segmentation and Meshing menus, and Help through
+    `contributes: menus:` (alone it is the app's own Help; mounted, it joins the shell's, SH9 and
+    SH19). The main view starts empty: it shows the current volume, raycast, and each shown
+    geometry (a node per dataset, `repeat:`), with the lab nodes.
+  - **The data.** Datasets are `data.d<k>` under the app's prefix. File > Open is `file_dialog:`
+    and `data-open`; Save asks for a name in a `message_box:` and writes through the app's encoders
+    (`data-save`); Close is the new `(data-close NAME)`, which frees a picked file's or a made
+    dataset's memory. A tool's result becomes a dataset of its own through the new
+    `(data-new NAME)` and `data-put`. A `mesh` encoder (a geometry by its file's extension) came
+    with it, so surfaces save.
+  - **The data browser.** A `table` (Show, name, kind, status, current) with single selection, a
+    row menu (Make current, Rename, Save, Close) and double-click to make current; combos for the
+    current volume, geometry and contours (#1443's pattern); the selected dataset's outputs in a
+    `tree`.
+  - **The current volume** is `data.volume`, a dataset of the app's own holding the chosen volume's
+    pointer, which the raycast, `volume_grid` (and GenSeg on its Segmentation tab),
+    `volume_filters` and the new `volume/material_classes` component take. `data.geometry` does the
+    same for `tight_cocone`, `pocket_tunnel` and `secondary_structures`, and `data.contours` for the
+    contour tiler's node (`source: { state }`).
+  - **The tools.** Every window is `include:`d from the collections, PP1's skeleton, tiler and
+    GenSeg panels among them. Each data tool's component puts its results in an output dataset of
+    its own (`data.<tool>_out`), and the app takes each into a new dataset named for the tool and
+    its input; a filtered volume is made current in place of its input. A Jobs window lists every
+    tool's progress with Stop; View > Dev tools has `processes` and `py_console` (a
+    `python: { optional: true }` block, new: hosts without Python skip it quietly), and DT1's state
+    inspector and exec console.
+  - **Tests.** In libcvc, host tests for `data-new`, `data-close`, the mesh encoder, a `cvc://`
+    load and an optional `python:` block. In volrover's CI, on the released hosts: `arigl check`
+    (it loads with no warning), its main window as text (`arigl snapshot --terminal`) and against
+    a golden image (`arigl snapshot --png`), and the launcher. Before the move, a libcvc test
+    (`cvcgl_arirov`, in transfix/libcvc#1755's history) opened a volume, a surface and contours
+    through the app and ran each tool on them: the filters, the material classes, Tight Cocone,
+    pockets and tunnels, secondary structures, GenSeg, the contour tiler, the skeleton and LBIE.
+  - **Left for part 2.** The scripted run of each tool on the released hosts: `ari test` has no GL
+    scene and `arigl` no `test`, so libcvc gives `arigl` one (test documents, as `ari test` runs
+    them), and volrover's CI runs arirov's tool tests with it. mesh_lab and fe_lab read a file of
+    their own (their window's File field), so the skeleton and LBIE do not take the current
+    geometry or volume, and their results are not datasets yet: they need a `source: { data }` (a
+    state key, as contour_lab has). Save asks for a name, not a place (SDK-4 has no save dialog).
+    File > Save / Load Property Map (the app's settings subtree, `saved:`) and Help > About's
+    version line.
 - **AR2 arirov v2 (rolling):** each V port adds its window when it lands. The parity table above is
   a test: a scripted run opens each tool on a fixture and checks its result against the core's own
   test.
@@ -649,7 +704,8 @@ no meaning without Qt (its two scripts are rewritten against the document, as cy
 
 ### 6.1 What it is
 
-- **A document,** `arimol/main.ari`, built the same way as arirov: the app's molecules, surfaces
+- **A document,** `share/arimol/main.ari` in transfix/TexMol beside TexMol's Qt app (§9 item 2),
+  built the same way as arirov: the app's molecules, surfaces
   and volumes on the state tree, a data browser, a main view, and windows from `mol/`, `volume/`,
   `mesh/` and `dev/`.
 - **Its view needs the molecular scene nodes first** (M0 part 2): ball-and-stick, impostor spheres,
@@ -865,7 +921,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | M0b | L | M0 part 2 with the molecular scene nodes | — |
 | T1b | M–L | T1 part 2 | — |
 | T2–T4, T6, J0, R, F, C | | As the TexMol plan's §8, each ending in its `mol/` component | As there |
-| AR1 arirov v1 | M | §5.3 | CC1, PP1, SDK-7, SDK-4 + open, DT1, V0, T5b |
+| AR1 arirov v1 | M | §5.3; part 1 built (transfix/volrover#54, its libcvc pieces transfix/libcvc#1755), part 2 `arigl test` and the lab nodes' dataset source | CC1, PP1, SDK-7, SDK-4 + open, DT1, V0, T5b |
 | AR2 arirov v2 | rolling | §5.3, a window per V phase | AR1 and each V phase |
 | AR3 arirov in the shell, retirement | M | §5.3 | AR2's parity, SH3, SH6, SH7, SH10 |
 | AM1 arimol v1 | M–L | §6.3 | CC1, M0b, T1b, V4, T5b, AR1's data browser |
@@ -908,6 +964,18 @@ nice to get this working if possible/practical". It is V11 (§2.4).
      catalog with no extra package.
 
    **Recommended:** libcvc. The legacy repos keep their legacy code until AR3 and AM3 retire it.
+
+   **Re-decided (Joe, 2026-12-08): the legacy repos.** "arirov can be a thin layer to organize the
+   sub components into a coherent application that replaces the legacy volrover (which we would
+   keep until we reach feature parity and work out the kinks). We want to do the same for the
+   texmol -> arimol application", as nicotina and sublevels already live in repositories of their
+   own on the stock hosts. So:
+   - arirov is `share/arirov/main.ari` in transfix/volrover, and arimol `share/arimol/main.ari` in
+     transfix/TexMol, each with a launcher, a documents-only cvcpkg recipe, and CI on the released
+     `ari` and `arigl` from cvcpkg.org, shaped like cy-pca/nicotina;
+   - libcvc keeps what any application uses (the collections, node types, verbs and hosts), and a
+     feature an app needs ships in a libcvc release before the app uses it;
+   - the legacy code stays beside the app until parity (AR3, AM3).
 3. **The licences of the files with no header.** The precedent is Joe's ruling of 2026-11-21 on
    SecondaryStructures ("It is also LGPL-2.1 like the rest"). The question is whether the same holds
    for:

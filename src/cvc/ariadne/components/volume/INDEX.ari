@@ -74,6 +74,15 @@ catalog:
     args: { data: volume, keys: volume_filters, title: Filters, id: volume_filters }   # defaults
     note: "no node: Apply puts the result back as the dataset's volume (data-put), so every view of it redraws; call (volume-filters-step KEYS DATA) from on_tick to apply each result once its job ends (KEYS.apply); Original remakes the dataset from its source (data-reload)"
     demos: [volume_filters.ari]   # the Visible Human CT
+  - component: material_classes
+    file: material_classes.ari
+    unit: material_classes
+    nodes: []
+    binds: "<prefix>.data.{data}.volume (read), <prefix>.{job}.* (busy, stoppable, status, progress, phase, pid, result, stored, params.*, info.*) and the dataset data.{result}'s outputs labels and roles"
+    for: "V11b's material classification (cvc::classify_materials): a volume the app holds (data.{data}.volume) fitted by EM into materials, named by role when the values look like HU, run as volume.materials-start beside the frame, with PP1's parameter panel, Run, Stop, Defaults and each class's role, mean and share"
+    args: { data: volume, result: volume, job: material_classes, title: Material classes, id: material_classes }   # defaults
+    note: "no node: call (material-classes-step JOB RESULT) from on_tick, which puts each run's labels in the dataset RESULT as its outputs `labels` (the class of each voxel) and `roles` (its role index, 0 air .. 6 bone, when the classes have roles) (data-put), where a scene node draws them (source: { data: ct, item: roles })"
+    demos: []   # an application includes it (arirov, transfix/volrover); material_classes.ari runs the op itself
   - component: hls_surface
     file: hls_surface.ari
     unit: hls_surface

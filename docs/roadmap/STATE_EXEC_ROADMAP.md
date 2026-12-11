@@ -108,19 +108,42 @@ Full design: [STATE_EXEC_PORTING_PLAN.md](STATE_EXEC_PORTING_PLAN.md)
 
 **Phase 7 test total: 7**
 
+## Done since Phase 7
+
+- **Storing an object instance on the data channel** (2026-12-06; decisions DI-1..DI-7, approved
+  as recommended). Since threaded execution's Stage 0 (`docs/STATE_EXEC_THREADED.md` 5 item 2,
+  decision S0-Q4), `state-data-set` had refused an instance of a user class at any depth
+  ("state-data-set: cannot store an object instance"): its methods are closures over the
+  environment `defclass` ran in, the writing program's live environment, which no copy can
+  isolate. Now `state-data-set` stores an instance as its fields plus its class's chain of names
+  (a class dict of names only, ending at the root or a shared built-in class), and
+  `state-data-get` rebuilds it with the reader's own class of that name, so the methods that run
+  are the reader's, in the reader's environment. The decisions:
+  - DI-1: the reader's class is the one the name means where the reader calls `state-data-get`,
+    looked up from the calling frame's environment through its scopes (the process's global
+    environment for a call with no frame), in the reader's own steps, on its thread, once per
+    chain of names per read.
+  - DI-2: a class matches only when its whole chain of names is the stored one, the rule
+    `is_instance` uses after a snapshot restore (`docs/STATE_EXEC_EXCEPTIONS.md` 2.7). Two
+    writer classes with one chain of names are one class; in the reader the innermost binding
+    wins.
+  - DI-3: what is stored is plain data, so the node's other readers need nothing new. Plain data
+    of exactly an instance's shape is stored as an instance (it was refused).
+  - DI-4: a reader without a matching class gets a plain dict of the fields, `"__class__"` the
+    chain of names as a list of strings.
+  - DI-5: rebuilding calls neither the constructor nor `init`.
+  - DI-6: `state-data-get` rebuilds every instance it reads, including one a host parked on the
+    node with its real class.
+  - DI-7: only `state-data-set` and `state-data-get` change: `spawn-isolated`'s `args` still
+    refuse instances, and async arguments are unchanged. A user exception, and a built-in
+    exception caused by one, can be stored.
+
+  `docs/STATE_EXEC_DEVELOPER_GUIDE.md`, "The data channel", describes the behavior.
+
 ## Planned
 
-- **Storing an object instance on the data channel.** `state-data-set` refuses an instance of a
-  user class, at any depth ("state-data-set: cannot store an object instance"), since threaded
-  execution's Stage 0 (`docs/STATE_EXEC_THREADED.md` 5 item 2, decision S0-Q4). Its methods are
-  closures over the environment `defclass` ran in, the writing program's live environment, which
-  no copy can isolate. The plan: `state-data-set` stores an instance as its fields plus its
-  class's name chain, and `state-data-get` rebuilds it with the reader's own class of that name,
-  or returns a plain dict when the reader has none, so the methods that run are the reader's, in
-  the reader's environment. `is_instance` already matches a class by its name chain after a
-  snapshot restore (`docs/STATE_EXEC_EXCEPTIONS.md` 2.7). Open: how the data job resolves a name
-  in the reader's environment, and what a name clash means (two classes with one name). Until
-  then a program stores the fields as a dict and rebuilds the object with its own class.
+Nothing is planned here now. Threaded execution's remaining stages are planned in
+`docs/STATE_EXEC_THREADED.md`.
 
 ## Architecture
 

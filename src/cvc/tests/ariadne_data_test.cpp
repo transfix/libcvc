@@ -14,11 +14,14 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/core/app.h>
 #include <cvc/geometry/contours.h>
+#include <cvc/geometry/geometry.h>
+#include <cvc/geometry/geometry_file_io.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
 #include <cvc/image/image_decode.h>
@@ -465,6 +468,45 @@ TEST(AriadneData, AMeshDecodesFromItsBytesInMemory) {
   EXPECT_THROW(cvc::read_model_from_memory(app, "x", 1, ".nope"), std::exception);
 }
 
+// The mesh encoder: a geometry (a tool's surface, arirov's File > Save) is saved in the format its
+// file's extension names and is the default for a geometry payload, and a load of what was saved
+// through the mesh decoder is the same surface.
+TEST(AriadneData, AGeometrySavesAsAMeshAndLoadsBack) {
+  cvc::app app;
+  TempDir t;
+  auto store = DataStore::of(app);
+  cvc::state &root = cvc::state::instance(app);
+  cvc::geometry g(app);
+  g.points() = {{{0.0, 0.0, 0.0}}, {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}, {{0.0, 0.0, 1.0}}};
+  g.tris() = {{{0, 2, 1}}, {{0, 1, 3}}, {{0, 3, 2}}, {{1, 2, 3}}};
+  root("work.surface").data(boost::any(std::make_shared<const cvc::geometry>(g)));
+  EXPECT_EQ(cvc::ariadne::default_data_encoder(root("work.surface").data()), "mesh");
+  cvc::ariadne::data_save(app, "work.surface", "tet.off", "", t.dir.generic_string());
+  ASSERT_TRUE(fs::exists(t.dir / "tet.off"));
+  const cvc::geometry back = cvc::read_geometry(app, (t.dir / "tet.off").generic_string());
+  EXPECT_EQ(back.const_points().size(), 4u);
+  EXPECT_EQ(back.const_tris().size(), 4u);
+  DataSpec spec;
+  spec.name = "tet";
+  spec.uri = (t.dir / "tet.off").generic_string();
+  const std::string node = store->load(spec);
+  ASSERT_TRUE(store->wait(node, 30)) << root(node + ".error").value();
+  const auto loaded =
+      boost::any_cast<std::shared_ptr<const cvc::geometry>>(root(node + ".geometry").data());
+  ASSERT_TRUE(loaded);
+  EXPECT_EQ(loaded->const_tris().size(), 4u);
+  EXPECT_DOUBLE_EQ(loaded->const_points()[3][2], 1.0);
+  // A geometry held by value saves too; a volume named as a mesh does not.
+  root("work.copy").data(boost::any(g));
+  cvc::ariadne::data_save(app, "work.copy", (t.dir / "copy.off").generic_string(), "mesh");
+  EXPECT_TRUE(fs::exists(t.dir / "copy.off"));
+  root("work.volume")
+      .data(boost::any(std::make_shared<const cvc::volume>(app, cvc::dimension(2, 2, 2))));
+  EXPECT_THROW(
+      cvc::ariadne::data_save(app, "work.volume", (t.dir / "v.off").generic_string(), "mesh"),
+      std::runtime_error);
+}
+
 // A node that edits data reads and writes no file: the app loads its data (the point_classes and
 // volume_grid_session decoders) and saves them (data_save, through an encoder), and a load of what
 // was saved is what was saved.
@@ -616,6 +658,104 @@ TEST(AriadneData, ContoursLoadAndSaveThroughTheApp) {
   } catch (const std::exception &e) {
     EXPECT_NE(std::string(e.what()).find("save as .cvcc"), std::string::npos) << e.what();
   }
+}
+
+// The formats a sandbox process decodes are read from their bytes in memory: none reaches a
+// temporary directory (a sandbox process may open no file: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6,
+// SH17d), and each decodes as its reader reads the file. A format only a path-based reader reads
+// still goes through one, which data_decode_spills counts.
+TEST(AriadneData, TheSandboxedFormatsNeverReachATemporaryDirectory) {
+  cvc::app app;
+  TempDir t;
+  auto store = DataStore::of(app);
+  cvc::state &root = cvc::state::instance(app);
+  const auto slurp = [](const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  };
+  const auto load = [&](const std::string &uri, const std::string &as = {},
+                        const std::string &path = {}) {
+    DataSpec spec;
+    spec.uri = uri;
+    spec.as = as;
+    spec.path = path;
+    const std::string node = store->load(spec);
+    EXPECT_TRUE(store->wait(node, 30)) << uri << ": " << root(node + ".error").value();
+    return node;
+  };
+
+  cvc::volume vol(app, cvc::dimension(3, 4, 5), cvc::Float, cvc::bounding_box(0, 0, 0, 2, 3, 4));
+  for (int k = 0; k < 5; ++k)
+    for (int j = 0; j < 4; ++j)
+      for (int i = 0; i < 3; ++i)
+        vol(i, j, k, i + 10.0 * j + 100.0 * k);
+  for (const char *name : {"v.rawiv", "v.mrc"}) {
+    const std::string file = (t.dir / name).generic_string();
+    vol.write(file);
+    const std::string node = load(file);
+    EXPECT_EQ(root(node + ".as").value(), "volume");
+    auto got = boost::any_cast<std::shared_ptr<const cvc::volume>>(root(node + ".volume").data());
+    ASSERT_TRUE(got) << name;
+    const cvc::volume want(app, file);
+    EXPECT_EQ(got->voxel_dimensions(), want.voxel_dimensions()) << name;
+    EXPECT_EQ(got->voxelType(), want.voxelType()) << name;
+    EXPECT_EQ(got->boundingBox(), want.boundingBox()) << name;
+    EXPECT_EQ(got->min(), want.min()) << name;
+    EXPECT_EQ(got->max(), want.max()) << name;
+    EXPECT_EQ(got->desc(), want.desc()) << name;
+    EXPECT_EQ(0,
+              std::memcmp(**got, *want, want.XDim() * want.YDim() * want.ZDim() * want.voxelSize()))
+        << name;
+  }
+
+  std::ofstream(t.dir / "m.off", std::ios::binary) << "OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+  std::ofstream(t.dir / "m.rawn", std::ios::binary)
+      << "3 1\n0 0 0 0 0 1\n1 0 0 0 0 1\n0 1 0 0 0 1\n0 1 2\n";
+  for (const char *name : {"m.off", "m.rawn"}) {
+    const std::string node = load((t.dir / name).generic_string());
+    EXPECT_EQ(root(node + ".as").value(), "mesh") << name;
+    auto g = boost::any_cast<std::shared_ptr<const cvc::geometry>>(root(node + ".geometry").data());
+    ASSERT_TRUE(g) << name;
+    EXPECT_EQ(g->num_points(), 3u) << name;
+    EXPECT_EQ(g->num_tris(), 1u) << name;
+  }
+
+  cvc::point_classes pc;
+  pc.add("seeds", 1, 2, 3);
+  pc.add("seeds", 4, 5, 6);
+  cvc::write_point_classes(app, pc, (t.dir / "p.vgr").generic_string());
+  std::ofstream(t.dir / "p.pts", std::ios::binary) << "2\n1 2 3\n4 5 6\n";
+  for (const char *name : {"p.vgr", "p.pts"}) {
+    const std::string node = load((t.dir / name).generic_string(), "point_classes");
+    EXPECT_EQ(root(node + ".classes").value(), "2") << name;
+  }
+
+  cvc::contour_stack s;
+  s.add(0, "axon", {0, 0, 1, 0, 1, 1, 0, 1});
+  s.add(1, "axon", {0, 0, 2, 0, 1, 1});
+  s.add(1, "dendrite", {5, 5, 6, 5, 5, 6});
+  fs::create_directories(t.dir / "series");
+  cvc::write_contours(app, s, (t.dir / "series" / "s.ser").generic_string());
+  cvc::write_contours(app, s, (t.dir / "c.cvcc").generic_string());
+  cvc::write_contours(app, s, (t.dir / "c.contour").generic_string());
+  const std::string tar =
+      t.put("series.tar", ar::pack_tar({{"series/s.ser", slurp(t.dir / "series" / "s.ser")},
+                                        {"series/s.0", slurp(t.dir / "series" / "s.0")},
+                                        {"series/s.1", slurp(t.dir / "series" / "s.1")}}));
+  const std::string series = load(tar, "contours", "series");
+  EXPECT_EQ(root(series + ".contours").value(), "3") << "the sections beside the series";
+  for (const char *name : {"c.cvcc", "c.contour"})
+    EXPECT_EQ(root(load((t.dir / name).generic_string()) + ".contours").value(), "3") << name;
+
+  EXPECT_EQ(cvc::ariadne::data_decode_spills(app), 0u);
+
+  // A volume format only a path-based reader reads goes through a temporary directory.
+  const std::string rawv = (t.dir / "v.rawv").generic_string();
+  vol.write(rawv);
+  EXPECT_EQ(root(load(rawv) + ".as").value(), "volume");
+  EXPECT_EQ(cvc::ariadne::data_decode_spills(app), 1u);
 }
 
 // A molecule (cvc/mol/molecule.h) loads by its extension, decoded `as: molecule` at `molecule`,
@@ -770,6 +910,57 @@ TEST(AriadneData, AGeneratorThatWritesItsOutputsNeedsNoDecoder) {
   cvc::state *answer = cvc::state::instance(app).findThroughLinks("data.m.answer");
   ASSERT_NE(answer, nullptr);
   EXPECT_EQ(answer->value(), "42");
+}
+
+// A generated dataset is its caller's: the generator reads what its params name relative to the
+// request's directory, so two callers in different directories with the same generator and params
+// get a dataset each, and so do a sandboxed caller and a local one, or two sandboxes. The same
+// request again, from the same directory, shares the one dataset.
+TEST(AriadneData, AGeneratedDatasetIsKeyedByItsDirectoryAndSandbox) {
+  cvc::app app;
+  auto runs = std::make_shared<std::atomic<int>>(0);
+  cvc::ariadne::register_data_generator(app, "where", [runs](cvc::ariadne::DataDecode &d) {
+    ++*runs;
+    d.out("base").value(d.spec.base);
+    d.out("sandbox").value(d.spec.sandbox);
+    return std::vector<cvc::archive::file>();
+  });
+  auto store = DataStore::of(app);
+  const auto request = [](const std::string &name, const std::string &base,
+                          const std::string &sandbox) {
+    DataSpec s;
+    s.name = name;
+    s.generate = "where";
+    s.params = R"({"terrain_file": "hills.raw"})";
+    s.base = base;
+    s.sandbox = sandbox;
+    return s;
+  };
+  const auto out = [&](const std::string &name, const char *item) {
+    cvc::state *n =
+        cvc::state::instance(app).findThroughLinks("data." + name + "." + std::string(item));
+    return n ? n->value() : std::string("(none)");
+  };
+  const std::string one = store->bind("", request("one", "/docs/one", ""));
+  const std::string two = store->bind("", request("two", "/docs/two", ""));
+  const std::string boxed = store->bind("", request("boxed", "/docs/one", "mount:a"));
+  const std::string other = store->bind("", request("other", "/docs/one", "mount:b"));
+  EXPECT_NE(one, two) << "two directories";
+  EXPECT_NE(one, boxed) << "a sandboxed caller and a local one";
+  EXPECT_NE(boxed, other) << "two sandboxes";
+  for (const char *name : {"one", "two", "boxed", "other"})
+    ASSERT_TRUE(store->wait(std::string("data.") + name, 30))
+        << name << ": "
+        << cvc::state::instance(app)("data." + std::string(name) + ".error").value();
+  EXPECT_EQ(out("one", "base"), "/docs/one");
+  EXPECT_EQ(out("two", "base"), "/docs/two");
+  EXPECT_EQ(out("one", "sandbox"), "");
+  EXPECT_EQ(out("boxed", "sandbox"), "mount:a");
+  EXPECT_EQ(out("other", "sandbox"), "mount:b");
+  // The same request from the same directory: the same dataset, made once.
+  EXPECT_EQ(store->bind("", request("again", "/docs/one", "")), one);
+  EXPECT_EQ(store->bind("", request("boxed_again", "/docs/one", "mount:a")), boxed);
+  EXPECT_EQ(runs->load(), 4);
 }
 
 // A load running is what a host's settle waits for besides its requests (AppRuntime::idle;

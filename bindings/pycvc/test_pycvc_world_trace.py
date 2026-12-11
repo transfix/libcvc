@@ -141,4 +141,26 @@ check(m["first_divergence"] > goal_tick, f"after the change ({m['first_divergenc
 raises(lambda: pycvc.world_trace_replay(pycvc.make_app(), trace, document=os.path.join(tmp, "x")),
        "a document that isn't there")
 
+# OW7j (b): a replay that seeks, back by keyframes.
+checked = sorted(r.tick for r in trace.records if r.kind_name() == "check")
+every = max(1, trace.end.tick // 8)
+wr = pycvc.WorldReplay(pycvc.make_app(), trace, keyframe_every=every)
+check(wr.tick() == wr.start_tick() and wr.loads() == 1, "it stands at the start, loaded once")
+wr.run()
+res = wr.result()
+check(res["matched"] and res["hash"] == trace.end.hash, res["report"])
+check(wr.keyframes() >= 8, f"a keyframe every {every} ticks: {wr.keyframes()}")
+late = checked[len(checked) * 3 // 4]
+played = wr.quanta_played()
+wr.seek(late)
+check(wr.tick() == late and wr.restored_in_place() == 1, "back in place by a keyframe")
+check(wr.quanta_played() - played < every, "played on from it, not from the start")
+held = next(r.hash for r in trace.records if r.kind_name() == "check" and r.tick == late)
+check(wr.state_hash() == held, "the world at a check's tick has its hash")
+wr.seek(0)
+check(wr.tick() == wr.start_tick() and wr.loads() == 2, "to the start: the document again")
+wr.run()
+check(wr.result()["matched"], wr.result()["report"])
+del wr
+
 print(f"test_pycvc_world_trace: {checks} checks passed")

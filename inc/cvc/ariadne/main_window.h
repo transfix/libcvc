@@ -36,8 +36,12 @@ struct MainWindow {
   MainWindowShow show = MainWindowShow::Scene;
   std::string image_src; // a URI (§5.11) or a published image's name
   MainWindowFit image_fit = MainWindowFit::Cover;
+  // ARIADNE_SHELL_SH18b.md 9.2 the name of the credential an http(s) source is fetched with, as an
+  // image:'s auth: (§5.11): only to an origin it is bound to. "" = none.
+  std::string image_auth;
   std::string video_src; // a video URI (§5.13)
   MainWindowFit video_fit = MainWindowFit::Cover;
+  std::string video_auth; // as image_auth, for video_src
   bool video_loop = true;
   bool video_muted = true;
   std::array<float, 3> color = {0.09f, 0.10f, 0.12f};

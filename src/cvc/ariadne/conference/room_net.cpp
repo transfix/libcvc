@@ -19,12 +19,14 @@
 #include <cstdlib>
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path
 #include <cvc/ariadne/conference/room_net.h>
+#include <cvc/ariadne/term_graphics.h> // gfx::base64_encode: a published device key
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex
 #include <initializer_list>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace cvc {
 namespace ariadne {
@@ -249,21 +251,54 @@ std::string read_participant_device(cvc::app &app, const std::string &room,
   return n ? n->value() : std::string();
 }
 
+void write_participant_device_key(cvc::app &app, const std::string &room, const std::string &pid,
+                                  const std::string &key) {
+  const std::string path = sub(room_participant_path(room, pid), {"device", "key"});
+  const std::string b64 =
+      key.size() == kDeviceKeyBytes
+          ? gfx::base64_encode(reinterpret_cast<const unsigned char *>(key.data()), key.size())
+          : std::string();
+  if (!b64.empty()) {
+    set_changed_once(app, path, b64);
+    return;
+  }
+  cvc::state *n = app.root().findDescendant(path);
+  if (n && !n->value().empty())
+    n->value(std::string());
+}
+
+std::string read_participant_device_key(cvc::app &app, const std::string &room,
+                                        const std::string &pid) {
+  // Pinned (findDescendantShared): a stream's reader or timer thread asks while the frame's
+  // thread may be applying the relay's changes to the tree.
+  std::vector<cvc::state::state_ptr> pins;
+  const cvc::state::state_ptr n = app.root().findDescendantShared(
+      sub(room_participant_path(room, pid), {"device", "key"}), &pins);
+  std::string key;
+  if (!n || !gfx::base64_decode(n->value(), key) || key.size() != kDeviceKeyBytes)
+    return std::string();
+  return key;
+}
+
 void write_link_devices(cvc::app &app, const std::string &room,
                         const std::vector<cvc::state_link_report> &links,
                         const std::set<std::string> &present) {
-  // Each present pid held by an accepted link: its verified device's tag, or "" when no link
-  // holding it proved a key, so a pid taken over by an unverified link loses its old tag.
-  std::map<std::string, std::string> held;
+  // Each present pid held by an accepted link: its verified device's tag and key, or "" when no
+  // link holding it proved a key, so a pid taken over by an unverified link loses its old ones.
+  std::map<std::string, std::pair<std::string, std::string>> held; // pid -> tag, key
   for (const cvc::state_link_report &r : links) {
     if (!r.accepted || !r.holds_id || !present.count(r.remote_node_id))
       continue;
-    std::string &tag = held[r.remote_node_id];
-    if (r.device_verified && !r.remote_device_id.empty())
+    auto &[tag, key] = held[r.remote_node_id];
+    if (r.device_verified && !r.remote_device_id.empty()) {
       tag = room_device_tag(room, r.remote_device_id);
+      key = r.remote_device_key;
+    }
   }
-  for (const auto &[pid, tag] : held)
-    write_participant_device(app, room, pid, tag);
+  for (const auto &[pid, device] : held) {
+    write_participant_device(app, room, pid, device.first);
+    write_participant_device_key(app, room, pid, device.second);
+  }
 }
 
 std::string format_rtt(double rtt_ms) {
