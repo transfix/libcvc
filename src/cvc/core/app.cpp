@@ -313,6 +313,7 @@ void app::registerDefaultTypes() {
   registerDataType<cvc::geometry>("cvc::geometry");
   registerDataType<cvc::voxels>("cvc::voxels");
   registerDataType<cvc::volume>("cvc::volume");
+  registerDataType<cvc::image>("cvc::image"); // the name its state codec has (cvc.image.v1)
   registerDataType<cvc::bounding_box>("cvc::bounding_box");
   registerDataType<cvc::dimension>("cvc::dimension");
 

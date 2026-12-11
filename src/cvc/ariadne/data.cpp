@@ -156,9 +156,17 @@ std::string read_file(const fs::path &p, std::uint64_t cap) {
 
 // ── decoders ─────────────────────────────────────────────────────────────────────────────────────
 
+// How many times a decoder spilled its files to a temp_dir (data_decode_spills).
+struct decode_spills {
+  static constexpr const char *app_slot = "cvc.ariadne.data-decode-spills";
+  std::atomic<std::uint64_t> count{0};
+};
+
 // Files a path-based reader opens, written to a fresh temporary directory removed afterwards.
 class temp_dir {
 public:
+  // A decoder's: counted in data_decode_spills.
+  explicit temp_dir(cvc::app &app) : temp_dir() { ++app.slot<decode_spills>().count; }
   temp_dir() {
     std::random_device rd;
     std::error_code ec;
@@ -260,17 +268,33 @@ void decode_json(DataDecode &d) {
 void decode_mesh(DataDecode &d) {
   const auto &f = only_file(d);
   const std::string ext = extension(f.path);
-  std::shared_ptr<cvc::geometry> geom;
-  if (ext != ".off" && cvc::can_read_model_from_memory(ext)) { // .off: libcvc's own reader
+  const std::string name = basename(f.path);
+  const auto model = [&] {
     cvc::model_read_options options;
     options.untrusted = !d.spec.sandbox.empty(); // a sandboxed document's: a stranger's textures
-    geom = std::make_shared<cvc::geometry>(
+    return std::make_shared<cvc::geometry>(
         cvc::read_model_from_memory(d.app, f.bytes->data(), f.bytes->size(), ext, options)
             .merged());
-  } else { // a format only a path-based reader reads (.off, .raw*): the file, briefly
-    temp_dir tmp;
-    geom = std::make_shared<cvc::geometry>(
-        cvc::read_geometry(d.app, tmp.put(basename(f.path), *f.bytes)));
+  };
+  std::shared_ptr<cvc::geometry> geom;
+  if (ext != ".off" && cvc::can_read_model_from_memory(ext)) { // .off: libcvc's own reader
+    geom = model();
+  } else if (cvc::can_read_geometry_from_memory(d.app, name)) { // .off, .raw*: libcvc's readers
+    try {
+      geom = std::make_shared<cvc::geometry>(
+          cvc::read_geometry_from_memory(d.app, f.bytes->data(), f.bytes->size(), name));
+    } catch (const std::exception &e) { // read_geometry's next reader for .off is Assimp's
+      if (!cvc::can_read_model_from_memory(ext))
+        throw;
+      try {
+        geom = model();
+      } catch (const std::exception &m) {
+        fail(std::string(e.what()) + " :: " + m.what());
+      }
+    }
+  } else { // a format only a path-based reader reads: the file, briefly
+    temp_dir tmp(d.app);
+    geom = std::make_shared<cvc::geometry>(cvc::read_geometry(d.app, tmp.put(name, *f.bytes)));
   }
   d.out("geometry").data(boost::any(std::shared_ptr<const cvc::geometry>(std::move(geom))));
   d.out("geometry").value(std::string("geometry"));
@@ -278,8 +302,16 @@ void decode_mesh(DataDecode &d) {
 
 void decode_volume(DataDecode &d) {
   const auto &f = only_file(d);
-  temp_dir tmp;
-  auto vol = std::make_shared<cvc::volume>(d.app, tmp.put(basename(f.path), *f.bytes));
+  const std::string name = basename(f.path);
+  std::shared_ptr<cvc::volume> vol;
+  if (cvc::can_read_volume_from_memory(d.app, name)) { // RawIV, MRC
+    vol = std::make_shared<cvc::volume>(d.app);
+    cvc::read_volume_from_memory(d.app, *vol, f.bytes->data(), f.bytes->size(), name);
+    vol->desc(std::string()); // as a volume read from a path has it
+  } else { // a format only a path-based reader reads (.rawv, .vtk, ...): the file, briefly
+    temp_dir tmp(d.app);
+    vol = std::make_shared<cvc::volume>(d.app, tmp.put(name, *f.bytes));
+  }
   d.out("volume").data(boost::any(std::shared_ptr<const cvc::volume>(std::move(vol))));
   d.out("volume").value(std::string("volume"));
 }
@@ -288,9 +320,16 @@ void decode_volume(DataDecode &d) {
 // has its coordinates rounded to voxel indices: the decoder doesn't know the volume's frame.
 void decode_point_classes(DataDecode &d) {
   const auto &f = only_file(d);
-  temp_dir tmp;
-  auto pc = std::make_shared<const cvc::point_classes>(
-      cvc::read_point_classes(d.app, tmp.put(basename(f.path), *f.bytes)));
+  const std::string name = basename(f.path);
+  std::shared_ptr<const cvc::point_classes> pc;
+  if (cvc::can_read_point_classes_from_memory(d.app, name)) { // .vgr, .pts
+    pc = std::make_shared<const cvc::point_classes>(
+        cvc::read_point_classes_from_memory(d.app, *f.bytes, name));
+  } else {
+    temp_dir tmp(d.app);
+    pc = std::make_shared<const cvc::point_classes>(
+        cvc::read_point_classes(d.app, tmp.put(name, *f.bytes)));
+  }
   d.out("classes").value(std::to_string(pc->point_count()));
   d.out("classes").data(boost::any(std::shared_ptr<const cvc::point_classes>(std::move(pc))));
 }
@@ -301,20 +340,31 @@ void decode_point_classes(DataDecode &d) {
 void decode_contours(DataDecode &d) {
   if (d.files.empty())
     fail("as: contours: " + d.spec.uri + " has no file");
-  temp_dir tmp;
+  cvc::contour_files_in_memory files; // by name, side by side, as in a directory
   std::string main;
   const std::vector<std::string> readable = cvc::contour_read_extensions(d.app);
   for (const auto &f : d.files) {
-    const std::string at = tmp.put(basename(f.path), *f.bytes);
+    const std::string name = basename(f.path);
+    files[name] = *f.bytes;
     const std::string ext = extension(f.path);
     if (ext == ".ser" ||
         (main.empty() && std::find(readable.begin(), readable.end(), ext) != readable.end() &&
          extension(main) != ".ser"))
-      main = at;
+      main = name;
   }
   if (main.empty())
-    main = tmp.path() + "/" + basename(d.files.front().path);
-  auto stack = std::make_shared<const cvc::contour_stack>(cvc::read_contours(d.app, main));
+    main = basename(d.files.front().path);
+  std::shared_ptr<const cvc::contour_stack> stack;
+  if (cvc::can_read_contours_from_memory(d.app, main)) { // .ser, .config, .contour, .cvcc
+    stack = std::make_shared<const cvc::contour_stack>(
+        cvc::read_contours_from_memory(d.app, files, main));
+  } else {
+    temp_dir tmp(d.app);
+    for (const auto &f : d.files)
+      tmp.put(basename(f.path), *f.bytes);
+    stack = std::make_shared<const cvc::contour_stack>(
+        cvc::read_contours(d.app, tmp.path() + "/" + main));
+  }
   d.out("contours").value(std::to_string(stack->polygon_count()));
   d.out("contours").data(boost::any(std::shared_ptr<const cvc::contour_stack>(std::move(stack))));
 }
@@ -336,7 +386,7 @@ void decode_molecule(DataDecode &d) {
     else
       m = cvc::mol::read_pdb(in, {}, f.path);
   } else {
-    temp_dir tmp;
+    temp_dir tmp(d.app);
     m = cvc::mol::read_molecule(d.app, tmp.put(basename(f.path), *f.bytes));
   }
   if (m.empty())
@@ -354,7 +404,7 @@ void decode_f2d(DataDecode &d) {
     std::istringstream in(*f.bytes);
     r = cvc::mol::read_f2d(in, f.path);
   } else {
-    temp_dir tmp;
+    temp_dir tmp(d.app);
     r = cvc::mol::read_f2d(d.app, tmp.put(basename(f.path), *f.bytes));
   }
   if (r.size() == 0)
@@ -447,6 +497,10 @@ void decode_city_bundle(DataDecode &d) {
   gen("version").value(city.generator.version);
   gen("seed").value(std::to_string(city.generator.seed));
   gen("params").value(city.generator.params);
+  // The world by its identity (WORLD_IDENTITY.md section 6), "" for a bundle without.
+  gen("spec").value(city.generator.spec);
+  gen("id").value(city.generator.id);
+  gen("digest").value(city.generator.digest);
   // The aerial image, decoded here off the frame thread: the scene drapes it over the terrain.
   cvc::state &satellite = d.out("satellite");
   satellite.value(std::string());
@@ -1109,6 +1163,8 @@ const cvc::archive::file *DataDecode::find(const std::string &name) const {
 cvc::state &DataDecode::out(const std::string &child) const {
   return cvc::state::instance(app)(join(node, child));
 }
+
+std::uint64_t data_decode_spills(cvc::app &app) { return app.slot<decode_spills>().count.load(); }
 
 void register_data_decoder(cvc::app &app, const std::string &as, DataDecoder decoder) {
   decoder_table &t = app.slot<decoder_table>();

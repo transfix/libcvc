@@ -121,6 +121,11 @@ public:
   // Whether the transport follows redirects itself whatever follow_redirects says (the browser's
   // fetch). A policy-checked send cannot see those hops; see send(req, policy).
   virtual bool follows_redirects_itself() const { return false; }
+  // Whether the browser's same-origin rule holds for this transport's requests (the browser's
+  // fetch): a reply from another origin that sends no CORS headers fails with no status, and the
+  // caller never sees it. Such a host reaches those through a relay on its own origin
+  // (cvc/ariadne/media.h, docs/roadmap/ARIADNE_SHELL_SH18b.md 8).
+  virtual bool keeps_same_origin_rule() const { return false; }
 };
 
 // Send `req` through `app`'s client (the compiled backend, or one a host injected via
@@ -155,6 +160,8 @@ std::shared_ptr<HttpTransfer> start(cvc::app &app, const HttpRequest &req,
 
 // Whether `app`'s client starts_async() (an injected one included).
 bool http_starts_async(cvc::app &app);
+// Whether `app`'s client keeps_same_origin_rule() (an injected one included).
+bool http_keeps_same_origin_rule(cvc::app &app);
 
 // `app`'s current client: the compiled backend (made at the first use), or the one set_http_client
 // gave it. Work on a thread that may outlive the app (a download) takes it while it holds the app

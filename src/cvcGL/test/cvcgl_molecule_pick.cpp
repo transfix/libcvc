@@ -5,6 +5,7 @@
 // sticks names the atom nearest the point. The molecule is a document's dataset (data:, an .xyzr
 // file). Offscreen; skips where nothing rasterises unless CVC_REQUIRE_RENDER=1.
 
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <cmath>
@@ -91,7 +92,7 @@ int main() {
   std::printf("SKIP: no ImGui\n");
   return require ? 1 : 0;
 #else
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_molecule_pick";
+  const cvc_test::TempPath dir("cvcgl_molecule_pick");
   fs::create_directories(dir);
   const fs::path doc = dir / "molecule_pick.ari";
   std::ofstream(doc) << kDoc;

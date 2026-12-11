@@ -47,6 +47,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -193,6 +194,12 @@ template <> struct param_table<contour_read_params> : param_fields<contour_read_
 };
 #endif // SWIG
 
+// Files in memory by name, for read_contours_from_memory: a contour file and the files that go
+// with it (a Reconstruct series' section files, a Tiling configuration's slice files), each named
+// as the format names it beside the main file ("x.ser" and "x.1", "slices/a12.txt"). The bytes
+// outlive the read.
+using contour_files_in_memory = std::map<std::string, std::string_view>;
+
 // One format's reader and writer. A handler serves the extensions it lists (".ser"), spelled as
 // read_contours looks them up: the file name's last extension, lower-cased, with its dot.
 struct contour_file_io {
@@ -206,6 +213,14 @@ struct contour_file_io {
   // read_contours applies the rest. Throws contour_file_error. The default throws "can't read".
   virtual contour_stack read(app &ctx, const std::string &filename,
                              const contour_read_params &p) const;
+  // The stack in `files`' file `main`, from memory: no file is opened, and a file the format names
+  // beside main is looked for in `files`. A reader that may open no file reads this way (a sandbox
+  // process: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6). can_read_from_memory says whether a handler
+  // does; the default doesn't, and throws contour_file_error.
+  virtual bool can_read_from_memory() const { return false; }
+  virtual contour_stack read_from_memory(app &ctx, const contour_files_in_memory &files,
+                                         const std::string &main,
+                                         const contour_read_params &p) const;
   // Write `s` to `filename` (and the files that go with it). Throws contour_file_error. The
   // default throws "can't write".
   virtual void write(app &ctx, const contour_stack &s, const std::string &filename) const;
@@ -224,6 +239,13 @@ std::vector<std::string> contour_write_extensions(app &ctx);
 // contour_file_error when no handler can read the file (the message lists each handler's error).
 contour_stack read_contours(app &ctx, const std::string &filename,
                             const contour_read_params &p = {});
+
+// The same, of `files`' file `main` (its extension picks the format), by the handlers that read
+// from memory. No file is opened. can_read_contours_from_memory says whether one of the app's
+// handlers for `main`'s extension does.
+contour_stack read_contours_from_memory(app &ctx, const contour_files_in_memory &files,
+                                        const std::string &main, const contour_read_params &p = {});
+bool can_read_contours_from_memory(app &ctx, const std::string &main);
 
 // Write `s` to `filename` with the app's handler for its extension. Throws std::invalid_argument
 // when contour_problems(s) finds anything, and contour_file_error when the file can't be written.

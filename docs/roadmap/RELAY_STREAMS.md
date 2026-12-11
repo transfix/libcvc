@@ -1,9 +1,13 @@
 # Relay byte streams and their end-to-end encryption (X8, X9)
 
-Status: PROPOSED, nothing built. Asked for by sublevels' D20 F3 (cy-pca/sublevels docs/FILES.md
-§3 "libcvc", P5 §6.5): moving file bytes between two Ariadne clients in a room, native or browser,
-through the relay. The relay carries ciphertext and never holds a key. The named sections below
-are the parts of libcvc this builds on, as they stand on master 285540984.
+Status: X8a, X8b and X9a built; X8c pending transfix/libcvc#1803. X8a (2026-12-08): the frames, the
+relay's stream table, its queues and limits, over WebSocket (transfix/libcvc#1782) and gRPC
+(transfix/libcvc#1783). X8b (2026-12-09): the Ariadne verbs in arigl and arigl-web
+(transfix/libcvc#1796; §1.7). X9a: end-to-end encryption with relay-published device keys and
+fingerprints (transfix/libcvc#1798; §2.4). Asked for by sublevels' D20 F3 (cy-pca/sublevels
+docs/FILES.md §3 "libcvc", P5 §6.5): moving file bytes between two Ariadne clients in a room, native
+or browser, through the relay. The relay carries ciphertext and never holds a key. The named
+sections below are the parts of libcvc this builds on, as they stand on master 285540984.
 
 ## 0. What is asked
 
@@ -63,6 +67,9 @@ Four new members of `Frame`'s oneof:
 - **Opening.** The relay forwards `StreamOpen` only when both pids are joined in `room` with live
   holder connections, the opener is within its limits (§1.5), and the host hook admits it (§3).
   Otherwise it answers `StreamClose` with `refused` or `limit`.
+  - arisrv reads "joined" from the room's roster as it stood at its loop's last pass, at most about
+    200 ms old. So an open sent right after a join can be refused: a client retries a `refused`
+    open once, a moment later (X8b's verbs should).
 - **Accepting.** The receiver accepts by sending a first `StreamCredit` (its window), or refuses with
   `StreamClose refused`. An open stream with no credit after 30 s is closed `refused`.
 - **Credit.** The opener may have in flight at most the credit it was granted, less the bytes it has
@@ -112,6 +119,24 @@ the offset it needs, carried in `meta`.
 
 They work the same in arigl and arigl-web. In the browser the bytes go over the same relay-ws
 connection, and reading a picked file is asynchronous, as `http-upload`'s is.
+
+**As built (X8b, transfix/libcvc#1796).** `cvc::ariadne::conference::room_stream_client`
+(room_streams.h) is a host's end; ARIADNE.md §10.9 documents the verbs. What the table above did
+not settle:
+- `StreamOpen.meta` is a CBOR map, `{"meta": bytes, "tag": text}`. `meta` is the application's
+  value as typed CBOR, as room-call's arguments are. `tag` is the plain admission tag (§3).
+- The relay marks the opens it refuses as they come (`StreamClose.by_relay`, field 4): its
+  admission and its limits, not the 30 s credit deadline. The client sends such an open once more
+  after 300 ms. It never resends one the receiver refused.
+- `on-room-stream` and `on-room-stream-data` take the waiting offer, or the waiting bytes, and call
+  the function once per call. A program calls them from `on_tick`, or parks instead in
+  `room-stream-read` and `room-stream-writable`.
+- A receiver grants credit back after reading a quarter of its window, or once it has read
+  everything that came.
+- A stream that ended any way but `done` raises where it is read.
+- A client's timers (the retry, a wait's deadline) run on one thread of its own, or on the page's
+  event loop in a browser, and a wait's deadline goes when the wait is answered.
+- `room-stream-status` and `room-stream-list` were added.
 
 ## 2. X9: stream end-to-end encryption
 
@@ -164,6 +189,51 @@ connection, and reading a picked file is asynchronous, as `http-upload`'s is.
 - For sublevels, the relay is the hub, so its operator could do this. sublevels documents it as
   such: end-to-end against everyone but an actively malicious hub, unless the users compare
   fingerprints.
+
+### 2.4 As built (X9a)
+
+- **The code.** `cvc/state/relay_stream_e2ee.h` holds the handshake and the cipher. The client
+  (room_streams.h) uses it whenever its host has a device key (`set_e2ee`).
+- **What the relay publishes.** It writes `device.key` beside the device tag, from the same link
+  and under the same rule (room_net.h's `write_link_devices`). Its value is base64.
+- **The hello.** Each end's hello is 129 bytes: a version byte (1), the device key, the ephemeral
+  key and the signature.
+  - The signed bytes are `"cvc-x9-v1"`, then the stream id, `opener` or `receiver`, its own pid,
+    the peer's pid, its device key, the ephemeral key and the admission tag. Each part is
+    length-prefixed, as `device_proof_message` does it.
+  - Both ends sign the tag as they have it, so a relay that changes it fails the handshake. On a
+    plain stream the tag is not authenticated.
+  - Since the hello names the device key, a key directory can vouch for that key later (§2.3).
+  - The opener's hello is `meta`'s `x9` entry. The receiver's goes in the new
+    `StreamCredit.handshake` (field 3, at most 4 KiB). The relay passes it on and refuses one on a
+    later credit.
+- **Waiting for a key.** A hello may arrive before the peer's published key does: the tree and the
+  stream go by different paths. The end looks again every 100 ms, for up to 5 s, and then closes
+  the stream with `error`.
+- **The meta, before the accept.** The application's meta is the first message. The receiver's
+  first credit is the handshake plus room for that message: 24 + 17 + 4096 bytes. The program is
+  offered the stream only once that message has been decrypted, so `on-room-stream` hands it the
+  meta as before.
+  - The program's accept is the receiver's next credit, sized so that the window it named is what
+    is outstanding.
+  - The opener's `room-stream-open` returns on that accept.
+  - The relay's 30 s first-credit deadline no longer applies once the handshake credit has gone, so
+    the receiver itself refuses the stream if the first message and then the program's accept have
+    not both come 30 s after that credit.
+  - The first frame holds the header and the meta, so an encrypted open needs `max_chunk` of at
+    least 24 + 17 bytes and the meta. An open whose handshake is done is never sent again.
+- **The last message.** The opener keeps 17 bytes of credit back, and an encrypted window is at
+  least 1 KiB, so its last message always fits. A `done` ends a read with nil only after that
+  message has come; a `done` without it is `error`.
+- **Keys at the end.** The ephemeral secret key is wiped once the session key is made, the session
+  key once the secretstream holds it, and the secretstream's state when the stream ends. The device
+  keys stay, for the fingerprint.
+- **Refusals.** A host with a device key refuses a plain offer ("only end-to-end encrypted
+  streams"). That includes one whose handshake a relay stripped. A host without one refuses an
+  encrypted offer.
+- **The fingerprint.** `(room-stream-fingerprint h)` is a BLAKE2b hash (`crypto_generichash`) of
+  "cvc-x9-fingerprint-v1" and the two device keys in sorted order. It is shown as 40 hex digits in
+  groups of 5, as `e2ee-fingerprint` is.
 
 ## 3. The host hook (arisrvx)
 

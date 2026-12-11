@@ -29,6 +29,9 @@
 //   - a curation run: the child <id>_curated (tag `curated`) holds exactly cvc::surface_curation's
 //     curated surface of the mesh, beside the mesh, which is unchanged; info.* and status; the
 //     data channel at <node>.curation.surface; its view key;
+//   - a super_secondary run: the child <id>_segments (tag `segments`) holds exactly
+//     cvc::super_secondary_structures' segments in one geometry; info.*, status and the data
+//     channel's two parts;
 //   - one request at a time: "pocket_tunnel secondary_structures" runs the second after the first;
 //   - a stop before the first step ends it "stopped" and keeps the last result;
 //   - a value that does not parse is reported in status and nothing runs; a bad prop is a realize
@@ -39,6 +42,8 @@
 // Without Shewchuk's predicates the requests report the cores' error, and the rest is skipped.
 // Without CVC_ENABLE_LIBIGL there is no mesh_lab: the test skips (rc 0). Plain main, non-zero on
 // failure (NDEBUG is defined in Release, so no assert()).
+
+#include "../../cvc/tests/temp_path.h"
 
 #include <algorithm>
 #include <array>
@@ -55,6 +60,8 @@
 #include <cvc/geometry/geometry_file_io.h>
 #include <cvc/geometry/pocket_tunnel.h>
 #include <cvc/geometry/secondary_structures.h>
+#include <cvc/geometry/super_secondary.h>
+#include <cvc/geometry/super_secondary_intrinsics.h>
 #include <cvc/geometry/surface_curation.h>
 #include <cvc/geometry/tet_complex.h> // tet_complex_available
 #include <cvc/geometry/tight_cocone.h>
@@ -169,7 +176,7 @@ struct Lab {
   SceneGraph sg;
   std::vector<std::string> warnings;
   RealizedScene r;
-  std::shared_ptr<GeometryNode> mesh, pockets, helices, sheets, curated;
+  std::shared_ptr<GeometryNode> mesh, pockets, helices, sheets, curated, segments;
   std::string ops, pt, ss, cu; // <node>.mesh_ops, .pocket_tunnel, .secondary_structures, .curation
 
   Lab(cvc::app &a, const std::string &prefix, const fs::path &dir, const std::string &file,
@@ -185,6 +192,7 @@ struct Lab {
     helices = std::dynamic_pointer_cast<GeometryNode>(mesh->findChildByName("mesh_helices"));
     sheets = std::dynamic_pointer_cast<GeometryNode>(mesh->findChildByName("mesh_beta_sheets"));
     curated = std::dynamic_pointer_cast<GeometryNode>(mesh->findChildByName("mesh_curated"));
+    segments = std::dynamic_pointer_cast<GeometryNode>(mesh->findChildByName("mesh_segments"));
     ops = mesh->stateName("mesh_ops");
     pt = ops + ".pocket_tunnel";
     ss = ops + ".secondary_structures";
@@ -257,7 +265,7 @@ int main() {
   }
   const bool exact = cvc::tet_complex_available();
   std::error_code ec;
-  const fs::path dir = fs::temp_directory_path(ec) / "cvcgl_mesh_features";
+  const cvc_test::TempPath dir("cvcgl_mesh_features");
   fs::create_directories(dir, ec);
   if (exact) {
     // The meshes: Tight Cocone's surfaces through the points (mesh_lab draws triangles).
@@ -444,6 +452,36 @@ int main() {
     chk(!lab.curated->isVisible(), "view.show 0 hides it");
     lab.set(cu + ".view.show", "1");
     lab.tick();
+  }
+
+  // ── super_secondary ──────────────────────────────────────────────────────────────────────────
+  std::printf("== super_secondary: a run ==\n");
+  {
+    const std::string sg = ops + ".super_secondary";
+    chk(lab.segments != nullptr, "mesh_lab made the segments child");
+    if (!lab.segments)
+      return 1;
+    const RealizedScene::TaggedNode *e = entry(lab.r, "mesh_segments");
+    const std::vector<std::string> segment_tags{"segments"};
+    chk(e && e->tags == segment_tags && !lab.segments->isVisible(),
+        "view tags: segments, hidden until a result");
+    const cvc::super_secondary_result want = cvc::super_secondary_structures(tunnel);
+    lab.set(ops + ".request", "super_secondary");
+    chk(lab.settle(), "the run settles");
+    const cvc::geometry all = cvc::super_secondary_all(want.segments);
+    chk(!want.segments.empty() && same(lab.segments.get(), all) && lab.segments->isVisible(),
+        "the child holds super_secondary_structures' segments in one geometry, exactly, shown");
+    chk(num(app, sg + ".info.segments") == double(want.features.size()) &&
+            num(app, sg + ".info.shown") == double(want.segments.size()) &&
+            num(app, sg + ".info.segmented_cells") == double(want.segmented_cells),
+        "info.* count them");
+    chk(starts(lab.get(sg + ".status"),
+               "done: " + std::to_string(want.features.size()) + " segments"),
+        "status: '" + lab.get(sg + ".status") + "'");
+    const auto ps = lab.part("super_secondary", "segments"),
+               pw = lab.part("super_secondary", "surface");
+    chk(ps && same(*ps, all) && pw && same(*pw, want.surface),
+        "the data channel holds the segments and the watertight surface");
   }
 
   // ── stop ─────────────────────────────────────────────────────────────────────────────────────

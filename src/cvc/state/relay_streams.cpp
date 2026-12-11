@@ -77,11 +77,13 @@ relay_stream_frame relay_stream_open(std::string stream_id, std::string room, st
   return f;
 }
 
-relay_stream_frame relay_stream_credit(std::string stream_id, std::uint64_t bytes) {
+relay_stream_frame relay_stream_credit(std::string stream_id, std::uint64_t bytes,
+                                       std::string handshake) {
   relay_stream_frame f;
   f.type = relay_stream_frame::kind::credit;
   f.stream_id = std::move(stream_id);
   f.credit = bytes;
+  f.handshake = std::move(handshake);
   return f;
 }
 
@@ -128,7 +130,7 @@ relay_stream_link::~relay_stream_link() = default;
 
 std::uint64_t relay_stream_link::cost_of(const relay_stream_frame &f) {
   return kItemOverhead + f.stream_id.size() + f.room.size() + f.to_pid.size() + f.from_pid.size() +
-         f.meta.size() + f.bytes.size() + f.reason.size();
+         f.meta.size() + f.handshake.size() + f.bytes.size() + f.reason.size();
 }
 
 bool relay_stream_link::push(item it) {
@@ -306,12 +308,14 @@ struct relay_streams::impl {
   void refuse(relay_stream_link &l, const std::string &id, relay_stream_code code,
               std::string reason) {
     self._refused.fetch_add(1, std::memory_order_relaxed);
-    send(l, relay_stream_close(id, code, std::move(reason)));
+    relay_stream_frame f = relay_stream_close(id, code, std::move(reason));
+    f.by_relay = true;
+    send(l, std::move(f));
   }
 
   // Take S out of the table and tell its ends, except BY (the end that closed it), with CODE.
   // With KEEP_DATA (the opener's own close) the close follows the data queued for the receiver;
-  // otherwise that data is dropped.
+  // otherwise that data is dropped. Never by_relay: only refuse() answers an open that way.
   void close(const std::shared_ptr<stream_rec> &s, relay_stream_code code,
              const std::string &reason, const relay_stream_link *by, bool keep_data) {
     if (auto o = links.find(s->opener); o != links.end() && o->second.streams.erase(s->id) > 0)
@@ -455,10 +459,15 @@ struct relay_streams::impl {
         return close(s, relay_stream_code::limit,
                      "credit past the relay's " + bytes_text(limits.window_max) + " window",
                      nullptr, false);
+      // The first credit may carry the receiver's half of the end-to-end handshake (X9), which the
+      // relay passes on as it is; a later one carries none.
+      if (f.handshake.size() > kRelayStreamMetaMax || (s->credited && !f.handshake.empty()))
+        return close(s, relay_stream_code::limit,
+                     "a handshake is the first credit's, at most 4 KiB", nullptr, false);
       s->granted += f.credit;
       s->credited = true;
       relay_stream_link &opener = *s->opener;
-      send(opener, relay_stream_credit(s->id, f.credit));
+      send(opener, relay_stream_credit(s->id, f.credit, std::move(f.handshake)));
       return check_queue(opener);
     }
     case relay_stream_frame::kind::data: {

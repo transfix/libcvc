@@ -296,7 +296,9 @@ A controller is a pure step:
 
 - **A determinism gate per kernel.** The physics world already has one: a golden state hash on every
   target, wasm included. Each controller kernel gets the same gate: a scripted run whose state hash
-  is pinned and must never be re-baselined per platform.
+  is pinned and must never be re-baselined per platform. The vehicle plants a client predicts with
+  have theirs in `plant_gate_test` (section 18.7): `exact` (every step's hash) or `bounded` (within
+  1 um and 1 urad of the trace over 9 s), with each kernel's drift printed on every platform.
 - **Guests are metered the same on both sides.** That means the install-time gas transform (scripting
   §8.5, G2), not wasmtime's fuel, which exists only natively.
   Guests are built without relaxed SIMD, and NaNs are canonicalized. Guests run as scheduler citizens
@@ -1594,12 +1596,47 @@ Every thing that moves is an entity in the holon (§4): avatars, vehicles, boats
 
 **Open:**
 
-- The dynamic plants are libcvc's own C++, not Jolt, so their cross-platform determinism is not
-  pinned; a client's prediction of a vehicle may drift and be corrected. A gate per kernel (§5)
-  says how much.
+- **Built (2026-12-04, first part): a determinism gate per vehicle plant.** `plant_gate_test`
+  (src/cvc/tests/plant_gate.cpp, a plain main like `physics_replay_test`) drives each kernel a
+  client predicts with as the holon drives it: kinematic (`kinematic_vehicle_step`), dynamic and
+  dynamic4w (`dynamic_vehicle_model`, flat ground), and jolt (in a world of its own, on a flat
+  ground). 1080 steps of 1/120 s, the navigator every 7, a scripted driver's axes through
+  `holon::drive_command` after each step, a correction through `at()` at step 540; the state hashed
+  after every step, and the position and heading every 12. The trace
+  (tests/data/plant_gate_trace.json) was recorded once, on x86_64 MSVC; ctest runs it natively on
+  every platform and CI's physics-wasm job under node. Each kernel prints a `[plant-gate]` line with
+  its first differing step and its drift. Each run also checks in-process that a copy from step
+  540 steps on to the same hashes (a restore). The boat plant keeps its native golden hash
+  (`DynBoatPlant.CrossPlatformGoldenHash`); it is not in this gate yet (it needs water).
+  Measured (2026-12-05, wasm against the MSVC trace, every gate then `bounded`): every plant within
+  the last bits, never bit for bit: kinematic 4.4e-16 m from step 385, dynamic 1.1e-16 m from step
+  245, dynamic4w 8.9e-16 m from step 247, jolt its heading 1 ULP from step 19. **Then (2026-12-08):**
+  the client models' libm calls go through `det::` (vehicle_kinematics.cpp, vehicle_dynamics.cpp:
+  the heading and its sines, the attitude, the reach), and both are built without FMA contraction,
+  so kinematic and jolt are `exact`; dynamic and dynamic4w stay `bounded` (1 um and 1 urad over the
+  9 s): their remaining libm calls are nav's shared model's (nav/detail/dyn_bike.h, dyn_4w.h),
+  whose `det::` would move the relay's trajectories at the last bit and wants the nav and GRL-SNAM
+  parity owners' OK.
 - The cost of 120 Hz with many vehicles, measured on the relay before the stock worlds grow. A
   world that does not need 120 Hz can run at 60 or less (§18.9).
-- An area of interest for entities: today every client gets every one.
+- **Built (2026-12-04): an area of interest for entities.** Each viewer is sent only the entities
+  near it (`room_pose_relay::config::entity_enter_m`, `step_entity_interest`): one comes in at once
+  within the radius, measured in plan from where the viewer is (its vehicle while it drives one),
+  and goes out once it has been past the radius plus a margin (`entity_exit_m`) for the area of
+  interest's downgrade dwell. Going out, it is in the viewer's next snapshot's `gone`; the decoder
+  reports it (`pose_sample::gone`), and the client's playout lets it go: not drawn, not held as a
+  kinematic box, not driven toward. Coming back, it is named again where it is. The entity a
+  viewer drives or is, and every one any participant drives or is, are always in. The entities
+  section stays room-wide, so a client still knows every entity's identity. A sample that comes
+  late by another path cannot leave a stale copy: the playout lets go of an entity with no sample
+  for 3 s of server ticks (`entity_playout::kStaleS`). arisrv: `--entity-aoi-m M`, else the server
+  document's `server: entity_aoi_m:`, else 250 m; 0 sends every entity to every viewer, and so does
+  `--aoi off`. Tests: `RoomEntities.EntityInterestEntersAtOnceAndLeavesAfterItsDwell`,
+  `RoomEntities.AViewerGetsOnlyTheEntitiesInItsInterest`, `RoomEntities.AGoneSampleLeavesAParticipantBe`,
+  `PoseStream.TheDecoderReportsWhatTheStreamNoLongerCarries`,
+  `RoomRelayLoopbackTest.AClientGetsOnlyTheVehiclesNearIt`, `ServerBlockTest.EntityAoiTakesMetres`.
+  Not yet: a client-declared interest (a camera following a far vehicle), and a spatial index for
+  many viewers times many entities (the relay checks each pair, at each viewer's snapshot rate).
 
 ### 18.8 World contents: a generated world is a bundle
 

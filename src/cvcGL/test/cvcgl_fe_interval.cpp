@@ -45,6 +45,8 @@
 // boundary throw cvc::mesh_ops_unavailable: their checks (volumes, sheets, normals), the FEM solves
 // and the fe_lab node are skipped, and the mesher's checks still run.
 
+#include "../../cvc/tests/temp_path.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -646,7 +648,8 @@ int main() {
   if (!cvc::gl::ariadne::has_scene_node_type(app, "fe_lab")) {
     chk(false, "fe_lab is registered");
   } else {
-    const std::string path = "cvcgl_fe_interval_ball.rawiv";
+    cvc_test::TempFiles files;
+    const std::string path = files.add("cvcgl_fe_interval_ball.rawiv").string();
     cvc::writeVolumeFile(app, vol, path);
     SceneGraph sg(app, "fei");
     Scene scene;
@@ -773,7 +776,7 @@ int main() {
     // A 0/1 mask meshed as `interval: [0.5, 2]` ("0.5 and up"), auto_mesh, auto_remesh with a
     // short debounce. The bound past the data is kept (its bar pinned at the axis' end): attaching
     // neither rewrites it with the data's maximum nor arms a remesh, so exactly one mesh runs.
-    const std::string mpath = "cvcgl_fe_interval_mask.rawiv";
+    const std::string mpath = files.add("cvcgl_fe_interval_mask.rawiv").string();
     cvc::writeVolumeFile(app, mask_ball(app), mpath);
     SceneGraph mg(app, "fem");
     Scene ms;

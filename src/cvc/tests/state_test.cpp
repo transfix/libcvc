@@ -10,6 +10,8 @@
   License version 2.1 as published by the Free Software Foundation.
 */
 
+#include "temp_path.h"
+
 #include <atomic>
 #include <boost/algorithm/string/join.hpp>
 #include <boost/algorithm/string/split.hpp>
@@ -810,8 +812,8 @@ TEST_F(StateTestFixture, JSONRoundtrip) {
 // ===========================
 
 TEST_F(StateTestFixture, SaveAndRestore) {
-  std::string temp_file =
-      (std::filesystem::temp_directory_path() / "test_state_save.json").string();
+  cvc_test::TempFiles files;
+  std::string temp_file = files.add("test_state_save.json").string();
 
   // Create state
   cvc::state::instance(ctx)("test.file2.x").value("saved_x");

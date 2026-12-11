@@ -939,6 +939,22 @@ TEST(ServerBlockTest, LeaveGraceTakesWholeSeconds) {
   EXPECT_NE(ari::parse_server_block(map({{"leave_grace_s", seq({"1"})}}), b), "");
 }
 
+// entity_aoi_m: a number of metres, 0 or more; -1 when the block has none (ARIADNE_WORLDS.md
+// section 18.7: each viewer's area of interest for the world's entities).
+TEST(ServerBlockTest, EntityAoiTakesMetres) {
+  ari::ServerBlock b;
+  EXPECT_EQ(ari::parse_server_block(map({{"publish", scalar("cyprov")}}), b), "");
+  EXPECT_EQ(b.entity_aoi_m, -1.0) << "not given";
+  EXPECT_EQ(ari::parse_server_block(map({{"entity_aoi_m", scalar("120.5")}}), b), "");
+  EXPECT_EQ(b.entity_aoi_m, 120.5);
+  EXPECT_EQ(ari::parse_server_block(map({{"entity_aoi_m", scalar("0")}}), b), "");
+  EXPECT_EQ(b.entity_aoi_m, 0.0) << "0: every entity to every viewer";
+  for (const char *bad : {"-1", "far", "", "inf"}) {
+    const std::string why = ari::parse_server_block(map({{"entity_aoi_m", scalar(bad)}}), b);
+    EXPECT_NE(why.find("entity_aoi_m"), std::string::npos) << bad << ": " << why;
+  }
+}
+
 namespace {
 namespace se = cvc::state_exec;
 

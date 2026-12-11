@@ -9,7 +9,7 @@ declarations printed by `cvc::params_markdown<P>()`, the generator that ships wi
 `cvc::param_table`. They are not written by hand.
 
 **Generated** on 2026-11-27 from transfix/libcvc master at fc507d7e0, `tight_cocone_params`
-on 2026-11-28 with V1, and `surface_curation_params` on 2026-12-06 with V2. Each table is the generator's output exactly; the headings and the "Read
+on 2026-11-28 with V1, `surface_curation_params` on 2026-12-06 with V2, and `super_secondary_params` with V3. Each table is the generator's output exactly; the headings and the "Read
 by" lines are not generated.
 `port_parameters_doc_test` ([`src/cvc/tests/port_parameters_doc_test.cpp`](../src/cvc/tests/port_parameters_doc_test.cpp))
 keeps them current: it checks each `### <struct>` table against `cvc::params_markdown<P>()`, and
@@ -51,6 +51,7 @@ state key take it. An empty string default prints as two backticks.
 | [`material_params`](#material_params) | [`material_classes.h`](../inc/cvc/volume/material_classes.h) | `cvc::classify_materials` and its job, `cvc materials`, `volume.materials`, `pycvc.material_params` |
 | [`tight_cocone_params`](#tight_cocone_params) | [`tight_cocone_params.h`](../inc/cvc/geometry/tight_cocone_params.h) | `cvc::tight_cocone`, `cvc cocone`, `cocone.tight`, `pycvc.tight_cocone_params`, the tight_cocone component's `<job>.params.*` keys ([ARIADNE.md](ARIADNE.md) §6.5) |
 | [`surface_curation_params`](#surface_curation_params) | [`surface_curation_params.h`](../inc/cvc/geometry/surface_curation_params.h) | `cvc::surface_curation` and its job, `cvc curate`, `curation.compute`, `pycvc.surface_curation_params`, mesh_lab's `mesh_ops.curation.*` keys and the curation component's `<job>.params.*` keys ([ARIADNE.md](ARIADNE.md) §6.5) |
+| [`super_secondary_params`](#super_secondary_params) | [`super_secondary_params.h`](../inc/cvc/geometry/super_secondary_params.h) | `cvc::super_secondary_structures` and its job, `cvc supersecondary`, `super-secondary.compute`, `pycvc.super_secondary_params`, mesh_lab's `mesh_ops.super_secondary.*` keys and the super_secondary component's `<job>.params.*` keys ([ARIADNE.md](ARIADNE.md) §6.5) |
 
 The shared types' tables (`contour_read_params`, `contour_component`, `point_class_read_params`,
 `point_class`) are in [PORT_SHARED_TYPES.md](PORT_SHARED_TYPES.md).
@@ -341,3 +342,20 @@ branch, after the rest of this page.
 | `sharp_phi` | number | `2.0943951023931953` | rad | 0 .. 3.141592653589793 | Tight Cocone: facets meeting at more than this dihedral angle make a sharp edge |
 | `flat_phi` | number | `1.0471975511965976` | rad | 0 .. 1.5707963267948966 | Tight Cocone: the normal deviation allowed between cocone neighbours of a flat point |
 | `flatness_ratio` | number | `1.44` |  | 0 .. 1e+300 | Tight Cocone: the squared thinness factor of a flat point |
+
+## Super-secondary structures
+
+### super_secondary_params
+
+| Key | Type | Default | Unit | Range | Description |
+|---|---|---|---|---|---|
+| `robust` | bool | `0` |  |  | filter a noisy sample with Robust Cocone first |
+| `big_ball_ratio` | number | `0.0625` |  | 0 .. 1e+300 | Robust Cocone: a Delaunay ball is big when its squared radius exceeds this times a corner's mean squared nearest-neighbour distance |
+| `theta_if` | number | `0.08726646259971647` | rad | 0 .. 1.5707963267948966 | Robust Cocone: the angle below which a big ball meets the infinite one deeply |
+| `theta_ff` | number | `0.17453292519943295` | rad | 0 .. 3.141592653589793 | Robust Cocone: the angle below which two big balls meet deeply |
+| `cocone_phi` | number | `0.39269908169872414` | rad | 0 .. 1.5707963267948966 | Tight Cocone: half the cocone's opening angle around the surface |
+| `sharp_phi` | number | `2.0943951023931953` | rad | 0 .. 3.141592653589793 | Tight Cocone: facets meeting at more than this dihedral angle make a sharp edge |
+| `flat_phi` | number | `1.0471975511965976` | rad | 0 .. 1.5707963267948966 | Tight Cocone: the normal deviation allowed between cocone neighbours of a flat point |
+| `flatness_ratio` | number | `1.44` |  | 0 .. 1e+300 | Tight Cocone: the squared thinness factor of a flat point |
+| `merge_ratio` | number | `1.2` |  | 0 .. 1e+150 | two neighbouring segments merge when each maximum's radius over the facet's circumradius is below this |
+| `segments` | int | `10` |  | 0 .. 1e+09 | how many of the largest segments come back as geometries; every segment is listed either way |

@@ -391,12 +391,14 @@ public:
   //     (guarded by proof_mu, as the Hello may go out on another thread);
   //   - pending_*: a proof that came before the client's own Hello (its reader can answer ours
   //     before its Hello is written), checked once that Hello names the device; reader only;
-  //   - device_verified: the proof checked out against the device id's pin.
+  //   - device_verified: the proof checked out against the device id's pin, and device_key (under
+  //     proof_mu) is the key it proved, which a relay publishes (RELAY_STREAMS.md §2.2, X9).
   std::mutex proof_mu;
   std::string device_nonce;
   bool proof_pending = false;
   std::string pending_key, pending_signature;
   std::atomic<bool> device_verified{false};
+  std::string device_key;
   // Whether this stream may speak now: always without a gate; with one, once it has identified and
   // holds its node id (a duplicate claim retries here until the holder closes or falls silent).
   bool speaks() {
@@ -1949,6 +1951,10 @@ void state_transport_grpc::on_device_proof(connection &c, const std::string &pub
         pid->c_str());
     return;
   }
+  {
+    std::lock_guard<std::mutex> lk(c.proof_mu);
+    c.device_key = public_key;
+  }
   c.device_verified.store(true, std::memory_order_relaxed);
   _devices_verified.fetch_add(1, std::memory_order_relaxed);
 }
@@ -2060,6 +2066,10 @@ std::vector<state_link_report> state_transport_grpc::link_reports() const {
       r.remote_local_address = c->remote_local_address;
       r.holds_id = !c->gate || c->gate->holder(*pid) == c.get();
       r.device_verified = c->device_verified.load(std::memory_order_relaxed);
+      if (r.device_verified) {
+        std::lock_guard<std::mutex> lk(c->proof_mu);
+        r.remote_device_key = c->device_key;
+      }
     }
     r.accepted = c->accepted;
     r.age_s = static_cast<double>(now - c->opened_ns) * 1e-9;
@@ -2191,9 +2201,12 @@ void state_transport_grpc::on_stream_frame(connection &c, relay_stream_frame &&f
   }
   const std::shared_ptr<relay_streams> table = stream_relay();
   if (!table) {
-    if (f.type == relay_stream_frame::kind::open)
-      c.streams.push({relay_stream_close(std::move(f.stream_id), relay_stream_code::refused,
-                                         "this relay carries no streams")});
+    if (f.type == relay_stream_frame::kind::open) {
+      relay_stream_frame no = relay_stream_close(std::move(f.stream_id), relay_stream_code::refused,
+                                                 "this relay carries no streams");
+      no.by_relay = true;
+      c.streams.push({std::move(no)});
+    }
     return;
   }
   // The pid it holds: under an inbound gate, only once it is bound to its Hello's id.

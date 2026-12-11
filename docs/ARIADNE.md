@@ -917,7 +917,8 @@ Three backends ship:
   - **keyboard** — Tab / Shift-Tab (or Up / Down) move focus; Enter / Space activate;
     Left / Right step a slider or cycle a combo or radio; text fields edit in place; Esc
     reverts an edit or closes a popup; F10 opens the menu bar. An `autofocus:` widget has focus
-    when it appears (§5.10).
+    when it appears, and Enter in a form's text field presses its `default: true` button
+    (§5.10).
   - **mouse** — click to focus or activate, pick a radio's option, drag a slider, drag a
     window by its title bar, click `[x]` to close it or `[↑]` to maximize it (§5.9), click a menu
     title to open it.
@@ -1079,7 +1080,7 @@ notifications  context_menu  main_window  front  contributes
 ```
 
 `state:` is the document's starting values, written just before `init:` runs (§5.3).
-`tests:` is read only by `ari test` (§13). `clock:` is the tray's clock (§5.22).
+`tests:` is read only by `ari test` and `arigl test` (§13). `clock:` is the tray's clock (§5.22).
 `menu_collapse:` says when the menu bar's menus fold into one (§5.23). `notifications:` shows
 the tray's bell or not (§5.24). `assets:` and
 `scenes:` are §5.18's shared meshes and scenes of their own. `context_menu:` adds the document's
@@ -3475,7 +3476,7 @@ down), centres it in x and y, sits it on z = 0 and scales its largest extent to 
 
 | key | meaning | seeded from prop |
 |---|---|---|
-| `request` | `smooth`, `decimate`, `repair`, `orient`, `curvature`, `reset`, `load`, `reload`, `skeleton`, `pocket_tunnel`, `secondary_structures`, `curation`, `stop` (§5.5); several separated by spaces run in order, as in `load smooth` or `decimate skeleton` | — |
+| `request` | `smooth`, `decimate`, `repair`, `orient`, `curvature`, `reset`, `load`, `reload`, `skeleton`, `pocket_tunnel`, `secondary_structures`, `curation`, `super_secondary`, `stop` (§5.5); several separated by spaces run in order, as in `load smooth` or `decimate skeleton` | — |
 | `busy`, `status`, `stats.vertices`, `stats.faces` | published | — |
 | `stats.work_ms` | published: the wall time of the last run of commands, from the first to idle | — |
 | `source.file` | the mesh `load` reads: a path or URI, a relative path resolved against the document's directory (`stanford.bunny` is built in). A molecule file (`.pdb`, `.ent`, `.pqr`, `.xyzr`; `cvc::mol`) is read as atoms, and its surface is the isosurface of its blur map, as the next row says | `source: { file }` |
@@ -3503,6 +3504,9 @@ down), centres it in x and y, sits it on z = 0 and scales its largest extent to 
 | `curation.<field>` | `cvc::surface_curation_params`' table ([`surface_curation_params.h`](../inc/cvc/geometry/surface_curation_params.h)): `merge_ratio`, `pockets`, `tunnels`, `cocone_phi`, `sharp_phi`, `flat_phi`, `flatness_ratio`, with their properties. Read when a `curation` run starts | `curation: { <field>: <value>, ... }` |
 | `curation.busy`, `.stoppable`, `.status`, `.progress`, `.phase`, `.pid`; `curation.info.points`, `.tunnels`, `.pockets`, `.voids`, `.filled`, `.kept`, `.triangles`, `curation.warnings` | published by the run, as the skeleton's | — |
 | `curation.view.show` | 1 shows the curated surface — followed live | — |
+| `super_secondary.<field>` | `cvc::super_secondary_params`' table ([`super_secondary_params.h`](../inc/cvc/geometry/super_secondary_params.h)): Robust and Tight Cocone's fields, `merge_ratio`, `segments`, with their properties. Read when a `super_secondary` run starts | `super_secondary: { <field>: <value>, ... }` |
+| `super_secondary.busy`, `.stoppable`, `.status`, `.progress`, `.phase`, `.pid`; `super_secondary.info.points`, `.segments`, `.shown`, `.segmented_cells`, `.inside_cells`, `super_secondary.warnings` | published by the run, as the skeleton's | — |
+| `super_secondary.view.show` | 1 shows the segments — followed live | — |
 
 **Field colours (both node types).** The values a node shows are coloured through a transfer
 function at `<node>.field_colors` (a `cvc::tf::model` string, outside `mesh_ops.*` / `fe.*`), so
@@ -3568,9 +3572,15 @@ lines). Lengths are the mesh's: Å for a molecule's surface. `curation` runs
 `cvc::surface_curation` ([`surface_curation.h`](../inc/cvc/geometry/surface_curation.h), the
 Curation port) the same way: every pocket but the largest `pockets` and every tunnel and void but
 the largest `tunnels` filled, the curated surface a new mesh drawn in the child `<id>_curated`
-(tagged `curated`) beside the node's, which stays, and put at `<node>.curation.surface`. mesh_tools
-has a section for each (`cvcgl_mesh_features`). The same cores run over a dataset the app holds
-through the `pocket_tunnel`, `secondary_structures` and `curation` components (§6.5).
+(tagged `curated`) beside the node's, which stays, and put at `<node>.curation.surface`.
+`super_secondary` runs `cvc::super_secondary_structures`
+([`super_secondary.h`](../inc/cvc/geometry/super_secondary.h), the SuperSecondaryStructures port):
+the mesh's inside split into the stable manifolds of the distance function's maxima, the largest
+`segments` drawn in one geometry, a colour each, in the child `<id>_segments` (tagged `segments`)
+and put at `<node>.super_secondary.segments` with Tight Cocone's watertight surface at `.surface`.
+mesh_tools has a section for each (`cvcgl_mesh_features`). The same cores run over a dataset the
+app holds through the `pocket_tunnel`, `secondary_structures`, `curation` and `super_secondary`
+components (§6.5).
 
 **`type: fe_lab`** reads a volume like a `volren` node (`source: { file }` or `{ sdf }`) and
 meshes it with the in-tree LBIE mesher (`CVC_ENABLE_MESHER`): tetrahedra
@@ -4310,6 +4320,7 @@ entry warns. An entry is one of:
   | `button.icon` | `button:` takes `icon:`, a picture drawn in place of its label (§5.27); ImGui |
   | `menu.icon` | a `menu_item:` takes `icon:`, a picture or an application's icon at several sizes, drawn before its label at the size that fits the line (§6.8, *Icons*); ImGui. Elsewhere the label alone |
   | `button.selected` | `button:` takes `selected:`, the chosen button of a row drawn pressed in (§5.27); ImGui, FTXUI and tvision |
+  | `button.default` | `button:` takes `default: true`: Enter in a one-line text field of its form presses it (§5.10); every backend |
   | `input.mouse`, `input.keyboard` | pointer input; key and text input |
   | `ui.group_click` | a group with `on_click:` is one item over its whole area, and `hover: highlight` lights it (§5.19); ImGui, FTXUI and tvision |
   | `ui.context_menu` | `context_menu:` on a window, a group, a viewport or the document opens a menu: a right-click or a long press in a window, the Menu key or Shift+F10 in a terminal (§5.30); ImGui, FTXUI and tvision |
@@ -4345,6 +4356,7 @@ entry warns. An entry is one of:
   | `extend.tray` | has its tray icons join the parent's tray |
   | `access.settings`, `access.settings.read` | reads and writes, or reads, the settings the parent's `shares:` names, at `host.settings.<name>` (§6.3); `{access.settings: [theme]}` in `grants:` limits which |
   | `request.main_view`, `request.open` | may ask for the main view (SH6), or ask its shell to open a document (SH14) |
+  | `request.main_window` | may ask the user to change the main window's look: a picture, a video, a colour, a gradient, or back to the scene (§5.31; ARIADNE_SHELL_SH18b.md) |
   | `net.origin` | reaches the origins it names, `{name: net.origin, origins: [https://api.example.org]}`, beyond its own (SH11); each written as a network policy writes one, `scheme://host[:port]`, and one with a path is refused |
 
   A token holds when the document asked for it and the loading document granted it (`grants:`
@@ -4433,13 +4445,15 @@ Content that does not fit the window, whatever set its size, scrolls. A window g
 on each axis where it needs one, and never clips its content or shrinks to a stub.
 
 Where it opens: at its persisted position, else its `pos:`, measured from the work area below a
-main menu bar. A window with neither joins a column down the left edge of the view, in document
-order, below the window before it and below any window that stands where it is. When the next one
-would not fit below, it starts a new column to the right; a column never starts past the right
-edge, so on a crowded view the last one overlaps instead. A window the user drags leaves the
-column, and the windows after it close up. A window that opens later, such as one reopened from
-the Windows menu (§5.9), takes its place in the column again. A new document
-(`Runtime::forget_layout`) lays every window out afresh.
+main menu bar. A window with neither is placed in a column down the left edge of the view when it
+first opens, in document order, below the window before it and below any window already standing
+there. When the next one would not fit below, it starts a new column to the right; a column never
+starts past the right edge, so on a crowded view the last one overlaps instead. It is placed
+once: from then on it stays where it is, as any other window does. A window dragged, grown or
+opened over it covers it, and it does not move out of the way; a window that leaves the column
+leaves its room empty; a window closed and reopened (§5.9) opens where it was. A window that opens
+for the first time later goes where no window stands. A new document (`Runtime::forget_layout`)
+lays every window out afresh.
 
 How each backend does it:
 
@@ -4692,7 +4706,7 @@ its path (`nicotina › tx.wtf`). A repeated mount's instance's windows go under
 (they were "tx.wtf: Sign in" before). *Applications* follows, the applications ticked while they
 run, except when `app_menus:` hosts them in a menu (§5.25), which holds the same.
 
-### 5.10 Forms: `autofocus:` and `password:`
+### 5.10 Forms: `autofocus:`, `password:` and the default button
 
 ```yaml
 windows:
@@ -4701,7 +4715,7 @@ windows:
     children:
       - { input_text: User, bind: auth.user, autofocus: true }
       - { input_text: Password, bind: auth.pass, password: true }
-      - { button: Sign in, on: auth.submit }
+      - { button: Sign in, on: auth.submit, default: true }   # Enter in either field presses it
 ```
 
 - **`autofocus: true`** on any widget gives keyboard focus to it, or to the first focusable
@@ -4716,6 +4730,30 @@ windows:
   is masking only. The text is the bound state key's value like any field's, so it is as readable
   to scripts, `state://`, replication and the persisted tree as any other key; a document keeps a
   secret out of shared state by clearing the key once it has used it.
+- **`default: true`** on a `button:` makes it its form's Enter key. Enter (or keypad Enter) in a
+  one-line text field (`input_text:`, `input_int:`) presses it, exactly as a click would: its `on:`
+  runs, in the button's scope. The field's text is committed first, and the field's own `on:`
+  queued, so the button's program reads what was typed.
+  - **Which button.** The field's form is the innermost group or window around it that holds a
+    default button, at any depth (so the button may sit in a row of buttons under the fields).
+    Two forms in one window are two groups, each with its default; a field in neither goes to the
+    window's first default. A group without one passes the Enter out to the group around it.
+  - **Where it stops.** A window, a loaded document (a `load:` or `mounts:` entry) and the
+    document's root keep their Enter: a field never presses another window's or another
+    document's button. Where no default is found, Enter only commits the field, as before.
+  - A disabled default (`enabled_when:`, `disabled_when:`, a modal window over it) takes the Enter
+    and does nothing, as it takes a click. A hidden one (`visible_when:`) is not there, and the
+    Enter goes on out. The button may be drawn before or after the field.
+  - **What keeps its Enter.** A `message_input:` sends on Enter and adds a line on Shift+Enter
+    (§5.15), so it never presses the default. A combo, a checkbox or a focused button takes Enter
+    for itself in a terminal, as before.
+  - The backends: ImGui (`arigl`, and `arigl-web`, which draws with it) reads Enter and keypad
+    Enter. FTXUI reads Return, and keypad Enter whether the terminal sends it as Return or in the
+    keypad's application mode (`ESC O M`, and the kitty keyboard protocol's). tvision presses it
+    on its own Enter key (`kbEnter`). The default button looks like any other button.
+  - A message box's password field (§5.32) presses its first button on Enter too, as its plain
+    field does.
+  - The capability token `button.default` (§5.7) says a host understands the key.
 
 ### 5.11 Pictures by URL: `image:` with a URI
 
@@ -4776,6 +4814,16 @@ windows:
   pictures they draw, those
   whose URL a reply puts in state included: they draw again until no picture is still loading
   (at most 10 s, as for requests).
+- **Only what is near the screen loads**, as a browser's `loading="lazy"`. In ImGui an `image:`
+  more than a screen (the display's height, and its width) from what its window shows, further
+  down a long feed or scrolled past, isn't asked for: it isn't fetched or decoded, and isn't kept
+  as one the screen shows. It keeps its room, at its placeholder's shape, or its picture's once
+  that has loaded (`max_aspect:`'s box, past it), so the window scrolls as far as with every
+  picture drawn and nothing moves as they load. Scrolled to within a screen, it loads, a screen before it shows. A collapsed window
+  loads none. A snapshot waits for the pictures near the view, which are all those it shows. The
+  terminal backends lay a window out after its widgets are drawn, so they can't tell: there every
+  picture loads. Videos, backgrounds, buttons' icons and the pictures in a line of text load
+  wherever they are.
 - **The box.** `size: [w, h]` is a box; `fit` says how the picture fills it: `contain` (all of it,
   transparent bars), `cover` (all of the box, the middle of the picture) or `fill` (stretched).
   `shape: circle` makes the outside of the inscribed circle transparent. `size: w` keeps the
@@ -6937,7 +6985,11 @@ How each host does it:
     page keeps SDL from cancelling Ctrl+V's (`src/cvcGL/Clipboard.cpp`).
   - Paste is `navigator.clipboard.readText()`, which answers later; the text goes into the field
     when it does. Chrome asks the user once for the permission. Firefox and Safari show their own
-    Paste button by the pointer each time, which the user clicks.
+    Paste button by the pointer each time, which the user clicks: for a text copied from another
+    page or program, no page can skip that button (Firefox's `document.execCommand("paste")`
+    shows it too). While the browser asks, a note under the field says "Click the browser's Paste
+    button to paste (or press Ctrl+V)". A read that has not answered in a minute is given up, and
+    its answer, should it come later, pastes nothing.
   - Safari allows these calls only inside the click itself, and ImGui sees a click a frame after
     the browser does. So the page makes the call in the pointer release over the menu item
     (`cvc::gl::clipboard::arm`).
@@ -7269,9 +7321,9 @@ main_window:
 | Leaf | Values | Default |
 |---|---|---|
 | `show` | `scene`, `image`, `video`, `color`, `gradient` | `scene` |
-| `image.src` (`image:` alone in the block) | a URI (§5.11) or a published image's name | none |
+| `image.src` (`image:` alone in the block) | a URI (§5.11), a local path, or a published image's name | none |
 | `image.fit` | `cover` (the window filled, cropped), `contain` (all of it, the colour around it), `fill` or `stretch`, `tile` (its own size, repeated from the top left), `center` | `cover` |
-| `video.src` (`video:` alone), `video.fit` | a video URI (§5.13); `fit` as `image.fit` | none, `cover` |
+| `video.src` (`video:` alone), `video.fit` | a video URI (§5.13) or a local path; `fit` as `image.fit` | none, `cover` |
 | `video.loop`, `video.muted` | `1` / `0` | `1`, `1` |
 | `color` | a colour as §5.26 writes one (`r,g,b`, `#rrggbb`) | `0.09,0.10,0.12` |
 | `gradient.colors.<i>` | colour `i`, from 0, as many as are set in a row | `#2b3a55`, `#0b0f18` |
@@ -7290,6 +7342,25 @@ main_window:
   (`scene`, `image`, `video`, `color`, `gradient`, `none`, or empty without a block, and `front`
   while an application's scene is in the main view, below), so a settings page can say when the
   host shows the colour in place of what was chosen.
+- **A source is read as a user pastes it** (`main_window_source`): the spaces and line breaks
+  around it and the quotes Windows' *Copy as path* adds are taken off; a local path (`C:\...`,
+  `C:/...`, `\\host\share\...`, `/...`) is read as a file; a file URI as a browser or a file
+  manager writes it (`file:///C:/...`, `file://localhost/...`, `%20` for a space) is read as the
+  file it names. The leaf keeps what was written. How its picture or video is doing is mirrored to
+  `ariadne.main_window.status` (`loading`, `ready`, `failed`, or empty when no picture is shown)
+  and `.error` (why it failed: not found, the network off, no player on this host), so a settings
+  page can say why one does not show.
+- **A link the user types is fetched past the allowlist**, as an address bar's is: the value a
+  user committed in a text field bound to the leaf, or the saved settings brought back
+  (`saved:`, below), goes to any origin, with no credential and not through the HTTP cache. The
+  host's operator keeps it to the allowlist with a policy line, `user-links allowlist` (§10.3). A
+  value a program wrote keeps to the allowlist of the outermost document's principal, as every
+  other fetch does. With the network off (arigl and `ari` without `--net`, `--net-allow` or
+  `--net-policy`; arigl-web without them in its page's `flags`) nothing is fetched. In the
+  browser the link's server must also let the page's origin read it (CORS); where it does not,
+  a host whose policy names a media relay (`media-relay`, §10.3) gets the picture or video
+  through the hub instead. A link that does not load fails, and `.error` says why (the hub's
+  own words when its relay refuses).
 - **Every other kind covers the main view.** The host stops drawing it, and its camera stops taking
   the pointer (`SceneAdapter::show_main_view`); the scene stays realized, its world runs on, and the
   other views of it still draw. The colour fills the window first, so it shows around a `contain`ed
@@ -7339,6 +7410,43 @@ next frame, with the reason posted, and the verbs below refuse it by name.
 - `request.main_view` is read when the request is made, not when the program started: once a
   grant is withdrawn (SH9's *Permissions...*), the application's next request is refused, a notice
   still asking for it goes, and if a request put it in front it goes back, as `never` sends it.
+
+**Changing the main window's look** (docs/roadmap/ARIADNE_SHELL_SH18b.md). An application that
+holds `request.main_window` may ask the user to change what the default main window shows, as a
+photo viewer's *Set as background* does. Taking the main window over is apart from it: holding one
+token gives nothing of the other.
+
+- **`(app-set-main-window LOOK)`**, from an application's own programs, asks to change the look to
+  LOOK, a dict of the block's leaves (`show`, `image.src`, `image.fit`, `video.src`, `video.fit`,
+  `video.loop`, `color`, `gradient.colors.N`, `gradient.at.N`, `gradient.angle`); a leaf it leaves
+  out keeps the user's value, and a gradient's colours in LOOK are its whole list. It returns
+  `granted` (written at the next frame), `asked` or `refused`. With no LOOK it asks for nothing
+  and answers what a request would get now. From the document's own programs it raises
+  `PermissionError`: those write the leaves themselves.
+- **Refused, with nothing posted** and the reason warned once in the application's scope: it does
+  not hold the token; the leaf `change` (beside `override`) is `never`, or the user did not allow
+  it; LOOK names `override`, a key that is not a leaf, or a value that does not parse; a source is
+  one the application could not read itself (a `file:` URI outside a sandboxed document's
+  directory, an origin its principal may not reach, a link with the network off), or a published
+  image's name or a `state://` URI, which go with the application while the change outlives it. A
+  relative path is a file of the application's, resolved in its directory.
+- **The user's answer.** `change: always` grants every request; `ask` (the default) asks: at once,
+  in the Runtime's asking dialog (who asks, the look in words and drawn small, *Remember*, *Allow*,
+  *Don't allow*), when the request comes within a second of the application's own input, else in a
+  notice, *<name> asks to change the main window. Click to answer.*, whose click opens the dialog.
+  A later request while one waits replaces the look asked for and posts nothing more. The answer,
+  `allowed` or `denied`, holds for the run under the application's answers
+  (`ariadne.grants.<key>.main_window`, kept across runs with *Remember*); *Permissions...* shows it
+  as *Change the main window: Ask each time, Allowed, Not allowed*. A withdrawn token, *Not
+  allowed* or `never` takes a waiting question away.
+- **The change is the user's.** The shell writes LOOK's leaves under the block's `bind:` key, as if
+  the user had picked them, with `set_by` (the application's name) and the look as it was in
+  `previous.*`; a notice says *<name> changed the main window. Click to put it back.* At most one
+  change a second is written for each application, the latest. A video's `video.muted` is written
+  as `1`. Its source is fetched as the shell's on the allowlist: never as a link the user typed.
+  A leaf the user changes on the page afterwards makes the look theirs again (`set_by` and
+  `previous` go). **`(app-put-back-main-window)`**, the document's own (the Settings page's *Put
+  back*), writes `previous` back and removes it; `#f` when no application's change stands.
 
 **Applications' settings pages.** A document adds pages of its own to the Settings window of the
 document that loads it with `contributes: settings:`, read with it when it loads:
@@ -7918,6 +8026,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `pocket_tunnel` (`cvc://components/mesh/pocket_tunnel.ari`) | no node: a surface the app holds, a dataset's geometry (args `source`, default `surface`, and `item`, default `geometry`; only its points are read), and its pockets, tunnels and voids ([`pocket_tunnel.h`](../inc/cvc/geometry/pocket_tunnel.h), VolumeRover's and TexMol's PocketTunnel). Run starts `pocket-tunnel.compute-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `pocket_tunnel`), shown in PP1's generated panel (§7.5 of the apps roadmap; the table's fields, [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(pocket-tunnel-step JOB RESULT)` from `on_tick`: once a run is done it puts the shown features' facets, in the legacy colours, in the dataset RESULT (arg `result`, default the source) as the output `pockets`, and the counts and each shown feature's mouths and volume under `<job>.info.*`. `examples/ariadne/documents/protein_features_lab.ari` is the demo |
 | `secondary_structures` (`cvc://components/mesh/secondary_structures.ari`) | no node: a surface the app holds (a map's isosurface, in Å for a molecule; args `source`, default `surface`, and `item`, default `geometry`), and its helices and sheets ([`secondary_structures.h`](../inc/cvc/geometry/secondary_structures.h), VolumeRover's and TexMol's SecondaryStructures). Run starts `secondary-structures.compute-start` on it; Select runs `secondary-structures.select-start` on the skeleton the last run kept, with the helix and sheet parameters as they are now (keys under `<job>.select`). The parameters are at `<job>.params.*` (arg `job`, default `secondary_structures`) in PP1's generated panel. Call `(secondary-structures-step JOB RESULT)` from `on_tick`: it puts a finished run's or Select's helices (cylinders), sheets (polygons) and skeleton (lines) in the dataset RESULT as the outputs `helices`, `sheets` and `skeleton`, and the counts, the helices' lengths and the sheets' areas under `<job>.info.*`. `examples/ariadne/documents/protein_features_lab.ari` is the demo |
 | `curation` (`cvc://components/mesh/curation.ari`) | no node: a surface the app holds, a dataset's geometry (args `source`, default `surface`, and `item`, default `geometry`; only its points are read), with all but its largest pockets and tunnels filled ([`surface_curation.h`](../inc/cvc/geometry/surface_curation.h), VolumeRover's Curation). Run starts `curation.compute-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `curation`), shown in PP1's generated panel (the merge ratio, the pockets and tunnels kept, Tight Cocone's angles; [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(curation-step JOB RESULT)` from `on_tick`: once a run is done it puts the curated surface, a new geometry, in the dataset RESULT (arg `result`, default the source) as the output `curated`, beside the input, and the counts and every feature's mouths, volume and whether it was kept under `<job>.info.*` |
+| `super_secondary` (`cvc://components/mesh/super_secondary.ari`) | no node: a point set or surface the app holds, a dataset's geometry (args `source`, default `surface`, and `item`, default `geometry`; only its points are read), and its super-secondary structures ([`super_secondary.h`](../inc/cvc/geometry/super_secondary.h), VolumeRover's SuperSecondaryStructures): the inside split into the stable manifolds of the distance function's maxima, merged where they meet wide. Run starts `super-secondary.compute-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `super_secondary`), shown in PP1's generated panel (Robust and Tight Cocone, the merge ratio, the segments returned; [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(super-secondary-step JOB RESULT)` from `on_tick`: once a run is done it puts the largest segments in one geometry, a colour each, the one `<job>.view.segment` names alone (the Segment slider), and Tight Cocone's watertight surface in the dataset RESULT (arg `result`, default the source) as the outputs `segments`, `segment` and `watertight`, beside the input, and the counts and the segments' volumes under `<job>.info.*`; the legacy library wrote them as `.off` and `.rawc` files in the current directory |
 | `scene_view` | a window holding a view of the scene (the `viewport` widget, §5.18), from a camera of its own or a named one (args `view`, `scene`, `show`, `hide`, `mode`, `camera`, `chrome`, `shadows`, `caption`, `width`, `height`, `title`, `id`) |
 | `card` | a card in a list: avatar / title / subtitle / timestamp header, body, `media` and `actions` slots; its args are state keys, so a `repeat:` includes one per item (not a window: embed it) |
 | `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; `(table-fit T FIT DEFAULT)` for a page of the rows that fit a table with `fill: true`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
@@ -7928,9 +8037,9 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `chat`, `chat_panel` | a room's chat and direct messages through the chat verbs (args `id`, `title`, `room`); its functions come with the import: call `(chat-ui-step ID ROOM)` from `on_tick` (§5.16) |
 | `shell` | not a unit but a document of its own: the Ariadne shell, which runs a catalog of documents as applications on demand (§6.8). `ari run cvc://components/shell.ari --catalog shell_apps.json [--open SLUG,...]` |
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |
-| `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10): the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, steps, what it waits on, memory, and a Kill button (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5) |
+| `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10), in one `type: table` (§5.3, *Tables*) that fills its window: the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, cpu (its share of the time since the last poll the scheduler ran it, from `(inspect)`'s `elapsed_time`), steps (with an SI suffix: `243k`), what it waits on, memory, and a Kill button a row (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`, a second table. A click on a header sorts the rows by that column (`ROWS.sort`, before the cap: `-memory` keeps the biggest); a click on a row selects it by its pid (`ROWS.selected`), and its right-click menu has Kill too (`(processes-kill-pid ROWS PID)`). In a window with a size of its own it shows the rows that fit (`tree.<id>_table.fit`) and counts the rest under them. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5) |
 | `state_inspector` (`dev/`) | the state inspector (VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3): a tree of the document's state from arg `root` (default `.`, the document's own; args `id`, `title`), the selected node's `(state-info)` record as a property table (path, value, type, data type, comment, flags, children, when it changed, revision, link, expiry, each property), an edit line that Set writes back with `(state-set-typed)` as the node's own type (a value not of the type is refused, with the reason), and a Find box that lists nodes by path. Call `(state-inspector-step ID)` from `on_tick` to follow the shown node. It reads and writes through the document's own verbs, so it sees the document's state and its holes. Demo: `dev_tools.ari` |
-| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` and run with `(eval)` (an entry that does not parse is reported at once, with where), its value or exception in a scrollback, over the document's process table (`processes`' rows) with Pause, Resume and Kill on the selected row (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
+| `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` and run with `(eval)` (an entry that does not parse is reported at once, with where), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
 | `audio_buffers` | a conference's Audio window: each person's jitter buffer as a graph (what it holds and its target over the last 30 s) with how often it ran dry, and the buffers' tuning (args `id`, `title`, `rows`; the rows are `room_users`') |
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
@@ -8675,7 +8784,11 @@ transparent link on every hop of the path; Ariadne binds (`bind.h`) and the stat
 
 - `rw`: a write under the hole (`state-set`, `state-set-tree`, `state-data-set`,
   `state-from-json`, the atomics, a widget commit) lands on the target's descendant, created
-  when absent.
+  when absent. A write through a chain of links lands only when every link on it writes through:
+  a read-write hole whose target is a read-only one (the document's own read-only hole, such as
+  its read-only settings hole, `host.settings.<name>`) or an opaque link refuses the write
+  (`read_only_error`, naming that link), since following it would write what the parent may only
+  read (`state::resolveWriteLink`).
 - `ro`: a write under the hole lands on the hole's own local child and never touches the
   target. Reads keep seeing the target, so the local copy is shadowed. The atomics
   (`state-cas`, `state-swap`, `state-incr`) refuse instead (`read_only_error`), since their
@@ -8781,6 +8894,7 @@ arigl snapshot --png out.png [flags] doc.ari [document args...]       # offscree
 arigl snapshot --mp4 out.mp4 --seconds S [flags] doc.ari [...]        # the scene running, recorded
 arigl snapshot --terminal [--ansi] [--png scene.png] doc.ari [...]    # a terminal frame as text
 arigl check    [flags] doc.ari
+arigl test     [--tap] [--timeout S] [flags] doc.ari...              # tests:, offscreen (§13)
 ```
 
 `arigl` registers cvcGL's bundles before it loads a document
@@ -10563,7 +10677,7 @@ against a local test server. `ari snapshot` prints the programs' warnings after 
 |---|---|
 | `--net` | turn the network on (off by default); in a browser the page's own origin is allowed |
 | `--net-allow ORIGIN` | allow requests to `ORIGIN`, `scheme://host[:port]` (repeatable; implies `--net`) |
-| `--net-policy FILE` | read `allow` and `credential` lines from `FILE` (repeatable; implies `--net`) |
+| `--net-policy FILE` | read `allow`, `credential`, `user-links` and `media-relay` lines from `FILE` (repeatable; implies `--net`) |
 | `--credential-store S` | keep credentials across runs in `S` (implies `--net`; not in a browser) |
 | `--credential-env N=V` | credential `N` is the token in environment variable `V`, for this run (repeatable; a policy `credential` line must bind `N`; not in a browser) |
 | `--e2ee-store S` | keep end-to-end encryption keys in `S`, a name or a path, for the `e2ee-*` verbs (§10.8; implies `--net`; not in a browser) |
@@ -10712,12 +10826,12 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   `.cvcc` contours, `.vgr` point classes, JSON, PDB molecules, MP4 video, and `cvcpkg://` packages,
   which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
   source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
-  A dataset made by a generator is refused (native code over its parameters). A picture's or a
-  video's fetched bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's
-  (`isom`, `mp41`, ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one. A
-  dataset or a scene file off the list refuses the mount, named (a heightfield's DEM among them);
-  a picture or a video fails in its widget (arigl-web's player too), and the refusal is posted to
-  the feed once.
+  A `data:` entry that names a generator refuses the mount (native code over its parameters); a
+  granted `(data-generate)` runs, as it does for a local document. A picture's or a video's fetched
+  bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's (`isom`, `mp41`,
+  ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one. A dataset or a scene
+  file off the list refuses the mount, named (a heightfield's DEM among them); a picture or a video
+  fails in its widget (arigl-web's player too), and the refusal is posted to the feed once.
 - **What it fetched**, not only its URI. A dataset's bytes that are an archive or a compressed
   file (a `.glb` holding a zip) are not unpacked, and each file is checked again by the name it
   arrived under (a redirect's) before a decoder picks its reader by it. A model is read as a
@@ -10740,13 +10854,33 @@ A policy file holds one directive a line, `#` starting a comment:
 allow https://tx.wtf
 allow https://media.tx.wtf
 credential txwtf https://tx.wtf https://api.tx.wtf   # where credential txwtf may go
+user-links allowlist                                 # the links a user types keep to it too
+media-relay https://hub.example/media/ txwtf         # what a page can't read, through the hub
 ```
 
-Every origin a `credential` line names must also be allowed. A document says it needs the
-network with the capability tokens `net` (the host turned it on), `net.auth` (it keeps
-credentials) and `net.auth.persist` (it keeps them across runs), in `requires:` or with
-`(has? "net")` (§5.7). `ari info` and `arigl info` show the allowlist and where credentials
-are kept.
+Every origin a `credential` line names must also be allowed. A link the user types for the
+shell's main window (§5.31) is fetched past the allowlist, as an address bar's is, with no
+credential; `user-links allowlist` keeps it to the allowlist as everything else is, and
+`user-links any` says the default. A line saying `allowlist` holds over one saying `any`.
+
+In the browser such a link reaches only a server that sends CORS headers. `media-relay URL NAME`
+names a relay on the hub's own origin that fetches the rest for a signed-in user
+([ARIADNE_SHELL_SH18b.md](roadmap/ARIADNE_SHELL_SH18b.md) §8; the sublevels hub serves it). The
+host asks `URL`ticket for a ticket (`POST` with `{"url": LINK}` and credential NAME's bearer
+token), then loads the link the answer's `src` gives, on the relay's origin and with no header,
+so a `<video>` element can load it too and seek. A signed-in user's link goes through the relay
+when its origin is neither the page's nor allowed; any other user's link that fails as a reply
+without CORS headers does is tried once more through it. A guest (no token for NAME) still reads
+a server that sends CORS headers, and for one that does not the page says to sign in, without
+asking the hub. Only in the browser (where the transport keeps the same-origin rule): natively a
+link goes straight to its server. Not with `user-links allowlist`, and never a value a program
+wrote. The relay's origin must be allowed and NAME bound to it; the host checks that, and one
+relay is allowed. The relay should be on the page's own origin, so the page can read a video's
+frames from it.
+A document says it needs the network with the capability tokens `net` (the host turned it on),
+`net.auth` (it keeps credentials) and `net.auth.persist` (it keeps them across runs), in
+`requires:` or with `(has? "net")` (§5.7). `ari info` and `arigl info` show the allowlist and
+where credentials are kept.
 
 **The HTTP cache.** With the network on, the app keeps what it reads over http(s) in a cache
 ([`uri_http_cache.h`](../inc/cvc/ariadne/uri_http_cache.h)), so a large file the document asks
@@ -11347,6 +11481,92 @@ Things to know:
   `ariadne_e2ee_test` runs the verbs in a document. `tools/e2ee/interop.sh` makes a live round
   trip with e2ee.js.
 
+### 10.9 Byte streams to another participant: the `room-stream-*` verbs
+
+A document whose host has joined a relay (arigl's conference mode, or a `relay:` block, §9.8.3)
+can send bytes to another participant of the room through the relay: a file's range, say, which
+is too big for a room-call. The relay forwards what the receiver has granted credit for and no
+more, so a slow receiver slows its sender rather than filling the relay. The design, the frames
+and the relay's limits are in
+[RELAY_STREAMS.md](roadmap/RELAY_STREAMS.md) §1; `cvc::ariadne::conference::room_stream_client`
+([`room_streams.h`](../inc/cvc/ariadne/conference/room_streams.h)) is the host's side.
+
+- **One way.** A stream carries bytes from the participant that opens it to one other. For a
+  request and its answer, ask with a room-call and have the holder open the stream.
+- **Handles.** `H` is a stream's handle, `"rs:"` and 32 hex digits: the stream's id, the same at
+  both ends. An ended stream's handle still answers `room-stream-status` until 64 more streams
+  have ended on that host.
+- **Who may stream.** Stock arisrv lets two participants stream when both are in the room's
+  roster (they joined it). It reads the roster about five times a second, so an open sent just
+  after either end joined can be refused. An open the relay refuses as it comes is sent once more,
+  300 ms later. A receiver's own refusal is final, and so is the relay's refusal of an offer that
+  went unanswered.
+- **End to end.** A host with a device key (`state_device_key.h`; every build with
+  OpenSSL and libsodium, a browser's included) encrypts each stream it opens, and refuses any offer
+  that is not encrypted. The relay carries only ciphertext, sizes and timing. The tag stays plain,
+  for the relay's program, and both ends sign it, so a relay that changes it fails the handshake.
+  `META` travels encrypted, and the receiving program still gets it as it was, before it decides.
+  On a plain stream the tag is not authenticated: a receiver must not trust it there.
+  - Each end checks the other's handshake against the device key the relay publishes for that
+    participant (`conf.rooms.<room>.participants.<pid>.device.key`). It waits up to 5 s for that
+    key to arrive. A key that does not match ends the stream with `error`.
+  - A relay that publishes its own key for both ends could still sit in the middle. To rule that
+    out, the two users compare `(room-stream-fingerprint H)`, which is the same at both ends only
+    when no one is between them.
+  - An encrypted stream's first frame holds its meta, so `max_chunk` must hold 24 + 17 bytes and
+    the meta. An encrypted window is at least 1 KiB. A stream's keys are wiped when it ends.
+  - A host without a device key streams in the clear (`e2ee` `#f` in the status), and a host with
+    one takes none of its streams. RELAY_STREAMS.md §2 has the design.
+
+| verb | what |
+|---|---|
+| `(room-stream-open PID [META [OPTS]])`, `-async` | open a stream to the participant `PID` and wait for its answer: the handle once it accepts, else an error (below). `META` is any value that crosses as a room-call's arguments do, and the receiver gets it as it was. `OPTS`: `tag`, a plain admission tag for the relay's program; `max_chunk`, the largest frame this end sends (64 KiB; the relay refuses an open over its `--stream-chunk-max`, 256 KiB by default); `retry` `#f`, no second try. The meta and the tag take at most 4 KiB |
+| `(room-stream-send H DATA)` | send what credit allows of `DATA` (bytes, or a string's UTF-8) and return how many bytes it took. 0 means the window is full: wait for `room-stream-writable` |
+| `(room-stream-writable H [SECONDS])`, `-async` | wait until `H` has credit (`#t`), or has ended, or `SECONDS` pass (`#f`) |
+| `(room-stream-close H [CODE [REASON]])` | end `H`. `CODE` is `done`, `refused`, `flow`, `gone`, `limit` or `error`. The opener's default is `done`, which follows its data. A receiver's default is `refused` before it accepts and `done` after. `#t` when `H` was open |
+| `(on-room-stream F)` | take the oldest stream offered to this host and return `(F H FROM-PID META)`; `nil` when none is waiting. `F` accepts with `room-stream-accept` or refuses with `(room-stream-close H "refused")`. An offer still unanswered after 30 s is refused (by the relay, or for an encrypted stream by this host, counting from its handshake), and a host keeps at most 32 waiting |
+| `(room-stream-accept H [WINDOW])` | accept `H`, granting its first `WINDOW` bytes (1 MiB; at least 1 KiB for an encrypted stream). Reads grant more as they take bytes |
+| `(room-stream-read H [MAX])`, `-async` | wait until bytes have come (at most `MAX` of them) or the stream has ended. At the end it returns `nil` after `done`, and raises after any other end |
+| `(on-room-stream-data H F)` | `(F H BYTES)` with the bytes waiting, `(F H nil)` once at a `done` end, and `nil` when there is nothing to take. Any other end raises each time, as a read does |
+| `(room-stream-file-send H FILE OFFSET LENGTH)`, `-async` | send `LENGTH` bytes of the picked file `FILE` (a `file-pick` handle, §10.8) from `OFFSET` as credit comes, and return how many it sent. The program never holds the bytes. Its progress (0 to 1) is posted to the call |
+| `(room-stream-status H)` | `{handle peer role state code reason sent received credit waiting window unsent tag e2ee}`, or `nil`. `state` is `opening`, `offered`, `open` or `ended`. `unsent` is what this host's transport has queued and not yet written, for all its streams. `e2ee` is `#t` for an encrypted stream |
+| `(room-stream-fingerprint H)` | what the two users compare to know no relay sits between their devices: 40 hex digits in groups of 5, the same at both ends. `nil` for a plain stream |
+| `(room-stream-list)` | the status of each stream this host holds |
+
+- **An end is never mistaken for a whole stream.** A stream whose other end left (`gone`), or
+  that the relay closed (`limit`, `flow`, `error`), raises where it is read, with `code` and
+  `reason` fields. Only a `done` from the opener ends a read with `nil`.
+- **Errors.** `room-stream-open` raises a `RuntimeError` with `code` `refused`, `limit`, `gone` or
+  `error` and the `reason` the receiver or the relay gave. A handle this host does not hold
+  raises with `code` `unknown`. A host that has joined no relay raises with `unavailable`.
+- **Before quitting.** Frames are written by the transport after `room-stream-send` returns. A
+  sender that quits right after its close can lose the end of its stream, so it waits until
+  `unsent` in `room-stream-status` is 0.
+- **In a browser** (arigl-web), the frames go over the page's relay WebSocket, and a picked file
+  is read a slice at a time from the page's event loop, as `http-upload`'s is.
+
+```lisp
+; The holder: open, send a picked file's range, close.
+(set h (room-stream-open peer (dict "tth" tth "start" 0 "length" n) (dict "tag" offer-id)))
+(room-stream-file-send h file 0 n)
+(room-stream-close h)
+
+; The downloader, in on_tick: take an offer, then read what has come.
+(on-room-stream (lambda (h from meta)
+  (if (= (get-attr meta "tth") (state-get "want.tth"))
+      (begin (room-stream-accept h) (state-set "rx.h" h))
+      (room-stream-close h "refused"))))
+(if (state-get "rx.h")
+    (on-room-stream-data (state-get "rx.h")
+      (lambda (h data) (if data (keep data) (state-set "rx.done" 1)))))
+```
+
+`ariadne_room_streams_test` runs the hosts' stream clients through a relay's own stream table and
+the verbs in two documents, with relays that lie: one that publishes another key, drops a stream's
+last message or a chunk, or strips the handshake. `relay_stream_e2ee_test` runs the handshake and
+the cipher natively and, as a page would, in a wasm build under node. The ctests `arisrv_stream_arigl_grpc` and `arisrv_stream_arigl_ws` run
+two arigl clients through stock arisrv (`src/arisrv/tests/stream_arigl.ari`).
+
 ---
 
 ## 11. Caveats — what is not yet wired
@@ -11528,9 +11748,10 @@ Measured in CI (2026-10-20):
   2026-12-04. Their goldens are the release jobs' frame. The debug job's material_classes is 19
   pixels apart, none beyond 23.
 - protein_features (T5b on 1GRL, 2026-12-04) had 4,969 pixels beyond 40, the release-grpc and
-  release-grpc-static jobs the same to the byte. Not only edges: on the arm64 runner the blurred
-  surface has 7,192 triangles to llvmpipe's 7,188, so PocketTunnel finds 30 pockets to 29 and the
-  largest tunnel 14 mouths to 13 (the 20 helices and 2 sheets are the same).
+  release-grpc-static jobs the same to the byte. Not only edges: on the arm64 runner PocketTunnel
+  finds 30 pockets to llvmpipe's 29, the largest tunnel has 14 mouths to 13, and the shown features
+  have 7,192 boundary facets to 7,188 (`pt.info.triangles`, not the blurred surface's triangles).
+  The 20 helices and 2 sheets are the same.
 - So `widgets`, `scene`, `grid`, `orthoslicer`, `view_stacking`, those eight, `scene_windows`,
   `molecule`, `molecule_view`, `material_classes`, `volume_filters` and `protein_features` have
   `<name>.macos.png` goldens, and macOS compares them against its own renderer.
@@ -11632,8 +11853,8 @@ exception's traceback:
 AssertionError: assertion failed: one and one (at (assert (= (+ 1 1) 3) "one and one"))
 ```
 
-**The `tests:` block.** A map of test name to program, run by `ari test` and ignored by every
-other host:
+**The `tests:` block.** A map of test name to program, run by `ari test` and `arigl test` and
+ignored by every other host:
 
 ```yaml
 meta: {min_libcvc: 3.7.5}
@@ -11715,6 +11936,47 @@ TAP version 13 instead: the plan, `ok N - doc # detail` or `not ok N - doc # det
 failure as a `# ` line, with no summary. A document's own `(print ...)` output goes to stdout
 between the lines. `ari test` exits 0 when every document passed, 1 when any failed, and 2 on a
 usage error.
+
+**`arigl test [flags] doc.ari...`.** The same run on the GL runtime, for a document whose tests
+need its scene: a `volume_grid`'s segmentation, a `mesh_lab` or `fe_lab` request, a `contour_lab`
+tile, a `volren` node, a `viewport` widget. Each document runs offscreen in a window of its own at
+`--width` x `--height` (1024 x 768), as `arigl run` would run it, with no input: its scene
+realized (`requires: gl.scene` holds), its nodes serviced and its ImGui widgets drawn every frame.
+The frames move the camera and the scene clock by the wall time, as `run`'s do, and go on between
+the steps of the document's programs, so a test can start a node's job and wait for its result:
+
+```yaml
+meta: {min_libcvc: 4.0.16}
+requires: [gl.scene]
+data:
+  ball: ball.rawiv
+  seeds: seeds.vgr
+scene:
+  nodes:
+    - node: grid
+      type: volume_grid
+      source: { data: ball }
+      points: { data: seeds }
+tests:
+  segments: |
+    (set g "graphics.root.children.grid.grid.")
+    (while (!= (state-get "data.ball.status") "ready") (sleep 0.02))
+    (state-set (str-concat g "request") "segment")      ; held until the volume is there
+    (while (or (!= (state-get (str-concat g "request")) "")
+               (!= (state-get (str-concat g "busy")) "0"))
+      (sleep 0.02))
+    (assert (> (int (state-get (str-concat g "segment.info.labelled"))) 0)
+            (state-get (str-concat g "status")))
+```
+
+What a test is, when a document fails, the flags (`--tap`, `--mounted`, `--timeout`, `--frames`,
+`--action-time`, `--net`...) and the report are `ari test`'s: both hosts run a document through
+[`host_test.h`](../inc/cvc/ariadne/host_test.h)'s `DocumentTest`, and the report's summary names
+the host (`arigl test: 2 documents, 0 failed`). `--terminal`, `--png`, `--mp4` and `--shell` are
+refused with `test`. A job that takes longer than 30 s wants a longer `--timeout`. The released
+`arigl` package runs it, so an application that lives in its own repository (arirov in
+transfix/volrover) tests its tools on the stock host; it needs a GL context, as `snapshot` does
+(llvmpipe on a CI runner). `src/arigl/arigl_test_command_test.cpp` covers it.
 
 Interactive behaviour, keys and both terminal backends are tested by driving `ari run` in tmux,
 as `src/ari/tests/run_in_tmux_test.sh` (transfix/libcvc#883) does. Scripted input for `snapshot` and `test`, and file

@@ -263,7 +263,9 @@ class entity_playout;
 //
 // The room's entities ride the same snapshots under their entity pids (room_entities.h): with
 // ENTITIES, each of their samples goes to it; without, they are skipped like any pid the holon
-// does not have. They count among the samples applied.
+// does not have. They count among the samples applied. A gone sample (pose_sample::gone: the
+// relay stopped sending an entity, which went out of this viewer's area of interest) lets that
+// entity go from ENTITIES; a participant's is ignored, as the roster says who is in the room.
 std::size_t apply_pose_snapshot(holon &h, pose_stream_decoder &decoder,
                                 const cvc::pose_snapshot &snap, entity_playout *entities = nullptr);
 // The same for samples decoded elsewhere (the fast lane decodes, and acknowledges, on its own
@@ -287,9 +289,16 @@ public:
   // one adds it to the playout. False for a pid that is not an entity's.
   bool apply(const std::string &pid, const cvc::physics::body_state &state,
              std::uint64_t server_tick);
+  // Entity pid `pid` left this client's stream (a gone sample: out of its area of interest): it
+  // leaves the playout -- no longer shown, held or driven toward -- until a sample brings it back.
+  // False when it was not being played out.
+  bool forget(const std::string &pid);
   // One frame: the room's entities section (when its revision moved), an entity it no longer lists
-  // dropped from the playout, then the playout advanced (`wall_dt` as client_pump's).
+  // dropped from the playout, then the playout advanced (`wall_dt` as client_pump's). An entity
+  // with no sample for `kStaleS` of server ticks behind the newest is let go too: a sample that
+  // came late by another path (the pose lane's switch) cannot leave a stale copy behind.
   void pump(cvc::app &app, const std::string &room, double wall_dt = -1.0);
+  static constexpr double kStaleS = 3.0;
 
   // The entities the section lists as present, by id; and the one with `id` (null for none).
   const std::vector<conference::room_entity> &entities() const { return _entities; }
@@ -317,6 +326,8 @@ private:
   std::uint64_t _rev = 0;
   std::uint64_t _predicted = 0; // show_predicted's entity (0: none), and where
   cvc::physics::pose _predicted_at;
+  std::map<std::string, std::uint64_t> _sampled; // each entity's newest sample's server tick
+  std::uint64_t _newest = 0;                     // the newest server tick sampled
 };
 
 // SERVER: what the relay's world document has on now (room_world_on, ARIADNE_WORLDS.md section

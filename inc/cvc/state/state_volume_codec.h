@@ -11,9 +11,12 @@
 #ifndef __CVC_STATE_VOLUME_CODEC_H__
 #define __CVC_STATE_VOLUME_CODEC_H__
 
+#include <cstddef>
+#include <cstdint>
 #include <cvc/core/namespace.h>
 #include <cvc/state/state_codec_registry.h>
 #include <string>
+#include <vector>
 
 namespace cvc {
 
@@ -22,9 +25,9 @@ class app;
 // ----------------
 // Volume / Geometry codec registration
 // ----------------
-// Registers encode/decode pairs for cvc::volume and cvc::geometry
-// into a state_codec_registry so the distributed-state layer can
-// serialize them into blob payloads.
+// Registers encode/decode pairs for cvc::volume, cvc::geometry and
+// cvc::image into a state_codec_registry so the distributed-state layer
+// can serialize them into blob payloads.
 //
 // Wire format — cvc::volume (codec id "cvc.volume.v1"):
 //   Header (little-endian):
@@ -66,10 +69,61 @@ class app;
 //     materials[count] — uint16 each, triangles first, then quads
 //   A reader that predates the trailer stops after the lines, so the id stays v1.
 //
+// Wire format — cvc::image (codec id "cvc.image.v1"):
+//   Header (little-endian):
+//     magic[4]     = 'C','V','I','1'
+//     format       = uint32 (image::pixel_format: GRAY, GRAY_ALPHA, RGB, RGBA)
+//     channel_type = uint32 (image::data_type: u8, u16, f32)
+//     width        = uint32
+//     height       = uint32
+//   Body:
+//     pixels — width * height * bytes_per_pixel, row-major, top-left origin, densely packed
+//
 
-// Register volume and geometry codecs on `registry`. Idempotent. A volume or geometry they decode
-// belongs to `ctx`, which must outlive the registry's use (a shard passes its own app).
+// Register the volume, geometry and image codecs on `registry`. Idempotent. A volume or geometry
+// they decode belongs to `ctx`, which must outlive the registry's use (a shard passes its own app).
 void register_volume_geometry_codecs(app &ctx, state_codec_registry &registry);
+
+// ----------------
+// Buffer checks (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d)
+// ----------------
+// A buffer's bytes are checked before anything is allocated from them: the header's counts against
+// the bytes that follow (overflow-safe), every index of a mesh below its vertex count, and the
+// caps the caller gives. Each codec's decoder runs the check first, with no caps, so a forged
+// header can never make it allocate more than its bytes hold. What a sandbox process sends is
+// checked against sandbox_buffer_caps(), strictly.
+struct buffer_caps {
+  // Each 0: no cap of that kind (the bytes still bound it).
+  std::uint64_t max_vertices = 0;  // a mesh's points
+  std::uint64_t max_triangles = 0; // a mesh's triangles, a quad counting as two
+  std::uint64_t max_voxels = 0;    // a volume's voxels
+  std::uint64_t max_side = 0;      // a picture's width and height
+  std::uint64_t max_pixels = 0;    // a picture's width * height
+  std::uint64_t max_bytes = 0;     // what the decoded object holds
+  // Also: normals and colours either none or one per vertex, finite vertices and bounds, no
+  // minimum past its maximum, every volume and picture dimension at least 1, and no byte after
+  // what the format holds.
+  bool strict = false;
+};
+
+// SH17's caps for a buffer from a sandbox process (4.6's table): 16 Mi vertices, 32 Mi triangles,
+// 1024^3 voxels, 8192 px a side and 40 MP (image_decode_limits'), strict. No max_bytes: the replica
+// weighs each buffer against what is left of the mount's memory cap (MountWriteGate::added_bytes).
+buffer_caps sandbox_buffer_caps();
+
+struct buffer_check {
+  std::string refusal;     // "" when the bytes may be decoded, else why not, in words
+  std::uint64_t bytes = 0; // what the decoded object holds (when the check passes)
+};
+
+// Check `size` bytes at `data` as the codec registered under `type_name` ("cvc::volume",
+// "cvc::geometry" or "cvc::image") reads them. Reads only the bytes; never allocates from them.
+// Thread-safe.
+buffer_check check_buffer(const std::string &type_name, const unsigned char *data, std::size_t size,
+                          const buffer_caps &caps = {});
+// Whether check_buffer knows `type_name`, and the type names it knows.
+bool has_buffer_check(const std::string &type_name);
+std::vector<std::string> buffer_check_types();
 
 } // namespace cvc
 

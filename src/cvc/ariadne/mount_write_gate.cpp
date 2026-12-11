@@ -18,6 +18,7 @@
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_message.h>
+#include <iterator>
 #include <utility>
 
 namespace cvc::ariadne {
@@ -97,7 +98,8 @@ std::string join(const std::vector<std::string> &segs, std::size_t n) {
 } // namespace
 
 MountWriteGate::MountWriteGate(std::string root)
-    : _root(std::move(root)), _root_segments(canonical_segments(_root)) {}
+    : _root(std::move(root)), _root_segments(canonical_segments(_root)),
+      _caps(cvc::sandbox_buffer_caps()) {}
 
 void MountWriteGate::set_holes(std::vector<Hole> holes) {
   std::lock_guard<std::mutex> l(_mu);
@@ -112,6 +114,39 @@ std::vector<MountWriteGate::Hole> MountWriteGate::holes() const {
 void MountWriteGate::set_codecs(std::set<std::string> codecs) {
   std::lock_guard<std::mutex> l(_mu);
   _codecs = std::move(codecs);
+}
+
+std::set<std::string> MountWriteGate::sandbox_codecs() {
+  const std::vector<std::string> types = cvc::buffer_check_types();
+  return std::set<std::string>(types.begin(), types.end());
+}
+
+void MountWriteGate::set_buffer_caps(const cvc::buffer_caps &caps) {
+  std::lock_guard<std::mutex> l(_mu);
+  _caps = caps;
+}
+
+void MountWriteGate::applied(const cvc::state_mutation &m) {
+  std::lock_guard<std::mutex> l(_mu);
+  if (m.op == cvc::state_mutation_op::set_data) {
+    const cvc::buffer_check c = m.payload.kind == cvc::state_payload_kind::inline_bytes
+                                    ? cvc::check_buffer(m.type_name, m.payload.inline_bytes.data(),
+                                                        m.payload.inline_bytes.size())
+                                    : cvc::buffer_check{};
+    _data[m.path] = c.refusal.empty() ? c.bytes : 0;
+  } else if (subtree_op(m.op)) {
+    // Not a range from lower_bound: "a.b-c" sorts between "a.b" and "a.b.c".
+    for (auto it = _data.begin(); it != _data.end();)
+      it = at_or_below(it->first, m.path) ? _data.erase(it) : std::next(it);
+  }
+}
+
+std::uint64_t MountWriteGate::data_bytes() const {
+  std::lock_guard<std::mutex> l(_mu);
+  std::uint64_t n = 0;
+  for (const auto &[path, bytes] : _data)
+    n += bytes;
+  return n;
 }
 
 bool MountWriteGate::plain_type(const std::string &t) {
@@ -169,11 +204,22 @@ std::string MountWriteGate::refusal(const cvc::state_mutation &m) const {
   if (bytes > kMountWriteValueMax)
     return "a value larger than 1 MiB (" + std::to_string(bytes) + " bytes)";
   // Type: a plain value, or data in a listed buffer codec, so that no other decoder runs on the
-  // child's bytes.
+  // child's bytes; and those bytes checked (SH17d: the header against the bytes, every index, the
+  // caps) before the codec's decoder sees them.
   if (m.op == cvc::state_mutation_op::set_data) {
-    std::lock_guard<std::mutex> l(_mu);
-    if (!_codecs.count(m.type_name))
-      return "data of type '" + m.type_name.substr(0, 64) + "'";
+    cvc::buffer_caps caps;
+    {
+      std::lock_guard<std::mutex> l(_mu);
+      if (!_codecs.count(m.type_name) || !cvc::has_buffer_check(m.type_name))
+        return "data of type '" + m.type_name.substr(0, 64) + "'";
+      caps = _caps;
+    }
+    if (m.payload.kind != cvc::state_payload_kind::inline_bytes)
+      return "data of type '" + m.type_name + "' that is not inline";
+    const cvc::buffer_check c = cvc::check_buffer(m.type_name, m.payload.inline_bytes.data(),
+                                                  m.payload.inline_bytes.size(), caps);
+    if (!c.refusal.empty())
+      return "data of type '" + m.type_name + "' (" + c.refusal + ")";
   } else {
     if (m.payload.kind != cvc::state_payload_kind::none)
       return std::string(op_words(m.op)) + " with a payload";
@@ -225,24 +271,46 @@ std::string MountWriteGate::check_apply(cvc::app &app, const cvc::state_mutation
       break; // the rest is made by the write: no link below
     if (child->isLink()) {
       const std::string at = _root + cvc::state::SEPARATOR + join(rest, i + 1);
-      if (i + 1 < rest.size())
-        return "a write below a link (" + at + ")";
+      // A write lands where a writable transparent link leads, and on the link node itself (its
+      // own value, its own children) through any other link, as in process
+      // (state::childThroughLinks, value(v)); that is inside the mount, wherever the link leads.
+      const bool through =
+          child->linkMode() == cvc::state::link_mode::transparent && child->linkWritable();
+      if (i + 1 < rest.size()) {
+        if (through)
+          return "a write below a link (" + at + ")";
+        cur = child; // on its own children, which may hold links of their own
+        continue;
+      }
+      if (subtree_op(m.op)) {
+        // 5.4 a link inside the mount (a nested load:'s hole) may go, as in process; the scan
+        // below sees what it takes with it. One that leads outside is the shell's.
+        if (!at_or_below(child->linkTarget(), _root))
+          return std::string(op_words(m.op)) + " on a link (" + at + ")";
+        cur = child;
+        break;
+      }
       if (m.op != cvc::state_mutation_op::set_value)
         return std::string(op_words(m.op)) + " on a link (" + at + ")";
-      // A value lands where a writable transparent link leads, and on the link node otherwise.
-      if (child->linkMode() != cvc::state::link_mode::transparent || !child->linkWritable())
-        return "a write on a link it may not write through (" + at + ")";
+      if (!through)
+        return std::string(); // on the link node's own value: its target is never written
       const cvc::state::link_resolution r = child->resolveLink();
       if (r.kind != cvc::state::link_resolution_kind::resolved || !r.target)
         return "a write through a link that leads nowhere (" + at + ")";
       const std::string target = r.target->fullName();
-      if (at_or_below(target, _root))
-        return std::string();
-      std::lock_guard<std::mutex> l(_mu);
-      for (const Hole &h : _holes)
-        if (h.path == at && h.writable)
-          return std::string(); // a settings hole planted read-write: as in process
-      return "a write through a link to outside its mount (" + at + " -> " + target + ")";
+      bool lands = at_or_below(target, _root);
+      {
+        std::lock_guard<std::mutex> l(_mu);
+        for (const Hole &h : _holes)
+          lands = lands || (h.path == at && h.writable); // a settings hole planted read-write
+      }
+      if (!lands)
+        return "a write through a link to outside its mount (" + at + " -> " + target + ")";
+      // As in process, a chain that passes a link a write may not go through is refused there
+      // (state::resolveWriteLink), and the apply would throw.
+      if (!r.read_only_hop.empty())
+        return "a write through a read-only link (" + at + " -> " + r.read_only_hop + ")";
+      return std::string();
     }
     cur = child;
   }
@@ -259,8 +327,8 @@ std::string MountWriteGate::check_apply(cvc::app &app, const cvc::state_mutation
           if (!at_or_below(target, _root))
             return std::string(op_words(m.op)) + " that takes a link to outside its mount (" +
                    n->fullName() + ")";
-          continue;
         }
+        // A link node's own children go with it too (not its target's).
         for (const std::string &c : n->childNames())
           if (cvc::state *child = n->findDescendant(c))
             todo.push_back(child);
@@ -290,11 +358,21 @@ std::uint64_t MountWriteGate::added_bytes(cvc::app &app, const cvc::state_mutati
   }
   for (std::size_t j = (cur ? i : 0); j < rest.size(); ++j)
     made += kSandboxStateNodeBytes + rest[j].size();
+  if (m.op == cvc::state_mutation_op::set_data) { // what it decodes to, past what it replaces
+    const cvc::buffer_check c = m.payload.kind == cvc::state_payload_kind::inline_bytes
+                                    ? cvc::check_buffer(m.type_name, m.payload.inline_bytes.data(),
+                                                        m.payload.inline_bytes.size())
+                                    : cvc::buffer_check{};
+    std::uint64_t held = 0;
+    {
+      std::lock_guard<std::mutex> l(_mu);
+      if (const auto it = _data.find(m.path); it != _data.end())
+        held = it->second;
+    }
+    return made + (c.bytes > held ? c.bytes - held : 0);
+  }
   const std::uint64_t old = (cur && i == rest.size()) ? cur->value().size() : 0;
-  const std::uint64_t now = m.op == cvc::state_mutation_op::set_value ? m.string_value.size()
-                            : m.op == cvc::state_mutation_op::set_data
-                                ? m.payload.inline_bytes.size()
-                                : old;
+  const std::uint64_t now = m.op == cvc::state_mutation_op::set_value ? m.string_value.size() : old;
   return made + (now > old ? now - old : 0);
 }
 
