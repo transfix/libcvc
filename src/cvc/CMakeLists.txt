@@ -649,6 +649,7 @@ set(SOURCE_FILES
   nav/nav_panels.cpp
   nav/nav_scrub.cpp
   nav/run_log.cpp
+  nav/run_collection.cpp
   nav/rollout_plant.cpp
   nav/dyn4_ledger.cpp
   ph/compose.cpp
