@@ -23,8 +23,8 @@
     60.9291573,
     23.5467224
   ],
-  "field_sha256": "b54eb3397111ef74739e3a351845f1f3892ffa2795c6e73df0fb4843b52329d0",
+  "field_sha256": "05d78000b1520c0ed40f6fbde40e3fc156886eafc37ed0db70ad790aa1fce40d",
   "debug_files": [],
   "made_by": "tools/volrover-goldens/make_goldens.py",
-  "platform": "Windows AMD64, Windows-10, Python 3.11.13"
+  "platform": "Linux x86_64, Linux-7.0.0-1020-azure-x86_64-with-glibc2.39, Python 3.12.3"
 }

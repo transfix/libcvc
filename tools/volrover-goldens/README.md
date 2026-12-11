@@ -670,9 +670,10 @@ padding (Find_Box_Dim's box came out negative and the legacy wrote out of bounds
 `volrover_quirks` (the legacy's prefilter bounds) on every case: **bit for bit**, the field and the
 isovalue, where the goldens were made (the same OS and compiler family, from the `.json`'s
 `platform`), and within 1e-4 elsewhere. The arithmetic is the legacy's, in float; what differs
-across platforms is libm. Under wasm (musl) `pow` in the prefilter rounds a last bit differently
-from MSVC's, and the sphere's two flow steps carry it to 1.8e-5 (17,893 of 64,000 points); the
-other cases stay within 2.3e-6.
+across platforms is libm. MSVC's `pow` in the prefilter rounds a last bit differently from glibc's
+and musl's (wasm), and the sphere's two flow steps carry it to 1.8e-5 (17,893 of 64,000 points);
+the other cases stay within 2.3e-6.
 
-**Platforms:** the goldens were made on Windows with MSVC 2022 (`/fp:precise`); CI's check makes
-them again on ubuntu-24.04 with GCC.
+**Platforms:** the goldens are CI's, made on ubuntu-24.04 with GCC and glibc by the check's job
+(its `volrover-goldens` artifact). Made on Windows with MSVC 2022 (`/fp:precise`), the sphere
+differs from them by the 1.8e-5 above, past `--check`'s 1e-5, so `--check` on Windows reports it.

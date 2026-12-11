@@ -167,9 +167,9 @@ bool golden_made_here(const std::string &json) {
 #endif
 }
 
-// The A/B's tolerance across libms: wasm's musl rounds pow's last bit differently from MSVC's in
-// the points' prefilter, and the sphere's two flow steps carry it to 1.8e-5 in a field in [0, 1];
-// the other cases stay within 2.3e-6.
+// The A/B's tolerance across libms: MSVC's pow rounds a last bit differently from glibc's and
+// musl's (wasm) in the points' prefilter, and the sphere's two flow steps carry it to 1.8e-5 in a
+// field in [0, 1]; the other cases stay within 2.3e-6.
 constexpr double kAcrossLibms = 1e-4;
 
 // How a result's volume differs from a legacy golden: points not bit for bit, and points off by
