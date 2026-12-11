@@ -13,8 +13,9 @@
   Lesser General Public License for more details.
 */
 
-// local_address_toward and valid_reported_address (state_identity.h). A file of its own: Asio's
-// Winsock headers must not meet state_identity.cpp's <windows.h>.
+// local_address_toward, valid_reported_address, split_target, unmapped_address and address_group
+// (state_identity.h). A file of its own: Asio's Winsock headers must not meet state_identity.cpp's
+// <windows.h>.
 
 #include <cctype>
 #include <cstring>
@@ -22,16 +23,13 @@
 #include <string>
 #if !defined(__EMSCRIPTEN__) && !defined(__wasi__) // no sockets to ask, nor Boost.Asio
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/udp.hpp>
 #endif
 
 namespace cvc {
 
-namespace {
-
-// TARGET's host and port, from "host:port", "[v6]:port", a gRPC target ("dns:///host:port",
-// "ipv4:1.2.3.4:5", "ipv6:[::1]:5") or a URL ("ws://host:port/path"). False when it names no host.
-[[maybe_unused]] bool split_target(std::string t, std::string &host, std::string &port) {
+bool split_target(std::string t, std::string &host, std::string &port) {
   for (const char *scheme : {"dns:///", "dns:", "ipv4:", "ipv6:"})
     if (t.rfind(scheme, 0) == 0) {
       t.erase(0, std::strlen(scheme));
@@ -59,7 +57,37 @@ namespace {
   return !host.empty();
 }
 
-} // namespace
+std::string unmapped_address(const std::string &address) {
+#if defined(__EMSCRIPTEN__) || defined(__wasi__)
+  return address;
+#else
+  boost::system::error_code ec;
+  const boost::asio::ip::address a = boost::asio::ip::make_address(address, ec);
+  if (ec || !a.is_v6() || !a.to_v6().is_v4_mapped())
+    return address;
+  return boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, a.to_v6()).to_string();
+#endif
+}
+
+std::string address_group(const std::string &address) {
+#if defined(__EMSCRIPTEN__) || defined(__wasi__)
+  return address;
+#else
+  boost::system::error_code ec;
+  const boost::asio::ip::address a = boost::asio::ip::make_address(address, ec);
+  if (ec)
+    return address;
+  if (a.is_v4())
+    return a.to_string();
+  const boost::asio::ip::address_v6 v6 = a.to_v6();
+  if (v6.is_v4_mapped())
+    return boost::asio::ip::make_address_v4(boost::asio::ip::v4_mapped, v6).to_string();
+  boost::asio::ip::address_v6::bytes_type b = v6.to_bytes();
+  for (std::size_t i = 8; i < b.size(); ++i)
+    b[i] = 0; // the /64: the interface identifier dropped, and the scope with it
+  return boost::asio::ip::make_address_v6(b).to_string() + "/64";
+#endif
+}
 
 std::string local_address_toward(const std::string &target) {
 #if defined(__EMSCRIPTEN__) || defined(__wasi__)

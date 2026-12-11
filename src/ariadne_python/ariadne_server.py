@@ -211,7 +211,9 @@ belong with them::
 ``serve_asgi(app, host=, port=, **config)`` serves an ASGI app with uvicorn on ``host.loop``; several
 are allowed. Their startup (an app's lifespan startup, the bind) runs before the relay accepts
 clients, and one that fails stops arisrvx, non-zero, before it listens. ``arisrvx --python main.py
---http-listen ADDR:PORT`` serves ``main.app`` for a program that does not call it.
+--http-listen ADDR:PORT`` serves ``main.app`` for a program that does not call it. A host of ``::``
+(``--http-listen [::]:PORT``) is IPv4 and IPv6 on one port, a socket each; any other IPv6 address
+is IPv6 only.
 
 Under plain ``python`` (no relay) the same program runs: Host keeps a tree of its own (pycvc's),
 a write lands at once, and ``run()`` takes SIGINT and SIGTERM itself.
@@ -1070,7 +1072,7 @@ class Host:
         # with sys.exit(3). Out of a task of its own, asyncio re-raises a SystemExit out of the
         # loop and so stops every task on it (risk 16), so it is caught here, inside the task.
         try:
-            await served.server.serve()
+            await served.server.serve(sockets=_any_family_sockets(served.server.config))
         except SystemExit as e:
             served.error = f"its startup failed (uvicorn exit {e.code})"
         except asyncio.CancelledError:
@@ -1562,6 +1564,42 @@ def _split_address(address: str) -> tuple[str, int]:
     if not sep or not port.isdigit():
         raise ValueError(f"{address!r} is not ADDR:PORT")
     return host.strip("[]") or "0.0.0.0", int(port)
+
+
+def _any_family_sockets(config) -> list[socket.socket] | None:
+    """For a server on ``::`` (``[::]:PORT``), a listening socket for each family on one port:
+    uvicorn binds through asyncio, which makes a socket on ``::`` IPv6 only, so ``::`` alone would
+    take no IPv4 client. Port 0 is one free port for both. None (uvicorn binds as usual) for any
+    other host, a ``uds`` or an ``fd``. Raises OSError when the port can't be bound."""
+    if config.host != "::" or config.uds or config.fd is not None:
+        return None
+    reuse = sys.platform != "win32"  # as asyncio's create_server: SO_REUSEADDR off Windows
+    for _ in range(20):
+        v6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        try:
+            v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            if reuse:
+                v6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            v6.bind(("::", config.port))
+        except OSError:
+            v6.close()
+            if config.port:
+                raise
+            continue
+        port = v6.getsockname()[1]
+        v4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if reuse:
+                v4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            v4.bind(("0.0.0.0", port))
+        except OSError:
+            v4.close()
+            v6.close()
+            if config.port:
+                raise
+            continue  # port 0: that port is taken on IPv4; another
+        return [v6, v4]
+    raise OSError(f"no port free on both IPv4 and IPv6 for [::]:{config.port}")
 
 
 def serve_asgi(app, *, host: str = "127.0.0.1", port: int = 8000, **config):

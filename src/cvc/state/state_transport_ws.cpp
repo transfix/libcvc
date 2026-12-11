@@ -40,6 +40,7 @@
 #ifndef __EMSCRIPTEN__
 #include <boost/asio/connect.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/ip/v6_only.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
@@ -59,10 +60,12 @@ namespace cvc {
 namespace {
 
 // An endpoint as "host:port", with an IPv6 address in brackets ("[::1]:5678"), as gRPC's
-// peer names it, so a reader can cut the port off (client_registry::address_host).
+// peer names it, so a reader can cut the port off (client_registry::address_host). An IPv4 peer
+// on a dual-stack listener ("::ffff:203.0.113.7") is written as its IPv4 address.
 template <class Endpoint> std::string endpoint_text(const Endpoint &ep) {
-  const std::string host = ep.address().to_string();
-  return (ep.address().is_v6() ? "[" + host + "]" : host) + ":" + std::to_string(ep.port());
+  const std::string host = unmapped_address(ep.address().to_string());
+  return (host.find(':') != std::string::npos ? "[" + host + "]" : host) + ":" +
+         std::to_string(ep.port());
 }
 
 namespace pb = ::cvc::transport::v1;
@@ -788,21 +791,19 @@ state_transport_ws::~state_transport_ws() {
 // ── small url/addr parsing helpers ──
 namespace {
 
-// "host:port" -> (host, port); a missing port defaults to `dflt`.
+// "host:port" or "[v6]:port" -> (host, port), an IPv6 host without its brackets (split_target,
+// state_identity.h); a missing port defaults to `dflt`.
 void split_host_port(const std::string &hp, std::string &host, std::string &port,
                      const char *dflt) {
-  auto colon = hp.find_last_of(':');
-  if (colon == std::string::npos) {
-    host = hp;
+  if (!split_target(hp, host, port))
+    host.clear();
+  if (port.empty())
     port = dflt;
-  } else {
-    host = hp.substr(0, colon);
-    port = hp.substr(colon + 1);
-  }
 }
 
-// "ws://host:port/path", "host:port/path", or "host:port" -> host, port, target. Returns false for
-// wss:// (TLS is Phase 2) or an empty host.
+// "ws://host:port/path", "host:port/path", or "host:port" -> host, port, target; the host may be an
+// IPv6 address in brackets ("ws://[::1]:7702/"). Returns false for wss:// (TLS is Phase 2) or an
+// empty host.
 bool parse_ws_url(const std::string &url, std::string &host, std::string &port,
                   std::string &target) {
   std::string s = url;
@@ -845,6 +846,8 @@ void state_transport_ws::start(const std::string &listen_addr, const std::string
   if (ec)
     throw std::runtime_error("state_transport_ws::start: open failed: " + ec.message());
   _impl->acceptor->set_option(net::socket_base::reuse_address(true), ec);
+  if (ep.address().is_v6() && ep.address().is_unspecified())
+    _impl->acceptor->set_option(net::ip::v6_only(false), ec); // "[::]" is both families
   _impl->acceptor->bind(ep, ec);
   if (ec)
     throw std::runtime_error("state_transport_ws::start: bind failed for '" + listen_addr +
@@ -854,7 +857,8 @@ void state_transport_ws::start(const std::string &listen_addr, const std::string
     throw std::runtime_error("state_transport_ws::start: listen failed: " + ec.message());
 
   auto local = _impl->acceptor->local_endpoint(ec);
-  _impl->listen_addr_resolved = host + ":" + std::to_string(local.port());
+  _impl->listen_addr_resolved = (host.find(':') != std::string::npos ? "[" + host + "]" : host) +
+                                ":" + std::to_string(local.port());
 
   _running.store(true);
   _impl->accept_thread = std::thread([this]() { accept_loop(); });
@@ -1100,15 +1104,21 @@ void state_transport_ws::stop() {
     return;
 
   // Wake the accept loop. A synchronous acceptor.accept() already blocked in another thread is NOT
-  // interrupted by closing the acceptor, so make a throwaway loopback connection: accept() returns
-  // it, the loop sees _running == false and breaks. Then close the acceptor.
+  // interrupted by closing the acceptor, so make a throwaway connection to it: accept() returns
+  // it, the loop sees _running == false and breaks. Then close the acceptor. The connection goes
+  // to the bound address, or for a wildcard bind to the loopback of its family: 127.0.0.1 is not
+  // listening when the acceptor is IPv6 only ("::1", or "::" where the OS keeps it IPv6 only).
   if (_impl->acceptor && _impl->acceptor->is_open()) {
     beast::error_code ec;
     auto ep = _impl->acceptor->local_endpoint(ec);
     if (!ec) {
+      net::ip::address wake = ep.address();
+      if (wake.is_unspecified())
+        wake = wake.is_v6() ? net::ip::address(net::ip::address_v6::loopback())
+                            : net::ip::address(net::ip::address_v4::loopback());
       try {
         tcp::socket waker(_impl->ioc);
-        waker.connect(tcp::endpoint(net::ip::make_address("127.0.0.1"), ep.port()), ec);
+        waker.connect(tcp::endpoint(wake, ep.port()), ec);
         waker.close(ec);
       } catch (const std::exception &) {
       }

@@ -95,6 +95,12 @@ TEST(ClientRegistry, TheIdIsTheDeviceAndAddressesAreItsFallback) {
   EXPECT_NE(b, reg.client_id("", "10.0.0.2", "203.0.113.8"));
   // The fields can't run into each other.
   EXPECT_NE(reg.client_id("", "1.2", "3.4"), reg.client_id("", "1.23", ".4"));
+  // An IPv6 address counts as its /64: a host moving within it (privacy addresses) keeps its id.
+  const std::string v6 = reg.client_id("", "2001:db8:1:2::7", "2001:db8:1:2::7");
+  EXPECT_EQ(v6, reg.client_id("", "2001:db8:1:2:aaaa::9", "2001:db8:1:2:ffff::1"));
+  EXPECT_NE(v6, reg.client_id("", "2001:db8:1:3::7", "2001:db8:1:3::7"));
+  // A dual-stack listener's IPv4 peer is its IPv4 address.
+  EXPECT_EQ(b, reg.client_id("", "10.0.0.2", "::ffff:203.0.113.7"));
   // Another salt (another relay, or a restart) gives another id.
   reg_t::options o = opts();
   o.salt = "other";
@@ -372,6 +378,10 @@ TEST(ClientRegistry, AddressHostDropsTheSchemeBracketsAndPort) {
   EXPECT_EQ(reg_t::address_host("2001:db8::1"), "2001:db8::1");
   EXPECT_EQ(reg_t::address_host("ipv6:%5Bfe80::1%25eth0%5D:1"), "fe80::1%eth0");
   EXPECT_EQ(reg_t::address_host(""), "");
+  // A dual-stack listener's IPv4 peer, from gRPC or written bare.
+  EXPECT_EQ(reg_t::address_host("ipv6:%5B::ffff:203.0.113.7%5D:5000"), "203.0.113.7");
+  EXPECT_EQ(reg_t::address_host("[::FFFF:127.0.0.1]:5000"), "127.0.0.1");
+  EXPECT_EQ(reg_t::address_host("::ffff:203.0.113.7"), "203.0.113.7");
 }
 
 TEST(ClientRegistry, UtcIsoIsToTheSecond) {
@@ -775,6 +785,24 @@ TEST(RconGuard, ThreeWrongTriesLockOutAndTheLockDoubles) {
   // A right password clears both.
   g.succeeded("1.2.3.4", "ca");
   EXPECT_EQ(g.wait("1.2.3.4", "ca", 35.0), 0.0);
+}
+
+TEST(RconGuard, AnIpv6AddressCountsAsItsSlash64) {
+  conf::rcon_guard g;
+  // A new address in the /64 for each try, and a new client each time: still one address.
+  g.failed("2001:db8:1:2::1", "c1", 1.0);
+  g.failed("2001:db8:1:2::2", "c2", 2.0);
+  g.failed("2001:db8:1:2:ffff::3", "c3", 3.0);
+  EXPECT_DOUBLE_EQ(g.wait("2001:db8:1:2::4", "c4", 3.0), 30.0);
+  EXPECT_EQ(g.wait("2001:db8:1:3::1", "c4", 3.0), 0.0) << "another /64 is another address";
+  g.succeeded("2001:db8:1:2::9", "c4");
+  EXPECT_EQ(g.wait("2001:db8:1:2::1", "c5", 4.0), 0.0) << "a right password clears the /64";
+  // IPv4 stays per address, and a mapped address is its IPv4 address.
+  g.failed("1.2.3.4", "d1", 5.0);
+  g.failed("::ffff:1.2.3.4", "d2", 6.0);
+  g.failed("1.2.3.4", "d3", 7.0);
+  EXPECT_GT(g.wait("1.2.3.4", "d4", 7.0), 0.0);
+  EXPECT_EQ(g.wait("1.2.3.5", "d4", 7.0), 0.0);
 }
 
 // A rename's name is in the room at once, before the client's presence.joined has arrived, so a

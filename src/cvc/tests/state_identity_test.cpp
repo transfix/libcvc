@@ -124,3 +124,49 @@ TEST(StateIdentity, AGuestPasswordGoesAsAHashThatFitsTheTokenSlot) {
   EXPECT_NE(b, cvc::guest_password_bearer("correct horse battery stapl"));
   EXPECT_EQ(b.find("horse"), std::string::npos);
 }
+
+TEST(StateIdentity, SplitTargetTakesBracketedIpv6) {
+  std::string host, port;
+  ASSERT_TRUE(cvc::split_target("[::]:7702", host, port));
+  EXPECT_EQ(host, "::");
+  EXPECT_EQ(port, "7702");
+  ASSERT_TRUE(cvc::split_target("ws://[2001:db8::1]:7702/room", host, port));
+  EXPECT_EQ(host, "2001:db8::1");
+  EXPECT_EQ(port, "7702");
+  ASSERT_TRUE(cvc::split_target("ipv6:[::1]:50051", host, port));
+  EXPECT_EQ(host, "::1");
+  EXPECT_EQ(port, "50051");
+  ASSERT_TRUE(cvc::split_target("[::1]", host, port));
+  EXPECT_EQ(host, "::1");
+  EXPECT_EQ(port, "");
+  ASSERT_TRUE(cvc::split_target("0.0.0.0:7702", host, port));
+  EXPECT_EQ(host, "0.0.0.0");
+  EXPECT_EQ(port, "7702");
+  ASSERT_TRUE(cvc::split_target("relay.example.org", host, port));
+  EXPECT_EQ(host, "relay.example.org");
+  EXPECT_EQ(port, "");
+  EXPECT_FALSE(cvc::split_target("[::1", host, port));
+  EXPECT_FALSE(cvc::split_target(":7702", host, port));
+}
+
+#if !defined(__EMSCRIPTEN__) && !defined(__wasi__)
+TEST(StateIdentity, AMappedAddressIsItsIpv4Address) {
+  EXPECT_EQ(cvc::unmapped_address("::ffff:203.0.113.7"), "203.0.113.7");
+  EXPECT_EQ(cvc::unmapped_address("::FFFF:127.0.0.1"), "127.0.0.1");
+  EXPECT_EQ(cvc::unmapped_address("203.0.113.7"), "203.0.113.7");
+  EXPECT_EQ(cvc::unmapped_address("2001:db8::1"), "2001:db8::1");
+  EXPECT_EQ(cvc::unmapped_address("not an address"), "not an address");
+}
+
+TEST(StateIdentity, AnAddressGroupIsIpv4OrAnIpv6Slash64) {
+  EXPECT_EQ(cvc::address_group("203.0.113.7"), "203.0.113.7");
+  EXPECT_EQ(cvc::address_group("2001:db8:1:2::7"), "2001:db8:1:2::/64");
+  EXPECT_EQ(cvc::address_group("2001:DB8:1:2:ffff:ffff:ffff:ffff"), "2001:db8:1:2::/64");
+  EXPECT_NE(cvc::address_group("2001:db8:1:3::7"), cvc::address_group("2001:db8:1:2::7"));
+  EXPECT_EQ(cvc::address_group("::ffff:203.0.113.7"), "203.0.113.7");
+  EXPECT_EQ(cvc::address_group("fe80::1%1"), "fe80::/64");
+  EXPECT_EQ(cvc::address_group("::1"), "::/64");
+  EXPECT_EQ(cvc::address_group(""), "");
+  EXPECT_EQ(cvc::address_group("guest"), "guest");
+}
+#endif
