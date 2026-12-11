@@ -10,7 +10,9 @@ packages to it (§2.4). V11b, T5b, SDK-4, SDK-7 and DT1 have merged too. **AR1 p
 apps to their legacy repos (§9 item 2): arirov is a thin layer of documents in transfix/volrover
 (transfix/volrover#54), beside the legacy code until parity, and arimol will be in
 transfix/TexMol; libcvc keeps the pieces arirov needed (transfix/libcvc#1755). Part 2 gives
-`arigl` a `test` for its tool runs and mesh_lab and fe_lab a dataset source.
+`arigl` a `test` for its tool runs and mesh_lab and fe_lab a dataset source. **AM1 has started**
+(§6.3): arimol v1 is in review in transfix/TexMol#8, with the one libcvc piece it needed
+beyond arirov's, `mol/surface`; its HLS window waits for V4 (#1816).
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
 in volrover and texmol that we havent ported, then we need new versions of both volrover and texmol
@@ -704,12 +706,12 @@ build (cyconv §2.5). arimol's parity list is what TexMol computes and shows, no
 
 | TexMol | arimol | Status |
 |---|---|---|
-| Molecule rendering: ball-and-stick, impostors, secondary structure, surfaces | `mol/molecule` styles over the molecular nodes | M0 part 2 |
-| Surfaces: blur, SAS, skin, area and volume | `mol/surface` | T1 part 2 |
-| HLS surface (SES) | `volume/hls_surface`, with an atoms input | V4 / T2 |
+| Molecule rendering: ball-and-stick, impostors, secondary structure, surfaces | `mol/molecule` styles over the molecular nodes | M0 part 2; in arimol (AM1) |
+| Surfaces: blur, SAS, skin, area and volume | `mol/surface` | T1 part 2; the window, SES and blur with the area and volume, built for AM1 |
+| HLS surface (SES) | `volume/hls_surface`, with an atoms input | V4 (#1816) / T2; arimol's menu item is there, disabled |
 | Pockets (morphological) | `mol/pockets` | T2 |
-| Pocket-Tunnel | `mesh/pocket_tunnel` | T5's component |
-| Secondary structures | `mesh/secondary_structures` | T5's component |
+| Pocket-Tunnel | `mesh/pocket_tunnel` | T5's component; in arimol (AM1) |
+| Secondary structures | `mesh/secondary_structures` | T5's component; in arimol (AM1) |
 | Molecular characteristics, interfaces, the docking filters | `mol/characteristics` | T3 |
 | Curvatures, Coulomb colouring | `mol/surface` options | T6 |
 | Volumes (`.rawiv`, `.mrc`, `.dx`) | `volume/` | Built, `.dx` is T6 |
@@ -724,6 +726,13 @@ build (cyconv §2.5). arimol's parity list is what TexMol computes and shows, no
 - **AM1 arimol v1 (M–L):** molecules with their styles, surfaces, HLS, pockets, tunnels and
   secondary structures, volumes, the data browser and the dev tools; standalone first. Needs M0
   part 2, T1 part 2, V4 and T5's components.
+  *Started (2026-12-11):* transfix/TexMol#8, documents only, as arirov is in
+  transfix/volrover#54: `share/arimol/main.ari` with the molecule view, the molecular surface
+  (`mol/surface`, added to libcvc for it: an SES or blur field, then its isosurface, put beside
+  the molecule), Pocket-Tunnel and secondary structures on the surface, volumes, the data browser
+  and the dev tools; `bin/arimol`, `recipes/arimol` (ariglx), and `arigl test` documents on 1GRL
+  in its CI. libcvc needed nothing else beyond arirov's pieces (#1755). Not in it yet: HLS (V4,
+  #1816, a disabled menu item until it merges); pockets (T2), T3, T6 and F2Dock are later phases.
 - **AM2 arimol analysis and docking (M):** T3, T4 and T6's windows; aridock mounted for docking,
   locally and against the F2Dock service (F3, F4).
 - **AM3 arimol in the shell, and the retirement (S–M):** as AR3; then TexMol's Qt app retires from
@@ -906,7 +915,7 @@ Sizes as in the VolumeRover plan: S is a PR or two, M a few, L a short series.
 | AR1 arirov v1 | M | §5.3; part 1 built (transfix/volrover#54, its libcvc pieces transfix/libcvc#1755), part 2 `arigl test` and the lab nodes' dataset source | CC1, PP1, SDK-7, SDK-4 + open, DT1, V0, T5b |
 | AR2 arirov v2 | rolling | §5.3, a window per V phase | AR1 and each V phase |
 | AR3 arirov in the shell, retirement | M | §5.3 | AR2's parity, SH3, SH6, SH7, SH10 |
-| AM1 arimol v1 | M–L | §6.3 | CC1, M0b, T1b, V4, T5b, AR1's data browser |
+| AM1 arimol v1 | M–L | §6.3; started in transfix/TexMol#8 with libcvc's `mol/surface`, HLS to follow V4 | CC1, M0b, T1b, V4, T5b, AR1's data browser |
 | AM2 arimol analysis and docking | M | §6.3 | AM1, T3, T4, T6, F3 |
 | AM3 arimol in the shell, retirement | S–M | §6.3 | AM2, as AR3 |
 

@@ -1,0 +1,238 @@
+# surface.ari — a REUSABLE Ariadne component: a molecule's surface, the isosurface of one of its
+# fields, with the area it has and the volume it encloses (cvc::mol::surface over cvc::mol::ses or
+# cvc::mol::blur; docs/roadmap/TEXMOL-F2DOCK-ARISRV-ROADMAP.md §2.2, T1 part 2). TexMol's
+# molecular surface, and arimol's Surfaces window (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §6).
+#
+# It views a molecule the app put on the state tree (a dataset's molecule, data.<source>.molecule:
+# a `data:` entry decoded as a molecule from .pdb, .ent, .pqr or .xyzr) and never loads a file:
+# opening one is the app's job. Run makes the surface in two jobs beside the frame, one after the
+# other under the same keys (on single-threaded wasm too), their progress in the window:
+#   1. the field: mol.ses-start (Field: SES, the solvent-excluded surface's field, SkinRegion2's)
+#      or mol.blur-start (Field: Blur, a Gaussian density, GOABlur's) on the molecule;
+#   2. the surface: mol.surface-start on that field, at the probe radius for SES (where the probe
+#      can't reach) and at Isovalue for a blur (1 is each atom's own sphere).
+# Stop ends the running one at its next step. When the second is done, (mol-surface-step) puts the
+# surface beside the molecule on the same tree, the result dataset's outputs (data-put), where scene
+# nodes draw them:
+#     - node: surface                                # the triangles, facing out
+#       source: { data: mol, item: surface }
+# `surface` is the mesh (none with Mesh off: then only the area and the volume are measured) and
+# `field` the volume it is an isosurface of. Each run replaces them (the dataset's rev goes up, so
+# every node viewing it redraws).
+#
+# The parameters are the ops' tables, in PP1's generated panels, seeded from the tables
+# (params.defaults) the first time: <job>.ses.* ses_params' (cvc/mol/ses.h,
+# cvc://components/params/mol_ses_panel.ari), <job>.blur.* blur_params' (cvc/mol/blur.h,
+# mol_blur_panel.ari) and <job>.params.* surface_params' (cvc/mol/surface.h, mol_surface_panel.ari),
+# whose isovalue a blur uses (seeded 1, the atoms' spheres; an SES's level is its probe radius).
+# <job>.field is ses or blur.
+#
+# Import the file for its unit and its functions:
+#   surface       the window
+#       args: source (molecule)  the dataset holding the molecule (data.<source>)
+#             item (molecule)    its output with the molecule
+#             result (molecule)  the dataset the surface goes in, as its outputs `surface` and
+#                                `field`: beside the molecule by default
+#             job (mol_surface)  the state prefix of the jobs' keys: busy, stoppable, status,
+#                                progress, phase, pid, result (cvc/core/job_keys.h), and field,
+#                                stage, ses.*, blur.*, params.*, info.*
+#             title (Molecular surface), id (mol_surface)
+#   (mol-surface-step JOB RESULT)   call from on_tick: seeds JOB's parameters once; once the field
+#                                is done starts the surface on it, and once the surface is done puts
+#                                it in the dataset RESULT and its numbers under JOB.info.{field,
+#                                isovalue, triangles, area, volume}
+#   (mol-surface-run JOB SOURCE ITEM)   the Run button: starts the field of data.SOURCE.ITEM with
+#                                JOB's parameters; returns the task's pid
+#   (mol-surface-defaults JOB)   the Defaults button: the tables' defaults back in JOB's parameters
+#
+# Use it:
+#     import: cvc://components/mol/surface.ari
+#     data:
+#       mol: 1grl.pdb
+#     on_tick: (mol-surface-step "mol_surface" "mol")
+#     windows:
+#       - include: surface
+#         args: { source: mol, result: mol }
+#     scene:
+#       nodes:
+#         - { node: protein, type: molecule, source: { data: mol } }
+#         - { node: surface, source: { data: mol, item: surface } }
+
+import:
+  - cvc://components/params/mol_ses_panel.ari
+  - cvc://components/params/mol_blur_panel.ari
+  - cvc://components/params/mol_surface_panel.ari
+
+functions: |
+  ; The tables' fields, in their order: ses_params, blur_params, surface_params.
+  (defun mol-surface-ses-fields ()
+    (list "probe_radius" "dims" "depth" "enlarged_radius" "box" "color_by" "texmol_quirks"))
+  (defun mol-surface-blur-fields ()
+    (list "function" "blobbiness" "resolution" "dims" "padding" "cutoff" "snap_centres" "box"
+          "color_by"))
+  (defun mol-surface-surface-fields () (list "isovalue" "mesh"))
+  ; A table's default as the text its panel's widget keeps: a bool as 1 or 0, a list as [a, b], a
+  ; name as it is, a number as its shortest text.
+  (defun mol-surface-text (v)
+    (if (= (type-of v) "bool")
+      (if v "1" "0")
+      (if (is-list v)
+        (begin
+          (set s "")
+          (for e v (set s (if (= s "") (str e) (str-concat s ", " (str e)))))
+          (str-concat "[" s "]"))
+        (if (is-string v) v (str v)))))
+  ; The defaults of the op NAME's table in JOB.<under>.*.
+  (defun mol-surface-fill (job under name fields)
+    (set d (params.defaults name))
+    (for k fields
+      (state-set (str-concat job "." under "." k) (mol-surface-text (get-attr d k)))))
+  ; The tables' defaults in JOB's parameters; a blur's surface at 1, its atoms' spheres.
+  (defun mol-surface-defaults (job)
+    (mol-surface-fill job "ses" "mol.ses" (mol-surface-ses-fields))
+    (mol-surface-fill job "blur" "mol.blur" (mol-surface-blur-fields))
+    (mol-surface-fill job "params" "mol.surface" (mol-surface-surface-fields))
+    (state-set (str-concat job ".params.isovalue") "1"))
+  ; JOB's parameters seeded the first time (JOB.seeded says it was: a panel's widget writes its
+  ; own default to its key when shown, so no parameter's key can say it), the field SES.
+  (defun mol-surface-seed (job)
+    (if (= (or (state-get (str-concat job ".seeded")) "") "")
+        (begin (mol-surface-defaults job) (state-set (str-concat job ".seeded") "1"))
+        #f)
+    (set f (state-get (str-concat job ".field")))
+    (if (or (is-null f) (= f "")) (state-set (str-concat job ".field") "ses") #f))
+  ; JOB.<under>.* as the dict an op takes.
+  (defun mol-surface-dict (job under fields)
+    (set p (dict))
+    (for k fields
+      (set-attr p k (state-get (str-concat job "." under "." k))))
+    p)
+  ; The surface's parameters: an SES's level is its probe radius, a blur's JOB.params.isovalue.
+  (defun mol-surface-level (job)
+    (set p (mol-surface-dict job "params" (mol-surface-surface-fields)))
+    (if (= (state-get (str-concat job ".field")) "blur") #f
+        (set-attr p "isovalue" (state-get (str-concat job ".ses.probe_radius"))))
+    p)
+  ; Start the field of data.SOURCE.ITEM with JOB's parameters: its keys under JOB, its pid
+  ; returned. (mol-surface-step) starts the surface once it is done.
+  (defun mol-surface-run (job source item)
+    (mol-surface-seed job)
+    (set input (str-concat "data." source "." item))
+    (state-set (str-concat job ".stage") "field")
+    (if (= (state-get (str-concat job ".field")) "blur")
+        (mol.blur-start input (mol-surface-dict job "blur" (mol-surface-blur-fields)) job)
+        (mol.ses-start input (mol-surface-dict job "ses" (mol-surface-ses-fields)) job)))
+  ; A number rounded to TENTHS: 1234.5678 -> 1234.6 (for 10).
+  (defun mol-surface-round (x tenths)
+    (/ (math.round (* tenths x)) (float tenths)))
+  ; From on_tick: once the run JOB last started is done, the next stage. After the field, the
+  ; surface on it under the same keys (the field held at JOB.field_data); after the surface, the
+  ; mesh and the field as RESULT's outputs `surface` and `field`, and the numbers under
+  ; JOB.info.*. JOB.stored names the last run taken in; JOB.stage the one running, "" once the run
+  ; is over: written last, after the outputs and the numbers (a resident runs in slices, so a
+  ; program waiting on the stage would otherwise see some of them and not the rest).
+  (defun mol-surface-step (job result)
+    (mol-surface-seed job)
+    (set pid (state-get (str-concat job ".pid")))
+    (if (and (not (is-null pid)) (!= pid "")
+             (= (state-get (str-concat job ".busy")) "0")
+             (!= pid (state-get (str-concat job ".stored"))))
+      (begin
+        (state-set (str-concat job ".stored") pid)
+        (set r (state-data-get (str-concat job ".result")))
+        (if (= (state-get (str-concat job ".stage")) "field")
+          ; The field is done (or failed, or was stopped: no result, and its status says so).
+          (if r
+            (try
+              (begin
+                (state-data-set (str-concat job ".field_data") r)
+                (state-set (str-concat job ".stage") "surface")
+                (mol.surface-start r (mol-surface-level job) job))
+              (catch (Exception e)
+                (state-set (str-concat job ".stage") "")
+                (state-set (str-concat job ".status")
+                           (str-concat "the surface could not start: " (get-attr e "message")))))
+            (state-set (str-concat job ".stage") ""))
+          ; The surface is done (or failed, or was stopped).
+          (begin
+            (if r
+              (begin
+                (set field (state-data-get (str-concat job ".field_data")))
+                (data-put result "surface" (get-attr r "mesh"))
+                (if (is-null field) #f (data-put result "field" field))
+                (state-set (str-concat job ".info.field") (state-get (str-concat job ".field")))
+                (state-set (str-concat job ".info.isovalue") (str (get-attr r "isovalue")))
+                (state-set (str-concat job ".info.triangles") (str (get-attr r "triangles")))
+                (state-set (str-concat job ".info.area")
+                           (str (mol-surface-round (get-attr r "area") 10)))
+                (state-set (str-concat job ".info.volume")
+                           (str (mol-surface-round (get-attr r "volume") 10))))
+              #f)
+            (state-set (str-concat job ".stage") ""))))
+      #f))
+
+units:
+  surface:
+    args: { source: molecule, item: molecule, result: molecule, job: mol_surface, title: Molecular surface, id: mol_surface }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - text: "molecule"
+        bind: data.{source}.status
+        tooltip: "the dataset the atoms come from (data.{source}.{item}): ready once the app has it"
+      - text: "status"
+        bind: "{job}.status"
+      - progress: progress
+        bind: "{job}.progress"
+        hi: 100
+        overlay: "{job}.phase"
+      - text: "stage"
+        bind: "{job}.stage"
+        tooltip: "field: making the field from the atoms; surface: its isosurface, then its area and volume"
+      - text: "triangles"
+        bind: "{job}.info.triangles"
+      - text: "area (Å²)"
+        bind: "{job}.info.area"
+        tooltip: "the field's isosurface area at the surface's level (the contour spectrum's): the same with Mesh on or off"
+      - text: "volume (Å³)"
+        bind: "{job}.info.volume"
+        tooltip: "the volume where the field is at least the level: the volume the surface encloses"
+      - text: "level"
+        bind: "{job}.info.isovalue"
+        tooltip: "the field's value on the surface: an SES's probe radius, a blur's isovalue"
+      - separator
+      - combo: Field
+        bind: "{job}.field"
+        options: [SES (solvent-excluded surface), Blur (Gaussian density)]
+        values: [ses, blur]
+        tooltip: "SES: where a probe of the probe radius can't reach, TexMol's molecular surface; Blur: each atom a Gaussian blob, its surface at the isovalue"
+      - type: group
+        visible_when: (!= (state-get "{job}.field") "blur")
+        children:
+          - include: mol_ses_params
+            args: { keys: "{job}.ses" }
+          - checkbox: Mesh
+            bind: "{job}.params.mesh"
+            tooltip: "extract the surface's triangles; off, only its area and enclosed volume"
+      - type: group
+        visible_when: (= (state-get "{job}.field") "blur")
+        children:
+          - include: mol_blur_params
+            args: { keys: "{job}.blur" }
+          - include: mol_surface_params
+            args: { keys: "{job}.params" }
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - button: Run
+            on: (mol-surface-run "{job}" "{source}" "{item}")
+            disabled_when: (or (= (state-get "{job}.busy") "1") (!= (or (state-get "{job}.stage") "") "") (!= (state-get "data.{source}.status") "ready"))
+            tooltip: "the field, then its surface, with these parameters, as jobs beside the frame"
+          - button: Stop
+            on: (job.cancel (int (state-get "{job}.pid")))
+            enabled_when: (= (state-get "{job}.stoppable") "1")
+            tooltip: "end the running job at its next step; the surface from the last run stays"
+          - button: Defaults
+            on: (mol-surface-defaults "{job}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the parameters' defaults (TexMol's)"

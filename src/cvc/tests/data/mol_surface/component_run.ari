@@ -1,0 +1,21 @@
+# component_run.ari — molecular_surface_test's document: the surface component
+# (cvc://components/mol/surface.ari) over a molecule the app makes (the test's generator, PDB entry
+# 1GRL from examples/data/molecules), its jobs under `ms`. The test clicks Run once the molecule is
+# ready; on_tick starts the surface once the field is done and puts it beside the molecule.
+
+meta:
+  name: molecular surface component test
+  min_libcvc: 4.0.0
+
+import:
+  - cvc://components/mol/surface.ari
+
+data:
+  mol:
+    generate: mol_surface_test_molecule
+
+on_tick: (mol-surface-step "ms" "mol")
+
+windows:
+  - include: surface
+    args: { source: mol, result: mol, job: ms, title: Surface }
