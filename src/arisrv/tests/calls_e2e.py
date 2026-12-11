@@ -9,6 +9,12 @@ client runs its checks against it (`run DIR GRPC WS RCON`), minting each member'
 relay is sent SIGHUP, which reloads the keys, and stopped. It passes when the client exits 0, the
 relay stops cleanly, its log has each line below, and it never logged a token. Exit 77 skips (a
 build without device keys).
+
+    python calls_e2e.py --relay ARISRVX --client ARISRV_CALLS_E2E --program call_stream_hooks.py
+
+runs arisrvx with that program, and the client's byte streams (`streams DIR GRPC WS`) in place of
+its checks: the program's hooks must hear of the main room's streams and never of a call room's
+(the arisrvx_calls_stream_hooks ctest).
 """
 
 import argparse
@@ -33,13 +39,25 @@ EXPECT = [
 ]
 # The driver empties the key file before SIGHUP: an empty set is taken, refusing every token.
 EXPECT_HUP = r"calls: SIGHUP: 0 key\(s\) from"
+# With --program call_stream_hooks.py: its hooks hear the main room's streams, and nothing of the
+# call room's (A1 to A2).
+EXPECT_PROGRAM = [
+    r"call e2e3: 71 joined as A1",
+    r"call e2e3: 72 joined as A2",
+    r"call_stream_hooks: asked M1 -> M2 'deny-me'",
+    r"call_stream_hooks: asked M1 -> M2 'main-ok'",
+    r"call_stream_hooks: closed M1 -> M2 done",
+]
+REJECT_PROGRAM = r"call_stream_hooks: (asked|closed) A[12] "
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--relay", required=True)
     ap.add_argument("--client", required=True)
+    ap.add_argument("--program", help="arisrvx's Python program: the streams run")
     a = ap.parse_args()
+    expect = EXPECT_PROGRAM if a.program else EXPECT
 
     with tempfile.TemporaryDirectory() as d:
         made = subprocess.run([a.client, "keys", d])
@@ -59,7 +77,8 @@ def main() -> int:
              "--call-issuer", "https://txwtf.test",
              "--call-audience", "wss://relay.test/e2e",
              "--call-grace-s", "1",
-             "--rcon-password-file", os.path.join(d, "rcon.txt")],
+             "--rcon-password-file", os.path.join(d, "rcon.txt")]
+            + (["--python", a.program] if a.program else []),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
             errors="replace")
         lines = []
@@ -85,6 +104,17 @@ def main() -> int:
         try:
             if not serving.wait(60) or "grpc" not in port or "ws" not in port:
                 print("calls_e2e: the relay did not come up")
+            elif a.program:
+                client = subprocess.run(
+                    [a.client, "streams", d, f"127.0.0.1:{port['grpc']}",
+                     f"127.0.0.1:{port['ws']}"],
+                    timeout=100)
+                status = client.returncode
+                # The program hears a close after the client has seen it: wait for its line.
+                deadline = time.time() + 5
+                while time.time() < deadline and not any(
+                        re.search(EXPECT_PROGRAM[-1], x) for x in lines):
+                    time.sleep(0.05)
             else:
                 client = subprocess.run(
                     [a.client, "run", d, f"127.0.0.1:{port['grpc']}",
@@ -111,11 +141,14 @@ def main() -> int:
         out = "".join(lines)
         print("---- relay ----")
         print(out)
-        missing = [e for e in EXPECT if not re.search(e, out)]
-        if hasattr(signal, "SIGHUP") and not re.search(EXPECT_HUP, out):
+        missing = [e for e in expect if not re.search(e, out)]
+        if not a.program and hasattr(signal, "SIGHUP") and not re.search(EXPECT_HUP, out):
             missing.append(EXPECT_HUP)
         for e in missing:
             print(f"calls_e2e: the relay's log has no line matching {e!r}")
+        heard = re.findall(REJECT_PROGRAM + ".*", out) if a.program else []
+        for h in heard:
+            print(f"calls_e2e: the program heard of a call room's stream: {h}")
         # Every JWT starts with a base64url JSON object's '{"': the relay must never log one.
         leaked = "eyJ" in out
         if leaked:
@@ -127,7 +160,8 @@ def main() -> int:
             print(f"calls_e2e: the relay exited {relay_status}")
         if status != 0:
             print(f"calls_e2e: the client exited {status}")
-        return 0 if status == 0 and not missing and not leaked and relay_status == 0 else 1
+        ok = status == 0 and not missing and not heard and not leaked and relay_status == 0
+        return 0 if ok else 1
 
 
 if __name__ == "__main__":

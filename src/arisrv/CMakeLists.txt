@@ -701,6 +701,16 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
              COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/calls_e2e.py"
                      --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arisrv_calls_e2e>)
     set_tests_properties(arisrv_calls PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+    # Under arisrvx a call room's byte streams are not the program's: tests/call_stream_hooks.py
+    # refuses every stream but one tag, and its hooks hear the main room's streams and never the
+    # one between two members of a call.
+    if(TARGET arisrvx)
+      add_test(NAME arisrvx_calls_stream_hooks
+               COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/calls_e2e.py"
+                       --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:arisrv_calls_e2e>
+                       --program "${_srv_tests}/call_stream_hooks.py")
+      set_tests_properties(arisrvx_calls_stream_hooks PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+    endif()
     # With --call-keys, call-* names the call rooms: a main room of that name is refused.
     # tests/call_keys.json is the test-only key of the TX.WTF interop vector.
     add_test(NAME arisrv_calls_room_name
