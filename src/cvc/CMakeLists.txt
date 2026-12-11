@@ -1955,6 +1955,10 @@ list(APPEND SOURCE_FILES ariadne/program_host.cpp ariadne/sandbox_programs.cpp
      ariadne/sandbox_calls.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/program_host.h
      ../../inc/cvc/ariadne/sandbox_programs.h ../../inc/cvc/ariadne/sandbox_calls.h)
+# SH17d: buffers a sandbox process and the shell hand each other in chunks (4.6); the pipe's
+# chunk requests carry them, but the class does not need the pipe.
+list(APPEND SOURCE_FILES ariadne/sandbox_buffers.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_buffers.h)
 # SH17f: moving a running application out (4.14): the snapshot's bytes and the moved pids'
 # forwarder. It needs no pipe of its own.
 list(APPEND SOURCE_FILES ariadne/sandbox_move.cpp)

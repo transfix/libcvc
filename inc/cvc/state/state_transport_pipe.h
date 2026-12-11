@@ -170,6 +170,13 @@ public:
   // the registered shard's snapshot under the request's prefix.
   using snapshot_source = std::function<std::vector<snapshot_entry>(const std::string &prefix)>;
   void set_snapshot_source(snapshot_source fn);
+  // What a ChunkRequest from the peer is answered from before the registered shard's blob store:
+  // true, with the chunk's bytes, when the source holds `digest` (ARIADNE_SHELL_SH17.md 4.6: the
+  // buffers a sandbox process and the shell offer each other, sandbox_buffers.h). Runs on the
+  // reader's thread, with no lock of the transport's held.
+  using chunk_source =
+      std::function<bool(const std::string &digest, std::vector<unsigned char> &out)>;
+  void set_chunk_source(chunk_source fn);
 
   // ── Counters ──
   std::uint64_t frames_in() const noexcept { return _frames_in.load(); }
