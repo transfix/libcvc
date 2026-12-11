@@ -15222,6 +15222,8 @@ TEST(AriadneWorldVehicles, AnEntityKeepsALegOfNavStatsOnItsNavigator) {
   const std::string allowed = "controllers: [nav@1, none]";
   ASSERT_NE(doc.find(allowed), std::string::npos);
   doc.replace(doc.find(allowed), allowed.size(), "controllers: [nav@1, none, pose]");
+  // On a paused clock: the world runs the steps asked for and none on real time.
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
   cvc::app app;
   AppRuntime art(app, "");
   art.load(write_doc("entity_nav_stats", doc).string());
