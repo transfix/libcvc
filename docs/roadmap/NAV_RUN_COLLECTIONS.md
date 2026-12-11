@@ -174,6 +174,14 @@ state and writes the windows' cells; the `.ari` draws them.
 | **Training** | for the selected training, its history's series (`chart:`), and the held-out metric of its checkpoints from the collection's episodes | `runs.sel` → `runs.train.*` |
 | **World** | the selected world: short id, family, member, role, every param, measured columns, and its digest once built | `runs.sel` → `runs.world.*` |
 
+**Columns that follow the collection.** `table:` takes its columns from the document (`columns:` and one `cells:`
+template a column), but the Runs table's columns are the collection's: its world parameters and metrics, which differ
+from one collection to the next. RC2 adds, generically, **columns from state**: `columns: {bind: <key>}` reads
+`<key>.<j>.{label, width, sort}` and `cells: {bind: <key>}` draws row `i`, column `j` as the text at
+`<key>.<i>.<j>`, so any document can show a table whose columns it learns at run time. The fallback, if that is not
+wanted, is fixed slots (world, family, member, role, policy and six chosen columns whose names show above the table),
+which loses real column headers (Q7).
+
 **Open a run.** Activating a row (`on_activate`) opens it on the document's one world:
 - an episode with a `log` → `replay_view` on that log; the transport, Stats and Ledger are the nav lab's own;
 - a training → the scrubber on its history (`nav_lab_scrub.ari`), on the world the row names;
@@ -267,7 +275,7 @@ form writes every effective parameter (WORLD_IDENTITY §2.2). Two ways:
 | # | What | Where | Size | Needs |
 |---|---|---|---|---|
 | RC1 | **The format and the library**: `cvc.nav.runs/1`, `run_collection` (open, index, world columns, where, group, aggregate, contrast, trend, the seeded cluster bootstrap), the run log header's `world.id`/`world.spec`/`world.digest` and an exact seed, `read_training_history` keeping the header's world fields, `cvc nav runs index\|ls\|agg\|contrast\|measure`, pycvc. Tests: the bootstrap's numbers golden, a contrast pairs only on its keys, a directory of run logs and histories indexes with no producer change, an unresolved world is listed | libcvc | M | — |
-| RC2 | **The component**: `runs_view`, `nav_lab_runs.ari` (Runs, By terrain, Map, Training, World), the `nav_runs` data decoder, `examples/ariadne/nav_runs`, `pycvc_gl.nav_lab runs` | libcvc | M | RC1 |
+| RC2 | **The component**: `table:` columns from state (Q7), `runs_view`, `nav_lab_runs.ari` (Runs, By terrain, Map, Training, World), the `nav_runs` data decoder, `examples/ariadne/nav_runs`, `pycvc_gl.nav_lab runs` | libcvc | M | RC1 |
 | RC3 | **Open a run**: replay and scrub on the common world from the row's id, digest checked | libcvc | S–M | RC2 |
 | RC4 | **The run log's extension points**: `columns.pair`, events, drawn by replay (a link line between agents, a zone on the map, a span on the timeline) | libcvc | S–M | RC1 |
 | RC5 | **The browser**: the gallery page reads a published collection over https; worlds rebuilt from ids | libcvc | S | RC2, RC3 |
@@ -291,3 +299,4 @@ start once RC1's format is merged, before the component exists.
 | Q4 | Splits with the family in libcvc, or with each program? | with each program; libcvc documents the convention | a split is a campaign's choice, and its sealed manifest lives outside any repository that trains on it |
 | Q5 | New generator parameters: keep every existing id, or bump the version? | keep every id: a later parameter is written only when not its default | every recorded campaign names its worlds by id |
 | Q6 | The interval's defaults | world-cluster bootstrap, 2,000 resamples, percentile; per-bin intervals shown unadjusted, with Holm-adjusted p-values and Bonferroni-wide intervals beside them | aggregates by terrain are many tests at once |
+| Q7 | The Runs table's columns | `table:` gains columns from state (`columns: {bind}`, `cells: {bind}`), a generic widget addition | the alternative, fixed slots, loses real column headers |
