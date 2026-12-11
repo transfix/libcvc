@@ -1417,6 +1417,22 @@ in the code, each now with a test in `ariadne_sandbox_test` that failed before i
   host thread with no owner and no account of its own, so a sandboxed `init:` can still hold the
   shell's frame for up to its 5 s (SH17c runs it in the child).
 
+*A link through a read-only hole* (2026-12-08; found by reading the code for SH17's links inside
+the mount, `ARIADNE_SHELL_SH17.md` 5.4). A `load:` inside a sandboxed document that linked what it
+loads read-write to the document's read-only settings hole (`link: {s: {to: host.settings.theme,
+mode: rw}}`) wrote the shell's setting in process: a write through a writable transparent link
+followed the whole chain of links, whatever each link on it allowed. A write through a chain now
+lands on its terminal only when every link on the chain writes through, and is refused at the
+first that does not, a read-only or an opaque link (`state::resolveWriteLink`, a
+`read_only_error` naming it): on the link, below it, atomically, as data, as a tree, or as a
+widget's seed. Out of process the shell's gate already refused it where the write lands; one
+whose chain passes a read-only link and ends inside the mount, which it took, is refused there
+too (`MountWriteGate::check_apply`, "a write through a read-only link"). A write straight on a
+read-only hole still stays on the hole. Tests: `ariadne_sandbox_test`'s
+`ALinkThroughAReadOnlyHoleDoesNotWriteItsTarget` (failed before), its out-of-process twin in
+`ariadne_sandbox_programs_test`, and `state_writable_link_test`'s chains past a read-only and an
+opaque link.
+
 **Untrusted bytes in native readers.** A sandboxed document's datasets, scene sources, pictures
 and videos are a stranger's bytes handed to native readers: VTK's, the mesh and image decoders,
 the media player. Those are not memory-safe. So a sandboxed document may load only the formats

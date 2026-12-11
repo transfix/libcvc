@@ -1,0 +1,202 @@
+# super_secondary.ari — a REUSABLE Ariadne component: super-secondary structures, a shape's inside
+# split into segments by the stable manifolds of the distance function's maxima inside its surface
+# (cvc::super_secondary_structures, the VolumeRover SuperSecondaryStructures port; docs/roadmap/
+# VOLROVER-TEXMOL-APPS-ROADMAP.md §2.4, V3). VolumeRover2's Tools > SuperSecondary Structures.
+#
+# It views a point set or surface the app put on the state tree, a dataset's geometry (only its
+# points are read: a molecule's surface, or any closed mesh's vertices), and never loads a file:
+# opening one is the app's job (a `data:` entry). Run starts super-secondary.compute-start on it, a
+# sliced job beside the frame (on single-threaded wasm too), its progress in the window; Stop ends
+# it at its next step. When the job is done, (super-secondary-step) puts its geometries on the same
+# tree as new outputs of the result dataset (data-put), where scene nodes draw them; the input
+# stays as it was beside them:
+#     segments     the largest Segments segments in one geometry, each in its own colour
+#     segment      one of them alone: the one the Segment slider names (0 the largest)
+#     watertight   Tight Cocone's watertight surface through the points
+#     - node: segments
+#       source: { data: surface, item: segments }   # drawn once the first run is done
+# Each run replaces them (the dataset's rev goes up, so every node viewing it redraws). The
+# legacy library wrote these as .off and .rawc files in the current directory instead.
+#
+# The parameters are super_secondary_params' (cvc/geometry/super_secondary_params.h), under
+# <job>.params.*, in PP1's generated panel (cvc://components/params/super_secondary_panel.ari),
+# seeded from the op's table (params.defaults "super-secondary.compute") the first time. Two
+# neighbouring segments merge when each maximum's radius over the facet's circumradius is below the
+# merge ratio; Segments chooses how many of the largest come back as geometries. Robust Cocone
+# first leaves out the points off a smooth surface, for a noisy sample; the angles are in radians.
+#
+# Import the file for its unit and its functions:
+#   super_secondary   the window
+#       args: source (surface)   the dataset holding the points (data.<source>)
+#             item (geometry)    its output with the points
+#             result (surface)   the dataset the geometries go in, as its outputs segments,
+#                                segment and watertight
+#             job (super_secondary)  the state prefix of the job's keys: busy, status, progress,
+#                                phase, pid, result (cvc/core/job_keys.h), params.*, info.*,
+#                                view.segment
+#             title (Super-secondary structures), id (super_secondary)
+#   (super-secondary-step JOB RESULT)   call from on_tick: seeds JOB.params once; once a run is
+#                                done puts its geometries in the dataset RESULT and its counts
+#                                under JOB.info.{count, shown, triangles, points, robust_dropped,
+#                                cells, inside_cells, segmented_cells, features, warnings}; and puts
+#                                the segment JOB.view.segment names as `segment` when it changes
+#   (super-secondary-run JOB SOURCE ITEM)   the Run button: starts a run on data.SOURCE.ITEM with
+#                                JOB.params; returns the task's pid
+#   (super-secondary-defaults JOB)   the Defaults button: the table's defaults back in JOB.params
+#
+# Use it:
+#     import: cvc://components/mesh/super_secondary.ari
+#     data:
+#       surface: { uri: molecule.off, as: mesh }
+#     on_tick: (super-secondary-step "super_secondary" "surface")
+#     windows:
+#       - include: super_secondary
+#     scene:
+#       nodes:
+#         - { node: segments, source: { data: surface, item: segments } }
+
+import: cvc://components/params/super_secondary_panel.ari
+
+functions: |
+  ; The table's fields, in its order (super_secondary_params).
+  (defun super-secondary-fields ()
+    (list "robust" "big_ball_ratio" "theta_if" "theta_ff" "cocone_phi" "sharp_phi" "flat_phi"
+          "flatness_ratio" "merge_ratio" "segments"))
+  ; The table's defaults in JOB.params.*: a bool as 1 or 0, a number as its shortest text.
+  (defun super-secondary-defaults (job)
+    (set d (params.defaults "super-secondary.compute"))
+    (for k (super-secondary-fields)
+      (set v (get-attr d k))
+      (state-set (str-concat job ".params." k)
+                 (if (= k "robust") (if v "1" "0") (str v)))))
+  ; JOB.params.* seeded from the table the first time.
+  (defun super-secondary-seed (job)
+    (set v (state-get (str-concat job ".params.cocone_phi")))
+    (if (or (is-null v) (= v "")) (super-secondary-defaults job) #f))
+  ; Start a run on data.SOURCE.ITEM with JOB.params: its keys under JOB, its pid returned.
+  (defun super-secondary-run (job source item)
+    (super-secondary-seed job)
+    (set p (dict))
+    (for k (super-secondary-fields)
+      (set-attr p k (state-get (str-concat job ".params." k))))
+    (super-secondary.compute-start (str-concat "data." source "." item) p job))
+  ; One segment as a line: "1. volume 312.25, 40 cells, 3 maxima".
+  (defun super-secondary-feature (rank f)
+    (str-concat (str rank) ". volume " (str (/ (math.round (* 100 (get-attr f "volume"))) 100.0))
+                ", " (str (get-attr f "cells")) " cells, " (str (get-attr f "maxima"))
+                (if (= (get-attr f "maxima") 1) " maximum" " maxima")))
+  ; The segment JOB.view.segment names, as RESULT's output `segment`, when the last run has it.
+  (defun super-secondary-put-segment (job result r)
+    (set k (state-get (str-concat job ".view.segment")))
+    (set k (if (or (is-null k) (= k "")) 0 (int k)))
+    (set segs (get-attr r "segments"))
+    (if (and (>= k 0) (< k (length segs)))
+      (begin
+        (data-put result "segment" (nth segs k))
+        (state-set (str-concat job ".view.put") (str k)))
+      #f))
+  ; From on_tick: once the run JOB last started is done, its geometries as RESULT's outputs
+  ; `segments`, `segment` and `watertight`, and its counts under JOB.info.* (info.features: the
+  ; segments returned, a line each, the largest first). JOB.stored names the last run taken in.
+  (defun super-secondary-step (job result)
+    (super-secondary-seed job)
+    (set pid (state-get (str-concat job ".pid")))
+    (if (and (not (is-null pid)) (!= pid "")
+             (= (state-get (str-concat job ".busy")) "0")
+             (!= pid (state-get (str-concat job ".stored"))))
+      (begin
+        (state-set (str-concat job ".stored") pid)
+        (set r (state-data-get (str-concat job ".result")))
+        (if r
+          (begin
+            (data-put result "segments" (get-attr r "all"))
+            (data-put result "watertight" (get-attr r "surface"))
+            (super-secondary-put-segment job result r)
+            (for k (list "count" "shown" "triangles" "points" "robust_dropped" "cells"
+                         "inside_cells" "segmented_cells")
+              (state-set (str-concat job ".info." k) (str (get-attr r k))))
+            (set lines "")
+            (set rank 0)
+            (for f (get-attr r "features")
+              (if (>= (get-attr f "shown") 0)
+                (begin
+                  (set rank (+ rank 1))
+                  (set lines (if (= lines "") (super-secondary-feature rank f)
+                                 (str-concat lines "\n" (super-secondary-feature rank f)))))
+                #f))
+            (state-set (str-concat job ".info.features") lines)
+            (set w "")
+            (for line (get-attr r "warnings")
+              (set w (if (= w "") line (str-concat w "; " line))))
+            (state-set (str-concat job ".info.warnings") w))
+          #f))
+      ; The Segment slider moved since the last put: put the segment it names.
+      (if (and (not (is-null pid)) (!= pid "")
+               (= (state-get (str-concat job ".busy")) "0")
+               (= pid (state-get (str-concat job ".stored")))
+               (!= (state-get (str-concat job ".view.segment"))
+                   (state-get (str-concat job ".view.put"))))
+        (begin
+          (set r (state-data-get (str-concat job ".result")))
+          (if r (super-secondary-put-segment job result r) #f))
+        #f)))
+
+units:
+  super_secondary:
+    args: { source: surface, item: geometry, result: surface, job: super_secondary, title: Super-secondary structures, id: super_secondary }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - text: "surface"
+        bind: data.{source}.status
+        tooltip: "the dataset the points come from (data.{source}.{item}): ready once the app has it"
+      - text: "status"
+        bind: "{job}.status"
+      - progress: progress
+        bind: "{job}.progress"
+        hi: 100
+        overlay: "{job}.phase"
+      - text: "segments"
+        bind: "{job}.info.count"
+        tooltip: "the segments inside the surface: the maxima's stable manifolds, merged"
+      - text: "shown"
+        bind: "{job}.info.shown"
+        tooltip: "the largest segments, returned as geometries (the output segments)"
+      - text: "features"
+        bind: "{job}.info.features"
+        tooltip: "the segments returned, the largest first, with their volumes, cells and maxima"
+      - text: "surface triangles"
+        bind: "{job}.info.triangles"
+        tooltip: "Tight Cocone's watertight surface (the output watertight)"
+      - text: "points"
+        bind: "{job}.info.points"
+        tooltip: "the points read; {job}.info.robust_dropped of them left out by Robust Cocone"
+      - text: "cells"
+        bind: "{job}.info.segmented_cells"
+        tooltip: "the inside Delaunay cells in a segment, of {job}.info.inside_cells inside"
+      - text: "warnings"
+        bind: "{job}.info.warnings"
+      - slider_int: Segment
+        bind: "{job}.view.segment"
+        def: 0
+        lo: 0
+        hi: 99
+        tooltip: "which segment the output segment holds alone: 0 the largest"
+      - separator
+      - include: super_secondary_params
+        args: { keys: "{job}.params" }
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - button: Run
+            on: (super-secondary-run "{job}" "{source}" "{item}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the segments of the shape's inside, with these parameters, as a job beside the frame"
+          - button: Stop
+            on: (job.cancel (int (state-get "{job}.pid")))
+            enabled_when: (= (state-get "{job}.stoppable") "1")
+            tooltip: "end the run at its next step; the geometries from the last run stay"
+          - button: Defaults
+            on: (super-secondary-defaults "{job}")
+            disabled_when: (= (state-get "{job}.busy") "1")
+            tooltip: "the parameters' defaults (Tight Cocone's, and VolumeRover2's dialog's merge ratio and segment count)"

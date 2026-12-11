@@ -1,0 +1,8 @@
+{
+  "input": "skeleton/capsule.pts",
+  "about": "a capsule, the dialog's merge ratio and segment count",
+  "parameters": {
+    "merge_ratio": 1.2,
+    "seg_number": 10
+  }
+}

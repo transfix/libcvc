@@ -9,6 +9,7 @@
 #include <cvc/ariadne/conference/relay_session.h>
 #include <cvc/ariadne/conference/room_calls.h>
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path
+#include <cvc/ariadne/conference/room_net.h>        // read_participant_device_key: a stream's peer
 #include <cvc/ariadne/conference/room_streams.h>
 #include <cvc/ariadne/host_cli.h>       // HostOptions: a host's --relay flags
 #include <cvc/ariadne/loader.h>         // register_ari_block, LoadResult
@@ -428,6 +429,10 @@ struct relay_session::impl {
     // Who this device is to the relay (state_identity.h, state_device_key.h), scoped to it.
     device_id = cvc::scoped_device_id(cvc::default_device_id(), url);
     device_key = cvc::state_device_signer::derive(cvc::load_device_seed(), url);
+    // Streams are end to end encrypted with it (RELAY_STREAMS.md §2.2); without it, plain.
+    streams->set_e2ee(device_key, [&a = app, room = j.room](const std::string &p) {
+      return read_participant_device_key(a, room, p);
+    });
     started = true;
     return std::string();
   }

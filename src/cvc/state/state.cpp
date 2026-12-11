@@ -593,16 +593,13 @@ state &state::value(const std::string &v, bool setValueType) {
   }
 
   // Phase 8: writes through a writable transparent link route to the
-  // resolved target. Opaque links and non-writable transparent links
+  // resolved target, when every link on the chain writes through (resolveWriteLink
+  // throws otherwise). Opaque links and non-writable transparent links
   // accept writes on the link node itself (the historical default).
   if (route) {
-    link_resolution r = resolveLink();
-    if (r.kind == link_resolution_kind::resolved && r.target != nullptr && r.target != this) {
-      r.target->value(v, setValueType);
-      return *this;
-    }
-    throw read_only_error(boost::str(
-        boost::format("Cannot write through unresolvable transparent link: %1%") % fullName()));
+    link_resolution r = resolveWriteLink();
+    r.target->value(v, setValueType);
+    return *this;
   }
 
   // Check if this state is read-only
@@ -664,10 +661,7 @@ state::atomicUpdate(const std::function<bool(const std::string &old, std::string
         throw read_only_error(
             boost::str(boost::format("Cannot update through non-writable transparent link: %1%") %
                        fullName()));
-      pin = resolveLink();
-      if (pin.kind != link_resolution_kind::resolved || pin.target == nullptr || pin.target == this)
-        throw read_only_error(boost::str(
-            boost::format("Cannot write through unresolvable transparent link: %1%") % fullName()));
+      pin = resolveWriteLink();
       target = pin.target;
     }
   }
@@ -1117,13 +1111,9 @@ state &state::data(const boost::any &d) {
       writable_snapshot = _linkWritable;
     }
     if (is_link_snapshot && mode_snapshot == link_mode::transparent && writable_snapshot) {
-      link_resolution r = resolveLink();
-      if (r.kind == link_resolution_kind::resolved && r.target != nullptr && r.target != this) {
-        r.target->data(d);
-        return *this;
-      }
-      throw read_only_error(boost::str(
-          boost::format("Cannot write through unresolvable transparent link: %1%") % fullName()));
+      link_resolution r = resolveWriteLink();
+      r.target->data(d);
+      return *this;
     }
   }
 
@@ -1640,9 +1630,10 @@ state::state_ptr state::childThroughLinksShared(const std::string &path, bool re
   state *cur = this;
   for_each_state_key(path, [&](const std::string &key) {
     boost::this_thread::interruption_point();
-    // Descending into `cur`: a writable transparent link sends the walk to its target, a read-only
-    // one keeps it on the link node's own children (or refuses). A link node exists, so nothing
-    // was created on the way to one that is refused.
+    // Descending into `cur`: a writable transparent link sends the walk to its target (refused
+    // when its chain passes a link that does not write through), a read-only one keeps it on the
+    // link node's own children (or refuses). A link node exists, so nothing was created on the way
+    // to one that is refused.
     bool transparent, writable;
     {
       boost::mutex::scoped_lock lock(cur->_mutex);
@@ -1650,12 +1641,7 @@ state::state_ptr state::childThroughLinksShared(const std::string &path, bool re
       writable = cur->_linkWritable;
     }
     if (transparent && writable) {
-      link_resolution r = cur->resolveLink(hop_budget);
-      if (r.kind != link_resolution_kind::resolved || !r.target_owned || r.target == cur)
-        throw read_only_error(
-            boost::str(boost::format("Cannot write through unresolvable transparent link: %1%") %
-                       cur->fullName()));
-      cur = holds.link(std::move(r));
+      cur = holds.link(cur->resolveWriteLink(hop_budget));
     } else if (transparent && refuse_read_only) {
       throw read_only_error(boost::str(
           boost::format("Cannot write through read-only transparent link: %1%") % cur->fullName()));
@@ -1712,9 +1698,11 @@ state::link_resolution state::resolveLink(std::size_t hop_budget) {
 
   while (true) {
     std::string target;
+    bool writes_through = false;
     {
       boost::mutex::scoped_lock lock(cur->_mutex);
       target = cur->_linkTarget;
+      writes_through = cur->_linkMode == link_mode::transparent && cur->_linkWritable;
     }
     if (target.empty()) {
       // Terminal node: not a link.
@@ -1725,6 +1713,10 @@ state::link_resolution state::resolveLink(std::size_t hop_budget) {
       // reached it); empty iff the start node was itself the terminal.
       return result;
     }
+
+    // A link a write may not go through (visited.back() is this hop's path).
+    if (!writes_through && result.read_only_hop.empty())
+      result.read_only_hop = result.visited.back();
 
     if (result.hops >= hop_budget) {
       result.kind = link_resolution_kind::budget_exhausted;
@@ -1758,6 +1750,21 @@ state::link_resolution state::resolveLink(std::size_t hop_budget) {
     cur = cur_owned.get();
     result.target_pins = std::move(hop_pins);
   }
+}
+
+// The chain a write routed through this link follows (state.h). A link on it that does not write
+// through refuses the write there: following it would write what it only lets be read (SH12: a
+// read-write hole whose target is a read-only hole wrote the read-only hole's target).
+state::link_resolution state::resolveWriteLink(std::size_t hop_budget) {
+  link_resolution r = resolveLink(hop_budget);
+  if (r.kind != link_resolution_kind::resolved || r.target == nullptr || r.target == this)
+    throw read_only_error(boost::str(
+        boost::format("Cannot write through unresolvable transparent link: %1%") % fullName()));
+  if (!r.read_only_hop.empty())
+    throw read_only_error(boost::str(boost::format("Cannot write through read-only link: %1% "
+                                                   "(from %2%)") %
+                                     r.read_only_hop % fullName()));
+  return r;
 }
 
 // ---------------

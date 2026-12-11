@@ -72,8 +72,10 @@ struct relay_stream_frame {
   std::string from_pid;        // the relay sets it; an opener's value is ignored
   std::string meta;            // the application's, at most kRelayStreamMetaMax bytes
   std::uint32_t max_chunk = 0; // 0: the relay's chunk limit
-  // credit: how many more bytes the receiver will take
+  // credit: how many more bytes the receiver will take, and with the first, the receiver's half of
+  // the end-to-end handshake (X9; at most kRelayStreamMetaMax bytes, opaque to the relay)
   std::uint64_t credit = 0;
+  std::string handshake;
   // data
   std::uint64_t seq = 0; // from 0, one more each frame
   std::string bytes;
@@ -85,7 +87,8 @@ struct relay_stream_frame {
 
 relay_stream_frame relay_stream_open(std::string stream_id, std::string room, std::string to_pid,
                                      std::string meta = std::string(), std::uint32_t max_chunk = 0);
-relay_stream_frame relay_stream_credit(std::string stream_id, std::uint64_t bytes);
+relay_stream_frame relay_stream_credit(std::string stream_id, std::uint64_t bytes,
+                                       std::string handshake = std::string());
 relay_stream_frame relay_stream_data(std::string stream_id, std::uint64_t seq, std::string bytes);
 relay_stream_frame relay_stream_close(std::string stream_id, relay_stream_code code,
                                       std::string reason = std::string());
