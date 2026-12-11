@@ -71,6 +71,24 @@ std::string local_address_toward(const std::string &target);
 // relay ignores any other.
 bool valid_reported_address(const std::string &address) noexcept;
 
+// TARGET's host and port, from "host:port", "[v6]:port", a gRPC target ("dns:///host:port",
+// "ipv4:1.2.3.4:5", "ipv6:[::1]:5") or a URL ("ws://host:port/path"). An IPv6 host comes back
+// without its brackets ("[::]:7702" is "::" and "7702"), and a URL's zone id "%25eth0" as
+// "%eth0" (RFC 6874); PORT is "" when TARGET has none. False when it names no host, when a
+// bracket is not closed or anything but ":port" follows it, or when the port is not a number from
+// 0 to 65535.
+bool split_target(std::string target, std::string &host, std::string &port);
+
+// ADDRESS with an IPv4-mapped IPv6 address ("::ffff:203.0.113.7", how a dual-stack socket names an
+// IPv4 peer) written as its IPv4 address; any other ADDRESS as it is.
+std::string unmapped_address(const std::string &address);
+
+// The key per-address limits and address-derived ids use for ADDRESS: an IPv4 address itself, an
+// IPv6 address its /64 ("2001:db8:1:2::/64", since one host can use any address in its /64), an
+// IPv4-mapped address its IPv4 address, and anything else as it is. Under Emscripten and WASI (no
+// sockets, so no relay) ADDRESS as it is.
+std::string address_group(const std::string &address);
+
 // Whether PASSWORD can be a relay's guest password (docs/roadmap/ARISRV_IDENTITY.md, ID2): 1 to
 // 256 bytes with no control character (C0 or DEL), which a person can type.
 bool valid_guest_password(const std::string &password) noexcept;

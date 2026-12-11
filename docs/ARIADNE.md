@@ -10376,6 +10376,19 @@ relay:
 - **TLS for native clients.** `arisrv --tls-cert PATH --tls-key PATH` serves both gRPC planes over
   TLS, and clients dial `grpcs://`. The WebSocket listener stays plain: a reverse proxy terminates
   TLS for browsers, and the native client has no `wss://` yet.
+- **Listen addresses and IPv6.** `--state-listen`, `--media-listen`, `--ws-listen` and
+  `--lane-listen` take `ADDR:PORT`, an IPv6 address in brackets. The defaults (`0.0.0.0:7700`
+  to `0.0.0.0:7703`) are IPv4 only. `[::]:PORT` is IPv4 and IPv6 on that port: gRPC and the
+  WebSocket listener bind one dual-stack socket, and an IPv4 client on it is named by its IPv4
+  address (`203.0.113.7`, not `::ffff:203.0.113.7`) in the client registry, the authenticate
+  hook's `peer` and the logs. `[::1]:PORT`, or any other IPv6 address, is IPv6 only. arisrvx's
+  `--http-listen [::]:PORT` (and `serve_asgi(host="::")`) binds a socket for each family on one
+  port, since uvicorn alone would bind `::` IPv6 only. Clients dial `grpc://[2001:db8::1]:7700`
+  or `ws://[2001:db8::1]:7702/` (a zone id as `%25`, RFC 6874: `ws://[fe80::1%25eth0]:7702/`). A
+  malformed listen address (an unclosed bracket, anything but `:PORT` after one, a port past
+  65535) is refused at start. The client registry's address fallback id takes a public IPv6
+  address as its /64, since one host can use any address in its /64, and keeps the local address
+  whole; the rcon guard counts an IPv6 address as its /64.
 - **In a browser page** (`arigl-web`), the page's own WebSocket dials `ws://` or `wss://` (its TLS
   is the browser's). Nothing in a page may wait for the socket, which the page's event loop opens,
   so every join, a token's too, is begun at the load and made from the frames: the load does not

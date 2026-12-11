@@ -101,6 +101,12 @@ public:
 
   // Stop the acceptor, close every connection, join reader threads (native).
   void stop();
+#ifndef __EMSCRIPTEN__
+  // Connect to the first of ADDRESSES that takes a connection on PORT, then close it: how stop()
+  // wakes its blocking accept (the bound address, or for a wildcard bind the loopbacks it takes,
+  // 127.0.0.1 first for a dual-stack "::"). True when one connected. Public for its test.
+  static bool wake_listener(const std::vector<std::string> &addresses, unsigned short port);
+#endif
 
   // ── Relay / bridge (star topology) ──
   // When enabled, a Mutation/Message frame RECEIVED from one connection is also
