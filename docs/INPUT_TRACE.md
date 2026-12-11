@@ -253,6 +253,21 @@ physics and its entities, the way `sim_world_trace.h` records a nav world. It is
   the world starts with the header's entities, anchors it at the start tick and plays the trace,
   following the world on every quantum. `world_replay_options::policy_files` replays an entity
   on another policy, as nav's does.
+- **Seeking (OW7j (b)).** `world_replay(app, trace, options, keyframe_every)` is the replay
+  standing at a tick, as a scrub bar wants it. `seek(t)` plays forward to `t`, or goes back by a
+  keyframe:
+  - **Keyframes.** A keyframe is the world on its tick, after that tick's frame and before its
+    events, kept in memory (`SceneWorld::save_state`). It holds the physics world's `save`, each
+    entity, each navigator (`nav::sim_world::save_state`), each plant's save and where the world
+    follows its clock from. The replay keeps one every `keyframe_every` clock ticks as it plays,
+    the start's among them, and wherever `keyframe()` is called.
+  - **In place.** With nothing spawned, despawned, posed or given a policy since the latest
+    keyframe at or before `t`, the world is put back as it was there.
+  - **Loaded again.** Otherwise the document is loaded again and the events before the keyframe
+    are applied with no step between them, so the world makes the same bodies in the same order.
+    The keyframe is then put back onto it.
+  - **Then on.** The player stands at the keyframe's tick (`input_trace_player::reposition`) and
+    plays on to `t`. The world steps on as it did, bit for bit, so the trace's hashes match again.
 
 ```python
 rt = pycvc.AriApp(app, "ari"); rt.load(doc); rt.step(1 / 60)   # the first frame anchors it
@@ -262,6 +277,8 @@ ents = rt.entities(); ents.record(rec)      # spawn, set_goal, set_intent ... no
 # ... each frame: rec.check(rt.world_state_hash()), then that tick's verbs ...
 rec.finish(rt.world_state_hash())
 r = pycvc.world_trace_replay(pycvc.make_app(), rec.trace())   # r["matched"]
+wr = pycvc.WorldReplay(pycvc.make_app(), rec.trace(), keyframe_every=600)
+wr.seek(4200); wr.seek(1800)              # back by the keyframe at 1800 (wr.state_hash())
 ```
 
 World-trace limits:
@@ -271,8 +288,13 @@ World-trace limits:
 - **The entities' verbs only.** A holon's participants (the people walking in it) and the
   scene's own changes (a regenerated world, the water, the weather) are not recorded, and
   neither are the world's input keys (`entities.<id>.intent.*` and the fleets' requests).
-- **No going backwards yet.** A world has no save and restore, so a replay seeks backwards by
-  loading the document again and replaying from tick 0.
+- **What a keyframe can't hold.** `SceneWorld::save_state` refuses a world whose water, scene
+  wind or weather steps on its own, one with people's bodies in it, and one stepped on a holon's
+  worker, saying why. A `world_replay` asked for keyframes then refuses to play. A keyframe lives
+  in memory only: it is not written to a file.
+- **A posed entity with no body yet.** An entity on the `pose` controller spawned unplaced gets
+  its body at the step after its first pose. Loaded again, its pose is applied with no step
+  between, so it has no body yet, and putting a later keyframe back is refused.
 - **Determinism is the world's.** Jolt is deterministic across platforms, and its golden hash
   pins that. The navigators' policies and the dynamic models are deterministic within one
   build.

@@ -36,8 +36,12 @@ struct MainWindow {
   MainWindowShow show = MainWindowShow::Scene;
   std::string image_src; // a URI (§5.11) or a published image's name
   MainWindowFit image_fit = MainWindowFit::Cover;
+  // ARIADNE_SHELL_SH18b.md 9.2 the name of the credential an http(s) source is fetched with, as an
+  // image:'s auth: (§5.11): only to an origin it is bound to. "" = none.
+  std::string image_auth;
   std::string video_src; // a video URI (§5.13)
   MainWindowFit video_fit = MainWindowFit::Cover;
+  std::string video_auth; // as image_auth, for video_src
   bool video_loop = true;
   bool video_muted = true;
   std::array<float, 3> color = {0.09f, 0.10f, 0.12f};
@@ -87,6 +91,15 @@ MainWindow read_main_window(cvc::app &app, const std::string &key,
                             const std::vector<std::pair<std::string, std::string>> &defaults = {},
                             std::vector<std::string> *warns = nullptr);
 void write_main_window(cvc::app &app, const std::string &key, const MainWindow &mw);
+
+// What `image.src` or `video.src` names, as the picture cache and a player read it, from the text
+// a user typed or pasted into the Settings page's field: the spaces and line breaks around it, and
+// the quotes Windows' Copy as path puts around it, taken off; a local path (C:\..., C:/...,
+// \\host\share\..., /...) made a file URI; and a file URI as a browser or a file manager writes one
+// (file:///C:/..., file://localhost/..., file:/..., a space as %20) made one whose path is the
+// file's own. Anything else (another URI, a relative file:// one, a published image's name) is left
+// as it is.
+std::string main_window_source(std::string_view typed);
 
 // ── geometry, in the area's own pixels (0,0 its top left; y down) ──────────────────────────────
 

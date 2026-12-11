@@ -239,6 +239,60 @@ TEST(PoseStream, GoneSlotsAndOutOfStepSnapshots) {
   EXPECT_NEAR(out[0].state.position.x, 1.6, 1e-9);
 }
 
+// The decoder reports what the stream stopped carrying: a slot in a snapshot's gone, and one a
+// keyframe leaves out, each as a gone sample with no state -- once, on the reliable stream and the
+// acked one alike.
+TEST(PoseStream, TheDecoderReportsWhatTheStreamNoLongerCarries) {
+  const auto gone_of = [](const std::vector<cvc::ariadne::pose_sample> &out) {
+    std::vector<std::string> g;
+    for (const auto &smp : out)
+      if (smp.gone)
+        g.push_back(smp.pid);
+    return g;
+  };
+  for (const bool acked : {false, true}) {
+    pose_stream_encoder enc;
+    pose_stream_decoder dec;
+    enc.set_acked(acked);
+    dec.set_bases(acked ? 8 : 1);
+    const auto send = [&](std::uint64_t tick, const std::vector<pose_subject> &subjects) {
+      const cvc::pose_snapshot snap = enc.encode(tick, subjects, 120);
+      if (acked)
+        enc.ack(snap.seq);
+      else
+        enc.commit();
+      std::vector<cvc::ariadne::pose_sample> out;
+      EXPECT_TRUE(dec.decode(snap, out));
+      return out;
+    };
+    std::vector<cvc::ariadne::pose_sample> out =
+        send(1, {subject("a", walking(1, 0, 0, 0)), subject("~e1", walking(2, 0, 1, 0)),
+                 subject("~e2", walking(3, 0, 1, 0))});
+    EXPECT_TRUE(gone_of(out).empty());
+    out = send(3, {subject("a", walking(1, 0, 0, 0)), subject("~e2", walking(3.1, 0, 1, 0))});
+    EXPECT_EQ(gone_of(out), (std::vector<std::string>{"~e1"})) << "acked " << acked;
+    for (const auto &smp : out)
+      if (smp.gone)
+        EXPECT_EQ(smp.state.position.x, 0.0) << "a gone sample has no state";
+    out = send(5, {subject("a", walking(1, 0, 0, 0)), subject("~e2", walking(3.2, 0, 1, 0))});
+    EXPECT_TRUE(gone_of(out).empty()) << "once";
+    // A keyframe that leaves one out.
+    enc.reset();
+    out = send(7, {subject("a", walking(1, 0, 0, 0))});
+    EXPECT_EQ(gone_of(out), (std::vector<std::string>{"~e2"})) << "acked " << acked;
+    // Back again: named, where it is.
+    out = send(9, {subject("a", walking(1, 0, 0, 0)), subject("~e1", walking(40, 0, 1, 0))});
+    EXPECT_TRUE(gone_of(out).empty());
+    bool named = false;
+    for (const auto &smp : out)
+      if (smp.pid == "~e1") {
+        named = true;
+        EXPECT_NEAR(smp.state.position.x, 40.0, 1e-3);
+      }
+    EXPECT_TRUE(named);
+  }
+}
+
 // A participant not due this step stays known (no gone), and gets no entry.
 TEST(PoseStream, ANotDueParticipantStaysKnown) {
   pose_stream_encoder enc;
@@ -422,6 +476,113 @@ TEST(RoomEntities, AFarEntityComesLessOften) {
   EXPECT_GE(got["~e2"], 4) << "far, but still";
   EXPECT_LT(got["~e3"], got["~e2"]) << "beyond: fewer than far (" << got["~e3"] << ")";
   EXPECT_GE(got["~e3"], 1) << "beyond, but still";
+}
+
+// An entity comes into a viewer's interest at once within the enter radius, stays in while inside
+// the exit radius, and goes out only after the dwell past it, a return inside restarting the count.
+TEST(RoomEntities, EntityInterestEntersAtOnceAndLeavesAfterItsDwell) {
+  rc::entity_interest s;
+  EXPECT_FALSE(rc::step_entity_interest(s, 80.0, 50.0, 60.0, 0, 10)) << "outside: never was in";
+  EXPECT_FALSE(rc::step_entity_interest(s, 55.0, 50.0, 60.0, 1, 10)) << "between: not in yet";
+  EXPECT_TRUE(rc::step_entity_interest(s, 49.0, 50.0, 60.0, 2, 10)) << "inside: in at once";
+  EXPECT_TRUE(rc::step_entity_interest(s, 58.0, 50.0, 60.0, 3, 10)) << "between: stays in";
+  EXPECT_TRUE(rc::step_entity_interest(s, 70.0, 50.0, 60.0, 4, 10))
+      << "past exit: the dwell starts";
+  EXPECT_TRUE(rc::step_entity_interest(s, 70.0, 50.0, 60.0, 13, 10));
+  EXPECT_TRUE(rc::step_entity_interest(s, 59.0, 50.0, 60.0, 14, 10)) << "back inside exit";
+  EXPECT_TRUE(rc::step_entity_interest(s, 70.0, 50.0, 60.0, 20, 10)) << "the dwell starts again";
+  EXPECT_TRUE(rc::step_entity_interest(s, 70.0, 50.0, 60.0, 29, 10));
+  EXPECT_FALSE(rc::step_entity_interest(s, 70.0, 50.0, 60.0, 30, 10)) << "out after the dwell";
+  EXPECT_FALSE(rc::step_entity_interest(s, 55.0, 50.0, 60.0, 31, 10)) << "between: stays out";
+  rc::entity_interest t;
+  EXPECT_TRUE(rc::step_entity_interest(t, 50.0, 50.0, 0.0, 0, 0)) << "exit below enter: enter";
+  EXPECT_FALSE(rc::step_entity_interest(t, 50.5, 50.0, 0.0, 1, 0)) << "no dwell: out at once";
+}
+
+// With entity_enter_m, a viewer gets only the entities in its area of interest: a far one never
+// comes; one that drives away goes into the viewer's gone after the dwell, and its client lets it
+// go (not shown, not held); driving back, it comes again, named where it is.
+TEST(RoomEntities, AViewerGetsOnlyTheEntitiesInItsInterest) {
+  using cvc::ariadne::holon;
+  using cvc::ariadne::holon_role;
+  holon server(holon_role::server);
+  server.add_participant("viewer", false, walking(0, 0, 0, 0));
+  capture_transport tp;
+  tp.connected = {"viewer"};
+  rc::room_pose_relay::config cfg;
+  cfg.entity_enter_m = 50.0;
+  cfg.entity_exit_m = 60.0;
+  cfg.entity_dwell_ticks = 24;
+  rc::room_pose_relay relay(cfg);
+  relay.add_transport(&tp);
+  relay.set_rtt("viewer", 20.0); // a snapshot every step
+  cvc::app app;
+  rc::write_room_entities(app, "r", {entity(1, "lead"), entity(2, "far")});
+  holon client(holon_role::client);
+  cvc::ariadne::entity_playout playout;
+  pose_stream_decoder dec;
+  const double dt = server.clock().fixed_dt();
+  std::map<std::string, int> got;
+  int gone_lead = 0;
+  double x1 = 10.0;
+  std::uint64_t step = 0;
+  const auto run = [&](int steps, double v1) {
+    for (int i = 0; i < steps; ++i, ++step) {
+      server.advance(2 * dt);
+      x1 += 2 * dt * v1;
+      const std::vector<pose_subject> ents = {subject("~e1", walking(x1, 0, v1, 0)),
+                                              subject("~e2", walking(300.0, 0, 0, 0))};
+      tp.sent.clear();
+      relay.step(server, step, nullptr, &ents);
+      for (const auto &[viewer, snap] : tp.sent) {
+        std::vector<cvc::ariadne::pose_sample> out;
+        ASSERT_TRUE(dec.decode(snap, out));
+        for (const auto &smp : out) {
+          if (smp.gone)
+            gone_lead += smp.pid == "~e1" ? 1 : 0;
+          else
+            ++got[smp.pid];
+        }
+        cvc::ariadne::apply_pose_samples(client, out, snap.server_tick, &playout);
+      }
+      playout.pump(app, "r", 2 * dt);
+    }
+  };
+  run(30, 0.0);
+  EXPECT_GT(got["~e1"], 0);
+  EXPECT_EQ(got["~e2"], 0) << "300 m away: never sent";
+  EXPECT_EQ(playout.shown(), (std::vector<std::uint64_t>{1}));
+  const rc::room_pose_relay::stats st = relay.take_stats();
+  EXPECT_EQ(st.entity_in, 1u);
+  // The lead drives away at 30 m/s: out past 60 m, then gone after the dwell.
+  run(150, 30.0);
+  EXPECT_GT(x1, 60.0);
+  EXPECT_EQ(gone_lead, 1);
+  EXPECT_TRUE(playout.shown().empty()) << "let go";
+  EXPECT_EQ(relay.take_stats().entity_out, 1u);
+  // It comes back fast, and is named again, where it is.
+  got.clear();
+  x1 = 30.0;
+  run(20, 0.0);
+  EXPECT_GT(got["~e1"], 0);
+  EXPECT_EQ(playout.shown(), (std::vector<std::uint64_t>{1}));
+  cvc::physics::pose p1;
+  ASSERT_TRUE(playout.pose(1, p1));
+  EXPECT_LT(std::fabs(p1.position.x - 30.0), 1.0) << "where it is, not where it left";
+}
+
+// A gone sample never moves a participant: the roster says who is in the room.
+TEST(RoomEntities, AGoneSampleLeavesAParticipantBe) {
+  using cvc::ariadne::holon;
+  using cvc::ariadne::holon_role;
+  holon client(holon_role::client);
+  client.add_participant("peer", false, walking(5, 0, 0, 0), true);
+  cvc::ariadne::pose_sample g;
+  g.pid = "peer";
+  g.gone = true;
+  EXPECT_EQ(cvc::ariadne::apply_pose_samples(client, {g}, 10), 0u);
+  EXPECT_TRUE(client.has_participant("peer"));
+  EXPECT_NEAR(client.state("peer").position.x, 5.0, 1e-9);
 }
 
 TEST(RoomEntities, TheirPidsAreNoParticipants) {

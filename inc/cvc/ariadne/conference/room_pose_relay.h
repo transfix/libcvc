@@ -34,6 +34,18 @@ class aoi_snapshot;
 // not flip the rate.
 std::uint32_t pose_send_interval_steps(double rtt_ms, std::uint32_t current = 0) noexcept;
 
+// Whether an entity is in a viewer's area of interest (room_pose_relay's entity_enter_m): it comes
+// in at once within ENTER_M of the viewer, and goes out only once it has been past EXIT_M for
+// DWELL_TICKS on end -- coming back inside EXIT_M meanwhile restarts the count -- so one that
+// hovers at the edge does not flicker in and out. Advances S to TICK; whether it is in now.
+struct entity_interest {
+  bool in = false;
+  bool beyond = false;            // past exit_m since beyond_since
+  std::uint64_t beyond_since = 0; // the tick it went past exit_m
+};
+bool step_entity_interest(entity_interest &s, double d, double enter_m, double exit_m,
+                          std::uint64_t tick, std::uint64_t dwell_ticks) noexcept;
+
 // An unreliable path to some viewers: the fast lane's pose lanes (room_lane.h). A viewer it
 // carries gets its snapshots there instead of on its connection, from an ACKED stream
 // (pose_stream_encoder::set_acked): each one differs from the last the viewer acknowledged, so one
@@ -58,12 +70,20 @@ public:
 // place (a snapshot that went into a connection as it died) is back in step within that.
 //
 // The room's entities (room_entities.h: the vehicles the relay's document runs) ride the same
-// snapshots, under their entity pids: every viewer sees every one, all of them in a keyframe, and
-// one that is no longer given is in the next snapshot's gone. How often, by its distance from the
+// snapshots, under their entity pids: all of those a viewer sees are in its keyframes, and one
+// that is no longer given is in the next snapshot's gone. How often, by its distance from the
 // viewer's avatar (XY): within `entity_near_m` at most every `entity_interval_ticks` (they move
 // all the time, so a heartbeat never comes into it), within `entity_far_m` every
 // `push_interval_ticks` (as a far participant), beyond it every `entity_beyond_factor` times that.
 // entity_near_m 0 makes every entity near every viewer.
+//
+// Which ones a viewer sees (ARIADNE_WORLDS.md section 18.7, an area of interest for entities):
+// with `entity_enter_m` 0 (the default) every one; else those in its area of interest
+// (step_entity_interest, from where the viewer is: its vehicle's place while it drives one). One
+// that goes out is in the viewer's next snapshot's gone, and its client lets it go (no body, no
+// drawing); coming back, it is named again where it is. Always in: the entity the viewer drives
+// or is, and, with `entity_ridden_for_all`, every entity any participant drives or is -- the
+// participants themselves are never dropped, so neither is the car one sits in.
 class room_pose_relay {
 public:
   struct config {
@@ -77,6 +97,10 @@ public:
     double entity_near_m = 0.0;              // 0: every entity is near (aoi_params' inner)
     double entity_far_m = 0.0;               // aoi_params' middle
     std::uint64_t entity_beyond_factor = 4;
+    double entity_enter_m = 0.0;          // 0: every entity to every viewer
+    double entity_exit_m = 0.0;           // < entity_enter_m: entity_enter_m
+    std::uint64_t entity_dwell_ticks = 0; // past entity_exit_m this long, an entity goes out
+    bool entity_ridden_for_all = true;    // a driven or embodied entity is in every viewer's
   };
   explicit room_pose_relay(config c);
   room_pose_relay();
@@ -112,6 +136,8 @@ public:
     std::uint64_t unsent = 0;    // due, but no transport could write it (carried by the next)
     std::uint64_t lane = 0;      // of the snapshots, those sent on a pose lane
     std::uint64_t acks = 0;      // lane acks that moved a viewer's base
+    std::uint64_t entity_in = 0; // (viewer, entity) pairs that came into interest
+    std::uint64_t entity_out = 0; // ... and went out of it
   };
   stats take_stats();
 

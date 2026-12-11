@@ -66,6 +66,19 @@ volume_file_io::splitRawFilename(const std::string &filename) {
   return boost::make_tuple(names[0], names[1]);
 }
 
+// -------------------------------------
+// volume_file_io::read_volume_from_memory
+// -------------------------------------
+// Purpose:
+//   The default: this handler doesn't read from memory.
+// ---- Change History ----
+// 12/08/2026 -- Joe R. -- Creation.
+void volume_file_io::read_volume_from_memory(app &, volume &, const unsigned char *, std::size_t,
+                                             const std::string &name, unsigned int,
+                                             unsigned int) const {
+  throw read_error(id() + ": can't read '" + name + "' from memory");
+}
+
 // -----------------------------
 // volume_file_io::readVolumeFile
 // -----------------------------
@@ -416,6 +429,48 @@ void writeBoundingBox(app &ctx, const bounding_box &bbox, const std::string &fil
   }
   throw unsupported_volume_file_type(boost::str(boost::format("%1% : Cannot write '%2%'%3%") %
                                                 BOOST_CURRENT_FUNCTION % filename % errors));
+}
+
+// -----------------------
+// read_volume_from_memory
+// -----------------------
+// Purpose:
+//   The volume in bytes in memory, by the first of ctx's handlers for the name's extension that
+//   reads from memory and succeeds.
+// ---- Change History ----
+// 12/08/2026 -- Joe R. -- Creation.
+namespace {
+volume_file_io::handlers memory_readers(app &ctx, const std::string &name) {
+  volume_file_io::handlers out;
+  boost::smatch what;
+  const boost::regex file_extension(volume_file_io::FILE_EXTENSION_EXPR);
+  if (boost::regex_match(name, what, file_extension))
+    for (const volume_file_io::ptr &h : ctx.volume_handlers().for_extension(what[2].str()))
+      if (h && h->can_read_from_memory())
+        out.push_back(h);
+  return out;
+}
+} // namespace
+
+void read_volume_from_memory(app &ctx, volume &vol, const void *data, std::size_t size,
+                             const std::string &name, unsigned int var, unsigned int time) {
+  vol.unsetMinMax();
+  std::string errors;
+  for (const volume_file_io::ptr &h : memory_readers(ctx, name))
+    try {
+      h->read_volume_from_memory(ctx, vol, static_cast<const unsigned char *>(data), size, name,
+                                 var, time);
+      return;
+    } catch (exception &e) {
+      errors += std::string(" :: ") + e.what();
+    }
+  throw unsupported_volume_file_type(
+      boost::str(boost::format("%1% : Cannot read '%2%' from memory%3%") % BOOST_CURRENT_FUNCTION %
+                 name % errors));
+}
+
+bool can_read_volume_from_memory(app &ctx, const std::string &name) {
+  return !memory_readers(ctx, name).empty();
 }
 
 // ---- app& overloads ----

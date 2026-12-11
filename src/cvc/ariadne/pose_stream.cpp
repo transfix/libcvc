@@ -315,7 +315,28 @@ struct pose_stream_decoder::impl {
   std::uint64_t newest_tick = 0;
   std::uint32_t newest_seq = 0; // the highest seq applied since the bases began
   bool any = false;             // a snapshot has been applied since the bases began
+  std::set<std::string> carried; // the pids the newest snapshot applied left in its slots
 };
+
+namespace {
+// The pids of SLOTS; a gone sample, appended to OUT, for each of CARRIED's that is not among them.
+// CARRIED becomes them.
+template <class Slots>
+void report_gone(const Slots &slots, std::set<std::string> &carried,
+                 std::vector<pose_sample> &out) {
+  std::set<std::string> now;
+  for (const auto &[slot, st] : slots)
+    now.insert(st.pid);
+  for (const std::string &pid : carried)
+    if (!now.count(pid)) {
+      pose_sample g;
+      g.pid = pid;
+      g.gone = true;
+      out.push_back(std::move(g));
+    }
+  carried.swap(now);
+}
+} // namespace
 
 pose_stream_decoder::pose_stream_decoder() : _impl(std::make_unique<impl>()) {}
 pose_stream_decoder::~pose_stream_decoder() = default;
@@ -363,6 +384,9 @@ bool pose_stream_decoder::decode(const cvc::pose_snapshot &snap, std::vector<pos
       samples.push_back(sample_of(st->pid, st->q, motion));
       samples.back().joints = e.joints;
     }
+    std::vector<pose_sample> gone; // before SLOTS moves into the bases
+    if (newest)
+      report_gone(slots, m.carried, gone);
     if (m.bases.emplace(snap.seq, std::move(slots)).second) {
       m.base_seqs.push_back(snap.seq);
       while (m.base_seqs.size() > m.keep) {
@@ -375,6 +399,7 @@ bool pose_stream_decoder::decode(const cvc::pose_snapshot &snap, std::vector<pos
       m.newest_tick = snap.server_tick;
       m.newest_seq = snap.seq;
       out.insert(out.end(), samples.begin(), samples.end());
+      out.insert(out.end(), gone.begin(), gone.end());
     }
     return true;
   }
@@ -406,6 +431,7 @@ bool pose_stream_decoder::decode(const cvc::pose_snapshot &snap, std::vector<pos
     out.push_back(sample_of(st->pid, st->q, motion));
     out.back().joints = e.joints;
   }
+  report_gone(m.slots, m.carried, out);
   return true;
 }
 
@@ -419,6 +445,7 @@ void pose_stream_decoder::set_bases(std::size_t n) {
   m.any = false;
   m.newest_tick = 0;
   m.newest_seq = 0;
+  m.carried.clear();
 }
 
 } // namespace ariadne

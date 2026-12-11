@@ -12,12 +12,15 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <cvc/core/app.h>
 #include <cvc/volume/volume.h>
 #include <cvc/volume/volume_file_info.h>
 #include <cvc/volume/volume_file_io.h>
 #include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <sstream>
 #include <thread>
@@ -444,4 +447,143 @@ TEST_F(VolumeIOTest, FileInfoBoundingBox) {
   EXPECT_DOUBLE_EQ(info.XMax(), 7.0);
   EXPECT_DOUBLE_EQ(info.YMax(), 7.0);
   EXPECT_DOUBLE_EQ(info.ZMax(), 7.0);
+}
+
+// ============================================================================
+// From memory: RawIV and MRC read a file's bytes as they read the file, and open no file (a
+// sandbox process may open none: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d)
+// ============================================================================
+
+namespace {
+
+std::string file_bytes(const std::string &p) {
+  std::ifstream in(p, std::ios::binary);
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  return ss.str();
+}
+
+// Every voxel, and the type, dimensions, bounding box, value range and description.
+void expect_same_volume(const volume &a, const volume &b) {
+  ASSERT_EQ(a.voxel_dimensions(), b.voxel_dimensions());
+  ASSERT_EQ(a.voxelType(), b.voxelType());
+  EXPECT_EQ(a.boundingBox(), b.boundingBox());
+  EXPECT_EQ(a.min(), b.min());
+  EXPECT_EQ(a.max(), b.max());
+  EXPECT_EQ(a.desc(), b.desc());
+  EXPECT_EQ(0, std::memcmp(*a, *b, a.XDim() * a.YDim() * a.ZDim() * a.voxelSize()));
+}
+
+void put_be32(std::string &s, std::uint32_t v) {
+  for (int i = 3; i >= 0; --i)
+    s += static_cast<char>((v >> (8 * i)) & 0xff);
+}
+
+// A RawIV header (big-endian) of these dimensions, with numVerts and numCells as the reader works
+// them out (in 32 bits), followed by `voxels` bytes.
+std::string rawiv_header_for(std::uint32_t x, std::uint32_t y, std::uint32_t z,
+                             std::size_t voxels) {
+  std::string s;
+  for (int i = 0; i < 3; ++i)
+    put_be32(s, 0); // min 0.0f
+  for (int i = 0; i < 3; ++i)
+    put_be32(s, 0x3f800000); // max 1.0f
+  put_be32(s, x * y * z);
+  put_be32(s, (x - 1) * (y - 1) * (z - 1));
+  put_be32(s, x);
+  put_be32(s, y);
+  put_be32(s, z);
+  for (int i = 0; i < 6; ++i)
+    put_be32(s, 0); // origin, span
+  return s + std::string(voxels, '\0');
+}
+
+std::string memory_error(app &ctx, const std::string &bytes, const std::string &name) {
+  volume v(ctx);
+  try {
+    read_volume_from_memory(ctx, v, bytes.data(), bytes.size(), name);
+  } catch (const std::exception &e) {
+    return e.what();
+  }
+  return std::string();
+}
+
+} // namespace
+
+TEST_F(VolumeIOTest, RawivAndMrcReadFromMemoryAsFromTheFile) {
+  struct format {
+    const char *ext;
+    std::vector<data_type> types;
+  };
+  const std::vector<format> formats = {{".rawiv", {UChar, UShort, Float, Double}},
+                                       {".mrc", {UChar, UShort, Float}},
+                                       {".map", {Float}}};
+  for (const format &f : formats)
+    for (const data_type t : f.types) {
+      SCOPED_TRACE(std::string(f.ext) + " " + std::to_string(int(t)));
+      volume out = make_test_volume(ctx, 5, 6, 7);
+      out.voxelType(t);
+      const std::string p = path(std::string("v") + f.ext);
+      ASSERT_NO_THROW(out.write(p));
+      volume from_file(ctx, p);
+      const std::string bytes = file_bytes(p);
+      std::filesystem::remove(p); // the memory read has no file to open
+      volume from_memory(ctx);
+      ASSERT_NO_THROW(read_volume_from_memory(ctx, from_memory, bytes.data(), bytes.size(), p));
+      from_memory.desc(from_file.desc());
+      expect_same_volume(from_file, from_memory);
+    }
+  EXPECT_TRUE(can_read_volume_from_memory(ctx, "a.rawiv"));
+  EXPECT_TRUE(can_read_volume_from_memory(ctx, "dir/a.mrc"));
+  EXPECT_TRUE(can_read_volume_from_memory(ctx, "a.map"));
+  EXPECT_FALSE(can_read_volume_from_memory(ctx, "a.rawv")); // a path reader only
+  EXPECT_FALSE(can_read_volume_from_memory(ctx, "a.nope"));
+  EXPECT_FALSE(can_read_volume_from_memory(ctx, "noextension"));
+}
+
+// Bytes that aren't a volume are refused by name, and a header's counts are checked against the
+// bytes before anything is allocated: dimensions whose product passes 64 bits once divided by
+// zero (product 2^64), and MRC's wrapped to match a small file.
+TEST_F(VolumeIOTest, AVolumeFromMemoryIsRefusedByName) {
+  volume out = make_test_volume(ctx, 4, 4, 4);
+  const std::string p = path("ok.rawiv");
+  out.write(p);
+  const std::string ok = file_bytes(p);
+
+  EXPECT_NE(memory_error(ctx, ok.substr(0, 40), "x.rawiv").find("ends at 40 bytes"),
+            std::string::npos)
+      << memory_error(ctx, ok.substr(0, 40), "x.rawiv");
+  EXPECT_NE(memory_error(ctx, ok.substr(0, ok.size() - 1), "x.rawiv").find("x.rawiv"),
+            std::string::npos);
+  EXPECT_NE(memory_error(ctx, ok, "x.nope").find("Cannot read 'x.nope' from memory"),
+            std::string::npos);
+
+  const std::string wrapped = rawiv_header_for(1u << 22, 1u << 21, 1u << 21, 16);
+  const std::string why = memory_error(ctx, wrapped, "wrapped.rawiv");
+  EXPECT_NE(why.find("64 bits"), std::string::npos) << why;
+  const std::string huge = rawiv_header_for(1000, 1000, 1000, 100);
+  EXPECT_NE(memory_error(ctx, huge, "huge.rawiv").find("Cannot determine voxel type"),
+            std::string::npos)
+      << memory_error(ctx, huge, "huge.rawiv");
+  // The path reader is the same parser.
+  const std::string q = path("wrapped.rawiv");
+  std::ofstream(q, std::ios::binary).write(wrapped.data(), std::streamsize(wrapped.size()));
+  volume v(ctx);
+  EXPECT_THROW(v.read(q), std::exception);
+
+  // An MRC header of dimensions 2^21 x 2^21 x 2^22 floats: 2^66 bytes, 0 once wrapped, as a
+  // header-only file's.
+  const std::string m = path("ok.mrc");
+  out.write(m);
+  std::string mrc = file_bytes(m).substr(0, 1024);
+  const std::int32_t dims[3] = {1 << 21, 1 << 21, 1 << 22};
+  std::memcpy(&mrc[0], dims, sizeof dims); // this machine's order, which the reader tries first
+  EXPECT_NE(memory_error(ctx, mrc, "wrapped.mrc").find("Cannot determine endianness"),
+            std::string::npos)
+      << memory_error(ctx, mrc, "wrapped.mrc");
+  const std::int32_t negative[3] = {-4, -4, 4}; // a positive product: 64 floats, 256 bytes
+  std::memcpy(&mrc[0], negative, sizeof negative);
+  EXPECT_NE(memory_error(ctx, mrc + std::string(64 * 4, '\0'), "negative.mrc")
+                .find("Cannot determine endianness"),
+            std::string::npos);
 }

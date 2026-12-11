@@ -1,7 +1,7 @@
 schema_version: 1
 recipe:
   name: ariglx-web
-  upstream_version: "4.0.15"
+  upstream_version: "4.0.16"
   cvc_revision: 1
   maintainer: "cvcpkg group"
   maintainer_email: "info@cvcpkg.org"
@@ -62,6 +62,8 @@ depends:
     - name: libopus
       platforms: [wasm]
     - name: openssl
+    # Relay byte streams' end-to-end encryption (RELAY_STREAMS.md §2.2), beside the device keys.
+    - name: libsodium
     - name: assimp
     - name: eigen
     - name: libigl

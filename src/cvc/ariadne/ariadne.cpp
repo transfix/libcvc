@@ -38,17 +38,17 @@
 #include <cvc/ariadne/input.h>  // §4.6 InputEvent — Runtime::post_input feeds on_key/on_pointer
 #include <cvc/ariadne/loader.h> // is_builtin_widget_type (has?)
 #include <cvc/ariadne/media.h>  // §5.11 pictures by URI
-#include <cvc/ariadne/media_player.h> // §5.13 video: / audio: players
-#include <cvc/ariadne/media_save.h>   // §5.29 saving a picture or a video
-#include <cvc/ariadne/mount_scene.h>  // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
-#include <cvc/ariadne/net_host.h>     // net_host_status (the net capability tokens)
-#include <cvc/ariadne/oidc_host.h>    // pump_oidc
-#include <cvc/ariadne/principal.h>    // set_scope_principal: what a mount runs as (SH11)
-#include <cvc/ariadne/program_host.h> // ARIADNE_SHELL_SH17.md 4.3: programs' contexts (SH17c)
-#include <cvc/ariadne/requires.h>     // free_heads: the isolation rules' oidc check
-#include <cvc/ariadne/rich_text.h>    // §5.20 parse_text_style
-#include <cvc/ariadne/sandbox.h>      // SH12: a document from a file or the network, default deny
-#include <cvc/ariadne/sandbox_calls.h>     // SH17c: the call gate for its host verbs
+#include <cvc/ariadne/media_player.h>  // §5.13 video: / audio: players
+#include <cvc/ariadne/media_save.h>    // §5.29 saving a picture or a video
+#include <cvc/ariadne/mount_scene.h>   // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
+#include <cvc/ariadne/net_host.h>      // net_host_status (the net capability tokens)
+#include <cvc/ariadne/oidc_host.h>     // pump_oidc
+#include <cvc/ariadne/principal.h>     // set_scope_principal: what a mount runs as (SH11)
+#include <cvc/ariadne/program_host.h>  // ARIADNE_SHELL_SH17.md 4.3: programs' contexts (SH17c)
+#include <cvc/ariadne/requires.h>      // free_heads: the isolation rules' oidc check
+#include <cvc/ariadne/rich_text.h>     // §5.20 parse_text_style
+#include <cvc/ariadne/sandbox.h>       // SH12: a document from a file or the network, default deny
+#include <cvc/ariadne/sandbox_calls.h> // SH17c: the call gate for its host verbs
 #include <cvc/ariadne/sandbox_process.h>   // SH17a: ... in a process of its own
 #include <cvc/ariadne/sandbox_programs.h>  // SH17c: ... and its programs there
 #include <cvc/ariadne/sandbox_replica.h>   // SH17b: ... its state across the pipe
@@ -59,6 +59,8 @@
 #include <cvc/core/notify.h>       // §5.24 the feed the tray's bell shows
 #include <cvc/core/server_clock.h> // §5.22 the relay's time, in the clock's tooltip
 #include <cvc/core/spawn_set.h>    // a document's spawn set (S3-Q12)
+#include <cvc/net/credentials.h>   // SH18b-2: the main window's source fetched with a credential
+#include <cvc/net/net_policy.h>    // SH18b: an application's source on its principal's list
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h>      // ictx.host: each lane's async host (S1.9)
 #include <cvc/state/state_exec/async_scheduler.h> // §4.7 app-wide action scheduler (exec_scheduler)
@@ -1826,6 +1828,28 @@ struct MainViewGate {
   bool scene_capable = true;
   std::map<std::string, std::string> showable;
   std::map<std::string, std::string> unshowable;
+  // ARIADNE_SHELL_SH18b.md each application's requests to change the main window's look
+  // (request.main_window), by its prefix: the look waiting for the user's answer and how it is put
+  // to them (its dialog up, or a notice), and a look granted and held until its second is up, the
+  // frame being the one writer of the look.
+  using Leaves = std::vector<std::pair<std::string, std::string>>;
+  struct LookAsk {
+    std::string name;         // as ariadne.apps names it: the dialog's, and set_by
+    Leaves waiting;           // waiting for the user's answer (empty: none)
+    bool dialog = false;      // its dialog is up
+    std::uint64_t notice = 0; // the notice asking the user, 0 when none is up
+    Leaves held;              // granted, written when its second is up (empty: none)
+    bool changed = false;     // a change of it was written, at `last`
+    std::chrono::steady_clock::time_point last;
+  };
+  std::map<std::string, LookAsk> looks;
+  // Whether each application holds request.main_window, by its prefix, as the frame found it
+  // (refresh_look_gate); an application no frame has seen yet answers from its program's start.
+  std::map<std::string, bool> holds_look;
+  std::uint64_t changed_notice = 0; // "... changed the main window. Click to put it back."
+  // A refused request's reason, warned once in the application's scope: posted by the frame.
+  std::set<std::string> look_warned;
+  std::vector<std::pair<std::string, std::string>> look_warns; // (scope, text)
 };
 // SH6 why application `id` cannot be shown in the main view (call with g.m held): "" when it can,
 // or when the frame does not know it yet (an entry opened this frame), which the frame settles.
@@ -1969,6 +1993,269 @@ std::string request_main_view(cvc::app &app, MainViewGate &g, const std::string 
   n.scope = doc_prefix;
   ask.notice = cvc::notify(app, std::move(n));
   return "asked";
+}
+
+// ARIADNE_SHELL_SH18b.md 2 the leaves a LOOK may name: 4.14's table but override, the user's
+// answer to applications (the gradient's colours and places by index, kLookGradientMax at most).
+constexpr const char *kLookLeaves[] = {"show",        "image.src", "image.fit",     "image.auth",
+                                       "video.src",   "video.fit", "video.auth",    "video.loop",
+                                       "video.muted", "color",     "gradient.angle"};
+constexpr int kLookGradientMax = 16;
+// The index of gradient.colors.N or gradient.at.N (`kind` "colors" or "at"), -1 for anything else.
+int look_gradient_index(const std::string &k, const char *kind) {
+  const std::string lead = std::string("gradient.") + kind + ".";
+  if (k.compare(0, lead.size(), lead) != 0 || k.size() == lead.size() || k.size() - lead.size() > 2)
+    return -1;
+  int n = 0;
+  for (std::size_t i = lead.size(); i < k.size(); ++i) {
+    if (k[i] < '0' || k[i] > '9')
+      return -1;
+    n = n * 10 + (k[i] - '0');
+  }
+  return n < kLookGradientMax ? n : -1;
+}
+bool look_leaf(const std::string &k) {
+  for (const char *l : kLookLeaves)
+    if (k == l)
+      return true;
+  return look_gradient_index(k, "colors") >= 0 || look_gradient_index(k, "at") >= 0;
+}
+// Why `text` does not parse as leaf `k`'s value ("" when it does): read as main_window_from_leaves
+// reads it, with the colours before a gradient's N-th given, so the N-th is read at all.
+std::string look_value_refusal(const std::string &k, const std::string &text) {
+  const int at = std::max(look_gradient_index(k, "colors"), look_gradient_index(k, "at"));
+  std::vector<std::string> warns;
+  main_window_from_leaves(
+      [&](std::string_view leaf) -> std::string {
+        if (leaf == k)
+          return text;
+        for (int i = 0; i <= at; ++i)
+          if (leaf == "gradient.colors." + std::to_string(i))
+            return "0,0,0";
+        return std::string();
+      },
+      &warns);
+  return warns.empty() ? std::string() : warns.front();
+}
+// Why the shell may not show source `ref` (image.src or video.src) for the application at `scope`
+// ("" when it may): it fetches it later as its own, so never what the application could not read
+// itself. `ref` is made what the main window reads: a path a file URI, and one relative to the
+// application's own directory (`base`) resolved there.
+std::string look_source_refusal(cvc::app &app, const std::string &scope, const std::string &base,
+                                std::string &ref) {
+  ref = main_window_source(ref);
+  if (ref.empty())
+    return std::string();
+  if (!media::is_uri(ref) && !base.empty() &&
+      ref.find_first_of("/\\.") != std::string::npos) { // a path of its own, not a name
+    ref = main_window_source(base.back() == '/' ? base + ref : base + "/" + ref);
+  }
+  const std::string scheme = parse_uri(ref).scheme;
+  if (scheme == "state")
+    return "'" + ref +
+           "' is a state:// URI: it goes with the application, and the change "
+           "outlives it";
+  if (!media::is_uri(ref))
+    return "'" + ref +
+           "' is a published image's name: it goes with the application, and the "
+           "change outlives it";
+  // A sandboxed document reads a file by its path (SH12 refuses it a file:// URI): checked so.
+  std::string as_read = ref;
+  if (scheme == "file") {
+    as_read = parse_uri(ref).path;
+    if (as_read.size() > 2 && as_read[0] == '/' && as_read[2] == ':')
+      as_read.erase(0, 1); // /C:/... is C:/...
+  }
+  if (std::string why = sandbox_media_refusal(app, scope, as_read, base, /*notify=*/false);
+      !why.empty())
+    return why;
+  if (scheme == "http" || scheme == "https") {
+    const std::optional<NetAccess> access = net_host_access(app, scope);
+    if (!access)
+      return "'" + ref + "' is on the network, and this host's network is off";
+    if (std::string why; access->policy && !access->policy->allows_url(ref, &why))
+      return why.empty() ? "'" + ref + "' is on an origin it may not reach" : why;
+  }
+  return std::string();
+}
+// LOOK, the dict an application gives (app-set-main-window LOOK), as the leaves the shell would
+// write, into `out`; why it is refused when it is ("" when it is not). A video's sound is the
+// user's: video.muted is written as 1 whatever LOOK says (Q4).
+std::string read_look(cvc::app &app, const std::string &scope, const std::string &base,
+                      const cvc::state_exec::dict_ptr &look, MainViewGate::Leaves &out) {
+  namespace se = cvc::state_exec;
+  bool video = false;
+  for (const auto &[k, v] : *look) {
+    if (k == "override")
+      return "LOOK names override, which is the user's answer to applications, never theirs";
+    if (!look_leaf(k))
+      return "LOOK's key '" + k + "' is not a leaf of the main window's look";
+    std::string text;
+    if (const auto *s = std::get_if<std::string>(&v.v))
+      text = *s;
+    else if (const auto *b = std::get_if<bool>(&v.v))
+      text = *b ? "1" : "0";
+    else if (const auto *i = std::get_if<int64_t>(&v.v))
+      text = std::to_string(*i);
+    else if (const auto *d = std::get_if<double>(&v.v)) {
+      std::ostringstream o;
+      o << *d;
+      text = o.str();
+    } else
+      return "LOOK's '" + k + "' is not a string, a number or a boolean";
+    if (const std::string why = look_value_refusal(k, text); !why.empty())
+      return why;
+    if (k == "image.src" || k == "video.src")
+      if (const std::string why = look_source_refusal(app, scope, base, text); !why.empty())
+        return why;
+    video = video || (k == "show" && text == "video") || k.rfind("video.", 0) == 0;
+    if (k != "video.muted")
+      out.emplace_back(k, text);
+  }
+  // ARIADNE_SHELL_SH18b.md 9.2 a credential goes with the source it is for: one the application's
+  // principal holds for that source's origin. A source of its own without one drops the user's, so
+  // the user's sign-in never goes with an application's link.
+  for (const char *kind : {"image", "video"}) {
+    const std::string src_key = std::string(kind) + ".src", auth_key = std::string(kind) + ".auth";
+    const auto find = [&](const std::string &k) {
+      return std::find_if(out.begin(), out.end(), [&](const auto &l) { return l.first == k; });
+    };
+    const auto src = find(src_key), auth = find(auth_key);
+    if (auth == out.end()) {
+      if (src != out.end())
+        out.emplace_back(auth_key, std::string());
+      continue;
+    }
+    if (auth->second.empty())
+      continue;
+    if (src == out.end())
+      return "LOOK names " + auth_key + " without the " + src_key + " it is for";
+    const std::optional<cvc::net::Origin> origin = cvc::net::parse_origin(src->second);
+    if (!origin)
+      return auth_key + " is for an http(s) source, and '" + src->second + "' is not one";
+    const std::optional<NetAccess> access = net_host_access(app, scope);
+    if (!access || !access->credentials)
+      return "'" + auth->second + "' is a credential, and this host keeps none";
+    if (!access->credentials->has(auth->second, *origin))
+      return "its principal holds no credential '" + auth->second + "' for " + origin->str();
+  }
+  if (video)
+    out.emplace_back("video.muted", "1");
+  return std::string();
+}
+// ARIADNE_SHELL_SH18b.md 2-4 what a request of the application at `app_scope` would get now
+// (call with g.m held): granted, asked or refused (`why` then says why). It must hold
+// request.main_window now (MainViewGate::holds_look; `held_at_start` until a frame has seen it);
+// the user's setting (the look's change leaf) and their answer to it (its answers' main_window
+// leaf, `answer_key`) say the rest.
+std::string look_answer(cvc::app &app, const MainViewGate &g, const std::string &app_scope,
+                        bool held_at_start, const std::string &answer_key, std::string &why) {
+  const auto held = g.holds_look.find(app_scope);
+  if (!(held != g.holds_look.end() ? held->second : held_at_start)) {
+    why = "it does not hold request.main_window";
+    return "refused";
+  }
+  if (g.look_key.empty()) {
+    why = "this document's main_window: names no bind: key to change";
+    return "refused";
+  }
+  const std::string change = read_string(app, g.look_key + cvc::state::SEPARATOR + "change");
+  if (change == "never") {
+    why = "the user's May change the main window is Never";
+    return "refused";
+  }
+  const std::string answered = read_string(app, answer_key);
+  if (answered == "denied") {
+    why = "the user did not allow it";
+    return "refused";
+  }
+  return change == "always" || answered == "allowed" ? "granted" : "asked";
+}
+// Whether notification `id` is still up (not dismissed, not cleared).
+bool notice_up(cvc::app &app, std::uint64_t id) {
+  if (id == 0)
+    return false;
+  for (const cvc::notification_entry &e : cvc::notifications(app))
+    if (e.id == id)
+      return true;
+  return false;
+}
+// Remove the children of `key` (the gradient's colours, or its places), all but those LOOK keeps.
+void drop_children(cvc::app &app, const std::string &key, const std::set<std::string> &keep) {
+  cvc::state *n = cvc::state::instance(app).findDescendant(key);
+  if (!n)
+    return;
+  for (const std::string &c : n->childNames())
+    if (!keep.count(c))
+      n->removeChild(c);
+}
+// ARIADNE_SHELL_SH18b.md 3 what the dialog says a look is: its kind, where its source is from (a
+// link's host, a file of the application's, a file in a directory) and its fit.
+std::string look_words(const MainWindow &mw, const std::string &app_base, const std::string &name) {
+  switch (mw.show) {
+  case MainWindowShow::Scene:
+    return "the 3D scene";
+  case MainWindowShow::Color:
+    return "a colour";
+  case MainWindowShow::Gradient:
+    return "a gradient";
+  case MainWindowShow::Image:
+  case MainWindowShow::Video:
+    break;
+  }
+  const bool video = mw.show == MainWindowShow::Video;
+  std::string out = video ? "a video, muted" : "a picture";
+  const std::string src = video ? mw.video_src : mw.image_src;
+  const Uri u = parse_uri(src);
+  if (src.empty()) {
+  } else if (u.scheme == "http" || u.scheme == "https") {
+    out += " from " + u.path.substr(0, u.path.find('/'));
+  } else if (u.scheme == "file") {
+    std::string path = u.path;
+    if (path.size() > 2 && path[0] == '/' && path[2] == ':')
+      path.erase(0, 1); // /C:/... is C:/...
+    const std::string dir = std::filesystem::path(path).parent_path().generic_string();
+    std::string own = app_base;
+    while (!own.empty() && own.back() == '/')
+      own.pop_back();
+    if (!own.empty() && (dir == own || dir.compare(0, own.size() + 1, own + "/") == 0))
+      out += ", a file of " + name + "'s";
+    else
+      out += ", a file in " + dir;
+  }
+  out += " (" + std::string(main_window_fit_name(video ? mw.video_fit : mw.image_fit)) + ")";
+  // ARIADNE_SHELL_SH18b.md 9.2 a private file: fetched with the user's own sign-in.
+  if (const std::string &auth = video ? mw.video_auth : mw.image_auth; !auth.empty()) {
+    const std::optional<cvc::net::Origin> origin = cvc::net::parse_origin(src);
+    out += ", using your sign-in to " + (origin ? origin->host : auth);
+  }
+  return out;
+}
+// ARIADNE_SHELL_SH18b.md 4 Put back (call with g.m held): the look as it was before an
+// application changed it, written back from previous.*, which goes, as does set_by. False when no
+// application's change stands.
+bool put_back_look(cvc::app &app, MainViewGate &g) {
+  const std::string sep = cvc::state::SEPARATOR;
+  const std::string at = g.look_key;
+  if (at.empty() || read_string(app, at + sep + "set_by").empty())
+    return false;
+  cvc::state &tree = cvc::state::instance(app);
+  if (tree.findDescendant(at + sep + "previous")) {
+    const MainWindow before = read_main_window(app, at + sep + "previous");
+    drop_children(app, at + sep + "gradient" + sep + "colors", {});
+    drop_children(app, at + sep + "gradient" + sep + "at", {});
+    for (const auto &[leaf, text] : main_window_leaves(before))
+      if (leaf != "override")
+        write<std::string>(app, at + sep + leaf, text);
+    if (cvc::state *n = tree.findDescendant(at))
+      n->removeChild("previous");
+  }
+  if (cvc::state *n = tree.findDescendant(at))
+    n->removeChild("set_by");
+  if (g.changed_notice != 0)
+    cvc::notify_clear(app, g.changed_notice);
+  g.changed_notice = 0;
+  return true;
 }
 } // namespace
 
@@ -2342,6 +2629,30 @@ struct Runtime::Impl {
   // that becomes maximized comes to the front.
   std::set<std::string> maximized_shown, maximized_now;
   void autofocus(const Widget &inst, const std::string *key); // key: a repeat instance's
+  // §5.10 Enter in a form. Each window and group open on the walk, innermost last. Enter in a
+  // one-line text field marks the innermost one; its first `default: true` button, drawn before or
+  // after the field, then presses. One with none passes the Enter out to the group around it, up
+  // to a window, a mount or the root, where an unclaimed Enter ends.
+  struct EnterScope {
+    bool boundary = false;    // a window, a mount or the root: an Enter goes no further out
+    bool dis = false;         // it, or something around it, is disabled
+    bool pending = false;     // Enter in a field inside it, and no default met yet
+    bool has_default = false; // its first default button, drawn this walk:
+    bool default_dis = false; // ... disabled, so the Enter does nothing
+    QueuedAction press;       // ... its on:, in the button's scope
+  };
+  std::vector<EnterScope> enter_scopes_;
+  void push_enter_scope(bool boundary, bool dis) {
+    EnterScope e;
+    e.boundary = boundary;
+    e.dis = dis || (!enter_scopes_.empty() && enter_scopes_.back().dis);
+    enter_scopes_.push_back(std::move(e));
+  }
+  void pop_enter_scope();
+  void enter_pressed(); // a field's Enter, in the innermost scope
+  void default_button_drawn(const Widget &w, bool dis);
+  // Presses the scope's default when it has a pending Enter and a default.
+  void settle_enter(EnterScope &e);
   // §3: last successful repeat-count per expression. A reactive repeat-count eval fail-safes to 0
   // on a transient per-frame budget exhaustion (reactive eval is slow in wasm, and video decode can
   // eat the frame); collapsing a repeated list — the conference roster, the per-peer camera windows
@@ -3340,6 +3651,9 @@ struct Runtime::Impl {
     // asked, allowed, or "".
     bool front = false;
     std::string main_view;
+    // ARIADNE_SHELL_SH18b.md 2 its request to change the main window's look: asked (a question
+    // waits), allowed, refused (the user did not allow it), or "".
+    std::string main_window;
   };
   std::map<std::string, MirroredApp> mirrored_apps;
   std::string mirrored_name;
@@ -3612,12 +3926,34 @@ struct Runtime::Impl {
   // a background:'s is.
   void emit_main_window();
   std::string main_window_picture(const MainWindow &mw);
+  // What the user gave each key this run (Runtime::note_user_value): a text field's committed
+  // edit, or what the saved settings brought back. Frame thread.
+  std::map<std::string, std::string> user_values;
+  // 4.14 how the main window's picture or video is doing, mirrored to ariadne.main_window.status
+  // ("", loading, ready, failed) and .error, so the Settings page can say why one does not show.
+  void main_window_status(const std::string &status, const std::string &error);
   MainWindow main_look(std::vector<std::string> *warns);
   std::string front_path() const; // the document's front: key, resolved ("" without one)
   // An application that quits or closes leaves the main window: the default comes back.
   void release_front(const std::string &sub);
   // Each frame, whether each application holds request.main_view, for its requests to read.
   void refresh_view_grants();
+  // ARIADNE_SHELL_SH18b.md each frame: who holds request.main_window, the questions that no longer
+  // stand taken away, the looks granted written (one a second for each application), and the
+  // refusals warned. The frame is the one writer of an application's look.
+  void refresh_look_gate();
+  void write_look(MainViewGate &g, const std::string &sub, MainViewGate::LookAsk &a);
+  // The dialog that asks the user for an application's look (in SH9's asking window), and its
+  // answers: Allow, Don't allow, the notice's click; and Put back.
+  bool emit_look_ask();
+  void answer_look(const std::string &sub, const std::string &how);
+  // The look an application asks for, as the user would have it: their look with its leaves.
+  MainWindow asked_look(const MainViewGate &g, const MainViewGate::LookAsk &a) const;
+  // The user changed `path` with a widget: a leaf of the main window's look makes the look theirs
+  // again (no application set it: set_by, previous.* and the notice saying it changed go).
+  // look_key_ is the look's key as the frame last resolved it, read on the drawing thread.
+  void user_wrote(const std::string &path);
+  std::string look_key_;
   // The pages the running applications add (app_settings:), each drawn in its own scope.
   void emit_app_settings(const Widget &w);
   // The override gate's state (MainViewGate), shared, so a program that outlives the Runtime
@@ -3673,6 +4009,7 @@ struct Runtime::Impl {
                        cvc::state_exec::async_host &host, const std::string &scope) const;
   std::uint64_t mounts_opened_ = 0; // 4.14 each mounts: entry's place in the order they opened
   std::string main_shown_written;   // 4.14 the kind last mirrored to ariadne.main_window.shows
+  std::string main_status_written, main_error_written; // and .status, .error (main_window_status)
 
   // ---- the main view: an application's scene in it (docs/roadmap/ARIADNE_SHELL.md 4.4, SH6) ----
   // The front application's sub-prefix while it can be shown (Runtime::front_scope), and while the
@@ -4216,6 +4553,7 @@ template <class Start> void Runtime::Impl::run_walk(Start &&start) {
   const std::size_t base = walk_.size();
   const std::size_t scopes = scope_stack.size();
   const std::size_t functions = fn_stack.size();
+  const std::size_t enters = enter_scopes_.size();
   const Widget *const repeat = emitting_repeat_;
   const int instance = emitting_instance_;
   const std::string key = emitting_key_;
@@ -4227,6 +4565,7 @@ template <class Start> void Runtime::Impl::run_walk(Start &&start) {
     walk_.resize(base);
     scope_stack.resize(scopes);
     fn_stack.resize(functions);
+    enter_scopes_.resize(enters);
     emitting_repeat_ = repeat;
     emitting_instance_ = instance;
     emitting_key_ = key;
@@ -5083,6 +5422,57 @@ void Runtime::Impl::autofocus(const Widget &inst, const std::string *instance) {
   autofocus_now.insert(std::move(key));
 }
 
+// §5.10 Enter in a form. A scope's end hands an Enter its own default did not take to the group
+// around it; a window, a mount and the root keep it, and it ends there unanswered.
+void Runtime::Impl::pop_enter_scope() {
+  if (enter_scopes_.empty())
+    return;
+  EnterScope done = std::move(enter_scopes_.back());
+  enter_scopes_.pop_back();
+  if (!done.pending || done.boundary || enter_scopes_.empty())
+    return;
+  EnterScope &out = enter_scopes_.back();
+  out.pending = true;
+  settle_enter(out);
+}
+
+void Runtime::Impl::enter_pressed() {
+  if (enter_scopes_.empty())
+    return;
+  EnterScope &e = enter_scopes_.back();
+  e.pending = true;
+  settle_enter(e); // its default was drawn before the field: it presses now
+}
+
+// The button is the first default of every scope around it that has none yet. A scope waiting on
+// an Enter presses it, the innermost first; it presses once a walk however many wait.
+void Runtime::Impl::default_button_drawn(const Widget &w, bool dis) {
+  if (enter_scopes_.empty() || w.on.empty())
+    return;
+  QueuedAction press{w.on, current_prefix()}; // as enqueue() takes it
+  press.functions = current_functions();
+  if (menu_event)
+    press.event_values = menu_event->fields;
+  const bool off = dis || enter_scopes_.back().dis;
+  for (auto it = enter_scopes_.rbegin(); it != enter_scopes_.rend(); ++it) {
+    if (it->has_default)
+      continue;
+    it->has_default = true;
+    it->default_dis = off;
+    it->press = press;
+  }
+  for (auto it = enter_scopes_.rbegin(); it != enter_scopes_.rend(); ++it)
+    settle_enter(*it);
+}
+
+void Runtime::Impl::settle_enter(EnterScope &e) {
+  if (!e.pending || !e.has_default)
+    return;
+  e.pending = false;
+  if (!e.default_dis) // a disabled default takes the Enter and does nothing, as it takes a click
+    queued_events.push_back(e.press);
+}
+
 void Runtime::Impl::emit(const Widget &w) {
   run_walk([&] { begin_emit(w); });
 }
@@ -5478,6 +5868,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
       after.path = open_path;
       after.backdrop = open_backdrop(w, /*window=*/true); // §5.12
       walk_.push_back(std::move(after));
+      push_enter_scope(/*boundary=*/true, dis); // §5.10 its fields' Enter stops at it
       emit_container(w); // §3.0.3b: the window body honours w.layout
       return;
     }
@@ -5517,6 +5908,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
     after.count = clicks_fired;
     after.backdrop = open_backdrop(w, /*window=*/false, cell); // §5.12, §5.26
     walk_.push_back(std::move(after));
+    // §5.10 a form of its own; the root and a mount (a loaded document) keep their Enter inside
+    push_enter_scope(&w == &root || !w.scope.empty(), dis);
     emit_container(w); // §3.0.3b: a group honours w.layout (grid / vertical)
     return;
   }
@@ -5674,6 +6067,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
     const BoolEdit e = b.checkbox(label, cur);
     if (e.committed) {
       write<int>(app, path, e.value ? 1 : 0);
+      user_wrote(path);
       if (!w.on.empty()) // fire AFTER the write so the handler sees the new value in state
         enqueue(w.on);
     }
@@ -5754,6 +6148,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
       e = b.radio(label, idx, opts, w.radio_row);
     if (e.changed && e.index >= 0 && e.index < static_cast<int>(store.size())) {
       write<std::string>(app, path, store[e.index]); // store the mapped value (or the text)
+      user_wrote(path);
       if (!w.on.empty())
         enqueue(w.on);
     }
@@ -5888,9 +6283,13 @@ void Runtime::Impl::emit_node(const Widget &w) {
     note_text_field(b); // ARIADNE_SHELL.md 4.6 a field being typed into keeps keys from mounts
     if (e.committed) {
       write<std::string>(app, path, e.value);
+      user_values[path] = e.value; // the user's own (4.14: a main window link they typed)
+      user_wrote(path);
       if (!w.on.empty()) // send-on-commit (e.g. a chat box's Enter) — fire AFTER the write so the
         enqueue(w.on);   // handler sees the committed value in state
     }
+    if (e.entered && !dis)
+      enter_pressed(); // §5.10 after its own on:, the form's default button
     break;
   }
 
@@ -5961,6 +6360,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
       if (!w.on.empty())
         enqueue(w.on);
     }
+    if (e.entered && !dis)
+      enter_pressed(); // §5.10
     break;
   }
 
@@ -5977,6 +6378,7 @@ void Runtime::Impl::emit_node(const Widget &w) {
     }
     if (e.committed) {
       write<std::string>(app, path, format_rgb3(e.rgb)); // store "r,g,b"
+      user_wrote(path);
       if (!w.on.empty())
         enqueue(w.on);
     }
@@ -6074,6 +6476,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
       enqueue(w.on);
       ++clicks_fired; // the click is the button's, not a group's around it (§4.6)
     }
+    if (w.default_button)
+      default_button_drawn(w, dis); // §5.10 Enter in its form's fields presses it
     break;
   }
 
@@ -6241,6 +6645,7 @@ void Runtime::Impl::leave_node(WalkFrame &f) {
         return;
       }
     }
+    pop_enter_scope();
     b.pop_id();
     b.end_window();
     if (w.closable)
@@ -6261,6 +6666,7 @@ void Runtime::Impl::leave_node(WalkFrame &f) {
         return;
       }
     }
+    pop_enter_scope();
     inner_click = f.flag;
     if (!w.id.empty())
       b.pop_id();
@@ -6404,6 +6810,36 @@ void Runtime::Impl::emit_media_image(const Widget &w, const std::string &uri, co
   // At the display's scale: twice the box was four times the pixels a 1x screen shows, and a large
   // window of phone photos passed the cache's cap (2026-12-06).
   rq.scale = media::raster_scale(backend->display_scale());
+  {
+    // Lazy loading, as a browser's loading="lazy": a picture more than about a screen from what
+    // its window shows isn't asked for, so it is neither fetched nor decoded, nor kept as one the
+    // screen shows. Its room is kept at the shape the cache knows, as drawn below, so nothing
+    // moves when it loads: its picture's once that has loaded (in max_aspect:'s box past it), else
+    // its placeholder's (the box's; 16:9 for a height that follows the picture).
+    const media::ImageView seen = image_cache().peek(rq);
+    float aspect = static_cast<float>(media::placeholder_height(rq.w, rq.h, rq.shape)) /
+                   static_cast<float>(rq.w);
+    if (seen.status == media::Status::Ready && seen.image.width() > 0 && seen.image.height() > 0) {
+      const double a = static_cast<double>(seen.image.height()) / seen.image.width();
+      aspect = static_cast<float>(a);
+      if (rq.h <= 0 && w.img_max_aspect >= 1.0) {
+        const double lo = 1.0 / w.img_max_aspect, hi = w.img_max_aspect;
+        if (a < lo || a > hi) { // the box below, as tall as it rounds
+          const long box_h = std::max(1L, std::lround(rq.w * std::clamp(a, lo, hi)));
+          aspect = static_cast<float>(box_h) / static_cast<float>(rq.w);
+        }
+      }
+    }
+    // A height that follows the picture stays within max_height: (narrower); an authored box's
+    // doesn't.
+    const float width =
+        within_height(static_cast<float>(draw_w), w.img_h > 0 ? 0.0f : aspect, w.img_max_h);
+    if (!backend->image_near_view(width, aspect)) {
+      backend->reserve_image(width, aspect);
+      write_media_status(w.media_status, seen);
+      return;
+    }
+  }
   media::ImageView v;
   std::string name = media_picture(rq, v);
   // §5.11 max_aspect: a picture whose shape is past it (a long screenshot, a banner a few px tall)
@@ -7372,6 +7808,7 @@ void Runtime::Impl::render() {
   emit_path.clear();
   scope_stack.clear(); // §12: start every frame at the document scope (run_walk keeps it balanced;
                        // this is belt-and-suspenders so one bad frame can't leak into the next)
+  enter_scopes_.clear(); // §5.10 likewise
   windows_menu_drawn = false;
   apps_drawn = false;
   apps_placed_.clear();
@@ -7383,6 +7820,7 @@ void Runtime::Impl::render() {
   measure_mounts();      // 4.11 their memory, their time at the limit, the notice
   mirror_apps();
   refresh_view_grants(); // 4.14 who may ask for the main window, as their grants now stand
+  refresh_look_gate();   // SH18b who may change its look, the looks granted written
   refresh_open_gate();   // 4.12 (SH14) who may ask to open a document, and where it would open
   // §5.32 who is modal this frame: a Runtime dialog, else the document's modal window opened last.
   modal_runtime_ = !dialogs->stack.empty() || file_pick->composed.active();
@@ -8221,6 +8659,13 @@ void Runtime::Impl::mirror_apps() {
     for (const auto &[scope, ask] : view_gate_->asks)
       asked[scope] = ask.allowed ? "allowed" : (ask.notice != 0 ? "asked" : "");
   }
+  std::set<std::string> look_asked; // SH18b the applications whose look question waits
+  {
+    std::lock_guard<std::mutex> lock(view_gate_->m);
+    for (const auto &[scope, a] : view_gate_->looks)
+      if (!a.waiting.empty())
+        look_asked.insert(scope);
+  }
   // ARIADNE_SHELL.md 4.11 a mounts: application's budget and its share of it, for the Processes
   // view: its last frame's steps and seconds, its memory, each limit, and whether it was held; at
   // most twice a second, as the view polls.
@@ -8238,6 +8683,16 @@ void Runtime::Impl::mirror_apps() {
     m.front = !front.empty() && app_id_of(a.scope) == front;
     if (const auto it = asked.find(a.scope); it != asked.end())
       m.main_view = it->second;
+    // A question that waits shows as asked, unless the user has said no since: the frame takes it
+    // away.
+    const std::string answered = read_string(app, resolve_bind(prefix, grants_key(a.scope)) +
+                                                      cvc::state::SEPARATOR + "main_window");
+    if (answered == "denied")
+      m.main_window = "refused";
+    else if (look_asked.count(a.scope))
+      m.main_window = "asked";
+    else if (answered == "allowed")
+      m.main_window = "allowed";
     const auto slot = mount_slots_.find(a.scope);
     if (slot != mount_slots_.end())
       m.principal = slot->second.principal;
@@ -8275,6 +8730,8 @@ void Runtime::Impl::mirror_apps() {
       write<int>(app, at + "front", m.front ? 1 : 0);
     if (was == mirrored_apps.end() || was->second.main_view != m.main_view)
       write<std::string>(app, at + "main_view", m.main_view);
+    if (was == mirrored_apps.end() || was->second.main_window != m.main_window)
+      write<std::string>(app, at + "main_window", m.main_window);
     if (slot != mount_slots_.end() && slot->second.account &&
         (budgets || was == mirrored_apps.end())) {
       const cvc::state_exec::frame_account &acc = *slot->second.account;
@@ -9461,6 +9918,14 @@ void Runtime::Impl::feed_replica(const std::string &sub, MountSlot &slot) {
     for (const SettingsHole &one : h->second)
       holes.push_back({resolve_bind(sub, "host.settings." + one.name), one.target, one.writable});
   slot.replica->set_holes(std::move(holes));
+  // ARIADNE_SHELL_SH17.md 5.4 the links planted under it (its nested load:s' holes): the replica
+  // makes each one that leads inside it in its process too.
+  std::vector<std::string> links;
+  for (const std::string &hole : planted_holes)
+    if (hole.size() > sub.size() && hole.compare(0, sub.size(), sub) == 0 &&
+        hole[sub.size()] == cvc::state::SEPARATOR[0])
+      links.push_back(hole);
+  slot.replica->set_links(std::move(links));
   // 4.5 the world's keys, while a world runs: the mount carries a scene or a world block.
   const std::shared_ptr<const MountScene> &scene = slot.wrapper->mount_scene;
   slot.replica->set_world_running(scene && (scene->has_world || scene->has_scene()));
@@ -10730,6 +11195,78 @@ void Runtime::Impl::emit_ask_window() {
     emit(ask_window_);
     return;
   }
+  emit_look_ask(); // ARIADNE_SHELL_SH18b.md 3 an application asking to change the main window
+}
+
+// ARIADNE_SHELL_SH18b.md 3 the question, one application at a time: who asks, the look in words
+// and drawn small (a picture through the same cache the main window reads, a colour's or a
+// gradient's swatches), whether it waits for the application to leave the main window, Remember
+// (its answers', which SH16 saves), Allow and Don't allow.
+bool Runtime::Impl::emit_look_ask() {
+  std::string sub;
+  MainViewGate::LookAsk a;
+  MainWindow look;
+  bool in_front = false;
+  {
+    std::lock_guard<std::mutex> lock(view_gate_->m);
+    const MainViewGate &g = *view_gate_;
+    for (const auto &[s, x] : g.looks)
+      if (x.dialog && !x.waiting.empty()) {
+        sub = s;
+        a = x;
+        break;
+      }
+    if (sub.empty())
+      return false;
+    look = asked_look(g, a);
+  }
+  // Its scene in the main view hides the main window (front_scene takes the gate's lock).
+  in_front = front_scene() == sub;
+  std::string base;
+  if (const auto s = mount_slots_.find(sub);
+      s != mount_slots_.end() && s->second.source.url.empty() && !s->second.canonical.empty())
+    base = std::filesystem::path(s->second.canonical).parent_path().generic_string();
+  std::vector<Widget> kids;
+  kids.push_back(text(a.name + " asks to change the picture behind your windows"));
+  kids.push_back(text("to " + look_words(look, base, a.name)));
+  const auto swatch = [](const std::array<float, 3> &c) {
+    return with_text_color(text("\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88\xE2\x96\x88"), c[0], c[1],
+                           c[2]);
+  };
+  if (look.show == MainWindowShow::Image && !look.image_src.empty()) {
+    Widget p = image_widget(std::string(), look.image_src, 160.0);
+    p.media_auth = look.image_auth; // SH18b 9.2: a private file, with the user's sign-in
+    kids.push_back(std::move(p));
+  } else if (look.show == MainWindowShow::Video && !look.video_src.empty()) {
+    Widget v = image_widget(std::string(), look.video_src, 160.0);
+    v.media_auth = look.video_auth;
+    v.kind = Kind::Video; // its first frame: not playing, no sound, no controls
+    v.controls = false;
+    v.autoplay = false;
+    v.muted = true;
+    kids.push_back(std::move(v));
+  } else if (look.show == MainWindowShow::Color) {
+    kids.push_back(swatch(look.color));
+  } else if (look.show == MainWindowShow::Gradient) {
+    std::vector<Widget> row;
+    for (const auto &c : look.gradient_colors)
+      row.push_back(swatch(c));
+    Widget g = group(std::move(row));
+    g.layout.kind = LayoutKind::Horizontal;
+    kids.push_back(std::move(g));
+  }
+  if (in_front)
+    kids.push_back(text("It shows when " + a.name + " leaves the main window."));
+  kids.push_back(checkbox("Remember", grants_key(sub) + ".remember"));
+  Widget row = group({button("Allow", kAppEvent + std::string("mainwindow-allow:") + sub),
+                      button("Don't allow", kAppEvent + std::string("mainwindow-deny:") + sub)});
+  row.layout.kind = LayoutKind::Horizontal;
+  kids.push_back(std::move(row));
+  Widget w = window(a.name + " asks", std::move(kids));
+  w.id = kAskWindowId;
+  ask_window_ = std::move(w);
+  emit(ask_window_);
+  return true;
 }
 
 // 4.5 Permissions...: what the application asked for and what it holds, each a checkbox the user
@@ -10784,6 +11321,14 @@ void Runtime::Impl::emit_permissions_window() {
       // before it is handled cannot undo it.
       c.on = kAppEvent + std::string("perm:") + std::to_string(i) + (holds ? ":0:" : ":1:") + sub;
       kids.push_back(std::move(c));
+      // ARIADNE_SHELL_SH18b.md 4 its answer to the main window's look, the same leaf the dialog
+      // writes: Not allowed refuses its next request, Ask each time asks again.
+      if (name == "request.main_window") {
+        Widget r = radio("Change the main window", grants_key(sub) + ".main_window",
+                         {"Ask each time", "Allowed", "Not allowed"}, "ask");
+        r.values = {"ask", "allowed", "denied"};
+        kids.push_back(std::move(r));
+      }
     }
     // 4.13 (SH16) the same Remember as the asking dialog's: with it, the answers are saved.
     kids.push_back(checkbox("Remember these answers", grants_key(sub) + ".remember"));
@@ -11766,14 +12311,16 @@ void Runtime::Impl::measure_mounts() {
     }
     // 4.12 (SH12) a sandboxed mount's state counts too: what its programs keep on the tree is
     // memory they hold as much as their heap is. Weighed once a second, and at most
-    // kSandboxStateNodes nodes of it: past that it is over any cap (sandbox.h).
+    // kSandboxStateNodes nodes of it: past that it is over any cap (sandbox.h). SH17d adds the
+    // buffers its process put there (the write gate's ledger: names and values weigh, data not).
     if (mount_state_weighed_at_ < 0.0 || frame_t - mount_state_weighed_at_ >= 1.0 ||
         frame_t < mount_state_weighed_at_) {
       mount_state_weighed_at_ = frame_t;
       mount_state_bytes_.clear();
       for (const auto &[sub, slot] : mount_slots_)
         if (slot.account && sandboxed_principal(slot.principal))
-          mount_state_bytes_[sub] = sandbox_state_bytes(app, sub, slot.budget.memory);
+          mount_state_bytes_[sub] = sandbox_state_bytes(app, sub, slot.budget.memory) +
+                                    (slot.replica ? slot.replica->gate().data_bytes() : 0);
     }
     for (const auto &[sub, slot] : mount_slots_) // SH17c what their processes' programs hold
       if (slot.link)
@@ -11866,24 +12413,71 @@ std::string Runtime::Impl::front_path() const {
   return root.front.empty() ? std::string() : resolve_bind(prefix, root.front);
 }
 
+void Runtime::Impl::main_window_status(const std::string &status, const std::string &error) {
+  if (status != main_status_written) {
+    main_status_written = status;
+    write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.status"), status);
+  }
+  if (error != main_error_written) {
+    main_error_written = error;
+    write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.error"), error);
+  }
+}
+
 std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
   const bool as_video = mw.show == MainWindowShow::Video;
-  const std::string &ref = as_video ? mw.video_src : mw.image_src;
-  if (ref.empty())
+  // As the cache and a player read it, from what the user typed or pasted: a path, a file URI as a
+  // browser writes it, in quotes or with a line break after it (main_window_source).
+  const std::string ref = main_window_source(as_video ? mw.video_src : mw.image_src);
+  // The user's own link (ARIADNE_SHELL.md 4.14): the leaf still holds what the user typed, or what
+  // the saved settings brought back. It goes past the allowlist; a program's keeps to it.
+  bool user_link = false;
+  if (const MainWindowSpec *spec = root.main_window.get(); spec && !spec->bind.empty()) {
+    const auto it = user_values.find(resolve_bind(prefix, spec->bind) +
+                                     (as_video ? ".video.src" : ".image.src"));
+    user_link = it != user_values.end() && it->second == (as_video ? mw.video_src : mw.image_src);
+    // ARIADNE_SHELL_SH18b.md 5 (Q12) a look an application set is not the user's link, even when
+    // the saved settings bring it back as theirs: set_by says an application's change stands.
+    if (user_link)
+      user_link = read_string(app, resolve_bind(prefix, spec->bind) + ".set_by").empty();
+  }
+  if (ref.empty()) {
+    main_window_status(std::string(), std::string());
     return std::string();
+  }
+  // ARIADNE_SHELL_SH18b.md 9.2 a private file: fetched with credential `auth`, only to an origin it
+  // is bound to, so never as the user's typed link. Until the shell holds it (a browser after a
+  // reload, before the user signs in again) nothing is fetched: the colour shows, and the page says
+  // why.
+  const std::string &auth = as_video ? mw.video_auth : mw.image_auth;
+  if (!auth.empty()) {
+    user_link = false;
+    if (const std::optional<cvc::net::Origin> origin = cvc::net::parse_origin(ref)) {
+      const std::optional<NetAccess> access = net_host_access(app, prefix);
+      if (!access || !access->credentials || !access->credentials->has(auth, *origin)) {
+        main_window_status("failed", "it needs your sign-in to " + origin->host + " (credential '" +
+                                         auth + "'): the colour shows until you sign in");
+        return std::string();
+      }
+    }
+  }
   if (as_video || media::is_video_uri(ref)) {
     // A player of its own, as a video background:'s (§5.13): silent and looping unless the leaves
     // say otherwise, its frames at their own shape (the backend fits them), as wide as a display.
     media::PlayerSource ps;
     ps.uri = ref;
     ps.scope = prefix; // fetched as the document's principal (ARIADNE_SHELL.md 4.12)
+    ps.user_link = user_link;
+    ps.auth = auth;
     ps.video = true;
     ps.frame_w = 1920;
     ps.frame_h = 1080;
     ps.loop = as_video ? mw.video_loop : true;
     ps.muted = as_video ? mw.video_muted : true;
     ps.audio = !ps.muted;
-    PlayerSlot &p = player_slot("main_window#" + ref, ps);
+    PlayerSlot &p = player_slot(std::string("main_window#") + (user_link ? "user#" : "") +
+                                    (auth.empty() ? std::string() : auth + "#") + ref,
+                                ps);
     // It has no controls, so it plays whenever it is shown: once its player is ready, and again
     // when it is back (players_end_walk paused it while it was not drawn, as while another kind
     // was chosen or an application had the main window).
@@ -11894,23 +12488,35 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
         p.player->play();
       }
     }
-    if (player_frame(p, 1920, 0, ImageFit::Contain, ImageShape::Rect, steady_seconds()))
-      return p.frame_name;
-    return std::string();
+    const bool shows =
+        player_frame(p, 1920, 0, ImageFit::Contain, ImageShape::Rect, steady_seconds());
+    // No player here, or one that cannot play it (its source refused, not found, not a video).
+    const bool failed = p.state == media::PlayerState::Failed ||
+                        p.state == media::PlayerState::Unsupported ||
+                        p.state == media::PlayerState::Remote;
+    main_window_status(shows    ? "ready"
+                       : failed ? "failed"
+                                : "loading",
+                       failed ? p.error : std::string());
+    return shows ? p.frame_name : std::string();
   }
   if (media::is_uri(ref)) { // the picture at its own size, up to the cache's cap
     media::ImageRequest rq;
     rq.uri = ref;
     rq.scope = prefix;
+    rq.user_link = user_link;
+    rq.auth = auth;
     rq.w = std::max(1, image_cache().limits().max_image_px);
     rq.h = 0;
     const media::ImageView v = image_cache().image(rq);
     drew_loading = drew_loading || v.status == media::Status::Loading;
+    main_window_status(media::status_name(v.status), v.error);
     if (v.status != media::Status::Ready)
       return std::string();
     publish_media(v);
     return v.name;
   }
+  main_window_status("ready", std::string());
   return ref; // a host-published image, by name
 }
 
@@ -11926,6 +12532,7 @@ void Runtime::Impl::emit_main_window() {
     ViewGate &g = *view_gate_;
     g.spec = root.main_window;
     g.look_key = spec && !spec->bind.empty() ? resolve_bind(prefix, spec->bind) : std::string();
+    look_key_ = g.look_key;
     g.front_key = front_key;
     // Set to never: an application a request put in front goes back; one the user put there stays.
     if (look.override == MainWindowOverride::Never && !g.by_request.empty()) {
@@ -11940,6 +12547,8 @@ void Runtime::Impl::emit_main_window() {
       main_shown_written = what;
       write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.shows"), what);
     }
+    if (what != "image" && what != "video") // no picture: nothing loading or failed
+      main_window_status(std::string(), std::string());
   };
   // ARIADNE_SHELL.md 4.4 (SH6) an application in front: the main view draws its scene, so the main
   // window draws nothing (and its video pauses: players_end_walk).
@@ -11980,6 +12589,15 @@ void Runtime::Impl::release_front(const std::string &sub) {
     g.asks.erase(it);
   }
   g.holds.erase(sub); // opened again, it answers from its new programs until the next frame
+  // SH18b its question goes with it; a look already granted is still written (it outlives it).
+  if (const auto it = g.looks.find(sub); it != g.looks.end()) {
+    if (it->second.notice != 0)
+      cvc::notify_clear(app, it->second.notice);
+    it->second.notice = 0;
+    it->second.dialog = false;
+    it->second.waiting.clear();
+  }
+  g.holds_look.erase(sub);
 }
 
 // 4.14 whether each application (the document's mounts, outermost) holds request.main_view, read
@@ -12041,6 +12659,201 @@ void Runtime::Impl::refresh_view_grants() {
     }
   }
   g.holds = std::move(now);
+}
+
+// ---- an application changes the main window's look (docs/roadmap/ARIADNE_SHELL_SH18b.md) ------
+
+void Runtime::Impl::refresh_look_gate() {
+  MainViewGate &g = *view_gate_;
+  {
+    std::lock_guard<std::mutex> lock(g.m);
+    if (!root.main_window && g.looks.empty() && g.holds_look.empty() && g.look_warns.empty())
+      return;
+  }
+  const std::string sep = cvc::state::SEPARATOR;
+  const std::string lead =
+      prefix.empty() ? std::string("includes") + sep : prefix + sep + "includes" + sep;
+  const auto outermost = [&](const std::string &sub) {
+    return sub.size() > lead.size() && sub.compare(0, lead.size(), lead) == 0 &&
+           sub.find(sep, lead.size()) == std::string::npos;
+  };
+  std::map<std::string, bool> now;
+  for (const auto &[sub, slot] : mount_slots_)
+    if (slot.wrapper && outermost(sub))
+      now[sub] = grant_holds(sub, "request.main_window");
+  for (const auto &[sub, grants] : load_grants_)
+    if (outermost(sub))
+      now[sub] = grant_holds(sub, "request.main_window");
+  std::vector<std::pair<std::string, std::string>> warns;
+  {
+    std::lock_guard<std::mutex> lock(g.m);
+    g.holds_look = std::move(now);
+    const std::string change =
+        g.look_key.empty() ? std::string() : read_string(app, g.look_key + sep + "change");
+    const auto t = std::chrono::steady_clock::now();
+    const auto second_up = [&](const MainViewGate::LookAsk &a) {
+      return !a.changed || std::chrono::duration<double>(t - a.last).count() >= 1.0;
+    };
+    for (auto it = g.looks.begin(); it != g.looks.end();) {
+      const std::string &sub = it->first;
+      MainViewGate::LookAsk &a = it->second;
+      if (!a.waiting.empty()) {
+        // Its question goes when it no longer stands: its token withdrawn, it closed, every
+        // application set to Never, or Not allowed in its Permissions...
+        const auto h = g.holds_look.find(sub);
+        const std::string answered =
+            read_string(app, resolve_bind(prefix, grants_key(sub)) + sep + "main_window");
+        if (h == g.holds_look.end() || !h->second || change == "never" || answered == "denied") {
+          a.waiting.clear();
+          a.dialog = false;
+          if (a.notice != 0)
+            cvc::notify_clear(app, a.notice);
+          a.notice = 0;
+        }
+      }
+      if (a.notice != 0 && !notice_up(app, a.notice))
+        a.notice = 0; // dismissed: the look stays as it was, and it may ask again
+      if (!a.held.empty() && !g.look_key.empty() && second_up(a))
+        write_look(g, sub, a);
+      if (a.waiting.empty() && a.held.empty() && !a.dialog && a.notice == 0 && second_up(a))
+        it = g.looks.erase(it);
+      else
+        ++it;
+    }
+    warns.swap(g.look_warns);
+  }
+  for (auto &[scope, text] : warns) {
+    reactive_warnings.push_back(text);
+    cvc::notification n;
+    n.text = std::move(text);
+    n.level = 1;
+    n.path = scope;
+    cvc::notify(app, std::move(n));
+  }
+}
+
+// SH18b 4 the change, into the user's own settings as if they had picked it (call with g.m held):
+// the look as it was kept in previous.* (once, while no application's change stands), LOOK's
+// leaves written (a gradient's colours in LOOK its whole list), set_by, and a notice that says so
+// and puts it back.
+void Runtime::Impl::write_look(MainViewGate &g, const std::string &sub, MainViewGate::LookAsk &a) {
+  const std::string sep = cvc::state::SEPARATOR;
+  const std::string at = g.look_key;
+  cvc::state &tree = cvc::state::instance(app);
+  if (read_string(app, at + sep + "set_by").empty()) {
+    const MainWindow before =
+        read_main_window(app, at, g.spec ? g.spec->defaults : MainViewGate::Leaves{});
+    if (cvc::state *n = tree.findDescendant(at))
+      n->removeChild("previous");
+    for (const auto &[leaf, text] : main_window_leaves(before))
+      if (leaf != "override")
+        write<std::string>(app, at + sep + "previous" + sep + leaf, text);
+  }
+  std::set<std::string> colors, places;
+  for (const auto &[k, v] : a.held) {
+    if (const int i = look_gradient_index(k, "colors"); i >= 0)
+      colors.insert(std::to_string(i));
+    if (const int i = look_gradient_index(k, "at"); i >= 0)
+      places.insert(std::to_string(i));
+  }
+  if (!colors.empty()) {
+    drop_children(app, at + sep + "gradient" + sep + "colors", colors);
+    drop_children(app, at + sep + "gradient" + sep + "at", places);
+  }
+  for (const auto &[k, v] : a.held)
+    write<std::string>(app, at + sep + k, v);
+  write<std::string>(app, at + sep + "set_by", a.name);
+  a.held.clear();
+  a.changed = true;
+  a.last = std::chrono::steady_clock::now();
+  if (g.changed_notice != 0)
+    cvc::notify_clear(app, g.changed_notice);
+  cvc::notification n;
+  n.text = a.name + " changed the main window. Click to put it back.";
+  n.level = 0;
+  n.source = a.name;
+  n.path = sub;
+  n.on = kAppEvent + std::string("putback:") + sub;
+  n.scope = prefix;
+  g.changed_notice = cvc::notify(app, std::move(n));
+}
+
+MainWindow Runtime::Impl::asked_look(const MainViewGate &g, const MainViewGate::LookAsk &a) const {
+  const std::string sep = cvc::state::SEPARATOR;
+  bool gradient = false;
+  for (const auto &[k, v] : a.waiting)
+    gradient = gradient || look_gradient_index(k, "colors") >= 0;
+  return main_window_from_leaves([&](std::string_view leaf) -> std::string {
+    for (const auto &[k, v] : a.waiting)
+      if (k == leaf)
+        return v;
+    if (gradient && (leaf.rfind("gradient.colors.", 0) == 0 || leaf.rfind("gradient.at.", 0) == 0))
+      return std::string();
+    if (!g.look_key.empty())
+      if (std::string v = read_string(app, g.look_key + sep + std::string(leaf)); !v.empty())
+        return v;
+    if (g.spec)
+      for (const auto &[k, v] : g.spec->defaults)
+        if (k == leaf)
+          return v;
+    return std::string();
+  });
+}
+
+void Runtime::Impl::user_wrote(const std::string &path) {
+  const std::string sep = cvc::state::SEPARATOR;
+  if (look_key_.empty() || path.size() <= look_key_.size() + 1 ||
+      path.compare(0, look_key_.size() + sep.size(), look_key_ + sep) != 0 ||
+      !look_leaf(path.substr(look_key_.size() + sep.size())))
+    return;
+  const std::string leaf = path.substr(look_key_.size() + sep.size());
+  // ARIADNE_SHELL_SH18b.md 9.2 a source the user types goes without the credential an
+  // application's came with (the user's typed link is fetched with none).
+  if (leaf == "image.src" || leaf == "video.src")
+    if (cvc::state *n =
+            cvc::state::instance(app).findDescendant(look_key_ + sep + leaf.substr(0, 5)))
+      n->removeChild("auth");
+  if (read_string(app, look_key_ + sep + "set_by").empty())
+    return;
+  std::lock_guard<std::mutex> lock(view_gate_->m);
+  if (cvc::state *n = cvc::state::instance(app).findDescendant(look_key_)) {
+    n->removeChild("set_by");
+    n->removeChild("previous");
+  }
+  if (view_gate_->changed_notice != 0)
+    cvc::notify_clear(app, view_gate_->changed_notice);
+  view_gate_->changed_notice = 0;
+}
+
+void Runtime::Impl::answer_look(const std::string &sub, const std::string &how) {
+  std::lock_guard<std::mutex> lock(view_gate_->m);
+  MainViewGate &g = *view_gate_;
+  if (how == "putback") {
+    put_back_look(app, g);
+    return;
+  }
+  const auto it = g.looks.find(sub);
+  if (it == g.looks.end())
+    return;
+  MainViewGate::LookAsk &a = it->second;
+  if (a.notice != 0)
+    cvc::notify_clear(app, a.notice);
+  a.notice = 0;
+  const auto h = g.holds_look.find(sub);
+  if (a.waiting.empty() || h == g.holds_look.end() || !h->second)
+    return; // its question went since (its token withdrawn, it closed)
+  if (how == "open") {
+    a.dialog = true;
+    return;
+  }
+  // The answer, for the run (Q2), and kept by SH16 with Remember; Allow writes the look.
+  write<std::string>(app,
+                     resolve_bind(prefix, grants_key(sub)) + cvc::state::SEPARATOR + "main_window",
+                     how == "allow" ? "allowed" : "denied");
+  if (how == "allow")
+    a.held = std::move(a.waiting);
+  a.waiting.clear();
+  a.dialog = false;
 }
 
 // ---- the main view: an application's scene in it (docs/roadmap/ARIADNE_SHELL.md 4.4, SH6) ------
@@ -12454,6 +13267,124 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
           gate->by_request.clear(); // the user's choice, which never is sent back
           return se::value_t(true);
         });
+    // ARIADNE_SHELL_SH18b.md 2 the main window's look:
+    //   (app-set-main-window [LOOK])  an application asks to change the look to LOOK, a dict of
+    //                                 its leaves: granted (written at the next frame), asked (the
+    //                                 user is asked) or refused, the reason warned once in its
+    //                                 scope. With no LOOK it asks for nothing and answers what a
+    //                                 request would get now.
+    //   (app-put-back-main-window)    the document's own: the look as it was before an
+    //                                 application changed it (#f when none did)
+    const bool may_set = !app_scope.empty() && grant_holds(app_scope, "request.main_window");
+    const std::string answer_key = app_scope.empty() ? std::string()
+                                                     : resolve_bind(prefix, grants_key(app_scope)) +
+                                                           cvc::state::SEPARATOR + "main_window";
+    // Where its relative paths resolve: its document's directory, or its link's.
+    std::string base;
+    if (const auto s = mount_slots_.find(app_scope); s != mount_slots_.end()) {
+      if (!s->second.source.url.empty())
+        base = s->second.source.url.substr(0, s->second.source.url.rfind('/') + 1);
+      else if (!s->second.canonical.empty() && s->second.canonical.find("://") == std::string::npos)
+        base = std::filesystem::path(s->second.canonical).parent_path().generic_string();
+    }
+    std::shared_ptr<OpenGate> opens = open_gate_;
+    const std::string answer_event = std::string(kAppEvent) + "mainwindow:" + app_scope;
+    se::builtins::register_fn(
+        env, "app-set-main-window",
+        [on_app, gate, opens, doc, app_scope, may_set, name, answer_key, base,
+         answer_event](std::span<const se::value_t> args) -> se::value_t {
+          if (args.size() > 1)
+            throw se::dsl_error("TypeError",
+                                "app-set-main-window: expected (app-set-main-window [LOOK])");
+          if (app_scope.empty())
+            throw se::dsl_error("PermissionError",
+                                "app-set-main-window: the document's own programs write its "
+                                "main_window: leaves themselves; an application asks "
+                                "(docs/roadmap/ARIADNE_SHELL_SH18b.md)");
+          const se::dict_ptr *look = nullptr;
+          if (!args.empty() && !std::holds_alternative<std::monostate>(args[0].v)) {
+            look = std::get_if<se::dict_ptr>(&args[0].v);
+            if (!look || !*look)
+              throw se::dsl_error("TypeError", "app-set-main-window: LOOK is a dict");
+            if ((*look)->empty())
+              look = nullptr; // asks for nothing
+          }
+          // LOOK and its sources are read before the gate is held: the network policy and the
+          // sandbox are read on this thread.
+          MainViewGate::Leaves leaves;
+          std::string why_look;
+          if (look)
+            why_look = read_look(*on_app, app_scope, base, *look, leaves);
+          // Within a second of its own input (a click or a key in its window, or in a document
+          // it mounts), as request.open counts it.
+          bool recent = false;
+          {
+            std::lock_guard<std::mutex> lock(opens->m);
+            const auto now = std::chrono::steady_clock::now();
+            for (const auto &[who, when] : opens->input)
+              recent = recent || (path_under(who, app_scope) &&
+                                  std::chrono::duration<double>(now - when).count() <=
+                                      OpenGate::kInputWindow);
+          }
+          std::lock_guard<std::mutex> lock(gate->m);
+          std::string why;
+          const std::string answer =
+              look_answer(*on_app, *gate, app_scope, may_set, answer_key, why);
+          if (!look)
+            return se::value_t(answer);
+          if (why.empty())
+            why = why_look;
+          if (!why.empty()) {
+            const std::string text = name + ": (app-set-main-window) was refused: " + why;
+            if (gate->look_warned.insert(app_scope + '\n' + text).second)
+              gate->look_warns.emplace_back(app_scope, text);
+            return se::value_t(std::string("refused"));
+          }
+          MainViewGate::LookAsk &a = gate->looks[app_scope];
+          a.name = name;
+          if (answer == "granted") {
+            a.held = std::move(leaves); // the latest wins; the frame writes it
+            return se::value_t(answer);
+          }
+          // Asked: the latest look waits, and the user is asked once while the question stands:
+          // in the dialog at once after its own input, else in a notice whose click opens it.
+          a.waiting = std::move(leaves);
+          if (a.dialog)
+            return se::value_t(answer);
+          const bool noticed = notice_up(*on_app, a.notice);
+          if (recent) {
+            if (noticed)
+              cvc::notify_clear(*on_app, a.notice);
+            a.notice = 0;
+            a.dialog = true;
+            return se::value_t(answer);
+          }
+          if (noticed)
+            return se::value_t(answer);
+          cvc::notification n;
+          n.text = name + " asks to change the main window. Click to answer.";
+          n.level = 0;
+          n.source = name;
+          n.path = app_scope;
+          n.on = answer_event;
+          n.scope = doc;
+          a.notice = cvc::notify(*on_app, std::move(n));
+          return se::value_t(answer);
+        });
+    se::builtins::register_fn(
+        env, "app-put-back-main-window",
+        [on_app, gate, own](std::span<const se::value_t> args) -> se::value_t {
+          if (!own)
+            throw se::dsl_error("PermissionError",
+                                "app-put-back-main-window: the main window's look is the "
+                                "user's; an application asks with (app-set-main-window) "
+                                "(docs/roadmap/ARIADNE_SHELL_SH18b.md)");
+          if (!args.empty())
+            throw se::dsl_error("TypeError",
+                                "app-put-back-main-window: expected (app-put-back-main-window)");
+          std::lock_guard<std::mutex> lock(gate->m);
+          return se::value_t(put_back_look(*on_app, *gate));
+        });
   }
   // ARIADNE_SHELL.md 4.6 the document's own applications (its first mounts: slot's entries, else
   // its load:s by id): which one the keys go to, and a signal passed on, both taken by the next
@@ -12708,6 +13639,15 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
         refresh_withdrawals();
         mirror_apps();
       }
+      return true;
+    }
+    // ARIADNE_SHELL_SH18b.md 3, 4 the look's notice (its click opens the dialog), the dialog's
+    // Allow and Don't allow, and Put back on the notice saying it changed.
+    if (verb == "mainwindow" || verb == "mainwindow-allow" || verb == "mainwindow-deny" ||
+        verb == "putback") {
+      answer_look(scope, verb == "mainwindow" ? "open"
+                         : verb == "putback"  ? "putback"
+                                              : verb.substr(std::string("mainwindow-").size()));
       return true;
     }
     if (verb == "mainview") { // ARIADNE_SHELL.md 4.14 Allow, on the notice that asked
@@ -15726,6 +16666,7 @@ bool Runtime::media_busy() const {
   return false;
 }
 bool Runtime::media_stale() const { return m_->drew_loading || media_busy(); }
+const media::ImageCache *Runtime::media_cache() const { return m_->images.get(); }
 
 void Runtime::set_media_base(std::string dir) {
   m_->media_base = std::move(dir);
@@ -16400,6 +17341,10 @@ std::vector<Runtime::KeptApp> Runtime::kept_apps() const {
   for (auto &[at, k] : open)
     out.push_back(std::move(k));
   return out;
+}
+
+void Runtime::note_user_value(const std::string &key, const std::string &value) {
+  m_->user_values[key] = value;
 }
 
 void Runtime::set_app_opening(std::function<void(const KeptApp &)> fn) {

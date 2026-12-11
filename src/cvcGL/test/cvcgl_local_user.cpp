@@ -11,6 +11,8 @@
 //   4. in a world of humanoids (humanoid@1, ARIADNE_WORLDS.md section 18.12) the user is a G1 in
 //      the local holon, drawn as one, and W walks it (with MuJoCo and the Menagerie: the host's
 //      setting, CVC_MUJOCO_MENAGERIE, or beside the program; skipped without).
+#include "../../cvc/tests/temp_path.h"
+
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -52,7 +54,7 @@ static double secs_since(wall_clock::time_point t0) {
 }
 
 static std::string write_doc(const std::string &name, const std::string &text) {
-  const std::filesystem::path p = std::filesystem::temp_directory_path() / name;
+  const std::filesystem::path p = cvc_test::process_temp_path(name);
   std::ofstream(p, std::ios::binary) << text;
   return p.string();
 }

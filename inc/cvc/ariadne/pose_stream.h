@@ -127,6 +127,9 @@ struct pose_sample {
   // The joint block the entry carried (humanoid_pose.h's bytes; pose_snapshot::kCarriesJoints),
   // empty when it carried none: the participant's last one still holds.
   std::string joints;
+  // The stream no longer carries PID (it went out of the viewer's area of interest, or left): no
+  // state. A participant's comes and goes with the roster instead; an entity's playout lets it go.
+  bool gone = false;
 };
 
 class pose_stream_decoder {
@@ -136,7 +139,9 @@ public:
   pose_stream_decoder(pose_stream_decoder &&) noexcept;
   pose_stream_decoder &operator=(pose_stream_decoder &&) noexcept;
 
-  // Apply `snap`, appending a sample to `out` for each of its entries (at snap.server_tick).
+  // Apply `snap`, appending a sample to `out` for each of its entries (at snap.server_tick),
+  // then a gone sample (pose_sample::gone) for each pid the stream carried before it and no longer
+  // does: one in its gone, or one a keyframe leaves out.
   // False, with nothing applied, when it is not the next one (its base_seq is not the seq last
   // applied, nor 0): the stream is out of step, and waits for a restart.
   //

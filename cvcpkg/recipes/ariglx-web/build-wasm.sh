@@ -167,7 +167,8 @@ if [[ "$WS" == "ON" ]]; then
   WANT+=("cvc::state: WebSocket transport ENABLED"
          "cvc::physics Jolt backend ENABLED"
          "cvc::media: Opus mics with"
-         "cvc::state: device keys ENABLED")
+         "cvc::state: device keys ENABLED"
+         "cvc::net: E2EE with")
 fi
 for want in "${WANT[@]}"; do
   grep -qF "$want" "$CVC_BUILD_DIR/configure.log" \

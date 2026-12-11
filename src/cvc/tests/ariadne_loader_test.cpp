@@ -5998,6 +5998,30 @@ TEST(AriadneComponents, TheMoleculeCollectionLoadsClean) {
   EXPECT_GE(checked, 1); // molecule_view
 }
 
+// A python: block warns where there is no Python, unless it says it is optional (an application's
+// console): then a host without Python skips it without a word, and a host with Python runs it.
+TEST(AriadneLoader, AnOptionalPythonBlockIsSkippedQuietly) {
+  SKIP_WITHOUT_YAML();
+  cvc::app app;
+  const std::string head = "meta: { min_libcvc: \"0.0.0\" }\nroot: [ { text: x } ]\n";
+  const LoadResult plain = load_string(app, head + "python: |\n  x = 1\n");
+  ASSERT_TRUE(plain.ok) << plain.error;
+  ASSERT_EQ(plain.warnings.size(), 1u);
+  EXPECT_NE(plain.warnings.front().find("no Python"), std::string::npos) << plain.warnings.front();
+  const LoadResult optional = load_string(
+      app, head + "python:\n  optional: true\n  console: true\n  source: |\n    x = 1\n");
+  ASSERT_TRUE(optional.ok) << optional.error;
+  EXPECT_TRUE(optional.warnings.empty()) << optional.warnings.front();
+  // Its console's natives, which the host's check of what programs call then lets pass here.
+  EXPECT_EQ(optional.optional_functions,
+            (std::vector<std::string>{"python-console", "python-console-clear"}));
+  EXPECT_TRUE(plain.optional_functions.empty());
+  const LoadResult required =
+      load_string(app, head + "python:\n  optional: false\n  source: |\n    x = 1\n");
+  ASSERT_TRUE(required.ok) << required.error;
+  EXPECT_EQ(required.warnings.size(), 1u);
+}
+
 // A component that moved into a collection left a forwarder at its old path (the top INDEX.ari's
 // moved:): a document that imports the new path and says nothing else. Through either path a
 // document gets the same units, each expanding to the same widgets, and the same functions, so one

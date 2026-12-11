@@ -268,7 +268,9 @@ message StreamOpen {
 
 message StreamCredit {
   bytes stream_id = 1;
-  uint64 bytes = 2; // how many more bytes the receiver will take
+  uint64 bytes = 2;     // how many more bytes the receiver will take
+  bytes handshake = 3;  // the first credit's: the receiver's half of the end-to-end handshake
+                        // (RELAY_STREAMS.md §2.2, X9), opaque to the relay; at most 4 KiB
 }
 
 message StreamData {
@@ -281,6 +283,9 @@ message StreamClose {
   bytes stream_id = 1;
   StreamCloseCode code = 2;
   string reason = 3; // at most 200 bytes
+  bool by_relay = 4; // the relay refused the open as it came (its admission or a limit); false on
+                     // every other close, an end's or the relay's: a client retries an open the
+                     // relay refused, never one its receiver did or one that waited for credit
 }
 
 // Single bidirectional frame envelope. Both client and server write

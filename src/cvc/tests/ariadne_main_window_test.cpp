@@ -1,29 +1,43 @@
 // Application settings (docs/roadmap/ARIADNE_SHELL.md 4.14, docs/ARIADNE.md §5.31): the main
 // window's description and its leaves, its geometry, each kind handed to the backend, the override
 // gate, and the settings pages applications add.
+#include "local_http_server.h"
 #include "temp_path.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/main_window.h>
+#include <cvc/ariadne/media.h>
 #include <cvc/ariadne/media_player.h>
+#include <cvc/ariadne/net_host.h>
+#include <cvc/ariadne/saved_settings.h>
 #include <cvc/ariadne/scene_adapter.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/image/image.h>
+#include <cvc/net/credentials.h>
+#include <cvc/net/http_client.h>
+#include <cvc/net/net_policy.h>
 #include <cvc/state/state.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <gtest/gtest.h>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -35,12 +49,13 @@ namespace fs = std::filesystem;
 namespace {
 
 // A backend that draws nothing and records what the walk hands it: each frame's main window, the
-// sections begun, the windows, the checkboxes and the bound texts. It opens every menu, and picks
-// the menu item whose label holds `click` (a notification in the bell's menu).
+// sections begun, the windows, the checkboxes, the choices (a combo's or a radio's label) and the
+// bound texts. It opens every menu, picks the menu item whose label holds `click` (a notification
+// in the bell's menu), and presses the button whose label holds `press`, once each.
 struct RecordingBackend : Backend {
   std::vector<MainWindowDraw> drawn; // this frame's draw_main_window calls
-  std::vector<std::string> sections, windows, checkboxes, texts;
-  std::string click;
+  std::vector<std::string> sections, windows, checkboxes, choices, texts;
+  std::string click, press;
   // What it says it draws: a GL window by default (colour, real pixels); `terminal` a colour
   // terminal without pixels (half-blocks); `mono` a terminal without colour.
   bool terminal = false, mono = false;
@@ -59,6 +74,7 @@ struct RecordingBackend : Backend {
     sections.clear();
     windows.clear();
     checkboxes.clear();
+    choices.clear();
     texts.clear();
   }
   void draw_main_window(const MainWindowDraw &mw) override { drawn.push_back(mw); }
@@ -85,7 +101,12 @@ struct RecordingBackend : Backend {
     texts.push_back(std::string(l) + ": " + v);
   }
   void separator() override {}
-  bool button(const char *) override { return false; }
+  bool button(const char *label) override {
+    if (press.empty() || std::string(label).rfind(press, 0) != 0)
+      return false;
+    press.clear();
+    return true;
+  }
   bool menu_item_action(const char *label) override {
     if (click.empty() || std::string(label).find(click) == std::string::npos)
       return false;
@@ -102,7 +123,10 @@ struct RecordingBackend : Backend {
                            const char *) override {
     return {};
   }
-  IndexEdit combo(const char *, int, const std::vector<std::string> &) override { return {}; }
+  IndexEdit combo(const char *label, int, const std::vector<std::string> &) override {
+    choices.emplace_back(label);
+    return {};
+  }
   StringEdit input_text(const char *, const char *, const std::string &current, bool) override {
     StringEdit e;
     e.value = current;
@@ -215,8 +239,10 @@ MainWindow every_field() {
   mw.show = MainWindowShow::Gradient;
   mw.image_src = "cvc://share/backgrounds/dunes.png";
   mw.image_fit = MainWindowFit::Tile;
+  mw.image_auth = "txwtf";
   mw.video_src = "file:///videos/sea.webm";
   mw.video_fit = MainWindowFit::Center;
+  mw.video_auth = "hub.files-2";
   mw.video_loop = false;
   mw.video_muted = false;
   mw.color = {0.25f, 0.5f, 0.75f};
@@ -249,6 +275,8 @@ TEST(MainWindowLeaves, EveryFieldRoundTripsThroughTheStateTree) {
   EXPECT_EQ(read_main_window(a, "ui.shell.shell.settings.main_window"), mw);
   EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.show"), "gradient");
   EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.image.fit"), "tile");
+  EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.image.auth"), "txwtf");
+  EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.video.auth"), "hub.files-2");
   EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.override"), "never");
   EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.gradient.colors.2"), "0.1,0.2,0.3");
   EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.gradient.at.2"), "0.9");
@@ -298,6 +326,45 @@ TEST(MainWindowLeaves, ABadLeafWarnsAndKeepsTheDefault) {
   MainWindowShow s;
   ASSERT_TRUE(parse_main_window_show("colour", s));
   EXPECT_EQ(s, MainWindowShow::Color);
+}
+
+// What a user pastes into the Settings page's field, as the picture cache and a player read it
+// (main_window_source): the file or the link it names, whichever way it was written.
+TEST(MainWindowLeaves, APastedSourceIsReadAsTheFileOrLinkItNames) {
+  // Left as they are: links, a relative file URI (beside the document), a published name.
+  EXPECT_EQ(main_window_source("https://example.com/a b.jpg"), "https://example.com/a b.jpg");
+  EXPECT_EQ(main_window_source("file://wall.png"), "file://wall.png");
+  EXPECT_EQ(main_window_source("cvc://share/backgrounds/dunes.png"),
+            "cvc://share/backgrounds/dunes.png");
+  EXPECT_EQ(main_window_source("wallpaper"), "wallpaper");
+  EXPECT_EQ(main_window_source(""), "");
+  EXPECT_EQ(main_window_source("  \n"), "");
+  // Spaces, line breaks and quotes around it go.
+  EXPECT_EQ(main_window_source("  https://example.com/a.jpg\r\n"), "https://example.com/a.jpg");
+  EXPECT_EQ(main_window_source("\"https://example.com/a.jpg\""), "https://example.com/a.jpg");
+  EXPECT_EQ(main_window_source("'wallpaper'"), "wallpaper");
+  EXPECT_EQ(main_window_source("\"wallpaper"), "\"wallpaper") << "a quote with no pair stays";
+  // A local path from a root is a file.
+  EXPECT_EQ(main_window_source(R"(C:\Users\me\My Pictures\a.png)"),
+            R"(file://C:\Users\me\My Pictures\a.png)");
+  EXPECT_EQ(main_window_source(R"("C:\Users\me\a.png")"), R"(file://C:\Users\me\a.png)")
+      << "Windows' Copy as path";
+  EXPECT_EQ(main_window_source("c:/pics/a.png"), "file://c:/pics/a.png");
+  EXPECT_EQ(main_window_source(R"(\\nas\share\a.png)"), R"(file://\\nas\share\a.png)");
+  EXPECT_EQ(main_window_source("/home/me/a.png"), "file:///home/me/a.png");
+  // A file URI as a browser or a file manager writes it: the file's own path.
+  EXPECT_EQ(main_window_source("file:///C:/Users/me/My%20Pictures/a.png"),
+            "file://C:/Users/me/My Pictures/a.png");
+  EXPECT_EQ(main_window_source("FILE:///c:/a.png"), "file://c:/a.png");
+  EXPECT_EQ(main_window_source("file:///home/me/caf%C3%A9.png"), "file:///home/me/caf\xC3\xA9.png");
+  EXPECT_EQ(main_window_source("file://localhost/home/me/a.png"), "file:///home/me/a.png");
+  EXPECT_EQ(main_window_source("file://localhost/C:/a.png"), "file://C:/a.png");
+  EXPECT_EQ(main_window_source("file:/home/me/a.png"), "file:///home/me/a.png");
+  EXPECT_EQ(main_window_source("file://C:/a.png"), "file://C:/a.png");
+  // A '%' that starts no escape, and %00, stay as they are.
+  EXPECT_EQ(main_window_source("file:///tmp/100%.png"), "file:///tmp/100%.png");
+  EXPECT_EQ(main_window_source("file:///tmp/a%00b.png"), "file:///tmp/a%00b.png");
+  EXPECT_EQ(main_window_source("file:///tmp/50%25.png"), "file:///tmp/50%.png");
 }
 
 // ---- geometry ----------------------------------------------------------------------------------
@@ -629,11 +696,13 @@ struct Shell {
   AppRuntime art{app, "ui.shell", &scene};
   RecordingBackend be;
   explicit Shell(const std::string &name, const std::string &racer = kRacerDoc,
-                 const std::string &slot = kGrantingSlot)
+                 const std::string &slot = kGrantingSlot, const NetHostConfig *net = nullptr)
       : dir(cvc_test::own_temp_path(name)) {
     fs::remove_all(dir);
     const fs::path shell = write_doc(dir, "shell.ari", std::string(kShellDoc) + slot);
     racer_uri = write_doc(dir, "racer.ari", with_scene(racer)).generic_string();
+    if (net)
+      EXPECT_EQ(art.enable_net(*net), "");
     art.set_backend(be);
     art.load(shell.string());
   }
@@ -794,6 +863,407 @@ TEST(MainWindowGate, OnlyTheDocumentMovesApplicationsAndClosingGivesTheMainWindo
   cvc::state::instance(s.app)("ui.shell.shell.apps").removeChild("racer");
   ASSERT_TRUE(pump_until(s.rt(), [&] { return s.front().empty(); }))
       << "the default main window comes back";
+}
+
+// ---- docs/roadmap/ARIADNE_SHELL_SH18b.md: an application changes the main window's look ----
+
+namespace {
+
+// What shell.ari's slot grants (SH18b): request.main_window beside request.main_view.
+const char *const kLookSlot =
+    "    grants: [extend.tray, extend.settings, request.main_view, request.main_window]\n";
+constexpr char kRed[] = "(dict \"show\" \"color\" \"color\" \"1,0,0\")";
+constexpr char kBlue[] = "(dict \"show\" \"color\" \"color\" \"0,0,1\")";
+// Racer asking for request.main_window, with a window whose button asks for `look`: the user's own
+// input just before its request, as a photo viewer's Set as background is.
+std::string look_racer(const std::string &look = kRed) {
+  return "meta: { name: Racer, min_libcvc: \"0.0.0\" }\n"
+         "requires:\n"
+         "  - {name: request.main_view, optional: true}\n"
+         "  - {name: request.main_window, optional: true}\n"
+         "windows:\n"
+         "  - window: Racer\n"
+         "    children:\n"
+         "      - button: Set as background\n"
+         "        on: '(state-set \"pressed\" (app-set-main-window " +
+         look +
+         "))'\n"
+         "root:\n"
+         "  - text: racing\n";
+}
+std::string file_uri(const fs::path &p); // below, with the Settings page's tests
+const std::string kLook = "ui.shell.shell.settings.main_window.";
+const std::string kRacerAnswer = "ui.shell.ariadne.grants.racer.main_window";
+std::string look_leaf(Shell &s, const std::string &k) { return peek(s.app, kLook + k); }
+// (app-set-main-window LOOK) from Racer's own program, with no input of its own before it.
+std::string set_look(Shell &s, const std::string &look = std::string()) {
+  const std::string how = run_in(s.rt(), "ui.shell.includes.racer",
+                                 "(state-set \"answer\" (app-set-main-window " + look + "))");
+  return how.empty() ? peek(s.app, "ui.shell.includes.racer.answer") : how;
+}
+// Racer's button pressed: its request, a moment after its own input. Its answer.
+std::string press_set(Shell &s) {
+  put(s.app, "ui.shell.includes.racer.pressed", "");
+  s.be.press = "Set as background";
+  pump_until(s.rt(), [&] { return !peek(s.app, "ui.shell.includes.racer.pressed").empty(); });
+  return peek(s.app, "ui.shell.includes.racer.pressed");
+}
+int notices(Shell &s, const std::string &text) {
+  int n = 0;
+  for (const cvc::notification_entry &e : cvc::notifications(s.app))
+    n += e.text.find(text) != std::string::npos;
+  return n;
+}
+// What was warned in Racer's scope.
+std::string warned_in_racer(Shell &s) {
+  std::string out;
+  for (const cvc::notification_entry &e : cvc::notifications(s.app))
+    if (e.path == "ui.shell.includes.racer" && e.level == 1)
+      out += e.text + "\n";
+  return out;
+}
+bool says(const RecordingBackend &be, const std::string &text) {
+  for (const std::string &t : be.texts)
+    if (t.find(text) != std::string::npos)
+      return true;
+  return false;
+}
+// The look's leaves, as main_window_leaves gives them, at `key`.
+std::vector<std::pair<std::string, std::string>> leaves_at(cvc::app &app, const std::string &key) {
+  return main_window_leaves(read_main_window(app, key));
+}
+
+} // namespace
+
+// SH18b test 1: without the token, nothing is written and the user is not asked; with it, the
+// user's Never refuses too. With no LOOK the verb only answers what a request would get.
+TEST(MainWindowLook, WithoutTheTokenOrUnderNeverItIsRefused) {
+  {
+    Shell s("ariadne_main_window_look_ungranted", look_racer(), kGrantingSlot);
+    ASSERT_TRUE(s.open("racer"));
+    put(s.app, kLook + "change", "always");
+    EXPECT_EQ(set_look(s), "refused") << "it does not hold request.main_window";
+    EXPECT_EQ(set_look(s, kRed), "refused");
+    for (int i = 0; i < 3; ++i)
+      s.rt().render();
+    EXPECT_EQ(look_leaf(s, "show"), "");
+    EXPECT_EQ(look_leaf(s, "set_by"), "");
+    EXPECT_EQ(notices(s, "asks to change the main window"), 0);
+    EXPECT_NE(warned_in_racer(s).find("does not hold request.main_window"), std::string::npos)
+        << warned_in_racer(s);
+  }
+  Shell s("ariadne_main_window_look_never", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  EXPECT_EQ(set_look(s), "asked") << "ask, the default";
+  put(s.app, kLook + "change", "always");
+  EXPECT_EQ(set_look(s), "granted");
+  put(s.app, kLook + "change", "never");
+  EXPECT_EQ(set_look(s), "refused");
+  EXPECT_EQ(set_look(s, kRed), "refused");
+  for (int i = 0; i < 3; ++i)
+    s.rt().render();
+  EXPECT_EQ(look_leaf(s, "show"), "") << "asking for nothing writes nothing; Never neither";
+  EXPECT_EQ(notices(s, "asks to change the main window"), 0);
+  EXPECT_NE(warned_in_racer(s).find("May change the main window is Never"), std::string::npos);
+}
+
+// SH18b test 2: under Always the look is the user's at once, with set_by and the look before it in
+// previous.*, and a notice says so; Put back writes the look before back, exactly, and previous
+// goes.
+TEST(MainWindowLook, UnderAlwaysTheLookIsWrittenAndPutBackRestoresIt) {
+  Shell s("ariadne_main_window_look_always", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  // The user's own look: a gradient of three colours at an angle.
+  put(s.app, kLook + "show", "gradient");
+  put(s.app, kLook + "gradient.colors.0", "0.1,0.2,0.3");
+  put(s.app, kLook + "gradient.colors.1", "0.4,0.5,0.6");
+  put(s.app, kLook + "gradient.colors.2", "0.7,0.8,0.9");
+  put(s.app, kLook + "gradient.angle", "45");
+  const auto before = leaves_at(s.app, "ui.shell.shell.settings.main_window");
+  put(s.app, kLook + "change", "always");
+  const std::string pic = file_uri(s.dir / "today.png");
+  EXPECT_EQ(set_look(s, "(dict \"show\" \"image\" \"image.src\" \"" + pic +
+                            "\" \"image.fit\" \"contain\")"),
+            "granted");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "set_by") == "Racer"; }));
+  EXPECT_EQ(look_leaf(s, "show"), "image");
+  EXPECT_EQ(look_leaf(s, "image.src"), main_window_source(pic)) << "as the main window reads it";
+  EXPECT_EQ(look_leaf(s, "image.fit"), "contain");
+  EXPECT_EQ(look_leaf(s, "gradient.colors.2"), "0.7,0.8,0.9") << "a leaf it leaves out stays";
+  EXPECT_EQ(look_leaf(s, "previous.show"), "gradient");
+  EXPECT_EQ(notices(s, "Racer changed the main window. Click to put it back."), 1);
+  EXPECT_EQ(notices(s, "asks to change"), 0) << "Always asks no one";
+  // A gradient of its own: its list, not the user's third colour after it.
+  EXPECT_EQ(set_look(s, "(dict \"show\" \"gradient\" \"gradient.colors.0\" \"1,1,1\" "
+                        "\"gradient.colors.1\" \"0,0,0\")"),
+            "granted");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "show") == "gradient"; }));
+  EXPECT_EQ(look_leaf(s, "gradient.colors.2"), "") << "its gradient is its whole list";
+  EXPECT_EQ(look_leaf(s, "previous.show"), "gradient") << "previous is still the user's";
+  EXPECT_EQ(look_leaf(s, "previous.gradient.colors.2"), "0.7,0.8,0.9");
+  EXPECT_EQ(notices(s, "changed the main window"), 1) << "one notice, the latest";
+  // Put back, the document's own: the user's look exactly.
+  std::string how = "unset";
+  s.art.run_program("(state-set \"put_back\" (if (app-put-back-main-window) \"yes\" \"no\"))",
+                    [&](const std::string &h) { how = h; });
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return how != "unset"; }));
+  EXPECT_EQ(how, "");
+  EXPECT_EQ(peek(s.app, "ui.shell.put_back"), "yes");
+  EXPECT_EQ(leaves_at(s.app, "ui.shell.shell.settings.main_window"), before);
+  EXPECT_EQ(look_leaf(s, "set_by"), "");
+  EXPECT_EQ(look_leaf(s, "previous.show"), "");
+  EXPECT_EQ(notices(s, "changed the main window"), 0) << "its notice goes";
+  // Nothing to put back now, and a mounted document cannot.
+  how = "unset";
+  s.art.run_program("(state-set \"put_back\" (if (app-put-back-main-window) \"yes\" \"no\"))",
+                    [&](const std::string &h) { how = h; });
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return how != "unset"; }));
+  EXPECT_EQ(peek(s.app, "ui.shell.put_back"), "no");
+  const std::string err = run_in(s.rt(), "ui.shell.includes.racer", "(app-put-back-main-window)");
+  EXPECT_NE(err.find("PermissionError"), std::string::npos) << err;
+}
+
+// SH18b test 3: under Ask, a request a moment after the application's own input opens the dialog
+// at once, naming it, the kind and where it is from; Allow writes the look and holds for the run
+// (its next request is granted, no dialog); Don't allow writes nothing and holds for the run too
+// (its next request is refused, Q2).
+TEST(MainWindowLook, AfterItsOwnInputTheDialogAsksAndTheAnswerHoldsForTheRun) {
+  Shell s("ariadne_main_window_look_dialog", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  EXPECT_EQ(press_set(s), "asked");
+  s.rt().render();
+  EXPECT_TRUE(s.be.has(s.be.windows, "Racer asks")) << s.be.dump();
+  EXPECT_TRUE(says(s.be, "Racer asks to change the picture behind your windows"));
+  EXPECT_TRUE(says(s.be, "to a colour"));
+  EXPECT_EQ(notices(s, "asks to change the main window"), 0) << "the dialog, not a notice";
+  EXPECT_EQ(look_leaf(s, "show"), "") << "nothing yet";
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.apps.racer.main_window"), "asked");
+  s.be.press = "Allow";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "color") == "1,0,0"; }));
+  EXPECT_EQ(look_leaf(s, "show"), "color");
+  EXPECT_EQ(look_leaf(s, "set_by"), "Racer");
+  EXPECT_EQ(peek(s.app, kRacerAnswer), "allowed");
+  s.rt().render();
+  EXPECT_FALSE(s.be.has(s.be.windows, "Racer asks")) << "answered: the dialog goes";
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.apps.racer.main_window"), "allowed");
+  EXPECT_EQ(set_look(s, kBlue), "granted") << "allowed for the run";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "color") == "0,0,1"; }));
+
+  // Ask each time (Permissions...'s row), then Don't allow.
+  put(s.app, kRacerAnswer, "ask");
+  EXPECT_EQ(press_set(s), "asked");
+  s.rt().render();
+  ASSERT_TRUE(s.be.has(s.be.windows, "Racer asks"));
+  s.be.press = "Don't allow";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return peek(s.app, kRacerAnswer) == "denied"; }));
+  for (int i = 0; i < 3; ++i)
+    s.rt().render();
+  EXPECT_EQ(look_leaf(s, "color"), "0,0,1") << "Don't allow writes nothing";
+  EXPECT_FALSE(s.be.has(s.be.windows, "Racer asks"));
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.apps.racer.main_window"), "refused");
+  EXPECT_EQ(set_look(s, kRed), "refused") << "refused for the run";
+  EXPECT_EQ(press_set(s), "refused") << "its own input changes nothing";
+}
+
+// SH18b test 4: a request with no input of its own before it puts no window in front of the user:
+// a notice asks, and its click opens the dialog. A later request while one waits posts nothing
+// more, and the latest look is the one asked for; a dismissed notice may be asked again.
+TEST(MainWindowLook, WithoutInputANoticeAsksAndTheLatestLookWaits) {
+  Shell s("ariadne_main_window_look_notice", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  EXPECT_EQ(set_look(s, kRed), "asked");
+  s.rt().render();
+  EXPECT_FALSE(s.be.has(s.be.windows, "Racer asks")) << "no window in front of the user";
+  EXPECT_EQ(notices(s, "Racer asks to change the main window. Click to answer."), 1);
+  EXPECT_EQ(set_look(s, kBlue), "asked");
+  EXPECT_EQ(notices(s, "asks to change the main window"), 1) << "nothing more while one waits";
+  s.be.click = "asks to change the main window";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.be.has(s.be.windows, "Racer asks"); }));
+  EXPECT_EQ(notices(s, "asks to change the main window"), 0) << "clicked: the notice goes";
+  s.be.press = "Allow";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "set_by") == "Racer"; }));
+  EXPECT_EQ(look_leaf(s, "color"), "0,0,1") << "the latest look";
+
+  // Dismissed: the look stays, and it may ask again.
+  put(s.app, kRacerAnswer, "ask");
+  EXPECT_EQ(set_look(s, kRed), "asked");
+  ASSERT_EQ(notices(s, "asks to change the main window"), 1);
+  for (const cvc::notification_entry &e : cvc::notifications(s.app))
+    if (e.text.find("asks to change the main window") != std::string::npos)
+      cvc::notify_clear(s.app, e.id);
+  s.rt().render();
+  EXPECT_EQ(look_leaf(s, "color"), "0,0,1");
+  EXPECT_EQ(set_look(s, kRed), "asked");
+  EXPECT_EQ(notices(s, "asks to change the main window"), 1) << "asked again";
+}
+
+// SH18b test 6: Permissions... lists the token with the others and, under it, Change the main
+// window; Not allowed, or the token withdrawn, refuses the next request and takes a waiting
+// question away; Ask each time asks again.
+TEST(MainWindowLook, PermissionsShowsTheRowAndNotAllowedTakesTheQuestionAway) {
+  Shell s("ariadne_main_window_look_permissions", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  put(s.app, "ui.shell.ariadne.permissions.app", "ui.shell.includes.racer");
+  put(s.app, "ui.shell.tree._permissions.open", "1");
+  s.rt().render();
+  EXPECT_TRUE(s.be.has(s.be.checkboxes, "change the picture, video or colour behind your windows "
+                                        "(request.main_window)=1"))
+      << s.be.dump();
+  EXPECT_TRUE(s.be.has(s.be.choices, "Change the main window"));
+
+  EXPECT_EQ(set_look(s, kRed), "asked");
+  ASSERT_EQ(notices(s, "asks to change the main window"), 1);
+  put(s.app, kRacerAnswer, "denied"); // Not allowed
+  s.rt().render();
+  EXPECT_EQ(notices(s, "asks to change the main window"), 0) << "the question goes";
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.apps.racer.main_window"), "refused");
+  EXPECT_EQ(set_look(s, kRed), "refused");
+  put(s.app, kRacerAnswer, "ask"); // Ask each time
+  EXPECT_EQ(set_look(s, kRed), "asked");
+  ASSERT_EQ(notices(s, "asks to change the main window"), 1);
+
+  // The token withdrawn (its checkbox unticked): the question goes, the next request is refused.
+  put(s.app, "ui.shell.ariadne.grants.racer.denied", "request.main_window");
+  s.rt().render();
+  s.rt().render();
+  EXPECT_EQ(notices(s, "asks to change the main window"), 0);
+  EXPECT_EQ(set_look(s, kRed), "refused");
+  for (int i = 0; i < 3; ++i)
+    s.rt().render();
+  EXPECT_EQ(look_leaf(s, "show"), "");
+}
+
+// SH18b test 7: a request the shell could not show as asked, or that asks for what the
+// application could not read itself, is refused before anyone is asked: nothing posted, nothing
+// written, the reason warned once in its scope.
+TEST(MainWindowLook, ARequestIsRefusedBeforeAnyoneIsAsked) {
+  NetHostConfig net;
+  net.enabled = true;
+  net.allow = {"http://127.0.0.1:9"};
+  Shell s("ariadne_main_window_look_refusals", look_racer(), kLookSlot, &net);
+  ASSERT_TRUE(s.open("racer"));
+  const std::string principal = peek(s.app, "ui.shell.ariadne.apps.racer.principal");
+  const fs::path elsewhere = cvc_test::own_temp_path("ariadne_main_window_look_elsewhere");
+  struct Case {
+    std::string look, why;
+  };
+  std::vector<Case> cases = {
+      {"(dict \"override\" \"always\")", "names override"},
+      {"(dict \"shadow\" \"1\")", "'shadow' is not a leaf"},
+      {"(dict \"image.fit\" \"sideways\")", "image.fit"},
+      {"(dict \"show\" \"image\" \"image.src\" \"frame0\")", "a published image's name"},
+      {"(dict \"show\" \"image\" \"image.src\" \"state://scene/frame\")", "a state:// URI"},
+      {"(dict \"show\" \"image\" \"image.src\" \"http://127.0.0.1:7/far.png\")", "127.0.0.1:7"},
+      {"(dict \"color\" (list 1 2))", "not a string, a number or a boolean"},
+  };
+  // A file outside its directory, when it runs sandboxed (SH12).
+  if (principal != "local")
+    cases.push_back(
+        {"(dict \"show\" \"image\" \"image.src\" \"" + file_uri(elsewhere / "secret.png") + "\")",
+         ""});
+  for (const Case &c : cases) {
+    EXPECT_EQ(set_look(s, c.look), "refused") << c.look;
+    s.rt().render(); // the frame posts the warning
+    EXPECT_NE(warned_in_racer(s).find(c.why), std::string::npos) << c.look << " warned:\n"
+                                                                 << warned_in_racer(s);
+  }
+  for (int i = 0; i < 3; ++i)
+    s.rt().render();
+  EXPECT_EQ(notices(s, "asks to change the main window"), 0) << "no one was asked";
+  EXPECT_EQ(look_leaf(s, "show"), "");
+  EXPECT_EQ(look_leaf(s, "image.src"), "");
+  EXPECT_EQ(look_leaf(s, "override"), "");
+  const std::string once = warned_in_racer(s);
+  EXPECT_EQ(set_look(s, cases.front().look), "refused");
+  s.rt().render();
+  EXPECT_EQ(warned_in_racer(s), once) << "warned once";
+  // A file of its own is asked for; a link on its principal's list too, when it runs as local (a
+  // sandboxed one reaches only its own origin and those it was granted, SH11).
+  EXPECT_EQ(
+      set_look(s, "(dict \"show\" \"image\" \"image.src\" \"" + file_uri(s.dir / "a.png") + "\")"),
+      "asked")
+      << principal << "\n"
+      << warned_in_racer(s);
+  if (principal == "local")
+    EXPECT_EQ(set_look(s, "(dict \"show\" \"image\" \"image.src\" \"http://127.0.0.1:9/a.png\")"),
+              "asked");
+}
+
+// SH18b test 8: at most one change a second for each application: ten requests in one frame write
+// one look, the last; the next is written a second after.
+TEST(MainWindowLook, OneChangeASecondAndTheLatestWins) {
+  Shell s("ariadne_main_window_look_rate", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  put(s.app, kLook + "change", "always");
+  std::string burst = "(begin";
+  for (int i = 1; i <= 10; ++i)
+    burst += " (app-set-main-window (dict \"show\" \"color\" \"color\" \"0," + std::to_string(i) +
+             ",0\"))";
+  burst += ")";
+  EXPECT_EQ(run_in(s.rt(), "ui.shell.includes.racer", burst), "");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "set_by") == "Racer"; }));
+  const auto first = std::chrono::steady_clock::now();
+  EXPECT_EQ(look_leaf(s, "color"), "0,10,0") << "one look, the last";
+  EXPECT_EQ(set_look(s, kRed), "granted");
+  s.rt().render();
+  EXPECT_EQ(look_leaf(s, "color"), "0,10,0") << "held until its second is up";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "color") == "1,0,0"; }, 4000));
+  EXPECT_GE(std::chrono::duration<double>(std::chrono::steady_clock::now() - first).count(), 0.9);
+}
+
+// SH18b test 9: an application's video is muted (Q4): LOOK's video.muted is written as 1.
+TEST(MainWindowLook, AnApplicationsVideoIsMuted) {
+  Shell s("ariadne_main_window_look_muted", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  put(s.app, kLook + "change", "always");
+  put(s.app, kLook + "video.muted", "0"); // the user's, unmuted
+  EXPECT_EQ(set_look(s, "(dict \"show\" \"video\" \"video.src\" \"" + file_uri(s.dir / "sea.mp4") +
+                            "\" \"video.muted\" 0)"),
+            "granted");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "show") == "video"; }));
+  EXPECT_EQ(look_leaf(s, "video.muted"), "1");
+}
+
+// SH18b test 10: with an application in front the change is written, and drawn once the main
+// window is the default one again; neither front: nor override changes.
+TEST(MainWindowLook, WithAnApplicationInFrontTheChangeShowsWhenItLeaves) {
+  Shell s("ariadne_main_window_look_front", look_racer(), kLookSlot);
+  ASSERT_TRUE(s.open("racer"));
+  put(s.app, "ui.shell.shell.settings.main_window.override", "always");
+  ASSERT_EQ(s.ask("racer"), "granted");
+  ASSERT_EQ(s.front(), "racer");
+  // The host draws its scene in the main view once the scene adapter has realized it (drain).
+  const auto frame = [&] {
+    s.rt().render();
+    s.art.drain();
+  };
+  const auto until = [&](auto pred) {
+    for (int i = 0; i < 200; ++i) {
+      frame();
+      if (pred())
+        return true;
+    }
+    return false;
+  };
+  ASSERT_TRUE(
+      until([&] { return peek(s.app, "ui.shell.includes.racer.ariadne.scene") == "main"; }));
+  // The dialog says it waits for Racer to leave.
+  EXPECT_EQ(set_look(s, kRed), "asked");
+  s.be.click = "asks to change the main window";
+  ASSERT_TRUE(until([&] { return s.be.has(s.be.windows, "Racer asks"); }));
+  EXPECT_TRUE(says(s.be, "It shows when Racer leaves the main window.")) << s.be.dump();
+  s.be.press = "Allow";
+  ASSERT_TRUE(until([&] { return look_leaf(s, "color") == "1,0,0"; }));
+  frame();
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "front");
+  EXPECT_EQ(s.front(), "racer");
+  EXPECT_EQ(look_leaf(s, "override"), "always");
+  ASSERT_EQ(s.ask("racer", "window"), "granted");
+  ASSERT_TRUE(until([&] {
+    return !s.be.drawn.empty() && s.be.drawn[0].look.show == MainWindowShow::Color &&
+           s.be.drawn[0].look.color == std::array<float, 3>{1.0f, 0.0f, 0.0f};
+  }));
+  EXPECT_EQ(peek(s.app, "ui.shell.ariadne.main_window.shows"), "color");
 }
 
 // An application's pages show while it runs, in its scope: its applications page in the shell's
@@ -1062,14 +1532,1260 @@ TEST(MainWindowTerminal, TheShellsSettingsAndAnApplicationsPageWorkInATerminal) 
   put(app, "ui.shell.includes.racer.settings.hud", "1");
   put(app, "ui.shell.tree.settings.open", "1");
   put(app, "ui.shell.tree.settings.raise", "1");
+  // Maximized: the whole page in the 90 rows, the applications' pages below the shell's own.
+  put(app, "ui.shell.tree.settings.maximized", "1");
   be.render_to_string(rt, 120, 90);
   const std::string screen = be.render_to_string(rt, 120, 90);
   for (const char *want :
-       {"Main window", "A 3D scene", "May take over the main window", "Ask me",
-        "Racer \xE2\x80\x94 Display", "Show the HUD", "This host cannot show that here"})
+       {"Main window", "A 3D scene", "May take over the main window", "May change the main window",
+        "Ask me", "Racer \xE2\x80\x94 Display", "Show the HUD", "This host cannot show that here"})
     EXPECT_NE(screen.find(want), std::string::npos) << "missing '" << want << "'\n" << screen;
   EXPECT_EQ(peek(app, "ui.shell.ariadne.main_window.shows"), "color")
       << "ari draws no scene: the colour";
   EXPECT_EQ(screen.find("Racer \xE2\x80\x94 Driving"), std::string::npos) << "not in front";
   fs::remove_all(dir);
+}
+
+// ---- a picture or a video chosen on the shell's Settings page ----------------------------------
+// Joe (2026-12-08): on the real shell's Settings window, a picture or a video pasted into the Main
+// window page's field never showed, where a colour and a gradient did. These drive that page as a
+// user does (its Shows radio, then the field, committed as Enter or leaving it commits it), and
+// check the picture the main window hands the backend is the file's or the link's.
+
+namespace {
+
+// The Settings window's radio and fields answer with what the test set, once; every picture
+// published to it is kept, so the one the main window draws can be checked.
+struct SettingsBackend : RecordingBackend {
+  std::map<std::string, int> picking;        // a radio's label -> the option picked
+  std::map<std::string, std::string> typing; // a field's label -> the text committed in it
+  std::map<std::string, cvc::image> images;  // published pictures, by name
+
+  template <class V> static bool take(std::map<std::string, V> &m, const char *label, V &out) {
+    for (auto it = m.begin(); it != m.end(); ++it)
+      if (std::string(label).rfind(it->first, 0) == 0) {
+        out = it->second;
+        m.erase(it);
+        return true;
+      }
+    return false;
+  }
+  IndexEdit radio(const char *label, int current, const std::vector<std::string> &, bool) override {
+    choices.emplace_back(label);
+    IndexEdit e;
+    e.index = current;
+    if (take(picking, label, e.index))
+      e.changed = e.committed = true;
+    return e;
+  }
+  StringEdit input_text(const char *label, const char *, const std::string &current,
+                        bool) override {
+    StringEdit e;
+    e.value = current;
+    if (take(typing, label, e.value))
+      e.changed = e.committed = true;
+    return e;
+  }
+  void set_image(const std::string &name, const cvc::image &img) override { images[name] = img; }
+  void drop_image(const std::string &name) override { images.erase(name); }
+
+  // The picture this frame's main window draws (empty when it draws none).
+  cvc::image drawn_picture() const {
+    if (drawn.empty() || drawn[0].image.empty())
+      return cvc::image();
+    const auto it = images.find(drawn[0].image);
+    return it == images.end() ? cvc::image() : it->second;
+  }
+  // Whether the main window draws a picture whose first pixel is (r, g, b).
+  bool draws(int r, int g, int b) const {
+    const cvc::image p = drawn_picture();
+    if (p.width() <= 0 || p.height() <= 0)
+      return false;
+    const cvc::image rgba = p.converted(cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+    const unsigned char *d = rgba.data();
+    return std::abs(d[0] - r) <= 2 && std::abs(d[1] - g) <= 2 && std::abs(d[2] - b) <= 2;
+  }
+};
+
+// A picture of one colour, w x h, written as a PNG at `p`.
+void write_picture(cvc::app &app, const fs::path &p, int r, int g, int b, int w = 8, int h = 4) {
+  fs::create_directories(p.parent_path());
+  cvc::image img(w, h, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+  for (int i = 0; i < w * h; ++i) {
+    unsigned char *px = img.data() + 4 * i;
+    px[0] = static_cast<unsigned char>(r);
+    px[1] = static_cast<unsigned char>(g);
+    px[2] = static_cast<unsigned char>(b);
+    px[3] = 255;
+  }
+  cvc::write_image(app, img, p.string(), 95);
+}
+
+std::string read_bytes(const fs::path &p) {
+  std::ifstream in(p, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+// A file URI as a browser or a file manager writes one: file:/// and the path with forward
+// slashes (file:///C:/Users/... on Windows), spaces and other bytes percent-encoded.
+std::string file_uri(const fs::path &p) {
+  std::string path = p.generic_string();
+  if (path.empty() || path.front() != '/')
+    path.insert(path.begin(), '/');
+  std::string out = "file://";
+  constexpr char hex[] = "0123456789ABCDEF";
+  for (unsigned char c : path) {
+    if (std::isalnum(c) || std::strchr("/:-._~", c) != nullptr)
+      out += static_cast<char>(c);
+    else {
+      out += '%';
+      out += hex[c >> 4];
+      out += hex[c & 15];
+    }
+  }
+  return out;
+}
+
+// The real shell.ari, its Settings window open, on a SettingsBackend.
+// The saved settings (SH16) kept in memory, for a test's two runs.
+struct MemoryStore : SettingsStore {
+  std::map<std::string, std::string> texts;
+  std::optional<std::string> read(const std::string &name, std::string *) override {
+    const auto it = texts.find(name);
+    if (it == texts.end())
+      return std::nullopt;
+    return it->second;
+  }
+  bool write(const std::string &name, const std::string &text, std::string *) override {
+    texts[name] = text;
+    return true;
+  }
+  std::string where(const std::string &name) const override { return "memory:" + name; }
+};
+
+struct RealShell {
+  TempPath dir;
+  cvc::app app;
+  AppRuntime art{app, "ui.shell"};
+  SettingsBackend be;
+  std::string skip; // why it could not start, or ""
+
+  // `racer`: a catalog application's document, opened at the start (--open racer).
+  explicit RealShell(const std::string &name, const NetHostConfig *net = nullptr,
+                     std::shared_ptr<SettingsStore> store = nullptr,
+                     const std::string &racer = std::string())
+      : dir(name) {
+    const fs::path root =
+        fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+    const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+    if (!fs::exists(shell)) {
+      skip = "sources not found at " + shell.string();
+      return;
+    }
+    fs::create_directories(dir);
+    const fs::path catalog = write_doc(
+        dir, "apps.json",
+        racer.empty() ? R"({"demos": []})"
+                      : R"({"demos": [{"slug": "racer", "title": "Racer", "desc": "drives", )"
+                        R"("doc": "racer.ari"}]})");
+    std::vector<std::string> args{"--catalog", catalog.string()};
+    if (!racer.empty()) {
+      write_doc(dir, "racer.ari", racer);
+      args.insert(args.end(), {"--open", "racer"});
+    }
+    art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+    if (net)
+      EXPECT_EQ(art.enable_net(*net), "");
+    if (store)
+      art.set_settings_store(store);
+    art.set_backend(be);
+    art.set_document_args(args, "arigl --shell", true);
+    for (const std::string &w : art.load(shell.string()))
+      ADD_FAILURE() << "load warning: " << w;
+    put(app, "ui.shell.tree.settings.open", "1");
+  }
+  Runtime &rt() { return art.runtime(); }
+  std::string leaf(const std::string &l) {
+    return peek(app, "ui.shell.shell.settings.main_window." + l);
+  }
+  std::string mirror(const std::string &l) {
+    return peek(app, "ui.shell.ariadne.main_window." + l);
+  }
+  // What the page's Shows radio offers, in order (shell.ari's values:).
+  static int option(const std::string &show) {
+    const char *values[] = {"scene", "image", "video", "color", "gradient"};
+    for (int i = 0; i < 5; ++i)
+      if (show == values[i])
+        return i;
+    return -1;
+  }
+  // Pick `show` on the Shows radio, then commit `text` in the field labelled `field`, as a user
+  // does: a frame for each, and the leaves are the page's to write.
+  void choose(const std::string &show, const std::string &field, const std::string &text) {
+    be.picking["Shows"] = option(show);
+    rt().render();
+    rt().drain();
+    be.typing[field] = text;
+    rt().render();
+    rt().drain();
+  }
+  // Frames until the picture or the video is mirrored as failed.
+  bool until_failed() {
+    return pump_until(rt(), [&] { return mirror("status") == "failed"; }, 4000);
+  }
+  // The Settings page says the picture (or the video) could not be shown, and why: its .error.
+  bool says_why() {
+    rt().render();
+    const std::string why = mirror("error");
+    for (const std::string &t : be.texts)
+      if (!why.empty() && t.find("could not be shown") != std::string::npos &&
+          t.find(why) != std::string::npos)
+        return true;
+    return false;
+  }
+  // Frames until the main window draws a picture of (r, g, b): "" or what it showed instead.
+  std::string until_drawn(int r, int g, int b, int budget_ms = 4000) {
+    if (pump_until(rt(), [&] { return be.draws(r, g, b); }, budget_ms))
+      return std::string();
+    return "show=" + leaf("show") + " src='" + leaf("image.src") + leaf("video.src") +
+           "' shows=" + mirror("shows") + " status=" + mirror("status") +
+           " error=" + mirror("error") +
+           " handed=" + (be.drawn.empty() ? std::string("nothing") : "'" + be.drawn[0].image + "'");
+  }
+};
+
+// A player that reads its source as cvcMedia's FFmpeg player does (fetch_bytes, as the widget's
+// principal), and shows one blue frame once the bytes are `want`; otherwise it fails, saying why.
+class FetchingPlayer : public media::Player {
+public:
+  FetchingPlayer(media::PlayerSource src, std::string want)
+      : src_(std::move(src)), want_(std::move(want)) {}
+  void play() override {
+    if (state_ != media::PlayerState::Failed)
+      state_ = media::PlayerState::Playing;
+  }
+  void pause() override {
+    if (state_ != media::PlayerState::Failed)
+      state_ = media::PlayerState::Paused;
+  }
+  void seek(double) override {}
+  void set_muted(bool) override {}
+  media::PlayerState state() const override {
+    fetch();
+    return state_;
+  }
+  double position() const override { return 0.0; }
+  double duration() const override { return 1.0; }
+  std::string error() const override { return error_; }
+  bool frame(cvc::image &out, long &gen) override {
+    fetch();
+    if (state_ == media::PlayerState::Failed || gen >= 1)
+      return false;
+    out = cvc::image(8, 4, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
+    for (int i = 0; i < 8 * 4; ++i) {
+      unsigned char *px = out.data() + 4 * i;
+      px[0] = 20;
+      px[1] = 40;
+      px[2] = 230;
+      px[3] = 255;
+    }
+    gen = 1;
+    return true;
+  }
+
+private:
+  void fetch() const {
+    if (fetched_)
+      return;
+    fetched_ = true;
+    const media::FetchResult r =
+        media::fetch_bytes(*src_.app, src_.uri, src_.auth, src_.base, src_.scope, src_.user_link);
+    if (!r.ok || r.bytes != want_) {
+      state_ = media::PlayerState::Failed;
+      error_ = r.ok ? "not the video's bytes" : r.error;
+    }
+  }
+  media::PlayerSource src_;
+  std::string want_;
+  mutable bool fetched_ = false;
+  mutable media::PlayerState state_ = media::PlayerState::Ready;
+  mutable std::string error_;
+};
+
+} // namespace
+
+// A local picture, whichever way its place is pasted: a file URI as a browser or a file manager
+// writes it (file:///C:/... on Windows, a space as %20), the bare path, the path in quotes as
+// Windows' Copy as path gives it, and a path with spaces or a line break around it.
+TEST(MainWindowSettings, APictureFromAFileIsDrawnHoweverItsPlaceIsPasted) {
+  RealShell s("ariadne_main_window_settings_file");
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  const fs::path pics = fs::path(s.dir) / "My Pictures";
+  struct Case {
+    const char *how;
+    std::string text;
+    int red;
+  };
+  std::vector<Case> cases;
+  int red = 100;
+  for (const char *how : {"a file URI", "the bare path", "the path in quotes",
+                          "the path with spaces and a line break around it"}) {
+    const fs::path p = pics / ("wall" + std::to_string(red) + ".png");
+    write_picture(s.app, p, red, 40, 40);
+    const std::string native = p.string();
+    const std::string h = how;
+    cases.push_back({how,
+                     h == "a file URI"           ? file_uri(p)
+                     : h == "the bare path"      ? native
+                     : h == "the path in quotes" ? "\"" + native + "\""
+                                                 : "  " + native + "\n",
+                     red});
+    red += 20;
+  }
+  for (const Case &c : cases) {
+    s.choose("image", "Picture", c.text);
+    ASSERT_EQ(s.leaf("show"), "image") << "the radio writes the leaf";
+    ASSERT_EQ(s.leaf("image.src"), c.text) << "the field writes the leaf as it was typed";
+    EXPECT_EQ(s.until_drawn(c.red, 40, 40), "") << c.how << ": " << c.text;
+    EXPECT_EQ(s.mirror("shows"), "image");
+  }
+}
+
+// Two pictures of their own colours, served from two origins: `here` on the host's allowlist,
+// `elsewhere` not on it (as arigl-web's page on the sublevels hub, whose --net-policy lists only
+// the hub's own site, and a picture from anywhere else on the web).
+struct TwoSites {
+  std::string near_png, far_png;
+  cvc_test::LocalHttpServer here, elsewhere;
+  explicit TwoSites(const std::string &name)
+      : here([this](const cvc_test::LocalHttpServer::Request &req)
+                 -> cvc_test::LocalHttpServer::Reply {
+          if (req.target == "/wall.png")
+            return {200, {"Content-Type: image/png"}, near_png};
+          return {404, {}, "missing"};
+        }),
+        elsewhere([this](const cvc_test::LocalHttpServer::Request &req)
+                      -> cvc_test::LocalHttpServer::Reply {
+          if (req.target.rfind("/far", 0) == 0)
+            return {200, {"Content-Type: image/png"}, far_png};
+          return {404, {}, "missing"};
+        }) {
+    const TempPath scratch(name);
+    cvc::app tmp;
+    write_picture(tmp, fs::path(scratch) / "near.png", 30, 160, 60);
+    write_picture(tmp, fs::path(scratch) / "far.png", 200, 90, 10);
+    near_png = read_bytes(fs::path(scratch) / "near.png");
+    far_png = read_bytes(fs::path(scratch) / "far.png");
+  }
+  NetHostConfig allow_here() const {
+    NetHostConfig net;
+    net.enabled = true;
+    net.allow = {here.origin()};
+    return net;
+  }
+};
+
+// A picture from a link the user types: drawn, as an address bar loads what is typed into it, even
+// from an origin the host's allowlist does not name, with no credential. A link that does not load
+// shows the colour, and the page says why.
+TEST(MainWindowSettings, APictureFromALinkTheUserTypesIsDrawnPastTheAllowlist) {
+  TwoSites sites("ariadne_main_window_settings_link_pic");
+  ASSERT_FALSE(sites.near_png.empty());
+  const NetHostConfig net = sites.allow_here();
+  RealShell s("ariadne_main_window_settings_link", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  s.choose("image", "Picture", sites.here.url("/wall.png"));
+  EXPECT_EQ(s.until_drawn(30, 160, 60), "") << "a link on the allowlist";
+  EXPECT_EQ(s.mirror("status"), "ready");
+  s.choose("image", "Picture", sites.elsewhere.url("/far.png"));
+  EXPECT_EQ(s.until_drawn(200, 90, 10), "") << "a link the allowlist does not name";
+  EXPECT_EQ(s.mirror("status"), "ready");
+
+  s.choose("image", "Picture", sites.here.url("/missing.png"));
+  ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+  EXPECT_NE(s.mirror("error").find("404"), std::string::npos) << s.mirror("error");
+  EXPECT_TRUE(s.be.drawn_picture().width() <= 0) << "no picture: the colour";
+  EXPECT_TRUE(s.says_why()) << "the Settings page says the picture failed, and why";
+}
+
+// The host's operator keeps the user's links to its allowlist with a policy line,
+// `user-links allowlist`: a link elsewhere is then refused, and the page says why.
+TEST(MainWindowSettings, APolicyCanKeepTheUsersLinksToTheAllowlist) {
+  TwoSites sites("ariadne_main_window_settings_policy_pic");
+  const TempPath scratch("ariadne_main_window_settings_policy_file");
+  fs::create_directories(fs::path(scratch));
+  const fs::path policy = fs::path(scratch) / "page.policy";
+  std::ofstream(policy) << "allow " << sites.here.origin() << "\nuser-links allowlist\n";
+  NetHostConfig net;
+  net.enabled = true;
+  net.policy_files = {policy.string()};
+  RealShell s("ariadne_main_window_settings_policy", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  s.choose("image", "Picture", sites.here.url("/wall.png"));
+  EXPECT_EQ(s.until_drawn(30, 160, 60), "") << "a link on the allowlist";
+  s.choose("image", "Picture", sites.elsewhere.url("/far.png"));
+  ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+  EXPECT_FALSE(s.mirror("error").empty());
+  EXPECT_FALSE(s.be.draws(200, 90, 10));
+  EXPECT_TRUE(s.says_why()) << "the Settings page says the picture failed, and why";
+}
+
+// Only what the user typed goes past the allowlist: a link a program writes into the leaf keeps to
+// it, and so does any other fetch of the shell's; the page says why. The same link typed by the
+// user is drawn.
+TEST(MainWindowSettings, ALinkTheUserDidNotTypeKeepsToTheAllowlist) {
+  TwoSites sites("ariadne_main_window_settings_program_pic");
+  const NetHostConfig net = sites.allow_here();
+  RealShell s("ariadne_main_window_settings_program", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  s.choose("image", "Picture", sites.here.url("/wall.png"));
+  EXPECT_EQ(s.until_drawn(30, 160, 60), "");
+  put(s.app, "ui.shell.shell.settings.main_window.image.src", sites.elsewhere.url("/far.png"));
+  ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+  EXPECT_FALSE(s.be.draws(200, 90, 10)) << "a program's link keeps to the allowlist";
+  EXPECT_TRUE(s.says_why());
+  EXPECT_FALSE(media::fetch_bytes(s.app, sites.elsewhere.url("/far.png"), "", "", "ui.shell").ok)
+      << "the shell's own fetches keep to the allowlist";
+
+  s.choose("image", "Picture", sites.elsewhere.url("/far.png"));
+  EXPECT_EQ(s.until_drawn(200, 90, 10), "") << "the same link, typed by the user";
+}
+
+// With the network off (arigl or ari without --net), nothing is fetched, typed or not, and the
+// page says so.
+TEST(MainWindowSettings, WithTheNetworkOffALinkSaysSo) {
+  TwoSites sites("ariadne_main_window_settings_off_pic");
+  RealShell s("ariadne_main_window_settings_off");
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  s.choose("image", "Picture", sites.elsewhere.url("/far.png"));
+  ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+  EXPECT_NE(s.mirror("error").find("network"), std::string::npos) << s.mirror("error");
+  EXPECT_TRUE(s.says_why());
+}
+
+// A link the user typed is still theirs in the next run: the saved settings (SH16) bring it back,
+// and it is drawn past the allowlist again.
+TEST(MainWindowSettings, AUsersLinkKeptForTheNextRunIsStillTheirs) {
+  TwoSites sites("ariadne_main_window_settings_kept_pic");
+  const NetHostConfig net = sites.allow_here();
+  auto store = std::make_shared<MemoryStore>();
+  const std::string link = sites.elsewhere.url("/far.png");
+  {
+    RealShell s("ariadne_main_window_settings_kept1", &net, store);
+    if (!s.skip.empty())
+      GTEST_SKIP() << s.skip;
+    s.choose("image", "Picture", link);
+    EXPECT_EQ(s.until_drawn(200, 90, 10), "");
+    EXPECT_EQ(s.art.save_settings(), "");
+  }
+  ASSERT_FALSE(store->texts.empty()) << "the shell saved its settings";
+  RealShell s("ariadne_main_window_settings_kept2", &net, store);
+  ASSERT_EQ(s.leaf("image.src"), link);
+  EXPECT_EQ(s.until_drawn(200, 90, 10), "") << "the next run's main window";
+}
+
+// A video, from a file however its place is pasted, and from a link, on the allowlist or not: its
+// player reads the source as the shell's principal, and its frame is drawn. A link a program
+// writes keeps to the allowlist; it is not drawn, and the page says why.
+TEST(MainWindowSettings, AVideoFromAFileOrALinkIsDrawnAndAFailedOneSaysWhy) {
+  const TempPath scratch("ariadne_main_window_settings_video_srv");
+  const std::string bytes = "not really a video, but the player's own bytes";
+  cvc_test::LocalHttpServer srv(
+      [&](const cvc_test::LocalHttpServer::Request &req) -> cvc_test::LocalHttpServer::Reply {
+        if (req.target == "/sea.mp4")
+          return {200, {"Content-Type: video/mp4"}, bytes};
+        return {404, {}, "missing"};
+      });
+  cvc_test::LocalHttpServer elsewhere(
+      [&](const cvc_test::LocalHttpServer::Request &) -> cvc_test::LocalHttpServer::Reply {
+        return {200, {"Content-Type: video/mp4"}, bytes};
+      });
+  NetHostConfig net;
+  net.enabled = true;
+  net.allow = {srv.origin()};
+  RealShell s("ariadne_main_window_settings_video", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  std::vector<std::string> sources;
+  media::register_player_factory(s.app, [&](const media::PlayerSource &src) {
+    sources.push_back(src.uri);
+    return std::make_unique<FetchingPlayer>(src, bytes);
+  });
+  const fs::path dir = fs::path(s.dir) / "My Videos";
+  fs::create_directories(dir);
+  int n = 0;
+  const auto video = [&] {
+    const fs::path p = dir / ("sea" + std::to_string(n++) + ".mp4");
+    std::ofstream(p, std::ios::binary) << bytes;
+    return p;
+  };
+  const fs::path a = video(), b = video(), c = video();
+  for (const std::string &text : {file_uri(a), b.string(), "\"" + c.string() + "\"",
+                                  srv.url("/sea.mp4"), elsewhere.url("/sea.mp4")}) {
+    s.choose("video", "Video", text);
+    ASSERT_EQ(s.leaf("video.src"), text);
+    EXPECT_EQ(s.until_drawn(20, 40, 230), "") << text;
+    EXPECT_EQ(s.mirror("shows"), "video");
+  }
+  EXPECT_GE(sources.size(), 5u);
+
+  put(s.app, "ui.shell.shell.settings.main_window.video.src", elsewhere.url("/far.mp4"));
+  ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+  EXPECT_FALSE(s.mirror("error").empty());
+  EXPECT_TRUE(s.says_why()) << "the Settings page says the video failed, and why";
+  media::register_player_factory(s.app, nullptr);
+}
+
+// On a terminal (ari on FTXUI), the real shell draws a picture from a pasted path in its cells
+// (half-blocks), and shows the colour for a video, whose Settings page says so (4.14's table). The
+// leaves are written as the page writes them; the page itself in FTXUI is the test above's.
+TEST(MainWindowSettings, ATerminalDrawsAPictureFromAPathAndTheColourForAVideo) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+  if (!fs::exists(shell))
+    GTEST_SKIP() << "sources not found at " << shell.string();
+  const TempPath dir("ariadne_main_window_settings_term");
+  fs::create_directories(dir);
+  const fs::path catalog = write_doc(dir, "apps.json", R"({"demos": []})");
+  cvc::app app;
+  const fs::path wall = fs::path(dir) / "My Pictures" / "wall.png";
+  write_picture(app, wall, 240, 10, 10);
+  AppRuntime art(app, "ui.shell");
+  art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+  FtxuiBackend::Options o;
+  o.palette = FtxuiBackend::Options::Palette::TrueColor;
+  FtxuiBackend be(o);
+  art.set_backend(be);
+  art.set_document_args({"--catalog", catalog.string()}, "ari run shell.ari", true);
+  for (const std::string &w : art.load(shell.string()))
+    ADD_FAILURE() << "load warning: " << w;
+  Runtime &rt = art.runtime();
+  put(app, "ui.shell.shell.settings.main_window.show", "image");
+  put(app, "ui.shell.shell.settings.main_window.image.fit", "fill");
+  put(app, "ui.shell.shell.settings.main_window.image.src", "\"" + wall.string() + "\"");
+  std::string ansi;
+  ASSERT_TRUE(term_until(be, rt, 60, 16,
+                         [&] {
+                           ansi = be.render_to_string(rt, 60, 16, /*ansi=*/true);
+                           return ansi.find(";2;240;10;10") != std::string::npos;
+                         }))
+      << "the picture's red in the cells; status="
+      << peek(app, "ui.shell.ariadne.main_window.status")
+      << " error=" << peek(app, "ui.shell.ariadne.main_window.error");
+  EXPECT_EQ(peek(app, "ui.shell.ariadne.main_window.shows"), "image");
+
+  // A video: no video on a terminal, so the colour, and the page says so.
+  put(app, "ui.shell.shell.settings.main_window.show", "video");
+  put(app, "ui.shell.shell.settings.main_window.video.src", wall.string());
+  put(app, "ui.shell.tree.settings.open", "1");
+  put(app, "ui.shell.tree.settings.raise", "1");
+  be.render_to_string(rt, 120, 90);
+  const std::string screen = be.render_to_string(rt, 120, 90);
+  EXPECT_EQ(peek(app, "ui.shell.ariadne.main_window.shows"), "color");
+  EXPECT_NE(screen.find("This host cannot show that here"), std::string::npos) << screen;
+  EXPECT_EQ(peek(app, "ui.shell.ariadne.main_window.status"), "") << "no video is loaded";
+}
+
+// SH18b test 12, on the real shell.ari: its Settings window's May change the main window; Racer,
+// from the catalog, asks right after its button is pressed; the dialog is answered with a click,
+// the picture (a file of Racer's) is drawn in the main window, the page says who set it, and its
+// Put back puts the user's look back.
+TEST(MainWindowLook, TheRealShellAsksDrawsTheLookAndPutsItBack) {
+  RealShell s("ariadne_main_window_look_real", nullptr, nullptr,
+              look_racer("(dict \"show\" \"image\" \"image.src\" \"today.png\")"));
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  write_picture(s.app, fs::path(s.dir) / "today.png", 210, 120, 30);
+  ASSERT_TRUE(pump_until(s.rt(), [&] {
+    return peek(s.app, "ui.shell.shell.apps.racer.status") == "open";
+  })) << peek(s.app, "ui.shell.shell.apps.racer.error");
+  s.rt().render();
+  EXPECT_TRUE(s.be.has(s.be.choices, "May change the main window")) << s.be.dump();
+  const std::string before = s.leaf("show");
+  put(s.app, "ui.shell.includes.racer.pressed", "");
+  s.be.press = "Set as background";
+  ASSERT_TRUE(pump_until(s.rt(), [&] {
+    return peek(s.app, "ui.shell.includes.racer.pressed") == "asked";
+  })) << peek(s.app, "ui.shell.includes.racer.pressed");
+  s.rt().render();
+  EXPECT_TRUE(s.be.has(s.be.windows, "Racer asks")) << s.be.dump();
+  EXPECT_TRUE(says(s.be, "to a picture, a file of Racer's (cover)"));
+  s.be.press = "Allow";
+  EXPECT_EQ(s.until_drawn(210, 120, 30), "");
+  EXPECT_EQ(s.leaf("set_by"), "Racer");
+  // Resolved in Racer's directory as the shell found it (canonical), so the long path where TEMP
+  // is a short one (C:/Users/RUNNER~1/...).
+  EXPECT_EQ(s.leaf("image.src"),
+            main_window_source(file_uri(fs::canonical(fs::path(s.dir) / "today.png"))));
+  s.rt().render();
+  EXPECT_TRUE(says(s.be, "Set by"));
+  EXPECT_TRUE(says(s.be, "Racer"));
+  s.be.press = "Put back";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.leaf("set_by").empty(); }));
+  EXPECT_EQ(s.leaf("show"), before);
+  s.rt().render();
+  EXPECT_FALSE(says(s.be, "Set by"));
+}
+
+// SH18b test 12, in a terminal (FTXUI) on the real shell.ari: Racer's button is clicked, so the
+// dialog asks at once; Allow is clicked, the colour is the main window's; the Settings page says
+// who set it, and its Put back is clicked.
+TEST(MainWindowLook, TheRealShellAsksAndPutsBackInATerminal) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  const fs::path root = fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
+  const fs::path shell = root / "src" / "cvc" / "ariadne" / "components" / "shell.ari";
+  if (!fs::exists(shell))
+    GTEST_SKIP() << "sources not found at " << shell.string();
+  const TempPath dir("ariadne_main_window_look_term");
+  write_doc(dir, "racer.ari", look_racer());
+  const fs::path catalog = write_doc(
+      dir, "apps.json",
+      R"({"demos": [{"slug": "racer", "title": "Racer", "desc": "drives", "doc": "racer.ari"}]})");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  art.add_component_path((root / "src" / "cvc" / "ariadne").string());
+  FtxuiBackend be;
+  art.set_backend(be);
+  art.set_document_args({"--catalog", catalog.string(), "--open", "racer"}, "ari run shell.ari",
+                        true);
+  for (const std::string &w : art.load(shell.string()))
+    ADD_FAILURE() << "load warning: " << w;
+  Runtime &rt = art.runtime();
+  constexpr int kW = 120, kH = 60;
+  std::string screen;
+  // Left-click the first cell of `needle` on the screen last drawn.
+  const auto click = [&](const std::string &needle) {
+    std::size_t start = 0;
+    for (int row = 0; start < screen.size(); ++row) {
+      const std::size_t nl = screen.find('\n', start);
+      const std::string line = screen.substr(start, nl == std::string::npos ? nl : nl - start);
+      if (const std::size_t at = line.find(needle); at != std::string::npos) {
+        int col = 0;
+        for (std::size_t i = 0; i < at; ++i)
+          col += (static_cast<unsigned char>(line[i]) & 0xC0) != 0x80;
+        be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Press, col, row));
+        be.feed(rt, TermEvent::mouse_event(TermEvent::Mouse::Release, col, row));
+        return true;
+      }
+      if (nl == std::string::npos)
+        break;
+      start = nl + 1;
+    }
+    return false;
+  };
+  const auto until_shows = [&](const std::string &text) {
+    return term_until(be, rt, kW, kH, [&] {
+      screen = be.render_to_string(rt, kW, kH);
+      return screen.find(text) != std::string::npos;
+    });
+  };
+  ASSERT_TRUE(term_until(be, rt, kW, kH, [&] {
+    return peek(app, "ui.shell.shell.apps.racer.status") == "open";
+  })) << peek(app, "ui.shell.shell.apps.racer.error");
+  ASSERT_TRUE(until_shows("Set as background")) << screen;
+  ASSERT_TRUE(click("Set as background"));
+  ASSERT_TRUE(until_shows("Racer asks to change the picture behind your windows")) << screen;
+  EXPECT_NE(screen.find("to a colour"), std::string::npos) << screen;
+  EXPECT_EQ(peek(app, "ui.shell.includes.racer.pressed"), "asked");
+  ASSERT_TRUE(click("Allow")) << screen;
+  ASSERT_TRUE(term_until(be, rt, kW, kH, [&] {
+    return peek(app, "ui.shell.shell.settings.main_window.color") == "1,0,0";
+  }));
+  EXPECT_EQ(peek(app, "ui.shell.shell.settings.main_window.set_by"), "Racer");
+  EXPECT_EQ(peek(app, "ui.shell.shell.settings.main_window.show"), "color");
+  put(app, "ui.shell.tree.settings.open", "1");
+  put(app, "ui.shell.tree.settings.raise", "1");
+  put(app, "ui.shell.tree.settings.maximized", "1");
+  ASSERT_TRUE(until_shows("Put back")) << screen;
+  EXPECT_NE(screen.find("Set by"), std::string::npos) << screen;
+  ASSERT_TRUE(click("Put back"));
+  ASSERT_TRUE(term_until(be, rt, kW, kH, [&] {
+    return peek(app, "ui.shell.shell.settings.main_window.set_by").empty();
+  }));
+  EXPECT_NE(peek(app, "ui.shell.shell.settings.main_window.show"), "color") << "the look before";
+  screen = be.render_to_string(rt, kW, kH);
+  EXPECT_EQ(screen.find("Put back"), std::string::npos) << screen;
+}
+
+// SH18b 9.2: image.auth and video.auth name a credential, as an image:'s auth: does; anything else
+// is warned and none is used.
+TEST(MainWindowLeaves, AnAuthIsACredentialsName) {
+  cvc::app a;
+  put(a, "mw.image.auth", "has space");
+  put(a, "mw.video.auth", "txwtf");
+  std::vector<std::string> warns;
+  const MainWindow mw = read_main_window(a, "mw", {}, &warns);
+  EXPECT_EQ(mw.image_auth, "");
+  EXPECT_EQ(mw.video_auth, "txwtf");
+  ASSERT_EQ(warns.size(), 1u);
+  EXPECT_NE(warns[0].find("image.auth"), std::string::npos) << warns[0];
+}
+
+// SH18b 9.2: a private file, fetched with the user's own sign-in. Racer (a catalog application, so
+// its credentials are the user's) may name credential txwtf only for the origin it holds it for:
+// without its token, without the source it goes with, or for a file, it is refused before anyone
+// is asked. Granted, the picture is fetched with the bearer token; the dialog says so; without the
+// token (signed out) the colour shows and the page says why; an application's source without a
+// credential drops the one before.
+TEST(MainWindowLook, APrivateFileIsFetchedWithTheUsersSignIn) {
+  const std::string token = "the-users-own-token-0123456789";
+  std::string png;
+  {
+    const TempPath scratch("ariadne_main_window_look_auth_png");
+    cvc::app tmp;
+    write_picture(tmp, fs::path(scratch) / "p.png", 40, 90, 220);
+    png = read_bytes(fs::path(scratch) / "p.png");
+  }
+  std::mutex m;
+  std::vector<std::string> bearers;
+  cvc_test::LocalHttpServer srv(
+      [&](const cvc_test::LocalHttpServer::Request &req) -> cvc_test::LocalHttpServer::Reply {
+        const std::string auth = req.header("Authorization");
+        {
+          std::lock_guard<std::mutex> lock(m);
+          bearers.push_back(auth);
+        }
+        if (auth != "Bearer " + token)
+          return {401, {}, "sign in"};
+        return {200, {"Content-Type: image/png"}, png};
+      });
+  NetHostConfig net;
+  net.enabled = true;
+  net.allow = {srv.origin()};
+  Shell s("ariadne_main_window_look_auth", look_racer(),
+          std::string("    catalog: {bind: shell.catalog}\n") + kLookSlot, &net);
+  put(s.app, "ui.shell.shell.catalog", s.racer_uri);
+  ASSERT_TRUE(s.open("racer"));
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.apps.racer.principal"), "local");
+  const std::optional<cvc::net::Origin> origin = cvc::net::parse_origin(srv.origin());
+  ASSERT_TRUE(origin);
+  const std::optional<NetAccess> access = net_host_access(s.app, "ui.shell.includes.racer");
+  ASSERT_TRUE(access && access->credentials);
+  access->credentials->bind("txwtf", {*origin});
+  put(s.app, kLook + "change", "always");
+  const std::string pic = srv.origin() + "/private.png";
+  const std::string look =
+      "(dict \"show\" \"image\" \"image.src\" \"" + pic + "\" \"image.auth\" \"txwtf\")";
+
+  struct Case {
+    std::string look, why;
+  };
+  for (const Case &c : std::vector<Case>{
+           {look, "holds no credential 'txwtf' for " + origin->str()},
+           {"(dict \"image.auth\" \"txwtf\")", "without the image.src it is for"},
+           {"(dict \"show\" \"image\" \"image.src\" \"" + file_uri(s.dir / "a.png") +
+                "\" \"image.auth\" \"txwtf\")",
+            "is for an http(s) source"},
+       }) {
+    EXPECT_EQ(set_look(s, c.look), "refused") << c.look;
+    s.rt().render();
+    EXPECT_NE(warned_in_racer(s).find(c.why), std::string::npos) << c.why << "\n"
+                                                                 << warned_in_racer(s);
+  }
+  EXPECT_EQ(look_leaf(s, "image.auth"), "");
+
+  // Signed in: granted, written, and fetched with the token.
+  std::string error;
+  ASSERT_TRUE(access->credentials->capture("txwtf", *origin, token, &error)) << error;
+  EXPECT_EQ(set_look(s, look), "granted");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "image.auth") == "txwtf"; }));
+  ASSERT_TRUE(pump_until(s.rt(), [&] {
+    return peek(s.app, "ui.shell.ariadne.main_window.status") == "ready";
+  })) << peek(s.app, "ui.shell.ariadne.main_window.error");
+  {
+    std::lock_guard<std::mutex> lock(m);
+    ASSERT_FALSE(bearers.empty());
+    EXPECT_EQ(bearers.back(), "Bearer " + token);
+  }
+  EXPECT_EQ(look_leaf(s, "previous.image.auth"), "") << "the user's look had none";
+
+  // Signed out: nothing is fetched, the colour shows, and the page says why.
+  access->credentials->forget("txwtf");
+  ASSERT_TRUE(pump_until(
+      s.rt(), [&] { return peek(s.app, "ui.shell.ariadne.main_window.status") == "failed"; }));
+  EXPECT_NE(peek(s.app, "ui.shell.ariadne.main_window.error").find("needs your sign-in to"),
+            std::string::npos)
+      << peek(s.app, "ui.shell.ariadne.main_window.error");
+  EXPECT_TRUE(s.be.drawn.empty() || s.be.drawn.back().image.empty()) << "the colour shows";
+
+  // The dialog says whose sign-in it uses.
+  ASSERT_TRUE(access->credentials->capture("txwtf", *origin, token, &error)) << error;
+  put(s.app, kLook + "change", "ask");
+  EXPECT_EQ(set_look(s, look), "asked");
+  s.be.click = "asks to change the main window";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.be.has(s.be.windows, "Racer asks"); }));
+  EXPECT_TRUE(says(s.be, "using your sign-in to " + origin->host)) << s.be.dump();
+  s.be.click.clear();
+  s.be.press = "Don't allow";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return peek(s.app, kRacerAnswer) == "denied"; }));
+  s.be.press.clear();
+
+  // A source of its own without a credential: the user's sign-in does not go with it.
+  put(s.app, kRacerAnswer, "ask");
+  put(s.app, kLook + "change", "always");
+  EXPECT_EQ(
+      set_look(s, "(dict \"show\" \"image\" \"image.src\" \"" + srv.origin() + "/public.png\")"),
+      "granted");
+  ASSERT_TRUE(pump_until(
+      s.rt(), [&] { return look_leaf(s, "image.src") == srv.origin() + "/public.png"; }));
+  EXPECT_EQ(look_leaf(s, "image.auth"), "");
+}
+
+// ---- docs/roadmap/ARIADNE_SHELL_SH18b.md 8: the hub's media relay ----
+
+namespace {
+
+constexpr char kHubToken[] = "hub-session-7f3a91";
+
+// The page's fetch, as a native test can have it: requests go out through the compiled client,
+// and the browser's same-origin rule holds. A reply from an origin other than the page's that
+// sends no Access-Control-Allow-Origin fails with no status, as the page's fetch sees it. `async`:
+// as in a page without threads, start() answers only when the test calls answer() between frames.
+class PageFetch : public cvc::net::HttpClient {
+public:
+  PageFetch(std::string page_origin, bool async)
+      : real_(cvc::net::make_http_client({})), page_(std::move(page_origin)), async_(async) {}
+  cvc::net::HttpResponse send(const cvc::net::HttpRequest &req) override {
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      urls_.push_back(req.url);
+    }
+    cvc::net::HttpResponse r = real_->send(req);
+    const std::optional<cvc::net::Origin> o = cvc::net::parse_origin(req.url);
+    if (r.ok && o && o->str() != page_ &&
+        cvc::net::response_header(r.headers, "Access-Control-Allow-Origin").empty()) {
+      cvc::net::HttpResponse refused;
+      refused.error = "the browser refused the reply from " + o->str() + " (no CORS headers)";
+      return refused;
+    }
+    return r;
+  }
+  std::shared_ptr<cvc::net::HttpTransfer> start(const cvc::net::HttpRequest &req,
+                                                cvc::net::HttpDone done) override {
+    if (!async_) {
+      done(send(req));
+      return nullptr;
+    }
+    auto p = std::make_shared<Pending>();
+    p->req = req;
+    p->done = std::move(done);
+    std::lock_guard<std::mutex> lock(m_);
+    pending_.push_back(p);
+    return p;
+  }
+  bool starts_async() const override { return async_; }
+  bool keeps_same_origin_rule() const override { return true; }
+  // Answer the requests started so far, on this thread, as the browser's event loop does.
+  void answer() {
+    std::vector<std::shared_ptr<Pending>> now;
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      now.swap(pending_);
+    }
+    for (const std::shared_ptr<Pending> &p : now)
+      if (!p->aborted)
+        p->done(send(p->req));
+  }
+  std::vector<std::string> urls() const {
+    std::lock_guard<std::mutex> lock(m_);
+    return urls_;
+  }
+
+private:
+  struct Pending : cvc::net::HttpTransfer {
+    cvc::net::HttpRequest req;
+    cvc::net::HttpDone done;
+    bool aborted = false;
+    void abort() override { aborted = true; }
+  };
+  std::unique_ptr<cvc::net::HttpClient> real_;
+  std::string page_;
+  bool async_;
+  mutable std::mutex m_;
+  std::vector<std::string> urls_;
+  std::vector<std::shared_ptr<Pending>> pending_;
+};
+
+// The sublevels hub as cy-pca/sublevels#191 serves it, on the page's own origin: its own picture
+// (/wall.png), and the media relay. POST /media/ticket takes {"url": ...} with the TX.WTF session
+// as its bearer and answers {"src": "/media/fetch/<ticket>", "expires": ...}; GET
+// /media/fetch/<ticket>, with no header, streams what the link holds (`files`, by link, standing
+// in for the hub's own fetch). Refusals are FastAPI's {"detail": ...}.
+struct FakeHub {
+  struct Seen {
+    std::string method, target, authorization, body;
+  };
+  mutable std::mutex m;
+  std::vector<Seen> seen;
+  std::map<std::string, std::string> files;   // a link -> the bytes the relay brings back
+  std::map<std::string, std::string> tickets; // a ticket -> its link
+  std::string wall_png;
+  std::string answer_src; // the src a ticket answers, when not the usual
+  cvc_test::LocalHttpServer server;
+
+  FakeHub()
+      : server([this](const cvc_test::LocalHttpServer::Request &req)
+                   -> cvc_test::LocalHttpServer::Reply { return handle(req); }) {}
+  cvc_test::LocalHttpServer::Reply handle(const cvc_test::LocalHttpServer::Request &req) {
+    std::lock_guard<std::mutex> lock(m);
+    seen.push_back({req.method, req.target, req.header("Authorization"), req.body});
+    const std::vector<std::string> json = {"Content-Type: application/json"};
+    if (req.method == "POST" && req.target == "/media/ticket") {
+      if (req.header("Authorization") != std::string("Bearer ") + kHubToken)
+        return {401, json, R"({"detail":"sign in to show pictures from other sites"})"};
+      std::string body = req.body, link;
+      if (!cvc::net::take_json_string(body, "url", link))
+        return {400, json, R"({"detail":"the body is {\"url\": \"<the link>\"}"})"};
+      if (link.find("page.html") != std::string::npos)
+        return {415, json, R"({"detail":"not a picture or a video: it is text/html"})"};
+      const std::string id = "t" + std::to_string(tickets.size() + 1) + ".sig";
+      tickets[id] = link;
+      const std::string src = answer_src.empty() ? "/media/fetch/" + id : answer_src;
+      return {200, json, R"({"src":")" + src + R"(","expires":1999999999})"};
+    }
+    if (req.method == "GET" && req.target.rfind("/media/fetch/", 0) == 0) {
+      const auto t = tickets.find(req.target.substr(std::strlen("/media/fetch/")));
+      if (t == tickets.end())
+        return {410, json, R"({"detail":"the ticket expired: ask for a new one"})"};
+      const auto f = files.find(t->second);
+      if (f == files.end())
+        return {502, json, R"({"detail":"the site did not answer"})"};
+      return {200, {"Content-Type: image/png", "X-Content-Type-Options: nosniff"}, f->second};
+    }
+    if (req.target == "/wall.png")
+      return {200, {"Content-Type: image/png"}, wall_png};
+    return {404, {}, "missing"};
+  }
+  std::vector<Seen> asked(const std::string &method, const std::string &prefix) const {
+    std::lock_guard<std::mutex> lock(m);
+    std::vector<Seen> out;
+    for (const Seen &s : seen)
+      if (s.method == method && s.target.rfind(prefix, 0) == 0)
+        out.push_back(s);
+    return out;
+  }
+  std::size_t ticket_requests() const { return asked("POST", "/media/ticket").size(); }
+};
+
+// A hub, and a site elsewhere: /away.png without CORS headers, /cors.png with them, /away.mp4, and
+// /page.html, which the hub's relay refuses. The policy file a sublevels page would have: the
+// hub's origin allowed, credential txwtf bound to it, and the relay named.
+struct RelaySites {
+  TempPath scratch;
+  FakeHub hub;
+  std::string far_png, cors_png;
+  const std::string far_mp4 = "the far site's video, as the relay streams it";
+  mutable std::mutex m;
+  std::vector<std::string> far_seen;
+  cvc_test::LocalHttpServer away;
+
+  explicit RelaySites(const std::string &name)
+      : scratch(name), away([this](const cvc_test::LocalHttpServer::Request &req)
+                                -> cvc_test::LocalHttpServer::Reply {
+          {
+            std::lock_guard<std::mutex> lock(m);
+            far_seen.push_back(req.target);
+          }
+          if (req.target == "/away.png")
+            return {200, {"Content-Type: image/png"}, far_png};
+          if (req.target == "/cors.png")
+            return {200, {"Content-Type: image/png", "Access-Control-Allow-Origin: *"}, cors_png};
+          if (req.target == "/away.mp4")
+            return {200, {"Content-Type: video/mp4"}, far_mp4};
+          if (req.target == "/page.html")
+            return {200, {"Content-Type: text/html"}, "<p>not a picture</p>"};
+          return {404, {}, "missing"};
+        }) {
+    fs::create_directories(fs::path(scratch));
+    cvc::app tmp;
+    write_picture(tmp, fs::path(scratch) / "wall.png", 30, 160, 60);
+    write_picture(tmp, fs::path(scratch) / "away.png", 200, 90, 10);
+    write_picture(tmp, fs::path(scratch) / "cors.png", 90, 30, 200);
+    hub.wall_png = read_bytes(fs::path(scratch) / "wall.png");
+    far_png = read_bytes(fs::path(scratch) / "away.png");
+    cors_png = read_bytes(fs::path(scratch) / "cors.png");
+    hub.files[away.url("/away.png")] = far_png;
+    hub.files[away.url("/away.mp4")] = far_mp4;
+  }
+  NetHostConfig net(const std::string &extra = std::string()) const {
+    const fs::path policy = fs::path(scratch) / "app.policy";
+    std::ofstream(policy) << "allow " << hub.server.origin() << "\ncredential txwtf "
+                          << hub.server.origin() << "\nmedia-relay " << hub.server.origin()
+                          << "/media/ txwtf\n"
+                          << extra;
+    NetHostConfig cfg;
+    cfg.enabled = true;
+    cfg.policy_files = {policy.string()};
+    return cfg;
+  }
+  std::size_t far_requests() const {
+    std::lock_guard<std::mutex> lock(m);
+    return far_seen.size();
+  }
+};
+
+// The page signed in to TX.WTF: its session held as credential txwtf, for the hub.
+void sign_in(cvc::app &app) {
+  const std::optional<NetAccess> a = net_host_access(app);
+  ASSERT_TRUE(a && a->credentials);
+  std::string why;
+  ASSERT_TRUE(a->credentials->provide("txwtf", kHubToken, &why)) << why;
+}
+
+// The page's fetch for `app`, the hub's origin the page's own.
+PageFetch &in_a_browser(cvc::app &app, const RelaySites &sites, bool async = false) {
+  auto fetch = std::make_unique<PageFetch>(sites.hub.server.origin(), async);
+  PageFetch &f = *fetch;
+  cvc::net::set_http_client(app, std::move(fetch));
+  return f;
+}
+
+} // namespace
+
+// In a browser, a picture from a site that sends no CORS headers comes through the hub: a ticket
+// for the link, with the user's TX.WTF session, then the ticket's link on the hub's own origin,
+// with no header. The page's own picture is fetched as it is. The leaf keeps what was typed.
+TEST(MainWindowRelay, APictureTheBrowserCannotReadComesThroughTheHub) {
+  RelaySites sites("ariadne_main_window_relay_pic_sites");
+  const NetHostConfig net = sites.net();
+  RealShell s("ariadne_main_window_relay_pic", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  sign_in(s.app);
+  in_a_browser(s.app, sites);
+
+  s.choose("image", "Picture", sites.hub.server.url("/wall.png"));
+  EXPECT_EQ(s.until_drawn(30, 160, 60), "") << "the page's own picture";
+  EXPECT_EQ(sites.hub.ticket_requests(), 0u) << "the page's own origin needs no relay";
+
+  const std::string link = sites.away.url("/away.png");
+  s.choose("image", "Picture", link);
+  EXPECT_EQ(s.until_drawn(200, 90, 10), "") << "through the hub";
+  EXPECT_EQ(s.mirror("status"), "ready");
+  EXPECT_EQ(s.leaf("image.src"), link) << "the leaf keeps what was typed";
+  EXPECT_EQ(sites.far_requests(), 0u) << "the page never asks the far site itself";
+  const std::vector<FakeHub::Seen> tickets = sites.hub.asked("POST", "/media/ticket");
+  ASSERT_EQ(tickets.size(), 1u);
+  EXPECT_EQ(tickets[0].authorization, std::string("Bearer ") + kHubToken);
+  std::string body = tickets[0].body, asked;
+  ASSERT_TRUE(cvc::net::take_json_string(body, "url", asked)) << tickets[0].body;
+  EXPECT_EQ(asked, link);
+  const std::vector<FakeHub::Seen> fetches = sites.hub.asked("GET", "/media/fetch/");
+  ASSERT_EQ(fetches.size(), 1u);
+  EXPECT_EQ(fetches[0].authorization, "") << "the ticket's link needs no header";
+}
+
+// A site the allowlist names but that sends no CORS headers fails with no status in the browser:
+// it is tried once more through the hub. One that sends them is read as it is.
+TEST(MainWindowRelay, AnAllowedSiteWithoutCorsIsTriedThroughTheHub) {
+  RelaySites sites("ariadne_main_window_relay_cors_sites");
+  const NetHostConfig net = sites.net("allow " + sites.away.origin() + "\n");
+  RealShell s("ariadne_main_window_relay_cors", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  sign_in(s.app);
+  in_a_browser(s.app, sites);
+
+  s.choose("image", "Picture", sites.away.url("/cors.png"));
+  EXPECT_EQ(s.until_drawn(90, 30, 200), "") << "CORS headers: read as it is";
+  EXPECT_EQ(sites.hub.ticket_requests(), 0u);
+
+  s.choose("image", "Picture", sites.away.url("/away.png"));
+  EXPECT_EQ(s.until_drawn(200, 90, 10), "") << "no CORS headers: through the hub";
+  EXPECT_EQ(sites.hub.ticket_requests(), 1u);
+  EXPECT_EQ(sites.far_requests(), 2u) << "/cors.png, and /away.png's direct try";
+}
+
+// A guest (not signed in) reads a site that sends CORS headers as it is; for one that does not,
+// the page says to sign in, and the hub is not asked. The hub's refusals reach the page in its
+// words: a link it won't fetch (not a picture), its reason with the status.
+TEST(MainWindowRelay, TheHubsRefusalIsSaidInItsWords) {
+  RelaySites sites("ariadne_main_window_relay_refusal_sites");
+  const NetHostConfig net = sites.net();
+  RealShell s("ariadne_main_window_relay_refusal", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  in_a_browser(s.app, sites);
+
+  s.choose("image", "Picture", sites.away.url("/cors.png"));
+  EXPECT_EQ(s.until_drawn(90, 30, 200), "") << "a guest, a site with CORS headers";
+  s.choose("image", "Picture", sites.away.url("/away.png"));
+  ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+  EXPECT_NE(s.mirror("error").find("sign in"), std::string::npos) << s.mirror("error");
+  EXPECT_EQ(sites.hub.ticket_requests(), 0u) << "no session, so nothing to ask the hub with";
+  EXPECT_TRUE(s.says_why());
+
+  sign_in(s.app);
+  const std::size_t far_before = sites.far_requests();
+  s.choose("image", "Picture", sites.away.url("/page.html"));
+  ASSERT_TRUE(pump_until(
+      s.rt(), [&] { return s.mirror("error").find("not a picture") != std::string::npos; }, 4000))
+      << "status=" << s.mirror("status") << " error=" << s.mirror("error");
+  EXPECT_NE(s.mirror("error").find("415"), std::string::npos) << s.mirror("error");
+  EXPECT_FALSE(s.be.draws(200, 90, 10));
+
+  // An answer whose link is on another origin is not followed.
+  {
+    std::lock_guard<std::mutex> lock(sites.hub.m);
+    sites.hub.answer_src = sites.away.url("/away.png");
+  }
+  s.choose("image", "Picture", sites.away.url("/away.png") + "?again");
+  ASSERT_TRUE(pump_until(
+      s.rt(), [&] { return s.mirror("error").find("another origin") != std::string::npos; }, 4000))
+      << "status=" << s.mirror("status") << " error=" << s.mirror("error");
+  EXPECT_EQ(sites.far_requests(), far_before) << "signed in: the hub is asked, not the site";
+}
+
+// Where the relay is not for: natively (no same-origin rule) a link goes straight to its server;
+// with `user-links allowlist` the user's links keep to the allowlist, the relay's too; a link a
+// program wrote keeps to it. The hub is asked for none of them.
+TEST(MainWindowRelay, OnlyAUsersLinkInABrowserGoesThroughTheHub) {
+  RelaySites sites("ariadne_main_window_relay_not_sites");
+  {
+    const NetHostConfig net = sites.net();
+    RealShell s("ariadne_main_window_relay_native", &net);
+    if (!s.skip.empty())
+      GTEST_SKIP() << s.skip;
+    sign_in(s.app);
+    s.choose("image", "Picture", sites.away.url("/away.png"));
+    EXPECT_EQ(s.until_drawn(200, 90, 10), "") << "natively: straight to the far site";
+    EXPECT_EQ(sites.far_requests(), 1u);
+  }
+  {
+    const NetHostConfig net = sites.net("user-links allowlist\n");
+    RealShell s("ariadne_main_window_relay_allowlist", &net);
+    sign_in(s.app);
+    in_a_browser(s.app, sites);
+    s.choose("image", "Picture", sites.away.url("/away.png"));
+    ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+    EXPECT_NE(s.mirror("error").find("refused"), std::string::npos) << s.mirror("error");
+  }
+  {
+    const NetHostConfig net = sites.net();
+    RealShell s("ariadne_main_window_relay_program", &net);
+    sign_in(s.app);
+    in_a_browser(s.app, sites);
+    put(s.app, "ui.shell.shell.settings.main_window.show", "image");
+    put(s.app, "ui.shell.shell.settings.main_window.image.src", sites.away.url("/away.png"));
+    ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+    EXPECT_NE(s.mirror("error").find("refused"), std::string::npos) << s.mirror("error");
+  }
+  EXPECT_EQ(sites.hub.ticket_requests(), 0u);
+  EXPECT_EQ(sites.far_requests(), 1u) << "only the native run's";
+}
+
+// In a page without threads requests are started, not sent: the ticket and the ticket's link each
+// answer later, from the browser's event loop. A picture and a video both come through the hub.
+TEST(MainWindowRelay, APageWithoutThreadsStartsTheTicketAndItsLink) {
+  RelaySites sites("ariadne_main_window_relay_async_sites");
+  const NetHostConfig net = sites.net();
+  RealShell s("ariadne_main_window_relay_async", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  sign_in(s.app);
+  std::vector<std::string> sources;
+  media::register_player_factory(s.app, [&](const media::PlayerSource &src) {
+    sources.push_back(src.uri);
+    return std::make_unique<FetchingPlayer>(src, sites.far_mp4);
+  });
+  PageFetch &page = in_a_browser(s.app, sites, /*async=*/true);
+
+  s.choose("image", "Picture", sites.away.url("/away.png"));
+  EXPECT_TRUE(pump_until(s.rt(),
+                         [&] {
+                           page.answer();
+                           return s.be.draws(200, 90, 10);
+                         }))
+      << "status=" << s.mirror("status") << " error=" << s.mirror("error");
+
+  s.choose("video", "Video", sites.away.url("/away.mp4"));
+  EXPECT_TRUE(pump_until(s.rt(),
+                         [&] {
+                           page.answer();
+                           return s.be.draws(20, 40, 230);
+                         }))
+      << "status=" << s.mirror("status") << " error=" << s.mirror("error");
+  ASSERT_FALSE(sources.empty());
+  EXPECT_EQ(sources.back().rfind(sites.hub.server.url("/media/fetch/"), 0), 0u)
+      << "the player plays the ticket's link: " << sources.back();
+  EXPECT_EQ(sites.hub.ticket_requests(), 2u);
+  EXPECT_EQ(sites.far_requests(), 0u);
+}
+
+// A video the browser can't read plays from the hub's link: the player is given the ticket's link
+// on the hub's origin, and reads it with no header. A refused one fails, saying why.
+TEST(MainWindowRelay, AVideoTheBrowserCannotReadPlaysFromTheHubsLink) {
+  RelaySites sites("ariadne_main_window_relay_video_sites");
+  const NetHostConfig net = sites.net();
+  RealShell s("ariadne_main_window_relay_video", &net);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  std::vector<std::string> sources;
+  media::register_player_factory(s.app, [&](const media::PlayerSource &src) {
+    sources.push_back(src.uri);
+    return std::make_unique<FetchingPlayer>(src, sites.far_mp4);
+  });
+  in_a_browser(s.app, sites);
+
+  s.choose("video", "Video", sites.away.url("/away.mp4"));
+  ASSERT_TRUE(s.until_failed()) << "not signed in: status=" << s.mirror("status");
+  EXPECT_NE(s.mirror("error").find("sign in"), std::string::npos) << s.mirror("error");
+  EXPECT_EQ(sites.hub.ticket_requests(), 0u);
+  const std::size_t far_before = sites.far_requests();
+
+  sign_in(s.app);
+  {
+    std::lock_guard<std::mutex> lock(sites.hub.m);
+    sites.hub.files[sites.away.url("/away.mp4") + "?signed-in"] = sites.far_mp4;
+  }
+  s.choose("video", "Video", sites.away.url("/away.mp4") + "?signed-in");
+  EXPECT_EQ(s.until_drawn(20, 40, 230), "");
+  ASSERT_FALSE(sources.empty());
+  EXPECT_EQ(sources.back().rfind(sites.hub.server.url("/media/fetch/"), 0), 0u) << sources.back();
+  const std::vector<FakeHub::Seen> fetches = sites.hub.asked("GET", "/media/fetch/");
+  ASSERT_EQ(fetches.size(), 1u);
+  EXPECT_EQ(fetches[0].authorization, "");
+  EXPECT_EQ(sites.far_requests(), far_before) << "signed in: the hub is asked, not the site";
+}
+
+// The host checks the relay when it puts the policy together: its origin allowed, and its
+// credential bound there.
+TEST(MainWindowRelay, TheHostChecksTheRelaysOriginAndCredential) {
+  const TempPath scratch("ariadne_main_window_relay_check");
+  fs::create_directories(fs::path(scratch));
+  struct Case {
+    const char *policy, *expect;
+  } cases[] = {
+      {"media-relay https://hub.example/media/ txwtf\n", "is on an origin that is not allowed"},
+      {"allow https://hub.example\nmedia-relay https://hub.example/media/ txwtf\n",
+       "credential txwtf is not bound to https://hub.example"},
+      {"allow https://hub.example\nallow https://tx.wtf\ncredential txwtf https://tx.wtf\n"
+       "media-relay https://hub.example/media/ txwtf\n",
+       "credential txwtf is not bound to https://hub.example"},
+      {"allow https://hub.example\ncredential txwtf https://hub.example\n"
+       "media-relay https://hub.example/media/ txwtf\n",
+       ""},
+  };
+  int n = 0;
+  for (const Case &c : cases) {
+    const fs::path policy = fs::path(scratch) / ("p" + std::to_string(n++) + ".policy");
+    std::ofstream(policy) << c.policy;
+    cvc::app app;
+    NetHostConfig cfg;
+    cfg.enabled = true;
+    cfg.policy_files = {policy.string()};
+    const std::string why = enable_net(app, cfg);
+    if (*c.expect)
+      EXPECT_NE(why.find(c.expect), std::string::npos) << c.policy << "-> " << why;
+    else
+      EXPECT_EQ(why, "") << c.policy;
+  }
 }

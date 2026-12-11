@@ -4,6 +4,7 @@
 #include <cvc/utility/utility.h>
 #include <fstream>
 #include <iomanip>
+#include <sstream>
 
 namespace cvc {
 CVC_DEF_EXCEPTION(invalid_off_file);
@@ -46,15 +47,35 @@ struct off_io : public geometry_file_io {
   // ---- Change History ----
   // 11/16/2011 -- arand -- Creation.
   // 01/11/2014 -- Joe R. -- Adapted for geometry_file_io.
+  // 12/08/2026 -- Joe R. -- parse reads it, from a file or from memory.
   virtual geometry read(app &, const std::string &filename) const {
+    std::ifstream inf(filename.c_str());
+    if (!inf)
+      throw read_error(std::string("Could not open ") + filename);
+    return parse(inf, filename);
+  }
+
+  // ------------------------
+  // off_io::read_from_memory
+  // ------------------------
+  // Purpose:
+  //   The geometry in a file's bytes, read as read() reads the file.
+  // ---- Change History ----
+  // 12/08/2026 -- Joe R. -- Creation.
+  virtual bool can_read_from_memory() const { return true; }
+  virtual geometry read_from_memory(app &, const void *data, std::size_t size,
+                                    const std::string &name) const {
+    std::istringstream inf(std::string(static_cast<const char *>(data), size));
+    return parse(inf, name);
+  }
+
+  // The geometry in `inf`, the file `filename` (named in errors; its extension may say what a
+  // line holds).
+  static geometry parse(std::istream &inf, const std::string &filename) {
     using namespace std;
     using namespace boost;
 
     geometry geom;
-
-    std::ifstream inf(filename.c_str());
-    if (!inf)
-      throw read_error(string("Could not open ") + filename);
 
     unsigned int num_verts, num_elems;
     string line;

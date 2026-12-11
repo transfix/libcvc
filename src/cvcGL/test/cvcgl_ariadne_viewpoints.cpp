@@ -4,6 +4,7 @@
 // orthographic: true draws a parallel view as tall as its height, and a viewport's own camera takes
 // the same keys. Offscreen; skips where nothing rasterises unless CVC_REQUIRE_RENDER=1.
 
+#include "../../cvc/tests/temp_path.h"
 #include "streaming_test_util.h"
 
 #include <cmath>
@@ -92,7 +93,7 @@ int main() {
   std::printf("SKIP: no ImGui\n");
   return require ? 1 : 0;
 #else
-  const fs::path dir = fs::temp_directory_path() / "cvcgl_ariadne_viewpoints";
+  const cvc_test::TempPath dir("cvcgl_ariadne_viewpoints");
   fs::create_directories(dir);
   const fs::path doc = dir / "viewpoints.ari";
   std::ofstream(doc) << kDoc;
