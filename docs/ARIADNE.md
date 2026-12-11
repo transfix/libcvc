@@ -5453,7 +5453,10 @@ mesh. It takes `generated_world_params`' fields by name (`seed`, `half_m`, `tree
 and `building_library`. A generated world is then the same kind of dataset as a loaded city, and
 its `world` is the bundle read back, so the physics is the same on every host that decodes it.
 Beside the decoder's outputs, `generated` holds the world as made (its raster, roads and props).
-The same params name the same dataset; a host adds generators with `register_data_generator`.
+The same params from the same directory name the same dataset: a relative path in them (a
+`terrain_file`, a `building_library`) is read from the asking document's directory, so two
+documents in different directories get a dataset each. A host adds generators with
+`register_data_generator`.
 
 A `type: generated_world` node is shorthand for this: each world it makes, at load and on each
 Regenerate, is its dataset `data.<id>` (or the node's `data:` prop), replaced in place with its
