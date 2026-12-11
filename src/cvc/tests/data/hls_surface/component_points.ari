@@ -1,7 +1,8 @@
 # component_points.ari — hls_surface_intrinsics_test's document: the hls_surface component
 # (cvc://components/volume/hls_surface.ari) over a point set the app makes (the test's generator, a
 # sampled sphere), its job under `hs`. The test clicks Run once the points are ready; on_tick puts
-# the volume in the dataset as its output `hls`.
+# the volume in the dataset as its output `hls`, and moves the isosurface of a volren `surf` (whose
+# transfer function the test writes: no renderer here) to the run's level.
 
 meta:
   name: hls surface component test (points)
@@ -14,7 +15,9 @@ data:
   points:
     generate: hls_surface_test_sphere
 
-on_tick: (hls-surface-step "hs" "points")
+on_tick: |
+  (hls-surface-step "hs" "points")
+  (hls-surface-show "hs" "surf")
 
 windows:
   - include: hls_surface

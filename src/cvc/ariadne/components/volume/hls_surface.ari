@@ -14,14 +14,15 @@
 #
 # The surface is the volume's isosurface at JOB.info.isovalue, the field larger outside: -1.4 for
 # atoms (TexMol's level, the water probe's radius), and for points a level in [0, 1] that each run
-# finds. A volren draws it:
+# finds. A volren draws it, and (hls-surface-show) keeps its isosurface at each run's level:
 #     - node: hls
 #       type: volren
 #       source: { data: mol, item: hls }      # drawn once the first run is done
 #       volren:
 #         distance_field: true
 #         isosurfaces: [{ value: -1.4, color: [0.85, 0.82, 0.88], opacity: 1.0 }]
-# (for points, the transfer_function component's isocontour bar places it at the run's isovalue).
+# The isosurface's value is where it is drawn until the first run is shown, so give a points node
+# one in [0, 1] (0.5).
 #
 # The parameters are hls_surface_params' (cvc/volume/hls_surface_params.h), under <job>.params.*,
 # in PP1's generated panel (cvc://components/params/hls_surface_panel.ari), seeded from the op's
@@ -40,10 +41,17 @@
 #   (hls-surface-step JOB RESULT)   call from on_tick: seeds JOB.params once, and once a run is
 #                               done puts its volume in the dataset RESULT and its numbers under
 #                               JOB.info.{isovalue, source, inputs, iterations, dims, min, max,
-#                               offset, band, time}
+#                               offset, band, time} (exact), and range ("min .. max", rounded, for
+#                               the window)
 #   (hls-surface-run JOB SOURCE ITEM)   the Run button: starts a run on data.SOURCE.ITEM with
 #                               JOB.params; returns the task's pid
 #   (hls-surface-defaults JOB)  the Defaults button: the table's defaults back in JOB.params
+#   (hls-surface-show JOB NODE)  call from on_tick after hls-surface-step: moves the volren node
+#                               NODE's first isosurface to the last run's level, once a run, by its
+#                               transfer function (NODE.transfer_function: its domain the run's
+#                               range, the isocontour's colour, opacity and the rest kept). NODE is
+#                               a scene node's id (its keys under graphics.root.children) or its
+#                               full key. It waits until the renderer has seeded the model.
 #
 # Use it:
 #     import: cvc://components/volume/hls_surface.ari
@@ -59,6 +67,29 @@
 #           type: volren
 #           source: { data: mol, item: hls }
 #           volren: { distance_field: true, isosurfaces: [{ value: -1.4 }] }
+#
+# In an application, it is a dialog its Tools menu opens, as VolumeRover2's Tools > HLS Surface
+# was (arirov's tools are included this way, transfix/volrover share/arirov/main.ari): the window
+# starts closed, a menu item shows it, its job is a row of the app's Jobs window, and each run's
+# volume goes in an output dataset of the app's (made with data-new) that the app takes from there.
+#     import: cvc://components/volume/hls_surface.ari
+#     state:
+#       tree: { hls_surface: { open: 0 } }       # the dialog starts closed
+#     init: (data-new "hls_out")
+#     on_tick: |
+#       (hls-surface-step "hls_surface" "hls_out")
+#       (hls-surface-show "hls_surface" "render")   # the main view's volren, if it shows hls_out
+#     menubar:
+#       - menu: Tools
+#         items:
+#           - menu_item: HLS Surface
+#             bind: tree.hls_surface.open
+#     windows:
+#       - include: hls_surface
+#         args: { source: geometry, item: geometry, result: hls_out }
+#         closable: true
+# The input is whatever the app keeps at data.<source>.<item>: arirov's current geometry
+# (data.geometry), or a molecule (item: molecule). Two instances need their own job and id.
 
 import: cvc://components/params/hls_surface_panel.ari
 
@@ -93,6 +124,8 @@ functions: |
     (for k (hls-surface-fields)
       (set-attr p k (state-get (str-concat job ".params." k))))
     (hls.surface-start (str-concat "data." source "." item) p job))
+  ; A number for the window: to 4 decimals.
+  (defun hls-surface-short (x) (str (/ (math.round (* x 10000)) 10000.0)))
   ; From on_tick: once the run JOB last started is done, its volume as RESULT's output `hls` and
   ; its numbers under JOB.info.*. JOB.stored names the last run taken in.
   (defun hls-surface-step (job result)
@@ -110,10 +143,40 @@ functions: |
             (state-set (str-concat job ".info.source") (get-attr r "source"))
             (for k (list "isovalue" "inputs" "iterations" "min" "max" "offset" "band" "time")
               (state-set (str-concat job ".info." k) (str (get-attr r k))))
+            (state-set (str-concat job ".info.range")
+                       (str-concat (hls-surface-short (get-attr r "min")) " .. "
+                                   (hls-surface-short (get-attr r "max"))))
             (set n (get-attr r "dims"))
             (state-set (str-concat job ".info.dims")
                        (str-concat (str (nth n 0)) " x " (str (nth n 1)) " x " (str (nth n 2)))))
           #f))
+      #f))
+  ; From on_tick: NODE's first isosurface at the level of the run JOB last took in, once a run.
+  ; The model (docs/TRANSFER_FUNCTIONS.md) is the renderer's: until it has seeded it this waits.
+  ; Its domain becomes the run's range, so the isocontour sits at (isovalue - min) / (max - min);
+  ; a model with none gets one (coloured by its ramp). JOB.shown.<key> names the run last shown.
+  (defun hls-surface-show (job node)
+    (set key (if (string.contains node ".") node (str-concat "graphics.root.children." node)))
+    (set tf (str-concat key ".transfer_function"))
+    (set run (state-get (str-concat job ".stored")))
+    (set mark (str-concat job ".shown." (string.replace key "." "_")))
+    (set cur (or (state-get tf) ""))
+    (if (and (not (is-null run)) (!= run "") (!= run (state-get mark)) (!= cur "")
+             (!= (or (state-get (str-concat job ".info.isovalue")) "") ""))
+      (begin
+        (state-set mark run)
+        (set iso (float (state-get (str-concat job ".info.isovalue"))))
+        (set lo (float (state-get (str-concat job ".info.min"))))
+        (set hi (float (state-get (str-concat job ".info.max"))))
+        (if (not (< lo hi)) (begin (set lo (- iso 1.0)) (set hi (+ iso 1.0))) #f)
+        (set m (json-parse cur))
+        (set isos (get-attr m "isocontours"))
+        (if (or (is-null isos) (= (length isos) 0))
+          (begin (set isos (list (dict "id" "hls"))) (set-attr m "isocontours" isos))
+          #f)
+        (set-attr (nth isos 0) "at" (/ (- iso lo) (- hi lo)))
+        (set-attr m "domain" (list lo hi))
+        (state-set tf (json-encode m)))
       #f))
 
 units:
@@ -144,8 +207,8 @@ units:
         bind: "{job}.info.isovalue"
         tooltip: "the surface's level in the volume, the field larger outside"
       - text: "range"
-        bind: "{job}.info.min"
-        tooltip: "the volume's least value; its greatest is {job}.info.max"
+        bind: "{job}.info.range"
+        tooltip: "the volume's least and greatest values, rounded ({job}.info.min, .max)"
       - separator
       - include: hls_surface_params
         args: { keys: "{job}.params" }

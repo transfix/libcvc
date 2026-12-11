@@ -1,7 +1,9 @@
 # component_atoms.ari — hls_surface_intrinsics_test's document: the hls_surface component
 # (cvc://components/volume/hls_surface.ari) over a molecule the app makes (the test's generator,
 # 1GRL as TexMol read it), its atoms read (item: molecule), its job under `hs`. The test clicks Run
-# once the molecule is ready; on_tick puts the volume in the dataset as its output `hls`.
+# once the molecule is ready; on_tick puts the volume in the dataset as its output `hls`, and
+# moves the isosurface of a volren `surf` (whose transfer function the test writes: no renderer
+# here) to the run's level.
 
 meta:
   name: hls surface component test (atoms)
@@ -14,7 +16,9 @@ data:
   mol:
     generate: hls_surface_test_molecule
 
-on_tick: (hls-surface-step "hs" "mol")
+on_tick: |
+  (hls-surface-step "hs" "mol")
+  (hls-surface-show "hs" "surf")
 
 windows:
   - include: hls_surface

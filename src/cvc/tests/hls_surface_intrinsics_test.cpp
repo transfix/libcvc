@@ -41,6 +41,7 @@
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/process.h>
+#include <cvc/tf/model.h>
 #include <cvc/volume/hls_surface.h>
 #include <cvc/volume/hls_surface_intrinsics.h>
 #include <cvc/volume/hls_surface_params.h>
@@ -663,6 +664,12 @@ void run_component(const component_case &cc) {
                                     std::to_string(want.field.YDim()) + " x " +
                                     std::to_string(want.field.ZDim()));
   EXPECT_NEAR(std::stod(at("hs.info.isovalue")), want.isovalue, 1e-6);
+  // The window's range: min .. max, to 4 decimals.
+  const std::string range = at("hs.info.range");
+  const std::size_t dots = range.find(" .. ");
+  ASSERT_NE(dots, std::string::npos) << range;
+  EXPECT_NEAR(std::stod(range.substr(0, dots)), std::stod(at("hs.info.min")), 1e-4) << range;
+  EXPECT_NEAR(std::stod(range.substr(dots + 4)), std::stod(at("hs.info.max")), 1e-4) << range;
   // The volume is on the tree, in the dataset, where a volren's `source: { data: NAME, item: hls }`
   // draws it; the input the component read is still there beside it.
   const std::string store = art.data_store()->resolve(link);
@@ -676,6 +683,46 @@ void run_component(const component_case &cc) {
   cvc::state *in = app.root().findDescendant(store + cvc::state::SEPARATOR + cc.item);
   ASSERT_NE(in, nullptr);
   EXPECT_FALSE(in->data().empty());
+
+  // hls-surface-show: a volren's first isosurface at the run's level. It waits for the renderer
+  // to seed the node's model, which no renderer here does: until the test writes one, nothing.
+  auto ticks = [&](int n) {
+    for (int i = 0; i < n; ++i) {
+      art.runtime().render();
+      art.drain();
+    }
+  };
+  const std::string tf = "ui.hs.graphics.root.children.surf.transfer_function";
+  ticks(3);
+  EXPECT_EQ(app.root()(tf).value(), "");
+  // A seed as a renderer writes one from a document's isosurface, at the wrong level for this run.
+  app.root()(tf).value(
+      std::string(R"({"color":[[0,1,1,1],[1,1,1,1]],"alpha":[[0,0],[1,0]],)"
+                  R"("isocontours":[{"id":"iso0","at":0.5,"rgb":[0.7,0.6,0.5],"opacity":0.8}],)"
+                  R"("domain":"auto","opacity_cubed":false,"resolution":256})"));
+  ticks(3);
+  cvc::tf::model m;
+  std::string err;
+  ASSERT_TRUE(cvc::tf::from_string(app.root()(tf).value(), m, &err))
+      << err << ": " << app.root()(tf).value();
+  // Its domain is the run's range, its one isocontour at the run's level, its look kept.
+  const double lo = std::stod(at("hs.info.min")), hi = std::stod(at("hs.info.max"));
+  EXPECT_FALSE(m.domain.automatic);
+  EXPECT_DOUBLE_EQ(m.domain.min, lo);
+  EXPECT_DOUBLE_EQ(m.domain.max, hi);
+  ASSERT_EQ(m.isocontours.size(), 1u);
+  EXPECT_EQ(m.isocontours[0].id, "iso0");
+  EXPECT_TRUE(m.isocontours[0].has_rgb);
+  EXPECT_FLOAT_EQ(float(m.isocontours[0].r), 0.7f);
+  EXPECT_TRUE(m.isocontours[0].has_opacity);
+  EXPECT_FLOAT_EQ(float(m.isocontours[0].opacity), 0.8f);
+  const std::vector<double> levels = cvc::tf::isovalues(m, lo, hi);
+  ASSERT_EQ(levels.size(), 1u);
+  EXPECT_NEAR(levels[0], want.isovalue, 1e-9 * std::max(1.0, std::abs(want.isovalue)));
+  // Once a run: an editor's move after it stays until the next run.
+  app.root()(tf).value(std::string(R"({"isocontours":[{"id":"iso0","at":0.25}],"domain":[0,1]})"));
+  ticks(3);
+  EXPECT_EQ(app.root()(tf).value(), R"({"isocontours":[{"id":"iso0","at":0.25}],"domain":[0,1]})");
 }
 
 TEST(HlsSurfaceComponent, RunsOnTheAppsPointsAndPutsTheVolumeBack) {
