@@ -46,9 +46,13 @@ name: CI (recipe-first)
 #     delta per lane and deletes older ones, and the scheduled run also deletes closed pull
 #     requests' caches. Open pull requests and master's bases then fit in the repository's
 #     10 GB of Actions cache.
-#   * cvcpkg builds in a fresh temporary directory each time, so CCACHE_BASEDIR is the temp root
-#     (paths under it are hashed as relative paths), and CCACHE_NOHASHDIR keeps Debug's -g from
-#     hashing that directory.
+#   * cvcpkg builds in the same directory every time ($RUNNER_TEMP/cvcpkg-ci, through
+#     `cvcpkg build --incremental`), not a fresh temporary one. libcvc bakes its install path into
+#     cvc/core/config.h, which nearly every file includes. A new path on every build made that
+#     header new on every build, and ccache's direct mode, which hashes each header, missed on
+#     every such file. CCACHE_BASEDIR ($RUNNER_TEMP: paths under it are hashed as relative
+#     paths) and CCACHE_NOHASHDIR (Debug's -g does not hash the build directory) are then only
+#     a margin.
 #
 # Notes on current reality (2026-08-11):
 #   * The old draft blocker is resolved: libcvc + its whole dep closure are
@@ -292,8 +296,10 @@ jobs:
 
       # Note what the base holds (the delta to save is measured against it), put the delta on
       # top, and point ccache at the result for the rest of the job.
-      #   CCACHE_BASEDIR: the directory cvcpkg makes its build tree in, tempfile.gettempdir()
-      #     resolved as cvcpkg resolves CVC_BUILD_DIR (Windows' long path, macOS's /private/var).
+      #   CVCPKG_INCREMENTAL_DIR: where `cvcpkg build --incremental` makes its tree,
+      #     <dir>/libcvc-<platform>-<config>-<link>: the same path in every run (see the header).
+      #   CCACHE_BASEDIR: $RUNNER_TEMP, which holds that tree and the dependency prefix,
+      #     resolved as cvcpkg resolves CVC_BUILD_DIR.
       #   CCACHE_COMPILERCHECK=content: a runner image rebuilt with the same compiler keeps the
       #     cache; ccache's default (the compiler's mtime) would not.
       #   CCACHE_MAXSIZE=0: no limit inside a job. Saved caches are trimmed to one build instead.
@@ -308,8 +314,10 @@ jobs:
           python .github/scripts/ccache-delta.py merge "$RUNNER_TEMP/ccache-delta" "$dir"
           launcher=$(command -v ccache)
           if command -v cygpath >/dev/null 2>&1; then launcher=$(cygpath -m "$launcher"); fi
-          basedir=$(python -c 'import pathlib, tempfile; print(pathlib.Path(tempfile.gettempdir()).resolve())')
+          resolve='import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())'
+          basedir=$(python -c "$resolve" "$RUNNER_TEMP")
           {
+            echo "CVCPKG_INCREMENTAL_DIR=$basedir/cvcpkg-ci"
             echo "CCACHE_DIR=$dir"
             echo "CCACHE_BASEDIR=$basedir"
             echo "CCACHE_NOHASHDIR=1"
@@ -351,6 +359,11 @@ jobs:
       #
       # CMake 3.17+ takes CMAKE_<LANG>_COMPILER_LAUNCHER from the environment at the first
       # configure, and cvcpkg passes the environment through to build.sh/build.ps1.
+      #
+      # --incremental builds in CVCPKG_INCREMENTAL_DIR's fixed tree instead of a fresh temporary
+      # one, for the compiler cache (see the header). On a fresh runner there is no tree to
+      # reuse, so the build is the same. Unlike the default, it keeps the build tree, so the step
+      # removes it, as the default does.
       - name: Build libcvc from its recipe
         id: build
         shell: bash
@@ -366,8 +379,12 @@ jobs:
           cvcpkg build libcvc \
             --recipes-dir cvcpkg/recipes \
             --no-deps \
+            --incremental \
             --prefix "${{ runner.temp }}/libcvc-prefix" \
             --config "$config"
+          work=$CVCPKG_INCREMENTAL_DIR
+          if command -v cygpath >/dev/null 2>&1; then work=$(cygpath -u "$work"); fi
+          rm -rf "$work"/libcvc-*/build
 
       # What to save (see the header), also after a failed build or test (what compiled is still
       # good), but not after a cancel.
