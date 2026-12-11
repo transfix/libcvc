@@ -294,6 +294,14 @@ public:
   // See state_transport::set_read_scope and refresh_read_scope.
   void set_read_scope(state_read_scope scope) override;
   std::size_t refresh_read_scope(const std::string &principal) override;
+  // See state_transport::set_call_gate: an upgrade that offers a cvc-call.<jwt> subprotocol is a
+  // call connection. A refusal before the upgrade is an HTTP 401 whose body is the reason; one
+  // after it, a WebSocket close (1008, policy) whose reason is the reason.
+  void set_call_gate(std::shared_ptr<state_call_gate> gate) override;
+  // Call connections refused after their upgrade (their proof, their pid or their room), and
+  // their media frames dropped (another stream, camera on an audio token, or past the budget).
+  std::uint64_t total_calls_refused() const noexcept { return _calls_refused.load(); }
+  std::uint64_t total_call_media_dropped() const noexcept { return _call_media_dropped.load(); }
   // Deletes refresh_read_scope sent, one per subtree retracted from a connection.
   std::uint64_t total_scope_retractions() const noexcept { return _scope_retractions.load(); }
   std::uint64_t total_inbound_rejected() const override { return _inbound_rejected.load(); }
@@ -301,7 +309,8 @@ public:
   // Bearer-token authentication (a relay's room token, ARIADNE_CONFERENCE_ROADMAP §5f), as
   // state_transport_grpc::auth_config. A browser cannot set an Authorization header, so the token
   // travels in the handshake's Sec-WebSocket-Protocol: a client with outbound_token offers
-  // "cvc.v1, cvc-token.<token>", and a server with expected_token refuses the upgrade (HTTP 401,
+  // "cvc.v1, cvc-token.<token>" (a call token, "cvc-call.<jwt>", is offered as it is:
+  // state_call_gate.h), and a server with expected_token refuses the upgrade (HTTP 401,
   // counted by total_auth_rejected()) unless it is offered, before any frame, so a peer without it
   // is sent nothing. A server answers cvc.v1 to a client that offers it, as a browser requires.
   // Tokens must be valid_room_token (state_identity.h), or, for a relay with an authenticator,
@@ -392,8 +401,14 @@ public:
 
 private:
   // The read scope's answer for the scoped connection `c` (nothing when it fails or was turned
-  // off).
+  // off), with the call rooms hidden from a connection that is not in one.
   std::shared_ptr<const state_delivery_filter> scope_for(const connection &c) const;
+  // Call connections (state_call_gate.h): the gate (under _inbound_gate_mu); the call connection
+  // `c` joining its room once its proof checked out, on its reader; and `c` refused with REASON
+  // (WHY for the log), closed with it.
+  std::shared_ptr<state_call_gate> call_gate() const;
+  void call_join(connection &c);
+  void refuse_call(connection &c, const std::string &reason, const std::string &why);
   // send_message_to / send_message_to_holder.
   std::size_t send_message_impl(const std::string &node_id, const state_message &m,
                                 bool holder_only);
@@ -513,6 +528,9 @@ private:
   std::shared_ptr<state_inbound_gate> _inbound_gate;
   state_authenticator _authenticator; // under _inbound_gate_mu
   state_read_scope _read_scope;       // under _inbound_gate_mu
+  std::shared_ptr<state_call_gate> _call_gate; // under _inbound_gate_mu
+  std::atomic<std::uint64_t> _calls_refused{0};
+  std::atomic<std::uint64_t> _call_media_dropped{0};
   std::atomic<std::uint64_t> _scope_retractions{0};
   std::atomic<std::uint64_t> _inbound_rejected{0};
   auth_config _auth; // set before start() / connect_to_peer()
