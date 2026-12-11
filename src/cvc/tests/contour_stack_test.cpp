@@ -44,6 +44,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <map>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -497,6 +498,78 @@ TEST_F(ContourFiles, ReadParamsSelectSlicesComponentsAndPolygons) {
 }
 
 // Each case: a file name, its text, and what the error must say.
+// From memory (a sandbox process may open no file: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d):
+// each format reads a file's bytes, and the files it names beside it by name, as it reads them
+// from the disk.
+TEST_F(ContourFiles, EachFormatReadsFromMemoryAsFromTheDisk) {
+  scratch_dir dir("memory");
+  cvc::write_contours(app, sample_stack(), dir.file("s.cvcc"));
+  cvc::write_contours(app, sample_stack(), dir.file("series.ser"));
+  cvc::write_contours(app, sample_stack(), dir.file("s.contour"));
+  struct example {
+    fs::path dir;
+    std::string main;
+  };
+  const std::vector<example> examples = {{data_dir() / "reconstruct", "series.ser"},
+                                         {data_dir() / "tiling", "slices.config"},
+                                         {data_dir() / "tiling", "uneven.config"},
+                                         {data_dir() / "ctr2suf", "object.contour"},
+                                         {dir.path, "s.cvcc"},
+                                         {dir.path, "series.ser"},
+                                         {dir.path, "s.contour"}};
+  cvc::contour_read_params some;
+  some.first = 2;
+  some.apply_transforms = false;
+  some.keep_open = true;
+  some.min_points = 2;
+  for (const example &e : examples) {
+    SCOPED_TRACE(e.main);
+    std::map<std::string, std::string> bytes; // the directory's files, by name
+    for (const auto &f : fs::directory_iterator(e.dir))
+      if (f.is_regular_file())
+        bytes[f.path().filename().string()] = slurp(f.path());
+    cvc::contour_files_in_memory files(bytes.begin(), bytes.end());
+    for (const cvc::contour_read_params &p : {cvc::contour_read_params{}, some})
+      EXPECT_EQ(cvc::read_contours_from_memory(app, files, e.main, p),
+                cvc::read_contours(app, (e.dir / e.main).generic_string(), p));
+    EXPECT_TRUE(cvc::can_read_contours_from_memory(app, e.main));
+  }
+  EXPECT_FALSE(cvc::can_read_contours_from_memory(app, "s.pcd")) << "written only";
+  EXPECT_FALSE(cvc::can_read_contours_from_memory(app, "s.nope"));
+
+  // A series' sections are the files named beside it, not those in a directory below it.
+  const std::string ser = slurp(dir.path / "series.ser");
+  const std::string section = slurp(dir.path / "series.2");
+  const cvc::contour_files_in_memory below{{"series.ser", ser}, {"sub/series.2", section}};
+  EXPECT_TRUE(cvc::read_contours_from_memory(app, below, "series.ser").slices.empty());
+  const cvc::contour_files_in_memory beside{{"series.ser", ser}, {"./series.2", section}};
+  EXPECT_EQ(cvc::read_contours_from_memory(app, beside, "series.ser").indices(),
+            (std::vector<int>{2}));
+
+  // No file is opened: a Tiling configuration whose PREFIX names slice files on the disk reads
+  // them from the disk, and from memory finds none.
+  const std::string config =
+      "PREFIX: " + fs::absolute(data_dir() / "tiling" / "slice").generic_string() +
+      "\nSUFFIX: .pts\nSLICE_RANGE: 1 3\n";
+  spit(dir.path / "abs.config", config);
+  EXPECT_EQ(cvc::read_contours(app, dir.file("abs.config")).indices(), (std::vector<int>{1, 2, 3}));
+  const cvc::contour_files_in_memory alone{{"abs.config", config}};
+  try {
+    cvc::read_contours_from_memory(app, alone, "abs.config");
+    ADD_FAILURE() << "read";
+  } catch (const cvc::contour_file_error &e) {
+    EXPECT_NE(std::string(e.what()).find("can't open"), std::string::npos) << e.what();
+  }
+  try {
+    cvc::read_contours_from_memory(app, alone, "s.pcd");
+    ADD_FAILURE() << "read";
+  } catch (const cvc::contour_file_error &e) {
+    EXPECT_NE(std::string(e.what()).find("no reader for '.pcd' that reads from memory"),
+              std::string::npos)
+        << e.what();
+  }
+}
+
 struct bad_file {
   std::string name, text, says;
 };

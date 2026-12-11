@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/loader.h>
@@ -616,6 +617,104 @@ TEST(AriadneData, ContoursLoadAndSaveThroughTheApp) {
   } catch (const std::exception &e) {
     EXPECT_NE(std::string(e.what()).find("save as .cvcc"), std::string::npos) << e.what();
   }
+}
+
+// The formats a sandbox process decodes are read from their bytes in memory: none reaches a
+// temporary directory (a sandbox process may open no file: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6,
+// SH17d), and each decodes as its reader reads the file. A format only a path-based reader reads
+// still goes through one, which data_decode_spills counts.
+TEST(AriadneData, TheSandboxedFormatsNeverReachATemporaryDirectory) {
+  cvc::app app;
+  TempDir t;
+  auto store = DataStore::of(app);
+  cvc::state &root = cvc::state::instance(app);
+  const auto slurp = [](const fs::path &p) {
+    std::ifstream in(p, std::ios::binary);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+  };
+  const auto load = [&](const std::string &uri, const std::string &as = {},
+                        const std::string &path = {}) {
+    DataSpec spec;
+    spec.uri = uri;
+    spec.as = as;
+    spec.path = path;
+    const std::string node = store->load(spec);
+    EXPECT_TRUE(store->wait(node, 30)) << uri << ": " << root(node + ".error").value();
+    return node;
+  };
+
+  cvc::volume vol(app, cvc::dimension(3, 4, 5), cvc::Float, cvc::bounding_box(0, 0, 0, 2, 3, 4));
+  for (int k = 0; k < 5; ++k)
+    for (int j = 0; j < 4; ++j)
+      for (int i = 0; i < 3; ++i)
+        vol(i, j, k, i + 10.0 * j + 100.0 * k);
+  for (const char *name : {"v.rawiv", "v.mrc"}) {
+    const std::string file = (t.dir / name).generic_string();
+    vol.write(file);
+    const std::string node = load(file);
+    EXPECT_EQ(root(node + ".as").value(), "volume");
+    auto got = boost::any_cast<std::shared_ptr<const cvc::volume>>(root(node + ".volume").data());
+    ASSERT_TRUE(got) << name;
+    const cvc::volume want(app, file);
+    EXPECT_EQ(got->voxel_dimensions(), want.voxel_dimensions()) << name;
+    EXPECT_EQ(got->voxelType(), want.voxelType()) << name;
+    EXPECT_EQ(got->boundingBox(), want.boundingBox()) << name;
+    EXPECT_EQ(got->min(), want.min()) << name;
+    EXPECT_EQ(got->max(), want.max()) << name;
+    EXPECT_EQ(got->desc(), want.desc()) << name;
+    EXPECT_EQ(0,
+              std::memcmp(**got, *want, want.XDim() * want.YDim() * want.ZDim() * want.voxelSize()))
+        << name;
+  }
+
+  std::ofstream(t.dir / "m.off", std::ios::binary) << "OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+  std::ofstream(t.dir / "m.rawn", std::ios::binary)
+      << "3 1\n0 0 0 0 0 1\n1 0 0 0 0 1\n0 1 0 0 0 1\n0 1 2\n";
+  for (const char *name : {"m.off", "m.rawn"}) {
+    const std::string node = load((t.dir / name).generic_string());
+    EXPECT_EQ(root(node + ".as").value(), "mesh") << name;
+    auto g = boost::any_cast<std::shared_ptr<const cvc::geometry>>(root(node + ".geometry").data());
+    ASSERT_TRUE(g) << name;
+    EXPECT_EQ(g->num_points(), 3u) << name;
+    EXPECT_EQ(g->num_tris(), 1u) << name;
+  }
+
+  cvc::point_classes pc;
+  pc.add("seeds", 1, 2, 3);
+  pc.add("seeds", 4, 5, 6);
+  cvc::write_point_classes(app, pc, (t.dir / "p.vgr").generic_string());
+  std::ofstream(t.dir / "p.pts", std::ios::binary) << "2\n1 2 3\n4 5 6\n";
+  for (const char *name : {"p.vgr", "p.pts"}) {
+    const std::string node = load((t.dir / name).generic_string(), "point_classes");
+    EXPECT_EQ(root(node + ".classes").value(), "2") << name;
+  }
+
+  cvc::contour_stack s;
+  s.add(0, "axon", {0, 0, 1, 0, 1, 1, 0, 1});
+  s.add(1, "axon", {0, 0, 2, 0, 1, 1});
+  s.add(1, "dendrite", {5, 5, 6, 5, 5, 6});
+  fs::create_directories(t.dir / "series");
+  cvc::write_contours(app, s, (t.dir / "series" / "s.ser").generic_string());
+  cvc::write_contours(app, s, (t.dir / "c.cvcc").generic_string());
+  cvc::write_contours(app, s, (t.dir / "c.contour").generic_string());
+  const std::string tar =
+      t.put("series.tar", ar::pack_tar({{"series/s.ser", slurp(t.dir / "series" / "s.ser")},
+                                        {"series/s.0", slurp(t.dir / "series" / "s.0")},
+                                        {"series/s.1", slurp(t.dir / "series" / "s.1")}}));
+  const std::string series = load(tar, "contours", "series");
+  EXPECT_EQ(root(series + ".contours").value(), "3") << "the sections beside the series";
+  for (const char *name : {"c.cvcc", "c.contour"})
+    EXPECT_EQ(root(load((t.dir / name).generic_string()) + ".contours").value(), "3") << name;
+
+  EXPECT_EQ(cvc::ariadne::data_decode_spills(app), 0u);
+
+  // A volume format only a path-based reader reads goes through a temporary directory.
+  const std::string rawv = (t.dir / "v.rawv").generic_string();
+  vol.write(rawv);
+  EXPECT_EQ(root(load(rawv) + ".as").value(), "volume");
+  EXPECT_EQ(cvc::ariadne::data_decode_spills(app), 1u);
 }
 
 // A molecule (cvc/mol/molecule.h) loads by its extension, decoded `as: molecule` at `molecule`,

@@ -142,6 +142,12 @@ using DataDecoder = std::function<void(DataDecode &)>;
 // Thread-safe; a decoder runs on a load's worker thread and throws std::exception to fail the
 // load. Another app's documents don't see it.
 void register_data_decoder(cvc::app &app, const std::string &as, DataDecoder decoder);
+
+// How many times `app`'s built-in decoders have written a file to a temporary directory, for a
+// reader that takes only a path. The built-in formats' readers read from memory (a sandbox process
+// may open no file: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6), so this counts the files of formats
+// that only a handler an application added reads (a molecule or F2D format, say). Thread-safe.
+std::uint64_t data_decode_spills(cvc::app &app);
 bool has_data_decoder(cvc::app &app, const std::string &as);
 std::vector<std::string> data_decoders(cvc::app &app);
 
