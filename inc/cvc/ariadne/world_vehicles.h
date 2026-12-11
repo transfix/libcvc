@@ -696,6 +696,13 @@ public:
   // default; on or off, the drive steers the same.
   void set_drive_telemetry(bool on);
   bool drive_telemetry() const;
+  // Whether each navigator reads the settings under <prefix>.nav before each of its ticks
+  // (cvc::nav::sim_world::pull: nav.range_m, nav.vehicle.d_hat, ...; a key not set leaves the
+  // navigator's value), as a host's settings panel edits them live (pycvc_gl.cars' Settings, OW7k).
+  // Off by default. An archetype's own vehicle (its vmax, wheelbase, steer lock) is a per-agent
+  // column, which a nav.vehicle.* scalar does not override. The keys read are not trace events: a
+  // replay steps with the navigators' values as they were made.
+  void set_nav_keys(bool on, const std::string &prefix = "");
   // The navigator's own settings (not ready without a grid).
   navigator_params navigator() const;
   // The navigator's signed distance (m) on its grid (cvc::nav::signed_distance of grid()), rows *
@@ -754,6 +761,31 @@ public:
   // load.
   std::string stats_lines() const;
   const std::string &status() const;
+
+  // ── a run kept and taken up again (OW7j, docs/roadmap/ARIADNE_WORLDS.md) ──
+  // Everything the vehicles' next steps depend on, kept in memory: each entity (its pose, goal,
+  // intent, command, held poses, odometer, arrival), the intents and poses set and not yet taken,
+  // each navigator (nav::sim_world::save_state) and plant (nav_plant::save, each dynamic plant's
+  // agents, each boat's driver), the kinematic boxes' tick, the goals drawn, the fleets' layouts,
+  // and the physics world (physics::world::save). restore_state(s) puts it back on vehicles made
+  // the same way: the same document, with the same entities spawned and despawned in the same
+  // order, so the navigators hold the same agents and the physics world the same bodies. It
+  // throws std::runtime_error, saying why, for vehicles not made so, before it changes anything.
+  // What the vehicles last published, and the keys they read, stay as they are. Between steps, on
+  // the thread that steps them.
+  class saved_state {
+  public:
+    explicit operator bool() const { return static_cast<bool>(d_); }
+    std::uint64_t physics_tick() const; // the physics world's tick it was saved at
+    std::size_t size() const;           // the entities
+
+  private:
+    friend class WorldVehicles;
+    struct data;
+    std::shared_ptr<const data> d_;
+  };
+  saved_state save_state() const;
+  void restore_state(const saved_state &s);
 
 private:
   struct impl;

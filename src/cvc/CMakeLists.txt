@@ -41,6 +41,9 @@ set(INCLUDE_FILES
   ../../inc/cvc/geometry/surface_curation.h
   ../../inc/cvc/geometry/surface_curation_params.h
   ../../inc/cvc/geometry/surface_curation_intrinsics.h
+  ../../inc/cvc/geometry/super_secondary.h
+  ../../inc/cvc/geometry/super_secondary_params.h
+  ../../inc/cvc/geometry/super_secondary_intrinsics.h
   ../../inc/cvc/geometry/tiler.h
   ../../inc/cvc/geometry/tiler_params.h
   ../../inc/cvc/geometry/tiler_intrinsics.h
@@ -395,6 +398,8 @@ set(SOURCE_FILES
   geometry/tight_cocone/tight_cocone_intrinsics.cpp
   geometry/curation/surface_curation.cpp
   geometry/curation/surface_curation_intrinsics.cpp
+  geometry/super_secondary/super_secondary.cpp
+  geometry/super_secondary/super_secondary_intrinsics.cpp
   geometry/tiler/tile_contours.cpp
   geometry/tiler/tiler_intrinsics.cpp
   geometry/sliced_ldlt.cpp
@@ -551,6 +556,7 @@ set(SOURCE_FILES
   state/state_write_policy.cpp
   state/state_inbound_gate.cpp
   state/relay_streams.cpp
+  state/relay_stream_e2ee.cpp
   state/state_identity.cpp
   state/state_local_address.cpp
   state/state_device_key.cpp
@@ -1906,7 +1912,7 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/net/oidc.h ../../inc/cvc/net/loopback_re
 # the retained Widget tree, the Runtime + reconcile boundary, and direct
 # cvc::state binding, walking a pluggable Backend. It touches NO VTK/ImGui/GL —
 # the ImGui-over-VTK backend lives in cvcGL (src/cvcGL/ariadne). Roadmap §16.1.
-list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/dialogs.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/room_streams.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/world_model_packages.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/world_trace.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/heatmap_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp ariadne/tree_emit.cpp)
+list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/dialogs.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/room_streams.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/world_model_packages.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/world_trace.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/host_test.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/heatmap_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp ariadne/tree_emit.cpp)
 # A document set fetched from a URL, and a runtime's browser page loading one (arigl-web, ari).
 list(APPEND SOURCE_FILES ariadne/doc_fetch.cpp ariadne/web_document.cpp)
 # Documents from links, into the shell: link kinds, pins, the cache per principal and hash, .aria
@@ -1983,6 +1989,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/host_cli.h
   ../../inc/cvc/ariadne/host_signals.h
   ../../inc/cvc/ariadne/host_warnings.h
+  ../../inc/cvc/ariadne/host_test.h
   ../../inc/cvc/ariadne/scene_adapter.h
   ../../inc/cvc/ariadne/bind.h
   ../../inc/cvc/ariadne/loader.h
@@ -3792,6 +3799,13 @@ else()
     target_compile_features(ariadne_saved_settings_web_test PRIVATE cxx_std_20)
     target_link_options(ariadne_saved_settings_web_test PRIVATE -sEXIT_RUNTIME=1
       -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=4mb -sFETCH=1)
+    # A relay byte stream's end-to-end encryption (RELAY_STREAMS.md §2.2, X9) as a page runs it:
+    # libsodium's key exchange and secretstream, and the device keys' signatures (OpenSSL).
+    add_executable(relay_stream_e2ee_test tests/relay_stream_e2ee_test.cpp)
+    target_link_libraries(relay_stream_e2ee_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+    target_compile_features(relay_stream_e2ee_test PRIVATE cxx_std_20)
+    target_link_options(relay_stream_e2ee_test PRIVATE -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
+      -sSTACK_SIZE=4mb -sFETCH=1)
   endif()
 endif()
 

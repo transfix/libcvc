@@ -11,6 +11,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
@@ -585,12 +586,13 @@ struct MountFixture : ::testing::Test {
   cvc::app app;
   std::unique_ptr<AppRuntime> art;
   NullBackend be;
+  const char *shell_doc = kShellDoc; // the shell's document: a derived fixture's, set before SetUp
   void SetUp() override {
     dir = cvc_test::own_temp_path(
         "ariadne_sandbox_" +
         std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
     fs::remove_all(dir);
-    const fs::path shell = write_file(dir, "shell.ari", kShellDoc);
+    const fs::path shell = write_file(dir, "shell.ari", shell_doc);
     art = std::make_unique<AppRuntime>(app, "ui.shell");
     art->set_backend(be);
     art->load(shell.string());
@@ -615,6 +617,18 @@ struct MountFixture : ::testing::Test {
     return val(app, "ui.shell.apps." + as + ".status");
   }
   std::string error(const std::string &as) { return val(app, "ui.shell.apps." + as + ".error"); }
+  // Run `program` in mount `as`, as a host's program, to its end: "" or how it failed.
+  std::string run(const std::string &as, const std::string &program) {
+    bool ended = false;
+    std::string how = "unset";
+    if (!rt().run_program_in_mount(as, program, [&](const std::string &h) {
+          ended = true;
+          how = h;
+        }))
+      return "not running";
+    pump_until(rt(), [&] { return ended; }, 20000);
+    return ended ? how : "timed out";
+  }
 };
 
 TEST_F(MountFixture, APythonBlockRefusesASandboxedMount) {
@@ -1201,6 +1215,94 @@ root:
   EXPECT_TRUE(named) << "the link is skipped, named";
 }
 
+// ---- a link through a read-only hole --------------------------------------------------------
+
+// A shell that shares its theme, for reading only: each application it opens may hold
+// access.settings.read, and reaches the theme at host.settings.theme, read-only.
+const char *const kReadOnlySettingsShellDoc = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+shares:
+  settings:
+    theme: settings.theme
+state:
+  settings.theme: light
+root:
+  - mounts: apps
+    grants: [access.settings.read]
+)";
+
+struct ReadOnlySettingsFixture : MountFixture {
+  ReadOnlySettingsFixture() { shell_doc = kReadOnlySettingsShellDoc; }
+};
+
+// A sandboxed document's own load: links what it loads read-write to its read-only settings hole.
+// The link reads the shell's setting through the hole, but a write through it is refused at the
+// hole, with the hole named: from a program (on the link, below it, atomically, as data) or a
+// widget's seed, it never reaches the shell's key. It did in process: the write followed the
+// whole chain, whatever each link on it allowed (found by reading the code for #1789). A
+// read-write link to the document's own key still writes it, and a write straight to the
+// read-only hole still stays on the hole.
+TEST_F(ReadOnlySettingsFixture, ALinkThroughAReadOnlyHoleDoesNotWriteItsTarget) {
+  write_file(dir, "apps/inner.ari", R"(meta: { name: Inner, min_libcvc: "0.0.0" }
+root:
+  - checkbox: mine
+    bind: own.flag
+    def: true
+  - checkbox: theirs
+    bind: s.flag
+    def: true
+)");
+  const char *const outer = R"(meta: { name: Outer, min_libcvc: "0.0.0" }
+requires: [{name: access.settings.read, optional: true}]
+state: { mine: m }
+root:
+  - load: ./inner.ari
+    as: inner
+    link:
+      s: { to: host.settings.theme, mode: rw }
+      own: mine
+)";
+  const fs::path doc = write_file(dir, "apps/outer.ari", outer);
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.outer.grants").value("access.settings.read");
+  ASSERT_EQ(open("outer", doc), "open") << error("outer");
+  const std::string sub = "ui.shell.includes.outer";
+  const std::string hole = sub + ".host.settings.theme";
+  ASSERT_TRUE(pump_until(rt(), [&] {
+    cvc::state *s = tree.findDescendant(sub + ".includes.inner.s");
+    cvc::state *h = tree.findDescendant(hole);
+    return s && s->isLink() && h && h->isLink() && val(app, sub + ".mine.flag") == "1";
+  })) << "the hole, the load:'s links, and its widgets drawn";
+  ASSERT_FALSE(tree.findDescendant(hole)->linkWritable()) << "the settings hole is read-only";
+  // The shell's setting as it was: its value, no keys below it, no data.
+  cvc::state &theme = tree("ui.shell.settings.theme");
+  const auto untouched = [&](const std::string &what) {
+    EXPECT_EQ(theme.value(), "light") << what;
+    EXPECT_TRUE(theme.childNames().empty()) << what;
+    EXPECT_TRUE(theme.data().empty()) << what;
+  };
+  untouched("a widget's seed below the link");
+  EXPECT_EQ(run("outer", "(state-set \"seen\" (state-get \"includes.inner.s\"))"), "");
+  EXPECT_EQ(val(app, sub + ".seen"), "light") << "it reads the shell's setting through the hole";
+  // The writes through the link to the read-only hole.
+  const std::vector<std::string> writes = {
+      "(state-set \"includes.inner.s\" \"dark\")",
+      "(state-set \"includes.inner.s.x\" \"1\")",
+      "(state-swap \"includes.inner.s\" \"dark\")",
+      "(state-data-set \"includes.inner.s\" \"dark\")",
+      "(state-set-tree \"includes.inner.s\" (dict \"k\" 1))",
+  };
+  for (const std::string &program : writes) {
+    const std::string how = run("outer", program);
+    EXPECT_TRUE(contains(how, "Cannot write through read-only link: " + hole)) << program << how;
+    untouched(program);
+  }
+  // The read-write link to its own key writes it; a write straight to the hole stays on it.
+  EXPECT_EQ(run("outer", "(state-set \"includes.inner.own\" \"x\")"), "");
+  EXPECT_EQ(val(app, sub + ".mine"), "x");
+  EXPECT_EQ(run("outer", "(state-set \"host.settings.theme\" \"dark\")"), "");
+  EXPECT_EQ(val(app, "ui.shell.settings.theme"), "light");
+}
+
 // A scene node's bind at the app root refuses the mount, named, as its files off the list do.
 TEST_F(MountFixture, ASceneBindAtTheAppRootRefusesTheMount) {
   rt().set_scene_capable(true);
@@ -1465,6 +1567,49 @@ TEST(AriadneSandbox, AnEmbeddedTextureIsReadByItsBytes) {
   // A GIF that says it is a PNG is still a GIF.
   const std::string lying = glb(R"({"bufferView":3,"mimeType":"image/png"})", kGif1x1);
   EXPECT_FALSE(textured(lying, stranger));
+}
+
+// A trusted model's embedded PNG, JPEG, GIF, BMP or WebP texture is decoded from its bytes, with no
+// temporary file (a sandbox process may open none: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d):
+// with nowhere to write one, it still decodes, its pixels as the file's.
+TEST(AriadneSandbox, ATrustedModelsEmbeddedTextureNeedsNoTemporaryFile) {
+  if (!cvc::can_read_model_from_memory(".glb"))
+    GTEST_SKIP() << "libcvc built without Assimp";
+  const TempPath dir("ariadne_sandbox_no_temp");
+  write_file(dir, "a_file", "x");
+  const std::string nowhere = (dir / "a_file" / "tmp").string(); // under a file: nothing goes there
+  std::map<std::string, std::string> saved; // the variables decode_embedded_compressed reads
+  const auto set = [](const char *k, const std::string &v) {
+#ifdef _WIN32
+    _putenv_s(k, v.c_str());
+#else
+    if (v.empty())
+      unsetenv(k);
+    else
+      setenv(k, v.c_str(), 1);
+#endif
+  };
+  for (const char *k : {"TMPDIR", "TMP", "TEMP"}) {
+    const char *v = std::getenv(k);
+    saved[k] = v ? v : "";
+    set(k, nowhere);
+  }
+  cvc::app app;
+  for (const std::string &pic : {png_1x1(), kGif1x1}) {
+    const std::string bytes = glb(R"({"bufferView":3,"mimeType":"image/png"})", pic);
+    const cvc::model m = cvc::read_model_from_memory(app, bytes.data(), bytes.size(), "glb");
+    const cvc::material *mat = drawn_with(m);
+    EXPECT_TRUE(mat && mat->has_base_color_texture()); // not ASSERT: the variables go back
+    if (!mat || !mat->has_base_color_texture())
+      continue;
+    const cvc::image &tex = mat->base_color_texture;
+    EXPECT_EQ(tex.format(), cvc::image::pixel_format::RGBA);
+    EXPECT_EQ(tex.type(), cvc::image::data_type::u8);
+    if (pic == png_1x1())
+      EXPECT_EQ(std::string(reinterpret_cast<const char *>(tex.data()), 4), "\xc8\x64\x32\xff");
+  }
+  for (const auto &[k, v] : saved)
+    set(k.c_str(), v);
 }
 
 // An AVIF or HEIC picture has an ftyp box as an MP4 does; neither is a video, so neither passes

@@ -109,6 +109,88 @@ TEST(StateTransportGrpcTest, ConnectsToAPeerNamedByHost) {
   tA.stop();
 }
 
+// "[::1]:0" binds IPv6 loopback and a peer dials it there: listen_address() keeps the brackets,
+// and a write made before the peer came is backfilled to it over IPv6.
+TEST(StateTransportGrpcTest, Ipv6LoopbackListenAndDial) {
+  cvc::app aA, aB;
+  cvc::state_transport_grpc tA, tB;
+  try {
+    tA.start("[::1]:0", "A", "C");
+  } catch (const std::exception &e) {
+    GTEST_SKIP() << "no IPv6 loopback: " << e.what();
+  }
+  EXPECT_EQ(tA.listen_address().rfind("[::1]:", 0), 0u) << tA.listen_address();
+  tB.start("[::1]:0", "B", "C");
+  cvc::state_cluster_shard sA(aA, "C", "A");
+  cvc::state_cluster_shard sB(aB, "C", "B");
+  sA.attach();
+  sB.attach();
+  tA.register_shard(&sA);
+  tB.register_shard(&sB);
+  cvc::state::instance(aA)("v6.k").value(std::string("v1"));
+  EXPECT_GT(tA.pump_all(), 0u);
+  tA.flush();
+  ASSERT_TRUE(tB.connect_to_peer(tA.listen_address(), std::chrono::milliseconds(2000)));
+  ASSERT_TRUE(wait_connected(tA, tB, std::chrono::milliseconds(2000)));
+  EXPECT_TRUE(wait_until([&] { return cvc::state::instance(aB)("v6.k").value() == "v1"; },
+                         std::chrono::milliseconds(3000)));
+  tB.stop();
+  tA.stop();
+}
+
+// "[::]:0" is both families on one port: an IPv4 peer and an IPv6 one are both admitted, and the
+// IPv4 one's peer is its IPv4 address (gRPC writes a v4-mapped peer as ipv4:).
+TEST(StateTransportGrpcTest, ADualStackListenTakesBothFamilies) {
+  cvc::app aR, a4, a6;
+  cvc::state_transport_grpc tR, t4, t6;
+  std::mutex mu;
+  std::vector<std::string> peers;
+  tR.set_authenticator([&](const cvc::state_credential &c, std::string &) -> std::string {
+    std::lock_guard<std::mutex> lk(mu);
+    peers.push_back(c.peer);
+    return c.bearer == "token-v4" ? "v4" : "v6";
+  });
+  try {
+    tR.start("[::]:0", "R", "C");
+  } catch (const std::exception &e) {
+    GTEST_SKIP() << "no IPv6: " << e.what();
+  }
+  const std::string listen = tR.listen_address();
+  ASSERT_EQ(listen.rfind("[::]:", 0), 0u) << listen;
+  const std::string port = listen.substr(listen.rfind(':') + 1);
+  cvc::state_cluster_shard sR(aR, "C", "R"), s4(a4, "C", "P4"), s6(a6, "C", "P6");
+  for (cvc::state_cluster_shard *s : {&sR, &s4, &s6})
+    s->attach();
+  tR.register_shard(&sR);
+  t4.set_auth_config({std::string(), "token-v4"});
+  t6.set_auth_config({std::string(), "token-v6"});
+  t4.start("127.0.0.1:0", "P4", "C");
+  t6.start("[::1]:0", "P6", "C");
+  t4.register_shard(&s4);
+  t6.register_shard(&s6);
+  ASSERT_TRUE(t4.connect_to_peer("127.0.0.1:" + port, std::chrono::milliseconds(2000)));
+  ASSERT_TRUE(t6.connect_to_peer("[::1]:" + port, std::chrono::milliseconds(2000)));
+  ASSERT_TRUE(wait_until(
+      [&] {
+        std::lock_guard<std::mutex> lk(mu);
+        return peers.size() == 2;
+      },
+      std::chrono::seconds(3)));
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    const bool v4 = std::any_of(peers.begin(), peers.end(), [](const std::string &p) {
+      return p.find("127.0.0.1") != std::string::npos && p.find("ffff") == std::string::npos;
+    });
+    const bool v6 = std::any_of(peers.begin(), peers.end(), [](const std::string &p) {
+      return p.find("::1") != std::string::npos && p.find("ffff") == std::string::npos;
+    });
+    EXPECT_TRUE(v4 && v6) << peers[0] << " " << peers[1];
+  }
+  t4.stop();
+  t6.stop();
+  tR.stop();
+}
+
 // A writes and pumps while nobody is connected. pump_shard() drains
 // the journal and advances the publish cursor regardless of whether
 // there was anywhere to send, so without backfill-on-connect those

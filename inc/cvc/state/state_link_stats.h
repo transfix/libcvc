@@ -106,6 +106,9 @@ struct state_link_report {
   // Its device proof checked out against the device id's pin (state_device_key.h); a relay gives a
   // device's tag (and later its roles) to a verified link only.
   bool device_verified = false;
+  // The device key it proved (32 raw Ed25519 bytes), "" unless device_verified: a relay publishes
+  // it for the participant the link holds (RELAY_STREAMS.md §2.2, X9).
+  std::string remote_device_key;
   double age_s = 0.0;         // since the connection opened
   double idle_s = 0.0;        // since the last inbound frame
   state_link_stats::counters stats;

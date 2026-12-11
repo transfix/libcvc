@@ -23,6 +23,7 @@
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex
+#include <cvc/state/state_identity.h>   // address_group, unmapped_address
 #include <cvc/state/state_link_stats.h> // state_link_report
 #include <iterator>                     // std::next
 #include <random>
@@ -200,9 +201,13 @@ std::string client_registry::client_id(const std::string &device_id,
     append_field(in, "device");
     append_field(in, device_id);
   } else {
+    // The public address by address_group: an IPv6 address's /64, so a host moving within it
+    // keeps its id. The local address stays whole, so two devices behind one IPv6 /64 (one LAN)
+    // stay two clients. An IPv4 address (every id before IPv6) hashes as it always did; an
+    // IPv4-mapped one as its IPv4 address.
     append_field(in, "address");
-    append_field(in, local_address);
-    append_field(in, public_address);
+    append_field(in, unmapped_address(local_address));
+    append_field(in, address_group(public_address));
   }
   // "c" first, so the id is a state name (a letter, then letters and digits) and keys a node.
   return "c" + cvc::sha256_hex(reinterpret_cast<const unsigned char *>(in.data()), in.size())
@@ -766,7 +771,7 @@ se::value_t client_registry::record_value(const std::string &id) const {
 
 double rcon_guard::wait(const std::string &address, const std::string &client, double now_s) const {
   double w = 0.0;
-  for (const std::string &key : {"a:" + address, "c:" + client}) {
+  for (const std::string &key : {"a:" + address_group(address), "c:" + client}) {
     const auto it = _by.find(key);
     if (it != _by.end() && it->second.locked_until > now_s)
       w = std::max(w, it->second.locked_until - now_s);
@@ -792,13 +797,13 @@ void rcon_guard::fail_one(const std::string &key, double now_s) {
 }
 
 void rcon_guard::failed(const std::string &address, const std::string &client, double now_s) {
-  fail_one("a:" + address, now_s);
+  fail_one("a:" + address_group(address), now_s);
   if (!client.empty())
     fail_one("c:" + client, now_s);
 }
 
 void rcon_guard::succeeded(const std::string &address, const std::string &client) {
-  _by.erase("a:" + address);
+  _by.erase("a:" + address_group(address));
   _by.erase("c:" + client);
 }
 
@@ -1028,12 +1033,12 @@ std::string client_registry::address_host(const std::string &address) {
   }
   if (!s.empty() && s.front() == '[') {
     const std::size_t close = s.find(']');
-    return close == std::string::npos ? s : s.substr(1, close - 1);
+    return close == std::string::npos ? s : unmapped_address(s.substr(1, close - 1));
   }
   // One colon: host:port. More: a bare IPv6 address, with no port to drop.
   if (std::count(s.begin(), s.end(), ':') == 1)
     return s.substr(0, s.find(':'));
-  return s;
+  return unmapped_address(s);
 }
 
 std::string client_registry::utc_iso(std::chrono::system_clock::time_point tp) {

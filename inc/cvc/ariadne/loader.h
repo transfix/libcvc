@@ -175,6 +175,10 @@ struct LoadResult {
   Meta meta;                              // parsed provenance (may be empty)
   std::vector<CustomRequirement> customs; // declared `customs:` (widget/node/block)
   std::vector<HostRequirement> requirements; // the top-level `requires:` (empty if none)
+  // The functions a `python: { optional: true }` block this host skipped would have given its
+  // programs (its console's natives with `console: true`): calls to them are expected to fail
+  // here, so the load's scan of what programs call does not warn about them.
+  std::vector<std::string> optional_functions;
   // §12 channel scoping: the document's declared `channels:` (empty if none). `has_channels_block`
   // records whether the block was PRESENT (even if empty) — the enforcement gate: enforcement runs
   // only for a document that declares channels:. `lint` is the doc-level `lint:` policy (strictness

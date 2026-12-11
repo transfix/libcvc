@@ -861,7 +861,7 @@ public:
   // Finish + return the base episode record (throws if not armed). Owner-thread
   // only — never call while a sim-thread worker is stepping.
   episode_nav_stats nav_stats() const;
-  bool nav_stats_armed() const { return static_cast<bool>(stats_); }
+  bool nav_stats_armed() const { return static_cast<bool>(stats_.v); }
   // The CoPH ledger's terms of each agent for the next step(), one per agent by index
   // (cvc/nav/coph_driver.h feeds them from apply(); D11 of docs/roadmap/NAV-COPH-ROADMAP.md). That
   // step folds them into the armed nav_stats as nav_samplers::coph; an agent past the end of
@@ -869,7 +869,47 @@ public:
   // untouched.
   void feed_coph(std::span<const coph_sample> samples);
 
+  // ── replay (OW7j, docs/roadmap/ARIADNE_WORLDS.md) ──
+  // The world's whole state, kept in memory: what its steps read and write (the agents and their
+  // columns, the belief planes and fields, the plant's columns, the yielding, the drive's
+  // telemetry, the step count). restore_state(s) puts it back on a world made the same way: the
+  // same config, the same agents added and removed in the same order, and set up alike. What ties
+  // a world to its host stays this world's: its thread pool, plant, external force, intent channel,
+  // step profile and what publish() last wrote. A world restored so steps on as the saved one did,
+  // bit for bit. Neither works while nav_stats is armed (std::logic_error): its record is not
+  // saved. Owner-thread only, between steps.
+  class saved_state {
+  public:
+    saved_state() = default;
+    explicit operator bool() const { return static_cast<bool>(w_); }
+    long step_count() const;
+    int size() const;
+
+  private:
+    friend class sim_world;
+    std::shared_ptr<const sim_world> w_;
+  };
+  saved_state save_state() const;
+  void restore_state(const saved_state &s);
+
+  sim_world(sim_world &&) = default;
+  sim_world &operator=(sim_world &&) = default;
+
 private:
+  // save_state's copy and restore_state's assignment: every member but the ones kept_on_copy
+  // wraps, which are this world's own (restore_state puts the host's wiring back itself).
+  sim_world(const sim_world &) = default;
+  sim_world &operator=(const sim_world &) = default;
+  // A member that is not state: a copy starts empty and an assignment leaves it as it was.
+  template <class T> struct kept_on_copy {
+    T v{};
+    kept_on_copy() = default;
+    kept_on_copy(const kept_on_copy &) {}
+    kept_on_copy &operator=(const kept_on_copy &) { return *this; }
+    kept_on_copy(kept_on_copy &&) noexcept = default;
+    kept_on_copy &operator=(kept_on_copy &&) noexcept = default;
+  };
+
   // step()'s yielding pass (set_yield).
   void yield_tick(const field_stack &fs, int num_threads);
 
@@ -878,7 +918,7 @@ private:
   long gstep_ = 0;
   int field_ver_ = 0;
   cvc::thread_pool *pool_ = nullptr; // borrowed executor for step() (may be null)
-  sense_scratch sense_scratch_;      // step()'s sense buffers, kept from tick to tick
+  kept_on_copy<sense_scratch> sense_scratch_; // step()'s sense buffers, kept from tick to tick
   ext_force ext_{};                  // optional external force channel (null sample = off)
 
   coef_mlp model_; // policy 0
@@ -983,7 +1023,7 @@ private:
 
   // Opt-in base nav_stats collector + its per-tick scratch (members = no per-step
   // allocation). null stats_ = disarmed. See begin_nav_stats / the fold in step().
-  std::unique_ptr<nav_stats_collector> stats_;
+  kept_on_copy<std::unique_ptr<nav_stats_collector>> stats_;
   std::vector<float> st_pos_, st_head_, st_spd_, st_clr_;
   std::vector<int> st_mode_;
   std::vector<std::uint8_t> st_reached_;

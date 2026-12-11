@@ -168,9 +168,10 @@ void drop_closing_vertex(std::vector<double> &xy) {
 
 // ---- XML (Reconstruct) ----
 
-xml_lite::element parse_xml(const std::string &who, const fs::path &path) {
+xml_lite::element parse_xml_text(const std::string &who, const fs::path &path,
+                                 const std::string &text) {
   try {
-    return xml_lite::parse(read_text(who, path));
+    return xml_lite::parse(text);
   } catch (const xml_lite::parse_error &e) {
     throw contour_file_error(who + ": '" + path.string() + "' is not XML (" + e.what() + ")");
   }
@@ -236,24 +237,74 @@ void parse_coefficients(const std::string &who, const char *name, const std::str
   }
 }
 
+// Whether `p` is a section file of the series whose stem is `stem` ("name."): name.<n>.
+bool section_number(const std::string &stem, const fs::path &p, int &n) {
+  const std::string name = p.filename().string();
+  if (name.size() <= stem.size() || name.compare(0, stem.size(), stem) != 0)
+    return false;
+  const std::string digits = name.substr(stem.size());
+  long long v = 0;
+  if (!all_digits(digits) || !param_detail::parse_integer(digits, v) || v > INT_MAX)
+    return false;
+  n = static_cast<int>(v);
+  return true;
+}
+
 // The section files of the series `ser` (dir/name.ser): dir/name.<n>, by n.
 std::map<int, fs::path> section_files(const fs::path &ser) {
   const std::string stem = ser.stem().string() + ".";
   std::map<int, fs::path> out;
   std::error_code ec;
   for (fs::directory_iterator it(dir_of(ser), ec), end; !ec && it != end; it.increment(ec)) {
-    const std::string name = it->path().filename().string();
-    if (name.size() <= stem.size() || name.compare(0, stem.size(), stem) != 0)
-      continue;
-    const std::string digits = name.substr(stem.size());
-    long long n = 0;
+    int n = 0;
     std::error_code fe;
-    if (all_digits(digits) && param_detail::parse_integer(digits, n) && n <= INT_MAX &&
-        it->is_regular_file(fe))
-      out[static_cast<int>(n)] = it->path();
+    if (section_number(stem, it->path(), n) && it->is_regular_file(fe))
+      out[n] = it->path();
   }
   return out;
 }
+
+// Where a reader's files come from: the file system, or files in memory by name (no file is
+// opened; a file the format names beside the main one is looked for among them, so an absolute
+// name finds nothing).
+class file_source {
+public:
+  file_source() = default;
+  explicit file_source(const contour_files_in_memory &files) : _files(&files) {}
+
+  xml_lite::element xml(const std::string &who, const fs::path &path) const {
+    return parse_xml_text(who, path, text(who, path));
+  }
+
+  std::string text(const std::string &who, const fs::path &path) const {
+    if (!_files)
+      return read_text(who, path);
+    const fs::path want = path.lexically_normal();
+    for (const auto &[name, bytes] : *_files)
+      if (fs::path(name).lexically_normal() == want)
+        return std::string(bytes);
+    throw contour_file_error(who + ": can't open '" + path.string() + "'");
+  }
+
+  // The section files of the series `ser`, as section_files finds them on disk.
+  std::map<int, fs::path> sections(const fs::path &ser) const {
+    if (!_files)
+      return section_files(ser);
+    const std::string stem = ser.stem().string() + ".";
+    const fs::path dir = dir_of(ser).lexically_normal();
+    std::map<int, fs::path> out;
+    for (const auto &kv : *_files) {
+      const fs::path f(kv.first);
+      int n = 0;
+      if (dir_of(f).lexically_normal() == dir && section_number(stem, f, n))
+        out[n] = f;
+    }
+    return out;
+  }
+
+private:
+  const contour_files_in_memory *_files = nullptr;
+};
 
 class reconstruct_io : public contour_file_io {
 public:
@@ -264,17 +315,27 @@ public:
 
   contour_stack read(app &, const std::string &filename,
                      const contour_read_params &p) const override {
+    return read_from(file_source(), filename, p);
+  }
+  bool can_read_from_memory() const override { return true; }
+  contour_stack read_from_memory(app &, const contour_files_in_memory &files,
+                                 const std::string &main,
+                                 const contour_read_params &p) const override {
+    return read_from(file_source(files), main, p);
+  }
+  contour_stack read_from(const file_source &src, const std::string &filename,
+                          const contour_read_params &p) const {
     const std::string who = "Reconstruct series '" + filename + "'";
     const fs::path ser(filename);
-    if (parse_xml(who, ser).name != "Series")
+    if (src.xml(who, ser).name != "Series")
       throw contour_file_error(who + ": not a Reconstruct series (no <Series> element)");
     contour_stack s;
     s.z_spacing = 0.05; // the legacy reader's thickness when a section gives none
     bool spaced = false;
-    for (const auto &kv : section_files(ser)) {
+    for (const auto &kv : src.sections(ser)) {
       if ((p.first >= 0 && kv.first < p.first) || (p.last >= 0 && kv.first > p.last))
         continue;
-      read_section(s, kv.first, kv.second, p, spaced);
+      read_section(src, s, kv.first, kv.second, p, spaced);
     }
     return s;
   }
@@ -325,10 +386,10 @@ public:
   }
 
 private:
-  static void read_section(contour_stack &s, int n, const fs::path &path,
+  static void read_section(const file_source &src, contour_stack &s, int n, const fs::path &path,
                            const contour_read_params &p, bool &spaced) {
     const std::string who = "Reconstruct section '" + path.string() + "'";
-    const xml_lite::element section = parse_xml(who, path);
+    const xml_lite::element section = src.xml(who, path);
     if (section.name != "Section")
       throw contour_file_error(who + ": no <Section> element");
     contour_slice &slice = s.slices[n]; // a section with no traces is still a slice
@@ -405,9 +466,19 @@ public:
 
   contour_stack read(app &, const std::string &filename,
                      const contour_read_params &p) const override {
+    return read_from(file_source(), filename, p);
+  }
+  bool can_read_from_memory() const override { return true; }
+  contour_stack read_from_memory(app &, const contour_files_in_memory &files,
+                                 const std::string &main,
+                                 const contour_read_params &p) const override {
+    return read_from(file_source(files), main, p);
+  }
+  contour_stack read_from(const file_source &src, const std::string &filename,
+                          const contour_read_params &p) const {
     const std::string who = "Tiling configuration '" + filename + "'";
     const fs::path cfg(filename);
-    std::string text = read_text(who, cfg);
+    std::string text = src.text(who, cfg);
     // Everything after # to the end of a line is a comment.
     std::string clean;
     bool comment = false;
@@ -489,7 +560,7 @@ public:
         continue;
       const fs::path file(pre.string() + std::to_string(n) + suffix);
       const std::string fwho = who + ", slice '" + file.string() + "'";
-      token_reader in(fwho, read_text(fwho, file));
+      token_reader in(fwho, src.text(fwho, file));
       contour_slice &slice = s.slices[n];
       bool have_z = false;
       double z0 = 0.0;
@@ -619,8 +690,18 @@ public:
 
   contour_stack read(app &, const std::string &filename,
                      const contour_read_params &p) const override {
+    return read_from(file_source(), filename, p);
+  }
+  bool can_read_from_memory() const override { return true; }
+  contour_stack read_from_memory(app &, const contour_files_in_memory &files,
+                                 const std::string &main,
+                                 const contour_read_params &p) const override {
+    return read_from(file_source(files), main, p);
+  }
+  contour_stack read_from(const file_source &src, const std::string &filename,
+                          const contour_read_params &p) const {
     const std::string who = "ctr2suf contours '" + filename + "'";
-    token_reader in(who, read_text(who, fs::path(filename)));
+    token_reader in(who, src.text(who, fs::path(filename)));
     const long long planes = in.integer("the number of planes");
     if (planes < 0)
       throw contour_file_error(who + ": " + std::to_string(planes) + " planes");
@@ -859,9 +940,19 @@ public:
   bool can_write() const override { return true; }
 
   contour_stack read(app &, const std::string &filename,
-                     const contour_read_params &) const override {
+                     const contour_read_params &p) const override {
+    return read_from(file_source(), filename, p);
+  }
+  bool can_read_from_memory() const override { return true; }
+  contour_stack read_from_memory(app &, const contour_files_in_memory &files,
+                                 const std::string &main,
+                                 const contour_read_params &p) const override {
+    return read_from(file_source(files), main, p);
+  }
+  contour_stack read_from(const file_source &src, const std::string &filename,
+                          const contour_read_params &) const {
     const std::string who = "libcvc contours '" + filename + "'";
-    std::istringstream in(read_text(who, fs::path(filename)));
+    std::istringstream in(src.text(who, fs::path(filename)));
     pt::ptree root;
     try {
       pt::read_json(in, root);

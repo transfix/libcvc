@@ -15044,3 +15044,170 @@ TEST(AriadneWorldTrace, AHostsRunReplaysTickForTickAndAChangeDiverges) {
     EXPECT_THROW(replay_world_trace(fresh, rec.trace()), std::runtime_error);
   }
 }
+
+// OW7j (b): a world trace's replay that seeks. It keeps a keyframe every 10 navigator ticks as it
+// plays. A seek back with nothing spawned or despawned since the keyframe puts the world back in
+// place; one across a spawn loads the document again and makes the same bodies before putting the
+// keyframe back. From either, the world steps on as the run did: the hashes the trace holds match
+// again, through to the end, and the world at a check's tick has that check's hash. A world that
+// is not anchored can't be kept, and vehicles saved with other entities are not put back.
+TEST(AriadneWorldTrace, ASeekBackTakesUpAKeyframeAndPlaysOnAsTheRunDid) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n"
+                                "world:\n"
+                                "  vehicles:\n"
+                                "    archetypes:\n"
+                                "      humvee: { plant: kinematic, vehicle: humvee, "
+                                "controllers: [nav@1, none] }\n"
+                                "    start:\n"
+                                "      - { archetype: humvee, at: [-30, -20], heading: 0 }\n") +
+                    kGymSquare;
+  doc.replace(doc.find("  physics: {}"), 0, "  clock: { paused: true }\n");
+  const fs::path path = write_doc("world_seek", doc);
+  const auto tick = [](AppRuntime &art, int n = 1) {
+    for (int i = 0; i < n; ++i) {
+      art.step_world(cvc::kSimTickQuanta);
+      art.drain();
+    }
+  };
+  cvc::input_trace_recorder::options quiet;
+  quiet.watch.clear();
+  quiet.ignore.clear();
+
+  // The run: a kinematic and a Jolt Humvee spawned at the start, a third spawned at nav tick 30 and
+  // the first of them despawned at nav tick 50; a check every 5 nav ticks.
+  cvc::input_trace trace;
+  std::uint64_t spawned_at = 0, despawned_at = 0;
+  {
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.load(path.string());
+    ASSERT_NE(art.scene_world(), nullptr);
+    EXPECT_THROW(art.scene_world()->save_state(), std::runtime_error) << "not anchored yet";
+    art.drain();
+    WorldVehicles *v = art.scene_world()->vehicles();
+    ASSERT_NE(v, nullptr);
+    cvc::input_trace_recorder rec(app, app.world_clock(), quiet);
+    const cvc::input_trace_header h = world_trace_header(art);
+    rec.start(h);
+    const auto check = [&] { rec.check(world_state_hash(*art.scene_world())); };
+    entity_spec s;
+    s.archetype = "humvee";
+    s.controller = "nav@1";
+    s.plant = "kinematic";
+    s.placed = true;
+    s.x = -30.0;
+    s.y = 10.0;
+    s.yaw = 0.0;
+    std::string why;
+    const std::uint64_t a = trace_spawn(*v, &rec, s, &why);
+    ASSERT_NE(a, 0u) << why;
+    s.plant = "jolt";
+    s.y = 30.0;
+    const std::uint64_t j = trace_spawn(*v, &rec, s, &why);
+    ASSERT_NE(j, 0u) << why;
+    EXPECT_TRUE(trace_set_goal(*v, &rec, h.agents[0].id, 30.0, -20.0));
+    EXPECT_TRUE(trace_set_goal(*v, &rec, a, 30.0, 10.0));
+    entity_intent ahead;
+    ahead.command = entity_intent::mode::replace;
+    ahead.accel = 2.0;
+    EXPECT_TRUE(trace_set_intent(*v, &rec, j, ahead));
+    for (int i = 0; i < 6; ++i) {
+      tick(art, 5);
+      check();
+    }
+    spawned_at = app.world_clock().tick();
+    s.plant = "kinematic";
+    s.x = 20.0;
+    s.y = -10.0;
+    s.yaw = 3.14159;
+    const std::uint64_t late = trace_spawn(*v, &rec, s, &why);
+    ASSERT_NE(late, 0u) << why;
+    EXPECT_TRUE(trace_set_goal(*v, &rec, late, -30.0, -10.0));
+    for (int i = 0; i < 4; ++i) {
+      tick(art, 5);
+      check();
+    }
+    despawned_at = app.world_clock().tick();
+    EXPECT_TRUE(trace_despawn(*v, &rec, a));
+    EXPECT_TRUE(trace_clear_intent(*v, &rec, j));
+    for (int i = 0; i < 6; ++i) {
+      tick(art, 5);
+      check();
+    }
+    rec.finish(world_state_hash(*art.scene_world()));
+    trace = rec.trace();
+  }
+  ASSERT_TRUE(trace.end.present);
+  // The hash the trace holds for a tick, "" none.
+  const auto held = [&](std::uint64_t at) {
+    for (const cvc::input_trace_record &r : trace.records)
+      if (r.type == cvc::input_trace_record::kind::check && r.tick == at)
+        return r.hash;
+    return std::string();
+  };
+  const std::uint64_t nav = cvc::kSimTickQuanta;
+
+  cvc::app app;
+  world_replay play(app, trace, {}, 10 * nav);
+  EXPECT_EQ(play.tick(), play.start_tick());
+  EXPECT_EQ(play.loads(), 1u);
+  play.run();
+  world_replay_result r = play.result();
+  EXPECT_TRUE(r.matched) << describe(r);
+  EXPECT_EQ(r.hash, trace.end.hash);
+  EXPECT_EQ(play.quanta_played(), trace.end.tick);
+  EXPECT_GE(play.keyframes(), 9u) << "one each 10 nav ticks, the start's among them";
+
+  // Back past the despawn, after it: taken up in place, then played on to the end.
+  const std::uint64_t after = despawned_at + 10 * nav; // a check's tick, after a keyframe's
+  ASSERT_FALSE(held(after).empty());
+  std::uint64_t before = play.quanta_played();
+  play.seek(after);
+  EXPECT_EQ(play.tick(), after);
+  EXPECT_EQ(play.restored_in_place(), 1u);
+  EXPECT_EQ(play.loads(), 1u);
+  EXPECT_LT(play.quanta_played() - before, 10 * nav) << "from a keyframe, not from the start";
+  EXPECT_EQ(world_state_hash(play.world()), held(after));
+  play.run();
+  r = play.result();
+  EXPECT_TRUE(r.matched) << "on from a keyframe in place: " << describe(r);
+  EXPECT_EQ(r.hash, trace.end.hash);
+
+  // Back across the spawn and the despawn: the document again, the events before the keyframe, and
+  // the keyframe put back on it.
+  const std::uint64_t mid = spawned_at - 5 * nav; // a check's tick, before the spawn
+  ASSERT_FALSE(held(mid).empty());
+  before = play.quanta_played();
+  play.seek(mid);
+  EXPECT_EQ(play.tick(), mid);
+  EXPECT_EQ(play.loads(), 2u) << "loaded again: the entities differ from the keyframe's on";
+  EXPECT_EQ(play.restored_in_place(), 1u);
+  EXPECT_LT(play.quanta_played() - before, 10 * nav);
+  EXPECT_EQ(world_state_hash(play.world()), held(mid));
+  play.run();
+  r = play.result();
+  EXPECT_TRUE(r.matched) << "on from a keyframe on the document loaded again: " << describe(r);
+  EXPECT_EQ(r.hash, trace.end.hash);
+
+  // To the start and forward again by seeks.
+  play.seek(0);
+  EXPECT_EQ(play.tick(), play.start_tick());
+  play.seek(spawned_at + 5 * nav);
+  EXPECT_EQ(world_state_hash(play.world()), held(spawned_at + 5 * nav));
+  play.run();
+  EXPECT_TRUE(play.result().matched) << describe(play.result());
+
+  // Vehicles saved with other entities are not put back: the end's (two Humvees and the late
+  // one) on the document as it loads (one).
+  const WorldVehicles::saved_state at_end = play.world().vehicles()->save_state();
+  EXPECT_EQ(at_end.size(), 3u);
+  cvc::app other;
+  AppRuntime fresh(other, "");
+  fresh.load(path.string());
+  fresh.drain();
+  ASSERT_NE(fresh.scene_world(), nullptr);
+  EXPECT_THROW(fresh.scene_world()->vehicles()->restore_state(at_end), std::runtime_error);
+}
