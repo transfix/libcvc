@@ -2616,6 +2616,16 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     status (it was not, so clients kept the old pick), and a relay holon built again (a new rate)
     gives a granted person pick again (a vehicle's is left as it was).
   - The relay runs MuJoCo only for the robots there are: a room of people pays nothing for it.
+  - **Older peers.** A client from before the pick takes these rules as they are (it checks no
+    kernel it is sent), and its own avatar is the room's person as before. It draws everyone as
+    the room's person, the G1 as a box where the relay has it (its protobuf skips the joint
+    field). Its Body picker lists the G1 too: picked, the relay makes it a robot, which every
+    client of this build draws as one, while the older client predicts the person at the person's
+    walk speed and is pulled back onto its robot at each pose: at most 0.10 m off it at 50 ms
+    (a client of this build: 0.06 m; `AnOlderClientThatPicksTheG1IsPulledOntoItsRobot`).
+    A client of this build on an older relay is a gap: that relay says a person pick is granted
+    but keeps the room's person, so the client would predict a body the relay does not run. A
+    deploy gives these rules only to a relay of this build.
 - **State.** Each robot is one object, `holon::walker(pid)`, with `save()`, `restore()` and
   `digest()`, which OW7j's world snapshots can take; world traces do not record participants in
   v1. Two server holons given the same inputs end on the same robot digest and box, bit for bit.
@@ -2691,10 +2701,14 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     at its feet), `AParticipantPicksTheG1AmongPeople` (a server holon: the picker a robot where
     it stood, the person beside it a box: in 2 s the person walks 1.96 m at 1 m/s asked, the G1
     0.82 m at 0.5 m/s), `AClientTakesItsPickAsTheServerRuled`,
+    `AnOlderClientThatPicksTheG1IsPulledOntoItsRobot` (a client that never takes the ruling, as
+    one from before the pick: at most 0.10 m off its robot at 50 ms, this build's 0.06 m),
     `HolonSyncTest.APickedPersonIsItsBodyOnTheRelayAndEachClient` (through the room tree to two
     clients, a relay holon built again, the first again) and
-    `RoomRelayLoopbackTest.AClientPicksTheG1AmongPeople` (over gRPC and WebSocket: the picker's
-    G1 walks, every client has its joints and no one else's).
+    `RoomRelayLoopbackTest.AClientPicksTheG1AmongPeople` (over gRPC and WebSocket, with a reader
+    that skips the joint field as an older client does: the picker's G1 walks 1.78 m in 3 s,
+    every client has its joints and no one else's but that reader, which draws the box, and
+    every client shows every avatar within 0.10 m of the relay).
   - `AG1StandsOnTheFloorItIsPlacedOn` (a slab at z = 1.5), `AG1WalksOnTheRoomsTerrain` (a 1 in
     25 slope in the room's statics: 2.95 m up it in 6 s, its feet on the terrain),
     `AWallStopsAG1` (4.97 m in 8 s in the open, stopped at 1.79 m by a wall at 2 m) and

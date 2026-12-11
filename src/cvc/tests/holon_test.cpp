@@ -38,6 +38,7 @@
 #include <cvc/physics/types.h>
 #include <cvc/physics/world.h>
 #include <cvc/volume/volume.h> // a lake for the boat
+#include <deque>
 #include <gtest/gtest.h>
 #include <limits>
 #include <optional>
@@ -3341,6 +3342,78 @@ TEST(HolonHumanoidTest, AClientTakesItsPickAsTheServerRuled) {
   EXPECT_DOUBLE_EQ(client.avatar_body_of("A").height, client.body().height) << "the person again";
   holon server(holon_role::server, people_and_g1_config());
   EXPECT_FALSE(server.take_archetype("A", "g1")) << "a server rules; it does not take";
+}
+
+// A client from before the per-person pick (it takes the rules, humanoid@1 and all, but never the
+// relay's ruling) whose participant picks the G1 in its Body picker: the relay makes it a robot,
+// and the client, predicting the person at the person's walk speed, is pulled back onto its robot
+// at each authoritative pose. It runs ahead of its robot by a few centimetres and no further; a
+// client of this build, which takes the ruling, predicts at the G1's walk speed.
+TEST(HolonHumanoidTest, AnOlderClientThatPicksTheG1IsPulledOntoItsRobot) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  holon server(holon_role::server, people_and_g1_config());
+  holon older(holon_role::client, people_and_g1_config());
+  holon newer(holon_role::client, people_and_g1_config());
+  if (!server.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  for (holon *h : {&server, &older, &newer})
+    h->set_statics(room_statics(), 1);
+  server.add_participant("O", false, at(4.0, 0.0));
+  server.add_participant("N", false, at(-4.0, 0.0));
+  older.add_participant("O", true, at(4.0, 0.0));
+  older.add_participant("N", false, at(-4.0, 0.0));
+  newer.add_participant("N", true, at(-4.0, 0.0));
+  newer.add_participant("O", false, at(4.0, 0.0));
+  std::string why;
+  ASSERT_TRUE(server.set_archetype("O", "g1", &why)) << why;
+  ASSERT_TRUE(server.set_archetype("N", "g1", &why)) << why;
+  ASSERT_TRUE(newer.take_archetype("N", "g1"));
+  ASSERT_TRUE(newer.take_archetype("O", "g1"));
+  EXPECT_DOUBLE_EQ(older.avatar_body_of("O").height, older.body().height)
+      << "to the older client it is the room's person, a box";
+  // Each walks east at its walk keys' speed: the person's for the older client, the G1's for this
+  // build's. Each client gets its own avatar's authoritative pose 50 ms late (6 ticks).
+  const double dt = server.clock().fixed_dt();
+  const avatar_intent o_walk = toward(older.controller_of("O").param("walk_speed", 2.0), 0.0, 0.0);
+  const avatar_intent n_walk = toward(newer.controller_of("N").param("walk_speed", 2.0), 0.0, 0.0);
+  constexpr std::size_t kLate = 6;
+  std::deque<std::pair<std::uint64_t, std::pair<body_state, body_state>>> sent;
+  double o_ahead = 0.0, n_ahead = 0.0, o_mid = 0.0, o_late = 0.0;
+  for (int tick = 1; tick <= 360; ++tick) { // 3 s
+    server.set_intent("O", o_walk);
+    server.set_intent("N", n_walk);
+    older.set_intent("O", o_walk);
+    newer.set_intent("N", n_walk);
+    server.advance(dt);
+    older.advance(dt);
+    newer.advance(dt);
+    sent.push_back({server.tick(), {server.state("O"), server.state("N")}});
+    if (sent.size() > kLate) {
+      older.apply_authoritative("O", sent.front().second.first, sent.front().first);
+      newer.apply_authoritative("N", sent.front().second.second, sent.front().first);
+      sent.pop_front();
+    }
+    if (tick < 120) // the first second: both start from rest
+      continue;
+    const auto off = [](const body_state &a, const body_state &b) {
+      return std::hypot(a.position.x - b.position.x, a.position.y - b.position.y);
+    };
+    o_ahead = std::max(o_ahead, off(older.state("O"), server.state("O")));
+    n_ahead = std::max(n_ahead, off(newer.state("N"), server.state("N")));
+    double &o_part = tick <= 240 ? o_mid : o_late;
+    o_part = std::max(o_part, off(older.state("O"), server.state("O")));
+  }
+  const double o_walked = server.state("O").position.x - 4.0;
+  std::printf("humanoid: an older client's G1, 3 s at 50 ms: the robot walked %.3f m, the client "
+              "at most %.3f m off it (this build's: %.3f m)\n",
+              o_walked, o_ahead, n_ahead);
+  ASSERT_NE(server.walker("O"), nullptr) << "the relay runs the older client's G1";
+  EXPECT_FALSE(server.walker("O")->fallen());
+  EXPECT_GT(o_walked, 1.0) << "its robot walks";
+  EXPECT_LT(o_ahead, 0.5) << "the older client stays on its robot";
+  EXPECT_LT(o_late, o_mid + 0.1) << "and does not drift further off it";
+  EXPECT_LT(n_ahead, 0.5);
 }
 
 // The G1 drawn as boxes: always the same 30 (23 links, 7 blocks), standing on its feet with its

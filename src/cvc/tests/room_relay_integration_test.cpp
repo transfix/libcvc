@@ -754,8 +754,14 @@ public:
         std::lock_guard<std::mutex> lk(_snap_mu);
         got.swap(_snaps);
       }
-      for (const cvc::pose_snapshot &snap : got)
+      for (cvc::pose_snapshot &snap : got) {
+        if (skip_joints) {
+          for (cvc::pose_entry &e : snap.entries)
+            e.joints.clear();
+          snap.carries &= ~cvc::pose_snapshot::kCarriesJoints;
+        }
         cvc::ariadne::apply_pose_snapshot(h, _decoder, snap, &entities);
+      }
       entities.pump(app, kRoom);
     }
     cvc::ariadne::client_pump(h, app, kRoom, pid);
@@ -810,6 +816,9 @@ public:
   // Apply the relay's pose snapshots each frame, with the room's entities played out (as arigl
   // does). Set before connect().
   bool stream = false;
+  // Read the snapshots as a client from before the joint block does: its protobuf skips the field
+  // (PoseEntry.joints), so its entries have none and nothing says the relay sends them.
+  bool skip_joints = false;
   cvc::ariadne::entity_playout entities;
   std::string token;  // the room token its connection presents ("" = none)
   std::string device; // the device id its Hello carries ("" = none)
@@ -3049,7 +3058,9 @@ TEST(RoomRelayLoopbackTest, AClientWalksItsG1AndGetsItsJointsOnTheStream) {
 // The G1 as a per-person pick (section 18.12): the room's rules offer the person first and the G1
 // beside it, as the Body picker lists them. One client picks the G1 (request_archetype, the
 // picker's ask); the relay makes it a robot where it stands and leaves the others people, and every
-// client draws it from the joints in its stream and its peers' persons without any.
+// client draws it from the joints in its stream and its peers' persons without any, each where the
+// relay has it. A reader that skips the joint field, as a client from before the block does, sees
+// the robot walk where the relay has it, with no joints: it draws the box.
 TEST(RoomRelayLoopbackTest, AClientPicksTheG1AmongPeople) {
   if (!cvc::ariadne::AppRuntime::have_yaml())
     GTEST_SKIP() << "built without yaml-cpp";
@@ -3079,6 +3090,10 @@ TEST(RoomRelayLoopbackTest, AClientPicksTheG1AmongPeople) {
   if (own.size() < 2) // a peer on the same transport, when the build has one
     own.push_back(std::make_unique<test_client>("P", own.front()->kind));
   own.back()->stream = true;
+  own.push_back(std::make_unique<test_client>("O", own.back()->kind)); // the older reader
+  own.back()->stream = true;
+  own.back()->skip_joints = true;
+  const test_client &older = *own.back();
   const std::vector<test_client *> cs = ptrs(own);
   ASSERT_NO_FATAL_FAILURE(bring_up(r, cs));
   run_room(r, cs, 1.0);
@@ -3109,15 +3124,29 @@ TEST(RoomRelayLoopbackTest, AClientPicksTheG1AmongPeople) {
   const double walked = r.position(picker.pid).x - start[picker.pid].x;
   std::printf("relay: the picked G1 walked %.3f m in 3 s at 0.6 m/s asked\n", walked);
   EXPECT_GT(walked, 0.9) << "the G1 walked " << walked << " m";
+  double off_most = 0.0;
   for (const test_client *viewer : cs)
     for (const test_client *c : cs) {
       cvc::ariadne::humanoid_pose seen;
       const bool has = viewer->h.humanoid_pose(c->pid, seen);
-      if (c == &picker) {
+      if (c == &picker && viewer != &older) {
         EXPECT_TRUE(has) << viewer->pid << " has the G1's joints from its stream";
         EXPECT_EQ(seen.joints.size(), 29u);
+      } else if (c == &picker) {
+        EXPECT_FALSE(has) << "the older reader has no joints: it draws the G1 as a box";
       } else {
         EXPECT_FALSE(has) << viewer->pid << ": " << c->pid << " is a person, with no joints";
+        EXPECT_DOUBLE_EQ(viewer->h.avatar_body_of(c->pid).height, viewer->h.body().height)
+            << viewer->pid << " draws " << c->pid << " as the room's person";
       }
+      // Where it shows each avatar: its own predicted, a peer played out a little behind the relay.
+      const cvc::physics::vec3 shown =
+          c == viewer ? viewer->h.state(c->pid).position : viewer->h.display_pose(c->pid).position;
+      const cvc::physics::vec3 there = r.position(c->pid);
+      const double off = std::hypot(shown.x - there.x, shown.y - there.y);
+      off_most = std::max(off_most, off);
+      EXPECT_LT(off, 0.5) << viewer->pid << " shows " << c->pid << " " << off
+                          << " m from the relay";
     }
+  std::printf("relay: every client shows every avatar within %.3f m of the relay\n", off_most);
 }
