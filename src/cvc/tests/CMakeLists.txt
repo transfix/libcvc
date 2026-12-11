@@ -3200,6 +3200,9 @@ if(TARGET room_relay_integration_test)
       GTest::gtest_main
   )
   target_compile_features(room_relay_integration_test PRIVATE cxx_std_17)
+  # humanoid@1's G1 over the wire, when it has MuJoCo (skipped without).
+  target_compile_definitions(room_relay_integration_test
+    PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
   list(APPEND TEST_TARGETS room_relay_integration_test)
 endif()
 

@@ -45,6 +45,7 @@
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_join, room_leave, room_participant_path
 #include <cvc/ariadne/conference/room_net.h>        // room_device_tag, the device leaf
 #include <cvc/ariadne/conference/room_pose_relay.h> // the pose stream (with the entities)
+#include <cvc/ariadne/conference/room_rules.h>      // write_room_rules: a world's rules
 #include <cvc/ariadne/conference/room_scene.h>      // seed_default_scene, seed_large_demo_scene
 #include <cvc/ariadne/conference/room_write_gate.h> // bound writes
 #include <cvc/ariadne/holon.h>
@@ -61,6 +62,7 @@
 #include <cvc/media/media_rungs.h>
 #include <cvc/physics/backend.h> // backend_available
 #include <cvc/physics/body.h>
+#include <cvc/physics/g1_walker.h> // humanoid@1's G1
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_device_key.h>
@@ -2951,4 +2953,88 @@ TEST(RoomRelayLoopbackTest, ChurnSmoke) {
     return true;
   };
   EXPECT_TRUE(run_room(r, cs, 3.0, {}, converged)) << "every pose converges after the churn";
+}
+
+// humanoid@1 over the wire (ARIADNE_WORLDS.md section 18.12): the room's rules make every avatar a
+// G1 (as arisrv writes a --doc world's: write_room_rules), which the relay's server holon runs on
+// the default room's floor; a client on each transport walks its own
+// G1 and gets its joint blocks, and its peer's, in its pose stream (PoseEntry.joints), and the
+// relay's room tree carries none. The relay finds the robot's model as a host does
+// (CVC_MUJOCO_MENAGERIE here; arisrv --mujoco-menagerie or beside the program in a deployment).
+TEST(RoomRelayLoopbackTest, AClientWalksItsG1AndGetsItsJointsOnTheStream) {
+  if (!cvc::ariadne::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  if (!cvc::physics::backend_available(cvc::physics::backend::jolt))
+    GTEST_SKIP() << "no Jolt in this build";
+  if (!cvc::physics::g1_walker::available() || std::string(CVC_MUJOCO_MENAGERIE_DIR).empty())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  struct menagerie_env { // CVC_MUJOCO_MENAGERIE for the test, put back as it was
+    std::string was;
+    bool had = false;
+    menagerie_env() {
+      if (const char *e = std::getenv("CVC_MUJOCO_MENAGERIE")) {
+        was = e;
+        had = true;
+      }
+      set(CVC_MUJOCO_MENAGERIE_DIR);
+    }
+    ~menagerie_env() { set(had ? was.c_str() : nullptr); }
+    static void set(const char *v) {
+#ifdef _WIN32
+      _putenv_s("CVC_MUJOCO_MENAGERIE", v ? v : "");
+#else
+      if (v)
+        setenv("CVC_MUJOCO_MENAGERIE", v, 1);
+      else
+        unsetenv("CVC_MUJOCO_MENAGERIE");
+#endif
+    }
+  } menagerie;
+  relay_options o;
+  o.pose_stream = true;
+  test_relay r(o);
+  ASSERT_FALSE(HasFailure());
+  cvc::ariadne::world_rules rules = cvc::ariadne::default_world_rules();
+  rules.controllers.push_back(cvc::ariadne::avatar_controller{
+      "humanoid@1", "humanoid", 1, {{"max_vx", 1.0}, {"walk_speed", 0.8}}});
+  rules.archetypes[0].id = "g1";
+  rules.archetypes[0].controllers = {"humanoid@1"};
+  rules.archetypes[0].body = cvc::ariadne::avatar_body{35.0, 0.45, 1.32};
+  ra::write_room_rules(r.app, kRoom, rules);
+  client_list own;
+  for (const link_kind kind : link_kinds()) {
+    own.push_back(std::make_unique<test_client>(kind == link_kind::ws ? "W" : "G", kind));
+    own.back()->stream = true;
+  }
+  if (own.size() < 2) // a peer on the same transport, when the build has one
+    own.push_back(std::make_unique<test_client>("P", own.front()->kind));
+  own.back()->stream = true;
+  const std::vector<test_client *> cs = ptrs(own);
+  ASSERT_NO_FATAL_FAILURE(bring_up(r, cs));
+  run_room(r, cs, 1.0);
+  for (const test_client *c : cs)
+    ASSERT_NE(r.server.walker(c->pid), nullptr) << c->pid << ": the world's rules made it a G1";
+  std::map<std::string, cvc::physics::vec3> start;
+  for (test_client *c : cs) {
+    cvc::ariadne::avatar_intent walk;
+    walk.move = {0.6, 0.0, 0.0};
+    cvc::ariadne::write_intent(c->app, kRoom, c->pid, walk);
+    start[c->pid] = r.position(c->pid);
+  }
+  run_room(r, cs, 4.0);
+  for (test_client *c : cs) {
+    const double walked = r.position(c->pid).x - start[c->pid].x;
+    EXPECT_GT(walked, 1.2) << c->pid << " walked its G1 " << walked << " m";
+    cvc::ariadne::humanoid_pose there;
+    ASSERT_TRUE(r.server.humanoid_pose(c->pid, there));
+    for (const test_client *viewer : cs) {
+      cvc::ariadne::humanoid_pose seen;
+      ASSERT_TRUE(viewer->h.humanoid_pose(c->pid, seen))
+          << viewer->pid << " has " << c->pid << "'s joints from its stream";
+      EXPECT_EQ(seen.joints.size(), 29u);
+      EXPECT_LE(there.tick - seen.tick, 60u) << viewer->pid << " sees " << c->pid << " fresh";
+    }
+    EXPECT_EQ(r.app.root().findDescendant(participants_prefix() + c->pid + ".joints"), nullptr)
+        << "the relay's tree carries no joint block";
+  }
 }

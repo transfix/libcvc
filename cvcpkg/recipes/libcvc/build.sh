@@ -100,6 +100,13 @@ if [[ -n "${CVC_DEPS_PREFIX:-}" ]]; then
   CMAKE_ARGS+=("-DCMAKE_PREFIX_PATH=$CVC_DEPS_PREFIX")
 fi
 
+# MuJoCo (the recipe's linux runtime dependency): cvc::physics::mujoco_robot and humanoid@1's G1.
+# On whenever the deps prefix has it, since CVC_WITH_MUJOCO fails a configure that asks for it
+# without the package.
+if [[ -n "${CVC_DEPS_PREFIX:-}" && -d "$CVC_DEPS_PREFIX/lib/cmake/mujoco" ]]; then
+  CMAKE_ARGS+=("-DCVC_WITH_MUJOCO=ON")
+fi
+
 # macOS: nothing from Homebrew. GitHub's macOS images ship it (/usr/local on Intel, /opt/homebrew
 # on arm64), and a CMake search there once compiled libcvc against Homebrew's turbojpeg.h 3.2
 # instead of the deps prefix's 3.1, so every Intel row of 3.7.1 failed to link

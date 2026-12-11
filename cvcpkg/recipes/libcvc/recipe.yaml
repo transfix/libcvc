@@ -385,6 +385,14 @@ depends:
     # these platforms (macOS: arm64 only so far, like the rest of this list).
     - name: joltphysics
       platforms: [linux, macos, freebsd, netbsd, windows, openbsd, haiku, wasm-mt]
+    # MuJoCo 4 (Apache-2.0), behind cvc::physics::mujoco_robot and the humanoid@1 avatar kernel
+    # (cvc::physics::g1_walker; docs/roadmap/ARIADNE_WORLDS.md section 18.12). A shared cvc links
+    # MuJoCo's shared library PRIVATE, so it is a runtime dependency, and the relay built against
+    # this SDK (the arisrv recipe) runs humanoid@1's G1 rather than walking its avatars as boxes.
+    # Linux only so far, the relay's platform; without the package build.sh leaves CVC_WITH_MUJOCO
+    # off. The robot's model is data the host installs beside it (mujoco-menagerie).
+    - name: mujoco
+      platforms: [linux]
     # Reentrant Qhull (libqhull_r), the VolumeRover ports' 3D Delaunay in place of CGAL's GPL
     # triangulations (docs/roadmap/VOLROVER-LIBRARY-PORTS-ROADMAP.md §1.2). A shared cvc links
     # the shared libqhull_r PRIVATE, so it is a runtime dependency; without the package
