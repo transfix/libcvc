@@ -1132,7 +1132,11 @@
             {"$ref": "#/$defs/string"},
             {
               "type": "object",
-              "properties": {"src": {"$ref": "#/$defs/string"}, "fit": {"$ref": "#/$defs/main_window_fit"}},
+              "properties": {
+                "src": {"$ref": "#/$defs/string"},
+                "fit": {"$ref": "#/$defs/main_window_fit"},
+                "auth": {"$ref": "#/$defs/string", "description": "The credential an http(s) src is fetched with, as image:'s auth: (docs/roadmap/ARIADNE_SHELL_SH18b.md 9.2)."}
+              },
               "patternProperties": {"^x-": true},
               "additionalProperties": false
             }
@@ -1146,6 +1150,7 @@
               "properties": {
                 "src": {"$ref": "#/$defs/string"},
                 "fit": {"$ref": "#/$defs/main_window_fit"},
+                "auth": {"$ref": "#/$defs/string", "description": "The credential an http(s) src is fetched with, as video:'s auth:."},
                 "loop": {"$ref": "#/$defs/flag"},
                 "muted": {"$ref": "#/$defs/flag"}
               },

@@ -274,7 +274,8 @@ public:
   // std::runtime_error on a fatal load (min_libcvc gate, parse error, no yaml support), and
   // document_args_error when its arguments do not match its args: block or ask for --help. It
   // decides where the document's programs run (Runtime::isolated_group). Host thread, outside a
-  // pump.
+  // pump. `path` may be a document's cvc:// URI (cvc://components/shell.ari): the file the
+  // component search list finds is loaded, as if named by its path.
   std::vector<std::string> load(const std::string &path);
 
   // Whether the last load()ed document declares an args: block.
