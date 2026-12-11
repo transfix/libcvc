@@ -881,6 +881,19 @@ void input_trace_player::rewind() {
   _verified_tick = ~std::uint64_t(0);
 }
 
+void input_trace_player::reposition(std::uint64_t tick) {
+  if (tick < _trace.header.start_tick || tick > last_tick())
+    throw std::logic_error("input_trace_player::reposition: tick " + std::to_string(tick) +
+                           " is outside the trace's ticks");
+  _clock.set_mode(world_clock::mode::replay);
+  _clock.seek_tick(tick);
+  const auto it =
+      std::lower_bound(_trace.records.begin(), _trace.records.end(), tick,
+                       [](const input_trace_record &r, std::uint64_t t) { return r.tick < t; });
+  _next = static_cast<std::size_t>(it - _trace.records.begin());
+  _verified_tick = ~std::uint64_t(0);
+}
+
 std::vector<input_trace_record> input_trace_player::apply_due() {
   std::vector<input_trace_record> events;
   const std::uint64_t now = _clock.tick();

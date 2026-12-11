@@ -824,18 +824,12 @@ WorldEntities *world_entities(std::shared_ptr<cvc::app> app, PyObject *runtime) 
 // hash, expected, compared, agreed, diverged, first_divergence, notes, report and, with
 // keep_poses, pose_ticks and poses (a list, per quantum, of (n, 5) float64 arrays: id, x, y, yaw,
 // speed).
-PyObject *world_trace_replay(std::shared_ptr<cvc::app> app, const cvc::input_trace &trace,
-                             const std::string &document = "", bool check_document = true,
-                             PyObject *policy_files = nullptr, bool keep_poses = false) {
-  if (!app)
-    throw std::invalid_argument("world_trace_replay: app is None");
-  cvc::ariadne::world_replay_options o;
-  o.document = document;
-  o.check_document = check_document;
-  o.keep_poses = keep_poses;
+// {entity id: .cvcnav path} into `out`; `who` names the call in the error.
+void policy_files_of(PyObject *policy_files, const char *who,
+                     std::map<std::uint64_t, std::string> &out) {
   if (policy_files && policy_files != Py_None) {
     if (!PyDict_Check(policy_files))
-      throw std::invalid_argument("world_trace_replay: policy_files must be {id: path}");
+      throw std::invalid_argument(std::string(who) + ": policy_files must be {id: path}");
     PyObject *k = nullptr, *v = nullptr;
     Py_ssize_t pos = 0;
     while (PyDict_Next(policy_files, &pos, &k, &v)) {
@@ -843,24 +837,15 @@ PyObject *world_trace_replay(std::shared_ptr<cvc::app> app, const cvc::input_tra
       const char *s = PyUnicode_AsUTF8(v);
       if (PyErr_Occurred() || !s) {
         PyErr_Clear();
-        throw std::invalid_argument("world_trace_replay: policy_files must be {id: path}");
+        throw std::invalid_argument(std::string(who) + ": policy_files must be {id: path}");
       }
-      o.policy_files[id] = s;
+      out[id] = s;
     }
   }
-  cvc::ariadne::world_replay_result r;
-  std::string err;
-  Py_BEGIN_ALLOW_THREADS
-  try {
-    r = cvc::ariadne::replay_world_trace(*app, trace, o);
-  } catch (const std::exception &e) {
-    err = e.what();
-    if (err.empty())
-      err = "world_trace_replay failed";
-  }
-  Py_END_ALLOW_THREADS
-  if (!err.empty())
-    throw std::runtime_error(err);
+}
+
+// A world replay's result as a dict (world_trace_replay's, WorldReplay.result's).
+PyObject *replay_result_dict(const cvc::ariadne::world_replay_result &r, bool keep_poses) {
   PyObject *d = PyDict_New();
   auto put = [&](const char *k, PyObject *v) {
     PyDict_SetItemString(d, k, v);
@@ -893,7 +878,7 @@ PyObject *world_trace_replay(std::shared_ptr<cvc::app> app, const cvc::input_tra
         Py_DECREF(ticks);
         Py_DECREF(poses);
         Py_DECREF(d);
-        throw std::runtime_error("world_trace_replay: alloc failed");
+        throw std::runtime_error("pycvc: world replay: alloc failed");
       }
       if (!r.poses[k].empty())
         std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject *>(a)), r.poses[k].data(),
@@ -905,6 +890,107 @@ PyObject *world_trace_replay(std::shared_ptr<cvc::app> app, const cvc::input_tra
   }
   return d;
 }
+
+PyObject *world_trace_replay(std::shared_ptr<cvc::app> app, const cvc::input_trace &trace,
+                             const std::string &document = "", bool check_document = true,
+                             PyObject *policy_files = nullptr, bool keep_poses = false) {
+  if (!app)
+    throw std::invalid_argument("world_trace_replay: app is None");
+  cvc::ariadne::world_replay_options o;
+  o.document = document;
+  o.check_document = check_document;
+  o.keep_poses = keep_poses;
+  policy_files_of(policy_files, "world_trace_replay", o.policy_files);
+  cvc::ariadne::world_replay_result r;
+  std::string err;
+  Py_BEGIN_ALLOW_THREADS
+  try {
+    r = cvc::ariadne::replay_world_trace(*app, trace, o);
+  } catch (const std::exception &e) {
+    err = e.what();
+    if (err.empty())
+      err = "world_trace_replay failed";
+  }
+  Py_END_ALLOW_THREADS
+  if (!err.empty())
+    throw std::runtime_error(err);
+  return replay_result_dict(r, keep_poses);
+}
+
+// OW7j (b): a world trace's replay that seeks (cvc::ariadne::world_replay), on `app` (a fresh
+// one). It keeps a keyframe every `keyframe_every` clock ticks as it plays (0: only those
+// keyframe() keeps); seek(tick) moves the world there, back by a keyframe. The long calls release
+// the GIL.
+class WorldReplay {
+public:
+  WorldReplay(std::shared_ptr<cvc::app> app, const cvc::input_trace &trace,
+              const std::string &document = "", bool check_document = true,
+              PyObject *policy_files = nullptr, unsigned long long keyframe_every = 0)
+      : app_(std::move(app)) {
+    if (!app_)
+      throw std::invalid_argument("WorldReplay: app is None");
+    cvc::ariadne::world_replay_options o;
+    o.document = document;
+    o.check_document = check_document;
+    policy_files_of(policy_files, "WorldReplay", o.policy_files);
+    std::string err;
+    Py_BEGIN_ALLOW_THREADS
+    try {
+      r_ = std::make_unique<cvc::ariadne::world_replay>(*app_, trace, o, keyframe_every);
+    } catch (const std::exception &e) {
+      err = e.what();
+      if (err.empty())
+        err = "WorldReplay failed";
+    }
+    Py_END_ALLOW_THREADS
+    if (!err.empty())
+      throw std::runtime_error(err);
+  }
+  ~WorldReplay() {
+    Py_BEGIN_ALLOW_THREADS
+    r_.reset();
+    Py_END_ALLOW_THREADS
+  }
+  WorldReplay(const WorldReplay &) = delete;
+  WorldReplay &operator=(const WorldReplay &) = delete;
+
+  void seek(unsigned long long tick) {
+    nogil([&] { r_->seek(tick); });
+  }
+  void run() {
+    nogil([&] { r_->run(); });
+  }
+  void keyframe() {
+    nogil([&] { r_->keyframe(); });
+  }
+  unsigned long long tick() const { return r_->tick(); }
+  unsigned long long start_tick() const { return r_->start_tick(); }
+  unsigned long long last_tick() const { return r_->last_tick(); }
+  std::size_t keyframes() const { return r_->keyframes(); }
+  unsigned long long quanta_played() const { return r_->quanta_played(); }
+  std::size_t restored_in_place() const { return r_->restored_in_place(); }
+  std::size_t loads() const { return r_->loads(); }
+  std::string state_hash() { return cvc::ariadne::world_state_hash(r_->world()); }
+  PyObject *result() const { return replay_result_dict(r_->result(), false); }
+
+private:
+  template <class F> void nogil(F &&f) {
+    std::string err;
+    Py_BEGIN_ALLOW_THREADS
+    try {
+      f();
+    } catch (const std::exception &e) {
+      err = e.what();
+      if (err.empty())
+        err = "WorldReplay failed";
+    }
+    Py_END_ALLOW_THREADS
+    if (!err.empty())
+      throw std::runtime_error(err);
+  }
+  std::shared_ptr<cvc::app> app_;
+  std::unique_ptr<cvc::ariadne::world_replay> r_;
+};
 
 // An AriApp over the AppRuntime in a "cvc.ariadne.AppRuntime" capsule (a scripting host's,
 // _arihost.runtime()), not owning it.
@@ -953,6 +1039,7 @@ PYCVC_ARIADNE_NOGIL(pycvc::AriApp::~AriApp)
 %feature("kwargs") pycvc::AriApp::set_document_args;
 %feature("kwargs") pycvc::AriApp::world_trace_header;
 %feature("kwargs") pycvc::world_trace_replay;
+%feature("kwargs") pycvc::WorldReplay::WorldReplay;
 // AriApp keeps its app alive in C++ (a shared_ptr), and its handlers / functions their callables.
 // What SWIG sees: the data the C++ struct and class hold stay out of the proxy.
 namespace pycvc {
@@ -1063,4 +1150,23 @@ AriApp *ari_app_attach(std::shared_ptr<cvc::app> app, PyObject *runtime);
 PyObject *world_trace_replay(std::shared_ptr<cvc::app> app, const cvc::input_trace &trace,
                              const std::string &document = "", bool check_document = true,
                              PyObject *policy_files = nullptr, bool keep_poses = false);
+class WorldReplay {
+public:
+  WorldReplay(std::shared_ptr<cvc::app> app, const cvc::input_trace &trace,
+              const std::string &document = "", bool check_document = true,
+              PyObject *policy_files = nullptr, unsigned long long keyframe_every = 0);
+  ~WorldReplay();
+  void seek(unsigned long long tick);
+  void run();
+  void keyframe();
+  unsigned long long tick() const;
+  unsigned long long start_tick() const;
+  unsigned long long last_tick() const;
+  std::size_t keyframes() const;
+  unsigned long long quanta_played() const;
+  std::size_t restored_in_place() const;
+  std::size_t loads() const;
+  std::string state_hash();
+  PyObject *result() const;
+};
 } // namespace pycvc
