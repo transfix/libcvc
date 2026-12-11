@@ -60,6 +60,8 @@ add_executable(ariadne_room_streams_test ariadne_room_streams_test.cpp)
 # Their end-to-end encryption (cvc/state/relay_stream_e2ee.h, X9); also built as plain wasm for node
 # (../CMakeLists.txt, CVC_BUILD_WASM_GUEST_TESTS).
 add_executable(relay_stream_e2ee_test relay_stream_e2ee_test.cpp)
+# The relay's stream table and its host's hooks (cvc/state/relay_streams.h, X8c).
+add_executable(relay_streams_test relay_streams_test.cpp)
 add_executable(net_oidc_test net_oidc_test.cpp)
 # Call tokens and call rooms (docs/roadmap/ARIADNE_CALLS.md §2, CR1): the token, the relay's rooms
 # without transports, and on both transports (gRPC and WebSocket, bridged).
@@ -564,6 +566,7 @@ set(TEST_TARGETS
   ariadne_e2ee_test
   ariadne_room_streams_test
   relay_stream_e2ee_test
+  relay_streams_test
   net_oidc_test
   call_token_test
   call_rooms_test
@@ -1337,6 +1340,13 @@ target_link_libraries(ariadne_room_streams_test
 )
 
 target_link_libraries(relay_stream_e2ee_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(relay_streams_test
   PRIVATE
     cvc
     GTest::gtest
@@ -3702,6 +3712,7 @@ else()
   cvc_discover_tests(ariadne_room_streams_test)
   cvc_discover_tests(relay_stream_e2ee_test)
 endif()
+cvc_discover_tests(relay_streams_test)
 cvc_discover_tests(net_oidc_test)
 cvc_discover_tests(call_token_test)
 cvc_discover_tests(call_rooms_test)

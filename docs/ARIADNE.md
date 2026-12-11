@@ -5453,7 +5453,10 @@ mesh. It takes `generated_world_params`' fields by name (`seed`, `half_m`, `tree
 and `building_library`. A generated world is then the same kind of dataset as a loaded city, and
 its `world` is the bundle read back, so the physics is the same on every host that decodes it.
 Beside the decoder's outputs, `generated` holds the world as made (its raster, roads and props).
-The same params name the same dataset; a host adds generators with `register_data_generator`.
+The same params from the same directory name the same dataset: a relative path in them (a
+`terrain_file`, a `building_library`) is read from the asking document's directory, so two
+documents in different directories get a dataset each. A host adds generators with
+`register_data_generator`.
 
 A `type: generated_world` node is shorthand for this: each world it makes, at load and on each
 Regenerate, is its dataset `data.<id>` (or the node's `data:` prop), replaced in place with its
@@ -10405,7 +10408,7 @@ async def auth(cred):                 # cred.bearer, cred.transport ("grpc" | "w
   subprotocol, as for a room token. A client presents it with `relay: token:` or
   `CVC_ARIADNE_ROOM_TOKEN`; it may be up to 4096 characters, an OIDC access token for one. On a
   relay with call rooms a call token (`cvc-call.<jwt>`) is the relay's own to check, and the hook
-  never sees it (§9.8.8).
+  never sees it (§9.8.9).
 - **The verdict.** It is a principal, a dict with a str `id` (and whatever else the service keeps:
   `roles`, `name`), or None.
   - The hook runs on the program's loop, before the connection is admitted.
@@ -10515,6 +10518,7 @@ assert alice.get("cyprov.public.status") == "up"     # what the relay would send
   - The relay's result cap (`--call-result-max`).
   - The room's own tree (`conf`), where each participant's own subtree is, and the chat's rate limit
     and pages.
+  - Byte streams, and so the `stream_admit` and `stream_closed` hooks (§9.8.8).
 
 #### 9.8.7 Another chat system in the room: bridged users
 
@@ -10576,7 +10580,66 @@ async def to_user(msg):               # a participant wrote to a hub user
   shows after the name (§5.16). Bridged users linger as absent nodes, as participants do, until the
   relay restarts.
 
-#### 9.8.8 Call rooms: `arisrv --call-keys`
+#### 9.8.8 Who streams to whom: `host.stream_admit` and `host.stream_closed`
+
+A program can decide which byte streams (§10.9, `room-stream-open`) the relay carries, cap their
+rate, and count their bytes ([roadmap/RELAY_STREAMS.md](roadmap/RELAY_STREAMS.md) §3). It never
+sees what they carry:
+
+```python
+@host.stream_admit
+def admit(principal, from_pid, to_pid, tag):   # sync or async
+    offer = offers.get(tag)                    # tag: the opener's room-stream-open "tag"
+    if offer is None or (offer.holder, offer.downloader) != (from_pid, to_pid):
+        return {"allow": False, "reason": "no such offer"}
+    return {"allow": True, "rate": 8 << 20}    # admitted, at most 8 MiB a second
+
+@host.stream_closed
+def closed(stream_id, from_pid, to_pid, nbytes, code):
+    relayed[from_pid] += nbytes
+```
+
+- **When it is asked.** Once the relay's own check has passed: both ends are joined in its room
+  and connected, and the opener is within the relay's limits (`--stream-*`). The open waits for
+  the answer. The relay's other work goes on meanwhile. A yes goes through the relay's own check
+  again, since either end may have left the room while it waited.
+- **What it gets.**
+  - `principal` is the opener's, as a call's `ctx.principal` is: the dict `host.authenticate`
+    gave, or `{"id": from_pid, "roles": []}` without that hook.
+  - `tag` is the plain admission tag the opener gave (`room-stream-open`'s `tag` option), `""`
+    without one. Unlike `META`, it stays readable on an encrypted stream.
+- **The verdict.**
+  - `True`, or `{"allow": True}`, admits the stream. A `rate` beside it caps the stream at that
+    many bytes a second, from 1 to 2**40 (0, or none, is no cap).
+  - `False`, `None` or `{"allow": False, "reason": why}` refuses it. So does a dict without
+    `"allow": True`: `{"reason": why}` refuses. The opener's `room-stream-open` raises with `code`
+    `refused` and the `reason` (`the relay's program refused it` without one). The receiver hears
+    nothing.
+  - A hook that raises, answers anything else, or has no answer within `--auth-timeout` seconds
+    (5) refuses the stream with `the relay's program could not judge it`, and the program logs
+    why.
+- **The refusal is the relay's.** It is marked `by_relay`, so a client sends the open once more
+  300 ms later, and the hook is asked again. Open with `(dict "retry" #f)` for a single answer.
+- **The cap.** The relay passes the receiver's credit on to the opener no faster than `rate`, a
+  second's worth at once, so the opener sends no faster and the relay holds no more bytes. The
+  credit that carries the encryption handshake goes whole, since it is the room for the opener's
+  first message, and it counts against the cap. So a low cap delays an encrypted stream's start
+  by about 4 KiB over the rate: a second at 4 KiB a second. Below about 80 bytes a second the
+  delay outlasts the opener's wait (about 50 s), and its open fails.
+- **`stream_closed`** hears each stream the relay carried as it ends:
+  - `stream_id`: its handle, `rs:` and its id in hex, as both ends name it;
+  - `nbytes`: the bytes the relay passed on to the receiver, encrypted and so a little more than
+    the plaintext. When a stream ends any way but the opener's `done`, what was still queued for
+    the receiver is dropped and not counted. After a `done` the queued bytes follow the close and
+    are counted;
+  - `code`: `done`, `refused` (the receiver's, or no first credit in 30 s), `flow`, `gone`,
+    `limit` or `error`.
+  - An open that was refused, or that its opener took back while it waited, is not a stream.
+  - The hook may be sync or async. One that raises is logged.
+- **Rules.** One of each per program, declared before it serves. Their events are lists of str, so
+  they need no pycvc beside arisrvx. `ServerHarness` does not model streams.
+
+#### 9.8.9 Call rooms: `arisrv --call-keys`
 
 A relay can hold short-lived call rooms beside its main room, for end-to-end encrypted calls of up
 to 8 that TX.WTF rings (docs/roadmap/ARIADNE_CALLS.md §2, CR1). Stock arisrv does it, with no
@@ -10612,14 +10675,15 @@ arisrv --room standup --call-keys /etc/arisrv/call-keys.json \
   nothing else, and writes only its own participant there; no other connection reads any call
   room. The relay writes each member's `call.sub`, `call.guest`, `profile.name`, `call.token` (the
   token, for the other members to check) and `presence.joined`, its `net.relay`, and its `device`
-  tag and `device.key` (the key its device proved, its token's `dk`); the member writes only `voice.talking`, `video.off`, `call.hello`, and one entry each of
-  `call.keys.<pid>` and `call.acks.<pid>`. A member gone `--call-grace-s` is removed from the
+  tag and `device.key` (the key its device proved, its token's `dk`); the member writes only
+  `voice.talking`, `video.off`, `call.hello`, and one entry each of `call.keys.<pid>` and
+  `call.acks.<pid>`. A member gone `--call-grace-s` is removed from the
   tree. With `--call-keys`, `--room` may not be a `call-*` name.
 - **Media and streams** stay in the room: a member's frames go to the room's other members only,
   with no area of interest and no rungs (they are end-to-end encrypted, CR3), and only `mic`, and
   `camera` when its token says `video`, at most `--call-kbps-max` (1500) kbit/s in. A relay
-  byte stream (docs/roadmap/RELAY_STREAMS.md) between members names the room. There is no chat or `room-call` in a
-  call room: a call's text chat is TX.WTF's.
+  byte stream (docs/roadmap/RELAY_STREAMS.md) between members names the room. There is no chat or
+  `room-call` in a call room: a call's text chat is TX.WTF's.
 - **An admin** (§9.8.1's rcon) sees the members in `server.clients` (`call`, `sub`, `guest`) and
   `server.kick` works on them; `server.calls` lists the live rooms (`id`, `members`, `present`,
   `age_s`, `bytes_in`, `bytes_out`).
@@ -11595,7 +11659,8 @@ and the relay's limits are in
   roster (they joined it). It reads the roster about five times a second, so an open sent just
   after either end joined can be refused. An open the relay refuses as it comes is sent once more,
   300 ms later. A receiver's own refusal is final, and so is the relay's refusal of an offer that
-  went unanswered.
+  went unanswered. In arisrvx the program may decide too, by the stream's tag, and cap its rate
+  (§9.8.8).
 - **End to end.** A host with a device key (`state_device_key.h`; every build with
   OpenSSL and libsodium, a browser's included) encrypts each stream it opens, and refuses any offer
   that is not encrypted. The relay carries only ciphertext, sizes and timing. The tag stays plain,
