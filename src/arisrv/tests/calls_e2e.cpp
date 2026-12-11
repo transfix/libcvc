@@ -21,6 +21,10 @@
 //       negative: expired)
 //   arisrv_calls_e2e device-key SEED_HEX URL
 //       print that device's key for URL in base64url (what relay-device-key answers)
+//   arisrv_calls_e2e streams DIR GRPC_ADDR WS_ADDR
+//       byte streams under arisrvx with tests/call_stream_hooks.py, which refuses every stream but
+//       one tag: two members of call e2e3 stream to each other all the same (the program is not
+//       asked), and two clients of the main room are refused and then admitted by it
 //
 // The clients: A1 (gRPC) and A2 (the WebSocket), members of call e2e1; B1 (gRPC), the one member
 // of call e2e2; and M (the WebSocket), a client of the relay's main room, its admin by rcon. Each
@@ -32,6 +36,7 @@
 #include <cstdio>
 #include <cvc/ariadne/conference/room_calls.h>
 #include <cvc/ariadne/conference/room_net.h> // read_participant_device_key
+#include <cvc/ariadne/conference/room_streams.h>
 #include <cvc/core/app.h>
 #include <cvc/net/oidc.h>
 #include <cvc/state/state.h>
@@ -136,9 +141,28 @@ struct minter {
   }
 };
 
-// One client of the relay: over gRPC or the WebSocket, a call member when it holds a token.
+// An open a client sent, and its outcome once the receiver accepts it or the relay refuses it.
+struct pending_open {
+  std::string handle;
+  std::mutex mu;
+  std::optional<rc::room_stream_client::outcome> out;
+  std::optional<rc::room_stream_client::outcome> wait(std::chrono::milliseconds to = 8000ms) {
+    wait_until(
+        [&] {
+          std::lock_guard<std::mutex> lk(mu);
+          return out.has_value();
+        },
+        to);
+    std::lock_guard<std::mutex> lk(mu);
+    return out;
+  }
+};
+
+// One client of the relay: over gRPC or the WebSocket, a call member when it holds a token (ROOM
+// is then its call's room, for its byte streams).
 struct client {
-  client(std::string pid_, bool grpc_) : pid(std::move(pid_)), grpc(grpc_) {
+  client(std::string pid_, bool grpc_, std::string room_ = kRoom)
+      : pid(std::move(pid_)), grpc(grpc_), room(std::move(room_)) {
     shard = std::make_unique<cvc::state_cluster_shard>(app, "conf", pid);
     shard->add_interest("conf");
     shard->set_enforce_interest(true);
@@ -146,9 +170,11 @@ struct client {
     std::string seed = "e2e-device-" + pid;
     seed.resize(32, '#');
     signer = cvc::state_device_signer::derive(seed, "relay");
+    streams = std::make_shared<rc::room_stream_client>(room, pid);
   }
   ~client() {
     calls.reset();
+    streams->detach("the client is done");
     if (g) {
       g->stop();
       g->unregister_shard(shard.get());
@@ -165,6 +191,9 @@ struct client {
       std::lock_guard<std::mutex> lk(mu);
       ++media[f.origin_node_id + "/" + f.stream_id];
     };
+    const auto on_stream = [s = streams](cvc::relay_stream_frame &&f) {
+      s->on_frame(std::move(f));
+    };
     if (grpc) {
       g = std::make_unique<cvc::state_transport_grpc>();
       g->set_auth_config({std::string(), bearer});
@@ -173,7 +202,10 @@ struct client {
       g->start("127.0.0.1:0", pid, "conf");
       g->register_shard(shard.get());
       g->set_on_media(on_media);
+      g->set_on_stream_frame(on_stream);
       shard->set_transport(g.get());
+      streams->attach(
+          [t = g.get()](cvc::relay_stream_frame f) { return t->send_stream_frame(std::move(f)); });
       return g->connect_to_peer(addr, 4000ms);
     }
     w = std::make_unique<cvc::state_transport_ws>();
@@ -183,7 +215,10 @@ struct client {
     w->register_shard(shard.get());
     w->set_on_media(on_media);
     w->set_media_backlog_drop(0);
+    w->set_on_stream_frame(on_stream);
     shard->set_transport(w.get());
+    streams->attach(
+        [t = w.get()](cvc::relay_stream_frame f) { return t->send_stream_frame(std::move(f)); });
     return w->connect_to_peer("ws://" + addr, 4000ms);
   }
   cvc::state_transport *tp() { return g ? static_cast<cvc::state_transport *>(g.get()) : w.get(); }
@@ -233,19 +268,97 @@ struct client {
     }
     return *out;
   }
+  // A byte stream to TO with TAG, sent once (a refusal is final).
+  std::shared_ptr<pending_open> open_to(const std::string &to, const std::string &tag) {
+    auto p = std::make_shared<pending_open>();
+    rc::room_stream_client::open_options o;
+    o.tag = tag;
+    o.retry = false;
+    std::string error;
+    p->handle = streams->open(
+        to, "calls_e2e", o,
+        [p](const rc::room_stream_client::outcome &x) {
+          std::lock_guard<std::mutex> lk(p->mu);
+          p->out = x;
+        },
+        &error);
+    if (p->handle.empty()) {
+      rc::room_stream_client::outcome bad;
+      bad.code = "error";
+      bad.reason = error;
+      std::lock_guard<std::mutex> lk(p->mu);
+      p->out = bad;
+    }
+    return p;
+  }
 
   std::string pid;
   bool grpc;
+  std::string room;
   cvc::app app;
   std::unique_ptr<cvc::state_cluster_shard> shard;
   std::shared_ptr<const cvc::state_device_signer> signer;
   std::unique_ptr<cvc::state_transport_grpc> g;
   std::unique_ptr<cvc::state_transport_ws> w;
   std::unique_ptr<rc::room_call_client> calls;
+  std::shared_ptr<rc::room_stream_client> streams;
   std::mutex mu;
   std::map<std::string, int> media;
   std::int64_t seq = 0;
 };
+
+// FROM streams BYTES to TO with TAG: TO takes the offer and accepts it, the bytes arrive, and
+// FROM's close ends it `done` at TO. False, with WHY, at the first step that fails.
+bool stream_between(client &from, client &to, const std::string &tag, const std::string &bytes,
+                    std::string &why) {
+  const std::shared_ptr<pending_open> p = from.open_to(to.pid, tag);
+  rc::room_stream_client::offer offer;
+  if (!wait_until([&] { return to.streams->take_offer(offer); })) {
+    const auto o = p->wait(100ms);
+    why = o ? "no offer: the open ended " + o->code + ": " + o->reason : "no offer came";
+    return false;
+  }
+  if (offer.from_pid != from.pid || offer.tag != tag) {
+    why = "the offer was " + offer.from_pid + "'s, tag " + offer.tag;
+    return false;
+  }
+  std::string error;
+  if (!to.streams->accept(offer.handle, 1u << 16, error)) {
+    why = "the accept failed: " + error;
+    return false;
+  }
+  const auto o = p->wait();
+  if (!o || !o->ok) {
+    why = o ? "the open ended " + o->code + ": " + o->reason : "the open had no answer";
+    return false;
+  }
+  std::size_t taken = 0;
+  if (!from.streams->send(p->handle, bytes, taken, error) || taken != bytes.size()) {
+    why = "the send took " + std::to_string(taken) + " bytes " + error;
+    return false;
+  }
+  std::string got;
+  wait_until([&] {
+    got += to.streams->read(offer.handle).bytes;
+    return got.size() >= bytes.size();
+  });
+  if (got != bytes) {
+    why = std::to_string(got.size()) + " of the bytes came";
+    return false;
+  }
+  from.streams->close(p->handle, "", "");
+  std::string code;
+  wait_until([&] {
+    const rc::room_stream_client::read_result r = to.streams->read(offer.handle);
+    code = r.ended ? r.code : std::string();
+    return r.ended;
+  });
+  if (code != "done") {
+    why = "the stream ended " + (code.empty() ? std::string("never") : code) + " at " + to.pid;
+    return false;
+  }
+  return true;
+}
 
 // The first room of server.calls' list with id ID; nullptr when none.
 const se::value_t *room_in(const se::value_t &list, const std::string &id) {
@@ -397,6 +510,56 @@ int run(const std::string &dir, const std::string &grpc_addr, const std::string 
   return failures ? 1 : 0;
 }
 
+// Byte streams under arisrvx with tests/call_stream_hooks.py, whose @stream_admit refuses every tag
+// but "main-ok" and whose hooks print each open asked about and each stream closed. A call room's
+// streams are not the program's: A1 and A2 stream to each other with a tag it would refuse, and the
+// driver checks it printed nothing about them. The main room's are: M1's open to M2 with that tag
+// is refused, and the one it allows goes through and is heard closing.
+int streams_run(const std::string &dir, const std::string &grpc_addr, const std::string &ws_addr) {
+  std::string seed;
+  std::ifstream(dir + "/tx.seed") >> seed;
+  minter mint{tx_signer(unhex(seed))};
+  if (!mint.tx) {
+    std::fprintf(stderr, "calls_e2e: no TX.WTF key\n");
+    return 1;
+  }
+  client A1("A1", true, "call-e2e3"), A2("A2", false, "call-e2e3"), M1("M1", false), M2("M2", true);
+  CHECK(A1.connect(grpc_addr, mint.token("e2e3", "71", A1.signer->public_key())),
+        "A1 dials gRPC with its token");
+  CHECK(A2.connect(ws_addr, mint.token("e2e3", "72", A2.signer->public_key())),
+        "A2 dials the WebSocket with its token");
+  CHECK(M1.connect(ws_addr, std::string()), "M1 dials the main room");
+  CHECK(M2.connect(grpc_addr, std::string()), "M2 dials the main room");
+  M1.write(part(kRoom, "M1", "presence.joined"), "1");
+  M2.write(part(kRoom, "M2", "presence.joined"), "1");
+  CHECK(wait_until([&] {
+          return value_at(A1.app, part("call-e2e3", "A2", "presence.joined")) == "1" &&
+                 value_at(A2.app, part("call-e2e3", "A1", "presence.joined")) == "1" &&
+                 value_at(M1.app, part(kRoom, "M2", "presence.joined")) == "1" &&
+                 value_at(M2.app, part(kRoom, "M1", "presence.joined")) == "1";
+        }),
+        "the members are joined in the call's room, and M1 and M2 in the main room");
+  std::this_thread::sleep_for(500ms); // the relay reads its roster for streams 5 times a second
+
+  std::string why;
+  const bool call_stream = stream_between(A1, A2, "deny-me", std::string(1000, 'c'), why);
+  if (!call_stream)
+    std::fprintf(stderr, "calls_e2e: the call room's stream: %s\n", why.c_str());
+  CHECK(call_stream, "A1 streams to A2 in their call's room, with a tag the program refuses");
+  const std::shared_ptr<pending_open> refused = M1.open_to("M2", "deny-me");
+  const auto o = refused->wait();
+  CHECK(o && !o->ok && o->code == "refused" && o->reason == "denied deny-me",
+        "the program refuses M1's stream to M2 in the main room");
+  why.clear();
+  const bool admitted = stream_between(M1, M2, "main-ok", std::string(1000, 'm'), why);
+  if (!admitted)
+    std::fprintf(stderr, "calls_e2e: the main room's stream: %s\n", why.c_str());
+  CHECK(admitted, "and admits the one it allows");
+  std::printf("calls_e2e: %s\n", failures ? "FAILED" : "PASSED");
+  std::fflush(stdout);
+  return failures ? 1 : 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -422,7 +585,10 @@ int main(int argc, char **argv) {
   }
   if (cmd == "run" && argc == 6)
     return run(argv[2], argv[3], argv[4], argv[5]);
+  if (cmd == "streams" && argc == 5)
+    return streams_run(argv[2], argv[3], argv[4]);
   std::fprintf(stderr, "usage: arisrv_calls_e2e keys DIR | run DIR GRPC_ADDR WS_ADDR RCON | mint "
-                       "DIR SEED_HEX URL CALL SUB [EXP_IN] | device-key SEED_HEX URL\n");
+                       "DIR SEED_HEX URL CALL SUB [EXP_IN] | device-key SEED_HEX URL | streams DIR "
+                       "GRPC_ADDR WS_ADDR\n");
   return 2;
 }

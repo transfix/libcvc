@@ -1515,13 +1515,22 @@ int main(int argc, char **argv) {
       std::map<std::uint64_t, std::uint64_t> ids; // ticket -> the ServerLink wait's id
     };
     const auto waits = std::make_shared<admit_waits>();
+    // A call room's streams are not the program's (ARIADNE_CALLS.md §2.3, CR1). The tokens and the
+    // room decide them (admit_stream, above), as the relay decides a call token before
+    // @host.authenticate, which never sees one; a program's say would be a later @host.call_admit.
+    // So @stream_admit is not asked about them, and @stream_closed doesn't hear them: their pids,
+    // kinds and bytes are the call's.
+    const auto call_room = [calls = callRooms](const std::string &room) {
+      return calls && cvc::state_is_call_room_path("conf.rooms." + room);
+    };
     streams->set_host_admit(
-        [&scriptLink, table, waits](std::uint64_t ticket, const cvc::relay_stream_request &r) {
+        [&scriptLink, table, waits, call_room](std::uint64_t ticket,
+                                               const cvc::relay_stream_request &r) {
           const std::shared_ptr<cvc::relay_streams> t = table.lock();
           if (!t)
             return;
           cvc::relay_stream_verdict v;
-          if (!scriptLink.admits_streams()) {
+          if (!scriptLink.admits_streams() || call_room(r.room)) {
             t->answer_admit(ticket, v);
             return;
           }
@@ -1591,8 +1600,8 @@ int main(int argc, char **argv) {
           }
           scriptLink.forget(id); // its answer, when it comes, is dropped
         });
-    streams->set_on_closed([&scriptLink](const cvc::relay_stream_closed &c) {
-      if (!scriptLink.hears_stream_closes() || scriptLink.finished())
+    streams->set_on_closed([&scriptLink, call_room](const cvc::relay_stream_closed &c) {
+      if (call_room(c.room) || !scriptLink.hears_stream_closes() || scriptLink.finished())
         return;
       scriptLink.post(cvc::ariadne::python::ServerLink::Event{
           "stream_closed", 0,

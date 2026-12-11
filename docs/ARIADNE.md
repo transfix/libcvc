@@ -10688,8 +10688,10 @@ arisrv --room standup --call-keys /etc/arisrv/call-keys.json \
 - **Media and streams** stay in the room: a member's frames go to the room's other members only,
   with no area of interest and no rungs (they are end-to-end encrypted, CR3), and only `mic`, and
   `camera` when its token says `video`, at most `--call-kbps-max` (1500) kbit/s in. A relay
-  byte stream (docs/roadmap/RELAY_STREAMS.md) between members names the room. There is no chat or
-  `room-call` in a call room: a call's text chat is TX.WTF's.
+  byte stream (docs/roadmap/RELAY_STREAMS.md) between members names the room. Under arisrvx,
+  `@host.stream_admit` and `@host.stream_closed` (§9.8.8) never see a call room's streams, as
+  `@host.authenticate` never sees a call token; a later `@host.call_admit` would be where a program
+  has a say. There is no chat or `room-call` in a call room: a call's text chat is TX.WTF's.
 - **An admin** (§9.8.1's rcon) sees the members in `server.clients` (`call`, `sub`, `guest`) and
   `server.kick` works on them; `server.calls` lists the live rooms (`id`, `members`, `present`,
   `age_s`, `bytes_in`, `bytes_out`).
