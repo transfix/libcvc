@@ -242,13 +242,14 @@ def test_a_builtin_exception_through_python_keeps_its_class():
     assert ex.run(store.format('(echo (list 1 (ValueError "v")))')) == "stored"
     assert ex.run(read_only.format('(nth (echo (list 1 (ValueError "v"))) 1)')) == "read-only"
     assert ex.run('(get-attr (nth (state-data-get "k") 1) "message")') == "v"
-    # A user class named ValueError stays that user class: mutable, and refused as an instance.
+    # A user class named ValueError stays that user class: mutable, and stored by its chain of
+    # names, as any user-class instance is (DI-3).
     ex = pycvc.Exec(pycvc.make_app())
     ex.register_fn("echo", lambda x: x)
     got = ex.run('(begin (defclass ValueError Exception (init (self m) (set-attr self "message" m) '
                  'self)) (set e (echo (ValueError "u"))) (list (get-attr e "message") '
                  + store.format("e") + " " + read_only.format("e") + "))")
-    assert got == '("u" "state-data-set: cannot store an object instance" "changed")', got
+    assert got == '("u" "stored" "changed")', got
 
 
 # --- Stage 0 hazards (td 8.1) ---
