@@ -239,8 +239,10 @@ MainWindow every_field() {
   mw.show = MainWindowShow::Gradient;
   mw.image_src = "cvc://share/backgrounds/dunes.png";
   mw.image_fit = MainWindowFit::Tile;
+  mw.image_auth = "txwtf";
   mw.video_src = "file:///videos/sea.webm";
   mw.video_fit = MainWindowFit::Center;
+  mw.video_auth = "hub.files-2";
   mw.video_loop = false;
   mw.video_muted = false;
   mw.color = {0.25f, 0.5f, 0.75f};
@@ -273,6 +275,8 @@ TEST(MainWindowLeaves, EveryFieldRoundTripsThroughTheStateTree) {
   EXPECT_EQ(read_main_window(a, "ui.shell.shell.settings.main_window"), mw);
   EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.show"), "gradient");
   EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.image.fit"), "tile");
+  EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.image.auth"), "txwtf");
+  EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.video.auth"), "hub.files-2");
   EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.override"), "never");
   EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.gradient.colors.2"), "0.1,0.2,0.3");
   EXPECT_EQ(peek(a, "ui.shell.shell.settings.main_window.gradient.at.2"), "0.9");
@@ -2209,6 +2213,130 @@ TEST(MainWindowLook, TheRealShellAsksAndPutsBackInATerminal) {
   EXPECT_NE(peek(app, "ui.shell.shell.settings.main_window.show"), "color") << "the look before";
   screen = be.render_to_string(rt, kW, kH);
   EXPECT_EQ(screen.find("Put back"), std::string::npos) << screen;
+}
+
+// SH18b 9.2: image.auth and video.auth name a credential, as an image:'s auth: does; anything else
+// is warned and none is used.
+TEST(MainWindowLeaves, AnAuthIsACredentialsName) {
+  cvc::app a;
+  put(a, "mw.image.auth", "has space");
+  put(a, "mw.video.auth", "txwtf");
+  std::vector<std::string> warns;
+  const MainWindow mw = read_main_window(a, "mw", {}, &warns);
+  EXPECT_EQ(mw.image_auth, "");
+  EXPECT_EQ(mw.video_auth, "txwtf");
+  ASSERT_EQ(warns.size(), 1u);
+  EXPECT_NE(warns[0].find("image.auth"), std::string::npos) << warns[0];
+}
+
+// SH18b 9.2: a private file, fetched with the user's own sign-in. Racer (a catalog application, so
+// its credentials are the user's) may name credential txwtf only for the origin it holds it for:
+// without its token, without the source it goes with, or for a file, it is refused before anyone
+// is asked. Granted, the picture is fetched with the bearer token; the dialog says so; without the
+// token (signed out) the colour shows and the page says why; an application's source without a
+// credential drops the one before.
+TEST(MainWindowLook, APrivateFileIsFetchedWithTheUsersSignIn) {
+  const std::string token = "the-users-own-token-0123456789";
+  std::string png;
+  {
+    const TempPath scratch("ariadne_main_window_look_auth_png");
+    cvc::app tmp;
+    write_picture(tmp, fs::path(scratch) / "p.png", 40, 90, 220);
+    png = read_bytes(fs::path(scratch) / "p.png");
+  }
+  std::mutex m;
+  std::vector<std::string> bearers;
+  cvc_test::LocalHttpServer srv(
+      [&](const cvc_test::LocalHttpServer::Request &req) -> cvc_test::LocalHttpServer::Reply {
+        const std::string auth = req.header("Authorization");
+        {
+          std::lock_guard<std::mutex> lock(m);
+          bearers.push_back(auth);
+        }
+        if (auth != "Bearer " + token)
+          return {401, {}, "sign in"};
+        return {200, {"Content-Type: image/png"}, png};
+      });
+  NetHostConfig net;
+  net.enabled = true;
+  net.allow = {srv.origin()};
+  Shell s("ariadne_main_window_look_auth", look_racer(),
+          std::string("    catalog: {bind: shell.catalog}\n") + kLookSlot, &net);
+  put(s.app, "ui.shell.shell.catalog", s.racer_uri);
+  ASSERT_TRUE(s.open("racer"));
+  ASSERT_EQ(peek(s.app, "ui.shell.ariadne.apps.racer.principal"), "local");
+  const std::optional<cvc::net::Origin> origin = cvc::net::parse_origin(srv.origin());
+  ASSERT_TRUE(origin);
+  const std::optional<NetAccess> access = net_host_access(s.app, "ui.shell.includes.racer");
+  ASSERT_TRUE(access && access->credentials);
+  access->credentials->bind("txwtf", {*origin});
+  put(s.app, kLook + "change", "always");
+  const std::string pic = srv.origin() + "/private.png";
+  const std::string look =
+      "(dict \"show\" \"image\" \"image.src\" \"" + pic + "\" \"image.auth\" \"txwtf\")";
+
+  struct Case {
+    std::string look, why;
+  };
+  for (const Case &c : std::vector<Case>{
+           {look, "holds no credential 'txwtf' for " + origin->str()},
+           {"(dict \"image.auth\" \"txwtf\")", "without the image.src it is for"},
+           {"(dict \"show\" \"image\" \"image.src\" \"" + file_uri(s.dir / "a.png") +
+                "\" \"image.auth\" \"txwtf\")",
+            "is for an http(s) source"},
+       }) {
+    EXPECT_EQ(set_look(s, c.look), "refused") << c.look;
+    s.rt().render();
+    EXPECT_NE(warned_in_racer(s).find(c.why), std::string::npos) << c.why << "\n"
+                                                                 << warned_in_racer(s);
+  }
+  EXPECT_EQ(look_leaf(s, "image.auth"), "");
+
+  // Signed in: granted, written, and fetched with the token.
+  std::string error;
+  ASSERT_TRUE(access->credentials->capture("txwtf", *origin, token, &error)) << error;
+  EXPECT_EQ(set_look(s, look), "granted");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "image.auth") == "txwtf"; }));
+  ASSERT_TRUE(pump_until(s.rt(), [&] {
+    return peek(s.app, "ui.shell.ariadne.main_window.status") == "ready";
+  })) << peek(s.app, "ui.shell.ariadne.main_window.error");
+  {
+    std::lock_guard<std::mutex> lock(m);
+    ASSERT_FALSE(bearers.empty());
+    EXPECT_EQ(bearers.back(), "Bearer " + token);
+  }
+  EXPECT_EQ(look_leaf(s, "previous.image.auth"), "") << "the user's look had none";
+
+  // Signed out: nothing is fetched, the colour shows, and the page says why.
+  access->credentials->forget("txwtf");
+  ASSERT_TRUE(pump_until(
+      s.rt(), [&] { return peek(s.app, "ui.shell.ariadne.main_window.status") == "failed"; }));
+  EXPECT_NE(peek(s.app, "ui.shell.ariadne.main_window.error").find("needs your sign-in to"),
+            std::string::npos)
+      << peek(s.app, "ui.shell.ariadne.main_window.error");
+  EXPECT_TRUE(s.be.drawn.empty() || s.be.drawn.back().image.empty()) << "the colour shows";
+
+  // The dialog says whose sign-in it uses.
+  ASSERT_TRUE(access->credentials->capture("txwtf", *origin, token, &error)) << error;
+  put(s.app, kLook + "change", "ask");
+  EXPECT_EQ(set_look(s, look), "asked");
+  s.be.click = "asks to change the main window";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.be.has(s.be.windows, "Racer asks"); }));
+  EXPECT_TRUE(says(s.be, "using your sign-in to " + origin->host)) << s.be.dump();
+  s.be.click.clear();
+  s.be.press = "Don't allow";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return peek(s.app, kRacerAnswer) == "denied"; }));
+  s.be.press.clear();
+
+  // A source of its own without a credential: the user's sign-in does not go with it.
+  put(s.app, kRacerAnswer, "ask");
+  put(s.app, kLook + "change", "always");
+  EXPECT_EQ(
+      set_look(s, "(dict \"show\" \"image\" \"image.src\" \"" + srv.origin() + "/public.png\")"),
+      "granted");
+  ASSERT_TRUE(pump_until(
+      s.rt(), [&] { return look_leaf(s, "image.src") == srv.origin() + "/public.png"; }));
+  EXPECT_EQ(look_leaf(s, "image.auth"), "");
 }
 
 // ---- docs/roadmap/ARIADNE_SHELL_SH18b.md 8: the hub's media relay ----
