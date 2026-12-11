@@ -141,7 +141,8 @@ the question "in which terrain does B help, and in which does it hurt".
   same bootstrap's interval. It answers "does this parameter change the gain" in one number, instead of one interval
   per bin.
 - **Multiplicity is shown, not hidden.** A table of per-bin intervals is many tests. The reader labels per-bin
-  intervals unadjusted and gives Holm-adjusted ones beside them; the trend is the one pre-registrable number per
+  intervals unadjusted and gives beside them each bin's bootstrap p-value Holm-adjusted across the bins, and a
+  Bonferroni-wide interval that holds for all the bins together; the trend is the one pre-registrable number per
   parameter.
 - Episodes with no partner (a key that only one policy ran) are counted and listed, not silently dropped.
 
@@ -289,4 +290,4 @@ start once RC1's format is merged, before the component exists.
 | Q3 | Names for the two programs' families that collide (`town` twice) | the first program's five keep their names; the other's become `town800` and `dense800` | names are labels; ids are what count, and both keep theirs |
 | Q4 | Splits with the family in libcvc, or with each program? | with each program; libcvc documents the convention | a split is a campaign's choice, and its sealed manifest lives outside any repository that trains on it |
 | Q5 | New generator parameters: keep every existing id, or bump the version? | keep every id: a later parameter is written only when not its default | every recorded campaign names its worlds by id |
-| Q6 | The interval's defaults | world-cluster bootstrap, 2,000 resamples, percentile; per-bin intervals shown unadjusted and Holm-adjusted | aggregates by terrain are many tests at once |
+| Q6 | The interval's defaults | world-cluster bootstrap, 2,000 resamples, percentile; per-bin intervals shown unadjusted, with Holm-adjusted p-values and Bonferroni-wide intervals beside them | aggregates by terrain are many tests at once |
