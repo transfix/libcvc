@@ -696,6 +696,13 @@ public:
   // default; on or off, the drive steers the same.
   void set_drive_telemetry(bool on);
   bool drive_telemetry() const;
+  // Whether each navigator reads the settings under <prefix>.nav before each of its ticks
+  // (cvc::nav::sim_world::pull: nav.range_m, nav.vehicle.d_hat, ...; a key not set leaves the
+  // navigator's value), as a host's settings panel edits them live (pycvc_gl.cars' Settings, OW7k).
+  // Off by default. An archetype's own vehicle (its vmax, wheelbase, steer lock) is a per-agent
+  // column, which a nav.vehicle.* scalar does not override. The keys read are not trace events: a
+  // replay steps with the navigators' values as they were made.
+  void set_nav_keys(bool on, const std::string &prefix = "");
   // The navigator's own settings (not ready without a grid).
   navigator_params navigator() const;
   // The navigator's signed distance (m) on its grid (cvc::nav::signed_distance of grid()), rows *
