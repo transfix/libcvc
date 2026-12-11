@@ -348,6 +348,17 @@ TEST(NavRunCollection, ADirectoryOfRunLogsAndHistoriesIndexesItself) {
   const training_history th = read_training_history((dir / "train" / "history.jsonl").string());
   EXPECT_EQ(th.split, "s1");
   EXPECT_EQ(th.worlds, (std::vector<std::string>{"w1", "w2"}));
+
+  // GRL-SNAM's header keeps them in a worlds object
+  write(
+      dir / "grl" / "history.jsonl",
+      R"({"kind":"header","worlds":{"split":"s2","family":"f2","train":{"role":"train","ids":["w3"]}}})"
+      "\n");
+  const training_history g = read_training_history((dir / "grl" / "history.jsonl").string());
+  EXPECT_EQ(g.split, "s2");
+  EXPECT_EQ(g.family, "f2");
+  EXPECT_EQ(g.role, "train");
+  EXPECT_EQ(g.worlds, (std::vector<std::string>{"w3"}));
 }
 
 TEST(NavRunCollection, NotAnIndexIsRefused) {
