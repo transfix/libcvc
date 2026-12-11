@@ -13,9 +13,11 @@
 # §2.2): each checks the other's handshake against the key the relay publishes, and both print the
 # fingerprint their users would compare.
 #
-# Each prints "stream_arigl <role>: ok" and quits 0; a frame budget it runs out of quits 1, saying
-# where it was. The open may come before the relay's roster lists Bob (it reads it about five times
-# a second): the relay refuses it, and the client sends it once more.
+# Each prints "stream_arigl <role>: ok" and quits 0; a budget of 1500 ticks it runs out of (75 s at
+# snapshot's 20 frames a second, short of the ctests' --frames 1800) quits 1, saying where it was.
+# The open may come before the relay's roster lists Bob (it reads it about five times a second):
+# the relay refuses it, and the client sends it once more. Each finds the other by name, so each
+# needs a device id of its own (src/arigl/CMakeLists.txt says why).
 meta: { name: relay byte streams between two participants, min_libcvc: 4.0.14 }
 requires: [room-join, room-roster, room-stream-open, on-room-stream]
 
@@ -47,7 +49,7 @@ init: |
 
 on_tick: |
   (state-set "t.frames" (+ 1 (int (state-get "t.frames"))))
-  (if (> (int (state-get "t.frames")) 2400)
+  (if (> (int (state-get "t.frames")) 1500)
       (begin
         (t-say (str-concat "gave up at phase " (str (state-get "t.phase")) ", relay.status "
                            (str (state-get "relay.status"))))

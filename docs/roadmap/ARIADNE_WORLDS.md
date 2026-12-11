@@ -2214,7 +2214,7 @@ the rest.
 | OW7h | **Built** (2026-12-04). **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
 | OW7i | **Built** (2026-12-07, in three parts: (a) a policy, telemetry and rays per entity; (b) collision groups; (c) an archetype's navigator settings). **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
 | OW7j | **Built** (2026-12-10, in parts: (a) record and replay; (b) restore and keyframed seek; (c) what the run logs read per entity). **Record and replay on the holon world.** Input traces, a state hash, restore and seek, in place of sim_world's `nav_trace_*`. The scrub page's cached run logs come from `Cars`, so they are made again; their 82-logs-identical check does not carry over. | L | OW7h |
-| OW7k | **cars.py's own world retired.** CoPH over entities; `Cars`, `World`'s physics role, the world builders (`make_world`, `world_from_data`, `world_from_generated`, `flat_world`, `_rasterize`) and its own drawing deleted. `CarsState`, `CarsLog`, the rasters and the panels stay. | M | OW7i, OW7j |
+| OW7k | **In progress** (2026-12-10, in parts: (a) the template's cars on its document's own world; (b) nav_lab off `Cars`; (c) `Cars` and its world deleted). **cars.py's own world retired.** CoPH over entities; `Cars`, `World`'s physics role, the world builders (`make_world`, `world_from_data`, `world_from_generated`, `flat_world`, `_rasterize`) and its own drawing deleted. `CarsState`, `CarsLog`, the rasters and the panels stay. | M | OW7i, OW7j |
 | ports | **The demos on it** (outside libcvc). GRL-SNAM: vehicle archetypes in live, fleet and scrub; `HostCars` for `Cars`; the torch squad as pose entities; `SimPacer` and the frame-locked ticks gone; traces on the world's. grl-snam-dbg: the convoy in `arisrvx`'s own holon through `WorldEntities`, its comm force as a force. | L | OW7k |
 
 OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
@@ -2544,6 +2544,45 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
   Not yet: the wall time per arm (`tick_arms` times each arm's world; the arms in one world step
   together), and a leg's arming as a world trace's event (a replay steps the world the same but
   keeps no nav_stats).
+
+- **As built (OW7k (a), the template's cars on its document's own world; 2026-12-10).** A survey of
+  cars.py found what `Cars`' callers use that `HostCars` lacked: starts, goals and a policy; a
+  plant per car (`humvee,roboracer`, `dynamic:roboracer`); the navigator's settings read live from
+  `nav.*`; its drive telemetry and belief; and rays cast the same way for every car. `CophControl`
+  needs nothing of `Cars`: it reads a `CarsState`.
+  - **C++.** `WorldVehicles::set_nav_keys(on, prefix)`: each navigator runs `sim_world::pull` on
+    `<prefix>.nav` before each of its ticks, which seeds an unset key with the navigator's value,
+    so a settings panel starts at the effective one. It is off by default, kept by `save_state`,
+    and not a trace event. An archetype's own vehicle is a per-agent column, which a
+    `nav.vehicle.*` scalar does not override.
+  - **Python.** `WorldEntities.spawn(..., plant=)`, `set_nav_keys` and `belief(plant)`.
+    `HostCars` takes `starts`, `goals`, `nav_weights` / `sha256`, `collision_group` and `prefix`,
+    and a vehicle named as `Cars` names plants over the document's archetypes
+    (`host_vehicles`). Its rays are the world's (`WorldEntities.rays`, from each chassis's
+    centre), and under the navigator `CarsState.nav` carries the drive telemetry. Its `World`
+    samples the grid's height and is named for the world on.
+  - **The template.** `cars.ari` carries its worlds in its scene, one node per world (`data`,
+    the city cropped by `region:`; `generated`; `flat`, the walled square), and its cars as
+    `world: vehicles:` archetypes (`humvee`, `roboracer`). `run()` drives a `HostCars` there by
+    default; `--world-doc` and `--gym` are as before. `run.world` sets `scene.world.source`, and
+    the cars spawn again once the world is up; a `world.*` setting asks the generated world
+    anew; `nav_plant.vehicle` spawns them on another plant. The world draws the cars; the
+    template draws their goals, tracks and predicted paths and drives the camera.
+    `--controller coph` is `CophControl` over the cars' state (CoPH over entities). `Cars` and
+    its world builders are unchanged for nav_lab and scripts, until (b) and (c).
+  - **Tests.** `test_pycvc_gl_host_cars`:
+    - `host_vehicles`' mapping;
+    - cars placed at their starts facing their goals, on the plant asked for;
+    - the world's rays matching the grid's;
+    - the telemetry and belief;
+    - a `nav.*` key seeded and kept.
+
+    `test_pycvc_gl_cars`: the template headless on the flat, generated (its `--set world.*`
+    applied) and local-bundle worlds, the navigator, CoPH, `--copy`. Both drawn offscreen too.
+
+  Not yet: `nav_plant.*` (`plant_host`'s margins and latency) has no counterpart for the world's
+  plants; the settings a run sets are not in a world trace; `run.crop` is the city node's
+  `region:` (fixed in the document) rather than a setting.
 
 **Open:**
 

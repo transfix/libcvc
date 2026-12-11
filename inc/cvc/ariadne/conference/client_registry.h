@@ -42,7 +42,9 @@ namespace conference {
 // Every client that connects gets a client id: "c" and 31 hex digits of a salted hash of its
 // device id (state_identity.h's default_device_id, scoped to the relay, as its Hello carries it),
 // so it is also a state name. A client that sends no device id is hashed on its addresses
-// instead. Each id gets a record: its username, its device tag, and
+// instead, the public one by its /64 when it is IPv6 (address_group, state_identity.h: one host
+// can use any address in its /64), the local one whole. Each id gets a record: its username,
+// its device tag, and
 // a log of its connections with their addresses and whether each is still open.
 //
 // The id is an identifier, not a credential: anyone who knows a device's inputs can compute its
@@ -145,7 +147,8 @@ public:
 
   explicit client_registry(options o);
 
-  // The client id for a device id, or, when DEVICE_ID is "", for its two addresses.
+  // The client id for a device id, or, when DEVICE_ID is "", for its two addresses: the local one
+  // as it is, the public one by address_group (an IPv4 address as it is, an IPv6 one as its /64).
   std::string client_id(const std::string &device_id, const std::string &local_address,
                         const std::string &public_address) const;
 
@@ -190,7 +193,8 @@ public:
                              std::size_t max = kUsernameMax);
   static constexpr std::size_t kUsernameMax = 32;
   // An address as a transport reports it ("ipv4:1.2.3.4:5678", "ipv6:[::1]:5678", "1.2.3.4:5678")
-  // without its scheme, brackets or port.
+  // without its scheme, brackets or port; an IPv4-mapped one ("[::ffff:1.2.3.4]:5678", a
+  // dual-stack listener's IPv4 peer) as its IPv4 address.
   static std::string address_host(const std::string &address);
   // TP in UTC, ISO 8601 to the second ("2026-11-16T01:02:03Z").
   static std::string utc_iso(std::chrono::system_clock::time_point tp);
@@ -342,7 +346,8 @@ private:
 
 // How many wrong rcon passwords a relay takes (ID3): after kFreeTries from one address, or by one
 // client, it checks no more from that address or client for kFirstLockS, and twice as long after
-// each further one (at most kMaxLockS). A right password clears both.
+// each further one (at most kMaxLockS). A right password clears both. An IPv6 address counts as
+// its /64 (address_group), so moving within it starts no fresh count.
 class rcon_guard {
 public:
   static constexpr int kFreeTries = 3;
@@ -359,7 +364,7 @@ private:
     double lock_s = 0.0, locked_until = 0.0, last_s = 0.0;
   };
   void fail_one(const std::string &key, double now_s);
-  std::map<std::string, entry> _by; // "a:<address>", "c:<client id>"
+  std::map<std::string, entry> _by; // "a:<address group>", "c:<client id>"
   static constexpr std::size_t kMaxEntries = 8192;
 };
 

@@ -198,12 +198,13 @@ public:
   // (OW7i): its nav@1 policy, a .cvcnav path held to `sha256` when one is given ("" its fleet's,
   // else the built-in net), as set_policy() gives one later. `collision_group` (OW7i): 0 none;
   // entities in two different groups neither touch nor steer around each other (training arms
-  // in one world), and all meet the world and those in none.
+  // in one world), and all meet the world and those in none. `plant` (OW7k): jolt, kinematic,
+  // dynamic or dynamic4w in place of its archetype's ("" the archetype's).
   unsigned long long spawn(const std::string &archetype, const std::string &name = "",
                            const std::string &controller = "", int team = 0,
                            PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0,
                            const std::string &policy = "", const std::string &sha256 = "",
-                           unsigned long collision_group = 0) {
+                           unsigned long collision_group = 0, const std::string &plant = "") {
     const auto held = hold();
     why_.clear();
     cvc::ariadne::WorldVehicles *v = vehicles();
@@ -222,6 +223,7 @@ public:
       throw std::invalid_argument("pycvc.WorldEntities.spawn: collision_group must be below "
                                   "4294967295");
     s.collision_group = static_cast<std::uint32_t>(collision_group);
+    s.plant = plant;
     s.policy = policy;
     s.policy_sha256 = policy.empty() ? std::string() : sha256;
     if (at && at != Py_None) {
@@ -452,6 +454,34 @@ public:
       return false;
     v->set_drive_telemetry(on);
     return true;
+  }
+  // OW7k: whether each navigator reads the settings under <prefix>.nav before each of its ticks
+  // (WorldVehicles::set_nav_keys), as a host's settings panel edits them. False without a world
+  // with vehicles.
+  bool set_nav_keys(bool on, const std::string &prefix = "") {
+    const auto held = hold();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    if (!v)
+      return false;
+    v->set_nav_keys(on, prefix);
+    return true;
+  }
+  // OW7k: the occupancy plant `plant`'s navigator plans on now (WorldVehicles::belief): (rows,
+  // cols) uint8, 1 blocked, row 0 at min_y; the grid under known, its belief under fog. None
+  // when that plant has no navigator.
+  PyObject *belief(const std::string &plant) const {
+    const auto held = hold();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    std::vector<std::uint8_t> occ;
+    int rows = 0, cols = 0;
+    if (!v || !v->belief(plant, occ, rows, cols) ||
+        occ.size() != static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols))
+      Py_RETURN_NONE;
+    npy_intp dims[2] = {rows, cols};
+    PyObject *a = PyArray_ZEROS(2, dims, NPY_UINT8, 0);
+    if (a && !occ.empty())
+      std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject *>(a)), occ.data(), occ.size());
+    return a;
   }
   // OW7i: the navigators' drive on their last tick, for each entity a navigator drives, while
   // they keep it (set_drive_telemetry): a dict of (N,) arrays named as
@@ -1109,6 +1139,7 @@ host_function make_host_function(const std::string &name, PyObject *fn, bool is_
 %feature("kwargs") WorldEntities::set_policy;
 %feature("kwargs") WorldEntities::rays;
 %feature("kwargs") WorldEntities::begin_nav_stats;
+%feature("kwargs") WorldEntities::set_nav_keys;
 // The recorder WorldEntities.record() is given lives as long as the WorldEntities that records.
 %pythonappend WorldEntities::record %{
   self._recorder = recorder
@@ -1124,7 +1155,7 @@ public:
                            const std::string &controller = "", int team = 0,
                            PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0,
                            const std::string &policy = "", const std::string &sha256 = "",
-                           unsigned long collision_group = 0);
+                           unsigned long collision_group = 0, const std::string &plant = "");
   std::string why() const;
   bool despawn(unsigned long long id);
   bool set_intent(unsigned long long id, PyObject *steer = nullptr, PyObject *accel = nullptr,
@@ -1144,6 +1175,8 @@ public:
                   const std::string &sha256 = "");
   PyObject *policy(unsigned long long id) const;
   bool set_drive_telemetry(bool on);
+  bool set_nav_keys(bool on, const std::string &prefix = "");
+  PyObject *belief(const std::string &plant) const;
   PyObject *drive_telemetry() const;
   bool begin_nav_stats(unsigned long long id, double speed_eps_mps = 0.10,
                        double turn_event_rad = 0.20, double clear_safety_m = 2.0,

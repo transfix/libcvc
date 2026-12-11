@@ -904,6 +904,8 @@ struct WorldVehicles::impl {
   bool brake_people = true;                  // the navigators brake for the movers (OW7c)
   std::string sense = "known"; // what the navigators know: known or fog (set_sense)
   bool drive_tel = false;  // the navigators capture their drive (set_drive_telemetry)
+  bool nav_keys = false;   // the navigators read <nav_prefix>.nav before each tick (set_nav_keys)
+  std::string nav_prefix;
 
   // A fleet: the entities on one plant, with a navigator of their own over the grid (a navigator
   // drives one plant). Their bodies are all in the one physics world, so they meet each other and
@@ -3184,6 +3186,8 @@ struct WorldVehicles::impl {
       } else if (!f->sim->foreign_agents().empty()) {
         f->sim->set_foreign_agents({});
       }
+      if (nav_keys && app)
+        f->sim->pull(*app, nav_prefix);
       f->sim->step(1);
       f->tel_fresh = f->sim->capture_drive_telemetry();
       if (f->plant == "kinematic") {
@@ -4514,6 +4518,11 @@ void WorldVehicles::set_drive_telemetry(bool on) {
 }
 bool WorldVehicles::drive_telemetry() const { return _impl->drive_tel; }
 
+void WorldVehicles::set_nav_keys(bool on, const std::string &prefix) {
+  _impl->nav_keys = on;
+  _impl->nav_prefix = on ? prefix : std::string();
+}
+
 bool WorldVehicles::command(std::uint64_t id, double steer, double accel) {
   for (impl::entity &e : _impl->ents)
     if (e.id == id) {
@@ -5233,7 +5242,8 @@ struct WorldVehicles::saved_state::data {
   bool have_phase = false;
   std::uint64_t phase = 0;
   std::uint64_t draws = 0;
-  bool wander = true, avoid = true, brake_people = true, drive_tel = false;
+  bool wander = true, avoid = true, brake_people = true, drive_tel = false, nav_keys = false;
+  std::string nav_prefix;
   std::vector<std::array<double, 2>> movers;
   std::vector<ph::body_id> people;
   std::string sense;
@@ -5308,6 +5318,8 @@ WorldVehicles::saved_state WorldVehicles::save_state() const {
   x->avoid = d.avoid;
   x->brake_people = d.brake_people;
   x->drive_tel = d.drive_tel;
+  x->nav_keys = d.nav_keys;
+  x->nav_prefix = d.nav_prefix;
   x->movers = d.movers;
   x->people = d.people;
   x->sense = d.sense;
@@ -5405,6 +5417,8 @@ void WorldVehicles::restore_state(const saved_state &s) {
   d.avoid = x.avoid;
   d.brake_people = x.brake_people;
   d.drive_tel = x.drive_tel;
+  d.nav_keys = x.nav_keys;
+  d.nav_prefix = x.nav_prefix;
   d.movers = x.movers;
   d.people = x.people;
   d.sense = x.sense;
