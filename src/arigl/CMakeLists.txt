@@ -273,10 +273,10 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   # started on one machine share the default one, and the relay keeps one record, so one username,
   # per device id (client_registry.h). Both would then show under whichever name was asked for
   # last, and neither would find the other by name. Each client gives up by itself (the document's
-  # 1500 ticks, then --frames 1800: 75 s and 90 s at snapshot's 20 frames a second), and
-  # relay_pair.py stops any still running at 100 s, inside the ctest's 120, so a failure prints
-  # what each wrote. Over gRPC and the WebSocket. relay_pair.py needs only an interpreter, which a
-  # build without ariglx has not looked up (as in src/arisrv).
+  # 75 s budget, which bounds its every wait, then --frames 1800: 90 s at snapshot's 20 frames a
+  # second), and relay_pair.py stops any still running at 100 s, inside the ctest's 120, so a
+  # failure prints what each wrote. Over gRPC and the WebSocket. relay_pair.py needs only an
+  # interpreter, which a build without ariglx has not looked up (as in src/arisrv).
   if(TARGET arisrv AND NOT Python3_EXECUTABLE)
     find_package(Python3 QUIET COMPONENTS Interpreter)
   endif()
