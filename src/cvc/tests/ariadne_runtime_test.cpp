@@ -16023,6 +16023,66 @@ root:
   fs::remove_all(dir);
 }
 
+// ARIADNE_SHELL.md 4.6 a module's dataset whose uri: is { arg: <name> } loads the file its own
+// command line names, linked at its sub-prefix before its init: runs: a load:'s argv relative to
+// the document that holds the load:, a mounts: entry's relative to the slot's document (here
+// app/other.json: the entry, opened from a file, reads only its own directory), and its args:
+// default relative to the module's own directory.
+TEST(AriadneMounts, AModulesArgDatasetLoadsWhatItsCommandLineNames) {
+  const TempPath dir("ariadne_mounts_arg_data");
+  write_doc(dir, "data/m.json", "{\"from\": \"argv\"}");
+  write_doc(dir, "app/other.json", "{\"from\": \"entry\"}");
+  write_doc(dir, "app/t.json", "{\"from\": \"default\"}");
+  const fs::path viewer =
+      write_doc(dir, "app/viewer.ari", R"(meta: { name: Viewer, min_libcvc: "0.0.0" }
+args:
+  model: string
+  table: { type: string, default: t.json }
+data:
+  m: { uri: { arg: model }, as: json }
+  t: { uri: { arg: table }, as: json }
+init: (state-set "saw" (if (is-null (state-get "data.m.status")) "no" "yes"))
+)");
+  const fs::path shell = write_doc(dir, "shell.ari", R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+root:
+  - load: app/viewer.ari
+    as: st
+    argv: [--model, data/m.json]
+  - mounts: apps
+)");
+  cvc::app app;
+  AppRuntime art(app, "ui.shell");
+  TrayBackend be;
+  art.set_backend(be);
+  art.load(shell.string());
+  Runtime &rt = art.runtime();
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.o.argv").value("--model app/other.json");
+  tree("ui.shell.apps.o.uri").value(viewer.generic_string());
+  const auto file_of = [&](const std::string &key) {
+    const std::vector<std::string> files = data_files(app, key);
+    if (files.size() != 1)
+      return std::string();
+    const DataBytes b = data_file(app, key, files[0]);
+    return b ? *b : std::string();
+  };
+  const auto ready = [&](const std::string &sub) {
+    const std::string at = "ui.shell.includes." + sub + ".data.";
+    return data_status(app, at + "m") == "ready" && data_status(app, at + "t") == "ready";
+  };
+  ASSERT_TRUE(pump_until(
+      rt, [&] { return ready("st") && ready("o"); }, 30000))
+      << sval(app, "ui.shell.apps.o.error") << "\n"
+      << data_status(app, "ui.shell.includes.st.data.m") << "\n"
+      << be.dump();
+  EXPECT_EQ(peek(app, "ui.shell.includes.st.saw"), "yes") << "linked before its init: ran";
+  EXPECT_EQ(file_of("ui.shell.includes.st.data.m"), "{\"from\": \"argv\"}");
+  EXPECT_EQ(file_of("ui.shell.includes.st.data.t"), "{\"from\": \"default\"}");
+  EXPECT_EQ(file_of("ui.shell.includes.o.data.m"), "{\"from\": \"entry\"}");
+  EXPECT_EQ(file_of("ui.shell.includes.o.data.t"), "{\"from\": \"default\"}");
+  fs::remove_all(dir);
+}
+
 // (app-open URI [AS [ARGS]]) writes the calling document's entry and returns its id; picking one
 // already open returns it; ARGS that is not a dict is a TypeError that leaves the entry as it was;
 // (app-close AS) removes it. A mounted document's programs may not.
