@@ -323,6 +323,124 @@ TEST(RoomMediaClient, NothingIsSentDetached) {
   EXPECT_EQ(l.count(), 0u);
 }
 
+// A relay link's client (options::link) beside arigl's conference's, on one output.
+cf::room_media_client::options link_opts(const std::string &pid, const std::string &base) {
+  cf::room_media_client::options o = opts(pid);
+  o.base = base;
+  o.link = true;
+  return o;
+}
+
+TEST(RoomMediaClient, ALinksVoicesAreItsOwnInTheSharedMixerAndGoWithIt) {
+  cvc::app app;
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  cf::room_media_client conference(app, out, opts("alice"));
+  auto call =
+      std::make_unique<cf::room_media_client>(app, out, link_opts("alice_c", "doc.relays.rl1"));
+  conference.set_clock(1.0, 10.0);
+  call->set_clock(1.0, 10.0);
+  conference.on_frame(peer_mic("bob", 0.25f, 1.0, 1));
+  call->on_frame(peer_mic("carol", 0.25f, 1.0, 1));
+  conference.drain();
+  call->drain();
+  EXPECT_GT(out->mixer().buffered_s("bob"), 0.0);
+  EXPECT_GT(out->mixer().buffered_s("doc.relays.rl1/carol"), 0.0);
+  conference.mix(nullptr);
+  call->mix(nullptr);
+  // Each describes its own voices, where its document reads them.
+  EXPECT_FALSE(get(app, "doc.media.bob.jb.buffered").empty());
+  EXPECT_FALSE(get(app, "doc.relays.rl1.media.carol.jb.buffered").empty());
+  EXPECT_EQ(app.root().findDescendant("doc.relays.rl1.media.bob"), nullptr);
+  EXPECT_EQ(app.root().findDescendant("doc.media.carol"), nullptr);
+  // The link closes: its voices leave the mix, and its state goes; the conference's stay.
+  call.reset();
+  cvc::voice_mixer::peer_stats st;
+  EXPECT_FALSE(out->mixer().stats("doc.relays.rl1/carol", st));
+  EXPECT_TRUE(out->mixer().stats("bob", st));
+  EXPECT_EQ(app.root().findDescendant("doc.relays.rl1.media"), nullptr);
+  EXPECT_FALSE(get(app, "doc.media.bob.jb.buffered").empty());
+}
+
+TEST(RoomMediaClient, ALinksPublishingStopsWithItsCapture) {
+  cvc::app app;
+  link l;
+  cf::room_media_client c(app, nullptr, link_opts("alice", "doc.relays.rl1"));
+  c.attach(l.fn());
+  auto cam = open_camera(app);
+  ASSERT_TRUE(cam);
+  const std::string token = cam->token();
+  c.publish("camera", token);
+  EXPECT_EQ(get(app, "doc.relays.rl1.publish.camera"), token);
+  c.set_clock(1.0, 10.0);
+  c.forward(1.0);
+  put_picture(*cam, 1, 0.0);
+  c.forward(1.0);
+  EXPECT_EQ(l.take().size(), 1u);
+  cam.reset(); // the capture's stream closes
+  c.forward(1.0);
+  EXPECT_TRUE(l.take().empty());
+  EXPECT_EQ(get(app, "doc.relays.rl1.publish.camera"), "");
+  c.publish_activity(nullptr);
+  bool off = false;
+  EXPECT_TRUE(cf::read_participant_video_off(app, "r", "alice", off));
+  EXPECT_TRUE(off); // viewers show its camera as off
+}
+
+TEST(RoomMediaClient, AMuteNamesTheStreamByItsToken) {
+  cvc::app app;
+  link l;
+  cf::room_media_client c(app, nullptr, link_opts("alice", "doc.relays.rl1"));
+  c.attach(l.fn());
+  auto mic = open_mic(app);
+  auto cam = open_camera(app);
+  ASSERT_TRUE(mic && cam);
+  c.publish("mic", mic->token());
+  c.publish("camera", cam->token());
+  EXPECT_FALSE(c.mute("streams.nothing", true));
+  EXPECT_TRUE(c.mute(cam->token(), true));
+  c.publish_activity(nullptr);
+  bool off = false;
+  EXPECT_TRUE(cf::read_participant_video_off(app, "r", "alice", off));
+  EXPECT_TRUE(off);
+  EXPECT_TRUE(c.mute(mic->token(), true));
+  c.set_clock(1.0, 10.0);
+  c.forward(1.0);
+  put_chunk(*mic, 0.25f, 0.0);
+  c.forward(1.0);
+  EXPECT_TRUE(l.take().empty()); // a mic turned off sends nothing, however loud
+  EXPECT_TRUE(c.mute(mic->token(), false));
+  put_chunk(*mic, 0.25f, 0.02);
+  c.forward(1.0);
+  EXPECT_FALSE(l.take().empty());
+}
+
+TEST(RoomMediaClient, ALinksMembersHaveVolumeAndMuteUnderItsState) {
+  cvc::app app;
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  cf::room_media_client c(app, out, link_opts("alice", "doc.relays.rl1"));
+  c.set_clock(1.0, 10.0);
+  c.on_frame(peer_mic("bob", 0.25f, 1.0, 1));
+  c.drain();
+  cvc::state::instance(app)("doc.relays.rl1.peer.bob.muted").value("1");
+  c.mix(nullptr);
+  std::vector<float> mixed(kChunk, 1.0f);
+  out->mixer().pull(mixed.data(), mixed.size(), 20.0);
+  float peak = 0.0f;
+  for (float s : mixed)
+    peak = (std::max)(peak, std::fabs(s));
+  EXPECT_EQ(peak, 0.0f); // muted here
+}
+
+TEST(MediaOutput, AnAppHasOneUnlessItsHostInstalledAnother) {
+  cvc::app app;
+  const std::shared_ptr<cf::media_output> made = cf::media_output::for_app(app);
+  ASSERT_TRUE(made);
+  EXPECT_EQ(cf::media_output::for_app(app), made);
+  auto mine = std::make_shared<cf::media_output>(kRate, 1);
+  cf::media_output::install(app, mine);
+  EXPECT_EQ(cf::media_output::for_app(app), mine);
+}
+
 TEST(MediaOutput, OpensItsDeviceOnceAndClosesItBeforeItsMixer) {
   int opens = 0, closes = 0;
   {

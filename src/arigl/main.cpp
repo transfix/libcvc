@@ -116,6 +116,7 @@
 // (native gRPC). register_conference supplies the room verbs and the shard/transport are wired here
 // in the host; both transports carry the canonical media_frame and interop via the relay's router.
 #include <cvc/ariadne/conference/avatar_panel.h>    // the Avatar window: settings, energy, ledger
+#include <cvc/ariadne/conference/relay_links.h>     // relay-open beside the conference (CR2b)
 #include <cvc/ariadne/conference/room_aoi.h>        // the relay's AOI params -> peers' audio gain
 #include <cvc/ariadne/conference/room_calls.h>      // room-call: the relay's functions
 #include <cvc/ariadne/conference/room_intrinsics.h> // seed_client_state, room_join, room_reassert
@@ -538,7 +539,7 @@ void print_warnings(std::vector<std::string> warnings) {
 // wrong (exit 2).
 std::shared_ptr<cvc::ariadne::conference::relay_session>
 attach_document_relay(cvc::app &app, ari::AppRuntime &rt, const ari::HostOptions &o,
-                      bool conference) {
+                      bool conference, std::function<void()> narrow_conference = {}) {
   if (conference && !o.relay.empty())
     std::fprintf(stderr,
                  "arigl: --relay: CVC_ARIADNE_RELAY's conference holds the relay link; "
@@ -551,7 +552,46 @@ attach_document_relay(cvc::app &app, ari::AppRuntime &rt, const ari::HostOptions
       [](const std::string &n) { std::fprintf(stderr, "%s: %s\n", kRuntimeName, n.c_str()); });
   if (!relay)
     std::fprintf(stderr, "arigl: %s\n", error.c_str());
+  else if (conference)
+    // A call beside the conference (ARIADNE_CALLS.md §3.2): the document opens its own links
+    // (relay-open), and the conference sends only its own participant once one is open.
+    cvc::ariadne::conference::attach_relay_links(app, rt, {}, std::move(narrow_conference));
   return relay;
+}
+
+// The app's one audio output (room_media.h): every voice, the conference's and each relay link's,
+// plays through it, from the device opened on it (open_audio_output_pull) once there is one to
+// play. Its device thread pulls the mix at the device's pace.
+void install_audio_output(cvc::app &app) {
+  constexpr int kRate = 48000, kChannels = 1;
+  auto out = std::make_shared<cvc::ariadne::conference::media_output>(kRate, kChannels, "arigl");
+  auto sink = std::make_shared<std::unique_ptr<cvc::gl::playback::audio_output>>();
+  cvc::ariadne::conference::media_output::device dev;
+  dev.open = [sink](cvc::voice_mixer &mixer, double &period_s, std::string &name) {
+    cvc::gl::playback::audio_output_spec spec;
+    spec.sample_rate = mixer.rate();
+    spec.channels = mixer.channels();
+    cvc::gl::playback::audio_output_open opened =
+        cvc::gl::playback::open_audio_output_pull(spec, [v = &mixer](float *o, std::size_t frames) {
+          v->pull(o, frames,
+                  std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
+                      .count());
+        });
+    if (!opened.sink)
+      return false;
+    period_s = opened.sink->device_period_s();
+    name = opened.name;
+    *sink = std::move(opened.sink);
+    return true;
+  };
+  dev.queued_s = [sink] {
+    return *sink ? static_cast<double>((*sink)->queued_bytes()) /
+                       (static_cast<double>(kRate) * kChannels * sizeof(float))
+                 : 0.0;
+  };
+  dev.close = [sink] { sink->reset(); };
+  out->set_device(std::move(dev));
+  cvc::ariadne::conference::media_output::install(app, std::move(out));
 }
 
 void note_misplaced(const ari::AppRuntime &rt, const ari::HostOptions &o) {
@@ -882,13 +922,9 @@ struct ConferenceSession {
 
   // Our media and the peers' (room_media.h, ARIADNE_CALLS.md §3.2): the camera and mic we send
   // (the .ari puts their tokens in cam_token / mic_token), and each peer's voice and camera. Every
-  // voice plays through out_, the one output: its mixer holds a jitter buffer per peer, and the
-  // device opened on it (open_audio_output_pull) pulls the mix at its own pace. It is opened on the
-  // frame's thread once there is audio to play. mix_out_ is out_'s device, declared first so that
-  // out_, which closes it, goes before it; media_ is made in setup(), before the transport, which
-  // hands it the relay's media frames.
-  static constexpr int kVoiceRate = 48000, kVoiceChannels = 1;
-  std::unique_ptr<cvc::gl::playback::audio_output> mix_out_;
+  // voice plays through out_, the app's one output (install_audio_output): its mixer holds a
+  // jitter buffer per peer, and the device opened on it pulls the mix at its own pace. media_ is
+  // made in setup(), before the transport, which hands it the relay's media frames.
   std::shared_ptr<cvc::ariadne::conference::media_output> out_;
   std::unique_ptr<cvc::ariadne::conference::room_media_client> media_;
   // Natively the audio is off the frame's thread (CVC_ARIGL_AUDIO_THREADS=0 puts it back); in a
@@ -1026,31 +1062,9 @@ struct ConferenceSession {
     std::fprintf(stderr, "arigl: conference: audio %s\n",
                  audio_threads_ ? "off the frame (CVC_ARIGL_AUDIO_THREADS=0 puts it on the frame)"
                                 : "on the frame");
-    // The one output, in the format every mic sends (48 kHz mono; a peer's mic in another is not
-    // mixed), and our media, both made before any audio can arrive.
-    out_ = std::make_shared<cvc::ariadne::conference::media_output>(kVoiceRate, kVoiceChannels,
-                                                                    "arigl");
-    cvc::ariadne::conference::media_output::device dev;
-    dev.open = [this](cvc::voice_mixer &mixer, double &period_s, std::string &name) {
-      cvc::gl::playback::audio_output_spec spec;
-      spec.sample_rate = mixer.rate();
-      spec.channels = mixer.channels();
-      cvc::gl::playback::audio_output_open opened = cvc::gl::playback::open_audio_output_pull(
-          spec, [v = &mixer](float *o, std::size_t frames) { v->pull(o, frames, steady_s()); });
-      if (!opened.sink)
-        return false;
-      period_s = opened.sink->device_period_s();
-      name = opened.name;
-      mix_out_ = std::move(opened.sink);
-      return true;
-    };
-    dev.queued_s = [this] {
-      return mix_out_ ? static_cast<double>(mix_out_->queued_bytes()) /
-                            (static_cast<double>(kVoiceRate) * kVoiceChannels * sizeof(float))
-                      : 0.0;
-    };
-    dev.close = [this] { mix_out_.reset(); };
-    out_->set_device(std::move(dev));
+    // The app's one output (install_audio_output), in the format every mic sends (48 kHz mono; a
+    // peer's mic in another is not mixed), and our media, both made before any audio can arrive.
+    out_ = cvc::ariadne::conference::media_output::for_app(app);
     cvc::ariadne::conference::room_media_client::options mediaOpts;
     mediaOpts.base = prefix;
     mediaOpts.room = room;
@@ -1243,6 +1257,17 @@ struct ConferenceSession {
   static double steady_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
+  }
+
+  // A link opened beside the conference (relay-open, ARIADNE_CALLS.md §3.2): from now on the
+  // conference sends only our own participant's subtree and takes only its room's, as each link
+  // does, so a call's state never reaches the conference's relay. Once, on the frame's thread.
+  void narrow_to_own_room() {
+    if (!shard || room_.empty() || pid_.empty())
+      return;
+    shard->add_publish_prefix(cvc::ariadne::conference::room_participant_path(room_, pid_));
+    shard->add_interest("conf.rooms." + room_);
+    shard->remove_interest("conf");
   }
 
   void net_step() {
@@ -1894,6 +1919,7 @@ struct ConferenceSession {
   void pump() {}
   void finish_view() {}
   void stop() {}
+  void narrow_to_own_room() {}
 #endif
 };
 
@@ -2029,6 +2055,7 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
   // joins a hosted room.
   cvc::gl::SdlGamepad pad; // the first gamepad plugged in: the room's controls and the Controls
                            // window read it (declared first: it outlives the session)
+  install_audio_output(app); // before the conference and the document's links play through it
   ConferenceSession conf;
   // A conference-setup failure must not take down the runtime — fall back to running the document
   // locally (no relay) and say why, rather than letting the exception abort main.
@@ -2039,7 +2066,8 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
     std::fprintf(stderr, "arigl: conference setup failed (%s); running the document locally\n",
                  e.what());
   }
-  const auto relay = attach_document_relay(app, rt.app_runtime(), o, conf.active);
+  const auto relay = attach_document_relay(app, rt.app_runtime(), o, conf.active,
+                                           [&conf] { conf.narrow_to_own_room(); });
   if (!relay)
     return 2;
   for (const std::string &d : o.component_paths)

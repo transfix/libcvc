@@ -129,6 +129,29 @@ void media_output::close() {
     _device.close();
 }
 
+namespace {
+// The app's installed output (media_output::install / for_app).
+struct installed_output {
+  static constexpr const char *app_slot = "cvc.ariadne.media-output";
+  std::mutex mu;
+  std::shared_ptr<media_output> out;
+};
+} // namespace
+
+void media_output::install(cvc::app &app, std::shared_ptr<media_output> out) {
+  installed_output &slot = app.slot<installed_output>();
+  std::lock_guard<std::mutex> lk(slot.mu);
+  slot.out = std::move(out);
+}
+
+std::shared_ptr<media_output> media_output::for_app(cvc::app &app) {
+  installed_output &slot = app.slot<installed_output>();
+  std::lock_guard<std::mutex> lk(slot.mu);
+  if (!slot.out)
+    slot.out = std::make_shared<media_output>(48000, 1);
+  return slot.out;
+}
+
 // ── room_media_client ──
 
 struct room_media_client::impl {
@@ -142,6 +165,9 @@ struct room_media_client::impl {
   static std::string media_key(const std::string &pid, const char *leaf) {
     return "media." + pid + "." + leaf;
   }
+  // PID's voice in the shared mixer: a link's begin with "<base>/" (options::link).
+  std::string mixer_prefix() const { return opt.link ? opt.base + "/" : std::string(); }
+  std::string mkey(const std::string &pid) const { return mixer_prefix() + pid; }
 
   // ── sending ──
   std::mutex send_mu; // covers send: a send in progress finishes before detach() returns
@@ -163,6 +189,8 @@ struct room_media_client::impl {
     std::shared_ptr<sx::subscription> sub;
     std::int64_t last_seq = -1;
   };
+  // pub_mu covers pubs: publish() is a document verb's (any thread), forward() the frame's.
+  std::mutex pub_mu;
   publisher pubs[2] = {{"camera", false, {}, {}, -1}, {"mic", true, {}, {}, -1}};
   publisher *pub(const std::string &kind) {
     for (publisher &p : pubs)
@@ -170,8 +198,11 @@ struct room_media_client::impl {
         return &p;
     return nullptr;
   }
-  bool camera_off = false;
+  std::atomic<bool> camera_off{false};
+  std::atomic<bool> mic_off{false};
+  std::atomic<bool> camera_gone{false}; // a link's camera stream closed: nothing to send, as off
   bool video_off_written = false; // our video.off leaf's value
+  std::atomic<bool> taking{true}; // the relay's frames are taken in (until stop())
 
   // Natively (audio_threads) our mic goes out on a thread of its own (mic_send_loop) as the
   // producer delivers each chunk. The frame still binds the stream (forward) and hands the
@@ -254,6 +285,7 @@ struct room_media_client::impl {
   // ── sending ──
 
   void forward(double stamp, bool audio_only) {
+    std::lock_guard<std::mutex> lk(pub_mu);
     auto &reg = sx::stream_registry::for_app(app);
     for (publisher &p : pubs) {
       if (audio_only && !p.ring)
@@ -262,6 +294,16 @@ struct room_media_client::impl {
         continue;
       // The mic off the frame: bound here, drained by its sender (mic_send_loop).
       const bool sender = p.ring && opt.audio_threads;
+      if (p.sub && !reg.lookup(p.token)) { // its stream closed: bound afresh if it opens again
+        p.sub.reset();
+        p.last_seq = -1;
+        if (sender)
+          hand_mic(nullptr);
+        if (opt.link) { // a link's publishing stops with its capture
+          unpublished(p);
+          continue;
+        }
+      }
       if (!p.sub) {
         sx::stream_channel *ch = reg.lookup(p.token);
         if (!ch)
@@ -288,6 +330,19 @@ struct room_media_client::impl {
     }
   }
 
+  // A link's <base>.publish.<kind>: the token it sends as KIND ("" none).
+  void show_published(const publisher &p) {
+    if (opt.link)
+      cvc::state::instance(app)(key("publish." + p.kind)).value(p.token);
+  }
+  // P's stream closed: nothing more of it goes, and a camera shows as off.
+  void unpublished(publisher &p) {
+    p.token.clear();
+    show_published(p);
+    if (p.kind == "camera")
+      camera_gone = true;
+  }
+
   void forward_frame(publisher &p, const sx::frame &f, double stamp) {
     p.last_seq = f.seq;
     if (p.kind == "mic") {
@@ -295,13 +350,18 @@ struct room_media_client::impl {
       return;
     }
     // A camera that is off sends nothing: viewers show "camera off" from our video.off leaf.
-    if (!camera_off)
+    if (!camera_off && !camera_gone)
       send_frame(p.kind, f, stamp);
   }
 
   // Send our mic chunk F, captured by NOW (steady_s), stamped STAMP: in Opus where the build has
   // it, else as it is; nothing through a silence.
   void send_mic(const sx::frame &f, double now, double stamp) {
+    if (mic_off.load()) { // turned off: nothing goes, and the next talk spurt starts afresh
+      if (mic_opus)
+        mic_opus->reset();
+      return;
+    }
     if (f.format.codec == "f32" && f.data && f.size >= sizeof(float)) {
       const double rms = chunk_rms(reinterpret_cast<const float *>(f.data), f.size / sizeof(float));
       // Our own voice activity, so our name lights up in the list too.
@@ -468,6 +528,8 @@ struct room_media_client::impl {
   // where the audio is off the frame, else from drain().
   void receive_voice(const cvc::media_frame &m, double now) {
     std::lock_guard<std::mutex> lk(voice_rx_mu);
+    if (!taking.load())
+      return; // stopped: stop() takes the voices out under this lock, after any push in progress
     voice_rx &rx = voice_rx_by_pid[m.origin_node_id];
     std::vector<float> pcm;
     if (m.codec == "opus") {
@@ -485,7 +547,7 @@ struct room_media_client::impl {
       const int ch = m.channels > 0 ? static_cast<int>(m.channels) : 1;
       cvc::voice_mixer &mx = out->mixer();
       if (rate == mx.rate() && ch == mx.channels()) {
-        mx.push(m.origin_node_id, pcm.data(), pcm.size(), now);
+        mx.push(mkey(m.origin_node_id), pcm.data(), pcm.size(), now);
       } else if (!voice_format_warned) {
         std::fprintf(stderr, "%s: a peer's mic is %d Hz x %d, the mix %d Hz x %d: not mixed\n",
                      opt.log_prefix.c_str(), rate, ch, mx.rate(), mx.channels());
@@ -574,12 +636,32 @@ struct room_media_client::impl {
     take_voice();
   }
 
+  // A link's local controls for each member, from <base>.peer.<pid>.{vol,muted} (unset: as
+  // they were). arigl's conference takes its own (set_peer_controls).
+  void read_link_controls() {
+    for (auto &kv : peers) {
+      if (cvc::state *vol = app.root().findDescendant(key("peer." + kv.first + ".vol"))) {
+        try {
+          const std::string v = vol->value();
+          if (!v.empty())
+            kv.second.volume = (std::max)(0.0f, std::stof(v));
+        } catch (...) {
+        }
+      }
+      if (cvc::state *muted = app.root().findDescendant(key("peer." + kv.first + ".muted")))
+        kv.second.audio_muted = muted->value() == "1" || muted->value() == "true";
+    }
+  }
+
   void mix(const gain_fn &room_gain) {
     cvc::voice_mixer &mx = out->mixer();
+    if (opt.link)
+      read_link_controls();
     for (const auto &kv : peers)
-      mx.set_gain(kv.first, kv.second.audio_muted
-                                ? 0.0f
-                                : kv.second.volume * (room_gain ? room_gain(kv.first) : 1.0f));
+      mx.set_gain(mkey(kv.first),
+                  kv.second.audio_muted
+                      ? 0.0f
+                      : kv.second.volume * (room_gain ? room_gain(kv.first) : 1.0f));
     if (monitor) // each voice's buffer sampled, and the tuning applied
       monitor->step(mx, steady_s(), out->period_s(), out->queued_s());
     if (now_wall < next_voice_log_s)
@@ -587,7 +669,7 @@ struct room_media_client::impl {
     next_voice_log_s = now_wall + kVoiceLogS;
     for (auto &kv : peers) {
       cvc::voice_mixer::peer_stats st;
-      if (!mx.stats(kv.first, st))
+      if (!mx.stats(mkey(kv.first), st))
         continue;
       cvc::voice_mixer::peer_stats &was = kv.second.voice_logged;
       if (st.played_frames == was.played_frames)
@@ -630,7 +712,7 @@ struct room_media_client::impl {
       // nothing of what is heard.
       double target = 1e18;
       if (audio_fresh(pm) && out->is_open())
-        target = pm.last_audio_pts - out_s - mx.buffered_s(kv.first);
+        target = pm.last_audio_pts - out_s - mx.buffered_s(mkey(kv.first));
       std::shared_ptr<std::vector<std::uint8_t>> shown;
       double show_pts = pm.shown_pts;
       while (!pm.vbuf.empty() && pm.vbuf.front().pts <= target) { // every due frame; the last
@@ -663,9 +745,10 @@ struct room_media_client::impl {
     }
     // Our camera on or off, for viewers: no frames go while it is off (forward_frame), so they show
     // "camera off" from this leaf rather than our last frame.
-    if (camera_off != video_off_written) {
-      write_participant_video_off(app, opt.room, opt.pid, camera_off, /*force=*/true);
-      video_off_written = camera_off;
+    const bool video_off = camera_off || camera_gone;
+    if (video_off != video_off_written) {
+      write_participant_video_off(app, opt.room, opt.pid, video_off, /*force=*/true);
+      video_off_written = video_off;
     }
     const auto lit = [&](const std::string &pid, const peer_media *pm) {
       if (pm && pm->talk_until > now_wall)
@@ -690,6 +773,7 @@ room_media_client::room_media_client(cvc::app &app, std::shared_ptr<media_output
           app, out ? std::move(out) : std::make_shared<media_output>(48000, 1), std::move(o))) {
   // Its data and tuning are there before the first audio.
   _impl->monitor = std::make_unique<voice_monitor>(app, _impl->opt.base);
+  _impl->monitor->set_peer_prefix(_impl->mixer_prefix());
   _impl->monitor->describe();
   if (_impl->opt.audio_threads) {
     _impl->mic_run = true;
@@ -710,6 +794,8 @@ void room_media_client::detach() {
 }
 
 void room_media_client::on_frame(const cvc::media_frame &m) {
+  if (!_impl->taking.load())
+    return;
   if (_impl->opt.audio_threads && m.stream_id == "mic" && !m.origin_node_id.empty() &&
       m.origin_node_id != _impl->opt.pid) {
     _impl->receive_voice(m, steady_s());
@@ -720,6 +806,7 @@ void room_media_client::on_frame(const cvc::media_frame &m) {
 }
 
 void room_media_client::publish(const std::string &kind, const std::string &token) {
+  std::lock_guard<std::mutex> lk(_impl->pub_mu);
   impl::publisher *p = _impl->pub(kind);
   if (!p || token == p->token)
     return;
@@ -728,9 +815,31 @@ void room_media_client::publish(const std::string &kind, const std::string &toke
   p->last_seq = -1;
   if (p->ring && _impl->opt.audio_threads)
     _impl->hand_mic(nullptr);
+  if (p->kind == "camera")
+    _impl->camera_gone = false;
+  _impl->show_published(*p);
 }
 
 void room_media_client::set_camera_off(bool off) { _impl->camera_off = off; }
+
+void room_media_client::set_mic_off(bool off) { _impl->mic_off = off; }
+
+bool room_media_client::mute(const std::string &token, bool muted) {
+  std::string kind;
+  {
+    std::lock_guard<std::mutex> lk(_impl->pub_mu);
+    for (const impl::publisher &p : _impl->pubs)
+      if (!token.empty() && p.token == token)
+        kind = p.kind;
+  }
+  if (kind == "camera")
+    set_camera_off(muted);
+  else if (kind == "mic")
+    set_mic_off(muted);
+  return !kind.empty();
+}
+
+const std::string &room_media_client::base() const { return _impl->opt.base; }
 
 void room_media_client::set_peer_controls(const std::string &pid, float volume, bool audio_muted,
                                           bool video_muted) {
@@ -787,11 +896,28 @@ void room_media_client::stop() {
   if (i.stopped)
     return;
   i.stopped = true;
-  i.peers.clear();     // close the peers' camera streams
+  i.taking = false;    // the relay's frames from here on are dropped
   i.stop_mic_sender(); // it sends through the link: joined before the link goes
-  for (impl::publisher &p : i.pubs)
-    p.sub.reset();
+  {
+    std::lock_guard<std::mutex> lk(i.pub_mu);
+    for (impl::publisher &p : i.pubs)
+      p.sub.reset();
+  }
   detach();
+  if (i.opt.link) { // its voices leave the mix, and its state goes
+    cvc::voice_mixer &mx = i.out->mixer();
+    {
+      std::lock_guard<std::mutex> lk(i.voice_rx_mu);
+      for (const auto &kv : i.voice_rx_by_pid)
+        mx.remove(i.mkey(kv.first));
+    }
+    for (const auto &kv : i.peers)
+      mx.remove(i.mkey(kv.first));
+    if (cvc::state *base = i.app.root().findDescendant(i.opt.base))
+      for (const char *leaf : {"media", "publish", "audio"})
+        base->removeChild(leaf);
+  }
+  i.peers.clear(); // close the peers' camera streams
 }
 
 std::size_t room_media_client::peer_count() const { return _impl->peers.size(); }

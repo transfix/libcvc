@@ -54,6 +54,7 @@
 // (device-sign-challenge, relay-device-key), and relay-open reaches only a relay its own network
 // does (a net.origin grant), as for its relay: block (#1715).
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -64,11 +65,30 @@ class AppRuntime;
 namespace conference {
 
 class relay_session;
+class room_media_client;
 
 // The verbs above on `app`, and a frame hook on `rt` that keeps each link and writes its status.
 // HOST is the session of the document's relay: block (attach_relay's), narrowed to its own
-// participant once a link opens. The links close as `rt` goes.
-void attach_relay_links(cvc::app &app, AppRuntime &rt, std::weak_ptr<relay_session> host);
+// participant once a link opens. A host whose relay is not a relay: block's (arigl's
+// conference) gives NARROW_HOST instead, called once, on the frame's thread, as the first link
+// opens. The links close as `rt` goes.
+void attach_relay_links(cvc::app &app, AppRuntime &rt, std::weak_ptr<relay_session> host,
+                        std::function<void()> narrow_host = {});
+
+// What `link:` names for the relay: block a document holds (the media verbs, stream_view).
+constexpr const char *kRelayBlockLink = "relay";
+
+// The media of SCOPE's link HANDLE (ARIADNE_CALLS.md §3.2, room_media.h): a handle SCOPE's
+// relay-open returned, or "relay" for the relay: block SCOPE holds alone (relay_held_by). A
+// document sends only on a link it holds itself: a mounted application can't send on its host's
+// link, or on another application's. Made the first time it is asked for, and from then on the
+// link takes in the relay's media. Null, with WHY, for no such link, or one whose room is not
+// known yet. Its state is at relay_link_media_base.
+std::shared_ptr<room_media_client> relay_link_media(cvc::app &app, const std::string &scope,
+                                                    const std::string &handle, std::string &why);
+// Where that link's media state is: <scope>.relays.<h>, or <scope>.relay; "" for no such link.
+std::string relay_link_media_base(cvc::app &app, const std::string &scope,
+                                  const std::string &handle);
 
 // The session of run-time link HANDLE on `app`, opened under SCOPE (a program's root); null for
 // none (closed, never opened, or another scope's).

@@ -386,6 +386,78 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        "--peer-expect=conference_media_arigl Bob: ok, camera and mic from Alice")
       list(APPEND _stream_tests arisrv_conference_media_arigl_${_scheme})
     endforeach()
+    # Media on a relay: link (ARIADNE_CALLS.md §3.2, CR2b): two arigl clients, not in conference
+    # mode, each send a tone mic and a synthetic camera on their documents' relay: link with
+    # link: "relay", and each sees the other's camera and voice there
+    # (src/arisrv/tests/relay_media_arigl.ari). And nothing is sent without link:: Bob captures
+    # without it, and Alice gets none of his media, while his stream_view on the link gets hers.
+    set(_relay_media_pair
+        "${Python3_EXECUTABLE}" "${_srv_tests}/relay_pair.py" --relay $<TARGET_FILE:arisrv>
+        --client $<TARGET_FILE:arigl> --client-command snapshot --relay-arg=--room
+        --relay-arg=ctest --relay-arg=--state-listen --relay-arg=127.0.0.1:0
+        --relay-arg=--media-listen --relay-arg=127.0.0.1:0 --relay-arg=--ws-listen
+        --relay-arg=127.0.0.1:0 --client-only --client-env=CVC_DEVICE_KEY=${_alice_key}
+        --client-env=CVC_DEVICE_ID=alice-device --client-env=SDL_AUDIODRIVER=dummy --timeout 100
+        --client-arg=--relay-room --client-arg=ctest --client-arg=--frames --client-arg=1800
+        --peer-env=CVC_DEVICE_KEY=${_bob_key} --peer-env=CVC_DEVICE_ID=bob-device
+        --peer-arg=--relay-room --peer-arg=ctest --peer-arg=--frames --peer-arg=1800)
+    # Each client's --png, then the document and its arguments (arigl's flags come first).
+    set(_relay_media_alice "--client-arg=${_srv_tests}/relay_media_arigl.ari" --client-arg=--name
+        --client-arg=Alice --client-arg=--peer --client-arg=Bob)
+    set(_relay_media_bob "--peer-arg=${_srv_tests}/relay_media_arigl.ari" --peer-arg=--name
+        --peer-arg=Bob --peer-arg=--peer --peer-arg=Alice)
+    foreach(_scheme IN LISTS _stream_schemes)
+      add_test(NAME arisrv_relay_media_arigl_${_scheme}
+               COMMAND ${_relay_media_pair} --scheme ${_scheme} --client-arg=--png
+                       "--client-arg=${CMAKE_CURRENT_BINARY_DIR}/relay_media_alice_${_scheme}.png"
+                       ${_relay_media_alice}
+                       "--client-expect=relay_media_arigl Alice: ok, camera and mic from Bob"
+                       --peer-arg=--png
+                       "--peer-arg=${CMAKE_CURRENT_BINARY_DIR}/relay_media_bob_${_scheme}.png"
+                       ${_relay_media_bob}
+                       "--peer-expect=relay_media_arigl Bob: ok, camera and mic from Alice")
+      list(APPEND _stream_tests arisrv_relay_media_arigl_${_scheme})
+    endforeach()
+    add_test(NAME arisrv_relay_media_nolink_arigl
+             COMMAND ${_relay_media_pair} --scheme grpc --client-arg=--png
+                     "--client-arg=${CMAKE_CURRENT_BINARY_DIR}/relay_media_nolink_alice.png"
+                     ${_relay_media_alice} --client-arg=--none --client-arg=yes
+                     "--client-expect=relay_media_arigl Alice: ok, nothing from Bob"
+                     --peer-arg=--png
+                     "--peer-arg=${CMAKE_CURRENT_BINARY_DIR}/relay_media_nolink_bob.png"
+                     ${_relay_media_bob} --peer-arg=--role --peer-arg=nolink
+                     "--peer-expect=relay_media_arigl Bob: ok, camera and mic from Alice")
+    list(APPEND _stream_tests arisrv_relay_media_nolink_arigl)
+    # A mounted application sends only on a link it holds itself: sharer, sharing the document's
+    # relay: connection, is refused link: "relay" and the document's relay-open handle, while the
+    # document's own link: "relay" is taken (src/arisrv/tests/relay_media_mounts.ari).
+    add_test(NAME arisrv_relay_media_mounts_arigl
+             COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/relay_pair.py"
+                     --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arigl>
+                     --client-command snapshot --scheme grpc --relay-arg=--room --relay-arg=ctest
+                     --relay-arg=--state-listen --relay-arg=127.0.0.1:0 --relay-arg=--media-listen
+                     --relay-arg=127.0.0.1:0 --relay-arg=--ws-listen --relay-arg=127.0.0.1:0
+                     --client-only --client-env=CVC_DEVICE_KEY=${_alice_key}
+                     --client-env=SDL_AUDIODRIVER=dummy --timeout 100 --client-arg=--relay-room
+                     --client-arg=ctest --client-arg=--frames --client-arg=900 --client-arg=--png
+                     "--client-arg=${CMAKE_CURRENT_BINARY_DIR}/relay_media_mounts.png"
+                     "--client-arg=${_srv_tests}/relay_media_mounts.ari" --client-arg=--url
+                     "--client-arg={url}" "--client-expect=relay_media_mounts: ok")
+    list(APPEND _stream_tests arisrv_relay_media_mounts_arigl)
+    # Media on a call link (ARIADNE_CALLS.md §3.1, §3.2): two arigl members of one call, each with
+    # a call token minted for its own device's key, open their links with relay-open against stock
+    # arisrv with --call-keys and send each other a mic and a camera on them
+    # (src/arisrv/tests/call_media_arigl.ari, through calls_e2e.py --arigl). One dials gRPC and is
+    # in arigl's conference mode on the main room too; the other dials the WebSocket.
+    if(TARGET arisrv_calls_e2e)
+      add_test(NAME arisrv_calls_arigl
+               COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/calls_e2e.py"
+                       --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arisrv_calls_e2e>
+                       --arigl $<TARGET_FILE:arigl>
+                       --arigl-doc "${_srv_tests}/call_media_arigl.ari")
+      set_tests_properties(arisrv_calls_arigl PROPERTIES RESOURCE_LOCK cvcgl_gl_context
+                           TIMEOUT 420 SKIP_RETURN_CODE 77)
+    endif()
     set_tests_properties(${_stream_tests} PROPERTIES
                          RESOURCE_LOCK cvcgl_gl_context TIMEOUT 120
                          SKIP_REGULAR_EXPRESSION "built without yaml-cpp")

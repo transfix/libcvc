@@ -10,7 +10,8 @@
 #include <cvc/ariadne/conference/relay_session.h>
 #include <cvc/ariadne/conference/room_calls.h>
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path
-#include <cvc/ariadne/conference/room_net.h>        // read_participant_device_key: a stream's peer
+#include <cvc/ariadne/conference/room_media.h>
+#include <cvc/ariadne/conference/room_net.h> // read_participant_device_key: a stream's peer
 #include <cvc/ariadne/conference/room_streams.h>
 #include <cvc/ariadne/host_cli.h>       // HostOptions: a host's --relay flags
 #include <cvc/ariadne/loader.h>         // register_ari_block, LoadResult
@@ -342,6 +343,15 @@ struct relay_session::impl {
   // outlives a reconnect (the stream ends `gone`). Each link's transport hands it the relay's
   // stream frames, and it sends through the live one.
   std::shared_ptr<room_stream_client> streams;
+  // Its audio and video (room_media.h), made the first time the document asks (media()): until
+  // then each link's media sink drops the relay's frames. The sink finds it under the holder's
+  // lock; the frames attach it to the live link (media_on) and step it.
+  struct media_holder {
+    std::mutex mu;
+    std::shared_ptr<room_media_client> client;
+  };
+  std::shared_ptr<media_holder> media_box = std::make_shared<media_holder>();
+  const link *media_on = nullptr; // the link its sends go through (the frame's)
 
   std::chrono::steady_clock::time_point next_clock{}; // when the relay's time is read next
   std::chrono::steady_clock::time_point next_reap{};  // when a silent link is looked for next
@@ -477,6 +487,52 @@ struct relay_session::impl {
     };
   }
 
+  // Where a link's transport hands the relay's media frames: the session's media, once made.
+  std::function<void(const cvc::media_frame &)> media_sink() const {
+    return [box = media_box](const cvc::media_frame &m) {
+      std::shared_ptr<room_media_client> c;
+      {
+        std::lock_guard<std::mutex> lk(box->mu);
+        c = box->client;
+      }
+      if (c)
+        c->on_frame(m);
+    };
+  }
+  std::shared_ptr<room_media_client> media_client() const {
+    std::lock_guard<std::mutex> lk(media_box->mu);
+    return media_box->client;
+  }
+
+  // Each frame while joined: the media sends through the live link, and takes its steps, on one
+  // clock (the steady clock's seconds; a link has no world clock).
+  void step_media() {
+    const std::shared_ptr<room_media_client> m = media_client();
+    if (!m || !live)
+      return;
+    if (media_on != live.get()) {
+      room_media_client::send_fn send;
+#ifdef CVC_ENABLE_GRPC
+      if (live->grpc)
+        send = [p = live->grpc.get()](const cvc::media_frame &f) { p->publish_media_frame(f); };
+#endif
+#ifdef CVC_ENABLE_WS
+      if (live->ws)
+        send = [p = live->ws.get()](const cvc::media_frame &f) { p->publish_media_frame(f); };
+#endif
+      m->attach(std::move(send));
+      media_on = live.get();
+    }
+    const double t =
+        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    m->set_clock(t, t);
+    m->forward(t);
+    m->drain();
+    m->mix(nullptr);
+    m->show();
+    m->publish_activity(nullptr);
+  }
+
   // The stream client sends through L from now on.
   void attach_streams(link &l) {
     if (!streams)
@@ -520,6 +576,7 @@ struct relay_session::impl {
       l->grpc->start("127.0.0.1:0", pid, "conf"); // gRPC starts (an ephemeral port) even to dial
       l->grpc->register_shard(shard.get());
       l->grpc->set_on_stream_frame(stream_sink());
+      l->grpc->set_on_media(media_sink());
       l->tp = l->grpc.get();
       ok = l->grpc->connect_to_peer(address, timeout);
     }
@@ -532,6 +589,7 @@ struct relay_session::impl {
       l->ws->set_device_signer(device_key);
       l->ws->register_shard(shard.get());
       l->ws->set_on_stream_frame(stream_sink());
+      l->ws->set_on_media(media_sink());
       l->tp = l->ws.get();
       ok = l->ws->connect_to_peer(join.url, timeout);
     }
@@ -612,6 +670,9 @@ struct relay_session::impl {
     }
     if (streams) // before the link goes: a send in progress finishes first
       streams->detach("this host lost its relay");
+    if (const std::shared_ptr<room_media_client> m = media_client()) // ... and the media's
+      m->detach();
+    media_on = nullptr;
     if (shard)
       shard->set_transport(nullptr);
     if (live)
@@ -768,12 +829,23 @@ struct relay_session::impl {
         room_stream_client::uninstall_scope(app, u.scope);
       streams->detach("the host left its relay");
     }
+    // The media stops sending, and drops what comes, before the links stop; it goes after them,
+    // when no reader holds it.
+    std::shared_ptr<room_media_client> m = media_client();
+    if (m)
+      m->stop();
+    {
+      std::lock_guard<std::mutex> lk(media_box->mu);
+      media_box->client.reset();
+    }
+    media_on = nullptr;
     if (dialed)
       dialed->stop(shard.get());
     dialed.reset();
     if (live)
       live->stop(shard.get());
     live.reset();
+    m.reset();
     if (shard)
       shard->detach();
     now = phase::idle;
@@ -909,6 +981,7 @@ void relay_session::step() {
       return;
     s.live->tp->pump_all();
     s.publish_clock(t);
+    s.step_media();
     return;
   }
   case impl::phase::dialing: {
@@ -1056,6 +1129,31 @@ std::string relay_session::refusal() const {
 const std::string &relay_session::room() const { return _impl->join.room; }
 cvc::state_cluster_shard *relay_session::shard() const { return _impl->shard.get(); }
 bool relay_session::started() const { return _impl->started; }
+
+std::shared_ptr<room_media_client> relay_session::media(const std::string &base) {
+  impl &s = *_impl;
+  std::lock_guard<std::mutex> lk(s.media_box->mu);
+  if (s.media_box->client)
+    return s.media_box->client;
+  if (!s.started || s.join.room.empty() || s.pid.empty() || base.empty())
+    return nullptr;
+  room_media_client::options o;
+  o.base = base;
+  o.room = s.join.room;
+  o.pid = s.pid;
+#ifdef __EMSCRIPTEN__
+  o.audio_threads = false; // the page's one thread: its frames step the media
+#endif
+  o.log_prefix = "relay";
+  o.link = true;
+  s.media_box->client =
+      std::make_shared<room_media_client>(s.app, media_output::for_app(s.app), std::move(o));
+  return s.media_box->client;
+}
+
+std::shared_ptr<room_media_client> relay_session::media_if_made() const {
+  return _impl->media_client();
+}
 std::uint64_t relay_session::joins() const { return _impl->joins; }
 const std::string &relay_session::pid() const { return _impl->pid; }
 
@@ -1177,6 +1275,8 @@ std::string share_key(const relay_join &j, const ScopePrincipal &who) {
 // applications'.
 struct relay_pool {
   explicit relay_pool(cvc::app &a) : app(a) {}
+  // Covers conns, on_host and host_key: held() reads them from a program's thread.
+  mutable std::mutex mu;
   cvc::app &app;
   relay_join cli;
   std::function<void(const std::string &)> note;
@@ -1198,6 +1298,7 @@ struct relay_pool {
   // As an application opens: its relay: block, joined or shared.
   void open(const Runtime::MountEvent &e) {
     close(e.scope); // a reparse: what it had goes first
+    std::lock_guard<std::mutex> lk(mu);
     if (!e.relay)
       return; // its room-call, if any, is the host's (room_call_client::for_scope)
     const ScopePrincipal who = scope_principal(app, e.scope);
@@ -1254,6 +1355,7 @@ struct relay_pool {
 
   // As an application closes: its share, or its connection when it was the last on it.
   void close(const std::string &scope) {
+    std::lock_guard<std::mutex> lk(mu);
     if (on_host.erase(scope)) {
       if (const std::shared_ptr<relay_session> h = host.lock())
         h->remove_scope(scope);
@@ -1283,9 +1385,33 @@ struct relay_pool {
   }
 
   void pump() {
+    std::lock_guard<std::mutex> lk(mu);
     for (const conn &c : conns) // a pump never changes the pool
       c.s->pump();
   }
+
+  // The relay: session SCOPE holds alone: the document's own (HOST_SCOPE's), or a mounted
+  // application's that no other application shares. An application on the document's session, or
+  // sharing one, holds none.
+  std::shared_ptr<relay_session> held(const std::string &scope, const std::string &host_scope) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (scope == host_scope) {
+      const std::shared_ptr<relay_session> h = host.lock();
+      return h && h->started() ? h : nullptr;
+    }
+    for (const conn &c : conns)
+      if (c.scopes.size() == 1 && *c.scopes.begin() == scope)
+        return c.s;
+    return nullptr;
+  }
+};
+
+// Where relay_held_by finds the pool, and the document's scope.
+struct held_relays_slot {
+  static constexpr const char *app_slot = "cvc.ariadne.held-relays";
+  std::mutex mu;
+  std::weak_ptr<relay_pool> pool;
+  std::string host_scope;
 };
 
 } // namespace
@@ -1307,6 +1433,12 @@ std::shared_ptr<relay_session> attach_relay(cvc::app &app, AppRuntime &rt, relay
   const std::string prefix = rt.prefix();
   // relay.status and relay.joins under the document's root.
   session->set_status_path(prefix.empty() ? std::string("relay") : prefix + ".relay");
+  {
+    held_relays_slot &h = app.slot<held_relays_slot>();
+    std::lock_guard<std::mutex> lk(h.mu);
+    h.pool = pool;
+    h.host_scope = prefix;
+  }
   rt.add_load_hook([weak, pool, cli, prefix, note](LoadResult &lr, const std::string &path) {
     const std::shared_ptr<relay_session> s = weak.lock();
     if (!s || s->started())
@@ -1337,6 +1469,18 @@ std::shared_ptr<relay_session> attach_relay(cvc::app &app, AppRuntime &rt, relay
     pool->pump();
   });
   return session;
+}
+
+std::shared_ptr<relay_session> relay_held_by(cvc::app &app, const std::string &scope) {
+  held_relays_slot &h = app.slot<held_relays_slot>();
+  std::shared_ptr<relay_pool> pool;
+  std::string host;
+  {
+    std::lock_guard<std::mutex> lk(h.mu);
+    pool = h.pool.lock();
+    host = h.host_scope;
+  }
+  return pool ? pool->held(scope, host) : nullptr;
 }
 
 std::shared_ptr<relay_session> attach_host_relay(cvc::app &app, AppRuntime &rt,

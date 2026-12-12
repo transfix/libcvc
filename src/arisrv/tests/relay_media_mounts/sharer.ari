@@ -1,0 +1,22 @@
+# An application mounted by tests/relay_media_mounts.ari. Its relay: block names the document's
+# room and no url, so as a catalog application it shares the document's connection, and holds no
+# link of its own (ARIADNE_CALLS.md §3.2). When the document sets `go`, it tries to send its mic on
+# link: "relay", and on the document's handle (host_link). It keeps each answer's error, and sets
+# done.
+meta: { name: Sharer, min_libcvc: 4.0.16 }
+requires: [stream-open, stream-capture-audio]
+relay:
+  room: ctest
+on_tick: |
+  (if (and (= (state-get "go") "1") (not (= (state-get "done") "1")))
+    (begin
+      (set mic (stream-open (dict "id" "mic" "codec" "f32" "rate" 48000 "ch" 1
+                                  "frames_per_chunk" 1024 "expected_subscribers" 2)))
+      (set r (stream-capture-audio (get-attr mic "token")
+               (dict "rate" 48000 "ch" 1 "frames" 1024 "tone" (dict "hz" 440) "link" "relay")))
+      (state-set "relay_error" (str (get-attr r "error")))
+      (set r (stream-capture-audio (get-attr mic "token")
+               (dict "rate" 48000 "ch" 1 "frames" 1024 "tone" (dict "hz" 440)
+                     "link" (state-get "host_link"))))
+      (state-set "handle_error" (str (get-attr r "error")))
+      (state-set "done" "1")))

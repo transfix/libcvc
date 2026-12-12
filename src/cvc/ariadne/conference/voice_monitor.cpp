@@ -148,9 +148,13 @@ void voice_monitor::step(cvc::voice_mixer &mx, double now, double device_s, doub
 
   std::set<std::string> live;
   const double ms_per_frame = 1000.0 / static_cast<double>(mx.rate());
-  for (const std::string &pid : mx.peers()) {
+  for (const std::string &peer_key : mx.peers()) {
+    if (_peer_prefix.empty() ? peer_key.find('/') != std::string::npos
+                             : peer_key.compare(0, _peer_prefix.size(), _peer_prefix) != 0)
+      continue; // another link's voice
+    const std::string pid = peer_key.substr(_peer_prefix.size());
     cvc::voice_mixer::peer_stats s;
-    if (!mx.stats(pid, s))
+    if (!mx.stats(peer_key, s))
       continue;
     live.insert(pid);
     history &h = _peers[pid];
