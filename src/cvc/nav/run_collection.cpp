@@ -628,6 +628,8 @@ public:
     return false;
   }
 
+  const std::vector<double> &edges() const { return edges_; }
+
 private:
   run_bins b_;
   std::vector<double> edges_;
@@ -1161,6 +1163,13 @@ std::string index_directory(const std::string &dir) {
 }
 
 // ── statistics ──
+
+std::vector<double> run_bin_edges(const run_collection &c, const std::vector<std::size_t> &rows,
+                                  const run_bins &bins, const std::string &cluster) {
+  if (bins.column.empty() || bins.each)
+    return {};
+  return binner(c, rows, bins, cluster).edges();
+}
 
 run_aggregate aggregate(const run_collection &c, const std::vector<std::size_t> &rows,
                         const std::string &metric, const std::vector<std::string> &group_by,

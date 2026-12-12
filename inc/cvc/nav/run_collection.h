@@ -220,6 +220,12 @@ struct run_contrast {
   std::string to_json() const;
 };
 
+// The edges `bins` resolve to over `rows`: its own edges, or its quantiles' of the per-world
+// values (one value per `cluster`); empty for no column or `each`. A caller that bins several
+// subsets on the same edges passes them back as `edges`.
+std::vector<double> run_bin_edges(const run_collection &c, const std::vector<std::size_t> &rows,
+                                  const run_bins &bins, const std::string &cluster = "world");
+
 // The mean of `metric` per group and bin, with the cluster bootstrap's interval.
 run_aggregate aggregate(const run_collection &c, const std::vector<std::size_t> &rows,
                         const std::string &metric, const std::vector<std::string> &group_by = {},
