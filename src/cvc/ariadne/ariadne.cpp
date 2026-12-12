@@ -51,6 +51,7 @@
 #include <cvc/ariadne/sandbox_calls.h> // SH17c: the call gate for its host verbs
 #include <cvc/ariadne/sandbox_process.h>   // SH17a: ... in a process of its own
 #include <cvc/ariadne/sandbox_programs.h>  // SH17c: ... and its programs there
+#include <cvc/ariadne/sandbox_rasters.h>   // SH17d-5: ... and its rasters painted there
 #include <cvc/ariadne/sandbox_readers.h>   // SH17d: ... and its data decoded there
 #include <cvc/ariadne/sandbox_replica.h>   // SH17b: ... its state across the pipe
 #include <cvc/ariadne/stream_intrinsics.h> // retarget_document_streams: a move takes its streams
@@ -3707,6 +3708,11 @@ struct Runtime::Impl {
       std::vector<std::string> files; // the picked files it names (file-forget lets one go)
     };
     std::map<int, Call> calls;
+    // SH17d-5 its rasters, painted there and shown here (sandbox_rasters.h): made at its first
+    // raster message once a scope offered it the raster verbs as its own, under the slot that
+    // takes its messages; gone with it, and their streams with it.
+    bool rasters_offered = false;
+    std::unique_ptr<SandboxRasterRelays> rasters;
     // SH17c-3 the picked files it was given (handles, file:N): the only ones its calls may name,
     // let go when the process stops (4.5).
     std::set<std::string> files;
@@ -10178,12 +10184,16 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
   }
   const std::set<std::string> &core = core_names(), &dsl = programs_.dsl_names();
   std::vector<std::string> verbs, init_verbs; // what the host binds beyond the DSL's own
+  std::vector<std::string> own; // SH17d-5 what the process binds itself (sandbox_own_verb)
   for (const std::string &n : action_names)
-    if (!dsl.count(n) && n != "has?")
+    if (sandbox_own_verb(n) && (who.local() || sandbox_verb_allowed(who, n)))
+      own.push_back(n);
+    else if (!dsl.count(n) && n != "has?")
       verbs.push_back(n);
   for (const std::string &n : init_only)
-    if (!dsl.count(n) && n != "has?")
+    if (!dsl.count(n) && n != "has?" && !sandbox_own_verb(n))
       init_verbs.push_back(n);
+  l.rasters_offered = l.rasters_offered || !own.empty();
   const std::set<std::string> verb_set(verbs.begin(), verbs.end());
   std::set<std::string> universe = action_names;
   universe.insert(init_only.begin(), init_only.end());
@@ -10226,6 +10236,7 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
                                    {"files_root", se::value_t(who.files_root)},
                                    {"names", string_list(verbs)},
                                    {"init_names", string_list(init_verbs)},
+                                   {"own", string_list(own)},
                                    {"has", string_list(yes)},
                                    {"init_has", string_list(init_yes)}});
   std::string key;
@@ -10357,8 +10368,28 @@ void Runtime::Impl::take_programs() {
         if (text.size() > 512)
           text = text.substr(0, 509) + "...";
         warn_once(text);
+      } else if (sandbox_raster_kind(kind)) {
+        // SH17d-5 its rasters' frames, each batch answered once taken (sandbox_rasters.h). A
+        // refused message is dropped, the first said and the rest counted.
+        std::string why;
+        if (!l.rasters && l.rasters_offered) {
+          l.rasters = std::make_unique<SandboxRasterRelays>(app, sub);
+          if (slot.account) { // its memory left, as measure_mounts gives it from then on
+            const std::uint64_t cap = slot.account->max_memory.load(std::memory_order_relaxed);
+            const std::uint64_t used = slot.account->memory.load(std::memory_order_relaxed);
+            l.rasters->set_room(cap == 0 ? ~std::uint64_t{0} : (cap > used ? cap - used : 0));
+          }
+        }
+        if (!l.rasters)
+          warn_once("ari: " + sub + ": its process sent a raster, and was offered no raster verbs");
+        else if (!l.rasters->take(kind, msg, why) && l.rasters->stats().refused == 1)
+          warn_once("ari: " + sub + ": a raster from its process was refused: " + why);
+        if (kind == "raster-end")
+          link_send(l, se::make_dict({{"k", se::value_t(kSandboxRasterAck)}}));
       }
     }
+    if (slot.link && slot.link->rasters) // a key frame for each new subscriber
+      slot.link->rasters->poll();
   }
 }
 
@@ -12365,10 +12396,12 @@ void Runtime::Impl::measure_mounts() {
       mount_state_bytes_.clear();
       for (const auto &[sub, slot] : mount_slots_)
         if (slot.account && sandboxed_principal(slot.principal))
-          mount_state_bytes_[sub] = sandbox_state_bytes(app, sub, slot.budget.memory) +
-                                    (slot.replica ? slot.replica->gate().data_bytes() : 0) +
-                                    (slot.decodes ? slot.decodes->held_bytes() : 0) +
-                                    (images ? images->routed_bytes(sub) : 0);
+          mount_state_bytes_[sub] =
+              sandbox_state_bytes(app, sub, slot.budget.memory) +
+              (slot.replica ? slot.replica->gate().data_bytes() : 0) +
+              (slot.decodes ? slot.decodes->held_bytes() : 0) +
+              (images ? images->routed_bytes(sub) : 0) +
+              (slot.link && slot.link->rasters ? slot.link->rasters->bytes() : 0);
     }
     for (const auto &[sub, slot] : mount_slots_) // SH17c what their processes' programs hold
       if (slot.link)
@@ -12380,10 +12413,15 @@ void Runtime::Impl::measure_mounts() {
         slot.account->memory.store(bytes[sub] +
                                        (weighed == mount_state_bytes_.end() ? 0 : weighed->second),
                                    std::memory_order_relaxed);
-        if (slot.decodes) { // SH17d what its process may still decode into the shell
+        if (slot.decodes || (slot.link && slot.link->rasters)) {
+          // SH17d what its process may still decode into the shell, and its rasters hold here
           const std::uint64_t cap = slot.account->max_memory.load(std::memory_order_relaxed);
           const std::uint64_t used = slot.account->memory.load(std::memory_order_relaxed);
-          slot.decodes->set_room(cap == 0 ? ~std::uint64_t{0} : (cap > used ? cap - used : 0));
+          const std::uint64_t room = cap == 0 ? ~std::uint64_t{0} : (cap > used ? cap - used : 0);
+          if (slot.decodes)
+            slot.decodes->set_room(room);
+          if (slot.link && slot.link->rasters)
+            slot.link->rasters->set_room(room);
         }
       }
   }

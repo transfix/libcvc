@@ -1965,6 +1965,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/program_host.h
 # chunk requests carry them, but the class does not need the pipe.
 list(APPEND SOURCE_FILES ariadne/sandbox_buffers.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_buffers.h)
+# SH17d-5: a sandboxed application's rasters, painted in its process and shown in the shell (4.6):
+# the process's sender and the shell's relays. Neither needs the pipe.
+list(APPEND SOURCE_FILES ariadne/sandbox_rasters.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_rasters.h)
 # SH17d: a sandboxed mount's data decoded in its process: the shell's route and the process's
 # readers (4.6). Without sandbox processes the route has no process and every decode fails.
 list(APPEND SOURCE_FILES ariadne/sandbox_readers.cpp)

@@ -1855,6 +1855,12 @@ The same producer, three ways:
   | `(raster-key R)` | sends a key frame now |
   | `(raster-close R)` | closes it |
 
+- **In a sandboxed application's own process** (a shell's `processes: { own }`), the raster verbs
+  run there, and the shell shows the raster at the same token, where a texture finds it as before.
+  Its frames cross the pipe and the shell checks each one. Such a raster keeps nothing in state,
+  and its `mirror` is refused ("keeps no mirror"). (`docs/roadmap/ARIADNE_SHELL_SH17.md` 5.5,
+  SH17d-5.)
+
 **Across a relay.** A server document mirrors its raster into a namespace it publishes
 (`server: publish: [fog]`, §9.7). The relay sends the frames there to every client, and a client
 document that subscribes (`relay: { subscribe: [fog] }`, §9.8.3) names the mirror:

@@ -12,6 +12,7 @@
 // followed on the same app and across a relay: a server document's raster in a published
 // namespace, replicated to a client over an inproc transport and drawn there from the client's
 // own stream.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cvc/ariadne/app_runtime.h>
@@ -226,6 +227,121 @@ TEST(StreamRaster, ProducerSendsWhatWasPaintedAndKeysOnSchedule) {
   p.id = "other";
   EXPECT_EQ(sx::raster_stream::open(app, p, &why), nullptr);
   EXPECT_NE(why.find("pixels a side"), std::string::npos);
+}
+
+// SH17d-5 a raster that keeps nothing in state (a sandbox process's): a live stream at its token,
+// with no descriptor and no frames there, and no mirror.
+TEST(StreamRaster, ARasterThatKeepsNothingInStateWritesNoNode) {
+  cvc::app app;
+  sx::raster_params p;
+  p.id = "board";
+  p.root_path = "apps.a";
+  p.w = 8;
+  p.h = 8;
+  p.keep_in_state = false;
+  std::string why;
+  std::unique_ptr<sx::raster_stream> r = sx::raster_stream::open(app, p, &why);
+  ASSERT_NE(r, nullptr) << why;
+  EXPECT_EQ(r->token(), "apps.a.streams.board");
+  sx::stream_channel *ch = sx::stream_registry::for_app(app).lookup(r->token());
+  ASSERT_NE(ch, nullptr);
+  std::shared_ptr<sx::subscription> sub = ch->subscribe(sx::deliver_mode::ring, 8);
+  ASSERT_NE(sub, nullptr);
+  const std::uint8_t red[4] = {255, 0, 0, 255};
+  r->fill({0, 0, 8, 8}, red);
+  EXPECT_EQ(r->publish(), 1u);
+  sx::raster_canvas c;
+  EXPECT_EQ(drain(*sub, c).size(), 1u) << "its frames go out on its stream";
+  const std::vector<std::string> roots = cvc::state::instance(app).childNames();
+  EXPECT_EQ(std::count(roots.begin(), roots.end(), "apps"), 0) << "nothing of it in state";
+  r.reset();
+  EXPECT_EQ(sx::stream_registry::for_app(app).lookup("apps.a.streams.board"), nullptr);
+  p.mirror = "out.board";
+  EXPECT_EQ(sx::raster_stream::open(app, p, &why), nullptr);
+  EXPECT_NE(why.find("has no mirror"), std::string::npos) << why;
+}
+
+// SH17d-5 a raster painted elsewhere, here at its token: what is pushed in is checked and published
+// as it came, a subscriber that joins gets a key frame of the picture as it is, and bytes that are
+// no frame of it are refused. Nothing of it is in state.
+TEST(StreamRaster, ARelayPublishesWhatIsPushedAndKeysASubscriberThatJoins) {
+  cvc::app there, here;
+  sx::raster_params p;
+  p.id = "board";
+  p.root_path = "apps.a";
+  p.w = 32;
+  p.h = 16;
+  p.key_every = 0;
+  p.keep_in_state = false;
+  std::string why;
+  std::unique_ptr<sx::raster_stream> r = sx::raster_stream::open(there, p, &why);
+  ASSERT_NE(r, nullptr) << why;
+  std::shared_ptr<sx::subscription> src =
+      sx::stream_registry::for_app(there).lookup(r->token())->subscribe(sx::deliver_mode::ring, 8);
+  ASSERT_NE(src, nullptr);
+  std::unique_ptr<sx::raster_relay> relay =
+      sx::raster_relay::open(here, "apps.a", "board", 32, 16, &why);
+  ASSERT_NE(relay, nullptr) << why;
+  EXPECT_EQ(relay->token(), r->token());
+  sx::stream_channel *ch = sx::stream_registry::for_app(here).lookup("apps.a.streams.board");
+  ASSERT_NE(ch, nullptr);
+  EXPECT_EQ(ch->format().codec, sx::kRasterCodec);
+  std::shared_ptr<sx::subscription> early = ch->subscribe(sx::deliver_mode::ring, 8);
+  ASSERT_NE(early, nullptr);
+  const auto forward = [&] {
+    int n = 0;
+    sx::frame_ptr f;
+    while (src->try_pop(f)) {
+      EXPECT_TRUE(relay->push(f->data, f->size, &why)) << why;
+      ++n;
+    }
+    return n;
+  };
+  const std::uint8_t red[4] = {255, 0, 0, 255}, blue[4] = {0, 0, 255, 255};
+  r->fill({0, 0, 32, 16}, red);
+  r->publish();
+  r->fill({4, 4, 2, 2}, blue);
+  r->publish();
+  EXPECT_EQ(forward(), 2);
+  EXPECT_EQ(relay->frames(), 2u);
+  EXPECT_EQ(relay->bytes(), 32u * 16 * 4);
+  sx::raster_canvas c;
+  std::vector<sx::raster_canvas::update> us = drain(*early, c);
+  ASSERT_EQ(us.size(), 2u);
+  EXPECT_FALSE(us[1].all) << "a delta stays a delta";
+  EXPECT_TRUE(same_pixels(c.image().data(), r->pixels(), 32 * 16 * 4));
+
+  // One that joins now starts from the picture as it is, at the next look, once.
+  std::shared_ptr<sx::subscription> late = ch->subscribe(sx::deliver_mode::ring, 8);
+  ASSERT_NE(late, nullptr);
+  EXPECT_EQ(relay->poll(), 1);
+  EXPECT_EQ(relay->poll(), 0);
+  sx::raster_canvas lc;
+  us = drain(*late, lc);
+  ASSERT_EQ(us.size(), 1u);
+  EXPECT_TRUE(us[0].all);
+  EXPECT_TRUE(same_pixels(lc.image().data(), r->pixels(), 32 * 16 * 4));
+
+  // Bytes that are no frame of it are refused, and change nothing.
+  const std::string junk = "not a frame at all, not even close";
+  EXPECT_FALSE(relay->push(reinterpret_cast<const std::uint8_t *>(junk.data()), junk.size(), &why));
+  EXPECT_NE(why.find("not a raster frame"), std::string::npos) << why;
+  const std::vector<std::uint8_t> eight = ramp(8, 8, 1);
+  const std::vector<std::uint8_t> other = sx::encode_raster_frame(eight.data(), 8, 8, 3, true, {});
+  EXPECT_FALSE(relay->push(other.data(), other.size(), &why));
+  EXPECT_NE(why.find("not of this 32 x 16"), std::string::npos) << why;
+  const std::vector<std::uint8_t> big(sx::raster_frame_max(32, 16) + 1, 0);
+  EXPECT_FALSE(relay->push(big.data(), big.size(), &why));
+  EXPECT_NE(why.find("more than a key frame"), std::string::npos) << why;
+  EXPECT_EQ(relay->frames(), 2u);
+  EXPECT_TRUE(drain(*late, lc).empty());
+
+  const std::vector<std::string> roots = cvc::state::instance(here).childNames();
+  EXPECT_EQ(std::count(roots.begin(), roots.end(), "apps"), 0) << "nothing of it in state";
+  EXPECT_EQ(sx::raster_relay::open(here, "apps.a", "board", 32, 16, &why), nullptr)
+      << "its token is live";
+  relay.reset();
+  EXPECT_EQ(sx::stream_registry::for_app(here).lookup("apps.a.streams.board"), nullptr);
 }
 
 // A mirror, followed on the same app: the follower's stream carries the producer's frames, and a
