@@ -766,6 +766,33 @@ root:
       << val(app, at + "data.t.status") + " " + val(app, at + "data.t.error");
 }
 
+// A mounts: entry's data: is bound once, as it opens, before its init:. What that init: does to a
+// dataset stays: the frames that draw the entry afterwards do not bind its data: block again.
+TEST_F(MountFixture, AnEntrysDataIsBoundOnceAsItOpens) {
+  write_file(dir, "apps/a.json", "{\"from\": \"data\"}");
+  write_file(dir, "apps/b.json", "{\"from\": \"init\"}");
+  const fs::path doc = write_file(dir, "apps/re.ari", R"(meta: { name: Re, min_libcvc: "0.0.0" }
+data:
+  m: { uri: a.json, as: json }
+init: (begin (data-load "m" "b.json") (state-set "loaded" "yes"))
+root:
+  - text: hi
+)");
+  cvc::state::instance(app)("ui.shell.apps.re.verbs").value("data-load");
+  ASSERT_EQ(open("re", doc), "open") << error("re");
+  const std::string at = "ui.shell.includes.re.";
+  ASSERT_TRUE(pump_until(rt(), [&] { return val(app, at + "loaded") == "yes"; })) << "its init ran";
+  const std::shared_ptr<DataStore> store = DataStore::of(app);
+  for (int frame = 0; frame < 5; ++frame) {
+    rt().render();
+    rt().drain();
+  }
+  const std::string node = store->resolve(at + "data.m");
+  EXPECT_TRUE(contains(val(app, node + ".uri"), "b.json"))
+      << "data.m is " << node << ", uri '" << val(app, node + ".uri") << "'";
+  EXPECT_TRUE(store->wait(at + "data.m", 10)) << val(app, node + ".status");
+}
+
 TEST_F(MountFixture, SceneFilesOffTheListAreRefused) {
   rt().set_scene_capable(true); // a host that draws scenes (arigl's), so the scene is not refused
   write_file(dir, "apps/m.obj", "v 0 0 0\n");
