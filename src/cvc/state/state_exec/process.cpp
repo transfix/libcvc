@@ -288,14 +288,15 @@ const process_ptr &process_table::insert(process_ptr p) {
 #endif
   // What it allocates, first, so a bad_alloc leaves the table as it was (skeptic1 N-2's guarantee
   // for insert_ordered's append path, now insert's own): room for the slot, after the compaction
-  // a full run queue needs; what update() puts the process in (make_room). The map's node comes
-  // last: its insertion changes nothing when it fails, and nothing after it allocates. (The map
-  // took the process first before, so a failure after left it there with no slot, or with a slot
-  // or a wait position one past the end of its vector.)
+  // a full run queue needs; what update() puts the process in (plan; update plans again once the
+  // slot is assigned, finding the room made). The map's node comes last: its insertion changes
+  // nothing when it fails, and nothing after it allocates. (The map took the process first
+  // before, so a failure after left it there with no slot, or with a slot or a wait position one
+  // past the end of its vector.)
   const bool live = !is_finished(proc.status);
   if (live)
     room_for_slot();
-  make_room(proc);
+  plan(proc);
   const auto [it, inserted] = map_.insert_or_assign(proc.pid, std::move(p));
   (void)inserted;
   if (live)
@@ -383,8 +384,8 @@ const process_ptr &process_table::insert_ordered(process_ptr p, int *rr_index) {
 #endif
   // What can fail to allocate first, so a failure leaves the table as it was: what update() puts
   // the newcomer in (its level, a channel's bucket, room among the waiters, timers and watchers:
-  // make_room), room for its slot, the trees at their new size, the map's node.
-  make_room(proc);
+  // plan), room for its slot, the trees at their new size, the map's node.
+  plan(proc);
   const std::uint32_t live = static_cast<std::uint32_t>(slots_.size()) - dead_;
   const std::uint32_t cap = cap_for(live + 1);
   slots_.reserve(slots_.size() + 1);
@@ -411,38 +412,71 @@ const process_ptr &process_table::insert_ordered(process_ptr p, int *rr_index) {
   return it->second;
 }
 
+// update()'s reads and its room in one pass: what p's fields ask for, read once for both (a
+// channel's path is compared once), and room for what it enters. Room first (no reader sees
+// it), then what is made: the level, then the channel's bucket, the last that can fail. Defined
+// before update() so it can be inlined there.
+process_table::planned process_table::plan(const process &p) {
+  const process::table_entry &e = p.table;
+  planned r;
+  r.finished = is_finished(p.status);
+  r.waiting = p.status == process_status::waiting;
+  r.want = runnable_status(p.status) && !e.frozen; // a frozen one waits for its thaw
+  r.key = level_key(p);
+  const bool receiving = r.waiting && p.recv_path.has_value();
+  r.leaves_channel =
+      e.recv_bucket != none && (!receiving || buckets_[e.recv_bucket].path != *p.recv_path);
+  r.awaiting = r.waiting && p.awaiting_frame;
+  r.deadline = deadline_of(p);
+  r.watching = !r.finished && !p.watch_handlers.empty();
+
+  if (r.awaiting && e.await_pos == none)
+    room_for(awaiting_);
+  if (r.deadline && (!e.timer || e.timer_at != *r.deadline))
+    room_for(heap_);
+  if (r.watching && e.watch_pos == none)
+    room_for(watchers_);
+  // Its level, made empty if new: a level with nothing queued, as regrow drops.
+  if (r.want && (!e.queued || e.level != r.key))
+    r.into = level_for(r.key, true);
+  if (receiving && (e.recv_bucket == none || r.leaves_channel))
+    r.recv_into = receiver_bucket(*p.recv_path);
+  return r;
+}
+
 void process_table::update(process &p) {
   // S2-Q9: every status change but ready <-> running (set_status), and every priority change (a
   // set-priority, a relevel), comes through here, so a publisher rebuilds its rows only when this
   // moved. One that changed nothing a row shows moves it too: a rebuild costs nothing wrong.
-  // What it may allocate comes first (make_room), so a bad_alloc leaves every index as it was;
-  // nothing below allocates. (Its caller changed p's fields first, and puts them back.)
-  const std::uint32_t recv_into = make_room(p);
+  // What it may allocate comes first (plan, which also reads p's fields for what follows), so a
+  // bad_alloc leaves every index as it was; nothing below allocates. (Its caller changed p's
+  // fields first, and puts them back.)
+  const planned r = plan(p);
   ++generation_;
   process::table_entry &e = p.table;
-  const bool finished = is_finished(p.status);
 
   // Run queue.
-  if (finished) {
+  if (r.finished) {
     if (e.slot != none)
       release_slot(p);
   } else {
-    const bool want = runnable_status(p.status) && !e.frozen; // a frozen one waits for its thaw
-    const int key = level_key(p);
-    if (&p == runner_ && want && key != run_level_) {
+    if (&p == runner_ && r.want && r.key != run_level_) {
       // A run's process re-levelled (Stage S): at a worse level another process may be better
       // now, so the run ends; at a better one it goes on there (enqueue compares with it).
-      if (key > run_level_)
+      if (r.key > run_level_)
         preempted_ = true;
-      run_level_ = key;
+      run_level_ = r.key;
     }
-    if (e.queued && (!want || e.level != key))
+    if (e.queued && (!r.want || e.level != r.key))
       dequeue(p);
-    if (want && !e.queued && e.slot != none)
-      enqueue(p, key);
+    if (r.want && !e.queued && e.slot != none) {
+      assert(r.into && "process_table: update enqueues at a level plan did not find");
+      enqueue(p, *r.into);
+    }
   }
 
-  const bool waiting = p.status == process_status::waiting;
+  const bool waiting = r.waiting;
+  const bool finished = r.finished;
 
   // Sleepers.
   const bool sleeping = waiting && p.wake_time.has_value();
@@ -463,19 +497,18 @@ void process_table::update(process &p) {
     lock_expired ? ++lock_expired_ : --lock_expired_;
   }
 
-  // Receivers by channel.
-  const bool receiving = waiting && p.recv_path.has_value();
-  if (e.recv_bucket != none && (!receiving || buckets_[e.recv_bucket].path != *p.recv_path))
+  // Receivers by channel: out of the bucket of a channel it no longer receives on, into the one
+  // plan found or made.
+  if (r.leaves_channel)
     remove_receiver(p);
-  if (receiving && e.recv_bucket == none)
-    add_receiver(p, recv_into);
+  if (r.recv_into != none)
+    add_receiver(p, r.recv_into);
 
-  // Frame waiters (make_room made room for a push, here and in the timers and watchers).
-  const bool awaiting = waiting && p.awaiting_frame;
-  if (awaiting && e.await_pos == none) {
+  // Frame waiters (plan made room for a push, here and in the timers and watchers).
+  if (r.awaiting && e.await_pos == none) {
     e.await_pos = static_cast<std::uint32_t>(awaiting_.size());
     awaiting_.push_back(&p);
-  } else if (!awaiting && e.await_pos != none) {
+  } else if (!r.awaiting && e.await_pos != none) {
     process *last = awaiting_.back();
     awaiting_[e.await_pos] = last;
     last->table.await_pos = e.await_pos;
@@ -484,56 +517,30 @@ void process_table::update(process &p) {
   }
 
   // Timers.
-  const std::optional<clock::time_point> deadline = deadline_of(p);
-  if (!deadline) {
+  if (!r.deadline) {
     if (e.timer) {
       e.timer = false;
       --timed_;
     }
-  } else if (!e.timer || e.timer_at != *deadline) {
+  } else if (!e.timer || e.timer_at != *r.deadline) {
     if (!e.timer)
       ++timed_;
     e.timer = true;
-    e.timer_at = *deadline;
-    push_timer(*deadline, p.pid);
+    e.timer_at = *r.deadline;
+    push_timer(*r.deadline, p.pid);
   }
 
   // Watchers.
-  const bool watching = !finished && !p.watch_handlers.empty();
-  if (watching && e.watch_pos == none) {
+  if (r.watching && e.watch_pos == none) {
     e.watch_pos = static_cast<std::uint32_t>(watchers_.size());
     watchers_.push_back(&p);
-  } else if (!watching && e.watch_pos != none) {
+  } else if (!r.watching && e.watch_pos != none) {
     process *last = watchers_.back();
     watchers_[e.watch_pos] = last;
     last->table.watch_pos = e.watch_pos;
     watchers_.pop_back();
     e.watch_pos = none;
   }
-}
-
-std::uint32_t process_table::make_room(const process &p) {
-  // As update() reads p's fields. Room first (no reader sees it), then what is made: the level,
-  // then the channel's bucket, the last that can fail.
-  const process::table_entry &e = p.table;
-  const bool finished = is_finished(p.status);
-  const bool waiting = p.status == process_status::waiting;
-  if (waiting && p.awaiting_frame && e.await_pos == none)
-    room_for(awaiting_);
-  if (const std::optional<clock::time_point> d = deadline_of(p);
-      d && (!e.timer || e.timer_at != *d))
-    room_for(heap_);
-  if (!finished && !p.watch_handlers.empty() && e.watch_pos == none)
-    room_for(watchers_);
-  if (!finished && runnable_status(p.status) && !e.frozen) {
-    const int key = level_key(p);
-    if (!e.queued || e.level != key)
-      level_for(key, true); // made empty if new: a level with nothing queued, as regrow drops
-  }
-  if (waiting && p.recv_path &&
-      (e.recv_bucket == none || buckets_[e.recv_bucket].path != *p.recv_path))
-    return receiver_bucket(*p.recv_path);
-  return none;
 }
 
 void process_table::room_for_slot() {
@@ -675,17 +682,17 @@ void process_table::regrow(const process_ptr *add) {
     }
 }
 
-void process_table::enqueue(process &p, int key) {
-  // A better level than a run's process ends the run (Stage S; lower keys are better). With no
-  // run, run_level_ is the lowest int, which no key is below.
-  if (key < run_level_)
+void process_table::enqueue(process &p, level &l) {
+  // Into the level update's plan found or made: this allocates nothing. A better level than a
+  // run's process ends the run (Stage S; lower keys are better). With no run, run_level_ is the
+  // lowest int, which no key is below.
+  if (l.key < run_level_)
     preempted_ = true;
-  level &l = *level_for(key, true);
   fen_add(l, p.table.slot, 1);
   ++l.count;
   ++queued_;
   p.table.queued = true;
-  p.table.level = key;
+  p.table.level = l.key;
 }
 
 void process_table::dequeue(process &p) {
@@ -759,7 +766,7 @@ std::uint32_t process_table::receiver_bucket(const std::string &path) {
 }
 
 void process_table::add_receiver(process &p, std::uint32_t bi) {
-  // Into the bucket make_room found or made, with room for it: this allocates nothing.
+  // Into the bucket plan found or made, with room for it: this allocates nothing.
   bucket &b = buckets_[bi];
   p.table.recv_bucket = bi;
   p.table.recv_pos = static_cast<std::uint32_t>(b.procs.size());
