@@ -757,8 +757,12 @@ A fragment's `data:` is its own. Its URIs resolve against the fragment's directo
 is linked at `data.<name>` in its mount's scope, from the same shared store, before the fragment's
 `state:` and `init:`: a `load:` module's when its mount is first drawn (§5.2), and again after a
 reload of the document; a `mounts:` entry's as it opens, and again when the entry is reloaded. An
-entry whose `uri:` is `{arg: <name>}` warns and is not loaded, even when the fragment has a
-command line of its own (`args:`). **Guide:** §5.17.
+entry whose `uri:` is `{arg: <name>}` takes that argument of the fragment's own command line
+(§8.1, `args:`). A relative value resolves where it was written: one the `argv` passes against the
+directory of the document that passes it, an `args:` default against the fragment's. An argument
+the fragment's `args:` does not declare, or one not given with no default, warns and the entry is
+not loaded. A sandboxed fragment's entry is checked as any URI its `data:` names. **Guide:**
+§5.17.
 
 #### `keys:`
 

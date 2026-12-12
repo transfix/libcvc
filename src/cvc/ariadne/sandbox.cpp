@@ -319,7 +319,7 @@ std::string sandbox_scene_refusal(const MountScene &ms, const ScopePrincipal &wh
              ") runs native code over its parameters, which a sandboxed document (" +
              who.principal + ") may not (ARIADNE_SHELL.md 4.12)";
     if (d.uri.empty())
-      continue; // uri: { arg }: the argument's URI is checked as it is bound
+      continue; // none: the loader fills a uri: { arg } in, or leaves the dataset out
     if (std::string why = sandbox_uri_refusal(who, d.uri, d.base); !why.empty())
       return what + why;
     if (std::string why = sandbox_format_refusal(d.uri, d.as); !why.empty())

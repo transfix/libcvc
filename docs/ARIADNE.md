@@ -4280,8 +4280,9 @@ sub-prefix before its `init:` runs. With no `argv` passed, its arguments take th
 parse error, a missing `required:` argument or `--help` refuses the mount, with its usage: a
 `mounts:` entry's refusal and usage go to the feed, a `load:`'s to the load's warnings (it is left
 out of the document). A module with a command line of its own gets no `link:` hole named `args`
-or `argv`, where its own are published. The design is ARIADNE_SHELL.md 4.6. The command line needs
-no grant: the parent chooses what to pass.
+or `argv`, where its own are published. Its `data:` entries whose `uri:` is `{ arg: <name> }` take
+its own arguments (§5.17). The design is ARIADNE_SHELL.md 4.6. The command line needs no grant:
+the parent chooses what to pass.
 
 ---
 
@@ -5426,7 +5427,10 @@ scene:
 The uri may come from the command line: `uri: { arg: <name> }` takes the document's argument
 `<name>` (§5.6) once it is parsed, a relative path relative to the working directory. Not given
 and with no default, the dataset is not loaded, with a warning. The shell's catalog is one
-(`data: { catalog: { uri: { arg: catalog }, as: json } }`, §6.8).
+(`data: { catalog: { uri: { arg: catalog }, as: json } }`, §6.8). A mounted document's takes its
+own command line's argument (§5.6, *A mounted document's own command line*): a relative path the
+`argv` passes is relative to the document that passes it, and its `args:` default relative to the
+mounted document.
 
 `https` and `cvcpkg` need the host's network: `--net-allow https://cvcpkg.org` (or
 `AriRuntime.enable_net_allow([...])` in Python). A document that loads from the network lists
@@ -7937,8 +7941,9 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
 
 - **Its datasets** are bound at its sub-prefix (`<sub>.data.<name>`, relative to its own
   directory) as it is first drawn, just before its `state:` and `init:`, so `init:` reads their
-  status as a document's does. A dataset whose URI is an argument is not loaded: only the
-  outermost document takes arguments.
+  status as a document's does. A dataset whose URI is an argument (`uri: { arg: <name> }`) takes
+  it from the module's own command line (§5.6, *A mounted document's own command line*); one its
+  `args:` does not declare, or not given with no default, is not loaded, with a warning.
 - **Its scene** is realized at its sub-prefix by a host with a scene (§5.18, *Scenes of mounted
   documents*) and shown in its scene window, a window the loader adds to the module's tree
   (`tree.ariadne_scene`, titled by its name), shown once the scene is realized
