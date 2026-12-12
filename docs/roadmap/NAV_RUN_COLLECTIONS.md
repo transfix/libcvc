@@ -267,6 +267,23 @@ Each axis the owner named, and the parameter it is drawn on:
 - Every proposed family is checked before it ships: 32 members generated, the measured columns of §2.2 tabulated, so
   a family whose worlds do not actually differ along its axis is caught before anyone trains on it.
 
+**Built (WF2), after the check.** Shipped: `relief`, `scale`, `sprawl`, `water`, `ground` and `mixed`, seeds 1–999,999
+(the split convention of §6.1). The 32-member tables, and what each family's worlds measure, are in
+`src/cvc/world/families/README.md`. What the check changed:
+
+- **`sprawl`** ranges `buildings` 20–120, not 100–500. `buildings` is a cap on the lots the districts city's streets
+  lay out (about one district per 600 m of side), so a flat 600 m world builds 104–188 whatever more it asks: asked
+  100–500, 32 members built 100–188 (ρ +0.19); asked 20–120, every member builds what it asks.
+- **`island` is not shipped; `water` is the water axis.** An island world is 83–90% sea at any water level from −2
+  to 24 m. `water` is the axis families' base with `water_level_m` −4–4: water share 0.2–67%.
+- **`forest` is not shipped.** Trees and foliage are render-only meshes (`role_render`): 200 or 1,500 trees change no
+  nav grid cell, no raster cell and no collision body. Rocks move about 0.1% of the grid.
+- **`ground`** ranges `merged_default` and `soft_vegetation` only. The ontology changes the raster's risk and nothing
+  else (class, hardness, occupancy are the same cell for cell); `strict_water_mud` changes 2–5% of cells' risk on this
+  base, `soft_vegetation` 62–79%.
+- **`mixed`** ranges `amp_m`, `half_m`, `buildings` (20–160), `water_level_m` and `ontology`, not `preset` or `trees`:
+  a preset in a spec is a label except `island`, and trees reach nothing a policy meets.
+
 ### 6.3 WF3: axes the generator does not have
 
 Road density, relief roughness (octaves, persistence) and a choice of DEM regions are not `generated_world_params`.
@@ -277,6 +294,17 @@ form writes every effective parameter (WORLD_IDENTITY §2.2). Two ways:
 - **(b)** a generator version bump, and every id changes once (§5's rule: one version per build).
 
 (a) is proposed; it is the owner's call (Q5).
+
+WF2's check found two more axes the generator does not give a navigator, which a WF3 parameter (or a change of what
+the generator builds) would add:
+- **vegetation that is met**: trees as obstacles in the collision world and the nav grid, or as a vegetation class in
+  the material raster (today they are drawn only);
+- **density past the lot supply**: more lots per district, or more districts per world, so `buildings` above about 130
+  in a 600 m world is not a cap.
+
+Each as a new parameter whose default is today's world ((a) above) changes no existing id or digest; each made by
+changing what the generator builds for every world is a generator version bump (WORLD_IDENTITY.md §5), and every id
+changes. The owner's call, with Q5.
 
 ## 7. Phases
 

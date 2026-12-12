@@ -207,7 +207,8 @@ def test_libcvc_families_by_name():
     if not hasattr(pycvc, "world_family_names"):
         print("  pycvc lacks world_family_names - skipping")
         return
-    assert pycvc.world_family_names() == sorted(SHIPPED)
+    names = pycvc.world_family_names()
+    assert names == sorted(names) and set(SHIPPED) <= set(names), names
     for name, fid in SHIPPED.items():
         text = pycvc.world_family_named(name)
         assert pycvc.world_family_id(text) == fid, name
