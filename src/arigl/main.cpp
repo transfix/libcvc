@@ -120,6 +120,7 @@
 #include <cvc/ariadne/conference/room_calls.h>      // room-call: the relay's functions
 #include <cvc/ariadne/conference/room_intrinsics.h> // seed_client_state, room_join, room_reassert
 #include <cvc/ariadne/conference/room_lane.h>       // the fast lane (CVC_ARIADNE_LANE=1)
+#include <cvc/ariadne/conference/room_media.h>      // our media and the peers' (CR2b)
 #include <cvc/ariadne/conference/room_net.h>        // our link quality + voice activity to the room
 #include <cvc/ariadne/conference/room_streams.h>    // room-stream-*: byte streams to a participant
 #include <cvc/ariadne/conference/voice_monitor.h>   // the Audio window: jitter buffers
@@ -879,26 +880,20 @@ struct ConferenceSession {
   double next_turn_s_ = 0.0; // steady_s() before which a turn alone proposes nothing
   static constexpr double kTurnHz = 20.0;
 
-  // Publish: forward the local camera (latest) and mic (ring) streams. The .ari puts their tokens
-  // in "cam_token" / "mic_token". We re-stamp each outgoing frame with a COMMON host clock (one
-  // reading per pump) so the receiver can A/V-sync them — the sources' own pts are on unrelated
-  // clocks (SDL camera vs SDL audio vs synthetic), not comparable across streams.
-  struct publisher {
-    std::string key;   // state key holding the stream token
-    std::string kind;  // "camera" | "mic"
-    bool ring = false; // audio = ring (forward EVERY chunk in order); video = latest (freshest)
-    std::string token; // current stream token
-    std::shared_ptr<cvc::ariadne::stream::subscription> sub;
-    std::int64_t last_seq = -1;
-  };
-  std::vector<publisher> pubs_;
-
-  // Consume: peers' frames arrive on the ws reader -> inbox_; pump() routes them. Per peer we keep
-  // a video decode proxy + a small pts-ordered buffer of video frames (so the display can lag to
-  // the audio clock). Its mic does not wait for the frame (receive_voice, below), except where the
-  // audio is on the frame's thread (audio_threads_ false): then it is in inbox_ too.
-  std::mutex media_mu_;
-  std::vector<cvc::media_frame> inbox_;
+  // Our media and the peers' (room_media.h, ARIADNE_CALLS.md §3.2): the camera and mic we send
+  // (the .ari puts their tokens in cam_token / mic_token), and each peer's voice and camera. Every
+  // voice plays through out_, the one output: its mixer holds a jitter buffer per peer, and the
+  // device opened on it (open_audio_output_pull) pulls the mix at its own pace. It is opened on the
+  // frame's thread once there is audio to play. mix_out_ is out_'s device, declared first so that
+  // out_, which closes it, goes before it; media_ is made in setup(), before the transport, which
+  // hands it the relay's media frames.
+  static constexpr int kVoiceRate = 48000, kVoiceChannels = 1;
+  std::unique_ptr<cvc::gl::playback::audio_output> mix_out_;
+  std::shared_ptr<cvc::ariadne::conference::media_output> out_;
+  std::unique_ptr<cvc::ariadne::conference::room_media_client> media_;
+  // Natively the audio is off the frame's thread (CVC_ARIGL_AUDIO_THREADS=0 puts it back); in a
+  // browser it is on it.
+  bool audio_threads_ = false;
   // Avatar pose snapshots from the relay (room_pose_relay), queued on the transport's thread and
   // applied to the holon on the frame's (apply_pose_snapshot), through this connection's decoder.
   std::mutex poses_mu_;
@@ -907,70 +902,7 @@ struct ConferenceSession {
   // The pose lane's samples (room_lane_session decodes and acknowledges them as they arrive), for
   // the frame to apply the same way.
   std::vector<std::pair<std::uint64_t, std::vector<cvc::ariadne::pose_sample>>> lane_pose_samples_;
-  struct vframe {
-    double pts = 0.0;
-    std::shared_ptr<std::vector<std::uint8_t>> bytes;
-  };
-  struct peer_media {
-    std::unique_ptr<cvc::ariadne::stream::stream>
-        video_proxy;         // what the peer's stream_view renders
-    std::deque<vframe> vbuf; // buffered video frames awaiting their audio-synced display time
-    double shown_pts = -1.0; // pts of the frame currently injected into video_proxy
-    // From its voice_rx (take_voice), once a frame:
-    double last_audio_pts = -1.0;   // world-clock stamp of this peer's last audio chunk
-    double last_audio_wall = -1.0;  // steady_s() when that chunk arrived (-1: none yet)
-    std::uint64_t audio_chunks = 0; // its chunks received
-    bool has_audio = false; // video display follows this peer's audio clock while it is fresh
-    // Per-peer LOCAL controls (this client's mix only — never sent to the peer, never change their
-    // capture). Driven by the user-list window; applied in mix_audio / sync_and_show.
-    float volume = 1.0f;      // playback gain in our mix (slider; 1 = unity)
-    bool audio_muted = false; // muted in our mix (we skip their audio)
-    bool video_muted = false; // hidden locally (we stop advancing their video)
-    double talk_until = 0.0; // wall time until which this peer counts as "talking" (name highlight)
-    cvc::voice_mixer::peer_stats voice_logged; // its jitter buffer's counters at the last log
-  };
-  std::map<std::string, peer_media> peers_; // keyed by origin pid
-
-  // Peers' voices as they arrive (receive_voice). Natively a peer's mic chunk is decoded and pushed
-  // to its jitter buffer in voice_ on the thread it arrives on: the transport's reader, or the
-  // lane's. So a long frame does not keep audio from the buffers, which the device drains on its
-  // own thread. voice_rx_mu_ covers the decoders and each peer's counters below: the connection
-  // and the lane can both deliver one peer's packets, and its decodes and pushes must stay in
-  // order. The frame takes the counters into peers_ (take_voice), for the talk highlight and the
-  // A/V clock. Where the audio is on the frame's thread (audio_threads_ false), the frame receives
-  // the mic from inbox_ itself.
-  struct voice_rx {
-    std::unique_ptr<cvc::opus_decoder> opus; // this peer's Opus mic (a decoder per peer: stateful)
-    std::int64_t opus_seq = -1;              // the last Opus packet's seq, for loss concealment
-    double last_pts = -1.0;                  // world-clock stamp of its last audio chunk
-    double last_wall = -1.0;                 // steady_s() when that chunk arrived
-    double talk_until = 0.0;                 // steady_s() until which it counts as "talking"
-    std::uint64_t chunks = 0;                // its chunks received
-  };
-  std::mutex voice_rx_mu_;
-  std::map<std::string, voice_rx> voice_rx_; // keyed by origin pid
-  bool opus_warned_ = false;                 // said that this build cannot decode a peer's Opus mic
-  bool voice_format_warned_ = false;         // said that a peer's mic is in a format the mix is not
-
-  // Natively (audio_threads_), our mic goes out on a thread of its own (mic_send_loop) as the
-  // producer delivers each chunk, so a long frame neither delays it nor, past the ring's depth,
-  // drops it. The frame still binds the stream (forward_streams) and hands the subscription over
-  // (hand_mic). The sender stamps a chunk with the world clock: the last frame's time moved on by
-  // the steady clock since (clock_t_, clock_wall_). Single-threaded (a browser, or
-  // CVC_ARIGL_AUDIO_THREADS=0), the frame forwards the mic along with the camera.
-  bool audio_threads_ = false;
-  std::thread mic_sender_;
-  std::mutex mic_mu_; // covers mic_sub_ through mic_stamp_
-  std::condition_variable mic_cv_;
-  std::shared_ptr<cvc::ariadne::stream::subscription> mic_sub_; // what the sender drains
-  bool mic_run_ = false;
-  double clock_t_ = 0.0, clock_wall_ = -1.0; // the last frame's world-clock t and its steady_s()
-  double mic_stamp_ = -1e300;                // the last stamp the sender gave (never steps back)
-
-  std::atomic<double> self_talk_until_{0.0}; // wall time until which WE count as "talking"
-  bool voice_talking_ = false; // our voice.talking leaf's value (absent = not talking)
-  double now_wall_ = 0.0;      // wall-clock seconds, refreshed once per pump
-  bool in_pump_ = false;       // pump() is running (the audio tick leaves the frame its own work)
+  bool in_pump_ = false; // pump() is running (the audio tick leaves the frame its own work)
 #ifdef __EMSCRIPTEN__
   // In a browser, the worklets' clock (cvc/media/web_audio.h): audio_tick() runs on each 20 ms
   // block, between frames, and at full rate in a hidden tab, which draws no frames.
@@ -979,69 +911,10 @@ struct ConferenceSession {
   std::vector<std::string> cam_devices_, mic_devices_; // cached device names (index = device index)
   bool devices_enumerated_ = false;                    // devices listed yet (deferred past startup)
 
-  // ALL peers' audio plays through ONE output: SDL/WebAudio multi-stream behaviour in wasm is
-  // uncertain and browsers cap AudioContexts, so one mixed sink works for any number of talkers.
-  // voice_ holds a jitter buffer per peer and mixes them; the output PULLS from it at the device's
-  // pace (open_audio_output_pull), so a voice runs dry only when its audio really is late, and the
-  // buffers grow to each link's jitter. voice_ is made in setup(), before any audio can arrive, in
-  // the format every mic sends (48 kHz mono; a peer's mic in another is not mixed). The output is
-  // opened on the frame's thread once there is audio to play (open_voice_output). voice_ is
-  // declared before mix_out_, so the output, whose callback reads voice_, goes first.
-  static constexpr int kVoiceRate = 48000, kVoiceChannels = 1;
-  std::unique_ptr<cvc::voice_mixer> voice_;
-  // The Audio window's data and tuning (cvc://components/audio_buffers.ari): made at setup, so
-  // its settings are there before the first audio; mix_audio steps it.
-  std::unique_ptr<cvc::ariadne::conference::voice_monitor> voice_mon_;
-  std::unique_ptr<cvc::gl::playback::audio_output> mix_out_;
-  double out_period_s_ = 0.0;     // the output device's buffer (s): audio's latency past voice_
-  double next_voice_log_s_ = 0.0; // now_wall_ at or after which the jitter buffers are logged
-  static constexpr double kVoiceLogS = 10.0;
-
-  // Voice activity: RMS of an interleaved f32 chunk (~0..1), smoothed + thresholded for the
-  // "talking" name highlight.
-  static double chunk_rms(const float *s, std::size_t n) {
-    double sumsq = 0.0;
-    for (std::size_t i = 0; i < n; ++i)
-      sumsq += static_cast<double>(s[i]) * static_cast<double>(s[i]);
-    return n ? std::sqrt(sumsq / static_cast<double>(n)) : 0.0;
-  }
-  static constexpr double kTalkThreshold = 0.02; // RMS above this = "talking"
-  static constexpr double kTalkHold = 0.60;      // keep "talking" lit this long (s) after the last
-                                            // loud chunk — bridges brief pauses between words and
-                                            // jittery delivery (wall time, so frame-rate indep.)
-  // Uplink: a mic chunk is sent while its RMS is above kSendThreshold (about -48 dBFS, below quiet
-  // speech and above a quiet room) or within kSendHold after one was; a muted camera sends nothing.
-  static constexpr double kSendThreshold = 0.004;
-  static constexpr double kSendHold = 0.8;
-  double mic_send_until_ = 0.0; // wall s: send mic chunks until then
-  // Our mic in Opus, 32 kbit/s against f32's 1.5 Mbit/s, whenever this build has libopus.
-  static constexpr int kOpusBitrate = 32000;
-  std::unique_ptr<cvc::opus_encoder> mic_opus_;
-  std::int64_t mic_opus_seq_ = 0;
-  bool video_off_ = false; // our video.off leaf's value
-  // Whether the user turned our camera off (the document's camera on/off toggle).
-  bool camera_off() const {
-    return app_ && cvc::state::instance(*app_)(prefix_ + ".cam_on").value() == "0";
-  }
-  // A peer's audio is FRESH while its last mic chunk is younger than this (wall s; about 23 chunks
-  // of 21 ms). Only fresh audio paces its video and says whether it is talking: once the chunks
-  // stop (its mic muted or cut, or the relay sending us none of it, out of range in the room) its
-  // video runs free and its name follows the peer's own voice.talking leaf.
-  static constexpr double kAudioFreshS = 0.5;
-  bool audio_fresh(const peer_media &pm) const {
-    return pm.has_audio && now_wall_ - pm.last_audio_wall < kAudioFreshS;
-  }
-
   // The relay's AOI params (conf.rooms.<room>.aoi, re-read about once a second by net_step), which
   // shape each peer's audio by distance (aoi_audio_gain). Empty when the relay publishes none (an
   // older relay, or one run with --aoi off): every peer then plays at unity.
   std::optional<cvc::ariadne::conference::aoi_params> aoi_;
-
-  // The state key carrying a peer's video-proxy token, so the .ari can bind that peer's
-  // stream_view.
-  static std::string media_token_key(const std::string &origin, const std::string &kind) {
-    return "media." + origin + "." + kind;
-  }
 
   // The per-frame clock driver: advances the per-app cvc::world_clock from wall time ONCE per frame
   // (the conference .ari declares no `clock:` block, so nothing else drives this app's clock) and
@@ -1060,7 +933,7 @@ struct ConferenceSession {
     kOrderPumpAll = 10,   // drain/flush the state transport (replicated room tree) — first
     kOrderNet = 12,       // ~1 Hz: our link quality -> the room; reconnect a lost relay link
     kOrderRoom = 15,      // the room in 3D: keys -> intent, client holon, scene + avatars, camera
-    kOrderWall = 20,      // refresh now_wall_ for the wall-time talk-hold
+    kOrderWall = 20,      // the frame's world-clock t and wall clock, to our media
     kOrderControls = 30,  // read the user-list window's per-peer local controls
     kOrderDevEnum = 40,   // lazily enumerate camera/mic devices (one-shot)
     kOrderApplyDev = 50,  // map the device combos' picks to cam/mic.want_device
@@ -1134,19 +1007,12 @@ struct ConferenceSession {
     pid_ = nodeId;
     prefix_ = prefix;
     room_ = room;
-    voice_mon_ = std::make_unique<cvc::ariadne::conference::voice_monitor>(app, prefix);
-    voice_mon_->describe();
     // Drive the world clock from wall time via the clock driver: live mode so advance() banks wall
     // time. The driver owns the single advance of this app's clock and fires the conference's
     // per-frame steps in order (install_observers); nothing else advances it.
     app.world_clock().set_mode(cvc::world_clock::mode::live);
     driver_ = std::make_unique<cvc::clock_driver>(app.world_clock());
     install_observers();
-    // The streams we forward: the camera (latest — freshest frame) and the mic (ring — every chunk
-    // in order, since dropped audio is a glitch). The .ari publishes their tokens in
-    // cam_token/mic_token.
-    pubs_ = {{"cam_token", "camera", /*ring=*/false, {}, {}, -1},
-             {"mic_token", "mic", /*ring=*/true, {}, {}, -1}};
     // Natively the audio is off the frame's thread: peers' mics go to their jitter buffers as they
     // arrive, and our own goes out as it is captured. CVC_ARIGL_AUDIO_THREADS=0 puts both back on
     // the frame (the A/B). A browser build always has them there: its transport, its audio and
@@ -1160,18 +1026,43 @@ struct ConferenceSession {
     std::fprintf(stderr, "arigl: conference: audio %s\n",
                  audio_threads_ ? "off the frame (CVC_ARIGL_AUDIO_THREADS=0 puts it on the frame)"
                                 : "on the frame");
-    voice_ = std::make_unique<cvc::voice_mixer>(kVoiceRate, kVoiceChannels);
-    // Peers' media arrives on the transport's reader thread: a mic goes to its jitter buffer there
-    // (receive_voice); the rest is just queued (do not touch the stream registry / app tree off
-    // the main thread), and routed in pump() on the main thread.
+    // The one output, in the format every mic sends (48 kHz mono; a peer's mic in another is not
+    // mixed), and our media, both made before any audio can arrive.
+    out_ = std::make_shared<cvc::ariadne::conference::media_output>(kVoiceRate, kVoiceChannels,
+                                                                    "arigl");
+    cvc::ariadne::conference::media_output::device dev;
+    dev.open = [this](cvc::voice_mixer &mixer, double &period_s, std::string &name) {
+      cvc::gl::playback::audio_output_spec spec;
+      spec.sample_rate = mixer.rate();
+      spec.channels = mixer.channels();
+      cvc::gl::playback::audio_output_open opened = cvc::gl::playback::open_audio_output_pull(
+          spec, [v = &mixer](float *o, std::size_t frames) { v->pull(o, frames, steady_s()); });
+      if (!opened.sink)
+        return false;
+      period_s = opened.sink->device_period_s();
+      name = opened.name;
+      mix_out_ = std::move(opened.sink);
+      return true;
+    };
+    dev.queued_s = [this] {
+      return mix_out_ ? static_cast<double>(mix_out_->queued_bytes()) /
+                            (static_cast<double>(kVoiceRate) * kVoiceChannels * sizeof(float))
+                      : 0.0;
+    };
+    dev.close = [this] { mix_out_.reset(); };
+    out_->set_device(std::move(dev));
+    cvc::ariadne::conference::room_media_client::options mediaOpts;
+    mediaOpts.base = prefix;
+    mediaOpts.room = room;
+    mediaOpts.pid = nodeId;
+    mediaOpts.audio_threads = audio_threads_;
+    mediaOpts.log_prefix = "arigl";
+    media_ = std::make_unique<cvc::ariadne::conference::room_media_client>(app, out_, mediaOpts);
+    // Peers' media arrives on the transport's reader thread (or the lane's): a mic goes to its
+    // jitter buffer there, and the rest waits for the frame (room_media_client::on_frame).
     auto on_media = [this](const cvc::media_frame &m) {
-      if (audio_threads_ && m.stream_id == "mic" && !m.origin_node_id.empty() &&
-          m.origin_node_id != pid_) {
-        receive_voice(m, steady_s());
-        return;
-      }
-      std::lock_guard<std::mutex> lk(media_mu_);
-      inbox_.push_back(m);
+      if (media_)
+        media_->on_frame(m);
     };
     auto on_poses = [this](const cvc::pose_snapshot &snap) {
       std::lock_guard<std::mutex> lk(poses_mu_);
@@ -1339,10 +1230,7 @@ struct ConferenceSession {
     // NOTE: device enumeration is deferred to pump() (see devices_enumerated_), NOT done here —
     // on single-threaded wasm, SDL camera/audio device queries before the Asyncify event loop runs
     // block/stall and hang startup.
-    if (audio_threads_) { // send_media_ is final now (the lane wraps it above)
-      mic_run_ = true;
-      mic_sender_ = std::thread([this] { mic_send_loop(); });
-    }
+    media_->attach(send_media_); // final now (the lane wraps it above)
 #ifdef __EMSCRIPTEN__
     // Load the AudioWorklets now (asynchronous), so they are in by the time the document opens
     // the mic and the first peer is heard; until then, and where they cannot load, SDL plays.
@@ -1786,28 +1674,13 @@ struct ConferenceSession {
   }
 
   // A browser's audio step, on the worklets' clock (audio_clock_): send what the mic has, and
-  // hand peers' audio that has come to their jitter buffers, so neither waits for a frame. The
-  // frame loop does the same each frame (forward_streams, drain_inbox), and whichever runs first
-  // takes a chunk. A mic chunk is stamped as the native sender stamps it (mic_send_loop): the last
-  // frame's world-clock time moved on by the steady clock since, never stepping back.
+  // hand peers' audio that has come to their jitter buffers, so neither waits for a frame
+  // (room_media_client::audio_tick). The frame does the same each frame, and whichever runs first
+  // takes a chunk.
   void audio_tick() {
-    if (!active || in_pump_ || !app_ || !tp_ || !send_media_)
+    if (!active || in_pump_ || !app_ || !tp_ || !media_)
       return;
-    now_wall_ =
-        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    bool stamped = false;
-    double stamp = 0.0;
-    {
-      std::lock_guard<std::mutex> lk(mic_mu_);
-      if (clock_wall_ >= 0.0) { // a frame has stamped: the mic's stamps go on from it
-        stamp = std::max(mic_stamp_, clock_t_ + (now_wall_ - clock_wall_));
-        mic_stamp_ = stamp;
-        stamped = true;
-      }
-    }
-    if (stamped)
-      forward_streams(stamp, /*audio_only=*/true);
-    drain_inbox(/*audio_only=*/true);
+    media_->audio_tick();
   }
 
   // Register the per-frame steps as ordered observers on the driver, once, in setup(). They fire
@@ -1820,17 +1693,11 @@ struct ConferenceSession {
     driver_->add_frame_observer(kOrderPumpAll, [this](const cf &) { tp_->pump_all(); });
     // Our link quality to the room, and reconnecting a lost relay link (~1 Hz).
     driver_->add_frame_observer(kOrderNet, [this](const cf &) { net_step(); });
-    // Wall-clock seconds for the talk-hold — deliberately wall time, not world time, so the hold is
-    // frame-rate independent and does not freeze when the sim clock is paused or scaled.
-    // The mic's sender (or a browser's audio tick) reads the world clock from here too: this
-    // frame's t, at now_wall_.
-    driver_->add_frame_observer(kOrderWall, [this](const cf &f) {
-      now_wall_ = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
-                      .count();
-      std::lock_guard<std::mutex> lk(mic_mu_); // the native sender, or a browser's audio tick
-      clock_t_ = f.t;
-      clock_wall_ = now_wall_;
-    });
+    // This frame's world-clock t, which stamps both our streams, and the wall clock it was read at
+    // (the talk-hold is wall time: frame-rate independent, and it does not freeze when the sim
+    // clock is paused or scaled). The mic's sender (or a browser's audio tick) stamps from it.
+    driver_->add_frame_observer(kOrderWall,
+                                [this](const cf &f) { media_->set_clock(f.t, steady_s()); });
     // Pull the user-list window's per-peer volume/mute (local only, never sent).
     driver_->add_frame_observer(kOrderControls, [this](const cf &) { read_peer_controls(); });
     // Enumerate the camera/mic devices for the pickers LAZILY — once the camera stream is open, so
@@ -1852,26 +1719,40 @@ struct ConferenceSession {
     // Forward our camera (latest) + mic (ring), each re-stamped with THIS frame's single
     // world-clock reading (frame.t) so a receiver can A/V-align them; also measures our own mic
     // level. (Off the frame, the mic is only bound here, and its sender forwards it.)
-    driver_->add_frame_observer(kOrderForward, [this](const cf &f) { forward_streams(f.t); });
+    driver_->add_frame_observer(kOrderForward, [this](const cf &f) {
+      auto &st = cvc::state::instance(*app_);
+      media_->publish("camera", st(prefix_ + ".cam_token").value());
+      media_->publish("mic", st(prefix_ + ".mic_token").value());
+      // The document's camera on/off toggle: none of its frames go while it is off.
+      media_->set_camera_off(st(prefix_ + ".cam_on").value() == "0");
+      media_->forward(f.t);
+    });
     // Route peers' inbound frames (queued by the reader thread) into per-peer buffers, and take
     // in what each peer's audio did since the last frame.
-    driver_->add_frame_observer(kOrderDrain, [this](const cf &) { drain_inbox(); });
+    driver_->add_frame_observer(kOrderDrain, [this](const cf &) { media_->drain(); });
     // Sum all peers' queued audio into the single mixed output (per-peer volume times the room's
     // distance gain, skip muted).
-    driver_->add_frame_observer(kOrderMix, [this](const cf &) { mix_audio(); });
+    driver_->add_frame_observer(kOrderMix, [this](const cf &) {
+      media_->mix([this](const std::string &pid) { return room_gain(pid); });
+    });
     // Advance each peer's video to its audio clock (skip locally video-muted).
-    driver_->add_frame_observer(kOrderShow, [this](const cf &) { sync_and_show(); });
+    driver_->add_frame_observer(kOrderShow, [this](const cf &) { media_->show(); });
     // Decay talk levels + publish media.<pid>.talking for the name highlight (and our own
     // voice.talking to the room).
-    driver_->add_frame_observer(kOrderActivity, [this](const cf &) { publish_activity(); });
+    driver_->add_frame_observer(kOrderActivity, [this](const cf &) {
+      // Participants that have sent us no media at all (out of range since they joined) are in
+      // the room's holon.
+      media_->publish_activity(
+          [this] { return holon_ ? holon_->participants() : std::vector<std::string>(); });
+    });
   }
 
   // Pull the per-peer LOCAL controls the user-list window writes — keyed by roster INDEX, which the
-  // .ari maps to a pid in peer.<i>.pid — and apply them to peers_. Reads last frame's on_tick
+  // .ari maps to a pid in peer.<i>.pid — and hand them to our media. Reads last frame's on_tick
   // values (conf.pump runs before the document tick), a negligible one-frame lag. LOCAL only: never
   // sent.
   void read_peer_controls() {
-    if (!app_)
+    if (!app_ || !media_)
       return;
     auto &st = cvc::state::instance(*app_);
     auto get = [&](const std::string &k) { return st(prefix_ + "." + k).value(); };
@@ -1886,20 +1767,16 @@ struct ConferenceSession {
       const std::string pid = get(base + ".pid");
       if (pid.empty() || pid == pid_)
         continue;
-      auto it = peers_.find(pid);
-      if (it == peers_.end())
-        continue;
-      peer_media &pm = it->second;
+      float volume = -1.0f; // unset: kept
       const std::string vol = get(base + ".vol");
       if (!vol.empty()) {
         try {
-          pm.volume = std::max(0.0f, std::stof(vol));
+          volume = std::max(0.0f, std::stof(vol));
         } catch (...) {
         }
       }
       // aon/von are "on" checkboxes (default on): muted only when explicitly "0".
-      pm.audio_muted = (get(base + ".aon") == "0");
-      pm.video_muted = (get(base + ".von") == "0");
+      media_->set_peer_controls(pid, volume, get(base + ".aon") == "0", get(base + ".von") == "0");
     }
   }
 
@@ -1951,63 +1828,18 @@ struct ConferenceSession {
     want(mic_devices_, "mic.sel", "mic.want_device");
   }
 
-  // Publish each participant's boolean "talking" to media.<pid>.talking (self included) — true
-  // while its talk-hold has not expired; the .ari copies it into peer.<i>.talking for the name
-  // highlight. Ours also goes to the room tree as our voice.talking leaf, on change only, and a
-  // peer whose audio is not fresh here (the relay sends us none of it, or its mic is off) is lit
-  // by that leaf of its own instead -- so a peer out of earshot still lights up while it talks.
-  void publish_activity() {
-    if (!app_)
-      return;
-    auto &st = cvc::state::instance(*app_);
-    auto set_talk = [&](const std::string &pid, bool on) {
-      st(prefix_ + "." + media_token_key(pid, "talking")).value(on ? "1" : "0");
-    };
-    const bool self_on = self_talk_until_.load() > now_wall_;
-    set_talk(pid_, self_on);
-    if (self_on != voice_talking_) {
-      // Forced: our tree may hold self_on already, echoed back stale by the relay's re-broadcast.
-      cvc::ariadne::conference::write_participant_voice(*app_, room_, pid_, self_on,
-                                                        /*force=*/true);
-      voice_talking_ = self_on;
-    }
-    // Our camera on or off, for viewers: we send no frames while it is off (forward_frame), so
-    // they show "camera off" from this leaf rather than our last frame.
-    const bool video_off = camera_off();
-    if (video_off != video_off_) {
-      cvc::ariadne::conference::write_participant_video_off(*app_, room_, pid_, video_off,
-                                                            /*force=*/true);
-      video_off_ = video_off;
-    }
-    const auto lit = [&](const std::string &pid, const peer_media *pm) {
-      if (pm && pm->talk_until > now_wall_)
-        return true;
-      if (pm && audio_fresh(*pm))
-        return false; // its own audio says it is quiet
-      bool leaf = false;
-      return cvc::ariadne::conference::read_participant_voice(*app_, room_, pid, leaf) && leaf;
-    };
-    for (auto &kv : peers_)
-      set_talk(kv.first, lit(kv.first, &kv.second));
-    // Participants that have sent us no media at all (out of range since they joined) are in the
-    // room's holon, not in peers_.
-    if (holon_)
-      for (const std::string &pid : holon_->participants())
-        if (pid != pid_ && peers_.find(pid) == peers_.end())
-          set_talk(pid, lit(pid, nullptr));
-  }
-
   void stop() {
 #ifdef __EMSCRIPTEN__
     audio_clock_.reset(); // no audio tick into what goes below
 #endif
     room_view_.reset(); // remove the room's nodes while the SceneGraph is still alive
-    peers_.clear();     // close decode proxies before the transport/shard go away
-    stop_mic_sender();  // it sends through the lane and the transport: joined before either goes
-    mix_out_.reset();   // stops the output's callback, which reads voice_
-    for (publisher &p : pubs_)
-      p.sub.reset();
-    lane_.reset(); // its callbacks feed inbox_, voice_ and the shard: gone before any
+    // Close the peers' camera streams before the transport and shard go, and join the mic's
+    // sender, which sends through the lane and the transport: nothing more is sent.
+    if (media_)
+      media_->stop();
+    if (out_)
+      out_->close(); // stops the output's callback, which reads the mixer
+    lane_.reset();   // its callbacks feed our media and the shard: gone before any
     if (calls_ && app_) {
       cvc::ariadne::conference::room_call_client::install(*app_, nullptr);
       calls_->fail_all("the host left its relay");
@@ -2021,32 +1853,15 @@ struct ConferenceSession {
       shard->set_transport(nullptr); // a chat request after this stays local
     if (stop_)
       stop_(); // joins the transport reader thread (idempotent: _running.exchange(false))
-    // After the readers, which push to it.
-    voice_.reset();
-    voice_mon_.reset();
-  }
-
-  // Stop and join the mic's sender (idempotent): a pop() it is parked in returns once its
-  // subscription is closed.
-  void stop_mic_sender() {
-    if (!mic_sender_.joinable())
-      return;
-    std::shared_ptr<cvc::ariadne::stream::subscription> sub;
-    {
-      std::lock_guard<std::mutex> lk(mic_mu_);
-      mic_run_ = false;
-      sub = std::move(mic_sub_);
-    }
-    mic_cv_.notify_all();
-    if (sub)
-      sub->close();
-    mic_sender_.join();
+    // After the readers, which hand it frames.
+    media_.reset();
+    out_.reset();
   }
 
   // Join the transport reader BEFORE any member is destroyed. stop() runs in the destructor body,
   // ahead of reverse-order member destruction, so the reader (which the transport destructor would
-  // otherwise join only AFTER media_mu_/inbox_ are already gone — they are declared after
-  // ws_/grpc_) can no longer fire on_media into a destroyed mutex/vector. This covers every
+  // otherwise join only AFTER media_ is already gone — it is declared after ws_/grpc_) can no
+  // longer fire on_media into a destroyed client. This covers every
   // teardown path: snapshot/check/info and a document-load failure return without the run loop's
   // explicit stop(), and an exception unwinding the run loop skips it too. stop() is idempotent, so
   // the run path's explicit call followed by this one is safe. (Single-threaded wasm has no reader
@@ -2064,442 +1879,6 @@ struct ConferenceSession {
     return cvc::ariadne::conference::aoi_audio_gain(std::hypot(b.x - a.x, b.y - a.y), *aoi_);
   }
 
-  // The mix's step each frame: hand voice_ each peer's gain, its local volume (the user's slider)
-  // times its distance gain in the room (muted: 0, consumed unheard). The output's callback does
-  // the mixing. The Audio window's data is sampled (voice_mon_), and its tuning applied. Every
-  // kVoiceLogS, a line per peer heard since the last on how its jitter buffer is doing.
-  void mix_audio() {
-    if (!voice_)
-      return;
-    for (const auto &kv : peers_)
-      voice_->set_gain(kv.first,
-                       kv.second.audio_muted ? 0.0f : kv.second.volume * room_gain(kv.first));
-    if (voice_mon_) { // the Audio window: each voice's buffer sampled, and its tuning applied
-      double ahead_s = 0.0;
-      if (mix_out_ && voice_->rate() > 0 && voice_->channels() > 0)
-        ahead_s = static_cast<double>(mix_out_->queued_bytes()) /
-                  (static_cast<double>(voice_->rate()) * voice_->channels() * sizeof(float));
-      voice_mon_->step(*voice_, steady_s(), out_period_s_, ahead_s);
-    }
-    if (now_wall_ < next_voice_log_s_)
-      return;
-    next_voice_log_s_ = now_wall_ + kVoiceLogS;
-    for (auto &kv : peers_) {
-      cvc::voice_mixer::peer_stats st;
-      if (!voice_->stats(kv.first, st))
-        continue;
-      cvc::voice_mixer::peer_stats &was = kv.second.voice_logged;
-      if (st.played_frames == was.played_frames)
-        continue; // not heard since the last log
-      const double ms_per_frame = 1000.0 / static_cast<double>(voice_->rate());
-      std::fprintf(stderr,
-                   "arigl: voice %s: target %.0f ms, buffered %.0f ms, ran dry %llu (late %llu), "
-                   "trimmed %.0f ms, overflow %.0f ms in %.0f s; device %.0f ms\n",
-                   kv.first.c_str(), st.target_s * 1000.0, st.buffered_s * 1000.0,
-                   static_cast<unsigned long long>(st.underruns - was.underruns),
-                   static_cast<unsigned long long>(st.late_underruns - was.late_underruns),
-                   static_cast<double>(st.trimmed_frames - was.trimmed_frames) * ms_per_frame,
-                   static_cast<double>(st.overflow_frames - was.overflow_frames) * ms_per_frame,
-                   static_cast<double>(st.played_frames - was.played_frames) * ms_per_frame /
-                       1000.0,
-                   out_period_s_ * 1000.0);
-      was = st;
-    }
-  }
-
-  // Open the ONE mixed output, in voice_'s format, on the frame's thread. The output pulls from the
-  // mixer on its own thread (or the page's audio callback). A device that takes its audio in large
-  // blocks (a browser's 43 ms) gets jitter buffers that hold a block and then some. A failed open
-  // (no audio device) leaves it null and is tried again on a frame with more audio; talk and the
-  // roster do not need it.
-  void open_voice_output() {
-    cvc::voice_mixer *v = voice_.get();
-    if (!v)
-      return;
-    cvc::gl::playback::audio_output_spec spec;
-    spec.sample_rate = v->rate();
-    spec.channels = v->channels();
-    cvc::gl::playback::audio_output_open opened;
-    try {
-      opened = cvc::gl::playback::open_audio_output_pull(
-          spec, [v](float *out, std::size_t frames) { v->pull(out, frames, steady_s()); });
-    } catch (...) {
-      opened = cvc::gl::playback::audio_output_open();
-    }
-    if (!opened.sink)
-      return;
-    out_period_s_ = opened.sink->device_period_s();
-    if (out_period_s_ > 0.0)
-      v->set_delay_floor(out_period_s_ + 0.02, 2.0 * out_period_s_);
-    mix_out_ = std::move(opened.sink);
-    const cvc::voice_mixer::params vp = v->parameters();
-    std::fprintf(stderr,
-                 "arigl: audio out %s at %d Hz x %d, device %.1f ms, jitter buffers start at %.0f "
-                 "ms (least %.0f)\n",
-                 opened.name.c_str(), spec.sample_rate, spec.channels, out_period_s_ * 1000.0,
-                 vp.start_delay_s * 1000.0, vp.min_delay_s * 1000.0);
-  }
-
-  // Forward our local streams (camera: freshest frame; mic: every chunk in order) to the relay,
-  // which fans them to the peers. EVERY outgoing frame is stamped with the common world-clock time
-  // so a receiver can A/V-sync them — the sources' own pts (SDL camera vs SDL audio vs synthetic)
-  // are not comparable across streams. AUDIO_ONLY: the mic alone (the audio tick).
-  void forward_streams(double stamp, bool audio_only = false) {
-    if (!app_)
-      return;
-    auto &reg = cvc::ariadne::stream::stream_registry::for_app(*app_);
-    for (publisher &p : pubs_) {
-      if (audio_only && !p.ring)
-        continue;
-      const std::string token = cvc::state::instance(*app_)(prefix_ + "." + p.key).value();
-      if (token.empty())
-        continue;
-      // The mic off the frame: bound here, drained by its sender (mic_send_loop).
-      const bool sender = p.ring && audio_threads_;
-      if (token != p.token) { // the .ari (re)opened the stream — rebind
-        p.token = token;
-        p.sub.reset();
-        p.last_seq = -1;
-        if (sender)
-          hand_mic(nullptr);
-      }
-      if (!p.sub) {
-        cvc::ariadne::stream::stream_channel *ch = reg.lookup(p.token);
-        if (!ch)
-          continue; // not open yet
-        p.sub = ch->subscribe(p.ring ? cvc::ariadne::stream::deliver_mode::ring
-                                     : cvc::ariadne::stream::deliver_mode::latest,
-                              p.ring ? 8 : 1);
-        if (!p.sub)
-          continue;
-        if (sender)
-          hand_mic(p.sub);
-      }
-      if (sender)
-        continue;
-      if (p.ring) { // audio: forward every new chunk in order
-        cvc::ariadne::stream::frame_ptr f;
-        while (p.sub->try_pop(f))
-          if (f)
-            forward_frame(p, *f, stamp);
-      } else { // video: forward the freshest frame if it is new
-        cvc::ariadne::stream::frame_ptr f = p.sub->latest();
-        if (f && f->seq > p.last_seq)
-          forward_frame(p, *f, stamp);
-      }
-    }
-  }
-
-  void forward_frame(publisher &p, const cvc::ariadne::stream::frame &f, double stamp) {
-    p.last_seq = f.seq;
-    if (p.kind == "mic") {
-      send_mic(f, now_wall_, stamp);
-      return;
-    }
-    // A muted camera sends nothing: viewers show "camera off" from our video.off leaf.
-    if (!camera_off())
-      send_frame(p.kind, f, stamp);
-  }
-
-  // Send our mic chunk F, captured by NOW (steady_s), stamped STAMP: in Opus where this build has
-  // it, else as it is; nothing through a silence. On the mic's sender off the frame, else on the
-  // frame (the one thread that touches the uplink's state below either way).
-  void send_mic(const cvc::ariadne::stream::frame &f, double now, double stamp) {
-    if (f.format.codec == "f32" && f.data && f.size >= sizeof(float)) {
-      const double rms = chunk_rms(reinterpret_cast<const float *>(f.data), f.size / sizeof(float));
-      // Self voice activity: measure our own forwarded mic so OUR name lights up in the list too.
-      if (rms > kTalkThreshold)
-        self_talk_until_.store(now + kTalkHold);
-      // Silence is not sent: a chunk goes out while the voice is on or within kSendHold after it,
-      // so a quiet or muted mic costs nothing (receivers mix silence for a peer with no chunks).
-      if (rms > kSendThreshold)
-        mic_send_until_ = now + kSendHold;
-      if (now > mic_send_until_) {
-        if (mic_opus_)
-          mic_opus_->reset(); // the next talk spurt starts afresh
-        return;
-      }
-      if (send_opus(f, stamp))
-        return;
-    }
-    send_frame("mic", f, stamp);
-  }
-
-  // Send F as it is, as our stream KIND, stamped STAMP.
-  void send_frame(const std::string &kind, const cvc::ariadne::stream::frame &f, double stamp) {
-    cvc::media_frame mf;
-    mf.origin_node_id = pid_;
-    mf.stream_id = kind;
-    mf.codec = f.format.codec;
-    mf.width = static_cast<std::uint32_t>(f.format.w);
-    mf.height = static_cast<std::uint32_t>(f.format.h);
-    mf.sample_rate = static_cast<std::uint32_t>(f.format.sample_rate);
-    mf.channels = static_cast<std::uint32_t>(f.format.channels);
-    mf.seq = f.seq;
-    mf.pts_seconds = stamp; // the COMMON clock, not the source pts
-    mf.payload.assign(f.data, f.data + f.size);
-    send_media_(mf);
-  }
-
-  // Give the mic's sender SUB to drain (null: none). The one it had is closed, which returns its
-  // pop().
-  void hand_mic(std::shared_ptr<cvc::ariadne::stream::subscription> sub) {
-    std::shared_ptr<cvc::ariadne::stream::subscription> old;
-    {
-      std::lock_guard<std::mutex> lk(mic_mu_);
-      old = std::exchange(mic_sub_, sub);
-    }
-    mic_cv_.notify_all();
-    if (old && old != sub)
-      old->close();
-  }
-
-  // The mic's sender: each chunk out as the producer delivers it, stamped with the world clock
-  // moved on from the last frame's reading (stamps never step back).
-  void mic_send_loop() {
-    std::unique_lock<std::mutex> lk(mic_mu_);
-    while (mic_run_) {
-      const std::shared_ptr<cvc::ariadne::stream::subscription> sub = mic_sub_;
-      if (!sub) {
-        mic_cv_.wait(lk);
-        continue;
-      }
-      lk.unlock();
-      cvc::ariadne::stream::frame_ptr f;
-      const bool got = sub->pop(f); // until a chunk comes, or the subscription is closed
-      lk.lock();
-      if (!got) {
-        if (mic_sub_ == sub)
-          mic_sub_.reset(); // its stream closed: wait for the next one
-        continue;
-      }
-      if (!f || mic_sub_ != sub)
-        continue; // handed another meanwhile: this chunk is the old stream's
-      const double now = steady_s();
-      const double stamp = std::max(mic_stamp_, clock_t_ + (now - clock_wall_));
-      mic_stamp_ = stamp;
-      lk.unlock();
-      send_mic(*f, now, stamp);
-      lk.lock();
-    }
-  }
-
-  // Send mic chunk F as Opus packets, when this build has libopus and the encoder opens at the
-  // mic's rate (Opus has 8, 12, 16, 24 and 48 kHz). False: send it as f32.
-  bool send_opus(const cvc::ariadne::stream::frame &f, double stamp) {
-    if (!cvc::opus_available() || f.format.channels <= 0)
-      return false;
-    if (!mic_opus_ || mic_opus_->rate() != f.format.sample_rate ||
-        mic_opus_->channels() != f.format.channels)
-      mic_opus_ = std::make_unique<cvc::opus_encoder>(f.format.sample_rate, f.format.channels,
-                                                      kOpusBitrate);
-    if (!mic_opus_->valid())
-      return false;
-    const int frames = static_cast<int>(f.size / sizeof(float)) / f.format.channels;
-    for (cvc::opus_packet &pk :
-         mic_opus_->encode(reinterpret_cast<const float *>(f.data), frames)) {
-      cvc::media_frame mf;
-      mf.origin_node_id = pid_;
-      mf.stream_id = "mic";
-      mf.codec = "opus";
-      mf.sample_rate = static_cast<std::uint32_t>(f.format.sample_rate);
-      mf.channels = static_cast<std::uint32_t>(f.format.channels);
-      mf.seq = mic_opus_seq_++; // packets, not chunks: a receiver reads a gap as a lost packet
-      mf.pts_seconds = stamp;
-      mf.payload = std::move(pk.bytes);
-      send_media_(mf);
-    }
-    return true;
-  }
-
-  // Peer PM's Opus packet M as f32, after concealment for a packet or two lost before it.
-  // voice_rx_mu_ held.
-  std::vector<float> decode_opus(voice_rx &pm, const cvc::media_frame &m) {
-    const int rate = m.sample_rate > 0 ? static_cast<int>(m.sample_rate) : 48000;
-    const int ch = m.channels > 0 ? static_cast<int>(m.channels) : 1;
-    if (!pm.opus || pm.opus->rate() != rate || pm.opus->channels() != ch) {
-      pm.opus = std::make_unique<cvc::opus_decoder>(rate, ch);
-      pm.opus_seq = -1;
-    }
-    std::vector<float> out;
-    if (!pm.opus->valid()) {
-      if (!opus_warned_)
-        std::fprintf(stderr, "arigl: a peer's mic is Opus, and this build has no libopus to "
-                             "decode it: that mic is silent here\n");
-      opus_warned_ = true;
-      return out;
-    }
-    // A packet at or behind the last one (a duplicate, or one overtaken on an unordered lane) is
-    // dropped; far behind, the sender started over (it reloaded), and its decoder does too.
-    if (pm.opus_seq >= 0 && m.seq <= pm.opus_seq) {
-      if (pm.opus_seq - m.seq < 50)
-        return out;
-      pm.opus = std::make_unique<cvc::opus_decoder>(rate, ch);
-      pm.opus_seq = -1;
-    }
-    if (pm.opus_seq >= 0 && m.seq > pm.opus_seq + 1 && m.seq <= pm.opus_seq + 3)
-      for (std::int64_t lost = pm.opus_seq + 1; lost < m.seq; ++lost) {
-        const std::vector<float> c = pm.opus->conceal(rate / 50); // a 20 ms packet
-        out.insert(out.end(), c.begin(), c.end());
-      }
-    pm.opus_seq = m.seq;
-    const std::vector<float> d = pm.opus->decode(m.payload.data(), m.payload.size());
-    out.insert(out.end(), d.begin(), d.end());
-    return out;
-  }
-
-  // Peer M.origin_node_id's mic chunk M, arriving at NOW (steady_s): decode it and push it to that
-  // peer's jitter buffer in voice_, which the device drains on its own thread. On the thread it
-  // arrives on (the transport's reader, or the lane's) where the audio is off the frame, else from
-  // drain_inbox.
-  void receive_voice(const cvc::media_frame &m, double now) {
-    std::lock_guard<std::mutex> lk(voice_rx_mu_);
-    voice_rx &rx = voice_rx_[m.origin_node_id];
-    std::vector<float> pcm;
-    if (m.codec == "opus") {
-      pcm = decode_opus(rx, m);
-    } else if (!m.payload.empty() && (m.payload.size() % sizeof(float)) == 0) {
-      pcm.resize(m.payload.size() / sizeof(float));
-      std::memcpy(pcm.data(), m.payload.data(), m.payload.size());
-    }
-    if (!pcm.empty()) {
-      // Voice activity: a loud chunk holds the peer "talking" for kTalkHold seconds, for the name
-      // highlight. Independent of the audio output (which can fail to open with no device), so
-      // "talking" works even where playback does not.
-      if (chunk_rms(pcm.data(), pcm.size()) > kTalkThreshold)
-        rx.talk_until = now + kTalkHold;
-      const int rate = m.sample_rate > 0 ? static_cast<int>(m.sample_rate) : 48000;
-      const int ch = m.channels > 0 ? static_cast<int>(m.channels) : 1;
-      if (voice_ && rate == voice_->rate() && ch == voice_->channels()) {
-        voice_->push(m.origin_node_id, pcm.data(), pcm.size(), now);
-      } else if (voice_ && !voice_format_warned_) {
-        std::fprintf(stderr, "arigl: a peer's mic is %d Hz x %d, the mix %d Hz x %d: not mixed\n",
-                     rate, ch, voice_->rate(), voice_->channels());
-        voice_format_warned_ = true;
-      }
-    }
-    rx.last_pts = m.pts_seconds;
-    rx.last_wall = now;
-    ++rx.chunks;
-  }
-
-  // What each peer's audio did since the last frame, into peers_: its talk highlight and its A/V
-  // clock. The first frame with audio to play opens the mixed output.
-  void take_voice() {
-    bool more = false;
-    {
-      std::lock_guard<std::mutex> lk(voice_rx_mu_);
-      for (const auto &kv : voice_rx_) {
-        const voice_rx &rx = kv.second;
-        peer_media &pm = peers_[kv.first];
-        if (rx.chunks == pm.audio_chunks)
-          continue;
-        more = true;
-        pm.audio_chunks = rx.chunks;
-        pm.last_audio_pts = rx.last_pts;
-        pm.last_audio_wall = rx.last_wall;
-        pm.talk_until = rx.talk_until;
-        pm.has_audio = true;
-      }
-    }
-    if (more && !mix_out_)
-      open_voice_output();
-  }
-
-  // Route each queued peer frame: camera -> a pts-ordered buffer + a lazily-opened decode proxy
-  // the tile renders; mic (where the audio is on the frame) -> receive_voice. Then take in what
-  // each peer's audio did (take_voice). AUDIO_ONLY (a browser's audio tick): the mic frames; the
-  // rest stay queued, in order, for the frame.
-  void drain_inbox(bool audio_only = false) {
-    std::vector<cvc::media_frame> batch;
-    {
-      std::lock_guard<std::mutex> lk(media_mu_);
-      batch.swap(inbox_);
-    }
-    std::vector<cvc::media_frame> later; // not the audio tick's
-    for (cvc::media_frame &m : batch) {
-      if (audio_only && m.stream_id != "mic") {
-        later.push_back(std::move(m));
-        continue;
-      }
-      if (m.origin_node_id.empty() || m.origin_node_id == pid_)
-        continue; // never play/show ourselves as a peer
-      if (m.stream_id == "mic") {
-        receive_voice(m, now_wall_);
-        continue;
-      }
-      peer_media &pm = peers_[m.origin_node_id]; // "camera" (video)
-      if (!pm.video_proxy && m.width > 0 && m.height > 0) {
-        cvc::ariadne::stream::stream_params p;
-        p.id = "peer_" + m.origin_node_id + "_camera"; // origin is already a safe node id
-        p.format.kind = cvc::ariadne::stream::frame_kind::video_raw;
-        p.format.codec = m.codec.empty() ? std::string("mjpeg") : m.codec;
-        p.format.w = static_cast<int>(m.width);
-        p.format.h = static_cast<int>(m.height);
-        p.format.stride = static_cast<int>(m.width) * 4; // descriptor only; bytes alias on inject
-        p.expected_subscribers = 1;
-        pm.video_proxy = cvc::ariadne::stream::stream::open(*app_, p);
-        if (pm.video_proxy)
-          cvc::state::instance (*app_)(prefix_ + "." + media_token_key(m.origin_node_id, "camera"))
-              .value(pm.video_proxy->token());
-      }
-      if (pm.video_proxy && m.width > 0 && m.height > 0) {
-        vframe vf;
-        vf.pts = m.pts_seconds;
-        vf.bytes = std::make_shared<std::vector<std::uint8_t>>(std::move(m.payload));
-        pm.vbuf.push_back(std::move(vf));
-        while (pm.vbuf.size() > 60) // never buffer more than ~1 s (bounds a stalled/absent clock)
-          pm.vbuf.pop_front();
-      }
-    }
-    if (!later.empty()) { // ahead of what has come since
-      std::lock_guard<std::mutex> lk(media_mu_);
-      inbox_.insert(inbox_.begin(), std::make_move_iterator(later.begin()),
-                    std::make_move_iterator(later.end()));
-    }
-    take_voice();
-  }
-
-  // A/V sync: display the newest buffered video frame the peer's audio has reached. The audio
-  // currently at the speaker has pts (last-enqueued pts - queued seconds); both streams were
-  // stamped with the sender's world clock, so showing the frame at that pts lines the lips to the
-  // sound. With no fresh audio from a peer (none yet, or none for kAudioFreshS: a muted or cut mic)
-  // the target is +inf, so the freshest frame shows immediately (no added delay) instead of waiting
-  // on an audio clock that has stopped.
-  void sync_and_show() {
-    double out_s = out_period_s_;
-    if (mix_out_ && voice_ && voice_->rate() > 0 && voice_->channels() > 0)
-      out_s += static_cast<double>(mix_out_->queued_bytes()) /
-               (static_cast<double>(voice_->rate()) * voice_->channels() * sizeof(float));
-    for (auto &kv : peers_) {
-      peer_media &pm = kv.second;
-      if (!pm.video_proxy)
-        continue;
-      if (pm.video_muted) { // locally hidden: stop advancing (the tile freezes); drop the backlog
-        pm.vbuf.clear();
-        continue;
-      }
-      // This peer's audio latency = what its jitter buffer holds + the output's (its device
-      // buffer, and what it holds queued: a browser's worklet ring). Show the video frame whose pts
-      // the audio has reached: last_audio_pts minus that. (With no output open nothing drains the
-      // buffers, and they say nothing of what is heard.)
-      double target = 1e18;
-      if (audio_fresh(pm) && mix_out_)
-        target = pm.last_audio_pts - out_s - voice_->buffered_s(kv.first);
-      std::shared_ptr<std::vector<std::uint8_t>> show;
-      double show_pts = pm.shown_pts;
-      while (!pm.vbuf.empty() &&
-             pm.vbuf.front().pts <= target) { // drop all due frames, keep the last
-        show = pm.vbuf.front().bytes;
-        show_pts = pm.vbuf.front().pts;
-        pm.vbuf.pop_front();
-      }
-      if (show && show_pts > pm.shown_pts) {
-        pm.video_proxy->channel().publish_external(show->data(), show->size(), show_pts, show);
-        pm.shown_pts = show_pts;
-      }
-    }
-  }
 #else
   bool active = false;
   bool setup(cvc::app &, const std::string &, cvc::gl::ImGuiBackend &) {
