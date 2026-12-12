@@ -105,6 +105,10 @@ if(NOT EMSCRIPTEN AND CVC_SANDBOX_PROCESSES_ENABLED)
   add_executable(ariadne_sandbox_programs_test ariadne_sandbox_programs_test.cpp)
   # SH17d: buffers in chunks across the pipe, both ways (4.6).
   add_executable(ariadne_sandbox_buffers_test ariadne_sandbox_buffers_test.cpp)
+  # SH17d: a sandboxed mount's data decoded in its process, and what the shell refuses of it.
+  add_executable(ariadne_sandbox_readers_test ariadne_sandbox_readers_test.cpp)
+  # SH17f: a running application moved out to its own process (4.14).
+  add_executable(ariadne_sandbox_move_test ariadne_sandbox_move_test.cpp)
 endif()
 add_executable(uri_http_cache_test uri_http_cache_test.cpp)
 add_executable(state_test state_test.cpp)
@@ -127,6 +131,7 @@ add_executable(state_device_key_test state_device_key_test.cpp)
 add_executable(media_rungs_test media_rungs_test.cpp)
 add_executable(voice_mixer_test voice_mixer_test.cpp)
 add_executable(voice_monitor_test voice_monitor_test.cpp)
+add_executable(room_media_client_test room_media_client_test.cpp)
 add_executable(fast_lane_test fast_lane_test.cpp)
 add_executable(state_distributed_metrics_test state_distributed_metrics_test.cpp)
 add_executable(state_delegation_manager_test state_delegation_manager_test.cpp)
@@ -603,6 +608,7 @@ set(TEST_TARGETS
   media_rungs_test
   voice_mixer_test
   voice_monitor_test
+  room_media_client_test
   fast_lane_test
   state_distributed_metrics_test
   state_delegation_manager_test
@@ -882,7 +888,8 @@ if(TARGET net_engine_test)
 endif()
 if(TARGET ariadne_sandbox_process_test)
   list(APPEND TEST_TARGETS ariadne_sandbox_process_test ariadne_sandbox_replica_test
-       state_transport_pipe_test ariadne_sandbox_programs_test ariadne_sandbox_buffers_test)
+       state_transport_pipe_test ariadne_sandbox_programs_test ariadne_sandbox_buffers_test
+       ariadne_sandbox_readers_test ariadne_sandbox_move_test)
 endif()
 if(TARGET state_exec_bench)
   list(APPEND TEST_TARGETS state_exec_bench)
@@ -1300,10 +1307,16 @@ if(TARGET ariadne_sandbox_process_test)
   target_link_libraries(ariadne_sandbox_programs_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_programs_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_programs_test ari-sandbox ari-sandbox-test)
+  target_link_libraries(ariadne_sandbox_move_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_move_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_move_test ari-sandbox ari-sandbox-test)
   target_link_libraries(state_transport_pipe_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(state_transport_pipe_test PRIVATE cxx_std_20)
   target_link_libraries(ariadne_sandbox_buffers_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_buffers_test PRIVATE cxx_std_20)
+  target_link_libraries(ariadne_sandbox_readers_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_readers_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_readers_test ari-sandbox ari-sandbox-test)
 endif()
 
 if(TARGET net_engine_test)
@@ -2193,6 +2206,12 @@ target_link_libraries(voice_mixer_test
     GTest::gtest_main
 )
 target_link_libraries(voice_monitor_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(room_media_client_test
   PRIVATE
     cvc
     GTest::gtest
@@ -3373,6 +3392,7 @@ target_compile_features(state_device_key_test PRIVATE cxx_std_17)
 target_compile_features(media_rungs_test PRIVATE cxx_std_17)
 target_compile_features(voice_mixer_test PRIVATE cxx_std_17)
 target_compile_features(voice_monitor_test PRIVATE cxx_std_17)
+target_compile_features(room_media_client_test PRIVATE cxx_std_17)
 target_compile_features(fast_lane_test PRIVATE cxx_std_17)
 target_compile_features(state_distributed_metrics_test PRIVATE cxx_std_17)
 target_compile_features(state_delegation_manager_test PRIVATE cxx_std_17)
@@ -3743,8 +3763,10 @@ if(TARGET ariadne_sandbox_process_test)
   cvc_discover_tests(ariadne_sandbox_process_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_replica_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_programs_test PROPERTIES TIMEOUT 600)
+  cvc_discover_tests(ariadne_sandbox_move_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(state_transport_pipe_test)
   cvc_discover_tests(ariadne_sandbox_buffers_test)
+  cvc_discover_tests(ariadne_sandbox_readers_test PROPERTIES TIMEOUT 600)
 endif()
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the
@@ -4027,6 +4049,7 @@ cvc_discover_tests(state_device_key_test)
 cvc_discover_tests(media_rungs_test)
 cvc_discover_tests(voice_mixer_test)
 cvc_discover_tests(voice_monitor_test)
+cvc_discover_tests(room_media_client_test)
 cvc_discover_tests(fast_lane_test)
 cvc_discover_tests(state_distributed_metrics_test)
 cvc_discover_tests(state_delegation_manager_test)
