@@ -1,0 +1,227 @@
+// `ari test` and `arigl test` — see inc/cvc/ariadne/host_test.h.
+
+#include <algorithm>
+#include <cstdio>
+#include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/grants.h> // --mounted: the tokens a document alone holds
+#include <cvc/ariadne/host_cli.h>
+#include <cvc/ariadne/host_test.h>
+#include <cvc/state/state.h> // the run's action time backstop; --mounted's document
+#include <exception>
+#include <fstream>
+#include <thread>
+#include <utility>
+
+namespace cvc {
+namespace ariadne {
+
+namespace {
+
+bool has_flag(const HostOptions &o, const char *flag) {
+  return std::find(o.extra_flags.begin(), o.extra_flags.end(), flag) != o.extra_flags.end();
+}
+
+// A warning, without the "ari: " every runtime warning starts with.
+std::string trim_ari(std::string w) {
+  if (w.rfind("ari: ", 0) == 0)
+    w.erase(0, 5);
+  return w;
+}
+
+} // namespace
+
+DocumentTest::DocumentTest(const HostOptions &o, std::string path)
+    : o_(o), path_(std::move(path)),
+      timeout_(o.timeout > 0 ? o.timeout : kDefaultTestTimeoutSeconds),
+      start_(std::chrono::steady_clock::now()),
+      deadline_(start_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                             std::chrono::duration<double>(timeout_))) {}
+
+DocumentTest::~DocumentTest() {
+  if (!shell_dir_.empty()) {
+    std::error_code ec;
+    std::filesystem::remove_all(shell_dir_, ec);
+  }
+}
+
+void DocumentTest::fail(std::string why) { out_.failures.push_back(std::move(why)); }
+
+void DocumentTest::limit_action_time(cvc::app &app) const {
+  char action_time[32];
+  std::snprintf(action_time, sizeof action_time, "%g",
+                o_.action_time >= 0 ? o_.action_time : timeout_);
+  cvc::state::instance(app)("ariadne.limits.action_max_time").value(std::string(action_time));
+}
+
+TestOutcome DocumentTest::finish() {
+  out_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count();
+  return out_;
+}
+
+TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
+  using clock = std::chrono::steady_clock;
+  if (!out_.passed())
+    return finish();
+  // --mounted (docs/roadmap/ARIADNE_SHELL.md 4.2, 4.5): the document runs as the one application
+  // of a shell document made for the run, whose mounts: slot grants it what it would hold alone,
+  // and its tests: run in its scope. A document passes alone and mounted when it runs the same.
+  const bool mounted = has_flag(o_, "--mounted");
+  std::string load_path = path_;
+  if (mounted) {
+    std::error_code ec;
+    const std::filesystem::path doc = std::filesystem::absolute(path_, ec);
+    shell_dir_ = std::filesystem::temp_directory_path(ec) /
+                 ("ari_test_mounted_" + std::to_string(clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(shell_dir_, ec);
+    std::string grants;
+    for (const GrantToken &t : grant_tokens())
+      if (held_alone(t.name))
+        grants += std::string(grants.empty() ? "" : ", ") + t.name;
+    const std::filesystem::path shell = shell_dir_ / "shell.ari";
+    std::ofstream(shell, std::ios::binary)
+        << "meta: { name: ari test --mounted, min_libcvc: \"0.0.0\" }\n"
+        << "root:\n  - mounts: ari_test.apps\n    grants: [" << grants << "]\n";
+    load_path = shell.string();
+    cvc::state::instance(rt.app())(rt.prefix() + ".ari_test.apps.doc.uri")
+        .value((ec ? std::filesystem::path(path_) : doc).generic_string());
+  }
+  try {
+    for (const std::string &w : host.load(load_path))
+      fail("load warning: " + trim_ari(w));
+  } catch (const std::exception &e) {
+    fail("load failed: " + trim_ari(e.what()));
+  }
+  if (!out_.passed())
+    return finish();
+
+  // Mounted, its tests are the mount's, once it has opened.
+  std::vector<std::pair<std::string, std::string>> tests = mounted ? decltype(tests){} : rt.tests();
+  bool opened = !mounted;
+  std::size_t next = 0; // the next tests: case to start
+  bool running = false; // one is running
+  bool ended = false;   // ... and has ended, with `how`
+  std::string how;      // "" = it finished normally
+  bool by_frames = false;
+  for (int frame = 0; !rt.should_close(); ++frame) {
+    if (o_.frames > 0 && frame >= o_.frames) {
+      by_frames = true;
+      break;
+    }
+    if (clock::now() >= deadline_) {
+      char after[64];
+      std::snprintf(after, sizeof after, "timed out after %g s", timeout_);
+      std::string what = after;
+      if (running)
+        what += " in test '" + tests[next - 1].first + "'";
+      else if (tests.empty())
+        what += " (a document with no tests: block ends with (quit code), or pass --frames N)";
+      fail(what);
+      break;
+    }
+    host.frame();
+    bool warned = false; // a program nothing caught, a bad expression: the document stops
+    for (const std::string &w : rt.take_warnings()) {
+      fail(trim_ari(w));
+      warned = true;
+    }
+    if (warned)
+      break;
+    if (!opened) { // --mounted: it opens as the slot's first frame reconciles, or is refused
+      const std::vector<Runtime::MountState> ms = rt.runtime().mounts();
+      const auto m = std::find_if(ms.begin(), ms.end(),
+                                  [](const Runtime::MountState &s) { return s.as == "doc"; });
+      if (m != ms.end() && m->mounted) {
+        opened = true;
+        tests = m->tests;
+        for (const std::string &w : m->warnings)
+          fail("load warning: " + trim_ari(w));
+        if (!out_.passed())
+          break;
+      } else if (m != ms.end() && !m->refused.empty()) {
+        fail("not mounted: " + trim_ari(m->refused));
+        break;
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+    }
+    if (ended) {
+      if (!how.empty())
+        fail("test '" + tests[next - 1].first + "' " + how);
+      ++out_.tests;
+      running = ended = false;
+    }
+    if (!running && next < tests.size()) { // after the first frame: init: has run, residents too
+      running = true;
+      const auto done = [&](const std::string &h) {
+        how = h;
+        ended = true;
+      };
+      if (mounted)
+        rt.runtime().run_program_in_mount("doc", tests[next++].second, done);
+      else
+        rt.runtime().run_program(tests[next++].second, done);
+    } else if (!running && !tests.empty()) {
+      break; // every test has run
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  // As snapshot: what the document asked for comes back first, and its pictures.
+  if (by_frames && (o_.net.enabled || rt.runtime().media_stale())) {
+    rt.settle(host.settle_step ? host.settle_step : host.frame,
+              o_.settle > 0 ? o_.settle : kDefaultSettleSeconds);
+    for (const std::string &w : rt.take_warnings())
+      fail(trim_ari(w));
+  }
+  if (rt.should_close()) {
+    if (rt.exit_code() != 0)
+      fail("(quit " + std::to_string(rt.exit_code()) + ")");
+    if (out_.tests < tests.size())
+      fail("quit with " + std::to_string(tests.size() - out_.tests) + " of " +
+           std::to_string(tests.size()) + " tests not finished");
+  }
+  return finish();
+}
+
+int run_test_documents(const HostOptions &o, const std::string &runtime,
+                       const std::function<TestOutcome(const std::string &)> &run_one) {
+  std::vector<std::string> docs{o.doc};
+  docs.insert(docs.end(), o.doc_args.begin(), o.doc_args.end());
+  for (const std::string &d : docs)
+    if (!d.empty() && d[0] == '-') {
+      std::fprintf(stderr, "%s: test: '%s' comes after a document; flags go before them\n",
+                   runtime.c_str(), d.c_str());
+      return 2;
+    }
+  const bool tap = has_flag(o, "--tap");
+  if (tap)
+    std::printf("TAP version 13\n1..%zu\n", docs.size());
+  std::size_t failed = 0;
+  for (std::size_t i = 0; i < docs.size(); ++i) {
+    const TestOutcome r = run_one(docs[i]);
+    failed += r.passed() ? 0 : 1;
+    char took[64];
+    std::snprintf(took, sizeof took, "%.2f s", r.seconds);
+    std::string detail = took;
+    if (r.tests)
+      detail = std::to_string(r.tests) + (r.tests == 1 ? " test, " : " tests, ") + detail;
+    if (tap) {
+      std::printf("%s %zu - %s # %s\n", r.passed() ? "ok" : "not ok", i + 1, docs[i].c_str(),
+                  detail.c_str());
+      for (const std::string &f : r.failures)
+        std::printf("# %s\n", f.c_str());
+    } else {
+      std::printf("%s %s (%s)\n", r.passed() ? "ok  " : "FAIL", docs[i].c_str(), detail.c_str());
+      for (const std::string &f : r.failures)
+        std::printf("     %s\n", f.c_str());
+    }
+    std::fflush(stdout);
+  }
+  if (!tap)
+    std::printf("%s test: %zu document%s, %zu failed\n", runtime.c_str(), docs.size(),
+                docs.size() == 1 ? "" : "s", failed);
+  return failed ? 1 : 0;
+}
+
+} // namespace ariadne
+} // namespace cvc

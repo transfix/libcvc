@@ -84,7 +84,9 @@ struct DataSpec {
   // A dataset made, not fetched: the generator (register_data_generator) and its params, a JSON
   // object. Its files decode as city_bundle unless `as` says otherwise. `uri` may then name the
   // dataset, for one its owner remakes in place (a generated_world node's: DataStore::put);
-  // without one the params name it, so the same params share one dataset.
+  // without one the params name it. Either way `base` is part of it too (the generator resolves
+  // the params' relative paths there), so the same params share one dataset only from one
+  // directory.
   std::string generate;
   std::string params;
   // `uri: { arg: <name> }` (docs/roadmap/ARIADNE_SHELL.md 4.1): the uri is the document's argument
@@ -142,6 +144,12 @@ using DataDecoder = std::function<void(DataDecode &)>;
 // Thread-safe; a decoder runs on a load's worker thread and throws std::exception to fail the
 // load. Another app's documents don't see it.
 void register_data_decoder(cvc::app &app, const std::string &as, DataDecoder decoder);
+
+// How many times `app`'s built-in decoders have written a file to a temporary directory, for a
+// reader that takes only a path. The built-in formats' readers read from memory (a sandbox process
+// may open no file: docs/roadmap/ARIADNE_SHELL_SH17.md 4.6), so this counts the files of formats
+// that only a handler an application added reads (a molecule or F2D format, say). Thread-safe.
+std::uint64_t data_decode_spills(cvc::app &app);
 bool has_data_decoder(cvc::app &app, const std::string &as);
 std::vector<std::string> data_decoders(cvc::app &app);
 
@@ -171,12 +179,13 @@ using DataEncoder = std::function<std::string(const DataEncode &)>;
 // Register (or replace) `app`'s encoder named `as` (an empty encoder removes it). Every app starts
 // with: bytes (DataBytes or a std::string), volume (a cvc::volume, in any format libcvc writes, by
 // the file's extension; or a std::vector<cvc::volume> as one file's variables, in a format that
-// holds several, such as .rawv), point_classes (cvc::point_classes as .vgr), volume_grid_session
-// (its JSON), contours (a cvc::contour_stack in a one-file format: .cvcc, .contour or .pcd),
-// molecule (a cvc::mol::molecule as .pdb, .ent, .pqr or .xyzr, by the file's extension), f2d (a
-// cvc::mol::f2d_molecule as .f2d) and f2d_points (a cvc::mol::f2d_points as TexMol's points file).
-// Each takes the payload as a std::shared_ptr<const T>, a std::shared_ptr<T> or a T.
-// Thread-safe and per app, as the decoders are.
+// holds several, such as .rawv), mesh (a cvc::geometry in any format libcvc writes, by the file's
+// extension: .off, .ply, .raw, ...), point_classes (cvc::point_classes as .vgr),
+// volume_grid_session (its JSON), contours (a cvc::contour_stack in a one-file format: .cvcc,
+// .contour or .pcd), molecule (a cvc::mol::molecule as .pdb, .ent, .pqr or .xyzr, by the file's
+// extension), f2d (a cvc::mol::f2d_molecule as .f2d) and f2d_points (a cvc::mol::f2d_points as
+// TexMol's points file). Each takes the payload as a std::shared_ptr<const T>, a std::shared_ptr<T>
+// or a T. Thread-safe and per app, as the decoders are.
 void register_data_encoder(cvc::app &app, const std::string &as, DataEncoder encoder);
 bool has_data_encoder(cvc::app &app, const std::string &as);
 std::vector<std::string> data_encoders(cvc::app &app);
@@ -219,7 +228,8 @@ DataSaved data_save_files(cvc::app &app, const std::string &path, const std::str
                           const std::string &base = std::string(),
                           const DataSaveOptions &options = {});
 
-// The store key of a request: a slug of its source and a hash of the request (uri, path, as).
+// The store key of a request: a slug of its source and a hash of the request (uri, path, as; a
+// made one's generator, params or uri, as and base) and of its sandbox, when it has one.
 std::string data_key(const DataSpec &spec);
 
 // The local cache of downloaded archives, by hash: CVC_DATA_CACHE, else the user's cache directory
@@ -262,6 +272,22 @@ public:
   // decoder throws, leaving the node in error.
   std::string put(const std::string &prefix, const DataSpec &spec,
                   std::vector<cvc::archive::file> files, const DataDecoder &also = nullptr);
+
+  // A new dataset held in memory, with no source ((data-new NAME), docs/ARIADNE.md §5.17): a store
+  // node of its own each call ("data.new-<name>-<n>"), ready at once with rev 1 and no outputs,
+  // which a program then puts there (set_output: a tool's result as a dataset of its own). Then
+  // <prefix>.data.<name> links to it, leaving any dataset it named before. Nothing reloads it
+  // (reload() returns ""), and no request shares it. Returns the store path; throws
+  // std::invalid_argument when `name` is not one state key.
+  std::string make(const std::string &prefix, const std::string &name);
+
+  // (data-close NAME): <prefix>.data.<name> is no longer a dataset of that document. When the
+  // dataset is the program's own, one make() made or a file the user picked (data-open), and no
+  // other entry this store linked names it, its store node goes too, outputs and all, once it is
+  // ready or failed (a picked file still being read is left to finish). A dataset loaded from a
+  // URI stays in the store, which other documents and hosts share by its path. Returns false when
+  // the entry named no dataset; throws std::invalid_argument when `name` is not one state key.
+  bool close(const std::string &prefix, const std::string &name);
 
   // The store node a path names: the store path itself, or a document's link to one. "" when the
   // path is neither.

@@ -1941,13 +1941,14 @@ CVC_ARI_NOINLINE std::shared_ptr<const MainWindowSpec> parse_main_window(Ctx &ct
         continue;
       }
       if (!v.IsMap()) {
-        ctx.warn("ari: main_window: " + key + ": is a URI or { src, fit" +
+        ctx.warn("ari: main_window: " + key + ": is a URI or { src, fit, auth" +
                  (key == "video" ? ", loop, muted" : "") + " } — ignored");
         continue;
       }
       for (const auto &f : v) {
         const std::string fk = f.first.IsScalar() ? f.first.Scalar() : std::string();
-        if (fk == "src" || fk == "fit" || (key == "video" && (fk == "loop" || fk == "muted")))
+        if (fk == "src" || fk == "fit" || fk == "auth" ||
+            (key == "video" && (fk == "loop" || fk == "muted")))
           put(key + "." + fk, f.second);
         else if (!ext(fk))
           ctx.warn("ari: main_window: " + key + ": has no key '" + fk + "' — ignored");
@@ -7299,10 +7300,21 @@ LoadResult load_node(cvc::app &app, const YAML::Node &doc,
       const AriBlockParser parser = find_ari_block(app, key);
       if (parser)
         parser(to_value(kv.second), r);
-      else if (key == "python")
-        r.warnings.push_back("ari: this document's python: block needs a scripting host (arix or "
-                             "ariglx); this host has no Python, so it was ignored");
-      else if (key == "wasm")
+      else if (key == "python") {
+        // `optional: true`: the document runs without its Python too (an app's console, rule 5 of
+        // docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §1), so a host without Python skips the
+        // block without a word.
+        const bool optional = kv.second.IsMap() && kv.second["optional"] &&
+                              kv.second["optional"].IsScalar() &&
+                              kv.second["optional"].Scalar() == "true";
+        if (!optional)
+          r.warnings.push_back("ari: this document's python: block needs a scripting host (arix "
+                               "or ariglx); this host has no Python, so it was ignored");
+        else if (kv.second["console"] && kv.second["console"].IsScalar() &&
+                 kv.second["console"].Scalar() == "true")
+          r.optional_functions.insert(r.optional_functions.end(),
+                                      {"python-console", "python-console-clear"});
+      } else if (key == "wasm")
         r.warnings.push_back("ari: this document's wasm: block needs a scripting host (arix or "
                              "ariglx); this host runs no WebAssembly, so it was ignored");
       else if (key == "server")

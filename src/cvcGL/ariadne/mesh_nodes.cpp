@@ -55,10 +55,13 @@
 #include <cvc/geometry/secondary_structures.h>        // mesh_lab's secondary_structures request
 #include <cvc/geometry/secondary_structures_params.h> // ... its parameters as keys
 #include <cvc/geometry/simplify.h>
-#include <cvc/geometry/skeleton.h>                // mesh_lab's skeleton request
-#include <cvc/geometry/skeleton_params.h>         // ... its parameters as keys
-#include <cvc/geometry/surface_curation.h>        // mesh_lab's curation request
-#include <cvc/geometry/surface_curation_params.h> // ... its parameters as keys
+#include <cvc/geometry/skeleton.h>                   // mesh_lab's skeleton request
+#include <cvc/geometry/skeleton_params.h>            // ... its parameters as keys
+#include <cvc/geometry/super_secondary.h>            // mesh_lab's super_secondary request
+#include <cvc/geometry/super_secondary_intrinsics.h> // ... its segments in one geometry
+#include <cvc/geometry/super_secondary_params.h>     // ... its parameters as keys
+#include <cvc/geometry/surface_curation.h>           // mesh_lab's curation request
+#include <cvc/geometry/surface_curation_params.h>    // ... its parameters as keys
 #include <cvc/gl/GeometryNode.h>
 #include <cvc/gl/GraphicsNode.h>
 #include <cvc/gl/SceneGraph.h>
@@ -1032,6 +1035,10 @@ struct SkeletonKeys {
 //     surface, a new mesh beside the shown one (which stays), in the child <id>_curated (tag
 //     `curated`, view.show); info.{points, tunnels, pockets, voids, filled, kept, triangles}; data
 //     <node>.curation.surface.
+//   super_secondary (cvc::super_secondary_structures, V3): the largest segments of the mesh's
+//     inside in one geometry, a colour each, in the child <id>_segments (tag `segments`,
+//     view.show); info.{points, segments, shown, segmented_cells, inside_cells}; data
+//     <node>.super_secondary.{segments, surface} (the watertight surface).
 template <class R> struct ToolRun {
   std::shared_ptr<cvc::result_job<R>> job;
   int pid = -1;           // its sliced task
@@ -1069,6 +1076,12 @@ struct SecondaryTool : LabTool<cvc::secondary_params, cvc::secondary_structures>
 struct CurationTool : LabTool<cvc::surface_curation_params, cvc::surface_curation_result> {
   std::weak_ptr<GeometryNode> child;
   std::string show;
+};
+
+struct SuperSecondaryTool : LabTool<cvc::super_secondary_params, cvc::super_secondary_result> {
+  std::weak_ptr<GeometryNode> child;
+  std::string show;
+  cvc::geometry segments; // the shown segments in one geometry (super_secondary_all)
 };
 
 struct MeshKeys {
@@ -1115,6 +1128,7 @@ struct MeshLabRT {
   PocketTool pt;
   SecondaryTool ss;
   CurationTool cu;
+  SuperSecondaryTool sg;
   std::unique_ptr<cvc::async_lane> lane; // last: destroyed (drained, joined) before the rest
 
   ~MeshLabRT() {
@@ -1132,7 +1146,9 @@ struct MeshLabRT {
 };
 
 // Whether a skeleton, pockets or secondary structures run: the mesh they read stays the one shown.
-bool tool_running(const MeshLabRT &rt) { return rt.skel || rt.pt.run || rt.ss.run || rt.cu.run; }
+bool tool_running(const MeshLabRT &rt) {
+  return rt.skel || rt.pt.run || rt.ss.run || rt.cu.run || rt.sg.run;
+}
 
 SourceSpec mesh_source_from_keys(const MeshLabRT &rt) {
   cvc::app &a = *rt.app;
@@ -1923,6 +1939,76 @@ void follow_curation(MeshLabRT &rt) {
   }
 }
 
+// ... super_secondary ...
+
+void publish_super_secondary_info(MeshLabRT &rt, const cvc::super_secondary_result *r,
+                                  std::size_t points) {
+  cvc::app &a = *rt.app;
+  const std::string &b = rt.sg.base;
+  publish_count(a, b, "info.points", r != nullptr, double(points));
+  publish_count(a, b, "info.segments", r != nullptr, r ? double(r->features.size()) : 0.0);
+  publish_count(a, b, "info.shown", r != nullptr, r ? double(r->segments.size()) : 0.0);
+  publish_count(a, b, "info.segmented_cells", r != nullptr, r ? double(r->segmented_cells) : 0.0);
+  publish_count(a, b, "info.inside_cells", r != nullptr, r ? double(r->inside_cells) : 0.0);
+  publish_warnings(a, b, r ? &r->warnings : nullptr);
+  publish_parts(
+      a, rt.sg.data,
+      {{"segments", r ? &rt.sg.segments : nullptr}, {"surface", r ? &r->surface : nullptr}});
+}
+
+void follow_super_secondary_view(MeshLabRT &rt) {
+  cvc::app &a = *rt.app;
+  show_child(a, rt.sg.child.lock().get(), rt.sg.have && ari::read_bool_or(a, rt.sg.show, 1) != 0);
+}
+
+// The mesh changed under the segments: they are not this mesh's any more.
+void clear_super_secondary(MeshLabRT &rt) {
+  if (!rt.sg.have)
+    return;
+  rt.sg.have = false;
+  rt.sg.segments = cvc::geometry();
+  if (std::shared_ptr<GeometryNode> c = rt.sg.child.lock())
+    swap_geometry(*c, cvc::geometry());
+  follow_super_secondary_view(rt);
+  publish_super_secondary_info(rt, nullptr, 0);
+  ari::write<std::string>(*rt.app, rt.sg.keys->path("status"),
+                          "cleared: the mesh changed (run it again)");
+}
+
+bool launch_super_secondary(MeshLabRT &rt) {
+  const std::shared_ptr<const cvc::geometry> mesh = rt.current;
+  return launch_tool(
+      rt, rt.sg,
+      [mesh](const cvc::super_secondary_params &p) { return cvc::super_secondary_job(*mesh, p); },
+      "super-secondary structures");
+}
+
+void apply_super_secondary(MeshLabRT &rt, ToolRun<cvc::super_secondary_result> &run) {
+  if (!run.ok) {
+    rt.sg.keys->finished(run.status.empty() ? std::string("stopped") : run.status);
+    return;
+  }
+  const cvc::super_secondary_result &r = run.result;
+  rt.sg.segments = cvc::super_secondary_all(r.segments);
+  if (std::shared_ptr<GeometryNode> c = rt.sg.child.lock())
+    swap_geometry(*c, rt.sg.segments);
+  rt.sg.have = true;
+  follow_super_secondary_view(rt);
+  publish_super_secondary_info(rt, &r, run.points);
+  rt.sg.keys->finished(finished_status(rt, rt.sg,
+                                       "done: " + std::to_string(r.features.size()) +
+                                           " segments (" + std::to_string(r.segments.size()) +
+                                           " shown) from " + std::to_string(run.points) + " points",
+                                       r.warnings.size(), run.params));
+}
+
+void follow_super_secondary(MeshLabRT &rt) {
+  if (const auto done = follow_tool(rt, rt.sg)) {
+    apply_super_secondary(rt, *done);
+    publish_mesh_busy(rt);
+  }
+}
+
 void publish_mesh_stats(MeshLabRT &rt) {
   ari::write<double>(*rt.app, rt.k.nv, static_cast<double>(rt.current->const_points().size()));
   ari::write<double>(*rt.app, rt.k.nf, static_cast<double>(tri_count(*rt.current)));
@@ -1948,6 +2034,7 @@ void set_mesh(MeshLabRT &rt, GeometryNode &node, std::shared_ptr<const cvc::geom
   clear_pockets(rt);
   clear_secondary(rt);
   clear_curation(rt);
+  clear_super_secondary(rt);
 }
 
 void apply_mesh_job(MeshLabRT &rt, GeometryNode &node, MeshJob &j) {
@@ -2069,6 +2156,8 @@ bool run_mesh_request(MeshLabRT &rt, GeometryNode &node, const std::string &req)
     return launch_secondary(rt);
   } else if (req == "curation") {
     return launch_curation(rt);
+  } else if (req == "super_secondary") {
+    return launch_super_secondary(rt);
   } else if (req == "stop") {
     ari::write<std::string>(a, rt.k.status, "nothing to stop");
   } else {
@@ -2093,6 +2182,8 @@ void tick_mesh_lab(MeshLabRT &rt) {
   follow_secondary_view(rt);
   follow_curation(rt);
   follow_curation_view(rt);
+  follow_super_secondary(rt);
+  follow_super_secondary_view(rt);
   if (rt.job) {
     if (!rt.job->done.load(std::memory_order_acquire))
       return; // one job at a time; a request waits in its key
@@ -2327,6 +2418,24 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   if (curated)
     curated->setVisible(false);
   cu.child = curated;
+  // Super-secondary structures: `super_secondary: { ... }` seeds its keys; the segments, a colour
+  // each, show in their own child.
+  SuperSecondaryTool &st = rt->sg;
+  st.request = "super_secondary";
+  st.base = ari::resolve_bind(base, st.request);
+  st.data = g->stateName(st.request);
+  seed_tool(st, pr, "super_secondary", warn_fn);
+  st.keys = std::make_unique<cvc::job_keys>(cvc::state::instance(a), st.base);
+  st.show = seed_bool(a, st.base, "view.show", true);
+  std::shared_ptr<GeometryNode> segments =
+      g->createChild<GeometryNode>(n.id + "_segments", cvc::geometry());
+  if (segments) {
+    segments->setUseSingleColor(false);
+    segments->setAmbient(0.35);
+    segments->setDiffuse(0.75);
+    segments->setVisible(false);
+  }
+  st.child = segments;
 
   auto snapshot = std::make_shared<cvc::geometry>();
   snapshot->copy(geom, true);
@@ -2346,16 +2455,18 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   // The parameter keys now, with their properties (a component labels and bounds its widgets by
   // them), not at the first run. A value that does not parse is reported then.
   read_skeleton_params(*rt);
-  for (cvc::job_keys *keys : {pt.keys.get(), ss.keys.get(), cu.keys.get()}) {
+  for (cvc::job_keys *keys : {pt.keys.get(), ss.keys.get(), cu.keys.get(), st.keys.get()}) {
     keys->idle();
     ari::write<std::string>(a, keys->path("status"), "idle");
   }
   publish_pocket_info(*rt, nullptr, 0);
   publish_secondary_info(*rt, nullptr, 0);
   publish_curation_info(*rt, nullptr, 0);
+  publish_super_secondary_info(*rt, nullptr, 0);
   read_tool_params(*rt, pt);
   read_tool_params(*rt, ss);
   read_tool_params(*rt, cu);
+  read_tool_params(*rt, st);
   // Keys written before the scene was realized (an init: program) name another source: read it
   // first; a request waiting (an init:'s "skeleton") runs after it.
   if (from_file && mesh_source_from_keys(*rt).sig() != rt->source_sig) {
@@ -2394,6 +2505,11 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   curated_tags.push_back("curated");
   if (curated)
     out.nodes.push_back({n.id + "_curated", curated_tags, curated});
+  // ... and the segments `segments`.
+  std::vector<std::string> segment_tags = n.tags;
+  segment_tags.push_back("segments");
+  if (segments)
+    out.nodes.push_back({n.id + "_segments", segment_tags, segments});
 
   out.custom_ticks.push_back([rt](vtkRenderer *) { tick_mesh_lab(*rt); });
   const std::weak_ptr<MeshLabRT> wrt = rt;

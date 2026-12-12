@@ -3972,7 +3972,11 @@ absent.
 - A full name from `state-children` starts with the scope. A program makes it relative by
   removing `(state-root-path)` and the dot after it.
 - `state-data-get` returns a value the program stored as a deep copy, octets stored there as
-  bytes, and any other host value as a data object.
+  bytes, and any other host value as a data object. An instance of a class comes back as an
+  instance of the program's own class of that name, the one the name means where the program
+  calls `state-data-get`, if that class's chain of parent names is the stored one; its fields are
+  the stored ones, and no `init` runs. Without such a class it is a dict of the fields whose
+  `__class__` is the list of class names, most-derived first.
 - `state-info`'s record is what the state inspector shows: `path` (normalized), `name`, `value`,
   `type` (the value's type name: `"std::string"` for text, `"int"`, `"double"`, `"bool"` and so
   on for a value the host wrote typed, `""` for a node never written), `data_type` (`""` for
@@ -3999,9 +4003,10 @@ absent.
 - `state-delete` removes the node itself: a hole's node, not its target. An empty or absent path
   does nothing, so a program cannot remove its scope's node.
 - `state-data-set` stores nil, a bool, a number, a string or a symbol as it is, bytes as their
-  octets, and anything else as a deep copy. A closure, a native function, a generator, a future,
-  a lock form or an instance of a class, at any depth, is a `RuntimeError`, and the node is left
-  as it was. An instance of a built-in exception class is copied.
+  octets, and anything else as a deep copy. A closure, a native function, a generator, a future
+  or a lock form, at any depth, is a `RuntimeError`, and the node is left as it was. An instance
+  of a built-in exception class is copied. An instance of any other class is stored as its fields
+  and its class's chain of names, without its methods.
 - `state-set-tree`: a dict's keys and a list's indices name child nodes; a scalar is written as
   `state-set` writes it; a list's node holds its length and a dict's `""`. The subtree is
   replaced: a child the value does not name is removed. A node whose text does not change is not
@@ -4126,9 +4131,10 @@ Each reads and writes one node with no other write between: not another program,
   `on_tick` (`on_key`, `on_pointer`, `on_signal`), `init`, or what `spawn` named.
   `owner` is the document's owner tag (`"ari#<n>:<prefix>"`), which every process it starts
   keeps.
-- `spawn-isolated`'s `args` is copied as `state-data-set` copies a value: a closure, a native
-  function, a generator, a future, a lock form or an instance of a class (other than a built-in
-  exception class), at any depth, is a `RuntimeError`, and no process starts. Without `args` the
+- `spawn-isolated`'s `args` is copied as `state-data-set` copies a value, except that an
+  instance of a class is refused: a closure, a native function, a generator, a future, a lock
+  form or an instance of a class (other than a built-in exception class), at any depth, is a
+  `RuntimeError`, and no process starts. Without `args` the
   child has no `args` binding. Its frame budget is its own, outside its mount's. Where the
   host gives the document spawn groups ([ARIADNE.md](ARIADNE.md) 2.5) it runs in one of them,
   possibly on another thread, and has no document resources there (its `stream-open` and
@@ -4330,6 +4336,8 @@ has stopped a call is a `RuntimeError`.
 | `data-open` | name file [as] | the dataset's path; `file` is a `file-dialog` or `file-pick` handle, or the dict they return; it is read in the background, its `uri` `picked:N/<name>`. A handle the app does not hold is a `ValueError`; a format off the sandbox's list, for a sandboxed caller, a `PermissionError` |
 | `data-reload` | name | the dataset's path, or `""` when `name` names none |
 | `data-put` | name item value | the dataset's path; `value` is a data object stored as `item` |
+| `data-new` | name | the dataset's path: a new, empty dataset held in memory, `ready` at once with `rev` 1, which nothing reloads |
+| `data-close` | name | `#t`, with `data.<name>` gone (and the store's node, for one `data-new` made or a picked file no other entry names); `#f` when `name` named none |
 | `data-save` | path file [as] | true; nothing at `path`, no encoder or a failed write is a `RuntimeError` |
 | `data-save-files` | name target [exports] | where it wrote |
 | `data-status` | name | the dataset's status text, `""` when unknown |
@@ -4337,7 +4345,8 @@ has stopped a call is a `RuntimeError`.
 | `data-file` | name path | one file's contents as bytes, or nil |
 
 - `data-load` and `data-generate` resolve a relative path against the directory of the calling
-  program's document (§4.4): for a mounted document's programs, its own.
+  program's document (§4.4): for a mounted document's programs, its own. Two `data-generate`
+  calls with the same generator and params share one dataset only from the same directory.
 - `data-put`'s `item` is one word and not one of the store's own keys; otherwise a `ValueError`.
 - `data-save-files` from a document that is not local is a `RuntimeError`.
 

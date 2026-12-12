@@ -2456,10 +2456,12 @@ TEST_F(StateTreeIntrinsicsTest, HZ03_StateDataSetStoresACopy) {
 }
 
 // HZ-4 (td 8.1, S0.2, S0-Q4): what state-data-set can't copy it refuses, at any depth: a closure,
-// a native function, a generator, a future, a lock form, a lock wait and a user-class instance, at
-// the root, in a list and in a dict. The error names the kind and the container it was found in,
-// and the node keeps what it had. An ordinary data_object and a built-in exception's class are
-// shared, not copied, and an exception read back is stored again.
+// a native function, a generator, a future, a lock form and a lock wait, at the root, in a list
+// and in a dict. The error names the kind and the container it was found in, and the node keeps
+// what it had. An ordinary data_object and a built-in exception's class are shared, not copied,
+// and an exception read back is stored again. A user-class instance is stored by its class's
+// chain of names (DI-3); read with no calling frame and no process environment to find a class
+// in, it is the plain dict (DI-1, DI-4).
 TEST_F(StateTreeIntrinsicsTest, HZ04_StateDataSetRefusesNestedCallables) {
   stackless_evaluator ev(env);
   value_t lock_wait;
@@ -2477,7 +2479,6 @@ TEST_F(StateTreeIntrinsicsTest, HZ04_StateDataSetRefusesNestedCallables) {
       {"a future", (*std::get<dict_ptr>(future.v))[1].second}, // the async_call handle by itself
       {"a lock form", *env->lookup("with-lock")},
       {"a lock wait", lock_wait},
-      {"an object instance", ev.evaluate_script("(begin (defclass Box) (Box))")},
   };
   call("state-data-set", {std::string("k"), make_list({value_t{int64_t{7}}})});
   for (const auto &[kind, v] : kinds) {
@@ -2517,6 +2518,12 @@ TEST_F(StateTreeIntrinsicsTest, HZ04_StateDataSetRefusesNestedCallables) {
   const value_t again = call("state-data-get", {std::string("again")});
   EXPECT_EQ(class_of_instance(again).get(), exception_class("ValueError").get());
   EXPECT_EQ(exception_message(again), "v");
+
+  const value_t box =
+      ev.evaluate_script(R"((begin (defclass Box) (set b (Box)) (set-attr b "n" 1) b))");
+  EXPECT_NO_THROW(call("state-data-set", {std::string("box"), make_list({box})}));
+  EXPECT_EQ(to_string(call("state-data-get", {std::string("box")})),
+            R"(({"__class__": ("Box"), "n": 1}))");
 }
 
 // --- S3b (I) ---

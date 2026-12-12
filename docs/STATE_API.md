@@ -206,7 +206,8 @@ std::string hits = state::instance(app)("stats.hits").updateValue([](const std::
   once, after the lock is released. A new value equal to the old one succeeds without writing and
   fires nothing. A changed value's type name becomes `std::string`.
 - **Links.** These members write the node a read through a transparent link sees. A writable
-  transparent link writes its target, as `value(v)` does. A transparent link that is not
+  transparent link writes its target, as `value(v)` does, and refuses as it does when a link on
+  its chain does not write through (`resolveWriteLink`). A transparent link that is not
   writable, or that can't be resolved, throws `read_only_error` instead of taking the write on the
   link node (where `value(v)` would write it). An opaque link is its own node.
 - **Read-only nodes** throw `read_only_error`.
@@ -1712,9 +1713,10 @@ subtree (ARIADNE.md §7.4). Opaque links are never followed.
   walked as the plain node it is. Returns `nullptr` when a segment is absent.
 - `childThroughLinks` is the write view and creates what is missing, like `operator()`. A
   writable transparent link continues at its target (`read_only_error` when it can't be
-  resolved). A read-only one continues at the link node's own children, so the write stays
-  local, or throws `read_only_error` with `refuse_read_only`. The last hop is not followed:
-  `value(v)` and `data(d)` decide for a link node themselves.
+  resolved, or when its chain passes a link that is not itself a writable transparent one, as
+  `value(v)` refuses: `resolveWriteLink`). A read-only one continues at the link node's own
+  children, so the write stays local, or throws `read_only_error` with `refuse_read_only`. The
+  last hop is not followed: `value(v)` and `data(d)` decide for a link node themselves.
 
 ### Pinned Lookups
 

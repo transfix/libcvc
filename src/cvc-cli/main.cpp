@@ -52,6 +52,8 @@
 #include <cvc/geometry/secondary_structures_params.h>
 #include <cvc/geometry/skeleton.h>
 #include <cvc/geometry/skeleton_params.h>
+#include <cvc/geometry/super_secondary.h>
+#include <cvc/geometry/super_secondary_params.h>
 #include <cvc/geometry/surface_curation.h>
 #include <cvc/geometry/surface_curation_params.h>
 #include <cvc/geometry/tight_cocone.h>
@@ -71,6 +73,7 @@
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/nav_panels.h>
 #include <cvc/nav/nav_scrub.h>
+#include <cvc/nav/run_collection.h>
 #include <cvc/nav/run_log.h>
 #include <cvc/nav/sim_world_trace.h>
 #include <cvc/ph/compose.h>
@@ -1124,6 +1127,148 @@ static int cmd_curate(cvc::app &app, int argc, char **argv) {
             << " tunnels, " << r.pockets << " pockets, " << r.voids << " voids; " << r.filled_cells
             << " cells); wrote " << r.surface.num_tris() << " triangles over "
             << r.surface.num_points() << " of " << r.points << " points to " << output << "\n";
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// cvc supersecondary: cvc::super_secondary_structures (cvc/geometry/super_secondary.h), the
+// SuperSecondaryStructures port
+// ---------------------------------------------------------------------------
+
+// The legacy flags of SuperSecondaryStructures' command line (its main(), commented out in
+// supersecondary_structures.cpp): -rc (Robust Cocone), -thif and -thff (degrees), -mr (the merge
+// ratio, which the library squares, as the port does), -opc (the segments written), and -L (a
+// longer banner: accepted and ignored). The rest passes through.
+static std::vector<std::string> supersecondary_legacy_flags(int argc, char **argv,
+                                                            std::vector<std::string> &notes) {
+  std::vector<std::string> out;
+  const double deg = 3.14159265358979323846 / 180.0;
+  auto value = [&](int &i, const std::string &flag) -> std::string {
+    if (i + 1 >= argc)
+      throw std::runtime_error("cvc supersecondary: " + flag + " needs a value");
+    return argv[++i];
+  };
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "-rc") {
+      out.push_back("--robust");
+    } else if (a == "-thif" || a == "-thff") {
+      const double d = std::stod(value(i, a));
+      out.push_back(std::string(a == "-thif" ? "--theta-if=" : "--theta-ff=") +
+                    boost::lexical_cast<std::string>(d * deg));
+    } else if (a == "-mr") {
+      out.push_back("--merge-ratio=" + value(i, a));
+    } else if (a == "-opc") {
+      out.push_back("--segments=" + value(i, a));
+    } else if (a == "-L") {
+      notes.push_back("-L is accepted and ignored: there is no banner");
+    } else {
+      out.push_back(a);
+    }
+  }
+  return out;
+}
+
+static int cmd_supersecondary(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc supersecondary - a shape's inside split into segments (super-secondary structures; the "
+      "VolumeRover SuperSecondaryStructures port)\n\n"
+      "Reads the input's points (a molecule's surface, or any closed mesh's vertices), runs Tight "
+      "Cocone through them, and splits the inside into the stable manifolds of the distance "
+      "function's maxima, merging two neighbours when each maximum's radius over the circumradius "
+      "of the facet between them is below --merge-ratio. Writes the largest --segments segments to "
+      "the output in one geometry, each in its own colour (.rawc keeps the colours), and with "
+      "--each, each to a file of its own beside the output (out_00.rawc, ...); --surface writes "
+      "Tight Cocone's watertight surface. Prints every segment, the largest first: its volume, "
+      "cells and maxima; --features writes the same lines to a file. The legacy flags -rc -thif "
+      "-thff -mr -opc (and the ignored -L) are accepted.\n\n"
+      "Example:\n"
+      "  cvc supersecondary surface.off -o segments.rawc --segments 5 --each\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input geometry (only its points are read)")(
+      "output,o", po::value<std::string>()->required(),
+      "output geometry for the segments, each in its colour")(
+      "each", "also write each segment beside the output, out_NN.<ext>")(
+      "surface", po::value<std::string>(), "an output geometry for the watertight surface")(
+      "features", po::value<std::string>(), "a text file listing every segment, a line each")(
+      "seconds", po::value<double>()->default_value(0.0),
+      "report progress every this many seconds (0: never)");
+  cvc::add_param_options<cvc::super_secondary_params>(desc);
+
+  std::vector<std::string> notes;
+  const std::vector<std::string> args = supersecondary_legacy_flags(argc, argv, notes);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(args).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  for (const std::string &n : notes)
+    std::cerr << "cvc supersecondary: " << n << "\n";
+  const cvc::param_result<cvc::super_secondary_params> pr =
+      cvc::params_from_options<cvc::super_secondary_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc supersecondary: " + pr.message());
+
+  const std::string input = vm["input"].as<std::string>();
+  const std::string output = vm["output"].as<std::string>();
+  cvc::geometry in(app, input);
+  if (in.num_points() == 0)
+    throw std::runtime_error("cvc supersecondary: " + input + " has no points");
+
+  // The stepper, so a long run can report its progress.
+  cvc::super_secondary_stepper stepper(in, pr.value);
+  const double every = vm["seconds"].as<double>();
+  auto last = std::chrono::steady_clock::now();
+  while (!stepper.step(4096)) {
+    if (every > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= every) {
+      std::cerr << "cvc supersecondary: " << stepper.status() << "\n";
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  const cvc::super_secondary_result r = stepper.take();
+  // The segments in one geometry, each in its colour (as super-secondary.compute's "all").
+  cvc::geometry all;
+  for (const cvc::geometry &g : r.segments) {
+    const auto base = cvc::geometry::index_t(all.points().size());
+    all.points().insert(all.points().end(), g.const_points().begin(), g.const_points().end());
+    all.colors().insert(all.colors().end(), g.const_colors().begin(), g.const_colors().end());
+    for (const cvc::geometry::tri_t &t : g.const_tris())
+      all.tris().push_back(cvc::geometry::tri_t{{t[0] + base, t[1] + base, t[2] + base}});
+  }
+  cvc::write_geometry(app, all, output);
+  if (vm.count("each"))
+    for (std::size_t k = 0; k < r.segments.size(); ++k) {
+      char suffix[16];
+      std::snprintf(suffix, sizeof suffix, "_%02zu", k);
+      cvc::write_geometry(app, r.segments[k], beside_output(output, suffix));
+    }
+  if (vm.count("surface"))
+    cvc::write_geometry(app, r.surface, vm["surface"].as<std::string>());
+
+  std::ostringstream list;
+  list.precision(10);
+  for (std::size_t k = 0; k < r.features.size(); ++k) {
+    const cvc::super_secondary_segment &f = r.features[k];
+    list << k << " volume " << f.volume << " cells " << f.cells << " maxima " << f.maxima
+         << " shown " << f.shown << "\n";
+  }
+  if (vm.count("features")) {
+    const std::string path = vm["features"].as<std::string>();
+    std::ofstream f(path);
+    if (!f)
+      throw std::runtime_error("cvc supersecondary: cannot write " + path);
+    f << "# cvc supersecondary " << input << ": index volume cells maxima shown\n" << list.str();
+  }
+  for (const std::string &w : r.warnings)
+    std::cerr << "cvc supersecondary: warning: " << w << "\n";
+  std::cout << list.str();
+  std::cout << "Wrote " << r.segments.size() << " of " << r.features.size() << " segments ("
+            << all.num_tris() << " triangles) from " << r.points << " points to " << output << "\n";
   return 0;
 }
 
@@ -4359,14 +4504,250 @@ static void print_run_log(const cvc::nav::run_log &log, std::ostream &out) {
     out << "  note: " << n << "\n";
 }
 
+// ── nav runs: run collections (docs/roadmap/NAV_RUN_COLLECTIONS.md) ──
+
+static std::vector<std::string> nav_runs_list(const std::string &csv) {
+  std::vector<std::string> out;
+  std::stringstream ss(csv);
+  std::string item;
+  while (std::getline(ss, item, ','))
+    if (!item.empty())
+      out.push_back(item);
+  return out;
+}
+
+static std::string nav_runs_num(double d) {
+  if (std::isnan(d))
+    return "-";
+  std::ostringstream o;
+  o << std::setprecision(4) << d;
+  return o.str();
+}
+
+static void nav_runs_table(const std::vector<std::string> &head,
+                           const std::vector<std::vector<std::string>> &rows, std::ostream &out) {
+  std::vector<std::size_t> w(head.size());
+  for (std::size_t c = 0; c < head.size(); ++c) {
+    w[c] = head[c].size();
+    for (const auto &r : rows)
+      w[c] = std::max(w[c], r[c].size());
+  }
+  for (std::size_t c = 0; c < head.size(); ++c)
+    out << (c ? "  " : "") << std::left << std::setw(static_cast<int>(w[c])) << head[c];
+  out << std::right << "\n";
+  for (const auto &r : rows) {
+    for (std::size_t c = 0; c < r.size(); ++c)
+      out << (c ? "  " : "") << std::left << std::setw(static_cast<int>(w[c])) << r[c];
+    out << std::right << "\n";
+  }
+}
+
+static int cmd_nav_runs(int argc, char **argv) {
+  po::options_description desc(
+      "cvc nav runs - read many training runs and episodes by world "
+      "(docs/roadmap/NAV_RUN_COLLECTIONS.md)\n\n"
+      "Operations:\n"
+      "  index DIR            write DIR's cvc.nav.runs/1 index from its run logs and histories\n"
+      "  ls RUNS...           the episodes (and trainings), filtered with --where\n"
+      "  agg RUNS...          a metric's mean per group and bin, the interval over worlds\n"
+      "  contrast RUNS...     B - A on a metric, paired on the collection's keys, per bin\n\n"
+      "RUNS are cvc.nav.runs/1 indexes, directories, run logs or histories.\n\n"
+      "  cvc nav runs index runs/b2 --out runs/b2/index.jsonl\n"
+      "  cvc nav runs ls runs/b2 --where \"world.role == 'test'\" --columns "
+      "world.short,policy,metrics.reach\n"
+      "  cvc nav runs agg runs/b2 --metric metrics.reach --group policy --bin world.amp_m --each\n"
+      "  cvc nav runs contrast runs/b2 --metric metrics.reach --a const --b state --bin "
+      "world.buildings "
+      "--quantiles 4 --trend world.buildings\n");
+  std::string op, where, metric, columns, group, bin, edges, a, b, by = "policy", trend, json, out,
+                                                                   cluster = "world";
+  std::vector<std::string> paths;
+  bool each = false;
+  int quantiles = 0, resamples = 2000, limit = 50;
+  std::uint64_t seed = 1;
+  double level = 0.95;
+  desc.add_options()("help,h", "show help")("op", po::value<std::string>(&op)->required(),
+                                            "index, ls, agg or contrast")(
+      "paths", po::value<std::vector<std::string>>(&paths)->required(), "the runs")(
+      "where", po::value<std::string>(&where), "keep the episodes for which this holds")(
+      "metric", po::value<std::string>(&metric), "agg, contrast: the column to average")(
+      "columns", po::value<std::string>(&columns), "ls: the columns to print (comma-separated)")(
+      "limit", po::value<int>(&limit)->default_value(50), "ls: at most this many rows (0: all)")(
+      "group", po::value<std::string>(&group), "agg: group by these columns (comma-separated)")(
+      "bin", po::value<std::string>(&bin), "agg, contrast: bin on this column")(
+      "each", po::bool_switch(&each), "each value of --bin its own bin")(
+      "edges", po::value<std::string>(&edges), "the bins' edges (comma-separated)")(
+      "quantiles", po::value<int>(&quantiles)->default_value(0),
+      "bins at this many quantiles of the per-world values")(
+      "a", po::value<std::string>(&a), "contrast: the baseline (a value of --by)")(
+      "b", po::value<std::string>(&b), "contrast: the one compared with it")(
+      "by", po::value<std::string>(&by)->default_value(by), "contrast: the column naming A and B")(
+      "trend", po::value<std::string>(&trend), "contrast: the slope of B - A against this column")(
+      "resamples", po::value<int>(&resamples)->default_value(2000), "bootstrap resamples")(
+      "seed", po::value<std::uint64_t>(&seed)->default_value(1),
+      "bootstrap seed")("level", po::value<double>(&level)->default_value(0.95), "interval level")(
+      "cluster", po::value<std::string>(&cluster)->default_value(cluster),
+      "the column whose values the bootstrap resamples")(
+      "json", po::value<std::string>(&json), "agg, contrast: also write the result here")(
+      "out", po::value<std::string>(&out), "index: the file to write (default: stdout)");
+  po::positional_options_description pos;
+  pos.add("op", 1).add("paths", -1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+
+  if (op == "index") {
+    if (paths.size() != 1)
+      throw std::invalid_argument("index takes one directory");
+    const std::string text = cvc::nav::index_directory(paths[0]);
+    if (out.empty()) {
+      std::cout << text;
+    } else {
+      std::ofstream f(out);
+      if (!f)
+        throw std::runtime_error("cannot write " + out);
+      f << text;
+      std::cerr << "wrote " << out << "\n";
+    }
+    return 0;
+  }
+
+  const cvc::nav::run_collection c = cvc::nav::run_collection::open(paths);
+  const std::vector<std::size_t> rows = c.where(where);
+  for (const std::string &n : c.notes())
+    std::cerr << "note: " << n << "\n";
+  cvc::nav::run_bins bins;
+  bins.column = bin;
+  bins.each = each;
+  bins.quantiles = quantiles;
+  for (const std::string &e : nav_runs_list(edges))
+    bins.edges.push_back(std::stod(e));
+  cvc::nav::run_ci ci;
+  ci.resamples = resamples;
+  ci.seed = seed;
+  ci.level = level;
+  ci.cluster = cluster;
+  auto write_json = [&](const std::string &text) {
+    if (json.empty())
+      return;
+    std::ofstream f(json);
+    if (!f)
+      throw std::runtime_error("cannot write " + json);
+    f << text << "\n";
+  };
+
+  if (op == "ls") {
+    std::vector<std::string> cols = nav_runs_list(columns);
+    if (cols.empty())
+      cols = {"world.short", "world.role", "policy", "seed"};
+    if (columns.empty())
+      for (const cvc::nav::run_metric &m : c.metrics())
+        cols.push_back("metrics." + m.name);
+    std::vector<std::vector<std::string>> table;
+    for (std::size_t i : rows) {
+      if (limit > 0 && static_cast<int>(table.size()) >= limit)
+        break;
+      std::vector<std::string> r;
+      for (const std::string &col : cols) {
+        const cvc::nav::run_value *v = c.episodes()[i].get(col);
+        r.push_back(!v ? "-" : (v->text ? v->str : nav_runs_num(v->num)));
+      }
+      table.push_back(std::move(r));
+    }
+    std::cout << rows.size() << " of " << c.episodes().size() << " episodes, "
+              << c.trainings().size() << " trainings\n";
+    nav_runs_table(cols, table, std::cout);
+    return 0;
+  }
+  if (metric.empty())
+    throw std::invalid_argument(op + " needs --metric");
+  const std::string lvl = nav_runs_num(100.0 * level) + "%";
+  if (op == "agg") {
+    const cvc::nav::run_aggregate g =
+        cvc::nav::aggregate(c, rows, metric, nav_runs_list(group), bins, ci);
+    std::vector<std::string> head = nav_runs_list(group);
+    if (!bin.empty())
+      head.push_back(bin);
+    for (const char *h : {"worlds", "n", "mean"})
+      head.push_back(h);
+    head.push_back(lvl + " interval");
+    std::vector<std::vector<std::string>> table;
+    for (const cvc::nav::run_cell &cell : g.cells) {
+      std::vector<std::string> r = cell.group;
+      if (!bin.empty())
+        r.push_back(cell.bin);
+      r.push_back(std::to_string(cell.clusters));
+      r.push_back(std::to_string(cell.n));
+      r.push_back(nav_runs_num(cell.mean));
+      r.push_back("[" + nav_runs_num(cell.lo) + ", " + nav_runs_num(cell.hi) + "]");
+      table.push_back(std::move(r));
+    }
+    std::cout << metric << " over " << rows.size() << " episodes (" << g.missing
+              << " without it)\n";
+    nav_runs_table(head, table, std::cout);
+    write_json(g.to_json());
+    return 0;
+  }
+  if (op == "contrast") {
+    if (a.empty() || b.empty())
+      throw std::invalid_argument("contrast needs --a and --b");
+    const cvc::nav::run_contrast k = cvc::nav::contrast(c, rows, metric, a, b, bins, ci, trend, by);
+    std::vector<std::string> head;
+    if (!bin.empty())
+      head.push_back(bin);
+    for (const char *h : {"worlds", "pairs", "B - A"})
+      head.push_back(h);
+    head.push_back(lvl + " interval");
+    head.push_back("p");
+    head.push_back("p (Holm)");
+    head.push_back("all bins together");
+    std::vector<std::vector<std::string>> table;
+    for (const cvc::nav::run_cell &cell : k.cells) {
+      std::vector<std::string> r;
+      if (!bin.empty())
+        r.push_back(cell.bin);
+      r.push_back(std::to_string(cell.clusters));
+      r.push_back(std::to_string(cell.n));
+      r.push_back(nav_runs_num(cell.mean));
+      r.push_back("[" + nav_runs_num(cell.lo) + ", " + nav_runs_num(cell.hi) + "]");
+      r.push_back(nav_runs_num(cell.p));
+      r.push_back(nav_runs_num(cell.p_holm));
+      r.push_back("[" + nav_runs_num(cell.lo_all) + ", " + nav_runs_num(cell.hi_all) + "]");
+      table.push_back(std::move(r));
+    }
+    std::cout << metric << ": " << b << " - " << a << " by " << by << ", paired on";
+    for (const std::string &key : k.keys)
+      std::cout << " " << key;
+    std::cout << " (" << k.unpaired_a << " of " << a << " and " << k.unpaired_b << " of " << b
+              << " unpaired, " << k.duplicate << " repeated)\n";
+    nav_runs_table(head, table, std::cout);
+    if (!trend.empty())
+      std::cout << "trend over " << trend << ": slope " << nav_runs_num(k.trend.slope) << " ["
+                << nav_runs_num(k.trend.lo) << ", " << nav_runs_num(k.trend.hi) << "] per unit, "
+                << k.trend.clusters << " worlds, " << k.trend.n << " pairs\n";
+    write_json(k.to_json());
+    return 0;
+  }
+  throw std::runtime_error("Unknown nav runs operation: " + op +
+                           " (use index, ls, agg or contrast)");
+}
+
 static int cmd_nav(cvc::app &, int argc, char **argv) {
+  if (argc >= 2 && std::string(argv[1]) == "runs")
+    return cmd_nav_runs(argc - 1, argv + 1);
   po::options_description desc(
       "cvc nav - cvc::nav's lab: policies side by side, and watching one learn "
       "(docs/NAV_LAB.md)\n\n"
       "Operations:\n"
       "  log <file>        a run log (cvc.nav.run_log/v1): its arms, legs and Stats rows\n"
       "  scrub <history>   deploy every checkpoint a training history names on one scenario\n"
-      "                    (cached at <history>.scrub/), and print each one's metrics\n\n"
+      "                    (cached at <history>.scrub/), and print each one's metrics\n"
+      "  runs <op> ...     many runs and episodes by world: index, ls, agg, contrast\n"
+      "                    (cvc nav runs --help)\n\n"
       "  cvc nav log run.cvcrun\n"
       "  cvc nav scrub run/history.jsonl --agents 8 --ticks 900 --report scrub.json\n"
       "  cvc nav scrub run/history.jsonl --plant kinematic\n");
@@ -5019,6 +5400,7 @@ static const command_entry commands[] = {
   {"cocone",         "Geometry",        "watertight surface through a point cloud",       cmd_cocone},
   {"pockets",        "Geometry",        "pockets, tunnels and voids of a surface",        cmd_pockets},
   {"curate",         "Geometry",        "fill a surface's small pockets and tunnels",     cmd_curate},
+  {"supersecondary", "Geometry",        "a shape's inside split into segments",            cmd_supersecondary},
   {"secondary",      "Geometry",        "helices and sheets of a map's isosurface",       cmd_secondary},
 
   // ── Molecules ──

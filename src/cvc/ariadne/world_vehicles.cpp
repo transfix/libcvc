@@ -904,6 +904,8 @@ struct WorldVehicles::impl {
   bool brake_people = true;                  // the navigators brake for the movers (OW7c)
   std::string sense = "known"; // what the navigators know: known or fog (set_sense)
   bool drive_tel = false;  // the navigators capture their drive (set_drive_telemetry)
+  bool nav_keys = false;   // the navigators read <nav_prefix>.nav before each tick (set_nav_keys)
+  std::string nav_prefix;
 
   // A fleet: the entities on one plant, with a navigator of their own over the grid (a navigator
   // drives one plant). Their bodies are all in the one physics world, so they meet each other and
@@ -3184,6 +3186,8 @@ struct WorldVehicles::impl {
       } else if (!f->sim->foreign_agents().empty()) {
         f->sim->set_foreign_agents({});
       }
+      if (nav_keys && app)
+        f->sim->pull(*app, nav_prefix);
       f->sim->step(1);
       f->tel_fresh = f->sim->capture_drive_telemetry();
       if (f->plant == "kinematic") {
@@ -4514,6 +4518,11 @@ void WorldVehicles::set_drive_telemetry(bool on) {
 }
 bool WorldVehicles::drive_telemetry() const { return _impl->drive_tel; }
 
+void WorldVehicles::set_nav_keys(bool on, const std::string &prefix) {
+  _impl->nav_keys = on;
+  _impl->nav_prefix = on ? prefix : std::string();
+}
+
 bool WorldVehicles::command(std::uint64_t id, double steer, double accel) {
   for (impl::entity &e : _impl->ents)
     if (e.id == id) {
@@ -5156,6 +5165,242 @@ std::vector<entity_wheel> WorldVehicles::wheels(std::uint64_t id) const {
     if (e.id == id)
       return _impl->wheels(e);
   return {};
+}
+
+// ---------------
+// A run kept and taken up again (OW7j)
+// ---------------
+struct WorldVehicles::saved_state::data {
+  std::uint64_t physics_tick = 0;
+  std::vector<std::uint8_t> physics; // physics::world::save, restored last
+  std::vector<impl::entity> ents;
+  std::vector<std::string> ent_nav; // each entity's navigator's key ("" none)
+  struct fleet_state {
+    std::string key;
+    cvc::nav::sim_world::saved_state sim;
+    std::vector<std::uint8_t> jolt; // nav_plant::save
+    std::vector<ph::dyn_bike_saved> bike;
+    std::vector<ph::dyn_4w_saved> four;
+    std::vector<ph::dyn_boat_plant::memory> boat;
+    int agents = 0; // the navigator's
+    std::vector<ph::body_id> boxes;
+    std::vector<std::array<double, 4>> from, to;
+    int sub = 0;
+    std::vector<std::array<float, 2>> force;
+    bool tel_fresh = false, kin_stale = false;
+    std::uint64_t agents_rev = 0;
+  };
+  std::vector<fleet_state> fleets;
+  std::vector<impl::fleet_group> groups;
+  double tick = 0.0;
+  bool ready = false;
+  int every = 1;
+  std::uint64_t steps = 0;
+  bool have_clock = false;
+  std::uint64_t clock_tick = 0;
+  bool have_phase = false;
+  std::uint64_t phase = 0;
+  std::uint64_t draws = 0;
+  bool wander = true, avoid = true, brake_people = true, drive_tel = false, nav_keys = false;
+  std::string nav_prefix;
+  std::vector<std::array<double, 2>> movers;
+  std::vector<ph::body_id> people;
+  std::string sense;
+  std::uint64_t next_id = 1;
+  bool any_groups = false, hold_placing = false;
+  std::size_t posed_count = 0;
+  double pose_jump = 20.0;
+  std::string status;
+  std::map<std::uint64_t, entity_intent> intents;
+  std::set<std::uint64_t> live, posed_ids;
+  std::map<std::uint64_t, entity_pose> pending, taken;
+};
+
+std::uint64_t WorldVehicles::saved_state::physics_tick() const { return d_ ? d_->physics_tick : 0; }
+std::size_t WorldVehicles::saved_state::size() const { return d_ ? d_->ents.size() : 0; }
+
+WorldVehicles::saved_state WorldVehicles::save_state() const {
+  const impl &d = *_impl;
+  if (d.stepping)
+    throw std::runtime_error("WorldVehicles::save_state: in a step");
+  auto x = std::make_shared<saved_state::data>();
+  x->physics_tick = d.world->tick();
+  x->physics = d.world->save();
+  x->ents = d.ents;
+  x->ent_nav.reserve(d.ents.size());
+  for (const impl::entity &e : d.ents) {
+    std::string key;
+    for (const auto &[k, f] : d.fleets)
+      if (e.nav && f.get() == e.nav)
+        key = k;
+    x->ent_nav.push_back(std::move(key));
+  }
+  for (const auto &[key, f] : d.fleets) {
+    saved_state::data::fleet_state fs;
+    fs.key = key;
+    if (f->sim) {
+      fs.sim = f->sim->save_state();
+      fs.agents = f->sim->size();
+    }
+    if (f->jolt)
+      fs.jolt = f->jolt->save();
+    if (f->bike)
+      for (int i = 0; i < f->bike->size(); ++i)
+        fs.bike.push_back(f->bike->save(i));
+    if (f->four)
+      for (int i = 0; i < f->four->size(); ++i)
+        fs.four.push_back(f->four->save(i));
+    if (f->boat)
+      for (int i = 0; i < f->boat->size(); ++i)
+        fs.boat.push_back(f->boat->remember(i));
+    fs.boxes = f->boxes;
+    fs.from = f->from;
+    fs.to = f->to;
+    fs.sub = f->sub;
+    fs.force = f->force;
+    fs.tel_fresh = f->tel_fresh;
+    fs.kin_stale = f->kin_stale;
+    fs.agents_rev = f->agents_rev;
+    x->fleets.push_back(std::move(fs));
+  }
+  x->groups = d.groups;
+  x->tick = d.tick;
+  x->ready = d.ready;
+  x->every = d.every;
+  x->steps = d.steps;
+  x->have_clock = d.have_clock;
+  x->clock_tick = d.clock_tick;
+  x->have_phase = d.have_phase;
+  x->phase = d.phase;
+  x->draws = d.draws;
+  x->wander = d.wander;
+  x->avoid = d.avoid;
+  x->brake_people = d.brake_people;
+  x->drive_tel = d.drive_tel;
+  x->nav_keys = d.nav_keys;
+  x->nav_prefix = d.nav_prefix;
+  x->movers = d.movers;
+  x->people = d.people;
+  x->sense = d.sense;
+  x->next_id = d.next_id;
+  x->any_groups = d.any_groups;
+  x->hold_placing = d.hold_placing;
+  x->posed_count = d.posed_count;
+  x->pose_jump = d.pose_jump;
+  x->status = d.status;
+  {
+    std::lock_guard<std::mutex> lock(d.mu);
+    x->intents = d.intents;
+    x->live = d.live;
+    x->posed_ids = d.posed_ids;
+    x->pending = d.pending;
+    x->taken = d.taken;
+  }
+  saved_state s;
+  s.d_ = std::move(x);
+  return s;
+}
+
+void WorldVehicles::restore_state(const saved_state &s) {
+  impl &d = *_impl;
+  const auto refuse = [](const std::string &why) {
+    throw std::runtime_error("WorldVehicles::restore_state: " + why);
+  };
+  if (!s.d_)
+    refuse("no saved state");
+  if (d.stepping)
+    refuse("in a step");
+  const saved_state::data &x = *s.d_;
+  // Made the same way: the same entities, on the same navigators, with as many agents each.
+  if (x.ents.size() != d.ents.size())
+    refuse("the saved vehicles have " + std::to_string(x.ents.size()) + " entities, these " +
+           std::to_string(d.ents.size()));
+  for (std::size_t k = 0; k < x.ents.size(); ++k)
+    if (x.ents[k].id != d.ents[k].id || x.ents[k].posed != d.ents[k].posed ||
+        x.ents[k].box.value != d.ents[k].box.value)
+      refuse("entity " + std::to_string(x.ents[k].id) + " is not made the same way here");
+  if (x.fleets.size() != d.fleets.size())
+    refuse("the saved vehicles have " + std::to_string(x.fleets.size()) + " navigators, these " +
+           std::to_string(d.fleets.size()));
+  std::map<std::string, impl::fleet *> navs;
+  for (const saved_state::data::fleet_state &fs : x.fleets) {
+    const auto it = d.fleets.find(fs.key);
+    if (it == d.fleets.end())
+      refuse("no navigator " + fs.key + " here");
+    impl::fleet &f = *it->second;
+    const int agents = f.sim ? f.sim->size() : 0;
+    if (agents != fs.agents || f.boxes.size() != fs.boxes.size() ||
+        (f.bike ? f.bike->size() : 0) != static_cast<int>(fs.bike.size()) ||
+        (f.four ? f.four->size() : 0) != static_cast<int>(fs.four.size()) ||
+        (f.boat ? f.boat->size() : 0) != static_cast<int>(fs.boat.size()) ||
+        static_cast<bool>(f.jolt) != !fs.jolt.empty())
+      refuse("navigator " + fs.key + " is not made the same way here");
+    navs[fs.key] = &f;
+  }
+  for (const saved_state::data::fleet_state &fs : x.fleets) {
+    impl::fleet &f = *navs[fs.key];
+    if (fs.sim)
+      f.sim->restore_state(fs.sim);
+    for (int i = 0; i < static_cast<int>(fs.bike.size()); ++i)
+      f.bike->restore(i, fs.bike[static_cast<std::size_t>(i)]);
+    for (int i = 0; i < static_cast<int>(fs.four.size()); ++i)
+      f.four->restore(i, fs.four[static_cast<std::size_t>(i)]);
+    if (f.jolt)
+      f.jolt->restore(fs.jolt);
+    f.from = fs.from;
+    f.to = fs.to;
+    f.sub = fs.sub;
+    f.force = fs.force;
+    f.tel_fresh = fs.tel_fresh;
+    f.kin_stale = fs.kin_stale;
+    f.agents_rev = fs.agents_rev;
+  }
+  d.ents = x.ents;
+  for (std::size_t k = 0; k < d.ents.size(); ++k) {
+    impl::entity &e = d.ents[k];
+    e.nav = x.ent_nav[k].empty() ? nullptr : navs[x.ent_nav[k]];
+    e.slot = -1;
+    e.slot_rev = ~std::uint64_t{0};
+  }
+  d.groups = x.groups;
+  d.tick = x.tick;
+  d.ready = x.ready;
+  d.every = x.every;
+  d.steps = x.steps;
+  d.have_clock = x.have_clock;
+  d.clock_tick = x.clock_tick;
+  d.have_phase = x.have_phase;
+  d.phase = x.phase;
+  d.draws = x.draws;
+  d.wander = x.wander;
+  d.avoid = x.avoid;
+  d.brake_people = x.brake_people;
+  d.drive_tel = x.drive_tel;
+  d.nav_keys = x.nav_keys;
+  d.nav_prefix = x.nav_prefix;
+  d.movers = x.movers;
+  d.people = x.people;
+  d.sense = x.sense;
+  d.next_id = x.next_id;
+  d.any_groups = x.any_groups;
+  d.hold_placing = x.hold_placing;
+  d.posed_count = x.posed_count;
+  d.pose_jump = x.pose_jump;
+  d.status = x.status;
+  {
+    std::lock_guard<std::mutex> lock(d.mu);
+    d.intents = x.intents;
+    d.live = x.live;
+    d.posed_ids = x.posed_ids;
+    d.pending = x.pending;
+    d.taken = x.taken;
+  }
+  // The bodies last, as they were: a dynamic plant's restore put its box at rest.
+  d.world->restore(x.physics);
+  for (const saved_state::data::fleet_state &fs : x.fleets)
+    for (int i = 0; i < static_cast<int>(fs.boat.size()); ++i)
+      navs[fs.key]->boat->resume(i, fs.boat[static_cast<std::size_t>(i)]);
+  ++d.rev; // the drawings bind again
 }
 
 } // namespace ariadne

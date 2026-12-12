@@ -313,6 +313,14 @@ public:
   // See state_transport::set_read_scope and refresh_read_scope.
   void set_read_scope(state_read_scope scope) override;
   std::size_t refresh_read_scope(const std::string &principal) override;
+  // See state_transport::set_call_gate: a stream whose authorization is "Bearer cvc-call.<jwt>" is
+  // a call stream. A refusal ends it with a status whose message is the reason: UNAUTHENTICATED
+  // before it is admitted, and after, RESOURCE_EXHAUSTED for `full`, else PERMISSION_DENIED.
+  void set_call_gate(std::shared_ptr<state_call_gate> gate) override;
+  // Call streams refused after they were admitted (their proof, their pid or their room), and
+  // their media frames dropped (another stream, camera on an audio token, or past the budget).
+  std::uint64_t total_calls_refused() const noexcept { return _calls_refused.load(); }
+  std::uint64_t total_call_media_dropped() const noexcept { return _call_media_dropped.load(); }
   // Deletes refresh_read_scope sent, one per subtree retracted from a stream.
   std::uint64_t total_scope_retractions() const noexcept { return _scope_retractions.load(); }
   // Deletes repeated to admitted peers after their admit snapshot (state_transport::
@@ -374,7 +382,7 @@ public:
   void on_inbound_message(const state_message &m, connection *origin = nullptr);
   // A MediaFrame arrived from `origin`: hand the decoded media_frame to the media sink tagged with
   // `origin` as the opaque source token (a relay's media_router fans it, skipping `origin`).
-  void on_inbound_media(const media_frame &m, connection *origin = nullptr);
+  void on_inbound_media(media_frame m, connection *origin = nullptr);
   void on_inbound_pose_snapshot(const pose_snapshot &s);
   // Chunk fetch request/response dispatch (called from connection
   // reader threads when a ChunkRequest/ChunkResponse frame arrives).
@@ -412,6 +420,7 @@ public:
   std::shared_ptr<state_inbound_gate> inbound_gate() const;
   state_authenticator authenticator() const;
   state_read_scope read_scope() const;
+  std::shared_ptr<state_call_gate> call_gate() const;
   // A scoped stream said who it is (its first Hello): set its read scope, on its reader thread.
   void on_identified(connection &c);
   void note_inbound_rejected() noexcept {
@@ -438,8 +447,13 @@ private:
   relay_stream_link *stream_link_of(const std::string &pid);
   void stream_writer(connection &c);
 
-  // The read scope's answer for the scoped stream `c` (nothing when it fails or was turned off).
+  // The read scope's answer for the scoped stream `c` (nothing when it fails or was turned off),
+  // with the call rooms hidden from a stream that is not in one.
   std::shared_ptr<const state_delivery_filter> scope_for(const connection &c) const;
+  // A call stream `c` joining its room once its proof checked out, and `c` refused with REASON
+  // (WHY for the log): its handler ends it with that status. Its reader thread, both.
+  void call_join(connection &c);
+  void refuse_call(connection &c, const std::string &reason, const std::string &why);
   // send_message_to / send_message_to_holder.
   std::size_t send_message_impl(const std::string &node_id, const state_message &m,
                                 bool holder_only);
@@ -534,6 +548,9 @@ private:
   std::shared_ptr<state_inbound_gate> _inbound_gate;
   state_authenticator _authenticator; // under _inbound_gate_mu
   state_read_scope _read_scope;       // under _inbound_gate_mu
+  std::shared_ptr<state_call_gate> _call_gate; // under _inbound_gate_mu
+  std::atomic<std::uint64_t> _calls_refused{0};
+  std::atomic<std::uint64_t> _call_media_dropped{0};
   std::atomic<std::uint64_t> _scope_retractions{0};
   std::atomic<std::uint64_t> _deletes_repeated{0};
   std::atomic<std::uint64_t> _inbound_rejected{0};

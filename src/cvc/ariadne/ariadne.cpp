@@ -59,6 +59,7 @@
 #include <cvc/core/notify.h>       // §5.24 the feed the tray's bell shows
 #include <cvc/core/server_clock.h> // §5.22 the relay's time, in the clock's tooltip
 #include <cvc/core/spawn_set.h>    // a document's spawn set (S3-Q12)
+#include <cvc/net/credentials.h>   // SH18b-2: the main window's source fetched with a credential
 #include <cvc/net/net_policy.h>    // SH18b: an application's source on its principal's list
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h>      // ictx.host: each lane's async host (S1.9)
@@ -1998,8 +1999,8 @@ std::string request_main_view(cvc::app &app, MainViewGate &g, const std::string 
 
 // ARIADNE_SHELL_SH18b.md 2 the leaves a LOOK may name: 4.14's table but override, the user's
 // answer to applications (the gradient's colours and places by index, kLookGradientMax at most).
-constexpr const char *kLookLeaves[] = {"show",        "image.src", "image.fit",
-                                       "video.src",   "video.fit", "video.loop",
+constexpr const char *kLookLeaves[] = {"show",        "image.src", "image.fit",     "image.auth",
+                                       "video.src",   "video.fit", "video.auth",    "video.loop",
                                        "video.muted", "color",     "gradient.angle"};
 constexpr int kLookGradientMax = 16;
 // The index of gradient.colors.N or gradient.at.N (`kind` "colors" or "at"), -1 for anything else.
@@ -2113,6 +2114,33 @@ std::string read_look(cvc::app &app, const std::string &scope, const std::string
     if (k != "video.muted")
       out.emplace_back(k, text);
   }
+  // ARIADNE_SHELL_SH18b.md 9.2 a credential goes with the source it is for: one the application's
+  // principal holds for that source's origin. A source of its own without one drops the user's, so
+  // the user's sign-in never goes with an application's link.
+  for (const char *kind : {"image", "video"}) {
+    const std::string src_key = std::string(kind) + ".src", auth_key = std::string(kind) + ".auth";
+    const auto find = [&](const std::string &k) {
+      return std::find_if(out.begin(), out.end(), [&](const auto &l) { return l.first == k; });
+    };
+    const auto src = find(src_key), auth = find(auth_key);
+    if (auth == out.end()) {
+      if (src != out.end())
+        out.emplace_back(auth_key, std::string());
+      continue;
+    }
+    if (auth->second.empty())
+      continue;
+    if (src == out.end())
+      return "LOOK names " + auth_key + " without the " + src_key + " it is for";
+    const std::optional<cvc::net::Origin> origin = cvc::net::parse_origin(src->second);
+    if (!origin)
+      return auth_key + " is for an http(s) source, and '" + src->second + "' is not one";
+    const std::optional<NetAccess> access = net_host_access(app, scope);
+    if (!access || !access->credentials)
+      return "'" + auth->second + "' is a credential, and this host keeps none";
+    if (!access->credentials->has(auth->second, *origin))
+      return "its principal holds no credential '" + auth->second + "' for " + origin->str();
+  }
   if (video)
     out.emplace_back("video.muted", "1");
   return std::string();
@@ -2197,7 +2225,13 @@ std::string look_words(const MainWindow &mw, const std::string &app_base, const 
     else
       out += ", a file in " + dir;
   }
-  return out + " (" + main_window_fit_name(video ? mw.video_fit : mw.image_fit) + ")";
+  out += " (" + std::string(main_window_fit_name(video ? mw.video_fit : mw.image_fit)) + ")";
+  // ARIADNE_SHELL_SH18b.md 9.2 a private file: fetched with the user's own sign-in.
+  if (const std::string &auth = video ? mw.video_auth : mw.image_auth; !auth.empty()) {
+    const std::optional<cvc::net::Origin> origin = cvc::net::parse_origin(src);
+    out += ", using your sign-in to " + (origin ? origin->host : auth);
+  }
+  return out;
 }
 // ARIADNE_SHELL_SH18b.md 4 Put back (call with g.m held): the look as it was before an
 // application changed it, written back from previous.*, which goes, as does set_by. False when no
@@ -11202,9 +11236,12 @@ bool Runtime::Impl::emit_look_ask() {
                            c[2]);
   };
   if (look.show == MainWindowShow::Image && !look.image_src.empty()) {
-    kids.push_back(image_widget(std::string(), look.image_src, 160.0));
+    Widget p = image_widget(std::string(), look.image_src, 160.0);
+    p.media_auth = look.image_auth; // SH18b 9.2: a private file, with the user's sign-in
+    kids.push_back(std::move(p));
   } else if (look.show == MainWindowShow::Video && !look.video_src.empty()) {
     Widget v = image_widget(std::string(), look.video_src, 160.0);
+    v.media_auth = look.video_auth;
     v.kind = Kind::Video; // its first frame: not playing, no sound, no controls
     v.controls = false;
     v.autoplay = false;
@@ -12410,6 +12447,22 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
     main_window_status(std::string(), std::string());
     return std::string();
   }
+  // ARIADNE_SHELL_SH18b.md 9.2 a private file: fetched with credential `auth`, only to an origin it
+  // is bound to, so never as the user's typed link. Until the shell holds it (a browser after a
+  // reload, before the user signs in again) nothing is fetched: the colour shows, and the page says
+  // why.
+  const std::string &auth = as_video ? mw.video_auth : mw.image_auth;
+  if (!auth.empty()) {
+    user_link = false;
+    if (const std::optional<cvc::net::Origin> origin = cvc::net::parse_origin(ref)) {
+      const std::optional<NetAccess> access = net_host_access(app, prefix);
+      if (!access || !access->credentials || !access->credentials->has(auth, *origin)) {
+        main_window_status("failed", "it needs your sign-in to " + origin->host + " (credential '" +
+                                         auth + "'): the colour shows until you sign in");
+        return std::string();
+      }
+    }
+  }
   if (as_video || media::is_video_uri(ref)) {
     // A player of its own, as a video background:'s (§5.13): silent and looping unless the leaves
     // say otherwise, its frames at their own shape (the backend fits them), as wide as a display.
@@ -12417,13 +12470,16 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
     ps.uri = ref;
     ps.scope = prefix; // fetched as the document's principal (ARIADNE_SHELL.md 4.12)
     ps.user_link = user_link;
+    ps.auth = auth;
     ps.video = true;
     ps.frame_w = 1920;
     ps.frame_h = 1080;
     ps.loop = as_video ? mw.video_loop : true;
     ps.muted = as_video ? mw.video_muted : true;
     ps.audio = !ps.muted;
-    PlayerSlot &p = player_slot(std::string("main_window#") + (user_link ? "user#" : "") + ref, ps);
+    PlayerSlot &p = player_slot(std::string("main_window#") + (user_link ? "user#" : "") +
+                                    (auth.empty() ? std::string() : auth + "#") + ref,
+                                ps);
     // It has no controls, so it plays whenever it is shown: once its player is ready, and again
     // when it is back (players_end_walk paused it while it was not drawn, as while another kind
     // was chosen or an application had the main window).
@@ -12451,6 +12507,7 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
     rq.uri = ref;
     rq.scope = prefix;
     rq.user_link = user_link;
+    rq.auth = auth;
     rq.w = std::max(1, image_cache().limits().max_image_px);
     rq.h = 0;
     const media::ImageView v = image_cache().image(rq);
@@ -12751,6 +12808,13 @@ void Runtime::Impl::user_wrote(const std::string &path) {
       path.compare(0, look_key_.size() + sep.size(), look_key_ + sep) != 0 ||
       !look_leaf(path.substr(look_key_.size() + sep.size())))
     return;
+  const std::string leaf = path.substr(look_key_.size() + sep.size());
+  // ARIADNE_SHELL_SH18b.md 9.2 a source the user types goes without the credential an
+  // application's came with (the user's typed link is fetched with none).
+  if (leaf == "image.src" || leaf == "video.src")
+    if (cvc::state *n =
+            cvc::state::instance(app).findDescendant(look_key_ + sep + leaf.substr(0, 5)))
+      n->removeChild("auth");
   if (read_string(app, look_key_ + sep + "set_by").empty())
     return;
   std::lock_guard<std::mutex> lock(view_gate_->m);

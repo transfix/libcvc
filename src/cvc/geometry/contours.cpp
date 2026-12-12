@@ -270,6 +270,12 @@ contour_stack contour_file_io::read(app &, const std::string &filename,
   throw contour_file_error(id() + ": can't read '" + filename + "'");
 }
 
+contour_stack contour_file_io::read_from_memory(app &, const contour_files_in_memory &,
+                                                const std::string &main,
+                                                const contour_read_params &) const {
+  throw contour_file_error(id() + ": can't read '" + main + "' from memory");
+}
+
 void contour_file_io::write(app &, const contour_stack &, const std::string &filename) const {
   throw contour_file_error(id() + ": can't write '" + filename + "'");
 }
@@ -297,19 +303,25 @@ std::vector<std::string> contour_write_extensions(app &ctx) {
   return extensions_where(ctx, &contour_file_io::can_write);
 }
 
-contour_stack read_contours(app &ctx, const std::string &filename, const contour_read_params &p) {
+namespace {
+// The stack in `filename` (a file, or with `files`, a file in memory), by the first of the app's
+// handlers for its extension that reads it and succeeds, then what `p` selects.
+contour_stack read_stack(app &ctx, const std::string &filename,
+                         const contour_files_in_memory *files, const contour_read_params &p) {
+  const std::string fn = files ? "read_contours_from_memory" : "read_contours";
   const std::vector<std::string> bad = params_validate(p);
   if (!bad.empty())
-    throw std::invalid_argument("read_contours: " + join(bad, "; "));
+    throw std::invalid_argument(fn + ": " + join(bad, "; "));
   const std::string ext = contour_formats::extension_of(filename);
   std::vector<std::string> errors;
   bool any = false;
   for (const auto &h : contour_handlers(ctx).for_extension(ext)) {
-    if (!h->can_read())
+    if (!h->can_read() || (files && !h->can_read_from_memory()))
       continue;
     any = true;
     try {
-      contour_stack s = h->read(ctx, filename, p);
+      contour_stack s =
+          files ? h->read_from_memory(ctx, *files, filename, p) : h->read(ctx, filename, p);
       select(s, p);
       return s;
     } catch (const std::exception &e) {
@@ -317,9 +329,27 @@ contour_stack read_contours(app &ctx, const std::string &filename, const contour
     }
   }
   if (!any)
-    throw contour_file_error("read_contours: '" + filename + "': no reader for '" + ext +
-                             "' (this app reads " + join(contour_read_extensions(ctx), ", ") + ")");
+    throw contour_file_error(fn + ": '" + filename + "': no reader for '" + ext +
+                             (files ? "' that reads from memory" : "'") + " (this app reads " +
+                             join(contour_read_extensions(ctx), ", ") + ")");
   throw contour_file_error(errors.size() == 1 ? errors.front() : join(errors, "; "));
+}
+} // namespace
+
+contour_stack read_contours(app &ctx, const std::string &filename, const contour_read_params &p) {
+  return read_stack(ctx, filename, nullptr, p);
+}
+
+contour_stack read_contours_from_memory(app &ctx, const contour_files_in_memory &files,
+                                        const std::string &main, const contour_read_params &p) {
+  return read_stack(ctx, main, &files, p);
+}
+
+bool can_read_contours_from_memory(app &ctx, const std::string &main) {
+  for (const auto &h : contour_handlers(ctx).for_extension(contour_formats::extension_of(main)))
+    if (h->can_read() && h->can_read_from_memory())
+      return true;
+  return false;
 }
 
 void write_contours(app &ctx, const contour_stack &s, const std::string &filename) {

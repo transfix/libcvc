@@ -18,6 +18,7 @@
 #include <cvc/core/namespace.h>
 #include <cvc/state/pose_snapshot.h>
 #include <cvc/state/relay_streams.h>
+#include <cvc/state/state_call_gate.h>
 #include <cvc/state/state_change_journal.h>
 #include <cvc/state/state_inbound_gate.h>
 #include <cvc/state/state_link_stats.h>
@@ -381,6 +382,16 @@ public:
     (void)principal;
     return 0;
   }
+  // -------- Call connections (state_call_gate.h, docs/roadmap/ARIADNE_CALLS.md §2, CR1) --------
+  //
+  // With a call gate, a connection this relay ACCEPTS whose bearer is a call token
+  // (kCallBearerPrefix) is a call connection, admitted by the gate in its three steps
+  // (state_call_gate.h) instead of by the room token or the authenticator, which never see it.
+  // Every other connection it accepts reads nothing of the call rooms. Set before start();
+  // nullptr (the default) takes no call connection, and the transport behaves as without one.
+  // Default: not supported (ignored).
+  virtual void set_call_gate(std::shared_ptr<state_call_gate> gate) { (void)gate; }
+
   // What a peer whose read scope goes from `before` to `after` (nullptr: every path) must be told
   // about `tree`, one shard's snapshot: the roots of the subtrees it could read and no longer can,
   // leaving out a node with something below it that `after` delivers (`retract`, sorted), and the
