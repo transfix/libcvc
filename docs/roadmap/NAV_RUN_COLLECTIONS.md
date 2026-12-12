@@ -1,6 +1,7 @@
 # Run collections: many training and evaluation runs, read by world (RC1–RC5), and shared world families (WF1–WF3)
 
-Status: design, revision 1 (2026-12-11). Nothing here is built. It builds on
+Status: design, revision 1 (2026-12-11). RC1 is built (transfix/libcvc#1829, merged 2026-12-11). Q7 is answered
+(2026-12-12: `table:` columns from state); the other questions are open. It builds on
 [`WORLD_IDENTITY.md`](WORLD_IDENTITY.md) (WI1–WI5, built: a world's spec, id and digest; families, splits and sealed
 sets; `coef_trainer` on a world list) and on the nav lab ([`../NAV_LAB.md`](../NAV_LAB.md),
 [`../NAV_SCRUB.md`](../NAV_SCRUB.md): arms, the run log, replay, the scrubber).
@@ -180,7 +181,7 @@ from one collection to the next. RC2 adds, generically, **columns from state**: 
 `<key>.<j>.{label, width, sort}` and `cells: {bind: <key>}` draws row `i`, column `j` as the text at
 `<key>.<i>.<j>`, so any document can show a table whose columns it learns at run time. The fallback, if that is not
 wanted, is fixed slots (world, family, member, role, policy and six chosen columns whose names show above the table),
-which loses real column headers (Q7).
+which loses real column headers (Q7; the owner chose columns from state, 2026-12-12).
 
 **Open a run.** Activating a row (`on_activate`) opens it on the document's one world:
 - an episode with a `log` → `replay_view` on that log; the transport, Stats and Ledger are the nav lab's own;
@@ -299,4 +300,4 @@ start once RC1's format is merged, before the component exists.
 | Q4 | Splits with the family in libcvc, or with each program? | with each program; libcvc documents the convention | a split is a campaign's choice, and its sealed manifest lives outside any repository that trains on it |
 | Q5 | New generator parameters: keep every existing id, or bump the version? | keep every id: a later parameter is written only when not its default | every recorded campaign names its worlds by id |
 | Q6 | The interval's defaults | world-cluster bootstrap, 2,000 resamples, percentile; per-bin intervals shown unadjusted, with Holm-adjusted p-values and Bonferroni-wide intervals beside them | aggregates by terrain are many tests at once |
-| Q7 | The Runs table's columns | `table:` gains columns from state (`columns: {bind}`, `cells: {bind}`), a generic widget addition | the alternative, fixed slots, loses real column headers |
+| Q7 | The Runs table's columns | **Answered 2026-12-12: columns from state.** `table:` gains `columns: {bind}` and `cells: {bind}`, a generic widget addition | the alternative, fixed slots, loses real column headers |
