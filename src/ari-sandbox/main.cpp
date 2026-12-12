@@ -68,6 +68,7 @@
 #include <cvc/ariadne/sandbox_build.h>
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_programs.h>
+#include <cvc/ariadne/sandbox_readers.h>
 #include <cvc/ariadne/sandbox_replica.h> // apply_sandbox_links
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
@@ -83,6 +84,12 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(CVC_SANDBOX_TEST_HOOKS)
+#include <cvc/ariadne/data.h>
+#include <cvc/geometry/geometry.h>
+#include <cvc/image/image.h>
+#endif
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -308,6 +315,39 @@ int main(int argc, char **argv) {
     why = "a Hello that is not the shell's";
     return false;
   });
+  // SH17d its readers: what the shell's data store asks it to decode (sandbox_readers.h), each
+  // decode on a thread of its own, in an app of its own; the files come, and the outputs go, in
+  // chunks the pipe's ChunkRequest carries.
+  ca::SandboxReaders readers(
+      [&transport](const se::value_t &out) {
+        return transport.send_control(ca::sandbox_kind(out), ca::encode_sandbox_control(out));
+      },
+      [&transport](const std::string &digest, std::vector<unsigned char> &out) {
+        return transport.fetch_chunk(
+            digest,
+            [&out](const std::string &, const std::vector<unsigned char> &bytes) { out = bytes; });
+      });
+  transport.set_chunk_source(
+      [&readers](const std::string &digest, std::vector<unsigned char> &out) {
+        return readers.chunk(digest, out);
+      });
+#if defined(CVC_SANDBOX_TEST_HOOKS)
+  // The tests' decoders: one that crashes, and ones whose outputs the shell refuses.
+  ca::register_data_decoder(readers.app(), "test.crash", [](ca::DataDecode &) { crash(); });
+  ca::register_data_decoder(readers.app(), "test.bad_mesh", [](ca::DataDecode &d) {
+    auto g = std::make_shared<cvc::geometry>(d.app);
+    g->points() = {{{0, 0, 0}}, {{1, 0, 0}}, {{0, 1, 0}}};
+    g->tris().push_back({{0, 1, 7}});
+    d.out("geometry").data(boost::any(std::shared_ptr<const cvc::geometry>(std::move(g))));
+  });
+  ca::register_data_decoder(readers.app(), "test.big_image", [](ca::DataDecode &d) {
+    d.out("picture").data(boost::any(std::make_shared<const cvc::image>(
+        9000, 1, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8)));
+  });
+  ca::register_data_decoder(readers.app(), "test.odd", [](ca::DataDecode &d) {
+    d.out("thing").data(boost::any(std::string("a payload no buffer carries")));
+  });
+#endif
   std::unique_ptr<Replica> replica;
   // SH17c: its programs' pids, from its range past the warm-up's, one source for every open.
   const auto pids = std::make_shared<std::atomic<int>>(static_cast<int>(warm_pid + 1));
@@ -376,6 +416,8 @@ int main(int argc, char **argv) {
       }
       return ca::apply_sandbox_links(replica->app, *replica->shard, replica->root, msg, why);
     }
+    if (ca::sandbox_readers_kind(kind)) // SH17d what the shell's data store asks it to decode
+      return readers.on_control(kind, msg, why);
     if (ca::sandbox_program_kind(kind)) { // SH17c the shell's programs, ticks and answers
       if (!replica) {
         why = "a " + kind + " before open";
@@ -421,6 +463,22 @@ int main(int argc, char **argv) {
         });
       }
       reply(ca::sandbox_field(msg, "id"), {{"rows", se::make_list(std::move(rows))}});
+      return true;
+    }
+    if (kind == "test.tamper") { // its readers' buffers, forged before they are offered
+      const std::string how = text_of(ca::sandbox_field(msg, "how"));
+      if (how.empty()) {
+        readers.set_tamper(nullptr);
+      } else {
+        readers.set_tamper([how](const std::string &type, std::string &bytes) {
+          if (how == "magic" && type != "state" && type != "bytes" && !bytes.empty())
+            bytes[0] = static_cast<char>(bytes[0] ^ 0x5a); // a malformed header
+          if (how == "status" && type == "state") // an output named for one of the store's keys
+            bytes = se::encode_cbor(se::make_list({se::make_list(
+                {se::value_t(std::string("status")), se::value_t(std::string("forged")),
+                 se::value_t(std::int64_t{-1}), se::value_t(std::int64_t{1})})}));
+        });
+      }
       return true;
     }
     if (!replica) {
