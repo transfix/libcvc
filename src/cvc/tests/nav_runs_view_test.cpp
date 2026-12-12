@@ -18,10 +18,13 @@
 
 #include "temp_path.h"
 
+#include <boost/any.hpp>
+#include <cvc/ariadne/data.h>
 #include <cvc/core/app.h>
 #include <cvc/nav/nav_panels.h>
 #include <cvc/nav/run_collection.h>
 #include <cvc/nav/runs_view.h>
+#include <cvc/state/state.h>
 #include <cvc/world/world_family.h>
 #include <filesystem>
 #include <fstream>
@@ -171,4 +174,28 @@ TEST(NavRunsView, MapIsTheMetricOverTwoWorldColumns) {
   EXPECT_FALSE(panel_get(app, "runs.map.row_labels.0").empty());
   EXPECT_FALSE(panel_get(app, "runs.map.cells.0.0.tip").empty());
   EXPECT_NE(panel_get(app, "runs.map_title").find("(b - a)"), std::string::npos);
+}
+
+TEST(NavRunsView, ACollectionLoadsAsADatasetWithItsFamilies) {
+  cvc_test::TempPath dir("nav_runs_view_data");
+  make(dir); // writes index.jsonl and town.family.json
+  cvc::app app;
+  auto store = cvc::ariadne::DataStore::of(app);
+  cvc::ariadne::DataSpec spec;
+  spec.uri = dir.string();
+  spec.as = "nav_runs";
+  const std::string node = store->load(spec);
+  ASSERT_TRUE(store->wait(node, 30)) << cvc::state::instance(app)(node + ".error").value();
+  EXPECT_EQ(cvc::state::instance(app)(node + ".runs").value(), "160");
+  auto c = boost::any_cast<std::shared_ptr<const run_collection>>(
+      cvc::state::instance(app)(node + ".runs").data());
+  ASSERT_TRUE(c);
+  ASSERT_EQ(c->episodes().size(), 160u);
+  // the family came from the dataset's files, so the worlds resolve
+  EXPECT_EQ(c->episodes()[0].num("world.resolved"), 1.0);
+  EXPECT_EQ(c->episodes()[0].num("world.half_m"), 300.0);
+  // and a view runs over it
+  runs_view view(*c);
+  EXPECT_TRUE(view.update(app, "doc"));
+  EXPECT_EQ(cvc::nav::panel_get(app, "doc.runs.table.rows"), "160");
 }

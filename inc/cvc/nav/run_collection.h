@@ -52,6 +52,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cvc/world/world_family.h>
+#include <functional>
 #include <limits>
 #include <map>
 #include <string>
@@ -102,6 +103,11 @@ public:
   // One index's text; its relative paths resolve against `base` (a directory, or "").
   // `source` names it in the rows' `source` column and in notes.
   void add_index(const std::string &text, const std::string &base, const std::string &source);
+  // The same, reading the files it names (its families and spec registry) through `read`: a path
+  // (base joined with the index's relative path, '/'-separated) to the file's text, throwing when
+  // there is none. A data decoder reads them from its dataset's files this way.
+  void add_index(const std::string &text, const std::string &base, const std::string &source,
+                 const std::function<std::string(const std::string &)> &read);
   // A cvc.world_family/1 file's text: its members resolve.
   void add_family(const std::string &family_json);
   // world_registry lines ({"id": ..., "spec": {...}} or a bare spec per line): those ids resolve.

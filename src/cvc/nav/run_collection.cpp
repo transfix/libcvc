@@ -810,6 +810,12 @@ void run_collection::add_specs(const std::string &registry_jsonl) {
 
 void run_collection::add_index(const std::string &text, const std::string &base,
                                const std::string &source) {
+  add_index(text, base, source, [](const std::string &path) { return read_text(path); });
+}
+
+void run_collection::add_index(const std::string &text, const std::string &base,
+                               const std::string &source,
+                               const std::function<std::string(const std::string &)> &read) {
   const auto lines = lines_of(text);
   if (lines.empty())
     return;
@@ -850,7 +856,7 @@ void run_collection::add_index(const std::string &text, const std::string &base,
         }
         const std::string path = resolve_path(base, f.s);
         try {
-          world::world_family fam = world::world_family::from_json(read_text(path));
+          world::world_family fam = world::world_family::from_json(read(path));
           const std::string id = fam.id();
           families_.emplace(id, std::move(fam));
         } catch (const std::exception &e) {
@@ -859,7 +865,7 @@ void run_collection::add_index(const std::string &text, const std::string &base,
       }
     if (const tj::value *specs = w->get("specs"); specs && specs->is_string()) {
       try {
-        add_specs(read_text(resolve_path(base, specs->s)));
+        add_specs(read(resolve_path(base, specs->s)));
       } catch (const std::exception &e) {
         notes_.push_back(source + ": specs " + specs->s + ": " + e.what());
       }
