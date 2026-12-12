@@ -1,14 +1,15 @@
 # Call rooms and end-to-end encrypted call media (CR1 to CR4)
 
-Status: AGREED (Joe, 2026-12-09). CR1 is built (transfix/libcvc#1805, merged 2026-12-11; §2.6).
-CR2's run-time links (§3.1) are in review in #1807; CR2's media, CR3 and CR4 are not started. Asked
-for by sublevels' D21 (cy-pca/sublevels docs/CALLS.md §5.2, §5.3, §9 C2): private audio and video
-calls of up to 8 people, in nicotina alone or in a sublevels hub. TX.WTF rings the call and signs a
-call token for each member who accepts. An arisrv relay admits each token's holder into a call room,
-routes media among that room's members only, and never sees the media, which is end-to-end
-encrypted. The TX.WTF half is cy-pca/txwtf docs/roadmap/CALLS_AND_GUESTS.md. The named sections
-below are the parts of libcvc this builds on, as they stand on master 87b564733, with X8b and X9a
-(transfix/libcvc#1796, #1798) taken as merged.
+Status: AGREED (Joe, 2026-12-09). CR1 is built (transfix/libcvc#1805, merged 2026-12-11; §2.6), and
+so are CR2's run-time links and room verbs (CR2a: transfix/libcvc#1807, merged 2026-12-12; §3.1).
+CR2's media on a link (CR2b) is being built; CR3 and CR4 are not started. Asked for by sublevels'
+D21 (cy-pca/sublevels docs/CALLS.md §5.2, §5.3, §9 C2): private audio and video calls of up to 8
+people, in nicotina alone or in a sublevels hub. TX.WTF rings the call and signs a call token for
+each member who accepts. An arisrv relay admits each token's holder into a call room, routes media
+among that room's members only, and never sees the media, which is end-to-end encrypted. The TX.WTF
+half is cy-pca/txwtf docs/roadmap/CALLS_AND_GUESTS.md. The named sections below are the parts of
+libcvc this builds on, as they stand on master 87b564733, with X8b and X9a (transfix/libcvc#1796,
+#1798) taken as merged.
 
 ## 0. What is asked
 
@@ -264,6 +265,36 @@ itself. And a guest signs in to TX.WTF by signing a challenge with its device ke
 
 A sandboxed mounted app (file:, remote:) opens its own connection only, as #1715's rules say, and
 needs `relay-open` in its `requires:`.
+
+**As built (CR2a, transfix/libcvc#1807).** The verbs are in `cvc/ariadne/conference/relay_links.h`,
+attached with every `relay:` host (`attach_relay`), so ari, arigl and arigl-web have them. What this
+section left open, as CR2a settled it:
+
+- **`relay-open`'s OPTS** are `call` (a call token), `token` (a room token, not with `call`), `room`
+  and `name`. A call link's room is `call-<call>`, read from the token's unverified `call` claim; a
+  `room` that differs is an error. It returns a handle, `rl<n>`.
+- **A call link connects once.** Refused (the relay's `expired`, `full` or `refused`) or dropped, it
+  ends and doesn't dial again. `state_transport::refusal()` reads the reason from a WebSocket's 401
+  body or close reason, or from a gRPC status. A room-token link dials again, as a `relay:` block
+  does.
+- **Its status** is at `<scope>.relays.<h>`. `state` is `connecting`, `joined` (for a call link,
+  once the relay has written the member's `presence.joined`), `ended` or `closed`. `error` is the
+  refusal, or why it is waiting. `pid` and `room` are the link's.
+- **Links belong to their opener.** A handle works only in the document or mounted application that
+  opened it, and its links close when that document loads again or the application closes.
+  `relay-close` doesn't wait for a dial in progress.
+- **More than one relay in an app:** each link's session sends only its own participant's writes,
+  and takes only its own room. Once a link is open, the document's `relay:` link does the same.
+- **A sandboxed application** (`file:`, `remote:`) may `relay-open` only where its own network
+  reaches (its `net.origin` grants). It never gets `relay-device-key` or `device-sign-challenge`:
+  the device's keys are the host's. An argument with a NUL in it is refused.
+- **`device-sign-challenge`** signs CHALLENGE as the text TX.WTF returned (its base64url, not the
+  bytes it decodes to), as cy-pca/txwtf#61 does. `call_rooms_test` pins the signed bytes to
+  TX.WTF's vector, and checks that TX.WTF's key and signature verify over them.
+- **The room and chat verbs** take a link's handle as ROOM, and on a `relay:` document its room's
+  name. On a call link, `room-join` writes no presence. Chat on a room's name is read-only: posting
+  takes `room-join`.
+- In arigl's conference mode a document has no `relay-open`; CR2b adds it there.
 
 ### 3.2 Media on a link
 
