@@ -18,7 +18,7 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/conference/room_avatar.h>
-#include <cvc/ariadne/conference/room_calls.h>  // GB5: a joined lab's room_call_client
+#include <cvc/ariadne/conference/room_calls.h> // GB5: a joined lab's room_call_client
 #include <cvc/ariadne/conference/room_entities.h>
 #include <cvc/ariadne/conference/room_intrinsics.h>
 #include <cvc/ariadne/conference/room_rules.h> // write_room_rules

@@ -102,9 +102,19 @@ fi
 
 # MuJoCo (the recipe's linux runtime dependency): cvc::physics::mujoco_robot and humanoid@1's G1.
 # On whenever the deps prefix has it, since CVC_WITH_MUJOCO fails a configure that asks for it
-# without the package.
+# without the package. Its tests need the Menagerie's robots (mujoco-menagerie, data the recipe
+# does not depend on), so a build with tests on and no Menagerie in the prefix leaves it off, as
+# the recipe CI's Debug lane does; the Release lane installs the Menagerie and tests it.
 if [[ -n "${CVC_DEPS_PREFIX:-}" && -d "$CVC_DEPS_PREFIX/lib/cmake/mujoco" ]]; then
-  CMAKE_ARGS+=("-DCVC_WITH_MUJOCO=ON")
+  case "$(printf %s "${CVC_BUILD_TESTS:-OFF}" | tr "[:upper:]" "[:lower:]")" in
+    on|1|true|yes) _cvc_tests=1 ;;
+    *) _cvc_tests=0 ;;
+  esac
+  if [[ $_cvc_tests == 1 && ! -f "$CVC_DEPS_PREFIX/share/mujoco-menagerie/unitree_go2/scene.xml" ]]; then
+    echo "libcvc: MuJoCo left off: tests are on and the prefix has no mujoco-menagerie" >&2
+  else
+    CMAKE_ARGS+=("-DCVC_WITH_MUJOCO=ON")
+  fi
 fi
 
 # macOS: nothing from Homebrew. GitHub's macOS images ship it (/usr/local on Intel, /opt/homebrew
