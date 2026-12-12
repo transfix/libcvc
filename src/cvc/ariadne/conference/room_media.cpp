@@ -129,6 +129,50 @@ void media_output::close() {
     _device.close();
 }
 
+std::uint64_t media_output::add_tick(tick_fn fn) {
+  std::lock_guard<std::mutex> lk(_tick_mu);
+  const std::uint64_t id = _next_tick++;
+  _ticks.emplace_back(id, std::move(fn));
+  return id;
+}
+
+void media_output::remove_tick(std::uint64_t id) {
+  std::lock_guard<std::mutex> lk(_tick_mu);
+  for (auto it = _ticks.begin(); it != _ticks.end(); ++it)
+    if (it->first == id) {
+      _ticks.erase(it);
+      return;
+    }
+}
+
+std::size_t media_output::ticks() const {
+  std::lock_guard<std::mutex> lk(_tick_mu);
+  return _ticks.size();
+}
+
+void media_output::tick() {
+  if (_in_frame)
+    return;
+  std::vector<std::uint64_t> ids;
+  {
+    std::lock_guard<std::mutex> lk(_tick_mu);
+    for (const auto &t : _ticks)
+      ids.push_back(t.first);
+  }
+  // Each by its id, so a step that one before it removed (its link closed) is not run.
+  for (const std::uint64_t id : ids) {
+    tick_fn fn;
+    {
+      std::lock_guard<std::mutex> lk(_tick_mu);
+      for (const auto &t : _ticks)
+        if (t.first == id)
+          fn = t.second;
+    }
+    if (fn)
+      fn();
+  }
+}
+
 namespace {
 // The app's installed output (media_output::install / for_app).
 struct installed_output {
@@ -187,11 +231,14 @@ struct room_media_client::impl {
     bool ring = false;
     std::string token;
     std::shared_ptr<sx::subscription> sub;
+    sx::stream_channel *bound = nullptr; // the channel SUB was made against
     std::int64_t last_seq = -1;
+    std::string refused; // the token whose stream took no more subscribers (said once)
   };
   // pub_mu covers pubs: publish() is a document verb's (any thread), forward() the frame's.
   std::mutex pub_mu;
-  publisher pubs[2] = {{"camera", false, {}, {}, -1}, {"mic", true, {}, {}, -1}};
+  publisher pubs[2] = {{"camera", false, {}, {}, nullptr, -1, {}},
+                       {"mic", true, {}, {}, nullptr, -1, {}}};
   publisher *pub(const std::string &kind) {
     for (publisher &p : pubs)
       if (p.kind == kind)
@@ -274,6 +321,7 @@ struct room_media_client::impl {
   std::unique_ptr<voice_monitor> monitor; // the jitter buffers' state, and their tuning
   double next_voice_log_s = 0.0;
   bool stopped = false;
+  std::uint64_t tick_id = 0; // its step on the output's clock (no audio threads), 0 for none
 
   impl(cvc::app &a, std::shared_ptr<media_output> o, options op)
       : app(a), out(std::move(o)), opt(std::move(op)) {}
@@ -283,6 +331,40 @@ struct room_media_client::impl {
   }
 
   // ── sending ──
+
+  // Give back P's subscriber slot: to its channel while its token still names it (a closed or
+  // reopened stream needs none). Under pub_mu.
+  void release(publisher &p) {
+    if (p.sub && p.bound && sx::stream_registry::for_app(app).lookup(p.token) == p.bound)
+      p.bound->unsubscribe(p.sub);
+    p.sub.reset();
+    p.bound = nullptr;
+    p.last_seq = -1;
+  }
+
+  // Subscribe P to its open stream CH; false (said once a token) when it takes no more
+  // subscribers, with the reason in WHY. Under pub_mu.
+  bool bind(publisher &p, sx::stream_channel &ch, std::string *why) {
+    p.sub =
+        ch.subscribe(p.ring ? sx::deliver_mode::ring : sx::deliver_mode::latest, p.ring ? 8 : 1);
+    if (p.sub) {
+      p.bound = &ch;
+      p.refused.clear();
+      if (p.ring && opt.audio_threads)
+        hand_mic(p.sub);
+      return true;
+    }
+    const std::string w = "stream " + p.token +
+                          " takes no more subscribers: open it with expected_subscribers for " +
+                          "each link and conference it is sent on" +
+                          (p.ring ? std::string(", and subscriber_depth 8") : std::string());
+    if (p.refused != p.token) // once a token: forward() retries it each frame
+      say(w.c_str());
+    p.refused = p.token;
+    if (why)
+      *why = w;
+    return false;
+  }
 
   void forward(double stamp, bool audio_only) {
     std::lock_guard<std::mutex> lk(pub_mu);
@@ -294,9 +376,8 @@ struct room_media_client::impl {
         continue;
       // The mic off the frame: bound here, drained by its sender (mic_send_loop).
       const bool sender = p.ring && opt.audio_threads;
-      if (p.sub && !reg.lookup(p.token)) { // its stream closed: bound afresh if it opens again
-        p.sub.reset();
-        p.last_seq = -1;
+      if (p.sub && reg.lookup(p.token) != p.bound) { // its stream closed: bound afresh if it opens
+        release(p);
         if (sender)
           hand_mic(nullptr);
         if (opt.link) { // a link's publishing stops with its capture
@@ -306,14 +387,8 @@ struct room_media_client::impl {
       }
       if (!p.sub) {
         sx::stream_channel *ch = reg.lookup(p.token);
-        if (!ch)
-          continue; // not open yet
-        p.sub = ch->subscribe(p.ring ? sx::deliver_mode::ring : sx::deliver_mode::latest,
-                              p.ring ? 8 : 1);
-        if (!p.sub)
-          continue;
-        if (sender)
-          hand_mic(p.sub);
+        if (!ch || !bind(p, *ch, nullptr))
+          continue; // not open yet, or full
       }
       if (sender)
         continue;
@@ -778,6 +853,10 @@ room_media_client::room_media_client(cvc::app &app, std::shared_ptr<media_output
   if (_impl->opt.audio_threads) {
     _impl->mic_run = true;
     _impl->mic_sender = std::thread([i = _impl.get()] { i->mic_send_loop(); });
+  } else {
+    // The audio on the page's thread: the host's one clock steps it between frames
+    // (media_output::tick), as each of the page's worklet messages comes, hidden or not.
+    _impl->tick_id = _impl->out->add_tick([this] { audio_tick(); });
   }
 }
 
@@ -805,19 +884,35 @@ void room_media_client::on_frame(const cvc::media_frame &m) {
   _impl->inbox.push_back(m);
 }
 
-void room_media_client::publish(const std::string &kind, const std::string &token) {
+bool room_media_client::publish(const std::string &kind, const std::string &token,
+                                std::string *why) {
   std::lock_guard<std::mutex> lk(_impl->pub_mu);
   impl::publisher *p = _impl->pub(kind);
-  if (!p || token == p->token)
-    return;
-  p->token = token; // the document (re)opened the stream: bind afresh
-  p->sub.reset();
-  p->last_seq = -1;
+  if (!p) {
+    if (why)
+      *why = "a stream is sent as camera or mic";
+    return false;
+  }
+  if (token == p->token) // (a refused token was cleared, so it is tried again)
+    return true;
+  // A new token (the document opened the stream again): bound afresh.
   if (p->ring && _impl->opt.audio_threads)
     _impl->hand_mic(nullptr);
+  _impl->release(*p);
+  p->token = token;
   if (p->kind == "camera")
     _impl->camera_gone = false;
+  // Bound now where the stream is open, so the document learns at once when it is full; else on a
+  // later forward().
+  bool ok = true;
+  if (!token.empty())
+    if (sx::stream_channel *ch = sx::stream_registry::for_app(_impl->app).lookup(token))
+      if (!_impl->bind(*p, *ch, why)) {
+        p->token.clear(); // nothing is sent
+        ok = false;
+      }
   _impl->show_published(*p);
+  return ok;
 }
 
 void room_media_client::set_camera_off(bool off) { _impl->camera_off = off; }
@@ -896,12 +991,16 @@ void room_media_client::stop() {
   if (i.stopped)
     return;
   i.stopped = true;
+  if (i.tick_id) { // the clock steps it no more
+    i.out->remove_tick(i.tick_id);
+    i.tick_id = 0;
+  }
   i.taking = false;    // the relay's frames from here on are dropped
   i.stop_mic_sender(); // it sends through the link: joined before the link goes
   {
     std::lock_guard<std::mutex> lk(i.pub_mu);
     for (impl::publisher &p : i.pubs)
-      p.sub.reset();
+      i.release(p); // its slots go back: a link opened again on the same capture takes them
   }
   detach();
   if (i.opt.link) { // its voices leave the mix, and its state goes

@@ -13,6 +13,8 @@
 #   --role nolink  captures the same without link:, so the link sends none of it (no publishing
 #                  without link:). Its stream_view on link "relay" takes in the link's media, and it
 #                  waits for the other's.
+#                  Before it sends, a mic stream opened with the defaults must be refused on
+#                  link "relay" (no room for the link's 8 chunks), with the reason.
 #   --none yes     (with send) the other is a nolink: for 300 ticks after it is found, nothing of
 #                  its camera or its voice may arrive.
 #   --role late    receiving is opt-in: beside an arigl conference user (which sends from the
@@ -61,8 +63,23 @@ functions: |
         (for ms (string.split (state-get key) ",") (if (not (= ms "0")) (set held #t) #f))
         #f)
     held)
+  ; A mic stream opened with the defaults (subscriber_depth 3) has no room for a link's sender,
+  ; which holds 8 chunks: the capture with link: "relay" answers ok #f, and why (CR2c).
+  (defun t-refused-mic ()
+    (set small (stream-open (dict "id" "mic_small" "codec" "f32" "rate" 48000 "ch" 1
+                                  "frames_per_chunk" 1024)))
+    (set r (stream-capture-audio (get-attr small "token")
+             (dict "rate" 48000 "ch" 1 "frames" 1024 "tone" (dict "hz" 440) "link" "relay")))
+    (if (or (get-attr r "ok")
+            (not (string.contains (str (get-attr r "error")) "takes no more subscribers")))
+        (begin
+          (t-say (str-concat "FAILED: a mic with no room for the link was not refused: "
+                             (str (get-attr r "error"))))
+          (quit 1))
+        (t-say "a mic with no room for the link is refused")))
   ; A tone mic and a synthetic camera, sent on link "relay" when LINK (else captured only).
   (defun t-open-media (link)
+    (if link (t-refused-mic) #f)
     (set mic (stream-open (dict "id" "mic" "codec" "f32" "rate" 48000 "ch" 1
                                 "frames_per_chunk" 1024 "subscriber_depth" 8
                                 "expected_subscribers" 2)))

@@ -1662,12 +1662,13 @@ jobs:
   # the page's cvc-image-worker.js, turned by EXIF there, and by stb on a page without it
   # (arigl_web_pictures.mjs). Two mounted applications with
   # relays must each join, mirror and call through their own connection (transfix/libcvc#1683),
-  # against the catalog's arisrv. xterm.js for ari's page
-  # comes from the prefix's xterm-js packages when installed, else the pinned npm download. Only
-  # when the pages, their document loader, the clipboard, the overlay's keys, the recipe, how a
-  # viewport widget's view draws (it draws into a WebGL2 framebuffer of its own: the
-  # orthoslicer's and volume_grid's slice views) or this file changed: it builds libcvc and
-  # cvcGL for wasm.
+  # against the catalog's arisrv. Two relay: documents must send the page's mic and camera on
+  # their link, and the voice be heard with either tab hidden (arigl_web_links.mjs, CR2c).
+  # xterm.js for ari's page comes from the prefix's xterm-js packages when installed, else the
+  # pinned npm download. Only when the pages, their document loader, the clipboard, the overlay's
+  # keys, the recipe, how a viewport widget's view draws (it draws into a WebGL2 framebuffer of its
+  # own: the orthoslicer's and volume_grid's slice views), the media on a link or this file
+  # changed: it builds libcvc and cvcGL for wasm.
   arigl-web:
     name: arigl-web shell + ari page (wasm, headless Chrome)
     runs-on: ubuntu-24.04
@@ -1707,6 +1708,12 @@ jobs:
                    inc/cvc/ariadne/conference/relay_session.h \
                    src/cvc/ariadne/conference/relay_session.cpp \
                    inc/cvc/ariadne/conference/room_calls.h src/cvc/ariadne/conference/room_calls.cpp \
+                   inc/cvc/ariadne/conference/room_media.h src/cvc/ariadne/conference/room_media.cpp \
+                   inc/cvc/ariadne/conference/relay_links.h \
+                   src/cvc/ariadne/conference/relay_links.cpp inc/cvc/media/web_audio.h \
+                   src/cvcMedia/web src/cvcMedia/web_audio.cpp src/cvcGL/capture \
+                   src/cvcGL/ariadne/media_verbs.cpp src/cvcGL/ariadne/stream_view_widget.cpp \
+                   inc/cvc/ariadne/stream/stream_view.h src/cvc/ariadne/stream/stream_view.cpp \
                    src/arisrv/tests/mounted_apps_web.ari src/arisrv/tests/mounted_apps_server.ari \
                    src/arisrv/tests/mounted_apps \
                    src/cvc/tests/data/ariadne_docset src/cvcGL/wasm cvcpkg/recipes/arigl-web \
@@ -1777,8 +1784,9 @@ jobs:
             build-arigl-web/configure.log \
             || { echo "::error::ari's page did not take the Unicode 11 addon from the prefix's xterm-js-addon-unicode11"; exit 1; }
 
-      # A relay for the page's mounted applications' case (transfix/libcvc#1683): the published
-      # arisrv (a stock relay; any libcvc 4.x speaks the page's protocol), not built here.
+      # A relay for the page's mounted applications' case (transfix/libcvc#1683) and its media on a
+      # link (CR2c): the published arisrv (a stock relay; any libcvc 4.x speaks the page's
+      # protocol), not built here.
       - name: Install a relay (arisrv) from the catalog
         if: steps.paths.outputs.run == 'true'
         run: |
@@ -1827,6 +1835,17 @@ jobs:
           chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
           "$node" src/arigl/web/test/arigl_web_pictures.mjs --web stage-arigl-web/share/arigl-web \
             --chrome "$chrome"
+
+      # Media on a relay: link in the page (ARIADNE_CALLS.md §3.2, CR2c): two relay: documents send
+      # the browser's fake mic and camera with link: "relay" through the catalog's arisrv, and the
+      # voice must be heard 90% of the time with both tabs visible and with either hidden.
+      - name: Media on a relay link in headless Chrome, visible and hidden
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          chrome=$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)
+          "$node" src/arigl/web/test/arigl_web_links.mjs --web stage-arigl-web/share/arigl-web \
+            --arisrv "$RUNNER_TEMP/relay/bin/arisrv" --chrome "$chrome" --expect
 
       - name: Upload the arigl-web shell
         if: steps.paths.outputs.run == 'true'

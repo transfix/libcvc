@@ -11,7 +11,8 @@ on_tick: |
   (if (and (= (state-get "go") "1") (not (= (state-get "done") "1")))
     (begin
       (set mic (stream-open (dict "id" "mic" "codec" "f32" "rate" 48000 "ch" 1
-                                  "frames_per_chunk" 1024 "expected_subscribers" 2)))
+                                  "frames_per_chunk" 1024 "subscriber_depth" 8
+                                  "expected_subscribers" 2)))
       (set r (stream-capture-audio (get-attr mic "token")
                (dict "rate" 48000 "ch" 1 "frames" 1024 "tone" (dict "hz" 440) "link" "relay")))
       (state-set "relay_error" (str (get-attr r "error")))
