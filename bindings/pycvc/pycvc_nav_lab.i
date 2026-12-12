@@ -47,6 +47,47 @@ inline std::string text_of(PyObject *o, const char *what) {
   return PyUnicode_AsUTF8(o);
 }
 
+// The arms a list names: each a name, or a dict {name, uri, sha256, meta (a JSON object's text)}.
+inline std::vector<cvc::nav::arm> arms_of(PyObject *arms, const char *who) {
+  if (!arms || !PyList_Check(arms))
+    throw std::invalid_argument(std::string(who) + ": arms is a list");
+  std::vector<cvc::nav::arm> as;
+  for (Py_ssize_t j = 0; j < PyList_Size(arms); ++j) {
+    PyObject *a = PyList_GetItem(arms, j);
+    cvc::nav::arm x;
+    if (PyUnicode_Check(a)) {
+      x.name = PyUnicode_AsUTF8(a);
+    } else if (PyDict_Check(a)) {
+      x.name = text_of(PyDict_GetItemString(a, "name"), "an arm's name");
+      x.uri = text_of(PyDict_GetItemString(a, "uri"), "an arm's uri");
+      x.sha256 = text_of(PyDict_GetItemString(a, "sha256"), "an arm's sha256");
+      const std::string m = text_of(PyDict_GetItemString(a, "meta"), "meta");
+      x.meta = m.empty() ? "{}" : m;
+    } else {
+      throw std::invalid_argument(std::string(who) + ": an arm is a name or a dict");
+    }
+    as.push_back(std::move(x));
+  }
+  return as;
+}
+
+inline cvc::nav::arms_options arms_options_of(unsigned seed, const std::string &scene,
+                                              const std::string &plant, const std::string &world,
+                                              const std::string &settings,
+                                              const std::string &meta, const std::string &log_path,
+                                              double clear_safety_m) {
+  cvc::nav::arms_options o;
+  o.seed = seed;
+  o.scene = scene;
+  o.plant = plant;
+  o.world = world;
+  o.settings = settings;
+  o.meta = meta;
+  o.log_path = log_path;
+  o.stats.clear_safety_m = clear_safety_m;
+  return o;
+}
+
 inline PyObject *doubles(const std::vector<double> &v, std::vector<npy_intp> dims) {
   PyObject *a = PyArray_SimpleNew(static_cast<int>(dims.size()), dims.data(), NPY_DOUBLE);
   if (!a)
@@ -242,37 +283,14 @@ PyObject *nav_arms_create(PyObject *worlds, PyObject *arms, unsigned seed = 0,
                           const std::string &world = "{}", const std::string &settings = "{}",
                           const std::string &meta = "{}", const std::string &log_path = "",
                           double clear_safety_m = 2.0) {
-  if (!PyList_Check(worlds) || !PyList_Check(arms))
-    throw std::invalid_argument("pycvc.nav_arms_create: worlds and arms are lists");
+  if (!PyList_Check(worlds))
+    throw std::invalid_argument("pycvc.nav_arms_create: worlds is a list");
   std::vector<cvc::nav::sim_world *> ws;
   for (Py_ssize_t j = 0; j < PyList_Size(worlds); ++j)
     ws.push_back(sim_world_from(PyList_GetItem(worlds, j)));
-  std::vector<cvc::nav::arm> as;
-  for (Py_ssize_t j = 0; j < PyList_Size(arms); ++j) {
-    PyObject *a = PyList_GetItem(arms, j);
-    cvc::nav::arm x;
-    if (PyUnicode_Check(a)) {
-      x.name = PyUnicode_AsUTF8(a);
-    } else if (PyDict_Check(a)) {
-      x.name = pycvc_nav_lab::text_of(PyDict_GetItemString(a, "name"), "an arm's name");
-      x.uri = pycvc_nav_lab::text_of(PyDict_GetItemString(a, "uri"), "an arm's uri");
-      x.sha256 = pycvc_nav_lab::text_of(PyDict_GetItemString(a, "sha256"), "an arm's sha256");
-      const std::string m = pycvc_nav_lab::text_of(PyDict_GetItemString(a, "meta"), "meta");
-      x.meta = m.empty() ? "{}" : m;
-    } else {
-      throw std::invalid_argument("pycvc.nav_arms_create: an arm is a name or a dict");
-    }
-    as.push_back(std::move(x));
-  }
-  cvc::nav::arms_options o;
-  o.seed = seed;
-  o.scene = scene;
-  o.plant = plant;
-  o.world = world;
-  o.settings = settings;
-  o.meta = meta;
-  o.log_path = log_path;
-  o.stats.clear_safety_m = clear_safety_m;
+  std::vector<cvc::nav::arm> as = pycvc_nav_lab::arms_of(arms, "pycvc.nav_arms_create");
+  cvc::nav::arms_options o = pycvc_nav_lab::arms_options_of(seed, scene, plant, world, settings,
+                                                            meta, log_path, clear_safety_m);
   auto *h = new pycvc_nav_lab::arms_handle();
   try {
     h->run = std::make_unique<cvc::nav::arms_run>(std::move(ws), std::move(as), std::move(o));

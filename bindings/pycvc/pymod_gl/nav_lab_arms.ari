@@ -1,20 +1,23 @@
 # nav_lab_arms.ari — several navigation policies side by side, live (python -m pycvc_gl.nav_lab
-# arms; docs/NAV_LAB.md). pycvc_gl/nav_lab.py builds one libcvc sim_world per arm on the plant
-# nav_plant.vehicle names, steps them tick for tick together (cvc::nav::arms_run), draws each arm's
-# ghost in its colour and writes the Stats and Ledger windows (libcvc's nav_lab_stats and nav_lab_ledger components)
-# from the run's log at its last tick.
+# arms; docs/NAV_LAB.md). pycvc_gl/nav_lab.py spawns each arm's cars into this document's world
+# on the plant nav_plant.vehicle names, a collision group per arm so the arms drive through one
+# another, and the world records every arm's navigator each tick it steps
+# (WorldEntities.begin_arms, cvc::nav::arms_run). Each arm's cars are boxes in its colour, with a
+# tag and a track; the Stats and Ledger windows (libcvc's nav_lab_stats and nav_lab_ledger) show
+# the run's log at its last tick.
 #
 # - Run: what runs, the camera, and the transport (libcvc's sim_transport: Paused, Speed, Step).
 # - Stats and Ledger: libcvc's nav_lab_stats and nav_lab_ledger windows; Retarget moves every
 #   arm's goals on one tick.
 # - Settings: the navigator's, the vehicle's and the plant's knobs (pycvc_gl.cars' cars_settings);
 #   nav_plant.vehicle switches the plant live in every arm.
-# The world: run.world (data: the data: block's city; generated: the world.* keys; flat), set on
-# the command line (--world, --uri, --set); the arms all run on the same one.
+# The world: run.world (data: the data: block's city, 600 m of it; generated: the world.* keys;
+# flat: a walled square), the scene's world: block's sources, set on the command line (--world,
+# --uri, --set); the arms all run on the same one.
 
 meta:
   name: nav lab — arms
-  min_libcvc: 3.7.13
+  min_libcvc: 4.0.16
 
 import:
   - cvc://components/sim_transport.ari
@@ -23,7 +26,21 @@ import:
   - cvc://cars_panels.ari
 
 requires:
+  - scene.physics                   # its world runs on every host, headless too
   - {name: chart, optional: true}   # the Stats and Ledger charts (libcvc 3.7.14)
+
+# The arms' cars: the world's own vehicles, drawn as boxes in each arm's colour (a spawn's color).
+world:
+  vehicles:
+    archetypes:
+      humvee:
+        vehicle: humvee
+        look: { box: true }
+        controllers: [nav@1, none]
+      roboracer:
+        vehicle: roboracer
+        look: { box: true }
+        controllers: [nav@1, none]
 
 data:
   city:
@@ -45,7 +62,6 @@ init: |
     (state-set "run.world" "data")
     (state-set "run.uri" "cvcpkg://cy-pca/scene-austin-south-small")
     (state-set "run.data_path" "share/cvc-scenes/austin_south")
-    (state-set "run.crop" "600")
     (state-set "world.seed" "7")
     (state-set "world.half" "400")
     (state-set "world.amp" "25")
@@ -103,6 +119,8 @@ windows:
 scene:
   chrome: false
   background: { top: [0.38, 0.54, 0.78], bottom: [0.78, 0.83, 0.88] }
+  physics: {}
+  world: { source: data, cell: 2 }      # run.world switches it (scene.world.source)
   shadows:
     enabled: true
     resolution: 4096
@@ -122,10 +140,47 @@ scene:
       environment: 0.5
       ambient: 0.32
   nodes:
+    # World: City (data). The data: block's city (or what Run's Load points data.city at): its
+    # terrain with the aerial image draped, and its buildings, 600 m of it.
     - node: city
+      world: data
       source: { data: city }
-      visible: { bind: view.city, default: false }
+      region: [-300, -300, 300, 300]
+      body: static
+    # World: Generated. libcvc's generator, from the world.* keys above.
     - node: gen
+      world: generated
       type: generated_world
       look: soft
-      visible: { bind: view.generated, default: false }
+      body: {}
+    # World: Flat. An open square 40 Humvee lengths across, walled at its edge.
+    - node: square
+      world: flat
+      source: { box: { size: [193.6, 193.6, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      material: { color: [0.45, 0.50, 0.40] }
+      body: static
+    - node: wall_s
+      world: flat
+      source: { box: { size: [193.6, 2.42, 5.8] } }
+      transform: { position: [0, -95.59, 2.9] }
+      material: { color: [0.80, 0.78, 0.74] }
+      body: static
+    - node: wall_n
+      world: flat
+      source: { box: { size: [193.6, 2.42, 5.8] } }
+      transform: { position: [0, 95.59, 2.9] }
+      material: { color: [0.80, 0.78, 0.74] }
+      body: static
+    - node: wall_w
+      world: flat
+      source: { box: { size: [2.42, 193.6, 5.8] } }
+      transform: { position: [-95.59, 0, 2.9] }
+      material: { color: [0.80, 0.78, 0.74] }
+      body: static
+    - node: wall_e
+      world: flat
+      source: { box: { size: [2.42, 193.6, 5.8] } }
+      transform: { position: [95.59, 0, 2.9] }
+      material: { color: [0.80, 0.78, 0.74] }
+      body: static

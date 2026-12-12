@@ -3261,7 +3261,14 @@ scene:
     rear_axle=False)`, or many at once `set_poses(ids, poses, rear_axle=False)` with `poses` N rows
     of 2 to 9 numbers (`x y z heading pitch roll speed steer t`, NaN for no `z` or `t`; a numpy
     array or nested lists), and `pose(id)` and `set_pose_jump(metres)`. `list`, `spawn` and
-    `despawn` run on the thread that runs frames; the intents and the poses from any thread. `pycvc_gl.cars.HostCars` drives a host's world's vehicles with the cars template's
+    `despawn` run on the thread that runs frames; the intents and the poses from any thread.
+    What a run log reads per entity per tick: `set_policy(id, policy, sha256=)` and `policy(id)`,
+    `drive_telemetry()` (each nav@1 entity's drive on the last tick, while
+    `set_drive_telemetry(True)`), `rays(count=, range=, fov=, ids=)`, and a leg of nav_stats:
+    `begin_nav_stats(id, ...)` (`pycvc.nav_sim_world_begin_nav_stats`' arguments) arms one on the
+    entity's navigator, every entity on it starting with it (a collision group's entities have a
+    navigator of their own), and `nav_stats(id)` is the leg's JSON with `per_vehicle` the entity's
+    own record. `pycvc_gl.cars.HostCars` drives a host's world's vehicles with the cars template's
     interface.
   - **One runtime per world.** Each `SceneWorld` has its own physics world, vehicles, policies
     and keys, with nothing process-wide, so a host that runs several worlds runs one each.
@@ -4273,8 +4280,9 @@ sub-prefix before its `init:` runs. With no `argv` passed, its arguments take th
 parse error, a missing `required:` argument or `--help` refuses the mount, with its usage: a
 `mounts:` entry's refusal and usage go to the feed, a `load:`'s to the load's warnings (it is left
 out of the document). A module with a command line of its own gets no `link:` hole named `args`
-or `argv`, where its own are published. The design is ARIADNE_SHELL.md 4.6. The command line needs
-no grant: the parent chooses what to pass.
+or `argv`, where its own are published. Its `data:` entries whose `uri:` is `{ arg: <name> }` take
+its own arguments (§5.17). The design is ARIADNE_SHELL.md 4.6. The command line needs no grant:
+the parent chooses what to pass.
 
 ---
 
@@ -5419,7 +5427,10 @@ scene:
 The uri may come from the command line: `uri: { arg: <name> }` takes the document's argument
 `<name>` (§5.6) once it is parsed, a relative path relative to the working directory. Not given
 and with no default, the dataset is not loaded, with a warning. The shell's catalog is one
-(`data: { catalog: { uri: { arg: catalog }, as: json } }`, §6.8).
+(`data: { catalog: { uri: { arg: catalog }, as: json } }`, §6.8). A mounted document's takes its
+own command line's argument (§5.6, *A mounted document's own command line*): a relative path the
+`argv` passes is relative to the document that passes it, and its `args:` default relative to the
+mounted document.
 
 `https` and `cvcpkg` need the host's network: `--net-allow https://cvcpkg.org` (or
 `AriRuntime.enable_net_allow([...])` in Python). A document that loads from the network lists
@@ -6655,6 +6666,10 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
   `keys:` defaults are published, its `data:` is linked, its `state:` is written, its `init:` runs,
   and its `on_tick:` starts. (Before libcvc 4.0.14, the command line, the `keys:` defaults and the
   `data:` links were not written again, so a restarted `init:` did not see them.)
+- **Move to its own process** (SH17f), between Restart and Quit, is there for a document from a
+  file or the network that runs in the shell's process, in a shell that starts sandbox processes.
+  It moves the running application to a process of its own, its programs with it (§6.8, *In a
+  process of its own*).
 - **Windows > Applications** lists every application, ticked while it runs. Untick one to quit it;
   tick a quit one to open it again as it was. A quit application's windows are not listed until it
   comes back. A quit stays for the run; nothing persists it.
@@ -7930,8 +7945,9 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
 
 - **Its datasets** are bound at its sub-prefix (`<sub>.data.<name>`, relative to its own
   directory) as it is first drawn, just before its `state:` and `init:`, so `init:` reads their
-  status as a document's does. A dataset whose URI is an argument is not loaded: only the
-  outermost document takes arguments.
+  status as a document's does. A dataset whose URI is an argument (`uri: { arg: <name> }`) takes
+  it from the module's own command line (§5.6, *A mounted document's own command line*); one its
+  `args:` does not declare, or not given with no default, is not loaded, with a warning.
 - **Its scene** is realized at its sub-prefix by a host with a scene (§5.18, *Scenes of mounted
   documents*) and shown in its scene window, a window the loader adds to the module's tree
   (`tree.ariadne_scene`, titled by its name), shown once the scene is realized
@@ -7948,7 +7964,10 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
   `sim.*` keys (at `<sub>.sim.*`) are its own. It keeps stepping while its scene is drawn nowhere,
   unless `in_background: hold`: then it stops while its scene window is closed or collapsed and no
   other view of it is drawn, and goes on when one is. Its `on_tick:` and actions run either way.
-- **Its keys** are carried for when it is granted the keyboard (SH7); they are not bound yet.
+- **Its keys** are bound when it holds `delegate.keys` (above): each binding's key is at
+  `keys.<id>` in its scope, written there only where unset, and a key-down runs the binding's `on:`
+  there while the module has the focus, no text field outside it has the keyboard, and no binding
+  above it has the key. Without the token its `keys:` warn and are ignored.
 
 To mount one document per child of a key, the same document with the same grants each time, use
 the repeat above. To mount documents while the document runs, picked by the user or a program,
@@ -8611,6 +8630,20 @@ processes.max    the most such processes at once (16); past it, a document is re
   - a grant withdrawn while a program runs refuses at its next call, not only in programs started
     after it;
   - Quit ends its spawned children too, with its process.
+- **Moving one out** (SH17f). A document from a file or the network that runs in the shell's
+  process (it opened while `own` was off) moves to a process of its own while it runs: from its
+  menu's *Move to its own process*, and by itself when `own` is turned on. Its programs move as
+  they are, mid-run, with their pids, the values they share and the messages waiting for them; its
+  `init:` does not run again. A program in the middle of something that cannot cross holds the
+  move back: an async call or data work in flight, a lock held or waited for, or a value it shares
+  with something outside the application (one the shell posted both to it and to a channel of its
+  own, say). So does data it stored on a node of its own with `state-data-set` (bytes, a value or
+  an object instance), which a move does not carry yet: the reason names the node, and deleting
+  it lets the move go. The shell tries each frame
+  for a second, then gives up and says why (*&lt;name&gt; was not moved to its own process:
+  &lt;why&gt;*), and the application runs on in the shell's process. So it does when its new
+  process refuses it or does not answer in 5 s. Its programs never run in both processes at once.
+  A move the setting began and gave up on is not tried again until `own` goes off and on.
 - In this phase the process is not yet confined by the OS (SH17e).
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene

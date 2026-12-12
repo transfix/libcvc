@@ -1,0 +1,710 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// docs/roadmap/ARIADNE_SHELL_SH17.md SH17f (4.14): a sandboxed application running in the shell's
+// process moves to a process of its own without a restart. Against a real ari-sandbox-test,
+// through the shell (an AppRuntime whose slot runs sandboxed documents in process until it moves
+// one):
+//   - a family moved mid-run ends as an unmoved one does (its result and its step count);
+//   - scopes and values that forks share stay shared;
+//   - parked receivers get their messages, those waiting on their keys included, and one taken
+//     here while the snapshot crossed;
+//   - a move is refused while a call is in flight, a lock is held, or an object is shared with the
+//     shell (a message of its own holds it), and made once it is free; after a second it is given
+//     up, saying why;
+//   - a failure (the process refuses, or does not answer in 5 s) leaves the family running here;
+//   - turning the setting on moves a running application, its on_tick: resident with it, and the
+//     shell's (kill pid) for a moved pid reaches it there.
+
+#include "temp_path.h"
+
+#include <atomic>
+#include <boost/any.hpp>
+#include <chrono>
+#include <cstdlib>
+#include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/ariadne.h>
+#include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/sandbox_move.h>
+#include <cvc/ariadne/sandbox_process.h>
+#include <cvc/core/app.h>
+#include <cvc/core/notify.h>
+#include <cvc/core/process.h>
+#include <cvc/state/state.h>
+#include <cvc/state/state_exec/async_call.h>
+#include <cvc/state/state_exec/async_scheduler.h>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <memory>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace ca = cvc::ariadne;
+namespace se = cvc::state_exec;
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+
+namespace {
+
+fs::path test_binary() {
+  fs::path p = cvc::process::self_path().parent_path() / "ari-sandbox-test";
+#if defined(_WIN32)
+  p += ".exe";
+#endif
+  return p;
+}
+
+bool contains(const std::string &s, const std::string &part) {
+  return s.find(part) != std::string::npos;
+}
+
+std::string val(cvc::app &app, const std::string &path) {
+  cvc::state *n = cvc::state::instance(app).findDescendant(path);
+  return n ? n->value() : std::string();
+}
+
+std::string posted(cvc::app &app, const std::string &part) {
+  for (const cvc::notification_entry &e : cvc::notifications(app))
+    if (contains(e.text, part))
+      return e.text;
+  return std::string();
+}
+
+fs::path write_doc(const fs::path &dir, const std::string &name, const std::string &text) {
+  fs::create_directories((dir / name).parent_path());
+  std::ofstream(dir / name, std::ios::binary) << text;
+  return dir / name;
+}
+
+// A backend that draws nothing; the menu item named in `pick` is picked once.
+struct NoteBackend : ca::Backend {
+  std::string pick;
+  ca::Capabilities capabilities() const override {
+    ca::Capabilities c;
+    c.windows = true;
+    c.menubar = true;
+    return c;
+  }
+  bool begin_main_menu_bar() override { return true; }
+  void end_main_menu_bar() override {}
+  bool begin_menu(const char *) override { return true; }
+  void end_menu() override {}
+  bool begin_window(const char *, const char *, const ca::Size &, float, bool *) override {
+    return false;
+  }
+  void end_window() override {}
+  void push_id(const char *) override {}
+  void pop_id() override {}
+  bool begin_grid(const ca::Layout &, const char *) override { return false; }
+  void grid_next_cell() override {}
+  void end_grid() override {}
+  void text_line(const char *) override {}
+  void text_value(const char *, const std::string &) override {}
+  void separator() override {}
+  bool button(const char *) override { return false; }
+  bool menu_item_action(const char *label) override {
+    if (pick != label)
+      return false;
+    pick.clear();
+    return true;
+  }
+  ca::BoolEdit menu_item_toggle(const char *, bool current) override {
+    return {false, false, current};
+  }
+  ca::BoolEdit checkbox(const char *, bool current) override { return {false, false, current}; }
+  ca::IntEdit slider_int(const char *, const char *, int current, int, int) override {
+    return {false, false, current};
+  }
+  ca::DoubleEdit slider_double(const char *, const char *, double current, double, double,
+                               const char *) override {
+    return {false, false, current};
+  }
+  ca::IndexEdit combo(const char *, int current, const std::vector<std::string> &) override {
+    return {false, false, current};
+  }
+  ca::StringEdit input_text(const char *, const char *, const std::string &current, bool) override {
+    ca::StringEdit e;
+    e.value = current;
+    return e;
+  }
+};
+
+const char *const kShell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+menubar:
+  - menu: File
+    items:
+      - menu_item: Nothing
+        on: (+ 1 1)
+root:
+  - mounts: apps
+    processes: { bind: settings.processes }
+)";
+
+// An application with no programs of its own: the tests start them (run_program_in_mount).
+const char *const kQuiet = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: "boxed"
+)";
+
+// One with init: and an on_tick: resident, which writes its pid each tick.
+const char *const kTicking = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+state: { ticks: 0, inits: 0 }
+init: |
+  (state-set "inits" (+ (int (state-get "inits")) 1))
+on_tick: |
+  (begin (state-set "ticks" (+ (int (state-get "ticks")) 1)) (state-set "rpid" (self-pid)))
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: "boxed"
+)";
+
+constexpr const char *kMove = "Move to its own process";
+
+// How a program the test started ended.
+struct Ending {
+  bool ended = false;
+  std::string how = "unset";
+};
+
+// A shell whose apps: slot runs sandboxed documents in its own process (`own` off), until one is
+// moved out, or in their own process (`own` on).
+struct Shell {
+  fs::path dir;
+  cvc::app app;
+  NoteBackend be;
+  std::unique_ptr<ca::AppRuntime> art;
+  const std::string sub = "ui.shell.includes.boxed";
+  Shell(const fs::path &d, const std::vector<std::string> &verbs = {},
+        const std::vector<std::string> &extra_args = {})
+      : dir(d) {
+    fs::create_directories(dir);
+    art = std::make_unique<ca::AppRuntime>(app, "ui.shell");
+    art->set_backend(be);
+    ca::SandboxOptions o;
+    o.binary = test_binary();
+    o.extra_args = extra_args;
+    art->runtime().set_sandbox_options(o);
+    cvc::state &t = cvc::state::instance(app);
+    t("ui.shell.settings.processes.own").value("0");
+    t("ariadne.limits.action_max_time").value(30.0);
+    t("ariadne.limits.action_max_steps").value(std::string("100000000"));
+    std::string joined;
+    for (const std::string &v : verbs)
+      joined += (joined.empty() ? "" : ",") + v;
+    if (!joined.empty())
+      t("ui.shell.apps.boxed.verbs").value(joined);
+  }
+  ~Shell() { art.reset(); }
+  ca::Runtime &rt() { return art->runtime(); }
+  void load() { art->load(write_doc(dir, "shell.ari", kShell).string()); }
+  void frame() {
+    rt().render();
+    art->drain();
+  }
+  template <class Pred> bool pump_until(Pred pred, int ms = 60000) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < end) {
+      frame();
+      if (pred())
+        return true;
+      std::this_thread::sleep_for(2ms);
+    }
+    return pred();
+  }
+  void pump_for(std::chrono::milliseconds d) {
+    const auto end = std::chrono::steady_clock::now() + d;
+    while (std::chrono::steady_clock::now() < end) {
+      frame();
+      std::this_thread::sleep_for(2ms);
+    }
+  }
+  std::string status() { return val(app, "ui.shell.apps.boxed.status"); }
+  std::string get(const std::string &key) { return val(app, sub + "." + key); }
+  std::shared_ptr<ca::SandboxProcess> process() { return rt().sandbox_process(sub); }
+  bool open(const std::string &doc = kQuiet) {
+    const fs::path p = write_doc(dir, "apps/boxed.ari", doc);
+    cvc::state::instance(app)("ui.shell.apps.boxed.uri").value(p.generic_string());
+    return pump_until([&] { return status() == "open"; });
+  }
+  // Starts `program` in the application, as a host's program; `Ending` says how it ended.
+  std::shared_ptr<Ending> start(const std::string &program) {
+    auto r = std::make_shared<Ending>();
+    if (!rt().run_program_in_mount("boxed", program, [r](const std::string &h) {
+          r->ended = true;
+          r->how = h;
+        }))
+      r->how = "not running";
+    return r;
+  }
+  // Runs `program` to its end: "" or how it failed.
+  std::string run(const std::string &program, int ms = 30000) {
+    const std::shared_ptr<Ending> r = start(program);
+    if (!pump_until([&] { return r->ended; }, ms))
+      return "timed out";
+    return r->how;
+  }
+  // Picks its menu's Move to its own process.
+  void pick_move() {
+    be.pick = kMove;
+    frame();
+  }
+  // The shell's own live processes under the application's scope.
+  std::size_t shell_processes_in_app() {
+    std::size_t n = 0;
+    for (const se::process_info &p : app.exec_scheduler().list_processes())
+      n += !se::is_finished(p.status) && contains(p.scope, "includes.boxed") ? 1 : 0;
+    return n;
+  }
+  // Starts a process of the shell's own (its document's scope).
+  void shell_program(const std::string &program, const std::string &name) {
+    ca::LaneProcess p;
+    p.program = program;
+    p.name = name;
+    p.scope = "ui.shell";
+    rt().start_process(std::move(p));
+  }
+};
+
+struct Move : ::testing::Test {
+  fs::path dir;
+  void SetUp() override {
+    dir = cvc_test::own_temp_path(
+        "ari_sandbox_move_" +
+        std::string(::testing::UnitTest::GetInstance()->current_test_info()->name()));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+  }
+  void TearDown() override {
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+};
+
+// 400 frames of work, each a step past an (await): its result and its own step count at its end.
+const char *const kCounting =
+    "(begin (set acc (list)) (set i 0) "
+    "(while (< i 400) (set acc (append acc (* i i))) (set i (+ i 1)) (await #f)) "
+    "(state-set \"result\" (json-encode acc)) "
+    "(state-set \"steps\" (get-attr (inspect (self-pid)) \"steps\")))";
+
+} // namespace
+
+// A family moved mid-run ends as an unmoved one does: the same result and the same step count,
+// and once it moved nothing of it runs in the shell's process.
+TEST_F(Move, AFamilyMovedMidRunEndsAsAnUnmovedOneDoes) {
+  std::string result, steps;
+  {
+    Shell s(dir / "unmoved");
+    s.load();
+    ASSERT_TRUE(s.open()) << s.status();
+    EXPECT_EQ(s.run(kCounting), "");
+    result = s.get("result");
+    steps = s.get("steps");
+    ASSERT_FALSE(result.empty());
+    ASSERT_FALSE(steps.empty());
+  }
+  Shell s(dir / "moved");
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  EXPECT_FALSE(s.process()) << "it runs in the shell's process until it moves";
+  const std::shared_ptr<Ending> r = s.start(kCounting);
+  s.pump_for(50ms);
+  ASSERT_FALSE(r->ended);
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr || r->ended; }, 30000));
+  ASSERT_TRUE(s.process()) << "moved";
+  EXPECT_FALSE(r->ended) << "moved mid-run";
+  EXPECT_EQ(s.shell_processes_in_app(), 0u) << "nothing of it runs in the shell's process";
+  ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 60000));
+  EXPECT_EQ(r->how, "");
+  EXPECT_TRUE(s.pump_until([&] { return !s.get("steps").empty(); }));
+  EXPECT_EQ(s.get("result"), result);
+  EXPECT_EQ(s.get("steps"), steps);
+  EXPECT_EQ(posted(s.app, "was not moved"), "");
+}
+
+// FM-2 through the shell: a forked child and its parent, moved while both wait, still share the
+// list and the closure-captured scope they shared.
+TEST_F(Move, ScopesThatForksShareStayShared) {
+  Shell s(dir);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  const std::shared_ptr<Ending> r = s.start(
+      "(begin (set shared (list 0)) "
+      "(set box (let ((cell (list 0))) (lambda (v) (if (< v 0) (car cell) (set-nth cell 0 v))))) "
+      "(set child (fork)) "
+      "(if (= child 0) "
+      "  (begin (msg-recv \"go.c\") (set-nth shared 0 1) (box 7) (msg-send \"go.p\" \"1\")) "
+      "  (begin (msg-recv \"go.p\") "
+      "    (state-set \"seen\" (json-encode (list (car shared) (box -1)))))))");
+  s.pump_for(100ms);
+  ASSERT_FALSE(r->ended) << r->how;
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  EXPECT_EQ(s.shell_processes_in_app(), 0u);
+  EXPECT_EQ(s.run("(msg-send \"go.c\" \"1\")"), "");
+  ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000));
+  EXPECT_EQ(r->how, "");
+  EXPECT_TRUE(s.pump_until([&] { return !s.get("seen").empty(); }));
+  EXPECT_EQ(s.get("seen"), "[1,7]")
+      << "the child's changes reach the parent through what they share";
+}
+
+// FM-3 through the shell: a receiver parked when it moved gets, in order, the messages that waited
+// on its keys (sent in the shell before the move) and those sent there after it. (msg-send delivers
+// an envelope: {status, path, content_type, payload}.)
+TEST_F(Move, ParkedReceiversGetTheirMessages) {
+  Shell s(dir);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  const std::shared_ptr<Ending> r =
+      s.start("(begin (msg-recv \"gate\") (set take (lambda () (get-attr (msg-recv \"box\") "
+              "\"payload\"))) (set got (list (take) (take) (take))) "
+              "(state-set \"got\" (json-encode got)))");
+  EXPECT_EQ(s.run("(begin (msg-send \"box\" \"a\") (msg-send \"box\" \"b\"))"), "");
+  ASSERT_FALSE(r->ended) << r->how;
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  EXPECT_EQ(s.run("(begin (msg-send \"box\" \"c\") (msg-send \"gate\" \"1\"))"), "");
+  ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000));
+  EXPECT_EQ(r->how, "");
+  EXPECT_TRUE(s.pump_until([&] { return !s.get("got").empty(); }));
+  EXPECT_EQ(s.get("got"), "[\"a\",\"b\",\"c\"]");
+}
+
+// A message the shell posts to a receiver here while its snapshot crosses (a frozen receiver still
+// takes one) is not lost: that try is void, the receiver runs here with it, and the next try moves
+// what is left.
+TEST_F(Move, AMessageTakenWhileItCrossesIsNotLost) {
+  Shell s(dir, {}, {"--test-slow-adopt", "400"});
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  const std::shared_ptr<Ending> r =
+      s.start("(begin (set got (msg-recv \"box\")) (state-set \"got\" (json-encode got)))");
+  int pid = -1;
+  ASSERT_TRUE(s.pump_until(
+      [&] {
+        for (const se::process_info &p : s.app.exec_scheduler().list_processes())
+          if (contains(p.scope, "includes.boxed") && p.waiting_on && contains(*p.waiting_on, "box"))
+            pid = p.pid;
+        return pid >= 0;
+      },
+      10000))
+      << r->how;
+  s.pick_move();
+  // Frozen from one frame to the next only while its snapshot crosses: a try that is refused thaws
+  // it in the same frame.
+  ASSERT_TRUE(s.pump_until([&] { return s.app.exec_scheduler().is_frozen(pid); }, 30000))
+      << posted(s.app, "was not moved");
+  s.app.exec_scheduler().post_message(s.sub + ".channels.box", se::value_t(std::string("x")));
+  ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000)) << "its message was lost";
+  EXPECT_EQ(r->how, "");
+  EXPECT_TRUE(s.pump_until([&] { return !s.get("got").empty(); }));
+  EXPECT_EQ(s.get("got"), "\"x\"");
+  EXPECT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  EXPECT_EQ(posted(s.app, "was not moved"), "");
+}
+
+// Refused while an async call is in flight (it cannot resume elsewhere), tried again each frame,
+// and made once the call has ended.
+TEST_F(Move, RefusedWhileACallIsInFlightThenMadeOnceItEnds) {
+  Shell s(dir, {"slow-wait"});
+  auto started = std::make_shared<std::atomic<bool>>(false);
+  auto release = std::make_shared<std::atomic<bool>>(false);
+  s.art->register_async_function(
+      "slow-wait", [started, release](std::span<const se::value_t>) -> se::async_kernel {
+        return [started, release](se::async_call &) -> se::value_t {
+          started->store(true);
+          const auto end = std::chrono::steady_clock::now() + 20s;
+          while (!release->load() && std::chrono::steady_clock::now() < end)
+            std::this_thread::sleep_for(2ms);
+          return se::value_t(std::int64_t{1});
+        };
+      });
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  const std::shared_ptr<Ending> r =
+      s.start("(begin (slow-wait) (state-set \"after\" 1) (while t (await #f)))");
+  ASSERT_TRUE(s.pump_until([&] { return started->load() || r->ended; }, 10000)) << r->how;
+  ASSERT_FALSE(r->ended) << r->how;
+  s.pick_move();
+  s.pump_for(400ms);
+  EXPECT_FALSE(s.process()) << "not while its call is in flight";
+  release->store(true);
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  EXPECT_EQ(s.get("after"), "1") << "its call ended here before it moved";
+  EXPECT_EQ(s.shell_processes_in_app(), 0u);
+  EXPECT_EQ(posted(s.app, "was not moved"), "");
+}
+
+// Refused while a lock is held, and made once it is let go.
+TEST_F(Move, RefusedWhileALockIsHeldThenMadeOnceItIsLetGo) {
+  Shell s(dir);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  const std::shared_ptr<Ending> r =
+      s.start("(begin (with-lock \"l\" (begin (state-set \"holding\" 1) (sleep 0.6))) "
+              "(state-set \"released\" 1) (while t (await #f)))");
+  ASSERT_TRUE(s.pump_until([&] { return s.get("holding") == "1" || r->ended; }, 10000)) << r->how;
+  ASSERT_FALSE(r->ended) << r->how;
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  EXPECT_EQ(s.get("released"), "1") << "it moved only once the lock was let go";
+  EXPECT_EQ(s.shell_processes_in_app(), 0u);
+}
+
+// Refused while it holds an object that a message of the shell's holds too (a list the shell
+// posted both to its channel and to one of its own, where it waits), and made once the shell's
+// program has taken that message; the list arrives intact.
+TEST_F(Move, RefusedWhileAnObjectIsSharedWithTheShellThenMadeOnceItIsNot) {
+  Shell s(dir);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  const std::shared_ptr<Ending> r = s.start("(begin (set got (msg-recv \"box\")) "
+                                            "(msg-recv \"more\") (state-set \"got\" "
+                                            "(json-encode got)))");
+  {
+    const se::value_t shared = se::make_list(
+        {se::value_t(std::int64_t{1}), se::value_t(std::int64_t{2}), se::value_t(std::int64_t{3})});
+    s.app.exec_scheduler().post_message(s.sub + ".channels.box", shared);
+    s.app.exec_scheduler().post_message("ui.shell.channels.keep", shared);
+  }
+  s.pump_for(100ms);
+  ASSERT_FALSE(r->ended) << r->how;
+  s.pick_move();
+  s.pump_for(400ms);
+  EXPECT_FALSE(s.process()) << "not while a message of the shell's holds what it holds";
+  s.shell_program("(begin (msg-recv \"keep\") (state-set \"dropped\" 1))", "taker");
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  EXPECT_EQ(val(s.app, "ui.shell.dropped"), "1");
+  EXPECT_EQ(s.run("(msg-send \"more\" \"1\")"), "");
+  ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000));
+  EXPECT_EQ(r->how, "");
+  EXPECT_TRUE(s.pump_until([&] { return !s.get("got").empty(); }));
+  EXPECT_EQ(s.get("got"), "[1,2,3]");
+}
+
+// Still not eligible after a second: given up, saying why, and its family runs on here to its end.
+TEST_F(Move, GivenUpAfterASecondWithTheReason) {
+  Shell s(dir);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  const std::shared_ptr<Ending> r =
+      s.start("(begin (with-lock \"l\" (begin (state-set \"holding\" 1) (sleep 2.5))) "
+              "(state-set \"released\" 1))");
+  ASSERT_TRUE(s.pump_until([&] { return s.get("holding") == "1" || r->ended; }, 10000)) << r->how;
+  const auto picked = std::chrono::steady_clock::now();
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return !posted(s.app, "was not moved").empty(); }, 10000));
+  const double after =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - picked).count();
+  EXPECT_GE(after, ca::kMoveTrySeconds * 0.9);
+  const std::string notice = posted(s.app, "was not moved");
+  EXPECT_TRUE(contains(notice, "lock")) << notice;
+  EXPECT_FALSE(s.process());
+  ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000));
+  EXPECT_EQ(r->how, "") << "its family ran on here";
+  EXPECT_EQ(s.get("released"), "1");
+}
+
+// Its process refuses the family: the process goes, and the family runs on here as it was.
+TEST_F(Move, AFailureLeavesTheInProcessFamilyRunning) {
+  Shell s(dir, {}, {"--test-refuse-adopt"});
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  const std::shared_ptr<Ending> r = s.start(kCounting);
+  s.pump_for(50ms);
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return !posted(s.app, "was not moved").empty(); }, 30000));
+  EXPECT_TRUE(contains(posted(s.app, "was not moved"), "the test's hook refuses it"))
+      << posted(s.app, "was not moved");
+  EXPECT_FALSE(s.process());
+  EXPECT_FALSE(r->ended) << "it was frozen, not stopped";
+  ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 60000));
+  EXPECT_EQ(r->how, "");
+  EXPECT_TRUE(s.pump_until([&] { return !s.get("steps").empty(); }));
+  EXPECT_FALSE(s.get("result").empty());
+}
+
+// Its process never answers: after 5 s the shell rolls back, and the family runs on here.
+TEST_F(Move, NoAnswerIn5sRollsItBack) {
+  Shell s(dir, {}, {"--test-ignore-adopt"});
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  const std::shared_ptr<Ending> r =
+      s.start("(begin (set i 0) (while (< i 100000) (state-set \"i\" i) (set i (+ i 1)) "
+              "(await #f)))");
+  s.pump_for(50ms);
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return !posted(s.app, "was not moved").empty(); }, 30000));
+  EXPECT_TRUE(contains(posted(s.app, "was not moved"), "did not answer in 5 s"))
+      << posted(s.app, "was not moved");
+  EXPECT_FALSE(s.process());
+  const int before = std::atoi(s.get("i").c_str());
+  ASSERT_TRUE(s.pump_until([&] { return std::atoi(s.get("i").c_str()) > before + 5; }, 10000))
+      << "its family runs on here";
+  EXPECT_FALSE(r->ended);
+}
+
+// SH17 turned on while it runs here: it moves, its on_tick: resident with it (the same pid, so
+// not started again) and its init: not run again; then the shell's (kill pid) for that pid stops
+// it there, where it is restarted with a pid of its process's own.
+TEST_F(Move, TurningTheSettingOnMovesARunningApplication) {
+  Shell s(dir);
+  s.load();
+  ASSERT_TRUE(s.open(kTicking)) << s.status();
+  ASSERT_TRUE(s.pump_until([&] { return std::atoi(s.get("ticks").c_str()) > 3; }));
+  const std::string rpid = s.get("rpid");
+  ASSERT_FALSE(rpid.empty());
+  EXPECT_FALSE(s.process());
+  cvc::state::instance(s.app)("ui.shell.settings.processes.own").value("1");
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  EXPECT_EQ(s.shell_processes_in_app(), 0u);
+  const int ticks = std::atoi(s.get("ticks").c_str());
+  ASSERT_TRUE(s.pump_until([&] { return std::atoi(s.get("ticks").c_str()) > ticks + 3; }))
+      << "its resident ticks there";
+  EXPECT_EQ(s.get("rpid"), rpid) << "the same resident, its pid kept";
+  EXPECT_EQ(s.get("inits"), "1") << "its init: did not run again";
+  // The shell's own (kill) of the moved pid reaches its process.
+  s.shell_program("(state-set \"killed\" (kill " + rpid + "))", "killer");
+  ASSERT_TRUE(s.pump_until([&] { return !val(s.app, "ui.shell.killed").empty(); }));
+  EXPECT_NE(val(s.app, "ui.shell.killed"), "0");
+  ASSERT_TRUE(s.pump_until([&] { return s.get("rpid") != rpid; }, 30000));
+  EXPECT_EQ(std::atoll(s.get("rpid").c_str()) >> ca::kSandboxPidShift, s.process()->slot())
+      << "restarted there, with a pid from its own range";
+}
+
+// The writer's Point (DI's tests'), with its constructor and a method naming the class it ran in.
+const char *const kPoint =
+    "(defclass Point (init (self x y) (set-attr self \"x\" x) (set-attr self \"y\" y) self) "
+    "(describe (self) (list \"global\" (get-attr self \"x\")))) ";
+
+// Object instances (DI-1..DI-7) across a move: one in the family's heap keeps its class and its
+// methods there, and one state-data-set stores there is rebuilt by state-data-get with the class
+// its name means where it is called, in a frame the move restored. The same as an unmoved run.
+TEST_F(Move, AnObjectInstanceKeepsItsClassAndIsRebuiltWithTheReadersThere) {
+  const std::string program =
+      std::string("(begin ") + kPoint +
+      "(set p (Point 5 6)) "
+      "(defun local-read () (begin (defclass Point (describe (self) (list \"local\" "
+      "(get-attr self \"x\")))) (msg-recv \"go\") (state-data-set \"kept\" p) "
+      "(send (state-data-get \"kept\") \"describe\"))) "
+      "(set seen (list (local-read) (send p \"describe\") "
+      "(send (state-data-get \"kept\") \"describe\") "
+      "(isinstance (state-data-get \"kept\") Point))) "
+      "(state-set \"seen\" (json-encode seen)))";
+  const std::string expected = R"([["local",5],["global",5],["global",5],true])";
+  for (const bool moved : {false, true}) {
+    SCOPED_TRACE(moved ? "moved" : "unmoved");
+    Shell s(dir / (moved ? "moved" : "unmoved"));
+    s.load();
+    ASSERT_TRUE(s.open()) << s.status();
+    const std::shared_ptr<Ending> r = s.start(program);
+    s.pump_for(100ms);
+    ASSERT_FALSE(r->ended) << r->how;
+    if (moved) {
+      s.pick_move();
+      ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+          << posted(s.app, "was not moved");
+      EXPECT_EQ(s.shell_processes_in_app(), 0u);
+    }
+    EXPECT_EQ(s.run("(msg-send \"go\" \"1\")"), "");
+    ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000));
+    EXPECT_EQ(r->how, "");
+    EXPECT_TRUE(s.pump_until([&] { return !s.get("seen").empty(); }));
+    EXPECT_EQ(s.get("seen"), expected);
+  }
+}
+
+// What an application stored on a node's data channel (state-data-set's: here an object
+// instance) does not cross with its state, which the replica carries as values: the move is
+// given up with the node's path, and the family runs on here with it. Once it is deleted the
+// application moves.
+TEST_F(Move, DataItStoredHoldsTheMoveUntilItIsDeleted) {
+  Shell s(dir);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  const std::shared_ptr<Ending> r =
+      s.start(std::string("(begin ") + kPoint +
+              "(state-data-set \"kept\" (Point 7 8)) (state-set \"stored\" 1) (msg-recv \"go\") "
+              "(state-set \"x\" (json-encode (get-attr (state-data-get \"kept\") \"x\"))) "
+              "(state-delete \"kept\") (msg-recv \"go\") (state-set \"done\" 1))");
+  ASSERT_TRUE(s.pump_until([&] { return s.get("stored") == "1" || r->ended; }, 10000)) << r->how;
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return !posted(s.app, "was not moved").empty(); }, 10000));
+  const std::string notice = posted(s.app, "was not moved");
+  EXPECT_TRUE(contains(notice, "data at " + s.sub + ".kept")) << notice;
+  EXPECT_FALSE(s.process());
+  EXPECT_EQ(s.run("(msg-send \"go\" \"1\")"), "");
+  ASSERT_TRUE(s.pump_until([&] { return s.get("x") == "7" || r->ended; }, 10000)) << r->how;
+  EXPECT_FALSE(r->ended) << r->how;
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  EXPECT_EQ(s.shell_processes_in_app(), 0u);
+  EXPECT_EQ(s.run("(msg-send \"go\" \"1\")"), "");
+  ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000));
+  EXPECT_EQ(r->how, "");
+  EXPECT_TRUE(s.pump_until([&] { return s.get("done") == "1"; }));
+}
+
+// The snapshot's bytes: a subtree crosses as it is; a host object refuses it, naming its type.
+TEST(MoveSnapshot, ASubtreeCrossesAndAHostObjectDoesNot) {
+  cvc::app app;
+  cvc::state &t = cvc::state::instance(app);
+  t("from.a").value(std::string("1"));
+  t("from.a.b").value(std::string("two"));
+  t("from.c.0").value(std::string(""));
+  t("from.c.1").value(std::string("x"));
+  const std::string bytes = ca::encode_move_snapshot(t("from"));
+  ca::decode_move_snapshot(bytes, t("to"));
+  EXPECT_EQ(val(app, "to.a"), "1");
+  EXPECT_EQ(val(app, "to.a.b"), "two");
+  EXPECT_EQ(val(app, "to.c.1"), "x");
+  EXPECT_NE(t.findDescendant("to.c.0"), nullptr);
+  EXPECT_THROW(ca::decode_move_snapshot("not cbor", t("bad")), std::runtime_error);
+  t("obj.__data_type__").value(std::string("cvc.volume.v1"));
+  t("obj").data(boost::any(42));
+  try {
+    (void)ca::encode_move_snapshot(t("obj"));
+    ADD_FAILURE() << "a host object crossed";
+  } catch (const std::runtime_error &e) {
+    EXPECT_TRUE(contains(e.what(), "cvc.volume.v1")) << e.what();
+  }
+}
+
+// The application's state at its mount moves as values: data on a node under it (bytes, a value,
+// a host's object) refuses a move, naming the node; a link under it is not followed.
+TEST(MoveSnapshot, DataUnderTheMountRefusesAMoveAndALinkIsNotFollowed) {
+  cvc::app app;
+  cvc::state &t = cvc::state::instance(app);
+  t("m.a.b").value(std::string("1"));
+  t("outside").data(boost::any(2));
+  t("m.hole").linkTo("outside");
+  EXPECT_EQ(ca::move_state_refusal(t("m")), "");
+  t("m.a.b").data(boost::any(std::string("bytes")));
+  const std::string why = ca::move_state_refusal(t("m"));
+  EXPECT_TRUE(contains(why, "data at m.a.b")) << why;
+}

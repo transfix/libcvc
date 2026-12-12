@@ -721,6 +721,36 @@ root:
              val(app, "ui.shell.includes.ok.data.t.error");
 }
 
+// ARIADNE_SHELL.md 4.6 a dataset whose uri: is its command line's argument is checked as one its
+// data: block names: the argv (relative to the slot's document) cannot take a sandboxed document
+// outside its own directory, and one inside it, or its args: default, loads.
+TEST_F(MountFixture, AnArgDatasetIsCheckedAsItsDataBlocksAre) {
+  write_file(dir, "secret.json", "{}");
+  write_file(dir, "apps/t.json", "{\"a\": 1}");
+  const fs::path doc = write_file(dir, "apps/arg.ari", R"(meta: { name: Arg, min_libcvc: "0.0.0" }
+args:
+  model: { type: string, default: t.json }
+data:
+  m: { uri: { arg: model }, as: json }
+root:
+  - text: hi
+)");
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.out.argv").value("--model secret.json");
+  EXPECT_EQ(open("out", doc), "refused");
+  EXPECT_TRUE(contains(error("out"), "data.m: 'secret.json' is outside its own directory"))
+      << error("out");
+  tree("ui.shell.apps.in.argv").value("--model apps/t.json");
+  EXPECT_EQ(open("in", doc), "open") << error("in");
+  EXPECT_TRUE(DataStore::of(app)->wait("ui.shell.includes.in.data.m", 10))
+      << val(app, "ui.shell.includes.in.data.m.status") + " " +
+             val(app, "ui.shell.includes.in.data.m.error");
+  EXPECT_EQ(open("dflt", doc), "open") << error("dflt");
+  EXPECT_TRUE(DataStore::of(app)->wait("ui.shell.includes.dflt.data.m", 10))
+      << val(app, "ui.shell.includes.dflt.data.m.status") + " " +
+             val(app, "ui.shell.includes.dflt.data.m.error");
+}
+
 // A mount granted (data-load) loads what its data: block may: a URI outside its directory or a
 // format off the list is refused at the call, and what it fetches is checked as a stranger's (an
 // archive named as a model is not unpacked). An empty URI, which closes a dataset, is not refused.
