@@ -2046,6 +2046,14 @@
           "$ref": "#/$defs/string",
           "description": "A state key holding the stream's token, so the view can switch streams at run time."
         },
+        "link": {
+          "$ref": "#/$defs/string",
+          "description": "A relay link the document holds: a handle its relay-open returned, or \"relay\" for its relay: block (ARIADNE_CALLS.md §3.2). With peer:, the view shows that peer's camera on the link; drawn at all, it has the link take in the relay's media. It replaces stream: and bind:."
+        },
+        "peer": {
+          "$ref": "#/$defs/string",
+          "description": "With link:, the participant (its pid) whose camera the view shows."
+        },
         "size": {
           "description": "A width in px (the height follows each frame's aspect), or [w, h] in px, a box each frame is fitted inside with its shape kept. Missing, malformed or not positive: a 256 px width.",
           "anyOf": [

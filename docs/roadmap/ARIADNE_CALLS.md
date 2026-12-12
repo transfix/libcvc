@@ -298,13 +298,39 @@ section left open, as CR2a settled it:
 
 ### 3.2 Media on a link
 
-- What `ConferenceSession` does for media moves into a `room_media_client` for each link, beside
-  X8b's `room_stream_client`: the mic and camera publishers, the per-peer decoders, the jitter
-  buffers and `media.<pid>.jb.*`. `ConferenceSession` keeps its world, holon, area-of-interest view
-  and avatar, and uses a `room_media_client` for its media.
-- `stream-open`, `stream-capture-audio`, `stream-capture-camera`, `stream-set-muted` and the
-  `stream_view` widget take an optional `link: H`. Without it they use the document's `relay:` link,
-  or else arigl's conference session, as now.
+The verbs, the rules and the state below were settled on 2026-12-12, before CR2b was built.
+
+- What `ConferenceSession` does for media is in a `room_media_client` (`room_media.h`) for each
+  link, beside X8b's `room_stream_client`: the mic and camera publishers, the per-peer decoders,
+  the jitter buffers and `media.<pid>.jb.*`. `ConferenceSession` keeps its world, holon,
+  area-of-interest view and avatar, and uses a `room_media_client` for its media. Every client's
+  voices go to one `media_output`: the mixer, and the device the host opens on it.
+- **`link: H`.** `stream-capture-camera`, `stream-capture-audio`, `stream-set-muted` and the
+  `stream_view` widget take an optional `link: H`:
+  - `stream-capture-camera` and `stream-capture-audio` publish that capture on H, as this member's
+    `camera` or `mic`.
+  - `stream-set-muted` writes `video.off`, or stops the mic, on H.
+  - `stream_view` with `peer: PID` shows that peer's camera on H.
+  - H is a handle from the document's own `relay-open`, or `"relay"` for its `relay:` block. A
+    document publishes only on links it holds itself: a mounted app can't publish on the shell's
+    link or another app's (#1715).
+  - When H closes, or the capture is closed, publishing on H stops at once, and its state keys are
+    cleared.
+- **No publishing without `link:`.** Without it the verbs work as they always have: in arigl's
+  conference mode the conference session sends the document's camera and mic; otherwise a capture
+  is local, and nothing sends it. A `relay:` document with a camera or mic preview doesn't start
+  sending them to its room unless it says so.
+- **Receiving is opt-in too** (decided 2026-12-12). A link takes in its peers' media only once the
+  document first names it with `link: H` (a capture, a mute or a `stream_view`). Until then the
+  relay's media frames for it are dropped, as they always were for a `relay:` document. A call
+  link starts receiving as call-join starts its mic on it. Closing H stops it, and its media state
+  goes at once.
+- **`link: "relay"` is strict** (decided 2026-12-12): it names the `relay:` session only for the
+  scope that holds it alone, the host document or an application with a session of its own. An
+  application sharing its host's session is refused, and told to `relay-open` a link of its own.
+- **State.** A run-time link's media is under `<scope>.relays.<h>`: `media.<pid>.{camera,talking}`,
+  `media.<pid>.jb.*` and `audio.*`. The `relay:` link's is under `<scope>.relay`. Each peer's local
+  volume and mute are at `<base>.peer.<pid>.{vol,muted}`.
 - **The room verbs on a `relay:` or run-time link (#1655):** `room-join`, `room-leave`,
   `room-roster`, `room-bridged-rev` and the `chat-*` verbs, with ROOM the link's room. On a call
   link, `room-join` does nothing, since the relay joined the member.
@@ -312,8 +338,10 @@ section left open, as CR2a settled it:
   publisher, not a process-wide one. The device is the browser's default, as now. libopus has no
   wasm-mt build, so this is the single-threaded page.
 - **One output.** The voice mixer mixes every link's peers to the one output device. A call and the
-  general conference can both be open; the call components mute the conference while a call is live
-  (§5).
+  general conference can both be open: arigl's conference mode registers `relay-open` too. Muting
+  the conference while a call is live is the call components' job (§5), not libcvc's.
+- **Not on links (CR2b), for later:** the RTC fast lane (a link's media rides its state
+  connection), and spatial gain (a link's peer plays at its own volume, with no distance fade).
 
 ## 4. CR3: encrypted media frames
 

@@ -89,6 +89,8 @@ std::string relay_join_from_block(const Value &block, const std::string &doc_pat
 // http://host:port for grpc:// and ws://. "" for a URL that is none of them.
 std::string relay_credential_origin(const std::string &url);
 
+class room_media_client;
+
 class relay_session {
 public:
   explicit relay_session(cvc::app &app);
@@ -149,6 +151,14 @@ public:
 
   bool joined() const;
   bool started() const; // join() succeeded or begin() was called
+
+  // This session's audio and video (room_media.h, ARIADNE_CALLS.md §3.2), under BASE (the link's
+  // state: <scope>.relays.<h>, or <scope>.relay). Made the first time it is asked for: until then
+  // the relay's media frames are dropped, as before CR2b, and from then on they are taken in, and
+  // what it publishes is sent while the session is joined. Null before begin() or join(), or for a
+  // session whose room is not known. Any thread; its steps run in the frames (step()).
+  std::shared_ptr<room_media_client> media(const std::string &base);
+  std::shared_ptr<room_media_client> media_if_made() const;
   // What the session is doing: "joined", "waiting for credential relaytok", "dialing",
   // "lost; dialing again in 4 s (refused: unauthenticated...)", and once ended (set_once) "ended"
   // or "ended (full)".
@@ -205,6 +215,11 @@ void register_relay_block(cvc::app &app);
 // its programs' room-call goes through its connection (room_call_client::for_scope).
 std::shared_ptr<relay_session> attach_relay(cvc::app &app, AppRuntime &rt, relay_join cli,
                                             std::function<void(const std::string &)> note = {});
+
+// The relay: session SCOPE holds alone (ARIADNE_CALLS.md §3.2): the document's own, or a mounted
+// application's that no other shares; null for an application on the document's session or
+// sharing one, and before attach_relay. What `link: "relay"` names.
+std::shared_ptr<relay_session> relay_held_by(cvc::app &app, const std::string &scope);
 
 // The join a host's flags ask for (host_cli.h): --relay URL, --relay-room, --relay-ca and
 // --relay-credential over the document's relay: block, and with --relay the room token in
