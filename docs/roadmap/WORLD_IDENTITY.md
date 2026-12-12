@@ -314,6 +314,18 @@ Randomize draws the next seed the same way everywhere (F6): one function in the 
 - Held out by world and by family, never by episode: a split can hold a whole family out (its `test` lists members
   of a family not named in `train`).
 
+**libcvc's own families** ([NAV_RUN_COLLECTIONS.md §6.1](NAV_RUN_COLLECTIONS.md#61-wf1-the-families-in-libcvc-by-name),
+WF1) are the files in `src/cvc/world/families/`, compiled into the library and found by name, never on disk (F4):
+`world_family_named("town")`, and `cvc:town` wherever a family is taken (`cvc terrain family cvc:town`, a split's
+`family`, pycvc's family functions). `cvc terrain families` lists them. `world_family_test` pins each name to its id,
+its file's bytes and some members' ids (`src/cvc/tests/world_family_golden.h`), so a name never changes family; a
+changed family is a new name.
+
+libcvc ships families, not splits: a split is a campaign's choice, and its sealed manifest lives with the campaign.
+A new split takes one convention: **train 1–99,999, validation 100,000–199,999, test from 200,000 up**, the test
+role sealed by the campaign. (Families made before it, such as `open` … `shore` with seeds 1–99,999, keep the splits
+their programs made.)
+
 ## 8. Trainers that take many worlds (WI5, WI6)
 
 - **libcvc `coef_trainer`** (WI5). `train_config` gains a world list: world ids, or a split and a role. Each batch

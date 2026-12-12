@@ -982,7 +982,12 @@ generated_world *generate_world_from_spec(const std::string &spec, PyObject *inp
 
 // ── families, splits and sealed sets (docs/roadmap/WORLD_IDENTITY.md section 7) ──
 // A family, a split and a manifest are their JSON text (cvc.world_family/1, cvc.world_split/1,
-// cvc.world_manifest/1); a sealed store is the directory that holds it.
+// cvc.world_manifest/1); a sealed store is the directory that holds it. A family may also be
+// "cvc:<name>", one of libcvc's own (docs/roadmap/NAV_RUN_COLLECTIONS.md section 6):
+//
+//   pycvc.world_family_names()                     # ['city', 'dense800', 'lakes', ...]
+//   pycvc.world_family_member_ids("cvc:town", 100000, 100031)
+//   pycvc.world_spec_params(pycvc.world_family_member("cvc:town", 17))   # {'amp_m': 25, ...}
 %{
 #include <cvc/world/world_family.h>
 #include <optional>
@@ -995,6 +1000,23 @@ inline PyObject *string_list(const std::vector<std::string> &v) {
     PyList_SET_ITEM(out, Py_ssize_t(i), PyUnicode_FromString(v[i].c_str()));
   return out;
 }
+// A family from its JSON text, or one of libcvc's own by "cvc:<name>".
+inline cvc::world::world_family family_of(const std::string &family) {
+  if (cvc::world::is_world_family_name(family))
+    return cvc::world::world_family_named(family);
+  return cvc::world::world_family::from_json(family);
+}
+// JSON text as Python values (json.loads).
+inline PyObject *json_loads(const std::string &text) {
+  PyObject *json = PyImport_ImportModule("json");
+  if (!json)
+    throw std::runtime_error("pycvc: cannot import json");
+  PyObject *out = PyObject_CallMethod(json, "loads", "s", text.c_str());
+  Py_DECREF(json);
+  if (!out)
+    throw std::runtime_error("pycvc: json.loads failed");
+  return out;
+}
 } // namespace world_family_detail
 } // namespace pycvc
 %}
@@ -1005,26 +1027,64 @@ inline PyObject *string_list(const std::vector<std::string> &v) {
 %inline %{
 namespace pycvc {
 
+// libcvc's own families: their names, sorted; one's file as shipped (raises for a name libcvc
+// does not ship); the name of a family id ("" when libcvc ships none); and each family as a dict
+// (name, id, seeds (first, last), ranged and base: what `cvc terrain families` prints).
+PyObject *world_family_names() {
+  return world_family_detail::string_list(cvc::world::world_family_names());
+}
+std::string world_family_named(const std::string &name) {
+  cvc::world::world_family_named(name); // raises, naming the ones there are
+  return *cvc::world::world_family_text(name);
+}
+std::string world_family_name_of(const std::string &id) {
+  return cvc::world::world_family_name_of(id);
+}
+PyObject *world_families() {
+  const std::vector<cvc::world::world_family_entry> entries = cvc::world::world_family_entries();
+  PyObject *out = PyList_New(Py_ssize_t(entries.size()));
+  for (std::size_t i = 0; i < entries.size(); ++i) {
+    const cvc::world::world_family_entry &e = entries[i];
+    PyList_SET_ITEM(out, Py_ssize_t(i),
+                    Py_BuildValue("{s:s,s:s,s:(KK),s:s,s:s}", "name", e.name.c_str(), "id",
+                                  e.id.c_str(), "seeds", (unsigned long long)e.first,
+                                  (unsigned long long)e.last, "ranged", e.ranged.c_str(), "base",
+                                  e.base.c_str()));
+  }
+  return out;
+}
+
+// A spec's params (cvc.world_spec/1 JSON in) as a dict of Python values: every effective
+// parameter, reals as floats or ints as the spec writes them, enums by name (world_spec_params).
+PyObject *world_spec_params(const std::string &spec) {
+  const std::map<std::string, std::string> params =
+      cvc::world::world_spec_params(cvc::world::world_spec_from_json(spec));
+  std::string text = "{";
+  for (const auto &[name, value] : params)
+    text += (text.size() > 1 ? ",\"" : "\"") + name + "\":" + value;
+  return world_family_detail::json_loads(text + "}");
+}
+
 // A family's id (the SHA-256 of its canonical bytes) and its canonical bytes.
 std::string world_family_id(const std::string &family) {
-  return cvc::world::world_family::from_json(family).id();
+  return world_family_detail::family_of(family).id();
 }
 std::string world_family_canonical(const std::string &family) {
-  return cvc::world::world_family::from_json(family).canonical();
+  return world_family_detail::family_of(family).canonical();
 }
 // Its seed range: (first, last), inclusive.
 PyObject *world_family_seeds(const std::string &family) {
-  const cvc::world::world_family f = cvc::world::world_family::from_json(family);
+  const cvc::world::world_family f = world_family_detail::family_of(family);
   return Py_BuildValue("(KK)", (unsigned long long)f.first(), (unsigned long long)f.last());
 }
 // Member i's spec (cvc.world_spec/1 JSON, with the inputs' URI hints): seed i, ranged params drawn.
 std::string world_family_member(const std::string &family, unsigned long long i) {
-  return cvc::world::world_spec_json(cvc::world::world_family::from_json(family).member(i));
+  return cvc::world::world_spec_json(world_family_detail::family_of(family).member(i));
 }
 // The world ids of members first..last (inclusive), in order. Runs without the GIL.
 PyObject *world_family_member_ids(const std::string &family, unsigned long long first,
                                   unsigned long long last) {
-  const cvc::world::world_family f = cvc::world::world_family::from_json(family);
+  const cvc::world::world_family f = world_family_detail::family_of(family);
   if (first > last || !f.contains(first) || !f.contains(last))
     throw std::out_of_range("world_family_member_ids: " + std::to_string(first) + ".." +
                             std::to_string(last) + " is not inside the family's seeds");
@@ -1048,14 +1108,14 @@ std::string world_split_canonical(const std::string &split) {
   return cvc::world::world_split_canonical(cvc::world::world_split_from_json(split));
 }
 // A role's world ids (its index ranges' members, then its ids); `family` is the split's family's
-// text, needed when the role lists index ranges. A sealed role raises: open its manifest from its
-// sealed store. Runs without the GIL.
+// text or "cvc:<name>", needed when the role lists index ranges unless the split's family is one
+// of libcvc's own. A sealed role raises: open its manifest from its sealed store. Runs without the
+// GIL.
 PyObject *world_split_members(const std::string &split, const std::string &role,
                               const std::string &family = "") {
   const cvc::world::world_split s = cvc::world::world_split_from_json(split);
-  std::optional<cvc::world::world_family> f;
-  if (!family.empty())
-    f = cvc::world::world_family::from_json(family);
+  std::optional<cvc::world::world_family> f =
+      family.empty() ? cvc::world::world_split_family(s) : world_family_detail::family_of(family);
   std::vector<std::string> ids;
   {
     pycvc::gil_release nogil;
@@ -1067,7 +1127,7 @@ PyObject *world_split_members(const std::string &split, const std::string &role,
 // no listed world id is also a member some role's range holds. Raises otherwise.
 void world_split_check(const std::string &split, const std::string &family) {
   const cvc::world::world_split s = cvc::world::world_split_from_json(split);
-  const cvc::world::world_family f = cvc::world::world_family::from_json(family);
+  const cvc::world::world_family f = world_family_detail::family_of(family);
   pycvc::gil_release nogil;
   cvc::world::world_split_check(s, f);
 }

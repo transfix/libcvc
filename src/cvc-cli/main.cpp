@@ -3868,12 +3868,15 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
       "                       --registry files\n"
       "  verify <id|spec>     make the world and print its digest and each layer's; exit 1 when\n"
       "                       --digest is given and differs\n"
-      "  family <family.json> its members, \"<index> <world id>\" a line (--range A..B for some;\n"
+      "  family <family>      its members, \"<index> <world id>\" a line (--range A..B for some;\n"
       "                       --specs for one spec a line, a registry file); --id prints the\n"
-      "                       family's id\n"
+      "                       family's id. A family is a family file or cvc:<name>, one of\n"
+      "                       libcvc's own (families)\n"
+      "  families [name]      libcvc's own families: each name, id, seeds, ranges and base\n"
+      "                       (--json: one JSON object a line); with a name, its file\n"
       "  split <split.json>   the split's id and each role's size, or --role R's world ids;\n"
-      "                       --family F.json checks it against its family (needed to list a\n"
-      "                       role of index ranges)\n"
+      "                       --family F checks it against its family (needed to list a role of\n"
+      "                       index ranges, unless the split's family is one of libcvc's own)\n"
       "  seal <manifest.json> write a cvc.world_manifest/1 into --store DIR; prints its digest\n"
       "  open <digest>        print a sealed manifest for --campaign NAME, logged in the store's\n"
       "                       open.log; a campaign's second open is refused unless --again\n\n"
@@ -3882,17 +3885,22 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
       "  cvc terrain resolve ad2ab8577294 --registry worlds.jsonl\n"
       "  cvc terrain verify ad2ab8577294 --registry worlds.jsonl --digest <64 hex>\n"
       "  cvc terrain family family.json --range 1..100 --specs > worlds.jsonl\n"
+      "  cvc terrain family cvc:town --range 100000..100031\n"
+      "  cvc terrain families\n"
       "  cvc terrain split split.json --family family.json --role train\n"
       "  cvc terrain seal test.json --store /campaigns/sealed\n"
       "  cvc terrain open <64 hex> --store /campaigns/sealed --campaign spring-run\n");
   std::string op, what, expect, range, role, family_file, store, campaign;
   std::vector<std::string> registries, inputs;
-  bool params = false, canonical = false, specs = false, family_id = false, again = false;
-  desc.add_options()("help,h", "show help")("op", po::value<std::string>(&op)->required(),
-                                            "hash, resolve, verify, family, split, seal or open")(
-      "what", po::value<std::string>(&what)->required(),
-      "a spec, family, split or manifest file, an id or an id prefix, or a sealed digest")(
-      "params", po::bool_switch(&params), "hash/verify: the file is generated_world params JSON")(
+  bool params = false, canonical = false, specs = false, family_id = false, again = false,
+       json = false;
+  desc.add_options()("help,h",
+                     "show help")("op", po::value<std::string>(&op)->required(),
+                                  "hash, resolve, verify, family, families, split, seal or open")(
+      "what", po::value<std::string>(&what),
+      "a spec, family, split or manifest file, cvc:<name>, an id or an id prefix, or a sealed "
+      "digest")("params", po::bool_switch(&params),
+                "hash/verify: the file is generated_world params JSON")(
       "input", po::value<std::vector<std::string>>(&inputs)->composing(),
       "NAME=PATH: an input file (building_library, terrain_file); repeatable")(
       "registry", po::value<std::vector<std::string>>(&registries)->composing(),
@@ -3903,8 +3911,10 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
       "range", po::value<std::string>(&range), "family: A..B, the members to list")(
       "specs", po::bool_switch(&specs), "family: print each member's spec, one a line")(
       "id", po::bool_switch(&family_id), "family: print the family's id")(
-      "role", po::value<std::string>(&role), "split: list this role's world ids")(
-      "family", po::value<std::string>(&family_file), "split: the split's family file")(
+      "json", po::bool_switch(&json), "families: one JSON object a line")(
+      "role", po::value<std::string>(&role),
+      "split: list this role's world ids")("family", po::value<std::string>(&family_file),
+                                           "split: the split's family (a file or cvc:<name>)")(
       "store", po::value<std::string>(&store), "seal/open: the sealed store's directory")(
       "campaign", po::value<std::string>(&campaign), "open: the campaign opening it")(
       "again", po::bool_switch(&again), "open: open it though the campaign has (logged)");
@@ -3917,6 +3927,8 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
     return 0;
   }
   po::notify(vm);
+  if (what.empty() && op != "families")
+    throw std::invalid_argument("terrain " + op + " needs a file, an id or a digest");
 
   namespace w = cvc::world;
   std::map<std::string, std::string> paths; // name -> path
@@ -3962,8 +3974,17 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
     std::cout << w::world_spec_json(w::resolve_world(app, what)) << "\n";
     return 0;
   }
+  if (op == "families") {
+    if (what.empty()) {
+      std::cout << w::world_families_listing(json);
+      return 0;
+    }
+    w::world_family_named(what); // for a name libcvc does not ship, throws naming the ones it does
+    std::cout << *w::world_family_text(what);
+    return 0;
+  }
   if (op == "family") {
-    const w::world_family f = w::world_family::from_json(read_text(what));
+    const w::world_family f = w::world_family_from_ref(what);
     if (family_id) {
       std::cout << f.id() << "\n";
       if (canonical)
@@ -3998,19 +4019,23 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
   }
   if (op == "split") {
     const w::world_split sp = w::world_split_from_json(read_text(what));
-    std::optional<w::world_family> fam;
-    if (!family_file.empty()) {
-      fam = w::world_family::from_json(read_text(family_file));
+    std::optional<w::world_family> fam =
+        family_file.empty() ? w::world_split_family(sp) : w::world_family_from_ref(family_file);
+    if (fam)
       w::world_split_check(sp, *fam);
-    }
     if (!role.empty()) {
       for (const std::string &id : w::world_split_members(sp, role, fam ? &*fam : nullptr))
         std::cout << id << "\n";
       return 0;
     }
     std::cout << "split   " << w::world_split_id(sp) << "\n";
-    if (!sp.family.empty())
-      std::cout << "family  " << sp.family << (fam ? " (checked)" : "") << "\n";
+    if (!sp.family.empty()) {
+      const std::string name = w::world_family_name_of(sp.family);
+      std::cout << "family  " << sp.family;
+      if (!name.empty())
+        std::cout << " (" << w::world_family_name_prefix() << name << ")";
+      std::cout << (fam ? " (checked)" : "") << "\n";
+    }
     for (const auto &[name, r] : sp.roles) {
       std::cout << "  " << name << std::string(name.size() < 12 ? 12 - name.size() : 1, ' ');
       if (!r.sealed.empty())
@@ -4041,7 +4066,8 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
   }
   if (op != "verify")
     throw std::runtime_error("Unknown terrain operation: " + op +
-                             " (use hash, resolve, verify, family, split, seal or open)");
+                             " (use hash, resolve, verify, family, families, split, seal or "
+                             "open)");
   const w::world_spec s = looks_like_id(what) && !std::ifstream(what) ? w::resolve_world(app, what)
                                                                       : spec_of_file(what);
   const w::world_input_resolver here = [&](const std::string &name, const w::world_input &in) {
