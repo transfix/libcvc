@@ -1443,7 +1443,8 @@ the shipped documents already load, and anything else is refused with a notifica
 - models: glTF (`.glb`) and OFF;
 - volumes: RawIV and MRC;
 - contours (`.contour`, `.ser`, `.cvcc`) and VolumeGridRover point classes (`.vgr`);
-- JSON, a heightfield's `terrain.json` among it, and PDB molecules;
+- JSON, a heightfield's `terrain.json` among it, and PDB molecules (`.pdb`, and PDBx/mmCIF's
+  `.cif` and `.mmcif`);
 - video: MP4;
 - cvcpkg data packages, which the registry's SHA-256 checks (§5.17).
 

@@ -585,8 +585,8 @@ jobs:
             # shellcheck disable=SC2086
             if ! git diff --name-only "$base" HEAD -- src/cvc/core inc/cvc/core src/cvc/state \
                    inc/cvc/state src/cvc/volume inc/cvc/volume src/cvc/geometry inc/cvc/geometry \
-                   src/cvc/ariadne inc/cvc/ariadne src/cvc/utility src/cvc/tests/port_tests.cmake \
-                   $sources \
+                   src/cvc/ariadne inc/cvc/ariadne src/cvc/utility src/cvc/mol inc/cvc/mol \
+                   src/cvc/tests/port_tests.cmake $sources \
                    src/cvc/tests/resumable_harness.h \
                    tools/volrover-goldens/inputs src/cvc/tests/data/volrover-goldens \
                    src/cvc/tests/data CMakeLists.txt src/cvc/CMakeLists.txt CMake \
