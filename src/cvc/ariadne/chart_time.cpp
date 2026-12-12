@@ -79,6 +79,10 @@ Wall wall_of(long long w) {
 bool local_tm(long long t, std::tm &out) {
   const std::time_t tt = static_cast<std::time_t>(t);
 #if defined(_WIN32)
+  // MSVC's localtime_s takes 1970 to 3000 only, and outside that calls the CRT's invalid-parameter
+  // handler (a fail-fast in a release build): no answer, so the time is shown as UTC.
+  if (t < 0 || t > 32535215999LL)
+    return false;
   return localtime_s(&out, &tt) == 0;
 #else
   return localtime_r(&tt, &out) != nullptr;

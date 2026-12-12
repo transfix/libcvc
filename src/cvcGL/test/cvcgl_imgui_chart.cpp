@@ -52,6 +52,10 @@ struct Session {
   ari::Runtime rt{app, "ui"};
   RecordingBackend be;
   explicit Session(ari::Widget root) {
+    // CreateContext keeps an earlier context current: this session's must be, for its frames (the
+    // time-axis check below opens a second session while the first is alive). On Windows the test
+    // and cvcGL.dll each have their own current context, so both are set.
+    ImGui::SetCurrentContext(ctx);
     cvc::gl::ImGuiBackend::setImGuiContext(ctx);
     ImGuiIO &io = ImGui::GetIO();
     io.DisplaySize = ImVec2(800.0f, 600.0f);
@@ -179,6 +183,8 @@ int main() {
     chk(tst("ui.seek").value() == "1796742000",
         "a click on a time axis picks the nearest x in seconds (" + tst("ui.seek").value() + ")");
   }
+  ImGui::SetCurrentContext(s.ctx); // the time-axis session's destructor left none current
+  cvc::gl::ImGuiBackend::setImGuiContext(s.ctx);
 
   std::printf("%s\n", failures ? "FAILED" : "PASSED");
   return failures ? 1 : 0;

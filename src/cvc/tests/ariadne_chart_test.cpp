@@ -476,6 +476,27 @@ TEST(AriadneChart, TimeTextsAndRanges) {
   EXPECT_EQ(chart_time_named("0"), ChartTime::None);
 }
 
+// Edge times: the epoch, before it, far after it and beyond any time. UTC is plain arithmetic; the
+// local zone asks the system, which on Windows answers only from 1970 to 3000 (outside that, UTC).
+TEST(AriadneChart, TimeAxisAtEdgeTimes) {
+  const ChartTime u = ChartTime::Utc, l = ChartTime::Local;
+  EXPECT_EQ(chart_time_text(0.0, u, kHour), "Jan 01 00:00 UTC");
+  EXPECT_EQ(chart_time_text(-kDay, u, kHour), "Dec 31 00:00 UTC");
+  EXPECT_EQ(chart_time_range(-kHour, kHour, u), "Dec 31 23:00..Jan 01 01:00 UTC");
+  EXPECT_EQ(tick_texts(chart_time_ticks(-kHour, kHour, u, 8)),
+            (std::vector<std::string>{"23:00", "23:15", "23:30", "23:45", "Jan 01", "00:15",
+                                      "00:30", "00:45", "01:00"}));
+  EXPECT_EQ(chart_time_text(1e11, u, kHour), "Nov 16 09:46 UTC") << "the year 5138";
+  EXPECT_EQ(chart_time_text(1e13, u, kHour), "1e+13") << "not a time: a number";
+  EXPECT_TRUE(chart_time_ticks(-1e13, 1e13, u, 8).empty());
+  for (const double t : {0.0, -kDay, -1e10, 1e11, 32535215999.0 + kDay, 1e13}) {
+    // Whatever the zone, each answers (a time or a number) and none aborts.
+    EXPECT_FALSE(chart_time_text(t, l, kHour).empty()) << t;
+    EXPECT_FALSE(chart_time_range(t, t + kHour, l).empty()) << t;
+    chart_time_ticks(t, t + kHour, l, 8);
+  }
+}
+
 // The local zone: ticks on its own wall clock, named by its abbreviation (or its offset).
 TEST(AriadneChart, TimeAxisInTheLocalZone) {
 #ifdef _WIN32
