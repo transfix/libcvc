@@ -181,8 +181,10 @@ template <class Pred> bool pump_until(Runtime &rt, Pred pred, int budget_ms = 10
 }
 
 // Run `program` as a program of the mount at `scope`, pumping frames until it ends: "", or why it
-// failed or did not end.
-std::string run_in(Runtime &rt, const std::string &scope, const std::string &program) {
+// failed or did not end. `render` false pumps drain() alone, so no frame is drawn while it runs:
+// what it asks reaches the next frame together, however many pumps it took.
+std::string run_in(Runtime &rt, const std::string &scope, const std::string &program,
+                   bool render = true) {
   bool ended = false;
   std::string how = "unset";
   LaneProcess p;
@@ -194,7 +196,12 @@ std::string run_in(Runtime &rt, const std::string &scope, const std::string &pro
     how = h;
   };
   rt.start_process(std::move(p));
-  return pump_until(rt, [&] { return ended; }) ? how : "timed out";
+  if (render)
+    return pump_until(rt, [&] { return ended; }) ? how : "timed out";
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!ended && std::chrono::steady_clock::now() < deadline)
+    rt.drain();
+  return ended ? how : "timed out";
 }
 
 MainWindow from(const std::vector<std::pair<std::string, std::string>> &leaves,
@@ -1200,9 +1207,12 @@ TEST(MainWindowLook, OneChangeASecondAndTheLatestWins) {
     burst += " (app-set-main-window (dict \"show\" \"color\" \"color\" \"0," + std::to_string(i) +
              ",0\"))";
   burst += ")";
-  EXPECT_EQ(run_in(s.rt(), "ui.shell.includes.racer", burst), "");
-  ASSERT_TRUE(pump_until(s.rt(), [&] { return look_leaf(s, "set_by") == "Racer"; }));
-  const auto first = std::chrono::steady_clock::now();
+  // No frame while it runs: a slow pump takes it in slices, and a frame between two would write
+  // the look asked for so far.
+  EXPECT_EQ(run_in(s.rt(), "ui.shell.includes.racer", burst, /*render=*/false), "");
+  const auto first = std::chrono::steady_clock::now(); // before the frame that writes it
+  s.rt().render();
+  ASSERT_EQ(look_leaf(s, "set_by"), "Racer") << "the next frame writes it";
   EXPECT_EQ(look_leaf(s, "color"), "0,10,0") << "one look, the last";
   EXPECT_EQ(set_look(s, kRed), "granted");
   s.rt().render();

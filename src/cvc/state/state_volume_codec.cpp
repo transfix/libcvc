@@ -13,11 +13,16 @@
 #include <cmath>
 #include <cstring>
 #include <cvc/core/app.h>
+#include <cvc/geometry/contours.h>
 #include <cvc/geometry/geometry.h>
+#include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
 #include <cvc/state/state_volume_codec.h>
+#include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
 #include <initializer_list>
+#include <memory>
+#include <set>
 #include <stdexcept>
 
 namespace cvc {
@@ -373,10 +378,21 @@ void check_or_throw(const char *who,
     throw std::runtime_error(std::string(who) + ": " + c.refusal);
 }
 
+// The payload `val` holds: a T, or a shared_ptr to one (as the data store keeps its outputs).
+template <class T> const T &payload_of(const boost::any &val) {
+  if (const T *v = boost::any_cast<T>(&val))
+    return *v;
+  if (const auto *s = boost::any_cast<std::shared_ptr<const T>>(&val); s && *s)
+    return **s;
+  if (const auto *s = boost::any_cast<std::shared_ptr<T>>(&val); s && *s)
+    return **s;
+  throw boost::bad_any_cast();
+}
+
 // ---- volume codec ----
 
 std::vector<unsigned char> encode_volume(const boost::any &val) {
-  const volume &vol = boost::any_cast<const volume &>(val);
+  const volume &vol = payload_of<volume>(val);
 
   const std::uint64_t xdim = vol.XDim();
   const std::uint64_t ydim = vol.YDim();
@@ -457,7 +473,7 @@ boost::any decode_volume(app &ctx, const std::vector<unsigned char> &bytes) {
 // ---- geometry codec ----
 
 std::vector<unsigned char> encode_geometry(const boost::any &val) {
-  const geometry &geo = boost::any_cast<const geometry &>(val);
+  const geometry &geo = payload_of<geometry>(val);
 
   const auto &pts = geo.const_points();
   const auto &nrm = geo.const_normals();
@@ -649,7 +665,7 @@ boost::any decode_geometry(app &ctx, const std::vector<unsigned char> &bytes) {
 // ---- image codec ----
 
 std::vector<unsigned char> encode_image(const boost::any &val) {
-  const image &img = boost::any_cast<const image &>(val);
+  const image &img = payload_of<image>(val);
   const bool empty = img.empty();
   std::vector<unsigned char> out;
   out.reserve(20 + (empty ? 0 : img.size_bytes()));
@@ -679,6 +695,542 @@ boost::any decode_image(const std::vector<unsigned char> &bytes) {
                           static_cast<image::data_type>(type), p));
 }
 
+// ---- point classes, contours and height fields (what a sandbox process decodes, SH17d) ----
+// Each is walked once to check it (no `out`: nothing is allocated from its counts) and, by its
+// decoder, once more to build it.
+
+constexpr unsigned char PTS_MAGIC[4] = {'C', 'V', 'P', '1'};
+constexpr unsigned char CTR_MAGIC[4] = {'C', 'V', 'C', '1'};
+constexpr unsigned char HGT_MAGIC[4] = {'C', 'V', 'H', '1'};
+
+std::uint64_t left_of(const unsigned char *p, const unsigned char *end) {
+  return static_cast<std::uint64_t>(end - p);
+}
+
+// Whether `count` items of at least `each` bytes fit in what is left.
+bool fits(std::uint64_t count, std::uint64_t each, const unsigned char *p,
+          const unsigned char *end) {
+  return count <= left_of(p, end) / each;
+}
+
+void write_i32(std::vector<unsigned char> &out, int v) {
+  std::uint32_t bits;
+  std::memcpy(&bits, &v, 4);
+  write_u32(out, bits);
+}
+
+void write_f32(std::vector<unsigned char> &out, float v) {
+  std::uint32_t bits;
+  static_assert(sizeof(float) == 4, "float must be 4 bytes");
+  std::memcpy(&bits, &v, 4);
+  write_u32(out, bits);
+}
+
+int as_i32(std::uint32_t bits) {
+  int v;
+  std::memcpy(&v, &bits, 4);
+  return v;
+}
+
+float as_f32(std::uint32_t bits) {
+  float v;
+  std::memcpy(&v, &bits, 4);
+  return v;
+}
+
+void write_colour(std::vector<unsigned char> &out, const std::vector<double> &rgb) {
+  write_u32(out, static_cast<std::uint32_t>(rgb.size()));
+  for (const double v : rgb)
+    write_f64(out, v);
+}
+
+// A colour: its count, then its values. Strict: three, each finite. `what` names its owner.
+bool walk_colour(const unsigned char *&p, const unsigned char *end, const buffer_caps &caps,
+                 const std::string &what, buffer_check &c, std::vector<double> *out) {
+  std::uint32_t n;
+  if (!read_u32(p, end, n)) {
+    c.refusal = "a truncated " + what;
+    return false;
+  }
+  if (!fits(n, 8, p, end)) {
+    c.refusal =
+        std::string(kClaimsMore) + " (" + what + "'s colour of " + std::to_string(n) + " values)";
+    return false;
+  }
+  if (caps.strict && n != 3) {
+    c.refusal = what + " has a colour of " + std::to_string(n) + " values, not three";
+    return false;
+  }
+  if (out)
+    out->assign(n, 0.0);
+  for (std::uint32_t i = 0; i < n; ++i) {
+    double v;
+    read_f64(p, end, v);
+    if (caps.strict && !std::isfinite(v)) {
+      c.refusal = what + " has a colour that is not finite";
+      return false;
+    }
+    if (out)
+      (*out)[i] = v;
+  }
+  return true;
+}
+
+// Wire format: magic 'C','V','P','1'; the class count (u64); per class: its name (u32 length,
+// bytes), its colour (u32 count, f64 each), radius (f64), variable and timestep (i32 each), its
+// point count (u64), then three i32 voxel indices per point.
+buffer_check walk_point_classes(const unsigned char *data, std::size_t size,
+                                const buffer_caps &caps, point_classes *out) {
+  buffer_check c;
+  const unsigned char *p = data;
+  const unsigned char *const end = data + size;
+  if (size < 4 || std::memcmp(p, PTS_MAGIC, 4) != 0) {
+    c.refusal = "not point classes (its magic)";
+    return c;
+  }
+  p += 4;
+  std::uint64_t count;
+  if (!read_u64(p, end, count)) {
+    c.refusal = "a truncated header";
+    return c;
+  }
+  constexpr std::uint64_t kClassMin = 4 + 4 + 8 + 4 + 4 + 8; // a class with no name or points
+  if (!fits(count, kClassMin, p, end)) {
+    c.refusal = std::string(kClaimsMore) + " (" + std::to_string(count) + " classes in " +
+                std::to_string(left_of(p, end)) + " bytes)";
+    return c;
+  }
+  std::uint64_t points = 0;
+  for (std::uint64_t i = 0; i < count; ++i) {
+    const std::string what = "class " + std::to_string(i);
+    point_class pc;
+    std::uint32_t ncolour = 0;
+    if (!read_str(p, end, pc.name)) {
+      c.refusal = "a truncated " + what;
+      return c;
+    }
+    if (caps.strict && pc.name.empty()) {
+      c.refusal = what + " has no name";
+      return c;
+    }
+    const unsigned char *colour_at = p;
+    if (!walk_colour(p, end, caps, what, c, out ? &pc.color : nullptr))
+      return c;
+    read_u32(colour_at, end, ncolour);
+    std::uint32_t variable, timestep;
+    std::uint64_t n;
+    if (!read_f64(p, end, pc.radius) || !read_u32(p, end, variable) ||
+        !read_u32(p, end, timestep) || !read_u64(p, end, n)) {
+      c.refusal = "a truncated " + what;
+      return c;
+    }
+    pc.variable = as_i32(variable);
+    pc.timestep = as_i32(timestep);
+    if (caps.strict && (!std::isfinite(pc.radius) || pc.radius < 0)) {
+      c.refusal = what + " has a radius that is not a finite size";
+      return c;
+    }
+    if (caps.strict && (pc.variable < 0 || pc.timestep < 0)) {
+      c.refusal = what + " marks a negative variable or timestep";
+      return c;
+    }
+    if (!fits(n, 12, p, end)) {
+      c.refusal = std::string(kClaimsMore) + " (" + what + "'s " + std::to_string(n) +
+                  " points in " + std::to_string(left_of(p, end)) + " bytes)";
+      return c;
+    }
+    points += n; // each n fits the buffer: no overflow
+    if (caps.max_vertices && points > caps.max_vertices) {
+      c.refusal = past("points", points, caps.max_vertices);
+      return c;
+    }
+    if (out)
+      pc.points.resize(3 * n);
+    for (std::uint64_t j = 0; j < 3 * n; ++j) {
+      std::uint32_t bits;
+      read_u32(p, end, bits);
+      const int v = as_i32(bits);
+      if (caps.strict && v < 0) {
+        c.refusal = what + " has a negative voxel index";
+        return c;
+      }
+      if (out)
+        pc.points[j] = v;
+    }
+    c.bytes += sizeof(point_class) + pc.name.size() + 8 * std::uint64_t{ncolour} + 12 * n;
+    if (out)
+      out->classes.push_back(std::move(pc));
+  }
+  finish_check(c, left_of(p, end), caps);
+  return c;
+}
+
+buffer_check check_point_classes(const unsigned char *data, std::size_t size,
+                                 const buffer_caps &caps) {
+  return walk_point_classes(data, size, caps, nullptr);
+}
+
+std::vector<unsigned char> encode_point_classes(const boost::any &val) {
+  const point_classes &pcs = payload_of<point_classes>(val);
+  std::vector<unsigned char> out(PTS_MAGIC, PTS_MAGIC + 4);
+  write_u64(out, pcs.classes.size());
+  for (const point_class &pc : pcs.classes) {
+    write_str(out, pc.name);
+    write_colour(out, pc.color);
+    write_f64(out, pc.radius);
+    write_i32(out, pc.variable);
+    write_i32(out, pc.timestep);
+    write_u64(out, pc.points.size() / 3);
+    for (std::size_t j = 0; j < pc.points.size() / 3 * 3; ++j)
+      write_i32(out, pc.points[j]);
+  }
+  return out;
+}
+
+boost::any decode_point_classes(const std::vector<unsigned char> &bytes) {
+  check_or_throw("decode_point_classes", check_point_classes, bytes);
+  point_classes out;
+  walk_point_classes(bytes.data(), bytes.size(), buffer_caps{}, &out);
+  return boost::any(std::move(out));
+}
+
+// Wire format: magic 'C','V','C','1'; z_spacing and z_origin (f64); the component count (u64) and
+// per component its name (u32 length, bytes), colour (u32 count, f64 each) and visible (u32: 0
+// or 1); the slice count (u64) and per slice, in ascending index order, its index (i32), its z
+// (f64, NaN when the spacing gives it) and its group count (u64); per group, in ascending name
+// order, the component's name and its polygon count (u64); per polygon its vertex count (u64),
+// then x, y (f64 each) per vertex.
+buffer_check walk_contours(const unsigned char *data, std::size_t size, const buffer_caps &caps,
+                           contour_stack *out) {
+  buffer_check c;
+  const unsigned char *p = data;
+  const unsigned char *const end = data + size;
+  if (size < 4 || std::memcmp(p, CTR_MAGIC, 4) != 0) {
+    c.refusal = "not contours (its magic)";
+    return c;
+  }
+  p += 4;
+  double spacing, origin;
+  std::uint64_t ncomponents;
+  if (!read_f64(p, end, spacing) || !read_f64(p, end, origin) || !read_u64(p, end, ncomponents)) {
+    c.refusal = "a truncated header";
+    return c;
+  }
+  if (caps.strict && (!std::isfinite(spacing) || spacing <= 0 || !std::isfinite(origin))) {
+    c.refusal = "a slice spacing or origin that is not finite";
+    return c;
+  }
+  if (out) {
+    out->z_spacing = spacing;
+    out->z_origin = origin;
+  }
+  if (!fits(ncomponents, 4 + 4 + 4, p, end)) {
+    c.refusal = std::string(kClaimsMore) + " (" + std::to_string(ncomponents) + " components)";
+    return c;
+  }
+  std::set<std::string> names;
+  for (std::uint64_t i = 0; i < ncomponents; ++i) {
+    const std::string what = "component " + std::to_string(i);
+    contour_component cc;
+    std::uint32_t visible;
+    if (!read_str(p, end, cc.name)) {
+      c.refusal = "a truncated " + what;
+      return c;
+    }
+    if (caps.strict && (cc.name.empty() || !names.insert(cc.name).second)) {
+      c.refusal = what + (cc.name.empty() ? " has no name" : " has the name of another");
+      return c;
+    }
+    if (!walk_colour(p, end, caps, what, c, out ? &cc.color : nullptr))
+      return c;
+    if (!read_u32(p, end, visible)) {
+      c.refusal = "a truncated " + what;
+      return c;
+    }
+    if (caps.strict && visible > 1) {
+      c.refusal = what + " is neither visible nor hidden";
+      return c;
+    }
+    cc.visible = visible != 0;
+    c.bytes += sizeof(contour_component) + cc.name.size() + 24;
+    if (out)
+      out->components.push_back(std::move(cc));
+  }
+  std::uint64_t nslices;
+  if (!read_u64(p, end, nslices)) {
+    c.refusal = "a truncated header";
+    return c;
+  }
+  if (!fits(nslices, 4 + 8 + 8, p, end)) {
+    c.refusal = std::string(kClaimsMore) + " (" + std::to_string(nslices) + " slices)";
+    return c;
+  }
+  std::uint64_t vertices = 0;
+  int last_index = 0;
+  for (std::uint64_t i = 0; i < nslices; ++i) {
+    std::uint32_t index_bits;
+    double z;
+    std::uint64_t ngroups;
+    if (!read_u32(p, end, index_bits) || !read_f64(p, end, z) || !read_u64(p, end, ngroups)) {
+      c.refusal = "a truncated slice";
+      return c;
+    }
+    const int index = as_i32(index_bits);
+    const std::string what = "slice " + std::to_string(index);
+    if (caps.strict && i > 0 && index <= last_index) {
+      c.refusal = what + " is not after slice " + std::to_string(last_index);
+      return c;
+    }
+    last_index = index;
+    if (caps.strict && std::isinf(z)) {
+      c.refusal = what + " has a plane that is not finite";
+      return c;
+    }
+    if (!fits(ngroups, 4 + 8, p, end)) {
+      c.refusal =
+          std::string(kClaimsMore) + " (" + what + "'s " + std::to_string(ngroups) + " components)";
+      return c;
+    }
+    contour_slice slice;
+    slice.z = z;
+    std::string last;
+    for (std::uint64_t g = 0; g < ngroups; ++g) {
+      std::string name;
+      std::uint64_t npolys;
+      if (!read_str(p, end, name) || !read_u64(p, end, npolys)) {
+        c.refusal = "a truncated " + what;
+        return c;
+      }
+      if (caps.strict && (name.empty() || (g > 0 && name <= last))) {
+        c.refusal = what + "'s components are not named in order";
+        return c;
+      }
+      if (!fits(npolys, 8, p, end)) {
+        c.refusal =
+            std::string(kClaimsMore) + " (" + what + "'s " + std::to_string(npolys) + " polygons)";
+        return c;
+      }
+      std::vector<contour_polygon> polys;
+      if (out)
+        polys.resize(npolys);
+      for (std::uint64_t k = 0; k < npolys; ++k) {
+        std::uint64_t nv;
+        if (!read_u64(p, end, nv)) {
+          c.refusal = "a truncated " + what;
+          return c;
+        }
+        if (!fits(nv, 16, p, end)) {
+          c.refusal = std::string(kClaimsMore) + " (" + what + "'s polygon of " +
+                      std::to_string(nv) + " vertices)";
+          return c;
+        }
+        vertices += nv; // each nv fits the buffer: no overflow
+        if (caps.max_vertices && vertices > caps.max_vertices) {
+          c.refusal = past("vertices", vertices, caps.max_vertices);
+          return c;
+        }
+        if (out)
+          polys[k].xy.resize(2 * nv);
+        for (std::uint64_t v = 0; v < 2 * nv; ++v) {
+          double x;
+          read_f64(p, end, x);
+          if (caps.strict && !std::isfinite(x)) {
+            c.refusal = what + " has a vertex that is not finite";
+            return c;
+          }
+          if (out)
+            polys[k].xy[v] = x;
+        }
+        c.bytes += sizeof(contour_polygon) + 16 * nv;
+      }
+      c.bytes += 64 + name.size();
+      last = name;
+      if (out)
+        slice.components.emplace(std::move(name), std::move(polys));
+    }
+    c.bytes += sizeof(contour_slice) + 32;
+    if (out)
+      out->slices[index] = std::move(slice);
+  }
+  finish_check(c, left_of(p, end), caps);
+  return c;
+}
+
+buffer_check check_contours(const unsigned char *data, std::size_t size, const buffer_caps &caps) {
+  return walk_contours(data, size, caps, nullptr);
+}
+
+std::vector<unsigned char> encode_contours(const boost::any &val) {
+  const contour_stack &s = payload_of<contour_stack>(val);
+  std::vector<unsigned char> out(CTR_MAGIC, CTR_MAGIC + 4);
+  write_f64(out, s.z_spacing);
+  write_f64(out, s.z_origin);
+  write_u64(out, s.components.size());
+  for (const contour_component &cc : s.components) {
+    write_str(out, cc.name);
+    write_colour(out, cc.color);
+    write_u32(out, cc.visible ? 1u : 0u);
+  }
+  write_u64(out, s.slices.size());
+  for (const auto &[index, slice] : s.slices) {
+    write_i32(out, index);
+    write_f64(out, slice.z);
+    write_u64(out, slice.components.size());
+    for (const auto &[name, polys] : slice.components) {
+      write_str(out, name);
+      write_u64(out, polys.size());
+      for (const contour_polygon &poly : polys) {
+        write_u64(out, poly.xy.size() / 2);
+        for (std::size_t v = 0; v < poly.xy.size() / 2 * 2; ++v)
+          write_f64(out, poly.xy[v]);
+      }
+    }
+  }
+  return out;
+}
+
+boost::any decode_contours(const std::vector<unsigned char> &bytes) {
+  check_or_throw("decode_contours", check_contours, bytes);
+  contour_stack out;
+  walk_contours(bytes.data(), bytes.size(), buffer_caps{}, &out);
+  return boost::any(std::move(out));
+}
+
+// Wire format: magic 'C','V','H','1'; rows and cols (u32: both 0, or each at least 2); x0, y0, dx
+// and dy (f64); rows * cols heights (f32, row-major, row 0 first, NaN a hole); the material count
+// (u64: 0, or one per cell) and the materials (u16 each).
+buffer_check walk_height_field(const unsigned char *data, std::size_t size, const buffer_caps &caps,
+                               std::vector<float> *heights,
+                               std::vector<geometry::face_material_t> *materials, int *dims,
+                               double *frame) {
+  buffer_check c;
+  const unsigned char *p = data;
+  const unsigned char *const end = data + size;
+  if (size < 4 || std::memcmp(p, HGT_MAGIC, 4) != 0) {
+    c.refusal = "not a height field (its magic)";
+    return c;
+  }
+  p += 4;
+  std::uint32_t rows, cols;
+  double f[4];
+  if (!read_u32(p, end, rows) || !read_u32(p, end, cols) || !read_f64(p, end, f[0]) ||
+      !read_f64(p, end, f[1]) || !read_f64(p, end, f[2]) || !read_f64(p, end, f[3])) {
+    c.refusal = "a truncated header";
+    return c;
+  }
+  const bool empty = rows == 0 && cols == 0;
+  if (!empty && (rows < 2 || cols < 2 || rows > 0x7fffffffu || cols > 0x7fffffffu)) {
+    c.refusal = "a grid of " + std::to_string(rows) + " x " + std::to_string(cols) + " samples";
+    return c;
+  }
+  if (!empty && (!std::isfinite(f[0]) || !std::isfinite(f[1]) || !std::isfinite(f[2]) ||
+                 !std::isfinite(f[3]) || f[2] <= 0 || f[3] <= 0)) {
+    c.refusal = "a grid whose origin or spacing is not finite and positive";
+    return c;
+  }
+  const std::uint64_t samples = std::uint64_t{rows} * cols; // < 2^62
+  const std::uint64_t cells = empty ? 0 : std::uint64_t{rows - 1} * (cols - 1);
+  if (caps.max_vertices && samples > caps.max_vertices) {
+    c.refusal = past("samples", samples, caps.max_vertices);
+    return c;
+  }
+  if (caps.max_triangles && 2 * cells > caps.max_triangles) {
+    c.refusal = past("triangles", 2 * cells, caps.max_triangles);
+    return c;
+  }
+  if (!fits(samples, 4, p, end)) {
+    c.refusal = std::string(kClaimsMore) + " (" + std::to_string(samples) + " heights in " +
+                std::to_string(left_of(p, end)) + " bytes)";
+    return c;
+  }
+  if (heights)
+    heights->resize(samples);
+  for (std::uint64_t i = 0; i < samples; ++i) {
+    std::uint32_t bits;
+    read_u32(p, end, bits);
+    const float h = as_f32(bits);
+    if (caps.strict && std::isinf(h)) {
+      c.refusal = "a height that is not finite";
+      return c;
+    }
+    if (heights)
+      (*heights)[i] = h;
+  }
+  std::uint64_t nmat;
+  if (!read_u64(p, end, nmat)) {
+    c.refusal = "a truncated material count";
+    return c;
+  }
+  if (nmat != 0 && nmat != cells) {
+    c.refusal = std::to_string(nmat) + " materials for " + std::to_string(cells) + " cells";
+    return c;
+  }
+  if (!fits(nmat, 2, p, end)) {
+    c.refusal = std::string(kClaimsMore) + " (" + std::to_string(nmat) + " materials)";
+    return c;
+  }
+  if (materials)
+    materials->resize(nmat);
+  for (std::uint64_t i = 0; i < nmat; ++i) {
+    const std::uint16_t m = static_cast<std::uint16_t>(p[0] | (p[1] << 8));
+    p += 2;
+    if (materials)
+      (*materials)[i] = m;
+  }
+  if (dims) {
+    dims[0] = static_cast<int>(rows);
+    dims[1] = static_cast<int>(cols);
+  }
+  if (frame)
+    std::copy(f, f + 4, frame);
+  // The grid and the mesh it makes: a vertex (point, normal, texture coordinate) per sample, two
+  // triangles per cell, each with its material.
+  c.bytes = samples * (4 + 64) + cells * (2 * 24 + 4) + nmat * 2;
+  finish_check(c, left_of(p, end), caps);
+  return c;
+}
+
+buffer_check check_height_field(const unsigned char *data, std::size_t size,
+                                const buffer_caps &caps) {
+  return walk_height_field(data, size, caps, nullptr, nullptr, nullptr, nullptr);
+}
+
+std::vector<unsigned char> encode_height_field(const boost::any &val) {
+  const height_field &t = payload_of<height_field>(val);
+  std::vector<unsigned char> out(HGT_MAGIC, HGT_MAGIC + 4);
+  const bool empty = t.rows() < 2 || t.cols() < 2;
+  write_u32(out, empty ? 0u : static_cast<std::uint32_t>(t.rows()));
+  write_u32(out, empty ? 0u : static_cast<std::uint32_t>(t.cols()));
+  write_f64(out, t.x0());
+  write_f64(out, t.y0());
+  write_f64(out, t.dx());
+  write_f64(out, t.dy());
+  if (!empty)
+    for (const float h : t.heights())
+      write_f32(out, h);
+  const std::vector<geometry::face_material_t> &m = t.cell_materials();
+  write_u64(out, empty ? 0 : m.size());
+  if (!empty)
+    for (const geometry::face_material_t id : m) {
+      out.push_back(static_cast<unsigned char>(id & 0xff));
+      out.push_back(static_cast<unsigned char>((id >> 8) & 0xff));
+    }
+  return out;
+}
+
+boost::any decode_height_field(const std::vector<unsigned char> &bytes) {
+  check_or_throw("decode_height_field", check_height_field, bytes);
+  std::vector<float> heights;
+  std::vector<geometry::face_material_t> materials;
+  int dims[2] = {0, 0};
+  double frame[4] = {0, 0, 1, 1};
+  walk_height_field(bytes.data(), bytes.size(), buffer_caps{}, &heights, &materials, dims, frame);
+  if (dims[0] == 0)
+    return boost::any(height_field());
+  return boost::any(height_field(dims[0], dims[1], frame[0], frame[1], frame[2], frame[3],
+                                 std::move(heights), std::move(materials)));
+}
+
 } // anonymous namespace
 
 void register_volume_geometry_codecs(app &ctx, state_codec_registry &registry) {
@@ -692,6 +1244,12 @@ void register_volume_geometry_codecs(app &ctx, state_codec_registry &registry) {
       [a](const std::vector<unsigned char> &bytes) { return decode_geometry(*a, bytes); },
       "cvc.geometry.v1");
   registry.register_codec("cvc::image", encode_image, decode_image, "cvc.image.v1");
+  registry.register_codec("cvc::point_classes", encode_point_classes, decode_point_classes,
+                          "cvc.point_classes.v1");
+  registry.register_codec("cvc::contour_stack", encode_contours, decode_contours,
+                          "cvc.contours.v1");
+  registry.register_codec("cvc::height_field", encode_height_field, decode_height_field,
+                          "cvc.height_field.v1");
 }
 
 buffer_caps sandbox_buffer_caps() {
@@ -713,6 +1271,12 @@ buffer_check check_buffer(const std::string &type_name, const unsigned char *dat
     return check_geometry(data, size, caps);
   if (type_name == "cvc::image")
     return check_image(data, size, caps);
+  if (type_name == "cvc::point_classes")
+    return check_point_classes(data, size, caps);
+  if (type_name == "cvc::contour_stack")
+    return check_contours(data, size, caps);
+  if (type_name == "cvc::height_field")
+    return check_height_field(data, size, caps);
   buffer_check c;
   c.refusal = "no check for data of type '" + type_name.substr(0, 64) + "'";
   return c;
@@ -724,7 +1288,8 @@ bool has_buffer_check(const std::string &type_name) {
 }
 
 std::vector<std::string> buffer_check_types() {
-  return {"cvc::volume", "cvc::geometry", "cvc::image"};
+  return {"cvc::volume",        "cvc::geometry",      "cvc::image",
+          "cvc::point_classes", "cvc::contour_stack", "cvc::height_field"};
 }
 
 } // namespace cvc

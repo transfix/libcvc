@@ -296,8 +296,19 @@ TEST(ServerLinkTest, AnAnswerSettlesItsWaiterOnce) {
     EXPECT_FALSE(ok);
     why = error;
   });
+  EXPECT_FALSE(link.closed());
   link.close();
+  EXPECT_TRUE(link.closed());
   EXPECT_EQ(why, "the Python program has ended");
+
+  // A wait made after close() is answered by no one but the relay, which can tell (closed()):
+  // arisrvx's stream admit answers it itself.
+  bool late = false;
+  const std::uint64_t after =
+      link.await_answer([&](bool ok, const se::value_t &, const std::string &) { late = !ok; });
+  EXPECT_FALSE(late);
+  EXPECT_TRUE(link.answer(after, false, se::value_t(), "stopped"));
+  EXPECT_TRUE(late);
 }
 
 TEST(ServerLinkTest, ARequestWaitsForItsAnswerOrItsTimeout) {

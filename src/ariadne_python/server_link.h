@@ -84,8 +84,12 @@ public:
   };
   void post(Event event);
   void post(std::string kind) { post(Event{std::move(kind), 0, {}}); }
-  // next() returns false once the queue is closed and empty: the waker thread ends.
+  // next() returns false once the queue is closed and empty: the waker thread ends. close() also
+  // answers everything that waits (await_answer) with false.
   void close();
+  // Whether close() has been called: the program is ending, and an answer awaited from now on
+  // never comes unless the relay gives it (answer()).
+  bool closed() const;
   // Block until an event, then true with it; false once closed.
   bool next(Event &event);
 
@@ -141,6 +145,20 @@ public:
   // The principal's prefixes; false when the hook has not answered for it.
   bool scope_of(const std::string &principal, std::vector<std::string> &prefixes) const;
   std::vector<std::string> take_scope_refreshes();
+
+  // ── relay byte streams (RELAY_STREAMS.md §3) ─────────────────────────────────────────────────
+  // The program has a stream_admit hook (@host.stream_admit): the relay asks it about each stream
+  // a participant opens, once its own check has passed, with a "stream_admit" event, [principal
+  // id, from pid, to pid, tag], answered (answer()) with [admit, rate, reason]. And it has a
+  // stream_closed hook (@host.stream_closed): the relay posts a "stream_closed" event, [handle,
+  // from pid, to pid, bytes, code], as each stream closes. Both are lists of str, so they need no
+  // pycvc. Said before it serves.
+  void set_stream_hooks(bool admit, bool closed) {
+    admits_streams_.store(admit);
+    hears_stream_closes_.store(closed);
+  }
+  bool admits_streams() const { return admits_streams_.load(); }
+  bool hears_stream_closes() const { return hears_stream_closes_.load(); }
 
   // ── bridged users (room chat) ────────────────────────────────────────────────────────────────
   // The relay's room, which the program's bridge ops name. Set before the program starts.
@@ -256,6 +274,7 @@ private:
 
   std::atomic<bool> converts_{false};
   std::atomic<bool> authenticates_{false};
+  std::atomic<bool> admits_streams_{false}, hears_stream_closes_{false};
 
   mutable std::mutex disconnects_mu_;
   std::vector<std::string> disconnects_;

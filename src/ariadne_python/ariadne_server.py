@@ -93,6 +93,26 @@ after which that principal's connections are sent what they can newly read and a
 they no longer can. It needs ``host.authenticate``. Conference media and avatar poses are not tree
 state and are not scoped.
 
+``@host.stream_admit`` decides each byte stream one participant opens to another through the relay
+(RELAY_STREAMS.md §3; ARIADNE.md 9.8.8), after the relay has checked that both are in its room, and
+``@host.stream_closed`` hears each one end::
+
+    @host.stream_admit
+    def admit(principal, from_pid, to_pid, tag):     # tag: the opener's plain admission tag
+        offer = offers.get(tag)
+        if offer is None or (offer.holder, offer.downloader) != (from_pid, to_pid):
+            return False                             # refused
+        return {"allow": True, "rate": 8 << 20}      # admitted, at most 8 MiB a second
+
+    @host.stream_closed
+    def closed(stream_id, from_pid, to_pid, nbytes, code):
+        bytes_relayed[from_pid] += nbytes
+
+The open waits for the verdict, within ``--auth-timeout``, while the relay's other work goes on. A
+dict admits only with ``"allow": True``; anything that raises or answers otherwise refuses.
+``nbytes`` is what the relay passed on to the receiver. Their events are lists of str, so they need
+no pycvc.
+
 Bridged users put another chat system's users (an NMDC hub's, say) in the relay's room, where
 Ariadne clients see them in the roster and chat with them both ways (ARIADNE_CHAT.md, "Bridged
 users"; ARIADNE.md 9.8.7)::
@@ -211,7 +231,9 @@ belong with them::
 ``serve_asgi(app, host=, port=, **config)`` serves an ASGI app with uvicorn on ``host.loop``; several
 are allowed. Their startup (an app's lifespan startup, the bind) runs before the relay accepts
 clients, and one that fails stops arisrvx, non-zero, before it listens. ``arisrvx --python main.py
---http-listen ADDR:PORT`` serves ``main.app`` for a program that does not call it.
+--http-listen ADDR:PORT`` serves ``main.app`` for a program that does not call it. A host of ``::``
+(``--http-listen [::]:PORT``) is IPv4 and IPv6 on one port, a socket each; any other IPv6 address
+is IPv6 only.
 
 Under plain ``python`` (no relay) the same program runs: Host keeps a tree of its own (pycvc's),
 a write lands at once, and ``run()`` takes SIGINT and SIGTERM itself.
@@ -604,6 +626,37 @@ class ClientRefused(Exception):
         self.message = message
 
 
+_STREAM_RATE_MAX = 1 << 40  # bytes a second: a cap past it is a mistake (a wrapped 2**64 is 0)
+
+
+def _stream_verdict(verdict) -> tuple[bool, int, str]:
+    """host.stream_admit's answer as (admit, rate, reason). True admits; False and None refuse;
+    a dict admits only with ``"allow": True`` (``rate``, bytes a second, caps it), and refuses
+    otherwise, with its ``reason``. Raises TypeError or ValueError for anything else, which also
+    refuses."""
+    if verdict is True:
+        return True, 0, ""
+    if verdict is False or verdict is None:
+        return False, 0, ""
+    if not isinstance(verdict, Mapping):
+        raise TypeError(f"host.stream_admit returned {type(verdict).__name__}: True, False, None "
+                        "or a dict")
+    unknown = [k for k in verdict if k not in ("allow", "rate", "reason")]
+    if unknown:
+        raise ValueError(f"host.stream_admit's dict: no key {unknown[0]!r} (allow, rate, reason)")
+    allow = verdict.get("allow", False)
+    rate = verdict.get("rate", 0)
+    reason = verdict.get("reason", "")
+    if not isinstance(allow, bool):
+        raise TypeError("host.stream_admit's allow is a bool")
+    if isinstance(rate, bool) or not isinstance(rate, int) or not 0 <= rate <= _STREAM_RATE_MAX:
+        raise ValueError(f"host.stream_admit's rate is a count of bytes a second from 0 (no cap) "
+                         f"to 2**40, not {rate!r}")
+    if not isinstance(reason, str):
+        raise TypeError("host.stream_admit's reason is a str")
+    return allow, (rate if allow else 0), reason
+
+
 def _strs(values, what) -> list[str]:
     if isinstance(values, (str, bytes)) or not all(isinstance(v, str) for v in values):
         raise TypeError(f"host.clients: {what} must be a list of str")
@@ -871,6 +924,8 @@ class Host:
         self.clients = _Clients(self)  # the relay's client list, and the program's connections
         self._geolocate = None  # @host.geolocate's hook
         self._geo_cache: dict[str, dict] = {}  # its answers, by address (the newest 4096)
+        self._stream_admit = None  # @host.stream_admit's hook
+        self._stream_closed = None  # @host.stream_closed's hook
         self._stop_code = None  # stop()'s, once asked
         self._stop_event = None  # made on the loop by main()
         self._exit_code = 0
@@ -1070,7 +1125,7 @@ class Host:
         # with sys.exit(3). Out of a task of its own, asyncio re-raises a SystemExit out of the
         # loop and so stops every task on it (risk 16), so it is caught here, inside the task.
         try:
-            await served.server.serve()
+            await served.server.serve(sockets=_any_family_sockets(served.server.config))
         except SystemExit as e:
             served.error = f"its startup failed (uvicorn exit {e.code})"
         except asyncio.CancelledError:
@@ -1223,6 +1278,73 @@ class Host:
         if any(geo.values()) and self._link is not None:
             self._link.client_geo(client_id, int(seq), geo["country"], geo["region"], geo["city"],
                                   geo["asn"])
+
+    # -- relay byte streams (RELAY_STREAMS.md §3) --------------------------------------------------
+
+    def stream_admit(self, fn):
+        """Decorator: ``fn(principal, from_pid, to_pid, tag)`` (sync or async) decides each byte
+        stream a participant opens to another through the relay, once the relay has checked that
+        both are in its room. ``principal`` is the opener's, as a call's ``ctx.principal`` is;
+        ``tag`` is the plain admission tag the opener gave (``room-stream-open``'s ``tag``), ""
+        without one. It returns True to admit the stream, ``{"allow": True, "rate": n}`` to admit
+        it at most ``n`` bytes a second (up to 2**40; 0 is no cap), and False, None or
+        ``{"allow": False, "reason": why}`` to refuse it (``refused``). A dict admits only with
+        ``"allow": True``. One that raises, answers anything else, or answers nothing in
+        ``--auth-timeout`` seconds refuses it. The open waits meanwhile; the relay's other work
+        does not. One per program, declared before it serves."""
+        if not callable(fn):
+            raise TypeError(f"Host.stream_admit: {fn!r} is not callable")
+        self._stream_admit = fn
+        self._stream_hooks()
+        return fn
+
+    def stream_closed(self, fn):
+        """Decorator: ``fn(stream_id, from_pid, to_pid, nbytes, code)`` (sync or async) hears each
+        stream the relay carried as it closes: its handle (``rs:`` and its id in hex, as both ends
+        name it), its ends, the bytes the relay passed on to the receiver (as they crossed the
+        relay: encrypted, with their overhead; what was still queued for the receiver when the
+        stream ended any way but the opener's ``done`` was dropped and is not counted) and how it
+        ended (``done``, ``refused``, ``flow``, ``gone``, ``limit`` or ``error``). One that raises
+        is logged. One per program, declared before it serves."""
+        if not callable(fn):
+            raise TypeError(f"Host.stream_closed: {fn!r} is not callable")
+        self._stream_closed = fn
+        self._stream_hooks()
+        return fn
+
+    def _stream_hooks(self) -> None:
+        if self._link is not None:
+            self._link.set_stream_hooks(self._stream_admit is not None,
+                                        self._stream_closed is not None)
+
+    def _principal_of(self, principal_id: str, pid: str) -> dict:
+        """The principal a connection was admitted as, as a call's ctx.principal has it: the one
+        authenticate gave, or, without that hook, ``{"id": pid, "roles": []}``."""
+        principal = self._principals.get(principal_id) if principal_id else None
+        if principal is None:
+            return {"id": principal_id or pid, "roles": []}
+        return dict(principal)
+
+    def _stream_ended(self, value) -> None:
+        parts = list(value or ())
+        if len(parts) != 5 or self._stream_closed is None:
+            return
+        handle, from_pid, to_pid, nbytes, code = parts
+        try:
+            done = self._stream_closed(handle, from_pid, to_pid, int(nbytes), code)
+        except Exception:  # noqa: BLE001 - logged, not raised into the loop
+            log.exception("host.stream_closed(%r) raised", handle)
+            return
+        if inspect.isawaitable(done):
+            task = self.loop.create_task(self._stream_ending(handle, done))
+            self._chat_tasks.add(task)
+            task.add_done_callback(self._chat_tasks.discard)
+
+    async def _stream_ending(self, handle, awaitable) -> None:
+        try:
+            await awaitable
+        except Exception:  # noqa: BLE001
+            log.exception("host.stream_closed(%r) raised", handle)
 
     # -- what each principal reads (6.5.6) ---------------------------------------------------------
 
@@ -1564,6 +1686,56 @@ def _split_address(address: str) -> tuple[str, int]:
     return host.strip("[]") or "0.0.0.0", int(port)
 
 
+def _any_family_sockets(config) -> list[socket.socket] | None:
+    """For a server on ``::`` (``[::]:PORT``), a listening socket for each family on one port:
+    uvicorn binds through asyncio, which makes a socket on ``::`` IPv6 only, so ``::`` alone would
+    take no IPv4 client. Port 0 is one free port for both. On a kernel without IPv6, the IPv4
+    socket alone. None (uvicorn binds as usual) for any other host, a ``uds`` or an ``fd``. Raises
+    OSError when the port can't be bound."""
+    if config.host != "::" or config.uds or config.fd is not None:
+        return None
+    reuse = sys.platform != "win32"  # as asyncio's create_server: SO_REUSEADDR off Windows
+    try:
+        socket.socket(socket.AF_INET6, socket.SOCK_STREAM).close()
+    except OSError:  # a kernel without IPv6: "::" is IPv4 alone
+        log.warning("serve_asgi on [::]:%s: no IPv6 here, listening on IPv4 only", config.port)
+        v4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if reuse:
+                v4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            v4.bind(("0.0.0.0", config.port))
+        except OSError:
+            v4.close()
+            raise
+        return [v4]
+    for _ in range(20):
+        v6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        try:
+            v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            if reuse:
+                v6.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            v6.bind(("::", config.port))
+        except OSError:
+            v6.close()
+            if config.port:
+                raise
+            continue
+        port = v6.getsockname()[1]
+        v4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if reuse:
+                v4.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            v4.bind(("0.0.0.0", port))
+        except OSError:
+            v4.close()
+            v6.close()
+            if config.port:
+                raise
+            continue  # port 0: that port is taken on IPv4; another
+        return [v6, v4]
+    raise OSError(f"no port free on both IPv4 and IPv6 for [::]:{config.port}")
+
+
 def serve_asgi(app, *, host: str = "127.0.0.1", port: int = 8000, **config):
     """Serve the ASGI ``app`` with uvicorn on the program's Host's loop (made when there is none),
     at ``host``:``port``; ``config`` is the rest of ``uvicorn.Config``'s arguments. Returns the
@@ -1786,6 +1958,13 @@ class _Program:
                 else:
                     _current._locate(value)
             return
+        if kind == "stream_admit":  # lists of str too
+            self.spawn(self.stream_admit(ident, value))
+            return
+        if kind == "stream_closed":
+            if _current is not None:
+                _current._stream_ended(value)
+            return
         if kind == "room_chat":  # JSON, not a DSL value: no pycvc needed
             if _current is not None:
                 import json
@@ -1922,6 +2101,30 @@ class _Program:
         except Exception as e:  # noqa: BLE001 - a principal that is not a DSL value
             log.error("authenticate's principal is not a DSL value: %s", e)
             self.link.answer_error(ident, "authenticate's principal is not a DSL value")
+
+    async def stream_admit(self, ident: int, value) -> None:
+        """The relay asks whether a stream may open: host.stream_admit's verdict."""
+        host = _current
+        fn = host._stream_admit if host is not None else None
+        if fn is None:
+            self.link.stream_verdict(ident, True, 0, "")
+            return
+        parts = [str(v) for v in (value or ())] + [""] * 4
+        principal_id, from_pid, to_pid, tag = parts[:4]
+        try:
+            verdict = fn(host._principal_of(principal_id, from_pid), from_pid, to_pid, tag)
+            if inspect.isawaitable(verdict):
+                verdict = await asyncio.wait_for(verdict, self.auth_timeout)
+            admit, rate, reason = _stream_verdict(verdict)
+            # Inside the try: an answer the link will not take (a reason that is not UTF-8, say)
+            # refuses at once, not when the relay stops waiting.
+            self.link.stream_verdict(ident, admit, rate, reason)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - refused; the traceback stays here
+            log.exception("stream_admit failed for a stream from %s to %s (tag %r)", from_pid,
+                          to_pid, tag)
+            self.link.stream_verdict(ident, False, 0, "the relay's program could not judge it")
 
     def limited(self, who: str) -> str:
         """Why the principal ``who`` may not make another call now ("" when it may)."""

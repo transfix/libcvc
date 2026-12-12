@@ -904,6 +904,8 @@ struct WorldVehicles::impl {
   bool brake_people = true;                  // the navigators brake for the movers (OW7c)
   std::string sense = "known"; // what the navigators know: known or fog (set_sense)
   bool drive_tel = false;  // the navigators capture their drive (set_drive_telemetry)
+  bool nav_keys = false;   // the navigators read <nav_prefix>.nav before each tick (set_nav_keys)
+  std::string nav_prefix;
 
   // A fleet: the entities on one plant, with a navigator of their own over the grid (a navigator
   // drives one plant). Their bodies are all in the one physics world, so they meet each other and
@@ -3184,6 +3186,8 @@ struct WorldVehicles::impl {
       } else if (!f->sim->foreign_agents().empty()) {
         f->sim->set_foreign_agents({});
       }
+      if (nav_keys && app)
+        f->sim->pull(*app, nav_prefix);
       f->sim->step(1);
       f->tel_fresh = f->sim->capture_drive_telemetry();
       if (f->plant == "kinematic") {
@@ -4514,6 +4518,11 @@ void WorldVehicles::set_drive_telemetry(bool on) {
 }
 bool WorldVehicles::drive_telemetry() const { return _impl->drive_tel; }
 
+void WorldVehicles::set_nav_keys(bool on, const std::string &prefix) {
+  _impl->nav_keys = on;
+  _impl->nav_prefix = on ? prefix : std::string();
+}
+
 bool WorldVehicles::command(std::uint64_t id, double steer, double accel) {
   for (impl::entity &e : _impl->ents)
     if (e.id == id) {
@@ -4675,6 +4684,47 @@ bool WorldVehicles::drive_telemetry(std::uint64_t id, cvc::nav::drive_telemetry 
       if (!tel)
         return false;
       out = tel[i];
+      return true;
+    }
+  return false;
+}
+
+bool WorldVehicles::begin_nav_stats(std::uint64_t id, const cvc::nav::nav_stats_params &p,
+                                    const cvc::nav::budget_policy &b, const std::string &scene_id,
+                                    unsigned seed, const std::string &checkpoint,
+                                    std::string *why) {
+  const auto fail = [&](std::string w) {
+    if (why)
+      *why = std::move(w);
+    return false;
+  };
+  impl &d = *_impl;
+  const impl::entity *e = nullptr;
+  for (const impl::entity &x : d.ents)
+    if (x.id == id)
+      e = &x;
+  if (!e)
+    return fail("no entity " + std::to_string(id));
+  impl::fleet *f = d.fleet_of(*e);
+  if (!f || d.index(*e) < 0)
+    return fail("entity " + std::to_string(id) + " has no navigator (" +
+                (e->posed ? "a `pose` entity" : "not placed") + ")");
+  f->sim->begin_nav_stats(p, b, scene_id, seed, checkpoint);
+  return true;
+}
+
+bool WorldVehicles::nav_stats(std::uint64_t id, cvc::nav::episode_nav_stats &out) const {
+  const impl &d = *_impl;
+  for (const impl::entity &e : d.ents)
+    if (e.id == id) {
+      const impl::fleet *f = d.fleet_of(e);
+      const int i = d.index(e);
+      if (!f || i < 0 || !f->sim->nav_stats_armed())
+        return false;
+      out = f->sim->nav_stats();
+      // per_vehicle lists the navigator's agents by index, then any that left
+      cvc::nav::veh_nav_stats own = out.per_vehicle.at(static_cast<std::size_t>(i));
+      out.per_vehicle.assign(1, std::move(own));
       return true;
     }
   return false;
@@ -5192,7 +5242,8 @@ struct WorldVehicles::saved_state::data {
   bool have_phase = false;
   std::uint64_t phase = 0;
   std::uint64_t draws = 0;
-  bool wander = true, avoid = true, brake_people = true, drive_tel = false;
+  bool wander = true, avoid = true, brake_people = true, drive_tel = false, nav_keys = false;
+  std::string nav_prefix;
   std::vector<std::array<double, 2>> movers;
   std::vector<ph::body_id> people;
   std::string sense;
@@ -5267,6 +5318,8 @@ WorldVehicles::saved_state WorldVehicles::save_state() const {
   x->avoid = d.avoid;
   x->brake_people = d.brake_people;
   x->drive_tel = d.drive_tel;
+  x->nav_keys = d.nav_keys;
+  x->nav_prefix = d.nav_prefix;
   x->movers = d.movers;
   x->people = d.people;
   x->sense = d.sense;
@@ -5364,6 +5417,8 @@ void WorldVehicles::restore_state(const saved_state &s) {
   d.avoid = x.avoid;
   d.brake_people = x.brake_people;
   d.drive_tel = x.drive_tel;
+  d.nav_keys = x.nav_keys;
+  d.nav_prefix = x.nav_prefix;
   d.movers = x.movers;
   d.people = x.people;
   d.sense = x.sense;

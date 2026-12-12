@@ -1,0 +1,141 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// sandbox_readers.h — a sandboxed mount's data decoded in its own process
+// (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d).
+//
+// The shell fetches, the sandbox process decodes, the shell checks and keeps:
+//   1. a request bound under a mount whose application runs in a process of its own carries the
+//      mount's scope (DataSpec::process); the data store fetches and unpacks its files as for any
+//      request, then hands them to the mount's SandboxDecodeRoute instead of a decoder;
+//   2. the route offers each file's bytes (sandbox_buffers.h) and asks the process to decode them:
+//      {k: "decode", as, uri, sandbox, files: [{path, buffer}]};
+//   3. the process pulls the files and runs the same decoder on them, on a thread of its own, into
+//      a node of an app of its own; it offers each output that holds data as a typed buffer (its
+//      codec's bytes) and the outputs' names and values as one CBOR list, and replies
+//      {state, buffers} (or {error}, the decoder's own words);
+//   4. the route pulls the list, then each buffer, each refused by name past what it may take (the
+//      kind's caps, sandbox_buffer_caps, and what is left of the mount's memory cap) before any
+//      chunk is asked for, and checked whole by its codec before it is decoded; then the outputs
+//      are written under the store node as the decoder would have written them, and
+//      {k: "decode.done"} lets the process drop what it offered.
+// The decoders that parse nothing (files, bytes, text) still run in the shell.
+//
+// The outputs list: a CBOR array of [path, value, buffer, held] entries: `path` an output's name
+// under the store node ("volume", "json.a.0"), its value, the index of its buffer in the reply's
+// `buffers` (-1: none), and how the decoder held its data (1: a shared_ptr<const T>, as the
+// built-ins do; 0: a T).
+#ifndef CVC_ARIADNE_SANDBOX_READERS_H
+#define CVC_ARIADNE_SANDBOX_READERS_H
+
+#include <cstddef>
+#include <cstdint>
+#include <cvc/ariadne/data.h>
+#include <cvc/ariadne/sandbox_buffers.h>
+#include <cvc/state/state_exec/types.h>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace cvc {
+class app;
+namespace ariadne {
+
+class SandboxProcess;
+
+// How long the shell waits for a decode's reply, in seconds.
+inline constexpr double kSandboxDecodeWait = 120.0;
+// The most files one decode sends, and typed buffers its reply names.
+inline constexpr std::size_t kSandboxDecodeFiles = 4096;
+inline constexpr std::size_t kSandboxDecodeBuffers = 256;
+// The most bytes of the outputs list (its names and values) a reply may offer.
+inline constexpr std::uint64_t kSandboxDecodeStateMax = std::uint64_t{16} << 20;
+// The capability a sandbox process names in its Hello when it decodes.
+inline constexpr const char *kSandboxReadersCapability = "readers";
+
+// The control kinds the readers take from the shell: decode and decode.done.
+bool sandbox_readers_kind(const std::string &kind);
+
+// What a route has done: decodes asked for, ended well, failed (the process's error included), and
+// the bytes of the buffers it took.
+struct SandboxDecodeStats {
+  std::uint64_t asked = 0, decoded = 0, failed = 0, bytes = 0;
+};
+
+// The shell's end, one per mount whose application runs in a process. Thread-safe.
+class SandboxDecodeRoute {
+public:
+  SandboxDecodeRoute();
+  ~SandboxDecodeRoute();
+  SandboxDecodeRoute(const SandboxDecodeRoute &) = delete;
+  SandboxDecodeRoute &operator=(const SandboxDecodeRoute &) = delete;
+
+  // The mount's process now (null: it stopped). What it offered goes; a decode in progress with
+  // the last one fails.
+  void set_process(const std::shared_ptr<SandboxProcess> &process);
+  // What the mount may still take: its memory cap less what it holds (UINT64_MAX: no cap). A
+  // buffer past it is refused, naming the bytes, before any chunk is asked for.
+  void set_room(std::uint64_t bytes);
+  std::uint64_t room() const;
+  // What the store holds of what this route's process decoded (the decoded objects' bytes, as
+  // their codecs count them), for the mount's memory: each store node's last decode.
+  std::uint64_t held_bytes() const;
+  SandboxDecodeStats stats() const;
+
+  // A DataDecodeRoute's work: `spec`'s files decoded in the process, and what writes the outputs
+  // under the store node. Throws std::runtime_error saying why: no process, its process stopped or
+  // did not answer, the decoder's own error, or what was refused of its reply.
+  DataDecoder decode(const DataSpec &spec, const std::vector<cvc::archive::file> &files);
+
+  // As the data store takes it (DataStore::set_decode_route), holding the route weakly: once it
+  // has gone, a load fails as for no process.
+  static DataDecodeRoute route_of(const std::shared_ptr<SandboxDecodeRoute> &route);
+
+  struct Impl;
+
+private:
+  std::shared_ptr<Impl> m_;
+};
+
+// The sandbox process's end, made as it starts. Its decoders run in an app of its own, never the
+// replica's, on a thread per decode. Thread-safe.
+class SandboxReaders {
+public:
+  using Send = std::function<bool(const cvc::state_exec::value_t &msg)>;
+  // `send` sends a control message to the shell (a decode's reply); `fetch` asks the shell for a
+  // chunk (state_transport_pipe::fetch_chunk).
+  SandboxReaders(Send send, SandboxBuffers::Fetch fetch);
+  ~SandboxReaders();
+  SandboxReaders(const SandboxReaders &) = delete;
+  SandboxReaders &operator=(const SandboxReaders &) = delete;
+
+  // The app its decoders run in: the built-in ones, and any a test registers.
+  cvc::app &app();
+  // The chunk named `digest` of what it offers (state_transport_pipe::set_chunk_source).
+  bool chunk(const std::string &digest, std::vector<unsigned char> &out);
+  // decode and decode.done: false, with why, for a malformed one (the pipe then closes). A decode
+  // runs on a thread of its own and replies when it is done.
+  bool on_control(const std::string &kind, const cvc::state_exec::value_t &msg, std::string &why);
+  // How many decodes are running now.
+  std::size_t running() const;
+  // Test only: each typed buffer's bytes, before they are offered (a forged header, say).
+  void set_tamper(std::function<void(const std::string &type, std::string &bytes)> tamper);
+
+  struct Impl;
+
+private:
+  std::shared_ptr<Impl> m_;
+};
+
+} // namespace ariadne
+} // namespace cvc
+
+#endif // CVC_ARIADNE_SANDBOX_READERS_H

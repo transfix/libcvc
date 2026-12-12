@@ -482,6 +482,9 @@ void fast_lane_server::set_on_datagram(lane_kind kind, datagram_fn fn) {
 }
 
 void fast_lane_server::fan_media(const media_frame &f, const void *exclude) {
+  // A lane is a main-room participant's: a call's frames (media_frame::call) never ride one.
+  if (!f.call.empty())
+    return;
   std::shared_ptr<const media_gate_fn> gate;
   std::shared_ptr<const media_shape_fn> shaper;
   {

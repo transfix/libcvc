@@ -42,7 +42,9 @@ namespace conference {
 // Every client that connects gets a client id: "c" and 31 hex digits of a salted hash of its
 // device id (state_identity.h's default_device_id, scoped to the relay, as its Hello carries it),
 // so it is also a state name. A client that sends no device id is hashed on its addresses
-// instead. Each id gets a record: its username, its device tag, and
+// instead, the public one by its /64 when it is IPv6 (address_group, state_identity.h: one host
+// can use any address in its /64), the local one whole. Each id gets a record: its username,
+// its device tag, and
 // a log of its connections with their addresses and whether each is still open.
 //
 // The id is an identifier, not a credential: anyone who knows a device's inputs can compute its
@@ -102,6 +104,10 @@ public:
     std::string key;     // the program's key for it (ID5b); "" for a transport's
     client_info client;
     geo_info geo;
+    // A call connection's (docs/roadmap/ARIADNE_CALLS.md §2.5): the call it joined, and its
+    // token's sub and guest; "" for any other connection.
+    std::string call, sub;
+    bool guest = false;
   };
 
   // A client's own caps, where an admin set them (server.limits); an unset field keeps the
@@ -145,7 +151,8 @@ public:
 
   explicit client_registry(options o);
 
-  // The client id for a device id, or, when DEVICE_ID is "", for its two addresses.
+  // The client id for a device id, or, when DEVICE_ID is "", for its two addresses: the local one
+  // as it is, the public one by address_group (an IPv4 address as it is, an IPv6 one as its /64).
   std::string client_id(const std::string &device_id, const std::string &local_address,
                         const std::string &public_address) const;
 
@@ -190,7 +197,8 @@ public:
                              std::size_t max = kUsernameMax);
   static constexpr std::size_t kUsernameMax = 32;
   // An address as a transport reports it ("ipv4:1.2.3.4:5678", "ipv6:[::1]:5678", "1.2.3.4:5678")
-  // without its scheme, brackets or port.
+  // without its scheme, brackets or port; an IPv4-mapped one ("[::ffff:1.2.3.4]:5678", a
+  // dual-stack listener's IPv4 peer) as its IPv4 address.
   static std::string address_host(const std::string &address);
   // TP in UTC, ISO 8601 to the second ("2026-11-16T01:02:03Z").
   static std::string utc_iso(std::chrono::system_clock::time_point tp);
@@ -292,7 +300,8 @@ public:
 
   // Every record, active ones first, then the latest seen (server.clients): a list of
   // {client_id, username, active, admin, banned, verified, device, first_seen, last_seen, kind,
-  // capabilities}.
+  // capabilities, call, sub, guest}, the last three its newest open call connection's ("" and
+  // false without one). They are mirrored under kRoot too, and each connection's in its log.
   cvc::state_exec::value_t list_value() const;
   // One record (server.client): the list's fields, its limits, its rcon failures and its
   // connection log. Nil for an unknown id.
@@ -323,6 +332,8 @@ private:
   bool record_admin(const std::string &id) const;
   // REC's client: its newest active connection's, else its newest connection's.
   static void take_client(record &rec);
+  // REC's newest open call connection; nullptr without one.
+  static const connection *call_connection(const record &rec);
   static std::string engine_key(const std::string &key);
   static bool valid_program_key(const std::string &key);
   cvc::state_exec::value_t summary(const record &rec) const;
@@ -342,7 +353,8 @@ private:
 
 // How many wrong rcon passwords a relay takes (ID3): after kFreeTries from one address, or by one
 // client, it checks no more from that address or client for kFirstLockS, and twice as long after
-// each further one (at most kMaxLockS). A right password clears both.
+// each further one (at most kMaxLockS). A right password clears both. An IPv6 address counts as
+// its /64 (address_group), so moving within it starts no fresh count.
 class rcon_guard {
 public:
   static constexpr int kFreeTries = 3;
@@ -359,7 +371,7 @@ private:
     double lock_s = 0.0, locked_until = 0.0, last_s = 0.0;
   };
   void fail_one(const std::string &key, double now_s);
-  std::map<std::string, entry> _by; // "a:<address>", "c:<client id>"
+  std::map<std::string, entry> _by; // "a:<address group>", "c:<client id>"
   static constexpr std::size_t kMaxEntries = 8192;
 };
 

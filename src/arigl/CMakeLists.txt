@@ -273,8 +273,14 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   # --peer-arg). Both join the room; Alice opens a stream to Bob, which the relay may refuse once
   # while its roster lags the join (the client retries), and sends 2 MiB through Bob's 256 KiB
   # window; Bob checks the length and the hash. Each has its own device key (CVC_DEVICE_KEY), so
-  # the stream is end to end encrypted (X9). Over gRPC and the WebSocket. relay_pair.py needs
-  # only an interpreter, which a build without ariglx has not looked up (as in src/arisrv).
+  # the stream is end to end encrypted (X9), and its own device id (CVC_DEVICE_ID): two clients
+  # started on one machine share the default one, and the relay keeps one record, so one username,
+  # per device id (client_registry.h). Both would then show under whichever name was asked for
+  # last, and neither would find the other by name. Each client gives up by itself (the document's
+  # 1500 ticks, then --frames 1800: 75 s and 90 s at snapshot's 20 frames a second), and
+  # relay_pair.py stops any still running at 100 s, inside the ctest's 120, so a failure prints
+  # what each wrote. Over gRPC and the WebSocket. relay_pair.py needs only an interpreter, which a
+  # build without ariglx has not looked up (as in src/arisrv).
   if(TARGET arisrv AND NOT Python3_EXECUTABLE)
     find_package(Python3 QUIET COMPONENTS Interpreter)
   endif()
@@ -298,13 +304,13 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        --relay-arg=--ws-listen --relay-arg=127.0.0.1:0 --client-only
                        "--client-env=CVC_ARIADNE_RELAY={url}" --client-env=CVC_ARIADNE_ROOM=ctest
                        --client-env=CVC_ARIADNE_NAME=Alice --client-env=CVC_DEVICE_KEY=${_alice_key}
-                       --client-env=CVC_DEVICE_ID=alice-device --client-arg=--frames
-                       --client-arg=2400 --client-arg=--png
+                       --client-env=CVC_DEVICE_ID=alice-device --timeout 100 --client-arg=--frames
+                       --client-arg=1800 --client-arg=--png
                        "--client-arg=${CMAKE_CURRENT_BINARY_DIR}/stream_arigl_alice_${_scheme}.png"
                        "--client-arg=${_srv_tests}/stream_arigl.ari" --client-arg=--role
                        --client-arg=sender "--client-expect=stream_arigl sender: ok"
                        --peer-env=CVC_ARIADNE_NAME=Bob --peer-env=CVC_DEVICE_KEY=${_bob_key}
-                       --peer-env=CVC_DEVICE_ID=bob-device --peer-arg=--frames --peer-arg=2400
+                       --peer-env=CVC_DEVICE_ID=bob-device --peer-arg=--frames --peer-arg=1800
                        --peer-arg=--png
                        "--peer-arg=${CMAKE_CURRENT_BINARY_DIR}/stream_arigl_bob_${_scheme}.png"
                        "--peer-arg=${_srv_tests}/stream_arigl.ari" --peer-arg=--role
@@ -312,6 +318,49 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                        "--same=stream_arigl [a-z]+: fingerprint ([0-9a-f ]+)")
       list(APPEND _stream_tests arisrv_stream_arigl_${_scheme})
     endforeach()
+    # The relay's program decides who streams (RELAY_STREAMS.md §3, X8c): the same two clients run
+    # src/arisrv/tests/stream_hooks.ari against arisrvx with tests/stream_hooks.py beside it and
+    # --auth-timeout 1. Its @stream_admit refuses six tags (a refusal with a reason, a dict with no
+    # allow, a raise, a raise after an await, a wrong answer, an answer past the timeout), and Alice
+    # sees `refused` and the reason for each (she opens them with no retry, so the program is asked
+    # once each); it admits another, capped at 512 KiB a second. Its @stream_closed checks the
+    # bytes the relay carried and that the cap paced them.
+    if(TARGET arisrvx)
+      foreach(_scheme IN LISTS _stream_schemes)
+        add_test(NAME arisrvx_stream_hooks_${_scheme}
+                 COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/relay_pair.py"
+                         --relay $<TARGET_FILE:arisrvx> --client $<TARGET_FILE:arigl>
+                         --client-command snapshot --scheme ${_scheme} --relay-arg=--python
+                         "--relay-arg=${_srv_tests}/stream_hooks.py" --relay-arg=--auth-timeout
+                         --relay-arg=1 --relay-arg=--room
+                         --relay-arg=ctest --relay-arg=--state-listen --relay-arg=127.0.0.1:0
+                         --relay-arg=--media-listen --relay-arg=127.0.0.1:0 --relay-arg=--ws-listen
+                         --relay-arg=127.0.0.1:0 --client-only
+                         "--client-env=CVC_ARIADNE_RELAY={url}" --client-env=CVC_ARIADNE_ROOM=ctest
+                         --client-env=CVC_ARIADNE_NAME=Alice
+                         --client-env=CVC_DEVICE_KEY=${_alice_key}
+                         --client-env=CVC_DEVICE_ID=alice-device --client-arg=--frames
+                         --client-arg=2400 --client-arg=--png
+                         "--client-arg=${CMAKE_CURRENT_BINARY_DIR}/stream_hooks_alice_${_scheme}.png"
+                         "--client-arg=${_srv_tests}/stream_hooks.ari" --client-arg=--role
+                         --client-arg=sender
+                         "--client-expect=stream_hooks sender: refused no-such-offer: no offer no-such-offer"
+                         "--client-expect=stream_hooks sender: refused reason-only: a dict without allow refuses"
+                         "--client-expect=stream_hooks sender: refused slow: the relay's program could not judge it"
+                         "--client-expect=stream_hooks sender: ok"
+                         --peer-env=CVC_ARIADNE_NAME=Bob --peer-env=CVC_DEVICE_KEY=${_bob_key}
+                         --peer-env=CVC_DEVICE_ID=bob-device --peer-arg=--frames --peer-arg=2400
+                         --peer-arg=--png
+                         "--peer-arg=${CMAKE_CURRENT_BINARY_DIR}/stream_hooks_bob_${_scheme}.png"
+                         "--peer-arg=${_srv_tests}/stream_hooks.ari" --peer-arg=--role
+                         --peer-arg=receiver
+                         "--peer-expect=stream_hooks receiver: ok, 1048576 bytes"
+                         "--expect=stream_hooks: asked about 'offer-1', principal ok"
+                         "--expect=stream_hooks: closed done: [0-9]+ bytes in [0-9.]+ s, size ok, paced, handle ok, principal ok; asked about \\['no-such-offer', 'reason-only', 'raise', 'raise-async', 'bad-answer', 'slow', 'offer-1'\\]"
+                         "--expect=stream_admit failed for a stream from [^\n]*tag 'raise-async'")
+        list(APPEND _stream_tests arisrvx_stream_hooks_${_scheme})
+      endforeach()
+    endif()
     set_tests_properties(${_stream_tests} PROPERTIES
                          RESOURCE_LOCK cvcgl_gl_context TIMEOUT 120
                          SKIP_REGULAR_EXPRESSION "built without yaml-cpp")

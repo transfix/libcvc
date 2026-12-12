@@ -100,18 +100,33 @@ bool holds_relay_key(const std::vector<std::string> &rest) {
   return rest.size() == 2 && rest[0] == "streams";
 }
 
+// What a call member writes in its own participant in its call's room (ARIADNE_CALLS.md §2.4):
+// voice.talking, video.off, call.hello, and one entry of call.keys or call.acks. Everything else
+// there is the relay's (call_rooms.h). A delete may also take all of call.keys or call.acks.
+bool call_member_key(const std::vector<std::string> &rest) {
+  if (rest.size() == 2)
+    return (rest[0] == "voice" && rest[1] == "talking") ||
+           (rest[0] == "video" && rest[1] == "off") || (rest[0] == "call" && rest[1] == "hello");
+  return rest.size() == 3 && rest[0] == "call" && (rest[1] == "keys" || rest[1] == "acks");
+}
+bool call_member_delete(const std::vector<std::string> &rest) {
+  return call_member_key(rest) ||
+         (rest.size() == 2 && rest[0] == "call" && (rest[1] == "keys" || rest[1] == "acks"));
+}
+
 } // namespace
 
 room_write_gate::room_write_gate(std::string room) : _room(std::move(room)) {}
 
-bool room_write_gate::below_participant(const std::string &pid, const std::string &path,
+bool room_write_gate::below_participant(const std::string &room, const std::string &pid,
+                                        const std::string &path,
                                         std::vector<std::string> &rest) const {
   // One identifier segment: a node id like "bob.pose" would otherwise own bob's pose. And not a
   // bridged user's ('_' first, room_intrinsics.h): the relay writes those, for its program.
   if (!cvc::state::isValidStateName(pid) || pid[0] == '_')
     return false;
   const std::vector<std::string> segs = canonical_segments(path);
-  const std::vector<std::string> own = canonical_segments(room_participant_path(_room, pid));
+  const std::vector<std::string> own = canonical_segments(room_participant_path(room, pid));
   if (segs.empty() || own.empty() || segs.size() < own.size())
     return false;
   for (std::size_t i = 0; i < own.size(); ++i)
@@ -121,16 +136,26 @@ bool room_write_gate::below_participant(const std::string &pid, const std::strin
   return true;
 }
 
+std::string room_write_gate::call_room_of(const std::string &pid) const {
+  return _call_room ? _call_room(pid) : std::string();
+}
+
 bool room_write_gate::own_path(const std::string &pid, const std::string &path) const {
   std::vector<std::string> rest;
-  return below_participant(pid, path, rest) && !relay_owned(rest);
+  const std::string call = call_room_of(pid);
+  if (!call.empty())
+    return below_participant(call, pid, path, rest) && call_member_key(rest);
+  return below_participant(_room, pid, path, rest) && !relay_owned(rest);
 }
 
 bool room_write_gate::may_write(const std::string &pid, const std::string &path,
                                 cvc::state_mutation_op op) const {
   if (op == cvc::state_mutation_op::delete_subtree) {
     std::vector<std::string> rest;
-    return below_participant(pid, path, rest) && !rest.empty() && !relay_owned(rest) &&
+    const std::string call = call_room_of(pid);
+    if (!call.empty())
+      return below_participant(call, pid, path, rest) && call_member_delete(rest);
+    return below_participant(_room, pid, path, rest) && !rest.empty() && !relay_owned(rest) &&
            !holds_relay_key(rest);
   }
   return op_allowed(op) && own_path(pid, path);
