@@ -85,7 +85,9 @@
 #include <cstring> // std::memcpy — a peer's f32 mic chunk out of its payload
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/bind.h> // read_or: the avatar's walk keys, from the state tree
+#include <cvc/ariadne/conference/relay_links.h>   // relay-open: a document's own links (CR2b)
 #include <cvc/ariadne/conference/relay_session.h> // a document's relay: block and --relay
+#include <cvc/ariadne/conference/room_media.h>    // the app's one audio output (CR2b)
 #include <cvc/ariadne/controls.h> // the control schemes: walk, car, boat (section 18.6)
 #include <cvc/ariadne/doc_args.h>
 #include <cvc/ariadne/ftxui_backend.h>
@@ -104,7 +106,9 @@
 #include <cvc/ariadne/web_document.h>   // arigl-web: a document named by URL
 #include <cvc/core/app.h>
 #include <cvc/core/process.h> // self_path: the examples' catalog beside arigl (--shell)
+#include <cvc/gl/playback/audio_output.h> // open_audio_output_pull: the output's device
 #include <cvc/media/player.h> // cvcMedia's FFmpeg + SDL3 player for video: / audio:
+#include <cvc/media/voice_mixer.h> // the mix the output's device pulls
 #include <cvc/net/browser.h>
 #include <filesystem> // --shell: the shell document and its catalog
 #include <random>     // std::random_device — the conference node id's per-launch suffix
@@ -116,12 +120,10 @@
 // (native gRPC). register_conference supplies the room verbs and the shard/transport are wired here
 // in the host; both transports carry the canonical media_frame and interop via the relay's router.
 #include <cvc/ariadne/conference/avatar_panel.h>    // the Avatar window: settings, energy, ledger
-#include <cvc/ariadne/conference/relay_links.h>     // relay-open beside the conference (CR2b)
 #include <cvc/ariadne/conference/room_aoi.h>        // the relay's AOI params -> peers' audio gain
 #include <cvc/ariadne/conference/room_calls.h>      // room-call: the relay's functions
 #include <cvc/ariadne/conference/room_intrinsics.h> // seed_client_state, room_join, room_reassert
 #include <cvc/ariadne/conference/room_lane.h>       // the fast lane (CVC_ARIADNE_LANE=1)
-#include <cvc/ariadne/conference/room_media.h>      // our media and the peers' (CR2b)
 #include <cvc/ariadne/conference/room_net.h>        // our link quality + voice activity to the room
 #include <cvc/ariadne/conference/room_streams.h>    // room-stream-*: byte streams to a participant
 #include <cvc/ariadne/conference/voice_monitor.h>   // the Audio window: jitter buffers
@@ -137,10 +139,8 @@
 #include <cvc/gl/ariadne/room_view.h>     // the room scene + avatar markers in the 3D view
 #include <cvc/gl/capture/audio_source.h>  // list_audio_capture_devices — mic picker
 #include <cvc/gl/capture/camera_source.h> // list_cameras — camera picker
-#include <cvc/gl/playback/audio_output.h> // open_audio_output — play each peer's mic
 #include <cvc/media/media_frame.h>        // cvc::media_frame — the canonical media frame
 #include <cvc/media/media_opus.h>         // our mic in Opus, and peers' Opus mics decoded
-#include <cvc/media/voice_mixer.h>        // peers' voices: a jitter buffer each, one mix
 #include <cvc/media/web_audio.h>          // a browser's audio clock: mic and mix off frames
 #include <cvc/net/fast_lane_rtc.h>        // fast_lane_rtc_available
 #include <cvc/state/state.h>              // cvc::state::instance — conference media state keys

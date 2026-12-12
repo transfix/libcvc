@@ -201,8 +201,8 @@ struct room_media_client::impl {
   std::atomic<bool> camera_off{false};
   std::atomic<bool> mic_off{false};
   std::atomic<bool> camera_gone{false}; // a link's camera stream closed: nothing to send, as off
-  bool video_off_written = false; // our video.off leaf's value
-  std::atomic<bool> taking{true}; // the relay's frames are taken in (until stop())
+  bool video_off_written = false;       // our video.off leaf's value
+  std::atomic<bool> taking{true};       // the relay's frames are taken in (until stop())
 
   // Natively (audio_threads) our mic goes out on a thread of its own (mic_send_loop) as the
   // producer delivers each chunk. The frame still binds the stream (forward) and hands the
