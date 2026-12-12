@@ -182,15 +182,16 @@ runs_view::runs_view(run_collection c) : c_(std::move(c)) {
       metrics_.push_back("metrics." + m.name);
   std::map<std::string, std::set<std::string>> world_values; // numeric world column -> values
   std::set<std::string> seen_policy, seen_family, seen_role;
+  std::set<const void *> seen_world;
   for (const run_row &r : c_.episodes()) {
-    for (const auto &[name, v] : r.cells) {
+    for (const auto &[name, v] : r.cells)
       if (name.rfind("metrics.", 0) == 0 && !v.text && seen_metric.insert(name).second)
         metrics_.push_back(name);
-      if (name.rfind("world.", 0) == 0 && !v.text && !std::isnan(v.num) &&
-          name != "world.resolved" && name != "world.version" && name != "world.seed" &&
-          name != "world.member")
-        world_values[name].insert(v.as_text());
-    }
+    if (r.world && seen_world.insert(r.world.get()).second)
+      for (const auto &[name, v] : *r.world)
+        if (name.rfind("world.", 0) == 0 && !v.text && !std::isnan(v.num) &&
+            name != "world.version" && name != "world.seed")
+          world_values[name].insert(v.as_text());
     const std::string p = r.text("policy"), f = r.text("family"), ro = r.text("role");
     if (!p.empty() && seen_policy.insert(p).second)
       policies_.push_back(p);
@@ -340,7 +341,7 @@ bool runs_view::update(cvc::app &app, const std::string &prefix) {
   panel_table world{"runs.world", {"column", "value"}, {}};
   if (sel_ >= 0) {
     const run_row &r = c_.episodes()[static_cast<std::size_t>(sel_)];
-    for (const auto &[name, v] : r.cells)
+    for (const auto &[name, v] : r.all_cells())
       world.rows.push_back({name, v.text ? v.str : fmt(v.num, 8)});
     set("open.kind", "episode");
     set("open.log", r.text("log"));

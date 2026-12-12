@@ -55,7 +55,9 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cvc {
@@ -80,6 +82,11 @@ struct run_value {
 // One episode or one training: its cells by column name.
 struct run_row {
   std::map<std::string, run_value> cells;
+  // Its world's cells (world.<param>, ...), shared by every episode on that world; null when the
+  // world is not resolved. get() looks in `cells` first, then here.
+  std::shared_ptr<const std::map<std::string, run_value>> world;
+  // Every cell, its own and its world's, by name.
+  std::map<std::string, run_value> all_cells() const;
   // A cell, or null when the row lacks the column.
   const run_value *get(const std::string &column) const;
   double num(const std::string &column) const;       // NaN when missing or text
@@ -148,7 +155,9 @@ private:
   std::vector<std::string> notes_;
   // family id -> the family; world id -> its spec's params (as cells)
   std::map<std::string, world::world_family> families_;
-  std::map<std::string, std::map<std::string, run_value>> worlds_;
+  std::map<std::string, std::shared_ptr<std::map<std::string, run_value>>> worlds_;
+  std::map<std::pair<std::string, std::uint64_t>, std::string>
+      member_ids_; // (family, member) -> id
   bool keys_set_ = false;
 };
 

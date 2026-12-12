@@ -732,7 +732,22 @@ std::string run_value::as_text() const {
 
 const run_value *run_row::get(const std::string &column) const {
   auto it = cells.find(column);
-  return it == cells.end() ? nullptr : &it->second;
+  if (it != cells.end())
+    return &it->second;
+  if (world) {
+    auto w = world->find(column);
+    if (w != world->end())
+      return &w->second;
+  }
+  return nullptr;
+}
+
+std::map<std::string, run_value> run_row::all_cells() const {
+  std::map<std::string, run_value> out = cells;
+  if (world)
+    for (const auto &[k, v] : *world)
+      out.emplace(k, v);
+  return out;
 }
 
 double run_row::num(const std::string &column) const {
@@ -818,8 +833,10 @@ void run_collection::add_specs(const std::string &registry_jsonl) {
     const world::world_spec spec = world::world_spec_from_json(spec_text);
     const std::string id = world::world_id(spec);
     auto &cells = worlds_[id];
-    if (cells.empty())
-      spec_cells(spec, cells);
+    if (!cells) {
+      cells = std::make_shared<std::map<std::string, run_value>>();
+      spec_cells(spec, *cells);
+    }
   }
   resolve_all();
 }
@@ -944,8 +961,19 @@ void run_collection::finish_row(run_row &r) {
       try {
         const world::world_family &f = *found;
         const auto i = static_cast<std::uint64_t>(member);
-        const world::world_spec spec = f.member(i);
-        const std::string mid = world::world_id(spec);
+        // a member's id and cells are worked out once: a collection has many episodes a world
+        auto known = member_ids_.find({f.id(), i});
+        if (known == member_ids_.end()) {
+          const world::world_spec spec = f.member(i);
+          const std::string sid = world::world_id(spec);
+          auto &cells = worlds_[sid];
+          if (!cells) {
+            cells = std::make_shared<std::map<std::string, run_value>>();
+            spec_cells(spec, *cells);
+          }
+          known = member_ids_.emplace(std::make_pair(f.id(), i), sid).first;
+        }
+        const std::string &mid = known->second;
         if (!id.empty() && id != mid) {
           notes_.push_back("episode world " + world::world_short_id(id) + " is not family " +
                            world::world_short_id(f.id()) + " member " + std::to_string(i) + " (" +
@@ -953,10 +981,6 @@ void run_collection::finish_row(run_row &r) {
         } else {
           id = mid;
           r.cells["world"] = run_value::string(id);
-          auto &cells = worlds_[id];
-          if (cells.empty()) {
-            spec_cells(spec, cells);
-          }
         }
       } catch (const std::exception &e) {
         notes_.push_back("family " + world::world_short_id(fam) + " member " +
@@ -975,8 +999,7 @@ void run_collection::finish_row(run_row &r) {
     r.cells["world.resolved"] = run_value::number(0.0);
     return;
   }
-  for (const auto &[k, v] : it->second)
-    r.cells[k] = v;
+  r.world = it->second;
   r.cells["world.resolved"] = run_value::number(1.0);
 }
 
@@ -987,9 +1010,14 @@ void run_collection::resolve_all() {
 
 std::vector<std::string> run_collection::columns() const {
   std::set<std::string> s;
-  for (const run_row &r : episodes_)
+  std::set<const void *> worlds;
+  for (const run_row &r : episodes_) {
     for (const auto &kv : r.cells)
       s.insert(kv.first);
+    if (r.world && worlds.insert(r.world.get()).second)
+      for (const auto &kv : *r.world)
+        s.insert(kv.first);
+  }
   return {s.begin(), s.end()};
 }
 
@@ -1014,7 +1042,7 @@ std::vector<std::size_t> run_collection::where(const std::string &expr) const {
 
 std::map<std::string, run_value> run_collection::world_columns(const std::string &world_id) const {
   auto it = worlds_.find(world_id);
-  return it == worlds_.end() ? std::map<std::string, run_value>{} : it->second;
+  return it == worlds_.end() || !it->second ? std::map<std::string, run_value>{} : *it->second;
 }
 
 // ── indexing a directory ──
