@@ -97,8 +97,8 @@ std::string sandbox_build_id() { return CVC_SANDBOX_BUILD_ID; }
 
 std::vector<std::string> sandbox_capabilities() {
   // SH17a's process runs the evaluator for its warm-up and answers the shell; SH17c adds the
-  // program host and SH17d the readers, each with a capability of its own.
-  return {"state_exec", "readers"};
+  // program host and SH17d the readers and their pictures, each with a capability of its own.
+  return {"state_exec", "readers", "pictures"};
 }
 
 bool sandbox_processes_available() {
