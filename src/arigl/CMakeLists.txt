@@ -428,6 +428,34 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      ${_relay_media_bob} --peer-arg=--role --peer-arg=nolink
                      "--peer-expect=relay_media_arigl Bob: ok, camera and mic from Alice")
     list(APPEND _stream_tests arisrv_relay_media_nolink_arigl)
+    # Receiving is opt-in too: beside an arigl conference user (Alice, conference_media_arigl.ari),
+    # which sends from the start, Bob's relay: document takes in none of her media for 300 ticks,
+    # until it names link: "relay"; then each gets the other's camera and voice.
+    add_test(NAME arisrv_relay_media_late_arigl
+             COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/relay_pair.py"
+                     --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arigl>
+                     --client-command snapshot --scheme grpc --relay-arg=--room --relay-arg=ctest
+                     --relay-arg=--state-listen --relay-arg=127.0.0.1:0 --relay-arg=--media-listen
+                     --relay-arg=127.0.0.1:0 --relay-arg=--ws-listen --relay-arg=127.0.0.1:0
+                     --client-only "--client-env=CVC_ARIADNE_RELAY={url}"
+                     --client-env=CVC_ARIADNE_ROOM=ctest --client-env=CVC_ARIADNE_NAME=Alice
+                     --client-env=CVC_DEVICE_KEY=${_alice_key} --client-env=CVC_DEVICE_ID=alice-device
+                     --client-env=SDL_AUDIODRIVER=dummy --timeout 100 --client-arg=--frames
+                     --client-arg=1800 --client-arg=--png
+                     "--client-arg=${CMAKE_CURRENT_BINARY_DIR}/relay_media_late_alice.png"
+                     "--client-arg=${_srv_tests}/conference_media_arigl.ari" --client-arg=--peer
+                     --client-arg=Bob
+                     "--client-expect=conference_media_arigl Alice: ok, camera and mic from Bob"
+                     "--peer-env=CVC_ARIADNE_RELAY=" --peer-env=CVC_DEVICE_KEY=${_bob_key}
+                     --peer-env=CVC_DEVICE_ID=bob-device --peer-arg=--relay-room --peer-arg=ctest
+                     --peer-arg=--frames --peer-arg=1800 --peer-arg=--png
+                     "--peer-arg=${CMAKE_CURRENT_BINARY_DIR}/relay_media_late_bob.png"
+                     "--peer-arg=${_srv_tests}/relay_media_arigl.ari" --peer-arg=--name
+                     --peer-arg=Bob --peer-arg=--peer --peer-arg=Alice --peer-arg=--role
+                     --peer-arg=late
+                     "--peer-expect=relay_media_arigl Bob: nothing taken in before link: .relay.; naming"
+                     "--peer-expect=relay_media_arigl Bob: ok, camera and mic from Alice")
+    list(APPEND _stream_tests arisrv_relay_media_late_arigl)
     # A mounted application sends only on a link it holds itself: sharer, sharing the document's
     # relay: connection, is refused link: "relay" and the document's relay-open handle, while the
     # document's own link: "relay" is taken (src/arisrv/tests/relay_media_mounts.ari).

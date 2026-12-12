@@ -15,6 +15,11 @@
 #                  waits for the other's.
 #   --none yes     (with send) the other is a nolink: for 300 ticks after it is found, nothing of
 #                  its camera or its voice may arrive.
+#   --role late    receiving is opt-in: beside an arigl conference user (which sends from the
+#                  start), it names no link at first, so for 300 ticks after it finds the other,
+#                  none of the other's camera or voice may arrive (none is taken in: no stream, no
+#                  voice). Then it shows its stream_view on link "relay" and sends its own capture
+#                  with link: "relay", and waits for the other's media as send does.
 #
 # Each prints "relay_media_arigl <name>: ok, ..." and goes on sending for 10 s, then quits 0. A
 # budget of 1500 ticks (75 s at snapshot's 20 frames a second) quits 1, saying what it lacked.
@@ -27,14 +32,16 @@ relay:
 args:
   name: { type: string, default: Alice, help: "this participant's name" }
   peer: { type: string, default: Bob, help: "the other participant's name" }
-  role: { type: string, default: send, help: "send | nolink" }
+  role: { type: string, default: send, help: "send | nolink | late" }
   none: { type: string, default: "no", help: "yes: expect nothing from the other (a nolink)" }
 
 root:
-  # On link "relay": the link takes in the relay's media from the first time it is drawn.
+  # On link "relay": the link takes in the relay's media from the first time it is drawn (not
+  # before t.view, for --role late).
   - type: stream_view
     link: relay
     size: [160, 120]
+    visible_when: (= (state-get "t.view") "1")
 
 functions: |
   (defun t-say (s)
@@ -75,6 +82,7 @@ functions: |
 init: |
   (state-set "t.frames" 0)
   (state-set "t.peer" "")
+  (state-set "t.view" (if (= (state-get "args.role") "late") "0" "1"))
   (t-phase "join")
 
 on_tick: |
@@ -89,7 +97,9 @@ on_tick: |
   (if (and (= (state-get "t.phase") "join") (= (state-get "relay.status") "joined"))
       (begin
         (room-join "" "ctest" (dict "name" (state-get "args.name")))
-        (t-open-media (= (state-get "args.role") "send"))
+        (if (not (= (state-get "args.role") "late"))
+            (t-open-media (= (state-get "args.role") "send"))
+            #f)
         (t-phase "find")))
   (if (= (state-get "t.phase") "find")
       (begin
@@ -99,6 +109,21 @@ on_tick: |
               (state-set "t.peer" pid)
               (state-set "t.found" (state-get "t.frames"))
               (t-phase "wait"))
+            #f)))
+  ; Late: 300 ticks of nothing taken in from the other, before this document names the link.
+  (if (and (= (state-get "t.phase") "wait") (= (state-get "args.role") "late")
+           (= (state-get "t.view") "0"))
+      (begin
+        (if (or (t-camera) (t-mic) (state-exists "relay.media"))
+            (begin
+              (t-say "FAILED: the link took in media before the document named it")
+              (quit 1))
+            #f)
+        (if (> (- (int (state-get "t.frames")) (int (state-get "t.found"))) 300)
+            (begin
+              (t-say "nothing taken in before link: \"relay\"; naming it now")
+              (state-set "t.view" "1")
+              (t-open-media #t))
             #f)))
   ; Expecting nothing: 300 ticks of none of the other's camera or voice.
   (if (and (= (state-get "t.phase") "wait") (= (state-get "args.none") "yes"))
@@ -115,8 +140,8 @@ on_tick: |
               (state-set "t.done" (state-get "t.frames"))
               (t-phase "linger"))
             #f)))
-  (if (and (= (state-get "t.phase") "wait") (not (= (state-get "args.none") "yes")) (t-camera)
-           (t-mic))
+  (if (and (= (state-get "t.phase") "wait") (not (= (state-get "args.none") "yes"))
+           (= (state-get "t.view") "1") (t-camera) (t-mic))
       (begin
         (t-say (str-concat "ok, camera and mic from " (state-get "args.peer")))
         (state-set "t.done" (state-get "t.frames"))
