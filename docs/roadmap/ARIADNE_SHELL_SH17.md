@@ -1911,6 +1911,102 @@ SH17d lands in eight PRs, SH17d-1 to SH17d-8, each with its tests, and each adds
   or reset takes it. A delete the shell makes under the mount leaves the buffer counted until the
   mount closes: an overcount, never an undercount.
 
+**SH17d-2: readers read from memory.**
+
+- **Each reader a sandboxed document reaches takes bytes.** The volume, geometry, point-class and
+  contour handler interfaces gain `can_read_from_memory` and `read_from_memory` (a default that
+  refuses), with free `read_*_from_memory` and `can_read_*_from_memory`:
+  - RawIV and MRC share a bounds-checked reader of a file or of memory (`volume_bytes.h`). RawIV's
+    dimension product that wraps to 0 and MRC's negative or wrapped dimensions are now refused;
+  - OFF and cvc-raw meshes;
+  - contours (`.contour`, `.ser` and its sections, `.cvcc`), the sections found by name among the
+    files in memory;
+  - `.vgr` and `.pts` point classes;
+  - Assimp's embedded PNG, JPEG, GIF, BMP and WebP textures through `decode_image`, with no
+    temporary file. Other embedded formats (TGA) still spill.
+- **The data store's decoders use them** (`decode_mesh`, `decode_volume`, `decode_point_classes`,
+  `decode_contours`). A format only a path-based reader reads still goes through a temporary
+  directory, and `data_decode_spills(app)` counts each time it does.
+- **Tested**: each format read from memory equals it read from its path; the sandboxed formats
+  never reach a temporary directory (`data_decode_spills` stays 0), while `.rawv` does once.
+
+**SH17d-3: data entries decoded in the sandbox process.** In two PRs: 3a, the buffers and their
+channel; 3b, the routing.
+
+- **Buffers cross in chunks, both ways** (3a, `sandbox_buffers.h`). One `SandboxBuffers` at each
+  end of the pipe:
+  - `offer` keeps a buffer as 1 MiB chunks, each named by its sha256, as views of its bytes (no
+    copy), and names it in a `SandboxBufferRef`: an id, the codec's type name (or `bytes`), its
+    size and its digests. A control message carries the ref as a map;
+  - `pull` refuses a ref past what may be taken, or of a type `check_buffer` does not know, before
+    it asks for any chunk. It then asks for each chunk with the pipe's `ChunkRequest`, one at a
+    time on the caller's thread, checks each against its digest and size, and checks a typed
+    buffer whole, with the caller's caps;
+  - at most 64 MiB waits on offer at the sandbox process's end. The shell's end offers the store's
+    own bytes, so it has no bound;
+  - `stop()` ends a pull at its next chunk and drops what was on offer.
+
+  `state_transport_pipe::set_chunk_source` answers a `ChunkRequest` from the end's offers before
+  the shard's blob store, so no new frame kind was needed.
+- **Three more codecs**, on SH17d-1's pattern (a walk that checks the counts against the bytes
+  before anything is allocated, strict for a sandbox process): `cvc.point_classes.v1`,
+  `cvc.contours.v1` and `cvc.height_field.v1`. Strict means: three finite colour components,
+  named classes and components, no negative voxel index, variable or timestep, finite vertices and
+  spacing, slices and their components in order, and a height field's materials one per cell or
+  none. `max_vertices` also bounds point classes' points, contours' vertices and a height field's
+  samples, and `max_triangles` its two triangles per cell. Every encoder now takes the object or a
+  `shared_ptr` to it, as the data store keeps one. The write gate's list is `check_buffer`'s, so a
+  sandbox process's inline `set_data` of these kinds is admitted and checked too.
+- **The routing** (3b, `sandbox_readers.h`). The shell fetches, the sandbox process decodes, the
+  shell checks and keeps:
+  - `start_sandbox` gives the mount a `SandboxDecodeRoute` and registers it with the data store
+    for the mount's scope (`DataStore::set_decode_route`). `bind` sets `DataSpec::process` to that
+    scope for every request bound under it (a `data:` block, `data-load`, `data-open`). The
+    process is part of the request's key, so a mount's decoded data is its own and is shared with
+    no request decoded in the shell;
+  - the store fetches and unpacks as before, then hands the files to the route on the load's
+    worker thread, holding nothing of the store's. The decoders that parse nothing (`files`,
+    `bytes`, `text`) still run in the shell;
+  - the route offers the files and asks the process: `{k: decode, job, as, uri, sandbox, files}`.
+    `ari-sandbox` runs the same decoder (`run_data_decoder`) on a thread of its own, in an app of
+    its own (not the replica's), into a scratch node. It offers each output's data as a typed
+    buffer and the outputs' names and values as one CBOR list, `[path, value, buffer, held]`
+    entries. It replies `{state, buffers}`, or `{error}` in the decoder's own words;
+  - the route pulls the list (at most 16 MiB), then each buffer, with `sandbox_buffer_caps()` and
+    what is left of the mount's memory cap. It refuses by name: an output named for one of the
+    store's own keys, an empty word in a name, past 20000 outputs, a buffer named twice or by
+    none, and bytes held other than as the store holds them. Then it writes the outputs as the
+    decoder would have, each payload held as the decoder held it (`shared_ptr<const T>` for the
+    built-ins), and sends `decode.done` so the process drops its offers. A decode the shell gave up
+    on is dropped when it ends, unanswered;
+  - `stop_sandboxed` takes the route's process away: a decode in progress fails, and a request
+    whose mount has no running process fails with "its sandbox process is not running";
+  - the process names a `readers` capability in its Hello, and the route asks only one that does.
+- **Memory.** The route keeps a ledger of each store node's last decode (its buffers' bytes).
+  `measure_mounts` adds it to the mount's memory account, and gives the route what is left of the
+  cap, which a pull refuses past.
+- **Tested**:
+  - in `ariadne_sandbox_buffers_test` (3a): every size up to 2.5 MiB arrives the same, each of the
+    six kinds crosses and passes its check, size and type are refused before any chunk is asked
+    for, a tampered, short or withdrawn chunk is refused naming it, and both directions work
+    across two pipe transports;
+  - in `state_volume_codec_test` (3a): the three codecs round trip, are checked before they
+    allocate, and are refused truncated, forged, or past the caps;
+  - in `ariadne_sandbox_readers_test` (3b, against a real `ari-sandbox-test`): each format on the
+    sandbox's list (OFF, RawIV, MRC, `.vgr`, `.cvcc`, `.contour`, JSON and a heightfield) lands as
+    it lands decoded in the shell, the same outputs, values and payloads. A decoder's error comes
+    back in its own words. The shell refuses by name an index out of range, a 9000-px picture, a
+    malformed buffer header, an output named `status`, a payload no buffer carries, and a buffer
+    past the memory cap's rest. A crash in a decoder stops only its process. The store sends what
+    is bound under the scope to the process, and decodes what is bound elsewhere, and `text`, in
+    the shell;
+  - in `ariadne_sandbox_replica_test`: a mount's `data:` volume opens through its process, lands
+    as decoded in the shell, and counts against the mount's memory. A crash stops it, and a reload
+    then fails saying so.
+- **Left for later.** A typed buffer is copied once more as it is decoded in the shell (the
+  registry decodes from a `std::vector`). Generators (`data-generate`) and `DataStore::put` still
+  run in the shell: they are the host's code, not a reader of a stranger's bytes.
+
 ### 5.6 As built in SH17f
 
 SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as section 6 left them
@@ -2036,19 +2132,20 @@ covers a post from the host and a send from one of the shell's programs.
   groups first.
 - Of the controls the router forwards for a moved pid, only a kill reaches the process: the
   protocol has no pause, resume, signal or priority for one pid, so the forwarder refuses those.
-- SH17d's decode route. A moved application keeps its data as the shell decoded it, and a data
-  entry it opens after the move gets no decode route in its process. SH17d wires it once SH17d-3
-  and this have landed:
+- SH17d's decode route (3b, #1797). `finish_move` gives a moved application no
+  `SandboxDecodeRoute`, so what it binds after the move is still decoded in the shell, as what it
+  bound before is. SH17d wires it once this has landed:
   - The hook goes in `finish_move`, after the slot takes the process, replica and link and is
-    marked as its own process, and before `thaw`: bind the mount's data through the process's
-    decode route, as `bind_mount_data` does for a slot that started in its own process.
+    marked as its own process, and before `thaw`: make the slot's route, register it with the data
+    store for the mount's scope and give it the slot's process, as `start_sandbox` does. A request
+    takes its process when it is bound (`DataStore::bind`), so what was bound before the move
+    stays decoded in the shell, and only what is bound after goes to the process.
   - Before that, in the sent phase, per-replica work keyed by `slot.replica` in `pump_sandboxes`
     does not reach the move's replica. Work added to `feed_replica` does.
-  - SH17d-3a's `SandboxBuffers` (#1794) is not attached to a process yet, so nothing is on offer
-    while an application moves. Once it is, the new process's buffers belong to the move as its
-    replica does: made when `try_move` opens the replica, the slot's in `finish_move`, and
-    stopped with the process by `roll_back_move` and `restart_move`. The move's own parts are
-    control messages, not chunk requests, so they do not count against what is on offer.
+  - The shell's buffers for a decode are its route's (`SandboxDecodeRoute::set_process` attaches
+    a `SandboxBuffers` and the pipe's chunk source to the process), so with no route a moving or
+    moved application has none on offer. The move's own parts are control messages, not chunk
+    requests. `stop_sandboxed` and `measure_mounts` skip a slot with no route.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 

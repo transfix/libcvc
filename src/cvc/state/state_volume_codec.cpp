@@ -378,10 +378,21 @@ void check_or_throw(const char *who,
     throw std::runtime_error(std::string(who) + ": " + c.refusal);
 }
 
+// The payload `val` holds: a T, or a shared_ptr to one (as the data store keeps its outputs).
+template <class T> const T &payload_of(const boost::any &val) {
+  if (const T *v = boost::any_cast<T>(&val))
+    return *v;
+  if (const auto *s = boost::any_cast<std::shared_ptr<const T>>(&val); s && *s)
+    return **s;
+  if (const auto *s = boost::any_cast<std::shared_ptr<T>>(&val); s && *s)
+    return **s;
+  throw boost::bad_any_cast();
+}
+
 // ---- volume codec ----
 
 std::vector<unsigned char> encode_volume(const boost::any &val) {
-  const volume &vol = boost::any_cast<const volume &>(val);
+  const volume &vol = payload_of<volume>(val);
 
   const std::uint64_t xdim = vol.XDim();
   const std::uint64_t ydim = vol.YDim();
@@ -462,7 +473,7 @@ boost::any decode_volume(app &ctx, const std::vector<unsigned char> &bytes) {
 // ---- geometry codec ----
 
 std::vector<unsigned char> encode_geometry(const boost::any &val) {
-  const geometry &geo = boost::any_cast<const geometry &>(val);
+  const geometry &geo = payload_of<geometry>(val);
 
   const auto &pts = geo.const_points();
   const auto &nrm = geo.const_normals();
@@ -654,7 +665,7 @@ boost::any decode_geometry(app &ctx, const std::vector<unsigned char> &bytes) {
 // ---- image codec ----
 
 std::vector<unsigned char> encode_image(const boost::any &val) {
-  const image &img = boost::any_cast<const image &>(val);
+  const image &img = payload_of<image>(val);
   const bool empty = img.empty();
   std::vector<unsigned char> out;
   out.reserve(20 + (empty ? 0 : img.size_bytes()));
@@ -725,17 +736,6 @@ float as_f32(std::uint32_t bits) {
   float v;
   std::memcpy(&v, &bits, 4);
   return v;
-}
-
-// The payload `val` holds: a T, or a shared_ptr to one (as the data store keeps its outputs).
-template <class T> const T &payload_of(const boost::any &val) {
-  if (const T *v = boost::any_cast<T>(&val))
-    return *v;
-  if (const auto *s = boost::any_cast<std::shared_ptr<const T>>(&val); s && *s)
-    return **s;
-  if (const auto *s = boost::any_cast<std::shared_ptr<T>>(&val); s && *s)
-    return **s;
-  throw boost::bad_any_cast();
 }
 
 void write_colour(std::vector<unsigned char> &out, const std::vector<double> &rgb) {
