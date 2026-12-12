@@ -148,10 +148,11 @@ held and the latest is applied at the end of the second. A look that flashes is 
 The application's own reach decides what it may ask for (section 2). Once the user allows it, the
 picture or video is the user's setting, and it is fetched as the shell's is (4.14: as the
 outermost document's principal, `local` for the shell), so it still shows after the application
-closes and after a restart. The dialog names where it comes from, so the user knows what they
-allow. On a host with the network off, a link shows the colour, and the page says why (the status
-and error the Settings page shows since the fix for Joe's report, `ariadne.main_window.status` and
-`.error`).
+closes and after a restart. A private file (9.2) is fetched with the credential it names, as the
+principal that holds it, the application's; that too outlives the application (section 11). The
+dialog names where it comes from, so the user knows what they allow. On a host with the network
+off, a link shows the colour, and the page says why (the status and error the Settings page shows
+since the fix for Joe's report, `ariadne.main_window.status` and `.error`).
 
 The same fix lets a link the *user* types go past the allowlist (shell doc 4.14, *A link the user
 types goes past the allowlist*). A look an application set is not the user's typing: the shell
@@ -428,11 +429,31 @@ Each libcvc piece is its own PR, after the main-window fix (transfix/libcvc#1809
    fetch with them, the refusal when the application's principal does not hold that credential for
    the source's origin, and the dialog's *using your TX.WTF sign-in*. Built on SH18b-1. *Built*:
    LOOK names the source a credential goes with (an http(s) one), and the check is the
-   application's principal's store (`CredentialStore::has(name, origin)`). The main window fetches
-   with the shell's own, which for a catalog application is the same principal's. The dialog says
+   application's principal's store (`CredentialStore::has(name, origin)`). The dialog says
    *using your sign-in to <host>*. A source in LOOK without a credential, or one the user types,
-   drops the one before. Until the shell holds the token nothing is fetched: the colour shows and
-   the page's error says the sign-in is needed.
+   drops the one before.
+   - **Fetched as the application's principal.** The main window fetches a private source as the
+     principal whose credential it names, the application's that set it, not the shell's. The two
+     differ when the catalog entry gives the application a network of its own (`net_policy`,
+     `credential_store`), as bin/nicotina does. The first build fetched with the shell's store, so
+     nicotina's picker (cy-pca/nicotina#87) was allowed, then showed *it needs your sign-in*.
+   - **Where the principal is kept.** Beside each credential the shell writes
+     `<kind>.fetched_as.*`: the application's principal, plus its own `net_policy` and
+     `credential_store`, or a sandboxed one's granted `net_origins`. The Runtime records that
+     principal at the look's own scope (`<bind>.image`, `<bind>.video`), where no program runs, as
+     it records a mount's at the mount's scope. It fetches the picture there, and hands the
+     video's player that scope. The saved settings keep `fetched_as`, so the look is still fetched
+     with the application's store after it closes and after a restart.
+   - **It goes with the credential, not with `set_by`.**
+     - A source the user types drops both.
+     - Put back writes back `previous.*`'s, which is none for the user's own look.
+     - A leaf the user changes on the page (the fit, say) clears `set_by` but keeps both: the
+       source is still the application's.
+     - A look no application set (the document's own, or one kept from before this) is fetched
+       as the shell's.
+   - **Until it can fetch, nothing is fetched**: the colour shows and the page's error says why.
+     That is when the principal holds no token (it needs the sign-in), or when its network cannot
+     be had (a policy file that no longer loads).
 3. **SH18b-3, the relay's client** (section 8.3): the `media-relay` policy line, the routing rule
    in the image cache and the browser player, the ticket step, and the relay's refusals in words.
    It needs #1809's user links, not SH18b-1 or -2. *Built* against the hub's endpoints in

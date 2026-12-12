@@ -1837,6 +1837,7 @@ struct MainViewGate {
   using Leaves = std::vector<std::pair<std::string, std::string>>;
   struct LookAsk {
     std::string name;         // as ariadne.apps names it: the dialog's, and set_by
+    ScopePrincipal as;        // its principal at its latest request: whose credentials it names
     Leaves waiting;           // waiting for the user's answer (empty: none)
     bool dialog = false;      // its dialog is up
     std::uint64_t notice = 0; // the notice asking the user, 0 when none is up
@@ -2191,6 +2192,47 @@ void drop_children(cvc::app &app, const std::string &key, const std::set<std::st
     if (!keep.count(c))
       n->removeChild(c);
 }
+// ARIADNE_SHELL_SH18b.md 9.2 the principal a look's private source of `kind` (image or video) is
+// fetched as: the application's that set it, whose credential its `<kind>.auth` names (its own
+// store when its catalog entry gives it one, not the shell's). Kept beside the credential under
+// the look's key `at`, as `<kind>.fetched_as.*`, so it outlives the application and comes back
+// with the saved settings; only what its network is built from. None: the shell's own.
+std::optional<ScopePrincipal> read_fetched_as(cvc::app &app, const std::string &at,
+                                              const std::string &kind) {
+  const std::string sep = cvc::state::SEPARATOR;
+  const std::string base = at + sep + kind + sep + "fetched_as" + sep;
+  ScopePrincipal p;
+  p.principal = read_string(app, base + "principal");
+  if (p.principal.empty())
+    return std::nullopt;
+  p.net_policy = read_string(app, base + "net_policy");
+  p.credential_store = read_string(app, base + "credential_store");
+  std::istringstream origins(read_string(app, base + "net_origins"));
+  for (std::string o; std::getline(origins, o, ',');)
+    if (!o.empty())
+      p.net_origins.push_back(o);
+  return p;
+}
+// Write `p` as `<kind>.fetched_as.*` under `at`, in place of what was there (none: removed).
+void write_fetched_as(cvc::app &app, const std::string &at, const std::string &kind,
+                      const std::optional<ScopePrincipal> &p) {
+  const std::string sep = cvc::state::SEPARATOR;
+  if (cvc::state *n = cvc::state::instance(app).findDescendant(at + sep + kind))
+    n->removeChild("fetched_as");
+  if (!p)
+    return;
+  const std::string base = at + sep + kind + sep + "fetched_as" + sep;
+  write<std::string>(app, base + "principal", p->principal);
+  if (!p->net_policy.empty())
+    write<std::string>(app, base + "net_policy", p->net_policy);
+  if (!p->credential_store.empty())
+    write<std::string>(app, base + "credential_store", p->credential_store);
+  std::string origins;
+  for (const std::string &o : p->net_origins)
+    origins += (origins.empty() ? "" : ",") + o;
+  if (!origins.empty())
+    write<std::string>(app, base + "net_origins", origins);
+}
 // ARIADNE_SHELL_SH18b.md 3 what the dialog says a look is: its kind, where its source is from (a
 // link's host, a file of the application's, a file in a directory) and its fit.
 std::string look_words(const MainWindow &mw, const std::string &app_base, const std::string &name) {
@@ -2234,8 +2276,9 @@ std::string look_words(const MainWindow &mw, const std::string &app_base, const 
   return out;
 }
 // ARIADNE_SHELL_SH18b.md 4 Put back (call with g.m held): the look as it was before an
-// application changed it, written back from previous.*, which goes, as does set_by. False when no
-// application's change stands.
+// application changed it, written back from previous.*, which goes, as does set_by. Each
+// credential comes back with the principal it was fetched as then (9.2), none for the user's own.
+// False when no application's change stands.
 bool put_back_look(cvc::app &app, MainViewGate &g) {
   const std::string sep = cvc::state::SEPARATOR;
   const std::string at = g.look_key;
@@ -2249,6 +2292,8 @@ bool put_back_look(cvc::app &app, MainViewGate &g) {
     for (const auto &[leaf, text] : main_window_leaves(before))
       if (leaf != "override")
         write<std::string>(app, at + sep + leaf, text);
+    for (const char *kind : {"image", "video"})
+      write_fetched_as(app, at, kind, read_fetched_as(app, at + sep + "previous", kind));
     if (cvc::state *n = tree.findDescendant(at))
       n->removeChild("previous");
   }
@@ -3977,6 +4022,23 @@ struct Runtime::Impl {
   // a background:'s is.
   void emit_main_window();
   std::string main_window_picture(const MainWindow &mw);
+  // ARIADNE_SHELL_SH18b.md 9.2 the scope the look's private source of `kind` (image or video) is
+  // fetched in: the document's (`prefix`), unless the look names the principal it is fetched as
+  // (<kind>.fetched_as: the application's that set it). That principal is recorded at the look's
+  // own `<key>.<kind>`, where no program runs, as a mount's is at its scope, and that scope is
+  // returned: so the application's own store is used even after it closes, and after a restart.
+  // Recorded and cleared as the look changes, not each frame. `why`: why its network could not
+  // be had ("" when it could). Frame thread.
+  std::string look_fetch_scope(const std::string &kind, std::string &why);
+  // ... and what it recorded for `kind` ("": every kind) cleared, once the main window no longer
+  // fetches it (another kind shown, no credential, a colour); with the Runtime too.
+  void drop_look_fetch(const std::string &kind);
+  struct LookFetch {
+    std::string scope;                // where it is recorded ("" nowhere)
+    std::optional<ScopePrincipal> as; // what was asked to be recorded there
+    std::string why;                  // why it was refused ("" when it was recorded)
+  };
+  std::map<std::string, LookFetch> look_fetch_; // by kind
   // What the user gave each key this run (Runtime::note_user_value): a text field's committed
   // edit, or what the saved settings brought back. Frame thread.
   std::map<std::string, std::string> user_values;
@@ -12966,18 +13028,37 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
       user_link = read_string(app, resolve_bind(prefix, spec->bind) + ".set_by").empty();
   }
   if (ref.empty()) {
+    drop_look_fetch(std::string());
     main_window_status(std::string(), std::string());
     return std::string();
   }
   // ARIADNE_SHELL_SH18b.md 9.2 a private file: fetched with credential `auth`, only to an origin it
-  // is bound to, so never as the user's typed link. Until the shell holds it (a browser after a
-  // reload, before the user signs in again) nothing is fetched: the colour shows, and the page says
-  // why.
+  // is bound to, so never as the user's typed link, and as the principal whose credential it is:
+  // the application's that set it (its own store), or the document's. Until that principal holds
+  // it (a browser after a reload, before the user signs in again) nothing is fetched: the colour
+  // shows, and the page says why.
   const std::string &auth = as_video ? mw.video_auth : mw.image_auth;
-  if (!auth.empty()) {
+  const char *kind = as_video ? "video" : "image";
+  std::string scope = prefix; // fetched as the document's principal (ARIADNE_SHELL.md 4.12)
+  std::string owner;          // ... or as an application's, whose player is its own
+  drop_look_fetch(as_video ? "image" : "video"); // the kind not shown
+  if (auth.empty()) {
+    drop_look_fetch(kind);
+  } else {
     user_link = false;
+    std::string why;
+    scope = look_fetch_scope(kind, why);
+    if (!why.empty()) {
+      main_window_status("failed", "credential '" + auth +
+                                       "' is the application's that set it, and its network "
+                                       "could not be had: " +
+                                       why);
+      return std::string();
+    }
+    const std::optional<NetAccess> access = net_host_access(app, scope);
+    if (access && scope != prefix)
+      owner = access->owner;
     if (const std::optional<cvc::net::Origin> origin = cvc::net::parse_origin(ref)) {
-      const std::optional<NetAccess> access = net_host_access(app, prefix);
       if (!access || !access->credentials || !access->credentials->has(auth, *origin)) {
         main_window_status("failed", "it needs your sign-in to " + origin->host + " (credential '" +
                                          auth + "'): the colour shows until you sign in");
@@ -12990,7 +13071,7 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
     // say otherwise, its frames at their own shape (the backend fits them), as wide as a display.
     media::PlayerSource ps;
     ps.uri = ref;
-    ps.scope = prefix; // fetched as the document's principal (ARIADNE_SHELL.md 4.12)
+    ps.scope = scope; // the document's principal, or the application's whose credential it is
     ps.user_link = user_link;
     ps.auth = auth;
     ps.video = true;
@@ -13000,7 +13081,8 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
     ps.muted = as_video ? mw.video_muted : true;
     ps.audio = !ps.muted;
     PlayerSlot &p = player_slot(std::string("main_window#") + (user_link ? "user#" : "") +
-                                    (auth.empty() ? std::string() : auth + "#") + ref,
+                                    (auth.empty() ? std::string() : auth + "#") +
+                                    (owner.empty() ? std::string() : owner + "#") + ref,
                                 ps);
     // It has no controls, so it plays whenever it is shown: once its player is ready, and again
     // when it is back (players_end_walk paused it while it was not drawn, as while another kind
@@ -13027,7 +13109,7 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
   if (media::is_uri(ref)) { // the picture at its own size, up to the cache's cap
     media::ImageRequest rq;
     rq.uri = ref;
-    rq.scope = prefix;
+    rq.scope = scope; // the cache keys it by that principal too (one's is never another's)
     rq.user_link = user_link;
     rq.auth = auth;
     rq.w = std::max(1, image_cache().limits().max_image_px);
@@ -13042,6 +13124,43 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
   }
   main_window_status("ready", std::string());
   return ref; // a host-published image, by name
+}
+
+std::string Runtime::Impl::look_fetch_scope(const std::string &kind, std::string &why) {
+  why.clear();
+  std::optional<ScopePrincipal> as;
+  std::string at;
+  if (const MainWindowSpec *spec = root.main_window.get(); spec && !spec->bind.empty()) {
+    at = resolve_bind(prefix, spec->bind);
+    as = read_fetched_as(app, at, kind);
+  }
+  if (!as) { // no application's: the document's own, as before
+    drop_look_fetch(kind);
+    return prefix;
+  }
+  const std::string scope = at + cvc::state::SEPARATOR + kind;
+  LookFetch &f = look_fetch_[kind];
+  if (f.scope != scope || f.as != as) {
+    if (!f.scope.empty())
+      clear_scope_principal(app, f.scope);
+    // Refused (a store that does not open, a sandboxed principal naming one), it is not asked
+    // again until the look names another: the fetch is not made, and the page says why.
+    f = LookFetch{scope, as, set_scope_principal(app, scope, *as)};
+  }
+  why = f.why;
+  return f.scope;
+}
+
+void Runtime::Impl::drop_look_fetch(const std::string &kind) {
+  for (auto it = look_fetch_.begin(); it != look_fetch_.end();) {
+    if (!kind.empty() && it->first != kind) {
+      ++it;
+      continue;
+    }
+    if (!it->second.scope.empty())
+      clear_scope_principal(app, it->second.scope);
+    it = look_fetch_.erase(it);
+  }
 }
 
 void Runtime::Impl::emit_main_window() {
@@ -13071,8 +13190,10 @@ void Runtime::Impl::emit_main_window() {
       main_shown_written = what;
       write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.shows"), what);
     }
-    if (what != "image" && what != "video") // no picture: nothing loading or failed
+    if (what != "image" && what != "video") { // no picture: nothing loading or failed
       main_window_status(std::string(), std::string());
+      drop_look_fetch(std::string()); // ... nor fetched as anyone (SH18b 9.2)
+    }
   };
   // ARIADNE_SHELL.md 4.4 (SH6) an application in front: the main view draws its scene, so the main
   // window draws nothing (and its video pauses: players_end_walk).
@@ -13259,7 +13380,8 @@ void Runtime::Impl::refresh_look_gate() {
 // SH18b 4 the change, into the user's own settings as if they had picked it (call with g.m held):
 // the look as it was kept in previous.* (once, while no application's change stands), LOOK's
 // leaves written (a gradient's colours in LOOK its whole list), set_by, and a notice that says so
-// and puts it back.
+// and puts it back. Each credential LOOK names is fetched as the application's principal (9.2:
+// <kind>.fetched_as); a source it gives without one is fetched as the shell's again.
 void Runtime::Impl::write_look(MainViewGate &g, const std::string &sub, MainViewGate::LookAsk &a) {
   const std::string sep = cvc::state::SEPARATOR;
   const std::string at = g.look_key;
@@ -13272,6 +13394,8 @@ void Runtime::Impl::write_look(MainViewGate &g, const std::string &sub, MainView
     for (const auto &[leaf, text] : main_window_leaves(before))
       if (leaf != "override")
         write<std::string>(app, at + sep + "previous" + sep + leaf, text);
+    for (const char *kind : {"image", "video"})
+      write_fetched_as(app, at + sep + "previous", kind, read_fetched_as(app, at, kind));
   }
   std::set<std::string> colors, places;
   for (const auto &[k, v] : a.held) {
@@ -13284,8 +13408,12 @@ void Runtime::Impl::write_look(MainViewGate &g, const std::string &sub, MainView
     drop_children(app, at + sep + "gradient" + sep + "colors", colors);
     drop_children(app, at + sep + "gradient" + sep + "at", places);
   }
-  for (const auto &[k, v] : a.held)
+  for (const auto &[k, v] : a.held) {
     write<std::string>(app, at + sep + k, v);
+    if (k == "image.auth" || k == "video.auth") // read_look writes one with each source
+      write_fetched_as(app, at, k.substr(0, 5),
+                       v.empty() ? std::nullopt : std::optional<ScopePrincipal>(a.as));
+  }
   write<std::string>(app, at + sep + "set_by", a.name);
   a.held.clear();
   a.changed = true;
@@ -13332,11 +13460,14 @@ void Runtime::Impl::user_wrote(const std::string &path) {
     return;
   const std::string leaf = path.substr(look_key_.size() + sep.size());
   // ARIADNE_SHELL_SH18b.md 9.2 a source the user types goes without the credential an
-  // application's came with (the user's typed link is fetched with none).
+  // application's came with (the user's typed link is fetched with none), and without the
+  // principal it was fetched as. Another leaf the user changes keeps both: the source is the same.
   if (leaf == "image.src" || leaf == "video.src")
     if (cvc::state *n =
-            cvc::state::instance(app).findDescendant(look_key_ + sep + leaf.substr(0, 5)))
+            cvc::state::instance(app).findDescendant(look_key_ + sep + leaf.substr(0, 5))) {
       n->removeChild("auth");
+      n->removeChild("fetched_as");
+    }
   if (read_string(app, look_key_ + sep + "set_by").empty())
     return;
   std::lock_guard<std::mutex> lock(view_gate_->m);
@@ -13839,6 +13970,8 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
           std::string why_look;
           if (look)
             why_look = read_look(*on_app, app_scope, base, *look, leaves);
+          // 9.2 whose credentials LOOK names, kept as it asks: the look outlives the application.
+          ScopePrincipal as = scope_principal(*on_app, app_scope);
           // Within a second of its own input (a click or a key in its window, or in a document
           // it mounts), as request.open counts it.
           bool recent = false;
@@ -13866,6 +13999,7 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
           }
           MainViewGate::LookAsk &a = gate->looks[app_scope];
           a.name = name;
+          a.as = std::move(as);
           if (answer == "granted") {
             a.held = std::move(leaves); // the latest wins; the frame writes it
             return se::value_t(answer);
@@ -14776,6 +14910,9 @@ Runtime::Impl::~Impl() {
   try {
     for (const auto &[sub, slot] : mount_slots_)
       clear_scope_principal(app, sub);
+    for (const auto &[kind, f] : look_fetch_) // SH18b 9.2 the look's, where none runs
+      if (!f.scope.empty())
+        clear_scope_principal(app, f.scope);
   } catch (const std::exception &e) {
     teardown_note("tearing down", "clearing its mounts' principals", e.what());
   }
