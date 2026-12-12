@@ -41,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -4592,12 +4593,60 @@ void parse_mounts(Ctx &ctx, const YAML::Node &n, Widget &w) {
   w.mounts = std::move(spec);
 }
 
+// ARIADNE_SHELL.md 4.6 a fragment's datasets whose uri: is { arg: <name> }: the argument of its
+// own command line (`cl`, null when it has neither an args: block nor an argv), as the outermost
+// document's is its own. A relative path resolves where it was written: a value the argv passes in
+// the directory of the document that passes it (ctx's, as that document's own data: does), its
+// args: block's default in the fragment's own. Not declared, or not given and no default: left
+// out, with a warning.
+void resolve_mount_arg_data(Ctx &ctx, const std::string &uri, const MountCommandLine *cl,
+                            std::vector<DataSpec> &data) {
+  const bool declared = cl && cl->has_args_block;
+  std::optional<DocumentArgs> passed; // what the argv gave, without the defaults
+  for (auto d = data.begin(); d != data.end();) {
+    if (d->uri_arg.empty()) {
+      ++d;
+      continue;
+    }
+    std::string value;
+    if (declared)
+      for (const auto &[name, v] : cl->parsed.values)
+        if (name == d->uri_arg)
+          value = v;
+    if (value.empty()) {
+      const bool known =
+          declared && std::any_of(cl->args.begin(), cl->args.end(),
+                                  [&](const ArgSpec &a) { return a.name == d->uri_arg; });
+      ctx.warn("ari: load '" + uri + "': data." + d->name + ": its uri is the argument '" +
+               d->uri_arg + "', which " +
+               (known      ? "was not given"
+                : declared ? "its args: block does not declare"
+                           : "no args: block declares") +
+               " — not loaded");
+      d = data.erase(d);
+      continue;
+    }
+    if (!passed) {
+      std::vector<ArgSpec> bare = cl->args;
+      for (ArgSpec &a : bare)
+        a.has_default = false;
+      passed = parse_document_args(bare, cl->argv);
+    }
+    for (const auto &[name, v] : passed->values)
+      if (name == d->uri_arg)
+        d->base = ctx.base_dir;
+    d->uri = std::move(value);
+    ++d;
+  }
+}
+
 // ARIADNE_SHELL.md 4.3 what fragment `frag` carries besides its widgets, parsed in its own context
 // `sub`: its scene:, scenes:, data: and assets:, and the load: node's view: and in_background:
 // (its keys: are its grants', finish_mount). Null when the fragment has none of them.
 CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const YAML::Node &n,
                                                                const std::string &uri,
-                                                               const YAML::Node &frag, Ctx &sub) {
+                                                               const YAML::Node &frag, Ctx &sub,
+                                                               const MountCommandLine *cl) {
   auto ms = std::make_shared<MountScene>();
   if (frag.IsMap())
     parse_scene_blocks(sub, frag, ms->scene, ms->scenes, ms->data);
@@ -4607,17 +4656,7 @@ CVC_ARI_NOINLINE std::shared_ptr<MountScene> parse_mount_scene(Ctx &ctx, const Y
     ms->has_world = true;
   }
   ms->dir = sub.base_dir;
-  // Only the outermost document takes arguments (doc_args.h), so a dataset whose URI is one has
-  // nothing to load in a mount.
-  for (auto d = ms->data.begin(); d != ms->data.end();) {
-    if (d->uri_arg.empty()) {
-      ++d;
-      continue;
-    }
-    ctx.warn("ari: load '" + uri + "': data." + d->name + ": its uri is the argument '" +
-             d->uri_arg + "', and only the outermost document takes arguments — not loaded");
-    d = ms->data.erase(d);
-  }
+  resolve_mount_arg_data(ctx, uri, cl, ms->data);
   if (const YAML::Node v = n["view"]) {
     // ARIADNE_SHELL.md 4.4: its window, or the main view, which the Runtime gives it once, as the
     // document's front: application (SH6).
@@ -4700,7 +4739,7 @@ void expand_load(Ctx &ctx, const YAML::Node &n, Widget &w, LoadOutcome *outcome)
   // ARIADNE_SHELL.md 4.3 its scene and datasets, in its own context (its warnings go up with the
   // rest in finish_mount), and a window for its scene once the mount has its name. Its keys: are
   // its grants' (4.6, finish_mount), bound when it holds delegate.keys.
-  std::shared_ptr<MountScene> ms = parse_mount_scene(ctx, n, uri, frag, sub);
+  std::shared_ptr<MountScene> ms = parse_mount_scene(ctx, n, uri, frag, sub, w.command_line.get());
   finish_mount(ctx, n, uri, frag, sub, w);
   if (ms) {
     if (ms->scene.any())

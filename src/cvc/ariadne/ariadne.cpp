@@ -49,8 +49,10 @@
 #include <cvc/ariadne/rich_text.h>     // §5.20 parse_text_style
 #include <cvc/ariadne/sandbox.h>       // SH12: a document from a file or the network, default deny
 #include <cvc/ariadne/sandbox_calls.h> // SH17c: the call gate for its host verbs
+#include <cvc/ariadne/sandbox_move.h>  // SH17f: a running application moved out
 #include <cvc/ariadne/sandbox_process.h>   // SH17a: ... in a process of its own
 #include <cvc/ariadne/sandbox_programs.h>  // SH17c: ... and its programs there
+#include <cvc/ariadne/sandbox_readers.h>   // SH17d: ... and its data decoded there
 #include <cvc/ariadne/sandbox_replica.h>   // SH17b: ... its state across the pipe
 #include <cvc/ariadne/stream_intrinsics.h> // retarget_document_streams: a move takes its streams
 #include <cvc/ariadne/uri.h>               // parse_uri: a mount's principal (ARIADNE_SHELL.md 4.12)
@@ -1835,6 +1837,7 @@ struct MainViewGate {
   using Leaves = std::vector<std::pair<std::string, std::string>>;
   struct LookAsk {
     std::string name;         // as ariadne.apps names it: the dialog's, and set_by
+    ScopePrincipal as;        // its principal at its latest request: whose credentials it names
     Leaves waiting;           // waiting for the user's answer (empty: none)
     bool dialog = false;      // its dialog is up
     std::uint64_t notice = 0; // the notice asking the user, 0 when none is up
@@ -2189,6 +2192,47 @@ void drop_children(cvc::app &app, const std::string &key, const std::set<std::st
     if (!keep.count(c))
       n->removeChild(c);
 }
+// ARIADNE_SHELL_SH18b.md 9.2 the principal a look's private source of `kind` (image or video) is
+// fetched as: the application's that set it, whose credential its `<kind>.auth` names (its own
+// store when its catalog entry gives it one, not the shell's). Kept beside the credential under
+// the look's key `at`, as `<kind>.fetched_as.*`, so it outlives the application and comes back
+// with the saved settings; only what its network is built from. None: the shell's own.
+std::optional<ScopePrincipal> read_fetched_as(cvc::app &app, const std::string &at,
+                                              const std::string &kind) {
+  const std::string sep = cvc::state::SEPARATOR;
+  const std::string base = at + sep + kind + sep + "fetched_as" + sep;
+  ScopePrincipal p;
+  p.principal = read_string(app, base + "principal");
+  if (p.principal.empty())
+    return std::nullopt;
+  p.net_policy = read_string(app, base + "net_policy");
+  p.credential_store = read_string(app, base + "credential_store");
+  std::istringstream origins(read_string(app, base + "net_origins"));
+  for (std::string o; std::getline(origins, o, ',');)
+    if (!o.empty())
+      p.net_origins.push_back(o);
+  return p;
+}
+// Write `p` as `<kind>.fetched_as.*` under `at`, in place of what was there (none: removed).
+void write_fetched_as(cvc::app &app, const std::string &at, const std::string &kind,
+                      const std::optional<ScopePrincipal> &p) {
+  const std::string sep = cvc::state::SEPARATOR;
+  if (cvc::state *n = cvc::state::instance(app).findDescendant(at + sep + kind))
+    n->removeChild("fetched_as");
+  if (!p)
+    return;
+  const std::string base = at + sep + kind + sep + "fetched_as" + sep;
+  write<std::string>(app, base + "principal", p->principal);
+  if (!p->net_policy.empty())
+    write<std::string>(app, base + "net_policy", p->net_policy);
+  if (!p->credential_store.empty())
+    write<std::string>(app, base + "credential_store", p->credential_store);
+  std::string origins;
+  for (const std::string &o : p->net_origins)
+    origins += (origins.empty() ? "" : ",") + o;
+  if (!origins.empty())
+    write<std::string>(app, base + "net_origins", origins);
+}
 // ARIADNE_SHELL_SH18b.md 3 what the dialog says a look is: its kind, where its source is from (a
 // link's host, a file of the application's, a file in a directory) and its fit.
 std::string look_words(const MainWindow &mw, const std::string &app_base, const std::string &name) {
@@ -2232,8 +2276,9 @@ std::string look_words(const MainWindow &mw, const std::string &app_base, const 
   return out;
 }
 // ARIADNE_SHELL_SH18b.md 4 Put back (call with g.m held): the look as it was before an
-// application changed it, written back from previous.*, which goes, as does set_by. False when no
-// application's change stands.
+// application changed it, written back from previous.*, which goes, as does set_by. Each
+// credential comes back with the principal it was fetched as then (9.2), none for the user's own.
+// False when no application's change stands.
 bool put_back_look(cvc::app &app, MainViewGate &g) {
   const std::string sep = cvc::state::SEPARATOR;
   const std::string at = g.look_key;
@@ -2247,6 +2292,8 @@ bool put_back_look(cvc::app &app, MainViewGate &g) {
     for (const auto &[leaf, text] : main_window_leaves(before))
       if (leaf != "override")
         write<std::string>(app, at + sep + leaf, text);
+    for (const char *kind : {"image", "video"})
+      write_fetched_as(app, at, kind, read_fetched_as(app, at + sep + "previous", kind));
     if (cvc::state *n = tree.findDescendant(at))
       n->removeChild("previous");
   }
@@ -3713,6 +3760,31 @@ struct Runtime::Impl {
     std::map<std::string, Runtime::MountBudget> budgets; // as last sent, by mount scope
     std::map<std::string, std::uint64_t> bytes; // its processes' memory, by mount, its last ack's
   };
+  // ARIADNE_SHELL_SH17.md 4.14 (SH17f) a running application moving out of this process into one
+  // of its own. `starting`: its new process starts, and it keeps running here until that answers.
+  // `trying`: each frame its family (every process of it here) is frozen and checked, and thawed
+  // again when it is not eligible, for kMoveTrySeconds. `sent`: its snapshot went to the process,
+  // and the family stays frozen here until the process answers (kMoveAckSeconds); what is started
+  // under it meanwhile waits (held). On the answer it runs there; on a refusal it runs on here.
+  struct MoveOut {
+    enum class Phase { starting, trying, sent } phase = Phase::starting;
+    std::int64_t id = 0;
+    bool by_setting = false; // the setting turned on, not the menu: given up, not tried again
+    std::shared_ptr<SandboxProcess> process;
+    std::shared_ptr<const ProcessesSpec> processes;
+    std::unique_ptr<SandboxReplica> replica; // sent: its state, then its programs
+    std::unique_ptr<ProgramLink> link;
+    std::chrono::steady_clock::time_point first{}; // the first try, for kMoveTrySeconds
+    std::chrono::steady_clock::time_point since{}; // sent: the snapshot, for kMoveAckSeconds
+    std::string why;                               // trying: the last refusal
+    std::vector<int> pids;                         // sent: the family, frozen here
+    std::vector<std::string> key_roots;            // ... its channel keys
+    std::unordered_map<std::string, std::size_t> carried;
+    // sent: what each member parked on a channel waited for at the snapshot. A frozen receiver
+    // still takes a delivery, which its copy there never sees: one taken voids the try.
+    std::map<int, std::string> parked;
+    std::vector<QueuedAction> held;
+  };
   struct MountSlot {
     std::string slot_key;     // the slot's state key, resolved: the entry is <slot_key>.<as>
     std::string parent_scope; // the scope the slot sits in
@@ -3786,6 +3858,8 @@ struct Runtime::Impl {
     // whether it asked for a process this shell cannot start (SH17-Q9: it runs here, "not
     // isolated").
     std::unique_ptr<SandboxReplica> replica;
+    // SH17d its data, decoded in that process: the route the data store sends its requests to.
+    std::shared_ptr<SandboxDecodeRoute> decodes;
     bool not_isolated = false;
     std::shared_ptr<const ProcessesSpec> processes;
     std::string stopped;
@@ -3794,6 +3868,10 @@ struct Runtime::Impl {
     std::uint64_t hang_notice = 0;
     // SH17c its programs, which run in that process (ProgramLink).
     std::unique_ptr<ProgramLink> link;
+    // SH17f moving it out while it runs here (MoveOut); and, after the setting moved it in vain,
+    // that it is not tried again until the setting goes off and on.
+    std::unique_ptr<MoveOut> move;
+    bool move_given_up = false;
   };
   std::map<std::string, MountSlot> mount_slots_;
   // ARIADNE_SHELL_SH17.md 4.2 (SH17a) the sandbox processes' launcher, made at the first one with
@@ -3817,6 +3895,24 @@ struct Runtime::Impl {
   void feed_replica(const std::string &sub, MountSlot &slot);
   void apply_sandboxes();
   void pump_sandboxes();
+  // ARIADNE_SHELL_SH17.md 4.14 (SH17f) moving a running application out (MoveOut): whether it
+  // can be (a top-level application from a file or the network, running here, in a shell that
+  // starts sandbox processes); its start, from its menu or its setting; each frame's step (from
+  // watch_sandboxes); one try at its family; the end either way. move_holds: whether `scope` is
+  // under an application whose family is frozen for its move (its starts and ticks wait).
+  bool can_move_out(const std::string &sub) const;
+  void begin_move(const std::string &sub, MountSlot &slot, bool by_setting);
+  void move_if_wanted(const std::string &sub, MountSlot &slot, const Widget &w);
+  void step_moves();
+  std::string try_move(const std::string &sub, MountSlot &slot);
+  void finish_move(const std::string &sub, MountSlot &slot);
+  // `why` by value: it may be the move's own (MoveOut::why), which they destroy.
+  void roll_back_move(const std::string &sub, MountSlot &slot, std::string why);
+  void restart_move(const std::string &sub, MountSlot &slot, std::string why);
+  bool move_holds(const std::string &scope) const;
+  bool hold_for_move(const QueuedAction &action);
+  void feed_move_replica(const std::string &sub, MountSlot &slot);
+  std::int64_t move_ids_ = 0;
   // ARIADNE_SHELL_SH17.md 4.3-4.5 (SH17c) an out-of-process application's programs. Each program
   // the shell would start under it goes to its process as a start (start_remote), after its scope's
   // description and its functions; each frame a tick, and its budget when it changes; what its
@@ -3926,6 +4022,23 @@ struct Runtime::Impl {
   // a background:'s is.
   void emit_main_window();
   std::string main_window_picture(const MainWindow &mw);
+  // ARIADNE_SHELL_SH18b.md 9.2 the scope the look's private source of `kind` (image or video) is
+  // fetched in: the document's (`prefix`), unless the look names the principal it is fetched as
+  // (<kind>.fetched_as: the application's that set it). That principal is recorded at the look's
+  // own `<key>.<kind>`, where no program runs, as a mount's is at its scope, and that scope is
+  // returned: so the application's own store is used even after it closes, and after a restart.
+  // Recorded and cleared as the look changes, not each frame. `why`: why its network could not
+  // be had ("" when it could). Frame thread.
+  std::string look_fetch_scope(const std::string &kind, std::string &why);
+  // ... and what it recorded for `kind` ("": every kind) cleared, once the main window no longer
+  // fetches it (another kind shown, no credential, a colour); with the Runtime too.
+  void drop_look_fetch(const std::string &kind);
+  struct LookFetch {
+    std::string scope;                // where it is recorded ("" nowhere)
+    std::optional<ScopePrincipal> as; // what was asked to be recorded there
+    std::string why;                  // why it was refused ("" when it was recorded)
+  };
+  std::map<std::string, LookFetch> look_fetch_; // by kind
   // What the user gave each key this run (Runtime::note_user_value): a text field's committed
   // edit, or what the saved settings brought back. Frame thread.
   std::map<std::string, std::string> user_values;
@@ -8924,6 +9037,10 @@ void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
     queued_events.push_back({kAppEvent + std::string("permissions:") + a.scope, prefix});
   if (b.menu_item_action(("Restart " + a.name).c_str()))
     queued_events.push_back({kAppEvent + std::string("restart:") + a.scope, prefix});
+  // ARIADNE_SHELL_SH17.md 4.14 (SH17f) a sandboxed application running here, to a process of its
+  // own without a restart.
+  if (can_move_out(a.scope) && b.menu_item_action("Move to its own process"))
+    queued_events.push_back({kAppEvent + std::string("move-out:") + a.scope, prefix});
   if (b.menu_item_action(("Quit " + a.name).c_str()))
     queued_events.push_back({kAppEvent + std::string("quit:") + a.scope, prefix});
   if (is_mounts_app(a.scope) && b.menu_item_action(("Close " + a.name).c_str()))
@@ -8937,6 +9054,11 @@ void Runtime::Impl::app_commands(const WindowsMenuPlan::App &a) {
 // that has ended leaves its children running). Its state stays, so opening it again (Windows >
 // Applications) resumes it.
 void Runtime::Impl::quit_app(const std::string &scope) {
+  // ARIADNE_SHELL_SH17.md 4.14 (SH17f) a move under way stops first: its family runs here again,
+  // and goes below as it would.
+  for (auto &[sub, slot] : mount_slots_)
+    if (slot.move && (path_under(sub, scope) || path_under(scope, sub)))
+      roll_back_move(sub, slot, "it was quit");
   // ARIADNE_SHELL_SH17.md 4.3 (SH17c) a mount inside an out-of-process application: its processes
   // there are killed by scope (the application's own Quit ends the whole process, below).
   {
@@ -9756,6 +9878,13 @@ std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
   std::string why;
   slot.process = sandboxes_->start(slot.as, &why);
   slot.responding = true;
+  // SH17d what it binds is decoded in its process: the store sends its scope's requests there.
+  if (!slot.decodes) {
+    slot.decodes = std::make_shared<SandboxDecodeRoute>();
+    DataStore::of(app)->set_decode_route(resolve_bind(slot.parent_scope, "includes." + slot.as),
+                                         SandboxDecodeRoute::route_of(slot.decodes));
+  }
+  slot.decodes->set_process(slot.process);
   return slot.process ? std::string() : why;
 }
 
@@ -9811,6 +9940,8 @@ void Runtime::Impl::stop_sandboxed(const std::string &sub, MountSlot &slot,
                                    const std::string &why) {
   slot.replica.reset();
   slot.process.reset();
+  if (slot.decodes) // a decode in progress fails; what it held stays the store's
+    slot.decodes->set_process(nullptr);
   slot.holding = false;
   slot.stopped = why.empty() ? std::string("it stopped") : why;
   if (slot.hang_notice != 0)
@@ -9834,6 +9965,7 @@ void Runtime::Impl::stop_sandboxed(const std::string &sub, MountSlot &slot,
 
 // Each frame, before the slots are read: what each open application's process did since.
 void Runtime::Impl::watch_sandboxes() {
+  step_moves(); // SH17f the applications moving out
   for (auto &[sub, slot] : mount_slots_) {
     if (!slot.own_process || !slot.wrapper)
       continue;
@@ -10080,6 +10212,7 @@ void Runtime::Impl::sync_link(const std::string &sub, MountSlot &slot) {
         t.resident = Resident{};
     for (const std::string &h : gone->files) // SH17c-3 the files it was given are let go
       picked_files(app).forget(h);
+    forget_moved_place(app, "sandbox:" + sub); // SH17f the pids moved there ended with it
     std::lock_guard<std::mutex> lock(remote_->m);
     remote_->apps.erase(sub);
   }
@@ -10562,6 +10695,450 @@ void Runtime::Impl::bind_remote_processes(const cvc::state_exec::environment_ptr
     });
 }
 
+// ── moving a running application out (docs/roadmap/ARIADNE_SHELL_SH17.md 4.14; SH17f) ──────────
+// A sandboxed application running in this process (SH17 was off when it opened, or its user asks)
+// moves to a process of its own without a restart. Its family is every process of it here, found
+// as quit_app finds them. It is frozen at a step boundary and checked; while it is not eligible (a
+// call in flight, data work, a lock held or waited for, an object a process outside it reaches) it
+// is thawed and tried again next frame, and after a second the move is given up, saying why. Once
+// eligible, one snapshot_family goes to the new process with the mount's state, and the family
+// stays frozen here until that process says it restored it, frozen, with the same pids. Then the
+// shell kills its copies, routes the application there and lets it run; on a refusal, or no answer
+// in 5 s, it kills that process and thaws its copies. The family never runs on both sides at once.
+
+bool Runtime::Impl::can_move_out(const std::string &sub) const {
+  const auto it = mount_slots_.find(sub);
+  if (it == mount_slots_.end())
+    return false;
+  const MountSlot &s = it->second;
+  return s.wrapper && !s.own_process && !s.move && sandbox_options_.available &&
+         sandboxed_principal(s.principal) && scope_principal(app, s.parent_scope).local() &&
+         app_running(sub);
+}
+
+void Runtime::Impl::move_if_wanted(const std::string &sub, MountSlot &slot, const Widget &w) {
+  if (slot.move)
+    return;
+  if (!sandbox_options_.available || !wants_own_process(slot, w)) {
+    slot.move_given_up = false; // the setting went off: turning it on tries again
+    return;
+  }
+  if (!slot.move_given_up && can_move_out(sub))
+    begin_move(sub, slot, true);
+}
+
+void Runtime::Impl::begin_move(const std::string &sub, MountSlot &slot, bool by_setting) {
+  if (slot.move)
+    return;
+  auto m = std::make_unique<MoveOut>();
+  m->id = ++move_ids_;
+  m->by_setting = by_setting;
+  for (const auto &[w, scope] : mounts_widgets_) // its slot's processes: setting, for the limit
+    if (!w->bind.empty() && w->mounts && resolve_at(scope, w->bind) == slot.slot_key)
+      m->processes = w->mounts->processes;
+  if (!sandboxes_)
+    sandboxes_ = std::make_unique<SandboxLauncher>(sandbox_options_);
+  sandboxes_->set_max_processes(m->processes ? processes_of(*m->processes, slot.parent_scope).max
+                                             : kSandboxMaxDefault);
+  std::string why;
+  m->process = sandboxes_->start(slot.as, &why);
+  slot.move = std::move(m);
+  if (!slot.move->process)
+    roll_back_move(sub, slot, why);
+}
+
+bool Runtime::Impl::move_holds(const std::string &scope) const {
+  for (const auto &[sub, slot] : mount_slots_)
+    if (slot.move && slot.move->phase == MoveOut::Phase::sent && path_under(scope, sub))
+      return true;
+  return false;
+}
+
+// An action under an application whose family is frozen for its move waits, and goes where the
+// family runs once the move ends either way (finish_move, roll_back_move).
+bool Runtime::Impl::hold_for_move(const QueuedAction &action) {
+  for (auto &[sub, slot] : mount_slots_)
+    if (slot.move && slot.move->phase == MoveOut::Phase::sent && path_under(action.prefix, sub)) {
+      slot.move->held.push_back(action);
+      return true;
+    }
+  return false;
+}
+
+// The move's replica gets what feed_replica gives the slot's (its holes, whether a world runs, its
+// memory cap): feed_replica reads the slot's, which an application running here does not have.
+void Runtime::Impl::feed_move_replica(const std::string &sub, MountSlot &slot) {
+  struct Lend {
+    MountSlot &slot;
+    explicit Lend(MountSlot &s) : slot(s) { std::swap(slot.replica, slot.move->replica); }
+    ~Lend() { std::swap(slot.replica, slot.move->replica); }
+  } lend{slot};
+  feed_replica(sub, slot);
+}
+
+void Runtime::Impl::step_moves() {
+  namespace se = cvc::state_exec;
+  for (auto &[sub, slot] : mount_slots_) {
+    if (!slot.move)
+      continue;
+    MoveOut &m = *slot.move;
+    if (!slot.wrapper || !app_running(sub)) {
+      roll_back_move(sub, slot, "it closed");
+      continue;
+    }
+    const SandboxState st = m.process->state();
+    if (st == SandboxState::stopped) {
+      roll_back_move(sub, slot, "its process stopped: " + m.process->reason());
+      continue;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (m.phase == MoveOut::Phase::starting) {
+      if (st != SandboxState::running)
+        continue; // it keeps running here until its process answers
+      m.phase = MoveOut::Phase::trying;
+      if (m.first == std::chrono::steady_clock::time_point{})
+        m.first = now;
+    }
+    if (m.phase == MoveOut::Phase::trying) {
+      m.why = try_move(sub, slot);
+      if (!m.why.empty() && now - m.first >= std::chrono::duration<double>(kMoveTrySeconds))
+        roll_back_move(sub, slot, m.why);
+      continue;
+    }
+    // sent: its process's answer, and meanwhile the shell's writes under it go there.
+    std::optional<std::string> refused;
+    for (const se::value_t &msg : m.process->take_messages())
+      if (msg_text(msg, "k") == "adopted" && msg_int(msg, "id") == m.id)
+        refused = msg_text(msg, "refused");
+    if (refused) {
+      // A receiver here that took a delivery since the snapshot (frozen, it still takes one): its
+      // copy there waits for a message that went to this one. The try is void; the next one
+      // carries it.
+      std::string woken;
+      if (refused->empty() && !m.pids.empty())
+        for (const auto &[pid, wait] : m.parked) {
+          const std::optional<se::process_info> p = current_sched().get_process_info(pid);
+          if (!p || p->waiting_on.value_or("") != wait) {
+            woken = "pid " + std::to_string(pid) + " took a message while it crossed";
+            break;
+          }
+        }
+      if (!woken.empty())
+        restart_move(sub, slot, woken);
+      else if (refused->empty())
+        finish_move(sub, slot);
+      else
+        roll_back_move(sub, slot, "its process refused it: " + *refused);
+      continue;
+    }
+    if (now - m.since >= std::chrono::duration<double>(kMoveAckSeconds)) {
+      roll_back_move(sub, slot, "its process did not answer in 5 s");
+      continue;
+    }
+    feed_move_replica(sub, slot);
+    m.replica->pump();
+  }
+}
+
+// One try, on the host thread between pumps: "" when the snapshot went, else why not (the family
+// thawed again, as it was).
+std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
+  namespace se = cvc::state_exec;
+  MoveOut &m = *slot.move;
+  cvc::state &root = cvc::state::instance(app);
+  const std::string rel = se::process_scope(sub, prefix);
+  const auto absolute = [&](const std::string &scope) {
+    return scope.empty()          ? prefix
+           : scope.front() == '/' ? scope.substr(1)
+           : prefix.empty()       ? scope
+                                  : prefix + cvc::state::SEPARATOR + scope;
+  };
+  const auto mine = [&](const se::process_info &p) {
+    return p.owner == owner_ && !se::is_finished(p.status) && path_under(p.scope, rel);
+  };
+  // One scheduler holds the family: a program of it in an action or spawn group (S3d, S3b) waits.
+  for (const auto &g : action_groups_)
+    for (const se::process_info &p : g->group->sched().list_processes())
+      if (mine(p))
+        return "a program of it (pid " + std::to_string(p.pid) + ") runs in another group";
+  for (const auto &g : spawn_groups_)
+    for (const se::process_info &p : g->group->sched().list_processes())
+      if (mine(p))
+        return "a program of it (pid " + std::to_string(p.pid) + ") runs in another group";
+  std::vector<int> pids;
+  std::vector<std::string> scopes;
+  se::async_scheduler *sched = group_ || used_scheduler_ ? &current_sched() : nullptr;
+  std::optional<se::async_scheduler::pump_owner_scope> token;
+  if (sched) {
+    try {
+      token.emplace(*sched); // the document's group's token: nothing pumps it meanwhile
+    } catch (const std::exception &) {
+      return "its programs' scheduler is being pumped";
+    }
+    for (const se::process_info &p : sched->list_processes())
+      if (mine(p)) {
+        pids.push_back(p.pid);
+        scopes.push_back(absolute(p.scope));
+      }
+  }
+  // Frozen at this step boundary, all of them, and thawed again on any refusal below.
+  std::vector<int> frozen;
+  const auto thaw = [&] {
+    for (const int pid : frozen)
+      sched->thaw(pid);
+    frozen.clear();
+  };
+  for (const int pid : pids) {
+    if (!sched->freeze(pid)) {
+      thaw();
+      return "pid " + std::to_string(pid) + " could not be frozen";
+    }
+    frozen.push_back(pid);
+  }
+  // Its state crosses as its nodes' values: data on one (state-data-set's) waits (5.6).
+  if (cvc::state *top = root.findDescendant(sub))
+    if (std::string why = move_state_refusal(*top); !why.empty()) {
+      thaw();
+      return why;
+    }
+  // Its keys: everything under its scope (its channels, its nested mounts'), and its residents'
+  // tick channels (runtime channels, never scoped).
+  std::vector<std::string> keys{sub};
+  for (const auto &[s, t] : mount_ticks_)
+    if (path_under(s, sub) && !t.channel.empty())
+      keys.push_back(t.channel);
+  std::string bytes;
+  se::family_check check;
+  if (sched) {
+    const std::string at = std::string("__ari_move") + cvc::state::SEPARATOR + std::to_string(m.id);
+    try {
+      root.removeChild("__ari_move");
+    } catch (const std::exception &) {
+    }
+    se::family_options opts;
+    opts.key_roots = keys;
+    try {
+      check = sched->snapshot_family(pids, root(at), opts);
+      if (check.ok())
+        bytes = encode_move_snapshot(root(at));
+    } catch (const std::exception &e) {
+      check.what = se::move_refusal::unwritable;
+      check.message = std::string("snapshot: ") + e.what();
+    }
+    try {
+      root.removeChild("__ari_move");
+    } catch (const std::exception &) {
+    }
+    if (!check.ok()) {
+      thaw();
+      return check.message;
+    }
+    if (bytes.size() > kMoveBytesMax) {
+      thaw();
+      return "its programs' state is " + std::to_string(bytes.size() >> 20) + " MiB, past " +
+             std::to_string(kMoveBytesMax >> 20);
+    }
+  }
+  // Its state first: the replica, with the subtree's snapshot.
+  m.replica = std::make_unique<SandboxReplica>(app, m.process, sub);
+  feed_move_replica(sub, slot);
+  if (!m.replica->open()) {
+    m.replica.reset();
+    thaw();
+    return "its process went";
+  }
+  m.link = std::make_unique<ProgramLink>();
+  m.link->process = m.process;
+  m.link->open = true;
+  send_budgets(*m.link, sub);
+  // What each member is, so its process keeps it as the shell kept it.
+  std::vector<se::value_t> manifest;
+  for (std::size_t i = 0; i < pids.size(); ++i) {
+    const int pid = pids[i];
+    std::vector<std::pair<std::string, se::value_t>> f{
+        {"pid", se::value_t(static_cast<std::int64_t>(pid))}};
+    std::string scope = scopes[i];
+    for (const auto &[s, t] : mount_ticks_)
+      if (t.resident.pid == pid && path_under(s, sub)) {
+        scope = s;
+        f.emplace_back("kind", se::value_t("tick"));
+        f.emplace_back("channel", se::value_t(t.channel));
+        f.emplace_back("body", se::value_t(t.body));
+        f.emplace_back("prelude", se::value_t(t.functions));
+        f.emplace_back("max_step_time", se::value_t(resident_max_step_time(root)));
+      }
+    if (const auto a = live_actions_.find(pid); a != live_actions_.end() && a->second) {
+      // A started program: its end reaches whoever waits for it, by its start id there.
+      const ActionContext &ac = *a->second;
+      scope = ac.scope;
+      const std::int64_t id = ++m.link->starts;
+      m.link->pending[id] = ProgramLink::Pending{"action", ac.scope, ac.script, ac.done};
+      f.emplace_back("kind", se::value_t("action"));
+      f.emplace_back("id", se::value_t(id));
+      f.emplace_back("lock_timeout", se::value_t(action_lock_timeout(root)));
+    }
+    if (f.size() == 1)
+      f.emplace_back("kind", se::value_t("child"));
+    f.emplace_back("scope", se::value_t(scope));
+    describe_scope(*m.link, scope);
+    manifest.push_back(se::make_dict(std::move(f)));
+  }
+  describe_scope(*m.link, sub);
+  // The snapshot in parts, the manifest with the last.
+  const std::size_t parts =
+      std::max<std::size_t>(1, (bytes.size() + kMovePartBytes - 1) / kMovePartBytes);
+  for (std::size_t i = 0; i < parts; ++i) {
+    const std::size_t from = i * kMovePartBytes;
+    std::vector<std::pair<std::string, se::value_t>> f{
+        {"k", se::value_t("adopt")},
+        {"id", se::value_t(m.id)},
+        {"part", se::value_t(static_cast<std::int64_t>(i))},
+        {"parts", se::value_t(static_cast<std::int64_t>(parts))},
+        {"bytes", se::value_t(se::bytes_value{
+                      from < bytes.size() ? bytes.substr(from, kMovePartBytes) : std::string()})}};
+    if (i + 1 == parts)
+      f.emplace_back("manifest", se::make_list(std::move(manifest)));
+    link_send(*m.link, se::make_dict(std::move(f)));
+  }
+  for (const int pid : pids)
+    if (const std::optional<se::process_info> p = sched->get_process_info(pid);
+        p && p->waiting_on && p->waiting_on->rfind("msg ", 0) == 0)
+      m.parked[pid] = *p->waiting_on;
+  m.pids = std::move(pids);
+  m.key_roots = std::move(keys);
+  m.carried = std::move(check.carried);
+  m.phase = MoveOut::Phase::sent;
+  m.since = std::chrono::steady_clock::now();
+  return std::string();
+}
+
+// Its process restored the family, frozen: the shell's copies go, the application is routed there
+// (its replica, its link), and its family runs there from now.
+void Runtime::Impl::finish_move(const std::string &sub, MountSlot &slot) {
+  namespace se = cvc::state_exec;
+  MoveOut &m = *slot.move;
+  const std::string place = "sandbox:" + sub;
+  // A (kill pid) for one of its old pids reaches it there (MC.8).
+  set_moved_place(
+      app, place,
+      [p = std::weak_ptr<SandboxProcess>(m.process)](int pid, const se::control_cmd &c) {
+        const std::shared_ptr<SandboxProcess> to = p.lock();
+        return c.what == se::control_cmd::kind::kill && to &&
+               to->send(se::make_dict({{"k", se::value_t("kill")},
+                                       {"pid", se::value_t(static_cast<std::int64_t>(pid))}}));
+      });
+  if (!m.pids.empty()) {
+    se::async_scheduler &sched = current_sched();
+    const std::set<int> family(m.pids.begin(), m.pids.end());
+    sched.moved_away(m.pids, place);
+    // Its bookkeeping here: an action's caller now waits on its end there (the link's pending), a
+    // resident is its process's to restart, a child its process's to reap.
+    for (auto it = live_actions_.begin(); it != live_actions_.end();) {
+      ActionContext &ac = *it->second;
+      std::erase_if(ac.children, [&](int pid) { return family.count(pid) != 0; });
+      if (family.count(it->first) || (ac.ended && ac.children.empty()))
+        it = live_actions_.erase(it);
+      else
+        ++it;
+    }
+    for (auto &[s, t] : mount_ticks_)
+      if (path_under(s, sub) && family.count(t.resident.pid)) {
+        t.resident = Resident{};
+        t.resident.remote = true;
+        t.resident.started = drains_;
+      }
+    std::erase_if(spawned_children_, [&](int pid) { return family.count(pid) != 0; });
+    for (const int pid : m.pids) {
+      try {
+        sched.kill(pid);
+        sched.reap(pid);
+      } catch (const std::exception &) {
+      }
+    }
+    // What was sent on its keys since the snapshot goes on after it.
+    for (const se::family_messages &fm : sched.take_pending_messages(m.key_roots, m.carried))
+      for (const se::value_t &v : fm.messages) {
+        try {
+          link_send(*m.link, se::make_dict({{"k", se::value_t("post")},
+                                            {"key", se::value_t(fm.key)},
+                                            {"value", se::value_t(se::bytes_value{
+                                                          se::encode_cbor(v, cbor_symbols())})}}));
+        } catch (const std::exception &e) {
+          warn_once("ari: '" + slot.as + "' moved: a message on '" + fm.key +
+                    "' did not cross: " + e.what());
+        }
+      }
+  }
+  slot.process = m.process;
+  slot.processes = m.processes;
+  slot.replica = std::move(m.replica);
+  slot.link = std::move(m.link);
+  slot.own_process = true;
+  slot.responding = true;
+  {
+    std::lock_guard<std::mutex> lock(remote_->m);
+    remote_->apps[sub].process = slot.process;
+  }
+  link_send(*slot.link, se::make_dict({{"k", se::value_t("thaw")}, {"id", se::value_t(m.id)}}));
+  std::vector<QueuedAction> held = std::move(m.held);
+  slot.move.reset();
+  publish_mount_status(slot);
+  for (const QueuedAction &a : held) // started there now
+    submit_action(a);
+}
+
+// The move ends without moving it: its family runs on here as it was, and whatever waited for the
+// move is started here.
+void Runtime::Impl::roll_back_move(const std::string &sub, MountSlot &slot, std::string why) {
+  MoveOut &m = *slot.move;
+  if (m.phase == MoveOut::Phase::sent && (group_ || used_scheduler_)) {
+    cvc::state_exec::async_scheduler &sched = current_sched();
+    for (const int pid : m.pids)
+      sched.thaw(pid);
+  }
+  if (m.process)
+    m.process->kill("closed: its move was rolled back");
+  if (m.by_setting)
+    slot.move_given_up = true;
+  std::vector<QueuedAction> held = std::move(m.held);
+  slot.move.reset();
+  const std::string text = slot.name + " was not moved to its own process: " + why;
+  warn_once("ari: " + text);
+  cvc::notification n;
+  n.text = text;
+  n.level = 1;
+  n.path = sub;
+  n.source = notify_source(slot.parent_scope);
+  cvc::notify(app, std::move(n));
+  for (const QueuedAction &a : held)
+    submit_action(a);
+}
+
+// A try made void after its snapshot went (restart_move's caller says why): its family runs on
+// here, and a new process takes the next try, within the same second as the first.
+void Runtime::Impl::restart_move(const std::string &sub, MountSlot &slot, std::string why) {
+  MoveOut &m = *slot.move;
+  if (std::chrono::steady_clock::now() - m.first >=
+      std::chrono::duration<double>(kMoveTrySeconds)) {
+    roll_back_move(sub, slot, std::move(why));
+    return;
+  }
+  for (const int pid : m.pids)
+    current_sched().thaw(pid);
+  m.process->kill("closed: its move is tried again");
+  const bool by_setting = m.by_setting;
+  const auto first = m.first;
+  std::vector<QueuedAction> held = std::move(m.held);
+  slot.move.reset();
+  begin_move(sub, slot, by_setting);
+  if (slot.move) {
+    slot.move->first = first;
+    slot.move->why = std::move(why);
+  }
+  for (const QueuedAction &a : held) // the family runs here meanwhile
+    submit_action(a);
+}
+
 // One pass: read every slot's entries, close what went or changed (and return), else open what is
 // new and parse again what changed on disk. True when anything changed: the caller plans the
 // windows menu again, which finds the slots of the mounts just opened, and calls again.
@@ -10753,6 +11330,8 @@ bool Runtime::Impl::reconcile_mounts_once() {
     }
     if (s.wrapper)
       apply_mount_budget(s); // its entry's budget.* may have changed
+    if (s.wrapper && !s.own_process) // ARIADNE_SHELL_SH17.md 4.14 (SH17f) the setting turned on
+      move_if_wanted(x.sub, s, *x.w);
   }
   return changed;
 }
@@ -12312,7 +12891,8 @@ void Runtime::Impl::measure_mounts() {
     // 4.12 (SH12) a sandboxed mount's state counts too: what its programs keep on the tree is
     // memory they hold as much as their heap is. Weighed once a second, and at most
     // kSandboxStateNodes nodes of it: past that it is over any cap (sandbox.h). SH17d adds the
-    // buffers its process put there (the write gate's ledger: names and values weigh, data not).
+    // buffers its process put there (the write gate's ledger: names and values weigh, data not),
+    // and what its process decoded for the data store.
     if (mount_state_weighed_at_ < 0.0 || frame_t - mount_state_weighed_at_ >= 1.0 ||
         frame_t < mount_state_weighed_at_) {
       mount_state_weighed_at_ = frame_t;
@@ -12320,7 +12900,8 @@ void Runtime::Impl::measure_mounts() {
       for (const auto &[sub, slot] : mount_slots_)
         if (slot.account && sandboxed_principal(slot.principal))
           mount_state_bytes_[sub] = sandbox_state_bytes(app, sub, slot.budget.memory) +
-                                    (slot.replica ? slot.replica->gate().data_bytes() : 0);
+                                    (slot.replica ? slot.replica->gate().data_bytes() : 0) +
+                                    (slot.decodes ? slot.decodes->held_bytes() : 0);
     }
     for (const auto &[sub, slot] : mount_slots_) // SH17c what their processes' programs hold
       if (slot.link)
@@ -12332,6 +12913,11 @@ void Runtime::Impl::measure_mounts() {
         slot.account->memory.store(bytes[sub] +
                                        (weighed == mount_state_bytes_.end() ? 0 : weighed->second),
                                    std::memory_order_relaxed);
+        if (slot.decodes) { // SH17d what its process may still decode into the shell
+          const std::uint64_t cap = slot.account->max_memory.load(std::memory_order_relaxed);
+          const std::uint64_t used = slot.account->memory.load(std::memory_order_relaxed);
+          slot.decodes->set_room(cap == 0 ? ~std::uint64_t{0} : (cap > used ? cap - used : 0));
+        }
       }
   }
   for (auto &[sub, slot] : mount_slots_) {
@@ -12442,18 +13028,37 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
       user_link = read_string(app, resolve_bind(prefix, spec->bind) + ".set_by").empty();
   }
   if (ref.empty()) {
+    drop_look_fetch(std::string());
     main_window_status(std::string(), std::string());
     return std::string();
   }
   // ARIADNE_SHELL_SH18b.md 9.2 a private file: fetched with credential `auth`, only to an origin it
-  // is bound to, so never as the user's typed link. Until the shell holds it (a browser after a
-  // reload, before the user signs in again) nothing is fetched: the colour shows, and the page says
-  // why.
+  // is bound to, so never as the user's typed link, and as the principal whose credential it is:
+  // the application's that set it (its own store), or the document's. Until that principal holds
+  // it (a browser after a reload, before the user signs in again) nothing is fetched: the colour
+  // shows, and the page says why.
   const std::string &auth = as_video ? mw.video_auth : mw.image_auth;
-  if (!auth.empty()) {
+  const char *kind = as_video ? "video" : "image";
+  std::string scope = prefix; // fetched as the document's principal (ARIADNE_SHELL.md 4.12)
+  std::string owner;          // ... or as an application's, whose player is its own
+  drop_look_fetch(as_video ? "image" : "video"); // the kind not shown
+  if (auth.empty()) {
+    drop_look_fetch(kind);
+  } else {
     user_link = false;
+    std::string why;
+    scope = look_fetch_scope(kind, why);
+    if (!why.empty()) {
+      main_window_status("failed", "credential '" + auth +
+                                       "' is the application's that set it, and its network "
+                                       "could not be had: " +
+                                       why);
+      return std::string();
+    }
+    const std::optional<NetAccess> access = net_host_access(app, scope);
+    if (access && scope != prefix)
+      owner = access->owner;
     if (const std::optional<cvc::net::Origin> origin = cvc::net::parse_origin(ref)) {
-      const std::optional<NetAccess> access = net_host_access(app, prefix);
       if (!access || !access->credentials || !access->credentials->has(auth, *origin)) {
         main_window_status("failed", "it needs your sign-in to " + origin->host + " (credential '" +
                                          auth + "'): the colour shows until you sign in");
@@ -12466,7 +13071,7 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
     // say otherwise, its frames at their own shape (the backend fits them), as wide as a display.
     media::PlayerSource ps;
     ps.uri = ref;
-    ps.scope = prefix; // fetched as the document's principal (ARIADNE_SHELL.md 4.12)
+    ps.scope = scope; // the document's principal, or the application's whose credential it is
     ps.user_link = user_link;
     ps.auth = auth;
     ps.video = true;
@@ -12476,7 +13081,8 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
     ps.muted = as_video ? mw.video_muted : true;
     ps.audio = !ps.muted;
     PlayerSlot &p = player_slot(std::string("main_window#") + (user_link ? "user#" : "") +
-                                    (auth.empty() ? std::string() : auth + "#") + ref,
+                                    (auth.empty() ? std::string() : auth + "#") +
+                                    (owner.empty() ? std::string() : owner + "#") + ref,
                                 ps);
     // It has no controls, so it plays whenever it is shown: once its player is ready, and again
     // when it is back (players_end_walk paused it while it was not drawn, as while another kind
@@ -12503,7 +13109,7 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
   if (media::is_uri(ref)) { // the picture at its own size, up to the cache's cap
     media::ImageRequest rq;
     rq.uri = ref;
-    rq.scope = prefix;
+    rq.scope = scope; // the cache keys it by that principal too (one's is never another's)
     rq.user_link = user_link;
     rq.auth = auth;
     rq.w = std::max(1, image_cache().limits().max_image_px);
@@ -12518,6 +13124,43 @@ std::string Runtime::Impl::main_window_picture(const MainWindow &mw) {
   }
   main_window_status("ready", std::string());
   return ref; // a host-published image, by name
+}
+
+std::string Runtime::Impl::look_fetch_scope(const std::string &kind, std::string &why) {
+  why.clear();
+  std::optional<ScopePrincipal> as;
+  std::string at;
+  if (const MainWindowSpec *spec = root.main_window.get(); spec && !spec->bind.empty()) {
+    at = resolve_bind(prefix, spec->bind);
+    as = read_fetched_as(app, at, kind);
+  }
+  if (!as) { // no application's: the document's own, as before
+    drop_look_fetch(kind);
+    return prefix;
+  }
+  const std::string scope = at + cvc::state::SEPARATOR + kind;
+  LookFetch &f = look_fetch_[kind];
+  if (f.scope != scope || f.as != as) {
+    if (!f.scope.empty())
+      clear_scope_principal(app, f.scope);
+    // Refused (a store that does not open, a sandboxed principal naming one), it is not asked
+    // again until the look names another: the fetch is not made, and the page says why.
+    f = LookFetch{scope, as, set_scope_principal(app, scope, *as)};
+  }
+  why = f.why;
+  return f.scope;
+}
+
+void Runtime::Impl::drop_look_fetch(const std::string &kind) {
+  for (auto it = look_fetch_.begin(); it != look_fetch_.end();) {
+    if (!kind.empty() && it->first != kind) {
+      ++it;
+      continue;
+    }
+    if (!it->second.scope.empty())
+      clear_scope_principal(app, it->second.scope);
+    it = look_fetch_.erase(it);
+  }
 }
 
 void Runtime::Impl::emit_main_window() {
@@ -12547,8 +13190,10 @@ void Runtime::Impl::emit_main_window() {
       main_shown_written = what;
       write<std::string>(app, resolve_bind(prefix, "ariadne.main_window.shows"), what);
     }
-    if (what != "image" && what != "video") // no picture: nothing loading or failed
+    if (what != "image" && what != "video") { // no picture: nothing loading or failed
       main_window_status(std::string(), std::string());
+      drop_look_fetch(std::string()); // ... nor fetched as anyone (SH18b 9.2)
+    }
   };
   // ARIADNE_SHELL.md 4.4 (SH6) an application in front: the main view draws its scene, so the main
   // window draws nothing (and its video pauses: players_end_walk).
@@ -12735,7 +13380,8 @@ void Runtime::Impl::refresh_look_gate() {
 // SH18b 4 the change, into the user's own settings as if they had picked it (call with g.m held):
 // the look as it was kept in previous.* (once, while no application's change stands), LOOK's
 // leaves written (a gradient's colours in LOOK its whole list), set_by, and a notice that says so
-// and puts it back.
+// and puts it back. Each credential LOOK names is fetched as the application's principal (9.2:
+// <kind>.fetched_as); a source it gives without one is fetched as the shell's again.
 void Runtime::Impl::write_look(MainViewGate &g, const std::string &sub, MainViewGate::LookAsk &a) {
   const std::string sep = cvc::state::SEPARATOR;
   const std::string at = g.look_key;
@@ -12748,6 +13394,8 @@ void Runtime::Impl::write_look(MainViewGate &g, const std::string &sub, MainView
     for (const auto &[leaf, text] : main_window_leaves(before))
       if (leaf != "override")
         write<std::string>(app, at + sep + "previous" + sep + leaf, text);
+    for (const char *kind : {"image", "video"})
+      write_fetched_as(app, at + sep + "previous", kind, read_fetched_as(app, at, kind));
   }
   std::set<std::string> colors, places;
   for (const auto &[k, v] : a.held) {
@@ -12760,8 +13408,12 @@ void Runtime::Impl::write_look(MainViewGate &g, const std::string &sub, MainView
     drop_children(app, at + sep + "gradient" + sep + "colors", colors);
     drop_children(app, at + sep + "gradient" + sep + "at", places);
   }
-  for (const auto &[k, v] : a.held)
+  for (const auto &[k, v] : a.held) {
     write<std::string>(app, at + sep + k, v);
+    if (k == "image.auth" || k == "video.auth") // read_look writes one with each source
+      write_fetched_as(app, at, k.substr(0, 5),
+                       v.empty() ? std::nullopt : std::optional<ScopePrincipal>(a.as));
+  }
   write<std::string>(app, at + sep + "set_by", a.name);
   a.held.clear();
   a.changed = true;
@@ -12808,11 +13460,14 @@ void Runtime::Impl::user_wrote(const std::string &path) {
     return;
   const std::string leaf = path.substr(look_key_.size() + sep.size());
   // ARIADNE_SHELL_SH18b.md 9.2 a source the user types goes without the credential an
-  // application's came with (the user's typed link is fetched with none).
+  // application's came with (the user's typed link is fetched with none), and without the
+  // principal it was fetched as. Another leaf the user changes keeps both: the source is the same.
   if (leaf == "image.src" || leaf == "video.src")
     if (cvc::state *n =
-            cvc::state::instance(app).findDescendant(look_key_ + sep + leaf.substr(0, 5)))
+            cvc::state::instance(app).findDescendant(look_key_ + sep + leaf.substr(0, 5))) {
       n->removeChild("auth");
+      n->removeChild("fetched_as");
+    }
   if (read_string(app, look_key_ + sep + "set_by").empty())
     return;
   std::lock_guard<std::mutex> lock(view_gate_->m);
@@ -13315,6 +13970,8 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
           std::string why_look;
           if (look)
             why_look = read_look(*on_app, app_scope, base, *look, leaves);
+          // 9.2 whose credentials LOOK names, kept as it asks: the look outlives the application.
+          ScopePrincipal as = scope_principal(*on_app, app_scope);
           // Within a second of its own input (a click or a key in its window, or in a document
           // it mounts), as request.open counts it.
           bool recent = false;
@@ -13342,6 +13999,7 @@ void Runtime::Impl::bind_mount_verbs(const cvc::state_exec::environment_ptr &env
           }
           MainViewGate::LookAsk &a = gate->looks[app_scope];
           a.name = name;
+          a.as = std::move(as);
           if (answer == "granted") {
             a.held = std::move(leaves); // the latest wins; the frame writes it
             return se::value_t(answer);
@@ -13699,6 +14357,9 @@ bool Runtime::Impl::builtin_event(const QueuedAction &a) {
         s->second.held_since = -1.0; // its stretch at the limit starts again
     } else if (verb == "open") {
       quit_apps.erase(scope);
+    } else if (verb == "move-out") { // ARIADNE_SHELL_SH17.md 4.14 (SH17f) its menu's Move
+      if (const auto s = mount_slots_.find(scope); s != mount_slots_.end() && can_move_out(scope))
+        begin_move(scope, s->second, false);
     } else if (verb == "close") { // ARIADNE_SHELL.md 4.2: a mounts: application's entry goes
       if (const auto s = mount_slots_.find(scope); s != mount_slots_.end())
         try {
@@ -14249,6 +14910,9 @@ Runtime::Impl::~Impl() {
   try {
     for (const auto &[sub, slot] : mount_slots_)
       clear_scope_principal(app, sub);
+    for (const auto &[kind, f] : look_fetch_) // SH18b 9.2 the look's, where none runs
+      if (!f.scope.empty())
+        clear_scope_principal(app, f.scope);
   } catch (const std::exception &e) {
     teardown_note("tearing down", "clearing its mounts' principals", e.what());
   }
@@ -15967,6 +16631,8 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
   namespace se = cvc::state_exec;
   const std::string &action_prefix = action.prefix;
   const std::string &script = action.event;
+  if (hold_for_move(action)) // ARIADNE_SHELL_SH17.md 4.14 (SH17f) frozen for its move: it waits
+    return;
   // ARIADNE_SHELL_SH17.md 4.3 (SH17c) under an out-of-process application, every program the shell
   // starts goes to its process: a widget's or a menu's handler, a delegated key, pointer event or
   // signal, a notification's click, a host's run_program_in_mount.
@@ -16338,6 +17004,8 @@ void Runtime::Impl::ensure_resident(const std::string &channel, const std::strin
                                     const std::string &functions) {
   if (body.empty() || r.pid >= 0 || r.given_up || drains_ < r.retry_at || r.remote)
     return; // nothing to run, already running (residents submit ONCE), or not restarted yet
+  if (move_holds(chroot))
+    return; // ARIADNE_SHELL_SH17.md 4.14 (SH17f) frozen for its move: started where it ends up
   namespace se = cvc::state_exec;
   // ARIADNE_SHELL_SH17.md 4.3 (SH17c) under an out-of-process application: its process runs it
   // (and restarts it as this would), woken by the frame's tick.
@@ -16420,7 +17088,7 @@ void Runtime::Impl::post_tick() {
   if (tick_resident_.pid >= 0)
     wake(tick_channel());
   for (const auto &[sub_prefix, t] : mount_ticks_)
-    if (t.resident.pid >= 0)
+    if (t.resident.pid >= 0 && !move_holds(sub_prefix)) // SH17f held while frozen for a move
       wake(t.channel);
 }
 
@@ -17365,6 +18033,11 @@ std::shared_ptr<SandboxProcess> Runtime::sandbox_process(const std::string &scop
 SandboxReplica *Runtime::sandbox_replica(const std::string &scope) const {
   const auto s = m_->mount_slots_.find(scope);
   return s == m_->mount_slots_.end() ? nullptr : s->second.replica.get();
+}
+
+std::shared_ptr<SandboxDecodeRoute> Runtime::sandbox_decodes(const std::string &scope) const {
+  const auto s = m_->mount_slots_.find(scope);
+  return s == m_->mount_slots_.end() ? nullptr : s->second.decodes;
 }
 
 std::vector<Runtime::MountState> Runtime::mounts() const {

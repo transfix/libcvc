@@ -18,6 +18,7 @@
 #include <cvc/ariadne/media.h>
 #include <cvc/ariadne/media_player.h>
 #include <cvc/ariadne/net_host.h>
+#include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/saved_settings.h>
 #include <cvc/ariadne/scene_adapter.h>
 #include <cvc/ariadne/tvision_backend.h>
@@ -1588,6 +1589,9 @@ struct SettingsBackend : RecordingBackend {
       e.changed = e.committed = true;
     return e;
   }
+  IndexEdit combo(const char *label, int current, const std::vector<std::string> &opts) override {
+    return radio(label, current, opts, false);
+  }
   StringEdit input_text(const char *label, const char *, const std::string &current,
                         bool) override {
     StringEdit e;
@@ -1680,10 +1684,13 @@ struct RealShell {
   SettingsBackend be;
   std::string skip; // why it could not start, or ""
 
-  // `racer`: a catalog application's document, opened at the start (--open racer).
+  // `racer`: a catalog application's document, opened at the start (--open racer); `racer_entry`:
+  // more of its catalog entry's fields, as JSON after a comma (its own network, as bin/nicotina
+  // gives nicotina one).
   explicit RealShell(const std::string &name, const NetHostConfig *net = nullptr,
                      std::shared_ptr<SettingsStore> store = nullptr,
-                     const std::string &racer = std::string())
+                     const std::string &racer = std::string(),
+                     const std::string &racer_entry = std::string())
       : dir(name) {
     const fs::path root =
         fs::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
@@ -1697,7 +1704,8 @@ struct RealShell {
         dir, "apps.json",
         racer.empty() ? R"({"demos": []})"
                       : R"({"demos": [{"slug": "racer", "title": "Racer", "desc": "drives", )"
-                        R"("doc": "racer.ari"}]})");
+                        R"("doc": "racer.ari")" +
+                            racer_entry + "}]}");
     std::vector<std::string> args{"--catalog", catalog.string()};
     if (!racer.empty()) {
       write_doc(dir, "racer.ari", racer);
@@ -2347,6 +2355,311 @@ TEST(MainWindowLook, APrivateFileIsFetchedWithTheUsersSignIn) {
   ASSERT_TRUE(pump_until(
       s.rt(), [&] { return look_leaf(s, "image.src") == srv.origin() + "/public.png"; }));
   EXPECT_EQ(look_leaf(s, "image.auth"), "");
+}
+
+// ---- SH18b 9.2: a private file is fetched as the application that set it ----
+
+namespace {
+
+// Two sign-ins to one site: the application's own store holds one token, the shell's another.
+constexpr char kAppToken[] = "racers-own-token-0123456789";
+constexpr char kShellToken[] = "the-shells-token-9876543210";
+const std::string kAppVideo = "the video, as Racer's sign-in sees it";
+
+// A site whose files are private and which tells the two sign-ins apart: /private.png is a
+// picture of its own colour for each (Racer's (40, 90, 220), the shell's (230, 140, 20)), and
+// /private.mp4 its own bytes; anything else is refused. Every Authorization it saw is kept.
+struct PrivateSite {
+  std::string app_png, shell_png;
+  std::mutex m;
+  std::vector<std::string> bearers;
+  cvc_test::LocalHttpServer srv;
+  cvc::net::Origin origin;
+  explicit PrivateSite(const std::string &name)
+      : srv([this](
+                const cvc_test::LocalHttpServer::Request &req) -> cvc_test::LocalHttpServer::Reply {
+          const std::string auth = req.header("Authorization");
+          {
+            std::lock_guard<std::mutex> lock(m);
+            bearers.push_back(auth);
+          }
+          const bool as_app = auth == std::string("Bearer ") + kAppToken;
+          if (!as_app && auth != std::string("Bearer ") + kShellToken)
+            return {401, {}, "sign in"};
+          if (req.target == "/private.png")
+            return {200, {"Content-Type: image/png"}, as_app ? app_png : shell_png};
+          if (req.target == "/private.mp4")
+            return {200,
+                    {"Content-Type: video/mp4"},
+                    as_app ? kAppVideo : std::string("the video, as the shell's sign-in sees it")};
+          return {404, {}, "missing"};
+        }),
+        origin(*cvc::net::parse_origin(srv.origin())) {
+    const TempPath scratch(name);
+    cvc::app tmp;
+    write_picture(tmp, fs::path(scratch) / "app.png", 40, 90, 220);
+    write_picture(tmp, fs::path(scratch) / "shell.png", 230, 140, 20);
+    app_png = read_bytes(fs::path(scratch) / "app.png");
+    shell_png = read_bytes(fs::path(scratch) / "shell.png");
+  }
+  bool saw(const char *token) {
+    std::lock_guard<std::mutex> lock(m);
+    return std::find(bearers.begin(), bearers.end(), std::string("Bearer ") + token) !=
+           bearers.end();
+  }
+};
+
+// What bin/nicotina gives its catalog entry, written in `dir` (which outlives the shells): a
+// network policy of its own (the site, credential txwtf bound to it) and a credential store of
+// its own, holding Racer's token. Its catalog fields, as RealShell's `racer_entry` takes them.
+std::string own_network(const fs::path &dir, const cvc::net::Origin &site) {
+  fs::create_directories(dir);
+  const fs::path policy = dir / "racer.policy", creds = dir / "racer-credentials.json";
+  std::ofstream(policy) << "allow " << site.str() << "\ncredential txwtf " << site.str() << "\n";
+  cvc::net::CredentialStore store(creds.generic_string());
+  store.bind("txwtf", {site});
+  std::string error;
+  EXPECT_TRUE(store.capture("txwtf", site, kAppToken, &error)) << error;
+  return ", \"net_policy\": \"" + policy.generic_string() + "\", \"credential_store\": \"" +
+         creds.generic_string() + "\"";
+}
+// The shell's own network: the site, credential txwtf bound to it, its store in memory.
+NetHostConfig shell_network(const fs::path &dir, const cvc::net::Origin &site) {
+  fs::create_directories(dir);
+  std::ofstream(dir / "shell.policy")
+      << "allow " << site.str() << "\ncredential txwtf " << site.str() << "\n";
+  NetHostConfig net;
+  net.enabled = true;
+  net.policy_files = {(dir / "shell.policy").string()};
+  return net;
+}
+// The shell's own sign-in: what a fetch as the shell's principal sends.
+std::string sign_in_the_shell(cvc::app &app, const cvc::net::Origin &site) {
+  const std::optional<NetAccess> root = net_host_access(app);
+  if (!root || !root->credentials)
+    return "the shell has no credential store";
+  std::string error;
+  if (!root->credentials->capture("txwtf", site, kShellToken, &error))
+    return error;
+  return std::string();
+}
+// Frames until Racer, opened from the catalog at the start, is open: "" or how it is instead.
+std::string racer_opens(RealShell &s) {
+  if (pump_until(s.rt(), [&] { return peek(s.app, "ui.shell.shell.apps.racer.status") == "open"; }))
+    return std::string();
+  return "status=" + peek(s.app, "ui.shell.shell.apps.racer.status") +
+         " error=" + peek(s.app, "ui.shell.shell.apps.racer.error");
+}
+// (app-set-main-window LOOK) from Racer's own program: its answer.
+std::string racer_sets(RealShell &s, const std::string &look) {
+  const std::string how = run_in(s.rt(), "ui.shell.includes.racer",
+                                 "(state-set \"answer\" (app-set-main-window " + look + "))");
+  return how.empty() ? peek(s.app, "ui.shell.includes.racer.answer") : how;
+}
+// A look of `kind` (image or video) whose source `url` is fetched with credential txwtf.
+std::string private_look(const std::string &kind, const std::string &url) {
+  return "(dict \"show\" \"" + kind + "\" \"" + kind + ".src\" \"" + url + "\" \"" + kind +
+         ".auth\" \"txwtf\")";
+}
+// The credential store of the principal the look's `kind` is fetched as, where the Runtime
+// records it ("" none: the shell's own).
+std::string fetched_with(cvc::app &app, const std::string &kind) {
+  return scope_principal(app, kLook + kind).credential_store;
+}
+
+} // namespace
+
+// SH18b 9.2, nicotina's setup: Racer's catalog entry gives it a network and a credential store
+// of its own, as bin/nicotina gives nicotina. The picture it sets, with credential txwtf, is
+// fetched with Racer's own token, not the shell's, and the look says whose it is
+// (image.fetched_as). Beside it a second shell, its own app, whose look no application set (the
+// document's own, or kept from before) with the same credential: fetched with the shell's own
+// token, and nothing is recorded for it.
+TEST(MainWindowPrincipal, APictureAnApplicationSetIsFetchedWithItsOwnStore) {
+  PrivateSite site("ariadne_main_window_principal_site");
+  const TempPath files("ariadne_main_window_principal_files");
+  const std::string entry = own_network(files, site.origin);
+  const NetHostConfig net = shell_network(files, site.origin);
+  RealShell a("ariadne_main_window_principal_a", &net, nullptr, look_racer(), entry);
+  if (!a.skip.empty())
+    GTEST_SKIP() << a.skip;
+  RealShell b("ariadne_main_window_principal_b", &net, nullptr, look_racer(), entry);
+  for (RealShell *s : {&a, &b}) {
+    ASSERT_EQ(sign_in_the_shell(s->app, site.origin), "");
+    ASSERT_EQ(racer_opens(*s), "");
+  }
+  // Racer runs on its own network: its store holds its token for the site, the shell's another.
+  const std::optional<NetAccess> racer = net_host_access(a.app, "ui.shell.includes.racer");
+  ASSERT_TRUE(racer && racer->credentials);
+  EXPECT_EQ(racer->credentials->token_for("txwtf", site.origin).value_or(""), kAppToken);
+  EXPECT_EQ(net_host_access(a.app)->credentials->token_for("txwtf", site.origin).value_or(""),
+            kShellToken);
+  const std::string store = peek(a.app, "ui.shell.shell.apps.racer.credential_store");
+  ASSERT_FALSE(store.empty());
+
+  put(a.app, kLook + "change", "always");
+  EXPECT_EQ(racer_sets(a, private_look("image", site.srv.url("/private.png"))), "granted");
+  EXPECT_EQ(a.until_drawn(40, 90, 220), "") << "fetched with Racer's own token";
+  EXPECT_TRUE(site.saw(kAppToken));
+  EXPECT_FALSE(site.saw(kShellToken));
+  EXPECT_EQ(a.leaf("set_by"), "Racer");
+  EXPECT_EQ(a.leaf("image.fetched_as.principal"), "local");
+  EXPECT_EQ(a.leaf("image.fetched_as.credential_store"), store);
+  EXPECT_EQ(a.leaf("image.fetched_as.net_policy"),
+            peek(a.app, "ui.shell.shell.apps.racer.net_policy"));
+  EXPECT_EQ(fetched_with(a.app, "image"), store);
+  EXPECT_EQ(fetched_with(b.app, "image"), "") << "recorded in its own app only";
+
+  put(b.app, kLook + "show", "image");
+  put(b.app, kLook + "image.src", site.srv.url("/private.png"));
+  put(b.app, kLook + "image.auth", "txwtf");
+  EXPECT_EQ(b.until_drawn(230, 140, 20), "") << "fetched with the shell's own token";
+  EXPECT_TRUE(site.saw(kShellToken));
+  EXPECT_EQ(b.leaf("image.fetched_as.principal"), "");
+  EXPECT_EQ(fetched_with(b.app, "image"), "");
+  a.rt().render();
+  EXPECT_TRUE(a.be.draws(40, 90, 220)) << "the first still shows Racer's";
+}
+
+// SH18b 4 and 9.2: the principal goes with the credential it was set with. Put back clears set_by
+// and brings the user's look back without one; a leaf the user changes makes the look theirs
+// (set_by goes), but its source and credential are still Racer's, and so is what it is fetched
+// as; a later change keeps all of that in previous.*, and Put back brings it back; a source the
+// user types goes without the credential and the principal. Nothing is fetched as Racer while the
+// look shows no picture of Racer's.
+TEST(MainWindowPrincipal, ThePrincipalGoesWithTheCredentialItWasSetWith) {
+  PrivateSite site("ariadne_main_window_principal_chain_site");
+  const TempPath files("ariadne_main_window_principal_chain_files");
+  const std::string entry = own_network(files, site.origin);
+  const NetHostConfig net = shell_network(files, site.origin);
+  RealShell s("ariadne_main_window_principal_chain", &net, nullptr, look_racer(), entry);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  ASSERT_EQ(sign_in_the_shell(s.app, site.origin), "");
+  ASSERT_EQ(racer_opens(s), "");
+  const std::string store = peek(s.app, "ui.shell.shell.apps.racer.credential_store");
+  const std::string pic = site.srv.url("/private.png");
+  put(s.app, kLook + "change", "always");
+  const std::string before = s.leaf("show");
+
+  // Put back: the user's look, with no principal.
+  EXPECT_EQ(racer_sets(s, private_look("image", pic)), "granted");
+  EXPECT_EQ(s.until_drawn(40, 90, 220), "");
+  EXPECT_EQ(s.leaf("previous.image.fetched_as.principal"), "") << "the user's look had none";
+  s.be.press = "Put back";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.leaf("set_by").empty(); }));
+  EXPECT_EQ(s.leaf("show"), before);
+  EXPECT_EQ(s.leaf("image.auth"), "");
+  EXPECT_EQ(s.leaf("image.fetched_as.principal"), "");
+  s.rt().render();
+  EXPECT_EQ(fetched_with(s.app, "image"), "");
+
+  // The user changes the fit: the look is theirs, its picture still Racer's sign-in's.
+  EXPECT_EQ(racer_sets(s, private_look("image", pic)), "granted");
+  EXPECT_EQ(s.until_drawn(40, 90, 220), "");
+  ASSERT_EQ(s.leaf("set_by"), "Racer");
+  s.be.picking["Fit"] = 1; // contain
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.leaf("set_by").empty(); }));
+  EXPECT_EQ(s.leaf("image.fit"), "contain");
+  EXPECT_EQ(s.leaf("image.auth"), "txwtf");
+  EXPECT_EQ(s.leaf("image.fetched_as.credential_store"), store);
+  EXPECT_EQ(s.until_drawn(40, 90, 220), "");
+  EXPECT_FALSE(site.saw(kShellToken));
+
+  // A later change keeps it in previous.*; a colour fetches nothing; Put back brings it back.
+  EXPECT_EQ(racer_sets(s, kRed), "granted");
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.leaf("show") == "color"; }));
+  EXPECT_EQ(s.leaf("previous.image.auth"), "txwtf");
+  EXPECT_EQ(s.leaf("previous.image.fetched_as.credential_store"), store);
+  s.rt().render();
+  EXPECT_EQ(fetched_with(s.app, "image"), "") << "a colour is fetched as nobody";
+  s.be.press = "Put back";
+  ASSERT_TRUE(pump_until(s.rt(), [&] { return s.leaf("set_by").empty(); }));
+  EXPECT_EQ(s.leaf("show"), "image");
+  EXPECT_EQ(s.leaf("image.fetched_as.credential_store"), store);
+  EXPECT_EQ(s.leaf("previous.image.fetched_as.principal"), "") << "previous.* went";
+  EXPECT_EQ(s.until_drawn(40, 90, 220), "");
+  EXPECT_EQ(fetched_with(s.app, "image"), store);
+
+  // A source the user types: no credential, no principal.
+  s.choose("image", "Picture", site.srv.url("/other.png"));
+  EXPECT_EQ(s.leaf("image.src"), site.srv.url("/other.png"));
+  EXPECT_EQ(s.leaf("image.auth"), "");
+  EXPECT_EQ(s.leaf("image.fetched_as.principal"), "");
+  s.rt().render();
+  EXPECT_EQ(fetched_with(s.app, "image"), "");
+  EXPECT_FALSE(site.saw(kShellToken)) << "the shell's sign-in never went with Racer's file";
+}
+
+// SH18b 9.2: a video Racer sets with its credential is played as Racer: the player is handed the
+// look's own scope, where Racer's principal is recorded, and reads its bytes with Racer's token.
+TEST(MainWindowPrincipal, AVideoAnApplicationSetIsPlayedWithItsOwnStore) {
+  PrivateSite site("ariadne_main_window_principal_video_site");
+  const TempPath files("ariadne_main_window_principal_video_files");
+  const std::string entry = own_network(files, site.origin);
+  const NetHostConfig net = shell_network(files, site.origin);
+  RealShell s("ariadne_main_window_principal_video", &net, nullptr, look_racer(), entry);
+  if (!s.skip.empty())
+    GTEST_SKIP() << s.skip;
+  ASSERT_EQ(sign_in_the_shell(s.app, site.origin), "");
+  ASSERT_EQ(racer_opens(s), "");
+  std::vector<std::string> scopes;
+  media::register_player_factory(s.app, [&](const media::PlayerSource &src) {
+    scopes.push_back(src.scope);
+    return std::make_unique<FetchingPlayer>(src, kAppVideo);
+  });
+  put(s.app, kLook + "change", "always");
+  EXPECT_EQ(racer_sets(s, private_look("video", site.srv.url("/private.mp4"))), "granted");
+  EXPECT_EQ(s.until_drawn(20, 40, 230), "") << "its bytes read with Racer's own token";
+  ASSERT_FALSE(scopes.empty());
+  EXPECT_EQ(scopes.back(), kLook + "video");
+  EXPECT_EQ(s.leaf("video.fetched_as.credential_store"),
+            peek(s.app, "ui.shell.shell.apps.racer.credential_store"));
+  EXPECT_EQ(s.leaf("video.muted"), "1");
+  EXPECT_TRUE(site.saw(kAppToken));
+  EXPECT_FALSE(site.saw(kShellToken));
+  media::register_player_factory(s.app, nullptr);
+}
+
+// SH18b 4 and 9.2 across runs: the saved settings bring the look back with the principal it is
+// fetched as, so the next run (another app) fetches it with Racer's store, though Racer is not
+// open (not even in that run's catalog). A principal whose network cannot be had fetches nothing,
+// and the page says why.
+TEST(MainWindowPrincipal, TheNextRunFetchesItAsTheApplicationWithoutItOpen) {
+  PrivateSite site("ariadne_main_window_principal_kept_site");
+  const TempPath files("ariadne_main_window_principal_kept_files");
+  const std::string entry = own_network(files, site.origin);
+  const NetHostConfig net = shell_network(files, site.origin);
+  auto kept = std::make_shared<MemoryStore>();
+  std::string store;
+  {
+    RealShell s("ariadne_main_window_principal_kept1", &net, kept, look_racer(), entry);
+    if (!s.skip.empty())
+      GTEST_SKIP() << s.skip;
+    ASSERT_EQ(sign_in_the_shell(s.app, site.origin), "");
+    ASSERT_EQ(racer_opens(s), "");
+    put(s.app, kLook + "change", "always");
+    EXPECT_EQ(racer_sets(s, private_look("image", site.srv.url("/private.png"))), "granted");
+    EXPECT_EQ(s.until_drawn(40, 90, 220), "");
+    store = s.leaf("image.fetched_as.credential_store");
+    EXPECT_EQ(s.art.save_settings(), "");
+  }
+  ASSERT_FALSE(store.empty());
+  RealShell s("ariadne_main_window_principal_kept2", &net, kept);
+  ASSERT_EQ(sign_in_the_shell(s.app, site.origin), "");
+  ASSERT_EQ(s.leaf("set_by"), "Racer");
+  ASSERT_EQ(s.leaf("image.auth"), "txwtf");
+  EXPECT_EQ(s.leaf("image.fetched_as.credential_store"), store);
+  EXPECT_EQ(s.until_drawn(40, 90, 220), "") << "the next run's, with Racer's store";
+  EXPECT_EQ(fetched_with(s.app, "image"), store);
+  EXPECT_FALSE(site.saw(kShellToken));
+
+  put(s.app, kLook + "image.fetched_as.net_policy",
+      (fs::path(files) / "gone.policy").generic_string());
+  ASSERT_TRUE(s.until_failed()) << "status=" << s.mirror("status");
+  EXPECT_NE(s.mirror("error").find("could not be had"), std::string::npos) << s.mirror("error");
+  EXPECT_TRUE(s.says_why());
+  EXPECT_FALSE(site.saw(kShellToken));
 }
 
 // ---- docs/roadmap/ARIADNE_SHELL_SH18b.md 8: the hub's media relay ----

@@ -8,13 +8,15 @@ Headless (no GL; runs in this process):
   * errors: an on() handler's exception is raised from step(); a function's is the document's
     PythonError, and Host(strict=True) raises the warning it leaves as an AriadneError;
   * re-entrancy: step() inside a callback raises, load() inside one is deferred;
-  * run(until=...), settle(), (quit code) -> exit_code(), close() twice, the context manager.
+  * run(until=...), settle(), (quit code) -> exit_code(), close() twice, the context manager;
+  * load(doc, args): the document reads its command line as argv.
 
 Offscreen (GL; in a child process, skipped without a GL context unless CVC_REQUIRE_RENDER=1):
   * a published picture and a live stream show up in the rendered frame (frame_rgb);
   * snapshot() writes a PNG; host.lab adds a mesh to the document's scene;
   * the four examples in examples/ariadne/python run offscreen and do what they say;
-  * an AriApp attached to the drawn host reads the scene's world (grid, world_geometry).
+  * an AriApp attached to the drawn host reads the scene's world (grid, world_geometry);
+  * load(doc, args) on a drawn host (its runtime is AriRuntime, not AriApp).
 """
 
 import importlib.util
@@ -407,6 +409,33 @@ def drawn_world(tmp):
         host.close()
 
 
+ARGS_DOC = """meta: {min_libcvc: 3.4.0}
+init: |
+  (begin
+    (state-set "got.argc" (str (length (state-data-get "argv"))))
+    (state-set "got.first" (car (state-data-get "argv")))
+    (state-set "got.second" (car (cdr (state-data-get "argv")))))
+root:
+  - text: args
+"""
+
+
+def document_args(tmp, mode):
+    """Host.load(doc, args) hands the document its command line (<prefix>.argv, a list in its
+    init:) through the runtime's set_document_args: pycvc.AriApp's headless, AriRuntime's drawn."""
+    from pycvc_gl.ariadne import Host
+
+    doc = write_doc(tmp, ARGS_DOC, "args.ari")
+    host = Host(mode=mode, name="da", width=320, height=240)
+    try:
+        host.load(doc, ["x", "y"])
+        host.step()
+        got = (host.get("got.argc"), host.get("got.first"), host.get("got.second"))
+        check(got == ("2", "x", "y"), f"{mode}: load(doc, args) gives the document argv ({got})")
+    finally:
+        host.close()
+
+
 def gl_child(tmp):
     """Runs in the child: everything that needs a GL context."""
     import numpy as np
@@ -441,6 +470,7 @@ def gl_child(tmp):
         check(host.scene.hasGraphics("tri"), "host.lab adds to the document's scene")
         host.close()
         drawn_world(tmp)
+        document_args(tmp, "offscreen")
 
         # The examples, offscreen, as a user runs them (nav on its block city: no bundle here).
         for name, frames, extra, expect in (
@@ -482,6 +512,7 @@ def main():
         return
     headless(tmp)
     vehicles(tmp)
+    document_args(tmp, "headless")
     try:  # nav.ari requires gl.scene, so nav.py says so instead of running headless
         run_example("nav", ["--headless", "--frames", "1", "--no-bundle"])
         check(False, "nav.py --headless should refuse")
