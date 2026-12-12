@@ -667,13 +667,14 @@ padding (Find_Box_Dim's box came out negative and the legacy wrote out of bounds
 `hls_surface_error` for it ("too little for the grid's padding"), which `hls_surface_test` checks.
 
 `hls_surface_test` (`HlsSurfaceLegacy.ThePointsMethodIsVolumeRovers`) runs the port with
-`volrover_quirks` (the legacy's prefilter bounds) on every case: **bit for bit**, the field and the
-isovalue, where the goldens were made (the same OS and compiler family, from the `.json`'s
-`platform`), and within 1e-4 elsewhere. The arithmetic is the legacy's, in float; what differs
-across platforms is libm. MSVC's `pow` in the prefilter rounds a last bit differently from glibc's
-and musl's (wasm), and the sphere's two flow steps carry it to 1.8e-5 (17,893 of 64,000 points);
-the other cases stay within 2.3e-6.
+`volrover_quirks` (the legacy's prefilter bounds) on every case: **bit for bit** on every platform,
+the field and the isovalue. The arithmetic is the legacy's, in float. Its one libm call that can
+round is the prefilter's `pow(d, p)` with `p = 2`: an optimizing GCC or Clang compiles it as the
+float square, rounded once, while MSVC (and GCC at `-O0`) call `powf`, which can round a last bit
+differently; the sphere's two flow steps carry that to 1.8e-5 (17,893 of 64,000 points). The port
+writes the square, so it is the optimized build's on every compiler.
 
 **Platforms:** the goldens are CI's, made on ubuntu-24.04 with GCC and glibc by the check's job
-(its `volrover-goldens` artifact). Made on Windows with MSVC 2022 (`/fp:precise`), the sphere
-differs from them by the 1.8e-5 above, past `--check`'s 1e-5, so `--check` on Windows reports it.
+(its `volrover-goldens` artifact), the legacy built `Release`. Made on Windows with MSVC 2022
+(`/fp:precise`), the legacy's `powf` puts the sphere the 1.8e-5 above off them, past `--check`'s
+1e-5, so `--check` on Windows reports it; the port matches them there too.

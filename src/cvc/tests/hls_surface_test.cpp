@@ -152,9 +152,9 @@ bool same_result(const cvc::hls_surface_result &a, const cvc::hls_surface_result
 }
 
 // Whether a golden's .json says it was made where this test was built (make_goldens.py's
-// "platform": the OS first): MSVC on Windows, GCC on Linux. There the port's float arithmetic and
-// libm are the legacy's, so its field is the legacy's bit for bit. Elsewhere (another libm, wasm's
-// musl) pow and exp may round a last bit differently, which the flow carries on.
+// "platform": the OS first): MSVC on Windows, GCC on Linux. There the atoms method's libm is
+// TexMol's, so its field is TexMol's bit for bit. Elsewhere (another libm, wasm's musl) exp, log
+// and pow may round a last bit differently, which the flow carries on.
 bool golden_made_here(const std::string &json) {
   const std::string platform = json_raw(read_text(json), "platform");
 #if defined(_MSC_VER)
@@ -167,9 +167,10 @@ bool golden_made_here(const std::string &json) {
 #endif
 }
 
-// The A/B's tolerance across libms: MSVC's pow rounds a last bit differently from glibc's and
-// musl's (wasm) in the points' prefilter, and the sphere's two flow steps carry it to 1.8e-5 in a
-// field in [0, 1]; the other cases stay within 2.3e-6.
+// The A/B's tolerance across libms, for the atoms method's exp, log and pow. The points method
+// calls none that rounds: a powf in its prefilter (the legacy's pow(d, 2), which MSVC and GCC at
+// -O0 call and which put the sphere 1.8e-5 off) is the square, as optimizing GCC and Clang compile
+// it, so its field is the legacy's bit for bit on every platform.
 constexpr double kAcrossLibms = 1e-4;
 
 // How a result's volume differs from a legacy golden: points not bit for bit, and points off by
@@ -270,8 +271,8 @@ std::vector<cvc::hls_atom> cluster(int n, unsigned seed) {
 
 TEST(HlsSurfaceLegacy, ThePointsMethodIsVolumeRovers) {
   // volrover's HLevelSet_Recon2.cpp (tools/volrover-goldens, hls_driver.cpp), with the legacy's
-  // prefilter bounds (volrover_quirks). The arithmetic is the legacy's, in float: bit for bit
-  // where the goldens were made (golden_made_here), within kAcrossLibms elsewhere.
+  // prefilter bounds (volrover_quirks). The arithmetic is the legacy's, in float, as CI's GCC
+  // builds it (the goldens' platform): bit for bit everywhere (kAcrossLibms says why).
   if (!std::ifstream(kPointsGoldens + "sphere.f32"))
     GTEST_SKIP() << "goldens not found in " << kPointsGoldens;
   for (const char *name : {"sphere", "ellipsoid", "1grl", "torus_md"}) {
@@ -286,8 +287,7 @@ TEST(HlsSurfaceLegacy, ThePointsMethodIsVolumeRovers) {
     std::printf("  %s: %zu of %zu points not bit for bit the legacy's (worst %g)\n", name,
                 q.inexact, voxels_of(r.field), q.worst);
     EXPECT_EQ(q.off, 0u);
-    if (golden_made_here(base + ".json"))
-      EXPECT_EQ(q.inexact, 0u);
+    EXPECT_EQ(q.inexact, 0u);
     if (g.has_isovalue) // multi_domain returns its isovalue
       EXPECT_NEAR(r.isovalue, g.isovalue, kAcrossLibms);
     EXPECT_EQ(r.source, cvc::hls_source::points);

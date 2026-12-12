@@ -192,16 +192,19 @@ scene:
       key: { intensity: 1.4, azimuth: -38, elevation: 52 }
 
 # arigl test (docs/ARIADNE.md §13): both runs end, each volume is in its dataset, and each volren's
-# isosurface is at its run's level.
+# isosurface is at its run's level. A test is an action, capped at 5000 steps (arigl test raises its
+# time cap, not that), so each wait checks one key a pass and sleeps half a second: a Debug build's
+# runs take a few hundred passes.
 tests:
   both_runs_end: |
     (for j (list "hls_points" "hls_atoms")
+      (set status (str-concat j ".status"))
+      (while (not (or (string.starts-with (or (state-get status) "") "done")
+                      (string.starts-with (or (state-get status) "") "failed")))
+        (sleep 0.5))
+      (assert (string.starts-with (state-get status) "done") (state-get status))
       (while (= (or (state-get (str-concat j ".info.isovalue")) "") "")
-        (assert (not (string.starts-with (or (state-get (str-concat j ".status")) "") "failed"))
-                (state-get (str-concat j ".status")))
-        (sleep 0.05))
-      (assert (string.starts-with (state-get (str-concat j ".status")) "done")
-              (state-get (str-concat j ".status"))))
+        (sleep 0.5)))
     (assert (= (state-get "hls_points.info.source") "points") "the head's points")
     (assert (= (state-get "hls_points.info.inputs") "10530") "every vertex")
     (assert (= (state-get "hls_atoms.info.source") "atoms") "1GRL's atoms")
@@ -210,9 +213,10 @@ tests:
     (for c (list (list "hls_points" "head_hls") (list "hls_atoms" "grl_hls"))
       (set j (nth c 0))
       (set node (str-concat "graphics.root.children." (nth c 1)))
+      (set stored (str-concat j ".stored"))
       (set mark (str-concat j ".shown." (string.replace node "." "_")))
-      (while (!= (state-get mark) (state-get (str-concat j ".stored")))
-        (sleep 0.05))
+      (while (or (= (or (state-get stored) "") "") (!= (state-get mark) (state-get stored)))
+        (sleep 0.5))
       (set m (json-parse (state-get (str-concat node ".transfer_function"))))
       (set d (get-attr m "domain"))
       (set at (get-attr (nth (get-attr m "isocontours") 0) "at"))

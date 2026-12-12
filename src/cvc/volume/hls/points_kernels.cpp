@@ -734,10 +734,11 @@ private:
         "prefilter",
         [this](int i, int j) {
           float *row = &dfang[at(i, j, 0)];
-          float p;
-          p = 2;
+          // The legacy's pow(dfang, p) with p = 2, as an optimizing GCC or Clang compiles it: the
+          // float square, rounded once. A powf call (MSVC's, or GCC's at -O0) can round it a last
+          // bit differently, so the square is written out: the same on every compiler and libm.
           for (int k = 0; k < nz; k++)
-            row[k] = std::pow(row[k], p);
+            row[k] = row[k] * row[k];
         },
         [this] { queue_prefilter_axis(0); });
   }

@@ -249,7 +249,7 @@ tests:
 }
 
 // The shipped HLS demo (examples/ariadne/documents/hls_surface.ari), from the source tree: its
-// tests: wait for both runs, the bunny's points and 1GRL's atoms, and check each volren's
+// tests: wait for both runs, a scanned head's points and 1GRL's atoms, and check each volren's
 // isosurface is at its run's level (the hls_surface dialog's hls-surface-show), which needs the
 // renderer's transfer-function binding to have seeded each node's model.
 TEST(AriglTest, TheHlsSurfaceDemoDrawsBothSurfacesAtTheirLevels) {

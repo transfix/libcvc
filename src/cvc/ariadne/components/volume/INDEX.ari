@@ -91,4 +91,4 @@ catalog:
     for: "VolumeRover2's HLS Surface and TexMol's HLS molecular surface (cvc::hls_surface, the HLevelSet port) on a point set or a molecule the app holds: the level-set function as a volume, run as hls.surface-start beside the frame, with PP1's generated panel, Run, Stop, Defaults and a progress bar naming the phase"
     args: { source: points, item: geometry, result: points, job: hls_surface, title: HLS Surface, id: hls_surface }   # defaults
     note: "no node: call (hls-surface-step JOB RESULT) from on_tick to put each run's volume in the dataset RESULT as its output `hls` (data-put); a volren over { data: RESULT, item: hls } draws its isosurface, and (hls-surface-show JOB NODE) from on_tick keeps it at each run's level, JOB.info.isovalue (-1.4 for atoms). item: molecule reads a molecule's atoms. An application opens it from its Tools menu, a closable window that starts closed (the header's example)"
-    demos: [hls_surface.ari]   # the bunny's points and 1GRL's atoms, each in its dialog
+    demos: [hls_surface.ari]   # a scanned head's points and 1GRL's atoms, each in its dialog

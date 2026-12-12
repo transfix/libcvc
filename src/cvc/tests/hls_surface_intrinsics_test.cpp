@@ -478,7 +478,8 @@ TEST(HlsSurfaceIntrinsicsAriadne, AnActionStartsItUnderTheDefaultLimits) {
     ~guard() { cvc::ariadne::clear_action_intrinsics(app); }
   } g{app};
   cvc::install_hls_surface_intrinsics(app);
-  // Big enough to span many frames and several 100 ms progress notes.
+  // Big enough to span many frames and several 100 ms progress notes (a 96 grid: about 2.5 s
+  // optimized, and a Debug build's suite near its time limit gets a quarter of 128's).
   const cvc::geometry pts = sphere(4000, 10.0);
   app.root()("doc.points").data(boost::any(pts));
   EXPECT_TRUE(app.root()("ariadne.limits.action_max_time").value().empty());
@@ -488,7 +489,7 @@ TEST(HlsSurfaceIntrinsicsAriadne, AnActionStartsItUnderTheDefaultLimits) {
   ClickBackend be;
   rt.set_backend(&be);
   rt.set_root(cvc::ariadne::group({cvc::ariadne::button(
-      "Go", "(state-set \"r.pid\" (hls.surface-start \"doc.points\" (dict \"max_dim\" 128 "
+      "Go", "(state-set \"r.pid\" (hls.surface-start \"doc.points\" (dict \"max_dim\" 96 "
             "\"edge_length\" 0.5) \"job\"))")}));
   be.click = "Go";
   std::set<std::string> progress_seen;

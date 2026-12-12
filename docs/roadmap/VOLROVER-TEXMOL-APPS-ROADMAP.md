@@ -330,11 +330,12 @@ continues from that plan's P11.
   `cvc hls`; `pycvc.hls_surface` and its job; and `cvc://components/volume/hls_surface.ari`, which
   puts the volume beside its input with `data-put` for a volren's isosurface, which
   `hls-surface-show` keeps at each run's level; an application opens it from its Tools menu as
-  arirov opens its tools (demo `hls_surface.ari`: the bunny's points and 1GRL's atoms at once, each
-  in its dialog, checked by `arigl test`). The A/B is bit for bit on four point clouds (both
-  schemes) with GCC on Linux, where CI made their goldens, and on 1GRL's atoms with MSVC
-  (tools/volrover-goldens, tools/texmol-goldens); other libms are held to 1e-4 (MSVC's `pow` moves
-  the sphere's field 1.8e-5). The legacy points method wrote its shell list past its output array
+  arirov opens its tools (demo `hls_surface.ari`: a scanned head's points and 1GRL's atoms at once,
+  each in its dialog, checked by `arigl test`). The A/B is bit for bit on four point clouds (both
+  schemes) on every platform, against goldens CI made with GCC on Linux (the legacy's `pow(d, 2)`
+  is written as the square an optimizing GCC or Clang makes of it; MSVC's `powf` moved the
+  sphere 1.8e-5), and on 1GRL's atoms where its golden was made, MSVC, other libms within 1e-4
+  (tools/volrover-goldens, tools/texmol-goldens). The legacy points method wrote its shell list past its output array
   and its prefilter read past the distance array where the grid's x and z sizes differ; the port
   bounds each axis by its own size, and keeps the legacy bounds behind `volrover_quirks` for the
   A/B.
