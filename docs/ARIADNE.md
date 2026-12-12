@@ -7471,9 +7471,14 @@ token gives nothing of the other.
   origin; otherwise the request is refused before anyone is asked. The dialog says *using your
   sign-in to <host>*. A source in LOOK without a credential writes the leaf empty, so the user's
   sign-in never goes with an application's link, and a source the user types on the page drops the
-  credential too. While the shell has no token for it (a browser after a reload, before the user
-  signs in again) nothing is fetched: the colour shows, and `ariadne.main_window.error` says *it
-  needs your sign-in to <host>*.
+  credential too. The source is fetched as the application's principal, whose credential it is:
+  its own store when its catalog entry gives it one. Beside the credential the shell writes
+  `image.fetched_as.*` or `video.fetched_as.*`, which the saved settings keep, so this holds after
+  the application closes and after a restart. A source the user types drops them; Put back brings
+  back `previous.*`'s; a look no application set is fetched as the shell's. While that principal
+  has no token for it (a browser after a reload, before the user signs in again) nothing is
+  fetched: the colour shows, and `ariadne.main_window.error` says *it needs your sign-in to
+  <host>*.
 
 **Applications' settings pages.** A document adds pages of its own to the Settings window of the
 document that loads it with `contributes: settings:`, read with it when it loads:
