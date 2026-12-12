@@ -715,7 +715,7 @@ build (cyconv §2.5). arimol's parity list is what TexMol computes and shows, no
 | Volumes (`.rawiv`, `.mrc`, `.dx`) | `volume/` | Built, `.dx` is T6 |
 | Lighting, viewing parameters, image and movie save | `stage_lighting`, `viewer_settings`, "Save image" and "Save video" (#1533) | Built |
 | F2Dock (the six dialogs) | aridock's documents, mounted (cyconv D8) | F3, F4 |
-| Download PDB | A fetch into the app's data through the shell's network policy | SH11 |
+| Download PDB | `mol/rcsb`: search the RCSB PDB and open an entry into the app's data, through the host's network allowlist | Built for AM1; PDB-format entries only until libcvc reads mmCIF |
 | GB and PB energy | — | Only if rewritten (TexMol plan §2.3) |
 | NURBS | — | Left behind with TexMol's renderers |
 
