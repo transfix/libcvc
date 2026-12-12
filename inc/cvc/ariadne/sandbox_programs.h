@@ -37,7 +37,11 @@
 //   kill   {scope} or {pid}                its processes under a scope, or one of them;
 //   budget {scope, steps, time, memory}    a mount's frame budget (ARIADNE_SHELL.md 4.11);
 //   answer {id, value} or {id, error: {class, message}}   a call's outcome; `value` is the CBOR
-//          of the result (value_cbor.h, symbols kept).
+//          of the result (value_cbor.h, symbols kept);
+//   adopt  {id, part, parts, bytes, manifest}   a running family moved out of the shell (SH17f,
+//          sandbox_move.h): its snapshot in parts, the manifest on the last; restored frozen;
+//   thaw   {id}                            the moved family's go-ahead, once the shell let it go;
+//   post   {key, value}                    a message the shell held for one of its receivers.
 // It sends:
 //   call   {id, verb, args, scope}         a host verb called; `args` is the CBOR of the argument
 //          list (symbols kept); a value that does not cross (a closure, a native function, a
@@ -47,7 +51,8 @@
 //   ack    {frame, accounts}               a tick taken, with each budget scope's readings;
 //   ps     {rows}                          its processes as (ps) lists them, when they change, at
 //          most twice a second;
-//   warn   {text}                          what the shell would warn of (a resident stopped).
+//   warn   {text}                          what the shell would warn of (a resident stopped);
+//   adopted {id, refused}                  a moved family restored ("" refused) or not, and why.
 //
 // Pids are drawn from its own range (the slot times 2^24 and up), so a bare pid names one
 // process across the shell and every sandbox process. Everything runs on the thread that calls

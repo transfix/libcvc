@@ -6666,6 +6666,10 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
   `keys:` defaults are published, its `data:` is linked, its `state:` is written, its `init:` runs,
   and its `on_tick:` starts. (Before libcvc 4.0.14, the command line, the `keys:` defaults and the
   `data:` links were not written again, so a restarted `init:` did not see them.)
+- **Move to its own process** (SH17f), between Restart and Quit, is there for a document from a
+  file or the network that runs in the shell's process, in a shell that starts sandbox processes.
+  It moves the running application to a process of its own, its programs with it (§6.8, *In a
+  process of its own*).
 - **Windows > Applications** lists every application, ticked while it runs. Untick one to quit it;
   tick a quit one to open it again as it was. A quit application's windows are not listed until it
   comes back. A quit stays for the run; nothing persists it.
@@ -8626,6 +8630,20 @@ processes.max    the most such processes at once (16); past it, a document is re
   - a grant withdrawn while a program runs refuses at its next call, not only in programs started
     after it;
   - Quit ends its spawned children too, with its process.
+- **Moving one out** (SH17f). A document from a file or the network that runs in the shell's
+  process (it opened while `own` was off) moves to a process of its own while it runs: from its
+  menu's *Move to its own process*, and by itself when `own` is turned on. Its programs move as
+  they are, mid-run, with their pids, the values they share and the messages waiting for them; its
+  `init:` does not run again. A program in the middle of something that cannot cross holds the
+  move back: an async call or data work in flight, a lock held or waited for, or a value it shares
+  with something outside the application (one the shell posted both to it and to a channel of its
+  own, say). So does data it stored on a node of its own with `state-data-set` (bytes, a value or
+  an object instance), which a move does not carry yet: the reason names the node, and deleting
+  it lets the move go. The shell tries each frame
+  for a second, then gives up and says why (*&lt;name&gt; was not moved to its own process:
+  &lt;why&gt;*), and the application runs on in the shell's process. So it does when its new
+  process refuses it or does not answer in 5 s. Its programs never run in both processes at once.
+  A move the setting began and gave up on is not tried again until `own` goes off and on.
 - In this phase the process is not yet confined by the OS (SH17e).
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
