@@ -31,6 +31,7 @@
 #define __CVC_PHYSICS_G1_WALKER_H__
 
 #include <array>
+#include <cstdint>
 #include <cvc/physics/mujoco_robot.h>
 #include <cvc/physics/walk_policy.h>
 #include <memory>
@@ -48,6 +49,8 @@ struct g1_walker_options {
   // it replaces.
   std::shared_ptr<const cvc::height_field> terrain;
   std::string floor = "floor";
+  // Without a terrain, the floor's height (m): mujoco_robot_options::floor_height.
+  double floor_height = 0.0;
   // Where it starts: standing at rest at (x, y) on the ground, facing yaw (rad, from +x).
   double x = 0.0, y = 0.0, yaw = 0.0;
   // MuJoCo's energies (mujoco_robot's books), off by default: a walker rarely needs them.
@@ -74,6 +77,12 @@ public:
   // One control period (20 ms): the controller's targets, then 10 MuJoCo steps.
   void step();
   void step(int periods);
+  // N MuJoCo steps of 2 ms, the controller run at the start of each control period they enter: a
+  // host on another clock (a holon's 1/120 s) takes the steps its time has reached, so the policy
+  // keeps its 2 ms and 20 ms. step() is advance() to the end of the current period.
+  void advance(int steps);
+  // MuJoCo steps since the start (or the last reset).
+  std::int64_t steps() const { return _steps; }
 
   // What the controller reads: the pelvis and the 29 joints now.
   walk_observation observe() const;
@@ -82,6 +91,8 @@ public:
   vec3 velocity() const;
   // The pelvis below 0.5 m over the ground under it, or the torso tilted past 60 degrees.
   bool fallen() const;
+  // The ground's height under (x, y): the terrain's (NaN off it), else the floor's.
+  double ground_at(double x, double y) const;
   // The 29 joint angles (rad, g1 order), and the pelvis's pose: what a client needs to draw it.
   g1_joints joint_angles() const;
   vec3 pelvis_position() const;
@@ -97,6 +108,7 @@ public:
   struct snapshot {
     mujoco_snapshot robot;
     g1_walk_controller controller;
+    std::int64_t steps = 0;
   };
   snapshot save() const;
   void restore(const snapshot &s);
@@ -109,9 +121,11 @@ private:
   mujoco_robot _robot;
   g1_walk_controller _ctl;
   std::shared_ptr<const cvc::height_field> _terrain;
+  double _floor_height = 0.0;
   std::array<int, g1_joint_count> _act{}; // the robot's actuator for each G1 joint
   std::array<int, g1_joint_count> _qpos{}, _qvel{};
   int _pelvis = -1, _torso = -1;
+  std::int64_t _steps = 0; // MuJoCo steps since the start: the control periods' phase
 };
 
 } // namespace physics

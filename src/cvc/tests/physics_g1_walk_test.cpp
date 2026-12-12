@@ -607,3 +607,73 @@ TEST(G1Walker, SnapshotsAndResetsReplayToTheBit) {
   EXPECT_GT(along, 0.8); // about 1.2 m in 3 s once the ramp is up
   EXPECT_FALSE(g1.fallen());
 }
+
+// advance(): a host on another clock takes the MuJoCo steps its time reaches, in pieces that need
+// not be whole control periods (a holon's 1/120 s is 4 or 5 of them). The controller still runs
+// at each period's start, so the pieces replay whole periods' steps to the bit.
+TEST(G1Walker, AdvanceInPiecesIsStepToTheBit) {
+  NEED_WALKER();
+  g1_walker a(g1_on(nullptr)), b(g1_on(nullptr));
+  a.set_command(0.5, 0.0, 0.3);
+  b.set_command(0.5, 0.0, 0.3);
+  a.step(60);
+  int taken = 0; // a 120 Hz holon's steps, 25 every 6 ticks, then the rest of the 1.2 s at once
+  for (const int n : {4, 4, 4, 4, 4, 5, 4, 4, 4, 4, 4, 5, 4, 4, 4, 4, 4, 5, 3}) {
+    b.advance(n);
+    taken += n;
+  }
+  b.advance(600 - taken);
+  EXPECT_EQ(a.steps(), 600);
+  EXPECT_EQ(b.steps(), 600);
+  EXPECT_EQ(a.digest(), b.digest());
+  EXPECT_EQ(a.controller().periods(), 60);
+  EXPECT_EQ(b.controller().periods(), 60);
+  b.advance(3); // into a period: step() finishes it
+  b.step();
+  EXPECT_EQ(b.steps(), 610);
+  a.step();
+  EXPECT_EQ(a.digest(), b.digest());
+  // A snapshot keeps the phase too.
+  const g1_walker::snapshot s = b.save();
+  b.advance(7);
+  const std::uint64_t d = b.digest();
+  b.restore(s);
+  EXPECT_EQ(b.steps(), 610);
+  b.advance(7);
+  EXPECT_EQ(b.digest(), d);
+}
+
+// The G1's forward kinematics without MuJoCo (g1_body_poses) put every body where MuJoCo has it,
+// walking and turning with the arms swinging: what a client draws from a joint block stands where
+// the robot does.
+TEST(G1Walker, ItsBodiesStandWhereTheKinematicTreeSays) {
+  NEED_WALKER();
+  g1_walker g(g1_on(nullptr));
+  g.set_command(0.6, 0.2, 0.4);
+  double worst_p = 0.0, worst_r = 0.0;
+  for (int k = 0; k < 6; ++k) {
+    g.step(25);
+    const std::array<g1_body_pose, g1_body_count> fk =
+        g1_body_poses(g.pelvis_position(), g.pelvis_rotation(), g.joint_angles());
+    for (int b = 0; b < g1_body_count; ++b) {
+      const int id = g.robot().body(g1_body_name(b));
+      ASSERT_GE(id, 0) << g1_body_name(b);
+      const vec3 p = g.robot().body_position(id);
+      const quat r = g.robot().body_rotation(id);
+      const g1_body_pose &f = fk[static_cast<std::size_t>(b)];
+      worst_p = std::max(worst_p, std::hypot(std::hypot(p.x - f.position.x, p.y - f.position.y),
+                                             p.z - f.position.z));
+      const double dot =
+          r.w * f.rotation.w + r.x * f.rotation.x + r.y * f.rotation.y + r.z * f.rotation.z;
+      worst_r = std::max(worst_r, 1.0 - std::fabs(dot));
+    }
+  }
+  std::printf("G1 kinematics: within %.2e m and %.2e (1 - |q.q'|) of MuJoCo's bodies\n", worst_p,
+              worst_r);
+  EXPECT_LT(worst_p, 1e-9);
+  EXPECT_LT(worst_r, 1e-12);
+  EXPECT_EQ(g1_body_parent(0), -1);
+  EXPECT_EQ(g1_body_parent(4), 3);
+  EXPECT_STREQ(g1_body_name(15), "torso_link");
+  EXPECT_EQ(g1_body_name(g1_body_count), nullptr);
+}

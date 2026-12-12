@@ -137,6 +137,9 @@ depends:
       platforms: [linux, macos, freebsd, netbsd, windows, wasm-mt]
     - name: joltphysics
       platforms: [linux, macos, freebsd, netbsd, windows, wasm-mt]
+    # MuJoCo, as the CPU recipe's (humanoid@1's G1; libcvc's build.sh turns it on with the package).
+    - name: mujoco
+      platforms: [linux]
     - name: qhull
       platforms: [linux, macos, freebsd, openbsd, netbsd, windows]
     - name: openblas

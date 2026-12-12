@@ -2589,3 +2589,223 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
 - **The relay-less user and a relay.** A document that starts local and then joins a room moves
   its user from the local holon to the relay's; OW7f keeps the two apart and leaves the hand-over
   for later.
+
+### 18.12 Humanoids: a walking G1 as the avatar (humanoid@1, 2026-12-06)
+
+Joe asked (2026-12-03) for humanoid agents that walk around, driven by a model or moved by a user
+as an avatar. mujoco-characters' `mjchar walk` (0.2.0) walks the Unitree G1 on velocity commands
+with a pretrained policy. libcvc evaluates the same policy in C++ (`cvc::physics::g1_walker`,
+docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an avatar controller.
+
+**Settled (Joe, 2026-12-04):**
+
+- The server holon runs the full model and is authoritative.
+- A relay client predicts the root kinematically by default. It may opt in to running the full
+  model locally for better prediction, corrected to the server's poses. MuJoCo is deterministic
+  only within one build, so a client's robot drifts across platforms and is corrected.
+- With no relay, the client's own local holon (OW7e, OW7f) runs the kernel, and nothing is
+  predicted.
+
+**As built (humanoid@1).**
+
+- **The controller.** `humanoid@1 { kernel: humanoid, version: 1, params: { max_vx, max_vy,
+  max_wz, k_yaw, walk_speed } }`.
+  - The knobs must lie within what the policy tracks: max_vx above 0 and at most 1 m/s, max_vy
+    0 to 0.5 m/s, max_wz 0 to 1 rad/s, k_yaw above 0 (2 by default).
+  - `controller_kernel_known` knows it in every build, so a client without MuJoCo takes the
+    world's rules and predicts with the walker.
+  - The archetype's `body` is the box nav and the other bodies see: about the G1's 1.32 m and
+    35 kg.
+  - `walk_speed` (what a client's walk keys ask) should be within max_vx, so that the walker's
+    prediction asks what the robot does.
+- **The kernel** (`avatar_world::set_humanoid`, `avatar_humanoid`, `cvc/ariadne/avatar_physics.h`).
+  - Each dynamic avatar whose person is on humanoid@1 is a `g1_walker`: the Menagerie's G1 in MuJoCo, on its own MuJoCo
+    ground. That ground is the world's terrain when the holon has one (a generated world's height
+    field, a terrain node's body, or the room statics' height field: `terrain_of` in holon.cpp),
+    else the model's floor plane raised to the feet the robot is stood on
+    (`mujoco_robot_options::floor_height`), so a flat world at any height is a plane, the
+    robot's best ground (docs/MUJOCO.md). A height field with holes or of more than 2048 x 2048
+    samples is not taken: the floor then. A new ground (a switch, a Regenerate) rebuilds the
+    robots on it, and a start off the terrain's extent is held to it.
+  - Its body in the holon's Jolt world is a proxy: a dynamic box of the robot's mass (from its
+    model, 33 kg), standing 0.15 m over the feet so it does not rub the ground, set where the
+    robot is at each drive. What touched it in the last step (the world's contact events, which
+    a world reporting none reports from its first robot on) changed its velocity; that change,
+    less gravity's, is an impulse on the robot's torso, spread over the drive's MuJoCo steps.
+    So the coupling is two-way: a car knocks the robot over and goes on with the robot's share of
+    its momentum gone, a wall stops it, and two robots push each other. The water does not push
+    the proxy (the robot has no swimming).
+  - A drive maps the intent with mjchar's `from_intent` (`humanoid_command`): the move is turned
+    into the robot's heading frame and cut to max_vx and max_vy; the turn is k_yaw times the
+    wrapped error to the intent's facing, cut to max_wz.
+  - The robot then takes the 2 ms MuJoCo steps the holon's time has reached: floor(k dt / 2 ms)
+    after k drives, 25 every 6 ticks at 120 Hz, by `g1_walker::advance`. So the policy keeps its
+    trained 2 ms step and 20 ms control period at any holon rate, and no time drifts.
+  - The reserve is not spent. A robot that falls stands up again where it fell, since the policy
+    cannot get up. A teleport or respawn (`place`) stands the robot afresh.
+- **Where it runs** (`holon_config`).
+  - A server holon, and so a host's local holon (OW7e's worker holon is a server-role holon),
+    runs it for each avatar whose person's controller is humanoid@1: the room's person's, or a
+    participant's own pick (below).
+  - A client holon runs it only with `humanoid_prediction`; otherwise it predicts its avatar
+    with the walker's box.
+  - The robot's model is the Menagerie's `unitree_g1/scene.xml`, where `find_mujoco_menagerie`
+    finds it: the host's setting (`holon_config::mujoco_menagerie`; the app property
+    `kMujocoMenagerieProperty`, which the hosts' local holons take through
+    `world_worker::options::mujoco_menagerie`, and which `arisrv --mujoco-menagerie DIR` sets),
+    else `CVC_MUJOCO_MENAGERIE` (a web page's config `env:`), else `share/mujoco-menagerie` beside
+    the program (a cvcpkg prefix with `mujoco-menagerie` installed). A holon that finds none, a
+    model that does not load, or a build without MuJoCo walks the avatars as walker@1's boxes and
+    says so on stderr, once per reason; nothing throws.
+- **A per-person pick** (Joe, 2026-12-11: "A per-person pick", over making every avatar in the
+  room a G1). The rules offer the room's person first and the G1 beside it, and each participant
+  picks with the Avatar window's Body picker, which lists the world's archetypes:
+
+  ```yaml
+  world:
+    avatars:
+      archetypes:
+        person: { body: { mass: 70, width: 0.5, height: 1.7, density: 985 },
+                  controllers: [walker@2] }
+        g1: { body: { mass: 35, width: 0.45, height: 1.32 }, controllers: [humanoid@1] }
+    controllers:
+      humanoid@1: { kernel: humanoid, version: 1, params: { max_vx: 1.0, walk_speed: 0.8 } }
+  ```
+
+  - A pick goes through the room as a vehicle archetype's does (section 18.6, OW6c): the client
+    asks (`request_archetype`, `participants.<pid>.avatar.archetype`), the relay's
+    `serve_archetype` rules (`holon::set_archetype`) and says so in `archetype_status`.
+  - An avatar has a kind of its own in the physics world (`avatar_kind`: its body, the walker's
+    jump and swimming, and its robot; `avatar_world::set_kind`), in place of the world's, which
+    the room's person sets. A participant whose person is another gets its own, made again
+    where it stands: a G1 among people is a robot with the G1's box, the people walker@2's boxes
+    around it (`holon::apply_kinds`). Picking the room's person again gives it the world's kind
+    back, a box at the robot's feet.
+  - Each client takes the relay's ruling for every participant (`client_pump` ->
+    `holon::take_archetype`): its own prediction runs its pick's body and controller (the
+    walker's box for a G1, unless `humanoid_prediction`), and a peer's box is its pick's. A
+    refusal leaves what it had.
+  - `holon::avatar_body_of(pid)` and `controller_of(pid)` are a participant's own; `body()` and
+    `controller()` stay the room's person's. The Avatar window, the walk keys (the G1's
+    `walk_speed`), the first-person eye and `room_view`'s markers use the participant's own.
+  - Two gaps closed with it: a pick of the first again after another (`""`) is now said in the
+    status (it was not, so clients kept the old pick), and a relay holon built again (a new rate)
+    gives a granted person pick again (a vehicle's is left as it was).
+  - The relay runs MuJoCo only for the robots there are: a room of people pays nothing for it.
+  - **Older peers.** A client from before the pick takes these rules as they are (it checks no
+    kernel it is sent), and its own avatar is the room's person as before. It draws everyone as
+    the room's person, the G1 as a box where the relay has it (its protobuf skips the joint
+    field). Its Body picker lists the G1 too: picked, the relay makes it a robot, which every
+    client of this build draws as one, while the older client predicts the person at the person's
+    walk speed and is pulled back onto its robot at each pose: at most 0.10 m off it at 50 ms
+    (a client of this build: 0.06 m; `AnOlderClientThatPicksTheG1IsPulledOntoItsRobot`).
+    A client of this build on an older relay is a gap: that relay says a person pick is granted
+    but keeps the room's person, so the client would predict a body the relay does not run. A
+    deploy gives these rules only to a relay of this build.
+- **State.** Each robot is one object, `holon::walker(pid)`, with `save()`, `restore()` and
+  `digest()`, which OW7j's world snapshots can take; world traces do not record participants in
+  v1. Two server holons given the same inputs end on the same robot digest and box, bit for bit.
+- **The joint block** (`cvc/ariadne/humanoid_pose.h`): for drawing, beside the root (the box's
+  feet) in the pose stream.
+  - It holds the pelvis's offset from the feet and its rotation, then the 29 joint angles in the
+    Menagerie's (and the Unitree SDK's) order, each an int16 over its joint's range, about 9e-5
+    rad a step, after the skeleton's name (`g1`): 75 bytes. Its tick is its snapshot's.
+  - Clients do the forward kinematics.
+  - **In the pose stream** (Joe, 2026-12-08: "Move joints to stream", over a room key of its
+    own). It is an optional block in the participant's entries (`pose_entry::joints`, the wire's
+    `PoseEntry.joints`, field 17), absolute rather than a difference. A relay puts it in a
+    viewer's stream with the participant's first entry, with a keyframe, and when it changed and
+    at least `joints_interval_ticks` (4 at 120 Hz: 30 a second) have passed since the last one it
+    sent that viewer, in an entry of its own if the pose has not moved
+    (`pose_stream_encoder::set_joints_interval`). `PoseSnapshot.carries` bit 1
+    (`kCarriesJoints`) marks a relay that sends them.
+  - An older client skips the unknown field (protobuf's rule) and reads the root as before. A
+    client of this build reading an older relay gets the poses and no blocks, and draws boxes.
+    The client keeps each participant's newest block in its holon (`apply_pose_samples` ->
+    `holon::apply_humanoid_pose`, an older one arriving late ignored), and `humanoid_pose`
+    returns it where the holon does not run that robot itself.
+  - Bytes per update, measured for one viewer (`PoseStream.TheRelaySendsAG1sJointsToItsViewers`):
+    a walking G1's update entry is 13.6 bytes without a block and 91.8 with one, so the block
+    adds 78 bytes about 30 times a second. Before, the block was a 103-character
+    `participants.<pid>.joints` leaf written into the room tree at 30 Hz, for every client
+    whatever it saw. Now it reaches only the viewers that are sent that participant's entries,
+    at their area-of-interest rate, with no tree write.
+- **Drawing** (`room_view`, so arigl, ariglx and the web pages alike: they are the same C++).
+  - A participant with joints is drawn as the robot instead of its box: 30 boxes, each of the
+    G1's links from joint to joint plus blocks for its pelvis, torso, head, hands and feet, sized
+    from the Menagerie's meshes (`humanoid_bones`, `cvc/ariadne/humanoid_pose.h`). They are built
+    once in the participant's look (the head, hands and feet in its visor colour) and posed each
+    frame on the shown pose's feet.
+  - The poses come from the G1's kinematic tree compiled into every libcvc
+    (`cvc::physics::g1_body_poses`, no MuJoCo), which puts every body where MuJoCo has it to
+    1.2e-15 m.
+  - The joints are the holon's own robot's where it runs one (a host's local holon, a client
+    that predicts with it), else the relay's block. A block 2 s behind the holon's clock is from
+    before the rules changed: the box again.
+- **In a browser** (`cvcpkg/recipes/ariglx-web`). A conference page draws a G1 from the relay's
+  blocks without MuJoCo or the model. Running the robot in a page's own holon is opt-in
+  (`CVC_ARIGLX_WEB_MUJOCO=on`, with `mujoco` and `mujoco-menagerie` installed in the deps prefix
+  by hand): it links MuJoCo and ships the Menagerie's G1 (37 files, 19.7 MB) in
+  `mujoco-menagerie/unitree_g1/` with `unitree_g1.preload.json`, the `preload` and `env` a page
+  config takes to load it (`CVC_MUJOCO_MENAGERIE` is `{doc_dir}mujoco-menagerie`, the page's new
+  placeholder for where the document's files land). It is off by default because that link fails
+  today: cvcpkg's wasm `mujoco` bundle carries its own miniz (`lib/mujoco/libminiz.a`) and the
+  wasm `assimp` bundle has miniz built into its `zip.c`, so every `mz_*`/`tdefl_*`/`tinfl_*`
+  symbol is defined twice. Letting one copy win would hand the other library a miniz it was not
+  built against. The fix is a `mujoco` wasm bundle whose miniz is renamed or left out
+  (cy-pca/cvcpkg).
+- **Tests.**
+  - `HolonHumanoidTest.AG1WalksWhereItsIntentSays`: a server holon at 120 Hz. Asked for 0.6 m/s
+    east, the G1 walks 3.12 m in 5 s, 0.12 m off its line, its box on the pelvis. Asked for
+    0.5 m/s north facing north, it turns to 1.581 rad (π/2 asked) and walks 2.06 m in 5 s. Its
+    joint block survives the wire to 1e-4 rad.
+  - `TwoServersWalkTheSameG1ToTheBit`, `AClientPredictsWithTheWalkerUnlessAsked`,
+    `WithoutItsModelAHumanoidWalksAsABox`, `AnIntentIsTheWalkersCommand`,
+    `TheRulesTakeHumanoid1WithinThePolicysRange`, and `HumanoidPoseTest`.
+  - The stream (`pose_stream_test`): `PoseStream.TheRelaySendsAG1sJointsToItsViewers` (a G1
+    in the server holon through `room_pose_relay` to a viewer's client: 30 blocks a second per
+    robot, the client's copy at most one block behind), `AHumanoidsJointsRideItsEntries`,
+    `AReaderWithoutTheBlockReadsThePoseAsBefore` (the block stripped, the poses identical; an
+    older relay's snapshot gives poses and no joints) and `AClientTakesAHumanoidsJointsFromItsStream`.
+    `HolonSyncTest.TheRoomTreeCarriesNoJointBlock`: server_pump writes none.
+  - `AriadneWorldWorker.AG1WalksInTheHostsLocalHolon`: the host's local holon over a flat scene,
+    the user joined through a local room as OW7f's local user is, walks the G1 at the asked
+    pace, its joints the local holon's own robot's (no relay, nothing in the room tree): 3.32 m in
+    5.19 s at 0.6 m/s asked, 0.18 m off its line.
+  - The per-person pick: `HolonHumanoidTest.AnAvatarWorldHasARobotAmongItsBoxes` (one avatar's
+    own kind is a robot; the world's robot settings leave it alone; back to the world's, a box
+    at its feet), `AParticipantPicksTheG1AmongPeople` (a server holon: the picker a robot where
+    it stood, the person beside it a box: in 2 s the person walks 1.96 m at 1 m/s asked, the G1
+    0.82 m at 0.5 m/s), `AClientTakesItsPickAsTheServerRuled`,
+    `AnOlderClientThatPicksTheG1IsPulledOntoItsRobot` (a client that never takes the ruling, as
+    one from before the pick: at most 0.10 m off its robot at 50 ms, this build's 0.06 m),
+    `HolonSyncTest.APickedPersonIsItsBodyOnTheRelayAndEachClient` (through the room tree to two
+    clients, a relay holon built again, the first again) and
+    `RoomRelayLoopbackTest.AClientPicksTheG1AmongPeople` (over gRPC and WebSocket, with a reader
+    that skips the joint field as an older client does: the picker's G1 walks 1.78 m in 3 s,
+    every client has its joints and no one else's but that reader, which draws the box, and
+    every client shows every avatar within 0.10 m of the relay).
+  - `AG1StandsOnTheFloorItIsPlacedOn` (a slab at z = 1.5), `AG1WalksOnTheRoomsTerrain` (a 1 in
+    25 slope in the room's statics: 2.95 m up it in 6 s, its feet on the terrain),
+    `AWallStopsAG1` (4.97 m in 8 s in the open, stopped at 1.79 m by a wall at 2 m) and
+    `ACarKnocksAG1Over` (a 1200 kg block at 6 m/s throws it 2.6 m and knocks it over, and goes
+    on at 4.4 m/s, where a kinematic box would have stopped it; it loses more than one robot's
+    momentum because the fallen robot stands again in its way and is hit again).
+    `AHostFindsTheMenagerie`, `HumanoidPoseTest.TheG1IsDrawnAsBoxesOnItsLinks`, and
+    `G1Walker.ItsBodiesStandWhereTheKinematicTreeSays`.
+  - cvcGL: `cvcgl_room_view` draws a peer as a G1 from its block, with its head and feet in
+    place, and as its box again once the block is stale. `cvcgl_local_user` walks a G1 user in
+    the host's local holon with no relay and draws it (0.94 m in 2 s on W).
+  - Measured on Windows, MSVC 19.44 Release, MuJoCo 4.0.0 and the Menagerie from cvcpkg. The
+    holon suites pass with it: holon_test 75, holon_sync_test 42, and AriadneWorldWorker.
+- **Not yet.**
+  - A skinned character (mujoco-characters' level 1) in place of the boxes.
+  - Joint angles drawn between blocks: a peer's limbs move at the blocks' 30 Hz while its root
+    moves smoothly.
+  - The full-model prediction's correction to the server's joint block (only the root is
+    corrected today).
+  - A ground that is neither a height field nor flat (a mesh) is the floor at the feet.
+  - A join costs about 0.3 s (301 ms measured: the G1's MJCF parsed and compiled, its meshes
+    included). A compiled model shared between avatars would make a join cheaper.
+  - wasm: MuJoCo in ariglx-web waits on a cvcpkg `mujoco` wasm bundle without a clashing miniz
+    (In a browser, above).

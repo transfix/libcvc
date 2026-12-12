@@ -23,6 +23,13 @@
 //     accessory from the relay's catalog, resolved the same way on every client), the local
 //     avatar included: you see yourself as everyone else sees you. A changed choice or catalog
 //     rebuilds the marker.
+//   * A humanoid (humanoid@1, ARIADNE_WORLDS.md section 18.12) is drawn as its skeleton rather than
+//     the box: the robot's links as boxes (humanoid_pose.h: humanoid_bones, the G1's kinematics
+//     with no MuJoCo), in its look's colours (the head, hands and feet in the visor's), standing on
+//     the shown pose. The joints are the holon's own robot's where it runs one (a host's local
+//     holon, a client that predicts with it), else the joint block the relay sends in the pose
+//     stream (about 30 Hz; holon::humanoid_pose). A block 2 s older than the holon's clock is a
+//     robot no longer (the room's rules changed): the box again.
 //   * A swimmer (walker@2, ARIADNE_WORLDS.md section 18.10.3, OW9d) is drawn lying forward along
 //     its facing while it swims across, upright while it wades or treads water: swim_pitch eases
 //     the marker between the two, and avatar_marker_matrix lays it with its top where the floating
@@ -58,6 +65,7 @@
 #include <cstdint>
 #include <cvc/ariadne/avatar_sim.h>             // avatar_intent
 #include <cvc/ariadne/conference/room_avatar.h> // avatar_catalog, avatar_look
+#include <cvc/ariadne/humanoid_pose.h>          // humanoid_pose: a humanoid's skeleton
 #include <cvc/ariadne/section.h>                // section_stamp
 #include <cvc/gl/ariadne/entity_view.h>         // the entities at scale
 #include <cvc/lod/select.h>                     // quality_preset
@@ -219,6 +227,11 @@ public:
   // The look PID's marker was last built with (its body colour, its accessory's parts); false if
   // PID has no marker.
   bool avatar_look(const std::string &pid, cvc::ariadne::conference::avatar_look &out) const;
+  // The skeleton PID is drawn as ("g1"), or "" while it is drawn as its box.
+  std::string avatar_skeleton(const std::string &pid) const;
+  static std::string bone_node_id(const std::string &pid, std::size_t i) {
+    return avatar_node_id(pid) + "_bone" + std::to_string(i);
+  }
 
   // The SceneGraph node ids room_view uses, for hosts and tests.
   static std::string object_node_id(const std::string &id) { return "room_" + id; }
@@ -235,8 +248,15 @@ private:
   void clear_world();
   void sync_avatars(cvc::ariadne::holon &h, double wall_dt);
   void sync_looks(const std::vector<std::string> &pids);
-  void build_marker(const std::string &pid, const cvc::ariadne::conference::avatar_look &look);
+  void build_marker(const std::string &pid, const cvc::ariadne::conference::avatar_look &look,
+                    const cvc::ariadne::avatar_body &body);
   void remove_marker(const std::string &pid);
+  // humanoid@1: PID's joints now (holon::humanoid_pose, while they are fresh), and
+  // its skeleton's boxes, built in LOOK's colours and removed.
+  bool joints_of(cvc::ariadne::holon &h, const std::string &pid, cvc::ariadne::humanoid_pose &out);
+  void build_skeleton(const std::string &pid, const std::string &skeleton,
+                      const cvc::ariadne::conference::avatar_look &look);
+  void remove_skeleton(const std::string &pid);
   void sync_names();
   void select_lod();
 
@@ -258,9 +278,14 @@ private:
   cvc::lod::quality_preset _lod_preset;
   std::map<std::string, cvc::ariadne::conference::avatar_look>
       _avatars;                    // pid -> look it was built with
-  cvc::ariadne::avatar_body _body; // the body the markers were built with (holon::body())
+  // pid -> the body its marker was built with (holon::avatar_body_of: its person's, a G1's among
+  // people).
+  std::map<std::string, cvc::ariadne::avatar_body> _bodies;
   // pid -> the pose matrix its marker shows (sync_avatars re-poses it only once it has moved).
   std::map<std::string, std::array<double, 16>> _posed;
+  // pid -> the skeleton it is drawn as, and its boxes' pose matrices as shown.
+  std::map<std::string, std::string> _skeletons;
+  std::map<std::string, std::vector<std::array<double, 16>>> _bones_posed;
   // What each participant wears: the room's catalog (re-read when its revision moves) and each
   // pid's resolved look, re-read a few times a second like the names.
   cvc::ariadne::conference::avatar_catalog _catalog;

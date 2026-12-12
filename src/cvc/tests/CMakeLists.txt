@@ -361,6 +361,12 @@ target_compile_definitions(physics_mujoco_robot_test
 # every lane; without CVC_WITH_MUJOCO the constructors refuse and the rest skips.
 add_executable(physics_g1_walk_test physics_g1_walk_test.cpp)
 target_compile_definitions(physics_g1_walk_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+# holon_test walks humanoid@1's G1 avatars when it has MuJoCo (skipped without).
+target_compile_definitions(holon_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+target_compile_definitions(holon_sync_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+target_compile_definitions(pose_stream_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+target_compile_definitions(ariadne_scene_world_test
+  PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 # ph_mech_test checks the Go2 legs' chains against MuJoCo's Go2 when it has it (skipped without).
 target_compile_definitions(ph_mech_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 add_executable(geometry_height_field_test geometry_height_field_test.cpp)
@@ -3245,6 +3251,9 @@ if(TARGET room_relay_integration_test)
       GTest::gtest_main
   )
   target_compile_features(room_relay_integration_test PRIVATE cxx_std_17)
+  # humanoid@1's G1 over the wire, when it has MuJoCo (skipped without).
+  target_compile_definitions(room_relay_integration_test
+    PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
   list(APPEND TEST_TARGETS room_relay_integration_test)
 endif()
 

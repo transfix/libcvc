@@ -89,6 +89,25 @@ fi
 # shellcheck disable=SC1091
 source "${CVC_EMSDK_DIR}/emsdk_env.sh"
 
+# humanoid@1's robot, opt-in: CVC_ARIGLX_WEB_MUJOCO=on links MuJoCo and ships the Menagerie's G1,
+# from mujoco and mujoco-menagerie installed in the prefix by hand (they are not in the recipe's
+# depends). Off by default: cvcpkg's wasm mujoco bundle carries its own miniz (lib/mujoco/
+# libminiz.a), and assimp's wasm bundle has miniz built into its zip.c, so a static link of both
+# defines every mz_*/tdefl_*/tinfl_* symbol twice. Letting one copy win would hand the other
+# library a miniz it was not built against; the way out is a mujoco bundle whose miniz is renamed
+# or left out (cy-pca/cvcpkg).
+MUJOCO=OFF
+G1_SRC="$CVC_DEPS_PREFIX/share/mujoco-menagerie/unitree_g1"
+if [[ "${CVC_ARIGLX_WEB_MUJOCO:-off}" == "on" ]]; then
+  [[ -d "$CVC_DEPS_PREFIX/lib/cmake/mujoco" && -f "$G1_SRC/scene.xml" ]] || {
+    echo "ariglx-web: CVC_ARIGLX_WEB_MUJOCO=on needs mujoco and mujoco-menagerie for" \
+         "$CVC_PLATFORM in $CVC_DEPS_PREFIX" >&2
+    exit 1
+  }
+  MUJOCO=ON
+fi
+echo "ariglx-web: MuJoCo (humanoid@1's robot) $MUJOCO"
+
 # Config-mode Boost (CMP0167=NEW) straight from the prefix, as pycvc-gl-cp312's wasm build finds
 # it for the bindings.
 BOOST_DIR="$(find "$CVC_DEPS_PREFIX/lib/cmake" -maxdepth 1 -type d -name 'Boost-*' 2>/dev/null | head -1)"
@@ -119,6 +138,7 @@ emcmake cmake -G Ninja -S "$CVC_SOURCE_DIR" -B "$CVC_BUILD_DIR" \
     -DCVC_BUILD_CVCGL=ON \
     -DCVC_BUILD_EXAMPLES=OFF \
     -DCVC_WASM_PTHREADS="$PTHREADS" \
+    -DCVC_WITH_MUJOCO="$MUJOCO" \
     -DCVC_ENABLE_WS="$WS" \
     -DCVC_ENABLE_GRPC=OFF \
     -DCVC_BUILD_PYCVC=ON \
@@ -140,6 +160,9 @@ WANT=("Ariadne: .ari YAML loader ENABLED"
       "cvcGL: Dear ImGui overlay ENABLED"
       "cvcGL: SDL3 input/peripheral seam ENABLED"
       "ariglx: embedded Python 3.12")
+if [[ "$MUJOCO" == "ON" ]]; then
+  WANT+=("cvc::physics::mujoco_robot ENABLED")
+fi
 if [[ "$WS" == "ON" ]]; then
   WANT+=("cvc::state: WebSocket transport ENABLED"
          "cvc::physics Jolt backend ENABLED"
@@ -166,6 +189,33 @@ install -m 644 "$BIN/ariglx.js" "$BIN/ariglx.wasm" "$BIN/python312.zip" \
   "$WEB/"
 install -m 644 "$BIN/ariglx.html" "$WEB/index.html"
 install -m 644 "$CVC_SOURCE_DIR/THIRD_PARTY_NOTICES.md" "$CVC_SOURCE_DIR/LICENSE" "$WEB/"
+
+# With MuJoCo, the G1 for humanoid@1: the Menagerie's scene, its MJCF, the meshes the MJCF names
+# and its LICENSE, in mujoco-menagerie/unitree_g1/, and the list a page config's preload takes
+# (relative to the document, which sits beside the page): a page whose world walks a G1 preloads
+# them and sets CVC_MUJOCO_MENAGERIE to "{doc_dir}mujoco-menagerie" (docs/MUJOCO.md, "In a
+# browser").
+if [[ "$MUJOCO" == "ON" ]]; then
+G1_DST="$WEB/mujoco-menagerie/unitree_g1"
+install -d "$G1_DST/assets"
+install -m 644 "$G1_SRC/scene.xml" "$G1_SRC/g1.xml" "$G1_SRC/LICENSE" "$G1_DST/"
+mapfile -t G1_MESHES < <(grep -o 'file="[^"]*"' "$G1_SRC/g1.xml" | sed 's/^file="//; s/"$//')
+G1_FILES=(scene.xml g1.xml)
+for m in "${G1_MESHES[@]}"; do
+  install -m 644 "$G1_SRC/assets/$m" "$G1_DST/assets/"
+  G1_FILES+=("assets/$m")
+done
+{
+  printf '{"preload": [\n'
+  for i in "${!G1_FILES[@]}"; do
+    sep=','
+    (( i == ${#G1_FILES[@]} - 1 )) && sep=''
+    printf '  "mujoco-menagerie/unitree_g1/%s"%s\n' "${G1_FILES[$i]}" "$sep"
+  done
+  printf '],\n "env": {"CVC_MUJOCO_MENAGERIE": "{doc_dir}mujoco-menagerie"}}\n'
+} > "$WEB/mujoco-menagerie/unitree_g1.preload.json"
+echo "ariglx-web: the G1's model, ${#G1_FILES[@]} files, $(du -sb "$G1_DST" | cut -f1) bytes"
+fi
 
 # What a page downloads, raw and compressed as a server would send it (arigl-web's measure).
 brotli_size() {

@@ -163,6 +163,7 @@ world_worker::world_worker(SceneWorld &world, const cvc::world_clock &leader, op
                              " s; it runs on the host's thread");
   holon_config cfg;
   cfg.physics = true; // the world's bodies, which attach_world takes the avatars into
+  cfg.mujoco_menagerie = d.opt.mujoco_menagerie;
   try {
     cfg = holon_config_at(cfg, std::round(1.0 / dt));
   } catch (const std::invalid_argument &e) {
