@@ -15,6 +15,10 @@
 //   ari-sandbox --fd 3 --slot N --app ID                  (POSIX: a socketpair end as fd 3)
 //   ari-sandbox --in H --out H --slot N --app ID          (Windows: two inherited pipe handles)
 //
+// and --decode for the shell's decode-only process (SH17d-4b): it takes its readers' kinds alone
+// (the pictures another document names before that document runs anywhere: an application's
+// meta.icons), refuses an open, links and its programs' kinds, and names decode-only in its Hello.
+//
 // The pipe carries the state transport's protobuf Frame (state_transport_pipe). It warms up (the
 // evaluator runs once, its pid drawn from its range, slot << 24) and sends Hello with the
 // protocol, the build id built into it and its capabilities. It answers ping with pong, and ends
@@ -231,6 +235,7 @@ int main(int argc, char **argv) {
   long long slot = 0;
   std::string app;
   std::string build = CVC_SANDBOX_BUILD_ID;
+  bool decode_only = false; // SH17d-4b --decode
   [[maybe_unused]] bool crash_at_start = false, no_hello = false;
   [[maybe_unused]] long print_lines = 0, start_delay_ms = 0;
   for (int i = 1; i < argc; ++i) {
@@ -250,6 +255,8 @@ int main(int argc, char **argv) {
         slot = std::stoll(argv[++i]);
       else if (a == "--app" && has)
         app = argv[++i];
+      else if (a == "--decode")
+        decode_only = true;
 #if defined(CVC_SANDBOX_TEST_HOOKS)
       else if (a == "--test-crash-at-start")
         crash_at_start = true;
@@ -384,6 +391,11 @@ int main(int argc, char **argv) {
     if (kind == "close") {
       done = true;
       return true;
+    }
+    // SH17d-4b decode-only: no application and no program, ever.
+    if (decode_only && (kind == "open" || kind == "links" || ca::sandbox_program_kind(kind))) {
+      why = "a decode-only process takes no " + kind;
+      return false;
     }
     if (kind == "open") { // the mount's replica, rooted where the shell's subtree is
       const std::string root = text_of(ca::sandbox_field(msg, "root"));
@@ -538,6 +550,8 @@ int main(int argc, char **argv) {
   });
 
   std::vector<std::string> caps = ca::sandbox_capabilities();
+  if (decode_only)
+    caps.emplace_back(ca::kSandboxDecodeOnlyCapability);
 #if defined(CVC_SANDBOX_TEST_HOOKS)
   caps.emplace_back("test");
 #endif

@@ -35,6 +35,11 @@
 // cvc.image.v1 buffer; the route pulls each, refused past the long side asked for, the kind's caps
 // and what is left of the memory cap, and the cache checks the whole again and fits it here.
 //
+// A picture another document names, shown before that document runs anywhere (an application's
+// meta.icons in the Launcher and the Apps menu, SH17d-4b), goes to the shell's decode-only process
+// (SandboxDecodeOnly): a short-lived `ari-sandbox --decode`, which takes the readers' kinds alone,
+// opens no application and runs no program.
+//
 // The outputs list: a CBOR array of [path, value, buffer, held] entries: `path` an output's name
 // under the store node ("volume", "json.a.0"), its value, the index of its buffer in the reply's
 // `buffers` (-1: none), and how the decoder held its data (1: a shared_ptr<const T>, as the
@@ -47,6 +52,7 @@
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/media.h>
 #include <cvc/ariadne/sandbox_buffers.h>
+#include <cvc/ariadne/sandbox_process.h> // SandboxOptions (SandboxDecodeOnly)
 #include <cvc/state/state_exec/types.h>
 #include <functional>
 #include <memory>
@@ -72,6 +78,12 @@ inline constexpr const char *kSandboxReadersCapability = "readers";
 inline constexpr const char *kSandboxPicturesCapability = "pictures";
 // The most frames a picture's reply names (decode_image_animation's).
 inline constexpr std::size_t kSandboxPictureFrames = 512;
+// SH17d-4b the capability ari-sandbox names in its Hello when it was started decode-only
+// (--decode), the application id it is started with, and how long it stays with no picture to
+// decode, in seconds.
+inline constexpr const char *kSandboxDecodeOnlyCapability = "decode-only";
+inline constexpr const char *kSandboxDecodeOnlyApp = "decode";
+inline constexpr double kSandboxDecodeOnlyIdle = 10.0;
 
 // The control kinds the readers take from the shell: decode, picture and decode.done.
 bool sandbox_readers_kind(const std::string &kind);
@@ -118,6 +130,40 @@ public:
                                 const media::PictureAsk &ask);
   // As the image cache takes it (ImageCache::set_decode_route), holding the route weakly.
   static media::PictureRoute picture_route_of(const std::shared_ptr<SandboxDecodeRoute> &route);
+
+  struct Impl;
+
+private:
+  std::shared_ptr<Impl> m_;
+};
+
+// SH17d-4b (4.6) the shell's decode-only process: the pictures another document names, shown
+// before that document runs anywhere (an application's meta.icons, in the Launcher and the Apps
+// menu), decoded in a short-lived `ari-sandbox --decode` that opens no application and runs no
+// program. Its launcher is its own, with the shell's options and --decode, so it takes none of the
+// slots the user's limit counts. Started at the first picture and waited for (its Hello), then
+// closed once no picture has been asked for `idle_seconds`; one that stopped (a crash) is started
+// again at the next picture. Thread-safe.
+class SandboxDecodeOnly {
+public:
+  explicit SandboxDecodeOnly(SandboxOptions options, double idle_seconds = kSandboxDecodeOnlyIdle);
+  ~SandboxDecodeOnly();
+  SandboxDecodeOnly(const SandboxDecodeOnly &) = delete;
+  SandboxDecodeOnly &operator=(const SandboxDecodeOnly &) = delete;
+
+  // As SandboxDecodeRoute::picture, its process started first when none runs. One that does not
+  // start, or whose Hello names no decode-only, fails the picture saying so. Never throws.
+  media::PictureDecoded picture(std::shared_ptr<const std::string> bytes,
+                                const media::PictureAsk &ask);
+  // As the image cache takes it (ImageCache::set_apart_route), holding it weakly.
+  static media::PictureRoute picture_route_of(const std::shared_ptr<SandboxDecodeOnly> &d);
+  // Its process closed once no picture is in progress and none has been asked for its idle time,
+  // or forgotten once it stopped on its own: the shell calls it each frame.
+  void close_idle();
+  // Its process now (null while none runs), how many it has started, and what its route did.
+  std::shared_ptr<SandboxProcess> process() const;
+  int started() const;
+  SandboxDecodeStats stats() const;
 
   struct Impl;
 

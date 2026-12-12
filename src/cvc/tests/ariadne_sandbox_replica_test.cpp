@@ -42,11 +42,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cvc/ariadne/app_icons.h>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/ftxui_backend.h>
+#include <cvc/ariadne/media.h>
 #include <cvc/ariadne/mount_write_gate.h>
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/sandbox_process.h>
@@ -794,12 +796,21 @@ struct ShellBackend : ca::Backend {
   // SH17d-4a windows drawn, with pictures in them (off: neither, as before).
   bool pictures = false;
   std::map<std::string, cvc::image> published;
+  // SH17d-4b menu items drawn with their icons, 16 px, and the look each was last drawn with.
+  bool icons = false;
+  std::map<std::string, ca::MenuItemLook> looks;
   ca::Capabilities capabilities() const override {
     ca::Capabilities c;
     c.windows = true;
     c.menubar = true;
     c.bitmap = pictures;
+    c.menu_icon = icons;
     return c;
+  }
+  int menu_icon_px() const override { return icons ? 16 : 0; }
+  bool menu_item_with(const char *label, const ca::MenuItemLook &look) override {
+    looks[label] = look;
+    return pick == label;
   }
   void set_image(const std::string &name, const cvc::image &img) override { published[name] = img; }
   bool begin_main_menu_bar() override { return true; }
@@ -849,6 +860,21 @@ menubar:
   - menu: File
     items:
       - menu_item: Nothing
+        on: (+ 1 1)
+root:
+  - mounts: apps
+    processes: { bind: settings.processes }
+)";
+
+// SH17d-4b the shell's Apps menu, as shell.ari's: an application's item with the icon set a
+// program writes from its meta.icons ((app-info)) at icons.<k>.{src size}.
+const char *const kIconShell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+menubar:
+  - menu: Apps
+    items:
+      - menu_item: Boxed
+        icon:
+          bind: icons
         on: (+ 1 1)
 root:
   - mounts: apps
@@ -929,8 +955,8 @@ struct Shell : ::testing::Test {
     std::error_code ec;
     fs::remove_all(dir, ec);
   }
-  void start(ca::SandboxOptions o = test_options()) {
-    const fs::path shell = write_doc(dir, "shell.ari", kOwnShell);
+  void start(ca::SandboxOptions o = test_options(), const char *doc = kOwnShell) {
+    const fs::path shell = write_doc(dir, "shell.ari", doc);
     art = std::make_unique<ca::AppRuntime>(app, "ui.shell");
     art->set_backend(be);
     art->runtime().set_sandbox_options(o);
@@ -1157,6 +1183,87 @@ TEST_F(Shell, TheTerminalHostsDrawWhatItsProcessWrote) {
   }
 }
 
+// SH17d-4b `ari` shows a picture (4.12): on the terminal hosts, an application's `image:` decoded
+// in its process is drawn here, in half-block cells, as one decoded here is.
+TEST_F(Shell, TheTerminalHostsShowAPictureItsProcessDecoded) {
+  if (!ca::FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  // A sandboxed document reads no file:// URI (4.12): its picture is one of libcvc's own (cvc://),
+  // on the component search path.
+  cvc::image img(64, 64);
+  unsigned char *px = img.data();
+  for (std::size_t i = 0; i < img.size_bytes(); ++i)
+    px[i] = static_cast<unsigned char>(i % 4 == 3 ? 255 : (i % 4) * 90 + (i / 256) % 64);
+  fs::create_directories(dir / "pictures");
+  std::ofstream(dir / "pictures" / "p.png", std::ios::binary) << cvc::encode_png(img);
+  const ScopedEnv search("CVC_ARIADNE_PATH", (dir / "pictures").string().c_str());
+  for (const bool tvision : {false, true}) {
+    if (tvision && !ca::TvisionBackend::available())
+      continue;
+    SCOPED_TRACE(tvision ? "tvision" : "FTXUI");
+    cvc::app term_app;
+    std::unique_ptr<ca::FtxuiBackend> fb;
+    if (tvision) {
+      fb = std::make_unique<ca::TvisionBackend>(); // hosted: half-blocks always
+    } else {
+      ca::FtxuiBackend::Options o;
+      o.image_color = ca::FtxuiBackend::Options::ImageColor::Color;
+      fb = std::make_unique<ca::FtxuiBackend>(o);
+    }
+    const fs::path shell = write_doc(dir, "shell.ari", kOwnShell);
+    const fs::path doc = write_doc(dir, "apps/boxed.ari",
+                                   boxed_doc("Boxed") + "      - image: pic\n"
+                                                        "        src: cvc://p.png\n"
+                                                        "        size: [160, 96]\n"
+                                                        "        status: pic\n");
+    auto term = std::make_unique<ca::AppRuntime>(term_app, "ui.shell");
+    term->set_backend(*fb);
+    term->runtime().set_sandbox_options(test_options());
+    cvc::state &t = cvc::state::instance(term_app);
+    t("ui.shell.settings.processes.own").value("1");
+    term->load(shell.string());
+    t("ui.shell.apps.boxed.uri").value(doc.generic_string());
+    const auto draw = [&] {
+      std::string s = fb->render_to_string(term->runtime(), 100, 40);
+      if (tvision)
+        for (const ca::FtxuiBackend::HostedWindow &w : fb->hosted_windows())
+          for (const auto &row : fb->render_window(w.id, 60, 20)) {
+            for (const ca::TermCell &cell : row)
+              s += cell.ch;
+            s += '\n';
+          }
+      return s;
+    };
+    const auto pump = [&](auto pred) {
+      const auto end = std::chrono::steady_clock::now() + 60s;
+      while (std::chrono::steady_clock::now() < end && !pred()) {
+        draw();
+        term->drain();
+        std::this_thread::sleep_for(5ms);
+      }
+      return pred();
+    };
+    ASSERT_TRUE(pump([&] { return val(term_app, sub + ".pic") == "ready"; }))
+        << val(term_app, "ui.shell.apps.boxed.status") << ": " << val(term_app, sub + ".pic") << " "
+        << val(term_app, sub + ".pic.error");
+    const std::shared_ptr<ca::SandboxDecodeRoute> route = term->runtime().sandbox_decodes(sub);
+    ASSERT_TRUE(route);
+    EXPECT_EQ(route->stats().pictures, 1u) << "decoded in its process";
+    std::string screen;
+    std::size_t blocks = 0;
+    EXPECT_TRUE(pump([&] {
+      screen = draw();
+      blocks = 0;
+      for (std::size_t i = 0; (i = screen.find("\xe2\x96\x80", i)) != std::string::npos; i += 3)
+        ++blocks; // "▀"
+      return blocks >= 20;
+    })) << blocks
+        << " half-block cells\n"
+        << screen;
+    term.reset();
+  }
+}
+
 // SH17d its data: block is decoded in its process (sandbox_readers.h): the volume lands as a
 // volume decoded here would, under a store node of its mount's own, and the mount's memory counts
 // it. Stopped, its process decodes no more.
@@ -1243,6 +1350,49 @@ TEST_F(Shell, ItsPicturesAreDecodedInItsProcessAndCountAgainstItsMemory) {
     return std::atof(val(app, "ui.shell.ariadne.apps.boxed.budget.memory").c_str()) >=
            1000.0 * 1000 * 4;
   })) << val(app, "ui.shell.ariadne.apps.boxed.budget.memory");
+}
+
+// SH17d-4b an application's icon in the shell's Apps menu (the set a program wrote from its
+// meta.icons) is decoded in the decode-only process, before any application's process exists, and
+// drawn here.
+TEST_F(Shell, AnApplicationsIconIsDecodedInTheDecodeOnlyProcess) {
+  be.icons = true;
+  fs::create_directories(dir / "icons");
+  std::ofstream(dir / "icons" / "boxed.png", std::ios::binary)
+      << cvc::encode_png(cvc::image(64, 64));
+  start(test_options(), kIconShell);
+  cvc::state &t = cvc::state::instance(app);
+  t("ui.shell.icons.0.src").value(ca::icon_uri((dir / "icons" / "boxed.png").string(), ""));
+  t("ui.shell.icons.0.size").value("64");
+  t("ui.shell.icons.1.src").value("");
+  ASSERT_TRUE(pump_until([&] { return !be.looks["Boxed"].icon.empty(); }))
+      << "its letter '" << be.looks["Boxed"].letter << "'";
+  const std::shared_ptr<ca::SandboxDecodeOnly> d = rt().sandbox_decode_only();
+  ASSERT_TRUE(d);
+  EXPECT_EQ(d->stats().pictures, 1u);
+  EXPECT_EQ(d->started(), 1);
+  EXPECT_FALSE(process()) << "no application's process";
+  EXPECT_EQ(rt().media_cache()->stats().routed_decodes, 1);
+  EXPECT_EQ(be.published.count(be.looks["Boxed"].icon), 1u) << "drawn here";
+}
+
+// SH17d-4b with sandboxed documents run in this process (the setting off), an application's icon
+// is decoded here, as before: no decode-only process.
+TEST_F(Shell, WithProcessesOffAnApplicationsIconIsDecodedHere) {
+  be.icons = true;
+  fs::create_directories(dir / "icons");
+  std::ofstream(dir / "icons" / "boxed.png", std::ios::binary)
+      << cvc::encode_png(cvc::image(64, 64));
+  start(test_options(), kIconShell);
+  cvc::state &t = cvc::state::instance(app);
+  t("ui.shell.settings.processes.own").value("0");
+  t("ui.shell.icons.0.src").value(ca::icon_uri((dir / "icons" / "boxed.png").string(), ""));
+  t("ui.shell.icons.0.size").value("64");
+  t("ui.shell.icons.1.src").value("");
+  ASSERT_TRUE(pump_until([&] { return !be.looks["Boxed"].icon.empty(); }));
+  EXPECT_FALSE(rt().sandbox_decode_only());
+  EXPECT_EQ(rt().media_cache()->stats().routed_decodes, 0);
+  EXPECT_EQ(rt().media_cache()->stats().decodes, 1);
 }
 
 // ── The bench point sh17.roundtrip (CVC_SH17_BENCH=1): run locally, recorded in the PR ──
