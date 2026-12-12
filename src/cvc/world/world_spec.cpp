@@ -243,26 +243,28 @@ int preset_index(const std::string &n) {
   return -1;
 }
 
-std::string params_json(const generated_world_params &p) {
-  return jobj(
-      {{"amp_m", decimal(to_millionths(p.amp_m, "amp_m"))},
-       {"buildings", std::to_string(p.buildings)},
-       {"cell_m", decimal(to_millionths(p.cell_m, "cell_m"))},
-       {"city", jstr(p.city)},
-       {"edge", jstr(world_edge_name(p.edge))},
-       {"half_m", decimal(to_millionths(p.half_m, "half_m"))},
-       {"max_terrain_n", std::to_string(p.max_terrain_n)},
-       {"ontology", jstr(world_ontology_name(p.ontology))},
-       {"preset", jstr(world_preset_name(p.preset))},
-       {"raster_n", std::to_string(p.raster_n)},
-       {"rocks", std::to_string(p.rocks)},
-       {"terrain", jstr(p.terrain)},
-       {"theme", jstr(p.theme)},
-       {"tree_gen", std::to_string(p.tree_gen)},
-       {"trees", std::to_string(p.trees)},
-       {"water_level_m", decimal(to_millionths(p.water_level_m, "water_level_m"))},
-       {"waterline_sliver_m", decimal(to_millionths(p.waterline_sliver_m, "waterline_sliver_m"))}});
+std::map<std::string, std::string> params_map(const generated_world_params &p) {
+  return {
+      {"amp_m", decimal(to_millionths(p.amp_m, "amp_m"))},
+      {"buildings", std::to_string(p.buildings)},
+      {"cell_m", decimal(to_millionths(p.cell_m, "cell_m"))},
+      {"city", jstr(p.city)},
+      {"edge", jstr(world_edge_name(p.edge))},
+      {"half_m", decimal(to_millionths(p.half_m, "half_m"))},
+      {"max_terrain_n", std::to_string(p.max_terrain_n)},
+      {"ontology", jstr(world_ontology_name(p.ontology))},
+      {"preset", jstr(world_preset_name(p.preset))},
+      {"raster_n", std::to_string(p.raster_n)},
+      {"rocks", std::to_string(p.rocks)},
+      {"terrain", jstr(p.terrain)},
+      {"theme", jstr(p.theme)},
+      {"tree_gen", std::to_string(p.tree_gen)},
+      {"trees", std::to_string(p.trees)},
+      {"water_level_m", decimal(to_millionths(p.water_level_m, "water_level_m"))},
+      {"waterline_sliver_m", decimal(to_millionths(p.waterline_sliver_m, "waterline_sliver_m"))}};
 }
+
+std::string params_json(const generated_world_params &p) { return jobj(params_map(p)); }
 
 std::string spec_json(const world_spec &s, bool hints) {
   std::map<std::string, std::string> inputs;
@@ -424,6 +426,10 @@ generated_world_params world_params_of(const world_spec &s) { return s.params; }
 
 std::string world_spec_canonical(const world_spec &s) { return spec_json(s, false); }
 std::string world_spec_json(const world_spec &s) { return spec_json(s, true); }
+
+std::map<std::string, std::string> world_spec_params(const world_spec &s) {
+  return params_map(s.params);
+}
 
 world_spec world_spec_from_json(const std::string &text) {
   ptree root;

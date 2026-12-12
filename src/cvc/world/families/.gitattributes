@@ -1,0 +1,2 @@
+# The shared families are compiled in byte for byte: no line-ending conversion on any checkout.
+*.json -text
