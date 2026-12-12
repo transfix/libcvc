@@ -70,6 +70,7 @@ struct group {
   // insertion code, and its name (its first atom's)
   int model = 0;
   char chain = ' ';
+  std::string chain_name; // the chain's whole name when longer than `chain` (atom::chain_name)
   bool nucleic = false;
   structure_kind structure = structure_kind::none;
   int record = -1; // a helix, sheet or turn: its (first) record, an index into structures

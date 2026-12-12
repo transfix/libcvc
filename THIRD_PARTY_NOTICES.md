@@ -1395,6 +1395,9 @@ https://creativecommons.org/publicdomain/zero/1.0/. The repository asks that the
 - `tools/volrover-goldens/inputs/secondary/1grl.pts` -- the isosurface of its blur map, and
   `src/cvc/tests/data/volrover-goldens/secondary/1grl.*`, what the legacy SecondaryStructures
   found on it, for the port's parity test.
+- `src/cvc/tests/data/mmcif/1grl_a.cif` and `1grl_a.pdb` -- chain A of the entry as the RCSB
+  serves it now, in PDBx/mmCIF and PDB format (the other six chains' atoms cut from both), for the
+  mmCIF reader's A/B against the PDB reader.
 
 Source: the Protein Data Bank, https://www.rcsb.org/structure/1GRL. Described in Braig K,
 Otwinowski Z, Hegde R, Boisvert DC, Joachimiak A, Horwich AL, Sigler PB (1994), "The crystal
@@ -1437,6 +1440,30 @@ analysis of Poisson-Boltzmann electrostatics calculations", Nucleic Acids Resear
 License: the PDB archive's files are free of copyright restrictions, under CC0 1.0 Universal
 (public domain dedication), https://creativecommons.org/publicdomain/zero/1.0/. The wwPDB asks
 that users cite the structure's authors.
+
+## PDB entries 1BNA, 1EJG, 3PTB and 9DYZ
+
+`src/cvc/tests/data/mmcif/` -- these Protein Data Bank entries as the RCSB serves them, in
+PDBx/mmCIF and PDB format (9DYZ, which the archive publishes only as mmCIF, in mmCIF alone), for the
+mmCIF reader's tests (`src/cvc/tests/data/mmcif/README.md`). Described in:
+
+- 1BNA (https://www.rcsb.org/structure/1BNA): Drew HR, Wing RM, Takano T, Broka C, Tanaka S,
+  Itakura K, Dickerson RE (1981), "Structure of a B-DNA dodecamer: conformation and dynamics",
+  Proc. Natl. Acad. Sci. USA 78: 2179-2183.
+- 1EJG (https://www.rcsb.org/structure/1EJG): Jelsch C, Teeter MM, Lamzin V, Pichon-Pesme V,
+  Blessing RH, Lecomte C (2000), "Accurate protein crystallography at ultra-high resolution:
+  valence electron distribution in crambin", Proc. Natl. Acad. Sci. USA 97: 3171-3176.
+- 3PTB (https://www.rcsb.org/structure/3PTB): Marquart M, Walter J, Deisenhofer J, Bode W,
+  Huber R (1983), "The geometry of the reactive site and of the peptide groups in trypsin,
+  trypsinogen and its complexes with inhibitors", Acta Crystallogr. B 39: 480.
+- 9DYZ (https://www.rcsb.org/structure/9DYZ): Hazari A, Sawaya MR, Lee H, Sajimon M, Kim H,
+  Goddard WA III, Eisenberg D, Raskatov JA (2025), "Formation of rippled beta-sheets from mixed
+  chirality linear and cyclic peptides -- new structural motifs based on the Pauling-Corey rippled
+  beta-sheet", Chem. Sci. 16: 5907-5917.
+
+License: the PDB archive's files are free of copyright restrictions, under CC0 1.0 Universal
+(public domain dedication), https://creativecommons.org/publicdomain/zero/1.0/. The wwPDB asks
+that users cite the structures' authors.
 
 ## CMake modules (build scripts only)
 

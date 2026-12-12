@@ -41,8 +41,10 @@ struct residue_key {
   char chain = ' ';
   int seq = 0;
   char insertion = ' ';
+  std::string chain_name; // the chain's whole name when longer than `chain` (molecule.h)
   bool operator==(const residue_key &o) const {
-    return chain == o.chain && seq == o.seq && insertion == o.insertion;
+    return chain == o.chain && seq == o.seq && insertion == o.insertion &&
+           chain_name == o.chain_name;
   }
 };
 
@@ -71,6 +73,11 @@ const char *kind_name(group::structure_kind k) {
 
 char show(char c) { return c == ' ' || c == '\0' ? '_' : c; }
 
+// A group's chain as a label shows it: its whole name, else its character.
+std::string show_chain(const group &g) {
+  return g.chain_name.empty() ? std::string(1, show(g.chain)) : g.chain_name;
+}
+
 } // namespace
 
 struct group_tree_stepper::impl {
@@ -91,6 +98,7 @@ struct group_tree_stepper::impl {
   std::size_t model = 0, chain = 0, residue = 0;
   bool have_chain = false, have_residue = false;
   char chain_id = ' ';
+  std::string chain_long; // its whole name when longer than `chain_id` (atom::chain_name)
   int seq = 0;
   char insertion = ' ';
   bool first_model = true;
@@ -111,13 +119,13 @@ struct group_tree_stepper::impl {
       } else if (s.strand == 1 || sheets.empty()) {
         sheet_group g;
         g.record = r;
-        g.start = {s.chain, s.start_seq, s.start_insertion};
-        g.end = {s.chain, s.end_seq, s.end_insertion};
+        g.start = {s.chain, s.start_seq, s.start_insertion, s.chain_name};
+        g.end = {s.chain, s.end_seq, s.end_insertion, s.chain_name};
         g.strands.push_back({s.start_seq, s.end_seq});
         sheets.push_back(g);
       } else {
         sheets.back().strands.push_back({s.start_seq, s.end_seq});
-        sheets.back().end = {s.chain, s.end_seq, s.end_insertion};
+        sheets.back().end = {s.chain, s.end_seq, s.end_insertion, s.chain_name};
       }
     }
   }
@@ -136,6 +144,7 @@ struct group_tree_stepper::impl {
     g.record = record;
     g.model = model_value;
     g.chain = chain_id;
+    g.chain_name = chain_long;
     return add(std::move(g), chain);
   }
 
@@ -155,7 +164,7 @@ struct group_tree_stepper::impl {
     } else if (first_model) {
       if (helix_next < helices.size()) {
         const secondary_structure &h = rec(helices[helix_next]);
-        if (residue_key{h.chain, h.start_seq, h.start_insertion} == key) {
+        if (residue_key{h.chain, h.start_seq, h.start_insertion, h.chain_name} == key) {
           current =
               static_cast<long>(new_structure(group::structure_kind::helix, helices[helix_next]));
           ++helix_next;
@@ -163,7 +172,7 @@ struct group_tree_stepper::impl {
       }
       if (turn_next < turns.size()) {
         const secondary_structure &t = rec(turns[turn_next]);
-        if (residue_key{t.chain, t.start_seq, t.start_insertion} == key) {
+        if (residue_key{t.chain, t.start_seq, t.start_insertion, t.chain_name} == key) {
           current = static_cast<long>(new_structure(group::structure_kind::turn, turns[turn_next]));
           ++turn_next;
         }
@@ -172,14 +181,16 @@ struct group_tree_stepper::impl {
       bool in_helix = false;
       for (int h : helices) {
         const secondary_structure &s = rec(h);
-        if (s.chain == key.chain && s.start_seq <= key.seq && s.end_seq >= key.seq)
+        if (s.chain == key.chain && s.chain_name == key.chain_name && s.start_seq <= key.seq &&
+            s.end_seq >= key.seq)
           in_helix = true;
       }
       if (!in_helix)
         for (std::size_t i = 0; i < sheets.size() && !in_sheet; ++i) {
           sheet_group &sg = sheets[i];
           for (const auto &[from, to] : sg.strands)
-            if (key.seq >= from && key.seq <= to && sg.start.chain == key.chain)
+            if (key.seq >= from && key.seq <= to && sg.start.chain == key.chain &&
+                sg.start.chain_name == key.chain_name)
               in_sheet = true;
           if (!in_sheet)
             continue;
@@ -210,6 +221,7 @@ struct group_tree_stepper::impl {
     g.type = group::kind::residue;
     g.model = model_value;
     g.chain = key.chain;
+    g.chain_name = key.chain_name;
     g.residue_seq = key.seq;
     g.insertion = key.insertion;
     residue = add(std::move(g), static_cast<std::size_t>(current));
@@ -221,7 +233,7 @@ struct group_tree_stepper::impl {
         end = sheets[static_cast<std::size_t>(current_sheet)].end;
       } else {
         const secondary_structure &s = rec(out.groups[static_cast<std::size_t>(current)].record);
-        end = {s.chain, s.end_seq, s.end_insertion};
+        end = {s.chain, s.end_seq, s.end_insertion, s.chain_name};
       }
       if (end == key) {
         current = -1;
@@ -249,13 +261,15 @@ struct group_tree_stepper::impl {
       have_chain = have_residue = false;
       current = current_sheet = -1;
     }
-    bool new_chain = !have_chain || a.chain != chain_id;
+    bool new_chain = !have_chain || a.chain != chain_id || a.chain_name != chain_long;
     if (new_chain) {
       chain_id = a.chain;
+      chain_long = a.chain_name;
       group g;
       g.type = group::kind::chain;
       g.model = model_value;
       g.chain = a.chain;
+      g.chain_name = a.chain_name;
       g.nucleic = is_nucleotide(a.residue);
       chain = add(std::move(g), model);
       have_chain = true;
@@ -265,7 +279,7 @@ struct group_tree_stepper::impl {
     if (!have_residue || a.residue_seq != seq || a.insertion != insertion) {
       seq = a.residue_seq;
       insertion = a.insertion;
-      place_residue({a.chain, a.residue_seq, a.insertion});
+      place_residue({a.chain, a.residue_seq, a.insertion, a.chain_name});
       out.groups[residue].residue = a.residue;
     }
     out.groups[residue].atoms.push_back(i);
@@ -373,14 +387,14 @@ std::string describe(const group_tree &t) {
       std::snprintf(b, sizeof b, "model %zu", grp.children.size());
       break;
     case group::kind::chain:
-      std::snprintf(b, sizeof b, "chain %c %s %zu", show(grp.chain),
+      std::snprintf(b, sizeof b, "chain %s %s %zu", show_chain(grp).c_str(),
                     grp.nucleic ? "nucleic" : "protein", grp.children.size());
       break;
     case group::kind::structure:
       std::snprintf(b, sizeof b, "%s %zu", kind_name(grp.structure), grp.children.size());
       break;
     case group::kind::residue:
-      std::snprintf(b, sizeof b, "residue %c %d %c %zu", show(grp.chain), grp.residue_seq,
+      std::snprintf(b, sizeof b, "residue %s %d %c %zu", show_chain(grp).c_str(), grp.residue_seq,
                     show(grp.insertion), grp.atoms.size());
       break;
     }

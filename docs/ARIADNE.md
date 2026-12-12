@@ -3479,7 +3479,7 @@ down), centres it in x and y, sits it on z = 0 and scales its largest extent to 
 | `request` | `smooth`, `decimate`, `repair`, `orient`, `curvature`, `reset`, `load`, `reload`, `skeleton`, `pocket_tunnel`, `secondary_structures`, `curation`, `super_secondary`, `stop` (§5.5); several separated by spaces run in order, as in `load smooth` or `decimate skeleton` | — |
 | `busy`, `status`, `stats.vertices`, `stats.faces` | published | — |
 | `stats.work_ms` | published: the wall time of the last run of commands, from the first to idle | — |
-| `source.file` | the mesh `load` reads: a path or URI, a relative path resolved against the document's directory (`stanford.bunny` is built in). A molecule file (`.pdb`, `.ent`, `.pqr`, `.xyzr`; `cvc::mol`) is read as atoms, and its surface is the isosurface of its blur map, as the next row says | `source: { file }` |
+| `source.file` | the mesh `load` reads: a path or URI, a relative path resolved against the document's directory (`stanford.bunny` is built in). A molecule file (`.pdb`, `.ent`, `.cif`, `.mmcif`, `.pqr`, `.xyzr`; `cvc::mol`) is read as atoms, and its surface is the isosurface of its blur map, as the next row says | `source: { file }` |
 | `source.blobbiness`, `source.resolution`, `source.isovalue`, `source.hydrogens` | a molecule file's surface: its atoms blurred (`cvc::mol::blur`, TexMol's GOABlur: each atom adds exp(B (r²/R² − 1)), B the blobbiness, negative) on a grid of this spacing in Å, then the isosurface at `isovalue`; hydrogens left out unless `source.hydrogens`. The defaults (−2.3442, 1, 1) are TexMol's, a surface near the atoms' van der Waals spheres; a blobbiness nearer 0 and a higher isovalue give a low-resolution map's surface, where a helix reads as a rod (the skeleton lab uses −0.2, 2 Å, 10) | `blobbiness`, `resolution`, `isovalue`, `hydrogens` |
 | `source.up`, `source.flip`, `source.height` | the `fit:` `load` applies: up axis `x`/`y`/`z`, upside down, height (0 = no fit) | `fit:` |
 | `smooth.method` | `cotan` (implicit) / `uniform` / `taubin` | `smooth_method` |
@@ -3976,7 +3976,7 @@ and the `contour_tiler` golden).
 
 ```yaml
 data:
-  grl: ../data/molecules/1grl.pdb    # decoded as: molecule (the default for .pdb, .pqr, .xyzr)
+  grl: ../data/molecules/1grl.pdb    # decoded as: molecule (the default for a molecule file)
 scene:
   nodes:
     - node: protein
@@ -4016,8 +4016,8 @@ scene:
 - **Programs** ([`molecule_intrinsics.h`](../inc/cvc/mol/molecule_intrinsics.h), installed by
   `register_cvcgl_extensions`): `(mol.info m)` a dict of what the molecule holds (`id`, `title`,
   `atoms`, `models`, `chains`, `residues`, `helices`, `sheets`, `turns`, `hetero`, `bounds`);
-  `(mol.torsions m)` a dict a residue (`chain`, `seq`, `insertion`, `residue`, `kind`, and its
-  angles in radians, nil where undefined); `(mol.blur m [params])` its density, a volume to
+  `(mol.torsions m)` a dict a residue (`chain`, an mmCIF chain's whole name; `seq`, `insertion`,
+  `residue`, `kind`, and its angles in radians, nil where undefined); `(mol.blur m [params])` its density, a volume to
   `data-put` (`function`: `electron_density`, `atom_hydrophobicity`, `residue_hydrophobicity` or
   `charge`; `box`); `(mol.colored-blur m params)` the density with `red`, `green` and `blue`
   volumes, each point the colour of the atom giving it the most (`color_by`: a colour scheme);
@@ -5510,7 +5510,7 @@ for an archive or a directory, and otherwise one picked by the file's extension:
 | `point_classes` | `classes`: a `cvc::point_classes` from a `.vgr` (VolumeGridRover's point classes; the default for `.vgr`), its point count as the value |
 | `volume_grid_session` | `session`: a `cvc::volume_grid_session` from a session's JSON (`as:` names it: `.json` alone is `json`) |
 | `contours` | `contours`: a `cvc::contour_stack` from any contour format the app reads (the default for `.ser`, `.contour` and `.cvcc`), its polygon count as the value; a Reconstruct series' section files come from its archive or the page's preload |
-| `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pdb1`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read (TexMol's `.pts` too), with the readers' defaults; its atom count as the value. A file with no atoms fails the load |
+| `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read (TexMol's `.pts` too), with the readers' defaults; its atom count as the value. A `.cif` or `.mmcif` is PDBx/mmCIF, the only format of the PDB's largest entries: its first data block's `_atom_site` by the author's names and numbers, as a PDB file gives them, the helices and strands of `_struct_conf` and `_struct_sheet_range`, and an author chain longer than one character by its whole name (`chain_name`) beside a one-character stand-in. A file with no atoms fails the load |
 | `f2d` | `f2d`: a `cvc::mol::f2d_molecule` ([`f2d_io.h`](../inc/cvc/mol/f2d_io.h)), F2Dock's input records and their kinds, from a `.f2d` (the default for it) or any format the app's F2D handlers read; its record count as the value. A file with no records fails the load |
 | `f2d_points` | `points`: a `cvc::mol::f2d_points` from TexMol's points file (SkinGenerator's `.xyz`; `as:` names it, since `.xyz` alone is `bytes`), its point count as the value |
 
@@ -5541,7 +5541,7 @@ when it registers their schema (§14.5).
 | `point_classes` | `cvc::point_classes` as a `.vgr` |
 | `volume_grid_session` | a `cvc::volume_grid_session` as its JSON |
 | `contours` | a `cvc::contour_stack` in a one-file format, by FILE's extension: `.cvcc`, `.contour` or `.pcd` (a `.ser` or `.config` writes files beside it, and is refused) |
-| `molecule` | a `cvc::mol::molecule` by FILE's extension: `.pdb` (or `.ent`, `.pdb1`), `.pqr`, `.xyzr` or TexMol's `.pts` |
+| `molecule` | a `cvc::mol::molecule` by FILE's extension: `.pdb` (or `.ent`, `.pdb1`), `.pqr`, `.xyzr` or TexMol's `.pts` (mmCIF is read, not written) |
 | `f2d` | a `cvc::mol::f2d_molecule` as F2Dock's `.f2d`, as TexMol's F2DGenerator wrote it |
 | `f2d_points` | a `cvc::mol::f2d_points` as TexMol's points file |
 

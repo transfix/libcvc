@@ -201,6 +201,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/geometry/contours.h
   ../../inc/cvc/geometry/contour_intrinsics.h
   ../../inc/cvc/mol/blur.h
+  ../../inc/cvc/mol/cif.h
   ../../inc/cvc/mol/groups.h
   ../../inc/cvc/mol/molecule.h
   ../../inc/cvc/mol/molecule_intrinsics.h
@@ -410,6 +411,7 @@ set(SOURCE_FILES
   geometry/contour_intrinsics.cpp
   utility/xml_lite.cpp
   mol/blur.cpp
+  mol/cif.cpp
   mol/f2d.cpp
   mol/f2d_io.cpp
   mol/groups.cpp

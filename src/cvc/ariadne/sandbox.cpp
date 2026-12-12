@@ -91,6 +91,8 @@ constexpr SandboxFormat kFormats[] = {
     {".vgr", "VolumeGridRover point classes", {"point_classes", ""}},
     {".json", "JSON", {"json", "heightfield", ""}},
     {".pdb", "a PDB molecule", {"bytes", ""}},
+    {".cif", "a PDBx/mmCIF molecule", {"bytes", ""}},
+    {".mmcif", "a PDBx/mmCIF molecule", {"bytes", ""}},
     {".mp4", "an MP4 video", {"bytes", ""}},
 };
 

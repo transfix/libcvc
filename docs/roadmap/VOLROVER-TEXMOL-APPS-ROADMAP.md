@@ -694,6 +694,7 @@ no meaning without Qt (its two scripts are rewritten against the document, as cy
   secondary-structure ribbons and molecular surfaces, as cvcGL node types in libcvc (cyconv's D10
   recommended libcvc; §1 rule 3 makes it necessary).
 - **Its file formats:** molecules (`.pdb`, `.pqr`, `.xyz`, `.xyzr`; `.pdb1` and `.pts` in M0 part 2;
+  `.cif` and `.mmcif`, PDBx/mmCIF, read only, since the PDB's largest entries come only in it;
   `.goa` if T0 keeps it), surfaces (libcvc's geometry formats), volumes (libcvc's, plus `.dx` from
   T6). `.c2c` stays behind (the TexMol plan's §2.4).
 

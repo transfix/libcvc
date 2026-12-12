@@ -585,8 +585,8 @@ jobs:
             # shellcheck disable=SC2086
             if ! git diff --name-only "$base" HEAD -- src/cvc/core inc/cvc/core src/cvc/state \
                    inc/cvc/state src/cvc/volume inc/cvc/volume src/cvc/geometry inc/cvc/geometry \
-                   src/cvc/ariadne inc/cvc/ariadne src/cvc/utility src/cvc/tests/port_tests.cmake \
-                   $sources \
+                   src/cvc/ariadne inc/cvc/ariadne src/cvc/utility src/cvc/mol inc/cvc/mol \
+                   src/cvc/tests/port_tests.cmake $sources \
                    src/cvc/tests/resumable_harness.h \
                    tools/volrover-goldens/inputs src/cvc/tests/data/volrover-goldens \
                    src/cvc/tests/data CMakeLists.txt src/cvc/CMakeLists.txt CMake \
@@ -3193,7 +3193,7 @@ jobs:
         secondary_structures_intrinsics_test surface_curation_test surface_curation_intrinsics_test
         super_secondary_test super_secondary_intrinsics_test
         tiler_test molecule_view_test molecule_groups_test ses_test molecular_surface_test skin_test
-        f2d_test
+        f2d_test mmcif_test
         tiler_legacy_test tiler_intrinsics_test segmentation_test segmentation_intrinsics_test
         gradient_vector_diffusion_test critical_points_test seed_generators_test
         volume_grid_test class_surfaces_test volume_grid_segment_test volume_grid_contours_test
