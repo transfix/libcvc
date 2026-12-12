@@ -444,9 +444,9 @@ token and what to show.
   other clients in the chat/call", can "adjust their own encoding data rates shaped against their
   connectivity" ("yes, send the rate adaptation question to the spec writer"). They can:
   - **CR3b, the sender adapts** (after CR3). It sets the Opus bitrate (16 to 48 kbit/s, with Opus
-    FEC on while there is loss) and the camera's size, frame rate and JPEG quality. It works from its
-    own uplink (`link_reports`, the media it has queued, write stalls), from the members' `net.*` in
-    the call room, and from the receivers' reports.
+    FEC on while there is loss) and the camera's size, frame rate and JPEG quality. It works from
+    its own uplink (`link_reports`, the media it has queued, write stalls), from the members'
+    `net.*` in the call room, and from the receivers' reports.
   - **The receivers' reports.** Each member writes `call.rx.<pid>` = `{loss, late, underruns}`,
     what it sees of PID's media, at most once a second. The short list of keys a member writes
     (§2.4) gains it. It is metadata about the call's own quality, which the relay and the other
