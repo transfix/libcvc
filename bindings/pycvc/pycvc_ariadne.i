@@ -512,6 +512,50 @@ public:
     put(d, "id", ia);
     return d;
   }
+  // OW7j (c): a leg of nav_stats for entity `id`, armed on its navigator as
+  // pycvc.nav_sim_world_begin_nav_stats arms a world's (the same arguments): from where the
+  // navigator's vehicles stand to their goals now. Every entity on that navigator starts a leg
+  // with it; a collision group's entities have a navigator of their own. False when refused (why()
+  // says why: no such entity, or one on no navigator: a `pose` entity, or one not placed). The leg
+  // ends when the navigator is made again (a new grid or tick, a restart).
+  bool begin_nav_stats(unsigned long long id, double speed_eps_mps = 0.10,
+                       double turn_event_rad = 0.20, double clear_safety_m = 2.0,
+                       double contact_r = 0.0, double time_budget_s = 0.0,
+                       double eta_multiple = 0.0, double speed_ref_mps = 0.0,
+                       double fuel_budget = 0.0, const std::string &scene_id = "",
+                       unsigned seed = 0, const std::string &checkpoint = "") {
+    const auto held = hold();
+    why_.clear();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    if (!v) {
+      why_ = "no world with vehicles";
+      return false;
+    }
+    cvc::nav::nav_stats_params p;
+    p.speed_eps_mps = speed_eps_mps;
+    p.turn_event_rad = turn_event_rad;
+    p.clear_safety_m = clear_safety_m;
+    p.min_gap_m = contact_r;
+    cvc::nav::budget_policy b;
+    b.time_budget_s = time_budget_s;
+    b.eta_multiple = eta_multiple;
+    b.speed_ref_mps = speed_ref_mps;
+    b.fuel_budget = fuel_budget;
+    return v->begin_nav_stats(id, p, b, scene_id, seed, checkpoint, &why_);
+  }
+  // OW7j (c): entity `id`'s leg so far as a JSON string, as pycvc.nav_sim_world_nav_stats gives a
+  // world's (json.loads it): the episode's totals are its navigator's, and "per_vehicle" holds the
+  // entity's own record alone. None while its navigator is not armed, or for an id that is not an
+  // entity.
+  PyObject *nav_stats(unsigned long long id) const {
+    const auto held = hold();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    cvc::nav::episode_nav_stats ep;
+    if (!v || !v->nav_stats(id, ep))
+      Py_RETURN_NONE;
+    const std::string j = ep.to_json();
+    return PyUnicode_FromStringAndSize(j.data(), static_cast<Py_ssize_t>(j.size()));
+  }
   // OW7i: ranges along `count` rays from each placed entity's chassis's centre, as
   // pycvc.WorldGym's observation casts them: the distance (m) to the first blocked sample of the
   // world's grid, up to `range` m. A full turn (`fov` >= 2 pi) puts them at -pi + 2 pi k / count
@@ -1094,6 +1138,7 @@ host_function make_host_function(const std::string &name, PyObject *fn, bool is_
 %feature("kwargs") WorldEntities::set_poses;
 %feature("kwargs") WorldEntities::set_policy;
 %feature("kwargs") WorldEntities::rays;
+%feature("kwargs") WorldEntities::begin_nav_stats;
 %feature("kwargs") WorldEntities::set_nav_keys;
 // The recorder WorldEntities.record() is given lives as long as the WorldEntities that records.
 %pythonappend WorldEntities::record %{
@@ -1133,6 +1178,13 @@ public:
   bool set_nav_keys(bool on, const std::string &prefix = "");
   PyObject *belief(const std::string &plant) const;
   PyObject *drive_telemetry() const;
+  bool begin_nav_stats(unsigned long long id, double speed_eps_mps = 0.10,
+                       double turn_event_rad = 0.20, double clear_safety_m = 2.0,
+                       double contact_r = 0.0, double time_budget_s = 0.0,
+                       double eta_multiple = 0.0, double speed_ref_mps = 0.0,
+                       double fuel_budget = 0.0, const std::string &scene_id = "",
+                       unsigned seed = 0, const std::string &checkpoint = "");
+  PyObject *nav_stats(unsigned long long id) const;
   PyObject *rays(int count = 16, double range = 60.0, double fov = 6.283185307179586,
                  PyObject *ids = nullptr) const;
   PyObject *grid() const;

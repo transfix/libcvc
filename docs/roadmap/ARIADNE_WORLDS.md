@@ -2213,7 +2213,7 @@ the rest.
 | OW7g | **Built** (2026-12-05). **`scenes:` worlds in holons of their own.** One holon (and, threaded, one worker and lock) per world, restart per scene. | M | OW7e |
 | OW7h | **Built** (2026-12-04). **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
 | OW7i | **Built** (2026-12-07, in three parts: (a) a policy, telemetry and rays per entity; (b) collision groups; (c) an archetype's navigator settings). **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
-| OW7j | **In progress** (2026-12-06, in parts: (a) record and replay, built; (b) restore and keyframed seek, built; (c) what the run logs read per entity). **Record and replay on the holon world.** Input traces, a state hash, restore and seek, in place of sim_world's `nav_trace_*`. The scrub page's cached run logs come from `Cars`, so they are made again; their 82-logs-identical check does not carry over. | L | OW7h |
+| OW7j | **Built** (2026-12-10, in parts: (a) record and replay; (b) restore and keyframed seek; (c) what the run logs read per entity). **Record and replay on the holon world.** Input traces, a state hash, restore and seek, in place of sim_world's `nav_trace_*`. The scrub page's cached run logs come from `Cars`, so they are made again; their 82-logs-identical check does not carry over. | L | OW7h |
 | OW7k | **In progress** (2026-12-10, in parts: (a) the template's cars on its document's own world; (b) nav_lab off `Cars`; (c) `Cars` and its world deleted). **cars.py's own world retired.** CoPH over entities; `Cars`, `World`'s physics role, the world builders (`make_world`, `world_from_data`, `world_from_generated`, `flat_world`, `_rasterize`) and its own drawing deleted. `CarsState`, `CarsLog`, the rasters and the panels stay. | M | OW7i, OW7j |
 | ports | **The demos on it** (outside libcvc). GRL-SNAM: vehicle archetypes in live, fleet and scrub; `HostCars` for `Cars`; the torch squad as pose entities; `SimPacer` and the frame-locked ticks gone; traces on the world's. grl-snam-dbg: the convoy in `arisrvx`'s own holon through `WorldEntities`, its comm force as a force. | L | OW7k |
 
@@ -2507,6 +2507,43 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
 
   Not yet: keyframes written to a file (they live in memory), and a world whose water, wind or
   weather steps on its own.
+
+- **As built (OW7j (c), what the run logs read per entity; 2026-12-10).** A survey of GRL-SNAM
+  main (c20e9e4) found what `live`'s `tick_arms` takes from each arm's world each tick for its run
+  log (`ArmsRun.record`): the pose, speed, goal and size, the drive telemetry, from which the
+  ledger's books are computed in Python, and the `nav_stats` collector's JSON, which `begin_stats`
+  arms at each leg and which holds the Stats row and the plant ledger. Entities had all but the
+  last: `list()` gives the pose, speed, goal and body, and OW7i (a) the drive telemetry.
+  - **A leg of nav_stats per entity.** `WorldVehicles::begin_nav_stats(id, params, budget,
+    scene_id, seed, checkpoint)` arms the collector on the entity's navigator as
+    `sim_world::begin_nav_stats` arms a world's, from where its vehicles stand to their goals.
+    Every entity on that navigator starts a leg with it; a training arm, in a collision group of
+    its own, has a navigator of its own, so its leg is its own, as with an arm's world today.
+    `nav_stats(id)` is the leg so far: the episode's totals are the navigator's, and
+    `per_vehicle` holds the entity's own record alone, which is what `tick_arms` reads. Refused,
+    saying why, for no such entity or one on no navigator (a `pose` entity, or one not placed);
+    an entity on a plant is its navigator's agent whatever drives it. The leg ends when the
+    navigator is made again (a new grid or tick, a restart, its fleet's sense or belief
+    changed). While a navigator is armed the vehicles can't be saved (OW7j (b)'s
+    `save_state` throws).
+  - **Python.** `WorldEntities.begin_nav_stats(id, speed_eps_mps=, turn_event_rad=,
+    clear_safety_m=, contact_r=, time_budget_s=, eta_multiple=, speed_ref_mps=, fuel_budget=,
+    scene_id=, seed=, checkpoint=)`, as `nav_sim_world_begin_nav_stats`; `nav_stats(id)` the JSON
+    string, as `nav_sim_world_nav_stats` gives a world's.
+  - **Tests.** `AriadneWorldVehicles.AnEntityKeepsALegOfNavStatsOnItsNavigator`:
+    - two arms (a kinematic and a Jolt Humvee in collision groups of their own) each keep a leg
+      under its own checkpoint, and a's path is the length of its poses' track;
+    - two entities sharing a navigator share one leg, each with its own record;
+    - a new leg on one arm leaves the other's running;
+    - an unknown entity and a posed one are refused;
+    - armed, the vehicles can't be saved, and a restart ends the legs.
+
+    `test_pycvc_world_entities`: the same calls from Python, and the JSON read as `tick_arms`
+    reads it.
+
+  Not yet: the wall time per arm (`tick_arms` times each arm's world; the arms in one world step
+  together), and a leg's arming as a world trace's event (a replay steps the world the same but
+  keeps no nav_stats).
 
 - **As built (OW7k (a), the template's cars on its document's own world; 2026-12-10).** A survey of
   cars.py found what `Cars`' callers use that `HostCars` lacked: starts, goals and a policy; a

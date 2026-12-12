@@ -4689,6 +4689,47 @@ bool WorldVehicles::drive_telemetry(std::uint64_t id, cvc::nav::drive_telemetry 
   return false;
 }
 
+bool WorldVehicles::begin_nav_stats(std::uint64_t id, const cvc::nav::nav_stats_params &p,
+                                    const cvc::nav::budget_policy &b, const std::string &scene_id,
+                                    unsigned seed, const std::string &checkpoint,
+                                    std::string *why) {
+  const auto fail = [&](std::string w) {
+    if (why)
+      *why = std::move(w);
+    return false;
+  };
+  impl &d = *_impl;
+  const impl::entity *e = nullptr;
+  for (const impl::entity &x : d.ents)
+    if (x.id == id)
+      e = &x;
+  if (!e)
+    return fail("no entity " + std::to_string(id));
+  impl::fleet *f = d.fleet_of(*e);
+  if (!f || d.index(*e) < 0)
+    return fail("entity " + std::to_string(id) + " has no navigator (" +
+                (e->posed ? "a `pose` entity" : "not placed") + ")");
+  f->sim->begin_nav_stats(p, b, scene_id, seed, checkpoint);
+  return true;
+}
+
+bool WorldVehicles::nav_stats(std::uint64_t id, cvc::nav::episode_nav_stats &out) const {
+  const impl &d = *_impl;
+  for (const impl::entity &e : d.ents)
+    if (e.id == id) {
+      const impl::fleet *f = d.fleet_of(e);
+      const int i = d.index(e);
+      if (!f || i < 0 || !f->sim->nav_stats_armed())
+        return false;
+      out = f->sim->nav_stats();
+      // per_vehicle lists the navigator's agents by index, then any that left
+      cvc::nav::veh_nav_stats own = out.per_vehicle.at(static_cast<std::size_t>(i));
+      out.per_vehicle.assign(1, std::move(own));
+      return true;
+    }
+  return false;
+}
+
 float grid_ray_range(const nav::world_grid &g, double x, double y, double angle, double range) {
   const double step = std::max(0.05, 0.5 * g.cell());
   const double dx = std::cos(angle), dy = std::sin(angle);
