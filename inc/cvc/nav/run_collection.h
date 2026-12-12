@@ -96,7 +96,9 @@ struct run_metric {
 class run_collection {
 public:
   // Open indexes, run logs, training histories and directories. A directory reads its
-  // index.jsonl when it has one, and is otherwise indexed in memory (index_directory). Throws
+  // index.jsonl when it has one; else every index beneath it (index.jsonl or *.runs.jsonl, each
+  // relative to its own directory: a campaign's cells side by side); else it is indexed in memory
+  // from its run logs and histories (index_directory). Throws
   // std::runtime_error for a path that does not exist, or an index that is not cvc.nav.runs/1.
   static run_collection open(const std::vector<std::string> &paths);
 

@@ -755,10 +755,26 @@ run_collection run_collection::open(const std::vector<std::string> &paths) {
       throw std::runtime_error("run_collection: no such file or directory: " + p);
     if (fs::is_directory(path)) {
       const fs::path idx = path / "index.jsonl";
-      if (fs::exists(idx))
+      if (fs::exists(idx)) {
         c.add_index(read_text(idx.string()), path.string(), idx.string());
-      else
+        continue;
+      }
+      // No index of its own: every index beneath it (a campaign's cells, each indexed in its own
+      // directory), each read relative to its own directory; with none, its run logs and
+      // histories indexed here.
+      std::vector<fs::path> found;
+      for (auto it = fs::recursive_directory_iterator(
+               path, fs::directory_options::skip_permission_denied);
+           it != fs::recursive_directory_iterator(); ++it) {
+        const std::string name = it->path().filename().string();
+        if (it->is_regular_file() && (name == "index.jsonl" || ends_with(name, ".runs.jsonl")))
+          found.push_back(it->path());
+      }
+      std::sort(found.begin(), found.end());
+      if (found.empty())
         c.add_index(index_directory(path.string()), path.string(), path.string());
+      for (const fs::path &f : found)
+        c.add_index(read_text(f.string()), f.parent_path().string(), f.string());
       continue;
     }
     const std::string name = path.filename().string();
