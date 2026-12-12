@@ -236,6 +236,14 @@ each program widens its own.
   train 1–99,999, validation 100,000–199,999, test from 200,000 up, sealed by the campaign (WORLD_IDENTITY §7, Q6).
 - `cvc terrain families` lists the names, ids and ranged parameters.
 
+**Built (WF1).** `src/cvc/world/families/` holds the seven: `open`, `lakes`, `town`, `city`, `shore` (600 m) and
+`town800`, `dense800` (800 m; the names Q3 proposes), byte for byte, every family and member id the one already
+recorded (the table and their sources: that directory's `README.md`). `world_family_named`, `world_family_from_ref`,
+`world_split_family` and `world_spec_params` are in `cvc/world/world_family.h` and `world_spec.h`; a split's `family`
+may be `"cvc:<name>"`; pycvc's family functions take `"cvc:<name>"` for a family's text. The run collection's index
+(`worlds.families`) still notes `cvc:` names as unresolved and reads params from the spec's JSON: RC1's reader moves
+to `world_family_from_ref` and `world_spec_params` in its own change.
+
 ### 6.2 WF2: wider families, from the generator's existing parameters
 
 Each axis the owner named, and the parameter it is drawn on:

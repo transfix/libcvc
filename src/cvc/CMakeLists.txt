@@ -2270,6 +2270,22 @@ install(FILES ${CVC_ARI_SCHEMA_FILE}
         DESTINATION ${CMAKE_INSTALL_DATADIR}/libcvc/ariadne/schema
         COMPONENT libcvc)
 
+# libcvc's world families (docs/roadmap/NAV_RUN_COLLECTIONS.md section 6.1, WF1): every
+# world/families/*.family.json compiled into the library byte for byte and found by name
+# (world_family_named, "cvc:<name>"), never searched for on disk, so every host (native, wasm,
+# pycvc) has the same bytes (WORLD_IDENTITY.md F4). world_family_test pins each name to its id.
+file(GLOB CVC_WORLD_FAMILY_FILES CONFIGURE_DEPENDS
+     ${CMAKE_CURRENT_SOURCE_DIR}/world/families/*.family.json)
+set(_cvc_world_families_cpp ${CMAKE_CURRENT_BINARY_DIR}/world/world_families_text.cpp)
+add_custom_command(
+  OUTPUT ${_cvc_world_families_cpp}
+  COMMAND ${CMAKE_COMMAND} -DDIR=${CMAKE_CURRENT_SOURCE_DIR}/world/families
+          -DOUTPUT=${_cvc_world_families_cpp} -P ${PROJECT_SOURCE_DIR}/CMake/CvcEmbedFamilies.cmake
+  DEPENDS ${CVC_WORLD_FAMILY_FILES} ${PROJECT_SOURCE_DIR}/CMake/CvcEmbedFamilies.cmake
+  COMMENT "Embedding the world families"
+  VERBATIM)
+target_sources(cvc PRIVATE ${_cvc_world_families_cpp})
+
 # cvc::net HTTP backend selection (roadmap §13.x). Pick the transport for cvc::net at configure time:
 # Emscripten fetch on wasm, libcurl on native. CVC_ARIADNE_HAVE_HTTP stays defined whenever a real
 # backend exists, so ariadne/uri_http.cpp's (now thin) adapter registers the http(s):// scheme; with

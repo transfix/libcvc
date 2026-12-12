@@ -4,7 +4,10 @@
      the canonical bytes world_family.h documents, the draw in Python integers);
   2. a member's spec reads back as itself, keeps its ranges and has the member's id;
   3. a split's roles never share a world;
-  4. a sealed manifest opens once per campaign: a second open raises, and the log lists both.
+  4. a sealed manifest opens once per campaign: a second open raises, and the log lists both;
+  5. libcvc's own families (docs/roadmap/NAV_RUN_COLLECTIONS.md section 6.1): each name is its
+     family, "cvc:<name>" is taken wherever a family's text is, a split of one needs no family
+     text, and world_spec_params is the spec's params.
 """
 
 from __future__ import annotations
@@ -185,6 +188,62 @@ def test_a_sealed_manifest_opens_once_per_campaign():
         for root, dirs, files in os.walk(store):  # read-only files: let the directory go
             for name in files:
                 os.chmod(os.path.join(root, name), 0o644)
+
+
+# The ids the programs that made them record: each split file's `family`, and a member's world id.
+SHIPPED = {
+    "open": "982f53fa0f99b5dd311781c6b965a2bdc0af334057738e609b3f643b35fb67e1",
+    "lakes": "67f5a9bb3c55c3a5188bddd93c157e4681eae6687dc2158cc9c470b1b5cc5fe9",
+    "town": "49b137652a68cbf7d07ad1b714625fd3800c2f0066838176a330969f72d1163f",
+    "city": "6a839d32dde1bab216057fa4556a455fbb18a7447a60dd968e729817fa7c129a",
+    "shore": "915595cdd548f420755b4c44c22823e007ef08e9bca65c9508c03bde6c89ebe3",
+    "town800": "c1a8289ff6db9f0b588c92c9c042ab942df78ecffdb5768d0280634d0b8c4be1",
+    "dense800": "b85f6be198ec45d1810940fa8024cb5be7237afb4d4564cc9c785345cfd52adb",
+}
+TOWN_10000 = "3b6aa1410962013f1bdf761f5977a8a499403861a88c1dad1e7530e3d057633d"
+
+
+def test_libcvc_families_by_name():
+    if not hasattr(pycvc, "world_family_names"):
+        print("  pycvc lacks world_family_names - skipping")
+        return
+    assert pycvc.world_family_names() == sorted(SHIPPED)
+    for name, fid in SHIPPED.items():
+        text = pycvc.world_family_named(name)
+        assert pycvc.world_family_id(text) == fid, name
+        assert pycvc.world_family_id("cvc:" + name) == fid, name
+        assert pycvc.world_family_name_of(fid) == name
+    assert pycvc.world_family_name_of(FAMILY_ID) == ""
+    assert pycvc.world_family_member_ids("cvc:town", 10000, 10000) == [TOWN_10000]
+    rows = {r["name"]: r for r in pycvc.world_families()}
+    assert rows["town"]["id"] == SHIPPED["town"]
+    assert tuple(rows["town"]["seeds"]) == (1, 99999)
+    assert rows["town"]["ranged"] == "amp_m 15..35 step 5, buildings 80..160", rows["town"]
+    try:
+        pycvc.world_family_named("nowhere")
+    except Exception as e:  # noqa: BLE001
+        assert "town800" in str(e), e
+    else:
+        raise AssertionError("a name libcvc does not ship")
+
+    # A split may name its family; one of libcvc's own needs no family text.
+    split = {"format": "cvc.world_split/1", "family": "cvc:town",
+             "roles": {"validation": [[10000, 10003]]}}
+    by_id = dict(split, family=SHIPPED["town"])
+    assert pycvc.world_split_id(json.dumps(split)) == pycvc.world_split_id(json.dumps(by_id))
+    assert pycvc.world_split_members(json.dumps(by_id), "validation")[0] == TOWN_10000
+    assert pycvc.world_split_members(json.dumps(split), "validation", "cvc:town")[0] == TOWN_10000
+
+
+def test_world_spec_params_are_the_specs_params():
+    if not hasattr(pycvc, "world_spec_params"):
+        print("  pycvc lacks world_spec_params - skipping")
+        return
+    spec = pycvc.world_family_member(FAMILY, 7)
+    assert pycvc.world_spec_params(spec) == json.loads(spec)["params"]
+    p = pycvc.world_spec_params(pycvc.world_family_member("cvc:town", 10000))
+    assert p["half_m"] == 300 and p["city"] == "districts" and 15 <= p["amp_m"] <= 35, p
+    assert "seed" not in p
 
 
 if __name__ == "__main__":

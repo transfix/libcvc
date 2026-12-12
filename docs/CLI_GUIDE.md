@@ -750,11 +750,21 @@ A **manifest** (`cvc.world_manifest/1`) is what a sealed role holds: `{"worlds":
 cvc terrain family family.json --id                # the family's id (--canonical: its bytes too)
 cvc terrain family family.json --range 1..20       # "<index> <world id>" a line
 cvc terrain family family.json --range 1..20 --specs > worlds.jsonl   # a registry file
+cvc terrain family cvc:town --range 10000..10031   # one of libcvc's own families, by name
+cvc terrain families                               # libcvc's families: name, id, seeds, ranges, base
+cvc terrain families --json                        # the same, one JSON object a line
+cvc terrain families town > town.family.json       # a family's file, as shipped
 cvc terrain split split.json                       # the split's id and each role's size
 cvc terrain split split.json --family family.json --role train        # the role's world ids
 cvc terrain seal test.json --store /campaigns/sealed                  # prints the digest
 cvc terrain open <digest> --store /campaigns/sealed --campaign spring-run
 ```
+
+**libcvc's own families** are compiled in and named `cvc:<name>` wherever a family file is taken (`family`, `split
+--family`, and a split's `"family"`, which may be written `"cvc:town"` and is read as its id;
+[roadmap/WORLD_IDENTITY.md §7](roadmap/WORLD_IDENTITY.md#7-families-splits-and-sealed-sets-wi4)). A split whose family
+is one of them needs no `--family`. libcvc ships no splits; a new one takes the convention train 1–99,999,
+validation 100,000–199,999, test from 200,000 up.
 
 `split --family` also checks the split against its family (the ids match, every range is inside the seeds, no listed
 world id is a member some range holds). `seal` writes the manifest's bytes, as given, into the store and prints their
