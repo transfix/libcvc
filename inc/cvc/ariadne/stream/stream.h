@@ -75,6 +75,11 @@ struct stream_params {
   // Null: the app's exec scheduler (group 0), as before. It must outlive the stream, or the stream
   // must be re-pointed elsewhere first (retarget).
   cvc::state_exec::async_scheduler *scheduler = nullptr;
+  // Whether the stream keeps a descriptor node at its token (its format, "live" or "closed", its
+  // stats). False: none, and nothing of it in state: a sandbox process's raster, whose tree is its
+  // mount's replica, and the shell's copy of it (ARIADNE_SHELL_SH17.md SH17d-5). The registry
+  // token is installed either way.
+  bool descriptor = true;
 };
 
 class stream {

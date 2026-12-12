@@ -18,6 +18,8 @@
 #include <cvc/ariadne/sandbox_move.h>
 #include <cvc/ariadne/sandbox_process.h> // kSandboxPidShift
 #include <cvc/ariadne/sandbox_programs.h>
+#include <cvc/ariadne/sandbox_rasters.h>   // SH17d-5 its rasters' frames, to the shell
+#include <cvc/ariadne/stream_intrinsics.h> // bind_raster_intrinsics
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_call.h>
@@ -120,10 +122,12 @@ std::string failure_report(const std::optional<se::value_t> &exc,
 
 bool sandbox_program_kind(const std::string &kind) {
   return std::find(std::begin(kProgramKinds), std::end(kProgramKinds), kind) !=
-         std::end(kProgramKinds);
+             std::end(kProgramKinds) ||
+         kind == kSandboxRasterAck; // SH17d-5 (sandbox_rasters.h)
 }
 bool sandbox_shell_takes_program_kind(const std::string &kind) {
-  return std::find(std::begin(kShellKinds), std::end(kShellKinds), kind) != std::end(kShellKinds);
+  return std::find(std::begin(kShellKinds), std::end(kShellKinds), kind) != std::end(kShellKinds) ||
+         sandbox_raster_kind(kind); // SH17d-5 (sandbox_rasters.h)
 }
 
 struct SandboxPrograms::Impl {
@@ -138,12 +142,16 @@ struct SandboxPrograms::Impl {
   // What a local program's context is given; a sandboxed one gets a copy of the policy (confine).
   se::channel_policy channels;
   se::document_scope document;
+  // SH17d-5 its rasters' frames, sent to the shell (sandbox_rasters.h): made at the first scope
+  // whose verbs include them. Before `document` goes, since it reads the rasters that owns.
+  std::unique_ptr<SandboxRasterSender> rasters;
   std::string owner, root;               // the shell's owner tag and prefix (the first scope's)
   std::unique_ptr<ProgramHost> programs; // made at the first scope
   // Each scope the shell described: who it runs as, the host verbs a program there may name, and
   // what has? says true for, in an action and in init:; its functions: by version.
   struct Scope {
     std::vector<std::string> verbs, init_verbs;
+    bool rasters = false; // SH17d-5 the raster verbs are its own here (the shell's "own")
     std::set<std::string> has, init_has;
     std::map<std::int64_t, std::string> preludes;
   };
@@ -293,6 +301,14 @@ struct SandboxPrograms::Impl {
             return call(args, *on, scope, name, verb, future);
           });
     }
+    // SH17d-5 the raster verbs, the process's own: as in process, init:'s have no document (its
+    // raster-open refuses), and a raster keeps nothing in state here.
+    if (s->rasters) {
+      se::intrinsics_context ictx = pc.ictx;
+      if (filling_init)
+        ictx.document = nullptr;
+      bind_raster_intrinsics(app, pc.env, ictx, false);
+    }
   }
 
   se::value_t call(se::call_args args, se::async_host &on, const std::string &scope,
@@ -362,6 +378,12 @@ struct SandboxPrograms::Impl {
                                    init_has = strings(field(msg, "init_has"));
     s.has = std::set<std::string>(has.begin(), has.end());
     s.init_has = std::set<std::string>(init_has.begin(), init_has.end());
+    // SH17d-5 the verbs bound here, not as calls: the raster verbs, when the shell has them.
+    s.rasters = false;
+    for (const std::string &v : strings(field(msg, "own")))
+      s.rasters = s.rasters || sandbox_own_verb(v);
+    if (s.rasters && !rasters)
+      rasters = std::make_unique<SandboxRasterSender>(document, send);
     return true;
   }
 
@@ -919,6 +941,11 @@ SandboxPrograms::~SandboxPrograms() = default;
 bool SandboxPrograms::on_control(const std::string &kind, const se::value_t &msg,
                                  std::string &why) {
   try {
+    if (kind == kSandboxRasterAck) { // SH17d-5 the shell took its rasters' last batch
+      if (m_->rasters)
+        m_->rasters->on_ack();
+      return true;
+    }
     if (kind == "scope")
       return m_->on_scope(msg, why);
     if (kind == "define")
@@ -962,6 +989,8 @@ std::chrono::steady_clock::time_point SandboxPrograms::run() {
     m.sched.sync_run_steps(kSliceSteps, kSliceSeconds);
   if (m.flush) // what they wrote goes before what ended
     m.flush();
+  if (m.rasters) // SH17d-5 and what their rasters published
+    m.rasters->send();
   m.sweep();
   if (m.ack_frame) {
     m.send(se::make_dict({{"k", se::value_t("ack")},

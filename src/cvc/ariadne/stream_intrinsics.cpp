@@ -346,11 +346,25 @@ void register_stream_intrinsics(cvc::app &app) {
   // runtime on the app keeps one copy.
   register_action_intrinsics(app, "cvc.ariadne.stream", std::move(provider),
                              se::provider_affinity::any);
+  // The raster verbs (bind_raster_intrinsics). Kind `host_proxied` (S1-Q7): every raster verb is
+  // synchronous; raster-open and raster-publish write the raster's mirrors into the state tree raw
+  // (write_node), and one thread paints and publishes a raster, so in an `any` group they run on
+  // the host thread. Their streams post to group 0 (no stream_params::scheduler), which outlives
+  // every document. The body only reads the context and binds natives, so a spawned child may run
+  // it on a worker.
+  register_action_intrinsics(
+      app, "cvc.ariadne.raster",
+      [&app](std::shared_ptr<se::environment> env, se::intrinsics_context &ictx) {
+        bind_raster_intrinsics(app, env, ictx, true);
+      },
+      se::provider_affinity::host_proxied);
+}
 
+void bind_raster_intrinsics(cvc::app &app, const std::shared_ptr<se::environment> &env,
+                            se::intrinsics_context &ictx, bool keep_in_state) {
   // The raster verbs (docs/ARIADNE.md §5.4, "Live textures"): a raster in memory, painted and
   // published as a stream of the rectangles that changed, mirrored into state when asked.
-  const ActionIntrinsicProvider rasters = [&app](std::shared_ptr<se::environment> env,
-                                                 se::intrinsics_context &ictx) {
+  {
     namespace sx = cvc::ariadne::stream;
     const std::string root = ictx.root_path;
     se::document_scope *doc = ictx.document;
@@ -398,7 +412,7 @@ void register_stream_intrinsics(cvc::app &app) {
     // raster already open under that token in this document is handed back as it is.
     se::builtins::register_fn(
         env, "raster-open",
-        [&app, root, doc, handle](std::span<const se::value_t> args) -> se::value_t {
+        [&app, root, doc, handle, keep_in_state](std::span<const se::value_t> args) -> se::value_t {
           raster_table *tbl = doc_rasters(doc);
           if (!tbl)
             return err("raster-open: no document scope (open a raster from an action or resident "
@@ -417,8 +431,13 @@ void register_stream_intrinsics(cvc::app &app) {
           if (subs < 1 || subs > 64)
             return err("raster-open: 'subscribers' must be in [1, 64]");
           p.expected_subscribers = static_cast<std::size_t>(subs);
-          if (const std::string m = get_str(dict_get(d, "mirror")); !m.empty())
+          if (const std::string m = get_str(dict_get(d, "mirror")); !m.empty()) {
+            if (!keep_in_state)
+              return err("raster-open: a raster in a sandbox process keeps no mirror "
+                         "(ARIADNE_SHELL_SH17.md SH17d-5)");
             p.mirror = resolve_bind(root, m); // a path like a bind's: through the document's holes
+          }
+          p.keep_in_state = keep_in_state;
           {
             std::lock_guard<std::mutex> lk(tbl->mu);
             auto it = tbl->by_token.find(sx::stream::registry_key(root, p.id));
@@ -526,14 +545,18 @@ void register_stream_intrinsics(cvc::app &app) {
                                 }
                                 return se::make_dict({{"ok", se::value_t(victim != nullptr)}});
                               });
-  };
-  // Kind `host_proxied` (S1-Q7): every raster verb is synchronous; raster-open and raster-publish
-  // write the raster's mirrors into the state tree raw (write_node), and one thread paints and
-  // publishes a raster, so in an `any` group they run on the host thread. Their streams post to
-  // group 0 (no stream_params::scheduler), which outlives every document. The body only reads the
-  // context and binds natives, so a spawned child may run it on a worker.
-  register_action_intrinsics(app, "cvc.ariadne.raster", rasters,
-                             se::provider_affinity::host_proxied);
+  }
+}
+
+void for_each_document_raster(
+    se::document_scope *doc, const std::function<void(cvc::ariadne::stream::raster_stream &)> &fn) {
+  raster_table *tbl = doc_rasters(doc);
+  if (!tbl)
+    return;
+  std::lock_guard<std::mutex> lk(tbl->mu);
+  for (auto &[token, r] : tbl->by_token)
+    if (r)
+      fn(*r);
 }
 
 // Cross-module accessor onto the document-owned stream table (declared in the header). Reuses the
