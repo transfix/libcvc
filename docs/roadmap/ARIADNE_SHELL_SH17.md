@@ -2149,10 +2149,14 @@ before.
   - in `ariadne_sandbox_programs_test`: a program in a sandboxed application paints a raster in its
     process; the shell's registry has it at the in-process token with the pixels painted, the
     shell's copy of the application holds nothing of it, the replica refused nothing, a mirror is
-    refused, and a close removes it here.
+    refused, and a close removes it here;
+  - in `ariadne_sandbox_move_test`: an application SH17f moved out paints there too. Its `on_tick:`
+    resident, restored in the process, and a program started after the move each paint a raster,
+    which the shell shows at its in-process token, holding nothing of it in state. (A raster
+    painted in the shell keeps its descriptor and frames as data at its token, under the mount,
+    and `move_state_refusal` refuses a move while there is data there.)
 - **Left for later.** A raster's `mirror` in the sandbox process. The `stream-*` verbs and a
-  player's frames (SH17d-7). A test of an application SH17f moved out painting a raster, once both
-  are in.
+  player's frames (SH17d-7).
 
 ### 5.6 As built in SH17f
 

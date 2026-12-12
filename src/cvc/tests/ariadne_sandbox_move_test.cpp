@@ -21,10 +21,13 @@
 //     up, saying why;
 //   - a failure (the process refuses, or does not answer in 5 s) leaves the family running here;
 //   - turning the setting on moves a running application, its on_tick: resident with it, and the
-//     shell's (kill pid) for a moved pid reaches it there.
+//     shell's (kill pid) for a moved pid reaches it there;
+//   - SH17d-5 once moved, its rasters (its resident's and a new program's) are painted there and
+//     shown here at the tokens they have in process.
 
 #include "temp_path.h"
 
+#include <algorithm>
 #include <atomic>
 #include <boost/any.hpp>
 #include <chrono>
@@ -34,6 +37,11 @@
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/sandbox_move.h>
 #include <cvc/ariadne/sandbox_process.h>
+#include <cvc/ariadne/sandbox_replica.h>
+#include <cvc/ariadne/stream/raster.h>
+#include <cvc/ariadne/stream/stream_channel.h>
+#include <cvc/ariadne/stream/stream_registry.h>
+#include <cvc/ariadne/stream_intrinsics.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/core/process.h>
@@ -173,7 +181,53 @@ root:
       - text: "boxed"
 )";
 
+// One whose on_tick: resident paints a raster each tick once "go" is set (one painted in the shell
+// keeps data under the mount, which refuses a move).
+const char *const kPainting = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+state: { ticks: 0 }
+on_tick: |
+  (begin
+    (state-set "ticks" (+ (int (state-get "ticks")) 1))
+    (if (= (state-get "go") "1")
+      (let ((r (raster-open (dict "id" "board" "w" 32 "h" 16))))
+        (raster-fill r (list 0 0 32 16) (list 0 200 0 255))
+        (raster-fill r (list 0 0 4 4) (list 9 0 0 255))
+        (state-set "painted" (raster-publish r)))))
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: "boxed"
+)";
+
 constexpr const char *kMove = "Move to its own process";
+
+namespace sx = cvc::ariadne::stream;
+
+// The raster at `token` in `app`'s registry, drawn from a new subscription until `done` holds of
+// it: false if it never does.
+template <class Shell, class Pred>
+bool shown(Shell &s, const std::string &token, Pred done, int ms = 30000) {
+  sx::stream_channel *ch = nullptr;
+  if (!s.pump_until(
+          [&] { return (ch = sx::stream_registry::for_app(s.app).lookup(token)) != nullptr; }, ms))
+    return false;
+  std::shared_ptr<sx::subscription> sub = ch->subscribe(sx::deliver_mode::ring, 8);
+  if (!sub)
+    return false;
+  sx::raster_canvas c;
+  return s.pump_until(
+      [&] {
+        sx::frame_ptr f;
+        while (sub->try_pop(f)) {
+          sx::raster_frame_view v;
+          if (sx::decode_raster_frame(f->data, f->size, v))
+            c.apply(v);
+        }
+        return c.synced() && done(c.image());
+      },
+      ms);
+}
 
 // How a program the test started ended.
 struct Ending {
@@ -594,6 +648,45 @@ TEST_F(Move, TurningTheSettingOnMovesARunningApplication) {
   ASSERT_TRUE(s.pump_until([&] { return s.get("rpid") != rpid; }, 30000));
   EXPECT_EQ(std::atoll(s.get("rpid").c_str()) >> ca::kSandboxPidShift, s.process()->slot())
       << "restarted there, with a pid from its own range";
+}
+
+// SH17d-5 an application moved out paints its rasters there, as one started in its own process
+// does: its on_tick: resident (restored there) and a program started after the move bind the
+// raster verbs themselves, and the shell shows each at the token it has in process, holding
+// nothing of them in its copy of the application.
+TEST_F(Move, AMovedApplicationsRastersArePaintedThereAndShownHere) {
+  Shell s(dir);
+  ca::register_stream_intrinsics(s.app);
+  s.load();
+  ASSERT_TRUE(s.open(kPainting)) << s.status();
+  ASSERT_TRUE(s.pump_until([&] { return std::atoi(s.get("ticks").c_str()) > 3; }));
+  EXPECT_FALSE(s.process());
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  EXPECT_EQ(s.shell_processes_in_app(), 0u);
+
+  // Its resident, moved, paints once told to.
+  EXPECT_EQ(s.run("(state-set \"go\" \"1\")"), "");
+  ASSERT_TRUE(s.pump_until([&] { return std::atoi(s.get("painted").c_str()) > 0; }))
+      << "its resident paints there (raster-open is bound there)";
+  const std::string board = s.sub + ".streams.board";
+  EXPECT_TRUE(shown(s, board, [](const cvc::image &im) {
+    return im.width() == 32 && im.data()[(8 * 32 + 8) * 4 + 1] == 200 && im.data()[0] == 9;
+  })) << "the resident's raster, shown here";
+
+  // A program started now paints one too.
+  EXPECT_EQ(s.run("(let ((r (raster-open (dict \"id\" \"note\" \"w\" 8 \"h\" 8))))"
+                  " (raster-fill r (list 0 0 8 8) (list 0 0 255 255)) (raster-publish r))"),
+            "");
+  EXPECT_TRUE(shown(s, s.sub + ".streams.note",
+                    [](const cvc::image &im) { return im.width() == 8 && im.data()[2] == 255; }));
+
+  const std::vector<std::string> kids = cvc::state::instance(s.app)(s.sub).childNames();
+  EXPECT_EQ(std::count(kids.begin(), kids.end(), "streams"), 0) << "nothing of them in state";
+  const ca::SandboxReplica *r = s.rt().sandbox_replica(s.sub);
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->stats().refused, 0u) << r->stats().last_refusal;
 }
 
 // The writer's Point (DI's tests'), with its constructor and a method naming the class it ran in.
