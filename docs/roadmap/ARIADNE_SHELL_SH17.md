@@ -2049,10 +2049,52 @@ decode, for every `ImageRequest` whose scope is a mount's that runs in a process
     gone, a picture of it fails saying so;
   - in `ariadne_sandbox_replica_test`: a mount's `image:` widget shows a picture its process
     decoded, and the mount's memory counts it.
-- **Left for later (SH17d-4b).** Icons decoded before any sandbox process exists (`meta.icons`, the
-  Launcher, the Apps menu), in a short-lived `ari-sandbox --decode`, and `ari` showing a picture
-  that way. SH17f's move-out gives a moved application no route yet: a later SH17d PR adds it
-  once SH17f has landed.
+- **Left for later.** Icons decoded before any sandbox process exists, and `ari` showing a picture
+  (SH17d-4b, below). SH17f's move-out gives a moved application no route yet: a later SH17d PR
+  adds it once SH17f has landed.
+
+**SH17d-4b: icons in a decode-only process, and `ari` showing a picture.** 4.6's icons: the
+pictures another document names, which the shell shows before that document runs anywhere.
+
+- **Which.** An application's icon in a menu item's `icon: { bind: KEY }` set: one a program wrote
+  there. `shell.ari` writes each entry's `meta.icons` there from `(app-info)`, for the Launcher and
+  the Apps menu. `menu_look` asks the image cache for it with `ImageRequest::decode_apart` when the
+  document showing it is one of the shell's own (a local scope), with a `mounts:` slot of its scope
+  whose `processes:` has `own` on, in a shell that starts processes (`icons_apart`). An icon a
+  document lists itself (`icon:` as a list) is its own picture, and a mount's pictures go to its
+  own process (SH17d-4a).
+- **The cache.** `ImageCache::set_apart_route(route)`. A picture asked for apart goes to that
+  route, unless its scope has a route of its own (a mount's comes first), and is keyed apart
+  ("decoded by (the decode-only process)"): it never shares a raster with the same picture decoded
+  here. With no apart route it decodes here, as before: with the setting off, or in a build without
+  sandbox processes (SH17-Q9).
+- **The process.** `SandboxDecodeOnly` (`sandbox_readers.h`), made at the first icon sent apart,
+  is the cache's apart route. At its first picture it starts `ari-sandbox --decode` and waits for
+  its Hello. Its launcher is its own (the shell's options with `--decode`, two at once: one closing
+  and the next starting), so it takes none of the slots the user's limit counts. Each picture then
+  goes as a mount's does (SH17d-4a's `picture`: its frames pulled past no cap, checked again by
+  the cache). Once no picture has been asked for 10 s, and none is in progress, the shell closes it
+  (`close_idle`, each frame from `watch_sandboxes`). One that stopped on its own is started again
+  at the next picture: a crash costs that picture alone.
+- **Decode-only.** `--decode` takes the readers' kinds alone: an `open`, `links` or a program's
+  kind closes its pipe ("a decode-only process takes no open"), so it never holds an application
+  or runs a program. Its Hello names `decode-only`, and the shell refuses one that does not.
+- **`ari`.** A picture decoded in a process reaches the terminal through `Backend::set_image`, as
+  one decoded here (4.12): FTXUI and tvision draw it in half-block cells.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: the decode-only process starts at the first picture, decodes
+    it as `decode_picture` does here and names `decode-only`; an open closes it; idle past its time
+    it is closed, and the next picture starts another. The cache sends a picture asked for apart to
+    its apart route, keeps it apart from the same picture decoded here, still sends a mount's to its
+    process, and decodes one not asked for apart here;
+  - in `ariadne_sandbox_replica_test`: an application's icon in the shell's Apps menu is decoded in
+    the decode-only process, before any application's process exists, and drawn here; with the
+    setting off it is decoded here. On FTXUI and tvision, an application's `image:` decoded in its
+    process shows in half-block cells;
+  - `src/ari/tests/shell_sandbox_tmux_test.sh` (Linux, tmux): `ari run` on FTXUI and tvision shows
+    a sandboxed application's picture, decoded in its process.
+- **Left for later.** SH17e confines the decode-only process with the others. The data entries and
+  pictures of an application SH17f moved out get their route in a later SH17d PR.
 
 ### 5.6 As built in SH17f
 

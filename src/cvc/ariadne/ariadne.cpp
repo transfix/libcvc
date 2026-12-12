@@ -3833,6 +3833,10 @@ struct Runtime::Impl {
   // set_sandbox_options's options; its destructor closes every process it started.
   SandboxOptions sandbox_options_;
   std::unique_ptr<SandboxLauncher> sandboxes_;
+  // SH17d-4b (4.6) the decode-only process the Launcher's and the Apps menu's icons are decoded
+  // in, made at the first icon sent apart (icons_apart), its route the image cache's apart route.
+  std::shared_ptr<SandboxDecodeOnly> decode_only_;
+  bool icons_apart(const std::string &scope);
   struct Processes {
     bool own = false;
     int max = kSandboxMaxDefault;
@@ -4706,6 +4710,7 @@ MenuItemLook Runtime::Impl::menu_look(const Widget &w, const std::string &shown)
   MenuItemLook look;
   const int px = std::max(1, backend->menu_icon_px()); // a line of the menu, in device px
   std::string src;
+  bool apart = false;
   if (w.menu_icons) {
     // The set: as written, then what a program wrote at its key (KEY.0, KEY.1, ...).
     std::vector<AppIcon> set = w.menu_icons->list;
@@ -4728,6 +4733,9 @@ MenuItemLook Runtime::Impl::menu_look(const Widget &w, const std::string &shown)
       return look;
     }
     src = chosen->src;
+    // SH17d-4b one a program wrote (an application's meta.icons, (app-info)) is another
+    // document's picture: decoded apart when this document runs such documents in processes.
+    apart = chosen >= set.data() + w.menu_icons->list.size();
   } else {
     src = is_expr(w.button_icon) ? eval_text(w.button_icon) : w.button_icon;
   }
@@ -4743,6 +4751,7 @@ MenuItemLook Runtime::Impl::menu_look(const Widget &w, const std::string &shown)
     rq.scope = current_prefix(); // fetched as its principal (ARIADNE_SHELL.md 4.12)
     rq.auth = w.media_auth;
     rq.w = px;
+    rq.decode_apart = apart && icons_apart(rq.scope);
     media::ImageView v;
     const std::string name = media_picture(rq, v);
     if (v.status == media::Status::Ready)
@@ -9808,6 +9817,25 @@ bool Runtime::Impl::wants_own_process(const MountSlot &slot, const Widget &w) co
       mount_principal(w, slot.parent_scope, slot.uri, std::string(), slot.catalog));
 }
 
+// SH17d-4b (4.6) an application's icons shown at `scope` (its meta.icons, as the Launcher and the
+// Apps menu show them) are decoded in the decode-only process when the document there, one of this
+// shell's own, runs sandboxed documents in their own processes (a mounts: slot of its scope with
+// processes: own) and this shell starts processes; else here, as the document's own pictures are.
+bool Runtime::Impl::icons_apart(const std::string &scope) {
+  if (!sandbox_options_.available || !scope_principal(app, scope).local())
+    return false;
+  const bool own = std::any_of(mounts_widgets_.begin(), mounts_widgets_.end(), [&](const auto &m) {
+    const auto &[w, at] = m;
+    return w->mounts && w->mounts->processes && path_under(scope, at) &&
+           processes_of(*w->mounts->processes, at).own;
+  });
+  if (own && !decode_only_) {
+    decode_only_ = std::make_shared<SandboxDecodeOnly>(sandbox_options_);
+    image_cache().set_apart_route(SandboxDecodeOnly::picture_route_of(decode_only_));
+  }
+  return own;
+}
+
 std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
   if (!sandboxes_)
     sandboxes_ = std::make_unique<SandboxLauncher>(sandbox_options_);
@@ -9960,6 +9988,8 @@ void Runtime::Impl::watch_sandboxes() {
   for (auto &[sub, slot] : mount_slots_) // SH17b each one's state, while its process runs
     if (slot.own_process || slot.replica)
       sync_replica(sub, slot);
+  if (decode_only_) // SH17d-4b closed once its icons are done
+    decode_only_->close_idle();
 }
 
 // ── an out-of-process application's state (docs/roadmap/ARIADNE_SHELL_SH17.md 4.5; SH17b) ────────
@@ -14731,6 +14761,7 @@ Runtime::Impl::~Impl() {
   // waited for, and its threads joined.
   try {
     sandboxes_.reset();
+    decode_only_.reset(); // SH17d-4b its launcher closes its process
   } catch (const std::exception &e) {
     teardown_note("tearing down", "closing its sandbox processes", e.what());
   }
@@ -17906,6 +17937,8 @@ std::shared_ptr<SandboxDecodeRoute> Runtime::sandbox_decodes(const std::string &
   const auto s = m_->mount_slots_.find(scope);
   return s == m_->mount_slots_.end() ? nullptr : s->second.decodes;
 }
+
+std::shared_ptr<SandboxDecodeOnly> Runtime::sandbox_decode_only() const { return m_->decode_only_; }
 
 std::vector<Runtime::MountState> Runtime::mounts() const {
   std::vector<MountState> out;

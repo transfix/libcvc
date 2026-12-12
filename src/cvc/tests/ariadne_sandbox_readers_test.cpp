@@ -13,10 +13,13 @@
 // process decodes, the shell checks and keeps: each format the sandbox reads lands as it would
 // have landed decoded here; what the shell refuses of a reply is refused by name; a crash in a
 // decoder stops only its process; and the data store sends a mount's requests to its process.
-// SH17d-4a: a mount's pictures too, which the image cache sends to its process.
+// SH17d-4a: a mount's pictures too, which the image cache sends to its process. SH17d-4b: the
+// shell's decode-only process, for the pictures the cache is asked to decode apart (applications'
+// icons).
 
 #include "temp_path.h"
 
+#include <algorithm>
 #include <boost/any.hpp>
 #include <chrono>
 #include <cstring>
@@ -520,4 +523,117 @@ TEST_F(Readers, TheCacheSendsAMountsPicturesToItsProcess) {
   const ca::media::ImageView gone = settled(other);
   EXPECT_EQ(gone.status, ca::media::Status::Failed);
   EXPECT_EQ(gone.error, "its sandbox process is not running");
+}
+
+// SH17d-4b the image cache sends a picture asked for apart to its apart route: decoded there,
+// fitted here to the same raster as here, and kept apart from the same picture decoded here. A
+// scope's own route still comes first; with no apart route, it is decoded here.
+TEST_F(Readers, TheCacheSendsAPictureAskedForApartToItsApartRoute) {
+  const std::string png = png_of(300, 200);
+  ca::media::ImageCache cache(shell);
+  cache.set_fetcher([png](const std::string &, const std::string &, ca::media::FetchDone done) {
+    ca::media::FetchResult r;
+    r.ok = true;
+    r.bytes = png;
+    done(std::move(r));
+  });
+  const auto settled = [&](const ca::media::ImageRequest &rq) {
+    ca::media::ImageView v;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (std::chrono::steady_clock::now() < end) {
+      cache.pump();
+      v = cache.image(rq);
+      if (v.status != ca::media::Status::Loading)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return v;
+  };
+  ca::media::ImageRequest rq;
+  rq.uri = "test://icon.png";
+  rq.w = 32;
+  rq.scope = "ui.shell";
+  rq.decode_apart = true;
+  const ca::media::ImageView here = settled(rq); // no apart route: here
+  ASSERT_EQ(here.status, ca::media::Status::Ready) << here.error;
+  EXPECT_EQ(cache.stats().routed_decodes, 0);
+
+  const auto apart = std::make_shared<ca::SandboxDecodeOnly>(test_options());
+  cache.set_apart_route(ca::SandboxDecodeOnly::picture_route_of(apart));
+  const ca::media::ImageView there = settled(rq);
+  ASSERT_EQ(there.status, ca::media::Status::Ready) << there.error;
+  EXPECT_NE(there.name, here.name) << "kept apart";
+  EXPECT_TRUE(same_pixels(there.image, here.image));
+  EXPECT_EQ(apart->stats().pictures, 1u);
+  EXPECT_EQ(cache.stats().routed_decodes, 1);
+
+  // A mount's picture goes to its own process, asked for apart or not.
+  cache.set_decode_route("apps.x", ca::SandboxDecodeRoute::picture_route_of(route));
+  ca::media::ImageRequest mounted = rq;
+  mounted.scope = "apps.x";
+  ASSERT_EQ(settled(mounted).status, ca::media::Status::Ready);
+  EXPECT_EQ(route->stats().pictures, 1u);
+  EXPECT_EQ(apart->stats().pictures, 1u);
+
+  // Not asked for apart: here, as before.
+  ca::media::ImageRequest own = rq;
+  own.decode_apart = false;
+  own.w = 48;
+  ASSERT_EQ(settled(own).status, ca::media::Status::Ready);
+  EXPECT_EQ(apart->stats().pictures, 1u);
+  EXPECT_EQ(cache.stats().routed_decodes, 2);
+}
+
+// SH17d-4b the shell's decode-only process: none before the first picture, which starts it and is
+// decoded there as the cache decodes it here; its Hello names decode-only. It opens no application
+// (an open closes its pipe). Idle past its time it is closed, and the next picture starts another,
+// as after it stopped on its own.
+TEST(DecodeOnly, ItStartsAtTheFirstPictureAndClosesOnceIdle) {
+  const auto d = std::make_shared<ca::SandboxDecodeOnly>(test_options(), 0.5);
+  EXPECT_FALSE(d->process());
+  EXPECT_EQ(d->started(), 0);
+  const ca::media::PictureAsk ask{100, cvc::image_decode_limits{}};
+  const std::string png = png_of(300, 200);
+  const ca::media::PictureDecoded want = ca::media::decode_picture(png.data(), png.size(), ask);
+  ASSERT_TRUE(want.error.empty()) << want.error;
+  const ca::media::PictureDecoded got = d->picture(shared(png), ask);
+  ASSERT_TRUE(got.error.empty()) << got.error;
+  ASSERT_EQ(got.frames.size(), 1u);
+  EXPECT_TRUE(same_pixels(got.frames[0], want.frames[0]));
+  const std::shared_ptr<ca::SandboxProcess> p = d->process();
+  ASSERT_TRUE(p);
+  EXPECT_EQ(d->started(), 1);
+  const std::vector<std::string> caps = p->hello().capabilities;
+  EXPECT_NE(std::find(caps.begin(), caps.end(), ca::kSandboxDecodeOnlyCapability), caps.end());
+  EXPECT_EQ(p->hello().app, ca::kSandboxDecodeOnlyApp);
+
+  d->close_idle(); // just used: it stays
+  EXPECT_EQ(d->process(), p);
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  d->close_idle();
+  EXPECT_FALSE(d->process());
+  EXPECT_TRUE(p->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_TRUE(p->stopped_by_shell());
+
+  EXPECT_TRUE(d->picture(shared(png), ask).error.empty());
+  EXPECT_EQ(d->started(), 2);
+  const std::shared_ptr<ca::SandboxProcess> q = d->process();
+  ASSERT_TRUE(q);
+  ASSERT_TRUE(q->send(se::make_dict(
+      {{"k", se::value_t(std::string("open"))}, {"root", se::value_t(std::string("apps.x"))}})));
+  ASSERT_TRUE(q->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_FALSE(q->stopped_by_shell()) << q->reason();
+  const auto said = [&q] {
+    for (const std::string &line : q->log())
+      if (contains(line, "a decode-only process takes no open"))
+        return true;
+    return false;
+  };
+  for (int i = 0; i < 100 && !said(); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_TRUE(said()) << q->reason();
+
+  EXPECT_TRUE(d->picture(shared(png), ask).error.empty());
+  EXPECT_EQ(d->started(), 3);
+  EXPECT_EQ(d->stats().pictures, 3u);
 }
