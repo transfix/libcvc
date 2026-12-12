@@ -12,6 +12,7 @@
 #define CVC_STATE_EXEC_PARSER_H
 
 #include <cstddef>
+#include <cstdint>
 #include <cvc/state/state_exec/types.h>
 #include <optional>
 #include <stdexcept>
@@ -24,6 +25,17 @@ class state;
 }
 
 namespace cvc::state_exec {
+
+class coverage_registry; // coverage.h
+
+/// Where a parsed list starts in the text it was read from: the line and column (1-based, a
+/// column counted in bytes) of its `(`, or of the `'` that made a (quote x). The parser records
+/// these only for a parse with parse_options::coverage set.
+struct list_span {
+  const std::vector<value_t> *list = nullptr; ///< the list's element vector (its identity)
+  std::uint32_t line = 0;
+  std::uint32_t column = 0;
+};
 
 /// Parse error with location information.
 class parse_error : public std::runtime_error {
@@ -57,6 +69,18 @@ struct parse_options {
   /// and max_time, and a syntax error then surfaces like a runtime error. State-tree key:
   /// `parser.step_tokens`.
   std::size_t step_tokens = 0;
+
+  /// DSL coverage (coverage.h). When set, the parser records where each list starts and registers
+  /// each program it reads with this registry: parse() and parse_all() when they return, a
+  /// script_reader when it has read the whole script. The host owns the registry and keeps it alive
+  /// while any parse that names it runs. Null (the default) records nothing: the parse and its
+  /// allocations are what they were without coverage. Not a state-tree setting.
+  coverage_registry *coverage = nullptr;
+
+  /// Where the text comes from, for `coverage`: an id from coverage_registry::add_origin(). 0
+  /// (none) lets the registry find the text's origins by the text itself
+  /// (coverage_registry::add_text()).
+  std::uint32_t origin = 0;
 };
 
 /// Resolve parser settings from a state tree, per key: `state_exec.schedulers.<scheduler_id>.
@@ -108,6 +132,12 @@ public:
   std::size_t line() const { return _line; }
   std::size_t col() const { return _col; }
 
+  /// With parse_options::coverage set: where each list read so far starts, in the order the lists
+  /// closed. Empty without coverage. A list of a datum a parse_error abandoned stays listed.
+  const std::vector<list_span> &spans() const { return _spans; }
+  /// Take the spans out (the parser's list is left empty).
+  std::vector<list_span> take_spans() { return std::move(_spans); }
+
 private:
   /// An open list (`(` read, `)` not yet) or quote (`'` read, its datum not yet complete).
   struct frame {
@@ -126,12 +156,17 @@ private:
   // vectors of up to kSpareElements values are kept (a longer list takes its own).
   static constexpr std::size_t kSpareElements = 64;
   std::vector<std::vector<value_t>> _spare_elements;
+  // Coverage only (parse_options::coverage; untouched, so never allocated, without it): where
+  // each open frame started, beside _frames, and the spans of the lists closed so far.
+  std::vector<list_span> _open_at;
+  std::vector<list_span> _spans;
 
   char peek() const;
   char advance();
   void skip_whitespace_and_comments();
   [[noreturn]] void error(const std::string &msg);
   void open_frame(bool quote);
+  void record_span(const value_t &list);
 
   value_t parse_atom();
   value_t parse_string();
@@ -164,6 +199,7 @@ private:
   parse_options _opts;
   parser _parser;
   std::vector<value_t> _forms;
+  bool _registered = false; // with coverage: the script went to the registry (once)
 };
 
 namespace detail {

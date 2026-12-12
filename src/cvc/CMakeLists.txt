@@ -146,6 +146,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_memory_manager.h
   ../../inc/cvc/state/state_exec/types.h
   ../../inc/cvc/state/state_exec/parser.h
+  ../../inc/cvc/state/state_exec/coverage.h
   ../../inc/cvc/state/state_exec/builtins.h
   ../../inc/cvc/state/state_exec/evaluator.h
   ../../inc/cvc/state/state_exec/stackless_evaluator.h
@@ -454,6 +455,9 @@ set(SOURCE_FILES
   state/state_memory_manager.cpp
   state/state_exec/types.cpp
   state/state_exec/parser.cpp
+  state/state_exec/coverage.cpp
+  state/state_exec/form_class.cpp
+  state/state_exec/form_class.h
   state/state_exec/builtins.cpp
   state/state_exec/exceptions.cpp
   state/state_exec/evaluator.cpp

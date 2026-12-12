@@ -3,6 +3,7 @@
 #include <charconv>
 #include <cstring>
 #include <cvc/state/state.h>
+#include <cvc/state/state_exec/coverage.h> // parse_options::coverage
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/scheduler.h> // defaults_prefix / sched_prefix
 #include <cvc/state/state_exec/utf8.h> // SE-2: \u/\x escapes -> UTF-8, and UTF-8 identifier bytes
@@ -17,6 +18,8 @@ namespace cvc::state_exec {
 value_t parse(const std::string &input, const parse_options &opts) {
   parser p(input, opts);
   auto result = p.parse_expr();
+  if (opts.coverage)
+    opts.coverage->register_program({result}, input, p.take_spans(), opts.origin);
   return result;
 }
 
@@ -26,6 +29,8 @@ std::vector<value_t> parse_all(const std::string &input, const parse_options &op
   while (!p.at_end()) {
     results.push_back(p.parse_expr());
   }
+  if (opts.coverage)
+    opts.coverage->register_program(results, input, p.take_spans(), opts.origin);
   return results;
 }
 
@@ -124,6 +129,7 @@ void parser::error(const std::string &msg) { throw parse_error(msg, _line, _col)
 
 value_t parser::parse_expr() {
   _frames.clear(); // a datum left half-read by an earlier parse_error is abandoned
+  _open_at.clear();
   std::size_t unlimited = static_cast<std::size_t>(-1);
   value_t out;
   return read(out, unlimited) == read_status::datum ? out : nil_value();
@@ -135,6 +141,9 @@ void parser::open_frame(bool quote) {
   if (_frames.size() >= _opts.max_depth)
     error("nesting deeper than " + std::to_string(_opts.max_depth) +
           " levels (state_exec setting parser.max_depth)");
+  if (_opts.coverage) // where the `(` or `'` (not yet read) is
+    _open_at.push_back(
+        {nullptr, static_cast<std::uint32_t>(_line), static_cast<std::uint32_t>(_col)});
   frame f{quote, {}};
   if (!quote) {
     // Collect the elements in a kept vector, or one with room for a typical form's, so that
@@ -147,6 +156,15 @@ void parser::open_frame(bool quote) {
     }
   }
   _frames.push_back(std::move(f));
+}
+
+// Coverage: `list`, just made from the innermost frame, which is about to close, starts where
+// that frame opened.
+void parser::record_span(const value_t &list) {
+  list_span span = _open_at.back();
+  _open_at.pop_back();
+  span.list = std::get<list_ptr>(list.v).get();
+  _spans.push_back(span);
 }
 
 parser::read_status parser::read(value_t &out, std::size_t &budget) {
@@ -187,6 +205,8 @@ parser::read_status parser::read(value_t &out, std::size_t &budget) {
           if (_spare_elements.size() < _frames.capacity())
             _spare_elements.push_back(std::move(elements));
         }
+        if (_opts.coverage)
+          record_span(datum);
         _frames.pop_back();
       } else if (c == '"') {
         datum = parse_string();
@@ -207,6 +227,8 @@ parser::read_status parser::read(value_t &out, std::size_t &budget) {
     while (!_frames.empty() && _frames.back().quote) {
       _frames.pop_back();
       datum = make_list({value_t(symbol{"quote"}), std::move(datum)});
+      if (_opts.coverage)
+        record_span(datum);
     }
     if (_frames.empty()) {
       out = std::move(datum);
@@ -230,6 +252,10 @@ bool script_reader::step(std::size_t budget) {
       _forms.push_back(std::move(form));
       break;
     case parser::read_status::end:
+      if (_opts.coverage && !_registered) {
+        _registered = true;
+        _opts.coverage->register_program(_forms, _source, _parser.take_spans(), _opts.origin);
+      }
       return true;
     case parser::read_status::more:
       return false;
