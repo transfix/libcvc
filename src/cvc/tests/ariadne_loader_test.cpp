@@ -16,6 +16,7 @@
 #include <cvc/ariadne/ftxui_backend.h> // a deep document drawn in a terminal
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
+#include <cvc/ariadne/net_intrinsics.h> // the network verbs mol/rcsb.ari calls
 #include <cvc/ariadne/state_io.h>  // §13.10 save_state / restore_state
 #include <cvc/ariadne/uri.h>       // §13 resolver (import routes through it)
 #include <cvc/ariadne/uri_http.h>  // §13.6 http:// handler
@@ -5966,6 +5967,8 @@ TEST(AriadneComponents, TheMoleculeCollectionLoadsClean) {
     ScopedEnv hermetic("CVC_ARIADNE_PATH", nullptr); // the source tree only
     register_cvc_uri_handler(app, {ariadne_dir.string()});
   }
+  // A host with the network's verbs: rcsb searches the PDB with http-get.
+  cvc::ariadne::register_net_intrinsics(app);
   std::ifstream idx(mol / "INDEX.ari", std::ios::binary);
   ASSERT_TRUE(idx.good()) << "mol/INDEX.ari is missing";
   const std::string index((std::istreambuf_iterator<char>(idx)), std::istreambuf_iterator<char>());
@@ -5991,11 +5994,14 @@ TEST(AriadneComponents, TheMoleculeCollectionLoadsClean) {
     }
     const std::size_t entry = index.find("file: " + file);
     ASSERT_NE(entry, std::string::npos) << "mol/INDEX.ari does not list " << file;
-    EXPECT_NE(index.find("nodes: [molecule]", entry), std::string::npos)
-        << file << "'s entry names no node types";
+    // Its entry's node types (`nodes: []` for a component that drives none, as `rcsb`).
+    const std::size_t next = index.find("- component:", entry);
+    const std::size_t nodes = index.find("nodes: [", entry);
+    EXPECT_TRUE(nodes != std::string::npos && nodes < next)
+        << file << "'s entry has no nodes: list";
     ++checked;
   }
-  EXPECT_GE(checked, 1); // molecule_view
+  EXPECT_GE(checked, 2); // molecule_view, rcsb
 }
 
 // A python: block warns where there is no Python, unless it says it is optional (an application's

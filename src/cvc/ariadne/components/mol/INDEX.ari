@@ -27,3 +27,11 @@ catalog:
     args: { node: molecule, title: Molecule, id: molecule_view, pick: molecule_pick }   # defaults
     note: "never loads a file: the document loads the molecule as app data (data: entries decode .pdb, .ent, .pqr and .xyzr as: molecule)"
     demos: [molecule_view.ari]
+  - component: rcsb
+    file: rcsb.ari
+    unit: rcsb
+    nodes: []
+    binds: "<prefix>.{job}.* (query, status, busy, total, start, page, hits.<i>.* as RCSB's data service has them, selected, open.{id,title,url,n}, urls.{search,data,files}, error) and, with data, the dataset data.{data}"
+    for: "the Protein Data Bank at the RCSB (rcsb.org): look a PDB ID up or search the archive's text, a page of entries at a time (ID, title, method, resolution, atoms, year), kept to those with a PDB-format file; Open loads the selected entry's .pdb"
+    args: { job: rcsb, data: "", title: Protein Data Bank, id: rcsb }   # defaults
+    note: "no node; needs the host to allow https://search.rcsb.org, https://data.rcsb.org and https://files.rcsb.org (--net-allow, or a page config's flags): with the network off it says so. Open writes {job}.open.* and bumps open.n for an app with datasets of its own to follow, and with data loads the file into data.{data} (data-load); entries with mmCIF only are refused until libcvc reads mmCIF"
