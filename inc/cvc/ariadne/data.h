@@ -140,7 +140,8 @@ using DataDecoder = std::function<void(DataDecode &)>;
 
 // Register (or replace) `app`'s decoder named `as` (an empty decoder removes it). Every app
 // starts with the built-ins: files, bytes, text, json, mesh, heightfield, volume, city_bundle,
-// point_classes (a .vgr's classes, cvc/volume/point_classes.h, at `classes`),
+// point_classes (a .vgr's classes, cvc/volume/point_classes.h, at `classes`), nav_runs (a
+// cvc::nav::run_collection from a cvc.nav.runs/1 index and the files it names, at `runs`),
 // volume_grid_session (a volume grid session's JSON, cvc/volume/volume_grid.h, at `session`),
 // contours (a cvc::contour_stack, cvc/geometry/contours.h, at `contours`: .ser, .contour, .cvcc and
 // the other formats the app reads; a .ser's section files come from its archive or the page's

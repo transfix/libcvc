@@ -372,3 +372,20 @@ TEST(NavRunCollection, NotAnIndexIsRefused) {
   EXPECT_THROW(run_collection::open({(dir / "x.runs.jsonl").string()}), std::runtime_error);
   EXPECT_THROW(run_collection::open({(dir / "missing").string()}), std::runtime_error);
 }
+
+TEST(NavRunCollection, AParentOfIndexedDirectoriesReadsThemAll) {
+  cvc_test::TempPath dir("nav_runs_parent");
+  const auto fam = cvc::world::world_family::from_json(kFamily);
+  for (const char *cell : {"cell_a", "cell_b"}) {
+    write(dir / cell / "town.family.json", kFamily);
+    write(dir / cell / "index.jsonl",
+          header() + episode(fam.id(), 1, cell, 0, 0, 1.0) + episode(fam.id(), 2, cell, 0, 0, 0.0));
+  }
+  const run_collection c = run_collection::open({dir.string()});
+  ASSERT_EQ(c.episodes().size(), 4u);
+  EXPECT_EQ(c.episodes()[0].text("policy"), "cell_a");
+  EXPECT_EQ(c.episodes()[3].text("policy"), "cell_b");
+  for (const run_row &r : c.episodes())
+    EXPECT_EQ(r.num("world.resolved"), 1.0); // each cell's family, relative to its own index
+  EXPECT_TRUE(c.notes().empty());
+}

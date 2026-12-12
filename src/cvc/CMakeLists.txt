@@ -650,6 +650,7 @@ set(SOURCE_FILES
   nav/nav_scrub.cpp
   nav/run_log.cpp
   nav/run_collection.cpp
+  nav/runs_view.cpp
   nav/rollout_plant.cpp
   nav/dyn4_ledger.cpp
   ph/compose.cpp

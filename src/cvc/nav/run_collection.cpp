@@ -628,6 +628,8 @@ public:
     return false;
   }
 
+  const std::vector<double> &edges() const { return edges_; }
+
 private:
   run_bins b_;
   std::vector<double> edges_;
@@ -730,7 +732,22 @@ std::string run_value::as_text() const {
 
 const run_value *run_row::get(const std::string &column) const {
   auto it = cells.find(column);
-  return it == cells.end() ? nullptr : &it->second;
+  if (it != cells.end())
+    return &it->second;
+  if (world) {
+    auto w = world->find(column);
+    if (w != world->end())
+      return &w->second;
+  }
+  return nullptr;
+}
+
+std::map<std::string, run_value> run_row::all_cells() const {
+  std::map<std::string, run_value> out = cells;
+  if (world)
+    for (const auto &[k, v] : *world)
+      out.emplace(k, v);
+  return out;
 }
 
 double run_row::num(const std::string &column) const {
@@ -753,10 +770,26 @@ run_collection run_collection::open(const std::vector<std::string> &paths) {
       throw std::runtime_error("run_collection: no such file or directory: " + p);
     if (fs::is_directory(path)) {
       const fs::path idx = path / "index.jsonl";
-      if (fs::exists(idx))
+      if (fs::exists(idx)) {
         c.add_index(read_text(idx.string()), path.string(), idx.string());
-      else
+        continue;
+      }
+      // No index of its own: every index beneath it (a campaign's cells, each indexed in its own
+      // directory), each read relative to its own directory; with none, its run logs and
+      // histories indexed here.
+      std::vector<fs::path> found;
+      for (auto it = fs::recursive_directory_iterator(
+               path, fs::directory_options::skip_permission_denied);
+           it != fs::recursive_directory_iterator(); ++it) {
+        const std::string name = it->path().filename().string();
+        if (it->is_regular_file() && (name == "index.jsonl" || ends_with(name, ".runs.jsonl")))
+          found.push_back(it->path());
+      }
+      std::sort(found.begin(), found.end());
+      if (found.empty())
         c.add_index(index_directory(path.string()), path.string(), path.string());
+      for (const fs::path &f : found)
+        c.add_index(read_text(f.string()), f.parent_path().string(), f.string());
       continue;
     }
     const std::string name = path.filename().string();
@@ -800,14 +833,22 @@ void run_collection::add_specs(const std::string &registry_jsonl) {
     const world::world_spec spec = world::world_spec_from_json(spec_text);
     const std::string id = world::world_id(spec);
     auto &cells = worlds_[id];
-    if (cells.empty())
-      spec_cells(spec, cells);
+    if (!cells) {
+      cells = std::make_shared<std::map<std::string, run_value>>();
+      spec_cells(spec, *cells);
+    }
   }
   resolve_all();
 }
 
 void run_collection::add_index(const std::string &text, const std::string &base,
                                const std::string &source) {
+  add_index(text, base, source, [](const std::string &path) { return read_text(path); });
+}
+
+void run_collection::add_index(const std::string &text, const std::string &base,
+                               const std::string &source,
+                               const std::function<std::string(const std::string &)> &read) {
   const auto lines = lines_of(text);
   if (lines.empty())
     return;
@@ -848,7 +889,7 @@ void run_collection::add_index(const std::string &text, const std::string &base,
         }
         const std::string path = resolve_path(base, f.s);
         try {
-          world::world_family fam = world::world_family::from_json(read_text(path));
+          world::world_family fam = world::world_family::from_json(read(path));
           const std::string id = fam.id();
           families_.emplace(id, std::move(fam));
         } catch (const std::exception &e) {
@@ -857,7 +898,7 @@ void run_collection::add_index(const std::string &text, const std::string &base,
       }
     if (const tj::value *specs = w->get("specs"); specs && specs->is_string()) {
       try {
-        add_specs(read_text(resolve_path(base, specs->s)));
+        add_specs(read(resolve_path(base, specs->s)));
       } catch (const std::exception &e) {
         notes_.push_back(source + ": specs " + specs->s + ": " + e.what());
       }
@@ -920,8 +961,19 @@ void run_collection::finish_row(run_row &r) {
       try {
         const world::world_family &f = *found;
         const auto i = static_cast<std::uint64_t>(member);
-        const world::world_spec spec = f.member(i);
-        const std::string mid = world::world_id(spec);
+        // a member's id and cells are worked out once: a collection has many episodes a world
+        auto known = member_ids_.find({f.id(), i});
+        if (known == member_ids_.end()) {
+          const world::world_spec spec = f.member(i);
+          const std::string sid = world::world_id(spec);
+          auto &cells = worlds_[sid];
+          if (!cells) {
+            cells = std::make_shared<std::map<std::string, run_value>>();
+            spec_cells(spec, *cells);
+          }
+          known = member_ids_.emplace(std::make_pair(f.id(), i), sid).first;
+        }
+        const std::string &mid = known->second;
         if (!id.empty() && id != mid) {
           notes_.push_back("episode world " + world::world_short_id(id) + " is not family " +
                            world::world_short_id(f.id()) + " member " + std::to_string(i) + " (" +
@@ -929,10 +981,6 @@ void run_collection::finish_row(run_row &r) {
         } else {
           id = mid;
           r.cells["world"] = run_value::string(id);
-          auto &cells = worlds_[id];
-          if (cells.empty()) {
-            spec_cells(spec, cells);
-          }
         }
       } catch (const std::exception &e) {
         notes_.push_back("family " + world::world_short_id(fam) + " member " +
@@ -951,8 +999,7 @@ void run_collection::finish_row(run_row &r) {
     r.cells["world.resolved"] = run_value::number(0.0);
     return;
   }
-  for (const auto &[k, v] : it->second)
-    r.cells[k] = v;
+  r.world = it->second;
   r.cells["world.resolved"] = run_value::number(1.0);
 }
 
@@ -963,9 +1010,14 @@ void run_collection::resolve_all() {
 
 std::vector<std::string> run_collection::columns() const {
   std::set<std::string> s;
-  for (const run_row &r : episodes_)
+  std::set<const void *> worlds;
+  for (const run_row &r : episodes_) {
     for (const auto &kv : r.cells)
       s.insert(kv.first);
+    if (r.world && worlds.insert(r.world.get()).second)
+      for (const auto &kv : *r.world)
+        s.insert(kv.first);
+  }
   return {s.begin(), s.end()};
 }
 
@@ -990,7 +1042,7 @@ std::vector<std::size_t> run_collection::where(const std::string &expr) const {
 
 std::map<std::string, run_value> run_collection::world_columns(const std::string &world_id) const {
   auto it = worlds_.find(world_id);
-  return it == worlds_.end() ? std::map<std::string, run_value>{} : it->second;
+  return it == worlds_.end() || !it->second ? std::map<std::string, run_value>{} : *it->second;
 }
 
 // ── indexing a directory ──
@@ -1161,6 +1213,13 @@ std::string index_directory(const std::string &dir) {
 }
 
 // ── statistics ──
+
+std::vector<double> run_bin_edges(const run_collection &c, const std::vector<std::size_t> &rows,
+                                  const run_bins &bins, const std::string &cluster) {
+  if (bins.column.empty() || bins.each)
+    return {};
+  return binner(c, rows, bins, cluster).edges();
+}
 
 run_aggregate aggregate(const run_collection &c, const std::vector<std::size_t> &rows,
                         const std::string &metric, const std::vector<std::string> &group_by,

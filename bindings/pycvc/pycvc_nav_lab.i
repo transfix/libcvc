@@ -867,7 +867,7 @@ inline PyObject *rows_list(const std::vector<cvc::nav::run_row> &rows, const std
   PyObject *list = PyList_New(0);
   for (std::size_t i : which) {
     PyObject *d = PyDict_New();
-    for (const auto &[k, v] : rows[i].cells)
+    for (const auto &[k, v] : rows[i].all_cells())
       put(d, k.c_str(), v.text ? str(v.str) : PyFloat_FromDouble(v.num));
     PyList_Append(list, d);
     Py_DECREF(d);

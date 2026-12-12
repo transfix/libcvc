@@ -35,6 +35,7 @@
 #include <cvc/model/model_file_io.h> // read_model_from_memory
 #include <cvc/mol/f2d_io.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/nav/run_collection.h>
 #include <cvc/net/http_client.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex
@@ -335,6 +336,37 @@ void decode_point_classes(DataDecode &d) {
   d.out("classes").data(boost::any(std::shared_ptr<const cvc::point_classes>(std::move(pc))));
 }
 
+// A run collection (cvc/nav/run_collection.h, docs/roadmap/NAV_RUN_COLLECTIONS.md): its
+// cvc.nav.runs/1 index (index.jsonl, else the first *.runs.jsonl), and the family files and spec
+// registry the index names, read from the dataset's files; at `runs` (its value the episodes'
+// count) a cvc::nav::run_collection, and `trainings` (their count). An episode's log path is a
+// path among the dataset's files.
+void decode_nav_runs(DataDecode &d) {
+  const cvc::archive::file *idx = d.find("index.jsonl");
+  if (!idx)
+    for (const auto &f : d.files)
+      if (f.path.size() > 11 && f.path.compare(f.path.size() - 11, 11, ".runs.jsonl") == 0) {
+        idx = &f;
+        break;
+      }
+  if (!idx)
+    throw std::runtime_error("nav_runs: no index.jsonl or *.runs.jsonl among the dataset's files");
+  const std::size_t slash = idx->path.rfind('/');
+  const std::string dir = slash == std::string::npos ? std::string() : idx->path.substr(0, slash);
+  auto c = std::make_shared<cvc::nav::run_collection>();
+  c->add_index(*idx->bytes, dir, idx->path, [&d](const std::string &path) {
+    std::string p = path;
+    std::replace(p.begin(), p.end(), '\\', '/');
+    const DataBytes b = d.file(p);
+    if (!b)
+      throw std::runtime_error("nav_runs: " + p + " is not among the dataset's files");
+    return *b;
+  });
+  d.out("runs").value(std::to_string(c->episodes().size()));
+  d.out("trainings").value(std::to_string(c->trainings().size()));
+  d.out("runs").data(boost::any(std::shared_ptr<const cvc::nav::run_collection>(std::move(c))));
+}
+
 // A contour stack (cvc/geometry/contours.h: any format the app reads, by extension), at `contours`.
 // A Reconstruct series is its .ser and the section files beside it: an archive's, or the files a
 // page preloads with it; the .ser (else the one contour file) is what is read.
@@ -551,6 +583,7 @@ struct decoder_table {
       {"heightfield", decode_heightfield},
       {"city_bundle", decode_city_bundle},
       {"point_classes", decode_point_classes},
+      {"nav_runs", decode_nav_runs},
       {"volume_grid_session", decode_volume_grid_session},
       {"contours", decode_contours},
       {"molecule", decode_molecule},
