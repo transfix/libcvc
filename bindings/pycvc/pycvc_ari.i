@@ -149,6 +149,7 @@ PYCVC_ARI_NOGIL(cvc::gl::ariadne::AriRuntime::~AriRuntime)
 // shared with this module through SWIG's type table.
 %ignore cvc::gl::ariadne::AriRuntime::register_function;
 %ignore cvc::gl::ariadne::AriRuntime::register_async_function;
+%feature("kwargs") cvc::gl::ariadne::AriRuntime::set_document_args;
 %extend cvc::gl::ariadne::AriRuntime {
   void register_host_function(const pycvc::host_function &f) {
     if (f.is_async())
@@ -160,6 +161,14 @@ PYCVC_ARI_NOGIL(cvc::gl::ariadne::AriRuntime::~AriRuntime)
   // pycvc.world_entities(app, capsule) reaches the world it runs. The capsule does not own it.
   PyObject *app_runtime_capsule() {
     return PyCapsule_New(&$self->app_runtime(), "cvc.ariadne.AppRuntime", nullptr);
+  }
+  // The document's command line, as pycvc.AriApp's (pycvc.ari.Host.load passes it): call before
+  // load(). argv (a list of str, through pycvc.i's StringVector) becomes <prefix>.argv and what the
+  // document's args: block parses; `invocation` starts its usage text; with `validate` false argv
+  // is not checked and declared arguments take their defaults.
+  void set_document_args(const std::vector<std::string> &argv,
+                         const std::string &invocation = std::string(), bool validate = true) {
+    $self->app_runtime().set_document_args(argv, invocation, validate);
   }
 }
 

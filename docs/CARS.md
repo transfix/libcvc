@@ -480,7 +480,11 @@ are built this way.
   Last, `--uri` points `data.city` at that world.
 - **Worlds.** `C.make_world(host, kind)` builds the world `run.world` names, from the document's
   `data.city`, its `world.*` keys or a flat square. `C.show_world(host, kind, doc)` shows only
-  that one in the scene.
+  that one in the scene. On the document's own world (OW7k), `C.bring_up_world(host, kind)` turns
+  on the scene's world (`kind` sets `scene.world.source`; `regenerate=True` asks a generated one
+  anew) and waits for it, and `C.host_world(host)` is a `World` over it. `HostCars(..., color=)`
+  draws its cars as boxes in that colour, for an archetype with `look: { box: true }`;
+  `pycvc_gl.nav_lab` spawns each arm that way.
 - **State.** `C.state_from(world, x, y, heading, speed, goal, ...)` makes a `CarsState` from your
   own arrays, with its ranges and contacts worked out on the world. `CarsLog`, the pictures and the
   panels then take your cars as they take `Cars`'.

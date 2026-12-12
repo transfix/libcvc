@@ -20,6 +20,7 @@
 #include <cvc/ariadne/grants.h>
 #include <cvc/ariadne/input.h>
 #include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/mount_scene.h> // a mount's datasets
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/widget.h>
 #include <cvc/core/app.h>
@@ -501,6 +502,119 @@ root:
   ASSERT_TRUE(ok.ok) << ok.error;
   ASSERT_TRUE(ok.wrapper.command_line);
   EXPECT_TRUE(ok.wrapper.command_line->parsed.errors.empty());
+  fs::remove_all(dir);
+}
+
+// docs/roadmap/ARIADNE_SHELL.md 4.6: a fragment's dataset whose uri: is { arg: <name> } takes that
+// argument of its own command line, as the outermost document's takes its own. A relative value
+// resolves where it was written: one the argv passes in the directory of the document that passes
+// it, an args: default in the fragment's. One not given with no default, one its args: block does
+// not declare, and every one in a fragment with no args: block are left out, each with a warning.
+// A mounts: entry's alike, its argv relative to the slot's document.
+TEST(AriadneGrantsLoader, AFragmentsArgDatasetTakesItsOwnCommandLine) {
+  const TempPath dir("ariadne_grants_loader_arg_data");
+  write_doc(dir, "app/viewer.ari", R"(meta: { name: Viewer, min_libcvc: "0.0.0" }
+args:
+  model: string
+  table: { type: string, default: t.json }
+  extra: string
+data:
+  m: { uri: { arg: model }, as: json }
+  t: { uri: { arg: table }, as: json }
+  x: { uri: { arg: extra }, as: json }
+  u: { uri: { arg: nowhere }, as: json }
+  w: { uri: w.json, as: json }
+)");
+  write_doc(dir, "plain.ari", R"(meta: { name: Plain, min_libcvc: "0.0.0" }
+data:
+  p: { uri: { arg: model }, as: json }
+)");
+  const fs::path doc = write_doc(dir, "doc.ari", R"(meta: { name: Doc, min_libcvc: "0.0.0" }
+root:
+  - load: app/viewer.ari
+    as: given
+    argv: [--model, data/m.json]
+  - load: app/viewer.ari
+    as: bare
+  - load: plain.ari
+    as: plain
+    argv: [--model, m.json]
+)");
+  const fs::path root = dir;
+  const fs::path app_dir = root / "app";
+  cvc::app app;
+  const LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  std::string all;
+  for (const std::string &w : r.warnings)
+    all += w + "\n";
+  const auto mount = [&](const std::string &as) -> const MountScene * {
+    for (const Widget &w : r.root.children)
+      if (w.scope == "includes." + as)
+        return w.mount_scene.get();
+    return nullptr;
+  };
+  const auto names = [](const MountScene &ms) {
+    std::string out;
+    for (const DataSpec &d : ms.data)
+      out += (out.empty() ? "" : " ") + d.name;
+    return out;
+  };
+  const auto find = [](const MountScene &ms, const std::string &name) -> const DataSpec * {
+    for (const DataSpec &d : ms.data)
+      if (d.name == name)
+        return &d;
+    return nullptr;
+  };
+
+  const MountScene *given = mount("given");
+  ASSERT_NE(given, nullptr);
+  EXPECT_EQ(names(*given), "m t w") << all;
+  const DataSpec *m = find(*given, "m");
+  ASSERT_NE(m, nullptr);
+  EXPECT_EQ(m->uri, "data/m.json");
+  EXPECT_TRUE(fs::equivalent(m->base, root)) << "the argv's: the passing document's dir";
+  const DataSpec *t = find(*given, "t");
+  ASSERT_NE(t, nullptr);
+  EXPECT_EQ(t->uri, "t.json");
+  EXPECT_TRUE(fs::equivalent(t->base, app_dir)) << "a default is the fragment's own";
+  EXPECT_TRUE(fs::equivalent(find(*given, "w")->base, app_dir));
+  EXPECT_NE(all.find("data.x: its uri is the argument 'extra', which was not given"),
+            std::string::npos)
+      << all;
+  EXPECT_NE(all.find("data.u: its uri is the argument 'nowhere', which its args: block does not "
+                     "declare"),
+            std::string::npos)
+      << all;
+
+  const MountScene *bare = mount("bare");
+  ASSERT_NE(bare, nullptr);
+  EXPECT_EQ(names(*bare), "t w") << "no argv: only the default's";
+  EXPECT_TRUE(fs::equivalent(find(*bare, "t")->base, app_dir));
+  EXPECT_NE(all.find("data.m: its uri is the argument 'model', which was not given"),
+            std::string::npos)
+      << all;
+
+  EXPECT_EQ(mount("plain"), nullptr) << "its one dataset left out, it carries nothing";
+  EXPECT_NE(all.find("data.p: its uri is the argument 'model', which no args: block declares"),
+            std::string::npos)
+      << all;
+
+  MountRequest rq;
+  rq.uri = "app/viewer.ari";
+  rq.as = "v";
+  rq.base_dir = dir.string();
+  rq.has_argv = true;
+  rq.argv = {"--model=other.json", "--table", "/abs/t.json"};
+  const MountResult opened = load_mount(app, rq);
+  ASSERT_TRUE(opened.ok) << opened.error;
+  ASSERT_NE(opened.wrapper.mount_scene, nullptr);
+  const MountScene &ms = *opened.wrapper.mount_scene;
+  EXPECT_EQ(names(ms), "m t w");
+  EXPECT_EQ(find(ms, "m")->uri, "other.json");
+  EXPECT_TRUE(fs::equivalent(find(ms, "m")->base, root)) << "the slot's document's dir";
+  EXPECT_EQ(find(ms, "t")->uri, "/abs/t.json") << "given, so not the default";
+  EXPECT_TRUE(fs::equivalent(find(ms, "t")->base, root));
   fs::remove_all(dir);
 }
 

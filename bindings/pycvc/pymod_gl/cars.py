@@ -68,6 +68,10 @@ try:
 except Exception:  # pragma: no cover - pycvc is what drives the cars
     pycvc = None
 
+from pycvc_gl.meshes import box as _box
+from pycvc_gl.meshes import car_mesh as _car_mesh
+from pycvc_gl.meshes import merge as _merge
+
 #: The plants a world document runs its vehicles on (GymCars' ``vehicle``).
 GYM_PLANTS = ("jolt", "kinematic", "dynamic", "dynamic4w", "dynamicboat")
 #: The tick (s): the controller runs once per tick, and the world steps once. libcvc's one
@@ -1124,6 +1128,49 @@ def _grid_height(g):
     return height
 
 
+def host_world(host) -> World:
+    """The world the host's document runs, as a :class:`World` over its grid (the navigators'
+    occupancy, bounds and heights; ``kind`` its ``scene.world.source``), for free points, goals and
+    heights. Raises RuntimeError while it has none (no world with vehicles, or not made yet)."""
+    g = host.entities.grid() if host.entities.available() else None
+    if g is None:
+        raise RuntimeError("the host's world has no grid yet (a world: vehicles: block, made)")
+    occ = np.ascontiguousarray(g["occupancy"], np.uint8)
+    kind = host.get("scene.world.source") or "host"
+    return World(kind, occ, tuple(g["bounds"]), _grid_height(g), None, {"source": kind})
+
+
+def world_ready(host, rev0=None) -> bool:
+    """The host's document's world is up (its grid made), and not the one at ``rev0`` (a switch:
+    ``scene.world.rev`` before it)."""
+    return (host.get("scene.world.ready") == "1"
+            and (rev0 is None or (host.get("scene.world.rev") or "") != rev0)
+            and host.entities.available() and host.entities.grid() is not None)  # fmt: skip
+
+
+def bring_up_world(host, kind=None, *, regenerate=False, timeout=180.0):
+    """Switch the host's document's world to ``kind`` (``scene.world.source``: data, generated,
+    flat; None keeps the one on) and run frames until it is up, ``regenerate`` asking a generated
+    world for a new one from the ``world.*`` keys as they are now (its node read the document's at
+    load). Austin comes from cvcpkg.org on its first run. Raises RuntimeError when it is not up in
+    ``timeout`` s."""
+    import time
+
+    rev0 = None
+    if (kind is not None and host.get("scene.world.source") != kind) or regenerate:
+        rev0 = host.get("scene.world.rev") or ""
+    if kind is not None:
+        host.set("scene.world.source", kind)
+    if regenerate:
+        host.set("world.request", "regenerate")
+    t0 = time.monotonic()
+    while not world_ready(host, rev0) and time.monotonic() - t0 < timeout:
+        host.step(1.0 / 60.0)
+    if not world_ready(host, rev0):
+        why = host.get("scene.world.status") or "no status"
+        raise RuntimeError(f"the document's world did not come up in {timeout:g} s ({why})")
+
+
 def host_vehicles(spec, n, archetypes) -> list[tuple[str, str]]:
     """Each of ``n`` cars' (archetype, plant) in a world document whose archetypes are
     ``archetypes`` (names), from ``spec``: an archetype's name (its own plant), or one of
@@ -1165,11 +1212,11 @@ class HostCars:
     positions, the rear axle) place the cars and their goals, facing their goals; else free points
     of the world's grid (``seed``). ``nav_weights`` is a ``.cvcnav`` policy for every car's nav@1
     (held to ``sha256`` when given; "" the built-in net), ``collision_group`` puts them in one
-    (OW7i: arms in one world that do not meet). With ``prefix`` (the host's document prefix) the
-    world's navigators read the settings under ``<prefix>.nav`` before each tick
-    (``WorldEntities.set_nav_keys``), so the template's Settings apply live. The rays are the
-    world's (``WorldEntities.rays``, from each chassis's centre); with ``navigator`` each tick's
-    drive telemetry is :attr:`CarsState.nav`.
+    (OW7i: arms in one world that do not meet), ``color`` ((r, g, b) in [0, 1]) tints a box look.
+    With ``prefix`` (the host's document prefix) the world's navigators read the settings under
+    ``<prefix>.nav`` before each tick (``WorldEntities.set_nav_keys``), so the template's Settings
+    apply live. The rays are the world's (``WorldEntities.rays``, from each chassis's centre);
+    with ``navigator`` each tick's drive telemetry is :attr:`CarsState.nav`.
 
     The world runs in the host's local holon (OW7h, ARIADNE_WORLDS.md §18.11): each frame there,
     or between frames on a thread of its own (``Host(world_thread=True)``). Each call waits for it
@@ -1182,7 +1229,7 @@ class HostCars:
 
     def __init__(self, host, n=6, vehicle=None, *, seed=0, navigator=False, rays=16,
                  range_m=60.0, starts=None, goals=None, nav_weights="", sha256="",
-                 collision_group=0, prefix=None):  # fmt: skip
+                 collision_group=0, prefix=None, color=None):  # fmt: skip
         self.host = host
         self.ents = host.entities
         if not self.ents.available():
@@ -1196,16 +1243,11 @@ class HostCars:
         self.vehicle = vehicle
         self.nav_weights, self.sha256 = str(nav_weights or ""), str(sha256 or "")
         self.collision_group = int(collision_group)
+        self.color = None if color is None else tuple(float(c) for c in color)
         self.starts = None if starts is None else np.asarray(starts, float).reshape(self.n, 2)
         self.goals0 = None if goals is None else np.asarray(goals, float).reshape(self.n, 2)
         self.ents.set_wander(False)
-        g = self.ents.grid()
-        if g is None:
-            raise RuntimeError("the host's world has no grid yet (step a frame after load)")
-        occ = np.ascontiguousarray(g["occupancy"], np.uint8)
-        kind = host.get("scene.world.source") or "host"
-        self.world = World(kind, occ, tuple(g["bounds"]), _grid_height(g), None,
-                           {"source": kind})  # fmt: skip
+        self.world = host_world(host)
         if prefix is not None:
             self.ents.set_nav_keys(True, str(prefix))
         self.ents.set_drive_telemetry(self.navigator)
@@ -1242,7 +1284,7 @@ class HostCars:
                 at = (float(self.starts[k, 0]), float(self.starts[k, 1]), float(yaw[k]))
             i = self.ents.spawn(archetype, controller="nav@1", at=at, policy=self.nav_weights,
                                 sha256=self.sha256, collision_group=self.collision_group,
-                                plant=plant)  # fmt: skip
+                                plant=plant, color=self.color)  # fmt: skip
             if not i:
                 raise RuntimeError(f"car {k}: {self.ents.why()}")
             self.ids.append(int(i))
@@ -1669,53 +1711,6 @@ def copy_template(dest, force=False) -> int:
     return 0
 
 
-def _box(x0, y0, x1, y1, z0, z1):
-    v = [
-        x0,
-        y0,
-        z0,
-        x1,
-        y0,
-        z0,
-        x1,
-        y1,
-        z0,
-        x0,
-        y1,
-        z0,
-        x0,
-        y0,
-        z1,
-        x1,
-        y0,
-        z1,
-        x1,
-        y1,
-        z1,
-        x0,
-        y1,
-        z1,
-    ]
-    t = [4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7]
-    return [float(a) for a in v], t
-
-
-def _merge(meshes):
-    verts, tris = [], []
-    for v, t in meshes:
-        b = len(verts) // 3
-        verts += v
-        tris += [b + k for k in t]
-    return verts, tris
-
-
-def _car_mesh(length, width, height):
-    """A body and a cabin set back from its nose, +X forward, base at z = 0, centred."""
-    hl, hw = 0.5 * length, 0.5 * width
-    return _merge([_box(-hl, -hw, hl, hw, 0.12 * height, 0.55 * height),
-                   _box(-0.6 * hl, -0.85 * hw, 0.25 * hl, 0.85 * hw, 0.55 * height, height)])  # fmt: skip
-
-
 def add_args(p):
     """Add the flags :func:`run` shares with any host built on these pieces to the
     ``argparse`` parser ``p``: ``--world``, ``--uri``, ``--data-path`` (the world), ``--set``,
@@ -1915,10 +1910,8 @@ def run(controller, params: dict, *, cost=None, doc=None, argv=None) -> int:
     def world_rev():
         return host.get("scene.world.rev") or ""
 
-    def world_ready(rev0=None):
-        """The document's world is up (its grid made), and not the one at rev0 (a switch)."""
-        return (host.get("scene.world.ready") == "1" and (rev0 is None or world_rev() != rev0)
-                and host.entities.available() and host.entities.grid() is not None)  # fmt: skip
+    def world_up(rev0=None):
+        return world_ready(host, rev0)
 
     def switch_world(kind=None, request=None):
         """Switch the template's world to ``kind`` (run.world: data, generated, flat) or ask its
@@ -1965,27 +1958,14 @@ def run(controller, params: dict, *, cost=None, doc=None, argv=None) -> int:
             build()
 
     try:
-        rev0 = None
         if not args.world_doc and not args.gym:
             # The template's world: run.world's, made from the world.* keys as the run set them
             # (the generated_world node read the document's at load; an edit waits for a request).
             want = host.get("run.world") or "data"
-            regen = want == "generated" and any(k.startswith("world.") for k in overrides)
-            if host.get("scene.world.source") != want or regen:
-                rev0 = world_rev()
-            host.set("scene.world.source", want)
-            if regen:
-                host.set("world.request", "regenerate")
-        if not args.gym:
-            # Wait for the document's world (Austin comes from cvcpkg.org on its first run).
-            import time
-
-            t0 = time.monotonic()
-            while not world_ready(rev0) and time.monotonic() - t0 < 180.0:
-                host.step(1.0 / 60.0)
-            if not world_ready(rev0):
-                why = host.get("scene.world.status") or "no status"
-                raise RuntimeError(f"the document's world did not come up in 180 s ({why})")
+            bring_up_world(host, want, regenerate=want == "generated"
+                           and any(k.startswith("world.") for k in overrides))  # fmt: skip
+        elif not args.gym:
+            bring_up_world(host)  # --world-doc: whichever world it has on
         build()
     except Exception as e:  # noqa: BLE001
         print(f"cars: {e}", file=sys.stderr)
@@ -2011,7 +1991,7 @@ def run(controller, params: dict, *, cost=None, doc=None, argv=None) -> int:
     @host.on_frame
     def tick(dt):
         if st.get("pending") is not None:  # the world is switching: the cars wait for it
-            if not world_ready(st["pending"]):
+            if not world_up(st["pending"]):
                 return
             st["pending"] = None
             build()  # the old cars go, new ones spawn on it

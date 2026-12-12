@@ -1973,6 +1973,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_rasters.h)
 # readers (4.6). Without sandbox processes the route has no process and every decode fails.
 list(APPEND SOURCE_FILES ariadne/sandbox_readers.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_readers.h)
+# SH17f: moving a running application out (4.14): the snapshot's bytes and the moved pids'
+# forwarder. It needs no pipe of its own.
+list(APPEND SOURCE_FILES ariadne/sandbox_move.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_move.h)
 # The world's rules (ARIADNE_WORLDS.md WD2): revisioned sections, the world: block, and the four
 # rules sections on a room's wire.
 list(APPEND SOURCE_FILES ariadne/section.cpp ariadne/world_rules.cpp ariadne/conference/room_rules.cpp)

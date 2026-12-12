@@ -2621,6 +2621,8 @@ int async_scheduler::restore_with(cvc::state &node, const restore_env_fn &env_fo
                  std::span<const environment_ptr>(&env.env, 1), scopes);
   if (env.keep_alive)
     proc->keep_alive = std::move(env.keep_alive);
+  if (env.account) // SH17f: charged to its host's frame account, as a new process is
+    adopt_account(*proc, env.account);
   const int pid = proc->pid;
   return restore_at(std::move(proc), pid, false, env.context).pid;
 }
@@ -2863,6 +2865,8 @@ family_restored async_scheduler::restore_family(cvc::state &node, const restore_
       p->parent_pid = -1; // one outside it would name whoever has that pid here
     if (envs[i].keep_alive)
       p->keep_alive = envs[i].keep_alive; // a group's members share it, as they did
+    if (envs[i].account)
+      adopt_account(*p, envs[i].account); // and its frame account (SH17f)
     process &added = restore_at(std::move(p), at[i], /*ordered=*/true, envs[i].context);
     if (!is_finished(added.status))
       procs_.set_frozen(added, true); // restored frozen: the host thaws the family
