@@ -39,6 +39,12 @@ EXPECT = [
 ]
 # The driver empties the key file before SIGHUP: an empty set is taken, refusing every token.
 EXPECT_HUP = r"calls: SIGHUP: 0 key\(s\) from"
+# With --ari, the run-time links' (CR2): an ari document opens call links itself.
+EXPECT_ARI = [
+    r"call cr2call1: 77 joined as call_",
+    r"call cr2call1: 79 refused \(expired\) over ws",
+    r"call cr2call2: 78 joined as call_",
+]
 # With --program call_stream_hooks.py: its hooks hear the main room's streams, and nothing of the
 # call room's (A1 to A2).
 EXPECT_PROGRAM = [
@@ -55,6 +61,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--relay", required=True)
     ap.add_argument("--client", required=True)
+    ap.add_argument("--ari", help="ari, to run --ari-doc against the relay (CR2's run-time links)")
+    ap.add_argument("--ari-doc")
     ap.add_argument("--program", help="arisrvx's Python program: the streams run")
     a = ap.parse_args()
     expect = EXPECT_PROGRAM if a.program else EXPECT
@@ -121,6 +129,8 @@ def main() -> int:
                      f"127.0.0.1:{port['ws']}", rcon],
                     timeout=100)
                 status = client.returncode
+                if a.ari and status == 0:
+                    status = run_ari(a, d, port)
                 if hasattr(signal, "SIGHUP"):
                     with open(os.path.join(d, "keys.json"), "w") as f:
                         f.write('{"keys":[]}\n')
@@ -141,7 +151,7 @@ def main() -> int:
         out = "".join(lines)
         print("---- relay ----")
         print(out)
-        missing = [e for e in expect if not re.search(e, out)]
+        missing = [e for e in expect + (EXPECT_ARI if a.ari else []) if not re.search(e, out)]
         if not a.program and hasattr(signal, "SIGHUP") and not re.search(EXPECT_HUP, out):
             missing.append(EXPECT_HUP)
         for e in missing:
@@ -162,6 +172,38 @@ def main() -> int:
             print(f"calls_e2e: the client exited {status}")
         ok = status == 0 and not missing and not heard and not leaked and relay_status == 0
         return 0 if ok else 1
+
+
+def run_ari(a, d, port) -> int:
+    """The ari document's tests, as a device whose seed this picks: its call tokens name that
+    device's key for the URL it dials (relay-device-key), so they are minted now the port is known."""
+    seed = os.urandom(32).hex()
+    url = f"ws://127.0.0.1:{port['ws']}"
+
+    def tool(*args) -> str:
+        return subprocess.run([a.client, *args], capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    sets = {
+        "calls.url": url,
+        "calls.dk": tool("device-key", seed, url),
+        "calls.token": tool("mint", d, seed, url, "cr2call1", "77"),
+        "calls.token2": tool("mint", d, seed, url, "cr2call2", "78"),
+        "calls.late": tool("mint", d, seed, url, "cr2call1", "79", "-60"),
+        "calls.room": "ctest",
+    }
+    args = [a.ari, "test", "--tap", "--relay", f"grpc://127.0.0.1:{port['grpc']}", "--relay-room",
+            "ctest"]
+    for k, v in sets.items():
+        args += ["--set", f"{k}={v}"]
+    args.append(a.ari_doc)
+    env = dict(os.environ, CVC_DEVICE_KEY=seed)
+    print("calls_e2e: ari " + a.ari_doc)
+    sys.stdout.flush()
+    done = subprocess.run(args, env=env, timeout=120)
+    if done.returncode != 0:
+        print(f"calls_e2e: ari exited {done.returncode}")
+    return done.returncode
 
 
 if __name__ == "__main__":

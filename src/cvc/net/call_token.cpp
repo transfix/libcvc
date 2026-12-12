@@ -304,5 +304,18 @@ call_token_check check_call_token(const std::string &jwt, const call_key_set &ke
   return out;
 }
 
+std::string call_token_call(const std::string &jwt) {
+  const std::size_t a = jwt.find('.');
+  const std::size_t b = a == std::string::npos ? a : jwt.find('.', a + 1);
+  if (b == std::string::npos || jwt.size() > kCallTokenMax)
+    return std::string();
+  const std::optional<std::string> payload = strict_base64url(jwt.substr(a + 1, b - a - 1));
+  const std::optional<json_lite::Value> p = payload ? json_lite::parse(*payload) : std::nullopt;
+  if (!p || !p->is_object())
+    return std::string();
+  const std::string call = text(p->get("call")).value_or("");
+  return valid_call_id(call) ? call : std::string();
+}
+
 } // namespace net
 } // namespace cvc

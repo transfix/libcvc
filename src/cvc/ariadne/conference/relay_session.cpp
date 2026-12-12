@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/conference/relay_links.h>
 #include <cvc/ariadne/conference/relay_session.h>
 #include <cvc/ariadne/conference/room_calls.h>
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path
@@ -332,6 +333,7 @@ struct relay_session::impl {
   std::vector<scope_use> uses;
   bool resubscribe = false; // a namespace added once joined: dial again for its snapshot
   bool own_writes = false;  // own_writes_only(): it sends only its participant's subtree
+  bool own_room = false;    // own_room_only(): it takes only its room's subtree and subscriptions
   // The shard first: a link (whose transport's destructor stops its reader) goes before it.
   std::unique_ptr<cvc::state_cluster_shard> shard;
   std::unique_ptr<link> live;
@@ -357,18 +359,20 @@ struct relay_session::impl {
       }
   }
 
-  enum class phase { idle, waiting, dialing, joined, backoff };
+  enum class phase { idle, waiting, dialing, joined, backoff, ended };
   phase now = phase::idle;
   bool started = false;
   std::uint64_t joins = 0;
   std::chrono::steady_clock::time_point next_try;
   std::chrono::seconds wait{1};
   std::string why;      // the last attempt's failure
+  bool once = false;    // set_once: one connection, never dialed again
+  std::string refusal;  // what the relay said as it closed or refused the last link (dial_mu)
   std::string rejected; // the token the relay last refused (its credential is renewed first)
 
   // The dial in flight, on its own thread; its result, taken by pump().
   std::thread dialer;
-  std::mutex dial_mu;
+  mutable std::mutex dial_mu;
   bool dial_done = false;
   std::unique_ptr<link> dialed;
   outcome dial_outcome = outcome::no_token;
@@ -421,7 +425,9 @@ struct relay_session::impl {
     // As arigl's conference session: the shard replicates conf (this host's participant subtree)
     // and applies only what it subscribed to: conf, and the published namespaces.
     shard = std::make_unique<cvc::state_cluster_shard>(app, "conf", pid, "conf");
-    shard->add_interest("conf");
+    shard->add_interest(own_room ? "conf.rooms." + j.room : std::string("conf"));
+    if (own_writes)
+      shard->add_publish_prefix(room_participant_path(j.room, pid));
     for (const std::string &ns : j.subscribe)
       shard->add_interest(ns);
     shard->set_enforce_interest(true);
@@ -535,10 +541,22 @@ struct relay_session::impl {
     // there it looks like no answer.)
     if (!ok) {
       o = outcome::unreachable;
+      note_refusal(*l);
       l->stop(shard.get());
       return nullptr;
     }
     return l;
+  }
+
+  // What L's transport heard the relay say as it ended (a refusal's reason), kept for refusal().
+  void note_refusal(const link &l) {
+    if (!l.tp)
+      return;
+    const std::string r = l.tp->refusal();
+    if (r.empty())
+      return;
+    std::lock_guard<std::mutex> lk(dial_mu);
+    refusal = r;
   }
 
   // Connect with `token` and wait, at most `timeout`, for the relay's Hello. On this thread.
@@ -553,6 +571,7 @@ struct relay_session::impl {
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     if (gone || !l->admitted(gone)) {
       o = gone ? outcome::refused : outcome::silent;
+      note_refusal(*l);
       l->stop(shard.get());
       return nullptr;
     }
@@ -600,10 +619,23 @@ struct relay_session::impl {
     live.reset();
   }
 
-  // ... lost: the next dial is due after `wait`.
+  // ... lost: the next dial is due after `wait`; or, for a one-connection session, it has ended.
   void lose(const std::string &w) {
+    if (live)
+      note_refusal(*live);
     drop("room-call: the relay closed this host's connection");
+    if (once)
+      return end(w);
     back_off(w);
+  }
+
+  // A one-connection session's end: nothing is dialed again.
+  void end(const std::string &w) {
+    {
+      std::lock_guard<std::mutex> lk(dial_mu);
+      why = refusal.empty() ? w : refusal;
+    }
+    now = phase::ended;
   }
 
   void back_off(const std::string &w) {
@@ -866,7 +898,8 @@ void relay_session::step() {
     bool gone = false;
     (void)s.live->admitted(gone);
     if (gone) {
-      std::fprintf(stderr, "relay: lost %s; dialing again\n", s.join.url.c_str());
+      std::fprintf(stderr, "relay: lost %s%s\n", s.join.url.c_str(),
+                   s.once ? "" : "; dialing again");
       s.lose("the relay closed the connection");
       return;
     }
@@ -907,6 +940,8 @@ void relay_session::step() {
       s.why = w; // a credential with no token yet: look again in a second
       s.now = impl::phase::waiting;
       s.next_try = t + std::chrono::seconds(1);
+    } else if (s.once) {
+      s.end(w);
     } else {
       if (o == impl::outcome::refused)
         s.rejected = tok; // its credential is renewed before the next dial
@@ -920,6 +955,7 @@ void relay_session::step() {
       s.start_dial();
     return;
   case impl::phase::idle:
+  case impl::phase::ended:
     return;
   }
 }
@@ -982,11 +1018,25 @@ std::size_t relay_session::scopes() const { return _impl->uses.size(); }
 
 void relay_session::own_writes_only() {
   impl &s = *_impl;
-  if (s.own_writes || !s.shard)
+  if (s.own_writes)
     return;
-  s.own_writes = true;
-  s.shard->add_publish_prefix(room_participant_path(s.join.room, s.pid));
+  s.own_writes = true; // prepare() applies it to a shard made later
+  if (s.shard)
+    s.shard->add_publish_prefix(room_participant_path(s.join.room, s.pid));
 }
+
+void relay_session::own_room_only() {
+  impl &s = *_impl;
+  if (s.own_room)
+    return;
+  s.own_room = true; // prepare() applies it to a shard made later
+  if (s.shard) {
+    s.shard->add_interest("conf.rooms." + s.join.room);
+    s.shard->remove_interest("conf");
+  }
+}
+
+bool relay_session::dialing() const { return _impl->now == impl::phase::dialing; }
 
 void relay_session::set_scope_token_source(const std::string &scope) {
   cvc::app &app = _impl->app;
@@ -997,6 +1047,14 @@ void relay_session::set_scope_token_source(const std::string &scope) {
 }
 
 bool relay_session::joined() const { return _impl->now == impl::phase::joined; }
+bool relay_session::ended() const { return _impl->now == impl::phase::ended; }
+void relay_session::set_once(bool once) { _impl->once = once; }
+std::string relay_session::refusal() const {
+  std::lock_guard<std::mutex> lk(_impl->dial_mu);
+  return _impl->refusal;
+}
+const std::string &relay_session::room() const { return _impl->join.room; }
+cvc::state_cluster_shard *relay_session::shard() const { return _impl->shard.get(); }
 bool relay_session::started() const { return _impl->started; }
 std::uint64_t relay_session::joins() const { return _impl->joins; }
 const std::string &relay_session::pid() const { return _impl->pid; }
@@ -1020,6 +1078,8 @@ std::string relay_session::status() const {
            std::to_string((std::max)(left.count(), decltype(left.count()){0})) + " s" +
            (s.why.empty() ? "" : " (" + s.why + ")");
   }
+  case impl::phase::ended:
+    return "ended" + (s.why.empty() ? "" : " (" + s.why + ")");
   case impl::phase::idle:
     break;
   }
@@ -1233,9 +1293,12 @@ struct relay_pool {
 std::shared_ptr<relay_session> attach_relay(cvc::app &app, AppRuntime &rt, relay_join cli,
                                             std::function<void(const std::string &)> note) {
   register_relay_block(app);
-  register_room_call_intrinsics(app);
+  // The room and chat verbs on the relay's room (#1655), room-call with them, the byte streams, and
+  // the links a document opens itself (relay_links.h, ARIADNE_CALLS.md §3.1).
+  register_room_intrinsics(app);
   register_room_stream_intrinsics(app);
   auto session = std::make_shared<relay_session>(app);
+  attach_relay_links(app, rt, session);
   auto pool = std::make_shared<relay_pool>(app);
   pool->cli = cli;
   pool->note = note;

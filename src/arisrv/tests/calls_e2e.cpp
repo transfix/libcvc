@@ -15,6 +15,12 @@
 //       write DIR/keys.json, a test TX.WTF's call key set (a JWK Set), and DIR/tx.seed, its seed
 //   arisrv_calls_e2e run DIR GRPC_ADDR WS_ADDR RCON_PASSWORD
 //       mint tokens with DIR/tx.seed and run the clients against the relay
+//   arisrv_calls_e2e mint DIR SEED_HEX URL CALL SUB [EXP_IN]
+//       print a token for the device whose seed is SEED_HEX (CVC_DEVICE_KEY) dialing URL: its dk is
+//       that device's key for URL (CR2's relay-open, an ari document's), expiring in EXP_IN s (120;
+//       negative: expired)
+//   arisrv_calls_e2e device-key SEED_HEX URL
+//       print that device's key for URL in base64url (what relay-device-key answers)
 //   arisrv_calls_e2e streams DIR GRPC_ADDR WS_ADDR
 //       byte streams under arisrvx with tests/call_stream_hooks.py, which refuses every stream but
 //       one tag: two members of call e2e3 stream to each other all the same (the program is not
@@ -125,7 +131,8 @@ struct minter {
                                 sub + R"(","guest":)" + (guest ? "true" : "false") + R"(,"dk":")" +
                                 b64(dk) + R"(","max":8,"media":"video","iat":)" +
                                 std::to_string(iat) + R"(,"exp":)" + std::to_string(now + exp_in) +
-                                R"(,"jti":"e2e)" + std::to_string(++jtis) + R"("})";
+                                R"(,"jti":"e2e)" + std::to_string(++jtis) + "-" +
+                                hex(cvc::device_random_bytes(8)) + R"("})";
     const std::string signing = b64(header) + "." + b64(payload);
     std::string sig = tx->sign(signing);
     if (forge)
@@ -559,11 +566,29 @@ int main(int argc, char **argv) {
   const std::string cmd = argc > 1 ? argv[1] : "";
   if (cmd == "keys" && argc == 3)
     return keys(argv[2]);
+  if ((cmd == "mint" && (argc == 7 || argc == 8)) || (cmd == "device-key" && argc == 4)) {
+    const std::string seed = unhex(argv[cmd == "mint" ? 3 : 2]);
+    const std::string url = argv[cmd == "mint" ? 4 : 3];
+    const auto device = cvc::state_device_signer::derive(seed, url);
+    if (!device)
+      return 77;
+    if (cmd == "device-key") {
+      std::printf("%s\n", b64(device->public_key()).c_str());
+      return 0;
+    }
+    std::string tx;
+    std::ifstream(std::string(argv[2]) + "/tx.seed") >> tx;
+    minter mint{tx_signer(unhex(tx))};
+    const std::int64_t exp_in = argc == 8 ? std::stoll(argv[7]) : 120;
+    std::printf("%s\n", mint.token(argv[5], argv[6], device->public_key(), false, exp_in).c_str());
+    return 0;
+  }
   if (cmd == "run" && argc == 6)
     return run(argv[2], argv[3], argv[4], argv[5]);
   if (cmd == "streams" && argc == 5)
     return streams_run(argv[2], argv[3], argv[4]);
-  std::fprintf(stderr, "usage: arisrv_calls_e2e keys DIR | run DIR GRPC_ADDR WS_ADDR RCON | "
-                       "streams DIR GRPC_ADDR WS_ADDR\n");
+  std::fprintf(stderr, "usage: arisrv_calls_e2e keys DIR | run DIR GRPC_ADDR WS_ADDR RCON | mint "
+                       "DIR SEED_HEX URL CALL SUB [EXP_IN] | device-key SEED_HEX URL | streams DIR "
+                       "GRPC_ADDR WS_ADDR\n");
   return 2;
 }

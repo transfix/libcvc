@@ -391,6 +391,10 @@ public:
   // nullptr (the default) takes no call connection, and the transport behaves as without one.
   // Default: not supported (ignored).
   virtual void set_call_gate(std::shared_ptr<state_call_gate> gate) { (void)gate; }
+  // On a client: why the relay it dialed last ended a connection, as the relay said it (a WebSocket
+  // upgrade's HTTP 401 body, a close frame's reason, a gRPC status message: a call connection's
+  // "expired", "full" or "refused"), or "" when it gave none. Default: "".
+  virtual std::string refusal() const { return std::string(); }
 
   // What a peer whose read scope goes from `before` to `after` (nullptr: every path) must be told
   // about `tree`, one shard's snapshot: the roots of the subtrees it could read and no longer can,

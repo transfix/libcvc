@@ -5331,8 +5331,14 @@ In a conference, the relay (arisrv) keeps the chat. Each client is pushed what i
 
 A client asks for an older page when its log reaches the top. The state layout, the pagination
 and the permissions are in [ARIADNE_CHAT.md](roadmap/ARIADNE_CHAT.md). `register_room_intrinsics`
-adds the verbs to the action lanes. `ROOM` is the `room-join` handle (or its token), and
-`CHANNEL` is `""` for the room or a peer's pid:
+adds the verbs to the action lanes: arigl's conference does, and so does every host that joins a
+relay (a `relay:` block or `--relay`, §9.8.3), ari and arigl-web included (#1655). `ROOM` is the
+`room-join` handle (or its token); or, with no `room-join`, the room of the relay a `relay:`
+block joined, or a link's handle from `relay-open` (§9.8.10), as the link's participant. Without a
+`room-join` the verbs read the room's chat and ask for it, and write nothing to the room: the
+relay takes a post only from a present participant, so a document that posts joins first
+(`room-join`; a call's link is joined by its relay). `CHANNEL` is `""` for the room or a peer's
+pid:
 
 | verb | returns |
 |---|---|
@@ -10705,6 +10711,38 @@ arisrv --room standup --call-keys /etc/arisrv/call-keys.json \
   `server.kick` works on them; `server.calls` lists the live rooms (`id`, `members`, `present`,
   `age_s`, `bytes_in`, `bytes_out`).
 - Without `--call-keys` the relay is as it was.
+
+#### 9.8.10 Links a document opens: `relay-open`
+
+A call's relay URL and token come from TX.WTF while the document runs, so the document opens
+that link itself, beside the one its `relay:` block joined (ARIADNE_CALLS.md §3.1). Every host
+that joins relays has these verbs (ari, arigl, arigl-web):
+
+| verb | does |
+|---|---|
+| `(relay-device-key URL)` | this device's public key for the relay at URL, base64url, without connecting: the key its device proof shows there. The app sends it to TX.WTF as it accepts a call, and the token names it as `dk`. |
+| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`; or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. |
+| `(relay-close H)` | closes it: `#t` when it was open. |
+| `(device-sign-challenge URL CHALLENGE)` | signs a TX.WTF instance's guest challenge with this device's key for URL, the instance's base URL, and returns `{key, signature}` in base64url. The signed bytes are built here: `txwtf-guest-v1`, a NUL, URL, a NUL and CHALLENGE as TX.WTF sent it, so a document can't sign anything else with the device's key. |
+
+- **Where it stands** is under the document's root, at `relays.<H>`: `state` (`connecting`,
+  `joined`, `ended` or `closed`), `error`, `pid` and `room`. A call's link is `joined` once the
+  relay has written it into its room, which it does after the device proves the token's `dk`.
+- **A call's link is one connection.** Its token is good for one, so once the relay refuses it or
+  it is lost it has `ended`, with the relay's reason in `error` (`expired`, `full` or `refused`),
+  and a new one takes a new token. A room token's link dials again as a `relay:` block's does.
+- **The room verbs** take a link's handle as their room: `room-join` (on a call's link it only
+  takes the handle, since the relay joined the member), `room-roster`, `room-bridged-rev` and the
+  chat verbs, which send through the link (§5.16). A call room has no chat; its text chat is
+  TX.WTF's conversation.
+- **A link is its opener's.** Only the document or mounted application that opened it uses it or
+  closes it, and it closes as that document loads again or that application closes.
+- With more than one relay in the app, each link, and the `relay:` block's, sends only its own
+  participant's subtree and takes only its own room's.
+- **A sandboxed application** calls these only when its shell entry grants them by name (SH12).
+  Even then it never signs with this device's keys or learns them (`device-sign-challenge`,
+  `relay-device-key`), and `relay-open` reaches only a relay its own network does (a `net.origin`
+  grant), as its `relay:` block does.
 
 ---
 
