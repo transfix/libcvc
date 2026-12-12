@@ -15325,3 +15325,143 @@ TEST(AriadneWorldTrace, ASeekBackTakesUpAKeyframeAndPlaysOnAsTheRunDid) {
   ASSERT_NE(fresh.scene_world(), nullptr);
   EXPECT_THROW(fresh.scene_world()->vehicles()->restore_state(at_end), std::runtime_error);
 }
+
+// OW7j (c): what a run log reads per entity per tick beyond its pose and drive: a leg of
+// nav_stats on its navigator, as live's arms arm one on each arm's world.
+TEST(AriadneWorldVehicles, AnEntityKeepsALegOfNavStatsOnItsNavigator) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles + kGymSquare;
+  const std::string allowed = "controllers: [nav@1, none]";
+  ASSERT_NE(doc.find(allowed), std::string::npos);
+  doc.replace(doc.find(allowed), allowed.size(), "controllers: [nav@1, none, pose]");
+  // On a paused clock: the world runs the steps asked for and none on real time.
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("entity_nav_stats", doc).string());
+  art.drain();
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  const auto tick = [&] {
+    art.step_world(cvc::kSimTickQuanta);
+    art.drain();
+  };
+  const auto of = [&](std::uint64_t id) {
+    for (const entity_info &e : v->entities())
+      if (e.id == id)
+        return e;
+    return entity_info{};
+  };
+  const auto spawn = [&](const std::string &plant, const std::string &controller, double x,
+                         double y, std::uint32_t group) {
+    entity_spec s;
+    s.archetype = "humvee";
+    s.plant = plant;
+    s.controller = controller;
+    s.placed = true;
+    s.x = x;
+    s.y = y;
+    s.yaw = 1.5707963267948966; // facing +y
+    s.collision_group = group;
+    std::string why;
+    const std::uint64_t id = v->spawn(s, &why);
+    EXPECT_NE(id, 0u) << why;
+    return id;
+  };
+  // Two arms (a navigator each, by their collision groups), two entities sharing a navigator,
+  // and a posed one, on no navigator.
+  const std::uint64_t a = spawn("kinematic", "nav@1", -30.0, -40.0, 1);
+  const std::uint64_t b = spawn("jolt", "nav@1", 0.0, -40.0, 2);
+  const std::uint64_t c = spawn("kinematic", "nav@1", 30.0, -40.0, 3);
+  const std::uint64_t d = spawn("kinematic", "nav@1", 40.0, -40.0, 3);
+  const std::uint64_t posed = spawn("kinematic", "pose", -50.0, 40.0, 4);
+  v->set_wander(false);
+  for (const std::uint64_t id : {a, b, c, d}) {
+    const entity_info e = of(id);
+    ASSERT_TRUE(v->set_goal(id, e.x, 40.0));
+  }
+  for (int i = 0; i < 50 && !(of(a).placed && of(b).placed && of(c).placed && of(d).placed); ++i)
+    tick();
+  ASSERT_TRUE(of(a).placed && of(b).placed && of(c).placed && of(d).placed);
+
+  cvc::nav::episode_nav_stats ep;
+  std::string why;
+  EXPECT_FALSE(v->nav_stats(a, ep)) << "not armed";
+  EXPECT_FALSE(v->begin_nav_stats(999999, {}, {}, "", 0, "", &why));
+  EXPECT_NE(why.find("no entity"), std::string::npos) << why;
+  why.clear();
+  EXPECT_FALSE(v->begin_nav_stats(posed, {}, {}, "", 0, "", &why));
+  EXPECT_NE(why.find("no navigator"), std::string::npos) << why;
+
+  ASSERT_TRUE(v->begin_nav_stats(a, {}, {}, "square", 7, "arm a", &why)) << why;
+  ASSERT_TRUE(v->begin_nav_stats(b, {}, {}, "square", 7, "arm b", &why)) << why;
+  ASSERT_TRUE(v->begin_nav_stats(c, {}, {}, "square", 7, "shared", &why)) << why;
+  double walked = 0.0; // a's path, from its poses tick by tick
+  entity_info last = of(a);
+  for (int k = 0; k < 60; ++k) { // 3.5 s
+    tick();
+    const entity_info now = of(a);
+    walked += std::hypot(now.x - last.x, now.y - last.y);
+    last = now;
+  }
+  ASSERT_GT(walked, 5.0) << "a drove";
+
+  // The navigator ticks on its own phase within a quantum, so 60 quanta hold 60 or 61 of its ticks.
+  ASSERT_TRUE(v->nav_stats(a, ep));
+  const long leg = ep.ticks;
+  EXPECT_TRUE(leg == 60 || leg == 61) << leg;
+  EXPECT_EQ(ep.n_vehicles, 1);
+  EXPECT_EQ(ep.scene_id, "square");
+  EXPECT_EQ(ep.seed, 7u);
+  EXPECT_EQ(ep.checkpoint, "arm a");
+  ASSERT_EQ(ep.per_vehicle.size(), 1u);
+  EXPECT_NEAR(ep.per_vehicle[0].total_path_m, walked, 0.05 * walked + 0.5);
+  EXPECT_GT(ep.per_vehicle[0].speed_max, 0.0);
+  EXPECT_FALSE(ep.per_vehicle[0].arrived) << "80 m off, in 3.5 s";
+  // The JSON a port reads (json.loads(...)["per_vehicle"][0]).
+  const std::string json = ep.to_json();
+  EXPECT_NE(json.find("\"per_vehicle\""), std::string::npos);
+  EXPECT_NE(json.find("\"checkpoint\":\"arm a\""), std::string::npos) << json.substr(0, 200);
+
+  ASSERT_TRUE(v->nav_stats(b, ep));
+  EXPECT_EQ(ep.ticks, leg) << "armed with a";
+  EXPECT_EQ(ep.checkpoint, "arm b") << "a navigator of its own";
+  ASSERT_EQ(ep.per_vehicle.size(), 1u);
+  EXPECT_GT(ep.per_vehicle[0].total_path_m, 1.0);
+
+  // Two entities on one navigator: one leg, with each one's own record.
+  cvc::nav::episode_nav_stats ec, ed;
+  ASSERT_TRUE(v->nav_stats(c, ec));
+  ASSERT_TRUE(v->nav_stats(d, ed)) << "armed with c: one navigator";
+  EXPECT_EQ(ec.n_vehicles, 2);
+  EXPECT_EQ(ed.checkpoint, "shared");
+  ASSERT_EQ(ec.per_vehicle.size(), 1u);
+  ASSERT_EQ(ed.per_vehicle.size(), 1u);
+  EXPECT_NE(ec.per_vehicle[0].veh_index, ed.per_vehicle[0].veh_index);
+
+  // A new leg on a's navigator leaves b's running.
+  ASSERT_TRUE(v->begin_nav_stats(a, {}, {}, "square", 7, "arm a, leg 2", &why)) << why;
+  for (int k = 0; k < 10; ++k)
+    tick();
+  ASSERT_TRUE(v->nav_stats(a, ep));
+  const long leg2 = ep.ticks;
+  EXPECT_TRUE(leg2 == 10 || leg2 == 11) << leg2;
+  EXPECT_EQ(ep.checkpoint, "arm a, leg 2");
+  ASSERT_TRUE(v->nav_stats(b, ep));
+  EXPECT_EQ(ep.ticks, leg + leg2) << "b's leg ran on";
+
+  // Armed, the vehicles can't be saved; a restart makes the navigators again and ends the legs.
+  EXPECT_THROW(v->save_state(), std::logic_error);
+  art.scene_world()->restart();
+  art.drain();
+  v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  for (int i = 0; i < 50 && !of(a).placed; ++i)
+    tick();
+  ASSERT_TRUE(of(a).placed) << "a host's entities outlive a restart";
+  EXPECT_FALSE(v->nav_stats(a, ep)) << "the leg ended with its navigator";
+  EXPECT_TRUE(v->save_state());
+}

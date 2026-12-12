@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio> // the write watchdog's report
+#include <cvc/state/state.h> // isValidStateName: a call member's pid
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_device_key.h>
 #include <cvc/state/state_identity.h> // constant_time_equal
@@ -399,9 +400,23 @@ public:
   std::string pending_key, pending_signature;
   std::atomic<bool> device_verified{false};
   std::string device_key;
+  // A call stream (state_call_gate.h), on a relay with a call gate: `call` is its member, set
+  // before it is admitted, and `call_joined` is set by its reader once its room took it (after
+  // `bound`); its media is held to `call_kbps` by `call_meter` (reader only), and `call_refusal`
+  // (reader only) is why its handler ends it. `hide_calls`: any other stream that relay accepts,
+  // which reads none of the call rooms.
+  std::shared_ptr<const state_call_member> call;
+  std::atomic<bool> call_joined{false};
+  double call_kbps = 0.0;
+  state_call_meter call_meter;
+  std::string call_refusal;
+  bool hide_calls = false;
   // Whether this stream may speak now: always without a gate; with one, once it has identified and
   // holds its node id (a duplicate claim retries here until the holder closes or falls silent).
+  // A call stream speaks only once it has joined.
   bool speaks() {
+    if (call && !call_joined.load(std::memory_order_acquire))
+      return false;
     if (!gate)
       return true;
     if (local_id)
@@ -642,7 +657,33 @@ public:
     // without it is sent nothing. With an authenticator (§6.5.4), it judges the bearer instead.
     std::string principal;
     const std::string &expected = _owner->auth().expected_token;
-    if (const state_authenticator authenticate = _owner->authenticator()) {
+    // A call token goes to the call gate (state_call_gate.h, step 1), ahead of the room token and
+    // the authenticator, which never see it.
+    const std::shared_ptr<state_call_gate> calls = _owner->call_gate();
+    std::shared_ptr<const state_call_member> member;
+    std::string call_token;
+    if (calls) {
+      const auto &md = ctx->client_metadata();
+      const auto it = md.find("authorization");
+      const std::string want = std::string("Bearer ") + kCallBearerPrefix;
+      if (it != md.end() && it->second.size() > want.size() &&
+          std::string(it->second.data(), want.size()) == want)
+        call_token.assign(it->second.data() + want.size(), it->second.size() - want.size());
+    }
+    if (!call_token.empty()) {
+      std::string reason;
+      try {
+        member = calls->check(call_token, "grpc", ctx->peer(), reason);
+      } catch (const std::exception &) {
+        member.reset();
+      }
+      if (!member) {
+        _owner->note_auth_rejected();
+        return grpc::Status(grpc::StatusCode::UNAUTHENTICATED,
+                            reason.empty() ? std::string("refused") : reason);
+      }
+      principal = member->principal;
+    } else if (const state_authenticator authenticate = _owner->authenticator()) {
       const auto &md = ctx->client_metadata();
       auto it = md.find("authorization");
       std::string bearer;
@@ -682,10 +723,26 @@ public:
     conn->accepted = true;
     conn->peer_address = ctx->peer();
     conn->principal = std::move(principal);
-    // Under a read scope a principal is sent no tree state until its Hello says who it is.
-    if (!conn->principal.empty() && _owner->read_scope()) {
+    if (member) {
+      // A call stream reads nothing, and is held, until it joins its room (call_join).
+      conn->call = std::move(member);
+      conn->call_kbps = calls->kbps_max();
       conn->scope = state_delivery_filter::nothing();
       conn->scoped.store(true, std::memory_order_release);
+    } else if (!conn->principal.empty() && _owner->read_scope()) {
+      // Under a read scope a principal is sent no tree state until its Hello says who it is.
+      conn->scope = state_delivery_filter::nothing();
+      conn->scoped.store(true, std::memory_order_release);
+    }
+    // Any other stream of a relay with call rooms reads none of them: from now, or, under a read
+    // scope, from its Hello (on_identified).
+    if (calls && !conn->call) {
+      conn->hide_calls = true;
+      if (!conn->scoped.load(std::memory_order_relaxed)) {
+        conn->scope = state_call_rooms_hidden(nullptr);
+        conn->scope_ready.store(true, std::memory_order_relaxed);
+        conn->scoped.store(true, std::memory_order_release);
+      }
     }
     conn->gate = _owner->inbound_gate();
     conn->opened_ns = link_now_ns();
@@ -699,7 +756,8 @@ public:
     _owner->admit_connection(conn);
 
     pb::Frame in;
-    while (!ctx->IsCancelled() && stream->Read(&in)) {
+    // A call stream refused after it was admitted (call_refusal) ends here, with that status.
+    while (!ctx->IsCancelled() && conn->call_refusal.empty() && stream->Read(&in)) {
       _owner->increment_recv_frames();
       if (_owner->on_link_frame(*conn, in))
         continue;
@@ -783,10 +841,19 @@ public:
     _owner->end_streams(*conn); // its writer writes to STREAM too: joined here
     { std::lock_guard<std::timed_mutex> wl(conn->write_mu); }
     _owner->unregister_connection(conn.get());
+    // A call stream that joined leaves its room (state_call_gate.h, step 3), before its pid is free
+    // at the inbound gate; it is never the relay's room's participant, so it is not reported as
+    // one closing.
+    if (conn->call && conn->call_joined.load(std::memory_order_acquire) && calls)
+      calls->leave(*conn->call, conn->remote_node_id, conn.get());
     // Under an inbound gate, only the stream holding its node id leaves as that peer.
     const bool left = conn->unbind();
     const std::string *pid = conn->peer_id();
-    _owner->notify_connection_closed(pid && left ? *pid : std::string());
+    _owner->notify_connection_closed(pid && left && !conn->call ? *pid : std::string());
+    if (!conn->call_refusal.empty())
+      return grpc::Status(conn->call_refusal == "full" ? grpc::StatusCode::RESOURCE_EXHAUSTED
+                                                       : grpc::StatusCode::PERMISSION_DENIED,
+                          conn->call_refusal);
     return grpc::Status::OK;
   }
 
@@ -993,6 +1060,8 @@ bool state_transport_grpc::connect_to_peer(const std::string &target,
         on_inbound_heartbeat(in.heartbeat().node_id(), in.heartbeat().cluster_id());
       }
     }
+    // Still alive: the relay ended the stream (Read failed). Otherwise this end gave up on it.
+    const bool ended_by_peer = conn->alive.load();
     // A server sends its Hello first; a stream that ended without one was refused (a missing or
     // wrong bearer token, most likely), though connect_to_peer reported the dial a success.
     if (!conn->identified.load() && _running.load())
@@ -1002,6 +1071,19 @@ bool state_transport_grpc::connect_to_peer(const std::string &target,
                    target.c_str());
     conn->alive.store(false);
     end_streams(*conn);
+    // The relay's status, read once no write can be under way (each checks `alive` under
+    // write_mu): a refused call stream's message is the reason (state_call_gate.h).
+    {
+      std::lock_guard<std::timed_mutex> wl(conn->write_mu);
+      if (!ended_by_peer)
+        conn->client_ctx->TryCancel(); // so Finish returns at once
+      const grpc::Status st = conn->client_stream->Finish();
+      if (!st.ok() && st.error_code() != grpc::StatusCode::CANCELLED &&
+          !st.error_message().empty()) {
+        std::lock_guard<std::mutex> lk(_refusal_mu);
+        _refusal = st.error_message();
+      }
+    }
   });
 
   // Registers the connection and sends Hello followed by the journal
@@ -1411,6 +1493,10 @@ std::size_t state_transport_grpc::write_media(const media_frame &m, const void *
     if (!c || c.get() == exclude || !c->alive.load() || !c->can_write() ||
         c->held.load(std::memory_order_relaxed))
       continue;
+    // Only within the frame's room: a call's frames to that call's other members, the main room's
+    // to the rest (media_frame::call).
+    if (c->call ? c->call->call != m.call : !m.call.empty())
+      continue;
     // A stream already queueing past the delay drop: this frame would only arrive later still,
     // and hold back the ones after it.
     if (delay_ns != 0 && c->queue_delay_ns(link_now_ns()) > delay_ns) {
@@ -1433,8 +1519,9 @@ std::size_t state_transport_grpc::write_media(const media_frame &m, const void *
       lk.lock();
     }
     // The gate once the stream is ours, so a frame the stall drop discards never uses up a
-    // thumbnail slot.
-    if (gate) {
+    // thumbnail slot. A call's frame (end-to-end encrypted, CR3) has no area of interest and no
+    // rung: neither gate nor shaper sees it.
+    if (gate && m.call.empty()) {
       const std::string *pid = c->peer_id();
       if (pid && !(*gate)(m, *pid)) {
         _media_gated.fetch_add(1, std::memory_order_relaxed);
@@ -1444,7 +1531,7 @@ std::size_t state_transport_grpc::write_media(const media_frame &m, const void *
     // Then its shape: the frame as sent, a smaller variant, or nothing. An unidentified receiver
     // is shaped as "", a viewer the shaper has no rung for.
     const pb::Frame *out = &frame;
-    if (shaper) {
+    if (shaper && m.call.empty()) {
       const std::string *pid = c->peer_id();
       const media_shape s = (*shaper)(m, pid ? *pid : std::string());
       if (s.drop) {
@@ -1582,11 +1669,22 @@ std::size_t state_transport_grpc::push_pose_snapshot_to(const std::string &node_
   return n;
 }
 
-void state_transport_grpc::on_inbound_media(const media_frame &m, connection *origin) {
+void state_transport_grpc::on_inbound_media(media_frame m, connection *origin) {
   _media_recv.fetch_add(1, std::memory_order_relaxed);
   if (origin != nullptr && !origin->speaks_as(m.origin_node_id)) {
     note_inbound_rejected(); // media as another peer
     return;
+  }
+  // A call member sends its mic, and its camera when its token allows video, within its budget,
+  // to its room only (write_media).
+  m.call.clear();
+  if (origin != nullptr && origin->call) {
+    if (!state_call_media_allowed(*origin->call, m.stream_id) ||
+        !origin->call_meter.take(m.payload.size(), origin->call_kbps, link_now_ns())) {
+      _call_media_dropped.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    m.call = origin->call->call;
   }
   if (_media_sink)
     _media_sink(m, /*src_conn=*/origin);
@@ -1621,22 +1719,28 @@ void state_transport_grpc::admit_connection(const std::shared_ptr<connection> &c
   send_hello_locked(*conn);
   // The admission hold: an accepted relay stream gets its bootstrap, and live traffic, only once
   // release_admissions() finds it ready, so the snapshot can go through the peer's delivery rule.
-  // A scoped stream is held the same way until its Hello sets its scope, hold or none.
-  if (conn->accepted && (conn->scoped.load(std::memory_order_relaxed) ||
+  // A scoped stream is held the same way until its Hello sets its scope, hold or none (a call
+  // stream's, until it joins its room); one whose scope is set already (a relay with call rooms
+  // hides them) is bootstrapped through it.
+  if (conn->accepted && ((conn->scoped.load(std::memory_order_relaxed) &&
+                          !conn->scope_ready.load(std::memory_order_relaxed)) ||
                          (relay && _admission_hold_ns.load(std::memory_order_relaxed) > 0))) {
     conn->held.store(true, std::memory_order_relaxed);
     _admissions_held.fetch_add(1, std::memory_order_relaxed);
     return;
   }
+  state_peer_registry::delivery_view scoped;
+  scoped.scope = conn->read_scope();
+  const state_peer_registry::delivery_view *view = scoped.scope ? &scoped : nullptr;
   if (backfill && !shards.empty())
-    send_backfill_locked(*conn, shards, nullptr);
+    send_backfill_locked(*conn, shards, view);
   // A relay pushes its full current state so a LATE-joining client sees peers already in the room
   // (the live set_relay forwarding only carries writes that happen AFTER this client connects, and
   // the relay's room tree is all remote-origin so backfill's replay_local yields nothing). Mirrors
   // the WS relay's send_snapshot_locked — without it a native gRPC client joining a populated room
   // sees no one.
   if (relay && !shards.empty())
-    send_snapshot_locked(*conn, shards, nullptr);
+    send_snapshot_locked(*conn, shards, view);
 }
 
 void state_transport_grpc::set_admission_hold(std::chrono::milliseconds max_hold) {
@@ -1681,17 +1785,85 @@ state_transport_grpc::scope_for(const connection &c) const {
   const state_read_scope scope = read_scope();
   if (!scope) // turned off since the stream was scoped: it reads nothing rather than everything
     return state_delivery_filter::nothing();
+  std::shared_ptr<const state_delivery_filter> s;
   try {
-    return scope(c.principal, c.remote_node_id);
+    s = scope(c.principal, c.remote_node_id);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "[state_transport_grpc] read scope for '%s' failed: %s\n",
                  c.principal.c_str(), e.what());
     return state_delivery_filter::nothing();
   }
+  return c.hide_calls ? state_call_rooms_hidden(std::move(s)) : s;
+}
+
+void state_transport_grpc::set_call_gate(std::shared_ptr<state_call_gate> gate) {
+  std::lock_guard<std::mutex> lk(_inbound_gate_mu);
+  _call_gate = std::move(gate);
+}
+
+std::string state_transport_grpc::refusal() const {
+  std::lock_guard<std::mutex> lk(_refusal_mu);
+  return _refusal;
+}
+
+std::shared_ptr<state_call_gate> state_transport_grpc::call_gate() const {
+  std::lock_guard<std::mutex> lk(_inbound_gate_mu);
+  return _call_gate;
+}
+
+void state_transport_grpc::call_join(connection &c) {
+  const std::shared_ptr<state_call_gate> calls = call_gate();
+  const std::string *pid = c.peer_id();
+  if (!calls || !pid || pid->empty() || c.local_id)
+    return refuse_call(c, "refused", "its Hello named no pid of its own");
+  // One segment of the room's paths (the tree trims and skips segments): an identifier of at most
+  // 64 bytes, and not a bridged user's ('_' first).
+  if (pid->size() > 64 || !state::isValidStateName(*pid) || (*pid)[0] == '_')
+    return refuse_call(c, "refused", "its Hello's pid is not an identifier of at most 64 bytes");
+  // Its pid first, as any stream's (one held by another connection is refused, not waited for),
+  // then its room.
+  if (c.gate) {
+    c.displaced.store(false, std::memory_order_relaxed);
+    if (!c.gate->bind(*pid, &c, &c.last_rx_ns, &c.displaced, c.principal))
+      return refuse_call(c, "refused", "its pid is another connection's");
+    c.bound = true;
+  }
+  std::string reason;
+  bool joined = false;
+  try {
+    joined = calls->join(*c.call, *pid, &c, reason);
+  } catch (const std::exception &) {
+    reason = "refused";
+  }
+  if (!joined) {
+    if (c.gate) {
+      c.gate->release(*pid, &c);
+      c.bound = false;
+    }
+    return refuse_call(c, reason.empty() ? std::string("refused") : reason, std::string());
+  }
+  {
+    std::lock_guard<std::mutex> lk(c.scope_mu);
+    c.scope = state_call_room_scope(c.call->room);
+  }
+  c.call_joined.store(true, std::memory_order_release);
+  c.scope_ready.store(true, std::memory_order_release); // release_admissions bootstraps it now
+}
+
+void state_transport_grpc::refuse_call(connection &c, const std::string &reason,
+                                       const std::string &why) {
+  _calls_refused.fetch_add(1, std::memory_order_relaxed);
+  if (const std::shared_ptr<state_call_gate> calls = call_gate()) {
+    const std::string *pid = c.peer_id();
+    calls->refused(*c.call, pid ? *pid : std::string(), reason, why);
+  }
+  c.call_refusal = reason; // its handler stops reading and ends the stream with it
 }
 
 void state_transport_grpc::on_identified(connection &c) {
-  if (!c.scoped.load(std::memory_order_acquire))
+  // A call stream's scope comes with its room (call_join); one set already stays.
+  if (!c.scoped.load(std::memory_order_acquire) || c.call ||
+      c.scope_ready.load(std::memory_order_acquire))
     return;
   std::shared_ptr<const state_delivery_filter> s = scope_for(c);
   {
@@ -1704,11 +1876,14 @@ void state_transport_grpc::on_identified(connection &c) {
 std::size_t state_transport_grpc::refresh_read_scope(const std::string &principal) {
   if (principal.empty())
     return 0;
+  // Without the hook, a stream scoped only to hide the call rooms keeps that scope.
+  const bool hooked = static_cast<bool>(read_scope());
   std::vector<std::shared_ptr<connection>> conns;
   {
     std::lock_guard<std::mutex> lk(_conns_mu);
     for (const auto &c : _conns)
-      if (c && c->alive.load() && c->scoped.load(std::memory_order_acquire) &&
+      if (c && c->alive.load() && !c->call && (hooked || !c->hide_calls) &&
+          c->scoped.load(std::memory_order_acquire) &&
           c->scope_ready.load(std::memory_order_acquire) && c->principal == principal)
         conns.push_back(c);
   }
@@ -1858,13 +2033,14 @@ std::size_t state_transport_grpc::release_admissions() {
     if (pid)
       view = _peers.view_of(*pid);
     const bool ruled = view.ruled();
-    if (!ruled && hold > 0 && now - c->opened_ns < hold)
+    // A call stream never gets a rule (its room has no area of interest): its scope is it.
+    if (!ruled && hold > 0 && !c->call && now - c->opened_ns < hold)
       continue; // no rule for the peer yet, and the hold has time left
     std::lock_guard<std::timed_mutex> wlk(c->write_mu);
     view.scope = c->read_scope(); // under write_mu: refresh_read_scope swaps it there
     if (!release_locked(*c, shards, view.filtered() ? &view : nullptr))
       continue;
-    if (!ruled && hold > 0)
+    if (!ruled && hold > 0 && !c->call)
       _admission_timeouts.fetch_add(1, std::memory_order_relaxed);
     ++n;
   }
@@ -1925,6 +2101,10 @@ void state_transport_grpc::on_device_proof(connection &c, const std::string &pub
     c.pending_signature = signature;
     return;
   }
+  if (c.call && c.call_joined.load(std::memory_order_acquire)) {
+    _device_proofs_refused.fetch_add(1, std::memory_order_relaxed); // its join took its proof
+    return;
+  }
   std::string nonce;
   {
     std::lock_guard<std::mutex> lk(c.proof_mu);
@@ -1934,13 +2114,32 @@ void state_transport_grpc::on_device_proof(connection &c, const std::string &pub
   if (nonce.empty() || pid == nullptr || c.local_id || c.remote_device_id.empty() ||
       !_device_pins) {
     _device_proofs_refused.fetch_add(1, std::memory_order_relaxed); // unasked, or anonymous
+    if (c.call)
+      refuse_call(c, "refused", "no device proof answers the relay's challenge");
     return;
   }
   const std::string message = device_proof_message(nonce, _node_id, *pid, c.remote_device_id);
   if (!verify_device_proof(public_key, message, signature)) {
     _device_proofs_refused.fetch_add(1, std::memory_order_relaxed);
     std::fprintf(stderr, "cvc: grpc device proof from %s did not verify\n", pid->c_str());
+    if (c.call)
+      refuse_call(c, "refused", "its device proof does not verify");
     return;
+  }
+  if (c.call) {
+    // A call stream's device key is its token's dk: TX.WTF vouches for it for this call, so the
+    // pins are neither asked nor added to (state_call_gate.h, step 2).
+    if (public_key != c.call->device_key) {
+      _device_proofs_refused.fetch_add(1, std::memory_order_relaxed);
+      return refuse_call(c, "refused", "its device key is not its token's dk");
+    }
+    {
+      std::lock_guard<std::mutex> lk(c.proof_mu);
+      c.device_key = public_key; // the relay publishes it in the call's room (device.key)
+    }
+    c.device_verified.store(true, std::memory_order_relaxed);
+    _devices_verified.fetch_add(1, std::memory_order_relaxed);
+    return call_join(c);
   }
   const state_device_pins::verdict v = _device_pins->check(c.remote_device_id, public_key);
   if (v != state_device_pins::verdict::pinned && v != state_device_pins::verdict::matched) {
@@ -2075,6 +2274,8 @@ std::vector<state_link_report> state_transport_grpc::link_reports() const {
     r.age_s = static_cast<double>(now - c->opened_ns) * 1e-9;
     r.idle_s = static_cast<double>(now - c->last_rx_ns.load()) * 1e-9;
     r.stats = c->link.read();
+    if (c->call && c->call_joined.load(std::memory_order_acquire))
+      r.call = c->call;
     out.push_back(std::move(r));
   }
   return out;
@@ -2141,6 +2342,16 @@ void state_transport_grpc::ping_loop() {
     }
     const std::int64_t now = link_now_ns();
     for (auto &c : conns) {
+      // A call stream that has not joined its room in kCallJoinS (no Hello or device proof) is
+      // cancelled.
+      if (c && c->call && !c->call_joined.load(std::memory_order_acquire) && c->alive.load() &&
+          now - c->opened_ns > kCallJoinS * 1'000'000'000) {
+        const std::string *pid = c->peer_id();
+        std::fprintf(stderr, "[grpc] call stream '%s' did not join in %lld s: closing\n",
+                     pid ? pid->c_str() : "", static_cast<long long>(kCallJoinS));
+        c->abort_io();
+        continue;
+      }
       const std::int64_t started = c ? c->write_started_ns.load(std::memory_order_relaxed) : 0;
       if (started != 0 && now - started > kWriteStallNs && c->alive.load()) {
         const std::string *pid = c->peer_id();

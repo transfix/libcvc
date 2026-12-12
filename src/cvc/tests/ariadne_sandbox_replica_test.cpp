@@ -41,13 +41,16 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/data.h>
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/mount_write_gate.h>
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/sandbox_process.h>
+#include <cvc/ariadne/sandbox_readers.h>
 #include <cvc/ariadne/sandbox_replica.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/core/app.h>
@@ -1114,6 +1117,53 @@ TEST_F(Shell, TheTerminalHostsDrawWhatItsProcessWrote) {
     })) << screen;
     term.reset();
   }
+}
+
+// SH17d its data: block is decoded in its process (sandbox_readers.h): the volume lands as a
+// volume decoded here would, under a store node of its mount's own, and the mount's memory counts
+// it. Stopped, its process decodes no more.
+TEST_F(Shell, ItsDataIsDecodedInItsProcessAndCountsAgainstItsMemory) {
+  start();
+  cvc::volume vol(app, cvc::dimension(32, 32, 32), cvc::Float);
+  for (int k = 0; k < 32; ++k)
+    vol(1, 2, k, k * 0.5);
+  const fs::path doc =
+      write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed") + "data:\n  vol: { uri: v.rawiv }\n");
+  vol.write((dir / "apps" / "v.rawiv").generic_string());
+  cvc::state::instance(app)("ui.shell.apps.boxed.uri").value(doc.generic_string());
+  ASSERT_TRUE(pump_until([&] { return status() == "open" && rt().sandbox_replica(sub); }))
+      << status() << ": " << error();
+  // <sub>.data.vol links to its store node.
+  const std::string entry = sub + ".data.vol";
+  std::string node;
+  ASSERT_TRUE(pump_until([&] {
+    node = cvc::state::instance(app)(entry).linkTarget();
+    const std::string st = node.empty() ? std::string() : val(app, node + ".status");
+    return st == "ready" || st == "error";
+  })) << node;
+  ASSERT_EQ(val(app, node + ".status"), "ready") << val(app, node + ".error");
+  const std::shared_ptr<ca::SandboxDecodeRoute> route = rt().sandbox_decodes(sub);
+  ASSERT_TRUE(route);
+  EXPECT_EQ(route->stats().decoded, 1u) << "decoded in its process";
+  const auto got = boost::any_cast<std::shared_ptr<const cvc::volume>>(
+      cvc::state::instance(app)(node + ".volume").data());
+  ASSERT_TRUE(got);
+  const cvc::volume want(app, (dir / "apps" / "v.rawiv").generic_string());
+  EXPECT_EQ(got->voxel_dimensions(), want.voxel_dimensions());
+  EXPECT_EQ(0, std::memcmp(**got, *want, 32 * 32 * 32 * 4));
+  EXPECT_GE(route->held_bytes(), 32u * 32 * 32 * 4);
+  // 4.6 the mount's memory counts what the store keeps of it.
+  EXPECT_TRUE(pump_until([&] {
+    return std::atof(val(app, "ui.shell.ariadne.apps.boxed.budget.memory").c_str()) >=
+           32.0 * 32 * 32 * 4;
+  })) << val(app, "ui.shell.ariadne.apps.boxed.budget.memory");
+
+  // Its process stopped on its own: a reload fails saying so.
+  ASSERT_TRUE(process()->send(se::make_dict({{"k", se::value_t(std::string("test.crash"))}})));
+  ASSERT_TRUE(pump_until([&] { return status() == "stopped"; })) << status();
+  ca::DataStore::of(app)->reload(node);
+  EXPECT_FALSE(ca::DataStore::of(app)->wait(node, 30));
+  EXPECT_EQ(val(app, node + ".error"), "its sandbox process is not running");
 }
 
 // ── The bench point sh17.roundtrip (CVC_SH17_BENCH=1): run locally, recorded in the PR ──

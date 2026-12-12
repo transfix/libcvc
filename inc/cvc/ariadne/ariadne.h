@@ -42,6 +42,7 @@ class Backend;
 struct SandboxOptions; // sandbox_process.h (Runtime::set_sandbox_options)
 class SandboxProcess;  // sandbox_process.h (Runtime::sandbox_process)
 class SandboxReplica;  // sandbox_replica.h (Runtime::sandbox_replica)
+class SandboxDecodeRoute; // sandbox_readers.h (Runtime::sandbox_decodes)
 namespace media {
 class ImageCache; // media.h (Runtime::media_cache)
 } // namespace media
@@ -678,6 +679,8 @@ public:
   // this process, its process is not running, or it is quit). Host thread; valid until the next
   // frame.
   SandboxReplica *sandbox_replica(const std::string &scope) const;
+  // SH17d: where its data decodes, in its process (null once it has run in none). Host thread.
+  std::shared_ptr<SandboxDecodeRoute> sandbox_decodes(const std::string &scope) const;
 
 private:
   struct Impl;

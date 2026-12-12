@@ -11,6 +11,8 @@
 //   pycvc.nav_arms_finish(run)
 //   log = pycvc.nav_run_log_read("run.cvcrun")     # a recorded one
 //   arrays = pycvc.nav_run_log_arrays(log)         # name -> (T, A, N) / (T, A) float64
+//   rows = pycvc.nav_runs_episodes(["runs/b2"], "world.role == 'test'")   # run collections
+//   agg = pycvc.nav_runs_aggregate(["runs/b2"], "metrics.reach", group=["policy"], bin="world.amp_m", each=True)
 //
 // After pycvc_nav.i (the sim_world handles are its).
 
@@ -18,6 +20,7 @@
 #include <cvc/nav/nav_arms.h>
 #include <cvc/nav/nav_panels.h>
 #include <cvc/nav/plant_ledger.h>
+#include <cvc/nav/run_collection.h>
 #include <cvc/nav/run_log.h>
 
 namespace pycvc_nav_lab {
@@ -838,6 +841,122 @@ void nav_scrub_seek(PyObject *handle, std::shared_ptr<cvc::app> app, const std::
   if (!app)
     throw std::invalid_argument("nav_scrub_seek: app is None");
   pycvc_nav_lab::scrub_from(handle)->view->replay().head().seek(*app, prefix);
+}
+
+} // namespace pycvc
+%}
+
+// ── run collections (cvc/nav/run_collection.h, docs/roadmap/NAV_RUN_COLLECTIONS.md) ──
+
+%{
+namespace pycvc_nav_lab {
+
+// A cvc.nav.runs.* result's JSON as Python objects (json.loads).
+inline PyObject *json_loads(const std::string &text) {
+  PyObject *mod = PyImport_ImportModule("json");
+  if (!mod)
+    throw std::runtime_error("pycvc.nav_runs: cannot import json");
+  PyObject *out = PyObject_CallMethod(mod, "loads", "s#", text.data(), static_cast<Py_ssize_t>(text.size()));
+  Py_DECREF(mod);
+  if (!out)
+    throw std::runtime_error("pycvc.nav_runs: json.loads failed");
+  return out;
+}
+
+inline PyObject *rows_list(const std::vector<cvc::nav::run_row> &rows, const std::vector<std::size_t> &which) {
+  PyObject *list = PyList_New(0);
+  for (std::size_t i : which) {
+    PyObject *d = PyDict_New();
+    for (const auto &[k, v] : rows[i].cells)
+      put(d, k.c_str(), v.text ? str(v.str) : PyFloat_FromDouble(v.num));
+    PyList_Append(list, d);
+    Py_DECREF(d);
+  }
+  return list;
+}
+
+inline cvc::nav::run_bins bins_of(const std::string &bin, bool each, const std::vector<double> &edges,
+                                  int quantiles) {
+  cvc::nav::run_bins b;
+  b.column = bin;
+  b.each = each;
+  b.edges = edges;
+  b.quantiles = quantiles;
+  return b;
+}
+
+inline cvc::nav::run_ci ci_of(int resamples, unsigned long long seed, double level, const std::string &cluster) {
+  cvc::nav::run_ci c;
+  c.resamples = resamples;
+  c.seed = seed;
+  c.level = level;
+  c.cluster = cluster;
+  return c;
+}
+
+} // namespace pycvc_nav_lab
+%}
+
+%feature("kwargs") pycvc::nav_runs_episodes;
+%feature("kwargs") pycvc::nav_runs_aggregate;
+%feature("kwargs") pycvc::nav_runs_contrast;
+
+%inline %{
+namespace pycvc {
+
+// The cvc.nav.runs/1 index of what is under `dir` (run logs, histories), as text.
+std::string nav_runs_index(const std::string &dir) { return cvc::nav::index_directory(dir); }
+
+// The episodes of the runs at `paths` (indexes, directories, run logs, histories) for which
+// `where` holds: a list of dicts, column -> str or float (NaN when not measured).
+PyObject *nav_runs_episodes(const std::vector<std::string> &paths, const std::string &where = "") {
+  const cvc::nav::run_collection c = cvc::nav::run_collection::open(paths);
+  return pycvc_nav_lab::rows_list(c.episodes(), c.where(where));
+}
+
+// The trainings of the runs at `paths`: a list of dicts.
+PyObject *nav_runs_trainings(const std::vector<std::string> &paths) {
+  const cvc::nav::run_collection c = cvc::nav::run_collection::open(paths);
+  std::vector<std::size_t> all(c.trainings().size());
+  for (std::size_t i = 0; i < all.size(); ++i)
+    all[i] = i;
+  return pycvc_nav_lab::rows_list(c.trainings(), all);
+}
+
+// What opening `paths` noted: worlds that are not the member they name, unreadable lines, ...
+std::vector<std::string> nav_runs_notes(const std::vector<std::string> &paths) {
+  return cvc::nav::run_collection::open(paths).notes();
+}
+
+// The mean of `metric` per group and bin, the interval a two-level bootstrap over `cluster`
+// (worlds) gives: a dict (cvc.nav.runs.aggregate/1).
+PyObject *nav_runs_aggregate(const std::vector<std::string> &paths, const std::string &metric,
+                             const std::vector<std::string> &group = std::vector<std::string>(),
+                             const std::string &bin = "", bool each = false,
+                             const std::vector<double> &edges = std::vector<double>(), int quantiles = 0,
+                             const std::string &where = "", int resamples = 2000,
+                             unsigned long long seed = 1, double level = 0.95,
+                             const std::string &cluster = "world") {
+  const cvc::nav::run_collection c = cvc::nav::run_collection::open(paths);
+  const cvc::nav::run_aggregate g =
+      cvc::nav::aggregate(c, c.where(where), metric, group, pycvc_nav_lab::bins_of(bin, each, edges, quantiles),
+                          pycvc_nav_lab::ci_of(resamples, seed, level, cluster));
+  return pycvc_nav_lab::json_loads(g.to_json());
+}
+
+// B - A on `metric`, paired on the collection's keys, per bin, with Holm and Bonferroni across
+// the bins and the trend over `trend`: a dict (cvc.nav.runs.contrast/1).
+PyObject *nav_runs_contrast(const std::vector<std::string> &paths, const std::string &metric,
+                            const std::string &a, const std::string &b, const std::string &bin = "",
+                            bool each = false, const std::vector<double> &edges = std::vector<double>(),
+                            int quantiles = 0, const std::string &trend = "", const std::string &by = "policy",
+                            const std::string &where = "", int resamples = 2000, unsigned long long seed = 1,
+                            double level = 0.95, const std::string &cluster = "world") {
+  const cvc::nav::run_collection c = cvc::nav::run_collection::open(paths);
+  const cvc::nav::run_contrast k =
+      cvc::nav::contrast(c, c.where(where), metric, a, b, pycvc_nav_lab::bins_of(bin, each, edges, quantiles),
+                         pycvc_nav_lab::ci_of(resamples, seed, level, cluster), trend, by);
+  return pycvc_nav_lab::json_loads(k.to_json());
 }
 
 } // namespace pycvc

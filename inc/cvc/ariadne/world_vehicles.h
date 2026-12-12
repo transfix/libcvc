@@ -25,6 +25,7 @@
 #include <cvc/ariadne/world_spawns.h>
 #include <cvc/nav/detail/dyn_4w.h> // the models a twin steps: dyn4_params, dyn_bike_params, bike_veh
 #include <cvc/nav/nav_arms.h>      // arm, arms_options, run_log: arms on the world (OW7k (b))
+#include <cvc/nav/nav_stats.h>     // nav_stats_params, budget_policy, episode_nav_stats
 #include <cvc/physics/dyn_boat_plant.h> // dyn_boat_desc
 #include <cvc/physics/field.h>          // boat_still_water's field
 #include <cvc/physics/types.h>
@@ -647,6 +648,24 @@ public:
   // the navigators capture it (set_drive_telemetry). False otherwise, and for an entity no
   // navigator drives (not placed, or not on nav@1, external or none).
   bool drive_telemetry(std::uint64_t id, nav::drive_telemetry &out) const;
+  // OW7j (c): a leg of nav_stats (cvc/nav/nav_stats.h) for entity `id`, armed as
+  // sim_world::begin_nav_stats arms a world's: from where its navigator's vehicles stand to their
+  // goals now, folding each tick after. The collector is its navigator's, so every entity on that
+  // navigator starts a leg with it; a collision group's entities (a training arm's) have a
+  // navigator of their own. False, saying why in `why`, for an id that is no entity or one on no
+  // navigator (a `pose` entity, or one not placed; an entity on a plant is an agent of its
+  // navigator whatever drives it). The leg ends when the navigator is made again
+  // (a new grid or tick, a restart, its fleet's sense or belief changed): nav_stats(id) is then
+  // false until it is armed again. While a navigator is armed the vehicles can't be saved
+  // (save_state throws std::logic_error).
+  bool begin_nav_stats(std::uint64_t id, const nav::nav_stats_params &p = {},
+                       const nav::budget_policy &b = {}, const std::string &scene_id = "",
+                       unsigned seed = 0, const std::string &checkpoint = "",
+                       std::string *why = nullptr);
+  // The leg's record so far (sim_world::nav_stats, which may be read any number of times): the
+  // episode's totals are its navigator's, over every entity on it, and per_vehicle holds entity
+  // `id`'s own record alone. False for an id whose navigator is not armed.
+  bool nav_stats(std::uint64_t id, nav::episode_nav_stats &out) const;
   // OW7i: each placed entity's ranges along `count` rays from its chassis's centre, as WorldGym's
   // observation casts them (grid_ray_range): the distance (m) to the first blocked sample of the
   // world's grid, up to `range` m. A full turn (`fov` >= 2 pi) puts the rays at -pi + 2 pi k /

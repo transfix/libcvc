@@ -1,13 +1,14 @@
 # Call rooms and end-to-end encrypted call media (CR1 to CR4)
 
-Status: AGREED (Joe, 2026-12-09), nothing built; CR1 is starting. Asked for by sublevels' D21
-(cy-pca/sublevels docs/CALLS.md §5.2, §5.3, §9 C2): private audio and video calls of up to 8 people,
-in nicotina alone or in a sublevels hub. TX.WTF rings the call and signs a call token for each
-member who accepts. An arisrv relay admits each token's holder into a call room, routes media among
-that room's members only, and never sees the media, which is end-to-end encrypted. The TX.WTF half
-is cy-pca/txwtf docs/roadmap/CALLS_AND_GUESTS.md. The named sections below are the parts of libcvc
-this builds on, as they stand on master 87b564733, with X8b and X9a (transfix/libcvc#1796, #1798)
-taken as merged.
+Status: AGREED (Joe, 2026-12-09). CR1 is built (transfix/libcvc#1805, merged 2026-12-11; §2.6).
+CR2's run-time links (§3.1) are in review in #1807; CR2's media, CR3 and CR4 are not started. Asked
+for by sublevels' D21 (cy-pca/sublevels docs/CALLS.md §5.2, §5.3, §9 C2): private audio and video
+calls of up to 8 people, in nicotina alone or in a sublevels hub. TX.WTF rings the call and signs a
+call token for each member who accepts. An arisrv relay admits each token's holder into a call room,
+routes media among that room's members only, and never sees the media, which is end-to-end
+encrypted. The TX.WTF half is cy-pca/txwtf docs/roadmap/CALLS_AND_GUESTS.md. The named sections
+below are the parts of libcvc this builds on, as they stand on master 87b564733, with X8b and X9a
+(transfix/libcvc#1796, #1798) taken as merged.
 
 ## 0. What is asked
 
@@ -184,6 +185,68 @@ Ed25519 (`alg: EdDSA`, RFC 8037). The header is `{"alg":"EdDSA","typ":"cvc-call+
   `server.kick` works on them.
 - A new admin call, `server.calls`, lists the live call rooms: id, members, age and bytes. There is
   nothing else to show: the relay can't see the content.
+
+### 2.6 As built (CR1, transfix/libcvc#1805)
+
+The pieces: the token in `cvc/net/call_token.h`, the transports' three-step hook in
+`cvc/state/state_call_gate.h` (check, join, leave), and the rooms in
+`cvc/ariadne/conference/call_rooms.h`. ARIADNE.md §9.8.9 is the guide for running it. What this
+section left open, as CR1 settled it:
+
+- **The token.**
+  - `aud` is a string, the relay's `--call-audience`.
+  - An `nbf`, if present, must have passed (with the skew); a `crit` is refused.
+  - `sub`, `kid` and `jti` are at most 128 bytes of text.
+  - Each part is canonical base64url (no padding, unused bits zero), no JSON member repeats, and
+    `iat`, `exp` and `nbf` are below 2^40.
+- **The key set.**
+  - Keys of another type than Ed25519 are skipped. A key that says `alg` must say EdDSA, and one
+    that says `use` must say `sig`. A `kid` may not repeat, and a set holds at most 64 keys.
+  - A set with no key is valid, and refuses every token: a key is revoked by leaving it out. A
+    file that doesn't parse leaves the relay with the keys it had.
+- **The refusals.**
+  - Before the WebSocket upgrade: an HTTP 401 whose body is the reason. After it: a close (1008)
+    whose reason is the reason.
+  - gRPC: UNAUTHENTICATED before the stream is admitted; after, RESOURCE_EXHAUSTED for `full` and
+    PERMISSION_DENIED for `refused`. The status message is the reason.
+  - The jti is spent at step 4, so a token refused later (its `dk`, a full room) is not tried again:
+    the client asks TX.WTF for a new one. The relay keeps at most 65536 spent jtis; past that, a
+    new token is refused until some expire.
+- **The pid.** Step 6 also refuses a pid that is not an identifier of at most 64 bytes (or begins
+  with `_`), one any connection on the relay holds (the main room's or another call's: the relay
+  binds one pid to one connection), and another member's pid in the call room until its grace has
+  removed it, since what it wrote is still in the tree. A member's next connection, with a new token
+  for the same call and `sub`, may take over its own silent pid after the inbound gate's takeover
+  time (6 s), and replaces it in the room.
+- **The device key.** The token's `dk` is the authority for a call connection: the relay's
+  trust-on-first-use pins are neither asked nor added to. The client must send a device id (the
+  proof signs it). The relay publishes the proven key as `device.key` through X9a's writer. A call
+  connection that hasn't joined 10 s after it opened is closed.
+- **Members who leave** are marked `presence.joined = 0`, and their subtree is removed
+  `--call-grace-s` later unless they come back, as the room is.
+- **Writes.** The write gate takes from a member only its own `voice.talking`, `video.off`,
+  `call.hello`, and `call.keys.<pid>` and `call.acks.<pid>` entries; the rest of its participant is
+  the relay's.
+- **The media budget.** The relay had no per-connection media budget to reuse. `--call-kbps-max` is
+  a one-second bucket on each member's media in; a frame past it is dropped and counted.
+- **`streams.<kind>.ready`** is relay-owned in a call room but never written: a call room has no
+  stream relay (SFU) streams, since its media rides the control connection.
+- **`server.calls`** answers `{id, room, members, present: [{pid, sub, name, guest}], age_s,
+  bytes_in, bytes_out}`. The bytes are the members' links' counters, read each second, so a leaver's
+  last second may be missed.
+- **Under arisrvx** the gate binds a member's pid with the principal `call:<call>/<sub>`, and the
+  authenticate hook never sees a call token; a principal id it returns that begins `call:` is
+  refused. `server.clients` and the `host.clients` mirror show `call`, `sub` and `guest`. The
+  principal dict `{id: sub, name, roles: ["call"], call, guest}` is not put in arisrvx's
+  principals, where it would replace a main-room principal of the same id; a call member makes no
+  `room-call` in CR1, so nothing reads it. Nor do `@host.stream_admit` and `@host.stream_closed` see
+  a call room's byte streams: the tokens and the room decide them (§2.4), and their pids, kinds and
+  bytes are the call's. A program's say on a call would be a later `@host.call_admit`.
+- **The room's name** `call-<call>` is not a C identifier. The tree takes it; a document reads it by
+  a string path. With `--call-keys`, `--room` may not be a `call-*` name.
+- **SIGHUP** is blocked, and taken by a thread that reloads the keys, only with `--call-keys`;
+  without it SIGHUP ends arisrv as before. The file is also checked for a change each 10 s; on
+  Windows that is the only reload.
 
 ## 3. CR2: media on any relay link
 

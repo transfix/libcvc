@@ -63,6 +63,10 @@ add_executable(relay_stream_e2ee_test relay_stream_e2ee_test.cpp)
 # The relay's stream table and its host's hooks (cvc/state/relay_streams.h, X8c).
 add_executable(relay_streams_test relay_streams_test.cpp)
 add_executable(net_oidc_test net_oidc_test.cpp)
+# Call tokens and call rooms (docs/roadmap/ARIADNE_CALLS.md §2, CR1): the token, the relay's rooms
+# without transports, and on both transports (gRPC and WebSocket, bridged).
+add_executable(call_token_test call_token_test.cpp)
+add_executable(call_rooms_test call_rooms_test.cpp)
 # The network, credentials, end-to-end keys and sign-ins per principal (ARIADNE_SHELL.md 4.12).
 add_executable(ariadne_net_principal_test ariadne_net_principal_test.cpp)
 # Application settings: the main window, taking it over, applications' pages (ARIADNE_SHELL.md 4.14).
@@ -101,6 +105,8 @@ if(NOT EMSCRIPTEN AND CVC_SANDBOX_PROCESSES_ENABLED)
   add_executable(ariadne_sandbox_programs_test ariadne_sandbox_programs_test.cpp)
   # SH17d: buffers in chunks across the pipe, both ways (4.6).
   add_executable(ariadne_sandbox_buffers_test ariadne_sandbox_buffers_test.cpp)
+  # SH17d: a sandboxed mount's data decoded in its process, and what the shell refuses of it.
+  add_executable(ariadne_sandbox_readers_test ariadne_sandbox_readers_test.cpp)
 endif()
 add_executable(uri_http_cache_test uri_http_cache_test.cpp)
 add_executable(state_test state_test.cpp)
@@ -300,6 +306,7 @@ add_executable(nav_binding_test nav_binding_test.cpp)
 add_executable(nav_trace_test nav_trace_test.cpp)
 add_executable(nav_arms_test nav_arms_test.cpp)
 add_executable(nav_scrub_test nav_scrub_test.cpp)
+add_executable(nav_run_collection_test nav_run_collection_test.cpp)
 add_executable(nav_coef_train_worlds_test nav_coef_train_worlds_test.cpp)
 add_executable(input_trace_test input_trace_test.cpp)
 add_executable(nav_sim_world_agents_test nav_sim_world_agents_test.cpp)
@@ -385,6 +392,9 @@ endif()
 # need CVC_ENABLE_WS, its gRPC cases CVC_ENABLE_GRPC.
 if(CVC_ENABLE_GRPC OR CVC_ENABLE_WS)
   add_executable(room_relay_integration_test room_relay_integration_test.cpp)
+endif()
+if(CVC_ENABLE_GRPC AND CVC_ENABLE_WS)
+  add_executable(call_rooms_relay_test call_rooms_relay_test.cpp)
 endif()
 add_executable(voxels_test voxels_test.cpp)
 add_executable(volume_test volume_test.cpp)
@@ -563,6 +573,8 @@ set(TEST_TARGETS
   relay_stream_e2ee_test
   relay_streams_test
   net_oidc_test
+  call_token_test
+  call_rooms_test
   ariadne_net_principal_test
   ariadne_main_window_test
   ariadne_saved_settings_test
@@ -671,6 +683,7 @@ set(TEST_TARGETS
   nav_trace_test
   nav_arms_test
   nav_scrub_test
+  nav_run_collection_test
   nav_coef_train_worlds_test
   input_trace_test
   nav_sim_world_agents_test
@@ -871,7 +884,8 @@ if(TARGET net_engine_test)
 endif()
 if(TARGET ariadne_sandbox_process_test)
   list(APPEND TEST_TARGETS ariadne_sandbox_process_test ariadne_sandbox_replica_test
-       state_transport_pipe_test ariadne_sandbox_programs_test ariadne_sandbox_buffers_test)
+       state_transport_pipe_test ariadne_sandbox_programs_test ariadne_sandbox_buffers_test
+       ariadne_sandbox_readers_test)
 endif()
 if(TARGET state_exec_bench)
   list(APPEND TEST_TARGETS state_exec_bench)
@@ -1249,6 +1263,20 @@ target_link_libraries(net_oidc_test
     GTest::gtest_main
 )
 
+target_link_libraries(call_token_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(call_rooms_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
 target_link_libraries(net_ws_client_test
   PRIVATE
     cvc
@@ -1279,6 +1307,9 @@ if(TARGET ariadne_sandbox_process_test)
   target_compile_features(state_transport_pipe_test PRIVATE cxx_std_20)
   target_link_libraries(ariadne_sandbox_buffers_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_buffers_test PRIVATE cxx_std_20)
+  target_link_libraries(ariadne_sandbox_readers_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_readers_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_readers_test ari-sandbox ari-sandbox-test)
 endif()
 
 if(TARGET net_engine_test)
@@ -2994,6 +3025,12 @@ target_link_libraries(nav_scrub_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(nav_run_collection_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 target_link_libraries(nav_coef_train_worlds_test
   PRIVATE
     cvc
@@ -3209,6 +3246,17 @@ if(TARGET room_relay_integration_test)
   )
   target_compile_features(room_relay_integration_test PRIVATE cxx_std_17)
   list(APPEND TEST_TARGETS room_relay_integration_test)
+endif()
+
+if(TARGET call_rooms_relay_test)
+  target_link_libraries(call_rooms_relay_test
+    PRIVATE
+      cvc
+      GTest::gtest
+      GTest::gtest_main
+  )
+  target_compile_features(call_rooms_relay_test PRIVATE cxx_std_17)
+  list(APPEND TEST_TARGETS call_rooms_relay_test)
 endif()
 
 if(TARGET state_stream_transport_grpc_test)
@@ -3463,6 +3511,7 @@ target_compile_features(nav_binding_test PRIVATE cxx_std_17)
 target_compile_features(nav_trace_test PRIVATE cxx_std_17)
 target_compile_features(nav_arms_test PRIVATE cxx_std_20)
 target_compile_features(nav_scrub_test PRIVATE cxx_std_20)
+target_compile_features(nav_run_collection_test PRIVATE cxx_std_20)
 target_compile_features(nav_coef_train_worlds_test PRIVATE cxx_std_17)
 target_compile_features(input_trace_test PRIVATE cxx_std_17)
 target_compile_features(nav_sim_world_agents_test PRIVATE cxx_std_17)
@@ -3684,6 +3733,8 @@ else()
 endif()
 cvc_discover_tests(relay_streams_test)
 cvc_discover_tests(net_oidc_test)
+cvc_discover_tests(call_token_test)
+cvc_discover_tests(call_rooms_test)
 cvc_discover_tests(ariadne_net_principal_test)
 cvc_discover_tests(ariadne_main_window_test)
 cvc_discover_tests(ariadne_saved_settings_test)
@@ -3700,6 +3751,7 @@ if(TARGET ariadne_sandbox_process_test)
   cvc_discover_tests(ariadne_sandbox_programs_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(state_transport_pipe_test)
   cvc_discover_tests(ariadne_sandbox_buffers_test)
+  cvc_discover_tests(ariadne_sandbox_readers_test PROPERTIES TIMEOUT 600)
 endif()
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the
@@ -4181,6 +4233,7 @@ cvc_discover_tests(nav_binding_test)
 cvc_discover_tests(nav_trace_test)
 cvc_discover_tests(nav_arms_test)
 cvc_discover_tests(nav_scrub_test)
+cvc_discover_tests(nav_run_collection_test)
 cvc_discover_tests(nav_coef_train_worlds_test)
 cvc_discover_tests(input_trace_test)
 cvc_discover_tests(nav_sim_world_agents_test)
@@ -4214,6 +4267,9 @@ if(TARGET state_transport_grpc_test)
 endif()
 if(TARGET state_transport_ws_test)
   cvc_discover_tests(state_transport_ws_test)
+endif()
+if(TARGET call_rooms_relay_test)
+  cvc_discover_tests(call_rooms_relay_test)
 endif()
 if(TARGET room_relay_integration_test)
   # Its suite is RoomRelayLoopbackTest, not *Integration*: CI's PR and recipe runs exclude names

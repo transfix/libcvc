@@ -3261,7 +3261,14 @@ scene:
     rear_axle=False)`, or many at once `set_poses(ids, poses, rear_axle=False)` with `poses` N rows
     of 2 to 9 numbers (`x y z heading pitch roll speed steer t`, NaN for no `z` or `t`; a numpy
     array or nested lists), and `pose(id)` and `set_pose_jump(metres)`. `list`, `spawn` and
-    `despawn` run on the thread that runs frames; the intents and the poses from any thread. `pycvc_gl.cars.HostCars` drives a host's world's vehicles with the cars template's
+    `despawn` run on the thread that runs frames; the intents and the poses from any thread.
+    What a run log reads per entity per tick: `set_policy(id, policy, sha256=)` and `policy(id)`,
+    `drive_telemetry()` (each nav@1 entity's drive on the last tick, while
+    `set_drive_telemetry(True)`), `rays(count=, range=, fov=, ids=)`, and a leg of nav_stats:
+    `begin_nav_stats(id, ...)` (`pycvc.nav_sim_world_begin_nav_stats`' arguments) arms one on the
+    entity's navigator, every entity on it starting with it (a collision group's entities have a
+    navigator of their own), and `nav_stats(id)` is the leg's JSON with `per_vehicle` the entity's
+    own record. `pycvc_gl.cars.HostCars` drives a host's world's vehicles with the cars template's
     interface.
   - **One runtime per world.** Each `SceneWorld` has its own physics world, vehicles, policies
     and keys, with nothing process-wide, so a host that runs several worlds runs one each.
@@ -5331,8 +5338,14 @@ In a conference, the relay (arisrv) keeps the chat. Each client is pushed what i
 
 A client asks for an older page when its log reaches the top. The state layout, the pagination
 and the permissions are in [ARIADNE_CHAT.md](roadmap/ARIADNE_CHAT.md). `register_room_intrinsics`
-adds the verbs to the action lanes. `ROOM` is the `room-join` handle (or its token), and
-`CHANNEL` is `""` for the room or a peer's pid:
+adds the verbs to the action lanes: arigl's conference does, and so does every host that joins a
+relay (a `relay:` block or `--relay`, §9.8.3), ari and arigl-web included (#1655). `ROOM` is the
+`room-join` handle (or its token); or, with no `room-join`, the room of the relay a `relay:`
+block joined, or a link's handle from `relay-open` (§9.8.10), as the link's participant. Without a
+`room-join` the verbs read the room's chat and ask for it, and write nothing to the room: the
+relay takes a post only from a present participant, so a document that posts joins first
+(`room-join`; a call's link is joined by its relay). `CHANNEL` is `""` for the room or a peer's
+pid:
 
 | verb | returns |
 |---|---|
@@ -10421,7 +10434,9 @@ async def auth(cred):                 # cred.bearer, cred.transport ("grpc" | "w
 
 - **The bearer.** It is gRPC's `authorization: Bearer` header, or the WebSocket's `cvc-token.<t>`
   subprotocol, as for a room token. A client presents it with `relay: token:` or
-  `CVC_ARIADNE_ROOM_TOKEN`; it may be up to 4096 characters, an OIDC access token for one.
+  `CVC_ARIADNE_ROOM_TOKEN`; it may be up to 4096 characters, an OIDC access token for one. On a
+  relay with call rooms a call token (`cvc-call.<jwt>`) is the relay's own to check, and the hook
+  never sees it (§9.8.9).
 - **The verdict.** It is a principal, a dict with a str `id` (and whatever else the service keeps:
   `roles`, `name`), or None.
   - The hook runs on the program's loop, before the connection is admitted.
@@ -10651,6 +10666,90 @@ def closed(stream_id, from_pid, to_pid, nbytes, code):
   - The hook may be sync or async. One that raises is logged.
 - **Rules.** One of each per program, declared before it serves. Their events are lists of str, so
   they need no pycvc beside arisrvx. `ServerHarness` does not model streams.
+
+#### 9.8.9 Call rooms: `arisrv --call-keys`
+
+A relay can hold short-lived call rooms beside its main room, for end-to-end encrypted calls of up
+to 8 that TX.WTF rings (docs/roadmap/ARIADNE_CALLS.md §2, CR1). Stock arisrv does it, with no
+program:
+
+```bash
+arisrv --room standup --call-keys /etc/arisrv/call-keys.json \
+       --call-issuer https://tx.example.com --call-audience wss://tx.example.com/relay
+```
+
+- **The keys.** `--call-keys` is a JWK Set of TX.WTF's Ed25519 call keys (`kty: OKP`, `crv:
+  Ed25519`, `x`, `kid`), as TX.WTF serves it at `GET /calls/keys`. The deploy writes the file; the
+  relay reads it again on SIGHUP and when it changes (checked each 10 s), and keeps the keys it
+  had when a new file doesn't parse. A set with no key is one: every token is refused under it,
+  so a key is revoked by leaving it out.
+- **The token.** TX.WTF signs one for each member who accepts a call: an EdDSA JWT
+  (`typ: cvc-call+jwt`) naming the call, the member (`sub`, `name`, `guest`), its device key for
+  this relay (`dk`), the call's cap (`max`, 2 to 8), what it may send (`media`: `audio` or
+  `video`), and at most 5 minutes of life (`iat`, `exp`, `jti`). A client presents it as gRPC's
+  `authorization: Bearer cvc-call.<jwt>` or the WebSocket subprotocol `cvc-call.<jwt>`.
+- **Admission.** Before anything is sent the relay checks the token's form, `alg` (EdDSA, from the
+  key), `kid`, signature, `iss` (`--call-issuer`), `aud` (`--call-audience`), `exp` and `iat`
+  (30 s of skew), and that its `jti` is new. After the Hello, the device must prove the key `dk`
+  names; its pid must be an identifier of at most 64 bytes, no other connection's, and not another
+  member's in that room until the grace has removed it; and the room must have space
+  (`--call-max-members`, 8, or the token's `max`), or the relay space for another room
+  (`--call-rooms-max`, 64). A connection that has not joined in 10 s is closed. A refusal closes
+  it with `expired`, `full` or `refused` (an HTTP 401's body before the WebSocket upgrade, a close
+  reason after it; a gRPC status message), and the relay logs the call, the `sub` and why, never
+  the token. Under arisrvx the authenticate hook never sees a call token.
+- **The room** is `conf.rooms.call-<call>`, made at its first member's join and dropped
+  `--call-grace-s` (30) after its last member left. A call connection reads that subtree and
+  nothing else, and writes only its own participant there; no other connection reads any call
+  room. The relay writes each member's `call.sub`, `call.guest`, `profile.name`, `call.token` (the
+  token, for the other members to check) and `presence.joined`, its `net.relay`, and its `device`
+  tag and `device.key` (the key its device proved, its token's `dk`); the member writes only
+  `voice.talking`, `video.off`, `call.hello`, and one entry each of `call.keys.<pid>` and
+  `call.acks.<pid>`. A member gone `--call-grace-s` is removed from the
+  tree. With `--call-keys`, `--room` may not be a `call-*` name.
+- **Media and streams** stay in the room: a member's frames go to the room's other members only,
+  with no area of interest and no rungs (they are end-to-end encrypted, CR3), and only `mic`, and
+  `camera` when its token says `video`, at most `--call-kbps-max` (1500) kbit/s in. A relay
+  byte stream (docs/roadmap/RELAY_STREAMS.md) between members names the room. Under arisrvx,
+  `@host.stream_admit` and `@host.stream_closed` (§9.8.8) never see a call room's streams, as
+  `@host.authenticate` never sees a call token; a later `@host.call_admit` would be where a program
+  has a say. There is no chat or `room-call` in a call room: a call's text chat is TX.WTF's.
+- **An admin** (§9.8.1's rcon) sees the members in `server.clients` (`call`, `sub`, `guest`) and
+  `server.kick` works on them; `server.calls` lists the live rooms (`id`, `members`, `present`,
+  `age_s`, `bytes_in`, `bytes_out`).
+- Without `--call-keys` the relay is as it was.
+
+#### 9.8.10 Links a document opens: `relay-open`
+
+A call's relay URL and token come from TX.WTF while the document runs, so the document opens
+that link itself, beside the one its `relay:` block joined (ARIADNE_CALLS.md §3.1). Every host
+that joins relays has these verbs (ari, arigl, arigl-web):
+
+| verb | does |
+|---|---|
+| `(relay-device-key URL)` | this device's public key for the relay at URL, base64url, without connecting: the key its device proof shows there. The app sends it to TX.WTF as it accepts a call, and the token names it as `dk`. |
+| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`; or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. |
+| `(relay-close H)` | closes it: `#t` when it was open. |
+| `(device-sign-challenge URL CHALLENGE)` | signs a TX.WTF instance's guest challenge with this device's key for URL, the instance's base URL, and returns `{key, signature}` in base64url. The signed bytes are built here: `txwtf-guest-v1`, a NUL, URL, a NUL and CHALLENGE as TX.WTF sent it, so a document can't sign anything else with the device's key. |
+
+- **Where it stands** is under the document's root, at `relays.<H>`: `state` (`connecting`,
+  `joined`, `ended` or `closed`), `error`, `pid` and `room`. A call's link is `joined` once the
+  relay has written it into its room, which it does after the device proves the token's `dk`.
+- **A call's link is one connection.** Its token is good for one, so once the relay refuses it or
+  it is lost it has `ended`, with the relay's reason in `error` (`expired`, `full` or `refused`),
+  and a new one takes a new token. A room token's link dials again as a `relay:` block's does.
+- **The room verbs** take a link's handle as their room: `room-join` (on a call's link it only
+  takes the handle, since the relay joined the member), `room-roster`, `room-bridged-rev` and the
+  chat verbs, which send through the link (§5.16). A call room has no chat; its text chat is
+  TX.WTF's conversation.
+- **A link is its opener's.** Only the document or mounted application that opened it uses it or
+  closes it, and it closes as that document loads again or that application closes.
+- With more than one relay in the app, each link, and the `relay:` block's, sends only its own
+  participant's subtree and takes only its own room's.
+- **A sandboxed application** calls these only when its shell entry grants them by name (SH12).
+  Even then it never signs with this device's keys or learns them (`device-sign-challenge`,
+  `relay-device-key`), and `relay-open` reaches only a relay its own network does (a `net.origin`
+  grant), as its `relay:` block does.
 
 ---
 
