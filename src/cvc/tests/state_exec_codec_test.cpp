@@ -3784,6 +3784,92 @@ TEST(RestoreEnv, OneMembersNativesDontReachAnother) {
   EXPECT_EQ(to_string(*to.sched.get_result(one)), "\"unbound\"");
 }
 
+// SH17f: restore_env::account charges a restored member to that frame account, as
+// execute_options::account charges a new process: held at its limit until the next frame. A member
+// restored without one runs unbudgeted, as before. Killed and reaped, the held member leaves
+// nothing of the account in the scheduler.
+TEST(RestoreEnv, AMemberIsChargedToTheAccountGivenAndOneWithoutRunsOn) {
+  cvc::app app;
+  async_world from(app);
+  const int held =
+      from.submit("(begin (msg-recv \"fam.go0\") (set x 0) (while #t (set x (+ x 1))))");
+  const int unbudgeted =
+      from.submit("(begin (msg-recv \"fam.go1\") (set i 0) (while (< i 2000) (set i (+ i 1))) i)");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(held) && from.waiting(unbudgeted); }));
+  cvc::state &node = from.tree("snap");
+  const family_check check =
+      from.sched.snapshot_family(std::vector<int>{held, unbudgeted}, node, {});
+  ASSERT_TRUE(check.ok()) << check.message;
+
+  async_world to(app);
+  auto account = std::make_shared<frame_account>();
+  account->max_steps = 300;
+  int calls = 0;
+  const family_restored back = to.sched.restore_family(node, [&](const process &p) {
+    ++calls;
+    return restore_env{to.env, nullptr, nullptr, p.pid == held ? account : nullptr};
+  });
+  ASSERT_TRUE(back.ok()) << back.refused;
+  ASSERT_EQ(calls, 2) << "one environment each: the account is only the held member's";
+  EXPECT_EQ(to.sched.accounts_seen(), 1u);
+  for (int p : back.pids)
+    ASSERT_TRUE(to.sched.thaw(p));
+  EXPECT_EQ(to.sched.deliver_to_receivers("fam.go0", value_t(std::string("go"))), 1);
+  EXPECT_EQ(to.sched.deliver_to_receivers("fam.go1", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return account->held.load() && to.ended(unbudgeted); }))
+      << to.describe(held) << "; " << to.describe(unbudgeted);
+  EXPECT_TRUE(to.waiting(held)) << "held for the next frame";
+  EXPECT_GE(account->steps.load(), 300u);
+  ASSERT_TRUE(to.sched.get_result(unbudgeted)) << to.describe(unbudgeted);
+  EXPECT_EQ(to_string(*to.sched.get_result(unbudgeted)), "2000") << "not held: no account";
+  // The next frame runs the held member again, to the limit again.
+  EXPECT_EQ(to.sched.wake_awaiting(), 1);
+  ASSERT_TRUE(to.pump_until([&] { return account->held.load(); })) << to.describe(held);
+  EXPECT_GE(account->steps.load(), 300u);
+  // Killed and reaped, as an executed process is: the account is the test's alone again (the
+  // scheduler notes it weakly), and once the test lets it go the next frame drops that note.
+  ASSERT_TRUE(to.sched.kill(held));
+  to.sched.reap(held);
+  to.sched.reap(unbudgeted);
+  EXPECT_EQ(account.use_count(), 1);
+  const std::weak_ptr<frame_account> gone = account;
+  account.reset();
+  EXPECT_TRUE(gone.expired());
+  to.sched.wake_awaiting();
+  EXPECT_EQ(to.sched.accounts_seen(), 0u);
+  EXPECT_TRUE(to.sched.check_tables());
+}
+
+// SH17f: restore_with charges its process to the account given, and the process ending releases it
+// as it does a new process's.
+TEST(RestoreEnv, RestoreWithChargesTheAccountGivenUntilItsProcessEnds) {
+  cvc::app app;
+  async_world from(app);
+  const int pid =
+      from.submit("(begin (msg-recv \"fam.go\") (set i 0) (while (< i 500) (set i (+ i 1))) i)");
+  ASSERT_TRUE(from.pump_until([&] { return from.waiting(pid); }));
+  cvc::state &node = from.tree("snap");
+  ASSERT_TRUE(from.sched.snapshot(pid, node));
+
+  async_world to(app);
+  auto account = std::make_shared<frame_account>(); // counted, with no limit
+  const int back = to.sched.restore_with(
+      node, [&](const process &) { return restore_env{to.env, nullptr, nullptr, account}; });
+  EXPECT_EQ(to.sched.accounts_seen(), 1u);
+  EXPECT_EQ(to.sched.deliver_to_receivers("fam.go", value_t(std::string("go"))), 1);
+  ASSERT_TRUE(to.pump_until([&] { return to.ended(back); })) << to.describe(back);
+  ASSERT_TRUE(to.sched.get_result(back)) << to.describe(back);
+  EXPECT_EQ(to_string(*to.sched.get_result(back)), "500");
+  EXPECT_GE(account->steps.load(), 500u) << "its steps charged to the account";
+  to.sched.reap(back);
+  EXPECT_EQ(account.use_count(), 1);
+  const std::weak_ptr<frame_account> gone = account;
+  account.reset();
+  EXPECT_TRUE(gone.expired());
+  to.sched.wake_awaiting();
+  EXPECT_EQ(to.sched.accounts_seen(), 0u);
+}
+
 // ===========================================================================
 // Moved-away pids (MC.8).
 // ===========================================================================

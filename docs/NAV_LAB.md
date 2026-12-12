@@ -1,8 +1,8 @@
 # The nav lab: policies side by side, run logs, replays and the scrubber
 
-cvc::nav compares navigation policies. Several of them run side by side, each in its own world,
-on the same world from the same starts to the same goals with the same seed, stepped tick for tick
-together: these are the **arms**. What each arm did, tick by tick, is its **run log**. The Stats
+cvc::nav compares navigation policies. Several of them run side by side, each driving vehicles of
+its own from the same starts to the same goals with the same seed, stepped tick for tick together:
+these are the **arms**. What each arm did, tick by tick, is its **run log**. The Stats
 and Ledger windows show the run log at a tick, and a **replay** plays it back. The **scrubber**
 deploys every checkpoint of a training run the same way, to watch a policy learn.
 
@@ -21,7 +21,8 @@ python -m pycvc_gl.nav_lab scrub run/history.jsonl
 the Ledger with its books (the residual 0), the plant ledger n/a on this plant.*
 
 The logic is the library's (`cvc/nav/nav_arms.h`, `run_log.h`, `nav_panels.h`). The Python
-module builds the worlds, draws the ghosts and wires the events. A C++ Ariadne host or a browser
+module turns on its document's world, spawns each arm's cars into it, draws the tags, tracks and
+ghosts and wires the events. A C++ Ariadne host or a browser
 page shows the same cells through the same functions.
 
 Contents:
@@ -58,12 +59,36 @@ follow are the new leg's.
 An arm runs exactly as its policy would alone. Its world is its own, and stepping it inside the
 run is the same `sim_world::step` (gtest `NavArms.AnArmRunsBitForBitAsItsPolicyAlone`).
 
+### Arms on a document's world
+
+Training arms share one world (ARIADNE_WORLDS.md §18.11, OW7k): each arm's vehicles are the
+document's own, in a collision group of their own, so the arms drive through one another and see
+the same terrain, water and clock. `WorldVehicles::begin_arms(ids, arms, options)`
+(`cvc/ariadne/world_vehicles.h`; pycvc's `WorldEntities.begin_arms`) takes each arm's nav@1
+vehicles, which must be the whole of a navigator of their own (one plant and collision group per
+arm, all placed, agent i the i-th). The world's navigators are the run's worlds: each time the
+world's navigator ticks, it records every arm's navigator after it stepped, with that step's wall
+time (`record` and `end_tick`). `arms_retarget(goals)` starts a leg, each vehicle's goal moving
+with it, and `arms_log()` is the run's log, which outlives the run. The run ends, its end line
+written, before an arm's navigator gains or loses a vehicle or is made again (a spawn on it, a
+despawn, a new grid, a restart, a restore); a vehicle on another navigator comes and goes without
+ending it. It is not in a saved state or a world trace. gtest
+`AriadneWorldVehicles.ArmsOnTheWorldRecordEachArmsNavigator` covers it.
+
 In `pycvc_gl.nav_lab arms`:
+- The world is the document's (`nav_lab_arms.ari`): `run.world` (`--world`) picks the scene's
+  source, `data` (Austin, 600 m of it), `generated` (the `world.*` keys) or `flat` (a walled
+  square).
 - An arm is `default` (libcvc's built-in policy, with constant coefficients alpha 1, beta 3,
-  gamma 4) or `NAME=PATH.cvcnav`.
+  gamma 4) or `NAME=PATH.cvcnav`. Each arm's cars are the world's vehicles
+  (`pycvc_gl.cars.HostCars`), drawn as boxes in the arm's colour, with a tag and a track.
 - `--cars N` puts N agents in every arm.
-- `--plant` names the plant (`kinematic`, `humvee`, `roboracer`, `dynamic:humvee`, ...).
+- `--plant` names the plant (`kinematic`, `humvee`, `roboracer`, `dynamic:humvee`, ...) over the
+  document's archetypes.
 - `--retarget-at T` retargets at T seconds.
+- Headless, the world runs one navigator tick a frame on a paused clock, so a run's log does not
+  depend on the machine's pace. Drawn, the world runs on its clock (Paused, Speed), and Step runs
+  one navigator tick.
 
 Measured on open ground, the arms tie except near walls and near the goal, because every arm
 saturates its acceleration toward the goal.
@@ -227,8 +252,9 @@ hidden, and the tables show the same numbers.
 
 ![The same run replayed at 12 s](img/nav-lab/replay_austin_12s.jpg)
 
-`pycvc_gl.nav_lab replay` rebuilds the recorded world from the header's world keys, and draws each
-arm's ghost and its track up to the play head. `--at`, `--paused` and `--loop` set where and how
+`pycvc_gl.nav_lab replay` turns on the recorded world in its document (`run.world` picks the
+scene's source; a generated world is made again from the `world.*` keys), and draws each arm's
+ghost and its track up to the play head. `--at`, `--paused` and `--loop` set where and how
 it starts. Headless, no world is built.
 
 ## The scrubber
@@ -474,3 +500,15 @@ head = json.loads(pycvc.nav_run_log_header(log))
 `nav_run_log_read`, `nav_run_log_write`, `nav_run_log_legs`, `nav_run_log_end`,
 `nav_run_log_charts`, `nav_run_log_poses`, `nav_run_log_stack` and `nav_replay_view_*` cover the
 rest. `bindings/pycvc/test_pycvc_nav_lab.py` exercises them.
+
+On a document's world, the world records the arms (`host` an `ari.Host` that loaded it):
+
+```python
+ents = host.entities
+ents.pull_nav_keys()                      # the settings the log keeps, seeded
+ents.begin_arms([ids_a, ids_b], ["default", {"name": "trained", "uri": path}], scene="flat")
+# ... the world steps; each of its navigator ticks is a tick of the log
+log = ents.arms_log()                     # a nav_run_log_* handle
+ents.arms_retarget(goals)                 # (N, 2): a new leg in every arm
+ents.end_arms()
+```
