@@ -208,6 +208,61 @@ TEST_P(MoleculeIntrinsics, InfoAtOnce) {
   EXPECT_NE(exit_error(bad).find("mol.info"), std::string::npos) << exit_error(bad);
 }
 
+// A molecule read from mmCIF is, to the DSL, the one read from the same entry's PDB file:
+// mol.info's every field and mol.torsions' residues (3PTB: insertion codes, hetero groups, both
+// kinds of sheet and helix; src/cvc/tests/data/mmcif).
+TEST_P(MoleculeIntrinsics, MmcifIsThePdbToTheDsl) {
+  const std::string base = kRepo + "/src/cvc/tests/data/mmcif/3ptb";
+  std::ifstream pdb_in(base + ".pdb", std::ios::binary), cif_in(base + ".cif", std::ios::binary);
+  app.root()("doc.pdb").data(
+      boost::any(std::make_shared<const mol::molecule>(mol::read_pdb(pdb_in, {}, base + ".pdb"))));
+  app.root()("doc.cif").data(boost::any(
+      std::make_shared<const mol::molecule>(mol::read_mmcif(cif_in, {}, base + ".cif"))));
+  // The first residue with an insertion code, and the one after it.
+  std::ifstream again(base + ".cif", std::ios::binary);
+  const std::vector<mol::residue_torsions> ts = mol::torsions(mol::read_mmcif(again));
+  std::size_t inserted = 0;
+  while (inserted < ts.size() && ts[inserted].insertion == ' ')
+    ++inserted;
+  ASSERT_LT(inserted + 1, ts.size());
+  const std::vector<std::string> fields = {"id",     "title",    "atoms",   "models",
+                                           "chains", "residues", "helices", "sheets",
+                                           "turns",  "hetero",   "bounds"};
+  std::string program = "(begin";
+  for (const char *which : {"pdb", "cif"}) {
+    const std::string w = which;
+    program += " (let ((i (mol.info \"doc." + w + "\")) (ts (mol.torsions \"doc." + w + "\")))";
+    for (const std::string &f : fields)
+      program += " (state-set \"r." + w + "." + f + "\" (str (get-attr i \"" + f + "\")))";
+    program += " (state-set \"r." + w + ".torsions\" (length ts))";
+    for (const std::size_t k : {std::size_t(0), inserted, inserted + 1})
+      for (const char *f : {"seq", "insertion", "residue", "phi", "psi"})
+        program += " (state-set \"r." + w + "." + std::to_string(k) + "." + f +
+                   "\" (str (get-attr" + " (nth ts " + std::to_string(k) + ") \"" + f + "\")))";
+    program += ")";
+  }
+  program += ")";
+  const int pid = run(program);
+  ASSERT_TRUE(pump_until([&] { return finished(pid); }));
+  ASSERT_EQ(exit_error(pid), "");
+  std::vector<std::string> keys(fields);
+  keys.push_back("torsions");
+  for (const std::size_t k : {std::size_t(0), inserted, inserted + 1})
+    for (const char *f : {"seq", "insertion", "residue", "phi", "psi"})
+      keys.push_back(std::to_string(k) + "." + f);
+  for (const std::string &k : keys) {
+    SCOPED_TRACE(k);
+    EXPECT_FALSE(key("r.cif." + k).empty());
+    EXPECT_EQ(key("r.pdb." + k), key("r.cif." + k));
+  }
+  EXPECT_EQ(key("r.cif.atoms"), "1701");
+  EXPECT_EQ(key("r.cif.hetero"), "72");
+  EXPECT_EQ(key("r.cif.helices"), "3");
+  EXPECT_EQ(key("r.cif.sheets"), "14");
+  EXPECT_EQ(key("r.cif.torsions"), std::to_string(ts.size()));
+  EXPECT_NE(key("r.cif." + std::to_string(inserted) + ".insertion").find('A'), std::string::npos);
+}
+
 TEST_P(MoleculeIntrinsics, TorsionsWaitAndStart) {
   const std::vector<mol::residue_torsions> want = mol::torsions(*m);
   const int pid = run("(let ((ts (mol.torsions \"doc.mol\")))"

@@ -45,7 +45,7 @@ se::value_t info(const mol::molecule &m) {
   std::size_t residues = 0, hetero = 0;
   const mol::atom *last = nullptr;
   for (const mol::atom &a : m.atoms) {
-    if (!last || last->model != a.model || last->chain != a.chain ||
+    if (!last || last->model != a.model || !mol::same_chain(*last, a) ||
         last->residue_seq != a.residue_seq || last->insertion != a.insertion)
       ++residues;
     last = &a;
@@ -78,7 +78,7 @@ se::value_t torsions_value(std::vector<mol::residue_torsions> &&rs) {
   out.reserve(rs.size());
   for (const mol::residue_torsions &r : rs) {
     std::vector<std::pair<std::string, se::value_t>> d = {
-        {"chain", text(r.chain)},
+        {"chain", r.chain_name.empty() ? text(r.chain) : se::value_t(r.chain_name)},
         {"seq", se::value_t(static_cast<std::int64_t>(r.residue_seq))},
         {"insertion", text(r.insertion)},
         {"residue", se::value_t(r.residue)}};

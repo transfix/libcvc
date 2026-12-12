@@ -115,6 +115,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1539,12 +1540,13 @@ static std::string degrees(double radians) {
 
 static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
-      "cvc mol-info - what a molecule file holds (PDB, PQR, XYZR, PTS)\n\n"
+      "cvc mol-info - what a molecule file holds (PDB, mmCIF, PQR, XYZR, PTS)\n\n"
       "Prints the entry, its atoms, models, chains, residues and secondary structures, and its "
       "bounds. --tree prints TexMol's PDBParser group tree (cvc::mol::build_group_tree); "
       "--torsions each residue's torsion angles in degrees (cvc::mol::torsions).\n\n"
       "Example:\n"
-      "  cvc mol-info 1grl.pdb --torsions\n");
+      "  cvc mol-info 1grl.pdb --torsions\n"
+      "  cvc mol-info 9dyz.cif\n");
   desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
                                             "input molecule")(
       "tree", po::bool_switch(), "print the group tree")("torsions", po::bool_switch(),
@@ -1563,7 +1565,7 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
   std::size_t residues = 0, hetero = 0, helices = 0, sheets = 0, turns = 0;
   const cvc::mol::atom *last = nullptr;
   for (const cvc::mol::atom &a : m.atoms) {
-    if (!last || last->model != a.model || last->chain != a.chain ||
+    if (!last || last->model != a.model || !cvc::mol::same_chain(*last, a) ||
         last->residue_seq != a.residue_seq || last->insertion != a.insertion)
       ++residues;
     last = &a;
@@ -1574,10 +1576,14 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
     sheets += s.type == cvc::mol::secondary_structure::kind::sheet ? 1 : 0;
     turns += s.type == cvc::mol::secondary_structure::kind::turn ? 1 : 0;
   }
+  // Each chain once, in file order, by its whole name (mmCIF's can be longer than `chain`).
   std::string chains;
-  for (char c : cvc::mol::chain_ids(m))
-    chains += chains.empty() ? std::string(1, c == ' ' ? '_' : c)
-                             : std::string(" ") + (c == ' ' ? '_' : c);
+  std::set<std::string> seen;
+  for (const cvc::mol::atom &a : m.atoms) {
+    const std::string c = cvc::mol::chain_label(a.chain, a.chain_name);
+    if (seen.insert(c).second)
+      chains += (chains.empty() ? "" : " ") + c;
+  }
   const std::array<double, 6> b = m.bounds();
   std::cout << "entry:      " << (m.id.empty() ? "-" : m.id) << "\n";
   if (!m.title.empty())
@@ -1598,7 +1604,7 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
       const char *kind = r.type == cvc::mol::residue_torsions::kind::amino_acid   ? "amino_acid"
                          : r.type == cvc::mol::residue_torsions::kind::nucleotide ? "nucleotide"
                                                                                   : "other";
-      std::cout << (r.chain == ' ' ? '_' : r.chain) << " " << r.residue_seq
+      std::cout << cvc::mol::chain_label(r.chain, r.chain_name) << " " << r.residue_seq
                 << (r.insertion == ' ' ? std::string() : std::string(1, r.insertion)) << " "
                 << (r.residue.empty() ? "-" : r.residue) << " " << kind << " ";
       if (r.type == cvc::mol::residue_torsions::kind::nucleotide)
@@ -1616,11 +1622,12 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
 static int cmd_mol_convert(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
       "cvc mol-convert - write a molecule in another format (PDB, PQR, XYZR, PTS), by the "
-      "output's extension\n\n"
+      "output's extension; it reads mmCIF too\n\n"
       "The read flags choose what is read (a model, hetero atoms, water, hydrogens) and the "
       "radii a PDB file lacks (from TexMol's residue-atom table).\n\n"
       "Example:\n"
-      "  cvc mol-convert 1grl.pdb 1grl.xyzr --hydrogens 0\n");
+      "  cvc mol-convert 1grl.pdb 1grl.xyzr --hydrogens 0\n"
+      "  cvc mol-convert 9dyz.cif 9dyz.pdb\n");
   desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
                                             "input molecule")(
       "output,o", po::value<std::string>()->required(), "output molecule");

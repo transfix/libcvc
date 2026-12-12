@@ -112,7 +112,7 @@ struct torsion_stepper::impl {
   }
 
   static bool same_residue(const atom &a, const atom &b) {
-    return a.model == b.model && a.chain == b.chain && a.residue_seq == b.residue_seq &&
+    return a.model == b.model && mol::same_chain(a, b) && a.residue_seq == b.residue_seq &&
            a.insertion == b.insertion;
   }
 
@@ -134,7 +134,7 @@ struct torsion_stepper::impl {
 
   bool same_chain(const span &a, const span &b) const {
     const atom &p = mol->atoms[a.first], &q = mol->atoms[b.first];
-    return p.model == q.model && p.chain == q.chain;
+    return p.model == q.model && mol::same_chain(p, q);
   }
 
   // The residue before (or after) residue k when bonded to it, as `bonded` tells.
@@ -155,6 +155,7 @@ struct torsion_stepper::impl {
     t.first_atom = r.first;
     t.model = first.model;
     t.chain = first.chain;
+    t.chain_name = first.chain_name;
     t.residue_seq = first.residue_seq;
     t.insertion = first.insertion;
     t.residue = first.residue;

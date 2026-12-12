@@ -224,7 +224,7 @@ struct trace_builder {
   explicit trace_builder(const molecule &mol) : m(mol) {}
 
   static bool same_residue(const atom &a, const atom &b) {
-    return a.model == b.model && a.chain == b.chain && a.residue_seq == b.residue_seq &&
+    return a.model == b.model && same_chain(a, b) && a.residue_seq == b.residue_seq &&
            a.insertion == b.insertion && a.residue == b.residue;
   }
 
@@ -242,7 +242,7 @@ struct trace_builder {
       const atom &cur = m.atoms[res_trace];
       const bool prev_nucleotide = prev.name == "P";
       const double gap = res_nucleotide ? 8.0 : 4.2;
-      r.start = prev.model != cur.model || prev.chain != cur.chain ||
+      r.start = prev.model != cur.model || !same_chain(prev, cur) ||
                 prev_nucleotide != res_nucleotide || length(position(cur) - position(prev)) > gap;
     }
     out.push_back(r);
