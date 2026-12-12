@@ -5,15 +5,20 @@
 */
 
 #include <boost/any.hpp>
+#include <cmath>
 #include <cstring>
 #include <cvc/core/app.h>
+#include <cvc/geometry/contours.h>
 #include <cvc/geometry/geometry.h>
+#include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
 #include <cvc/state/state_codec_registry.h>
 #include <cvc/state/state_volume_codec.h>
+#include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
 #include <gtest/gtest.h>
 #include <limits>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -516,4 +521,223 @@ TEST_F(VolumeCodecTest, CapsRefuseByName) {
   EXPECT_EQ(s.max_triangles, 32u << 20);
   EXPECT_EQ(s.max_voxels, 1u << 30);
   EXPECT_TRUE(s.strict);
+}
+
+// ---- point classes, contours and height fields (SH17d: what a sandbox process decodes) ----
+
+namespace {
+
+point_classes some_classes() {
+  point_classes pcs;
+  pcs.add("seeds", 1, 2, 3);
+  pcs.add("seeds", 4, 5, 6);
+  pcs.add("bg", 0, 0, 0, 1, 2);
+  pcs.classes[1].radius = 2.5;
+  return pcs;
+}
+
+contour_stack some_contours() {
+  contour_stack s;
+  s.z_spacing = 0.5;
+  s.z_origin = -1.0;
+  s.add(0, "a", {0, 0, 1, 0, 0, 1});
+  s.add(3, "a", {0, 0, 2, 0, 0, 2});
+  s.add(3, "b", {1, 1, 2, 1, 1, 2, 2, 2});
+  s.slices[3].z = 7.25;
+  s.components[1].visible = false;
+  s.components[1].color = {0.25, 0.5, 0.75};
+  return s;
+}
+
+height_field some_field() {
+  const float hole = std::numeric_limits<float>::quiet_NaN();
+  return height_field(3, 4, 10.0, 20.0, 0.5, 2.0, {0, 1, 2, 3, 4, hole, 6, 7, 8, 9, 10, 11},
+                      {1, 2, 3, 4, 5, 6});
+}
+
+bool same_field(const height_field &a, const height_field &b) {
+  if (a.rows() != b.rows() || a.cols() != b.cols() || a.x0() != b.x0() || a.y0() != b.y0() ||
+      a.dx() != b.dx() || a.dy() != b.dy() || a.cell_materials() != b.cell_materials())
+    return false;
+  for (std::size_t i = 0; i < a.heights().size(); ++i) {
+    const float x = a.heights()[i], y = b.heights()[i];
+    if (!(x == y || (std::isnan(x) && std::isnan(y))))
+      return false;
+  }
+  return a.heights().size() == b.heights().size();
+}
+
+// A buffer built by hand, little-endian as the codecs write.
+struct bytes_out {
+  std::vector<unsigned char> b;
+  bytes_out &raw(const char *s, std::size_t n) {
+    b.insert(b.end(), s, s + n);
+    return *this;
+  }
+  bytes_out &u32(std::uint32_t v) {
+    for (int i = 0; i < 4; ++i)
+      b.push_back(static_cast<unsigned char>(v >> (8 * i)));
+    return *this;
+  }
+  bytes_out &u64(std::uint64_t v) {
+    for (int i = 0; i < 8; ++i)
+      b.push_back(static_cast<unsigned char>(v >> (8 * i)));
+    return *this;
+  }
+  bytes_out &f64(double v) {
+    std::uint64_t bits;
+    std::memcpy(&bits, &v, 8);
+    return u64(bits);
+  }
+  bytes_out &str(const std::string &s) {
+    u32(static_cast<std::uint32_t>(s.size()));
+    return raw(s.data(), s.size());
+  }
+};
+
+} // namespace
+
+TEST_F(VolumeCodecTest, PointClassesContoursAndHeightFieldsRoundTrip) {
+  EXPECT_EQ(reg.codec_id_for("cvc::point_classes"), "cvc.point_classes.v1");
+  EXPECT_EQ(reg.codec_id_for("cvc::contour_stack"), "cvc.contours.v1");
+  EXPECT_EQ(reg.codec_id_for("cvc::height_field"), "cvc.height_field.v1");
+
+  const point_classes pcs = some_classes();
+  const auto p = reg.encode("cvc::point_classes", boost::any(pcs));
+  EXPECT_EQ(boost::any_cast<point_classes>(reg.decode("cvc::point_classes", p)), pcs);
+  // As the data store keeps its outputs: behind a shared_ptr, the same bytes.
+  EXPECT_EQ(
+      reg.encode("cvc::point_classes", boost::any(std::make_shared<const point_classes>(pcs))), p);
+  EXPECT_EQ(
+      boost::any_cast<point_classes>(reg.decode(
+          "cvc::point_classes", reg.encode("cvc::point_classes", boost::any(point_classes())))),
+      point_classes());
+
+  const contour_stack stack = some_contours();
+  const auto c = reg.encode("cvc::contour_stack", boost::any(stack));
+  EXPECT_EQ(boost::any_cast<contour_stack>(reg.decode("cvc::contour_stack", c)), stack);
+  EXPECT_EQ(reg.encode("cvc::contour_stack", boost::any(std::make_shared<contour_stack>(stack))),
+            c);
+
+  const height_field field = some_field();
+  const auto h = reg.encode("cvc::height_field", boost::any(field));
+  EXPECT_TRUE(same_field(boost::any_cast<height_field>(reg.decode("cvc::height_field", h)), field));
+  const height_field none = boost::any_cast<height_field>(
+      reg.decode("cvc::height_field", reg.encode("cvc::height_field", boost::any(height_field()))));
+  EXPECT_EQ(none.rows(), 0);
+  EXPECT_THROW(reg.encode("cvc::height_field", boost::any(std::string("terrain"))),
+               boost::bad_any_cast);
+}
+
+TEST_F(VolumeCodecTest, TheirChecksAdmitWhatTheirCodecsWriteAndCountWhatTheyHold) {
+  for (const auto &[type, v] :
+       {std::pair<std::string, boost::any>{"cvc::point_classes", boost::any(some_classes())},
+        {"cvc::contour_stack", boost::any(some_contours())},
+        {"cvc::height_field", boost::any(some_field())}}) {
+    const auto b = reg.encode(type, v);
+    const buffer_check c = sandboxed(type, b);
+    EXPECT_EQ(c.refusal, "") << type;
+    EXPECT_GT(c.bytes, 0u) << type;
+    EXPECT_TRUE(has_buffer_check(type)) << type;
+  }
+  // 12 samples and 6 cells: a sample's height and mesh vertex, a cell's two triangles, a material.
+  EXPECT_EQ(
+      sandboxed("cvc::height_field", reg.encode("cvc::height_field", boost::any(some_field())))
+          .bytes,
+      12u * (4 + 64) + 6u * (48 + 4) + 6u * 2);
+}
+
+// Counts that claim more than the bytes hold are refused by the check, and by the decoder before
+// it sizes anything.
+TEST_F(VolumeCodecTest, TheirForgedCountsAreRefusedWithNoAllocation) {
+  const std::vector<unsigned char> classes =
+      bytes_out().raw("CVP1", 4).u64(std::uint64_t{1} << 40).u64(0).b;
+  EXPECT_EQ(lenient("cvc::point_classes", classes).refusal,
+            "a header that claims more than its bytes hold (1099511627776 classes in 8 bytes)");
+  EXPECT_EQ(decode_error(reg, "cvc::point_classes", classes),
+            "decode_point_classes: " + lenient("cvc::point_classes", classes).refusal);
+
+  bytes_out one;
+  one.raw("CVP1", 4).u64(1).str("a").u32(3).f64(1).f64(0).f64(0).f64(1).u32(0).u32(0);
+  one.u64(std::uint64_t{1} << 40).u32(1).u32(2).u32(3);
+  EXPECT_EQ(lenient("cvc::point_classes", one.b).refusal,
+            "a header that claims more than its bytes hold (class 0's 1099511627776 points in 12 "
+            "bytes)");
+  EXPECT_NE(decode_error(reg, "cvc::point_classes", one.b), "");
+
+  bytes_out ctr;
+  ctr.raw("CVC1", 4).f64(1).f64(0).u64(0).u64(1).u32(0).f64(0).u64(1).str("a").u64(1);
+  ctr.u64(std::uint64_t{1} << 40).f64(0).f64(0);
+  EXPECT_EQ(lenient("cvc::contour_stack", ctr.b).refusal,
+            "a header that claims more than its bytes hold (slice 0's polygon of 1099511627776 "
+            "vertices)");
+  EXPECT_NE(decode_error(reg, "cvc::contour_stack", ctr.b), "");
+
+  const std::vector<unsigned char> field =
+      bytes_out().raw("CVH1", 4).u32(60000).u32(60000).f64(0).f64(0).f64(1).f64(1).b;
+  EXPECT_EQ(lenient("cvc::height_field", field).refusal,
+            "a header that claims more than its bytes hold (3600000000 heights in 0 bytes)");
+  EXPECT_NE(decode_error(reg, "cvc::height_field", field), "");
+  // ... and the sandbox's caps refuse it from its header alone.
+  EXPECT_EQ(sandboxed("cvc::height_field", field).refusal,
+            "3600000000 samples, past its cap of 16777216");
+}
+
+TEST_F(VolumeCodecTest, TheirTruncationsAreRefused) {
+  for (const auto &[type, v] :
+       {std::pair<std::string, boost::any>{"cvc::point_classes", boost::any(some_classes())},
+        {"cvc::contour_stack", boost::any(some_contours())},
+        {"cvc::height_field", boost::any(some_field())}}) {
+    const auto bytes = reg.encode(type, v);
+    for (std::size_t n = 0; n < bytes.size(); ++n) {
+      const std::vector<unsigned char> part(bytes.begin(), bytes.begin() + n);
+      EXPECT_NE(lenient(type, part).refusal, "") << type << " cut to " << n;
+      EXPECT_NE(decode_error(reg, type, part), "") << type << " cut to " << n;
+    }
+    std::vector<unsigned char> wrong = bytes;
+    wrong[0] = 'X';
+    EXPECT_NE(lenient(type, wrong).refusal.find("(its magic)"), std::string::npos) << type;
+  }
+}
+
+// The sandbox's checks are strict about what the lenient decoders take as given.
+TEST_F(VolumeCodecTest, TheirStrictChecks) {
+  point_classes negative = some_classes();
+  negative.classes[0].points[1] = -4;
+  const auto p = reg.encode("cvc::point_classes", boost::any(negative));
+  EXPECT_EQ(sandboxed("cvc::point_classes", p).refusal, "class 0 has a negative voxel index");
+  EXPECT_EQ(lenient("cvc::point_classes", p).refusal, "");
+  point_classes grey = some_classes();
+  grey.classes[0].color = {0.5};
+  EXPECT_EQ(
+      sandboxed("cvc::point_classes", reg.encode("cvc::point_classes", boost::any(grey))).refusal,
+      "class 0 has a colour of 1 values, not three");
+
+  contour_stack nan = some_contours();
+  nan.slices[0].components["a"][0].xy[3] = std::numeric_limits<double>::infinity();
+  EXPECT_EQ(
+      sandboxed("cvc::contour_stack", reg.encode("cvc::contour_stack", boost::any(nan))).refusal,
+      "slice 0 has a vertex that is not finite");
+  // Slices out of order: a forged buffer, since a contour_stack writes them in order.
+  bytes_out twice;
+  twice.raw("CVC1", 4).f64(1).f64(0).u64(0).u64(2);
+  twice.u32(5).f64(std::numeric_limits<double>::quiet_NaN()).u64(0);
+  twice.u32(5).f64(std::numeric_limits<double>::quiet_NaN()).u64(0);
+  EXPECT_EQ(sandboxed("cvc::contour_stack", twice.b).refusal, "slice 5 is not after slice 5");
+  EXPECT_EQ(lenient("cvc::contour_stack", twice.b).refusal, "");
+
+  // Materials are one per cell, or none: refused either way when they are neither.
+  std::vector<unsigned char> h = reg.encode("cvc::height_field", boost::any(some_field()));
+  const std::size_t materials_at = 4 + 8 + 32 + 12 * 4;
+  put_u64(h, materials_at, 5);
+  EXPECT_EQ(lenient("cvc::height_field", h).refusal, "5 materials for 6 cells");
+
+  // max_vertices bounds the points of all the classes together.
+  buffer_caps caps;
+  caps.max_vertices = 2;
+  const auto pc = reg.encode("cvc::point_classes", boost::any(some_classes()));
+  EXPECT_EQ(check_buffer("cvc::point_classes", pc.data(), pc.size(), caps).refusal,
+            "3 points, past its cap of 2");
+  caps.max_vertices = 3;
+  EXPECT_EQ(check_buffer("cvc::point_classes", pc.data(), pc.size(), caps).refusal, "");
 }

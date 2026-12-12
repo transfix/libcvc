@@ -40,6 +40,10 @@ struct media_frame {
   std::uint32_t sample_rate = 0; // audio (0 for video)
   std::uint32_t channels = 0;
   std::vector<std::uint8_t> payload; // one whole frame
+  // On a relay, the call whose room the frame came from ("" for the relay's main room): set by the
+  // transport that took it in, never sent. The relay delivers it only to the other connections of
+  // that room (state_call_gate.h, docs/roadmap/ARIADNE_CALLS.md §2.4).
+  std::string call;
 };
 
 } // namespace cvc

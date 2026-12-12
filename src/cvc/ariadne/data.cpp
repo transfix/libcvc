@@ -1144,13 +1144,16 @@ std::string slug(const std::string &uri) {
 }
 
 std::string canonical_request(const DataSpec &spec) {
-  if (!spec.generate.empty()) // a made dataset: named by its uri when it has one, else its params
+  const std::string sandbox = spec.sandbox.empty() ? std::string() : "\nsandbox " + spec.sandbox;
+  // A made dataset: named by its uri when it has one, else its params; and by the directory its
+  // generator resolves their relative paths in, so callers in two directories get one each.
+  if (!spec.generate.empty())
     return "generate\n" + spec.generate + "\n" + (spec.uri.empty() ? spec.params : spec.uri) +
-           "\n" + spec.as;
+           "\n" + spec.as + "\nbase " + spec.base + sandbox;
   const Uri u = parse_uri(spec.uri);
   const std::string source = u.scheme == "file" ? resolve_file_path(u.path, spec.base) : spec.uri;
-  return source + "\n" + cvc::archive::safe_path(spec.path) + "\n" + spec.as +
-         (spec.sandbox.empty() ? std::string() : "\nsandbox " + spec.sandbox);
+  return source + "\n" + cvc::archive::safe_path(spec.path) + "\n" + spec.as + sandbox +
+         (spec.process.empty() ? std::string() : "\nprocess " + spec.process);
 }
 
 } // namespace
@@ -1187,6 +1190,10 @@ void register_data_decoder(cvc::app &app, const std::string &as, DataDecoder dec
     t.decoders[as] = std::move(decoder);
   else
     t.decoders.erase(as);
+}
+
+bool data_decoder_parses(const std::string &as) {
+  return as != "files" && as != "bytes" && as != "text";
 }
 
 bool has_data_decoder(cvc::app &app, const std::string &as) {
@@ -1399,6 +1406,27 @@ std::string data_cache_dir() {
 struct DataStoreLife {
   std::mutex mu;
   cvc::app *app = nullptr; // null once the store has stopped
+  // SH17d the decode routes, by a mount's scope (DataStore::set_decode_route), under a lock of
+  // their own: a load asks for its route while another holds `mu` to decode.
+  std::mutex routes_mu;
+  std::map<std::string, DataDecodeRoute> routes;
+
+  DataDecodeRoute route(const std::string &scope) {
+    std::lock_guard<std::mutex> l(routes_mu);
+    const auto at = routes.find(scope);
+    return at == routes.end() ? DataDecodeRoute() : at->second;
+  }
+  // The innermost routed scope that `prefix` is, or is under; "" for none.
+  std::string routed_scope(const std::string &prefix) {
+    std::lock_guard<std::mutex> l(routes_mu);
+    std::string best;
+    for (const auto &[scope, r] : routes)
+      if ((prefix == scope || (starts_with(prefix, scope) && prefix.size() > scope.size() &&
+                               prefix[scope.size()] == '.')) &&
+          scope.size() > best.size())
+        best = scope;
+    return best;
+  }
 };
 
 struct DataStore::Impl {
@@ -1577,9 +1605,22 @@ void decode_loaded(const std::shared_ptr<DataStoreLife> &life, const DataSpec &s
     publish_files(a, node, l.files);
     set_status(a, node, "decoding", 0.8);
   });
+  // SH17d a request its mount's process decodes: decoded there, while this holds nothing of the
+  // store's; what comes back is written as a decoder's outputs are.
+  const bool routed = !made_outputs && !spec.process.empty() && data_decoder_parses(decoded.as);
+  DataDecoder outputs;
+  if (routed) {
+    const DataDecodeRoute route = life->route(spec.process);
+    if (!route)
+      fail("its sandbox process is not running");
+    outputs = route(decoded, l.files);
+    if (!outputs)
+      fail("its sandbox process sent no outputs");
+  }
   with_app(life, [&](cvc::app &a) {
-    const DataDecoder decoder = made_outputs ? DataDecoder() : need_decoder(a, decoded.as);
-    finish_decode(a, decoded, node, l.files, nullptr, decoder, l.canonical, l.sha256, l.size);
+    const DataDecoder decoder =
+        made_outputs || routed ? DataDecoder() : need_decoder(a, decoded.as);
+    finish_decode(a, decoded, node, l.files, outputs, decoder, l.canonical, l.sha256, l.size);
   });
 }
 
@@ -1795,7 +1836,10 @@ std::string DataStore::load(const DataSpec &spec, bool reload) {
   return node;
 }
 
-std::string DataStore::bind(const std::string &prefix, const DataSpec &spec) {
+std::string DataStore::bind(const std::string &prefix, const DataSpec &given) {
+  DataSpec spec = given;
+  if (spec.process.empty()) // SH17d under a mount whose process decodes for it
+    spec.process = impl_->life->routed_scope(prefix);
   std::string node;
   if (spec.lazy) {
     const std::string key = data_key(spec);
@@ -1849,6 +1893,14 @@ std::string DataStore::put(const std::string &prefix, const DataSpec &spec,
   }
   im.link(resolve_bind(prefix, join(kDataRoot, spec.name)), node);
   return node;
+}
+
+void DataStore::set_decode_route(const std::string &scope, DataDecodeRoute route) {
+  std::lock_guard<std::mutex> l(impl_->life->routes_mu);
+  if (route)
+    impl_->life->routes[scope] = std::move(route);
+  else
+    impl_->life->routes.erase(scope);
 }
 
 std::string DataStore::make(const std::string &prefix, const std::string &name) {
@@ -2114,6 +2166,14 @@ std::vector<std::string> data_files(cvc::app &app, const std::string &path) {
 std::string data_status(cvc::app &app, const std::string &path) {
   cvc::state *n = cvc::state::instance(app).findThroughLinks(join(path, "status"));
   return n ? n->value() : std::string();
+}
+
+void run_data_decoder(cvc::app &app, const DataSpec &spec, const std::string &node,
+                      const std::vector<cvc::archive::file> &files) {
+  const DataDecoder decoder = need_decoder(app, spec.as);
+  cvc::state::instance(app)(node);
+  DataDecode d{app, spec, node, files};
+  decoder(d);
 }
 
 } // namespace ariadne
