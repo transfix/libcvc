@@ -346,8 +346,9 @@ Each member has, for each call:
   change any of them without the frame failing.
 - **The layer** (decided 2026-12-12, §7 Q5). `MediaFrame` gains a clear `layer`, one byte: 0 is the
   full encoding, 1 a reduced one. CR3 always sends 0. With simulcast (CR3c), a camera sends both,
-  each encrypted on its own under the same sender key with counters of its own, and the relay picks
-  one for each receiver. Fixed now, it means the frame doesn't change when simulcast comes.
+  each encrypted on its own, under the same sender key, its CTR from the sender's one counter, as
+  for every stream (above): two layers never share a nonce. The relay picks one for each receiver.
+  Fixed now, it means the frame doesn't change when simulcast comes.
 - **Replays.** A receiver keeps, for each sender and key, the highest counter and a 64-frame window.
   A repeated or older frame is dropped.
 - **The cost** is about 20 bytes a frame: 1 config byte, about 3 bytes of KID and CTR, and the
@@ -452,10 +453,10 @@ token and what to show.
     (§2.4) gains it. It is metadata about the call's own quality, which the relay and the other
     members can read, and that is accepted.
   - **CR3c, simulcast for the camera.** Two layers, for example 320x240 at 15 fps and 160x120 at
-    7.5. Each is encrypted on its own, under the same sender key with counters of its own, and the
-    relay picks one for each receiver from that receiver's backlog, without decrypting. In a call
-    room this takes the place of `media_rungs`, which re-encodes, and can't with ciphertext. Audio
-    stays one layer and adapts by its bitrate.
+    7.5. Each is encrypted on its own, under the same sender key, its CTR from the sender's one
+    counter, as for every stream (§4.4), and the relay picks one for each receiver from that
+    receiver's backlog, without decrypting. In a call room this takes the place of `media_rungs`,
+    which re-encodes, and can't with ciphertext. Audio stays one layer and adapts by its bitrate.
   - **Now:** §4.4's clear fields gain `layer`, in the associated data, so CR3's frame doesn't change
     when simulcast lands.
   - **The order:** CR3 (with `layer`, always 0), then CR3b (the sender's adaptation and
