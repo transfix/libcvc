@@ -381,7 +381,8 @@ nav_scrub examples/ariadne/nav_scrub/nav_scrub.ari --plant humvee   # the Humvee
 One run log is one episode per arm, and one history is one training. A **run collection** reads many of both as one
 table, each episode keyed by the world it ran on, so an aggregate can be read against the worlds' parameters: in
 which terrain does a policy reach its goals, and where does a trained one beat the constant
-([roadmap/NAV_RUN_COLLECTIONS.md](roadmap/NAV_RUN_COLLECTIONS.md) has the design; RC1, the library, is built).
+([roadmap/NAV_RUN_COLLECTIONS.md](roadmap/NAV_RUN_COLLECTIONS.md) has the design; RC1, the library, and RC2b, the
+view, are built).
 
 **The index**, `cvc.nav.runs/1`, is JSON lines: a header (the metrics and which way is better, the pairing keys, the
 family files and spec registry that resolve its worlds), then one `{"episode": {...}}` or `{"training": {...}}` a
@@ -421,6 +422,16 @@ run_aggregate g = aggregate(c, rows, "metrics.reach", {"policy"}, run_bins{"worl
 run_contrast k = contrast(c, rows, "metrics.reach", "const", "state", run_bins{"world.buildings", {}, false, 4},
                           {}, "world.buildings");
 ```
+
+**The view.** `cvc::nav::runs_view` (`cvc/nav/runs_view.h`) is the reader's windows' logic, as `replay_view`
+and `scrub_view` are the replay's and the scrubber's: a host makes one over a collection and calls `update(app,
+prefix)` each frame; it reads the document's choices under `runs.*` (the filter, quick filters on family, role and
+policy, the table's columns and sort, the selection, the metric, the world columns By terrain and Map bin on, the bins,
+mean or contrast and its two policies) and, when one changed, writes the cells: the Runs table with its columns in
+state (`runs.table.columns.<j>`, `runs.table.cells.<i>.<j>`), By terrain's chart with its intervals as bands and its
+table (`runs.chart`, `runs.agg`, `runs.trend`), Map's heatmap (`runs.map`), the selected episode's cells
+(`runs.world`) and what opening it loads (`runs.open.*`), and a training's chart (`runs.train`). The header lists every
+key.
 
 From Python, `pycvc.nav_runs_episodes(paths, where)`, `nav_runs_trainings`, `nav_runs_notes`,
 `nav_runs_aggregate(paths, metric, group=..., bin=..., each=..., edges=..., quantiles=..., where=...)`,
