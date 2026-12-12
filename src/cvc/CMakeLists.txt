@@ -67,6 +67,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_link_stats.h
   ../../inc/cvc/state/state_write_policy.h
   ../../inc/cvc/state/state_inbound_gate.h
+  ../../inc/cvc/state/state_call_gate.h
   ../../inc/cvc/state/relay_streams.h
   ../../inc/cvc/state/state_identity.h
   ../../inc/cvc/state/state_device_key.h
@@ -555,6 +556,7 @@ set(SOURCE_FILES
   state/state_link_stats.cpp
   state/state_write_policy.cpp
   state/state_inbound_gate.cpp
+  state/state_call_gate.cpp
   state/relay_streams.cpp
   state/relay_stream_e2ee.cpp
   state/state_identity.cpp
@@ -647,6 +649,7 @@ set(SOURCE_FILES
   nav/nav_panels.cpp
   nav/nav_scrub.cpp
   nav/run_log.cpp
+  nav/run_collection.cpp
   nav/rollout_plant.cpp
   nav/dyn4_ledger.cpp
   ph/compose.cpp
@@ -1895,6 +1898,9 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/net/http_client.h ../../inc/cvc/net/net_
 # and the Ariadne host that runs the flows for documents.
 list(APPEND SOURCE_FILES net/json_lite.cpp net/oidc.cpp net/loopback_redirect.cpp net/browser.cpp
   ariadne/oidc_host.cpp)
+# Call tokens (cvc/net/call_token.h, docs/roadmap/ARIADNE_CALLS.md §2.1): the EdDSA JWT TX.WTF signs
+# for each member of a call, checked by arisrv (--call-keys) and, later, by the members.
+list(APPEND SOURCE_FILES net/call_token.cpp)
 # Files that hold a user's secrets (the credential and E2EE stores), and end-to-end encrypted DMs
 # with the keys in the host (cvc/net/e2ee.h, docs/E2EE.md): always compiled; without libsodium
 # (CVC_HAVE_SODIUM, below) every E2EE operation fails saying so.
@@ -1906,13 +1912,13 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/net/e2ee.h ../../inc/cvc/ariadne/e2ee_in
 list(APPEND SOURCE_FILES net/net_engine.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/net/net_engine.h)
 list(APPEND INCLUDE_FILES ../../inc/cvc/net/oidc.h ../../inc/cvc/net/loopback_redirect.h
-  ../../inc/cvc/net/browser.h ../../inc/cvc/ariadne/oidc_host.h)
+  ../../inc/cvc/net/browser.h ../../inc/cvc/ariadne/oidc_host.h ../../inc/cvc/net/call_token.h)
 
 # Ariadne — the context-agnostic UI/scene DSL core (cvc::ariadne). Pure libcvc:
 # the retained Widget tree, the Runtime + reconcile boundary, and direct
 # cvc::state binding, walking a pluggable Backend. It touches NO VTK/ImGui/GL —
 # the ImGui-over-VTK backend lives in cvcGL (src/cvcGL/ariadne). Roadmap §16.1.
-list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/dialogs.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/room_streams.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/world_model_packages.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/world_trace.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/host_test.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/heatmap_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp ariadne/tree_emit.cpp)
+list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/dialogs.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/room_streams.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/conference/call_rooms.cpp ariadne/conference/relay_links.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/world_model_packages.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/world_trace.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/host_test.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/heatmap_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp ariadne/tree_emit.cpp)
 # A document set fetched from a URL, and a runtime's browser page loading one (arigl-web, ari).
 list(APPEND SOURCE_FILES ariadne/doc_fetch.cpp ariadne/web_document.cpp)
 # Documents from links, into the shell: link kinds, pins, the cache per principal and hash, .aria

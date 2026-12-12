@@ -33,6 +33,7 @@ Contents:
 - [The windows](#the-windows)
 - [Replay](#replay)
 - [The scrubber](#the-scrubber)
+- [Run collections](#run-collections)
 - [From C++](#from-c)
 - [From Python](#from-python)
 
@@ -374,6 +375,57 @@ nav_scrub examples/ariadne/nav_scrub/nav_scrub.ari --world generated     # no Au
 nav_scrub examples/ariadne/nav_scrub/nav_scrub.ari --history run/history.jsonl --agents 8
 nav_scrub examples/ariadne/nav_scrub/nav_scrub.ari --plant humvee   # the Humvee alone
 ```
+
+## Run collections
+
+One run log is one episode per arm, and one history is one training. A **run collection** reads many of both as one
+table, each episode keyed by the world it ran on, so an aggregate can be read against the worlds' parameters: in
+which terrain does a policy reach its goals, and where does a trained one beat the constant
+([roadmap/NAV_RUN_COLLECTIONS.md](roadmap/NAV_RUN_COLLECTIONS.md) has the design; RC1, the library, is built).
+
+**The index**, `cvc.nav.runs/1`, is JSON lines: a header (the metrics and which way is better, the pairing keys, the
+family files and spec registry that resolve its worlds), then one `{"episode": {...}}` or `{"training": {...}}` a
+line, paths relative to the index:
+
+```
+{"schema":"cvc.nav.runs/1","name":"heldout","metrics":{"reach":{"better":"higher"}},"keys":["world","seed","pair"],
+ "worlds":{"families":["town.family.json"],"specs":"worlds.jsonl"}}
+{"training":{"id":"t3","history":"runs/seed3.history.jsonl","policy":"state","seed":3}}
+{"episode":{"family":"<family id>","member":10017,"role":"test","policy":"state","training":"t3",
+            "checkpoint":400,"seed":0,"pair":12,"metrics":{"reach":1,"time_s":41.25},"log":"logs/e123.cvcrun"}}
+```
+
+- **Each episode is a row of named cells:** its fields, `metrics.<name>`, and `world.<param>` for every effective
+  parameter of its world's spec (a family and a member, or a spec in the registry), with `world.short` and
+  `world.resolved`. No world is generated to list or aggregate. An id nothing resolves is kept with
+  `world.resolved` 0; an episode whose `world` is not the member it names is a note.
+- **No index needed:** a directory without `index.jsonl` is indexed when it is opened (`index_directory`): each run
+  log's arms are episodes, their end records' numbers the metrics (with `reach`, arrived over vehicles), and the log
+  header's world id is read from its `world` object (`id` or `world.id`, also inside a nested `world`); each
+  `*history.jsonl` is a training, with the family, split and role its header names (`read_training_history` keeps
+  them: `training_history::family`, `split`, `role`, `worlds`, `header`).
+- **The filter** (`where`): column names, numbers, `'text'`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`,
+  parentheses, `column in [v, ...]`; a missing cell or a number against text compares false.
+- **The statistics** resample worlds, then episodes (or pairs) within each drawn world: episodes on one world are not
+  independent. Draws are splitmix64 from the caller's seed, by integer work only, so the numbers are the same on every
+  platform. `aggregate` gives each group's and bin's mean and interval; `contrast` pairs B with A on the keys and gives
+  B − A per bin with each bin's p-value Holm-adjusted across bins, a Bonferroni-wide interval for all bins together,
+  and, given a column, the slope of B − A against it. Unpaired and repeated keys are counted, not dropped silently.
+
+```cpp
+#include <cvc/nav/run_collection.h>
+using namespace cvc::nav;
+run_collection c = run_collection::open({"runs/b2/index.jsonl", "runs/b3/"});
+std::vector<std::size_t> rows = c.where("world.role == 'test'");
+run_aggregate g = aggregate(c, rows, "metrics.reach", {"policy"}, run_bins{"world.amp_m", {}, true, 0});
+run_contrast k = contrast(c, rows, "metrics.reach", "const", "state", run_bins{"world.buildings", {}, false, 4},
+                          {}, "world.buildings");
+```
+
+From Python, `pycvc.nav_runs_episodes(paths, where)`, `nav_runs_trainings`, `nav_runs_notes`,
+`nav_runs_aggregate(paths, metric, group=..., bin=..., each=..., edges=..., quantiles=..., where=...)`,
+`nav_runs_contrast(paths, metric, a, b, ..., trend=..., by=...)` and `nav_runs_index(dir)`; from the shell,
+`cvc nav runs` ([CLI_GUIDE.md](CLI_GUIDE.md#run-collections)).
 
 ## From C++
 

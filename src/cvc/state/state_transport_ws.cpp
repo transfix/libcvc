@@ -26,6 +26,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cvc/state/state.h> // isValidStateName: a call member's pid
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_device_key.h>
 #include <cvc/state/state_identity.h> // constant_time_equal
@@ -330,9 +331,12 @@ namespace {
 constexpr const char *kWsProtocol = "cvc.v1";
 constexpr const char *kTokenProtocol = "cvc-token.";
 
-// The Sec-WebSocket-Protocol offer of a client holding room token TOKEN. No spaces: the browser's
-// WebSocket API takes the list split on commas alone.
+// The Sec-WebSocket-Protocol offer of a client holding room token TOKEN, or a call token
+// ("cvc-call.<jwt>", offered as it is: state_call_gate.h). No spaces: the browser's WebSocket API
+// takes the list split on commas alone.
 std::string protocol_offer(const std::string &token) {
+  if (token.rfind(kCallBearerPrefix, 0) == 0)
+    return std::string(kWsProtocol) + "," + token;
   return std::string(kWsProtocol) + "," + kTokenProtocol + token;
 }
 
@@ -511,9 +515,21 @@ public:
   std::string pending_key, pending_signature;
   std::atomic<bool> device_verified{false};
   std::string device_key;
+  // A call connection (state_call_gate.h), on a relay with a call gate: `call` is its member, set
+  // before it is admitted, and `call_joined` is set by its reader once its room took it (after
+  // `bound`); its media is held to `call_kbps` by `call_meter` (reader only). `hide_calls`: any
+  // other connection that relay accepts, which reads none of the call rooms.
+  std::shared_ptr<const state_call_member> call;
+  std::atomic<bool> call_joined{false};
+  double call_kbps = 0.0;
+  state_call_meter call_meter;
+  bool hide_calls = false;
   // Whether this connection may speak now: always without a gate; with one, once it has identified
   // and holds its node id (a duplicate claim retries here until the holder closes or falls silent).
+  // A call connection speaks only once it has joined.
   bool speaks() {
+    if (call && !call_joined.load(std::memory_order_acquire))
+      return false;
     if (!gate)
       return true;
     if (local_id)
@@ -941,11 +957,36 @@ bool state_transport_ws::handshake_accepted(connection &c) {
     return false;
   const std::string offered(req[http::field::sec_websocket_protocol]);
   state_authenticator authenticate;
+  std::shared_ptr<state_call_gate> calls;
   {
     std::lock_guard<std::mutex> lk(_inbound_gate_mu);
     authenticate = _authenticator;
+    calls = _call_gate;
   }
-  if (authenticate) { // §6.5.4: the authenticator judges the bearer instead of the room token
+  // A call token goes to the call gate (state_call_gate.h, step 1), ahead of the room token and
+  // the authenticator, which never see it.
+  const std::string call_token = calls ? offered_token(offered, kCallBearerPrefix) : std::string();
+  if (!call_token.empty()) {
+    beast::error_code pec;
+    const auto ep = c.ws->next_layer().remote_endpoint(pec);
+    std::string reason;
+    try {
+      c.call = calls->check(call_token, "ws", pec ? std::string() : endpoint_text(ep), reason);
+    } catch (const std::exception &) {
+      c.call.reset();
+    }
+    if (!c.call) {
+      _auth_rejected.fetch_add(1, std::memory_order_relaxed);
+      refuse_upgrade(c.ws->next_layer(), req, reason.empty() ? std::string("refused") : reason);
+      return false;
+    }
+    c.principal = c.call->principal;
+    c.call_kbps = calls->kbps_max();
+    // It reads nothing, and is held, until it joins its room (call_join).
+    c.scope = state_delivery_filter::nothing();
+    c.scoped.store(true, std::memory_order_release);
+  } else if (authenticate) { // §6.5.4: the authenticator judges the bearer instead of the room
+                             // token
     beast::error_code pec;
     const auto ep = c.ws->next_layer().remote_endpoint(pec);
     const std::string peer = pec ? std::string() : endpoint_text(ep);
@@ -973,6 +1014,16 @@ bool state_transport_ws::handshake_accepted(connection &c) {
     _auth_rejected.fetch_add(1, std::memory_order_relaxed);
     refuse_upgrade(c.ws->next_layer(), req);
     return false;
+  }
+  // Any other connection of a relay with call rooms reads none of them: from now, or, under a read
+  // scope, from its Hello (on_identified).
+  if (calls && !c.call) {
+    c.hide_calls = true;
+    if (!c.scoped.load(std::memory_order_relaxed)) {
+      c.scope = state_call_rooms_hidden(nullptr);
+      c.scope_ready.store(true, std::memory_order_relaxed);
+      c.scoped.store(true, std::memory_order_release);
+    }
   }
   if (offers_protocol(offered, kWsProtocol))
     c.ws->set_option(websocket::stream_base::decorator([](websocket::response_type &res) {
@@ -1058,9 +1109,15 @@ bool state_transport_ws::connect_to_peer(const std::string &url,
     websocket::response_type res;
     conn->ws->handshake(res, host, target.empty() ? std::string("/") : target, ec);
     if (ec) {
-      if (res.result() == http::status::unauthorized)
-        std::fprintf(stderr, "cvc: ws: %s refused the connection: room token missing or wrong\n",
-                     url.c_str());
+      if (res.result() == http::status::unauthorized) {
+        // Its body says why: a call token's refusal (state_call_gate.h) is the reason itself.
+        std::string why = res.body();
+        while (!why.empty() && std::isspace(static_cast<unsigned char>(why.back())))
+          why.pop_back();
+        note_refusal(why);
+        std::fprintf(stderr, "cvc: ws: %s refused the connection: %s\n", url.c_str(),
+                     why.empty() ? "room token missing or wrong" : why.c_str());
+      }
       return false;
     }
   } catch (const std::exception &) {
@@ -1085,19 +1142,32 @@ void state_transport_ws::read_loop(std::shared_ptr<connection> conn) {
     beast::error_code ec;
     buffer.clear();
     conn->ws->read(buffer, ec);
-    if (ec)
+    if (ec) {
+      // A relay that closed a dialed connection with a reason (a call's refusal) says it.
+      if (ec == websocket::error::closed && !conn->accepted) {
+        const auto &r = conn->ws->reason().reason;
+        note_refusal(std::string(r.data(), r.size()));
+      }
       break; // peer closed, or socket closed by stop()
+    }
     std::string bytes = beast::buffers_to_string(buffer.data());
     deliver_inbound(conn.get(), bytes.data(), bytes.size());
   }
   conn->alive.store(false);
   end_streams(*conn);
+  // A call connection that joined leaves its room (state_call_gate.h, step 3), before its pid is
+  // free at the inbound gate, so no other connection holds the pid while the room still has it.
+  if (conn->call && conn->call_joined.load(std::memory_order_acquire))
+    if (const std::shared_ptr<state_call_gate> calls = call_gate())
+      calls->leave(*conn->call, conn->remote_node_id, conn.get());
   // A peer closed this connection (not a relay shutdown): notify the owner so a relay can retract
   // the departed participant from the room. _running is cleared by stop(), so this fires only on a
   // real peer drop, and only when the peer identified itself (sent a Hello). Under an inbound gate,
   // only the connection holding that node id leaves as it: another claiming it is not that peer.
+  // A call connection is never the relay's room's participant: its leave is the call gate's.
   const bool left = conn->unbind();
-  if (const std::string *pid = conn->peer_id(); pid && left && _running.load() && _on_conn_closed)
+  if (const std::string *pid = conn->peer_id();
+      pid && left && !conn->call && _running.load() && _on_conn_closed)
     _on_conn_closed(*pid);
   conn->reader_done.store(true, std::memory_order_release); // reap_idle may now join + erase this
 }
@@ -1206,10 +1276,12 @@ bool em_ws_on_message(int, const EmscriptenWebSocketMessageEvent *e, void *ud) {
     c->owner->deliver_inbound(c, e->data, e->numBytes);
   return true;
 }
-bool em_ws_on_close(int, const EmscriptenWebSocketCloseEvent *, void *ud) {
+bool em_ws_on_close(int, const EmscriptenWebSocketCloseEvent *e, void *ud) {
   auto *c = static_cast<state_transport_ws::connection *>(ud);
   c->open = false;
   c->alive.store(false);
+  if (e && c->owner)
+    c->owner->note_refusal(std::string(e->reason, strnlen(e->reason, sizeof(e->reason))));
   return true;
 }
 bool em_ws_on_error(int, const EmscriptenWebSocketErrorEvent *, void *ud) {
@@ -1459,9 +1531,17 @@ void state_transport_ws::deliver_inbound(connection *c, const void *data, std::s
       _inbound_rejected.fetch_add(1, std::memory_order_relaxed); // media as another peer
       return;
     }
+    // A call member sends its mic, and its camera when its token allows video, within its budget.
+    if (c->call && (!state_call_media_allowed(*c->call, in.media().stream_id()) ||
+                    !c->call_meter.take(in.media().payload().size(), c->call_kbps, steady_ns()))) {
+      _call_media_dropped.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     if (_media_sink) {
       const auto &mf = in.media();
       media_frame out;
+      if (c->call)
+        out.call = c->call->call; // its room's only (write_media)
       out.origin_node_id = mf.origin_node_id();
       out.stream_id = mf.stream_id();
       out.codec = mf.codec();
@@ -1687,6 +1767,10 @@ std::size_t state_transport_ws::write_media(const media_frame &m, const void *ex
     if (!c || c.get() == exclude || !c->alive.load() || !c->can_write() ||
         c->admission_held.load(std::memory_order_relaxed))
       continue;
+    // Only within the frame's room: a call's frames to that call's other members, the main room's
+    // to the rest (media_frame::call).
+    if (c->call ? c->call->call != m.call : !m.call.empty())
+      continue;
     // Media is loss-tolerant: if this peer's send buffer is backed up (it can't keep pace with the
     // video), DROP the frame rather than let the synchronous write block the relay. A LOW threshold
     // (32 KB unless set_media_backlog_drop says otherwise) is deliberate — it keeps each peer's
@@ -1703,8 +1787,10 @@ std::size_t state_transport_ws::write_media(const media_frame &m, const void *ex
     }
     // Per-receiver egress gate, asked last so a frame the backlog drop skips never counts as sent
     // in the gate's own bookkeeping (e.g. a thumbnail cadence). An unidentified receiver is
-    // ungated: the gate has no id to decide on, and "unknown" delivers everywhere else too.
-    if (gate) {
+    // ungated: the gate has no id to decide on, and "unknown" delivers everywhere else too. A
+    // call's frame (end-to-end encrypted, CR3) has no area of interest and no rung: neither gate
+    // nor shaper sees it.
+    if (gate && m.call.empty()) {
       const std::string *pid = c->peer_id();
       if (pid && !(*gate)(m, *pid)) {
         _media_gated.fetch_add(1, std::memory_order_relaxed);
@@ -1714,7 +1800,7 @@ std::size_t state_transport_ws::write_media(const media_frame &m, const void *ex
     // Then its shape: the frame as sent, a smaller variant, or nothing. An unidentified receiver
     // is shaped as "", a viewer the shaper has no rung for.
     const pb::Frame *out = &frame;
-    if (shaper) {
+    if (shaper && m.call.empty()) {
       const std::string *pid = c->peer_id();
       const media_shape s = (*shaper)(m, pid ? *pid : std::string());
       if (s.drop) {
@@ -1995,6 +2081,8 @@ std::vector<state_link_report> state_transport_ws::link_reports() const {
     r.age_s = static_cast<double>(now - c->opened_ns) * 1e-9;
     r.idle_s = static_cast<double>(now - c->last_rx_ns.load()) * 1e-9;
     r.stats = c->link.read();
+    if (c->call && c->call_joined.load(std::memory_order_acquire))
+      r.call = c->call;
     out.push_back(std::move(r));
   }
   return out;
@@ -2050,6 +2138,18 @@ void state_transport_ws::ping_loop() {
         c->abort_io();
     }
     for (auto &c : conns) {
+      // A call connection that has not joined its room in kCallJoinS (no Hello or device proof,
+      // or one refused, whose close the peer has not answered) is closed.
+      if (c && c->call && !c->call_joined.load(std::memory_order_acquire) &&
+          now - c->opened_ns > kCallJoinS * 1'000'000'000 && !c->reader_done.load()) {
+        if (c->alive.load()) {
+          const std::string *pid = c->peer_id();
+          std::fprintf(stderr, "[ws] call connection '%s' did not join in %lld s: closing\n",
+                       pid ? pid->c_str() : "", static_cast<long long>(kCallJoinS));
+        }
+        c->abort_io();
+        continue;
+      }
       const std::int64_t started = c ? c->write_started_ns.load(std::memory_order_relaxed) : 0;
       if (started != 0 && now - started > kWriteStallNs && c->alive.load()) {
         const std::string *pid = c->peer_id();
@@ -2088,9 +2188,12 @@ void state_transport_ws::admit_connection(const std::shared_ptr<connection> &con
   // The admission hold: an accepted relay connection gets its bootstrap, and live traffic, only
   // once release_admissions() finds it ready, so the snapshot can go through the peer's rule. It is
   // held before it is visible, and the Hello below goes through write_locked, which the hold does
-  // not stop. A scoped connection is held so, hold or none, until its Hello sets its scope.
+  // not stop. A scoped connection is held so, hold or none, until its Hello sets its scope (a call
+  // connection's, until it joins its room); one whose scope is set already (a relay with call
+  // rooms hides them) is bootstrapped through it.
   const bool hold =
-      conn->accepted && (conn->scoped.load(std::memory_order_relaxed) ||
+      conn->accepted && ((conn->scoped.load(std::memory_order_relaxed) &&
+                          !conn->scope_ready.load(std::memory_order_relaxed)) ||
                          (relay && _admission_hold_ns.load(std::memory_order_relaxed) > 0));
   if (hold) {
     conn->admission_held.store(true, std::memory_order_relaxed);
@@ -2100,12 +2203,15 @@ void state_transport_ws::admit_connection(const std::shared_ptr<connection> &con
   send_hello_locked(*conn);
   if (hold)
     return;
+  state_peer_registry::delivery_view scoped;
+  scoped.scope = conn->read_scope();
+  const state_peer_registry::delivery_view *view = scoped.scope ? &scoped : nullptr;
   if (backfill && !shards.empty())
-    send_backfill_locked(*conn, shards, nullptr);
+    send_backfill_locked(*conn, shards, view);
   // A relay pushes its full current state so a late-joining client sees peers already in the room
   // (the live set_relay forwarding only carries writes that happen AFTER this client connects).
   if (relay && !shards.empty())
-    send_snapshot_locked(*conn, shards, nullptr);
+    send_snapshot_locked(*conn, shards, view);
 }
 
 void state_transport_ws::set_admission_hold(std::chrono::milliseconds max_hold) {
@@ -2183,17 +2289,101 @@ state_transport_ws::scope_for(const connection &c) const {
   const state_read_scope scope = read_scope();
   if (!scope) // turned off since the connection was scoped: it reads nothing, not everything
     return state_delivery_filter::nothing();
+  std::shared_ptr<const state_delivery_filter> s;
   try {
-    return scope(c.principal, c.remote_node_id);
+    s = scope(c.principal, c.remote_node_id);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "[state_transport_ws] read scope for '%s' failed: %s\n",
                  c.principal.c_str(), e.what());
     return state_delivery_filter::nothing();
   }
+  return c.hide_calls ? state_call_rooms_hidden(std::move(s)) : s;
+}
+
+void state_transport_ws::set_call_gate(std::shared_ptr<state_call_gate> gate) {
+  std::lock_guard<std::mutex> lk(_inbound_gate_mu);
+  _call_gate = std::move(gate);
+}
+
+void state_transport_ws::note_refusal(std::string why) {
+  if (why.empty())
+    return;
+  std::lock_guard<std::mutex> lk(_refusal_mu);
+  _refusal = std::move(why);
+}
+
+std::string state_transport_ws::refusal() const {
+  std::lock_guard<std::mutex> lk(_refusal_mu);
+  return _refusal;
+}
+
+std::shared_ptr<state_call_gate> state_transport_ws::call_gate() const {
+  std::lock_guard<std::mutex> lk(_inbound_gate_mu);
+  return _call_gate;
+}
+
+void state_transport_ws::call_join(connection &c) {
+  const std::shared_ptr<state_call_gate> calls = call_gate();
+  const std::string *pid = c.peer_id();
+  if (!calls || !pid || c.local_id)
+    return refuse_call(c, "refused", "its Hello named no pid of its own");
+  // One segment of the room's paths (the tree trims and skips segments): an identifier of at most
+  // 64 bytes, and not a bridged user's ('_' first).
+  if (pid->size() > 64 || !state::isValidStateName(*pid) || (*pid)[0] == '_')
+    return refuse_call(c, "refused", "its Hello's pid is not an identifier of at most 64 bytes");
+  // Its pid first, as any connection's (one held by another connection is refused, not waited
+  // for), then its room.
+  if (c.gate) {
+    c.displaced.store(false, std::memory_order_relaxed);
+    if (!c.gate->bind(*pid, &c, &c.last_rx_ns, &c.displaced, c.principal))
+      return refuse_call(c, "refused", "its pid is another connection's");
+    c.bound = true;
+  }
+  std::string reason;
+  bool joined = false;
+  try {
+    joined = calls->join(*c.call, *pid, &c, reason);
+  } catch (const std::exception &e) {
+    reason = "refused";
+  }
+  if (!joined) {
+    if (c.gate) {
+      c.gate->release(*pid, &c);
+      c.bound = false;
+    }
+    return refuse_call(c, reason.empty() ? std::string("refused") : reason, std::string());
+  }
+  {
+    std::lock_guard<std::mutex> lk(c.scope_mu);
+    c.scope = state_call_room_scope(c.call->room);
+  }
+  c.call_joined.store(true, std::memory_order_release);
+  c.scope_ready.store(true, std::memory_order_release); // release_admissions bootstraps it now
+}
+
+void state_transport_ws::refuse_call(connection &c, const std::string &reason,
+                                     const std::string &why) {
+  _calls_refused.fetch_add(1, std::memory_order_relaxed);
+  if (const std::shared_ptr<state_call_gate> calls = call_gate()) {
+    const std::string *pid = c.peer_id();
+    calls->refused(*c.call, pid ? *pid : std::string(), reason, why);
+  }
+#ifndef __EMSCRIPTEN__
+  // Closed with the reason, on its reader thread: the peer answers the close, and the read loop
+  // then ends. One that does not answer is cut at kCallJoinS (ping_loop).
+  std::lock_guard<std::mutex> wl(c.write_mu);
+  if (c.ws && c.alive.load()) {
+    beast::error_code ec;
+    c.ws->close(websocket::close_reason(websocket::close_code::policy_error, reason), ec);
+  }
+#endif
+  c.alive.store(false);
 }
 
 void state_transport_ws::on_identified(connection &c) {
-  if (!c.scoped.load(std::memory_order_acquire))
+  // A call connection's scope comes with its room (call_join); one set already stays.
+  if (!c.scoped.load(std::memory_order_acquire) || c.call ||
+      c.scope_ready.load(std::memory_order_acquire))
     return;
   std::shared_ptr<const state_delivery_filter> s = scope_for(c);
   {
@@ -2206,11 +2396,14 @@ void state_transport_ws::on_identified(connection &c) {
 std::size_t state_transport_ws::refresh_read_scope(const std::string &principal) {
   if (principal.empty())
     return 0;
+  // Without the hook, a connection scoped only to hide the call rooms keeps that scope.
+  const bool hooked = static_cast<bool>(read_scope());
   std::vector<std::shared_ptr<connection>> conns;
   {
     std::lock_guard<std::mutex> lk(_conns_mu);
     for (const auto &c : _conns)
-      if (c && c->alive.load() && c->scoped.load(std::memory_order_acquire) &&
+      if (c && c->alive.load() && !c->call && (hooked || !c->hide_calls) &&
+          c->scoped.load(std::memory_order_acquire) &&
           c->scope_ready.load(std::memory_order_acquire) && c->principal == principal)
         conns.push_back(c);
   }
@@ -2321,13 +2514,14 @@ std::size_t state_transport_ws::release_admissions() {
     if (pid)
       view = _peers.view_of(*pid);
     const bool ruled = view.ruled();
-    if (!ruled && hold > 0 && now - c->opened_ns < hold)
+    // A call connection never gets a rule (its room has no area of interest): its scope is it.
+    if (!ruled && hold > 0 && !c->call && now - c->opened_ns < hold)
       continue; // no rule for the peer yet, and the hold has time left
     std::lock_guard<std::mutex> wlk(c->write_mu);
     view.scope = c->read_scope(); // under write_mu: refresh_read_scope swaps it there
     if (!release_locked(*c, shards, view.filtered() ? &view : nullptr))
       continue;
-    if (!ruled && hold > 0)
+    if (!ruled && hold > 0 && !c->call)
       _admission_timeouts.fetch_add(1, std::memory_order_relaxed);
     ++n;
   }
@@ -2388,6 +2582,10 @@ void state_transport_ws::on_device_proof(connection &c, const std::string &publi
     c.pending_signature = signature;
     return;
   }
+  if (c.call && c.call_joined.load(std::memory_order_acquire)) {
+    _device_proofs_refused.fetch_add(1, std::memory_order_relaxed); // its join took its proof
+    return;
+  }
   std::string nonce;
   {
     std::lock_guard<std::mutex> lk(c.proof_mu);
@@ -2397,13 +2595,32 @@ void state_transport_ws::on_device_proof(connection &c, const std::string &publi
   if (nonce.empty() || pid == nullptr || c.local_id || c.remote_device_id.empty() ||
       !_device_pins) {
     _device_proofs_refused.fetch_add(1, std::memory_order_relaxed); // unasked, or anonymous
+    if (c.call)
+      refuse_call(c, "refused", "no device proof answers the relay's challenge");
     return;
   }
   const std::string message = device_proof_message(nonce, _node_id, *pid, c.remote_device_id);
   if (!verify_device_proof(public_key, message, signature)) {
     _device_proofs_refused.fetch_add(1, std::memory_order_relaxed);
     std::fprintf(stderr, "cvc: ws device proof from %s did not verify\n", pid->c_str());
+    if (c.call)
+      refuse_call(c, "refused", "its device proof does not verify");
     return;
+  }
+  if (c.call) {
+    // A call connection's device key is its token's dk: TX.WTF vouches for it for this call, so
+    // the pins are neither asked nor added to (state_call_gate.h, step 2).
+    if (public_key != c.call->device_key) {
+      _device_proofs_refused.fetch_add(1, std::memory_order_relaxed);
+      return refuse_call(c, "refused", "its device key is not its token's dk");
+    }
+    {
+      std::lock_guard<std::mutex> lk(c.proof_mu);
+      c.device_key = public_key; // the relay publishes it in the call's room (device.key)
+    }
+    c.device_verified.store(true, std::memory_order_relaxed);
+    _devices_verified.fetch_add(1, std::memory_order_relaxed);
+    return call_join(c);
   }
   const state_device_pins::verdict v = _device_pins->check(c.remote_device_id, public_key);
   if (v != state_device_pins::verdict::pinned && v != state_device_pins::verdict::matched) {
