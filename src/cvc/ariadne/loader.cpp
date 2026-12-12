@@ -1803,6 +1803,22 @@ CVC_ARI_NOINLINE void parse_chart(Ctx &ctx, const YAML::Node &n, const std::stri
   else if (legend != "top")
     ctx.warn("ari: chart '" + label + "' legend: '" + legend + "' is not top, right or none — top");
   w.x_label = str(n, "x_label");
+  // x_time: utc or local (x is Unix seconds), a flag (true: utc), or a state path / computed
+  // expression read each frame.
+  if (const YAML::Node v = n["x_time"]; v && v.IsScalar()) {
+    const bool t = flag(n, "x_time", true), f = flag(n, "x_time", false);
+    std::string named = v.Scalar();
+    std::transform(named.begin(), named.end(), named.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (t == f)
+      w.x_time = t ? "utc" : "";
+    else if (named == "utc" || named == "local")
+      w.x_time = named;
+    else if (named != "none")
+      w.x_time = v.Scalar();
+  } else if (v) {
+    ctx.warn("ari: chart '" + label + "' x_time: must be utc, local, a flag or a key — ignored");
+  }
   w.cursor = str(n, "cursor");
   w.pick = str(n, "pick");
   const double height = num(n, "height", 160.0);

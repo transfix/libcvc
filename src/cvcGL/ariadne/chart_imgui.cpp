@@ -20,12 +20,13 @@
 // ImGuiBackend::chart — Kind::Chart on the ImGui draw list, with no GL of its own (desktop GL and
 // WebGL2 alike). Top to bottom: the label, the legend (top, or a column at the right), and the
 // canvas: y ticks (log decades on a log axis) and x ticks with the x label, then the bands, the
-// lines (broken at each gap), the markers and the cursor. The canvas is ImGui's last item when the
-// call returns, so a document's tooltip / on_click handlers attach to it. Hovering the canvas
-// shows a crosshair and a readout of each shown series at its nearest point; with `pick:` a click
-// reports the nearest x. Clicking a legend entry hides or shows its series; which are hidden is
-// this backend's, per chart (keyed by the chart's ImGui ID). The core owns every cvc::state read
-// and write.
+// lines (broken at each gap), the markers and the cursor. On a time axis (`x_time:`) the x ticks
+// and every x read out are times (ariadne::chart_time_ticks / chart_time_text). The canvas is
+// ImGui's last item when the call returns, so a document's tooltip / on_click handlers attach to
+// it. Hovering the canvas shows a crosshair and a readout of each shown series at its nearest
+// point; with `pick:` a click reports the nearest x. Clicking a legend entry hides or shows its
+// series; which are hidden is this backend's, per chart (keyed by the chart's ImGui ID). The core
+// owns every cvc::state read and write.
 
 #include <algorithm>
 #include <cmath>
@@ -336,9 +337,12 @@ ariadne::ChartEvent ImGuiBackend::chart(const char *label, const ariadne::ChartS
   }
 
   // The axes: data ranges (a flat one widened), y padded by 5%.
+  const bool timed = spec.x_time != ariadne::ChartTime::None;
   double xlo = b.x0, xhi = b.x1, ylo = b.y0, yhi = b.y1;
-  if (!(xhi > xlo))
-    xlo -= 0.5, xhi += 0.5;
+  if (!(xhi > xlo)) { // half an hour either side of one time
+    const double half = timed ? 1800.0 : 0.5;
+    xlo -= half, xhi += half;
+  }
   if (!(yhi - ylo > 1e-12 * std::max(1.0, std::fabs(ylo))))
     ylo -= 0.5, yhi += 0.5;
   const double pad = 0.05 * (yhi - ylo);
@@ -363,8 +367,17 @@ ariadne::ChartEvent ImGuiBackend::chart(const char *label, const ariadne::ChartS
     return static_cast<float>(p1.y - (axis_v - ylo) / (yhi - ylo) * (p1.y - p0.y));
   };
   const auto on_axis = [&](double v) { return spec.log_y ? std::log10(v) : v; };
-  const std::vector<Tick> xt =
-      axis_ticks(xlo, xhi, false, std::max(2, static_cast<int>((p1.x - p0.x) / px(70.0f))));
+  const int x_ticks = std::max(2, static_cast<int>((p1.x - p0.x) / px(70.0f)));
+  std::vector<Tick> xt;
+  if (timed)
+    for (ariadne::ChartTick &t : ariadne::chart_time_ticks(xlo, xhi, spec.x_time, x_ticks))
+      xt.push_back({t.at, std::move(t.text)});
+  else
+    xt = axis_ticks(xlo, xhi, false, x_ticks);
+  // An x read out: a time on a time axis.
+  const auto x_text = [&](double x) {
+    return timed ? ariadne::chart_time_text(x, spec.x_time, xhi - xlo) : tick_text(x);
+  };
 
   // The grid and the tick labels, recessive.
   const ImU32 grid = with_alpha(ImGui::GetColorU32(ImGuiCol_Border), 0.45f);
@@ -477,7 +490,11 @@ ariadne::ChartEvent ImGuiBackend::chart(const char *label, const ariadne::ChartS
     }
     dl->PopClipRect();
     ImGui::BeginTooltip();
-    ImGui::Text("%s %s", spec.x_label.empty() ? "x" : spec.x_label.c_str(), tick_text(xm).c_str());
+    if (timed)
+      ImGui::TextUnformatted(x_text(xm).c_str());
+    else
+      ImGui::Text("%s %s", spec.x_label.empty() ? "x" : spec.x_label.c_str(),
+                  tick_text(xm).c_str());
     for (const auto &[i, k] : at) {
       const ariadne::ChartSeries &s = spec.series[i];
       const ImVec2 cur = ImGui::GetCursorScreenPos();
@@ -489,13 +506,13 @@ ariadne::ChartEvent ImGuiBackend::chart(const char *label, const ariadne::ChartS
           std::isfinite(s.hi[k]))
         row += "  [" + tick_text(s.lo[k]) + ", " + tick_text(s.hi[k]) + "]";
       if (s.x[k] != xm)
-        row += "  at " + tick_text(s.x[k]);
+        row += "  at " + x_text(s.x[k]);
       ImGui::TextUnformatted(row.c_str());
     }
     for (const ariadne::ChartMarker &m : spec.markers)
       if (std::fabs(X(m.x) - mouse.x) <= px(6.0f))
         ImGui::TextDisabled("%s %s at %s", ariadne::chart_marker_kind_name(m.kind), m.label.c_str(),
-                            tick_text(m.x).c_str());
+                            x_text(m.x).c_str());
     ImGui::EndTooltip();
   } else {
     dl->PopClipRect();
