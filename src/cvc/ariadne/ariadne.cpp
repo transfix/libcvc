@@ -3868,7 +3868,8 @@ struct Runtime::Impl {
     const Widget *repeat = nullptr;
   };
   std::vector<ScenePlan> scene_plan_;
-  // The load: mounts of this tree whose datasets are bound (emit_container binds each once).
+  // The mounts of this tree whose datasets are bound: a load:'s as emit_container first draws
+  // it, a mounts: entry's as open_mount opens it.
   std::set<std::string> data_bound_;
   // A mount's data: at its sub-prefix (<sub>.data.<name>), each started as a document's is.
   void bind_mount_data(const std::string &sub, const MountScene &ms);
@@ -9628,8 +9629,12 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   publish_command_line(sub, wrapper); // 4.6 its argv and args, before its init: reads them
   sync_settings_holes(slot.parent_scope, sub); // 4.8 ... and the settings shared with it
   note_mount_base(sub, wrapper.base_dir);      // §12 where its programs' relative URIs resolve
-  if (wrapper.mount_scene && !wrapper.mount_scene->data.empty()) // before its init: (4.3)
+  // 4.3 its datasets before its init:, once: held in data_bound_, so the walk that draws it does
+  // not bind them again and undo what that init: did to one.
+  if (wrapper.mount_scene && !wrapper.mount_scene->data.empty()) {
+    data_bound_.insert(sub);
     bind_mount_data(sub, *wrapper.mount_scene);
+  }
   if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty()) &&
       ran_inits.insert(sub).second) {
     seed_state(app, sub, wrapper.state_seeds); // just before init:, which may override them
