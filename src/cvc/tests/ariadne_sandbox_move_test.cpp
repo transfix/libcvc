@@ -21,7 +21,9 @@
 //     up, saying why;
 //   - a failure (the process refuses, or does not answer in 5 s) leaves the family running here;
 //   - turning the setting on moves a running application, its on_tick: resident with it, and the
-//     shell's (kill pid) for a moved pid reaches it there.
+//     shell's (kill pid) for a moved pid reaches it there;
+//   - a main window look a moved application sets, with a credential its principal holds, is
+//     fetched as its principal, as an unmoved one's is (ARIADNE_SHELL_SH18b.md 9.2).
 
 #include "temp_path.h"
 
@@ -32,11 +34,15 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/net_host.h>
+#include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox_move.h>
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/core/process.h>
+#include <cvc/net/credentials.h>
+#include <cvc/net/net_policy.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_call.h>
 #include <cvc/state/state_exec/async_scheduler.h>
@@ -44,6 +50,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
@@ -173,6 +180,36 @@ root:
       - text: "boxed"
 )";
 
+// The shell with a main window look an application may ask to change (ARIADNE_SHELL_SH18b.md),
+// its slot granting request.main_window, as shell.ari's does, and one origin.
+const char *const kLookShell = R"(meta: { name: Shell, min_libcvc: "0.0.0" }
+main_window:
+  bind: settings.main_window
+  show: color
+menubar:
+  - menu: File
+    items:
+      - menu_item: Nothing
+        on: (+ 1 1)
+root:
+  - mounts: apps
+    processes: { bind: settings.processes }
+    grants: [request.main_window, {net.origin: ["http://127.0.0.1:9"]}]
+)";
+
+// An application that asks for request.main_window and the origin of its pictures; the tests start
+// its programs.
+const char *const kLooking = R"(meta: { name: Boxed, min_libcvc: "0.0.0" }
+requires:
+  - {name: request.main_window, optional: true}
+  - {name: net.origin, origins: ["http://127.0.0.1:9"]}
+root:
+  - window: Boxed
+    id: main
+    children:
+      - text: "boxed"
+)";
+
 constexpr const char *kMove = "Move to its own process";
 
 // How a program the test started ended.
@@ -211,7 +248,7 @@ struct Shell {
   }
   ~Shell() { art.reset(); }
   ca::Runtime &rt() { return art->runtime(); }
-  void load() { art->load(write_doc(dir, "shell.ari", kShell).string()); }
+  void load(const char *doc = kShell) { art->load(write_doc(dir, "shell.ari", doc).string()); }
   void frame() {
     rt().render();
     art->drain();
@@ -668,6 +705,70 @@ TEST_F(Move, DataItStoredHoldsTheMoveUntilItIsDeleted) {
   ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000));
   EXPECT_EQ(r->how, "");
   EXPECT_TRUE(s.pump_until([&] { return s.get("done") == "1"; }));
+}
+
+// ARIADNE_SHELL_SH18b.md 9.2 across a move: a program of an application moved to its own process
+// asks for a main window look whose picture names a credential its principal holds. Only a local
+// application has a network policy or store of its own, and only a sandboxed one moves, so a moved
+// one's credential is in the shell's store under its own principal (file:<its directory>), for an
+// origin its slot granted it; the shell's own principal holds none there. The request comes to the
+// shell as a call at its scope (SH17.md 4.5), where the shell recorded its principal when it
+// mounted it, so the look keeps the same image.fetched_as as an unmoved run's, and the shell
+// fetches the picture as that principal (MainWindowPrincipal's tests fetch one), not as its own.
+TEST_F(Move, ALookItAsksForOnceMovedIsFetchedAsItsOwnPrincipal) {
+  const cvc::net::Origin site = *cvc::net::parse_origin("http://127.0.0.1:9");
+  const fs::path policy = dir / "shell.policy";
+  std::ofstream(policy) << "allow " << site.str() << "\ncredential txwtf " << site.str() << "\n";
+  // Its source and credential only: the look stays a colour, so nothing is fetched here.
+  const std::string look =
+      "(dict \"image.src\" \"" + site.str() + "/private.png\" \"image.auth\" \"txwtf\")";
+  const std::string at = "ui.shell.settings.main_window.image.";
+  for (const bool moved : {false, true}) {
+    SCOPED_TRACE(moved ? "moved" : "unmoved");
+    Shell s(dir / (moved ? "moved" : "unmoved"));
+    ca::NetHostConfig net;
+    net.enabled = true;
+    net.policy_files = {policy.string()};
+    ASSERT_EQ(s.art->enable_net(net), "");
+    s.load(kLookShell);
+    ASSERT_TRUE(s.open(kLooking)) << s.status() << ": " << val(s.app, "ui.shell.apps.boxed.error");
+    cvc::state &t = cvc::state::instance(s.app);
+    t("ui.shell.settings.main_window.change").value(std::string("always"));
+    const ca::ScopePrincipal who = ca::scope_principal(s.app, s.sub);
+    ASSERT_FALSE(who.local()) << "sandboxed";
+    ASSERT_EQ(who.net_origins, std::vector<std::string>{site.str()}) << "the origin it was granted";
+    // Its sign-in to the site, as its principal's.
+    const std::optional<ca::NetAccess> own = ca::net_host_access(s.app, s.sub);
+    ASSERT_TRUE(own && own->credentials);
+    std::string error;
+    ASSERT_TRUE(own->credentials->capture("txwtf", site, "boxeds-own-token-0123456789", &error))
+        << error;
+    const std::optional<ca::NetAccess> shells = ca::net_host_access(s.app);
+    ASSERT_TRUE(shells && shells->credentials);
+    EXPECT_FALSE(shells->credentials->has("txwtf", site)) << "the shell's own holds none";
+    const std::shared_ptr<Ending> r = s.start(
+        "(begin (msg-recv \"go\") (state-set \"answer\" (app-set-main-window " + look + ")))");
+    s.pump_for(100ms);
+    ASSERT_FALSE(r->ended) << r->how;
+    if (moved) {
+      s.pick_move();
+      ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+          << posted(s.app, "was not moved");
+      EXPECT_EQ(s.shell_processes_in_app(), 0u);
+      EXPECT_EQ(ca::scope_principal(s.app, s.sub), who) << "a move leaves its principal";
+    }
+    EXPECT_EQ(s.run("(msg-send \"go\" \"1\")"), "");
+    ASSERT_TRUE(s.pump_until([&] { return r->ended; }, 30000));
+    EXPECT_EQ(r->how, "");
+    ASSERT_TRUE(s.pump_until([&] { return !s.get("answer").empty(); }));
+    EXPECT_EQ(s.get("answer"), "granted");
+    ASSERT_TRUE(s.pump_until([&] { return !val(s.app, at + "fetched_as.principal").empty(); }))
+        << "written at the next frame";
+    EXPECT_EQ(val(s.app, at + "auth"), "txwtf");
+    EXPECT_EQ(val(s.app, at + "fetched_as.principal"), who.principal);
+    EXPECT_EQ(val(s.app, at + "fetched_as.net_origins"), site.str());
+    EXPECT_EQ(val(s.app, at + "fetched_as.credential_store"), "") << "the shell's store";
+  }
 }
 
 // The snapshot's bytes: a subtree crosses as it is; a host object refuses it, naming its type.

@@ -444,6 +444,13 @@ Each libcvc piece is its own PR, after the main-window fix (transfix/libcvc#1809
      it records a mount's at the mount's scope. It fetches the picture there, and hands the
      video's player that scope. The saved settings keep `fetched_as`, so the look is still fetched
      with the application's store after it closes and after a restart.
+   - **From its own process.** An application in a process of its own, started there or moved
+     there (SH17f), is sandboxed. Only a local application has a store of its own, so its
+     credentials are in the shell's store under its own principal (`file:` or `remote:`), for the
+     origins it was granted. It asks with a call the shell runs at its scope
+     (ARIADNE_SHELL_SH17.md 4.5). The principal read there is the one the shell recorded when it
+     mounted the application, and a move leaves it, so the look records the same `fetched_as`
+     (ariadne_sandbox_move_test).
    - **It goes with the credential, not with `set_by`.**
      - A source the user types drops both.
      - Put back writes back `previous.*`'s, which is none for the user's own look.
