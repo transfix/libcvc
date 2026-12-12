@@ -24,6 +24,8 @@
 #include <cvc/ariadne/world_rules.h>        // vehicle_archetype
 #include <cvc/ariadne/world_spawns.h>
 #include <cvc/nav/detail/dyn_4w.h> // the models a twin steps: dyn4_params, dyn_bike_params, bike_veh
+#include <cvc/nav/nav_arms.h>      // arm, arms_options, run_log: arms on the world (OW7k (b))
+#include <cvc/nav/nav_stats.h>     // nav_stats_params, budget_policy, episode_nav_stats
 #include <cvc/physics/dyn_boat_plant.h> // dyn_boat_desc
 #include <cvc/physics/field.h>          // boat_still_water's field
 #include <cvc/physics/types.h>
@@ -646,6 +648,24 @@ public:
   // the navigators capture it (set_drive_telemetry). False otherwise, and for an entity no
   // navigator drives (not placed, or not on nav@1, external or none).
   bool drive_telemetry(std::uint64_t id, nav::drive_telemetry &out) const;
+  // OW7j (c): a leg of nav_stats (cvc/nav/nav_stats.h) for entity `id`, armed as
+  // sim_world::begin_nav_stats arms a world's: from where its navigator's vehicles stand to their
+  // goals now, folding each tick after. The collector is its navigator's, so every entity on that
+  // navigator starts a leg with it; a collision group's entities (a training arm's) have a
+  // navigator of their own. False, saying why in `why`, for an id that is no entity or one on no
+  // navigator (a `pose` entity, or one not placed; an entity on a plant is an agent of its
+  // navigator whatever drives it). The leg ends when the navigator is made again
+  // (a new grid or tick, a restart, its fleet's sense or belief changed): nav_stats(id) is then
+  // false until it is armed again. While a navigator is armed the vehicles can't be saved
+  // (save_state throws std::logic_error).
+  bool begin_nav_stats(std::uint64_t id, const nav::nav_stats_params &p = {},
+                       const nav::budget_policy &b = {}, const std::string &scene_id = "",
+                       unsigned seed = 0, const std::string &checkpoint = "",
+                       std::string *why = nullptr);
+  // The leg's record so far (sim_world::nav_stats, which may be read any number of times): the
+  // episode's totals are its navigator's, over every entity on it, and per_vehicle holds entity
+  // `id`'s own record alone. False for an id whose navigator is not armed.
+  bool nav_stats(std::uint64_t id, nav::episode_nav_stats &out) const;
   // OW7i: each placed entity's ranges along `count` rays from its chassis's centre, as WorldGym's
   // observation casts them (grid_ray_range): the distance (m) to the first blocked sample of the
   // world's grid, up to `range` m. A full turn (`fov` >= 2 pi) puts the rays at -pi + 2 pi k /
@@ -659,6 +679,30 @@ public:
   };
   entity_rays rays(int count, double range, double fov = 6.283185307179586,
                    const std::vector<std::uint64_t> &ids = {}) const;
+  // OW7k (b) (ARIADNE_WORLDS.md section 18.11, "Training arms share one world"): arms on this
+  // world. Arm a is the nav@1 vehicles ids[a] (agent i is ids[a][i]), the whole of a navigator of
+  // its own (a collision group per arm: the arms drive through one another), and the run records
+  // every arm's navigator each time the world's navigator ticks, as cvc::nav::arms_run records
+  // sim_worlds a host steps (nav_arms.h): the poses, goals, sizes, drive telemetry, books and
+  // plant ledger, and the wall time each navigator's step took. It starts at the vehicles' poses
+  // and goals (leg 0). Every arm has the same number of vehicles, all placed. False, saying why,
+  // for ids that are not so, arms the run refuses (arms_run's constructor), or a run already on.
+  // The run ends (its end line written) before any arm's navigator is made again or gains or
+  // loses a vehicle: a spawn on it, a despawn, a new grid, a restart, a restore. Not in a saved
+  // state or a world trace.
+  bool begin_arms(const std::vector<std::vector<std::uint64_t>> &ids, std::vector<nav::arm> arms,
+                  nav::arms_options o = {}, std::string *why = nullptr);
+  bool arms_on() const;
+  // The last run's log, live while it is on (a tick appended as each is recorded); null before
+  // the first. It outlives the run.
+  std::shared_ptr<const nav::run_log> arms_log() const;
+  // Every arm's agent i to goals[i] (world metres) from the next tick, on the same tick in every
+  // arm: a new leg (arms_run::retarget), each vehicle's goal as set_goal sets it. False when no
+  // run is on or the goals are not one per agent.
+  bool arms_retarget(const std::vector<std::array<double, 2>> &goals);
+  // End the run: its end line (each arm's nav_stats record) written, a streamed file closed. A
+  // no-op when none is on.
+  void end_arms();
   // The navigator's tick, in seconds and in physics steps (a whole number of them); 0 without a
   // grid.
   double tick_seconds() const;
@@ -703,6 +747,10 @@ public:
   // column, which a nav.vehicle.* scalar does not override. The keys read are not trace events: a
   // replay steps with the navigators' values as they were made.
   void set_nav_keys(bool on, const std::string &prefix = "");
+  // Each navigator reads them now, as its next tick would (seeding the keys not set with its own
+  // values): a panel shows them, and a run's log keeps them, before the first tick. A no-op while
+  // set_nav_keys is off.
+  void pull_nav_keys();
   // The navigator's own settings (not ready without a grid).
   navigator_params navigator() const;
   // The navigator's signed distance (m) on its grid (cvc::nav::signed_distance of grid()), rows *

@@ -214,10 +214,14 @@ void rebind_natives(std::span<const process_ptr> members, std::span<const enviro
 /// process (its own intrinsics context, a host's providers); what they need kept alive
 /// (process::keep_alive); and the intrinsics context they are bound to, if any, whose root each
 /// restored watch is pinned at, and whose watch registry records it so that state-unwatch finds it.
+/// `account`, when given, is the frame account the restored process is charged to, as
+/// execute_options::account is for a new one (SH17f: a moved application's programs stay on their
+/// mount's frame budget). The async scheduler applies it; the synchronous one has none.
 struct restore_env {
   environment_ptr env;
   std::shared_ptr<void> keep_alive;
   intrinsics_context *context = nullptr;
+  std::shared_ptr<frame_account> account;
 };
 /// Called before a decoded process is restored, with the process as decoded and the pid it gets:
 /// once for restore_with, once per context group for restore_family (with the group's first

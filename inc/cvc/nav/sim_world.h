@@ -447,11 +447,11 @@ public:
   // Add an agent and return its id. Its per-agent settings are the world's defaults: the scalar
   // vehicle (a per-agent column gets the scalar), no override, no intent path. With a plant set,
   // the plant adds its vehicle (vehicle_plant::add_vehicle, `vehicle`) at rest at the start, so
-  // `speed` is not used, and the agent reads its pose and limits back from it. Throws
+  // `speed` is not used, and the agent reads its pose and limits back from it. While nav_stats is
+  // armed the agent joins its episode from here (nav_stats_collector::add_agent). Throws
   // std::logic_error with a plant that cannot take vehicles at run time
-  // (vehicle_plant::resizable) or while nav_stats is armed (its episode counts the agents it
-  // began with), and std::invalid_argument for a plane out of range or a start or goal that is
-  // not finite; on a throw nothing has changed.
+  // (vehicle_plant::resizable), and std::invalid_argument for a plane out of range or a start or
+  // goal that is not finite; on a throw nothing has changed.
   std::uint64_t add_agent(const agent_spec &a);
   // Remove the agent with this id; false if there is none. A plant removes its vehicle. When no
   // other agent is in its belief plane and there is more than one, the plane goes too

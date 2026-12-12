@@ -3,10 +3,11 @@
 
 Headless, in this process (no GL):
   1. --arms parses: default and NAME=PATH.cvcnav, with each file's sha256; bad ones say why;
-  2. `arms` on the flat world, kinematic: three arms step together, the log names each policy, the
-     windows' tables are in the document's tree, and --retarget-at starts a leg on one tick in
-     every arm;
-  3. the trained arm is the cars template's navigator on that policy alone, tick for tick;
+  2. `arms` on the document's flat world, kinematic: three arms (the world's vehicles, a collision
+     group each) step together, the log names each policy, the windows' tables are in the
+     document's tree, and --retarget-at starts a leg on one tick in every arm;
+  3. the arms do not meet: the trained arm drives as it does alone, tick for tick, from the
+     seed's starts;
   4. `replay` shows at a tick what the live run showed there, cell for cell, and its transport
      steps, seeks and restarts;
   5. refusals: an arm that is not there, a file that is not a run log;
@@ -26,8 +27,9 @@ import tempfile
 import numpy as np
 import pycvc
 
-if not hasattr(pycvc, "nav_arms_create"):
-    print("pycvc lacks nav_arms_create — skipping")
+if not hasattr(pycvc, "nav_arms_create") or not hasattr(getattr(pycvc, "WorldEntities", None),
+                                                          "begin_arms"):  # fmt: skip
+    print("pycvc lacks nav_arms_create or WorldEntities.begin_arms — skipping")
     raise SystemExit(0)
 
 from pycvc_gl import cars as C  # noqa: E402
@@ -88,17 +90,25 @@ check(np.all(a["goal_x"][R] == a["goal_x"][R, 0]), "every arm's goals moved on t
 check(np.array_equal(a["x"][:, 1], a["x"][:, 2]), "the same policy twice: the same run")
 check(np.abs(a["book.residual"]).max() < 1e-5, "the books close")
 
-# 3. the trained arm is the template's navigator on that policy alone
-world = C.flat_world(4.84)
+# 3. the arms do not meet: the trained arm drives as it does alone
+from pycvc_gl.ariadne import Host  # noqa: E402
+
+h = Host(mode="headless", name="nav_lab", component_paths=[C.COMPONENTS])
+h.load(str(L.ARMS_DOC))
+world = L.open_world(h, "flat")
+check(world.kind == "flat" and abs(world.span - 193.6) < 8.0, f"the square: {world.span}")
 starts, goals = L.starts_and_goals(world, 2, 0)
-check(np.allclose(head["start"][0][:2], starts[0], atol=1e-3), "the arms' start is the seed's")
-alone = C.Cars(world, 2, "kinematic", navigator=True, nav_weights=TRAINED, starts=starts,
-               goals=goals)  # fmt: skip
-xs = [alone.step_navigator().x.copy() for _ in range(R)]
-check(np.array_equal(np.array(xs), a["x"][:R, 1]), "the trained arm, tick for tick, alone")
+h.close()
+start = np.asarray(head["start"], float)  # each agent's (x, y, heading), every arm's alike
+check(np.allclose(start[:, :2], starts, atol=0.5), f"the arms' start is the seed's: {start}")
+alone_path = os.path.join(tmp, "alone.cvcrun")
+code = L.main(["arms", "--headless", "--frames", str(R), "--world", "flat", "--plant", "kinematic",
+               "--arms", f"trained={TRAINED}", "--cars", "2", "--log", alone_path])  # fmt: skip
+check(code in (0, 3), f"the trained arm alone: exit {code}")
+b = pycvc.nav_run_log_arrays(pycvc.nav_run_log_read(alone_path))
+check(np.array_equal(b["x"][:R, 0], a["x"][:R, 1]), "the trained arm, tick for tick, alone")
 
 # 4. the replay shows what the live run showed
-from pycvc_gl.ariadne import Host  # noqa: E402
 
 host = Host(mode="headless", name="nav_lab", component_paths=[C.COMPONENTS])
 host.load(str(L.REPLAY_DOC))
