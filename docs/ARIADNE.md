@@ -7955,7 +7955,10 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
   `sim.*` keys (at `<sub>.sim.*`) are its own. It keeps stepping while its scene is drawn nowhere,
   unless `in_background: hold`: then it stops while its scene window is closed or collapsed and no
   other view of it is drawn, and goes on when one is. Its `on_tick:` and actions run either way.
-- **Its keys** are carried for when it is granted the keyboard (SH7); they are not bound yet.
+- **Its keys** are bound when it holds `delegate.keys` (above): each binding's key is at
+  `keys.<id>` in its scope, written there only where unset, and a key-down runs the binding's `on:`
+  there while the module has the focus, no text field outside it has the keyboard, and no binding
+  above it has the key. Without the token its `keys:` warn and are ignored.
 
 To mount one document per child of a key, the same document with the same grants each time, use
 the repeat above. To mount documents while the document runs, picked by the user or a program,
