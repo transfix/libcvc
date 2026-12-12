@@ -226,6 +226,14 @@ The verbs, the rules and the state below were settled on 2026-12-12, before CR2b
   conference mode the conference session sends the document's camera and mic; otherwise a capture
   is local, and nothing sends it. A `relay:` document with a camera or mic preview doesn't start
   sending them to its room unless it says so.
+- **Receiving is opt-in too** (decided 2026-12-12). A link takes in its peers' media only once the
+  document first names it with `link: H` (a capture, a mute or a `stream_view`). Until then the
+  relay's media frames for it are dropped, as they always were for a `relay:` document. A call
+  link starts receiving as call-join starts its mic on it. Closing H stops it, and its media state
+  goes at once.
+- **`link: "relay"` is strict** (decided 2026-12-12): it names the `relay:` session only for the
+  scope that holds it alone, the host document or an application with a session of its own. An
+  application sharing its host's session is refused, and told to `relay-open` a link of its own.
 - **State.** A run-time link's media is under `<scope>.relays.<h>`: `media.<pid>.{camera,talking}`,
   `media.<pid>.jb.*` and `audio.*`. The `relay:` link's is under `<scope>.relay`. Each peer's local
   volume and mute are at `<base>.peer.<pid>.{vol,muted}`.
