@@ -34,7 +34,7 @@ meta:
 collections:
   - collection: volume
     index: volume/INDEX.ari
-    for: "volumes: VolumeGridRover (volume_grid and its segmentation), the raycaster's and the slicer's settings, the transfer function, and VolumeRover2's filters on a volume the app holds"
+    for: "volumes: VolumeGridRover (volume_grid and its segmentation), the raycaster's and the slicer's settings, the transfer function, VolumeRover2's filters on a volume the app holds, and the HLS surface of a point set or a molecule as a volume"
   - collection: mesh
     index: mesh/INDEX.ari
     for: "meshes: mesh_lab's tools and the skeleton, LBIE finite elements, the contour tiler, Tight Cocone's surface through a point set, and a surface's pockets, tunnels, helices and sheets (PocketTunnel, SecondaryStructures)"

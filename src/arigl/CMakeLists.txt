@@ -239,13 +239,17 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                SKIP_REGULAR_EXPRESSION "built without FTXUI;built without yaml-cpp")
 
   # `arigl test` end to end (arigl_test_command_test.cpp, docs/ARIADNE.md §13): the built arigl, run
-  # as a launcher would (../ari/ari_run.h), on documents with a scene: passing, failing, TAP, and
-  # tests that wait for a volume_grid's segmentation and a mesh_lab's decimation. Each run renders
+  # as a launcher would (../ari/ari_run.h), on documents with a scene: passing, failing, TAP,
+  # tests that wait for a volume_grid's segmentation and a mesh_lab's decimation, and the HLS
+  # demo's own tests (examples/ariadne/documents/hls_surface.ari). Each run renders
   # offscreen, so it takes the GL-context lock; it skips where nothing renders unless
   # CVC_REQUIRE_RENDER is set.
   if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN)
     add_executable(arigl_test_command_test arigl_test_command_test.cpp)
     target_link_libraries(arigl_test_command_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+    # The shipped demos it runs (examples/ariadne/documents) and their components, by path.
+    target_compile_definitions(arigl_test_command_test
+                               PRIVATE ARIGL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     add_dependencies(arigl_test_command_test arigl)
     # As src/ari/CMakeLists.txt does: discovery at test time on macOS and with a generous timeout
     # on Windows and Linux.

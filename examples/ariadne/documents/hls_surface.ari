@@ -1,0 +1,225 @@
+# hls_surface.ari — higher-order level set surfaces, declared in Ariadne: cvc::hls_surface (the
+# HLevelSet port, docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §2.4, V4) through its dialog,
+# cvc://components/volume/hls_surface.ari, run twice at once on the two inputs the port serves.
+#
+# - Points, VolumeRover2's Tools > HLS Surface (Xu and Li's method): the 10,530 vertices of a
+#   scanned head (examples/data/fem/head.off, TexMol's LBIE head), stood 100 high, and nothing
+#   else. The distance to the points, a shell just outside them, and a mean curvature flow pulled
+#   towards them make a level-set function on a grid; its isosurface at the level the run finds is
+#   a closed surface through the points. The main view draws it; View > Input points shows the
+#   mesh they came from, see-through. The points must close: the shell is 0.9 of the edge length
+#   outside them, so a gap wider than twice that (a scan's open base, such as the Stanford
+#   bunny's) lets the outside in, and the surface comes out torn.
+# - Atoms, TexMol's HLS molecular surface (its T2): 1GRL (GroEL, 4,186 atoms). Each atom's sphere
+#   grown by a water probe makes a Gaussian, and the sum flows by a weighted curvature flow; the
+#   surface is at -1.4. The 1GRL window draws it; View > Atoms shows the cartoon inside.
+#
+# The app holds both inputs (data: entries); the dialog never loads a file, it views the dataset.
+# When an input is ready the document starts a run, as the dialog's Run button does: a job a slice
+# at a time on the app's scheduler, so the frame never waits, with a bar naming the phase and Stop.
+# Each run's level-set function goes back into its dataset as the output `hls`, a volume, which a
+# volren draws; (hls-surface-show) keeps the volren's isosurface at each run's level, which for
+# points changes with the parameters. Change them and Run again: each run replaces the last. The
+# Tools menu opens the two dialogs, as an application's would (the dialog's header shows arirov's
+# way). No host C++ (docs/ARIADNE.md §5.4).
+#
+# Run from the repository root:
+#   arigl run --component-path src/cvc/ariadne examples/ariadne/documents/hls_surface.ari
+#   arigl test --component-path src/cvc/ariadne examples/ariadne/documents/hls_surface.ari
+
+meta:
+  name: HLS surfaces (Ariadne + cvc::hls_surface)
+  author: cvc
+  min_libcvc: 4.0.0
+
+requires:
+  - gl.scene                       # a scene renderer realizes the scene: block (arigl; not ari)
+
+import:
+  - cvc://components/volume/hls_surface.ari
+  - cvc://components/stage_lighting.ari
+  - cvc://components/camera_controls.ari
+
+data:
+  points:
+    generate: mesh
+    params: { mesh: ../../data/fem/head.off, fit: { height: 100, up: z } }
+  grl: ../../data/molecules/1grl.pdb
+
+state:
+  view: { input: 0, atoms: 0 }
+  tree:
+    stage_lighting: { open: 0 }
+    camera_controls: { open: 0 }
+
+# Each input's first run once it is ready: the head's points at an edge length a little over their
+# spacing (1.6, the mesh's mean edge) and two flow steps, 1GRL's atoms at TexMol's two. Then each
+# run's volume into its dataset, each volren's isosurface at its run's level, and, once, the main
+# view framed on the head between the windows.
+on_tick: |
+  (if (and (= (state-get "data.points.status") "ready") (!= (state-get "lab.points") "1"))
+      (begin (state-set "lab.points" "1")
+             (hls-surface-seed "hls_points")
+             (state-set "hls_points.params.edge_length" "2")
+             (state-set "hls_points.params.iterations" "2")
+             (hls-surface-run "hls_points" "points" "geometry"))
+      #f)
+  (if (and (= (state-get "data.grl.status") "ready") (!= (state-get "lab.atoms") "1"))
+      (begin (state-set "lab.atoms" "1")
+             (hls-surface-seed "hls_atoms")
+             (state-set "hls_atoms.params.iterations" "2")
+             (hls-surface-run "hls_atoms" "grl" "molecule"))
+      #f)
+  (hls-surface-step "hls_points" "points")
+  (hls-surface-step "hls_atoms" "grl")
+  (hls-surface-show "hls_points" "head_hls")
+  (hls-surface-show "hls_atoms" "grl_hls")
+  (if (and (!= (state-get "lab.framed") "1")
+           (= (state-get "data.points.status") "ready"))
+      (begin (state-set "viewers.main.camera.frame" "-75 -55 0 75 55 100")
+             (state-set "lab.framed" "1"))
+      #f)
+
+menubar:
+  - menu: File
+    items:
+      - menu_item: Quit
+        on: quit
+  - menu: View
+    items:
+      - menu_item: Input points
+        bind: view.input
+      - menu_item: Atoms
+        bind: view.atoms
+      - separator
+      - menu_item: Lighting
+        bind: tree.stage_lighting.open
+      - menu_item: Camera
+        bind: tree.camera_controls.open
+  - menu: Tools
+    items:
+      - menu_item: HLS Surface (points)
+        bind: tree.hls_points.open
+      - menu_item: HLS molecular surface (atoms)
+        bind: tree.hls_atoms.open
+      - menu_item: 1GRL view
+        bind: tree.grl_view.open
+
+windows:
+  - include: hls_surface
+    args: { source: points, item: geometry, result: points, job: hls_points, title: HLS Surface (points), id: hls_points }
+    pos: [12, 30]
+    size: [370, 600]
+    closable: true
+  - window: 1GRL
+    id: grl_view
+    pos: [1190, 30]
+    size: [400, 440]
+    closable: true
+    children:
+      - type: viewport
+        view: grl
+        show: [atoms]              # 1GRL's surface and cartoon alone
+        caption: "TexMol's HLS molecular surface"
+        chrome: false
+        azimuth: -30
+        elevation: 20
+        zoom: 1.1
+        width: 380
+        height: 380
+  - include: hls_surface
+    args: { source: grl, item: molecule, result: grl, job: hls_atoms, title: HLS molecular surface (atoms), id: hls_atoms }
+    pos: [1190, 480]
+    size: [400, 410]
+    closable: true
+  - include: stage_lighting
+    pos: [400, 600]
+    size: [420, 160]
+    closable: true
+  - include: camera_controls
+    pos: [400, 770]
+    size: [420, 120]
+    closable: true
+
+scene:
+  chrome: false
+  background: { top: [0.10, 0.12, 0.16], bottom: [0.02, 0.02, 0.03] }
+  main_view: { hide: [atoms] }     # the head; 1GRL is in its own window
+  nodes:
+    # The surface through the points: the volume's isosurface, at the level each run finds
+    # (hls-surface-show moves it there; 0.5 until the first run). The field is normalised, not a
+    # distance in the scene's units, so no ambient occlusion (distance_field).
+    - node: head_hls
+      type: volren
+      tags: [points]
+      source: { data: points, item: hls }
+      volren:
+        ambient: 0.3
+        steps: 384
+        isosurfaces:
+          - { value: 0.5, color: [0.84, 0.78, 0.70], opacity: 1.0, shininess: 40 }
+        lights:
+          - { color: [1.0, 1.0, 1.0], direction: [-0.35, -0.55, 0.75] }   # towards the light
+    # The mesh the points came from (View > Input points).
+    - node: head
+      tags: [points]
+      source: { data: points, item: geometry }
+      visible: view.input
+      material: { color: [0.35, 0.6, 0.95], opacity: 0.25 }
+    # 1GRL's surface: the volume's isosurface at TexMol's level.
+    - node: grl_hls
+      type: volren
+      tags: [atoms]
+      source: { data: grl, item: hls }
+      volren:
+        distance_field: true
+        ambient: 0.3
+        steps: 384
+        isosurfaces:
+          - { value: -1.4, color: [0.72, 0.70, 0.78], opacity: 1.0, shininess: 24 }
+        lights:
+          - { color: [1.0, 1.0, 1.0], direction: [-0.35, -0.55, 0.75] }   # towards the light
+    # The molecule inside it (View > Atoms).
+    - node: protein
+      type: molecule
+      tags: [atoms]
+      source: { data: grl }
+      style: cartoon
+      color_by: structure
+      visible: view.atoms
+  lights:
+    - rig: three_point
+      key: { intensity: 1.4, azimuth: -38, elevation: 52 }
+
+# arigl test (docs/ARIADNE.md §13): both runs end, each volume is in its dataset, and each volren's
+# isosurface is at its run's level. A test is an action, capped at 5000 steps (arigl test raises its
+# time cap, not that), so each wait checks one key a pass and sleeps half a second: a Debug build's
+# runs take a few hundred passes.
+tests:
+  both_runs_end: |
+    (for j (list "hls_points" "hls_atoms")
+      (set status (str-concat j ".status"))
+      (while (not (or (string.starts-with (or (state-get status) "") "done")
+                      (string.starts-with (or (state-get status) "") "failed")))
+        (sleep 0.5))
+      (assert (string.starts-with (state-get status) "done") (state-get status))
+      (while (= (or (state-get (str-concat j ".info.isovalue")) "") "")
+        (sleep 0.5)))
+    (assert (= (state-get "hls_points.info.source") "points") "the head's points")
+    (assert (= (state-get "hls_points.info.inputs") "10530") "every vertex")
+    (assert (= (state-get "hls_atoms.info.source") "atoms") "1GRL's atoms")
+    (assert (= (state-get "hls_atoms.info.inputs") "4186") "every atom")
+  surfaces_at_their_levels: |
+    (for c (list (list "hls_points" "head_hls") (list "hls_atoms" "grl_hls"))
+      (set j (nth c 0))
+      (set node (str-concat "graphics.root.children." (nth c 1)))
+      (set stored (str-concat j ".stored"))
+      (set mark (str-concat j ".shown." (string.replace node "." "_")))
+      (while (or (= (or (state-get stored) "") "") (!= (state-get mark) (state-get stored)))
+        (sleep 0.5))
+      (set m (json-parse (state-get (str-concat node ".transfer_function"))))
+      (set d (get-attr m "domain"))
+      (set at (get-attr (nth (get-attr m "isocontours") 0) "at"))
+      (set level (+ (nth d 0) (* at (- (nth d 1) (nth d 0)))))
+      (set iso (float (state-get (str-concat j ".info.isovalue"))))
+      (assert (< (math.abs (- level iso)) 1e-6) (str-concat j ": the surface at " (str level))))

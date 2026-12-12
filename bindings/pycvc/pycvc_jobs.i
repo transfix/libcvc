@@ -703,3 +703,51 @@ def find_secondary_structures_job(app, surface, params=None, **keywords):
                                           _params_from(secondary_params, params, keywords,
                                                        "find_secondary_structures_job"))
 %}
+// The HLS surface job (cvc/volume/hls_surface.h; pycvc_hls_surface.i wraps the result and its
+// parameters): pycvc.hls_surface_job(app, g, edge_length=0.8) for a geometry's points or
+// (app, m, dim=64) for a molecule's atoms. The stepper holds the app beside it (app_stepper).
+PYCVC_RESULT_JOB(result_job_hls_surface_result, cvc::hls_surface_result)
+%exception _hls_surface_points_job {
+  try {
+    $action
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%exception _hls_surface_atoms_job {
+  try {
+    $action
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%inline %{
+std::unique_ptr<cvc::result_job<cvc::hls_surface_result>>
+_hls_surface_points_job(std::shared_ptr<cvc::app> app, const cvc::geometry &g,
+                        const cvc::hls_surface_params &p) {
+  if (!app)
+    throw std::invalid_argument("hls_surface_job: app is None");
+  return cvc::make_result_job(
+      std::make_unique<pycvc::app_stepper<cvc::hls_surface_stepper>>(std::move(app), g, p));
+}
+std::unique_ptr<cvc::result_job<cvc::hls_surface_result>>
+_hls_surface_atoms_job(std::shared_ptr<cvc::app> app, const cvc::mol::molecule &m,
+                       const cvc::hls_surface_params &p) {
+  if (!app)
+    throw std::invalid_argument("hls_surface_job: app is None");
+  return cvc::make_result_job(
+      std::make_unique<pycvc::app_stepper<cvc::hls_surface_stepper>>(std::move(app), m, p));
+}
+%}
+%pythoncode %{
+def hls_surface_job(app, data, params=None, **keywords):
+    """hls_surface as a resumable job: step(budget), progress(), phase(), cancel(), result()."""
+    p = _params_from(hls_surface_params, params, keywords, "hls_surface_job")
+    if isinstance(data, molecule):
+        return _hls_surface_atoms_job(app, data, p)
+    return _hls_surface_points_job(app, data, p)
+%}

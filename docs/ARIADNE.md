@@ -4043,7 +4043,16 @@ scene:
   (`spheres`, `sticks`, `cartoon`) and its counts. `mol.skin`'s and `mol.populate`'s points are
   what `mol.f2d` takes. All but `mol.info` and `mol.f2d` are jobs with
   the `-async` and `-start` forms. `m` is a data object or the state path of one:
-  `data.grl.molecule`, or a molecule node's `molecule`.
+  `data.grl.molecule`, or a molecule node's `molecule`. `(mol.hls m [params])`, installed with
+  `hls.surface` ([`hls_surface_intrinsics.h`](../inc/cvc/volume/hls_surface_intrinsics.h)), is
+  TexMol's HLS molecular surface (its T2; `cvc::hls_surface`, the HLevelSet port): a dict of
+  `volume` (the level-set function, larger outside), `isovalue` (-1.4, where the surface is),
+  `source` (`atoms`), `inputs`, `iterations`, `dims` and the function's `min`, `max`, `offset`,
+  `band` and `time` (`dim`, the grid's size, and `iterations`, `weight`;
+  [PORT_PARAMETERS.md](PORT_PARAMETERS.md)). `(hls.surface in [params])` takes a molecule the same
+  way, or a geometry (only its points are read: VolumeRover2's HLS Surface, Xu and Li's method;
+  `edge_length`, `max_dim`, and the `multi_domain` scheme's `box` and `dims`), whose `isovalue`
+  each run finds in [0, 1].
 
 The `molecule` golden draws 1GRL's cartoon in the main view and its ball-and-stick in a viewport,
 from one copy of the molecule.
@@ -8000,7 +8009,7 @@ document imports one by its path there: `cvc://components/<collection>/<file>.ar
 
 | collection | holds |
 |---|---|
-| `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function`, `volume_filters` |
+| `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function`, `volume_filters`, `hls_surface` |
 | `mesh/` | `mesh_tools`, `fe_controls`, `contour_tiler`, `tight_cocone` |
 | `mol/` | `molecule_view` (arimol's windows; TexMol's later phases add theirs) |
 | `dev/` | `processes`, `py_console`, `state_inspector`, `exec_console` |
@@ -8069,6 +8078,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) (`volume/`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
 | `volume_filters` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) and VolumeRover2's four filters on it as a `volume.filter-start` job (§5.17): bilateral, contrast enhancement, anisotropic diffusion and GDTV, each with only its own parameters shown (`volume_filter_params`' keys under arg `keys`, default `volume_filters`), Run, Stop, Apply (the result put back with `data-put`, so every view of the dataset redraws), Original (`data-reload`), and a progress bar naming the filter's pass. Its functions come with the import: call `(volume-filters-step KEYS DATA)` from `on_tick` to apply each result once its job ends (`KEYS.apply`, the *Apply when done* box). Demo: `volume_filters.ari` |
 | `material_classes` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) classified into materials by V11b's EM fit ([MATERIAL_CLASSES.md](MATERIAL_CLASSES.md)) as a `volume.materials-start` job, with PP1's generated panel over the parameters at `<job>.params.*` (arg `job`, default `material_classes`), Run, Stop, Defaults and each class's role, mean and share. Call `(material-classes-step JOB RESULT)` from `on_tick`: once a run is done it puts the labels in the dataset RESULT (arg `result`, default `volume`) as the outputs `labels` (each voxel's class) and `roles` (its role index, 0 air .. 6 bone, when the values look like HU). arirov includes it |
+| `hls_surface` (`volume/`) | no node: a point set or a molecule the app holds (args `source`, default `points`, and `item`, default `geometry`; `molecule` for a molecule's atoms), and its higher-order level set surface as a volume ([`hls_surface.h`](../inc/cvc/volume/hls_surface.h), the HLevelSet port: VolumeRover2's HLS Surface for points, TexMol's HLS molecular surface for atoms). Run starts `hls.surface-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `hls_surface`), shown in PP1's generated panel ([PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(hls-surface-step JOB RESULT)` from `on_tick`: once a run is done it puts the level-set function, a new volume, in the dataset RESULT (arg `result`, default the source) as the output `hls`, beside the input, and the isovalue, the source, the counts, the grid's size and the function's range under `<job>.info.*`. A volren with `source: { data: RESULT, item: hls }` and an isosurface draws the surface; `(hls-surface-show JOB NODE)`, also from `on_tick`, moves that volren's first isosurface to each run's level (-1.4 for atoms, found in [0, 1] for points) through its transfer function, once the renderer has seeded it. An application opens the window from its Tools menu as a dialog, as VolumeRover2 did (the component's header shows how arirov includes its tools). Demo: `hls_surface.ari` (a scanned head's points and 1GRL's atoms at once, each in its dialog) |
 | `chat`, `chat_panel` | a room's chat and direct messages through the chat verbs (args `id`, `title`, `room`); its functions come with the import: call `(chat-ui-step ID ROOM)` from `on_tick` (§5.16) |
 | `shell` | not a unit but a document of its own: the Ariadne shell, which runs a catalog of documents as applications on demand (§6.8). `ari run cvc://components/shell.ari --catalog shell_apps.json [--open SLUG,...]` |
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |

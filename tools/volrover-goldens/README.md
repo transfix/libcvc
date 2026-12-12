@@ -622,3 +622,59 @@ platforms.
 **Platforms:** the goldens were made on Windows with MSVC 2022 and CGAL 6.0.1. CI's check on
 ubuntu-24.04 with GCC makes the same files for the five small cases and, for `1grl`, the second
 marking's 187 segments (transfix/libcvc#1759's run).
+
+## HLevelSet
+
+HLevelSet is `src/HLevelSet`, VolumeRover2's Tools > HLS Surface: Xu and Li's higher-order level
+set surface through a point cloud, as a volume (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §2.4,
+V4). It needs no CGAL (`--libs hls` builds it alone). The atoms method is TexMol's copy, whose
+goldens are tools/texmol-goldens' (its HLevelSet section); volrover's older copy of it was called
+by nothing.
+
+- **What is built:** `HLevelSet_Recon2.cpp` as it is, the points method's two entries:
+  `getHigherOrderLevelSetSurface_Xu_Li` (the dialog's: the grid from Max Dim and Edge Length) and
+  `getHigherOrderLevelSetSurface_Xu_Li_N` (MMHLS's multi-domain scheme: the box and size given).
+  It is built without FMA contraction (`/fp:precise`, `-ffp-contract=off`), as the port is.
+- **What is shimmed:** `shim-hls/VolMagick/VolMagick.h`, the `Volume` the method fills (floats, x
+  fastest; it includes `<cstring>` for the legacy's `memcpy`, which MSVC's headers bring in and
+  libstdc++'s do not), and `shim-hls/boost/tuple/tuple.hpp`, `std::tuple` for the `boost::tuple`
+  it returns.
+- **The driver:** `hls_driver.cpp` replaces the global `operator new` with zeroed blocks four times
+  the size asked: the legacy writes its shell list past the output array when more than a third of
+  the grid lies on the shell (`InitialData_Scatter`), and its prefilter reads past the distance
+  array when the grid's x and z sizes differ (`ConvertToInterpolationCoefficients_3D` bounds its z
+  taps by the x size and its x taps by the z size). Inside the padding both stay in memory that is
+  the same every run, so the goldens repeat themselves.
+- **Inputs:** `inputs/hls/<case>.json` names the points (`input`: another library's committed
+  `.pts`, or `hls/<case>.pts`) and the parameters. `make_inputs.py --only hls` wrote them.
+- **Goldens:** for each case, in `src/cvc/tests/data/volrover-goldens/hls/`:
+  - `<case>.f32`: the level-set function, float32 little-endian, x fastest;
+  - `<case>.grid.txt`: its dims and box (`%.9g`), and for the multi-domain scheme the isovalue;
+  - `<case>.json`: the parameters, the dims and box, the volrover commit, the platform and the
+    SHA-256.
+
+  `--check` compares the grid exactly and the field and isovalue to within 1e-5.
+
+| Case | Points | Parameters | What it covers |
+|---|---|---|---|
+| `sphere` | 1,257 | dialog, 2 iterations, edge 0.8, max dim 40 | a sphere of radius 8: a cube grid |
+| `ellipsoid` | 1,257 | dialog, 1 iteration, edge 0.6, max dim 48 | an ellipsoid off the origin: x and z sizes that differ (48 x 43 x 48), so the prefilter's legacy bounds matter |
+| `1grl` | 2,609 | dialog, 1 iteration, edge 1.5, max dim 40 | PDB 1GRL's surface (PocketTunnel's input) |
+| `torus_md` | 768 | multi_domain, 4 iterations, edge 0.5, box ±6 x ±6 x ±2.4, 31 x 31 x 13 | the skeleton's torus on a given grid: MMHLS's scheme and its isovalue |
+
+The skeleton's torus through the dialog scheme is not a case: it is flatter than the dialog's
+padding (Find_Box_Dim's box came out negative and the legacy wrote out of bounds). The port raises
+`hls_surface_error` for it ("too little for the grid's padding"), which `hls_surface_test` checks.
+
+`hls_surface_test` (`HlsSurfaceLegacy.ThePointsMethodIsVolumeRovers`) runs the port with
+`volrover_quirks` (the legacy's prefilter bounds) on every case: **bit for bit** on every platform,
+the field and the isovalue. The arithmetic is the legacy's, in float. Its one libm call that can
+round is the prefilter's `pow(d, p)` with `p = 2`: an optimizing GCC or Clang compiles it as the
+float square, rounded once, while MSVC (and GCC at `-O0`) call `powf`, which can round a last bit
+differently; the sphere's two flow steps carry that to 1.8e-5 (17,893 of 64,000 points). The port
+writes the square, so it is the optimized build's on every compiler.
+
+**Platforms:** the goldens are CI's, made on ubuntu-24.04 with GCC and glibc by the check's job
+(its `volrover-goldens` artifact), the legacy built `Release`. Made on Windows with MSVC 2022
+(`/fp:precise`), the legacy's `powf` puts the sphere the 1.8e-5 above off them, past `--check`'s
+1e-5, so `--check` on Windows reports it; the port matches them there too.

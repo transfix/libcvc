@@ -4573,6 +4573,8 @@ An input is a data object or a state path holding one. A path with no such data 
 | Verb | Inputs | Result |
 |---|---|---|
 | `cocone.tight` | geometry | `{surface triangles surface_points points duplicates robust_dropped cells inside_cells warnings}` |
+| `hls.surface` | geometry (its points) or molecule (its atoms) | `{volume isovalue source inputs iterations dims offset min max band time}` |
+| `mol.hls` | molecule | as `hls.surface` |
 | `segment.seeded` | volume, point classes | `{labels classes border class_names class_voxels automatic_seeds classified_seeds t_low_normalized t_high_normalized warnings}` |
 | `segment.critical-points` | volume | a point-classes object |
 | `segment.surfaces` | labels volume | `{labels surfaces voxels warnings}` |

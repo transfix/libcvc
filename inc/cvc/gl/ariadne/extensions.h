@@ -42,8 +42,9 @@
 // (cvc/geometry/tight_cocone_intrinsics.h), the pocket-tunnel.compute, secondary-structures.*,
 // curation.compute and super-secondary.compute intrinsics
 // (cvc/geometry/pocket_tunnel_intrinsics.h, secondary_structures_intrinsics.h,
-// surface_curation_intrinsics.h, super_secondary_intrinsics.h), all on the app it is given: a
-// second app has none of them until it is set up too. ariadne_hello and AriRuntime (so pycvc
+// surface_curation_intrinsics.h, super_secondary_intrinsics.h), and the hls.surface and mol.hls
+// intrinsics (cvc/volume/hls_surface_intrinsics.h), all on the app it is given: a second app has
+// none of them until it is set up too. ariadne_hello and AriRuntime (so pycvc
 // hosts) both call it.
 
 #ifndef CVC_GL_ARIADNE_EXTENSIONS_H

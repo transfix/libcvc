@@ -1,0 +1,20 @@
+{
+  "library": "TexMol PDBParser + HLevelSet (HLevelSet_SES.cpp, getHigherOrderLevelSetSurface)",
+  "texmol": "ed20eae784283a6c1f2730d0d249dc801d0c38f8",
+  "case": "1grl_hls48",
+  "input": "examples/data/molecules/1grl.pdb",
+  "input_sha256": "73e5b13d9a7a5875e855254c7e4098e983bf4cf37d4a48222ec7a1ec0a0ffc0e",
+  "dims": [
+    48,
+    48,
+    48
+  ],
+  "iterations": 2,
+  "weight": 1e-05,
+  "field_sha256": "2598a33fa522dc356400691f2bd23e97cb829cd9061434bc1b3b189b3c4974d5",
+  "grid_sha256": "ec4b77d6fdcb982bd274d57db0235dc55690793c500af5e20a2644e40f6a0d6d",
+  "atoms": "blur/1grl.atoms.txt",
+  "debug_files": [],
+  "made_by": "tools/texmol-goldens/make_goldens.py",
+  "platform": "Windows AMD64, Windows-10, Python 3.11.13"
+}

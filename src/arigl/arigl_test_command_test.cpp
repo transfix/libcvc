@@ -4,7 +4,7 @@
 // result, frames going on between their steps: a volume_grid's segmentation of a small volume the
 // test writes, and (with libigl) a mesh_lab's decimation of the built-in bunny. The arigl binary
 // is run as a launcher would (ari_run.h, with ARI_BINARY naming arigl). Skips where nothing
-// renders, unless CVC_REQUIRE_RENDER is set.
+// renders, unless CVC_REQUIRE_RENDER is set. And a shipped demo's own tests: the HLS surfaces'.
 
 #include "../ari/ari_run.h"
 
@@ -246,4 +246,20 @@ tests:
   const AriRun r = arigl("test --timeout 120 --width 320 --height 240 " + quoted(p));
   EXPECT_EQ(r.status, 0) << r.output;
   EXPECT_TRUE(has(r, "ok   " + p.string() + " (1 test, ")) << r.output;
+}
+
+// The shipped HLS demo (examples/ariadne/documents/hls_surface.ari), from the source tree: its
+// tests: wait for both runs, a scanned head's points and 1GRL's atoms, and check each volren's
+// isosurface is at its run's level (the hls_surface dialog's hls-surface-show), which needs the
+// renderer's transfer-function binding to have seeded each node's model.
+TEST(AriglTest, TheHlsSurfaceDemoDrawsBothSurfacesAtTheirLevels) {
+  REQUIRE_ARIGL();
+  const fs::path src(ARIGL_SOURCE_DIR);
+  const fs::path doc = src / ".." / ".." / "examples" / "ariadne" / "documents" / "hls_surface.ari";
+  if (!fs::is_regular_file(doc))
+    GTEST_SKIP() << "the demo is not at " << doc.string();
+  const AriRun r = arigl("test --timeout 300 --width 800 --height 600 --component-path " +
+                         quoted(src / ".." / "cvc" / "ariadne") + " " + quoted(doc));
+  EXPECT_EQ(r.status, 0) << r.output;
+  EXPECT_TRUE(has(r, " (2 tests, ")) << r.output;
 }
