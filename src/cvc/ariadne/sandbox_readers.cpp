@@ -27,12 +27,14 @@
 #include <cvc/state/state_volume_codec.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <typeinfo>
 #include <utility>
@@ -53,9 +55,10 @@ constexpr std::uint64_t kNoCap = std::numeric_limits<std::uint64_t>::max();
 // process's memory cap ends it first).
 constexpr std::uint64_t kFileMax = std::uint64_t{2} << 30;
 // The store node's own keys, which no output may name (DataStore::set_output says the same).
-const std::set<std::string> kStoreKeys = {"status", "error", "progress",  "bytes",
-                                          "sha256", "uri",   "canonical", "as",
-                                          "size",   "rev",   "files"};
+// Constant data: a std::set here would be process-wide writable state.
+constexpr std::string_view kStoreKeys[] = {"status", "error", "progress",  "bytes",
+                                           "sha256", "uri",   "canonical", "as",
+                                           "size",   "rev",   "files"};
 
 // Views into `v`, which must outlive them (never a temporary: sandbox_field returns one).
 const std::string *string_of(const se::value_t &v) { return std::get_if<std::string>(&v.v); }
@@ -78,7 +81,8 @@ std::string output_path_refusal(const std::string &path) {
     for (const char c : word)
       if (static_cast<unsigned char>(c) < 0x20)
         return "an output named with a control character";
-    if (first && kStoreKeys.count(word))
+    if (first &&
+        std::find(std::begin(kStoreKeys), std::end(kStoreKeys), word) != std::end(kStoreKeys))
       return "an output named '" + path + "', one of the store's own keys";
     first = false;
     if (dot == std::string::npos)
