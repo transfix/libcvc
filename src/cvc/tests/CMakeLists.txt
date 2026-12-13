@@ -10,6 +10,8 @@ add_executable(thread_class_test thread_class_test.cpp)
 add_executable(text_test text_test.cpp)
 add_executable(ariadne_loader_test ariadne_loader_test.cpp)
 add_executable(ariadne_schema_test ariadne_schema_test.cpp)
+# ACV-4 document coverage, parse layer (doc_coverage.h): the loader's records, the static walk, lcov.
+add_executable(ariadne_doc_coverage_test ariadne_doc_coverage_test.cpp)
 add_executable(ariadne_doc_fetch_test ariadne_doc_fetch_test.cpp)
 add_executable(ariadne_scene_tf_test ariadne_scene_tf_test.cpp)
 add_executable(ariadne_runtime_test ariadne_runtime_test.cpp)
@@ -82,6 +84,9 @@ add_executable(ariadne_aria_test ariadne_aria_test.cpp)
 add_executable(ariadne_doc_link_test ariadne_doc_link_test.cpp)
 # ... and opening them (4.12, 4.13, SH14): the sheet, the badge, the settings, request.open.
 add_executable(ariadne_opening_test ariadne_opening_test.cpp)
+# The RCSB component (cvc://components/mol/rcsb.ari) against a localhost stand-in for RCSB's
+# services: searching, paging, looking an ID up and opening an entry into a dataset.
+add_executable(mol_rcsb_test mol_rcsb_test.cpp)
 # ... and the golden (4.12, SH15): the real shell opens signed archives a fixture feed links to,
 # fetched over https from a localhost server with a certificate the test makes, GL-free and on
 # FTXUI (cvcGL's cvcgl_shell_remote_golden draws the opened scene window).
@@ -413,6 +418,7 @@ add_executable(volren_camera_test volren_camera_test.cpp)
 add_executable(volren_tf_test volren_tf_test.cpp)
 add_executable(volren_kernels_test volren_kernels_test.cpp)
 add_executable(volren_render_test volren_render_test.cpp)
+add_executable(volren_pass_test volren_pass_test.cpp)
 add_executable(volren_state_test volren_state_test.cpp)
 add_executable(volren_cuda_test volren_cuda_test.cpp)
 add_executable(volslice_test volslice_test.cpp)
@@ -547,6 +553,7 @@ set(TEST_TARGETS
   text_test
   ariadne_loader_test
   ariadne_schema_test
+  ariadne_doc_coverage_test
   ariadne_doc_fetch_test
   ariadne_scene_tf_test
   ariadne_runtime_test
@@ -592,6 +599,7 @@ set(TEST_TARGETS
   ariadne_aria_test
   ariadne_doc_link_test
   ariadne_opening_test
+  mol_rcsb_test
   shell_remote_golden
   ariadne_sandbox_test
   uri_http_cache_test
@@ -831,6 +839,7 @@ set(TEST_TARGETS
   volren_tf_test
   volren_kernels_test
   volren_render_test
+  volren_pass_test
   volren_state_test
   volren_cuda_test
   volslice_test
@@ -996,6 +1005,13 @@ target_link_libraries(thread_class_test
 )
 
 target_link_libraries(text_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+
+target_link_libraries(ariadne_doc_coverage_test
   PRIVATE
     cvc
     GTest::gtest
@@ -1432,6 +1448,17 @@ target_link_libraries(ariadne_opening_test
 )
 target_compile_features(ariadne_opening_test PRIVATE cxx_std_20)
 
+target_link_libraries(mol_rcsb_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_compile_features(mol_rcsb_test PRIVATE cxx_std_20)
+# It reads the component and PDB entry 1GRL (examples/data/molecules) from the source tree.
+target_compile_definitions(mol_rcsb_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../../..")
+
 target_link_libraries(shell_remote_golden
   PRIVATE
     cvc
@@ -1558,6 +1585,13 @@ target_link_libraries(volren_render_test
     GTest::gtest_main
 )
 target_compile_features(volren_render_test PRIVATE cxx_std_17)
+
+target_link_libraries(volren_pass_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 
 target_link_libraries(volren_state_test
   PRIVATE
@@ -3715,6 +3749,7 @@ cvc_discover_tests(thread_class_test)
 cvc_discover_tests(text_test)
 cvc_discover_tests(ariadne_loader_test)
 cvc_discover_tests(ariadne_schema_test)
+cvc_discover_tests(ariadne_doc_coverage_test)
 cvc_discover_tests(ariadne_doc_fetch_test)
 cvc_discover_tests(ariadne_scene_tf_test)
 cvc_discover_tests(ariadne_runtime_test)
@@ -3774,6 +3809,7 @@ cvc_discover_tests(ariadne_main_view_test)
 cvc_discover_tests(ariadne_aria_test)
 cvc_discover_tests(ariadne_doc_link_test)
 cvc_discover_tests(ariadne_opening_test)
+cvc_discover_tests(mol_rcsb_test)
 cvc_discover_tests(shell_remote_golden)
 cvc_discover_tests(ariadne_sandbox_test)
 if(TARGET ariadne_sandbox_process_test)
@@ -3801,6 +3837,7 @@ cvc_discover_tests(volren_camera_test)
 cvc_discover_tests(volren_tf_test)
 cvc_discover_tests(volren_kernels_test)
 cvc_discover_tests(volren_render_test)
+cvc_discover_tests(volren_pass_test)
 cvc_discover_tests(volren_state_test)
 cvc_discover_tests(volren_cuda_test)
 cvc_discover_tests(volslice_test)

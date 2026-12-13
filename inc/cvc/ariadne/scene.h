@@ -8,6 +8,7 @@
 // it. Every realized node is a cvc::state_object, so a node IS a state subtree and
 // each prop a reactive state key (§9.1) — this struct just says what to create.
 
+#include <cstdint>
 #include <cvc/ariadne/principal.h>       // ScopePrincipal: a sandboxed document's node
 #include <cvc/ariadne/scene_animation.h> // SceneAnimation (animations:)
 #include <cvc/ariadne/value.h>
@@ -271,6 +272,9 @@ struct SceneNode {
   // `source_item` one output of it ("buildings"), empty for the whole (a world, a mesh, ...).
   std::string source_data;
   std::string source_item;
+  // Document coverage (doc_coverage.h): the element of the document this node was parsed from, an
+  // index into the app's document table; 0 with coverage off. A use:'s node has its prototype's.
+  std::uint32_t origin = 0;
 
   // A built-in PROCEDURAL primitive as a geometry node's source, instead of source: { file }.
   // Empty = use source_file. "plane" = a flat quad with UP normals, spanning

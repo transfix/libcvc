@@ -515,8 +515,7 @@ TEST(CallRoomsRelayTest, AMemberJoinsOnlyWithTheTokensDeviceAndARoom) {
   call_relay r(std::move(o));
   client A("A", kind::ws), B("B", kind::grpc), C("C", kind::ws), D("D", kind::grpc),
       E("E", kind::ws), M("M", kind::ws), X("M", kind::grpc);
-  // A transport counts a refusal before the call rooms count and log it, and the relay's writes
-  // reach a member steps after a join: each is waited for.
+  // A transport counts a refusal before the call rooms count and log it: both are waited for.
   // Another device's key: refused once it proves its own.
   ASSERT_TRUE(A.connect(r, r.token("c1", "1", B.device_key(r))));
   ASSERT_TRUE(wait_until([&] { return r.calls_refused() == 1; })) << "dk is another device's";
@@ -547,11 +546,13 @@ TEST(CallRoomsRelayTest, AMemberJoinsOnlyWithTheTokensDeviceAndARoom) {
   ASSERT_TRUE(wait_until([&] { return r.calls_refused() == 4; }));
   EXPECT_TRUE(r.logged("call c2: 6 refused (full) as E"));
   EXPECT_TRUE(wait_until([&] { return r.calls->totals().full == 2u; })) << r.calls->totals().full;
-  EXPECT_FALSE(has(D.app, "conf.rooms"));
-  EXPECT_FALSE(has(E.app, "conf.rooms"));
+  // C's join reaches B once a step has written it and published it, which the refusals above,
+  // decided at admission, need not wait for; D and E, refused, never see it.
   const auto c_joined = [&] { return value_at(B.app, part("call-c1", "C", "presence.joined")); };
   EXPECT_TRUE(wait_until([&] { return c_joined() == "1"; }))
-      << "B has C's presence.joined as \"" << c_joined() << "\"";
+      << "B sees C: presence.joined is \"" << c_joined() << "\"";
+  EXPECT_FALSE(has(D.app, "conf.rooms"));
+  EXPECT_FALSE(has(E.app, "conf.rooms"));
 }
 
 // A call connection that never proves a device key is closed once kCallJoinS has passed.

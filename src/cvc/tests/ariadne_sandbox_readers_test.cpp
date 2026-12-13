@@ -15,7 +15,8 @@
 // decoder stops only its process; and the data store sends a mount's requests to its process.
 // SH17d-4a: a mount's pictures too, which the image cache sends to its process. SH17d-4b: the
 // shell's decode-only process, for the pictures the cache is asked to decode apart (applications'
-// icons).
+// icons). SH17d-5: an application's rasters, painted in its process and shown here: what its
+// process sends of them, and what the shell takes.
 
 #include "temp_path.h"
 
@@ -26,7 +27,13 @@
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/sandbox_buffers.h>
 #include <cvc/ariadne/sandbox_process.h>
+#include <cvc/ariadne/sandbox_rasters.h>
 #include <cvc/ariadne/sandbox_readers.h>
+#include <cvc/ariadne/stream/raster.h>
+#include <cvc/ariadne/stream/stream.h>
+#include <cvc/ariadne/stream/stream_channel.h>
+#include <cvc/ariadne/stream/stream_registry.h>
+#include <cvc/ariadne/stream_intrinsics.h>
 #include <cvc/core/app.h>
 #include <cvc/core/process.h>
 #include <cvc/geometry/contours.h>
@@ -36,6 +43,9 @@
 #include <cvc/image/image_encode.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_codec_registry.h>
+#include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/evaluator.h>
+#include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_volume_codec.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
@@ -636,4 +646,225 @@ TEST(DecodeOnly, ItStartsAtTheFirstPictureAndClosesOnceIdle) {
   EXPECT_TRUE(d->picture(shared(png), ask).error.empty());
   EXPECT_EQ(d->started(), 3);
   EXPECT_EQ(d->stats().pictures, 3u);
+}
+
+namespace {
+
+std::string kind_of(const se::value_t &m) {
+  if (const auto *d = std::get_if<se::dict_ptr>(&m.v); d && *d)
+    for (const auto &[k, v] : **d)
+      if (k == "k")
+        if (const auto *s = std::get_if<std::string>(&v.v))
+          return *s;
+  return std::string();
+}
+
+se::value_t raster_msg(std::vector<std::pair<std::string, se::value_t>> fields) {
+  return se::make_dict(std::move(fields));
+}
+
+// A program's document in a sandbox process, with the raster verbs as its own (keeping nothing in
+// state), its sender, and the shell's relays it sends to, on another app.
+struct RasterPair {
+  const std::string sub = "ui.shell.includes.boxed";
+  cvc::app there, here;
+  se::document_scope doc;
+  se::intrinsics_context ictx;
+  se::environment_ptr env = se::builtins::make_default_environment();
+  std::unique_ptr<se::evaluator> ev;
+  std::vector<se::value_t> sent;
+  std::unique_ptr<ca::SandboxRasterSender> sender;
+  ca::SandboxRasterRelays relays{here, sub};
+  RasterPair() {
+    ictx.root_path = sub;
+    ictx.document = &doc;
+    ca::bind_raster_intrinsics(there, env, ictx, false);
+    ev = std::make_unique<se::evaluator>(env);
+    sender = std::make_unique<ca::SandboxRasterSender>(doc, [this](const se::value_t &m) {
+      sent.push_back(m);
+      return true;
+    });
+  }
+  ~RasterPair() {
+    sender.reset();
+    doc.clear();
+  }
+  std::string run(const std::string &code) {
+    const se::value_t v = ev->evaluate_script(code, env);
+    const auto *t = std::get_if<std::string>(&v.v);
+    return t ? *t : std::string();
+  }
+  // What the sender sent, taken by the shell; the batch's end answered. The kinds, in order.
+  std::vector<std::string> deliver() {
+    std::vector<std::string> kinds;
+    for (const se::value_t &m : sent) {
+      kinds.push_back(kind_of(m));
+      std::string why;
+      EXPECT_TRUE(relays.take(kinds.back(), m, why)) << why;
+    }
+    sent.clear();
+    if (!kinds.empty() && kinds.back() == "raster-end")
+      sender->on_ack();
+    return kinds;
+  }
+};
+
+} // namespace
+
+// SH17d-5 its process's side: each batch says which rasters opened and closed and holds their
+// frames, the next waits for the shell's answer, and a raster whose frames went missing (more were
+// published than its ring of 8 holds) sends a key frame of its pixels. The shell's relay at the
+// same token draws what it painted, and goes when it closes.
+TEST(Rasters, ItsProcessSendsBatchesAndTheShellDrawsThem) {
+  RasterPair t;
+  const std::string token = t.sub + ".streams.board";
+  EXPECT_EQ(t.run("(begin (set r (raster-open (dict \"id\" \"board\" \"w\" 64 \"h\" 32)))"
+                  " (raster-fill r (list 0 0 64 32) (list 255 0 0 255)) (raster-publish r)"
+                  " (get-attr r \"token\"))"),
+            token)
+      << "the token it has in process";
+  t.sender->send();
+  // It published before the sender saw it: that frame goes as a key frame of its pixels.
+  EXPECT_EQ(t.deliver(), (std::vector<std::string>{"raster", "raster-frame", "raster-end"}));
+  EXPECT_EQ(t.sender->stats().keys, 1u);
+  EXPECT_EQ(t.relays.count(), 1u);
+  EXPECT_EQ(t.relays.bytes(), 64u * 32 * 4);
+  cvc::ariadne::stream::stream_channel *ch =
+      cvc::ariadne::stream::stream_registry::for_app(t.here).lookup(token);
+  ASSERT_NE(ch, nullptr) << "at the token it has there";
+  std::shared_ptr<cvc::ariadne::stream::subscription> sub =
+      ch->subscribe(cvc::ariadne::stream::deliver_mode::ring, 8);
+  ASSERT_NE(sub, nullptr);
+  t.relays.poll(); // the picture as it is, for the new subscriber
+  cvc::ariadne::stream::raster_canvas c;
+  const auto drain = [&] {
+    cvc::ariadne::stream::frame_ptr f;
+    while (sub->try_pop(f)) {
+      cvc::ariadne::stream::raster_frame_view v;
+      ASSERT_TRUE(cvc::ariadne::stream::decode_raster_frame(f->data, f->size, v));
+      c.apply(v);
+    }
+  };
+  drain();
+  ASSERT_EQ(c.image().width(), 64);
+  EXPECT_EQ(c.image().data()[0], 255);
+  EXPECT_EQ(c.image().data()[2], 0);
+
+  // One batch at a time: what it publishes before the shell answers waits.
+  t.run("(begin (raster-fill r (list 0 0 4 4) (list 0 0 255 255)) (raster-publish r))");
+  t.sender->send();
+  EXPECT_EQ(t.deliver(), (std::vector<std::string>{"raster-frame", "raster-end"}));
+  t.run("(begin (raster-fill r (list 4 0 4 4) (list 0 255 0 255)) (raster-publish r))");
+  t.sender->send();
+  ASSERT_EQ(t.sent.size(), 2u);
+  t.run("(begin (raster-fill r (list 8 0 4 4) (list 0 255 0 255)) (raster-publish r))");
+  t.sender->send();
+  EXPECT_EQ(t.sent.size(), 2u) << "the last batch waits for its answer";
+  EXPECT_EQ(t.deliver(), (std::vector<std::string>{"raster-frame", "raster-end"}));
+  t.sender->send();
+  EXPECT_EQ(t.deliver(), (std::vector<std::string>{"raster-frame", "raster-end"}));
+  drain();
+  EXPECT_EQ(c.image().data()[(0 * 64 + 9) * 4 + 1], 255) << "every frame reached it";
+
+  // More than its ring holds: a key frame of its pixels instead.
+  const std::uint64_t keys = t.sender->stats().keys;
+  t.run("(begin (set i 0) (while (< i 20) (raster-fill r (list i 10 1 1) (list 9 9 9 255))"
+        " (raster-publish r) (set i (+ i 1))))");
+  t.sender->send();
+  EXPECT_EQ(t.deliver(), (std::vector<std::string>{"raster-frame", "raster-end"}));
+  EXPECT_EQ(t.sender->stats().keys, keys + 1);
+  drain();
+  EXPECT_EQ(c.image().data()[(10 * 64 + 19) * 4], 9) << "the key frame carries the last paint";
+
+  // A frame larger than a pipe frame's part goes in parts.
+  EXPECT_EQ(t.run("(begin (set b (raster-open (dict \"id\" \"big\" \"w\" 1024 \"h\" 600)))"
+                  " (raster-fill b (list 0 0 1024 600) (list 1 2 3 255)) (raster-publish b) \"\")"),
+            "");
+  t.sender->send();
+  std::size_t parts = 0;
+  for (const se::value_t &m : t.sent)
+    parts += kind_of(m) == "raster-frame" ? 1 : 0;
+  EXPECT_EQ(parts, 3u) << "1024 x 600 x 4 bytes in 1 MiB parts";
+  t.deliver();
+  EXPECT_EQ(t.relays.count(), 2u);
+  EXPECT_EQ(t.relays.stats().refused, 0u) << t.relays.stats().last_refusal;
+
+  // Closed there, gone here.
+  t.run("(raster-close r)");
+  t.sender->send();
+  EXPECT_EQ(t.deliver(), (std::vector<std::string>{"raster-closed", "raster-end"}));
+  EXPECT_EQ(t.relays.count(), 1u);
+  EXPECT_EQ(cvc::ariadne::stream::stream_registry::for_app(t.here).lookup(token), nullptr);
+  // Nothing of them in state on either side: the replica would carry it.
+  const std::vector<std::string> roots = cvc::state::instance(t.there).childNames();
+  EXPECT_EQ(std::count(roots.begin(), roots.end(), "ui"), 0);
+  // ... and a mirror is refused there.
+  EXPECT_TRUE(contains(t.run("(get-attr (raster-open (dict \"id\" \"m\" \"w\" 4 \"h\" 4"
+                             " \"mirror\" \"out\")) \"error\")"),
+                       "keeps no mirror"));
+}
+
+// SH17d-5 the shell checks what a process sends of its rasters as if it came from the network:
+// a token under its application, a size within the picture caps, how many, the memory left, and
+// each frame's parts. A refused message drops that raster or frame alone.
+TEST(Rasters, TheShellRefusesWhatIsNoRasterOfItsApplication) {
+  cvc::app app;
+  const std::string sub = "ui.shell.includes.boxed";
+  ca::SandboxRasterRelays relays(app, sub);
+  const auto open = [&](const std::string &token, std::int64_t w, std::int64_t h) {
+    std::string why;
+    relays.take("raster",
+                raster_msg({{"k", se::value_t("raster")},
+                            {"token", se::value_t(token)},
+                            {"w", se::value_t(w)},
+                            {"h", se::value_t(h)}}),
+                why);
+    return why;
+  };
+  EXPECT_TRUE(contains(open("ui.shell.streams.x", 4, 4), "not under its application"));
+  EXPECT_TRUE(contains(open(sub + ".x", 4, 4), "is no stream's"));
+  EXPECT_TRUE(contains(open(sub + ".streams.x", 9000, 4), "at most 8192 a side"));
+  EXPECT_TRUE(contains(open(sub + ".streams.x", 8192, 8192), "pixels"));
+  EXPECT_TRUE(contains(open(sub + ".streams.x", 0, 4), "at most"));
+  relays.set_room(1000);
+  EXPECT_TRUE(contains(open(sub + ".streams.x", 64, 64), "memory cap"));
+  relays.set_room(~std::uint64_t{0});
+  EXPECT_EQ(relays.count(), 0u);
+  EXPECT_EQ(open(sub + ".includes.inner.streams.x", 4, 4), "") << "a mount inside it";
+  EXPECT_TRUE(contains(open(sub + ".includes.inner.streams.x", 4, 4), "open already"));
+  for (std::size_t i = 1; i < ca::kSandboxRastersMax; ++i)
+    EXPECT_EQ(open(sub + ".streams.r" + std::to_string(i), 2, 2), "");
+  EXPECT_TRUE(contains(open(sub + ".streams.one_more", 2, 2), "rasters at once"));
+  EXPECT_EQ(relays.count(), ca::kSandboxRastersMax);
+
+  const auto frame = [&](const std::string &token, std::string bytes, bool more) {
+    std::string why;
+    relays.take("raster-frame",
+                raster_msg({{"k", se::value_t("raster-frame")},
+                            {"token", se::value_t(token)},
+                            {"bytes", se::value_t(se::bytes_value{std::move(bytes)})},
+                            {"more", se::value_t(more)}}),
+                why);
+    return why;
+  };
+  const std::string token = sub + ".streams.r1";
+  EXPECT_TRUE(contains(frame(sub + ".streams.none", "x", false), "no open raster"));
+  EXPECT_TRUE(contains(frame(token, "not a frame", false), "not a raster frame"));
+  EXPECT_TRUE(contains(frame(token, std::string(ca::kSandboxRasterPart + 1, 'x'), true),
+                       "larger than a frame of it"));
+  EXPECT_EQ(frame(token, std::string(40, 'x'), true), "");
+  EXPECT_TRUE(contains(frame(token, std::string(1100, 'x'), true), "larger than a frame of it"))
+      << "a 2 x 2 raster's frame is smaller than its parts";
+  const std::vector<std::uint8_t> px(2 * 2 * 4, 7);
+  const std::vector<std::uint8_t> good =
+      cvc::ariadne::stream::encode_raster_frame(px.data(), 2, 2, 1, true, {});
+  EXPECT_EQ(frame(token, std::string(good.begin(), good.end()), false), "")
+      << "after a refused one, the next frame is taken";
+  EXPECT_EQ(relays.stats().frames, 1u);
+  std::string why;
+  EXPECT_TRUE(relays.take(
+      "raster-closed",
+      raster_msg({{"k", se::value_t("raster-closed")}, {"token", se::value_t(token)}}), why));
+  EXPECT_EQ(relays.count(), ca::kSandboxRastersMax - 1);
+  EXPECT_FALSE(relays.take("raster-what", raster_msg({}), why));
 }

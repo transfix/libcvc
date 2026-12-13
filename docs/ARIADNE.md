@@ -1877,6 +1877,12 @@ The same producer, three ways:
   | `(raster-key R)` | sends a key frame now |
   | `(raster-close R)` | closes it |
 
+- **In a sandboxed application's own process** (a shell's `processes: { own }`), the raster verbs
+  run there, and the shell shows the raster at the same token, where a texture finds it as before.
+  Its frames cross the pipe and the shell checks each one. Such a raster keeps nothing in state,
+  and its `mirror` is refused ("keeps no mirror"). (`docs/roadmap/ARIADNE_SHELL_SH17.md` 5.5,
+  SH17d-5.)
+
 **Across a relay.** A server document mirrors its raster into a namespace it publishes
 (`server: publish: [fog]`, §9.7). The relay sends the frames there to every client, and a client
 document that subscribes (`relay: { subscribe: [fog] }`, §9.8.3) names the mirror:
@@ -5985,7 +5991,8 @@ draws, with `volren.continuous`), never while it is hidden, and no more often th
 view with `refresh_hz` raycasts at most that many times a second. Each view that shows the node
 costs a raycast of its own at its raster: a 360 x 270 view at the default scale of 0.5 casts
 180 x 135 rays each time, beside the main view's. The jobs share the node's raycaster and take turns
-on its worker thread, so views add latency rather than threads; on CUDA they share the device and
+on its worker thread (or, with no threads, in a slice of each frame), so views add latency rather
+than threads; on CUDA they share the device and
 the volume uploaded to it once, and a volume's shadow maps are built once for all of them. A view
 draws the scene without the volume until its first raycast lands. A restyled view's raycast takes
 the node's settings with its look applied to each volume's transfer function (the view's own
@@ -8050,7 +8057,7 @@ document imports one by its path there: `cvc://components/<collection>/<file>.ar
 |---|---|
 | `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function`, `volume_filters`, `hls_surface` |
 | `mesh/` | `mesh_tools`, `fe_controls`, `contour_tiler`, `tight_cocone` |
-| `mol/` | `molecule_view`, `surface` (arimol's windows; TexMol's later phases add theirs) |
+| `mol/` | `molecule_view`, `surface`, `rcsb` (arimol's windows; TexMol's later phases add theirs) |
 | `dev/` | `processes`, `py_console`, `state_inspector`, `exec_console` |
 | `params/` | a generated panel for each parameter table (*Parameter panels*, below) |
 
@@ -8087,6 +8094,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `stage_lighting`, `scene_controls`, `camera_controls` | a `rig:` light, `shadows:`, a viewer's camera (arg `viewer`) |
 | `display_toggles`, `sim_transport`, `raster_view` | `show.*` layer keys, `sim.*` + host verbs, a host-published image (arg `keys`, default `raster`) |
 | `nav_lab_stats`, `nav_lab_ledger` | several navigation policies side by side: their Stats and Ledger from a run log at a tick, written by cvc::nav's `publish_tables` / `publish_charts` (host verbs `arms.retarget`, `arms.seek`; [NAV_LAB.md](NAV_LAB.md)) |
+| `nav_lab_events` | a replayed run log's events on a timeline, those showing at the play head, and the pair column drawn as links between the agents, written by cvc::nav's `replay_view` (host verb `arms.seek`; the host draws the frame's links and zones; [NAV_LAB.md](NAV_LAB.md#replay)) |
 | `nav_lab_scrub`, `nav_lab_training`, `nav_lab_episode` (`nav_lab_scrub.ari`) | the checkpoint scrubber: checkpoint k beside step 0, the deployed metric, the training curve, the episode's time, written by `cvc::nav::scrub_view` (host verbs `scrub.prev`, `scrub.next`, `scrub.pick_step`) |
 | `volren_controls`, `volslice_controls` (`volume/`) | a `volren` / `volslice` node (arg `node`, default `bunny_volume`) |
 | `forest_controls`, `sea_controls`, `sky_controls` | a `forest_trees` / `wave_sea` / `cloud_sky` node (arg `keys`, below) |
@@ -8129,6 +8137,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
 | `http_cache` | the app's HTTP cache (§10.3): what it holds of its budget, its hits, misses, revalidations and evictions, the budget and the largest entry in MiB, how long a reply that says nothing stays fresh, on / off, and Clear (the bare action `http_cache.clear`). It binds app-root keys (`/sys.net.http_cache.*`), so it shows the same cache in any document; arigl puts it in every one (*Settings > Network cache...*) |
+| `rcsb` (`mol/`) | no node: the Protein Data Bank at the RCSB (rcsb.org). Type a PDB ID or words and Search: an ID is looked up, words are a full-text search kept to the entries with a PDB-format file, a page at a time (ID, title, method, resolution, atoms, year), from RCSB's Search API and its data service's GraphQL, both with `Access-Control-Allow-Origin: *`, so a browser page reaches them too. Open, or a double-click, opens the selected entry's `.pdb`: it writes `{job}.open.*` and `open.n`, and with arg `data` loads it into that dataset (`data-load`). Args `job` (default `rcsb`, its keys), `data` (default `""`, none), `title` and `id`; `{job}.urls.*` point it at another server. The host must allow `https://search.rcsb.org`, `https://data.rcsb.org` and `https://files.rcsb.org` (§10.3); with the network off the window says so. `mol_rcsb_test` runs it against a local stand-in for the three services |
 
 Each window component also takes `title` and `id` args, and every arg has a default, so a bare
 `include:` works. A document with two nodes of a kind includes the panel twice, each with its

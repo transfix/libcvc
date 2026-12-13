@@ -13,8 +13,8 @@ transfix/TexMol; libcvc keeps the pieces arirov needed (transfix/libcvc#1755). P
 `arigl` a `test` for its tool runs and mesh_lab and fe_lab a dataset source. V2 (#1757) and V3
 (#1759) have merged. V4, the HLS surface, is built in #1816: one port for VolumeRover's Tools ›
 HLS Surface and TexMol's T2 HLevelSet, which V5 can start on. **AM1 has started** (§6.3): arimol
-v1 is in review in transfix/TexMol#8, with the one libcvc piece it needed beyond arirov's,
-`mol/surface`; its HLS window waits for V4 (#1816).
+v1 has merged in transfix/TexMol#8, with the libcvc pieces it needed beyond arirov's,
+`mol/surface` and `mol/rcsb` (PDB search); its HLS window comes next, on V4's port (#1816).
 
 **Asked for (Joe, 2026-11-27):** "surely we arent done with the porting. we need whatever is left
 in volrover and texmol that we havent ported, then we need new versions of both volrover and texmol
@@ -739,7 +739,7 @@ build (cyconv §2.5). arimol's parity list is what TexMol computes and shows, no
 | Volumes (`.rawiv`, `.mrc`, `.dx`) | `volume/` | Built, `.dx` is T6 |
 | Lighting, viewing parameters, image and movie save | `stage_lighting`, `viewer_settings`, "Save image" and "Save video" (#1533) | Built |
 | F2Dock (the six dialogs) | aridock's documents, mounted (cyconv D8) | F3, F4 |
-| Download PDB | A fetch into the app's data through the shell's network policy | SH11 |
+| Download PDB | `mol/rcsb`: search the RCSB PDB and open an entry into the app's data, through the host's network allowlist | Built for AM1; PDB-format entries only until libcvc reads mmCIF |
 | GB and PB energy | — | Only if rewritten (TexMol plan §2.3) |
 | NURBS | — | Left behind with TexMol's renderers |
 

@@ -14,6 +14,7 @@
 // Widget tree from a .ari document; the state-tree layout, expressions, and the
 // full widget vocabulary follow the roadmap (docs/roadmap/CVCGL-UI-DSL-ROADMAP.md).
 
+#include <cstdint>
 #include <cvc/ariadne/app_icons.h>   // MenuIcons: a menu item's icon set (ARIADNE_SHELL.md 4.9)
 #include <cvc/ariadne/color_value.h> // ItemColor: a widget's colour (§5.26)
 #include <cvc/ariadne/value.h>       // Widget::props for a Kind::Custom widget
@@ -381,6 +382,10 @@ using StateSeeds = std::vector<std::pair<std::string, std::string>>;
 // a repeat: each frame, and freed, on a small stack).
 struct WidgetNode {
   Kind kind = Kind::Group;
+  // Document coverage (doc_coverage.h): the element of the document this widget was parsed from,
+  // an index into the app's document table; 0 with coverage off. An include:'s widget has its
+  // unit's. A repeat: copy carries it.
+  std::uint32_t origin = 0;
 
   std::string id;    // stable widget id suffix; defaults to `label`
   std::string label; // display text / window title / menu name
