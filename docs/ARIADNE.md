@@ -5954,7 +5954,8 @@ draws, with `volren.continuous`), never while it is hidden, and no more often th
 view with `refresh_hz` raycasts at most that many times a second. Each view that shows the node
 costs a raycast of its own at its raster: a 360 x 270 view at the default scale of 0.5 casts
 180 x 135 rays each time, beside the main view's. The jobs share the node's raycaster and take turns
-on its worker thread, so views add latency rather than threads; on CUDA they share the device and
+on its worker thread (or, with no threads, in a slice of each frame), so views add latency rather
+than threads; on CUDA they share the device and
 the volume uploaded to it once, and a volume's shadow maps are built once for all of them. A view
 draws the scene without the volume until its first raycast lands. A restyled view's raycast takes
 the node's settings with its look applied to each volume's transfer function (the view's own

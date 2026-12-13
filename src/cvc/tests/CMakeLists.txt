@@ -413,6 +413,7 @@ add_executable(volren_camera_test volren_camera_test.cpp)
 add_executable(volren_tf_test volren_tf_test.cpp)
 add_executable(volren_kernels_test volren_kernels_test.cpp)
 add_executable(volren_render_test volren_render_test.cpp)
+add_executable(volren_pass_test volren_pass_test.cpp)
 add_executable(volren_state_test volren_state_test.cpp)
 add_executable(volren_cuda_test volren_cuda_test.cpp)
 add_executable(volslice_test volslice_test.cpp)
@@ -831,6 +832,7 @@ set(TEST_TARGETS
   volren_tf_test
   volren_kernels_test
   volren_render_test
+  volren_pass_test
   volren_state_test
   volren_cuda_test
   volslice_test
@@ -1558,6 +1560,13 @@ target_link_libraries(volren_render_test
     GTest::gtest_main
 )
 target_compile_features(volren_render_test PRIVATE cxx_std_17)
+
+target_link_libraries(volren_pass_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 
 target_link_libraries(volren_state_test
   PRIVATE
@@ -3801,6 +3810,7 @@ cvc_discover_tests(volren_camera_test)
 cvc_discover_tests(volren_tf_test)
 cvc_discover_tests(volren_kernels_test)
 cvc_discover_tests(volren_render_test)
+cvc_discover_tests(volren_pass_test)
 cvc_discover_tests(volren_state_test)
 cvc_discover_tests(volren_cuda_test)
 cvc_discover_tests(volslice_test)

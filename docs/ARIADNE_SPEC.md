@@ -1483,6 +1483,11 @@ left out. `volren:` sets the raycast:
 - `shaded` (default `true`) and `unshaded` (default `false`) turn its two passes on;
   `distance_field`, `steps` (512), `ambient` (0) and `resolution_scale` (0.5) tune it; `backend`
   is `cpu` (the default), `cuda` or `automatic`.
+- The raycast is marched a few pixels at a time: on the node's worker thread, or, where there are
+  no threads (single-threaded wasm), for about `<node>.volren.slice_ms` (10) of each frame, so it
+  never holds a frame up. A slow one shows a coarse preview first and fills in over it
+  (`<node>.volren.preview`: 0 picks the factor, 1 never previews). Its progress is the job keys
+  under `<node>.raycast` (`busy`, `progress`, `phase`, `status`), for a `progress:` widget.
 - `lights:` are the raycaster's own lights, each a `color` and a `direction` toward the light,
   apart from the scene's `lights:`.
 - `isosurfaces:` are surfaces at data values, each with `opacity` (1), `color` (`[1, 1, 1]`) and
