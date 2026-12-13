@@ -181,6 +181,7 @@ message MediaFrame {
   bytes payload = 8;         // one whole frame's bytes
   uint32 sample_rate = 9;    // audio: samples/sec (0 for video)
   uint32 channels = 10;      // audio: channel count (0 for video)
+  uint32 layer = 11;         // the encoding: 0 the full one, 1 a reduced one (ARIADNE_CALLS.md §4.4)
 }
 
 // A room step's avatar poses for ONE viewer: the conference relay's per-connection send of the

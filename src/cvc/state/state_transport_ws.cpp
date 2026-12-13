@@ -1551,6 +1551,7 @@ void state_transport_ws::deliver_inbound(connection *c, const void *data, std::s
       out.pts_seconds = mf.pts_seconds();
       out.sample_rate = mf.sample_rate();
       out.channels = mf.channels();
+      out.layer = mf.layer();
       const std::string &p = mf.payload();
       out.payload.assign(p.begin(), p.end());
       _media_sink(out, /*src_conn=*/c);
@@ -1736,6 +1737,7 @@ std::size_t state_transport_ws::write_media(const media_frame &m, const void *ex
     mf->set_pts_seconds(src.pts_seconds);
     mf->set_sample_rate(src.sample_rate);
     mf->set_channels(src.channels);
+    mf->set_layer(src.layer);
     mf->set_payload(src.payload.data(), static_cast<int>(src.payload.size()));
   };
   pb::Frame frame;
