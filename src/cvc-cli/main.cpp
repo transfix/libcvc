@@ -93,6 +93,8 @@
 #include <cvc/utility/algorithm.h>
 #include <cvc/utility/utility.h>
 #include <cvc/volume/dicom.h>
+#include <cvc/volume/hls_surface.h>
+#include <cvc/volume/hls_surface_params.h>
 #include <cvc/volume/mat_file.h>
 #include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
@@ -115,6 +117,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -946,6 +949,96 @@ static int cmd_cocone(cvc::app &app, int argc, char **argv) {
 }
 
 // ---------------------------------------------------------------------------
+// cvc hls: cvc::hls_surface (cvc/volume/hls_surface.h), the HLevelSet port
+// ---------------------------------------------------------------------------
+
+// VolumeRover2's HLS Surface had a dialog, TexMol's T2 a menu item and MMHLS a command line of its
+// own (its multi-domain scheme, here --scheme multi_domain), so there are no legacy flags to take.
+// A molecule's file, read with the read flags (defined with the molecule commands below).
+static cvc::mol::molecule read_molecule_arg(cvc::app &app, const po::variables_map &vm,
+                                            const char *cmd);
+
+static int cmd_hls(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc hls - a higher-order level set's field through a point cloud or a molecule's atoms "
+      "(cvc::hls_surface; the HLevelSet port, VolumeRover2's Tools > HLS Surface and TexMol's "
+      "T2)\n\n"
+      "Writes the level-set function as a volume, larger outside; its isosurface at the printed "
+      "isovalue is the surface (cvc iso OUTPUT surface.off --isovalue X draws it). Points: the "
+      "Xu-Li method, --edge-length their spacing; atoms: each atom's Gaussian at its radius, "
+      "TexMol's SES, --dim the grid's size. --source auto reads a molecule file (PDB, PQR, XYZR) "
+      "as atoms and anything else, a .pts included, as points.\n\n"
+      "Examples:\n"
+      "  cvc hls scan.off scan_hls.rawiv --iterations 2 --edge-length 0.8 --max-dim 64\n"
+      "  cvc hls 1grl.pdb 1grl_hls.rawiv --dim 64 --iterations 2\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input geometry (its points) or molecule (its atoms)")(
+      "output,o", po::value<std::string>()->required(),
+      "output volume")("source", po::value<std::string>()->default_value("auto"),
+                       "auto, points or atoms: how the input is read")(
+      "seconds", po::value<double>()->default_value(0.0),
+      "report progress every this many seconds (0: never)");
+  cvc::add_param_options<cvc::hls_surface_params>(desc);
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::hls_surface_params> pr =
+      cvc::params_from_options<cvc::hls_surface_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc hls: " + pr.message());
+
+  const std::string input = vm["input"].as<std::string>();
+  const std::string output = vm["output"].as<std::string>();
+  std::string source = vm["source"].as<std::string>();
+  if (source == "auto") {
+    std::string ext = std::filesystem::path(input).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return char(std::tolower(c)); });
+    const std::vector<std::string> mol_exts = cvc::mol::molecule_read_extensions(app);
+    const bool molecule =
+        ext != ".pts" && std::find(mol_exts.begin(), mol_exts.end(), ext) != mol_exts.end();
+    source = molecule ? "atoms" : "points";
+  }
+  if (source != "points" && source != "atoms")
+    throw std::runtime_error("cvc hls: --source is auto, points or atoms, not '" + source + "'");
+
+  // The stepper, so a long run can report its progress.
+  std::unique_ptr<cvc::hls_surface_stepper> stepper;
+  if (source == "atoms") {
+    stepper = std::make_unique<cvc::hls_surface_stepper>(app, read_molecule_arg(app, vm, "hls"),
+                                                         pr.value);
+  } else {
+    cvc::geometry in(app, input);
+    if (in.num_points() == 0)
+      throw std::runtime_error("cvc hls: " + input + " has no points");
+    stepper = std::make_unique<cvc::hls_surface_stepper>(app, in, pr.value);
+  }
+  const double every = vm["seconds"].as<double>();
+  auto last = std::chrono::steady_clock::now();
+  while (!stepper->step(4096)) {
+    if (every > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= every) {
+      std::cerr << "cvc hls: " << stepper->status() << "\n";
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  cvc::hls_surface_result r = stepper->take();
+  r.field.write(output);
+  std::cout << "Wrote a " << r.field.XDim() << "x" << r.field.YDim() << "x" << r.field.ZDim()
+            << " level-set field of " << r.inputs << " " << cvc::to_string(r.source) << " ("
+            << r.iterations << " iterations) to " << output << "; its surface is at isovalue "
+            << std::setprecision(9) << r.isovalue << "\n";
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
 // cvc pockets: cvc::pocket_tunnel (cvc/geometry/pocket_tunnel.h), the PocketTunnel port
 // ---------------------------------------------------------------------------
 
@@ -1539,12 +1632,13 @@ static std::string degrees(double radians) {
 
 static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
-      "cvc mol-info - what a molecule file holds (PDB, PQR, XYZR, PTS)\n\n"
+      "cvc mol-info - what a molecule file holds (PDB, mmCIF, PQR, XYZR, PTS)\n\n"
       "Prints the entry, its atoms, models, chains, residues and secondary structures, and its "
       "bounds. --tree prints TexMol's PDBParser group tree (cvc::mol::build_group_tree); "
       "--torsions each residue's torsion angles in degrees (cvc::mol::torsions).\n\n"
       "Example:\n"
-      "  cvc mol-info 1grl.pdb --torsions\n");
+      "  cvc mol-info 1grl.pdb --torsions\n"
+      "  cvc mol-info 9dyz.cif\n");
   desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
                                             "input molecule")(
       "tree", po::bool_switch(), "print the group tree")("torsions", po::bool_switch(),
@@ -1563,7 +1657,7 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
   std::size_t residues = 0, hetero = 0, helices = 0, sheets = 0, turns = 0;
   const cvc::mol::atom *last = nullptr;
   for (const cvc::mol::atom &a : m.atoms) {
-    if (!last || last->model != a.model || last->chain != a.chain ||
+    if (!last || last->model != a.model || !cvc::mol::same_chain(*last, a) ||
         last->residue_seq != a.residue_seq || last->insertion != a.insertion)
       ++residues;
     last = &a;
@@ -1574,10 +1668,14 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
     sheets += s.type == cvc::mol::secondary_structure::kind::sheet ? 1 : 0;
     turns += s.type == cvc::mol::secondary_structure::kind::turn ? 1 : 0;
   }
+  // Each chain once, in file order, by its whole name (mmCIF's can be longer than `chain`).
   std::string chains;
-  for (char c : cvc::mol::chain_ids(m))
-    chains += chains.empty() ? std::string(1, c == ' ' ? '_' : c)
-                             : std::string(" ") + (c == ' ' ? '_' : c);
+  std::set<std::string> seen;
+  for (const cvc::mol::atom &a : m.atoms) {
+    const std::string c = cvc::mol::chain_label(a.chain, a.chain_name);
+    if (seen.insert(c).second)
+      chains += (chains.empty() ? "" : " ") + c;
+  }
   const std::array<double, 6> b = m.bounds();
   std::cout << "entry:      " << (m.id.empty() ? "-" : m.id) << "\n";
   if (!m.title.empty())
@@ -1598,7 +1696,7 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
       const char *kind = r.type == cvc::mol::residue_torsions::kind::amino_acid   ? "amino_acid"
                          : r.type == cvc::mol::residue_torsions::kind::nucleotide ? "nucleotide"
                                                                                   : "other";
-      std::cout << (r.chain == ' ' ? '_' : r.chain) << " " << r.residue_seq
+      std::cout << cvc::mol::chain_label(r.chain, r.chain_name) << " " << r.residue_seq
                 << (r.insertion == ' ' ? std::string() : std::string(1, r.insertion)) << " "
                 << (r.residue.empty() ? "-" : r.residue) << " " << kind << " ";
       if (r.type == cvc::mol::residue_torsions::kind::nucleotide)
@@ -1616,11 +1714,12 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
 static int cmd_mol_convert(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
       "cvc mol-convert - write a molecule in another format (PDB, PQR, XYZR, PTS), by the "
-      "output's extension\n\n"
+      "output's extension; it reads mmCIF too\n\n"
       "The read flags choose what is read (a model, hetero atoms, water, hydrogens) and the "
       "radii a PDB file lacks (from TexMol's residue-atom table).\n\n"
       "Example:\n"
-      "  cvc mol-convert 1grl.pdb 1grl.xyzr --hydrogens 0\n");
+      "  cvc mol-convert 1grl.pdb 1grl.xyzr --hydrogens 0\n"
+      "  cvc mol-convert 9dyz.cif 9dyz.pdb\n");
   desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
                                             "input molecule")(
       "output,o", po::value<std::string>()->required(), "output molecule");
@@ -5424,6 +5523,7 @@ static const command_entry commands[] = {
 #endif
   {"tile",           "Geometry",        "surfaces between a contour stack's slices",      cmd_tile},
   {"cocone",         "Geometry",        "watertight surface through a point cloud",       cmd_cocone},
+  {"hls",            "Geometry",        "level-set field through points or a molecule's atoms", cmd_hls},
   {"pockets",        "Geometry",        "pockets, tunnels and voids of a surface",        cmd_pockets},
   {"curate",         "Geometry",        "fill a surface's small pockets and tunnels",     cmd_curate},
   {"supersecondary", "Geometry",        "a shape's inside split into segments",            cmd_supersecondary},

@@ -1,0 +1,2 @@
+# Goldens are compared byte for byte: never convert the binary ones.
+*.f32 -text

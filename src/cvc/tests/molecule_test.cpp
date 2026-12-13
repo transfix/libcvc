@@ -371,7 +371,8 @@ TEST(Mol1grl, AGroElSubunit) {
 TEST(MolFiles, ReadsByExtension) {
   cvc::app app;
   const std::vector<std::string> ext = mol::molecule_read_extensions(app);
-  EXPECT_EQ(ext, (std::vector<std::string>{".ent", ".pdb", ".pdb1", ".pqr", ".pts", ".xyzr"}));
+  EXPECT_EQ(ext, (std::vector<std::string>{".cif", ".ent", ".mmcif", ".pdb", ".pdb1", ".pqr",
+                                           ".pts", ".xyzr"}));
   const fs::path d = temp_dir();
   write(d / "a.PQR", "ATOM 1 CA ALA 1 1 2 3 0.5 1.7\n");
   write(d / "a.xyzr", "1 2 3 1.5\n4 5 6 1.5\n");
@@ -417,8 +418,8 @@ TEST(MolFiles, EachAppHasItsOwnHandlers) {
   cvc::app a, b;
   ASSERT_TRUE(
       mol::molecule_handlers(a).insert(boost::shared_ptr<mol::molecule_file_io>(new mol2_stub)));
-  EXPECT_EQ(mol::molecule_read_extensions(a).size(), 7u);
-  EXPECT_EQ(mol::molecule_read_extensions(b).size(), 6u);
+  EXPECT_EQ(mol::molecule_read_extensions(a).size(), 9u);
+  EXPECT_EQ(mol::molecule_read_extensions(b).size(), 8u);
   const fs::path d = temp_dir();
   write(d / "x.mol2", "");
   EXPECT_EQ(mol::read_molecule(a, (d / "x.mol2").string()).atoms.size(), 1u);

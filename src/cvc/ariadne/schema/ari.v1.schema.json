@@ -1060,6 +1060,10 @@
         "log_y": {"anyOf": [{"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}]},
         "legend": {"enum": ["top", "right", "none"]},
         "x_label": {"$ref": "#/$defs/scalar"},
+        "x_time": {
+          "anyOf": [{"enum": ["utc", "local", "none"]}, {"$ref": "#/$defs/flag"}, {"$ref": "#/$defs/string"}],
+          "description": "x is Unix seconds, shown as times in UTC or the local zone; or a key or expression read each frame."
+        },
         "cursor": {"$ref": "#/$defs/string"},
         "pick": {"$ref": "#/$defs/string"},
         "height": {"type": "number", "exclusiveMinimum": 0},

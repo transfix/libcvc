@@ -629,6 +629,7 @@ document can check for it with `(has? "chart")`. The series come from a plot sub
   log_y: true                  # or a state path / computed expression read each frame
   legend: top                  # top | right | none
   x_label: step
+  x_time: utc                  # optional: x is Unix seconds, shown as times (utc | local)
   cursor: play.t               # a vertical play-head at this x
   pick: play.seek              # a click writes the nearest x here, then on: runs
   on: seek
@@ -647,6 +648,27 @@ document can check for it with `(has? "chart")`. The series come from a plot sub
   is drawn muted rather than cycling.
 - **`log_y`**: a y <= 0 is dropped (a gap), and so is a band point whose `hi` is <= 0; a band `lo`
   <= 0 reaches the axis' bottom. The ticks are whole decades when the curves span one or more.
+- **`x_time`** makes the x axis time: every x (the series', the markers', the cursor's and a
+  pick's) is Unix seconds, shown in `utc` or the `local` zone. It is also a flag (`true` is
+  `utc`), `none`, or a state path or computed expression read each frame whose value says which.
+  Without it x is plain numbers, as before. The ticks fall on a nice step for the span (1, 5, 10,
+  15 or 30 seconds or minutes; 1, 2, 3, 6 or 12 hours; a day; a week, from Monday; 1, 2, 3 or 6
+  months; years) in the axis' zone. Under a day a tick reads `14:30` (`14:30:15` under a minute)
+  and one at midnight its date (`Dec 08`); daily ticks read `Mon 08` over ten days or less, else
+  `Dec 08`; a month `Dec 2026`, a year `2026`. Names are English whatever the locale. Hovering reads
+  out the time under the pointer (`Dec 08 14:32 UTC`), and a terminal's heading prints the range:
+
+```text
+Requests a second (14:00..15:00 UTC)
+all: [_               =              #] 3 (1..3)
+cursor: Dec 08 14:45 UTC
+```
+
+  A range within one day is two times; over two days or less, dates and times
+  (`Dec 07 15:00..Dec 08 15:00 UTC`); beyond, dates (`Nov 09..Dec 08 UTC`), with the years over
+  180 days. The heading leaves `x_label` out (the times name the axis); ImGui still draws it under
+  the axis. The local zone is named by its abbreviation (`CST`), or its offset (`UTC+05:30`)
+  where the system has none.
 - **Markers** (`<bind>.m.<j>`): an x, a label and a kind, `best`, `elbow`, `plateau` or `note`
   (the default; another kind warns). Each is a vertical rule (solid for best, dashed for elbow,
   dotted for the others) with its label at the top.
@@ -656,7 +678,7 @@ document can check for it with `(has? "chart")`. The series come from a plot sub
   the pointer, with its band. The canvas is the widget's item, so `tooltip:` and `on_click:` attach
   to it.
 - **A terminal** (FTXUI, tvision; any backend without a chart of its own) prints a heading with the
-  x range, one 32-column sparkline for each series on the shared axes (a space where a column has
+  x range (the time range on a time axis), one 32-column sparkline for each series on the shared axes (a space where a column has
   no finite value), its newest value and its range, then a line for each marker and the cursor:
 
 ```text
@@ -3479,7 +3501,7 @@ down), centres it in x and y, sits it on z = 0 and scales its largest extent to 
 | `request` | `smooth`, `decimate`, `repair`, `orient`, `curvature`, `reset`, `load`, `reload`, `skeleton`, `pocket_tunnel`, `secondary_structures`, `curation`, `super_secondary`, `stop` (§5.5); several separated by spaces run in order, as in `load smooth` or `decimate skeleton` | — |
 | `busy`, `status`, `stats.vertices`, `stats.faces` | published | — |
 | `stats.work_ms` | published: the wall time of the last run of commands, from the first to idle | — |
-| `source.file` | the mesh `load` reads: a path or URI, a relative path resolved against the document's directory (`stanford.bunny` is built in). A molecule file (`.pdb`, `.ent`, `.pqr`, `.xyzr`; `cvc::mol`) is read as atoms, and its surface is the isosurface of its blur map, as the next row says | `source: { file }` |
+| `source.file` | the mesh `load` reads: a path or URI, a relative path resolved against the document's directory (`stanford.bunny` is built in). A molecule file (`.pdb`, `.ent`, `.cif`, `.mmcif`, `.pqr`, `.xyzr`; `cvc::mol`) is read as atoms, and its surface is the isosurface of its blur map, as the next row says | `source: { file }` |
 | `source.blobbiness`, `source.resolution`, `source.isovalue`, `source.hydrogens` | a molecule file's surface: its atoms blurred (`cvc::mol::blur`, TexMol's GOABlur: each atom adds exp(B (r²/R² − 1)), B the blobbiness, negative) on a grid of this spacing in Å, then the isosurface at `isovalue`; hydrogens left out unless `source.hydrogens`. The defaults (−2.3442, 1, 1) are TexMol's, a surface near the atoms' van der Waals spheres; a blobbiness nearer 0 and a higher isovalue give a low-resolution map's surface, where a helix reads as a rod (the skeleton lab uses −0.2, 2 Å, 10) | `blobbiness`, `resolution`, `isovalue`, `hydrogens` |
 | `source.up`, `source.flip`, `source.height` | the `fit:` `load` applies: up axis `x`/`y`/`z`, upside down, height (0 = no fit) | `fit:` |
 | `smooth.method` | `cotan` (implicit) / `uniform` / `taubin` | `smooth_method` |
@@ -3976,7 +3998,7 @@ and the `contour_tiler` golden).
 
 ```yaml
 data:
-  grl: ../data/molecules/1grl.pdb    # decoded as: molecule (the default for .pdb, .pqr, .xyzr)
+  grl: ../data/molecules/1grl.pdb    # decoded as: molecule (the default for a molecule file)
 scene:
   nodes:
     - node: protein
@@ -4016,8 +4038,8 @@ scene:
 - **Programs** ([`molecule_intrinsics.h`](../inc/cvc/mol/molecule_intrinsics.h), installed by
   `register_cvcgl_extensions`): `(mol.info m)` a dict of what the molecule holds (`id`, `title`,
   `atoms`, `models`, `chains`, `residues`, `helices`, `sheets`, `turns`, `hetero`, `bounds`);
-  `(mol.torsions m)` a dict a residue (`chain`, `seq`, `insertion`, `residue`, `kind`, and its
-  angles in radians, nil where undefined); `(mol.blur m [params])` its density, a volume to
+  `(mol.torsions m)` a dict a residue (`chain`, an mmCIF chain's whole name; `seq`, `insertion`,
+  `residue`, `kind`, and its angles in radians, nil where undefined); `(mol.blur m [params])` its density, a volume to
   `data-put` (`function`: `electron_density`, `atom_hydrophobicity`, `residue_hydrophobicity` or
   `charge`; `box`); `(mol.colored-blur m params)` the density with `red`, `green` and `blue`
   volumes, each point the colour of the atom giving it the most (`color_by`: a colour scheme);
@@ -4043,7 +4065,16 @@ scene:
   (`spheres`, `sticks`, `cartoon`) and its counts. `mol.skin`'s and `mol.populate`'s points are
   what `mol.f2d` takes. All but `mol.info` and `mol.f2d` are jobs with
   the `-async` and `-start` forms. `m` is a data object or the state path of one:
-  `data.grl.molecule`, or a molecule node's `molecule`.
+  `data.grl.molecule`, or a molecule node's `molecule`. `(mol.hls m [params])`, installed with
+  `hls.surface` ([`hls_surface_intrinsics.h`](../inc/cvc/volume/hls_surface_intrinsics.h)), is
+  TexMol's HLS molecular surface (its T2; `cvc::hls_surface`, the HLevelSet port): a dict of
+  `volume` (the level-set function, larger outside), `isovalue` (-1.4, where the surface is),
+  `source` (`atoms`), `inputs`, `iterations`, `dims` and the function's `min`, `max`, `offset`,
+  `band` and `time` (`dim`, the grid's size, and `iterations`, `weight`;
+  [PORT_PARAMETERS.md](PORT_PARAMETERS.md)). `(hls.surface in [params])` takes a molecule the same
+  way, or a geometry (only its points are read: VolumeRover2's HLS Surface, Xu and Li's method;
+  `edge_length`, `max_dim`, and the `multi_domain` scheme's `box` and `dims`), whose `isovalue`
+  each run finds in [0, 1].
 
 The `molecule` golden draws 1GRL's cartoon in the main view and its ball-and-stick in a viewport,
 from one copy of the molecule.
@@ -5514,7 +5545,7 @@ for an archive or a directory, and otherwise one picked by the file's extension:
 | `point_classes` | `classes`: a `cvc::point_classes` from a `.vgr` (VolumeGridRover's point classes; the default for `.vgr`), its point count as the value |
 | `volume_grid_session` | `session`: a `cvc::volume_grid_session` from a session's JSON (`as:` names it: `.json` alone is `json`) |
 | `contours` | `contours`: a `cvc::contour_stack` from any contour format the app reads (the default for `.ser`, `.contour` and `.cvcc`), its polygon count as the value; a Reconstruct series' section files come from its archive or the page's preload |
-| `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pdb1`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read (TexMol's `.pts` too), with the readers' defaults; its atom count as the value. A file with no atoms fails the load |
+| `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read (TexMol's `.pts` too), with the readers' defaults; its atom count as the value. A `.cif` or `.mmcif` is PDBx/mmCIF, the only format of the PDB's largest entries: its first data block's `_atom_site` by the author's names and numbers, as a PDB file gives them, the helices and strands of `_struct_conf` and `_struct_sheet_range`, and an author chain longer than one character by its whole name (`chain_name`) beside a one-character stand-in. A file with no atoms fails the load |
 | `f2d` | `f2d`: a `cvc::mol::f2d_molecule` ([`f2d_io.h`](../inc/cvc/mol/f2d_io.h)), F2Dock's input records and their kinds, from a `.f2d` (the default for it) or any format the app's F2D handlers read; its record count as the value. A file with no records fails the load |
 | `f2d_points` | `points`: a `cvc::mol::f2d_points` from TexMol's points file (SkinGenerator's `.xyz`; `as:` names it, since `.xyz` alone is `bytes`), its point count as the value |
 
@@ -5545,7 +5576,7 @@ when it registers their schema (§14.5).
 | `point_classes` | `cvc::point_classes` as a `.vgr` |
 | `volume_grid_session` | a `cvc::volume_grid_session` as its JSON |
 | `contours` | a `cvc::contour_stack` in a one-file format, by FILE's extension: `.cvcc`, `.contour` or `.pcd` (a `.ser` or `.config` writes files beside it, and is refused) |
-| `molecule` | a `cvc::mol::molecule` by FILE's extension: `.pdb` (or `.ent`, `.pdb1`), `.pqr`, `.xyzr` or TexMol's `.pts` |
+| `molecule` | a `cvc::mol::molecule` by FILE's extension: `.pdb` (or `.ent`, `.pdb1`), `.pqr`, `.xyzr` or TexMol's `.pts` (mmCIF is read, not written) |
 | `f2d` | a `cvc::mol::f2d_molecule` as F2Dock's `.f2d`, as TexMol's F2DGenerator wrote it |
 | `f2d_points` | a `cvc::mol::f2d_points` as TexMol's points file |
 
@@ -8017,7 +8048,7 @@ document imports one by its path there: `cvc://components/<collection>/<file>.ar
 
 | collection | holds |
 |---|---|
-| `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function`, `volume_filters` |
+| `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function`, `volume_filters`, `hls_surface` |
 | `mesh/` | `mesh_tools`, `fe_controls`, `contour_tiler`, `tight_cocone` |
 | `mol/` | `molecule_view`, `surface`, `rcsb` (arimol's windows; TexMol's later phases add theirs) |
 | `dev/` | `processes`, `py_console`, `state_inspector`, `exec_console` |
@@ -8087,6 +8118,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) (`volume/`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
 | `volume_filters` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) and VolumeRover2's four filters on it as a `volume.filter-start` job (§5.17): bilateral, contrast enhancement, anisotropic diffusion and GDTV, each with only its own parameters shown (`volume_filter_params`' keys under arg `keys`, default `volume_filters`), Run, Stop, Apply (the result put back with `data-put`, so every view of the dataset redraws), Original (`data-reload`), and a progress bar naming the filter's pass. Its functions come with the import: call `(volume-filters-step KEYS DATA)` from `on_tick` to apply each result once its job ends (`KEYS.apply`, the *Apply when done* box). Demo: `volume_filters.ari` |
 | `material_classes` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) classified into materials by V11b's EM fit ([MATERIAL_CLASSES.md](MATERIAL_CLASSES.md)) as a `volume.materials-start` job, with PP1's generated panel over the parameters at `<job>.params.*` (arg `job`, default `material_classes`), Run, Stop, Defaults and each class's role, mean and share. Call `(material-classes-step JOB RESULT)` from `on_tick`: once a run is done it puts the labels in the dataset RESULT (arg `result`, default `volume`) as the outputs `labels` (each voxel's class) and `roles` (its role index, 0 air .. 6 bone, when the values look like HU). arirov includes it |
+| `hls_surface` (`volume/`) | no node: a point set or a molecule the app holds (args `source`, default `points`, and `item`, default `geometry`; `molecule` for a molecule's atoms), and its higher-order level set surface as a volume ([`hls_surface.h`](../inc/cvc/volume/hls_surface.h), the HLevelSet port: VolumeRover2's HLS Surface for points, TexMol's HLS molecular surface for atoms). Run starts `hls.surface-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `hls_surface`), shown in PP1's generated panel ([PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(hls-surface-step JOB RESULT)` from `on_tick`: once a run is done it puts the level-set function, a new volume, in the dataset RESULT (arg `result`, default the source) as the output `hls`, beside the input, and the isovalue, the source, the counts, the grid's size and the function's range under `<job>.info.*`. A volren with `source: { data: RESULT, item: hls }` and an isosurface draws the surface; `(hls-surface-show JOB NODE)`, also from `on_tick`, moves that volren's first isosurface to each run's level (-1.4 for atoms, found in [0, 1] for points) through its transfer function, once the renderer has seeded it. An application opens the window from its Tools menu as a dialog, as VolumeRover2 did (the component's header shows how arirov includes its tools). Demo: `hls_surface.ari` (a scanned head's points and 1GRL's atoms at once, each in its dialog) |
 | `chat`, `chat_panel` | a room's chat and direct messages through the chat verbs (args `id`, `title`, `room`); its functions come with the import: call `(chat-ui-step ID ROOM)` from `on_tick` (§5.16) |
 | `shell` | not a unit but a document of its own: the Ariadne shell, which runs a catalog of documents as applications on demand (§6.8). `ari run cvc://components/shell.ari --catalog shell_apps.json [--open SLUG,...]` |
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |

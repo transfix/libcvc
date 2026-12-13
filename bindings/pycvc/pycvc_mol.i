@@ -1,7 +1,7 @@
 // pycvc_mol.i — molecules (inc/cvc/mol/): the TexMol ports' cvc::mol, read and written, viewed,
 // grouped, measured and blurred, with their parameter tables so each takes keywords:
 //
-//   m = pycvc.read_molecule(app, "1grl.pdb")                # or hydrogens=False, model=0, ...
+//   m = pycvc.read_molecule(app, "1grl.pdb")                # or .cif; hydrogens=False, model=0
 //   len(m.atoms), m.atoms[0].name, m.structures[0].type, m.bounds()
 //   pycvc.write_molecule(app, m, "1grl.xyzr")               # .pdb .ent .pdb1 .pqr .xyzr .pts
 //   v = pycvc.build_view(app, m, style="cartoon")           # the meshes cvcGL's molecule node draws
@@ -557,8 +557,8 @@ double dihedral(const std::vector<double> &a, const std::vector<double> &b,
 
 %pythoncode %{
 def read_molecule(app, path, params=None, **keywords):
-    """The molecule in a file (.pdb .ent .pdb1 .pqr .xyzr .pts): read_molecule(app, path,
-    model=0, hydrogens=False, radii="solvent_enlarged", ...) or with a molecule_read_params."""
+    """The molecule in a file (.pdb .ent .pdb1 .cif .mmcif .pqr .xyzr .pts): read_molecule(app,
+    path, model=0, hydrogens=False, radii="solvent_enlarged", ...) or a molecule_read_params."""
     return _read_molecule(app, path, _params_from(molecule_read_params, params, keywords,
                                                   "read_molecule"))
 

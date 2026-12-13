@@ -202,6 +202,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/geometry/contours.h
   ../../inc/cvc/geometry/contour_intrinsics.h
   ../../inc/cvc/mol/blur.h
+  ../../inc/cvc/mol/cif.h
   ../../inc/cvc/mol/groups.h
   ../../inc/cvc/mol/molecule.h
   ../../inc/cvc/mol/molecule_intrinsics.h
@@ -215,6 +216,9 @@ set(INCLUDE_FILES
   ../../inc/cvc/volume/segmentation_params.h
   ../../inc/cvc/volume/gradient_vector_diffusion.h
   ../../inc/cvc/volume/gradient_vector_diffusion_params.h
+  ../../inc/cvc/volume/hls_surface.h
+  ../../inc/cvc/volume/hls_surface_params.h
+  ../../inc/cvc/volume/hls_surface_intrinsics.h
   ../../inc/cvc/volume/seed_generators.h
   ../../inc/cvc/volume/seed_generators_params.h
   ../../inc/cvc/volume/segmentation_intrinsics.h
@@ -411,6 +415,7 @@ set(SOURCE_FILES
   geometry/contour_intrinsics.cpp
   utility/xml_lite.cpp
   mol/blur.cpp
+  mol/cif.cpp
   mol/f2d.cpp
   mol/f2d_io.cpp
   mol/groups.cpp
@@ -428,6 +433,10 @@ set(SOURCE_FILES
   volume/segmentation/seed_generators.cpp
   volume/segmentation/segmentation.cpp
   volume/gradient_vector_diffusion.cpp
+  volume/hls/hls_surface.cpp
+  volume/hls/points_kernels.cpp
+  volume/hls/ses_kernels.cpp
+  volume/hls/hls_surface_intrinsics.cpp
   volume/segmentation/segmentation_intrinsics.cpp
   volume/volume_filter.cpp
   volume/volume_filter_intrinsics.cpp
@@ -945,6 +954,20 @@ if(NOT MSVC)
                               PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 else()
   set_source_files_properties(${_cvc_filter_exact_sources}
+                              PROPERTIES COMPILE_OPTIONS "/fp:precise")
+endif()
+
+# The HLS surface (volume/hls/, docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md V4) keeps HLevelSet's
+# float expressions, and its flow tests float thresholds (the narrow band, the shell's distance):
+# a contracted multiply-add would move a voxel across one, so it is built without contraction, as
+# tools/volrover-goldens and tools/texmol-goldens build the legacy code.
+set(_cvc_hls_exact_sources volume/hls/hls_surface.cpp volume/hls/points_kernels.cpp
+                           volume/hls/ses_kernels.cpp)
+if(NOT MSVC)
+  set_source_files_properties(${_cvc_hls_exact_sources}
+                              PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+else()
+  set_source_files_properties(${_cvc_hls_exact_sources}
                               PROPERTIES COMPILE_OPTIONS "/fp:precise")
 endif()
 
@@ -1925,6 +1948,8 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/net/oidc.h ../../inc/cvc/net/loopback_re
 list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp ariadne/uri_state.cpp ariadne/uri_http.cpp ariadne/uri_http_cache.cpp ariadne/net_intrinsics.cpp ariadne/net_host.cpp ariadne/principal.cpp ariadne/sandbox.cpp ariadne/files.cpp ariadne/file_picker.cpp ariadne/dialogs.cpp ariadne/media_save.cpp ariadne/data.cpp ariadne/media.cpp ariadne/media_player.cpp ariadne/media_browser.cpp ariadne/stream_intrinsics.cpp ariadne/conference/room_intrinsics.cpp ariadne/conference/room_scene.cpp ariadne/conference/room_entities.cpp ariadne/conference/room_net.cpp ariadne/conference/room_aoi.cpp ariadne/conference/room_aoi_relay.cpp ariadne/conference/room_avatar.cpp ariadne/conference/avatar_panel.cpp ariadne/conference/room_pose_relay.cpp ariadne/conference/room_write_gate.cpp ariadne/conference/room_chat.cpp ariadne/conference/room_rungs.cpp ariadne/conference/voice_monitor.cpp ariadne/conference/room_media.cpp ariadne/conference/room_lane.cpp ariadne/conference/room_calls.cpp ariadne/conference/room_streams.cpp ariadne/conference/relay_session.cpp ariadne/conference/client_registry.cpp ariadne/conference/call_rooms.cpp ariadne/conference/relay_links.cpp ariadne/state_io.cpp ariadne/ftxui_backend.cpp ariadne/term_graphics.cpp ariadne/tvision_backend.cpp ariadne/app_runtime.cpp ariadne/scene_geometry.cpp ariadne/scene_repeat.cpp ariadne/scene_camera.cpp ariadne/scene_animation.cpp ariadne/scene_generated_world.cpp ariadne/world_model_packages.cpp ariadne/scene_world.cpp ariadne/scene_water.cpp ariadne/scene_boat.cpp ariadne/scene_wind.cpp ariadne/scene_weather.cpp ariadne/world_vehicles.cpp ariadne/scene_swarm.cpp ariadne/world_spawns.cpp ariadne/world_gym.cpp ariadne/world_trace.cpp ariadne/keys.cpp ariadne/controls.cpp ariadne/doc_args.cpp ariadne/host_cli.cpp ariadne/host_signals.cpp ariadne/host_warnings.cpp ariadne/host_test.cpp ariadne/requires.cpp ariadne/grants.cpp ariadne/rich_text.cpp ariadne/script_engine.cpp ariadne/host_info.cpp ariadne/avatar_sim.cpp ariadne/avatar_physics.cpp ariadne/humanoid_pose.cpp ariadne/holon.cpp ariadne/holon_sync.cpp ariadne/world_worker.cpp ariadne/world_pack.cpp ariadne/vehicle_kinematics.cpp ariadne/vehicle_dynamics.cpp ariadne/pose_stream.cpp ariadne/tf_editor_emit.cpp ariadne/chart_emit.cpp ariadne/heatmap_emit.cpp ariadne/settings_emit.cpp ariadne/table_emit.cpp ariadne/tree_emit.cpp)
 # A document set fetched from a URL, and a runtime's browser page loading one (arigl-web, ari).
 list(APPEND SOURCE_FILES ariadne/doc_fetch.cpp ariadne/web_document.cpp)
+# A chart's time x axis (x_time:): its ticks, readouts and ranges (chart_emit.cpp, chart_imgui.cpp).
+list(APPEND SOURCE_FILES ariadne/chart_time.cpp)
 # Documents from links, into the shell: link kinds, pins, the cache per principal and hash, .aria
 # archives and their signatures (docs/roadmap/ARIADNE_SHELL.md 4.12, SH13).
 list(APPEND SOURCE_FILES ariadne/doc_link.cpp ariadne/aria.cpp)

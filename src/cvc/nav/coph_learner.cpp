@@ -451,10 +451,12 @@ template <class T> T stage_risk(const coph_atlas &atlas, const coph_vec2_of<T> &
 
 // A context as an entry's: the update freezes the navigation context's reported geometry and
 // terrain anchors into every stage's entry context (MazeLearner.update, TerrainLearner.update).
+// The router's snap fallback, set at construction, is in every entry context too.
 coph_route_context entry_context(const coph_learner_state &s) {
   coph_route_context ctx;
   ctx.reported_geometry = s.reported_geometry;
   ctx.terrain_anchors = s.terrain_anchors;
+  ctx.route_snap_fallback = s.route_snap_fallback;
   return ctx;
 }
 
@@ -885,9 +887,35 @@ coph_route coph_maze_route(const coph_vec2 &q, const coph_vec2 &goal, const coph
     target = tn;
   // A fixed 0.1 m grid keeps the state derivatives away from grid switches (numpy.round: halves
   // to even, as nearbyint under the default rounding).
-  target = {std::nearbyint(target[0] / 0.1) * 0.1, std::nearbyint(target[1] / 0.1) * 0.1};
+  const coph_vec2 raw = target;
+  target = {std::nearbyint(raw[0] / 0.1) * 0.1, std::nearbyint(raw[1] / 0.1) * 0.1};
   out.nodes = ids;
-  if (!corridor_clear(q, target, net) || !obstacle_clear(q, target, obstacles)) {
+  const auto clear = [&](const coph_vec2 &p) {
+    return corridor_clear(q, p, net) && obstacle_clear(q, p, obstacles);
+  };
+  // GRL-SNAM's local change 11 (grl_snam/coph/VENDORED.md): beside a wall's end the snap can move
+  // a clear waypoint so that the line to it falls within the clearance, and the router finds no
+  // way on, the same at every step. With route_snap_fallback set (demo 2c's learners), the
+  // nearest clear corner of the waypoint's 0.1 m grid cell, then the waypoint itself, is taken.
+  if (ctx.route_snap_fallback && !clear(target)) {
+    const coph_vec2 corner{std::floor(raw[0] / 0.1) * 0.1, std::floor(raw[1] / 0.1) * 0.1};
+    std::array<coph_vec2, 5> candidates{{{corner[0] + 0.0, corner[1] + 0.0},
+                                         {corner[0] + 0.1, corner[1] + 0.0},
+                                         {corner[0] + 0.0, corner[1] + 0.1},
+                                         {corner[0] + 0.1, corner[1] + 0.1},
+                                         raw}};
+    // sorted(corners, key=norm(p - raw)): stable, so a tie keeps the corners' order.
+    std::stable_sort(
+        candidates.begin(), candidates.begin() + 4, [&](const coph_vec2 &a, const coph_vec2 &b) {
+          return norm2(a[0] - raw[0], a[1] - raw[1]) < norm2(b[0] - raw[0], b[1] - raw[1]);
+        });
+    for (const coph_vec2 &p : candidates)
+      if (clear(p)) {
+        target = p;
+        break;
+      }
+  }
+  if (!clear(target)) {
     out.target = q;
     out.no_route = true;
     out.changed = true;
