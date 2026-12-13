@@ -204,7 +204,8 @@ public:
                            const std::string &controller = "", int team = 0,
                            PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0,
                            const std::string &policy = "", const std::string &sha256 = "",
-                           unsigned long collision_group = 0, const std::string &plant = "") {
+                           unsigned long collision_group = 0, const std::string &plant = "",
+                           PyObject *color = nullptr) {
     const auto held = hold();
     why_.clear();
     cvc::ariadne::WorldVehicles *v = vehicles();
@@ -246,6 +247,23 @@ public:
       s.y = xyz[1];
       if (n == 3)
         s.yaw = xyz[2] * 3.14159265358979323846 / 180.0;
+    }
+    // Its look's primary colour (a box look's), (r, g, b) in [0, 1].
+    if (color && color != Py_None) {
+      PyObject *seq = PySequence_Fast(color, "pycvc.WorldEntities.spawn: color must be (r, g, b)");
+      if (!seq || PySequence_Fast_GET_SIZE(seq) != 3) {
+        Py_XDECREF(seq);
+        PyErr_Clear();
+        throw std::invalid_argument("pycvc.WorldEntities.spawn: color must be (r, g, b)");
+      }
+      for (Py_ssize_t i = 0; i < 3; ++i)
+        s.color[static_cast<std::size_t>(i)] =
+            static_cast<float>(PyFloat_AsDouble(PySequence_Fast_GET_ITEM(seq, i)));
+      Py_DECREF(seq);
+      if (PyErr_Occurred()) {
+        PyErr_Clear();
+        throw std::invalid_argument("pycvc.WorldEntities.spawn: color must hold numbers");
+      }
     }
     return cvc::ariadne::trace_spawn(*v, rec_, s, &why_);
   }
@@ -466,6 +484,16 @@ public:
     v->set_nav_keys(on, prefix);
     return true;
   }
+  // Each navigator reads <prefix>.nav now, as its next tick would, seeding the keys not set
+  // (WorldVehicles::pull_nav_keys). False without a world with vehicles.
+  bool pull_nav_keys() {
+    const auto held = hold();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    if (!v)
+      return false;
+    v->pull_nav_keys();
+    return true;
+  }
   // OW7k: the occupancy plant `plant`'s navigator plans on now (WorldVehicles::belief): (rows,
   // cols) uint8, 1 blocked, row 0 at min_y; the grid under known, its belief under fog. None
   // when that plant has no navigator.
@@ -482,6 +510,97 @@ public:
     if (a && !occ.empty())
       std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject *>(a)), occ.data(), occ.size());
     return a;
+  }
+  // OW7k (b): arms on the world (WorldVehicles::begin_arms): `ids` a list per arm of its nav@1
+  // entities (agent i the i-th), a collision group of its own each; `arms` each a name or a dict
+  // {name, uri, sha256, meta} as pycvc.nav_arms_create takes them; the rest the run's options.
+  // The world records every arm's navigator each tick it steps; arms_log() is the run's log for
+  // pycvc.nav_run_log_*. False, saying why (why()).
+  bool begin_arms(PyObject *ids, PyObject *arms, unsigned seed = 0, const std::string &scene = "",
+                  const std::string &plant = "", const std::string &world = "{}",
+                  const std::string &settings = "{}", const std::string &meta = "{}",
+                  const std::string &log_path = "", double clear_safety_m = 2.0) {
+    const char *who = "pycvc.WorldEntities.begin_arms";
+    if (!ids || !PyList_Check(ids))
+      throw std::invalid_argument(std::string(who) + ": ids is a list (one list of ids per arm)");
+    std::vector<std::vector<std::uint64_t>> sets;
+    for (Py_ssize_t a = 0; a < PyList_Size(ids); ++a) {
+      PyObject *seq = PySequence_Fast(PyList_GetItem(ids, a), "an arm's ids");
+      if (!seq)
+        throw std::invalid_argument(std::string(who) + ": an arm's ids are a list");
+      std::vector<std::uint64_t> one;
+      for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(seq); ++i)
+        one.push_back(PyLong_AsUnsignedLongLong(PySequence_Fast_GET_ITEM(seq, i)));
+      Py_DECREF(seq);
+      if (PyErr_Occurred()) {
+        PyErr_Clear();
+        throw std::invalid_argument(std::string(who) + ": an id is a whole number");
+      }
+      sets.push_back(std::move(one));
+    }
+    std::vector<cvc::nav::arm> as = pycvc_nav_lab::arms_of(arms, who);
+    cvc::nav::arms_options o = pycvc_nav_lab::arms_options_of(
+        seed, scene, plant, world, settings, meta, log_path, clear_safety_m);
+    const auto held = hold();
+    why_.clear();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    if (!v) {
+      why_ = "no world with vehicles";
+      return false;
+    }
+    return v->begin_arms(sets, std::move(as), std::move(o), &why_);
+  }
+  bool arms_on() const {
+    const auto held = hold();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    return v && v->arms_on();
+  }
+  // The last arms run's log (a pycvc.nav_run_log_* handle), live while it is on: read it between
+  // the world's steps (on the frame's thread, or after Host.wait_world). None before the first.
+  PyObject *arms_log() const {
+    std::shared_ptr<const cvc::nav::run_log> log;
+    {
+      const auto held = hold();
+      cvc::ariadne::WorldVehicles *v = vehicles();
+      if (v)
+        log = v->arms_log();
+    }
+    if (!log)
+      Py_RETURN_NONE;
+    return pycvc_nav_lab::log_capsule(std::move(log));
+  }
+  // Every arm's agent i to goals[i] ((N, 2) world metres) from the next tick: a new leg. False
+  // when no run is on or the goals are not one per agent.
+  bool arms_retarget(PyObject *goals) {
+    PyObject *seq = PySequence_Fast(goals, "pycvc.WorldEntities.arms_retarget: goals (N, 2)");
+    if (!seq)
+      throw std::invalid_argument("pycvc.WorldEntities.arms_retarget: goals are (N, 2)");
+    std::vector<std::array<double, 2>> g;
+    for (Py_ssize_t i = 0; i < PySequence_Fast_GET_SIZE(seq); ++i) {
+      PyObject *p = PySequence_Fast(PySequence_Fast_GET_ITEM(seq, i), "a goal (x, y)");
+      if (!p || PySequence_Fast_GET_SIZE(p) != 2) {
+        Py_XDECREF(p);
+        Py_DECREF(seq);
+        PyErr_Clear();
+        throw std::invalid_argument("pycvc.WorldEntities.arms_retarget: a goal is (x, y)");
+      }
+      g.push_back({PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 0)),
+                   PyFloat_AsDouble(PySequence_Fast_GET_ITEM(p, 1))});
+      Py_DECREF(p);
+    }
+    Py_DECREF(seq);
+    if (PyErr_Occurred()) {
+      PyErr_Clear();
+      throw std::invalid_argument("pycvc.WorldEntities.arms_retarget: goals hold numbers");
+    }
+    const auto held = hold();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    return v && v->arms_retarget(g);
+  }
+  void end_arms() {
+    const auto held = hold();
+    if (cvc::ariadne::WorldVehicles *v = vehicles())
+      v->end_arms();
   }
   // OW7i: the navigators' drive on their last tick, for each entity a navigator drives, while
   // they keep it (set_drive_telemetry): a dict of (N,) arrays named as
@@ -1140,6 +1259,7 @@ host_function make_host_function(const std::string &name, PyObject *fn, bool is_
 %feature("kwargs") WorldEntities::rays;
 %feature("kwargs") WorldEntities::begin_nav_stats;
 %feature("kwargs") WorldEntities::set_nav_keys;
+%feature("kwargs") WorldEntities::begin_arms;
 // The recorder WorldEntities.record() is given lives as long as the WorldEntities that records.
 %pythonappend WorldEntities::record %{
   self._recorder = recorder
@@ -1155,7 +1275,8 @@ public:
                            const std::string &controller = "", int team = 0,
                            PyObject *at = nullptr, double mass = 0.0, double max_speed = 0.0,
                            const std::string &policy = "", const std::string &sha256 = "",
-                           unsigned long collision_group = 0, const std::string &plant = "");
+                           unsigned long collision_group = 0, const std::string &plant = "",
+                           PyObject *color = nullptr);
   std::string why() const;
   bool despawn(unsigned long long id);
   bool set_intent(unsigned long long id, PyObject *steer = nullptr, PyObject *accel = nullptr,
@@ -1176,7 +1297,16 @@ public:
   PyObject *policy(unsigned long long id) const;
   bool set_drive_telemetry(bool on);
   bool set_nav_keys(bool on, const std::string &prefix = "");
+  bool pull_nav_keys();
   PyObject *belief(const std::string &plant) const;
+  bool begin_arms(PyObject *ids, PyObject *arms, unsigned seed = 0, const std::string &scene = "",
+                  const std::string &plant = "", const std::string &world = "{}",
+                  const std::string &settings = "{}", const std::string &meta = "{}",
+                  const std::string &log_path = "", double clear_safety_m = 2.0);
+  bool arms_on() const;
+  PyObject *arms_log() const;
+  bool arms_retarget(PyObject *goals);
+  void end_arms();
   PyObject *drive_telemetry() const;
   bool begin_nav_stats(unsigned long long id, double speed_eps_mps = 0.10,
                        double turn_event_rad = 0.20, double clear_safety_m = 2.0,

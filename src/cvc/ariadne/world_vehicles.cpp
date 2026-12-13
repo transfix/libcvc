@@ -17,6 +17,7 @@
 #include <array>
 #include <cassert>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -941,6 +942,7 @@ struct WorldVehicles::impl {
     // Bumped when an agent comes or goes: an index past a removed one drops by one
     // (sim_world::remove_agent), so a vehicle's kept index (entity::slot) is good while it holds.
     std::uint64_t agents_rev = 0;
+    double step_ms = 0.0; // the wall time of its navigator's last step (arms record it)
   };
   // A navigator's key, "<plant>" or a named fleet's "<plant>/<fleet>" (fleet_group::key), then
   // "~<group>" for its vehicles' collision group (OW7i: each group navigates alone), as its parts:
@@ -976,6 +978,27 @@ struct WorldVehicles::impl {
   };
   // By plant, made as entities need them; a named fleet's own by "<plant>/<fleet>".
   std::map<std::string, std::unique_ptr<fleet>, nav_less> fleets;
+  // OW7k (b): the arms' run (begin_arms) over its arms' navigators (arm a's arm_fleets[a]),
+  // declared after `fleets` so it goes first; ended (end_arms) before any of them is made again
+  // or gains or loses a vehicle. arms_last: the last run's log, which outlives it.
+  std::unique_ptr<cvc::nav::arms_run> arms;
+  std::vector<const fleet *> arm_fleets;
+  std::shared_ptr<const cvc::nav::run_log> arms_last;
+  void end_arms() {
+    if (!arms)
+      return;
+    try {
+      arms->finish();
+    } catch (const std::exception &) {
+    }
+    arms.reset();
+    arm_fleets.clear();
+  }
+  // Navigator `f` is about to change (an agent in or out, made again): an arms run on it ends.
+  void end_arms_on(const fleet *f) {
+    if (arms && std::find(arm_fleets.begin(), arm_fleets.end(), f) != arm_fleets.end())
+      end_arms();
+  }
 
   struct entity {
     std::uint64_t id = 0;
@@ -1638,6 +1661,7 @@ struct WorldVehicles::impl {
     fleet *f = fleet_of(e);
     if (!f || !e.agent)
       return;
+    end_arms_on(f);
     const int i = index(e);
     if (!f->boxes.empty() && i >= 0) {
       try {
@@ -1786,6 +1810,7 @@ struct WorldVehicles::impl {
 
   // The navigator's config for the grid; the fleets are made again as entities need them.
   void build_navigator() {
+    end_arms();
     fleets.clear();
     ready = false;
     sdf.clear();
@@ -1979,6 +2004,7 @@ struct WorldVehicles::impl {
         else if (const int n = f.sim->planes(); n > 1)
           a.plane = (e.rally >= 0 ? e.rally : std::max(0, e.member)) % n;
       }
+      end_arms_on(&f);
       e.agent = f.sim->add_agent(a);
       ++f.agents_rev;
       e.nav = &f;
@@ -2389,6 +2415,7 @@ struct WorldVehicles::impl {
         e.from = e.to; // a `pose` entity goes back in at its last pose, at once
         e.span = 0.0;
       }
+      end_arms();
       fleets.clear();
       return;
     }
@@ -2611,6 +2638,9 @@ struct WorldVehicles::impl {
   // Fleet `gi`'s own navigators, once its vehicles have left them: made again as they are placed
   // (what they know, and their belief planes, from the start).
   void drop_navigators(std::size_t gi) {
+    for (const auto &[k, f] : fleets)
+      if (f && f->group == static_cast<int>(gi))
+        end_arms_on(f.get());
     for (auto it = fleets.begin(); it != fleets.end();)
       it = it->second && it->second->group == static_cast<int>(gi) ? fleets.erase(it) : ++it;
   }
@@ -3188,7 +3218,10 @@ struct WorldVehicles::impl {
       }
       if (nav_keys && app)
         f->sim->pull(*app, nav_prefix);
+      const auto t0 = std::chrono::steady_clock::now();
       f->sim->step(1);
+      f->step_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       f->tel_fresh = f->sim->capture_drive_telemetry();
       if (f->plant == "kinematic") {
         for (const entity &e : ents)
@@ -3197,6 +3230,11 @@ struct WorldVehicles::impl {
               f->to[static_cast<std::size_t>(i)] = bicycle_box(*f, i, e.desc);
         f->sub = 0;
       }
+    }
+    if (arms) { // every arm's navigator stepped: the tick recorded (OW7k (b))
+      for (std::size_t a = 0; a < arm_fleets.size(); ++a)
+        arms->record(static_cast<int>(a), arm_fleets[a]->step_ms);
+      arms->end_tick();
     }
     for (entity &e : ents) {
       // The gym's command was for this tick alone; the contacts count afresh.
@@ -4523,6 +4561,15 @@ void WorldVehicles::set_nav_keys(bool on, const std::string &prefix) {
   _impl->nav_prefix = on ? prefix : std::string();
 }
 
+void WorldVehicles::pull_nav_keys() {
+  impl &d = *_impl;
+  if (!d.nav_keys || !d.app)
+    return;
+  for (auto &[k, f] : d.fleets)
+    if (f && f->sim)
+      f->sim->pull(*d.app, d.nav_prefix);
+}
+
 bool WorldVehicles::command(std::uint64_t id, double steer, double accel) {
   for (impl::entity &e : _impl->ents)
     if (e.id == id) {
@@ -4738,6 +4785,91 @@ float grid_ray_range(const nav::world_grid &g, double x, double y, double angle,
       return static_cast<float>(s);
   return static_cast<float>(range);
 }
+
+bool WorldVehicles::begin_arms(const std::vector<std::vector<std::uint64_t>> &ids,
+                               std::vector<nav::arm> arms, nav::arms_options o, std::string *why) {
+  impl &d = *_impl;
+  const auto fail = [&](std::string w) {
+    if (why)
+      *why = std::move(w);
+    return false;
+  };
+  if (d.arms)
+    return fail("a run is on (end_arms first)");
+  if (ids.empty() || ids.size() != arms.size())
+    return fail("one set of vehicles per arm");
+  std::vector<const impl::fleet *> fs;
+  std::vector<cvc::nav::sim_world *> worlds;
+  for (std::size_t a = 0; a < ids.size(); ++a) {
+    const std::string arm = "arm " + std::to_string(a) + ": ";
+    if (ids[a].empty() || ids[a].size() != ids[0].size())
+      return fail(arm + "every arm has the same number of vehicles, at least one");
+    const impl::fleet *f = nullptr;
+    for (std::size_t i = 0; i < ids[a].size(); ++i) {
+      const impl::entity *e = d.entity_by_id(ids[a][i]);
+      if (!e)
+        return fail(arm + "no entity " + std::to_string(ids[a][i]));
+      if (e->spec.controller != "nav@1")
+        return fail(arm + "entity " + std::to_string(e->id) + " drives on " + e->spec.controller +
+                    ", not nav@1");
+      const impl::fleet *g = d.fleet_of(*e);
+      if (!g || d.index(*e) < 0)
+        return fail(arm + "entity " + std::to_string(e->id) + " is not placed yet");
+      if (f && g != f)
+        return fail(arm + "its vehicles are on two navigators (one plant and collision group "
+                          "per arm)");
+      if (d.index(*e) != static_cast<int>(i))
+        return fail(arm + "entity " + std::to_string(e->id) + " is agent " +
+                    std::to_string(d.index(*e)) + " of its navigator, not " + std::to_string(i));
+      f = g;
+    }
+    if (f->sim->size() != static_cast<int>(ids[a].size()))
+      return fail(arm + "its navigator drives " + std::to_string(f->sim->size()) +
+                  " vehicles, not its " + std::to_string(ids[a].size()) +
+                  " (a collision group of its own)");
+    if (std::find(fs.begin(), fs.end(), f) != fs.end())
+      return fail(arm + "its navigator is another arm's (a collision group per arm)");
+    fs.push_back(f);
+    worlds.push_back(f->sim.get());
+  }
+  try {
+    d.arms = std::make_unique<cvc::nav::arms_run>(std::move(worlds), std::move(arms), std::move(o));
+  } catch (const std::exception &e) {
+    return fail(e.what());
+  }
+  d.arm_fleets = std::move(fs);
+  d.arms_last = d.arms->shared_log();
+  return true;
+}
+
+bool WorldVehicles::arms_on() const { return _impl->arms != nullptr; }
+
+std::shared_ptr<const nav::run_log> WorldVehicles::arms_log() const { return _impl->arms_last; }
+
+bool WorldVehicles::arms_retarget(const std::vector<std::array<double, 2>> &goals) {
+  impl &d = *_impl;
+  if (!d.arms || static_cast<int>(goals.size()) != d.arms->agents())
+    return false;
+  std::vector<float> g;
+  for (const std::array<double, 2> &p : goals) {
+    g.push_back(static_cast<float>(p[0]));
+    g.push_back(static_cast<float>(p[1]));
+  }
+  // Each vehicle's goal as set_goal keeps it, then the run's leg (it retargets the navigators).
+  for (impl::entity &e : d.ents) {
+    const impl::fleet *f = d.fleet_of(e);
+    const int i = d.index(e);
+    if (i >= 0 && i < static_cast<int>(goals.size()) &&
+        std::find(d.arm_fleets.begin(), d.arm_fleets.end(), f) != d.arm_fleets.end()) {
+      e.gx = goals[static_cast<std::size_t>(i)][0];
+      e.gy = goals[static_cast<std::size_t>(i)][1];
+    }
+  }
+  d.arms->retarget(g.data(), d.arms->agents());
+  return true;
+}
+
+void WorldVehicles::end_arms() { _impl->end_arms(); }
 
 WorldVehicles::entity_rays WorldVehicles::rays(int count, double range, double fov,
                                                const std::vector<std::uint64_t> &ids) const {
@@ -5344,6 +5476,7 @@ WorldVehicles::saved_state WorldVehicles::save_state() const {
 
 void WorldVehicles::restore_state(const saved_state &s) {
   impl &d = *_impl;
+  d.end_arms(); // a restored world is not the run's
   const auto refuse = [](const std::string &why) {
     throw std::runtime_error("WorldVehicles::restore_state: " + why);
   };

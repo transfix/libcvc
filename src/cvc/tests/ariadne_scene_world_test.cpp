@@ -14567,6 +14567,120 @@ TEST(AriadneWorldVehicles, AnArchetypeHasNavigatorSettingsOfItsOwn) {
   EXPECT_GT(s_at, hi.reach) << "the scout arrived farther out than a Humvee may: " << s_at;
 }
 
+// OW7k (b): arms on the world (ARIADNE_WORLDS.md section 18.11, "Training arms share one world"):
+// a collision group per arm, each a navigator of its own, recorded each tick the world's navigator
+// ticks as cvc::nav::arms_run records sim_worlds; a retarget starts a leg in every arm on one tick;
+// a despawn ends the run, its log kept.
+TEST(AriadneWorldVehicles, ArmsOnTheWorldRecordEachArmsNavigator) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles + kGymSquare;
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("world_arms", doc).string());
+  art.drain();
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  const auto tick = [&] {
+    art.step_world(cvc::kSimTickQuanta);
+    art.drain();
+  };
+  const auto spawn = [&](double x, std::uint32_t group) {
+    entity_spec s;
+    s.archetype = "humvee";
+    s.plant = "kinematic";
+    s.controller = "nav@1";
+    s.placed = true;
+    s.x = x;
+    s.y = -40.0;
+    s.yaw = 1.5707963267948966; // facing +y
+    s.collision_group = group;
+    std::string why;
+    const std::uint64_t id = v->spawn(s, &why);
+    EXPECT_NE(id, 0u) << why;
+    return id;
+  };
+  // Two arms from the same starts (a collision group each), and a third vehicle alone.
+  const std::uint64_t a0 = spawn(-20.0, 1), a1 = spawn(20.0, 1);
+  const std::uint64_t b0 = spawn(-20.0, 2), b1 = spawn(20.0, 2);
+  const std::uint64_t c0 = spawn(0.0, 3);
+  v->set_wander(false);
+  for (const std::uint64_t id : {a0, a1, b0, b1, c0})
+    ASSERT_TRUE(v->set_goal(id, entity(*v, id).x, 40.0));
+  for (int i = 0; i < 50 && !(entity(*v, a0).placed && entity(*v, b1).placed); ++i)
+    tick();
+  ASSERT_TRUE(entity(*v, a0).placed && entity(*v, a1).placed && entity(*v, b0).placed &&
+              entity(*v, b1).placed);
+
+  const std::vector<cvc::nav::arm> two = {{"a"}, {"b"}};
+  std::string why;
+  EXPECT_FALSE(v->begin_arms({{a0, a1}, {b0}}, two, {}, &why));
+  EXPECT_NE(why.find("the same number"), std::string::npos) << why;
+  EXPECT_FALSE(v->begin_arms({{a0}, {b0}}, two, {}, &why));
+  EXPECT_NE(why.find("drives 2 vehicles"), std::string::npos) << why;
+  EXPECT_FALSE(v->begin_arms({{a0, a1}, {a0, a1}}, two, {}, &why));
+  EXPECT_NE(why.find("another arm's"), std::string::npos) << why;
+  EXPECT_FALSE(v->begin_arms({{a1, a0}, {b0, b1}}, two, {}, &why));
+  EXPECT_NE(why.find("is agent 1"), std::string::npos) << why;
+  EXPECT_FALSE(v->begin_arms({{a0, a1}, {b0, b1}}, {{"a"}}, {}, &why));
+  EXPECT_FALSE(v->begin_arms({{a0, a1}, {b0, 999999}}, two, {}, &why));
+  EXPECT_NE(why.find("no entity"), std::string::npos) << why;
+  EXPECT_FALSE(v->arms_on());
+  EXPECT_EQ(v->arms_log(), nullptr) << "no run yet";
+
+  cvc::nav::arms_options o;
+  o.seed = 7;
+  o.scene = "square";
+  ASSERT_TRUE(v->begin_arms({{a0, a1}, {b0, b1}}, two, o, &why)) << why;
+  EXPECT_TRUE(v->arms_on());
+  EXPECT_FALSE(v->begin_arms({{a0, a1}, {b0, b1}}, two, o, &why));
+  EXPECT_NE(why.find("a run is on"), std::string::npos) << why;
+  const std::shared_ptr<const cvc::nav::run_log> log = v->arms_log();
+  ASSERT_NE(log, nullptr);
+  EXPECT_EQ(log->arms(), 2);
+  EXPECT_EQ(log->agents(), 2);
+  for (int k = 0; k < 10; ++k)
+    tick();
+  ASSERT_EQ(log->ticks(), 10) << "a tick recorded each time the navigator ticks";
+  // The arms do not meet: from the same starts on the same policy they drive the same paths.
+  for (int i = 0; i < 2; ++i)
+    for (long k = 0; k < 10; ++k) {
+      EXPECT_EQ(log->at(k, 0, i, "x"), log->at(k, 1, i, "x")) << "agent " << i << " tick " << k;
+      EXPECT_EQ(log->at(k, 0, i, "y"), log->at(k, 1, i, "y")) << "agent " << i << " tick " << k;
+    }
+  EXPECT_GT(log->at(9, 0, 0, "y"), log->at(0, 0, 0, "y") + 0.1) << "they drove";
+  EXPECT_NEAR(log->at(9, 0, 0, "y"), entity(*v, a0).y, 5.0) << "the run's poses are the world's";
+
+  // A retarget: every arm's goals, one leg on one tick, each vehicle's goal as set_goal keeps it.
+  EXPECT_FALSE(v->arms_retarget({{0.0, 60.0}})) << "a goal per agent";
+  ASSERT_TRUE(v->arms_retarget({{-10.0, 60.0}, {10.0, 60.0}}));
+  ASSERT_EQ(log->legs().size(), 2u);
+  EXPECT_EQ(log->legs()[1].tick, 10);
+  EXPECT_DOUBLE_EQ(entity(*v, b1).goal_x, 10.0);
+  EXPECT_DOUBLE_EQ(entity(*v, a0).goal_y, 60.0);
+  EXPECT_DOUBLE_EQ(entity(*v, c0).goal_y, 40.0) << "not an arm's: its goal stays";
+  tick();
+  EXPECT_EQ(log->ticks(), 11);
+
+  // The third vehicle's navigator is no arm's: it comes and goes and the run goes on.
+  EXPECT_TRUE(v->despawn(c0));
+  tick();
+  EXPECT_TRUE(v->arms_on());
+  EXPECT_EQ(log->ticks(), 12);
+  // An arm's vehicle leaves: the run ends before its navigator changes, its log kept.
+  EXPECT_TRUE(v->despawn(b1));
+  EXPECT_FALSE(v->arms_on());
+  EXPECT_TRUE(log->finished());
+  EXPECT_EQ(v->arms_log(), log);
+  tick();
+  EXPECT_EQ(log->ticks(), 12);
+  EXPECT_FALSE(v->arms_retarget({{0.0, 0.0}, {1.0, 1.0}})) << "no run on";
+  v->end_arms(); // a no-op
+}
+
 // ── The relay's world by its identity (WORLD_IDENTITY.md section 6, GB5 part 2) ─────────────────
 
 TEST(AriadneWorldIdentity, WorldOnCarriesEachWorldsIdentity) {

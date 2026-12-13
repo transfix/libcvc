@@ -4289,8 +4289,9 @@ sub-prefix before its `init:` runs. With no `argv` passed, its arguments take th
 parse error, a missing `required:` argument or `--help` refuses the mount, with its usage: a
 `mounts:` entry's refusal and usage go to the feed, a `load:`'s to the load's warnings (it is left
 out of the document). A module with a command line of its own gets no `link:` hole named `args`
-or `argv`, where its own are published. The design is ARIADNE_SHELL.md 4.6. The command line needs
-no grant: the parent chooses what to pass.
+or `argv`, where its own are published. Its `data:` entries whose `uri:` is `{ arg: <name> }` take
+its own arguments (§5.17). The design is ARIADNE_SHELL.md 4.6. The command line needs no grant:
+the parent chooses what to pass.
 
 ---
 
@@ -5435,7 +5436,10 @@ scene:
 The uri may come from the command line: `uri: { arg: <name> }` takes the document's argument
 `<name>` (§5.6) once it is parsed, a relative path relative to the working directory. Not given
 and with no default, the dataset is not loaded, with a warning. The shell's catalog is one
-(`data: { catalog: { uri: { arg: catalog }, as: json } }`, §6.8).
+(`data: { catalog: { uri: { arg: catalog }, as: json } }`, §6.8). A mounted document's takes its
+own command line's argument (§5.6, *A mounted document's own command line*): a relative path the
+`argv` passes is relative to the document that passes it, and its `args:` default relative to the
+mounted document.
 
 `https` and `cvcpkg` need the host's network: `--net-allow https://cvcpkg.org` (or
 `AriRuntime.enable_net_allow([...])` in Python). A document that loads from the network lists
@@ -6671,6 +6675,10 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
   `keys:` defaults are published, its `data:` is linked, its `state:` is written, its `init:` runs,
   and its `on_tick:` starts. (Before libcvc 4.0.14, the command line, the `keys:` defaults and the
   `data:` links were not written again, so a restarted `init:` did not see them.)
+- **Move to its own process** (SH17f), between Restart and Quit, is there for a document from a
+  file or the network that runs in the shell's process, in a shell that starts sandbox processes.
+  It moves the running application to a process of its own, its programs with it (§6.8, *In a
+  process of its own*).
 - **Windows > Applications** lists every application, ticked while it runs. Untick one to quit it;
   tick a quit one to open it again as it was. A quit application's windows are not listed until it
   comes back. A quit stays for the run; nothing persists it.
@@ -7487,9 +7495,14 @@ token gives nothing of the other.
   origin; otherwise the request is refused before anyone is asked. The dialog says *using your
   sign-in to <host>*. A source in LOOK without a credential writes the leaf empty, so the user's
   sign-in never goes with an application's link, and a source the user types on the page drops the
-  credential too. While the shell has no token for it (a browser after a reload, before the user
-  signs in again) nothing is fetched: the colour shows, and `ariadne.main_window.error` says *it
-  needs your sign-in to <host>*.
+  credential too. The source is fetched as the application's principal, whose credential it is:
+  its own store when its catalog entry gives it one. Beside the credential the shell writes
+  `image.fetched_as.*` or `video.fetched_as.*`, which the saved settings keep, so this holds after
+  the application closes and after a restart. A source the user types drops them; Put back brings
+  back `previous.*`'s; a look no application set is fetched as the shell's. While that principal
+  has no token for it (a browser after a reload, before the user signs in again) nothing is
+  fetched: the colour shows, and `ariadne.main_window.error` says *it needs your sign-in to
+  <host>*.
 
 **Applications' settings pages.** A document adds pages of its own to the Settings window of the
 document that loads it with `contributes: settings:`, read with it when it loads:
@@ -7946,8 +7959,9 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
 
 - **Its datasets** are bound at its sub-prefix (`<sub>.data.<name>`, relative to its own
   directory) as it is first drawn, just before its `state:` and `init:`, so `init:` reads their
-  status as a document's does. A dataset whose URI is an argument is not loaded: only the
-  outermost document takes arguments.
+  status as a document's does. A dataset whose URI is an argument (`uri: { arg: <name> }`) takes
+  it from the module's own command line (§5.6, *A mounted document's own command line*); one its
+  `args:` does not declare, or not given with no default, is not loaded, with a warning.
 - **Its scene** is realized at its sub-prefix by a host with a scene (§5.18, *Scenes of mounted
   documents*) and shown in its scene window, a window the loader adds to the module's tree
   (`tree.ariadne_scene`, titled by its name), shown once the scene is realized
@@ -7964,7 +7978,10 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
   `sim.*` keys (at `<sub>.sim.*`) are its own. It keeps stepping while its scene is drawn nowhere,
   unless `in_background: hold`: then it stops while its scene window is closed or collapsed and no
   other view of it is drawn, and goes on when one is. Its `on_tick:` and actions run either way.
-- **Its keys** are carried for when it is granted the keyboard (SH7); they are not bound yet.
+- **Its keys** are bound when it holds `delegate.keys` (above): each binding's key is at
+  `keys.<id>` in its scope, written there only where unset, and a key-down runs the binding's `on:`
+  there while the module has the focus, no text field outside it has the keyboard, and no binding
+  above it has the key. Without the token its `keys:` warn and are ignored.
 
 To mount one document per child of a key, the same document with the same grants each time, use
 the repeat above. To mount documents while the document runs, picked by the user or a program,
@@ -8628,6 +8645,20 @@ processes.max    the most such processes at once (16); past it, a document is re
   - a grant withdrawn while a program runs refuses at its next call, not only in programs started
     after it;
   - Quit ends its spawned children too, with its process.
+- **Moving one out** (SH17f). A document from a file or the network that runs in the shell's
+  process (it opened while `own` was off) moves to a process of its own while it runs: from its
+  menu's *Move to its own process*, and by itself when `own` is turned on. Its programs move as
+  they are, mid-run, with their pids, the values they share and the messages waiting for them; its
+  `init:` does not run again. A program in the middle of something that cannot cross holds the
+  move back: an async call or data work in flight, a lock held or waited for, or a value it shares
+  with something outside the application (one the shell posted both to it and to a channel of its
+  own, say). So does data it stored on a node of its own with `state-data-set` (bytes, a value or
+  an object instance), which a move does not carry yet: the reason names the node, and deleting
+  it lets the move go. The shell tries each frame
+  for a second, then gives up and says why (*&lt;name&gt; was not moved to its own process:
+  &lt;why&gt;*), and the application runs on in the shell's process. So it does when its new
+  process refuses it or does not answer in 5 s. Its programs never run in both processes at once.
+  A move the setting began and gave up on is not tried again until `own` goes off and on.
 - In this phase the process is not yet confined by the OS (SH17e).
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
