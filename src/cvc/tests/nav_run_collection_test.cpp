@@ -84,7 +84,8 @@ TEST(NavRunCollection, MembersResolveToTheirWorldsParams) {
   const run_collection c = run_collection::open({dir.string()});
   ASSERT_EQ(c.episodes().size(), 5u);
   ASSERT_EQ(c.trainings().size(), 1u);
-  EXPECT_EQ(c.trainings()[0].text("history"), (dir / "runs/h.jsonl").lexically_normal().generic_string());
+  EXPECT_EQ(c.trainings()[0].text("history"),
+            (dir / "runs/h.jsonl").lexically_normal().generic_string());
   for (int k = 0; k < 4; ++k) {
     const run_row &r = c.episodes()[static_cast<std::size_t>(k)];
     const auto spec = fam.member(static_cast<std::uint64_t>(10000 + k));
@@ -337,7 +338,8 @@ TEST(NavRunCollection, ADirectoryOfRunLogsAndHistoriesIndexesItself) {
   EXPECT_EQ(c.episodes()[1].num("metrics.reach"), 0.5);
   EXPECT_EQ(c.episodes()[1].num("metrics.success"), 0.0);
   EXPECT_EQ(c.episodes()[1].num("metrics.makespan_s"), 12.0);
-  EXPECT_EQ(c.episodes()[0].text("log"), (dir / "logs" / "run.cvcrun").lexically_normal().generic_string());
+  EXPECT_EQ(c.episodes()[0].text("log"),
+            (dir / "logs" / "run.cvcrun").lexically_normal().generic_string());
   ASSERT_EQ(c.trainings().size(), 1u);
   EXPECT_EQ(c.trainings()[0].text("family"), "f1");
   EXPECT_EQ(c.trainings()[0].text("role"), "train");
