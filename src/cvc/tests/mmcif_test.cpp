@@ -27,6 +27,7 @@
 
 #include "temp_path.h"
 
+#include <algorithm>
 #include <cvc/core/app.h>
 #include <cvc/mol/cif.h>
 #include <cvc/mol/groups.h>
@@ -748,12 +749,14 @@ TEST(MolMmcif, PastNinetyLongChainsEachKeepsItsOwn) {
 
 TEST(MolMmcif, TheLongChainsFixtureIsTheGenerators) {
   // The other suites' 120 chains (molecule_view_test, molecule_intrinsics_test, cvcgl_molecule,
-  // test_pycvc_mol.py) read the file.
+  // test_pycvc_mol.py) read the file. Its lines, not their ends: a Windows checkout gives it CRLF.
   std::ifstream in(kData + "long_chains.cif", std::ios::binary);
   ASSERT_TRUE(in);
   std::ostringstream text;
   text << in.rdbuf();
-  EXPECT_EQ(text.str(), many_long_chains(120, 95));
+  std::string lines = text.str();
+  lines.erase(std::remove(lines.begin(), lines.end(), '\r'), lines.end());
+  EXPECT_EQ(lines, many_long_chains(120, 95));
 }
 
 TEST(MolMmcif, ChainsOfOneFirstCharacterStayApart) {
