@@ -202,9 +202,10 @@ bool posted(cvc::app &app, const std::string &part) {
 // ---- the lists ------------------------------------------------------------------------------
 
 TEST(AriadneSandbox, TheFormatListIsThePlansAndNoOther) {
-  for (const char *ok : {"a.ari", "a.aria", "p.png", "p.JPG", "p.jpeg", "m.glb", "m.off", "v.rawiv",
-                         "v.mrc", "c.contour", "c.ser", "c.cvcc", "g.vgr", "t.json", "mol.pdb",
-                         "clip.mp4", "https://x.org/a/terrain.json#sha256=ab"})
+  for (const char *ok :
+       {"a.ari", "a.aria", "p.png", "p.JPG", "p.jpeg", "m.glb", "m.off", "v.rawiv", "v.mrc",
+        "c.contour", "c.ser", "c.cvcc", "g.vgr", "t.json", "mol.pdb", "mol.cif", "mol.mmcif",
+        "clip.mp4", "https://x.org/a/terrain.json#sha256=ab"})
     EXPECT_EQ(sandbox_format_refusal(ok), "") << ok;
   for (const char *off : {"m.obj", "m.vtk", "m.ply", "m.stl", "m.fbx", "v.raw", "p.gif", "p.tiff",
                           "a.zip", "a.yaml", "s.svg", "clip.webm"}) {
@@ -213,6 +214,9 @@ TEST(AriadneSandbox, TheFormatListIsThePlansAndNoOther) {
   }
   EXPECT_EQ(sandbox_format_refusal("v.rawiv", "volume"), "");
   EXPECT_EQ(sandbox_format_refusal("t.json", "heightfield"), "");
+  EXPECT_EQ(sandbox_format_refusal("mol.cif", "bytes"), "");
+  EXPECT_TRUE(contains(sandbox_format_refusal("mol.mmcif", "volume"),
+                       "is a PDBx/mmCIF molecule, which is not read as volume"));
   EXPECT_TRUE(contains(sandbox_format_refusal("v.rawiv", "city_bundle"), "not read as city_bundle"))
       << "a decoder that does not read it";
   EXPECT_EQ(sandbox_format_refusal("cvcpkg://cvc/phantom@1", "volume"), "") << "the registry's";

@@ -3028,6 +3028,74 @@ TEST_F(CvcCliTest, MolInfo) {
   EXPECT_NE(std::string::npos, missing.output.find("can't open")) << missing.output;
 }
 
+// The same three alanines and helix in PDBx/mmCIF.
+static void write_tripeptide_cif(const std::string &file) {
+  std::ofstream f(file);
+  f << "data_9MOL\n_entry.id 9MOL\n"
+       "loop_\n_struct_conf.conf_type_id\n_struct_conf.id\n_struct_conf.pdbx_PDB_helix_id\n"
+       "_struct_conf.beg_auth_asym_id\n_struct_conf.beg_auth_seq_id\n"
+       "_struct_conf.end_auth_asym_id\n_struct_conf.end_auth_seq_id\n"
+       "_struct_conf.pdbx_PDB_helix_class\n"
+       "HELX_P HELX_P1 1 A 1 A 2 1\n"
+       "loop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n"
+       "_atom_site.label_atom_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n"
+       "_atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+       "_atom_site.occupancy\n_atom_site.B_iso_or_equiv\n_atom_site.auth_seq_id\n"
+       "_atom_site.auth_comp_id\n_atom_site.auth_asym_id\n_atom_site.auth_atom_id\n"
+       "_atom_site.pdbx_PDB_model_num\n";
+  const double x0[3] = {0.0, 3.8, 7.6};
+  int serial = 1;
+  char b[160];
+  for (int r = 0; r < 3; ++r) {
+    const struct {
+      const char *name, *el;
+      double dx, dy;
+    } atoms[] = {
+        {"N", "N", -1.0, 0.8}, {"CA", "C", 0.0, 0.0}, {"C", "C", 1.2, 0.6}, {"O", "O", 1.4, 1.8}};
+    for (const auto &a : atoms) {
+      std::snprintf(b, sizeof b, "ATOM %d %s %s ALA A %d %.3f %.3f %.3f 1.00 10.00 %d ALA A %s 1",
+                    serial++, a.el, a.name, r + 1, x0[r] + a.dx, a.dy, 0.0, r + 1, a.name);
+      f << b << "\n";
+    }
+  }
+}
+
+// An mmCIF file reads as its PDB file does: mol-info prints the same, tree and torsions too, and
+// mol-convert writes it in the formats it writes.
+TEST_F(CvcCliTest, MolInfoReadsMmcif) {
+  const std::string pdb = path("pep.pdb"), cif = path("pep.cif");
+  write_tripeptide(pdb);
+  write_tripeptide_cif(cif);
+  auto a = cvc("mol-info \"" + pdb + "\" --tree --torsions");
+  auto b = cvc("mol-info \"" + cif + "\" --tree --torsions");
+  ASSERT_EQ(0, a.exit_code) << a.output;
+  ASSERT_EQ(0, b.exit_code) << b.output;
+  EXPECT_EQ(a.output, b.output);
+  EXPECT_NE(std::string::npos, b.output.find("atoms:      12 (0 hetero)")) << b.output;
+  EXPECT_NE(std::string::npos, b.output.find("1 helices")) << b.output;
+  const std::string out = path("pep_from_cif.pdb");
+  auto c = cvc("mol-convert \"" + cif + "\" \"" + out + "\"");
+  ASSERT_EQ(0, c.exit_code) << c.output;
+  EXPECT_NE(std::string::npos, c.output.find("Wrote 12 atoms")) << c.output;
+  EXPECT_EQ(cvc("mol-info \"" + out + "\" --tree --torsions").output, a.output);
+  auto help = cvc("mol-info --help");
+  EXPECT_NE(std::string::npos, help.output.find("mmCIF")) << help.output;
+  auto bad = cvc("mol-convert \"" + pdb + "\" \"" + path("x.cif") + "\"");
+  EXPECT_NE(0, bad.exit_code); // read only
+  EXPECT_NE(std::string::npos, bad.output.find("no writer")) << bad.output;
+  // A chain's whole name, where mmCIF's is longer than a PDB file's one character.
+  const std::string longer = path("long.cif");
+  std::ofstream(longer) << "data_L\nloop_\n_atom_site.auth_atom_id\n_atom_site.auth_comp_id\n"
+                           "_atom_site.auth_asym_id\n_atom_site.auth_seq_id\n_atom_site.Cartn_x\n"
+                           "_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+                           "CA ALA AA 1 0 0 0\nCA ALA AB 1 3.8 0 0\nCA ALA B 2 7.6 0 0\n";
+  auto l = cvc("mol-info \"" + longer + "\" --torsions");
+  ASSERT_EQ(0, l.exit_code) << l.output;
+  EXPECT_NE(std::string::npos, l.output.find("chains:     AA AB B\n")) << l.output;
+  EXPECT_NE(std::string::npos, l.output.find("residues:   3\n")) << l.output;
+  EXPECT_NE(std::string::npos, l.output.find("\nAB 1 ALA ")) << l.output;
+}
+
 TEST_F(CvcCliTest, MolConvertReadsBack) {
   const std::string in = path("pep.pdb");
   write_tripeptide(in);

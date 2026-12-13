@@ -771,8 +771,20 @@ TEST(AriadneData, MoleculesLoadByTheirExtension) {
          "END\n";
   std::ofstream(t.dir / "three.xyzr") << "0 0 0 1.5\n1 0 0 1.5\n2 0 0 1.7\n";
   std::ofstream(t.dir / "none.pdb") << "REMARK nothing here\nEND\n";
-  for (const auto &[name, atoms] :
-       std::vector<std::pair<std::string, std::size_t>>{{"two.pdb", 2}, {"three.xyzr", 3}}) {
+  // The same two atoms in PDBx/mmCIF, as .cif and .mmcif (read_mmcif, from the bytes).
+  const char *const two_cif =
+      "data_TWO\nloop_\n_atom_site.group_PDB\n_atom_site.id\n"
+      "_atom_site.type_symbol\n_atom_site.label_atom_id\n"
+      "_atom_site.label_comp_id\n_atom_site.label_asym_id\n"
+      "_atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n"
+      "_atom_site.Cartn_z\n_atom_site.occupancy\n_atom_site.B_iso_or_equiv\n"
+      "ATOM 1 N  N  ALA A 1 11.104 6.134 -6.504 1.00 0.00\n"
+      "ATOM 2 C  CA ALA A 1 11.639 6.071 -5.147 1.00 0.00\n";
+  std::ofstream(t.dir / "two.cif") << two_cif;
+  std::ofstream(t.dir / "two.mmcif") << two_cif;
+  std::ofstream(t.dir / "bad.cif") << "data_BAD\n_struct.title 'not closed\n";
+  for (const auto &[name, atoms] : std::vector<std::pair<std::string, std::size_t>>{
+           {"two.pdb", 2}, {"three.xyzr", 3}, {"two.cif", 2}, {"two.mmcif", 2}}) {
     DataSpec spec;
     spec.uri = (t.dir / name).generic_string();
     const std::string node = store->load(spec);
@@ -792,6 +804,36 @@ TEST(AriadneData, MoleculesLoadByTheirExtension) {
   EXPECT_NE(root(node + ".error").value().find("holds no atoms"), std::string::npos)
       << root(node + ".error").value();
   EXPECT_TRUE(cvc::ariadne::has_data_decoder(app, "molecule"));
+
+  // The mmCIF atoms are the PDB file's, and a malformed mmCIF fails the load naming its line.
+  const auto molecule_at = [&](const std::string &name) {
+    DataSpec s;
+    s.uri = (t.dir / name).generic_string();
+    const std::string n = store->load(s);
+    EXPECT_TRUE(store->wait(n, 30)) << root(n + ".error").value();
+    return boost::any_cast<std::shared_ptr<const cvc::mol::molecule>>(root(n + ".molecule").data());
+  };
+  const auto from_pdb = molecule_at("two.pdb"), from_cif = molecule_at("two.cif");
+  ASSERT_TRUE(from_pdb && from_cif);
+  for (std::size_t i = 0; i < 2; ++i) {
+    const cvc::mol::atom &p = from_pdb->atoms.at(i), &c = from_cif->atoms.at(i);
+    EXPECT_EQ(p.name, c.name);
+    EXPECT_EQ(p.residue, c.residue);
+    EXPECT_EQ(p.chain, c.chain);
+    EXPECT_EQ(p.residue_seq, c.residue_seq);
+    EXPECT_EQ(p.element, c.element);
+    EXPECT_EQ(p.x, c.x);
+    EXPECT_EQ(p.y, c.y);
+    EXPECT_EQ(p.z, c.z);
+    EXPECT_EQ(p.radius, c.radius);
+  }
+  DataSpec bad;
+  bad.uri = (t.dir / "bad.cif").generic_string();
+  const std::string bad_node = store->load(bad);
+  EXPECT_FALSE(store->wait(bad_node, 30));
+  EXPECT_EQ(status_of(app, bad_node), "error");
+  EXPECT_NE(root(bad_node + ".error").value().find("bad.cif:2"), std::string::npos)
+      << root(bad_node + ".error").value();
 
   // Saved through the app (the molecule encoder, by the file's extension) and loaded back.
   DataSpec two;
