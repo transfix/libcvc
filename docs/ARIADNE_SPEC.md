@@ -360,6 +360,15 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
     `error` the reason. An open entry's programs, windows and menus go, as at Quit, and its state
     stays. The entry is never opened in the reader's own process instead. Nothing restarts it;
     opening it again starts another process.
+  - Its programs run in its process: its `init:`, its `on_tick:`, every handler and what they
+    spawn. They reach files, the network and the rest of the reader only through host verbs,
+    which the reader runs for them, checked against the entry's sandbox and its grants as they
+    are at the call. Its writes reach the reader's state only under the entry's own subtree, never
+    a key the reader keeps there (`tree.*`, `ariadne.*`, `args`, `argv`, and a running world's
+    keys), and only within its memory cap.
+  - The reader confines the process where the platform lets it, so that it opens no file, no
+    connection and no process of its own. An entry whose process is not so confined shows *not
+    isolated* on its badge.
   - A reader that cannot start such processes opens the entry in its own process, sandboxed as
     any `file:` or `remote:` entry is, and adds *not isolated* to its badge.
   - A malformed `processes:` warns. One that is not a map runs every entry in the reader's own
@@ -1767,14 +1776,18 @@ Each entry is one light, or a rig of several.
 
 - **A light** has a `kind`: `directional` (the default), `spot` or `fill`; any other is
   `directional`. A directional light's direction is its `azimuth` (degrees) and `elevation`
-  (degrees above the horizon; 45 by default); `pos` and `target` do not apply. A spot or fill
+  (degrees above the horizon; 45 by default); `pos` and `target` do not apply. Seen from above,
+  the light sits toward (sin a, -cos a): azimuth 0 puts it toward -y, shining toward +y, and 90
+  toward +x, so it grows counter-clockwise. A camera's `azimuth` and a vehicle's heading count
+  from +x instead. A spot or fill
   light shines from `pos` toward `target` in a cone of `cone` degrees (45). `intensity` (1) and
   `color` (`[1, 1, 1]`) apply to each.
 - **A rig** (`rig:` `three_point`, `overhead`, `dramatic` or `flat`; any other is `three_point`) is
   a whole lighting setup. It is aimed at `stage: {center, radius}`, or else framed on what the
   nodes drew. Its tuning keys (`sun`, `key`, `fill`, `back`, `warmth`, `environment`, `ambient`,
   `wash`) each change one part of the preset, and a key left out keeps the preset's. `sun: true`
-  makes the key light a directional sun over the whole scene. `wash: 0` removes the overhead ring.
+  makes the key light a directional sun over the whole scene. The key's `azimuth` places it
+  around the stage as a directional light's places it. `wash: 0` removes the overhead ring.
 
 A light that cannot be created warns. **Guide:** §5.4.
 
@@ -2051,7 +2064,13 @@ A node's rigid body in the scene's physics world: the motion alone (`dynamic`, `
 `static`), or a map.
 
 - **Motion.** `dynamic` (the default; `static` for a heightfield), `kinematic` or `static`. A
-  static body never moves. Another value warns and is `dynamic`.
+  static body never moves. Another value warns and is `dynamic`. A kinematic body moves at its
+  start `velocity` and `angular_velocity`: forces and contacts never change them, and it pushes
+  the dynamic bodies it meets. A kinematic body the world gives poses (a pose entity's chassis,
+  the guide's §5.4) reaches each pose at the end of the next step, at the velocity that takes,
+  so it pushes what it passes, and holds still there until it is given another. A timed pose is
+  reached along a straight line over its span, its angles turning the short way; a pose past the
+  jump distance (20 m) is taken at once and pushes nothing.
 - **Shape.** `auto` (the default) collides with what the node draws: a heightfield as terrain, a box
   or sphere primitive as itself, a plane as a thin slab under it, any other mesh as its convex hull
   (dynamic or kinematic) or itself (static). `box` and `sphere` on another mesh fit its bounds;
@@ -2597,9 +2616,15 @@ An editor for every key under `root:`, a key or a list of them, each drawn from 
 
 - **The editor a key gets:** a read-out for a read-only key or `access: telemetry`; a combo for
   `choices`; for a `type`, a checkbox (`bool`), an integer (`int`), a number (`number`) or a text
-  field (anything else); without a type, a numeric editor, its kind from its unit, for a key with
-  a `unit` or with a `min` and a `max`; otherwise a text field. A number or an integer with a `min` and a `max` is a slider over them,
-  moving by ratio when `scale` is `log` or the range is positive and spans 100 times or more.
+  field (anything else). Without a type, a key with a `unit`, or with a `min` and a `max`, whose
+  value is a number gets: with no unit, a checkbox when its range is 0 to 1 and an integer
+  otherwise; with a unit of `tick`, an integer; with any other unit, a number, its unit after it.
+  Any other key gets a text field. A number or an integer with a `min` and a `max` is a slider
+  over them, moving by ratio when `scale` is `log`, or when it is not `linear` and the range is
+  positive and spans 100 times or more.
+- **The tooltip**, where the backend shows tooltips (§10.5), gives a key's path, its description
+  (its comment), its unit, its range, its default, and when a change applies, from `access`:
+  `knob` at once, `build` when next built, `command` as an input, `telemetry` never (read-only).
 - **Branches** under a root are groups: the keys first, in name order, then the branches.
   `groups:` lists branches to put first among their siblings, each a key, `{key: title}` or
   `{key: {title, help, open}}`. A branch with nothing shown under it is left out.
@@ -3426,6 +3451,10 @@ persisted under one backend holds under another.
 
 A custom type's handler is a backend's or a host's: where neither has one, the widget is a
 placeholder (§10.4).
+
+Beyond these rules a backend's look is its own: the glyphs, spacing and layout it draws a widget
+with, a settings editor's rows and columns among them. This file does not specify them, and a
+document must not depend on them.
 
 ## 11. Built-ins
 
@@ -4356,6 +4385,9 @@ has stopped a call is a `RuntimeError`.
 - `data-load` and `data-generate` resolve a relative path against the directory of the calling
   program's document (§4.4): for a mounted document's programs, its own. Two `data-generate`
   calls with the same generator and params share one dataset only from the same directory.
+- A granted `data-generate` runs for a sandboxed caller as for a local document: the generator
+  runs in the reader's own process, reads the files its `params` name and has no bound on its
+  work. Granting it trusts every registered generator that far.
 - `data-put`'s `item` is one word and not one of the store's own keys; otherwise a `ValueError`.
 - `data-save-files` from a document that is not local is a `RuntimeError`.
 
@@ -4691,18 +4723,12 @@ passed to `apply`, so it only warns; `requires:` is the authoritative list. A ca
 
 ## 12. Where libcvc 4.0.16 differs
 
-None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
-libcvc to be fixed in the code, until it is fixed.
+Each difference is a defect in libcvc, to be fixed in the code, and is listed here until it is
+fixed.
+
+- §4.4: no platform's process for a `mounts:` entry is confined yet, and such an entry shows
+  *not isolated* only where the reader cannot start such processes at all.
 
 ## 13. Not yet specified
 
-These are normative only through the schema, for now; the guide describes them.
-
-- The look of each backend's widgets (glyphs, spacing, layout), beyond §10.5's rules, and the
-  settings editor's table of fields (the guide's §4).
-- The direction a directional light's azimuth measures from (the guide's §5.4 and the code
-  disagree on it).
-- How a `kinematic` body moves between the poses it is given.
-- Where the programs of a `mounts:` entry with a process of its own (§4.4, `processes:`) run, and
-  what confines that process. libcvc 4.0.16 starts the process, watches it, keeps a copy of the
-  entry's state in it, and runs the entry's programs there (the guide's §6.8).
+None. A part of a document found unspecified later is listed here until it is specified.

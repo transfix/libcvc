@@ -101,7 +101,8 @@ public:
   // one.
   //
   // DIRECTIONAL — a sun, described the way you actually think about one:
-  // azimuth (compass bearing, 0 = +Y, growing towards +X) and elevation
+  // azimuth (seen from above the sun sits toward (sin a, -cos a): 0 toward -Y,
+  // shining toward +Y, 90 toward +X, growing counter-clockwise) and elevation
   // (degrees above the horizon). Returns an id for later edits.
   //
   // SHADOW COST, and why you may want a spot instead: VTK bakes a directional
