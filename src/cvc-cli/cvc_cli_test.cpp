@@ -3790,3 +3790,56 @@ TEST_F(CvcCliTest, NavScrubDeploysEveryCheckpointAndCachesIt) {
   EXPECT_EQ(2, none.exit_code) << none.output;
   EXPECT_NE(std::string::npos, none.output.find("names no checkpoint")) << none.output;
 }
+
+// libcvc's own families by name (docs/roadmap/NAV_RUN_COLLECTIONS.md section 6.1): `terrain
+// families` lists them, and cvc:<name> is taken wherever a family file is.
+TEST_F(CvcCliTest, TerrainFamiliesByName) {
+  const std::string town = "49b137652a68cbf7d07ad1b714625fd3800c2f0066838176a330969f72d1163f";
+  auto list = cvc("terrain families");
+  ASSERT_EQ(0, list.exit_code) << list.output;
+  for (const char *name : {"city", "dense800", "lakes", "open", "shore", "town ", "town800"})
+    EXPECT_NE(std::string::npos, list.output.find(name)) << name << "\n" << list.output;
+  EXPECT_NE(std::string::npos, list.output.find("town      " + town)) << list.output;
+  EXPECT_NE(std::string::npos, list.output.find("amp_m 15..35 step 5, buildings 80..160"))
+      << list.output;
+  auto json = cvc("terrain families --json");
+  ASSERT_EQ(0, json.exit_code) << json.output;
+  const std::size_t town_line = json.output.find("\"name\":\"town\"");
+  ASSERT_NE(std::string::npos, town_line) << json.output;
+  const std::size_t line_start = json.output.rfind('\n', town_line);
+  EXPECT_NE(std::string::npos, json.output.find("\"id\":\"" + town + "\"",
+                                                line_start == std::string::npos ? 0 : line_start))
+      << json.output;
+  auto file = cvc("terrain families town");
+  ASSERT_EQ(0, file.exit_code) << file.output;
+  EXPECT_EQ(0u, file.output.find("{\"format\": \"cvc.world_family/1\",")) << file.output;
+
+  auto id = cvc("terrain family cvc:town --id");
+  ASSERT_EQ(0, id.exit_code) << id.output;
+  EXPECT_EQ(town + "\n", id.output);
+  auto members = cvc("terrain family cvc:town --range 10000..10001");
+  ASSERT_EQ(0, members.exit_code) << members.output;
+  EXPECT_EQ(0u, members.output.find(
+                    "10000 3b6aa1410962013f1bdf761f5977a8a499403861a88c1dad1e7530e3d057633d\n"))
+      << members.output;
+  auto none = cvc("terrain family cvc:nowhere --id");
+  EXPECT_NE(0, none.exit_code);
+  EXPECT_NE(std::string::npos, none.output.find("ships no family named 'nowhere'")) << none.output;
+
+  // A split of a shipped family lists its ranges with no family file; --family takes a name.
+  {
+    std::ofstream(path("town.split.json"))
+        << "{\"format\": \"cvc.world_split/1\", \"family\": \"" << town
+        << "\", \"roles\": {\"train\": [[1, 9999]], \"validation\": [[10000, 10099]]}}";
+  }
+  auto split = cvc("terrain split \"" + path("town.split.json") + "\"");
+  ASSERT_EQ(0, split.exit_code) << split.output;
+  EXPECT_NE(std::string::npos, split.output.find(town + " (cvc:town) (checked)")) << split.output;
+  auto role = cvc("terrain split \"" + path("town.split.json") + "\" --role validation");
+  ASSERT_EQ(0, role.exit_code) << role.output;
+  EXPECT_EQ(0u,
+            role.output.find("3b6aa1410962013f1bdf761f5977a8a499403861a88c1dad1e7530e3d057633d"))
+      << role.output;
+  auto other = cvc("terrain split \"" + path("town.split.json") + "\" --family cvc:town800");
+  EXPECT_NE(0, other.exit_code) << "another family's split";
+}

@@ -518,17 +518,6 @@ world_spec spec_from(const std::string &generator, int version,
             {"seed", std::to_string(seed)}}));
 }
 
-// A spec's params as it writes them: name -> JSON value text.
-std::map<std::string, std::string> canonical_params(const world_spec &s) {
-  const jvalue top = parse(world_spec_canonical(s), "world spec");
-  const auto m = keyed(top, "the spec", "world family");
-  std::map<std::string, std::string> out;
-  for (const auto &[k, v] :
-       keyed(need(m, "params", "the spec", "world family"), "params", "world family"))
-    out[k] = token(*v, "params." + k, "world family");
-  return out;
-}
-
 // ── the draw ──
 
 std::uint64_t splitmix64(std::uint64_t &state) {
@@ -677,7 +666,7 @@ world_family world_family::from_json(const std::string &text) {
   const auto probe = [&](const std::map<std::string, std::string> &params,
                          const std::string &where) {
     try {
-      return canonical_params(spec_from(f._generator, f._version, params, f._first, f._inputs));
+      return world_spec_params(spec_from(f._generator, f._version, params, f._first, f._inputs));
     } catch (const std::invalid_argument &e) {
       throw std::invalid_argument("world family: " + where + ": " + e.what());
     }
@@ -822,6 +811,170 @@ world_spec world_family::member(std::uint64_t i) const {
 
 std::string world_family::member_id(std::uint64_t i) const { return world_id(member(i)); }
 
+// ── libcvc's families, by name ──
+
+namespace detail {
+// world_families_text.cpp, written from src/cvc/world/families/ by CMake/CvcEmbedFamilies.cmake:
+// the i-th family in name order, its name and its file's bytes.
+std::size_t shipped_family_count();
+bool shipped_family(std::size_t i, const char **name, const char **text, std::size_t *size);
+} // namespace detail
+
+namespace {
+
+struct shipped {
+  std::string name, text;
+};
+
+std::vector<shipped> shipped_families() {
+  std::vector<shipped> out;
+  for (std::size_t i = 0; i < detail::shipped_family_count(); ++i) {
+    const char *name = nullptr, *text = nullptr;
+    std::size_t size = 0;
+    if (detail::shipped_family(i, &name, &text, &size))
+      out.push_back({name, std::string(text, size)});
+  }
+  return out;
+}
+
+std::string bare_name(const std::string &ref) {
+  const std::string prefix = world_family_name_prefix();
+  return ref.rfind(prefix, 0) == 0 ? ref.substr(prefix.size()) : ref;
+}
+
+// A value as a spec writes it, for a person: a string without its quotes, a number as it is.
+std::string plain(const std::string &token) {
+  if (token.empty() || token[0] != '"')
+    return token;
+  return parse(token, "world family").text;
+}
+
+std::string joined(const std::vector<std::string> &items, const char *sep) {
+  std::string out;
+  for (std::size_t i = 0; i < items.size(); ++i)
+    out += (i ? sep : "") + items[i];
+  return out;
+}
+
+} // namespace
+
+std::vector<std::string> world_family_names() {
+  std::vector<std::string> out;
+  for (const shipped &s : shipped_families())
+    out.push_back(s.name);
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+std::optional<std::string> world_family_text(const std::string &name) {
+  const std::string n = bare_name(name);
+  for (shipped &s : shipped_families())
+    if (s.name == n)
+      return std::move(s.text);
+  return std::nullopt;
+}
+
+world_family world_family_named(const std::string &name) {
+  const std::optional<std::string> text = world_family_text(name);
+  if (!text)
+    throw std::invalid_argument("world family: libcvc ships no family named '" + bare_name(name) +
+                                "' (it ships " + joined(world_family_names(), ", ") + ")");
+  return world_family::from_json(*text);
+}
+
+std::string world_family_name_of(const std::string &id) {
+  for (const shipped &s : shipped_families())
+    if (world_family::from_json(s.text).id() == id)
+      return s.name;
+  return {};
+}
+
+bool is_world_family_name(const std::string &ref) {
+  return ref.rfind(world_family_name_prefix(), 0) == 0;
+}
+
+world_family world_family_from_ref(const std::string &ref) {
+  if (is_world_family_name(ref))
+    return world_family_named(ref);
+  std::ifstream in(ref, std::ios::binary);
+  if (!in)
+    throw std::runtime_error("world family: cannot read " + ref);
+  return world_family::from_json(
+      std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
+}
+
+std::string world_param_range_text(const world_param_range &r) {
+  switch (r.type) {
+  case world_param_range::kind::step:
+    return r.value(0) + ".." + r.value(r.count() - 1) + " step " + decimal(r.step);
+  case world_param_range::kind::integer:
+    return r.value(0) + ".." + r.value(r.count() - 1);
+  case world_param_range::kind::choice: {
+    std::vector<std::string> values;
+    for (const std::string &c : r.choices)
+      values.push_back(plain(c));
+    return joined(values, "|");
+  }
+  }
+  return {};
+}
+
+std::vector<world_family_entry> world_family_entries() {
+  const std::map<std::string, std::string> defaults = world_spec_params(world_spec{});
+  std::vector<world_family_entry> out;
+  for (const std::string &name : world_family_names()) {
+    const world_family f = world_family_named(name);
+    world_family_entry e;
+    e.name = name;
+    e.id = f.id();
+    e.first = f.first();
+    e.last = f.last();
+    std::vector<std::string> ranged, base;
+    for (const auto &[param, r] : f.ranges())
+      ranged.push_back(param + " " + world_param_range_text(r));
+    for (const auto &[param, v] : f.base()) {
+      const auto d = defaults.find(param);
+      if (d == defaults.end() || d->second != v)
+        base.push_back(param + " " + plain(v));
+    }
+    e.ranged = joined(ranged, ", ");
+    e.base = joined(base, ", ");
+    out.push_back(std::move(e));
+  }
+  return out;
+}
+
+std::string world_families_listing(bool json) {
+  std::string out;
+  if (json) {
+    // The canonical family with its name and id beside it, keys still sorted.
+    for (const std::string &name : world_family_names()) {
+      const world_family f = world_family_named(name);
+      const std::string canonical = f.canonical();
+      const jvalue top = parse(canonical, "world family");
+      std::map<std::string, std::string> fields;
+      for (const auto &[k, v] : keyed(top, "the family", "world family"))
+        fields[k] = canonical.substr(v->begin, v->end - v->begin);
+      fields["id"] = jstr(f.id());
+      fields["name"] = jstr(name);
+      out += jobj(fields) + "\n";
+    }
+    return out;
+  }
+  std::size_t width = 4;
+  const std::vector<world_family_entry> entries = world_family_entries();
+  for (const world_family_entry &e : entries)
+    width = std::max(width, e.name.size());
+  const std::string pad(width + 2, ' ');
+  for (const world_family_entry &e : entries) {
+    out += e.name + std::string(width + 2 - e.name.size(), ' ') + e.id + "  seeds " +
+           std::to_string(e.first) + ".." + std::to_string(e.last) + "\n";
+    out += pad + "ranged  " + (e.ranged.empty() ? "nothing" : e.ranged) + "\n";
+    out += pad + "base    " + (e.base.empty() ? "the defaults" : e.base) + "\n";
+  }
+  return out;
+}
+
 // ── a split ──
 
 world_split world_split_from_json(const std::string &text) {
@@ -834,8 +987,16 @@ world_split world_split_from_json(const std::string &text) {
   world_split s;
   if (top.count("family")) {
     s.family = text_of(*top.at("family"), "family", what);
+    if (is_world_family_name(s.family)) {
+      try {
+        s.family = world_family_named(s.family).id();
+      } catch (const std::invalid_argument &e) {
+        throw std::invalid_argument(std::string("world split: family: ") + e.what());
+      }
+    }
     if (!is_sha256(s.family))
-      throw std::invalid_argument("world split: family is not a family's id (64 hex)");
+      throw std::invalid_argument("world split: family is not a family's id (64 hex) or "
+                                  "\"cvc:<name>\"");
   }
   const auto roles = keyed(need(top, "roles", "the split", what), "roles", what);
   if (roles.empty())
@@ -914,6 +1075,15 @@ world_split world_split_from_json(const std::string &text) {
   if (!all_ranges.empty() && s.family.empty())
     throw std::invalid_argument("world split: index ranges need a family");
   return s;
+}
+
+std::optional<world_family> world_split_family(const world_split &s) {
+  if (s.family.empty())
+    return std::nullopt;
+  const std::string name = world_family_name_of(s.family);
+  if (name.empty())
+    return std::nullopt;
+  return world_family_named(name);
 }
 
 std::string world_split_canonical(const world_split &s) {
