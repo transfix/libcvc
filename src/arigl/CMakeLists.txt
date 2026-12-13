@@ -273,10 +273,10 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   # started on one machine share the default one, and the relay keeps one record, so one username,
   # per device id (client_registry.h). Both would then show under whichever name was asked for
   # last, and neither would find the other by name. Each client gives up by itself (the document's
-  # 1500 ticks, then --frames 1800: 75 s and 90 s at snapshot's 20 frames a second), and
-  # relay_pair.py stops any still running at 100 s, inside the ctest's 120, so a failure prints
-  # what each wrote. Over gRPC and the WebSocket. relay_pair.py needs only an interpreter, which a
-  # build without ariglx has not looked up (as in src/arisrv).
+  # 75 s budget, which bounds its every wait, then --frames 1800: 90 s at snapshot's 20 frames a
+  # second), and relay_pair.py stops any still running at 100 s, inside the ctest's 120, so a
+  # failure prints what each wrote. Over gRPC and the WebSocket. relay_pair.py needs only an
+  # interpreter, which a build without ariglx has not looked up (as in src/arisrv).
   if(TARGET arisrv AND NOT Python3_EXECUTABLE)
     find_package(Python3 QUIET COMPONENTS Interpreter)
   endif()
@@ -357,6 +357,35 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
         list(APPEND _stream_tests arisrvx_stream_hooks_${_scheme})
       endforeach()
     endif()
+    # Conference media end to end (ARIADNE_CALLS.md §3.2, CR2b): the same two clients send each
+    # other a tone mic and a synthetic camera through stock arisrv, and each sees the other's camera
+    # stream and its voice in the mixer (src/arisrv/tests/conference_media_arigl.ari). SDL's dummy
+    # driver is the audio output, so the mixer is pulled as from a device.
+    foreach(_scheme IN LISTS _stream_schemes)
+      add_test(NAME arisrv_conference_media_arigl_${_scheme}
+               COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/relay_pair.py"
+                       --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arigl>
+                       --client-command snapshot --scheme ${_scheme}
+                       --relay-arg=--room --relay-arg=ctest --relay-arg=--state-listen
+                       --relay-arg=127.0.0.1:0 --relay-arg=--media-listen --relay-arg=127.0.0.1:0
+                       --relay-arg=--ws-listen --relay-arg=127.0.0.1:0 --client-only
+                       "--client-env=CVC_ARIADNE_RELAY={url}" --client-env=CVC_ARIADNE_ROOM=ctest
+                       --client-env=CVC_ARIADNE_NAME=Alice --client-env=CVC_DEVICE_KEY=${_alice_key}
+                       --client-env=CVC_DEVICE_ID=alice-device --client-env=SDL_AUDIODRIVER=dummy
+                       --timeout 100 --client-arg=--frames --client-arg=1800 --client-arg=--png
+                       "--client-arg=${CMAKE_CURRENT_BINARY_DIR}/conference_media_alice_${_scheme}.png"
+                       "--client-arg=${_srv_tests}/conference_media_arigl.ari" --client-arg=--peer
+                       --client-arg=Bob
+                       "--client-expect=conference_media_arigl Alice: ok, camera and mic from Bob"
+                       --peer-env=CVC_ARIADNE_NAME=Bob --peer-env=CVC_DEVICE_KEY=${_bob_key}
+                       --peer-env=CVC_DEVICE_ID=bob-device --peer-arg=--frames --peer-arg=1800
+                       --peer-arg=--png
+                       "--peer-arg=${CMAKE_CURRENT_BINARY_DIR}/conference_media_bob_${_scheme}.png"
+                       "--peer-arg=${_srv_tests}/conference_media_arigl.ari" --peer-arg=--peer
+                       --peer-arg=Alice
+                       "--peer-expect=conference_media_arigl Bob: ok, camera and mic from Alice")
+      list(APPEND _stream_tests arisrv_conference_media_arigl_${_scheme})
+    endforeach()
     set_tests_properties(${_stream_tests} PROPERTIES
                          RESOURCE_LOCK cvcgl_gl_context TIMEOUT 120
                          SKIP_REGULAR_EXPRESSION "built without yaml-cpp")

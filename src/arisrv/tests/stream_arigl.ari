@@ -13,8 +13,12 @@
 # §2.2): each checks the other's handshake against the key the relay publishes, and both print the
 # fingerprint their users would compare.
 #
-# Each prints "stream_arigl <role>: ok" and quits 0; a budget of 1500 ticks it runs out of (75 s at
-# snapshot's 20 frames a second, short of the ctests' --frames 1800) quits 1, saying where it was.
+# Each prints "stream_arigl <role>: ok" and quits 0. Past its budget (--budget seconds from its
+# load, 75 by default, short of the ctests' --frames 1800: 90 s at snapshot's 20 frames a second)
+# it quits 1, saying where it was. Each wait (the open's answer, credit, data) takes at most the
+# time left, so a tick parked on one gives up on time too. An error in a tick (an open refused, a
+# check that fails) is printed once, with its phase, and the next tick tries again: a tick that
+# raised each time would be stopped for good, and the budget with it.
 # The open may come before the relay's roster lists Bob (it reads it about five times a second):
 # the relay refuses it, and the client sends it once more. Each finds the other by name, so each
 # needs a device id of its own (src/arigl/CMakeLists.txt says why).
@@ -25,10 +29,37 @@ args:
   role: { type: string, default: sender, help: "sender | receiver" }
   peer: { type: string, default: Bob, help: "the receiver's name, for the sender" }
   bytes: { type: int, default: 2097152, help: "what the sender sends" }
+  budget: { type: int, default: 75, help: "seconds from the load before it gives up" }
 
 functions: |
   (defun t-say (s) (print (str-concat "stream_arigl " (state-get "args.role") ": " s)))
   (defun t-phase (p) (state-set "t.phase" p))
+  ; The budget: whether it is over, and the seconds left of it (at least 1, so a wait still looks).
+  (defun t-over () (>= (int (time-now)) (int (state-get "t.deadline"))))
+  (defun t-left ()
+    (set left (- (int (state-get "t.deadline")) (int (time-now))))
+    (if (< left 1) 1 left))
+  ; Out of time: say where, and quit 1.
+  (defun t-give-up ()
+    (t-say (str-concat "gave up at phase " (str (state-get "t.phase")) ", relay.status "
+                       (str (state-get "relay.status"))))
+    (t-phase "gave up")
+    (quit 1))
+  ; An error in a tick: say it (each one once, with the phase), and go on.
+  (defun t-failed (e)
+    (if (not (= (state-get "t.phase") "gave up"))
+        (let ((m (str (get-attr e "message"))))
+          (if (not (= m (str (state-get "t.error"))))
+              (begin
+                (state-set "t.error" m)
+                (t-say (str-concat "error at phase " (str (state-get "t.phase")) ": " m)))))))
+  ; What FUTURE gives, waiting at most the time left; past it, give up and raise its TimeoutError,
+  ; so the tick goes no further.
+  (defun t-await (future)
+    (try (await future (t-left))
+      (catch (TimeoutError e)
+        (t-give-up)
+        (raise))))
   ; The pid of the participant named NAME, or "".
   (defun t-pid (name)
     (set found "")
@@ -44,74 +75,74 @@ functions: |
     (bytes.slice all 0 n))
 
 init: |
-  (state-set "t.frames" 0)
+  (state-set "t.deadline" (+ (int (time-now)) (int (state-get "args.budget"))))
   (t-phase "join")
 
 on_tick: |
-  (state-set "t.frames" (+ 1 (int (state-get "t.frames"))))
-  (if (> (int (state-get "t.frames")) 1500)
-      (begin
-        (t-say (str-concat "gave up at phase " (str (state-get "t.phase")) ", relay.status "
-                           (str (state-get "relay.status"))))
-        (quit 1)))
-  (if (= (state-get "t.phase") "join")
-      (begin
-        (room-join "" (state-get "conf.room") (dict "name" (state-get "conf.self")))
-        (t-phase (if (= (state-get "args.role") "sender") "find" "wait"))))
+  (if (and (t-over) (not (= (state-get "t.phase") "gave up")))
+      (t-give-up))
+  ; An error stops this tick only: the next tries again, and the budget still ends the run.
+  (try
+    (begin
+      (if (= (state-get "t.phase") "join")
+          (begin
+            (room-join "" (state-get "conf.room") (dict "name" (state-get "conf.self")))
+            (t-phase (if (= (state-get "args.role") "sender") "find" "wait"))))
 
-  ; ── the sender ──
-  (if (and (= (state-get "t.phase") "find") (not (= (t-pid (state-get "args.peer")) "")))
-      (begin
-        (set data (t-data (int (state-get "args.bytes"))))
-        (set n (bytes.length data))
-        (set h (room-stream-open (t-pid (state-get "args.peer"))
-                                 (dict "length" n "sha" (sha256-hex data))
-                                 (dict "tag" "e2e")))
-        (t-phase "send")
-        (set at 0)
-        (while (< at n)
-          (set k (room-stream-send h (bytes.slice data at)))
-          (set at (+ at k))
-          (if (= k 0)
-              (assert (room-stream-writable h 30) (room-stream-status h))))
-        (state-set "t.fp" (room-stream-fingerprint h))
-        (assert (room-stream-close h) (room-stream-status h))
-        (state-set "t.h" h)
-        (t-phase "flush")))
-  (if (and (= (state-get "t.phase") "flush")
-           (= (get-attr (room-stream-status (state-get "t.h")) "unsent") 0))
-      (let ((s (room-stream-status (state-get "t.h"))))
-        (assert (= (get-attr s "code") "done") s)
-        (assert (= (get-attr s "sent") (int (state-get "args.bytes"))) s)
-        (assert (get-attr s "e2ee") s)
-        (t-say (str-concat "fingerprint " (state-get "t.fp")))
-        (t-say "ok")
-        (t-phase "done")
-        (quit 0)))
+      ; ── the sender ──
+      (if (and (= (state-get "t.phase") "find") (not (= (t-pid (state-get "args.peer")) "")))
+          (begin
+            (set data (t-data (int (state-get "args.bytes"))))
+            (set n (bytes.length data))
+            (set h (t-await (room-stream-open-async (t-pid (state-get "args.peer"))
+                                                    (dict "length" n "sha" (sha256-hex data))
+                                                    (dict "tag" "e2e"))))
+            (t-phase "send")
+            (set at 0)
+            (while (< at n)
+              (set k (room-stream-send h (bytes.slice data at)))
+              (set at (+ at k))
+              (if (= k 0)
+                  (assert (t-await (room-stream-writable-async h)) (room-stream-status h))))
+            (state-set "t.fp" (room-stream-fingerprint h))
+            (assert (room-stream-close h) (room-stream-status h))
+            (state-set "t.h" h)
+            (t-phase "flush")))
+      (if (and (= (state-get "t.phase") "flush")
+               (= (get-attr (room-stream-status (state-get "t.h")) "unsent") 0))
+          (let ((s (room-stream-status (state-get "t.h"))))
+            (assert (= (get-attr s "code") "done") s)
+            (assert (= (get-attr s "sent") (int (state-get "args.bytes"))) s)
+            (assert (get-attr s "e2ee") s)
+            (t-say (str-concat "fingerprint " (state-get "t.fp")))
+            (t-say "ok")
+            (t-phase "done")
+            (quit 0)))
 
-  ; ── the receiver ──
-  (if (= (state-get "t.phase") "wait")
-      (on-room-stream (lambda (h from meta)
-        (assert (= from (t-pid "Alice")) from)
-        (assert (= (get-attr (room-stream-status h) "tag") "e2e") (room-stream-status h))
-        (state-set "t.length" (get-attr meta "length"))
-        (state-set "t.sha" (get-attr meta "sha"))
-        (state-set "t.h" h)
-        (room-stream-accept h 262144)
-        (t-phase "read"))))
-  (if (= (state-get "t.phase") "read")
-      (begin
-        (set h (state-get "t.h"))
-        (set all (string.encode ""))
-        (set chunk (room-stream-read h))
-        (while chunk
-          (set all (bytes.concat all chunk))
-          (set chunk (room-stream-read h)))
-        (assert (= (bytes.length all) (int (state-get "t.length"))) (room-stream-status h))
-        (assert (= (sha256-hex all) (state-get "t.sha")) "the bytes differ")
-        (assert (= (get-attr (room-stream-status h) "code") "done") (room-stream-status h))
-        (assert (get-attr (room-stream-status h) "e2ee") (room-stream-status h))
-        (t-say (str-concat "fingerprint " (room-stream-fingerprint h)))
-        (t-say (str-concat "ok, " (str (bytes.length all)) " bytes"))
-        (t-phase "done")
-        (quit 0)))
+      ; ── the receiver ──
+      (if (= (state-get "t.phase") "wait")
+          (on-room-stream (lambda (h from meta)
+            (assert (= from (t-pid "Alice")) from)
+            (assert (= (get-attr (room-stream-status h) "tag") "e2e") (room-stream-status h))
+            (state-set "t.length" (get-attr meta "length"))
+            (state-set "t.sha" (get-attr meta "sha"))
+            (state-set "t.h" h)
+            (room-stream-accept h 262144)
+            (t-phase "read"))))
+      (if (= (state-get "t.phase") "read")
+          (begin
+            (set h (state-get "t.h"))
+            (set all (string.encode ""))
+            (set chunk (t-await (room-stream-read-async h)))
+            (while chunk
+              (set all (bytes.concat all chunk))
+              (set chunk (t-await (room-stream-read-async h))))
+            (assert (= (bytes.length all) (int (state-get "t.length"))) (room-stream-status h))
+            (assert (= (sha256-hex all) (state-get "t.sha")) "the bytes differ")
+            (assert (= (get-attr (room-stream-status h) "code") "done") (room-stream-status h))
+            (assert (get-attr (room-stream-status h) "e2ee") (room-stream-status h))
+            (t-say (str-concat "fingerprint " (room-stream-fingerprint h)))
+            (t-say (str-concat "ok, " (str (bytes.length all)) " bytes"))
+            (t-phase "done")
+            (quit 0))))
+    (catch (e) (t-failed e)))
