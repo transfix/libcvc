@@ -1489,36 +1489,11 @@ void parse_pos(const YAML::Node &n, Widget &w) {
 }
 
 // A §3.0.3b size/track value: "50%" (or a bare 0<v<1 fraction) -> percent;
-// "auto"/empty -> auto (fit); any other number -> pixels.
+// "auto"/empty -> auto (fit); any other number -> pixels (extent_from_text).
 Extent parse_extent(const YAML::Node &n) {
-  Extent e;
   if (!n || !n.IsScalar())
-    return e; // Auto
-  const std::string s = n.Scalar();
-  if (s.empty() || s == "auto")
-    return e;
-  if (s.back() == '%') {
-    e.unit = Unit::Percent;
-    try {
-      e.value = std::stof(s.substr(0, s.size() - 1));
-    } catch (const std::exception &) {
-    }
-    return e;
-  }
-  try {
-    const float v = std::stof(s);
-    if (v == 0.0f) {
-      // 0 = auto axis / no constraint (§3.0.3: "0 = auto", "0 = unbounded")
-    } else if (v > 0.0f && v < 1.0f) { // a fraction -> percent
-      e.unit = Unit::Percent;
-      e.value = v * 100.0f;
-    } else {
-      e.unit = Unit::Px;
-      e.value = v;
-    }
-  } catch (const std::exception &) {
-  }
-  return e;
+    return Extent{}; // Auto
+  return extent_from_text(n.Scalar());
 }
 
 // An image:'s or a player's size: (§5.11): W (a width in px; the height follows the picture),
@@ -2711,13 +2686,34 @@ CVC_ARI_NOINLINE void parse_row_select(Ctx &ctx, const YAML::Node &n, const std:
     ctx.warn(name + ": on_select: with select: none never runs");
 }
 
+// A table's `columns:` or `cells:` from state, `{bind: <key>}`: the key. A bind: that is no state
+// key (none, or an expression) is none; another key beside it is ignored. Both warn.
+CVC_ARI_NOINLINE std::string table_state_key(Ctx &ctx, const YAML::Node &m,
+                                             const std::string &where) {
+  for (const auto &kv : m)
+    if (kv.first.IsScalar() && kv.first.Scalar() != "bind" && kv.first.Scalar().rfind("x-", 0) != 0)
+      ctx.warn(where + " " + kv.first.Scalar() + ": is not { bind } — ignored");
+  std::string key = str(m, "bind");
+  const std::size_t at = key.find_first_not_of(" \t\r\n");
+  if (at == std::string::npos) {
+    ctx.warn(where + " has no bind: — none");
+    key.clear();
+  } else if (key[at] == '(') {
+    ctx.warn(where + " {bind} takes a state key, not an expression — none");
+    key.clear();
+  }
+  return key;
+}
+
 // A table's keys besides its cells: the sort's bind and on:, its columns (each a label, a width as
-// a col_widths entry takes it, and a sort key), rows:, and the grid they make (resizable: by
-// default, borders:, the header row); and its rows' selection (parse_row_select) with row_key:.
+// a col_widths entry takes it, and a sort key; or `{bind: key}`, from state each frame), rows:,
+// and the grid they make (resizable: by default, borders:, the header row); and its rows'
+// selection (parse_row_select) with row_key:.
 CVC_ARI_NOINLINE void table_keys(Ctx &ctx, const YAML::Node &n, const std::string &label,
                                  Widget &w) {
   const std::string name = "ari: table '" + (has(n, "id") ? str(n, "id") : label) + "'";
   std::vector<TableColumn> columns;
+  std::string columns_bind;
   if (const YAML::Node cols = n["columns"]; cols && cols.IsSequence()) {
     for (const YAML::Node &c : cols) {
       TableColumn col;
@@ -2734,8 +2730,10 @@ CVC_ARI_NOINLINE void table_keys(Ctx &ctx, const YAML::Node &n, const std::strin
       }
       columns.push_back(std::move(col));
     }
+  } else if (cols && cols.IsMap()) {
+    columns_bind = table_state_key(ctx, cols, name + ": columns:");
   }
-  if (columns.empty())
+  if (columns.empty() && columns_bind.empty())
     ctx.warn(name + " has no columns: — it draws nothing");
   w = table(std::string(), std::move(columns), str(n, "rows"), {}, str(n, "bind"), action(n),
             flag(n, "resizable", true));
@@ -2744,13 +2742,17 @@ CVC_ARI_NOINLINE void table_keys(Ctx &ctx, const YAML::Node &n, const std::strin
   w.layout.fill = flag(n, "fill"); // the rest of its window, both ways
   if (!has(n, "rows"))
     ctx.warn(name + " has no rows: — it draws its header alone");
-  if (has(n, "select") || has(n, "selection") || has(n, "on_select") || has(n, "on_activate") ||
-      has(n, "row_key")) {
+  const bool selects = has(n, "select") || has(n, "selection") || has(n, "on_select") ||
+                       has(n, "on_activate") || has(n, "row_key");
+  if (selects || !columns_bind.empty()) {
     auto spec = std::make_shared<TableSpec>(*w.table);
-    parse_row_select(ctx, n, name, SelectMode::Off, spec->select);
-    spec->row_key = str(n, "row_key");
-    if (!spec->row_key.empty() && spec->select.mode == SelectMode::Off)
-      ctx.warn(name + ": row_key: names rows for a selection, and it has no select: — unused");
+    spec->columns_bind = std::move(columns_bind);
+    if (selects) {
+      parse_row_select(ctx, n, name, SelectMode::Off, spec->select);
+      spec->row_key = str(n, "row_key");
+      if (!spec->row_key.empty() && spec->select.mode == SelectMode::Off)
+        ctx.warn(name + ": row_key: names rows for a selection, and it has no select: — unused");
+    }
     w.table = std::move(spec);
   }
 }
@@ -2782,18 +2784,37 @@ CVC_ARI_NOINLINE void parse_tree(Ctx &ctx, const YAML::Node &n, const std::strin
     ctx.warn(name + " has no bind: — it has no root, and shows nothing");
 }
 
-// A table: its keys, then its cells (the row template, one per column), as many as it has columns.
+// A table: its keys, then its cells (the row template, one per column), as many as it has columns;
+// or `cells: {bind: key}`, row i's column j the text at <key>.<i>.<j>. Columns and cells from
+// state go together: one from state with the other a list warns, and draws what it can (a list of
+// cells under columns from state: column j the list's cell j, empty past its end; cells from state
+// under a list of columns: those columns, each row's cells from state).
 CVC_ARI_NOINLINE void parse_table(Ctx &ctx, const YAML::Node &n, const std::string &label,
                                   Widget &w) {
   table_keys(ctx, n, label, w);
+  const std::string name = "ari: table '" + (has(n, "id") ? str(n, "id") : label) + "'";
+  const bool columns_bound = !w.table->columns_bind.empty();
+  if (const YAML::Node cells = n["cells"]; cells && cells.IsMap()) {
+    auto spec = std::make_shared<TableSpec>(*w.table);
+    spec->cells_bind = table_state_key(ctx, cells, name + ": cells:");
+    if (!spec->cells_bind.empty() && !columns_bound && !spec->columns.empty())
+      ctx.warn(name + ": cells: {bind} under a columns: list — row i's column j is the text at " +
+               spec->cells_bind + ".<i>.<j>; give columns: {bind} too, or a cell per column");
+    w.table = std::move(spec);
+    return;
+  }
   parse_seq(ctx, n["cells"], w.children);
   const std::size_t cols = w.table->columns.size(), cells = w.children.size();
-  const std::string name = "ari: table '" + (has(n, "id") ? str(n, "id") : label) + "'";
-  if (cells != cols && cols > 0)
+  if (columns_bound && cells > 0)
+    ctx.warn(name + ": columns: {bind} over a cells: list — column j draws the list's cell j, and "
+                    "a column past its end is empty; give cells: {bind} too");
+  else if (columns_bound)
+    ctx.warn(name + " has no cells: — its rows are empty; give cells: {bind}");
+  else if (cells != cols && cols > 0)
     ctx.warn(name + " has " + std::to_string(cells) + " cells: for " + std::to_string(cols) +
              " columns: — " +
              (cells > cols ? "the extra cells are dropped" : "the missing cells are empty"));
-  if (cells > cols)
+  if (cells > cols && !columns_bound)
     w.children.erase(w.children.begin() + static_cast<std::ptrdiff_t>(cols), w.children.end());
   for (Widget &c : w.children)
     if (!c.repeat.empty()) {

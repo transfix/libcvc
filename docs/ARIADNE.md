@@ -1488,6 +1488,55 @@ row, and a drag resizes one of them.
   Any other backend draws each header as a line of text (`Backend::table_header`'s default).
   (`ariadne_runtime_test` `AriadneTable.*`, `ariadne_ftxui_test` `*Table*`.)
 
+**Columns from state.** A table whose columns are known only at run time (a run collection's
+world parameters and metrics, a query's fields) takes them from state: `columns: {bind: <key>}`
+and `cells: {bind: <key>}`. The document names the keys; whatever fills them (a view class, a
+program, a data decoder) writes the columns and the cells, and the table follows them each frame.
+
+```yaml
+      - type: table
+        id: runs
+        rows: (state-get "runs.table.count")
+        columns: { bind: runs.table.columns }   # column j: runs.table.columns.<j>
+        cells: { bind: runs.table.cells }       # row i, column j: runs.table.cells.<i>.<j>
+        select: single
+        row_key: runs.table.keys.{i}
+        on_activate: (open-run (get-attr event "key"))
+```
+
+```text
+runs.table.columns.0.label = world      runs.table.cells.0.0 = 3f2a91
+runs.table.columns.0.width = 96         runs.table.cells.0.1 = 0.82
+runs.table.columns.1.label = success    runs.table.cells.1.0 = 77c0de
+runs.table.columns.1.sort  = success    runs.table.cells.1.1 = 0.64
+```
+
+- **The columns** are `<key>.0`, `<key>.1`, ... up to the first index that is not there. Each has
+  a `label`, a `width` (what a `col_widths` entry takes: px, `"N%"`, `auto`) and a `sort`, as a
+  column in the document has; a column with no `label` child is labelled with its own value, so
+  `(state-set "cols.0" "name")` makes a column. With no `<key>.0` the table draws nothing (the
+  collection is not read yet), and says nothing.
+- **The cells** are text: row `i`, column `j` is the text at `<key>.<i>.<j>`, as a `text: ""`
+  with that `bind:` draws it, and a cell with nothing there is empty. A cell that needs a widget
+  (a button, a colour) belongs in a table whose columns the document knows.
+- **Everything else is as it is.** `rows:`, the sort (`bind:`, `tree.<id>.sort`, and a click on a
+  header with a `sort` writing it), `select:`, `selection:`, `row_key:`, `on_select:`,
+  `on_activate:`, `context_menu:`, `fill:` and the widths at `tree.<id>.columns` work as they do
+  for a table the document spells out.
+- **When the columns change** (another count, a label, a width), the next frame draws the new
+  columns as a new grid: no backend applies the widths it kept for the old ones. The widths that
+  persist at `tree.<id>.columns` are kept with the labels they were drawn for, at
+  `tree.<id>.column_labels` (one a line); widths drawn for other labels are dropped, and the new
+  columns start at their own `width`. So a collection with other parameters never gets the last
+  one's widths, and the same collection opened again gets the widths the user gave it.
+- **Mixed** (`columns: {bind}` with a `cells:` list, or a `columns:` list with `cells: {bind}`)
+  is a load warning, and draws what it can: column `j` with the list's cell `j` (empty past the
+  list's end), or the document's columns with the cells from state.
+- **Inside a `repeat:`**, the outer `{i}` reaches both keys (`columns: {bind: views.{i}.cols}`).
+
+(`ariadne_runtime_test` `AriadneTableFromState.*`, `ariadne_ftxui_test`
+`ATableTakesItsColumnsAndCellsFromState`, `ariadne_loader_test` `TableFromState`.)
+
 **Selecting rows.** A table's rows select when it has a `select:`, and take a double-click and a
 menu of their own (the data browser's datasets, a process table's processes):
 
@@ -8804,7 +8853,8 @@ Widgets and scene binds use the same rule, which is why a widget `bind:` and a s
 **Grid sizes (§11.4).** A grid the user can resize keeps its sizes under its id, the way a
 window keeps `tree.<id>.geometry`: a row split's pane heights in `tree.<id>.tracks`, a
 resizable table's column widths in `tree.<id>.columns`. A `type: table` (*Tables* in §5.3) is
-such a grid: its columns' widths persist the same way, under the table's id. A grid's id is its `id:`, else its
+such a grid: its columns' widths persist the same way, under the table's id (one whose columns are
+from state keeps their labels beside them, in `tree.<id>.column_labels`). A grid's id is its `id:`, else its
 `label:`, else one the walk makes from where the grid sits in the document (`~0_2_1`, the child
 index at each level), so two unnamed grids in one window never share a backend table or a key.
 That id moves when the document's structure above the grid changes, so give a grid whose sizes

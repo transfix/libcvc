@@ -1213,6 +1213,12 @@ add_test(NAME cvcgl_imgui_tabs_list COMMAND cvcgl_imgui_tabs_list)
 add_executable(cvcgl_imgui_table test/cvcgl_imgui_table.cpp)
 target_link_libraries(cvcgl_imgui_table PRIVATE cvcGL)
 add_test(NAME cvcgl_imgui_table COMMAND cvcgl_imgui_table)
+# ... a table whose columns and cells are from state (columns: {bind}, cells: {bind}): its headers
+# and cells, a header's sort, and another set of columns drawn as a new ImGui table at its own
+# widths, not the widths ImGui kept for the set before. Bare context (no GL).
+add_executable(cvcgl_imgui_table_from_state test/cvcgl_imgui_table_from_state.cpp)
+target_link_libraries(cvcgl_imgui_table_from_state PRIVATE cvcGL)
+add_test(NAME cvcgl_imgui_table_from_state COMMAND cvcgl_imgui_table_from_state)
 # SDK-7: a table's selectable rows (a click, Ctrl, a double-click, a row's button keeping its
 # click, a row's menu) and the tree (its arrow, a click, a double-click, a node's menu), through
 # ImGui's own mouse input on a bare context (no GL).
