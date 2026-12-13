@@ -43,10 +43,12 @@ struct Value;
 //   policy       the movement veto (max_speed, allow_vertical) and the energy budget
 //   controllers  what turns an intent into forces: a kernel by name and version, and its params
 //
-// Every avatar has the first archetype and moves with the first controller it allows (WD2; a
-// participant's own pick comes with WD4 and WD6). default_world_rules() is what the conference
-// had compiled in before: a 70 kg, 0.5 x 0.5 x 1.7 m person, a 4 m/s cap, and the walker, now
-// walker@2 (walker@1 on land; wading and swimming in water, OW9c).
+// An avatar has the first person archetype and moves with the first controller it allows (WD2),
+// until its participant picks another (holon::set_archetype, the Avatar window's Body picker): a
+// vehicle (section 18.6), or another person -- its own body and controller, a G1 on humanoid@1
+// among people on walker@2 (ARIADNE_WORLDS.md section 18.12). default_world_rules() is what the
+// conference had compiled in before: a 70 kg, 0.5 x 0.5 x 1.7 m person, a 4 m/s cap, and the
+// walker, now walker@2 (walker@1 on land; wading and swimming in water, OW9c).
 
 struct world_physics {
   cvc::physics::vec3 gravity{0.0, 0.0, -9.80665}; // m/s^2
@@ -80,7 +82,9 @@ struct avatar_controller {
   // The kernel's knobs. The walker's walk_speed (m/s) is what a client's walk keys ask for; the
   // run a client may add is capped by the policy's max_speed. walker@2's swimming knobs
   // (avatar_swim, avatar_physics.h; ARIADNE_WORLDS.md section 18.10.2) are walker@1's walker in
-  // the water; walker@1 has only walk_speed (and jump_speed, 4 when left out).
+  // the water; walker@1 has only walk_speed (and jump_speed, 4 when left out). humanoid@1's
+  // (avatar_humanoid, avatar_physics.h; section 18.12): max_vx, max_vy, max_wz, k_yaw, and the
+  // walk_speed a client's walk keys ask for (within max_vx).
   std::map<std::string, double> params{
       {"walk_speed", 2.0},   {"wade_depth", 0.3},  {"swim_depth", 1.2},   {"wade_slow", 0.6},
       {"swim_speed", 1.0},   {"swim_sprint", 1.8}, {"swim_force", 300.0}, {"dive_speed", 0.8},
@@ -406,23 +410,28 @@ struct world_rules {
   bool operator==(const world_rules &) const = default;
   const vehicle_archetype *find_vehicle(const std::string &id) const;
 
-  // The person every avatar's body is: the first archetype that is not a vehicle (the default
-  // person when there is none). A participant whose archetype is a vehicle drives that instead
-  // (holon::set_archetype), and is this person when it gets out of it.
+  // The room's person: the first archetype that is not a vehicle (the default person when there
+  // is none), every avatar's body until its participant picks another person (holon::body_of). A
+  // participant whose archetype is a vehicle drives that instead (holon::set_archetype), and is
+  // its person when it gets out of it.
   const avatar_archetype &avatar() const;
   // An archetype by id; null for none.
   const avatar_archetype *find_avatar(const std::string &id) const;
-  // The avatar's controller: the first its archetype allows, as `controllers` defines it (the
-  // default walker@2 when that is missing).
+  // The room's person's controller (controller_of(avatar())).
   const avatar_controller &controller() const;
+  // An archetype's controller: the first it allows, as `controllers` defines it (the default
+  // walker@2 when that is missing).
+  const avatar_controller &controller_of(const avatar_archetype &a) const;
   const avatar_controller *find_controller(const std::string &id) const;
 };
 
 world_rules default_world_rules();
 
-// Whether this build runs KERNEL@VERSION: walker@1 and walker@2 so far (WD4 brings a catalog). A
-// client never checks: an older build predicts walker@2 as walker@1 (the same on land) and is
-// corrected in water.
+// Whether this build runs KERNEL@VERSION: walker@1, walker@2 and humanoid@1 so far (WD4 brings a
+// catalog). A client never checks: an older build predicts walker@2 as walker@1 (the same on land)
+// and is corrected in water. humanoid@1 is known in every build: one without MuJoCo, or a holon
+// that cannot find the robot's model, walks its avatars as walker@1's boxes (holon.h), and a client
+// predicts a humanoid with the walker unless it asks for the full model.
 bool controller_kernel_known(const std::string &kernel, int version);
 
 // "" or what is wrong with RULES: an archetype's body that is not finite and positive, an id
@@ -435,7 +444,8 @@ std::string check_world_rules(const world_rules &rules);
 //
 //   world:
 //     avatars:
-//       archetypes:                 # replaces the default list; the first is every avatar's
+//       archetypes:                 # replaces the default list; the first person is every
+//                                   # avatar's until its participant picks another
 //         person: { body: { mass: 70, width: 0.5, height: 1.7, density: 985 },
 //                   controllers: [walker@2] }
 //       policy:                     # each key given replaces the default

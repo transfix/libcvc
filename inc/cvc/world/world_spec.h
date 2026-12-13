@@ -96,6 +96,12 @@ std::string world_spec_json(const world_spec &s);
 // Params it leaves out take generated_world_params' defaults.
 world_spec world_spec_from_json(const std::string &text);
 
+// The spec's params as its canonical bytes write them: every effective parameter's name and its
+// value as JSON text (a decimal of at most six fractional digits or an integer, or a string with
+// its quotes, enums by name: "amp_m" -> "37.5", "city" -> "\"districts\""). The seed is not one.
+// What a reader lists or groups worlds by, and what a family's base and ranges are written in.
+std::map<std::string, std::string> world_spec_params(const world_spec &s);
+
 // The id: the lowercase hex SHA-256 of world_spec_canonical (64 characters).
 std::string world_id(const world_spec &s);
 // The id's display form: its first 12 characters.

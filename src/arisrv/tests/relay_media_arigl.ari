@@ -1,0 +1,151 @@
+# Two participants' audio and video on their documents' relay: link (ARIADNE_CALLS.md §3.2,
+# CR2b): the ctests arisrv_relay_media_arigl_* run it twice at once with `arigl snapshot --relay
+# URL --relay-room ctest`, as Alice and Bob, through src/arisrv/tests/relay_pair.py, with SDL's
+# dummy audio driver as the output device. Neither is in arigl's conference mode: the media goes on
+# the link the relay: block joined, and only with link: "relay".
+#
+# Each joins the room (room-join on its relay: link) and finds the other in the roster by name.
+#
+#   --role send    captures a 440 Hz tone as its mic and a synthetic camera, each with link:
+#                  "relay", and waits for the other's media to arrive on the link:
+#                    camera  relay.media.<pid>.camera holds the stream made for the peer's camera
+#                    mic     relay.media.<pid>.jb.buffered has held some of the peer's voice
+#   --role nolink  captures the same without link:, so the link sends none of it (no publishing
+#                  without link:). Its stream_view on link "relay" takes in the link's media, and it
+#                  waits for the other's.
+#   --none yes     (with send) the other is a nolink: for 300 ticks after it is found, nothing of
+#                  its camera or its voice may arrive.
+#   --role late    receiving is opt-in: beside an arigl conference user (which sends from the
+#                  start), it names no link at first, so for 300 ticks after it finds the other,
+#                  none of the other's camera or voice may arrive (none is taken in: no stream, no
+#                  voice). Then it shows its stream_view on link "relay" and sends its own capture
+#                  with link: "relay", and waits for the other's media as send does.
+#
+# Each prints "relay_media_arigl <name>: ok, ..." and goes on sending for 10 s, then quits 0. A
+# budget of 1500 ticks (75 s at snapshot's 20 frames a second) quits 1, saying what it lacked.
+meta: { name: audio and video on a relay link, min_libcvc: 4.0.16 }
+requires: [room-join, room-roster, stream-open, stream-capture-audio, stream-capture-camera,
+           stream_view]
+relay:
+  room: ctest
+
+args:
+  name: { type: string, default: Alice, help: "this participant's name" }
+  peer: { type: string, default: Bob, help: "the other participant's name" }
+  role: { type: string, default: send, help: "send | nolink | late" }
+  none: { type: string, default: "no", help: "yes: expect nothing from the other (a nolink)" }
+
+root:
+  # On link "relay": the link takes in the relay's media from the first time it is drawn (not
+  # before t.view, for --role late).
+  - type: stream_view
+    link: relay
+    size: [160, 120]
+    visible_when: (= (state-get "t.view") "1")
+
+functions: |
+  (defun t-say (s)
+    (print (str-concat "relay_media_arigl " (state-get "args.name") ": " s)))
+  (defun t-phase (p) (state-set "t.phase" p))
+  (defun t-has (key) (and (state-exists key) (not (= (state-get key) ""))))
+  (defun t-pid (name)
+    (set found "")
+    (for p (room-roster "ctest")
+      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) #f))
+    found)
+  (defun t-camera () (t-has (str-concat "relay.media." (state-get "t.peer") ".camera")))
+  (defun t-mic ()
+    (set held #f)
+    (set key (str-concat "relay.media." (state-get "t.peer") ".jb.buffered"))
+    (if (t-has key)
+        (for ms (string.split (state-get key) ",") (if (not (= ms "0")) (set held #t) #f))
+        #f)
+    held)
+  ; A tone mic and a synthetic camera, sent on link "relay" when LINK (else captured only).
+  (defun t-open-media (link)
+    (set mic (stream-open (dict "id" "mic" "codec" "f32" "rate" 48000 "ch" 1
+                                "frames_per_chunk" 1024 "subscriber_depth" 8
+                                "expected_subscribers" 2)))
+    (set mic-opts (dict "rate" 48000 "ch" 1 "frames" 1024 "tone" (dict "hz" 440)))
+    (if link (set mic-opts (dict "rate" 48000 "ch" 1 "frames" 1024 "tone" (dict "hz" 440)
+                                 "link" "relay")) #f)
+    (set r (stream-capture-audio (get-attr mic "token") mic-opts))
+    (if (not (get-attr r "ok")) (t-say (str-concat "the mic: " (str (get-attr r "error")))) #f)
+    (set cam (stream-open (dict "id" "camera" "codec" "mjpeg" "w" 320 "h" 240 "stride" 1280
+                                "expected_subscribers" 3)))
+    (set cam-opts (dict "synthetic" #t "w" 320 "h" 240 "hz" 15 "jpeg" #t "quality" 60))
+    (if link (set cam-opts (dict "synthetic" #t "w" 320 "h" 240 "hz" 15 "jpeg" #t "quality" 60
+                                 "link" "relay")) #f)
+    (set r (stream-capture-camera (get-attr cam "token") cam-opts))
+    (if (not (get-attr r "ok")) (t-say (str-concat "the camera: " (str (get-attr r "error")))) #f))
+
+init: |
+  (state-set "t.frames" 0)
+  (state-set "t.peer" "")
+  (state-set "t.view" (if (= (state-get "args.role") "late") "0" "1"))
+  (t-phase "join")
+
+on_tick: |
+  (state-set "t.frames" (+ 1 (int (state-get "t.frames"))))
+  (if (> (int (state-get "t.frames")) 1500)
+      (begin
+        (t-say (str-concat "gave up at phase " (str (state-get "t.phase")) ", peer pid '"
+                           (str (state-get "t.peer")) "', camera " (if (t-camera) "yes" "no")
+                           ", mic " (if (t-mic) "yes" "no") ", relay.status "
+                           (str (state-get "relay.status"))))
+        (quit 1)))
+  (if (and (= (state-get "t.phase") "join") (= (state-get "relay.status") "joined"))
+      (begin
+        (room-join "" "ctest" (dict "name" (state-get "args.name")))
+        (if (not (= (state-get "args.role") "late"))
+            (t-open-media (= (state-get "args.role") "send"))
+            #f)
+        (t-phase "find")))
+  (if (= (state-get "t.phase") "find")
+      (begin
+        (set pid (t-pid (state-get "args.peer")))
+        (if (not (= pid ""))
+            (begin
+              (state-set "t.peer" pid)
+              (state-set "t.found" (state-get "t.frames"))
+              (t-phase "wait"))
+            #f)))
+  ; Late: 300 ticks of nothing taken in from the other, before this document names the link.
+  (if (and (= (state-get "t.phase") "wait") (= (state-get "args.role") "late")
+           (= (state-get "t.view") "0"))
+      (begin
+        (if (or (t-camera) (t-mic) (state-exists "relay.media"))
+            (begin
+              (t-say "FAILED: the link took in media before the document named it")
+              (quit 1))
+            #f)
+        (if (> (- (int (state-get "t.frames")) (int (state-get "t.found"))) 300)
+            (begin
+              (t-say "nothing taken in before link: \"relay\"; naming it now")
+              (state-set "t.view" "1")
+              (t-open-media #t))
+            #f)))
+  ; Expecting nothing: 300 ticks of none of the other's camera or voice.
+  (if (and (= (state-get "t.phase") "wait") (= (state-get "args.none") "yes"))
+      (begin
+        (if (or (t-camera) (t-mic))
+            (begin
+              (t-say (str-concat "FAILED: media came from " (state-get "args.peer")
+                                 ", which sent with no link:"))
+              (quit 1))
+            #f)
+        (if (> (- (int (state-get "t.frames")) (int (state-get "t.found"))) 300)
+            (begin
+              (t-say (str-concat "ok, nothing from " (state-get "args.peer")))
+              (state-set "t.done" (state-get "t.frames"))
+              (t-phase "linger"))
+            #f)))
+  (if (and (= (state-get "t.phase") "wait") (not (= (state-get "args.none") "yes"))
+           (= (state-get "t.view") "1") (t-camera) (t-mic))
+      (begin
+        (t-say (str-concat "ok, camera and mic from " (state-get "args.peer")))
+        (state-set "t.done" (state-get "t.frames"))
+        (t-phase "linger")))
+  (if (and (= (state-get "t.phase") "linger")
+           (> (- (int (state-get "t.frames")) (int (state-get "t.done"))) 200))
+      (quit 0))

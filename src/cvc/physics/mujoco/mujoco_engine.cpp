@@ -98,6 +98,14 @@ double dot(const mjtNum *a, const std::vector<mjtNum> &b) {
   return s;
 }
 
+// Raise the geom `floor` by `height` (m).
+void raise_floor(mjSpec *s, const std::string &floor, double height) {
+  mjsElement *fe = mjs_findElement(s, mjOBJ_GEOM, floor.c_str());
+  if (!fe)
+    throw std::runtime_error("no geom named '" + floor + "' to raise to the floor's height");
+  mjs_asGeom(fe)->pos[2] += height;
+}
+
 // Replace the geom `floor` with an hfield geom holding `g`, in the world body, with the floor's
 // contact and visual parameters.
 void add_terrain(mjSpec *s, const std::string &floor, const mujoco_grid &g) {
@@ -165,6 +173,8 @@ public:
       throw std::runtime_error(o.model + ": " + err);
     if (grid)
       add_terrain(spec.get(), o.floor, *grid);
+    else if (o.floor_height != 0.0)
+      raise_floor(spec.get(), o.floor, o.floor_height);
     if (o.timestep > 0.0)
       spec->option.timestep = o.timestep;
     if (o.energy)
@@ -306,6 +316,8 @@ public:
   int actuator_qvel(int i) const override { return at(i).qvel; }
   double force_min(int i) const override { return at(i).fmin; }
   double force_max(int i) const override { return at(i).fmax; }
+  double joint_min(int i) const override { return at(i).joint_limited ? at(i).jmin : -kInf; }
+  double joint_max(int i) const override { return at(i).joint_limited ? at(i).jmax : kInf; }
   double mass() const override { return mj_getTotalmass(_m.get()); }
   double timestep() const override { return _m->opt.timestep; }
   double time() const override { return _d->time; }

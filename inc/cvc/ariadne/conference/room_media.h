@@ -80,6 +80,12 @@ public:
   double queued_s() const;
   void close();
 
+  // The app's one output, which every client of the app plays through: what the host installed
+  // (arigl opens its device on it), or, the first time one is asked for, one with no device (ari
+  // in a terminal: voices are taken in and never played).
+  static void install(cvc::app &app, std::shared_ptr<media_output> out);
+  static std::shared_ptr<media_output> for_app(cvc::app &app);
+
 private:
   std::unique_ptr<cvc::voice_mixer> _mixer;
   std::string _log_prefix;
@@ -98,6 +104,13 @@ public:
     // frame (a browser, whose transport, audio and frames share the page's thread).
     bool audio_threads = true;
     std::string log_prefix = "room media"; // what its lines on stderr begin with
+    // A relay link's media (ARIADNE_CALLS.md §3.2), not arigl's conference session's:
+    //   - its voices' keys in the shared mixer begin with "<base>/", so one mixer holds every
+    //     link's (arigl's conference keys them by pid alone);
+    //   - <base>.publish.<kind> holds the token it sends as KIND, and a stream that closes stops
+    //     being sent: its key is cleared, and a camera's video.off set;
+    //   - stop() takes its voices out of the mixer, and clears <base>.media, .publish and .audio.
+    bool link = false;
   };
   room_media_client(cvc::app &app, std::shared_ptr<media_output> out, options o);
   ~room_media_client();
@@ -116,10 +129,17 @@ public:
 
   // ── what this participant sends ──
   // Send the local stream TOKEN as KIND ("camera" or "mic"); "" sends none. A token that changes
-  // (the document opened the stream again) is bound afresh.
+  // (the document opened the stream again) is bound afresh. Any thread (a document's verb).
   void publish(const std::string &kind, const std::string &token);
   // The camera turned off by its user: none of its frames are sent, and the room is told.
   void set_camera_off(bool off);
+  // The mic turned off: none of its chunks are sent.
+  void set_mic_off(bool off);
+  // Whichever of our streams is TOKEN, off (MUTED) or on again: the camera's video.off, or the
+  // mic's sending. False when TOKEN is not one it sends. Any thread.
+  bool mute(const std::string &token, bool muted);
+  // options::base, where its state is.
+  const std::string &base() const;
   // A peer's local controls (this host's mix only): VOLUME (below 0 keeps it), whether its audio
   // is skipped, whether its video stops. A pid that has sent nothing yet is ignored.
   void set_peer_controls(const std::string &pid, float volume, bool audio_muted, bool video_muted);
@@ -148,7 +168,8 @@ public:
   // A browser's audio step between frames: the mic sent, and peers' voices taken in.
   void audio_tick();
 
-  // Close every peer's camera stream, stop the mic's sender, and detach. Idempotent.
+  // Close every peer's camera stream, stop the mic's sender, and detach; from then on the relay's
+  // frames are dropped. A link's voices leave the mixer, and its state goes. Idempotent.
   void stop();
 
   // Unit tests: the number of peers it has heard from, and peer PID's voice chunks taken in.
