@@ -8025,7 +8025,7 @@ document imports one by its path there: `cvc://components/<collection>/<file>.ar
 |---|---|
 | `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function`, `volume_filters` |
 | `mesh/` | `mesh_tools`, `fe_controls`, `contour_tiler`, `tight_cocone` |
-| `mol/` | `molecule_view` (arimol's windows; TexMol's later phases add theirs) |
+| `mol/` | `molecule_view`, `surface` (arimol's windows; TexMol's later phases add theirs) |
 | `dev/` | `processes`, `py_console`, `state_inspector`, `exec_console` |
 | `params/` | a generated panel for each parameter table (*Parameter panels*, below) |
 
@@ -8080,6 +8080,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `contour_tiler` (`mesh/`) | a `contour_lab` node (§5.4; args `node`, default `contours`, `title`, `id` and `slices`, the slice range's slider end): the component picker, the slice range, the tiler's parameters, Tile, Stop and Load, and a progress bar naming the slice pair |
 | `tight_cocone` (`mesh/`) | no node: a point set the app holds, a dataset's geometry (args `source`, default `points`, and `item`, default `geometry`), and Tight Cocone's surface through it ([`tight_cocone.h`](../inc/cvc/geometry/tight_cocone.h), VolumeRover's TightCocone). Run starts `cocone.tight-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `tight_cocone`; the table's fields, [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(tight-cocone-step JOB RESULT)` from `on_tick`: it seeds the parameters, and once a run is done puts its surface in the dataset RESULT (arg `result`, default the source) as the output `surface` (`data-put`, §5.17), its counts under `<job>.info.*`; a node with `source: { data: <result>, item: surface }` draws it. `examples/ariadne/documents/tight_cocone_lab.ari` is the demo |
 | `molecule_view` (`mol/`) | a `molecule` node (§5.4; args `node`, default `molecule`, `title`, `id` and `pick`, an `input: pick` viewport's key, default `molecule_pick`): the entry and its counts, the build's progress, style, colouring, which atoms, the sizes the style uses, a row per chain to show or hide it, and the atom a pick landed on. It loads no file; `examples/ariadne/documents/molecule_view.ari` is the demo (1GRL and 4HVP) |
+| `surface` (`mol/`) | no node: a molecule the app holds, a dataset's molecule (args `source`, default `molecule`, and `item`, default `molecule`), and its molecular surface ([`surface.h`](../inc/cvc/mol/surface.h), TexMol's molecular surface): an SES field ([`ses.h`](../inc/cvc/mol/ses.h)) or a Gaussian blur ([`blur.h`](../inc/cvc/mol/blur.h)), then the isosurface through it. Run starts `mol.ses-start` or `mol.blur-start` on `data.<source>.<item>` and then `mol.surface-start` on the field, with the parameters at `<job>.ses.*`, `<job>.blur.*` and `<job>.params.*` (arg `job`, default `mol_surface`) in PP1's generated panels (the `mol_ses`, `mol_blur` and `mol_surface` tables), its progress, the stage and Stop in the window. Call `(mol-surface-step JOB RESULT)` from `on_tick`: it seeds the parameters, and once the surface is done puts it in the dataset RESULT (arg `result`, default the source) as the output `surface`, beside the molecule, and the field as `field` (`data-put`, §5.17), with the isovalue, the triangles, the area and the volume under `<job>.info.*`. arimol includes it |
 | `pocket_tunnel` (`cvc://components/mesh/pocket_tunnel.ari`) | no node: a surface the app holds, a dataset's geometry (args `source`, default `surface`, and `item`, default `geometry`; only its points are read), and its pockets, tunnels and voids ([`pocket_tunnel.h`](../inc/cvc/geometry/pocket_tunnel.h), VolumeRover's and TexMol's PocketTunnel). Run starts `pocket-tunnel.compute-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `pocket_tunnel`), shown in PP1's generated panel (§7.5 of the apps roadmap; the table's fields, [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(pocket-tunnel-step JOB RESULT)` from `on_tick`: once a run is done it puts the shown features' facets, in the legacy colours, in the dataset RESULT (arg `result`, default the source) as the output `pockets`, and the counts and each shown feature's mouths and volume under `<job>.info.*`. `examples/ariadne/documents/protein_features_lab.ari` is the demo |
 | `secondary_structures` (`cvc://components/mesh/secondary_structures.ari`) | no node: a surface the app holds (a map's isosurface, in Å for a molecule; args `source`, default `surface`, and `item`, default `geometry`), and its helices and sheets ([`secondary_structures.h`](../inc/cvc/geometry/secondary_structures.h), VolumeRover's and TexMol's SecondaryStructures). Run starts `secondary-structures.compute-start` on it; Select runs `secondary-structures.select-start` on the skeleton the last run kept, with the helix and sheet parameters as they are now (keys under `<job>.select`). The parameters are at `<job>.params.*` (arg `job`, default `secondary_structures`) in PP1's generated panel. Call `(secondary-structures-step JOB RESULT)` from `on_tick`: it puts a finished run's or Select's helices (cylinders), sheets (polygons) and skeleton (lines) in the dataset RESULT as the outputs `helices`, `sheets` and `skeleton`, and the counts, the helices' lengths and the sheets' areas under `<job>.info.*`. `examples/ariadne/documents/protein_features_lab.ari` is the demo |
 | `curation` (`cvc://components/mesh/curation.ari`) | no node: a surface the app holds, a dataset's geometry (args `source`, default `surface`, and `item`, default `geometry`; only its points are read), with all but its largest pockets and tunnels filled ([`surface_curation.h`](../inc/cvc/geometry/surface_curation.h), VolumeRover's Curation). Run starts `curation.compute-start` on `data.<source>.<item>` with the parameters at `<job>.params.*` (arg `job`, default `curation`), shown in PP1's generated panel (the merge ratio, the pockets and tunnels kept, Tight Cocone's angles; [PORT_PARAMETERS.md](PORT_PARAMETERS.md)), its progress and Stop in the window. Call `(curation-step JOB RESULT)` from `on_tick`: once a run is done it puts the curated surface, a new geometry, in the dataset RESULT (arg `result`, default the source) as the output `curated`, beside the input, and the counts and every feature's mouths, volume and whether it was kept under `<job>.info.*` |
@@ -10787,6 +10788,47 @@ that joins relays has these verbs (ari, arigl, arigl-web):
   Even then it never signs with this device's keys or learns them (`device-sign-challenge`,
   `relay-device-key`), and `relay-open` reaches only a relay its own network does (a `net.origin`
   grant), as its `relay:` block does.
+
+#### 9.8.11 Media on a link: `link:`
+
+A document sends its mic and camera on a relay link, and shows the other members' cameras from
+it, by naming the link (ARIADNE_CALLS.md §3.2). H is a handle its `relay-open` returned, or
+`"relay"` for its `relay:` block:
+
+| verb / widget | with `link: H` |
+|---|---|
+| `(stream-capture-audio TOKEN (dict ... "link" H))` | the capture is sent on H as this member's mic |
+| `(stream-capture-camera TOKEN (dict ... "link" H))` | ... as its camera |
+| `(stream-set-muted TOKEN M (dict "link" H))` | on H too: the camera's `video.off`, or the mic's chunks not sent |
+| `type: stream_view` with `link: H`, `peer: PID` | that member's camera on H |
+
+- **Nothing is sent without `link:`.** Without it the verbs work as they always have: in arigl's
+  conference mode the conference sends the document's camera and mic, and otherwise a capture is
+  local, and nothing sends it. A document with a camera or mic preview never starts sending them
+  to a room unless it says so.
+- **Only on a link it holds.** A document sends on its own `relay:` block's link, or on a link its
+  own `relay-open` opened. A mounted application that shares its host's connection holds no
+  `"relay"` link, and no application can send on another's handle: the verb answers `ok: #f`, and
+  why.
+- **A link takes in media once the document first names it** (a capture, a mute or a
+  `stream_view` with `link: H`): from then on the members' voices play through the host's one
+  output, and their cameras are streams. Until then the relay's media frames for it are dropped,
+  as they always were for a `relay:` document.
+- **What it shows**, under the link's state (`relays.<H>`, or `relay` for the `relay:` block):
+  `media.<pid>.camera`, the stream token for that member's camera (a `stream_view` can bind it);
+  `media.<pid>.talking`; `media.<pid>.jb.*` and `audio.*`, its jitter buffers, as the conference's
+  are (cvc://components/audio_buffers.ari); and `publish.camera` and `publish.mic`, the tokens it
+  sends. The document sets `peer.<pid>.vol` (a gain, 1 at unity) and `peer.<pid>.muted` there for
+  this host's own mix of each member.
+- **It stops at once** when the capture's stream closes (a camera then shows as off to the others),
+  or when the link closes: what it sent stops, its members' voices leave the mix, and its state
+  goes.
+- **One output.** Every link's voices, and arigl's conference's, mix to one device. A call and the
+  conference can both be open: in arigl's conference mode a document has `relay-open` too, and once
+  a link is open the conference sends only its own participant and takes only its room, as each
+  link does. Muting the conference during a call is the call components' job.
+- **Not on links yet:** the fast lane (a link's media rides its connection) and the room's
+  distance fade (a link's members play at their volume).
 
 ---
 

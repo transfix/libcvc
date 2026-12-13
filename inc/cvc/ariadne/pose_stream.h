@@ -66,6 +66,8 @@ struct pose_subject {
   cvc::physics::body_state state;
   double steer = 0.0;
   bool due = true; // false: it stays known to the viewer, but no entry this step
+  // A humanoid's joint block now (humanoid_pose.h's bytes); empty for anything else.
+  std::string joints;
 };
 
 class pose_stream_encoder {
@@ -102,6 +104,12 @@ public:
   bool ack(std::uint32_t seq);
   // The tick `pid` was last committed at, 0 if never (or since it went).
   std::uint64_t last_sent_tick(const std::string &pid) const;
+  // A subject's joint block goes into its entry when it is new to the connection, or has changed
+  // and was last put in at least `ticks` ago (0, the default: whenever it changed): the room's
+  // relay sends them about 30 times a second (room_pose_relay::config::joints_interval_ticks).
+  // An entry is written for a block due even when the pose has not moved. A block is absolute,
+  // so a snapshot that is lost costs only until the next one.
+  void set_joints_interval(std::uint64_t ticks);
 
 private:
   struct impl;
@@ -116,6 +124,9 @@ struct pose_sample {
   std::string pid;
   cvc::physics::body_state state;
   std::optional<double> steer;
+  // The joint block the entry carried (humanoid_pose.h's bytes; pose_snapshot::kCarriesJoints),
+  // empty when it carried none: the participant's last one still holds.
+  std::string joints;
   // The stream no longer carries PID (it went out of the viewer's area of interest, or left): no
   // state. A participant's comes and goes with the roster instead; an entity's playout lets it go.
   bool gone = false;

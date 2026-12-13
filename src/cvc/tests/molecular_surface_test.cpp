@@ -18,17 +18,33 @@
 //   - 1GRL: the mesh's own area and enclosed volume agree with the field's;
 //   - T7: budgets 97, 4096 and 0 give the same surface; progress is monotone; cancel; the job;
 //   - bad parameters and fields;
-//   - T6: two apps' fields at once on two threads.
+//   - T6: two apps' fields at once on two threads;
+//   - the component (cvc://components/mol/surface.ari): it loads clean, and headless, over a
+//     molecule the app holds, Run makes the field and then its surface (SES, then a blur) and puts
+//     them beside the molecule with the core's numbers; the same in two apps at once.
 
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cvc/ariadne/app_runtime.h>
+#include <cvc/ariadne/ariadne.h>
+#include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/data.h>
+#include <cvc/ariadne/loader.h>
+#include <cvc/ariadne/uri.h>
 #include <cvc/core/app.h>
 #include <cvc/mol/blur.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/mol/molecule_intrinsics.h>
 #include <cvc/mol/ses.h>
 #include <cvc/mol/surface.h>
+#include <cvc/state/state.h>
+#include <filesystem>
 #include <gtest/gtest.h>
+#include <memory>
+#include <string>
 #include <thread>
+#include <vector>
 
 namespace mol = cvc::mol;
 
@@ -282,4 +298,313 @@ TEST(MolSurface, TwoAppsAtOnce) {
   tb.join();
   EXPECT_TRUE(same(sa, sb));
   EXPECT_GT(sa.area, 0.0);
+}
+
+// ---- the component --------------------------------------------------------------------------
+
+namespace {
+
+namespace fs = std::filesystem;
+using steady = std::chrono::steady_clock;
+
+fs::path ariadne_dir() { return fs::path(kRepo) / "src" / "cvc" / "ariadne"; }
+
+bool have_yaml() {
+  cvc::app probe;
+  return cvc::ariadne::load_string(probe, "meta: { min_libcvc: \"0.0.0\" }\n").ok;
+}
+
+// A backend that draws nothing and clicks the button named `click` once.
+struct ClickBackend : cvc::ariadne::Backend {
+  std::string click;
+  cvc::ariadne::Capabilities capabilities() const override {
+    cvc::ariadne::Capabilities c;
+    c.windows = true;
+    return c;
+  }
+  bool begin_main_menu_bar() override { return false; }
+  void end_main_menu_bar() override {}
+  bool begin_menu(const char *) override { return false; }
+  void end_menu() override {}
+  bool begin_window(const char *, const char *, const cvc::ariadne::Size &, float,
+                    bool *) override {
+    return true;
+  }
+  void end_window() override {}
+  void push_id(const char *) override {}
+  void pop_id() override {}
+  bool begin_grid(const cvc::ariadne::Layout &, const char *) override { return true; }
+  void grid_next_cell() override {}
+  void end_grid() override {}
+  void text_line(const char *) override {}
+  void text_value(const char *, const std::string &) override {}
+  void separator() override {}
+  bool button(const char *l) override {
+    if (click == l) {
+      click.clear();
+      return true;
+    }
+    return false;
+  }
+  bool menu_item_action(const char *) override { return false; }
+  cvc::ariadne::BoolEdit menu_item_toggle(const char *, bool) override { return {}; }
+  cvc::ariadne::BoolEdit checkbox(const char *, bool) override { return {}; }
+  cvc::ariadne::IntEdit slider_int(const char *, const char *, int, int, int) override {
+    return {};
+  }
+  cvc::ariadne::DoubleEdit slider_double(const char *, const char *, double, double, double,
+                                         const char *) override {
+    return {};
+  }
+  cvc::ariadne::IndexEdit combo(const char *, int, const std::vector<std::string> &) override {
+    return {};
+  }
+  cvc::ariadne::StringEdit input_text(const char *, const char *, const std::string &,
+                                      bool) override {
+    return {};
+  }
+};
+
+template <class T> std::shared_ptr<const T> payload(const boost::any &a) {
+  if (const auto *p = boost::any_cast<std::shared_ptr<const T>>(&a))
+    return *p;
+  if (const auto *p = boost::any_cast<std::shared_ptr<T>>(&a))
+    return *p;
+  if (const T *p = boost::any_cast<T>(&a))
+    return std::make_shared<const T>(*p);
+  return nullptr;
+}
+
+// One app running the component headless over 1GRL, as component_run.ari has it: its jobs under
+// ui.ms.ms, the molecule in the dataset ui.ms.data.mol.
+struct ComponentRun {
+  cvc::app app;
+  ClickBackend be;
+  std::unique_ptr<cvc::ariadne::AppRuntime> art;
+  std::vector<std::string> problems;
+
+  explicit ComponentRun(std::shared_ptr<const mol::molecule> m) {
+    cvc::install_molecule_intrinsics(app);
+    cvc::ariadne::register_data_generator(
+        app, "mol_surface_test_molecule", [m](cvc::ariadne::DataDecode &d) {
+          d.out("molecule").value(std::to_string(m->atoms.size()));
+          d.out("molecule").data(boost::any(m));
+          return std::vector<cvc::archive::file>();
+        });
+    art = std::make_unique<cvc::ariadne::AppRuntime>(app, "ui.ms");
+    art->set_backend(be);
+    art->add_component_path(ariadne_dir().string());
+    const fs::path doc =
+        fs::path(kRepo) / "src" / "cvc" / "tests" / "data" / "mol_surface" / "component_run.ari";
+    for (const std::string &w : art->load(doc.string()))
+      problems.push_back("load: " + w);
+  }
+  ~ComponentRun() {
+    art.reset();
+    cvc::ariadne::clear_action_intrinsics(app);
+  }
+  std::string at(const std::string &k) { return app.root()("ui.ms.ms." + k).value(); }
+  void set(const std::string &k, const std::string &v) { app.root()("ui.ms.ms." + k).value(v); }
+  // The dataset's own node for output K (data.mol links to it).
+  cvc::state *output(const std::string &k) {
+    const std::string store = art->data_store()->resolve("ui.ms.data.mol");
+    return store.empty() ? nullptr : app.root().findDescendant(store + cvc::state::SEPARATOR + k);
+  }
+  std::string dataset(const std::string &k) {
+    cvc::state *s = output(k);
+    return s ? s->value() : std::string();
+  }
+  void frame() {
+    art->runtime().render();
+    art->drain();
+  }
+  void take_warnings() {
+    for (const std::string &w : art->take_warnings())
+      problems.push_back("runtime: " + w);
+  }
+};
+
+// The surface the component should make: FIELD's, at LEVEL, as mol::surface makes it.
+void expect_like(ComponentRun &run, const cvc::volume &field, double level, const char *kind) {
+  SCOPED_TRACE(kind);
+  mol::surface_params sp;
+  sp.isovalue = level;
+  sp.mesh = mol::surface_meshing_available();
+  const mol::molecular_surface want = mol::surface(field, sp);
+  EXPECT_EQ(run.at("info.field"), kind);
+  EXPECT_EQ(run.at("info.triangles"), std::to_string(want.mesh.num_tris()));
+  EXPECT_NEAR(std::stod(run.at("info.isovalue")), level, 1e-12);
+  // Rounded to tenths.
+  EXPECT_NEAR(std::stod(run.at("info.area")), want.area, 0.051);
+  EXPECT_NEAR(std::stod(run.at("info.volume")), want.volume, 0.051);
+  EXPECT_GT(want.volume, 1.0e4) << "1GRL encloses tens of thousands of Å³";
+  // Beside the molecule: the mesh as `surface`, the field as `field`.
+  cvc::state *out = run.output("surface");
+  ASSERT_NE(out, nullptr);
+  const auto mesh = payload<cvc::geometry>(out->data());
+  ASSERT_TRUE(mesh);
+  EXPECT_EQ(mesh->num_tris(), want.mesh.num_tris());
+  EXPECT_EQ(mesh->const_points(), want.mesh.const_points());
+  cvc::state *f = run.output("field");
+  ASSERT_NE(f, nullptr);
+  const auto put = payload<cvc::volume>(f->data());
+  ASSERT_TRUE(put);
+  EXPECT_EQ(put->XDim(), field.XDim());
+  EXPECT_EQ(put->YDim(), field.YDim());
+  EXPECT_EQ(put->ZDim(), field.ZDim());
+  cvc::state *in = run.output("molecule");
+  ASSERT_NE(in, nullptr);
+  EXPECT_FALSE(in->data().empty()) << "the molecule is still there beside them";
+}
+
+// Frames for every run in RUNS until each is done(run) or SECONDS pass; true when all were.
+template <class F> bool until_all(const std::vector<ComponentRun *> &runs, F done, double seconds) {
+  const auto t0 = steady::now();
+  while (std::chrono::duration<double>(steady::now() - t0).count() < seconds) {
+    bool all = true;
+    for (ComponentRun *r : runs) {
+      r->frame();
+      all = done(*r) && all;
+    }
+    if (all)
+      return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return false;
+}
+
+// Run the component in each of RUNS on 1GRL, their frames interleaved on this thread: SES at 33^3
+// first, then a blur at 2 Å, each compared with the core's.
+void run_both(const std::vector<ComponentRun *> &runs, const mol::molecule &m) {
+  ASSERT_TRUE(until_all(
+      runs,
+      [](ComponentRun &r) { return r.dataset("status") == "ready" && !r.at("field").empty(); },
+      60.0))
+      << "the molecule never got ready: '" << runs.front()->dataset("status") << "' "
+      << runs.front()->dataset("error");
+  for (ComponentRun *run : runs) {
+    // The window's keys hold the tables' defaults (PP1's panels' def: values are the tables').
+    EXPECT_EQ(run->at("field"), "ses");
+    EXPECT_EQ(run->at("ses.dims"), "[64, 64, 64]");
+    EXPECT_EQ(run->at("params.isovalue"), "1");
+    EXPECT_EQ(run->at("params.mesh"), "1");
+    const auto ses = cvc::params_from_state<mol::ses_params>(run->app.root()("ui.ms.ms.ses"));
+    ASSERT_TRUE(ses.ok()) << ses.message();
+    EXPECT_EQ(ses.value.probe_radius, mol::ses_params().probe_radius);
+    EXPECT_EQ(ses.value.dims, mol::ses_params().dims);
+    EXPECT_EQ(ses.value.depth, mol::ses_params().depth);
+    const auto blur = cvc::params_from_state<mol::blur_params>(run->app.root()("ui.ms.ms.blur"));
+    ASSERT_TRUE(blur.ok()) << blur.message();
+    EXPECT_EQ(blur.value.function, mol::blur_params().function);
+    EXPECT_EQ(blur.value.blobbiness, mol::blur_params().blobbiness);
+    EXPECT_EQ(blur.value.resolution, mol::blur_params().resolution);
+    if (!mol::surface_meshing_available())
+      run->set("params.mesh", "0");
+    // SES, at a smaller grid: the field, then its surface at the probe radius.
+    run->set("ses.dims", "[33, 33, 33]");
+    run->be.click = "Run";
+  }
+  // The stage is "" again only once the outputs and info.* are all written (a resident runs in
+  // slices: info.field alone could be there before the rest).
+  ASSERT_TRUE(until_all(
+      runs, [](ComponentRun &r) { return !r.at("info.field").empty() && r.at("stage").empty(); },
+      300.0))
+      << "status '" << runs.front()->at("status") << "', stage '" << runs.front()->at("stage")
+      << "'";
+  mol::ses_params sp;
+  sp.dims = {33, 33, 33};
+  const cvc::volume ses_field = mol::ses(runs.front()->app, m, sp);
+  for (ComponentRun *run : runs) {
+    EXPECT_EQ(run->at("stage"), "");
+    EXPECT_EQ(run->at("busy"), "0");
+    expect_like(*run, ses_field, sp.probe_radius, "ses");
+    // A blur at 2 Å: its surface at the isovalue, 1 (the atoms' spheres).
+    run->set("field", "blur");
+    run->set("blur.resolution", "2");
+    run->set("info.field", "");
+    run->be.click = "Run";
+  }
+  ASSERT_TRUE(until_all(
+      runs, [](ComponentRun &r) { return r.at("info.field") == "blur" && r.at("stage").empty(); },
+      300.0))
+      << "status '" << runs.front()->at("status") << "', stage '" << runs.front()->at("stage")
+      << "'";
+  mol::blur_params bp;
+  bp.resolution = 2.0;
+  const cvc::volume blur_field = mol::blur(runs.front()->app, m, bp);
+  for (ComponentRun *run : runs) {
+    expect_like(*run, blur_field, 1.0, "blur");
+    run->take_warnings();
+  }
+}
+
+} // namespace
+
+// Its own check beside ShippedComponentsLoadClean: the unit is a window and loads with no warning,
+// from this tree's copy, bare and with every arg given.
+TEST(MolSurfaceComponent, LoadsClean) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  const fs::path file = ariadne_dir() / "components" / "mol" / "surface.ari";
+  if (!fs::is_regular_file(file))
+    GTEST_SKIP() << "component sources not found at " << file.string();
+  cvc::app app;
+  cvc::ariadne::register_cvc_uri_handler(app, {ariadne_dir().string()});
+  const cvc::ariadne::UriResult src =
+      cvc::ariadne::resolve(app, "cvc://components/mol/surface.ari");
+  std::error_code ec;
+  ASSERT_TRUE(src.ok) << src.error;
+  EXPECT_TRUE(fs::equivalent(fs::path(src.canonical), file, ec)) << src.canonical;
+  for (const char *args : {"", "\n    args: { source: d0, item: molecule, result: su_out, job: "
+                               "app.surface, title: Surfaces, id: surfaces }"}) {
+    const cvc::ariadne::LoadResult r =
+        cvc::ariadne::load_string(app, std::string("meta: { min_libcvc: \"0.0.0\" }\n"
+                                                   "import: cvc://components/mol/surface.ari\n"
+                                                   "windows:\n  - include: surface") +
+                                           args + "\n");
+    ASSERT_TRUE(r.ok) << r.error;
+    EXPECT_TRUE(r.schema_issues.empty()) << r.schema_issues.front().text();
+    for (const std::string &w : r.warnings)
+      ADD_FAILURE() << w;
+    ASSERT_FALSE(r.root.children.empty());
+    EXPECT_EQ(r.root.children.front().kind, cvc::ariadne::Kind::Window);
+  }
+}
+
+// The component headless (an AppRuntime and a backend that clicks), over a molecule the app made:
+// the atoms come from the state tree, Run starts the field and on_tick's mol-surface-step its
+// surface, then puts the mesh and the field beside the molecule and the numbers under info.*.
+TEST(MolSurfaceComponent, RunsOnTheAppsMoleculeAndPutsTheSurfaceBeside) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  if (!fs::is_regular_file(ariadne_dir() / "components" / "mol" / "surface.ari"))
+    GTEST_SKIP() << "component sources not found";
+  cvc::app reader;
+  const auto m = std::make_shared<const mol::molecule>(mol::read_molecule(reader, k1grl));
+  ASSERT_FALSE(m->atoms.empty());
+  ComponentRun run(m);
+  run_both({&run}, *m);
+  for (const std::string &p : run.problems)
+    ADD_FAILURE() << p;
+}
+
+// Two apps, each with the component, run at once, their frames interleaved: each gets its own
+// surface, the same as the other's (nothing is shared between the apps).
+TEST(MolSurfaceComponent, TwoAppsAtOnce) {
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  if (!fs::is_regular_file(ariadne_dir() / "components" / "mol" / "surface.ari"))
+    GTEST_SKIP() << "component sources not found";
+  cvc::app reader;
+  const auto m = std::make_shared<const mol::molecule>(mol::read_molecule(reader, k1grl));
+  ComponentRun a(m), b(m);
+  run_both({&a, &b}, *m);
+  for (const std::string &p : a.problems)
+    ADD_FAILURE() << "a: " << p;
+  for (const std::string &p : b.problems)
+    ADD_FAILURE() << "b: " << p;
+  EXPECT_EQ(a.at("info.triangles"), b.at("info.triangles"));
+  EXPECT_EQ(a.at("info.area"), b.at("info.area"));
+  EXPECT_NE(a.output("surface"), nullptr);
+  EXPECT_NE(a.output("surface"), b.output("surface")) << "each app's own tree";
 }
