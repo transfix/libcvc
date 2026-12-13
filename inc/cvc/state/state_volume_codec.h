@@ -21,6 +21,7 @@
 namespace cvc {
 
 class app;
+class image;
 
 // ----------------
 // Volume / Geometry codec registration
@@ -107,6 +108,10 @@ class app;
 // `registry`. Idempotent. A volume or geometry
 // they decode belongs to `ctx`, which must outlive the registry's use (a shard passes its own app).
 void register_volume_geometry_codecs(app &ctx, state_codec_registry &registry);
+
+// The picture cvc.image.v1 bytes hold, as the registry's "cvc::image" codec decodes it, with no
+// app (a picture belongs to none). Throws std::runtime_error for bytes that hold none.
+image image_from_codec(const std::vector<unsigned char> &bytes);
 
 // ----------------
 // Buffer checks (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d)

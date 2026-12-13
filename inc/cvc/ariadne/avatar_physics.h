@@ -29,6 +29,7 @@
 #include <vector>
 
 namespace cvc {
+class height_field;
 namespace world {
 class world_geometry;
 }
@@ -39,6 +40,7 @@ namespace physics {
 class world;
 struct world_config;
 class flow_velocity;
+class g1_walker;
 } // namespace physics
 namespace ariadne {
 
@@ -183,6 +185,53 @@ struct avatar_swim {
 // default), on.
 avatar_swim avatar_swim_of(const std::map<std::string, double> &params);
 
+// HUMANOID@1 (ARIADNE_WORLDS.md section 18.12; docs/MUJOCO.md, "Walking"): every avatar is a
+// Unitree G1 walking in MuJoCo (cvc::physics::g1_walker: unitree_rl_gym's policy on the Menagerie's
+// G1), on its own MuJoCo ground (the world's terrain, or a floor at its feet), and its body in this
+// world is a proxy: a dynamic box of the robot's mass, set where the robot is at each drive. The
+// proxy meets what moves in Jolt with the robot's mass, and what a touch did to its velocity in the
+// last step comes back to the robot as a push on its torso (two-way contact: a car knocks it over,
+// a wall stops it). A drive turns the intent into a velocity command (humanoid_command), and the
+// robot takes the 2 ms MuJoCo steps the world's time has reached, so the policy keeps its 2 ms step
+// and 20 ms control period on any holon rate. The reserve is not spent. A robot that falls stands
+// up again where it fell (the policy cannot get up).
+struct avatar_humanoid {
+  bool on = false;
+  // The robot's MJCF: the Menagerie's unitree_g1/scene.xml (the host finds it; holon_config).
+  std::string model;
+  // The fastest it is asked to go (forward m/s, sideways m/s, turning rad/s), within the policy's
+  // range (vx -0.8 to 1, vy +-0.5, wz +-1): a move faster than these is cut to them.
+  double max_vx = 1.0, max_vy = 0.5, max_wz = 1.0;
+  double k_yaw = 2.0; // the turn toward the intent's facing: rad/s per rad of error
+  // Its MuJoCo ground: the world's terrain (the holon gives it), or null for the model's floor,
+  // a plane, raised to the height of the feet each robot is stood on (a flat world is best given
+  // so: see docs/MUJOCO.md).
+  std::shared_ptr<const cvc::height_field> terrain;
+  bool operator==(const avatar_humanoid &) const = default;
+};
+// Its knobs from a controller's params (max_vx, max_vy, max_wz, k_yaw: each one left out keeps its
+// default), on; the model is the host's to set.
+avatar_humanoid avatar_humanoid_of(const std::map<std::string, double> &params);
+// mjchar's from_intent: a One World intent (a move in the world's frame, m/s, and an absolute
+// facing) as the walker's command (forward, left, yaw rate) for a robot heading `heading`: the
+// move turned into its heading frame and cut to max_vx and max_vy, the turn k_yaw times the
+// wrapped error to the intent's facing, cut to max_wz.
+cvc::physics::vec3 humanoid_command(const avatar_intent &in, double heading,
+                                    const avatar_humanoid &h);
+
+// AN AVATAR'S KIND: what it is in the world -- its body, the walker's jump and swimming, and
+// whether it is a robot (humanoid@1). The world has one (set_body, set_jump_speed, set_swim,
+// set_humanoid), which every avatar is until it is given one of its own (avatar_world::set_kind):
+// a participant who picked another person than the room's (ARIADNE_WORLDS.md section 18.12), a G1
+// among people or a person among G1s.
+struct avatar_kind {
+  avatar_body body;
+  double jump_speed = 4.0;
+  avatar_swim swim;
+  avatar_humanoid humanoid;
+  bool operator==(const avatar_kind &) const = default;
+};
+
 // A static object avatars collide with: the room scene's ground, boxes and spheres; or, from the
 // world document itself (world_replica, ARIADNE_WORLDS.md section 18.5, OW5c), a static body as
 // the document's world made it (`body`: its shape and pose, a mesh's or a terrain's included) or
@@ -242,8 +291,9 @@ public:
   // statics-then-avatars. Not in a shared world (its owner's bodies are the statics):
   // std::logic_error.
   void set_statics(const std::vector<avatar_static> &statics);
-  // Every avatar's body from now on: each is re-created at its feet, keeping its velocity and its
-  // reserve, with the new mass unless set_mass gave it its own.
+  // The world's body from now on (every avatar's without a kind of its own, set_kind): each is
+  // re-created at its feet, keeping its velocity and its reserve, with the new mass unless set_mass
+  // gave it its own.
   void set_body(const avatar_body &body);
   // The world's gravity (m/s^2) from the next step; carrying a body along (transport_cost) costs
   // its weight under it.
@@ -278,8 +328,9 @@ public:
   // and something is under its feet (within 8 cm), and not while already rising; with a budget
   // (avatar_energy_policy) the reserve pays the jump's kinetic energy, and one it cannot pay for
   // is no jump.
-  void set_jump_speed(double v) { _jump_speed = v; }
-  double jump_speed() const { return _jump_speed; }
+  // The world's (an avatar of its own kind jumps as its kind does).
+  void set_jump_speed(double v) { _kind.jump_speed = v; }
+  double jump_speed() const { return _kind.jump_speed; }
   // WALKER@2 (OW9c, ARIADNE_WORLDS.md section 18.10.2): with SWIM on, each drive reads the water
   // at the avatar's feet (physics::world::water_at, less its own wake) and the ground under them,
   // and is in one of three motions:
@@ -292,12 +343,39 @@ public:
   //             Up and down, move.z (-1 to 1) dives or surfaces at that share of dive_speed with
   //             swim_force; jump is a stroke up, surfacing, or onto an edge in front within
   //             climb_height of the surface, paying m g for the height it climbs.
-  // Off (the default), the walker of walker@1, which ignores the water.
-  void set_swim(const avatar_swim &swim) { _swim = swim; }
-  const avatar_swim &swim() const { return _swim; }
+  // Off (the default), the walker of walker@1, which ignores the water. The world's (an avatar of
+  // its own kind swims as its kind does).
+  void set_swim(const avatar_swim &swim) { _kind.swim = swim; }
+  const avatar_swim &swim() const { return _kind.swim; }
   // The motion of an avatar's last drive (walking before its first, and always without swim).
   // Throws std::out_of_range for an unknown pid.
   avatar_motion motion(const std::string &pid) const;
+  // HUMANOID@1 (avatar_humanoid above): on, every dynamic avatar without a kind of its own (each
+  // one here now, at its feet, and each added later) is a G1 in MuJoCo with its proxy; off, each
+  // is a box the walker drives again, at the robot's feet. Throws cvc::unsupported_exception when
+  // it is on in a build without MuJoCo, and cvc::physics_error when the model does not load; the
+  // avatars are then as they were.
+  void set_humanoid(const avatar_humanoid &h);
+  const avatar_humanoid &humanoid() const { return _kind.humanoid; }
+  // An avatar's robot (null for none: humanoid@1 off, a kinematic avatar, an unknown pid): its
+  // joints, save() and restore(), digest() for a world's snapshot.
+  const cvc::physics::g1_walker *walker_of(const std::string &pid) const;
+  cvc::physics::g1_walker *walker_of(const std::string &pid);
+  // An avatar's own kind from now on (avatar_kind above), in place of the world's: its body is
+  // re-created at its feet with the kind's body (and its mass, unless set_mass gave it one),
+  // keeping its velocity and its reserve, and it is a robot standing where it stood when the
+  // kind's humanoid is on and it is dynamic. The world's setters leave it as it is. Throws
+  // std::out_of_range for an unknown pid, and what set_humanoid throws for a robot; the avatar is
+  // then as it was.
+  void set_kind(const std::string &pid, const avatar_kind &k);
+  // Back to the world's kind, the same way.
+  void clear_kind(const std::string &pid);
+  // Whether an avatar has a kind of its own, and its kind (its own, or the world's). Both throw
+  // std::out_of_range for an unknown pid.
+  bool has_own_kind(const std::string &pid) const;
+  const avatar_kind &kind_of(const std::string &pid) const;
+  // The world's kind (set_body, set_jump_speed, set_swim, set_humanoid).
+  const avatar_kind &kind() const { return _kind; }
   // The energy policy every avatar spends under. An avatar added later starts with a full reserve;
   // one already here keeps its reserve, cut to the new reserve_max.
   void set_energy_policy(const avatar_energy_policy &p);
@@ -337,7 +415,8 @@ public:
   // An avatar's state, at its feet. Throws std::out_of_range for an unknown pid.
   cvc::physics::body_state state(const std::string &pid) const;
 
-  const avatar_body &body() const { return _body; }
+  // The world's body (an avatar of its own kind has its kind's).
+  const avatar_body &body() const { return _kind.body; }
 
 private:
   struct avatar {
@@ -347,8 +426,42 @@ private:
     bool own_mass = false; // set_mass gave it one: a new body keeps it
     avatar_energy energy;
     avatar_motion motion = avatar_motion::walking; // its last drive's
+    // humanoid@1: its robot, and the drives it has had since it stood (its MuJoCo steps are the
+    // ones that time reaches). Shared only so that an avatar stays copyable; never aliased.
+    std::shared_ptr<cvc::physics::g1_walker> g1;
+    std::int64_t drives = 0;
+    // Its Jolt proxy (two-way contact): the velocity the last drive gave it, the bodies touching
+    // it, and whether the last step touched it at all.
+    cvc::physics::vec3 proxy_velocity;
+    std::vector<std::uint32_t> touching;
+    bool touched = false;
+    // Its own kind (set_kind), null for the world's.
+    std::shared_ptr<const avatar_kind> own;
   };
-  std::uint32_t create_avatar(const cvc::physics::body_state &feet, bool dynamic, double mass);
+  const avatar_kind &kind_of(const avatar &a) const { return a.own ? *a.own : _kind; }
+  // Give avatar PID kind OWN (null: the world's), its robot made first (set_kind).
+  void rekind(const std::string &pid, std::shared_ptr<const avatar_kind> own);
+  std::uint32_t create_avatar(const avatar_body &body, const cvc::physics::body_state &feet,
+                              bool dynamic, double mass);
+  // A's body: its box, or a robot's proxy, a dynamic box of its model's mass that stands
+  // kProxyClearance over its feet (clear of the ground) and is set where the robot is each drive.
+  std::uint32_t create_body(avatar &a, const cvc::physics::body_state &feet);
+  // Set robot A's proxy where the robot will be at the end of the coming step.
+  void set_proxy(avatar &a);
+  // What the last step did to robot A's proxy while something touched it, as an impulse (N s) on
+  // the robot: zero when nothing did.
+  cvc::physics::vec3 proxy_push(avatar &a);
+  // The last step's contacts into each robot's touching and touched, once per world tick.
+  void read_touches();
+  std::uint64_t _touches_tick = ~std::uint64_t{0};
+  // The robot H makes for an avatar standing at FEET (on H's terrain, or on a floor at the feet's
+  // height); and its feet (on its ground, facing its heading) for where it is now.
+  std::shared_ptr<cvc::physics::g1_walker> make_walker(const avatar_humanoid &h,
+                                                       const cvc::physics::body_state &feet) const;
+  cvc::physics::body_state walker_feet(const cvc::physics::g1_walker &g) const;
+  // humanoid@1's drive: the push from the last step, the command, the steps the time has reached,
+  // the proxy after the robot.
+  void drive_humanoid(avatar &a, const avatar_intent &in);
   void add_avatar_material();
   // Remove every avatar's body and create it again (statics untouched, so the order stays
   // statics-then-avatars), each from its feet state.
@@ -368,14 +481,12 @@ private:
                  double surface) const;
   // Pay JOULES of work from A's reserve as a jump does: false (nothing paid) when it cannot.
   bool pay_work(avatar &a, double joules) const;
-  // Whether something is under the feet of S (within 8 cm), as a jump needs.
-  bool standing(const cvc::physics::body_state &s) const;
+  // Whether something is under the feet of S, A's centre's state (within 8 cm), as a jump needs.
+  bool standing(const avatar &a, const cvc::physics::body_state &s) const;
   // The walker's jump: S (its centre's state) leaves the ground if the intent asks, it stands on
   // something and A can pay.
   void jump(avatar &a, cvc::physics::body_state &s, const avatar_intent &in) const;
-  double _jump_speed = 4.0;
-  avatar_swim _swim;
-  avatar_body _body;
+  avatar_kind _kind; // the world's
   avatar_energy_policy _energy;
   cvc::physics::vec3 _gravity{0.0, 0.0, -9.80665};
   double _dt;
