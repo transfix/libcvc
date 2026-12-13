@@ -449,12 +449,14 @@ Each member has, for each call:
 
 ### 4.5 The safety code
 
-- **What's hashed** (proposed 2026-12-13 and under review, replacing a first proposal of the device
-  keys alone):
-  BLAKE2b (`crypto_generichash`, 64 bytes, no key) of `"cvc-call-safety-v1"`, the call id, and
-  for each present verified member, sorted by pid: its pid, its device key and its ephemeral key.
-  The call id, the pids and the ephemeral keys are length-prefixed or of fixed size, as the hello's
-  parts are.
+- **What's hashed** (decided 2026-12-13): BLAKE2b (`crypto_generichash`, 64 bytes, no key) over
+  `"cvc-call-safety-v1"`, the call id (length-prefixed), and the 32-byte device keys of every
+  present verified member, this one's included, sorted and without repeats.
+  - Not the pids or the ephemeral keys. The ephemeral keys are already bound by the device keys'
+    signatures on the hellos, and both change at every reconnect.
+  - A code that changed whenever someone rejoined would teach members to ignore it. This one
+    changes only when the set of devices does, which is what a substituted `dk` changes, whether
+    it came from a relay or from a token mint.
 - **The digits, without bias:**
   - Take the 64 bytes as eight 8-byte big-endian numbers, and keep those below
     floor(2^64 / 10^10) × 10^10.
@@ -463,8 +465,10 @@ Each member has, for each call:
   - A number is set aside with a chance of about 2 × 10^-10. If fewer than two of the eight are
     kept, the hash is taken again with a counter byte after the domain string.
   - It shows as 20 digits in 4 groups of 5, short enough to read aloud on the call.
-- It changes whenever the verified members do: someone joins or leaves, or a member's next
-  connection brings a new hello. The call window says so, and reads it at `relays.<H>.call.safety`.
+- **When it changes:** a device joins or leaves. A member who reconnects from the same device
+  leaves it as it was, and two members whose views differ by a hidden or swapped device see
+  different codes. The call window says when it changes, and reads it at
+  `relays.<H>.call.safety`, with how many devices it covers at `call.safety_members`.
 - **Who's who.** The window names each tile from the member's verified `call.token`: its `name`, its
   `sub` and a guest badge. A relay that lies about names is caught, unless TX.WTF itself lies. The
   safety code is for members who trust neither.

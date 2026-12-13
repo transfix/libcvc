@@ -10,6 +10,7 @@
 
 // A call link's end-to-end encrypted media: see inc/cvc/ariadne/conference/call_e2ee.h.
 
+#include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <cvc/ariadne/conference/call_e2ee.h>
@@ -142,6 +143,7 @@ struct call_e2ee::impl {
   std::uint32_t next_kid = 0;
   bool exhausted = false; // the current key's counter reached its end: rekey
   double next_show = 0.0;
+  std::vector<std::string> safety_devices; // what call.safety was made from
 
   std::string own(std::initializer_list<std::string> segs) const {
     return join(room_participant_path(opt.room, opt.pid), segs);
@@ -225,6 +227,22 @@ struct call_e2ee::impl {
       }
     }
     set_changed(*app, join(opt.base, {"call", "e2ee"}), any ? "on" : "waiting");
+    // The safety code (§4.5): the devices of every present verified member, this one's included,
+    // so it changes only when the set of devices does ("" until another member verifies).
+    std::vector<std::string> devices{opt.signer->public_key()};
+    for (const auto &[pid, p] : peers)
+      if (p.present && p.verified)
+        devices.push_back(p.device_key);
+    if (devices != safety_devices) {
+      safety_devices = devices;
+      std::vector<std::string> distinct = devices;
+      std::sort(distinct.begin(), distinct.end());
+      distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+      set_changed(*app, join(opt.base, {"call", "safety"}),
+                  any ? call_safety_code(opt.call, devices) : std::string());
+      set_changed(*app, join(opt.base, {"call", "safety_members"}),
+                  std::to_string(any ? distinct.size() : 1));
+    }
     if (now_s < next_show)
       return;
     next_show = now_s + kShowS;

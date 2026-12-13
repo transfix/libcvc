@@ -291,6 +291,34 @@ TEST(CallE2ee, APeerIsUsedOnlyWhenItsTokenDeviceKeyAndHelloAgree) {
   }
 }
 
+// The safety code (§4.5): the same at every member, the same across a member's reconnect (a new
+// hello and ephemeral key from the same device), and new when a device joins or leaves.
+TEST(CallE2ee, TheSafetyCodeFollowsTheDevicesNotTheConnections) {
+  REQUIRE_E2EE();
+  call_room r;
+  r.admit("alice_1", 'a');
+  r.admit("bob_2", 'b');
+  r.step(30);
+  const std::string two = r.get("doc.relays.alice_1.call.safety");
+  ASSERT_EQ(two.size(), 23u) << two;
+  EXPECT_EQ(r.get("doc.relays.bob_2.call.safety"), two) << "both see the same";
+  EXPECT_EQ(r.get("doc.relays.alice_1.call.safety_members"), "2");
+  // Bob's next connection: a new session (a new ephemeral key and hello), the same device.
+  r.admit("bob_2", 'b');
+  r.step(30);
+  EXPECT_EQ(r.get("doc.relays.alice_1.call.safety"), two) << "stable across a reconnect";
+  EXPECT_EQ(r.get("doc.relays.bob_2.call.safety"), two);
+  r.admit("carol_3", 'c');
+  r.step(30);
+  const std::string three = r.get("doc.relays.alice_1.call.safety");
+  EXPECT_NE(three, two) << "a device joins";
+  EXPECT_EQ(r.get("doc.relays.carol_3.call.safety"), three);
+  EXPECT_EQ(r.get("doc.relays.alice_1.call.safety_members"), "3");
+  r.leave("carol_3");
+  r.step(30);
+  EXPECT_EQ(r.get("doc.relays.alice_1.call.safety"), two) << "and leaves";
+}
+
 TEST(CallE2ee, AMemberWhoseOwnTokenDoesNotVerifyGetsNoSession) {
   REQUIRE_E2EE();
   call_room r;

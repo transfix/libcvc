@@ -203,6 +203,18 @@ TEST(CallFrame, AWrapOpensOnlyForItsMemberAndCall) {
   EXPECT_FALSE(cf::call_unwrap_key(pairwise, w.substr(1), "c1", "alice_1", "bob_2", kid, got));
 }
 
+TEST(CallFrame, TheSafetyCodeIsTheKnownAnswerOverTheDevicesAlone) {
+  REQUIRE_SODIUM();
+  const std::string a(32, '\x01'), b(32, '\x02'), c(32, '\x03');
+  // Computed apart from libcvc (Python's BLAKE2b-512 and the same rejection sampling).
+  EXPECT_EQ(cf::call_safety_code("c1", {a, b}), "56267 19962 56742 80154");
+  EXPECT_EQ(cf::call_safety_code("c1", {b, a, a}), "56267 19962 56742 80154")
+      << "in any order, a device once";
+  EXPECT_EQ(cf::call_safety_code("c1", {a, b, c}), "49206 19918 10041 16392") << "a device joins";
+  EXPECT_EQ(cf::call_safety_code("c2", {a, b}), "83601 57371 30118 48654") << "another call";
+  EXPECT_EQ(cf::call_safety_code("c1", {a, std::string(31, '\x02')}), "") << "not a key";
+}
+
 TEST(CallFrame, TheReplayWindowTakesEachCounterOnce) {
   cf::call_replay_window w;
   EXPECT_TRUE(w.fresh(0));

@@ -26,6 +26,7 @@
 #include <cvc/media/media_frame.h>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace cvc {
 namespace ariadne {
@@ -100,6 +101,16 @@ bool call_frame_seal(const call_frame_key &k, std::uint64_t kid, std::uint64_t c
 // kCallLayerMax (before anything is decrypted), the header is malformed, or the frame does not
 // authenticate (another key, or anything in it or its clear fields altered).
 bool call_frame_open(const call_frame_key &k, const std::string &call, media_frame &f);
+
+// The call's safety code (§4.5): what members compare aloud to know no one sits between their
+// devices. BLAKE2b (64 bytes, no key) over "cvc-call-safety-v1", the call id (length-prefixed) and
+// DEVICE_KEYS (each 32 bytes: every present verified member's, this one's included), sorted and
+// without repeats. The 64 bytes as eight 8-byte big-endian numbers: the first two below
+// floor(2^64 / 10^10) * 10^10, each mod 10^10, are its 20 digits, shown in 4 groups of 5 ("01234
+// 56789 01234 56789"); fewer than two such (about 10^-67) hashes again with a counter byte after
+// the domain string. It changes only when the set of devices does, not when a member reconnects.
+// "" without libsodium, or when a key is not 32 bytes.
+std::string call_safety_code(const std::string &call, std::vector<std::string> device_keys);
 
 // A sender key's replay window (§4.4): the highest counter taken and the 64 before it. A counter
 // is fresh when it is above the highest, or within the 64 and not taken; accept() takes it, and is

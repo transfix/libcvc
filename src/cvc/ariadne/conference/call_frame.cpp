@@ -8,6 +8,8 @@
   License version 2.1 as published by the Free Software Foundation.
 */
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <cvc/ariadne/conference/call_frame.h>
 #ifdef CVC_HAVE_SODIUM
@@ -22,6 +24,7 @@ namespace {
 
 const char kHelloLabel[] = "cvc-call-v1";
 const char kWrapLabel[] = "cvc-call-keys-v1";
+const char kSafetyLabel[] = "cvc-call-safety-v1";
 #ifdef CVC_HAVE_SODIUM
 const char kKdfContext[] = "cvccall1"; // crypto_kdf_CONTEXTBYTES (8)
 #endif
@@ -316,6 +319,58 @@ bool call_frame_open(const call_frame_key &k, const std::string &call, media_fra
   (void)call;
   (void)f;
   return false;
+#endif
+}
+
+std::string call_safety_code(const std::string &call, std::vector<std::string> device_keys) {
+#ifdef CVC_HAVE_SODIUM
+  if (!call_frame_available())
+    return std::string();
+  for (const std::string &k : device_keys)
+    if (k.size() != kCallKeyBytes)
+      return std::string();
+  std::sort(device_keys.begin(), device_keys.end());
+  device_keys.erase(std::unique(device_keys.begin(), device_keys.end()), device_keys.end());
+  constexpr std::uint64_t kHalf = 10000000000ull;                // 10^10: each half is 10 digits
+  constexpr std::uint64_t kBelow = (UINT64_MAX / kHalf) * kHalf; // no bias below this
+  static_assert(kBelow == 18446744070000000000ull);
+  for (unsigned retry = 0; retry < 256; ++retry) {
+    std::string in = kSafetyLabel;
+    if (retry > 0)
+      in.push_back(static_cast<char>(retry));
+    put_part(in, call);
+    for (const std::string &k : device_keys)
+      in += k;
+    unsigned char h[64];
+    crypto_generichash(h, sizeof h, u8(in), in.size(), nullptr, 0);
+    std::uint64_t kept[2];
+    int n = 0;
+    for (int i = 0; i < 8 && n < 2; ++i) {
+      std::uint64_t x = 0;
+      for (int b = 0; b < 8; ++b)
+        x = (x << 8) | h[8 * i + b];
+      if (x < kBelow)
+        kept[n++] = x;
+    }
+    if (n < 2)
+      continue;
+    char digits[21];
+    std::snprintf(digits, sizeof digits, "%010llu%010llu",
+                  static_cast<unsigned long long>(kept[0] % kHalf),
+                  static_cast<unsigned long long>(kept[1] % kHalf));
+    std::string out;
+    for (int g = 0; g < 4; ++g) {
+      if (g)
+        out.push_back(' ');
+      out.append(digits + 5 * g, 5);
+    }
+    return out;
+  }
+  return std::string();
+#else
+  (void)call;
+  (void)device_keys;
+  return std::string();
 #endif
 }
 
