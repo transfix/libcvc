@@ -86,7 +86,7 @@ struct DataSpec {
   // dataset, for one its owner remakes in place (a generated_world node's: DataStore::put);
   // without one the params name it. Either way `base` is part of it too (the generator resolves
   // the params' relative paths there), so the same params share one dataset only from one
-  // directory.
+  // directory, however its path is spelled.
   std::string generate;
   std::string params;
   // `uri: { arg: <name> }` (docs/roadmap/ARIADNE_SHELL.md 4.1): the uri is the document's argument
