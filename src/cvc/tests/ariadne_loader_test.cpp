@@ -5991,11 +5991,14 @@ TEST(AriadneComponents, TheMoleculeCollectionLoadsClean) {
     }
     const std::size_t entry = index.find("file: " + file);
     ASSERT_NE(entry, std::string::npos) << "mol/INDEX.ari does not list " << file;
-    EXPECT_NE(index.find("nodes: [molecule]", entry), std::string::npos)
-        << file << "'s entry names no node types";
+    // Its entry's node types (`nodes: []` for a component that drives none, as `surface`).
+    const std::size_t next = index.find("- component:", entry);
+    const std::size_t nodes = index.find("nodes: [", entry);
+    EXPECT_TRUE(nodes != std::string::npos && nodes < next)
+        << file << "'s entry has no nodes: list";
     ++checked;
   }
-  EXPECT_GE(checked, 1); // molecule_view
+  EXPECT_GE(checked, 2); // molecule_view, surface
 }
 
 // A python: block warns where there is no Python, unless it says it is optional (an application's
