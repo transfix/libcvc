@@ -539,9 +539,13 @@ TEST(CallRoomsRelayTest, AMemberJoinsOnlyWithTheTokensDeviceAndARoom) {
   ASSERT_TRUE(wait_until([&] { return r.calls_refused() == 4; }));
   EXPECT_TRUE(r.logged("call c2: 6 refused (full) as E"));
   EXPECT_EQ(r.calls->totals().full, 2u);
+  // C's join reaches B once a step has written it and published it, which the refusals above,
+  // decided at admission, need not wait for; D and E, refused, never see it.
+  EXPECT_TRUE(wait_until([&] {
+    return value_at(B.app, part("call-c1", "C", "presence.joined")) == "1";
+  })) << "B sees C";
   EXPECT_FALSE(has(D.app, "conf.rooms"));
   EXPECT_FALSE(has(E.app, "conf.rooms"));
-  EXPECT_EQ(value_at(B.app, part("call-c1", "C", "presence.joined")), "1");
 }
 
 // A call connection that never proves a device key is closed once kCallJoinS has passed.
