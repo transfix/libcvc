@@ -86,6 +86,10 @@ struct coph_route_context {
   std::optional<coph_vec2> target;
   std::vector<int> route_nodes;
   std::vector<int> blocked_edges;
+  // The maze router's fallback when its waypoint, snapped to the 0.1 m grid, is no longer clear
+  // (GRL-SNAM's local change 11, set by demo 2c's learners): the nearest clear corner of the
+  // waypoint's grid cell, then the waypoint itself. Off, as CoPH-Stagewise routes.
+  bool route_snap_fallback = false;
   // The profile's own router (navigation.route, without a network): its planned path (points of
   // the 0.1 m grid, the goal possibly last), the waypoint's index on it, the step it planned at,
   // its last 17 [step, x, y] (progress shaping) and the step of its last stagnation.
@@ -108,6 +112,7 @@ struct coph_learner_state {
   bool geometry_overflow = false;
   std::vector<coph_shape> reported_geometry; // the navigation context's
   std::vector<coph_anchor> terrain_anchors;  // the navigation context's
+  bool route_snap_fallback = false;          // the navigation context's (coph_route_context's)
   double damping = 0.6;
   coph_vec2 policy{1.0, 2.0};
   std::int64_t version = 0;

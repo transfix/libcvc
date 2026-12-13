@@ -619,6 +619,22 @@ router's last waypoint), and the goal only before a route is planned. `coph_upda
   torch's over the same crossing: -0.2239 and -0.1559. At the goal they were -0.3192 and -0.2124.
 - G8 is unchanged. Its scripted run never plans a route, so its target is the goal.
 
+**The router's snap fallback.** GRL-SNAM's topology ladder (CVC-Lab/GRL-SNAM#236) found a defect
+in `maze_route`, which `coph_maze_route` ports. The router takes a clear waypoint along its route,
+snaps it to the 0.1 m grid and checks the line to it again. Beside a wall's end the snapped line
+can fall within the 0.17 m clearance. The router then reports `unsafe_connector`, the same at
+every step, and the agent stays put. GRL-SNAM's local change 11 adds the navigation key
+`route_snap_fallback`: when the snapped waypoint fails the check, the router takes the nearest
+clear corner of the waypoint's grid cell, then the waypoint itself. Only demo 2c's learners set
+it.
+- `coph_maze_route` does the same when `coph_route_context::route_snap_fallback` is set.
+  `coph_learner_state` carries the flag into every stage's entry context, so replays route alike,
+  and `coph_agent::set_route_snap_fallback` sets it.
+- It is off by default, so the crossing, the goldens and the live parity route as before.
+- `CophMazeRoute.BesideAWallsEndTheSnapFallbackFindsAWayOn` replays three of the ladder's stalls
+  on demo 2c's aisles and rooms floors. Without the key the router reports `unsafe_connector`.
+  With it, it returns the Python router's waypoint and route, bit for bit.
+
 ## 5. Golden cases and tiers
 
 FLOAT64 means `|mine − golden| ≤ rtol |golden| + atol`, with `rtol` 1e-12 for closed forms and
