@@ -4,8 +4,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cvc/ariadne/doc_coverage.h>
 #include <cvc/core/app.h>
+#include <cvc/core/config.h>  // CVC_VERSION_STRING, the shard's version
+#include <cvc/core/process.h> // self_path: the shard's host
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -38,8 +42,25 @@ const char *to_string(doc_element_kind kind) {
     return "import";
   case doc_element_kind::function:
     return "function";
+  case doc_element_kind::config:
+    return "config";
   }
   return "?";
+}
+
+bool realizable(doc_element_kind kind) {
+  switch (kind) {
+  case doc_element_kind::widget:
+  case doc_element_kind::include:
+  case doc_element_kind::load:
+  case doc_element_kind::mount:
+  case doc_element_kind::scene_node:
+  case doc_element_kind::use:
+  case doc_element_kind::data:
+    return true;
+  default:
+    return false;
+  }
 }
 
 // -- The document table -----------------------------------------------------------------------
@@ -72,6 +93,8 @@ std::uint32_t doc_coverage::parsed(std::string_view file, std::uint32_t line, st
   e.kind = kind;
   e.parsed = 1;
   _elements.push_back(std::move(e));
+  _realized.push_back(0);
+  _instance.push_back(0);
   const auto origin = static_cast<std::uint32_t>(_elements.size());
   _by_key.emplace(std::move(k), origin);
   return origin;
@@ -230,15 +253,253 @@ std::uint64_t doc_coverage::count(std::string_view file, std::uint32_t line, std
   return it == _by_key.end() ? 0 : _elements[it->second - 1].parsed;
 }
 
+// -- The runtime layer -------------------------------------------------------------------------
+
+namespace {
+// How far realizes() links are followed: a site's instance may be a site too (an include: whose
+// unit's root is an include:), never in a cycle, but a bound keeps a bad link from looping.
+constexpr int kMaxRealizeChain = 64;
+} // namespace
+
+void doc_coverage::realized(std::uint32_t origin) {
+  if (origin == 0)
+    return; // a widget a host made, not the loader: nothing to count it against
+  std::lock_guard<std::mutex> lock(_mutex);
+  for (int i = 0; i < kMaxRealizeChain && origin != 0 && origin <= _realized.size(); ++i) {
+    ++_realized[origin - 1];
+    origin = _instance[origin - 1];
+  }
+}
+
+void doc_coverage::realizes(std::uint32_t site, std::uint32_t instance) {
+  std::lock_guard<std::mutex> lock(_mutex);
+  if (site != 0 && site <= _instance.size() && instance != site && instance <= _instance.size())
+    _instance[site - 1] = instance;
+}
+
+std::uint32_t doc_coverage::instance_of(std::uint32_t site) const {
+  std::lock_guard<std::mutex> lock(_mutex);
+  return site != 0 && site <= _instance.size() ? _instance[site - 1] : 0;
+}
+
+std::uint64_t doc_coverage::realized_count(std::uint32_t origin) const {
+  std::lock_guard<std::mutex> lock(_mutex);
+  return origin != 0 && origin <= _realized.size() ? _realized[origin - 1] : 0;
+}
+
+void doc_coverage::predicate_site(std::uint32_t origin, doc_predicate which, std::string_view file,
+                                  std::uint32_t line, std::uint32_t column) {
+  if (origin == 0 || file.empty())
+    return;
+  const std::string f = normal_file(file);
+  std::lock_guard<std::mutex> lock(_mutex);
+  const se::source_origin o = origin_locked(f, line, column);
+  _predicate_sites[{origin, static_cast<std::uint8_t>(which)}] = place{o.file, o.line, o.column};
+}
+
+void doc_coverage::predicate(std::uint32_t origin, doc_predicate which, bool value) {
+  std::lock_guard<std::mutex> lock(_mutex);
+  // The widget's own site, else the one of what it realizes (an include: site whose unit has the
+  // predicate), as far as the links go.
+  for (int i = 0; i < kMaxRealizeChain && origin != 0 && origin <= _instance.size(); ++i) {
+    const auto it = _predicate_sites.find({origin, static_cast<std::uint8_t>(which)});
+    if (it != _predicate_sites.end()) {
+      ++_predicates[it->second][value ? 0 : 1];
+      return;
+    }
+    origin = _instance[origin - 1];
+  }
+  ++_anonymous;
+}
+
+std::vector<doc_coverage::predicate_place> doc_coverage::predicate_places() const {
+  std::map<place, doc_predicate> at;
+  {
+    std::lock_guard<std::mutex> lock(_mutex);
+    for (const auto &[key, where] : _predicate_sites)
+      at.emplace(where, static_cast<doc_predicate>(key.second));
+  }
+  std::vector<predicate_place> out;
+  out.reserve(at.size());
+  for (const auto &[where, which] : at)
+    out.push_back({std::get<0>(where), std::get<1>(where), std::get<2>(where), which});
+  return out;
+}
+
+std::vector<std::uint32_t> doc_coverage::program_origins(std::string_view text) const {
+  std::vector<se::coverage_registry::origin_id> ids;
+  if (!_dsl)
+    return ids;
+  ids = _dsl->origins_of_text(text);
+  // The functions of its scope may come first (FunctionScope::prelude: each (defun ...) and a
+  // newline, as init: runs): the program is the text after one of those newlines, the first that
+  // was written somewhere.
+  for (std::size_t at = text.find('\n'); ids.empty() && at != std::string_view::npos;
+       at = text.find('\n', at + 1))
+    ids = _dsl->origins_of_text(text.substr(at + 1));
+  return ids;
+}
+
+void doc_coverage::program_event(std::string_view text, int what) {
+  const std::vector<se::coverage_registry::origin_id> ids = program_origins(text);
+  std::lock_guard<std::mutex> lock(_mutex);
+  if (ids.empty()) {
+    ++_anonymous;
+    return;
+  }
+  for (const se::coverage_registry::origin_id id : ids) {
+    program_counts &c = _programs[{id, ids.size() > 1}];
+    switch (what) {
+    case -1:
+      ++c.runs;
+      break;
+    case -2:
+      ++c.parked;
+      break;
+    case static_cast<int>(program_end::ok):
+      ++c.ok;
+      break;
+    case static_cast<int>(program_end::raised):
+      ++c.raised;
+      break;
+    default:
+      ++c.killed;
+      break;
+    }
+  }
+}
+
+void doc_coverage::program_started(std::string_view text) { program_event(text, -1); }
+void doc_coverage::program_parked(std::string_view text) { program_event(text, -2); }
+void doc_coverage::program_ended(std::string_view text, program_end how) {
+  program_event(text, static_cast<int>(how));
+}
+
+std::uint64_t doc_coverage::anonymous() const {
+  std::lock_guard<std::mutex> lock(_mutex);
+  return _anonymous;
+}
+
+// A line per origin: file, line, column, style and key path, tab-separated.
+std::string doc_coverage::origins_text(std::string_view text) const {
+  std::string out;
+  if (!_dsl)
+    return out;
+  for (const se::coverage_registry::origin_id id : program_origins(text)) {
+    const se::source_origin o = _dsl->origin(id);
+    out += o.file + '\t' + std::to_string(o.line) + '\t' + std::to_string(o.column) + '\t' +
+           std::to_string(static_cast<int>(o.style)) + '\t' + o.key_path + '\n';
+  }
+  return out;
+}
+
+void doc_coverage::add_origins_text(std::string_view text, std::string_view origins) {
+  if (!_dsl)
+    return;
+  while (!origins.empty()) {
+    const std::size_t nl = origins.find('\n');
+    std::string_view line = origins.substr(0, nl);
+    origins = nl == std::string_view::npos ? std::string_view() : origins.substr(nl + 1);
+    std::string_view part[5];
+    for (std::string_view &f : part) {
+      const std::size_t tab = line.find('\t');
+      f = line.substr(0, tab);
+      line = tab == std::string_view::npos ? std::string_view() : line.substr(tab + 1);
+    }
+    se::source_origin o;
+    o.file.assign(part[0]);
+    if (o.file.empty())
+      continue;
+    o.line = static_cast<std::uint32_t>(std::strtoul(std::string(part[1]).c_str(), nullptr, 10));
+    o.column = static_cast<std::uint32_t>(std::strtoul(std::string(part[2]).c_str(), nullptr, 10));
+    const int style = std::atoi(std::string(part[3]).c_str());
+    o.style = style >= 0 && style <= static_cast<int>(se::source_style::double_quoted)
+                  ? static_cast<se::source_style>(style)
+                  : se::source_style::none;
+    o.key_path.assign(part[4]);
+    _dsl->add_text(text, _dsl->add_origin(o));
+  }
+}
+
+void doc_coverage::collect(se::coverage_file &out) const {
+  std::vector<se::coverage_record> &parse = out.layers["parse"];
+  std::vector<se::coverage_record> &runtime = out.layers["runtime"];
+  const auto counts = [](std::initializer_list<std::pair<const char *, std::uint64_t>> l) {
+    std::map<std::string, std::uint64_t> m;
+    for (const auto &[name, n] : l)
+      if (n != 0)
+        m[name] = n;
+    return m;
+  };
+  std::lock_guard<std::mutex> lock(_mutex);
+  for (std::size_t i = 0; i < _elements.size(); ++i) {
+    const doc_element &e = _elements[i];
+    se::coverage_record_key k{e.file, e.line, e.column, to_string(e.kind), false};
+    parse.push_back({k, counts({{"parsed", e.parsed}})});
+    if (_realized[i] != 0)
+      runtime.push_back({std::move(k), counts({{"realized", _realized[i]}})});
+  }
+  for (const auto &[at, arms] : _predicates)
+    runtime.push_back({{std::get<0>(at), std::get<1>(at), std::get<2>(at), "predicate", false},
+                       counts({{"true", arms[0]}, {"false", arms[1]}})});
+  for (const auto &[id, c] : _programs) {
+    const se::source_origin o = _dsl ? _dsl->origin(id.first) : se::source_origin{};
+    if (o.file.empty())
+      continue;
+    runtime.push_back({{o.file, o.line, o.column, "program", id.second},
+                       counts({{"runs", c.runs},
+                               {"ok", c.ok},
+                               {"raised", c.raised},
+                               {"killed", c.killed},
+                               {"parked", c.parked}})});
+  }
+}
+
+se::coverage_file coverage_tables::shard() const {
+  se::coverage_file f;
+  f.host = host;
+  f.pid = se::current_pid();
+  f.version = CVC_VERSION_STRING;
+  f.unmapped = dsl.unmapped();
+  f.anonymous = dsl.anonymous_hits() + doc.anonymous();
+  doc.collect(f);
+  return f;
+}
+
+std::string coverage_tables::write_shard(std::string *error) const {
+  if (shard_dir.empty())
+    return std::string();
+  se::coverage_file f = shard();
+  return se::write_shard(shard_dir, f, error);
+}
+
 // -- Who owns it ------------------------------------------------------------------------------
 
 namespace {
-// The app's own (app::slot): made at the first enable_exec_coverage, kept until the app goes.
+// The app's own (app::slot): made at the first enable_exec_coverage, kept until the app goes, when
+// it writes its shard if it has a directory (enable_exec_coverage_from_env): what the app
+// counted, once it can count no more.
 struct coverage_slot {
   static constexpr const char *app_slot = "cvc.ariadne.exec-coverage";
   std::mutex m;
   std::unique_ptr<coverage_tables> tables;
   std::atomic<coverage_tables *> on{nullptr};
+  bool env_read = false; // enable_exec_coverage_from_env has looked (once per app)
+  coverage_slot() = default;
+  coverage_slot(const coverage_slot &) = delete;
+  coverage_slot &operator=(const coverage_slot &) = delete;
+  ~coverage_slot() {
+    if (!tables || tables->shard_dir.empty())
+      return;
+    try {
+      std::string error;
+      if (tables->write_shard(&error).empty() && !error.empty())
+        std::fprintf(stderr, "ari: %s\n", error.c_str());
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "ari: coverage: the shard was not written: %s\n", e.what());
+    } catch (...) {
+    }
+  }
 };
 } // namespace
 
@@ -254,6 +515,49 @@ coverage_tables &enable_exec_coverage(cvc::app &app) {
     s.on.store(s.tables.get(), std::memory_order_release);
   }
   return *s.tables;
+}
+
+coverage_tables *enable_exec_coverage_from_env(cvc::app &app, std::string_view host) {
+#if defined(__EMSCRIPTEN__)
+  (void)host;
+  return exec_coverage(app); // a browser build never turns coverage on
+#else
+  coverage_slot &s = app.slot<coverage_slot>();
+  std::lock_guard<std::mutex> lock(s.m);
+  if (!s.env_read) {
+    s.env_read = true;
+    const char *dir = std::getenv(se::kCoverageEnv);
+    if (dir && *dir) {
+      if (!s.tables) {
+        s.tables = std::make_unique<coverage_tables>();
+        s.on.store(s.tables.get(), std::memory_order_release);
+      }
+      if (s.tables->shard_dir.empty()) {
+        s.tables->shard_dir = dir;
+        std::string name(host);
+        if (name.empty())
+          name = cvc::process::self_path().stem().string();
+        s.tables->host = name.empty() ? std::string("cvc") : name;
+      }
+    }
+  }
+  return s.on.load(std::memory_order_acquire);
+#endif
+}
+
+std::string set_coverage_env(const std::string &dir) {
+  std::string abs; // empty: off
+  if (!dir.empty()) {
+    std::error_code ec;
+    const std::filesystem::path p = std::filesystem::absolute(dir, ec);
+    abs = ec ? dir : p.lexically_normal().string();
+  }
+#if defined(_WIN32)
+  _putenv_s(se::kCoverageEnv, abs.c_str());
+#else
+  setenv(se::kCoverageEnv, abs.c_str(), 1);
+#endif
+  return abs;
 }
 
 // -- lcov ---------------------------------------------------------------------------------------

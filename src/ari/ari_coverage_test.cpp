@@ -1,0 +1,280 @@
+// Document coverage end to end (ACV-5, docs/ARIADNE.md §13, "Document coverage"): `ari test
+// --coverage DIR` and CVC_ARI_COVERAGE write one ari-coverage/1 shard per run, with the runtime
+// layer: what was drawn, each UI predicate's arms, how each program ended; nothing is written
+// without them; a mounted document counts as itself; shards add up in any order; and `ari coverage
+// report` turns them into lcov and a summary, pinned by ari_coverage/runtime.golden
+// (CVC_UPDATE_GOLDEN=1 rewrites it). The fixture is src/cvc/tests/ari_coverage/runtime.ari. The ari
+// binary is run as a launcher would.
+
+#include "ari_run.h"
+
+#include <cstdint>
+#include <cstdlib>
+#include <cvc/ariadne/doc_coverage.h>
+#include <cvc/state/state_exec/coverage_file.h>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <iterator>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace fs = std::filesystem;
+namespace se = cvc::state_exec;
+using ari_test::ari;
+using ari_test::AriRun;
+using ari_test::quoted;
+using ari_test::TempDir;
+
+namespace {
+
+const fs::path kFixtures = ARI_COVERAGE_FIXTURES;
+
+bool have_terminal_ari() {
+  const AriRun r = ari("info");
+  return r.status == 0 && r.output.find("terminal backend (FTXUI)      yes") != std::string::npos &&
+         r.output.find(".ari loader (yaml-cpp)        yes") != std::string::npos;
+}
+
+#define REQUIRE_ARI()                                                                              \
+  do {                                                                                             \
+    if (!have_terminal_ari())                                                                      \
+      GTEST_SKIP() << "ari lacks FTXUI or yaml-cpp";                                               \
+  } while (0)
+
+std::string read_text(const fs::path &p) {
+  std::ifstream in(p, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+// Where `needle` starts in the fixture: its 1-based line and column.
+std::pair<std::uint32_t, std::uint32_t> at(const std::string &needle) {
+  const std::string text = read_text(kFixtures / "runtime.ari");
+  const std::size_t pos = text.find(needle);
+  if (pos == std::string::npos)
+    return {0, 0};
+  const std::size_t bol = text.rfind('\n', pos);
+  std::uint32_t line = 1;
+  for (std::size_t i = 0; i < pos; ++i)
+    line += text[i] == '\n' ? 1 : 0;
+  const std::size_t column = bol == std::string::npos ? pos + 1 : pos - bol;
+  return {line, static_cast<std::uint32_t>(column)};
+}
+
+se::coverage_sum read_sum(const fs::path &dir) {
+  se::coverage_sum sum;
+  for (const se::coverage_file &f : se::read_shards(dir.string()))
+    sum.add(f);
+  return sum;
+}
+
+// The shards in `dir`: <host>-<pid>-<seq>.json (the fixture's own data file is a .json too).
+std::size_t shard_files(const fs::path &dir) {
+  std::size_t n = 0;
+  std::error_code ec;
+  for (const fs::directory_entry &e : fs::directory_iterator(dir, ec)) {
+    const std::string stem = e.path().stem().string();
+    const std::size_t seq = stem.rfind('-');
+    const std::size_t pid = seq == std::string::npos ? seq : stem.rfind('-', seq - 1);
+    n += e.path().extension() == ".json" && pid != std::string::npos && pid > 0 &&
+                 stem.find_first_not_of("0123456789", pid + 1) == seq && seq + 1 < stem.size() &&
+                 stem.find_first_not_of("0123456789", seq + 1) == std::string::npos
+             ? 1
+             : 0;
+  }
+  return n;
+}
+
+// A counter of the runtime record of `kind` at the fixture's `needle` (0 when there is none).
+std::uint64_t runtime_count(const se::coverage_sum &sum, const std::string &needle,
+                            const std::string &kind, const std::string &counter) {
+  const auto [line, column] = at(needle);
+  for (const auto &[k, c] : sum.get("runtime")) {
+    const std::string f = k.file;
+    if (k.line != line || k.column != column || k.kind != kind || f.size() < 11 ||
+        f.compare(f.size() - 11, 11, "runtime.ari") != 0)
+      continue;
+    const auto it = c.find(counter);
+    return it == c.end() ? 0 : it->second;
+  }
+  return 0;
+}
+
+// `ari test --coverage dir/shards` on the fixture, with `flags` before it: its tests: run, and the
+// one that raises fails the document.
+AriRun run_fixture(const fs::path &shards, const std::string &flags = {}) {
+  return ari("test --coverage " + quoted(shards) + " " + flags + " " +
+             quoted(kFixtures / "runtime.ari"));
+}
+
+// lcov with each count read as hit (1) or not (0): what a run makes of the fixture, whatever the
+// frame count.
+std::string hits(const std::string &lcov) {
+  std::istringstream in(lcov);
+  std::ostringstream out;
+  std::string l;
+  while (std::getline(in, l)) {
+    const auto clamp = [](const std::string &n) {
+      return n == "-" || n == "0" ? n : std::string("1");
+    };
+    if (l.rfind("DA:", 0) == 0 || l.rfind("BRDA:", 0) == 0) {
+      const std::size_t comma = l.rfind(',');
+      l = l.substr(0, comma + 1) + clamp(l.substr(comma + 1));
+    } else if (l.rfind("FNDA:", 0) == 0) {
+      const std::size_t comma = l.find(',');
+      l = "FNDA:" + clamp(l.substr(5, comma - 5)) + l.substr(comma);
+    }
+    out << l << '\n';
+  }
+  return out.str();
+}
+
+} // namespace
+
+// One shard, with what the run realized and how its programs ended.
+TEST(AriCoverage, TestWritesOneShardWithTheRuntimeLayer) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const fs::path shards = dir.path / "shards";
+  const AriRun r = run_fixture(shards);
+  EXPECT_EQ(r.status, 1) << r.output; // its raises: test fails, as the fixture means it to
+  EXPECT_NE(r.output.find("deliberately"), std::string::npos) << r.output;
+  ASSERT_EQ(shard_files(shards), 1u) << r.output;
+  const se::coverage_sum sum = read_sum(shards);
+  ASSERT_EQ(sum.shards(), 1u);
+  EXPECT_FALSE(sum.has_layer("dsl")) << "the DSL layer is ACV-2's";
+  ASSERT_TRUE(sum.has_layer("parse"));
+  // Drawn: the window, the text always shown, the one its test shows, the button; never the one
+  // behind a predicate no test makes true.
+  EXPECT_GT(runtime_count(sum, "window: Main", "widget", "realized"), 0u);
+  EXPECT_GT(runtime_count(sum, "text: Always", "widget", "realized"), 0u);
+  EXPECT_GT(runtime_count(sum, "text: Shown later", "widget", "realized"), 0u);
+  EXPECT_EQ(runtime_count(sum, "text: Never shown", "widget", "realized"), 0u);
+  EXPECT_GT(runtime_count(sum, "button: Never pressed", "widget", "realized"), 0u);
+  // Its data: entry loaded.
+  EXPECT_EQ(runtime_count(sum, "table: {", "data", "realized"), 1u);
+  // One predicate seen both ways, one only falsy.
+  const char *const shown = "(= (state-get \"shown\") \"yes\")";
+  const char *const never = "(= (state-get \"never\") \"yes\")";
+  EXPECT_GT(runtime_count(sum, shown, "predicate", "true"), 0u);
+  EXPECT_GT(runtime_count(sum, shown, "predicate", "false"), 0u);
+  EXPECT_EQ(runtime_count(sum, never, "predicate", "true"), 0u);
+  EXPECT_GT(runtime_count(sum, never, "predicate", "false"), 0u);
+  // init: ended ok; the test that waits ended ok and parked; the one that raises raised; the
+  // button's on: never ran.
+  EXPECT_EQ(runtime_count(sum, "(state-set \"shown\" \"no\")", "program", "ok"), 1u);
+  const char *const shows = "(begin (state-set";
+  EXPECT_EQ(runtime_count(sum, shows, "program", "runs"), 1u);
+  EXPECT_EQ(runtime_count(sum, shows, "program", "ok"), 1u);
+  EXPECT_EQ(runtime_count(sum, shows, "program", "parked"), 1u);
+  const char *const raises = "(assert (= 1 2)";
+  EXPECT_EQ(runtime_count(sum, raises, "program", "runs"), 1u);
+  EXPECT_EQ(runtime_count(sum, raises, "program", "raised"), 1u);
+  EXPECT_EQ(runtime_count(sum, "(state-set \"pressed\"", "program", "runs"), 0u);
+}
+
+// No flag and no variable: nothing is written, and the run is what it always was.
+TEST(AriCoverage, NothingIsWrittenWithoutTheFlagOrTheVariable) {
+  REQUIRE_ARI();
+  cvc::ariadne::set_coverage_env(std::string()); // whatever ran this test may have it set
+  TempDir dir;
+  const AriRun r = ari("test " + quoted(kFixtures / "runtime.ari"));
+  EXPECT_EQ(r.status, 1) << r.output;
+  EXPECT_EQ(shard_files(dir.path), 0u);
+  EXPECT_EQ(shard_files(kFixtures), 0u) << "a shard beside the document";
+}
+
+// CVC_ARI_COVERAGE=DIR is the flag's twin: a released host measured with no flag of its own.
+TEST(AriCoverage, TheVariableTurnsItOn) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const fs::path shards = dir.path / "by-variable";
+  cvc::ariadne::set_coverage_env(shards.string());
+  const AriRun r = ari("test " + quoted(kFixtures / "runtime.ari"));
+  cvc::ariadne::set_coverage_env(std::string());
+  EXPECT_EQ(r.status, 1) << r.output;
+  EXPECT_EQ(shard_files(shards), 1u) << r.output;
+}
+
+// Two runs, two shards, adding up to their sum whichever is read first.
+TEST(AriCoverage, TwoShardsAddUpInEitherOrder) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const fs::path shards = dir.path / "shards";
+  run_fixture(shards);
+  run_fixture(shards);
+  const std::vector<se::coverage_file> files = se::read_shards(shards.string());
+  ASSERT_EQ(files.size(), 2u);
+  EXPECT_NE(files[0].pid, 0);
+  se::coverage_sum ab, ba;
+  ab.add(files[0]);
+  ab.add(files[1]);
+  ba.add(files[1]);
+  ba.add(files[0]);
+  EXPECT_EQ(ab, ba);
+  EXPECT_EQ(runtime_count(ab, "(assert (= 1 2)", "program", "raised"), 2u);
+  EXPECT_EQ(runtime_count(ab, "table: {", "data", "realized"), 2u);
+}
+
+// Mounted as a shell's application (ari test --mounted), the document counts as itself: its
+// widgets, predicates and programs at its own lines.
+TEST(AriCoverage, AMountedDocumentCountsAsItself) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const fs::path shards = dir.path / "shards";
+  const AriRun r = run_fixture(shards, "--mounted");
+  EXPECT_EQ(r.status, 1) << r.output;
+  ASSERT_EQ(shard_files(shards), 1u) << r.output;
+  const se::coverage_sum sum = read_sum(shards);
+  EXPECT_GT(runtime_count(sum, "text: Shown later", "widget", "realized"), 0u);
+  EXPECT_EQ(runtime_count(sum, "text: Never shown", "widget", "realized"), 0u);
+  const char *const shown = "(= (state-get \"shown\") \"yes\")";
+  EXPECT_GT(runtime_count(sum, shown, "predicate", "true"), 0u);
+  EXPECT_GT(runtime_count(sum, shown, "predicate", "false"), 0u);
+  EXPECT_EQ(runtime_count(sum, "(assert (= 1 2)", "program", "raised"), 1u);
+}
+
+// The report: lcov (DA, BRDA, FN/FNDA) and the summary's line for the fixture, against the golden.
+TEST(AriCoverage, TheReportMatchesItsGolden) {
+  REQUIRE_ARI();
+  TempDir dir;
+  const fs::path shards = dir.path / "shards";
+  run_fixture(shards);
+  const fs::path cb = dir.write("code_base.txt", "gate fixture runtime.ari\n");
+  const fs::path lcov = dir.path / "out.info", md = dir.path / "out.md";
+  const AriRun r = ari("coverage report --code-base " + quoted(cb) + " --root " +
+                       quoted(kFixtures) + " --shards " + quoted(shards) + " --lcov " +
+                       quoted(lcov) + " --summary " + quoted(md) + " --test-name runtime");
+  ASSERT_EQ(r.status, 0) << r.output;
+  EXPECT_NE(r.output.find("gated document %"), std::string::npos) << r.output;
+  const std::string summary = read_text(md);
+  EXPECT_NE(summary.find("DSL lines: not measured"), std::string::npos) << summary;
+  std::string row;
+  std::istringstream lines(summary);
+  for (std::string l; std::getline(lines, l);)
+    if (l.rfind("| runtime.ari |", 0) == 0)
+      row = l;
+  const std::string got = "# lcov, each count read as hit or not\n" + hits(read_text(lcov)) +
+                          "# the summary's line\n" + row + "\n";
+  const fs::path golden = kFixtures / "runtime.golden";
+  if (const char *update = std::getenv("CVC_UPDATE_GOLDEN"); update && *update == '1') {
+    std::ofstream(golden, std::ios::binary) << got;
+    GTEST_SKIP() << "wrote " << golden.string();
+  }
+  EXPECT_EQ(got, read_text(golden)) << "CVC_UPDATE_GOLDEN=1 rewrites " << golden.string();
+}
+
+TEST(AriCoverage, ReportUsage) {
+  EXPECT_EQ(ari("coverage").status, 2);
+  EXPECT_EQ(ari("coverage report --lcov x.info").status, 2);
+  EXPECT_EQ(ari("coverage --help").status, 0);
+  TempDir dir;
+  const fs::path cb = dir.write("code_base.txt", "gate\n");
+  EXPECT_EQ(ari("coverage report --code-base " + quoted(cb) + " --shards " + quoted(dir.path) +
+                " --lcov " + quoted(dir.path / "x.info"))
+                .status,
+            1)
+      << "a malformed code base";
+}
