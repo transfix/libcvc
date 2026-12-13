@@ -735,3 +735,36 @@ TEST(AriadneDocCoverage, ReportOverACodeBase) {
   EXPECT_EQ(rep.files[0].lines_hit, 4u);
   EXPECT_NE(rep.lcov.find("DA:6,1\n"), std::string::npos) << rep.lcov;
 }
+
+// The loader records weakly canonical paths, so a root named another way (through a link, or by
+// a Windows short name such as a CI runner's C:/Users/RUNNER~1) still holds the files it loaded.
+TEST(AriadneDocCoverage, ReportRootNamedThroughALink) {
+  SKIP_WITHOUT_YAML();
+  TempPath dir("acv5_report_link");
+  fs::create_directories(dir / "real");
+  write_text(dir / "real" / "doc.ari", "root:\n  - text: Shown\n");
+  std::error_code ec;
+  fs::create_directory_symlink(dir / "real", dir / "link", ec);
+  if (ec)
+    GTEST_SKIP() << "no directory links here: " << ec.message();
+  code_base cb;
+  ASSERT_TRUE(parse_code_base("docs *.ari\n", cb));
+  se::coverage_sum sum;
+  {
+    cvc::app app;
+    coverage_tables &cov = enable_exec_coverage(app);
+    const LoadResult r = load_file(app, (dir / "link" / "doc.ari").string());
+    ASSERT_TRUE(r.ok) << r.error;
+    cov.doc.realized(r.root.children[0].origin);
+    sum.add(cov.shard());
+  }
+  cvc::app app;
+  report_options o;
+  o.root = (dir / "link").string();
+  const coverage_report_result rep = coverage_report(app, cb, sum, o);
+  ASSERT_EQ(rep.files.size(), 1u) << rep.summary;
+  EXPECT_EQ(rep.files[0].file, "doc.ari");
+  EXPECT_EQ(rep.files[0].realized, 1u) << rep.summary;
+  for (const std::string &w : rep.warnings)
+    EXPECT_EQ(w.find("outside"), std::string::npos) << w;
+}

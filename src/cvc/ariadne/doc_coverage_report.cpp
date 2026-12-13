@@ -56,6 +56,14 @@ std::string normal_path(const std::string &p) {
   return slashes(std::filesystem::path(p).lexically_normal().generic_string());
 }
 
+// An absolute path as the loader records it: weakly canonical, so a root given through a link or
+// a Windows short (8.3) name, such as a runner's C:/Users/RUNNER~1, matches the records.
+std::string canonical_path(const std::string &p) {
+  std::error_code ec;
+  const std::filesystem::path c = std::filesystem::weakly_canonical(p, ec);
+  return normal_path(ec || c.empty() ? p : c.string());
+}
+
 // The file a shard names, relative to the root ('/'-separated), or "" when it is outside it.
 std::string relative_to_root(const std::string &file, const report_options &o,
                              const std::string &root) {
@@ -72,7 +80,7 @@ std::string relative_to_root(const std::string &file, const report_options &o,
   const std::filesystem::path p(f);
   if (p.is_relative())
     return normal_path(f);
-  const std::string a = normal_path(f);
+  const std::string a = canonical_path(f);
   const std::string r = root + '/';
   return a.size() > r.size() && starts_with_path(a, r) ? a.substr(r.size()) : std::string();
 }
@@ -172,15 +180,19 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
   out.anonymous = sum.anonymous();
   std::error_code ec;
   std::string root =
-      normal_path(std::filesystem::absolute(opts.root.empty() ? "." : opts.root, ec).string());
+      canonical_path(std::filesystem::absolute(opts.root.empty() ? "." : opts.root, ec).string());
   while (root.size() > 1 && root.back() == '/')
     root.pop_back();
 
   // The shards' counts, by the file each names, relative to the root.
   std::map<std::string, file_counts> by_file;
   std::set<std::string> outside;
+  std::map<std::string, std::string> rel_of; // each file a shard names, looked up once
   const auto file_of = [&](const se::coverage_record_key &k) -> file_counts * {
-    const std::string rel = relative_to_root(k.file, opts, root);
+    auto [it, fresh] = rel_of.try_emplace(k.file);
+    if (fresh)
+      it->second = relative_to_root(k.file, opts, root);
+    const std::string &rel = it->second;
     if (rel.empty()) {
       outside.insert(k.file);
       return nullptr;
