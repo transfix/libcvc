@@ -9,6 +9,9 @@
 # in the call's roster by its token's name, and waits for the other's media on the link:
 #   camera  relays.<H>.media.<pid>.camera holds the stream made for the peer's camera
 #   mic     relays.<H>.media.<pid>.jb.buffered has held some of the peer's voice
+# The media is end-to-end encrypted (§4, CR3): each passes TX.WTF's test key set and issuer to
+# relay-open (--keys, --issuer), checks the other's token and hello with them, and takes its
+# camera and voice only once opened under the other's key (relays.<H>.call.e2ee is "on").
 # Each prints "call_media_arigl <name>: ok, camera and mic from <peer>", goes on sending for 10 s,
 # closes the link and quits 0. A budget of 1500 ticks quits 1, saying what it lacked.
 meta: { name: audio and video on a call link, min_libcvc: 4.0.16 }
@@ -20,6 +23,8 @@ args:
   token: { type: string, default: "", help: "this member's call token" }
   name: { type: string, default: "", help: "its token's name" }
   peer: { type: string, default: "", help: "the other member's token's name" }
+  keys: { type: string, default: "", help: "TX.WTF's call keys (its GET /calls/keys), JSON" }
+  issuer: { type: string, default: "", help: "TX.WTF's base URL" }
 
 functions: |
   (defun t-say (s) (print (str-concat "call_media_arigl " (state-get "args.name") ": " s)))
@@ -69,7 +74,9 @@ on_tick: |
         (quit 1)))
   (if (= (state-get "t.phase") "open")
       (begin
-        (state-set "t.h" (relay-open (state-get "args.url") (dict "call" (state-get "args.token"))))
+        (state-set "t.h" (relay-open (state-get "args.url") (dict "call" (state-get "args.token")
+                                                            "call_keys" (state-get "args.keys")
+                                                            "call_issuer" (state-get "args.issuer"))))
         (t-phase "joining")))
   (if (and (= (state-get "t.phase") "joining") (= (state-get (t-link "state")) "ended"))
       (begin
@@ -83,7 +90,8 @@ on_tick: |
       (begin
         (set pid (t-pid (state-get "args.peer")))
         (if (not (= pid "")) (begin (state-set "t.peer" pid) (t-phase "wait")) #f)))
-  (if (and (= (state-get "t.phase") "wait") (t-camera) (t-mic))
+  (if (and (= (state-get "t.phase") "wait") (t-camera) (t-mic)
+           (= (state-get (t-link "call.e2ee")) "on"))
       (begin
         (t-say (str-concat "ok, camera and mic from " (state-get "args.peer")))
         (state-set "t.done" (state-get "t.frames"))

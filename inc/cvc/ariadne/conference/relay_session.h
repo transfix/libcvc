@@ -58,6 +58,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cvc/ariadne/conference/call_e2ee.h>
 #include <functional>
 #include <memory>
 #include <string>
@@ -127,6 +128,12 @@ public:
   // (refusal()), and never dials again. Before begin() or join().
   void set_once(bool once);
   bool ended() const;
+  // A call's link (docs/roadmap/ARIADNE_CALLS.md §4, CR3): its media is end-to-end encrypted. Once
+  // joined, the session makes a call_e2ee from OPTS (its pid and device signer are the session's),
+  // and seals every frame it sends and opens every frame it takes through it. Without one (it
+  // could not be made, or is not made yet) nothing is sent and the relay's frames are dropped: a
+  // call's media never goes in the clear. Before begin().
+  void set_call_e2ee(call_e2ee::options opts);
   // What the relay said as it closed or refused this session's connection (state_transport::
   // refusal(): a call's "expired", "full" or "refused"), "" when it said nothing.
   std::string refusal() const;

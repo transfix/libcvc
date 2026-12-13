@@ -205,7 +205,8 @@ def run_arigl(a, d, port) -> int:
         if conference:
             env.update(CVC_ARIADNE_RELAY=url, CVC_ARIADNE_ROOM="ctest", CVC_ARIADNE_NAME=name)
         args = [a.arigl, "snapshot", "--frames", "1800", "--png", os.path.join(d, name + ".png"),
-                a.arigl_doc, "--url", url, "--token", token, "--name", name, "--peer", peer]
+                a.arigl_doc, "--url", url, "--token", token, "--name", name, "--peer", peer,
+                "--keys", keys_json(d), "--issuer", "https://txwtf.test"]
         print(f"calls_e2e: arigl {name} on {url}" + (" and the conference" if conference else ""))
         sys.stdout.flush()
         procs.append((name, peer, subprocess.Popen(args, env=env, stdout=subprocess.PIPE,
@@ -230,6 +231,13 @@ def run_arigl(a, d, port) -> int:
     return status
 
 
+def keys_json(d) -> str:
+    """The test TX.WTF key set (calls_e2e.cpp wrote it), as a member's app has it from TX.WTF: a
+    call's link needs it for its end-to-end encryption (CR3)."""
+    with open(os.path.join(d, "keys.json"), encoding="utf-8") as f:
+        return f.read().strip()
+
+
 def run_ari(a, d, port) -> int:
     """The ari document's tests, as a device whose seed this picks: its call tokens name that
     device's key for the URL it dials (relay-device-key), so they are minted now the port is known."""
@@ -247,6 +255,8 @@ def run_ari(a, d, port) -> int:
         "calls.token2": tool("mint", d, seed, url, "cr2call2", "78"),
         "calls.late": tool("mint", d, seed, url, "cr2call1", "79", "-60"),
         "calls.room": "ctest",
+        "calls.keys": keys_json(d),
+        "calls.issuer": "https://txwtf.test",
     }
     args = [a.ari, "test", "--tap", "--relay", f"grpc://127.0.0.1:{port['grpc']}", "--relay-room",
             "ctest"]

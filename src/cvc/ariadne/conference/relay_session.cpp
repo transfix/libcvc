@@ -349,7 +349,11 @@ struct relay_session::impl {
   struct media_holder {
     std::mutex mu;
     std::shared_ptr<room_media_client> client;
+    bool sealed = false;             // a call's link: its media only through e2ee
+    std::shared_ptr<call_e2ee> e2ee; // once joined (a call's link)
   };
+  std::optional<call_e2ee::options> e2ee_opts; // set_call_e2ee
+  bool e2ee_failed = false;                    // it could not be made: said once
   std::shared_ptr<media_holder> media_box = std::make_shared<media_holder>();
   const link *media_on = nullptr; // the link its sends go through (the frame's)
 
@@ -491,13 +495,56 @@ struct relay_session::impl {
   std::function<void(const cvc::media_frame &)> media_sink() const {
     return [box = media_box](const cvc::media_frame &m) {
       std::shared_ptr<room_media_client> c;
+      std::shared_ptr<call_e2ee> e;
+      bool sealed = false;
       {
         std::lock_guard<std::mutex> lk(box->mu);
         c = box->client;
+        e = box->e2ee;
+        sealed = box->sealed;
       }
-      if (c)
+      if (!c)
+        return;
+      if (!sealed) {
         c->on_frame(m);
+        return;
+      }
+      cvc::media_frame plain = m; // a call's frame: opened, or dropped
+      if (e && e->open(plain))
+        c->on_frame(plain);
     };
+  }
+
+  // A call's link, joined: its e2ee made once (or why not, said once), then stepped each frame.
+  void step_e2ee() {
+    if (!e2ee_opts || e2ee_failed)
+      return;
+    std::shared_ptr<call_e2ee> e;
+    {
+      std::lock_guard<std::mutex> lk(media_box->mu);
+      e = media_box->e2ee;
+    }
+    if (!e) {
+      call_e2ee::options o = *e2ee_opts;
+      o.pid = pid;
+      o.signer = device_key;
+      std::string why;
+      std::unique_ptr<call_e2ee> made = call_e2ee::make(app, std::move(o), why);
+      if (!made) {
+        e2ee_failed = true;
+        std::fprintf(stderr, "relay: %s: no end-to-end encryption, so no media: %s\n",
+                     join.url.c_str(), why.c_str());
+        cvc::state &n = app.root()(e2ee_opts->base + cvc::state::SEPARATOR + "call" +
+                                   cvc::state::SEPARATOR + "e2ee");
+        n.value("refused: " + why);
+        return;
+      }
+      e = std::move(made);
+      std::lock_guard<std::mutex> lk(media_box->mu);
+      media_box->e2ee = e;
+    }
+    e->step(
+        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
   }
   std::shared_ptr<room_media_client> media_client() const {
     std::lock_guard<std::mutex> lk(media_box->mu);
@@ -520,6 +567,18 @@ struct relay_session::impl {
       if (live->ws)
         send = [p = live->ws.get()](const cvc::media_frame &f) { p->publish_media_frame(f); };
 #endif
+      // A call's link: each frame sealed first, and nothing sent without its e2ee.
+      if (send && e2ee_opts)
+        send = [plain = std::move(send), box = media_box](const cvc::media_frame &f) {
+          std::shared_ptr<call_e2ee> e;
+          {
+            std::lock_guard<std::mutex> lk(box->mu);
+            e = box->e2ee;
+          }
+          cvc::media_frame sealed = f;
+          if (e && e->seal(sealed))
+            plain(sealed);
+        };
       m->attach(std::move(send));
       media_on = live.get();
     }
@@ -834,9 +893,17 @@ struct relay_session::impl {
     std::shared_ptr<room_media_client> m = media_client();
     if (m)
       m->stop();
+    std::shared_ptr<call_e2ee> e;
+    {
+      std::lock_guard<std::mutex> lk(media_box->mu);
+      e = media_box->e2ee;
+    }
+    if (e)
+      e->stop(); // its secrets wiped; nothing more is sealed or opened
     {
       std::lock_guard<std::mutex> lk(media_box->mu);
       media_box->client.reset();
+      media_box->e2ee.reset();
     }
     media_on = nullptr;
     if (dialed)
@@ -981,6 +1048,7 @@ void relay_session::step() {
       return;
     s.live->tp->pump_all();
     s.publish_clock(t);
+    s.step_e2ee();
     s.step_media();
     return;
   }
@@ -1122,6 +1190,12 @@ void relay_session::set_scope_token_source(const std::string &scope) {
 bool relay_session::joined() const { return _impl->now == impl::phase::joined; }
 bool relay_session::ended() const { return _impl->now == impl::phase::ended; }
 void relay_session::set_once(bool once) { _impl->once = once; }
+void relay_session::set_call_e2ee(call_e2ee::options opts) {
+  impl &s = *_impl;
+  s.e2ee_opts = std::move(opts);
+  std::lock_guard<std::mutex> lk(s.media_box->mu);
+  s.media_box->sealed = true;
+}
 std::string relay_session::refusal() const {
   std::lock_guard<std::mutex> lk(_impl->dial_mu);
   return _impl->refusal;

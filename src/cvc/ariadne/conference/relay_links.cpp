@@ -212,9 +212,11 @@ se::value_t open_link(link_table &t, const std::string &scope, std::span<const s
   relay_join j;
   j.url = url;
   bool call = false;
+  call_e2ee::options e2ee;
   if (args.size() > 1 && !args[1].is_nil()) {
     if (!std::get_if<se::dict_ptr>(&args[1].v))
-      throw se::dsl_error("TypeError", "relay-open: OPTS is a dict (call, token, room, name)");
+      throw se::dsl_error("TypeError", "relay-open: OPTS is a dict (call, call_keys, call_issuer, "
+                                       "token, room, name)");
     const std::string token = dict_text(args[1], "call");
     const std::string room_token = dict_text(args[1], "token");
     const std::string room = dict_text(args[1], "room");
@@ -231,6 +233,25 @@ se::value_t open_link(link_table &t, const std::string &scope, std::span<const s
       j.room = std::string(cvc::kCallRoomPrefix) + id;
       if (!room.empty() && room != j.room)
         throw se::dsl_error("ValueError", "relay-open: a call's room is " + j.room);
+      // A call's media is end-to-end encrypted (ARIADNE_CALLS.md §4): each member checks the
+      // others' tokens under TX.WTF's keys, which the app has from TX.WTF, never from the relay.
+      // Without them it fails closed.
+      const std::string keys = dict_text(args[1], "call_keys");
+      const std::string issuer = dict_text(args[1], "call_issuer");
+      if (keys.empty() || issuer.empty())
+        throw se::dsl_error("ValueError",
+                            "relay-open: a call's link needs call_keys (TX.WTF's GET /calls/keys) "
+                            "and call_issuer (its base URL): its media is end-to-end encrypted, "
+                            "and a member checks the others' tokens with them");
+      std::string why;
+      const std::optional<cvc::net::call_key_set> set = cvc::net::parse_call_keys(keys, &why);
+      if (!set)
+        throw se::dsl_error("ValueError", "relay-open: call_keys: " + why);
+      e2ee.call = id;
+      e2ee.room = j.room;
+      e2ee.token = token;
+      e2ee.issuer = issuer;
+      e2ee.keys = *set;
     } else {
       j.token = room_token;
       if (!room.empty())
@@ -240,9 +261,20 @@ se::value_t open_link(link_table &t, const std::string &scope, std::span<const s
   } else {
     j.name = "link";
   }
+  std::string handle;
+  {
+    std::lock_guard<std::mutex> lk(t.mu);
+    handle = "rl" + std::to_string(t.next++);
+  }
+  const std::string base = (scope.empty() ? std::string() : scope + cvc::state::SEPARATOR) +
+                           "relays" + cvc::state::SEPARATOR + handle;
   auto s = std::make_shared<relay_session>(t.app);
   s->set_app_wide(false); // room-call's app-wide client stays the document's relay: link's
   s->set_once(call);
+  if (call) {
+    e2ee.base = base;
+    s->set_call_e2ee(std::move(e2ee));
+  }
   // More than one relay in the app: this one sends only its own participant and takes only its
   // room, both set before its dial starts.
   s->own_writes_only();
@@ -250,13 +282,11 @@ se::value_t open_link(link_table &t, const std::string &scope, std::span<const s
   if (const std::string e = s->begin(j); !e.empty())
     throw se::dsl_error("ValueError", "relay-open: " + e);
   std::lock_guard<std::mutex> lk(t.mu);
-  const std::string handle = "rl" + std::to_string(t.next++);
   link_entry &e = t.links[handle];
   e.session = std::move(s);
   e.scope = scope;
   e.call = call;
-  e.base = (scope.empty() ? std::string() : scope + cvc::state::SEPARATOR) + "relays" +
-           cvc::state::SEPARATOR + handle;
+  e.base = base;
   t.narrow_host();
   t.show(e);
   return se::value_t(handle);
