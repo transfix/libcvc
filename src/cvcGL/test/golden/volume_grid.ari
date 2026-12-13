@@ -1,6 +1,7 @@
 # volume_grid.ari — golden: the volume_grid component (src/cvc/ariadne/components/volume/volume_grid.ari)
 # in its switch layout, VolumeGridRover's: a slice view looking down z under the XY / XZ / ZY
-# switch, the 3D view of the three planes beside it, and the Point classes tab, over the signed
+# switch, its plane's slider, the 3D view of the three planes under them, and the Point classes
+# tab beside them, the views filling the window's height (viewport fill:), over the signed
 # distance field of the embedded bunny (32^3 here, to keep the run short) with the point classes of
 # volume_grid.vgr on the planes. The Transfer function tab is not the one shown: its histogram
 # arrives from a task, on no fixed frame.
@@ -32,7 +33,7 @@ windows:
   - include: volume_grid
     args: { node: grid, id: vg, title: Volume grid, view_size: 270 }
     pos: [8, 8]
-    size: [944, 520]
+    size: [700, 690]
 
 scene:
   chrome: false

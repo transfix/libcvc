@@ -548,6 +548,9 @@ struct WidgetNode {
   // §3.0.2 a group's `max_width:` (document px, > 0): its children's line is at most this wide,
   // the column centred in a wider room (Backend::begin_max_width). 0: the room it has.
   double max_width = 0.0;
+  // §3.0.2 a group's `scroll: true`: its children in a region as tall as the room left below it in
+  // its window, scrolled on their own (Backend::begin_scroll).
+  bool scroll = false;
   float frame_border = -1.0f; // §3.0.3b: widget/window border width in px; <0 = backend default
 
   // Window `closable:` (default true): a close (X) button in its title bar; its open state persists

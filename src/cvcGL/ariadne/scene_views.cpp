@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cvc/ariadne/bind.h> // resolve_bind, write: where a pick lands
 #include <cvc/ariadne/widget.h>
@@ -888,6 +889,27 @@ bool shown_bounds(const RealizedScene &rs, const std::vector<std::string> &show,
       add_shown(*n, t.subtree, out, any);
   }
   return any;
+}
+
+// A viewport's `fill:` as the share of the room below it in its window that it takes: true (or 1)
+// the whole of it; "N%", or a number between 0 and 1, that share; a share over 100% the whole.
+// 0: it does not fill (false, unset, or anything else).
+double fill_share(const ari::Value *v) {
+  if (!v || !v->is_scalar())
+    return 0.0;
+  std::string s = v->scalar;
+  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+    s.pop_back();
+  double share = 0.0;
+  if (!s.empty() && s.back() == '%') {
+    ari::Value n;
+    n.scalar = s.substr(0, s.size() - 1);
+    share = n.as_double(0.0) / 100.0;
+  } else {
+    const double d = v->as_double(-1.0);
+    share = d > 0.0 && d < 1.0 ? d : (v->as_bool(false) ? 1.0 : 0.0);
+  }
+  return share > 0.0 ? std::min(share, 1.0) : 0.0;
 }
 
 } // namespace
@@ -2040,8 +2062,13 @@ void SceneViews::register_widget() {
                               !same_overrides(v->overrides, overrides0)))
           v->vp->invalidate();
 
-        // Its rect: `width` (logical px; the window's width when unset) by `height` (3/4 of the
-        // width when unset).
+        // Its rect: `width` (logical px; the room across when unset) by `height` (3/4 of the
+        // width when unset). `fill:` makes it the room across by the room left below it in its
+        // window (ImGuiBackend::room_below), or by a share of that room, so views stacked in a
+        // window share its height (the first `fill: 50%`, the last `fill: true`). A window that
+        // fits its content has no room to share: there a filling view is its width by its
+        // height, which is the size the window opens at, and from the user's first resize on (the
+        // window no longer fits) it follows the window.
         const ImGuiStyle &style = ImGui::GetStyle(); // a logical px at the UI's size (ui_px)
         const float unit = style.FontScaleMain * style.FontScaleDpi;
         const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -2051,9 +2078,11 @@ void SceneViews::register_widget() {
         float hpx = static_cast<float>(w.props.num("height", 0.0)) * unit;
         if (!(hpx > 0.0f))
           hpx = wpx * 0.75f;
-        if (w.props.flag("fill", false)) { // the rest of its window (a mount's scene window)
+        const double share = fill_share(w.props.find("fill"));
+        const float below = share > 0.0 ? ImGuiBackend::room_below() : -1.0f;
+        if (below >= 0.0f) {
           wpx = std::max(avail.x, 32.0f);
-          hpx = std::max(avail.y, 32.0f);
+          hpx = std::max(std::floor(below * static_cast<float>(share)), 32.0f);
         }
         const std::string id = "##viewport." + name;
         ImGui::InvisibleButton(id.c_str(), ImVec2(wpx, hpx),
