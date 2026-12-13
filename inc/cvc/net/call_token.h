@@ -87,6 +87,18 @@ call_token_check check_call_token(const std::string &jwt, const call_key_set &ke
                                   const std::string &issuer, const std::string &audience,
                                   std::int64_t now_s);
 
+// The longest a member takes a peer's token after its exp (ARIADNE_CALLS.md §4.2): a day.
+constexpr std::int64_t kCallTokenMaxAgeS = 24 * 3600;
+
+// A peer's token, as a member of call CALL takes it (§4.2): check_call_token's steps, except that
+// iat, nbf and the jti are not checked against the time (the relay did, at admission, and exp
+// bounds admission only), and exp may have passed by up to kCallTokenMaxAgeS. Its call must be
+// CALL. A member removed by TX.WTF can be readmitted by a misbehaving relay within that bound,
+// since members see no revocations.
+call_token_check check_call_token_member(const std::string &jwt, const call_key_set &keys,
+                                         const std::string &issuer, const std::string &audience,
+                                         const std::string &call, std::int64_t now_s);
+
 // The call id JWT's claims name, unverified (a client opening the call's link names its room by
 // it; the relay checks the token): "" when it names none of the form call_claims says.
 std::string call_token_call(const std::string &jwt);
