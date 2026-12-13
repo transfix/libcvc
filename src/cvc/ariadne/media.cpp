@@ -934,11 +934,16 @@ struct ImageCache::Impl {
 
   explicit Impl(cvc::app &a) : app(a) {}
 
+  // SH17d-4b the apart route's key among the routes: no scope (a state path) has parentheses or
+  // spaces, so it is never a scope's, and an owner "decoded by" it is no other's.
+  static constexpr const char *kApartRoute = "(the decode-only process)";
+
   // A picture is fetched as its widget's principal (net_host_access(app, scope)): one fetched
   // with a credential, or on an allowlist, of one principal is never shown to another. The
   // launcher's own principal keys as before.
-  // SH17d one a route decodes (`routed`, routed_scope) is that scope's alone, whatever its URI.
-  std::string owner_of(const ImageRequest &r) const { return owner_of(r, routed_scope(r.scope)); }
+  // SH17d one a route decodes (`routed`, routed_of) is that scope's alone, whatever its URI, and
+  // (SH17d-4b) one the apart route decodes is that route's.
+  std::string owner_of(const ImageRequest &r) const { return owner_of(r, routed_of(r)); }
   std::string owner_of(const ImageRequest &r, const std::string &routed) const {
     std::string owner;
     const std::string scheme = scheme_of(r.uri);
@@ -961,12 +966,25 @@ struct ImageCache::Impl {
     std::string best;
     for (const auto &kv : sh->routes) {
       const std::string &k = kv.first;
+      if (k == kApartRoute)
+        continue;
       if (k.size() > best.size() &&
           (scope == k || (scope.size() > k.size() && scope.compare(0, k.size(), k) == 0 &&
                           scope[k.size()] == '.')))
         best = k;
     }
     return best;
+  }
+  // The route that decodes `r`: its scope's (routed_scope), else the apart route for a picture
+  // asked for apart (SH17d-4b) when there is one; "" for here.
+  std::string routed_of(const ImageRequest &r) const {
+    std::string routed = routed_scope(r.scope);
+    if (routed.empty() && r.decode_apart) {
+      std::lock_guard<std::mutex> lock(sh->routes_mu);
+      if (sh->routes.count(kApartRoute))
+        routed = kApartRoute;
+    }
+    return routed;
   }
   static std::string base_key(const ImageRequest &r, const std::string &owner) {
     return r.uri + '\n' + r.auth + (owner.empty() ? std::string() : '\n' + owner);
@@ -1455,6 +1473,10 @@ void ImageCache::set_decode_route(const std::string &scope, PictureRoute route) 
     m_->sh->routes.erase(scope);
 }
 
+void ImageCache::set_apart_route(PictureRoute route) {
+  set_decode_route(Impl::kApartRoute, std::move(route));
+}
+
 std::size_t ImageCache::routed_bytes(const std::string &scope) const {
   if (scope.empty())
     return 0;
@@ -1490,7 +1512,7 @@ ImageView ImageCache::image(const ImageRequest &req) {
     m.clock += std::min(std::max(0.0, wall - m.last_request), Impl::kMaxStep);
   m.last_request = wall;
   const double now = m.clock; // drawing time (Impl::clock)
-  const std::string routed = m.routed_scope(req.scope); // SH17d decoded by its route
+  const std::string routed = m.routed_of(req); // SH17d decoded by its route
   const std::string owner = m.owner_of(req, routed);
   const std::string vkey = Impl::variant_key(req, owner);
   const std::string bkey = Impl::base_key(req, owner);
