@@ -155,9 +155,83 @@ struct ghost_pose {
 // Every arm's agents' poses at time t ([arms][agents]), between the ticks either side of it.
 std::vector<std::vector<ghost_pose>> poses_at(const run_log &log, double t);
 
+// ── a log's pairs and events at the play head ─────────────────────────────────────────────────
+
+// A colour ramp's stop: a value and its colour (0..1).
+struct ramp_stop {
+  double at = 0;
+  std::array<double, 3> rgb{};
+};
+// A ramp from text: "v colour, v colour, ..." (each colour "#rrggbb", "#rgb" or a chart slot
+// c0..c7, "v:colour" too), or a heatmap's list, [[v, "colour"], ...]; sorted by value. Empty for
+// text that is none of these.
+std::vector<ramp_stop> parse_ramp(const std::string &text);
+// Red, amber and green from lo to hi (the replay's default for a pair column).
+std::vector<ramp_stop> default_ramp(double lo, double hi);
+// The colour at v, mixed between the stops either side, the end stop's beyond them (grey for no
+// stop), as "#rrggbb"; `rgb` gets it as 0..1.
+std::string ramp_colour(const std::vector<ramp_stop> &ramp, double v,
+                        std::array<double, 3> *rgb = nullptr);
+
+// One direction of a pair at the play head: its value, drawn as the half of the line between the
+// two agents' centres at `from`'s end, so each direction shows (a link heard one way only is half
+// a line).
+struct replay_link {
+  int from = 0, to = 0;
+  double value = 0;
+  double x0 = 0, y0 = 0, x1 = 0, y1 = 0; // m: from's centre to the midpoint
+  std::string colour;                    // "#rrggbb"
+  std::array<double, 3> rgb{};
+};
+// Arm a's links in pair column c at tick k, from the last tick at or before k that carries pair
+// values (*from gets it, -1 for none), at `poses` (that arm's agents, poses_at's); a pair without
+// a finite value has none.
+std::vector<replay_link> links_at(const run_log &log, long k, int a, int c,
+                                  const std::vector<ramp_stop> &ramp,
+                                  const std::vector<ghost_pose> &poses, long *from = nullptr);
+
+// An event at the play head with a place on the map.
+struct replay_zone {
+  std::size_t event = 0;      // its index in the log's events()
+  double x = 0, y = 0, r = 0; // m; r 0 when it gave none
+  std::string kind, label;
+  int slot = 0; // its kind's colour slot (event_slot), as on the timeline
+};
+// An event kind's colour slot: after the arms' (arms + its index in event_kinds()).
+int event_slot(const run_log &log, const std::string &kind);
+// The events that show at tick k concerning arm a (a < 0: any): those covering it, and a marker
+// for `hold_s` s after its tick (indices into events()).
+std::vector<std::size_t> events_showing(const run_log &log, long k, int a, double hold_s);
+// Those of them with a place.
+std::vector<replay_zone> zones_at(const run_log &log, long k, int a, double hold_s);
+// The timeline (replay.timeline): a lane per event kind (y 1, 2, ...), each interval a line over
+// the times the play head shows its ticks (a tick shows from its end until the next one's), each
+// marker a point at its tick's, in its kind's slot; a marker where each leg after the first starts.
+chart_plot events_chart(const run_log &log);
+// Every event (replay.events: tick, end, t0, t1 (s, as the timeline draws it), kind, label, arm,
+// agent, x, y, r), and those showing at tick k (replay.now: kind, label, tick, end, arm, agent).
+panel_table events_table(const run_log &log);
+panel_table events_now_table(const run_log &log, long k, int a, double hold_s);
+
 // A recorded run played back: each frame, the play head moves, the tables show the tick at the
 // play head and the charts the whole run (rewritten only when the choice changes). The host draws
 // the ghosts from frame::poses and wires sim.step, sim.restart and the charts' seek to head().
+//
+// A log's pairs and events (run_log.h) show too, the drawing left to the host:
+//   replay.pair.column   the document's: the pair column drawn as links ("none", "" or a name the
+//                        log lacks: none); replay.pair.choices lists "none" and the log's, one a
+//                        line, and replay.pair.count how many it has
+//   replay.pair.ramp     the document's: the links' colours (parse_ramp), else red to green over
+//                        the column's range in the run
+//   replay.links         a row per link of the chosen arm (ledger.agent) at the play head: from,
+//                        to, value, colour; replay.pair.text says which tick's they are
+//   replay.hold          the document's: how long (s, default 2) a marker shows after its tick
+//   replay.now           the events showing at the play head (events_now_table)
+//   replay.events        every event (events_table), written once
+//   replay.timeline      the timeline chart (events_chart), written with the charts
+//   replay.extras        1 when the log has pair columns or events (the Timeline window shows)
+// frame::links and frame::zones are what to draw: the links between the chosen arm's agents, and a
+// circle at each showing event's place.
 class replay_view {
 public:
   explicit replay_view(std::shared_ptr<const run_log> log, double at = 0.0);
@@ -167,6 +241,10 @@ public:
     int leg = 0;
     std::vector<std::vector<ghost_pose>> poses;
     panel_choice choice;
+    int pair_column = -1; // the pair column drawn, or -1
+    long pair_tick = -1;  // the tick its values are from, or -1
+    std::vector<replay_link> links;
+    std::vector<replay_zone> zones;
   };
   frame update(cvc::app &app, const std::string &prefix, double dt, bool charts = true);
   play_head &head() { return head_; }
@@ -177,8 +255,11 @@ public:
 private:
   std::shared_ptr<const run_log> log_;
   play_head head_;
-  bool charted_ = false;
+  bool charted_ = false, listed_ = false;
   panel_choice shown_;
+  int ramp_column_ = -2;
+  std::string ramp_text_;
+  std::vector<ramp_stop> ramp_;
 };
 
 } // namespace nav

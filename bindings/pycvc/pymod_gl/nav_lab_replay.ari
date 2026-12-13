@@ -9,6 +9,10 @@
 #   Replay window: the run, a Position slider (play.pos, 0..1) that scrubs, the time, Loop, camera.
 # - Stats and Ledger: libcvc's nav_lab_stats and nav_lab_ledger windows at the play head. Their
 #   charts draw the whole run with a cursor at the play head (play.t); a click on one seeks there.
+# - Timeline: libcvc's nav_lab_events, for a log with events or pair columns (a host's, under its
+#   prefix): the events on a timeline and those showing now; Links picks the pair column the map
+#   draws between the Ledger arm's agents, coloured by Ramp. The map draws each showing event with
+#   a place as a circle in its kind's colour.
 
 meta:
   name: nav lab — replay
@@ -18,6 +22,7 @@ import:
   - cvc://components/sim_transport.ari
   - cvc://components/nav_lab_stats.ari
   - cvc://components/nav_lab_ledger.ari
+  - cvc://components/nav_lab_events.ari
 
 requires:
   - scene.physics                   # its world runs on every host, headless too
@@ -55,7 +60,9 @@ init: |
     (state-set "ledger.book" "dU")
     (state-set "ledger.vehicle" "0")
     (state-set "run.world" "flat")
-    (state-set "run.crop" "600"))
+    (state-set "run.crop" "600")
+    (state-set "replay.pair.column" "none")
+    (state-set "replay.hold" "2"))
 
 menubar:
   - menu: Replay
@@ -106,6 +113,10 @@ windows:
   - include: nav_lab_ledger
     pos: [1172, 442]
     size: [600, 540]
+
+  - include: nav_lab_events
+    pos: [16, 474]
+    size: [560, 340]
 
 scene:
   chrome: false

@@ -148,7 +148,115 @@ std::vector<std::string> object_list(const tj::value *v) {
   return out;
 }
 
+bool is_null(const tj::value *v) { return !v || v->t == tj::value::type::null; }
+
+// A whole number, from an integer literal or a double that is one (a Python writer's 3.0).
+bool whole(const tj::value &v, long long &out) {
+  if (!v.is_number())
+    return false;
+  try {
+    out = v.i64("a whole number");
+    return true;
+  } catch (const std::exception &) {
+  }
+  const double d = v.number("a whole number");
+  if (!std::isfinite(d) || d != std::floor(d) || std::abs(d) > 9.2e18)
+    return false;
+  out = static_cast<long long>(d);
+  return true;
+}
+
+// The seed: an exact unsigned integer, or a double that is a whole one.
+std::uint64_t seed_of(const tj::value &v) {
+  try {
+    return v.u64("seed");
+  } catch (const std::exception &) {
+  }
+  const double d = v.number("seed");
+  return std::isfinite(d) && d >= 0.0 && d == std::floor(d) && d < 18446744073709551616.0
+             ? static_cast<std::uint64_t>(d)
+             : 0;
+}
+
+// Text that is JSON (`object`: a JSON object), as compact JSON; throws std::invalid_argument.
+std::string json_text(const std::string &text, const char *what, bool object) {
+  tj::value v;
+  try {
+    v = tj::parse(text);
+  } catch (const std::exception &e) {
+    throw std::invalid_argument(std::string(kWho) + what + " is not JSON: " + e.what());
+  }
+  if (object && !v.is_object())
+    throw std::invalid_argument(std::string(kWho) + what + " is not a JSON object");
+  return v.dump();
+}
+
+void check_event(const run_log_event &e) {
+  if (e.tick < 0)
+    throw std::invalid_argument(std::string(kWho) + "an event's tick is negative");
+  if (e.end >= 0 && e.end < e.tick)
+    throw std::invalid_argument(std::string(kWho) + "an event ends before its tick");
+  if (!e.at.empty() && e.at.size() != 2 && e.at.size() != 3)
+    throw std::invalid_argument(std::string(kWho) + "an event's at is [x, y] or [x, y, radius]");
+}
+
+// A tick's "pair", [arm][i][j][column] (null for a whole arm, row or pair: NaN), into `out`
+// (na*nn*nn*np). False when it does not match.
+bool pair_from(const tj::value &v, std::size_t na, std::size_t nn, std::size_t np,
+               std::vector<double> &out) {
+  out.assign(na * nn * nn * np, kNaN);
+  if (!v.is_array() || v.a.size() != na)
+    return false;
+  for (std::size_t a = 0; a < na; ++a) {
+    const tj::value &arm = v.a[a];
+    if (is_null(&arm))
+      continue;
+    if (!arm.is_array() || arm.a.size() != nn)
+      return false;
+    for (std::size_t i = 0; i < nn; ++i) {
+      const tj::value &row = arm.a[i];
+      if (is_null(&row))
+        continue;
+      if (!row.is_array() || row.a.size() != nn)
+        return false;
+      for (std::size_t j = 0; j < nn; ++j) {
+        const tj::value &cell = row.a[j];
+        double *dst = out.data() + ((a * nn + i) * nn + j) * np;
+        if (is_null(&cell))
+          continue;
+        if (cell.is_number() && np == 1) { // one pair column: a bare value
+          dst[0] = cell.number("a pair value");
+          continue;
+        }
+        if (!cell.is_array() || cell.a.size() != np)
+          return false;
+        for (std::size_t c = 0; c < np; ++c) {
+          if (!is_null(&cell.a[c]) && !cell.a[c].is_number())
+            return false;
+          dst[c] = num_or_nan(cell.a[c]);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+constexpr const char *kEventKeys[] = {"tick", "end", "kind", "arm", "agent", "at", "label", "data"};
+
+bool event_key(std::string_view k) {
+  for (const char *n : kEventKeys)
+    if (k == n)
+      return true;
+  return false;
+}
+
 } // namespace
+
+bool is_world_id(std::string_view s) {
+  return s.size() == 64 && std::all_of(s.begin(), s.end(), [](char c) {
+           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+         });
+}
 
 // ── the header ──────────────────────────────────────────────────────────────────────────────────
 
@@ -156,9 +264,9 @@ std::string run_log_header::to_json() const {
   std::string out = "{\"schema\":" + json_str(schema) + ",\"libcvc\":" + json_str(libcvc) +
                     ",\"dt\":" + tj::number(dt) + ",\"scale\":" + tj::number(scale) +
                     ",\"center\":[" + tj::number(cx) + "," + tj::number(cy) +
-                    "],\"seed\":" + tj::number(seed) + ",\"scene\":" + json_str(scene) +
-                    ",\"plant\":" + json_str(plant) + ",\"agents\":" + std::to_string(agents) +
-                    ",\"arms\":[";
+                    "],\"seed\":" + tj::number(static_cast<std::uint64_t>(seed)) +
+                    ",\"scene\":" + json_str(scene) + ",\"plant\":" + json_str(plant) +
+                    ",\"agents\":" + std::to_string(agents) + ",\"arms\":[";
   for (std::size_t j = 0; j < arms.size(); ++j) {
     const run_log_arm &a = arms[j];
     out += std::string(j ? "," : "") + "{\"name\":" + json_str(a.name) +
@@ -169,8 +277,10 @@ std::string run_log_header::to_json() const {
   out += "],\"start\":" + tuples(start, 3) + ",\"world\":" + object_text(world, "world") +
          ",\"settings\":" + object_text(settings, "settings") +
          ",\"meta\":" + object_text(meta, "meta") +
-         ",\"columns\":{\"agent\":" + strings(agent_columns) + ",\"arm\":" + strings(arm_columns) +
-         "}}";
+         ",\"columns\":{\"agent\":" + strings(agent_columns) + ",\"arm\":" + strings(arm_columns);
+  if (!pair_columns.empty())
+    out += ",\"pair\":" + strings(pair_columns);
+  out += "}}";
   return out;
 }
 
@@ -191,7 +301,7 @@ run_log_header run_log_header::from_json(const std::string &json) {
     h.cy = num_or_nan(c->a[1]);
   }
   if (const tj::value *s = v.get("seed"); s && s->is_number())
-    h.seed = s->u64("seed");
+    h.seed = seed_of(*s);
   h.scene = str_of(v, "scene");
   h.plant = str_of(v, "plant");
   h.agents = static_cast<int>(num_of(v, "agents", 0.0));
@@ -218,8 +328,87 @@ run_log_header run_log_header::from_json(const std::string &json) {
   if (const tj::value *c = v.get("columns"); c && c->is_object()) {
     h.agent_columns = string_list(c->get("agent"));
     h.arm_columns = string_list(c->get("arm"));
+    h.pair_columns = string_list(c->get("pair"));
   }
   return h;
+}
+
+// ── an event ────────────────────────────────────────────────────────────────────────────────────
+
+std::string run_log_event::to_json() const {
+  std::string out = "{\"event\":{\"tick\":" + std::to_string(tick);
+  if (end >= 0)
+    out += ",\"end\":" + std::to_string(end);
+  out += ",\"kind\":" + json_str(kind) + ",\"arm\":" + std::to_string(arm) +
+         ",\"agent\":" + std::to_string(agent);
+  if (!at.empty())
+    out += ",\"at\":" + numbers(at.data(), at.size());
+  if (!label.empty())
+    out += ",\"label\":" + json_str(label);
+  if (!data.empty() && data != "{}")
+    out += ",\"data\":" + json_text(data, "an event's data", false);
+  if (!extra.empty() && extra != "{}") {
+    const tj::value x = tj::parse(json_text(extra, "an event's extra", true));
+    for (std::size_t m = 0; m < x.keys.size(); ++m)
+      if (!event_key(x.keys[m])) {
+        out += ',';
+        tj::append_string(out, x.keys[m]);
+        out += ':' + x.a[m].dump();
+      }
+  }
+  out += "}}";
+  return out;
+}
+
+run_log_event run_log_event::from_json(const std::string &json) {
+  const tj::value v = tj::parse(json);
+  const tj::value *o = &v;
+  if (const tj::value *in = v.get("event"); in && in->is_object())
+    o = in;
+  if (!o->is_object())
+    throw std::runtime_error(std::string(kWho) + "an event is a JSON object");
+  run_log_event e;
+  long long n = 0;
+  const tj::value *t = o->get("tick");
+  if (!t || !whole(*t, n))
+    throw std::runtime_error(std::string(kWho) + "an event needs a whole tick");
+  e.tick = static_cast<long>(n);
+  if (const tj::value *x = o->get("end"); !is_null(x)) {
+    if (!whole(*x, n))
+      throw std::runtime_error(std::string(kWho) + "an event's end is a whole tick or null");
+    e.end = static_cast<long>(n);
+  }
+  e.kind = str_of(*o, "kind");
+  for (const auto &[key, field] : {std::pair{"arm", &e.arm}, std::pair{"agent", &e.agent}})
+    if (const tj::value *x = o->get(key); !is_null(x)) {
+      if (!whole(*x, n))
+        throw std::runtime_error(std::string(kWho) + "an event's " + key + " is a whole number");
+      *field = static_cast<int>(n);
+    }
+  if (const tj::value *x = o->get("at"); !is_null(x)) {
+    if (!x->is_array())
+      throw std::runtime_error(std::string(kWho) + "an event's at is a list");
+    for (const tj::value &c : x->a)
+      e.at.push_back(num_or_nan(c));
+  }
+  e.label = str_of(*o, "label");
+  if (const tj::value *x = o->get("data"))
+    e.data = x->dump();
+  std::string extra = "{";
+  for (std::size_t m = 0; m < o->keys.size(); ++m)
+    if (!event_key(o->keys[m])) {
+      if (extra.size() > 1)
+        extra += ',';
+      tj::append_string(extra, o->keys[m]);
+      extra += ':' + o->a[m].dump();
+    }
+  e.extra = extra + "}";
+  try {
+    check_event(e);
+  } catch (const std::invalid_argument &err) {
+    throw std::runtime_error(err.what());
+  }
+  return e;
 }
 
 // ── the log ─────────────────────────────────────────────────────────────────────────────────────
@@ -297,6 +486,56 @@ double run_log::sum_to(long k, int a, int i, std::string_view column) const {
   return s;
 }
 
+int run_log::pair_column(std::string_view name) const {
+  for (std::size_t c = 0; c < h_.pair_columns.size(); ++c)
+    if (h_.pair_columns[c] == name)
+      return static_cast<int>(c);
+  return -1;
+}
+
+bool run_log::has_pair(long k) const {
+  return k >= 0 && k < ticks() && pair_of_[static_cast<std::size_t>(k)] >= 0;
+}
+
+double run_log::pair_at(long k, int a, int i, int j, int c) const {
+  if (!has_pair(k) || a < 0 || a >= arms() || i < 0 || i >= agents() || j < 0 || j >= agents() ||
+      c < 0 || c >= static_cast<int>(h_.pair_columns.size()))
+    return kNaN;
+  const std::size_t n = static_cast<std::size_t>(agents());
+  const std::size_t idx =
+      static_cast<std::size_t>(pair_of_[static_cast<std::size_t>(k)]) * pair_block() +
+      ((a * n + i) * n + j) * h_.pair_columns.size() + c;
+  return pair_[idx];
+}
+
+double run_log::pair_at(long k, int a, int i, int j, std::string_view column) const {
+  return pair_at(k, a, i, j, pair_column(column));
+}
+
+std::vector<double> run_log::pair_series(int a, int i, int j, std::string_view column) const {
+  const int c = pair_column(column);
+  std::vector<double> out(static_cast<std::size_t>(ticks()));
+  for (long k = 0; k < ticks(); ++k)
+    out[static_cast<std::size_t>(k)] = pair_at(k, a, i, j, c);
+  return out;
+}
+
+std::vector<std::size_t> run_log::events_at(long k, int arm) const {
+  std::vector<std::size_t> out;
+  for (std::size_t e = 0; e < events_.size(); ++e)
+    if (events_[e].covers(k) && (arm < 0 || events_[e].arm < 0 || events_[e].arm == arm))
+      out.push_back(e);
+  return out;
+}
+
+std::vector<std::string> run_log::event_kinds() const {
+  std::vector<std::string> out;
+  for (const run_log_event &e : events_)
+    if (std::find(out.begin(), out.end(), e.kind) == out.end())
+      out.push_back(e.kind);
+  return out;
+}
+
 long run_log::index(double t) const {
   if (t_.empty())
     return 0;
@@ -338,6 +577,28 @@ void run_log::add_tick(double t, const std::vector<double> &agent_values,
   t_.push_back(t);
   agent_.insert(agent_.end(), agent_values.begin(), agent_values.end());
   arm_.insert(arm_.end(), arm_values.begin(), arm_values.end());
+  pair_of_.push_back(-1);
+}
+
+void run_log::add_tick(double t, const std::vector<double> &agent_values,
+                       const std::vector<double> &arm_values,
+                       const std::vector<double> &pair_values) {
+  if (!pair_values.empty() && (pair_values.size() != pair_block() || pair_block() == 0))
+    throw std::invalid_argument(std::string(kWho) + "a tick has the wrong number of pair values");
+  add_tick(t, agent_values, arm_values);
+  if (std::none_of(pair_values.begin(), pair_values.end(),
+                   [](double x) { return std::isfinite(x); }))
+    return; // none (or every one NaN): a tick without them
+  pair_of_.back() = static_cast<long>(pair_.size() / pair_block());
+  pair_.insert(pair_.end(), pair_values.begin(), pair_values.end());
+}
+
+void run_log::add_event(run_log_event e) {
+  check_event(e);
+  e.data = e.data.empty() ? std::string("{}") : json_text(e.data, "an event's data", false);
+  e.extra = e.extra.empty() ? std::string("{}") : json_text(e.extra, "an event's extra", true);
+  events_.push_back(std::move(e));
+  event_pos_.push_back(ticks());
 }
 
 void run_log::finish(std::vector<std::string> nav_stats) {
@@ -381,9 +642,36 @@ std::string run_log::tick_json(long k) const {
     out += numbers(arm_.data() + (static_cast<std::size_t>(k) * arms() + a) * arm_stride(),
                    arm_stride());
   }
-  out += "]}";
+  out += ']';
+  if (has_pair(k)) {
+    const std::size_t n = static_cast<std::size_t>(agents()), np = h_.pair_columns.size();
+    const double *p = pair_.data() + static_cast<std::size_t>(pair_of_[k]) * pair_block();
+    out += ",\"pair\":[";
+    for (int a = 0; a < arms(); ++a) {
+      out += a ? ",[" : "[";
+      for (std::size_t i = 0; i < n; ++i) {
+        out += i ? ",[" : "[";
+        for (std::size_t j = 0; j < n; ++j) {
+          if (j)
+            out += ',';
+          const double *cell = p + ((a * n + i) * n + j) * np;
+          // a pair with no value at all is null, as the diagonal is
+          if (std::none_of(cell, cell + np, [](double x) { return std::isfinite(x); }))
+            out += "null";
+          else
+            out += numbers(cell, np);
+        }
+        out += ']';
+      }
+      out += ']';
+    }
+    out += ']';
+  }
+  out += '}';
   return out;
 }
+
+std::string run_log::event_json(std::size_t i) const { return events_.at(i).to_json(); }
 
 std::string run_log::end_json() const {
   return "{\"end\":{\"ticks\":" + std::to_string(ticks()) +
@@ -392,7 +680,7 @@ std::string run_log::end_json() const {
 
 void run_log::write(std::ostream &out) const {
   out << h_.to_json() << '\n';
-  std::size_t leg = 0;
+  std::size_t leg = 0, ev = 0;
   for (long k = 0; k <= ticks(); ++k) {
     // a leg's lines go before its first tick (a leg begun after the last tick, at its end)
     while (leg < legs_.size() && legs_[leg].tick == k) {
@@ -401,6 +689,9 @@ void run_log::write(std::ostream &out) const {
       out << leg_json(leg) << '\n';
       ++leg;
     }
+    // an event where it was added: after the ticks recorded before it
+    while (ev < events_.size() && (event_pos_[ev] <= k || k == ticks()))
+      out << event_json(ev++) << '\n';
     if (k < ticks())
       out << tick_json(k) << '\n';
   }
@@ -428,7 +719,8 @@ run_log run_log::read(std::istream &in) {
   const std::size_t na = static_cast<std::size_t>(log.arms());
   const std::size_t nn = static_cast<std::size_t>(log.agents());
   const std::size_t sa = log.agent_stride(), sm = log.arm_stride();
-  std::vector<double> agent_values, arm_values;
+  const std::size_t np = log.h_.pair_columns.size();
+  std::vector<double> agent_values, arm_values, pair_values;
   for (std::size_t li = 1; li < lines.size(); ++li) {
     tj::value v;
     try {
@@ -452,6 +744,13 @@ run_log run_log::read(std::istream &in) {
         log.legs_.back().nav_stats = object_list(le->get("nav_stats"));
     } else if (const tj::value *end = v.get("end")) {
       log.finish(object_list(end->get("nav_stats")));
+    } else if (const tj::value *ev = v.get("event"); ev && ev->is_object()) {
+      try {
+        log.events_.push_back(run_log_event::from_json(lines[li]));
+        log.event_pos_.push_back(log.ticks());
+      } catch (const std::exception &e) {
+        log.notes_.push_back("line " + std::to_string(li + 1) + ": " + e.what() + ", skipped");
+      }
     } else if (v.get("tick")) {
       const tj::value *ag = v.get("agent"), *am = v.get("arm");
       if (!ag || !ag->is_array() || ag->a.size() != na || !am || !am->is_array() ||
@@ -480,8 +779,21 @@ run_log run_log::read(std::istream &in) {
         for (std::size_t c = 0; c < sm; ++c)
           arm_values[a * sm + c] = num_or_nan(row.a[c]);
       }
+      pair_values.clear();
+      if (const tj::value *pv = v.get("pair"); np && !is_null(pv)) {
+        if (pair_from(*pv, na, nn, np, pair_values)) {
+          if (std::none_of(pair_values.begin(), pair_values.end(),
+                           [](double x) { return std::isfinite(x); }))
+            pair_values.clear(); // every pair null: as a tick without them
+        } else {
+          pair_values.clear();
+          log.notes_.push_back("line " + std::to_string(li + 1) +
+                               ": its pair values do not match the agents and pair columns, "
+                               "left out");
+        }
+      }
       log.add_tick(num_of(v, "t", static_cast<double>(log.ticks() + 1) * log.dt()), agent_values,
-                   arm_values);
+                   arm_values, pair_values);
     } // a line of another kind: a later writer's, skipped
   }
   return log;
@@ -516,6 +828,11 @@ run_log run_log::stack(const std::vector<const run_log *> &logs, const std::vect
   }
   run_log_header h = first.h_;
   h.arms.clear();
+  bool pairs = !first.h_.pair_columns.empty();
+  for (const run_log *l : logs)
+    pairs = pairs && l->h_.pair_columns == first.h_.pair_columns;
+  if (!pairs)
+    h.pair_columns.clear();
   for (std::size_t j = 0; j < logs.size(); ++j) {
     run_log_arm a = logs[j]->h_.arms[static_cast<std::size_t>(arms[j])];
     a.name = names[j];
@@ -543,11 +860,37 @@ run_log run_log::stack(const std::vector<const run_log *> &logs, const std::vect
   if (first.finished_)
     out.finish(
         pick([](const run_log &l) -> const std::vector<std::string> & { return l.end_stats_; }));
+  // each log's events for its arm, as arm j's, and the first log's for every arm as they are; in
+  // the order of where their lines go, each log's in its own order
+  std::vector<std::pair<long, run_log_event>> evs;
+  for (std::size_t j = 0; j < logs.size(); ++j)
+    for (std::size_t e = 0; e < logs[j]->events_.size(); ++e) {
+      run_log_event ev = logs[j]->events_[e];
+      if (ev.arm < 0 ? j != 0 : ev.arm != arms[j])
+        continue;
+      if (ev.arm >= 0)
+        ev.arm = static_cast<int>(j);
+      evs.emplace_back(logs[j]->event_pos_[e], std::move(ev));
+    }
+  std::stable_sort(evs.begin(), evs.end(),
+                   [](const auto &x, const auto &y) { return x.first < y.first; });
+  for (auto &[pos, ev] : evs) {
+    out.events_.push_back(std::move(ev));
+    out.event_pos_.push_back(pos);
+  }
   const std::size_t sa = first.agent_stride() * first.agents(), sm = first.arm_stride();
-  std::vector<double> av, mv;
+  const std::size_t nn = static_cast<std::size_t>(first.agents());
+  const std::size_t np = out.h_.pair_columns.size(), sp = nn * nn * np;
+  std::vector<double> av, mv, pv;
   for (long k = 0; k < first.ticks(); ++k) {
     av.clear();
     mv.clear();
+    pv.clear();
+    bool any = false;
+    for (std::size_t j = 0; j < logs.size() && np; ++j)
+      any = any || logs[j]->has_pair(k);
+    if (any)
+      pv.assign(logs.size() * sp, kNaN);
     for (std::size_t j = 0; j < logs.size(); ++j) {
       const run_log &l = *logs[j];
       const std::size_t a = static_cast<std::size_t>(arms[j]);
@@ -555,8 +898,12 @@ run_log run_log::stack(const std::vector<const run_log *> &logs, const std::vect
       av.insert(av.end(), l.agent_.begin() + ai, l.agent_.begin() + ai + sa);
       const std::size_t mi = (static_cast<std::size_t>(k) * l.arms() + a) * sm;
       mv.insert(mv.end(), l.arm_.begin() + mi, l.arm_.begin() + mi + sm);
+      if (any && l.has_pair(k)) {
+        const std::size_t pi = static_cast<std::size_t>(l.pair_of_[k]) * l.pair_block() + a * sp;
+        std::copy(l.pair_.begin() + pi, l.pair_.begin() + pi + sp, pv.begin() + j * sp);
+      }
     }
-    out.add_tick(first.t_[k], av, mv);
+    out.add_tick(first.t_[k], av, mv, pv);
   }
   return out;
 }

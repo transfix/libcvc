@@ -4488,6 +4488,21 @@ static void print_run_log(const cvc::nav::run_log &log, std::ostream &out) {
     out << "  arm " << a.slot << " " << a.name << ": "
         << (a.uri.empty() ? std::string("the built-in policy") : a.uri)
         << (a.sha256.empty() ? std::string() : " (sha256 " + a.sha256.substr(0, 16) + ")") << "\n";
+  if (!log.pair_columns().empty()) {
+    long with = 0;
+    for (long k = 0; k < log.ticks(); ++k)
+      with += log.has_pair(k);
+    out << "  pair columns:";
+    for (const std::string &c : log.pair_columns())
+      out << " " << c;
+    out << " (" << with << " of " << log.ticks() << " ticks)\n";
+  }
+  if (!log.events().empty()) {
+    out << "  events: " << log.events().size() << ",";
+    for (const std::string &k : log.event_kinds())
+      out << " " << k;
+    out << "\n";
+  }
   const std::vector<cvc::nav::panel_table> t = cvc::nav::arms_tables(log, log.ticks() - 1, 0);
   const cvc::nav::panel_table &stats = t.front();
   out << "  Stats, the last leg:\n   ";

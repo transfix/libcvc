@@ -11,8 +11,9 @@ Headless, in this process (no GL):
   4. `replay` shows at a tick what the live run showed there, cell for cell, and its transport
      steps, seeks and restarts;
   5. refusals: an arm that is not there, a file that is not a run log;
-  6. scrub: a history's checkpoints deployed headless, its report; a grid world's walls as boxes.
-Offscreen (when GL is there): the ghosts and the windows, to a PNG.
+  6. scrub: a history's checkpoints deployed headless, its report; a grid world's walls as boxes;
+  7. a host's pair columns and events in a log: the replay's Timeline and links (docs/NAV_LAB.md).
+Offscreen (when GL is there): the ghosts and the windows, to a PNG; a replay's links and zones.
 Script-style, like the other pycvc tests; self-skips (exit 0) when the running pycvc predates the
 bindings.
 """
@@ -121,6 +122,35 @@ for key in ("arms.stats", "ledger.coef", "ledger.books", "ledger.plant"):
     check(host.get_tree(key) == want[key], f"{key} at tick {f['k']}, cell for cell")
 code = L.main(["replay", log_path, "--headless", "--frames", "12", "--at", "1.0"])
 check(code == 0, f"replay ran: exit {code}")
+check(L.world_identity(host) == {}, "the flat world has no world id")
+
+# 4c. a host's pair columns and events (a value per ordered pair of agents; intervals, markers)
+pairs_path = os.path.join(tmp, "pairs.cvcrun")
+with open(log_path) as fh:
+    lines = [json.loads(line) for line in fh if line.strip()]
+lines[0]["columns"]["pair"] = ["test.gap_m"]
+out = [lines[0], {"event": {"tick": 10, "end": 60, "kind": "test.zone", "at": [0.0, 0.0, 12.0],
+                            "label": "a zone"}},
+       {"event": {"tick": 100, "kind": "test.mark", "arm": 1, "at": [5.0, 5.0]}}]  # fmt: skip
+for line in lines[1:]:
+    if "tick" in line and "agent" in line and line["tick"] % 5 == 1:
+        line["pair"] = [[[None, [float(line["tick"])]], [[line["tick"] / 2.0], None]]
+                        for _ in line["agent"]]  # fmt: skip
+    out.append(line)
+with open(pairs_path, "w") as fh:
+    fh.write("".join(json.dumps(line, separators=(",", ":")) + "\n" for line in out))
+plog = pycvc.nav_run_log_read(pairs_path)
+host.set("replay.pair.column", "test.gap_m")
+pv = pycvc.nav_replay_view_create(plog, 2.0)
+f = pycvc.nav_replay_view_update(pv, host.app, host.prefix, 0.0)
+check(host.get("replay.extras") == "1", "the Timeline shows for a log with pairs and events")
+check(host.get("replay.pair.choices") == "none\ntest.gap_m", "the Links combo's choices")
+check(f["pair_column"] == "test.gap_m" and len(f["links"]) == 2, f"two links: {f['links']}")
+check(len(f["zones"]) == 1 and host.get("replay.now.0.kind") == "test.zone", "the zone showing")
+check(host.get("replay.timeline.s") == "2", "the timeline's lanes")
+code = L.main(["replay", pairs_path, "--headless", "--frames", "8", "--links", "test.gap_m",
+               "--ramp", "0 #c0392b, 120 #27ae60", "--hold", "1"])  # fmt: skip
+check(code == 0, f"replay of a log with pairs and events: exit {code}")
 
 # 4b. scrub: a history's checkpoints, headless and with a report
 if hasattr(pycvc, "nav_scrub_create"):
@@ -160,6 +190,14 @@ r = subprocess.run([sys.executable, "-c", "import sys; from pycvc_gl import nav_
                    capture_output=True, text=True, timeout=600, cwd=tmp)  # fmt: skip
 if r.returncode == 0 and os.path.exists(png):
     check(os.path.getsize(png) > 1000, "the offscreen frame")
+    # a replay's links and zones drawn
+    png = os.path.join(tmp, "pairs.png")
+    argv = ["replay", pairs_path, "--offscreen", "--frames", "20", "--at", "2.0", "--png", png]
+    r = subprocess.run([sys.executable, "-c", "import sys; from pycvc_gl import nav_lab; "
+                        f"sys.exit(nav_lab.main({argv!r}))"],
+                       capture_output=True, text=True, timeout=600, cwd=tmp)  # fmt: skip
+    check(r.returncode == 0 and os.path.getsize(png) > 1000,
+          f"the replay's links and zones, offscreen: {r.returncode} {r.stderr[-400:]}")  # fmt: skip
 else:
     print(f"offscreen skipped (no GL here?): {r.returncode} {r.stderr[-400:]}")
 

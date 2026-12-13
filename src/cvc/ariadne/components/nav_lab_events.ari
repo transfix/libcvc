@@ -1,0 +1,79 @@
+# nav_lab_events.ari — a REUSABLE Ariadne component: the Timeline window of a replayed run log
+# (cvc::nav's replay_view, docs/NAV_LAB.md "The run log"): the log's events (intervals and markers
+# a host put in it, each kind "<prefix>.<name>") on a timeline with the play head, those showing
+# now, and which pair column (a value per ordered pair of agents) the map draws as links between
+# the agents. The base names no application: the kinds and the columns are the log's.
+#
+# Use it beside nav_lab_stats and nav_lab_ledger:
+#     import: [cvc://components/nav_lab_events.ari]
+#     requires:
+#       - {name: chart, optional: true}   # the timeline (libcvc 3.7.14); hidden on an older host
+#     windows:
+#       - include: nav_lab_events
+#
+# It shows while arms.on is 1 and the log has events or pair columns (replay.extras is 1). The
+# host draws what replay_view's frame carries (links, zones) on its map. The keys:
+# replay.pair.column (the column drawn; replay.pair.choices lists "none" and the log's,
+# replay.pair.count how many it has), replay.pair.ramp (the links' colours: "v colour, ...", each
+# colour "#rrggbb", "#rgb" or c0..c7; empty: red to green over the column's range in the run),
+# replay.pair.text, replay.hold (how long a marker shows after its tick, s), replay.now (the events
+# showing: kind, label, tick, end), replay.events (every event) and the chart replay.timeline (a
+# lane per kind; a cursor at play.t; a click to play.seek and arms.seek).
+
+units:
+  nav_lab_events:
+    args: { title: Timeline, id: nav_lab_events }
+    window: "{title}"
+    id: "{id}"
+    size: [600, 340]
+    visible_when: (and (= (state-get "arms.on") "1") (= (state-get "replay.extras") "1"))
+    children:
+      - type: group
+        visible_when: (!= (state-get "replay.pair.count") "0")
+        children:
+          - combo: Links
+            bind: replay.pair.column
+            options: (string.split (state-get "replay.pair.choices") "\n")
+            tooltip: "the pair column drawn as a line between each two agents of the Ledger's arm, coloured by its value (half the line at each end: each direction)"
+          - input_text: Ramp
+            bind: replay.pair.ramp
+            tooltip: "the links' colours, \"v colour, ...\" (#rrggbb, #rgb or c0..c7); empty: red to green over the column's range"
+          - text: ""
+            bind: replay.pair.text
+      - type: group
+        visible_when: (!= (state-get "replay.events") "0")
+        children:
+          - text: "the events showing at the play head (for the Ledger's arm)"
+          - type: group
+            layout: { kind: grid, col_widths: [140, 300, 60, 60] }
+            children:
+              - text: "kind"
+              - text: "label"
+              - text: "tick"
+              - text: "end"
+          - type: group
+            repeat: (state-get "replay.now")
+            layout: { kind: grid, col_widths: [140, 300, 60, 60] }
+            children:
+              - text: ""
+                bind: replay.now.{i}.kind
+              - text: ""
+                bind: replay.now.{i}.label
+              - text: ""
+                bind: replay.now.{i}.tick
+              - text: ""
+                bind: replay.now.{i}.end
+          - input_text: Hold markers (s)
+            bind: replay.hold
+            tooltip: "how long a marker shows (here and on the map) after its tick; 2 s when empty"
+          - type: group
+            visible_when: (has? "chart")
+            children:
+              - chart: Events, a lane each kind
+                bind: replay.timeline
+                legend: right
+                x_label: time (s)
+                cursor: play.t
+                pick: play.seek
+                on: arms.seek
+                height: 120
