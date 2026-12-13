@@ -186,7 +186,8 @@ twins in different rooms with different scenes, in the conference mode cyprty us
        stepper (sliced within a rotation, so it runs even on single-threaded wasm), progress by
        rotation, cancel, and results by value (F1);
     3. an A/B against the legacy executable (F2);
-    4. then the service on the job layer (F3);
+    4. then the service (F3), built on the `arisrvx` side as part of the shared world work
+       (ARIADNE_WORLDS.md), as Joe set it on 2026-12-13;
     5. `cvc::dock` inside libcvc later (F4).
 - **arisrv becomes a many-room server** (§4) that hosts **scene rooms** and **compute services**
   side by side.
@@ -220,6 +221,8 @@ twins in different rooms with different scenes, in the conference mode cyprty us
     ports.
 - **Decisions for Joe** (§9): native C++ job service vs Python-only, rooms per process, MolSurf /
   PDB2PQR in-process, the arisrvx order, and names. The legacy F2Dock client is settled: retired.
+  Where F2Dock's server is built is settled too: on the `arisrvx` side, in the shared world work
+  (Joe, 2026-12-13; §3.2 F3, §9 item 1).
 
 ---
 
@@ -586,6 +589,15 @@ complexes and on new ones:
 This is the VolumeRover plan's T16, with the legacy program as side A.
 
 **F3, the service** (§5). Docking becomes a `cvc::jobs` kind, `dock`.
+- **Where it is built** (Joe, 2026-12-13: "note that the f2dock server functionality should be
+  built on the arisrvx side as part of the shared world work"):
+  - F2Dock's server functionality lives in `arisrvx`, not in a server of its own: submitting,
+    workers, progress, results and the FastAPI and `room-call` fronts.
+  - It comes with the shared world work of ARIADNE_WORLDS.md: rooms (§10, RM1), a room's
+    features (§11, CF1) and server programs (§7). The docking lab is a room whose features
+    include docking, and its poses go into that room's scene.
+  - libcvc keeps what the server calls: T4's parameter and result types with their pycvc API,
+    and later `libf2dock` and `cvc::dock` (F1, F4).
 - Before F1 passes its no-singletons scan and its bad-input tests, the service runs the legacy
   executable in a worker process, as cyconv's §9.3 describes.
 - After that, it runs `libf2dock` in-process or in a worker, by configuration.
@@ -857,7 +869,7 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 | R1 Many rooms | L | `room_host`, the lobby, run-time rooms, bound reads per room, real `room-join` wiring, room parameters for arigl and arigl-web | VolumeRover P0a, S6 |
 | R2 Room features | M | `presence` / `avatars` / `media` / `scene` / `compute` (CF1), workspaces with no holon or media (SDK-19) | R1 |
 | R3 Science scenes | L | Room scene sections for volumes, molecules, port geometry and `data:` sources, assets by hash (AD1), fetch by need (AD2) | R1, M0 |
-| F3 Docking service | M | `dock` and `dock.rerank` kinds: legacy executable in a worker first, then `libf2dock`; then `F2DockServer` and F2Dock's `cvc::xmlrpc` dependency deleted (§1 item 6) | J1, F1 for in-process |
+| F3 Docking service | M | On the `arisrvx` side, as part of the shared world work (Joe, 2026-12-13; §3.2 F3): `dock` and `dock.rerank` kinds, legacy executable in a worker first, then `libf2dock`; then `F2DockServer` and F2Dock's `cvc::xmlrpc` dependency deleted (§1 item 6) | J1, the worlds plan's RM1 and CF1, T4, F1 for in-process |
 | C1 cyprty rooms | M | The lobby and the docking lab, volume lab and twin rooms, a relay past S0 / WD1, the page's room parameter | R2, R3, J1, F3 |
 | F4 `cvc::dock` | L | `libf2dock`'s implementation inside libcvc, docking intrinsics, the browser's arimol docking in wasm, single-threaded (cooperative) and wasm-mt (threaded) | F2, M0 |
 
@@ -879,6 +891,12 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 
    **Recommended:** C++, with FastAPI from `arisrvx` and the F2Dock package as kinds. That amends
    cyconv's D8 without reversing it: the server still runs in `arisrvx`, with FastAPI.
+
+   **Answered for the server side (Joe, 2026-12-13):** "note that the f2dock server
+   functionality should be built on the arisrvx side as part of the shared world work". F3 is
+   `arisrvx`'s, built with ARIADNE_WORLDS.md's rooms and features (§3.2 F3). Still open: whether
+   the job core under it (J0) is C++ in libcvc, shared with local apps, the CLI and wasm, or
+   Python in `arisrvx` alone.
 2. **Many rooms in one process, or a process per room behind a lobby?**
    - One process is simpler to operate and is what the worlds plan describes.
    - Processes isolate a crashed room.
