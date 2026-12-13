@@ -10792,7 +10792,7 @@ that joins relays has these verbs (ari, arigl, arigl-web):
 | verb | does |
 |---|---|
 | `(relay-device-key URL)` | this device's public key for the relay at URL, base64url, without connecting: the key its device proof shows there. The app sends it to TX.WTF as it accepts a call, and the token names it as `dk`. |
-| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`; or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. |
+| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`, with `call_keys` (TX.WTF's `GET /calls/keys` JWK Set, as text) and `call_issuer` (its base URL); or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. |
 | `(relay-close H)` | closes it: `#t` when it was open. |
 | `(device-sign-challenge URL CHALLENGE)` | signs a TX.WTF instance's guest challenge with this device's key for URL, the instance's base URL, and returns `{key, signature}` in base64url. The signed bytes are built here: `txwtf-guest-v1`, a NUL, URL, a NUL and CHALLENGE as TX.WTF sent it, so a document can't sign anything else with the device's key. |
 
@@ -10802,6 +10802,23 @@ that joins relays has these verbs (ari, arigl, arigl-web):
 - **A call's link is one connection.** Its token is good for one, so once the relay refuses it or
   it is lost it has `ended`, with the relay's reason in `error` (`expired`, `full` or `refused`),
   and a new one takes a new token. A room token's link dials again as a `relay:` block's does.
+- **A call's media is end-to-end encrypted** (ARIADNE_CALLS.md §4). `relay-open` refuses a call's
+  link without `call_keys` and `call_issuer`: it fails closed.
+  - A member checks each other member's `call.token` with those keys. They are TX.WTF's, which
+    the app fetches from TX.WTF and never from the relay. It also checks that the token's `dk` is
+    the relay's `device.key` for that member, and that the member's hello is signed by it.
+  - Only then does it hand that member its sender key, and open that member's frames.
+  - The relay carries the frames and the keys' wraps, and can open neither.
+  - **The state, under `relays.<H>.call`:**
+    - `e2ee`: `waiting` until another member verifies, then `on`; or `refused: ...` when this
+      member's own token doesn't verify under `call_keys`;
+    - `members.<pid>.{name, sub, guest, verified}`, from each member's verified token;
+    - `safety`, the code to compare on the call.
+  - **Each member's frames** are counted at `relays.<H>.media.<pid>.e2ee.{ok, failed, nokey}`.
+  - Until this member holds a member's key, that member's frames are dropped, and nothing is sent
+    in the clear.
+  - **The known limit:** a member removed by TX.WTF can be readmitted by a misbehaving relay for a
+    day after its token's `exp`, since members see no revocations.
 - **The room verbs** take a link's handle as their room: `room-join` (on a call's link it only
   takes the handle, since the relay joined the member), `room-roster`, `room-bridged-rev` and the
   chat verbs, which send through the link (§5.16). A call room has no chat; its text chat is
