@@ -110,6 +110,12 @@ tests:
                            "no error")
                     (catch (ValueError e) "ValueError"))
                "ValueError"))
+    ; Nor hidden behind another: a WebSocket relay reads a comma as two subprotocols.
+    (assert (= (try (begin (relay-open (state-get "calls.url")
+                                       (dict "token" (str-concat "x,cvc-call." (state-get "calls.token"))))
+                           "no error")
+                    (catch (ValueError e) "ValueError"))
+               "ValueError"))
     (assert (= (try (begin (relay-open (state-get "calls.url")
                                        (dict "token" "room-token-1" "room" "call-cr2call1"))
                            "no error")

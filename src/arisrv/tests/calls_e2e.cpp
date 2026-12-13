@@ -577,8 +577,9 @@ int streams_run(const std::string &dir, const std::string &grpc_addr, const std:
 // token, hello and keys (call_e2ee), so the two rekey for it as it comes and as it goes, and their
 // safety codes change and change back. While it is there it checks every frame as the relay
 // delivered it: each is SFrame-shaped (a header that parses, a tag after it) and none is the clear
-// media (a JPEG's start). It leaves once it has opened frames from both, and held HOLD_S seconds
-// more.
+// media (a JPEG's start); and once it opens a member's first frame it opens nearly all that
+// member's after (kOpenedShare: ciphertext and f32 audio are alike in shape, so the shape alone
+// proves little). It leaves once it has opened frames from both, and held HOLD_S seconds more.
 int third(const std::string &dir, const std::string &grpc_addr, const std::string &call,
           double hold_s) {
   std::string seed;
@@ -596,8 +597,9 @@ int third(const std::string &dir, const std::string &grpc_addr, const std::strin
   const std::string room = std::string("call-") + call;
   client c("n83", /*grpc=*/true, room);
   std::mutex mu;
-  std::map<std::string, int> raw, opened;
+  std::map<std::string, int> raw, opened, since_first; // since_first: from its first opened on
   int clear = 0, shapeless = 0;
+  bool leaving = false; // its e2ee stopping: nothing opens from then
   std::shared_ptr<rc::call_e2ee> e2ee;
   c.watch = [&](const cvc::media_frame &f) {
     std::uint64_t kid = 0, ctr = 0;
@@ -615,10 +617,12 @@ int third(const std::string &dir, const std::string &grpc_addr, const std::strin
       e = e2ee;
     }
     cvc::media_frame plain = f;
-    if (e && e->open(plain)) {
-      std::lock_guard<std::mutex> lk(mu);
-      ++opened[f.origin_node_id];
-    }
+    const bool open = e && e->open(plain);
+    std::lock_guard<std::mutex> lk(mu);
+    if (leaving)
+      return;
+    opened[f.origin_node_id] += open ? 1 : 0;
+    since_first[f.origin_node_id] += opened[f.origin_node_id] > 0 ? 1 : 0;
   };
   const std::string token = mint.token(call, "83", c.signer->public_key());
   if (!c.connect(grpc_addr, token)) {
@@ -664,12 +668,25 @@ int third(const std::string &dir, const std::string &grpc_addr, const std::strin
       break;
     std::this_thread::sleep_for(50ms);
   }
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    leaving = true;
+  }
   e2ee->stop();
   std::lock_guard<std::mutex> lk(mu);
-  for (const auto &[pid, n] : raw)
-    std::printf("calls_e2e third: frames from %s %d (opened %d)\n", pid.c_str(), n, opened[pid]);
+  constexpr double kOpenedShare = 0.95;
+  bool most = true;
+  for (const auto &[pid, n] : raw) {
+    std::printf("calls_e2e third: frames from %s %d (opened %d of the %d from its first opened)\n",
+                pid.c_str(), n, opened[pid], since_first[pid]);
+    if (opened[pid] > 0 && opened[pid] < kOpenedShare * since_first[pid])
+      most = false;
+  }
   std::printf("calls_e2e third: clear %d, not SFrame-shaped %d\n", clear, shapeless);
-  const bool ok = both_at >= 0.0 && clear == 0 && shapeless == 0;
+  if (!most)
+    std::printf("calls_e2e third: opened less than %.0f%% of a member's frames once it had keys\n",
+                kOpenedShare * 100);
+  const bool ok = both_at >= 0.0 && clear == 0 && shapeless == 0 && most;
   std::printf("calls_e2e third: %s\n", ok ? "PASSED" : "FAILED");
   std::fflush(stdout);
   return ok ? 0 : 1;

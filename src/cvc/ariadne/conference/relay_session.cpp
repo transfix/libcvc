@@ -310,6 +310,9 @@ struct relay_session::link {
 constexpr const char *kCallTokenElsewhere =
     "a call's token opens only a call's link (relay-open with call:, call_keys and call_issuer), "
     "whose media is end-to-end encrypted";
+// Why a token that is not one bearer token is refused (relay_session::impl::prepare and token).
+constexpr const char *kNotOneToken =
+    "the token is not one token (1 to 4096 characters from [A-Za-z0-9._~-])";
 
 struct relay_session::impl {
   explicit impl(cvc::app &a)
@@ -406,6 +409,10 @@ struct relay_session::impl {
 
   // URL checks and the shard; "" or what is wrong with `j`.
   std::string prepare(const relay_join &j) {
+    // Whatever gave it (relay-open's token, a room token's variable), one token: the transports
+    // offer it as it is, and one with a comma would be offered as two.
+    if (!j.token.empty() && !cvc::valid_bearer_token(j.token))
+      return std::string("relay: ") + kNotOneToken;
     if (!e2ee_opts &&
         j.token.compare(0, std::strlen(cvc::kCallBearerPrefix), cvc::kCallBearerPrefix) == 0)
       return std::string("relay: ") + kCallTokenElsewhere;
@@ -472,6 +479,10 @@ struct relay_session::impl {
         join.credential.empty()
             ? join.token
             : (source ? source(join.credential, origin, rejected, w) : std::string());
+    if (!t.empty() && !cvc::valid_bearer_token(t)) {
+      w = kNotOneToken;
+      return std::string();
+    }
     // A call's token only on a call's link, whose media is end-to-end encrypted
     // (set_call_e2ee): given any other way (a credential, a relay: block's token) it would admit a
     // link whose media goes in the clear.

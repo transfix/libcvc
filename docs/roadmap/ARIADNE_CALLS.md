@@ -425,13 +425,22 @@ Each member has, for each call:
 - **Old keys** (as decided 2026-12-13). A receiver keeps a sender's older key, for frames still in
   flight, until a newer one has either opened a frame 2 s ago or been taken 3 s ago, whichever
   comes first, so a quiet sender's old key goes too.
+  - After a leave it sees, every key it took before the leave goes 3 s later, a newer one or not
+    (the leaver's own keys aside). A relay that holds back a sender's new wrap doesn't keep alive
+    the old key the leaver also has. A relay that hides the leave shows in the safety code: that is
+    the limit.
   - It never drops the key that last opened a frame to make room.
   - A member that left is opened for 2 s more, then not, and its state goes.
-- **No going back.** Within one of a sender's ephemeral keys (an epoch), a receiver takes only a
-  kid newer than any it has taken. A wrap shown again by the relay brings no key back, and no
-  fresh replay window for what was sealed under it.
+- **No going back.** A receiver keeps, for the whole call, a record per sender pid, ephemeral key
+  (an epoch) and kid: the key's replay windows (one per stream) and when it goes. The record outlives
+  the sender's entry, so a relay that hides a member and shows it again, or shows inputs that fail
+  a check for a while, changes nothing.
+  - Within an epoch it takes only a kid newer than any it has taken, or one it took before that
+    hasn't gone yet. That one comes back with its old windows and its deadline, so what was
+    sealed under it doesn't open again. A wrap of a key that has gone brings nothing back.
   - A hello whose ephemeral key the sender has already replaced is refused, so an old epoch's keys
     and frames don't come back either.
+  - A replay window is added only for a frame that authenticates.
 
 ### 4.4 The frame
 
@@ -514,15 +523,19 @@ settled it:
   connection is a new session with a new ephemeral key and new random sender keys. If the counter
   ever reaches its end, a new key is made.
 - **A peer's new hello** (its next connection, taking over its silent pid) starts a new epoch.
-  Its old keys and replay windows go, and it counts as a join. So does a member that comes back
+  Its old epoch's keys and records go (only that the epoch was replaced is kept), and it counts as
+  a join. So does a member that comes back
   present with the hello it had, since it holds none of the keys made while it was away.
 - **Replay windows are per stream.** The 64-frame window is kept per (key, `stream_id`), since
-  `stream_id` is in the associated data.
+  `stream_id` is in the associated data, in the key's record. A frame that doesn't authenticate
+  adds none, so a relay inventing streams costs nothing. A record that has gone keeps no windows.
 - **A member that doesn't verify is checked again at most once a second,** or when what it shows
   changes, so a bad token doesn't cost a check every frame.
 - **Only a call's link takes a call's token.** A `cvc-call.` token given any other way is refused:
   through `token`, a `relay:` block, a credential, `env:` or `file:`. So is a `call-` room on a
   room token's link. Otherwise the link's media would go in the clear.
+  - A link's token is one bearer token, however it was given. The WebSocket relay reads a comma as
+    a second subprotocol, so `x,cvc-call.…` would otherwise be offered as a call's token.
 - **Ending wipes the keys.** A call link that ends, refused or lost, wipes its keys then, not at
   `relay-close`. A peer that fails a check has its pair keys wiped.
 - **The known answer.** `call_frame_test` pins one frame to bytes computed apart from libcvc
