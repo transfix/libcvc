@@ -2040,7 +2040,8 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
   // frames and in a hidden tab, which draws almost none, it steps the conference's audio and each
   // relay link's (media_output::tick), so a hidden page's mic and its peers' voices go on. Outside
   // the frames: rt.step below and the conference's pump are frame_scopes. Made by the frame loop
-  // once a client's audio is on the output, so a page with no media starts no audio.
+  // once a client's audio is on the output, so a page with no media starts no audio; once made, it
+  // lives until run_window returns, ticking an empty list after every client has stopped.
   const auto page_audio = cvc::ariadne::conference::media_output::for_app(app);
   std::unique_ptr<cvc::media::web_audio::audio_clock> page_audio_clock;
 #endif
