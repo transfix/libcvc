@@ -1,14 +1,15 @@
 # Call rooms and end-to-end encrypted call media (CR1 to CR4)
 
-Status: AGREED (Joe, 2026-12-09). CR1 is built (transfix/libcvc#1805, merged 2026-12-11; §2.6).
-CR2's run-time links (§3.1) are in review in #1807; CR2's media, CR3 and CR4 are not started. Asked
-for by sublevels' D21 (cy-pca/sublevels docs/CALLS.md §5.2, §5.3, §9 C2): private audio and video
-calls of up to 8 people, in nicotina alone or in a sublevels hub. TX.WTF rings the call and signs a
-call token for each member who accepts. An arisrv relay admits each token's holder into a call room,
-routes media among that room's members only, and never sees the media, which is end-to-end
-encrypted. The TX.WTF half is cy-pca/txwtf docs/roadmap/CALLS_AND_GUESTS.md. The named sections
-below are the parts of libcvc this builds on, as they stand on master 87b564733, with X8b and X9a
-(transfix/libcvc#1796, #1798) taken as merged.
+Status: AGREED (Joe, 2026-12-09). CR1 is built (transfix/libcvc#1805, merged 2026-12-11; §2.6), and
+so are CR2's run-time links and room verbs (CR2a: transfix/libcvc#1807, merged 2026-12-12; §3.1).
+CR2's media on a link (CR2b) is being built; CR3 and CR4 are not started. Asked for by sublevels'
+D21 (cy-pca/sublevels docs/CALLS.md §5.2, §5.3, §9 C2): private audio and video calls of up to 8
+people, in nicotina alone or in a sublevels hub. TX.WTF rings the call and signs a call token for
+each member who accepts. An arisrv relay admits each token's holder into a call room, routes media
+among that room's members only, and never sees the media, which is end-to-end encrypted. The TX.WTF
+half is cy-pca/txwtf docs/roadmap/CALLS_AND_GUESTS.md. The named sections below are the parts of
+libcvc this builds on, as they stand on master 87b564733, with X8b and X9a (transfix/libcvc#1796,
+#1798) taken as merged.
 
 ## 0. What is asked
 
@@ -265,15 +266,71 @@ itself. And a guest signs in to TX.WTF by signing a challenge with its device ke
 A sandboxed mounted app (file:, remote:) opens its own connection only, as #1715's rules say, and
 needs `relay-open` in its `requires:`.
 
+**As built (CR2a, transfix/libcvc#1807).** The verbs are in `cvc/ariadne/conference/relay_links.h`,
+attached with every `relay:` host (`attach_relay`), so ari, arigl and arigl-web have them. What this
+section left open, as CR2a settled it:
+
+- **`relay-open`'s OPTS** are `call` (a call token), `token` (a room token, not with `call`), `room`
+  and `name`. A call link's room is `call-<call>`, read from the token's unverified `call` claim; a
+  `room` that differs is an error. It returns a handle, `rl<n>`.
+- **A call link connects once.** Refused (the relay's `expired`, `full` or `refused`) or dropped, it
+  ends and doesn't dial again. `state_transport::refusal()` reads the reason from a WebSocket's 401
+  body or close reason, or from a gRPC status. A room-token link dials again, as a `relay:` block
+  does.
+- **Its status** is at `<scope>.relays.<h>`. `state` is `connecting`, `joined` (for a call link,
+  once the relay has written the member's `presence.joined`), `ended` or `closed`. `error` is the
+  refusal, or why it is waiting. `pid` and `room` are the link's.
+- **Links belong to their opener.** A handle works only in the document or mounted application that
+  opened it, and its links close when that document loads again or the application closes.
+  `relay-close` doesn't wait for a dial in progress.
+- **More than one relay in an app:** each link's session sends only its own participant's writes,
+  and takes only its own room. Once a link is open, the document's `relay:` link does the same.
+- **A sandboxed application** (`file:`, `remote:`) may `relay-open` only where its own network
+  reaches (its `net.origin` grants). It never gets `relay-device-key` or `device-sign-challenge`:
+  the device's keys are the host's. An argument with a NUL in it is refused.
+- **`device-sign-challenge`** signs CHALLENGE as the text TX.WTF returned (its base64url, not the
+  bytes it decodes to), as cy-pca/txwtf#61 does. `call_rooms_test` pins the signed bytes to
+  TX.WTF's vector, and checks that TX.WTF's key and signature verify over them.
+- **The room and chat verbs** take a link's handle as ROOM, and on a `relay:` document its room's
+  name. On a call link, `room-join` writes no presence. Chat on a room's name is read-only: posting
+  takes `room-join`.
+- In arigl's conference mode a document has no `relay-open`; CR2b adds it there.
+
 ### 3.2 Media on a link
 
-- What `ConferenceSession` does for media moves into a `room_media_client` for each link, beside
-  X8b's `room_stream_client`: the mic and camera publishers, the per-peer decoders, the jitter
-  buffers and `media.<pid>.jb.*`. `ConferenceSession` keeps its world, holon, area-of-interest view
-  and avatar, and uses a `room_media_client` for its media.
-- `stream-open`, `stream-capture-audio`, `stream-capture-camera`, `stream-set-muted` and the
-  `stream_view` widget take an optional `link: H`. Without it they use the document's `relay:` link,
-  or else arigl's conference session, as now.
+The verbs, the rules and the state below were settled on 2026-12-12, before CR2b was built.
+
+- What `ConferenceSession` does for media is in a `room_media_client` (`room_media.h`) for each
+  link, beside X8b's `room_stream_client`: the mic and camera publishers, the per-peer decoders,
+  the jitter buffers and `media.<pid>.jb.*`. `ConferenceSession` keeps its world, holon,
+  area-of-interest view and avatar, and uses a `room_media_client` for its media. Every client's
+  voices go to one `media_output`: the mixer, and the device the host opens on it.
+- **`link: H`.** `stream-capture-camera`, `stream-capture-audio`, `stream-set-muted` and the
+  `stream_view` widget take an optional `link: H`:
+  - `stream-capture-camera` and `stream-capture-audio` publish that capture on H, as this member's
+    `camera` or `mic`.
+  - `stream-set-muted` writes `video.off`, or stops the mic, on H.
+  - `stream_view` with `peer: PID` shows that peer's camera on H.
+  - H is a handle from the document's own `relay-open`, or `"relay"` for its `relay:` block. A
+    document publishes only on links it holds itself: a mounted app can't publish on the shell's
+    link or another app's (#1715).
+  - When H closes, or the capture is closed, publishing on H stops at once, and its state keys are
+    cleared.
+- **No publishing without `link:`.** Without it the verbs work as they always have: in arigl's
+  conference mode the conference session sends the document's camera and mic; otherwise a capture
+  is local, and nothing sends it. A `relay:` document with a camera or mic preview doesn't start
+  sending them to its room unless it says so.
+- **Receiving is opt-in too** (decided 2026-12-12). A link takes in its peers' media only once the
+  document first names it with `link: H` (a capture, a mute or a `stream_view`). Until then the
+  relay's media frames for it are dropped, as they always were for a `relay:` document. A call
+  link starts receiving as call-join starts its mic on it. Closing H stops it, and its media state
+  goes at once.
+- **`link: "relay"` is strict** (decided 2026-12-12): it names the `relay:` session only for the
+  scope that holds it alone, the host document or an application with a session of its own. An
+  application sharing its host's session is refused, and told to `relay-open` a link of its own.
+- **State.** A run-time link's media is under `<scope>.relays.<h>`: `media.<pid>.{camera,talking}`,
+  `media.<pid>.jb.*` and `audio.*`. The `relay:` link's is under `<scope>.relay`. Each peer's local
+  volume and mute are at `<base>.peer.<pid>.{vol,muted}`.
 - **The room verbs on a `relay:` or run-time link (#1655):** `room-join`, `room-leave`,
   `room-roster`, `room-bridged-rev` and the `chat-*` verbs, with ROOM the link's room. On a call
   link, `room-join` does nothing, since the relay joined the member.
@@ -281,8 +338,10 @@ needs `relay-open` in its `requires:`.
   publisher, not a process-wide one. The device is the browser's default, as now. libopus has no
   wasm-mt build, so this is the single-threaded page.
 - **One output.** The voice mixer mixes every link's peers to the one output device. A call and the
-  general conference can both be open; the call components mute the conference while a call is live
-  (§5).
+  general conference can both be open: arigl's conference mode registers `relay-open` too. Muting
+  the conference while a call is live is the call components' job (§5), not libcvc's.
+- **Not on links (CR2b), for later:** the RTC fast lane (a link's media rides its state
+  connection), and spatial gain (a link's peer plays at its own volume, with no distance fade).
 
 ## 4. CR3: encrypted media frames
 
@@ -342,8 +401,13 @@ Each member has, for each call:
     it.
 - **The associated data** is the SFrame header, then the call id and every clear field of the
   `MediaFrame`, each length-prefixed: `origin_node_id`, `stream_id`, `codec`, `width`, `height`,
-  `seq`, `pts_seconds`, `sample_rate` and `channels`. The relay can't change any of them without the
-  frame failing.
+  `layer`, `seq`, `pts_seconds`, `sample_rate` and `channels`. The relay can read them, but can't
+  change any of them without the frame failing.
+- **The layer** (decided 2026-12-12, §7 Q5). `MediaFrame` gains a clear `layer`, one byte: 0 is the
+  full encoding, 1 a reduced one. CR3 always sends 0. With simulcast (CR3c), a camera sends both,
+  each encrypted on its own, under the same sender key, its CTR from the sender's one counter, as
+  for every stream (above): two layers never share a nonce. The relay picks one for each receiver.
+  Fixed now, it means the frame doesn't change when simulcast comes.
 - **Replays.** A receiver keeps, for each sender and key, the highest counter and a 64-frame window.
   A repeated or older frame is dropped.
 - **The cost** is about 20 bytes a frame: 1 config byte, about 3 bytes of KID and CTR, and the
@@ -434,3 +498,26 @@ token and what to show.
   verified tokens anyway.
 - **Q4: one connection per call** (proposed, §2.4), or joining a call room on a connection already
   open, which needs RM1's per-room join first.
+- **Q5: rate adaptation on encrypted media. Decided (2026-12-12): the sender adapts, and the relay
+  only chooses.** Joe asked whether, since the relay can't re-encode encrypted media for
+  bandwidth, the clients, which "have visibility on their own connectivity to the server and the
+  other clients in the chat/call", can "adjust their own encoding data rates shaped against their
+  connectivity" ("yes, send the rate adaptation question to the spec writer"). They can:
+  - **CR3b, the sender adapts** (after CR3). It sets the Opus bitrate (16 to 48 kbit/s, with Opus
+    FEC on while there is loss) and the camera's size, frame rate and JPEG quality. It works from
+    its own uplink (`link_reports`, the media it has queued, write stalls), from the members'
+    `net.*` in the call room, and from the receivers' reports.
+  - **The receivers' reports.** Each member writes `call.rx.<pid>` = `{loss, late, underruns}`,
+    what it sees of PID's media, at most once a second. The short list of keys a member writes
+    (§2.4) gains it. It is metadata about the call's own quality, which the relay and the other
+    members can read, and that is accepted.
+  - **CR3c, simulcast for the camera.** Two layers, for example 320x240 at 15 fps and 160x120 at
+    7.5. Each is encrypted on its own, under the same sender key, its CTR from the sender's one
+    counter, as for every stream (§4.4), and the relay picks one for each receiver from that
+    receiver's backlog, without decrypting. In a call room this takes the place of `media_rungs`,
+    which re-encodes, and can't with ciphertext. Audio stays one layer and adapts by its bitrate.
+  - **Now:** §4.4's clear fields gain `layer`, in the associated data, so CR3's frame doesn't change
+    when simulcast lands.
+  - **The order:** CR3 (with `layer`, always 0), then CR3b (the sender's adaptation and
+    `call.rx.<pid>`), then CR3c (the second camera layer and the relay's choice). None of it touches
+    CR2.

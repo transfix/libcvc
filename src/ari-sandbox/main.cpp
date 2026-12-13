@@ -41,6 +41,9 @@
 //   --test-no-hello                never send Hello
 //   --test-print N                 write N lines to stdout and to stderr before Hello
 //   --test-start-delay MS          wait MS before anything else (a slow start)
+//   --test-refuse-adopt            answer each moved family (SH17f's adopt) refused
+//   --test-ignore-adopt            never answer a moved family (the shell rolls back after 5 s)
+//   --test-slow-adopt MS           wait MS before restoring a moved family (a slow restore)
 // and these control messages:
 //   {k: test.crash}                crash
 //   {k: test.stop_reading}         stop reading its pipe (and answering)
@@ -89,6 +92,8 @@
 #include <cvc/ariadne/data.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/image/image.h>
+#include <cvc/state/state_codec_registry.h>
+#include <cvc/state/state_volume_codec.h>
 #endif
 
 #if defined(_WIN32)
@@ -231,6 +236,8 @@ int main(int argc, char **argv) {
   std::string build = CVC_SANDBOX_BUILD_ID;
   [[maybe_unused]] bool crash_at_start = false, no_hello = false;
   [[maybe_unused]] long print_lines = 0, start_delay_ms = 0;
+  [[maybe_unused]] bool refuse_adopt = false, ignore_adopt = false;
+  [[maybe_unused]] long slow_adopt_ms = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     const bool has = i + 1 < argc;
@@ -259,6 +266,12 @@ int main(int argc, char **argv) {
         print_lines = std::stol(argv[++i]);
       else if (a == "--test-start-delay" && has)
         start_delay_ms = std::stol(argv[++i]);
+      else if (a == "--test-refuse-adopt")
+        refuse_adopt = true;
+      else if (a == "--test-ignore-adopt")
+        ignore_adopt = true;
+      else if (a == "--test-slow-adopt" && has)
+        slow_adopt_ms = std::stol(argv[++i]);
 #endif
       else {
         usage();
@@ -423,6 +436,19 @@ int main(int argc, char **argv) {
         why = "a " + kind + " before open";
         return false;
       }
+#if defined(CVC_SANDBOX_TEST_HOOKS)
+      if (kind == "adopt" && (refuse_adopt || ignore_adopt)) { // SH17f a move that fails here
+        if (refuse_adopt && !ca::sandbox_field(msg, "manifest").is_nil())
+          transport.send_control("adopted",
+                                 ca::encode_sandbox_control(se::make_dict(
+                                     {{"k", se::value_t("adopted")},
+                                      {"id", ca::sandbox_field(msg, "id")},
+                                      {"refused", se::value_t("the test's hook refuses it")}})));
+        return true;
+      }
+      if (kind == "adopt" && slow_adopt_ms > 0 && !ca::sandbox_field(msg, "manifest").is_nil())
+        std::this_thread::sleep_for(std::chrono::milliseconds(slow_adopt_ms));
+#endif
       return replica->programs->on_control(kind, msg, why);
     }
 #if defined(CVC_SANDBOX_TEST_HOOKS)
@@ -470,9 +496,17 @@ int main(int argc, char **argv) {
       if (how.empty()) {
         readers.set_tamper(nullptr);
       } else {
-        readers.set_tamper([how](const std::string &type, std::string &bytes) {
+        readers.set_tamper([how, a = &readers.app()](const std::string &type, std::string &bytes) {
           if (how == "magic" && type != "state" && type != "bytes" && !bytes.empty())
             bytes[0] = static_cast<char>(bytes[0] ^ 0x5a); // a malformed header
+          if (how == "big_picture" && type == "cvc::image") { // past the long side asked for
+            cvc::state_codec_registry codecs;
+            cvc::register_volume_geometry_codecs(*a, codecs);
+            const std::vector<unsigned char> v = codecs.encode(
+                "cvc::image", boost::any(cvc::image(4096, 1, cvc::image::pixel_format::RGBA,
+                                                    cvc::image::data_type::u8)));
+            bytes.assign(v.begin(), v.end());
+          }
           if (how == "status" && type == "state") // an output named for one of the store's keys
             bytes = se::encode_cbor(se::make_list({se::make_list(
                 {se::value_t(std::string("status")), se::value_t(std::string("forged")),

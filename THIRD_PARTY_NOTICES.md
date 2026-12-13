@@ -42,11 +42,21 @@ Linked as its own library, never compiled into libcvc: MuJoCo (Apache-2.0, Googl
 comes from the cvcpkg `mujoco` package, whose licence and third-party notices install to
 `share/licenses/mujoco/`. The robot the tests load, the Unitree Go2 from the cvcpkg
 `mujoco-menagerie` bundle (BSD-3-Clause), is read from that package at run time and is not in this
-repository, nor is the Unitree G1 the walking tests load from the same bundle.
+repository, nor is the Unitree G1 the walking tests load from the same bundle. Built with
+`CVC_ARIGLX_WEB_MUJOCO=on`, the ariglx-web page (cvcpkg/recipes/ariglx-web) links MuJoCo into its
+WebAssembly module and ships the Menagerie's G1 files beside the page, with the Menagerie's
+LICENSE for them in `mujoco-menagerie/unitree_g1/`.
 
 Compiled into libcvc when built with `CVC_WITH_MUJOCO` (`cvc::physics::g1_walk_policy`,
 `cvc/physics/walk_policy.h`; docs/MUJOCO.md, "Walking"): the weights of
 [unitree_rl_gym's pretrained G1 walking policy](#unitree_rl_gyms-g1-walking-policy) (BSD-3-Clause).
+Compiled into every libcvc: the G1's 29 joint ranges and its kinematic tree (each body's parent,
+position, rotation and hinge axis) from the Menagerie's `unitree_g1/g1.xml` (BSD-3-Clause, Unitree
+Robotics), which the humanoid joint block is quantized over and clients draw the G1 with
+(`cvc::physics::g1_joint_range`, `g1_body_poses`; the notice is beside the numbers in
+`src/cvc/physics/walk_policy.cpp`, and is the same licence and holder as unitree_rl_gym's below),
+and the sizes of the drawn G1's pelvis, torso, head, hands and feet, measured from the same model's
+meshes (`cvc::ariadne::humanoid_bones`, `src/cvc/ariadne/humanoid_pose.cpp`).
 
 Compiled into libcvc (its wave spectrum, `cvc/ocean/spectrum.h`, the wind's gusts and the currents,
 `cvc/algo/wind_field.h` and `cvc/ocean/current.h`, and the cumulonimbus maps of

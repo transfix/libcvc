@@ -31,6 +31,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -153,7 +154,7 @@ boost::any held_payload(const std::string &type, boost::any v, bool shared) {
 } // namespace
 
 bool sandbox_readers_kind(const std::string &kind) {
-  return kind == "decode" || kind == "decode.done";
+  return kind == "decode" || kind == "picture" || kind == "decode.done";
 }
 
 // ── The shell's end ──
@@ -225,6 +226,29 @@ SandboxDecodeStats SandboxDecodeRoute::stats() const {
 }
 
 namespace {
+
+// Whatever comes back, or none, the process may drop what it offered for `job` once the shell is
+// done with it.
+struct DoneWith {
+  SandboxProcess &p;
+  const std::string &job;
+  ~DoneWith() {
+    p.send(
+        se::make_dict({{"k", se::value_t(std::string("decode.done"))}, {"job", se::value_t(job)}}));
+  }
+};
+
+// The process's reply to `msg`, or why there is none.
+se::value_t ask_process(SandboxProcess &p, const se::value_t &msg) {
+  const std::optional<se::value_t> reply = p.request(msg, kSandboxDecodeWait);
+  if (!reply) {
+    if (p.state() == SandboxState::stopped)
+      throw std::runtime_error("its sandbox process stopped (" + p.reason() + ")");
+    throw std::runtime_error("its sandbox process did not answer in " +
+                             std::to_string(static_cast<int>(kSandboxDecodeWait)) + " s");
+  }
+  return *reply;
+}
 
 struct Output {
   std::string path, value;
@@ -332,21 +356,12 @@ DataDecoder SandboxDecodeRoute::decode(const DataSpec &spec,
                                          {"uri", se::value_t(spec.uri)},
                                          {"sandbox", se::value_t(spec.sandbox)},
                                          {"files", se::make_list(std::move(entries))}});
-  // Whatever comes back, or none, the process may drop what it offered once this is done.
-  struct Done {
-    SandboxProcess &p;
-    const std::string &job;
-    ~Done() {
-      p.send(se::make_dict(
-          {{"k", se::value_t(std::string("decode.done"))}, {"job", se::value_t(job)}}));
-    }
-  } done{*p, job};
-  const std::optional<se::value_t> reply = p->request(msg, kSandboxDecodeWait);
-  if (!reply) {
-    if (p->state() == SandboxState::stopped)
-      throw failed("its sandbox process stopped (" + p->reason() + ")");
-    throw failed("its sandbox process did not answer in " +
-                 std::to_string(static_cast<int>(kSandboxDecodeWait)) + " s");
+  const DoneWith done{*p, job};
+  std::optional<se::value_t> reply;
+  try {
+    reply = ask_process(*p, msg);
+  } catch (const std::exception &e) {
+    throw failed(e.what());
   }
   const se::value_t error = sandbox_field(*reply, "error");
   if (const auto *words = string_of(error))
@@ -452,6 +467,124 @@ DataDecodeRoute SandboxDecodeRoute::route_of(const std::shared_ptr<SandboxDecode
   };
 }
 
+media::PictureDecoded SandboxDecodeRoute::picture(std::shared_ptr<const std::string> bytes,
+                                                  const media::PictureAsk &ask) {
+  std::shared_ptr<SandboxProcess> p;
+  std::shared_ptr<SandboxBuffers> b;
+  std::string job;
+  {
+    std::lock_guard<std::mutex> l(m_->mu);
+    p = m_->process.lock();
+    b = m_->buffers;
+    ++m_->stats.asked;
+    job = std::to_string(++m_->next_job);
+  }
+  media::PictureDecoded out;
+  try {
+    if (!p || !b || p->state() != SandboxState::running)
+      throw std::runtime_error("its sandbox process is not running");
+    {
+      const std::vector<std::string> caps = p->hello().capabilities;
+      if (std::find(caps.begin(), caps.end(), kSandboxPicturesCapability) == caps.end())
+        throw std::runtime_error(
+            "its sandbox process does not decode pictures (its Hello names no pictures)");
+    }
+    if (!bytes || bytes->empty())
+      throw std::runtime_error("no image data"); // decode_image's words
+    if (bytes->size() > ask.decode.max_bytes)
+      throw std::runtime_error("the image file is too large (" + std::to_string(bytes->size()) +
+                               " bytes)");
+    SandboxBufferRef ref;
+    std::string why;
+    if (!b->offer(kSandboxBytes, std::move(bytes), ref, why))
+      throw std::runtime_error("its bytes were not offered (" + why + ")");
+    struct Release {
+      SandboxBuffers &b;
+      std::uint64_t id;
+      ~Release() { b.release(id); }
+    } release{*b, ref.id};
+    const se::value_t msg = se::make_dict(
+        {{"k", se::value_t(std::string("picture"))},
+         {"job", se::value_t(job)},
+         {"buffer", ref.to_value()},
+         {"max_px", se::value_t(std::int64_t{ask.max_px})},
+         {"max_side", se::value_t(std::int64_t{ask.decode.max_side})},
+         {"max_pixels", se::value_t(static_cast<std::int64_t>(ask.decode.max_pixels))},
+         {"max_bytes", se::value_t(static_cast<std::int64_t>(ask.decode.max_bytes))}});
+    const DoneWith done{*p, job};
+    const se::value_t reply = ask_process(*p, msg);
+    const se::value_t error = sandbox_field(reply, "error");
+    if (const auto *words = string_of(error))
+      throw std::runtime_error(*words); // the decoder's own words
+
+    const se::value_t frames_v = sandbox_field(reply, "frames"),
+                      delays_v = sandbox_field(reply, "delays");
+    const se::list_ptr *frames = list_of(frames_v);
+    const se::list_ptr *delays = list_of(delays_v);
+    if (!frames || !*frames || !delays || !*delays)
+      throw std::runtime_error("a picture reply with no frames or delays list");
+    if ((*frames)->empty() || (*frames)->size() > kSandboxPictureFrames)
+      throw std::runtime_error("a picture reply with " + std::to_string((*frames)->size()) +
+                               " frames, not 1 to " + std::to_string(kSandboxPictureFrames));
+    if ((*frames)->size() > 1 ? (*delays)->size() != (*frames)->size() : !(*delays)->empty())
+      throw std::runtime_error("a picture reply with " + std::to_string((*frames)->size()) +
+                               " frames and " + std::to_string((*delays)->size()) + " delays");
+    for (const se::value_t &d : **delays) {
+      const auto *ms = std::get_if<std::int64_t>(&d.v);
+      if (!ms || *ms < 0 || *ms > std::numeric_limits<int>::max())
+        throw std::runtime_error("a picture reply with a malformed delay");
+      out.delays_ms.push_back(static_cast<int>(*ms));
+    }
+    // Each frame refused past the long side asked for, the kind's caps and what is left of the
+    // memory cap, before any chunk of it is asked for.
+    cvc::buffer_caps caps = cvc::sandbox_buffer_caps();
+    const int side =
+        ask.max_px > 0 ? std::min(ask.max_px, ask.decode.max_side) : ask.decode.max_side;
+    caps.max_side = std::min<std::uint64_t>(caps.max_side, static_cast<std::uint64_t>(side));
+    caps.max_pixels = std::min<std::uint64_t>(caps.max_pixels, ask.decode.max_pixels);
+    std::uint64_t room = this->room(), total = 0;
+    for (const se::value_t &f : **frames) {
+      SandboxBufferRef fr;
+      if (!SandboxBufferRef::from_value(f, fr, why))
+        throw std::runtime_error("a picture reply with " + why);
+      if (fr.type != "cvc::image")
+        throw std::runtime_error("a picture reply with a frame of type '" + fr.type + "'");
+      std::string got;
+      if (!b->pull(fr, room, caps, got, why))
+        throw std::runtime_error(why);
+      room -= got.size();
+      total += got.size();
+      const std::vector<unsigned char> v(got.begin(), got.end());
+      got = std::string();
+      out.frames.push_back(cvc::image_from_codec(v));
+    }
+    std::lock_guard<std::mutex> l(m_->mu);
+    ++m_->stats.decoded;
+    ++m_->stats.pictures;
+    m_->stats.bytes += total;
+  } catch (const std::exception &e) {
+    out = media::PictureDecoded{};
+    out.error = e.what();
+    std::lock_guard<std::mutex> l(m_->mu);
+    ++m_->stats.failed;
+  }
+  return out;
+}
+
+media::PictureRoute
+SandboxDecodeRoute::picture_route_of(const std::shared_ptr<SandboxDecodeRoute> &route) {
+  return [w = std::weak_ptr<SandboxDecodeRoute>(route)](std::shared_ptr<const std::string> bytes,
+                                                        const media::PictureAsk &ask) {
+    const std::shared_ptr<SandboxDecodeRoute> r = w.lock();
+    if (!r) {
+      media::PictureDecoded none;
+      none.error = "its sandbox process is not running";
+      return none;
+    }
+    return r->picture(std::move(bytes), ask);
+  };
+}
+
 // ── The sandbox process's end ──
 
 struct SandboxReaders::Impl {
@@ -496,7 +629,77 @@ struct SandboxReaders::Impl {
 
   void run(const std::shared_ptr<Job> &job, se::value_t id, DataSpec spec,
            std::vector<std::pair<std::string, SandboxBufferRef>> files);
+  void run_picture(const std::shared_ptr<Job> &job, se::value_t id, SandboxBufferRef ref,
+                   media::PictureAsk ask);
+  // A job's end: what it offered kept for the shell's decode.done, and its reply (`fields`) sent,
+  // unless the shell gave up on it, when what it offered goes now.
+  void finish(const std::shared_ptr<Job> &job, se::value_t id, std::vector<std::uint64_t> offers,
+              std::vector<std::pair<std::string, se::value_t>> fields);
 };
+
+void SandboxReaders::Impl::finish(const std::shared_ptr<Job> &job, se::value_t id,
+                                  std::vector<std::uint64_t> offers,
+                                  std::vector<std::pair<std::string, se::value_t>> fields) {
+  bool reply = true;
+  {
+    std::lock_guard<std::mutex> l(mu);
+    job->offers = std::move(offers);
+    job->done = true;
+    if (job->cancelled) { // the shell gave up on it: nothing waits
+      release(*job);
+      reply = false;
+    }
+  }
+  if (reply) {
+    fields.emplace_back("k", se::value_t(std::string("reply")));
+    fields.emplace_back("id", std::move(id));
+    send(se::make_dict(std::move(fields)));
+  }
+}
+
+void SandboxReaders::Impl::run_picture(const std::shared_ptr<Job> &job, se::value_t id,
+                                       SandboxBufferRef ref, media::PictureAsk ask) {
+  std::vector<std::uint64_t> offers;
+  std::vector<std::pair<std::string, se::value_t>> fields;
+  try {
+    std::string bytes, why;
+    if (!buffers.pull(ref, ask.decode.max_bytes, cvc::buffer_caps{}, bytes, why))
+      throw std::runtime_error("its bytes did not arrive (" + why + ")");
+    media::PictureDecoded d = media::decode_picture(bytes.data(), bytes.size(), ask);
+    bytes = std::string();
+    if (d.frames.empty())
+      throw std::runtime_error(d.error.empty() ? std::string("the image has no pixels") : d.error);
+    std::function<void(const std::string &, std::string &)> tamper_now;
+    {
+      std::lock_guard<std::mutex> l(mu);
+      tamper_now = tamper;
+    }
+    cvc::state_codec_registry codecs;
+    cvc::register_volume_geometry_codecs(app, codecs);
+    std::vector<se::value_t> frames, delays;
+    for (const cvc::image &f : d.frames) {
+      const std::vector<unsigned char> v = codecs.encode("cvc::image", boost::any(f));
+      std::string s(v.begin(), v.end());
+      if (tamper_now)
+        tamper_now("cvc::image", s);
+      SandboxBufferRef r;
+      if (!buffers.offer("cvc::image", std::make_shared<const std::string>(std::move(s)), r, why))
+        throw std::runtime_error("a frame was not offered (" + why + ")");
+      offers.push_back(r.id);
+      frames.push_back(r.to_value());
+    }
+    for (const int ms : d.delays_ms)
+      delays.push_back(se::value_t(std::int64_t{ms}));
+    fields = {{"frames", se::make_list(std::move(frames))},
+              {"delays", se::make_list(std::move(delays))}};
+  } catch (const std::exception &e) {
+    for (const std::uint64_t o : offers)
+      buffers.release(o);
+    offers.clear();
+    fields = {{"error", se::value_t(std::string(e.what()))}};
+  }
+  finish(job, std::move(id), std::move(offers), std::move(fields));
+}
 
 void SandboxReaders::Impl::run(const std::shared_ptr<Job> &job, se::value_t id, DataSpec spec,
                                std::vector<std::pair<std::string, SandboxBufferRef>> files) {
@@ -591,21 +794,7 @@ void SandboxReaders::Impl::run(const std::shared_ptr<Job> &job, se::value_t id, 
       cvc::state::instance(app)("decode").removeChild(node.substr(7));
     fields = {{"error", se::value_t(std::string(e.what()))}};
   }
-  bool reply = true;
-  {
-    std::lock_guard<std::mutex> l(mu);
-    job->offers = std::move(offers);
-    job->done = true;
-    if (job->cancelled) { // the shell gave up on it: nothing waits
-      release(*job);
-      reply = false;
-    }
-  }
-  if (reply) {
-    fields.emplace_back("k", se::value_t(std::string("reply")));
-    fields.emplace_back("id", std::move(id));
-    send(se::make_dict(std::move(fields)));
-  }
+  finish(job, std::move(id), std::move(offers), std::move(fields));
 }
 
 SandboxReaders::SandboxReaders(Send send, SandboxBuffers::Fetch fetch)
@@ -664,6 +853,41 @@ bool SandboxReaders::on_control(const std::string &kind, const se::value_t &msg,
         at->second->cancelled = true;
     }
     m_->reap();
+    return true;
+  }
+  if (kind == "picture") {
+    // What the cache asks for: its long side and its decoder's caps, each within what any cache
+    // asks (media.h, image_decode.h).
+    const se::value_t buffer_v = sandbox_field(msg, "buffer"), px_v = sandbox_field(msg, "max_px"),
+                      side_v = sandbox_field(msg, "max_side"),
+                      pixels_v = sandbox_field(msg, "max_pixels"),
+                      bytes_v = sandbox_field(msg, "max_bytes");
+    const auto *px = std::get_if<std::int64_t>(&px_v.v);
+    const auto *side = std::get_if<std::int64_t>(&side_v.v);
+    const auto *pixels = std::get_if<std::int64_t>(&pixels_v.v);
+    const auto *bytes = std::get_if<std::int64_t>(&bytes_v.v);
+    SandboxBufferRef ref;
+    if (std::holds_alternative<std::monostate>(id.v) || !px || *px < 0 || *px > 65536 || !side ||
+        *side < 1 || *side > 65536 || !pixels || *pixels < 1 || *pixels > (std::int64_t{1} << 32) ||
+        !bytes || *bytes < 1 || static_cast<std::uint64_t>(*bytes) > kFileMax ||
+        !SandboxBufferRef::from_value(buffer_v, ref, why) || ref.type != kSandboxBytes) {
+      why = "a malformed picture";
+      return false;
+    }
+    if (m_->jobs.count(key)) {
+      why = "a picture with the job of one it has (" + key + ")";
+      return false;
+    }
+    media::PictureAsk ask;
+    ask.max_px = static_cast<int>(*px);
+    ask.decode.max_side = static_cast<int>(*side);
+    ask.decode.max_pixels = static_cast<std::size_t>(*pixels);
+    ask.decode.max_bytes = static_cast<std::size_t>(*bytes);
+    auto job = std::make_shared<Impl::Job>();
+    m_->jobs[key] = job;
+    job->worker = std::thread([m = m_.get(), job, id, ref = std::move(ref), ask]() mutable {
+      m->run_picture(job, std::move(id), std::move(ref), ask);
+    });
     return true;
   }
   if (kind != "decode") {

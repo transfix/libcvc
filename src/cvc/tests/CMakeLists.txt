@@ -110,6 +110,8 @@ if(NOT EMSCRIPTEN AND CVC_SANDBOX_PROCESSES_ENABLED)
   add_executable(ariadne_sandbox_buffers_test ariadne_sandbox_buffers_test.cpp)
   # SH17d: a sandboxed mount's data decoded in its process, and what the shell refuses of it.
   add_executable(ariadne_sandbox_readers_test ariadne_sandbox_readers_test.cpp)
+  # SH17f: a running application moved out to its own process (4.14).
+  add_executable(ariadne_sandbox_move_test ariadne_sandbox_move_test.cpp)
 endif()
 add_executable(uri_http_cache_test uri_http_cache_test.cpp)
 add_executable(state_test state_test.cpp)
@@ -132,6 +134,7 @@ add_executable(state_device_key_test state_device_key_test.cpp)
 add_executable(media_rungs_test media_rungs_test.cpp)
 add_executable(voice_mixer_test voice_mixer_test.cpp)
 add_executable(voice_monitor_test voice_monitor_test.cpp)
+add_executable(room_media_client_test room_media_client_test.cpp)
 add_executable(fast_lane_test fast_lane_test.cpp)
 add_executable(state_distributed_metrics_test state_distributed_metrics_test.cpp)
 add_executable(state_delegation_manager_test state_delegation_manager_test.cpp)
@@ -179,6 +182,7 @@ add_executable(state_exec_stdlib_test state_exec_stdlib_test.cpp)
 add_executable(state_exec_heap_test state_exec_heap_test.cpp)
 add_executable(state_exec_grammar_test state_exec_grammar_test.cpp)
 add_executable(state_exec_corpus_test state_exec_corpus_test.cpp)
+add_executable(state_exec_coverage_test state_exec_coverage_test.cpp)
 add_executable(state_exec_pegtl_test state_exec_pegtl_test.cpp)
 add_executable(state_exec_async_test state_exec_async_test.cpp)
 add_executable(async_lane_test async_lane_test.cpp)
@@ -364,6 +368,12 @@ target_compile_definitions(physics_mujoco_robot_test
 # every lane; without CVC_WITH_MUJOCO the constructors refuse and the rest skips.
 add_executable(physics_g1_walk_test physics_g1_walk_test.cpp)
 target_compile_definitions(physics_g1_walk_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+# holon_test walks humanoid@1's G1 avatars when it has MuJoCo (skipped without).
+target_compile_definitions(holon_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+target_compile_definitions(holon_sync_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+target_compile_definitions(pose_stream_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
+target_compile_definitions(ariadne_scene_world_test
+  PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 # ph_mech_test checks the Go2 legs' chains against MuJoCo's Go2 when it has it (skipped without).
 target_compile_definitions(ph_mech_test PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
 add_executable(geometry_height_field_test geometry_height_field_test.cpp)
@@ -609,6 +619,7 @@ set(TEST_TARGETS
   media_rungs_test
   voice_mixer_test
   voice_monitor_test
+  room_media_client_test
   fast_lane_test
   state_distributed_metrics_test
   state_delegation_manager_test
@@ -856,6 +867,7 @@ list(APPEND TEST_TARGETS
   state_exec_heap_test
   state_exec_grammar_test
   state_exec_corpus_test
+  state_exec_coverage_test
   state_exec_pegtl_test
   state_exec_async_test
   async_lane_test
@@ -889,7 +901,7 @@ endif()
 if(TARGET ariadne_sandbox_process_test)
   list(APPEND TEST_TARGETS ariadne_sandbox_process_test ariadne_sandbox_replica_test
        state_transport_pipe_test ariadne_sandbox_programs_test ariadne_sandbox_buffers_test
-       ariadne_sandbox_readers_test)
+       ariadne_sandbox_readers_test ariadne_sandbox_move_test)
 endif()
 if(TARGET state_exec_bench)
   list(APPEND TEST_TARGETS state_exec_bench)
@@ -1307,6 +1319,9 @@ if(TARGET ariadne_sandbox_process_test)
   target_link_libraries(ariadne_sandbox_programs_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_programs_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_programs_test ari-sandbox ari-sandbox-test)
+  target_link_libraries(ariadne_sandbox_move_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_move_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_move_test ari-sandbox ari-sandbox-test)
   target_link_libraries(state_transport_pipe_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(state_transport_pipe_test PRIVATE cxx_std_20)
   target_link_libraries(ariadne_sandbox_buffers_test PRIVATE cvc GTest::gtest GTest::gtest_main)
@@ -2219,6 +2234,12 @@ target_link_libraries(voice_monitor_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(room_media_client_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 target_link_libraries(fast_lane_test
   PRIVATE
     cvc
@@ -2573,6 +2594,12 @@ target_link_libraries(state_exec_grammar_test
     GTest::gtest_main
 )
 target_link_libraries(state_exec_corpus_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(state_exec_coverage_test
   PRIVATE
     cvc
     GTest::gtest
@@ -3260,6 +3287,9 @@ if(TARGET room_relay_integration_test)
       GTest::gtest_main
   )
   target_compile_features(room_relay_integration_test PRIVATE cxx_std_17)
+  # humanoid@1's G1 over the wire, when it has MuJoCo (skipped without).
+  target_compile_definitions(room_relay_integration_test
+    PRIVATE CVC_MUJOCO_MENAGERIE_DIR="${_cvc_menagerie}")
   list(APPEND TEST_TARGETS room_relay_integration_test)
 endif()
 
@@ -3394,6 +3424,7 @@ target_compile_features(state_device_key_test PRIVATE cxx_std_17)
 target_compile_features(media_rungs_test PRIVATE cxx_std_17)
 target_compile_features(voice_mixer_test PRIVATE cxx_std_17)
 target_compile_features(voice_monitor_test PRIVATE cxx_std_17)
+target_compile_features(room_media_client_test PRIVATE cxx_std_17)
 target_compile_features(fast_lane_test PRIVATE cxx_std_17)
 target_compile_features(state_distributed_metrics_test PRIVATE cxx_std_17)
 target_compile_features(state_delegation_manager_test PRIVATE cxx_std_17)
@@ -3444,6 +3475,7 @@ target_compile_features(state_exec_stdlib_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_heap_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_grammar_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_corpus_test PRIVATE cxx_std_20)
+target_compile_features(state_exec_coverage_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_pegtl_test PRIVATE cxx_std_20)
 target_compile_features(state_exec_async_test PRIVATE cxx_std_20)
 target_compile_features(async_lane_test PRIVATE cxx_std_20)
@@ -3765,6 +3797,7 @@ if(TARGET ariadne_sandbox_process_test)
   cvc_discover_tests(ariadne_sandbox_process_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_replica_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(ariadne_sandbox_programs_test PROPERTIES TIMEOUT 600)
+  cvc_discover_tests(ariadne_sandbox_move_test PROPERTIES TIMEOUT 600)
   cvc_discover_tests(state_transport_pipe_test)
   cvc_discover_tests(ariadne_sandbox_buffers_test)
   cvc_discover_tests(ariadne_sandbox_readers_test PROPERTIES TIMEOUT 600)
@@ -4050,6 +4083,7 @@ cvc_discover_tests(state_device_key_test)
 cvc_discover_tests(media_rungs_test)
 cvc_discover_tests(voice_mixer_test)
 cvc_discover_tests(voice_monitor_test)
+cvc_discover_tests(room_media_client_test)
 cvc_discover_tests(fast_lane_test)
 cvc_discover_tests(state_distributed_metrics_test)
 cvc_discover_tests(state_delegation_manager_test)
@@ -4107,6 +4141,7 @@ cvc_discover_tests(state_exec_stdlib_test)
 cvc_discover_tests(state_exec_heap_test)
 cvc_discover_tests(state_exec_grammar_test)
 cvc_discover_tests(state_exec_corpus_test)
+cvc_discover_tests(state_exec_coverage_test)
 cvc_discover_tests(state_exec_pegtl_test)
 cvc_discover_tests(state_exec_async_test)
 # Stage S (S2-Q12): the async suite again with every scheduler's runs at 256 steps

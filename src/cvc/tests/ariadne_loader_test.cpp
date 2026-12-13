@@ -5994,14 +5994,14 @@ TEST(AriadneComponents, TheMoleculeCollectionLoadsClean) {
     }
     const std::size_t entry = index.find("file: " + file);
     ASSERT_NE(entry, std::string::npos) << "mol/INDEX.ari does not list " << file;
-    // Its entry's node types (`nodes: []` for a component that drives none, as `rcsb`).
+    // Its entry's node types (`nodes: []` for one that drives none, as `surface` and `rcsb`).
     const std::size_t next = index.find("- component:", entry);
     const std::size_t nodes = index.find("nodes: [", entry);
     EXPECT_TRUE(nodes != std::string::npos && nodes < next)
         << file << "'s entry has no nodes: list";
     ++checked;
   }
-  EXPECT_GE(checked, 2); // molecule_view, rcsb
+  EXPECT_GE(checked, 3); // molecule_view, surface, rcsb
 }
 
 // A python: block warns where there is no Python, unless it says it is optional (an application's
@@ -9588,7 +9588,8 @@ windows:
 // are parsed and carried on the mount, for a static load: and a mounts: entry alike, each node's
 // and dataset's relative paths against the fragment's own directory; one with a scene: gets its
 // scene window (a window in its tree, titled by its name, with its scene's own view); the load:'s
-// view: and in_background: are kept; a dataset whose URI is an argument is not loaded in a mount.
+// view: and in_background: are kept; a dataset whose URI is an argument the fragment declares no
+// args: for is left out (ariadne_grants_test: one it declares takes its own command line).
 TEST(AriadneLoader, AFragmentsSceneIsParsed) {
   SKIP_WITHOUT_YAML();
   const std::string frag =
@@ -9648,7 +9649,7 @@ root:
   EXPECT_EQ(ms.scene.assets[0].id, "cube");
   ASSERT_EQ(ms.scenes.size(), 1u);
   EXPECT_EQ(ms.scenes[0].id, "side");
-  ASSERT_EQ(ms.data.size(), 1u) << "the argument's dataset is left out";
+  ASSERT_EQ(ms.data.size(), 1u) << "the argument's dataset is left out: it has no args:";
   EXPECT_EQ(ms.data[0].name, "table");
   EXPECT_TRUE(std::filesystem::equivalent(ms.data[0].base, dir)) << "relative to the fragment";
   EXPECT_EQ(ms.view, "window");

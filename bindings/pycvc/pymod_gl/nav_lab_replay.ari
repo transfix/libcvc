@@ -1,8 +1,9 @@
 # nav_lab_replay.ari — a recorded arms run (a run log, cvc.nav.run_log/v1) played back
-# (python -m pycvc_gl.nav_lab replay run.cvcrun; docs/NAV_LAB.md). pycvc_gl/nav_lab.py reads the log,
-# rebuilds the recorded world from its world keys and draws each arm's ghost where it was at the play
-# head; cvc::nav's replay_view moves the play head and writes the Stats and Ledger windows as the live
-# run showed them at that tick.
+# (python -m pycvc_gl.nav_lab replay run.cvcrun; docs/NAV_LAB.md). pycvc_gl/nav_lab.py reads the
+# log, turns on the recorded world (its world keys: run.world picks the scene's source, world.* a
+# generated one) and draws each arm's ghost where it was at the play head; cvc::nav's replay_view
+# moves the play head and writes the Stats and Ledger windows as the live run showed them at that
+# tick.
 #
 # - Transport: libcvc's sim_transport (Paused, Speed, Step one tick on while paused, Restart); the
 #   Replay window: the run, a Position slider (play.pos, 0..1) that scrubs, the time, Loop, camera.
@@ -11,7 +12,7 @@
 
 meta:
   name: nav lab — replay
-  min_libcvc: 3.7.13
+  min_libcvc: 4.0.16
 
 import:
   - cvc://components/sim_transport.ari
@@ -19,7 +20,21 @@ import:
   - cvc://components/nav_lab_ledger.ari
 
 requires:
+  - scene.physics                   # its world runs on every host, headless too
   - {name: chart, optional: true}   # the Stats and Ledger charts (libcvc 3.7.14)
+
+# The arms' cars: the world's own vehicles, drawn as boxes in each arm's colour (a spawn's color).
+world:
+  vehicles:
+    archetypes:
+      humvee:
+        vehicle: humvee
+        look: { box: true }
+        controllers: [nav@1, none]
+      roboracer:
+        vehicle: roboracer
+        look: { box: true }
+        controllers: [nav@1, none]
 
 data:
   city:
@@ -95,6 +110,8 @@ windows:
 scene:
   chrome: false
   background: { top: [0.38, 0.54, 0.78], bottom: [0.78, 0.83, 0.88] }
+  physics: {}
+  world: { source: data, cell: 2 }      # run.world switches it (scene.world.source)
   shadows:
     enabled: true
     resolution: 4096
@@ -114,10 +131,47 @@ scene:
       environment: 0.5
       ambient: 0.32
   nodes:
+    # World: City (data). The data: block's city (or what Run's Load points data.city at): its
+    # terrain with the aerial image draped, and its buildings, 600 m of it.
     - node: city
+      world: data
       source: { data: city }
-      visible: { bind: view.city, default: false }
+      region: [-300, -300, 300, 300]
+      body: static
+    # World: Generated. libcvc's generator, from the world.* keys above.
     - node: gen
+      world: generated
       type: generated_world
       look: soft
-      visible: { bind: view.generated, default: false }
+      body: {}
+    # World: Flat. An open square 40 Humvee lengths across, walled at its edge.
+    - node: square
+      world: flat
+      source: { box: { size: [193.6, 193.6, 1] } }
+      transform: { position: [0, 0, -0.5] }
+      material: { color: [0.45, 0.50, 0.40] }
+      body: static
+    - node: wall_s
+      world: flat
+      source: { box: { size: [193.6, 2.42, 5.8] } }
+      transform: { position: [0, -95.59, 2.9] }
+      material: { color: [0.80, 0.78, 0.74] }
+      body: static
+    - node: wall_n
+      world: flat
+      source: { box: { size: [193.6, 2.42, 5.8] } }
+      transform: { position: [0, 95.59, 2.9] }
+      material: { color: [0.80, 0.78, 0.74] }
+      body: static
+    - node: wall_w
+      world: flat
+      source: { box: { size: [2.42, 193.6, 5.8] } }
+      transform: { position: [-95.59, 0, 2.9] }
+      material: { color: [0.80, 0.78, 0.74] }
+      body: static
+    - node: wall_e
+      world: flat
+      source: { box: { size: [2.42, 193.6, 5.8] } }
+      transform: { position: [95.59, 0, 2.9] }
+      material: { color: [0.80, 0.78, 0.74] }
+      body: static
