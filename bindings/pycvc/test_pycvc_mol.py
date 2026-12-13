@@ -1,7 +1,8 @@
 """pycvc's molecules (pycvc_mol.i, pycvc_jobs.i): the TexMol ports' cvc::mol from Python (TexMol
 plan M0 part 2, docs/roadmap/TEXMOL-F2DOCK-ARISRV-ROADMAP.md §2.2): 1GRL read with keywords and its
-facts, every writer's round trip, mmCIF read as its PDB file, a file's IOError and a parameter's
-ValueError, a molecule built in Python, the view, the group tree against TexMol's
+facts, every writer's round trip, mmCIF read as its PDB file, 120 chains named past one character
+(each kept apart, listed, hidden alone), a file's IOError and a parameter's ValueError, a molecule
+built in Python, the view, the group tree against TexMol's
 (tools/texmol-goldens), the torsions, the blur (its functions, box and colours), the GIL released
 during a call, and the jobs' steps, cancel and the app they keep alive."""
 
@@ -36,18 +37,18 @@ def test_1grl_and_its_facts():
     assert len(grl_atoms) == 4186
     assert sum(a.element == "H" for a in grl_atoms) == 757
     assert grl_atoms[0].residue == "VAL" and grl_atoms[-1].name == "H"
-    assert all(a.chain == " " and a.model == 0 for a in grl_atoms[:50])
+    assert all(a.chain == "" and a.model == 0 for a in grl_atoms[:50])  # the 1995 file has none
     helix = pycvc.secondary_structure.kind_helix
     sheet = pycvc.secondary_structure.kind_sheet
     kinds = [s.type for s in grl.structures]
     assert kinds.count(helix) == 19 and kinds.count(sheet) == 11
     first = grl.structures[0]
     assert (first.start_seq, first.end_seq) == (9, 30)
-    assert first.contains(" ", 12) and not first.contains(" ", 31)
+    assert first.contains("", 12) and not first.contains("", 31)
     assert grl.structure_of(next(a for a in grl_atoms if a.residue_seq == 20)) == 0
     b, br = grl.bounds(), grl.bounds(with_radii=True)
     assert len(b) == 6 and all(br[k] < b[k] and br[k + 3] > b[k + 3] for k in range(3))
-    assert pycvc.chain_ids(grl) == " "
+    assert pycvc.chain_ids(grl) == ("",)
     assert "1GRL" in repr(grl) and "4186 atoms" in repr(grl)
 
 
@@ -88,7 +89,7 @@ def test_every_writer_reads_back():
 def test_mmcif_reads_as_its_pdb_file():
     """An entry's mmCIF file reads as its PDB file does (src/cvc/tests/data/mmcif): every atom's
     names, numbers, chain and place, the secondary structures; with keywords too. mmCIF is read
-    only; an author chain longer than a character keeps its name beside a stand-in."""
+    only; an author chain longer than a character keeps its whole name."""
     data = os.path.join(REPO, "src", "cvc", "tests", "data", "mmcif")
     assert ".cif" not in pycvc.molecule_write_extensions(app)
     for entry in ("3ptb", "1ejg"):
@@ -105,7 +106,7 @@ def test_mmcif_reads_as_its_pdb_file():
                         q.element, q.hetero, q.model), (entry, p.serial)
                 assert (p.x, p.y, p.z, p.occupancy, p.b_factor, p.radius) == \
                        (q.x, q.y, q.z, q.occupancy, q.b_factor, q.radius), (entry, p.serial)
-                assert q.label_chain and not q.chain_name
+                assert q.label_chain
             assert [(s.type, s.id, s.chain, s.start_seq, s.end_seq, s.sense)
                     for s in a.structures] == \
                    [(s.type, s.id, s.chain, s.start_seq, s.end_seq, s.sense)
@@ -113,12 +114,47 @@ def test_mmcif_reads_as_its_pdb_file():
     only = pycvc.read_molecule(app, os.path.join(data, "9dyz.cif"))
     atoms = only.atoms
     assert only.id == "9DYZ" and len(atoms) == 94
-    assert all(a.chain_name == "AAA" and a.chain == "A" for a in atoms)
+    assert all(a.chain == "AAA" for a in atoms)
     with tempfile.TemporaryDirectory() as d:
         bad = os.path.join(d, "bad.cif")
         with open(bad, "w") as f:
             f.write("data_bad\n_entry.id 'open\n")
         assert "bad.cif:2" in raises(IOError, pycvc.read_molecule, app, bad)
+
+
+def test_past_ninety_long_chains():
+    """120 chains C0 .. C119 (src/cvc/tests/data/mmcif/long_chains.cif), more than the 90 a PDB
+    file's one-character column keeps apart: each keeps its whole name, chain_ids lists them all,
+    hiding one hides exactly its atoms, and a PQR keeps the names where a PDB file can't."""
+    path = os.path.join(REPO, "src", "cvc", "tests", "data", "mmcif", "long_chains.cif")
+    m = pycvc.read_molecule(app, path)
+    atoms = m.atoms
+    assert len(atoms) == 360
+    assert [a.chain for a in atoms[::3]] == ["C%d" % i for i in range(120)]
+    ids = pycvc.chain_ids(m)
+    assert ids == tuple("C%d" % i for i in range(120))
+    assert m.structures[0].chain == "C95" and m.structures[0].contains("C95", 1)
+    assert pycvc.build_view(app, m).chains == ids
+    v = pycvc.build_view(app, m, hidden_chains=["C95", "C100"], style="spacefill")
+    assert v.atoms_drawn == 354
+    assert not any(atoms[i].chain in ("C95", "C100") for i in v.sphere_atoms)
+    p = pycvc.molecule_view_params()
+    p.hidden_chains = ["C9"]
+    assert tuple(p.hidden_chains) == ("C9",)
+    assert pycvc.build_view(app, m, p).atoms_drawn == 357  # C9's alone, not C95's
+    assert pycvc.build_view(app, m, p, hidden_chains=["C5"]).atoms_drawn == 357
+    assert tuple(p.hidden_chains) == ("C9",)  # the caller's params stay as they were
+    assert "list of chain names" in raises(TypeError, pycvc.build_view, app, m,
+                                           hidden_chains="C9")
+    names = [t.chain for t in pycvc.torsions(m)]
+    assert len(names) == 120 and names[95] == "C95"
+    with tempfile.TemporaryDirectory() as d:
+        assert "120 chains" in raises(IOError, pycvc.write_molecule, app, m,
+                                      os.path.join(d, "long.pdb"))
+        assert not os.path.exists(os.path.join(d, "long.pdb"))
+        pqr = os.path.join(d, "long.pqr")
+        pycvc.write_molecule(app, m, pqr)
+        assert [a.chain for a in pycvc.read_molecule(app, pqr).atoms] == [a.chain for a in atoms]
 
 
 def test_a_file_raises_ioerror():
@@ -161,7 +197,7 @@ def test_the_view():
     assert len(v.sphere_atoms) == 4186 and all(0 <= c <= 255 for c in v.colors[:300])
     assert v.sticks.num_triangles() > 0 and v.spheres.num_triangles() == 0
     assert abs(v.radii[0] - 0.25 * grl_atoms[v.sphere_atoms[0]].radius) < 1e-5
-    assert len(v.bounds) == 6 and v.chains == " " and v.warnings == ()
+    assert len(v.bounds) == 6 and v.chains == ("",) and v.warnings == ()
     assert "4186 atoms" in repr(v)
     mesh = pycvc.build_view(app, grl, sphere_mesh=True, hydrogens=False)
     assert mesh.atoms_drawn == 4186 - 757 and mesh.spheres.num_triangles() > 0

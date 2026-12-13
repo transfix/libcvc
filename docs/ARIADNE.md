@@ -4004,22 +4004,23 @@ scene:
   (`style`, `color_by`, `atoms` (all, polymer or hetero), `hydrogens`, `water`, `atom_scale`,
   `bond_radius`, `bond_tolerance`, `helix_width`, `sheet_width`, `ribbon_thickness`,
   `coil_radius`, `subdivisions`, `sides`, `sphere_detail`, `b_range`; each with its table's
-  properties), `spheres`, `chains` (a list: `.id`, `.visible`, `.atoms`, `.color`), `info.*`
+  properties), `spheres`, `chains` (a list, a row a chain in file order: `.id` its whole name,
+  `.label`, `.visible`, `.atoms`, `.color`; hiding a row hides that chain alone), `info.*`
   (`atoms`, `drawn`, `bonds`, `residues`, `helices`, `sheets`, `id`, `title`, `spheres`, and
   `bounds`, a camera frame request) and the job keys. A change rebuilds the view as a sliced job;
   what was drawn stays until the new one is done. It publishes the molecule it draws at
   `<node>.molecule`, the very pointer.
 - **Picks.** A pick meets its spheres exactly and reports the atom beside the usual fields:
-  `atom`, `serial`, `name`, `element`, `residue`, `residue_seq`, `chain`, `model`, `b_factor`,
-  `hetero` and `structure`; a pick on its sticks or cartoon names the atom nearest the point
+  `atom`, `serial`, `name`, `element`, `residue`, `residue_seq`, `chain` (its whole name),
+  `model`, `b_factor`, `hetero` and `structure`; a pick on its sticks or cartoon names the atom nearest the point
   (`cvcgl_molecule_pick`).
 - **Programs** ([`molecule_intrinsics.h`](../inc/cvc/mol/molecule_intrinsics.h), installed by
   `register_cvcgl_extensions`): `(mol.info m)` a dict of what the molecule holds (`id`, `title`,
-  `atoms`, `models`, `chains`, `residues`, `helices`, `sheets`, `turns`, `hetero`, `bounds`);
-  `(mol.torsions m)` a dict a residue (`chain`, an mmCIF chain's whole name; `seq`, `insertion`,
-  `residue`, `kind`, and its angles in radians, nil where undefined); `(mol.blur m [params])` its density, a volume to
-  `data-put` (`function`: `electron_density`, `atom_hydrophobicity`, `residue_hydrophobicity` or
-  `charge`; `box`); `(mol.colored-blur m params)` the density with `red`, `green` and `blue`
+  `atoms`, `models`, `chains` (a list of their whole names), `residues`, `helices`, `sheets`,
+  `turns`, `hetero`, `bounds`); `(mol.torsions m)` a dict a residue (`chain`, its whole name;
+  `seq`, `insertion`, `residue`, `kind`, and its angles in radians, nil where undefined);
+  `(mol.blur m [params])` its density, a volume to `data-put` (`function`: `electron_density`,
+  `atom_hydrophobicity`, `residue_hydrophobicity` or `charge`; `box`); `(mol.colored-blur m params)` the density with `red`, `green` and `blue`
   volumes, each point the colour of the atom giving it the most (`color_by`: a colour scheme);
   `(mol.ses m [params])` the solvent-excluded surface's distance field, a volume whose isosurface
   at `probe_radius` is the SES (TexMol's SkinRegion2); `(mol.surface field [params])` a field's
@@ -5514,7 +5515,7 @@ for an archive or a directory, and otherwise one picked by the file's extension:
 | `point_classes` | `classes`: a `cvc::point_classes` from a `.vgr` (VolumeGridRover's point classes; the default for `.vgr`), its point count as the value |
 | `volume_grid_session` | `session`: a `cvc::volume_grid_session` from a session's JSON (`as:` names it: `.json` alone is `json`) |
 | `contours` | `contours`: a `cvc::contour_stack` from any contour format the app reads (the default for `.ser`, `.contour` and `.cvcc`), its polygon count as the value; a Reconstruct series' section files come from its archive or the page's preload |
-| `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read (TexMol's `.pts` too), with the readers' defaults; its atom count as the value. A `.cif` or `.mmcif` is PDBx/mmCIF, the only format of the PDB's largest entries: its first data block's `_atom_site` by the author's names and numbers, as a PDB file gives them, the helices and strands of `_struct_conf` and `_struct_sheet_range`, and an author chain longer than one character by its whole name (`chain_name`) beside a one-character stand-in. A file with no atoms fails the load |
+| `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read (TexMol's `.pts` too), with the readers' defaults; its atom count as the value. A `.cif` or `.mmcif` is PDBx/mmCIF, the only format of the PDB's largest entries: its first data block's `_atom_site` by the author's names and numbers, as a PDB file gives them, the helices and strands of `_struct_conf` and `_struct_sheet_range`, and an author chain by its whole name (`chain`), however long. A file with no atoms fails the load |
 | `f2d` | `f2d`: a `cvc::mol::f2d_molecule` ([`f2d_io.h`](../inc/cvc/mol/f2d_io.h)), F2Dock's input records and their kinds, from a `.f2d` (the default for it) or any format the app's F2D handlers read; its record count as the value. A file with no records fails the load |
 | `f2d_points` | `points`: a `cvc::mol::f2d_points` from TexMol's points file (SkinGenerator's `.xyz`; `as:` names it, since `.xyz` alone is `bytes`), its point count as the value |
 
