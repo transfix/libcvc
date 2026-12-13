@@ -11,7 +11,7 @@ contain, and what a reader does with it. It has two halves.
 [ARIADNE.md](ARIADNE.md) is the guide. It explains, shows examples and names the code; it is
 informative. Where it and this file disagree, this file is right and the guide has a defect.
 
-**Status: describes libcvc 4.0.12.** Part 1 covers the document as a whole: its text (§2), its
+**Status: describes libcvc 4.0.16.** Part 1 covers the document as a whole: its text (§2), its
 version gate (§3), loading (§4), starting (§5), frames (§6), programs and state paths (§7), and
 every top-level block (§8). Part 2 covers what the blocks hold: the scene (§9), the widgets (§10)
 and the built-ins a program calls (§11). Where libcvc does not do what this file says, §12 lists
@@ -32,7 +32,7 @@ for, and §10 one for each widget type it has an entry for, and none for any oth
 9. [The scene](#9-the-scene)
 10. [Widgets](#10-widgets)
 11. [Built-ins](#11-built-ins)
-12. [Where libcvc 4.0.12 differs](#12-where-libcvc-4012-differs)
+12. [Where libcvc 4.0.16 differs](#12-where-libcvc-4016-differs)
 13. [Not yet specified](#13-not-yet-specified)
 
 ## 1. Conformance
@@ -757,8 +757,12 @@ A fragment's `data:` is its own. Its URIs resolve against the fragment's directo
 is linked at `data.<name>` in its mount's scope, from the same shared store, before the fragment's
 `state:` and `init:`: a `load:` module's when its mount is first drawn (§5.2), and again after a
 reload of the document; a `mounts:` entry's as it opens, and again when the entry is reloaded. An
-entry whose `uri:` is `{arg: <name>}` warns and is not loaded, even when the fragment has a
-command line of its own (`args:`). **Guide:** §5.17.
+entry whose `uri:` is `{arg: <name>}` takes that argument of the fragment's own command line
+(§8.1, `args:`). A relative value resolves where it was written: one the `argv` passes against the
+directory of the document that passes it, an `args:` default against the fragment's. An argument
+the fragment's `args:` does not declare, or one not given with no default, warns and the entry is
+not loaded. A sandboxed fragment's entry is checked as any URI its `data:` names. **Guide:**
+§5.17.
 
 #### `keys:`
 
@@ -4674,7 +4678,7 @@ passed to `apply`, so it only warns; `requires:` is the authoritative list. A ca
 
 **Guide:** §5.7.
 
-## 12. Where libcvc 4.0.12 differs
+## 12. Where libcvc 4.0.16 differs
 
 None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
 libcvc to be fixed in the code, until it is fixed.
@@ -4689,5 +4693,5 @@ These are normative only through the schema, for now; the guide describes them.
   disagree on it).
 - How a `kinematic` body moves between the poses it is given.
 - Where the programs of a `mounts:` entry with a process of its own (§4.4, `processes:`) run, and
-  what confines that process. libcvc 4.0.12 starts the process, watches it, and keeps a copy of the
-  entry's state in it (the guide's §6.8).
+  what confines that process. libcvc 4.0.16 starts the process, watches it, keeps a copy of the
+  entry's state in it, and runs the entry's programs there (the guide's §6.8).

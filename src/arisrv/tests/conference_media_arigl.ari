@@ -1,0 +1,96 @@
+# Two participants send each other a mic and a camera through stock arisrv, in arigl's conference
+# mode: the ctests arisrv_conference_media_arigl_* run it twice at once with `arigl snapshot`
+# (CVC_ARIADNE_RELAY=URL, CVC_ARIADNE_ROOM=ctest), as Alice (--peer Bob) and Bob (--peer Alice),
+# through src/arisrv/tests/relay_pair.py, with SDL's dummy audio driver as the output device.
+#
+# Each joins the room and opens what conference.ari's conference-media-open opens, from test
+# sources: a 440 Hz tone at 48 kHz mono as its mic, and a synthetic 320x240 MJPEG camera at 15 Hz.
+# Their tokens go in mic_token and cam_token, which arigl's conference session sends. Then each
+# waits for the other's media to arrive:
+#
+#   camera  media.<pid>.camera holds the token of the stream the session made for the peer's camera
+#   mic     media.<pid>.jb.buffered, what the peer's jitter buffer held over time, has held some
+#           audio: its voice reached the mixer (a peer that has sent only video has an empty one)
+#
+# CR2b (docs/roadmap/ARIADNE_CALLS.md §3.2) moves this media from the session into
+# room_media_client; the test runs the same before and after.
+#
+# Each prints "conference_media_arigl <name>: ok, camera and mic from <peer>" and goes on sending
+# for 10 s, so the other gets its media too, then quits 0. A budget of 1500 ticks (75 s at
+# snapshot's 20 frames a second, short of the ctests' --frames 1800) quits 1, saying what it lacked.
+meta: { name: conference media between two participants, min_libcvc: 4.0.16 }
+requires: [room-join, room-roster, stream-open, stream-capture-audio, stream-capture-camera]
+
+args:
+  peer: { type: string, default: Bob, help: "the other participant's name" }
+
+functions: |
+  (defun t-say (s) (print (str-concat "conference_media_arigl " (state-get "conf.self") ": " s)))
+  (defun t-phase (p) (state-set "t.phase" p))
+  ; Whether state KEY holds something.
+  (defun t-has (key) (and (state-exists key) (not (= (state-get key) ""))))
+  ; The pid of the participant named NAME, or "".
+  (defun t-pid (name)
+    (set found "")
+    (for p (room-roster (state-get "conf.room"))
+      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) #f))
+    found)
+  (defun t-camera () (t-has (str-concat "media." (state-get "t.peer") ".camera")))
+  (defun t-mic ()
+    (set held #f)
+    (set key (str-concat "media." (state-get "t.peer") ".jb.buffered"))
+    (if (t-has key)
+        (for ms (string.split (state-get key) ",") (if (not (= ms "0")) (set held #t) #f))
+        #f)
+    held)
+  ; conference-media-open's streams, from its test sources (cam_synthetic).
+  (defun t-open-media ()
+    (state-set "cam_on" "1")
+    (state-set "mic_on" "1")
+    (set mic (stream-open (dict "id" "mic" "codec" "f32" "rate" 48000 "ch" 1
+                                "frames_per_chunk" 1024 "subscriber_depth" 8
+                                "expected_subscribers" 2)))
+    (state-set "mic_token" (get-attr mic "token"))
+    (stream-capture-audio (get-attr mic "token")
+      (dict "rate" 48000 "ch" 1 "frames" 1024 "tone" (dict "hz" 440)))
+    (set cam (stream-open (dict "id" "camera" "codec" "mjpeg" "w" 320 "h" 240 "stride" 1280
+                                "expected_subscribers" 3)))
+    (state-set "cam_token" (get-attr cam "token"))
+    (stream-capture-camera (get-attr cam "token")
+      (dict "synthetic" #t "w" 320 "h" 240 "hz" 15 "jpeg" #t "quality" 60)))
+
+init: |
+  (state-set "t.frames" 0)
+  (state-set "t.peer" "")
+  (t-phase "join")
+
+on_tick: |
+  (state-set "t.frames" (+ 1 (int (state-get "t.frames"))))
+  (if (> (int (state-get "t.frames")) 1500)
+      (begin
+        (t-say (str-concat "gave up at phase " (str (state-get "t.phase")) ", peer pid '"
+                           (str (state-get "t.peer")) "', camera " (if (t-camera) "yes" "no")
+                           ", mic " (if (t-mic) "yes" "no") ", relay.status "
+                           (str (state-get "relay.status"))))
+        (quit 1)))
+  (if (= (state-get "t.phase") "join")
+      (begin
+        (room-join "" (state-get "conf.room") (dict "name" (state-get "conf.self")))
+        (t-open-media)
+        (t-phase "find")))
+  (if (= (state-get "t.phase") "find")
+      (begin
+        (set pid (t-pid (state-get "args.peer")))
+        (if (not (= pid ""))
+            (begin
+              (state-set "t.peer" pid)
+              (t-phase "wait"))
+            #f)))
+  (if (and (= (state-get "t.phase") "wait") (t-camera) (t-mic))
+      (begin
+        (t-say (str-concat "ok, camera and mic from " (state-get "args.peer")))
+        (state-set "t.done" (state-get "t.frames"))
+        (t-phase "linger")))
+  (if (and (= (state-get "t.phase") "linger")
+           (> (- (int (state-get "t.frames")) (int (state-get "t.done"))) 200))
+      (quit 0))

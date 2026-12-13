@@ -90,8 +90,10 @@ struct DataSpec {
   std::string generate;
   std::string params;
   // `uri: { arg: <name> }` (docs/roadmap/ARIADNE_SHELL.md 4.1): the uri is the document's argument
-  // <name> (its args: block, doc_args.h), filled in by the host once the command line is parsed;
-  // a relative path given there is relative to the working directory. Empty: `uri` as written.
+  // <name> (its args: block, doc_args.h), filled in once its command line is parsed: by the host
+  // for the outermost document, a relative path relative to the working directory; by the loader
+  // for a mounted one (4.6), a relative path where it was written (the argv's in the directory of
+  // the document that passes it, a default in the fragment's own). Empty: `uri` as written.
   std::string uri_arg;
   // A sandboxed document's request (docs/roadmap/ARIADNE_SHELL.md 4.12, sandbox.h): its principal,
   // which the Runtime fills in as it binds the mount's data; "" for a trusted one. What is fetched
