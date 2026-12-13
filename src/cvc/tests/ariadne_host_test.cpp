@@ -1183,10 +1183,10 @@ TEST(AriadneHostVerbs, AMountsDataVerbsStayInItsScope) {
   EXPECT_TRUE(fs::exists(dir / "d.vgr"));
 }
 
-// A mounted document's data-load and data-generate resolve a relative path against its own
-// directory, as its data: block does (ARIADNE_SPEC.md 4.4), not the outer document's: a file only
-// beside the module loads and one only beside the document does not. The document's own programs
-// keep the document's directory.
+// A mounted document's data-load, data-generate and data-save resolve a relative path against its
+// own directory, as its data: block does (ARIADNE_SPEC.md 4.4), not the outer document's: a file
+// only beside the module loads and one only beside the document does not, and what it saves lands
+// beside it. The document's own programs keep the document's directory.
 TEST(AriadneHostVerbs, AMountsDataVerbsResolveAgainstItsOwnDirectory) {
   REQUIRE_YAML();
   const fs::path dir = test_dir("data_mount_dir");
@@ -1224,10 +1224,15 @@ TEST(AriadneHostVerbs, AMountsDataVerbsResolveAgainstItsOwnDirectory) {
         "  (data-load \"inner\" \"inner.rawiv\")\n"
         "  (data-load \"outer\" \"outer.rawiv\")\n"
         "  (data-generate \"made\" \"where\" \"{\\\"by\\\": \\\"m\\\"}\")\n"
+        "  (data-save \"pts\" \"saved.vgr\")\n"
         "root: [ { text: m } ]\n");
   const fs::path doc = write(dir, "p.ari",
                              "meta: {min_libcvc: 3.4.0}\n"
                              "root:\n  - load: mod/mod.ari\n    as: m\n");
+  cvc::point_classes pc;
+  pc.add("seeds", 1, 2, 3);
+  cvc::state::instance(app)("ui.docs.dd.includes.m.pts")
+      .data(boost::any(std::make_shared<const cvc::point_classes>(pc)));
   FtxuiBackend be;
   AppRuntime art(app, "ui.docs.dd");
   art.set_backend(be);
@@ -1241,6 +1246,8 @@ TEST(AriadneHostVerbs, AMountsDataVerbsResolveAgainstItsOwnDirectory) {
   EXPECT_TRUE(store->wait("ui.docs.dd.includes.m.data.made", 30.0))
       << data_status(app, "ui.docs.dd.includes.m.data.made");
   EXPECT_TRUE(same_dir(base_for("m"), mod)) << base_for("m");
+  EXPECT_TRUE(fs::exists(mod / "saved.vgr")) << "beside the module";
+  EXPECT_FALSE(fs::exists(dir / "saved.vgr"));
   // The document's own programs: its directory.
   std::string how = "running";
   art.run_program(R"((begin (data-load "outer" "outer.rawiv") (data-load "inner" "inner.rawiv")

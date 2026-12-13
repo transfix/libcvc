@@ -5587,9 +5587,12 @@ when it registers their schema (§14.5).
 | `f2d` | a `cvc::mol::f2d_molecule` as F2Dock's `.f2d`, as TexMol's F2DGenerator wrote it |
 | `f2d_points` | a `cvc::mol::f2d_points` as TexMol's points file |
 
-A relative FILE is the document's directory's. A document whose directory is a URL (an `https://`
-one) writes no file. In a browser the file downloads under its name instead. A host adds encoders
-with `register_data_encoder`.
+A relative FILE is the calling document's directory's: a mounted document's programs save in its
+own, where its `data-load` reads. A sandboxed document granted the verb writes only within its own
+directory (a `file:` one's; any other sandboxed document nowhere): a FILE that leaves it is a
+`PermissionError`. A document whose directory is a URL (an `https://` one) writes no file. In a
+browser the file downloads under its name instead. A host adds encoders with
+`register_data_encoder`.
 
 A whole dataset saves as its files: `(data-save-files NAME TARGET [EXPORTS])`, or a host's
 `data_save_files`, writes every file the store holds for it at its path, as a directory TARGET, or
@@ -5665,7 +5668,8 @@ or host can write as well.
 - `(data-generate NAME GENERATOR [PARAMS])` points `data.NAME` at a made dataset, PARAMS a JSON
   object string: `(data-generate "world" "generated_world" "{\"seed\": 7}")`.
 - Both resolve a relative path against the directory of the calling program's document: a mounted
-  document's programs use its own, as its `data:` block does.
+  document's programs use its own, as its `data:` block does. So do `data-save` and
+  `data-save-files`.
 - `(data-open NAME FILE [AS])` points `data.NAME` at a file the user picked and starts reading it.
   FILE is a handle that `file-dialog` or `file-pick` returned (§5.32, §10.8), or the dict they
   return. The file goes through the same decoders as a fetched one (AS, else by its name: a
