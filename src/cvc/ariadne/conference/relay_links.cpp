@@ -13,10 +13,11 @@
 #include <cvc/ariadne/conference/relay_links.h>
 #include <cvc/ariadne/conference/relay_session.h>
 #include <cvc/ariadne/conference/room_intrinsics.h> // room_participant_path
-#include <cvc/ariadne/loader.h>                     // LoadResult
-#include <cvc/ariadne/net_host.h>                   // net_host_access: a sandbox's network
-#include <cvc/ariadne/net_intrinsics.h>             // NetAccess
-#include <cvc/ariadne/principal.h>                  // scope_principal: who calls
+#include <cvc/ariadne/conference/room_media.h>
+#include <cvc/ariadne/loader.h>         // LoadResult
+#include <cvc/ariadne/net_host.h>       // net_host_access: a sandbox's network
+#include <cvc/ariadne/net_intrinsics.h> // NetAccess
+#include <cvc/ariadne/principal.h>      // scope_principal: who calls
 #include <cvc/core/app.h>
 #include <cvc/net/call_token.h> // call_token_call: a call token's room
 #include <cvc/net/net_policy.h> // parse_origin
@@ -121,6 +122,16 @@ struct link_table {
       narrowed = true;
     }
   }
+  // A host that is not a relay: block's session (arigl's conference) is narrowed by its own
+  // callback, on the frame's thread (pump): once, as the first link opens.
+  std::function<void()> narrow_other;
+  bool narrowed_other = false;
+  void narrow_other_host() {
+    if (narrowed_other || links.empty() || !narrow_other)
+      return;
+    narrow_other();
+    narrowed_other = true;
+  }
 
   // Close link IT (under mu): its state says closed, and the session is let go.
   void close(std::map<std::string, link_entry>::iterator it) {
@@ -145,6 +156,7 @@ struct link_table {
     std::vector<std::shared_ptr<relay_session>> done; // they leave their relays after the lock
     std::lock_guard<std::mutex> lk(mu);
     narrow_host();
+    narrow_other_host();
     for (auto &[h, e] : links) {
       e.session->pump();
       show(e);
@@ -308,9 +320,11 @@ std::string relay_link_refusal(cvc::app &app, const std::string &scope, const st
   return std::string();
 }
 
-void attach_relay_links(cvc::app &app, AppRuntime &rt, std::weak_ptr<relay_session> host) {
+void attach_relay_links(cvc::app &app, AppRuntime &rt, std::weak_ptr<relay_session> host,
+                        std::function<void()> narrow_host) {
   auto table = std::make_shared<link_table>(app);
   table->host = std::move(host);
+  table->narrow_other = std::move(narrow_host);
   {
     link_slot &slot = app.slot<link_slot>();
     std::lock_guard<std::mutex> lk(slot.mu);
@@ -384,6 +398,51 @@ std::shared_ptr<relay_session> relay_link(cvc::app &app, const std::string &scop
   std::lock_guard<std::mutex> lk(t->mu);
   const auto it = t->links.find(handle);
   return it == t->links.end() || it->second.scope != scope ? nullptr : it->second.session;
+}
+
+namespace {
+// SCOPE's link H, and where its media's state goes: a handle SCOPE's relay-open returned
+// (<scope>.relays.<h>), or "relay", the relay: block SCOPE holds alone (<scope>.relay). Null and
+// WHY for neither.
+std::shared_ptr<relay_session> held_link(cvc::app &app, const std::string &scope,
+                                         const std::string &h, std::string &base,
+                                         std::string &why) {
+  if (h == kRelayBlockLink) {
+    base = scope.empty() ? std::string("relay") : scope + cvc::state::SEPARATOR + "relay";
+    if (std::shared_ptr<relay_session> s = relay_held_by(app, scope))
+      return s;
+    why = "this document holds no relay: link of its own (an application on its host's relay, "
+          "or sharing one, sends only on a link it opens: relay-open)";
+    return nullptr;
+  }
+  if (const std::shared_ptr<link_table> t = app.slot<link_slot>().get()) {
+    std::lock_guard<std::mutex> lk(t->mu);
+    if (const auto it = t->links.find(h); it != t->links.end() && it->second.scope == scope) {
+      base = it->second.base;
+      return it->second.session;
+    }
+  }
+  why = "'" + h + "' is not a link this document opened (relay-open), nor \"relay\"";
+  return nullptr;
+}
+} // namespace
+
+std::shared_ptr<room_media_client> relay_link_media(cvc::app &app, const std::string &scope,
+                                                    const std::string &handle, std::string &why) {
+  std::string base;
+  const std::shared_ptr<relay_session> s = held_link(app, scope, handle, base, why);
+  if (!s)
+    return nullptr;
+  std::shared_ptr<room_media_client> m = s->media(base);
+  if (!m)
+    why = "link '" + handle + "' is not ready: its room is not known yet";
+  return m;
+}
+
+std::string relay_link_media_base(cvc::app &app, const std::string &scope,
+                                  const std::string &handle) {
+  std::string base, why;
+  return held_link(app, scope, handle, base, why) ? base : std::string();
 }
 
 } // namespace conference

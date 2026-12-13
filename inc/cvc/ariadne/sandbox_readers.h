@@ -28,6 +28,13 @@
 //      {k: "decode.done"} lets the process drop what it offered.
 // The decoders that parse nothing (files, bytes, text) still run in the shell.
 //
+// A picture a widget in the mount shows (SH17d-4a) goes the same way: the image cache fetches it
+// and hands its bytes to the mount's route (ImageCache::set_decode_route), which offers them and
+// asks {k: "picture", buffer, max_px, max_side, max_pixels, max_bytes}; the process decodes them
+// as the cache would (media::decode_picture) and replies {frames, delays}, each frame a
+// cvc.image.v1 buffer; the route pulls each, refused past the long side asked for, the kind's caps
+// and what is left of the memory cap, and the cache checks the whole again and fits it here.
+//
 // The outputs list: a CBOR array of [path, value, buffer, held] entries: `path` an output's name
 // under the store node ("volume", "json.a.0"), its value, the index of its buffer in the reply's
 // `buffers` (-1: none), and how the decoder held its data (1: a shared_ptr<const T>, as the
@@ -38,6 +45,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cvc/ariadne/data.h>
+#include <cvc/ariadne/media.h>
 #include <cvc/ariadne/sandbox_buffers.h>
 #include <cvc/state/state_exec/types.h>
 #include <functional>
@@ -58,16 +66,20 @@ inline constexpr std::size_t kSandboxDecodeFiles = 4096;
 inline constexpr std::size_t kSandboxDecodeBuffers = 256;
 // The most bytes of the outputs list (its names and values) a reply may offer.
 inline constexpr std::uint64_t kSandboxDecodeStateMax = std::uint64_t{16} << 20;
-// The capability a sandbox process names in its Hello when it decodes.
+// The capability a sandbox process names in its Hello when it decodes, and when it decodes
+// pictures.
 inline constexpr const char *kSandboxReadersCapability = "readers";
+inline constexpr const char *kSandboxPicturesCapability = "pictures";
+// The most frames a picture's reply names (decode_image_animation's).
+inline constexpr std::size_t kSandboxPictureFrames = 512;
 
-// The control kinds the readers take from the shell: decode and decode.done.
+// The control kinds the readers take from the shell: decode, picture and decode.done.
 bool sandbox_readers_kind(const std::string &kind);
 
-// What a route has done: decodes asked for, ended well, failed (the process's error included), and
-// the bytes of the buffers it took.
+// What a route has done: decodes asked for (data and pictures), ended well, failed (the process's
+// error included), the pictures of those that ended well, and the bytes of the buffers it took.
 struct SandboxDecodeStats {
-  std::uint64_t asked = 0, decoded = 0, failed = 0, bytes = 0;
+  std::uint64_t asked = 0, decoded = 0, failed = 0, pictures = 0, bytes = 0;
 };
 
 // The shell's end, one per mount whose application runs in a process. Thread-safe.
@@ -99,6 +111,14 @@ public:
   // has gone, a load fails as for no process.
   static DataDecodeRoute route_of(const std::shared_ptr<SandboxDecodeRoute> &route);
 
+  // A picture's bytes decoded in the process as the image cache would decode them here: its
+  // frames, each pulled past no cap (the long side asked for, sandbox_buffer_caps, what is left of
+  // the memory cap), or the error saying why not, in the same words as decode(). Never throws.
+  media::PictureDecoded picture(std::shared_ptr<const std::string> bytes,
+                                const media::PictureAsk &ask);
+  // As the image cache takes it (ImageCache::set_decode_route), holding the route weakly.
+  static media::PictureRoute picture_route_of(const std::shared_ptr<SandboxDecodeRoute> &route);
+
   struct Impl;
 
 private:
@@ -121,8 +141,8 @@ public:
   cvc::app &app();
   // The chunk named `digest` of what it offers (state_transport_pipe::set_chunk_source).
   bool chunk(const std::string &digest, std::vector<unsigned char> &out);
-  // decode and decode.done: false, with why, for a malformed one (the pipe then closes). A decode
-  // runs on a thread of its own and replies when it is done.
+  // decode, picture and decode.done: false, with why, for a malformed one (the pipe then closes).
+  // A decode or a picture runs on a thread of its own and replies when it is done.
   bool on_control(const std::string &kind, const cvc::state_exec::value_t &msg, std::string &why);
   // How many decodes are running now.
   std::size_t running() const;

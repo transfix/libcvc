@@ -1,0 +1,95 @@
+# Two members of a call send each other a mic and a camera on a call link (ARIADNE_CALLS.md §3.1,
+# §3.2, CR2b): the ctest arisrv_calls_arigl runs it twice at once with `arigl snapshot`, through
+# src/arisrv/tests/calls_e2e.py --arigl, against stock arisrv with --call-keys. Each has a call
+# token naming its own device's key for the URL it dials. One dials gRPC and is in arigl's
+# conference mode on the relay's main room as well; the other dials the WebSocket.
+#
+# Each opens the link (relay-open with call:), and once the relay has joined it into the call's
+# room, captures a 440 Hz tone as its mic and a synthetic camera with link: H. It finds the other
+# in the call's roster by its token's name, and waits for the other's media on the link:
+#   camera  relays.<H>.media.<pid>.camera holds the stream made for the peer's camera
+#   mic     relays.<H>.media.<pid>.jb.buffered has held some of the peer's voice
+# Each prints "call_media_arigl <name>: ok, camera and mic from <peer>", goes on sending for 10 s,
+# closes the link and quits 0. A budget of 1500 ticks quits 1, saying what it lacked.
+meta: { name: audio and video on a call link, min_libcvc: 4.0.16 }
+requires: [relay-open, relay-close, room-roster, stream-open, stream-capture-audio,
+           stream-capture-camera]
+
+args:
+  url: { type: string, default: "", help: "the relay's URL" }
+  token: { type: string, default: "", help: "this member's call token" }
+  name: { type: string, default: "", help: "its token's name" }
+  peer: { type: string, default: "", help: "the other member's token's name" }
+
+functions: |
+  (defun t-say (s) (print (str-concat "call_media_arigl " (state-get "args.name") ": " s)))
+  (defun t-phase (p) (state-set "t.phase" p))
+  (defun t-link (leaf) (str-concat "relays." (state-get "t.h") "." leaf))
+  (defun t-has (key) (and (state-exists key) (not (= (state-get key) ""))))
+  (defun t-pid (name)
+    (set found "")
+    (for p (room-roster (state-get "t.h"))
+      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) #f))
+    found)
+  (defun t-camera () (t-has (t-link (str-concat "media." (state-get "t.peer") ".camera"))))
+  (defun t-mic ()
+    (set held #f)
+    (set key (t-link (str-concat "media." (state-get "t.peer") ".jb.buffered")))
+    (if (t-has key)
+        (for ms (string.split (state-get key) ",") (if (not (= ms "0")) (set held #t) #f))
+        #f)
+    held)
+  (defun t-send (h)
+    (set mic (stream-open (dict "id" "mic" "codec" "f32" "rate" 48000 "ch" 1
+                                "frames_per_chunk" 1024 "subscriber_depth" 8
+                                "expected_subscribers" 2)))
+    (set r (stream-capture-audio (get-attr mic "token")
+             (dict "rate" 48000 "ch" 1 "frames" 1024 "tone" (dict "hz" 440) "link" h)))
+    (if (not (get-attr r "ok")) (t-say (str-concat "the mic: " (str (get-attr r "error")))) #f)
+    (set cam (stream-open (dict "id" "camera" "codec" "mjpeg" "w" 320 "h" 240 "stride" 1280
+                                "expected_subscribers" 3)))
+    (set r (stream-capture-camera (get-attr cam "token")
+             (dict "synthetic" #t "w" 320 "h" 240 "hz" 15 "jpeg" #t "quality" 60 "link" h)))
+    (if (not (get-attr r "ok")) (t-say (str-concat "the camera: " (str (get-attr r "error")))) #f))
+
+init: |
+  (state-set "t.frames" 0)
+  (state-set "t.peer" "")
+  (state-set "t.h" "")
+  (t-phase "open")
+
+on_tick: |
+  (state-set "t.frames" (+ 1 (int (state-get "t.frames"))))
+  (if (> (int (state-get "t.frames")) 1500)
+      (begin
+        (t-say (str-concat "gave up at phase " (str (state-get "t.phase")) ", link state "
+                           (str (state-get (t-link "state"))) " " (str (state-get (t-link "error")))
+                           ", peer pid '" (str (state-get "t.peer")) "', camera "
+                           (if (t-camera) "yes" "no") ", mic " (if (t-mic) "yes" "no")))
+        (quit 1)))
+  (if (= (state-get "t.phase") "open")
+      (begin
+        (state-set "t.h" (relay-open (state-get "args.url") (dict "call" (state-get "args.token"))))
+        (t-phase "joining")))
+  (if (and (= (state-get "t.phase") "joining") (= (state-get (t-link "state")) "ended"))
+      (begin
+        (t-say (str-concat "FAILED: the link ended: " (str (state-get (t-link "error")))))
+        (quit 1)))
+  (if (and (= (state-get "t.phase") "joining") (= (state-get (t-link "state")) "joined"))
+      (begin
+        (t-send (state-get "t.h"))
+        (t-phase "find")))
+  (if (= (state-get "t.phase") "find")
+      (begin
+        (set pid (t-pid (state-get "args.peer")))
+        (if (not (= pid "")) (begin (state-set "t.peer" pid) (t-phase "wait")) #f)))
+  (if (and (= (state-get "t.phase") "wait") (t-camera) (t-mic))
+      (begin
+        (t-say (str-concat "ok, camera and mic from " (state-get "args.peer")))
+        (state-set "t.done" (state-get "t.frames"))
+        (t-phase "linger")))
+  (if (and (= (state-get "t.phase") "linger")
+           (> (- (int (state-get "t.frames")) (int (state-get "t.done"))) 200))
+      (begin
+        (relay-close (state-get "t.h"))
+        (quit 0)))

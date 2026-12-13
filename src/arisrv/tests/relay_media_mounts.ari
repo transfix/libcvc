@@ -1,0 +1,70 @@
+# A mounted application sends only on a link it holds itself (ARIADNE_CALLS.md §3.2, CR2b): the
+# ctest arisrv_relay_media_mounts_arigl runs it with `arigl snapshot --relay URL --relay-room ctest
+# --url URL` through src/arisrv/tests/relay_pair.py.
+#
+# The document has a relay: block, so it holds that link, and it opens a link of its own with
+# relay-open. sharer (relay_media_mounts/sharer.ari) is a catalog application whose relay: block
+# names the document's room and no url, so it shares the document's connection, and holds no link
+# of its own. Sending its mic with link: "relay" is refused it, and so is sending on the document's
+# handle. The document's own link: "relay" is taken.
+#
+# It prints "relay_media_mounts: ok, ..." and quits 0; a budget of 600 ticks quits 1.
+meta: { name: a mounted application's media links, min_libcvc: 4.0.16 }
+requires: [stream-open, stream-capture-audio, relay-open, relay-close]
+relay:
+  room: ctest
+
+args:
+  url: { type: string, default: "", help: "the relay's URL, for relay-open" }
+
+state:
+  apps:
+    sharer: { uri: relay_media_mounts/sharer.ari }
+
+root:
+  - mounts: apps
+    catalog: [relay_media_mounts/sharer.ari]
+
+functions: |
+  (defun t-say (s) (print (str-concat "relay_media_mounts: " s)))
+
+init: |
+  (state-set "t.frames" 0)
+  (state-set "t.phase" "join")
+
+on_tick: |
+  (state-set "t.frames" (+ 1 (int (state-get "t.frames"))))
+  (if (> (int (state-get "t.frames")) 600)
+      (begin
+        (t-say (str-concat "gave up at phase " (str (state-get "t.phase")) ", relay.status "
+                           (str (state-get "relay.status")) ", sharer's "
+                           (str (state-get "includes.sharer.relay.status"))))
+        (quit 1)))
+  (if (and (= (state-get "t.phase") "join") (= (state-get "relay.status") "joined")
+           (= (state-get "includes.sharer.relay.status") "joined"))
+      (begin
+        (set mic (stream-open (dict "id" "mic" "codec" "f32" "rate" 48000 "ch" 1
+                                    "frames_per_chunk" 1024 "expected_subscribers" 2)))
+        (set r (stream-capture-audio (get-attr mic "token")
+                 (dict "rate" 48000 "ch" 1 "frames" 1024 "tone" (dict "hz" 440) "link" "relay")))
+        (if (not (get-attr r "ok"))
+            (begin (t-say (str-concat "FAILED: the document's own link: " (str (get-attr r "error"))))
+                   (quit 1))
+            #f)
+        (state-set "includes.sharer.host_link"
+                   (relay-open (state-get "args.url") (dict "room" "ctest" "name" "host")))
+        (state-set "includes.sharer.go" "1")
+        (state-set "t.phase" "wait")))
+  (if (and (= (state-get "t.phase") "wait") (= (state-get "includes.sharer.done") "1"))
+      (begin
+        (set relay-error (str (state-get "includes.sharer.relay_error")))
+        (set handle-error (str (state-get "includes.sharer.handle_error")))
+        (if (and (string.contains relay-error "holds no relay: link of its own")
+                 (string.contains handle-error "is not a link this document opened"))
+            (begin
+              (t-say "ok, the document sends on its link; sharer is refused its host's two")
+              (quit 0))
+            (begin
+              (t-say (str-concat "FAILED: sharer's link: relay gave '" relay-error
+                                 "', the document's handle '" handle-error "'"))
+              (quit 1)))))

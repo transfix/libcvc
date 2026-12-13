@@ -320,6 +320,14 @@ The verbs, the rules and the state below were settled on 2026-12-12, before CR2b
   conference mode the conference session sends the document's camera and mic; otherwise a capture
   is local, and nothing sends it. A `relay:` document with a camera or mic preview doesn't start
   sending them to its room unless it says so.
+- **Receiving is opt-in too** (decided 2026-12-12). A link takes in its peers' media only once the
+  document first names it with `link: H` (a capture, a mute or a `stream_view`). Until then the
+  relay's media frames for it are dropped, as they always were for a `relay:` document. A call
+  link starts receiving as call-join starts its mic on it. Closing H stops it, and its media state
+  goes at once.
+- **`link: "relay"` is strict** (decided 2026-12-12): it names the `relay:` session only for the
+  scope that holds it alone, the host document or an application with a session of its own. An
+  application sharing its host's session is refused, and told to `relay-open` a link of its own.
 - **State.** A run-time link's media is under `<scope>.relays.<h>`: `media.<pid>.{camera,talking}`,
   `media.<pid>.jb.*` and `audio.*`. The `relay:` link's is under `<scope>.relay`. Each peer's local
   volume and mute are at `<base>.peer.<pid>.{vol,muted}`.
@@ -393,8 +401,13 @@ Each member has, for each call:
     it.
 - **The associated data** is the SFrame header, then the call id and every clear field of the
   `MediaFrame`, each length-prefixed: `origin_node_id`, `stream_id`, `codec`, `width`, `height`,
-  `seq`, `pts_seconds`, `sample_rate` and `channels`. The relay can't change any of them without the
-  frame failing.
+  `layer`, `seq`, `pts_seconds`, `sample_rate` and `channels`. The relay can read them, but can't
+  change any of them without the frame failing.
+- **The layer** (decided 2026-12-12, §7 Q5). `MediaFrame` gains a clear `layer`, one byte: 0 is the
+  full encoding, 1 a reduced one. CR3 always sends 0. With simulcast (CR3c), a camera sends both,
+  each encrypted on its own, under the same sender key, its CTR from the sender's one counter, as
+  for every stream (above): two layers never share a nonce. The relay picks one for each receiver.
+  Fixed now, it means the frame doesn't change when simulcast comes.
 - **Replays.** A receiver keeps, for each sender and key, the highest counter and a 64-frame window.
   A repeated or older frame is dropped.
 - **The cost** is about 20 bytes a frame: 1 config byte, about 3 bytes of KID and CTR, and the
@@ -485,3 +498,26 @@ token and what to show.
   verified tokens anyway.
 - **Q4: one connection per call** (proposed, §2.4), or joining a call room on a connection already
   open, which needs RM1's per-room join first.
+- **Q5: rate adaptation on encrypted media. Decided (2026-12-12): the sender adapts, and the relay
+  only chooses.** Joe asked whether, since the relay can't re-encode encrypted media for
+  bandwidth, the clients, which "have visibility on their own connectivity to the server and the
+  other clients in the chat/call", can "adjust their own encoding data rates shaped against their
+  connectivity" ("yes, send the rate adaptation question to the spec writer"). They can:
+  - **CR3b, the sender adapts** (after CR3). It sets the Opus bitrate (16 to 48 kbit/s, with Opus
+    FEC on while there is loss) and the camera's size, frame rate and JPEG quality. It works from
+    its own uplink (`link_reports`, the media it has queued, write stalls), from the members'
+    `net.*` in the call room, and from the receivers' reports.
+  - **The receivers' reports.** Each member writes `call.rx.<pid>` = `{loss, late, underruns}`,
+    what it sees of PID's media, at most once a second. The short list of keys a member writes
+    (§2.4) gains it. It is metadata about the call's own quality, which the relay and the other
+    members can read, and that is accepted.
+  - **CR3c, simulcast for the camera.** Two layers, for example 320x240 at 15 fps and 160x120 at
+    7.5. Each is encrypted on its own, under the same sender key, its CTR from the sender's one
+    counter, as for every stream (§4.4), and the relay picks one for each receiver from that
+    receiver's backlog, without decrypting. In a call room this takes the place of `media_rungs`,
+    which re-encodes, and can't with ciphertext. Audio stays one layer and adapts by its bitrate.
+  - **Now:** §4.4's clear fields gain `layer`, in the associated data, so CR3's frame doesn't change
+    when simulcast lands.
+  - **The order:** CR3 (with `layer`, always 0), then CR3b (the sender's adaptation and
+    `call.rx.<pid>`), then CR3c (the second camera layer and the relay's choice). None of it touches
+    CR2.

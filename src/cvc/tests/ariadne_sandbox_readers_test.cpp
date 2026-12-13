@@ -13,11 +13,13 @@
 // process decodes, the shell checks and keeps: each format the sandbox reads lands as it would
 // have landed decoded here; what the shell refuses of a reply is refused by name; a crash in a
 // decoder stops only its process; and the data store sends a mount's requests to its process.
+// SH17d-4a: a mount's pictures too, which the image cache sends to its process.
 
 #include "temp_path.h"
 
 #include <boost/any.hpp>
 #include <chrono>
+#include <cstring>
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/sandbox_buffers.h>
 #include <cvc/ariadne/sandbox_process.h>
@@ -28,6 +30,7 @@
 #include <cvc/geometry/geometry.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
+#include <cvc/image/image_encode.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_codec_registry.h>
 #include <cvc/state/state_volume_codec.h>
@@ -41,6 +44,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <typeinfo>
 #include <vector>
@@ -369,4 +373,151 @@ TEST_F(Readers, TheStoreSendsAMountsRequestsToItsProcess) {
   store->reload(node);
   EXPECT_FALSE(store->wait(node, 60));
   EXPECT_EQ(error(node), "its sandbox process is not running");
+}
+
+// ── SH17d-4a: a mount's pictures, decoded in its process ──
+
+namespace {
+
+// A w x h picture whose every pixel is its own, as PNG.
+std::string png_of(int w, int h) {
+  cvc::image img(w, h);
+  unsigned char *px = img.data();
+  for (int y = 0; y < h; ++y)
+    for (int x = 0; x < w; ++x) {
+      unsigned char *p = px + (static_cast<std::size_t>(y) * w + x) * 4;
+      p[0] = static_cast<unsigned char>(x);
+      p[1] = static_cast<unsigned char>(y);
+      p[2] = static_cast<unsigned char>(x ^ y);
+      p[3] = 255;
+    }
+  return cvc::encode_png(img);
+}
+
+std::shared_ptr<const std::string> shared(const std::string &s) {
+  return std::make_shared<const std::string>(s);
+}
+
+std::string media_file(const std::string &name) {
+  return slurp(fs::path(__FILE__).parent_path().parent_path().parent_path() / "ari" / "tests" /
+               "media" / name);
+}
+
+bool same_pixels(const cvc::image &a, const cvc::image &b) {
+  return a.width() == b.width() && a.height() == b.height() && a.format() == b.format() &&
+         a.type() == b.type() && a.size_bytes() == b.size_bytes() &&
+         std::memcmp(a.data(), b.data(), a.size_bytes()) == 0;
+}
+
+} // namespace
+
+// A still picture and an animation, decoded in the process, come back as the cache decodes them
+// here (media::decode_picture): the same frames, downscaled to the long side asked for, and the
+// same delays.
+TEST_F(Readers, APictureIsDecodedThereAsTheCacheDecodesItHere) {
+  const ca::media::PictureAsk ask{100, cvc::image_decode_limits{}};
+  const std::string gif = media_file("anim.gif");
+  ASSERT_FALSE(gif.empty());
+  for (const std::string &bytes : {png_of(300, 200), gif}) {
+    const ca::media::PictureDecoded want =
+        ca::media::decode_picture(bytes.data(), bytes.size(), ask);
+    ASSERT_TRUE(want.error.empty()) << want.error;
+    const ca::media::PictureDecoded got = route->picture(shared(bytes), ask);
+    ASSERT_TRUE(got.error.empty()) << got.error;
+    ASSERT_EQ(got.frames.size(), want.frames.size());
+    EXPECT_EQ(got.delays_ms, want.delays_ms);
+    for (std::size_t i = 0; i < got.frames.size(); ++i)
+      EXPECT_TRUE(same_pixels(got.frames[i], want.frames[i])) << "frame " << i;
+  }
+  const ca::media::PictureDecoded still = route->picture(shared(png_of(300, 200)), ask);
+  ASSERT_EQ(still.frames.size(), 1u);
+  EXPECT_EQ(still.frames[0].width(), 100);
+  EXPECT_EQ(still.frames[0].height(), 67);
+  EXPECT_GT(ca::media::decode_picture(gif.data(), gif.size(), ask).frames.size(), 1u);
+  EXPECT_EQ(route->stats().pictures, 3u);
+}
+
+// What the shell refuses of a picture is refused by name: bytes no decoder takes (in its own
+// words), bytes past its decoder's cap, a frame past the long side asked for, a malformed header,
+// and a frame past what is left of the memory cap.
+TEST_F(Readers, WhatTheShellRefusesOfAPictureIsRefusedByName) {
+  const ca::media::PictureAsk ask{100, cvc::image_decode_limits{}};
+  const std::string junk = "not a picture at all";
+  const ca::media::PictureDecoded here = ca::media::decode_picture(junk.data(), junk.size(), ask);
+  ASSERT_FALSE(here.error.empty());
+  EXPECT_EQ(route->picture(shared(junk), ask).error, here.error);
+
+  const std::string png = png_of(300, 200);
+  ca::media::PictureAsk capped = ask;
+  capped.decode.max_bytes = 16;
+  EXPECT_EQ(route->picture(shared(png), capped).error,
+            ca::media::decode_picture(png.data(), png.size(), capped).error);
+
+  tamper("big_picture");
+  ca::media::PictureDecoded r = route->picture(shared(png), ask);
+  EXPECT_TRUE(contains(r.error, "4096 x 1") && contains(r.error, "100 px a side")) << r.error;
+  EXPECT_TRUE(r.frames.empty());
+  tamper("magic");
+  r = route->picture(shared(png), ask);
+  EXPECT_EQ(r.error, "not a picture (its magic)");
+  EXPECT_TRUE(r.frames.empty());
+  tamper("");
+
+  route->set_room(1000);
+  r = route->picture(shared(png), ask);
+  EXPECT_TRUE(contains(r.error, "1000")) << r.error;
+  route->set_room(~std::uint64_t{0});
+  EXPECT_TRUE(route->picture(shared(png), ask).error.empty());
+  EXPECT_EQ(route->stats().pictures, 1u);
+}
+
+// The image cache sends the pictures of a mount's scope to its process: decoded there, fitted here
+// to the same raster as here, kept apart from the same picture shown elsewhere, and counted for the
+// mount. With its process gone, its picture fails saying so.
+TEST_F(Readers, TheCacheSendsAMountsPicturesToItsProcess) {
+  const std::string png = png_of(300, 200);
+  ca::media::ImageCache cache(shell);
+  cache.set_fetcher([png](const std::string &, const std::string &, ca::media::FetchDone done) {
+    ca::media::FetchResult r;
+    r.ok = true;
+    r.bytes = png;
+    done(std::move(r));
+  });
+  cache.set_decode_route("apps.x", ca::SandboxDecodeRoute::picture_route_of(route));
+  const auto settled = [&](const ca::media::ImageRequest &rq) {
+    ca::media::ImageView v;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    while (std::chrono::steady_clock::now() < end) {
+      cache.pump();
+      v = cache.image(rq);
+      if (v.status != ca::media::Status::Loading)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return v;
+  };
+  ca::media::ImageRequest rq;
+  rq.uri = "test://p.png";
+  rq.w = 64;
+  rq.scope = "apps.x.inner";
+  ca::media::ImageRequest elsewhere = rq;
+  elsewhere.scope = "apps.y";
+  const ca::media::ImageView there = settled(rq);
+  ASSERT_EQ(there.status, ca::media::Status::Ready) << there.error;
+  const ca::media::ImageView home = settled(elsewhere);
+  ASSERT_EQ(home.status, ca::media::Status::Ready) << home.error;
+  EXPECT_NE(there.name, home.name) << "kept apart";
+  EXPECT_TRUE(same_pixels(there.image, home.image));
+  EXPECT_EQ(route->stats().pictures, 1u);
+  EXPECT_EQ(cache.stats().routed_decodes, 1);
+  EXPECT_EQ(cache.stats().decodes, 2);
+  EXPECT_GE(cache.routed_bytes("apps.x"), there.image.size_bytes() + 300u * 200 * 4);
+  EXPECT_EQ(cache.routed_bytes("apps.y"), 0u);
+
+  route->set_process(nullptr);
+  ca::media::ImageRequest other = rq;
+  other.uri = "test://q.png";
+  const ca::media::ImageView gone = settled(other);
+  EXPECT_EQ(gone.status, ca::media::Status::Failed);
+  EXPECT_EQ(gone.error, "its sandbox process is not running");
 }
