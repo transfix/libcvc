@@ -100,6 +100,12 @@ struct ImageRequest {
   // and never shared with a widget's fetch of the same URI. As any other where the host's policy
   // keeps the user's links to its allowlist, or the network is off.
   bool user_link = false;
+  // SH17d-4b (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6) a picture another document names, shown
+  // before that document runs anywhere (an application's meta.icons in the Launcher and the Apps
+  // menu): decoded by the cache's apart route (ImageCache::set_apart_route) when it has one, never
+  // here, and kept apart from the same picture decoded here. Fetched as `scope`'s principal, as
+  // any other. A scope's route (set_decode_route) still comes first; with neither, decoded here.
+  bool decode_apart = false;
 };
 
 // An animated picture's frames, fitted to the widget's box like ImageView::image (its first).
@@ -299,6 +305,10 @@ public:
   // What the cache holds of the pictures `scope`'s route decoded (decoded pictures and fitted
   // rasters), in bytes: what its mount's memory counts.
   std::size_t routed_bytes(const std::string &scope) const;
+  // SH17d-4b the pictures asked for with ImageRequest::decode_apart, decoded by `route` (the
+  // shell's decode-only sandbox process, sandbox_readers.h SandboxDecodeOnly), never here, unless
+  // their scope has a route of its own. Null: decoded here again.
+  void set_apart_route(PictureRoute route);
 
   // The names whose rasters the cache dropped since the last call, so the caller unpublishes them
   // (Backend::drop_image).

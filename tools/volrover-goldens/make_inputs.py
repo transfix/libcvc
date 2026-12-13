@@ -9,7 +9,8 @@ inputs/skeleton/<case>.pts (a point a line) and <case>.json; each PocketTunnel c
 inputs/pockettunnel/<case>.pts and <case>.json; each SecondaryStructures case is
 inputs/secondary/<case>.pts and <case>.json; each TightCocone case is
 inputs/tightcocone/<case>.json, with its own <case>.pts where it does not run on another
-library's. Pure Python, no numpy.
+library's; each HLevelSet case is inputs/hls/<case>.json, with its own <case>.pts where it does
+not run on another library's. Pure Python, no numpy.
 
     python3 tools/volrover-goldens/make_inputs.py                  # every library
     python3 tools/volrover-goldens/make_inputs.py --only skeleton  # one library
@@ -19,6 +20,7 @@ library's. Pure Python, no numpy.
     python3 tools/volrover-goldens/make_inputs.py --only segmed    # SegMed's cases
     python3 tools/volrover-goldens/make_inputs.py --only tiler     # ContourTiler's series
     python3 tools/volrover-goldens/make_inputs.py --only secondary # SecondaryStructures' cases
+    python3 tools/volrover-goldens/make_inputs.py --only hls       # HLevelSet's cases
 """
 
 import json
@@ -716,12 +718,73 @@ def write_tightcocone_inputs():
         print("wrote", name, n, "points")
 
 
+# ---- HLevelSet: point clouds for the points method (cvc::hls_surface) ----
+# Each case is inputs/hls/<case>.json: the points ("input", another library's committed .pts,
+# relative to inputs/; or inputs/hls/<case>.pts, which this script writes), the scheme and its
+# parameters (cvc::hls_surface_params' names). The legacy runs with volrover_quirks' bounds (it has
+# no other), so the port's A/B sets it.
+
+def ellipsoid(c, radii, h, rnd):
+    """sphere_points' unit sphere, spacing about h, stretched by `radii` and moved to `c`."""
+    return [(c[0] + radii[0] * x, c[1] + radii[1] * y, c[2] + radii[2] * z)
+            for (x, y, z) in sphere_points((0.0, 0.0, 0.0), 1.0, h, rnd)]
+
+
+HLS_CASES = {
+    # A sphere: equal extents, so equal dims, where the legacy prefilter's bounds are right.
+    "sphere": {"points": lambda: sphere_points((0.5, -0.25, 0.75), 8.0, 0.8, lcg(41)),
+               "parameters": {"scheme": "dialog", "iterations": 2, "edge_length": 0.8,
+                              "max_dim": 40}},
+    # An ellipsoid with radii 8, 6 and 4: three sizes, where the prefilter's bounds drop and add
+    # taps. (The skeleton's torus is too flat for the dialog's padding: its box would be negative.)
+    "ellipsoid": {"points": lambda: ellipsoid((-1.0, 0.5, 2.0), (8.0, 6.0, 4.0), 0.1, lcg(43)),
+                  "parameters": {"scheme": "dialog", "iterations": 1, "edge_length": 0.6,
+                                 "max_dim": 48}},
+    # PDB 1GRL's surface (PocketTunnel's input), as VolumeRover2's dialog would run on it.
+    "1grl": {"input": "pockettunnel/1grl.pts",
+             "parameters": {"scheme": "dialog", "iterations": 1, "edge_length": 1.5,
+                            "max_dim": 40}},
+    # The torus on MMHLS's scheme, its box and dims given: four steps, re-initialised at the first
+    # and the fourth, then the extra flow step.
+    "torus_md": {"input": "skeleton/torus.pts",
+                 "parameters": {"scheme": "multi_domain", "iterations": 4, "edge_length": 0.5,
+                                "box": [-6.0, -6.0, -2.4, 6.0, 6.0, 2.4], "dims": [31, 31, 13]}},
+}
+
+
+def write_hls_inputs():
+    out_dir = os.path.join(HERE, "inputs", "hls")
+    os.makedirs(out_dir, exist_ok=True)
+    for name, c in HLS_CASES.items():
+        if "points" in c:
+            pts = [tuple(f32(v) for v in p) for p in c["points"]()]
+            with open(os.path.join(out_dir, name + ".pts"), "w", newline="\n") as f:
+                for p in pts:
+                    f.write("%.17g %.17g %.17g\n" % p)
+            source, n = "hls/%s.pts" % name, len(pts)
+        else:
+            source = c["input"]
+            with open(os.path.join(HERE, "inputs", source)) as f:
+                n = sum(1 for line in f if line.strip())
+        meta = {
+            "library": "HLevelSet",
+            "input": source,
+            "points": n,
+            "parameters": c["parameters"],
+            "made_by": "tools/volrover-goldens/make_inputs.py",
+        }
+        with open(os.path.join(out_dir, name + ".json"), "w", newline="\n") as f:
+            json.dump(meta, f, indent=2)
+            f.write("\n")
+        print("wrote", name, n, "points")
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--only",
                     choices=["genseg", "segmed", "skeleton", "secondary", "tiler",
-                             "pockettunnel", "tightcocone"],
+                             "pockettunnel", "tightcocone", "hls"],
                     help="write only one library's inputs (the others stay as committed)")
     ap.add_argument("--case", action="append",
                     help="write only this GenSeg case (repeatable; the others stay as committed)")
@@ -738,7 +801,10 @@ def main():
         write_secondary_inputs()
     if args.only in (None, "tightcocone"):
         write_tightcocone_inputs()
-    if args.only in ("skeleton", "segmed", "secondary", "tiler", "pockettunnel", "tightcocone"):
+    if args.only in (None, "hls"):
+        write_hls_inputs()
+    if args.only in ("skeleton", "segmed", "secondary", "tiler", "pockettunnel", "tightcocone",
+                     "hls"):
         return
     out_dir = os.path.join(HERE, "inputs", "genseg")
     os.makedirs(out_dir, exist_ok=True)

@@ -1,6 +1,6 @@
 # mol/INDEX.ari — the molecule collection of the Ariadne component library (docs/ARIADNE.md §6.5):
-# arimol's windows (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §6), starting with the molecule
-# view. TexMol's later phases add their windows here (surfaces, pockets, characteristics, docking).
+# arimol's windows (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §6): the molecule view and the
+# molecular surface. TexMol's later phases add theirs here (pockets, characteristics, docking).
 #
 # Import a component by its path in the collection and include its unit:
 #
@@ -27,3 +27,11 @@ catalog:
     args: { node: molecule, title: Molecule, id: molecule_view, pick: molecule_pick }   # defaults
     note: "never loads a file: the document loads the molecule as app data (data: entries decode .pdb, .ent, .pqr and .xyzr as: molecule)"
     demos: [molecule_view.ari]
+  - component: surface
+    file: surface.ari
+    unit: surface
+    nodes: []
+    binds: "<prefix>.{job}.* (busy, stoppable, status, progress, phase, pid, result, field, stage, ses.*, blur.*, params.*, info.*) and the dataset data.{result}'s outputs surface and field"
+    for: "a molecule's surface (TexMol's, T1 part 2): the field of a molecule the app holds (data.{source}.{item}), its solvent-excluded surface's (mol.ses) or a Gaussian blur (mol.blur), then its isosurface (mol.surface) with the area and the enclosed volume, run as two -start jobs beside the frame, with PP1's parameter panels, Run, Stop and Defaults"
+    args: { source: molecule, item: molecule, result: molecule, job: mol_surface, title: Molecular surface, id: mol_surface }   # defaults
+    note: "no node: call (mol-surface-step JOB RESULT) from on_tick, which starts the surface once the field is done and puts it in the dataset RESULT as its outputs `surface` (the mesh) and `field` (data-put), beside the molecule by default, where a scene node draws it (source: { data: mol, item: surface }); never loads a file"

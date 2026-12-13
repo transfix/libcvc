@@ -43,6 +43,7 @@
 #include <cvc/ph/se2_train.h>
 #include <cvc/physics/scrub_plant.h>
 #include <cvc/state/state.h>
+#include <cvc/volume/hls_surface.h>
 #include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
@@ -3028,6 +3029,74 @@ TEST_F(CvcCliTest, MolInfo) {
   EXPECT_NE(std::string::npos, missing.output.find("can't open")) << missing.output;
 }
 
+// The same three alanines and helix in PDBx/mmCIF.
+static void write_tripeptide_cif(const std::string &file) {
+  std::ofstream f(file);
+  f << "data_9MOL\n_entry.id 9MOL\n"
+       "loop_\n_struct_conf.conf_type_id\n_struct_conf.id\n_struct_conf.pdbx_PDB_helix_id\n"
+       "_struct_conf.beg_auth_asym_id\n_struct_conf.beg_auth_seq_id\n"
+       "_struct_conf.end_auth_asym_id\n_struct_conf.end_auth_seq_id\n"
+       "_struct_conf.pdbx_PDB_helix_class\n"
+       "HELX_P HELX_P1 1 A 1 A 2 1\n"
+       "loop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n"
+       "_atom_site.label_atom_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n"
+       "_atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+       "_atom_site.occupancy\n_atom_site.B_iso_or_equiv\n_atom_site.auth_seq_id\n"
+       "_atom_site.auth_comp_id\n_atom_site.auth_asym_id\n_atom_site.auth_atom_id\n"
+       "_atom_site.pdbx_PDB_model_num\n";
+  const double x0[3] = {0.0, 3.8, 7.6};
+  int serial = 1;
+  char b[160];
+  for (int r = 0; r < 3; ++r) {
+    const struct {
+      const char *name, *el;
+      double dx, dy;
+    } atoms[] = {
+        {"N", "N", -1.0, 0.8}, {"CA", "C", 0.0, 0.0}, {"C", "C", 1.2, 0.6}, {"O", "O", 1.4, 1.8}};
+    for (const auto &a : atoms) {
+      std::snprintf(b, sizeof b, "ATOM %d %s %s ALA A %d %.3f %.3f %.3f 1.00 10.00 %d ALA A %s 1",
+                    serial++, a.el, a.name, r + 1, x0[r] + a.dx, a.dy, 0.0, r + 1, a.name);
+      f << b << "\n";
+    }
+  }
+}
+
+// An mmCIF file reads as its PDB file does: mol-info prints the same, tree and torsions too, and
+// mol-convert writes it in the formats it writes.
+TEST_F(CvcCliTest, MolInfoReadsMmcif) {
+  const std::string pdb = path("pep.pdb"), cif = path("pep.cif");
+  write_tripeptide(pdb);
+  write_tripeptide_cif(cif);
+  auto a = cvc("mol-info \"" + pdb + "\" --tree --torsions");
+  auto b = cvc("mol-info \"" + cif + "\" --tree --torsions");
+  ASSERT_EQ(0, a.exit_code) << a.output;
+  ASSERT_EQ(0, b.exit_code) << b.output;
+  EXPECT_EQ(a.output, b.output);
+  EXPECT_NE(std::string::npos, b.output.find("atoms:      12 (0 hetero)")) << b.output;
+  EXPECT_NE(std::string::npos, b.output.find("1 helices")) << b.output;
+  const std::string out = path("pep_from_cif.pdb");
+  auto c = cvc("mol-convert \"" + cif + "\" \"" + out + "\"");
+  ASSERT_EQ(0, c.exit_code) << c.output;
+  EXPECT_NE(std::string::npos, c.output.find("Wrote 12 atoms")) << c.output;
+  EXPECT_EQ(cvc("mol-info \"" + out + "\" --tree --torsions").output, a.output);
+  auto help = cvc("mol-info --help");
+  EXPECT_NE(std::string::npos, help.output.find("mmCIF")) << help.output;
+  auto bad = cvc("mol-convert \"" + pdb + "\" \"" + path("x.cif") + "\"");
+  EXPECT_NE(0, bad.exit_code); // read only
+  EXPECT_NE(std::string::npos, bad.output.find("no writer")) << bad.output;
+  // A chain's whole name, where mmCIF's is longer than a PDB file's one character.
+  const std::string longer = path("long.cif");
+  std::ofstream(longer) << "data_L\nloop_\n_atom_site.auth_atom_id\n_atom_site.auth_comp_id\n"
+                           "_atom_site.auth_asym_id\n_atom_site.auth_seq_id\n_atom_site.Cartn_x\n"
+                           "_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+                           "CA ALA AA 1 0 0 0\nCA ALA AB 1 3.8 0 0\nCA ALA B 2 7.6 0 0\n";
+  auto l = cvc("mol-info \"" + longer + "\" --torsions");
+  ASSERT_EQ(0, l.exit_code) << l.output;
+  EXPECT_NE(std::string::npos, l.output.find("chains:     AA AB B\n")) << l.output;
+  EXPECT_NE(std::string::npos, l.output.find("residues:   3\n")) << l.output;
+  EXPECT_NE(std::string::npos, l.output.find("\nAB 1 ALA ")) << l.output;
+}
+
 TEST_F(CvcCliTest, MolConvertReadsBack) {
   const std::string in = path("pep.pdb");
   write_tripeptide(in);
@@ -3249,6 +3318,91 @@ TEST_F(CvcCliTest, CoconeOfAPlaneFails) {
   auto bad = cvc("cocone \"" + in + "\" -o \"" + path("p.off") + "\" --cocone-phi 5");
   EXPECT_NE(0, bad.exit_code);
   EXPECT_NE(std::string::npos, bad.output.find("cocone_phi")) << bad.output;
+}
+
+// ===========================================================================
+// cvc hls (the HLevelSet port, V4)
+// ===========================================================================
+
+// A jittered Fibonacci sample of a sphere of radius 5, as an OFF file of points (no faces).
+static void write_sphere_points_off(const std::string &file, int n = 500) {
+  const double golden = 3.14159265358979323846 * (3.0 - std::sqrt(5.0));
+  std::ofstream f(file);
+  f << "OFF\n" << n << " 0 0\n";
+  f.precision(17);
+  for (int i = 0; i < n; ++i) {
+    const double z = 1.0 - 2.0 * (i + 0.5) / n, w = std::sqrt(1.0 - z * z);
+    const double ph = i * golden, j = 0.01 * std::sin(7.0 * i);
+    f << 5 * (w * std::cos(ph) + j) << " " << 5 * (w * std::sin(ph) - j) << " " << 5 * (z + j)
+      << "\n";
+  }
+}
+
+TEST_F(CvcCliTest, HlsHelp) {
+  auto r = cvc("hls --help");
+  EXPECT_EQ(0, r.exit_code);
+  EXPECT_NE(std::string::npos, r.output.find("--edge-length"));
+  EXPECT_NE(std::string::npos, r.output.find("--max-dim"));
+  EXPECT_NE(std::string::npos, r.output.find("--weight"));
+  EXPECT_NE(std::string::npos, r.output.find("--source"));
+}
+
+TEST_F(CvcCliTest, HlsOfASphereOfPoints) {
+  const std::string in = path("sphere.off"), out = path("sphere_hls.rawiv");
+  write_sphere_points_off(in);
+  auto r = cvc("hls \"" + in + "\" \"" + out + "\" --max-dim 24 --edge-length 0.8");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("level-set field of 500 points (1 iterations)"))
+      << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("its surface is at isovalue ")) << r.output;
+  // The field reads back: the one-shot's, on the same points, value for value.
+  cvc::app app;
+  const cvc::volume v(app, out);
+  cvc::geometry g(app, in);
+  cvc::hls_surface_params p;
+  p.max_dim = 24;
+  p.edge_length = 0.8;
+  const cvc::hls_surface_result want = cvc::hls_surface(app, g, p);
+  ASSERT_EQ(v.XDim(), want.field.XDim());
+  ASSERT_EQ(v.YDim(), want.field.YDim());
+  ASSERT_EQ(v.ZDim(), want.field.ZDim());
+  ASSERT_EQ(v.voxelType(), cvc::Float);
+  const auto *got = reinterpret_cast<const float *>(*v);
+  const auto *exp = reinterpret_cast<const float *>(*want.field);
+  std::size_t differ = 0;
+  for (std::size_t i = 0, n = std::size_t(v.XDim()) * v.YDim() * v.ZDim(); i < n; ++i)
+    differ += got[i] != exp[i];
+  EXPECT_EQ(differ, 0u);
+}
+
+TEST_F(CvcCliTest, HlsOfAMoleculesAtoms) {
+  const std::string in = path("pep.pdb");
+  write_tripeptide(in);
+  auto r = cvc("hls \"" + in + "\" \"" + path("pep_hls.rawiv") + "\" --dim 16 --iterations 1");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("16x16x16 level-set field of 12 atoms")) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("isovalue -1.4")) << r.output;
+  auto bad = cvc("hls \"" + in + "\" \"" + path("b.rawiv") + "\" --source nope");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("--source is auto, points or atoms")) << bad.output;
+}
+
+TEST_F(CvcCliTest, HlsBadInputFails) {
+  const std::string in = path("sphere.off");
+  write_sphere_points_off(in);
+  auto bad = cvc("hls \"" + in + "\" \"" + path("b.rawiv") + "\" --max-dim 5");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("max_dim")) << bad.output;
+  const std::string flat = path("ring.off");
+  {
+    std::ofstream f(flat);
+    f << "OFF\n40 0 0\n";
+    for (int i = 0; i < 40; ++i)
+      f << std::cos(i * 0.157) << " " << std::sin(i * 0.157) << " 0\n";
+  }
+  auto thin = cvc("hls \"" + flat + "\" \"" + path("t.rawiv") + "\"");
+  EXPECT_NE(0, thin.exit_code);
+  EXPECT_NE(std::string::npos, thin.output.find("the points")) << thin.output;
 }
 
 // ===========================================================================
@@ -3789,4 +3943,57 @@ TEST_F(CvcCliTest, NavScrubDeploysEveryCheckpointAndCachesIt) {
   auto none = cvc("nav scrub \"" + path("none.jsonl") + "\"");
   EXPECT_EQ(2, none.exit_code) << none.output;
   EXPECT_NE(std::string::npos, none.output.find("names no checkpoint")) << none.output;
+}
+
+// libcvc's own families by name (docs/roadmap/NAV_RUN_COLLECTIONS.md section 6.1): `terrain
+// families` lists them, and cvc:<name> is taken wherever a family file is.
+TEST_F(CvcCliTest, TerrainFamiliesByName) {
+  const std::string town = "49b137652a68cbf7d07ad1b714625fd3800c2f0066838176a330969f72d1163f";
+  auto list = cvc("terrain families");
+  ASSERT_EQ(0, list.exit_code) << list.output;
+  for (const char *name : {"city", "dense800", "lakes", "open", "shore", "town ", "town800"})
+    EXPECT_NE(std::string::npos, list.output.find(name)) << name << "\n" << list.output;
+  EXPECT_NE(std::string::npos, list.output.find("town      " + town)) << list.output;
+  EXPECT_NE(std::string::npos, list.output.find("amp_m 15..35 step 5, buildings 80..160"))
+      << list.output;
+  auto json = cvc("terrain families --json");
+  ASSERT_EQ(0, json.exit_code) << json.output;
+  const std::size_t town_line = json.output.find("\"name\":\"town\"");
+  ASSERT_NE(std::string::npos, town_line) << json.output;
+  const std::size_t line_start = json.output.rfind('\n', town_line);
+  EXPECT_NE(std::string::npos, json.output.find("\"id\":\"" + town + "\"",
+                                                line_start == std::string::npos ? 0 : line_start))
+      << json.output;
+  auto file = cvc("terrain families town");
+  ASSERT_EQ(0, file.exit_code) << file.output;
+  EXPECT_EQ(0u, file.output.find("{\"format\": \"cvc.world_family/1\",")) << file.output;
+
+  auto id = cvc("terrain family cvc:town --id");
+  ASSERT_EQ(0, id.exit_code) << id.output;
+  EXPECT_EQ(town + "\n", id.output);
+  auto members = cvc("terrain family cvc:town --range 10000..10001");
+  ASSERT_EQ(0, members.exit_code) << members.output;
+  EXPECT_EQ(0u, members.output.find(
+                    "10000 3b6aa1410962013f1bdf761f5977a8a499403861a88c1dad1e7530e3d057633d\n"))
+      << members.output;
+  auto none = cvc("terrain family cvc:nowhere --id");
+  EXPECT_NE(0, none.exit_code);
+  EXPECT_NE(std::string::npos, none.output.find("ships no family named 'nowhere'")) << none.output;
+
+  // A split of a shipped family lists its ranges with no family file; --family takes a name.
+  {
+    std::ofstream(path("town.split.json"))
+        << "{\"format\": \"cvc.world_split/1\", \"family\": \"" << town
+        << "\", \"roles\": {\"train\": [[1, 9999]], \"validation\": [[10000, 10099]]}}";
+  }
+  auto split = cvc("terrain split \"" + path("town.split.json") + "\"");
+  ASSERT_EQ(0, split.exit_code) << split.output;
+  EXPECT_NE(std::string::npos, split.output.find(town + " (cvc:town) (checked)")) << split.output;
+  auto role = cvc("terrain split \"" + path("town.split.json") + "\" --role validation");
+  ASSERT_EQ(0, role.exit_code) << role.output;
+  EXPECT_EQ(0u,
+            role.output.find("3b6aa1410962013f1bdf761f5977a8a499403861a88c1dad1e7530e3d057633d"))
+      << role.output;
+  auto other = cvc("terrain split \"" + path("town.split.json") + "\" --family cvc:town800");
+  EXPECT_NE(0, other.exit_code) << "another family's split";
 }

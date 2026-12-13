@@ -31,6 +31,7 @@ set(CVC_PORT_TESTS
   contour_stack_test
   point_classes_test
   molecule_test
+  mmcif_test
   molecule_view_test
   molecule_groups_test
   molecule_intrinsics_test
@@ -46,6 +47,8 @@ set(CVC_PORT_TESTS
   segmentation_test
   segmentation_intrinsics_test
   gradient_vector_diffusion_test
+  hls_surface_test
+  hls_surface_intrinsics_test
   critical_points_test
   seed_generators_test
   volume_slice_test
@@ -127,6 +130,15 @@ target_compile_definitions(super_secondary_test PRIVATE
 target_compile_definitions(super_secondary_intrinsics_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 
+# hls_surface_test compares the HLevelSet port with the legacy library's goldens the same way: the
+# points method with volrover's (tools/volrover-goldens), the atoms method with TexMol's
+# (tools/texmol-goldens), on 1GRL from examples/data/molecules.
+target_compile_definitions(hls_surface_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+# hls_surface_intrinsics_test reads 1GRL and loads the hls_surface component from the source tree.
+target_compile_definitions(hls_surface_intrinsics_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+
 # segmentation_test compares the GenSeg port with the legacy library's goldens the same way, and
 # critical_points_test the paper mode with SegMed's.
 target_compile_definitions(segmentation_test PRIVATE
@@ -143,6 +155,9 @@ target_compile_definitions(tiler_test PRIVATE
 
 # molecule_test reads PDB entry 1GRL from the source tree (examples/data/molecules).
 target_compile_definitions(molecule_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+# mmcif_test reads PDB entries in both formats from the source tree (tests/data/mmcif).
+target_compile_definitions(mmcif_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 target_compile_definitions(molecule_intrinsics_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")

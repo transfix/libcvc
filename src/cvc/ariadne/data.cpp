@@ -370,18 +370,28 @@ void decode_contours(DataDecode &d) {
   d.out("contours").data(boost::any(std::shared_ptr<const cvc::contour_stack>(std::move(stack))));
 }
 
-// A molecule (cvc/mol/molecule.h), at `molecule`: a .pdb, .ent, .pqr or .xyzr file read from its
-// bytes, any other through the app's molecule handlers (molecule_handlers), with the readers'
-// defaults (the first model, hetero atoms, water and hydrogens all kept). Its value is the atom
-// count.
+// The molecule formats read from a file's bytes, and decoded `as: molecule` by default.
+bool is_molecule_extension(const std::string &ext) {
+  for (const char *e : {".pdb", ".ent", ".pdb1", ".cif", ".mmcif", ".pqr", ".xyzr"})
+    if (ext == e)
+      return true;
+  return false;
+}
+
+// A molecule (cvc/mol/molecule.h), at `molecule`: a .pdb, .ent, .pdb1, .cif, .mmcif, .pqr or .xyzr
+// file read from its bytes, any other through the app's molecule handlers (molecule_handlers), with
+// the readers' defaults (the first model, hetero atoms, water and hydrogens all kept). Its value is
+// the atom count.
 void decode_molecule(DataDecode &d) {
   const auto &f = only_file(d);
   const std::string ext = extension(f.path);
   cvc::mol::molecule m;
-  if (ext == ".pdb" || ext == ".ent" || ext == ".pdb1" || ext == ".pqr" || ext == ".xyzr") {
+  if (is_molecule_extension(ext)) {
     std::istringstream in(*f.bytes);
     if (ext == ".pqr")
       m = cvc::mol::read_pqr(in, {}, f.path);
+    else if (ext == ".cif" || ext == ".mmcif")
+      m = cvc::mol::read_mmcif(in, {}, f.path);
     else if (ext == ".xyzr")
       m = cvc::mol::read_xyzr(in, f.path);
     else
@@ -611,7 +621,7 @@ std::string default_decoder(bool many, const std::string &name) {
       return "volume";
   if (ext == ".vgr")
     return "point_classes";
-  if (ext == ".pdb" || ext == ".ent" || ext == ".pdb1" || ext == ".pqr" || ext == ".xyzr")
+  if (is_molecule_extension(ext))
     return "molecule";
   if (ext == ".ser" || ext == ".contour" || ext == ".cvcc")
     return "contours";

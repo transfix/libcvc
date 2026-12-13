@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <boost/any.hpp>
+#include <chrono>
 #include <cvc/ariadne/sandbox.h> // kSandboxStateNodes
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_readers.h>
@@ -584,6 +585,127 @@ SandboxDecodeRoute::picture_route_of(const std::shared_ptr<SandboxDecodeRoute> &
     return r->picture(std::move(bytes), ask);
   };
 }
+
+// ── The shell's decode-only process (SH17d-4b) ──
+
+struct SandboxDecodeOnly::Impl {
+  using clock = std::chrono::steady_clock;
+  static SandboxOptions decode_only(SandboxOptions o) {
+    o.extra_args.emplace_back("--decode");
+    o.max_processes = 2; // one closing, and the next starting
+    return o;
+  }
+  Impl(SandboxOptions o, double idle) : launcher(decode_only(std::move(o))), idle(idle) {}
+
+  SandboxLauncher launcher;
+  const double idle;
+  const std::shared_ptr<SandboxDecodeRoute> route = std::make_shared<SandboxDecodeRoute>();
+  mutable std::mutex mu;
+  std::shared_ptr<SandboxProcess> process;
+  int started = 0;
+  int busy = 0;           // pictures in progress
+  clock::time_point last; // the last picture asked for, or ended
+};
+
+SandboxDecodeOnly::SandboxDecodeOnly(SandboxOptions options, double idle_seconds)
+    : m_(std::make_shared<Impl>(std::move(options), idle_seconds)) {}
+
+SandboxDecodeOnly::~SandboxDecodeOnly() {
+  m_->route->set_process(nullptr); // its launcher, going with it, closes its process
+}
+
+media::PictureDecoded SandboxDecodeOnly::picture(std::shared_ptr<const std::string> bytes,
+                                                 const media::PictureAsk &ask) {
+  const std::shared_ptr<Impl> m = m_;
+  std::shared_ptr<SandboxProcess> p;
+  std::string why;
+  {
+    std::lock_guard<std::mutex> l(m->mu);
+    if (m->process && m->process->state() == SandboxState::stopped) {
+      m->process.reset(); // stopped on its own: another is started
+      m->route->set_process(nullptr);
+    }
+    if (!m->process) {
+      m->process = m->launcher.start(kSandboxDecodeOnlyApp, &why);
+      if (m->process) {
+        ++m->started;
+        m->route->set_process(m->process);
+      }
+    }
+    p = m->process;
+    ++m->busy;
+    m->last = Impl::clock::now();
+  }
+  struct Done {
+    Impl &m;
+    ~Done() {
+      std::lock_guard<std::mutex> l(m.mu);
+      --m.busy;
+      m.last = Impl::clock::now();
+    }
+  } done{*m};
+  media::PictureDecoded out;
+  if (!p) {
+    out.error = "the decode-only process did not start (" + why + ")";
+    return out;
+  }
+  // Until its Hello: the launcher stops one that sends none within its time.
+  p->wait(SandboxState::running, m->launcher.options().hello_timeout + 1.0);
+  if (p->state() != SandboxState::running) {
+    out.error = "the decode-only process stopped (" +
+                (p->reason().empty() ? std::string("it never answered") : p->reason()) + ")";
+    return out;
+  }
+  const std::vector<std::string> caps = p->hello().capabilities;
+  if (std::find(caps.begin(), caps.end(), kSandboxDecodeOnlyCapability) == caps.end()) {
+    p->close();
+    out.error = "ari-sandbox did not start decode-only (its Hello names no decode-only)";
+    return out;
+  }
+  return m->route->picture(std::move(bytes), ask);
+}
+
+media::PictureRoute
+SandboxDecodeOnly::picture_route_of(const std::shared_ptr<SandboxDecodeOnly> &d) {
+  return [w = std::weak_ptr<SandboxDecodeOnly>(d)](std::shared_ptr<const std::string> bytes,
+                                                   const media::PictureAsk &ask) {
+    const std::shared_ptr<SandboxDecodeOnly> r = w.lock();
+    if (!r) {
+      media::PictureDecoded none;
+      none.error = "the decode-only process is closed";
+      return none;
+    }
+    return r->picture(std::move(bytes), ask);
+  };
+}
+
+void SandboxDecodeOnly::close_idle() {
+  std::shared_ptr<SandboxProcess> p;
+  {
+    std::lock_guard<std::mutex> l(m_->mu);
+    if (!m_->process || m_->busy > 0)
+      return;
+    const bool gone = m_->process->state() == SandboxState::stopped;
+    const double quiet = std::chrono::duration<double>(Impl::clock::now() - m_->last).count();
+    if (!gone && quiet < m_->idle)
+      return;
+    p = std::move(m_->process);
+    m_->route->set_process(nullptr);
+  }
+  p->close();
+}
+
+std::shared_ptr<SandboxProcess> SandboxDecodeOnly::process() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return m_->process;
+}
+
+int SandboxDecodeOnly::started() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return m_->started;
+}
+
+SandboxDecodeStats SandboxDecodeOnly::stats() const { return m_->route->stats(); }
 
 // ── The sandbox process's end ──
 
