@@ -36,7 +36,10 @@ So the relay keeps the history, and a client's request never enters the shared t
   own participant path. The relay now honours `ttl_hops == 0` (as `state_message.h` defined it, "do
   not forward across peers"): it takes the message itself and neither forwards nor bridges it. The
   room's write gate refuses a chat message with any other `ttl_hops`, so a client cannot have its
-  request fanned out.
+  request fanned out. The relay takes a post only from a present participant, so a client sends
+  its own pending writes before a request (`send_chat_request`): a post made right after a
+  `room-join` reaches the relay behind the join's presence. A host otherwise sends those writes on
+  its next frame, and the relay could take the post first and refuse it.
 - **The relay to one client:** a targeted push (`push_snapshot_to_holder`, a variant of
   `push_snapshot_to`). It writes only to the connection that holds the pid under bound writes, so
   a second connection that claims a live participant's pid gets nothing. Pushed entries land in

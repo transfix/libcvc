@@ -116,6 +116,11 @@ cvc::state_message make_chat_post(const std::string &room, const std::string &pi
                                   const std::string &text);
 cvc::state_message make_chat_page(const std::string &room, const std::string &pid,
                                   const std::string &channel, std::uint64_t before);
+// Send request M through SHARD behind this host's own writes that its transport has not sent yet
+// (state_transport::pump_shard; a host's frame sends them otherwise). The relay takes a request
+// only from a present participant, and a connection's frames arrive in order, so a post made
+// right after a (room-join) finds its poster present. False when SHARD has no transport.
+bool send_chat_request(cvc::state_cluster_shard *shard, const cvc::state_message &m);
 
 // Clean a post's text as the relay does: carriage returns and every control character except
 // newline and tab dropped, trailing whitespace trimmed. False, with the reason in WHY, when what

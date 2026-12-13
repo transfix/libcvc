@@ -143,11 +143,7 @@ struct room_handle {
       if (!link.expired())
         send = [w = link](const cvc::state_message &m) {
           const std::shared_ptr<relay_session> s = w.lock();
-          cvc::state_cluster_shard *shard = s ? s->shard() : nullptr;
-          if (!shard || !shard->transport())
-            return false;
-          shard->send_message(m);
-          return true;
+          return send_chat_request(s ? s->shard() : nullptr, m);
         };
       chat = std::make_unique<room_chat_client>(app, room_id, self_pid, std::move(send));
     }
