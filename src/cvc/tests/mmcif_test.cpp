@@ -18,14 +18,16 @@
 //     every filter;
 //   - the author's names and numbers, else the label's; label_asym_id; hetero atoms without
 //     group_PDB; one model reading as none; an atom given as items outside a loop;
-//   - chains longer than one character: their whole names, and stand-ins no other chain uses (the
-//     secondary structures' too), shared past the 90 there are;
+//   - chains longer than one character: their whole names (the secondary structures' too), every
+//     chain kept apart past the 90 characters a PDB file's chain column has; write_pdb's stand-ins
+//     for them while they last, and its refusal past that; write_pqr's whole names;
 //   - the A/B: PDB entries 1GRL (chain A), 1BNA, 1EJG and 3PTB in both formats, read the same by
 //     both readers (src/cvc/tests/data/mmcif); and 9DYZ, which the archive has only as mmCIF;
 //   - read_molecule by extension (.cif, .mmcif) through the app's handlers.
 
 #include "temp_path.h"
 
+#include <algorithm>
 #include <cvc/core/app.h>
 #include <cvc/mol/cif.h>
 #include <cvc/mol/groups.h>
@@ -34,6 +36,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -425,6 +428,37 @@ mol::molecule cif(const std::string &text, const mol::molecule_read_params &p = 
   return mol::read_mmcif(in, p, "test.cif");
 }
 
+// An entry of `chains` chains named C0, C1, ..., as a large entry's author chains run past one
+// character: each one alanine's N, CA and C at residue 1, 10 Å from the chain before, and a sheet
+// strand on chain C<strand_on>'s residue. data/mmcif/long_chains.cif is many_long_chains(120, 95).
+std::string many_long_chains(int chains, int strand_on) {
+  const std::string on = "C" + std::to_string(strand_on);
+  std::string s = "data_LONG\n_entry.id LONG\n#\n"
+                  "loop_\n_struct_sheet_range.sheet_id\n_struct_sheet_range.id\n"
+                  "_struct_sheet_range.beg_auth_asym_id\n_struct_sheet_range.beg_auth_seq_id\n"
+                  "_struct_sheet_range.end_auth_asym_id\n_struct_sheet_range.end_auth_seq_id\n"
+                  "S 1 " +
+                  on + " 1 " + on + " 1\n#\nloop_\n";
+  for (const char *item :
+       {"group_PDB", "id", "type_symbol", "label_atom_id", "label_comp_id", "label_asym_id",
+        "label_seq_id", "Cartn_x", "Cartn_y", "Cartn_z", "auth_seq_id", "auth_asym_id"})
+    s += std::string("_atom_site.") + item + "\n";
+  const struct {
+    const char *name, *element;
+    double x, dy;
+  } backbone[] = {{"N", "N", 0.0, 0.0}, {"CA", "C", 1.458, 0.0}, {"C", "C", 2.0, 1.42}};
+  int serial = 0;
+  char b[160];
+  for (int c = 0; c < chains; ++c)
+    for (const auto &a : backbone) {
+      const std::string chain = "C" + std::to_string(c);
+      std::snprintf(b, sizeof b, "ATOM %d %s %s ALA %s 1 %.3f %.3f 0.000 1 %s\n", ++serial,
+                    a.element, a.name, chain.c_str(), a.x, 10.0 * c + a.dy, chain.c_str());
+      s += b;
+    }
+  return s + "#\n";
+}
+
 mol::molecule read_file(const std::string &path, const mol::molecule_read_params &p = {}) {
   std::ifstream in(path, std::ios::binary);
   EXPECT_TRUE(in) << path;
@@ -449,7 +483,6 @@ void expect_same(const mol::molecule &a, const mol::molecule &b) {
     EXPECT_EQ(p.alt_loc, q.alt_loc);
     EXPECT_EQ(p.residue, q.residue);
     EXPECT_EQ(p.chain, q.chain);
-    EXPECT_EQ(p.chain_name, q.chain_name);
     EXPECT_EQ(p.residue_seq, q.residue_seq);
     EXPECT_EQ(p.insertion, q.insertion);
     EXPECT_EQ(p.x, q.x);
@@ -540,7 +573,7 @@ TEST(MolMmcif, ReadsTheRecords) {
   const mol::atom &fe = m.atoms[7];
   EXPECT_TRUE(fe.hetero);
   EXPECT_EQ(fe.element, "FE");
-  EXPECT_EQ(fe.chain, 'A');           // the author's chain
+  EXPECT_EQ(fe.chain, "A");           // the author's chain
   EXPECT_EQ(fe.label_chain, "C");     // the archive's
   EXPECT_EQ(fe.residue_seq, 100);     // the author's number (its label_seq_id is '.')
   EXPECT_EQ(fe.radius, 2.0);          // not in the table
@@ -548,7 +581,6 @@ TEST(MolMmcif, ReadsTheRecords) {
   EXPECT_EQ(m.atoms[2].alt_loc, 'A');
   EXPECT_EQ(m.atoms[2].occupancy, 0.6);
   EXPECT_EQ(m.atoms[6].insertion, 'A');
-  EXPECT_TRUE(m.atoms[0].chain_name.empty());
   ASSERT_EQ(m.structures.size(), 4u); // the helix, the sheet's strands, then the turn
   EXPECT_EQ(m.structures[0].type, mol::secondary_structure::kind::helix);
   EXPECT_EQ(m.structures[0].helix_class, 1);
@@ -557,7 +589,7 @@ TEST(MolMmcif, ReadsTheRecords) {
   EXPECT_EQ(m.structures[2].start_insertion, 'A');
   EXPECT_EQ(m.structures[3].type, mol::secondary_structure::kind::turn);
   EXPECT_EQ(m.structures[3].id, "T1");
-  EXPECT_EQ(m.structures[3].chain, 'A');
+  EXPECT_EQ(m.structures[3].chain, "A");
   EXPECT_EQ(m.structure_of(m.atoms[6]), 2);
 }
 
@@ -604,7 +636,7 @@ TEST(MolMmcif, LabelsWhereTheAuthorsAreMissing) {
   ASSERT_EQ(m.atoms.size(), 2u);
   EXPECT_EQ(m.atoms[0].name, "CA");
   EXPECT_EQ(m.atoms[0].residue, "ALA");
-  EXPECT_EQ(m.atoms[0].chain, 'A');
+  EXPECT_EQ(m.atoms[0].chain, "A");
   EXPECT_EQ(m.atoms[0].label_chain, "A");
   EXPECT_EQ(m.atoms[0].residue_seq, 7);
   EXPECT_FALSE(m.atoms[0].hetero);
@@ -646,9 +678,9 @@ TEST(MolMmcif, TheFirstDataBlockOnly) {
   EXPECT_EQ(m.atoms[0].name, "CA");
 }
 
-TEST(MolMmcif, LongChainNamesGetStandIns) {
-  // Chains "AA", "AB" and "A": the long ones keep their names, and stand-ins that A doesn't use;
-  // the sheet's strand on AB gets AB's.
+TEST(MolMmcif, LongChainNamesAreWhole) {
+  // Chains "AA", "AB" and "A": each keeps its whole name; the sheet's strand on AB names AB, and
+  // one on a chain with no atoms keeps its name too.
   const std::string text =
       "data_c\nloop_\n_struct_sheet_range.sheet_id\n_struct_sheet_range.id\n"
       "_struct_sheet_range.beg_auth_asym_id\n_struct_sheet_range.beg_auth_seq_id\n"
@@ -659,21 +691,17 @@ TEST(MolMmcif, LongChainNamesGetStandIns) {
       "CA AA A 1 0 0 0\nCA AB B 1 1 0 0\nCA A C 1 2 0 0\nCB AA A 1 3 0 0\n";
   const mol::molecule m = cif(text);
   ASSERT_EQ(m.atoms.size(), 4u);
-  EXPECT_EQ(m.atoms[0].chain_name, "AA");
-  EXPECT_EQ(m.atoms[0].chain, 'B'); // A is chain A's
-  EXPECT_EQ(m.atoms[1].chain_name, "AB");
-  EXPECT_EQ(m.atoms[1].chain, 'C');
-  EXPECT_EQ(m.atoms[2].chain, 'A');
-  EXPECT_TRUE(m.atoms[2].chain_name.empty());
-  EXPECT_EQ(m.atoms[3].chain, 'B'); // the same chain, the same stand-in
+  EXPECT_EQ(m.atoms[0].chain, "AA");
+  EXPECT_EQ(m.atoms[1].chain, "AB");
+  EXPECT_EQ(m.atoms[2].chain, "A");
+  EXPECT_EQ(m.atoms[3].chain, "AA");
   EXPECT_EQ(m.atoms[1].label_chain, "B");
   ASSERT_EQ(m.structures.size(), 2u);
-  EXPECT_EQ(m.structures[0].chain_name, "AB");
-  EXPECT_EQ(m.structures[0].chain, 'C');
-  EXPECT_EQ(m.structures[1].chain_name, "ZZZ"); // a chain with no atoms gets one too
-  EXPECT_EQ(m.structures[1].chain, 'D');
+  EXPECT_EQ(m.structures[0].chain, "AB");
+  EXPECT_EQ(m.structures[1].chain, "ZZZ");
   EXPECT_EQ(m.structure_of(m.atoms[1]), 0);
   EXPECT_EQ(m.structure_of(m.atoms[0]), -1);
+  EXPECT_EQ(m.structure_of(m.atoms[2]), -1); // A is not AB
   // Alternate locations are told apart by the whole chain name.
   mol::molecule_read_params p;
   p.alt_locs = false;
@@ -684,36 +712,56 @@ TEST(MolMmcif, LongChainNamesGetStandIns) {
           "CA A AA 1 0 0 0\nCA B AA 1 1 0 0\nCA B AB 1 2 0 0\n",
           p);
   ASSERT_EQ(alt.atoms.size(), 2u);
-  EXPECT_EQ(alt.atoms[1].chain_name, "AB");
+  EXPECT_EQ(alt.atoms[1].chain, "AB");
 }
 
-TEST(MolMmcif, PastTheStandInsChainsShareThem) {
-  std::string text = "data_c\nloop_\n_atom_site.auth_atom_id\n_atom_site.auth_asym_id\n"
-                     "_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n";
-  for (int i = 0; i < 100; ++i)
-    text += "CA C" + std::to_string(i) + " " + std::to_string(i) + " 0 0\n";
-  const mol::molecule m = cif(text);
-  ASSERT_EQ(m.atoms.size(), 100u);
-  std::set<char> seen;
-  for (std::size_t i = 0; i < 90; ++i)
+TEST(MolMmcif, PastNinetyLongChainsEachKeepsItsOwn) {
+  // 120 chains C0 .. C119, more than a PDB file's chain column has characters for: every one keeps
+  // its name, and the group tree, torsions and structure_of keep each apart.
+  const mol::molecule m = cif(many_long_chains(120, 95));
+  ASSERT_EQ(m.atoms.size(), 360u);
+  std::set<std::string> seen;
+  for (std::size_t i = 0; i < m.atoms.size(); ++i) {
+    EXPECT_EQ(m.atoms[i].chain, "C" + std::to_string(i / 3)) << i;
     seen.insert(m.atoms[i].chain);
-  EXPECT_EQ(seen.size(), 90u); // the first 90 chains each have their own
-  EXPECT_EQ(m.atoms[0].chain, 'A');
-  EXPECT_EQ(m.atoms[61].chain, '9');
-  EXPECT_EQ(m.atoms[62].chain, '!');
-  EXPECT_EQ(seen.count(' '), 0u);
-  EXPECT_EQ(seen.count('\''), 0u);
-  EXPECT_EQ(seen.count('"'), 0u);
-  EXPECT_EQ(seen.count('\\'), 0u);
-  EXPECT_EQ(m.atoms[90].chain_name, "C90");
-  EXPECT_EQ(m.atoms[90].chain, m.atoms[0].chain); // past the last, they share
-  EXPECT_FALSE(mol::same_chain(m.atoms[0], m.atoms[90]));
-  EXPECT_TRUE(mol::same_chain(m.atoms[90], m.atoms[90]));
+  }
+  EXPECT_EQ(seen.size(), 120u);
+  ASSERT_EQ(m.structures.size(), 1u);
+  EXPECT_EQ(m.structures[0].chain, "C95");
+  for (std::size_t i = 0; i < m.atoms.size(); ++i)
+    EXPECT_EQ(m.structure_of(m.atoms[i]), m.atoms[i].chain == "C95" ? 0 : -1) << i;
+
+  const mol::group_tree t = mol::build_group_tree(m);
+  std::size_t chains = 0;
+  for (const mol::group &g : t.groups)
+    chains += g.type == mol::group::kind::chain ? 1 : 0;
+  EXPECT_EQ(chains, 120u);
+  const std::string tree = mol::describe(t);
+  EXPECT_NE(tree.find("chain C95 protein 1"), std::string::npos) << tree;
+  EXPECT_NE(tree.find("residue C119 1 _ 3"), std::string::npos) << tree;
+
+  const std::vector<mol::residue_torsions> ts = mol::torsions(m);
+  ASSERT_EQ(ts.size(), 120u); // a residue a chain, none joined to another chain's
+  EXPECT_EQ(ts[95].chain, "C95");
+  EXPECT_EQ(mol::chain_label(ts[95].chain), "C95");
+  EXPECT_EQ(mol::chain_label(""), "_");
 }
 
-TEST(MolMmcif, ChainsSharingAStandInStayApart) {
-  // Two chains with the stand-in A, side by side, each a residue 1: by `chain` alone they would
-  // be one residue. The groups, the torsions and structure_of tell them apart by their names.
+TEST(MolMmcif, TheLongChainsFixtureIsTheGenerators) {
+  // The other suites' 120 chains (molecule_view_test, molecule_intrinsics_test, cvcgl_molecule,
+  // test_pycvc_mol.py) read the file. Its lines, not their ends: a Windows checkout gives it CRLF.
+  std::ifstream in(kData + "long_chains.cif", std::ios::binary);
+  ASSERT_TRUE(in);
+  std::ostringstream text;
+  text << in.rdbuf();
+  std::string lines = text.str();
+  lines.erase(std::remove(lines.begin(), lines.end(), '\r'), lines.end());
+  EXPECT_EQ(lines, many_long_chains(120, 95));
+}
+
+TEST(MolMmcif, ChainsOfOneFirstCharacterStayApart) {
+  // Two chains whose names start alike, side by side, each a residue 1: the groups, the torsions
+  // and structure_of tell them apart by their whole names.
   mol::molecule m;
   const char *names[] = {"N", "CA", "C"};
   for (const char *chain : {"C0", "C90"})
@@ -722,21 +770,19 @@ TEST(MolMmcif, ChainsSharingAStandInStayApart) {
       a.name = names[k];
       a.element = k == 0 ? "N" : "C";
       a.residue = "ALA";
-      a.chain = 'A';
-      a.chain_name = chain;
+      a.chain = chain;
       a.residue_seq = 1;
       a.x = 1.4 * k + (chain[1] == '9' ? 3.8 : 0.0);
       m.atoms.push_back(a);
     }
   mol::secondary_structure h;
-  h.chain = 'A';
-  h.chain_name = "C90";
+  h.chain = "C90";
   h.start_seq = h.end_seq = 1;
   m.structures.push_back(h);
   EXPECT_EQ(m.structure_of(m.atoms[0]), -1);
   EXPECT_EQ(m.structure_of(m.atoms[3]), 0);
-  EXPECT_FALSE(h.contains('A', 1));
-  EXPECT_TRUE(h.contains('A', 1, ' ', "C90"));
+  EXPECT_FALSE(h.contains("C", 1));
+  EXPECT_TRUE(h.contains("C90", 1));
 
   const std::string tree = mol::describe(mol::build_group_tree(m));
   EXPECT_NE(tree.find("chain C0 protein 1"), std::string::npos) << tree;
@@ -746,11 +792,66 @@ TEST(MolMmcif, ChainsSharingAStandInStayApart) {
 
   const std::vector<mol::residue_torsions> t = mol::torsions(m);
   ASSERT_EQ(t.size(), 2u);
-  EXPECT_EQ(t[0].chain_name, "C0");
-  EXPECT_EQ(t[1].chain_name, "C90");
-  EXPECT_EQ(t[1].chain, 'A');
-  EXPECT_EQ(mol::chain_label(t[1].chain, t[1].chain_name), "C90");
-  EXPECT_EQ(mol::chain_label(' ', ""), "_");
+  EXPECT_EQ(t[0].chain, "C0");
+  EXPECT_EQ(t[1].chain, "C90");
+}
+
+TEST(MolMmcif, WritePdbGivesLongChainsStandInsWhileTheyLast) {
+  // 70 long chains and the one-character chain "A": each long one gets a character no other chain
+  // uses, the strand's too, and the file reads back with 71 chains apart.
+  mol::molecule m = cif(many_long_chains(70, 69));
+  mol::atom a = m.atoms[0];
+  a.chain = "A";
+  a.residue_seq = 7;
+  m.atoms.push_back(a);
+  std::ostringstream out;
+  mol::write_pdb(out, m);
+  std::istringstream in(out.str());
+  const mol::molecule back = mol::read_pdb(in);
+  ASSERT_EQ(back.atoms.size(), m.atoms.size());
+  std::map<std::string, std::string> stand_in; // whole name -> its character in the file
+  for (std::size_t i = 0; i < m.atoms.size(); ++i) {
+    ASSERT_EQ(back.atoms[i].chain.size(), 1u) << i;
+    const auto it = stand_in.emplace(m.atoms[i].chain, back.atoms[i].chain).first;
+    EXPECT_EQ(it->second, back.atoms[i].chain) << i << ": one chain, one character";
+  }
+  std::set<std::string> characters;
+  for (const auto &[name, c] : stand_in)
+    characters.insert(c);
+  EXPECT_EQ(stand_in.size(), 71u);
+  EXPECT_EQ(characters.size(), 71u); // no two chains share one
+  EXPECT_EQ(stand_in.at("A"), "A");
+  EXPECT_EQ(stand_in.at("C0"), "B"); // A is taken
+  EXPECT_EQ(stand_in.at("C25"), "a");
+  ASSERT_EQ(back.structures.size(), 1u);
+  EXPECT_EQ(back.structures[0].chain, stand_in.at("C69")); // the strand's chain, as its atoms'
+}
+
+TEST(MolMmcif, WritePdbRefusesMoreLongChainsThanStandIns) {
+  // 120 long chains: past the 90 characters, stand-ins would make two chains one. write_pdb throws
+  // before a line is written, and write_molecule leaves no file; a PQR keeps every whole name.
+  const mol::molecule m = cif(many_long_chains(120, 95));
+  std::ostringstream out;
+  const std::string e = error_of([&] { mol::write_pdb(out, m); });
+  EXPECT_NE(e.find("120 chains have names longer than a PDB file's one character (\"C0\" the "
+                   "first), and only 90 characters are free"),
+            std::string::npos)
+      << e;
+  EXPECT_TRUE(out.str().empty());
+
+  cvc::app app;
+  const fs::path d = cvc_test::process_temp_path("cvc_mmcif_test_long_chains");
+  fs::create_directories(d);
+  const std::string pdb = (d / "long.pdb").string(), pqr = (d / "long.pqr").string();
+  EXPECT_NE(error_of([&] { mol::write_molecule(app, m, pdb); }).find("120 chains"),
+            std::string::npos);
+  EXPECT_FALSE(fs::exists(pdb));
+  mol::write_molecule(app, m, pqr);
+  const mol::molecule back = mol::read_molecule(app, pqr);
+  ASSERT_EQ(back.atoms.size(), m.atoms.size());
+  for (std::size_t i = 0; i < m.atoms.size(); ++i)
+    EXPECT_EQ(back.atoms[i].chain, m.atoms[i].chain) << i;
+  fs::remove_all(d);
 }
 
 TEST(MolMmcif, ErrorsNameTheLine) {
@@ -864,8 +965,7 @@ TEST(MolMmcifAB, AnEntryOnlyInMmcif) {
   ASSERT_EQ(m.atoms.size(), 94u);
   EXPECT_EQ(m.models, 0);
   for (const auto &a : m.atoms) {
-    EXPECT_EQ(a.chain_name, "AAA");
-    EXPECT_EQ(a.chain, 'A'); // no other chain: the first stand-in
+    EXPECT_EQ(a.chain, "AAA");
     EXPECT_FALSE(a.label_chain.empty());
   }
   EXPECT_EQ(m.atoms[0].alt_loc, 'A');

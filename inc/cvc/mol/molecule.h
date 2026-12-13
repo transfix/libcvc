@@ -40,12 +40,12 @@
 //   .pts         TexMol's points: their count, then x y z radius a line.
 // Each but mmCIF writes the format back too (write_molecule; write_pdb, write_pqr, write_xyzr).
 //
-// Chains. A PDB file names a chain by one character, `atom::chain`. An mmCIF file's author chain
-// (auth_asym_id) can be longer ("AA", "A1": an entry of more than 62 chains has them), and such an
-// atom keeps the whole name in `chain_name`, its `chain` a stand-in: a character no other chain of
-// the file uses, so that what tells chains apart by `chain` alone (a view's hidden chains) keeps
-// them apart. Past the 90 stand-ins there are, chains share them; same_chain, which the groups,
-// torsions, a view's trace and structure_of use, compares the names too, and keeps them apart.
+// Chains. `atom::chain` is the chain's whole name, empty for none. A PDB file names a chain by one
+// character; an mmCIF file's author chain (auth_asym_id) can be longer ("AA", "A1": an entry of
+// more than 62 chains has them, 8GLV 1,177). Everything that tells chains apart (the groups,
+// torsions, a view's trace, hidden chains and colours, structure_of) compares the whole names, so
+// every chain stays apart however many there are. Only write_pdb, whose column holds one
+// character, gives a longer name a stand-in.
 //
 // Everything here holds no state of its own: no statics, no globals.
 
@@ -109,7 +109,7 @@ struct atom {
   std::string name;    // without blanks: "CA"
   char alt_loc = ' ';  // the alternate location, ' ' for none
   std::string residue; // without blanks: "GLY"
-  char chain = ' ';
+  std::string chain;   // the chain's whole name ("A", an mmCIF author chain's "AA"); empty for none
   int residue_seq = 0;
   char insertion = ' '; // the residue's insertion code
   double x = 0.0, y = 0.0, z = 0.0;
@@ -121,9 +121,6 @@ struct atom {
   double radius = 0.0; // in Å
   double charge = 0.0;
   int table_row = -1; // its residue-atom table row, -1 when the table has none (or a PQR gave both)
-  // The chain's whole name when it is longer than `chain` holds (an mmCIF auth_asym_id "AA";
-  // `chain` is then a stand-in), else empty.
-  std::string chain_name;
   // mmCIF's label_asym_id: the archive's own chain, one for each polymer, ligand or water of an
   // author chain. Empty from the other formats.
   std::string label_chain;
@@ -132,8 +129,8 @@ struct atom {
 struct secondary_structure {
   enum class kind { helix, sheet, turn };
   kind type = kind::helix;
-  std::string id; // the helix's, sheet's or turn's identifier
-  char chain = ' ';
+  std::string id;    // the helix's, sheet's or turn's identifier
+  std::string chain; // as atom::chain
   int start_seq = 0;
   char start_insertion = ' ';
   int end_seq = 0;
@@ -141,23 +138,13 @@ struct secondary_structure {
   int helix_class = 0; // a helix: 1 right-handed alpha, ..., 5 right-handed 3-10 (PDB's classes)
   int strand = 0;      // a sheet: the strand's number in it
   int sense = 0;       // a sheet: 0 its first strand, 1 parallel to the one before, -1 anti
-  std::string chain_name; // the chain's whole name when longer than `chain` (as atom::chain_name)
 
-  // Whether the residue `seq` (with its insertion code) of `chain` (and `chain_name`) lies in the
-  // range.
-  bool contains(char chain, int seq, char insertion = ' ',
-                const std::string &chain_name = std::string()) const;
+  // Whether the residue `seq` (with its insertion code) of `chain` lies in the range.
+  bool contains(const std::string &chain, int seq, char insertion = ' ') const;
 };
 
-// Whether two atoms are of the same chain: the same `chain` and `chain_name` (molecule.h's Chains).
-inline bool same_chain(const atom &a, const atom &b) {
-  return a.chain == b.chain && a.chain_name == b.chain_name;
-}
-
-// A chain as a person reads it: its whole name, else its character ('_' for a blank).
-inline std::string chain_label(char chain, const std::string &chain_name) {
-  return !chain_name.empty() ? chain_name : std::string(1, chain == ' ' ? '_' : chain);
-}
+// A chain as a person reads it: its name, '_' for none.
+inline std::string chain_label(const std::string &chain) { return chain.empty() ? "_" : chain; }
 
 struct molecule {
   std::string id;    // the entry's id (HEADER's columns 63-66), when the file has one
@@ -264,7 +251,8 @@ molecule read_xyzr(std::istream &in, const std::string &name = "<xyzr>");
 molecule read_pts(std::istream &in, const std::string &name = "<pts>");
 
 // Write `m` to `filename` with the first of the app's handlers for its extension that can write.
-// Throws molecule_file_error when none can, or the file can't be written.
+// Throws molecule_file_error when none can, or the file can't be written (and then leaves no
+// file).
 void write_molecule(app &ctx, const molecule &m, const std::string &filename);
 
 // The writers themselves, on a stream. Each writes what its reader reads back:
@@ -272,10 +260,16 @@ void write_molecule(app &ctx, const molecule &m, const std::string &filename);
 //               the atoms), then the atoms as ATOM / HETATM in v3.3's columns (coordinates to
 //               0.001 Å, occupancy and B-factor to 0.01, the element in columns 77-78), inside
 //               MODEL / ENDMDL when they come from models, and END. A serial past 99,999 overflows
-//               its columns, as other writers' do;
+//               its columns, as other writers' do. A chain's column holds one character, so a
+//               longer name (an mmCIF author chain's) is written as a stand-in, a character no
+//               other chain of the molecule uses (letters and digits, then punctuation: 90 in
+//               all), in the order the chains come; it reads back as that character. With more
+//               longer names than characters free, it throws molecule_file_error before writing
+//               a line: shared stand-ins would make two chains one;
 //   write_pqr   ATOM / HETATM lines PDB2PQR's way, fields by whitespace: serial, name, residue,
-//               chain (left out for none), residue number (with its insertion code), x y z (to
-//               0.001 Å), charge and radius (to 0.0001), inside MODEL / ENDMDL as above;
+//               chain (its whole name; left out for none), residue number (with its insertion
+//               code), x y z (to 0.001 Å), charge and radius (to 0.0001), inside MODEL / ENDMDL
+//               as above;
 //   write_xyzr  x y z radius a line, each number in its shortest form that reads back exactly;
 //   write_pts   the atoms' count, then the same lines.
 void write_pdb(std::ostream &out, const molecule &m);

@@ -25,6 +25,14 @@ coordinates and secondary structures. Each pair is the same release of its entry
   publishes only as mmCIF (`pdb_format_compatible` N): its author chain is `AAA`, three characters,
   and its `_atom_site` has a column past `pdbx_PDB_model_num`.
 
+One file here is not the archive's:
+
+- `long_chains.cif`: a made-up entry of 120 chains named `C0` to `C119`, more than the 90 a PDB
+  file's one-character chain column can keep apart (8GLV has 1,177): each chain one alanine's N, CA
+  and C, and a sheet strand on `C95`. `mmcif_test`'s `many_long_chains(120, 95)` writes it, and
+  `MolMmcif.TheLongChainsFixtureIsTheGenerators` checks that the two agree. The view, DSL, cvcGL and
+  pycvc suites read it.
+
 License: the PDB archive's files are free of copyright restrictions, under CC0 1.0 Universal
 (public domain dedication). The wwPDB asks that users cite the structures' authors; see
 THIRD_PARTY_NOTICES.md.
