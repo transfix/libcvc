@@ -219,10 +219,11 @@ twins in different rooms with different scenes, in the conference mode cyprty us
   - Then the arisrvx stages the services need: S1, S2, S5, S6, as cyconv's D14 orders them.
   - Then rooms, room features, the job service and the scene format, in parallel with the library
     ports.
-- **Decisions for Joe** (§9): native C++ job service vs Python-only, rooms per process, MolSurf /
-  PDB2PQR in-process, the arisrvx order, and names. The legacy F2Dock client is settled: retired.
-  Where F2Dock's server is built is settled too: on the `arisrvx` side, in the shared world work
-  (Joe, 2026-12-13; §3.2 F3, §9 item 1).
+- **Decisions for Joe** (§9): rooms per process, MolSurf / PDB2PQR in-process, the arisrvx order,
+  and names. Settled:
+  - the legacy F2Dock client: retired;
+  - F2Dock's server: on the `arisrvx` side, in the shared world work (Joe, 2026-12-13; §3.2 F3);
+  - the job core, J0: C++ in libcvc (Joe, 2026-12-13; §5, §9 item 1).
 
 ---
 
@@ -809,6 +810,8 @@ per cyconv's §9.3.
   the same schema.
 - Python services register kinds on the same layer. **Recommended:** the C++ layer, with Python
   kinds on it; cyconv's F2Dock package becomes a set of kinds rather than its own service.
+- **Settled (Joe, 2026-12-13):** "J0 should be C++ in libcvc". The server around it, F2Dock's
+  included, is `arisrvx`'s, in the shared world work (§3.2 F3).
 
 ---
 
@@ -894,9 +897,11 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 
    **Answered for the server side (Joe, 2026-12-13):** "note that the f2dock server
    functionality should be built on the arisrvx side as part of the shared world work". F3 is
-   `arisrvx`'s, built with ARIADNE_WORLDS.md's rooms and features (§3.2 F3). Still open: whether
-   the job core under it (J0) is C++ in libcvc, shared with local apps, the CLI and wasm, or
-   Python in `arisrvx` alone.
+   `arisrvx`'s, built with ARIADNE_WORLDS.md's rooms and features (§3.2 F3).
+
+   **Answered for the job core (Joe, 2026-12-13):** "J0 should be C++ in libcvc". So `cvc::jobs`
+   is C++ in libcvc, shared with local apps, the CLI and wasm hosts. `arisrvx`'s Python registers
+   kinds on it and serves its FastAPI front, as recommended.
 2. **Many rooms in one process, or a process per room behind a lobby?**
    - One process is simpler to operate and is what the worlds plan describes.
    - Processes isolate a crashed room.
