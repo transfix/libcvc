@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cvc/ariadne/avatar_physics.h>
 #include <cvc/ariadne/avatar_sim.h>
+#include <cvc/ariadne/humanoid_pose.h>
 #include <cvc/ariadne/section.h> // section_stamp
 #include <cvc/ariadne/vehicle_dynamics.h>
 #include <cvc/ariadne/vehicle_kinematics.h>
@@ -143,6 +144,17 @@ struct holon_config {
   // every controller spends under (§5k), gravity. A room's holons take the room's from its tree
   // (holon_sync), the relay's and each client's alike.
   world_rules rules;
+  // HUMANOID@1 (ARIADNE_WORLDS.md section 18.12): where the robot's model is, the MuJoCo
+  // Menagerie (its unitree_g1/scene.xml); empty, wherever find_mujoco_menagerie finds one. A holon
+  // that finds none, or a build without MuJoCo, walks humanoid@1's avatars as walker@1's boxes, and
+  // says so on stderr.
+  std::string mujoco_menagerie;
+  // CLIENT: predict the local avatar with its full model (the robot in MuJoCo, as the server runs
+  // it), corrected to the server's poses, rather than with the walker's box (the default). The
+  // owner's choice (2026-12-04): possible for better prediction, not the default. MuJoCo is
+  // deterministic only within one build, so a client's robot drifts from the server's and is
+  // corrected like any prediction. A server and a host's local holon always run the full model.
+  bool humanoid_prediction = false;
   // SERVER with physics: an avatar with no ground beneath it (ground_at) respawns (spawn_for)
   // once it is below this z, or `respawn_depth` metres below where it last stood, whichever
   // comes first. An avatar over ground never respawns, however low that ground is (a valley, a
@@ -156,6 +168,16 @@ struct holon_config {
 // for the default 120 Hz -- the same time at HZ as at CFG's own quantum, at least one tick each.
 // At 60 Hz max_skew_ticks 60 (0.5 s) becomes 30. Throws std::invalid_argument for another HZ.
 holon_config holon_config_at(holon_config cfg, double hz);
+
+// HUMANOID@1: the MuJoCo Menagerie a host runs the robot from. GIVEN when it is not empty (the
+// host's setting: holon_config::mujoco_menagerie, the app property kMujocoMenagerieProperty that
+// arisrv --mujoco-menagerie sets); else the CVC_MUJOCO_MENAGERIE environment variable's (a web
+// page's config env:); else, when it holds unitree_g1/scene.xml, the one installed beside the
+// program (<its directory>/../share/mujoco-menagerie, a cvcpkg prefix's layout); else empty.
+std::string find_mujoco_menagerie(const std::string &given = std::string());
+// The app property a host's own Menagerie setting is kept in (cvc::app::properties), which the
+// hosts' local holons (world_worker::options::mujoco_menagerie) take.
+inline constexpr const char *kMujocoMenagerieProperty = "system.mujoco_menagerie";
 
 // The world's four rules sections, as a holon takes them (holon::set_physics and the rest).
 enum class rules_section : int { physics = 0, archetypes, policy, controllers };
@@ -334,17 +356,25 @@ public:
   bool get_in(const std::string &pid, std::uint64_t entity, std::string *why = nullptr);
 
   // SERVER: participant PID's avatar archetype (the world's avatars: archetypes:, by id; "" the
-  // first). One that is a vehicle (avatar_archetype::vehicle) is PID's body (section 18.6, OW6c):
-  // the server spawns that vehicle where PID's person stands, facing its way, and seats PID in it
-  // for good -- its person leaves the world as when it gets in, get_in refuses it any other
+  // first). One that is another person is PID's body and controller from now on (avatar_body_of,
+  // controller_of; section 18.12: a G1 on humanoid@1 among people on walker@2), made again where
+  // it stands. One that is a vehicle (avatar_archetype::vehicle) is PID's body (section 18.6,
+  // OW6c): the server spawns that vehicle where PID's person stands, facing its way, and seats PID
+  // in it for good -- its person leaves the world as when it gets in, get_in refuses it any other
   // vehicle and getting out, and the vehicle goes when PID leaves the room. Back to a person, it
   // stands beside its vehicle, which goes. False (with WHY) on a client, for an unknown pid or
   // archetype, a vehicle with no world to spawn it in, or one the world will not spawn; nothing
   // changes then.
   bool set_archetype(const std::string &pid, const std::string &archetype,
                      std::string *why = nullptr);
-  // PID's archetype as set_archetype last took it ("" until then: the first).
+  // PID's archetype as set_archetype (or take_archetype) last took it ("" until then: the first).
   std::string archetype_of(const std::string &pid) const;
+  // CLIENT: PID's archetype as the server ruled it (archetype_status; "" the first), so that its
+  // avatar here is that person: the local participant's prediction runs its body and controller,
+  // and a peer's box the local one meets is its body. A vehicle's id leaves it the room's person
+  // (the server seats it, and it gets out as that). client_pump does this for every participant.
+  // False on a server, or for an unknown pid.
+  bool take_archetype(const std::string &pid, const std::string &archetype);
   // The world entity that is PID's body (0: PID is a person).
   std::uint64_t embodies(const std::string &pid) const;
 
@@ -408,10 +438,15 @@ public:
   // The rules in force at TICK, and now (at the holon's tick).
   const world_rules &rules_at(std::uint64_t tick) const;
   const world_rules &rules() const { return rules_at(_clock.tick()); }
-  // In force now: the energy policy every avatar spends under, every avatar's body and controller.
+  // In force now: the energy policy every avatar spends under, and the room's person's body and
+  // controller (world_rules::avatar), every avatar's until its participant picks another person.
   const avatar_energy_policy &energy_policy() const { return rules().policy.energy; }
   const avatar_body &body() const { return rules().avatar().body; }
   const avatar_controller &controller() const { return rules().controller(); }
+  // PID's own, now: its archetype's when that is a person the rules have (set_archetype on the
+  // server, take_archetype on a client), else the room's person's (body(), controller()).
+  const avatar_body &avatar_body_of(const std::string &pid) const;
+  const avatar_controller &controller_of(const std::string &pid) const;
   // The policy section with only its energy budget replaced, at once (a host with no room tree).
   void set_energy_policy(const avatar_energy_policy &p, std::uint64_t revision = 0);
   std::uint64_t energy_policy_revision() const noexcept {
@@ -423,6 +458,16 @@ public:
   // With physics: PID's motion as of its last drive (walker@2: walking, wading or swimming; always
   // walking under walker@1). False without physics or for a pid with no body.
   bool motion(const std::string &pid, avatar_motion &out) const;
+  // HUMANOID@1: PID's robot (null when it has none: another controller, no physics, no model);
+  // its save(), restore() and digest() are what a snapshot of the world takes. And its joint block
+  // (humanoid_pose.h: the pelvis less the feet, the 29 angles): its robot's now, at the holon's
+  // tick, when this holon runs one; else the newest the relay sent in the pose stream
+  // (apply_humanoid_pose), at its tick; false when there is neither.
+  const cvc::physics::g1_walker *walker(const std::string &pid) const;
+  bool humanoid_pose(const std::string &pid, cvc::ariadne::humanoid_pose &out) const;
+  // A joint block the relay sent for PID (its pose stream's entries: apply_pose_samples), at
+  // POSE.tick. An older one than PID has is ignored, as is one for a pid that is not here.
+  void apply_humanoid_pose(const std::string &pid, const cvc::ariadne::humanoid_pose &pose);
   // CLIENT: the server's reserve for the local avatar PID as of SERVER_TICK. The prediction is
   // corrected by how far it was off at that tick (its log of what it predicted then), and the
   // inputs replayed since keep their spending on top; with no log entry for that tick it takes
@@ -674,6 +719,10 @@ private:
     cvc::physics::quat ease_rot;
     bool have_shown = false;
     cvc::physics::pose shown;
+    // humanoid@1: the relay's newest joint block for it (apply_humanoid_pose), and whether there is
+    // one.
+    cvc::ariadne::humanoid_pose relay_joints;
+    bool have_relay_joints = false;
     // physics: where it joined, and the CLIENT-local avatar's
     // prediction log -- predicted_avatar's, over the Jolt world instead of avatar_sim.
     cvc::physics::body_state spawn;
@@ -761,10 +810,11 @@ private:
   // dive or rise, kept from -1 to 1 rather than dropped.
   static avatar_intent finite_intent(const avatar_intent &in);
   static avatar_intent veto(const avatar_intent &in, const avatar_policy &p, bool dives = false);
-  // Without physics: an avatar standing at `feet` under the rules at `tick` moves as `in` asks
-  // plus its drift in the rules' wind (avatar_wind_drift), the same on the server and in a
+  // Without physics: an avatar with BODY standing at `feet` under the rules at `tick` moves as `in`
+  // asks plus its drift in the rules' wind (avatar_wind_drift), the same on the server and in a
   // client's prediction, at the tick's time.
-  avatar_intent blown(const avatar_intent &in, const cvc::physics::vec3 &feet, std::uint64_t tick);
+  avatar_intent blown(const avatar_intent &in, const avatar_body &body,
+                      const cvc::physics::vec3 &feet, std::uint64_t tick);
 
   // CLIENT: a clock reading (apply_authoritative): slew or seek the replica toward SERVER_TICK.
   void read_clock(std::uint64_t server_tick);
@@ -840,6 +890,19 @@ private:
   // Regenerate, a dataset loaded), so drives end (get_out) and every avatar respawns (spawn_for)
   // on the new ground. One whose own body is a vehicle stays in it.
   void respawn_all_on_new_ground();
+  // The avatars' kinds in W under R (avatar_world::set_kind): the world's from R's person, and
+  // its own for each participant whose person is another -- a robot for humanoid@1 (on the ground
+  // of SCENE, or of the statics without one), or walker@1's box when there can be none: said on
+  // stderr when the reason is new.
+  void apply_kinds(avatar_world &w, const world_rules &r, SceneWorld *scene);
+  std::string _humanoid_note; // the last reason said
+  // PID's body into the world at FEET (avatar_world::add_avatar), of its own kind when its person
+  // is not the room's.
+  void add_body(const std::string &pid, const cvc::physics::body_state &feet, bool dynamic);
+  // The person P is under R: its archetype when that is a person R has, else R's (avatar()).
+  static const avatar_archetype &person_of(const participant &p, const world_rules &r);
+  // Whether P's intent may dive under R (veto's DIVES): with physics, a walker@2 person's.
+  bool dives(const participant &p, const world_rules &r) const;
   std::vector<const spawn_point *> avatar_points(); // the spawns that serve avatars now
   // The points read off the attached world's ground when the document gives none for the world on
   // (made again when ground_rev or the world on changes).
