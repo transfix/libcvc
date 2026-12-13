@@ -13,11 +13,13 @@
 // start; one retarget moves every arm's goal on the same tick and starts a leg; the books close to
 // float round-off; an arm runs bit for bit as its policy alone; the log reads back value for value,
 // so the panels at a tick are the same cell for cell; and the play head, the replay and the
-// state-tree layout do what the documents bind.
+// state-tree layout do what the documents bind. The log's pair columns and events read back
+// exactly, an old log reads and writes unchanged, and the replay shows both at the play head.
 
 #include "temp_path.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -33,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -656,4 +659,483 @@ TEST(NavPanels, TwoLogsSideBySide) {
   EXPECT_THROW(run_log::stack({&a->log(), &c->log()}, {0, 0}, {"x", "y"}), std::invalid_argument);
   EXPECT_THROW(run_log::stack({&a->log()}, {5}, {"x"}), std::invalid_argument);
   EXPECT_THROW(run_log::stack({}, {}, {}), std::invalid_argument);
+}
+
+// ── the run log's pairs and events (RC4, docs/roadmap/NAV_RUN_COLLECTIONS.md §5) ──────────
+
+namespace {
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+// A pair's values on a tick that carries them: from i to j, column c; the diagonal and 1 -> 0 have
+// none, and 0 -> 2 has no second column.
+double pair_value(long k, int a, int i, int j, int c) {
+  if (i == j || (i == 1 && j == 0) || (i == 0 && j == 2 && c == 1))
+    return kNaN;
+  return c == 0 ? (i + 1) / 7.0 + j / 101.0 + k / 997.0 + a / 3.0 : -12.5 + 3 * i - j + 0.1 * k;
+}
+
+// Two arms of three agents over 10 ticks, pairs on every third tick, three events.
+run_log hand_log() {
+  run_log_header h;
+  h.libcvc = "test";
+  h.dt = 0.05;
+  h.seed = 3;
+  h.agents = 3;
+  h.arms = {{"a0", 0}, {"a1", 1}};
+  h.agent_columns = {"x", "y", "heading", "length", "width", "wheelbase"};
+  h.arm_columns = {"ms"};
+  h.pair_columns = {"test.quality", "test.margin"};
+  run_log log(h);
+  log.begin_leg(0, {50, 0, 50, 5, 50, 10});
+  run_log_event zone;
+  zone.tick = 2;
+  zone.end = 6;
+  zone.kind = "test.zone";
+  zone.at = {10, 0, 4};
+  zone.label = "zone A, level 37.5";
+  zone.data = R"({"tag": "x", "level": 37.5})";
+  log.add_event(zone);
+  for (long k = 0; k < 10; ++k) {
+    std::vector<double> av, mv, pv;
+    for (int a = 0; a < 2; ++a) {
+      for (int i = 0; i < 3; ++i)
+        av.insert(av.end(), {10.0 * i + 0.1 * k, 5.0 * a, 0.0, 4.0, 2.0, 2.0});
+      mv.push_back(0.25 * k);
+      for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+          for (int c = 0; c < 2; ++c)
+            pv.push_back(pair_value(k, a, i, j, c));
+    }
+    log.add_tick(0.05 * (k + 1), av, mv, k % 3 == 0 ? pv : std::vector<double>());
+    if (k == 3) {
+      run_log_event hop;
+      hop.tick = 4;
+      hop.kind = "test.hop";
+      hop.arm = 1;
+      hop.agent = 2;
+      hop.at = {20, 5};
+      hop.label = "hop";
+      log.add_event(hop);
+    }
+  }
+  log.add_event(run_log_event::from_json(
+      R"({"event":{"tick":7,"kind":"test.note","label":"later","future":{"a":[1,2]}}})"));
+  log.finish({});
+  return log;
+}
+
+void expect_same_pairs_and_events(const run_log &a, const run_log &b) {
+  ASSERT_EQ(a.pair_columns(), b.pair_columns());
+  ASSERT_EQ(a.ticks(), b.ticks());
+  for (long k = 0; k < a.ticks(); ++k) {
+    ASSERT_EQ(a.has_pair(k), b.has_pair(k)) << "tick " << k;
+    for (int j = 0; j < a.arms(); ++j)
+      for (int i = 0; i < a.agents(); ++i)
+        for (int t = 0; t < a.agents(); ++t)
+          for (int c = 0; c < static_cast<int>(a.pair_columns().size()); ++c)
+            ASSERT_TRUE(same(a.pair_at(k, j, i, t, c), b.pair_at(k, j, i, t, c)))
+                << "tick " << k << " arm " << j << " " << i << " -> " << t << " col " << c;
+  }
+  ASSERT_EQ(a.events().size(), b.events().size());
+  for (std::size_t e = 0; e < a.events().size(); ++e) {
+    const run_log_event &x = a.events()[e], &y = b.events()[e];
+    EXPECT_EQ(x.tick, y.tick);
+    EXPECT_EQ(x.end, y.end);
+    EXPECT_EQ(x.kind, y.kind);
+    EXPECT_EQ(x.arm, y.arm);
+    EXPECT_EQ(x.agent, y.agent);
+    EXPECT_EQ(x.at, y.at);
+    EXPECT_EQ(x.label, y.label);
+    EXPECT_EQ(x.data, y.data);
+    EXPECT_EQ(x.extra, y.extra);
+  }
+}
+
+std::string text_of(const run_log &log) {
+  std::stringstream ss;
+  log.write(ss);
+  return ss.str();
+}
+
+} // namespace
+
+TEST(NavRunLog, PairValuesAndEventsReadBackExactly) {
+  const run_log log = hand_log();
+  ASSERT_EQ(log.pair_column("test.margin"), 1);
+  EXPECT_EQ(log.pair_column("x"), -1);
+  for (long k = 0; k < 10; ++k)
+    EXPECT_EQ(log.has_pair(k), k % 3 == 0) << k;
+  EXPECT_EQ(log.pair_at(3, 1, 2, 0, "test.quality"), pair_value(3, 1, 2, 0, 0));
+  EXPECT_TRUE(std::isnan(log.pair_at(3, 0, 1, 1, 0))); // the diagonal
+  EXPECT_TRUE(std::isnan(log.pair_at(4, 0, 0, 1, 0))); // a tick without pairs: every one NaN
+  EXPECT_TRUE(std::isnan(log.pair_at(3, 0, 0, 1, "nope")));
+  EXPECT_TRUE(std::isnan(log.pair_at(3, 2, 0, 1, 0))); // out of range
+  const std::vector<double> s = log.pair_series(0, 0, 1, "test.quality");
+  ASSERT_EQ(s.size(), 10u);
+  EXPECT_EQ(s[9], pair_value(9, 0, 0, 1, 0));
+  EXPECT_TRUE(std::isnan(s[8]));
+  const std::string text = text_of(log);
+  // the header names the pair columns; a tick without pairs has no "pair"; a pair without any
+  // value, and the diagonal, are null; the second column of 0 -> 2 alone is null
+  EXPECT_NE(text.find(R"("columns":{"agent":["x","y","heading","length","width","wheelbase"],)"
+                      R"("arm":["ms"],"pair":["test.quality","test.margin"]})"),
+            std::string::npos);
+  std::istringstream lines(text);
+  std::vector<std::string> l;
+  for (std::string line; std::getline(lines, line);)
+    l.push_back(line);
+  // the header, the leg, the zone (added before the first tick), ticks 1..4, the hop, ...
+  ASSERT_GE(l.size(), 16u);
+  EXPECT_EQ(l[2],
+            R"({"event":{"tick":2,"end":6,"kind":"test.zone","arm":-1,"agent":-1,)"
+            R"("at":[10,0,4],"label":"zone A, level 37.5","data":{"tag":"x","level":37.5}}})");
+  EXPECT_EQ(l[3].find(R"({"tick":1,)"), 0u);
+  EXPECT_NE(l[3].find(R"(,"pair":[[[null,[)"), std::string::npos);
+  EXPECT_EQ(l[4].find("\"pair\""), std::string::npos);
+  EXPECT_EQ(l[7], R"({"event":{"tick":4,"kind":"test.hop","arm":1,"agent":2,"at":[20,5],)"
+                  R"("label":"hop"}})");
+  EXPECT_EQ(l[14], R"({"event":{"tick":7,"kind":"test.note","arm":-1,"agent":-1,"label":"later",)"
+                   R"("future":{"a":[1,2]}}})");
+  std::stringstream in(text);
+  const run_log back = run_log::read(in);
+  expect_same_pairs_and_events(log, back);
+  EXPECT_TRUE(back.notes().empty());
+  EXPECT_EQ(back.events()[1].end, -1); // a marker
+  EXPECT_TRUE(back.events()[1].marker());
+  EXPECT_EQ(back.events()[2].extra, R"({"future":{"a":[1,2]}})"); // an unknown field, kept
+  EXPECT_EQ(back.events()[0].data, R"({"tag":"x","level":37.5})");
+  EXPECT_EQ(text_of(back), text); // and written again, the same text
+  // the events covering a tick, every arm's or one arm's; the kinds in order
+  EXPECT_EQ(back.events_at(4), (std::vector<std::size_t>{0, 1}));
+  EXPECT_EQ(back.events_at(4, 0), (std::vector<std::size_t>{0}));
+  EXPECT_EQ(back.events_at(6), (std::vector<std::size_t>{0}));
+  EXPECT_TRUE(back.events_at(1).empty());
+  EXPECT_EQ(back.event_kinds(), (std::vector<std::string>{"test.zone", "test.hop", "test.note"}));
+}
+
+TEST(NavRunLog, AnOldLogReadsAndWritesUnchanged) {
+  // as libcvc 4.0.16 writes one: no pair columns, no events
+  const std::string old =
+      R"({"schema":"cvc.nav.run_log/v1","libcvc":"4.0.16","dt":0.05,"scale":0.05,)"
+      R"("center":[0,0],"seed":3,"scene":"flat","plant":"kinematic","agents":1,)"
+      R"("arms":[{"name":"default","slot":0,"key":"","policy":{"uri":"","sha256":""},)"
+      R"("meta":{}}],"start":[[0,0,0]],"world":{},"settings":{},"meta":{},)"
+      R"("columns":{"agent":["x","y"],"arm":["ms"]}})"
+      "\n"
+      R"({"leg":{"index":0,"tick":0,"goals":[[10,0]]}})"
+      "\n"
+      R"({"tick":1,"t":0.05,"agent":[[[0.1,0]]],"arm":[[0.25]]})"
+      "\n"
+      R"({"tick":2,"t":0.1,"agent":[[[0.2,null]]],"arm":[[0.5]]})"
+      "\n"
+      R"({"end":{"ticks":2,"nav_stats":[{}]}})"
+      "\n";
+  std::stringstream in(old);
+  const run_log log = run_log::read(in);
+  EXPECT_TRUE(log.pair_columns().empty());
+  EXPECT_TRUE(log.events().empty());
+  EXPECT_FALSE(log.has_pair(0));
+  EXPECT_EQ(log.ticks(), 2);
+  EXPECT_EQ(text_of(log), old);
+  // and an arms run's log, which has neither, names neither
+  auto run = three_arms();
+  for (int k = 0; k < 5; ++k)
+    run->step();
+  const std::string arms = text_of(run->log());
+  EXPECT_EQ(arms.find("\"pair\""), std::string::npos);
+  EXPECT_EQ(arms.find("\"event\""), std::string::npos);
+}
+
+TEST(NavRunLog, AProducersLogReads) {
+  // as a host writes one by hand: the pair columns in the header, its events right after it (a
+  // schedule known up front), a "pair" every few ticks, a value missing as null, one line of a
+  // kind no reader knows
+  const std::string text =
+      R"({"schema":"cvc.nav.run_log/v1","libcvc":"4.0.16","dt":0.06,"seed":12,"agents":2,)"
+      R"("arms":[{"name":"a"}],"world":{"id":")" +
+      std::string(64, 'a') +
+      R"(","member":10017},"columns":{"agent":["x","y"],"arm":[],"pair":["p.quality","p.margin"]}})"
+      "\n"
+      R"({"event":{"tick":1,"end":null,"kind":"p.burst","at":[1.5,2.5,30],"data":{"level":37}}})"
+      "\n"
+      R"({"event":{"tick":0,"end":2,"kind":"p.window","arm":-1,"agent":-1}})"
+      "\n"
+      R"({"leg":{"index":0,"tick":0,"goals":[[1,1],[2,2]]}})"
+      "\n"
+      R"({"tick":1,"t":0.06,"agent":[[[0,0],[5,0]]],"arm":[[]],)"
+      R"("pair":[[[null,[0.98,21.5]],[[0.97,null],null]]]})"
+      "\n"
+      R"({"tick":2,"t":0.12,"agent":[[[0,1],[5,1]]],"arm":[[]]})"
+      "\n"
+      R"({"future":{"x":1}})"
+      "\n"
+      R"({"tick":3,"t":0.18,"agent":[[[0,2],[5,2]]],"arm":[[]],"pair":[[[null,null],null]]})"
+      "\n";
+  std::stringstream in(text);
+  const run_log log = run_log::read(in);
+  EXPECT_EQ(log.ticks(), 3);
+  EXPECT_TRUE(log.notes().empty());
+  EXPECT_EQ(log.header().seed, 12u);
+  EXPECT_NE(log.header().world.find(R"("member":10017)"), std::string::npos);
+  EXPECT_DOUBLE_EQ(log.pair_at(0, 0, 0, 1, "p.quality"), 0.98);
+  EXPECT_DOUBLE_EQ(log.pair_at(0, 0, 0, 1, "p.margin"), 21.5);
+  EXPECT_DOUBLE_EQ(log.pair_at(0, 0, 1, 0, "p.quality"), 0.97);
+  EXPECT_TRUE(std::isnan(log.pair_at(0, 0, 1, 0, "p.margin")));
+  EXPECT_FALSE(log.has_pair(1));
+  EXPECT_FALSE(log.has_pair(2)); // every pair null: as a tick without them
+  ASSERT_EQ(log.events().size(), 2u);
+  EXPECT_TRUE(log.events()[0].marker());
+  EXPECT_EQ(log.events()[0].arm, -1); // left out: every arm
+  EXPECT_EQ(log.events()[0].at, (std::vector<double>{1.5, 2.5, 30}));
+  EXPECT_EQ(log.events()[0].data, R"({"level":37})");
+  EXPECT_EQ(log.events_at(1), (std::vector<std::size_t>{0, 1}));
+  EXPECT_EQ(log.events_at(2), (std::vector<std::size_t>{1}));
+}
+
+TEST(NavRunLog, AMalformedEventOrPairIsANoteNotAFailure) {
+  const std::string text =
+      R"({"schema":"cvc.nav.run_log/v1","agents":2,"arms":[{"name":"a"}],)"
+      R"("columns":{"agent":["x"],"arm":[],"pair":["p.v"]}})"
+      "\n"
+      R"({"event":{"kind":"p.no_tick"}})"
+      "\n"
+      R"({"event":{"tick":5,"end":2,"kind":"p.backwards"}})"
+      "\n"
+      R"({"tick":1,"t":0.05,"agent":[[[0],[1]]],"arm":[[]],"pair":[[[null,0.5]]]})"
+      "\n"
+      R"({"tick":2,"t":0.1,"agent":[[[0],[1]]],"arm":[[]],"pair":[[[null,0.5],[0.25,null]]]})"
+      "\n";
+  std::stringstream in(text);
+  const run_log log = run_log::read(in);
+  EXPECT_EQ(log.ticks(), 2);
+  EXPECT_TRUE(log.events().empty());
+  ASSERT_EQ(log.notes().size(), 3u);
+  EXPECT_NE(log.notes()[2].find("pair values do not match"), std::string::npos);
+  EXPECT_FALSE(log.has_pair(0));
+  EXPECT_DOUBLE_EQ(log.pair_at(1, 0, 0, 1, 0), 0.5); // one column: a bare value
+  EXPECT_DOUBLE_EQ(log.pair_at(1, 0, 1, 0, 0), 0.25);
+  // the builder refuses what the reader notes
+  run_log b = log;
+  run_log_event e;
+  e.tick = 5;
+  e.end = 2;
+  EXPECT_THROW(b.add_event(e), std::invalid_argument);
+  e.end = -1;
+  e.at = {1};
+  EXPECT_THROW(b.add_event(e), std::invalid_argument);
+  e.at = {};
+  e.data = "{not json";
+  EXPECT_THROW(b.add_event(e), std::invalid_argument);
+  e.data = "{}";
+  e.extra = "[1]";
+  EXPECT_THROW(b.add_event(e), std::invalid_argument);
+  EXPECT_THROW(b.add_tick(0.15, {0, 1}, {}, {1, 2, 3}), std::invalid_argument);
+  EXPECT_THROW(run_log_event::from_json(R"({"event":{"tick":1.5}})"), std::runtime_error);
+}
+
+TEST(NavRunLog, TheSeedIsExact) {
+  run_log_header h;
+  h.seed = 9223372036854788153ull; // 2^63 + 12345: no double holds it
+  const std::string j = h.to_json();
+  EXPECT_NE(j.find("\"seed\":9223372036854788153,"), std::string::npos);
+  EXPECT_EQ(run_log_header::from_json(j).seed, 9223372036854788153ull);
+  // a writer that wrote it as a double that is a whole number
+  EXPECT_EQ(run_log_header::from_json(R"({"schema":"cvc.nav.run_log/v1","seed":7.0})").seed, 7u);
+  // an arms run keeps its seed whole
+  std::vector<std::unique_ptr<sim_world>> worlds;
+  worlds.push_back(make_world());
+  arms_options o;
+  o.seed = 9223372036854788153ull;
+  arms_run run(std::move(worlds), {{"default"}}, o);
+  EXPECT_EQ(run.log().header().seed, 9223372036854788153ull);
+}
+
+TEST(NavArms, AnArmsRunStreamsItsPairsAndEvents) {
+  const std::string path = tmp_path("pairs.cvcrun");
+  std::vector<std::unique_ptr<sim_world>> worlds;
+  worlds.push_back(make_world(nullptr, 2));
+  worlds.push_back(make_world(random_policy(1), 2));
+  arms_options o;
+  o.log_path = path;
+  o.pair_columns = {"test.gap_m"};
+  auto run = std::make_unique<arms_run>(std::move(worlds), std::vector<arm>{{"a"}, {"b"}}, o);
+  EXPECT_THROW(run->set_pair({1.0}), std::invalid_argument);
+  for (int k = 0; k < 12; ++k) {
+    if (k == 5) {
+      run_log_event e;
+      e.tick = 5;
+      e.end = 9;
+      e.kind = "test.window";
+      e.label = "five to nine";
+      run->add_event(e);
+    }
+    if (k % 2 == 0) { // [arms][i][j][1]: the gap between the two
+      std::vector<double> v;
+      for (int a = 0; a < 2; ++a)
+        for (int i = 0; i < 2; ++i)
+          for (int j = 0; j < 2; ++j)
+            v.push_back(i == j ? kNaN : std::hypot(static_cast<double>(k), 1.0 * a));
+      run->set_pair(std::move(v));
+    }
+    run->step();
+  }
+  run_log_event m;
+  m.tick = 11;
+  m.kind = "test.mark";
+  run->add_event(m);
+  run->finish();
+  EXPECT_THROW(run->add_event(m), std::logic_error);
+  const run_log &live = run->log();
+  EXPECT_TRUE(live.has_pair(0));
+  EXPECT_FALSE(live.has_pair(1));
+  EXPECT_DOUBLE_EQ(live.pair_at(4, 1, 0, 1, "test.gap_m"), std::hypot(4.0, 1.0));
+  const run_log streamed = run_log::read(path);
+  expect_same_logs(live, streamed);
+  expect_same_pairs_and_events(live, streamed);
+  std::stringstream file;
+  {
+    std::ifstream f(path);
+    file << f.rdbuf();
+  }
+  EXPECT_EQ(file.str(), text_of(live)); // the stream is the log, line for line
+  run.reset();
+  std::filesystem::remove(path);
+  // a run without pair columns takes none
+  auto plain = three_arms();
+  EXPECT_THROW(plain->set_pair({}), std::invalid_argument);
+}
+
+TEST(NavPanels, RampsFromText) {
+  const std::vector<ramp_stop> r = parse_ramp("1 #ffffff, 0 #000");
+  ASSERT_EQ(r.size(), 2u); // sorted
+  EXPECT_EQ(r[0].at, 0.0);
+  EXPECT_EQ(ramp_colour(r, 0.5), "#808080");
+  EXPECT_EQ(ramp_colour(r, -3), "#000000"); // the end stops beyond them
+  EXPECT_EQ(ramp_colour(r, 9), "#ffffff");
+  std::array<double, 3> rgb{};
+  EXPECT_EQ(ramp_colour(parse_ramp("0:c0"), 0.0, &rgb), "#2a78d6"); // a chart slot
+  EXPECT_DOUBLE_EQ(rgb[2], 0xd6 / 255.0);
+  const std::vector<ramp_stop> j = parse_ramp(R"([[0, "#c0392b"], [25, [0, 1, 0]]])");
+  ASSERT_EQ(j.size(), 2u); // the heatmap's list
+  EXPECT_EQ(ramp_colour(j, 25), "#00ff00");
+  EXPECT_TRUE(parse_ramp("").empty());
+  EXPECT_TRUE(parse_ramp("0 blue").empty());
+  EXPECT_TRUE(parse_ramp("[[0]]").empty());
+  EXPECT_EQ(ramp_colour({}, 1.0), "#808080");
+  EXPECT_EQ(ramp_colour(default_ramp(0, 1), 1.0), "#27ae60");
+}
+
+TEST(NavPanels, AReplayShowsAPairColumnAndTheEventsAtTheTick) {
+  auto log = std::make_shared<const run_log>(hand_log());
+  cvc::app app;
+  replay_view view(log, 0.25); // tick 4's end
+  panel_set(app, "sim.paused", "1");
+  panel_set(app, "replay.pair.column", "test.quality");
+  panel_set(app, "replay.pair.ramp", "0 #000000, 1 #ffffff");
+  replay_view::frame f = view.update(app, "", 0.0);
+  EXPECT_EQ(f.k, 4);
+  EXPECT_EQ(f.choice.arm, 0);
+  EXPECT_EQ(panel_get(app, "replay.pair.choices"), "none\ntest.quality\ntest.margin");
+  EXPECT_EQ(panel_get(app, "replay.pair.count"), "2");
+  // the links: from the last tick at or before the play head that has them (tick index 3)
+  EXPECT_EQ(f.pair_column, 0);
+  EXPECT_EQ(f.pair_tick, 3);
+  EXPECT_EQ(panel_get(app, "replay.pair.text"), "test.quality at tick 4: 5 links");
+  ASSERT_EQ(f.links.size(), 5u); // 6 ordered pairs, 1 -> 0 without a value
+  EXPECT_EQ(panel_get(app, "replay.links"), "5");
+  const double v01 = pair_value(3, 0, 0, 1, 0);
+  EXPECT_EQ(panel_get(app, "replay.links.0.from"), "0");
+  EXPECT_EQ(panel_get(app, "replay.links.0.to"), "1");
+  EXPECT_EQ(panel_get(app, "replay.links.0.value"), panel_number(v01, 3));
+  char hex[8];
+  const int g = static_cast<int>(std::lround(v01 * 255));
+  std::snprintf(hex, sizeof hex, "#%02x%02x%02x", g, g, g);
+  EXPECT_EQ(panel_get(app, "replay.links.0.colour"), hex);
+  EXPECT_EQ(f.links[0].colour, hex);
+  // agent 0's centre (rear axle 0.4 m, a 2 m wheelbase, heading 0) to the midpoint with agent 1's
+  EXPECT_NEAR(f.links[0].x0, 0.4 + 1.0, 1e-12);
+  EXPECT_NEAR(f.links[0].x1, 0.5 * (1.4 + 11.4), 1e-12);
+  EXPECT_NEAR(f.links[0].y1, 0.0, 1e-12);
+  EXPECT_EQ(f.links[1].to, 2); // 0 -> 2 has the first column
+  // the events showing at tick 4 for arm 0: the zone (the hop is arm 1's)
+  EXPECT_EQ(panel_get(app, "replay.now"), "1");
+  EXPECT_EQ(panel_get(app, "replay.now.0.kind"), "test.zone");
+  EXPECT_EQ(panel_get(app, "replay.now.0.end"), "6");
+  ASSERT_EQ(f.zones.size(), 1u);
+  EXPECT_EQ(f.zones[0].x, 10.0);
+  EXPECT_EQ(f.zones[0].r, 4.0);
+  EXPECT_EQ(f.zones[0].slot, 2); // after the arms' slots
+  EXPECT_EQ(panel_get(app, "replay.events"), "3");
+  EXPECT_EQ(panel_get(app, "replay.events.1.end"), "-");
+  EXPECT_EQ(panel_get(app, "replay.events.1.kind"), "test.hop");
+  EXPECT_EQ(panel_get(app, "replay.events.0.r"), "4.0");
+  // the timeline: the zone's span, the hop's and the note's points, a lane each
+  EXPECT_EQ(panel_get(app, "replay.timeline.s"), "3");
+  EXPECT_EQ(panel_get(app, "replay.timeline.s.0.label"), "test.zone");
+  EXPECT_EQ(panel_get(app, "replay.timeline.s.0.style"), "c2");
+  EXPECT_EQ(panel_get(app, "replay.timeline.s.0.y"), "1,1,nan");
+  EXPECT_EQ(panel_get(app, "replay.timeline.s.1.style"), "c3 points");
+  EXPECT_EQ(panel_get(app, "replay.timeline.s.1.y"), "2");
+  {
+    double x0 = 0, x1 = 0;
+    ASSERT_EQ(std::sscanf(panel_get(app, "replay.timeline.s.0.x").c_str(), "%lf,%lf", &x0, &x1), 2);
+    EXPECT_NEAR(x0, 0.15, 1e-12); // tick 2 shows from its end ...
+    EXPECT_NEAR(x1, 0.40, 1e-12); // ... and tick 6 until the next one's
+  }
+  // arm 1 chosen: its hop shows too, and for `replay.hold` s after its tick
+  panel_set(app, "ledger.agent", "a1");
+  f = view.update(app, "", 0.0);
+  EXPECT_EQ(panel_get(app, "replay.now"), "2");
+  ASSERT_EQ(f.zones.size(), 2u);
+  EXPECT_EQ(f.zones[1].r, 0.0);
+  EXPECT_EQ(f.zones[1].slot, 3);
+  EXPECT_NEAR(f.links[0].y0, 5.0, 1e-12); // arm 1's agents
+  view.head().set(0.30);                  // tick 5
+  f = view.update(app, "", 0.0);
+  EXPECT_EQ(panel_get(app, "replay.now"), "2"); // held 2 s by default
+  panel_set(app, "replay.hold", "0");
+  f = view.update(app, "", 0.0);
+  EXPECT_EQ(panel_get(app, "replay.now"), "1");
+  // no column: no links
+  panel_set(app, "replay.pair.column", "none");
+  f = view.update(app, "", 0.0);
+  EXPECT_TRUE(f.links.empty());
+  EXPECT_EQ(f.pair_column, -1);
+  EXPECT_EQ(panel_get(app, "replay.links"), "0");
+  EXPECT_EQ(panel_get(app, "replay.pair.text"), "no links drawn (pick a pair column)");
+  // and the default ramp runs over the column's range in the run
+  panel_set(app, "replay.pair.column", "test.margin");
+  panel_set(app, "replay.pair.ramp", "");
+  f = view.update(app, "", 0.0);
+  double lo = 1e300, hi = -1e300;
+  for (long k = 0; k < log->ticks(); ++k)
+    for (int a = 0; a < 2; ++a)
+      for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+          if (const double v = log->pair_at(k, a, i, j, 1); std::isfinite(v)) {
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+          }
+  EXPECT_NEAR(lo, -13.5, 1e-9);
+  EXPECT_NEAR(hi, -5.6, 1e-9);
+  ASSERT_FALSE(f.links.empty());
+  for (const replay_link &l : f.links)
+    EXPECT_EQ(l.colour, ramp_colour(default_ramp(lo, hi), l.value));
+}
+
+TEST(NavPanels, TwoLogsSideBySideKeepTheirPairsAndEvents) {
+  const run_log a = hand_log(), b = hand_log();
+  const run_log both = run_log::stack({&a, &b}, {1, 0}, {"one", "zero"});
+  EXPECT_EQ(both.pair_columns(), a.pair_columns());
+  EXPECT_EQ(both.pair_at(3, 0, 2, 1, 0), a.pair_at(3, 1, 2, 1, 0));
+  EXPECT_EQ(both.pair_at(3, 1, 2, 1, 0), b.pair_at(3, 0, 2, 1, 0));
+  EXPECT_FALSE(both.has_pair(4));
+  // a's events for every arm and for its arm 1 (now arm 0); none of b's (they are a's again, or
+  // arm 1's)
+  ASSERT_EQ(both.events().size(), 3u);
+  EXPECT_EQ(both.events()[1].kind, "test.hop");
+  EXPECT_EQ(both.events()[1].arm, 0);
+  std::stringstream in(text_of(both));
+  expect_same_pairs_and_events(both, run_log::read(in));
 }

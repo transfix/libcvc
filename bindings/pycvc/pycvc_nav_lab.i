@@ -10,7 +10,7 @@
 //   pycvc.nav_run_log_publish(app, prefix, log)    # the Stats and Ledger windows, at the last tick
 //   pycvc.nav_arms_finish(run)
 //   log = pycvc.nav_run_log_read("run.cvcrun")     # a recorded one
-//   arrays = pycvc.nav_run_log_arrays(log)         # name -> (T, A, N) / (T, A) float64
+//   arrays = pycvc.nav_run_log_arrays(log)         # name -> (T, A, N) / (T, A) / pairs (T, A, N, N)
 //   rows = pycvc.nav_runs_episodes(["runs/b2"], "world.role == 'test'")   # run collections
 //   agg = pycvc.nav_runs_aggregate(["runs/b2"], "metrics.reach", group=["policy"], bin="world.amp_m", each=True)
 //
@@ -71,12 +71,86 @@ inline std::vector<cvc::nav::arm> arms_of(PyObject *arms, const char *who) {
   return as;
 }
 
-inline cvc::nav::arms_options arms_options_of(unsigned seed, const std::string &scene,
+// A JSON text as Python objects (json.loads).
+inline PyObject *json_value(const std::string &text) {
+  PyObject *mod = PyImport_ImportModule("json");
+  if (!mod)
+    throw std::runtime_error("pycvc.nav_run_log: cannot import json");
+  PyObject *out =
+      PyObject_CallMethod(mod, "loads", "s#", text.data(), static_cast<Py_ssize_t>(text.size()));
+  Py_DECREF(mod);
+  if (!out)
+    throw std::runtime_error("pycvc.nav_run_log: json.loads failed");
+  return out;
+}
+
+// Names in a text, one a line or comma-separated.
+inline std::vector<std::string> names_of(const std::string &text) {
+  std::vector<std::string> out;
+  std::string cur;
+  for (char ch : text + "\n") {
+    if (ch == ',' || ch == '\n') {
+      const std::size_t a = cur.find_first_not_of(" \t\r"), b = cur.find_last_not_of(" \t\r");
+      if (a != std::string::npos)
+        out.push_back(cur.substr(a, b - a + 1));
+      cur.clear();
+    } else {
+      cur += ch;
+    }
+  }
+  return out;
+}
+
+// An event as a dict: {tick, end (None for a marker), kind, arm, agent, at (a list, or None),
+// label, data, extra (json.loads'd)}.
+inline PyObject *event_dict(const cvc::nav::run_log_event &e) {
+  PyObject *d = PyDict_New();
+  put(d, "tick", PyLong_FromLong(e.tick));
+  if (e.marker()) {
+    Py_INCREF(Py_None);
+    put(d, "end", Py_None);
+  } else {
+    put(d, "end", PyLong_FromLong(e.end));
+  }
+  put(d, "kind", str(e.kind));
+  put(d, "arm", PyLong_FromLong(e.arm));
+  put(d, "agent", PyLong_FromLong(e.agent));
+  if (e.at.empty()) {
+    Py_INCREF(Py_None);
+    put(d, "at", Py_None);
+  } else {
+    PyObject *at = PyList_New(0);
+    for (double v : e.at) {
+      PyObject *x = PyFloat_FromDouble(v);
+      PyList_Append(at, x);
+      Py_DECREF(x);
+    }
+    put(d, "at", at);
+  }
+  put(d, "label", str(e.label));
+  put(d, "data", json_value(e.data));
+  put(d, "extra", json_value(e.extra));
+  return d;
+}
+
+inline PyObject *events_list(const cvc::nav::run_log &l) {
+  PyObject *list = PyList_New(0);
+  for (const cvc::nav::run_log_event &e : l.events()) {
+    PyObject *d = event_dict(e);
+    PyList_Append(list, d);
+    Py_DECREF(d);
+  }
+  return list;
+}
+
+inline cvc::nav::arms_options arms_options_of(unsigned long long seed, const std::string &scene,
                                               const std::string &plant, const std::string &world,
                                               const std::string &settings,
                                               const std::string &meta, const std::string &log_path,
-                                              double clear_safety_m) {
+                                              double clear_safety_m,
+                                              const std::string &pair_columns = "") {
   cvc::nav::arms_options o;
+  o.pair_columns = names_of(pair_columns);
   o.seed = seed;
   o.scene = scene;
   o.plant = plant;
@@ -278,19 +352,21 @@ PyObject *nav_sim_world_plant_ledger(PyObject *handle, int i) {
 
 // One sim_world handle per arm (each with its policy set) and the arms: a name, or a dict
 // {name, uri, sha256, meta (a JSON object's text)}. The run keeps the worlds alive.
-PyObject *nav_arms_create(PyObject *worlds, PyObject *arms, unsigned seed = 0,
+// `pair_columns` names the log's pair columns (one a line or comma-separated), for
+// nav_arms_set_pair.
+PyObject *nav_arms_create(PyObject *worlds, PyObject *arms, unsigned long long seed = 0,
                           const std::string &scene = "", const std::string &plant = "",
                           const std::string &world = "{}", const std::string &settings = "{}",
                           const std::string &meta = "{}", const std::string &log_path = "",
-                          double clear_safety_m = 2.0) {
+                          double clear_safety_m = 2.0, const std::string &pair_columns = "") {
   if (!PyList_Check(worlds))
     throw std::invalid_argument("pycvc.nav_arms_create: worlds is a list");
   std::vector<cvc::nav::sim_world *> ws;
   for (Py_ssize_t j = 0; j < PyList_Size(worlds); ++j)
     ws.push_back(sim_world_from(PyList_GetItem(worlds, j)));
   std::vector<cvc::nav::arm> as = pycvc_nav_lab::arms_of(arms, "pycvc.nav_arms_create");
-  cvc::nav::arms_options o = pycvc_nav_lab::arms_options_of(seed, scene, plant, world, settings,
-                                                            meta, log_path, clear_safety_m);
+  cvc::nav::arms_options o = pycvc_nav_lab::arms_options_of(
+      seed, scene, plant, world, settings, meta, log_path, clear_safety_m, pair_columns);
   auto *h = new pycvc_nav_lab::arms_handle();
   try {
     h->run = std::make_unique<cvc::nav::arms_run>(std::move(ws), std::move(as), std::move(o));
@@ -352,6 +428,34 @@ void nav_arms_set_size(PyObject *handle, int a, PyObject *length, PyObject *widt
                b.empty() ? nullptr : b.data());
 }
 
+// The tick being recorded's pair values ((A, N, N, P) floats, NaN for none): the next tick keeps
+// them.
+void nav_arms_set_pair(PyObject *handle, PyObject *values) {
+  cvc::nav::arms_run &run = *pycvc_nav_lab::arms_from(handle)->run;
+  PyObject *a =
+      PyArray_FROMANY(values, NPY_DOUBLE, 0, 0, NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_FORCECAST);
+  if (!a) {
+    PyErr_Clear();
+    throw std::invalid_argument("pycvc.nav_arms_set_pair: values are an (A, N, N, P) array");
+  }
+  const double *p = static_cast<const double *>(PyArray_DATA(reinterpret_cast<PyArrayObject *>(a)));
+  std::vector<double> v(p, p + PyArray_SIZE(reinterpret_cast<PyArrayObject *>(a)));
+  Py_DECREF(a);
+  run.set_pair(std::move(v));
+}
+
+// An event (cvc::nav::run_log_event) from its JSON (an event line, or its object; json.dumps a
+// dict): kept after the ticks run so far, and streamed.
+void nav_arms_add_event(PyObject *handle, const std::string &event) {
+  cvc::nav::run_log_event e;
+  try {
+    e = cvc::nav::run_log_event::from_json(event);
+  } catch (const std::runtime_error &err) {
+    throw std::invalid_argument(std::string("pycvc.nav_arms_add_event: ") + err.what());
+  }
+  pycvc_nav_lab::arms_from(handle)->run->add_event(std::move(e));
+}
+
 void nav_arms_finish(PyObject *handle) { pycvc_nav_lab::arms_from(handle)->run->finish(); }
 
 long nav_arms_tick(PyObject *handle) { return pycvc_nav_lab::arms_from(handle)->run->tick(); }
@@ -385,8 +489,11 @@ PyObject *nav_run_log_header(PyObject *log) {
 
 long nav_run_log_ticks(PyObject *log) { return pycvc_nav_lab::log_from(log).ticks(); }
 
-// Every column as an array: "t" (T,); each agent column (T, A, N); each arm column (T, A);
-// "leg_tick" (L,) and "leg_goal" (L, N, 2). NaN where a value is not applicable.
+// Every column as an array: "t" (T,); each agent column (T, A, N); each arm column (T, A); each
+// pair column (T, A, N, N) ([k, a, i, j]: from agent i to agent j; NaN on a tick without pairs,
+// "pair.<name>" if the name is an agent or arm column's too) and "pair_tick" (T,) (1 where a tick
+// carries them); "leg_tick" (L,) and "leg_goal" (L, N, 2); "events", a list of dicts
+// (nav_run_log_events). NaN where a value is not applicable.
 PyObject *nav_run_log_arrays(PyObject *log) {
   const cvc::nav::run_log &l = pycvc_nav_lab::log_from(log);
   const npy_intp T = l.ticks(), A = l.arms(), N = l.agents();
@@ -416,7 +523,31 @@ PyObject *nav_run_log_arrays(PyObject *log) {
   const npy_intp L = static_cast<npy_intp>(l.legs().size());
   pycvc_nav_lab::put(d, "leg_tick", pycvc_nav_lab::doubles(ticks, {L}));
   pycvc_nav_lab::put(d, "leg_goal", pycvc_nav_lab::doubles(goals, {L, N, 2}));
+  std::vector<double> has(static_cast<std::size_t>(T));
+  for (long k = 0; k < T; ++k)
+    has[static_cast<std::size_t>(k)] = l.has_pair(k) ? 1.0 : 0.0;
+  pycvc_nav_lab::put(d, "pair_tick", pycvc_nav_lab::doubles(has, {T}));
+  for (std::size_t c = 0; c < l.pair_columns().size(); ++c) {
+    std::vector<double> v(static_cast<std::size_t>(T * A * N * N));
+    std::size_t at = 0;
+    for (long k = 0; k < T; ++k)
+      for (int a = 0; a < A; ++a)
+        for (int i = 0; i < N; ++i)
+          for (int j = 0; j < N; ++j)
+            v[at++] = l.pair_at(k, a, i, j, static_cast<int>(c));
+    const std::string &name = l.pair_columns()[c];
+    const bool taken = PyDict_GetItemString(d, name.c_str()) != nullptr;
+    pycvc_nav_lab::put(d, (taken ? "pair." + name : name).c_str(),
+                       pycvc_nav_lab::doubles(v, {T, A, N, N}));
+  }
+  pycvc_nav_lab::put(d, "events", pycvc_nav_lab::events_list(l));
   return d;
+}
+
+// The events, in order: {tick, end (None for a marker), kind, arm, agent, at (a list or None),
+// label, data, extra}; ticks are tick indices, as a leg's (0 the first tick).
+PyObject *nav_run_log_events(PyObject *log) {
+  return pycvc_nav_lab::events_list(pycvc_nav_lab::log_from(log));
 }
 
 // The legs: {tick, goals ((N, 2) list), nav_stats (a JSON text per arm once the leg ended)}.
@@ -556,7 +687,9 @@ PyObject *nav_replay_view_create(PyObject *log, double at = 0.0) {
 }
 
 // A frame: the play head moves (dt s of wall time), the tables show its tick and, once and on a
-// new choice, the charts. Returns {k, t, leg, arm, agent, book, poses ((A, N, 6))}.
+// new choice, the charts. Returns {k, t, leg, arm, agent, book, poses ((A, N, 6)), pair_column
+// (its name, or None), pair_tick (-1 for none), links (a list: {from, to, value, x0, y0, x1, y1,
+// colour, rgb}), zones (a list: {event, x, y, r, kind, label, slot})}.
 PyObject *nav_replay_view_update(PyObject *view, std::shared_ptr<cvc::app> app,
                                  const std::string &prefix, double dt, bool charts = true) {
   if (!app)
@@ -571,6 +704,33 @@ PyObject *nav_replay_view_update(PyObject *view, std::shared_ptr<cvc::app> app,
   pycvc_nav_lab::put(d, "agent", PyLong_FromLong(f.choice.agent));
   pycvc_nav_lab::put(d, "book", pycvc_nav_lab::str(f.choice.book));
   pycvc_nav_lab::put(d, "poses", pycvc_nav_lab::poses_array(f.poses, v->log().agents()));
+  if (f.pair_column >= 0) {
+    pycvc_nav_lab::put(d, "pair_column",
+                       pycvc_nav_lab::str(v->log().pair_columns()[f.pair_column]));
+  } else {
+    Py_INCREF(Py_None);
+    pycvc_nav_lab::put(d, "pair_column", Py_None);
+  }
+  pycvc_nav_lab::put(d, "pair_tick", PyLong_FromLong(f.pair_tick));
+  PyObject *links = PyList_New(0);
+  for (const cvc::nav::replay_link &l : f.links) {
+    PyObject *o = Py_BuildValue("{s:i,s:i,s:d,s:d,s:d,s:d,s:d,s:s,s:(ddd)}", "from", l.from, "to",
+                                l.to, "value", l.value, "x0", l.x0, "y0", l.y0, "x1", l.x1, "y1",
+                                l.y1, "colour", l.colour.c_str(), "rgb", l.rgb[0], l.rgb[1],
+                                l.rgb[2]);
+    PyList_Append(links, o);
+    Py_DECREF(o);
+  }
+  pycvc_nav_lab::put(d, "links", links);
+  PyObject *zones = PyList_New(0);
+  for (const cvc::nav::replay_zone &z : f.zones) {
+    PyObject *o = Py_BuildValue("{s:n,s:d,s:d,s:d,s:s,s:s,s:i}", "event",
+                                static_cast<Py_ssize_t>(z.event), "x", z.x, "y", z.y, "r", z.r,
+                                "kind", z.kind.c_str(), "label", z.label.c_str(), "slot", z.slot);
+    PyList_Append(zones, o);
+    Py_DECREF(o);
+  }
+  pycvc_nav_lab::put(d, "zones", zones);
   return d;
 }
 
