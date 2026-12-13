@@ -10782,6 +10782,47 @@ that joins relays has these verbs (ari, arigl, arigl-web):
   `relay-device-key`), and `relay-open` reaches only a relay its own network does (a `net.origin`
   grant), as its `relay:` block does.
 
+#### 9.8.11 Media on a link: `link:`
+
+A document sends its mic and camera on a relay link, and shows the other members' cameras from
+it, by naming the link (ARIADNE_CALLS.md §3.2). H is a handle its `relay-open` returned, or
+`"relay"` for its `relay:` block:
+
+| verb / widget | with `link: H` |
+|---|---|
+| `(stream-capture-audio TOKEN (dict ... "link" H))` | the capture is sent on H as this member's mic |
+| `(stream-capture-camera TOKEN (dict ... "link" H))` | ... as its camera |
+| `(stream-set-muted TOKEN M (dict "link" H))` | on H too: the camera's `video.off`, or the mic's chunks not sent |
+| `type: stream_view` with `link: H`, `peer: PID` | that member's camera on H |
+
+- **Nothing is sent without `link:`.** Without it the verbs work as they always have: in arigl's
+  conference mode the conference sends the document's camera and mic, and otherwise a capture is
+  local, and nothing sends it. A document with a camera or mic preview never starts sending them
+  to a room unless it says so.
+- **Only on a link it holds.** A document sends on its own `relay:` block's link, or on a link its
+  own `relay-open` opened. A mounted application that shares its host's connection holds no
+  `"relay"` link, and no application can send on another's handle: the verb answers `ok: #f`, and
+  why.
+- **A link takes in media once the document first names it** (a capture, a mute or a
+  `stream_view` with `link: H`): from then on the members' voices play through the host's one
+  output, and their cameras are streams. Until then the relay's media frames for it are dropped,
+  as they always were for a `relay:` document.
+- **What it shows**, under the link's state (`relays.<H>`, or `relay` for the `relay:` block):
+  `media.<pid>.camera`, the stream token for that member's camera (a `stream_view` can bind it);
+  `media.<pid>.talking`; `media.<pid>.jb.*` and `audio.*`, its jitter buffers, as the conference's
+  are (cvc://components/audio_buffers.ari); and `publish.camera` and `publish.mic`, the tokens it
+  sends. The document sets `peer.<pid>.vol` (a gain, 1 at unity) and `peer.<pid>.muted` there for
+  this host's own mix of each member.
+- **It stops at once** when the capture's stream closes (a camera then shows as off to the others),
+  or when the link closes: what it sent stops, its members' voices leave the mix, and its state
+  goes.
+- **One output.** Every link's voices, and arigl's conference's, mix to one device. A call and the
+  conference can both be open: in arigl's conference mode a document has `relay-open` too, and once
+  a link is open the conference sends only its own participant and takes only its room, as each
+  link does. Muting the conference during a call is the call components' job.
+- **Not on links yet:** the fast lane (a link's media rides its connection) and the room's
+  distance fade (a link's members play at their volume).
+
 ---
 
 ## 10. Async and networking
