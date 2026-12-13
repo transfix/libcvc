@@ -2042,7 +2042,10 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
   // the frames: rt.step below and the conference's pump are frame_scopes. Made by the frame loop
   // once a client's audio is on the output, so a page with no media starts no audio.
   const auto page_audio = cvc::ariadne::conference::media_output::for_app(app);
+#if CVC_ENABLE_WS || CVC_ENABLE_GRPC
+  // Only where a page has relays: their audio is all the clock steps (and web_audio.h is in).
   std::unique_ptr<cvc::media::web_audio::audio_clock> page_audio_clock;
+#endif
 #endif
   ConferenceSession conf;
   // A conference-setup failure must not take down the runtime — fall back to running the document
@@ -2342,9 +2345,11 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         const cvc::ariadne::conference::media_output::frame_scope frame(page_audio.get());
         rt.step(1.0 / fps);
       }
+#if CVC_ENABLE_WS || CVC_ENABLE_GRPC
       if (!page_audio_clock && page_audio->ticks() > 0)
         page_audio_clock = std::make_unique<cvc::media::web_audio::audio_clock>(
             [page_audio] { page_audio->tick(); });
+#endif
       tell_page_ui(page_ui, app, sg.getStatePrefix());
       print_warnings(rt.take_warnings());
       switch_document();
