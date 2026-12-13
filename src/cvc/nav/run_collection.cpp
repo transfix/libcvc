@@ -110,7 +110,8 @@ void flatten(const tj::value &obj, const std::string &prefix,
 std::string resolve_path(const std::string &base, const std::string &p) {
   if (p.empty() || base.empty() || fs::path(p).is_absolute())
     return p;
-  return (fs::path(base) / p).lexically_normal().string();
+  // '/'-separated on every platform, so a path reads the same in a collection made anywhere
+  return (fs::path(base) / p).lexically_normal().generic_string();
 }
 
 std::string relative_to(const fs::path &p, const fs::path &dir) {
