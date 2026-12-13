@@ -756,7 +756,8 @@ build (cyconv §2.5). arimol's parity list is what TexMol computes and shows, no
   in its CI. libcvc needed nothing else beyond arirov's pieces (#1755). Not in it yet: HLS (V4,
   #1816, a disabled menu item until it merges); pockets (T2), T3, T6 and F2Dock are later phases.
 - **AM2 arimol analysis and docking (M):** T3, T4 and T6's windows; aridock mounted for docking,
-  locally and against the F2Dock service (F3, F4).
+  locally and against the F2Dock service (F3, F4). That service is built on the `arisrvx` side as
+  part of the shared world work (Joe, 2026-12-13; TEXMOL-F2DOCK-ARISRV-ROADMAP.md §3.2 F3).
 - **AM3 arimol in the shell, and the retirement (S–M):** as AR3; then TexMol's Qt app retires from
   its master.
 
