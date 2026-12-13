@@ -649,21 +649,23 @@ def run_replay(argv) -> int:
 
 def draw_grid(host, world):
     """A grid world (:func:`grid_world`) drawn: flat ground over its bounds and its blocked cells'
-    boxes."""
+    boxes (its ``info["boxes"]``)."""
     for name in ("ground", "walls"):
         if host.scene.hasGraphics(name):
             host.scene.removeGraphics(name)
     mnx, mny, mxx, mxy = world.bounds
     host.lab.add_mesh("ground", [mnx, mny, 0, mxx, mny, 0, mxx, mxy, 0, mnx, mxy, 0],
                       [0, 1, 2, 0, 2, 3], color=(0.45, 0.50, 0.40))  # fmt: skip
-    if world.boxes:
-        host.lab.add_mesh("walls", *merge([box(*b[:4], 0.0, b[4]) for b in world.boxes]),
+    boxes = world.info.get("boxes") or []
+    if boxes:
+        host.lab.add_mesh("walls", *merge([box(*b[:4], 0.0, b[4]) for b in boxes]),
                           color=(0.80, 0.78, 0.74))  # fmt: skip
 
 
 def grid_world(occ, bounds, kind="grid", height=1.5) -> C.World:
     """A ``pycvc_gl.cars.World`` from an occupancy grid over ``bounds``, its blocked cells drawn
-    as boxes ``height`` m tall (each row's runs merged), on flat ground."""
+    as boxes ``height`` m tall (each row's runs merged, in its ``info["boxes"]``), on flat
+    ground."""
     occ = np.ascontiguousarray(np.asarray(occ, np.uint8))
     rows, cols = occ.shape
     mnx, mny, mxx, mxy = bounds
@@ -680,7 +682,8 @@ def grid_world(occ, bounds, kind="grid", height=1.5) -> C.World:
                 c += 1
             boxes.append((mnx + (c0 - 0.5) * cx, mny + (r - 0.5) * cy, mnx + (c - 0.5) * cx,
                           mny + (r + 0.5) * cy, height))  # fmt: skip
-    w = C.World("flat", occ, tuple(float(b) for b in bounds), None, None, {"source": kind}, boxes)
+    w = C.World("flat", occ, tuple(float(b) for b in bounds), None,
+                {"source": kind, "boxes": boxes})
     return w
 
 

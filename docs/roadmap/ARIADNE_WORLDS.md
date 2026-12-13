@@ -2214,7 +2214,7 @@ the rest.
 | OW7h | **Built** (2026-12-04). **Python on the local holon.** The holon on `AriApp` and the drawn runtime, `set_world_thread` bound; `HostCars` steps through the holon; `WorldEntities` calls take the world lock. | M | OW7e |
 | OW7i | **Built** (2026-12-07, in three parts: (a) a policy, telemetry and rays per entity; (b) collision groups; (c) an archetype's navigator settings). **What the ports need from entities.** A nav policy per entity (`spawn(..., policy=, sha256=)`, as `nav_sim_world_set_policy`); the navigator's telemetry and world-cast rays per entity; collision groups; the plant and `nav.*` settings on archetypes. | L | OW7h |
 | OW7j | **Built** (2026-12-10, in parts: (a) record and replay; (b) restore and keyframed seek; (c) what the run logs read per entity). **Record and replay on the holon world.** Input traces, a state hash, restore and seek, in place of sim_world's `nav_trace_*`. The scrub page's cached run logs come from `Cars`, so they are made again; their 82-logs-identical check does not carry over. | L | OW7h |
-| OW7k | **In progress** (2026-12-10, in parts: (a) the template's cars on its document's own world, built; (b) nav_lab's arms on its document's world, built; (c) `Cars` and its world deleted). **cars.py's own world retired.** CoPH over entities; `Cars`, `World`'s physics role, the world builders (`make_world`, `world_from_data`, `world_from_generated`, `flat_world`, `_rasterize`) and its own drawing deleted. `CarsState`, `CarsLog`, the rasters and the panels stay. | M | OW7i, OW7j |
+| OW7k | **Built** (2026-12-13, in parts: (a) the template's cars on its document's own world; (b) nav_lab's arms on its document's world; (c) `Cars` and its world deleted). **cars.py's own world retired.** CoPH over entities; `Cars`, `World`'s physics role, the world builders (`make_world`, `world_from_data`, `world_from_generated`, `flat_world`, `_rasterize`) and its own drawing deleted. `CarsState`, `CarsLog`, the rasters and the panels stay. | M | OW7i, OW7j |
 | ports | **The demos on it** (outside libcvc). GRL-SNAM: vehicle archetypes in live, fleet and scrub; `HostCars` for `Cars`; the torch squad as pose entities; `SimPacer` and the frame-locked ticks gone; traces on the world's. grl-snam-dbg: the convoy in `arisrvx`'s own holon through `WorldEntities`, its comm force as a force. | L | OW7k |
 
 OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
@@ -2616,6 +2616,28 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
   Not yet: `--scale` other than the world's 0.05 is refused; a replay of a log made before (b)
   turns on today's flat world, a walled square, not the one it ran on; the arms' cars are opaque
   boxes, where the ghosts were see-through.
+
+- **As built (OW7k (c), `Cars` and its world deleted; 2026-12-13).** With (a) and (b) nothing in
+  libcvc drove a `Cars` or built a world of its own, so `pycvc_gl.cars` loses them:
+  - **Deleted.** `Cars` (its `sim_world`, `plant_host` and native CoPH driver), the world
+    builders (`make_world`, `world_from_data`, `world_from_generated`, `flat_world`,
+    `generate`, `building_library`, `_rasterize`), `show_world`, `draw_world` and the Humvee
+    model the template drew for a car of its own. `World` keeps no physics (`geometry`, the flat
+    square's `boxes`): it is what a controller, the rasters and the goals read of a document's
+    world (`host_world`, `world_from_gym`). `draw_cars` and `update_scene` draw goal posts,
+    tracks and predicted paths over a `HostCars`' world, which draws the cars. The Settings panel
+    loses its Plant group (no `plant_host` publishes `nav_plant.*` there now); `nav_plant.vehicle`
+    still names the cars' plant. `has_cars()` asks for `WorldEntities.set_nav_keys`.
+  - **Tests.** `test_pycvc_gl_cars`: a `World` from arrays (its signed distance, free points,
+    contacts), the template's flat world through `host_world`, `settings()` over the keys the
+    world's navigators seed, rollout, rasters and `CarsLog` on states from `state_from`; the
+    template runs (flat, generated, `--uri`, navigator, CoPH), the pieces and `GymCars` as before.
+  - **Docs.** docs/CARS.md's "From a script" steps `HostCars` in cars.ari's world.
+
+  Not yet: libcvc's native CoPH driver (`coph_driver`, which reads the grid and the material
+  layer) drives no document's vehicles; the template's `--controller coph` is `CophControl`, from
+  the cars' state. GRL-SNAM pins libcvc v4.0.10, so its ports (live, fleet, scrub, coph_cars on
+  `C.Cars`) break only when they bump past this release; moving them onto `HostCars` is theirs.
 
 **Open:**
 

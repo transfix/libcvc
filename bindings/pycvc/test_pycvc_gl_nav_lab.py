@@ -171,7 +171,8 @@ if hasattr(pycvc, "nav_scrub_create"):
     occ = np.zeros((5, 7), np.uint8)
     occ[2, 1:4] = 1
     w = L.grid_world(occ, (0.0, 0.0, 6.0, 4.0))
-    check(len(w.boxes) == 1 and w.boxes[0][:4] == (0.5, 1.5, 3.5, 2.5), f"a run, a box: {w.boxes}")
+    b = w.info["boxes"]
+    check(len(b) == 1 and b[0][:4] == (0.5, 1.5, 3.5, 2.5), f"a run, a box: {b}")
 
 # 5. refusals
 check(L.main(["arms", "--headless", "--arms", "x=/no/such.cvcnav"]) == 2, "no such arm: exit 2")

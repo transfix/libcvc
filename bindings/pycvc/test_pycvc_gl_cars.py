@@ -2,25 +2,20 @@
 """pycvc_gl.cars: N Ackermann cars that a controller of yours drives, and its Ariadne template.
 
 Headless, in this process (no GL):
-  1. the worlds: a flat square, a generated world (pycvc.generate_world) and a city from the data
-     store (a city bundle in a temp directory) each give an occupancy grid, a signed distance and a
-     terrain height;
-  2. Cars on nav's bicycle: a straight run is the bicycle's, commands are held to the limits, a NaN
-     leaves a car to the navigator, ranges see the wall, a car in another counts as touching;
-  3. the settings live in the state tree: settings() lists libcvc's keys with their units and
-     ranges, nav.vehicle.vmax set there caps the speed, and (with Jolt) nav_plant.vehicle switches
-     the plant live, the cars keeping their poses;
-  4. the navigator baseline drives and reports its coefficients;
-  5. rollout, local_raster and CarsLog (npz and csv);
-  6. the template, run headless: it logs states, commands, coefficients, rasters and the effective
-     settings; it drives on a generated world and on a city loaded by --uri; --min-arrivals and a
-     controller that raises set the exit code; --copy writes cars.py and cars.ari; CoPH's fleet
-     (Cars(coph=...), --controller coph) drives the cars natively and logs each car's account;
-  7. the pieces another host reuses: cars.ari's panels come from cars_panels.ari by cvc://, a
+  1. a World: a walled square's occupancy grid, signed distance and free points; a car in another
+     counts as touching; the template's flat world as a host's World (host_world);
+  2. the settings live in the state tree: settings() lists libcvc's keys with their units and
+     ranges, as the world's navigators seed them;
+  3. rollout, local_raster and CarsLog (npz and csv), on states from arrays (state_from);
+  4. the template, run headless (its cars the document's world's, HostCars): it logs states,
+     commands, coefficients, rasters and the effective settings; it drives on a generated world and
+     on a city loaded by --uri; --min-arrivals and a controller that raises set the exit code;
+     --copy writes cars.py and cars.ari; CoPH's fleet (--controller coph, CophControl) drives the
+     cars and logs each car's account;
+  5. the pieces another host reuses: cars.ari's panels come from cars_panels.ari by cvc://, a
      state from a host's own arrays (state_from) goes in a CarsLog, the rasters and pictures, the
-     coefficient plots, Cars at given starts and goals, add_args and apply_settings, save_log's
-     meta and exit_code;
-  8. GymCars: the template's controller in a world document (pycvc.WorldGym): the gym's world as a
+     coefficient plots, add_args and apply_settings, save_log's meta and exit_code;
+  6. GymCars: the template's controller in a world document (pycvc.WorldGym): the gym's world as a
      World, the state a CarsState, the navigator's baseline, new goals, a rollout, and --gym
      headless.
 Script-style, like the other pycvc tests; self-skips (exit 0) when the running pycvc predates the
@@ -28,7 +23,6 @@ bindings pycvc_gl.cars needs.
 """
 
 import json
-import math
 import os
 import shutil
 import sys
@@ -39,7 +33,7 @@ import numpy as np
 from pycvc_gl import cars as C
 
 if not C.has_cars():
-    print("pycvc lacks nav_sim_world_override / plant_host — skipping")
+    print("pycvc lacks WorldEntities.set_nav_keys — skipping")
     raise SystemExit(0)
 
 import pycvc  # noqa: E402
@@ -59,6 +53,15 @@ def check(cond, what):
 TMP = tempfile.mkdtemp(prefix="pycvc_gl_cars_")
 
 
+def square(unit=4.84):
+    """A walled square 40 car lengths across, as a World (a grid of half a car length)."""
+    half, cell = 20.0 * unit, 0.5 * unit
+    n = int(round(2 * half / cell)) + 1
+    occ = np.zeros((n, n), np.uint8)
+    occ[0, :] = occ[-1, :] = occ[:, 0] = occ[:, -1] = 1
+    return C.World("flat", occ, (-half, -half, half, half), None, {"source": "flat"})
+
+
 def city_bundle(path, half=100.0, n=41):
     """A city bundle with a gentle slope and no buildings: terrain.json alone."""
     os.makedirs(path, exist_ok=True)
@@ -70,110 +73,65 @@ def city_bundle(path, half=100.0, n=41):
 
 
 try:
-    # 1. the worlds
-    flat = C.flat_world(4.84)
+    # 1. a World
+    flat = square()
     check(
         flat.occ[0].all() and not flat.occ[flat.occ.shape[0] // 2, flat.occ.shape[1] // 2],
-        "the flat square: walled, open inside",
+        "the square: walled, open inside",
     )
     check(flat.sdf.max() > 50.0 and flat.sdf[0, 0] <= 0.0, "its signed distance")
-    gen = C.world_from_generated(C.generate({"seed": 3, "half": 150, "buildings": 10, "trees": 0,
-                                             "rocks": 0, "amp": 10}, app=pycvc.make_app()))  # fmt: skip
-    check(
-        gen.kind == "generated" and gen.info["seed"] == 3 and gen.geometry is not None,
-        "a generated world",
-    )
-    check(0.0 < gen.occ.mean() < 0.9 and not math.isnan(gen.z(0.0, 0.0)), "its grid and terrain")
-    app = pycvc.make_app()
-    pycvc.data_load(app, city_bundle(os.path.join(TMP, "town")), decoder="city_bundle", name="city",
-                    prefix="doc")  # fmt: skip
-    town = C.world_from_data(app, "doc.data.city")
-    check(
-        town.kind == "data" and town.bounds == (-100.0, -100.0, 100.0, 100.0),
-        "a city from the store",
-    )
-    rise = town.z(0.0, -50.0) - town.z(0.0, 50.0)  # terrain.json's row 0 is the north edge
-    check(abs(rise - 0.4) < 0.1, f"its terrain (a {rise:.2f} m rise over 100 m)")
-
-    # 2. Cars on nav's bicycle
-    cars = C.Cars(flat, 2, "kinematic", seed=1)
-    s = cars.state()
-    x0, y0, h0 = s.x.copy(), s.y.copy(), s.heading.copy()
-    for _ in range(20):
-        s = cars.step([0.0, 0.0], [1.0, 1.0])
-    t = 20 * C.DT  # 1.17 s at libcvc's 7/120 s tick
-    check(np.allclose(s.speed, t, atol=1e-4), f"1 m/s^2 for {t:.2f} s: {t:.2f} m/s ({s.speed})")
-    check(np.allclose(np.hypot(s.x - x0, s.y - y0), 0.5 * t * t, atol=0.03),
-          f"{0.5 * t * t:.2f} m covered")
-    check(np.allclose(s.heading, h0, atol=1e-6), "straight")
-    s = cars.step([5.0, 5.0], [100.0, 100.0])
-    check(
-        np.allclose(cars.last_command[0], s.max_steer)
-        and np.allclose(cars.last_command[1], s.max_accel),
-        "held to the lock and the acceleration",
-    )
-    cars.step([np.nan, 0.0], [np.nan, 0.0])
-    check(np.isnan(cars.last_command[0][0]), "a NaN leaves the car to the navigator")
-    ahead = s.ranges[:, np.argmin(np.abs(s.ray_angles))]
-    check((ahead <= s.range_max).all() and (ahead > 0).all(), "the ranges")
+    check(flat.occupied(1e6, 0.0) and not flat.occupied(0.0, 0.0) and flat.z(3.0, 4.0) == 0.0,
+          "off the grid is blocked; flat at 0")  # fmt: skip
+    pts = flat.free_points(np.random.default_rng(1), 4, 10.0, 20.0)
+    check(pts.shape == (4, 2) and (flat.sdf[flat.cells(pts[:, 0], pts[:, 1])] >= 10.0).all(),
+          "free points, clear of the walls")  # fmt: skip
     near = C.collisions(flat, np.array([0.0, 1.0]), np.array([0.0, 0.5]), np.zeros(2),
                         np.full(2, 4.84), np.full(2, 2.18), np.full(2, 3.3))  # fmt: skip
     check(near.all(), "two cars on top of each other touch")
+    from pycvc_gl.ariadne import Host
 
-    # 3. the settings, live in the state tree
-    app = pycvc.make_app()
-    cars = C.Cars(flat, 2, "kinematic", seed=2, app=app, prefix="cars")
-    rows = {d["path"]: d for d in C.settings(app, "cars")}
+    host = Host(mode="headless", name="cars", component_paths=[C.COMPONENTS])
+    host.load(str(C.template_files()[1]))
+    C.bring_up_world(host, "flat")
+    hw = C.host_world(host)
+    check(hw.kind == "flat" and abs(hw.span - 193.6) < 8.0 and hw.occupied(*hw.bounds[2:])
+          and not hw.occupied(0.0, 0.0), f"the flat world, a World ({hw.bounds})")  # fmt: skip
+
+    # 2. the settings, live in the state tree (the world's navigators seed nav.*)
+    cars = C.HostCars(host, 2, "kinematic", seed=2, prefix=host.prefix)
+    for _ in range(3):
+        host.step(1.0 / 30.0)
+        cars.pull()
+    rows = {d["path"]: d for d in C.settings(host.app, host.prefix)}
     check(
         rows["nav.vehicle.vmax"].get("unit") == "m/s" and "max" in rows["nav.vehicle.vmax"],
         "settings() lists libcvc's keys with their units and ranges",
     )
-    check(rows["nav_plant.vehicle"]["value"] == "kinematic", "the plant is a setting too")
-    pycvc.state_set(app, "cars.nav.vehicle.vmax", "3")
-    cars.pull()
-    s = cars.state()
-    for _ in range(100):
-        s = cars.step([0.0, 0.0], [2.0, 2.0])
-    check(np.allclose(s.speed, 3.0, atol=0.05), f"nav.vehicle.vmax caps the speed ({s.speed})")
-    if pycvc.plant_host.available():
-        pos = s.pos.copy()
-        pycvc.state_set(app, "cars.nav_plant.vehicle", "roboracer")
-        cars.pull()
-        s = cars.step([0.0, 0.0], [0.0, 0.0])
-        check(s.driving == "roboracer" and s.length.max() < 1.0, "switched to RoboRacers, live")
-        check(np.allclose(s.pos, pos, atol=0.3), "the cars keep their poses")
-        for _ in range(30):
-            s = cars.step([0.0, 0.0], [-1.5, -1.5])
-        check((s.speed < -0.05).all(), f"a negative acceleration from rest backs up ({s.speed})")
-    else:
-        print("Jolt is not available — skipping the live plant switch")
+    check(rows["nav_plant.vehicle"]["value"] == "humvee", "the plant is a setting too")
+    host.close()
 
-    # 4. the navigator baseline
-    nav = C.Cars(flat, 3, "kinematic", seed=4, navigator=True)
-    d0 = nav.state().goal_dist.copy()
-    for _ in range(200):
-        s = nav.step_navigator()
-    check((s.goal_dist < d0).sum() >= 2, "the navigator drives toward the goals")
-    check(
-        {"alpha", "beta", "potential"} <= set(s.nav),
-        f"and reports its coefficients ({sorted(s.nav)})",
-    )
+    # 3. rollout, rasters, the log, on states from arrays
+    def at(t, x):
+        return C.state_from(flat, x, [-10.0, 0.0, 10.0], [0.0, 0.0, 0.0], [2.0, 2.0, 2.0],
+                            [[60.0, -10.0], [60.0, 0.0], [60.0, 10.0]], t=t,
+                            tick=int(t / C.DT))  # fmt: skip
 
-    # 5. rollout, rasters, the log
-    cars = C.Cars(flat, 3, "kinematic", seed=5)
-    s = cars.state()
+    s = at(0.0, [0.0, 0.0, 0.0])
     p = dict(T.PARAMS)
     paths = C.rollout(T.controller, s, p, flat, steps=20, every=2)
     check(paths.shape == (3, 11, 2) and np.allclose(paths[:, 0], s.pos), "rollout's paths")
+    check((paths[:, -1, 0] > paths[:, 0, 0]).all(), "toward the goals")
+    ahead = s.ranges[:, np.argmin(np.abs(s.ray_angles))]
+    check((ahead <= s.range_max).all() and (ahead > 0).all(), "the ranges")
     r = C.local_raster(flat, s.x[0], s.y[0], s.heading[0], 60.0, 32)
     check(r["occ"].shape == (32, 32) and r["sdf"].dtype.kind == "f", "local_raster")
     check(C.colorize(r["sdf"], occ=r["occ"]).shape == (32, 32, 3), "colorize")
     log = C.CarsLog()
-    for _ in range(5):
+    for k in range(5):
         steer, accel, info = T.controller(s, p)
-        s = cars.step(steer, accel)
-        log.record(s, cars.last_command)
+        log.record(s, (np.asarray(steer), np.asarray(accel)))
         log.coeffs(info["coeffs"], s.n)
+        s = at((k + 1) * C.DT, [0.1 * (k + 1)] * 3)
     log.raster(s.t, sdf=r["sdf"])
     log.meta["note"] = "test"
     z = np.load(log.save(os.path.join(TMP, "log.npz")))
@@ -185,7 +143,7 @@ try:
     rows = open(log.save(os.path.join(TMP, "log.csv"))).read().splitlines()
     check(rows[0].startswith("tick,t,car,x,y") and len(rows) == 1 + 5 * 3, "the csv")
 
-    # 6. the template, headless: its cars are its own document's world's vehicles (HostCars, OW7k)
+    # 4. the template, headless: its cars are its own document's world's vehicles (HostCars, OW7k)
     out = os.path.join(TMP, "run.npz")
     rc = C.run(T.controller, T.PARAMS, cost=T.cost,
                argv=["--headless", "--frames", "40", "--world", "flat", "--log", out,
@@ -237,42 +195,8 @@ try:
                                              "--controller", "navigator", "--log", out])  # fmt: skip
     check(rc == 0 and "coef_alpha" in np.load(out).files, "the navigator's coefficients logged")
     if hasattr(pycvc, "NavCophDriver"):
-        # CoPH's fleet drives the cars natively: Cars(coph=...) and step_coph, then
-        # --controller coph headless, its accounts logged as the coefficients.
-        racers = C.Cars(flat, 2, "kinematic", starts=[[-30.0, -3.0], [30.0, 3.0]],
-                        goals=[[30.0, -3.0], [-30.0, 3.0]], coph={"seed": 5})  # fmt: skip
-        racer = (2.0 * pycvc.vehicle_desc.roboracer().half_extents()[0]
-                 if hasattr(pycvc, "vehicle_desc") else 0.55)  # fmt: skip
-        check(abs(racers.coph_froude() - max(1.0, float(racers.length.max()) / racer)) < 1e-9,
-              "the Froude scale: the car's length over a RoboRacer's")  # fmt: skip
-        s = racers.state()
-        d0 = s.goal_dist.copy()
-        for _ in range(400):
-            s = racers.step_coph()
-        k = racers.coph_coeffs()
-        check(set(k) == {"alloc_residual", "work", "risk_cost", "coph_steps"}
-              and (k["coph_steps"] > 10).all(), f"each car's CoPH account ({k})")  # fmt: skip
-        check((s.goal_dist < d0 - 5.0).all(), f"CoPH drives both cars toward their goals ({s.goal_dist})")
-        check(np.isnan(racers.last_command[0]).all(), "the commands are CoPH's, not a controller's")
-        for _ in range(2000):
-            if s.reached.all():
-                break
-            s = racers.step_coph()
-        check(s.reached.all(), f"both CoPH cars arrive ({s.goal_dist})")
-        s = racers.new_goals([0])
-        d1 = s.goal_dist.copy()
-        for _ in range(300):
-            s = racers.step_coph()
-        check(s.goal_dist[0] < d1[0] - 5.0, f"a new goal after arriving runs the car again ({s.goal_dist})")
-        # CophControl, the same fleet from the cars' state, drives Cars too.
-        cc = C.Cars(flat, 2, "kinematic", starts=[[-30.0, -3.0], [30.0, 3.0]],
-                    goals=[[30.0, -3.0], [-30.0, 3.0]])  # fmt: skip
-        ctl = C.CophControl(seed=5)
-        s = cc.state()
-        for _ in range(400):
-            r = ctl(s)
-            s = cc.step(r[0], r[1])
-        check((s.goal_dist < 60.0 - 5.0).all(), f"CophControl drives Cars ({s.goal_dist})")
+        # CoPH's fleet from the cars' state (CophControl), headless, its accounts logged as the
+        # coefficients.
         rc = C.run(T.controller, T.PARAMS, argv=["--headless", "--frames", "40", "--world", "flat",
                                                  "--cars", "2", "--controller", "coph", "--log",
                                                  out])  # fmt: skip
@@ -288,17 +212,14 @@ try:
     )
     check(C.run(T.controller, T.PARAMS, argv=["--copy", mine]) == 1, "and refuses to overwrite")
 
-    # 7. the pieces for another host: the panels as units, a state from its own arrays, the
+    # 5. the pieces for another host: the panels as units, a state from its own arrays, the
     #    pictures, the flags and settings, the log and the exit code.
     import argparse
-
-    from pycvc_gl.ariadne import Host
 
     host = Host(mode="headless", name="pieces", component_paths=[C.COMPONENTS])
     warns = host.load(str(C.template_files()[1]))
     check(not [w for w in warns if "unit" in w or "import" in w],
           f"cars.ari's panels come from cars_panels.ari ({warns})")  # fmt: skip
-    flat = C.flat_world(4.84)
     s = C.state_from(flat, [0.0, 2.0], [0.0, 0.0], [0.0, 0.0], [1.0, 2.0], [[50.0, 0.0], [0.0, 0.5]],
                      t=1.5, tick=30, driving="mine", nav={"alpha": [0.1, 0.2]})  # fmt: skip
     check(s.n == 2 and s.ranges.shape == (2, 16) and s.world == "flat" and s.t == 1.5,
@@ -324,12 +245,6 @@ try:
     C.plot_coefficients(host, hist, {"alpha": np.array([0.1, 0.2]), "beta": np.array([1.0, 2.0])}, 1)
     check(host.get("plot.coef0_name") == "alpha" and host.get("plot.coef2_name") == ""
           and hist["beta"] == [2.0], "plot_coefficients: the chosen car's coefficients")  # fmt: skip
-    cars = C.Cars(flat, 2, "kinematic", starts=[[0.0, 0.0], [0.0, 20.0]],
-                  goals=[[30.0, 0.0], [0.0, 60.0]], app=host.app, prefix=host.prefix)  # fmt: skip
-    st = cars.state()
-    check(np.allclose(st.pos, [[0.0, 0.0], [0.0, 20.0]], atol=1e-3)
-          and np.allclose(st.heading, [0.0, math.pi / 2], atol=1e-3),
-          "Cars(starts, goals): placed, facing their goals")  # fmt: skip
     p = C.add_args(argparse.ArgumentParser())
     params = os.path.join(TMP, "params.json")
     with open(params, "w") as f:
@@ -348,7 +263,7 @@ try:
           and C.exit_code(4, arrivals=2, min_arrivals=2) == 4, "exit_code: 1, 3 or the document's")  # fmt: skip
     host.close()
 
-    # 8. GymCars: the cars in a world document, run by pycvc.WorldGym.
+    # 6. GymCars: the cars in a world document, run by pycvc.WorldGym.
     if hasattr(pycvc, "WorldGym") and "jolt" in pycvc.physics_backends():
         gym_doc = os.path.join(TMP, "gym.ari")
         with open(gym_doc, "w", encoding="utf-8") as f:
