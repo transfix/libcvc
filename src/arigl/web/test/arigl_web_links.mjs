@@ -352,7 +352,10 @@ async function runCase(site, kase, n) {
     const S = await tx.open(url(sn, rn, both ? 'both' : 'camera'), INJECT);
     const outOf = async t => JSON.parse(await t.eval('JSON.stringify((window.__tap && __tap.out) || [])'));
     const logOf = async t => JSON.parse(await t.eval('JSON.stringify((window.ariadneWeb && window.ariadneWeb.log) || [])'));
-    const say = async t => (await outOf(t)).filter(l => l.startsWith('links_web '));
+    // The document's prints: (print S) writes S as a string, quoted ("links_web Rx1: ok, ..."), as
+    // native arigl's stdout shows it, so the quotes are taken off.
+    const say = async t => (await outOf(t)).map(l => l.replace(/^"(.*)"$/, '$1'))
+                                           .filter(l => l.startsWith('links_web '));
     // Each page has what it waits for on the link.
     let ok = {R: false, S: false};
     for (let i = 0; i < 240 && !(ok.R && ok.S); i++) {
