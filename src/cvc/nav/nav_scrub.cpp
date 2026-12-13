@@ -435,8 +435,12 @@ scrub_scenario grid_scenario(const world_grid &g, int agents, std::uint64_t seed
   cvc::trace_json::append_string(meta, world);
   meta += ",\"agents\":" + std::to_string(agents) +
           ",\"cell_m\":" + cvc::trace_json::number(g.cell()) + "}";
-  return make_scenario(c, g.occupancy, start, goal, seed, "nav-lab:" + world, meta, ticks,
-                       world + ", " + agents_text(agents) + ", seed " + std::to_string(seed));
+  // a world's id names it as it is (its run logs then name the world by it), a label as nav-lab's
+  const bool id = is_world_id(world);
+  return make_scenario(c, g.occupancy, start, goal, seed, id ? world : "nav-lab:" + world, meta,
+                       ticks,
+                       (id ? world.substr(0, 12) : world) + ", " + agents_text(agents) + ", seed " +
+                           std::to_string(seed));
 }
 
 scrub_scenario scenario_from_trace(const std::string &trace_path, long ticks) {
@@ -515,10 +519,17 @@ run_log deploy_checkpoint(const scrub_scenario &s, const std::string &blob, cons
   a.sha256 = blob.empty() ? std::string() : file_sha256(blob);
   a.meta = meta;
   arms_options o;
-  o.seed = static_cast<unsigned>(s.world.seed);
+  o.seed = s.world.seed;
   o.scene = s.name;
   o.plant = on.driving.empty() ? std::string(kScrubKinematic) : on.driving;
-  std::string wj = "{\"world_id\":";
+  // the world by its id when the scenario's is one (WORLD_IDENTITY.md), else by the host's name
+  std::string wj = "{";
+  if (is_world_id(s.world.world_id)) {
+    wj += "\"id\":";
+    tj::append_string(wj, s.world.world_id);
+    wj += ',';
+  }
+  wj += "\"world_id\":";
   tj::append_string(wj, s.world.world_id);
   wj += ",\"scenario\":";
   tj::append_string(wj, s.name);

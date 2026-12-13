@@ -2,6 +2,7 @@
 // stream_view uses, and the terminal widget registered on an FtxuiBackend. Frames are published by
 // hand (publish_external), so every case is deterministic; no producer thread, no GL.
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cvc/ariadne/ariadne.h>
@@ -17,6 +18,7 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -88,6 +90,31 @@ TEST(AriadneStreamView, PullsOnlyFramesNewerThanTheLastDrawn) {
   ASSERT_TRUE(puller.pull("view", s->token(), img));
   EXPECT_EQ(red_at_origin(img), 50);
   s->close();
+}
+
+// How long since a view's last new frame: what shows a peer's camera as paused.
+TEST(AriadneStreamView, KnowsHowLongSinceItsLastNewFrame) {
+  cvc::app app;
+  auto a = open_video(app, "a"), b = open_video(app, "b");
+  sx::stream_view_puller puller(app);
+  cvc::image img;
+  EXPECT_LT(puller.since_frame_s("view"), 0.0); // no such view
+  EXPECT_FALSE(puller.pull("view", a->token(), img));
+  EXPECT_LT(puller.since_frame_s("view"), 0.0); // bound, no frame yet
+  publish(*a, 10, 0, 0);
+  ASSERT_TRUE(puller.pull("view", a->token(), img));
+  const double fresh = puller.since_frame_s("view");
+  EXPECT_GE(fresh, 0.0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  EXPECT_FALSE(puller.pull("view", a->token(), img)); // the same frame: not new
+  EXPECT_GE(puller.since_frame_s("view"), fresh + 0.025);
+  publish(*a, 20, 0, 0);
+  ASSERT_TRUE(puller.pull("view", a->token(), img));
+  EXPECT_LT(puller.since_frame_s("view"), 0.025);
+  EXPECT_FALSE(puller.pull("view", b->token(), img)); // switched: none from b yet
+  EXPECT_LT(puller.since_frame_s("view"), 0.0);
+  a->close();
+  b->close();
 }
 
 TEST(AriadneStreamView, FollowsATokenSwitchAndAReopenUnderTheSameToken) {

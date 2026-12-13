@@ -1911,6 +1911,331 @@ SH17d lands in eight PRs, SH17d-1 to SH17d-8, each with its tests, and each adds
   or reset takes it. A delete the shell makes under the mount leaves the buffer counted until the
   mount closes: an overcount, never an undercount.
 
+**SH17d-2: readers read from memory.**
+
+- **Each reader a sandboxed document reaches takes bytes.** The volume, geometry, point-class and
+  contour handler interfaces gain `can_read_from_memory` and `read_from_memory` (a default that
+  refuses), with free `read_*_from_memory` and `can_read_*_from_memory`:
+  - RawIV and MRC share a bounds-checked reader of a file or of memory (`volume_bytes.h`). RawIV's
+    dimension product that wraps to 0 and MRC's negative or wrapped dimensions are now refused;
+  - OFF and cvc-raw meshes;
+  - contours (`.contour`, `.ser` and its sections, `.cvcc`), the sections found by name among the
+    files in memory;
+  - `.vgr` and `.pts` point classes;
+  - Assimp's embedded PNG, JPEG, GIF, BMP and WebP textures through `decode_image`, with no
+    temporary file. Other embedded formats (TGA) still spill.
+- **The data store's decoders use them** (`decode_mesh`, `decode_volume`, `decode_point_classes`,
+  `decode_contours`). A format only a path-based reader reads still goes through a temporary
+  directory, and `data_decode_spills(app)` counts each time it does.
+- **Tested**: each format read from memory equals it read from its path; the sandboxed formats
+  never reach a temporary directory (`data_decode_spills` stays 0), while `.rawv` does once.
+
+**SH17d-3: data entries decoded in the sandbox process.** In two PRs: 3a, the buffers and their
+channel; 3b, the routing.
+
+- **Buffers cross in chunks, both ways** (3a, `sandbox_buffers.h`). One `SandboxBuffers` at each
+  end of the pipe:
+  - `offer` keeps a buffer as 1 MiB chunks, each named by its sha256, as views of its bytes (no
+    copy), and names it in a `SandboxBufferRef`: an id, the codec's type name (or `bytes`), its
+    size and its digests. A control message carries the ref as a map;
+  - `pull` refuses a ref past what may be taken, or of a type `check_buffer` does not know, before
+    it asks for any chunk. It then asks for each chunk with the pipe's `ChunkRequest`, one at a
+    time on the caller's thread, checks each against its digest and size, and checks a typed
+    buffer whole, with the caller's caps;
+  - at most 64 MiB waits on offer at the sandbox process's end. The shell's end offers the store's
+    own bytes, so it has no bound;
+  - `stop()` ends a pull at its next chunk and drops what was on offer.
+
+  `state_transport_pipe::set_chunk_source` answers a `ChunkRequest` from the end's offers before
+  the shard's blob store, so no new frame kind was needed.
+- **Three more codecs**, on SH17d-1's pattern (a walk that checks the counts against the bytes
+  before anything is allocated, strict for a sandbox process): `cvc.point_classes.v1`,
+  `cvc.contours.v1` and `cvc.height_field.v1`. Strict means: three finite colour components,
+  named classes and components, no negative voxel index, variable or timestep, finite vertices and
+  spacing, slices and their components in order, and a height field's materials one per cell or
+  none. `max_vertices` also bounds point classes' points, contours' vertices and a height field's
+  samples, and `max_triangles` its two triangles per cell. Every encoder now takes the object or a
+  `shared_ptr` to it, as the data store keeps one. The write gate's list is `check_buffer`'s, so a
+  sandbox process's inline `set_data` of these kinds is admitted and checked too.
+- **The routing** (3b, `sandbox_readers.h`). The shell fetches, the sandbox process decodes, the
+  shell checks and keeps:
+  - `start_sandbox` gives the mount a `SandboxDecodeRoute` and registers it with the data store
+    for the mount's scope (`DataStore::set_decode_route`). `bind` sets `DataSpec::process` to that
+    scope for every request bound under it (a `data:` block, `data-load`, `data-open`). The
+    process is part of the request's key, so a mount's decoded data is its own and is shared with
+    no request decoded in the shell;
+  - the store fetches and unpacks as before, then hands the files to the route on the load's
+    worker thread, holding nothing of the store's. The decoders that parse nothing (`files`,
+    `bytes`, `text`) still run in the shell;
+  - the route offers the files and asks the process: `{k: decode, job, as, uri, sandbox, files}`.
+    `ari-sandbox` runs the same decoder (`run_data_decoder`) on a thread of its own, in an app of
+    its own (not the replica's), into a scratch node. It offers each output's data as a typed
+    buffer and the outputs' names and values as one CBOR list, `[path, value, buffer, held]`
+    entries. It replies `{state, buffers}`, or `{error}` in the decoder's own words;
+  - the route pulls the list (at most 16 MiB), then each buffer, with `sandbox_buffer_caps()` and
+    what is left of the mount's memory cap. It refuses by name: an output named for one of the
+    store's own keys, an empty word in a name, past 20000 outputs, a buffer named twice or by
+    none, and bytes held other than as the store holds them. Then it writes the outputs as the
+    decoder would have, each payload held as the decoder held it (`shared_ptr<const T>` for the
+    built-ins), and sends `decode.done` so the process drops its offers. A decode the shell gave up
+    on is dropped when it ends, unanswered;
+  - `stop_sandboxed` takes the route's process away: a decode in progress fails, and a request
+    whose mount has no running process fails with "its sandbox process is not running";
+  - the process names a `readers` capability in its Hello, and the route asks only one that does.
+- **Memory.** The route keeps a ledger of each store node's last decode (its buffers' bytes).
+  `measure_mounts` adds it to the mount's memory account, and gives the route what is left of the
+  cap, which a pull refuses past.
+- **Tested**:
+  - in `ariadne_sandbox_buffers_test` (3a): every size up to 2.5 MiB arrives the same, each of the
+    six kinds crosses and passes its check, size and type are refused before any chunk is asked
+    for, a tampered, short or withdrawn chunk is refused naming it, and both directions work
+    across two pipe transports;
+  - in `state_volume_codec_test` (3a): the three codecs round trip, are checked before they
+    allocate, and are refused truncated, forged, or past the caps;
+  - in `ariadne_sandbox_readers_test` (3b, against a real `ari-sandbox-test`): each format on the
+    sandbox's list (OFF, RawIV, MRC, `.vgr`, `.cvcc`, `.contour`, JSON and a heightfield) lands as
+    it lands decoded in the shell, the same outputs, values and payloads. A decoder's error comes
+    back in its own words. The shell refuses by name an index out of range, a 9000-px picture, a
+    malformed buffer header, an output named `status`, a payload no buffer carries, and a buffer
+    past the memory cap's rest. A crash in a decoder stops only its process. The store sends what
+    is bound under the scope to the process, and decodes what is bound elsewhere, and `text`, in
+    the shell;
+  - in `ariadne_sandbox_replica_test`: a mount's `data:` volume opens through its process, lands
+    as decoded in the shell, and counts against the mount's memory. A crash stops it, and a reload
+    then fails saying so.
+- **Left for later.** A typed buffer is copied once more as it is decoded in the shell (the
+  registry decodes from a `std::vector`). Generators (`data-generate`) and `DataStore::put` still
+  run in the shell: they are the host's code, not a reader of a stranger's bytes.
+
+**SH17d-4a: a mount's pictures decoded in its process.** 4.6's second reader: the image cache's
+decode, for every `ImageRequest` whose scope is a mount's that runs in a process of its own.
+
+- **Routing.** `ImageCache::set_decode_route(scope, route)` (`media.h`). `start_sandbox` registers
+  the mount's `SandboxDecodeRoute` for its scope (`picture_route_of`), beside the data store's
+  route; `image_cache()` is unchanged. A request whose scope is the mount's or under it (the
+  innermost route's) is still fetched in the shell, through the sandbox's checks (4.12: its own
+  directory, PNG, JPEG), then its bytes go to the route instead of the decoder. The picture keys
+  apart: its base and boxes carry "decoded by <scope>" as an owner, so the same URI shown by the
+  shell or another mount is fetched and decoded on its own, and never shares a raster with it.
+  The browser page never decodes a routed picture.
+- **One decoder, both sides.** `media::decode_picture(bytes, ask)` is what the cache ran before
+  (`decode_image_animation`, each frame downscaled with a box filter to the cache's long side,
+  2048 px), moved out of the cache. The shell runs it for its own pictures, and `ari-sandbox` for
+  a mount's, so a routed picture is the same pixels as one decoded here.
+- **What crosses.** The route offers the bytes and asks
+  `{k: picture, job, buffer, max_px, max_side, max_pixels, max_bytes}` (the cache's long side and
+  decoder caps). The process replies `{frames, delays}`, each frame a `cvc.image.v1` buffer and
+  the delays only for an animation, or `{error}` in the decoder's own words. The route refuses past
+  1 to 512 frames, delays that don't match them, and a frame of another type. It pulls each frame
+  with `sandbox_buffer_caps()` narrowed to the long side asked for and the decoder's pixel cap, and
+  what is left of the mount's memory cap. Bytes past the decoder's byte cap are refused before they
+  are offered, in `decode_image`'s words. The cache checks the answer again before it keeps it
+  (`routed_refusal`: frames present, RGBA8, within the long side and the pixel cap, delays
+  matching), so it takes no route's word for its pictures. Then it fits the boxes as for any
+  picture.
+- **Memory.** `ImageCache::routed_bytes(scope)` is what the cache keeps of the scope's pictures,
+  decoded and fitted. `measure_mounts` adds it to the mount's weighed state. With its process
+  stopped, a picture fails with "its sandbox process is not running", and is asked for again
+  after the cache's retry (30 s).
+- **Capability.** The process names `pictures` in its Hello; the route asks only one that does.
+  `decode.done` ends a picture's job as it ends a decode's.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: a PNG and an animated GIF decoded in the process come back
+    as `decode_picture` gives them here, frame for frame and delay for delay. The shell refuses
+    by name bytes no decoder takes (the decoder's words), bytes past its cap, a frame past the
+    long side asked for, a malformed header, and a frame past the memory cap's rest. The cache
+    sends a mount's scope's pictures to its process, fits them to the same raster as here, keeps
+    them apart from the same picture elsewhere, and counts them for the scope. With the process
+    gone, a picture of it fails saying so;
+  - in `ariadne_sandbox_replica_test`: a mount's `image:` widget shows a picture its process
+    decoded, and the mount's memory counts it.
+- **Left for later.** Icons decoded before any sandbox process exists, and `ari` showing a picture
+  (SH17d-4b, below). SH17f's move-out gives a moved application no route yet: a later SH17d PR
+  adds it once SH17f has landed.
+
+**SH17d-4b: icons in a decode-only process, and `ari` showing a picture.** 4.6's icons: the
+pictures another document names, which the shell shows before that document runs anywhere.
+
+- **Which.** An application's icon in a menu item's `icon: { bind: KEY }` set: one a program wrote
+  there. `shell.ari` writes each entry's `meta.icons` there from `(app-info)`, for the Launcher and
+  the Apps menu. `menu_look` asks the image cache for it with `ImageRequest::decode_apart` when the
+  document showing it is one of the shell's own (a local scope), with a `mounts:` slot of its scope
+  whose `processes:` has `own` on, in a shell that starts processes (`icons_apart`). An icon a
+  document lists itself (`icon:` as a list) is its own picture, and a mount's pictures go to its
+  own process (SH17d-4a).
+- **The cache.** `ImageCache::set_apart_route(route)`. A picture asked for apart goes to that
+  route, unless its scope has a route of its own (a mount's comes first), and is keyed apart
+  ("decoded by (the decode-only process)"): it never shares a raster with the same picture decoded
+  here. With no apart route it decodes here, as before: with the setting off, or in a build without
+  sandbox processes (SH17-Q9).
+- **The process.** `SandboxDecodeOnly` (`sandbox_readers.h`), made at the first icon sent apart,
+  is the cache's apart route. At its first picture it starts `ari-sandbox --decode` and waits for
+  its Hello. Its launcher is its own (the shell's options with `--decode`, two at once: one closing
+  and the next starting), so it takes none of the slots the user's limit counts. Each picture then
+  goes as a mount's does (SH17d-4a's `picture`: its frames pulled past no cap, checked again by
+  the cache). Once no picture has been asked for 10 s, and none is in progress, the shell closes it
+  (`close_idle`, each frame from `watch_sandboxes`). One that stopped on its own is started again
+  at the next picture: a crash costs that picture alone.
+- **Decode-only.** `--decode` takes the readers' kinds alone: an `open`, `links` or a program's
+  kind closes its pipe ("a decode-only process takes no open"), so it never holds an application
+  or runs a program. Its Hello names `decode-only`, and the shell refuses one that does not.
+- **`ari`.** A picture decoded in a process reaches the terminal through `Backend::set_image`, as
+  one decoded here (4.12): FTXUI and tvision draw it in half-block cells.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: the decode-only process starts at the first picture, decodes
+    it as `decode_picture` does here and names `decode-only`; an open closes it; idle past its time
+    it is closed, and the next picture starts another. The cache sends a picture asked for apart to
+    its apart route, keeps it apart from the same picture decoded here, still sends a mount's to its
+    process, and decodes one not asked for apart here;
+  - in `ariadne_sandbox_replica_test`: an application's icon in the shell's Apps menu is decoded in
+    the decode-only process, before any application's process exists, and drawn here; with the
+    setting off it is decoded here. On FTXUI and tvision, an application's `image:` decoded in its
+    process shows in half-block cells;
+  - `src/ari/tests/shell_sandbox_tmux_test.sh` (Linux, tmux): `ari run` on FTXUI and tvision shows
+    a sandboxed application's picture, decoded in its process.
+- **Left for later.** SH17e confines the decode-only process with the others. The data entries and
+  pictures of an application SH17f moved out get their route in a later SH17d PR.
+
+### 5.6 As built in SH17f
+
+SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as section 6 left them
+(#1767 changed none of them), and adds one field to `restore_env`.
+
+**Where it is.**
+
+- The shell's side is in `ariadne.cpp`: `MoveOut`, a move under way, which a `MountSlot` holds
+  until it ends; `can_move_out`, `begin_move`, `move_if_wanted`, `step_moves`, `try_move`,
+  `finish_move`, `restart_move`, `roll_back_move` and `move_holds`. Each frame's step runs first in
+  `watch_sandboxes`.
+- The child's side is in `SandboxPrograms` (`sandbox_programs.cpp`): `adopt`, `thaw` and `post`
+  from the shell, `adopted` back.
+- `inc/cvc/ariadne/sandbox_move.h` holds the protocol, its constants (`kMoveTrySeconds` 1,
+  `kMoveAckSeconds` 5, parts of 1 MiB, at most 64 MiB), the subtree codec, and the per-app
+  forwarder for moved pids.
+
+**The move.**
+
+1. **Started** from the application's menu (*Move to its own process*, `builtin_event`'s
+   `move-out`), or by `reconcile_mounts_once` when the slot's `processes.own` is on while the
+   application runs in process (`move_if_wanted`). It is offered for a top-level application from
+   a file or the network, running in the shell's process, in a shell whose `SandboxOptions` can
+   start processes, under a local parent. The new process starts at once (`starting`); the
+   application runs on in process until it answers.
+2. **Tried** each frame (`trying`, `try_move`), on the host thread between pumps, under the
+   document scheduler's `pump_owner_scope`:
+   - the family is every live process with the Runtime's owner whose scope is under the mount, as
+     `quit_app` finds them;
+   - a member in an action or spawn group (S3b, S3d) refuses the try: one scheduler must hold the
+     whole family;
+   - each member is frozen (MC.3a), then one `snapshot_family` writes them all with the mount's
+     subtree and its residents' tick channels as the key roots. Any refusal (MC.6's checks: a
+     call in flight, data work, a lock held or waited for, an outsider sharing an object) thaws
+     them all, and the reason is kept. (A program's `msg-send` carries text or bytes in a new
+     envelope, so a family shares an object with an outsider only through the host: a value the
+     shell posted both on the family's key and on another, where it waits.)
+   - before the snapshot, the mount's subtree is walked (`move_state_refusal`, links not
+     followed): a node holding data refuses the try, naming the node. The mount's state crosses
+     as values through the replica, which carries no node's data, so what the application stored
+     with `state-data-set` (bytes, a value, an object instance as DI-3 stores it) or a host put
+     there would be lost in the process. The family runs on here with it. A data entry is not
+     under the mount (the data store's root), so it does not hold a move;
+   - after `kMoveTrySeconds` from the first try, the move is given up with the last reason.
+3. **Sent.** The snapshot is a state subtree, which the move carries as CBOR
+   (`encode_move_snapshot`: a flat pre-order list, so depth costs no stack). A node holding a host
+   object (`data()`) refuses it. The shell opens the new process's replica, so the mount's state
+   goes first, then a link with the budgets and each member's scope. Then `adopt` goes in parts,
+   the last one carrying the manifest: each member's pid and what the shell kept it as (a mount's
+   resident with its channel, body and functions; a started program with the id its end is
+   reported under, whose `done` the link's pending table now holds; or a child). The family stays
+   frozen in the shell (`sent`). An action started under the application meanwhile is held, and its
+   resident is neither restarted nor woken (`move_holds`). Until the move finishes, the new
+   process's replica is the move's (`MoveOut::replica`), not the slot's. Each frame
+   `feed_move_replica` lends it to the slot for one `feed_replica`, so whatever that function gives
+   a replica (the holes, 5.4's links, the world's keys) reaches it as it reaches a slot's. The
+   move's replica is made as a slot's is, so it checks SH17d-1's buffer codecs (5.5) from the
+   start. `measure_mounts` weighs a replica's buffers through `slot.replica` only, so it does not
+   weigh the move's until the move finishes; there is nothing to weigh before then, since the
+   child restores the family frozen until `thaw`.
+4. **Restored** in the child: `restore_family(..., family_pids::keep)`, each member in a context
+   its program host builds for the member's scope, as a started program's (MC.7), charged to that
+   scope's frame account (`restore_env::account`, which `restore_with` and `restore_family` now
+   apply). The kept pids join `foreign_pid`'s own set, so the child's `ps`, `kill`, `pause` and
+   `resume` take them. Then it answers `adopted`.
+5. **Finished** on an empty refusal (`finish_move`):
+   - `set_moved_place` points the router's forwarder for `sandbox:<sub>` at the process, so the
+     shell's `(kill PID)` for a moved pid reaches it there (MC.8; only a kill is forwarded);
+   - `moved_away`, then the copies are killed and reaped, and the bookkeeping that named them goes
+     (`live_actions_`, the residents, now the process's, `spawned_children_`);
+   - `take_pending_messages` gives what was sent on the family's keys since the snapshot, which go
+     on as `post`;
+   - the process, replica and link become the slot's, the slot is marked as its own process, and
+     `thaw` lets the family run there. The held actions are submitted again, now to the process.
+6. **Rolled back** on a refusal, when the process stops, after `kMoveAckSeconds` with no answer,
+   when the application closes, or on Quit: the family is thawed in the shell, the process is
+   killed, held actions are started in process, and the feed says *&lt;name&gt; was not moved to
+   its own process: &lt;why&gt;*. A move the setting began and gave up on is not tried again until
+   the setting goes off and on (`move_given_up`).
+
+**A delivery while the snapshot crosses.** A frozen receiver still takes a delivery (MC.3a), and its
+copy in the child, restored from the snapshot, still waits for it. So the shell records what each
+member parked on a channel waited for at the snapshot. If, at the answer, one no longer waits for
+it, the try is void (`restart_move`): the family is thawed and runs on here with the message, the
+process is killed, and a new one takes the next try within the same second. The shell's own posts
+on the family's keys are only its tick wakes, which `move_holds` stops while it is frozen; this
+covers a post from the host and a send from one of the shell's programs.
+
+**Tested** in `ariadne_sandbox_move_test`, against a real `ari-sandbox-test`, through the shell:
+
+- `AFamilyMovedMidRunEndsAsAnUnmovedOneDoes`: 400 frames of work moved part way; the same result
+  and the same step count as an unmoved run, and nothing of it left in the shell's process;
+- `ScopesThatForksShareStayShared`: a fork's child and its parent, moved while both wait, still
+  share a list and a closure's scope;
+- `ParkedReceiversGetTheirMessages`: a receiver moved while parked gets, in order, the messages
+  that waited on its key and those sent after; `AMessageTakenWhileItCrossesIsNotLost`, with
+  `--test-slow-adopt`, a message the shell posts while the snapshot crosses;
+- `RefusedWhileACallIsInFlightThenMadeOnceItEnds`, `RefusedWhileALockIsHeldThenMadeOnceItIsLetGo`
+  and `RefusedWhileAnObjectIsSharedWithTheShellThenMadeOnceItIsNot` (a list the shell posted to
+  the application and to a channel of its own: moved once a program of the shell's took the
+  other message);
+- `GivenUpAfterASecondWithTheReason`;
+- `AFailureLeavesTheInProcessFamilyRunning` (`--test-refuse-adopt`) and `NoAnswerIn5sRollsItBack`
+  (`--test-ignore-adopt`);
+- `TurningTheSettingOnMovesARunningApplication`: the resident moves with its pid, `init:` does not
+  run again, and the shell's `(kill PID)` for the moved pid reaches it, after which the process
+  restarts the resident with a pid of its own range;
+- `AnObjectInstanceKeepsItsClassAndIsRebuiltWithTheReadersThere` (DI-1 to DI-7, #1764): an
+  instance in the family's heap keeps its class and methods in the process, and one stored there
+  after the move is rebuilt with the class its name means in a frame the move restored, as in an
+  unmoved run;
+- `DataItStoredHoldsTheMoveUntilItIsDeleted`: an instance stored with `state-data-set` before the
+  move gives it up, naming the node; once deleted, the application moves;
+- `MoveSnapshot.ASubtreeCrossesAndAHostObjectDoesNot` and
+  `MoveSnapshot.DataUnderTheMountRefusesAMoveAndALinkIsNotFollowed`.
+
+**Left for later.**
+
+- Data stored under the mount holds the move rather than crossing with it. Carrying it means
+  sending each node's data with the state (a stored value through the value codec, bytes as
+  they are) and admitting it on the process's side.
+- A family with a member in an action or spawn group is refused rather than gathered from its
+  groups first.
+- Of the controls the router forwards for a moved pid, only a kill reaches the process: the
+  protocol has no pause, resume, signal or priority for one pid, so the forwarder refuses those.
+- SH17d's decode route (3b, #1797). `finish_move` gives a moved application no
+  `SandboxDecodeRoute`, so what it binds after the move is still decoded in the shell, as what it
+  bound before is. SH17d wires it once this has landed:
+  - The hook goes in `finish_move`, after the slot takes the process, replica and link and is
+    marked as its own process, and before `thaw`: make the slot's route, register it with the data
+    store for the mount's scope and give it the slot's process, as `start_sandbox` does. A request
+    takes its process when it is bound (`DataStore::bind`), so what was bound before the move
+    stays decoded in the shell, and only what is bound after goes to the process.
+  - Before that, in the sent phase, per-replica work keyed by `slot.replica` in `pump_sandboxes`
+    does not reach the move's replica. Work added to `feed_replica` does.
+  - The shell's buffers for a decode are its route's (`SandboxDecodeRoute::set_process` attaches
+    a `SandboxBuffers` and the pipe's chunk source to the process), so with no route a moving or
+    moved application has none on offer. The move's own parts are control messages, not chunk
+    requests. `stop_sandboxed` and `measure_mounts` skip a slot with no route.
+
 ## 6. state_exec prerequisites: Stage M's codec part
 
 The commits below are Stage M's codec part (td 4.20, 7), extended to families. They are labelled

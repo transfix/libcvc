@@ -44,6 +44,8 @@ inline void encode(const cvc::pose_snapshot &in, ::cvc::transport::v1::PoseSnaps
     o->set_wy(e.wy);
     o->set_wz(e.wz);
     o->set_steer(e.steer);
+    if (!e.joints.empty())
+      o->set_joints(e.joints);
   }
   for (std::uint32_t g : in.gone)
     out->add_gone(g);
@@ -74,6 +76,7 @@ inline cvc::pose_snapshot decode(const ::cvc::transport::v1::PoseSnapshot &in) {
     e.wy = o.wy();
     e.wz = o.wz();
     e.steer = o.steer();
+    e.joints = o.joints();
     out.entries.push_back(std::move(e));
   }
   out.gone.assign(in.gone().begin(), in.gone().end());

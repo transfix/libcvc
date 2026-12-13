@@ -1,8 +1,8 @@
 # The nav lab: policies side by side, run logs, replays and the scrubber
 
-cvc::nav compares navigation policies. Several of them run side by side, each in its own world,
-on the same world from the same starts to the same goals with the same seed, stepped tick for tick
-together: these are the **arms**. What each arm did, tick by tick, is its **run log**. The Stats
+cvc::nav compares navigation policies. Several of them run side by side, each driving vehicles of
+its own from the same starts to the same goals with the same seed, stepped tick for tick together:
+these are the **arms**. What each arm did, tick by tick, is its **run log**. The Stats
 and Ledger windows show the run log at a tick, and a **replay** plays it back. The **scrubber**
 deploys every checkpoint of a training run the same way, to watch a policy learn.
 
@@ -21,7 +21,8 @@ python -m pycvc_gl.nav_lab scrub run/history.jsonl
 the Ledger with its books (the residual 0), the plant ledger n/a on this plant.*
 
 The logic is the library's (`cvc/nav/nav_arms.h`, `run_log.h`, `nav_panels.h`). The Python
-module builds the worlds, draws the ghosts and wires the events. A C++ Ariadne host or a browser
+module turns on its document's world, spawns each arm's cars into it, draws the tags, tracks and
+ghosts and wires the events. A C++ Ariadne host or a browser
 page shows the same cells through the same functions.
 
 Contents:
@@ -58,12 +59,36 @@ follow are the new leg's.
 An arm runs exactly as its policy would alone. Its world is its own, and stepping it inside the
 run is the same `sim_world::step` (gtest `NavArms.AnArmRunsBitForBitAsItsPolicyAlone`).
 
+### Arms on a document's world
+
+Training arms share one world (ARIADNE_WORLDS.md §18.11, OW7k): each arm's vehicles are the
+document's own, in a collision group of their own, so the arms drive through one another and see
+the same terrain, water and clock. `WorldVehicles::begin_arms(ids, arms, options)`
+(`cvc/ariadne/world_vehicles.h`; pycvc's `WorldEntities.begin_arms`) takes each arm's nav@1
+vehicles, which must be the whole of a navigator of their own (one plant and collision group per
+arm, all placed, agent i the i-th). The world's navigators are the run's worlds: each time the
+world's navigator ticks, it records every arm's navigator after it stepped, with that step's wall
+time (`record` and `end_tick`). `arms_retarget(goals)` starts a leg, each vehicle's goal moving
+with it, and `arms_log()` is the run's log, which outlives the run. The run ends, its end line
+written, before an arm's navigator gains or loses a vehicle or is made again (a spawn on it, a
+despawn, a new grid, a restart, a restore); a vehicle on another navigator comes and goes without
+ending it. It is not in a saved state or a world trace. gtest
+`AriadneWorldVehicles.ArmsOnTheWorldRecordEachArmsNavigator` covers it.
+
 In `pycvc_gl.nav_lab arms`:
+- The world is the document's (`nav_lab_arms.ari`): `run.world` (`--world`) picks the scene's
+  source, `data` (Austin, 600 m of it), `generated` (the `world.*` keys) or `flat` (a walled
+  square).
 - An arm is `default` (libcvc's built-in policy, with constant coefficients alpha 1, beta 3,
-  gamma 4) or `NAME=PATH.cvcnav`.
+  gamma 4) or `NAME=PATH.cvcnav`. Each arm's cars are the world's vehicles
+  (`pycvc_gl.cars.HostCars`), drawn as boxes in the arm's colour, with a tag and a track.
 - `--cars N` puts N agents in every arm.
-- `--plant` names the plant (`kinematic`, `humvee`, `roboracer`, `dynamic:humvee`, ...).
+- `--plant` names the plant (`kinematic`, `humvee`, `roboracer`, `dynamic:humvee`, ...) over the
+  document's archetypes.
 - `--retarget-at T` retargets at T seconds.
+- Headless, the world runs one navigator tick a frame on a paused clock, so a run's log does not
+  depend on the machine's pace. Drawn, the world runs on its clock (Paused, Speed), and Step runs
+  one navigator tick.
 
 Measured on open ground, the arms tie except near walls and near the goal, because every arm
 saturates its acceleration toward the goal.
@@ -139,6 +164,8 @@ the log to look at it.
  "columns":{"agent":["x","y",...],"arm":["ms","stats.clear_min_m",...]}}
 {"leg":{"index":0,"tick":0,"goals":[[x,y],...]}}
 {"tick":1,"t":0.05,"agent":[[[...values...],...],...],"arm":[[...],...]}
+{"event":{"tick":120,"end":480,"kind":"<prefix>.zone","arm":-1,"agent":-1,"at":[x,y,r],"label":"...","data":{...}}}
+{"tick":2,"t":0.1,"agent":[...],"arm":[...],"pair":[[[null,[0.98,21.5],...],[[0.97,20.1],null,...],...]]}
 ...
 {"leg_end":{"index":0,"tick":240,"nav_stats":[{...},...]}}
 {"leg":{"index":1,"tick":240,"goals":[[x,y],...]}}
@@ -147,24 +174,76 @@ the log to look at it.
 ```
 
 - **The header** holds:
-  - the version that wrote it, the tick, the frame and its centre, the seed, the scene and the
-    plant;
+  - the version that wrote it, the tick, the frame and its centre, the seed (an exact integer, up
+    to 2^64 - 1), the scene and the plant;
   - each arm: its name, its colour slot, its policy's key in its world, and its file with that
     file's SHA-256;
   - each agent's start;
-  - `world`, the host's keys that rebuild the world. pycvc_gl.nav_lab writes `run.*`, and with a
-    generated world its `world.*` keys too;
+  - `world`, the world it ran on (below) and the host's keys that rebuild it. pycvc_gl.nav_lab
+    writes `run.*`, and with a generated world its `world.*` keys too;
   - `settings`, the settings the run used (`nav.*`, `nav_plant.*`);
   - `meta`, the host's own;
-  - the columns.
+  - the columns: `agent`, `arm`, and `pair` when the log has pair values.
 - **A tick** holds:
   - per arm, per agent, a value per agent column: the pose (`x`, `y`, `heading`, `speed`), the
     goal, `reached`, the drive mode, the size (`length`, `width`, `wheelbase`), every drive
     telemetry field (`tel.<field>`), the books (`book.<name>`) and the plant ledger
     (`plant.<key>`);
-  - per arm, a value per arm column: `ms` and the Stats row (`stats.<column>`).
+  - per arm, a value per arm column: `ms` and the Stats row (`stats.<column>`);
+  - with pair columns, `pair`: per arm, an N x N array (N the agents) of each ordered pair's
+    values in `columns.pair` order, row i from agent i, column j to agent j. The diagonal and a pair
+    with no value are `null`. A tick may leave `pair` out (every pair value NaN that tick), so a
+    host can write it every few ticks.
 - **A leg** starts at the tick index it names. When it ends, every arm's nav_stats record is kept.
+- **An event** is an interval of ticks or a marker at one (below).
 - **The end** keeps every arm's last record.
+
+**The world in the header.** The `world` object names the world the run was on at its top level,
+beside the host's own keys, where the host knows them:
+
+```
+"world": {"id": "<64-hex world id>", "family": "<64-hex family id>", "member": 10017,
+          "split": "<64-hex split id>", "role": "validation", "digest": "<64-hex world digest>",
+          "spec": {...the cvc.world_spec/1 object...}, ...the host's keys}
+```
+
+The ids are the full 64 hex digits of [WORLD_IDENTITY.md](roadmap/WORLD_IDENTITY.md) (a short id
+is for display); ids, not seeds, say which episodes ran on the same world. A run collection reads
+`id`, `family` and `member` (also inside a nested `world` object, or a 64-hex `meta.world_id`).
+pycvc_gl.nav_lab's arms on a generated world write its `id`, `digest` and `spec`; the scrubber's
+run logs write `id` when its scenario names its world by one (`grid_scenario` given a world's id,
+or a trace whose `world_id` is one). `cvc::nav::is_world_id` says whether a text is one.
+
+**Pair columns** (`columns.pair`) are for anything between two agents: their distance, line of
+sight, a link's quality. A host names them under its own prefix (`<prefix>.link_quality`); libcvc names
+none. `run_log::pair_columns()`, `pair_column(name)`, `has_pair(k)`, `pair_at(k, a, i, j, c)` (or
+by name; NaN on a tick without them) and `pair_series(a, i, j, name)` read them;
+`add_tick(t, agent, arm, pair)` and `arms_options::pair_columns` with `arms_run::set_pair(values)`
+write them.
+
+**Events** are lines of their own:
+
+```
+{"event":{"tick":120,"end":480,"kind":"<prefix>.zone","arm":-1,"agent":-1,"at":[x, y, r],
+          "label":"zone 1, level 3","data":{"tag":"a","level":3}}}
+```
+
+- `tick` is the first tick it covers and `end` its last (inclusive), as tick indices, the leg's
+  (0 is the log's first tick, whose line says `"tick":1`). With no `end` (or `null`) it is a
+  marker at `tick`.
+- `kind` is `<prefix>.<name>`, the host's prefix.
+- `arm` and `agent` say which arm and agent it concerns; `-1` (or left out) is every one.
+- `at` is a place on the map in metres, in the world frame: `[x, y]` or `[x, y, radius]`.
+- `label` is a line of text for the timeline and the map; `data` any JSON, kept as given; any other
+  member is kept too (`run_log_event::extra`) and written back.
+- Event lines may come anywhere after the header, in any order (a schedule known up front can go
+  right after it). A reader keeps them in file order: `run_log::events()`, `events_at(k)` (those
+  covering tick k), `event_kinds()`. `run_log::add_event` and `arms_run::add_event` (which streams
+  it) write one where the ticks recorded so far end.
+
+A reader skips a line of a kind it does not know, and a malformed event or `pair` is left out with
+a note (`run_log::notes()`), so a log with these reads in libcvc 4.0.16, which shows its poses and
+tables without them. A log without them reads and writes as it did.
 
 A number is written in its shortest round-trip form, so the log reads back exactly the doubles it
 was written from. That is why a replay's cells are the live run's. A value that does not apply, or
@@ -213,6 +292,10 @@ handles two events: `arms.retarget` (with `arms.goal`, "x, y") and `arms.seek`.
 The charts need Ariadne's `chart:` widget, which is in libcvc 3.7.14. On an older host they are
 hidden, and the tables show the same numbers.
 
+A replay of a log with events or pair columns has a third window, `nav_lab_events.ari` (Timeline:
+the events on a timeline and those showing now, the pair column drawn as links, its ramp; see
+[Replay](#replay)). It shows while `replay.extras` is 1.
+
 ## Replay
 
 `cvc::nav::replay_view` plays a run log. Each frame:
@@ -223,13 +306,27 @@ hidden, and the tables show the same numbers.
 - the charts are written once, and again when the choice changes. They draw the whole run, with a
   cursor at `play.t`;
 - `frame::poses` gives every arm's agents' poses at the play head, between the ticks either side
-  of it, for the host to draw.
+  of it, for the host to draw;
+- a log's pair columns and events show too (the shipped `nav_lab_events` component is their
+  Timeline window). The document picks `replay.pair.column`, the pair column to draw (`none` for
+  none; `replay.pair.choices` lists the log's), and `replay.pair.ramp`, its colours (`"v colour,
+  ..."`, each colour `#rrggbb`, `#rgb` or `c0`..`c7`, or the heatmap's `[[v, colour], ...]`;
+  empty is red to green over the column's range in the run). `frame::links` are the Ledger arm's
+  links at the play head, from the last tick at or before it that has pair values: each ordered
+  pair's value colours the half of the line between the two agents at its first agent's end, so a
+  link heard one way only is half a line (`replay.links`: from, to, value, colour). `frame::zones`
+  are the showing events with a place (an interval while it covers the tick, a marker for
+  `replay.hold` s after its, 2 by default): a circle at `at`, in its kind's colour, the slot after
+  the arms'. `replay.now` lists the showing events, `replay.events` every one, and the chart
+  `replay.timeline` has a lane per kind, an interval a line over its ticks, a marker a point.
 
 ![The same run replayed at 12 s](img/nav-lab/replay_austin_12s.jpg)
 
-`pycvc_gl.nav_lab replay` rebuilds the recorded world from the header's world keys, and draws each
-arm's ghost and its track up to the play head. `--at`, `--paused` and `--loop` set where and how
-it starts. Headless, no world is built.
+`pycvc_gl.nav_lab replay` turns on the recorded world in its document (`run.world` picks the
+scene's source; a generated world is made again from the `world.*` keys), and draws each arm's
+ghost and its track up to the play head, and the links and zones. `--at`, `--paused` and `--loop`
+set where and how it starts; `--links` (default the log's first pair column), `--ramp` and
+`--hold` the links and markers. Headless, no world is built.
 
 ## The scrubber
 
@@ -482,6 +579,24 @@ rows = pycvc.nav_run_log_tables(log)     # the windows' tables at the last tick
 head = json.loads(pycvc.nav_run_log_header(log))
 ```
 
+`nav_run_log_arrays` also holds each pair column as a (T, A, N, N) array (`[k, a, i, j]`, from
+agent i to agent j), `pair_tick` (1 where a tick has pair values) and `events`, a list of dicts
+(`nav_run_log_events`: tick, end (None for a marker), kind, arm, agent, at, label, data, extra).
+An arms run takes `pair_columns=` (one a line or comma-separated), then `nav_arms_set_pair(run,
+values)` ((A, N, N, P)) before a tick and `nav_arms_add_event(run, json.dumps(event))`; a replay
+frame (`nav_replay_view_update`) has `links`, `zones`, `pair_column` and `pair_tick`.
 `nav_run_log_read`, `nav_run_log_write`, `nav_run_log_legs`, `nav_run_log_end`,
 `nav_run_log_charts`, `nav_run_log_poses`, `nav_run_log_stack` and `nav_replay_view_*` cover the
 rest. `bindings/pycvc/test_pycvc_nav_lab.py` exercises them.
+
+On a document's world, the world records the arms (`host` an `ari.Host` that loaded it):
+
+```python
+ents = host.entities
+ents.pull_nav_keys()                      # the settings the log keeps, seeded
+ents.begin_arms([ids_a, ids_b], ["default", {"name": "trained", "uri": path}], scene="flat")
+# ... the world steps; each of its navigator ticks is a tick of the log
+log = ents.arms_log()                     # a nav_run_log_* handle
+ents.arms_retarget(goals)                 # (N, 2): a new leg in every arm
+ents.end_arms()
+```

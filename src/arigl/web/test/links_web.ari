@@ -1,0 +1,90 @@
+# Media on a relay: link in a browser page (ARIADNE_CALLS.md §3.2, CR2c): arigl_web_links.mjs runs
+# it in two headless Chromes with fake media, each page's flags --relay <a stock arisrv's
+# WebSocket> --relay-room ctest. It is not arigl's conference mode: the media goes on the link the
+# relay: block joined, and only with link: "relay".
+#
+# Once its link has joined, it joins the room, captures the browser's mic and camera (device 0,
+# the page's default: Chrome's fake ones) with link: "relay", and finds the other member in the
+# roster by name. Then it waits for what --want names to arrive on the link:
+#   camera  relay.media.<pid>.camera holds the stream made for the other's camera
+#   mic     relay.media.<pid>.jb.buffered has held some of the other's voice
+# --want both waits for both, --want camera only for the camera (the other's fake mic is silence,
+# which is not sent). It prints "links_web <name>: ok, ..." and goes on sending and playing until
+# the page closes; a capture refused prints why. It shows the other's camera.
+meta: { name: media on a relay link in a page, min_libcvc: 4.0.16 }
+requires: [room-join, room-roster, stream-open, stream-capture-audio, stream-capture-camera,
+           stream_view]
+relay:
+  room: ctest
+
+args:
+  name: { type: string, default: Tx, help: "this member's name" }
+  peer: { type: string, default: Rx, help: "the other member's name" }
+  want: { type: string, default: both, help: "both | camera: what must come from the other" }
+
+root:
+  - type: stream_view
+    bind: t.peer_cam
+    size: [320, 240]
+
+functions: |
+  (defun t-say (s)
+    (print (str-concat "links_web " (state-get "args.name") ": " s)))
+  (defun t-has (key) (and (state-exists key) (not (= (state-get key) ""))))
+  (defun t-pid (name)
+    (set found "")
+    (for p (room-roster "ctest")
+      (if (= (get-attr p "name") name) (set found (get-attr p "pid")) #f))
+    found)
+  (defun t-camera () (t-has (str-concat "relay.media." (state-get "t.peer") ".camera")))
+  (defun t-mic ()
+    (set held #f)
+    (set key (str-concat "relay.media." (state-get "t.peer") ".jb.buffered"))
+    (if (t-has key)
+        (for ms (string.split (state-get key) ",") (if (not (= ms "0")) (set held #t) #f))
+        #f)
+    held)
+  ; The page's default mic and camera, each sent on link "relay".
+  (defun t-open-media ()
+    (set mic (stream-open (dict "id" "mic" "codec" "f32" "rate" 48000 "ch" 1
+                                "frames_per_chunk" 1024 "subscriber_depth" 8
+                                "expected_subscribers" 2)))
+    (set r (stream-capture-audio (get-attr mic "token")
+             (dict "device" 0 "rate" 48000 "ch" 1 "frames" 1024 "link" "relay")))
+    (if (not (get-attr r "ok")) (t-say (str-concat "the mic: " (str (get-attr r "error")))) #f)
+    (set cam (stream-open (dict "id" "camera" "codec" "mjpeg" "w" 320 "h" 240 "stride" 1280
+                                "expected_subscribers" 2)))
+    (set r (stream-capture-camera (get-attr cam "token")
+             (dict "device" 0 "w" 320 "h" 240 "hz" 15 "jpeg" #t "quality" 60 "link" "relay")))
+    (if (not (get-attr r "ok")) (t-say (str-concat "the camera: " (str (get-attr r "error")))) #f))
+
+init: |
+  (state-set "t.peer" "")
+  (state-set "t.peer_cam" "")
+  (state-set "t.phase" "join")
+
+on_tick: |
+  (if (and (= (state-get "t.phase") "join") (= (state-get "relay.status") "joined"))
+      (begin
+        (room-join "" "ctest" (dict "name" (state-get "args.name")))
+        (t-open-media)
+        (t-say "sending on link relay")
+        (state-set "t.phase" "find")))
+  (if (= (state-get "t.phase") "find")
+      (begin
+        (set pid (t-pid (state-get "args.peer")))
+        (if (not (= pid ""))
+            (begin
+              (state-set "t.peer" pid)
+              (state-set "t.phase" "wait"))
+            #f)))
+  (if (t-camera)
+      (state-set "t.peer_cam"
+                 (state-get (str-concat "relay.media." (state-get "t.peer") ".camera")))
+      #f)
+  (if (and (= (state-get "t.phase") "wait") (t-camera)
+           (or (= (state-get "args.want") "camera") (t-mic)))
+      (begin
+        (t-say (str-concat "ok, " (if (= (state-get "args.want") "camera") "camera" "camera and mic")
+                           " from " (state-get "args.peer")))
+        (state-set "t.phase" "live")))

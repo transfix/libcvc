@@ -65,6 +65,7 @@
 
 namespace cvc {
 class app;
+class state_cluster_shard;
 namespace ariadne {
 class AppRuntime;
 struct HostOptions;
@@ -87,6 +88,8 @@ std::string relay_join_from_block(const Value &block, const std::string &doc_pat
 // The origin a relay URL's credential is bound to: https://host:port for grpcs:// and wss://,
 // http://host:port for grpc:// and ws://. "" for a URL that is none of them.
 std::string relay_credential_origin(const std::string &url);
+
+class room_media_client;
 
 class relay_session {
 public:
@@ -119,17 +122,46 @@ public:
   void add_scope(const std::string &scope, const std::vector<std::string> &subscribe);
   void remove_scope(const std::string &scope); // ... no longer (it closed)
   std::size_t scopes() const;
+  // One connection only (a call's link, docs/roadmap/ARIADNE_CALLS.md §3.1: its token is good for
+  // one): once it is refused or lost the session is ended, with the relay's reason when it gave one
+  // (refusal()), and never dials again. Before begin() or join().
+  void set_once(bool once);
+  bool ended() const;
+  // What the relay said as it closed or refused this session's connection (state_transport::
+  // refusal(): a call's "expired", "full" or "refused"), "" when it said nothing.
+  std::string refusal() const;
+  // The join's room (relay_join::room), and the shard this session replicates the room through:
+  // null before begin() or join(). Its transport is the live link's, while it is joined.
+  const std::string &room() const;
+  cvc::state_cluster_shard *shard() const;
   // Send only this host's participant subtree (the client invariant a relay's bound writes keep):
-  // for an app with more than one session, whose shards all watch conf. After begin() or join().
+  // for an app with more than one session, whose shards all watch conf. Before or after begin() or
+  // join().
   void own_writes_only();
+  // Take only its room (conf.rooms.<room>) and its subscriptions from the relay, not all of conf:
+  // for an app with sessions to more than one relay, so none writes another's room. Before or
+  // after begin() or join().
+  void own_room_only();
+  // A dial is under way (its thread may still be waiting for the relay): destroying the session
+  // now waits for it.
+  bool dialing() const;
   // A credential's token from the credential store of the principal `scope` runs as (an
   // application's own: principal.h), in place of the host's.
   void set_scope_token_source(const std::string &scope);
 
   bool joined() const;
   bool started() const; // join() succeeded or begin() was called
+
+  // This session's audio and video (room_media.h, ARIADNE_CALLS.md §3.2), under BASE (the link's
+  // state: <scope>.relays.<h>, or <scope>.relay). Made the first time it is asked for: until then
+  // the relay's media frames are dropped, as before CR2b, and from then on they are taken in, and
+  // what it publishes is sent while the session is joined. Null before begin() or join(), or for a
+  // session whose room is not known. Any thread; its steps run in the frames (step()).
+  std::shared_ptr<room_media_client> media(const std::string &base);
+  std::shared_ptr<room_media_client> media_if_made() const;
   // What the session is doing: "joined", "waiting for credential relaytok", "dialing",
-  // "lost; dialing again in 4 s (refused: unauthenticated...)".
+  // "lost; dialing again in 4 s (refused: unauthenticated...)", and once ended (set_once) "ended"
+  // or "ended (full)".
   std::string status() const;
   // Joins since it started: 1 after the first, 2 after a reconnect, ...
   std::uint64_t joins() const;
@@ -183,6 +215,11 @@ void register_relay_block(cvc::app &app);
 // its programs' room-call goes through its connection (room_call_client::for_scope).
 std::shared_ptr<relay_session> attach_relay(cvc::app &app, AppRuntime &rt, relay_join cli,
                                             std::function<void(const std::string &)> note = {});
+
+// The relay: session SCOPE holds alone (ARIADNE_CALLS.md §3.2): the document's own, or a mounted
+// application's that no other shares; null for an application on the document's session or
+// sharing one, and before attach_relay. What `link: "relay"` names.
+std::shared_ptr<relay_session> relay_held_by(cvc::app &app, const std::string &scope);
 
 // The join a host's flags ask for (host_cli.h): --relay URL, --relay-room, --relay-ca and
 // --relay-credential over the document's relay: block, and with --relay the room token in

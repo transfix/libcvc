@@ -1,0 +1,307 @@
+# rcsb.ari — a REUSABLE Ariadne component: search the Protein Data Bank at the RCSB (rcsb.org) and
+# open an entry: arimol's File > Search the PDB (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §6).
+#
+# Type a PDB ID (1GRL) or words (chaperonin, haemoglobin) and press Enter or Search. A PDB ID looks
+# that entry up; words are a full-text search of the archive, kept to the entries with a PDB-format
+# file (the format libcvc's molecule decoder reads; the largest entries have mmCIF only). The
+# entries come back a page at a time: ID, title, method, resolution, atoms and release year. Open,
+# or a double-click on a row, opens the selected entry's PDB-format file.
+#
+# Three RCSB services, each with Access-Control-Allow-Origin: *, so a browser page reaches them too:
+#   search  https://search.rcsb.org/rcsbsearch/v2/query (Search API v2, a GET with the query as
+#           ?json=, which needs no CORS preflight)
+#   data    https://data.rcsb.org/graphql (one GET for the page's entries)
+#   files   https://files.rcsb.org/download (<ID>.pdb)
+# The host must allow those origins (docs/ARIADNE.md §10.3): `--net-allow https://search.rcsb.org
+# --net-allow https://data.rcsb.org --net-allow https://files.rcsb.org`, natively or in a page
+# config's flags. With the network off the window says so. The archive's data is CC0
+# (rcsb.org/pages/usage-policy); the window credits the RCSB PDB.
+#
+# Opening decodes nothing here: the component writes what was opened under JOB.open.* and, when the
+# document gives it a dataset (args: data), loads the file into it (data-load), where a scene's
+# molecule node and molecule_view see it. An app with datasets of its own (arimol's slots) leaves
+# data empty and follows JOB.open.n instead.
+#
+# Import the file for its unit and its functions:
+#   rcsb          the window
+#       args: job (rcsb)    the state prefix of its keys (below)
+#             data ("")     a dataset to load the opened entry into (data-load), or "" for none
+#             title (Protein Data Bank), id (rcsb)
+#   (rcsb-search JOB)       Search: the first page for JOB.query
+#   (rcsb-more JOB DELTA)   the next page (1) or the one before (-1)
+#   (rcsb-open JOB DATA ID) Open: entry ID's file, loaded into DATA when it is not ""
+#
+# Its keys, under JOB:
+#   query              the text searched for
+#   status             what the window says: searching, how many entries, why a search failed
+#   busy               1 while a search is out
+#   total, start       how many entries matched, and the first one on the page (from 0)
+#   page               the page's size (25 when empty)
+#   hits, hits.<i>.*   the page's entries (hits holds how many), as the data service has them:
+#                      rcsb_id, struct.title, exptl.<j>.method, rcsb_entry_info.{
+#                      resolution_combined.<j>, deposited_atom_count},
+#                      pdbx_database_status.pdb_format_compatible (Y or N: a PDB-format file or
+#                      none) and rcsb_accession_info.initial_release_date
+#   selected           the selected entry's ID
+#   open.{id, title, url}, open.n   the entry opened last, and how many have been: an app follows
+#                      open.n
+#   urls.{search, data, files}      the services, RCSB's when empty: a test's server, or a mirror
+#   error              the last failure's message
+#
+# Use it:
+#     import: cvc://components/mol/rcsb.ari
+#     windows:
+#       - include: rcsb
+#         args: { data: mol }          # the opened entry goes into data.mol
+
+functions: |
+  (defun rcsb-get (job leaf) (or (state-get (str-concat job "." leaf)) ""))
+  (defun rcsb-put (job leaf v) (state-set (str-concat job "." leaf) v))
+  (defun rcsb-say (job text) (rcsb-put job "status" text))
+  (defun rcsb-num (s) (if (or (is-null s) (= s "")) 0 (int s)))
+  ; V as text: a string as it is (str would quote it), anything else as str writes it.
+  (defun rcsb-text (v) (if (is-string v) v (str v)))
+  ; The page's size: JOB.page, else 25.
+  (defun rcsb-page-size (job)
+    (set n (rcsb-num (rcsb-get job "page")))
+    (if (> n 0) n 25))
+  ; A service's URL: JOB.urls.<which>, else RCSB's.
+  (defun rcsb-url (job which)
+    (set u (rcsb-get job (str-concat "urls." which)))
+    (if (!= u "")
+      u
+      (if (= which "search")
+        "https://search.rcsb.org/rcsbsearch/v2/query"
+        (if (= which "data") "https://data.rcsb.org/graphql" "https://files.rcsb.org/download"))))
+  (defun rcsb-net-off ()
+    (str-concat "The network is off. Start the host with --net-allow https://search.rcsb.org"
+                " --net-allow https://data.rcsb.org --net-allow https://files.rcsb.org"))
+
+  ; Whether TEXT is a PDB ID: four characters, a digit from 1 to 9 and three letters or digits.
+  (defun rcsb-alnum (c) (string.contains "0123456789abcdefghijklmnopqrstuvwxyz" c))
+  (defun rcsb-id (text)
+    (set s (string.lower text))
+    (if (!= (string.length s) 4)
+      #f
+      (if (string.contains "123456789" (string.char-at s 0))
+        (if (rcsb-alnum (string.char-at s 1))
+          (if (rcsb-alnum (string.char-at s 2)) (rcsb-alnum (string.char-at s 3)) #f)
+          #f)
+        #f)))
+
+  ; V's field K, or DEF when V is not a dict holding it (JSON's null is nil).
+  (defun rcsb-at (v k def)
+    (try
+      (let ((x (get-attr v k))) (if (is-null x) def x))
+      (catch (Exception e) def)))
+  (defun rcsb-first (v) (try (nth v 0) (catch (Exception e) nil)))
+  ; A reply that is not a 200 (or a 204, no entries) is an error naming WHAT asked.
+  (defun rcsb-check (r what)
+    (if (not (get-attr r "ok"))
+      (error (str-concat what " could not be reached: " (get-attr r "error")))
+      (if (or (= (get-attr r "status") 200) (= (get-attr r "status") 204))
+        r
+        (error (str-concat what " answered HTTP " (str (get-attr r "status")))))))
+
+  ; The Search API's query for TEXT: a full-text search kept to the entries with a PDB-format file,
+  ; ROWS from START.
+  (defun rcsb-request (text start rows)
+    (dict "query"
+          (dict "type" "group" "logical_operator" "and"
+                "nodes" (list (dict "type" "terminal" "service" "full_text"
+                                    "parameters" (dict "value" text))
+                              (dict "type" "terminal" "service" "text"
+                                    "parameters"
+                                    (dict "attribute" "pdbx_database_status.pdb_format_compatible"
+                                          "operator" "exact_match" "value" "Y"))))
+          "return_type" "entry"
+          "request_options" (dict "paginate" (dict "start" start "rows" rows))))
+  ; The entries TEXT finds: {total, ids}. A PDB ID is itself, unasked.
+  (defun rcsb-find (job text start)
+    (if (rcsb-id text)
+      (dict "total" 1 "ids" (list (string.upper text)))
+      (begin
+        (set r (rcsb-check
+                (http-get (rcsb-url job "search")
+                          (dict "query" (dict "json" (json-encode
+                                                      (rcsb-request text start
+                                                                    (rcsb-page-size job))))))
+                "The search"))
+        (if (= (get-attr r "status") 204)
+          (dict "total" 0 "ids" (list))
+          (begin
+            (set j (json-parse (get-attr r "body")))
+            (set ids (list))
+            (for hit (rcsb-at j "result_set" (list)) (append ids (rcsb-at hit "identifier" "")))
+            (dict "total" (rcsb-at j "total_count" 0) "ids" ids))))))
+  ; The entries IDS, from the data service: a list of dicts, in the order of IDS, as the service has
+  ; them (RCSB's field names; the table's cells shorten them). An ID it does not know is left out.
+  ; They go on the tree whole (state-set-tree): a row built here a field at a time would cost a
+  ; page of 25 more steps than an action has.
+  (defun rcsb-entries (job ids)
+    (set q (str-concat "{entries(entry_ids:" (json-encode ids) "){rcsb_id struct{title}"
+                       " exptl{method} rcsb_entry_info{resolution_combined deposited_atom_count}"
+                       " pdbx_database_status{pdb_format_compatible}"
+                       " rcsb_accession_info{initial_release_date}}}"))
+    (set r (rcsb-check (http-get (rcsb-url job "data") (dict "query" (dict "query" q)))
+                       "The entry service"))
+    (rcsb-at (rcsb-at (json-parse (get-attr r "body")) "data" nil) "entries" (list)))
+
+  ; Search: the first page for JOB.query.
+  (defun rcsb-search (job) (rcsb-page job 0))
+  ; The page DELTA pages on from the one shown (1 the next, -1 the one before).
+  (defun rcsb-more (job delta)
+    (set start (+ (rcsb-num (rcsb-get job "start")) (* delta (rcsb-page-size job))))
+    (rcsb-page job (if (< start 0) 0 start)))
+  ; The page from START for JOB.query: its entries under JOB.hits. A newer search wins: an older
+  ; one's reply (JOB.seq moved on) is dropped.
+  (defun rcsb-page (job start)
+    (set text (string.trim (rcsb-get job "query")))
+    (if (= text "")
+      (rcsb-say job "Type a PDB ID (1GRL) or words to search for (chaperonin, haemoglobin)")
+      (if (not (has? "net"))
+        (rcsb-say job (rcsb-net-off))
+        (begin
+          (set seq (str (+ 1 (rcsb-num (rcsb-get job "seq")))))
+          (rcsb-put job "seq" seq)
+          (rcsb-put job "busy" "1")
+          (rcsb-put job "error" "")
+          (rcsb-say job (str-concat "Searching for " text "..."))
+          (try
+            (begin
+              (set found (rcsb-find job text start))
+              (set ids (get-attr found "ids"))
+              (set rows (if (> (length ids) 0) (rcsb-entries job ids) (list)))
+              (if (= (rcsb-get job "seq") seq) (rcsb-show job text start found rows) #f))
+            (catch (Exception e)
+              (if (= (rcsb-get job "seq") seq)
+                (begin
+                  (rcsb-put job "busy" "0")
+                  (rcsb-put job "error" (rcsb-text (get-attr e "message")))
+                  (rcsb-say job (rcsb-text (get-attr e "message"))))
+                #f)))))))
+  ; The page's entries ROWS under JOB.hits, and what the search found in JOB.status.
+  (defun rcsb-show (job text start found rows)
+    (set total (if (rcsb-id text) (length rows) (rcsb-num (rcsb-text (get-attr found "total")))))
+    (state-set-tree (str-concat job ".hits") rows)
+    (rcsb-put job "total" (str total))
+    (rcsb-put job "start" (str start))
+    (rcsb-put job "selected" (if (= (length rows) 1) (rcsb-get job "hits.0.rcsb_id") ""))
+    (rcsb-put job "busy" "0")
+    (rcsb-say job
+              (if (= total 0)
+                (if (rcsb-id text)
+                  (str-concat "No entry " (string.upper text))
+                  (str-concat "No entries with a PDB-format file for " text))
+                (if (rcsb-id text)
+                  (str-concat (string.upper text) ": " (rcsb-get job "hits.0.struct.title"))
+                  (str-concat (str total) " entries with a PDB-format file; "
+                              (str (+ start 1)) "-" (str (+ start (length rows))) " shown")))))
+
+  ; The hit ID's field PATH (under JOB.hits.<i>), "" when ID is not on the page.
+  (defun rcsb-hit (job id path)
+    (set v "")
+    (for i (range (rcsb-num (rcsb-get job "hits")))
+      (if (= (rcsb-get job (str-concat "hits." (str i) ".rcsb_id")) id)
+        (set v (rcsb-get job (str-concat "hits." (str i) "." path)))
+        #f))
+    v)
+  ; Open: entry ID's PDB-format file. Its ID, title and URL go under JOB.open.* and JOB.open.n goes
+  ; up; with DATA it is also loaded into that dataset. An entry with mmCIF only is refused, saying
+  ; so. Returns the URL, or #f.
+  (defun rcsb-open (job data id)
+    (set id (string.upper (string.trim (or id ""))))
+    (if (= id "")
+      #f
+      (if (= (rcsb-hit job id "pdbx_database_status.pdb_format_compatible") "N")
+        (begin
+          (rcsb-say job (str-concat id " has no PDB-format file (its coordinates are in mmCIF"
+                                    " only, which libcvc does not read yet)"))
+          #f)
+        (begin
+          (set url (str-concat (rcsb-url job "files") "/" id ".pdb"))
+          (rcsb-put job "open.id" id)
+          (rcsb-put job "open.title" (rcsb-hit job id "struct.title"))
+          (rcsb-put job "open.url" url)
+          (rcsb-put job "open.n" (str (+ 1 (rcsb-num (rcsb-get job "open.n")))))
+          (if (!= data "") (data-load data url) #f)
+          (rcsb-say job (str-concat "Opened " id))
+          url))))
+
+units:
+  rcsb:
+    args: { job: rcsb, data: "", title: Protein Data Bank, id: rcsb }
+    window: "{title}"
+    id: "{id}"
+    size: [640, 440]
+    children:
+      - text: (rcsb-net-off)
+        visible_when: (not (has? "net"))
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - input_text: PDB ID or words
+            bind: "{job}.query"
+            autofocus: true
+            tooltip: "a PDB ID (1GRL), or words to search the archive for (chaperonin, haemoglobin)"
+          - button: Search
+            default: true
+            on: (rcsb-search "{job}")
+            enabled_when: (!= (or (state-get "{job}.busy") "") "1")
+      - text: ""
+        bind: "{job}.status"
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - button: Open
+            on: (rcsb-open "{job}" "{data}" (state-get "{job}.selected"))
+            enabled_when: (!= (or (state-get "{job}.selected") "") "")
+            tooltip: "open the selected entry's PDB-format file (a double-click on a row too)"
+          - button: "< Prev"
+            on: (rcsb-more "{job}" -1)
+            enabled_when: (> (int (or (state-get "{job}.start") "0")) 0)
+          - button: "Next >"
+            on: (rcsb-more "{job}" 1)
+            enabled_when: >-
+              (< (+ (int (or (state-get "{job}.start") "0"))
+                    (int (or (state-get "{job}.hits") "0")))
+                 (int (or (state-get "{job}.total") "0")))
+          - text: "Entries and files: the RCSB PDB (rcsb.org), CC0 1.0"
+      - type: table
+        id: "{id}_hits"
+        rows: "{job}.hits"
+        fill: true
+        select: single
+        selection: "{job}.selected"
+        row_key: "{job}.hits.{i}.rcsb_id"
+        on_activate: (rcsb-open "{job}" "{data}" (get-attr event "key"))
+        borders: { show: inner }
+        columns:
+          - { label: ID, width: 44 }
+          - { label: title, width: 250 }
+          - { label: method, width: 52 }
+          - { label: resolution, width: 64 }
+          - { label: atoms, width: 60 }
+          - { label: year, width: 36 }
+        cells:
+          - text: ""
+            bind: "{job}.hits.{i}.rcsb_id"
+          - text: ""
+            bind: "{job}.hits.{i}.struct.title"
+          - text: ""
+            bind: >-
+              (string.replace (string.replace (string.replace
+                (or (state-get "{job}.hits.{i}.exptl.0.method") "")
+                "X-RAY DIFFRACTION" "X-ray") "ELECTRON MICROSCOPY" "EM") "SOLUTION NMR" "NMR")
+          - text: ""
+            bind: >-
+              (let ((r (or (state-get "{job}.hits.{i}.rcsb_entry_info.resolution_combined.0") "")))
+                (if (= r "")
+                  ""
+                  (string.join (list (str (/ (math.round (* 100 (float r))) 100.0)) " Å") "")))
+          - text: ""
+            bind: "{job}.hits.{i}.rcsb_entry_info.deposited_atom_count"
+          - text: ""
+            bind: >-
+              (string.substring
+                (or (state-get "{job}.hits.{i}.rcsb_accession_info.initial_release_date") "") 0 4)

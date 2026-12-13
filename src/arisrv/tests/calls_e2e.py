@@ -39,6 +39,17 @@ EXPECT = [
 ]
 # The driver empties the key file before SIGHUP: an empty set is taken, refusing every token.
 EXPECT_HUP = r"calls: SIGHUP: 0 key\(s\) from"
+# With --ari, the run-time links' (CR2): an ari document opens call links itself.
+# With --arigl, two arigl members of call cr2bcall (CR2b's media on a call link).
+EXPECT_ARIGL = [
+    r"call cr2bcall: 81 joined as call_",
+    r"call cr2bcall: 82 joined as call_",
+]
+EXPECT_ARI = [
+    r"call cr2call1: 77 joined as call_",
+    r"call cr2call1: 79 refused \(expired\) over ws",
+    r"call cr2call2: 78 joined as call_",
+]
 # With --program call_stream_hooks.py: its hooks hear the main room's streams, and nothing of the
 # call room's (A1 to A2).
 EXPECT_PROGRAM = [
@@ -55,6 +66,10 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--relay", required=True)
     ap.add_argument("--client", required=True)
+    ap.add_argument("--ari", help="ari, to run --ari-doc against the relay (CR2's run-time links)")
+    ap.add_argument("--ari-doc")
+    ap.add_argument("--arigl", help="arigl, to run --arigl-doc as two call members (CR2b)")
+    ap.add_argument("--arigl-doc")
     ap.add_argument("--program", help="arisrvx's Python program: the streams run")
     a = ap.parse_args()
     expect = EXPECT_PROGRAM if a.program else EXPECT
@@ -121,6 +136,10 @@ def main() -> int:
                      f"127.0.0.1:{port['ws']}", rcon],
                     timeout=100)
                 status = client.returncode
+                if a.ari and status == 0:
+                    status = run_ari(a, d, port)
+                if a.arigl and status == 0:
+                    status = run_arigl(a, d, port)
                 if hasattr(signal, "SIGHUP"):
                     with open(os.path.join(d, "keys.json"), "w") as f:
                         f.write('{"keys":[]}\n')
@@ -141,7 +160,8 @@ def main() -> int:
         out = "".join(lines)
         print("---- relay ----")
         print(out)
-        missing = [e for e in expect if not re.search(e, out)]
+        extra = (EXPECT_ARI if a.ari else []) + (EXPECT_ARIGL if a.arigl else [])
+        missing = [e for e in expect + extra if not re.search(e, out)]
         if not a.program and hasattr(signal, "SIGHUP") and not re.search(EXPECT_HUP, out):
             missing.append(EXPECT_HUP)
         for e in missing:
@@ -162,6 +182,84 @@ def main() -> int:
             print(f"calls_e2e: the client exited {status}")
         ok = status == 0 and not missing and not heard and not leaked and relay_status == 0
         return 0 if ok else 1
+
+
+def run_arigl(a, d, port) -> int:
+    """Two arigl members of one call, each with a token minted for its own device's key for the
+    URL it dials: n81 on gRPC, in arigl's conference mode on the main room as well, and n82 on the
+    WebSocket. Both must print their ok line and exit 0."""
+    def tool(*args) -> str:
+        return subprocess.run([a.client, *args], capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    members = [
+        ("n81", "81", f"grpc://127.0.0.1:{port['grpc']}", "n82", True),
+        ("n82", "82", f"ws://127.0.0.1:{port['ws']}", "n81", False),
+    ]
+    procs = []
+    for name, sub, url, peer, conference in members:
+        seed = os.urandom(32).hex()
+        token = tool("mint", d, seed, url, "cr2bcall", sub)
+        env = dict(os.environ, CVC_DEVICE_KEY=seed, CVC_DEVICE_ID=f"{name}-device",
+                   SDL_AUDIODRIVER="dummy")
+        if conference:
+            env.update(CVC_ARIADNE_RELAY=url, CVC_ARIADNE_ROOM="ctest", CVC_ARIADNE_NAME=name)
+        args = [a.arigl, "snapshot", "--frames", "1800", "--png", os.path.join(d, name + ".png"),
+                a.arigl_doc, "--url", url, "--token", token, "--name", name, "--peer", peer]
+        print(f"calls_e2e: arigl {name} on {url}" + (" and the conference" if conference else ""))
+        sys.stdout.flush()
+        procs.append((name, peer, subprocess.Popen(args, env=env, stdout=subprocess.PIPE,
+                                                   stderr=subprocess.STDOUT, text=True,
+                                                   encoding="utf-8", errors="replace")))
+    status = 0
+    for name, peer, p in procs:
+        try:
+            out, _ = p.communicate(timeout=240)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            out, _ = p.communicate()
+            print(f"calls_e2e: arigl {name} still ran after 240 s")
+            status = 1
+        print(f"---- arigl {name} ----")
+        print(out)
+        want = f"call_media_arigl {name}: ok, camera and mic from {peer}"
+        if p.returncode != 0 or want not in out:
+            print(f"calls_e2e: arigl {name} exited {p.returncode}" +
+                  ("" if want in out else f", without {want!r}"))
+            status = 1
+    return status
+
+
+def run_ari(a, d, port) -> int:
+    """The ari document's tests, as a device whose seed this picks: its call tokens name that
+    device's key for the URL it dials (relay-device-key), so they are minted now the port is known."""
+    seed = os.urandom(32).hex()
+    url = f"ws://127.0.0.1:{port['ws']}"
+
+    def tool(*args) -> str:
+        return subprocess.run([a.client, *args], capture_output=True, text=True,
+                              check=True).stdout.strip()
+
+    sets = {
+        "calls.url": url,
+        "calls.dk": tool("device-key", seed, url),
+        "calls.token": tool("mint", d, seed, url, "cr2call1", "77"),
+        "calls.token2": tool("mint", d, seed, url, "cr2call2", "78"),
+        "calls.late": tool("mint", d, seed, url, "cr2call1", "79", "-60"),
+        "calls.room": "ctest",
+    }
+    args = [a.ari, "test", "--tap", "--relay", f"grpc://127.0.0.1:{port['grpc']}", "--relay-room",
+            "ctest"]
+    for k, v in sets.items():
+        args += ["--set", f"{k}={v}"]
+    args.append(a.ari_doc)
+    env = dict(os.environ, CVC_DEVICE_KEY=seed)
+    print("calls_e2e: ari " + a.ari_doc)
+    sys.stdout.flush()
+    done = subprocess.run(args, env=env, timeout=120)
+    if done.returncode != 0:
+        print(f"calls_e2e: ari exited {done.returncode}")
+    return done.returncode
 
 
 if __name__ == "__main__":

@@ -93,6 +93,8 @@
 #include <cvc/utility/algorithm.h>
 #include <cvc/utility/utility.h>
 #include <cvc/volume/dicom.h>
+#include <cvc/volume/hls_surface.h>
+#include <cvc/volume/hls_surface_params.h>
 #include <cvc/volume/mat_file.h>
 #include <cvc/volume/material_classes.h>
 #include <cvc/volume/point_classes.h>
@@ -115,6 +117,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -946,6 +949,96 @@ static int cmd_cocone(cvc::app &app, int argc, char **argv) {
 }
 
 // ---------------------------------------------------------------------------
+// cvc hls: cvc::hls_surface (cvc/volume/hls_surface.h), the HLevelSet port
+// ---------------------------------------------------------------------------
+
+// VolumeRover2's HLS Surface had a dialog, TexMol's T2 a menu item and MMHLS a command line of its
+// own (its multi-domain scheme, here --scheme multi_domain), so there are no legacy flags to take.
+// A molecule's file, read with the read flags (defined with the molecule commands below).
+static cvc::mol::molecule read_molecule_arg(cvc::app &app, const po::variables_map &vm,
+                                            const char *cmd);
+
+static int cmd_hls(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc hls - a higher-order level set's field through a point cloud or a molecule's atoms "
+      "(cvc::hls_surface; the HLevelSet port, VolumeRover2's Tools > HLS Surface and TexMol's "
+      "T2)\n\n"
+      "Writes the level-set function as a volume, larger outside; its isosurface at the printed "
+      "isovalue is the surface (cvc iso OUTPUT surface.off --isovalue X draws it). Points: the "
+      "Xu-Li method, --edge-length their spacing; atoms: each atom's Gaussian at its radius, "
+      "TexMol's SES, --dim the grid's size. --source auto reads a molecule file (PDB, PQR, XYZR) "
+      "as atoms and anything else, a .pts included, as points.\n\n"
+      "Examples:\n"
+      "  cvc hls scan.off scan_hls.rawiv --iterations 2 --edge-length 0.8 --max-dim 64\n"
+      "  cvc hls 1grl.pdb 1grl_hls.rawiv --dim 64 --iterations 2\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "input geometry (its points) or molecule (its atoms)")(
+      "output,o", po::value<std::string>()->required(),
+      "output volume")("source", po::value<std::string>()->default_value("auto"),
+                       "auto, points or atoms: how the input is read")(
+      "seconds", po::value<double>()->default_value(0.0),
+      "report progress every this many seconds (0: never)");
+  cvc::add_param_options<cvc::hls_surface_params>(desc);
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1).add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const cvc::param_result<cvc::hls_surface_params> pr =
+      cvc::params_from_options<cvc::hls_surface_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc hls: " + pr.message());
+
+  const std::string input = vm["input"].as<std::string>();
+  const std::string output = vm["output"].as<std::string>();
+  std::string source = vm["source"].as<std::string>();
+  if (source == "auto") {
+    std::string ext = std::filesystem::path(input).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return char(std::tolower(c)); });
+    const std::vector<std::string> mol_exts = cvc::mol::molecule_read_extensions(app);
+    const bool molecule =
+        ext != ".pts" && std::find(mol_exts.begin(), mol_exts.end(), ext) != mol_exts.end();
+    source = molecule ? "atoms" : "points";
+  }
+  if (source != "points" && source != "atoms")
+    throw std::runtime_error("cvc hls: --source is auto, points or atoms, not '" + source + "'");
+
+  // The stepper, so a long run can report its progress.
+  std::unique_ptr<cvc::hls_surface_stepper> stepper;
+  if (source == "atoms") {
+    stepper = std::make_unique<cvc::hls_surface_stepper>(app, read_molecule_arg(app, vm, "hls"),
+                                                         pr.value);
+  } else {
+    cvc::geometry in(app, input);
+    if (in.num_points() == 0)
+      throw std::runtime_error("cvc hls: " + input + " has no points");
+    stepper = std::make_unique<cvc::hls_surface_stepper>(app, in, pr.value);
+  }
+  const double every = vm["seconds"].as<double>();
+  auto last = std::chrono::steady_clock::now();
+  while (!stepper->step(4096)) {
+    if (every > 0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - last).count() >= every) {
+      std::cerr << "cvc hls: " << stepper->status() << "\n";
+      last = std::chrono::steady_clock::now();
+    }
+  }
+  cvc::hls_surface_result r = stepper->take();
+  r.field.write(output);
+  std::cout << "Wrote a " << r.field.XDim() << "x" << r.field.YDim() << "x" << r.field.ZDim()
+            << " level-set field of " << r.inputs << " " << cvc::to_string(r.source) << " ("
+            << r.iterations << " iterations) to " << output << "; its surface is at isovalue "
+            << std::setprecision(9) << r.isovalue << "\n";
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
 // cvc pockets: cvc::pocket_tunnel (cvc/geometry/pocket_tunnel.h), the PocketTunnel port
 // ---------------------------------------------------------------------------
 
@@ -1539,12 +1632,13 @@ static std::string degrees(double radians) {
 
 static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
-      "cvc mol-info - what a molecule file holds (PDB, PQR, XYZR, PTS)\n\n"
+      "cvc mol-info - what a molecule file holds (PDB, mmCIF, PQR, XYZR, PTS)\n\n"
       "Prints the entry, its atoms, models, chains, residues and secondary structures, and its "
       "bounds. --tree prints TexMol's PDBParser group tree (cvc::mol::build_group_tree); "
       "--torsions each residue's torsion angles in degrees (cvc::mol::torsions).\n\n"
       "Example:\n"
-      "  cvc mol-info 1grl.pdb --torsions\n");
+      "  cvc mol-info 1grl.pdb --torsions\n"
+      "  cvc mol-info 9dyz.cif\n");
   desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
                                             "input molecule")(
       "tree", po::bool_switch(), "print the group tree")("torsions", po::bool_switch(),
@@ -1563,7 +1657,7 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
   std::size_t residues = 0, hetero = 0, helices = 0, sheets = 0, turns = 0;
   const cvc::mol::atom *last = nullptr;
   for (const cvc::mol::atom &a : m.atoms) {
-    if (!last || last->model != a.model || last->chain != a.chain ||
+    if (!last || last->model != a.model || !cvc::mol::same_chain(*last, a) ||
         last->residue_seq != a.residue_seq || last->insertion != a.insertion)
       ++residues;
     last = &a;
@@ -1574,10 +1668,14 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
     sheets += s.type == cvc::mol::secondary_structure::kind::sheet ? 1 : 0;
     turns += s.type == cvc::mol::secondary_structure::kind::turn ? 1 : 0;
   }
+  // Each chain once, in file order, by its whole name (mmCIF's can be longer than `chain`).
   std::string chains;
-  for (char c : cvc::mol::chain_ids(m))
-    chains += chains.empty() ? std::string(1, c == ' ' ? '_' : c)
-                             : std::string(" ") + (c == ' ' ? '_' : c);
+  std::set<std::string> seen;
+  for (const cvc::mol::atom &a : m.atoms) {
+    const std::string c = cvc::mol::chain_label(a.chain, a.chain_name);
+    if (seen.insert(c).second)
+      chains += (chains.empty() ? "" : " ") + c;
+  }
   const std::array<double, 6> b = m.bounds();
   std::cout << "entry:      " << (m.id.empty() ? "-" : m.id) << "\n";
   if (!m.title.empty())
@@ -1598,7 +1696,7 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
       const char *kind = r.type == cvc::mol::residue_torsions::kind::amino_acid   ? "amino_acid"
                          : r.type == cvc::mol::residue_torsions::kind::nucleotide ? "nucleotide"
                                                                                   : "other";
-      std::cout << (r.chain == ' ' ? '_' : r.chain) << " " << r.residue_seq
+      std::cout << cvc::mol::chain_label(r.chain, r.chain_name) << " " << r.residue_seq
                 << (r.insertion == ' ' ? std::string() : std::string(1, r.insertion)) << " "
                 << (r.residue.empty() ? "-" : r.residue) << " " << kind << " ";
       if (r.type == cvc::mol::residue_torsions::kind::nucleotide)
@@ -1616,11 +1714,12 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
 static int cmd_mol_convert(cvc::app &app, int argc, char **argv) {
   po::options_description desc(
       "cvc mol-convert - write a molecule in another format (PDB, PQR, XYZR, PTS), by the "
-      "output's extension\n\n"
+      "output's extension; it reads mmCIF too\n\n"
       "The read flags choose what is read (a model, hetero atoms, water, hydrogens) and the "
       "radii a PDB file lacks (from TexMol's residue-atom table).\n\n"
       "Example:\n"
-      "  cvc mol-convert 1grl.pdb 1grl.xyzr --hydrogens 0\n");
+      "  cvc mol-convert 1grl.pdb 1grl.xyzr --hydrogens 0\n"
+      "  cvc mol-convert 9dyz.cif 9dyz.pdb\n");
   desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
                                             "input molecule")(
       "output,o", po::value<std::string>()->required(), "output molecule");
@@ -3868,12 +3967,15 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
       "                       --registry files\n"
       "  verify <id|spec>     make the world and print its digest and each layer's; exit 1 when\n"
       "                       --digest is given and differs\n"
-      "  family <family.json> its members, \"<index> <world id>\" a line (--range A..B for some;\n"
+      "  family <family>      its members, \"<index> <world id>\" a line (--range A..B for some;\n"
       "                       --specs for one spec a line, a registry file); --id prints the\n"
-      "                       family's id\n"
+      "                       family's id. A family is a family file or cvc:<name>, one of\n"
+      "                       libcvc's own (families)\n"
+      "  families [name]      libcvc's own families: each name, id, seeds, ranges and base\n"
+      "                       (--json: one JSON object a line); with a name, its file\n"
       "  split <split.json>   the split's id and each role's size, or --role R's world ids;\n"
-      "                       --family F.json checks it against its family (needed to list a\n"
-      "                       role of index ranges)\n"
+      "                       --family F checks it against its family (needed to list a role of\n"
+      "                       index ranges, unless the split's family is one of libcvc's own)\n"
       "  seal <manifest.json> write a cvc.world_manifest/1 into --store DIR; prints its digest\n"
       "  open <digest>        print a sealed manifest for --campaign NAME, logged in the store's\n"
       "                       open.log; a campaign's second open is refused unless --again\n\n"
@@ -3882,17 +3984,22 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
       "  cvc terrain resolve ad2ab8577294 --registry worlds.jsonl\n"
       "  cvc terrain verify ad2ab8577294 --registry worlds.jsonl --digest <64 hex>\n"
       "  cvc terrain family family.json --range 1..100 --specs > worlds.jsonl\n"
+      "  cvc terrain family cvc:town --range 100000..100031\n"
+      "  cvc terrain families\n"
       "  cvc terrain split split.json --family family.json --role train\n"
       "  cvc terrain seal test.json --store /campaigns/sealed\n"
       "  cvc terrain open <64 hex> --store /campaigns/sealed --campaign spring-run\n");
   std::string op, what, expect, range, role, family_file, store, campaign;
   std::vector<std::string> registries, inputs;
-  bool params = false, canonical = false, specs = false, family_id = false, again = false;
-  desc.add_options()("help,h", "show help")("op", po::value<std::string>(&op)->required(),
-                                            "hash, resolve, verify, family, split, seal or open")(
-      "what", po::value<std::string>(&what)->required(),
-      "a spec, family, split or manifest file, an id or an id prefix, or a sealed digest")(
-      "params", po::bool_switch(&params), "hash/verify: the file is generated_world params JSON")(
+  bool params = false, canonical = false, specs = false, family_id = false, again = false,
+       json = false;
+  desc.add_options()("help,h",
+                     "show help")("op", po::value<std::string>(&op)->required(),
+                                  "hash, resolve, verify, family, families, split, seal or open")(
+      "what", po::value<std::string>(&what),
+      "a spec, family, split or manifest file, cvc:<name>, an id or an id prefix, or a sealed "
+      "digest")("params", po::bool_switch(&params),
+                "hash/verify: the file is generated_world params JSON")(
       "input", po::value<std::vector<std::string>>(&inputs)->composing(),
       "NAME=PATH: an input file (building_library, terrain_file); repeatable")(
       "registry", po::value<std::vector<std::string>>(&registries)->composing(),
@@ -3903,8 +4010,10 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
       "range", po::value<std::string>(&range), "family: A..B, the members to list")(
       "specs", po::bool_switch(&specs), "family: print each member's spec, one a line")(
       "id", po::bool_switch(&family_id), "family: print the family's id")(
-      "role", po::value<std::string>(&role), "split: list this role's world ids")(
-      "family", po::value<std::string>(&family_file), "split: the split's family file")(
+      "json", po::bool_switch(&json), "families: one JSON object a line")(
+      "role", po::value<std::string>(&role),
+      "split: list this role's world ids")("family", po::value<std::string>(&family_file),
+                                           "split: the split's family (a file or cvc:<name>)")(
       "store", po::value<std::string>(&store), "seal/open: the sealed store's directory")(
       "campaign", po::value<std::string>(&campaign), "open: the campaign opening it")(
       "again", po::bool_switch(&again), "open: open it though the campaign has (logged)");
@@ -3917,6 +4026,8 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
     return 0;
   }
   po::notify(vm);
+  if (what.empty() && op != "families")
+    throw std::invalid_argument("terrain " + op + " needs a file, an id or a digest");
 
   namespace w = cvc::world;
   std::map<std::string, std::string> paths; // name -> path
@@ -3962,8 +4073,17 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
     std::cout << w::world_spec_json(w::resolve_world(app, what)) << "\n";
     return 0;
   }
+  if (op == "families") {
+    if (what.empty()) {
+      std::cout << w::world_families_listing(json);
+      return 0;
+    }
+    w::world_family_named(what); // for a name libcvc does not ship, throws naming the ones it does
+    std::cout << *w::world_family_text(what);
+    return 0;
+  }
   if (op == "family") {
-    const w::world_family f = w::world_family::from_json(read_text(what));
+    const w::world_family f = w::world_family_from_ref(what);
     if (family_id) {
       std::cout << f.id() << "\n";
       if (canonical)
@@ -3998,19 +4118,23 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
   }
   if (op == "split") {
     const w::world_split sp = w::world_split_from_json(read_text(what));
-    std::optional<w::world_family> fam;
-    if (!family_file.empty()) {
-      fam = w::world_family::from_json(read_text(family_file));
+    std::optional<w::world_family> fam =
+        family_file.empty() ? w::world_split_family(sp) : w::world_family_from_ref(family_file);
+    if (fam)
       w::world_split_check(sp, *fam);
-    }
     if (!role.empty()) {
       for (const std::string &id : w::world_split_members(sp, role, fam ? &*fam : nullptr))
         std::cout << id << "\n";
       return 0;
     }
     std::cout << "split   " << w::world_split_id(sp) << "\n";
-    if (!sp.family.empty())
-      std::cout << "family  " << sp.family << (fam ? " (checked)" : "") << "\n";
+    if (!sp.family.empty()) {
+      const std::string name = w::world_family_name_of(sp.family);
+      std::cout << "family  " << sp.family;
+      if (!name.empty())
+        std::cout << " (" << w::world_family_name_prefix() << name << ")";
+      std::cout << (fam ? " (checked)" : "") << "\n";
+    }
     for (const auto &[name, r] : sp.roles) {
       std::cout << "  " << name << std::string(name.size() < 12 ? 12 - name.size() : 1, ' ');
       if (!r.sealed.empty())
@@ -4041,7 +4165,8 @@ static int cmd_terrain(cvc::app &app, int argc, char **argv) {
   }
   if (op != "verify")
     throw std::runtime_error("Unknown terrain operation: " + op +
-                             " (use hash, resolve, verify, family, split, seal or open)");
+                             " (use hash, resolve, verify, family, families, split, seal or "
+                             "open)");
   const w::world_spec s = looks_like_id(what) && !std::ifstream(what) ? w::resolve_world(app, what)
                                                                       : spec_of_file(what);
   const w::world_input_resolver here = [&](const std::string &name, const w::world_input &in) {
@@ -4488,6 +4613,21 @@ static void print_run_log(const cvc::nav::run_log &log, std::ostream &out) {
     out << "  arm " << a.slot << " " << a.name << ": "
         << (a.uri.empty() ? std::string("the built-in policy") : a.uri)
         << (a.sha256.empty() ? std::string() : " (sha256 " + a.sha256.substr(0, 16) + ")") << "\n";
+  if (!log.pair_columns().empty()) {
+    long with = 0;
+    for (long k = 0; k < log.ticks(); ++k)
+      with += log.has_pair(k);
+    out << "  pair columns:";
+    for (const std::string &c : log.pair_columns())
+      out << " " << c;
+    out << " (" << with << " of " << log.ticks() << " ticks)\n";
+  }
+  if (!log.events().empty()) {
+    out << "  events: " << log.events().size() << ",";
+    for (const std::string &k : log.event_kinds())
+      out << " " << k;
+    out << "\n";
+  }
   const std::vector<cvc::nav::panel_table> t = cvc::nav::arms_tables(log, log.ticks() - 1, 0);
   const cvc::nav::panel_table &stats = t.front();
   out << "  Stats, the last leg:\n   ";
@@ -5398,6 +5538,7 @@ static const command_entry commands[] = {
 #endif
   {"tile",           "Geometry",        "surfaces between a contour stack's slices",      cmd_tile},
   {"cocone",         "Geometry",        "watertight surface through a point cloud",       cmd_cocone},
+  {"hls",            "Geometry",        "level-set field through points or a molecule's atoms", cmd_hls},
   {"pockets",        "Geometry",        "pockets, tunnels and voids of a surface",        cmd_pockets},
   {"curate",         "Geometry",        "fill a surface's small pockets and tunnels",     cmd_curate},
   {"supersecondary", "Geometry",        "a shape's inside split into segments",            cmd_supersecondary},

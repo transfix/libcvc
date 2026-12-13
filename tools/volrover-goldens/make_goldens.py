@@ -65,6 +65,13 @@ names an input of another library and the legacy Parameters):
                       (SSS_UNREPEATABLE)
   <case>.json         the case, the volrover sha, the platform, the counts and the SHA-256
 
+HLevelSet (src/HLevelSet/HLevelSet_Recon2.cpp), the points method, per case (inputs/hls/<case>.json
+names the points and cvc::hls_surface_params' values):
+  <case>.f32          the volume hls_driver.cpp writes (float32 little-endian, x fastest)
+  <case>.grid.txt     its dims, then its box's min and max, then (multi_domain) the isovalue
+  <case>.json         the case, the volrover sha, the platform and the SHA-256; --check compares
+                      the dims and box exactly, the field and the isovalue to within HLS_TOLERANCE
+
     python3 tools/volrover-goldens/make_goldens.py            # write the goldens
     python3 tools/volrover-goldens/make_goldens.py --check    # CI: they must not change
 
@@ -97,12 +104,14 @@ SPARSE = {
     "curation": ["src/Curation", "inc/Curation", "LICENSE", "COPYING"],
     "supersecondary": ["src/SuperSecondaryStructures", "inc/SuperSecondaryStructures", "LICENSE",
                        "COPYING"],
+    "hls": ["src/HLevelSet/HLevelSet_Recon2.cpp", "inc/HLevelSet", "LICENSE", "COPYING"],
 }
 # The executable each library's legacy build makes (CMakeLists.txt).
 TARGETS = {"genseg": "genseg_legacy", "segmed": "segmed_legacy", "skeleton": "skeleton_legacy",
            "secondary": "secondary_legacy", "tiler": "tiler_legacy",
            "pockettunnel": "pockettunnel_legacy", "tightcocone": "tightcocone_legacy",
-           "curation": "curation_legacy", "supersecondary": "supersecondary_legacy"}
+           "curation": "curation_legacy", "supersecondary": "supersecondary_legacy",
+           "hls": "hls_legacy"}
 # The largest difference --check allows between a made and a committed SegMed field: the legacy
 # code's exp() is the platform's expf, which may round a last bit differently.
 FIELD_TOLERANCE = 1e-6
@@ -774,6 +783,59 @@ def sss_problems(made, kept, exact=True):
     return out
 
 
+# The largest difference --check allows between a made and a committed HLevelSet field or
+# isovalue (the fields are normalised to [0, 1]): another compiler's powf may round a last bit
+# differently, and the flow carries it on.
+HLS_TOLERANCE = 1e-5
+
+
+def hls_case(exe, case, out_dir):
+    """Run the legacy HLevelSet on inputs/hls/<case>.json's points with its parameters; write
+    <case>.f32 and <case>.grid.txt (hls_driver.cpp's) and return the case's metadata, its grid and
+    the files the legacy wrote to its working directory."""
+    with open(os.path.join(HERE, "inputs", "hls", case + ".json")) as f:
+        meta = json.load(f)
+    p = meta["parameters"]
+    cmd = [exe, os.path.join(HERE, "inputs", meta["input"]), p["scheme"], str(p["iterations"]),
+           repr(p["edge_length"])]
+    if p["scheme"] == "dialog":
+        cmd.append(str(p["max_dim"]))
+    else:
+        cmd += [repr(v) for v in p["box"]] + [str(v) for v in p["dims"]]
+    os.makedirs(out_dir, exist_ok=True)
+    prefix = os.path.abspath(os.path.join(out_dir, case))
+    with tempfile.TemporaryDirectory(prefix="hls-") as tmp:
+        run(cmd + [prefix], cwd=tmp, quiet=True)
+        debug = sorted(os.listdir(tmp))
+    return meta, read_hls_grid(prefix + ".grid.txt"), debug
+
+
+def read_hls_grid(path):
+    """An hls_driver.cpp .grid.txt: dims, box (min then max) and, for multi_domain, the
+    isovalue."""
+    with open(path) as f:
+        w = f.read().split()
+    grid = {"dims": [int(v) for v in w[0:3]], "box": [float(v) for v in w[3:9]]}
+    if len(w) > 9:
+        grid["isovalue"] = float(w[9])
+    return grid
+
+
+def hls_problems(made, kept):
+    """What differs between two HLevelSet goldens (their paths without the extension)."""
+    a, b = read_hls_grid(made + ".grid.txt"), read_hls_grid(kept + ".grid.txt")
+    if a["dims"] != b["dims"] or a["box"] != b["box"]:
+        return ["the grid is %s %s, not %s %s" % (a["dims"], a["box"], b["dims"], b["box"])]
+    out = []
+    if ("isovalue" in a) != ("isovalue" in b) or \
+            abs(a.get("isovalue", 0.0) - b.get("isovalue", 0.0)) > HLS_TOLERANCE:
+        out.append("the isovalue is %s, not %s" % (a.get("isovalue"), b.get("isovalue")))
+    d = fields_differ(made + ".f32", kept + ".f32")
+    if d > HLS_TOLERANCE:
+        out.append("the field differs by %g" % d)
+    return out
+
+
 def describe_platform():
     return "%s %s, %s, Python %s" % (platform.system(), platform.machine(),
                                     platform.platform(terse=True), platform.python_version())
@@ -790,10 +852,10 @@ def main():
                     help="make the goldens in a scratch directory and compare them with --out")
     ap.add_argument("--libs",
                     default="genseg,segmed,skeleton,secondary,tiler,pockettunnel,tightcocone,"
-                            "curation,supersecondary",
+                            "curation,supersecondary,hls",
                     help="the libraries, comma-separated (genseg, segmed, skeleton, secondary, "
-                         "tiler, pockettunnel, tightcocone, curation, supersecondary; all but "
-                         "genseg and segmed need CGAL)")
+                         "tiler, pockettunnel, tightcocone, curation, supersecondary, hls; all "
+                         "but genseg, segmed and hls need CGAL)")
     args = ap.parse_args()
 
     sha = pinned_sha()
@@ -1066,6 +1128,36 @@ def main():
             print("SuperSecondaryStructures %s: %d segments, %d written; %d surface triangles" %
                   (case, counts["segments"], counts["written"], counts["surface_triangles"]))
 
+    near_hls = []  # (library dir, case) pairs --check compares by content (hls_problems)
+    if "hls" in libs:
+        inputs_dir = os.path.join(HERE, "inputs", "hls")
+        out_dir = os.path.join(target, "hls")
+        for case in sorted(f[:-5] for f in os.listdir(inputs_dir) if f.endswith(".json")):
+            meta, grid, debug = hls_case(exes["hls"], case, out_dir)
+            golden = {
+                "library": "HLevelSet",
+                "volrover": sha,
+                "case": case,
+                "input": "tools/volrover-goldens/inputs/" + meta["input"],
+                "input_sha256": sha256(os.path.join(HERE, "inputs", meta["input"])),
+                "parameters": meta["parameters"],
+                "dims": grid["dims"],
+                "box": grid["box"],
+                "field_sha256": sha256(os.path.join(out_dir, case + ".f32")),
+                "debug_files": debug,
+                "made_by": "tools/volrover-goldens/make_goldens.py",
+                "platform": describe_platform(),
+            }
+            if "isovalue" in grid:
+                golden["isovalue"] = grid["isovalue"]
+            with open(os.path.join(out_dir, case + ".json"), "w", newline="\n") as f:
+                json.dump(golden, f, indent=2)
+                f.write("\n")
+            near_hls.append(("hls", case))
+            print("HLevelSet %s: %s, %d iterations, %dx%dx%d" %
+                  (case, meta["parameters"]["scheme"], meta["parameters"]["iterations"],
+                   grid["dims"][0], grid["dims"][1], grid["dims"][2]))
+
     if args.check:
         bad = []
         for lib_dir, name in compared:
@@ -1125,13 +1217,20 @@ def main():
                 exact = name.split(".")[0] not in SSS_UNREPEATABLE
                 bad += ["%s/%s: %s" % (lib_dir, name, p)
                         for p in sss_problems(made, kept, exact)]
+        for lib_dir, case in near_hls:
+            made = os.path.join(target, lib_dir, case)
+            kept = os.path.join(args.out, lib_dir, case)
+            if not os.path.exists(kept + ".f32"):
+                bad.append("%s/%s: not committed" % (lib_dir, case))
+            else:
+                bad += ["%s/%s: %s" % (lib_dir, case, p) for p in hls_problems(made, kept)]
         if bad:
             print("\n".join(bad))
             print("The made goldens are in", target)
             return 1
         print("the goldens match (%d files: %s)" % (len(compared) + len(near) + len(near_tiles) +
                                                     len(near_ptv) + len(near_tc) + len(near_cur) +
-                                                    len(near_sss),
+                                                    len(near_sss) + 2 * len(near_hls),
                                                     ", ".join(libs)))
     return 0
 

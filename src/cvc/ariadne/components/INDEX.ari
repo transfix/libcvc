@@ -34,7 +34,7 @@ meta:
 collections:
   - collection: volume
     index: volume/INDEX.ari
-    for: "volumes: VolumeGridRover (volume_grid and its segmentation), the raycaster's and the slicer's settings, the transfer function, and VolumeRover2's filters on a volume the app holds"
+    for: "volumes: VolumeGridRover (volume_grid and its segmentation), the raycaster's and the slicer's settings, the transfer function, VolumeRover2's filters on a volume the app holds, and the HLS surface of a point set or a molecule as a volume"
   - collection: mesh
     index: mesh/INDEX.ari
     for: "meshes: mesh_lab's tools and the skeleton, LBIE finite elements, the contour tiler, Tight Cocone's surface through a point set, and a surface's pockets, tunnels, helices and sheets (PocketTunnel, SecondaryStructures)"
@@ -132,6 +132,15 @@ catalog:
     binds: "<prefix>.{ledger,arms.names,arms.agents,play}.*"   # cvc::nav::publish_tables / publish_charts
     for: "the same arms: coefficients, terms of U_nav, the books against it, one arm's plant ledger"
     args: { title: Ledger, id: nav_lab_ledger }   # defaults
+    verbs: [arms.seek]
+  - component: nav_lab_events
+    file: nav_lab_events.ari
+    unit: nav_lab_events
+    nodes: []
+    binds: "<prefix>.{replay,arms.on,play}.*"   # cvc::nav::replay_view
+    for: "a replayed run log's events on a timeline, those showing now, and the pair column drawn as links"
+    args: { title: Timeline, id: nav_lab_events }   # defaults
+    note: "the host draws replay_view's frame links and zones on its map (docs/NAV_LAB.md)"
     verbs: [arms.seek]
   - component: nav_lab_scrub
     file: nav_lab_scrub.ari

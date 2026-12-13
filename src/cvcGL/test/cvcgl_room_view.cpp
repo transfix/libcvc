@@ -23,6 +23,7 @@
 #include <cvc/ariadne/conference/room_scene.h>
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/holon_sync.h>  // entity_playout, world_replica, show_relay_seas
+#include <cvc/ariadne/humanoid_pose.h> // a G1's joint block
 #include <cvc/ariadne/loader.h>      // have_yaml
 #include <cvc/ariadne/scene_water.h> // the drawn sea's keyframe and time
 #include <cvc/ariadne/scene_world.h> // the replica's world
@@ -366,6 +367,19 @@ int main() {
       chk(node_xyz(sga, "avatar_A", body) && near(body[2], 0.5 * 2.2, 1e-3) &&
               sga.getGraphics("avatar_A_part1") != nullptr,
           "a taller archetype stands the marker taller, still wearing its hat");
+      // A participant's own pick (ARIADNE_WORLDS.md section 18.12, as the relay ruled it): its
+      // marker on its person's body, everyone else's on the room's.
+      cvc::ariadne::avatar_archetype small;
+      small.id = "small";
+      small.body.height = 1.32;
+      h.set_archetypes({tall, small}, cvc::ariadne::section_stamp{1, 2, 0});
+      h.take_archetype("B", "small");
+      frames(1);
+      chk(node_xyz(sga, "avatar_B", crown) && near(crown[2], 0.5 * 1.32, 1e-3) &&
+              node_xyz(sgb, "avatar_B", crown) && near(crown[2], 0.5 * 1.32, 1e-3),
+          "B's own pick stands its marker at its person's height, to A and to itself");
+      chk(node_xyz(sga, "avatar_A", body) && near(body[2], 0.5 * 2.2, 1e-3),
+          "and A's stays the room's person's");
 
       rs::write_avatar_choice(app, "looks", "A", rs::avatar_choice{"crimson", "none"});
       frames(20);
@@ -378,6 +392,66 @@ int main() {
     }
     chk(sga.getGraphics("avatar_A") == nullptr && sgb.getGraphics("avatar_A") == nullptr,
         "teardown removes every marker");
+  }
+
+  // ── a humanoid is drawn as its skeleton, from the relay's joint block ────────
+  // B's block (humanoid@1, from the pose stream into the holon) stands a G1 of boxes on B's pose
+  // in place of its box; A, with none, stays a box. A block 2 s behind the clock is a robot no
+  // longer: the box.
+  {
+    SceneGraph sg(app, "room_skeleton");
+    SceneRenderer view(sg, 64, 64, /*offscreen=*/true, "main");
+    holon h(holon_role::client);
+    body_state a0, b0;
+    a0.position = vec3{2.0, 0.0, 0.0};
+    b0.position = vec3{0.0, 2.0, 0.0};
+    h.add_participant("A", /*local=*/true, a0);
+    h.add_participant("B", /*local=*/false, b0);
+    const double dt = h.clock().fixed_dt();
+    const std::size_t bones = cvc::ariadne::humanoid_bone_count("g1");
+    chk(bones == 30, "the G1 is drawn with 30 boxes (23 links, 7 blocks)");
+    {
+      room_view rv(view, app, "skel", "A", sg.getStatePrefix());
+      const auto frames = [&](int n) {
+        for (int i = 0; i < n; ++i) {
+          h.advance(dt);
+          rv.update(h, dt);
+        }
+      };
+      frames(1);
+      chk(rv.avatar_skeleton("B").empty() && sg.getGraphics("avatar_B") != nullptr,
+          "without a block B is its box");
+      cvc::ariadne::humanoid_pose g1;
+      g1.tick = h.tick();
+      g1.pelvis = vec3{0.0, 0.0, 0.793}; // the Menagerie's G1 standing straight, joints at zero
+      g1.joints.assign(29, 0.0);
+      h.apply_humanoid_pose("B", g1); // as a snapshot's block reaches it (apply_pose_samples)
+      frames(1);
+      chk(rv.avatar_skeleton("B") == "g1", "B's block draws it as a G1");
+      chk(rv.avatar_skeleton("A").empty(), "A, with no block, stays a box");
+      bool all = true;
+      for (std::size_t i = 0; i < bones; ++i)
+        all = all && sg.getGraphics(room_view::bone_node_id("B", i)) != nullptr &&
+              sg.getGraphics(room_view::bone_node_id("B", i))->isVisible();
+      chk(all, "every box of B's skeleton is in the graph and shown");
+      chk(!sg.getGraphics("avatar_B")->isVisible() &&
+              !sg.getGraphics("avatar_B_visor")->isVisible(),
+          "its box and visor are hidden under it");
+      double head[3], foot[3];
+      chk(node_xyz(sg, room_view::bone_node_id("B", bones - 5), head) &&
+              near(head[0], 0.004, 2e-3) && near(head[1], 2.0, 2e-3) &&
+              near(head[2], 0.793 + 0.044 + 0.384, 2e-3),
+          "the head stands where the G1's is over B's feet");
+      chk(node_xyz(sg, room_view::bone_node_id("B", bones - 2), foot) && foot[2] > 0.0 &&
+              foot[2] < 0.08,
+          "a foot on the ground");
+      frames(300); // 2.5 s with no new block
+      chk(rv.avatar_skeleton("B").empty() &&
+              sg.getGraphics(room_view::bone_node_id("B", 0)) == nullptr &&
+              sg.getGraphics("avatar_B")->isVisible(),
+          "a stale block: B is its box again");
+    }
+    chk(sg.getGraphics(room_view::bone_node_id("B", 0)) == nullptr, "teardown removes it all");
   }
 
   // ── no marker for a peer whose pose is not known yet ──────────────────────

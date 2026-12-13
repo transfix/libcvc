@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cvc/core/app.h>
 #include <cvc/core/param_table.h> // format_double
+#include <cvc/mol/cif.h>
 #include <cvc/mol/molecule.h>
 #include <filesystem>
 #include <fstream>
@@ -154,8 +155,8 @@ void assign_from_table(atom &a, const molecule_read_params &p) {
   a.charge = r.charge;
 }
 
-// What read_pdb and read_pqr share: the model they are in, which atoms to keep, and alternate
-// locations.
+// What read_pdb, read_pqr and read_mmcif share: the model they are in, which atoms to keep, and
+// alternate locations.
 class atom_filter {
 public:
   explicit atom_filter(const molecule_read_params &p) : _p(p) {}
@@ -179,7 +180,7 @@ public:
     if (!_p.hydrogens && is_hydrogen(a.element))
       return false;
     if (!_p.alt_locs && a.alt_loc != ' ') {
-      std::string key = std::to_string(a.model) + '|' + a.chain + '|' +
+      std::string key = std::to_string(a.model) + '|' + a.chain + a.chain_name + '|' +
                         std::to_string(a.residue_seq) + a.insertion + '|' + a.name;
       const auto it = _alt.find(key);
       if (it == _alt.end())
@@ -278,6 +279,23 @@ private:
   std::vector<std::string> _ext{".pdb", ".ent", ".pdb1"};
 };
 
+class mmcif_io : public molecule_file_io {
+public:
+  const std::string &id() const override { return _id; }
+  const std::vector<std::string> &extensions() const override { return _ext; }
+  bool can_read() const override { return true; }
+  molecule read(app &, const std::string &filename, const molecule_read_params &p) const override {
+    std::ifstream in(fs::path(filename), std::ios::binary);
+    if (!in)
+      throw molecule_file_error("read_molecule: can't open '" + filename + "'");
+    return read_mmcif(in, p, filename);
+  }
+
+private:
+  std::string _id = "mmcif : v1";
+  std::vector<std::string> _ext{".cif", ".mmcif"};
+};
+
 class pqr_io : public molecule_file_io {
 public:
   bool can_write() const override { return true; }
@@ -348,6 +366,7 @@ struct molecule_io_slot {
   file_handler_registry<molecule_file_io> handlers;
   molecule_io_slot() {
     handlers.insert(boost::shared_ptr<molecule_file_io>(new pdb_io));
+    handlers.insert(boost::shared_ptr<molecule_file_io>(new mmcif_io));
     handlers.insert(boost::shared_ptr<molecule_file_io>(new pqr_io));
     handlers.insert(boost::shared_ptr<molecule_file_io>(new xyzr_io));
     handlers.insert(boost::shared_ptr<molecule_file_io>(new pts_io));
@@ -377,8 +396,8 @@ int find_residue_atom(std::string_view atom_name, std::string_view residue) {
 
 // ---- the types ----
 
-bool secondary_structure::contains(char c, int seq, char insertion) const {
-  if (c != chain)
+bool secondary_structure::contains(char c, int seq, char insertion, const std::string &name) const {
+  if (c != chain || name != chain_name)
     return false;
   const auto key = [](int s, char i) { return std::pair<int, char>(s, i == ' ' ? '\0' : i); };
   const auto k = key(seq, insertion);
@@ -402,7 +421,7 @@ std::array<double, 6> molecule::bounds(bool with_radii) const {
 
 int molecule::structure_of(const atom &a) const {
   for (std::size_t s = 0; s < structures.size(); ++s)
-    if (structures[s].contains(a.chain, a.residue_seq, a.insertion))
+    if (structures[s].contains(a.chain, a.residue_seq, a.insertion, a.chain_name))
       return static_cast<int>(s);
   return -1;
 }
@@ -583,6 +602,416 @@ molecule read_pqr(std::istream &in, const molecule_read_params &p, const std::st
   }
   if (in.bad())
     throw molecule_file_error(name + ": can't read it");
+  return m;
+}
+
+// ---- mmCIF ----
+
+namespace {
+
+// The characters a chain whose name is longer than one gets as its stand-in (molecule.h): the PDB's
+// 62 letters and digits, then the punctuation but quotes and backslash.
+constexpr std::string_view kStandIns =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    "!#$%&()*+,-./:;<=>?@[]^_{|}~";
+
+// A tag's category and item: "_atom_site.cartn_x" is "atom_site" and "cartn_x".
+std::pair<std::string, std::string> split_tag(const std::string &tag) {
+  const std::size_t dot = tag.find('.');
+  if (dot == std::string::npos)
+    return {tag.substr(1), std::string()};
+  return {tag.substr(1, dot - 1), tag.substr(dot + 1)};
+}
+
+int column_of(const std::vector<std::string> &items, std::string_view item) {
+  for (std::size_t i = 0; i < items.size(); ++i)
+    if (items[i] == item)
+      return static_cast<int>(i);
+  return -1;
+}
+
+// The row's value in column `c`: "" for ? and . (a value the file hasn't) or no such column.
+std::string_view text_of(const std::vector<cif_value> &row, int c) {
+  if (c < 0 || static_cast<std::size_t>(c) >= row.size())
+    return {};
+  const cif_value &v = row[static_cast<std::size_t>(c)];
+  return v.null() ? std::string_view() : std::string_view(v.text);
+}
+
+// The author's value (column `a`), else the label's (`b`).
+std::string_view either(const std::vector<cif_value> &row, int a, int b) {
+  const std::string_view s = text_of(row, a);
+  return s.empty() ? text_of(row, b) : s;
+}
+
+// A title's lines, each trimmed, joined by a space (as read_pdb joins TITLE's).
+std::string one_line(std::string_view s) {
+  std::string out;
+  while (!s.empty()) {
+    const std::size_t nl = s.find('\n');
+    const std::string_view l = trim(s.substr(0, nl));
+    if (!l.empty())
+      out += (out.empty() ? "" : " ") + std::string(l);
+    s = nl == std::string_view::npos ? std::string_view() : s.substr(nl + 1);
+  }
+  return out;
+}
+
+// The _atom_site columns read_mmcif reads, -1 for each the file hasn't.
+struct atom_site_columns {
+  int group = -1, id = -1, type_symbol = -1, label_atom = -1, alt = -1, label_comp = -1,
+      label_asym = -1, label_seq = -1, insertion = -1, x = -1, y = -1, z = -1, occupancy = -1,
+      b_factor = -1, auth_seq = -1, auth_comp = -1, auth_asym = -1, auth_atom = -1, model = -1;
+
+  explicit atom_site_columns(const std::vector<std::string> &items) {
+    const auto at = [&](std::string_view item) { return column_of(items, item); };
+    group = at("group_pdb");
+    id = at("id");
+    type_symbol = at("type_symbol");
+    label_atom = at("label_atom_id");
+    alt = at("label_alt_id");
+    label_comp = at("label_comp_id");
+    label_asym = at("label_asym_id");
+    label_seq = at("label_seq_id");
+    insertion = at("pdbx_pdb_ins_code");
+    x = at("cartn_x");
+    y = at("cartn_y");
+    z = at("cartn_z");
+    occupancy = at("occupancy");
+    b_factor = at("b_iso_or_equiv");
+    auth_seq = at("auth_seq_id");
+    auth_comp = at("auth_comp_id");
+    auth_asym = at("auth_asym_id");
+    auth_atom = at("auth_atom_id");
+    model = at("pdbx_pdb_model_num");
+  }
+};
+
+// read_mmcif's handler: the atoms as their rows come, the few small categories it reads kept as
+// tables until the file ends.
+class mmcif_reader : public cif_handler {
+public:
+  mmcif_reader(molecule &m, const molecule_read_params &p, const std::string &name)
+      : _m(m), _p(p), _name(name), _filter(p), _columns(std::vector<std::string>()) {}
+
+  bool block(const std::string &name) override {
+    flush();
+    if (++_blocks > 1)
+      return false; // the first data block only
+    _m.id = name;   // until _entry.id says
+    return true;
+  }
+
+  void item(const std::string &tag, const cif_value &value) override {
+    auto [category, item] = split_tag(tag);
+    if (_single.category != category || _single.column(item) >= 0) {
+      flush();
+      _single.category = std::move(category);
+      _single.rows.assign(1, std::vector<cif_value>());
+    }
+    _single.items.push_back(std::move(item));
+    _single.rows.front().push_back(value);
+  }
+
+  void loop(const std::vector<std::string> &tags) override {
+    flush();
+    std::vector<std::string> items;
+    for (const std::string &t : tags)
+      items.push_back(split_tag(t).second);
+    begin(split_tag(tags.front()).first, items);
+  }
+
+  void row(const std::vector<cif_value> &values) override { take(values); }
+  void end_loop() override { _now = what::none; }
+
+  // After the file: the last items, the models, the secondary structures and the stand-ins.
+  void finish() {
+    flush();
+    if (_models.size() <= 1) {
+      for (atom &a : _m.atoms)
+        a.model = 0;
+      _m.models = 0;
+    } else {
+      _m.models = static_cast<int>(_models.size());
+    }
+    structures();
+    stand_ins();
+  }
+
+private:
+  enum class what { none, atoms, kept, entry, structure };
+
+  // The items of one category outside a loop, read as a loop of one row.
+  void flush() {
+    if (_single.category.empty())
+      return;
+    begin(_single.category, _single.items);
+    take(_single.rows.front());
+    _now = what::none;
+    _single = cif_table();
+  }
+
+  void begin(const std::string &category, const std::vector<std::string> &items) {
+    _now = what::none;
+    if (category == "atom_site") {
+      _columns = atom_site_columns(items);
+      const int xyz[3] = {_columns.x, _columns.y, _columns.z};
+      for (int k = 0; k < 3; ++k)
+        if (xyz[k] < 0)
+          throw molecule_file_error(_name + ": _atom_site has no Cartn_" + "xyz"[k]);
+      if (_columns.auth_atom < 0 && _columns.label_atom < 0)
+        throw molecule_file_error(_name +
+                                  ": _atom_site has neither auth_atom_id nor label_atom_id");
+      _now = what::atoms;
+    } else if (category == "struct_conf" || category == "struct_sheet_range" ||
+               category == "struct_sheet_order") {
+      _kept.push_back(cif_table{category, items, {}});
+      _now = what::kept;
+    } else if (category == "entry") {
+      _entry_id = column_of(items, "id");
+      _now = what::entry;
+    } else if (category == "struct") {
+      _title = column_of(items, "title");
+      _now = what::structure;
+    }
+  }
+
+  void take(const std::vector<cif_value> &row) {
+    switch (_now) {
+    case what::atoms:
+      atom_row(row);
+      break;
+    case what::kept:
+      _kept.back().rows.push_back(row);
+      break;
+    case what::entry:
+      if (!text_of(row, _entry_id).empty())
+        _m.id = std::string(text_of(row, _entry_id));
+      break;
+    case what::structure:
+      _m.title = one_line(text_of(row, _title));
+      break;
+    case what::none:
+      break;
+    }
+  }
+
+  std::string at(const std::vector<cif_value> &row, int c) const {
+    return where(_name, c >= 0 ? row[static_cast<std::size_t>(c)].line : row.front().line);
+  }
+
+  double number(const std::vector<cif_value> &row, int c, const char *what, double fallback,
+                bool required) const {
+    const std::string_view s = text_of(row, c);
+    if (s.empty()) {
+      if (required)
+        throw molecule_file_error(at(row, c) + ": the atom has no " + what);
+      return fallback;
+    }
+    double v = fallback;
+    if (!to_double(s, v))
+      throw molecule_file_error(at(row, c) + ": the atom's " + what + " '" + std::string(s) +
+                                "' is not a number");
+    return v;
+  }
+
+  int whole(const std::vector<cif_value> &row, std::string_view s, int c, const char *what) const {
+    int v = 0;
+    if (!s.empty() && !to_int(s, v))
+      throw molecule_file_error(at(row, c) + ": " + what + " '" + std::string(s) +
+                                "' is not a whole number");
+    return v;
+  }
+
+  // The model `num` (pdbx_PDB_model_num) is, counting from 1 in file order.
+  int model_of(std::string_view num) {
+    if (_last_model > 0 && num == _last_num)
+      return _last_model;
+    _last_num.assign(num);
+    const auto it = _models.find(_last_num);
+    _last_model =
+        it != _models.end()
+            ? it->second
+            : _models.emplace(_last_num, static_cast<int>(_models.size()) + 1).first->second;
+    return _last_model;
+  }
+
+  void atom_row(const std::vector<cif_value> &r) {
+    const atom_site_columns &c = _columns;
+    atom a;
+    a.hetero = c.group >= 0 ? text_of(r, c.group) == "HETATM"
+                            : c.label_seq >= 0 && text_of(r, c.label_seq).empty();
+    if (!to_int(text_of(r, c.id), a.serial))
+      a.serial = static_cast<int>(_m.atoms.size()) + 1;
+    a.name = std::string(either(r, c.auth_atom, c.label_atom));
+    if (a.name.empty())
+      throw molecule_file_error(at(r, c.auth_atom >= 0 ? c.auth_atom : c.label_atom) +
+                                ": the atom has no name");
+    if (const std::string_view alt = text_of(r, c.alt); !alt.empty())
+      a.alt_loc = alt.front();
+    a.residue = std::string(either(r, c.auth_comp, c.label_comp));
+    const std::string_view chain = either(r, c.auth_asym, c.label_asym);
+    if (!chain.empty())
+      a.chain = chain.front();
+    if (chain.size() > 1)
+      a.chain_name = std::string(chain); // its stand-in comes after (stand_ins)
+    a.label_chain = std::string(text_of(r, c.label_asym));
+    const int seq_column = text_of(r, c.auth_seq).empty() ? c.label_seq : c.auth_seq;
+    a.residue_seq = whole(r, text_of(r, seq_column), seq_column, "the residue number");
+    if (const std::string_view ins = text_of(r, c.insertion); !ins.empty())
+      a.insertion = ins.front();
+    a.x = number(r, c.x, "x", 0.0, true);
+    a.y = number(r, c.y, "y", 0.0, true);
+    a.z = number(r, c.z, "z", 0.0, true);
+    a.occupancy = number(r, c.occupancy, "occupancy", 1.0, false);
+    a.b_factor = number(r, c.b_factor, "B-factor", 0.0, false);
+    for (char ch : text_of(r, c.type_symbol)) { // "FE", "Fe"; a charge after it is not read
+      if (!is_alpha(ch))
+        break;
+      a.element += upper(ch);
+    }
+    if (a.element.empty())
+      a.element = element_from_name(a.name.size() < 4 ? " " + a.name : a.name, a.residue);
+    a.model = model_of(text_of(r, c.model));
+    if (!_filter.keep(a))
+      return;
+    assign_from_table(a, _p);
+    _m.atoms.push_back(std::move(a));
+  }
+
+  // The helices of _struct_conf, the strands of _struct_sheet_range (each one's sense from
+  // _struct_sheet_order), then _struct_conf's turns: a PDB file's HELIX, SHEET and TURN order.
+  void structures() {
+    std::map<std::pair<std::string, std::string>, int> senses; // (sheet, strand) -> its sense
+    for (const cif_table &t : _kept) {
+      if (t.category != "struct_sheet_order")
+        continue;
+      const int sheet = t.column("sheet_id"), strand = t.column("range_id_2"),
+                sense = t.column("sense");
+      for (const auto &r : t.rows) {
+        const std::string s = lower(std::string(text_of(r, sense)));
+        senses[{std::string(text_of(r, sheet)), std::string(text_of(r, strand))}] =
+            s == "parallel"                               ? 1
+            : s == "anti-parallel" || s == "antiparallel" ? -1
+                                                          : 0;
+      }
+    }
+    const auto ends = [&](const std::vector<cif_value> &r, const cif_table &t,
+                          secondary_structure &s, const char *what) {
+      const std::string_view chain =
+          either(r, t.column("beg_auth_asym_id"), t.column("beg_label_asym_id"));
+      if (!chain.empty())
+        s.chain = chain.front();
+      if (chain.size() > 1)
+        s.chain_name = std::string(chain);
+      for (const bool first : {true, false}) {
+        const std::string b = first ? "beg" : "end";
+        const int auth = t.column(b + "_auth_seq_id"), label = t.column(b + "_label_seq_id");
+        const int c = text_of(r, auth).empty() ? label : auth;
+        const std::string what_end = std::string(what) + (first ? "'s first" : "'s last");
+        (first ? s.start_seq : s.end_seq) =
+            whole(r, text_of(r, c), c, (what_end + " residue").c_str());
+        const std::string_view ins = text_of(r, t.column("pdbx_" + b + "_pdb_ins_code"));
+        (first ? s.start_insertion : s.end_insertion) = ins.empty() ? ' ' : ins.front();
+      }
+    };
+    std::vector<secondary_structure> turns;
+    for (const cif_table &t : _kept) {
+      if (t.category != "struct_conf")
+        continue;
+      const int type = t.column("conf_type_id"), id = t.column("id"),
+                helix_id = t.column("pdbx_pdb_helix_id"),
+                helix_class = t.column("pdbx_pdb_helix_class");
+      for (const auto &r : t.rows) {
+        const std::string kind = lower(std::string(text_of(r, type)));
+        secondary_structure s;
+        if (kind.rfind("helx", 0) == 0)
+          s.type = secondary_structure::kind::helix;
+        else if (kind.rfind("turn", 0) == 0)
+          s.type = secondary_structure::kind::turn;
+        else
+          continue; // a strand or bend: the strands come from _struct_sheet_range
+        s.id = std::string(either(r, helix_id, id));
+        ends(r, t, s, s.type == secondary_structure::kind::helix ? "the helix" : "the turn");
+        if (s.type == secondary_structure::kind::helix)
+          s.helix_class = whole(r, text_of(r, helix_class), helix_class, "the helix's class");
+        (s.type == secondary_structure::kind::turn ? turns : _m.structures).push_back(std::move(s));
+      }
+    }
+    for (const cif_table &t : _kept) {
+      if (t.category != "struct_sheet_range")
+        continue;
+      const int sheet = t.column("sheet_id"), strand = t.column("id");
+      for (const auto &r : t.rows) {
+        secondary_structure s;
+        s.type = secondary_structure::kind::sheet;
+        s.id = std::string(text_of(r, sheet));
+        s.strand = whole(r, text_of(r, strand), strand, "the strand's number");
+        ends(r, t, s, "the strand");
+        const auto it = senses.find({s.id, std::string(text_of(r, strand))});
+        s.sense = it == senses.end() ? 0 : it->second;
+        _m.structures.push_back(std::move(s));
+      }
+    }
+    for (secondary_structure &s : turns)
+      _m.structures.push_back(std::move(s));
+  }
+
+  // Each chain whose name is longer than one character gets a character no other chain of the file
+  // uses, in the order they come (atoms, then the secondary structures'); past the last, they
+  // share.
+  void stand_ins() {
+    std::array<bool, 256> used{};
+    for (const atom &a : _m.atoms)
+      if (a.chain_name.empty())
+        used[static_cast<unsigned char>(a.chain)] = true;
+    for (const secondary_structure &s : _m.structures)
+      if (s.chain_name.empty())
+        used[static_cast<unsigned char>(s.chain)] = true;
+    std::map<std::string, char> given;
+    std::size_t next = 0;
+    const auto stand_in = [&](const std::string &name) {
+      const auto it = given.find(name);
+      if (it != given.end())
+        return it->second;
+      while (next < kStandIns.size() && used[static_cast<unsigned char>(kStandIns[next])])
+        ++next;
+      const char c =
+          next < kStandIns.size() ? kStandIns[next++] : kStandIns[given.size() % kStandIns.size()];
+      given.emplace(name, c);
+      return c;
+    };
+    for (atom &a : _m.atoms)
+      if (!a.chain_name.empty())
+        a.chain = stand_in(a.chain_name);
+    for (secondary_structure &s : _m.structures)
+      if (!s.chain_name.empty())
+        s.chain = stand_in(s.chain_name);
+  }
+
+  molecule &_m;
+  const molecule_read_params &_p;
+  const std::string &_name;
+  atom_filter _filter;
+  int _blocks = 0;
+  what _now = what::none;
+  atom_site_columns _columns;
+  cif_table _single;                  // a category's items outside a loop, as they come
+  std::vector<cif_table> _kept;       // _struct_conf, _struct_sheet_range, _struct_sheet_order
+  int _entry_id = -1, _title = -1;    // their columns in _entry and _struct
+  std::map<std::string, int> _models; // pdbx_PDB_model_num -> its number from 1, in file order
+  std::string _last_num;              // the last atom's pdbx_PDB_model_num
+  int _last_model = 0;                // and its model
+};
+
+} // namespace
+
+molecule read_mmcif(std::istream &in, const molecule_read_params &p, const std::string &name) {
+  check_params("read_mmcif", p);
+  molecule m;
+  mmcif_reader r(m, p, name);
+  parse_cif(in, r, name);
+  r.finish();
   return m;
 }
 

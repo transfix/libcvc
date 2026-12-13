@@ -63,6 +63,11 @@ public:
   // Forget PID's history (it left); its keys go with its media subtree.
   void forget(const std::string &pid);
 
+  // Which of the mixer's voices are this monitor's: those whose key begins with PREFIX, named
+  // by the rest (room_media.h keys a link's voices "<base>/<pid>", so one mixer holds every
+  // link's). With no prefix (the default), a key with a '/' in it is another link's, and skipped.
+  void set_peer_prefix(std::string prefix) { _peer_prefix = std::move(prefix); }
+
   // The mixer parameters the tuning keys ask for (for tests and the host's log).
   cvc::voice_mixer::params wanted() const { return _applied; }
 
@@ -75,6 +80,7 @@ private:
 
   cvc::app &_app;
   std::string _prefix;
+  std::string _peer_prefix;
   double _period_s;
   std::size_t _history;
   double _next = -1.0;

@@ -136,6 +136,57 @@ private:
   std::string _id;
 };
 
+// ── libcvc's families, by name (docs/roadmap/NAV_RUN_COLLECTIONS.md section 6) ──
+//
+// The families in src/cvc/world/families/, compiled into the library byte for byte: every host
+// (native, wasm, pycvc) has the same ones, and none is searched for on disk (WORLD_IDENTITY.md
+// F4). A name always means one family: world_family_test pins each name to its id and to some
+// member ids, so a family's worlds never change under its name, and a changed family is a new
+// name. "cvc:<name>" names one wherever a family file is taken (world_family_from_ref; a split's
+// family; `cvc terrain family cvc:town`).
+//
+//   world_family f = world_family_named("town");
+//   world_family g = world_family_from_ref("cvc:town"); // or a family file's path
+//   for (const std::string &n : world_family_names()) ...
+//
+// libcvc ships families, never splits: which members a campaign trains on, holds out or seals is
+// the campaign's (NAV_RUN_COLLECTIONS.md Q4). A new split takes the convention of
+// WORLD_IDENTITY.md section 7: train 1-99,999, validation 100,000-199,999, test from 200,000 up.
+
+// The prefix that makes a family reference a name.
+inline const char *world_family_name_prefix() { return "cvc:"; }
+
+// Every family libcvc ships, by name, sorted.
+std::vector<std::string> world_family_names();
+// A shipped family's file, its bytes as shipped; std::nullopt for a name libcvc does not ship.
+std::optional<std::string> world_family_text(const std::string &name);
+// A shipped family by name (with or without "cvc:"). Throws std::invalid_argument naming the
+// names there are when libcvc ships none of that name.
+world_family world_family_named(const std::string &name);
+// The name of the shipped family with this id, or "" when libcvc ships none.
+std::string world_family_name_of(const std::string &id);
+// Whether a family reference is a name ("cvc:<name>") rather than a file's path.
+bool is_world_family_name(const std::string &ref);
+// A family from a reference: "cvc:<name>" is world_family_named, anything else a family file's
+// path, read here (std::runtime_error when it cannot be read).
+world_family world_family_from_ref(const std::string &ref);
+
+// One shipped family as `cvc terrain families` lists it.
+struct world_family_entry {
+  std::string name, id;
+  std::uint64_t first = 0, last = 0; // its seed range
+  std::string ranged;                // its ranges: "amp_m 15..35 step 5, buildings 80..160"
+  std::string base; // its base where it is not the spec's default: "city none, half_m 300"
+};
+// Every shipped family, in name order.
+std::vector<world_family_entry> world_family_entries();
+// A range as `cvc terrain families` writes it: "15..35 step 5", "80..160", "standard|urban".
+std::string world_param_range_text(const world_param_range &r);
+// The listing `cvc terrain families` prints: a table, or with `json` one JSON object a line
+// ({"name","id","seeds":[first,last],"base":{...},"ranges":{...}}, base and ranges as the
+// family's canonical bytes write them).
+std::string world_families_listing(bool json = false);
+
 // ── a split ──
 
 // One role's worlds: a family's members by index range, worlds by id, or a sealed manifest.
@@ -154,9 +205,11 @@ struct world_split_role {
 //
 // A role lists index ranges [lo, hi] of the family's members and full world ids (for worlds
 // outside the family, such as a data world), or names a sealed manifest by its SHA-256. family is
-// needed when some role lists index ranges. Roles never share a world: ranges in two roles that
-// overlap, or an id in two roles, throw std::invalid_argument (world_split_check also compares
-// the listed ids with the family's members).
+// needed when some role lists index ranges; it may be written "cvc:<name>" for a family libcvc
+// ships, read as that family's id, so the split's canonical bytes and id are the same either way.
+// Roles never share a world: ranges in two roles that overlap, or an id in two roles, throw
+// std::invalid_argument (world_split_check also compares the listed ids with the family's
+// members).
 //
 // Canonical bytes: keys sorted, each role's ranges sorted with adjacent ones joined, then its ids
 // sorted; the id is their SHA-256. A role's worlds are taken in that order.
@@ -168,6 +221,10 @@ struct world_split {
 world_split world_split_from_json(const std::string &text);
 std::string world_split_canonical(const world_split &s);
 std::string world_split_id(const world_split &s);
+
+// The split's family when it is one libcvc ships (world_family_name_of(s.family) is not empty),
+// else std::nullopt: such a split needs no family file to list its index ranges.
+std::optional<world_family> world_split_family(const world_split &s);
 
 // How many worlds a role lists (std::invalid_argument for a sealed or unknown role).
 std::uint64_t world_split_count(const world_split &s, const std::string &role);

@@ -991,6 +991,15 @@ add_test(NAME cvcgl_volren_node COMMAND cvcgl_volren_node)
 # outlier, so scope the override to it rather than loosening the lane budget.
 set_tests_properties(cvcgl_volren_node PROPERTIES TIMEOUT 1200 RUN_SERIAL TRUE)
 
+# The same node with no render thread (CVC_SLICED_THREADING=cooperative, the way single-threaded
+# wasm runs it): tick() marches the raycast a slice at a time, the preview first, the job keys
+# report it, a moving camera stops the fill-in, and the picture is the threaded node's. Its
+# raycasts are single-threaded on purpose (so they span many slices): serial, with headroom.
+add_executable(cvcgl_volren_stepped test/cvcgl_volren_stepped.cpp)
+target_link_libraries(cvcgl_volren_stepped PRIVATE cvcGL)
+add_test(NAME cvcgl_volren_stepped COMMAND cvcgl_volren_stepped)
+set_tests_properties(cvcgl_volren_stepped PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
+
 add_executable(cvcgl_volslice_node test/cvcgl_volslice_node.cpp)
 target_link_libraries(cvcgl_volslice_node PRIVATE cvcGL)
 add_test(NAME cvcgl_volslice_node COMMAND cvcgl_volslice_node)

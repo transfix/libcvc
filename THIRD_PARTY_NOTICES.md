@@ -42,11 +42,21 @@ Linked as its own library, never compiled into libcvc: MuJoCo (Apache-2.0, Googl
 comes from the cvcpkg `mujoco` package, whose licence and third-party notices install to
 `share/licenses/mujoco/`. The robot the tests load, the Unitree Go2 from the cvcpkg
 `mujoco-menagerie` bundle (BSD-3-Clause), is read from that package at run time and is not in this
-repository, nor is the Unitree G1 the walking tests load from the same bundle.
+repository, nor is the Unitree G1 the walking tests load from the same bundle. Built with
+`CVC_ARIGLX_WEB_MUJOCO=on`, the ariglx-web page (cvcpkg/recipes/ariglx-web) links MuJoCo into its
+WebAssembly module and ships the Menagerie's G1 files beside the page, with the Menagerie's
+LICENSE for them in `mujoco-menagerie/unitree_g1/`.
 
 Compiled into libcvc when built with `CVC_WITH_MUJOCO` (`cvc::physics::g1_walk_policy`,
 `cvc/physics/walk_policy.h`; docs/MUJOCO.md, "Walking"): the weights of
 [unitree_rl_gym's pretrained G1 walking policy](#unitree_rl_gyms-g1-walking-policy) (BSD-3-Clause).
+Compiled into every libcvc: the G1's 29 joint ranges and its kinematic tree (each body's parent,
+position, rotation and hinge axis) from the Menagerie's `unitree_g1/g1.xml` (BSD-3-Clause, Unitree
+Robotics), which the humanoid joint block is quantized over and clients draw the G1 with
+(`cvc::physics::g1_joint_range`, `g1_body_poses`; the notice is beside the numbers in
+`src/cvc/physics/walk_policy.cpp`, and is the same licence and holder as unitree_rl_gym's below),
+and the sizes of the drawn G1's pelvis, torso, head, hands and feet, measured from the same model's
+meshes (`cvc::ariadne::humanoid_bones`, `src/cvc/ariadne/humanoid_pose.cpp`).
 
 Compiled into libcvc (its wave spectrum, `cvc/ocean/spectrum.h`, the wind's gusts and the currents,
 `cvc/algo/wind_field.h` and `cvc/ocean/current.h`, and the cumulonimbus maps of
@@ -1395,6 +1405,9 @@ https://creativecommons.org/publicdomain/zero/1.0/. The repository asks that the
 - `tools/volrover-goldens/inputs/secondary/1grl.pts` -- the isosurface of its blur map, and
   `src/cvc/tests/data/volrover-goldens/secondary/1grl.*`, what the legacy SecondaryStructures
   found on it, for the port's parity test.
+- `src/cvc/tests/data/mmcif/1grl_a.cif` and `1grl_a.pdb` -- chain A of the entry as the RCSB
+  serves it now, in PDBx/mmCIF and PDB format (the other six chains' atoms cut from both), for the
+  mmCIF reader's A/B against the PDB reader.
 
 Source: the Protein Data Bank, https://www.rcsb.org/structure/1GRL. Described in Braig K,
 Otwinowski Z, Hegde R, Boisvert DC, Joachimiak A, Horwich AL, Sigler PB (1994), "The crystal
@@ -1437,6 +1450,30 @@ analysis of Poisson-Boltzmann electrostatics calculations", Nucleic Acids Resear
 License: the PDB archive's files are free of copyright restrictions, under CC0 1.0 Universal
 (public domain dedication), https://creativecommons.org/publicdomain/zero/1.0/. The wwPDB asks
 that users cite the structure's authors.
+
+## PDB entries 1BNA, 1EJG, 3PTB and 9DYZ
+
+`src/cvc/tests/data/mmcif/` -- these Protein Data Bank entries as the RCSB serves them, in
+PDBx/mmCIF and PDB format (9DYZ, which the archive publishes only as mmCIF, in mmCIF alone), for the
+mmCIF reader's tests (`src/cvc/tests/data/mmcif/README.md`). Described in:
+
+- 1BNA (https://www.rcsb.org/structure/1BNA): Drew HR, Wing RM, Takano T, Broka C, Tanaka S,
+  Itakura K, Dickerson RE (1981), "Structure of a B-DNA dodecamer: conformation and dynamics",
+  Proc. Natl. Acad. Sci. USA 78: 2179-2183.
+- 1EJG (https://www.rcsb.org/structure/1EJG): Jelsch C, Teeter MM, Lamzin V, Pichon-Pesme V,
+  Blessing RH, Lecomte C (2000), "Accurate protein crystallography at ultra-high resolution:
+  valence electron distribution in crambin", Proc. Natl. Acad. Sci. USA 97: 3171-3176.
+- 3PTB (https://www.rcsb.org/structure/3PTB): Marquart M, Walter J, Deisenhofer J, Bode W,
+  Huber R (1983), "The geometry of the reactive site and of the peptide groups in trypsin,
+  trypsinogen and its complexes with inhibitors", Acta Crystallogr. B 39: 480.
+- 9DYZ (https://www.rcsb.org/structure/9DYZ): Hazari A, Sawaya MR, Lee H, Sajimon M, Kim H,
+  Goddard WA III, Eisenberg D, Raskatov JA (2025), "Formation of rippled beta-sheets from mixed
+  chirality linear and cyclic peptides -- new structural motifs based on the Pauling-Corey rippled
+  beta-sheet", Chem. Sci. 16: 5907-5917.
+
+License: the PDB archive's files are free of copyright restrictions, under CC0 1.0 Universal
+(public domain dedication), https://creativecommons.org/publicdomain/zero/1.0/. The wwPDB asks
+that users cite the structures' authors.
 
 ## CMake modules (build scripts only)
 

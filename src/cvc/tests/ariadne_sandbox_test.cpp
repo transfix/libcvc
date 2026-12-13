@@ -202,9 +202,10 @@ bool posted(cvc::app &app, const std::string &part) {
 // ---- the lists ------------------------------------------------------------------------------
 
 TEST(AriadneSandbox, TheFormatListIsThePlansAndNoOther) {
-  for (const char *ok : {"a.ari", "a.aria", "p.png", "p.JPG", "p.jpeg", "m.glb", "m.off", "v.rawiv",
-                         "v.mrc", "c.contour", "c.ser", "c.cvcc", "g.vgr", "t.json", "mol.pdb",
-                         "clip.mp4", "https://x.org/a/terrain.json#sha256=ab"})
+  for (const char *ok :
+       {"a.ari", "a.aria", "p.png", "p.JPG", "p.jpeg", "m.glb", "m.off", "v.rawiv", "v.mrc",
+        "c.contour", "c.ser", "c.cvcc", "g.vgr", "t.json", "mol.pdb", "mol.cif", "mol.mmcif",
+        "clip.mp4", "https://x.org/a/terrain.json#sha256=ab"})
     EXPECT_EQ(sandbox_format_refusal(ok), "") << ok;
   for (const char *off : {"m.obj", "m.vtk", "m.ply", "m.stl", "m.fbx", "v.raw", "p.gif", "p.tiff",
                           "a.zip", "a.yaml", "s.svg", "clip.webm"}) {
@@ -213,6 +214,9 @@ TEST(AriadneSandbox, TheFormatListIsThePlansAndNoOther) {
   }
   EXPECT_EQ(sandbox_format_refusal("v.rawiv", "volume"), "");
   EXPECT_EQ(sandbox_format_refusal("t.json", "heightfield"), "");
+  EXPECT_EQ(sandbox_format_refusal("mol.cif", "bytes"), "");
+  EXPECT_TRUE(contains(sandbox_format_refusal("mol.mmcif", "volume"),
+                       "is a PDBx/mmCIF molecule, which is not read as volume"));
   EXPECT_TRUE(contains(sandbox_format_refusal("v.rawiv", "city_bundle"), "not read as city_bundle"))
       << "a decoder that does not read it";
   EXPECT_EQ(sandbox_format_refusal("cvcpkg://cvc/phantom@1", "volume"), "") << "the registry's";
@@ -719,6 +723,36 @@ root:
       << "the one on the list loads: "
       << val(app, "ui.shell.includes.ok.data.t.status") + " " +
              val(app, "ui.shell.includes.ok.data.t.error");
+}
+
+// ARIADNE_SHELL.md 4.6 a dataset whose uri: is its command line's argument is checked as one its
+// data: block names: the argv (relative to the slot's document) cannot take a sandboxed document
+// outside its own directory, and one inside it, or its args: default, loads.
+TEST_F(MountFixture, AnArgDatasetIsCheckedAsItsDataBlocksAre) {
+  write_file(dir, "secret.json", "{}");
+  write_file(dir, "apps/t.json", "{\"a\": 1}");
+  const fs::path doc = write_file(dir, "apps/arg.ari", R"(meta: { name: Arg, min_libcvc: "0.0.0" }
+args:
+  model: { type: string, default: t.json }
+data:
+  m: { uri: { arg: model }, as: json }
+root:
+  - text: hi
+)");
+  cvc::state &tree = cvc::state::instance(app);
+  tree("ui.shell.apps.out.argv").value("--model secret.json");
+  EXPECT_EQ(open("out", doc), "refused");
+  EXPECT_TRUE(contains(error("out"), "data.m: 'secret.json' is outside its own directory"))
+      << error("out");
+  tree("ui.shell.apps.in.argv").value("--model apps/t.json");
+  EXPECT_EQ(open("in", doc), "open") << error("in");
+  EXPECT_TRUE(DataStore::of(app)->wait("ui.shell.includes.in.data.m", 10))
+      << val(app, "ui.shell.includes.in.data.m.status") + " " +
+             val(app, "ui.shell.includes.in.data.m.error");
+  EXPECT_EQ(open("dflt", doc), "open") << error("dflt");
+  EXPECT_TRUE(DataStore::of(app)->wait("ui.shell.includes.dflt.data.m", 10))
+      << val(app, "ui.shell.includes.dflt.data.m.status") + " " +
+             val(app, "ui.shell.includes.dflt.data.m.error");
 }
 
 // A mount granted (data-load) loads what its data: block may: a URI outside its directory or a

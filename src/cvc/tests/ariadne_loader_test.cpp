@@ -16,6 +16,7 @@
 #include <cvc/ariadne/ftxui_backend.h> // a deep document drawn in a terminal
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/mount_scene.h> // ARIADNE_SHELL.md 4.3 a mount's scene and datasets
+#include <cvc/ariadne/net_intrinsics.h> // the network verbs mol/rcsb.ari calls
 #include <cvc/ariadne/state_io.h>  // §13.10 save_state / restore_state
 #include <cvc/ariadne/uri.h>       // §13 resolver (import routes through it)
 #include <cvc/ariadne/uri_http.h>  // §13.6 http:// handler
@@ -592,6 +593,40 @@ windows:
   EXPECT_TRUE(has_warning(r, "chart 'Bad' legend: 'bottom'"));
   EXPECT_TRUE(has_warning(r, "chart 'Bad' height must be > 0"));
   EXPECT_TRUE(is_builtin_widget_type("chart")) << "so requires: and (has? \"chart\") see it";
+}
+
+// chart: x_time: utc or local (any case), a flag (true is utc), none, or a path / expression read
+// each frame. Absent, the axis is plain numbers.
+TEST(AriadneLoader, ChartTimeAxis) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: 3.4.0 }
+windows:
+  - window: W
+    children:
+      - {chart: A, series: [a], x_time: UTC}
+      - {chart: B, series: [a], x_time: local}
+      - {chart: C, series: [a], x_time: true}
+      - {chart: D, series: [a], x_time: false}
+      - {chart: E, series: [a], x_time: none}
+      - {chart: F, series: [a], x_time: view.zone}
+      - {chart: G, series: [a]}
+      - {chart: H, series: [a], x_time: [utc]}
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const auto zone = [&](const char *label) {
+    const Widget *w = find(r.root, Kind::Chart, label);
+    return w ? w->x_time : std::string("?");
+  };
+  EXPECT_EQ(zone("A"), "utc");
+  EXPECT_EQ(zone("B"), "local");
+  EXPECT_EQ(zone("C"), "utc");
+  EXPECT_EQ(zone("D"), "");
+  EXPECT_EQ(zone("E"), "");
+  EXPECT_EQ(zone("F"), "view.zone") << "a path read each frame";
+  EXPECT_EQ(zone("G"), "");
+  EXPECT_EQ(zone("H"), "");
+  EXPECT_TRUE(has_warning(r, "chart 'H' x_time: must be utc, local, a flag or a key"));
 }
 
 // settings: an editor for every key under root: (a path, or a list of them), with filter: (a
@@ -5966,6 +6001,8 @@ TEST(AriadneComponents, TheMoleculeCollectionLoadsClean) {
     ScopedEnv hermetic("CVC_ARIADNE_PATH", nullptr); // the source tree only
     register_cvc_uri_handler(app, {ariadne_dir.string()});
   }
+  // A host with the network's verbs: rcsb searches the PDB with http-get.
+  cvc::ariadne::register_net_intrinsics(app);
   std::ifstream idx(mol / "INDEX.ari", std::ios::binary);
   ASSERT_TRUE(idx.good()) << "mol/INDEX.ari is missing";
   const std::string index((std::istreambuf_iterator<char>(idx)), std::istreambuf_iterator<char>());
@@ -5991,11 +6028,14 @@ TEST(AriadneComponents, TheMoleculeCollectionLoadsClean) {
     }
     const std::size_t entry = index.find("file: " + file);
     ASSERT_NE(entry, std::string::npos) << "mol/INDEX.ari does not list " << file;
-    EXPECT_NE(index.find("nodes: [molecule]", entry), std::string::npos)
-        << file << "'s entry names no node types";
+    // Its entry's node types (`nodes: []` for one that drives none, as `surface` and `rcsb`).
+    const std::size_t next = index.find("- component:", entry);
+    const std::size_t nodes = index.find("nodes: [", entry);
+    EXPECT_TRUE(nodes != std::string::npos && nodes < next)
+        << file << "'s entry has no nodes: list";
     ++checked;
   }
-  EXPECT_GE(checked, 1); // molecule_view
+  EXPECT_GE(checked, 3); // molecule_view, surface, rcsb
 }
 
 // A python: block warns where there is no Python, unless it says it is optional (an application's
@@ -9582,7 +9622,8 @@ windows:
 // are parsed and carried on the mount, for a static load: and a mounts: entry alike, each node's
 // and dataset's relative paths against the fragment's own directory; one with a scene: gets its
 // scene window (a window in its tree, titled by its name, with its scene's own view); the load:'s
-// view: and in_background: are kept; a dataset whose URI is an argument is not loaded in a mount.
+// view: and in_background: are kept; a dataset whose URI is an argument the fragment declares no
+// args: for is left out (ariadne_grants_test: one it declares takes its own command line).
 TEST(AriadneLoader, AFragmentsSceneIsParsed) {
   SKIP_WITHOUT_YAML();
   const std::string frag =
@@ -9642,7 +9683,7 @@ root:
   EXPECT_EQ(ms.scene.assets[0].id, "cube");
   ASSERT_EQ(ms.scenes.size(), 1u);
   EXPECT_EQ(ms.scenes[0].id, "side");
-  ASSERT_EQ(ms.data.size(), 1u) << "the argument's dataset is left out";
+  ASSERT_EQ(ms.data.size(), 1u) << "the argument's dataset is left out: it has no args:";
   EXPECT_EQ(ms.data[0].name, "table");
   EXPECT_TRUE(std::filesystem::equivalent(ms.data[0].base, dir)) << "relative to the fragment";
   EXPECT_EQ(ms.view, "window");

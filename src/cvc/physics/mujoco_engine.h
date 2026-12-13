@@ -79,6 +79,8 @@ public:
   virtual int actuator_qvel(int i) const = 0;
   virtual double force_min(int i) const = 0;
   virtual double force_max(int i) const = 0;
+  virtual double joint_min(int i) const = 0;
+  virtual double joint_max(int i) const = 0;
   virtual double mass() const = 0;
   virtual double timestep() const = 0;
   virtual double time() const = 0;

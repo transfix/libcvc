@@ -168,3 +168,26 @@ molecules (`examples/data/molecules`) change. When the check fails, it uploads t
     a sheet's strands together, so at 34 angles it measured to another strand; the test checks
     those are the angles to that neighbour. Where an atom is missing (1GRL's C-alpha-only
     stretch), TexMol wrote 0 and `torsions` gives NaN (126 angles).
+
+## HLevelSet's molecular surface (T2)
+
+- **What is built:** `hls_legacy` (`hls_driver.cpp`), TexMol's PDBParser with HLevelSet's
+  `HLevelSet_SES.cpp` (and LBIE_lib's `normalspline.cpp`, the B-spline initialisation it links
+  against), as at the pinned sha. It runs `getHigherOrderLevelSetSurface` on 1GRL as
+  `MainWindow.cpp:1969` calls it: TexMol's HLS molecular surface, whose isosurface at -1.4 is the
+  surface (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §2.4, V4; TexMol's T2). It is built
+  without FMA contraction (`/fp:precise`, `-ffp-contract=off`), as the port is.
+  `shim/Geometry/Geometry.h` stands in for the Geometry its header names. This copy no longer
+  calls the re-initialisation that wrote `output.txt`; the driver runs in a scratch directory and
+  the `.json` lists any file it leaves there (none).
+- **Case:** `1grl_hls48`, a 48^3 grid, 2 iterations, weight 1e-5 (TexMol's).
+- **Goldens:** `src/cvc/tests/data/texmol-goldens/hls/1grl_hls48.f32` (the field, float32
+  little-endian, x fastest), `.grid.txt` (dims and box, `%.9g`) and `.json`. The atoms the method
+  read are checked to be blur's `1grl.atoms.txt` (GOABlur's order and radii) rather than stored
+  again. `--check` compares the grid exactly and the field to 1e-4.
+- **What `hls_surface_test` checks** (`HlsSurfaceLegacy`):
+  - `cvc::hls_atoms` reads a molecule's atoms in that order, with those radii;
+  - `cvc::hls_surface` on the molecule gives TexMol's field bit for bit (all 110,592 points,
+    with MSVC and under wasm), and isovalue -1.4; a platform other than the golden's is held to
+    1e-4. The box and the radius range start from the first atom, where
+    TexMol started them at ±10000 Å and ±10 Å: the same on any molecule within those bounds.
