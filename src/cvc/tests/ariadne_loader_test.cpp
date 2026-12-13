@@ -594,6 +594,40 @@ windows:
   EXPECT_TRUE(is_builtin_widget_type("chart")) << "so requires: and (has? \"chart\") see it";
 }
 
+// chart: x_time: utc or local (any case), a flag (true is utc), none, or a path / expression read
+// each frame. Absent, the axis is plain numbers.
+TEST(AriadneLoader, ChartTimeAxis) {
+  SKIP_WITHOUT_YAML();
+  LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: 3.4.0 }
+windows:
+  - window: W
+    children:
+      - {chart: A, series: [a], x_time: UTC}
+      - {chart: B, series: [a], x_time: local}
+      - {chart: C, series: [a], x_time: true}
+      - {chart: D, series: [a], x_time: false}
+      - {chart: E, series: [a], x_time: none}
+      - {chart: F, series: [a], x_time: view.zone}
+      - {chart: G, series: [a]}
+      - {chart: H, series: [a], x_time: [utc]}
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const auto zone = [&](const char *label) {
+    const Widget *w = find(r.root, Kind::Chart, label);
+    return w ? w->x_time : std::string("?");
+  };
+  EXPECT_EQ(zone("A"), "utc");
+  EXPECT_EQ(zone("B"), "local");
+  EXPECT_EQ(zone("C"), "utc");
+  EXPECT_EQ(zone("D"), "");
+  EXPECT_EQ(zone("E"), "");
+  EXPECT_EQ(zone("F"), "view.zone") << "a path read each frame";
+  EXPECT_EQ(zone("G"), "");
+  EXPECT_EQ(zone("H"), "");
+  EXPECT_TRUE(has_warning(r, "chart 'H' x_time: must be utc, local, a flag or a key"));
+}
+
 // settings: an editor for every key under root: (a path, or a list of them), with filter: (a
 // pattern or a list), groups: (a key, {key: title} or {key: {title, help, open}}), search:,
 // readouts:, open:, commit: and on:. type: settings is the same widget.

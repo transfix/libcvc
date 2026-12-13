@@ -4346,6 +4346,75 @@ TEST(AriadneFtxui, ChartDrawsSparklinesMarkersAndTheCursor) {
   EXPECT_EQ(body, golden) << t.screen;
 }
 
+// chart: with x_time: on a terminal: the heading is the time range rather than numbers, and the
+// cursor a time. FTXUI's window body, then tvision's (the same text chart, in a hosted window).
+namespace {
+Widget time_chart() {
+  Widget c = chart("Requests a second", "", {{"rps", "all", ""}});
+  c.x_time = "utc";
+  c.cursor = "play.t";
+  return c;
+}
+void seed_time_chart(cvc::app &app) {
+  cvc::state &s = cvc::state::instance(app);
+  // 2026-12-08 14:00, 14:30 and 15:00 UTC.
+  s("rps.x").value("1796738400,1796740200,1796742000");
+  s("rps.y").value("1,2,3");
+  s("play.t").value("1796741100");
+}
+const std::vector<std::string> kTimeChartBody = {
+    "Requests a second (14:00..15:00 UTC)",
+    "all: [_               =              #] 3 (1..3)",
+    "cursor: Dec 08 14:45 UTC",
+};
+} // namespace
+
+TEST(AriadneFtxui, ChartOnATimeAxisPrintsTimes) {
+  REQUIRE_FTXUI();
+  Term t(group({window("Traffic", {time_chart()})}));
+  seed_time_chart(t.app);
+  t.width = 60;
+  t.height = 8;
+  t.draw();
+  const std::string bar = "\xE2\x94\x82";
+  std::vector<std::string> body;
+  std::size_t start = 0;
+  while (start < t.screen.size()) {
+    const std::size_t nl = std::min(t.screen.find('\n', start), t.screen.size());
+    const std::string line = t.screen.substr(start, nl - start);
+    const std::size_t a = line.find(bar), z = line.rfind(bar);
+    if (a != std::string::npos && z > a) {
+      std::string row = line.substr(a + bar.size(), z - a - bar.size());
+      row.erase(row.find_last_not_of(' ') + 1);
+      if (!row.empty())
+        body.push_back(row);
+    }
+    start = nl + 1;
+  }
+  EXPECT_EQ(body, kTimeChartBody) << t.screen;
+}
+
+TEST(AriadneTvision, ChartOnATimeAxisPrintsTimes) {
+  if (!FtxuiBackend::available())
+    GTEST_SKIP() << "libcvc built without FTXUI";
+  cvc::app app;
+  TvisionBackend be;
+  Runtime rt(app, "");
+  rt.set_backend(&be);
+  seed_time_chart(app);
+  rt.set_root(group({window("Traffic", {time_chart()})}));
+  be.render_to_string(rt, 60, 10);
+  const TermRows rows = be.render_window("Traffic", 58, 6);
+  std::vector<std::string> body;
+  for (std::size_t y = 0; y < rows.size(); ++y) {
+    std::string row = row_text(rows, y);
+    row.erase(row.find_last_not_of(' ') + 1);
+    if (!row.empty())
+      body.push_back(row);
+  }
+  EXPECT_EQ(body, kTimeChartBody);
+}
+
 // settings: on a terminal is the default editor, a flat list of the backend's own widgets: each
 // group a "[title]" line (a "reset all" while a key under it can be reset), each key its editor
 // labelled with its path under the root, a reset beside a changed one. The golden is the

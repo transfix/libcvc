@@ -197,6 +197,9 @@ struct TfEdit {
 // marker's kind from its `kind` (chart_marker_kind).
 enum class ChartLine { Solid, Dashed, Dotted, Points };
 enum class ChartMarkerKind { Best, Elbow, Plateau, Note };
+// A time x axis (`x_time:`): every x (the series', the markers', the cursor's) is Unix seconds,
+// shown as a time in UTC or in the local zone. None: plain numbers.
+enum class ChartTime { None, Utc, Local };
 struct ChartSeries {
   std::string label;
   std::vector<double> x, y;   // one x for each y; a y that is not finite is a gap in the line
@@ -219,6 +222,7 @@ struct ChartSpec {
   bool log_y = false;
   ChartLegend legend = ChartLegend::Top;
   std::string x_label;
+  ChartTime x_time = ChartTime::None; // x is Unix seconds, ticked and read out as times
   double cursor = 0.0; // the play-head's x, when has_cursor
   bool has_cursor = false;
   bool pick = false;     // a click picks the nearest x of a shown series (ChartEvent)
@@ -240,6 +244,27 @@ struct ChartBounds {
   double x0 = 0.0, x1 = 0.0, y0 = 0.0, y1 = 0.0;
 };
 ChartBounds chart_bounds(const ChartSpec &spec, const std::vector<char> &shown = {});
+// A time axis' ticks over [lo, hi] (Unix seconds), at most about `max_ticks` of them, on a nice
+// step in the axis' zone: 1, 5, 10, 15 or 30 seconds or minutes; 1, 2, 3, 6 or 12 hours; a day
+// (midnight); a week (Monday); 1, 2, 3 or 6 months; whole years. Under a day a tick reads "14:30"
+// ("14:30:15" under a minute), and one at midnight the date ("Dec 08"); a day reads "Mon 08" over
+// ten days or less, else "Dec 08"; a week "Dec 08"; a month "Dec 2026"; a year "2026". Month and
+// day names are English, whatever the locale.
+struct ChartTick {
+  double at = 0.0;
+  std::string text;
+};
+std::vector<ChartTick> chart_time_ticks(double lo, double hi, ChartTime zone, int max_ticks);
+// One instant for a readout: "Dec 08 14:32 UTC" ("Dec 08 14:32:05 UTC" when `span`, the axis'
+// width in seconds, is under ten minutes). The local zone is named by its abbreviation, or as
+// "UTC+05:30" where the system gives none.
+std::string chart_time_text(double t, ChartTime zone, double span);
+// A range for a heading: "14:00..15:00 UTC" within one day, "Dec 07 15:00..Dec 08 15:00 UTC" over
+// two days or less, "Nov 09..Dec 08 UTC" over 180 days or less, else with the years
+// ("Jan 01 2000..Dec 08 2026 UTC"); seconds too under ten minutes.
+std::string chart_time_range(double lo, double hi, ChartTime zone);
+// What an `x_time:` value says: "utc" (or a true flag) Utc, "local" Local, anything else None.
+ChartTime chart_time_named(const std::string &text);
 // A marker kind's name (best, elbow, plateau, note), and the kind a name says (else Note).
 const char *chart_marker_kind_name(ChartMarkerKind kind);
 ChartMarkerKind chart_marker_kind(const std::string &name);
