@@ -1,9 +1,9 @@
 """pycvc's molecules (pycvc_mol.i, pycvc_jobs.i): the TexMol ports' cvc::mol from Python (TexMol
 plan M0 part 2, docs/roadmap/TEXMOL-F2DOCK-ARISRV-ROADMAP.md §2.2): 1GRL read with keywords and its
-facts, every writer's round trip, a file's IOError and a parameter's ValueError, a molecule built in
-Python, the view, the group tree against TexMol's (tools/texmol-goldens), the torsions, the blur (its
-functions, box and colours), the GIL released during a call, and the jobs' steps, cancel and the app
-they keep alive."""
+facts, every writer's round trip, mmCIF read as its PDB file, a file's IOError and a parameter's
+ValueError, a molecule built in Python, the view, the group tree against TexMol's
+(tools/texmol-goldens), the torsions, the blur (its functions, box and colours), the GIL released
+during a call, and the jobs' steps, cancel and the app they keep alive."""
 
 import gc
 import math
@@ -66,8 +66,8 @@ def test_read_keywords_and_params():
 
 
 def test_every_writer_reads_back():
-    assert list(pycvc.molecule_read_extensions(app)) == [".ent", ".pdb", ".pdb1", ".pqr", ".pts",
-                                                         ".xyzr"]
+    assert list(pycvc.molecule_read_extensions(app)) == [".cif", ".ent", ".mmcif", ".pdb", ".pdb1",
+                                                         ".pqr", ".pts", ".xyzr"]
     exts = pycvc.molecule_write_extensions(app)
     assert {".pdb", ".pqr", ".xyzr", ".pts"} <= set(exts), exts
     with tempfile.TemporaryDirectory() as d:
@@ -83,6 +83,42 @@ def test_every_writer_reads_back():
             if ext == ".pdb":
                 assert back.id == "1GRL" and len(back.structures) == len(grl.structures)
                 assert [a.name for a in atoms[:30]] == [a.name for a in grl_atoms[:30]]
+
+
+def test_mmcif_reads_as_its_pdb_file():
+    """An entry's mmCIF file reads as its PDB file does (src/cvc/tests/data/mmcif): every atom's
+    names, numbers, chain and place, the secondary structures; with keywords too. mmCIF is read
+    only; an author chain longer than a character keeps its name beside a stand-in."""
+    data = os.path.join(REPO, "src", "cvc", "tests", "data", "mmcif")
+    assert ".cif" not in pycvc.molecule_write_extensions(app)
+    for entry in ("3ptb", "1ejg"):
+        for kw in ({}, {"hydrogens": False, "alt_locs": False}):
+            a = pycvc.read_molecule(app, os.path.join(data, entry + ".pdb"), **kw)
+            b = pycvc.read_molecule(app, os.path.join(data, entry + ".cif"), **kw)
+            assert (a.id, a.title, a.models) == (b.id, b.title, b.models), entry
+            pa, pb = a.atoms, b.atoms
+            assert len(pa) == len(pb) > 0, entry
+            for p, q in zip(pa, pb):
+                assert (p.name, p.alt_loc, p.residue, p.chain, p.residue_seq, p.insertion,
+                        p.element, p.hetero, p.model) == \
+                       (q.name, q.alt_loc, q.residue, q.chain, q.residue_seq, q.insertion,
+                        q.element, q.hetero, q.model), (entry, p.serial)
+                assert (p.x, p.y, p.z, p.occupancy, p.b_factor, p.radius) == \
+                       (q.x, q.y, q.z, q.occupancy, q.b_factor, q.radius), (entry, p.serial)
+                assert q.label_chain and not q.chain_name
+            assert [(s.type, s.id, s.chain, s.start_seq, s.end_seq, s.sense)
+                    for s in a.structures] == \
+                   [(s.type, s.id, s.chain, s.start_seq, s.end_seq, s.sense)
+                    for s in b.structures], entry
+    only = pycvc.read_molecule(app, os.path.join(data, "9dyz.cif"))
+    atoms = only.atoms
+    assert only.id == "9DYZ" and len(atoms) == 94
+    assert all(a.chain_name == "AAA" and a.chain == "A" for a in atoms)
+    with tempfile.TemporaryDirectory() as d:
+        bad = os.path.join(d, "bad.cif")
+        with open(bad, "w") as f:
+            f.write("data_bad\n_entry.id 'open\n")
+        assert "bad.cif:2" in raises(IOError, pycvc.read_molecule, app, bad)
 
 
 def test_a_file_raises_ioerror():
