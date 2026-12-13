@@ -344,5 +344,17 @@ std::string call_token_call(const std::string &jwt) {
   return valid_call_id(call) ? call : std::string();
 }
 
+std::string call_token_audience(const std::string &jwt) {
+  const std::size_t a = jwt.find('.');
+  const std::size_t b = a == std::string::npos ? a : jwt.find('.', a + 1);
+  if (b == std::string::npos || jwt.size() > kCallTokenMax)
+    return std::string();
+  const std::optional<std::string> payload = strict_base64url(jwt.substr(a + 1, b - a - 1));
+  const std::optional<json_lite::Value> p = payload ? json_lite::parse(*payload) : std::nullopt;
+  if (!p || !p->is_object())
+    return std::string();
+  return text(p->get("aud")).value_or("");
+}
+
 } // namespace net
 } // namespace cvc

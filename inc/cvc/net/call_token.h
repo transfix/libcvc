@@ -102,6 +102,9 @@ call_token_check check_call_token_member(const std::string &jwt, const call_key_
 // The call id JWT's claims name, unverified (a client opening the call's link names its room by
 // it; the relay checks the token): "" when it names none of the form call_claims says.
 std::string call_token_call(const std::string &jwt);
+// Its audience, unverified (a member checks its own token with it, and its peers' against it): ""
+// when it names none.
+std::string call_token_audience(const std::string &jwt);
 
 } // namespace net
 } // namespace cvc
