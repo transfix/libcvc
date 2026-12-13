@@ -801,6 +801,7 @@ namespace fs = std::filesystem;
 struct ShellBackend : ca::Backend {
   std::string pick, toggle;
   std::map<std::string, bool> toggles; // label -> the tick it was drawn with
+  std::set<std::string> titles;        // every window title drawn
   ca::Capabilities capabilities() const override {
     ca::Capabilities c;
     c.windows = true;
@@ -811,7 +812,8 @@ struct ShellBackend : ca::Backend {
   void end_main_menu_bar() override {}
   bool begin_menu(const char *) override { return true; }
   void end_menu() override {}
-  bool begin_window(const char *, const char *, const ca::Size &, float, bool *) override {
+  bool begin_window(const char *title, const char *, const ca::Size &, float, bool *) override {
+    titles.insert(title);
     return false;
   }
   void end_window() override {}
@@ -1089,6 +1091,37 @@ TEST_F(OwnProcessShell, ItOpensOnceItsProcessAnswers) {
   cvc::state::instance(app)("ui.shell.apps.local.catalog").value("1");
   EXPECT_EQ(open("local", local), "open");
   EXPECT_EQ(process("local"), nullptr);
+}
+
+// 4.7: an application whose process the OS does not confine (every one until SH17e) is badged "not
+// isolated", in its entry's badge and after its window's title: from its first process and from
+// the one it gets when opened again after Quit. A catalog's document runs in this process, with no
+// badge.
+TEST_F(OwnProcessShell, ItsBadgeSaysNotIsolatedWhileTheOSDoesNotConfineItsProcess) {
+  start();
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+  open("boxed", doc);
+  ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
+  const auto first = process("boxed");
+  ASSERT_TRUE(first);
+  EXPECT_FALSE(first->confined()) << "no platform confines it until SH17e";
+  EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "not isolated");
+  EXPECT_TRUE(pump_until([&] { return be.titles.count("Boxed [not isolated]") != 0; }))
+      << "after its window's title";
+  click_menu("Quit Boxed");
+  ASSERT_TRUE(first->wait(ca::SandboxState::stopped, 30.0));
+  tick("Boxed");
+  ASSERT_TRUE(pump_until([&] {
+    return process("boxed") && process("boxed") != first && status("boxed") == "open" &&
+           be.toggles["Boxed"];
+  })) << status("boxed");
+  EXPECT_FALSE(process("boxed")->confined());
+  EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "not isolated") << "opened again";
+  const fs::path local = write_doc(dir, "cat/local.ari", boxed_doc("Local"));
+  cvc::state::instance(app)("ui.shell.apps.local.catalog").value("1");
+  EXPECT_EQ(open("local", local), "open");
+  EXPECT_EQ(process("local"), nullptr);
+  EXPECT_EQ(val(app, "ui.shell.apps.local.badge"), "");
 }
 
 // 4.1, SH17-Q9: a process that cannot start stops the application; it never opens in the shell's

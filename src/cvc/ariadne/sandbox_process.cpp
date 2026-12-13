@@ -520,6 +520,7 @@ long long SandboxProcess::os_pid() const {
   std::lock_guard<std::mutex> l(m_->mu);
   return m_->os_pid;
 }
+bool SandboxProcess::confined() const { return false; } // SH17e confines it, platform by platform
 std::string SandboxProcess::node_id() const { return sandbox_node_id(m_->slot); }
 bool SandboxProcess::send(const se::value_t &msg) {
   return !sandbox_kind(msg).empty() && m_->send_control(msg);
