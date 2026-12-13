@@ -163,3 +163,30 @@ else()
   set_source_files_properties(${TEXMOL_DIR}/src/Blurmaps/AtomPopulator.cpp PROPERTIES
                               COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/skin_rand.h")
 endif()
+
+# hls_legacy: TexMol's PDB parser and HLevelSet (HLevelSet_SES.cpp), the higher-order level set
+# surface of a molecule's atoms (cvc::hls_surface's atoms A/B). normalspline.cpp (LBIE_lib) gives
+# the B-spline initialisation HLevelSet_SES.cpp links against; shim/Geometry/Geometry.h stands in
+# for the Geometry its header names.
+if(EXISTS "${TEXMOL_DIR}/src/HLevelSet/HLevelSet_SES.cpp")
+  add_executable(hls_legacy hls_driver.cpp
+    ${_pdbparser}
+    ${_usefulmath}
+    ${TEXMOL_DIR}/src/Utility/utility.cpp
+    ${TEXMOL_DIR}/src/ByteOrder/ByteSwapping.cpp
+    ${TEXMOL_DIR}/src/ColorManager/Color.cpp
+    ${TEXMOL_DIR}/src/ColorManager/ColorGenerator.cpp
+    ${TEXMOL_DIR}/src/ColorManager/PastelColorGenerator.cpp
+    ${TEXMOL_DIR}/src/SimpleVolumeData/SimpleVolumeData.cpp
+    ${TEXMOL_DIR}/src/HLevelSet/HLevelSet_SES.cpp
+    ${TEXMOL_DIR}/src/LBIE_lib/normalspline.cpp)
+  target_include_directories(hls_legacy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/shim ${TEXMOL_DIR}/inc)
+  if(WIN32)
+    target_compile_definitions(hls_legacy PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+  endif()
+  if(MSVC)
+    target_compile_options(hls_legacy PRIVATE /w /fp:precise)
+  else()
+    target_compile_options(hls_legacy PRIVATE -w -ffp-contract=off)
+  endif()
+endif()

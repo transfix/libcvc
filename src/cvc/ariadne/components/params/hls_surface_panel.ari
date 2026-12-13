@@ -1,0 +1,94 @@
+# hls_surface_panel.ari — GENERATED from cvc::param_table<cvc::hls_surface_params> (inc/cvc/volume/hls_surface_params.h)
+# by cvc::param_panel_ari (inc/cvc/core/param_panel.h). Do not edit: src/cvc/tests/param_panel_test.cpp
+# fails when it is not current, and writes it again when run with CVC_WRITE_PARAM_PANELS=1.
+#
+# One widget per field, in table order, bound to <keys>.<field>: the keys the table's
+# params_to_state and params_from_state read and seed (docs/PORT_PARAMETERS.md).
+#
+# Units:
+#   hls_surface_panel   a window: args keys, title, id; slots before and after the widgets
+#   hls_surface_params  the widgets alone, to include in a window of your own: args keys
+#
+# Args (every one has a default, so a bare include works):
+#   keys   the key root the fields sit under (default hls_surface.params)
+#   title  the window's title (default HLS surface)
+#   id     the instance id: the window's geometry persists under tree.<id> (default hls_surface_panel)
+#
+# Use it:
+#     import: cvc://components/params/hls_surface_panel.ari
+#     windows:
+#       - include: hls_surface_panel
+#         args: { keys: hls_surface.params }
+#         slots:
+#           after:
+#             - button: Run
+#               on: ...
+
+units:
+  hls_surface_params:
+    args: { keys: "hls_surface.params" }
+    type: group
+    children:
+      - input_int: "Iterations"
+        bind: "{keys}.iterations"
+        lo: 0
+        hi: 10000
+        def: 1
+        tooltip: "iterations: the flow's time steps, each followed by a re-initialisation (VolumeRover2's Iterations; MMHLS used 3, TexMol 2) (0 .. 10000)"
+      - slider_float: "Edge length"
+        bind: "{keys}.edge_length"
+        lo: 1e-06
+        hi: 1000000
+        log: true
+        range: key
+        fmt: "%g"
+        def: 1
+        tooltip: "edge_length: points: their spacing; it sets the grid's padding, the shell 0.9 of it outside the points and the flow's weight (1e-06 .. 1000000)"
+      - input_int: "Max dim"
+        bind: "{keys}.max_dim"
+        lo: 16
+        hi: 1024
+        def: 100
+        tooltip: "max_dim: points, dialog scheme: the grid's points along the cloud's longest side (16 .. 1024)"
+      - combo: "Scheme"
+        bind: "{keys}.scheme"
+        options: ["Dialog", "Multi domain"]
+        values: ["dialog", "multi_domain"]
+        def: "dialog"
+        tooltip: "scheme: points: dialog (VolumeRover2's HLS Surface) or multi_domain (MMHLS's per-label volumes, on the given box and dims)"
+      - input_text: "Box"
+        bind: "{keys}.box"
+        def: "[]"
+        tooltip: "box: points, multi_domain scheme: the grid's box, min x y z then max x y z; a list, as [1, 2.5]"
+      - input_text: "Dims"
+        bind: "{keys}.dims"
+        def: "[]"
+        tooltip: "dims: points, multi_domain scheme: the grid's points along x, y and z; a list, as [1, 2.5]"
+      - checkbox: "Volrover quirks"
+        bind: "{keys}.volrover_quirks"
+        def: false
+        tooltip: "volrover_quirks: points: bound the spline prefilter's taps along z by the grid's x size and along x by its z size, as the legacy HLevelSet did"
+      - input_int: "Dim"
+        bind: "{keys}.dim"
+        lo: 8
+        hi: 1024
+        def: 64
+        tooltip: "dim: atoms: the grid's points along each side of the atoms' padded cube (8 .. 1024)"
+      - slider_float: "Weight"
+        bind: "{keys}.weight"
+        lo: 0
+        hi: 1000000
+        range: key
+        fmt: "%g"
+        def: 1e-05
+        tooltip: "weight: atoms: the flow's weight (TexMol's): how far curvature moves the surface where the atoms' Gaussians are flat (0 .. 1000000)"
+
+  hls_surface_panel:
+    args: { keys: "hls_surface.params", title: "HLS surface", id: hls_surface_panel }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - slot: before
+      - include: hls_surface_params
+        args: { keys: "{keys}" }
+      - slot: after
