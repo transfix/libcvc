@@ -182,6 +182,7 @@ coph_vec2 coph_agent::routed_control(const coph_state &x) {
   const coph_atlas atlas = coph_freeze(s_, weights);
   navigation_.reported_geometry = s_.reported_geometry;
   navigation_.terrain_anchors = s_.terrain_anchors;
+  navigation_.route_snap_fallback = s_.route_snap_fallback;
   const coph_control_of<double> c =
       coph_control<double>(atlas, x, static_cast<int>(atlas.stages.size()) - 1, s_.policy,
                            s_.damping, navigation_, navigation_step_);
