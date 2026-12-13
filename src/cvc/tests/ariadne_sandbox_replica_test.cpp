@@ -41,13 +41,16 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/data.h>
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/mount_write_gate.h>
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/sandbox_process.h>
+#include <cvc/ariadne/sandbox_readers.h>
 #include <cvc/ariadne/sandbox_replica.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/core/app.h>
@@ -55,6 +58,7 @@
 #include <cvc/core/process.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/image/image.h>
+#include <cvc/image/image_encode.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_codec_registry.h>
@@ -787,18 +791,23 @@ namespace {
 struct ShellBackend : ca::Backend {
   std::string pick, toggle;
   std::map<std::string, bool> toggles;
+  // SH17d-4a windows drawn, with pictures in them (off: neither, as before).
+  bool pictures = false;
+  std::map<std::string, cvc::image> published;
   ca::Capabilities capabilities() const override {
     ca::Capabilities c;
     c.windows = true;
     c.menubar = true;
+    c.bitmap = pictures;
     return c;
   }
+  void set_image(const std::string &name, const cvc::image &img) override { published[name] = img; }
   bool begin_main_menu_bar() override { return true; }
   void end_main_menu_bar() override {}
   bool begin_menu(const char *) override { return true; }
   void end_menu() override {}
   bool begin_window(const char *, const char *, const ca::Size &, float, bool *) override {
-    return false;
+    return pictures;
   }
   void end_window() override {}
   void push_id(const char *) override {}
@@ -863,6 +872,38 @@ root:
         bind: from_child
 )";
 }
+
+// Set an environment variable for a scope and restore the caller's value after it, even on an
+// ASSERT (as ariadne_loader_test's): register_cvc_uri_handler reads CVC_ARIADNE_PATH when a load
+// registers it.
+class ScopedEnv {
+public:
+  ScopedEnv(const char *name, const char *value) : name_(name) {
+    if (const char *old = std::getenv(name)) {
+      had_ = true;
+      old_ = old;
+    }
+    put(value);
+  }
+  ~ScopedEnv() { put(had_ ? old_.c_str() : nullptr); }
+  ScopedEnv(const ScopedEnv &) = delete;
+  ScopedEnv &operator=(const ScopedEnv &) = delete;
+
+private:
+  void put(const char *value) {
+#ifdef _WIN32
+    _putenv_s(name_.c_str(), value ? value : ""); // "" removes it on Windows
+#else
+    if (value)
+      setenv(name_.c_str(), value, 1);
+    else
+      unsetenv(name_.c_str());
+#endif
+  }
+  std::string name_;
+  bool had_ = false;
+  std::string old_;
+};
 
 fs::path write_doc(const fs::path &dir, const std::string &name, const std::string &text) {
   fs::create_directories((dir / name).parent_path());
@@ -1114,6 +1155,94 @@ TEST_F(Shell, TheTerminalHostsDrawWhatItsProcessWrote) {
     })) << screen;
     term.reset();
   }
+}
+
+// SH17d its data: block is decoded in its process (sandbox_readers.h): the volume lands as a
+// volume decoded here would, under a store node of its mount's own, and the mount's memory counts
+// it. Stopped, its process decodes no more.
+TEST_F(Shell, ItsDataIsDecodedInItsProcessAndCountsAgainstItsMemory) {
+  start();
+  cvc::volume vol(app, cvc::dimension(32, 32, 32), cvc::Float);
+  for (int k = 0; k < 32; ++k)
+    vol(1, 2, k, k * 0.5);
+  const fs::path doc =
+      write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed") + "data:\n  vol: { uri: v.rawiv }\n");
+  vol.write((dir / "apps" / "v.rawiv").generic_string());
+  cvc::state::instance(app)("ui.shell.apps.boxed.uri").value(doc.generic_string());
+  ASSERT_TRUE(pump_until([&] { return status() == "open" && rt().sandbox_replica(sub); }))
+      << status() << ": " << error();
+  // <sub>.data.vol links to its store node.
+  const std::string entry = sub + ".data.vol";
+  std::string node;
+  ASSERT_TRUE(pump_until([&] {
+    node = cvc::state::instance(app)(entry).linkTarget();
+    const std::string st = node.empty() ? std::string() : val(app, node + ".status");
+    return st == "ready" || st == "error";
+  })) << node;
+  ASSERT_EQ(val(app, node + ".status"), "ready") << val(app, node + ".error");
+  const std::shared_ptr<ca::SandboxDecodeRoute> route = rt().sandbox_decodes(sub);
+  ASSERT_TRUE(route);
+  EXPECT_EQ(route->stats().decoded, 1u) << "decoded in its process";
+  const auto got = boost::any_cast<std::shared_ptr<const cvc::volume>>(
+      cvc::state::instance(app)(node + ".volume").data());
+  ASSERT_TRUE(got);
+  const cvc::volume want(app, (dir / "apps" / "v.rawiv").generic_string());
+  EXPECT_EQ(got->voxel_dimensions(), want.voxel_dimensions());
+  EXPECT_EQ(0, std::memcmp(**got, *want, 32 * 32 * 32 * 4));
+  EXPECT_GE(route->held_bytes(), 32u * 32 * 32 * 4);
+  // 4.6 the mount's memory counts what the store keeps of it.
+  EXPECT_TRUE(pump_until([&] {
+    return std::atof(val(app, "ui.shell.ariadne.apps.boxed.budget.memory").c_str()) >=
+           32.0 * 32 * 32 * 4;
+  })) << val(app, "ui.shell.ariadne.apps.boxed.budget.memory");
+
+  // Its process stopped on its own: a reload fails saying so.
+  ASSERT_TRUE(process()->send(se::make_dict({{"k", se::value_t(std::string("test.crash"))}})));
+  ASSERT_TRUE(pump_until([&] { return status() == "stopped"; })) << status();
+  ca::DataStore::of(app)->reload(node);
+  EXPECT_FALSE(ca::DataStore::of(app)->wait(node, 30));
+  EXPECT_EQ(val(app, node + ".error"), "its sandbox process is not running");
+}
+
+// SH17d-4a a picture its widget shows is decoded in its process, fitted and drawn in the shell, and
+// what the shell keeps of it counts against its memory.
+TEST_F(Shell, ItsPicturesAreDecodedInItsProcessAndCountAgainstItsMemory) {
+  be.pictures = true;
+  // A sandboxed document reads no file:// URI (4.12): its picture is one of libcvc's own (cvc://),
+  // found on the component search path, which each load reads from CVC_ARIADNE_PATH.
+  cvc::image img(1000, 1000);
+  unsigned char *px = img.data();
+  for (std::size_t i = 0; i < img.size_bytes(); ++i)
+    px[i] = static_cast<unsigned char>(i % 4 == 3 ? 255 : (i / 4) % 251);
+  fs::create_directories(dir / "pictures");
+  std::ofstream(dir / "pictures" / "p.png", std::ios::binary) << cvc::encode_png(img);
+  const ScopedEnv search("CVC_ARIADNE_PATH", (dir / "pictures").string().c_str());
+  start();
+  const fs::path doc = write_doc(dir, "apps/boxed.ari",
+                                 boxed_doc("Boxed") + "      - image: pic\n"
+                                                      "        src: cvc://p.png\n"
+                                                      "        size: [24, 24]\n"
+                                                      "        status: pic\n");
+  cvc::state::instance(app)("ui.shell.apps.boxed.uri").value(doc.generic_string());
+  ASSERT_TRUE(pump_until([&] { return status() == "open" && rt().sandbox_replica(sub); }))
+      << status() << ": " << error();
+  const std::shared_ptr<ca::SandboxDecodeRoute> route = rt().sandbox_decodes(sub);
+  ASSERT_TRUE(route);
+  ASSERT_TRUE(pump_until([&] { return val(app, sub + ".pic") == "ready"; }))
+      << "status '" << val(app, sub + ".pic") << "': " << val(app, sub + ".pic.error")
+      << "; pictures " << route->stats().pictures << ", failed " << route->stats().failed;
+  EXPECT_EQ(route->stats().pictures, 1u) << "decoded in its process";
+  // Its raster, fitted here to the 24 px box at the display's scale, is the backend's to draw.
+  bool fitted = false;
+  for (const auto &[name, raster] : be.published)
+    fitted = fitted || (raster.width() == raster.height() && raster.width() >= 24 &&
+                        raster.width() <= 96 && raster.data()[3] == 255);
+  EXPECT_TRUE(fitted) << be.published.size() << " published";
+  // 4.6 the mount's memory counts the picture the cache keeps for it (1000 x 1000, RGBA8).
+  EXPECT_TRUE(pump_until([&] {
+    return std::atof(val(app, "ui.shell.ariadne.apps.boxed.budget.memory").c_str()) >=
+           1000.0 * 1000 * 4;
+  })) << val(app, "ui.shell.ariadne.apps.boxed.budget.memory");
 }
 
 // ── The bench point sh17.roundtrip (CVC_SH17_BENCH=1): run locally, recorded in the PR ──

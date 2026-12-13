@@ -317,6 +317,7 @@ public:
   // a call stream. A refusal ends it with a status whose message is the reason: UNAUTHENTICATED
   // before it is admitted, and after, RESOURCE_EXHAUSTED for `full`, else PERMISSION_DENIED.
   void set_call_gate(std::shared_ptr<state_call_gate> gate) override;
+  std::string refusal() const override;
   // Call streams refused after they were admitted (their proof, their pid or their room), and
   // their media frames dropped (another stream, camera on an audio token, or past the budget).
   std::uint64_t total_calls_refused() const noexcept { return _calls_refused.load(); }
@@ -549,6 +550,8 @@ private:
   state_authenticator _authenticator; // under _inbound_gate_mu
   state_read_scope _read_scope;       // under _inbound_gate_mu
   std::shared_ptr<state_call_gate> _call_gate; // under _inbound_gate_mu
+  mutable std::mutex _refusal_mu;
+  std::string _refusal; // refusal(), under _refusal_mu
   std::atomic<std::uint64_t> _calls_refused{0};
   std::atomic<std::uint64_t> _call_media_dropped{0};
   std::atomic<std::uint64_t> _scope_retractions{0};

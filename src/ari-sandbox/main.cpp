@@ -41,6 +41,9 @@
 //   --test-no-hello                never send Hello
 //   --test-print N                 write N lines to stdout and to stderr before Hello
 //   --test-start-delay MS          wait MS before anything else (a slow start)
+//   --test-refuse-adopt            answer each moved family (SH17f's adopt) refused
+//   --test-ignore-adopt            never answer a moved family (the shell rolls back after 5 s)
+//   --test-slow-adopt MS           wait MS before restoring a moved family (a slow restore)
 // and these control messages:
 //   {k: test.crash}                crash
 //   {k: test.stop_reading}         stop reading its pipe (and answering)
@@ -68,6 +71,7 @@
 #include <cvc/ariadne/sandbox_build.h>
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_programs.h>
+#include <cvc/ariadne/sandbox_readers.h>
 #include <cvc/ariadne/sandbox_replica.h> // apply_sandbox_links
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
@@ -83,6 +87,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(CVC_SANDBOX_TEST_HOOKS)
+#include <cvc/ariadne/data.h>
+#include <cvc/geometry/geometry.h>
+#include <cvc/image/image.h>
+#include <cvc/state/state_codec_registry.h>
+#include <cvc/state/state_volume_codec.h>
+#endif
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -224,6 +236,8 @@ int main(int argc, char **argv) {
   std::string build = CVC_SANDBOX_BUILD_ID;
   [[maybe_unused]] bool crash_at_start = false, no_hello = false;
   [[maybe_unused]] long print_lines = 0, start_delay_ms = 0;
+  [[maybe_unused]] bool refuse_adopt = false, ignore_adopt = false;
+  [[maybe_unused]] long slow_adopt_ms = 0;
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     const bool has = i + 1 < argc;
@@ -252,6 +266,12 @@ int main(int argc, char **argv) {
         print_lines = std::stol(argv[++i]);
       else if (a == "--test-start-delay" && has)
         start_delay_ms = std::stol(argv[++i]);
+      else if (a == "--test-refuse-adopt")
+        refuse_adopt = true;
+      else if (a == "--test-ignore-adopt")
+        ignore_adopt = true;
+      else if (a == "--test-slow-adopt" && has)
+        slow_adopt_ms = std::stol(argv[++i]);
 #endif
       else {
         usage();
@@ -308,6 +328,39 @@ int main(int argc, char **argv) {
     why = "a Hello that is not the shell's";
     return false;
   });
+  // SH17d its readers: what the shell's data store asks it to decode (sandbox_readers.h), each
+  // decode on a thread of its own, in an app of its own; the files come, and the outputs go, in
+  // chunks the pipe's ChunkRequest carries.
+  ca::SandboxReaders readers(
+      [&transport](const se::value_t &out) {
+        return transport.send_control(ca::sandbox_kind(out), ca::encode_sandbox_control(out));
+      },
+      [&transport](const std::string &digest, std::vector<unsigned char> &out) {
+        return transport.fetch_chunk(
+            digest,
+            [&out](const std::string &, const std::vector<unsigned char> &bytes) { out = bytes; });
+      });
+  transport.set_chunk_source(
+      [&readers](const std::string &digest, std::vector<unsigned char> &out) {
+        return readers.chunk(digest, out);
+      });
+#if defined(CVC_SANDBOX_TEST_HOOKS)
+  // The tests' decoders: one that crashes, and ones whose outputs the shell refuses.
+  ca::register_data_decoder(readers.app(), "test.crash", [](ca::DataDecode &) { crash(); });
+  ca::register_data_decoder(readers.app(), "test.bad_mesh", [](ca::DataDecode &d) {
+    auto g = std::make_shared<cvc::geometry>(d.app);
+    g->points() = {{{0, 0, 0}}, {{1, 0, 0}}, {{0, 1, 0}}};
+    g->tris().push_back({{0, 1, 7}});
+    d.out("geometry").data(boost::any(std::shared_ptr<const cvc::geometry>(std::move(g))));
+  });
+  ca::register_data_decoder(readers.app(), "test.big_image", [](ca::DataDecode &d) {
+    d.out("picture").data(boost::any(std::make_shared<const cvc::image>(
+        9000, 1, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8)));
+  });
+  ca::register_data_decoder(readers.app(), "test.odd", [](ca::DataDecode &d) {
+    d.out("thing").data(boost::any(std::string("a payload no buffer carries")));
+  });
+#endif
   std::unique_ptr<Replica> replica;
   // SH17c: its programs' pids, from its range past the warm-up's, one source for every open.
   const auto pids = std::make_shared<std::atomic<int>>(static_cast<int>(warm_pid + 1));
@@ -376,11 +429,26 @@ int main(int argc, char **argv) {
       }
       return ca::apply_sandbox_links(replica->app, *replica->shard, replica->root, msg, why);
     }
+    if (ca::sandbox_readers_kind(kind)) // SH17d what the shell's data store asks it to decode
+      return readers.on_control(kind, msg, why);
     if (ca::sandbox_program_kind(kind)) { // SH17c the shell's programs, ticks and answers
       if (!replica) {
         why = "a " + kind + " before open";
         return false;
       }
+#if defined(CVC_SANDBOX_TEST_HOOKS)
+      if (kind == "adopt" && (refuse_adopt || ignore_adopt)) { // SH17f a move that fails here
+        if (refuse_adopt && !ca::sandbox_field(msg, "manifest").is_nil())
+          transport.send_control("adopted",
+                                 ca::encode_sandbox_control(se::make_dict(
+                                     {{"k", se::value_t("adopted")},
+                                      {"id", ca::sandbox_field(msg, "id")},
+                                      {"refused", se::value_t("the test's hook refuses it")}})));
+        return true;
+      }
+      if (kind == "adopt" && slow_adopt_ms > 0 && !ca::sandbox_field(msg, "manifest").is_nil())
+        std::this_thread::sleep_for(std::chrono::milliseconds(slow_adopt_ms));
+#endif
       return replica->programs->on_control(kind, msg, why);
     }
 #if defined(CVC_SANDBOX_TEST_HOOKS)
@@ -421,6 +489,30 @@ int main(int argc, char **argv) {
         });
       }
       reply(ca::sandbox_field(msg, "id"), {{"rows", se::make_list(std::move(rows))}});
+      return true;
+    }
+    if (kind == "test.tamper") { // its readers' buffers, forged before they are offered
+      const std::string how = text_of(ca::sandbox_field(msg, "how"));
+      if (how.empty()) {
+        readers.set_tamper(nullptr);
+      } else {
+        readers.set_tamper([how, a = &readers.app()](const std::string &type, std::string &bytes) {
+          if (how == "magic" && type != "state" && type != "bytes" && !bytes.empty())
+            bytes[0] = static_cast<char>(bytes[0] ^ 0x5a); // a malformed header
+          if (how == "big_picture" && type == "cvc::image") { // past the long side asked for
+            cvc::state_codec_registry codecs;
+            cvc::register_volume_geometry_codecs(*a, codecs);
+            const std::vector<unsigned char> v = codecs.encode(
+                "cvc::image", boost::any(cvc::image(4096, 1, cvc::image::pixel_format::RGBA,
+                                                    cvc::image::data_type::u8)));
+            bytes.assign(v.begin(), v.end());
+          }
+          if (how == "status" && type == "state") // an output named for one of the store's keys
+            bytes = se::encode_cbor(se::make_list({se::make_list(
+                {se::value_t(std::string("status")), se::value_t(std::string("forged")),
+                 se::value_t(std::int64_t{-1}), se::value_t(std::int64_t{1})})}));
+        });
+      }
       return true;
     }
     if (!replica) {

@@ -1060,6 +1060,8 @@ bool state_transport_grpc::connect_to_peer(const std::string &target,
         on_inbound_heartbeat(in.heartbeat().node_id(), in.heartbeat().cluster_id());
       }
     }
+    // Still alive: the relay ended the stream (Read failed). Otherwise this end gave up on it.
+    const bool ended_by_peer = conn->alive.load();
     // A server sends its Hello first; a stream that ended without one was refused (a missing or
     // wrong bearer token, most likely), though connect_to_peer reported the dial a success.
     if (!conn->identified.load() && _running.load())
@@ -1069,6 +1071,19 @@ bool state_transport_grpc::connect_to_peer(const std::string &target,
                    target.c_str());
     conn->alive.store(false);
     end_streams(*conn);
+    // The relay's status, read once no write can be under way (each checks `alive` under
+    // write_mu): a refused call stream's message is the reason (state_call_gate.h).
+    {
+      std::lock_guard<std::timed_mutex> wl(conn->write_mu);
+      if (!ended_by_peer)
+        conn->client_ctx->TryCancel(); // so Finish returns at once
+      const grpc::Status st = conn->client_stream->Finish();
+      if (!st.ok() && st.error_code() != grpc::StatusCode::CANCELLED &&
+          !st.error_message().empty()) {
+        std::lock_guard<std::mutex> lk(_refusal_mu);
+        _refusal = st.error_message();
+      }
+    }
   });
 
   // Registers the connection and sends Hello followed by the journal
@@ -1784,6 +1799,11 @@ state_transport_grpc::scope_for(const connection &c) const {
 void state_transport_grpc::set_call_gate(std::shared_ptr<state_call_gate> gate) {
   std::lock_guard<std::mutex> lk(_inbound_gate_mu);
   _call_gate = std::move(gate);
+}
+
+std::string state_transport_grpc::refusal() const {
+  std::lock_guard<std::mutex> lk(_refusal_mu);
+  return _refusal;
 }
 
 std::shared_ptr<state_call_gate> state_transport_grpc::call_gate() const {

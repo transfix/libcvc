@@ -3261,7 +3261,14 @@ scene:
     rear_axle=False)`, or many at once `set_poses(ids, poses, rear_axle=False)` with `poses` N rows
     of 2 to 9 numbers (`x y z heading pitch roll speed steer t`, NaN for no `z` or `t`; a numpy
     array or nested lists), and `pose(id)` and `set_pose_jump(metres)`. `list`, `spawn` and
-    `despawn` run on the thread that runs frames; the intents and the poses from any thread. `pycvc_gl.cars.HostCars` drives a host's world's vehicles with the cars template's
+    `despawn` run on the thread that runs frames; the intents and the poses from any thread.
+    What a run log reads per entity per tick: `set_policy(id, policy, sha256=)` and `policy(id)`,
+    `drive_telemetry()` (each nav@1 entity's drive on the last tick, while
+    `set_drive_telemetry(True)`), `rays(count=, range=, fov=, ids=)`, and a leg of nav_stats:
+    `begin_nav_stats(id, ...)` (`pycvc.nav_sim_world_begin_nav_stats`' arguments) arms one on the
+    entity's navigator, every entity on it starting with it (a collision group's entities have a
+    navigator of their own), and `nav_stats(id)` is the leg's JSON with `per_vehicle` the entity's
+    own record. `pycvc_gl.cars.HostCars` drives a host's world's vehicles with the cars template's
     interface.
   - **One runtime per world.** Each `SceneWorld` has its own physics world, vehicles, policies
     and keys, with nothing process-wide, so a host that runs several worlds runs one each.
@@ -4273,8 +4280,9 @@ sub-prefix before its `init:` runs. With no `argv` passed, its arguments take th
 parse error, a missing `required:` argument or `--help` refuses the mount, with its usage: a
 `mounts:` entry's refusal and usage go to the feed, a `load:`'s to the load's warnings (it is left
 out of the document). A module with a command line of its own gets no `link:` hole named `args`
-or `argv`, where its own are published. The design is ARIADNE_SHELL.md 4.6. The command line needs
-no grant: the parent chooses what to pass.
+or `argv`, where its own are published. Its `data:` entries whose `uri:` is `{ arg: <name> }` take
+its own arguments (§5.17). The design is ARIADNE_SHELL.md 4.6. The command line needs no grant:
+the parent chooses what to pass.
 
 ---
 
@@ -5331,8 +5339,14 @@ In a conference, the relay (arisrv) keeps the chat. Each client is pushed what i
 
 A client asks for an older page when its log reaches the top. The state layout, the pagination
 and the permissions are in [ARIADNE_CHAT.md](roadmap/ARIADNE_CHAT.md). `register_room_intrinsics`
-adds the verbs to the action lanes. `ROOM` is the `room-join` handle (or its token), and
-`CHANNEL` is `""` for the room or a peer's pid:
+adds the verbs to the action lanes: arigl's conference does, and so does every host that joins a
+relay (a `relay:` block or `--relay`, §9.8.3), ari and arigl-web included (#1655). `ROOM` is the
+`room-join` handle (or its token); or, with no `room-join`, the room of the relay a `relay:`
+block joined, or a link's handle from `relay-open` (§9.8.10), as the link's participant. Without a
+`room-join` the verbs read the room's chat and ask for it, and write nothing to the room: the
+relay takes a post only from a present participant, so a document that posts joins first
+(`room-join`; a call's link is joined by its relay). `CHANNEL` is `""` for the room or a peer's
+pid:
 
 | verb | returns |
 |---|---|
@@ -5413,7 +5427,10 @@ scene:
 The uri may come from the command line: `uri: { arg: <name> }` takes the document's argument
 `<name>` (§5.6) once it is parsed, a relative path relative to the working directory. Not given
 and with no default, the dataset is not loaded, with a warning. The shell's catalog is one
-(`data: { catalog: { uri: { arg: catalog }, as: json } }`, §6.8).
+(`data: { catalog: { uri: { arg: catalog }, as: json } }`, §6.8). A mounted document's takes its
+own command line's argument (§5.6, *A mounted document's own command line*): a relative path the
+`argv` passes is relative to the document that passes it, and its `args:` default relative to the
+mounted document.
 
 `https` and `cvcpkg` need the host's network: `--net-allow https://cvcpkg.org` (or
 `AriRuntime.enable_net_allow([...])` in Python). A document that loads from the network lists
@@ -6649,6 +6666,10 @@ under a separator *Bring to front*, *Permissions...*, *Restart FE Lab* and *Quit
   `keys:` defaults are published, its `data:` is linked, its `state:` is written, its `init:` runs,
   and its `on_tick:` starts. (Before libcvc 4.0.14, the command line, the `keys:` defaults and the
   `data:` links were not written again, so a restarted `init:` did not see them.)
+- **Move to its own process** (SH17f), between Restart and Quit, is there for a document from a
+  file or the network that runs in the shell's process, in a shell that starts sandbox processes.
+  It moves the running application to a process of its own, its programs with it (§6.8, *In a
+  process of its own*).
 - **Windows > Applications** lists every application, ticked while it runs. Untick one to quit it;
   tick a quit one to open it again as it was. A quit application's windows are not listed until it
   comes back. A quit stays for the run; nothing persists it.
@@ -7465,9 +7486,14 @@ token gives nothing of the other.
   origin; otherwise the request is refused before anyone is asked. The dialog says *using your
   sign-in to <host>*. A source in LOOK without a credential writes the leaf empty, so the user's
   sign-in never goes with an application's link, and a source the user types on the page drops the
-  credential too. While the shell has no token for it (a browser after a reload, before the user
-  signs in again) nothing is fetched: the colour shows, and `ariadne.main_window.error` says *it
-  needs your sign-in to <host>*.
+  credential too. The source is fetched as the application's principal, whose credential it is:
+  its own store when its catalog entry gives it one. Beside the credential the shell writes
+  `image.fetched_as.*` or `video.fetched_as.*`, which the saved settings keep, so this holds after
+  the application closes and after a restart. A source the user types drops them; Put back brings
+  back `previous.*`'s; a look no application set is fetched as the shell's. While that principal
+  has no token for it (a browser after a reload, before the user signs in again) nothing is
+  fetched: the colour shows, and `ariadne.main_window.error` says *it needs your sign-in to
+  <host>*.
 
 **Applications' settings pages.** A document adds pages of its own to the Settings window of the
 document that loads it with `contributes: settings:`, read with it when it loads:
@@ -7924,8 +7950,9 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
 
 - **Its datasets** are bound at its sub-prefix (`<sub>.data.<name>`, relative to its own
   directory) as it is first drawn, just before its `state:` and `init:`, so `init:` reads their
-  status as a document's does. A dataset whose URI is an argument is not loaded: only the
-  outermost document takes arguments.
+  status as a document's does. A dataset whose URI is an argument (`uri: { arg: <name> }`) takes
+  it from the module's own command line (§5.6, *A mounted document's own command line*); one its
+  `args:` does not declare, or not given with no default, is not loaded, with a warning.
 - **Its scene** is realized at its sub-prefix by a host with a scene (§5.18, *Scenes of mounted
   documents*) and shown in its scene window, a window the loader adds to the module's tree
   (`tree.ariadne_scene`, titled by its name), shown once the scene is realized
@@ -7942,7 +7969,10 @@ carries its `scene:`, `scenes:`, `data:` and `assets:` on the mount (`Widget::mo
   `sim.*` keys (at `<sub>.sim.*`) are its own. It keeps stepping while its scene is drawn nowhere,
   unless `in_background: hold`: then it stops while its scene window is closed or collapsed and no
   other view of it is drawn, and goes on when one is. Its `on_tick:` and actions run either way.
-- **Its keys** are carried for when it is granted the keyboard (SH7); they are not bound yet.
+- **Its keys** are bound when it holds `delegate.keys` (above): each binding's key is at
+  `keys.<id>` in its scope, written there only where unset, and a key-down runs the binding's `on:`
+  there while the module has the focus, no text field outside it has the keyboard, and no binding
+  above it has the key. Without the token its `keys:` warn and are ignored.
 
 To mount one document per child of a key, the same document with the same grants each time, use
 the repeat above. To mount documents while the document runs, picked by the user or a program,
@@ -8605,6 +8635,20 @@ processes.max    the most such processes at once (16); past it, a document is re
   - a grant withdrawn while a program runs refuses at its next call, not only in programs started
     after it;
   - Quit ends its spawned children too, with its process.
+- **Moving one out** (SH17f). A document from a file or the network that runs in the shell's
+  process (it opened while `own` was off) moves to a process of its own while it runs: from its
+  menu's *Move to its own process*, and by itself when `own` is turned on. Its programs move as
+  they are, mid-run, with their pids, the values they share and the messages waiting for them; its
+  `init:` does not run again. A program in the middle of something that cannot cross holds the
+  move back: an async call or data work in flight, a lock held or waited for, or a value it shares
+  with something outside the application (one the shell posted both to it and to a channel of its
+  own, say). So does data it stored on a node of its own with `state-data-set` (bytes, a value or
+  an object instance), which a move does not carry yet: the reason names the node, and deleting
+  it lets the move go. The shell tries each frame
+  for a second, then gives up and says why (*&lt;name&gt; was not moved to its own process:
+  &lt;why&gt;*), and the application runs on in the shell's process. So it does when its new
+  process refuses it or does not answer in 5 s. Its programs never run in both processes at once.
+  A move the setting began and gave up on is not tried again until `own` goes off and on.
 - In this phase the process is not yet confined by the OS (SH17e).
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
@@ -10705,6 +10749,79 @@ arisrv --room standup --call-keys /etc/arisrv/call-keys.json \
   `server.kick` works on them; `server.calls` lists the live rooms (`id`, `members`, `present`,
   `age_s`, `bytes_in`, `bytes_out`).
 - Without `--call-keys` the relay is as it was.
+
+#### 9.8.10 Links a document opens: `relay-open`
+
+A call's relay URL and token come from TX.WTF while the document runs, so the document opens
+that link itself, beside the one its `relay:` block joined (ARIADNE_CALLS.md §3.1). Every host
+that joins relays has these verbs (ari, arigl, arigl-web):
+
+| verb | does |
+|---|---|
+| `(relay-device-key URL)` | this device's public key for the relay at URL, base64url, without connecting: the key its device proof shows there. The app sends it to TX.WTF as it accepts a call, and the token names it as `dk`. |
+| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`; or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. |
+| `(relay-close H)` | closes it: `#t` when it was open. |
+| `(device-sign-challenge URL CHALLENGE)` | signs a TX.WTF instance's guest challenge with this device's key for URL, the instance's base URL, and returns `{key, signature}` in base64url. The signed bytes are built here: `txwtf-guest-v1`, a NUL, URL, a NUL and CHALLENGE as TX.WTF sent it, so a document can't sign anything else with the device's key. |
+
+- **Where it stands** is under the document's root, at `relays.<H>`: `state` (`connecting`,
+  `joined`, `ended` or `closed`), `error`, `pid` and `room`. A call's link is `joined` once the
+  relay has written it into its room, which it does after the device proves the token's `dk`.
+- **A call's link is one connection.** Its token is good for one, so once the relay refuses it or
+  it is lost it has `ended`, with the relay's reason in `error` (`expired`, `full` or `refused`),
+  and a new one takes a new token. A room token's link dials again as a `relay:` block's does.
+- **The room verbs** take a link's handle as their room: `room-join` (on a call's link it only
+  takes the handle, since the relay joined the member), `room-roster`, `room-bridged-rev` and the
+  chat verbs, which send through the link (§5.16). A call room has no chat; its text chat is
+  TX.WTF's conversation.
+- **A link is its opener's.** Only the document or mounted application that opened it uses it or
+  closes it, and it closes as that document loads again or that application closes.
+- With more than one relay in the app, each link, and the `relay:` block's, sends only its own
+  participant's subtree and takes only its own room's.
+- **A sandboxed application** calls these only when its shell entry grants them by name (SH12).
+  Even then it never signs with this device's keys or learns them (`device-sign-challenge`,
+  `relay-device-key`), and `relay-open` reaches only a relay its own network does (a `net.origin`
+  grant), as its `relay:` block does.
+
+#### 9.8.11 Media on a link: `link:`
+
+A document sends its mic and camera on a relay link, and shows the other members' cameras from
+it, by naming the link (ARIADNE_CALLS.md §3.2). H is a handle its `relay-open` returned, or
+`"relay"` for its `relay:` block:
+
+| verb / widget | with `link: H` |
+|---|---|
+| `(stream-capture-audio TOKEN (dict ... "link" H))` | the capture is sent on H as this member's mic |
+| `(stream-capture-camera TOKEN (dict ... "link" H))` | ... as its camera |
+| `(stream-set-muted TOKEN M (dict "link" H))` | on H too: the camera's `video.off`, or the mic's chunks not sent |
+| `type: stream_view` with `link: H`, `peer: PID` | that member's camera on H |
+
+- **Nothing is sent without `link:`.** Without it the verbs work as they always have: in arigl's
+  conference mode the conference sends the document's camera and mic, and otherwise a capture is
+  local, and nothing sends it. A document with a camera or mic preview never starts sending them
+  to a room unless it says so.
+- **Only on a link it holds.** A document sends on its own `relay:` block's link, or on a link its
+  own `relay-open` opened. A mounted application that shares its host's connection holds no
+  `"relay"` link, and no application can send on another's handle: the verb answers `ok: #f`, and
+  why.
+- **A link takes in media once the document first names it** (a capture, a mute or a
+  `stream_view` with `link: H`): from then on the members' voices play through the host's one
+  output, and their cameras are streams. Until then the relay's media frames for it are dropped,
+  as they always were for a `relay:` document.
+- **What it shows**, under the link's state (`relays.<H>`, or `relay` for the `relay:` block):
+  `media.<pid>.camera`, the stream token for that member's camera (a `stream_view` can bind it);
+  `media.<pid>.talking`; `media.<pid>.jb.*` and `audio.*`, its jitter buffers, as the conference's
+  are (cvc://components/audio_buffers.ari); and `publish.camera` and `publish.mic`, the tokens it
+  sends. The document sets `peer.<pid>.vol` (a gain, 1 at unity) and `peer.<pid>.muted` there for
+  this host's own mix of each member.
+- **It stops at once** when the capture's stream closes (a camera then shows as off to the others),
+  or when the link closes: what it sent stops, its members' voices leave the mix, and its state
+  goes.
+- **One output.** Every link's voices, and arigl's conference's, mix to one device. A call and the
+  conference can both be open: in arigl's conference mode a document has `relay-open` too, and once
+  a link is open the conference sends only its own participant and takes only its room, as each
+  link does. Muting the conference during a call is the call components' job.
+- **Not on links yet:** the fast lane (a link's media rides its connection) and the room's
+  distance fade (a link's members play at their volume).
 
 ---
 

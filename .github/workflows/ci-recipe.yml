@@ -222,6 +222,14 @@ jobs:
             --prefix "${{ runner.temp }}/libcvc-prefix" \
             --config release --link shared \
             $extra
+          # Linux Release: the Menagerie's robots, so the recipe builds with the MuJoCo it depends
+          # on there and runs its robot tests (build.sh leaves MuJoCo off in a test build without
+          # them, as on the Debug lane, which has no time for the G1's policy in Debug).
+          if [ "$RUNNER_OS" = "Linux" ] && [ "${{ matrix.build_type }}" = "Release" ]; then
+            cvcpkg install mujoco-menagerie \
+              --prefix "${{ runner.temp }}/libcvc-prefix" \
+              --config release --link shared $extra
+          fi
 
       # Build libcvc itself from the in-tree recipe against that prefix.
       #

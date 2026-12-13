@@ -652,7 +652,10 @@ root:
   `Widget::command_line`) before anything of it is built; the Runtime publishes it at the
   sub-prefix before the `init:` runs (a static `load:` as the walk first meets it). A `mounts:`
   entry's refusal carries the usage; a `load:`'s is a load warning, and the load is left out. A
-  module with a command line of its own gets no `args` or `argv` hole.
+  module with a command line of its own gets no `args` or `argv` hole. Its datasets whose `uri:`
+  is `{ arg: <name> }` take its own arguments (the loader, `resolve_mount_arg_data`): a relative
+  value the argv passes resolves in the directory of the document that passes it, a default in
+  the module's own, and a sandboxed module's is checked as any URI its `data:` names.
 - **`net.origin`.** An origin is read as the network policy reads one
   (`cvc::net::parse_origin_spec`, which SH11's net host reads `net_origins` with), and kept in its
   form (`Origin::str()`): one it would refuse (a path after it, not http(s)) is refused at grant

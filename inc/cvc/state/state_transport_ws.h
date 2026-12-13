@@ -298,6 +298,7 @@ public:
   // call connection. A refusal before the upgrade is an HTTP 401 whose body is the reason; one
   // after it, a WebSocket close (1008, policy) whose reason is the reason.
   void set_call_gate(std::shared_ptr<state_call_gate> gate) override;
+  std::string refusal() const override;
   // Call connections refused after their upgrade (their proof, their pid or their room), and
   // their media frames dropped (another stream, camera on an audio token, or past the budget).
   std::uint64_t total_calls_refused() const noexcept { return _calls_refused.load(); }
@@ -395,6 +396,9 @@ public:
   // (wasm) Once the browser socket's onopen fires it can send, so push Hello + the backfill — the
   // deferred second half of admit_connection for a connection that cannot send until it is open.
   void on_connection_open(connection *c);
+  // A dialed connection ended with WHY from the relay (a close frame's reason, a refused upgrade's
+  // body): refusal() says it from now on. "" changes nothing.
+  void note_refusal(std::string why);
   state_read_scope read_scope() const;
   // A scoped connection said who it is (its first Hello): set its read scope, on its reader.
   void on_identified(connection &c);
@@ -529,6 +533,8 @@ private:
   state_authenticator _authenticator; // under _inbound_gate_mu
   state_read_scope _read_scope;       // under _inbound_gate_mu
   std::shared_ptr<state_call_gate> _call_gate; // under _inbound_gate_mu
+  mutable std::mutex _refusal_mu;
+  std::string _refusal; // refusal(), under _refusal_mu
   std::atomic<std::uint64_t> _calls_refused{0};
   std::atomic<std::uint64_t> _call_media_dropped{0};
   std::atomic<std::uint64_t> _scope_retractions{0};
