@@ -12,6 +12,9 @@
 # The media is end-to-end encrypted (§4, CR3): each passes TX.WTF's test key set and issuer to
 # relay-open (--keys, --issuer), checks the other's token and hello with them, and takes its
 # camera and voice only once opened under the other's key (relays.<H>.call.e2ee is "on").
+# With --third yes it then waits for a third member to join and leave, and prints the safety code
+# the pair has after (calls_e2e.py checks both print the same one, and that it differs from the
+# code with three).
 # Each prints "call_media_arigl <name>: ok, camera and mic from <peer>", goes on sending for 10 s,
 # closes the link and quits 0. A budget of 1500 ticks quits 1, saying what it lacked.
 meta: { name: audio and video on a call link, min_libcvc: 4.0.16 }
@@ -25,6 +28,7 @@ args:
   peer: { type: string, default: "", help: "the other member's token's name" }
   keys: { type: string, default: "", help: "TX.WTF's call keys (its GET /calls/keys), JSON" }
   issuer: { type: string, default: "", help: "TX.WTF's base URL" }
+  third: { type: string, default: "no", help: "yes: wait for a third member to come and go" }
 
 functions: |
   (defun t-say (s) (print (str-concat "call_media_arigl " (state-get "args.name") ": " s)))
@@ -94,6 +98,19 @@ on_tick: |
            (= (state-get (t-link "call.e2ee")) "on"))
       (begin
         (t-say (str-concat "ok, camera and mic from " (state-get "args.peer")))
+        (state-set "t.done" (state-get "t.frames"))
+        (t-phase (if (= (state-get "args.third") "yes") "third" "linger"))))
+  ; --third yes: a third member joins (calls_e2e.cpp's `third`) and leaves. The safety code covers
+  ; three devices while it is there, and the pair's own again once it has gone.
+  (if (and (= (state-get "t.phase") "third") (= (state-get (t-link "call.safety_members")) "3"))
+      (state-set "t.code3" (state-get (t-link "call.safety")))
+      #f)
+  (if (and (= (state-get "t.phase") "third") (state-exists "t.code3")
+           (= (state-get (t-link "call.safety_members")) "2"))
+      (begin
+        (t-say (str-concat "safety " (state-get (t-link "call.safety"))
+                           " after a third member came and went (with it "
+                           (state-get "t.code3") ")"))
         (state-set "t.done" (state-get "t.frames"))
         (t-phase "linger")))
   (if (and (= (state-get "t.phase") "linger")

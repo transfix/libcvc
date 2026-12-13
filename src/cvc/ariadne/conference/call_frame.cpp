@@ -71,11 +71,26 @@ bool call_frame_available() noexcept {
 }
 
 std::string call_hello_message(const std::string &call, const std::string &pid,
-                               const std::string &device_key, const std::string &ephemeral) {
+                               const std::string &token_digest, const std::string &device_key,
+                               const std::string &ephemeral) {
   std::string m = kHelloLabel;
-  for (const std::string *part : {&call, &pid, &device_key, &ephemeral})
+  for (const std::string *part : {&call, &pid, &token_digest, &device_key, &ephemeral})
     put_part(m, *part);
   return m;
+}
+
+std::string call_token_digest(const std::string &token) {
+#ifdef CVC_HAVE_SODIUM
+  if (!call_frame_available())
+    return std::string();
+  std::string d(32, '\0');
+  crypto_generichash(reinterpret_cast<unsigned char *>(d.data()), d.size(), u8(token), token.size(),
+                     nullptr, 0);
+  return d;
+#else
+  (void)token;
+  return std::string();
+#endif
 }
 
 namespace {

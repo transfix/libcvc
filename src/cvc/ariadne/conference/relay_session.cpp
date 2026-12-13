@@ -24,6 +24,7 @@
 #include <cvc/net/credentials.h>   // CredentialStore, CredentialRenewer
 #include <cvc/net/net_policy.h>    // parse_origin
 #include <cvc/state/state.h>
+#include <cvc/state/state_call_gate.h> // kCallBearerPrefix: a call's token
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_device_key.h> // load_device_seed, state_device_signer
 #include <cvc/state/state_identity.h>   // default_device_id, scoped_device_id, valid_bearer_token
@@ -305,6 +306,11 @@ struct relay_session::link {
   }
 };
 
+// Why a call's token is refused on a link that is not a call's (relay_session::impl::token).
+constexpr const char *kCallTokenElsewhere =
+    "a call's token opens only a call's link (relay-open with call:, call_keys and call_issuer), "
+    "whose media is end-to-end encrypted";
+
 struct relay_session::impl {
   explicit impl(cvc::app &a)
       : app(a), source([&a](const std::string &name, const std::string &origin,
@@ -400,6 +406,9 @@ struct relay_session::impl {
 
   // URL checks and the shard; "" or what is wrong with `j`.
   std::string prepare(const relay_join &j) {
+    if (!e2ee_opts &&
+        j.token.compare(0, std::strlen(cvc::kCallBearerPrefix), cvc::kCallBearerPrefix) == 0)
+      return std::string("relay: ") + kCallTokenElsewhere;
     join = j;
     const std::string &url = j.url;
     grpc = starts_with(url, "grpc://");
@@ -459,9 +468,19 @@ struct relay_session::impl {
 
   // The token for the next dial: the join's own, or its credential's; "" and `w` when none.
   std::string token(std::string &w) {
-    if (join.credential.empty())
-      return join.token;
-    return source ? source(join.credential, origin, rejected, w) : std::string();
+    const std::string t =
+        join.credential.empty()
+            ? join.token
+            : (source ? source(join.credential, origin, rejected, w) : std::string());
+    // A call's token only on a call's link, whose media is end-to-end encrypted
+    // (set_call_e2ee): given any other way (a credential, a relay: block's token) it would admit a
+    // link whose media goes in the clear.
+    if (!e2ee_opts &&
+        t.compare(0, std::strlen(cvc::kCallBearerPrefix), cvc::kCallBearerPrefix) == 0) {
+      w = kCallTokenElsewhere;
+      return std::string();
+    }
+    return t;
   }
 
   // Wording for a failed dial, after "relay: <url> ".
@@ -749,13 +768,21 @@ struct relay_session::impl {
     back_off(w);
   }
 
-  // A one-connection session's end: nothing is dialed again.
+  // A one-connection session's end: nothing is dialed again, and a call's keys are wiped now
+  // rather than when the link is closed (which may be never).
   void end(const std::string &w) {
     {
       std::lock_guard<std::mutex> lk(dial_mu);
       why = refusal.empty() ? w : refusal;
     }
     now = phase::ended;
+    std::shared_ptr<call_e2ee> e;
+    {
+      std::lock_guard<std::mutex> lk(media_box->mu);
+      e = std::move(media_box->e2ee);
+    }
+    if (e)
+      e->stop();
   }
 
   void back_off(const std::string &w) {

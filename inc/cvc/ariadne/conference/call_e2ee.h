@@ -86,6 +86,11 @@ public:
 
   // For tests: this member's current sending kid (-1 before its first key).
   std::int64_t sending_kid() const;
+  // For tests: the raw sender key bytes still held, current and pending (0: each is wiped once
+  // wrapped for every member and its frame key made).
+  std::size_t raw_sender_key_bytes() const;
+  // For tests: set the current key's counter (its exhaustion at UINT64_MAX).
+  void set_counter_for_test(std::uint64_t ctr);
 
 private:
   call_e2ee();

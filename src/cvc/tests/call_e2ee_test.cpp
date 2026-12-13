@@ -17,8 +17,10 @@
 #include <ctime>
 #include <cvc/ariadne/conference/call_e2ee.h>
 #include <cvc/ariadne/conference/call_frame.h>
+#include <cvc/ariadne/conference/relay_session.h>
 #include <cvc/ariadne/conference/room_intrinsics.h>
 #include <cvc/ariadne/conference/room_net.h>
+#include <cvc/ariadne/term_graphics.h>
 #include <cvc/core/app.h>
 #include <cvc/net/call_token.h>
 #include <cvc/net/oidc.h>
@@ -203,15 +205,24 @@ TEST(CallE2ee, ALeaverCannotOpenWhatIsSentAfterItLeft) {
   member &c = r.admit("carol_3", 'c');
   r.step(30); // past the joins' switch
   const std::int64_t before = a.e2ee->sending_kid();
+  EXPECT_EQ(a.e2ee->raw_sender_key_bytes(), 0u) << "the raw keys are wiped once wrapped";
   cvc::media_frame f = mic_frame("alice_1", 1);
   ASSERT_TRUE(a.e2ee->seal(f));
   cvc::media_frame fc = f;
   EXPECT_TRUE(c.e2ee->open(fc)) << "carol, present, opens it";
-  // Carol leaves: Alice's next step switches at once, and Carol never holds that key.
+  // Carol leaves: Alice's next step switches at once, and Carol never holds that key. A hostile
+  // leaver still reads the tree, so Carol goes on stepping.
+  const std::string wrap_for_carol = r.get(r.at("alice_1", "call.keys.carol_3"));
   r.set(r.at("carol_3", "presence.joined"), "0");
   a.e2ee->step(r.now += 0.01);
   EXPECT_GT(a.e2ee->sending_kid(), before) << "a new key at once";
-  r.step();
+  EXPECT_EQ(a.e2ee->raw_sender_key_bytes(), 0u) << "and the new one's raw key is wiped too";
+  for (int i = 0; i < 5; ++i) {
+    r.step(1);
+    c.e2ee->step(r.now);
+  }
+  EXPECT_EQ(r.get(r.at("alice_1", "call.keys.carol_3")), wrap_for_carol)
+      << "no wrap for her under the new kid";
   cvc::media_frame g = mic_frame("alice_1", 2);
   ASSERT_TRUE(a.e2ee->seal(g));
   cvc::media_frame gc = g;
@@ -273,21 +284,65 @@ TEST(CallE2ee, APeerIsUsedOnlyWhenItsTokenDeviceKeyAndHelloAgree) {
     (void)a;
   }
   {
-    call_room r; // a swapped call.keys entry: Alice's wrap for Bob put in Carol's slot
+    call_room r; // a swapped call.keys entry: Alice's new key for Bob put in Carol's slot
     member &a = r.admit("alice_1", 'a');
-    r.admit("bob_2", 'b');
+    member &b = r.admit("bob_2", 'b');
     member &c = r.admit("carol_3", 'c');
     r.step(30);
-    const std::string for_bob = r.get(r.at("alice_1", "call.keys.bob_2"));
-    ASSERT_FALSE(for_bob.empty());
-    r.set(r.at("alice_1", "call.keys.carol_3"), for_bob);
-    // Carol takes what is in her slot: it is not Alice's wrap to her, so she holds no new key.
+    const std::string carol_ack = r.get(r.at("carol_3", "call.acks.alice_1"));
+    // Alice makes a new key (her counter spent), wrapped for Bob and Carol; before Carol reads
+    // hers, the relay puts Bob's wrap in her slot.
+    a.e2ee->set_counter_for_test(UINT64_MAX);
+    cvc::media_frame spent = mic_frame("alice_1", 0);
+    EXPECT_FALSE(a.e2ee->seal(spent));
+    a.e2ee->step(r.now += 0.01);
+    r.set(r.at("alice_1", "call.keys.carol_3"), r.get(r.at("alice_1", "call.keys.bob_2")));
+    b.e2ee->step(r.now += 0.01);
     c.e2ee->step(r.now += 0.01);
     cvc::media_frame f = mic_frame("alice_1", 1);
     ASSERT_TRUE(a.e2ee->seal(f));
-    (void)c.e2ee->open(f); // the key she took before still opens what was sealed under it
-    EXPECT_EQ(r.get(r.at("carol_3", "call.acks.alice_1")), std::to_string(a.e2ee->sending_kid()))
-        << "her ack names the last key she really opened";
+    cvc::media_frame fc = f;
+    EXPECT_TRUE(b.e2ee->open(f)) << "Bob holds Alice's new key";
+    EXPECT_FALSE(c.e2ee->open(fc)) << "Carol does not: the wrap in her slot is Bob's";
+    EXPECT_EQ(r.get(r.at("carol_3", "call.acks.alice_1")), carol_ack) << "and she acks nothing new";
+    r.step(25); // the counters are shown each second
+    EXPECT_EQ(r.get("doc.relays.carol_3.media.alice_1.e2ee.nokey"), "1");
+  }
+  {
+    call_room r; // Bob's slot holds a hello under another device key, then one not signed by his
+    member &a = r.admit("alice_1", 'a');
+    r.admit("bob_2", 'b');
+    r.admit("carol_3", 'c');
+    r.step();
+    r.set(r.at("bob_2", "call.hello"), r.get(r.at("carol_3", "call.hello")));
+    a.e2ee->step(r.now += 0.01);
+    EXPECT_EQ(r.get("doc.relays.alice_1.call.members.bob_2.verified"), "0") << "another key's";
+    call_room q;
+    member &qa = q.admit("alice_1", 'a');
+    q.admit("bob_2", 'b');
+    q.step();
+    std::string hello;
+    ASSERT_TRUE(cvc::ariadne::gfx::base64_decode(q.get(q.at("bob_2", "call.hello")), hello));
+    hello[100] ^= 1; // in the signature
+    q.set(q.at("bob_2", "call.hello"),
+          cvc::ariadne::gfx::base64_encode(reinterpret_cast<const unsigned char *>(hello.data()),
+                                           hello.size()));
+    qa.e2ee->step(q.now += 0.01);
+    EXPECT_EQ(q.get("doc.relays.alice_1.call.members.bob_2.verified"), "0") << "not signed by it";
+  }
+  {
+    call_room r; // another valid token naming Bob's device key, at Bob's pid (S4)
+    member &a = r.admit("alice_1", 'a');
+    member &b = r.admit("bob_2", 'b');
+    r.step();
+    EXPECT_EQ(r.get("doc.relays.alice_1.call.members.bob_2.verified"), "1");
+    r.set(r.at("bob_2", "call.token"),
+          r.tx.token(kCall, "sub-mallory", "name-mallory", b.device->public_key()));
+    a.e2ee->step(r.now += 0.01);
+    EXPECT_NE(r.get("doc.relays.alice_1.call.members.bob_2.name"), "name-mallory");
+    cvc::media_frame f = mic_frame("bob_2", 1);
+    ASSERT_TRUE(b.e2ee->seal(f));
+    EXPECT_FALSE(a.e2ee->open(f)) << "his hello signs his own token, not this one";
   }
 }
 
@@ -317,6 +372,164 @@ TEST(CallE2ee, TheSafetyCodeFollowsTheDevicesNotTheConnections) {
   r.leave("carol_3");
   r.step(30);
   EXPECT_EQ(r.get("doc.relays.alice_1.call.safety"), two) << "and leaves";
+}
+
+// B1: the relay shows an old wrap again. Its kid is not newer than one taken, so it is refused:
+// no key comes back, and what was sealed under it does not open again in a fresh window.
+TEST(CallE2ee, AnOldWrapShownAgainIsRefused) {
+  REQUIRE_E2EE();
+  call_room r;
+  member &a = r.admit("alice_1", 'a');
+  member &b = r.admit("bob_2", 'b');
+  r.step(30);
+  const std::string old_wrap = r.get(r.at("alice_1", "call.keys.bob_2"));
+  const std::string old_ack = r.get(r.at("bob_2", "call.acks.alice_1"));
+  std::vector<cvc::media_frame> recorded;
+  for (int i = 0; i < 3; ++i) {
+    cvc::media_frame f = mic_frame("alice_1", i);
+    ASSERT_TRUE(a.e2ee->seal(f));
+    recorded.push_back(f);
+    cvc::media_frame live = f;
+    ASSERT_TRUE(b.e2ee->open(live));
+  }
+  a.e2ee->set_counter_for_test(UINT64_MAX); // a new key for Alice
+  cvc::media_frame spent = mic_frame("alice_1", 9);
+  EXPECT_FALSE(a.e2ee->seal(spent));
+  r.step(100); // 5 s: Bob takes it and lets the old one go
+  EXPECT_NE(r.get(r.at("bob_2", "call.acks.alice_1")), old_ack);
+  r.set(r.at("alice_1", "call.keys.bob_2"), old_wrap);
+  b.e2ee->step(r.now += 0.01);
+  EXPECT_NE(r.get(r.at("bob_2", "call.acks.alice_1")), old_ack) << "not taken again";
+  for (cvc::media_frame f : recorded)
+    EXPECT_FALSE(b.e2ee->open(f)) << "the recorded media does not play again";
+}
+
+// B1: the relay shows an old hello again, an epoch Alice replaced: it is refused, so her old
+// epoch's keys and media do not come back.
+TEST(CallE2ee, AnOldHelloShownAgainIsRefused) {
+  REQUIRE_E2EE();
+  call_room r;
+  r.admit("alice_1", 'a');
+  member &b = r.admit("bob_2", 'b');
+  r.step(30);
+  const std::string old_hello = r.get(r.at("alice_1", "call.hello"));
+  cvc::media_frame f = mic_frame("alice_1", 1);
+  ASSERT_TRUE(r.members["alice_1"].e2ee->seal(f));
+  cvc::media_frame recorded = f;
+  ASSERT_TRUE(b.e2ee->open(f));
+  r.admit("alice_1", 'a'); // her next connection: a new hello
+  r.step(30);
+  EXPECT_EQ(r.get("doc.relays.bob_2.call.members.alice_1.verified"), "1");
+  r.set(r.at("alice_1", "call.hello"), old_hello);
+  b.e2ee->step(r.now += 0.01);
+  EXPECT_EQ(r.get("doc.relays.bob_2.call.members.alice_1.verified"), "0") << "no going back";
+  EXPECT_FALSE(b.e2ee->open(recorded));
+}
+
+// S1: a peer's previous key opens what was in flight for a while after a newer one is taken, and
+// then not, even if the sender has gone quiet.
+TEST(CallE2ee, APeersOldKeyGoesAfterItsGrace) {
+  REQUIRE_E2EE();
+  call_room r;
+  member &a = r.admit("alice_1", 'a');
+  member &b = r.admit("bob_2", 'b');
+  r.step(30);
+  cvc::media_frame early = mic_frame("alice_1", 1), late = mic_frame("alice_1", 2);
+  ASSERT_TRUE(a.e2ee->seal(early));
+  ASSERT_TRUE(a.e2ee->seal(late));
+  a.e2ee->set_counter_for_test(UINT64_MAX);
+  cvc::media_frame spent = mic_frame("alice_1", 9);
+  EXPECT_FALSE(a.e2ee->seal(spent));
+  r.step(2, 0.05); // Bob takes the new key
+  EXPECT_TRUE(b.e2ee->open(early)) << "in flight: within the grace";
+  r.step(70, 0.05); // 3.5 s after it was taken
+  EXPECT_FALSE(b.e2ee->open(late)) << "past it";
+}
+
+// S5: two joins within a second do not take away the key a sender is still using.
+TEST(CallE2ee, TwoJoinsInASecondKeepTheKeyInUse) {
+  REQUIRE_E2EE();
+  call_room r;
+  member &a = r.admit("alice_1", 'a');
+  member &b = r.admit("bob_2", 'b');
+  r.step(30);
+  r.admit("carol_3", 'c');
+  r.admit("dave_4", 'd');
+  for (int i = 0; i < 30; ++i) { // 1.5 s, Alice sending all the while
+    r.step(1, 0.05);
+    cvc::media_frame f = mic_frame("alice_1", 100 + i);
+    ASSERT_TRUE(a.e2ee->seal(f));
+    EXPECT_TRUE(b.e2ee->open(f)) << "step " << i;
+  }
+}
+
+// S7: a member that left: what was in flight as it went opens, then nothing of it, and its state
+// goes.
+TEST(CallE2ee, AMemberThatLeftIsOpenedOnlyWithinItsGrace) {
+  REQUIRE_E2EE();
+  call_room r;
+  member &a = r.admit("alice_1", 'a');
+  member &b = r.admit("bob_2", 'b');
+  r.step(30);
+  cvc::media_frame in_flight = mic_frame("bob_2", 1), later = mic_frame("bob_2", 2);
+  ASSERT_TRUE(b.e2ee->seal(in_flight));
+  ASSERT_TRUE(b.e2ee->seal(later));
+  r.set(r.at("bob_2", "presence.joined"), "0");
+  a.e2ee->step(r.now += 0.5);
+  EXPECT_TRUE(a.e2ee->open(in_flight)) << "within its grace";
+  EXPECT_EQ(r.get("doc.relays.alice_1.call.members.bob_2.name"), "") << "its state goes";
+  a.e2ee->step(r.now += 2.0);
+  EXPECT_FALSE(a.e2ee->open(later)) << "past it";
+}
+
+// The edges: no key yet, a layer refused without spending a counter, a spent counter, and after
+// stop().
+TEST(CallE2ee, SealAndOpenAtTheEdges) {
+  REQUIRE_E2EE();
+  call_room r;
+  member &a = r.admit("alice_1", 'a');
+  member &b = r.admit("bob_2", 'b');
+  cvc::media_frame early = mic_frame("alice_1", 0);
+  EXPECT_FALSE(a.e2ee->seal(early)) << "before its first key";
+  r.step(30);
+  const auto ctr_of = [](const cvc::media_frame &f) {
+    std::uint64_t kid = 0, ctr = 0;
+    std::size_t n = 0;
+    const std::string_view p(reinterpret_cast<const char *>(f.payload.data()), f.payload.size());
+    EXPECT_TRUE(cf::call_sframe_parse(p, kid, ctr, n));
+    return ctr;
+  };
+  cvc::media_frame f1 = mic_frame("alice_1", 1), wide = mic_frame("alice_1", 2),
+                   f2 = mic_frame("alice_1", 3);
+  ASSERT_TRUE(a.e2ee->seal(f1));
+  wide.layer = 256;
+  EXPECT_FALSE(a.e2ee->seal(wide));
+  ASSERT_TRUE(a.e2ee->seal(f2));
+  EXPECT_EQ(ctr_of(f2), ctr_of(f1) + 1) << "a layer refused spends no counter";
+  const std::int64_t kid = a.e2ee->sending_kid();
+  a.e2ee->set_counter_for_test(UINT64_MAX);
+  cvc::media_frame spent = mic_frame("alice_1", 4);
+  EXPECT_FALSE(a.e2ee->seal(spent)) << "a spent counter seals nothing";
+  a.e2ee->step(r.now += 0.01);
+  EXPECT_GT(a.e2ee->sending_kid(), kid) << "and makes a new key";
+  cvc::media_frame f3 = mic_frame("alice_1", 5);
+  EXPECT_TRUE(a.e2ee->seal(f3));
+  b.e2ee->stop();
+  EXPECT_FALSE(b.e2ee->open(f3)) << "nothing opens after stop()";
+  cvc::media_frame f4 = mic_frame("bob_2", 1);
+  EXPECT_FALSE(b.e2ee->seal(f4)) << "nor seals";
+}
+
+// S2: a call's token on a link that is not a call's is refused before anything is dialed.
+TEST(CallE2ee, ACallsTokenOnAnotherLinkIsRefused) {
+  cvc::app app;
+  cf::relay_session s(app);
+  cf::relay_join j;
+  j.url = "ws://127.0.0.1:1";
+  j.room = kRoom;
+  j.token = "cvc-call.a.b.c";
+  const std::string why = s.begin(j);
+  EXPECT_NE(why.find("a call's token opens only a call's link"), std::string::npos) << why;
 }
 
 TEST(CallE2ee, AMemberWhoseOwnTokenDoesNotVerifyGetsNoSession) {

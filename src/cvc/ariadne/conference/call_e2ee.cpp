@@ -11,7 +11,6 @@
 // A call link's end-to-end encrypted media: see inc/cvc/ariadne/conference/call_e2ee.h.
 
 #include <algorithm>
-#include <chrono>
 #include <ctime>
 #include <cvc/ariadne/conference/call_e2ee.h>
 #include <cvc/ariadne/conference/call_frame.h>
@@ -39,8 +38,12 @@ namespace {
 namespace cn = cvc::net;
 
 constexpr double kJoinSwitchS = 1.0; // after a join, send under the new key by then at the latest
-constexpr double kOldKeyS = 2.0;     // a peer's previous key opens this long after its next's first
-constexpr double kShowS = 1.0;       // the counters and members are shown this often
+constexpr double kOldKeyUsedS = 2.0; // a peer's older key opens this long after a newer one's first
+constexpr double kOldKeyTakenS = 3.0; // ... and this long after a newer one is taken, used or not
+constexpr double kLeftGraceS = 2.0;   // a member that left is opened this long after, then not
+constexpr double kRecheckS = 1.0;     // a member that did not verify is checked again this often
+constexpr double kShowS = 1.0;        // the counters and members are shown this often
+constexpr std::size_t kKeysMax = 8;   // a peer's keys held at most (the newest, and the last used)
 constexpr unsigned char kHelloVersion = 1;
 
 std::string join(const std::string &base, std::initializer_list<std::string> segs) {
@@ -82,10 +85,6 @@ void set_changed(cvc::app &app, const std::string &path, const std::string &val)
   m.value(val);
 }
 
-double steady_s() {
-  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
 #ifdef CVC_HAVE_SODIUM
 const unsigned char *u8(const std::string &s) {
   return reinterpret_cast<const unsigned char *>(s.data());
@@ -107,7 +106,7 @@ struct call_e2ee::impl {
   options opt;
   std::string audience;
 
-  // A key this member sends under.
+  // A key this member sends under. Its raw bytes go once it is wrapped and its frame key made.
   struct sending {
     std::uint32_t kid = 0;
     std::string key;
@@ -118,17 +117,24 @@ struct call_e2ee::impl {
   struct receiving {
     std::uint32_t kid = 0;
     call_frame_key fk;
-    call_replay_window window;
+    std::map<std::string, call_replay_window> windows; // one per stream (it is in the AD)
+    double taken_s = 0.0;                              // when it was unwrapped
     double first_frame_s = -1.0; // when its first frame opened
   };
   struct peer {
     bool present = false, verified = false;
-    std::string token, hello, device_key; // what verified (a change is checked again)
-    std::string why;                      // why it did not
+    std::string token, hello, device_key; // the inputs last checked (a change is checked again)
+    double checked_s = -1e300;            // when they were last checked
+    std::string why;                      // why they did not verify
     cn::call_claims claims;
     std::string rx, tx;          // the pair's crypto_kx keys: tx seals to it, rx opens from it
-    std::vector<receiving> keys; // its keys, newest last (at most two)
-    std::string wrap_seen;       // its call.keys.<this pid> as last taken
+    std::string eph;             // its current ephemeral key: an epoch
+    std::set<std::string> ephs;  // every ephemeral key it used in this call: none comes back
+    std::int64_t max_kid = -1;   // the highest kid taken in this epoch: an older never is again
+    std::vector<receiving> keys; // its keys this epoch, oldest first
+    std::int64_t last_used = -1; // the kid that last opened a frame: never the one evicted
+    std::string wrap_seen;       // its call.keys.<this pid> as last read
+    double left_s = -1.0;        // when it left (-1: present, or never verified)
     std::uint64_t ok = 0, failed = 0, nokey = 0;
   };
 
@@ -142,6 +148,7 @@ struct call_e2ee::impl {
   double pending_since = 0.0;
   std::uint32_t next_kid = 0;
   bool exhausted = false; // the current key's counter reached its end: rekey
+  double now = 0.0;       // step()'s clock, as last read: open() keeps time by it
   double next_show = 0.0;
   std::vector<std::string> safety_devices; // what call.safety was made from
 
@@ -165,13 +172,24 @@ struct call_e2ee::impl {
       if (p.present && p.verified)
         set_changed(*app, own({"call", "keys", pid}),
                     b64(call_wrap_key(p.tx, k.kid, k.key, opt.call, opt.pid, pid)));
+    wipe(k.key); // wrapped for every member and its frame key made: nothing needs it now
     return k;
   }
 
-  // PID's token, device key and hello: why it is not usable, or "" with P's claims and pair keys
-  // made. Under mu.
+  // P can no longer be used: its keys and pair keys go. Under mu.
+  static void forget(peer &p) {
+    p.verified = false;
+    p.keys.clear(); // their frame keys wipe as they go
+    p.last_used = -1;
+    wipe(p.rx);
+    wipe(p.tx);
+  }
+
+  // PID's token, device key and hello: why it is not usable, or "" with EPH its ephemeral key and
+  // P's claims and pair keys made for it. Under mu.
   std::string verify(const std::string &pid, peer &p, const std::string &token,
-                     const std::string &device_key, const std::string &hello_bytes) {
+                     const std::string &device_key, const std::string &hello_bytes,
+                     std::string &eph) {
     if (token.empty())
       return "no call token";
     const cn::call_token_check c =
@@ -184,12 +202,16 @@ struct call_e2ee::impl {
     if (hello_bytes.size() != kCallHelloBytes ||
         static_cast<unsigned char>(hello_bytes[0]) != kHelloVersion)
       return "no hello";
-    const std::string dk = hello_bytes.substr(1, 32), eph = hello_bytes.substr(33, 32),
-                      sig = hello_bytes.substr(65, 64);
+    const std::string dk = hello_bytes.substr(1, 32), sig = hello_bytes.substr(65, 64);
+    eph = hello_bytes.substr(33, 32);
     if (dk != device_key)
       return "its hello is another device key's";
-    if (!cvc::verify_device_proof(device_key, call_hello_message(opt.call, pid, dk, eph), sig))
-      return "its hello is not signed by its device key";
+    if (!cvc::verify_device_proof(
+            device_key, call_hello_message(opt.call, pid, call_token_digest(token), dk, eph), sig))
+      return "its hello is not signed by its device key, for its token";
+    // An epoch replaced is never taken back: what it sealed, and its keys, would open again.
+    if (eph != p.eph && p.ephs.count(eph))
+      return "its hello goes back to an ephemeral key it replaced";
 #ifdef CVC_HAVE_SODIUM
     unsigned char rx[crypto_kx_SESSIONKEYBYTES], tx[crypto_kx_SESSIONKEYBYTES];
     // The lower pid (bytewise) is the client.
@@ -213,10 +235,44 @@ struct call_e2ee::impl {
     return std::string();
   }
 
-  // Who is verified, each step (changed-only); the frame counters each kShowS.
-  void show(double now_s) {
+  // A peer's older keys go once a newer one has been taken a while, or has opened a while; a
+  // peer's keys never exceed kKeysMax, the one that last opened a frame kept. Under mu.
+  void expire(peer &p) {
+    for (std::size_t i = 0; i + 1 < p.keys.size();) {
+      bool newer_settled = false;
+      for (std::size_t j = i + 1; j < p.keys.size(); ++j) {
+        const receiving &n = p.keys[j];
+        if (now - n.taken_s >= kOldKeyTakenS ||
+            (n.first_frame_s >= 0.0 && now - n.first_frame_s >= kOldKeyUsedS))
+          newer_settled = true;
+      }
+      if (newer_settled)
+        p.keys.erase(p.keys.begin() + static_cast<std::ptrdiff_t>(i));
+      else
+        ++i;
+    }
+    while (p.keys.size() > kKeysMax) {
+      auto victim = p.keys.begin();
+      if (static_cast<std::int64_t>(victim->kid) == p.last_used)
+        ++victim;
+      p.keys.erase(victim);
+    }
+  }
+
+  // PID has gone: its state under the link goes too. Under mu.
+  void unshow(const std::string &pid) {
+    if (cvc::state *m = app->root().findDescendant(join(opt.base, {"call", "members"})))
+      m->removeChild(pid);
+    if (cvc::state *m = app->root().findDescendant(join(opt.base, {"media", pid})))
+      m->removeChild("e2ee");
+  }
+
+  // Who is verified and present, each step (changed-only); the frame counters each kShowS.
+  void show() {
     bool any = false;
     for (const auto &[pid, p] : peers) {
+      if (!p.present)
+        continue;
       const std::string m = join(opt.base, {"call", "members", pid});
       set_changed(*app, join(m, {"verified"}), p.verified ? "1" : "0");
       if (p.verified) {
@@ -243,10 +299,12 @@ struct call_e2ee::impl {
       set_changed(*app, join(opt.base, {"call", "safety_members"}),
                   std::to_string(any ? distinct.size() : 1));
     }
-    if (now_s < next_show)
+    if (now < next_show)
       return;
-    next_show = now_s + kShowS;
+    next_show = now + kShowS;
     for (const auto &[pid, p] : peers) {
+      if (!p.present)
+        continue;
       const std::string e = join(opt.base, {"media", pid, "e2ee"});
       set_changed(*app, join(e, {"ok"}), std::to_string(p.ok));
       set_changed(*app, join(e, {"failed"}), std::to_string(p.failed));
@@ -269,6 +327,10 @@ std::unique_ptr<call_e2ee> call_e2ee::make(cvc::app &app, options opts, std::str
     return nullptr;
   }
   const std::string audience = cn::call_token_audience(opts.token);
+  if (audience.empty()) {
+    why = "this member's call token names no audience";
+    return nullptr;
+  }
   const cn::call_token_check own =
       cn::check_call_token_member(opts.token, opts.keys, opts.issuer, audience, opts.call,
                                   static_cast<std::int64_t>(std::time(nullptr)));
@@ -291,7 +353,8 @@ std::unique_ptr<call_e2ee> call_e2ee::make(cvc::app &app, options opts, std::str
   }
   const std::string dk = m.opt.signer->public_key();
   const std::string eph(reinterpret_cast<const char *>(m.eph_pk), sizeof m.eph_pk);
-  const std::string sig = m.opt.signer->sign(call_hello_message(m.opt.call, m.opt.pid, dk, eph));
+  const std::string sig = m.opt.signer->sign(
+      call_hello_message(m.opt.call, m.opt.pid, call_token_digest(m.opt.token), dk, eph));
   if (sig.size() != 64) {
     why = "the hello could not be signed";
     return nullptr;
@@ -314,6 +377,7 @@ void call_e2ee::step(double now_s) {
   std::lock_guard<std::mutex> lk(m.mu);
   if (m.stopped)
     return;
+  m.now = now_s;
   cvc::app &app = *m.app;
   if (!m.hello_written) {
     set_changed(app, m.own({"call", "hello"}), b64(m.hello));
@@ -334,33 +398,53 @@ void call_e2ee::step(double now_s) {
       const std::string token = value_at(app, m.of(pid, {"call", "token"}));
       const std::string device_key = read_participant_device_key(app, m.opt.room, pid);
       const std::string hello = unb64(value_at(app, m.of(pid, {"call", "hello"})));
-      if (present &&
-          (!p.verified || token != p.token || hello != p.hello || device_key != p.device_key)) {
+      const bool changed = token != p.token || hello != p.hello || device_key != p.device_key;
+      // Checked when what it shows changes, and a member that did not verify at most each
+      // kRecheckS (its token's exp bound moves with the time).
+      if (present && (changed || (!p.verified && now_s - p.checked_s >= kRecheckS))) {
         const bool was = p.verified;
-        const bool new_hello = was && hello != p.hello;
-        p.why = m.verify(pid, p, token, device_key, hello);
-        p.verified = p.why.empty();
+        std::string eph;
+        p.why = m.verify(pid, p, token, device_key, hello, eph);
         p.token = token;
         p.hello = hello;
         p.device_key = device_key;
-        if (p.verified && (!was || new_hello)) { // a join, or its next connection: a new epoch
-          p.keys.clear();
-          p.wrap_seen.clear();
-          joined = true;
-        } else if (!p.verified && was) {
-          left = true;
+        p.checked_s = now_s;
+        if (p.why.empty()) {
+          p.verified = true;
+          if (eph != p.eph) { // a new epoch: its next connection, or its first
+            p.eph = eph;
+            p.ephs.insert(eph);
+            p.keys.clear();
+            p.last_used = -1;
+            p.max_kid = -1;
+            p.wrap_seen.clear();
+            joined = true;
+          } else if (!was) {
+            joined = true;
+          }
+        } else {
+          impl::forget(p);
+          if (was)
+            left = true;
         }
       }
-      if (p.present && !present && p.verified)
+      if (present && !p.present && p.verified && !joined)
+        joined = true; // back, with the hello it had: it holds none of the keys made meanwhile
+      if (p.present && !present && p.verified) {
         left = true;
+        p.left_s = now_s;
+        m.unshow(pid);
+      }
+      if (present)
+        p.left_s = -1.0;
       p.present = present;
     }
   for (auto it = m.peers.begin(); it != m.peers.end();)
     if (!seen.count(it->first)) { // its subtree was removed
-      if (it->second.verified)
+      if (it->second.verified && it->second.present)
         left = true;
-      wipe(it->second.rx);
-      wipe(it->second.tx);
+      impl::forget(it->second);
+      m.unshow(it->first);
       it = m.peers.erase(it);
     } else {
       ++it;
@@ -393,42 +477,42 @@ void call_e2ee::step(double now_s) {
 
   // The peers' keys for this member, and its acks.
   for (auto &[pid, p] : m.peers) {
-    if (!p.present || !p.verified)
+    if (!p.present && p.left_s >= 0.0 && now_s - p.left_s >= kLeftGraceS) {
+      p.keys.clear(); // gone past its grace: nothing of its opens
+      p.last_used = -1;
+    }
+    if (!p.present || !p.verified) {
       continue;
+    }
     const std::string wrap = unb64(value_at(app, m.of(pid, {"call", "keys", m.opt.pid})));
     if (!wrap.empty() && wrap != p.wrap_seen) {
       p.wrap_seen = wrap;
       std::uint32_t kid = 0;
       std::string key;
-      if (call_unwrap_key(p.rx, wrap, m.opt.call, pid, m.opt.pid, kid, key)) {
-        bool have = false;
-        for (const impl::receiving &r : p.keys)
-          have = have || r.kid == kid;
-        if (!have) {
-          impl::receiving r;
-          r.kid = kid;
-          r.fk = call_frame_key(key);
-          p.keys.push_back(std::move(r));
-          if (p.keys.size() > 2)
-            p.keys.erase(p.keys.begin());
-        }
-        wipe(key);
+      // Only a newer kid than any taken in this epoch: an older wrap shown again (by the relay)
+      // would bring back a key, and a fresh window for what was sealed under it.
+      if (call_unwrap_key(p.rx, wrap, m.opt.call, pid, m.opt.pid, kid, key) &&
+          static_cast<std::int64_t>(kid) > p.max_kid) {
+        p.max_kid = kid;
+        impl::receiving r;
+        r.kid = kid;
+        r.fk = call_frame_key(key);
+        r.taken_s = now_s;
+        p.keys.push_back(std::move(r));
         set_changed(app, m.own({"call", "acks", pid}), std::to_string(kid));
       }
+      wipe(key);
     }
-    // Its previous key goes 2 s after the first frame under its next.
-    if (p.keys.size() == 2 && p.keys.back().first_frame_s >= 0.0 &&
-        steady_s() - p.keys.back().first_frame_s > kOldKeyS)
-      p.keys.erase(p.keys.begin());
+    m.expire(p);
   }
-  m.show(now_s);
+  m.show();
 }
 
 bool call_e2ee::seal(cvc::media_frame &f) {
   impl &m = *_impl;
   std::lock_guard<std::mutex> lk(m.mu);
   if (m.stopped || !m.current || f.layer > kCallLayerMax)
-    return false;
+    return false;                     // (a layer refused uses no counter)
   if (m.current->ctr == UINT64_MAX) { // never in practice: the key is spent, so a new one
     m.exhausted = true;
     return false;
@@ -445,6 +529,8 @@ bool call_e2ee::open(cvc::media_frame &f) {
   if (it == m.peers.end() || !it->second.verified)
     return false; // nothing from a member this member has not verified
   impl::peer &p = it->second;
+  if (!p.present && (p.left_s < 0.0 || m.now - p.left_s >= kLeftGraceS))
+    return false; // a member that left: only what was in flight as it went
   std::uint64_t kid = 0, ctr = 0;
   std::size_t hb = 0;
   const std::string_view payload(reinterpret_cast<const char *>(f.payload.data()),
@@ -461,13 +547,15 @@ bool call_e2ee::open(cvc::media_frame &f) {
     ++p.nokey;
     return false;
   }
-  if (!r->window.fresh(ctr) || !call_frame_open(r->fk, m.opt.call, f)) {
+  call_replay_window &window = r->windows[f.stream_id];
+  if (!window.fresh(ctr) || !call_frame_open(r->fk, m.opt.call, f)) {
     ++p.failed;
     return false;
   }
-  r->window.accept(ctr); // only once it authenticated
+  window.accept(ctr); // only once it authenticated
   if (r->first_frame_s < 0.0)
-    r->first_frame_s = steady_s();
+    r->first_frame_s = m.now;
+  p.last_used = r->kid;
   ++p.ok;
   return true;
 }
@@ -481,17 +569,26 @@ void call_e2ee::stop() {
 #ifdef CVC_HAVE_SODIUM
   sodium_memzero(m.eph_sk, sizeof m.eph_sk);
 #endif
-  for (auto &[pid, p] : m.peers) {
-    wipe(p.rx);
-    wipe(p.tx);
-    p.keys.clear(); // their frame keys wipe as they go
-  }
-  if (m.current)
-    wipe(m.current->key);
-  if (m.pending)
-    wipe(m.pending->key);
-  m.current.reset();
+  for (auto &[pid, p] : m.peers)
+    impl::forget(p);
+  m.current.reset(); // their frame keys wipe as they go (the raw keys went in make_key)
   m.pending.reset();
+}
+
+std::size_t call_e2ee::raw_sender_key_bytes() const {
+  std::lock_guard<std::mutex> lk(_impl->mu);
+  std::size_t n = 0;
+  if (_impl->current)
+    n += _impl->current->key.size();
+  if (_impl->pending)
+    n += _impl->pending->key.size();
+  return n;
+}
+
+void call_e2ee::set_counter_for_test(std::uint64_t ctr) {
+  std::lock_guard<std::mutex> lk(_impl->mu);
+  if (_impl->current)
+    _impl->current->ctr = ctr;
 }
 
 std::int64_t call_e2ee::sending_kid() const {

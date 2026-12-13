@@ -43,11 +43,17 @@ constexpr std::size_t kCallSframeHeaderMax =
     17;                                      // the config byte, then KID and CTR at 8 bytes each
 constexpr std::uint32_t kCallLayerMax = 255; // a layer is one byte in the associated data
 
-// The bytes a member's hello signs: "cvc-call-v1", then the call id, the member's pid, its device
-// key and its ephemeral key, each prefixed with its length (4 bytes, big-endian), as
-// x9_signed_message frames its parts.
+// The bytes a member's hello signs: "cvc-call-v1", then the call id, the member's pid, the digest
+// of its call token (call_token_digest), its device key and its ephemeral key, each prefixed with
+// its length (4 bytes, big-endian), as x9_signed_message frames its parts. The digest binds the
+// hello to the token: a receiver hashes the call.token the relay shows at that pid, so another
+// token naming the same device key does not verify. The hello itself stays kCallHelloBytes.
 std::string call_hello_message(const std::string &call, const std::string &pid,
-                               const std::string &device_key, const std::string &ephemeral);
+                               const std::string &token_digest, const std::string &device_key,
+                               const std::string &ephemeral);
+// BLAKE2b-256 (crypto_generichash, no key) of TOKEN's bytes, as the hello signs it; "" without
+// libsodium.
+std::string call_token_digest(const std::string &token);
 
 // The wrap of sender key KEY (kCallKeyBytes) under KID, from member FROM to member TO, sealed with
 // PAIRWISE (FROM's crypto_kx key for TO: its tx): kid (4 bytes, big-endian), a random nonce (24),

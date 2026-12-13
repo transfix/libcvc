@@ -382,8 +382,15 @@ Each member has, for each call:
 
 - When admitted, each member writes `call.hello`: a version byte (1), its device key (32), its
   ephemeral key (32) and an Ed25519 signature (64). That is 129 bytes, as X9's hello is.
-- The signed bytes are `"cvc-call-v1"`, the call id, its own pid, its device key and its ephemeral
-  key, each length-prefixed as `x9_signed_message` does it.
+- The signed bytes are `"cvc-call-v1"`, the call id, its own pid, the BLAKE2b-256 digest of its
+  own `call.token`, its device key and its ephemeral key, each length-prefixed as
+  `x9_signed_message` does it.
+  - The digest binds the hello to the token (decided 2026-12-13). A receiver hashes the
+    `call.token` the relay shows at that pid, so another valid token that names the same device
+    key doesn't verify there.
+  - The hello on the wire stays 129 bytes.
+  - TX.WTF's own check, that an app holds the device key it asks a token for, is a later item
+    (§4.7).
 - A member uses a peer's hello only if:
   - the peer's `call.token` verifies under TX.WTF's key (fetched from TX.WTF by the app, not from
     the relay), with the right `call` and `aud`;
@@ -415,8 +422,16 @@ Each member has, for each call:
     key), or 1 s has passed, then sends under the new key.
   - After a leave, it switches at once: the leaver mustn't read another frame. A member still
     waiting for the key drops a few frames.
-- **Old keys.** A receiver keeps a sender's previous key for 2 s after the first frame under the new
-  one, for frames still in flight.
+- **Old keys** (as decided 2026-12-13). A receiver keeps a sender's older key, for frames still in
+  flight, until a newer one has either opened a frame 2 s ago or been taken 3 s ago, whichever
+  comes first, so a quiet sender's old key goes too.
+  - It never drops the key that last opened a frame to make room.
+  - A member that left is opened for 2 s more, then not, and its state goes.
+- **No going back.** Within one of a sender's ephemeral keys (an epoch), a receiver takes only a
+  kid newer than any it has taken. A wrap shown again by the relay brings no key back, and no
+  fresh replay window for what was sealed under it.
+  - A hello whose ephemeral key the sender has already replaced is refused, so an old epoch's keys
+    and frames don't come back either.
 
 ### 4.4 The frame
 
@@ -499,14 +514,37 @@ settled it:
   connection is a new session with a new ephemeral key and new random sender keys. If the counter
   ever reaches its end, a new key is made.
 - **A peer's new hello** (its next connection, taking over its silent pid) starts a new epoch.
-  Its old keys and replay windows go, and it counts as a join.
+  Its old keys and replay windows go, and it counts as a join. So does a member that comes back
+  present with the hello it had, since it holds none of the keys made while it was away.
+- **Replay windows are per stream.** The 64-frame window is kept per (key, `stream_id`), since
+  `stream_id` is in the associated data.
+- **A member that doesn't verify is checked again at most once a second,** or when what it shows
+  changes, so a bad token doesn't cost a check every frame.
+- **Only a call's link takes a call's token.** A `cvc-call.` token given any other way is refused:
+  through `token`, a `relay:` block, a credential, `env:` or `file:`. So is a `call-` room on a
+  room token's link. Otherwise the link's media would go in the clear.
+- **Ending wipes the keys.** A call link that ends, refused or lost, wipes its keys then, not at
+  `relay-close`. A peer that fails a check has its pair keys wiped.
 - **The known answer.** `call_frame_test` pins one frame to bytes computed apart from libcvc
   (Python's BLAKE2b and the cryptography package's ChaCha20-Poly1305).
 
 ### 4.7 What the relay sees
 
-Who is in which call (each `sub`, as its token says), each member's device key, frame sizes and
-timing, and the clear fields: stream kind, codec, video size. It doesn't see audio, video or keys.
+The relay sees:
+- who is in which call (each `sub`, as its token says) and each member's device key;
+- frame sizes and timing, and the clear fields: stream kind, codec, video size;
+- each member's `voice.talking` and `video.off`, which stay in the clear in the room's tree.
+
+It doesn't see audio, video or keys. What it can still do, as in SFrame:
+- **Forge, with a member's help.** Sender keys are symmetric, so a member who holds another's key
+  can, with the relay, forge frames as that member.
+- **Readmit a removed member for a day.** A member removed by TX.WTF can be readmitted by a
+  misbehaving relay until its token's `exp` is a day past, since members see no revocations.
+- **Show a newcomer's refusal in a long call.** A call longer than 24 h has a newcomer refuse a
+  long-present member's token.
+
+Real revocation, and TX.WTF checking that an app holds the device key it asks a token for, are
+later work.
 
 ### 4.8 Growing into E3
 

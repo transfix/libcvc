@@ -103,5 +103,17 @@ tests:
                            "no error")
                     (catch (ValueError e) "ValueError"))
                "ValueError"))
+    ; A call's token, or a call's room, given as a room token's link: refused, since that link's
+    ; media would go in the clear.
+    (assert (= (try (begin (relay-open (state-get "calls.url")
+                                       (dict "token" (str-concat "cvc-call." (state-get "calls.token"))))
+                           "no error")
+                    (catch (ValueError e) "ValueError"))
+               "ValueError"))
+    (assert (= (try (begin (relay-open (state-get "calls.url")
+                                       (dict "token" "room-token-1" "room" "call-cr2call1"))
+                           "no error")
+                    (catch (ValueError e) "ValueError"))
+               "ValueError"))
     (assert (= (try (begin (relay-open "") "no error") (catch (ValueError e) "ValueError"))
                "ValueError"))

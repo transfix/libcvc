@@ -34,10 +34,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cvc/ariadne/conference/call_e2ee.h>
+#include <cvc/ariadne/conference/call_frame.h>
 #include <cvc/ariadne/conference/room_calls.h>
 #include <cvc/ariadne/conference/room_net.h> // read_participant_device_key
 #include <cvc/ariadne/conference/room_streams.h>
 #include <cvc/core/app.h>
+#include <cvc/net/call_token.h>
 #include <cvc/net/oidc.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h>
@@ -46,10 +49,12 @@
 #include <cvc/state/state_transport_grpc.h>
 #include <cvc/state/state_transport_ws.h>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -188,8 +193,12 @@ struct client {
   bool connect(const std::string &addr, const std::string &token) {
     const std::string bearer = token.empty() ? std::string() : "cvc-call." + token;
     const auto on_media = [this](const cvc::media_frame &f) {
-      std::lock_guard<std::mutex> lk(mu);
-      ++media[f.origin_node_id + "/" + f.stream_id];
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        ++media[f.origin_node_id + "/" + f.stream_id];
+      }
+      if (watch)
+        watch(f);
     };
     const auto on_stream = [s = streams](cvc::relay_stream_frame &&f) {
       s->on_frame(std::move(f));
@@ -228,6 +237,7 @@ struct client {
     n.value(v);
     tp()->pump_all();
   }
+  std::function<void(const cvc::media_frame &)> watch; // each frame from the relay, as it came
   void send_media(const std::string &stream_id) {
     cvc::media_frame f;
     f.origin_node_id = pid;
@@ -562,6 +572,109 @@ int streams_run(const std::string &dir, const std::string &grpc_addr, const std:
 
 } // namespace
 
+// `third`: a third member of CALL's room, joining two others (call_media_arigl.ari's, end-to-end
+// encrypted) and then leaving (it may come first: it waits for them). It is a real member: its own
+// token, hello and keys (call_e2ee), so the two rekey for it as it comes and as it goes, and their
+// safety codes change and change back. While it is there it checks every frame as the relay
+// delivered it: each is SFrame-shaped (a header that parses, a tag after it) and none is the clear
+// media (a JPEG's start). It leaves once it has opened frames from both, and held HOLD_S seconds
+// more.
+int third(const std::string &dir, const std::string &grpc_addr, const std::string &call,
+          double hold_s) {
+  std::string seed;
+  std::ifstream(dir + "/tx.seed") >> seed;
+  minter mint{tx_signer(unhex(seed))};
+  std::stringstream keys_text;
+  keys_text << std::ifstream(dir + "/keys.json").rdbuf();
+  std::string why;
+  const std::optional<cvc::net::call_key_set> keys =
+      cvc::net::parse_call_keys(keys_text.str(), &why);
+  if (!mint.tx || !keys) {
+    std::fprintf(stderr, "calls_e2e third: no keys (%s)\n", why.c_str());
+    return 1;
+  }
+  const std::string room = std::string("call-") + call;
+  client c("n83", /*grpc=*/true, room);
+  std::mutex mu;
+  std::map<std::string, int> raw, opened;
+  int clear = 0, shapeless = 0;
+  std::shared_ptr<rc::call_e2ee> e2ee;
+  c.watch = [&](const cvc::media_frame &f) {
+    std::uint64_t kid = 0, ctr = 0;
+    std::size_t hb = 0;
+    const std::string_view p(reinterpret_cast<const char *>(f.payload.data()), f.payload.size());
+    const bool shaped =
+        rc::call_sframe_parse(p, kid, ctr, hb) && f.payload.size() >= hb + rc::kCallFrameTagBytes;
+    const bool jpeg = f.payload.size() >= 2 && f.payload[0] == 0xFF && f.payload[1] == 0xD8;
+    std::shared_ptr<rc::call_e2ee> e;
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      ++raw[f.origin_node_id];
+      clear += jpeg ? 1 : 0;
+      shapeless += shaped ? 0 : 1;
+      e = e2ee;
+    }
+    cvc::media_frame plain = f;
+    if (e && e->open(plain)) {
+      std::lock_guard<std::mutex> lk(mu);
+      ++opened[f.origin_node_id];
+    }
+  };
+  const std::string token = mint.token(call, "83", c.signer->public_key());
+  if (!c.connect(grpc_addr, token)) {
+    std::fprintf(stderr, "calls_e2e third: could not connect\n");
+    return 1;
+  }
+  rc::call_e2ee::options o;
+  o.call = call;
+  o.room = room;
+  o.pid = "n83";
+  o.base = "third";
+  o.token = token;
+  o.issuer = kIssuer;
+  o.keys = *keys;
+  o.signer = c.signer;
+  {
+    std::unique_ptr<rc::call_e2ee> made = rc::call_e2ee::make(c.app, o, why);
+    if (!made) {
+      std::fprintf(stderr, "calls_e2e third: no e2ee: %s\n", why.c_str());
+      return 1;
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    e2ee = std::move(made);
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto secs = [&] {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  };
+  double both_at = -1.0;
+  while (secs() < 120.0) {
+    c.tp()->pump_all();
+    e2ee->step(secs());
+    {
+      // The two members' pids are the relay's (call_...), not their tokens' names: any two.
+      std::lock_guard<std::mutex> lk(mu);
+      int members = 0;
+      for (const auto &[pid, n] : opened)
+        members += n >= 5 ? 1 : 0;
+      if (both_at < 0.0 && members >= 2)
+        both_at = secs();
+    }
+    if (both_at >= 0.0 && secs() - both_at >= hold_s)
+      break;
+    std::this_thread::sleep_for(50ms);
+  }
+  e2ee->stop();
+  std::lock_guard<std::mutex> lk(mu);
+  for (const auto &[pid, n] : raw)
+    std::printf("calls_e2e third: frames from %s %d (opened %d)\n", pid.c_str(), n, opened[pid]);
+  std::printf("calls_e2e third: clear %d, not SFrame-shaped %d\n", clear, shapeless);
+  const bool ok = both_at >= 0.0 && clear == 0 && shapeless == 0;
+  std::printf("calls_e2e third: %s\n", ok ? "PASSED" : "FAILED");
+  std::fflush(stdout);
+  return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
   const std::string cmd = argc > 1 ? argv[1] : "";
   if (cmd == "keys" && argc == 3)
@@ -587,8 +700,10 @@ int main(int argc, char **argv) {
     return run(argv[2], argv[3], argv[4], argv[5]);
   if (cmd == "streams" && argc == 5)
     return streams_run(argv[2], argv[3], argv[4]);
+  if (cmd == "third" && argc == 6)
+    return third(argv[2], argv[3], argv[4], std::stod(argv[5]));
   std::fprintf(stderr, "usage: arisrv_calls_e2e keys DIR | run DIR GRPC_ADDR WS_ADDR RCON | mint "
                        "DIR SEED_HEX URL CALL SUB [EXP_IN] | device-key SEED_HEX URL | streams DIR "
-                       "GRPC_ADDR WS_ADDR\n");
+                       "GRPC_ADDR WS_ADDR | third DIR GRPC_ADDR CALL HOLD_S\n");
   return 2;
 }

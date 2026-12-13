@@ -69,10 +69,17 @@ cvc::media_frame kat_frame() {
   } while (0)
 
 TEST(CallFrame, TheHelloSignsItsPartsLengthPrefixed) {
-  const std::string m = cf::call_hello_message("c1", "alice_1", "DK", "EPH");
+  const std::string m = cf::call_hello_message("c1", "alice_1", "TD", "DK", "EPH");
   EXPECT_EQ(m, std::string("cvc-call-v1") + std::string("\0\0\0\x02", 4) + "c1" +
-                   std::string("\0\0\0\x07", 4) + "alice_1" + std::string("\0\0\0\x02", 4) + "DK" +
-                   std::string("\0\0\0\x03", 4) + "EPH");
+                   std::string("\0\0\0\x07", 4) + "alice_1" + std::string("\0\0\0\x02", 4) + "TD" +
+                   std::string("\0\0\0\x02", 4) + "DK" + std::string("\0\0\0\x03", 4) + "EPH");
+}
+
+TEST(CallFrame, TheTokenDigestIsBlake2b256) {
+  REQUIRE_SODIUM();
+  // Computed apart from libcvc: Python's hashlib.blake2b(b"abc", digest_size=32).
+  EXPECT_EQ(hex(cf::call_token_digest("abc")),
+            "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319");
 }
 
 TEST(CallFrame, TheSframeHeaderIsRfc9605s) {

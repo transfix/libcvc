@@ -8,6 +8,7 @@
   License version 2.1 as published by the Free Software Foundation.
 */
 
+#include <cstring>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h> // register_action_intrinsics, Runtime::MountEvent
 #include <cvc/ariadne/conference/relay_links.h>
@@ -253,6 +254,15 @@ se::value_t open_link(link_table &t, const std::string &scope, std::span<const s
       e2ee.issuer = issuer;
       e2ee.keys = *set;
     } else {
+      // A call's token, or a call's room, only as a call's link (call:), so its media is end-to-end
+      // encrypted: never as a room token's link, which would send it in the clear.
+      if (room_token.compare(0, std::strlen(cvc::kCallBearerPrefix), cvc::kCallBearerPrefix) == 0)
+        throw se::dsl_error("ValueError", "relay-open: a call's token goes in `call`, with "
+                                          "call_keys and call_issuer, not in `token`");
+      if (room.compare(0, std::strlen(cvc::kCallRoomPrefix), cvc::kCallRoomPrefix) == 0)
+        throw se::dsl_error("ValueError", "relay-open: " + room +
+                                              " is a call's room: open it with `call`, call_keys "
+                                              "and call_issuer");
       j.token = room_token;
       if (!room.empty())
         j.room = room;
