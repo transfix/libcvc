@@ -938,12 +938,6 @@ struct ConferenceSession {
   // The pose lane's samples (room_lane_session decodes and acknowledges them as they arrive), for
   // the frame to apply the same way.
   std::vector<std::pair<std::uint64_t, std::vector<cvc::ariadne::pose_sample>>> lane_pose_samples_;
-  bool in_pump_ = false; // pump() is running (the audio tick leaves the frame its own work)
-#ifdef __EMSCRIPTEN__
-  // In a browser, the worklets' clock (cvc/media/web_audio.h): audio_tick() runs on each 20 ms
-  // block, between frames, and at full rate in a hidden tab, which draws no frames.
-  std::unique_ptr<cvc::media::web_audio::audio_clock> audio_clock_;
-#endif
   std::vector<std::string> cam_devices_, mic_devices_; // cached device names (index = device index)
   bool devices_enumerated_ = false;                    // devices listed yet (deferred past startup)
 
@@ -1248,8 +1242,8 @@ struct ConferenceSession {
 #ifdef __EMSCRIPTEN__
     // Load the AudioWorklets now (asynchronous), so they are in by the time the document opens
     // the mic and the first peer is heard; until then, and where they cannot load, SDL plays.
+    // Its audio steps between frames on the page's one clock (page_audio_clock), as each link's do.
     cvc::media::web_audio::prepare();
-    audio_clock_ = std::make_unique<cvc::media::web_audio::audio_clock>([this] { audio_tick(); });
 #endif
     active = true;
     return true;
@@ -1690,22 +1684,9 @@ struct ConferenceSession {
   void pump() {
     if (!tp_ || !driver_)
       return;
-    in_pump_ = true;
-    struct pumping { // in_pump_ goes false however advance() returns
-      bool &on;
-      ~pumping() { on = false; }
-    } guard{in_pump_};
+    // The page's audio clock waits out the pump (a snapshot's frames pump outside rt.step).
+    const cvc::ariadne::conference::media_output::frame_scope frame(out_.get());
     driver_->advance(); // measured wall delta; fires kOrderPumpAll .. kOrderActivity in order
-  }
-
-  // A browser's audio step, on the worklets' clock (audio_clock_): send what the mic has, and
-  // hand peers' audio that has come to their jitter buffers, so neither waits for a frame
-  // (room_media_client::audio_tick). The frame does the same each frame, and whichever runs first
-  // takes a chunk.
-  void audio_tick() {
-    if (!active || in_pump_ || !app_ || !tp_ || !media_)
-      return;
-    media_->audio_tick();
   }
 
   // Register the per-frame steps as ordered observers on the driver, once, in setup(). They fire
@@ -1854,12 +1835,10 @@ struct ConferenceSession {
   }
 
   void stop() {
-#ifdef __EMSCRIPTEN__
-    audio_clock_.reset(); // no audio tick into what goes below
-#endif
     room_view_.reset(); // remove the room's nodes while the SceneGraph is still alive
     // Close the peers' camera streams before the transport and shard go, and join the mic's
-    // sender, which sends through the lane and the transport: nothing more is sent.
+    // sender, which sends through the lane and the transport: nothing more is sent. Its step
+    // leaves the page's clock here, before anything below goes.
     if (media_)
       media_->stop();
     if (out_)
@@ -2056,6 +2035,18 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
   cvc::gl::SdlGamepad pad; // the first gamepad plugged in: the room's controls and the Controls
                            // window read it (declared first: it outlives the session)
   install_audio_output(app); // before the conference and the document's links play through it
+#ifdef __EMSCRIPTEN__
+  // The page's one audio clock (ARIADNE_CALLS.md §3.2 CR2c): on every worklet message, between
+  // frames and in a hidden tab, which draws almost none, it steps the conference's audio and each
+  // relay link's (media_output::tick), so a hidden page's mic and its peers' voices go on. Outside
+  // the frames: rt.step below and the conference's pump are frame_scopes. Made by the frame loop
+  // once a client's audio is on the output, so a page with no media starts no audio.
+  const auto page_audio = cvc::ariadne::conference::media_output::for_app(app);
+#if CVC_ENABLE_WS || CVC_ENABLE_GRPC
+  // Only where a page has relays: their audio is all the clock steps (and web_audio.h is in).
+  std::unique_ptr<cvc::media::web_audio::audio_clock> page_audio_clock;
+#endif
+#endif
   ConferenceSession conf;
   // A conference-setup failure must not take down the runtime — fall back to running the document
   // locally (no relay) and say why, rather than letting the exception abort main.
@@ -2350,7 +2341,15 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
       // Browser: one frame, then yield to the event loop (Asyncify) until the next animation
       // frame (arigl_wait_frame): the display paces the loop. FrameYield::App above keeps VTK from
       // yielding twice.
-      rt.step(1.0 / fps);
+      {
+        const cvc::ariadne::conference::media_output::frame_scope frame(page_audio.get());
+        rt.step(1.0 / fps);
+      }
+#if CVC_ENABLE_WS || CVC_ENABLE_GRPC
+      if (!page_audio_clock && page_audio->ticks() > 0)
+        page_audio_clock = std::make_unique<cvc::media::web_audio::audio_clock>(
+            [page_audio] { page_audio->tick(); });
+#endif
       tell_page_ui(page_ui, app, sg.getStatePrefix());
       print_warnings(rt.take_warnings());
       switch_document();

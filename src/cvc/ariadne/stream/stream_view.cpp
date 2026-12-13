@@ -11,6 +11,7 @@
 // stream_view's GL-free frame pull and the terminal widget — see
 // inc/cvc/ariadne/stream/stream_view.h.
 
+#include <chrono>
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/stream/frame.h>
 #include <cvc/ariadne/stream/stream_channel.h>
@@ -26,6 +27,12 @@
 namespace cvc {
 namespace ariadne {
 namespace stream {
+
+namespace {
+double steady_s() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+} // namespace
 
 bool next_frame_image(subscription &sub, std::int64_t &last_seq, cvc::image &out) {
   const frame_ptr f = sub.latest(); // non-destructive, lock-free (an atomic load)
@@ -100,18 +107,32 @@ bool stream_view_puller::pull(const std::string &key, const std::string &token, 
     s.bound = s.sub ? ch : nullptr;
     s.token = token;
     s.last_seq = -1;
+    s.frame_s = -1.0;
   }
   if (!s.sub)
     return false;
 
   const auto dec = decoders_.find(s.bound->format().codec);
-  if (dec == decoders_.end())
-    return next_frame_image(*s.sub, s.last_seq, out);
+  if (dec == decoders_.end()) {
+    const std::int64_t seen = s.last_seq;
+    const bool got = next_frame_image(*s.sub, s.last_seq, out);
+    if (s.last_seq != seen)
+      s.frame_s = steady_s();
+    return got;
+  }
   const frame_ptr f = s.sub->latest();
   if (!f || f->seq == s.last_seq)
     return false;
   s.last_seq = f->seq; // a frame that fails to decode is not retried every frame either
+  s.frame_s = steady_s();
   return dec->second(f->data, f->size, out);
+}
+
+double stream_view_puller::since_frame_s(const std::string &key) const {
+  const auto it = slots_.find(key);
+  if (it == slots_.end() || it->second.frame_s < 0.0)
+    return -1.0;
+  return steady_s() - it->second.frame_s;
 }
 
 } // namespace stream

@@ -334,9 +334,33 @@ The verbs, the rules and the state below were settled on 2026-12-12, before CR2b
 - **The room verbs on a `relay:` or run-time link (#1655):** `room-join`, `room-leave`,
   `room-roster`, `room-bridged-rev` and the `chat-*` verbs, with ROOM the link's room. On a call
   link, `room-join` does nothing, since the relay joined the member.
-- **The browser.** arigl-web's capture (getUserMedia and its AudioWorklets) feeds the link's
-  publisher, not a process-wide one. The device is the browser's default, as now. libopus has no
-  wasm-mt build, so this is the single-threaded page.
+- **The browser** (CR2c, decided 2026-12-12). arigl-web's capture (getUserMedia and its
+  AudioWorklets) feeds the link's publisher, not a process-wide one: each capture verb with
+  `link: H` publishes on H. The device is the browser's default, as now. libopus has no `-pthread`
+  wasm build, so the wasm-mt page has no WebSocket transport and no links: this is the
+  single-threaded page.
+  - **One page-wide clock.** `media_output` keeps a list of audio steps. Every client whose audio
+    runs on the page's thread (`audio_threads` false) puts its `audio_tick` there while it runs,
+    and takes it off in `stop()`. arigl owns the page's one `web_audio::audio_clock`, which runs
+    them all (`media_output::tick`) on every worklet message, so a link's mic and its members'
+    voices go on between frames and in a hidden tab, as the conference's did. The conference's own
+    clock is gone; its client is on the same list. The host marks its frame (`frame_scope`, around
+    `rt.step` and the conference's pump), and no step runs inside it, since JSPI can re-enter
+    mid-frame.
+  - **A hidden tab's camera stops**, as the conference's does: the browser runs no camera frames
+    there. That is accepted, and no `video.off` is written for it. A `stream_view` with `link:` and
+    `peer:` shows the member's last frame dimmed, marked "paused", once none has come for 2 s.
+  - **A mic or camera stream with no room for another subscriber is refused.** Each link and the
+    conference it is sent on is one subscriber, so the stream needs `expected_subscribers` for
+    them all, and a mic `subscriber_depth` 8. `stream-capture-audio` or `stream-capture-camera`
+    with `link: H` then answers `ok: #f` with the reason, and the client logs it once.
+  - **Tests:** `arigl_web_links.mjs` in the arigl-web CI job. Two pages, each a `relay:` document,
+    send Chrome's fake mic and camera with `link: "relay"` through stock arisrv over WS. Each gets
+    the other's camera, and the voice is heard at least 90% of the time with both tabs visible,
+    the sender's hidden, or the receiver's.
+  - **For later:** call-token links in the browser. The page's device key is random and kept in
+    its localStorage, so a test reads `(relay-device-key URL)` from the page and then mints the
+    token. `relay:` links take the same media path.
 - **One output.** The voice mixer mixes every link's peers to the one output device. A call and the
   general conference can both be open: arigl's conference mode registers `relay-open` too. Muting
   the conference while a call is live is the call components' job (§5), not libcvc's.

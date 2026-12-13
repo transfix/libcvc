@@ -431,6 +431,111 @@ TEST(RoomMediaClient, ALinksMembersHaveVolumeAndMuteUnderItsState) {
   EXPECT_EQ(peak, 0.0f); // muted here
 }
 
+// The page's one clock (media_output::tick, ARIADNE_CALLS.md §3.2 CR2c): every client stepped
+// off the frame registers on its output, so two links and the conference hear their peers between
+// frames, and a link that stops is stepped no more.
+TEST(MediaOutput, OneClockStepsTheConferenceAndEveryLink) {
+  cvc::app app;
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  EXPECT_EQ(out->ticks(), 0u);
+  cf::room_media_client conference(app, out, opts("alice"));
+  auto rl1 =
+      std::make_unique<cf::room_media_client>(app, out, link_opts("alice", "doc.relays.rl1"));
+  cf::room_media_client rl2(app, out, link_opts("alice", "doc.relays.rl2"));
+  EXPECT_EQ(out->ticks(), 3u);
+  conference.set_clock(1.0, 10.0);
+  rl1->set_clock(1.0, 10.0);
+  rl2.set_clock(1.0, 10.0);
+  conference.on_frame(peer_mic("bob", 0.25f, 1.0, 1));
+  rl1->on_frame(peer_mic("carol", 0.25f, 1.0, 1));
+  rl2.on_frame(peer_mic("dave", 0.25f, 1.0, 1));
+  out->tick(); // no frame ran: the clock alone takes each one's voices into the mix
+  EXPECT_GT(out->mixer().buffered_s("bob"), 0.0);
+  EXPECT_GT(out->mixer().buffered_s("doc.relays.rl1/carol"), 0.0);
+  EXPECT_GT(out->mixer().buffered_s("doc.relays.rl2/dave"), 0.0);
+  rl1->stop();
+  EXPECT_EQ(out->ticks(), 2u);
+  rl1.reset();
+  rl2.on_frame(peer_mic("dave", 0.25f, 1.02, 2));
+  const double before = out->mixer().buffered_s("doc.relays.rl2/dave");
+  out->tick(); // the rest go on
+  EXPECT_GT(out->mixer().buffered_s("doc.relays.rl2/dave"), before);
+}
+
+TEST(MediaOutput, NoStepRunsInsideTheHostsFrame) {
+  cvc::app app;
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  cf::room_media_client c(app, out, opts("alice"));
+  c.set_clock(1.0, 10.0);
+  c.on_frame(peer_mic("bob", 0.25f, 1.0, 1));
+  out->set_in_frame(true); // a re-entry mid-frame (a page's JSPI await)
+  out->tick();
+  EXPECT_EQ(out->mixer().buffered_s("bob"), 0.0);
+  out->set_in_frame(false);
+  out->tick();
+  EXPECT_GT(out->mixer().buffered_s("bob"), 0.0);
+}
+
+TEST(MediaOutput, AClientWithItsOwnAudioThreadsIsNotOnTheClock) {
+  cvc::app app;
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  cf::room_media_client c(app, out, opts("alice", /*threads=*/true));
+  EXPECT_EQ(out->ticks(), 0u);
+}
+
+// A stream opened for fewer subscribers than it is sent on: the publish that finds it full is
+// refused with the reason, and nothing is sent; one more expected_subscribers takes it.
+TEST(RoomMediaClient, AStreamThatTakesNoMoreSubscribersIsRefused) {
+  cvc::app app;
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  auto mic = open_mic(app); // expected_subscribers 2
+  ASSERT_TRUE(mic);
+  const std::string token = mic->token();
+  link l1, l2, l3;
+  cf::room_media_client a(app, out, link_opts("alice", "doc.relays.rl1"));
+  cf::room_media_client b(app, out, link_opts("alice", "doc.relays.rl2"));
+  cf::room_media_client c(app, out, link_opts("alice", "doc.relays.rl3"));
+  a.attach(l1.fn());
+  b.attach(l2.fn());
+  c.attach(l3.fn());
+  std::string why;
+  EXPECT_TRUE(a.publish("mic", token, &why));
+  EXPECT_TRUE(b.publish("mic", token, &why));
+  EXPECT_FALSE(c.publish("mic", token, &why));
+  EXPECT_NE(why.find("takes no more subscribers"), std::string::npos) << why;
+  EXPECT_NE(why.find("expected_subscribers"), std::string::npos) << why;
+  EXPECT_EQ(get(app, "doc.relays.rl3.publish.mic"), "");
+  for (auto *m : {&a, &b, &c})
+    m->set_clock(1.0, 10.0);
+  put_chunk(*mic, 0.25f, 0.0);
+  out->tick();
+  EXPECT_FALSE(l1.take().empty());
+  EXPECT_FALSE(l2.take().empty());
+  EXPECT_TRUE(l3.take().empty());
+  EXPECT_TRUE(c.publish("camera", "streams.nothing.0")); // not open yet: bound when it opens
+}
+
+// A link that leaves gives its slot back, so one opened again on the same capture is taken.
+TEST(RoomMediaClient, ALinkThatStopsGivesItsSubscriberSlotBack) {
+  cvc::app app;
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  auto mic = open_mic(app); // expected_subscribers 2
+  ASSERT_TRUE(mic);
+  const std::string token = mic->token();
+  cf::room_media_client a(app, out, link_opts("alice", "doc.relays.rl1"));
+  EXPECT_TRUE(a.publish("mic", token));
+  for (int i = 2; i < 6; ++i) { // each link leaves before the next opens
+    cf::room_media_client b(app, out, link_opts("alice", "doc.relays.rl" + std::to_string(i)));
+    std::string why;
+    EXPECT_TRUE(b.publish("mic", token, &why)) << i << ": " << why;
+  }
+  cf::room_media_client c(app, out, link_opts("alice", "doc.relays.rl9"));
+  EXPECT_TRUE(c.publish("mic", token));
+  EXPECT_TRUE(a.publish("mic", "")); // stops sending: its slot is back too
+  cf::room_media_client d(app, out, link_opts("alice", "doc.relays.rl10"));
+  EXPECT_TRUE(d.publish("mic", token));
+}
+
 TEST(MediaOutput, AnAppHasOneUnlessItsHostInstalledAnother) {
   cvc::app app;
   const std::shared_ptr<cf::media_output> made = cf::media_output::for_app(app);

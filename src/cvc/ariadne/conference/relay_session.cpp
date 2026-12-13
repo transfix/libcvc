@@ -1142,7 +1142,7 @@ std::shared_ptr<room_media_client> relay_session::media(const std::string &base)
   o.room = s.join.room;
   o.pid = s.pid;
 #ifdef __EMSCRIPTEN__
-  o.audio_threads = false; // the page's one thread: its frames step the media
+  o.audio_threads = false; // the page's one thread: its frames and the page's clock step it
 #endif
   o.log_prefix = "relay";
   o.link = true;

@@ -43,8 +43,10 @@ on_tick: |
   (if (and (= (state-get "t.phase") "join") (= (state-get "relay.status") "joined")
            (= (state-get "includes.sharer.relay.status") "joined"))
       (begin
+        ; A link's sender holds 8 chunks: subscriber_depth 8, or the capture is refused (CR2c).
         (set mic (stream-open (dict "id" "mic" "codec" "f32" "rate" 48000 "ch" 1
-                                    "frames_per_chunk" 1024 "expected_subscribers" 2)))
+                                    "frames_per_chunk" 1024 "subscriber_depth" 8
+                                    "expected_subscribers" 2)))
         (set r (stream-capture-audio (get-attr mic "token")
                  (dict "rate" 48000 "ch" 1 "frames" 1024 "tone" (dict "hz" 440) "link" "relay")))
         (if (not (get-attr r "ok"))

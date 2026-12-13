@@ -38,10 +38,13 @@
 // and stop() before the transport whose reader calls on_frame() goes; on_frame() is safe until
 // the client is destroyed.
 
+#include <cstdint>
 #include <cvc/media/media_frame.h>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cvc {
@@ -80,6 +83,39 @@ public:
   double queued_s() const;
   void close();
 
+  // ── the audio's own clock (a browser page; ARIADNE_CALLS.md §3.2) ──
+  // Where a client's audio runs on the page's thread (options::audio_threads false), it registers
+  // its audio step here, and the host's one clock (arigl's web_audio::audio_clock, on every
+  // worklet message) runs them all with tick(), between frames and in a hidden tab, which draws
+  // almost none. On the clock's thread, a tick removed is never run after remove_tick returns.
+  using tick_fn = std::function<void()>;
+  std::uint64_t add_tick(tick_fn fn);
+  void remove_tick(std::uint64_t id);
+  // Every registered step, unless the host is inside its frame (set_in_frame): the frame runs the
+  // clients' own steps, and a tick there (a page's JSPI re-entry) would interleave with them.
+  void tick();
+  void set_in_frame(bool in) { _in_frame = in; }
+  bool in_frame() const { return _in_frame; }
+  std::size_t ticks() const;
+  // The host's frame as a scope: in_frame() until it ends, nested ones included.
+  class frame_scope {
+  public:
+    explicit frame_scope(media_output *o) : _o(o), _was(o && o->in_frame()) {
+      if (_o)
+        _o->set_in_frame(true);
+    }
+    ~frame_scope() {
+      if (_o)
+        _o->set_in_frame(_was);
+    }
+    frame_scope(const frame_scope &) = delete;
+    frame_scope &operator=(const frame_scope &) = delete;
+
+  private:
+    media_output *_o;
+    bool _was;
+  };
+
   // The app's one output, which every client of the app plays through: what the host installed
   // (arigl opens its device on it), or, the first time one is asked for, one with no device (ari
   // in a terminal: voices are taken in and never played).
@@ -92,6 +128,10 @@ private:
   device _device;
   bool _open = false;
   double _period_s = 0.0;
+  mutable std::mutex _tick_mu;
+  std::vector<std::pair<std::uint64_t, tick_fn>> _ticks;
+  std::uint64_t _next_tick = 1;
+  bool _in_frame = false;
 };
 
 class room_media_client {
@@ -129,8 +169,11 @@ public:
 
   // ── what this participant sends ──
   // Send the local stream TOKEN as KIND ("camera" or "mic"); "" sends none. A token that changes
-  // (the document opened the stream again) is bound afresh. Any thread (a document's verb).
-  void publish(const std::string &kind, const std::string &token);
+  // (the document opened the stream again) is bound afresh, at once where the stream is open.
+  // False, with WHY, when the stream takes no more subscribers (it was opened with too few
+  // expected_subscribers for every link and conference it is sent on): then nothing is sent.
+  // Any thread (a document's verb).
+  bool publish(const std::string &kind, const std::string &token, std::string *why = nullptr);
   // The camera turned off by its user: none of its frames are sent, and the room is told.
   void set_camera_off(bool off);
   // The mic turned off: none of its chunks are sent.

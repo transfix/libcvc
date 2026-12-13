@@ -284,13 +284,15 @@ void register_media_intrinsics(cvc::app &app) {
                 std::move(source), static_cast<int>(w), static_cast<int>(h),
                 static_cast<int>(quality));
 
+          // Sent on the link first: a stream that takes no more subscribers is refused before it
+          // starts.
+          if (media && !media->publish("camera", token, &why))
+            return err("stream-capture-camera: link " + link + ": " + why);
           // Attach + start the producer thread on this (owner) thread. start_producer replaces any
           // existing producer (old stopped+joined first) and is a no-op if the source is unsized or
           // its frame_bytes exceed the stream's slab (a w/h mismatch with the open) — a bad source
           // then simply produces nothing rather than corrupting the pool.
           s->start_producer(std::move(source), used_hz);
-          if (media)
-            media->publish("camera", token);
           return se::make_dict({{"ok", se::value_t(true)},
                                 {"token", se::value_t(token)},
                                 {"synthetic", se::value_t(is_synth)},
@@ -377,9 +379,10 @@ void register_media_intrinsics(cvc::app &app) {
           // Mute gate (stream-set-muted): blank the f32 chunks while muted = silence.
           source = std::make_unique<sx::muted_source>(std::move(source), s->mute_flag());
           const double hz = static_cast<double>(rate) / static_cast<double>(frames);
+          // Sent on the link first, as the camera is.
+          if (media && !media->publish("mic", token, &why))
+            return err("stream-capture-audio: link " + link + ": " + why);
           s->start_producer(std::move(source), hz);
-          if (media)
-            media->publish("mic", token);
           return se::make_dict({{"ok", se::value_t(true)},
                                 {"token", se::value_t(token)},
                                 {"link", se::value_t(link)},

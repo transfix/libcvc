@@ -10853,6 +10853,18 @@ it, by naming the link (ARIADNE_CALLS.md §3.2). H is a handle its `relay-open` 
   conference can both be open: in arigl's conference mode a document has `relay-open` too, and once
   a link is open the conference sends only its own participant and takes only its room, as each
   link does. Muting the conference during a call is the call components' job.
+- **A stream has room for each link it is sent on.** Each link a capture is sent on, and arigl's
+  conference, is one subscriber of its stream. Open it with `expected_subscribers` for them all,
+  and a mic with `subscriber_depth` 8. Otherwise the capture verb with `link: H` answers
+  `ok: #f`, and why, and nothing is sent on H.
+- **In a browser page** (arigl-web, single-threaded):
+  - the mic and camera are the browser's default devices;
+  - one clock on the page's audio steps the conference's audio and every link's, so the voices go
+    on with the tab hidden;
+  - the camera pauses while the tab is hidden, since the browser runs no camera frames there. A
+    `stream_view` with `link:` and `peer:` shows that member's last frame dimmed, marked "paused",
+    once none has come for 2 s;
+  - the threaded page (wasm-mt) has no relay links.
 - **Not on links yet:** the fast lane (a link's media rides its connection) and the room's
   distance fade (a link's members play at their volume).
 
