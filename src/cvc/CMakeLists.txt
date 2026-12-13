@@ -3866,6 +3866,13 @@ else()
     target_compile_features(relay_stream_e2ee_test PRIVATE cxx_std_20)
     target_link_options(relay_stream_e2ee_test PRIVATE -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
       -sSTACK_SIZE=4mb -sFETCH=1)
+    # A call's frames (ARIADNE_CALLS.md §4, CR3) as a page seals and opens them: the known answers
+    # (computed apart from libcvc) and a sender key's wrap, through the page's libsodium.
+    add_executable(call_frame_test tests/call_frame_test.cpp)
+    target_link_libraries(call_frame_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+    target_compile_features(call_frame_test PRIVATE cxx_std_20)
+    target_link_options(call_frame_test PRIVATE -sEXIT_RUNTIME=1 -sALLOW_MEMORY_GROWTH=1
+      -sSTACK_SIZE=4mb -sFETCH=1)
   endif()
 endif()
 

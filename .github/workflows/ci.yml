@@ -709,7 +709,7 @@ jobs:
              && git cat-file -e "${base}^{commit}" 2>/dev/null; then
             if ! git diff --name-only "$base" HEAD -- src/ariadne_wasm \
                    src/cvc/tests/ariadne_wasm_browser_test.cpp                    src/cvc/tests/ariadne_saved_settings_web_test.cpp \
-                   src/cvc/tests/relay_stream_e2ee_test.cpp \
+                   src/cvc/tests/relay_stream_e2ee_test.cpp src/cvc/tests/call_frame_test.cpp \
                    src/cvc/ariadne inc/cvc/ariadne src/cvc/state inc/cvc/state \
                    CMakeLists.txt src/cvc/CMakeLists.txt CMake cvcpkg/recipes/libcvc \
                    .github/workflows/ci.yml | grep -q .; then
@@ -774,7 +774,7 @@ jobs:
             || { echo "::error::the wasm configure did not find libsodium"; exit 1; }
           grep -q "cvc::state: device keys ENABLED" configure.log \
             || { echo "::error::the wasm configure did not find OpenSSL (no device keys)"; exit 1; }
-          cmake --build build-wasm --target ariadne_wasm_browser_test             ariadne_saved_settings_web_test relay_stream_e2ee_test -j"$(nproc)"
+          cmake --build build-wasm --target ariadne_wasm_browser_test             ariadne_saved_settings_web_test relay_stream_e2ee_test call_frame_test -j"$(nproc)"
 
       - name: Run the guests on the browser backend under node
         if: steps.paths.outputs.run == 'true'
@@ -794,6 +794,21 @@ jobs:
           echo "$out"
           if grep -q "SKIPPED" <<<"$out"; then
             echo "::error::relay_stream_e2ee_test skipped in the wasm build"
+            exit 1
+          fi
+
+      # ARIADNE_CALLS.md §4 (CR3): a call's frames, as a page seals and opens them. The known
+      # answers (computed apart from libcvc) and a sender key's wrap, through the page's libsodium,
+      # from the first release that carries a call's end-to-end encryption. It must run, not skip.
+      - name: A call's end-to-end encrypted frames, as a page makes them (under node)
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          node=$(ls "$CVC_EMSDK_DIR"/node/*/bin/node | head -1)
+          out=$("$node" build-wasm/bin/call_frame_test.js --gtest_color=no) \
+            || { echo "$out"; exit 1; }
+          echo "$out"
+          if grep -q "SKIPPED" <<<"$out"; then
+            echo "::error::call_frame_test skipped in the wasm build"
             exit 1
           fi
 
