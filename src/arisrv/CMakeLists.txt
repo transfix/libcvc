@@ -708,6 +708,14 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
                      --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arisrv_calls_e2e>
                      ${_calls_ari})
     set_tests_properties(arisrv_calls PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+    # ci/full twin only, not for merge: arisrv_calls again, 15 times, under the suite's load.
+    foreach(_rep RANGE 1 15)
+      add_test(NAME arisrv_calls_rep${_rep}
+               COMMAND "${Python3_EXECUTABLE}" "${_srv_tests}/calls_e2e.py"
+                       --relay $<TARGET_FILE:arisrv> --client $<TARGET_FILE:arisrv_calls_e2e>
+                       ${_calls_ari})
+      set_tests_properties(arisrv_calls_rep${_rep} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+    endforeach()
     # Under arisrvx a call room's byte streams are not the program's: tests/call_stream_hooks.py
     # refuses every stream but one tag, and its hooks hear the main room's streams and never the
     # one between two members of a call.
