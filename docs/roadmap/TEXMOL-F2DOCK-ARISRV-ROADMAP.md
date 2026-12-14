@@ -101,8 +101,9 @@ scheduler in slices with progress for the UI, interactive on one thread (§1 ite
   point. Not kept: TexMol's byte counter of the spheres over a grid point, which wraps at 256.
   `mol.skin`, `mol.populate`, `cvc mol-skin`, `cvc mol-populate`, pycvc's `skin_points` and
   `populate_skin` (and their jobs), and `mol_skin` and `mol_populate` panels.
-- **T4, the docking inputs and results** (2026-12-13, in review): `cvc::mol`'s docking values and
-  their files, so a run F2Dock made loads into arimol and a service can drive one from Python.
+- **T4, the docking inputs and results** (2026-12-13, in review, #1882): `cvc::mol`'s docking
+  values and their files, so a run F2Dock made loads into arimol and a service can drive one from
+  Python.
   `inc/cvc/mol/dock.h`: `dock_params`, F2DockClient's 23 run parameters with a `cvc::param_table`
   (so the CLI flags, the DSL dict, pycvc's keywords, the Markdown and the `mol_dock` panel are all
   generated), and its four complex types' presets, which are the legacy client's own numbers;
@@ -885,7 +886,7 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 | T1 Surfaces | L | Blurmaps with Summation, DPG and SphericalPatchIntersections: densities, molecular surfaces, SAS, skin regions, F2D generation; `mol.surface` / `mol.blur` kinds | M0, VolumeRover P0a–P0b |
 | T2 SES and pockets | M | HLevelSet; Pocket rebuilt on `cvc::sdf` and `cvc::iso`; `mol.hls` / `mol.pockets` | T1 |
 | T3 Docking analysis | M | InterfaceStats, MolecularCharacteristics, and the `cvc::mol` filters (clash, pseudo-Gsol, LJ, residue contacts) shared with F2Dock, with an A/B against `libf2dock`'s copies | M0, the D13 rulings |
-| T4 Docking inputs and results | S | **Built (2026-12-13, in review):** F2DockClient's Qt-free parameter structs, `.inp` writer and `.out` parser as `cvc::mol`'s `dock_params` / `dock_results` with their codecs, intrinsics, CLI, pycvc and the `mol/dock_results` component, so legacy jobs load into arimol and a Python service can drive a run | M0 |
+| T4 Docking inputs and results | S | **Built (2026-12-13, in review, #1882):** F2DockClient's Qt-free parameter structs, `.inp` writer and `.out` parser as `cvc::mol`'s `dock_params` / `dock_results` with their codecs, intrinsics, CLI, pycvc and the `mol/dock_results` component, so legacy jobs load into arimol and a Python service can drive a run | M0 |
 | T5 Tunnels and secondary structure | M | PocketTunnel and SecondaryStructures on the cocone core (both cores, their tests and legacy A/Bs built); T5b: their CLI, pycvc, DSL, mesh_lab requests and components (built) | VolumeRover P1 (SecondaryStructures' licence settled 2026-11-21: LGPL-2.1) |
 | T6 Small pieces | S | Curvatures, ColorSurfaceByFunction, the DX volume reader | T1 |
 | F0 F2Dock fixes | S–M | §3.2 F0, in transfix/F2Dock | — |
