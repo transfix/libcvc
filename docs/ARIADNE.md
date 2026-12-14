@@ -8686,6 +8686,12 @@ processes.max    the most such processes at once (16); past it, a document is re
   says why. Two are not read there yet, and say so: a model's animation clips (the node is drawn,
   and a clip track on it does not play) and a heightfield's DEM `file:` (the node is not drawn).
   (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6a.)
+- **Its procedural nodes** (SH17d-6b). What the shell computes for a scene's procedural nodes has
+  caps: a `forest_trees`' 500 trees of at most 5 levels and 4 branches, a `nav_swarm`'s 5000
+  agents on a grid of at most 256, a `generated_world`'s 5000 trees, 2000 rocks, 1000 buildings and
+  7 generations, a `cloud_sky`'s 8 variants and 32 layers, an `entity_layer`'s 256, a `ribbon`'s
+  million points, an SDF's 256 a side, and 1024 bodies a scene. A node past one, as written, is not
+  built and says why; a live key past one is read at it. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6b.)
 - **Moving one out** (SH17f). A document from a file or the network that runs in the shell's
   process (it opened while `own` was off) moves to a process of its own while it runs: from its
   menu's *Move to its own process*, and by itself when `own` is turned on. Its programs move as

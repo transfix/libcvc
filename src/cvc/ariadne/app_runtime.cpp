@@ -20,6 +20,7 @@
 #include <cvc/ariadne/principal.h> // (data-open, data-load): a sandboxed caller's principal
 #include <cvc/ariadne/requires.h> // requires:, free_heads (what a document needs from its host)
 #include <cvc/ariadne/sandbox.h>  // (data-open, data-load): what a sandboxed caller may read
+#include <cvc/ariadne/scene_caps.h>
 #include <cvc/ariadne/scene_geometry.h> // SH17d-6 a mount's scene parsed in its process
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
 #include <cvc/ariadne/uri.h>           // register_cvc_uri_handler
@@ -2353,13 +2354,17 @@ void AppRuntime::sync_mount_scenes() {
       std::vector<std::string> warns;
       Scene realized = mount_world_scene(*m.scene, &warns);
       // SH17d-6 an application that runs in a process of its own has the files its nodes name
-      // parsed there (stamp_scene_process), its scene's and its scenes:' alike.
+      // parsed there (stamp_scene_process), its scene's and its scenes:' alike. SH17d-6b and its
+      // procedural nodes past their caps are refused by name, not built (refuse_scene_past_caps).
       const std::vector<Scene> *scenes = &m.scene->scenes;
       if (rt_.sandbox_decodes(m.scope)) {
         stamp_scene_process(realized, m.scope);
+        refuse_scene_past_caps(realized, &warns);
         rm.scenes = m.scene->scenes;
-        for (Scene &s : rm.scenes)
+        for (Scene &s : rm.scenes) {
           stamp_scene_process(s, m.scope);
+          refuse_scene_past_caps(s, &warns);
+        }
         scenes = &rm.scenes;
       }
       rm.realized = std::make_shared<const Scene>(std::move(realized));

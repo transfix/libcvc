@@ -157,6 +157,11 @@ struct swarm_spec {
   // The navigator on a thread of its own where there are threads (natively, a browser built with
   // them); false: on the frame's thread, as a browser without threads steps it. Not a prop.
   bool worker = true;
+  // The most agents its agents key may ask for, and (when more than 0) the most cells a private
+  // belief may hold, agents x grid x grid: its realizer's caps (SH17d-6b scene_cap, for an
+  // application in a process of its own). Not props.
+  int max_agents = 100000;
+  double max_private_cells = 0.0;
 
   // A node's props: agents, grid, belief, fog, seed, spawn, targets, reach, separate,
   // sep_radius, sep_gain, plant, policy, sense_every, noun, groups, vehicles (each {start: [x, y],

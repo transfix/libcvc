@@ -903,11 +903,12 @@ bool posted(cvc::app &app, const std::string &part) {
 
 // SH17d-6 a scene adapter that draws mounts by reading the mesh each node's source: names, as
 // cvcGL's does (read_scene_node_geometry): for a mount whose application runs in a process of its
-// own, there. It records each mount's nodes' processes and its first node's points.
+// own, there. It records each mount's nodes' ids and processes, and its first mesh's points.
 struct SourceReadingScene : ca::SceneAdapter {
   cvc::app &app;
   explicit SourceReadingScene(cvc::app &a) : app(a) {}
   std::map<std::string, std::vector<std::string>> processes; // by mount: each node's
+  std::map<std::string, std::vector<std::string>> ids;       // by mount: each node's
   std::map<std::string, std::size_t> points;                 // by mount: its first node's
   std::vector<std::string> warns;
   void realize(const ca::Scene &, const std::string &, std::vector<std::string> *) override {}
@@ -916,6 +917,9 @@ struct SourceReadingScene : ca::SceneAdapter {
                      const std::string &, std::vector<std::string> *) override {
     for (const ca::SceneNode &n : scene.nodes) {
       processes[id].push_back(n.process);
+      ids[id].push_back(n.id);
+      if (n.source_file.empty())
+        continue; // a procedural node: nothing to read
       cvc::geometry g;
       std::shared_ptr<const cvc::height_field> field;
       if (ca::read_scene_node_geometry(app, n, g, field, &warns) && !points.count(id))
@@ -932,6 +936,9 @@ scene:
   nodes:
     - node: tri
       source: { file: tri.off }
+    - node: forest
+      type: forest_trees
+      count: 100000
 root:
   - window: Lit
     id: main
@@ -1335,7 +1342,18 @@ void expect_scene_sources(OwnProcessShell &t, bool own) {
       t.pump_until([&] { return t.status("lit") == "open" && reading.points.count(scope); });
   ASSERT_TRUE(drawn) << t.status("lit") << " " << t.error("lit") << " "
                      << ::testing::PrintToString(reading.warns);
-  EXPECT_EQ(reading.processes[scope], std::vector<std::string>{own ? scope : std::string()});
+  // SH17d-6b its forest asks for 100000 trees: past the cap for an application in a process of
+  // its own, it is refused by name and never reaches the adapter; in this process it is built.
+  const std::string refused = "ari: scene node 'forest' (forest_trees): its count 100000 is past "
+                              "its cap of 500 trees for an application in a process of its own; "
+                              "it is not built";
+  const std::vector<std::string> ids =
+      own ? std::vector<std::string>{"tri"} : std::vector<std::string>{"tri", "forest"};
+  const std::vector<std::string> processes =
+      own ? std::vector<std::string>{scope} : std::vector<std::string>{"", ""};
+  EXPECT_EQ(reading.ids[scope], ids);
+  EXPECT_EQ(reading.processes[scope], processes);
+  EXPECT_EQ(posted(t.app, refused), own);
   EXPECT_EQ(reading.points[scope], 3u);
   EXPECT_TRUE(reading.warns.empty()) << ::testing::PrintToString(reading.warns);
   const std::shared_ptr<ca::SandboxDecodeRoute> route = t.rt().sandbox_decodes(scope);

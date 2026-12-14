@@ -17,7 +17,8 @@
 // shell's decode-only process, for the pictures the cache is asked to decode apart (applications'
 // icons). SH17d-5: an application's rasters, painted in its process and shown here: what its
 // process sends of them, and what the shell takes. SH17d-6: the files a mounted scene's nodes
-// name (a mesh, a volume, a texture), parsed in its process.
+// name (a mesh, a volume, a texture), parsed in its process. SH17d-6b: procedural nodes' parameter
+// caps, for such an application.
 
 #include "temp_path.h"
 
@@ -31,6 +32,8 @@
 #include <cvc/ariadne/sandbox_rasters.h>
 #include <cvc/ariadne/sandbox_readers.h>
 #include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_caps.h>
+#include <cvc/ariadne/scene_generated_world.h>
 #include <cvc/ariadne/scene_geometry.h>
 #include <cvc/ariadne/stream/raster.h>
 #include <cvc/ariadne/stream/stream.h>
@@ -53,6 +56,7 @@
 #include <cvc/state/state_volume_codec.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
+#include <cvc/world/generated_world.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -1035,4 +1039,160 @@ TEST(AriSceneSources, StampingAScenesProcessReachesEveryNode) {
                                          &s.assets[0].source.children[0]};
   for (const ca::SceneNode *n : all)
     EXPECT_EQ(n->process, "ui.shell.includes.x");
+}
+
+// ── SH17d-6b: procedural nodes' parameter caps, for an application in a process of its own ──
+
+namespace {
+
+// A node of `type` with props `yaml` (a flow map's entries), in the process of scope "p" or none.
+ca::SceneNode procedural(const std::string &id, const std::string &type,
+                         std::vector<std::pair<std::string, std::string>> props,
+                         bool in_process = true) {
+  ca::SceneNode n;
+  n.id = id;
+  n.type = type;
+  n.props.kind = ca::Value::Kind::Map;
+  for (auto &[k, v] : props) {
+    ca::Value x;
+    x.kind = ca::Value::Kind::Scalar;
+    x.scalar = v;
+    n.props.entries.emplace_back(k, std::move(x));
+  }
+  if (in_process)
+    n.process = "p";
+  return n;
+}
+
+const std::string kWhere = " for an application in a process of its own";
+
+} // namespace
+
+// A parameter past its cap refuses the node by name, as the document wrote it; at its cap, or in
+// the shell's process, it is built.
+TEST(AriSceneCaps, AParameterPastItsCapRefusesTheNodeByName) {
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("f", "forest_trees", {{"count", "501"}})),
+            "its count 501 is past its cap of 500 trees" + kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("f", "forest_trees", {{"count", "500"}})), "");
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("f", "forest_trees", {{"count", "1e6"}}, false)), "")
+      << "in the shell's process, no cap";
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("f", "forest_trees", {{"levels", "9"}})),
+            "its levels 9 is past its cap of 5 levels" + kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("c", "cloud_sky", {{"layers", "33"}})),
+            "its layers 33 is past its cap of 32 layers" + kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("s", "nav_swarm", {{"agents", "5001"}})),
+            "its agents 5001 is past its cap of 5000 agents" + kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("s", "nav_swarm", {{"grid", "4096"}})),
+            "its grid 4096 is past its cap of 256 cells a side" + kWhere)
+      << "as written, not as the swarm clamps it";
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("w", "generated_world", {{"tree_gen", "8"}})),
+            "its tree_gen 8 is past its cap of 7 generations" + kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("w", "generated_world", {{"preset", "forest"}})), "")
+      << "a preset's own counts are within the caps";
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("e", "entity_layer", {{"promote", "1000"}})),
+            "its promote 1000 is past its cap of 256 entities" + kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("r", "ribbon", {{"capacity", "2e6"}})),
+            "its capacity 2000000 is past its cap of 1000000 points" + kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("f", "forest_trees", {{"count", "lots"}})), "")
+      << "not a number: its realizer reads it, at its cap";
+
+  ca::SceneNode deep = procedural("r", "ribbon", {});
+  ca::Value depth, source;
+  depth.kind = ca::Value::Kind::Scalar;
+  depth.scalar = "65";
+  source.kind = ca::Value::Kind::Map;
+  source.entries.emplace_back("depth", depth);
+  deep.props.entries.emplace_back("source", source);
+  EXPECT_EQ(ca::scene_cap_refusal(deep),
+            "its source.depth 65 is past its cap of 64 frames" + kWhere);
+
+  ca::SceneNode sdf = procedural("v", "volren", {});
+  sdf.source_sdf_mesh = "m.off";
+  sdf.sdf_dim = 512;
+  EXPECT_EQ(ca::scene_cap_refusal(sdf),
+            "its sdf.dim 512 is past its cap of 256 voxels a side" + kWhere);
+  sdf.source_sdf_mesh.clear();
+  EXPECT_EQ(ca::scene_cap_refusal(sdf), "") << "no SDF, no grid";
+
+  // A private belief keeps a grid per agent.
+  EXPECT_EQ(ca::scene_cap_refusal(procedural(
+                "s", "nav_swarm", {{"agents", "2000"}, {"grid", "120"}, {"belief", "private"}})),
+            "its private belief (2000 agents on a 120 grid, 28800000 cells) is past its cap of "
+            "16777216 cells" +
+                kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural(
+                "s", "nav_swarm", {{"agents", "2000"}, {"grid", "120"}, {"belief", "grouped"}})),
+            "");
+}
+
+// A live key is read at its cap: the cap is the lesser of the node's and its realizer's own.
+TEST(AriSceneCaps, ALiveKeyIsHeldAtItsCap) {
+  EXPECT_EQ(ca::scene_cap(procedural("f", "forest_trees", {}), "count", 1e9), 500);
+  EXPECT_EQ(ca::scene_cap(procedural("f", "forest_trees", {}), "count", 100), 100);
+  EXPECT_EQ(ca::scene_cap(procedural("f", "forest_trees", {}, false), "count", 1e9), 1e9);
+  EXPECT_EQ(ca::scene_cap(procedural("f", "forest_trees", {}), "seed", 7), 7) << "no cap on it";
+
+  // A generated world's counts, as its keys hold them.
+  cvc::app app;
+  const ca::SceneNode n = procedural("w", "generated_world", {});
+  const cvc::world::generated_world_params base = ca::generated_world_params_from(n);
+  const ca::GeneratedWorldKeys k = ca::generated_world_keys(app, n, "doc", base, 0);
+  cvc::state &tree = cvc::state::instance(app);
+  tree(k.trees).value("99999");
+  tree(k.tree_gen).value("40");
+  tree(k.rocks).value("12");
+  const cvc::world::generated_world_params p = ca::read_generated_world_params(app, k, base);
+  EXPECT_EQ(p.trees, 5000);
+  EXPECT_EQ(p.tree_gen, 7);
+  EXPECT_EQ(p.rocks, 12) << "within its cap, as written";
+}
+
+// Before a mount's scene is realized, each node past a cap goes, with its children, and says so;
+// the rest stay. Past 1024 bodies, each one more goes too.
+TEST(AriSceneCaps, AScenesNodesPastTheirCapsAreNotBuilt) {
+  ca::Scene s;
+  s.nodes.push_back(procedural("ok", "forest_trees", {{"count", "80"}}));
+  s.nodes.push_back(procedural("big", "forest_trees", {{"count", "9000"}}));
+  s.nodes.back().children.push_back(procedural("under", "group", {}));
+  s.nodes.push_back(procedural("group", "group", {}));
+  s.nodes.back().children.push_back(procedural("inner", "cloud_sky", {{"variants", "50"}}));
+  s.nodes.back().children.push_back(procedural("kept", "cloud_sky", {{"variants", "8"}}));
+  std::vector<std::string> w;
+  ca::refuse_scene_past_caps(s, &w);
+  ASSERT_EQ(s.nodes.size(), 2u);
+  EXPECT_EQ(s.nodes[0].id, "ok");
+  EXPECT_EQ(s.nodes[1].id, "group");
+  ASSERT_EQ(s.nodes[1].children.size(), 1u);
+  EXPECT_EQ(s.nodes[1].children[0].id, "kept");
+  EXPECT_EQ(w,
+            (std::vector<std::string>{
+                "ari: scene node 'big' (forest_trees): its count 9000 is past its cap of 500 "
+                "trees" +
+                    kWhere + "; it is not built",
+                "ari: scene node 'inner' (cloud_sky): its variants 50 is past its cap of 8 cloud "
+                "maps" +
+                    kWhere + "; it is not built"}));
+
+  ca::Scene bodies;
+  for (int i = 0; i < 1030; ++i) {
+    bodies.nodes.push_back(procedural("b" + std::to_string(i), "geometry", {}));
+    bodies.nodes.back().body.present = true;
+  }
+  bodies.nodes.push_back(procedural("plain", "geometry", {}));
+  w.clear();
+  ca::refuse_scene_past_caps(bodies, &w);
+  EXPECT_EQ(bodies.nodes.size(), 1025u);
+  EXPECT_EQ(bodies.nodes.back().id, "plain");
+  ASSERT_EQ(w.size(), 6u);
+  EXPECT_EQ(w[0], "ari: scene node 'b1024' (geometry): its body: is past the 1024 bodies one scene "
+                  "may have" +
+                      kWhere + "; it is not built");
+
+  for (auto &n : bodies.nodes) // in the shell's process: none of this
+    n.process.clear();
+  bodies.nodes.push_back(procedural("big", "forest_trees", {{"count", "9000"}}, false));
+  w.clear();
+  ca::refuse_scene_past_caps(bodies, &w);
+  EXPECT_EQ(bodies.nodes.size(), 1026u);
+  EXPECT_TRUE(w.empty());
 }
