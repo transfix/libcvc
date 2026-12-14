@@ -81,7 +81,8 @@ void StreamTextureBinding::release() {
 namespace sx = cvc::ariadne::stream;
 
 struct LiveTextureBinding::Impl {
-  sx::stream_channel *ch = nullptr; // the channel subscribed to (re-checked against the registry)
+  sx::stream_channel *ch = nullptr; // the channel subscribed to, valid while
+  std::uint64_t install = 0;        // its token's install is this one (stream_registry::find)
   std::shared_ptr<sx::subscription> sub;
   std::shared_ptr<sx::raster_follower> follower; // the source was a mirror
   bool raster = false;                           // rgba8.patch frames, into `canvas`
@@ -106,12 +107,14 @@ bool LiveTextureBinding::subscribed() const noexcept { return m_->sub != nullptr
 void LiveTextureBinding::release() {
   if (!m_->sub)
     return;
-  // As StreamTextureBinding::release: re-resolved, so a stream that closed first is not touched.
-  if (sx::stream_channel *ch = sx::stream_registry::for_app(app_).lookup(token_);
-      ch && ch == m_->ch)
-    ch->unsubscribe(m_->sub);
+  // As StreamTextureBinding::release: re-resolved, so a stream that closed first (or was opened
+  // again under its token, whose channel may be at the same address) is not touched.
+  if (const sx::stream_registry::live l = sx::stream_registry::for_app(app_).find(token_);
+      l.channel && l.install == m_->install)
+    l.channel->unsubscribe(m_->sub);
   m_->sub.reset();
   m_->ch = nullptr;
+  m_->install = 0;
 }
 
 void LiveTextureBinding::tick() {
@@ -127,26 +130,27 @@ void LiveTextureBinding::tick() {
   sx::stream_registry &reg = sx::stream_registry::for_app(app_);
   if (m_->follower)
     m_->follower->poll(); // a mirror's new frames onto its local stream
-  if (m_->sub && reg.lookup(token_) != m_->ch)
-    release(); // the stream closed (or another took its token): look again
+  if (m_->sub && reg.find(token_).install != m_->install)
+    release(); // the stream closed, was opened again, or another took its token: look again
   if (!m_->sub) {
-    sx::stream_channel *ch = nullptr;
+    sx::stream_registry::live l; // the source's channel, and its install
     std::string token;
     for (const std::string &s : sources_)
-      if ((ch = reg.lookup(s))) {
+      if ((l = reg.find(s)).channel) {
         token = s;
         break;
       }
-    if (!ch)
+    if (!l.channel)
       for (const std::string &s : sources_)
         if (sx::raster_mirror_present(app_, s)) {
           if (!m_->follower || m_->follower->path() != s)
             m_->follower = sx::raster_follower::follow(app_, s);
           m_->follower->poll();
           token = m_->follower->token();
-          if (!token.empty() && (ch = reg.lookup(token)))
+          if (!token.empty() && (l = reg.find(token)).channel)
             break;
         }
+    sx::stream_channel *ch = l.channel;
     if (!ch)
       return; // not live yet
     const bool raster = ch->format().codec == sx::kRasterCodec;
@@ -162,6 +166,7 @@ void LiveTextureBinding::tick() {
     if (!sub)
       return; // its pool is full: again next tick
     m_->ch = ch;
+    m_->install = l.install;
     m_->sub = std::move(sub);
     m_->raster = raster;
     m_->last_seq = -1;

@@ -27,6 +27,7 @@ namespace {
 // 60 degrees.
 constexpr double kFallHeight = 0.5;
 constexpr double kFallUpZ = 0.5; // cos 60 degrees
+constexpr double kPi = 3.14159265358979323846;
 // MuJoCo steps per control period: 10 of 2 ms.
 constexpr int kSubsteps =
     static_cast<int>(g1_walk_policy::control_period / g1_walk_policy::physics_step + 0.5);
@@ -94,6 +95,13 @@ void g1_walker::reset(double x, double y, double yaw) {
   _robot.reset(x, y, yaw);
   _ctl.reset();
   _steps = 0;
+}
+
+void g1_walker::move_to(double x, double y, double yaw) {
+  const vec3 p = _robot.base_position();
+  const double here = ground_at(p.x, p.y), there = ground_at(x, y);
+  const double dz = std::isfinite(here) && std::isfinite(there) ? there - here : 0.0;
+  _robot.move_base(vec3{x - p.x, y - p.y, dz}, std::remainder(yaw - heading(), 2.0 * kPi));
 }
 
 vec3 g1_walker::set_command(double vx, double vy, double wz) {

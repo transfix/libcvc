@@ -385,8 +385,19 @@ public:
   // Set a dynamic avatar's reserve (J, clamped to [0, reserve_max]): a client correcting its
   // prediction to the server's, a replay restoring where it began.
   void set_reserve(const std::string &pid, double joules);
-  // Teleport an avatar (feet pose + velocities): a reconcile snap, a respawn.
+  // Teleport an avatar (feet pose + velocities): a reconcile snap, a respawn. A robot stands
+  // there afresh (from its keyframe).
   void place(const std::string &pid, const cvc::physics::body_state &feet);
+  // humanoid@1: an avatar's robot as it is now (its walker's whole state and the drives it has
+  // had), and back to that (restore_humanoid), then carried rigidly to stand at FEET's (x, y)
+  // facing FEET's yaw (g1_walker::move_to), its proxy with it. A predicting client's reconcile:
+  // the server's root, and the gait it predicted for that tick, where place() would stand the
+  // robot afresh. False (nothing changes) for an avatar without a robot, or a state from another
+  // robot. Throw std::out_of_range for an unknown pid.
+  struct humanoid_state;
+  std::shared_ptr<const humanoid_state> save_humanoid(const std::string &pid) const;
+  bool restore_humanoid(const std::string &pid, const humanoid_state &s,
+                        const cvc::physics::body_state &feet);
   // A kinematic avatar: arrive at this feet pose by the end of the next step.
   void move_kinematic(const std::string &pid, const cvc::physics::pose &feet);
   // A dynamic avatar's mass (kg, > 0) from the next step on, and the water it displaces with it

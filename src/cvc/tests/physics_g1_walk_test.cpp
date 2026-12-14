@@ -609,6 +609,48 @@ TEST(G1Walker, SnapshotsAndResetsReplayToTheBit) {
   EXPECT_FALSE(g1.fallen());
 }
 
+// move_to (a predicting client's reconcile): a walker carried mid-stride walks on as it was
+// walking, only elsewhere. Moved 1.5 m and turned 0.4 rad, it keeps its joints to the bit; a second
+// later its joints are still its unmoved twin's, and its pelvis has gone the twin's way, turned.
+TEST(G1Walker, AWalkerCarriedMidStrideWalksOnAsItWas) {
+  NEED_WALKER();
+  g1_walker a(g1_on(flat())), b(g1_on(flat()));
+  for (g1_walker *g : {&a, &b}) {
+    g->set_command(0.5, 0.0, 0.0);
+    g->step(100); // 2 s: in its stride
+  }
+  ASSERT_EQ(a.digest(), b.digest());
+  const g1_joints j0 = a.joint_angles();
+  const vec3 p0 = a.pelvis_position();
+  const double turn = 0.4;
+  const double x = p0.x + 1.0, y = p0.y - 1.1, yaw = a.heading() + turn;
+  a.move_to(x, y, yaw);
+  EXPECT_NEAR(a.pelvis_position().x, x, 1e-9);
+  EXPECT_NEAR(a.pelvis_position().y, y, 1e-9);
+  EXPECT_NEAR(a.pelvis_position().z, p0.z, 1e-9) << "the same height over the flat ground";
+  EXPECT_NEAR(std::remainder(a.heading() - yaw, 2.0 * std::acos(-1.0)), 0.0, 1e-9);
+  EXPECT_EQ(std::memcmp(j0.data(), a.joint_angles().data(), sizeof j0), 0) << "its joints kept";
+  const vec3 va = a.velocity(), vb = b.velocity();
+  EXPECT_NEAR(va.x, vb.x, 1e-9) << "its velocity turned with it: the same in its heading's frame";
+  EXPECT_NEAR(va.y, vb.y, 1e-9);
+
+  const vec3 pa = a.pelvis_position(), pb = b.pelvis_position();
+  a.step(50);
+  b.step(50); // a second on
+  double worst = 0.0;
+  const g1_joints ja = a.joint_angles(), jb = b.joint_angles();
+  for (std::size_t i = 0; i < ja.size(); ++i)
+    worst = std::max(worst, std::fabs(ja[i] - jb[i]));
+  std::printf("G1 carried mid-stride: joints within %.2g rad of its twin's a second on\n", worst);
+  EXPECT_LT(worst, 0.05);
+  const vec3 db = b.pelvis_position() - pb, da = a.pelvis_position() - pa;
+  const double c = std::cos(turn), s = std::sin(turn);
+  EXPECT_NEAR(da.x, c * db.x - s * db.y, 0.03);
+  EXPECT_NEAR(da.y, s * db.x + c * db.y, 0.03);
+  EXPECT_GT(std::hypot(db.x, db.y), 0.3) << "the twin walked";
+  EXPECT_FALSE(a.fallen());
+}
+
 // advance(): a host on another clock takes the MuJoCo steps its time reaches, in pieces that need
 // not be whole control periods (a holon's 1/120 s is 4 or 5 of them). The controller still runs
 // at each period's start, so the pieces replay whole periods' steps to the bit.

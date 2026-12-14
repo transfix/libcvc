@@ -10,8 +10,9 @@
 
 // The null backend: bodies, ticks and save/restore with no physics. Static and
 // dynamic bodies stay where they are put; kinematic bodies move with their
-// velocity (and move_kinematic), so a scripted scene still animates. It exists so
-// the facade, and code built on it, runs in a build without an engine.
+// velocity, or to each move_kinematic pose and then hold still, so a scripted scene
+// still animates. It exists so the facade, and code built on it, runs in a build
+// without an engine.
 
 #include "backend_impl.h"
 
@@ -37,9 +38,16 @@ struct slot {
   motion_type motion = motion_type::static_;
   body_state s;
   bool has_target = false;
+  // Moved to its target by the last step: the next one without a new target holds it
+  // there, at rest (world::move_kinematic).
+  bool posed = false;
   vec3 target_p;
   quat target_q;
 };
+
+// has_target and posed share one saved byte. A state saved before posed existed
+// (0 or 1) reads the same.
+constexpr std::uint8_t kHasTarget = 1, kPosed = 2;
 
 quat normalized(quat q) {
   const double n = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
@@ -119,6 +127,7 @@ public:
       s.s.angular_velocity = d.angular_velocity;
     }
     s.has_target = false;
+    s.posed = false;
     ++_count;
     body_id id;
     id.value = (static_cast<std::uint32_t>(s.generation) << kIndexBits) |
@@ -152,6 +161,7 @@ public:
       s.s.angular_velocity = vec3{};
     }
     s.has_target = false;
+    s.posed = false;
   }
 
   void add_force(body_id id, const vec3 &) override { at(id); }
@@ -181,6 +191,12 @@ public:
         s.s.position = s.target_p;
         s.s.rotation = s.target_q;
         s.has_target = false;
+        s.posed = true;
+      } else if (s.posed) {
+        // Its last pose: it stays there, at rest.
+        s.s.linear_velocity = vec3{};
+        s.s.angular_velocity = vec3{};
+        s.posed = false;
       } else {
         s.s.position = s.s.position + s.s.linear_velocity * _dt;
         s.s.rotation = integrate(s.s.rotation, s.s.angular_velocity, _dt);
@@ -204,7 +220,7 @@ public:
       put(out, s.s.rotation);
       put(out, s.s.linear_velocity);
       put(out, s.s.angular_velocity);
-      put(out, static_cast<std::uint8_t>(s.has_target));
+      put(out, static_cast<std::uint8_t>((s.has_target ? kHasTarget : 0) | (s.posed ? kPosed : 0)));
       put(out, s.target_p);
       put(out, s.target_q);
     }
@@ -220,7 +236,7 @@ public:
     std::vector<slot> slots(static_cast<size_t>(n));
     size_t count = 0;
     for (slot &s : slots) {
-      std::uint8_t used = 0, motion = 0, has_target = 0;
+      std::uint8_t used = 0, motion = 0, flags = 0;
       get(bytes, pos, used);
       get(bytes, pos, s.generation);
       get(bytes, pos, motion);
@@ -228,14 +244,16 @@ public:
       get(bytes, pos, s.s.rotation);
       get(bytes, pos, s.s.linear_velocity);
       get(bytes, pos, s.s.angular_velocity);
-      get(bytes, pos, has_target);
+      get(bytes, pos, flags);
       get(bytes, pos, s.target_p);
       get(bytes, pos, s.target_q);
-      if (motion > static_cast<std::uint8_t>(motion_type::dynamic))
+      if (motion > static_cast<std::uint8_t>(motion_type::dynamic) ||
+          (flags & ~(kHasTarget | kPosed)) != 0)
         throw std::invalid_argument("null backend: corrupt state");
       s.used = used != 0;
       s.motion = static_cast<motion_type>(motion);
-      s.has_target = has_target != 0;
+      s.has_target = (flags & kHasTarget) != 0;
+      s.posed = (flags & kPosed) != 0;
       count += s.used ? 1 : 0;
     }
     if (pos != bytes.size())

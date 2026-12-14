@@ -429,7 +429,10 @@ TEST(CallRoomsRelayTest, TwoCallsAndTheMainRoomStayApart) {
   for (client *c : {&A1, &A2, &B1})
     for (const char *s : {"mic", "camera"})
       EXPECT_EQ(c->got("M", s), 0) << c->pid << " got M's " << s;
-  EXPECT_GE(r.grpc.total_call_media_dropped() + r.ws.total_call_media_dropped(), 10u);
+  const auto call_media_dropped = [&] {
+    return r.grpc.total_call_media_dropped() + r.ws.total_call_media_dropped();
+  };
+  EXPECT_TRUE(wait_until([&] { return call_media_dropped() >= 10u; })) << call_media_dropped();
 
   // Streams: within its room only.
   A1.tp()->send_stream_frame(cvc::relay_stream_open(sid("s-in"), "call-c1", "A2"));
@@ -469,7 +472,8 @@ TEST(CallRoomsRelayTest, TwoCallsAndTheMainRoomStayApart) {
   A2.disconnect();
   EXPECT_TRUE(wait_until(
       [&] { return value_at(A1.app, part("call-c1", "A2", "presence.joined")) == "0"; }));
-  EXPECT_TRUE(r.logged("call c1: 42 (A2) left"));
+  // The call rooms log a leave after they queue it for the step that writes it.
+  EXPECT_TRUE(wait_until([&] { return r.logged("call c1: 42 (A2) left"); }));
 }
 
 // A token refused at its upgrade is sent nothing: a forged one, an expired one, one for another
@@ -511,10 +515,13 @@ TEST(CallRoomsRelayTest, AMemberJoinsOnlyWithTheTokensDeviceAndARoom) {
   call_relay r(std::move(o));
   client A("A", kind::ws), B("B", kind::grpc), C("C", kind::ws), D("D", kind::grpc),
       E("E", kind::ws), M("M", kind::ws), X("M", kind::grpc);
+  // A transport counts a refusal before the call rooms count and log it: both are waited for.
   // Another device's key: refused once it proves its own.
   ASSERT_TRUE(A.connect(r, r.token("c1", "1", B.device_key(r))));
   ASSERT_TRUE(wait_until([&] { return r.calls_refused() == 1; })) << "dk is another device's";
-  EXPECT_TRUE(r.logged("call c1: 1 refused (refused) as A: its device key is not its token's dk"));
+  EXPECT_TRUE(wait_until([&] {
+    return r.logged("call c1: 1 refused (refused) as A: its device key is not its token's dk");
+  }));
   EXPECT_TRUE(wait_until([&] { return A.links() == 0; })) << "closed";
   // A pid another connection holds.
   ASSERT_TRUE(M.connect(r, std::string()));
@@ -526,7 +533,7 @@ TEST(CallRoomsRelayTest, AMemberJoinsOnlyWithTheTokensDeviceAndARoom) {
   }));
   ASSERT_TRUE(X.connect(r, r.token("c1", "2", X.device_key(r))));
   ASSERT_TRUE(wait_until([&] { return r.calls_refused() == 2; })) << "M is the main room's";
-  EXPECT_TRUE(r.logged("as M: its pid is another connection's"));
+  EXPECT_TRUE(wait_until([&] { return r.logged("as M: its pid is another connection's"); }));
   // A full room: two members, then a third.
   ASSERT_TRUE(B.connect(r, r.token("c1", "3", B.device_key(r))));
   ASSERT_TRUE(C.connect(r, r.token("c1", "4", C.device_key(r))));
@@ -538,12 +545,12 @@ TEST(CallRoomsRelayTest, AMemberJoinsOnlyWithTheTokensDeviceAndARoom) {
   ASSERT_TRUE(E.connect(r, r.token("c2", "6", E.device_key(r))));
   ASSERT_TRUE(wait_until([&] { return r.calls_refused() == 4; }));
   EXPECT_TRUE(r.logged("call c2: 6 refused (full) as E"));
-  EXPECT_EQ(r.calls->totals().full, 2u);
+  EXPECT_TRUE(wait_until([&] { return r.calls->totals().full == 2u; })) << r.calls->totals().full;
   // C's join reaches B once a step has written it and published it, which the refusals above,
   // decided at admission, need not wait for; D and E, refused, never see it.
-  EXPECT_TRUE(wait_until([&] {
-    return value_at(B.app, part("call-c1", "C", "presence.joined")) == "1";
-  })) << "B sees C";
+  const auto c_joined = [&] { return value_at(B.app, part("call-c1", "C", "presence.joined")); };
+  EXPECT_TRUE(wait_until([&] { return c_joined() == "1"; }))
+      << "B sees C: presence.joined is \"" << c_joined() << "\"";
   EXPECT_FALSE(has(D.app, "conf.rooms"));
   EXPECT_FALSE(has(E.app, "conf.rooms"));
 }

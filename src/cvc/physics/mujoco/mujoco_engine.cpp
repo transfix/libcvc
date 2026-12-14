@@ -569,6 +569,30 @@ public:
       _books.energy_start = _d->energy[0] + _d->energy[1];
   }
 
+  void move_base(const vec3 &by, double turn) override {
+    if (_free < 0)
+      return;
+    const double e0 = energy_on() ? energy().total() : 0.0;
+    mjModel *m = _m.get();
+    mjData *d = _d.get();
+    mjtNum *q = d->qpos + m->jnt_qposadr[_free];
+    mjtNum *v = d->qvel + m->jnt_dofadr[_free];
+    q[0] += by.x;
+    q[1] += by.y;
+    q[2] += by.z;
+    const quat t{std::cos(0.5 * turn), 0.0, 0.0, std::sin(0.5 * turn)};
+    const quat r = normalized(mul(t, quat{q[3], q[4], q[5], q[6]}));
+    q[3] = r.w, q[4] = r.x, q[5] = r.y, q[6] = r.z;
+    const double c = std::cos(turn), s = std::sin(turn);
+    const double vx = v[0], vy = v[1];
+    v[0] = c * vx - s * vy;
+    v[1] = s * vx + c * vy;
+    _fresh = false;
+    _contacts.clear(); // the last step's, where it was
+    if (energy_on())
+      _books.energy_start += energy().total() - e0;
+  }
+
 private:
   actuator_info &at(int i) { return _act.at(static_cast<std::size_t>(i)); }
   const actuator_info &at(int i) const { return _act.at(static_cast<std::size_t>(i)); }

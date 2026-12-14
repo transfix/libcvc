@@ -753,6 +753,9 @@ private:
       cvc::physics::body_state after; // its state after the step at `tick`
       double reserve_before = 0.0;    // its reserve (J) before that step, where a replay begins
       double reserve_after = 0.0;     // and after it, to compare with the server's
+      // humanoid@1, predicted with the full model: its robot after the step, which a reconcile
+      // takes back (carried to the server's root) so that the robot keeps its gait.
+      std::shared_ptr<const avatar_world::humanoid_state> robot;
     };
     std::deque<logged> log;
     // CLIENT: the vehicle it drives, predicted (predict_vehicle): its numbers, the model now and
@@ -813,6 +816,10 @@ private:
   // CLIENT physics: re-run the logged steps of the local avatar from FIRST on (the one before it,
   // if any, is where they start) under the rules in force at each; the jump is a correction.
   void replay_log(const std::string &pid, participant &p, std::size_t first);
+  // CLIENT: PID's avatar placed at FEET for a replay: its robot back as ROBOT logged it, carried
+  // there (avatar_world::restore_humanoid), so it keeps its gait; else (none) stood there afresh.
+  void place_predicted(const std::string &pid, const cvc::physics::body_state &feet,
+                       const avatar_world::humanoid_state *robot);
 
   // The rules: WHICH section's new version, applied to every entry of the timeline from the tick
   // it takes effect on (see set_physics); then the world runs under the rules in force now.

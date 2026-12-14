@@ -1980,7 +1980,7 @@ void holon::replay_log(const std::string &pid, participant &p, std::size_t first
     return;
   const cvc::physics::vec3 before = _world->state(pid).position;
   world_rules_for(p.log[first].tick); // the restored reserve is held to that tick's policy
-  _world->place(pid, p.log[first - 1].after);
+  place_predicted(pid, p.log[first - 1].after, p.log[first - 1].robot.get());
   _world->set_reserve(pid, p.log[first].reserve_before);
   for (std::size_t i = first; i < p.log.size(); ++i) {
     participant::logged &e = p.log[i];
@@ -1988,10 +1988,19 @@ void holon::replay_log(const std::string &pid, participant &p, std::size_t first
     world_step_client(pid, e.in, e.tick);
     e.after = _world->state(pid);
     e.reserve_after = _world->energy(pid).reserve;
+    e.robot = _world->save_humanoid(pid);
   }
   const cvc::physics::vec3 d = _world->state(pid).position - before;
   p.correction = p.correction + d;
   p.render_prev.position = p.render_prev.position + d; // the interpolation moves with it
+}
+
+void holon::place_predicted(const std::string &pid, const cvc::physics::body_state &feet,
+                            const avatar_world::humanoid_state *robot) {
+  // A robot back as it was predicted at that tick, carried to FEET: it keeps its gait. Else (no
+  // robot, or none logged) stood there afresh.
+  if (!robot || !_world->restore_humanoid(pid, *robot, feet))
+    _world->place(pid, feet);
 }
 
 bool holon::world_reconcile(const std::string &pid, participant &p,
@@ -2004,8 +2013,10 @@ bool holon::world_reconcile(const std::string &pid, participant &p,
   p.acked = true;
   p.last_acked = server_tick;
   const double tol2 = _cfg.reconcile_tol * _cfg.reconcile_tol;
+  std::shared_ptr<const avatar_world::humanoid_state> robot; // as predicted at server_tick
   for (const participant::logged &e : p.log)
     if (e.tick == server_tick) {
+      robot = e.robot;
       const cvc::physics::vec3 d = e.after.position - auth.position;
       if (cvc::physics::dot(d, d) <= tol2) {
         while (!p.log.empty() && p.log.front().tick <= server_tick)
@@ -2016,7 +2027,7 @@ bool holon::world_reconcile(const std::string &pid, participant &p,
     }
   const cvc::physics::vec3 before = _world->state(pid).position;
   world_rules_for(server_tick + 1); // the replay's first step's rules, before its reserve is set
-  _world->place(pid, auth);
+  place_predicted(pid, auth, robot.get());
   while (!p.log.empty() && p.log.front().tick <= server_tick)
     p.log.pop_front();
   // Replay from the reserve the first replayed step began with, so the steps are not paid twice.
@@ -2027,6 +2038,7 @@ bool holon::world_reconcile(const std::string &pid, participant &p,
     world_step_client(pid, e.in, e.tick);
     e.after = _world->state(pid);
     e.reserve_after = _world->energy(pid).reserve;
+    e.robot = _world->save_humanoid(pid);
   }
   const cvc::physics::vec3 d = _world->state(pid).position - before;
   p.correction = p.correction + d;
@@ -2084,6 +2096,7 @@ void holon::on_step(const cvc::clock_driver::clock_frame &f) {
         e.in = self->second.intent;
         e.after = _world->state(self->first);
         e.reserve_after = _world->energy(self->first).reserve;
+        e.robot = _world->save_humanoid(self->first);
         self->second.log.push_back(e);
         if (self->second.log.size() > predicted_avatar::kMaxLog)
           self->second.log.pop_front();

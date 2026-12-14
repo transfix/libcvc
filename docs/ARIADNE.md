@@ -2028,6 +2028,15 @@ scene:
 - **Not yet:** metallic, roughness, normal and emissive textures; an image as the environment;
   the materials a glTF model carries.
 
+**Lights.** A scene's `lights:` (spec §9.7) are directional lights, spots and fills, or a rig. A
+directional light is a sun: `azimuth` and `elevation` in degrees, `pos` and `target` unused. Seen
+from above, the light sits toward (sin a, -cos a): azimuth 0 puts it toward -y, so it shines
+toward +y, 90 toward +x, and it grows counter-clockwise; elevation is above the horizon. A rig's
+`key: { azimuth }`, a cloud deck's `sun_az` and its `wind_az` (the way the wind blows) count the
+same way ([`SceneGraph.cpp`](../src/cvcGL/SceneGraph.cpp)'s `sunPosition`). A camera's `azimuth`
+and a vehicle's `heading` count from +x instead, so a light at azimuth a sits where an orbit
+camera at a - 90 does.
+
 **Volumes and shadows.** A volume node (`volume`, `volren`, `volslice`) casts nothing into the
 scene's shadow maps (`shadows:`): its picture is no surface the maps can hold. A `volren` node's
 raycaster has
@@ -2722,6 +2731,9 @@ scene:
   share/cvc-scenes/shared, load: lazy } }` and, on each crate, `model: { data: crate, file:
   WoodenCrate.glb }` (cvcGL's `node_model_look`, `boxed_model_state`, `set_boxed_model`,
   [`vehicle_view.h`](../inc/cvc/gl/ariadne/vehicle_view.h)).
+- **A kinematic body** moves at its `velocity` and `angular_velocity` from the start: forces and
+  contacts never change them, and it pushes the dynamic bodies it meets. A document cannot pose
+  one yet; a pose entity's chassis (below) is a kinematic body the world poses.
 - **Placement.** Each body starts at its node's world pose, composed from the scene's transforms
   (a nested node's included).
 - **Stepping.** The world runs on `app.world_clock()`, driven as `clock: {}` would drive it, and
@@ -5636,9 +5648,12 @@ when it registers their schema (§14.5).
 | `f2d` | a `cvc::mol::f2d_molecule` as F2Dock's `.f2d`, as TexMol's F2DGenerator wrote it |
 | `f2d_points` | a `cvc::mol::f2d_points` as TexMol's points file |
 
-A relative FILE is the document's directory's. A document whose directory is a URL (an `https://`
-one) writes no file. In a browser the file downloads under its name instead. A host adds encoders
-with `register_data_encoder`.
+A relative FILE is the calling document's directory's: a mounted document's programs save in its
+own, where its `data-load` reads. A sandboxed document granted the verb writes only within its own
+directory (a `file:` one's; any other sandboxed document nowhere): a FILE that leaves it is a
+`PermissionError`. A document whose directory is a URL (an `https://` one) writes no file. In a
+browser the file downloads under its name instead. A host adds encoders with
+`register_data_encoder`.
 
 A whole dataset saves as its files: `(data-save-files NAME TARGET [EXPORTS])`, or a host's
 `data_save_files`, writes every file the store holds for it at its path, as a directory TARGET, or
@@ -5714,7 +5729,8 @@ or host can write as well.
 - `(data-generate NAME GENERATOR [PARAMS])` points `data.NAME` at a made dataset, PARAMS a JSON
   object string: `(data-generate "world" "generated_world" "{\"seed\": 7}")`.
 - Both resolve a relative path against the directory of the calling program's document: a mounted
-  document's programs use its own, as its `data:` block does.
+  document's programs use its own, as its `data:` block does. So do `data-save` and
+  `data-save-files`.
 - `(data-open NAME FILE [AS])` points `data.NAME` at a file the user picked and starts reading it.
   FILE is a handle that `file-dialog` or `file-pick` returned (§5.32, §10.8), or the dict they
   return. The file goes through the same decoders as a fetched one (AS, else by its name: a
@@ -11225,11 +11241,13 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
   source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
   A `data:` entry that names a generator refuses the mount (native code over its parameters); a
-  granted `(data-generate)` runs, as it does for a local document. A picture's or a video's fetched
-  bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's (`isom`, `mp41`,
-  ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one. A dataset or a scene
-  file off the list refuses the mount, named (a heightfield's DEM among them); a picture or a video
-  fails in its widget (arigl-web's player too), and the refusal is posted to the feed once.
+  granted `(data-generate)` runs, as it does for a local document: granting it trusts every
+  registered generator, the files its parameters name and the work they ask for. A picture's or
+  a video's fetched bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's
+  (`isom`, `mp41`, ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one.
+  A dataset or a scene file off the list refuses the mount, named (a heightfield's DEM among
+  them); a picture or a video fails in its widget (arigl-web's player too), and the refusal is
+  posted to the feed once.
 - **What it fetched**, not only its URI. A dataset's bytes that are an archive or a compressed
   file (a `.glb` holding a zip) are not unpacked, and each file is checked again by the name it
   arrived under (a redirect's) before a decoder picks its reader by it. A model is read as a

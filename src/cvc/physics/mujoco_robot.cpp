@@ -396,6 +396,16 @@ void mujoco_robot::reset(double x, double y, double yaw) {
 #endif
 }
 
+void mujoco_robot::move_base(const vec3 &by, double turn) {
+#ifdef CVC_WITH_MUJOCO
+  if (!std::isfinite(by.x) || !std::isfinite(by.y) || !std::isfinite(by.z) || !std::isfinite(turn))
+    throw cvc::physics_error("mujoco_robot: a move must be finite");
+  guarded([&] { _e->move_base(by, turn); });
+#else
+  (void)by, (void)turn;
+#endif
+}
+
 mujoco_trial_result run_mujoco_trial(const mujoco_trial_options &t) {
   if (!(t.duration > 0.0) || !(t.settle >= 0.0) || !(t.push_duration >= 0.0) ||
       !std::isfinite(t.duration) || !std::isfinite(t.settle) || !std::isfinite(t.push_duration))
