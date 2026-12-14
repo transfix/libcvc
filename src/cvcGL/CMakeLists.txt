@@ -1810,6 +1810,13 @@ add_executable(cvcgl_city_sun_shadows test/cvcgl_city_sun_shadows.cpp)
 target_link_libraries(cvcgl_city_sun_shadows PRIVATE cvcGL)
 add_test(NAME cvcgl_city_sun_shadows COMMAND cvcgl_city_sun_shadows)
 
+# A focus that follows a moving camera moves no shadow: each light's map keeps VTK's view and
+# only its window moves onto the focus, by whole texels, at a size from a fixed ladder. Renders;
+# skips without GL.
+add_executable(cvcgl_shadow_focus_stable test/cvcgl_shadow_focus_stable.cpp)
+target_link_libraries(cvcgl_shadow_focus_stable PRIVATE cvcGL)
+add_test(NAME cvcgl_shadow_focus_stable COMMAND cvcgl_shadow_focus_stable)
+
 # Changing the shadow interval or resolution used to rebuild the whole pass chain
 # (the state echo re-ran setShadowsEnabled(true)), dropping the old baker with its
 # FBO and shadow maps still allocated; switching shadows off dropped it the same
