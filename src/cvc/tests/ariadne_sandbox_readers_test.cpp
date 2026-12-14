@@ -1016,8 +1016,6 @@ TEST_F(Readers, WhatTheShellRefusesOfASceneSourceIsRefusedByName) {
                                         "are)"});
 }
 
-// AppRuntime stamps a mount's scene with its process before it is realized: every node, each one's
-// children, and the document's assets.
 // A built-in mesh (stanford.bunny) has no file: a node in a process makes it here, asking nothing,
 // even with no route at all.
 TEST(AriSceneSources, ABuiltInMeshIsMadeHereNotAsked) {
@@ -1035,6 +1033,8 @@ TEST(AriSceneSources, ABuiltInMeshIsMadeHereNotAsked) {
                std::runtime_error);
 }
 
+// AppRuntime stamps a mount's scene with its process before it is realized: every node, each one's
+// children, and the document's assets.
 TEST(AriSceneSources, StampingAScenesProcessReachesEveryNode) {
   ca::Scene s;
   s.nodes.resize(2);
