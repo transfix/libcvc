@@ -400,10 +400,12 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
     const auto has_tok = [](const std::string &s) {
       return s.find(kIndexToken) != std::string::npos || s.find(kKeyToken) != std::string::npos;
     };
-    // Its selection's key and handlers too; row_key: is a row's template, its {i} the row.
+    // Its selection's key and handlers too; row_key: is a row's template, its {i} the row. The
+    // keys its columns and cells are read from are its own (runs.{i}.columns).
     const RowSelect &s = out.table->select;
     bool any = has_tok(out.table->rows) || has_tok(s.selection) || has_tok(s.on_select) ||
-               has_tok(s.on_activate);
+               has_tok(s.on_activate) || has_tok(out.table->columns_bind) ||
+               has_tok(out.table->cells_bind);
     for (const TableColumn &c : out.table->columns)
       any = any || has_tok(c.label);
     if (any) {
@@ -411,6 +413,8 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
       sub(tbl->rows);
       for (TableColumn &c : tbl->columns)
         sub(c.label);
+      sub(tbl->columns_bind);
+      sub(tbl->cells_bind);
       sub(tbl->select.selection);
       sub(tbl->select.on_select);
       sub(tbl->select.on_activate);
@@ -3488,6 +3492,7 @@ struct Runtime::Impl {
     bool item = false;      // Node(Group): an item group is open
     std::size_t next = 0;   // Children, Cells, Instances, TableRows: the next index
     int count = 0; // Instances, TableRows: how many; Node(Group): clicks_fired before its children
+    std::size_t columns = 0; // TableRows: how many columns this frame (its own, or from state)
     const Widget *w = nullptr;
     std::unique_ptr<std::optional<Widget>> inst; // Instances, TableRows: the instance drawn now
     std::vector<std::string> keys;    // Instances: the children's names (repeat: {children: key})
@@ -4951,9 +4956,9 @@ void Runtime::Impl::step_walk() {
   }
   case Op::TableRows: {
     // Row i is under push_id(i), its cells one per column, each a copy of the column's cell with
-    // {i} the row. A hidden cell, or one the table has no cell for, is drawn empty: it keeps its
-    // place, so the columns stay in line.
-    const std::size_t cols = f.w->table->columns.size();
+    // {i} the row, or with cells: {bind: key} the text at <key>.<i>.<j>. A hidden cell, or one the
+    // table has no cell for, is drawn empty: it keeps its place, so the columns stay in line.
+    const std::size_t cols = f.columns;
     const std::size_t total = static_cast<std::size_t>(f.count) * cols;
     if (f.next > 0)
       emit_path.pop_back(); // the cell before is done
@@ -4987,11 +4992,20 @@ void Runtime::Impl::step_walk() {
     backend->grid_next_cell();
     if (k == 0 && f.rows) // a row that selects: drawn so, before its first cell's widgets
       table_row(*f.rows, *f.w, row_index);
-    if (k >= f.w->children.size())
+    const std::string &cells_bind = f.w->table->cells_bind;
+    if (cells_bind.empty() && k >= f.w->children.size())
       return; // fewer cells than columns: this one is empty
     ++frame_instances;
     if (!f.inst)
       f.inst = std::make_unique<std::optional<Widget>>();
+    if (!cells_bind.empty()) { // the text there, "" where there is none
+      Widget &made =
+          f.inst->emplace(text_bound(std::string(), cells_bind + cvc::state::SEPARATOR + row +
+                                                        cvc::state::SEPARATOR + std::to_string(k)));
+      next_is_cell = true;
+      emit_node(made);
+      return;
+    }
     Widget &made = f.inst->emplace(f.w->children[k]);
     substitute_index_in(made, InstanceTokens{row, row});
     made.repeat.clear();
@@ -5315,11 +5329,29 @@ std::vector<float> Runtime::Impl::persisted_sizes(const std::string &path) {
 // grid's (tree.<id>.columns), the header row drawn here (emit_table_header), then on the walk the
 // rows (Op::TableRows), the grid's end and the widths written back (Op::Container), and the table's
 // own end (leave_node). The sort is at its bind, else tree.<id>.sort, as tabs keep tree.<id>.tab.
+//
+// With columns: {bind: key}, the columns are read from state each frame (table_columns_at) and the
+// grid is laid out from them. The grid's backend id carries the column set (its labels and
+// widths), so another set is a grid the backend has not drawn, its widths seeded afresh; and the
+// labels the persisted widths were drawn for are kept at tree.<id>.column_labels, so widths that
+// were another set's are dropped, not applied to these.
 CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
-  if (!w.table || w.table->columns.empty())
+  if (!w.table)
+    return false;
+  const TableSpec &spec = *w.table;
+  const bool bound = !spec.columns_bind.empty();
+  std::vector<TableColumn> from_state;
+  if (bound) {
+    bool capped = false;
+    from_state = table_columns_at(app, resolve(spec.columns_bind), capped);
+    if (capped)
+      warn_once("ari: table '" + grid_id(w) + "': more than " + std::to_string(kMaxStateColumns) +
+                " columns at " + spec.columns_bind + " — the rest dropped");
+  }
+  const std::vector<TableColumn> &columns = bound ? from_state : spec.columns;
+  if (columns.empty())
     return false;
   Backend &b = *backend;
-  const TableSpec &spec = *w.table;
   const std::string id = grid_id(w);
   b.push_id(id.c_str());
   // §5.30 its context menu is over the whole table (a row's is the table's, the row in `event`).
@@ -5329,11 +5361,34 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   std::string columns_path;
   if (w.layout.resizable) {
     columns_path = resolve("tree." + id + ".columns");
+    if (bound) { // widths drawn for another set of columns are not these columns'
+      const std::string labels_path = resolve("tree." + id + ".column_labels");
+      const std::string labels = table_column_labels(columns);
+      bool same = false;
+      try {
+        cvc::state *kept = read_node(app, labels_path);
+        same = kept && kept->value() == labels;
+      } catch (const std::exception &) {
+      }
+      if (!same) {
+        write<std::string>(app, columns_path, std::string());
+        write<std::string>(app, labels_path, labels);
+      }
+    }
     const std::vector<float> seed = persisted_sizes(columns_path);
-    if (!seed.empty())
+    if (!seed.empty() && (!bound || seed.size() == columns.size()))
       b.seed_grid_columns(seed);
   }
-  if (!b.begin_grid(w.layout, id.c_str())) {
+  Layout bound_layout;
+  std::string grid = id;
+  if (bound) { // the grid these columns make, under an id of their own
+    bound_layout = w.layout;
+    bound_layout.col_widths.clear();
+    for (const TableColumn &c : columns)
+      bound_layout.col_widths.push_back(c.width);
+    grid += "#" + table_column_set_key(columns);
+  }
+  if (!b.begin_grid(bound ? bound_layout : w.layout, grid.c_str())) {
     if (menu)
       b.end_context_area();
     b.pop_id();
@@ -5342,7 +5397,7 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   const std::string sort_path = resolve(!w.bind.empty() ? w.bind : "tree." + id + ".sort");
   TableHeaderContext header{app, b, sort_path, read_string(app, sort_path),
                             [this](const std::string &event) { enqueue(event); }};
-  if (emit_table_header(header, w)) // a header's click is the table's, not a card's around it
+  if (emit_table_header(header, columns, w.on)) // a header's click is the table's, not a card's
     ++clicks_fired;
   const int count = spec.rows.empty() ? 0 : eval_count(spec.rows);
   // Rows that select, activate or have a menu: each row's key (row_key: with {i} the row, else
@@ -5386,6 +5441,7 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   rows.op = WalkFrame::Op::TableRows;
   rows.w = &w;
   rows.count = count;
+  rows.columns = columns.size();
   rows.rows = std::move(live);
   walk_.push_back(std::move(rows));
   return true;

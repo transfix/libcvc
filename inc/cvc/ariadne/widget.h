@@ -18,6 +18,7 @@
 #include <cvc/ariadne/app_icons.h>   // MenuIcons: a menu item's icon set (ARIADNE_SHELL.md 4.9)
 #include <cvc/ariadne/color_value.h> // ItemColor: a widget's colour (§5.26)
 #include <cvc/ariadne/value.h>       // Widget::props for a Kind::Custom widget
+#include <exception>
 #include <memory>
 #include <string>
 #include <utility>
@@ -189,6 +190,37 @@ struct Extent {
   bool is_set() const { return unit != Unit::Auto; }
 };
 
+// A §3.0.3b size or track value as text: "50%" (or a bare 0<v<1 fraction) a percent, "", "auto"
+// or 0 auto (fit), any other number px. Text that is no number is auto. The loader reads a
+// document's sizes with it, and a table its columns' widths from state (columns: {bind}).
+inline Extent extent_from_text(const std::string &s) {
+  Extent e;
+  if (s.empty() || s == "auto")
+    return e;
+  if (s.back() == '%') {
+    e.unit = Unit::Percent;
+    try {
+      e.value = std::stof(s.substr(0, s.size() - 1));
+    } catch (const std::exception &) {
+    }
+    return e;
+  }
+  try {
+    const float v = std::stof(s);
+    if (v == 0.0f) {
+      // 0 = auto axis / no constraint (§3.0.3: "0 = auto", "0 = unbounded")
+    } else if (v > 0.0f && v < 1.0f) { // a fraction -> percent
+      e.unit = Unit::Percent;
+      e.value = v * 100.0f;
+    } else {
+      e.unit = Unit::Px;
+      e.value = v;
+    }
+  } catch (const std::exception &) {
+  }
+  return e;
+}
+
 // A widget's sizing within its parent's layout (§3.0.3): a hint plus optional
 // min/max floors/ceilings, per axis. All-Auto = let the backend/toolkit size it.
 struct Size {
@@ -343,6 +375,12 @@ struct RowSelect {
 struct TableSpec {
   std::vector<TableColumn> columns;
   std::string rows;
+  // Columns and cells from state (`columns: {bind: key}`, `cells: {bind: key}`), read each frame:
+  // column j is <columns_bind>.<j>'s label, width and sort, for j = 0, 1, ... while it exists (in
+  // place of `columns` and the layout's col_widths); row i's cell j is the text at
+  // <cells_bind>.<i>.<j> (in place of the children). "" : the document's.
+  std::string columns_bind;
+  std::string cells_bind;
   // The rows' selection (`select:`, `selection:`, `on_select:`, `on_activate:`), and `row_key`,
   // what names row {i} in it: a state path or an expression, `{i}` the row, as a cell's bind is
   // ("" : the row's index).

@@ -1510,6 +1510,55 @@ row, and a drag resizes one of them.
   Any other backend draws each header as a line of text (`Backend::table_header`'s default).
   (`ariadne_runtime_test` `AriadneTable.*`, `ariadne_ftxui_test` `*Table*`.)
 
+**Columns from state.** A table whose columns are known only at run time (a run collection's
+world parameters and metrics, a query's fields) takes them from state: `columns: {bind: <key>}`
+and `cells: {bind: <key>}`. The document names the keys; whatever fills them (a view class, a
+program, a data decoder) writes the columns and the cells, and the table follows them each frame.
+
+```yaml
+      - type: table
+        id: runs
+        rows: (state-get "runs.table.count")
+        columns: { bind: runs.table.columns }   # column j: runs.table.columns.<j>
+        cells: { bind: runs.table.cells }       # row i, column j: runs.table.cells.<i>.<j>
+        select: single
+        row_key: runs.table.keys.{i}
+        on_activate: (open-run (get-attr event "key"))
+```
+
+```text
+runs.table.columns.0.label = world      runs.table.cells.0.0 = 3f2a91
+runs.table.columns.0.width = 96         runs.table.cells.0.1 = 0.82
+runs.table.columns.1.label = success    runs.table.cells.1.0 = 77c0de
+runs.table.columns.1.sort  = success    runs.table.cells.1.1 = 0.64
+```
+
+- **The columns** are `<key>.0`, `<key>.1`, ... up to the first index that is not there. Each has
+  a `label`, a `width` (what a `col_widths` entry takes: px, `"N%"`, `auto`) and a `sort`, as a
+  column in the document has; a column with no `label` child is labelled with its own value, so
+  `(state-set "cols.0" "name")` makes a column. With no `<key>.0` the table draws nothing (the
+  collection is not read yet), and says nothing.
+- **The cells** are text: row `i`, column `j` is the text at `<key>.<i>.<j>`, as a `text: ""`
+  with that `bind:` draws it, and a cell with nothing there is empty. A cell that needs a widget
+  (a button, a colour) belongs in a table whose columns the document knows.
+- **Everything else is as it is.** `rows:`, the sort (`bind:`, `tree.<id>.sort`, and a click on a
+  header with a `sort` writing it), `select:`, `selection:`, `row_key:`, `on_select:`,
+  `on_activate:`, `context_menu:`, `fill:` and the widths at `tree.<id>.columns` work as they do
+  for a table the document spells out.
+- **When the columns change** (another count, a label, a width), the next frame draws the new
+  columns as a new grid: no backend applies the widths it kept for the old ones. The widths that
+  persist at `tree.<id>.columns` are kept with the labels they were drawn for, at
+  `tree.<id>.column_labels` (one a line); widths drawn for other labels are dropped, and the new
+  columns start at their own `width`. So a collection with other parameters never gets the last
+  one's widths, and the same collection opened again gets the widths the user gave it.
+- **Mixed** (`columns: {bind}` with a `cells:` list, or a `columns:` list with `cells: {bind}`)
+  is a load warning, and draws what it can: column `j` with the list's cell `j` (empty past the
+  list's end), or the document's columns with the cells from state.
+- **Inside a `repeat:`**, the outer `{i}` reaches both keys (`columns: {bind: views.{i}.cols}`).
+
+(`ariadne_runtime_test` `AriadneTableFromState.*`, `ariadne_ftxui_test`
+`ATableTakesItsColumnsAndCellsFromState`, `ariadne_loader_test` `TableFromState`.)
+
 **Selecting rows.** A table's rows select when it has a `select:`, and take a double-click and a
 menu of their own (the data browser's datasets, a process table's processes):
 
@@ -1978,6 +2027,15 @@ scene:
   ladder, and a dataset's meshes.
 - **Not yet:** metallic, roughness, normal and emissive textures; an image as the environment;
   the materials a glTF model carries.
+
+**Lights.** A scene's `lights:` (spec §9.7) are directional lights, spots and fills, or a rig. A
+directional light is a sun: `azimuth` and `elevation` in degrees, `pos` and `target` unused. Seen
+from above, the light sits toward (sin a, -cos a): azimuth 0 puts it toward -y, so it shines
+toward +y, 90 toward +x, and it grows counter-clockwise; elevation is above the horizon. A rig's
+`key: { azimuth }`, a cloud deck's `sun_az` and its `wind_az` (the way the wind blows) count the
+same way ([`SceneGraph.cpp`](../src/cvcGL/SceneGraph.cpp)'s `sunPosition`). A camera's `azimuth`
+and a vehicle's `heading` count from +x instead, so a light at azimuth a sits where an orbit
+camera at a - 90 does.
 
 **Volumes and shadows.** A volume node (`volume`, `volren`, `volslice`) casts nothing into the
 scene's shadow maps (`shadows:`): its picture is no surface the maps can hold. A `volren` node's
@@ -2673,6 +2731,9 @@ scene:
   share/cvc-scenes/shared, load: lazy } }` and, on each crate, `model: { data: crate, file:
   WoodenCrate.glb }` (cvcGL's `node_model_look`, `boxed_model_state`, `set_boxed_model`,
   [`vehicle_view.h`](../inc/cvc/gl/ariadne/vehicle_view.h)).
+- **A kinematic body** moves at its `velocity` and `angular_velocity` from the start: forces and
+  contacts never change them, and it pushes the dynamic bodies it meets. A document cannot pose
+  one yet; a pose entity's chassis (below) is a kinematic body the world poses.
 - **Placement.** Each body starts at its node's world pose, composed from the scene's transforms
   (a nested node's included).
 - **Stepping.** The world runs on `app.world_clock()`, driven as `clock: {}` would drive it, and
@@ -8138,7 +8199,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
 | `http_cache` | the app's HTTP cache (§10.3): what it holds of its budget, its hits, misses, revalidations and evictions, the budget and the largest entry in MiB, how long a reply that says nothing stays fresh, on / off, and Clear (the bare action `http_cache.clear`). It binds app-root keys (`/sys.net.http_cache.*`), so it shows the same cache in any document; arigl puts it in every one (*Settings > Network cache...*) |
-| `rcsb` (`mol/`) | no node: the Protein Data Bank at the RCSB (rcsb.org). Type a PDB ID or words and Search: an ID is looked up, words are a full-text search kept to the entries with a PDB-format file, a page at a time (ID, title, method, resolution, atoms, year), from RCSB's Search API and its data service's GraphQL, both with `Access-Control-Allow-Origin: *`, so a browser page reaches them too. Open, or a double-click, opens the selected entry's `.pdb`: it writes `{job}.open.*` and `open.n`, and with arg `data` loads it into that dataset (`data-load`). Args `job` (default `rcsb`, its keys), `data` (default `""`, none), `title` and `id`; `{job}.urls.*` point it at another server. The host must allow `https://search.rcsb.org`, `https://data.rcsb.org` and `https://files.rcsb.org` (§10.3); with the network off the window says so. `mol_rcsb_test` runs it against a local stand-in for the three services |
+| `rcsb` (`mol/`) | no node: the Protein Data Bank at the RCSB (rcsb.org). Type a PDB ID or words and Search: an ID is looked up, words are a full-text search of the archive, a page at a time (ID, title, method, resolution, atoms, year), from RCSB's Search API and its data service's GraphQL, both with `Access-Control-Allow-Origin: *`, so a browser page reaches them too. Open, or a double-click, opens the selected entry's mmCIF file (`<ID>.cif`, which every entry has: the largest have no `.pdb`): it writes `{job}.open.*` and `open.n`, and with arg `data` loads it into that dataset (`data-load`). Args `job` (default `rcsb`, its keys), `data` (default `""`, none), `title` and `id`; `{job}.urls.*` point it at another server. The host must allow `https://search.rcsb.org`, `https://data.rcsb.org` and `https://files.rcsb.org` (§10.3); with the network off the window says so. `mol_rcsb_test` runs it against a local stand-in for the three services |
 
 Each window component also takes `title` and `id` args, and every arg has a default, so a bare
 `include:` works. A document with two nodes of a kind includes the panel twice, each with its
@@ -8854,7 +8915,8 @@ Widgets and scene binds use the same rule, which is why a widget `bind:` and a s
 **Grid sizes (§11.4).** A grid the user can resize keeps its sizes under its id, the way a
 window keeps `tree.<id>.geometry`: a row split's pane heights in `tree.<id>.tracks`, a
 resizable table's column widths in `tree.<id>.columns`. A `type: table` (*Tables* in §5.3) is
-such a grid: its columns' widths persist the same way, under the table's id. A grid's id is its `id:`, else its
+such a grid: its columns' widths persist the same way, under the table's id (one whose columns are
+from state keeps their labels beside them, in `tree.<id>.column_labels`). A grid's id is its `id:`, else its
 `label:`, else one the walk makes from where the grid sits in the document (`~0_2_1`, the child
 index at each level), so two unnamed grids in one window never share a backend table or a key.
 That id moves when the document's structure above the grid changes, so give a grid whose sizes
@@ -11182,11 +11244,13 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
   source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
   A `data:` entry that names a generator refuses the mount (native code over its parameters); a
-  granted `(data-generate)` runs, as it does for a local document. A picture's or a video's fetched
-  bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's (`isom`, `mp41`,
-  ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one. A dataset or a scene
-  file off the list refuses the mount, named (a heightfield's DEM among them); a picture or a video
-  fails in its widget (arigl-web's player too), and the refusal is posted to the feed once.
+  granted `(data-generate)` runs, as it does for a local document: granting it trusts every
+  registered generator, the files its parameters name and the work they ask for. A picture's or
+  a video's fetched bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's
+  (`isom`, `mp41`, ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one.
+  A dataset or a scene file off the list refuses the mount, named (a heightfield's DEM among
+  them); a picture or a video fails in its widget (arigl-web's player too), and the refusal is
+  posted to the feed once.
 - **What it fetched**, not only its URI. A dataset's bytes that are an archive or a compressed
   file (a `.glb` holding a zip) are not unpacked, and each file is checked again by the name it
   arrived under (a redirect's) before a decoder picks its reader by it. A model is read as a

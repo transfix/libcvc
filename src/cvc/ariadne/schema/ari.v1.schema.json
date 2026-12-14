@@ -1258,25 +1258,58 @@
         },
         "borders": {"$ref": "#/$defs/borders"},
         "columns": {
-          "type": "array",
-          "items": {
-            "anyOf": [
-              {"$ref": "#/$defs/scalar"},
-              {
-                "type": "object",
-                "properties": {
-                  "label": {"$ref": "#/$defs/scalar"},
-                  "width": {"$ref": "#/$defs/extent"},
-                  "sort": {"$ref": "#/$defs/string"}
-                },
-                "patternProperties": {"^x-": true},
-                "additionalProperties": false
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "anyOf": [
+                  {"$ref": "#/$defs/scalar"},
+                  {
+                    "type": "object",
+                    "properties": {
+                      "label": {"$ref": "#/$defs/scalar"},
+                      "width": {"$ref": "#/$defs/extent"},
+                      "sort": {"$ref": "#/$defs/string"}
+                    },
+                    "patternProperties": {"^x-": true},
+                    "additionalProperties": false
+                  }
+                ]
               }
-            ]
-          },
-          "description": "One entry per column: its header (label:), its width (px, \"N%\" or auto) and the key a click on its header sorts by (sort:)."
+            },
+            {
+              "type": "object",
+              "properties": {
+                "bind": {
+                  "$ref": "#/$defs/string",
+                  "description": "The state key the columns are read from each frame: column j is <key>.<j> (its label, width and sort children; its own value its label when it has no label), for j = 0, 1, ... while it exists."
+                }
+              },
+              "required": ["bind"],
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ],
+          "description": "One entry per column: its header (label:), its width (px, \"N%\" or auto) and the key a click on its header sorts by (sort:); or {bind: key}, the columns from state."
         },
-        "cells": {"$ref": "#/$defs/widget_list", "description": "The row template: one widget per column, {i} the row."},
+        "cells": {
+          "anyOf": [
+            {"$ref": "#/$defs/widget_list"},
+            {
+              "type": "object",
+              "properties": {
+                "bind": {
+                  "$ref": "#/$defs/string",
+                  "description": "The state key the cells are read from: row i's column j is the text at <key>.<i>.<j> (empty where there is none)."
+                }
+              },
+              "required": ["bind"],
+              "patternProperties": {"^x-": true},
+              "additionalProperties": false
+            }
+          ],
+          "description": "The row template: one widget per column, {i} the row; or {bind: key}, each cell the text at <key>.<i>.<j>."
+        },
         "select": {"$ref": "#/$defs/select_mode", "description": "How its rows are selected: none (the default), single or multi."},
         "selection": {
           "$ref": "#/$defs/string",
