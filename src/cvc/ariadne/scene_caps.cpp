@@ -19,6 +19,7 @@
 #include <cvc/ariadne/scene_generated_world.h>
 #include <cvc/ariadne/scene_swarm.h>
 #include <cvc/world/generated_world.h>
+#include <iterator>
 #include <limits>
 
 namespace cvc {
@@ -28,8 +29,9 @@ namespace {
 
 // Well above what the shipped examples ask (80 trees of 4 levels and 3 branches, a 500-tree
 // world, 800 agents on a 120 grid, an SDF of 96 a side, 34 bodies), and well below what would
-// hold the shell's frames: a forest's mesh grows as count x (branches + 0.4)^levels.
-const std::vector<SceneParamCap> kCaps = {
+// hold the shell's frames: a forest's mesh grows as count x (branches + 0.4)^levels. A constant
+// table, built when the library is compiled: no process-wide object (tools/singleton_scan).
+constexpr SceneParamCap kCaps[] = {
     {"forest_trees", "count", 500, "trees"},
     {"forest_trees", "levels", 5, "levels"},
     {"forest_trees", "branches", 4, "branches a level"},
@@ -114,7 +116,9 @@ void refuse_in(std::vector<SceneNode> &nodes, std::size_t &bodies,
 
 } // namespace
 
-const std::vector<SceneParamCap> &scene_param_caps() { return kCaps; }
+std::vector<SceneParamCap> scene_param_caps() {
+  return std::vector<SceneParamCap>(std::begin(kCaps), std::end(kCaps));
+}
 
 double scene_cap(const SceneNode &n, const std::string &prop, double otherwise) {
   if (n.process.empty())
