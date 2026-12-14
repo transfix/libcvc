@@ -3089,9 +3089,25 @@ One grid: a header row of `columns:` over `rows:` rows of `cells:`.
 - **Columns:** each is a label, or `{label, width, sort}`. `width:` is an extent, as a
   `col_widths:` entry takes. `sort:` is the key a click on the header sorts by; a column without
   one does not sort.
+- **Columns from state:** `columns: {bind: <key>}` reads the columns each frame. Column `j` is
+  the node at `<key>.<j>`, for `j` = 0, 1, ... while it exists (at most 1024): its `label`,
+  `width` and `sort` children are a column's keys, read as the document's are; with no `label`
+  child, its own value is its label. With no `<key>.0` the table draws nothing, and does not warn.
 - **Rows:** `rows:` is a count, as `repeat:` takes one. `cells:` has one widget per column, the
   template of every row, `{i}` the row from 0; each row is drawn under its own identity. A cell
   that `visible_when:` hides is drawn empty and keeps its place.
+- **Cells from state:** `cells: {bind: <key>}` draws row `i`, column `j` as the text at
+  `<key>.<i>.<j>`, as a `text: ""` with that `bind:`; a missing one draws empty.
+- **Another set of columns** from state (another count, a label or a width) is drawn as a grid
+  the backend has not drawn before, so none of the widths it kept for the set before are applied.
+  The labels the persisted widths (`tree.<id>.columns`) were drawn for are kept at
+  `tree.<id>.column_labels`, one a line; when they are not the columns', the widths are dropped,
+  the columns start at their own `width:`, and they persist from there. A change of `sort:` alone
+  keeps the grid. A static table writes no `column_labels`.
+- **One from state, the other a list** warns, and draws what it can: under columns from state, a
+  `cells:` list draws column `j` with its cell `j`, and a column past its end empty; under a
+  `columns:` list, `cells: {bind}` draws those columns with each row's cells from state. A
+  `{bind}` that is no state key (none, or an expression) warns, and is none.
 - **The sort** is text at `bind:`, else at `tree.<id>.sort`: `""` for none, `name` for ascending,
   `-name` for descending. A click on a sortable header makes it that column descending when it was
   that column ascending, and ascending otherwise; it writes the key, then queues `on:`. A write
@@ -3125,11 +3141,11 @@ One grid: a header row of `columns:` over `rows:` rows of `cells:`.
   selected row, else none.
 - A terminal draws a selected row inverted and the row with the focus marked; Up and Down move
   the focus and the selection a row (Shift extends it).
-- The outer `{i}` of a `repeat:` reaches `selection:`, `on_select:` and `on_activate:`, not
-  `row_key:`, whose `{i}` is the row.
+- The outer `{i}` of a `repeat:` reaches `selection:`, `on_select:`, `on_activate:` and the keys
+  of `columns: {bind}` and `cells: {bind}`, not `row_key:`, whose `{i}` is the row.
 - No `columns:` warns, and it draws nothing. No `rows:` warns, and it draws its header alone.
   Fewer cells than columns warn, and the rest of each row is empty. More warn, and the extra cells
-  are dropped. A cell's `repeat:` warns and is ignored. A `select:` that is not one of its values
+  are dropped. Columns from state with no `cells:` warn, and their rows are empty. A cell's `repeat:` warns and is ignored. A `select:` that is not one of its values
   warns and is ignored; `on_select:` with `select: none` warns (it never runs), and so does a
   `row_key:` with no selection.
 
