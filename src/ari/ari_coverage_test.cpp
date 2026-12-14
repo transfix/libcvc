@@ -8,6 +8,7 @@
 
 #include "ari_run.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cvc/ariadne/doc_coverage.h>
@@ -44,9 +45,12 @@ bool have_terminal_ari() {
       GTEST_SKIP() << "ari lacks FTXUI or yaml-cpp";                                               \
   } while (0)
 
+// A file's text with any '\r' dropped: a Windows checkout gives the golden CRLF line endings.
 std::string read_text(const fs::path &p) {
   std::ifstream in(p, std::ios::binary);
-  return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  std::string t((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  t.erase(std::remove(t.begin(), t.end(), '\r'), t.end());
+  return t;
 }
 
 // Where `needle` starts in the fixture: its 1-based line and column.
