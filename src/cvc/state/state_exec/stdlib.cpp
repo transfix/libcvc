@@ -144,18 +144,39 @@ int sort_by_rank(const value_t &v) {
   return 3;
 }
 
-// Two numbers (sort_by_rank 1) in the order both sorts use: two ints exactly, an int and a float
-// by value, NaN after every other number, two NaNs equal. A plain x < y would make NaN equal to
-// every number, which is no order for a merge sort to keep.
+// An int against a float that is not NaN, exactly: -1, 0 or 1 as `i` is below, at or above `d`.
+// Casting `i` to a double rounds it past 2^53, which would make 2^53 and 2^53 + 1 both equal to
+// 2^53.0 and not to each other: no order for a merge sort to keep.
+int compare_int_float(int64_t i, double d) {
+  constexpr double two_63 = 9223372036854775808.0; // every int64 is below it
+  if (d >= two_63)
+    return -1;
+  if (d < -two_63)
+    return 1;
+  const double whole = std::trunc(d); // in [-2^63, 2^63), so exact as an int64
+  const auto w = static_cast<int64_t>(whole);
+  if (i != w)
+    return i < w ? -1 : 1;
+  return whole < d ? -1 : (whole > d ? 1 : 0); // the same whole part: d's fraction decides
+}
+
+// Two numbers (sort_by_rank 1) in the order both sorts use: by their exact values (two ints
+// exactly, an int and a float by compare_int_float), NaN after every other number, two NaNs
+// equal. A plain x < y would make NaN equal to every number, which is no order for a merge sort
+// to keep.
 bool sort_number_less(const value_t &a, const value_t &b) {
   const auto *ai = std::get_if<int64_t>(&a.v), *bi = std::get_if<int64_t>(&b.v);
   if (ai && bi)
     return *ai < *bi;
-  const double x = ai ? static_cast<double>(*ai) : std::get<double>(a.v);
-  const double y = bi ? static_cast<double>(*bi) : std::get<double>(b.v);
-  if (std::isnan(x) || std::isnan(y))
-    return !std::isnan(x); // a number before NaN; two NaNs equal
-  return x < y;
+  const bool a_nan = !ai && std::isnan(std::get<double>(a.v));
+  const bool b_nan = !bi && std::isnan(std::get<double>(b.v));
+  if (a_nan || b_nan)
+    return !a_nan; // a number before NaN; two NaNs equal
+  if (ai)
+    return compare_int_float(*ai, std::get<double>(b.v)) < 0;
+  if (bi)
+    return compare_int_float(*bi, std::get<double>(a.v)) > 0;
+  return std::get<double>(a.v) < std::get<double>(b.v);
 }
 
 // The order collections.sort sorts by, a total one with sort-by's ranks: nil first, then numbers

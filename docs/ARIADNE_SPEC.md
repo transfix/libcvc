@@ -3990,9 +3990,9 @@ Indices and lengths count code points.
 - `map`, `filter` and `reduce` take the list first. `f` is a closure or a native function; a
   closure runs as the program's own steps, under the read lane's rules when called there.
 - `sort` orders any list, whatever it mixes: nil first; then numbers by value, ints and floats
-  together, NaN after every other number; then strings by their bytes; then every other value
-  (a bool, a list, a dict, a function), in the order it came. These are the ranks `sort-by`
-  gives its keys.
+  together and exactly (2^53 + 1 after 2^53.0, which equals 2^53), NaN after every other number;
+  then strings by their bytes; then every other value (a bool, a list, a dict, a function), in
+  the order it came. These are the ranks `sort-by` gives its keys.
 - `sort-by`'s `key` is a string, a dict element's field, or an int, a list element's index;
   anything else is an error. Numbers compare by value, as `sort` orders them (NaN after every
   other number), and come before strings. Strings compare naturally: a run of digits against a
