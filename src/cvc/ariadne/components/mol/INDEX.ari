@@ -25,7 +25,7 @@ catalog:
     binds: "<prefix>.graphics.root.children.{node}.{style,color_by,atoms,hydrogens,water,spheres,atom_scale,bond_radius,helix_width,sheet_width,ribbon_thickness,coil_radius,subdivisions,b_range,chains.<i>.visible} and the read-only info.*, chains.<i>.{id,atoms}, status, progress, phase; {pick}.* (a viewport's pick: key)"
     for: "a `type: molecule` node: its style (ball-and-stick, space filling, sticks, cartoon), colouring (element, chain, residue, B-factor, structure), atoms, sizes, chains, and the atom a pick landed on"
     args: { node: molecule, title: Molecule, id: molecule_view, pick: molecule_pick }   # defaults
-    note: "never loads a file: the document loads the molecule as app data (data: entries decode .pdb, .ent, .pqr and .xyzr as: molecule)"
+    note: "never loads a file: the document loads the molecule as app data (data: entries decode .pdb, .ent, .cif, .mmcif, .pqr and .xyzr as: molecule)"
     demos: [molecule_view.ari]
   - component: surface
     file: surface.ari
@@ -40,6 +40,6 @@ catalog:
     unit: rcsb
     nodes: []
     binds: "<prefix>.{job}.* (query, status, busy, total, start, page, hits.<i>.* as RCSB's data service has them, selected, open.{id,title,url,n}, urls.{search,data,files}, error) and, with data, the dataset data.{data}"
-    for: "the Protein Data Bank at the RCSB (rcsb.org): look a PDB ID up or search the archive's text, a page of entries at a time (ID, title, method, resolution, atoms, year), kept to those with a PDB-format file; Open loads the selected entry's .pdb"
+    for: "the Protein Data Bank at the RCSB (rcsb.org): look a PDB ID up or search the archive's text, a page of entries at a time (ID, title, method, resolution, atoms, year); Open loads the selected entry's mmCIF file (.cif, which every entry has)"
     args: { job: rcsb, data: "", title: Protein Data Bank, id: rcsb }   # defaults
-    note: "no node; needs the host to allow https://search.rcsb.org, https://data.rcsb.org and https://files.rcsb.org (--net-allow, or a page config's flags): with the network off it says so. Open writes {job}.open.* and bumps open.n for an app with datasets of its own to follow, and with data loads the file into data.{data} (data-load); entries with mmCIF only are refused until libcvc reads mmCIF"
+    note: "no node; needs the host to allow https://search.rcsb.org, https://data.rcsb.org and https://files.rcsb.org (--net-allow, or a page config's flags): with the network off it says so. Open writes {job}.open.* and bumps open.n for an app with datasets of its own to follow, and with data loads the file into data.{data} (data-load)"
