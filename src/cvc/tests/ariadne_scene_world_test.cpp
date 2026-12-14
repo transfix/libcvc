@@ -15570,3 +15570,129 @@ TEST(AriadneWorldVehicles, AnEntityKeepsALegOfNavStatsOnItsNavigator) {
   EXPECT_FALSE(v->nav_stats(a, ep)) << "the leg ended with its navigator";
   EXPECT_TRUE(v->save_state());
 }
+
+// The navigators plan in the world's nav scale (set_nav_scale; nav's normalized units per metre,
+// 0.05 by default): the frame a nav@1 policy sees the world in, which must be the one it was
+// trained in (GRL-SNAM's policy at 1/300; pycvc_gl.cars --nav-scale). A new scale makes the
+// navigators again in it and every vehicle goes back to its start; in metres nothing changes: the
+// navigator's reach, vehicle and settings (<prefix>.nav), and a car's drive to its goal.
+TEST(AriadneWorldVehicles, TheNavigatorsPlanAtTheWorldsNavScale) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles + kGymSquare;
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("nav_scale", doc).string());
+  art.drain();
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  v->set_wander(false);
+  const auto tick = [&] {
+    art.step_world(cvc::kSimTickQuanta);
+    art.drain();
+  };
+  const auto of = [&](std::uint64_t id) {
+    for (const entity_info &e : v->entities())
+      if (e.id == id)
+        return e;
+    return entity_info{};
+  };
+  EXPECT_DOUBLE_EQ(v->nav_scale(), 0.05) << "libcvc's nav demos' frame by default";
+  EXPECT_THROW(v->set_nav_scale(0.0), std::invalid_argument);
+  EXPECT_THROW(v->set_nav_scale(-1.0), std::invalid_argument);
+  EXPECT_THROW(v->set_nav_scale(std::numeric_limits<double>::quiet_NaN()), std::invalid_argument);
+  EXPECT_DOUBLE_EQ(v->nav_scale(), 0.05) << "a refused scale changes nothing";
+
+  entity_spec s;
+  s.archetype = "humvee";
+  s.plant = "kinematic";
+  s.controller = "nav@1";
+  s.placed = true;
+  s.x = 0.0;
+  s.y = -25.0;
+  s.yaw = 1.5707963267948966; // facing +y, toward its goal
+  std::string why;
+  const std::uint64_t id = v->spawn(s, &why);
+  ASSERT_NE(id, 0u) << why;
+  // Drive it from its start to (0, 15), 40 m ahead: how long it took (s), its top speed (m/s).
+  struct drive {
+    double seconds = -1.0, top = 0.0, start_y = 0.0;
+  };
+  const auto drive_to_goal = [&] {
+    drive out;
+    for (int i = 0; i < 50 && !of(id).placed; ++i)
+      tick();
+    EXPECT_TRUE(of(id).placed);
+    out.start_y = of(id).y;
+    EXPECT_TRUE(v->set_goal(id, 0.0, 15.0));
+    for (int k = 1; k <= 600; ++k) { // 35 s
+      tick();
+      const entity_info e = of(id);
+      out.top = std::max(out.top, std::fabs(e.speed));
+      if (e.reached) {
+        out.seconds = k * cvc::kSimTick; // s: a tick() is one
+        break;
+      }
+    }
+    return out;
+  };
+
+  const drive at_05 = drive_to_goal();
+  const navigator_params n05 = v->navigator();
+  ASSERT_TRUE(n05.ready);
+  EXPECT_DOUBLE_EQ(n05.scale, 0.05);
+  const double reach05 = of(id).reach;
+
+  // GRL-SNAM's policy's frame: the navigators are made again in it, at once.
+  v->set_nav_scale(1.0 / 300.0);
+  EXPECT_DOUBLE_EQ(v->nav_scale(), 1.0 / 300.0);
+  const navigator_params n300 = v->navigator();
+  ASSERT_TRUE(n300.ready);
+  EXPECT_DOUBLE_EQ(n300.scale, 1.0 / 300.0);
+  // The same navigator in metres: its reach, and its vehicle (normalized units over the scale).
+  EXPECT_NEAR(n300.reach, n05.reach, 1e-4);
+  EXPECT_NEAR(n300.vmax / n300.scale, n05.vmax / n05.scale, 1e-3);
+  EXPECT_NEAR(n300.rr / n300.scale, n05.rr / n05.scale, 1e-4);
+  EXPECT_NEAR(n300.L / n300.scale, n05.L / n05.scale, 1e-4);
+  EXPECT_NEAR(n300.a_max / n300.scale, n05.a_max / n05.scale, 1e-3);
+  EXPECT_NEAR(n300.vmax / n05.vmax, 1.0 / 15.0, 1e-5)
+      << "in nav's own units the vehicle is 15 times smaller";
+  // The navigator itself is in the frame: the settings it seeds under <prefix>.nav are in metres,
+  // converted with its own config's scale (sim_world::pull), so they read as at 0.05.
+  v->set_nav_keys(true, "probe");
+  v->pull_nav_keys();
+  EXPECT_NEAR(std::stod(val(app, "probe.nav.reach_tol")), n05.reach, 1e-3);
+  EXPECT_NEAR(std::stod(val(app, "probe.nav.vehicle.vmax")), n05.vmax / n05.scale, 1e-2);
+  EXPECT_NEAR(std::stod(val(app, "probe.nav.vehicle.wheelbase")), n05.L / n05.scale, 1e-3);
+  v->set_nav_keys(false);
+
+  const drive at_300 = drive_to_goal();
+  EXPECT_NEAR(at_300.start_y, at_05.start_y, 0.5) << "it went back to its start";
+  EXPECT_NEAR(of(id).reach, reach05, 1e-6);
+  std::printf("  nav scale: 0.05 reached its goal 40 m off in %.2f s (top %.1f m/s); 1/300 in %.2f "
+              "s (top %.1f m/s)\n",
+              at_05.seconds, at_05.top, at_300.seconds, at_300.top);
+  ASSERT_GT(at_05.seconds, 0.0) << "at 0.05 it got there";
+  ASSERT_GT(at_300.seconds, 0.0) << "at 1/300 it got there too";
+  const double vmax = n05.vmax / n05.scale + 0.5;
+  EXPECT_LE(at_05.top, vmax);
+  EXPECT_LE(at_300.top, vmax) << "no faster in metres: its envelope is the same";
+  EXPECT_GT(at_300.top, 2.0) << "and it drove";
+  // Made the same way, it would drive the same; a frame off by 15 would not (the drive's bicycle
+  // integrates in nav's units, the plant places it in metres).
+  EXPECT_NEAR(at_300.seconds, at_05.seconds, 0.5 * at_05.seconds);
+
+  // A saved state is the navigators' in their frame: it restores only at that scale.
+  const WorldVehicles::saved_state saved = v->save_state();
+  ASSERT_TRUE(saved);
+  v->set_nav_scale(0.05);
+  try {
+    v->restore_state(saved);
+    ADD_FAILURE() << "restored at another scale";
+  } catch (const std::runtime_error &ex) {
+    EXPECT_NE(std::string(ex.what()).find("units per metre"), std::string::npos) << ex.what();
+  }
+}
