@@ -43,8 +43,8 @@ struct SceneParamCap {
 };
 
 // Every cap, in order. Built-in fields: any node's SDF grid (source: { sdf: { dim } }) is type "*"
-// prop "sdf.dim".
-const std::vector<SceneParamCap> &scene_param_caps();
+// prop "sdf.dim". A copy: the table itself is constant data.
+std::vector<SceneParamCap> scene_param_caps();
 
 // The most nodes with a body: one scene of an application in a process of its own may declare.
 constexpr std::size_t kSceneProcessBodiesMax = 1024;
