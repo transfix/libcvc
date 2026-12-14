@@ -62,6 +62,8 @@ constexpr double kLeadDecay = 0.02;
 constexpr double kLateRise = 0.25, kLateFall = 0.02, kIntervalRate = 0.1;
 constexpr std::size_t kMaxPeerSamples = 64;
 constexpr double kStillSpeed = 0.05; // m/s: a sample this slow is a peer standing still
+// The joint blocks kept for a participant: 0.8 s of them at 30 Hz, past any playout delay.
+constexpr std::size_t kMaxJointBlocks = 24;
 
 using cvc::physics::quat;
 using cvc::physics::vec3;
@@ -1459,11 +1461,11 @@ const cvc::physics::g1_walker *holon::walker(const std::string &pid) const {
 
 bool holon::humanoid_pose(const std::string &pid, cvc::ariadne::humanoid_pose &out) const {
   const cvc::physics::g1_walker *g = walker(pid);
-  if (!g) { // not run here: the relay's
+  if (!g) { // not run here: the relay's newest
     const auto it = _participants.find(pid);
-    if (it == _participants.end() || !it->second.have_relay_joints)
+    if (it == _participants.end() || it->second.relay_joints.empty())
       return false;
-    out = it->second.relay_joints;
+    out = it->second.relay_joints.back();
     return true;
   }
   const cvc::physics::body_state feet = _world->state(pid);
@@ -1476,15 +1478,111 @@ bool holon::humanoid_pose(const std::string &pid, cvc::ariadne::humanoid_pose &o
   return true;
 }
 
+namespace {
+// The joints at server tick T, eased between the two blocks around it (Q: oldest first); before
+// the oldest the oldest, past the newest the newest. Two blocks that do not fit together (another
+// skeleton, another joint count) are not eased: the nearer is shown.
+cvc::ariadne::humanoid_pose joints_at(const std::deque<cvc::ariadne::humanoid_pose> &q, double t) {
+  if (!(t > static_cast<double>(q.front().tick)))
+    return q.front();
+  if (t >= static_cast<double>(q.back().tick))
+    return q.back();
+  std::size_t i = 0;
+  while (i + 2 < q.size() && static_cast<double>(q[i + 1].tick) <= t)
+    ++i;
+  const cvc::ariadne::humanoid_pose &a = q[i], &b = q[i + 1];
+  const double u = (t - static_cast<double>(a.tick)) / static_cast<double>(b.tick - a.tick);
+  if (a.skeleton != b.skeleton || a.joints.size() != b.joints.size())
+    return u < 0.5 ? a : b;
+  cvc::ariadne::humanoid_pose out = a;
+  for (std::size_t k = 0; k < out.joints.size(); ++k)
+    out.joints[k] = a.joints[k] + (b.joints[k] - a.joints[k]) * u;
+  const cvc::physics::pose pelvis =
+      cvc::physics::interpolate(cvc::physics::pose{a.pelvis, a.pelvis_rotation},
+                                cvc::physics::pose{b.pelvis, b.pelvis_rotation}, u);
+  out.pelvis = pelvis.position;
+  out.pelvis_rotation = pelvis.rotation;
+  return out;
+}
+} // namespace
+
+bool holon::shown_humanoid_pose(const std::string &pid, cvc::ariadne::humanoid_pose &out) const {
+  if (walker(pid))
+    return humanoid_pose(pid, out); // run here: its robot's now
+  const auto it = _participants.find(pid);
+  if (it == _participants.end() || it->second.relay_joints.empty())
+    return false;
+  const participant &p = it->second;
+  const std::deque<cvc::ariadne::humanoid_pose> &q = p.relay_joints;
+  if (_role != holon_role::client || p.joints_seen < 2) {
+    out = q.back();
+    return true;
+  }
+  // The delay a peer's samples are played out at (present_peer): one interval, the jitter margin
+  // and a tick; a peer's joints never ahead of where its root is shown.
+  const double hi =
+      std::max(p.joints_interval + 1.0, static_cast<double>(_cfg.peer_max_delay_ticks));
+  const double delay =
+      std::min(hi, p.joints_interval + _cfg.peer_jitter_margin * p.joints_lateness + 1.0);
+  double t = _peer_clock + p.joints_lead - delay;
+  if (!p.local && p.have_sample)
+    t = std::min(t, p.render_tick);
+  out = joints_at(q, t);
+  out.tick = q.back().tick;
+  return true;
+}
+
 void holon::apply_humanoid_pose(const std::string &pid, const cvc::ariadne::humanoid_pose &pose) {
   const auto it = _participants.find(pid);
   if (it == _participants.end())
     return;
   participant &p = it->second;
-  if (p.have_relay_joints && pose.tick < p.relay_joints.tick)
+  std::deque<cvc::ariadne::humanoid_pose> &q = p.relay_joints;
+  if (!q.empty() && pose.tick < q.back().tick)
     return; // an older one, out of order (the fast lane)
-  p.relay_joints = pose;
-  p.have_relay_joints = true;
+  if (!q.empty() && pose.tick == q.back().tick) {
+    q.back() = pose;
+    return;
+  }
+  // The timeline (shown_humanoid_pose), measured as a peer's samples' is (receive_peer_sample).
+  const double now = _peer_clock;
+  const double lead = static_cast<double>(pose.tick) - now;
+  if (q.empty()) {
+    p.joints_lead = lead;
+    p.joints_last_arrival = now;
+    p.joints_lateness = 0.0;
+    p.joints_seen = 1;
+  } else {
+    const std::uint64_t span = pose.tick - q.back().tick;
+    p.joints_lead -= kLeadDecay * std::max(0.0, now - p.joints_last_arrival);
+    p.joints_last_arrival = now;
+    if (lead > p.joints_lead)
+      p.joints_lead = lead;
+    const double late = p.joints_lead - lead;
+    p.joints_lateness +=
+        (late > p.joints_lateness ? kLateRise : kLateFall) * (late - p.joints_lateness);
+    // The relay sends a block only when the joints changed, at most every joints_interval_ticks:
+    // a longer gap is joints that held still, then moved within the last interval. Hold them until
+    // then, and learn the interval only from blocks on the move.
+    const bool gap =
+        p.joints_seen >= 2 && static_cast<double>(span) > 2.0 * p.joints_interval + 1.0;
+    if (gap) {
+      const auto step = static_cast<std::uint64_t>(std::max(1.0, std::round(p.joints_interval)));
+      cvc::ariadne::humanoid_pose hold = q.back();
+      hold.tick = pose.tick - step;
+      q.push_back(hold);
+    } else {
+      const auto spanned =
+          static_cast<double>(std::min<std::uint64_t>(span, _cfg.max_peer_span_ticks));
+      p.joints_interval = p.joints_seen < 2
+                              ? spanned
+                              : p.joints_interval + kIntervalRate * (spanned - p.joints_interval);
+      p.joints_seen = 2;
+    }
+  }
+  q.push_back(pose);
+  while (q.size() > kMaxJointBlocks)
+    q.pop_front();
 }
 
 bool holon::motion(const std::string &pid, avatar_motion &out) const {
