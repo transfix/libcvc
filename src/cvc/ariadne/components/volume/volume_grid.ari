@@ -54,6 +54,11 @@
 #              (default volume_grid); give each include its own when a document has several grids
 #   view_size  a slice view's width and height in pixels (default 360; quad: each of the four)
 #   layout     switch | quad (default switch)
+#   tf_window  the id of a window of the document's that edits the transfer function (the
+#              transfer_function component's, say): the Transfer function tab then holds a button
+#              opening it in place of the editor (default "": the editor in the tab). A grid whose
+#              node draws another node's model (transfer_function: { follow: <id> }) gives the
+#              window editing that model; every editor on one model edits it and shows the others'.
 #
 # Use it:
 #     import: cvc://components/volume/volume_grid.ari
@@ -91,7 +96,7 @@ import:
 
 units:
   volume_grid:
-    args: { node: grid, title: Volume grid, id: volume_grid, view_size: 360, layout: switch }
+    args: { node: grid, title: Volume grid, id: volume_grid, view_size: 360, layout: switch, tf_window: "" }
     window: "{title}"
     id: "{id}"
     children:
@@ -102,7 +107,7 @@ units:
           - include: volume_grid_views
             args: { node: "{node}", id: "{id}", view_size: "{view_size}", layout: "{layout}" }
           - include: volume_grid_tools
-            args: { node: "{node}", id: "{id}" }
+            args: { node: "{node}", id: "{id}", tf_window: "{tf_window}" }
 
   volume_grid_views:
     args: { node: grid, id: volume_grid, view_size: 360, layout: switch }
@@ -250,7 +255,7 @@ units:
                 caption: 3D
 
   volume_grid_tools:
-    args: { node: grid, id: volume_grid }
+    args: { node: grid, id: volume_grid, tf_window: "" }
     type: group
     id: "{id}_tools"
     children:
@@ -422,8 +427,17 @@ units:
               - text: Renderer
                 bind: graphics.root.children.{node}.children.surfaces.children.volume.status
                 tooltip: "what draws the volume now, or what it waits for"
-              - include: transfer_function_editor
-                args: { node: "{node}", id: "{id}_tf", label: Colours }
+              # The editor here, or (tf_window) a button opening the document's window for it.
+              - type: group
+                id: "{id}_tf_here"
+                visible_when: (= "{tf_window}" "")
+                children:
+                  - include: transfer_function_editor
+                    args: { node: "{node}", id: "{id}_tf", label: Colours }
+              - button: Edit the transfer function
+                visible_when: (!= "{tf_window}" "")
+                on: (state-set "tree.{tf_window}.open" 1)
+                tooltip: "opens the transfer function's own window; every editor on the model edits it, and each shows the others' edits"
           - include: volume_grid_segmentation_tab
             tab: Segmentation
             args: { node: "{node}", id: "{id}" }

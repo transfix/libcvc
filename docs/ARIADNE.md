@@ -4157,7 +4157,11 @@ isosurfaces, shadows) and `volslice` view-aligned texture slices; `none` draws n
 own settings stay under `<node>.children.<kind>` (where `volren_controls` and `volslice_controls`
 bind) and a renderer switched back to finds them as it left them. `<node>.transfer_function` is
 one model bound to whichever renderer draws (`tf_binding_options::model_key`), so an edit carries
-over a switch; with `none` the model keeps its range and overlays. The node reads no file:
+over a switch; with `none` the model keeps its range and overlays. `transfer_function:` also
+takes `fit_opacity: true` (the seed's opacity fitted to the volume's histogram until someone
+edits it) and `follow: <id>` (draw the model of the node `<id>` beside it instead of one of its
+own; a `volume_grid` takes it too, so a main view and a volume grid share one transfer function):
+[TRANSFER_FUNCTIONS.md](TRANSFER_FUNCTIONS.md) §6. The node reads no file:
 `source:` resolves into `<node>.source.volume` as `volren`'s does (node_data.h: `{ node: <id> }`
 follows a `volume_grid` realized before it by its `grid.volume`, else that node's `volume`), the renderers draw
 the volume as it is held (its voxels shared), and a new volume at the key is drawn by the renderer

@@ -1534,6 +1534,18 @@ through a transfer function (`$defs/transfer_function`). It has two forms.
 A key of neither form warns. The node keeps its transfer function, as a model, at
 `<node>.transfer_function`, where a `tf_editor` edits it live.
 
+Two keys sit beside either form and say what the node does with its model:
+
+- **`fit_opacity: true`** fits the opacity to each volume's histogram while the model holds the
+  seed or an earlier fit: the commonest bin at either end of the axis, and the run of bins beside
+  it, is clear; past it a linear ramp to 1, cubed. An edit ends the fit. A value other than a flag
+  warns and is ignored.
+- **`follow: <id>`** (`volume_render` and `volume_grid`) draws through the model of the node `<id>`
+  beside this one, at `<id>.transfer_function`, instead of one of its own: this node seeds, ranges
+  and publishes nothing, and an edit to that model redraws both. An id that names no node beside
+  this one warns and is ignored, and so does `follow:` on a `volume_slice` (it shares a plane's
+  model through `volume_of:`).
+
 **Guide:** §5.4, §5.18.
 
 ### 9.6 Custom node types

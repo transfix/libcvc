@@ -164,6 +164,7 @@ std::shared_ptr<GraphicsNode> realize_followed_slice(SceneGraph &sg, const ari::
 
   tf_binding_options opt;
   opt.seed = transfer_function_prop(n, warnings);
+  apply_transfer_function_options(n, *vn, opt, false, warnings);
   opt.volume_source = [follower]() { return follower->histogramVolume(); };
   const std::shared_ptr<const cvc::volume> now = follower->histogramVolume();
   attach_transfer_function(out, vn, tf_target::volume_slice, now ? *now : cvc::volume(app), opt,
@@ -295,6 +296,7 @@ std::shared_ptr<GraphicsNode> realize_volume_slice(SceneGraph &sg, const ari::Sc
   }
   tf_binding_options opt;
   opt.seed = transfer_function_prop(n, warnings);
+  apply_transfer_function_options(n, *vn, opt, false, warnings);
   attach_transfer_function(out, vn, tf_target::volume_slice, bound, opt, warnings);
 
   vn->setSource(src); // cuts and colours the first plane now
@@ -327,8 +329,8 @@ cvc::tf::model transfer_function_value(const ari::Value &tv, const std::string &
     m = cvc::tf::model::preset(t->str("preset"));
   ari::Value rest;
   rest.kind = ari::Value::Kind::Map;
-  for (const auto &e : t->entries)
-    if (e.first != "preset")
+  for (const auto &e : t->entries) // fit_opacity and follow are the binding's, not the model's
+    if (e.first != "preset" && e.first != "fit_opacity" && e.first != "follow")
       rest.entries.push_back(e);
   if (rest.entries.empty())
     return m;
@@ -354,6 +356,42 @@ cvc::tf::model transfer_function_value(const ari::Value &tv, const std::string &
     m.resolution = given.resolution;
   m.normalize();
   return m;
+}
+
+std::string apply_transfer_function_options(const ari::SceneNode &n, const GraphicsNode &node,
+                                            tf_binding_options &opt, bool allow_follow,
+                                            std::vector<std::string> *warnings) {
+  const ari::Value *t = n.props.find("transfer_function");
+  if (!t || !t->is_map())
+    return {};
+  const std::string where = "ari: scene node '" + n.id + "': transfer_function: ";
+  if (t->has("fit_opacity")) {
+    const std::string v = t->str("fit_opacity");
+    if (v == "true" || v == "1" || v == "yes")
+      opt.fit_opacity = true;
+    else if (v != "false" && v != "0" && v != "no")
+      warn(warnings, where + "fit_opacity: '" + v + "' is not true or false -- ignored");
+  }
+  if (!t->has("follow"))
+    return {};
+  const std::string id = t->str("follow");
+  if (!allow_follow) {
+    warn(warnings, where + "follow: is volume_render's and volume_grid's (a volume_slice shares "
+                           "a plane's model through volume_of:) -- ignored");
+    return {};
+  }
+  const std::string self = node.stateName(), name = node.getName();
+  if (id.empty() || id == n.id || id.find('.') != std::string::npos || self.size() <= name.size() ||
+      self.compare(self.size() - name.size(), name.size(), name) != 0) {
+    warn(warnings, where + "follow: '" + id + "' does not name a node beside this one -- ignored");
+    return {};
+  }
+  // A sibling's state path is this node's with the other id in place of its own (both under the
+  // parent's "children.").
+  opt.model_key = self.substr(0, self.size() - name.size()) + id + ".transfer_function";
+  opt.publish = false;
+  opt.fit_opacity = false; // the followed node's to do, on its own binding
+  return opt.model_key;
 }
 
 void register_volume_slice_node_type(cvc::app &app) {
