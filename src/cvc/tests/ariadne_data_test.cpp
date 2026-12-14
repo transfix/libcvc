@@ -1034,6 +1034,36 @@ TEST(AriadneData, AHostIsNotIdleWhileALoadRuns) {
   EXPECT_TRUE(art.idle());
 }
 
+// DataWait::yield lets a browser's page run between looks (data.h, CVC-DBG/cvcdbg#341); off a
+// browser's main thread, as here, it waits as a sleeping wait does: to its timeout while the load
+// runs, and true once it is ready.
+TEST(AriadneData, AYieldingWaitWaitsAsASleepingOneOffABrowsersMainThread) {
+  cvc::app app;
+  auto release = std::make_shared<std::atomic<bool>>(false);
+  cvc::ariadne::register_data_generator(app, "slow", [release](cvc::ariadne::DataDecode &d) {
+    while (!release->load())
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    d.out("answer").value(std::string("42"));
+    return std::vector<cvc::archive::file>();
+  });
+  auto store = DataStore::of(app);
+  DataSpec spec;
+  spec.name = "m";
+  spec.generate = "slow";
+  store->bind("", spec);
+  const auto start = std::chrono::steady_clock::now();
+  EXPECT_FALSE(store->wait("data.m", 0.1, cvc::ariadne::DataWait::yield));
+  EXPECT_GE(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), 0.1)
+      << "it waited out its timeout";
+  release->store(true);
+  ASSERT_TRUE(store->wait("data.m", 30, cvc::ariadne::DataWait::yield))
+      << cvc::state::instance(app)("data.m.error").value();
+  cvc::state *answer = cvc::state::instance(app).findThroughLinks("data.m.answer");
+  ASSERT_NE(answer, nullptr);
+  EXPECT_EQ(answer->value(), "42");
+  EXPECT_FALSE(store->wait("data.none", 30, cvc::ariadne::DataWait::yield)) << "no such dataset";
+}
+
 // A slot that says when it goes. Two of them, the first and the last by key, so one goes before
 // the data store's whatever order the app's map destroys its slots in.
 template <int N> struct teardown_canary {

@@ -262,6 +262,13 @@ std::string data_key(const DataSpec &spec);
 // ~/.cache/cvc/data). Empty where there is none (a browser): downloads are not kept.
 std::string data_cache_dir();
 
+// How DataStore::wait passes the time between its looks at a dataset's status.
+enum class DataWait {
+  sleep, // the calling thread sleeps
+  yield, // on a browser's main thread, in a module linked with -sJSPI or -sASYNCIFY, the page
+         // runs (emscripten_sleep); anywhere else, as sleep
+};
+
 // The app's data store: the one load per request, the workers doing them, and the links that
 // name them. Shared by every document and host in the app, and kept as long as the app is: when
 // the app's state tree goes, the store stops (a load still running writes nothing more) and goes.
@@ -344,7 +351,23 @@ public:
 
   // Wait until the node at `path` (a store path or a link to one) is ready or failed, at most
   // `timeout_seconds` (negative: as long as it takes). True when it is ready.
-  bool wait(const std::string &path, double timeout_seconds = -1.0);
+  //
+  // On a browser's main thread a wait that sleeps (DataWait::sleep) can wait for nothing:
+  //  - A threaded build (-pthread) runs each load on a std::thread. When the pthread pool
+  //    (-sPTHREAD_POOL_SIZE) has no Worker free, the thread needs a new Worker, and the browser
+  //    starts one only after main returns to its event loop. So the load never starts, and the
+  //    wait runs to its timeout (CVC-DBG/cvcdbg#341: demo3's own threads held the whole pool).
+  //  - A build without threads reads a picked file (DataSpec::file) on the page's event loop, so
+  //    the wait returns false at once while the file is unread.
+  // DataWait::yield lets the page run between looks instead, which needs the module linked with
+  // -sJSPI or -sASYNCIFY (without either it sleeps). Under JSPI the module suspends there, which
+  // works only with no JS frame between the export the page called and the wait: a wait reached
+  // from main(), or a loop main runs, can yield; one reached from a callback the page makes (a DOM
+  // or SDL event, an emscripten_set_main_loop frame) throws SuspendError. Under Asyncify the stack
+  // unwinds instead, and the same rule holds (and, under -sASYNCIFY_IGNORE_INDIRECT, no indirect
+  // call between). So the caller says when its stack can yield. A host whose wait runs in such a
+  // callback polls data_status() from one frame to the next instead of waiting.
+  bool wait(const std::string &path, double timeout_seconds = -1.0, DataWait how = DataWait::sleep);
 
   // Whether a load is running now (a worker that has not finished): what a host's settle waits
   // for besides its requests (AppRuntime::idle), so a snapshot shows a dataset that was loading.
