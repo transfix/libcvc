@@ -1475,6 +1475,22 @@ License: the PDB archive's files are free of copyright restrictions, under CC0 1
 (public domain dedication), https://creativecommons.org/publicdomain/zero/1.0/. The wwPDB asks
 that users cite the structures' authors.
 
+## F2Dock's own test files
+
+- `src/cvc/tests/data/f2dock-goldens/1ACB.inp` -- F2Dock's parameter file for its 1ACB test (the
+  alpha-chymotrypsin / eglin c complex), from `tests/1ACB.inp`.
+- `src/cvc/tests/data/f2dock-goldens/1ACB_smoke_out.txt` and `1A2K_smoke_out.txt` -- the pose
+  tables F2Dock wrote in its own smoke tests (54 and 108 poses, 32 columns), from
+  `tests/integration/expected/`.
+
+`cvc::mol`'s docking reader and writer (`inc/cvc/mol/dock_io.h`) are tested against these: the
+format they must read is the one the engine writes.
+
+Source: transfix/F2Dock at `bfd4a19` (the files' own last change, `74df56dc`).
+
+License: LGPL-2.1, The University of Texas at Austin (F2Dock's `LICENSE`), the same terms as
+libcvc.
+
 ## CMake modules (build scripts only)
 
 These run at configure time; nothing from them is compiled or installed.

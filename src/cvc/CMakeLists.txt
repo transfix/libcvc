@@ -416,6 +416,8 @@ set(SOURCE_FILES
   utility/xml_lite.cpp
   mol/blur.cpp
   mol/cif.cpp
+  mol/dock.cpp
+  mol/dock_io.cpp
   mol/f2d.cpp
   mol/f2d_io.cpp
   mol/groups.cpp

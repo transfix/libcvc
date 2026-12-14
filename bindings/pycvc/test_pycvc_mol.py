@@ -4,7 +4,9 @@ facts, every writer's round trip, mmCIF read as its PDB file, 120 chains named p
 (each kept apart, listed, hidden alone), a file's IOError and a parameter's ValueError, a molecule
 built in Python, the view, the group tree against TexMol's
 (tools/texmol-goldens), the torsions, the blur (its functions, box and colours), the GIL released
-during a call, and the jobs' steps, cancel and the app they keep alive."""
+during a call, the jobs' steps, cancel and the app they keep alive, and a whole docking run from
+Python (T4): the parameters, the .inp, F2Dock's own pose table read back, and a pose applied to the
+ligand, which is what the F2Dock service of arisrvx does."""
 
 import gc
 import math
@@ -18,6 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "..", "..")
 GRL = os.path.join(REPO, "examples", "data", "molecules", "1grl.pdb")
 GOLDENS = os.path.join(REPO, "src", "cvc", "tests", "data", "texmol-goldens")
+F2DOCK = os.path.join(REPO, "src", "cvc", "tests", "data", "f2dock-goldens")
 
 app = pycvc.make_app()
 grl = pycvc.read_molecule(app, GRL)
@@ -397,6 +400,105 @@ def test_make_f2d():
     raises(ValueError, pycvc.make_f2d, pqr, points, role="bystander")
     raises(ValueError, pycvc.make_f2d, pqr, [("X", 0, 0, 0)])
     raises(ValueError, pycvc.make_f2d, pqr, [("I", 0, 0)])
+
+
+def test_dock_params_and_input():
+    # The defaults are F2DockClient's, and dock_preset gives a complex type's weights.
+    p = pycvc.dock_params()
+    assert p.rotations == 54000 and p.solutions == 20000 and p.threads == 4
+    assert p.validate() == []
+    assert p.get_text("complex") == "unknown"
+    e = pycvc.dock_preset("enzyme")
+    assert e.get_text("complex") == "enzyme"
+    assert (e.core_core_weight, e.peaks_per_rotation) == (5.0, 2)
+    assert math.isclose(e.skin_skin_weight, 0.78)
+    # The keywords come over the preset, and an unknown one is a TypeError.
+    tuned = pycvc.dock_preset("antibody", solutions=5000, threads=8, rerank=True)
+    assert (tuned.solutions, tuned.threads, tuned.rerank) == (5000, 8, True)
+    assert math.isclose(tuned.core_core_weight, 31.0)
+    raises(TypeError, pycvc.dock_preset, "enzyme", nope=1)
+    raises(ValueError, pycvc.dock_preset, "bystander")
+    bad = pycvc.dock_params()
+    bad.grid_spacing = 0.0
+    assert any("grid_spacing" in why for why in bad.validate())
+    assert "dock_params(" in repr(p) and len(pycvc.dock_params.fields()) == 23
+
+    # The run's input, as a service builds it: the parameters and the files it names.
+    i = pycvc.make_dock_input(e, receptor_f2d="r.f2d", ligand_f2d="l.f2d", output="r_out.txt",
+                              extra={"numFreq": "64"})
+    assert i.params.get_text("complex") == "enzyme"
+    assert i.inputs.receptor_f2d == "r.f2d" and i.inputs.output == "r_out.txt"
+    assert i.inputs.extra == {"numFreq": "64"}
+    text = pycvc.dock_input_text(i)
+    assert "complexType E" in text and "staticMolecule r.f2d" in text and "numFreq 64" in text
+    back = pycvc.dock_input_from_text(text)
+    assert back.params.rotations == i.params.rotations
+    assert back.inputs.ligand_f2d == "l.f2d" and back.inputs.extra == {"numFreq": "64"}
+    raises(TypeError, pycvc.make_dock_input, e, nope="x")
+    with tempfile.TemporaryDirectory() as d:
+        job = os.path.join(d, "job.inp")
+        pycvc.write_dock_input(app, i, job)
+        read = pycvc.read_dock_input(app, job)
+        assert read.params.get_text("complex") == "enzyme"
+        assert read.inputs.output == "r_out.txt"
+        raises(IOError, pycvc.read_dock_input, app, os.path.join(d, "missing.inp"))
+    # F2Dock's own file (transfix/F2Dock tests/1ACB.inp).
+    f2dock = pycvc.read_dock_input(app, os.path.join(F2DOCK, "1ACB.inp"))
+    assert f2dock.params.get_text("complex") == "enzyme"
+    assert (f2dock.params.rotations, f2dock.params.rerank_count) == (100000, 2000)
+    assert f2dock.inputs.ligand_f2d == "tests/1ACB_L_U.f2d"
+
+
+def test_dock_results_and_poses():
+    # F2Dock's own smoke-test table, read as a service reads what the engine wrote.
+    out = os.path.join(F2DOCK, "1ACB_smoke_out.txt")
+    r = pycvc.read_dock_results(app, out)
+    assert len(r) == len(r.poses) == 54 and not r.reranked
+    with open(out) as f:
+        assert len(pycvc.dock_results_from_text(f.read()).poses) == 54
+    best = r.poses[0]  # best first, where the file writes them worst first
+    assert best.rank == 1 and math.isclose(best.score, 85.06497)
+    assert math.isclose(best.rmsd, 46.0) and best.clashes == 0
+    assert len(best.transform) == 12
+    assert [round(v, 3) for v in best.translation] == [29.007, 2.828, 23.364]
+    assert r.pose(18).rank == 18 and math.isclose(r.pose(18).rmsd, 16.1)
+    assert r.pose(99) is None
+    s = r.statistics
+    assert (s.columns, s.peaks, s.rotations, s.best_rank) == (32, 54, 54, 18)
+    assert math.isclose(s.grid_spacing, 1.129099) and math.isclose(s.best_rmsd, 16.1)
+    assert s.hits_in_range == [0, 0, 0, 0, 0, 0]
+    assert len(s.centers) == 1 and len(s.centers[0]) == 3
+    assert s.parameters["numThreads"] == "1" and s.parameter("numfreq") == "98"
+    assert "54 poses" in repr(r) and "rank 1" in repr(best)
+
+    # Written and read again: the same poses at the file's precision.
+    with tempfile.TemporaryDirectory() as d:
+        saved = os.path.join(d, "poses.out")
+        pycvc.write_dock_results(app, r, saved)
+        again = pycvc.read_dock_results(app, saved)
+        assert len(again.poses) == 54
+        assert all(a.rank == b.rank and math.isclose(a.score, b.score, abs_tol=1e-5)
+                   for a, b in zip(r.poses, again.poses))
+        assert pycvc.dock_results_text(again).count("COLNAME") == 32
+    raises(IOError, pycvc.dock_results_from_text, "# nothing\n")
+
+    # The pose applied to the ligand, which is what a service hands back: x' = M x + t.
+    posed = pycvc.apply_pose(grl, best)
+    assert len(posed.atoms) == len(grl_atoms)
+    moved = posed.atoms[0]
+    assert not math.isclose(moved.x, grl_atoms[0].x) and moved.name == grl_atoms[0].name
+    assert math.isclose(pycvc.pose_rmsd(grl, grl), 0.0)
+    shift = pycvc.dock_pose()
+    shift.transform = [1, 0, 0, 3, 0, 1, 0, 0, 0, 0, 1, 4]
+    assert math.isclose(pycvc.pose_rmsd(grl, pycvc.apply_pose(grl, shift)), 5.0)
+    assert pycvc.posed_points([1, 2, 3], shift) == [4.0, 2.0, 7.0]
+    raises(ValueError, pycvc.posed_points, [1, 2], shift)
+
+    def short_transform():
+        shift.transform = [1, 2, 3]
+
+    raises(ValueError, short_transform)
+    raises(ValueError, pycvc.pose_rmsd, grl, pycvc.molecule())
 
 
 def test_the_gil_is_released():
