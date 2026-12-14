@@ -9914,13 +9914,14 @@ std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
   std::string why;
   slot.process = sandboxes_->start(slot.as, &why);
   slot.responding = true;
-  // SH17d what it binds is decoded in its process: the store sends its scope's requests there, and
-  // the image cache its widgets' pictures.
+  // SH17d what it binds is decoded in its process: the store sends its scope's requests there, the
+  // image cache its widgets' pictures, and its scene's nodes the files they name (SH17d-6).
   if (!slot.decodes) {
     slot.decodes = std::make_shared<SandboxDecodeRoute>();
     const std::string scope = resolve_bind(slot.parent_scope, "includes." + slot.as);
     DataStore::of(app)->set_decode_route(scope, SandboxDecodeRoute::route_of(slot.decodes));
     image_cache().set_decode_route(scope, SandboxDecodeRoute::picture_route_of(slot.decodes));
+    set_scene_source_route(app, scope, SandboxDecodeRoute::scene_route_of(slot.decodes));
   }
   slot.decodes->set_process(slot.process);
   return slot.process ? std::string() : why;

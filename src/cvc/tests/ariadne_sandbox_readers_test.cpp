@@ -16,7 +16,8 @@
 // SH17d-4a: a mount's pictures too, which the image cache sends to its process. SH17d-4b: the
 // shell's decode-only process, for the pictures the cache is asked to decode apart (applications'
 // icons). SH17d-5: an application's rasters, painted in its process and shown here: what its
-// process sends of them, and what the shell takes.
+// process sends of them, and what the shell takes. SH17d-6: the files a mounted scene's nodes
+// name (a mesh, a volume, a texture), parsed in its process.
 
 #include "temp_path.h"
 
@@ -29,6 +30,8 @@
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_rasters.h>
 #include <cvc/ariadne/sandbox_readers.h>
+#include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_geometry.h>
 #include <cvc/ariadne/stream/raster.h>
 #include <cvc/ariadne/stream/stream.h>
 #include <cvc/ariadne/stream/stream_channel.h>
@@ -41,6 +44,7 @@
 #include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
 #include <cvc/image/image_encode.h>
+#include <cvc/model/model.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_codec_registry.h>
 #include <cvc/state/state_exec/builtins.h>
@@ -867,4 +871,168 @@ TEST(Rasters, TheShellRefusesWhatIsNoRasterOfItsApplication) {
       raster_msg({{"k", se::value_t("raster-closed")}, {"token", se::value_t(token)}}), why));
   EXPECT_EQ(relays.count(), ca::kSandboxRastersMax - 1);
   EXPECT_FALSE(relays.take("raster-what", raster_msg({}), why));
+}
+
+// ── SH17d-6: a mounted scene's sources, parsed in its process ──
+
+namespace {
+
+// A node whose source: is `uri` (a file in `dir`), whose files the process of scope `process`
+// parses ("": here).
+ca::SceneNode node_naming(const fs::path &dir, const std::string &uri, const std::string &process) {
+  ca::SceneNode n;
+  n.id = "n";
+  n.source_file = uri;
+  n.base_dir = dir.generic_string();
+  n.process = process;
+  return n;
+}
+
+} // namespace
+
+// A node's mesh, volume and texture, parsed in its process, come back as they are read here: the
+// same points and triangles, the same voxels, the same pixels. What the shell holds of them counts
+// for the mount, by node and key.
+TEST_F(Readers, AScenesSourcesAreParsedThereAsTheyAreReadHere) {
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  std::ofstream(dir / "m.off", std::ios::binary) << "OFF\n4 2 0\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n"
+                                                    "3 0 1 2\n3 1 3 2\n";
+  cvc::volume vol(here, cvc::dimension(3, 4, 5), cvc::Float, cvc::bounding_box(0, 0, 0, 2, 3, 4));
+  for (int k = 0; k < 5; ++k)
+    for (int j = 0; j < 4; ++j)
+      for (int i = 0; i < 3; ++i)
+        vol(i, j, k, i + 10.0 * j + 100.0 * k);
+  vol.write((dir / "v.rawiv").generic_string());
+  std::ofstream(dir / "t.png", std::ios::binary) << png_of(5, 3);
+  const std::string base = dir.generic_string();
+
+  const ca::SceneNode h = node_naming(dir, "m.off", ""), t = node_naming(dir, "m.off", "m");
+  const ca::ResolvedFile mf = ca::resolve_node_file(here, "m.off", base);
+  ASSERT_TRUE(mf.ok) << mf.error;
+  const cvc::geometry gh = ca::read_scene_source_mesh(here, h, "source", "m.off", mf);
+  const cvc::geometry gt = ca::read_scene_source_mesh(shell, t, "source", "m.off", mf);
+  ASSERT_EQ(gh.const_points().size(), 4u);
+  EXPECT_EQ(gt.const_points(), gh.const_points());
+  EXPECT_EQ(gt.const_tris(), gh.const_tris());
+
+  const ca::ResolvedFile vf = ca::resolve_node_file(here, "v.rawiv", base);
+  const cvc::volume vh = ca::read_scene_source_volume(here, h, "source", "v.rawiv", vf);
+  const cvc::volume vt = ca::read_scene_source_volume(shell, t, "source", "v.rawiv", vf);
+  ASSERT_EQ(vt.XDim(), vh.XDim());
+  ASSERT_EQ(vt.YDim(), vh.YDim());
+  ASSERT_EQ(vt.ZDim(), vh.ZDim());
+  for (int k = 0; k < 5; ++k)
+    for (int j = 0; j < 4; ++j)
+      for (int i = 0; i < 3; ++i)
+        EXPECT_EQ(vt(i, j, k), vh(i, j, k)) << i << "," << j << "," << k;
+
+  const ca::ResolvedFile tf = ca::resolve_node_file(here, "t.png", base);
+  const cvc::image ph = ca::read_scene_source_picture(here, h, "texture", "t.png", tf);
+  const cvc::image pt = ca::read_scene_source_picture(shell, t, "texture", "t.png", tf);
+  EXPECT_TRUE(same_pixels(pt, ph)) << pt.width() << "x" << pt.height();
+
+  EXPECT_EQ(route->stats().decoded, 3u);
+  EXPECT_EQ(route->stats().pictures, 1u);
+  EXPECT_EQ(route->stats().failed, 0u);
+  EXPECT_GE(route->held_bytes(), 5u * 3u * 4u) << "the texture, the mesh and the volume";
+}
+
+// A node of a scope with no route, or whose route's process has gone, is never read here instead:
+// it fails saying so, naming the node.
+TEST_F(Readers, ANodeWhoseProcessIsNotRunningIsNotReadHere) {
+  std::ofstream(dir / "m.off", std::ios::binary) << "OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+  const ca::SceneNode n = node_naming(dir, "m.off", "s");
+  cvc::geometry g;
+  std::shared_ptr<const cvc::height_field> field;
+  std::vector<std::string> w;
+  EXPECT_FALSE(ca::read_scene_node_geometry(shell, n, g, field, &w));
+  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': its sandbox process is not running"});
+
+  ca::set_scene_source_route(shell, "s", ca::SandboxDecodeRoute::scene_route_of(route));
+  w.clear();
+  ASSERT_TRUE(ca::read_scene_node_geometry(shell, n, g, field, &w)) << ::testing::PrintToString(w);
+  EXPECT_EQ(g.const_points().size(), 3u);
+  EXPECT_EQ(route->stats().decoded, 1u);
+
+  route.reset(); // the mount's route goes with its slot
+  w.clear();
+  EXPECT_FALSE(ca::read_scene_node_geometry(shell, n, g, field, &w));
+  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': its sandbox process is not running"});
+  ca::set_scene_source_route(shell, "s", {});
+  w.clear();
+  EXPECT_FALSE(ca::read_scene_node_geometry(shell, n, g, field, &w));
+  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': its sandbox process is not running"});
+}
+
+// What the shell refuses of a scene source, by name: the reader's own error (in its words, as the
+// data decoder says them), a buffer past what the mount may still take, and what crosses from no
+// process yet: a model's clips and a heightfield's file.
+TEST_F(Readers, WhatTheShellRefusesOfASceneSourceIsRefusedByName) {
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  const std::string base = dir.generic_string();
+  const auto words = [&](auto &&read) {
+    try {
+      read();
+      return std::string();
+    } catch (const std::exception &e) {
+      return std::string(e.what());
+    }
+  };
+
+  std::ofstream(dir / "bad.off", std::ios::binary) << "OFF\nnot a mesh";
+  const ca::SceneNode bad = node_naming(dir, "bad.off", "m");
+  const ca::ResolvedFile bf = ca::resolve_node_file(shell, "bad.off", base);
+  const std::string own = at_home(spec_as("mesh"), one("bad.off", "OFF\nnot a mesh"));
+  ASSERT_FALSE(own.empty());
+  EXPECT_EQ(words([&] { ca::read_scene_source_mesh(shell, bad, "source", "bad.off", bf); }), own);
+
+  cvc::volume vol(here, cvc::dimension(32, 32, 32), cvc::Float);
+  vol.write((dir / "big.rawiv").generic_string());
+  const ca::SceneNode big = node_naming(dir, "big.rawiv", "m");
+  const ca::ResolvedFile vf = ca::resolve_node_file(shell, "big.rawiv", base);
+  route->set_room(64 << 10);
+  const std::string why =
+      words([&] { ca::read_scene_source_volume(shell, big, "source", "big.rawiv", vf); });
+  EXPECT_EQ(why.rfind("a buffer of ", 0), 0u) << why;
+  EXPECT_TRUE(contains(why, "bytes that may be taken")) << why;
+  route->set_room(~std::uint64_t{0});
+  EXPECT_EQ(words([&] { ca::read_scene_source_volume(shell, big, "source", "big.rawiv", vf); }),
+            "");
+
+  std::vector<std::string> w;
+  cvc::model model;
+  EXPECT_FALSE(ca::read_scene_node_model(shell, big, model, &w));
+  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': its model's clips are not read in "
+                                        "its sandbox process (only its mesh is)"});
+  ca::SceneNode dem = node_naming(dir, "", "m");
+  dem.has_heightfield = true;
+  dem.heightfield.file = "dem.npy";
+  cvc::geometry g;
+  std::shared_ptr<const cvc::height_field> field;
+  w.clear();
+  EXPECT_FALSE(ca::read_scene_node_geometry(shell, dem, g, field, &w));
+  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': heightfield: its file is not read in "
+                                        "its sandbox process (only meshes, volumes and pictures "
+                                        "are)"});
+}
+
+// AppRuntime stamps a mount's scene with its process before it is realized: every node, each one's
+// children, and the document's assets.
+TEST(AriSceneSources, StampingAScenesProcessReachesEveryNode) {
+  ca::Scene s;
+  s.nodes.resize(2);
+  s.nodes[0].children.resize(1);
+  s.nodes[0].children[0].children.resize(2);
+  s.assets.resize(1);
+  s.assets[0].source.children.resize(1);
+  ca::stamp_scene_process(s, "ui.shell.includes.x");
+  std::vector<const ca::SceneNode *> all{&s.nodes[0],
+                                         &s.nodes[1],
+                                         &s.nodes[0].children[0],
+                                         &s.nodes[0].children[0].children[0],
+                                         &s.nodes[0].children[0].children[1],
+                                         &s.assets[0].source,
+                                         &s.assets[0].source.children[0]};
+  for (const ca::SceneNode *n : all)
+    EXPECT_EQ(n->process, "ui.shell.includes.x");
 }

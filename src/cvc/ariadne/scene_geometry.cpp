@@ -19,15 +19,20 @@
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_geometry.h>
 #include <cvc/ariadne/uri.h> // a node's source: URI to a local path (temp-file bridge)
+#include <cvc/core/app.h>
 #include <cvc/geometry/geometry_file_io.h>
 #include <cvc/geometry/height_field.h>
+#include <cvc/image/image.h>
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h>
+#include <cvc/volume/volume.h>
 #include <cvc/world/generated_world.h> // source.heightfield.generator: a cvc::world terrain
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 
@@ -39,6 +44,47 @@ namespace {
 void warn(std::vector<std::string> *w, const std::string &m) {
   if (w)
     w->push_back(m);
+}
+
+// SH17d-6 the app's scene-source routes, by the scope whose nodes they decode.
+struct scene_source_routes {
+  static constexpr const char *app_slot = "cvc.ariadne.scene-source-routes";
+  std::mutex m;
+  std::map<std::string, SceneSourceRoute> routes;
+};
+
+// A resolved file's bytes, as the shell fetched it.
+std::shared_ptr<const std::string> file_bytes(const std::string &path) {
+  std::ifstream in(std::filesystem::path(path), std::ios::binary);
+  if (!in)
+    throw std::runtime_error("cannot read '" + path + "'");
+  std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  return std::make_shared<const std::string>(std::move(bytes));
+}
+
+// Node n's file `f`, which its `key` names (`uri` as written), decoded `as` in its process.
+SceneSourceDecoded decode_in_process(cvc::app &app, const SceneNode &n, const std::string &key,
+                                     const std::string &as, const std::string &uri,
+                                     const ResolvedFile &f) {
+  SceneSourceRoute route;
+  {
+    scene_source_routes &r = app.slot<scene_source_routes>();
+    std::lock_guard<std::mutex> l(r.m);
+    const auto it = r.routes.find(n.process);
+    if (it != r.routes.end())
+      route = it->second;
+  }
+  if (!route)
+    throw std::runtime_error("its sandbox process is not running");
+  SceneSourceAsk ask;
+  ask.node = n.id;
+  ask.key = key;
+  ask.as = as;
+  ask.uri = uri;
+  ask.name = std::filesystem::path(f.path).filename().string();
+  ask.bytes = file_bytes(f.path);
+  ask.sandbox = n.sandbox ? n.sandbox->principal : std::string();
+  return route(app, ask);
 }
 
 // §13.4: resolve a node's source: URI to a local path a reader (read_geometry / cvc::volume) can
@@ -390,6 +436,9 @@ bool read_scene_node_geometry(cvc::app &ctx, const SceneNode &n, cvc::geometry &
     try {
       ResolvedFile dem; // alive while the field is made (a fetched URI's temp file)
       if (!n.heightfield.file.empty()) {
+        if (!n.process.empty()) // SH17d-6 a DEM is not parsed in a sandbox process yet
+          throw std::runtime_error("its file is not read in its sandbox process (only meshes, "
+                                   "volumes and pictures are)");
         dem = resolve_to_file(ctx, n.heightfield.file, n.base_dir);
         if (!dem.ok)
           throw std::runtime_error("file " + dem.error);
@@ -417,7 +466,7 @@ bool read_scene_node_geometry(cvc::app &ctx, const SceneNode &n, cvc::geometry &
     if (!src.ok)
       return false;
     try {
-      geom = read_scene_mesh_file(ctx, src.path, n.sandbox != nullptr);
+      geom = read_scene_source_mesh(ctx, n, "source", n.source_file, src);
     } catch (const std::exception &e) {
       warn(warnings, "ari: scene node '" + n.id + "': " + e.what());
       return false;
@@ -448,6 +497,13 @@ bool read_scene_node_model(cvc::app &ctx, const SceneNode &n, cvc::model &model,
     warn(warnings, "ari: scene node '" + n.id + "' draws no model file");
     return false;
   }
+  if (!n.process.empty()) {
+    // SH17d-6 a model's clips, skins and morph targets do not cross from a sandbox process yet:
+    // only its merged mesh does (read_scene_source_mesh). Never read here instead.
+    warn(warnings, "ari: scene node '" + n.id + "': its model's clips are not read in its " +
+                       "sandbox process (only its mesh is)");
+    return false;
+  }
   ResolvedFile src = resolve_source(ctx, n, warnings);
   if (!src.ok)
     return false;
@@ -461,6 +517,59 @@ bool read_scene_node_model(cvc::app &ctx, const SceneNode &n, cvc::model &model,
     return false;
   }
   return true;
+}
+
+void set_scene_source_route(cvc::app &app, const std::string &scope, SceneSourceRoute route) {
+  scene_source_routes &r = app.slot<scene_source_routes>();
+  std::lock_guard<std::mutex> l(r.m);
+  if (route)
+    r.routes[scope] = std::move(route);
+  else
+    r.routes.erase(scope);
+}
+
+void stamp_scene_process(Scene &scene, const std::string &scope) {
+  const auto stamp = [&scope](auto &self, std::vector<SceneNode> &nodes) -> void {
+    for (SceneNode &n : nodes) {
+      n.process = scope;
+      self(self, n.children);
+    }
+  };
+  stamp(stamp, scene.nodes);
+  for (SceneAsset &a : scene.assets) {
+    a.source.process = scope;
+    stamp(stamp, a.source.children);
+  }
+}
+
+cvc::geometry read_scene_source_mesh(cvc::app &app, const SceneNode &n, const std::string &key,
+                                     const std::string &uri, const ResolvedFile &f) {
+  if (n.process.empty())
+    return read_scene_mesh_file(app, f.path, n.sandbox != nullptr);
+  const SceneSourceDecoded d = decode_in_process(app, n, key, "mesh", uri, f);
+  if (!d.mesh)
+    throw std::runtime_error("its sandbox process sent no mesh");
+  return *d.mesh;
+}
+
+cvc::volume read_scene_source_volume(cvc::app &app, const SceneNode &n, const std::string &key,
+                                     const std::string &uri, const ResolvedFile &f) {
+  if (n.process.empty())
+    return cvc::volume(app, f.path); // reads on construct; throws on a bad file
+  const SceneSourceDecoded d = decode_in_process(app, n, key, "volume", uri, f);
+  if (!d.volume)
+    throw std::runtime_error("its sandbox process sent no volume");
+  return *d.volume;
+}
+
+cvc::image read_scene_source_picture(cvc::app &app, const SceneNode &n, const std::string &key,
+                                     const std::string &uri, const ResolvedFile &f) {
+  if (n.process.empty())
+    return cvc::read_image(app, f.path);
+  const SceneSourceDecoded d = decode_in_process(app, n, key, "picture", uri, f);
+  if (!d.picture)
+    throw std::runtime_error("its sandbox process sent no picture");
+  return *d.picture;
 }
 
 void multiply_matrix4(const double a[16], const double b[16], double out[16]) {

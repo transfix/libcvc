@@ -32,11 +32,17 @@
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/sandbox_process.h>
+#include <cvc/ariadne/sandbox_readers.h>
+#include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_adapter.h>
+#include <cvc/ariadne/scene_geometry.h>
 #include <cvc/ariadne/tvision_backend.h>
 #include <cvc/core/app.h>
 #include <cvc/core/exec_pool.h>
 #include <cvc/core/notify.h>
 #include <cvc/core/process.h>
+#include <cvc/geometry/geometry.h>
+#include <cvc/geometry/height_field.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/value_cbor.h>
 #include <cvc/state/state_transport_pipe.h>
@@ -895,10 +901,49 @@ bool posted(cvc::app &app, const std::string &part) {
   return false;
 }
 
+// SH17d-6 a scene adapter that draws mounts by reading the mesh each node's source: names, as
+// cvcGL's does (read_scene_node_geometry): for a mount whose application runs in a process of its
+// own, there. It records each mount's nodes' processes and its first node's points.
+struct SourceReadingScene : ca::SceneAdapter {
+  cvc::app &app;
+  explicit SourceReadingScene(cvc::app &a) : app(a) {}
+  std::map<std::string, std::vector<std::string>> processes; // by mount: each node's
+  std::map<std::string, std::size_t> points;                 // by mount: its first node's
+  std::vector<std::string> warns;
+  void realize(const ca::Scene &, const std::string &, std::vector<std::string> *) override {}
+  bool draws_mounts() const override { return true; }
+  bool realize_mount(const std::string &id, const ca::Scene &scene, const std::vector<ca::Scene> &,
+                     const std::string &, std::vector<std::string> *) override {
+    for (const ca::SceneNode &n : scene.nodes) {
+      processes[id].push_back(n.process);
+      cvc::geometry g;
+      std::shared_ptr<const cvc::height_field> field;
+      if (ca::read_scene_node_geometry(app, n, g, field, &warns) && !points.count(id))
+        points[id] = g.const_points().size();
+    }
+    return true;
+  }
+  void sync_visibility(cvc::app &) override {}
+  void tick() override {}
+};
+
+const char *const kLitDoc = R"(meta: { name: Lit, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - node: tri
+      source: { file: tri.off }
+root:
+  - window: Lit
+    id: main
+    children:
+      - text: lit
+)";
+
 struct OwnProcessShell : ::testing::Test {
   fs::path dir;
   cvc::app app;
   ShellBackend be;
+  std::unique_ptr<ca::SceneAdapter> scene; // the shell's, when a case gives it one before start()
   std::unique_ptr<ca::AppRuntime> art;
   void SetUp() override {
     dir = cvc_test::own_temp_path(
@@ -915,7 +960,7 @@ struct OwnProcessShell : ::testing::Test {
   // The shell, with its processes: setting `own` (and `max`, when not 0).
   void start(bool own = true, ca::SandboxOptions o = test_options(), int max = 0) {
     const fs::path shell = write_doc(dir, "shell.ari", kOwnShell);
-    art = std::make_unique<ca::AppRuntime>(app, "ui.shell");
+    art = std::make_unique<ca::AppRuntime>(app, "ui.shell", scene.get());
     art->set_backend(be);
     art->runtime().set_sandbox_options(o);
     cvc::state &tree = cvc::state::instance(app);
@@ -1272,6 +1317,42 @@ TEST_F(OwnProcessShell, ClosingItOrTheShellEndsItsProcess) {
   art.reset();
   EXPECT_EQ(two->state(), ca::SandboxState::stopped) << "the shell's teardown waited for it";
   EXPECT_TRUE(wait_dead(pid, 10s));
+}
+
+// SH17d-6 (4.6) a mounted scene's sources: an application in a process of its own has the files
+// its scene's nodes name parsed there, and the shell draws what came back; one in this process has
+// them read here.
+namespace {
+void expect_scene_sources(OwnProcessShell &t, bool own) {
+  t.scene = std::make_unique<SourceReadingScene>(t.app);
+  auto &reading = static_cast<SourceReadingScene &>(*t.scene);
+  t.start(own);
+  write_doc(t.dir, "apps/tri.off", "OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n");
+  const fs::path doc = write_doc(t.dir, "apps/lit.ari", kLitDoc);
+  const std::string scope = "ui.shell.includes.lit";
+  t.open("lit", doc);
+  const bool drawn =
+      t.pump_until([&] { return t.status("lit") == "open" && reading.points.count(scope); });
+  ASSERT_TRUE(drawn) << t.status("lit") << " " << t.error("lit") << " "
+                     << ::testing::PrintToString(reading.warns);
+  EXPECT_EQ(reading.processes[scope], std::vector<std::string>{own ? scope : std::string()});
+  EXPECT_EQ(reading.points[scope], 3u);
+  EXPECT_TRUE(reading.warns.empty()) << ::testing::PrintToString(reading.warns);
+  const std::shared_ptr<ca::SandboxDecodeRoute> route = t.rt().sandbox_decodes(scope);
+  ASSERT_EQ(route != nullptr, own);
+  if (own) {
+    EXPECT_EQ(route->stats().decoded, 1u) << "its mesh, decoded there";
+    EXPECT_GT(route->held_bytes(), 0u) << "and counted for it";
+  }
+}
+} // namespace
+
+TEST_F(OwnProcessShell, ItsScenesSourcesAreParsedInItsProcess) {
+  expect_scene_sources(*this, true);
+}
+
+TEST_F(OwnProcessShell, InThisProcessItsScenesSourcesAreReadHere) {
+  expect_scene_sources(*this, false);
 }
 
 // Section 1 rule 4, 4.12: the terminal hosts get it as arigl does. ari's own backends, FTXUI and

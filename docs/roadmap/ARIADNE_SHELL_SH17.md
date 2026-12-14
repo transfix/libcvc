@@ -707,9 +707,12 @@ process stops.
 - **Rasters and streams**: `raster-*` painting and granted `stream-*` verbs run in the sandbox
   process. Each published frame crosses as a picture. (As built, a raster's frames cross as the
   `rgba8.patch` frames they are in process, checked in the shell; 5.5, SH17d-5.)
-- **Scene sources**: `source: { file }`, material textures, SDF meshes and assets.
+- **Scene sources**: `source: { file }`, material textures, SDF meshes and assets. (As built,
+  each file the shell fetched crosses as bytes, and the shell builds its nodes from what comes
+  back; 5.5, SH17d-6a.)
 - **mesh_lab's PDB surface.**
-- **SceneWorld's body meshes** on a host without GL (`scene_world.cpp:1263-1273`).
+- **SceneWorld's body meshes** on a host without GL (`scene_world.cpp:1263-1273`). (As built,
+  they are the scene's nodes' meshes, so they come from the process too; SH17d-6a.)
 
 **In the shell:**
 
@@ -2157,6 +2160,59 @@ before.
     and `move_state_refusal` refuses a move while there is data there.)
 - **Left for later.** A raster's `mirror` in the sandbox process. The `stream-*` verbs and a
   player's frames (SH17d-7).
+
+**SH17d-6a: a mounted scene's sources, parsed in the sandbox process.** 4.6's scene sources: the
+files an application's `scene:` nodes name, when the application runs in a process of its own, are
+parsed there. The shell still resolves and fetches each one as before (`resolve_node_file`, with
+the sandbox's checks); what it sends is the file's bytes, and what it builds its nodes from is what
+came back, checked. `realize_scene` is not split: each place that read a file reads it through one
+call that asks the node's process when it has one.
+
+- **Which nodes.** `SceneNode::process`, the scope of the process that parses the node's files.
+  `AppRuntime::sync_mount_scenes` stamps every node of a mount's scene with it
+  (`stamp_scene_process`: the nodes, their children, the assets' sources) when the mount's
+  application has a decode route (`Runtime::sandbox_decodes`), its `scenes:` too, before the
+  adapter realizes them. A mount's scene enters the plan only once its process answered, after
+  `start_sandbox` set its route, so no node of it is realized here first. A node with no process
+  reads here, as before.
+- **Which files** (`scene_geometry.h`): `read_scene_source_mesh`, `read_scene_source_volume` and
+  `read_scene_source_picture`, for:
+  - a `geometry` node's `source: { file }` (`read_scene_node_geometry`), and with it an asset's
+    mesh and SceneWorld's body meshes, on a host with GL or without;
+  - a `volume`, `volren` or `volslice` node's `source: { file }` (`load_node_volume`, cvcGL). A
+    routed `volslice` takes the whole volume rather than the regions it reads here;
+  - an SDF's `mesh:` file: the mesh is parsed there and its SDF made here, from it;
+  - a `material: { texture }`.
+- **The route.** `set_scene_source_route(app, scope, route)`, a per-app table (an `app.slot`), set
+  by `start_sandbox` with the slot's decode route (`SandboxDecodeRoute::scene_route_of`, which holds
+  it weakly). `SandboxDecodeRoute::scene_source` sends a mesh or a volume as a `decode` of one file
+  (SH17d-3's request, its reply pulled and checked the same way, past no more than the mount's
+  memory left), and a picture as SH17d-4a's `picture`, at the full size the caps allow. What it
+  holds counts toward the mount's memory, once per node and key (`scene.<node>.<key>`).
+- **Never here instead.** A node whose scope has no route, or whose process stopped, is not drawn
+  and warns *its sandbox process is not running*. A reply refused (the reader's own error, a buffer
+  past the memory left, one that is not the kind asked for) is said in the same way, naming the
+  node. Two reads do not cross yet, and are refused rather than read here: a model's clips, skins
+  and morph targets (`read_scene_node_model` warns *its model's clips are not read in its sandbox
+  process (only its mesh is)*: the node is drawn, and an `animations:` clip track on it does not
+  play), and a DEM heightfield's `file:` (the node is not drawn).
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: a mesh, a volume and a texture parsed in a real
+    `ari-sandbox-test` come back as they read here (points and triangles, voxels, pixels) and count
+    for the mount; a node of a scope with no route, or whose route went with its slot, says its
+    process is not running; the reader's error comes back in its own words, a buffer past the room
+    left is refused, and a model's clips and a DEM's file are refused; stamping reaches every node,
+    child and asset;
+  - in `ariadne_sandbox_process_test`: a shell whose applications run in their own processes draws
+    a mounted scene's mesh from its process (its node stamped, one decode counted); with the
+    setting off the same mesh is read here;
+  - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a node's mesh, its
+    texture, a volume node and an SDF's mesh are drawn from what the route sent, each asked with its
+    file's bytes by node and key, nothing of them read here; a node whose process has no route is
+    not drawn and says why.
+- **Left for later** (SH17d-6b): mesh_lab's PDB surface and source mesh, procedural nodes'
+  parameter caps, a model's clips and a DEM's file. An application SH17f moved out still has no
+  route, so its scene's files are read here, as its data's are.
 
 ### 5.6 As built in SH17f
 
