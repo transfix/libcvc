@@ -1535,57 +1535,81 @@ protected:
     return d > step || std::fabs(FocusRadius - m_bakedFocusRadius) > step;
   }
 
-  // Re-aim a light camera VTK built (BuildCameraLight, fitted to the whole scene) at the focus
-  // sphere. A spot keeps its position and looks at the sphere through a view just wide enough
-  // for it; a directional light keeps its direction and its parallel view is centred on the
-  // sphere and as wide. Both keep the depth range of the whole scene along the new view, so
-  // anything between the light and the sphere is drawn into the map and casts into it.
-  void aimAtFocus(vtkLight *light, const double *bb, vtkCamera *cam) {
-    double dir[3];
-    if (light->GetPositional()) {
-      const double *eye = cam->GetPosition();
-      double to[3] = {Focus[0] - eye[0], Focus[1] - eye[1], Focus[2] - eye[2]};
-      const double dist = vtkMath::Norm(to);
-      if (dist <= FocusRadius)
-        return; // the light is inside the sphere: keep VTK's view
-      dir[0] = to[0] / dist;
-      dir[1] = to[1] / dist;
-      dir[2] = to[2] / dist;
-      double vx[3], vup[3];
-      vtkMath::Perpendiculars(dir, vx, vup, 0);
-      cam->SetFocalPoint(Focus);
-      cam->SetViewUp(vup);
-      const double half = vtkMath::DegreesFromRadians(std::asin(FocusRadius / dist));
-      cam->SetViewAngle(std::min(2.0 * half, 2.0 * light->GetConeAngle()));
-      double mNear, mFar;
-      this->BoxNearFar(const_cast<double *>(bb), const_cast<double *>(eye), dir, mNear, mFar);
-      const double mNearMin = (mFar - mNear) / 100.0; // as BuildCameraLight clamps it
-      mNear = std::max(mNear, mNearMin);
-      mFar = std::max(mFar, 2.0 * mNearMin);
-      cam->SetClippingRange(mNear, mFar);
+  // Aim a light camera VTK built (BuildCameraLight, fitted to the whole scene) at the focus
+  // sphere by its window alone. The camera stays where VTK put it, looking the same way, with the
+  // same depth range (the whole scene's along its view, so anything between the light and the
+  // sphere still casts into it); its window narrows to the sphere and moves over it
+  // (vtkCamera::SetWindowCenter: an off-axis view). The window's half-size is a step of a fixed
+  // ladder, kFocusSteps to a doubling, and its centre a whole number of texels from the view's
+  // axis. So as the focus moves, the map moves over the scene in whole texels at one texel
+  // size: a caster that stands still is drawn into the same texels relative to the scene, and a
+  // receiver that stands still reads the same taps, bake after bake. It used to be aimed at the
+  // sphere instead (a spot's axis turned toward it, a parallel view centred on it, each just as
+  // wide), so each re-aim turned, moved and resized the texel grid by a fraction of a texel, and
+  // every shadow's edge, and the acne on any surface the light grazes, jumped with it at once:
+  // under a focus that followed a moving camera the shadows flashed every few frames.
+  //
+  // A step is kept until the sphere needs one two steps smaller (a step of hysteresis), so a
+  // sphere whose size hovers at a step's edge does not resize the map at every re-aim. A sphere
+  // the light's own view does not narrow (as wide as the cone or the scene, or reaching behind a
+  // spot) leaves VTK's view.
+  static constexpr int kFocusSteps = 8;
+  static constexpr int kNoStep = std::numeric_limits<int>::min();
+  void aimAtFocus(vtkCamera *cam, std::size_t light) {
+    if (m_focusSteps.size() <= light)
+      m_focusSteps.resize(light + 1, kNoStep);
+    double q[4] = {Focus[0], Focus[1], Focus[2], 1.0};
+    cam->GetViewTransformMatrix()->MultiplyPoint(q, q); // the focus in the light's view
+    const double r = FocusRadius;
+    double lo[2], hi[2], full;
+    if (cam->GetParallelProjection()) {
+      // Across a parallel view the sphere covers its centre +- its radius.
+      for (int k = 0; k < 2; ++k) {
+        lo[k] = q[k] - r;
+        hi[k] = q[k] + r;
+      }
+      full = cam->GetParallelScale();
     } else {
-      const double *p = cam->GetPosition(), *f = cam->GetFocalPoint();
-      dir[0] = f[0] - p[0];
-      dir[1] = f[1] - p[1];
-      dir[2] = f[2] - p[2];
-      vtkMath::Normalize(dir);
-      double minz, maxz;
-      this->BoxNearFar(const_cast<double *>(bb), Focus, dir, minz, maxz);
-      minz = std::min(minz, -FocusRadius);
-      maxz = std::max(maxz, FocusRadius);
-      const double eye[3] = {Focus[0] + dir[0] * (minz - 1.0), Focus[1] + dir[1] * (minz - 1.0),
-                             Focus[2] + dir[2] * (minz - 1.0)};
-      cam->SetPosition(eye);
-      cam->SetFocalPoint(eye[0] + dir[0], eye[1] + dir[1], eye[2] + dir[2]);
-      cam->SetParallelScale(FocusRadius);
-      cam->SetClippingRange(1.0, 1.0 + maxz - minz);
+      // On a spot's image plane, a unit ahead: where the planes through the eye that touch the
+      // sphere cut it, per axis, (x - u z)^2 = r^2 (1 + u^2) for the sphere's centre at x across
+      // and z ahead.
+      const double z = -q[2];
+      if (z <= r)
+        return; // the sphere reaches the light
+      const double zr = z * z - r * r;
+      for (int k = 0; k < 2; ++k) {
+        const double x = q[k], d = r * std::sqrt(x * x + zr);
+        lo[k] = (x * z - d) / zr;
+        hi[k] = (x * z + d) / zr;
+      }
+      full = std::tan(vtkMath::RadiansFromDegrees(0.5 * cam->GetViewAngle()));
     }
+    const double need = 0.5 * std::max(hi[0] - lo[0], hi[1] - lo[1]);
+    if (!(need > 0.0) || !(need < full))
+      return;
+    int &held = m_focusSteps[light];
+    int step = static_cast<int>(std::ceil(kFocusSteps * std::log2(need)));
+    if (held != kNoStep && step == held - 1)
+      step = held;
+    held = step;
+    const double half = std::exp2(static_cast<double>(step) / kFocusSteps);
+    if (!(half < full))
+      return;
+    // A texel is 2 / Resolution of the window's half-size, the unit of its centre.
+    const double texels = 0.5 * std::max(1u, this->Resolution);
+    const double cx = std::round(0.5 * (lo[0] + hi[0]) / half * texels) / texels;
+    const double cy = std::round(0.5 * (lo[1] + hi[1]) / half * texels) / texels;
+    if (cam->GetParallelProjection())
+      cam->SetParallelScale(half);
+    else
+      cam->SetViewAngle(2.0 * vtkMath::DegreesFromRadians(std::atan(half)));
+    cam->SetWindowCenter(cx, cy);
   }
 
   // vtkShadowMapBakerPass::Render (VTK 9.5, BSD-3-Clause, Copyright (c) Ken Martin, Will
   // Schroeder, Bill Lorensen), with five changes:
-  //   - each light camera is re-aimed at the focus (aimAtFocus) after BuildCameraLight, when
-  //     there is one;
+  //   - each light camera's window is moved onto the focus (aimAtFocus) after BuildCameraLight,
+  //     when there is one;
   //   - the bake's shader keys go on EVERY prop it draws (PreRender(&s2)), not only on those the
   //     main camera kept after culling (VTK's PreRender(s)). A caster out of view otherwise draws
   //     into the map with its own shader -- its colour, not its depth -- which the exponential
@@ -1990,8 +2014,11 @@ protected:
       if (!over) {
         double *bb = m_bakedBounds;
         this->BuildCameraLight(l, bb, lightCamera);
+        const double *wc = lightCamera->GetWindowCenter(); // BuildCameraLight leaves the last
+        if (wc[0] != 0.0 || wc[1] != 0.0)
+          lightCamera->SetWindowCenter(0.0, 0.0);
         if (FocusRadius > 0.0)
-          aimAtFocus(l, bb, lightCamera);
+          aimAtFocus(lightCamera, i);
       }
       r->SetActiveCamera(lightCamera);
       // Every layer draws into the map the lookup reads; the cache's through a framebuffer whose
@@ -2288,6 +2315,7 @@ private:
   vtkTimeStamp m_lastBake;                  // when it did
   double m_bakedFocus[3] = {0.0, 0.0, 0.0}; // the focus it baked at
   double m_bakedFocusRadius = 0.0;
+  std::vector<int> m_focusSteps; // per light, the ladder step its focused window last took
   double m_bakedBounds[6] = {1.0, -1.0, 1.0, -1.0, 1.0, -1.0}; // what its cameras were fitted to
   // The layers: per caster, which it is in and the check it last changed at (0: never seen to);
   // each layer's set as last drawn; and whether the static maps hold the static layer.
