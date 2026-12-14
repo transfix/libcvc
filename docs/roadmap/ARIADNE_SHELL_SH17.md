@@ -2012,7 +2012,10 @@ channel; 3b, the routing.
     then fails saying so.
 - **Left for later.** A typed buffer is copied once more as it is decoded in the shell (the
   registry decodes from a `std::vector`). Generators (`data-generate`) and `DataStore::put` still
-  run in the shell: they are the host's code, not a reader of a stranger's bytes.
+  run in the shell: they are the host's code, not a reader of a stranger's bytes. (Corrected in
+  SH17d-6c: two generators do read one. `mesh` and `sdf` (`register_mesh_data_generator` and
+  `register_sdf_data_generator`, `scene_realize.cpp`) parse a mesh file the document's params
+  name. For an application in a process of its own they move there in SH17d-6e.)
 
 **SH17d-4a: a mount's pictures decoded in its process.** 4.6's second reader: the image cache's
 decode, for every `ImageRequest` whose scope is a mount's that runs in a process of its own.
@@ -2214,9 +2217,11 @@ call that asks the node's process when it has one.
     texture, a volume node and an SDF's mesh are drawn from what the route sent, each asked with its
     file's bytes by node and key, nothing of them read here; a built-in bunny is made here and not
     asked for; a node whose process has no route is not drawn and says why.
-- **Left for later**: a model's clips and a DEM's file (SH17d-6d). Procedural nodes' parameter
-  caps are SH17d-6b's; mesh_lab's and fe_lab's sources and the PDB surface, SH17d-6c's. An application SH17f
-  moved out still has no route, so its scene's files are read here, as its data's are.
+- **Left for later**: a model's clips and a DEM's file (SH17d-6d); the `mesh` and `sdf` data
+  generators' mesh files, which they parse in the shell (SH17d-6e). Procedural nodes' parameter
+  caps are SH17d-6b's; mesh_lab's and fe_lab's sources and the PDB surface, SH17d-6c's. An
+  application SH17f moved out still has no route, so its scene's files are read here, as its
+  data's are.
 
 **SH17d-6b: procedural nodes' parameter caps.** 4.4's procedural nodes: the shell computes what
 their parameters ask for, so for an application in a process of its own each such parameter has a
@@ -2294,6 +2299,10 @@ one.
   - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a mesh_lab's mesh, a
     mesh_lab's molecule (asked as `molecule_surface` with its params) and an fe_lab's volume are
     drawn from what the route sent, each asked with its file's bytes, nothing of them read here.
+- **Left for later** (SH17d-6e): the `mesh` and `sdf` data generators (`data: { generate: mesh }`
+  and `{ generate: sdf }`) parse the mesh file their params name in the shell, for an application
+  in a process of its own too: SH17d-3b counted generators as the host's code, and these two read
+  a stranger's bytes.
 
 ### 5.6 As built in SH17f
 
