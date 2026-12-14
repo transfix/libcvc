@@ -806,6 +806,12 @@ static void test_scene_sources_from_a_process(cvc::app &app) {
   s.sdf_dim = 8;
   s.process = "ui.p";
   scene.nodes.push_back(s);
+  SceneNode bunny; // a built-in mesh: no file, nothing to send
+  bunny.id = "bunny";
+  bunny.type = "geometry";
+  bunny.source_file = "stanford.bunny";
+  bunny.process = "ui.p";
+  scene.nodes.push_back(bunny);
   SceneNode lost = g;
   lost.id = "lost";
   lost.material_texture.clear();
@@ -823,6 +829,9 @@ static void test_scene_sources_from_a_process(cvc::app &app) {
   auto vn = std::dynamic_pointer_cast<cvc::gl::VolumeNode>(sg.getGraphics("vol"));
   chk(vn && vn->getVolume() && vn->getVolume()->XDim() == 4 && vn->getVolume()->ZDim() == 6,
       "a routed volume node draws the volume its process sent");
+  auto bn = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(sg.getGraphics("bunny"));
+  chk(bn && bn->getGeometry() && bn->getGeometry()->const_points().size() > 1000,
+      "a built-in mesh is made here, with no file to send its process");
   chk(sg.getGraphics("lost") == nullptr, "a node whose process has no route is not drawn");
   chk(std::count(warnings.begin(), warnings.end(),
                  "ari: scene node 'lost': its sandbox process is not running") == 1,

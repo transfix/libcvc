@@ -147,7 +147,8 @@ void stamp_scene_process(Scene &scene, const std::string &scope);
 // The object behind the file `f` that node `n`'s `key` names (`uri` as written, `f` resolved from
 // it and alive while this runs). A node with no process: read here, as the scene readers read it
 // (read_scene_mesh_file; cvc::volume's readers; read_image). Otherwise the file's bytes go to its
-// scope's route. Throws what the reader throws, or the route's reason.
+// scope's route; a built-in mesh (sandbox_builtin_mesh: stanford.bunny), which has no file, is made
+// here either way. Throws what the reader throws, or the route's reason.
 cvc::geometry read_scene_source_mesh(cvc::app &app, const SceneNode &n, const std::string &key,
                                      const std::string &uri, const ResolvedFile &f);
 cvc::volume read_scene_source_volume(cvc::app &app, const SceneNode &n, const std::string &key,

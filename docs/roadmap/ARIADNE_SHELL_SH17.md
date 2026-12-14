@@ -2174,7 +2174,8 @@ call that asks the node's process when it has one.
   application has a decode route (`Runtime::sandbox_decodes`), its `scenes:` too, before the
   adapter realizes them. A mount's scene enters the plan only once its process answered, after
   `start_sandbox` set its route, so no node of it is realized here first. A node with no process
-  reads here, as before.
+  reads here, as before. A built-in mesh (`sandbox_builtin_mesh`: `stanford.bunny`, which the mesh
+  readers make whatever its name) has no file and nothing to parse, so it is made here either way.
 - **Which files** (`scene_geometry.h`): `read_scene_source_mesh`, `read_scene_source_volume` and
   `read_scene_source_picture`, for:
   - a `geometry` node's `source: { file }` (`read_scene_node_geometry`), and with it an asset's
@@ -2208,8 +2209,8 @@ call that asks the node's process when it has one.
     setting off the same mesh is read here;
   - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a node's mesh, its
     texture, a volume node and an SDF's mesh are drawn from what the route sent, each asked with its
-    file's bytes by node and key, nothing of them read here; a node whose process has no route is
-    not drawn and says why.
+    file's bytes by node and key, nothing of them read here; a built-in bunny is made here and not
+    asked for; a node whose process has no route is not drawn and says why.
 - **Left for later** (SH17d-6b): mesh_lab's PDB surface and source mesh, procedural nodes'
   parameter caps, a model's clips and a DEM's file. An application SH17f moved out still has no
   route, so its scene's files are read here, as its data's are.

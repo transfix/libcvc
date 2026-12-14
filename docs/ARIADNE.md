@@ -8682,7 +8682,8 @@ processes.max    the most such processes at once (16); past it, a document is re
   name (`source: { file }`, an SDF's `mesh:`, `material: { texture }`, its assets' meshes) are
   parsed in its process. The shell fetches each file as before, sends its bytes, and draws what
   comes back once it has checked it; what it holds of them counts toward the application's memory.
-  None is read in the shell's process instead: one that cannot be parsed there is not drawn, and
+  A built-in mesh (`stanford.bunny`) has no file and is made in the shell, as before. None is read
+  in the shell's process instead: one that cannot be parsed there is not drawn, and
   says why. Two are not read there yet, and say so: a model's animation clips (the node is drawn,
   and a clip track on it does not play) and a heightfield's DEM `file:` (the node is not drawn).
   (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6a.)

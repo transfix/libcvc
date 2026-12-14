@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cvc/ariadne/sandbox.h> // sandbox_builtin_mesh: a built-in mesh is made here
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_geometry.h>
 #include <cvc/ariadne/uri.h> // a node's source: URI to a local path (temp-file bridge)
@@ -544,7 +545,8 @@ void stamp_scene_process(Scene &scene, const std::string &scope) {
 
 cvc::geometry read_scene_source_mesh(cvc::app &app, const SceneNode &n, const std::string &key,
                                      const std::string &uri, const ResolvedFile &f) {
-  if (n.process.empty())
+  // A built-in mesh (stanford.bunny) is made, not read: it has no file, and nothing to parse.
+  if (n.process.empty() || sandbox_builtin_mesh(uri))
     return read_scene_mesh_file(app, f.path, n.sandbox != nullptr);
   const SceneSourceDecoded d = decode_in_process(app, n, key, "mesh", uri, f);
   if (!d.mesh)

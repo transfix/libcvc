@@ -1018,6 +1018,23 @@ TEST_F(Readers, WhatTheShellRefusesOfASceneSourceIsRefusedByName) {
 
 // AppRuntime stamps a mount's scene with its process before it is realized: every node, each one's
 // children, and the document's assets.
+// A built-in mesh (stanford.bunny) has no file: a node in a process makes it here, asking nothing,
+// even with no route at all.
+TEST(AriSceneSources, ABuiltInMeshIsMadeHereNotAsked) {
+  cvc::app app;
+  ca::SceneNode n;
+  n.id = "bunny";
+  n.process = "ui.none";
+  const ca::ResolvedFile f = ca::resolve_node_file(app, "stanford.bunny", "", false);
+  ASSERT_TRUE(f.ok) << f.error;
+  const cvc::geometry g = ca::read_scene_source_mesh(app, n, "source", "stanford.bunny", f);
+  EXPECT_GT(g.const_points().size(), 1000u);
+  n.source_file = "ari_none.off"; // a file of its own still goes to its process, which is not there
+  const ca::ResolvedFile off = ca::resolve_node_file(app, "ari_none.off", "", false);
+  EXPECT_THROW(ca::read_scene_source_mesh(app, n, "source", "ari_none.off", off),
+               std::runtime_error);
+}
+
 TEST(AriSceneSources, StampingAScenesProcessReachesEveryNode) {
   ca::Scene s;
   s.nodes.resize(2);
