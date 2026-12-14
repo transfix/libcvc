@@ -2685,6 +2685,15 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     participant's own pick (below).
   - A client holon runs it only with `humanoid_prediction`; otherwise it predicts its avatar
     with the walker's box.
+  - A client that predicts with it logs its robot's whole state (`avatar_world::save_humanoid`:
+    the walker's snapshot and its drives) after each predicted step. A reconcile then takes the
+    server's root without starting the stride over: the robot goes back as it was predicted at the
+    server's tick, is carried rigidly to the server's root (`g1_walker::move_to`,
+    `mujoco_robot::move_base`: its joints and their speeds kept, its velocity turned with it), and
+    the inputs after are replayed. Before, the reconcile stood it afresh from its keyframe.
+    `HolonHumanoidTest.AReconcileKeepsThePredictedRobotsGait`,
+    `G1Walker.AWalkerCarriedMidStrideWalksOnAsItWas`. The joints are the client's prediction at
+    that tick, not the server's block: a reconcile corrects the root, which is what it compares.
   - The robot's model is the Menagerie's `unitree_g1/scene.xml`, where `find_mujoco_menagerie`
     finds it: the host's setting (`holon_config::mujoco_menagerie`; the app property
     `kMujocoMenagerieProperty`, which the hosts' local holons take through

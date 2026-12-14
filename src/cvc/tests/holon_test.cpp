@@ -2958,6 +2958,55 @@ TEST(HolonHumanoidTest, AClientPredictsWithTheWalkerUnlessAsked) {
   EXPECT_NE(full.walker("A"), nullptr);
 }
 
+// A client predicting its G1 with the full model takes the server's root at a reconcile and keeps
+// its gait: its robot is put back as predicted at the server's tick, carried to the server's root
+// and replayed, not stood afresh from its keyframe (which would start its stride over).
+TEST(HolonHumanoidTest, AReconcileKeepsThePredictedRobotsGait) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  holon_config cfg = humanoid_config();
+  cfg.humanoid_prediction = true;
+  holon client(holon_role::client, cfg);
+  if (!client.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  client.set_statics(room_statics(), 1);
+  client.add_participant("A", true, at(4.0, 0.0));
+  const cvc::physics::g1_walker *g = client.walker("A");
+  ASSERT_NE(g, nullptr);
+  avatar_intent walk;
+  walk.move = vec3{0.6, 0.0, 0.0};
+  walk.yaw = 0.0;
+  client.set_intent("A", walk);
+  run(client, 240); // 2 s: in its stride
+  const std::uint64_t t0 = client.tick();
+  const body_state s0 = client.state("A"); // as predicted at t0
+  run(client, 12);                         // 0.1 s more predicted, not yet acknowledged
+  const std::int64_t steps = g->steps();
+  const vec3 pelvis = g->pelvis_position();
+  const cvc::physics::g1_joints joints = g->joint_angles();
+  const body_state now = client.state("A");
+
+  body_state auth = s0; // the server had it 0.25 m further north at t0
+  auth.position.y += 0.25;
+  client.apply_authoritative("A", auth, t0);
+  g = client.walker("A");
+  ASSERT_NE(g, nullptr);
+  EXPECT_EQ(g->steps(), steps) << "the robot replayed from t0, not stood afresh";
+  EXPECT_NEAR(g->pelvis_position().x, pelvis.x, 0.02);
+  EXPECT_NEAR(g->pelvis_position().y, pelvis.y + 0.25, 0.02) << "on the server's root";
+  double worst = 0.0;
+  const cvc::physics::g1_joints j = g->joint_angles();
+  for (std::size_t i = 0; i < j.size(); ++i)
+    worst = std::max(worst, std::fabs(j[i] - joints[i]));
+  EXPECT_LT(worst, 0.05) << "its stride where it was";
+  EXPECT_NEAR(client.state("A").position.y, now.position.y + 0.25, 0.02);
+
+  const double x = client.state("A").position.x;
+  run(client, 120);
+  EXPECT_FALSE(client.walker("A")->fallen());
+  EXPECT_GT(client.state("A").position.x - x, 0.3) << "and it walks on";
+}
+
 // Without the robot's model the avatar walks as walker@1's box, and nothing throws.
 TEST(HolonHumanoidTest, WithoutItsModelAHumanoidWalksAsABox) {
   if (!humanoid_runs())
