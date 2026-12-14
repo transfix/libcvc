@@ -4394,14 +4394,15 @@ has stopped a call is a `RuntimeError`.
 | `data-put` | name item value | the dataset's path; `value` is a data object stored as `item` |
 | `data-new` | name | the dataset's path: a new, empty dataset held in memory, `ready` at once with `rev` 1, which nothing reloads |
 | `data-close` | name | `#t`, with `data.<name>` gone (and the store's node, for one `data-new` made or a picked file no other entry names); `#f` when `name` named none |
-| `data-save` | path file [as] | true; nothing at `path`, no encoder or a failed write is a `RuntimeError` |
-| `data-save-files` | name target [exports] | where it wrote |
+| `data-save` | path file [as] | true; nothing at `path`, no encoder or a failed write is a `RuntimeError`; for a sandboxed caller, a `file` outside its own directory a `PermissionError` |
+| `data-save-files` | name target [exports] | where it wrote; for a sandboxed caller, a `target` outside its own directory is a `PermissionError` |
 | `data-status` | name | the dataset's status text, `""` when unknown |
 | `data-files` | name | a list of the dataset's file paths |
 | `data-file` | name path | one file's contents as bytes, or nil |
 
-- `data-load` and `data-generate` resolve a relative path against the directory of the calling
-  program's document (§4.4): for a mounted document's programs, its own. Two `data-generate`
+- `data-load`, `data-generate`, `data-save` and `data-save-files` resolve a relative path
+  against the directory of the calling program's document (§4.4): for a mounted document's
+  programs, its own. Two `data-generate`
   calls with the same generator and params share one dataset only from the same directory.
 - A granted `data-generate` runs for a sandboxed caller as for a local document: the generator
   runs in the reader's own process, reads the files its `params` name and has no bound on its

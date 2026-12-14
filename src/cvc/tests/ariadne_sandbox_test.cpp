@@ -20,12 +20,12 @@
 #include <cvc/ariadne/media.h>
 #include <cvc/ariadne/media_player.h> // make_browser_player: arigl-web's video, its checks
 #include <cvc/ariadne/mount_scene.h>  // a mount's scene, as the realizer reads it
-#include <cvc/ariadne/net_host.h> // enable_net: the network verbs, sandboxed
+#include <cvc/ariadne/net_host.h>     // enable_net: the network verbs, sandboxed
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/program_host.h> // SH17c: a program's context with no Runtime
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/sandbox_process.h> // SH17-Q9: no sandbox process, "not isolated"
-#include <cvc/ariadne/scene_geometry.h> // read_scene_node_geometry: a scene's model, read
+#include <cvc/ariadne/scene_geometry.h>  // read_scene_node_geometry: a scene's model, read
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/image/image.h>
@@ -38,6 +38,7 @@
 #include <cvc/state/state_exec/builtins.h>        // register_fn: a host's verbs, as a hook binds
 #include <cvc/state/state_exec/exceptions.h>      // exception_summary: how a program failed
 #include <cvc/utility/archive.h>                  // pack_zip: an archive named as a model
+#include <cvc/volume/point_classes.h>             // data-save's point_classes
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -879,6 +880,34 @@ root:
   EXPECT_EQ(status, "refused");
   EXPECT_TRUE(contains(error("obj"), "its scene's 'model': 'm.obj' is a .obj file"))
       << error("obj");
+}
+
+// A mount granted (data-save) and (data-save-files) saves in its own directory: a relative FILE
+// lands there, not beside the shell's document, and a FILE or TARGET that leaves it is refused
+// (a PermissionError) with nothing written.
+TEST_F(MountFixture, AGrantedDataSaveWritesOnlyInItsOwnDirectory) {
+  const fs::path doc = write_file(dir, "apps/sv.ari", R"(meta: { name: Sv, min_libcvc: "0.0.0" }
+root:
+  - text: hi
+)");
+  cvc::state::instance(app)("ui.shell.apps.sv.verbs").value("data-save, data-save-files");
+  ASSERT_EQ(open("sv", doc), "open") << error("sv");
+  cvc::point_classes pc;
+  pc.add("seeds", 1, 2, 3);
+  cvc::state::instance(app)("ui.shell.includes.sv.pts")
+      .data(boost::any(std::make_shared<const cvc::point_classes>(pc)));
+  EXPECT_EQ(run("sv", R"((data-save "pts" "own.vgr"))"), "");
+  EXPECT_TRUE(fs::exists(dir / "apps" / "own.vgr")) << "in its own directory";
+  EXPECT_FALSE(fs::exists(dir / "own.vgr")) << "not beside the shell's document";
+  for (const std::string &file : {std::string("../out.vgr"), (dir / "abs.vgr").generic_string()}) {
+    const std::string how = run("sv", "(data-save \"pts\" \"" + file + "\")");
+    EXPECT_TRUE(contains(how, "outside its own directory")) << file << ": " << how;
+  }
+  EXPECT_FALSE(fs::exists(dir / "out.vgr"));
+  EXPECT_FALSE(fs::exists(dir / "abs.vgr"));
+  const std::string how = run("sv", R"((data-save-files "t" "../bundle"))");
+  EXPECT_TRUE(contains(how, "outside its own directory")) << how;
+  EXPECT_FALSE(fs::exists(dir / "bundle"));
 }
 
 // The built-in Stanford bunny (`<any name>.bunny`) is a mesh compiled into libcvc: its reader opens

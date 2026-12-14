@@ -871,11 +871,12 @@ void AppRuntime::ensure_intrinsics() {
         // new, empty dataset in memory, for data-put to fill), (data-close NAME) (no longer the
         // program's; its own dropped from the store), (data-status NAME),
         // (data-files NAME), (data-file NAME PATH) (its bytes, or nil), (data-save PATH FILE
-        // [AS]) (what a state key's data channel holds, written beside the document or, in a
-        // browser, downloaded: data_save) and (data-save-files NAME TARGET [EXPORTS]) (the whole
-        // dataset as its files: a directory, or a zip for TARGET.zip and in a browser; EXPORTS
-        // adds a world's files for other software; returns where: data_save_files). The store
-        // first: it is reset when this runtime dies, and only then is `app` still ours.
+        // [AS]) (what a state key's data channel holds, written beside the calling document, a
+        // mount's in its own directory, or in a browser downloaded: data_save) and (data-save-files
+        // NAME TARGET [EXPORTS]) (the whole dataset as its files: a directory, or a zip for
+        // TARGET.zip and in a browser; EXPORTS adds a world's files for other software; returns
+        // where: data_save_files). The store first: it is reset when this runtime dies, and only
+        // then is `app` still ours.
         std::shared_ptr<DataStore> store;
         std::string doc_prefix, doc_dir;
         {
@@ -901,8 +902,9 @@ void AppRuntime::ensure_intrinsics() {
         };
         if (!store || !own_program())
           return;
-        // Where a relative URI it loads resolves (§12): a mounted document's own directory, as its
-        // data: block's do, which the Runtime gave the store as the mount opened; else this one's.
+        // Where a relative URI it loads, or a file it saves, resolves (§12): a mounted document's
+        // own directory, as its data: block's do, which the Runtime gave the store as the mount
+        // opened; else this one's.
         std::string base = store->base_of(prefix);
         if (base.empty())
           base = doc_dir;
@@ -1082,16 +1084,24 @@ void AppRuntime::ensure_intrinsics() {
                                                      std::to_string(a.size()) + " args");
               return se::value_t(live("data-close")->close(prefix, name(a, "data-close")));
             });
+        // A sandboxed caller writes only within its own directory (sandbox_write_refusal).
+        const auto writable = [app, prefix, base](const std::string &file, const char *fn) {
+          if (const ScopePrincipal who = scope_principal(*app, prefix); !who.local())
+            if (const std::string why = sandbox_write_refusal(who, file, base); !why.empty())
+              throw se::dsl_error("PermissionError", std::string(fn) + ": " + why);
+        };
         se::builtins::register_fn(
             env, "data-save",
-            [app, text, key, doc_dir](std::span<const se::value_t> a) -> se::value_t {
+            [app, text, key, writable, base](std::span<const se::value_t> a) -> se::value_t {
               if (a.size() < 2 || a.size() > 3)
                 throw se::dsl_error("TypeError", "data-save: expected PATH FILE [AS], got " +
                                                      std::to_string(a.size()) + " args");
               const std::string path = key(text(a, 0, "data-save"), "data-save");
+              const std::string file = text(a, 1, "data-save");
+              writable(file, "data-save");
               try {
-                data_save(*app, path, text(a, 1, "data-save"),
-                          a.size() > 2 ? text(a, 2, "data-save") : std::string(), doc_dir);
+                data_save(*app, path, file, a.size() > 2 ? text(a, 2, "data-save") : std::string(),
+                          base);
               } catch (const se::dsl_error &) {
                 throw;
               } catch (const std::exception &e) {
@@ -1101,17 +1111,20 @@ void AppRuntime::ensure_intrinsics() {
             });
         se::builtins::register_fn(
             env, "data-save-files",
-            [app, text, name, entry, doc_dir](std::span<const se::value_t> a) -> se::value_t {
+            [app, text, name, entry, writable,
+             base](std::span<const se::value_t> a) -> se::value_t {
               if (a.size() < 2 || a.size() > 3)
                 throw se::dsl_error("TypeError",
                                     "data-save-files: expected NAME TARGET [EXPORTS], got " +
                                         std::to_string(a.size()) + " args");
               DataSaveOptions o;
               o.exports = a.size() > 2 && a[2].is_truthy();
+              const std::string target = text(a, 1, "data-save-files");
+              writable(target, "data-save-files");
               try {
-                return se::value_t(data_save_files(*app, entry(name(a, "data-save-files")),
-                                                   text(a, 1, "data-save-files"), doc_dir, o)
-                                       .where);
+                return se::value_t(
+                    data_save_files(*app, entry(name(a, "data-save-files")), target, base, o)
+                        .where);
               } catch (const se::dsl_error &) {
                 throw;
               } catch (const std::exception &e) {
