@@ -2400,7 +2400,8 @@ sandbox refuses one at mount); this is a local document's, run in its own proces
   records what it is asked, `generate: mesh` draws the mesh the route sent, fitted here to the
   height asked; `generate: sdf` makes the SDF of it here; a molecule is asked for as
   `molecule_surface` with its params; each file went with its bytes under its dataset's store
-  node; a request whose scope has no route fails saying so.
+  node; `stanford.bunny` is made here with nothing asked; a request whose scope has no route
+  fails saying so.
 
 ### 5.6 As built in SH17f
 

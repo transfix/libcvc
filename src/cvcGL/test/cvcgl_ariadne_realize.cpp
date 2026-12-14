@@ -970,6 +970,16 @@ static void test_generators_from_a_process(cvc::app &app) {
       said("generate: mesh: a molecule's surface, made in its process",
            root(p + ".error").value()));
 
+  const std::string b = make("b", "mesh", "{\"mesh\": \"stanford.bunny\"}", "ui.g");
+  std::shared_ptr<const cvc::geometry> bunny;
+  try {
+    bunny = boost::any_cast<std::shared_ptr<const cvc::geometry>>(root(b + ".geometry").data());
+  } catch (const boost::bad_any_cast &) {
+  }
+  chk(bunny && bunny->const_points().size() > 4,
+      said("generate: mesh: a built-in mesh (stanford.bunny) is made here, not asked for",
+           root(b + ".error").value()));
+
   const std::string lost = make("l", "mesh", "{\"mesh\": \"" + mesh + "\"}", "ui.none");
   chk(root(lost + ".error").value().find("its sandbox process is not running") != std::string::npos,
       said("a request whose scope has no route fails saying so", root(lost + ".error").value()));
