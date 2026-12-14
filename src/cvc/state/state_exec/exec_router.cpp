@@ -530,10 +530,13 @@ bool exec_router::post_message(const std::string &key, const value_t &value) {
   return post_with_rehome(this, home_of(key), std::move(e), impl_->fuzz.get(), nullptr, false) > 0;
 }
 
-// S2c.0 stub (S2c.2, MS-11, builds it): nothing is published yet.
 std::size_t exec_router::published_pending(const std::string &key) const {
-  (void)key;
-  return 0;
+  // MS-11: off, no home publishes and nothing is looked up (RT-1); a '#' key is never routed.
+  if (!active() || never_routed(key))
+    return 0;
+  std::size_t n = 0;
+  home_of(key).visit([&](async_scheduler &s) { n = s.published_pending(key); });
+  return n;
 }
 
 // --- async_scheduler's ends of the protocol (S2b.4; exec_router.h, as amended in S2b.0a) ---
@@ -799,7 +802,10 @@ void async_scheduler::give_next(const std::string &key, value_t msg) {
     if (given)
       return;
   }
-  pending_messages_[key].push_front(std::move(msg)); // past the cap
+  std::deque<value_t> &q = pending_messages_[key];
+  q.push_front(std::move(msg)); // past the cap
+  if (routing_on())
+    pending_changed_.note(key, q.size()); // MS-11
 }
 
 void async_scheduler::apply_requeue(const std::string &key, value_t msg, std::uint64_t broadcast) {
@@ -838,10 +844,16 @@ void async_scheduler::home_subscribe(detail::route_entry &e) {
     if (pit != pending_messages_.end() && !pit->second.empty()) {
       value_t msg = std::move(pit->second.front());
       pit->second.pop_front();
-      if (!deliver_to(e.pid, e.seq, e.key, msg))
+      const bool noted = routing_on(); // MS-11: before the deliver, which may throw
+      if (noted)
+        pending_changed_.note(e.key, pit->second.size());
+      if (!deliver_to(e.pid, e.seq, e.key, msg)) {
         pit->second.push_front(std::move(msg)); // it waits no more: the message stays first
-      else if (pit->second.empty())
+        if (noted)
+          pending_changed_.note(e.key, pit->second.size());
+      } else if (pit->second.empty()) {
         pending_messages_.erase(pit);
+      }
     }
     return;
   }
@@ -854,6 +866,8 @@ void async_scheduler::home_subscribe(detail::route_entry &e) {
   if (pit != pending_messages_.end() && !pit->second.empty()) {
     value_t msg = std::move(pit->second.front());
     pit->second.pop_front();
+    if (routing_on())
+      pending_changed_.note(e.key, pit->second.size()); // MS-11
     if (pit->second.empty())
       pending_messages_.erase(pit);
     detail::route_entry d = make_entry(detail::route_entry::kind::deliver, e.key);
@@ -1096,6 +1110,7 @@ void async_scheduler::leave_router() {
   for (const auto &[key, q] : pending_messages_)
     dying += q.size();
   pending_messages_.clear();
+  pending_changed_.all = true; // MS-11: a later publish has none (closed, it is read as 0)
   ingress_counts_.destroy_dropped.fetch_add(dying, std::memory_order_relaxed);
   // (2b) Its remote-waiter records, as subscribes with the same seq, in subscription order; counted
   // out of the router as they leave it (the new home counts each in as it records it; this group's
