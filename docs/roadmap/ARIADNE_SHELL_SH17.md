@@ -2391,6 +2391,11 @@ sandbox refuses one at mount); this is a local document's, run in its own proces
   as 6a does an SDF node's. A built-in mesh (`stanford.bunny`) is made here, as 6a makes one.
 - **Never here instead.** With no route for its scope the load fails, *generate: mesh: its sandbox
   process is not running*; a reply refused fails it in the route's words, prefixed the same way.
+- **A sandboxed caller's request.** A granted `data-generate` records its caller's principal
+  (`DataSpec::sandbox`, #1883), which makes it a dataset of its own; `bind` still gives it its
+  scope's route. Both hold: its file is resolved in its document's directory only, and the ask
+  carries the principal, so the process reads the file as a stranger's (`untrusted`), as it reads
+  a sandboxed document's scene sources.
 - **The app is held while it waits.** A generator runs holding the store's app, as a decoder does
   (`with_app`), so the round trip to the process holds it too, as the generator's own work did
   before. The reply comes on the process's pipe thread, never the frame thread, so the wait cannot
@@ -2400,8 +2405,9 @@ sandbox refuses one at mount); this is a local document's, run in its own proces
   records what it is asked, `generate: mesh` draws the mesh the route sent, fitted here to the
   height asked; `generate: sdf` makes the SDF of it here; a molecule is asked for as
   `molecule_surface` with its params; each file went with its bytes under its dataset's store
-  node; `stanford.bunny` is made here with nothing asked; a request whose scope has no route
-  fails saying so.
+  node; `stanford.bunny` is made here with nothing asked; a sandboxed caller's same request is a
+  dataset of its own, asked for with its principal; a request whose scope has no route fails
+  saying so.
 
 ### 5.6 As built in SH17f
 

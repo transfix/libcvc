@@ -930,12 +930,14 @@ static void test_generators_from_a_process(cvc::app &app) {
     return error.empty() ? what : what + " -- " + error;
   };
   const auto make = [&](const std::string &name, const std::string &generate,
-                        const std::string &params, const std::string &scope) {
+                        const std::string &params, const std::string &scope,
+                        const std::string &sandbox = std::string()) {
     ca::DataSpec s;
     s.name = name;
     s.generate = generate;
     s.params = params;
     s.process = scope;
+    s.sandbox = sandbox; // a sandboxed caller's, as data-generate records it
     const std::string node = store->bind("gen6e", s);
     store->wait(node, 120.0);
     return node;
@@ -980,6 +982,23 @@ static void test_generators_from_a_process(cvc::app &app) {
       said("generate: mesh: a built-in mesh (stanford.bunny) is made here, not asked for",
            root(b + ".error").value()));
 
+  // A sandboxed caller's request in a process app (data-generate records its principal; bind adds
+  // the route): its own dataset, still parsed in the process, and asked for with its principal so
+  // the process reads it as a stranger's. Neither drops the other.
+  const std::string principal =
+      "file:" + std::filesystem::path(mesh).parent_path().generic_string();
+  const std::string gs = make(
+      "gm", "mesh", "{\"mesh\": \"" + mesh + "\", \"fit\": {\"height\": 4}}", "ui.g", principal);
+  std::shared_ptr<const cvc::geometry> sg;
+  try {
+    sg = boost::any_cast<std::shared_ptr<const cvc::geometry>>(root(gs + ".geometry").data());
+  } catch (const boost::bad_any_cast &) {
+  }
+  chk(gs != m && sg && sg->const_points().size() == 4,
+      said("a sandboxed caller's same request is a dataset of its own, made from what its process "
+           "sent",
+           root(gs + ".error").value()));
+
   const std::string lost = make("l", "mesh", "{\"mesh\": \"" + mesh + "\"}", "ui.none");
   chk(root(lost + ".error").value().find("its sandbox process is not running") != std::string::npos,
       said("a request whose scope has no route fails saying so", root(lost + ".error").value()));
@@ -987,12 +1006,13 @@ static void test_generators_from_a_process(cvc::app &app) {
   std::vector<std::string> seen;
   {
     std::lock_guard<std::mutex> l(mu);
-    const std::map<std::string, std::string> dataset{{m, "m"}, {s, "s"}, {p, "p"}};
+    const std::map<std::string, std::string> dataset{{m, "m"}, {s, "s"}, {p, "p"}, {gs, "gs"}};
     for (const ca::SceneSourceAsk &a : asks) {
       const auto d = dataset.find(a.node);
       seen.push_back((d == dataset.end() ? a.node : d->second) + " " + a.key + " " + a.as + " " +
                      a.name + " " + (a.bytes ? *a.bytes : std::string("(none)")) +
-                     (a.params.empty() ? std::string() : " " + a.params));
+                     (a.params.empty() ? std::string() : " " + a.params) +
+                     (a.sandbox.empty() ? std::string() : " [" + a.sandbox + "]"));
     }
   }
   for (const std::string &x : seen)
@@ -1011,8 +1031,11 @@ static void test_generators_from_a_process(cvc::app &app) {
   const std::vector<std::string> want{"m mesh mesh " + named(mesh, "ari_generated.off"),
                                       "s mesh mesh " + named(mesh, "ari_generated.off"),
                                       "p mesh molecule_surface " + named(mol, "ari_generated.pdb") +
-                                          " " + ca::molecule_surface_params_json(want_p)};
-  chk(seen == want, "each file went to its process as its bytes, under its dataset's store node");
+                                          " " + ca::molecule_surface_params_json(want_p),
+                                      "gs mesh mesh " + named(mesh, "ari_generated.off") + " [" +
+                                          principal + "]"};
+  chk(seen == want, "each file went to its process as its bytes, under its dataset's store node, "
+                    "a sandboxed caller's with its principal");
   ca::set_scene_source_route(app, "ui.g", {});
 }
 

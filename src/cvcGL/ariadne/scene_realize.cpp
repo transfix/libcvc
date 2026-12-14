@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/data.h>    // source: { data } — a dataset of the document's data: block
+#include <cvc/ariadne/principal.h> // SH17d-6e a sandboxed caller's generator file
 #include <cvc/ariadne/sandbox.h> // sandbox_builtin_mesh: a sandboxed SDF's bunny is no file
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_animation.h>
@@ -1724,6 +1725,9 @@ namespace {
 // the document's directory) and parsed in that process (read_scene_source_mesh), a molecule's
 // surface made there with `molecule`'s params (read_scene_source_molecule). What the generator
 // does with it after, simplifying, fitting, its SDF, is done here. Its errors are the generator's.
+// A sandboxed caller's request (data-generate sets DataSpec::sandbox) keeps its principal across:
+// its file is resolved in its own directory only, and the process reads it as a stranger's, as it
+// reads a sandboxed document's scene sources.
 cvc::geometry generator_mesh_in_process(cvc::ariadne::DataDecode &d, const std::string &generator,
                                         const std::string &mesh,
                                         const molecule_surface_spec *molecule) {
@@ -1735,6 +1739,11 @@ cvc::geometry generator_mesh_in_process(cvc::ariadne::DataDecode &d, const std::
   cvc::ariadne::SceneSourceOrigin o;
   o.node = d.node; // its store node, "data.<key>"
   o.process = d.spec.process;
+  if (!d.spec.sandbox.empty()) {
+    auto who = std::make_shared<cvc::ariadne::ScopePrincipal>();
+    who->principal = d.spec.sandbox;
+    o.sandbox = std::move(who);
+  }
   try {
     if (!molecule)
       return cvc::ariadne::read_scene_source_mesh(d.app, o, "mesh", mesh, f);
