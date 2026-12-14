@@ -30,6 +30,7 @@
 #include "../mujoco_engine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -190,6 +191,8 @@ struct model_key {
 
 // The models this process compiled last, newest first.
 constexpr std::size_t kCompiledModels = 4;
+// How many models this process has compiled (mujoco_robot::models_compiled).
+std::atomic<std::uint64_t> models_compiled_count{0};
 
 // The model O asks for, compiled: parsed from its MJCF (the meshes it names loaded, collision
 // hulls built), the floor given its ground, compiled. That is most of the cost of building a
@@ -237,6 +240,7 @@ std::shared_ptr<const mjModel> compiled_model(const mujoco_robot_options &o,
   if (!m)
     throw std::runtime_error(o.model + ": " + mjs_getError(spec.get()));
   std::shared_ptr<const mjModel> compiled(m, model_free{});
+  ++models_compiled_count;
   kept.emplace_front(std::move(k), compiled);
   if (kept.size() > kCompiledModels)
     kept.pop_back();
@@ -861,6 +865,8 @@ std::unique_ptr<mujoco_engine> make_mujoco_engine(const mujoco_robot_options &op
 }
 
 std::string mujoco_version() { return std::string("MuJoCo ") + mj_versionString(); }
+
+std::uint64_t mujoco_models_compiled() { return models_compiled_count.load(); }
 
 } // namespace detail
 } // namespace physics

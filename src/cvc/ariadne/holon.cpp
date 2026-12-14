@@ -1480,13 +1480,18 @@ bool holon::humanoid_pose(const std::string &pid, cvc::ariadne::humanoid_pose &o
 
 namespace {
 // The joints at server tick T, eased between the two blocks around it (Q: oldest first); before
-// the oldest the oldest, past the newest the newest. Two blocks that do not fit together (another
-// skeleton, another joint count) are not eased: the nearer is shown.
-cvc::ariadne::humanoid_pose joints_at(const std::deque<cvc::ariadne::humanoid_pose> &q, double t) {
+// the oldest the oldest. Past the newest they carry on as the last two blocks moved them for at
+// most AHEAD ticks (a block lost on the way, the next one late), then hold. Two blocks that do not
+// fit together (another skeleton, another joint count) are not eased: the nearer is shown.
+cvc::ariadne::humanoid_pose joints_at(const std::deque<cvc::ariadne::humanoid_pose> &q, double t,
+                                      double ahead) {
   if (!(t > static_cast<double>(q.front().tick)))
     return q.front();
-  if (t >= static_cast<double>(q.back().tick))
-    return q.back();
+  if (t >= static_cast<double>(q.back().tick)) {
+    if (q.size() < 2 || !(ahead > 0.0))
+      return q.back();
+    t = std::min(t, static_cast<double>(q.back().tick) + ahead);
+  }
   std::size_t i = 0;
   while (i + 2 < q.size() && static_cast<double>(q[i + 1].tick) <= t)
     ++i;
@@ -1527,7 +1532,7 @@ bool holon::shown_humanoid_pose(const std::string &pid, cvc::ariadne::humanoid_p
   double t = _peer_clock + p.joints_lead - delay;
   if (!p.local && p.have_sample)
     t = std::min(t, p.render_tick);
-  out = joints_at(q, t);
+  out = joints_at(q, t, p.joints_interval);
   out.tick = q.back().tick;
   return true;
 }
@@ -1562,10 +1567,12 @@ void holon::apply_humanoid_pose(const std::string &pid, const cvc::ariadne::huma
     p.joints_lateness +=
         (late > p.joints_lateness ? kLateRise : kLateFall) * (late - p.joints_lateness);
     // The relay sends a block only when the joints changed, at most every joints_interval_ticks:
-    // a longer gap is joints that held still, then moved within the last interval. Hold them until
-    // then, and learn the interval only from blocks on the move.
+    // a gap longer than two blocks lost on the way (the pose stream's fast lane drops some) is
+    // joints that held still, then moved within the last interval. Hold them until then, and
+    // learn the interval only from blocks on the move. A shorter gap is eased across: lost blocks
+    // held back would be a jump, and a pause that short eased is a move begun a little early.
     const bool gap =
-        p.joints_seen >= 2 && static_cast<double>(span) > 2.0 * p.joints_interval + 1.0;
+        p.joints_seen >= 2 && static_cast<double>(span) > 3.0 * p.joints_interval + 1.0;
     if (gap) {
       const auto step = static_cast<std::uint64_t>(std::max(1.0, std::round(p.joints_interval)));
       cvc::ariadne::humanoid_pose hold = q.back();

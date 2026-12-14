@@ -136,6 +136,7 @@ std::unique_ptr<mujoco_engine> make_mujoco_engine(const mujoco_robot_options &op
                                                   const mujoco_grid *grid,
                                                   const mujoco_ground &ground);
 std::string mujoco_version();
+std::uint64_t mujoco_models_compiled();
 
 } // namespace detail
 } // namespace physics

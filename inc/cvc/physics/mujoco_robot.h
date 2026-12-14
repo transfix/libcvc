@@ -179,6 +179,10 @@ public:
   // Whether this build has MuJoCo, and which: e.g. "MuJoCo 4.0.0" ("" without it).
   static bool available();
   static std::string version();
+  // How many models this process has compiled. A robot built from the MJCF, ground and options
+  // one of the last few was built from copies that one's compiled model and compiles none (0
+  // without MuJoCo).
+  static std::uint64_t models_compiled();
 
   // Loads options.model, puts the terrain in, places the robot. Throws cvc::physics_error when
   // the model does not load or compile, the floor is missing, the keyframe is unknown, or an

@@ -68,6 +68,7 @@ path and its own text, the terrain or the floor's height, `timestep` and `energy
 built again from the same copies one with `mj_copyModel` (the same numbers: it steps to the bit
 as a fresh compile). The files the MJCF includes and the meshes it names are taken to stay as
 they were while the process runs; an MJCF rewritten under its name is compiled again.
+`mujoco_robot::models_compiled()` counts the models the process has compiled.
 
 **Terrain.** `terrain` replaces the model's `floor` geom with a MuJoCo hfield. The floor's
 contact and visual parameters carry over. Checked against MuJoCo 4.0.0:

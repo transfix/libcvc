@@ -646,8 +646,9 @@ TEST(G1Walker, AdvanceInPiecesIsStepToTheBit) {
 
 // A robot built again from the MJCF, ground and options another was built from copies that one's
 // compiled model rather than parsing the MJCF, loading the G1's meshes and compiling again (a
-// room's join): it is built many times faster and walks the same to the bit as one compiled
-// afresh (once the last few models compiled have pushed its own out).
+// room's join): it compiles nothing, and walks the same to the bit as one compiled afresh (once
+// the last few models compiled have pushed its own out). The times are printed, not tested: a
+// loaded runner makes any ratio flaky.
 TEST(G1Walker, ARobotBuiltAgainCopiesItsCompiledModel) {
   NEED_WALKER();
   const auto build = [](double floor, double &ms) {
@@ -664,18 +665,22 @@ TEST(G1Walker, ARobotBuiltAgainCopiesItsCompiledModel) {
     return g.digest();
   };
   double first_ms = 0.0, again_ms = 0.0, fresh_ms = 0.0, other_ms = 0.0;
+  const std::uint64_t before = mujoco_robot::models_compiled();
   std::unique_ptr<g1_walker> first = build(0.371, first_ms);
+  EXPECT_EQ(mujoco_robot::models_compiled(), before + 1) << "the first is compiled";
   std::unique_ptr<g1_walker> again = build(0.371, again_ms);
+  EXPECT_EQ(mujoco_robot::models_compiled(), before + 1) << "built again: a copy, no compile";
   EXPECT_EQ(walk(*first), walk(*again));
   for (const double other : {0.372, 0.373, 0.374, 0.375}) // four other models: 0.371's goes
     build(other, other_ms);
+  EXPECT_EQ(mujoco_robot::models_compiled(), before + 5);
   std::unique_ptr<g1_walker> fresh = build(0.371, fresh_ms);
+  EXPECT_EQ(mujoco_robot::models_compiled(), before + 6) << "pushed out: compiled afresh";
   EXPECT_EQ(walk(*fresh), first->digest()) << "a copy walks as a fresh compile does";
   EXPECT_NEAR(first->pelvis_position().z - 0.371, 0.75, 0.1) << "it stands on its raised floor";
   std::printf("G1: built in %.1f ms compiled, %.1f ms from the kept model, %.1f ms compiled "
               "afresh\n",
               first_ms, again_ms, fresh_ms);
-  EXPECT_LT(4.0 * again_ms, first_ms) << "the copy is the cheap join";
 }
 
 // The G1's forward kinematics without MuJoCo (g1_body_poses) put every body where MuJoCo has it,

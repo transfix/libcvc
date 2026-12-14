@@ -471,7 +471,9 @@ public:
   // eased between the two blocks around a server tick that runs with wall time a delay behind the
   // newest (one block's interval plus a margin for the measured jitter), for a peer never ahead
   // of the tick its root is shown at (shown_tick), so the limbs move every frame rather than in
-  // 30 Hz steps. Before a block's interval is known, and past the newest, it holds the newest.
+  // 30 Hz steps. Before a block's interval is known it holds the newest; past the newest the
+  // joints carry on as the last two blocks moved them for at most one interval (a block lost on
+  // the way), then hold.
   // OUT.tick is the newest block's (how fresh the joints are). False as humanoid_pose.
   bool shown_humanoid_pose(const std::string &pid, cvc::ariadne::humanoid_pose &out) const;
   // A joint block the relay sent for PID (its pose stream's entries: apply_pose_samples), at

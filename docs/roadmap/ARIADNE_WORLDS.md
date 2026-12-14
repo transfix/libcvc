@@ -2775,9 +2775,11 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     two blocks around a server tick that runs with wall time a delay behind the newest block,
     timed as a peer's samples are (the best lead of a block's tick over its arrival, the
     measured lateness, the interval between blocks): for a peer never ahead of where its root is
-    shown, for the local avatar on the blocks' own timeline. A gap longer than two intervals is
-    joints that held still (the relay sends a block only when they changed), so they are held
-    until an interval before the next. Measured
+    shown, for the local avatar on the blocks' own timeline. Past the newest block the joints
+    carry on as the last two moved them for at most an interval (a block lost on the way), then
+    hold. A gap longer than three intervals is joints that held still (the relay sends a block
+    only when they changed), so they are held until an interval before the next; a shorter one is
+    blocks lost on the way (two in a row happen), eased across. Measured
     (`HolonTest.AHumanoidsLimbsMoveEveryFrameBetweenItsJointBlocks`: blocks every 4 ticks, up to
     40 ms late, one snapshot in 20 lost, 60 fps): the limbs move every frame but near the
     swing's turns, with no frame's move much past the swing's own, on the true joints at a tick
