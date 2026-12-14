@@ -828,6 +828,25 @@ root:
   EXPECT_TRUE(store->wait(at + "data.m", 10)) << val(app, node + ".status");
 }
 
+TEST_F(MountFixture, SceneFilesOffTheListAreRefused) {
+  rt().set_scene_capable(true); // a host that draws scenes (arigl's), so the scene is not refused
+  write_file(dir, "apps/m.obj", "v 0 0 0\n");
+  const fs::path obj = write_file(dir, "apps/obj.ari", R"(meta: { name: Obj, min_libcvc: "0.0.0" }
+scene:
+  nodes:
+    - id: model
+      source: { file: m.obj }
+root:
+  - text: hi
+)");
+  const std::string status = open("obj", obj);
+  if (contains(error("obj"), "gl.scene"))
+    GTEST_SKIP() << "this host build refuses a scene before the sandbox looks: " << error("obj");
+  EXPECT_EQ(status, "refused");
+  EXPECT_TRUE(contains(error("obj"), "its scene's 'model': 'm.obj' is a .obj file"))
+      << error("obj");
+}
+
 // A mount granted (data-save) and (data-save-files) saves in its own directory: a relative FILE
 // lands there, not beside the shell's document, and a FILE or TARGET that leaves it is refused
 // (a PermissionError) with nothing written.
@@ -854,25 +873,6 @@ root:
   const std::string how = run("sv", R"((data-save-files "t" "../bundle"))");
   EXPECT_TRUE(contains(how, "outside its own directory")) << how;
   EXPECT_FALSE(fs::exists(dir / "bundle"));
-}
-
-TEST_F(MountFixture, SceneFilesOffTheListAreRefused) {
-  rt().set_scene_capable(true); // a host that draws scenes (arigl's), so the scene is not refused
-  write_file(dir, "apps/m.obj", "v 0 0 0\n");
-  const fs::path obj = write_file(dir, "apps/obj.ari", R"(meta: { name: Obj, min_libcvc: "0.0.0" }
-scene:
-  nodes:
-    - id: model
-      source: { file: m.obj }
-root:
-  - text: hi
-)");
-  const std::string status = open("obj", obj);
-  if (contains(error("obj"), "gl.scene"))
-    GTEST_SKIP() << "this host build refuses a scene before the sandbox looks: " << error("obj");
-  EXPECT_EQ(status, "refused");
-  EXPECT_TRUE(contains(error("obj"), "its scene's 'model': 'm.obj' is a .obj file"))
-      << error("obj");
 }
 
 // The built-in Stanford bunny (`<any name>.bunny`) is a mesh compiled into libcvc: its reader opens
