@@ -2297,10 +2297,10 @@ one.
   - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a mesh_lab's mesh, a
     mesh_lab's molecule (asked as `molecule_surface` with its params) and an fe_lab's volume are
     drawn from what the route sent, each asked with its file's bytes, nothing of them read here.
-- **Left for later** (SH17d-6e, below): the `mesh` and `sdf` data generators (`data: { generate: mesh }`
-  and `{ generate: sdf }`) parse the mesh file their params name in the shell, for an application
-  in a process of its own too: SH17d-3b counted generators as the host's code, and these two read
-  a stranger's bytes.
+- **Left for later** (SH17d-6e, below): the `mesh` and `sdf` data generators (`data: { generate:
+  mesh }` and `{ generate: sdf }`) parse the mesh file their params name in the shell, for an
+  application in a process of its own too: SH17d-3b counted generators as the host's code, and
+  these two read a stranger's bytes.
 
 **SH17d-6d: a model's clips and a DEM's samples, read in the process.** The two reads SH17d-6a
 refused for a node of an application in a process of its own now cross: an `animations:` clip
