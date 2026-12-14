@@ -743,12 +743,12 @@ TEST(AriadneDocCoverage, ReportRootNamedThroughALink) {
   TempPath dir("acv5_report_link");
   fs::create_directories(dir / "real");
   write_text(dir / "real" / "doc.ari", "root:\n  - text: Shown\n");
+  code_base cb;
+  ASSERT_TRUE(parse_code_base("report docs *.ari\n", cb));
   std::error_code ec;
   fs::create_directory_symlink(dir / "real", dir / "link", ec);
   if (ec)
     GTEST_SKIP() << "no directory links here: " << ec.message();
-  code_base cb;
-  ASSERT_TRUE(parse_code_base("docs *.ari\n", cb));
   se::coverage_sum sum;
   {
     cvc::app app;
