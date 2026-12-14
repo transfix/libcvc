@@ -6142,9 +6142,9 @@ TEST(Router, S3cF_ForcedMovesHappenExactlyUnderTheProcessKnob) {
 }
 
 // --- S2c (C) ---
-// S2c.1 (S2-Q8): a posted set_priority_as checked again at the target; set_priority_checked and
-// get_priority_as of a pid in another group, through the scheduler's API (the DSL's cells are
-// LG-4's).
+// S2c.1 and S2c.2's ps half (S2-Q8): a posted set_priority_as checked again at the target;
+// set_priority_checked and get_priority_as of a pid in another group, through the scheduler's API
+// (the DSL's cells are LG-4's); exec_router::owner_rows, a merged (ps)'s other groups.
 
 namespace c_tests {
 namespace {
@@ -6179,6 +6179,13 @@ int base_of(const se::async_scheduler &s, int pid) { return s.get_priority(pid).
 int seen_base(const se::async_scheduler &s, int caller, int pid) {
   const std::optional<se::priority_info> i = s.get_priority_as(caller, pid);
   return i ? i->base : -999;
+}
+
+std::vector<int> pids_of(const std::vector<se::published_process> &rows) {
+  std::vector<int> out;
+  for (const se::published_process &r : rows)
+    out.push_back(r.pid);
+  return out;
 }
 
 } // namespace
@@ -6328,6 +6335,77 @@ TEST(PriorityAsC, APidOnItsWayInGetsTheChangeBehindIt) {
   ASSERT_TRUE(w.a->sched().get_priority(drawn));
   EXPECT_EQ(w.a->sched().get_priority(drawn)->base, 6);
   EXPECT_EQ(t3_int(w.a->sched(), drawn), 44850);
+}
+
+// owner_rows (S2-Q8): the owner's rows in every group but `except`, from each group's last
+// publish, in pid order, each where the directory has it; nothing for owner "".
+TEST(OwnerRowsC, AnOwnersRowsInTheOtherGroupsInPidOrder) {
+  cvc::app app;
+  quiet_rates(app);
+  group_world a(app, "a"), b(app, "b");
+  group0_world zero(app);
+  const int in_b = b.submit(kWaits, "X");
+  const int in_a = a.submit(kWaits, "X");
+  const int in0 = zero.submit(kWaits, "X");
+  const int other = b.submit(kWaits, "Y");
+  const int unowned = b.submit(kWaits, "");
+  const int in_b2 = b.submit(kWaits, "X");
+  a.g().pump(kRun);
+  b.g().pump(kRun);
+  zero.pump();
+  const se::exec_router &r = app.exec_router();
+  EXPECT_EQ(pids_of(r.owner_rows("X", &a.sched())), (std::vector<int>{in_b, in0, in_b2}));
+  EXPECT_EQ(pids_of(r.owner_rows("X", &b.sched())), (std::vector<int>{in_a, in0}));
+  EXPECT_EQ(pids_of(r.owner_rows("X", nullptr)), (std::vector<int>{in_b, in_a, in0, in_b2}));
+  EXPECT_EQ(pids_of(r.owner_rows("Y", &a.sched())), (std::vector<int>{other}));
+  EXPECT_TRUE(r.owner_rows("", nullptr).empty());
+  EXPECT_TRUE(r.owner_rows("Z", nullptr).empty());
+  // The groups' published rows.
+  const std::vector<se::published_process> rows = r.owner_rows("X", &a.sched());
+  ASSERT_EQ(rows.size(), 3u);
+  EXPECT_EQ(rows[0].owner, "X");
+  EXPECT_EQ(rows[0].status, se::process_status::waiting);
+  // One made since its group's last publish is listed once it published; one reaped is not,
+  // even before its group publishes again (the directory no longer has it).
+  const int later = b.submit(kWaits, "X");
+  EXPECT_EQ(pids_of(r.owner_rows("X", &a.sched())), (std::vector<int>{in_b, in0, in_b2}));
+  b.g().pump(kRun);
+  EXPECT_EQ(pids_of(r.owner_rows("X", &a.sched())), (std::vector<int>{in_b, in0, in_b2, later}));
+  ASSERT_TRUE(b.sched().kill(in_b2));
+  ASSERT_TRUE(b.sched().reap(in_b2));
+  ASSERT_TRUE(b.sched().published_info(in_b2)) << "b's row, until its next publish";
+  EXPECT_EQ(pids_of(r.owner_rows("X", &a.sched())), (std::vector<int>{in_b, in0, later}));
+  (void)unowned;
+  EXPECT_TRUE(app.exec_scheduler().kill(in0));
+  zero.pump();
+}
+
+// A process moved between groups (Stage 3) while its source's row is stale (no publish there since
+// the detach) is listed once, from the group the directory names.
+TEST(OwnerRowsC, AProcessMidMoveIsListedOnceWhereTheDirectoryHasIt) {
+  t3_world w;
+  se::execute_options o;
+  o.owner = "X";
+  const int twin = t4_movable(w, *w.a, kT4Loop, o); // stays: a is one of X's groups
+  const int pid = t4_movable(w, *w.a, kT4Loop, o);
+  w.a->pump(se::pump_budget{40, kT3Inf}); // both part way, ready, published
+  ASSERT_TRUE(w.a->sched().published_info(pid));
+  t4_move m;
+  ASSERT_TRUE(t4_post_move(*w.a, pid, *w.b, m));
+  w.a->sched().drain_ingress(); // detached: the directory names b; a has not published since
+  ASSERT_EQ(m.done, std::optional<bool>(true));
+  ASSERT_EQ(w.dir().find(pid)->group, w.b->route());
+  ASSERT_TRUE(w.a->sched().published_info(pid)) << "a's row, stale until its next publish";
+  const se::exec_router &r = w.app.exec_router();
+  EXPECT_EQ(pids_of(r.owner_rows("X", nullptr)), (std::vector<int>{twin, pid})); // b's arriving
+  EXPECT_EQ(pids_of(r.owner_rows("X", &w.b->sched())), (std::vector<int>{twin}));
+  w.b->pump(se::pump_budget{10, kT3Inf}); // adopted, published
+  EXPECT_EQ(pids_of(r.owner_rows("X", nullptr)), (std::vector<int>{twin, pid}));
+  EXPECT_EQ(pids_of(r.owner_rows("X", &w.a->sched())), (std::vector<int>{pid}));
+  t3_world::pump(*w.b);
+  t3_world::pump(*w.a);
+  EXPECT_EQ(t3_int(w.b->sched(), pid), 44850);
+  EXPECT_EQ(t3_int(w.a->sched(), twin), 44850);
 }
 
 } // namespace c_tests

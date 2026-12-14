@@ -14,6 +14,7 @@
 #include <cvc/core/exception.h> // read_only_error, for state-set-typed
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_host.h> // async calls' futures, for await/await-all
+#include <cvc/state/state_exec/async_scheduler.h> // ps: the caller's group, left out of its merge
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/data_job.h>
 #include <cvc/state/state_exec/detail/lock_home.h>
@@ -1408,23 +1409,43 @@ value_t intrinsic_ps(intrinsics_context *ctx, std::span<const value_t> args) {
   const std::string owner = acting_owner(ctx);
   std::vector<value_t> result;
   result.reserve(procs.size());
+  // One row's dict: the same keys for a local row and another group's.
+  const auto row = [](int pid, const std::string &name, process_status status, int priority,
+                      const std::string &uid, std::uint64_t steps, const std::string &scope,
+                      const std::string &row_owner) {
+    std::vector<std::pair<std::string, value_t>> entries;
+    entries.emplace_back("pid", value_t(static_cast<int64_t>(pid)));
+    entries.emplace_back("name", value_t(name));
+    entries.emplace_back("status", value_t(std::string(to_string(status))));
+    entries.emplace_back("priority", value_t(static_cast<int64_t>(priority)));
+    entries.emplace_back("uid", value_t(uid));
+    entries.emplace_back("steps", value_t(static_cast<int64_t>(steps)));
+    // Whose it is: its chroot relative to its owner's root (docs/roadmap/ARIADNE_SHELL.md 4.10).
+    entries.emplace_back("scope", value_t(scope));
+    // Its owner tag ("ari#<n>:<prefix>" for an Ariadne document's; "" unowned; SDK-9).
+    entries.emplace_back("owner", value_t(row_owner));
+    return make_dict(std::move(entries));
+  };
+  std::vector<int> listed;
   for (auto &pi : procs) {
     if (!owner.empty() && pi.owner != owner)
       continue;
-    // Each process → dict with key fields
-    std::vector<std::pair<std::string, value_t>> entries;
-    entries.emplace_back("pid", value_t(static_cast<int64_t>(pi.pid)));
-    entries.emplace_back("name", value_t(pi.name));
-    entries.emplace_back("status", value_t(std::string(to_string(pi.status))));
-    entries.emplace_back("priority", value_t(static_cast<int64_t>(pi.priority)));
-    entries.emplace_back("uid", value_t(pi.uid));
-    entries.emplace_back("steps", value_t(static_cast<int64_t>(pi.step_count)));
-    // Whose it is: its chroot relative to its owner's root (docs/roadmap/ARIADNE_SHELL.md 4.10).
-    entries.emplace_back("scope", value_t(pi.scope));
-    // Its owner tag ("ari#<n>:<prefix>" for an Ariadne document's; "" unowned; SDK-9).
-    entries.emplace_back("owner", value_t(pi.owner));
-    result.push_back(make_dict(std::move(entries)));
+    result.push_back(
+        row(pi.pid, pi.name, pi.status, pi.priority, pi.uid, pi.step_count, pi.scope, pi.owner));
+    listed.push_back(pi.pid);
   }
+  // S2c (S2-Q8): an owned caller's processes in other groups, as each last published them, after
+  // the local rows, in pid order (exec_router::owner_rows; a pid listed here is not repeated). An
+  // unowned caller's ps stays local (S2-Q7).
+  exec_router *const router = owner.empty() ? nullptr : ctx->sched->app_router();
+  if (!router)
+    return make_list(std::move(result));
+  std::sort(listed.begin(), listed.end());
+  const auto *here = dynamic_cast<const async_scheduler *>(&ctx->sched->resolved());
+  for (const published_process &r : router->owner_rows(owner, here))
+    if (!std::binary_search(listed.begin(), listed.end(), r.pid))
+      result.push_back(
+          row(r.pid, r.name, r.status, r.base_priority, r.uid, r.steps, r.scope, r.owner));
   return make_list(std::move(result));
 }
 
@@ -1481,6 +1502,9 @@ value_t inspect_elsewhere(const intrinsics_context *ctx, int pid) {
   entries.emplace_back("scope", value_t(row->scope));
   entries.emplace_back("owner", value_t(row->owner));
   entries.emplace_back("steps", value_t(static_cast<int64_t>(row->steps)));
+  // S2c: local inspect's names for the row's counters (S2-Q9: they may lag up to 100 ms).
+  entries.emplace_back("elapsed_time", value_t(row->run_seconds));
+  entries.emplace_back("memory", value_t(static_cast<int64_t>(row->memory)));
   entries.emplace_back("parent_pid", value_t(static_cast<int64_t>(row->parent_pid)));
   entries.emplace_back("locks_held", value_t(static_cast<int64_t>(row->locks_held.size())));
   entries.emplace_back("effective_priority",
