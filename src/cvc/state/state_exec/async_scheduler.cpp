@@ -1626,6 +1626,14 @@ std::size_t async_scheduler::pending_message_count(const std::string &path) cons
   return it->second.size();
 }
 
+// S2c.0 stubs (S2c.2, MS-11, builds them): nothing is published yet.
+std::size_t async_scheduler::published_pending(const std::string &key) const {
+  (void)key;
+  return 0;
+}
+
+void async_scheduler::publish_pending() {}
+
 std::size_t async_scheduler::total_pending_messages() const {
   std::size_t total = 0;
   for (const auto &[_, q] : pending_messages_)
@@ -1741,6 +1749,7 @@ async_scheduler::ingress_stats async_scheduler::ingress_counters() const noexcep
   s.control_refused = get(c.control_refused);
   s.throw_dropped = get(c.throw_dropped);
   s.destroy_dropped = get(c.destroy_dropped);
+  s.priority_refused = get(c.priority_refused);
   return s;
 }
 
@@ -3178,6 +3187,8 @@ void async_scheduler::apply_control(int pid, control_cmd &cmd, bool &counted_out
     case control_cmd::kind::move:
       applied = cmd.move && apply_move(pid, *cmd.move); // Stage 3 (S3-Q7)
       break;
+    case control_cmd::kind::set_priority_as:
+      break; // S2c.0: refused until S2c.1 checks it against cmd.caller
     }
   } catch (...) {
     // A kill (or a SIGKILL) that throws has still killed its process (kill_process; R0-final), and

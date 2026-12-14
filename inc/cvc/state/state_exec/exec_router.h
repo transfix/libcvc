@@ -474,6 +474,17 @@ public:
   /// `pid`'s row as its group last published it; nullopt for a pid not in the directory or not
   /// published since its creation.
   std::optional<published_process> info(int pid) const;
+  /// S2c (S2-Q8): `owner`'s rows in every group but `except`, as each last published them, in pid
+  /// order, for a merged (ps): the groups the directory has a process of `owner` in, each one's
+  /// rows of that owner that the directory still places there (a process mid-move is listed
+  /// once, where the directory has it). A process made since its group's last publish is not
+  /// listed yet. Empty for owner "" (an unowned caller's ps stays local).
+  std::vector<published_process> owner_rows(const std::string &owner,
+                                            const async_scheduler *except) const;
+  /// S2c (MS-11): `key`'s pending count as its home last published it
+  /// (async_scheduler::published_pending), for msg-pending in a group the key is not homed in; 0
+  /// while the router is off or the home is closed.
+  std::size_t published_pending(const std::string &key) const;
 
   // --- Stage 3 (S3a; S3-Q3, S3-Q10): owner gates and the spawn-target registry ---
 

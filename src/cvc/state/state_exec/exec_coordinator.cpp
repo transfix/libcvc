@@ -215,12 +215,34 @@ control_cmd control_of(control_cmd::kind what) {
 // Construction / destruction
 // ===========================================================================
 
+// S2c.5: a pool-attached coordinator's job groups (S2c.0: declared, not built yet).
+struct exec_coordinator::pool_state {};
+
 exec_coordinator::exec_coordinator() = default;
 
 exec_coordinator::~exec_coordinator() {
   if (running_)
     stop();
   alive_.reset(); // what is still queued on the scheduler finds the coordinator gone
+}
+
+// S2c.0 stubs (S2c.5 builds them).
+void exec_coordinator::attach_pool(cvc::app &app, int groups) {
+  (void)app;
+  (void)groups;
+  throw std::logic_error("exec_coordinator::attach_pool: not built yet (S2c.5)");
+}
+
+bool exec_coordinator::service_jobs() { return false; }
+
+void exec_coordinator::detach_pool() {}
+
+bool exec_coordinator::pool_attached() const noexcept { return pool_ != nullptr; }
+
+submit_result exec_coordinator::submit(const std::string &script, const execute_options &opts,
+                                       job_group where) {
+  (void)where;
+  return submit(script, opts);
 }
 
 // ===========================================================================

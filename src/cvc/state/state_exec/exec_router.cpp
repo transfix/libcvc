@@ -530,6 +530,12 @@ bool exec_router::post_message(const std::string &key, const value_t &value) {
   return post_with_rehome(this, home_of(key), std::move(e), impl_->fuzz.get(), nullptr, false) > 0;
 }
 
+// S2c.0 stub (S2c.2, MS-11, builds it): nothing is published yet.
+std::size_t exec_router::published_pending(const std::string &key) const {
+  (void)key;
+  return 0;
+}
+
 // --- async_scheduler's ends of the protocol (S2b.4; exec_router.h, as amended in S2b.0a) ---
 
 namespace {

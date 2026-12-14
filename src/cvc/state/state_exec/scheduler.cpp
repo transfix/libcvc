@@ -1869,6 +1869,8 @@ void scheduler::apply_control(int pid, control_cmd &cmd, bool &counted_out) {
       break; // S2b's pool.kill_owner posts only to async schedulers: refused here
     case control_cmd::kind::move:
       break; // Stage 3 (S3-Q7): the sync scheduler's processes never move: refused
+    case control_cmd::kind::set_priority_as:
+      break; // S2c (S2-Q8): a cross-group check posts only to async schedulers: refused here
     }
   } catch (...) {
     // A kill (or a SIGKILL) that throws has still killed its process (kill_process; R0-final), and

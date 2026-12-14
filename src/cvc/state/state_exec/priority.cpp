@@ -54,6 +54,38 @@ priority_change check_priority_change(const process &caller, const process &targ
 
 int floor_of(const process &p) { return p.priority_floor.value_or(p.priority); }
 
+// S2c.0 stubs (S2c.1 builds them): nothing across groups is seen yet.
+caller_identity identity_of(const process &caller) {
+  return caller_identity{caller.pid, caller.owner, caller.uid, floor_of(caller)};
+}
+
+bool visible_to(const caller_identity &caller, const published_process &target) {
+  (void)caller;
+  (void)target;
+  return false;
+}
+
+priority_change check_priority_change(const caller_identity &caller,
+                                      const published_process &target, int p) {
+  (void)caller;
+  (void)target;
+  (void)p;
+  return priority_change::unknown;
+}
+
+bool visible_to(const caller_identity &caller, const process &target) {
+  (void)caller;
+  (void)target;
+  return false;
+}
+
+priority_change check_priority_change(const caller_identity &caller, const process &target, int p) {
+  (void)caller;
+  (void)target;
+  (void)p;
+  return priority_change::unknown;
+}
+
 int clamp_spawn_priority(const process &caller, int requested, scheduling_policy policy,
                          bool *clamped) {
   if (clamped)

@@ -392,6 +392,9 @@ public:
         0; ///< stale deliveries dropped (a waiter already had the message)
     std::uint64_t pending_dropped = 0; ///< messages a full pending FIFO dropped
     std::uint64_t control_refused = 0; ///< commands refused (never applied, or one that threw)
+    /// set_priority_as commands the target's check refused (S2c, S2-Q8: silent, counted here, not
+    /// in control_refused)
+    std::uint64_t priority_refused = 0;
     std::uint64_t throw_dropped = 0;   ///< entries a drain's throw left unapplied, not put back
     /// messages and router entries no home took: the destructor's, a teardown's ('#' keys, an
     /// island's own messages) and a forward that found no home left (~app)
@@ -414,6 +417,11 @@ public:
   std::optional<published_process> published_info(int pid) const;
   /// Every published row, in pid order, any thread (S2c's cross-group ps filters them by owner).
   std::vector<published_process> published_rows() const;
+  /// S2c (MS-11): `key`'s pending count as this home last published it, any thread: what
+  /// msg-pending in another group reads (exec_router::published_pending). While the router is
+  /// on, each publish writes the count of every key whose pending FIFO changed since the last
+  /// one, so it is at most a pump stale. 0 for a key with none, and always with no router.
+  std::size_t published_pending(const std::string &key) const;
 
   // --- Stage 3: posted processes and moves (S3a; the rules above the class) ---
 
@@ -1290,7 +1298,8 @@ private:
   bool ingress_cap_set_ = false;
   struct ingress_counter_set {
     std::atomic<std::uint64_t> ingress_refused{0}, requeued{0}, stale_dropped{0},
-        pending_dropped{0}, control_refused{0}, throw_dropped{0}, destroy_dropped{0};
+        pending_dropped{0}, control_refused{0}, throw_dropped{0}, destroy_dropped{0},
+        priority_refused{0};
   };
   ingress_counter_set ingress_counts_;
   /// Channel homes (S2b.4; exec_router.h's protocol, as amended in S2b.0a), scheduler thread. As a
@@ -1420,6 +1429,12 @@ private:
   void drop_arriving(int pid) noexcept;
   std::uint64_t pub_generation_ = ~std::uint64_t{0};
   clock::time_point pub_refreshed_{};
+  /// S2c (MS-11): the published pending counts (published_pending), under pub_mu_, a key whose
+  /// count fell to 0 erased; and the keys whose pending FIFO changed since the last publish,
+  /// scheduler thread. publish_pending, called by publish_info, writes the first from the second.
+  std::unordered_map<std::string, std::size_t> pub_pending_;
+  std::vector<std::string> pending_changed_;
+  void publish_pending();
   /// Publish at the run loop's end (S2-Q9): the summary always; the rows when the table's
   /// generation moved, their counters at most every 100 ms. Pump owner; nothing without a router.
   void publish_info();

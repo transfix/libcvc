@@ -174,6 +174,10 @@ struct published_process {
   int base_priority = 0;
   int effective_priority = 0;
   int floor = 0;
+  /// Its group's policy and whether its floor is a host's (priority_info's, S2c): get-priority of
+  /// a pid in another group reads them from the row.
+  scheduling_policy policy = scheduling_policy::round_robin;
+  bool floor_explicit = false;
   /// The absolute keys of its holds (docs/STATE_EXEC_LOCKS.md 5.10), in the order it took them.
   std::vector<std::string> locks_held;
   /// process_info::waiting_on, or "" when it waits for nothing.
@@ -244,6 +248,19 @@ struct priority_info {
 /// or refused (better than the caller may set).
 enum class priority_change { applied, unknown, refused };
 
+/// Who asks for a priority change in another group (S2-Q8, S2c; td 4.5, docs/STATE_EXEC_LOCKS.md
+/// 7.2, 7.5): the caller's pid, owner, uid and floor (detail::floor_of: its priority_floor, else
+/// its priority) as its own group has them when it asks. The caller's side checks the target's
+/// published row against it; a posted control_cmd::kind::set_priority_as carries it, and the
+/// target's group checks the change again against its live table. Across groups the rule is the
+/// same owner, then the same uid: descent by parent_pid is followed only within one group's table.
+struct caller_identity {
+  int pid = -1;
+  std::string owner;
+  std::string uid;
+  int floor = 0;
+};
+
 class scheduler_base;
 class exec_router; // exec_router.h
 struct move_order; // async_scheduler.h (Stage 3)
@@ -255,9 +272,24 @@ struct move_order; // async_scheduler.h (Stage 3)
 /// applied (a destroyed scheduler refuses it, done(false), rather than dropping it); the pid it is
 /// posted with is not read. Stage 3 (S3-Q7) adds move: the async scheduler detaches the pid (-1:
 /// each movable ready process) and posts its adopt to `move->to_handle`; done(true) once an adopt
-/// is posted, done(false) when nothing moved. The sync scheduler refuses it.
+/// is posted, done(false) when nothing moved. The sync scheduler refuses it. S2c (S2-Q8) adds
+/// set_priority_as: a program's set-priority of a pid in another group, `value` checked again at
+/// the target against `caller` and its live table (detail::check_priority_change on the identity);
+/// done(true) once applied, done(false) for a refusal there, which is silent and counted
+/// (async_scheduler::ingress_stats::priority_refused). Like set_priority it follows the pid across
+/// a move; a moved-away pid's forwarder does not take it. The sync scheduler refuses it.
 struct control_cmd {
-  enum class kind { set_priority, query, kill, pause, resume, signal, kill_owner, move };
+  enum class kind {
+    set_priority,
+    query,
+    kill,
+    pause,
+    resume,
+    signal,
+    kill_owner,
+    move,
+    set_priority_as
+  };
   kind what = kind::set_priority;
   int value = 0;
   std::function<void(scheduler_base &)> query;
@@ -271,6 +303,9 @@ struct control_cmd {
   std::function<void(bool)> done;
   /// kind::move (Stage 3): where to, and what to call at the target; null for the other kinds.
   std::shared_ptr<move_order> move;
+  /// kind::set_priority_as (S2c): who asks; null for the other kinds (and a set_priority_as with
+  /// none is refused).
+  std::shared_ptr<const caller_identity> caller;
 };
 
 /// state_exec.policy under `root` (round_robin, priority, priority_rr), else `fallback`; an
@@ -433,14 +468,20 @@ public:
     (void)pid;
     return std::nullopt;
   }
-  /// The DSL's set-priority: `caller_pid` changes `pid`'s base as design 7.2 allows.
+  /// The DSL's set-priority: `caller_pid` changes `pid`'s base as design 7.2 allows. The async
+  /// scheduler also takes a pid the app's directory has in another group (S2c, S2-Q8): checked
+  /// against its published row (same owner, then same uid; the floors), then posted as
+  /// control_cmd::kind::set_priority_as, and `applied` means requested; a moved-away pid is
+  /// unknown until Stage M's control forwarding (SM2-Q6).
   virtual priority_change set_priority_checked(int caller_pid, int pid, int priority) {
     (void)caller_pid;
     (void)pid;
     (void)priority;
     return priority_change::unknown;
   }
-  /// The DSL's get-priority: nullopt for a pid the caller may not see.
+  /// The DSL's get-priority: nullopt for a pid the caller may not see. The async scheduler also
+  /// reads a pid in another group from its published row (S2c), by the same rule as
+  /// set_priority_checked's.
   virtual std::optional<priority_info> get_priority_as(int caller_pid, int pid) const {
     (void)caller_pid;
     (void)pid;

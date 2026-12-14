@@ -268,6 +268,14 @@ std::optional<published_process> exec_router::info(int pid) const {
   return row;
 }
 
+// S2c.0 stub (S2c.2 builds it): no other group's rows yet.
+std::vector<published_process> exec_router::owner_rows(const std::string &owner,
+                                                       const async_scheduler *except) const {
+  (void)owner;
+  (void)except;
+  return {};
+}
+
 // --- async_scheduler: the owner rule (S2b.5) ---
 
 bool async_scheduler::control_as(const std::string &caller_owner, int pid, control_cmd::kind what) {
@@ -378,6 +386,8 @@ published_process async_scheduler::make_row(const process &p, clock::time_point 
   r.effective_priority =
       policy_ == scheduling_policy::round_robin ? p.priority : p.effective_priority();
   r.floor = detail::floor_of(p);
+  r.policy = policy_;
+  r.floor_explicit = p.priority_floor_explicit;
   if (holds_locks(p))
     for (const detail::mhold &h : p.locks->holds)
       for (const detail::lock_node *n : h.keys)
@@ -464,6 +474,7 @@ void async_scheduler::publish_info() {
     pub_generation_ = ~std::uint64_t{0};
   }
 
+  publish_pending(); // S2c (MS-11)
   pub_runnable_.store(runnable, std::memory_order_relaxed);
   pub_deadline_.store(next.time_since_epoch().count(), std::memory_order_relaxed);
   pub_best_.store(best.value_or(std::numeric_limits<int>::min()), std::memory_order_relaxed);

@@ -34,6 +34,7 @@
 #include <vector>
 
 namespace cvc {
+class app;
 class state;
 class state_cluster_shard;
 class state_cluster_membership;
@@ -136,6 +137,13 @@ struct coordinator_stats {
 // migrate() and the local admin_*() calls post too, so any thread may call them. submit(),
 // ps_all(), cluster_stats(), emit_heartbeat() and emit_status_broadcast() read or change the
 // scheduler directly: they are scheduler-thread calls, as the scheduler's own are.
+//
+// On the app's pool (S2c.5; S2-Q14, AR-7): attach_pool instead of attach_scheduler runs this
+// node's jobs in long-lived job groups (attach_pool below). There every call above may come from
+// any thread: submissions are placed (spawn_set::spawn), controls are routed (exec_router::
+// post_control), and ps_all, cluster_stats and the heartbeat's figures read the job groups'
+// published rows (S2-Q9). migrate() and an incoming migrate are refused by name until Stage M's
+// PR E (SM2-Q10). The sync paths are unchanged.
 // ---------------------------------------------------------------------------
 class exec_coordinator {
 public:
@@ -152,7 +160,30 @@ public:
   exec_coordinator &operator=(const exec_coordinator &) = delete;
 
   // -- Wiring (call before start()) --
+  /// Exclusive with attach_pool: std::logic_error when a pool is attached.
   void attach_scheduler(scheduler *sched);
+
+  // -- On the app's pool (S2c.5; S2-Q14, td 4.12, AR-7) --
+  /// Where a job submitted to a pool-attached coordinator runs: a shared job group (the one with
+  /// the fewest live processes), or a group of its own, made for it and destroyed once it ended
+  /// and was reaped (the per-job opt-in).
+  enum class job_group { shared, own };
+  /// Run this node's jobs on `app`'s pool (app::exec_pool()) instead of a scheduler: a spawn set
+  /// (cvc::spawn_set, drive::attached) of `groups` job groups (0: the pool's threads, at least 1)
+  /// under owner "coordinator:<node_id>", attached on this thread, which services them
+  /// (service_jobs). Call set_node_id first, and before start(). Exclusive with attach_scheduler,
+  /// and attached once: std::logic_error otherwise. Test-only for now (S2c; D5): the CLI keeps
+  /// attach_scheduler. `app` must outlive the coordinator, or detach_pool.
+  void attach_pool(cvc::app &app, int groups = 0);
+  /// The attaching thread, outside a pump of the job groups: service them once
+  /// (spawn_set::service), reap the jobs that ended (under each group's token), and destroy own
+  /// groups whose job ended. Whether it did anything. Nothing with no pool attached.
+  bool service_jobs();
+  /// The attaching thread, outside a pump of the job groups: kill this node's jobs and tear the
+  /// job groups down (the spawn set's teardown), so no job of it is left. The destructor does it
+  /// when it was not called. Nothing with no pool attached.
+  void detach_pool();
+  bool pool_attached() const noexcept;
   void attach_shard(cvc::state_cluster_shard *shard);
   void attach_membership(cvc::state_cluster_membership *membership);
   void attach_message_bus(cvc::state_message_bus *bus);
@@ -179,6 +210,9 @@ public:
     return submit(std::string(script), opts);
   }
   submit_result submit(const value_t &expr, const execute_options &opts = {});
+  /// S2c.5: on a pool-attached coordinator, `where` chooses the job's group (job_group); a
+  /// forwarded submission carries it to the leader. With a scheduler attached it is ignored.
+  submit_result submit(const std::string &script, const execute_options &opts, job_group where);
 
   // -- Process migration (Step 30) --
   /// Asynchronous: with no scheduler, or `target_node_id` this node, it fails here. Otherwise it
@@ -282,6 +316,10 @@ private:
 
   // Attached components (non-owning)
   scheduler *sched_ = nullptr;
+  // S2c.5: the job groups, the app and the own groups of a pool-attached coordinator
+  // (exec_coordinator.cpp); null with none attached.
+  struct pool_state;
+  std::unique_ptr<pool_state> pool_;
   cvc::state_cluster_shard *shard_ = nullptr;
   cvc::state_cluster_membership *membership_ = nullptr;
   cvc::state_message_bus *bus_ = nullptr;
