@@ -97,12 +97,20 @@ try:
     check(hw.kind == "flat" and abs(hw.span - 193.6) < 8.0 and hw.occupied(*hw.bounds[2:])
           and not hw.occupied(0.0, 0.0), f"the flat world, a World ({hw.bounds})")  # fmt: skip
 
-    # 2. the settings, live in the state tree (the world's navigators seed nav.*)
+    # 2. the settings, live in the state tree (the world's navigators seed nav.*, once the cars
+    #    are placed: ticks on a paused clock, so it does not depend on the machine's pace)
+    host.set("sim.paused", "1")
     cars = C.HostCars(host, 2, "kinematic", seed=2, prefix=host.prefix)
-    for _ in range(3):
-        host.step(1.0 / 30.0)
+    rows = {}
+    for _ in range(100):
+        host.runtime.step_world(7)
+        host.step(1.0 / 60.0)
         cars.pull()
-    rows = {d["path"]: d for d in C.settings(host.app, host.prefix)}
+        host.entities.pull_nav_keys()
+        rows = {d["path"]: d for d in C.settings(host.app, host.prefix)}
+        if "nav.vehicle.vmax" in rows:
+            break
+    check("nav.vehicle.vmax" in rows, f"the navigators seeded nav.* ({sorted(rows)[:6]})")
     check(
         rows["nav.vehicle.vmax"].get("unit") == "m/s" and "max" in rows["nav.vehicle.vmax"],
         "settings() lists libcvc's keys with their units and ranges",
