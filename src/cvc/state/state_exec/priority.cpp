@@ -54,36 +54,54 @@ priority_change check_priority_change(const process &caller, const process &targ
 
 int floor_of(const process &p) { return p.priority_floor.value_or(p.priority); }
 
-// S2c.0 stubs (S2c.1 builds them): nothing across groups is seen yet.
+// --- Across groups (S2c; S2-Q8, D3) ---
+
+namespace {
+
+// The rule across groups on what a row and a live process both show: the caller itself, else a
+// live target of the caller's owner, which must not be "" (no rights across groups, S2-Q7), and
+// of its uid. No descent: parent_pid is followed only within one group's table.
+bool sees(const caller_identity &caller, int pid, const std::string &owner, const std::string &uid,
+          process_status status) {
+  if (caller.pid == pid)
+    return true;
+  if (is_finished(status) || caller.owner.empty())
+    return false;
+  return owner == caller.owner && uid == caller.uid;
+}
+
+// Lowering always; raising only down to the worse of the two floors (design 7.2).
+priority_change change_to(const caller_identity &caller, int base, int floor, int p) {
+  if (p >= base)
+    return priority_change::applied;
+  return p >= std::max(floor, caller.floor) ? priority_change::applied : priority_change::refused;
+}
+
+} // namespace
+
 caller_identity identity_of(const process &caller) {
   return caller_identity{caller.pid, caller.owner, caller.uid, floor_of(caller)};
 }
 
 bool visible_to(const caller_identity &caller, const published_process &target) {
-  (void)caller;
-  (void)target;
-  return false;
+  return sees(caller, target.pid, target.owner, target.uid, target.status);
 }
 
 priority_change check_priority_change(const caller_identity &caller,
                                       const published_process &target, int p) {
-  (void)caller;
-  (void)target;
-  (void)p;
-  return priority_change::unknown;
+  if (!visible_to(caller, target))
+    return priority_change::unknown;
+  return change_to(caller, target.base_priority, target.floor, p);
 }
 
 bool visible_to(const caller_identity &caller, const process &target) {
-  (void)caller;
-  (void)target;
-  return false;
+  return sees(caller, target.pid, target.owner, target.uid, target.status);
 }
 
 priority_change check_priority_change(const caller_identity &caller, const process &target, int p) {
-  (void)caller;
-  (void)target;
-  (void)p;
-  return priority_change::unknown;
+  if (!visible_to(caller, target))
+    return priority_change::unknown;
+  return change_to(caller, target.priority, floor_of(target), p);
 }
 
 int clamp_spawn_priority(const process &caller, int requested, scheduling_policy policy,

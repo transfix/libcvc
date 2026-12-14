@@ -6140,3 +6140,194 @@ TEST(Router, S3cF_ForcedMovesHappenExactlyUnderTheProcessKnob) {
     EXPECT_EQ(moved, 0u) << "a child moved without CVC_EXEC_FORCE_PROCESS_MOVE=1";
   }
 }
+
+// --- S2c (C) ---
+// S2c.1 (S2-Q8): a posted set_priority_as checked again at the target; set_priority_checked and
+// get_priority_as of a pid in another group, through the scheduler's API (the DSL's cells are
+// LG-4's).
+
+namespace c_tests {
+namespace {
+
+// A set_priority_as from `who` (null: none), its done recorded.
+se::control_cmd priority_as(std::shared_ptr<const se::caller_identity> who, int value,
+                            std::optional<bool> &done) {
+  se::control_cmd cmd;
+  cmd.what = se::control_cmd::kind::set_priority_as;
+  cmd.value = value;
+  cmd.caller = std::move(who);
+  cmd.done = [&done](bool r) { done = r; };
+  return cmd;
+}
+
+std::shared_ptr<const se::caller_identity> identity(int pid, const std::string &owner,
+                                                    const std::string &uid, int floor) {
+  return std::make_shared<const se::caller_identity>(se::caller_identity{pid, owner, uid, floor});
+}
+
+// A program of `owner` and `uid` at `priority` in `w`'s group, parked in msg-recv once pumped.
+int waiter(group_world &w, const std::string &owner, const std::string &uid, int priority = 0) {
+  se::execute_options o = w.opts(owner);
+  o.uid = uid;
+  o.priority = priority;
+  return w.g().execute(std::string(kWaits), o);
+}
+
+int base_of(const se::async_scheduler &s, int pid) { return s.get_priority(pid).value().base; }
+
+// get_priority_as's base, or -999 for nil.
+int seen_base(const se::async_scheduler &s, int caller, int pid) {
+  const std::optional<se::priority_info> i = s.get_priority_as(caller, pid);
+  return i ? i->base : -999;
+}
+
+} // namespace
+
+// The target's check (S2-Q8): applied by its live table, or refused silently: done(false) and
+// priority_refused, never control_refused, nothing raised, the base unchanged.
+TEST(PriorityAsC, TheTargetChecksAPostedChangeByItsLiveTable) {
+  cvc::app app;
+  quiet_rates(app);
+  group_world a(app, "a");
+  const int target = waiter(a, "X", "u", 5);
+  const int unowned = waiter(a, "", "u", 5);
+  a.g().pump(kRun);
+  ASSERT_EQ(status_of(a.sched(), target), se::process_status::waiting);
+  ASSERT_TRUE(a.sched().set_priority_floor(target, 2));
+  const se::async_scheduler::ingress_stats before = a.sched().ingress_counters();
+  const auto post = [&](int pid, std::shared_ptr<const se::caller_identity> who, int value) {
+    std::optional<bool> done;
+    EXPECT_TRUE(a.sched().post_control(pid, priority_as(std::move(who), value, done)));
+    EXPECT_NO_THROW(a.g().pump(kRun));
+    return done;
+  };
+  const std::optional<bool> yes(true), no(false);
+  // The same owner and uid, from a pid elsewhere: lowered.
+  EXPECT_EQ(post(target, identity(90001, "X", "u", 0), 9), yes);
+  EXPECT_EQ(base_of(a.sched(), target), 9);
+  // Refused: a raise past the caller's floor, past the target's, another owner, another uid, an
+  // unowned caller (an unowned target of its uid too), no caller.
+  EXPECT_EQ(post(target, identity(90001, "X", "u", 4), 3), no);
+  EXPECT_EQ(post(target, identity(90001, "X", "u", 0), 1), no);
+  EXPECT_EQ(post(target, identity(90001, "Y", "u", 0), 12), no);
+  EXPECT_EQ(post(target, identity(90001, "X", "eve", 0), 12), no);
+  EXPECT_EQ(post(target, identity(90001, "", "u", 0), 12), no);
+  EXPECT_EQ(post(unowned, identity(90001, "", "u", 0), 12), no);
+  EXPECT_EQ(post(target, nullptr, 12), no);
+  EXPECT_EQ(base_of(a.sched(), target), 9);
+  EXPECT_EQ(base_of(a.sched(), unowned), 5);
+  se::async_scheduler::ingress_stats after = a.sched().ingress_counters();
+  EXPECT_EQ(after.priority_refused, before.priority_refused + 7);
+  EXPECT_EQ(after.control_refused, before.control_refused);
+  EXPECT_EQ(after.throw_dropped, before.throw_dropped);
+  // Raised to the target's floor; and the target itself, to its own floor.
+  EXPECT_EQ(post(target, identity(90001, "X", "u", 0), 2), yes);
+  EXPECT_EQ(base_of(a.sched(), target), 2);
+  EXPECT_EQ(post(target, identity(target, "X", "u", 2), 6), yes);
+  EXPECT_EQ(base_of(a.sched(), target), 6);
+  EXPECT_EQ(a.sched().ingress_counters().priority_refused, before.priority_refused + 7);
+  // An ended target, and an unknown pid: refused, counted.
+  ASSERT_TRUE(a.sched().kill(target));
+  EXPECT_EQ(post(target, identity(90001, "X", "u", 0), 12), no);
+  EXPECT_EQ(post(999999, identity(90001, "X", "u", 0), 12), no);
+  after = a.sched().ingress_counters();
+  EXPECT_EQ(after.priority_refused, before.priority_refused + 9);
+  EXPECT_EQ(after.control_refused, before.control_refused);
+  EXPECT_TRUE(a.sched().kill(unowned));
+}
+
+// set_priority_checked and get_priority_as of a pid in another group (S2-Q8, D3, D6): by the
+// directory's owner and the published row; posted, applied at the target's next pump and seen
+// once its group published (the change moved the table's generation). A pid made since its group's
+// last publish is posted unchecked here (the target decides) and reads nil.
+TEST(PriorityAsC, SetAndGetPriorityOfAPidInAnotherGroup) {
+  cvc::app app;
+  quiet_rates(app);
+  group_world a(app, "a"), b(app, "b");
+  const int caller = waiter(a, "X", "u");
+  const int host = waiter(a, "", "u");
+  const int target = waiter(b, "X", "u", 5);
+  const int other_owner = waiter(b, "Y", "u", 5);
+  const int other_uid = waiter(b, "X", "eve", 5);
+  const int unowned = waiter(b, "", "u", 5);
+  a.g().pump(kRun);
+  b.g().pump(kRun);
+  se::async_scheduler &sa = a.sched();
+  using change = se::priority_change;
+
+  // The row's priorities, as the target's own scheduler reports them.
+  const std::optional<se::priority_info> seen = sa.get_priority_as(caller, target);
+  const std::optional<se::priority_info> there = b.sched().get_priority(target);
+  ASSERT_TRUE(seen.has_value());
+  ASSERT_TRUE(there.has_value());
+  EXPECT_EQ(seen->base, there->base);
+  EXPECT_EQ(seen->effective, there->effective);
+  EXPECT_EQ(seen->floor, there->floor);
+  EXPECT_EQ(seen->policy, there->policy);
+  EXPECT_EQ(seen->floor_explicit, there->floor_explicit);
+  // Another owner, another uid, an unowned caller, an unknown pid: nil and unknown, nothing posted.
+  EXPECT_FALSE(sa.get_priority_as(caller, other_owner));
+  EXPECT_FALSE(sa.get_priority_as(caller, other_uid));
+  EXPECT_FALSE(sa.get_priority_as(host, unowned));
+  EXPECT_FALSE(sa.get_priority_as(caller, 999999));
+  EXPECT_EQ(sa.set_priority_checked(caller, other_owner, 9), change::unknown);
+  EXPECT_EQ(sa.set_priority_checked(caller, other_uid, 9), change::unknown);
+  EXPECT_EQ(sa.set_priority_checked(host, unowned, 9), change::unknown);
+  EXPECT_EQ(sa.set_priority_checked(caller, 999999, 9), change::unknown);
+  // A raise past the published floor: refused at the caller, nothing posted.
+  EXPECT_EQ(sa.set_priority_checked(caller, target, 4), change::refused);
+  EXPECT_FALSE(b.sched().has_pending_control());
+  // Lowered: requested; the row is as of b's last publish until b pumps again.
+  EXPECT_EQ(sa.set_priority_checked(caller, target, 8), change::applied);
+  EXPECT_TRUE(b.sched().has_pending_control());
+  EXPECT_EQ(seen_base(sa, caller, target), 5);
+  b.g().pump(kRun);
+  EXPECT_EQ(base_of(b.sched(), target), 8);
+  EXPECT_EQ(seen_base(sa, caller, target), 8);
+
+  // No row yet: nil, and posted; the target decides.
+  const int fresh = waiter(b, "X", "u", 3);
+  const int fresh_floor = waiter(b, "X", "u", 3);
+  ASSERT_FALSE(b.sched().published_info(fresh));
+  EXPECT_FALSE(sa.get_priority_as(caller, fresh));
+  EXPECT_EQ(sa.set_priority_checked(caller, fresh, 7), change::applied);
+  EXPECT_EQ(sa.set_priority_checked(caller, fresh_floor, 1), change::applied); // past its floor
+  const std::uint64_t refused = b.sched().ingress_counters().priority_refused;
+  b.g().pump(kRun);
+  EXPECT_EQ(base_of(b.sched(), fresh), 7);
+  EXPECT_EQ(base_of(b.sched(), fresh_floor), 3);
+  EXPECT_EQ(b.sched().ingress_counters().priority_refused, refused + 1);
+  EXPECT_EQ(seen_base(sa, caller, fresh), 7);
+
+  // A moved-away pid (MC.8): unknown and nil until Stage M forwards the checked kind (D6).
+  ASSERT_TRUE(app.exec_router().directory().move_away(target, "elsewhere", 7));
+  EXPECT_EQ(sa.set_priority_checked(caller, target, 9), change::unknown);
+  EXPECT_FALSE(sa.get_priority_as(caller, target));
+  EXPECT_FALSE(b.sched().has_pending_control());
+  app.exec_router().directory().forget_moved_away(target);
+  // The local path is today's: the caller sees itself and its group's own.
+  EXPECT_EQ(seen_base(sa, caller, caller), 0);
+  EXPECT_FALSE(sa.get_priority_as(caller, host)); // another owner, locally
+  EXPECT_EQ(sa.set_priority_checked(host, caller, 9), change::unknown);
+}
+
+// A pid the directory names in the caller's own group that its table lacks is on its way in (a
+// spawn entry queued there): the change queues behind it and applies once it is made.
+TEST(PriorityAsC, APidOnItsWayInGetsTheChangeBehindIt) {
+  t3_world w;
+  se::execute_options o;
+  o.owner = "X";
+  o.uid = "u";
+  const int caller =
+      w.a->execute(std::string("(begin (set i 0) (while (< i 9) (set i (+ i 1))) i)"), o);
+  const int drawn = w.draw();
+  w.dir().add(drawn, w.a->route(), "X");
+  ASSERT_TRUE(w.a->sched().post_process(t3_spawn(drawn, kT4Loop, o)));
+  EXPECT_EQ(w.a->sched().set_priority_checked(caller, drawn, 6), se::priority_change::applied);
+  t3_world::pump(*w.a);
+  ASSERT_TRUE(w.a->sched().get_priority(drawn));
+  EXPECT_EQ(w.a->sched().get_priority(drawn)->base, 6);
+  EXPECT_EQ(t3_int(w.a->sched(), drawn), 44850);
+}
+
+} // namespace c_tests

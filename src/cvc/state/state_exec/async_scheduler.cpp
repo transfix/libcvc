@@ -3056,24 +3056,63 @@ std::optional<priority_info> async_scheduler::get_priority(int pid) const {
 priority_change async_scheduler::set_priority_checked(int caller_pid, int pid, int priority) {
   verify_pump_owner(*this, "async_scheduler::set_priority_checked");
   const process *caller = procs_.find(caller_pid);
-  const process *target = procs_.find(pid);
-  if (!caller || !target)
+  if (!caller)
     return priority_change::unknown;
-  const priority_change r =
-      detail::check_priority_change(*caller, *target, priority, live_in(procs_));
-  if (r == priority_change::applied)
-    set_priority(pid, priority);
-  return r;
+  if (const process *target = procs_.find(pid)) {
+    const priority_change r =
+        detail::check_priority_change(*caller, *target, priority, live_in(procs_));
+    if (r == priority_change::applied)
+      set_priority(pid, priority);
+    return r;
+  }
+  // S2c (S2-Q8, LG-4): a pid in another group of the caller's owner, by its directory entry (never
+  // home_of: RT-1). The caller's side checks the published row: a refusal is the caller's
+  // PermissionError. A pid made since its group's last publish has no row yet: posted, and the
+  // target's check decides. A moved-away pid is unknown until Stage M forwards the checked kind
+  // (D6). `applied` means requested, as kill's #t does across groups.
+  const std::optional<directory_entry> e =
+      router_ && !caller->owner.empty() ? router_->directory().find(pid) : std::nullopt;
+  if (!e || e->moved || e->owner != caller->owner)
+    return priority_change::unknown;
+  caller_identity who = detail::identity_of(*caller);
+  // An entry naming this group is a pid on its way in (a spawn or an adopt queued here): its row,
+  // if any, is an arriving one, and the command queues behind it (control_as's R3-mid C-3).
+  if (const std::optional<published_process> row = router_->info(pid)) {
+    const priority_change r = detail::check_priority_change(who, *row, priority);
+    if (r != priority_change::applied)
+      return r;
+  }
+  control_cmd cmd;
+  cmd.what = control_cmd::kind::set_priority_as;
+  cmd.value = priority;
+  cmd.caller = std::make_shared<const caller_identity>(std::move(who));
+  // Posted with no lock held (the router follows the directory, and a move's forwarding).
+  return router_->post_control(pid, std::move(cmd)) ? priority_change::applied
+                                                    : priority_change::unknown;
 }
 
 std::optional<priority_info> async_scheduler::get_priority_as(int caller_pid, int pid) const {
-  if (caller_pid != pid) { // a caller's own pid is always visible to it
-    const process *caller = procs_.find(caller_pid);
-    const process *target = procs_.find(pid);
-    if (!caller || !target || !detail::visible_to(*caller, *target, live_in(procs_)))
-      return std::nullopt;
+  if (caller_pid == pid || procs_.find(pid)) {
+    if (caller_pid != pid) { // a caller's own pid is always visible to it
+      const process *caller = procs_.find(caller_pid);
+      const process *target = procs_.find(pid);
+      if (!caller || !target || !detail::visible_to(*caller, *target, live_in(procs_)))
+        return std::nullopt;
+    }
+    return get_priority(pid);
   }
-  return get_priority(pid);
+  // S2c (S2-Q8): a pid in another group, by set_priority_checked's rule, from its published row
+  // (S2-Q9: as of its group's last publish); nil before its first one.
+  const process *caller = procs_.find(caller_pid);
+  const std::optional<directory_entry> e =
+      caller && router_ && !caller->owner.empty() ? router_->directory().find(pid) : std::nullopt;
+  if (!e || e->moved || e->owner != caller->owner)
+    return std::nullopt;
+  const std::optional<published_process> row = router_->info(pid);
+  if (!row || !detail::visible_to(detail::identity_of(*caller), *row))
+    return std::nullopt;
+  return priority_info{row->base_priority, row->effective_priority, row->floor, row->policy,
+                       row->floor_explicit};
 }
 
 bool async_scheduler::set_priority_floor(int pid, int floor) {
@@ -3187,8 +3226,18 @@ void async_scheduler::apply_control(int pid, control_cmd &cmd, bool &counted_out
     case control_cmd::kind::move:
       applied = cmd.move && apply_move(pid, *cmd.move); // Stage 3 (S3-Q7)
       break;
-    case control_cmd::kind::set_priority_as:
-      break; // S2c.0: refused until S2c.1 checks it against cmd.caller
+    case control_cmd::kind::set_priority_as: {
+      // S2c (S2-Q8): a program's set-priority from another group, checked again here against the
+      // live table. A refusal is silent and counted here only, never in control_refused.
+      const process *target = cmd.caller ? procs_.find(pid) : nullptr;
+      if (target && !is_finished(target->status) &&
+          detail::check_priority_change(*cmd.caller, *target, cmd.value) ==
+              priority_change::applied)
+        applied = set_priority(pid, cmd.value);
+      else
+        ingress_counts_.priority_refused.fetch_add(1, std::memory_order_relaxed);
+      break;
+    }
     }
   } catch (...) {
     // A kill (or a SIGKILL) that throws has still killed its process (kill_process; R0-final), and
