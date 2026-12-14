@@ -66,7 +66,7 @@ public:
   void setCone(double deg);
   double cone() const;
 
-  // Direction for a Directional light, as a compass bearing and height angle
+  // Direction for a Directional light, as an azimuth and a height angle
   // (state "azimuth"/"elevation"), matching SceneGraph::addDirectionalLight.
   // This is the ONLY thing that aims a sun: its direction is in world space, and
   // the node transform and the target do not apply to it.

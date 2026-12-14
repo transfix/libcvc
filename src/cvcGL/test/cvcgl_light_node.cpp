@@ -164,7 +164,7 @@ int main() {
   head->setVisible(false); // only the sun is live, so the first light is it
   auto sun = sg.addLight("sun");
   sun->setKind(cvc::gl::LightNode::Kind::Directional);
-  sun->setDirection(90.0, 45.0); // compass east = from +x, 45 degrees up
+  sun->setDirection(90.0, 45.0); // from +x, 45 degrees up
   sg.processEvents();
   chk(litCount(view.renderer()) == 1, "a directional LightNode reaches the renderer");
   const double h = std::sqrt(0.5);

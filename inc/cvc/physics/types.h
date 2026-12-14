@@ -99,8 +99,8 @@ struct quat {
 // How a body moves.
 enum class motion_type : std::uint8_t {
   static_,   // never moves: terrain, buildings
-  kinematic, // moved by the application (velocity or move_kinematic); pushes dynamic bodies and is
-             // never pushed back
+  kinematic, // moved by the application: at its velocities, or to each pose move_kinematic gives
+             // and then held still at the last one; pushes dynamic bodies, never pushed back
   dynamic,   // integrated by the solver
 };
 
