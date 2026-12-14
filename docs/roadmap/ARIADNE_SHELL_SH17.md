@@ -2338,9 +2338,13 @@ track's model, and a `dem` heightfield's `.npy`.
   instead. Another generator's file is refused (*its 'fbm' generator's file is not read in its
   sandbox process*): a registered generator takes a path and would read it here. With no
   generator the file is read by nothing, as before.
-- **Reading .npy.** `read_npy` read a shape's product as a `long`, which a forged shape could
-  overflow on Linux; `read_npy_bytes` reads it as two `long long`s, refuses a side past what a grid
-  holds, and compares the product with the bytes in 64 bits.
+- **Reading .npy**, a fix to code master already runs: the built-in `dem` generator reads any
+  document's `.npy` through `read_npy`, in the shell's process. Where a `long` is 64 bits (Linux,
+  macOS), a shape whose product wraps past 2^64 to a count the file holds passed its size check,
+  and its sides, cast to `int`, named a larger grid than the samples read, which the DEM read
+  past. `read_npy_bytes` reads each side as a `long long`, refuses one past what an `int` holds,
+  and compares the product with the bytes in 64 bits; `dem_heightfield` also checks that the
+  samples are rows x columns.
 - **Unchanged.** `sandbox_programs.cpp`, `ariadne.cpp` and the sandbox's format list: a sandboxed
   document's `.npy` is still refused at mount unless a `cvcpkg://` URI names it, and its models
   are the `.glb` and `.off` the list had.
@@ -2357,13 +2361,16 @@ track's model, and a `dem` heightfield's `.npy`.
     coordinates cross with it; a DEM's samples come back row by row and make the ground the file
     makes here; a DEM it cannot read is refused in its reader's words, and one with a NaN as here;
     a file that is no model, and another generator's file, are refused by name;
+  - in `world_terrain_test`: a shape whose product wraps past 2^64 is refused by name, a body
+    shorter than its shape is refused, and a DEM's samples must be rows x columns;
   - in `cvcgl_ariadne_clip`: a node of a process asks it for its mesh and its model, each crossing
     as its codec writes it, and its clip track poses it as the node read here;
   - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a `dem`
     heightfield is drawn from the samples the route sent, asked as `dem` with its file's bytes.
-- **Left for later.** A generated world's `terrain_file` and its building library
-  (`scene_generated_world.cpp`) are still read in the shell for a node in a process: they are a
-  `generated_world` node's, not a heightfield's, and its world is built in one call here.
+- **Left for later** (SH17d-6f, after SH17d-6e): a `generated_world` node's `terrain_file` and
+  its building library (`scene_generated_world.cpp`: `resolve_to_file`, then the world builder's
+  `read_npy`) are still read in the shell for a node in a process. They are a stranger's files
+  parsed in the shell for an application in a process of its own, as 6e's generators' are.
 
 ### 5.6 As built in SH17f
 

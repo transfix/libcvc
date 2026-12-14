@@ -14,6 +14,7 @@
 #include "temp_path.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cvc/world/grid.h>
 #include <cvc/world/heightfield.h>
@@ -125,6 +126,45 @@ TEST(WorldTerrain, NpyRoundTripsAndRejectsBadFiles) {
   std::remove(f.c_str());
   std::remove(u.c_str());
   std::remove(bad.c_str());
+}
+
+namespace {
+
+// A .npy of float32s whose header claims `shape`, followed by `count` samples.
+std::vector<std::uint8_t> npy_claiming(const std::string &shape, std::size_t count) {
+  const std::string h = "{'descr': '<f4', 'fortran_order': False, 'shape': " + shape + ", }\n";
+  const std::string magic = "\x93NUMPY\x01";
+  std::vector<std::uint8_t> b(magic.begin(), magic.end());
+  b.insert(b.end(), {0, static_cast<std::uint8_t>(h.size() & 0xff),
+                     static_cast<std::uint8_t>(h.size() >> 8)});
+  b.insert(b.end(), h.begin(), h.end());
+  b.resize(b.size() + 4 * count, 0);
+  return b;
+}
+
+std::string npy_refusal(const std::vector<std::uint8_t> &b) {
+  int rows = 0, cols = 0;
+  try {
+    (void)read_npy_bytes(b.data(), b.size(), rows, cols, "forged.npy");
+  } catch (const std::runtime_error &e) {
+    return e.what();
+  }
+  return std::string();
+}
+
+} // namespace
+
+// A shape's product is taken in 64 bits and checked against the bytes before anything is sized.
+// 6148914691236517208 x 3 wraps past 2^64 to 8: a 64-bit long read 8 samples and a grid of
+// 1431655768 x 3 (each side cast to int), which the DEM read past. Each side must fit an int.
+TEST(WorldTerrain, ANpysShapeIsCheckedBeforeItIsBelieved) {
+  EXPECT_EQ(npy_refusal(npy_claiming("(2, 3)", 6)), "");
+  EXPECT_EQ(npy_refusal(npy_claiming("(6148914691236517208, 3)", 8)),
+            ".npy shape (6148914691236517208, 3) is past what a grid holds: forged.npy");
+  EXPECT_EQ(npy_refusal(npy_claiming("(60000, 60000)", 8)), "truncated .npy body: forged.npy");
+  EXPECT_EQ(npy_refusal(npy_claiming("(2, 3)", 5)), "truncated .npy body: forged.npy");
+  EXPECT_THROW(dem_heightfield(std::vector<float>(8, 1.0f), 3, 3, 200.0, 80.0, 0.0, "d.npy"),
+               std::runtime_error);
 }
 
 // A DEM is laid over the world, its floor anchored at 0 and its relief stretched to the one asked.
