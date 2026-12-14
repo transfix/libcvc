@@ -862,7 +862,7 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 | T4 Docking inputs and results | S | F2DockClient's Qt-free parameter structs, `.inp` writers and `.out` parser, so legacy jobs load into arimol | M0 |
 | T5 Tunnels and secondary structure | M | PocketTunnel and SecondaryStructures on the cocone core (both cores, their tests and legacy A/Bs built); T5b: their CLI, pycvc, DSL, mesh_lab requests and components (built) | VolumeRover P1 (SecondaryStructures' licence settled 2026-11-21: LGPL-2.1) |
 | T6 Small pieces | S | Curvatures, ColorSurfaceByFunction, the DX volume reader | T1 |
-| F0 F2Dock fixes | S–M | §3.2 F0, in transfix/F2Dock | — |
+| F0 F2Dock fixes | S–M | §3.2 F0, in transfix/F2Dock. **In progress, nothing merged (2026-12-13):** F2Dock#39 auto-detect and parser, #40 one output per state from uncentred coordinates, #41 `deg15.mtx` / `f2dock::fft` / NFFT3 opt-in, #42 PocketFFT goldens and four-thread runs. `GetOutput` dropped: the server is retired on the arisrvx side (F3). CI blocked for a reason outside F0 — nothing pins libcvc, so `find_package(cvc 3.3.0)` rejects 4.x and Configure fails | — |
 | F1 `libf2dock` | L | §3.2 F1, with `dock_stepper` sliced within a rotation (T7 natively and under node, single-threaded included) | F0 |
 | F2 F2Dock A/B | S | §3.2 F2 | F1 |
 | M0 Molecular types | M | Molecules, F2D / PQR / PDB / QUAD readers on the app, molecule scene nodes (cyconv's SDK-15) | VolumeRover P0a |
