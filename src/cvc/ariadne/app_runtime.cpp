@@ -1018,9 +1018,12 @@ void AppRuntime::ensure_intrinsics() {
               }
               return se::value_t(live("data-open")->bind(prefix, spec));
             });
+        // A sandboxed caller's generation is a stranger's request (DataSpec::sandbox): its own
+        // dataset, never a trusted caller's. The generator's files are made here, not fetched,
+        // so they are not checked by name (decode_loaded).
         se::builtins::register_fn(
             env, "data-generate",
-            [live, text, name, prefix, base](std::span<const se::value_t> a) -> se::value_t {
+            [app, live, text, name, prefix, base](std::span<const se::value_t> a) -> se::value_t {
               if (a.size() < 2 || a.size() > 3)
                 throw se::dsl_error("TypeError",
                                     "data-generate: expected NAME GENERATOR [PARAMS], got " +
@@ -1030,6 +1033,8 @@ void AppRuntime::ensure_intrinsics() {
               spec.generate = text(a, 1, "data-generate");
               spec.params = a.size() > 2 ? text(a, 2, "data-generate") : std::string("{}");
               spec.base = base;
+              if (const ScopePrincipal who = scope_principal(*app, prefix); !who.local())
+                spec.sandbox = who.principal;
               return se::value_t(live("data-generate")->bind(prefix, spec));
             });
         se::builtins::register_fn(

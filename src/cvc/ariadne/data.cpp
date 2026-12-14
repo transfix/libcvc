@@ -1621,8 +1621,9 @@ void decode_loaded(const std::shared_ptr<DataStoreLife> &life, const DataSpec &s
   const bool made_outputs = !spec.generate.empty() && l.files.empty() && spec.as.empty();
   decoded.as = made_outputs ? std::string() : decoder_name(spec, l.many, l.files);
   // ... and each file by the name it arrived under (a redirect's, a directory's), which the
-  // decoders pick their readers by.
-  if (!spec.sandbox.empty())
+  // decoders pick their readers by. A generator's files were made here by native code, not
+  // fetched: they are not checked.
+  if (!spec.sandbox.empty() && spec.generate.empty())
     for (const cvc::archive::file &file : l.files)
       if (std::string why = sandbox_fetched_name_refusal(spec.uri, file.path, decoded.as);
           !why.empty())
