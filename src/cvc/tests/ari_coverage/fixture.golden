@@ -1,0 +1,107 @@
+# parsed: lines hit/found, elements hit/found
+fixture.ari 27/30 27/30
+fixture_frag.ari 3/3 3/3
+fixture_lib.ari 4/6 4/6
+# elements: line:column kind key_path parsed
+fixture.ari 3:1 block meta 1
+fixture.ari 4:1 block import 1
+fixture.ari 5:5 import import[0] 1
+fixture.ari 6:1 block units 1
+fixture.ari 8:5 widget units.used_card 1
+fixture.ari 11:9 widget units.used_card.children[0] 1
+fixture.ari 12:9 widget units.used_card.children[1] 1
+fixture.ari 15:5 widget units.unused_card 0
+fixture.ari 17:9 widget units.unused_card.children[0] 0
+fixture.ari 18:9 widget units.unused_card.children[1] 0
+fixture.ari 20:1 block functions 1
+fixture.ari 21:3 function functions[0] 1
+fixture.ari 22:3 function functions[1] 1
+fixture.ari 24:1 block data 1
+fixture.ari 25:3 data data.table 1
+fixture.ari 26:1 block prototypes 1
+fixture.ari 28:5 scene_node prototypes.post 1
+fixture.ari 30:9 scene_node prototypes.post.children[0] 1
+fixture.ari 32:1 block scene 1
+fixture.ari 34:7 scene_node scene.nodes[0] 1
+fixture.ari 36:7 use scene.nodes[1] 1
+fixture.ari 37:1 block init 1
+fixture.ari 38:1 block on_tick 1
+fixture.ari 41:1 block root 1
+fixture.ari 42:5 widget root[0] 1
+fixture.ari 44:9 widget root[0].children[0] 1
+fixture.ari 46:9 include root[0].children[1] 1
+fixture.ari 48:9 include root[0].children[2] 1
+fixture.ari 49:9 load root[0].children[3] 1
+fixture.ari 50:9 mount root[0].children[4] 1
+fixture_frag.ari 2:1 block meta 1
+fixture_frag.ari 3:1 block root 1
+fixture_frag.ari 4:5 widget root[0] 1
+fixture_lib.ari 2:1 block meta 1
+fixture_lib.ari 3:1 block units 1
+fixture_lib.ari 5:5 widget units.lib_used 1
+fixture_lib.ari 7:9 widget units.lib_used.children[0] 1
+fixture_lib.ari 10:5 widget units.lib_unused 0
+fixture_lib.ari 12:9 widget units.lib_unused.children[0] 0
+# scalars: line:column text_line:text_column style key_path parsed
+fixture.ari 13:13 13:13 plain units.used_card.children[1].on 1
+fixture.ari 19:13 19:13 plain units.unused_card.children[1].on 0
+fixture.ari 20:12 21:3 literal functions 1
+fixture.ari 37:7 37:7 plain init 1
+fixture.ari 38:10 39:3 literal on_tick 1
+fixture.ari 45:13 45:14 single_quoted root[0].children[0].on 1
+fixture_frag.ari 5:19 5:19 plain root[0].visible_when 1
+# lcov
+TN:
+SF:fixture.ari
+DA:3,1
+DA:4,1
+DA:5,1
+DA:6,1
+DA:8,1
+DA:11,1
+DA:12,1
+DA:15,0
+DA:17,0
+DA:18,0
+DA:20,1
+DA:21,1
+DA:22,1
+DA:24,1
+DA:25,1
+DA:26,1
+DA:28,1
+DA:30,1
+DA:32,1
+DA:34,1
+DA:36,1
+DA:37,1
+DA:38,1
+DA:41,1
+DA:42,1
+DA:44,1
+DA:46,1
+DA:48,1
+DA:49,1
+DA:50,1
+LF:30
+LH:27
+end_of_record
+TN:
+SF:fixture_frag.ari
+DA:2,1
+DA:3,1
+DA:4,1
+LF:3
+LH:3
+end_of_record
+TN:
+SF:fixture_lib.ari
+DA:2,1
+DA:3,1
+DA:5,1
+DA:7,1
+DA:10,0
+DA:12,0
+LF:6
+LH:4
+end_of_record

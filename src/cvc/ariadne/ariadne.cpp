@@ -52,6 +52,7 @@
 #include <cvc/ariadne/sandbox_move.h>  // SH17f: a running application moved out
 #include <cvc/ariadne/sandbox_process.h>   // SH17a: ... in a process of its own
 #include <cvc/ariadne/sandbox_programs.h>  // SH17c: ... and its programs there
+#include <cvc/ariadne/sandbox_rasters.h>   // SH17d-5: ... and its rasters painted there
 #include <cvc/ariadne/sandbox_readers.h>   // SH17d: ... and its data decoded there
 #include <cvc/ariadne/sandbox_replica.h>   // SH17b: ... its state across the pipe
 #include <cvc/ariadne/stream_intrinsics.h> // retarget_document_streams: a move takes its streams
@@ -399,10 +400,12 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
     const auto has_tok = [](const std::string &s) {
       return s.find(kIndexToken) != std::string::npos || s.find(kKeyToken) != std::string::npos;
     };
-    // Its selection's key and handlers too; row_key: is a row's template, its {i} the row.
+    // Its selection's key and handlers too; row_key: is a row's template, its {i} the row. The
+    // keys its columns and cells are read from are its own (runs.{i}.columns).
     const RowSelect &s = out.table->select;
     bool any = has_tok(out.table->rows) || has_tok(s.selection) || has_tok(s.on_select) ||
-               has_tok(s.on_activate);
+               has_tok(s.on_activate) || has_tok(out.table->columns_bind) ||
+               has_tok(out.table->cells_bind);
     for (const TableColumn &c : out.table->columns)
       any = any || has_tok(c.label);
     if (any) {
@@ -410,6 +413,8 @@ void substitute_index_one(Widget &out, const InstanceTokens &t) {
       sub(tbl->rows);
       for (TableColumn &c : tbl->columns)
         sub(c.label);
+      sub(tbl->columns_bind);
+      sub(tbl->cells_bind);
       sub(tbl->select.selection);
       sub(tbl->select.on_select);
       sub(tbl->select.on_activate);
@@ -3487,6 +3492,7 @@ struct Runtime::Impl {
     bool item = false;      // Node(Group): an item group is open
     std::size_t next = 0;   // Children, Cells, Instances, TableRows: the next index
     int count = 0; // Instances, TableRows: how many; Node(Group): clicks_fired before its children
+    std::size_t columns = 0; // TableRows: how many columns this frame (its own, or from state)
     const Widget *w = nullptr;
     std::unique_ptr<std::optional<Widget>> inst; // Instances, TableRows: the instance drawn now
     std::vector<std::string> keys;    // Instances: the children's names (repeat: {children: key})
@@ -3755,6 +3761,11 @@ struct Runtime::Impl {
       std::vector<std::string> files; // the picked files it names (file-forget lets one go)
     };
     std::map<int, Call> calls;
+    // SH17d-5 its rasters, painted there and shown here (sandbox_rasters.h): made at its first
+    // raster message once a scope offered it the raster verbs as its own, under the slot that
+    // takes its messages; gone with it, and their streams with it.
+    bool rasters_offered = false;
+    std::unique_ptr<SandboxRasterRelays> rasters;
     // SH17c-3 the picked files it was given (handles, file:N): the only ones its calls may name,
     // let go when the process stops (4.5).
     std::set<std::string> files;
@@ -3967,7 +3978,8 @@ struct Runtime::Impl {
     const Widget *repeat = nullptr;
   };
   std::vector<ScenePlan> scene_plan_;
-  // The load: mounts of this tree whose datasets are bound (emit_container binds each once).
+  // The mounts of this tree whose datasets are bound: a load:'s as emit_container first draws
+  // it, a mounts: entry's as open_mount opens it.
   std::set<std::string> data_bound_;
   // A mount's data: at its sub-prefix (<sub>.data.<name>), each started as a document's is.
   void bind_mount_data(const std::string &sub, const MountScene &ms);
@@ -4941,9 +4953,9 @@ void Runtime::Impl::step_walk() {
   }
   case Op::TableRows: {
     // Row i is under push_id(i), its cells one per column, each a copy of the column's cell with
-    // {i} the row. A hidden cell, or one the table has no cell for, is drawn empty: it keeps its
-    // place, so the columns stay in line.
-    const std::size_t cols = f.w->table->columns.size();
+    // {i} the row, or with cells: {bind: key} the text at <key>.<i>.<j>. A hidden cell, or one the
+    // table has no cell for, is drawn empty: it keeps its place, so the columns stay in line.
+    const std::size_t cols = f.columns;
     const std::size_t total = static_cast<std::size_t>(f.count) * cols;
     if (f.next > 0)
       emit_path.pop_back(); // the cell before is done
@@ -4977,11 +4989,20 @@ void Runtime::Impl::step_walk() {
     backend->grid_next_cell();
     if (k == 0 && f.rows) // a row that selects: drawn so, before its first cell's widgets
       table_row(*f.rows, *f.w, row_index);
-    if (k >= f.w->children.size())
+    const std::string &cells_bind = f.w->table->cells_bind;
+    if (cells_bind.empty() && k >= f.w->children.size())
       return; // fewer cells than columns: this one is empty
     ++frame_instances;
     if (!f.inst)
       f.inst = std::make_unique<std::optional<Widget>>();
+    if (!cells_bind.empty()) { // the text there, "" where there is none
+      Widget &made =
+          f.inst->emplace(text_bound(std::string(), cells_bind + cvc::state::SEPARATOR + row +
+                                                        cvc::state::SEPARATOR + std::to_string(k)));
+      next_is_cell = true;
+      emit_node(made);
+      return;
+    }
     Widget &made = f.inst->emplace(f.w->children[k]);
     substitute_index_in(made, InstanceTokens{row, row});
     made.repeat.clear();
@@ -5305,11 +5326,29 @@ std::vector<float> Runtime::Impl::persisted_sizes(const std::string &path) {
 // grid's (tree.<id>.columns), the header row drawn here (emit_table_header), then on the walk the
 // rows (Op::TableRows), the grid's end and the widths written back (Op::Container), and the table's
 // own end (leave_node). The sort is at its bind, else tree.<id>.sort, as tabs keep tree.<id>.tab.
+//
+// With columns: {bind: key}, the columns are read from state each frame (table_columns_at) and the
+// grid is laid out from them. The grid's backend id carries the column set (its labels and
+// widths), so another set is a grid the backend has not drawn, its widths seeded afresh; and the
+// labels the persisted widths were drawn for are kept at tree.<id>.column_labels, so widths that
+// were another set's are dropped, not applied to these.
 CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
-  if (!w.table || w.table->columns.empty())
+  if (!w.table)
+    return false;
+  const TableSpec &spec = *w.table;
+  const bool bound = !spec.columns_bind.empty();
+  std::vector<TableColumn> from_state;
+  if (bound) {
+    bool capped = false;
+    from_state = table_columns_at(app, resolve(spec.columns_bind), capped);
+    if (capped)
+      warn_once("ari: table '" + grid_id(w) + "': more than " + std::to_string(kMaxStateColumns) +
+                " columns at " + spec.columns_bind + " — the rest dropped");
+  }
+  const std::vector<TableColumn> &columns = bound ? from_state : spec.columns;
+  if (columns.empty())
     return false;
   Backend &b = *backend;
-  const TableSpec &spec = *w.table;
   const std::string id = grid_id(w);
   b.push_id(id.c_str());
   // §5.30 its context menu is over the whole table (a row's is the table's, the row in `event`).
@@ -5319,11 +5358,34 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   std::string columns_path;
   if (w.layout.resizable) {
     columns_path = resolve("tree." + id + ".columns");
+    if (bound) { // widths drawn for another set of columns are not these columns'
+      const std::string labels_path = resolve("tree." + id + ".column_labels");
+      const std::string labels = table_column_labels(columns);
+      bool same = false;
+      try {
+        cvc::state *kept = read_node(app, labels_path);
+        same = kept && kept->value() == labels;
+      } catch (const std::exception &) {
+      }
+      if (!same) {
+        write<std::string>(app, columns_path, std::string());
+        write<std::string>(app, labels_path, labels);
+      }
+    }
     const std::vector<float> seed = persisted_sizes(columns_path);
-    if (!seed.empty())
+    if (!seed.empty() && (!bound || seed.size() == columns.size()))
       b.seed_grid_columns(seed);
   }
-  if (!b.begin_grid(w.layout, id.c_str())) {
+  Layout bound_layout;
+  std::string grid = id;
+  if (bound) { // the grid these columns make, under an id of their own
+    bound_layout = w.layout;
+    bound_layout.col_widths.clear();
+    for (const TableColumn &c : columns)
+      bound_layout.col_widths.push_back(c.width);
+    grid += "#" + table_column_set_key(columns);
+  }
+  if (!b.begin_grid(bound ? bound_layout : w.layout, grid.c_str())) {
     if (menu)
       b.end_context_area();
     b.pop_id();
@@ -5332,7 +5394,7 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   const std::string sort_path = resolve(!w.bind.empty() ? w.bind : "tree." + id + ".sort");
   TableHeaderContext header{app, b, sort_path, read_string(app, sort_path),
                             [this](const std::string &event) { enqueue(event); }};
-  if (emit_table_header(header, w)) // a header's click is the table's, not a card's around it
+  if (emit_table_header(header, columns, w.on)) // a header's click is the table's, not a card's
     ++clicks_fired;
   const int count = spec.rows.empty() ? 0 : eval_count(spec.rows);
   // Rows that select, activate or have a menu: each row's key (row_key: with {i} the row, else
@@ -5376,6 +5438,7 @@ CVC_ARI_NOINLINE bool Runtime::Impl::begin_table(const Widget &w, bool dis) {
   rows.op = WalkFrame::Op::TableRows;
   rows.w = &w;
   rows.count = count;
+  rows.columns = columns.size();
   rows.rows = std::move(live);
   walk_.push_back(std::move(rows));
   return true;
@@ -9758,8 +9821,12 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   publish_command_line(sub, wrapper); // 4.6 its argv and args, before its init: reads them
   sync_settings_holes(slot.parent_scope, sub); // 4.8 ... and the settings shared with it
   note_mount_base(sub, wrapper.base_dir);      // §12 where its programs' relative URIs resolve
-  if (wrapper.mount_scene && !wrapper.mount_scene->data.empty()) // before its init: (4.3)
+  // 4.3 its datasets before its init:, once: held in data_bound_, so the walk that draws it does
+  // not bind them again and undo what that init: did to one.
+  if (wrapper.mount_scene && !wrapper.mount_scene->data.empty()) {
+    data_bound_.insert(sub);
     bind_mount_data(sub, *wrapper.mount_scene);
+  }
   if ((!wrapper.state_seeds.empty() || !wrapper.init_script.empty()) &&
       ran_inits.insert(sub).second) {
     seed_state(app, sub, wrapper.state_seeds); // just before init:, which may override them
@@ -10301,12 +10368,16 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
   }
   const std::set<std::string> &core = core_names(), &dsl = programs_.dsl_names();
   std::vector<std::string> verbs, init_verbs; // what the host binds beyond the DSL's own
+  std::vector<std::string> own; // SH17d-5 what the process binds itself (sandbox_own_verb)
   for (const std::string &n : action_names)
-    if (!dsl.count(n) && n != "has?")
+    if (sandbox_own_verb(n) && (who.local() || sandbox_verb_allowed(who, n)))
+      own.push_back(n);
+    else if (!dsl.count(n) && n != "has?")
       verbs.push_back(n);
   for (const std::string &n : init_only)
-    if (!dsl.count(n) && n != "has?")
+    if (!dsl.count(n) && n != "has?" && !sandbox_own_verb(n))
       init_verbs.push_back(n);
+  l.rasters_offered = l.rasters_offered || !own.empty();
   const std::set<std::string> verb_set(verbs.begin(), verbs.end());
   std::set<std::string> universe = action_names;
   universe.insert(init_only.begin(), init_only.end());
@@ -10349,6 +10420,7 @@ void Runtime::Impl::describe_scope(ProgramLink &l, const std::string &scope) {
                                    {"files_root", se::value_t(who.files_root)},
                                    {"names", string_list(verbs)},
                                    {"init_names", string_list(init_verbs)},
+                                   {"own", string_list(own)},
                                    {"has", string_list(yes)},
                                    {"init_has", string_list(init_yes)}});
   std::string key;
@@ -10480,8 +10552,28 @@ void Runtime::Impl::take_programs() {
         if (text.size() > 512)
           text = text.substr(0, 509) + "...";
         warn_once(text);
+      } else if (sandbox_raster_kind(kind)) {
+        // SH17d-5 its rasters' frames, each batch answered once taken (sandbox_rasters.h). A
+        // refused message is dropped, the first said and the rest counted.
+        std::string why;
+        if (!l.rasters && l.rasters_offered) {
+          l.rasters = std::make_unique<SandboxRasterRelays>(app, sub);
+          if (slot.account) { // its memory left, as measure_mounts gives it from then on
+            const std::uint64_t cap = slot.account->max_memory.load(std::memory_order_relaxed);
+            const std::uint64_t used = slot.account->memory.load(std::memory_order_relaxed);
+            l.rasters->set_room(cap == 0 ? ~std::uint64_t{0} : (cap > used ? cap - used : 0));
+          }
+        }
+        if (!l.rasters)
+          warn_once("ari: " + sub + ": its process sent a raster, and was offered no raster verbs");
+        else if (!l.rasters->take(kind, msg, why) && l.rasters->stats().refused == 1)
+          warn_once("ari: " + sub + ": a raster from its process was refused: " + why);
+        if (kind == "raster-end")
+          link_send(l, se::make_dict({{"k", se::value_t(kSandboxRasterAck)}}));
       }
     }
+    if (slot.link && slot.link->rasters) // a key frame for each new subscriber
+      slot.link->rasters->poll();
   }
 }
 
@@ -12934,10 +13026,12 @@ void Runtime::Impl::measure_mounts() {
       mount_state_bytes_.clear();
       for (const auto &[sub, slot] : mount_slots_)
         if (slot.account && sandboxed_principal(slot.principal))
-          mount_state_bytes_[sub] = sandbox_state_bytes(app, sub, slot.budget.memory) +
-                                    (slot.replica ? slot.replica->gate().data_bytes() : 0) +
-                                    (slot.decodes ? slot.decodes->held_bytes() : 0) +
-                                    (images ? images->routed_bytes(sub) : 0);
+          mount_state_bytes_[sub] =
+              sandbox_state_bytes(app, sub, slot.budget.memory) +
+              (slot.replica ? slot.replica->gate().data_bytes() : 0) +
+              (slot.decodes ? slot.decodes->held_bytes() : 0) +
+              (images ? images->routed_bytes(sub) : 0) +
+              (slot.link && slot.link->rasters ? slot.link->rasters->bytes() : 0);
     }
     for (const auto &[sub, slot] : mount_slots_) // SH17c what their processes' programs hold
       if (slot.link)
@@ -12949,10 +13043,15 @@ void Runtime::Impl::measure_mounts() {
         slot.account->memory.store(bytes[sub] +
                                        (weighed == mount_state_bytes_.end() ? 0 : weighed->second),
                                    std::memory_order_relaxed);
-        if (slot.decodes) { // SH17d what its process may still decode into the shell
+        if (slot.decodes || (slot.link && slot.link->rasters)) {
+          // SH17d what its process may still decode into the shell, and its rasters hold here
           const std::uint64_t cap = slot.account->max_memory.load(std::memory_order_relaxed);
           const std::uint64_t used = slot.account->memory.load(std::memory_order_relaxed);
-          slot.decodes->set_room(cap == 0 ? ~std::uint64_t{0} : (cap > used ? cap - used : 0));
+          const std::uint64_t room = cap == 0 ? ~std::uint64_t{0} : (cap > used ? cap - used : 0);
+          if (slot.decodes)
+            slot.decodes->set_room(room);
+          if (slot.link && slot.link->rasters)
+            slot.link->rasters->set_room(room);
         }
       }
   }

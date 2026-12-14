@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -116,14 +117,42 @@ bool is_hydrogen(const std::string &element) {
   return element == "H" || element == "D" || element == "h" || element == "d";
 }
 
+// Where each chain comes among chain_ids, by its whole name. A chain's atoms come in runs, so a run
+// looks its name up once.
+class chain_places {
+public:
+  void assign(const std::vector<std::string> &ids) {
+    _at.clear();
+    for (std::size_t i = 0; i < ids.size(); ++i)
+      _at.emplace(ids[i], i);
+    _have_last = false;
+  }
+  // Its place, or npos for a chain not among them.
+  std::size_t find(const std::string &chain) {
+    if (!_have_last || chain != _last) {
+      const auto it = _at.find(chain);
+      _last = chain;
+      _last_at = it == _at.end() ? std::string::npos : it->second;
+      _have_last = true;
+    }
+    return _last_at;
+  }
+
+private:
+  std::unordered_map<std::string, std::size_t> _at;
+  std::string _last;
+  std::size_t _last_at = 0;
+  bool _have_last = false;
+};
+
 // The colour of each atom under a scheme, with what the scheme needs worked out once.
 struct colorer {
   color_scheme scheme = color_scheme::element;
   const molecule *m = nullptr;
-  std::string chains; // chain_ids
+  chain_places chains; // of chain_ids
   double b_lo = 0.0, b_hi = 1.0;
 
-  rgb8 operator()(std::size_t i) const {
+  rgb8 operator()(std::size_t i) {
     const atom &a = m->atoms[i];
     switch (scheme) {
     case color_scheme::element:
@@ -224,7 +253,7 @@ struct trace_builder {
   explicit trace_builder(const molecule &mol) : m(mol) {}
 
   static bool same_residue(const atom &a, const atom &b) {
-    return a.model == b.model && same_chain(a, b) && a.residue_seq == b.residue_seq &&
+    return a.model == b.model && a.chain == b.chain && a.residue_seq == b.residue_seq &&
            a.insertion == b.insertion && a.residue == b.residue;
   }
 
@@ -242,7 +271,7 @@ struct trace_builder {
       const atom &cur = m.atoms[res_trace];
       const bool prev_nucleotide = prev.name == "P";
       const double gap = res_nucleotide ? 8.0 : 4.2;
-      r.start = prev.model != cur.model || !same_chain(prev, cur) ||
+      r.start = prev.model != cur.model || prev.chain != cur.chain ||
                 prev_nucleotide != res_nucleotide || length(position(cur) - position(prev)) > gap;
     }
     out.push_back(r);
@@ -445,11 +474,17 @@ bool is_metal(const std::string &element) {
   return r && r->metal;
 }
 
-std::string chain_ids(const molecule &m) {
-  std::string out;
-  for (const atom &a : m.atoms)
-    if (out.find(a.chain) == std::string::npos)
+std::vector<std::string> chain_ids(const molecule &m) {
+  std::vector<std::string> out;
+  std::unordered_set<std::string> seen;
+  const std::string *last = nullptr; // a chain's atoms come in runs: a run is looked up once
+  for (const atom &a : m.atoms) {
+    if (last && *last == a.chain)
+      continue;
+    last = &a.chain;
+    if (seen.insert(a.chain).second)
       out.push_back(a.chain);
+  }
   return out;
 }
 
@@ -458,7 +493,7 @@ std::vector<rgb8> atom_colors(const molecule &m, color_scheme scheme,
   colorer c;
   c.scheme = scheme;
   c.m = &m;
-  c.chains = chain_ids(m);
+  c.chains.assign(chain_ids(m));
   if (b_range.size() == 2) {
     c.b_lo = b_range[0];
     c.b_hi = b_range[1];
@@ -526,6 +561,8 @@ struct build_view_stepper::impl {
   std::vector<char> drawn;
   std::vector<rgb8> color;
   colorer paint;
+  chain_places places;      // of out.chains
+  std::vector<char> hidden; // by place: p.hidden_chains; empty when none is
   bool b_seen = false;
   double b_lo = 0.0, b_hi = 0.0;
   const atom *last_residue = nullptr;
@@ -578,11 +615,20 @@ struct build_view_stepper::impl {
     out.chains = chain_ids(*mol);
     paint.scheme = p.color_by;
     paint.m = mol.get();
-    paint.chains = out.chains;
+    paint.chains.assign(out.chains);
+    places.assign(out.chains);
+    hidden.clear();
+    for (const std::string &c : p.hidden_chains) {
+      const std::size_t at = places.find(c);
+      if (at == std::string::npos)
+        continue; // a chain this molecule hasn't
+      hidden.resize(out.chains.size(), 0);
+      hidden[at] = 1;
+    }
     checked = true;
   }
 
-  bool selected(const atom &a) const {
+  bool selected(const atom &a) {
     if (p.atoms == atom_set::polymer && a.hetero)
       return false;
     if (p.atoms == atom_set::hetero && !a.hetero)
@@ -591,7 +637,7 @@ struct build_view_stepper::impl {
       return false;
     if (!p.water && is_water(a.residue))
       return false;
-    return p.hidden_chains.find(a.chain) == std::string::npos;
+    return hidden.empty() || !hidden[places.find(a.chain)];
   }
 
   void select_step(std::size_t &left) {

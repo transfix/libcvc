@@ -5,6 +5,7 @@
 //   len(m.atoms), m.atoms[0].name, m.structures[0].type, m.bounds()
 //   pycvc.write_molecule(app, m, "1grl.xyzr")               # .pdb .ent .pdb1 .pqr .xyzr .pts
 //   v = pycvc.build_view(app, m, style="cartoon")           # the meshes cvcGL's molecule node draws
+//   pycvc.chain_ids(m); pycvc.build_view(app, m, hidden_chains=["AA"])  # chains by whole name
 //   v.cartoon.num_triangles(), v.atoms_drawn, v.radii
 //   t = pycvc.torsions(m)                                   # radians, NaN where undefined
 //   g = pycvc.build_group_tree(m); pycvc.flatten_atoms(g)   # TexMol's PDBParser tree and walk
@@ -183,6 +184,8 @@ namespace std {
 %naturalvar cvc::mol::ses_params::dims;
 %naturalvar cvc::mol::ses_params::box;
 %naturalvar cvc::mol::view_params::b_range;
+%naturalvar cvc::mol::view_params::hidden_chains;
+%naturalvar cvc::mol::molecule_view::chains;
 %naturalvar cvc::mol::f2d_points::points;
 %naturalvar cvc::mol::populated_skin::points;
 %naturalvar cvc::mol::populated_skin::box;
@@ -563,11 +566,18 @@ def read_molecule(app, path, params=None, **keywords):
                                                   "read_molecule"))
 
 
-def build_view(app, molecule, params=None, **keywords):
+def build_view(app, molecule, params=None, hidden_chains=None, **keywords):
     """What cvcGL's molecule node draws (cvc::mol::build_view): build_view(app, m,
-    style="cartoon", color_by="structure", sphere_mesh=True, ...) or with a molecule_view_params."""
-    return _build_view(app, molecule,
-                       _params_from(molecule_view_params, params, keywords, "build_view"))
+    style="cartoon", color_by="structure", sphere_mesh=True, ...) or with a molecule_view_params.
+    hidden_chains leaves chains out, by their whole names as chain_ids gives them (["A", "AA"])."""
+    p = _params_from(molecule_view_params, params, keywords, "build_view")
+    if hidden_chains is not None:
+        if isinstance(hidden_chains, str):
+            raise TypeError("build_view: hidden_chains is a list of chain names, not a string")
+        if params is not None:
+            p = molecule_view_params.from_dict(params.to_dict())  # the caller's stays as it was
+        p.hidden_chains = list(hidden_chains)
+    return _build_view(app, molecule, p)
 
 
 def blur(app, molecule, params=None, **keywords):

@@ -705,7 +705,8 @@ process stops.
 
   So the child needs no audio device (SH17-Q18).
 - **Rasters and streams**: `raster-*` painting and granted `stream-*` verbs run in the sandbox
-  process. Each published frame crosses as a picture.
+  process. Each published frame crosses as a picture. (As built, a raster's frames cross as the
+  `rgba8.patch` frames they are in process, checked in the shell; 5.5, SH17d-5.)
 - **Scene sources**: `source: { file }`, material textures, SDF meshes and assets.
 - **mesh_lab's PDB surface.**
 - **SceneWorld's body meshes** on a host without GL (`scene_world.cpp:1263-1273`).
@@ -2095,6 +2096,67 @@ pictures another document names, which the shell shows before that document runs
     a sandboxed application's picture, decoded in its process.
 - **Left for later.** SH17e confines the decode-only process with the others. The data entries and
   pictures of an application SH17f moved out get their route in a later SH17d PR.
+
+**SH17d-5: rasters painted in the sandbox process.** 4.6's rasters: an application's `raster-*`
+verbs run in its process, and the shell shows what they paint, at the token the raster has in
+process (`<root>.streams.<id>`), so cvcGL's live textures and `stream-*` consumers find it as
+before.
+
+- **Which verbs.** The six `raster-*` verbs are the process's own (`sandbox_own_verb`,
+  `sandbox_rasters.h`): `describe_scope` lists them in the scope's `own`, not its `names`, so the
+  process binds them itself (`bind_raster_intrinsics`, no document in `init:`, as in process) and
+  never calls the shell for them. Only verbs its principal may use are its own. The granted
+  `stream-*` verbs stay host calls: a stream's producers (cvcGL's media verbs, a room's publish)
+  run in the shell, and they move with the players (SH17d-7).
+- **Nothing in state.** A raster in the process keeps no descriptor and no frames at its token
+  (`raster_params::keep_in_state`, `stream_params::descriptor`): those writes would reach the
+  shell through the replica, whose gate admits no stream data. Its stream is in the process's
+  registry alone. A raster with a `mirror` is refused there ("keeps no mirror"), and is left for
+  later.
+- **The frames.** Its frames are the in-process frames (`rgba8.patch`), not pictures: a delta
+  carries only what was painted. Each frame of the program loop, after its writes are flushed,
+  `SandboxRasterSender` sends one batch: `raster {token, w, h}` for each raster opened, `raster-
+  closed` for each closed or replaced, its frames as `raster-frame` in parts of at most 1 MiB, and
+  `raster-end`. The next batch waits for the shell's `raster-ack`, so at most one batch (16 MiB, or
+  one larger key frame alone) is in the pipe. Each raster is read through a ring of 8 frames; one
+  that missed frames, or whose next frame would not fit the batch, sends a key frame of its pixels
+  as they are instead. Rasters take turns being first in a batch.
+- **The shell's copy.** `SandboxRasterRelays`, made at a program link's first raster message once a
+  scope offered it the verbs (under the slot that reads its messages), holds a `raster_relay` per
+  raster: a stream at the same token in the shell's registry that
+  keeps nothing in state either (the replica would send it back down), with a canvas of the
+  raster's pixels. Each frame is checked as one from the network before it is published:
+  - the token is the application's own (`<scope>.streams.<id>`, a mount's inside it too);
+  - its size is within the picture caps (8192 a side, 40 megapixels), at most 64 rasters at once,
+    and its canvas within the mount's remaining memory; the canvases count toward the mount's memory
+    (`measure_mounts`);
+  - its parts add up to at most a key frame of it (`raster_frame_max`), and it decodes as a frame
+    of that raster (`decode_raster_frame`), or it is refused and the next one is taken.
+  A subscriber that joins gets a key frame of the canvas at the next frame. A refused message drops
+  that raster or frame alone; the first refusal is said, the rest counted. The relays go with the
+  link, and their streams with them.
+- **Tested**:
+  - in `stream_raster_test`: a raster that keeps nothing in state publishes on its stream and writes
+    no node, and refuses a mirror; a relay publishes what is pushed as it came, keys a subscriber
+    that joins once, and refuses bytes that are no frame of it (not a frame, another size, more than
+    a key frame);
+  - in `ariadne_sandbox_readers_test`: the sender's batches (open, frames, close, a key frame for a
+    raster first seen after it published, one batch until answered, a key frame after more frames
+    than its ring holds, a 2.4 MB frame in three parts) reach the shell's relays and draw there,
+    with nothing in state on either side; the shell refuses a token outside its application, a
+    size past the caps or the memory left, a 65th raster, parts past a frame's size, and bytes
+    that are no frame;
+  - in `ariadne_sandbox_programs_test`: a program in a sandboxed application paints a raster in its
+    process; the shell's registry has it at the in-process token with the pixels painted, the
+    shell's copy of the application holds nothing of it, the replica refused nothing, a mirror is
+    refused, and a close removes it here;
+  - in `ariadne_sandbox_move_test`: an application SH17f moved out paints there too. Its `on_tick:`
+    resident, restored in the process, and a program started after the move each paint a raster,
+    which the shell shows at its in-process token, holding nothing of it in state. (A raster
+    painted in the shell keeps its descriptor and frames as data at its token, under the mount,
+    and `move_state_refusal` refuses a move while there is data there.)
+- **Left for later.** A raster's `mirror` in the sandbox process. The `stream-*` verbs and a
+  player's frames (SH17d-7).
 
 ### 5.6 As built in SH17f
 

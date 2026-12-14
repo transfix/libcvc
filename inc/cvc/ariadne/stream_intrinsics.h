@@ -36,6 +36,10 @@
 //   (raster-fill R RECT RGBA), (raster-grid R RECT VALUES [OPTS]) paint (RECT = (list x y w h));
 //   (raster-publish R) sends what was painted (returns the frame's number, 0 for none);
 //   (raster-key R) sends a key frame; (raster-close R).
+// bind_raster_intrinsics binds the raster verbs alone into a program's environment. A sandbox
+// process binds them so, keeping nothing of its rasters in state (raster_params::keep_in_state):
+// its tree is its mount's replica, and its rasters' frames go to the shell as pictures
+// (ARIADNE_SHELL_SH17.md SH17d-5, sandbox_rasters.h). There `mirror` is refused.
 //
 // OWNERSHIP (PR6-core model B): the opened stream is owned by the CALLING DOCUMENT's
 // se::document_scope (reached via ictx.document), keyed by its canonical token — NOT a
@@ -47,6 +51,7 @@
 // init: lane (which fails cleanly). A stream opened here has NO producer (device capture
 // is Phase 3); a producer is attached separately and must be stopped before (stream-close).
 
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -55,13 +60,25 @@ class app;
 namespace state_exec {
 class async_scheduler;
 class document_scope;
+struct environment;
+struct intrinsics_context;
 } // namespace state_exec
 namespace ariadne {
 namespace stream {
+class raster_stream;
 class stream;
-}
+} // namespace stream
 
 void register_stream_intrinsics(cvc::app &app);
+// The raster verbs, bound into `env` for a program whose context is `ictx` (its root_path and its
+// document, which owns what it opens; none on the init: lane, where raster-open refuses), as
+// register_stream_intrinsics's provider binds them.
+void bind_raster_intrinsics(cvc::app &app, const std::shared_ptr<cvc::state_exec::environment> &env,
+                            cvc::state_exec::intrinsics_context &ictx, bool keep_in_state = true);
+// Calls `fn` with each raster DOC's table holds (raster-open), under the table's lock: `fn` must
+// not open or close one. Host thread, between pumps (the raster verbs run on the host thread).
+void for_each_document_raster(cvc::state_exec::document_scope *doc,
+                              const std::function<void(cvc::ariadne::stream::raster_stream &)> &fn);
 
 // Look up a stream opened by (stream-open) in this document's scope, by its canonical token (the
 // value (stream-open) returns as "token"; a handle dict's "token" field). Returns nullptr when the

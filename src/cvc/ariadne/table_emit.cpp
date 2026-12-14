@@ -11,9 +11,12 @@
 #include "table_emit.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <cvc/ariadne/bind.h>
 #include <cvc/core/app.h>
 #include <cvc/state/state.h>
+#include <exception>
 #include <string>
 #include <vector>
 
@@ -139,11 +142,10 @@ bool selection_click(SelectMode mode, const std::vector<std::string> &order, int
   return keys != before;
 }
 
-bool emit_table_header(TableHeaderContext &ctx, const Widget &w) {
-  if (!w.table)
-    return false;
+bool emit_table_header(TableHeaderContext &ctx, const std::vector<TableColumn> &columns,
+                       const std::string &on) {
   bool changed = false;
-  for (const TableColumn &c : w.table->columns) {
+  for (const TableColumn &c : columns) {
     ctx.backend.grid_next_cell();
     const bool sortable = !c.sort.empty();
     const int dir = table_sort_dir(ctx.sort, c.sort);
@@ -152,10 +154,86 @@ bool emit_table_header(TableHeaderContext &ctx, const Widget &w) {
     ctx.sort = table_sort_after_click(ctx.sort, c.sort);
     write<std::string>(ctx.app, ctx.sort_path, ctx.sort);
     changed = true;
-    if (!w.on.empty() && ctx.enqueue) // after the write, so the handler sees the new sort
-      ctx.enqueue(w.on);
+    if (!on.empty() && ctx.enqueue) // after the write, so the handler sees the new sort
+      ctx.enqueue(on);
   }
   return changed;
+}
+
+namespace {
+// The value at `path` as text, "" where there is none (through a link hole, as reads go).
+std::string value_at(cvc::app &app, const std::string &path) {
+  try {
+    cvc::state *n = read_node(app, path);
+    return n ? n->value() : std::string();
+  } catch (const std::exception &) {
+    return std::string();
+  }
+}
+} // namespace
+
+std::vector<TableColumn> table_columns_at(cvc::app &app, const std::string &path, bool &capped) {
+  std::vector<TableColumn> out;
+  capped = false;
+  const std::string sep = cvc::state::SEPARATOR;
+  for (std::size_t j = 0;; ++j) {
+    const std::string at = path + sep + std::to_string(j);
+    cvc::state *n = nullptr;
+    try {
+      n = read_node(app, at);
+    } catch (const std::exception &) {
+    }
+    if (!n)
+      break;
+    if (out.size() == kMaxStateColumns) {
+      capped = true;
+      break;
+    }
+    TableColumn c;
+    cvc::state *label = nullptr;
+    try {
+      label = read_node(app, at + sep + "label");
+    } catch (const std::exception &) {
+    }
+    c.label = label ? label->value() : value_at(app, at);
+    const Extent e = extent_from_text(value_at(app, at + sep + "width"));
+    c.width.unit = e.unit;
+    c.width.value = e.value;
+    c.sort = value_at(app, at + sep + "sort");
+    out.push_back(std::move(c));
+  }
+  return out;
+}
+
+std::string table_column_labels(const std::vector<TableColumn> &columns) {
+  std::string out;
+  for (std::size_t j = 0; j < columns.size(); ++j)
+    out += (j ? "\n" : "") + columns[j].label;
+  return out;
+}
+
+std::string table_column_set_key(const std::vector<TableColumn> &columns) {
+  // FNV-1a over each column's label, a mark, its width's unit and value, and an end mark (so the
+  // labels "ab", "c" are not "a", "bc"). Used in this process only: another may differ.
+  std::uint64_t h = 1469598103934665603ull;
+  const auto mix = [&h](const void *data, std::size_t n) {
+    const auto *p = static_cast<const unsigned char *>(data);
+    for (std::size_t i = 0; i < n; ++i) {
+      h ^= p[i];
+      h *= 1099511628211ull;
+    }
+  };
+  for (const TableColumn &c : columns) {
+    mix(c.label.data(), c.label.size());
+    const unsigned char tag[2] = {0x1f, static_cast<unsigned char>(c.width.unit)};
+    mix(tag, sizeof tag);
+    mix(&c.width.value, sizeof c.width.value);
+    const unsigned char end = 0x1e;
+    mix(&end, 1);
+  }
+  char buf[17];
+  std::snprintf(buf, sizeof buf, "%016llx", static_cast<unsigned long long>(h));
+  return buf;
 }
 
 } // namespace ariadne

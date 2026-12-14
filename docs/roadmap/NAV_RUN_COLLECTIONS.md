@@ -181,7 +181,10 @@ from one collection to the next. RC2 adds, generically, **columns from state**: 
 `<key>.<j>.{label, width, sort}` and `cells: {bind: <key>}` draws row `i`, column `j` as the text at
 `<key>.<i>.<j>`, so any document can show a table whose columns it learns at run time. The fallback, if that is not
 wanted, is fixed slots (world, family, member, role, policy and six chosen columns whose names show above the table),
-which loses real column headers (Q7; the owner chose columns from state, 2026-12-12).
+which loses real column headers (Q7). *Built (RC2a, Q7 decided 2026-12-12):* as written, plus a column with no
+`label` child takes its own value as its label; another set of columns is drawn as a new grid, and the persisted
+widths are kept with the labels they were drawn for (`tree.<id>.column_labels`), so a collection never gets another's
+widths (docs/ARIADNE_SPEC.md `table:`, docs/ARIADNE.md §5.3 *Columns from state*).
 
 **Open a run.** Activating a row (`on_activate`) opens it on the document's one world:
 - an episode with a `log` → `replay_view` on that log; the transport, Stats and Ledger are the nav lab's own;

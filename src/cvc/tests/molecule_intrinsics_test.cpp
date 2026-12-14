@@ -5,7 +5,8 @@
   modify it under the terms of the GNU Lesser General Public
   License version 2.1 as published by the Free Software Foundation.
 */
-// cvc::mol in the DSL (cvc/mol/molecule_intrinsics.h), the T10 rows: mol.info at once;
+// cvc::mol in the DSL (cvc/mol/molecule_intrinsics.h), the T10 rows: mol.info at once (its chains
+// by whole name, 120 of them longer than one character);
 // mol.torsions, mol.blur and mol.view in their three forms on the app's scheduler, cooperative and
 // threaded, each giving what the C++ call gives; a bad parameter raising at the call;
 // params.defaults; a -start job's keys and result; job.cancel part-way through; and the provider on
@@ -192,13 +193,14 @@ protected:
 TEST_P(MoleculeIntrinsics, InfoAtOnce) {
   const int pid = run("(let ((i (mol.info \"doc.mol\")))"
                       "  (state-set \"r.atoms\" (get-attr i \"atoms\"))"
-                      "  (state-set \"r.chains\" (get-attr i \"chains\"))"
+                      "  (state-set \"r.chains\" (length (get-attr i \"chains\")))"
                       "  (state-set \"r.helices\" (get-attr i \"helices\"))"
                       "  (state-set \"r.id\" (get-attr i \"id\"))"
                       "  (state-set \"r.bounds\" (length (get-attr i \"bounds\"))))");
   ASSERT_TRUE(pump_until([&] { return finished(pid); }));
   EXPECT_EQ(exit_error(pid), "");
   EXPECT_EQ(key("r.atoms"), "4186");
+  EXPECT_EQ(key("r.chains"), "1"); // a list: the 1995 file's one chain, blank
   EXPECT_EQ(key("r.helices"), "19");
   EXPECT_EQ(key("r.id"), "1GRL");
   EXPECT_EQ(key("r.bounds"), "6");
@@ -261,6 +263,34 @@ TEST_P(MoleculeIntrinsics, MmcifIsThePdbToTheDsl) {
   EXPECT_EQ(key("r.cif.sheets"), "14");
   EXPECT_EQ(key("r.cif.torsions"), std::to_string(ts.size()));
   EXPECT_NE(key("r.cif." + std::to_string(inserted) + ".insertion").find('A'), std::string::npos);
+}
+
+// 120 chains C0 .. C119 (data/mmcif/long_chains.cif), past the 90 a PDB file's one-character
+// column keeps apart: mol.info lists every whole name in file order, counts a residue each, and
+// mol.torsions names each residue's chain whole.
+TEST_P(MoleculeIntrinsics, InfoListsEveryLongChainWhole) {
+  const std::string f = kRepo + "/src/cvc/tests/data/mmcif/long_chains.cif";
+  std::ifstream in(f, std::ios::binary);
+  ASSERT_TRUE(in) << f;
+  app.root()("doc.long")
+      .data(boost::any(std::make_shared<const mol::molecule>(mol::read_mmcif(in, {}, f))));
+  const int pid = run("(let ((i (mol.info \"doc.long\")) (ts (mol.torsions \"doc.long\")))"
+                      "  (state-set \"r.n\" (length (get-attr i \"chains\")))"
+                      "  (state-set \"r.c0\" (nth (get-attr i \"chains\") 0))"
+                      "  (state-set \"r.c95\" (nth (get-attr i \"chains\") 95))"
+                      "  (state-set \"r.c119\" (nth (get-attr i \"chains\") 119))"
+                      "  (state-set \"r.residues\" (get-attr i \"residues\"))"
+                      "  (state-set \"r.torsions\" (length ts))"
+                      "  (state-set \"r.t95\" (get-attr (nth ts 95) \"chain\")))");
+  ASSERT_TRUE(pump_until([&] { return finished(pid); }));
+  ASSERT_EQ(exit_error(pid), "");
+  EXPECT_EQ(key("r.n"), "120");
+  EXPECT_EQ(key("r.c0"), "C0");
+  EXPECT_EQ(key("r.c95"), "C95");
+  EXPECT_EQ(key("r.c119"), "C119");
+  EXPECT_EQ(key("r.residues"), "120");
+  EXPECT_EQ(key("r.torsions"), "120");
+  EXPECT_EQ(key("r.t95"), "C95");
 }
 
 TEST_P(MoleculeIntrinsics, TorsionsWaitAndStart) {

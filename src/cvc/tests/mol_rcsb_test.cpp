@@ -1,14 +1,16 @@
 // The RCSB component (cvc://components/mol/rcsb.ari, arimol's File > Search the PDB) against a
 // localhost stand-in for RCSB's three services: the Search API (a GET with the query as ?json=),
-// the data service's GraphQL (a GET with ?query=) and the file server (<ID>.pdb). The component's
+// the data service's GraphQL (a GET with ?query=) and the file server (<ID>.cif). The component's
 // JOB.urls.* point it there, so nothing here reaches rcsb.org. Headless: an AppRuntime and a
 // backend that clicks one button. It checks a word search page by page, a PDB ID looked up without
-// a search, no entries, a service that fails, an entry with mmCIF only refused, an entry opened
-// into the dataset the document names (decoded as a molecule from the server's file), the network
-// off, and two apps searching at once, each with its own results.
+// a search, no entries, a service that fails, entries opened into the dataset the document names
+// (decoded as molecules from the server's mmCIF files, one with chain ids of two characters as the
+// largest entries have), the network off, and two apps searching at once, each with its own
+// results.
 
 #include "local_http_server.h"
 
+#include <boost/any.hpp>
 #include <chrono>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
@@ -45,7 +47,9 @@ using steady = std::chrono::steady_clock;
 
 fs::path repo() { return fs::path(CVC_REPO_DIR); }
 fs::path ariadne_dir() { return repo() / "src" / "cvc" / "ariadne"; }
-fs::path pdb_1grl() { return repo() / "examples" / "data" / "molecules" / "1grl.pdb"; }
+fs::path mmcif_dir() { return repo() / "src" / "cvc" / "tests" / "data" / "mmcif"; }
+fs::path cif_1grl() { return mmcif_dir() / "1grl_a.cif"; }
+fs::path pdb_1grl() { return mmcif_dir() / "1grl_a.pdb"; }
 
 bool have_yaml() {
   cvc::app probe;
@@ -105,16 +109,35 @@ int json_int(const std::string &json, const std::string &key) {
 
 // The entries the stand-in knows: 8GLV has mmCIF only, 1PCQ is NMR (no resolution).
 struct Entry {
-  std::string id, method, resolution, compatible;
+  std::string id, method, resolution;
   int atoms;
 };
 const std::vector<Entry> kEntries = {
-    {"1GRL", "X-RAY DIFFRACTION", "[2.8]", "Y", 23996},
-    {"1AON", "X-RAY DIFFRACTION", "[3.0]", "Y", 58884},
-    {"8GLV", "ELECTRON MICROSCOPY", "[3.1]", "N", 3968189},
-    {"1KP8", "X-RAY DIFFRACTION", "[2.0]", "Y", 26993},
-    {"1PCQ", "SOLUTION NMR", "null", "Y", 1503},
+    {"1GRL", "X-RAY DIFFRACTION", "[2.8]", 23996},
+    {"1AON", "X-RAY DIFFRACTION", "[3.0]", 58884},
+    {"8GLV", "ELECTRON MICROSCOPY", "[3.1]", 3968189},
+    {"1KP8", "X-RAY DIFFRACTION", "[2.0]", 26993},
+    {"1PCQ", "SOLUTION NMR", "null", 1503},
 };
+
+// 8GLV's file, as far as the test needs it: three atoms of its first residues, in chains with
+// two-character ids (a PDB-format file can't hold them; that is why it has none).
+const char *const k8glvCif =
+    "data_8GLV\n"
+    "_entry.id 8GLV\n"
+    "_struct.title '96-nm repeat unit of doublet microtubules from Chlamydomonas reinhardtii "
+    "flagella'\n"
+    "loop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.type_symbol\n"
+    "_atom_site.label_atom_id\n_atom_site.label_alt_id\n_atom_site.label_comp_id\n"
+    "_atom_site.label_asym_id\n_atom_site.label_entity_id\n_atom_site.label_seq_id\n"
+    "_atom_site.pdbx_PDB_ins_code\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n"
+    "_atom_site.occupancy\n_atom_site.B_iso_or_equiv\n_atom_site.pdbx_formal_charge\n"
+    "_atom_site.auth_seq_id\n_atom_site.auth_comp_id\n_atom_site.auth_asym_id\n"
+    "_atom_site.auth_atom_id\n_atom_site.pdbx_PDB_model_num\n"
+    "ATOM 1 N N . MET A 1 1 ? 666.621 678.499 731.806 1.00 114.83 ? 1 MET 0A N 1\n"
+    "ATOM 2 C CA . MET A 1 1 ? 667.739 678.845 730.938 1.00 114.83 ? 1 MET 0A CA 1\n"
+    "ATOM 3 N N . MET B 1 1 ? 646.621 678.499 731.806 1.00 114.83 ? 1 MET 0B N 1\n";
+
 // What "chaperonin" finds, in order.
 const std::vector<std::string> kChaperonin = {"1GRL", "1AON", "8GLV", "1KP8", "1PCQ"};
 
@@ -123,13 +146,12 @@ std::string entry_json(const Entry &e) {
          "\"},\"exptl\":[{\"method\":\"" + e.method +
          "\"}],\"rcsb_entry_info\":{\"resolution_combined\":" + e.resolution +
          ",\"deposited_atom_count\":" + std::to_string(e.atoms) +
-         "},\"pdbx_database_status\":{\"pdb_format_compatible\":\"" + e.compatible +
-         "\"},\"rcsb_accession_info\":{\"initial_release_date\":\"1995-10-15T00:00:00Z\"}}";
+         "},\"rcsb_accession_info\":{\"initial_release_date\":\"1995-10-15T00:00:00Z\"}}";
 }
 
 // RCSB's three services, as far as the component uses them.
-LocalHttpServer::Handler rcsb_stand_in(std::string pdb) {
-  return [pdb = std::move(pdb)](const LocalHttpServer::Request &req) {
+LocalHttpServer::Handler rcsb_stand_in(std::string cif) {
+  return [cif = std::move(cif)](const LocalHttpServer::Request &req) {
     const std::string path = req.target.substr(0, req.target.find('?'));
     const std::vector<std::string> json = {"Content-Type: application/json"};
     if (req.method != "GET")
@@ -162,8 +184,10 @@ LocalHttpServer::Handler rcsb_stand_in(std::string pdb) {
             entries += (entries.empty() ? "" : ",") + entry_json(e);
       return LocalHttpServer::Reply{200, json, "{\"data\":{\"entries\":[" + entries + "]}}"};
     }
-    if (path == "/files/1GRL.pdb")
-      return LocalHttpServer::Reply{200, {"Content-Type: text/plain"}, pdb};
+    if (path == "/files/1GRL.cif")
+      return LocalHttpServer::Reply{200, {"Content-Type: text/plain"}, cif};
+    if (path == "/files/8GLV.cif")
+      return LocalHttpServer::Reply{200, {"Content-Type: text/plain"}, k8glvCif};
     return LocalHttpServer::Reply{404, {}, ""};
   };
 }
@@ -260,6 +284,20 @@ struct RcsbRun {
     cvc::state *s = dataset(k);
     return s ? s->value() : std::string();
   }
+  // Frames until the dataset holds a molecule of `atoms` atoms, or its load failed.
+  bool loads(std::size_t atoms) {
+    return until(
+        [&] {
+          const std::string s = dataset_value("status");
+          return s == "error" ||
+                 (s == "ready" && dataset_value("molecule") == std::to_string(atoms));
+        },
+        60.0);
+  }
+  std::shared_ptr<const cvc::mol::molecule> molecule() {
+    cvc::state *m = dataset("molecule");
+    return m ? boost::any_cast<std::shared_ptr<const cvc::mol::molecule>>(m->data()) : nullptr;
+  }
   void frame() {
     art->runtime().render();
     art->drain();
@@ -325,15 +363,16 @@ TEST(RcsbComponent, LoadsClean) {
   }
 }
 
-// A word search a page at a time, an entry with mmCIF only refused, a PDB ID looked up without a
-// search, and Open loading the entry's file into the dataset the document names.
+// A word search a page at a time, an entry with no PDB-format file opened from its mmCIF file, a
+// PDB ID looked up without a search, and Open loading each entry's mmCIF file into the dataset the
+// document names.
 TEST(RcsbComponent, SearchesPagesAndOpensIntoTheDataset) {
   NEEDS_COMPONENT();
   if (!cvc::net::have_http_backend())
     GTEST_SKIP() << "libcvc built without an HTTP backend";
-  const std::string pdb = slurp(pdb_1grl());
-  ASSERT_FALSE(pdb.empty()) << pdb_1grl().string();
-  LocalHttpServer server(rcsb_stand_in(pdb));
+  const std::string cif = slurp(cif_1grl());
+  ASSERT_FALSE(cif.empty()) << cif_1grl().string();
+  LocalHttpServer server(rcsb_stand_in(cif));
   RcsbRun run(&server);
   for (const std::string &w : run.load_warnings)
     ADD_FAILURE() << "load: " << w;
@@ -343,12 +382,12 @@ TEST(RcsbComponent, SearchesPagesAndOpensIntoTheDataset) {
   EXPECT_NE(run.at("status").find("Type a PDB ID"), std::string::npos) << run.at("status");
   EXPECT_TRUE(server.requests().empty());
 
-  // Words: the Search API, two a page, kept to entries with a PDB-format file; then the page's
-  // entries from the data service, in the search's order.
+  // Words: the Search API, two a page, every entry (not only those with a PDB-format file); then
+  // the page's entries from the data service, in the search's order.
   run.set("page", "2");
   run.set("query", "chaperonin");
   ASSERT_TRUE(run.click("Search")) << run.at("status");
-  EXPECT_EQ(run.at("status"), "5 entries with a PDB-format file; 1-2 shown");
+  EXPECT_EQ(run.at("status"), "5 entries; 1-2 shown");
   EXPECT_EQ(run.hits(), (std::vector<std::string>{"1GRL", "1AON"}));
   EXPECT_EQ(run.at("total"), "5");
   EXPECT_EQ(run.at("start"), "0");
@@ -359,29 +398,39 @@ TEST(RcsbComponent, SearchesPagesAndOpensIntoTheDataset) {
   ASSERT_EQ(count_path(server, "/search"), 1u);
   const std::string search = param(server.requests().front().target, "json");
   EXPECT_NE(search.find("full_text"), std::string::npos) << search;
-  EXPECT_NE(search.find("pdbx_database_status.pdb_format_compatible"), std::string::npos) << search;
+  EXPECT_EQ(search.find("pdb_format_compatible"), std::string::npos) << search;
   EXPECT_EQ(json_int(search, "rows"), 2) << search;
   EXPECT_EQ(count_path(server, "/graphql"), 1u);
 
   // The next page, then the last (one entry), then back.
   ASSERT_TRUE(run.click("Next >")) << run.at("status");
-  EXPECT_EQ(run.at("status"), "5 entries with a PDB-format file; 3-4 shown");
+  EXPECT_EQ(run.at("status"), "5 entries; 3-4 shown");
   EXPECT_EQ(run.hits(), (std::vector<std::string>{"8GLV", "1KP8"}));
-  EXPECT_EQ(run.at("hits.0.pdbx_database_status.pdb_format_compatible"), "N");
   ASSERT_TRUE(run.click("Next >")) << run.at("status");
-  EXPECT_EQ(run.at("status"), "5 entries with a PDB-format file; 5-5 shown");
+  EXPECT_EQ(run.at("status"), "5 entries; 5-5 shown");
   EXPECT_EQ(run.hits(), (std::vector<std::string>{"1PCQ"}));
   EXPECT_EQ(run.at("selected"), "1PCQ") << "a page of one selects it";
   ASSERT_TRUE(run.click("< Prev")) << run.at("status");
   EXPECT_EQ(run.at("start"), "2");
 
-  // 8GLV has mmCIF only: Open says so, opens nothing.
+  // 8GLV has no PDB-format file: it opens from its mmCIF file, chain ids of two characters and
+  // all.
   run.set("selected", "8GLV");
   ASSERT_TRUE(run.click("Open")) << run.at("status");
-  EXPECT_NE(run.at("status").find("8GLV has no PDB-format file"), std::string::npos)
-      << run.at("status");
-  EXPECT_EQ(run.at("open.n"), "");
-  EXPECT_EQ(count_path(server, "/files/"), 0u);
+  EXPECT_EQ(run.at("status"), "Opened 8GLV");
+  EXPECT_EQ(run.at("open.id"), "8GLV");
+  EXPECT_EQ(run.at("open.url"), server.url("/files/8GLV.cif"));
+  EXPECT_EQ(run.at("open.n"), "1");
+  ASSERT_TRUE(run.loads(3)) << run.dataset_value("status") << ": " << run.dataset_value("error");
+  ASSERT_EQ(run.dataset_value("status"), "ready") << run.dataset_value("error");
+  const auto glv = run.molecule();
+  ASSERT_TRUE(glv);
+  EXPECT_EQ(glv->id, "8GLV");
+  // Chains "0A" and "0B" stay two chains (mmcif_test checks how a long name is kept).
+  ASSERT_EQ(glv->atoms.size(), 3u);
+  EXPECT_EQ(glv->atoms.at(0).chain, glv->atoms.at(1).chain);
+  EXPECT_NE(glv->atoms.at(0).chain, glv->atoms.at(2).chain);
+  EXPECT_EQ(count_path(server, "/files/8GLV.cif"), 1u);
 
   // A PDB ID: looked up at the data service, no search; the one entry selected.
   const std::size_t searches = count_path(server, "/search");
@@ -396,22 +445,23 @@ TEST(RcsbComponent, SearchesPagesAndOpensIntoTheDataset) {
   ASSERT_TRUE(run.click("Open")) << run.at("status");
   EXPECT_EQ(run.at("open.id"), "1GRL");
   EXPECT_EQ(run.at("open.title"), "Title of 1GRL");
-  EXPECT_EQ(run.at("open.url"), server.url("/files/1GRL.pdb"));
-  EXPECT_EQ(run.at("open.n"), "1");
-  ASSERT_TRUE(run.until(
-      [&] {
-        const std::string s = run.dataset_value("status");
-        return s == "ready" || s == "error";
-      },
-      60.0))
-      << run.dataset_value("status");
-  ASSERT_EQ(run.dataset_value("status"), "ready") << run.dataset_value("error");
+  EXPECT_EQ(run.at("open.url"), server.url("/files/1GRL.cif"));
+  EXPECT_EQ(run.at("open.n"), "2");
   cvc::app reader;
-  const cvc::mol::molecule want = cvc::mol::read_molecule(reader, pdb_1grl().string());
-  cvc::state *m = run.dataset("molecule");
-  ASSERT_NE(m, nullptr);
-  EXPECT_EQ(m->value(), std::to_string(want.atoms.size()));
-  EXPECT_EQ(count_path(server, "/files/1GRL.pdb"), 1u);
+  const cvc::mol::molecule want = cvc::mol::read_molecule(reader, cif_1grl().string());
+  ASSERT_TRUE(run.loads(want.atoms.size()))
+      << run.dataset_value("status") << ": " << run.dataset_value("error");
+  ASSERT_EQ(run.dataset_value("status"), "ready") << run.dataset_value("error");
+  const auto grl = run.molecule();
+  ASSERT_TRUE(grl);
+  EXPECT_EQ(grl->id, "1GRL");
+  EXPECT_EQ(grl->structures.size(), want.structures.size());
+  // The same molecule its PDB-format file reads to (mmcif_test checks it field by field).
+  const cvc::mol::molecule pdb = cvc::mol::read_molecule(reader, pdb_1grl().string());
+  EXPECT_EQ(grl->atoms.size(), pdb.atoms.size());
+  EXPECT_EQ(grl->structures.size(), pdb.structures.size());
+  EXPECT_EQ(count_path(server, "/files/1GRL.cif"), 1u);
+  EXPECT_EQ(count_path(server, "/files/1GRL.pdb"), 0u);
 }
 
 // An ID the data service does not know, words with no entries, and a service that fails: each
@@ -428,7 +478,7 @@ TEST(RcsbComponent, SaysWhatWasNotFoundAndWhatFailed) {
   EXPECT_EQ(run.at("hits"), "0");
   run.set("query", "nothing at all");
   ASSERT_TRUE(run.click("Search")) << run.at("status");
-  EXPECT_EQ(run.at("status"), "No entries with a PDB-format file for nothing at all");
+  EXPECT_EQ(run.at("status"), "No entries for nothing at all");
   EXPECT_EQ(run.at("hits"), "0");
   run.set("query", "broken");
   ASSERT_TRUE(run.click("Search")) << run.at("status");
