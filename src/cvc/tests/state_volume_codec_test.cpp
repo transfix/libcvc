@@ -4,6 +4,8 @@
   they decode (check_buffer).
 */
 
+#include "model_gltf_fixtures.h"
+
 #include <boost/any.hpp>
 #include <cmath>
 #include <cstring>
@@ -12,6 +14,8 @@
 #include <cvc/geometry/geometry.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
+#include <cvc/model/model.h>
+#include <cvc/model/model_file_io.h>
 #include <cvc/state/state_codec_registry.h>
 #include <cvc/state/state_volume_codec.h>
 #include <cvc/volume/point_classes.h>
@@ -740,4 +744,323 @@ TEST_F(VolumeCodecTest, TheirStrictChecks) {
             "3 points, past its cap of 2");
   caps.max_vertices = 3;
   EXPECT_EQ(check_buffer("cvc::point_classes", pc.data(), pc.size(), caps).refusal, "");
+}
+
+// ---- texture coordinates and models (docs/roadmap/ARIADNE_SHELL_SH17.md, SH17d-6d) ----
+
+// A mesh's texture coordinates cross after its face materials, one per vertex, each finite when
+// strict; a mesh with none writes what it wrote before.
+TEST_F(VolumeCodecTest, AMeshsTextureCoordinatesCrossAfterItsFaceMaterials) {
+  EXPECT_EQ(reg.encode("cvc::geometry", boost::any(triangle(ctx))).size(), kMeshBody + 72 + 24);
+  geometry g = triangle(ctx);
+  g.uvs() = {{{0.0, 0.0}}, {{1.0, 0.0}}, {{0.0, 1.0}}};
+  const auto b = reg.encode("cvc::geometry", boost::any(g));
+  const buffer_check c = sandboxed("cvc::geometry", b);
+  EXPECT_EQ(c.refusal, "");
+  EXPECT_EQ(c.bytes, 3u * 24 + 24 + 3u * 16);
+  EXPECT_EQ(boost::any_cast<geometry>(reg.decode("cvc::geometry", b)).const_uvs(), g.const_uvs());
+  geometry both = g;
+  both.face_materials() = {7};
+  const geometry back =
+      boost::any_cast<geometry>(reg.decode("cvc::geometry", reg.encode("cvc::geometry", both)));
+  EXPECT_EQ(back.const_uvs(), g.const_uvs());
+  EXPECT_EQ(back.const_face_materials(), both.const_face_materials());
+
+  std::vector<unsigned char> two = b;
+  put_u64(two, kMeshBody + 72 + 24 + 4, 2); // its count: after the triangle and the tag
+  EXPECT_EQ(lenient("cvc::geometry", two).refusal, "bad texture coordinates");
+  EXPECT_EQ(decode_error(reg, "cvc::geometry", two), "decode_geometry: bad texture coordinates");
+  geometry nan = g;
+  nan.uvs()[1][0] = std::numeric_limits<double>::quiet_NaN();
+  const auto n = reg.encode("cvc::geometry", boost::any(nan));
+  EXPECT_EQ(sandboxed("cvc::geometry", n).refusal, "a texture coordinate that is not finite (1)");
+  EXPECT_EQ(lenient("cvc::geometry", n).refusal, "");
+}
+
+namespace {
+
+// A model with what its clips pose: two meshes (the second skinned, with a morph target, normals
+// and texture coordinates), a material with a texture, a root drawing the first and a child
+// drawing the second, and a clip that moves, turns and scales the child and weighs its morph.
+model posable(app &ctx) {
+  model m;
+  m.metres_per_source_unit = 0.01;
+  material skin;
+  skin.name = "skin";
+  skin.base_color = {{0.5, 0.25, 1.0, 1.0}};
+  skin.metallic = 0.25;
+  skin.roughness = 0.5;
+  skin.emissive = {{0.0, 0.125, 0.0}};
+  skin.base_color_texture_path = "skin.png";
+  m.materials.push_back(skin);
+  model::mesh a;
+  a.name = "a";
+  a.geom = triangle(ctx);
+  m.meshes.push_back(a);
+  model::mesh b;
+  b.name = "b";
+  b.material = 0;
+  b.geom = triangle(ctx);
+  b.geom.normals() = {{{0.0, 0.0, 1.0}}, {{0.0, 0.0, 1.0}}, {{0.0, 0.0, 1.0}}};
+  b.geom.uvs() = {{{0.0, 0.0}}, {{1.0, 0.0}}, {{0.0, 1.0}}};
+  model::bone bone;
+  bone.node = 1;
+  bone.offset[3] = -1.0;
+  b.bones.bones.push_back(bone);
+  b.bones.first = {0, 1, 1, 2}; // the middle vertex has none: it stays where it is
+  b.bones.influences = {{0, 1.0}, {0, 1.0}};
+  model::morph_target lift;
+  lift.name = "lift";
+  lift.position_deltas = {{{0.0, 0.0, 0.0}}, {{0.0, 0.0, 0.0}}, {{0.0, 0.0, 1.0}}};
+  b.morphs.push_back(lift);
+  b.morph_weights = {0.25};
+  m.meshes.push_back(b);
+  model::node root, child;
+  root.name = "root";
+  root.meshes = {0};
+  root.children = {1};
+  child.name = "child";
+  child.meshes = {1};
+  child.transform[7] = 2.0;
+  m.nodes = {root, child};
+  model::clip go;
+  go.name = "go";
+  go.duration = 2.0;
+  model::clip::node_channel ch;
+  ch.node = 1;
+  ch.position.t = {0.0, 2.0};
+  ch.position.v = {{{0.0, 0.0, 0.0}}, {{2.0, 0.0, 0.0}}};
+  ch.rotation.t = {0.0, 1.0};
+  ch.rotation.q = {{{1.0, 0.0, 0.0, 0.0}}, {{0.7071067811865476, 0.0, 0.0, 0.7071067811865476}}};
+  ch.scale.t = {0.0, 1.0};
+  ch.scale.v = {{{1.0, 1.0, 1.0}}, {{2.0, 2.0, 2.0}}};
+  ch.scale.step = true;
+  go.nodes.push_back(ch);
+  model::clip::weights_channel wc;
+  wc.node = 1;
+  wc.t = {0.0, 1.0};
+  wc.weights = {{0.0}, {1.0}};
+  go.weights.push_back(wc);
+  m.clips.push_back(go);
+  return m;
+}
+
+// Whether a and b pose alike: the same points and normals at each time, through each clip.
+void expect_same_poses(const model &a, const model &b) {
+  for (int c = -1; c < static_cast<int>(a.clips.size()); ++c)
+    for (const double t : {0.0, 0.5, 1.0, 1.5, 2.0}) {
+      geometry::points_t pa, pb;
+      geometry::normals_t na, nb;
+      a.posed(c, t, pa, na);
+      b.posed(c, t, pb, nb);
+      EXPECT_EQ(pa, pb) << "clip " << c << " at " << t;
+      EXPECT_EQ(na, nb) << "clip " << c << " at " << t;
+    }
+}
+
+} // namespace
+
+// A model crosses with all its clips pose: its meshes (texture coordinates too), skins, morph
+// targets, nodes and clips, and its materials but for their pictures.
+TEST_F(VolumeCodecTest, AModelCrossesWithWhatItsClipsPose) {
+  EXPECT_TRUE(reg.has("cvc::model"));
+  EXPECT_EQ(reg.codec_id_for("cvc::model"), "cvc.model.v1");
+  EXPECT_TRUE(has_buffer_check("cvc::model"));
+  model m = posable(ctx);
+  m.materials[0].base_color_texture = image(2, 2, image::pixel_format::RGBA, image::data_type::u8);
+  const auto b = reg.encode("cvc::model", boost::any(m));
+  const buffer_check c = sandboxed("cvc::model", b);
+  EXPECT_EQ(c.refusal, "");
+  EXPECT_GT(c.bytes, 0u);
+  const model back = boost::any_cast<model>(reg.decode("cvc::model", b));
+
+  EXPECT_EQ(back.metres_per_source_unit, 0.01);
+  ASSERT_EQ(back.materials.size(), 1u);
+  const material &mt = back.materials[0];
+  EXPECT_EQ(mt.name, "skin");
+  EXPECT_EQ(mt.base_color, m.materials[0].base_color);
+  EXPECT_EQ(mt.metallic, 0.25);
+  EXPECT_EQ(mt.roughness, 0.5);
+  EXPECT_EQ(mt.emissive, m.materials[0].emissive);
+  EXPECT_EQ(mt.base_color_texture_path, "skin.png");
+  EXPECT_TRUE(mt.base_color_texture.empty()); // its picture does not cross
+
+  ASSERT_EQ(back.meshes.size(), 2u);
+  const model::mesh &mb = back.meshes[1];
+  EXPECT_EQ(mb.name, "b");
+  EXPECT_EQ(mb.material, 0);
+  EXPECT_EQ(back.meshes[0].material, -1);
+  EXPECT_EQ(mb.geom.const_points(), m.meshes[1].geom.const_points());
+  EXPECT_EQ(mb.geom.const_normals(), m.meshes[1].geom.const_normals());
+  EXPECT_EQ(mb.geom.const_uvs(), m.meshes[1].geom.const_uvs());
+  EXPECT_EQ(mb.geom.const_tris(), m.meshes[1].geom.const_tris());
+  ASSERT_EQ(mb.bones.bones.size(), 1u);
+  EXPECT_EQ(mb.bones.bones[0].node, 1);
+  EXPECT_EQ(mb.bones.bones[0].offset, m.meshes[1].bones.bones[0].offset);
+  EXPECT_EQ(mb.bones.first, m.meshes[1].bones.first);
+  EXPECT_EQ(mb.bones.influences, m.meshes[1].bones.influences);
+  ASSERT_EQ(mb.morphs.size(), 1u);
+  EXPECT_EQ(mb.morphs[0].name, "lift");
+  EXPECT_EQ(mb.morphs[0].position_deltas, m.meshes[1].morphs[0].position_deltas);
+  EXPECT_TRUE(mb.morphs[0].normal_deltas.empty());
+  EXPECT_EQ(mb.morph_weights, m.meshes[1].morph_weights);
+
+  ASSERT_EQ(back.nodes.size(), 2u);
+  for (std::size_t i = 0; i < 2; ++i) {
+    EXPECT_EQ(back.nodes[i].name, m.nodes[i].name);
+    EXPECT_EQ(back.nodes[i].transform, m.nodes[i].transform);
+    EXPECT_EQ(back.nodes[i].meshes, m.nodes[i].meshes);
+    EXPECT_EQ(back.nodes[i].children, m.nodes[i].children);
+  }
+  ASSERT_EQ(back.clips.size(), 1u);
+  const model::clip &cl = back.clips[0];
+  EXPECT_EQ(cl.name, "go");
+  EXPECT_EQ(cl.duration, 2.0);
+  ASSERT_EQ(cl.nodes.size(), 1u);
+  const model::clip::node_channel &ch = cl.nodes[0], &was = m.clips[0].nodes[0];
+  EXPECT_EQ(ch.node, 1);
+  EXPECT_EQ(ch.position.t, was.position.t);
+  EXPECT_EQ(ch.position.v, was.position.v);
+  EXPECT_EQ(ch.rotation.q, was.rotation.q);
+  EXPECT_EQ(ch.scale.v, was.scale.v);
+  EXPECT_FALSE(ch.position.step);
+  EXPECT_TRUE(ch.scale.step);
+  ASSERT_EQ(cl.weights.size(), 1u);
+  EXPECT_EQ(cl.weights[0].node, 1);
+  EXPECT_EQ(cl.weights[0].t, m.clips[0].weights[0].t);
+  EXPECT_EQ(cl.weights[0].weights, m.clips[0].weights[0].weights);
+  expect_same_poses(m, back);
+}
+
+// Every index in range, and the nodes one tree: each child numbered after its parent, under one
+// parent alone. Lenient or strict, and the decoder throws the same.
+TEST_F(VolumeCodecTest, AModelsIndicesAndNodeTreeAreChecked) {
+  const auto refusal = [&](const model &m) {
+    const auto b = reg.encode("cvc::model", boost::any(m));
+    const std::string why = lenient("cvc::model", b).refusal;
+    EXPECT_EQ(decode_error(reg, "cvc::model", b), why.empty() ? "" : "decode_model: " + why);
+    return why;
+  };
+  EXPECT_EQ(refusal(posable(ctx)), "");
+  model m = posable(ctx);
+  m.meshes[1].material = 5;
+  EXPECT_EQ(refusal(m), "a mesh's material out of range (5 of 1)");
+  m = posable(ctx);
+  m.nodes[0].meshes = {7};
+  EXPECT_EQ(refusal(m), "a node's mesh out of range (7 of 2)");
+  m = posable(ctx);
+  m.meshes[1].bones.bones[0].node = 9;
+  EXPECT_EQ(refusal(m), "a bone's node out of range (9 of 2)");
+  m.meshes[1].bones.bones[0].node = -1; // a bone the file's reader found no node for
+  EXPECT_EQ(refusal(m), "");
+  m = posable(ctx);
+  m.meshes[1].bones.influences[1].first = 3;
+  EXPECT_EQ(refusal(m), "an influence's bone out of range (3 of 1)");
+  m = posable(ctx);
+  m.meshes[1].bones.first = {0, 2, 1, 2};
+  EXPECT_EQ(refusal(m), "a skin's firsts that do not rise from 0");
+  m.meshes[1].bones.first = {0, 1};
+  EXPECT_EQ(refusal(m), "a skin of 2 firsts for 3 vertices");
+  m = posable(ctx);
+  m.meshes[1].bones.influences.push_back({0, 1.0});
+  EXPECT_EQ(refusal(m), "3 influences where its skin names 2");
+  m = posable(ctx);
+  m.meshes[1].morphs[0].position_deltas.pop_back();
+  EXPECT_EQ(refusal(m), "2 morph deltas for 3 vertices");
+  m = posable(ctx);
+  m.clips[0].nodes[0].node = 2;
+  EXPECT_EQ(refusal(m), "a channel's node out of range (2 of 2)");
+  m = posable(ctx);
+  m.clips[0].weights[0].node = -1;
+  EXPECT_EQ(refusal(m), "a channel's node out of range (-1 of 2)");
+
+  m = posable(ctx);
+  m.nodes[1].children = {1};
+  EXPECT_EQ(refusal(m),
+            "node 1 under node 1, which is not one tree with each child after its parent");
+  m = posable(ctx);
+  m.nodes[0].children.clear();
+  EXPECT_EQ(refusal(m), "node 1 under no node (the nodes are not one tree)");
+  // A node under two parents is drawn once for each path to it: a chain of them, twice each, is
+  // drawn 2^n times. model::instances() walks such a graph; its buffer is refused.
+  m = posable(ctx);
+  m.nodes.push_back(model::node());
+  m.nodes[0].children = {1, 2};
+  m.nodes[1].children = {2};
+  m.nodes[2].meshes = {0};
+  EXPECT_EQ(m.instances().size(), 4u); // node 2's mesh twice: under the root and under node 1
+  EXPECT_EQ(refusal(m),
+            "node 2 under node 1, which is not one tree with each child after its parent");
+}
+
+// The sandbox's check is strict about numbers, and caps what the model draws: each node's meshes.
+TEST_F(VolumeCodecTest, AModelsStrictCheckAndCaps) {
+  model m = posable(ctx);
+  m.nodes[1].transform[3] = std::numeric_limits<double>::quiet_NaN();
+  auto b = reg.encode("cvc::model", boost::any(m));
+  EXPECT_EQ(sandboxed("cvc::model", b).refusal, "a node's transform that is not finite");
+  EXPECT_EQ(lenient("cvc::model", b).refusal, "");
+  m = posable(ctx);
+  m.clips[0].duration = -1.0;
+  EXPECT_EQ(sandboxed("cvc::model", reg.encode("cvc::model", boost::any(m))).refusal,
+            "a clip of -1.000000 s");
+  m = posable(ctx);
+  m.metres_per_source_unit = 0.0;
+  EXPECT_EQ(sandboxed("cvc::model", reg.encode("cvc::model", boost::any(m))).refusal,
+            "a unit of 0.000000 metres");
+  b = reg.encode("cvc::model", boost::any(posable(ctx)));
+  b.insert(b.end(), {1, 2, 3});
+  EXPECT_EQ(sandboxed("cvc::model", b).refusal, "3 bytes after its body");
+  EXPECT_EQ(lenient("cvc::model", b).refusal, "");
+
+  buffer_caps caps;
+  caps.max_vertices = 5; // the root's three and the child's three
+  b = reg.encode("cvc::model", boost::any(posable(ctx)));
+  EXPECT_EQ(check_buffer("cvc::model", b.data(), b.size(), caps).refusal,
+            "6 vertices drawn, past its cap of 5");
+  m = posable(ctx);
+  m.nodes[1].meshes = {1, 1, 1}; // one mesh drawn three times is three meshes' triangles
+  caps = {};
+  caps.max_triangles = 3;
+  b = reg.encode("cvc::model", boost::any(m));
+  EXPECT_EQ(check_buffer("cvc::model", b.data(), b.size(), caps).refusal,
+            "4 triangles drawn, past its cap of 3");
+  m.nodes.clear(); // no nodes: each mesh drawn once (and nothing names a node)
+  m.clips.clear();
+  m.meshes[1].bones.bones[0].node = -1;
+  b = reg.encode("cvc::model", boost::any(m));
+  EXPECT_EQ(check_buffer("cvc::model", b.data(), b.size(), caps).refusal, "");
+
+  // A forged count is refused from the bytes alone, and the decoder sizes nothing from it.
+  const std::vector<unsigned char> forged =
+      bytes_out().raw("CVM1", 4).f64(1).u64(0).u64(std::uint64_t{1} << 40).u64(0).u64(0).b;
+  EXPECT_EQ(lenient("cvc::model", forged).refusal,
+            "a header that claims more than its bytes hold (1099511627776 meshes in 16 bytes)");
+  EXPECT_EQ(decode_error(reg, "cvc::model", forged),
+            "decode_model: " + lenient("cvc::model", forged).refusal);
+}
+
+TEST_F(VolumeCodecTest, AModelsTruncationsAreRefused) {
+  const auto bytes = reg.encode("cvc::model", boost::any(posable(ctx)));
+  for (std::size_t n = 0; n < bytes.size(); ++n) {
+    const std::vector<unsigned char> part(bytes.begin(), bytes.begin() + n);
+    EXPECT_NE(lenient("cvc::model", part).refusal, "") << "cut to " << n;
+    EXPECT_NE(decode_error(reg, "cvc::model", part), "") << "cut to " << n;
+  }
+  std::vector<unsigned char> wrong = bytes;
+  wrong[0] = 'X';
+  EXPECT_EQ(lenient("cvc::model", wrong).refusal, "not a model (its magic)");
+}
+
+// What a file's reader makes poses the same through the codec: model_test's clip and skin files.
+TEST_F(VolumeCodecTest, AFilesClipsSkinAndMorphsPoseTheSameThroughTheCodec) {
+  if (!can_read_model_from_memory(".gltf"))
+    GTEST_SKIP() << "no glTF reader";
+  for (const std::string &text : {cvc_test::clip_gltf(), cvc_test::skin_gltf()}) {
+    const model m = read_model_from_memory(ctx, text.data(), text.size(), ".gltf", {});
+    ASSERT_FALSE(m.clips.empty());
+    const auto b = reg.encode("cvc::model", boost::any(m));
+    EXPECT_EQ(sandboxed("cvc::model", b).refusal, "");
+    expect_same_poses(m, boost::any_cast<model>(reg.decode("cvc::model", b)));
+  }
 }

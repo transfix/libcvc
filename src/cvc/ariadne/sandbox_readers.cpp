@@ -22,6 +22,7 @@
 #include <cvc/geometry/geometry.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
+#include <cvc/model/model.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_codec_registry.h>
 #include <cvc/state/state_exec/value_cbor.h>
@@ -125,6 +126,8 @@ std::string payload_type(const boost::any &a, bool &shared) {
     return "cvc::contour_stack";
   if (held_as<cvc::height_field>(a, shared))
     return "cvc::height_field";
+  if (held_as<cvc::model>(a, shared))
+    return "cvc::model";
   return std::string();
 }
 
@@ -149,6 +152,8 @@ boost::any held_payload(const std::string &type, boost::any v, bool shared) {
     return as_held<cvc::contour_stack>(std::move(v), shared);
   if (type == "cvc::height_field")
     return as_held<cvc::height_field>(std::move(v), shared);
+  if (type == "cvc::model")
+    return as_held<cvc::model>(std::move(v), shared);
   throw std::runtime_error("a buffer of a type the shell does not take ('" + type + "')");
 }
 
@@ -485,7 +490,8 @@ DataDecodeRoute SandboxDecodeRoute::route_of(const std::shared_ptr<SandboxDecode
 
 SceneSourceDecoded SandboxDecodeRoute::scene_source(cvc::app &app, const SceneSourceAsk &ask) {
   SceneSourceDecoded out;
-  const std::string held_as = "scene." + ask.node + "." + ask.key; // its node's, in held
+  // Its node's, in held, by key and kind: a node's mesh and its clips' model are both held.
+  const std::string held_as = "scene." + ask.node + "." + ask.key + "." + ask.as;
   if (ask.as == "picture") {
     // As a widget's picture is decoded there (picture()), at the full size the caps allow: a
     // texture is sampled, not fitted to a box.
@@ -502,11 +508,24 @@ SceneSourceDecoded SandboxDecodeRoute::scene_source(cvc::app &app, const SceneSo
     out.picture = std::move(img);
     return out;
   }
-  // SH17d-6c a molecule's surface comes back as a mesh does.
-  const bool mesh = ask.as == "mesh" || ask.as == "molecule_surface";
-  if (!mesh && ask.as != "volume")
+  // The one output each kind's decoder writes its object at, and its type. SH17d-6c a molecule's
+  // surface comes back as a mesh does; SH17d-6d a DEM's samples as a volume, a model as one.
+  struct Kind {
+    const char *as, *at, *type;
+  };
+  static constexpr Kind kKinds[] = {{"mesh", "geometry", "cvc::geometry"},
+                                    {"molecule_surface", "geometry", "cvc::geometry"},
+                                    {"volume", "volume", "cvc::volume"},
+                                    {"dem", "volume", "cvc::volume"},
+                                    {"model", "model", "cvc::model"}};
+  const Kind *kind = nullptr;
+  for (const Kind &k : kKinds)
+    if (ask.as == k.as)
+      kind = &k;
+  if (!kind)
     throw std::runtime_error("a scene source asked for as '" + ask.as +
-                             "' (a mesh, a volume, a picture or a molecule_surface)");
+                             "' (a mesh, a volume, a picture, a molecule_surface, a model or a "
+                             "dem)");
   if (!ask.bytes)
     throw std::runtime_error("no bytes to decode");
   if (ask.params.size() > kSandboxDecodeParams)
@@ -520,9 +539,7 @@ SceneSourceDecoded SandboxDecodeRoute::scene_source(cvc::app &app, const SceneSo
   spec.params = ask.params;
   const std::shared_ptr<Decoded> d =
       pull_decode(m_, room(), spec, {cvc::archive::file{ask.name, ask.bytes}});
-  // The one output the decoder writes its object at: geometry (mesh), volume (volume).
-  const std::string at = mesh ? "geometry" : "volume";
-  const std::string type = mesh ? "cvc::geometry" : "cvc::volume";
+  const std::string at = kind->at, type = kind->type;
   const auto o = std::find_if(d->outputs.begin(), d->outputs.end(),
                               [&at](const Output &x) { return x.path == at && x.buffer >= 0; });
   if (o == d->outputs.end())
@@ -536,10 +553,12 @@ SceneSourceDecoded SandboxDecodeRoute::scene_source(cvc::app &app, const SceneSo
   std::vector<unsigned char> v(d->bytes[i].begin(), d->bytes[i].end());
   d->bytes[i] = std::string();
   const boost::any held = held_payload(type, codecs.decode(type, v), true);
-  if (mesh)
+  if (type == "cvc::geometry")
     out.mesh = boost::any_cast<std::shared_ptr<const cvc::geometry>>(held);
-  else
+  else if (type == "cvc::volume")
     out.volume = boost::any_cast<std::shared_ptr<const cvc::volume>>(held);
+  else
+    out.model = boost::any_cast<std::shared_ptr<const cvc::model>>(held);
   std::lock_guard<std::mutex> l(m_->mu);
   m_->held[held_as] = d->total;
   return out;
@@ -1017,6 +1036,25 @@ SandboxReaders::SandboxReaders(Send send, SandboxBuffers::Fetch fetch)
         d.app, f.path, *f.bytes, molecule_surface_params_from_json(d.spec.params)));
     d.out("geometry").value(std::to_string(g->const_tris().size()));
     d.out("geometry").data(boost::any(std::shared_ptr<const cvc::geometry>(std::move(g))));
+  });
+  // SH17d-6d a scene node's model, read here for its clips, skins and morph targets.
+  register_data_decoder(m_->app, "model", [](DataDecode &d) {
+    if (d.files.size() != 1 || !d.files.front().bytes)
+      throw std::runtime_error("a model is read from one file");
+    const cvc::archive::file &f = d.files.front();
+    auto m = std::make_shared<const cvc::model>(
+        scene_model_from_bytes(d.app, f.path, *f.bytes, !d.spec.sandbox.empty()));
+    d.out("model").value(std::to_string(m->clips.size()));
+    d.out("model").data(boost::any(std::shared_ptr<const cvc::model>(std::move(m))));
+  });
+  // SH17d-6d a heightfield's DEM, its samples read here.
+  register_data_decoder(m_->app, "dem", [](DataDecode &d) {
+    if (d.files.size() != 1 || !d.files.front().bytes)
+      throw std::runtime_error("a DEM is read from one file");
+    const cvc::archive::file &f = d.files.front();
+    auto v = std::make_shared<const cvc::volume>(dem_from_bytes(d.app, f.path, *f.bytes));
+    d.out("volume").value(std::to_string(v->XDim()) + "x" + std::to_string(v->YDim()));
+    d.out("volume").data(boost::any(std::shared_ptr<const cvc::volume>(std::move(v))));
   });
 }
 
