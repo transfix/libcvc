@@ -819,10 +819,11 @@ void SceneGraph::removeNullGraphicIfPresent() {
 
 // ── lighting ────────────────────────────────────────────────────────────────
 // Directional lights, owned by the SCENE rather than by a renderer, so they
-// survive setRenderer and can be re-applied to a second renderer. Azimuth is a
-// compass bearing (0 = +Y, growing towards +X) and elevation is degrees above
-// the horizon, which is how you actually describe a sun; the unit vector is
-// derived here so callers never hand-roll the trigonometry.
+// survive setRenderer and can be re-applied to a second renderer. Seen from
+// above, a sun at azimuth a sits toward (sin a, -cos a): 0 toward -Y, shining
+// toward +Y, and 90 toward +X, growing counter-clockwise (not a compass
+// bearing). Elevation is degrees above the horizon. The unit vector is derived
+// here so callers never hand-roll the trigonometry.
 
 namespace {
 constexpr double kDeg = 3.14159265358979323846 / 180.0;
