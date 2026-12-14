@@ -1,0 +1,50 @@
+# The ACV-4 fixture (ariadne_doc_coverage_test): every kind of document element, a units: template
+# used once and one never used, and an import: of a library of which one entry is used.
+meta: { min_libcvc: "0.0.0", name: coverage_fixture }
+import:
+  - fixture_lib.ari
+units:
+  used_card:
+    args: { key: card.value }
+    type: group
+    children:
+      - text: Used
+      - button: Set
+        on: (state-set "{key}" 1)
+  unused_card:
+    type: group
+    children:
+      - text: Never
+      - button: Never
+        on: (state-set "never" 1)
+functions: |
+  (defun twice (x) (* 2 x))
+  (defun thrice (x)
+    (* 3 x))
+data:
+  table: { uri: table.csv }
+prototypes:
+  post:
+    type: group
+    children:
+      - node: pole
+        source: { box: 1 }
+scene:
+  nodes:
+    - node: ground
+      source: { plane: 10 }
+    - use: post
+init: (state-set "ready" 1)
+on_tick: |
+  (if (= (state-get "ready") 1)
+      (state-set "ticks" (+ 1 (state-get "ticks"))))
+root:
+  - window: Main
+    children:
+      - button: Go
+        on: '(state-set "go" (twice 2))'
+      - include: used_card
+        args: { key: main.value }
+      - include: lib_used
+      - load: fixture_frag.ari
+      - mounts: apps

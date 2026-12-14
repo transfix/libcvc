@@ -516,8 +516,9 @@ public:
   // {name, uri, sha256, meta} as pycvc.nav_arms_create takes them; the rest the run's options.
   // The world records every arm's navigator each tick it steps; arms_log() is the run's log for
   // pycvc.nav_run_log_*. False, saying why (why()).
-  bool begin_arms(PyObject *ids, PyObject *arms, unsigned seed = 0, const std::string &scene = "",
-                  const std::string &plant = "", const std::string &world = "{}",
+  bool begin_arms(PyObject *ids, PyObject *arms, unsigned long long seed = 0,
+                  const std::string &scene = "", const std::string &plant = "",
+                  const std::string &world = "{}",
                   const std::string &settings = "{}", const std::string &meta = "{}",
                   const std::string &log_path = "", double clear_safety_m = 2.0) {
     const char *who = "pycvc.WorldEntities.begin_arms";
@@ -1299,8 +1300,9 @@ public:
   bool set_nav_keys(bool on, const std::string &prefix = "");
   bool pull_nav_keys();
   PyObject *belief(const std::string &plant) const;
-  bool begin_arms(PyObject *ids, PyObject *arms, unsigned seed = 0, const std::string &scene = "",
-                  const std::string &plant = "", const std::string &world = "{}",
+  bool begin_arms(PyObject *ids, PyObject *arms, unsigned long long seed = 0,
+                  const std::string &scene = "", const std::string &plant = "",
+                  const std::string &world = "{}",
                   const std::string &settings = "{}", const std::string &meta = "{}",
                   const std::string &log_path = "", double clear_safety_m = 2.0);
   bool arms_on() const;

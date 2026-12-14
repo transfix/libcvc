@@ -12,7 +12,10 @@ Checks:
   6. the plant ledger's items are bound (20 per vehicle); on the kinematic plant none applies;
   7. the windows land in an app's state tree, and a replay view moves its play head;
   8. errors: arms that cannot run together, a file that is not a run log;
-  9. the checkpoint scrubber: a history's checkpoints deployed and cached, the report, the view.
+  9. the checkpoint scrubber: a history's checkpoints deployed and cached, the report, the view;
+ 10. a log's pair columns and events (RC4): an arms run with pair values and events streams and
+     reads back exactly, the arrays have each pair column as (T, A, N, N) and the events, and the
+     replay's frame has the links and zones at the play head; the seed is exact.
 Script-style, like the other pycvc tests; self-skips (exit 0) when the running pycvc predates the
 bindings.
 """
@@ -288,5 +291,73 @@ if hasattr(pycvc, "nav_scrub_create") and has_trained:
     pycvc.nav_scrub_use_plant(two, 0)
     check(pycvc.nav_scrub_info(two)["plant"] == "kinematic", "use_plant")
     expect_raises(lambda: pycvc.nav_scrub_create(hist, plants=["no such"]), "an unknown plant")
+
+# 10. a log's pair columns and events (docs/NAV_LAB.md, "The run log")
+if hasattr(pycvc, "nav_arms_set_pair"):
+    ppath = os.path.join(tmp, "pairs.cvcrun")
+    worlds = [make_sim(3), make_sim(3)]
+    big = 2**63 + 12345  # no double holds it
+    prun = pycvc.nav_arms_create(worlds, ["a", "b"], seed=big, log_path=ppath,
+                                 pair_columns="test.gap_m, test.seen")  # fmt: skip
+    want = np.full((12, 2, 3, 3, 2), np.nan)
+    for k in range(12):
+        if k == 2:
+            pycvc.nav_arms_add_event(prun, json.dumps(
+                {"event": {"tick": 2, "end": 6, "kind": "test.zone", "at": [0.0, 0.0, 5.0],
+                           "label": "a zone", "data": {"level": 37}, "later": [1]}}))  # fmt: skip
+        if k % 4 == 0:
+            v = np.full((2, 3, 3, 2), np.nan)
+            for i in range(3):
+                for j in range(3):
+                    if i != j:
+                        v[:, i, j] = [k + i / 3.0 + j / 7.0, float(i < j)]
+            pycvc.nav_arms_set_pair(prun, v)
+            want[k] = v
+        pycvc.nav_arms_step(prun)
+    pycvc.nav_arms_add_event(prun, '{"tick": 11, "kind": "test.mark", "agent": 1}')
+    expect_raises(lambda: pycvc.nav_arms_set_pair(prun, np.zeros(3)), "pair values of the wrong size")
+    expect_raises(lambda: pycvc.nav_arms_add_event(prun, '{"kind": "x"}'), "an event without a tick",
+                  "tick")  # fmt: skip
+    pycvc.nav_arms_finish(prun)
+    plog = pycvc.nav_run_log_read(ppath)
+    ph = json.loads(pycvc.nav_run_log_header(plog))
+    check(ph["seed"] == big, f"the seed is exact: {ph['seed']}")
+    check(ph["columns"]["pair"] == ["test.gap_m", "test.seen"], "the header's pair columns")
+    pa = pycvc.nav_run_log_arrays(plog)
+    check(pa["test.gap_m"].shape == (12, 2, 3, 3), f"a pair column is (T, A, N, N): "
+                                                   f"{pa['test.gap_m'].shape}")  # fmt: skip
+    check(np.array_equal(pa["test.gap_m"], want[..., 0], equal_nan=True), "the gaps, exactly")
+    check(np.array_equal(pa["test.seen"], want[..., 1], equal_nan=True), "the second column")
+    check(pa["pair_tick"].tolist() == [1.0 if k % 4 == 0 else 0.0 for k in range(12)], "pair_tick")
+    ev = pa["events"]
+    check([e["kind"] for e in ev] == ["test.zone", "test.mark"], "the events, in order")
+    check(ev[0]["end"] == 6 and ev[0]["at"] == [0.0, 0.0, 5.0] and ev[0]["data"] == {"level": 37},
+          f"the zone: {ev[0]}")  # fmt: skip
+    check(ev[0]["extra"] == {"later": [1]}, "an unknown field, kept")
+    check(ev[1]["end"] is None and ev[1]["at"] is None and ev[1]["agent"] == 1, "the marker")
+    check(pycvc.nav_run_log_events(plog) == ev, "nav_run_log_events")
+    # the replay at tick index 5: the links from tick 4's values, the zone showing
+    papp = pycvc.App()
+    pv = pycvc.nav_replay_view_create(plog, 0.3)
+    pycvc.state_set(papp, "sim.paused", "1")
+    pycvc.state_set(papp, "replay.pair.column", "test.gap_m")
+    pycvc.state_set(papp, "replay.pair.ramp", "0 #000000, 12 #ffffff")
+    f = pycvc.nav_replay_view_update(pv, papp, "", 0.0)
+    check(f["k"] == 5 and f["pair_column"] == "test.gap_m" and f["pair_tick"] == 4,
+          f"the links' tick: {f['k']}, {f['pair_tick']}")  # fmt: skip
+    check(len(f["links"]) == 6, f"every ordered pair of three: {len(f['links'])}")
+    l0 = f["links"][0]
+    check(l0["from"] == 0 and l0["to"] == 1 and l0["value"] == want[4, 0, 0, 1, 0], "link 0 -> 1")
+    check(pycvc.state_get(papp, "replay.links") == "6", "replay.links")
+    check(pycvc.state_get(papp, "replay.links.0.colour") == l0["colour"], "its colour")
+    check(pycvc.state_get(papp, "replay.pair.choices") == "none\ntest.gap_m\ntest.seen", "choices")
+    check(len(f["zones"]) == 1 and f["zones"][0]["r"] == 5.0 and f["zones"][0]["slot"] == 2,
+          f"the zone on the map: {f['zones']}")  # fmt: skip
+    check(pycvc.state_get(papp, "replay.now.0.kind") == "test.zone", "replay.now")
+    check(pycvc.state_get(papp, "replay.timeline.s") == "2", "the timeline: a lane each kind")
+    check(pycvc.state_get(papp, "replay.extras") == "1", "replay.extras")
+    # an old log has neither
+    old = pycvc.nav_run_log_arrays(back)
+    check(old["events"] == [] and not old["pair_tick"].any(), "an old log: no pairs, no events")
 
 print(f"test_pycvc_nav_lab: {checks} checks passed")

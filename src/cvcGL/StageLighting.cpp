@@ -36,9 +36,10 @@ struct Special {
   bool live = true;
 };
 
-// Place a light on a sphere around the stage: azimuth is a compass bearing
-// (0 = +Y, growing toward +X) to match SceneGraph's directional convention, so
-// "the key is at 45 degrees" means the same thing for both light kinds.
+// Place a light on a sphere around the stage: azimuth puts it toward
+// (sin a, -cos a) from the centre (0 toward -Y, 90 toward +X), SceneGraph's
+// directional convention, so "the key is at 45 degrees" means the same thing
+// for both light kinds.
 inline void orbitPoint(double cx, double cy, double cz, double dist, double azDeg, double elDeg,
                        double &x, double &y, double &z) {
   const double ce = std::cos(elDeg * kDeg), se = std::sin(elDeg * kDeg);

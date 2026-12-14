@@ -69,8 +69,7 @@ struct group {
   // model: its number (an atom's `model`); chain: its id and kind; residue: its chain, number and
   // insertion code, and its name (its first atom's)
   int model = 0;
-  char chain = ' ';
-  std::string chain_name; // the chain's whole name when longer than `chain` (atom::chain_name)
+  std::string chain; // its whole name (atom::chain), empty for none
   bool nucleic = false;
   structure_kind structure = structure_kind::none;
   int record = -1; // a helix, sheet or turn: its (first) record, an index into structures

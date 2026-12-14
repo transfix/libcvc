@@ -925,6 +925,9 @@ world sections in mind:
   follows (X3DH, Double Ratchet, sender keys, sealed content keys).
 - [`../CARS.md`](../CARS.md): the multi-car controller template, whose world glue the gym (L4)
   takes over.
+- [`TEXMOL-F2DOCK-ARISRV-ROADMAP.md`](TEXMOL-F2DOCK-ARISRV-ROADMAP.md): F2Dock's docking service
+  (its F3) is built on the `arisrvx` side as part of this work (Joe, 2026-12-13). A docking lab is
+  a room (§10) whose features (§11) include docking, run by `arisrvx`, with the poses in its scene.
 
 ## 18. One world: the holon is the world
 

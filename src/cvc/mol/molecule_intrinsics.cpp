@@ -45,7 +45,7 @@ se::value_t info(const mol::molecule &m) {
   std::size_t residues = 0, hetero = 0;
   const mol::atom *last = nullptr;
   for (const mol::atom &a : m.atoms) {
-    if (!last || last->model != a.model || !mol::same_chain(*last, a) ||
+    if (!last || last->model != a.model || last->chain != a.chain ||
         last->residue_seq != a.residue_seq || last->insertion != a.insertion)
       ++residues;
     last = &a;
@@ -60,11 +60,14 @@ se::value_t info(const mol::molecule &m) {
   std::vector<se::value_t> bounds;
   for (double b : m.bounds())
     bounds.emplace_back(b);
+  std::vector<se::value_t> chains;
+  for (std::string &c : mol::chain_ids(m))
+    chains.emplace_back(std::move(c));
   return se::make_dict({{"id", se::value_t(m.id)},
                         {"title", se::value_t(m.title)},
                         {"atoms", se::value_t(static_cast<std::int64_t>(m.atoms.size()))},
                         {"models", se::value_t(static_cast<std::int64_t>(m.models))},
-                        {"chains", se::value_t(mol::chain_ids(m))},
+                        {"chains", se::make_list(std::move(chains))},
                         {"residues", se::value_t(static_cast<std::int64_t>(residues))},
                         {"helices", se::value_t(helices)},
                         {"sheets", se::value_t(sheets)},
@@ -78,7 +81,7 @@ se::value_t torsions_value(std::vector<mol::residue_torsions> &&rs) {
   out.reserve(rs.size());
   for (const mol::residue_torsions &r : rs) {
     std::vector<std::pair<std::string, se::value_t>> d = {
-        {"chain", r.chain_name.empty() ? text(r.chain) : se::value_t(r.chain_name)},
+        {"chain", se::value_t(r.chain)},
         {"seq", se::value_t(static_cast<std::int64_t>(r.residue_seq))},
         {"insertion", text(r.insertion)},
         {"residue", se::value_t(r.residue)}};

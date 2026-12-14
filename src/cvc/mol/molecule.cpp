@@ -83,6 +83,12 @@ std::string_view cols(std::string_view line, std::size_t first, std::size_t last
 
 char col(std::string_view line, std::size_t c) { return c <= line.size() ? line[c - 1] : ' '; }
 
+// A PDB chain column (1-based) as a chain's name: empty for a blank.
+std::string chain_col(std::string_view line, std::size_t c) {
+  const char ch = col(line, c);
+  return ch == ' ' ? std::string() : std::string(1, ch);
+}
+
 bool to_int(std::string_view s, int &out) {
   s = trim(s);
   if (s.empty())
@@ -180,7 +186,7 @@ public:
     if (!_p.hydrogens && is_hydrogen(a.element))
       return false;
     if (!_p.alt_locs && a.alt_loc != ' ') {
-      std::string key = std::to_string(a.model) + '|' + a.chain + a.chain_name + '|' +
+      std::string key = std::to_string(a.model) + '|' + a.chain + '|' +
                         std::to_string(a.residue_seq) + a.insertion + '|' + a.name;
       const auto it = _alt.find(key);
       if (it == _alt.end())
@@ -223,7 +229,14 @@ void write_to(const std::string &filename, const molecule &m,
   std::ofstream out(fs::path(filename), std::ios::binary);
   if (!out)
     throw molecule_file_error("write_molecule: can't open '" + filename + "' to write");
-  writer(out, m);
+  try {
+    writer(out, m);
+  } catch (...) {
+    out.close();
+    std::error_code ec;
+    fs::remove(fs::path(filename), ec); // a molecule the writer refuses leaves no file
+    throw;
+  }
   out.flush();
   if (!out)
     throw molecule_file_error("write_molecule: can't write '" + filename + "'");
@@ -231,7 +244,7 @@ void write_to(const std::string &filename, const molecule &m,
 
 // A residue's name, looked up in the atoms by chain, number and insertion code ("" when none has
 // it): what a HELIX, SHEET or TURN record names its ends by.
-std::string residue_name_at(const molecule &m, char chain, int seq, char insertion) {
+std::string residue_name_at(const molecule &m, const std::string &chain, int seq, char insertion) {
   for (const atom &a : m.atoms)
     if (a.chain == chain && a.residue_seq == seq && a.insertion == insertion)
       return a.residue;
@@ -247,6 +260,66 @@ std::string pdb_atom_name(const atom &a) {
   n.resize(4, ' ');
   return n;
 }
+
+// The characters write_pdb gives a chain whose name is longer than its one column (molecule.h):
+// the PDB's 62 letters and digits, then the punctuation but quotes and backslash.
+constexpr std::string_view kStandIns =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    "!#$%&()*+,-./:;<=>?@[]^_{|}~";
+
+// The character write_pdb writes in a chain's column: a one-character name itself, a blank for
+// none, and a longer name a stand-in no other chain of the molecule uses, given in the order the
+// chains come (the atoms', then the secondary structures'). Throws molecule_file_error when there
+// are more longer names than stand-ins: a shared one would make two chains one in the file.
+class pdb_chains {
+public:
+  explicit pdb_chains(const molecule &m) {
+    std::array<bool, 256> used{};
+    const auto mark = [&](const std::string &c) {
+      if (c.size() == 1)
+        used[static_cast<unsigned char>(c[0])] = true;
+    };
+    for (const atom &a : m.atoms)
+      mark(a.chain);
+    for (const secondary_structure &s : m.structures)
+      mark(s.chain);
+    std::size_t spare = 0;
+    for (char c : kStandIns)
+      spare += used[static_cast<unsigned char>(c)] ? 0 : 1;
+    std::size_t next = 0;
+    std::string first; // the first longer name
+    const auto give = [&](const std::string &c) {
+      if (c.size() <= 1 || _given.count(c))
+        return;
+      if (first.empty())
+        first = c;
+      while (next < kStandIns.size() && used[static_cast<unsigned char>(kStandIns[next])])
+        ++next;
+      _given.emplace(c, next < kStandIns.size() ? kStandIns[next++] : ' '); // ' ': refused below
+    };
+    for (const atom &a : m.atoms)
+      give(a.chain);
+    for (const secondary_structure &s : m.structures)
+      give(s.chain);
+    if (_given.size() > spare)
+      throw molecule_file_error("write_pdb: " + std::to_string(_given.size()) +
+                                " chains have names longer than a PDB file's one character (\"" +
+                                first + "\" the first), and only " + std::to_string(spare) +
+                                " characters are free to stand in for them; a .pqr keeps whole "
+                                "names");
+  }
+
+  char operator()(const std::string &chain) const {
+    if (chain.empty())
+      return ' ';
+    if (chain.size() == 1)
+      return chain[0];
+    return _given.at(chain);
+  }
+
+private:
+  std::map<std::string, char> _given;
+};
 
 // Call f(model) for each model the atoms come from, in the order they first come.
 template <class F> void each_model(const molecule &m, F &&f) {
@@ -396,8 +469,8 @@ int find_residue_atom(std::string_view atom_name, std::string_view residue) {
 
 // ---- the types ----
 
-bool secondary_structure::contains(char c, int seq, char insertion, const std::string &name) const {
-  if (c != chain || name != chain_name)
+bool secondary_structure::contains(const std::string &c, int seq, char insertion) const {
+  if (c != chain)
     return false;
   const auto key = [](int s, char i) { return std::pair<int, char>(s, i == ' ' ? '\0' : i); };
   const auto k = key(seq, insertion);
@@ -421,7 +494,7 @@ std::array<double, 6> molecule::bounds(bool with_radii) const {
 
 int molecule::structure_of(const atom &a) const {
   for (std::size_t s = 0; s < structures.size(); ++s)
-    if (structures[s].contains(a.chain, a.residue_seq, a.insertion, a.chain_name))
+    if (structures[s].contains(a.chain, a.residue_seq, a.insertion))
       return static_cast<int>(s);
   return -1;
 }
@@ -474,7 +547,7 @@ molecule read_pdb(std::istream &in, const molecule_read_params &p, const std::st
       a.name = std::string(trim(name_field));
       a.alt_loc = col(line, 17);
       a.residue = std::string(trim(cols(line, 18, 20)));
-      a.chain = col(line, 22);
+      a.chain = chain_col(line, 22);
       a.residue_seq = integer(cols(line, 23, 26), "the residue number");
       a.insertion = col(line, 27);
       a.x = num(cols(line, 31, 38), "x", 0.0, true);
@@ -502,7 +575,7 @@ molecule read_pdb(std::istream &in, const molecule_read_params &p, const std::st
       secondary_structure s;
       s.type = secondary_structure::kind::helix;
       s.id = std::string(trim(cols(line, 12, 14)));
-      s.chain = col(line, 20);
+      s.chain = chain_col(line, 20);
       s.start_seq = integer(cols(line, 22, 25), "HELIX's first residue");
       s.start_insertion = col(line, 26);
       s.end_seq = integer(cols(line, 34, 37), "HELIX's last residue");
@@ -514,7 +587,7 @@ molecule read_pdb(std::istream &in, const molecule_read_params &p, const std::st
       s.type = secondary_structure::kind::sheet;
       s.strand = integer(cols(line, 8, 10), "SHEET's strand");
       s.id = std::string(trim(cols(line, 12, 14)));
-      s.chain = col(line, 22);
+      s.chain = chain_col(line, 22);
       s.start_seq = integer(cols(line, 23, 26), "SHEET's first residue");
       s.start_insertion = col(line, 27);
       s.end_seq = integer(cols(line, 34, 37), "SHEET's last residue");
@@ -525,7 +598,7 @@ molecule read_pdb(std::istream &in, const molecule_read_params &p, const std::st
       secondary_structure s;
       s.type = secondary_structure::kind::turn;
       s.id = std::string(trim(cols(line, 12, 14)));
-      s.chain = col(line, 20);
+      s.chain = chain_col(line, 20);
       s.start_seq = integer(cols(line, 21, 24), "TURN's first residue");
       s.start_insertion = col(line, 25);
       s.end_seq = integer(cols(line, 32, 35), "TURN's last residue");
@@ -577,12 +650,8 @@ molecule read_pqr(std::istream &in, const molecule_read_params &p, const std::st
       a.serial = static_cast<int>(m.atoms.size()) + 1;
     a.name = t[2];
     a.residue = t[3];
-    if (k == 11) {
-      if (t[4].size() != 1)
-        throw molecule_file_error(where(name, n) + ": the chain '" + t[4] +
-                                  "' is not one character");
-      a.chain = t[4][0];
-    }
+    if (k == 11)
+      a.chain = t[4]; // whole: write_pqr writes an mmCIF chain's longer name so
     if (!residue_with_insertion(t[k - 6], a.residue_seq, a.insertion))
       throw molecule_file_error(where(name, n) + ": the residue number '" + t[k - 6] +
                                 "' is not a whole number");
@@ -608,12 +677,6 @@ molecule read_pqr(std::istream &in, const molecule_read_params &p, const std::st
 // ---- mmCIF ----
 
 namespace {
-
-// The characters a chain whose name is longer than one gets as its stand-in (molecule.h): the PDB's
-// 62 letters and digits, then the punctuation but quotes and backslash.
-constexpr std::string_view kStandIns =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
-    "!#$%&()*+,-./:;<=>?@[]^_{|}~";
 
 // A tag's category and item: "_atom_site.cartn_x" is "atom_site" and "cartn_x".
 std::pair<std::string, std::string> split_tag(const std::string &tag) {
@@ -735,7 +798,6 @@ public:
       _m.models = static_cast<int>(_models.size());
     }
     structures();
-    stand_ins();
   }
 
 private:
@@ -850,11 +912,7 @@ private:
     if (const std::string_view alt = text_of(r, c.alt); !alt.empty())
       a.alt_loc = alt.front();
     a.residue = std::string(either(r, c.auth_comp, c.label_comp));
-    const std::string_view chain = either(r, c.auth_asym, c.label_asym);
-    if (!chain.empty())
-      a.chain = chain.front();
-    if (chain.size() > 1)
-      a.chain_name = std::string(chain); // its stand-in comes after (stand_ins)
+    a.chain = std::string(either(r, c.auth_asym, c.label_asym));
     a.label_chain = std::string(text_of(r, c.label_asym));
     const int seq_column = text_of(r, c.auth_seq).empty() ? c.label_seq : c.auth_seq;
     a.residue_seq = whole(r, text_of(r, seq_column), seq_column, "the residue number");
@@ -898,12 +956,7 @@ private:
     }
     const auto ends = [&](const std::vector<cif_value> &r, const cif_table &t,
                           secondary_structure &s, const char *what) {
-      const std::string_view chain =
-          either(r, t.column("beg_auth_asym_id"), t.column("beg_label_asym_id"));
-      if (!chain.empty())
-        s.chain = chain.front();
-      if (chain.size() > 1)
-        s.chain_name = std::string(chain);
+      s.chain = std::string(either(r, t.column("beg_auth_asym_id"), t.column("beg_label_asym_id")));
       for (const bool first : {true, false}) {
         const std::string b = first ? "beg" : "end";
         const int auth = t.column(b + "_auth_seq_id"), label = t.column(b + "_label_seq_id");
@@ -955,38 +1008,6 @@ private:
     }
     for (secondary_structure &s : turns)
       _m.structures.push_back(std::move(s));
-  }
-
-  // Each chain whose name is longer than one character gets a character no other chain of the file
-  // uses, in the order they come (atoms, then the secondary structures'); past the last, they
-  // share.
-  void stand_ins() {
-    std::array<bool, 256> used{};
-    for (const atom &a : _m.atoms)
-      if (a.chain_name.empty())
-        used[static_cast<unsigned char>(a.chain)] = true;
-    for (const secondary_structure &s : _m.structures)
-      if (s.chain_name.empty())
-        used[static_cast<unsigned char>(s.chain)] = true;
-    std::map<std::string, char> given;
-    std::size_t next = 0;
-    const auto stand_in = [&](const std::string &name) {
-      const auto it = given.find(name);
-      if (it != given.end())
-        return it->second;
-      while (next < kStandIns.size() && used[static_cast<unsigned char>(kStandIns[next])])
-        ++next;
-      const char c =
-          next < kStandIns.size() ? kStandIns[next++] : kStandIns[given.size() % kStandIns.size()];
-      given.emplace(name, c);
-      return c;
-    };
-    for (atom &a : _m.atoms)
-      if (!a.chain_name.empty())
-        a.chain = stand_in(a.chain_name);
-    for (secondary_structure &s : _m.structures)
-      if (!s.chain_name.empty())
-        s.chain = stand_in(s.chain_name);
   }
 
   molecule &_m;
@@ -1169,6 +1190,7 @@ void write_molecule(app &ctx, const molecule &m, const std::string &filename) {
 }
 
 void write_pdb(std::ostream &out, const molecule &m) {
+  const pdb_chains chains(m); // before a line is written: it throws when the stand-ins run out
   char b[128];
   if (!m.id.empty()) {
     std::snprintf(b, sizeof b, "HEADER    %-40s%-9s   %-4.4s", "", "", m.id.c_str());
@@ -1196,25 +1218,26 @@ void write_pdb(std::ostream &out, const molecule &m) {
   for (const secondary_structure &s : m.structures) {
     const std::string r0 = residue_name_at(m, s.chain, s.start_seq, s.start_insertion);
     const std::string r1 = residue_name_at(m, s.chain, s.end_seq, s.end_insertion);
+    const char c = chains(s.chain);
     switch (s.type) {
     case secondary_structure::kind::helix:
       std::snprintf(b, sizeof b, "HELIX  %3d %3.3s %3.3s %c %4d%c %3.3s %c %4d%c%2d", ++helices,
-                    s.id.c_str(), r0.c_str(), s.chain, s.start_seq, s.start_insertion, r1.c_str(),
-                    s.chain, s.end_seq, s.end_insertion, s.helix_class);
+                    s.id.c_str(), r0.c_str(), c, s.start_seq, s.start_insertion, r1.c_str(), c,
+                    s.end_seq, s.end_insertion, s.helix_class);
       break;
     case secondary_structure::kind::sheet: {
       int strands = 0;
       for (const secondary_structure &t : m.structures)
         strands += t.type == secondary_structure::kind::sheet && t.id == s.id ? 1 : 0;
       std::snprintf(b, sizeof b, "SHEET  %3d %3.3s%2d %3.3s %c%4d%c %3.3s %c%4d%c%2d", s.strand,
-                    s.id.c_str(), strands, r0.c_str(), s.chain, s.start_seq, s.start_insertion,
-                    r1.c_str(), s.chain, s.end_seq, s.end_insertion, s.sense);
+                    s.id.c_str(), strands, r0.c_str(), c, s.start_seq, s.start_insertion,
+                    r1.c_str(), c, s.end_seq, s.end_insertion, s.sense);
       break;
     }
     case secondary_structure::kind::turn:
       std::snprintf(b, sizeof b, "TURN   %3d %3.3s %3.3s %c%4d%c %3.3s %c%4d%c", ++turns,
-                    s.id.c_str(), r0.c_str(), s.chain, s.start_seq, s.start_insertion, r1.c_str(),
-                    s.chain, s.end_seq, s.end_insertion);
+                    s.id.c_str(), r0.c_str(), c, s.start_seq, s.start_insertion, r1.c_str(), c,
+                    s.end_seq, s.end_insertion);
       break;
     }
     out << b << "\n";
@@ -1230,7 +1253,7 @@ void write_pdb(std::ostream &out, const molecule &m) {
       std::snprintf(b, sizeof b,
                     "%-6s%5d %4s%c%3.3s %c%4d%c   %8.3f%8.3f%8.3f%6.2f%6.2f          %2.2s",
                     a.hetero ? "HETATM" : "ATOM", a.serial, pdb_atom_name(a).c_str(), a.alt_loc,
-                    a.residue.c_str(), a.chain, a.residue_seq, a.insertion, a.x, a.y, a.z,
+                    a.residue.c_str(), chains(a.chain), a.residue_seq, a.insertion, a.x, a.y, a.z,
                     a.occupancy, a.b_factor, a.element.c_str());
       out << b << "\n";
     }
@@ -1255,7 +1278,7 @@ void write_pqr(std::ostream &out, const molecule &m) {
       std::string seq = std::to_string(a.residue_seq);
       if (a.insertion != ' ')
         seq += a.insertion;
-      const std::string chain = a.chain == ' ' ? std::string() : std::string(1, a.chain) + " ";
+      const std::string chain = a.chain.empty() ? std::string() : a.chain + " ";
       std::snprintf(b, sizeof b, "%-6s%5d %-4s %3s %s%5s    %.3f %.3f %.3f %.4f %.4f",
                     a.hetero ? "HETATM" : "ATOM", a.serial, name.c_str(), residue.c_str(),
                     chain.c_str(), seq.c_str(), a.x, a.y, a.z, a.charge, a.radius);

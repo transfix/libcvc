@@ -31,6 +31,7 @@
 #include <cvc/state/state.h>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace cvc {
@@ -93,7 +94,11 @@ std::string signature(const view_params &p) {
     s += cvc::param_detail::value_text(p.*(f.member));
     s += ';';
   });
-  s += "hidden=" + p.hidden_chains + ";mesh=" + (p.sphere_mesh ? "1" : "0");
+  s += "hidden=";
+  for (const std::string &c : p.hidden_chains) // each by its length: a name may hold any character
+    s += std::to_string(c.size()) + ':' + c + ',';
+  s += ";mesh=";
+  s += p.sphere_mesh ? "1" : "0";
   return s;
 }
 
@@ -104,7 +109,7 @@ struct live {
   std::string scope; // the document's: source.molecule is relative to it
   cvc::followed_key followed;
   std::shared_ptr<const molecule> mol;
-  std::string chain_ids;
+  std::vector<std::string> chain_ids; // the chains.<i> rows' chains, by whole name
   std::string status_said;
   bool said = false;
   // The build: the job running (and its task), what it was asked for, and what is drawn.
@@ -129,29 +134,41 @@ struct live {
     put(n.getState("source.status"), s);
   }
 
-  // A new molecule: its chains as a list, a visible key each (kept for a chain the last one had).
+  // A new molecule: its chains as a list, a visible key each (kept for a chain the last one had,
+  // by its whole name).
   void adopt(MoleculeNode &n, std::shared_ptr<const molecule> m) {
     mol = std::move(m);
     n.getState("molecule").data(boost::any(mol));
-    const std::string ids = cvc::mol::chain_ids(*mol);
+    const std::vector<std::string> ids = cvc::mol::chain_ids(*mol);
     cvc::state &chains = n.getState("chains");
+    std::unordered_map<std::string, std::size_t> was, place;
+    for (std::size_t i = 0; i < chain_ids.size(); ++i)
+      was.emplace(chain_ids[i], i);
     std::vector<std::string> visible(ids.size(), "1");
     for (std::size_t i = 0; i < ids.size(); ++i) {
-      const std::size_t old = chain_ids.find(ids[i]);
-      if (old != std::string::npos) {
-        const std::string v = n.getState("chains." + std::to_string(old) + ".visible").value();
+      place.emplace(ids[i], i);
+      const auto old = was.find(ids[i]);
+      if (old != was.end()) {
+        const std::string v =
+            n.getState("chains." + std::to_string(old->second) + ".visible").value();
         if (!v.empty())
           visible[i] = v;
       }
     }
     std::vector<std::size_t> atoms(ids.size(), 0);
-    for (const cvc::mol::atom &a : mol->atoms)
-      ++atoms[ids.find(a.chain)];
+    const std::string *run = nullptr; // a chain's atoms come in runs: a run is looked up once
+    std::size_t run_at = 0;
+    for (const cvc::mol::atom &a : mol->atoms) {
+      if (!run || *run != a.chain) {
+        run = &a.chain;
+        run_at = place.at(a.chain);
+      }
+      ++atoms[run_at];
+    }
     for (std::size_t i = 0; i < ids.size(); ++i) {
       const std::string at = "chains." + std::to_string(i);
-      put(n.getState(at + ".id"), ids[i] == ' ' ? std::string() : std::string(1, ids[i]));
-      put(n.getState(at + ".label"),
-          ids[i] == ' ' ? std::string("(none)") : std::string(1, ids[i]));
+      put(n.getState(at + ".id"), ids[i]);
+      put(n.getState(at + ".label"), ids[i].empty() ? std::string("(none)") : ids[i]);
       put(n.getState(at + ".visible"), visible[i]);
       put(n.getState(at + ".atoms"), std::to_string(atoms[i]));
       const cvc::mol::rgb8 c = cvc::mol::chain_color(i);

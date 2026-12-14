@@ -240,6 +240,7 @@ public:
   backend backend_used() const;  // what the LAST render actually ran on
 
   frame render();          // interruption-point + threadProgress aware
+  std::unique_ptr<render_pass> begin_render(const pass_options &opt = {});  // render(), stepped
   cvc::bounding_box scene_bounds() const;        // union of volume boxes ("metavolume")
 };
 ```
@@ -313,6 +314,67 @@ isosurface-only frame on the device.
 The gradient is the legacy quadratic-B-spline (de Boor) gradient over the
 4×4×4 neighborhood, with the per-ray cache carried in a stack
 `detail::spline_gradient_cache` (the state that used to force `vrCopyEnv`).
+
+### Stepped raycasts (`render_pass`)
+
+`begin_render()` is `render()` marched a few pixels at a time: a `cvc::volren::render_pass`, which
+is a `cvc::sliced_job` (`cvc/core/sliced_task.h`) whose unit of work is one pixel (its
+`supersample²` rays). A caller with one thread (single-threaded wasm) steps it between its own
+frames, or hands it to `cvc::schedule_sliced_job` like any other stepped algorithm; one with
+threads can stop it part-way, show it filling in, and report its progress.
+
+```cpp
+struct pass_options {
+  int preview = 1;  // march a raster this many times smaller per side first (1: none; [1, 64])
+};
+
+class render_pass : public cvc::sliced_job {
+  bool step(std::size_t budget);  // ~budget more pixels (0: to the end); true once done
+  bool step_until(std::chrono::steady_clock::time_point deadline);  // march to a deadline instead
+  void cancel();                  // thread-safe; the next step (or the running one) ends it
+  const char *phase() const;      // "preview", "raycast", then "done" / "cancelled" / "failed"
+  double progress() const;        // pixels marched of all (the preview's included), never falling
+  const frame &image() const;     // the frame so far
+  std::uint64_t revision() const; // bumped whenever image() changes
+  bool preview_shown() const;     // image() holds at least the preview
+  frame take();                   // the finished frame
+};
+```
+
+- **Byte-identical.** Finished, `image()` equals what `render()` returns for the same raycaster,
+  for every step budget, thread count and preview (`volren_pass_test` checks budgets 1, 7, 100,
+  1024, 5000 and 0 at one thread and the whole pool, with partial edge tiles). `render()` itself
+  is now `begin` + run to the end: the same setup and the same march, split at the line between
+  them.
+- **What a step does.** The pixels go in tile order, row-major within a tile, and a step may stop
+  anywhere. With threads (`threads != 1` where `cvc::threads_available()`) a step fans whole
+  tiles out to the pool, so it costs at least one tile; without, it marches single pixels and a
+  cancel lands within 16 of them.
+- **A deadline, not a budget.** A ray that misses the volumes costs almost nothing and one that
+  hits costs a hundred times more, so no pixel count is a fixed time: a budget sized by the last
+  step's rate overshoots as soon as the march reaches the volume (measured: one 4 ms slice ran
+  288 ms). `step_until(deadline)` checks the clock every 16 rays (between slabs of tiles on the
+  pool) and returns when it passes, after at least one ray (one slab). The cooperative node drives
+  its passes this way. `cvc::schedule_sliced_job` sizes `step()` budgets for units of about a
+  microsecond, so a pass it runs cooperatively over a dense volume overruns its slices; it is right
+  for a pass on a thread.
+- **Until it finishes** `image()` holds what has run, and the rest is clear (RGBA 0, depth +inf).
+  With a preview, the coarse raster runs first (one ray per pixel) and is laid into the frame
+  scaled up — colour bilinear (premultiplied, so it interpolates correctly), depth nearest (a depth
+  interpolated across a silhouette is one nothing has) — so the frame shows the whole picture
+  coarsely, a stand-in, before the full raster replaces it tile by tile. It costs about
+  `1 / preview²` of the full march.
+- **What it may not do.** The pass reads its raycaster's volumes, settings, camera and caches as
+  they stand: nothing may register, clear or reconfigure the raycaster (or begin another pass, or
+  `render()`) until the pass is done or let go of. `begin_render()` does everything `render()` does
+  before marching — the transfer functions, the shadow maps (a light pass is a whole `render()` of
+  its own) — and throws where `render()` would. Under a GPU backend the CUDA path renders the
+  whole frame in `begin_render()`, and the pass is done at once.
+- **Not sliced: the setup.** So `begin_render()` itself runs whole: cheap without shadows (the
+  transfer-function tables), but a light pass per casting light with them, at the shadow map's
+  resolution. The maps are cached across passes while the lights, volumes and transfer functions
+  hold still, so a camera that moves pays for them once; a changed light or transfer function pays
+  again, in one go. Slicing the light passes is future work.
 
 ## Anti-aliasing (`render_settings::supersample`)
 
@@ -1228,13 +1290,18 @@ node only has to compose its world matrix during traversal and hand it over.
 
 ## cvcGL node (`inc/cvc/gl/VolRenNode.h`)
 
-`VolRenNode` raycasts on a worker thread (one frame in flight, latest camera
-wins) and composites the frame into the VTK scene as a depth-mapped translucent
-quad. Its settings live in an embedded `cvc::volren::state_settings` at
-`<node state path>.volren`, which is the source of truth: `setRenderConfig()`
-writes the tree, the tree's handler refreshes the snapshot the next raycast
-captures, and a script, a UI and a replicated peer therefore all drive one
-object. The thin accessors are exactly read-modify-writes of that:
+`VolRenNode` raycasts as a `render_pass` (above) and composites the frame into
+the VTK scene as a depth-mapped translucent quad. Where there are threads the
+pass is marched on the node's worker thread (one frame in flight, latest camera
+wins); where there are none — single-threaded wasm, or
+`CVC_SLICED_THREADING=cooperative` in the environment when the node is made —
+`tick()` marches it for about `volren.slice_ms` (10 ms) of each frame, so a
+slow raycast never holds a frame up (`cvcgl_volren_stepped`). Its settings live
+in an embedded `cvc::volren::state_settings` at `<node state path>.volren`,
+which is the source of truth: `setRenderConfig()` writes the tree, the tree's
+handler refreshes the snapshot the next raycast captures, and a script, a UI and
+a replicated peer therefore all drive one object. The thin accessors are exactly
+read-modify-writes of that:
 
 | accessor | reaches | note |
 |---|---|---|
@@ -1252,8 +1319,31 @@ object. The thin accessors are exactly read-modify-writes of that:
 | `setRenderConfig(rs)` / `renderConfig()` | the whole `render_settings` | what every accessor above is a read-modify-write of |
 | `setResolutionScale(s)` / `resolutionScale()` | its own `volren.resolution_scale` key | clamped to `[MinResolutionScale, MaxResolutionScale]` = `[0.05, 2.0]` |
 | `setContinuous(b)`, `setBackend(b)`, `backendUsed()` | node / raycaster state | |
+| `setPreview(k)` / `preview()` | its own `volren.preview` key | 0 (default) automatic, 1 never, 2..32 always that factor; see below |
+| `setSliceMs(ms)` / `sliceMs()` | its own `volren.slice_ms` key | cooperative only: a frame's share of the raycast, `[1, 100]` ms, default 10 |
+| `cooperative()` | whether `tick()` marches the raycast | true without a worker thread |
 | `raycastWidth()` / `raycastHeight()` | the raster of the last **applied** frame | the honest ray count for a readout, not `viewport × scale` re-derived |
 | `invalidateVolumeData()` | deferred `invalidate_device_volumes()` | see below |
+
+**Preview, fill-in, and a camera that moves on.** A raycast expected to take longer than three
+times its target — about one slice cooperatively, 30 ms with a thread — marches a preview first,
+its factor picked from the measured cost per pixel of the last raycasts so the preview itself takes
+about that target (`volren.preview` overrides it). The preview shows as soon as it has run, and the
+full raster fills in over it: cooperatively after every slice, from the worker thread at most ten
+times a second (a copy of the frame so far, marshalled like a finished one). Once a pass's preview
+is showing, a camera (or transform, settings or clip planes) that moves on replaces the job waiting
+and stops the pass's fill-in, so a drag shows fresh previews rather than finishing pictures for
+cameras already left behind. A pass without a preview — a raycast cheap enough to need none — is
+never stopped and shows only when finished, exactly as before. Before anything is measured a
+cooperative node previews at 8 (a page with one thread is likely slow) and a threaded one not at
+all. The pictures so far are shown but not counted: `framesRendered()` and `viewStats().applied`
+count finished frames.
+
+**Progress.** The raycast publishes the job keys (`cvc/core/job_keys.h`) under
+`<node>.raycast`: `busy` while any renderer's raycast runs or waits, `progress` (0–100) and
+`phase` (`preview 12%`, `raycast 42%`) of the one running, `status` (`raycast 640x480` once it
+settles), `stats.work_ms`; `stoppable` stays 0, since a raycast simply starts again on the next
+change. A component binds a `progress:` widget to them as it does to any job's.
 
 **Views.** Another renderer that draws the scene from a camera of its own (an Ariadne
 `viewport`, a thumbnail) asks `viewProp(renderer)` for the node each time it draws: a quad of its

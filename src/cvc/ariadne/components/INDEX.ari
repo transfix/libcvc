@@ -133,6 +133,15 @@ catalog:
     for: "the same arms: coefficients, terms of U_nav, the books against it, one arm's plant ledger"
     args: { title: Ledger, id: nav_lab_ledger }   # defaults
     verbs: [arms.seek]
+  - component: nav_lab_events
+    file: nav_lab_events.ari
+    unit: nav_lab_events
+    nodes: []
+    binds: "<prefix>.{replay,arms.on,play}.*"   # cvc::nav::replay_view
+    for: "a replayed run log's events on a timeline, those showing now, and the pair column drawn as links"
+    args: { title: Timeline, id: nav_lab_events }   # defaults
+    note: "the host draws replay_view's frame links and zones on its map (docs/NAV_LAB.md)"
+    verbs: [arms.seek]
   - component: nav_lab_scrub
     file: nav_lab_scrub.ari
     unit: nav_lab_scrub

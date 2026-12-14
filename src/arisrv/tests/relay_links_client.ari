@@ -57,7 +57,7 @@ tests:
         (sleep 0.2)
         (set n (+ n 1))))
     (let ((m (chat-messages (state-get "calls.room"))))
-      (assert (> (length m) 0) m)
+      (assert (> (length m) 0) (chat-info (state-get "calls.room"))) ; a refusal says why
       (assert (= (get-attr (nth m (- (length m) 1)) "text") "hello from a relay: document") m))
   f_relay_close_closes_it: |
     (assert (relay-close (state-get "t.h")))

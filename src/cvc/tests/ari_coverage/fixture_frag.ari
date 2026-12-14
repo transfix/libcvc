@@ -1,0 +1,5 @@
+# A fragment the ACV-4 fixture load:s.
+meta: { min_libcvc: "0.0.0" }
+root:
+  - text: Fragment
+    visible_when: (= (state-get "ready") 1)

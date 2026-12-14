@@ -1510,6 +1510,55 @@ row, and a drag resizes one of them.
   Any other backend draws each header as a line of text (`Backend::table_header`'s default).
   (`ariadne_runtime_test` `AriadneTable.*`, `ariadne_ftxui_test` `*Table*`.)
 
+**Columns from state.** A table whose columns are known only at run time (a run collection's
+world parameters and metrics, a query's fields) takes them from state: `columns: {bind: <key>}`
+and `cells: {bind: <key>}`. The document names the keys; whatever fills them (a view class, a
+program, a data decoder) writes the columns and the cells, and the table follows them each frame.
+
+```yaml
+      - type: table
+        id: runs
+        rows: (state-get "runs.table.count")
+        columns: { bind: runs.table.columns }   # column j: runs.table.columns.<j>
+        cells: { bind: runs.table.cells }       # row i, column j: runs.table.cells.<i>.<j>
+        select: single
+        row_key: runs.table.keys.{i}
+        on_activate: (open-run (get-attr event "key"))
+```
+
+```text
+runs.table.columns.0.label = world      runs.table.cells.0.0 = 3f2a91
+runs.table.columns.0.width = 96         runs.table.cells.0.1 = 0.82
+runs.table.columns.1.label = success    runs.table.cells.1.0 = 77c0de
+runs.table.columns.1.sort  = success    runs.table.cells.1.1 = 0.64
+```
+
+- **The columns** are `<key>.0`, `<key>.1`, ... up to the first index that is not there. Each has
+  a `label`, a `width` (what a `col_widths` entry takes: px, `"N%"`, `auto`) and a `sort`, as a
+  column in the document has; a column with no `label` child is labelled with its own value, so
+  `(state-set "cols.0" "name")` makes a column. With no `<key>.0` the table draws nothing (the
+  collection is not read yet), and says nothing.
+- **The cells** are text: row `i`, column `j` is the text at `<key>.<i>.<j>`, as a `text: ""`
+  with that `bind:` draws it, and a cell with nothing there is empty. A cell that needs a widget
+  (a button, a colour) belongs in a table whose columns the document knows.
+- **Everything else is as it is.** `rows:`, the sort (`bind:`, `tree.<id>.sort`, and a click on a
+  header with a `sort` writing it), `select:`, `selection:`, `row_key:`, `on_select:`,
+  `on_activate:`, `context_menu:`, `fill:` and the widths at `tree.<id>.columns` work as they do
+  for a table the document spells out.
+- **When the columns change** (another count, a label, a width), the next frame draws the new
+  columns as a new grid: no backend applies the widths it kept for the old ones. The widths that
+  persist at `tree.<id>.columns` are kept with the labels they were drawn for, at
+  `tree.<id>.column_labels` (one a line); widths drawn for other labels are dropped, and the new
+  columns start at their own `width`. So a collection with other parameters never gets the last
+  one's widths, and the same collection opened again gets the widths the user gave it.
+- **Mixed** (`columns: {bind}` with a `cells:` list, or a `columns:` list with `cells: {bind}`)
+  is a load warning, and draws what it can: column `j` with the list's cell `j` (empty past the
+  list's end), or the document's columns with the cells from state.
+- **Inside a `repeat:`**, the outer `{i}` reaches both keys (`columns: {bind: views.{i}.cols}`).
+
+(`ariadne_runtime_test` `AriadneTableFromState.*`, `ariadne_ftxui_test`
+`ATableTakesItsColumnsAndCellsFromState`, `ariadne_loader_test` `TableFromState`.)
+
 **Selecting rows.** A table's rows select when it has a `select:`, and take a double-click and a
 menu of their own (the data browser's datasets, a process table's processes):
 
@@ -1877,6 +1926,12 @@ The same producer, three ways:
   | `(raster-key R)` | sends a key frame now |
   | `(raster-close R)` | closes it |
 
+- **In a sandboxed application's own process** (a shell's `processes: { own }`), the raster verbs
+  run there, and the shell shows the raster at the same token, where a texture finds it as before.
+  Its frames cross the pipe and the shell checks each one. Such a raster keeps nothing in state,
+  and its `mirror` is refused ("keeps no mirror"). (`docs/roadmap/ARIADNE_SHELL_SH17.md` 5.5,
+  SH17d-5.)
+
 **Across a relay.** A server document mirrors its raster into a namespace it publishes
 (`server: publish: [fog]`, §9.7). The relay sends the frames there to every client, and a client
 document that subscribes (`relay: { subscribe: [fog] }`, §9.8.3) names the mirror:
@@ -1972,6 +2027,15 @@ scene:
   ladder, and a dataset's meshes.
 - **Not yet:** metallic, roughness, normal and emissive textures; an image as the environment;
   the materials a glTF model carries.
+
+**Lights.** A scene's `lights:` (spec §9.7) are directional lights, spots and fills, or a rig. A
+directional light is a sun: `azimuth` and `elevation` in degrees, `pos` and `target` unused. Seen
+from above, the light sits toward (sin a, -cos a): azimuth 0 puts it toward -y, so it shines
+toward +y, 90 toward +x, and it grows counter-clockwise; elevation is above the horizon. A rig's
+`key: { azimuth }`, a cloud deck's `sun_az` and its `wind_az` (the way the wind blows) count the
+same way ([`SceneGraph.cpp`](../src/cvcGL/SceneGraph.cpp)'s `sunPosition`). A camera's `azimuth`
+and a vehicle's `heading` count from +x instead, so a light at azimuth a sits where an orbit
+camera at a - 90 does.
 
 **Volumes and shadows.** A volume node (`volume`, `volren`, `volslice`) casts nothing into the
 scene's shadow maps (`shadows:`): its picture is no surface the maps can hold. A `volren` node's
@@ -2667,6 +2731,9 @@ scene:
   share/cvc-scenes/shared, load: lazy } }` and, on each crate, `model: { data: crate, file:
   WoodenCrate.glb }` (cvcGL's `node_model_look`, `boxed_model_state`, `set_boxed_model`,
   [`vehicle_view.h`](../inc/cvc/gl/ariadne/vehicle_view.h)).
+- **A kinematic body** moves at its `velocity` and `angular_velocity` from the start: forces and
+  contacts never change them, and it pushes the dynamic bodies it meets. A document cannot pose
+  one yet; a pose entity's chassis (below) is a kinematic body the world poses.
 - **Placement.** Each body starts at its node's world pose, composed from the scene's transforms
   (a nested node's included).
 - **Stepping.** The world runs on `app.world_clock()`, driven as `clock: {}` would drive it, and
@@ -4026,22 +4093,23 @@ scene:
   (`style`, `color_by`, `atoms` (all, polymer or hetero), `hydrogens`, `water`, `atom_scale`,
   `bond_radius`, `bond_tolerance`, `helix_width`, `sheet_width`, `ribbon_thickness`,
   `coil_radius`, `subdivisions`, `sides`, `sphere_detail`, `b_range`; each with its table's
-  properties), `spheres`, `chains` (a list: `.id`, `.visible`, `.atoms`, `.color`), `info.*`
+  properties), `spheres`, `chains` (a list, a row a chain in file order: `.id` its whole name,
+  `.label`, `.visible`, `.atoms`, `.color`; hiding a row hides that chain alone), `info.*`
   (`atoms`, `drawn`, `bonds`, `residues`, `helices`, `sheets`, `id`, `title`, `spheres`, and
   `bounds`, a camera frame request) and the job keys. A change rebuilds the view as a sliced job;
   what was drawn stays until the new one is done. It publishes the molecule it draws at
   `<node>.molecule`, the very pointer.
 - **Picks.** A pick meets its spheres exactly and reports the atom beside the usual fields:
-  `atom`, `serial`, `name`, `element`, `residue`, `residue_seq`, `chain`, `model`, `b_factor`,
-  `hetero` and `structure`; a pick on its sticks or cartoon names the atom nearest the point
+  `atom`, `serial`, `name`, `element`, `residue`, `residue_seq`, `chain` (its whole name),
+  `model`, `b_factor`, `hetero` and `structure`; a pick on its sticks or cartoon names the atom nearest the point
   (`cvcgl_molecule_pick`).
 - **Programs** ([`molecule_intrinsics.h`](../inc/cvc/mol/molecule_intrinsics.h), installed by
   `register_cvcgl_extensions`): `(mol.info m)` a dict of what the molecule holds (`id`, `title`,
-  `atoms`, `models`, `chains`, `residues`, `helices`, `sheets`, `turns`, `hetero`, `bounds`);
-  `(mol.torsions m)` a dict a residue (`chain`, an mmCIF chain's whole name; `seq`, `insertion`,
-  `residue`, `kind`, and its angles in radians, nil where undefined); `(mol.blur m [params])` its density, a volume to
-  `data-put` (`function`: `electron_density`, `atom_hydrophobicity`, `residue_hydrophobicity` or
-  `charge`; `box`); `(mol.colored-blur m params)` the density with `red`, `green` and `blue`
+  `atoms`, `models`, `chains` (a list of their whole names), `residues`, `helices`, `sheets`,
+  `turns`, `hetero`, `bounds`); `(mol.torsions m)` a dict a residue (`chain`, its whole name;
+  `seq`, `insertion`, `residue`, `kind`, and its angles in radians, nil where undefined);
+  `(mol.blur m [params])` its density, a volume to `data-put` (`function`: `electron_density`,
+  `atom_hydrophobicity`, `residue_hydrophobicity` or `charge`; `box`); `(mol.colored-blur m params)` the density with `red`, `green` and `blue`
   volumes, each point the colour of the atom giving it the most (`color_by`: a colour scheme);
   `(mol.ses m [params])` the solvent-excluded surface's distance field, a volume whose isosurface
   at `probe_radius` is the SES (TexMol's SkinRegion2); `(mol.surface field [params])` a field's
@@ -5545,7 +5613,7 @@ for an archive or a directory, and otherwise one picked by the file's extension:
 | `point_classes` | `classes`: a `cvc::point_classes` from a `.vgr` (VolumeGridRover's point classes; the default for `.vgr`), its point count as the value |
 | `volume_grid_session` | `session`: a `cvc::volume_grid_session` from a session's JSON (`as:` names it: `.json` alone is `json`) |
 | `contours` | `contours`: a `cvc::contour_stack` from any contour format the app reads (the default for `.ser`, `.contour` and `.cvcc`), its polygon count as the value; a Reconstruct series' section files come from its archive or the page's preload |
-| `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read (TexMol's `.pts` too), with the readers' defaults; its atom count as the value. A `.cif` or `.mmcif` is PDBx/mmCIF, the only format of the PDB's largest entries: its first data block's `_atom_site` by the author's names and numbers, as a PDB file gives them, the helices and strands of `_struct_conf` and `_struct_sheet_range`, and an author chain longer than one character by its whole name (`chain_name`) beside a one-character stand-in. A file with no atoms fails the load |
+| `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read (TexMol's `.pts` too), with the readers' defaults; its atom count as the value. A `.cif` or `.mmcif` is PDBx/mmCIF, the only format of the PDB's largest entries: its first data block's `_atom_site` by the author's names and numbers, as a PDB file gives them, the helices and strands of `_struct_conf` and `_struct_sheet_range`, and an author chain by its whole name (`chain`), however long. A file with no atoms fails the load |
 | `f2d` | `f2d`: a `cvc::mol::f2d_molecule` ([`f2d_io.h`](../inc/cvc/mol/f2d_io.h)), F2Dock's input records and their kinds, from a `.f2d` (the default for it) or any format the app's F2D handlers read; its record count as the value. A file with no records fails the load |
 | `f2d_points` | `points`: a `cvc::mol::f2d_points` from TexMol's points file (SkinGenerator's `.xyz`; `as:` names it, since `.xyz` alone is `bytes`), its point count as the value |
 
@@ -5985,7 +6053,8 @@ draws, with `volren.continuous`), never while it is hidden, and no more often th
 view with `refresh_hz` raycasts at most that many times a second. Each view that shows the node
 costs a raycast of its own at its raster: a 360 x 270 view at the default scale of 0.5 casts
 180 x 135 rays each time, beside the main view's. The jobs share the node's raycaster and take turns
-on its worker thread, so views add latency rather than threads; on CUDA they share the device and
+on its worker thread (or, with no threads, in a slice of each frame), so views add latency rather
+than threads; on CUDA they share the device and
 the volume uploaded to it once, and a volume's shadow maps are built once for all of them. A view
 draws the scene without the volume until its first raycast lands. A restyled view's raycast takes
 the node's settings with its look applied to each volume's transfer function (the view's own
@@ -8050,7 +8119,7 @@ document imports one by its path there: `cvc://components/<collection>/<file>.ar
 |---|---|
 | `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function`, `volume_filters`, `hls_surface` |
 | `mesh/` | `mesh_tools`, `fe_controls`, `contour_tiler`, `tight_cocone` |
-| `mol/` | `molecule_view`, `surface` (arimol's windows; TexMol's later phases add theirs) |
+| `mol/` | `molecule_view`, `surface`, `rcsb` (arimol's windows; TexMol's later phases add theirs) |
 | `dev/` | `processes`, `py_console`, `state_inspector`, `exec_console` |
 | `params/` | a generated panel for each parameter table (*Parameter panels*, below) |
 
@@ -8087,6 +8156,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `stage_lighting`, `scene_controls`, `camera_controls` | a `rig:` light, `shadows:`, a viewer's camera (arg `viewer`) |
 | `display_toggles`, `sim_transport`, `raster_view` | `show.*` layer keys, `sim.*` + host verbs, a host-published image (arg `keys`, default `raster`) |
 | `nav_lab_stats`, `nav_lab_ledger` | several navigation policies side by side: their Stats and Ledger from a run log at a tick, written by cvc::nav's `publish_tables` / `publish_charts` (host verbs `arms.retarget`, `arms.seek`; [NAV_LAB.md](NAV_LAB.md)) |
+| `nav_lab_events` | a replayed run log's events on a timeline, those showing at the play head, and the pair column drawn as links between the agents, written by cvc::nav's `replay_view` (host verb `arms.seek`; the host draws the frame's links and zones; [NAV_LAB.md](NAV_LAB.md#replay)) |
 | `nav_lab_scrub`, `nav_lab_training`, `nav_lab_episode` (`nav_lab_scrub.ari`) | the checkpoint scrubber: checkpoint k beside step 0, the deployed metric, the training curve, the episode's time, written by `cvc::nav::scrub_view` (host verbs `scrub.prev`, `scrub.next`, `scrub.pick_step`) |
 | `volren_controls`, `volslice_controls` (`volume/`) | a `volren` / `volslice` node (arg `node`, default `bunny_volume`) |
 | `forest_controls`, `sea_controls`, `sky_controls` | a `forest_trees` / `wave_sea` / `cloud_sky` node (arg `keys`, below) |
@@ -8129,6 +8199,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `room_users`, `room_users_compact` | everyone in a room from `room-roster` (bridged users in rows of their own, with no media), with local cam / mic / volume and a message button (args `id`, `title`, `rows`, `chat`, `self`); call `(room-users-step ROWS ROOM CHAT)` from `on_tick` |
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
 | `http_cache` | the app's HTTP cache (§10.3): what it holds of its budget, its hits, misses, revalidations and evictions, the budget and the largest entry in MiB, how long a reply that says nothing stays fresh, on / off, and Clear (the bare action `http_cache.clear`). It binds app-root keys (`/sys.net.http_cache.*`), so it shows the same cache in any document; arigl puts it in every one (*Settings > Network cache...*) |
+| `rcsb` (`mol/`) | no node: the Protein Data Bank at the RCSB (rcsb.org). Type a PDB ID or words and Search: an ID is looked up, words are a full-text search of the archive, a page at a time (ID, title, method, resolution, atoms, year), from RCSB's Search API and its data service's GraphQL, both with `Access-Control-Allow-Origin: *`, so a browser page reaches them too. Open, or a double-click, opens the selected entry's mmCIF file (`<ID>.cif`, which every entry has: the largest have no `.pdb`): it writes `{job}.open.*` and `open.n`, and with arg `data` loads it into that dataset (`data-load`). Args `job` (default `rcsb`, its keys), `data` (default `""`, none), `title` and `id`; `{job}.urls.*` point it at another server. The host must allow `https://search.rcsb.org`, `https://data.rcsb.org` and `https://files.rcsb.org` (§10.3); with the network off the window says so. `mol_rcsb_test` runs it against a local stand-in for the three services |
 
 Each window component also takes `title` and `id` args, and every arg has a default, so a bare
 `include:` works. A document with two nodes of a kind includes the panel twice, each with its
@@ -8837,7 +8908,8 @@ Widgets and scene binds use the same rule, which is why a widget `bind:` and a s
 **Grid sizes (§11.4).** A grid the user can resize keeps its sizes under its id, the way a
 window keeps `tree.<id>.geometry`: a row split's pane heights in `tree.<id>.tracks`, a
 resizable table's column widths in `tree.<id>.columns`. A `type: table` (*Tables* in §5.3) is
-such a grid: its columns' widths persist the same way, under the table's id. A grid's id is its `id:`, else its
+such a grid: its columns' widths persist the same way, under the table's id (one whose columns are
+from state keeps their labels beside them, in `tree.<id>.column_labels`). A grid's id is its `id:`, else its
 `label:`, else one the walk makes from where the grid sits in the document (`~0_2_1`, the child
 index at each level), so two unnamed grids in one window never share a backend table or a key.
 That id moves when the document's structure above the grid changes, so give a grid whose sizes
@@ -11182,11 +11254,13 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
   source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
   A `data:` entry that names a generator refuses the mount (native code over its parameters); a
-  granted `(data-generate)` runs, as it does for a local document. A picture's or a video's fetched
-  bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's (`isom`, `mp41`,
-  ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one. A dataset or a scene
-  file off the list refuses the mount, named (a heightfield's DEM among them); a picture or a video
-  fails in its widget (arigl-web's player too), and the refusal is posted to the feed once.
+  granted `(data-generate)` runs, as it does for a local document: granting it trusts every
+  registered generator, the files its parameters name and the work they ask for. A picture's or
+  a video's fetched bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's
+  (`isom`, `mp41`, ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one.
+  A dataset or a scene file off the list refuses the mount, named (a heightfield's DEM among
+  them); a picture or a video fails in its widget (arigl-web's player too), and the refusal is
+  posted to the feed once.
 - **What it fetched**, not only its URI. A dataset's bytes that are an archive or a compressed
   file (a `.glb` holding a zip) are not unpacked, and each file is checked again by the name it
   arrived under (a redirect's) before a decoder picks its reader by it. A model is read as a

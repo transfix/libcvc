@@ -117,7 +117,6 @@
 #include <limits>
 #include <map>
 #include <optional>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1657,7 +1656,7 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
   std::size_t residues = 0, hetero = 0, helices = 0, sheets = 0, turns = 0;
   const cvc::mol::atom *last = nullptr;
   for (const cvc::mol::atom &a : m.atoms) {
-    if (!last || last->model != a.model || !cvc::mol::same_chain(*last, a) ||
+    if (!last || last->model != a.model || last->chain != a.chain ||
         last->residue_seq != a.residue_seq || last->insertion != a.insertion)
       ++residues;
     last = &a;
@@ -1668,14 +1667,10 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
     sheets += s.type == cvc::mol::secondary_structure::kind::sheet ? 1 : 0;
     turns += s.type == cvc::mol::secondary_structure::kind::turn ? 1 : 0;
   }
-  // Each chain once, in file order, by its whole name (mmCIF's can be longer than `chain`).
+  // Each chain once, in file order, by its whole name (mmCIF's can be longer than one character).
   std::string chains;
-  std::set<std::string> seen;
-  for (const cvc::mol::atom &a : m.atoms) {
-    const std::string c = cvc::mol::chain_label(a.chain, a.chain_name);
-    if (seen.insert(c).second)
-      chains += (chains.empty() ? "" : " ") + c;
-  }
+  for (const std::string &c : cvc::mol::chain_ids(m))
+    chains += (chains.empty() ? "" : " ") + cvc::mol::chain_label(c);
   const std::array<double, 6> b = m.bounds();
   std::cout << "entry:      " << (m.id.empty() ? "-" : m.id) << "\n";
   if (!m.title.empty())
@@ -1696,7 +1691,7 @@ static int cmd_mol_info(cvc::app &app, int argc, char **argv) {
       const char *kind = r.type == cvc::mol::residue_torsions::kind::amino_acid   ? "amino_acid"
                          : r.type == cvc::mol::residue_torsions::kind::nucleotide ? "nucleotide"
                                                                                   : "other";
-      std::cout << cvc::mol::chain_label(r.chain, r.chain_name) << " " << r.residue_seq
+      std::cout << cvc::mol::chain_label(r.chain) << " " << r.residue_seq
                 << (r.insertion == ' ' ? std::string() : std::string(1, r.insertion)) << " "
                 << (r.residue.empty() ? "-" : r.residue) << " " << kind << " ";
       if (r.type == cvc::mol::residue_torsions::kind::nucleotide)
@@ -4613,6 +4608,21 @@ static void print_run_log(const cvc::nav::run_log &log, std::ostream &out) {
     out << "  arm " << a.slot << " " << a.name << ": "
         << (a.uri.empty() ? std::string("the built-in policy") : a.uri)
         << (a.sha256.empty() ? std::string() : " (sha256 " + a.sha256.substr(0, 16) + ")") << "\n";
+  if (!log.pair_columns().empty()) {
+    long with = 0;
+    for (long k = 0; k < log.ticks(); ++k)
+      with += log.has_pair(k);
+    out << "  pair columns:";
+    for (const std::string &c : log.pair_columns())
+      out << " " << c;
+    out << " (" << with << " of " << log.ticks() << " ticks)\n";
+  }
+  if (!log.events().empty()) {
+    out << "  events: " << log.events().size() << ",";
+    for (const std::string &k : log.event_kinds())
+      out << " " << k;
+    out << "\n";
+  }
   const std::vector<cvc::nav::panel_table> t = cvc::nav::arms_tables(log, log.ticks() - 1, 0);
   const cvc::nav::panel_table &stats = t.front();
   out << "  Stats, the last leg:\n   ";
