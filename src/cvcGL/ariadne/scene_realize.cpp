@@ -1717,6 +1717,40 @@ cvc::volume sdf_volume_from_mesh(cvc::app &app, const std::string &mesh_uri, int
 #endif
 }
 
+namespace {
+
+// SH17d-6e the mesh a generator's params name, for a request of an application in a process of
+// its own (DataSpec::process): resolved here as a scene node's file is (resolve_node_file, against
+// the document's directory) and parsed in that process (read_scene_source_mesh), a molecule's
+// surface made there with `molecule`'s params (read_scene_source_molecule). What the generator
+// does with it after, simplifying, fitting, its SDF, is done here. Its errors are the generator's.
+cvc::geometry generator_mesh_in_process(cvc::ariadne::DataDecode &d, const std::string &generator,
+                                        const std::string &mesh,
+                                        const molecule_surface_spec *molecule) {
+  const std::string at = "generate: " + generator + ": ";
+  const cvc::ariadne::ResolvedFile f =
+      cvc::ariadne::resolve_node_file(d.app, mesh, d.spec.base, !d.spec.sandbox.empty());
+  if (!f.ok)
+    throw std::runtime_error(at + "mesh " + f.error);
+  cvc::ariadne::SceneSourceOrigin o;
+  o.node = d.node; // its store node, "data.<key>"
+  o.process = d.spec.process;
+  try {
+    if (!molecule)
+      return cvc::ariadne::read_scene_source_mesh(d.app, o, "mesh", mesh, f);
+    cvc::ariadne::MoleculeSurfaceParams p;
+    p.blobbiness = molecule->blobbiness;
+    p.resolution = molecule->resolution;
+    p.isovalue = molecule->isovalue;
+    p.hydrogens = molecule->hydrogens;
+    return cvc::ariadne::read_scene_source_molecule(d.app, o, "mesh", mesh, f, p);
+  } catch (const std::exception &e) {
+    throw std::runtime_error(at + e.what());
+  }
+}
+
+} // namespace
+
 void register_sdf_data_generator(cvc::app &app) {
   cvc::ariadne::register_data_generator(app, "sdf", [](cvc::ariadne::DataDecode &d) {
     namespace pt = boost::property_tree;
@@ -1728,7 +1762,8 @@ void register_sdf_data_generator(cvc::app &app) {
       throw std::runtime_error(std::string("generate: sdf: params are not a JSON object: ") +
                                e.what());
     }
-    std::string mesh = j.get<std::string>("mesh", "");
+    const std::string given = j.get<std::string>("mesh", "");
+    std::string mesh = given;
     if (mesh.empty())
       throw std::runtime_error("generate: sdf: params need a mesh (a mesh URI or a file)");
     if (!d.spec.base.empty() && d.spec.base.find("://") == std::string::npos) {
@@ -1755,10 +1790,18 @@ void register_sdf_data_generator(cvc::app &app) {
     const bool flip = fit && (fit->get<std::string>("flip", "false") == "true" ||
                               fit->get<std::string>("flip", "0") == "1");
     const float height = fit ? fit->get<float>("height", 1.0f) : 1.0f;
-    auto vol = std::make_shared<const cvc::volume>(sdf_volume_from_mesh(
-        d.app, mesh, dim, static_cast<bool>(fit), fit_up, flip, height, algorithm));
+    std::shared_ptr<const cvc::volume> vol;
+    if (!d.spec.process.empty()) { // SH17d-6e parsed in its process, its SDF made here
+      cvc::geometry m = generator_mesh_in_process(d, "sdf", given, nullptr);
+      if (fit)
+        m = fit_to_ground(m, fit_up, flip, height);
+      vol = std::make_shared<const cvc::volume>(sdf_volume_of_mesh(d.app, m, dim, algorithm));
+    } else {
+      vol = std::make_shared<const cvc::volume>(sdf_volume_from_mesh(
+          d.app, mesh, dim, static_cast<bool>(fit), fit_up, flip, height, algorithm));
+    }
     d.out("volume").value(std::string("volume"));
-    d.out("volume").data(boost::any(std::shared_ptr<const cvc::volume>(std::move(vol))));
+    d.out("volume").data(boost::any(std::move(vol)));
     return std::vector<cvc::archive::file>(); // its output written: no files to decode
   });
 }
@@ -1774,7 +1817,8 @@ void register_mesh_data_generator(cvc::app &app) {
       throw std::runtime_error(std::string("generate: mesh: params are not a JSON object: ") +
                                e.what());
     }
-    std::string mesh = j.get<std::string>("mesh", "");
+    const std::string given = j.get<std::string>("mesh", "");
+    std::string mesh = given;
     if (mesh.empty())
       throw std::runtime_error("generate: mesh: params need a mesh (a mesh URI or a file)");
     if (!d.spec.base.empty() && d.spec.base.find("://") == std::string::npos) {
@@ -1798,7 +1842,11 @@ void register_mesh_data_generator(cvc::app &app) {
                      j.get<std::string>("hydrogens", "0") == "1";
       if (!(ms.resolution > 0.0))
         throw std::runtime_error("generate: mesh: resolution must be positive");
-      g = molecule_mesh(d.app, mesh, ms);
+      // SH17d-6e made in its process when the request has one
+      g = d.spec.process.empty() ? molecule_mesh(d.app, mesh, ms)
+                                 : generator_mesh_in_process(d, "mesh", given, &ms);
+    } else if (!d.spec.process.empty()) { // SH17d-6e parsed in its process
+      g = generator_mesh_in_process(d, "mesh", given, nullptr);
     } else {
       g = cvc::read_geometry(d.app, mesh);
     }
