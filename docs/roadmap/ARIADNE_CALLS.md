@@ -438,9 +438,13 @@ Each member has, for each call:
   - Within an epoch it takes only a kid newer than any it has taken, or one it took before that
     hasn't gone yet. That one comes back with its old windows and its deadline, so what was
     sealed under it doesn't open again. A wrap of a key that has gone brings nothing back.
+  - A key that has gone has its record erased. The epoch keeps only the newest kid it has taken, and
+    that is enough for the rule above. So a member that rekeys at will costs the others only the
+    keys still in their time.
   - A hello whose ephemeral key the sender has already replaced is refused, so an old epoch's keys
     and frames don't come back either.
-  - A replay window is added only for a frame that authenticates.
+  - A replay window is added only for a frame that authenticates, and for at most 16 streams a key.
+    A frame on a 17th stream counts as failed.
 
 ### 4.4 The frame
 
@@ -528,7 +532,8 @@ settled it:
   present with the hello it had, since it holds none of the keys made while it was away.
 - **Replay windows are per stream.** The 64-frame window is kept per (key, `stream_id`), since
   `stream_id` is in the associated data, in the key's record. A frame that doesn't authenticate
-  adds none, so a relay inventing streams costs nothing. A record that has gone keeps no windows.
+  adds none, so a relay inventing streams costs nothing. A key keeps windows for 16 streams at
+  most, since its sender picks the stream ids. A key that has gone is erased with its windows.
 - **A member that doesn't verify is checked again at most once a second,** or when what it shows
   changes, so a bad token doesn't cost a check every frame.
 - **Only a call's link takes a call's token.** A `cvc-call.` token given any other way is refused:
@@ -555,6 +560,10 @@ It doesn't see audio, video or keys. What it can still do, as in SFrame:
   misbehaving relay until its token's `exp` is a day past, since members see no revocations.
 - **Show a newcomer's refusal in a long call.** A call longer than 24 h has a newcomer refuse a
   long-present member's token.
+- **Cut off a sender's media to a member until its next rekey.** The relay can deliver a sender's
+  new wrap, the one made after a leave, before the leave itself. Then the leave's deadline expires
+  that new key, and the member gets `nokey` for the sender until the sender rekeys again. A relay can
+  deny service anyway; this is one more way.
 
 Real revocation, and TX.WTF checking that an app holds the device key it asks a token for, are
 later work.

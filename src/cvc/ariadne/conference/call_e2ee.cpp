@@ -44,6 +44,7 @@ constexpr double kLeftGraceS = 2.0;   // a member that left is opened this long 
 constexpr double kRecheckS = 1.0;     // a member that did not verify is checked again this often
 constexpr double kShowS = 1.0;        // the counters and members are shown this often
 constexpr std::size_t kKeysMax = 8;   // a peer's keys held at most (the newest, and the last used)
+constexpr std::size_t kStreamsMax = 16; // the streams a key's replay windows are kept for, at most
 constexpr unsigned char kHelloVersion = 1;
 
 std::string join(const std::string &base, std::initializer_list<std::string> segs) {
@@ -120,16 +121,20 @@ struct call_e2ee::impl {
   };
   // What a peer has sent under, for the whole call: a peer's entry may go and be shown again, and
   // nothing it sent before may open again in a fresh window, or outlive its time. Per ephemeral key
-  // (an epoch), per kid: its replay windows, one per stream (it is in the AD), when it goes, and
-  // whether it has (then it is never taken again). Holds no secret.
+  // (an epoch), per kid not yet gone: its replay windows, one per stream (it is in the AD), at most
+  // kStreamsMax, and when it goes. A kid that has gone is erased; the epoch's newest kid taken
+  // keeps it from being taken again. Holds no secret.
   struct kid_record {
     std::map<std::string, call_replay_window> windows;
     double deadline = -1.0; // -1: none yet
-    bool retired = false;
+  };
+  struct epoch {
+    std::map<std::uint32_t, kid_record> kids; // the kids taken that have not gone
+    std::int64_t newest = -1;                 // the newest kid taken: none older is taken anew
   };
   struct history {
-    std::string current_eph; // its newest epoch: an earlier one is never taken back
-    std::map<std::string, std::map<std::uint32_t, kid_record>> by_eph; // an earlier's left empty
+    std::string current_eph;             // its newest epoch: an earlier one is never taken back
+    std::map<std::string, epoch> by_eph; // an earlier one's left empty
   };
   struct peer {
     bool present = false, verified = false;
@@ -184,8 +189,8 @@ struct call_e2ee::impl {
     return k;
   }
 
-  // PID's records in its current epoch. Under mu.
-  std::map<std::uint32_t, kid_record> &records(const std::string &pid) {
+  // PID's current epoch. Under mu.
+  epoch &epoch_of(const std::string &pid) {
     history &h = histories[pid];
     return h.by_eph[h.current_eph];
   }
@@ -193,11 +198,6 @@ struct call_e2ee::impl {
   static void due(kid_record &r, double t) {
     if (r.deadline < 0.0 || t < r.deadline)
       r.deadline = t;
-  }
-  // R goes for good: never taken again, and its windows are not needed. Under mu.
-  static void retire(kid_record &r) {
-    r.retired = true;
-    r.windows.clear();
   }
   // P holds none of its keys (their records stay), and its wrap is read again. Under mu.
   static void drop(peer &p) {
@@ -270,15 +270,17 @@ struct call_e2ee::impl {
   // from kOldKeyUsedS ago; a leave kOldKeyTakenS ago); a peer's keys never exceed kKeysMax, the one
   // that last opened a frame kept. Under mu.
   void expire(const std::string &pid, peer &p) {
-    if (p.keys.empty())
+    const auto h = histories.find(pid);
+    if (h == histories.end())
       return;
-    auto &recs = records(pid);
-    for (auto &[kid, r] : recs)
-      if (!r.retired && r.deadline >= 0.0 && now >= r.deadline)
-        retire(r);
+    auto &recs = h->second.by_eph[h->second.current_eph].kids;
+    for (auto r = recs.begin(); r != recs.end();) // gone: erased (the epoch's newest stays)
+      if (r->second.deadline >= 0.0 && now >= r->second.deadline)
+        r = recs.erase(r);
+      else
+        ++r;
     for (std::size_t i = 0; i < p.keys.size();) {
-      const auto r = recs.find(p.keys[i].kid);
-      if (r == recs.end() || r->second.retired) {
+      if (!recs.count(p.keys[i].kid)) {
         if (static_cast<std::int64_t>(p.keys[i].kid) == p.last_used)
           p.last_used = -1;
         p.keys.erase(p.keys.begin() + static_cast<std::ptrdiff_t>(i));
@@ -290,7 +292,7 @@ struct call_e2ee::impl {
       auto victim = p.keys.begin();
       if (static_cast<std::int64_t>(victim->kid) == p.last_used)
         ++victim;
-      retire(recs[victim->kid]);
+      recs.erase(victim->kid);
       p.keys.erase(victim);
     }
   }
@@ -459,7 +461,7 @@ void call_e2ee::step(double now_s) {
           impl::history &h = m.histories[pid];
           if (eph != h.current_eph) { // a new epoch: its next connection, or its first
             if (!h.current_eph.empty())
-              h.by_eph[h.current_eph].clear(); // it never comes back (verify refuses it)
+              h.by_eph[h.current_eph] = impl::epoch(); // it never comes back (verify refuses it)
             h.current_eph = eph;
             h.by_eph[eph];
             impl::drop(p);
@@ -501,7 +503,7 @@ void call_e2ee::step(double now_s) {
   const bool left = !leavers.empty();
   for (auto &[pid, h] : m.histories)
     if (leavers.size() > 1 || (left && !leavers.count(pid)))
-      for (auto &[kid, r] : h.by_eph[h.current_eph])
+      for (auto &[kid, r] : h.by_eph[h.current_eph].kids)
         impl::due(r, now_s + kOldKeyTakenS);
 
   // Rekey: the first key at once; after a leave, a new one at once; after a join, a new one once
@@ -547,21 +549,21 @@ void call_e2ee::step(double now_s) {
         // Only a kid newer than any taken in this epoch, or one taken before that has not gone and
         // is not held now (it comes back with its windows and its deadline): an older wrap shown
         // again (by the relay) brings back no key, nor a fresh window for what it sealed.
-        auto &recs = m.records(pid);
-        const std::int64_t newest =
-            recs.empty() ? -1 : static_cast<std::int64_t>(recs.rbegin()->first);
+        impl::epoch &e = m.epoch_of(pid);
+        auto &recs = e.kids;
         bool held = false;
         for (const impl::receiving &k : p.keys)
           held = held || k.kid == kid;
         const auto rec = recs.find(kid);
-        const bool take = rec == recs.end()
-                              ? static_cast<std::int64_t>(kid) > newest
-                              : !held && !rec->second.retired &&
-                                    (rec->second.deadline < 0.0 || now_s < rec->second.deadline);
+        const bool take = rec == recs.end() ? static_cast<std::int64_t>(kid) > e.newest
+                                            : !held && (rec->second.deadline < 0.0 ||
+                                                        now_s < rec->second.deadline);
         if (take) {
-          if (rec == recs.end()) // a newer key: the older ones go in kOldKeyTakenS
+          if (rec == recs.end()) { // a newer key: the older ones go in kOldKeyTakenS
             for (auto &[older, o] : recs)
               impl::due(o, now_s + kOldKeyTakenS);
+            e.newest = kid;
+          }
           recs[kid];
           impl::receiving r;
           r.kid = kid;
@@ -616,10 +618,15 @@ bool call_e2ee::open(cvc::media_frame &f) {
     ++p.nokey;
     return false;
   }
-  // Its windows are its record's; a window is added only for a frame that authenticates.
-  auto &recs = m.records(f.origin_node_id);
+  // Its windows are its record's; a window is added only for a frame that authenticates, and only
+  // for kStreamsMax streams a key (the sender chooses its stream ids).
+  auto &recs = m.epoch_of(f.origin_node_id).kids;
   auto &windows = recs[r->kid].windows; // (held, so its record is there)
   const auto w = windows.find(f.stream_id);
+  if (w == windows.end() && windows.size() >= kStreamsMax) {
+    ++p.failed;
+    return false;
+  }
   call_replay_window window = w == windows.end() ? call_replay_window() : w->second;
   if (!window.fresh(ctr) || !call_frame_open(r->fk, m.opt.call, f)) {
     ++p.failed;
@@ -657,9 +664,18 @@ std::size_t call_e2ee::windows_for_test() const {
   std::lock_guard<std::mutex> lk(_impl->mu);
   std::size_t n = 0;
   for (const auto &[pid, h] : _impl->histories)
-    for (const auto &[eph, kids] : h.by_eph)
-      for (const auto &[kid, r] : kids)
+    for (const auto &[eph, e] : h.by_eph)
+      for (const auto &[kid, r] : e.kids)
         n += r.windows.size();
+  return n;
+}
+
+std::size_t call_e2ee::records_for_test() const {
+  std::lock_guard<std::mutex> lk(_impl->mu);
+  std::size_t n = 0;
+  for (const auto &[pid, h] : _impl->histories)
+    for (const auto &[eph, e] : h.by_eph)
+      n += e.kids.size();
   return n;
 }
 

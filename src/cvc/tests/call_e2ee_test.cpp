@@ -561,6 +561,58 @@ TEST(CallE2ee, AFrameThatDoesNotOpenAddsNoWindow) {
   EXPECT_EQ(b.e2ee->windows_for_test(), before + 1) << "one for a stream that opened";
 }
 
+// L1: a key keeps replay windows for 16 streams at most, since its sender picks the stream ids; a
+// frame on a 17th counts as failed.
+TEST(CallE2ee, AKeyKeepsWindowsForSixteenStreamsAtMost) {
+  REQUIRE_E2EE();
+  call_room r;
+  member &a = r.admit("alice_1", 'a');
+  member &b = r.admit("bob_2", 'b');
+  r.step(30);
+  for (int i = 0; i < 20; ++i) {
+    cvc::media_frame f = mic_frame("alice_1", i);
+    f.stream_id = "s" + std::to_string(i);
+    ASSERT_TRUE(a.e2ee->seal(f));
+    EXPECT_EQ(b.e2ee->open(f), i < 16) << "stream " << i;
+  }
+  EXPECT_EQ(b.e2ee->windows_for_test(), 16u);
+  cvc::media_frame again = mic_frame("alice_1", 100);
+  again.stream_id = "s3";
+  ASSERT_TRUE(a.e2ee->seal(again));
+  EXPECT_TRUE(b.e2ee->open(again)) << "a stream it keeps still opens";
+  r.step(25); // the counters are shown each second
+  EXPECT_EQ(r.get("doc.relays.bob_2.media.alice_1.e2ee.failed"), "4");
+}
+
+// L1: a member that rekeys at will costs the others only its keys still in their time: a key that
+// has gone is erased, and the epoch's newest kid still refuses an old wrap shown again.
+TEST(CallE2ee, AMemberThatRekeysAtWillCostsOnlyItsKeysInTime) {
+  REQUIRE_E2EE();
+  call_room r;
+  member &a = r.admit("alice_1", 'a');
+  member &b = r.admit("bob_2", 'b');
+  r.step(30);
+  const std::string first_wrap = r.get(r.at("alice_1", "call.keys.bob_2"));
+  for (int i = 0; i < 40; ++i) { // a new key each step, for 2 s
+    a.e2ee->set_counter_for_test(UINT64_MAX);
+    cvc::media_frame spent = mic_frame("alice_1", i);
+    EXPECT_FALSE(a.e2ee->seal(spent));
+    r.step(1);
+    EXPECT_LE(b.e2ee->records_for_test(), 8u) << "step " << i;
+  }
+  const std::string newest = r.get(r.at("bob_2", "call.acks.alice_1"));
+  EXPECT_EQ(newest, std::to_string(a.e2ee->sending_kid())) << "Bob holds her newest";
+  r.step(80); // 4 s: every older key's time is up
+  EXPECT_EQ(b.e2ee->records_for_test(), 1u) << "only her newest is kept";
+  r.set(r.at("alice_1", "call.keys.bob_2"), first_wrap);
+  b.e2ee->step(r.now += 0.05);
+  EXPECT_EQ(r.get(r.at("bob_2", "call.acks.alice_1")), newest)
+      << "her first key is not taken again";
+  cvc::media_frame f = mic_frame("alice_1", 100);
+  ASSERT_TRUE(a.e2ee->seal(f));
+  EXPECT_TRUE(b.e2ee->open(f)) << "and her live media still opens";
+}
+
 // S5: a second join while a sender waits on its first does not take away the key it is still
 // using, and does not put off its switch.
 TEST(CallE2ee, TwoJoinsInASecondKeepTheKeyInUse) {
