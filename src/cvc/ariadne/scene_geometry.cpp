@@ -12,10 +12,13 @@
 // a headless host builds the same bodies a window draws.
 
 #include <algorithm>
+#include <boost/property_tree/json_parser.hpp>
+#include <boost/property_tree/ptree.hpp>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cvc/ariadne/sandbox.h> // sandbox_builtin_mesh: a built-in mesh is made here
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_geometry.h>
@@ -26,6 +29,9 @@
 #include <cvc/image/image.h>
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h>
+#include <cvc/mol/blur.h>
+#include <cvc/mol/molecule.h>
+#include <cvc/utility/algorithm.h> // cvc::iso: a molecule's surface
 #include <cvc/volume/volume.h>
 #include <cvc/world/generated_world.h> // source.heightfield.generator: a cvc::world terrain
 #include <exception>
@@ -35,6 +41,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 
 namespace cvc {
@@ -63,29 +70,45 @@ std::shared_ptr<const std::string> file_bytes(const std::string &path) {
   return std::make_shared<const std::string>(std::move(bytes));
 }
 
-// Node n's file `f`, which its `key` names (`uri` as written), decoded `as` in its process.
-SceneSourceDecoded decode_in_process(cvc::app &app, const SceneNode &n, const std::string &key,
-                                     const std::string &as, const std::string &uri,
-                                     const ResolvedFile &f) {
+// Origin o's file `f`, which its `key` names (`uri` as written), decoded `as` in its process
+// (molecule_surface's `params`, as JSON).
+SceneSourceDecoded decode_in_process(cvc::app &app, const SceneSourceOrigin &o,
+                                     const std::string &key, const std::string &as,
+                                     const std::string &uri, const ResolvedFile &f,
+                                     const std::string &params = std::string()) {
   SceneSourceRoute route;
   {
     scene_source_routes &r = app.slot<scene_source_routes>();
     std::lock_guard<std::mutex> l(r.m);
-    const auto it = r.routes.find(n.process);
+    const auto it = r.routes.find(o.process);
     if (it != r.routes.end())
       route = it->second;
   }
   if (!route)
     throw std::runtime_error("its sandbox process is not running");
   SceneSourceAsk ask;
-  ask.node = n.id;
+  ask.node = o.node;
   ask.key = key;
   ask.as = as;
   ask.uri = uri;
   ask.name = std::filesystem::path(f.path).filename().string();
   ask.bytes = file_bytes(f.path);
-  ask.sandbox = n.sandbox ? n.sandbox->principal : std::string();
+  ask.sandbox = o.sandbox ? o.sandbox->principal : std::string();
+  ask.params = params;
   return route(app, ask);
+}
+
+std::string lower_ext(const std::string &name) {
+  std::string ext = std::filesystem::path(name).extension().string();
+  for (char &c : ext)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return ext;
+}
+
+std::string number_text(double x) {
+  char b[32];
+  std::snprintf(b, sizeof b, "%.17g", x);
+  return b;
 }
 
 // §13.4: resolve a node's source: URI to a local path a reader (read_geometry / cvc::volume) can
@@ -543,32 +566,170 @@ void stamp_scene_process(Scene &scene, const std::string &scope) {
   }
 }
 
-cvc::geometry read_scene_source_mesh(cvc::app &app, const SceneNode &n, const std::string &key,
-                                     const std::string &uri, const ResolvedFile &f) {
+SceneSourceOrigin scene_source_origin(const SceneNode &n) {
+  SceneSourceOrigin o;
+  o.node = n.id;
+  o.process = n.process;
+  o.sandbox = n.sandbox;
+  return o;
+}
+
+cvc::geometry read_scene_source_mesh(cvc::app &app, const SceneSourceOrigin &o,
+                                     const std::string &key, const std::string &uri,
+                                     const ResolvedFile &f) {
   // A built-in mesh (stanford.bunny) is made, not read: it has no file, and nothing to parse.
-  if (n.process.empty() || sandbox_builtin_mesh(uri))
-    return read_scene_mesh_file(app, f.path, n.sandbox != nullptr);
-  const SceneSourceDecoded d = decode_in_process(app, n, key, "mesh", uri, f);
+  if (o.process.empty() || sandbox_builtin_mesh(uri))
+    return read_scene_mesh_file(app, f.path, o.sandbox != nullptr);
+  const SceneSourceDecoded d = decode_in_process(app, o, key, "mesh", uri, f);
   if (!d.mesh)
     throw std::runtime_error("its sandbox process sent no mesh");
   return *d.mesh;
 }
 
-cvc::volume read_scene_source_volume(cvc::app &app, const SceneNode &n, const std::string &key,
+cvc::geometry read_scene_source_mesh(cvc::app &app, const SceneNode &n, const std::string &key,
                                      const std::string &uri, const ResolvedFile &f) {
-  if (n.process.empty())
+  return read_scene_source_mesh(app, scene_source_origin(n), key, uri, f);
+}
+
+cvc::volume read_scene_source_volume(cvc::app &app, const SceneSourceOrigin &o,
+                                     const std::string &key, const std::string &uri,
+                                     const ResolvedFile &f) {
+  if (o.process.empty())
     return cvc::volume(app, f.path); // reads on construct; throws on a bad file
-  const SceneSourceDecoded d = decode_in_process(app, n, key, "volume", uri, f);
+  const SceneSourceDecoded d = decode_in_process(app, o, key, "volume", uri, f);
   if (!d.volume)
     throw std::runtime_error("its sandbox process sent no volume");
   return *d.volume;
+}
+
+cvc::volume read_scene_source_volume(cvc::app &app, const SceneNode &n, const std::string &key,
+                                     const std::string &uri, const ResolvedFile &f) {
+  return read_scene_source_volume(app, scene_source_origin(n), key, uri, f);
+}
+
+std::string molecule_surface_params_json(const MoleculeSurfaceParams &p) {
+  return "{\"blobbiness\": " + number_text(p.blobbiness) +
+         ", \"resolution\": " + number_text(p.resolution) +
+         ", \"isovalue\": " + number_text(p.isovalue) +
+         ", \"hydrogens\": " + (p.hydrogens ? "true" : "false") + "}";
+}
+
+MoleculeSurfaceParams molecule_surface_params_from_json(const std::string &json) {
+  namespace pt = boost::property_tree;
+  pt::ptree j;
+  try {
+    std::istringstream in(json.empty() ? std::string("{}") : json);
+    pt::read_json(in, j);
+  } catch (const std::exception &e) {
+    throw std::runtime_error(std::string("a molecule surface's params are not a JSON object: ") +
+                             e.what());
+  }
+  // A key given must be what it names: a number (or, for hydrogens, true or false).
+  const auto number = [&j](const char *key, double otherwise) {
+    const boost::optional<pt::ptree &> v = j.get_child_optional(key);
+    if (!v)
+      return otherwise;
+    const boost::optional<double> x = v->get_value_optional<double>();
+    if (!x)
+      throw std::runtime_error(std::string("a molecule surface's ") + key + " '" + v->data() +
+                               "' is not a number");
+    return *x;
+  };
+  MoleculeSurfaceParams p;
+  p.blobbiness = number("blobbiness", p.blobbiness);
+  p.resolution = number("resolution", p.resolution);
+  p.isovalue = number("isovalue", p.isovalue);
+  if (const boost::optional<pt::ptree &> v = j.get_child_optional("hydrogens")) {
+    const std::string h = v->data();
+    if (h != "true" && h != "false" && h != "1" && h != "0")
+      throw std::runtime_error("a molecule surface's hydrogens '" + h + "' is not true or false");
+    p.hydrogens = h == "true" || h == "1";
+  }
+  if (!(p.resolution > 0.0) || !std::isfinite(p.resolution))
+    throw std::runtime_error("a molecule surface's resolution must be positive");
+  if (!std::isfinite(p.blobbiness) || !std::isfinite(p.isovalue))
+    throw std::runtime_error("a molecule surface's blobbiness and isovalue must be numbers");
+  return p;
+}
+
+cvc::geometry molecule_blur_surface(cvc::app &app, const cvc::mol::molecule &m,
+                                    const MoleculeSurfaceParams &p) {
+#ifdef CVC_ENABLE_MESHER
+  cvc::mol::blur_params bp;
+  bp.blobbiness = p.blobbiness;
+  bp.resolution = p.resolution;
+  const cvc::volume v = cvc::mol::blur(app, m, bp);
+  cvc::geometry g = cvc::iso(v, p.isovalue);
+  if (g.const_tris().empty()) {
+    double peak = 0.0;
+    for (std::uint64_t z = 0; z < v.ZDim(); ++z)
+      for (std::uint64_t y = 0; y < v.YDim(); ++y)
+        for (std::uint64_t x = 0; x < v.XDim(); ++x)
+          peak = std::max(peak, v(x, y, z));
+    const auto text = [](double x) {
+      char b[32];
+      std::snprintf(b, sizeof b, "%.6g", x);
+      return std::string(b);
+    };
+    throw std::runtime_error("the molecule's surface at isovalue " + text(p.isovalue) +
+                             " is empty: its density peaks at " + text(peak));
+  }
+  return g;
+#else
+  (void)app;
+  (void)m;
+  (void)p;
+  throw std::runtime_error("this build has no isosurfacing (CVC_ENABLE_MESHER), so it can't make "
+                           "a molecule's surface");
+#endif
+}
+
+cvc::geometry molecule_surface_from_bytes(cvc::app &app, const std::string &name,
+                                          const std::string &bytes,
+                                          const MoleculeSurfaceParams &p) {
+  cvc::mol::molecule_read_params rp;
+  rp.hydrogens = p.hydrogens;
+  const std::string ext = lower_ext(name);
+  std::istringstream in(bytes);
+  cvc::mol::molecule m;
+  if (ext == ".pqr")
+    m = cvc::mol::read_pqr(in, rp, name);
+  else if (ext == ".cif" || ext == ".mmcif")
+    m = cvc::mol::read_mmcif(in, rp, name);
+  else if (ext == ".xyzr")
+    m = cvc::mol::read_xyzr(in, name);
+  else if (ext == ".pdb" || ext == ".ent" || ext == ".pdb1")
+    m = cvc::mol::read_pdb(in, rp, name);
+  else
+    throw std::runtime_error("'" + name +
+                             "' is not a molecule file a sandbox process reads (.pdb, .ent, "
+                             ".pdb1, .cif, .mmcif, .pqr or .xyzr)");
+  if (m.empty())
+    throw std::runtime_error(name + " holds no atoms");
+  return molecule_blur_surface(app, m, p);
+}
+
+cvc::geometry read_scene_source_molecule(cvc::app &app, const SceneSourceOrigin &o,
+                                         const std::string &key, const std::string &uri,
+                                         const ResolvedFile &f, const MoleculeSurfaceParams &p) {
+  if (o.process.empty()) {
+    cvc::mol::molecule_read_params rp;
+    rp.hydrogens = p.hydrogens;
+    return molecule_blur_surface(app, cvc::mol::read_molecule(app, f.path, rp), p);
+  }
+  const SceneSourceDecoded d =
+      decode_in_process(app, o, key, "molecule_surface", uri, f, molecule_surface_params_json(p));
+  if (!d.mesh)
+    throw std::runtime_error("its sandbox process sent no mesh");
+  return *d.mesh;
 }
 
 cvc::image read_scene_source_picture(cvc::app &app, const SceneNode &n, const std::string &key,
                                      const std::string &uri, const ResolvedFile &f) {
   if (n.process.empty())
     return cvc::read_image(app, f.path);
-  const SceneSourceDecoded d = decode_in_process(app, n, key, "picture", uri, f);
+  const SceneSourceDecoded d =
+      decode_in_process(app, scene_source_origin(n), key, "picture", uri, f);
   if (!d.picture)
     throw std::runtime_error("its sandbox process sent no picture");
   return *d.picture;

@@ -361,6 +361,7 @@ std::shared_ptr<Decoded> pull_decode(const std::shared_ptr<SandboxDecodeRoute::I
                                          {"as", se::value_t(spec.as)},
                                          {"uri", se::value_t(spec.uri)},
                                          {"sandbox", se::value_t(spec.sandbox)},
+                                         {"params", se::value_t(spec.params)},
                                          {"files", se::make_list(std::move(entries))}});
   const DoneWith done{*p, job};
   std::optional<se::value_t> reply;
@@ -501,16 +502,22 @@ SceneSourceDecoded SandboxDecodeRoute::scene_source(cvc::app &app, const SceneSo
     out.picture = std::move(img);
     return out;
   }
-  const bool mesh = ask.as == "mesh";
+  // SH17d-6c a molecule's surface comes back as a mesh does.
+  const bool mesh = ask.as == "mesh" || ask.as == "molecule_surface";
   if (!mesh && ask.as != "volume")
     throw std::runtime_error("a scene source asked for as '" + ask.as +
-                             "' (a mesh, a volume or a picture)");
+                             "' (a mesh, a volume, a picture or a molecule_surface)");
   if (!ask.bytes)
     throw std::runtime_error("no bytes to decode");
+  if (ask.params.size() > kSandboxDecodeParams)
+    throw std::runtime_error("params of " + std::to_string(ask.params.size()) +
+                             " bytes, past the " + std::to_string(kSandboxDecodeParams) +
+                             " a decode sends");
   DataSpec spec;
   spec.as = ask.as;
   spec.uri = ask.uri;
   spec.sandbox = ask.sandbox; // a sandboxed document's model is a stranger's there too
+  spec.params = ask.params;
   const std::shared_ptr<Decoded> d =
       pull_decode(m_, room(), spec, {cvc::archive::file{ask.name, ask.bytes}});
   // The one output the decoder writes its object at: geometry (mesh), volume (volume).
@@ -1000,7 +1007,18 @@ void SandboxReaders::Impl::run(const std::shared_ptr<Job> &job, se::value_t id, 
 }
 
 SandboxReaders::SandboxReaders(Send send, SandboxBuffers::Fetch fetch)
-    : m_(std::make_shared<Impl>(std::move(send), std::move(fetch))) {}
+    : m_(std::make_shared<Impl>(std::move(send), std::move(fetch))) {
+  // SH17d-6c a scene source's molecule, made into its surface here.
+  register_data_decoder(m_->app, "molecule_surface", [](DataDecode &d) {
+    if (d.files.size() != 1 || !d.files.front().bytes)
+      throw std::runtime_error("a molecule surface is made from one file");
+    const cvc::archive::file &f = d.files.front();
+    auto g = std::make_shared<const cvc::geometry>(molecule_surface_from_bytes(
+        d.app, f.path, *f.bytes, molecule_surface_params_from_json(d.spec.params)));
+    d.out("geometry").value(std::to_string(g->const_tris().size()));
+    d.out("geometry").data(boost::any(std::shared_ptr<const cvc::geometry>(std::move(g))));
+  });
+}
 
 SandboxReaders::~SandboxReaders() {
   m_->buffers.stop(); // a pull in progress ends
@@ -1099,19 +1117,24 @@ bool SandboxReaders::on_control(const std::string &kind, const se::value_t &msg,
   DataSpec spec;
   const se::value_t as_v = sandbox_field(msg, "as"), uri_v = sandbox_field(msg, "uri"),
                     sandbox_v = sandbox_field(msg, "sandbox"),
-                    files_v = sandbox_field(msg, "files");
+                    params_v = sandbox_field(msg, "params"), files_v = sandbox_field(msg, "files");
   const std::string *as = string_of(as_v);
   const std::string *uri = string_of(uri_v);
   const std::string *sandbox = string_of(sandbox_v);
+  const std::string *params = string_of(params_v); // SH17d-6c; a shell before it sends none
   const se::list_ptr *files = list_of(files_v);
   if (std::holds_alternative<std::monostate>(id.v) || !as || as->empty() || as->size() > 64 ||
-      !uri || !sandbox || !files || !*files || (*files)->size() > kSandboxDecodeFiles) {
+      !uri || !sandbox || !files || !*files || (*files)->size() > kSandboxDecodeFiles ||
+      (!params && !std::holds_alternative<std::monostate>(params_v.v)) ||
+      (params && params->size() > kSandboxDecodeParams)) {
     why = "a malformed decode";
     return false;
   }
   spec.as = *as;
   spec.uri = *uri;
   spec.sandbox = *sandbox;
+  if (params)
+    spec.params = *params;
   std::vector<std::pair<std::string, SandboxBufferRef>> in;
   for (const se::value_t &f : **files) {
     const se::value_t path_v = sandbox_field(f, "path");

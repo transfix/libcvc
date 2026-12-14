@@ -711,7 +711,9 @@ process stops.
 - **Scene sources**: `source: { file }`, material textures, SDF meshes and assets. (As built,
   each file the shell fetched crosses as bytes, and the shell builds its nodes from what comes
   back; 5.5, SH17d-6a.)
-- **mesh_lab's PDB surface.**
+- **mesh_lab's PDB surface.** (As built, the molecule's surface is made in the process from the
+  file's bytes and crosses as a mesh, as mesh_lab's and fe_lab's other source files do; 5.5,
+  SH17d-6c.)
 - **SceneWorld's body meshes** on a host without GL (`scene_world.cpp:1263-1273`). (As built,
   they are the scene's nodes' meshes, so they come from the process too; SH17d-6a.)
 
@@ -2212,8 +2214,8 @@ call that asks the node's process when it has one.
     texture, a volume node and an SDF's mesh are drawn from what the route sent, each asked with its
     file's bytes by node and key, nothing of them read here; a built-in bunny is made here and not
     asked for; a node whose process has no route is not drawn and says why.
-- **Left for later**: mesh_lab's PDB surface and source mesh (SH17d-6c), a model's clips and a
-  DEM's file (SH17d-6d). Procedural nodes' parameter caps are SH17d-6b's. An application SH17f
+- **Left for later**: a model's clips and a DEM's file (SH17d-6d). Procedural nodes' parameter
+  caps are SH17d-6b's; mesh_lab's and fe_lab's sources and the PDB surface, SH17d-6c's. An application SH17f
   moved out still has no route, so its scene's files are read here, as its data's are.
 
 **SH17d-6b: procedural nodes' parameter caps.** 4.4's procedural nodes: the shell computes what
@@ -2260,6 +2262,38 @@ program writes later is read at its cap.
   - in `ariadne_sandbox_process_test`: a mounted scene's forest of 100000 trees is refused by name
     and never reaches the adapter when its application runs in a process of its own, and is
     built in the shell's process.
+
+**SH17d-6c: mesh_lab's and fe_lab's sources, and a molecule's surface, made in the process.** The
+two labs read their sources from `source.*` keys their programs may rewrite after the node is
+built, so they read through no SceneNode: a `SourceSpec` now carries the node's id and its
+`SceneNode::process`, and every source file they read goes through the node's process when it has
+one.
+
+- **Which files.** mesh_lab's `source.file` (`load_source_mesh`), fe_lab's volume file
+  (`read_fe_volume`) and its SDF's mesh (`load_source_mesh` again): through
+  `read_scene_source_mesh` and `read_scene_source_volume` for a `SceneSourceOrigin` (`node`,
+  `process`, `sandbox`), the SceneNode overloads' new form. They are placed (turned, flipped,
+  fitted) here, from what came back.
+- **A molecule's surface** (`.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr`, `.xyzr`):
+  `read_scene_source_molecule` asks for `molecule_surface`, a decode kind of the process's own (its
+  `SandboxReaders` app registers it; documents get no new `as:`), with the surface's
+  `blobbiness`, `resolution`, `isovalue` and `hydrogens` as JSON (`MoleculeSurfaceParams`). A
+  decode now carries `params`, a string of at most 4096 bytes (`kSandboxDecodeParams`); a shell
+  from before sends none. There the molecule is read from the bytes
+  (`molecule_surface_from_bytes`: no other molecule format, and no temporary file) and blurred
+  and contoured (`molecule_blur_surface`, which mesh_lab's `molecule_mesh` here now calls too).
+  Only the mesh crosses, checked as a mesh is; the blur's volume never does.
+- **Unchanged.** `sandbox_programs.cpp` and the sandbox's format list: a sandboxed document's
+  mesh_lab reads the formats it read before.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: a molecule's surface made in a real `ari-sandbox-test` from
+    the bytes fetched here has the points and triangles of the one made here, with its hydrogens
+    and without; an empty surface's words come back as they are said here; the params cross as
+    JSON and anything else is refused; a decode's params are a string of at most 4096 bytes or
+    none, else a malformed decode; a `.mol2` is refused by name;
+  - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a mesh_lab's mesh, a
+    mesh_lab's molecule (asked as `molecule_surface` with its params) and an fe_lab's volume are
+    drawn from what the route sent, each asked with its file's bytes, nothing of them read here.
 
 ### 5.6 As built in SH17f
 
