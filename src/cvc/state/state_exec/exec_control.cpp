@@ -268,12 +268,37 @@ std::optional<published_process> exec_router::info(int pid) const {
   return row;
 }
 
-// S2c.0 stub (S2c.2 builds it): no other group's rows yet.
 std::vector<published_process> exec_router::owner_rows(const std::string &owner,
                                                        const async_scheduler *except) const {
-  (void)owner;
-  (void)except;
-  return {};
+  // S2c (S2-Q8): a merged (ps)'s other groups. Owner "" has no rights across groups (S2-Q7).
+  std::vector<published_process> out;
+  if (owner.empty())
+    return out;
+  for (const group_ref &g : directory_.groups_of(owner)) {
+    std::vector<published_process> rows;
+    g.visit([&](async_scheduler &s) { // under the handle's lock, then pub_mu_: nothing posted
+      if (&s != except)
+        rows = s.published_rows();
+    });
+    // Outside the visit (the directory's shard mutex is a leaf): a row is listed where the
+    // directory places its pid, so a process mid-move, or one a stale row still shows after it
+    // left, is listed once, from the group it is in now.
+    for (published_process &r : rows) {
+      if (r.owner != owner)
+        continue;
+      const std::optional<directory_entry> e = directory_.find(r.pid);
+      if (e && e->group == g)
+        out.push_back(std::move(r));
+    }
+  }
+  std::sort(out.begin(), out.end(),
+            [](const published_process &a, const published_process &b) { return a.pid < b.pid; });
+  out.erase(std::unique(out.begin(), out.end(),
+                        [](const published_process &a, const published_process &b) {
+                          return a.pid == b.pid;
+                        }),
+            out.end());
+  return out;
 }
 
 // --- async_scheduler: the owner rule (S2b.5) ---
