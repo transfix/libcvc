@@ -254,7 +254,8 @@ DataSaved data_save_files(cvc::app &app, const std::string &path, const std::str
                           const DataSaveOptions &options = {});
 
 // The store key of a request: a slug of its source and a hash of the request (uri, path, as; a
-// made one's generator, params or uri, as and base) and of its sandbox, when it has one.
+// made one's generator, params or uri, as and base) and of its sandbox and process, when it has
+// them.
 std::string data_key(const DataSpec &spec);
 
 // The local cache of downloaded archives, by hash: CVC_DATA_CACHE, else the user's cache directory
