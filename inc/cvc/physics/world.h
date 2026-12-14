@@ -251,7 +251,9 @@ public:
   // (pose_tracker.h). An unknown or removed id reads as empty instead of
   // throwing, since a body can be removed between two frames.
   state_batch states(const std::vector<body_id> &ids) const;
-  // Teleport a body and set its velocities. Activates it.
+  // Teleport a body and set its velocities. Activates it. A kinematic body moves on at
+  // these velocities: a move_kinematic not yet stepped is dropped, and one already
+  // stepped no longer holds it still.
   void set_state(body_id id, const body_state &s);
   // A force (N) applied at the centre of mass through the next step only.
   void add_force(body_id id, const vec3 &force);
@@ -274,7 +276,13 @@ public:
   void add_torque(body_id id, const vec3 &torque);
   // An impulse (N·s) applied at the centre of mass now.
   void add_impulse(body_id id, const vec3 &impulse);
-  // Drive a kinematic body so it reaches this pose at the end of the next step.
+  // Drive a kinematic body so it reaches this pose at the end of the next step. The
+  // step moves it at the velocities that take it there in fixed_dt, so it pushes what
+  // it passes, and state() reads those velocities after the step. If the step after
+  // that has no new pose, the body holds still at the last one: both velocities go to
+  // zero and it does not drift. A kinematic body never posed, or given velocities by
+  // set_state since its last pose, moves at its own velocities. Throws
+  // cvc::physics_error for a body that is not kinematic.
   void move_kinematic(body_id id, const vec3 &position, const quat &rotation);
 
   // A body's settings: as added, then as set_body changed them.
