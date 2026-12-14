@@ -827,6 +827,41 @@ root:
   EXPECT_TRUE(store->wait(at + "data.m", 10)) << val(app, node + ".status");
 }
 
+// A mount granted (data-generate) gets a dataset of its own, apart from a local caller's same
+// request, and the files its generator makes are decoded, not checked by name as fetched ones are
+// (a .f32 is off the list).
+TEST_F(MountFixture, AGrantedDataGenerateIsTheMountsOwn) {
+  register_data_generator(app, "files_test", [](DataDecode &) {
+    const auto bytes = [](const char *s) { return std::make_shared<const std::string>(s); };
+    return std::vector<cvc::archive::file>{{"terrain.f32", bytes("0000")},
+                                           {"world.json", bytes("{}")}};
+  });
+  register_data_decoder(app, "city_bundle", [](DataDecode &d) {
+    d.out("decoded").value(std::to_string(d.files.size()));
+  });
+  const fs::path doc = write_file(dir, "apps/gn.ari", R"(meta: { name: Gn, min_libcvc: "0.0.0" }
+init: (begin (data-generate "g" "files_test") (state-set "made" "yes"))
+root:
+  - text: hi
+)");
+  cvc::state::instance(app)("ui.shell.apps.gn.verbs").value("data-generate");
+  ASSERT_EQ(open("gn", doc), "open") << error("gn");
+  const std::string at = "ui.shell.includes.gn.";
+  ASSERT_TRUE(pump_until(rt(), [&] { return val(app, at + "made") == "yes"; })) << "its init ran";
+  const std::shared_ptr<DataStore> store = DataStore::of(app);
+  ASSERT_TRUE(store->wait(at + "data.g", 10))
+      << val(app, at + "data.g.status") << " " << val(app, at + "data.g.error");
+  const std::string mounts = store->resolve(at + "data.g");
+  EXPECT_EQ(val(app, mounts + ".decoded"), "2") << "decoded, not refused by name";
+  DataSpec local;
+  local.name = "g";
+  local.generate = "files_test";
+  local.params = "{}";
+  local.base = store->base_of("ui.shell.includes.gn");
+  const std::string trusted = store->bind("ui.local", local);
+  EXPECT_NE(trusted, mounts) << "the mount's request is a stranger's, its own dataset";
+}
+
 TEST_F(MountFixture, SceneFilesOffTheListAreRefused) {
   rt().set_scene_capable(true); // a host that draws scenes (arigl's), so the scene is not refused
   write_file(dir, "apps/m.obj", "v 0 0 0\n");

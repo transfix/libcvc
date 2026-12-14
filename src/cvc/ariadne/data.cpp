@@ -1153,17 +1153,33 @@ std::string slug(const std::string &uri) {
   return out.empty() ? std::string("data") : out;
 }
 
+// A made dataset's directory, one spelling per directory: a local one resolved as a fetched file's
+// path is (its `..`, links and, where names ignore it, letter case), a URL's as written. The
+// loader and a host work a document's directory out each its own way.
+std::string canonical_base(const std::string &base) {
+  if (base.empty())
+    return base;
+  const Uri u = parse_uri(base);
+  if (u.scheme != "file")
+    return base;
+  fs::path p(resolve_file_path(u.path, std::string()));
+  if (!p.has_filename() && p.has_relative_path()) // "dir/": the directory, not an empty name in it
+    p = p.parent_path();
+  return p.string();
+}
+
 std::string canonical_request(const DataSpec &spec) {
-  const std::string sandbox = spec.sandbox.empty() ? std::string() : "\nsandbox " + spec.sandbox;
+  // Who asks, for a made dataset as for a fetched one: a sandbox, a process that decodes.
+  const std::string who = (spec.sandbox.empty() ? std::string() : "\nsandbox " + spec.sandbox) +
+                          (spec.process.empty() ? std::string() : "\nprocess " + spec.process);
   // A made dataset: named by its uri when it has one, else its params; and by the directory its
   // generator resolves their relative paths in, so callers in two directories get one each.
   if (!spec.generate.empty())
     return "generate\n" + spec.generate + "\n" + (spec.uri.empty() ? spec.params : spec.uri) +
-           "\n" + spec.as + "\nbase " + spec.base + sandbox;
+           "\n" + spec.as + "\nbase " + canonical_base(spec.base) + who;
   const Uri u = parse_uri(spec.uri);
   const std::string source = u.scheme == "file" ? resolve_file_path(u.path, spec.base) : spec.uri;
-  return source + "\n" + cvc::archive::safe_path(spec.path) + "\n" + spec.as + sandbox +
-         (spec.process.empty() ? std::string() : "\nprocess " + spec.process);
+  return source + "\n" + cvc::archive::safe_path(spec.path) + "\n" + spec.as + who;
 }
 
 } // namespace
@@ -1605,8 +1621,9 @@ void decode_loaded(const std::shared_ptr<DataStoreLife> &life, const DataSpec &s
   const bool made_outputs = !spec.generate.empty() && l.files.empty() && spec.as.empty();
   decoded.as = made_outputs ? std::string() : decoder_name(spec, l.many, l.files);
   // ... and each file by the name it arrived under (a redirect's, a directory's), which the
-  // decoders pick their readers by.
-  if (!spec.sandbox.empty())
+  // decoders pick their readers by. A generator's files were made here by native code, not
+  // fetched: they are not checked.
+  if (!spec.sandbox.empty() && spec.generate.empty())
     for (const cvc::archive::file &file : l.files)
       if (std::string why = sandbox_fetched_name_refusal(spec.uri, file.path, decoded.as);
           !why.empty())

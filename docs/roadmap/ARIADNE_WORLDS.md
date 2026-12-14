@@ -2791,6 +2791,25 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
   bundle every `mz_*`/`tdefl_*`/`tinfl_*` symbol is defined twice, and letting one copy win
   would hand the other library a miniz it was not built against, so the recipe's build checks
   the installed archive and stops.
+- **Drawn as a character** (`cvc/ariadne/humanoid_skin.h`). An archetype may name a skin, either
+  `skin: NAME.skn` or `skin: {file: NAME.skn, texture: IMAGE.png}`. The rules' tree carries it to
+  each client, and a skin taken off the archetype goes from the tree too.
+  - A client draws that humanoid as the skin's one mesh in place of its boxes. Each vertex is
+    carried by the robot's bodies on the same joints (linear blend skinning, as MuJoCo's own
+    skins are) and coloured by the texture, else the look's body colour.
+  - The file is MuJoCo's SKN, which `mjchar skin` writes (cy-pca/mujoco-characters): a rigged
+    character bound to the G1. MuJoCo loads the same file as `<skin file=...>`, but drawing it
+    needs no MuJoCo: the bodies come from `g1_body_poses`, as the boxes' do.
+  - A client finds its own copy (`find_avatar_skin`): the name as a path, then `CVC_AVATAR_SKINS`,
+    then `share/mujoco-characters/skins` under its prefixes. One it has not, or one that will not
+    load or pose, draws the boxes, with one warning.
+  - Tests: `HumanoidSkinTest.AnSknFileReadsBackAsWritten`,
+    `HumanoidSkinTest.ASkinMovesWithTheBodiesCarryingIt` (posed as bound, every vertex where it
+    was bound; bent and moved, each vertex moves rigidly with its body, a vertex half on two is
+    the mean), `WorldRulesTest.AnAvatarArchetypeMayNameASkin`, and `cvcgl_room_view`'s skinned
+    humanoid.
+  - Not yet: the asset (the mannequin's SKN and texture in a package) and a room's archetype that
+    names it.
 - **Tests.**
   - `HolonHumanoidTest.AG1WalksWhereItsIntentSays`: a server holon at 120 Hz. Asked for 0.6 m/s
     east, the G1 walks 3.12 m in 5 s, 0.12 m off its line, its box on the pelvis. Asked for
