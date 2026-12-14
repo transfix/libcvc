@@ -145,7 +145,7 @@ std::string parse_archetypes(const Value &v, std::vector<avatar_archetype> &out,
     arch.id = id;
     const std::string at = where + " " + id + ":";
     if (!a.is_map())
-      return at + " expects a map (body:, controllers:, or vehicle:)";
+      return at + " expects a map (body:, controllers:, skin:, or vehicle:)";
     for (const auto &[key, val] : a.entries) {
       if (key == "body") {
         if (std::string e = parse_body(val, at + " body:", arch.body, warnings); !e.empty())
@@ -157,6 +157,25 @@ std::string parse_archetypes(const Value &v, std::vector<avatar_archetype> &out,
         if (!val.is_scalar() || val.scalar.empty())
           return at + " vehicle: expects a vehicle archetype's id";
         arch.vehicle = val.scalar;
+      } else if (key == "skin") {
+        if (val.is_scalar() && !val.scalar.empty()) {
+          arch.skin = val.scalar;
+        } else if (val.is_map()) {
+          for (const auto &[k, x] : val.entries) {
+            if ((k == "file" || k == "texture") && (!x.is_scalar() || x.scalar.empty()))
+              return at + " skin: " + k + ": expects a file's name";
+            if (k == "file")
+              arch.skin = x.scalar;
+            else if (k == "texture")
+              arch.skin_texture = x.scalar;
+            else
+              warn(warnings, at + " skin: unknown key '" + k + "', ignored");
+          }
+          if (arch.skin.empty())
+            return at + " skin: names no file:";
+        } else {
+          return at + " skin: expects an SKN file's name, or {file:, texture:}";
+        }
       } else {
         warn(warnings, at + " unknown key '" + key + "', ignored");
       }
@@ -1091,6 +1110,8 @@ std::string check_world_rules(const world_rules &r) {
     if (!archetypes.insert(a.id).second)
       return at + " is defined twice";
     if (!a.vehicle.empty()) { // its body is the vehicle's: checked against vehicles: below
+      if (!a.skin.empty())
+        return at + " is a vehicle: skin: is a person's";
       bool offered = false;
       for (const vehicle_archetype &v : r.vehicles)
         offered = offered || v.id == a.vehicle;
