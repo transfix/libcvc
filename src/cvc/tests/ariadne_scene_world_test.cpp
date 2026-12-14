@@ -15696,3 +15696,72 @@ TEST(AriadneWorldVehicles, TheNavigatorsPlanAtTheWorldsNavScale) {
     EXPECT_NE(std::string(ex.what()).find("units per metre"), std::string::npos) << ex.what();
   }
 }
+
+// A vehicle far from its goal gets there and parks at any nav scale: the carrot FSM judges its
+// progress in metres. At 1/300 a Humvee covers 0.08 normalized units a second, so the FSM's
+// 0.15 units in 40 ticks (45 m there) took it for stalled about 110 ticks in; it followed a wall
+// that was not there and circled its goal ~40 m out. set_goal tracks the vehicle
+// (sim_world::retarget), the branch that test is in. A 40 m drive arrives before it trips.
+TEST(AriadneWorldVehicles, AVehicleFarFromItsGoalParksThereAtAnyNavScale) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles + kGymSquare;
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("nav_scale_far", doc).string());
+  art.drain();
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  v->set_wander(false);
+  const auto tick = [&] {
+    art.step_world(cvc::kSimTickQuanta);
+    art.drain();
+  };
+  const auto of = [&](std::uint64_t id) {
+    for (const entity_info &e : v->entities())
+      if (e.id == id)
+        return e;
+    return entity_info{};
+  };
+  entity_spec s;
+  s.archetype = "humvee";
+  s.plant = "kinematic";
+  s.controller = "nav@1";
+  s.placed = true;
+  s.x = 0.0;
+  s.y = -50.0;
+  s.yaw = 1.5707963267948966; // facing +y, toward its goal
+  std::string why;
+  const std::uint64_t id = v->spawn(s, &why);
+  ASSERT_NE(id, 0u) << why;
+  const double gx = 0.0, gy = 45.0; // 95 m ahead
+  std::vector<double> seconds;
+  for (const double scale : {0.05, 0.01, 1.0 / 300.0}) {
+    v->set_nav_scale(scale); // a new scale sends it back to its start
+    for (int i = 0; i < 50 && !of(id).placed; ++i)
+      tick();
+    ASSERT_TRUE(of(id).placed);
+    ASSERT_TRUE(v->set_goal(id, gx, gy));
+    double closest = 1e9, t = -1.0;
+    for (int k = 1; k <= 900; ++k) { // 52 s
+      tick();
+      const entity_info e = of(id);
+      closest = std::min(closest, std::hypot(e.x - gx, e.y - gy));
+      if (e.reached && t < 0.0)
+        t = k * cvc::kSimTick;
+    }
+    const entity_info e = of(id);
+    const double off = std::hypot(e.x - gx, e.y - gy);
+    std::printf("  nav scale %.5f: 95 m in %.2f s, closest %.1f m, parked %.1f m off at %.2f m/s\n",
+                scale, t, closest, off, e.speed);
+    EXPECT_GT(t, 0.0) << "at nav scale " << scale << " it got there (closest " << closest << " m)";
+    EXPECT_LT(off, 5.0) << "at nav scale " << scale << " it parked at its goal";
+    EXPECT_LT(std::fabs(e.speed), 0.5) << "at nav scale " << scale;
+    seconds.push_back(t);
+  }
+  // The same drive in metres, whatever frame it plans in.
+  EXPECT_NEAR(seconds[2], seconds[0], 0.5 * seconds[0]);
+}

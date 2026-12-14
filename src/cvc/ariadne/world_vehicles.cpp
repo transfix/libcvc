@@ -1873,6 +1873,10 @@ struct WorldVehicles::impl {
     cfg.veh.nsub = 5;
     cfg.veh.allow_reverse = true;
     cfg.reach_tol = static_cast<float>(kReach * scale);
+    // Its progress (stalled, closing, done following a wall) judged in metres, as at 0.05: in
+    // the default frame's units a Humvee at 1/300 is 15 times slower, and circled its goal
+    // ~40 m out, taken for stalled. Exactly 1 at the default scale.
+    cfg.carrot_progress_scale = static_cast<float>(scale / kDefaultScale);
     cfg.freeze_sense = sense != "fog"; // known: the world's grid; fog: sensed (set_sense)
     // nav@1 comes to rest at its goal and stays there: without these a Humvee 150 m out met its
     // goal at ~19 m/s and parked ~28 m past it (on the bicycle it drove on), so a gym's agents
