@@ -465,8 +465,20 @@ public:
   // (apply_humanoid_pose), at its tick; false when there is neither.
   const cvc::physics::g1_walker *walker(const std::string &pid) const;
   bool humanoid_pose(const std::string &pid, cvc::ariadne::humanoid_pose &out) const;
+  // What to draw PID's body with this frame. Where this holon runs its robot, humanoid_pose's. A
+  // CLIENT drawing the relay's blocks plays them out as a peer's samples are (display_pose): its
+  // blocks come about 30 times a second, unevenly, and each frame shows the joints and pelvis
+  // eased between the two blocks around a server tick that runs with wall time a delay behind the
+  // newest (one block's interval plus a margin for the measured jitter), for a peer never ahead
+  // of the tick its root is shown at (shown_tick), so the limbs move every frame rather than in
+  // 30 Hz steps. Before a block's interval is known it holds the newest; past the newest the
+  // joints carry on as the last two blocks moved them for at most one interval (a block lost on
+  // the way), then hold.
+  // OUT.tick is the newest block's (how fresh the joints are). False as humanoid_pose.
+  bool shown_humanoid_pose(const std::string &pid, cvc::ariadne::humanoid_pose &out) const;
   // A joint block the relay sent for PID (its pose stream's entries: apply_pose_samples), at
-  // POSE.tick. An older one than PID has is ignored, as is one for a pid that is not here.
+  // POSE.tick. An older one than PID's newest is ignored (one at the same tick replaces it), as
+  // is one for a pid that is not here.
   void apply_humanoid_pose(const std::string &pid, const cvc::ariadne::humanoid_pose &pose);
   // CLIENT: the server's reserve for the local avatar PID as of SERVER_TICK. The prediction is
   // corrected by how far it was off at that tick (its log of what it predicted then), and the
@@ -719,10 +731,16 @@ private:
     cvc::physics::quat ease_rot;
     bool have_shown = false;
     cvc::physics::pose shown;
-    // humanoid@1: the relay's newest joint block for it (apply_humanoid_pose), and whether there is
-    // one.
-    cvc::ariadne::humanoid_pose relay_joints;
-    bool have_relay_joints = false;
+    // humanoid@1: the relay's joint blocks for it (apply_humanoid_pose), oldest first, newest
+    // last; and their timeline (shown_humanoid_pose), in ticks of the peers' wall-time clock as a
+    // peer's samples' is: the best lead of a block's tick over its arrival, decaying; how much
+    // later than that they arrive, smoothed; and the ticks between them.
+    std::deque<cvc::ariadne::humanoid_pose> relay_joints;
+    double joints_lead = 0.0;
+    double joints_last_arrival = 0.0;
+    double joints_lateness = 0.0;
+    double joints_interval = 0.0;
+    int joints_seen = 0; // up to 2: the interval is measured from the second block
     // physics: where it joined, and the CLIENT-local avatar's
     // prediction log -- predicted_avatar's, over the Jolt world instead of avatar_sim.
     cvc::physics::body_state spawn;

@@ -1215,7 +1215,10 @@ class HostCars:
     (OW7i: arms in one world that do not meet), ``color`` ((r, g, b) in [0, 1]) tints a box look.
     With ``prefix`` (the host's document prefix) the world's navigators read the settings under
     ``<prefix>.nav`` before each tick (``WorldEntities.set_nav_keys``), so the template's Settings
-    apply live. The rays are the world's (``WorldEntities.rays``, from each chassis's centre);
+    apply live. ``scale`` (nav's normalized units per metre) is the frame the world's navigators
+    plan in (``WorldEntities.set_nav_scale``, set before the cars spawn): a policy drives as it was
+    trained only in the frame it was trained in (GRL-SNAM's at 1/300); None keeps the world's
+    (0.05 by default). :attr:`scale` is the one they plan in. The rays are the world's (``WorldEntities.rays``, from each chassis's centre);
     with ``navigator`` each tick's drive telemetry is :attr:`CarsState.nav`.
 
     The world runs in the host's local holon (OW7h, ARIADNE_WORLDS.md §18.11): each frame there,
@@ -1229,7 +1232,7 @@ class HostCars:
 
     def __init__(self, host, n=6, vehicle=None, *, seed=0, navigator=False, rays=16,
                  range_m=60.0, starts=None, goals=None, nav_weights="", sha256="",
-                 collision_group=0, prefix=None, color=None):  # fmt: skip
+                 collision_group=0, prefix=None, color=None, scale=None):  # fmt: skip
         self.host = host
         self.ents = host.entities
         if not self.ents.available():
@@ -1244,6 +1247,10 @@ class HostCars:
         self.nav_weights, self.sha256 = str(nav_weights or ""), str(sha256 or "")
         self.collision_group = int(collision_group)
         self.color = None if color is None else tuple(float(c) for c in color)
+        self.scale_asked = None if scale is None else float(scale)
+        if self.scale_asked is not None and not hasattr(self.ents, "set_nav_scale"):
+            raise RuntimeError("HostCars(scale=) needs pycvc with WorldEntities.set_nav_scale "
+                               "(libcvc after 4.0.17)")  # fmt: skip
         self.starts = None if starts is None else np.asarray(starts, float).reshape(self.n, 2)
         self.goals0 = None if goals is None else np.asarray(goals, float).reshape(self.n, 2)
         self.ents.set_wander(False)
@@ -1269,6 +1276,10 @@ class HostCars:
         for i in self.ids:
             self.ents.despawn(int(i))
         self.ids = []
+        if self.scale_asked is not None:
+            self.ents.set_nav_scale(self.scale_asked)
+        #: nav's normalized units per metre the world's navigators plan in.
+        self.scale = float(self.ents.nav_scale()) if hasattr(self.ents, "nav_scale") else SCALE
         names = self._archetypes()
         plan = host_vehicles(self.vehicle, self.n, names)
         if self.starts is not None:
@@ -1754,9 +1765,10 @@ def _parse(argv, doc_default):
                    help="--controller coph: the Froude scale s, CoPH's lengths in metres "
                         "(default: the car's length over a RoboRacer's)")  # fmt: skip
     p.add_argument("--nav-weights", default="", help="a .cvcnav policy for the navigator")
-    p.add_argument("--nav-scale", type=float, default=SCALE,
-                   help="unused: the world's navigators plan in nav's own frame (0.05 normalized "
-                        "units per metre), which a policy for them was trained in")  # fmt: skip
+    p.add_argument("--nav-scale", type=float, default=None,
+                   help="the frame the world's navigators plan in, nav's normalized units per "
+                        "metre (default the world's, 0.05): a --nav-weights policy drives as it "
+                        "was trained only in the frame it was trained in")  # fmt: skip
     p.add_argument("--seed", type=int, default=0, help="the starts and goals")
     p.add_argument("--gym", default=None, metavar="DOC",
                    help="drive the cars in a world document (pycvc.WorldGym, headless): its world, "
@@ -1849,6 +1861,11 @@ def run(controller, params: dict, *, cost=None, doc=None, argv=None) -> int:
         print("cars: --world-doc and --gym each name the world; give one", file=sys.stderr)
         host.close()
         return 2
+    if args.gym and args.nav_scale is not None:
+        print("cars: --nav-scale sets the document's own world's navigators; --gym's plan at the "
+              "gym's", file=sys.stderr)  # fmt: skip
+        host.close()
+        return 2
     host.load(args.world_doc or args.doc)
     pre = host.prefix
     # The settings: the document's init:, then a params file, then --set, then the flags.
@@ -1890,7 +1907,7 @@ def run(controller, params: dict, *, cost=None, doc=None, argv=None) -> int:
                 host.entities.despawn(int(i))
         vehicle = args.vehicle if args.world_doc else host.get("nav_plant.vehicle") or None
         cars = HostCars(host, n, vehicle, seed=seed, navigator=nav, nav_weights=args.nav_weights,
-                        prefix=pre)  # fmt: skip
+                        prefix=pre, scale=args.nav_scale)  # fmt: skip
         st.update(cars=cars, speed=[], gap=[], coef={}, world=cars.world, camera=None,
                   tracks=[], own=True)  # fmt: skip
         if log is not None:
@@ -1902,8 +1919,8 @@ def run(controller, params: dict, *, cost=None, doc=None, argv=None) -> int:
             if cars.world.kind == "data":
                 world["uri"] = host.get("run.uri") or ""
             log.meta.update(world=world, cars=n, seed=seed, controller=ctl,
-                            nav_weights=args.nav_weights, vehicle=vehicle or "",
-                            plant=cars.driving)  # fmt: skip
+                            nav_weights=args.nav_weights, nav_scale=cars.scale,
+                            vehicle=vehicle or "", plant=cars.driving)  # fmt: skip
             if st["coph"] is not None:
                 log.meta["coph_froude"] = args.coph_scale
 

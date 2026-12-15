@@ -43,6 +43,7 @@
 #include <deque>
 #include <gtest/gtest.h>
 #include <limits>
+#include <map>
 #include <optional>
 #include <type_traits>
 #include <vector>
@@ -325,6 +326,126 @@ TEST(HolonTest, APeerMovesSmoothlyThroughJitterAndLoss) {
   EXPECT_LE(off_speed, n / 100) << "within 25% of its speed on 99% of frames";
   EXPECT_LT(max_radius_err, 0.05);
   EXPECT_LT(accel_rms, 6.0);
+}
+
+// A G1's joint blocks come about 30 times a second (every 4 ticks), arriving unevenly. Drawn as
+// they come (humanoid_pose, the newest), its limbs hold for a frame or two and then jump; played
+// out (shown_humanoid_pose) they move every frame. A peer's and the local avatar's own G1, walking
+// a line with its joints swinging at 1.5 Hz, root samples every 2 ticks and blocks every 4, up to
+// 40 ms late at random, one snapshot in twenty lost, at 60 fps: every frame's joints move close to
+// the swing's own rate, and they are the true joints at a tick a little behind where the peer's
+// root is shown (its blocks come half as often as its samples, so they are played out later).
+TEST(HolonTest, AHumanoidsLimbsMoveEveryFrameBetweenItsJointBlocks) {
+  holon client(holon_role::client);
+  client.add_participant("me", /*local=*/true);
+  client.add_participant("B", /*local=*/false);
+  const double dt = client.clock().fixed_dt();
+  constexpr double kSwingHz = 1.5, kAmp = 0.5;
+  const auto truth_joint = [&](double tick, int k) {
+    return kAmp * std::sin(2.0 * 3.14159265358979 * kSwingHz * tick * dt + 0.1 * k);
+  };
+  const auto block_at = [&](std::uint64_t tick) {
+    cvc::ariadne::humanoid_pose b;
+    b.tick = tick;
+    b.pelvis = vec3{0.0, 0.0, 0.75 + 0.02 * truth_joint(static_cast<double>(tick), 0)};
+    b.joints.resize(29);
+    for (int k = 0; k < 29; ++k)
+      b.joints[static_cast<std::size_t>(k)] = truth_joint(static_cast<double>(tick), k);
+    return b;
+  };
+  const auto line = [&](std::uint64_t tick) {
+    body_state s;
+    s.position = vec3{0.6 * static_cast<double>(tick) * dt, 0.0, 0.0};
+    s.linear_velocity = vec3{0.6, 0.0, 0.0};
+    return s;
+  };
+  struct pending {
+    double arrive;
+    std::uint64_t tick;
+  };
+  std::vector<pending> inflight;
+  std::uint32_t lcg = 4242u;
+  const auto rnd = [&lcg] {
+    lcg = lcg * 1664525u + 1013904223u;
+    return static_cast<double>(lcg >> 8) / static_cast<double>(1u << 24);
+  };
+  const double frame_ticks = 2.0, latency = 4.0, jitter = 0.040 / dt;
+  const double t0 = 100.0;
+  std::uint64_t next = 100;
+  double wall = 0.0;
+  const double frame_s = frame_ticks * dt;
+  // The swing's largest move in a frame, and what each way of drawing it moved.
+  const double most = kAmp * 2.0 * 3.14159265358979 * kSwingHz * frame_s;
+  struct seen {
+    double last_shown = 0.0, last_newest = 0.0;
+    bool have = false;
+    int held_shown = 0, held_newest = 0, frames = 0;
+    double biggest_shown = 0.0, biggest_newest = 0.0;
+  };
+  std::map<std::string, seen> by;
+  double worst_off = 0.0;
+  for (int f = 0; f < 60 * 8; ++f) {
+    wall += frame_ticks;
+    while (static_cast<double>(next) <= t0 + wall) {
+      if (static_cast<int>(rnd() * 20) != 0)
+        inflight.push_back(
+            pending{static_cast<double>(next) - t0 + latency + jitter * rnd(), next});
+      next += 2;
+    }
+    std::sort(inflight.begin(), inflight.end(),
+              [](const pending &a, const pending &b) { return a.arrive < b.arrive; });
+    while (!inflight.empty() && inflight.front().arrive <= wall) {
+      const std::uint64_t tick = inflight.front().tick;
+      inflight.erase(inflight.begin());
+      client.apply_authoritative("B", line(tick), tick);
+      if (tick % 4 == 0) { // the blocks ride every other snapshot
+        client.apply_humanoid_pose("B", block_at(tick));
+        client.apply_humanoid_pose("me", block_at(tick));
+      }
+    }
+    client.advance(frame_ticks * dt);
+    for (const char *pid : {"B", "me"}) {
+      cvc::ariadne::humanoid_pose shown, newest;
+      if (!client.shown_humanoid_pose(pid, shown) || !client.humanoid_pose(pid, newest))
+        continue;
+      ASSERT_EQ(shown.joints.size(), 29u);
+      EXPECT_EQ(shown.tick, newest.tick) << "the tick says how fresh: the newest block's";
+      seen &s = by[pid];
+      if (s.have && f >= 120) { // after 2 s
+        const double ds = std::fabs(shown.joints[3] - s.last_shown);
+        const double dn = std::fabs(newest.joints[3] - s.last_newest);
+        s.held_shown += ds < 0.1 * most ? 1 : 0;
+        s.held_newest += dn < 0.1 * most ? 1 : 0;
+        s.biggest_shown = std::max(s.biggest_shown, ds);
+        s.biggest_newest = std::max(s.biggest_newest, dn);
+        ++s.frames;
+        if (std::string(pid) == "B") {
+          // On the swing, at a tick no more than a block's interval (and a tick) behind the root.
+          double root = 0.0;
+          ASSERT_TRUE(client.shown_tick("B", root));
+          double off = 1e9;
+          for (double back = 0.0; back <= 10.0; back += 0.05)
+            off = std::min(off, std::fabs(shown.joints[3] - truth_joint(root - back, 3)));
+          worst_off = std::max(worst_off, off);
+        }
+      }
+      s.last_shown = shown.joints[3];
+      s.last_newest = newest.joints[3];
+      s.have = true;
+    }
+  }
+  for (const auto &[pid, s] : by) {
+    std::printf("%s's joints over %d frames: played out, %d held and the biggest move %.4f rad; "
+                "drawn as they came, %d held and %.4f (the swing's most in a frame: %.4f)\n",
+                pid.c_str(), s.frames, s.held_shown, s.biggest_shown, s.held_newest,
+                s.biggest_newest, most);
+    ASSERT_GT(s.frames, 300) << pid;
+    // The swing is slow only near its turns (|cos| < 0.1 of a frame's most: about 6% of frames).
+    EXPECT_LE(s.held_shown, s.frames / 8) << pid << ": its limbs move every frame";
+    EXPECT_GE(s.held_newest, s.frames / 3) << pid << ": drawn as they came, they step";
+    EXPECT_LE(s.biggest_shown, 1.8 * most) << pid << ": no jump";
+  }
+  EXPECT_LT(worst_off, 0.01) << "B's joints are its true ones at a tick its root was at";
 }
 
 // A teleport (a respawn, an override) is no walk: the peer is shown there, not slid across.

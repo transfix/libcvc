@@ -4131,7 +4131,23 @@ scene:
   entry `as: f2d_points`, TexMol's `.xyz`) or a list of `("I" x y z)` and `("E" x y z)`
   (`role`: `receptor` or `ligand`; `skin_radius`); `(mol.view m [params])` the view's meshes
   (`spheres`, `sticks`, `cartoon`) and its counts. `mol.skin`'s and `mol.populate`'s points are
-  what `mol.f2d` takes. All but `mol.info` and `mol.f2d` are jobs with
+  what `mol.f2d` takes. The docking intrinsics
+  ([`dock.h`](../inc/cvc/mol/dock.h), [`dock_io.h`](../inc/cvc/mol/dock_io.h)) go with them:
+  `(mol.dock-params [params])` `dock_params` as a dict with the complex type's preset weights
+  applied; `(mol.dock-input [params [files]])` a run's input, a dict of `input` (a `dock_input`,
+  which `data-save` writes as a `.inp`), `text` (the file's text, for a service that writes it
+  itself), `params` and `files` (`receptor_f2d`, `ligand_f2d`, `receptor_pqr`, `ligand_pqr`,
+  `receptor_quad`, `ligand_quad`, `rmsd_atoms`, `rotations_file`, `grid_file`, `output`, `extra`);
+  `(mol.dock-read TEXT)` and `(mol.dock-read-input TEXT)` the same from a file's text, which a
+  document may already hold (`as: text`); `(mol.dock-results r)` the run's `count`, `reranked`,
+  `statistics` and `poses`; `(mol.dock-poses r [start [n]])` its poses, best first, a dict each
+  (`rank`, `score` and the score's parts, `clashes`, `conformation`, `rmsd`, `transform`, twelve
+  numbers row by row, and a reranked table's `new_rank`, `new_score`, `del_gpol`,
+  `area_proportion`; a column the file did not carry is nil), `start` and `n` paging the table;
+  `(mol.dock-pose r RANK)` one pose, 1 the best; `(mol.apply-pose m POSE)` the ligand under it
+  (`molecule`, `atoms`); `(mol.pose-rmsd a b)` two molecules' RMSD, atom by atom. `r` is a
+  `dock_results` — a data object or the state path of one (`data.run.poses`). All but `mol.info`,
+  `mol.f2d` and the docking intrinsics are jobs with
   the `-async` and `-start` forms. `m` is a data object or the state path of one:
   `data.grl.molecule`, or a molecule node's `molecule`. `(mol.hls m [params])`, installed with
   `hls.surface` ([`hls_surface_intrinsics.h`](../inc/cvc/volume/hls_surface_intrinsics.h)), is
@@ -4169,7 +4185,11 @@ isosurfaces, shadows) and `volslice` view-aligned texture slices; `none` draws n
 own settings stay under `<node>.children.<kind>` (where `volren_controls` and `volslice_controls`
 bind) and a renderer switched back to finds them as it left them. `<node>.transfer_function` is
 one model bound to whichever renderer draws (`tf_binding_options::model_key`), so an edit carries
-over a switch; with `none` the model keeps its range and overlays. The node reads no file:
+over a switch; with `none` the model keeps its range and overlays. `transfer_function:` also
+takes `fit_opacity: true` (the seed's opacity fitted to the volume's histogram until someone
+edits it) and `follow: <id>` (draw the model of the node `<id>` beside it instead of one of its
+own; a `volume_grid` takes it too, so a main view and a volume grid share one transfer function):
+[TRANSFER_FUNCTIONS.md](TRANSFER_FUNCTIONS.md) §6. The node reads no file:
 `source:` resolves into `<node>.source.volume` as `volren`'s does (node_data.h: `{ node: <id> }`
 follows a `volume_grid` realized before it by its `grid.volume`, else that node's `volume`), the renderers draw
 the volume as it is held (its voxels shared), and a new volume at the key is drawn by the renderer
@@ -5639,6 +5659,8 @@ for an archive or a directory, and otherwise one picked by the file's extension:
 | `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read (TexMol's `.pts` too), with the readers' defaults; its atom count as the value. A `.cif` or `.mmcif` is PDBx/mmCIF, the only format of the PDB's largest entries: its first data block's `_atom_site` by the author's names and numbers, as a PDB file gives them, the helices and strands of `_struct_conf` and `_struct_sheet_range`, and an author chain by its whole name (`chain`), however long. A file with no atoms fails the load |
 | `f2d` | `f2d`: a `cvc::mol::f2d_molecule` ([`f2d_io.h`](../inc/cvc/mol/f2d_io.h)), F2Dock's input records and their kinds, from a `.f2d` (the default for it) or any format the app's F2D handlers read; its record count as the value. A file with no records fails the load |
 | `f2d_points` | `points`: a `cvc::mol::f2d_points` from TexMol's points file (SkinGenerator's `.xyz`; `as:` names it, since `.xyz` alone is `bytes`), its point count as the value |
+| `dock_results` | `poses`: a `cvc::mol::dock_results` ([`dock_io.h`](../inc/cvc/mol/dock_io.h)), F2Dock's pose table from a `.out` (the default for it), best pose first, with the run's statistics and the parameters its header echoed; its pose count as the value. The columns are read by the file's `COLNAME` lines, so the 32-column table, the 29-column one and GB-Rerank's (four columns more) all read. F2Dock's own runs name the file `<name>_out.txt`, which is `text` by extension: that one needs `as: dock_results` |
+| `dock_input` | `input`: a `cvc::mol::dock_input` from F2Dock's `.inp` (the default for it): a `dock_params` and the files it names, with any key `dock_params` does not model kept as it was; the complex type as the value |
 
 A host adds its own with `register_data_decoder`.
 
@@ -5670,6 +5692,8 @@ when it registers their schema (§14.5).
 | `molecule` | a `cvc::mol::molecule` by FILE's extension: `.pdb` (or `.ent`, `.pdb1`), `.pqr`, `.xyzr` or TexMol's `.pts` (mmCIF is read, not written) |
 | `f2d` | a `cvc::mol::f2d_molecule` as F2Dock's `.f2d`, as TexMol's F2DGenerator wrote it |
 | `f2d_points` | a `cvc::mol::f2d_points` as TexMol's points file |
+| `dock_results` | a `cvc::mol::dock_results` as F2Dock's pose table, the rows worst first as F2Dock writes them |
+| `dock_input` | a `cvc::mol::dock_input` as F2Dock's `.inp` |
 
 A relative FILE is the calling document's directory's: a mounted document's programs save in its
 own, where its `data-load` reads. A sandboxed document granted the verb writes only within its own
@@ -8148,7 +8172,7 @@ document imports one by its path there: `cvc://components/<collection>/<file>.ar
 |---|---|
 | `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function`, `volume_filters`, `hls_surface` |
 | `mesh/` | `mesh_tools`, `fe_controls`, `contour_tiler`, `tight_cocone` |
-| `mol/` | `molecule_view`, `surface`, `rcsb` (arimol's windows; TexMol's later phases add theirs) |
+| `mol/` | `molecule_view`, `surface`, `rcsb`, `dock_results` (arimol's windows; TexMol's later phases add theirs) |
 | `dev/` | `processes`, `py_console`, `state_inspector`, `exec_console` |
 | `params/` | a generated panel for each parameter table (*Parameter panels*, below) |
 
@@ -8229,6 +8253,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
 | `http_cache` | the app's HTTP cache (§10.3): what it holds of its budget, its hits, misses, revalidations and evictions, the budget and the largest entry in MiB, how long a reply that says nothing stays fresh, on / off, and Clear (the bare action `http_cache.clear`). It binds app-root keys (`/sys.net.http_cache.*`), so it shows the same cache in any document; arigl puts it in every one (*Settings > Network cache...*) |
 | `rcsb` (`mol/`) | no node: the Protein Data Bank at the RCSB (rcsb.org). Type a PDB ID or words and Search: an ID is looked up, words are a full-text search of the archive, a page at a time (ID, title, method, resolution, atoms, year), from RCSB's Search API and its data service's GraphQL, both with `Access-Control-Allow-Origin: *`, so a browser page reaches them too. Open, or a double-click, opens the selected entry's mmCIF file (`<ID>.cif`, which every entry has: the largest have no `.pdb`): it writes `{job}.open.*` and `open.n`, and with arg `data` loads it into that dataset (`data-load`). Args `job` (default `rcsb`, its keys), `data` (default `""`, none), `title` and `id`; `{job}.urls.*` point it at another server. The host must allow `https://search.rcsb.org`, `https://data.rcsb.org` and `https://files.rcsb.org` (§10.3); with the network off the window says so. `mol_rcsb_test` runs it against a local stand-in for the three services |
+| `dock_results` (`mol/`) | no node: a docking run's poses (F2Dock's pose table, T4). The table is the app's data (`data.{data}.poses`, a `.out` decoded `as: dock_results`): the window reads it through `mol.dock-poses`, a page of rows at a time (rank, score, shape, elec, hydrophobicity, vdw, clashes, RMSD, conformation) with the run's statistics under `{job}.stats.*`, and holds no copy. Show, or a double-click on a row, puts the ligand (`data.{ligand}.molecule`) under that pose (`mol.apply-pose`) in the dataset `result` as its output `molecule`, where a scene's molecule node draws it beside the receptor; it also writes `{job}.shown.*`, which an app with slots of its own follows. Args `job` (default `dock_results`), `data` (`poses`), `ligand` (`ligand`), `result` (`pose`, `""` for none), `title` and `id`. Call `(dock-results-step JOB DATA)` from `on_tick:` so a table loaded later is picked up. `dock_test` and `molecule_intrinsics_test` cover what it reads |
 
 Each window component also takes `title` and `id` args, and every arg has a default, so a bare
 `include:` works. A document with two nodes of a kind includes the panel twice, each with its
@@ -10082,8 +10107,8 @@ wasm:
   the document's `functions:`. `imports:` narrows that to the groups named (`state.read`, `state.write`,
   `msg`, `net`, `call` for the rest); a call outside them fails with a `PermissionError`.
   `state.write` holds every state function that writes: `state-set`, `state-set-tree`,
-  `state-data-set`, `state-from-json`, `state-delete`, the atomics (`state-cas`, `state-swap`,
-  `state-incr`) and the expiry setters.
+  `state-set-typed`, `state-data-set`, `state-from-json`, `state-delete`, the atomics
+  (`state-cas`, `state-swap`, `state-incr`) and the expiry setters.
 - **State, quickly.** The state imports (`state_get`, `state_exists`, `state_children`,
   `state_data_get`, `state_set`, `state_data_set`, `state_delete`, `state_swap`, `state_incr`,
   `state_cas`) call the same functions `call` reaches, under the same prefix, `link:` holes and

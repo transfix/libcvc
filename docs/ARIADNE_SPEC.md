@@ -1543,6 +1543,18 @@ through a transfer function (`$defs/transfer_function`). It has two forms.
 A key of neither form warns. The node keeps its transfer function, as a model, at
 `<node>.transfer_function`, where a `tf_editor` edits it live.
 
+Two keys sit beside either form and say what the node does with its model:
+
+- **`fit_opacity: true`** fits the opacity to each volume's histogram while the model holds the
+  seed or an earlier fit: the commonest bin at either end of the axis, and the run of bins beside
+  it, is clear; past it a linear ramp to 1, cubed. An edit ends the fit. A value other than a flag
+  warns and is ignored.
+- **`follow: <id>`** (`volume_render` and `volume_grid`) draws through the model of the node `<id>`
+  beside this one, at `<id>.transfer_function`, instead of one of its own: this node seeds, ranges
+  and publishes nothing, and an edit to that model redraws both. An id that names no node beside
+  this one warns and is ignored, and so does `follow:` on a `volume_slice` (it shares a plane's
+  model through `volume_of:`).
+
 **Guide:** §5.4, §5.18.
 
 ### 9.6 Custom node types
@@ -4005,10 +4017,12 @@ Indices and lengths count code points.
   (a bool, a list, a dict, a function), in the order it came. These are the ranks `sort-by`
   gives its keys.
 - `sort-by`'s `key` is a string, a dict element's field, or an int, a list element's index;
-  anything else is an error. Numbers compare by value and come before strings. Strings compare
-  naturally: a run of digits against a run of digits by its number, so `"1.9"` comes before
-  `"1.10"`; otherwise by bytes. An element without the key, or with a nil one, sorts first
-  ascending and last descending; any other value sorts after the strings.
+  anything else is an error. Numbers compare by value, as `sort` orders them (NaN after every
+  other number), and come before strings. Strings compare naturally: a run of digits against a
+  run of digits by its number, so `"1.9"` comes before `"1.10"`; otherwise by bytes. An element
+  without the key, or with a nil one, sorts first ascending and last descending; any other value
+  sorts after the strings. Descending reverses the whole order, so a NaN key comes first among
+  the numbers.
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §11.
 
@@ -4087,9 +4101,10 @@ absent.
   `int64` ...) takes an integer in its range, stored as its digits; `float` and `double` a
   number, in its shortest form; `bool` `true`, `false`, `1` or `0`, stored as `1` or `0`; `char`
   one character; any other type the text as it is. The node keeps its type, where `state-set`
-  makes it `"std::string"`; with `type`, it takes that one. An absent node with no `type` is
-  written as `state-set` writes it. A value not of the type is a `ValueError` and a read-only node
-  a `PermissionError`; neither writes anything.
+  makes it `"std::string"`; with `type`, it takes that one. A write that changes only the type is
+  a change: watches fire, and peers get the new type. An absent node with no `type` is written as
+  `state-set` writes it. A value not of the type is a `ValueError` and a read-only node a
+  `PermissionError`; neither writes anything.
 
 #### Atomic updates
 
@@ -4111,6 +4126,12 @@ Each reads and writes one node with no other write between: not another program,
   always make it.
 - A path through a read-only hole is an error: these verbs never write the hole's own node.
 - A write whose new text equals the old one succeeds without writing.
+- A node keeps its type when the new text is already that type's stored form, as
+  `state-set-typed` would store it: an `int` counter stays an `int` after `state-incr`, and a
+  `bool` stays a `bool` after `(state-swap p "0")`. Otherwise the node becomes text
+  (`"std::string"`), as `state-set` makes it: an `int` bumped by 0.5, or past the type's range.
+  `#t` and `#f` store as `true` and `false`, not a `bool`'s `1` and `0`, so they make a `bool`
+  node text.
 
 #### Watches
 

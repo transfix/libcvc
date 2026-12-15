@@ -40,6 +40,7 @@ set(CVC_PORT_TESTS
   molecular_surface_test
   skin_test
   f2d_test
+  dock_test
   planar_test
   tiler_test
   tiler_legacy_test
@@ -179,6 +180,9 @@ if(NOT MSVC)
   target_compile_options(skin_test PRIVATE -ffp-contract=off)
 endif()
 target_compile_definitions(f2d_test PRIVATE
+  CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
+# dock_test reads F2Dock's own .inp and pose tables under data/f2dock-goldens.
+target_compile_definitions(dock_test PRIVATE
   CVC_REPO_DIR="${CMAKE_CURRENT_LIST_DIR}/../../..")
 
 # port_parameters_doc_test checks docs/PORT_PARAMETERS.md's tables against params_markdown<P>().

@@ -30,11 +30,18 @@
 #include "../mujoco_engine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <fstream>
+#include <iterator>
 #include <limits>
+#include <list>
+#include <memory>
 #include <mujoco/mujoco.h>
+#include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace cvc {
 namespace physics {
@@ -164,25 +171,90 @@ struct actuator_info {
   double kp = 0.0, kd = 0.0;
 };
 
+// What a compiled model was built from: the MJCF (its path and its own text), the ground put in
+// its floor's place, and the options that go into the compile.
+struct model_key {
+  std::string model, text, floor;
+  bool has_grid = false;
+  mujoco_grid grid;
+  double floor_height = 0.0, timestep = 0.0;
+  bool energy = false;
+
+  bool operator==(const model_key &k) const {
+    return model == k.model && text == k.text && floor == k.floor && has_grid == k.has_grid &&
+           grid.rows == k.grid.rows && grid.cols == k.grid.cols && grid.x0 == k.grid.x0 &&
+           grid.y0 == k.grid.y0 && grid.dx == k.grid.dx && grid.dy == k.grid.dy &&
+           grid.heights == k.grid.heights && floor_height == k.floor_height &&
+           timestep == k.timestep && energy == k.energy;
+  }
+};
+
+// The models this process compiled last, newest first.
+constexpr std::size_t kCompiledModels = 4;
+// How many models this process has compiled (mujoco_robot::models_compiled).
+std::atomic<std::uint64_t> models_compiled_count{0};
+
+// The model O asks for, compiled: parsed from its MJCF (the meshes it names loaded, collision
+// hulls built), the floor given its ground, compiled. That is most of the cost of building a
+// robot (about 300 ms for the G1), and every robot built from the same MJCF, ground and options
+// gets the same model; so the last few are kept, and a robot built again from what one was built
+// from copies it (mj_copyModel, the same numbers) instead. The MJCF's own text is part of what it
+// was built from (a file rewritten under the same name is compiled again); the files it includes
+// and the meshes it names are taken to stay as they were while the process runs.
+std::shared_ptr<const mjModel> compiled_model(const mujoco_robot_options &o,
+                                              const mujoco_grid *grid) {
+  model_key k;
+  k.model = o.model;
+  if (std::ifstream f{o.model, std::ios::binary})
+    k.text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  k.floor = o.floor;
+  k.has_grid = grid != nullptr;
+  if (grid)
+    k.grid = *grid;
+  else
+    k.floor_height = o.floor_height;
+  k.timestep = o.timestep;
+  k.energy = o.energy;
+
+  static std::mutex mu;
+  static std::list<std::pair<model_key, std::shared_ptr<const mjModel>>> kept;
+  const std::lock_guard<std::mutex> lock(mu);
+  for (auto it = kept.begin(); it != kept.end(); ++it)
+    if (it->first == k) {
+      kept.splice(kept.begin(), kept, it);
+      return kept.front().second;
+    }
+  char err[1024] = "";
+  std::unique_ptr<mjSpec, spec_free> spec(mj_parseXML(o.model.c_str(), nullptr, err, sizeof err));
+  if (!spec)
+    throw std::runtime_error(o.model + ": " + err);
+  if (grid)
+    add_terrain(spec.get(), o.floor, *grid);
+  else if (o.floor_height != 0.0)
+    raise_floor(spec.get(), o.floor, o.floor_height);
+  if (o.timestep > 0.0)
+    spec->option.timestep = o.timestep;
+  if (o.energy)
+    spec->option.enableflags |= mjENBL_ENERGY;
+  mjModel *m = mj_compile(spec.get(), nullptr);
+  if (!m)
+    throw std::runtime_error(o.model + ": " + mjs_getError(spec.get()));
+  std::shared_ptr<const mjModel> compiled(m, model_free{});
+  ++models_compiled_count;
+  kept.emplace_front(std::move(k), compiled);
+  if (kept.size() > kCompiledModels)
+    kept.pop_back();
+  return compiled;
+}
+
 class engine final : public mujoco_engine {
 public:
   engine(const mujoco_robot_options &o, const mujoco_grid *grid, const mujoco_ground &ground) {
-    char err[1024] = "";
-    std::unique_ptr<mjSpec, spec_free> spec(mj_parseXML(o.model.c_str(), nullptr, err, sizeof err));
-    if (!spec)
-      throw std::runtime_error(o.model + ": " + err);
-    if (grid)
-      add_terrain(spec.get(), o.floor, *grid);
-    else if (o.floor_height != 0.0)
-      raise_floor(spec.get(), o.floor, o.floor_height);
-    if (o.timestep > 0.0)
-      spec->option.timestep = o.timestep;
-    if (o.energy)
-      spec->option.enableflags |= mjENBL_ENERGY;
-    _m.reset(mj_compile(spec.get(), nullptr));
+    // Its own copy: the per-joint settings below change it.
+    const std::shared_ptr<const mjModel> compiled = compiled_model(o, grid);
+    _m.reset(mj_copyModel(nullptr, compiled.get()));
     if (!_m)
-      throw std::runtime_error(o.model + ": " + mjs_getError(spec.get()));
-    spec.reset();
+      throw std::runtime_error(o.model + ": MuJoCo could not copy its compiled model");
     _d.reset(mj_makeData(_m.get()));
     if (!_d)
       throw std::runtime_error(o.model + ": MuJoCo could not allocate its data");
@@ -817,6 +889,8 @@ std::unique_ptr<mujoco_engine> make_mujoco_engine(const mujoco_robot_options &op
 }
 
 std::string mujoco_version() { return std::string("MuJoCo ") + mj_versionString(); }
+
+std::uint64_t mujoco_models_compiled() { return models_compiled_count.load(); }
 
 } // namespace detail
 } // namespace physics

@@ -127,6 +127,15 @@ public:
   void setScalarOpacityUnitDistance(double value);
   double getScalarOpacityUnitDistance() const { return m_scalarOpacityUnitDistance; }
 
+  // An opacity per voxel (true): the scalar opacity unit distance is one voxel, the mean of its
+  // sides, as volren adds each cell a ray crosses and volslice each slice. False (the default)
+  // keeps the legacy unit, the voxel's diagonal / 100, which compounds an opacity some 58 times per
+  // voxel; tables tuned by hand under it (the sea's, the clouds') keep their look. A volume a
+  // transfer-function model draws (tf_binding) is per voxel. The key opacity_per_voxel; each
+  // setVolume, and each write of the key, sets scalar_opacity_unit_distance from it.
+  void setOpacityPerVoxel(bool enabled);
+  bool getOpacityPerVoxel() const { return m_opacityPerVoxel; }
+
   void setSampleDistance(double value);
   double getSampleDistance() const { return m_sampleDistance; }
 
@@ -177,6 +186,8 @@ private:
   // Re-read transfer_function.color/.opacity and apply them; false (VTK untouched) when either
   // is malformed, so a half-written pair never reaches the mapper.
   bool applyTransferFunctionState();
+  // scalar_opacity_unit_distance from the volume's voxel and opacity_per_voxel.
+  void applyOpacityUnit();
   bool transferFunctionIsDefault() const;
   // Write one transfer_function.color/.opacity mirror key as this node's OWN write, and recognise
   // its echo: the handler call for that key, on this thread, during the write, while the key still
@@ -226,6 +237,8 @@ private:
   double m_volumetricScattering;
   double m_giReach;
   double m_scatteringAnisotropy;
+  bool m_opacityPerVoxel = false;
+  double m_voxelSpan[3] = {0.0, 0.0, 0.0}; // the volume's voxel sides (XSpan, ...), 0 before one
 
   cvc::state *m_stateNode;
   boost::signals2::connection m_dataConnection;

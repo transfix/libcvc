@@ -1,0 +1,248 @@
+# dock_results.ari — a REUSABLE Ariadne component: a docking run's poses, and the ligand under the
+# one you pick: arimol's AM2 window (docs/roadmap/TEXMOL-F2DOCK-ARISRV-ROADMAP.md §8's T4,
+# VOLROVER-TEXMOL-APPS-ROADMAP.md §6).
+#
+# The poses are F2Dock's pose table, which the app loaded as data (a `data:` entry decodes a `.out`
+# as: dock_results, at `poses`; its runs name the file <name>_out.txt, which needs `as:` spelled
+# out). This window loads no file and holds no copy of the table: it reads the dataset on the state
+# tree (data.{data}.poses) through mol.dock-poses, a page of rows at a time, and follows it — a new
+# table in the same dataset is picked up on the next tick.
+#
+# A row's click selects its rank; Show, or a double-click, puts the ligand under that pose in the
+# result dataset (mol.apply-pose: x' = M x + t), where a scene's molecule node draws it beside the
+# receptor:
+#
+#     scene:
+#       children:
+#         - { type: molecule, source: { data: receptor, item: molecule } }
+#         - { type: molecule, source: { data: pose, item: molecule } }
+#
+# Import the file for its unit and its functions:
+#   dock_results  the window
+#       args: job (dock_results)  the state prefix of its keys (below)
+#             data (poses)         the dataset holding the run's table (data.{data}.poses)
+#             ligand (ligand)      the dataset holding the ligand's atoms (data.{ligand}.molecule)
+#             result (pose)        the dataset the posed ligand goes into (data-put), "" for none
+#             title (Docking poses), id (dock_results)
+#   (dock-results-step JOB DATA)            call from on_tick: follows the dataset and fills the page
+#   (dock-results-page JOB DATA)            fill the page again
+#   (dock-results-more JOB DATA DELTA)      the next page (1) or the one before (-1)
+#   (dock-results-show JOB DATA LIGAND RESULT RANK)   put the ligand under that pose in RESULT
+#
+# Its keys, under JOB:
+#   count              how many poses the run found
+#   reranked           1 when the table carries GB-Rerank's columns
+#   status             what the window says: the run's numbers, or why nothing is shown
+#   start, page        the first row shown (from 0) and the page's size (200 when empty)
+#   poses, poses.<i>.* the page's rows, as mol.dock-poses gives them (rank, score, shape, ssr, ccr,
+#                      scr, ssi, cci, sci, elec, hbond, hydrophobicity, simple_complementarity,
+#                      vdw, clashes, pgsol, pgsolh, del_disp_e, conformation, rmsd, transform, and
+#                      a reranked table's new_rank, new_score, del_gpol, area_proportion; a column
+#                      the file did not carry is empty)
+#   selected           the selected row's rank
+#   stats.*            the run's statistics: columns, peaks, rotations, grid_spacing, score_scale,
+#                      compute_seconds, total_seconds, best_rank, best_rmsd, good_peaks
+#   shown.{rank, atoms, n}   the pose put in RESULT last, how many atoms it moved, and how many
+#                      poses have been shown: an app with scene nodes of its own follows shown.n
+#   source             what the page was filled from ("<data>|<count>"), so a new table is noticed
+#   error              the last failure's message
+#
+# Use it:
+#     import: cvc://components/mol/dock_results.ari
+#     on_tick: (dock-results-step "dock_results" "poses")
+#     windows:
+#       - include: dock_results
+#         args: { data: poses, ligand: ligand, result: pose }
+
+functions: |
+  (defun dock-get (job leaf) (or (state-get (str-concat job "." leaf)) ""))
+  (defun dock-put (job leaf v) (state-set (str-concat job "." leaf) v))
+  (defun dock-say (job text) (dock-put job "status" text))
+  (defun dock-num (s) (if (or (is-null s) (= s "")) 0 (int s)))
+  ; V as text: a string as it is, nil as "", anything else as str writes it.
+  (defun dock-text (v) (if (is-null v) "" (if (is-string v) v (str v))))
+  ; A number rounded to N places: 1.23456 -> 1.23 for 100.
+  (defun dock-round (x n) (/ (math.round (* n (float x))) (float n)))
+  ; The page's size: JOB.page, else 200 (a run keeps up to 20000 poses).
+  (defun dock-page-size (job)
+    (set n (dock-num (dock-get job "page")))
+    (if (> n 0) n 200))
+  ; Where the run's table is: the dataset's decoded poses.
+  (defun dock-source (data) (str-concat "data." data ".poses"))
+
+  ; The statistics under JOB.stats.*, and the line the window says.
+  (defun dock-results-stats (job r)
+    (set s (get-attr r "statistics"))
+    (for k (list "columns" "peaks" "rotations" "grid_spacing" "score_scale" "compute_seconds"
+                 "total_seconds" "best_rank" "best_rmsd" "good_peaks")
+      (dock-put job (str-concat "stats." k) (dock-text (get-attr s k))))
+    (set peaks (dock-text (get-attr r "count")))
+    (set best (get-attr s "best_rmsd"))
+    (dock-say job
+      (str-concat peaks " poses"
+                  (if (= (get-attr r "reranked") #t) ", reranked by GB-Rerank" "")
+                  (if (is-null (get-attr s "grid_spacing"))
+                      ""
+                      (str-concat ", grid " (str (dock-round (get-attr s "grid_spacing") 1000))
+                                  " Å"))
+                  (if (is-null best)
+                      ""
+                      (str-concat ", best RMSD " (str (dock-round best 10)) " Å at rank "
+                                  (dock-text (get-attr s "best_rank")))))))
+
+  ; Fill the page from the dataset: JOB.poses, the statistics, and the count. The table itself is
+  ; never copied: mol.dock-poses reads the dataset's own data.
+  (defun dock-results-page (job data)
+    (set path (dock-source data))
+    (try
+      (begin
+        (set r (mol.dock-results path))
+        (set count (get-attr r "count"))
+        (dock-put job "count" (dock-text count))
+        (dock-put job "reranked" (if (= (get-attr r "reranked") #t) "1" "0"))
+        (dock-results-stats job r)
+        (set size (dock-page-size job))
+        (set start (dock-num (dock-get job "start")))
+        (if (>= start count) (set start 0) #f)
+        (if (< start 0) (set start 0) #f)
+        (dock-put job "start" (str start))
+        (state-set-tree (str-concat job ".poses") (mol.dock-poses path start size))
+        (dock-put job "error" "")
+        (dock-put job "source" (str-concat data "|" (dock-text count))))
+      (catch (Exception e)
+        (state-set-tree (str-concat job ".poses") (list))
+        (dock-put job "count" "0")
+        (dock-put job "error" (get-attr e "message"))
+        (dock-put job "source" "")
+        (dock-say job (str-concat "no poses: " (get-attr e "message"))))))
+
+  ; From on_tick: fill the page when the dataset's table is not the one the page was filled from
+  ; (a run loaded, or another table in the same dataset). Cheap: one state read a tick.
+  (defun dock-results-step (job data)
+    (set seen (dock-get job "source"))
+    (set now (str-concat data "|" (or (state-get (dock-source data)) "")))
+    (if (and (!= now seen) (!= (or (state-get (dock-source data)) "") ""))
+      (begin
+        (dock-put job "start" "0")
+        (dock-results-page job data))
+      #f))
+
+  ; The next page (DELTA 1) or the one before (-1).
+  (defun dock-results-more (job data delta)
+    (set size (dock-page-size job))
+    (set start (+ (dock-num (dock-get job "start")) (* delta size)))
+    (set count (dock-num (dock-get job "count")))
+    (if (< start 0) (set start 0) #f)
+    (if (>= start count) (set start (- count (% count size))) #f)
+    (dock-put job "start" (str start))
+    (dock-results-page job data))
+
+  ; Put the ligand under the pose of RANK in RESULT (data-put), and say what was shown. With no
+  ; result dataset it only writes JOB.shown.*, which an app with slots of its own follows.
+  (defun dock-results-show (job data ligand result rank)
+    (if (or (is-null rank) (= rank ""))
+      (dock-say job "no pose is selected")
+      (try
+        (begin
+          (set pose (mol.dock-pose (dock-source data) (int rank)))
+          (if (is-null pose)
+            (dock-say job (str-concat "no pose of rank " (dock-text rank)))
+            (begin
+              (set posed (mol.apply-pose (str-concat "data." ligand ".molecule") pose))
+              (if (= result "") #f (data-put result "molecule" (get-attr posed "molecule")))
+              (dock-put job "shown.rank" (dock-text rank))
+              (dock-put job "shown.atoms" (dock-text (get-attr posed "atoms")))
+              (dock-put job "shown.n" (str (+ 1 (dock-num (dock-get job "shown.n")))))
+              (dock-say job
+                (str-concat "pose " (dock-text rank) ": " (dock-text (get-attr posed "atoms"))
+                            " atoms of the ligand, RMSD "
+                            (dock-text (get-attr pose "rmsd")) " Å")))))
+        (catch (Exception e)
+          (dock-put job "error" (get-attr e "message"))
+          (dock-say job (str-concat "the pose could not be shown: " (get-attr e "message")))))))
+
+units:
+  dock_results:
+    args: { job: dock_results, data: poses, ligand: ligand, result: pose, title: Docking poses, id: dock_results }
+    window: "{title}"
+    id: "{id}"
+    size: [760, 420]
+    children:
+      - text: ""
+        bind: "{job}.status"
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - button: Show
+            default: true
+            on: (dock-results-show "{job}" "{data}" "{ligand}" "{result}" (state-get "{job}.selected"))
+            enabled_when: (!= (or (state-get "{job}.selected") "") "")
+            tooltip: "the ligand under the selected pose, in the result dataset (a double-click on a row too)"
+          - button: Reload
+            on: (dock-results-page "{job}" "{data}")
+            tooltip: "read the run's table again"
+          - button: "< Prev"
+            on: (dock-results-more "{job}" "{data}" -1)
+            enabled_when: (> (int (or (state-get "{job}.start") "0")) 0)
+          - button: "Next >"
+            on: (dock-results-more "{job}" "{data}" 1)
+            enabled_when: >-
+              (< (+ (int (or (state-get "{job}.start") "0"))
+                    (int (or (state-get "{job}.poses") "0")))
+                 (int (or (state-get "{job}.count") "0")))
+          - text: ""
+            bind: "{job}.stats.peaks"
+            tooltip: "the peaks the run reported"
+      - type: table
+        id: "{id}_poses"
+        rows: "{job}.poses"
+        fill: true
+        select: single
+        selection: "{job}.selected"
+        row_key: "{job}.poses.{i}.rank"
+        on_activate: (dock-results-show "{job}" "{data}" "{ligand}" "{result}" (get-attr event "key"))
+        borders: { show: inner }
+        columns:
+          - { label: rank, width: 48 }
+          - { label: score, width: 86 }
+          - { label: shape, width: 86 }
+          - { label: elec, width: 86 }
+          - { label: hydrophobic, width: 86 }
+          - { label: vdw, width: 70 }
+          - { label: clashes, width: 56 }
+          - { label: "RMSD (Å)", width: 68 }
+          - { label: conf, width: 44 }
+        cells:
+          - text: ""
+            bind: "{job}.poses.{i}.rank"
+          - text: ""
+            bind: "{job}.poses.{i}.score"
+          - text: ""
+            bind: "{job}.poses.{i}.shape"
+          - text: ""
+            bind: "{job}.poses.{i}.elec"
+          - text: ""
+            bind: "{job}.poses.{i}.hydrophobicity"
+          - text: ""
+            bind: "{job}.poses.{i}.vdw"
+          - text: ""
+            bind: "{job}.poses.{i}.clashes"
+          - text: ""
+            bind: "{job}.poses.{i}.rmsd"
+          - text: ""
+            bind: "{job}.poses.{i}.conformation"
+      - type: group
+        layout: { kind: horizontal }
+        children:
+          - text: "grid (Å)"
+            bind: "{job}.stats.grid_spacing"
+          - text: "rotations"
+            bind: "{job}.stats.rotations"
+          - text: "time (s)"
+            bind: "{job}.stats.total_seconds"
+          - text: "best rank"
+            bind: "{job}.stats.best_rank"
+          - text: "best RMSD"
+            bind: "{job}.stats.best_rmsd"
+      - text: ""
+        bind: "{job}.error"

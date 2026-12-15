@@ -176,6 +176,30 @@ for _ in range(3):
 check(host.get("nav.reach_tol") == "40", "a setting stays as the host set it")
 for i in placed.ids:
     host.entities.despawn(i)
+host.set("nav.reach_tol", "")
+
+# The frame the world's navigators plan in (scale=, nav's normalized units per metre): a policy's
+# training frame (GRL-SNAM's 1/300). They are made again in it before the cars spawn, and in
+# metres the cars drive as before.
+check(host.entities.nav_scale() == C.SCALE == placed.scale, "0.05 by default")
+framed = C.HostCars(host, 2, "car", starts=starts, goals=goals, navigator=True,
+                    prefix=host.prefix, scale=1.0 / 300.0)  # fmt: skip
+check(framed.scale == host.entities.nav_scale() == 1.0 / 300.0,
+      f"scale= sets the world's navigators' frame: {framed.scale}")  # fmt: skip
+d0 = framed.state().goal_dist.copy()
+for _ in range(240):
+    framed.step_navigator()
+    frames(1)
+s = framed.state()
+check(np.all(s.goal_dist < d0 - 5.0) and np.all(np.abs(s.speed) <= framed.max_speed + 0.5),
+      f"nav@1 drives them at 1/300 as at 0.05: {d0} -> {s.goal_dist} at {s.speed} m/s")  # fmt: skip
+check(abs(float(host.get("nav.vehicle.wheelbase")) - float(np.max(framed.wheelbase))) < 0.05,
+      f"the settings stay in metres: {host.get('nav.vehicle.wheelbase')}")  # fmt: skip
+kept = C.HostCars(host, 1, "car", prefix=host.prefix)
+check(kept.scale == 1.0 / 300.0, "no scale=: the world's, as it was left")
+for c in (framed, kept):
+    for i in c.ids:
+        host.entities.despawn(i)
 
 host.close()
 
@@ -232,9 +256,26 @@ z = np.load(out)
 meta = __import__("json").loads(str(z["meta"]))
 check(z["x"].shape[1] == 3 and meta["world"]["source"] == "square",
       f"and logs it: {meta['world']}")
+check(meta["nav_scale"] == C.SCALE, f"and the navigators' frame: {meta.get('nav_scale')}")
 moved = float(np.max(np.hypot(z["x"][-1] - z["x"][0], z["y"][-1] - z["y"][0])))
 check(moved > 1.0, f"headless, the world steps lockstep with the template's ticks: {moved:.2f} m")
 rc = C.run(T.controller, T.PARAMS, argv=["--headless", "--frames", "2", "--world-doc", path,
                                          "--gym", path])  # fmt: skip
 check(rc == 2, "--world-doc and --gym together: refused")
+# --nav-scale: the navigators plan in a policy's frame (GRL-SNAM's --grl-policy passes its own), and
+# the log says which.
+out = os.path.join(tmp, "world_scale.npz")
+rc = C.run(T.controller, T.PARAMS,
+           argv=["--headless", "--frames", "30", "--world-doc", path, "--cars", "2", "--controller",
+                 "navigator", "--nav-scale", repr(1.0 / 300.0), "--log", out])  # fmt: skip
+check(rc == 0, f"--nav-scale runs ({rc})")
+z = np.load(out)
+meta = __import__("json").loads(str(z["meta"]))
+check(abs(meta["nav_scale"] - 1.0 / 300.0) < 1e-12 and meta["controller"] == "navigator",
+      f"and logs it: {meta.get('nav_scale')}")  # fmt: skip
+moved = float(np.max(np.hypot(z["x"][-1] - z["x"][0], z["y"][-1] - z["y"][0])))
+check(moved > 1.0, f"the navigator drove them at 1/300: {moved:.2f} m")
+rc = C.run(T.controller, T.PARAMS, argv=["--headless", "--frames", "2", "--gym", path,
+                                         "--nav-scale", "0.01"])  # fmt: skip
+check(rc == 2, "--nav-scale with --gym: refused (the gym's navigators plan at its own)")
 print(f"test_pycvc_gl_host_cars: {checks} checks OK")

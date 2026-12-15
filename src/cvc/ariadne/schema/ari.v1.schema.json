@@ -2919,6 +2919,14 @@
         "opacity_cubed": {"$ref": "#/$defs/flag"},
         "resolution": {"type": "integer", "minimum": 2, "maximum": 65536},
         "preset": {"$ref": "#/$defs/string"},
+        "fit_opacity": {
+          "$ref": "#/$defs/flag",
+          "description": "Fit the opacity to each volume's histogram until the model is edited: the background clear, then a cubed ramp (TRANSFER_FUNCTIONS.md section 6)."
+        },
+        "follow": {
+          "$ref": "#/$defs/string",
+          "description": "volume_render and volume_grid: draw through the model of the node with this id beside this one, instead of a model of its own."
+        },
         "vinay": {"$ref": "#/$defs/string", "description": "A Vinay colour table file (a URI)."},
         "color": {
           "type": "array",

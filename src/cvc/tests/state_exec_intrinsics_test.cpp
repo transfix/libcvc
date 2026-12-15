@@ -312,6 +312,78 @@ TEST_F(StateTreeIntrinsicsTest, StateSetTypedRefusesWhatIsNotOfTheType) {
   EXPECT_THROW(call("state-set-typed", {std::string("t.i")}), dsl_error);
 }
 
+// A typed write that changes only the type is a change: it fires, so replication carries it.
+// state-set, which writes text, keeps the rule that an equal text changes nothing.
+TEST_F(StateTreeIntrinsicsTest, StateSetTypedChangesTheTypeAloneAsAChange) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  root("t.n").value(1);
+  ASSERT_EQ(root("t.n").valueTypeName(), "int");
+  int fired = 0;
+  boost::signals2::scoped_connection c(root("t.n").valueChanged.connect([&] { ++fired; }));
+  call("state-set", {std::string("t.n"), std::string("1")});
+  EXPECT_EQ(root("t.n").valueTypeName(), "int") << "an equal text written as text keeps the type";
+  EXPECT_EQ(fired, 0);
+  call("state-set-typed", {std::string("t.n"), std::string("1"), std::string("std::string")});
+  EXPECT_EQ(root("t.n").valueTypeName(), "std::string");
+  EXPECT_EQ(fired, 1);
+  call("state-set-typed", {std::string("t.n"), std::string("1"), std::string("int")});
+  EXPECT_EQ(root("t.n").valueTypeName(), "int");
+  EXPECT_EQ(fired, 2);
+  call("state-set-typed", {std::string("t.n"), std::string("1")}); // its own type: no change
+  call("state-set-typed", {std::string("t.n"), std::string("1"), std::string("int")});
+  EXPECT_EQ(fired, 2);
+}
+
+// state-incr, state-swap and state-cas keep a node's type when the new text is that type's stored
+// form, and make it text otherwise, as they made every node before.
+TEST_F(StateTreeIntrinsicsTest, AtomicUpdatesKeepATypeTheValueFits) {
+  cvc::state &root = cvc::state::instance(app_ctx);
+  const auto type_of = [&](const char *path) { return root(path).valueTypeName(); };
+  root("c.i").value(5);
+  call("state-incr", {std::string("c.i")});
+  EXPECT_EQ(root("c.i").value(), "6");
+  EXPECT_EQ(type_of("c.i"), "int") << "an int counter stays an int";
+  call("state-incr", {std::string("c.i"), value_t(int64_t{-10})});
+  EXPECT_EQ(type_of("c.i"), "int");
+  call("state-incr", {std::string("c.i"), value_t(0.5)});
+  EXPECT_EQ(root("c.i").value(), "-3.5");
+  EXPECT_EQ(type_of("c.i"), "std::string") << "not an int: text";
+
+  root("c.d").value(0.5);
+  call("state-incr", {std::string("c.d")});
+  EXPECT_EQ(root("c.d").value(), "1.5");
+  EXPECT_EQ(type_of("c.d"), "double");
+  call("state-incr", {std::string("c.d"), value_t(0.5)});
+  EXPECT_EQ(root("c.d").value(), "2");
+  EXPECT_EQ(type_of("c.d"), "double") << "a whole double is still a double";
+
+  root("c.big").value(2147483647);
+  call("state-incr", {std::string("c.big")});
+  EXPECT_EQ(root("c.big").value(), "2147483648");
+  EXPECT_EQ(type_of("c.big"), "std::string") << "past int's range: text";
+
+  root("c.b").value(true);
+  call("state-swap", {std::string("c.b"), std::string("0")});
+  EXPECT_EQ(type_of("c.b"), "bool");
+  call("state-swap", {std::string("c.b"), value_t(true)});
+  EXPECT_EQ(root("c.b").value(), "true");
+  EXPECT_EQ(type_of("c.b"), "std::string") << "#t stores as true, not a bool's 1";
+
+  root("c.u").value(5u);
+  EXPECT_TRUE(std::get<bool>(
+      call("state-cas", {std::string("c.u"), std::string("5"), std::string("6")}).v));
+  EXPECT_EQ(type_of("c.u"), "unsigned int");
+  EXPECT_TRUE(std::get<bool>(
+      call("state-cas", {std::string("c.u"), std::string("6"), std::string("-1")}).v));
+  EXPECT_EQ(type_of("c.u"), "std::string") << "out of range: text";
+
+  call("state-incr", {std::string("c.new")});
+  EXPECT_EQ(type_of("c.new"), "std::string") << "a node never written is made text";
+  call("state-swap", {std::string("c.s"), std::string("7")});
+  call("state-swap", {std::string("c.s"), std::string("8")});
+  EXPECT_EQ(type_of("c.s"), "std::string") << "text stays text";
+}
+
 TEST(StateInspect, TypedValueText) {
   EXPECT_EQ(typed_value_text("bool", "TRUE"), "1");
   EXPECT_EQ(typed_value_text("bool", "0"), "0");
@@ -333,6 +405,24 @@ TEST(StateInspect, TypedValueText) {
   // The Itanium codes an unregistered type's typeid gives.
   EXPECT_EQ(typed_value_text("l", "-3"), "-3");
   EXPECT_THROW(typed_value_text("i", "x"), std::invalid_argument);
+}
+
+TEST(StateInspect, AtomicValueType) {
+  EXPECT_EQ(atomic_value_type("int", "7"), "int");
+  EXPECT_EQ(atomic_value_type("int", "-7"), "int");
+  EXPECT_EQ(atomic_value_type("int", "7.5"), "std::string");
+  EXPECT_EQ(atomic_value_type("int", "3000000000"), "std::string") << "out of range";
+  EXPECT_EQ(atomic_value_type("int", "+7"), "std::string") << "not int's stored form";
+  EXPECT_EQ(atomic_value_type("double", "2.5"), "double");
+  EXPECT_EQ(atomic_value_type("double", "2.50"), "std::string") << "not the shortest form";
+  EXPECT_EQ(atomic_value_type("bool", "1"), "bool");
+  EXPECT_EQ(atomic_value_type("bool", "true"), "std::string");
+  EXPECT_EQ(atomic_value_type("char", "x"), "char");
+  EXPECT_EQ(atomic_value_type("char", "xy"), "std::string");
+  EXPECT_EQ(atomic_value_type("std::string", "7"), "std::string");
+  EXPECT_EQ(atomic_value_type("", "7"), "std::string") << "never written: text";
+  EXPECT_EQ(atomic_value_type("cvc::bounding_box", "anything"), "cvc::bounding_box")
+      << "a type with no rule keeps its name";
 }
 
 // Two apps' inspectors read and write their own trees (no state outside the app).

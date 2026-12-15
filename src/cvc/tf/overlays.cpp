@@ -294,6 +294,56 @@ std::string overlay_bits_to_csv(unsigned bits) {
   return out;
 }
 
+model fit_opacity(const model &m, const std::vector<double> &histogram, double background_share) {
+  const std::size_t n = histogram.size();
+  if (n < 4)
+    return m;
+  std::size_t peak = 0;
+  for (std::size_t i = 1; i < n; ++i)
+    if (histogram[i] > histogram[peak])
+      peak = i;
+  const double top = histogram[peak];
+  if (!(top > 0.0) || !std::isfinite(top))
+    return m;
+  const bool low = peak < n / 4, high = peak >= n - n / 4;
+  if (!low && !high)
+    return m;
+  // The run of bins beside the peak, away from the near end, holding at least the share of its
+  // count; a single bin under it inside the run is a gap (a histogram finer than integer data
+  // leaves bins empty between populated ones), two in a row are the run's end.
+  const double floor = top * std::max(0.0, background_share);
+  const auto holds = [&](std::size_t i) { return histogram[i] >= floor; };
+  model out = m;
+  if (low) {
+    std::size_t last = peak;
+    for (std::size_t i = peak + 1; i < n; ++i) {
+      if (holds(i))
+        last = i;
+      else if (i + 1 >= n || !holds(i + 1))
+        break;
+    }
+    const double edge = double(last + 1) / double(n);
+    if (edge >= 1.0)
+      return m;
+    out.alpha = {{0.0, 0.f}, {edge, 0.f}, {1.0, 1.f}};
+  } else {
+    std::size_t first = peak;
+    for (std::size_t i = peak; i-- > 0;) {
+      if (holds(i))
+        first = i;
+      else if (i == 0 || !holds(i - 1))
+        break;
+    }
+    const double edge = double(first) / double(n);
+    if (edge <= 0.0)
+      return m;
+    out.alpha = {{0.0, 1.f}, {edge, 0.f}, {1.0, 0.f}};
+  }
+  out.opacity_cubed = true;
+  out.normalize();
+  return out;
+}
+
 std::string range_to_string(double lo, double hi) {
   std::string out;
   json::append_exact(out, lo);
