@@ -956,8 +956,9 @@ TEST(AriadneData, AGeneratorThatWritesItsOutputsNeedsNoDecoder) {
 
 // A generated dataset is its caller's: the generator reads what its params name relative to the
 // request's directory, so two callers in different directories with the same generator and params
-// get a dataset each, and so do a sandboxed caller and a local one, or two sandboxes. The same
-// request again, from the same directory, shares the one dataset.
+// get a dataset each, and so do a sandboxed caller and a local one, or two sandboxes, and a
+// request a mount's own process decodes (DataSpec::process) and one decoded here. The same request
+// again, from the same directory, shares the one dataset.
 TEST(AriadneData, AGeneratedDatasetIsKeyedByItsDirectoryAndSandbox) {
   cvc::app app;
   auto runs = std::make_shared<std::atomic<int>>(0);
@@ -987,10 +988,14 @@ TEST(AriadneData, AGeneratedDatasetIsKeyedByItsDirectoryAndSandbox) {
   const std::string two = store->bind("", request("two", "/docs/two", ""));
   const std::string boxed = store->bind("", request("boxed", "/docs/one", "mount:a"));
   const std::string other = store->bind("", request("other", "/docs/one", "mount:b"));
+  DataSpec in_process = request("in_process", "/docs/one", "");
+  in_process.process = "ui.docs.m"; // no route set: a made dataset with no files decodes nothing
+  const std::string apart = store->bind("", in_process);
   EXPECT_NE(one, two) << "two directories";
   EXPECT_NE(one, boxed) << "a sandboxed caller and a local one";
   EXPECT_NE(boxed, other) << "two sandboxes";
-  for (const char *name : {"one", "two", "boxed", "other"})
+  EXPECT_NE(one, apart) << "a mount's process and this one";
+  for (const char *name : {"one", "two", "boxed", "other", "in_process"})
     ASSERT_TRUE(store->wait(std::string("data.") + name, 30))
         << name << ": "
         << cvc::state::instance(app)("data." + std::string(name) + ".error").value();
@@ -1002,7 +1007,31 @@ TEST(AriadneData, AGeneratedDatasetIsKeyedByItsDirectoryAndSandbox) {
   // The same request from the same directory: the same dataset, made once.
   EXPECT_EQ(store->bind("", request("again", "/docs/one", "")), one);
   EXPECT_EQ(store->bind("", request("boxed_again", "/docs/one", "mount:a")), boxed);
-  EXPECT_EQ(runs->load(), 4);
+  EXPECT_EQ(runs->load(), 5);
+}
+
+// A made dataset's directory is one key however its path is spelled (a `..`, a trailing
+// separator), since the loader and a host each work a document's directory out their own way; a
+// URL's is as written.
+TEST(AriadneData, AGeneratedDatasetsDirectoryIsOneKeyHoweverItIsSpelled) {
+  TempDir t;
+  fs::create_directories(t.dir / "docs");
+  DataSpec a;
+  a.generate = "where";
+  a.params = R"({"terrain_file": "hills.raw"})";
+  a.base = (t.dir / "docs").string();
+  const auto key_at = [&](const std::string &base) {
+    DataSpec s = a;
+    s.base = base;
+    return cvc::ariadne::data_key(s);
+  };
+  const std::string key = cvc::ariadne::data_key(a);
+  EXPECT_EQ(key_at((t.dir / "docs" / ".." / "docs").string()), key);
+  EXPECT_EQ(key_at((t.dir / "docs").string() + "/"), key);
+  EXPECT_EQ(key_at("file://" + (t.dir / "docs").generic_string()), key);
+  EXPECT_NE(key_at((t.dir / "other").string()), key);
+  EXPECT_NE(key_at(""), key);
+  EXPECT_NE(key_at("https://example.com/docs/../docs"), key_at("https://example.com/docs"));
 }
 
 // A load running is what a host's settle waits for besides its requests (AppRuntime::idle;

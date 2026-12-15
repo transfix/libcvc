@@ -71,6 +71,10 @@ public:
 
   // Stand at rest at (x, y) facing yaw, the controller restarted (a respawn).
   void reset(double x, double y, double yaw);
+  // The robot carried, mid-stride, to stand at (x, y) facing YAW: moved rigidly (mujoco_robot::
+  // move_base), its pelvis at the same height over the ground there as here, its joints, speeds
+  // and the controller's state kept, so it walks on as it was walking. reset() stands it afresh.
+  void move_to(double x, double y, double yaw);
   // The command to track (vx, vy, wz in the heading frame), clipped to the policy's range; returns
   // what was kept. It is reached by a ramp (walk_limits).
   vec3 set_command(double vx, double vy, double wz);

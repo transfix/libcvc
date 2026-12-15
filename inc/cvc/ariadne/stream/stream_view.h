@@ -90,7 +90,8 @@ public:
 private:
   struct slot {
     std::string token;                 // the token this slot is subscribed to
-    stream_channel *bound = nullptr;   // the channel it subscribed against (switch / reopen check)
+    stream_channel *bound = nullptr;   // the channel it subscribed against, valid while
+    std::uint64_t install = 0;         // its token's install is this one (switch / reopen check)
     std::shared_ptr<subscription> sub; // null until bound, and after a release
     std::int64_t last_seq = -1;
     double frame_s = -1.0; // the steady clock's seconds at its last new frame

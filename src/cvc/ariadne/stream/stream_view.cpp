@@ -53,9 +53,9 @@ stream_view_puller::~stream_view_puller() {
   // Free each still-live channel's subscriber slot promptly; a gone channel needs nothing.
   for (auto &[key, s] : slots_)
     if (s.sub)
-      if (stream_channel *ch = stream_registry::for_app(app_).lookup(s.token))
-        if (ch == s.bound)
-          ch->unsubscribe(s.sub);
+      if (const stream_registry::live l = stream_registry::for_app(app_).find(s.token);
+          l.channel && l.install == s.install)
+        l.channel->unsubscribe(s.sub);
 }
 
 void stream_view_puller::set_decoder(const std::string &codec, frame_decoder decode) {
@@ -91,20 +91,24 @@ bool stream_view_puller::pull(const std::string &key, const std::string &token, 
   // Reconcile to the CURRENT channel for `token`: the lookup is cheap, and it is what lets the view
   // follow a token switch or a close/reopen under the same token instead of freezing on a dead
   // subscription (whose latest() keeps returning the last frame).
-  stream_channel *ch = stream_registry::for_app(app_).lookup(token);
-  if (s.sub && (s.token != token || s.bound != ch)) {
-    // Release the old subscription: unsubscribe only if its token still names the channel it was
+  // A stream closed and opened again under its token is a new install, even when its channel lands
+  // at the old one's address.
+  const stream_registry::live now = stream_registry::for_app(app_).find(token);
+  if (s.sub && (s.token != token || s.install != now.install)) {
+    // Release the old subscription: unsubscribe only if its token still names the install it was
     // made against (a closed or reopened one needs no unsubscribe; dropping the ref suffices).
-    if (stream_channel *old = stream_registry::for_app(app_).lookup(s.token))
-      if (old == s.bound)
-        old->unsubscribe(s.sub);
+    if (const stream_registry::live old = stream_registry::for_app(app_).find(s.token);
+        old.channel && old.install == s.install)
+      old.channel->unsubscribe(s.sub);
     s.sub.reset();
     s.bound = nullptr;
+    s.install = 0;
     s.last_seq = -1;
   }
-  if (!s.sub && ch) { // (re)bind; until the stream opens, ch is null and this retries next frame
-    s.sub = ch->subscribe(deliver_mode::latest);
-    s.bound = s.sub ? ch : nullptr;
+  if (!s.sub && now.channel) { // (re)bind; until the stream opens, none: retried next frame
+    s.sub = now.channel->subscribe(deliver_mode::latest);
+    s.bound = s.sub ? now.channel : nullptr;
+    s.install = s.sub ? now.install : 0;
     s.token = token;
     s.last_seq = -1;
     s.frame_s = -1.0;

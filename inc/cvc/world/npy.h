@@ -44,6 +44,11 @@ std::vector<std::uint8_t> npy_bytes(const std::vector<std::uint16_t> &data, int 
 // Read a 2-D .npy (v1 or v2, C order; f4, f8, i1, u1, i2, u2, i4 or u4, little-endian) as float32.
 // Throws std::runtime_error on a missing file, another layout or dtype, or a short body.
 std::vector<float> read_npy(const std::string &path, int &rows, int &cols);
+// The same, from the `size` bytes at `data` (`name` names them in errors): no file. The shape is
+// checked against the bytes before anything is allocated: a side past an int's range, or more
+// samples than the body holds, is refused.
+std::vector<float> read_npy_bytes(const std::uint8_t *data, std::size_t size, int &rows, int &cols,
+                                  const std::string &name);
 
 } // namespace world
 } // namespace cvc

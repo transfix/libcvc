@@ -115,6 +115,15 @@ section_stamp write_avatar_archetypes(cvc::app &app, const std::string &room_id,
       w.set({idx(i), "controllers", idx(j)}, a.controllers[j]);
     w.set_uint({idx(i), "controllers", "count"}, a.controllers.size());
     w.set({idx(i), "vehicle"}, a.vehicle);
+    // A reader from before skins skips them (it draws the robot); one the rules dropped goes.
+    const auto put = [&](const char *key, const std::string &value) {
+      if (!value.empty())
+        w.set({idx(i), key}, value);
+      else
+        w.remove({idx(i), key});
+    };
+    put("skin", a.skin);
+    put("skin_texture", a.skin_texture);
   }
   w.set_uint({"count"}, list.size());
   return w.commit(at, epoch);
@@ -144,6 +153,8 @@ bool read_avatar_archetypes(cvc::app &app, const std::string &room_id,
     for (std::uint64_t j = 0; j < m; ++j)
       a.controllers.push_back(r.text({k, "controllers", idx(j)}));
     a.vehicle = r.text({k, "vehicle"});
+    a.skin = r.text({k, "skin"});
+    a.skin_texture = r.text({k, "skin_texture"});
     list.push_back(std::move(a));
   }
   out = std::move(list);

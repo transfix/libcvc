@@ -86,7 +86,7 @@ struct DataSpec {
   // dataset, for one its owner remakes in place (a generated_world node's: DataStore::put);
   // without one the params name it. Either way `base` is part of it too (the generator resolves
   // the params' relative paths there), so the same params share one dataset only from one
-  // directory.
+  // directory, however its path is spelled.
   std::string generate;
   std::string params;
   // `uri: { arg: <name> }` (docs/roadmap/ARIADNE_SHELL.md 4.1): the uri is the document's argument
@@ -140,7 +140,8 @@ using DataDecoder = std::function<void(DataDecode &)>;
 
 // Register (or replace) `app`'s decoder named `as` (an empty decoder removes it). Every app
 // starts with the built-ins: files, bytes, text, json, mesh, heightfield, volume, city_bundle,
-// point_classes (a .vgr's classes, cvc/volume/point_classes.h, at `classes`),
+// point_classes (a .vgr's classes, cvc/volume/point_classes.h, at `classes`), nav_runs (a
+// cvc::nav::run_collection from a cvc.nav.runs/1 index and the files it names, at `runs`),
 // volume_grid_session (a volume grid session's JSON, cvc/volume/volume_grid.h, at `session`),
 // contours (a cvc::contour_stack, cvc/geometry/contours.h, at `contours`: .ser, .contour, .cvcc and
 // the other formats the app reads; a .ser's section files come from its archive or the page's
@@ -254,7 +255,8 @@ DataSaved data_save_files(cvc::app &app, const std::string &path, const std::str
                           const DataSaveOptions &options = {});
 
 // The store key of a request: a slug of its source and a hash of the request (uri, path, as; a
-// made one's generator, params or uri, as and base) and of its sandbox, when it has one.
+// made one's generator, params or uri, as and base) and of its sandbox and process, when it has
+// them.
 std::string data_key(const DataSpec &spec);
 
 // The local cache of downloaded archives, by hash: CVC_DATA_CACHE, else the user's cache directory
