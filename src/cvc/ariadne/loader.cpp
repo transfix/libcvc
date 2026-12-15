@@ -3000,6 +3000,7 @@ CVC_ARI_NOINLINE void group_keys(const YAML::Node &n, Widget &w) {
   w.layout = parse_layout(n["layout"]);
   w.size = parse_size(n["size"]);
   w.max_width = std::max(0.0, num(n, "max_width", 0.0));
+  w.scroll = flag(n, "scroll");
 }
 
 // A group or a panel, or a map with no widget type, `type` empty: a bare `{ children: [...] }` is a

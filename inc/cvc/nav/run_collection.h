@@ -52,9 +52,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cvc/world/world_family.h>
+#include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cvc {
@@ -79,6 +82,11 @@ struct run_value {
 // One episode or one training: its cells by column name.
 struct run_row {
   std::map<std::string, run_value> cells;
+  // Its world's cells (world.<param>, ...), shared by every episode on that world; null when the
+  // world is not resolved. get() looks in `cells` first, then here.
+  std::shared_ptr<const std::map<std::string, run_value>> world;
+  // Every cell, its own and its world's, by name.
+  std::map<std::string, run_value> all_cells() const;
   // A cell, or null when the row lacks the column.
   const run_value *get(const std::string &column) const;
   double num(const std::string &column) const;       // NaN when missing or text
@@ -95,13 +103,20 @@ struct run_metric {
 class run_collection {
 public:
   // Open indexes, run logs, training histories and directories. A directory reads its
-  // index.jsonl when it has one, and is otherwise indexed in memory (index_directory). Throws
+  // index.jsonl when it has one; else every index beneath it (index.jsonl or *.runs.jsonl, each
+  // relative to its own directory: a campaign's cells side by side); else it is indexed in memory
+  // from its run logs and histories (index_directory). Throws
   // std::runtime_error for a path that does not exist, or an index that is not cvc.nav.runs/1.
   static run_collection open(const std::vector<std::string> &paths);
 
   // One index's text; its relative paths resolve against `base` (a directory, or "").
   // `source` names it in the rows' `source` column and in notes.
   void add_index(const std::string &text, const std::string &base, const std::string &source);
+  // The same, reading the files it names (its families and spec registry) through `read`: a path
+  // (base joined with the index's relative path, '/'-separated) to the file's text, throwing when
+  // there is none. A data decoder reads them from its dataset's files this way.
+  void add_index(const std::string &text, const std::string &base, const std::string &source,
+                 const std::function<std::string(const std::string &)> &read);
   // A cvc.world_family/1 file's text: its members resolve.
   void add_family(const std::string &family_json);
   // world_registry lines ({"id": ..., "spec": {...}} or a bare spec per line): those ids resolve.
@@ -140,7 +155,9 @@ private:
   std::vector<std::string> notes_;
   // family id -> the family; world id -> its spec's params (as cells)
   std::map<std::string, world::world_family> families_;
-  std::map<std::string, std::map<std::string, run_value>> worlds_;
+  std::map<std::string, std::shared_ptr<std::map<std::string, run_value>>> worlds_;
+  std::map<std::pair<std::string, std::uint64_t>, std::string>
+      member_ids_; // (family, member) -> id
   bool keys_set_ = false;
 };
 
@@ -219,6 +236,12 @@ struct run_contrast {
   run_trend trend;
   std::string to_json() const;
 };
+
+// The edges `bins` resolve to over `rows`: its own edges, or its quantiles' of the per-world
+// values (one value per `cluster`); empty for no column or `each`. A caller that bins several
+// subsets on the same edges passes them back as `edges`.
+std::vector<double> run_bin_edges(const run_collection &c, const std::vector<std::size_t> &rows,
+                                  const run_bins &bins, const std::string &cluster = "world");
 
 // The mean of `metric` per group and bin, with the cluster bootstrap's interval.
 run_aggregate aggregate(const run_collection &c, const std::vector<std::size_t> &rows,

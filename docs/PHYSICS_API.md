@@ -137,6 +137,13 @@ The physics headers stay standard-library only by forward-declaring the two type
 
 - **Body operations:** `add_body`, `remove_body`, `contains`, `state`, `set_state`, `add_force`
   (applied through the next step), `add_impulse` and `move_kinematic`.
+- **Kinematic bodies** move at their own velocities (`body_desc`, `set_state`), or to the poses
+  `move_kinematic` gives. A body reaches a pose at the end of the next step, at the velocities
+  that take it there in `fixed_dt`, so it pushes the dynamic bodies it passes, and `state()`
+  reads those velocities after the step. If the step after that has no new pose, the body holds
+  still at the last one: both velocities go to zero, so it does not drift on along them.
+  `set_state` gives it velocities to move on at again. Both backends work this way, and a save
+  taken between a pose and the step after it restores to the same run.
 - **Forces at a point and torques:** `add_force_at(id, force, point)` applies a world-frame force
   (N) at a world-frame point (m, world coordinates, not the floating origin's offsets), so off the
   centre of mass it also torques the body by `(point - com) x force`. `add_torque(id, torque)`

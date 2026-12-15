@@ -81,7 +81,7 @@ windows:
   - include: volume_grid
     args: { node: grid, title: Volume grid contours, view_size: 360 }
     pos: [8, 30]
-    size: [1180, 640]
+    size: [800, 720]
 
 scene:
   chrome: false

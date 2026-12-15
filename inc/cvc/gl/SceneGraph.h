@@ -101,7 +101,8 @@ public:
   // one.
   //
   // DIRECTIONAL — a sun, described the way you actually think about one:
-  // azimuth (compass bearing, 0 = +Y, growing towards +X) and elevation
+  // azimuth (seen from above the sun sits toward (sin a, -cos a): 0 toward -Y,
+  // shining toward +Y, 90 toward +X, growing counter-clockwise) and elevation
   // (degrees above the horizon). Returns an id for later edits.
   //
   // SHADOW COST, and why you may want a spot instead: VTK bakes a directional
@@ -287,12 +288,15 @@ public:
 
   // Spend the shadow maps on a sphere around (x, y, z) of `radius` world units instead of the
   // whole scene. VTK fits each light's map to everything there is, so over a city a 4096 map
-  // gives several metres a texel and a vehicle no shadow at all. Focused, each light's map is
-  // aimed from the light at the sphere and just covers it (a spot keeps its own position, a
-  // directional light looks along its direction at it); whatever lies between the light and the
-  // sphere still casts into it. Outside the map the scene is lit, unshadowed, and the shadows
-  // fade out over its last tenth so its edge never shows. A follow camera's subject is the usual
-  // focus: move it every frame, and the maps re-bake when it has moved a fiftieth of the radius.
+  // gives several metres a texel and a vehicle no shadow at all. Focused, each light's map covers
+  // the sphere: the light's view stays the one it has unfocused (a spot's from its position, a
+  // directional light's along its direction) and only its window narrows to the sphere, with
+  // whatever lies between the light and the sphere still casting into it. Outside the map the
+  // scene is lit, unshadowed, and the shadows fade out over its last tenth so its edge never
+  // shows. A follow camera's subject is the usual focus: move it every frame, and the maps
+  // re-bake when it has moved a fiftieth of the radius. The window moves over the scene in whole
+  // texels and takes its size from a fixed ladder (eight steps to a doubling, held a step down),
+  // so a moving focus moves no shadow; the map is up to a step or two wider than the sphere.
   // radius <= 0 is clearShadowFocus().
   void setShadowFocus(double x, double y, double z, double radius);
   void clearShadowFocus();

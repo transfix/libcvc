@@ -2028,6 +2028,15 @@ scene:
 - **Not yet:** metallic, roughness, normal and emissive textures; an image as the environment;
   the materials a glTF model carries.
 
+**Lights.** A scene's `lights:` (spec §9.7) are directional lights, spots and fills, or a rig. A
+directional light is a sun: `azimuth` and `elevation` in degrees, `pos` and `target` unused. Seen
+from above, the light sits toward (sin a, -cos a): azimuth 0 puts it toward -y, so it shines
+toward +y, 90 toward +x, and it grows counter-clockwise; elevation is above the horizon. A rig's
+`key: { azimuth }`, a cloud deck's `sun_az` and its `wind_az` (the way the wind blows) count the
+same way ([`SceneGraph.cpp`](../src/cvcGL/SceneGraph.cpp)'s `sunPosition`). A camera's `azimuth`
+and a vehicle's `heading` count from +x instead, so a light at azimuth a sits where an orbit
+camera at a - 90 does.
+
 **Volumes and shadows.** A volume node (`volume`, `volren`, `volslice`) casts nothing into the
 scene's shadow maps (`shadows:`): its picture is no surface the maps can hold. A `volren` node's
 raycaster has
@@ -2722,6 +2731,9 @@ scene:
   share/cvc-scenes/shared, load: lazy } }` and, on each crate, `model: { data: crate, file:
   WoodenCrate.glb }` (cvcGL's `node_model_look`, `boxed_model_state`, `set_boxed_model`,
   [`vehicle_view.h`](../inc/cvc/gl/ariadne/vehicle_view.h)).
+- **A kinematic body** moves at its `velocity` and `angular_velocity` from the start: forces and
+  contacts never change them, and it pushes the dynamic bodies it meets. A document cannot pose
+  one yet; a pose entity's chassis (below) is a kinematic body the world poses.
 - **Placement.** Each body starts at its node's world pose, composed from the scene's transforms
   (a nested node's included).
 - **Stepping.** The world runs on `app.world_clock()`, driven as `clock: {}` would drive it, and
@@ -4601,6 +4613,29 @@ How each backend does it:
   The terminal backends lay a window out after its widgets are drawn, so the line is the
   window's there. The capability token `group.max_width` (§5.7) says a host understands the key;
   an older host warns that it is unknown and draws the group at the room it has.
+- **A column that scrolls on its own (`scroll: true`, ImGui).** A group's `scroll: true` draws its
+  children in a region as wide as the line and as tall as the room left below it in its window,
+  which scrolls them by itself: a column of tools taller than the window scrolls beside the views
+  in the grid's other column, which stay where they are, and the window has no scroll bar. In a
+  grid's cell the room is still the window's, less the cell's padding, as for a view's `fill:`
+  (§5.18). In a window that fits its content (no `size:`) the children are drawn inline, as the
+  window fits them; from the user's first resize the region follows the window. The volume grid's
+  tools are one:
+
+  ```yaml
+  - type: group
+    layout: { kind: grid, col_widths: ["100%", 380] }
+    children:
+      - include: views
+      - type: group
+        scroll: true
+        children:
+          - include: tools
+  ```
+
+  The terminal backends draw the children inline, in the window's own scrolling. The capability
+  token `group.scroll` (§5.7) says a host understands the key; an older host warns that it is
+  unknown and draws the group inline.
 - **The terminal backends** lay a window with no size out at its content's size every frame,
   and cascade new windows instead of flowing them. That size is the content's natural one: content
   that stretches to the line's end (a clickable group's card, a message field) takes the window's
@@ -5640,9 +5675,12 @@ when it registers their schema (§14.5).
 | `f2d` | a `cvc::mol::f2d_molecule` as F2Dock's `.f2d`, as TexMol's F2DGenerator wrote it |
 | `f2d_points` | a `cvc::mol::f2d_points` as TexMol's points file |
 
-A relative FILE is the document's directory's. A document whose directory is a URL (an `https://`
-one) writes no file. In a browser the file downloads under its name instead. A host adds encoders
-with `register_data_encoder`.
+A relative FILE is the calling document's directory's: a mounted document's programs save in its
+own, where its `data-load` reads. A sandboxed document granted the verb writes only within its own
+directory (a `file:` one's; any other sandboxed document nowhere): a FILE that leaves it is a
+`PermissionError`. A document whose directory is a URL (an `https://` one) writes no file. In a
+browser the file downloads under its name instead. A host adds encoders with
+`register_data_encoder`.
 
 A whole dataset saves as its files: `(data-save-files NAME TARGET [EXPORTS])`, or a host's
 `data_save_files`, writes every file the store holds for it at its path, as a directory TARGET, or
@@ -5718,7 +5756,8 @@ or host can write as well.
 - `(data-generate NAME GENERATOR [PARAMS])` points `data.NAME` at a made dataset, PARAMS a JSON
   object string: `(data-generate "world" "generated_world" "{\"seed\": 7}")`.
 - Both resolve a relative path against the directory of the calling program's document: a mounted
-  document's programs use its own, as its `data:` block does.
+  document's programs use its own, as its `data:` block does. So do `data-save` and
+  `data-save-files`.
 - `(data-open NAME FILE [AS])` points `data.NAME` at a file the user picked and starts reading it.
   FILE is a handle that `file-dialog` or `file-pick` returned (§5.32, §10.8), or the dict they
   return. The file goes through the same decoders as a fetched one (AS, else by its name: a
@@ -5834,6 +5873,8 @@ windows:
 | `on_pick` | With `input: pick`, an action run on each pick (a program, or a bare name for a host handler), with an `event` dict of the same fields. The picked node's own `on_pick:` (below) runs as well. |
 | `pointer` | A state key (bound like `bind:`) the view writes a pick's fields under, with `phase` `hover` and `button` 0, whenever the pointer moves over it with no button down: a probe that follows the pointer. In an orbit view each move costs a cell pick. |
 | `refresh_hz` | Draw the scene at most this many times a second, and show the last picture in between (below). `0` or unset: every frame. |
+| `width`, `height` | Its size in logical px. `width` unset is the room across; `height` unset is 3/4 of the width. |
+| `fill` | `true` makes it as wide as the room across and as tall as the room left below it in its window. A share, `"N%"` or a number between 0 and 1, makes it that share of the room below, so views stacked in a window share its height: the first `fill: 50%`, the last `fill: true` (the `volume_grid` component's slice view and 3D view, §6.5). In a grid's cell (§5.3) the room is the cell's across and the window's below. A window that fits its content has no room to share: there a filling view is its `width` by `height`, the size the window opens at, and once the user resizes the window the view follows it. |
 
 **Where its keys resolve.** `pick:` (and its default), `pointer:` and `axis: { bind }` resolve as
 `bind:` does: in the scope the widget sits in, the document's prefix or a `load:`ed module's
@@ -6229,7 +6270,7 @@ draws into the window's texture. A viewport anywhere else shows it with
 which mirrors the scene's own viewport, its camera `<sub>.viewers.<view>.camera`. Views of a
 mounted scene are named after the mount, so two documents' views of one name never meet.
 `fill: true` makes a viewport as wide and as tall as the rest of its window (the scene window's
-does).
+does), and `fill: 50%` half as tall, so views stacked in a window share it (the table above).
 
 Only cvcGL's windowed host draws a mounted document's scene. `ari` on FTXUI or tvision has no scene
 adapter (no `gl.scene`): a `mounts:` slot there refuses a document with a scene, and a `load:`'s
@@ -8176,7 +8217,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `card` | a card in a list: avatar / title / subtitle / timestamp header, body, `media` and `actions` slots; its args are state keys, so a `repeat:` includes one per item (not a window: embed it) |
 | `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; `(table-fit T FIT DEFAULT)` for a page of the rows that fit a table with `fill: true`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
 | `transfer_function`, `transfer_function_editor` (`volume/`) | any node's `transfer_function` model (args `node`, `id`): the ColorTable2 editor with histogram / contour spectrum / contour tree layers — see [`TRANSFER_FUNCTIONS.md`](TRANSFER_FUNCTIONS.md) |
-| `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) (`volume/`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
+| `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) (`volume/`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`, `tools_width`): VolumeGridRover's slice view under an XY / XZ / ZY switch over a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the views filling what the window leaves beside the tools' column, so they follow it as it is resized, the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
 | `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) (`volume/`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
 | `volume_filters` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) and VolumeRover2's four filters on it as a `volume.filter-start` job (§5.17): bilateral, contrast enhancement, anisotropic diffusion and GDTV, each with only its own parameters shown (`volume_filter_params`' keys under arg `keys`, default `volume_filters`), Run, Stop, Apply (the result put back with `data-put`, so every view of the dataset redraws), Original (`data-reload`), and a progress bar naming the filter's pass. Its functions come with the import: call `(volume-filters-step KEYS DATA)` from `on_tick` to apply each result once its job ends (`KEYS.apply`, the *Apply when done* box). Demo: `volume_filters.ari` |
 | `material_classes` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) classified into materials by V11b's EM fit ([MATERIAL_CLASSES.md](MATERIAL_CLASSES.md)) as a `volume.materials-start` job, with PP1's generated panel over the parameters at `<job>.params.*` (arg `job`, default `material_classes`), Run, Stop, Defaults and each class's role, mean and share. Call `(material-classes-step JOB RESULT)` from `on_tick`: once a run is done it puts the labels in the dataset RESULT (arg `result`, default `volume`) as the outputs `labels` (each voxel's class) and `roles` (its role index, 0 air .. 6 bone, when the values look like HU). arirov includes it |
@@ -11229,11 +11270,13 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   which the registry's SHA-256 checks. A scene may build on the built-in Stanford bunny (a mesh
   source named `stanford.bunny`, or any `.bunny` path with no scheme), whose reader opens no file.
   A `data:` entry that names a generator refuses the mount (native code over its parameters); a
-  granted `(data-generate)` runs, as it does for a local document. A picture's or a video's fetched
-  bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's (`isom`, `mp41`,
-  ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one. A dataset or a scene
-  file off the list refuses the mount, named (a heightfield's DEM among them); a picture or a video
-  fails in its widget (arigl-web's player too), and the refusal is posted to the feed once.
+  granted `(data-generate)` runs, as it does for a local document: granting it trusts every
+  registered generator, the files its parameters name and the work they ask for. A picture's or
+  a video's fetched bytes must be PNG, JPEG or MP4 by their signature; an MP4 is a video brand's
+  (`isom`, `mp41`, ...), so an AVIF or HEIC picture, which has the same `ftyp` box, is not one.
+  A dataset or a scene file off the list refuses the mount, named (a heightfield's DEM among
+  them); a picture or a video fails in its widget (arigl-web's player too), and the refusal is
+  posted to the feed once.
 - **What it fetched**, not only its URI. A dataset's bytes that are an archive or a compressed
   file (a `.glb` holding a zip) are not unpacked, and each file is checked again by the name it
   arrived under (a redirect's) before a decoder picks its reader by it. A model is read as a

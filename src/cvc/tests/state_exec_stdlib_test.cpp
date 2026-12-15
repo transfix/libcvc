@@ -676,6 +676,34 @@ TEST(StdlibSlicedTest, ADslFunctionNeedsARunningProgram) {
             std::string::npos);
 }
 
+// --- collections.sort ----------------------------------------------------------------------
+
+// One order whatever a list mixes: nil first, then numbers by value (ints and floats together,
+// NaN after every other number), then strings by bytes, then every other value in the order it
+// came. The same however the work is sliced.
+TEST(StdlibSortTest, MixedValuesSortInOneOrder) {
+  const std::string mixed = "(list \"b\" (list 2) nan 3 #t nil (dict \"k\" 1) 2.5 \"a\" -inf "
+                            "(not #t) -1 (list 1) 10 \"B\" nil inf nan 1 (dict \"k\" 0))";
+  for (const std::size_t slice : {0u, 1u, 3u, 64u}) {
+    SCOPED_TRACE(slice);
+    sliced_scheduler s(slice);
+    EXPECT_EQ(s.run("(collections.sort " + mixed + ")").first,
+              "(nil nil -inf -1 1 2.5 3 10 inf nan nan \"B\" \"a\" \"b\" (2) #t {\"k\": 1} #f (1) "
+              "{\"k\": 0})");
+    EXPECT_EQ(s.run("(collections.sort (list 2 \"x\" \"y\" 1))").first, "(1 2 \"x\" \"y\")");
+  }
+}
+
+// Two ints compare exactly, past where a double tells them apart; an int and a float equal by
+// value keep the order they came in.
+TEST(StdlibSortTest, NumbersByValue) {
+  sliced_scheduler s(3);
+  EXPECT_EQ(s.run("(collections.sort (list 9007199254740993 9007199254740992))").first,
+            "(9007199254740992 9007199254740993)");
+  EXPECT_EQ(s.run("(collections.sort (list 1 -0.0 0 0.5 -0.0 nan -1))").first,
+            "(-1 -0 0 -0 0.5 1 nan)");
+}
+
 // --- collections.sort-by -------------------------------------------------------------------
 
 namespace {

@@ -360,6 +360,15 @@ the document to open, and leaves such as its `args`, `argv` (§8.1, `args:`), `g
     `error` the reason. An open entry's programs, windows and menus go, as at Quit, and its state
     stays. The entry is never opened in the reader's own process instead. Nothing restarts it;
     opening it again starts another process.
+  - Its programs run in its process: its `init:`, its `on_tick:`, every handler and what they
+    spawn. They reach files, the network and the rest of the reader only through host verbs,
+    which the reader runs for them, checked against the entry's sandbox and its grants as they
+    are at the call. Its writes reach the reader's state only under the entry's own subtree, never
+    a key the reader keeps there (`tree.*`, `ariadne.*`, `args`, `argv`, and a running world's
+    keys), and only within its memory cap.
+  - The reader confines the process where the platform lets it, so that it opens no file, no
+    connection and no process of its own. An entry whose process is not so confined shows *not
+    isolated* on its badge.
   - A reader that cannot start such processes opens the entry in its own process, sandboxed as
     any `file:` or `remote:` entry is, and adds *not isolated* to its badge.
   - A malformed `processes:` warns. One that is not a map runs every entry in the reader's own
@@ -1779,14 +1788,18 @@ Each entry is one light, or a rig of several.
 
 - **A light** has a `kind`: `directional` (the default), `spot` or `fill`; any other is
   `directional`. A directional light's direction is its `azimuth` (degrees) and `elevation`
-  (degrees above the horizon; 45 by default); `pos` and `target` do not apply. A spot or fill
+  (degrees above the horizon; 45 by default); `pos` and `target` do not apply. Seen from above,
+  the light sits toward (sin a, -cos a): azimuth 0 puts it toward -y, shining toward +y, and 90
+  toward +x, so it grows counter-clockwise. A camera's `azimuth` and a vehicle's heading count
+  from +x instead. A spot or fill
   light shines from `pos` toward `target` in a cone of `cone` degrees (45). `intensity` (1) and
   `color` (`[1, 1, 1]`) apply to each.
 - **A rig** (`rig:` `three_point`, `overhead`, `dramatic` or `flat`; any other is `three_point`) is
   a whole lighting setup. It is aimed at `stage: {center, radius}`, or else framed on what the
   nodes drew. Its tuning keys (`sun`, `key`, `fill`, `back`, `warmth`, `environment`, `ambient`,
   `wash`) each change one part of the preset, and a key left out keeps the preset's. `sun: true`
-  makes the key light a directional sun over the whole scene. `wash: 0` removes the overhead ring.
+  makes the key light a directional sun over the whole scene. The key's `azimuth` places it
+  around the stage as a directional light's places it. `wash: 0` removes the overhead ring.
 
 A light that cannot be created warns. **Guide:** §5.4.
 
@@ -2063,7 +2076,13 @@ A node's rigid body in the scene's physics world: the motion alone (`dynamic`, `
 `static`), or a map.
 
 - **Motion.** `dynamic` (the default; `static` for a heightfield), `kinematic` or `static`. A
-  static body never moves. Another value warns and is `dynamic`.
+  static body never moves. Another value warns and is `dynamic`. A kinematic body moves at its
+  start `velocity` and `angular_velocity`: forces and contacts never change them, and it pushes
+  the dynamic bodies it meets. A kinematic body the world gives poses (a pose entity's chassis,
+  the guide's §5.4) reaches each pose at the end of the next step, at the velocity that takes,
+  so it pushes what it passes, and holds still there until it is given another. A timed pose is
+  reached along a straight line over its span, its angles turning the short way; a pose past the
+  jump distance (20 m) is taken at once and pushes nothing.
 - **Shape.** `auto` (the default) collides with what the node draws: a heightfield as terrain, a box
   or sphere primitive as itself, a plane as a thin slab under it, any other mesh as its convex hull
   (dynamic or kinematic) or itself (static). `box` and `sphere` on another mesh fit its bounds;
@@ -2406,7 +2425,8 @@ not shown; it titles the group as a tab and names it as a grid.
 - `col_widths:` and `row_heights:` size the tracks. Each is an extent: px; `"N%"`, a share; a
   number between 0 and 1, a share of that percent; or `0` or `auto`, the content's size.
   `borders:` draws the seams between cells: `inner`, `outer`, `all` or `none` (the default), in its
-  `color:`.
+  `color:`. In a window that fits its content (no `size:`), a cell right of a share column does
+  not widen the window: a widget there wider than its cell (a tab bar's full titles) is cut to it.
 - With `layout: {resizable: true}` the user drags the seams. With `row_heights:` the grid is a
   stack of panes, whose heights persist at `tree.<id>.tracks`; otherwise its column widths persist
   at `tree.<id>.columns`. Each is comma-separated px, one entry per track, 0 for a track left at
@@ -2414,6 +2434,10 @@ not shown; it titles the group as a tab and names it as a grid.
   tree. The reader seeds the grid from the key before it opens, and writes back what the user
   dragged.
 - `size:` is the least area its `background:` takes. It does not size the children.
+- `scroll: true` draws the children in a region as wide as the line and as tall as the room left
+  below it in its window (in a grid's cell, the window's, less the cell's padding), which scrolls
+  them on its own, so the window does not scroll for them. In a window that fits its content the
+  children are drawn inline. A backend with no such regions draws them inline.
 - `background:`, `context_menu:`, `hover:` and the pointer handlers are §10.2's.
 
 **Guide:** §5.3, §5.12, §5.19, §7.1.
@@ -2609,9 +2633,15 @@ An editor for every key under `root:`, a key or a list of them, each drawn from 
 
 - **The editor a key gets:** a read-out for a read-only key or `access: telemetry`; a combo for
   `choices`; for a `type`, a checkbox (`bool`), an integer (`int`), a number (`number`) or a text
-  field (anything else); without a type, a numeric editor, its kind from its unit, for a key with
-  a `unit` or with a `min` and a `max`; otherwise a text field. A number or an integer with a `min` and a `max` is a slider over them,
-  moving by ratio when `scale` is `log` or the range is positive and spans 100 times or more.
+  field (anything else). Without a type, a key with a `unit`, or with a `min` and a `max`, whose
+  value is a number gets: with no unit, a checkbox when its range is 0 to 1 and an integer
+  otherwise; with a unit of `tick`, an integer; with any other unit, a number, its unit after it.
+  Any other key gets a text field. A number or an integer with a `min` and a `max` is a slider
+  over them, moving by ratio when `scale` is `log`, or when it is not `linear` and the range is
+  positive and spans 100 times or more.
+- **The tooltip**, where the backend shows tooltips (§10.5), gives a key's path, its description
+  (its comment), its unit, its range, its default, and when a change applies, from `access`:
+  `knob` at once, `build` when next built, `command` as an input, `telemetry` never (read-only).
 - **Branches** under a root are groups: the keys first, in name order, then the branches.
   `groups:` lists branches to put first among their siblings, each a key, `{key: title}` or
   `{key: {title, help, open}}`. A branch with nothing shown under it is left out.
@@ -3327,6 +3357,12 @@ or a mounted document's (`scene: {mount: <as>}`). cvcGL's GL hosts register it
   `viewers.<view>.pick`), resolved as `bind:` is, then runs `on_pick:` with them in `event`.
   `pointer:` names a key the view writes a hover pick under.
 - Its right-click menu's `event` carries the pick at the click (§10.2, `context_menu:`).
+- Its size: `width:` in logical px (unset or 0: the room across) by `height:` (unset or 0: 3/4 of
+  the width). `fill: true` makes it the room across by the room left below it in its window; a
+  share, `"N%"` or a number between 0 and 1, makes it the room across by that share of the room
+  below, so views stacked in a window share its height. In a grid's cell the room below is still
+  the window's, less the cell's padding. In a window that fits its content (no `size:`, not
+  resized by the user) a filling view is its width by its height.
 - A scene the host has not realized draws a line of text saying so.
 
 **Guide:** §5.18.
@@ -3454,6 +3490,10 @@ persisted under one backend holds under another.
 
 A custom type's handler is a backend's or a host's: where neither has one, the widget is a
 placeholder (§10.4).
+
+Beyond these rules a backend's look is its own: the glyphs, spacing and layout it draws a widget
+with, a settings editor's rows and columns among them. This file does not specify them, and a
+document must not depend on them.
 
 ## 11. Built-ins
 
@@ -3972,8 +4012,10 @@ Indices and lengths count code points.
 
 - `map`, `filter` and `reduce` take the list first. `f` is a closure or a native function; a
   closure runs as the program's own steps, under the read lane's rules when called there.
-- `sort` compares numbers by value and strings by their bytes. A list that mixes numbers and
-  strings, or holds other values, sorts in an order this section does not fix.
+- `sort` orders any list, whatever it mixes: nil first; then numbers by value, ints and floats
+  together, NaN after every other number; then strings by their bytes; then every other value
+  (a bool, a list, a dict, a function), in the order it came. These are the ranks `sort-by`
+  gives its keys.
 - `sort-by`'s `key` is a string, a dict element's field, or an int, a list element's index;
   anything else is an error. Numbers compare by value and come before strings. Strings compare
   naturally: a run of digits against a run of digits by its number, so `"1.9"` comes before
@@ -4369,21 +4411,25 @@ has stopped a call is a `RuntimeError`.
 | Verb | Arguments | Result |
 |---|---|---|
 | `data-load` | name uri [as [path]] | the dataset's path; it loads in the background, and a failure shows in its status. For a sandboxed caller, a URI it may not read or a format off the sandbox's list is a `PermissionError` |
-| `data-generate` | name generator [params] | the dataset's path; `params` is JSON text, `{}` by default |
+| `data-generate` | name generator [params] | the dataset's path; `params` is JSON text, `{}` by default; a sandboxed caller's request is its own dataset, never a local caller's, and the files its generator makes are not checked against the sandbox's formats |
 | `data-open` | name file [as] | the dataset's path; `file` is a `file-dialog` or `file-pick` handle, or the dict they return; it is read in the background, its `uri` `picked:N/<name>`. A handle the app does not hold is a `ValueError`; a format off the sandbox's list, for a sandboxed caller, a `PermissionError` |
 | `data-reload` | name | the dataset's path, or `""` when `name` names none |
 | `data-put` | name item value | the dataset's path; `value` is a data object stored as `item` |
 | `data-new` | name | the dataset's path: a new, empty dataset held in memory, `ready` at once with `rev` 1, which nothing reloads |
 | `data-close` | name | `#t`, with `data.<name>` gone (and the store's node, for one `data-new` made or a picked file no other entry names); `#f` when `name` named none |
-| `data-save` | path file [as] | true; nothing at `path`, no encoder or a failed write is a `RuntimeError` |
-| `data-save-files` | name target [exports] | where it wrote |
+| `data-save` | path file [as] | true; nothing at `path`, no encoder or a failed write is a `RuntimeError`; for a sandboxed caller, a `file` outside its own directory a `PermissionError` |
+| `data-save-files` | name target [exports] | where it wrote; for a sandboxed caller, a `target` outside its own directory is a `PermissionError` |
 | `data-status` | name | the dataset's status text, `""` when unknown |
 | `data-files` | name | a list of the dataset's file paths |
 | `data-file` | name path | one file's contents as bytes, or nil |
 
-- `data-load` and `data-generate` resolve a relative path against the directory of the calling
-  program's document (§4.4): for a mounted document's programs, its own. Two `data-generate`
+- `data-load`, `data-generate`, `data-save` and `data-save-files` resolve a relative path
+  against the directory of the calling program's document (§4.4): for a mounted document's
+  programs, its own. Two `data-generate`
   calls with the same generator and params share one dataset only from the same directory.
+- A granted `data-generate` runs for a sandboxed caller as for a local document: the generator
+  runs in the reader's own process, reads the files its `params` name and has no bound on its
+  work. Granting it trusts every registered generator that far.
 - `data-put`'s `item` is one word and not one of the store's own keys; otherwise a `ValueError`.
 - `data-save-files` from a document that is not local is a `RuntimeError`.
 
@@ -4719,18 +4765,12 @@ passed to `apply`, so it only warns; `requires:` is the authoritative list. A ca
 
 ## 12. Where libcvc 4.0.16 differs
 
-None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
-libcvc to be fixed in the code, until it is fixed.
+Each difference is a defect in libcvc, to be fixed in the code, and is listed here until it is
+fixed.
+
+- §4.4: no platform's process for a `mounts:` entry is confined yet, and such an entry shows
+  *not isolated* only where the reader cannot start such processes at all.
 
 ## 13. Not yet specified
 
-These are normative only through the schema, for now; the guide describes them.
-
-- The look of each backend's widgets (glyphs, spacing, layout), beyond §10.5's rules, and the
-  settings editor's table of fields (the guide's §4).
-- The direction a directional light's azimuth measures from (the guide's §5.4 and the code
-  disagree on it).
-- How a `kinematic` body moves between the poses it is given.
-- Where the programs of a `mounts:` entry with a process of its own (§4.4, `processes:`) run, and
-  what confines that process. libcvc 4.0.16 starts the process, watches it, keeps a copy of the
-  entry's state in it, and runs the entry's programs there (the guide's §6.8).
+None. A part of a document found unspecified later is listed here until it is specified.

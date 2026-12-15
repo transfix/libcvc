@@ -12,6 +12,7 @@
 #define __CVC_ARIADNE_STREAM_STREAM_REGISTRY_H__
 
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -53,12 +54,22 @@ public:
   void uninstall(const std::string &token, stream_channel *ch);
   // The live channel for `token`, or nullptr.
   stream_channel *lookup(const std::string &token) const;
+  // The live channel for `token` and its install: every install is numbered anew in this
+  // registry, so a stream closed and opened again under its token (a token is the stream's scope
+  // and id) is told from the one before, even when its channel lands at the same address. A
+  // consumer keeps the install it subscribed against, and compares it. {nullptr, 0} for none.
+  struct live {
+    stream_channel *channel = nullptr;
+    std::uint64_t install = 0;
+  };
+  live find(const std::string &token) const;
   std::size_t size() const;
 
 private:
   stream_registry() = default;
   mutable std::mutex mu_;
-  std::unordered_map<std::string, stream_channel *> by_token_;
+  std::unordered_map<std::string, live> by_token_;
+  std::uint64_t installs_ = 0;
 };
 
 } // namespace stream
