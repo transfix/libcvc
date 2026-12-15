@@ -629,6 +629,7 @@ void sim_world::step(int num_threads) {
   cp.reach_tol = cfg_.reach_tol;
   cp.a_max = cfg_.veh.a_max;
   cp.dt = cfg_.veh.dt;
+  cp.progress_scale = cfg_.carrot_progress_scale;
   // carrot_ is a member so renderers can visualize each agent's live steering
   // target (carrots_world) — the FSM's output, not just its consequence.
   carrot_.assign(static_cast<std::size_t>(2) * n_, 0.0f);

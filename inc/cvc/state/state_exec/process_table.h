@@ -243,16 +243,23 @@ private:
     level *into = nullptr; // that level, when it is to be enqueued there (made, empty, if new)
     bool leaves_channel = false;    // out of its channel's bucket: it receives on none, or another
     std::uint32_t recv_into = none; // the bucket it enters, or none
+    bool receiving = false;         // waiting on a channel (recv_path)
     bool awaiting = false;
     std::optional<clock::time_point> deadline; // its timer's (deadline_of)
     bool watching = false;
+    bool room = false; // something is to be made first (make_room)
   };
-  // What update(p) may allocate, so that it then allocates nothing: room among the frame waiters,
-  // the timers and the watchers it enters, its level, its channel's bucket (made, empty, if the
-  // channel has none) with room for it; and what update reads, for update. A bad_alloc leaves
-  // every index as it was, but for an empty level or bucket made. insert and insert_ordered call
-  // it for the room alone, before they change anything (update then plans again, finding it); a
-  // plan is good only until the table next changes.
+  // What update(p) reads from p's fields, and whether make_room has anything to make. It
+  // allocates nothing; process.cpp forces it inline into update.
+  planned read_plan(const process &p) const;
+  // What update(p) may allocate, by r's reads, so that it then allocates nothing: room among the
+  // frame waiters, the timers and the watchers it enters, its level, its channel's bucket (made,
+  // empty, if the channel has none) with room for it. A bad_alloc leaves every index as it was,
+  // but for an empty level or bucket made.
+  void make_room(const process &p, planned &r);
+  // read_plan, then make_room when it has something to make. insert and insert_ordered call it
+  // for the room alone, before they change anything (update then plans again, finding it); a plan
+  // is good only until the table next changes.
   planned plan(const process &p);
   // The bucket of channel `path`, made (empty) if it has none, with room for one more receiver;
   // a bad_alloc leaves the buckets as they were.

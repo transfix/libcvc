@@ -3868,8 +3868,8 @@ struct Runtime::Impl {
     bool awaiting_hello = false; // its first process is starting: it opens once that answers
     std::shared_ptr<SandboxProcess> process;
     // SH17b its state across that process's pipe, while the process runs and it is open; and
-    // whether it asked for a process this shell cannot start (SH17-Q9: it runs here, "not
-    // isolated").
+    // whether it is "not isolated": it asked for a process this shell cannot start (SH17-Q9: it
+    // runs here), or its process is one the OS does not confine (4.7: every one until SH17e).
     std::unique_ptr<SandboxReplica> replica;
     // SH17d its data, decoded in that process: the route the data store sends its requests to.
     std::shared_ptr<SandboxDecodeRoute> decodes;
@@ -3902,6 +3902,8 @@ struct Runtime::Impl {
   Processes processes_of(const ProcessesSpec &spec, const std::string &scope) const;
   bool wants_own_process(const MountSlot &slot, const Widget &w) const;
   std::string start_sandbox(MountSlot &slot); // "" started, else why not
+  // 4.7 its process answered: "not isolated" unless the OS confines that process.
+  void note_confinement(const std::string &sub, MountSlot &slot);
   void open_or_start(MountSlot &slot, const Widget &w);
   void stop_sandboxed(const std::string &sub, MountSlot &slot, const std::string &why);
   void watch_sandboxes();
@@ -4117,6 +4119,7 @@ struct Runtime::Impl {
   bool open_by_opening(MountSlot &slot, const MountsSpec &spec, const MountResult &r,
                        const std::string &sub);
   std::string sheet_badge(const MountSlot &slot) const; // its origin and how far it is trusted
+  void set_badge(const std::string &sub, MountSlot &slot); // the slot's badge, and badges_
   void emit_sheet_window();
   bool sheet_answered(const std::string &sub, const MountSlot &slot) const;
   void answer_sheet(const std::string &sub, const std::string &how);
@@ -5237,8 +5240,13 @@ void Runtime::Impl::emit_container(const Widget &w) {
   // §6.6 the root's and a mount's functions are the ones programs started in its subtree get.
   if (w.functions)
     fn_stack.push_back(w.functions.get());
-  // §3.0.2 `max_width:` the children's line at most that wide, the column centred in a wider room
-  // (a feed's cards in a maximized window). Pushed first, so it ends after the group's own frame.
+  // §3.0.2 `scroll: true` the children in a region of the room left below, which scrolls them;
+  // `max_width:` their line at most that wide, the column centred in a wider room (a feed's cards
+  // in a maximized window). Pushed first, so they end after the group's own frame, the region last.
+  if (w.scroll) {
+    b.begin_scroll(grid_id(w).c_str());
+    push_then([this] { backend->end_scroll(); });
+  }
   if (w.max_width > 0.0) {
     b.begin_max_width(static_cast<float>(w.max_width));
     push_then([this] { backend->end_max_width(); });
@@ -9795,15 +9803,7 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   if (!slot.wrapper->app_name.empty())
     slot.name = slot.wrapper->app_name;
   slot.refused.clear();
-  // 4.12 (SH14) the badge its windows and its menu carry: where it comes from, how far it is
-  // trusted, and who asked to open it.
-  slot.badge = slot.opening ? sheet_badge(slot) : std::string();
-  if (slot.not_isolated) // ARIADNE_SHELL_SH17.md SH17-Q9 it asked for a process of its own
-    slot.badge += (slot.badge.empty() ? "" : ", ") + std::string("not isolated");
-  if (slot.badge.empty())
-    badges_.erase(sub);
-  else
-    badges_[sub] = slot.badge;
+  set_badge(sub, slot);
   if (slot.opened == 0) // ARIADNE_SHELL.md 4.14 its place in the order (kept when parsed again)
     slot.opened = ++mounts_opened_;
   slot.tests = std::move(r.tests);
@@ -9975,16 +9975,25 @@ std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
   std::string why;
   slot.process = sandboxes_->start(slot.as, &why);
   slot.responding = true;
-  // SH17d what it binds is decoded in its process: the store sends its scope's requests there, and
-  // the image cache its widgets' pictures.
+  // SH17d what it binds is decoded in its process: the store sends its scope's requests there, the
+  // image cache its widgets' pictures, and its scene's nodes the files they name (SH17d-6).
   if (!slot.decodes) {
     slot.decodes = std::make_shared<SandboxDecodeRoute>();
     const std::string scope = resolve_bind(slot.parent_scope, "includes." + slot.as);
     DataStore::of(app)->set_decode_route(scope, SandboxDecodeRoute::route_of(slot.decodes));
     image_cache().set_decode_route(scope, SandboxDecodeRoute::picture_route_of(slot.decodes));
+    set_scene_source_route(app, scope, SandboxDecodeRoute::scene_route_of(slot.decodes));
   }
   slot.decodes->set_process(slot.process);
   return slot.process ? std::string() : why;
+}
+
+// 4.7 each process it runs in, once that answers (its first, one opened again, the one it moved
+// to): no platform confines a sandbox process until SH17e, so its badge says "not isolated".
+void Runtime::Impl::note_confinement(const std::string &sub, MountSlot &slot) {
+  slot.not_isolated = !slot.process || !slot.process->confined();
+  if (slot.wrapper)
+    set_badge(sub, slot);
 }
 
 // 4.1 the first open: its process starts (refused past the limit, naming it), and the application
@@ -10020,6 +10029,8 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
     slot.link = std::make_unique<ProgramLink>();
     slot.link->process = slot.process;
   }
+  if (slot.own_process && slot.process) // it answered: open_mount badges it
+    note_confinement(sub, slot);
   open_mount(slot, w);
   // Refused after all (not fetching, not asking): no application, so no process.
   if (slot.process && !slot.wrapper && !slot.pending && slot.waiting.empty() &&
@@ -10077,6 +10088,7 @@ void Runtime::Impl::watch_sandboxes() {
     if (slot.holding) { // opened again: it runs once its new process answers
       if (st == SandboxState::running) {
         slot.holding = false;
+        note_confinement(sub, slot);
         quit_apps.erase(sub);
         publish_mount_status(slot);
         mirror_apps();
@@ -11201,6 +11213,7 @@ void Runtime::Impl::finish_move(const std::string &sub, MountSlot &slot) {
   slot.link = std::move(m.link);
   slot.own_process = true;
   slot.responding = true;
+  note_confinement(sub, slot); // in process it was not badged
   {
     std::lock_guard<std::mutex> lock(remote_->m);
     remote_->apps[sub].process = slot.process;
@@ -12324,6 +12337,19 @@ std::string Runtime::Impl::sheet_badge(const MountSlot &slot) const {
   for (const std::string &p : parts)
     out += (out.empty() ? "" : ", ") + p;
   return out;
+}
+
+// 4.12 (SH14) the badge its windows and its menu carry: where it comes from, how far it is trusted,
+// and who asked to open it; then ARIADNE_SHELL_SH17.md SH17-Q9, 4.7 "not isolated" when it asked
+// for a process of its own and runs here instead, or in one the OS does not confine.
+void Runtime::Impl::set_badge(const std::string &sub, MountSlot &slot) {
+  slot.badge = slot.opening ? sheet_badge(slot) : std::string();
+  if (slot.not_isolated)
+    slot.badge += (slot.badge.empty() ? "" : ", ") + std::string("not isolated");
+  if (slot.badge.empty())
+    badges_.erase(sub);
+  else
+    badges_[sub] = slot.badge;
 }
 
 std::string Runtime::Impl::window_badge() const {

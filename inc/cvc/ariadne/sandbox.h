@@ -87,6 +87,13 @@ std::string sandbox_files_root(const ScopePrincipal &who);
 std::string sandbox_uri_refusal(const ScopePrincipal &who, const std::string &uri,
                                 const std::string &base);
 
+// Why a program running as `who` may not write `file` (a relative path against `base`, the
+// writing document's directory; data-save, data-save-files): "" when it may. A sandboxed `file:`
+// document writes only within its own directory, and any other sandboxed document nowhere. A
+// local `who` may write anywhere.
+std::string sandbox_write_refusal(const ScopePrincipal &who, const std::string &file,
+                                  const std::string &base);
+
 // ── The app root ─────────────────────────────────────────────────────────────────────────────
 
 // A key a document writes with a leading '/' names the app root (bind.h resolve_bind), the shell's

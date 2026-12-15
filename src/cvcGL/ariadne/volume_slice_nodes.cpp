@@ -228,7 +228,9 @@ std::shared_ptr<GraphicsNode> realize_volume_slice(SceneGraph &sg, const ari::Sc
   std::shared_ptr<cvc::slice_source> src;
   std::shared_ptr<cvc::volume> whole;
   try {
-    if (!n.source_file.empty() && region != "false") {
+    // SH17d-6 a node whose sandbox process parses its file takes the whole volume from there
+    // (load_node_volume): no plane is read from it here.
+    if (!n.source_file.empty() && region != "false" && n.process.empty()) {
       // A relative path is the document's, else the working directory's, as load_node_volume's.
       const ari::ResolvedFile f =
           ari::resolve_node_file(app, n.source_file, n.base_dir, n.sandbox != nullptr);

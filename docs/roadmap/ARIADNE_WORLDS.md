@@ -2685,6 +2685,15 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     participant's own pick (below).
   - A client holon runs it only with `humanoid_prediction`; otherwise it predicts its avatar
     with the walker's box.
+  - A client that predicts with it logs its robot's whole state (`avatar_world::save_humanoid`:
+    the walker's snapshot and its drives) after each predicted step. A reconcile then takes the
+    server's root without starting the stride over: the robot goes back as it was predicted at the
+    server's tick, is carried rigidly to the server's root (`g1_walker::move_to`,
+    `mujoco_robot::move_base`: its joints and their speeds kept, its velocity turned with it), and
+    the inputs after are replayed. Before, the reconcile stood it afresh from its keyframe.
+    `HolonHumanoidTest.AReconcileKeepsThePredictedRobotsGait`,
+    `G1Walker.AWalkerCarriedMidStrideWalksOnAsItWas`. The joints are the client's prediction at
+    that tick, not the server's block: a reconcile corrects the root, which is what it compares.
   - The robot's model is the Menagerie's `unitree_g1/scene.xml`, where `find_mujoco_menagerie`
     finds it: the host's setting (`holon_config::mujoco_menagerie`; the app property
     `kMujocoMenagerieProperty`, which the hosts' local holons take through
@@ -2779,17 +2788,37 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     that predicts with it), else the relay's block. A block 2 s behind the holon's clock is from
     before the rules changed: the box again.
 - **In a browser** (`cvcpkg/recipes/ariglx-web`). A conference page draws a G1 from the relay's
-  blocks without MuJoCo or the model. Running the robot in a page's own holon is opt-in
-  (`CVC_ARIGLX_WEB_MUJOCO=on`, with `mujoco` and `mujoco-menagerie` installed in the deps prefix
-  by hand): it links MuJoCo and ships the Menagerie's G1 (37 files, 19.7 MB) in
-  `mujoco-menagerie/unitree_g1/` with `unitree_g1.preload.json`, the `preload` and `env` a page
-  config takes to load it (`CVC_MUJOCO_MENAGERIE` is `{doc_dir}mujoco-menagerie`, the page's new
-  placeholder for where the document's files land). It is off by default because that link fails
-  today: cvcpkg's wasm `mujoco` bundle carries its own miniz (`lib/mujoco/libminiz.a`) and the
-  wasm `assimp` bundle has miniz built into its `zip.c`, so every `mz_*`/`tdefl_*`/`tinfl_*`
-  symbol is defined twice. Letting one copy win would hand the other library a miniz it was not
-  built against. The fix is a `mujoco` wasm bundle whose miniz is renamed or left out
-  (cy-pca/cvcpkg).
+  blocks without MuJoCo or the model. ariglx-web can also run the robot in a page's own holon:
+  its recipe depends on `mujoco` and `mujoco-menagerie`, and the page links MuJoCo and ships the
+  Menagerie's G1 (37 files, 19.7 MB) in `mujoco-menagerie/unitree_g1/` with
+  `unitree_g1.preload.json`, the `preload` and `env` a page config takes to load it
+  (`CVC_MUJOCO_MENAGERIE` is `{doc_dir}mujoco-menagerie`, the page's placeholder for where the
+  document's files land). `CVC_ARIGLX_WEB_MUJOCO=off` builds the page without them. cvcpkg's
+  wasm `mujoco` bundle carries its own miniz (`lib/mujoco/libminiz.a`) and the wasm `assimp`
+  bundle has miniz built into its `zip.c`; from `mujoco` 4.0.0+cvc.5 (cy-pca/cvcpkg#672) the
+  former's names are its own (`cvc_mujoco_*`), so the two link side by side. With an older
+  bundle every `mz_*`/`tdefl_*`/`tinfl_*` symbol is defined twice, and letting one copy win
+  would hand the other library a miniz it was not built against, so the recipe's build checks
+  the installed archive and stops.
+- **Drawn as a character** (`cvc/ariadne/humanoid_skin.h`). An archetype may name a skin, either
+  `skin: NAME.skn` or `skin: {file: NAME.skn, texture: IMAGE.png}`. The rules' tree carries it to
+  each client, and a skin taken off the archetype goes from the tree too.
+  - A client draws that humanoid as the skin's one mesh in place of its boxes. Each vertex is
+    carried by the robot's bodies on the same joints (linear blend skinning, as MuJoCo's own
+    skins are) and coloured by the texture, else the look's body colour.
+  - The file is MuJoCo's SKN, which `mjchar skin` writes (cy-pca/mujoco-characters): a rigged
+    character bound to the G1. MuJoCo loads the same file as `<skin file=...>`, but drawing it
+    needs no MuJoCo: the bodies come from `g1_body_poses`, as the boxes' do.
+  - A client finds its own copy (`find_avatar_skin`): the name as a path, then `CVC_AVATAR_SKINS`,
+    then `share/mujoco-characters/skins` under its prefixes. One it has not, or one that will not
+    load or pose, draws the boxes, with one warning.
+  - Tests: `HumanoidSkinTest.AnSknFileReadsBackAsWritten`,
+    `HumanoidSkinTest.ASkinMovesWithTheBodiesCarryingIt` (posed as bound, every vertex where it
+    was bound; bent and moved, each vertex moves rigidly with its body, a vertex half on two is
+    the mean), `WorldRulesTest.AnAvatarArchetypeMayNameASkin`, and `cvcgl_room_view`'s skinned
+    humanoid.
+  - Not yet: the asset (the mannequin's SKN and texture in a package) and a room's archetype that
+    names it.
 - **Tests.**
   - `HolonHumanoidTest.AG1WalksWhereItsIntentSays`: a server holon at 120 Hz. Asked for 0.6 m/s
     east, the G1 walks 3.12 m in 5 s, 0.12 m off its line, its box on the pelvis. Asked for

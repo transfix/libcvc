@@ -53,6 +53,7 @@
 #include <cvc/ariadne/media.h>
 #include <cvc/ariadne/sandbox_buffers.h>
 #include <cvc/ariadne/sandbox_process.h> // SandboxOptions (SandboxDecodeOnly)
+#include <cvc/ariadne/scene_geometry.h>  // SceneSourceAsk (scene_source)
 #include <cvc/state/state_exec/types.h>
 #include <functional>
 #include <memory>
@@ -130,6 +131,15 @@ public:
                                 const media::PictureAsk &ask);
   // As the image cache takes it (ImageCache::set_decode_route), holding the route weakly.
   static media::PictureRoute picture_route_of(const std::shared_ptr<SandboxDecodeRoute> &route);
+
+  // SH17d-6 a file a scene node's key names (its source:, its sdf: mesh, its material: texture)
+  // decoded in the process: a mesh or a volume by its data decoder (decode(), as one file), its
+  // object pulled and checked as decode() checks it; a picture as picture() decodes one, at the
+  // full size its caps allow. What it holds counts toward held_bytes(), by the node and key.
+  // Throws std::runtime_error in the same words as decode().
+  SceneSourceDecoded scene_source(cvc::app &app, const SceneSourceAsk &ask);
+  // As the scene readers take it (set_scene_source_route), holding the route weakly.
+  static SceneSourceRoute scene_route_of(const std::shared_ptr<SandboxDecodeRoute> &route);
 
   struct Impl;
 

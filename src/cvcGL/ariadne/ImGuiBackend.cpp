@@ -2337,6 +2337,7 @@ bool ImGuiBackend::begin_grid(const ariadne::Layout &layout, const char *id) {
   if (open) {
     gs.resizable = layout.resizable;
     gs.header = layout.header_row;
+    bool stretch_before = false; // a stretch column left of this one (GridState::after_stretch)
     for (int i = 0; i < gs.cols; ++i) {
       ImGuiTableColumnFlags cf = ImGuiTableColumnFlags_WidthStretch;
       float w = 1.0f;
@@ -2365,7 +2366,10 @@ bool ImGuiBackend::begin_grid(const ariadne::Layout &layout, const char *id) {
           m_pendingColumns[static_cast<std::size_t>(i)] > 0.0f)
         w = ui_px(m_pendingColumns[static_cast<std::size_t>(i)]);
       ImGui::TableSetupColumn("", cf, w);
+      gs.after_stretch.push_back(stretch_before);
+      stretch_before = stretch_before || cf == ImGuiTableColumnFlags_WidthStretch;
     }
+    gs.fits = (ImGui::GetCurrentWindow()->Flags & ImGuiWindowFlags_AlwaysAutoResize) != 0;
     m_grids.push_back(std::move(gs));
   } else if (gs.color_pushes) {
     ImGui::PopStyleColor(gs.color_pushes); // no EndTable when BeginTable() is false
@@ -2395,6 +2399,23 @@ static float flow_cell_width(float flow_left, float flow_right, float kept) {
   if (right >= flow_right - 1.0f && right <= flow_right + 1.0f)
     return left <= flow_left + 1.0f ? kept : 0.0f;
   return ImGui::GetItemRectSize().x;
+}
+#endif
+
+#ifdef CVC_ENABLE_IMGUI
+// In a window that fits its content, a cell after a stretch column leaves the window's ideal width
+// as it found it. Its left edge moves with the window's width: a widget in it that asks the window
+// for more than the cell has (a tab bar, for all its tabs at their full widths) would get it, move
+// right with the wider column before it, and ask again, frame after frame, until the window was as
+// wide as the view. The table reports the width it needs itself (its columns' widths when they fit
+// their content), and the cell's widgets fit what the column gives them.
+static void keep_ideal_width(bool fits, const std::vector<bool> &after_stretch, int cols, int cell,
+                             float ideal_x) {
+  if (!fits || cell <= 0)
+    return;
+  const int col = (cell - 1) % cols; // the cell just drawn
+  if (col < static_cast<int>(after_stretch.size()) && after_stretch[static_cast<std::size_t>(col)])
+    ImGui::GetCurrentWindow()->DC.IdealMaxPos.x = ideal_x;
 }
 #endif
 
@@ -2447,6 +2468,7 @@ void ImGuiBackend::grid_next_cell() {
     return;
   }
   // Table mode: at each new row, honour the row's min-height.
+  keep_ideal_width(g.fits, g.after_stretch, g.cols, g.cell, g.ideal_x);
   const int col = g.cell % g.cols;
   const int row = g.cell / g.cols;
   if (col == 0) {
@@ -2457,6 +2479,7 @@ void ImGuiBackend::grid_next_cell() {
       if (const ImGuiTable *t = ImGui::GetCurrentTable())
         g.row_y.push_back(t->RowPosY1);
   }
+  g.ideal_x = ImGui::GetCurrentWindow()->DC.IdealMaxPos.x;
   ImGui::TableSetColumnIndex(col);
   ++g.cell;
 #endif
@@ -2534,6 +2557,7 @@ void ImGuiBackend::end_grid() {
             g.fill_w && ft->least[static_cast<std::size_t>(i)] > 0.0f
                 ? ft->least[static_cast<std::size_t>(i)] // logical px already
                 : t->Columns[i].WidthGiven / ui_px(1.0f));
+    keep_ideal_width(g.fits, g.after_stretch, g.cols, g.cell, g.ideal_x);
     ImGui::EndTable();
     if (ft) { // what the window draws after it, measured at end_window
       ft->end_y = ImGui::GetCursorPosY();
@@ -2689,6 +2713,53 @@ void ImGuiBackend::end_max_width() {
   win->ContentRegionRect.Max.x = f.content_max_x;
   if (f.indent > 0.0f)
     ImGui::Unindent(f.indent);
+#endif
+}
+
+float ImGuiBackend::room_below() {
+#ifdef CVC_ENABLE_IMGUI
+  const ImGuiWindow *win = ImGui::GetCurrentWindow();
+  if ((win->Flags & ImGuiWindowFlags_AlwaysAutoResize) != 0)
+    return -1.0f;
+  float below = win->ContentRegionRect.Max.y - win->DC.CursorPos.y;
+  ImGuiContext &g = *ImGui::GetCurrentContext(); // its tables' pool has no const lookup
+  for (int i = 0; i < g.TablesTempDataStacked && i < g.TablesTempData.Size; ++i)
+    if (const ImGuiTable *t = g.Tables.GetByIndex(g.TablesTempData[i].TableIndex))
+      if (t->InnerWindow == win)
+        below -= t->RowCellPaddingY;
+  return std::max(below, 0.0f);
+#else
+  return -1.0f;
+#endif
+}
+
+// §3.0.2 a group's scroll: its children in a child window as wide as the line and as tall as the
+// room left below it, which scrolls them on its own, so the window around it does not scroll. In
+// a window that fits its content they are drawn inline: the window fits them.
+void ImGuiBackend::begin_scroll(const char *id) {
+#ifdef CVC_ENABLE_IMGUI
+  const float room = room_below();
+  const bool child = room >= 0.0f;
+  if (child) {
+    std::string cid = "##scroll.";
+    cid += id ? id : "";
+    ImGui::BeginChild(cid.c_str(), ImVec2(0.0f, std::max(room, 2.0f * ImGui::GetFrameHeight())),
+                      ImGuiChildFlags_None);
+  }
+  m_scrolls.push_back(child);
+#else
+  (void)id;
+#endif
+}
+
+void ImGuiBackend::end_scroll() {
+#ifdef CVC_ENABLE_IMGUI
+  if (m_scrolls.empty())
+    return;
+  const bool child = m_scrolls.back();
+  m_scrolls.pop_back();
+  if (child)
+    ImGui::EndChild(); // whatever BeginChild returned
 #endif
 }
 

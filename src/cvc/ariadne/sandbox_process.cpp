@@ -49,8 +49,14 @@
 #include <stdexcept>
 #include <thread>
 
-// A build that starts sandbox processes: it has the pipe (protobuf) and is not a browser.
-#if defined(CVC_SANDBOX_PROCESSES) && !defined(__EMSCRIPTEN__)
+// A host that cannot start processes: the browser (Emscripten), and a WASI command (wasip1 has
+// no fork, exec, signals or socketpair).
+#if defined(__EMSCRIPTEN__) || defined(__wasi__)
+#define CVC_SANDBOX_NO_PROCESSES 1
+#endif
+
+// A build that starts sandbox processes: it has the pipe (protobuf) and can start processes.
+#if defined(CVC_SANDBOX_PROCESSES) && !defined(CVC_SANDBOX_NO_PROCESSES)
 #define CVC_SANDBOX_SPAWNS 1
 #include <cvc/state/state_transport_pipe.h>
 #endif
@@ -66,7 +72,7 @@
 #include <windows.h>
 #include <psapi.h>
 // clang-format on
-#elif !defined(__EMSCRIPTEN__)
+#elif !defined(CVC_SANDBOX_NO_PROCESSES)
 #include <cerrno>
 #include <csignal>
 #include <dlfcn.h>
@@ -113,7 +119,7 @@ std::string sandbox_node_id(int slot) { return "sandbox_" + std::to_string(slot)
 
 namespace {
 [[maybe_unused]] std::string sandbox_unavailable_reason() {
-#if defined(__EMSCRIPTEN__)
+#if defined(CVC_SANDBOX_NO_PROCESSES)
   return "this host cannot start processes";
 #else
   return "this build runs no sandbox processes (built without protobuf)";
@@ -232,7 +238,7 @@ const char *sandbox_state_name(SandboxState s) {
 // ---- where the binary is -------------------------------------------------------------------
 
 std::filesystem::path sandbox_binary() {
-#if defined(__EMSCRIPTEN__)
+#if defined(CVC_SANDBOX_NO_PROCESSES)
   return {};
 #else
   std::filesystem::path lib;
@@ -331,7 +337,7 @@ struct SandboxProcess::Impl {
 #if defined(_WIN32)
   HANDLE process = nullptr, job = nullptr, to_child = nullptr, from_child = nullptr,
          log_pipe = nullptr;
-#elif !defined(__EMSCRIPTEN__)
+#elif !defined(CVC_SANDBOX_NO_PROCESSES)
   pid_t pid = -1;
   int sock = -1, log_fd = -1;
   bool waited = false;
@@ -520,6 +526,7 @@ long long SandboxProcess::os_pid() const {
   std::lock_guard<std::mutex> l(m_->mu);
   return m_->os_pid;
 }
+bool SandboxProcess::confined() const { return false; } // SH17e confines it, platform by platform
 std::string SandboxProcess::node_id() const { return sandbox_node_id(m_->slot); }
 bool SandboxProcess::send(const se::value_t &msg) {
   return !sandbox_kind(msg).empty() && m_->send_control(msg);

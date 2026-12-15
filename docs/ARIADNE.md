@@ -4131,7 +4131,23 @@ scene:
   entry `as: f2d_points`, TexMol's `.xyz`) or a list of `("I" x y z)` and `("E" x y z)`
   (`role`: `receptor` or `ligand`; `skin_radius`); `(mol.view m [params])` the view's meshes
   (`spheres`, `sticks`, `cartoon`) and its counts. `mol.skin`'s and `mol.populate`'s points are
-  what `mol.f2d` takes. All but `mol.info` and `mol.f2d` are jobs with
+  what `mol.f2d` takes. The docking intrinsics
+  ([`dock.h`](../inc/cvc/mol/dock.h), [`dock_io.h`](../inc/cvc/mol/dock_io.h)) go with them:
+  `(mol.dock-params [params])` `dock_params` as a dict with the complex type's preset weights
+  applied; `(mol.dock-input [params [files]])` a run's input, a dict of `input` (a `dock_input`,
+  which `data-save` writes as a `.inp`), `text` (the file's text, for a service that writes it
+  itself), `params` and `files` (`receptor_f2d`, `ligand_f2d`, `receptor_pqr`, `ligand_pqr`,
+  `receptor_quad`, `ligand_quad`, `rmsd_atoms`, `rotations_file`, `grid_file`, `output`, `extra`);
+  `(mol.dock-read TEXT)` and `(mol.dock-read-input TEXT)` the same from a file's text, which a
+  document may already hold (`as: text`); `(mol.dock-results r)` the run's `count`, `reranked`,
+  `statistics` and `poses`; `(mol.dock-poses r [start [n]])` its poses, best first, a dict each
+  (`rank`, `score` and the score's parts, `clashes`, `conformation`, `rmsd`, `transform`, twelve
+  numbers row by row, and a reranked table's `new_rank`, `new_score`, `del_gpol`,
+  `area_proportion`; a column the file did not carry is nil), `start` and `n` paging the table;
+  `(mol.dock-pose r RANK)` one pose, 1 the best; `(mol.apply-pose m POSE)` the ligand under it
+  (`molecule`, `atoms`); `(mol.pose-rmsd a b)` two molecules' RMSD, atom by atom. `r` is a
+  `dock_results` — a data object or the state path of one (`data.run.poses`). All but `mol.info`,
+  `mol.f2d` and the docking intrinsics are jobs with
   the `-async` and `-start` forms. `m` is a data object or the state path of one:
   `data.grl.molecule`, or a molecule node's `molecule`. `(mol.hls m [params])`, installed with
   `hls.surface` ([`hls_surface_intrinsics.h`](../inc/cvc/volume/hls_surface_intrinsics.h)), is
@@ -4609,6 +4625,29 @@ How each backend does it:
   The terminal backends lay a window out after its widgets are drawn, so the line is the
   window's there. The capability token `group.max_width` (§5.7) says a host understands the key;
   an older host warns that it is unknown and draws the group at the room it has.
+- **A column that scrolls on its own (`scroll: true`, ImGui).** A group's `scroll: true` draws its
+  children in a region as wide as the line and as tall as the room left below it in its window,
+  which scrolls them by itself: a column of tools taller than the window scrolls beside the views
+  in the grid's other column, which stay where they are, and the window has no scroll bar. In a
+  grid's cell the room is still the window's, less the cell's padding, as for a view's `fill:`
+  (§5.18). In a window that fits its content (no `size:`) the children are drawn inline, as the
+  window fits them; from the user's first resize the region follows the window. The volume grid's
+  tools are one:
+
+  ```yaml
+  - type: group
+    layout: { kind: grid, col_widths: ["100%", 380] }
+    children:
+      - include: views
+      - type: group
+        scroll: true
+        children:
+          - include: tools
+  ```
+
+  The terminal backends draw the children inline, in the window's own scrolling. The capability
+  token `group.scroll` (§5.7) says a host understands the key; an older host warns that it is
+  unknown and draws the group inline.
 - **The terminal backends** lay a window with no size out at its content's size every frame,
   and cascade new windows instead of flowing them. That size is the content's natural one: content
   that stretches to the line's end (a clickable group's card, a message field) takes the window's
@@ -5616,6 +5655,8 @@ for an archive or a directory, and otherwise one picked by the file's extension:
 | `molecule` | `molecule`: a `cvc::mol::molecule` ([`molecule.h`](../inc/cvc/mol/molecule.h)) from a `.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr` or `.xyzr` file (the default for those), or any format the app's molecule handlers read (TexMol's `.pts` too), with the readers' defaults; its atom count as the value. A `.cif` or `.mmcif` is PDBx/mmCIF, the only format of the PDB's largest entries: its first data block's `_atom_site` by the author's names and numbers, as a PDB file gives them, the helices and strands of `_struct_conf` and `_struct_sheet_range`, and an author chain by its whole name (`chain`), however long. A file with no atoms fails the load |
 | `f2d` | `f2d`: a `cvc::mol::f2d_molecule` ([`f2d_io.h`](../inc/cvc/mol/f2d_io.h)), F2Dock's input records and their kinds, from a `.f2d` (the default for it) or any format the app's F2D handlers read; its record count as the value. A file with no records fails the load |
 | `f2d_points` | `points`: a `cvc::mol::f2d_points` from TexMol's points file (SkinGenerator's `.xyz`; `as:` names it, since `.xyz` alone is `bytes`), its point count as the value |
+| `dock_results` | `poses`: a `cvc::mol::dock_results` ([`dock_io.h`](../inc/cvc/mol/dock_io.h)), F2Dock's pose table from a `.out` (the default for it), best pose first, with the run's statistics and the parameters its header echoed; its pose count as the value. The columns are read by the file's `COLNAME` lines, so the 32-column table, the 29-column one and GB-Rerank's (four columns more) all read. F2Dock's own runs name the file `<name>_out.txt`, which is `text` by extension: that one needs `as: dock_results` |
+| `dock_input` | `input`: a `cvc::mol::dock_input` from F2Dock's `.inp` (the default for it): a `dock_params` and the files it names, with any key `dock_params` does not model kept as it was; the complex type as the value |
 
 A host adds its own with `register_data_decoder`.
 
@@ -5647,10 +5688,15 @@ when it registers their schema (§14.5).
 | `molecule` | a `cvc::mol::molecule` by FILE's extension: `.pdb` (or `.ent`, `.pdb1`), `.pqr`, `.xyzr` or TexMol's `.pts` (mmCIF is read, not written) |
 | `f2d` | a `cvc::mol::f2d_molecule` as F2Dock's `.f2d`, as TexMol's F2DGenerator wrote it |
 | `f2d_points` | a `cvc::mol::f2d_points` as TexMol's points file |
+| `dock_results` | a `cvc::mol::dock_results` as F2Dock's pose table, the rows worst first as F2Dock writes them |
+| `dock_input` | a `cvc::mol::dock_input` as F2Dock's `.inp` |
 
-A relative FILE is the document's directory's. A document whose directory is a URL (an `https://`
-one) writes no file. In a browser the file downloads under its name instead. A host adds encoders
-with `register_data_encoder`.
+A relative FILE is the calling document's directory's: a mounted document's programs save in its
+own, where its `data-load` reads. A sandboxed document granted the verb writes only within its own
+directory (a `file:` one's; any other sandboxed document nowhere): a FILE that leaves it is a
+`PermissionError`. A document whose directory is a URL (an `https://` one) writes no file. In a
+browser the file downloads under its name instead. A host adds encoders with
+`register_data_encoder`.
 
 A whole dataset saves as its files: `(data-save-files NAME TARGET [EXPORTS])`, or a host's
 `data_save_files`, writes every file the store holds for it at its path, as a directory TARGET, or
@@ -5726,7 +5772,8 @@ or host can write as well.
 - `(data-generate NAME GENERATOR [PARAMS])` points `data.NAME` at a made dataset, PARAMS a JSON
   object string: `(data-generate "world" "generated_world" "{\"seed\": 7}")`.
 - Both resolve a relative path against the directory of the calling program's document: a mounted
-  document's programs use its own, as its `data:` block does.
+  document's programs use its own, as its `data:` block does. So do `data-save` and
+  `data-save-files`.
 - `(data-open NAME FILE [AS])` points `data.NAME` at a file the user picked and starts reading it.
   FILE is a handle that `file-dialog` or `file-pick` returned (§5.32, §10.8), or the dict they
   return. The file goes through the same decoders as a fetched one (AS, else by its name: a
@@ -5842,6 +5889,8 @@ windows:
 | `on_pick` | With `input: pick`, an action run on each pick (a program, or a bare name for a host handler), with an `event` dict of the same fields. The picked node's own `on_pick:` (below) runs as well. |
 | `pointer` | A state key (bound like `bind:`) the view writes a pick's fields under, with `phase` `hover` and `button` 0, whenever the pointer moves over it with no button down: a probe that follows the pointer. In an orbit view each move costs a cell pick. |
 | `refresh_hz` | Draw the scene at most this many times a second, and show the last picture in between (below). `0` or unset: every frame. |
+| `width`, `height` | Its size in logical px. `width` unset is the room across; `height` unset is 3/4 of the width. |
+| `fill` | `true` makes it as wide as the room across and as tall as the room left below it in its window. A share, `"N%"` or a number between 0 and 1, makes it that share of the room below, so views stacked in a window share its height: the first `fill: 50%`, the last `fill: true` (the `volume_grid` component's slice view and 3D view, §6.5). In a grid's cell (§5.3) the room is the cell's across and the window's below. A window that fits its content has no room to share: there a filling view is its `width` by `height`, the size the window opens at, and once the user resizes the window the view follows it. |
 
 **Where its keys resolve.** `pick:` (and its default), `pointer:` and `axis: { bind }` resolve as
 `bind:` does: in the scope the widget sits in, the document's prefix or a `load:`ed module's
@@ -6237,7 +6286,7 @@ draws into the window's texture. A viewport anywhere else shows it with
 which mirrors the scene's own viewport, its camera `<sub>.viewers.<view>.camera`. Views of a
 mounted scene are named after the mount, so two documents' views of one name never meet.
 `fill: true` makes a viewport as wide and as tall as the rest of its window (the scene window's
-does).
+does), and `fill: 50%` half as tall, so views stacked in a window share it (the table above).
 
 Only cvcGL's windowed host draws a mounted document's scene. `ari` on FTXUI or tvision has no scene
 adapter (no `gl.scene`): a `mounts:` slot there refuses a document with a scene, and a `load:`'s
@@ -8119,7 +8168,7 @@ document imports one by its path there: `cvc://components/<collection>/<file>.ar
 |---|---|
 | `volume/` | `volume_grid`, `volume_grid_segmentation`, `volren_controls`, `volslice_controls`, `transfer_function`, `volume_filters`, `hls_surface` |
 | `mesh/` | `mesh_tools`, `fe_controls`, `contour_tiler`, `tight_cocone` |
-| `mol/` | `molecule_view`, `surface`, `rcsb` (arimol's windows; TexMol's later phases add theirs) |
+| `mol/` | `molecule_view`, `surface`, `rcsb`, `dock_results` (arimol's windows; TexMol's later phases add theirs) |
 | `dev/` | `processes`, `py_console`, `state_inspector`, `exec_console` |
 | `params/` | a generated panel for each parameter table (*Parameter panels*, below) |
 
@@ -8184,7 +8233,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `card` | a card in a list: avatar / title / subtitle / timestamp header, body, `media` and `actions` slots; its args are state keys, so a `repeat:` includes one per item (not a window: embed it) |
 | `paged_table` | a `type: table`'s rows (§5.3, *Tables*), sorted, paged and cached, and a Prev / Next pager under it (args `table`, the state prefix its keys live under, `on`, `prev`, `next`; slot `table`, the document's own table): `(table-init T PAGE)`, then `(table-set-rows T ROWS)` for rows the document holds, sorted by `T.sort` and paged into `T.rows.<i>`, `T.count` and `T.total`; `(table-fit T FIT DEFAULT)` for a page of the rows that fit a table with `fill: true`; or the `table-cache-*` functions for a server's pages, an LRU of `SIZE` pages each good for `TTL` seconds. Its functions come with the import, so a document may use them without the unit (not a window: embed it) |
 | `transfer_function`, `transfer_function_editor` (`volume/`) | any node's `transfer_function` model (args `node`, `id`): the ColorTable2 editor with histogram / contour spectrum / contour tree layers — see [`TRANSFER_FUNCTIONS.md`](TRANSFER_FUNCTIONS.md) |
-| `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) (`volume/`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`): VolumeGridRover's slice views under an XY / XZ / ZY switch beside a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
+| `volume_grid` (+ `volume_grid_views`, `volume_grid_tools`) (`volume/`) | a `volume_grid` node (§5.4; args `node`, `title`, `id`, `view_size`, `layout`, `tools_width`): VolumeGridRover's slice view under an XY / XZ / ZY switch over a 3D view (`layout: switch`, the default) or all four in a 2 x 2 grid (`layout: quad`), the views filling what the window leaves beside the tools' column, so they follow it as it is resized, the tool, and the Probe, Point classes, Contours, Transfer function and Segmentation tabs. `volume_grid_tools`' tabs end in `slot: tabs`; `volume_grid_contours_tab` is the Contours tab alone (objects, the curve being drawn, edits, Tile with its progress and Stop, Save and Load through the app) |
 | `volume_grid_segmentation` (+ `volume_grid_segmentation_tab`) (`volume/`) | the Segmentation tab in a window of its own (args `node`, `title`, `id`; the `_tab` unit is the controls alone, a group): thresholds, gamma, automatic seeds, Segment and Stop with a progress bar, the result's classes, how labels and surfaces draw, Save classes and Save labels |
 | `volume_filters` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) and VolumeRover2's four filters on it as a `volume.filter-start` job (§5.17): bilateral, contrast enhancement, anisotropic diffusion and GDTV, each with only its own parameters shown (`volume_filter_params`' keys under arg `keys`, default `volume_filters`), Run, Stop, Apply (the result put back with `data-put`, so every view of the dataset redraws), Original (`data-reload`), and a progress bar naming the filter's pass. Its functions come with the import: call `(volume-filters-step KEYS DATA)` from `on_tick` to apply each result once its job ends (`KEYS.apply`, the *Apply when done* box). Demo: `volume_filters.ari` |
 | `material_classes` (`volume/`) | no node: a dataset's volume (arg `data`, default `volume`: `data.<data>.volume`) classified into materials by V11b's EM fit ([MATERIAL_CLASSES.md](MATERIAL_CLASSES.md)) as a `volume.materials-start` job, with PP1's generated panel over the parameters at `<job>.params.*` (arg `job`, default `material_classes`), Run, Stop, Defaults and each class's role, mean and share. Call `(material-classes-step JOB RESULT)` from `on_tick`: once a run is done it puts the labels in the dataset RESULT (arg `result`, default `volume`) as the outputs `labels` (each voxel's class) and `roles` (its role index, 0 air .. 6 bone, when the values look like HU). arirov includes it |
@@ -8200,6 +8249,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `conference`, `conference_avatar`, `conference_peers` | the conference app's windows (`conference.ari`, which imports `room_users` and `chat`): My Camera (your name, camera, mic and their pickers), Avatar (Colour, Wear, the Body where the world offers more than one, the energy budget and ledger), and a camera window per other participant (arg `rows`). Call `(conference-step)` from `on_tick` for the whole app, or its pieces for some of it: `conference-join`, `conference-media-open`, `conference-name-step`, `conference-devices-step`, `conference-avatar-step`. The baseline conference app (`examples/ariadne/documents/conference_roster.ari`) is these placed in a document with its menus; another app adds its own windows beside them |
 | `http_cache` | the app's HTTP cache (§10.3): what it holds of its budget, its hits, misses, revalidations and evictions, the budget and the largest entry in MiB, how long a reply that says nothing stays fresh, on / off, and Clear (the bare action `http_cache.clear`). It binds app-root keys (`/sys.net.http_cache.*`), so it shows the same cache in any document; arigl puts it in every one (*Settings > Network cache...*) |
 | `rcsb` (`mol/`) | no node: the Protein Data Bank at the RCSB (rcsb.org). Type a PDB ID or words and Search: an ID is looked up, words are a full-text search of the archive, a page at a time (ID, title, method, resolution, atoms, year), from RCSB's Search API and its data service's GraphQL, both with `Access-Control-Allow-Origin: *`, so a browser page reaches them too. Open, or a double-click, opens the selected entry's mmCIF file (`<ID>.cif`, which every entry has: the largest have no `.pdb`): it writes `{job}.open.*` and `open.n`, and with arg `data` loads it into that dataset (`data-load`). Args `job` (default `rcsb`, its keys), `data` (default `""`, none), `title` and `id`; `{job}.urls.*` point it at another server. The host must allow `https://search.rcsb.org`, `https://data.rcsb.org` and `https://files.rcsb.org` (§10.3); with the network off the window says so. `mol_rcsb_test` runs it against a local stand-in for the three services |
+| `dock_results` (`mol/`) | no node: a docking run's poses (F2Dock's pose table, T4). The table is the app's data (`data.{data}.poses`, a `.out` decoded `as: dock_results`): the window reads it through `mol.dock-poses`, a page of rows at a time (rank, score, shape, elec, hydrophobicity, vdw, clashes, RMSD, conformation) with the run's statistics under `{job}.stats.*`, and holds no copy. Show, or a double-click on a row, puts the ligand (`data.{ligand}.molecule`) under that pose (`mol.apply-pose`) in the dataset `result` as its output `molecule`, where a scene's molecule node draws it beside the receptor; it also writes `{job}.shown.*`, which an app with slots of its own follows. Args `job` (default `dock_results`), `data` (`poses`), `ligand` (`ligand`), `result` (`pose`, `""` for none), `title` and `id`. Call `(dock-results-step JOB DATA)` from `on_tick:` so a table loaded later is picked up. `dock_test` and `molecule_intrinsics_test` cover what it reads |
 
 Each window component also takes `title` and `id` args, and every arg has a default, so a bare
 `include:` works. A document with two nodes of a kind includes the panel twice, each with its
@@ -8715,7 +8765,8 @@ processes.max    the most such processes at once (16); past it, a document is re
   writes the shell has not yet applied, the application stops, with the reason.
 - **Without sandbox processes.** A libcvc built without protobuf has no `ari-sandbox`
   (`CVC_SANDBOX_PROCESSES`): its shell runs such a document in its own process, under the sandbox
-  above, and the entry's `badge` says *not isolated*.
+  above, and the entry's `badge` says *not isolated*, as it does for a process the OS does not
+  confine (below).
 - **Its programs** (SH17c). Every program the shell starts for the application runs in its
   process: its `init:`, its `on_tick:`, each handler (a widget's, a menu's, a delegated key, pointer
   event or signal, a notification's click), and what those spawn and fork. Its pids come from a
@@ -8739,6 +8790,15 @@ processes.max    the most such processes at once (16); past it, a document is re
   - a grant withdrawn while a program runs refuses at its next call, not only in programs started
     after it;
   - Quit ends its spawned children too, with its process.
+- **The files its scene names** (SH17d-6a). The meshes, volumes and textures its `scene:` nodes
+  name (`source: { file }`, an SDF's `mesh:`, `material: { texture }`, its assets' meshes) are
+  parsed in its process. The shell fetches each file as before, sends its bytes, and draws what
+  comes back once it has checked it; what it holds of them counts toward the application's memory.
+  A built-in mesh (`stanford.bunny`) has no file and is made in the shell, as before. None is read
+  in the shell's process instead: one that cannot be parsed there is not drawn, and
+  says why. Two are not read there yet, and say so: a model's animation clips (the node is drawn,
+  and a clip track on it does not play) and a heightfield's DEM `file:` (the node is not drawn).
+  (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6a.)
 - **Moving one out** (SH17f). A document from a file or the network that runs in the shell's
   process (it opened while `own` was off) moves to a process of its own while it runs: from its
   menu's *Move to its own process*, and by itself when `own` is turned on. Its programs move as
@@ -8753,7 +8813,13 @@ processes.max    the most such processes at once (16); past it, a document is re
   &lt;why&gt;*), and the application runs on in the shell's process. So it does when its new
   process refuses it or does not answer in 5 s. Its programs never run in both processes at once.
   A move the setting began and gave up on is not tried again until `own` goes off and on.
-- In this phase the process is not yet confined by the OS (SH17e).
+- **Not isolated.** An entry whose process the OS does not confine says *not isolated* in its
+  `badge` (after its origin and trust when its slot has `opening:`), after each of its windows'
+  titles and in its application menu, as the badge above is shown. No platform confines the
+  process yet (SH17e), so every entry with a process of its own says so: from its first process,
+  from each one it gets when opened again, and, for one moved out, from its move. `own` stays off
+  by default until then. Once SH17e confines the process on a platform, entries there lose the
+  badge.
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one

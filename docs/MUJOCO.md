@@ -243,13 +243,13 @@ g1.joint_angles();                    // the 29 joints (Menagerie order), for dr
     `--mujoco-menagerie DIR`, the app property `system.mujoco_menagerie`), else
     `CVC_MUJOCO_MENAGERIE`, else `share/mujoco-menagerie` beside the program.
 - **In a browser**: a conference page draws other people's robots from the relay's blocks
-  without MuJoCo. ariglx-web can link MuJoCo and ship the G1 in `mujoco-menagerie/unitree_g1/`
-  beside the page (`CVC_ARIGLX_WEB_MUJOCO=on`); a page whose world walks a G1 then merges
-  `mujoco-menagerie/unitree_g1.preload.json` into its `ariadne.config.json`: its `preload` (the
-  scene, the MJCF and its 35 meshes, 19.7 MB, relative to a document served beside the page) and
-  its `env`, `CVC_MUJOCO_MENAGERIE: "{doc_dir}mujoco-menagerie"`. It is off by default: cvcpkg's
-  wasm `mujoco` and `assimp` bundles both define miniz, so their static link fails
-  (ARIADNE_WORLDS.md section 18.12, "In a browser").
+  without MuJoCo. ariglx-web links MuJoCo and ships the G1 in `mujoco-menagerie/unitree_g1/`
+  beside the page (`CVC_ARIGLX_WEB_MUJOCO=off` builds it without them); a page whose world walks
+  a G1 merges `mujoco-menagerie/unitree_g1.preload.json` into its `ariadne.config.json`: its
+  `preload` (the scene, the MJCF and its 35 meshes, 19.7 MB, relative to a document served beside
+  the page) and its `env`, `CVC_MUJOCO_MENAGERIE: "{doc_dir}mujoco-menagerie"`. The page needs
+  cvcpkg's wasm `mujoco` 4.0.0+cvc.5 or later, whose miniz has names of its own: the wasm
+  `assimp` bundle defines miniz too (ARIADNE_WORLDS.md section 18.12, "In a browser").
 
 The `mujoco_robot` options this needed are general:
 

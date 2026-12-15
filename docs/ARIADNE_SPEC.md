@@ -2413,7 +2413,8 @@ not shown; it titles the group as a tab and names it as a grid.
 - `col_widths:` and `row_heights:` size the tracks. Each is an extent: px; `"N%"`, a share; a
   number between 0 and 1, a share of that percent; or `0` or `auto`, the content's size.
   `borders:` draws the seams between cells: `inner`, `outer`, `all` or `none` (the default), in its
-  `color:`.
+  `color:`. In a window that fits its content (no `size:`), a cell right of a share column does
+  not widen the window: a widget there wider than its cell (a tab bar's full titles) is cut to it.
 - With `layout: {resizable: true}` the user drags the seams. With `row_heights:` the grid is a
   stack of panes, whose heights persist at `tree.<id>.tracks`; otherwise its column widths persist
   at `tree.<id>.columns`. Each is comma-separated px, one entry per track, 0 for a track left at
@@ -2421,6 +2422,10 @@ not shown; it titles the group as a tab and names it as a grid.
   tree. The reader seeds the grid from the key before it opens, and writes back what the user
   dragged.
 - `size:` is the least area its `background:` takes. It does not size the children.
+- `scroll: true` draws the children in a region as wide as the line and as tall as the room left
+  below it in its window (in a grid's cell, the window's, less the cell's padding), which scrolls
+  them on its own, so the window does not scroll for them. In a window that fits its content the
+  children are drawn inline. A backend with no such regions draws them inline.
 - `background:`, `context_menu:`, `hover:` and the pointer handlers are §10.2's.
 
 **Guide:** §5.3, §5.12, §5.19, §7.1.
@@ -3340,6 +3345,12 @@ or a mounted document's (`scene: {mount: <as>}`). cvcGL's GL hosts register it
   `viewers.<view>.pick`), resolved as `bind:` is, then runs `on_pick:` with them in `event`.
   `pointer:` names a key the view writes a hover pick under.
 - Its right-click menu's `event` carries the pick at the click (§10.2, `context_menu:`).
+- Its size: `width:` in logical px (unset or 0: the room across) by `height:` (unset or 0: 3/4 of
+  the width). `fill: true` makes it the room across by the room left below it in its window; a
+  share, `"N%"` or a number between 0 and 1, makes it the room across by that share of the room
+  below, so views stacked in a window share its height. In a grid's cell the room below is still
+  the window's, less the cell's padding. In a window that fits its content (no `size:`, not
+  resized by the user) a filling view is its width by its height.
 - A scene the host has not realized draws a line of text saying so.
 
 **Guide:** §5.18.
@@ -4394,20 +4405,21 @@ has stopped a call is a `RuntimeError`.
 | Verb | Arguments | Result |
 |---|---|---|
 | `data-load` | name uri [as [path]] | the dataset's path; it loads in the background, and a failure shows in its status. For a sandboxed caller, a URI it may not read or a format off the sandbox's list is a `PermissionError` |
-| `data-generate` | name generator [params] | the dataset's path; `params` is JSON text, `{}` by default |
+| `data-generate` | name generator [params] | the dataset's path; `params` is JSON text, `{}` by default; a sandboxed caller's request is its own dataset, never a local caller's, and the files its generator makes are not checked against the sandbox's formats |
 | `data-open` | name file [as] | the dataset's path; `file` is a `file-dialog` or `file-pick` handle, or the dict they return; it is read in the background, its `uri` `picked:N/<name>`. A handle the app does not hold is a `ValueError`; a format off the sandbox's list, for a sandboxed caller, a `PermissionError` |
 | `data-reload` | name | the dataset's path, or `""` when `name` names none |
 | `data-put` | name item value | the dataset's path; `value` is a data object stored as `item` |
 | `data-new` | name | the dataset's path: a new, empty dataset held in memory, `ready` at once with `rev` 1, which nothing reloads |
 | `data-close` | name | `#t`, with `data.<name>` gone (and the store's node, for one `data-new` made or a picked file no other entry names); `#f` when `name` named none |
-| `data-save` | path file [as] | true; nothing at `path`, no encoder or a failed write is a `RuntimeError` |
-| `data-save-files` | name target [exports] | where it wrote |
+| `data-save` | path file [as] | true; nothing at `path`, no encoder or a failed write is a `RuntimeError`; for a sandboxed caller, a `file` outside its own directory a `PermissionError` |
+| `data-save-files` | name target [exports] | where it wrote; for a sandboxed caller, a `target` outside its own directory is a `PermissionError` |
 | `data-status` | name | the dataset's status text, `""` when unknown |
 | `data-files` | name | a list of the dataset's file paths |
 | `data-file` | name path | one file's contents as bytes, or nil |
 
-- `data-load` and `data-generate` resolve a relative path against the directory of the calling
-  program's document (§4.4): for a mounted document's programs, its own. Two `data-generate`
+- `data-load`, `data-generate`, `data-save` and `data-save-files` resolve a relative path
+  against the directory of the calling program's document (§4.4): for a mounted document's
+  programs, its own. Two `data-generate`
   calls with the same generator and params share one dataset only from the same directory.
 - A granted `data-generate` runs for a sandboxed caller as for a local document: the generator
   runs in the reader's own process, reads the files its `params` name and has no bound on its
@@ -4747,11 +4759,8 @@ passed to `apply`, so it only warns; `requires:` is the authoritative list. A ca
 
 ## 12. Where libcvc 4.0.16 differs
 
-Each difference is a defect in libcvc, to be fixed in the code, and is listed here until it is
-fixed.
-
-- §4.4: no platform's process for a `mounts:` entry is confined yet, and such an entry shows
-  *not isolated* only where the reader cannot start such processes at all.
+None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
+libcvc to be fixed in the code, until it is fixed.
 
 ## 13. Not yet specified
 

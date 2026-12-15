@@ -231,14 +231,13 @@ struct room_media_client::impl {
     bool ring = false;
     std::string token;
     std::shared_ptr<sx::subscription> sub;
-    sx::stream_channel *bound = nullptr; // the channel SUB was made against
+    std::uint64_t bound = 0; // the stream's install SUB was made against (stream_registry::find)
     std::int64_t last_seq = -1;
     std::string refused; // the token whose stream took no more subscribers (said once)
   };
   // pub_mu covers pubs: publish() is a document verb's (any thread), forward() the frame's.
   std::mutex pub_mu;
-  publisher pubs[2] = {{"camera", false, {}, {}, nullptr, -1, {}},
-                       {"mic", true, {}, {}, nullptr, -1, {}}};
+  publisher pubs[2] = {{"camera", false, {}, {}, 0, -1, {}}, {"mic", true, {}, {}, 0, -1, {}}};
   publisher *pub(const std::string &kind) {
     for (publisher &p : pubs)
       if (p.kind == kind)
@@ -332,23 +331,24 @@ struct room_media_client::impl {
 
   // ── sending ──
 
-  // Give back P's subscriber slot: to its channel while its token still names it (a closed or
-  // reopened stream needs none). Under pub_mu.
+  // Give back P's subscriber slot: to its stream while its token still names the install it was
+  // bound to (a closed or reopened stream needs none). Under pub_mu.
   void release(publisher &p) {
-    if (p.sub && p.bound && sx::stream_registry::for_app(app).lookup(p.token) == p.bound)
-      p.bound->unsubscribe(p.sub);
+    const sx::stream_registry::live l = sx::stream_registry::for_app(app).find(p.token);
+    if (p.sub && p.bound && l.install == p.bound)
+      l.channel->unsubscribe(p.sub);
     p.sub.reset();
-    p.bound = nullptr;
+    p.bound = 0;
     p.last_seq = -1;
   }
 
-  // Subscribe P to its open stream CH; false (said once a token) when it takes no more
+  // Subscribe P to its open stream L; false (said once a token) when it takes no more
   // subscribers, with the reason in WHY. Under pub_mu.
-  bool bind(publisher &p, sx::stream_channel &ch, std::string *why) {
-    p.sub =
-        ch.subscribe(p.ring ? sx::deliver_mode::ring : sx::deliver_mode::latest, p.ring ? 8 : 1);
+  bool bind(publisher &p, const sx::stream_registry::live &l, std::string *why) {
+    p.sub = l.channel->subscribe(p.ring ? sx::deliver_mode::ring : sx::deliver_mode::latest,
+                                 p.ring ? 8 : 1);
     if (p.sub) {
-      p.bound = &ch;
+      p.bound = l.install;
       p.refused.clear();
       if (p.ring && opt.audio_threads)
         hand_mic(p.sub);
@@ -376,7 +376,10 @@ struct room_media_client::impl {
         continue;
       // The mic off the frame: bound here, drained by its sender (mic_send_loop).
       const bool sender = p.ring && opt.audio_threads;
-      if (p.sub && reg.lookup(p.token) != p.bound) { // its stream closed: bound afresh if it opens
+      // Its stream closed, or was opened again under its token: bound afresh, a link's only once
+      // the document sends it again.
+      const sx::stream_registry::live l = reg.find(p.token);
+      if (p.sub && l.install != p.bound) {
         release(p);
         if (sender)
           hand_mic(nullptr);
@@ -385,11 +388,8 @@ struct room_media_client::impl {
           continue;
         }
       }
-      if (!p.sub) {
-        sx::stream_channel *ch = reg.lookup(p.token);
-        if (!ch || !bind(p, *ch, nullptr))
-          continue; // not open yet, or full
-      }
+      if (!p.sub && (!l.channel || !bind(p, l, nullptr)))
+        continue; // not open yet, or full
       if (sender)
         continue;
       if (p.ring) { // audio: every new chunk in order
@@ -893,9 +893,17 @@ bool room_media_client::publish(const std::string &kind, const std::string &toke
       *why = "a stream is sent as camera or mic";
     return false;
   }
-  if (token == p->token) // (a refused token was cleared, so it is tried again)
-    return true;
-  // A new token (the document opened the stream again): bound afresh.
+  // The same token is left as it is while it is bound to its stream's live install, or its stream
+  // is not open yet. It is bound afresh when its stream was opened again since (a capture run anew
+  // on a reopened stream), or has opened and is not bound. A refused token was cleared, so it is
+  // tried again.
+  auto &reg = sx::stream_registry::for_app(_impl->app);
+  if (token == p->token) {
+    const sx::stream_registry::live l = reg.find(token);
+    if (p->sub ? l.install == p->bound : !l.channel)
+      return true;
+  }
+  // A new token, or the same one's stream to bind: bound afresh.
   if (p->ring && _impl->opt.audio_threads)
     _impl->hand_mic(nullptr);
   _impl->release(*p);
@@ -906,8 +914,8 @@ bool room_media_client::publish(const std::string &kind, const std::string &toke
   // later forward().
   bool ok = true;
   if (!token.empty())
-    if (sx::stream_channel *ch = sx::stream_registry::for_app(_impl->app).lookup(token))
-      if (!_impl->bind(*p, *ch, why)) {
+    if (const sx::stream_registry::live l = reg.find(token); l.channel)
+      if (!_impl->bind(*p, l, why)) {
         p->token.clear(); // nothing is sent
         ok = false;
       }

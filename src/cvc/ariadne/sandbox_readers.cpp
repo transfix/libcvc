@@ -303,19 +303,24 @@ std::vector<Output> read_outputs(const se::value_t &list, std::size_t buffers) {
 
 } // namespace
 
-DataDecoder SandboxDecodeRoute::decode(const DataSpec &spec,
-                                       const std::vector<cvc::archive::file> &files) {
+namespace {
+
+// A decode of `spec`'s files in m's process: its reply pulled and checked, each buffer refused past
+// `room` (what the mount may still take) and the kinds' caps, and m's stats counted. Throws
+// std::runtime_error saying why.
+std::shared_ptr<Decoded> pull_decode(const std::shared_ptr<SandboxDecodeRoute::Impl> &m,
+                                     std::uint64_t room, const DataSpec &spec,
+                                     const std::vector<cvc::archive::file> &files) {
   std::shared_ptr<SandboxProcess> p;
   std::shared_ptr<SandboxBuffers> b;
   std::string job;
   {
-    std::lock_guard<std::mutex> l(m_->mu);
-    p = m_->process.lock();
-    b = m_->buffers;
-    ++m_->stats.asked;
-    job = std::to_string(++m_->next_job);
+    std::lock_guard<std::mutex> l(m->mu);
+    p = m->process.lock();
+    b = m->buffers;
+    ++m->stats.asked;
+    job = std::to_string(++m->next_job);
   }
-  const std::shared_ptr<Impl> m = m_;
   const auto failed = [&m](const std::string &why) {
     std::lock_guard<std::mutex> l(m->mu);
     ++m->stats.failed;
@@ -390,7 +395,6 @@ DataDecoder SandboxDecodeRoute::decode(const DataSpec &spec,
   }
 
   // The outputs' names and values, then each buffer: refused past what the mount may still take.
-  std::uint64_t room = this->room();
   const cvc::buffer_caps caps = cvc::sandbox_buffer_caps();
   std::string list;
   if (!b->pull(state, std::min(room, kSandboxDecodeStateMax), caps, list, why))
@@ -424,6 +428,16 @@ DataDecoder SandboxDecodeRoute::decode(const DataSpec &spec,
     ++m->stats.decoded;
     m->stats.bytes += d->total;
   }
+
+  return d;
+}
+
+} // namespace
+
+DataDecoder SandboxDecodeRoute::decode(const DataSpec &spec,
+                                       const std::vector<cvc::archive::file> &files) {
+  const std::shared_ptr<Decoded> d = pull_decode(m_, room(), spec, files);
+  const std::shared_ptr<Impl> m = m_;
 
   // Written as the decoder would have written them, under the store node, holding the app.
   return [d, wm = std::weak_ptr<Impl>(m)](DataDecode &out) {
@@ -465,6 +479,72 @@ DataDecodeRoute SandboxDecodeRoute::route_of(const std::shared_ptr<SandboxDecode
     if (!r)
       throw std::runtime_error("its sandbox process is not running");
     return r->decode(spec, files);
+  };
+}
+
+SceneSourceDecoded SandboxDecodeRoute::scene_source(cvc::app &app, const SceneSourceAsk &ask) {
+  SceneSourceDecoded out;
+  const std::string held_as = "scene." + ask.node + "." + ask.key; // its node's, in held
+  if (ask.as == "picture") {
+    // As a widget's picture is decoded there (picture()), at the full size the caps allow: a
+    // texture is sampled, not fitted to a box.
+    media::PictureAsk pa;
+    pa.max_px = pa.decode.max_side;
+    media::PictureDecoded pic = picture(ask.bytes, pa);
+    if (!pic.error.empty())
+      throw std::runtime_error(pic.error);
+    if (pic.frames.empty())
+      throw std::runtime_error("its sandbox process sent no picture");
+    auto img = std::make_shared<const cvc::image>(std::move(pic.frames.front()));
+    std::lock_guard<std::mutex> l(m_->mu);
+    m_->held[held_as] = static_cast<std::uint64_t>(img->width()) * img->height() * 4;
+    out.picture = std::move(img);
+    return out;
+  }
+  const bool mesh = ask.as == "mesh";
+  if (!mesh && ask.as != "volume")
+    throw std::runtime_error("a scene source asked for as '" + ask.as +
+                             "' (a mesh, a volume or a picture)");
+  if (!ask.bytes)
+    throw std::runtime_error("no bytes to decode");
+  DataSpec spec;
+  spec.as = ask.as;
+  spec.uri = ask.uri;
+  spec.sandbox = ask.sandbox; // a sandboxed document's model is a stranger's there too
+  const std::shared_ptr<Decoded> d =
+      pull_decode(m_, room(), spec, {cvc::archive::file{ask.name, ask.bytes}});
+  // The one output the decoder writes its object at: geometry (mesh), volume (volume).
+  const std::string at = mesh ? "geometry" : "volume";
+  const std::string type = mesh ? "cvc::geometry" : "cvc::volume";
+  const auto o = std::find_if(d->outputs.begin(), d->outputs.end(),
+                              [&at](const Output &x) { return x.path == at && x.buffer >= 0; });
+  if (o == d->outputs.end())
+    throw std::runtime_error("its sandbox process sent no " + at);
+  const std::size_t i = static_cast<std::size_t>(o->buffer);
+  if (d->refs[i].type != type)
+    throw std::runtime_error("its sandbox process sent " + at + " as '" + d->refs[i].type +
+                             "', not '" + type + "'");
+  cvc::state_codec_registry codecs;
+  cvc::register_volume_geometry_codecs(app, codecs);
+  std::vector<unsigned char> v(d->bytes[i].begin(), d->bytes[i].end());
+  d->bytes[i] = std::string();
+  const boost::any held = held_payload(type, codecs.decode(type, v), true);
+  if (mesh)
+    out.mesh = boost::any_cast<std::shared_ptr<const cvc::geometry>>(held);
+  else
+    out.volume = boost::any_cast<std::shared_ptr<const cvc::volume>>(held);
+  std::lock_guard<std::mutex> l(m_->mu);
+  m_->held[held_as] = d->total;
+  return out;
+}
+
+SceneSourceRoute
+SandboxDecodeRoute::scene_route_of(const std::shared_ptr<SandboxDecodeRoute> &route) {
+  return [w = std::weak_ptr<SandboxDecodeRoute>(route)](cvc::app &app, const SceneSourceAsk &ask) {
+    const std::shared_ptr<SandboxDecodeRoute> r = w.lock();
+    if (!r)
+      throw std::runtime_error("its sandbox process is not running");
+    return r->scene_source(app, ask);
   };
 }
 

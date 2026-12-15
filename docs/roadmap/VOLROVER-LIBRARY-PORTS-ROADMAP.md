@@ -1356,7 +1356,8 @@ their units and ranges as properties. Bulk data is on the data channel:
   - the tool as radio buttons;
   - **the views, in one of two layouts** (the `layout` arg):
     - **`switch`** (the default, as the legacy): one slice viewport in `mode: slice` with
-      `input: pick`, under an XY / XZ / ZY switch bound to `grid.view`, beside a 3D orbit view;
+      `input: pick`, under an XY / XZ / ZY switch bound to `grid.view`, over a 3D orbit view
+      (beside it until AR1 stacked them, 2026-12-13, so the views fill the window as it resizes);
     - **`quad`**: XY, XZ and ZY slice viewports and the 3D view in a 2×2 grid, all at once.
   - under each slice view, a slider bound to its axis's `grid.slice.*`, with the index in the
     view's caption;
@@ -1369,7 +1370,7 @@ their units and ranges as properties. Bulk data is on the data channel:
   - Slider ranges and labels come from the keys' properties (§1.5), not from the component.
 - **`volume_grid_views`** and **`volume_grid_tools`:** the views alone and the panel alone, for a
   document that lays them out itself.
-- **Args:** `node`, `title`, `id`, `view_size`, `layout` (`switch` or `quad`).
+- **Args:** `node`, `title`, `id`, `view_size`, `layout` (`switch` or `quad`), `tools_width`.
 - **Demo:** `examples/ariadne/documents/volume_grid.ari` on a shipped volume, natively and in
   arigl-web, with a golden image per layout and an interaction test that scripts picks and the
   view switch through state writes.

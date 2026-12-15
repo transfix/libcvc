@@ -89,21 +89,32 @@ fi
 # shellcheck disable=SC1091
 source "${CVC_EMSDK_DIR}/emsdk_env.sh"
 
-# humanoid@1's robot, opt-in: CVC_ARIGLX_WEB_MUJOCO=on links MuJoCo and ships the Menagerie's G1,
-# from mujoco and mujoco-menagerie installed in the prefix by hand (they are not in the recipe's
-# depends). Off by default: cvcpkg's wasm mujoco bundle carries its own miniz (lib/mujoco/
-# libminiz.a), and assimp's wasm bundle has miniz built into its zip.c, so a static link of both
-# defines every mz_*/tdefl_*/tinfl_* symbol twice. Letting one copy win would hand the other
-# library a miniz it was not built against; the way out is a mujoco bundle whose miniz is renamed
-# or left out (cy-pca/cvcpkg).
+# humanoid@1's robot: the page links MuJoCo and ships the Menagerie's G1, from the recipe's mujoco
+# and mujoco-menagerie. On by default; CVC_ARIGLX_WEB_MUJOCO=off builds the page without them.
+# cvcpkg's wasm mujoco bundle carries its own miniz (lib/mujoco/libminiz.a), and assimp's wasm
+# bundle has miniz built into its zip.c. From mujoco 4.0.0+cvc.5 its miniz has names of its own
+# (cvc_mujoco_*, cy-pca/cvcpkg#672), so the two link side by side; an older bundle defines every
+# mz_*/tdefl_*/tinfl_* symbol a second time, and letting one copy win would hand the other library
+# a miniz it was not built against. cvcpkg's version ranges ignore +cvc.N, so the installed
+# archive is checked here.
 MUJOCO=OFF
 G1_SRC="$CVC_DEPS_PREFIX/share/mujoco-menagerie/unitree_g1"
-if [[ "${CVC_ARIGLX_WEB_MUJOCO:-off}" == "on" ]]; then
+if [[ "${CVC_ARIGLX_WEB_MUJOCO:-on}" != "off" ]]; then
   [[ -d "$CVC_DEPS_PREFIX/lib/cmake/mujoco" && -f "$G1_SRC/scene.xml" ]] || {
-    echo "ariglx-web: CVC_ARIGLX_WEB_MUJOCO=on needs mujoco and mujoco-menagerie for" \
-         "$CVC_PLATFORM in $CVC_DEPS_PREFIX" >&2
+    echo "ariglx-web: MuJoCo needs mujoco and mujoco-menagerie for $CVC_PLATFORM in" \
+         "$CVC_DEPS_PREFIX (CVC_ARIGLX_WEB_MUJOCO=off builds without them)" >&2
     exit 1
   }
+  MINIZ="$CVC_DEPS_PREFIX/lib/mujoco/libminiz.a"
+  NM="${EMSDK}/upstream/bin/llvm-nm"
+  [[ -x "$NM" ]] || { echo "ariglx-web: no llvm-nm in the emsdk ($NM)" >&2; exit 1; }
+  if [[ -f "$MINIZ" ]] &&
+     "$NM" -g --defined-only "$MINIZ" |
+       awk '$NF == "mz_adler32" { found = 1 } END { exit !found }'; then
+    echo "ariglx-web: $MINIZ defines miniz under its own names, which assimp's zip.c also" \
+         "defines: mujoco 4.0.0+cvc.5 or later renames them (cvcpkg install mujoco)" >&2
+    exit 1
+  fi
   MUJOCO=ON
 fi
 echo "ariglx-web: MuJoCo (humanoid@1's robot) $MUJOCO"
@@ -215,6 +226,10 @@ done
   printf '],\n "env": {"CVC_MUJOCO_MENAGERIE": "{doc_dir}mujoco-menagerie"}}\n'
 } > "$WEB/mujoco-menagerie/unitree_g1.preload.json"
 echo "ariglx-web: the G1's model, ${#G1_FILES[@]} files, $(du -sb "$G1_DST" | cut -f1) bytes"
+# MuJoCo is linked into the module: its licence and the notices of what its bundle carries
+# (miniz, Qhull, libccd, lodepng, tinyxml2, tinyobjloader), as the mujoco package installs them.
+install -d "$WEB/licenses/mujoco"
+cp -R "$CVC_DEPS_PREFIX/share/licenses/mujoco/." "$WEB/licenses/mujoco/"
 fi
 
 # What a page downloads, raw and compressed as a server would send it (arigl-web's measure).

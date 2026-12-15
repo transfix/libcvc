@@ -147,6 +147,31 @@ TEST(AriadneStreamView, FollowsATokenSwitchAndAReopenUnderTheSameToken) {
   again->close();
 }
 
+// Closed and opened again under the same token with no pull between: the view's subscription
+// was the old stream's (whose channel the new one may reuse the address of), and it binds the new.
+TEST(AriadneStreamView, FollowsAReopenUnderTheSameTokenWithNoPullBetween) {
+  cvc::app app;
+  auto s = open_video(app, "cam");
+  ASSERT_TRUE(s);
+  const std::string token = s->token();
+  sx::stream_view_puller puller(app);
+  cvc::image img;
+  EXPECT_FALSE(puller.pull("view", token, img));
+  publish(*s, 10, 0, 0);
+  ASSERT_TRUE(puller.pull("view", token, img));
+  s->close();
+  s.reset();
+  auto again = open_video(app, "cam");
+  ASSERT_TRUE(again);
+  ASSERT_EQ(again->token(), token);
+  EXPECT_FALSE(puller.pull("view", token, img)); // binds the new stream
+  EXPECT_EQ(again->channel().subscriber_count(), 1u);
+  publish(*again, 30, 0, 0);
+  ASSERT_TRUE(puller.pull("view", token, img));
+  EXPECT_EQ(red_at_origin(img), 30);
+  again->close();
+}
+
 TEST(AriadneStreamView, DecodesACompressedCodecThroughTheHostsDecoder) {
   cvc::app app;
   auto s = open_video(app, "jpg", 4, 4, "mjpeg");
