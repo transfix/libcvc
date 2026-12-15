@@ -63,7 +63,7 @@ namespace ph = cvc::physics;
 
 namespace {
 
-constexpr double kScale = 0.05;  // nav's normalized units per metre, as libcvc's nav demos
+constexpr double kDefaultScale = 0.05; // nav's units per metre unless set (set_nav_scale)
 constexpr double kReach = 3.0;   // m from its goal that counts as there
 constexpr double kSpacing = 8.0; // m kept between spawns drawn from the grid
 constexpr double kPi = 3.14159265358979323846;
@@ -886,6 +886,9 @@ struct WorldVehicles::impl {
   // vehicle on a plant plans with its own envelope and size, nav_plant's plan_with_vehicle).
   cvc::nav::sim_world::config cfg;
   double tick = 0.0; // the navigator's tick asked for (s; set_tick); 0: the world's (cvc::sim_tick)
+  // The navigators' normalized units per metre (set_nav_scale): the frame a nav@1 policy sees its
+  // world in, which it must have been trained in.
+  double scale = kDefaultScale;
   bool ready = false;      // cfg is the grid's
   bool stepping = false;   // before_step() began a step that after_step() ends
   bool posing = false;     // and moved the `pose` entities in it
@@ -1303,12 +1306,12 @@ struct WorldVehicles::impl {
     return std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z));
   }
   // A dynamic or kinematic plant's vehicle's speed along its heading (m/s).
-  static double plant_speed(const fleet &f, int i) {
+  double plant_speed(const fleet &f, int i) const {
     if (f.bike)
       return f.bike->body(i).vx;
     if (f.four)
       return f.four->body(i).vx;
-    return f.sim->speeds_normalized()[i] / kScale;
+    return f.sim->speeds_normalized()[i] / scale;
   }
   pose pose_of(const fleet &f, int i) const {
     pose p;
@@ -1330,10 +1333,10 @@ struct WorldVehicles::impl {
         p.speed = f.four->body(i).vx;
       } else if (f.boat) {
         p.chassis = f.boat->hull(i);
-        p.speed = f.boat->state(i).speed / kScale;
+        p.speed = f.boat->state(i).speed / scale;
       } else {
         p.chassis = f.boxes.at(static_cast<std::size_t>(i));
-        p.speed = f.sim->speeds_normalized()[i] / kScale;
+        p.speed = f.sim->speeds_normalized()[i] / scale;
       }
       if (p.chassis.valid()) {
         const ph::body_state s = world->state(p.chassis);
@@ -1386,8 +1389,8 @@ struct WorldVehicles::impl {
   std::array<double, 4> bicycle_box(const fleet &f, int i, const ph::vehicle_desc &d) const {
     const float *o = f.sim->positions_normalized();
     const double h = f.sim->headings()[i];
-    const double rx = o[2 * i] / kScale + grid->center_x(),
-                 ry = o[2 * i + 1] / kScale + grid->center_y();
+    const double rx = o[2 * i] / scale + grid->center_x(),
+                 ry = o[2 * i + 1] / scale + grid->center_y();
     const double rear = rear_axle_x(d);
     const double cx = rx - rear * std::cos(h), cy = ry - rear * std::sin(h);
     return {cx, cy, ground_height(cx, cy) + stand_height(d), h};
@@ -1418,9 +1421,9 @@ struct WorldVehicles::impl {
         const int i = index(e);
         if (i < 0)
           continue;
-        vmax[i] = static_cast<float>((e.desc.max_speed > 0.0 ? e.desc.max_speed : 30.0) * kScale);
-        amax[i] = static_cast<float>(0.8 * e.desc.max_accel * kScale);
-        L[i] = static_cast<float>(e.desc.wheelbase() * kScale);
+        vmax[i] = static_cast<float>((e.desc.max_speed > 0.0 ? e.desc.max_speed : 30.0) * scale);
+        amax[i] = static_cast<float>(0.8 * e.desc.max_accel * scale);
+        L[i] = static_cast<float>(e.desc.wheelbase() * scale);
       }
     if (n > 0)
       f.sim->set_vehicle_kinematics(vmax.data(), amax.data(), L.data(), n);
@@ -1486,7 +1489,7 @@ struct WorldVehicles::impl {
     c.freeze_sense = !fog; // known: the world's grid; fog: sensed
     if (nav) {             // an archetype's own (OW7i)
       if (nav->goal_radius > 0.0)
-        c.reach_tol = static_cast<float>(nav->goal_radius * kScale);
+        c.reach_tol = static_cast<float>(nav->goal_radius * scale);
       if (nav->range > 0.0)
         c.range_m = nav->range;
       if (nav->fov > 0.0)
@@ -1734,7 +1737,7 @@ struct WorldVehicles::impl {
       const entity_intent &in = e.applied;
       const bool external = e.spec.controller == "external";
       const float steer = static_cast<float>(in.steer);
-      const float accel = static_cast<float>(in.accel * kScale);
+      const float accel = static_cast<float>(in.accel * scale);
       // The kinematic drive has no one command to blend with (it steers each substep): there a
       // blend replaces.
       if (in.command == entity_intent::mode::replace ||
@@ -1749,14 +1752,14 @@ struct WorldVehicles::impl {
         const double v = pose_of(f, i).speed;
         const double a_b = std::max(e.desc.max_decel, 0.1);
         f.sim->override_command(i, 0.0f,
-                                static_cast<float>(std::clamp(-v / dt, -a_b, a_b) * kScale));
+                                static_cast<float>(std::clamp(-v / dt, -a_b, a_b) * scale));
         e.command_by = "hold";
       } else {
         e.command_by = e.spec.controller;
       }
       if (in.force_x != 0.0 || in.force_y != 0.0) {
-        f.force[static_cast<std::size_t>(i)] = {static_cast<float>(in.force_x * kScale),
-                                                static_cast<float>(in.force_y * kScale)};
+        f.force[static_cast<std::size_t>(i)] = {static_cast<float>(in.force_x * scale),
+                                                static_cast<float>(in.force_y * scale)};
         pushed = true;
         steers = steers || in.force_steers;
       }
@@ -1787,8 +1790,8 @@ struct WorldVehicles::impl {
         if (!(e.wind_fx != 0.0 || e.wind_fy != 0.0))
           continue;
         std::array<float, 2> &fi = f.force[static_cast<std::size_t>(i)];
-        fi[0] += static_cast<float>(e.wind_fx / m * kScale);
-        fi[1] += static_cast<float>(e.wind_fy / m * kScale);
+        fi[0] += static_cast<float>(e.wind_fx / m * scale);
+        fi[1] += static_cast<float>(e.wind_fy / m * scale);
         pushed = true;
         steers = true;
       }
@@ -1855,21 +1858,25 @@ struct WorldVehicles::impl {
       top = 30.0;
     const double k = std::max(0.1, length / 4.84);
     cfg = cvc::nav::sim_world::config{};
-    cvc::nav::configure(cfg, *grid, kScale);
+    cvc::nav::configure(cfg, *grid, scale);
     cfg.range_m = 60.0 * k;
     cfg.n_rays = 120;
-    cfg.veh.rr = static_cast<float>(1.2 * k * kScale);
-    cfg.veh.d_hat = static_cast<float>(3.0 * k * kScale);
+    cfg.veh.rr = static_cast<float>(1.2 * k * scale);
+    cfg.veh.d_hat = static_cast<float>(3.0 * k * scale);
     cfg.veh.dt = static_cast<float>(dt);
-    cfg.veh.vmax = static_cast<float>(top * kScale);
-    cfg.veh.L = static_cast<float>(wheelbase * kScale);
+    cfg.veh.vmax = static_cast<float>(top * scale);
+    cfg.veh.L = static_cast<float>(wheelbase * scale);
     cfg.veh.delta_max = static_cast<float>(steer);
-    cfg.veh.a_max = static_cast<float>(0.8 * accel * kScale);
-    cfg.veh.a_lat_max = static_cast<float>(0.5 * 9.80665 * kScale);
+    cfg.veh.a_max = static_cast<float>(0.8 * accel * scale);
+    cfg.veh.a_lat_max = static_cast<float>(0.5 * 9.80665 * scale);
     cfg.veh.k_steer = 0.8f;
     cfg.veh.nsub = 5;
     cfg.veh.allow_reverse = true;
-    cfg.reach_tol = static_cast<float>(kReach * kScale);
+    cfg.reach_tol = static_cast<float>(kReach * scale);
+    // Its progress (stalled, closing, done following a wall) judged in metres, as at 0.05: in
+    // the default frame's units a Humvee at 1/300 is 15 times slower, and circled its goal
+    // ~40 m out, taken for stalled. Exactly 1 at the default scale.
+    cfg.carrot_progress_scale = static_cast<float>(scale / kDefaultScale);
     cfg.freeze_sense = sense != "fog"; // known: the world's grid; fog: sensed (set_sense)
     // nav@1 comes to rest at its goal and stays there: without these a Humvee 150 m out met its
     // goal at ~19 m/s and parked ~28 m past it (on the bicycle it drove on), so a gym's agents
@@ -3168,7 +3175,7 @@ struct WorldVehicles::impl {
         const int i = index(e);
         if (i >= 0 && std::isfinite(e.cmd_steer) && std::isfinite(e.cmd_accel)) {
           f->sim->override_command(i, static_cast<float>(e.cmd_steer),
-                                   static_cast<float>(e.cmd_accel * kScale));
+                                   static_cast<float>(e.cmd_accel * scale));
           e.command_by = "gym";
         }
       }
@@ -3188,10 +3195,10 @@ struct WorldVehicles::impl {
         f->sim->set_people(std::move(xy));
         cvc::nav::sim_world::people_brake pb;
         pb.on = true;
-        pb.person_r = static_cast<float>(0.4 * kScale);
-        pb.person_speed = static_cast<float>(1.5 * kScale);
+        pb.person_r = static_cast<float>(0.4 * scale);
+        pb.person_speed = static_cast<float>(1.5 * scale);
         pb.reaction_s = 0.3f;
-        pb.gap = static_cast<float>(1.0 * kScale);
+        pb.gap = static_cast<float>(1.0 * scale);
         f->sim->set_people_brake(pb);
       } else if (!f->sim->people().empty()) {
         f->sim->set_people({});
@@ -3309,7 +3316,7 @@ struct WorldVehicles::impl {
     if (const float *s = f->sim->plant_steer_command())
       out.command_steer = s[i];
     if (const float *a = f->sim->plant_accel_command())
-      out.command_accel = a[i] / kScale;
+      out.command_accel = a[i] / scale;
     const double tick = every * world->config().fixed_dt;
     if (f->jolt) {
       const ph::vehicle_state vs = world->vehicle_state(f->jolt->vehicle(i));
@@ -3530,8 +3537,8 @@ struct WorldVehicles::impl {
   }
 
   // World metres <-> the navigator's normalized frame.
-  float nx(double x) const { return static_cast<float>((x - grid->center_x()) * kScale); }
-  float ny(double y) const { return static_cast<float>((y - grid->center_y()) * kScale); }
+  float nx(double x) const { return static_cast<float>((x - grid->center_x()) * scale); }
+  float ny(double y) const { return static_cast<float>((y - grid->center_y()) * scale); }
 
   // Whether entity `e` may start at (x, y): free on its medium's ground (a boat's with its
   // clearance from the shore).
@@ -4471,6 +4478,32 @@ bool WorldVehicles::set_sense(const std::string &mode) {
 
 const std::string &WorldVehicles::sense() const { return _impl->sense; }
 
+void WorldVehicles::set_nav_scale(double scale) {
+  impl &d = *_impl;
+  if (!(scale > 0.0) || !std::isfinite(scale))
+    throw std::invalid_argument("WorldVehicles::set_nav_scale: the scale must be finite and > 0");
+  if (scale == d.scale)
+    return;
+  d.scale = scale;
+  // The navigators plan in it: they are made again, on the grid they have, and every vehicle
+  // goes back to its start (as set_sense does).
+  if (d.grid) {
+    d.unplace_all(false);
+    try {
+      d.build_navigator();
+      if (d.ready)
+        d.update_needs();
+    } catch (const std::exception &ex) {
+      d.fleets.clear();
+      d.ready = false;
+      d.status = std::string("the navigator could not be made: ") + ex.what();
+    }
+    d.place_all();
+  }
+}
+
+double WorldVehicles::nav_scale() const { return _impl->scale; }
+
 bool WorldVehicles::belief(const std::string &plant, std::vector<std::uint8_t> &out, int &rows,
                            int &cols) const {
   const impl &d = *_impl;
@@ -4960,8 +4993,8 @@ bool WorldVehicles::dynamics(std::uint64_t id, dynamic_drive &out) const {
     k.lock = d.cfg.veh.delta_max;
     if (plan.max_steer > 0.0f)
       k.lock = std::min(k.lock, static_cast<double>(plan.max_steer));
-    k.vmax = plan.vmax / kScale;
-    k.a_hold = (plan.a_brake > 0.0f ? plan.a_brake : plan.a_max) / kScale;
+    k.vmax = plan.vmax / d.scale;
+    k.a_hold = (plan.a_brake > 0.0f ? plan.a_brake : plan.a_max) / d.scale;
     k.tick_steps = d.every;
     k.phase = d.phase;
     if (f->four)
@@ -5129,13 +5162,13 @@ std::vector<entity_plant> WorldVehicles::plants() const {
       p.bike_state.psi = head[i];
       p.bike_state.vx = speed[i];
       const nav::veh_params &vp = g->sim->current_config().veh; // its fleet's (its metric's)
-      p.limits.rr = static_cast<float>(vp.rr / kScale);
-      p.limits.d_hat = static_cast<float>(vp.d_hat / kScale);
-      p.limits.vmax = static_cast<float>(vp.vmax / kScale);
-      p.limits.L = static_cast<float>(vp.L / kScale);
+      p.limits.rr = static_cast<float>(vp.rr / d.scale);
+      p.limits.d_hat = static_cast<float>(vp.d_hat / d.scale);
+      p.limits.vmax = static_cast<float>(vp.vmax / d.scale);
+      p.limits.L = static_cast<float>(vp.L / d.scale);
       p.limits.delta_max = vp.delta_max;
-      p.limits.a_max = static_cast<float>(vp.a_max / kScale);
-      p.limits.a_lat_max = static_cast<float>(vp.a_lat_max / kScale);
+      p.limits.a_max = static_cast<float>(vp.a_max / d.scale);
+      p.limits.a_lat_max = static_cast<float>(vp.a_lat_max / d.scale);
       p.limits.k_steer = vp.k_steer;
       p.limits.hdt = static_cast<float>(vp.dt / std::max(1, vp.nsub));
       p.limits.allow_reverse = vp.allow_reverse ? 1 : 0;
@@ -5152,8 +5185,8 @@ std::vector<entity_plant> WorldVehicles::plants() const {
       p.drive.gamma = ti.gamma;
       p.drive.goal_x = carrots[2 * static_cast<std::size_t>(i)];
       p.drive.goal_y = carrots[2 * static_cast<std::size_t>(i) + 1];
-      p.drive.force_x = ti.ext_fx / kScale;
-      p.drive.force_y = ti.ext_fy / kScale;
+      p.drive.force_x = ti.ext_fx / d.scale;
+      p.drive.force_y = ti.ext_fy / d.scale;
     }
     // The limits it planned with on the plant (sim_world's plant arm), normalized there.
     nav::sim_world::plant_plan pp;
@@ -5162,19 +5195,19 @@ std::vector<entity_plant> WorldVehicles::plants() const {
                     "entity_plan's footprint discs are sim_world's");
       entity_plan &pl = p.plan;
       pl.known = true;
-      pl.a_max = pp.a_max / kScale;
-      pl.vmax = pp.vmax / kScale;
-      pl.a_lat = pp.a_lat / kScale;
-      pl.wheelbase = pp.wheelbase / kScale;
+      pl.a_max = pp.a_max / d.scale;
+      pl.vmax = pp.vmax / d.scale;
+      pl.a_lat = pp.a_lat / d.scale;
+      pl.wheelbase = pp.wheelbase / d.scale;
       pl.max_steer = pp.max_steer;
       pl.steer_rate = pp.steer_rate;
       pl.steer_now = pp.steer_now;
       pl.latency = pp.latency;
-      pl.a_brake = pp.a_brake / kScale;
+      pl.a_brake = pp.a_brake / d.scale;
       pl.footprint = pp.footprint;
-      pl.body_rr = pp.body_rr / kScale;
+      pl.body_rr = pp.body_rr / d.scale;
       for (std::size_t b = 0; b < pl.body_offsets.size(); ++b)
-        pl.body_offsets[b] = pp.body_offsets[b] / kScale;
+        pl.body_offsets[b] = pp.body_offsets[b] / d.scale;
       pl.parked = pp.parked;
       pl.modulated = pp.modulated;
     }
@@ -5189,9 +5222,9 @@ navigator_params WorldVehicles::navigator() const {
   n.ready = d.ready;
   if (!d.ready)
     return n;
-  n.scale = kScale;
+  n.scale = d.scale;
   n.tick = d.cfg.veh.dt;
-  n.reach = d.cfg.reach_tol / kScale;
+  n.reach = d.cfg.reach_tol / d.scale;
   const nav::veh_params &v = d.cfg.veh;
   n.rr = v.rr;
   n.d_hat = v.d_hat;
@@ -5366,6 +5399,7 @@ struct WorldVehicles::saved_state::data {
   std::vector<fleet_state> fleets;
   std::vector<impl::fleet_group> groups;
   double tick = 0.0;
+  double scale = 0.0; // the navigators' (set_nav_scale)
   bool ready = false;
   int every = 1;
   std::uint64_t steps = 0;
@@ -5438,6 +5472,7 @@ WorldVehicles::saved_state WorldVehicles::save_state() const {
   }
   x->groups = d.groups;
   x->tick = d.tick;
+  x->scale = d.scale;
   x->ready = d.ready;
   x->every = d.every;
   x->steps = d.steps;
@@ -5485,7 +5520,11 @@ void WorldVehicles::restore_state(const saved_state &s) {
   if (d.stepping)
     refuse("in a step");
   const saved_state::data &x = *s.d_;
-  // Made the same way: the same entities, on the same navigators, with as many agents each.
+  // Made the same way: the same entities, on the same navigators (in the same frame), with as many
+  // agents each.
+  if (x.scale != d.scale)
+    refuse("the saved vehicles navigate at " + std::to_string(x.scale) +
+           " units per metre, these at " + std::to_string(d.scale));
   if (x.ents.size() != d.ents.size())
     refuse("the saved vehicles have " + std::to_string(x.ents.size()) + " entities, these " +
            std::to_string(d.ents.size()));

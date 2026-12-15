@@ -1225,9 +1225,10 @@ void carrot_step(const float *o, const float *goal, const float *th, float *sp, 
     const float gdx = dgx * inv, gdy = dgy * inv;
     const float tangx = -ny, tangy = nx; // wall tangent
     const bool tracked = s.tracking[i] && s.active[i];
+    const float k = p.progress_scale; // progress thresholds in the default frame's units
 
     // Branch 1 — stall accounting (non-tracking closing test vs tracking ring).
-    const bool closing = dg < s.best[i] - 1e-3f;
+    const bool closing = dg < s.best[i] - 1e-3f * k;
     const int stall_nt = closing ? 0 : s.stall[i] + 1;
     const float best_nt = closing ? dg : s.best[i];
     const int slot = s.hist_count[i] % 40;
@@ -1240,7 +1241,7 @@ void carrot_step(const float *o, const float *goal, const float *th, float *sp, 
     const float phy = s.pos_hist[i * 80 + oldest * 2 + 1];
     const float moved = std::sqrt((ox - phx) * (ox - phx) + (oy - phy) * (oy - phy));
     const bool have = s.hist_count[i] >= 40;
-    const bool frozen = have && (moved < 0.15f) && (dg > p.reach_tol);
+    const bool frozen = have && (moved < 0.15f * k) && (dg > p.reach_tol);
     const int stall_tk = have ? (frozen ? s.stall[i] + 1 : 0) : s.stall[i];
     const float best_tk = std::min(s.best[i], dg);
     if (tracked)
@@ -1273,9 +1274,9 @@ void carrot_step(const float *o, const float *goal, const float *th, float *sp, 
 
     // Branch 4 — wall exit (affects the next tick's mode).
     const float wex = ox - s.wall_entry[2 * i], wey = oy - s.wall_entry[2 * i + 1];
-    const bool esc_tk = s.we_valid[i] && (std::sqrt(wex * wex + wey * wey) > 2.0f);
+    const bool esc_tk = s.we_valid[i] && (std::sqrt(wex * wex + wey * wey) > 2.0f * k);
     const bool exit_tk = esc_tk || (s.stall[i] > 240);
-    const bool exit_nt = (dg < s.dhit[i] - 1.2f) || (s.stall[i] > 240);
+    const bool exit_nt = (dg < s.dhit[i] - 1.2f * k) || (s.stall[i] > 240);
     if (s.mode[i] == WALL && (s.tracking[i] ? exit_tk : exit_nt)) {
       s.mode[i] = SEEK;
       s.best[i] = dg;

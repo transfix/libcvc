@@ -80,6 +80,9 @@ public:
     double fov_rad = 6.283185307179586;
     veh_params veh;         // vehicle + integration params (rr/d_hat/dt/vmax/... /nsub)
     float reach_tol = 0.8f; // normalized "arrived" radius (also drives park)
+    // The carrot FSM's progress thresholds, in units of libcvc's default frame's
+    // (carrot_params::progress_scale: nav scale / 0.05). 1 keeps swarm.py's.
+    float carrot_progress_scale = 1.0f;
     // ARRIVAL (both default false = OFF, byte-identical). `stop_at_goal`: the drive holds each
     // agent's speed toward its goal to the speed from which it stops there (veh_params::stop_at),
     // so it comes to rest at the goal rather than meeting it at the speed the goal's pull leaves
@@ -601,6 +604,7 @@ public:
     cfg_.veh = c.veh; // all veh_params scalars are step-fresh (drive.h)
     refresh_columns(); // the per-agent columns are the world's own, wherever c's pointed
     cfg_.reach_tol = c.reach_tol;
+    cfg_.carrot_progress_scale = c.carrot_progress_scale;
     cfg_.sense_every = c.sense_every;
     cfg_.freeze_sense = c.freeze_sense;
     cfg_.l_occ = c.l_occ;
