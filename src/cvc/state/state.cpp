@@ -576,8 +576,12 @@ std::vector<std::string> state::values(bool unique) {
 // 02/18/2012 -- Joe R. -- Creation.
 // 03/15/2012 -- Joe R. -- Added initialized flag.
 state &state::value(const std::string &v, bool setValueType) {
-  static const std::string string_type("std::string");
-  return assignValue(v, setValueType ? &string_type : nullptr, /*typeCounts=*/false);
+  if (!setValueType)
+    return assignValue(v, nullptr, /*typeCounts=*/false);
+  // A local, not a static: libcvc keeps no process-wide state, and the name fits the string's
+  // own buffer, so this allocates nothing.
+  const std::string string_type("std::string");
+  return assignValue(v, &string_type, /*typeCounts=*/false);
 }
 
 // --------------------

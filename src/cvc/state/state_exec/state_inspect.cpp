@@ -128,15 +128,15 @@ std::string typed_value_text(const std::string &type, const std::string &text) {
 }
 
 std::string atomic_value_type(const std::string &old_type, const std::string &text) {
-  static const std::string string_type("std::string");
+  constexpr std::string_view string_type = "std::string"; // not a static: no process-wide state
   if (old_type.empty() || old_type == string_type)
-    return string_type;
+    return std::string(string_type);
   try {
     if (typed_value_text(old_type, text) == text)
       return old_type;
   } catch (const std::exception &) { // not of the type: it becomes text
   }
-  return string_type;
+  return std::string(string_type);
 }
 
 value_t state_info(cvc::state &root, const std::string &path) {
