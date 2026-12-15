@@ -605,7 +605,9 @@ Programs run in one of two lanes.
 
 - A read-lane expression MUST NOT write state, send a message, or wait. Only the read-lane
   built-ins (and `has?`) are available, and only these special forms: `if`, `begin`, `and`,
-  `or`, `let`, `while`, `for`, `lambda`, `defun`, `set`, `return`, `quote`, `yield`, `break`.
+  `or`, `let`, `while`, `for`, `lambda`, `defun`, `set`, `return`, `quote`, `yield`, `break`,
+  `<-` and `ref`. `<-` of a state place or an element calls `state-put`, `set-nth` or
+  `set-attr`, which the read lane does not have, so there it assigns a name only (§11.2).
 - Each expression runs under a budget: by default 100,000 steps and 5 ms, and all of a frame's
   together 30 ms.
 - An expression that fails makes its widget fail safe, and the reader warns once per expression:
@@ -3566,7 +3568,7 @@ program can catch with `try`.
 **The read-lane built-ins** are `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=`, `>=`, `=`, `!=`, `int`,
 `float`, `str`, `is-int`, `is-float`, `is-string`, `is-null`, `is-list`, `type-of`, `not`, `and`,
 `or`, `list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
-`state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
+`state-ref`, `state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
 `state-json`, `state-root-path`, `state-has-expiry`, `state-is-expired`, `json-parse`,
 `json-encode`, `time-now`, and every
 standard-library function (§11.4) except `math.random`.
@@ -3614,6 +3616,20 @@ is a binding the state verbs add, and a program may rebind it.
 - `(set name e)`: binds `name` to the value of `e` in the innermost scope (the program's, a
   function call's, a `let`'s or a handler's), and gives the value. It does not change a binding
   of `name` in an outer scope.
+- `(<- place e)`: assigns the value of `e` to `place`, and gives the value.
+  - A name: `(set name e)`.
+  - A path string, or `(ref seg…)`: `(state-put path e)`, a typed write (§11.5).
+  - `(nth xs i)` or `(get-attr d k)`: `(set-nth xs i e)` or `(set-attr d k e)`.
+
+  A place's operands are evaluated, then `e`, as a call's arguments are. A place is checked
+  before anything is evaluated, and these are `TypeError`s: a place whose container is a state
+  read or a quoted literal, or any other list. A state place in an environment that does not
+  bind `state-put` is a `NameError`.
+- `(<<- name e)`: assigns `name` in the nearest scope enclosing the current one that binds it,
+  and gives the value. When none does, it is a `NameError`. A name bound in a read-only scope (the
+  stdlib's) is a `RuntimeError`. The read lane does not have `<<-`.
+- `(ref seg…)`: `(state-ref path)`, where `path` is the segments joined with `.`. A segment is a
+  string or an integer; anything else is a `TypeError`.
 - `(let ((name e)…) body…)`: a new scope. Each `e` is evaluated in order, in the new scope, so a
   binding sees the ones before it. The last body value. A binding that is not `(name e)` is a
   `TypeError`.
@@ -4030,6 +4046,7 @@ absent.
 | Call | Result |
 |---|---|
 | `(state-get p)` | the node's text; nil when it is absent |
+| `(state-ref p)` | the node's value as its type says: a `bool` node a bool, an integer node an int, a float node a float, any other its text; nil when it is absent. `(ref seg…)` calls it |
 | `(state-exists p)` | whether the node exists |
 | `(state-children p)` | a list of every node under `p`, its descendants included, in pre-order, each by its full name from the application's root; `()` when `p` is absent |
 | `(state-child-names p)` | the names of `p`'s own children, in name order; `()` when `p` is absent |
@@ -4066,6 +4083,7 @@ absent.
 | `(state-set-tree p x)` | writes a value of dicts, lists and scalars as the subtree at `p`; nil |
 | `(state-from-json p text)` | sets each value of JSON `text` (as `state-json` writes it) under `p`; nil |
 | `(state-set-typed p x [type])` | writes `x` as a value of the node's own type, or of `type`, keeping the type; the text stored |
+| `(state-put p x)` | writes `x` typed: as the node's type when it fits, else as its own; `x`. `(<- "p" x)` calls it |
 
 - `state-set` writes a string as it is, an int as its digits, a float in its shortest form
   (§11.1), a bool as `true` or `false`, nil as `""`, and any other value in its printed form.
@@ -4085,6 +4103,12 @@ absent.
   nesting deeper than 512, and an empty path are `ValueError`s.
 - `state-from-json` checks the whole document first; a malformed one changes nothing and is an
   error naming the line.
+- `state-put` keeps the node's type when `x` fits it: an int in an integer or float type, a
+  float in a float type, a bool in `bool`, a one-character string in `char`, and nil, as false,
+  in `bool`. Otherwise the node takes `x`'s own type: an int is `int` (`int64` beyond an `int`),
+  a float `double`, a bool `bool` (stored as `1` or `0`), a string `std::string`, and nil the empty
+  string. A list, dict or other value is a `TypeError`, and nothing is written. A read-only node
+  is a `PermissionError`.
 - `state-set-typed` is the state inspector's write-back. An integer type (`int`, `unsigned int`,
   `int64` ...) takes an integer in its range, stored as its digits; `float` and `double` a
   number, in its shortest form; `bool` `true`, `false`, `1` or `0`, stored as `1` or `0`; `char`

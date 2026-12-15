@@ -4202,6 +4202,51 @@ TEST(AriadneReactive, WriteIntrinsicIsUnavailableInAPredicate) {
   EXPECT_FALSE(rt.take_reactive_warnings().empty());             // and it was reported
 }
 
+TEST(AriadneReactive, ARefReadsTypedAndItsPathIsWatched) {
+  // T1-1: (ref ...) reads through state-ref, which the read lane binds and notes: an int node is
+  // a number, with no (int ...), and a write to it re-evaluates the predicate.
+  cvc::app app;
+  Runtime rt(app, "ui.demo");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  ASSERT_TRUE(run_init(app, "ui.demo", "(<- \"n\" 10)", nullptr));
+  EXPECT_EQ(cvc::state::instance(app)("ui.demo.n").valueTypeName(), "int");
+  Widget w = text("shown");
+  w.visible_when = "(> (ref \"n\") 5)";
+  rt.set_root(group({w}));
+  rt.render();
+  EXPECT_TRUE(mb.saw("text_line:shown"));
+  cvc::state::instance(app)("ui.demo.n").value(3);
+  mb.log.clear();
+  rt.render();
+  EXPECT_FALSE(mb.saw("text_line:shown"));
+  EXPECT_TRUE(rt.take_reactive_warnings().empty());
+}
+
+TEST(AriadneReactive, APredicateAssignsANameButNeverState) {
+  // <- of a name is set, which the read lane allows; <- of a state path calls state-put, which it
+  // doesn't bind; <<- is outside the lane's special forms.
+  cvc::app app;
+  Runtime rt(app, "");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  cvc::state::instance(app)("x").value(std::string("sentinel"));
+  Widget local = text("local");
+  local.visible_when = "(begin (<- k 7) (> k 5))";
+  Widget write = text("write");
+  write.visible_when = "(<- \"x\" 1)";
+  Widget outer = text("outer");
+  outer.visible_when = "(begin (<<- k 1) t)";
+  rt.set_root(group({local, write, outer}));
+  rt.render();
+  EXPECT_TRUE(mb.saw("text_line:local"));
+  EXPECT_FALSE(mb.saw("text_line:write"));
+  EXPECT_FALSE(mb.saw("text_line:outer"));
+  EXPECT_EQ(cvc::state::instance(app)("x").value(), "sentinel");
+  const auto warnings = rt.take_reactive_warnings();
+  EXPECT_EQ(warnings.size(), 2u);
+}
+
 TEST(AriadneReactive, PredicateReadsArePrefixScoped) {
   cvc::app app;
   Runtime rt(app, "ui.demo");

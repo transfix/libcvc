@@ -71,6 +71,9 @@ enum class eval_phase {
   // Last, so the phases before keep their numbers.
   and_next,
   or_next,
+  // (<<- name value): the value evaluated, then assigned in the nearest enclosing scope that binds
+  // the name (assign_forms.h).
+  set_outer_value,
 };
 
 /// A single evaluation frame on the explicit stack.
@@ -428,6 +431,12 @@ private:
   void step_while_body(evaluator_state &state, eval_frame &frame);
   void step_for_body(evaluator_state &state, eval_frame &frame);
   void step_set_value(evaluator_state &state, eval_frame &frame);
+  void step_set_outer_value(evaluator_state &state, eval_frame &frame);
+  /// A form that stands for a call (assign_forms.h: <- with a state, list or dict place, and
+  /// ref): `callee` as the frame's environment binds it, applied to `operands` and then `last`
+  /// (if given), evaluated as a call's arguments. Throws a NameError when nothing binds `callee`.
+  void begin_form_call(evaluator_state &state, eval_frame &frame, const char *callee,
+                       std::span<const value_t> operands, const value_t *last);
   void step_let_bindings(evaluator_state &state, eval_frame &frame);
   void step_let_body(evaluator_state &state, eval_frame &frame);
   void step_return_value(evaluator_state &state, eval_frame &frame);

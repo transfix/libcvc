@@ -469,6 +469,8 @@ set(SOURCE_FILES
   state/state_exec/coverage.cpp
   state/state_exec/form_class.cpp
   state/state_exec/form_class.h
+  state/state_exec/assign_forms.cpp
+  state/state_exec/assign_forms.h
   state/state_exec/builtins.cpp
   state/state_exec/exceptions.cpp
   state/state_exec/evaluator.cpp

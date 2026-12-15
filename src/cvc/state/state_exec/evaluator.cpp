@@ -1,3 +1,4 @@
+#include "assign_forms.h"
 #include "builtin_class.h"
 #include "closure_natives.h" // detail::class_constructor
 #include "special_forms.h"
@@ -338,6 +339,12 @@ value_t evaluator::eval_form(const value_t &expr, const environment_ptr &env) {
     return do_try(args, env);
   case detail::special_form::raise:
     return do_raise(args, env);
+  case detail::special_form::assign:
+    return do_assign(args, env);
+  case detail::special_form::assign_outer:
+    return do_assign_outer(args, env);
+  case detail::special_form::ref:
+    return do_ref(args, env);
   case detail::special_form::none:
   case detail::special_form::yield:
   case detail::special_form::break_:
@@ -471,6 +478,58 @@ value_t evaluator::do_set(const std::vector<value_t> &args, const environment_pt
   auto val = eval_internal(args[1], env);
   env->set(sym->name, val);
   return val;
+}
+
+// (<- place value): a name is set's; a state path, (nth ...) or (get-attr ...) place is a call of
+// what the environment binds (assign_forms.h), as in the stackless evaluator.
+value_t evaluator::do_assign(const std::vector<value_t> &args, const environment_ptr &env) {
+  const detail::assign_plan plan = detail::plan_assign(args);
+  if (plan.name) {
+    auto val = eval_internal(args[1], env);
+    env->set(plan.name->name, val);
+    return val;
+  }
+  const std::size_t segments = plan.callee == detail::kStatePut ? plan.operands.size() : 0;
+  return call_form(plan.callee, plan.operands, &args[1], segments, "<-", env);
+}
+
+// (<<- name value): the nearest enclosing scope that binds the name.
+value_t evaluator::do_assign_outer(const std::vector<value_t> &args, const environment_ptr &env) {
+  const symbol &name = detail::assign_outer_name(args);
+  auto val = eval_internal(args[1], env);
+  detail::assign_outer(*env, name.name, val, nullptr);
+  return val;
+}
+
+// (ref seg ...): (state-ref PATH).
+value_t evaluator::do_ref(const std::vector<value_t> &args, const environment_ptr &env) {
+  detail::check_ref(args);
+  return call_form(detail::kStateRef, args, nullptr, args.size(), "ref", env);
+}
+
+value_t evaluator::call_form(const char *callee, std::span<const value_t> operands,
+                             const value_t *last, std::size_t segments, const char *form,
+                             const environment_ptr &env) {
+  const value_t *func_val = env->lookup(callee);
+  if (!func_val)
+    throw dsl_error("NameError",
+                    std::string(form) + ": calls " + callee + ", which isn't bound here");
+  spare_values evaled_values(spare_vectors_, operands.size() + 1);
+  std::vector<value_t> &evaled = evaled_values.values;
+  for (const value_t &a : operands)
+    evaled.push_back(eval_internal(a, env));
+  if (last)
+    evaled.push_back(eval_internal(*last, env));
+  if (segments > 1 || (segments == 1 && !std::holds_alternative<std::string>(evaled[0].v))) {
+    value_t path(detail::join_state_path(std::span<const value_t>(evaled.data(), segments), form));
+    evaled.erase(evaled.begin() + 1, evaled.begin() + static_cast<std::ptrdiff_t>(segments));
+    evaled[0] = std::move(path);
+  }
+  if (auto *fn = std::get_if<native_fn>(&func_val->v))
+    return (*fn)(call_args(evaled, &ctx_));
+  if (auto *cp = std::get_if<closure_ptr>(&func_val->v))
+    return apply_closure(*cp, evaled);
+  throw dsl_error("TypeError", std::string("not callable: ") + callee);
 }
 
 value_t evaluator::do_quote(const std::vector<value_t> &args) {

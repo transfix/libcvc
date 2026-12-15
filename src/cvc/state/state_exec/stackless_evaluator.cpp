@@ -1,3 +1,4 @@
+#include "assign_forms.h"
 #include "builtin_class.h"
 #include "closure_body.h"
 #include "closure_natives.h"
@@ -46,9 +47,9 @@ stackless_evaluator::stackless_evaluator(environment_ptr global_env)
 namespace {
 // The special forms' names (read-only data).
 constexpr std::string_view kSpecialFormNames[] = {
-    "if",     "begin", "while",    "for", "set",   "quote",    "lambda",
-    "return", "yield", "break",    "let", "defun", "defmacro", "eval",
-    "root",   "super", "defclass", "try", "raise", "and",      "or"};
+    "if",       "begin", "while", "for",   "set",      "quote", "lambda", "return",
+    "yield",    "break", "let",   "defun", "defmacro", "eval",  "root",   "super",
+    "defclass", "try",   "raise", "and",   "or",       "<-",    "<<-",    "ref"};
 } // namespace
 
 std::set<std::string> stackless_evaluator::all_special_forms() {
@@ -256,6 +257,25 @@ const value_t *callee_of(const eval_frame &frame, const std::string &name) {
       frame.callee->first == name)
     return &frame.callee->second;
   return frame.env->lookup(name);
+}
+
+// A form call's native_site (S2a.7): the callee's name, as a string that outlives the step.
+const char *form_call_site(const std::string &callee) {
+  for (const char *c : {detail::kStateRef, detail::kStatePut, detail::kSetNth, detail::kSetAttr})
+    if (callee == c)
+      return c;
+  return "native";
+}
+
+// A form call's first `segments` argument values, a state path's segments, become one path
+// argument (assign_forms.h). Done before the call, so a frame applied again (a call that parked,
+// restored) finds its path already joined, which joins to itself.
+void join_path_args(std::vector<value_t> &args, std::size_t segments, const char *form) {
+  if (segments == 1 && std::holds_alternative<std::string>(args[0].v))
+    return;
+  value_t path(detail::join_state_path(std::span<const value_t>(args.data(), segments), form));
+  args.erase(args.begin() + 1, args.begin() + static_cast<std::ptrdiff_t>(segments));
+  args[0] = std::move(path);
 }
 
 // The state's result becomes `result`; the old one, in a slicing step, goes to its backlog.
@@ -1059,6 +1079,9 @@ void stackless_evaluator::step_frame(evaluator_state &state) {
   case eval_phase::set_value:
     step_set_value(state, frame);
     break;
+  case eval_phase::set_outer_value:
+    step_set_outer_value(state, frame);
+    break;
   case eval_phase::let_bindings:
     step_let_bindings(state, frame);
     break;
@@ -1363,6 +1386,31 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
     push_frame(state, args[1], env);
     return;
   }
+  case detail::special_form::assign: { // (<- place value), assign_forms.h
+    const detail::assign_plan plan = detail::plan_assign(args);
+    if (plan.name) { // (<- name value) is (set name value), step for step
+      frame.phase = eval_phase::set_value;
+      set_one_string(ctx(), frame.extra_strs, plan.name->name);
+      make_room(ctx(), frame.results, 1);
+      push_frame(state, args[1], env);
+      return;
+    }
+    begin_form_call(state, frame, plan.callee, plan.operands, &args[1]);
+    return;
+  }
+  case detail::special_form::assign_outer: { // (<<- name value)
+    const symbol &var = detail::assign_outer_name(args);
+    frame.phase = eval_phase::set_outer_value;
+    set_one_string(ctx(), frame.extra_strs, var.name);
+    make_room(ctx(), frame.results, 1);
+    push_frame(state, args[1], env);
+    return;
+  }
+  case detail::special_form::ref: { // (ref seg ...): (state-ref PATH)
+    detail::check_ref(args);
+    begin_form_call(state, frame, detail::kStateRef, args, nullptr);
+    return;
+  }
   case detail::special_form::quote: {
     if (args.size() != 1)
       throw dsl_error("TypeError", "quote: expected 1 arg");
@@ -1622,6 +1670,31 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
   }
 }
 
+void stackless_evaluator::begin_form_call(evaluator_state &state, eval_frame &frame,
+                                          const char *callee, std::span<const value_t> operands,
+                                          const value_t *last) {
+  const std::string name(callee);
+  detail::scope_mark mark;
+  const auto *found = detail::find_marked(frame.env.get(), name, mark);
+  if (!found) {
+    const auto &head = std::get<symbol>((*std::get<list_ptr>(frame.expr.v))[0].v).name;
+    throw dsl_error("NameError", head + ": calls " + name + ", which isn't bound here");
+  }
+  frame.callee = found;
+  frame.callee_depth = mark.depth;
+  frame.callee_stamp = mark.stamp;
+  set_one_string(ctx(), frame.extra_strs, name);
+  const std::size_t n = operands.size() + (last ? 1 : 0);
+  make_room(ctx(), frame.extra_vals, n);
+  frame.extra_vals.assign(operands.begin(), operands.end());
+  if (last)
+    frame.extra_vals.push_back(*last);
+  make_room(ctx(), frame.results, n); // the arguments' values
+  frame.phase = eval_phase::eval_args;
+  frame.index = 0;
+  push_frame(state, frame.extra_vals[0], frame.env); // last: the stack may move `frame`
+}
+
 // ---------------------------------------------------------------------------
 // step: eval_args
 // ---------------------------------------------------------------------------
@@ -1648,19 +1721,33 @@ void stackless_evaluator::step_apply(evaluator_state &state, eval_frame &frame) 
   if (!head_sym)
     throw dsl_error("TypeError", "apply: no function head");
 
-  const value_t *func_val = callee_of(frame, head_sym->name);
+  // A special form here stands for a call (begin_form_call): it applies the callee its init
+  // found, named in extra_strs[0], and a state path's segments become one path argument.
+  const std::string *name = &head_sym->name;
+  const char *site = nullptr;
+  if (const detail::special_form sf = detail::special_form_of(*name);
+      sf != detail::special_form::none) [[unlikely]] {
+    name = &frame.extra_strs.at(0);
+    site = form_call_site(*name);
+    if (sf == detail::special_form::ref)
+      join_path_args(evaled, evaled.size(), "ref");
+    else if (*name == detail::kStatePut)
+      join_path_args(evaled, evaled.size() - 1, "<-");
+  }
+
+  const value_t *func_val = callee_of(frame, *name);
   if (!func_val)
-    throw dsl_error("NameError", "apply: undefined function: " + head_sym->name);
+    throw dsl_error("NameError", "apply: undefined function: " + *name);
 
   if (auto *fn = std::get_if<native_fn>(&func_val->v)) {
-    apply_native(state, frame, *fn, evaled, call_site(state, form, *head_sym));
+    apply_native(state, frame, *fn, evaled, site ? site : call_site(state, form, *head_sym));
     return;
   }
   if (auto *cp = std::get_if<closure_ptr>(&func_val->v)) {
     call_closure(state, frame, *cp, evaled);
     return;
   }
-  throw dsl_error("TypeError", "apply: not callable: " + head_sym->name);
+  throw dsl_error("TypeError", "apply: not callable: " + *name);
 }
 
 void stackless_evaluator::apply_native(evaluator_state &state, eval_frame &frame,
@@ -1870,6 +1957,12 @@ void stackless_evaluator::advance_generator(evaluator_state &state, eval_frame &
 void stackless_evaluator::step_set_value(evaluator_state &state, eval_frame &frame) {
   // The value is bound (a copy) and passed on (moved): its own copy goes with the frame.
   frame.env->set(frame.extra_strs[0], frame.results.back(), ctx());
+  hand_up(ctx(), state, std::move(frame.results.back()));
+}
+
+void stackless_evaluator::step_set_outer_value(evaluator_state &state, eval_frame &frame) {
+  // The value is assigned (a copy) and passed on (moved), as set's is.
+  detail::assign_outer(*frame.env, frame.extra_strs[0], frame.results.back(), &ctx());
   hand_up(ctx(), state, std::move(frame.results.back()));
 }
 

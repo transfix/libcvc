@@ -1098,6 +1098,8 @@ std::string phase_to_string(eval_phase p) {
     return "and_next";
   case eval_phase::or_next:
     return "or_next";
+  case eval_phase::set_outer_value:
+    return "set_outer_value";
   }
   return "init";
 }
@@ -1155,6 +1157,8 @@ eval_phase string_to_phase(const std::string &s) {
     return eval_phase::and_next;
   if (s == "or_next")
     return eval_phase::or_next;
+  if (s == "set_outer_value")
+    return eval_phase::set_outer_value;
   return eval_phase::init;
 }
 
