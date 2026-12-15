@@ -3086,8 +3086,9 @@ TEST_P(AssignFormsTest, TheIntrinsicsAreCallableByName) {
   EXPECT_EQ(text_of("(state-put \"t.n\" 12)"), "12");
   EXPECT_EQ(text_of("(state-ref \"t.n\")"), "12");
   EXPECT_EQ(root()("t.n").valueTypeName(), "int");
-  EXPECT_ERROR("(state-ref \"a\" \"b\")", "TypeError", "state-ref");
-  EXPECT_ERROR("(state-put \"a\")", "TypeError", "state-put");
+  // Their arity errors are expect_exact's, as every intrinsic's are.
+  EXPECT_ERROR("(state-ref \"a\" \"b\")", "state-ref", "expected 1 argument");
+  EXPECT_ERROR("(state-put \"a\")", "state-put", "expected 2 argument");
 }
 
 TEST(AssignFormsSteps, EachFormTakesTheStepsOfTheCallItStandsFor) {
