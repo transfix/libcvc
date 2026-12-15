@@ -2788,17 +2788,18 @@ docs/MUJOCO.md "Walking", transfix/libcvc#1753), and `humanoid@1` makes it an av
     that predicts with it), else the relay's block. A block 2 s behind the holon's clock is from
     before the rules changed: the box again.
 - **In a browser** (`cvcpkg/recipes/ariglx-web`). A conference page draws a G1 from the relay's
-  blocks without MuJoCo or the model. Running the robot in a page's own holon is opt-in
-  (`CVC_ARIGLX_WEB_MUJOCO=on`, with `mujoco` and `mujoco-menagerie` installed in the deps prefix
-  by hand): it links MuJoCo and ships the Menagerie's G1 (37 files, 19.7 MB) in
-  `mujoco-menagerie/unitree_g1/` with `unitree_g1.preload.json`, the `preload` and `env` a page
-  config takes to load it (`CVC_MUJOCO_MENAGERIE` is `{doc_dir}mujoco-menagerie`, the page's new
-  placeholder for where the document's files land). It is off by default because that link fails
-  today: cvcpkg's wasm `mujoco` bundle carries its own miniz (`lib/mujoco/libminiz.a`) and the
-  wasm `assimp` bundle has miniz built into its `zip.c`, so every `mz_*`/`tdefl_*`/`tinfl_*`
-  symbol is defined twice. Letting one copy win would hand the other library a miniz it was not
-  built against. The fix is a `mujoco` wasm bundle whose miniz is renamed or left out
-  (cy-pca/cvcpkg).
+  blocks without MuJoCo or the model. ariglx-web can also run the robot in a page's own holon:
+  its recipe depends on `mujoco` and `mujoco-menagerie`, and the page links MuJoCo and ships the
+  Menagerie's G1 (37 files, 19.7 MB) in `mujoco-menagerie/unitree_g1/` with
+  `unitree_g1.preload.json`, the `preload` and `env` a page config takes to load it
+  (`CVC_MUJOCO_MENAGERIE` is `{doc_dir}mujoco-menagerie`, the page's placeholder for where the
+  document's files land). `CVC_ARIGLX_WEB_MUJOCO=off` builds the page without them. cvcpkg's
+  wasm `mujoco` bundle carries its own miniz (`lib/mujoco/libminiz.a`) and the wasm `assimp`
+  bundle has miniz built into its `zip.c`; from `mujoco` 4.0.0+cvc.5 (cy-pca/cvcpkg#672) the
+  former's names are its own (`cvc_mujoco_*`), so the two link side by side. With an older
+  bundle every `mz_*`/`tdefl_*`/`tinfl_*` symbol is defined twice, and letting one copy win
+  would hand the other library a miniz it was not built against, so the recipe's build checks
+  the installed archive and stops.
 - **Drawn as a character** (`cvc/ariadne/humanoid_skin.h`). An archetype may name a skin, either
   `skin: NAME.skn` or `skin: {file: NAME.skn, texture: IMAGE.png}`. The rules' tree carries it to
   each client, and a skin taken off the archetype goes from the tree too.
