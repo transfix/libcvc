@@ -145,11 +145,13 @@ struct MockBackend : Backend {
       rec("drag_anywhere"); // only when on: the default leaves the log as it was
   }
   std::vector<std::string> grid_ids; // the id the core gave each begin_grid, in walk order
+  std::vector<std::vector<Track>> grid_widths; // ... and its columns' tracks
   bool begin_grid(const Layout &L, const char *id) override {
     rec(std::string("begin_grid:cols=") + std::to_string(L.col_widths.size()));
     if (L.fill)
       rec("begin_grid:fill");
     grid_ids.push_back(id ? id : "");
+    grid_widths.push_back(L.col_widths);
     return true;
   }
   void grid_next_cell() override { rec("next_cell"); }
@@ -19177,6 +19179,283 @@ TEST(AriadneTableSelect, TheDefaultRowIsACheckbox) {
   e = mb.Backend::begin_table_row("r", 0, o);
   EXPECT_FALSE(mb.saw("checkbox:##row"));
   EXPECT_FALSE(e.clicked);
+}
+
+// --- Kind::Table, columns and cells from state (columns: {bind}, cells: {bind}) ---------------
+
+namespace {
+// A table "t" over `rows` rows whose columns are at the state key `cols` and its cells at `cells`
+// ("" : none from state).
+Widget state_table(std::string rows = "2", std::string cols = "runs.cols",
+                   std::string cells = "runs.cells") {
+  Widget t = table("t", {}, std::move(rows), {});
+  auto spec = std::make_shared<TableSpec>(*t.table);
+  spec->columns_bind = std::move(cols);
+  spec->cells_bind = std::move(cells);
+  t.table = std::move(spec);
+  return t;
+}
+// Two columns at ui.runs.cols: world (96 px) and success (its label as its own value, sorting by
+// success), over two rows of cells with row 1's success missing.
+void seed_runs(cvc::app &app) {
+  put(app, "ui.runs.cols.0.label", "world");
+  put(app, "ui.runs.cols.0.width", "96");
+  put(app, "ui.runs.cols.1", "success");
+  put(app, "ui.runs.cols.1.sort", "success");
+  put(app, "ui.runs.cells.0.0", "w0");
+  put(app, "ui.runs.cells.0.1", "0.82");
+  put(app, "ui.runs.cells.1.0", "w1");
+}
+} // namespace
+
+// The columns are <key>.<j> while it exists, read each frame, the cells the text at
+// <cells>.<i>.<j> (empty where there is none). A third column written between frames is drawn on
+// the next, with its label from state, as a grid of its own; the same columns keep their grid.
+TEST(AriadneTableFromState, TheColumnsAndCellsFollowState) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  seed_runs(app);
+  rt.set_root(group({state_table()}));
+  rt.render();
+  EXPECT_EQ(mb.times("begin_grid:cols=2"), 1) << ::testing::PrintToString(mb.log);
+  EXPECT_TRUE(mb.saw("table_header:world:0"));
+  EXPECT_TRUE(mb.saw("table_header:success:0:s")) << "a column with only its label, and a sort";
+  EXPECT_EQ(mb.times("next_cell"), 2 + 2 * 2) << "the header, then two rows of two";
+  for (const char *cell : {"w0", "0.82", "w1"})
+    EXPECT_EQ(mb.times(std::string("text_value:=") + cell), 1) << cell;
+  EXPECT_EQ(mb.times("text_value:="), 1) << "row 1's success: there is none, so empty";
+  EXPECT_LT(log_at(mb, "text_value:=w0"), log_at(mb, "push_id:1")) << "row 0, then row 1";
+  ASSERT_EQ(mb.grid_widths.size(), 1u);
+  ASSERT_EQ(mb.grid_widths[0].size(), 2u);
+  EXPECT_EQ(mb.grid_widths[0][0].unit, Unit::Px);
+  EXPECT_EQ(mb.grid_widths[0][0].value, 96.0f) << "width: as a col_widths entry";
+  EXPECT_EQ(mb.grid_widths[0][1].unit, Unit::Auto);
+  const std::string first = mb.grid_ids.at(0);
+  EXPECT_EQ(first.rfind("t#", 0), 0u) << "its id, and the set of columns: " << first;
+
+  mb.log.clear();
+  mb.grid_ids.clear();
+  rt.render();
+  ASSERT_EQ(mb.grid_ids.size(), 1u);
+  EXPECT_EQ(mb.grid_ids[0], first) << "the same columns: the same grid";
+
+  put(app, "ui.runs.cols.2.label", "steps");
+  put(app, "ui.runs.cells.0.2", "120");
+  mb.log.clear();
+  mb.grid_ids.clear();
+  rt.render();
+  EXPECT_EQ(mb.times("begin_grid:cols=3"), 1) << ::testing::PrintToString(mb.log);
+  EXPECT_TRUE(mb.saw("table_header:steps:0"));
+  EXPECT_EQ(mb.times("next_cell"), 3 + 2 * 3);
+  EXPECT_EQ(mb.times("text_value:=120"), 1);
+  EXPECT_EQ(mb.times("text_value:="), 2) << "row 1's success and steps";
+  ASSERT_EQ(mb.grid_ids.size(), 1u);
+  EXPECT_NE(mb.grid_ids[0], first) << "another set of columns: a grid of its own";
+  EXPECT_EQ(mb.grid_ids[0].rfind("t#", 0), 0u);
+  EXPECT_EQ(state_value(app, "ui.tree.t.column_labels"), "world\nsuccess\nsteps");
+
+  // A label changed, the count not: another grid too. A sort: changed alone keeps it.
+  put(app, "ui.runs.cols.2.label", "ticks");
+  mb.grid_ids.clear();
+  rt.render();
+  const std::string relabelled = mb.grid_ids.at(0);
+  EXPECT_NE(relabelled, first);
+  put(app, "ui.runs.cols.2.sort", "ticks");
+  mb.log.clear();
+  mb.grid_ids.clear();
+  rt.render();
+  EXPECT_EQ(mb.grid_ids.at(0), relabelled) << "only its sort: the grid it was";
+  EXPECT_TRUE(mb.saw("table_header:ticks:0:s"));
+  const std::vector<std::string> w = rt.take_reactive_warnings();
+  EXPECT_TRUE(w.empty()) << w.front();
+}
+
+// A sortable column from state sorts as the document's do: a click on its header writes its key
+// (to bind:), then runs on:, which sees it; the header shows the way; a header with no sort does
+// nothing.
+TEST(AriadneTableFromState, ASortableColumnsHeaderWritesItsKey) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  seed_runs(app);
+  Widget t = state_table();
+  t.bind = "runs.sort";
+  t.on = "(state-set \"seen\" (state-get \"runs.sort\"))";
+  rt.set_root(group({t}));
+  const auto click = [&](const std::string &label) {
+    mb.click_header = label;
+    rt.render();
+    mb.click_header.clear();
+    rt.drain();
+  };
+  click("success");
+  EXPECT_EQ(state_value(app, "ui.runs.sort"), "success");
+  EXPECT_EQ(state_value(app, "ui.seen"), "success") << "on: ran after the write";
+  EXPECT_EQ(state_value(app, "ui.tree.t.sort"), "") << "a bind: replaces tree.<id>.sort";
+  click("success");
+  EXPECT_EQ(state_value(app, "ui.runs.sort"), "-success");
+  mb.log.clear();
+  rt.render();
+  EXPECT_TRUE(mb.saw("table_header:success:-1:s")) << ::testing::PrintToString(mb.log);
+  put(app, "ui.seen", "");
+  click("world");
+  EXPECT_EQ(state_value(app, "ui.runs.sort"), "-success") << "world has no sort";
+  EXPECT_EQ(state_value(app, "ui.seen"), "");
+}
+
+// Rows of a table from state select and activate as any table's: a click selects the row by its
+// row_key: and runs on_select:, a double-click runs on_activate:, both with the row in `event`.
+TEST(AriadneTableFromState, SelectionAndActivationGiveTheRow) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  SelectBackend be;
+  rt.set_backend(&be);
+  seed_runs(app);
+  put(app, "ui.runs.keys.0", "3f2a91");
+  put(app, "ui.runs.keys.1", "77c0de");
+  Widget t = state_table();
+  auto spec = std::make_shared<TableSpec>(*t.table);
+  spec->select.mode = SelectMode::Single;
+  spec->select.selection = "runs.sel";
+  spec->select.on_select = keep_row("sel");
+  spec->select.on_activate = keep_row("act");
+  spec->row_key = "runs.keys.{i}";
+  t.table = std::move(spec);
+  rt.set_root(group({t}));
+  rt.render();
+  EXPECT_EQ(be.times("row_end"), 2) << ::testing::PrintToString(be.log);
+  be.row_events[1] = row_click();
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.runs.sel"), "77c0de");
+  EXPECT_EQ(state_value(app, "ui.sel.row"), "1");
+  EXPECT_EQ(state_value(app, "ui.sel.key"), "77c0de");
+  be.log.clear();
+  rt.render();
+  EXPECT_TRUE(be.saw("row:1:sel")) << ::testing::PrintToString(be.log);
+  TableRowEvent dbl;
+  dbl.activated = true;
+  be.row_events[0] = dbl;
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(state_value(app, "ui.act.row"), "0");
+  EXPECT_EQ(state_value(app, "ui.act.key"), "3f2a91");
+}
+
+// The widths persist at tree.<id>.columns with the labels they were drawn for at
+// tree.<id>.column_labels: the same columns are seeded with them; widths with no labels, or
+// another set's, are dropped (the key emptied), never applied to these columns, and the new
+// columns' widths persist from the next frame on.
+TEST(AriadneTableFromState, WidthsForOtherColumnsAreReseededNotMisapplied) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  seed_runs(app);
+  put(app, "ui.tree.t.columns", "120,80"); // from before, for columns nobody named
+  rt.set_root(group({state_table()}));
+  rt.render();
+  EXPECT_FALSE(mb.seeded_columns_called) << "widths with no labels are not these columns'";
+  EXPECT_EQ(state_value(app, "ui.tree.t.column_labels"), "world\nsuccess");
+  EXPECT_EQ(state_value(app, "ui.tree.t.columns"), "") << "dropped";
+
+  mb.grid_columns_ret = {130.0f, 70.0f}; // as the user dragged them
+  rt.render();
+  EXPECT_EQ(state_value(app, "ui.tree.t.columns"), "130,70");
+  mb.seeded_columns_called = false;
+  rt.render();
+  ASSERT_TRUE(mb.seeded_columns_called) << "the same columns: their widths";
+  EXPECT_EQ(mb.seeded_columns, (std::vector<float>{130.0f, 70.0f}));
+
+  // Another label, the same count: the widths were world's and success's, so not applied.
+  put(app, "ui.runs.cols.1", "failure");
+  put(app, "ui.runs.cols.1.label", "failure");
+  mb.seeded_columns_called = false;
+  mb.grid_columns_ret = {96.0f, 0.0f}; // the new grid's: its authored widths
+  rt.render();
+  EXPECT_FALSE(mb.seeded_columns_called) << "success's width is not failure's";
+  EXPECT_EQ(state_value(app, "ui.tree.t.column_labels"), "world\nfailure");
+  EXPECT_EQ(state_value(app, "ui.tree.t.columns"), "96,0") << "the new grid's, as drawn";
+  mb.seeded_columns_called = false;
+  rt.render();
+  ASSERT_TRUE(mb.seeded_columns_called);
+  EXPECT_EQ(mb.seeded_columns, (std::vector<float>{96.0f, 0.0f}));
+}
+
+// One from state and the other a list draws what it can: under columns from state, column j
+// draws the list's cell j and a column past its end is empty; under a list of columns, the cells
+// are read from state. No columns at the key draws nothing, and warns nothing.
+TEST(AriadneTableFromState, MixedFormsDrawWhatTheyCanAndNoColumnsNothing) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  seed_runs(app);
+  put(app, "ui.runs.cols.2.label", "steps");
+  Widget listed = state_table("2", "runs.cols", "");
+  listed.children = {text("a{i}"), text("b{i}")};
+  rt.set_root(group({listed}));
+  rt.render();
+  EXPECT_EQ(mb.times("begin_grid:cols=3"), 1);
+  EXPECT_EQ(mb.times("next_cell"), 3 + 2 * 3) << "every row has its three cells";
+  for (const char *cell : {"a0", "b0", "a1", "b1"})
+    EXPECT_TRUE(mb.saw(std::string("text_line:") + cell)) << cell;
+  EXPECT_FALSE(mb.saw_prefix("text_value:")) << "the third column is empty";
+
+  Widget fixed =
+      table("t", {TableColumn{"world", Track{}, ""}, TableColumn{"success", Track{}, ""}}, "2", {});
+  auto spec = std::make_shared<TableSpec>(*fixed.table);
+  spec->cells_bind = "runs.cells";
+  fixed.table = std::move(spec);
+  mb.log.clear();
+  mb.grid_ids.clear();
+  rt.set_root(group({fixed}));
+  rt.render();
+  EXPECT_EQ(mb.times("begin_grid:cols=2"), 1);
+  EXPECT_EQ(mb.grid_ids.at(0), "t") << "the document's columns: the table's own id";
+  EXPECT_TRUE(mb.saw("text_value:=0.82"));
+  EXPECT_EQ(mb.times("text_value:="), 1) << "row 1's success";
+  EXPECT_EQ(state_value(app, "ui.tree.t.column_labels"), "world\nsuccess\nsteps")
+      << "as the bound table left it: a static table writes none";
+
+  mb.log.clear();
+  rt.set_root(group({state_table("2", "runs.none")}));
+  rt.render();
+  EXPECT_FALSE(mb.saw_prefix("begin_grid")) << ::testing::PrintToString(mb.log);
+  EXPECT_FALSE(mb.saw_prefix("table_header"));
+  const std::vector<std::string> w = rt.take_reactive_warnings();
+  EXPECT_TRUE(w.empty()) << w.front();
+}
+
+// A repeated table: the outer {i} reaches its columns' and cells' keys; each instance reads its
+// own.
+TEST(AriadneTableFromState, ARepeatedTableReadsItsOwnKeys) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  put(app, "ui.v.0.cols.0", "alpha");
+  put(app, "ui.v.0.cells.0.0", "a00");
+  put(app, "ui.v.1.cols.0", "beta");
+  put(app, "ui.v.1.cols.1", "gamma");
+  put(app, "ui.v.1.cells.0.1", "b01");
+  Widget t = state_table("1", "v.{i}.cols", "v.{i}.cells");
+  t.id = "t{i}";
+  t.repeat = "2";
+  rt.set_root(group({t}));
+  rt.render();
+  EXPECT_EQ(mb.times("begin_grid:cols=1"), 1) << ::testing::PrintToString(mb.log);
+  EXPECT_EQ(mb.times("begin_grid:cols=2"), 1);
+  for (const char *h : {"alpha", "beta", "gamma"})
+    EXPECT_TRUE(mb.saw(std::string("table_header:") + h + ":0")) << h;
+  EXPECT_TRUE(mb.saw("text_value:=a00"));
+  EXPECT_TRUE(mb.saw("text_value:=b01"));
+  ASSERT_EQ(mb.grid_ids.size(), 2u);
+  EXPECT_EQ(mb.grid_ids[0].rfind("t0#", 0), 0u) << mb.grid_ids[0];
+  EXPECT_EQ(mb.grid_ids[1].rfind("t1#", 0), 0u) << mb.grid_ids[1];
 }
 
 // The root's children are the top nodes, in name order; a closed node lists no children, only

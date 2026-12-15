@@ -20,12 +20,12 @@
 #include <cvc/ariadne/media.h>
 #include <cvc/ariadne/media_player.h> // make_browser_player: arigl-web's video, its checks
 #include <cvc/ariadne/mount_scene.h>  // a mount's scene, as the realizer reads it
-#include <cvc/ariadne/net_host.h> // enable_net: the network verbs, sandboxed
+#include <cvc/ariadne/net_host.h>     // enable_net: the network verbs, sandboxed
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/program_host.h> // SH17c: a program's context with no Runtime
 #include <cvc/ariadne/sandbox.h>
 #include <cvc/ariadne/sandbox_process.h> // SH17-Q9: no sandbox process, "not isolated"
-#include <cvc/ariadne/scene_geometry.h> // read_scene_node_geometry: a scene's model, read
+#include <cvc/ariadne/scene_geometry.h>  // read_scene_node_geometry: a scene's model, read
 #include <cvc/core/app.h>
 #include <cvc/core/notify.h>
 #include <cvc/image/image.h>
@@ -38,6 +38,7 @@
 #include <cvc/state/state_exec/builtins.h>        // register_fn: a host's verbs, as a hook binds
 #include <cvc/state/state_exec/exceptions.h>      // exception_summary: how a program failed
 #include <cvc/utility/archive.h>                  // pack_zip: an archive named as a model
+#include <cvc/volume/point_classes.h>             // data-save's point_classes
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -800,6 +801,68 @@ root:
       << val(app, at + "data.t.status") + " " + val(app, at + "data.t.error");
 }
 
+// A mounts: entry's data: is bound once, as it opens, before its init:. What that init: does to a
+// dataset stays: the frames that draw the entry afterwards do not bind its data: block again.
+TEST_F(MountFixture, AnEntrysDataIsBoundOnceAsItOpens) {
+  write_file(dir, "apps/a.json", "{\"from\": \"data\"}");
+  write_file(dir, "apps/b.json", "{\"from\": \"init\"}");
+  const fs::path doc = write_file(dir, "apps/re.ari", R"(meta: { name: Re, min_libcvc: "0.0.0" }
+data:
+  m: { uri: a.json, as: json }
+init: (begin (data-load "m" "b.json") (state-set "loaded" "yes"))
+root:
+  - text: hi
+)");
+  cvc::state::instance(app)("ui.shell.apps.re.verbs").value("data-load");
+  ASSERT_EQ(open("re", doc), "open") << error("re");
+  const std::string at = "ui.shell.includes.re.";
+  ASSERT_TRUE(pump_until(rt(), [&] { return val(app, at + "loaded") == "yes"; })) << "its init ran";
+  const std::shared_ptr<DataStore> store = DataStore::of(app);
+  for (int frame = 0; frame < 5; ++frame) {
+    rt().render();
+    rt().drain();
+  }
+  const std::string node = store->resolve(at + "data.m");
+  EXPECT_TRUE(contains(val(app, node + ".uri"), "b.json"))
+      << "data.m is " << node << ", uri '" << val(app, node + ".uri") << "'";
+  EXPECT_TRUE(store->wait(at + "data.m", 10)) << val(app, node + ".status");
+}
+
+// A mount granted (data-generate) gets a dataset of its own, apart from a local caller's same
+// request, and the files its generator makes are decoded, not checked by name as fetched ones are
+// (a .f32 is off the list).
+TEST_F(MountFixture, AGrantedDataGenerateIsTheMountsOwn) {
+  register_data_generator(app, "files_test", [](DataDecode &) {
+    const auto bytes = [](const char *s) { return std::make_shared<const std::string>(s); };
+    return std::vector<cvc::archive::file>{{"terrain.f32", bytes("0000")},
+                                           {"world.json", bytes("{}")}};
+  });
+  register_data_decoder(app, "city_bundle", [](DataDecode &d) {
+    d.out("decoded").value(std::to_string(d.files.size()));
+  });
+  const fs::path doc = write_file(dir, "apps/gn.ari", R"(meta: { name: Gn, min_libcvc: "0.0.0" }
+init: (begin (data-generate "g" "files_test") (state-set "made" "yes"))
+root:
+  - text: hi
+)");
+  cvc::state::instance(app)("ui.shell.apps.gn.verbs").value("data-generate");
+  ASSERT_EQ(open("gn", doc), "open") << error("gn");
+  const std::string at = "ui.shell.includes.gn.";
+  ASSERT_TRUE(pump_until(rt(), [&] { return val(app, at + "made") == "yes"; })) << "its init ran";
+  const std::shared_ptr<DataStore> store = DataStore::of(app);
+  ASSERT_TRUE(store->wait(at + "data.g", 10))
+      << val(app, at + "data.g.status") << " " << val(app, at + "data.g.error");
+  const std::string mounts = store->resolve(at + "data.g");
+  EXPECT_EQ(val(app, mounts + ".decoded"), "2") << "decoded, not refused by name";
+  DataSpec local;
+  local.name = "g";
+  local.generate = "files_test";
+  local.params = "{}";
+  local.base = store->base_of("ui.shell.includes.gn");
+  const std::string trusted = store->bind("ui.local", local);
+  EXPECT_NE(trusted, mounts) << "the mount's request is a stranger's, its own dataset";
+}
+
 TEST_F(MountFixture, SceneFilesOffTheListAreRefused) {
   rt().set_scene_capable(true); // a host that draws scenes (arigl's), so the scene is not refused
   write_file(dir, "apps/m.obj", "v 0 0 0\n");
@@ -817,6 +880,34 @@ root:
   EXPECT_EQ(status, "refused");
   EXPECT_TRUE(contains(error("obj"), "its scene's 'model': 'm.obj' is a .obj file"))
       << error("obj");
+}
+
+// A mount granted (data-save) and (data-save-files) saves in its own directory: a relative FILE
+// lands there, not beside the shell's document, and a FILE or TARGET that leaves it is refused
+// (a PermissionError) with nothing written.
+TEST_F(MountFixture, AGrantedDataSaveWritesOnlyInItsOwnDirectory) {
+  const fs::path doc = write_file(dir, "apps/sv.ari", R"(meta: { name: Sv, min_libcvc: "0.0.0" }
+root:
+  - text: hi
+)");
+  cvc::state::instance(app)("ui.shell.apps.sv.verbs").value("data-save, data-save-files");
+  ASSERT_EQ(open("sv", doc), "open") << error("sv");
+  cvc::point_classes pc;
+  pc.add("seeds", 1, 2, 3);
+  cvc::state::instance(app)("ui.shell.includes.sv.pts")
+      .data(boost::any(std::make_shared<const cvc::point_classes>(pc)));
+  EXPECT_EQ(run("sv", R"((data-save "pts" "own.vgr"))"), "");
+  EXPECT_TRUE(fs::exists(dir / "apps" / "own.vgr")) << "in its own directory";
+  EXPECT_FALSE(fs::exists(dir / "own.vgr")) << "not beside the shell's document";
+  for (const std::string &file : {std::string("../out.vgr"), (dir / "abs.vgr").generic_string()}) {
+    const std::string how = run("sv", "(data-save \"pts\" \"" + file + "\")");
+    EXPECT_TRUE(contains(how, "outside its own directory")) << file << ": " << how;
+  }
+  EXPECT_FALSE(fs::exists(dir / "out.vgr"));
+  EXPECT_FALSE(fs::exists(dir / "abs.vgr"));
+  const std::string how = run("sv", R"((data-save-files "t" "../bundle"))");
+  EXPECT_TRUE(contains(how, "outside its own directory")) << how;
+  EXPECT_FALSE(fs::exists(dir / "bundle"));
 }
 
 // The built-in Stanford bunny (`<any name>.bunny`) is a mesh compiled into libcvc: its reader opens
