@@ -5237,8 +5237,13 @@ void Runtime::Impl::emit_container(const Widget &w) {
   // §6.6 the root's and a mount's functions are the ones programs started in its subtree get.
   if (w.functions)
     fn_stack.push_back(w.functions.get());
-  // §3.0.2 `max_width:` the children's line at most that wide, the column centred in a wider room
-  // (a feed's cards in a maximized window). Pushed first, so it ends after the group's own frame.
+  // §3.0.2 `scroll: true` the children in a region of the room left below, which scrolls them;
+  // `max_width:` their line at most that wide, the column centred in a wider room (a feed's cards
+  // in a maximized window). Pushed first, so they end after the group's own frame, the region last.
+  if (w.scroll) {
+    b.begin_scroll(grid_id(w).c_str());
+    push_then([this] { backend->end_scroll(); });
+  }
   if (w.max_width > 0.0) {
     b.begin_max_width(static_cast<float>(w.max_width));
     push_then([this] { backend->end_max_width(); });
