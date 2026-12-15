@@ -4005,10 +4005,12 @@ Indices and lengths count code points.
   (a bool, a list, a dict, a function), in the order it came. These are the ranks `sort-by`
   gives its keys.
 - `sort-by`'s `key` is a string, a dict element's field, or an int, a list element's index;
-  anything else is an error. Numbers compare by value and come before strings. Strings compare
-  naturally: a run of digits against a run of digits by its number, so `"1.9"` comes before
-  `"1.10"`; otherwise by bytes. An element without the key, or with a nil one, sorts first
-  ascending and last descending; any other value sorts after the strings.
+  anything else is an error. Numbers compare by value, as `sort` orders them (NaN after every
+  other number), and come before strings. Strings compare naturally: a run of digits against a
+  run of digits by its number, so `"1.9"` comes before `"1.10"`; otherwise by bytes. An element
+  without the key, or with a nil one, sorts first ascending and last descending; any other value
+  sorts after the strings. Descending reverses the whole order, so a NaN key comes first among
+  the numbers.
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §11.
 
