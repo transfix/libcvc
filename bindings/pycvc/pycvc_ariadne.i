@@ -494,6 +494,24 @@ public:
     v->pull_nav_keys();
     return true;
   }
+  // The navigators' normalized units per metre (WorldVehicles::set_nav_scale; 0.05 by default):
+  // the frame a nav@1 policy sees the world in, which must be the one it was trained in. A new
+  // scale makes the navigators again at once and every vehicle goes back to its start. Raises
+  // RuntimeError for a scale that is not finite and > 0. False without a world with vehicles.
+  bool set_nav_scale(double scale) {
+    const auto held = hold();
+    cvc::ariadne::WorldVehicles *v = vehicles();
+    if (!v)
+      return false;
+    v->set_nav_scale(scale);
+    return true;
+  }
+  // The navigators' normalized units per metre, or 0.0 without a world with vehicles.
+  double nav_scale() const {
+    const auto held = hold();
+    const cvc::ariadne::WorldVehicles *v = vehicles();
+    return v ? v->nav_scale() : 0.0;
+  }
   // OW7k: the occupancy plant `plant`'s navigator plans on now (WorldVehicles::belief): (rows,
   // cols) uint8, 1 blocked, row 0 at min_y; the grid under known, its belief under fog. None
   // when that plant has no navigator.
@@ -1299,6 +1317,8 @@ public:
   bool set_drive_telemetry(bool on);
   bool set_nav_keys(bool on, const std::string &prefix = "");
   bool pull_nav_keys();
+  bool set_nav_scale(double scale);
+  double nav_scale() const;
   PyObject *belief(const std::string &plant) const;
   bool begin_arms(PyObject *ids, PyObject *arms, unsigned long long seed = 0,
                   const std::string &scene = "", const std::string &plant = "",

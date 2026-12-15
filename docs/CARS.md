@@ -395,7 +395,11 @@ host.close()
 `ctl = C.CophControl()` is CoPH's fleet as a controller for any cars
 (`cars.step(*ctl(s)[:2])`), from their state alone. `cars.step_navigator()` hands every car to
 the document's navigator (nav@1). `nav_weights=` gives it a `.cvcnav` policy (`--nav-weights` on
-the command line). With `prefix=` the world's navigators read `<prefix>.nav.*` before each tick.
+the command line). `scale=` is the frame the world's navigators plan in, nav's normalized units
+per metre (`--nav-scale`; None keeps the world's, 0.05): a policy drives as it was trained only
+in the frame it was trained in, so GRL-SNAM's runs at 1/300. `cars.scale` is the one in use, and
+a run's log records it. With `prefix=` the world's navigators read `<prefix>.nav.*` before each
+tick.
 `starts=` and `goals=` place the cars ((n, 2) world positions) instead of picking random ones.
 `C.host_world(host)` is the world's grid as a `World` (its occupancy, signed distance, heights and
 free points).

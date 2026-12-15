@@ -72,6 +72,13 @@ struct avatar_archetype {
   // has no body of its own: the server spawns that vehicle for it and it drives it for good. ""
   // is a person, with `body` and `controllers`.
   std::string vehicle;
+  // A person on humanoid@1 drawn as a character rather than its robot's boxes (section 18.12):
+  // the name of an SKN file (humanoid_skin.h; "unitree_g1_mannequin.skn"), which each client finds
+  // in its own copy (find_avatar_skin) and draws over the robot's bodies from its joint block, and
+  // the image it is coloured with ("" its look's body colour). `skin: NAME` or
+  // `skin: {file: NAME, texture: IMAGE}`. "" (and a client without the file) draws the boxes.
+  std::string skin;
+  std::string skin_texture;
   bool operator==(const avatar_archetype &) const = default;
 };
 

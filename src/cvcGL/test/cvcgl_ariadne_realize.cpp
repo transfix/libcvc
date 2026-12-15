@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring> // strstr: WebGL2's units, a draw that ran out
 #include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_geometry.h>
 #include <cvc/ariadne/scene_water.h>   // scene_water_spec: the scene wind's case (O14)
 #include <cvc/ariadne/scene_weather.h> // F4: scene_fronts, the storms' fronts where each thing is
 #include <cvc/ariadne/scene_world.h>
@@ -747,6 +748,115 @@ static void test_lab_sources(cvc::app &app) {
 }
 #endif
 
+// ── SH17d-6 (ARIADNE_SHELL_SH17.md 4.6) a node whose files its sandbox process parses
+// (SceneNode::process): its mesh, its texture, its volume and its SDF's mesh come from its scope's
+// route, as the files' bytes the shell fetched, and what came back is drawn; nothing of them is
+// parsed here (each file holds bytes no reader takes). A node whose scope has no route says its
+// process is not running and is not drawn.
+static void test_scene_sources_from_a_process(cvc::app &app) {
+  namespace ca = cvc::ariadne;
+  printf("== SH17d-6: a node's files parsed in its sandbox process ==\n");
+  cvc_test::TempFiles files;
+  const auto junk = [&files](const std::string &name) {
+    const std::string path = files.add(name).string();
+    std::ofstream(path, std::ios::binary) << "not " << name << ", for the route to parse";
+    return path;
+  };
+  const std::string mesh = junk("ari_routed.off"), tex = junk("ari_routed.png"),
+                    vol = junk("ari_routed.rawiv");
+  std::vector<ca::SceneSourceAsk> asks;
+  ca::set_scene_source_route(app, "ui.p", [&asks](cvc::app &a, const ca::SceneSourceAsk &ask) {
+    asks.push_back(ask);
+    ca::SceneSourceDecoded d;
+    if (ask.as == "mesh") {
+      auto quad = std::make_shared<cvc::geometry>();
+      for (const auto &pt : {std::array<double, 3>{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}})
+        quad->points().push_back({pt[0], pt[1], pt[2]});
+      quad->tris().push_back({0, 1, 2});
+      quad->tris().push_back({0, 2, 3});
+      d.mesh = quad;
+    } else if (ask.as == "volume") {
+      d.volume = std::make_shared<const cvc::volume>(a, cvc::dimension(4, 5, 6), cvc::Float);
+    } else {
+      d.picture = std::make_shared<const cvc::image>(4, 4);
+    }
+    return d;
+  });
+  SceneGraph sg(app, "src");
+  SceneRenderer view(sg, 64, 64, /*offscreen=*/true, "main");
+  Scene scene;
+  SceneNode g;
+  g.id = "mesh";
+  g.type = "geometry";
+  g.source_file = mesh;
+  g.has_material = true;
+  g.material_texture = tex;
+  g.process = "ui.p";
+  scene.nodes.push_back(g);
+  SceneNode v;
+  v.id = "vol";
+  v.type = "volume";
+  v.source_file = vol;
+  v.process = "ui.p";
+  scene.nodes.push_back(v);
+  SceneNode s;
+  s.id = "sdf";
+  s.type = "volren";
+  s.source_sdf_mesh = mesh;
+  s.sdf_dim = 8;
+  s.process = "ui.p";
+  scene.nodes.push_back(s);
+  SceneNode bunny; // a built-in mesh: no file, nothing to send
+  bunny.id = "bunny";
+  bunny.type = "geometry";
+  bunny.source_file = "stanford.bunny";
+  bunny.process = "ui.p";
+  scene.nodes.push_back(bunny);
+  SceneNode lost = g;
+  lost.id = "lost";
+  lost.material_texture.clear();
+  lost.process = "ui.gone";
+  scene.nodes.push_back(lost);
+  std::vector<std::string> warnings;
+  cvc::gl::ariadne::realize_scene(sg, scene, "src", &warnings);
+  for (const std::string &w : warnings)
+    printf("     warning: %s\n", w.c_str());
+
+  auto gn = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(sg.getGraphics("mesh"));
+  chk(gn && gn->getGeometry() && gn->getGeometry()->const_points().size() == 4,
+      "a routed source: draws the mesh its process sent");
+  chk(gn && gn->hasTexture(), "its material: texture is the picture its process sent");
+  auto vn = std::dynamic_pointer_cast<cvc::gl::VolumeNode>(sg.getGraphics("vol"));
+  chk(vn && vn->getVolume() && vn->getVolume()->XDim() == 4 && vn->getVolume()->ZDim() == 6,
+      "a routed volume node draws the volume its process sent");
+  auto bn = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(sg.getGraphics("bunny"));
+  chk(bn && bn->getGeometry() && bn->getGeometry()->const_points().size() > 1000,
+      "a built-in mesh is made here, with no file to send its process");
+  chk(sg.getGraphics("lost") == nullptr, "a node whose process has no route is not drawn");
+  chk(std::count(warnings.begin(), warnings.end(),
+                 "ari: scene node 'lost': its sandbox process is not running") == 1,
+      "... and says why, naming it");
+  std::vector<std::string> seen;
+  for (const ca::SceneSourceAsk &a : asks)
+    seen.push_back(a.node + " " + a.key + " " + a.as + " " + a.name + " " +
+                   (a.bytes ? *a.bytes : std::string("(none)")));
+  const auto named = [](const std::string &path, const std::string &as) {
+    return std::filesystem::path(path).filename().string() + " not " + as +
+           ", for the route to parse";
+  };
+  const std::vector<std::string> want{"mesh source mesh " + named(mesh, "ari_routed.off"),
+                                      "mesh texture picture " + named(tex, "ari_routed.png"),
+                                      "vol source volume " + named(vol, "ari_routed.rawiv"),
+                                      "sdf sdf mesh " + named(mesh, "ari_routed.off")};
+  for (const std::string &x : seen)
+    printf("     asked: %s\n", x.c_str());
+  chk(seen == want, "each file went to its process as the bytes fetched here, by node and key");
+  chk(std::none_of(warnings.begin(), warnings.end(),
+                   [](const std::string &w) { return w.find("ari_routed") != std::string::npos; }),
+      "nothing of them was read here (no reader here said a word about them)");
+  ca::set_scene_source_route(app, "ui.p", {});
+}
+
 int main() {
   cvc::app app;
   app.properties("system.log_verbosity", "0");
@@ -1102,6 +1212,8 @@ int main() {
           "heightfield dome -> the centre vertex reaches the amplitude");
     }
   }
+
+  test_scene_sources_from_a_process(app);
 
   // ── material: { texture } -> an image is read + applied through the mesh UVs ──
   {

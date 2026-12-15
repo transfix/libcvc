@@ -95,28 +95,6 @@ const value_t &as_function(const value_t &v, const char *name, const char *which
   throw std::runtime_error(std::string(name) + ": " + which + " argument must be a function");
 }
 
-// The order collections.sort sorts by: numbers by value, strings by bytes; anything else is
-// unordered (a merge sort keeps such elements stable, whatever the comparison says).
-bool sort_less(const value_t &a, const value_t &b) {
-  if (auto *ai = std::get_if<int64_t>(&a.v)) {
-    if (auto *bi = std::get_if<int64_t>(&b.v))
-      return *ai < *bi;
-    if (auto *bd = std::get_if<double>(&b.v))
-      return static_cast<double>(*ai) < *bd;
-  }
-  if (auto *ad = std::get_if<double>(&a.v)) {
-    if (auto *bi = std::get_if<int64_t>(&b.v))
-      return *ad < static_cast<double>(*bi);
-    if (auto *bd = std::get_if<double>(&b.v))
-      return *ad < *bd;
-  }
-  if (auto *as = std::get_if<std::string>(&a.v)) {
-    if (auto *bs = std::get_if<std::string>(&b.v))
-      return *as < *bs;
-  }
-  return false;
-}
-
 // Strings in natural order: a run of digits compares with a run of digits as the number it is
 // ("1.9" < "1.10", "build2" < "build10"), anything else byte by byte. Strings equal so (only
 // their leading zeros differ) compare by their bytes. <0, 0 or >0, as compare does.
@@ -164,6 +142,28 @@ int sort_by_rank(const value_t &v) {
   if (std::holds_alternative<std::string>(v.v))
     return 2;
   return 3;
+}
+
+// The order collections.sort sorts by, a total one with sort-by's ranks: nil first, then numbers
+// by value (two ints exactly, NaN after every other number), then strings by bytes, then anything
+// else, unordered among itself (the stable sort keeps it in the order it came, as equal values).
+bool sort_less(const value_t &a, const value_t &b) {
+  const int ra = sort_by_rank(a), rb = sort_by_rank(b);
+  if (ra != rb)
+    return ra < rb;
+  if (ra == 1) {
+    const auto *ai = std::get_if<int64_t>(&a.v), *bi = std::get_if<int64_t>(&b.v);
+    if (ai && bi)
+      return *ai < *bi;
+    const double x = ai ? static_cast<double>(*ai) : std::get<double>(a.v);
+    const double y = bi ? static_cast<double>(*bi) : std::get<double>(b.v);
+    if (std::isnan(x) || std::isnan(y))
+      return !std::isnan(x); // a number before NaN; two NaNs equal
+    return x < y;
+  }
+  if (ra == 2)
+    return std::get<std::string>(a.v) < std::get<std::string>(b.v);
+  return false;
 }
 
 bool sort_by_less(const value_t &a, const value_t &b) {

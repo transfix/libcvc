@@ -2,16 +2,16 @@
 # open an entry: arimol's File > Search the PDB (docs/roadmap/VOLROVER-TEXMOL-APPS-ROADMAP.md §6).
 #
 # Type a PDB ID (1GRL) or words (chaperonin, haemoglobin) and press Enter or Search. A PDB ID looks
-# that entry up; words are a full-text search of the archive, kept to the entries with a PDB-format
-# file (the format libcvc's molecule decoder reads; the largest entries have mmCIF only). The
-# entries come back a page at a time: ID, title, method, resolution, atoms and release year. Open,
-# or a double-click on a row, opens the selected entry's PDB-format file.
+# that entry up; words are a full-text search of the archive. The entries come back a page at a
+# time: ID, title, method, resolution, atoms and release year. Open, or a double-click on a row,
+# opens the selected entry's mmCIF file: the archive's own format, which every entry has (the
+# largest have no PDB-format file) and libcvc's molecule decoder reads (.cif).
 #
 # Three RCSB services, each with Access-Control-Allow-Origin: *, so a browser page reaches them too:
 #   search  https://search.rcsb.org/rcsbsearch/v2/query (Search API v2, a GET with the query as
 #           ?json=, which needs no CORS preflight)
 #   data    https://data.rcsb.org/graphql (one GET for the page's entries)
-#   files   https://files.rcsb.org/download (<ID>.pdb)
+#   files   https://files.rcsb.org/download (<ID>.cif)
 # The host must allow those origins (docs/ARIADNE.md §10.3): `--net-allow https://search.rcsb.org
 # --net-allow https://data.rcsb.org --net-allow https://files.rcsb.org`, natively or in a page
 # config's flags. With the network off the window says so. The archive's data is CC0
@@ -39,9 +39,8 @@
 #   page               the page's size (25 when empty)
 #   hits, hits.<i>.*   the page's entries (hits holds how many), as the data service has them:
 #                      rcsb_id, struct.title, exptl.<j>.method, rcsb_entry_info.{
-#                      resolution_combined.<j>, deposited_atom_count},
-#                      pdbx_database_status.pdb_format_compatible (Y or N: a PDB-format file or
-#                      none) and rcsb_accession_info.initial_release_date
+#                      resolution_combined.<j>, deposited_atom_count} and
+#                      rcsb_accession_info.initial_release_date
 #   selected           the selected entry's ID
 #   open.{id, title, url}, open.n   the entry opened last, and how many have been: an app follows
 #                      open.n
@@ -103,17 +102,10 @@ functions: |
         r
         (error (str-concat what " answered HTTP " (str (get-attr r "status")))))))
 
-  ; The Search API's query for TEXT: a full-text search kept to the entries with a PDB-format file,
-  ; ROWS from START.
+  ; The Search API's query for TEXT: a full-text search, ROWS from START.
   (defun rcsb-request (text start rows)
     (dict "query"
-          (dict "type" "group" "logical_operator" "and"
-                "nodes" (list (dict "type" "terminal" "service" "full_text"
-                                    "parameters" (dict "value" text))
-                              (dict "type" "terminal" "service" "text"
-                                    "parameters"
-                                    (dict "attribute" "pdbx_database_status.pdb_format_compatible"
-                                          "operator" "exact_match" "value" "Y"))))
+          (dict "type" "terminal" "service" "full_text" "parameters" (dict "value" text))
           "return_type" "entry"
           "request_options" (dict "paginate" (dict "start" start "rows" rows))))
   ; The entries TEXT finds: {total, ids}. A PDB ID is itself, unasked.
@@ -141,7 +133,6 @@ functions: |
   (defun rcsb-entries (job ids)
     (set q (str-concat "{entries(entry_ids:" (json-encode ids) "){rcsb_id struct{title}"
                        " exptl{method} rcsb_entry_info{resolution_combined deposited_atom_count}"
-                       " pdbx_database_status{pdb_format_compatible}"
                        " rcsb_accession_info{initial_release_date}}}"))
     (set r (rcsb-check (http-get (rcsb-url job "data") (dict "query" (dict "query" q)))
                        "The entry service"))
@@ -192,11 +183,11 @@ functions: |
               (if (= total 0)
                 (if (rcsb-id text)
                   (str-concat "No entry " (string.upper text))
-                  (str-concat "No entries with a PDB-format file for " text))
+                  (str-concat "No entries for " text))
                 (if (rcsb-id text)
                   (str-concat (string.upper text) ": " (rcsb-get job "hits.0.struct.title"))
-                  (str-concat (str total) " entries with a PDB-format file; "
-                              (str (+ start 1)) "-" (str (+ start (length rows))) " shown")))))
+                  (str-concat (str total) " entries; " (str (+ start 1)) "-"
+                              (str (+ start (length rows))) " shown")))))
 
   ; The hit ID's field PATH (under JOB.hits.<i>), "" when ID is not on the page.
   (defun rcsb-hit (job id path)
@@ -206,27 +197,21 @@ functions: |
         (set v (rcsb-get job (str-concat "hits." (str i) "." path)))
         #f))
     v)
-  ; Open: entry ID's PDB-format file. Its ID, title and URL go under JOB.open.* and JOB.open.n goes
-  ; up; with DATA it is also loaded into that dataset. An entry with mmCIF only is refused, saying
-  ; so. Returns the URL, or #f.
+  ; Open: entry ID's mmCIF file. Its ID, title and URL go under JOB.open.* and JOB.open.n goes up;
+  ; with DATA it is also loaded into that dataset. Returns the URL, or #f.
   (defun rcsb-open (job data id)
     (set id (string.upper (string.trim (or id ""))))
     (if (= id "")
       #f
-      (if (= (rcsb-hit job id "pdbx_database_status.pdb_format_compatible") "N")
-        (begin
-          (rcsb-say job (str-concat id " has no PDB-format file (its coordinates are in mmCIF"
-                                    " only, which libcvc does not read yet)"))
-          #f)
-        (begin
-          (set url (str-concat (rcsb-url job "files") "/" id ".pdb"))
-          (rcsb-put job "open.id" id)
-          (rcsb-put job "open.title" (rcsb-hit job id "struct.title"))
-          (rcsb-put job "open.url" url)
-          (rcsb-put job "open.n" (str (+ 1 (rcsb-num (rcsb-get job "open.n")))))
-          (if (!= data "") (data-load data url) #f)
-          (rcsb-say job (str-concat "Opened " id))
-          url))))
+      (begin
+        (set url (str-concat (rcsb-url job "files") "/" id ".cif"))
+        (rcsb-put job "open.id" id)
+        (rcsb-put job "open.title" (rcsb-hit job id "struct.title"))
+        (rcsb-put job "open.url" url)
+        (rcsb-put job "open.n" (str (+ 1 (rcsb-num (rcsb-get job "open.n")))))
+        (if (!= data "") (data-load data url) #f)
+        (rcsb-say job (str-concat "Opened " id))
+        url)))
 
 units:
   rcsb:
@@ -256,7 +241,7 @@ units:
           - button: Open
             on: (rcsb-open "{job}" "{data}" (state-get "{job}.selected"))
             enabled_when: (!= (or (state-get "{job}.selected") "") "")
-            tooltip: "open the selected entry's PDB-format file (a double-click on a row too)"
+            tooltip: "open the selected entry's mmCIF file (a double-click on a row too)"
           - button: "< Prev"
             on: (rcsb-more "{job}" -1)
             enabled_when: (> (int (or (state-get "{job}.start") "0")) 0)

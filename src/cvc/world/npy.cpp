@@ -25,6 +25,7 @@
 #include <cvc/world/npy.h>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -121,11 +122,17 @@ std::vector<float> read_npy(const std::string &path, int &rows, int &cols) {
   std::ifstream f(path, std::ios::binary);
   if (!f)
     throw std::runtime_error("cannot read .npy: " + path);
-  std::vector<std::uint8_t> buf((std::istreambuf_iterator<char>(f)),
-                                std::istreambuf_iterator<char>());
+  const std::vector<std::uint8_t> buf((std::istreambuf_iterator<char>(f)),
+                                      std::istreambuf_iterator<char>());
+  return read_npy_bytes(buf.data(), buf.size(), rows, cols, path);
+}
+
+std::vector<float> read_npy_bytes(const std::uint8_t *data, std::size_t size, int &rows, int &cols,
+                                  const std::string &name) {
+  const std::uint8_t *const buf = data;
   const unsigned char magic[] = {0x93, 'N', 'U', 'M', 'P', 'Y'};
-  if (buf.size() < 12 || std::memcmp(buf.data(), magic, 6) != 0)
-    throw std::runtime_error("not a .npy file: " + path);
+  if (size < 12 || std::memcmp(buf, magic, 6) != 0)
+    throw std::runtime_error("not a .npy file: " + name);
   const int major = buf[6];
   std::size_t hlen = 0, off = 0;
   if (major == 1) {
@@ -136,24 +143,26 @@ std::vector<float> read_npy(const std::string &path, int &rows, int &cols) {
            (std::size_t(buf[11]) << 24);
     off = 12;
   } else {
-    throw std::runtime_error(".npy version " + std::to_string(major) + " unsupported: " + path);
+    throw std::runtime_error(".npy version " + std::to_string(major) + " unsupported: " + name);
   }
-  if (off + hlen > buf.size())
-    throw std::runtime_error("truncated .npy header: " + path);
-  const std::string h(buf.begin() + off, buf.begin() + off + hlen);
+  if (off + hlen > size)
+    throw std::runtime_error("truncated .npy header: " + name);
+  const std::string h(buf + off, buf + off + hlen);
   const std::string descr = header_field(h, "descr");
   if (header_field(h, "fortran_order") != "False")
-    throw std::runtime_error(".npy must be C order: " + path);
+    throw std::runtime_error(".npy must be C order: " + name);
   const std::string shape = header_field(h, "shape");
-  long r = 0, c = 0;
-  if (std::sscanf(shape.c_str(), "(%ld , %ld", &r, &c) != 2 &&
-      std::sscanf(shape.c_str(), "(%ld,%ld", &r, &c) != 2)
-    throw std::runtime_error(".npy must be 2-D (shape " + shape + "): " + path);
+  long long r = 0, c = 0;
+  if (std::sscanf(shape.c_str(), "(%lld , %lld", &r, &c) != 2 &&
+      std::sscanf(shape.c_str(), "(%lld,%lld", &r, &c) != 2)
+    throw std::runtime_error(".npy must be 2-D (shape " + shape + "): " + name);
   if (r < 1 || c < 1)
-    throw std::runtime_error(".npy is empty: " + path);
+    throw std::runtime_error(".npy is empty: " + name);
+  if (r > std::numeric_limits<int>::max() || c > std::numeric_limits<int>::max())
+    throw std::runtime_error(".npy shape " + shape + " is past what a grid holds: " + name);
   if (descr.size() != 3 || (descr[0] != '<' && descr[0] != '|'))
     throw std::runtime_error(".npy dtype '" + descr +
-                             "' unsupported (little-endian only): " + path);
+                             "' unsupported (little-endian only): " + name);
   const std::string t = descr.substr(1);
   float (*conv)(const std::uint8_t *) = nullptr;
   std::size_t width = 0;
@@ -174,13 +183,15 @@ std::vector<float> read_npy(const std::string &path, int &rows, int &cols) {
   else if (t == "u4")
     conv = load_as<std::uint32_t>, width = 4;
   else
-    throw std::runtime_error(".npy dtype '" + descr + "' unsupported: " + path);
-  const std::size_t n = std::size_t(r) * std::size_t(c), body = off + hlen;
-  if (buf.size() < body + n * width)
-    throw std::runtime_error("truncated .npy body: " + path);
+    throw std::runtime_error(".npy dtype '" + descr + "' unsupported: " + name);
+  // Each side is below 2^31, so n fits; it is checked against the body before it is allocated.
+  const std::uint64_t n = std::uint64_t(r) * std::uint64_t(c);
+  const std::size_t body = off + hlen;
+  if (n > (size - body) / width)
+    throw std::runtime_error("truncated .npy body: " + name);
   std::vector<float> out(n);
   for (std::size_t i = 0; i < n; ++i)
-    out[i] = conv(buf.data() + body + i * width);
+    out[i] = conv(buf + body + i * width);
   rows = int(r);
   cols = int(c);
   return out;

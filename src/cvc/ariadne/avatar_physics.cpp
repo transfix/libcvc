@@ -757,6 +757,36 @@ void avatar_world::place(const std::string &pid, const ph::body_state &feet) {
   _world->set_state(bid(a.id), s);
 }
 
+struct avatar_world::humanoid_state {
+  std::weak_ptr<const ph::g1_walker> robot; // whose: a state restores onto that robot only
+  ph::g1_walker::snapshot walker;
+  std::int64_t drives = 0;
+};
+
+std::shared_ptr<const avatar_world::humanoid_state>
+avatar_world::save_humanoid(const std::string &pid) const {
+  const avatar &a = _avatars.at(pid);
+  if (!a.g1)
+    return nullptr;
+  auto s = std::make_shared<humanoid_state>();
+  s->robot = a.g1;
+  s->walker = a.g1->save();
+  s->drives = a.drives;
+  return s;
+}
+
+bool avatar_world::restore_humanoid(const std::string &pid, const humanoid_state &s,
+                                    const ph::body_state &feet) {
+  avatar &a = _avatars.at(pid);
+  if (!a.g1 || s.robot.lock() != a.g1) // none now, or another (one stood up again since)
+    return false;
+  a.g1->restore(s.walker);
+  a.drives = s.drives;
+  a.g1->move_to(feet.position.x, feet.position.y, quat_yaw(feet.rotation));
+  set_proxy(a);
+  return true;
+}
+
 void avatar_world::move_kinematic(const std::string &pid, const ph::pose &feet) {
   const avatar &a = _avatars.at(pid);
   if (a.dynamic)
