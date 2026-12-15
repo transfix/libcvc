@@ -6,11 +6,13 @@
   License version 2.1 as published by the Free Software Foundation.
 */
 // cvc::mol in the DSL. See inc/cvc/mol/molecule_intrinsics.h.
+#include <algorithm>
 #include <cmath>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/core/param_dsl.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/mol/blur.h>
+#include <cvc/mol/dock_io.h>
 #include <cvc/mol/f2d.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/molecule_intrinsics.h>
@@ -24,6 +26,7 @@
 #include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/types.h>
 #include <cvc/volume/volume.h>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <span>
@@ -154,6 +157,211 @@ mol::f2d_points points_from_list(const std::vector<se::value_t> &rows) {
 std::string subject_of(const job_call &c, const char *what) {
   const std::string *path = std::get_if<std::string>(&c.input(0).v);
   return path ? *path : std::string(what);
+}
+
+// ---- docking (cvc/mol/dock.h, cvc/mol/dock_io.h) ----
+
+se::value_t count_or_nil(int v) {
+  return v < 0 ? se::value_t() : se::value_t(static_cast<std::int64_t>(v));
+}
+
+// One pose as a dict: its rank and score, the score's parts, its transform (a list of twelve),
+// which conformation it came from and its RMSD. A column the file did not carry is nil, and a
+// reranked table's four columns are there only where the pose has them.
+se::value_t pose_value(const mol::dock_pose &p) {
+  std::vector<se::value_t> transform;
+  for (double v : p.transform)
+    transform.emplace_back(v);
+  std::vector<std::pair<std::string, se::value_t>> d = {
+      {"rank", se::value_t(static_cast<std::int64_t>(p.rank))},
+      {"score", number_or_nil(p.score)},
+      {"shape", number_or_nil(p.shape)},
+      {"ssr", number_or_nil(p.ssr)},
+      {"ccr", number_or_nil(p.ccr)},
+      {"scr", number_or_nil(p.scr)},
+      {"ssi", number_or_nil(p.ssi)},
+      {"cci", number_or_nil(p.cci)},
+      {"sci", number_or_nil(p.sci)},
+      {"elec", number_or_nil(p.elec)},
+      {"hbond", number_or_nil(p.hbond)},
+      {"hydrophobicity", number_or_nil(p.hydrophobicity)},
+      {"simple_complementarity", number_or_nil(p.simple_complementarity)},
+      {"vdw", number_or_nil(p.vdw)},
+      {"clashes", count_or_nil(p.clashes)},
+      {"pgsol", number_or_nil(p.pgsol)},
+      {"pgsolh", number_or_nil(p.pgsolh)},
+      {"del_disp_e", number_or_nil(p.del_disp_e)},
+      {"conformation", se::value_t(static_cast<std::int64_t>(p.conformation))},
+      {"rmsd", number_or_nil(p.rmsd)},
+      {"transform", se::make_list(std::move(transform))},
+  };
+  if (p.new_rank > 0) {
+    d.push_back({"new_rank", se::value_t(static_cast<std::int64_t>(p.new_rank))});
+    d.push_back({"new_score", number_or_nil(p.new_score)});
+    d.push_back({"del_gpol", number_or_nil(p.del_gpol)});
+    d.push_back({"area_proportion", number_or_nil(p.area_proportion)});
+  }
+  return se::make_dict(std::move(d));
+}
+
+se::value_t statistics_value(const mol::dock_statistics &s) {
+  std::vector<se::value_t> centers;
+  for (const std::array<double, 3> &c : s.centers)
+    centers.push_back(se::make_list({se::value_t(c[0]), se::value_t(c[1]), se::value_t(c[2])}));
+  std::vector<se::value_t> hits;
+  for (int h : s.hits_in_range)
+    hits.push_back(count_or_nil(h));
+  std::vector<std::pair<std::string, se::value_t>> parameters;
+  for (const auto &kv : s.parameters)
+    parameters.push_back({kv.first, se::value_t(kv.second)});
+  return se::make_dict({{"columns", se::value_t(static_cast<std::int64_t>(s.columns))},
+                        {"peaks", count_or_nil(s.peaks)},
+                        {"rotations", count_or_nil(s.rotations)},
+                        {"rotation_share", number_or_nil(s.rotation_share)},
+                        {"grid_spacing", number_or_nil(s.grid_spacing)},
+                        {"score_scale", number_or_nil(s.score_scale)},
+                        {"compute_seconds", number_or_nil(s.compute_seconds)},
+                        {"total_seconds", number_or_nil(s.total_seconds)},
+                        {"rerank_seconds", number_or_nil(s.rerank_seconds)},
+                        {"centers", se::make_list(std::move(centers))},
+                        {"best_rmsd", number_or_nil(s.best_rmsd)},
+                        {"best_rank", count_or_nil(s.best_rank)},
+                        {"best_score", number_or_nil(s.best_score)},
+                        {"good_peaks", count_or_nil(s.good_peaks)},
+                        {"good_rmsd_cutoff", number_or_nil(s.good_rmsd_cutoff)},
+                        {"highest_good_rank", count_or_nil(s.highest_good_rank)},
+                        {"hits_in_range", se::make_list(std::move(hits))},
+                        {"parameters", se::make_dict(std::move(parameters))}});
+}
+
+se::value_t results_object(std::shared_ptr<const mol::dock_results> r) {
+  return object(std::move(r), "cvc::mol::dock_results");
+}
+
+// A results set and its counts, as mol.dock-read and mol.dock-results give them.
+std::vector<std::pair<std::string, se::value_t>>
+results_entries(const std::shared_ptr<const mol::dock_results> &r) {
+  return {{"poses", results_object(r)},
+          {"count", se::value_t(static_cast<std::int64_t>(r->poses.size()))},
+          {"reranked", se::value_t(r->reranked)},
+          {"statistics", statistics_value(r->statistics)}};
+}
+
+// A number out of a DSL value (an int is one too), or false when it is neither.
+bool number_of(const se::value_t &v, double &out) {
+  if (const double *d = std::get_if<double>(&v.v)) {
+    out = *d;
+    return true;
+  }
+  if (const std::int64_t *n = std::get_if<std::int64_t>(&v.v)) {
+    out = static_cast<double>(*n);
+    return true;
+  }
+  return false;
+}
+
+std::int64_t whole_arg(const se::value_t &v, const char *where) {
+  double d = 0;
+  if (!number_of(v, d))
+    throw se::dsl_error("TypeError", std::string(where) + " is a number", "native");
+  return static_cast<std::int64_t>(d);
+}
+
+// The twelve numbers of a transform out of a pose: a dict with a `transform` (mol.dock-pose's) or
+// a list of twelve numbers.
+mol::dock_pose pose_of_value(const se::value_t &v, const char *op) {
+  const std::string where = std::string(op) + ": the pose";
+  const se::list_ptr *list = std::get_if<se::list_ptr>(&v.v);
+  if (const se::dict_ptr *d = std::get_if<se::dict_ptr>(&v.v); d && *d) {
+    for (const auto &kv : **d)
+      if (kv.first == "transform")
+        list = std::get_if<se::list_ptr>(&kv.second.v);
+    if (!list)
+      throw se::dsl_error("ValueError", where + " has no transform", "native");
+  }
+  if (!list || !*list)
+    throw se::dsl_error("TypeError", where + " is a pose (mol.dock-pose's) or a list of twelve",
+                        "native");
+  if ((*list)->size() != 12)
+    throw se::dsl_error(
+        "ValueError",
+        where + "'s transform is twelve numbers, not " + std::to_string((*list)->size()), "native");
+  mol::dock_pose p;
+  for (std::size_t i = 0; i < 12; ++i)
+    if (!number_of((**list)[i], p.transform[i]))
+      throw se::dsl_error("TypeError", where + "'s transform holds a value that is not a number",
+                          "native");
+  return p;
+}
+
+// mol.dock-input's second argument: the files a run names.
+mol::dock_inputs inputs_of_value(const se::value_t &v) {
+  mol::dock_inputs in;
+  if (v.is_nil())
+    return in;
+  const se::dict_ptr *d = std::get_if<se::dict_ptr>(&v.v);
+  if (!d || !*d)
+    throw se::dsl_error("TypeError", "mol.dock-input: the files are a dict", "native");
+  const std::pair<const char *, std::string *> paths[] = {
+      {"receptor_f2d", &in.receptor_f2d},   {"ligand_f2d", &in.ligand_f2d},
+      {"receptor_pqr", &in.receptor_pqr},   {"ligand_pqr", &in.ligand_pqr},
+      {"receptor_quad", &in.receptor_quad}, {"ligand_quad", &in.ligand_quad},
+      {"rmsd_atoms", &in.rmsd_atoms},       {"rotations_file", &in.rotations_file},
+      {"grid_file", &in.grid_file},         {"output", &in.output},
+  };
+  for (const auto &kv : **d) {
+    if (kv.first == "extra") { // any other engine key, as the file carries it
+      const se::dict_ptr *extra = std::get_if<se::dict_ptr>(&kv.second.v);
+      if (!extra || !*extra)
+        throw se::dsl_error("TypeError", "mol.dock-input: extra is a dict", "native");
+      for (const auto &e : **extra) {
+        const std::string *text = std::get_if<std::string>(&e.second.v);
+        double number = 0;
+        if (text)
+          in.extra.emplace_back(e.first, *text);
+        else if (number_of(e.second, number))
+          in.extra.emplace_back(e.first, param_detail::format_double(number));
+        else
+          throw se::dsl_error("TypeError", "mol.dock-input: extra." + e.first + " is a string",
+                              "native");
+      }
+      continue;
+    }
+    bool found = false;
+    for (const auto &p : paths) {
+      if (kv.first != p.first)
+        continue;
+      found = true;
+      const std::string *text = std::get_if<std::string>(&kv.second.v);
+      if (!text)
+        throw se::dsl_error("TypeError", "mol.dock-input: " + kv.first + " is a string", "native");
+      *p.second = *text;
+    }
+    if (!found) {
+      std::string why = "mol.dock-input: unknown file '" + kv.first + "'; valid: ";
+      for (std::size_t i = 0; i < std::size(paths); ++i)
+        why += (i ? ", " : "") + std::string(paths[i].first);
+      throw se::dsl_error("ValueError", why + ", extra", "native");
+    }
+  }
+  return in;
+}
+
+se::value_t inputs_value(const mol::dock_inputs &in) {
+  std::vector<std::pair<std::string, se::value_t>> extra;
+  for (const auto &kv : in.extra)
+    extra.push_back({kv.first, se::value_t(kv.second)});
+  return se::make_dict({{"receptor_f2d", se::value_t(in.receptor_f2d)},
+                        {"ligand_f2d", se::value_t(in.ligand_f2d)},
+                        {"receptor_pqr", se::value_t(in.receptor_pqr)},
+                        {"ligand_pqr", se::value_t(in.ligand_pqr)},
+                        {"receptor_quad", se::value_t(in.receptor_quad)},
+                        {"ligand_quad", se::value_t(in.ligand_quad)},
+                        {"rmsd_atoms", se::value_t(in.rmsd_atoms)},
+                        {"rotations_file", se::value_t(in.rotations_file)},
+                        {"grid_file", se::value_t(in.grid_file)},
+                        {"output", se::value_t(in.output)},
+                        {"extra", se::make_dict(std::move(extra))}});
 }
 
 } // namespace
@@ -304,6 +512,150 @@ job_op molecule_view_op(sliced_threading threading) {
   return op;
 }
 
+// The docking intrinsics (cvc/mol/dock.h, dock_io.h): the run's input, its poses, and a pose
+// applied to the ligand. None reads a file; a .inp and a .out go through the data system's codecs
+// (as: dock_input, dock_results), and mol.dock-read parses a table a document already holds.
+static void register_dock_intrinsics(const se::environment_ptr &env, se::intrinsics_context &ictx,
+                                     cvc::app &app) {
+  cvc::app *const a = &app;
+  se::intrinsics_context *const c = &ictx;
+  // (mol.dock-params [params]) -> the parameters, the complex type's preset weights applied.
+  se::builtins::register_fn(env, "mol.dock-params", [](std::span<const se::value_t> args) {
+    if (args.size() > 1)
+      throw se::dsl_error("TypeError", "mol.dock-params: takes params", "native");
+    const param_result<mol::dock_params> pr =
+        params_from_value<mol::dock_params>(args.empty() ? se::value_t() : args[0]);
+    if (!pr.ok())
+      throw se::dsl_error("ValueError", "mol.dock-params: " + pr.message(), "native");
+    mol::dock_params p = pr.value;
+    mol::apply_complex_preset(p, p.complex);
+    return params_to_dict(p);
+  });
+  // (mol.dock-input params [files]) -> a dict: input (a cvc::mol::dock_input, which data-save
+  // writes as a .inp), text (the file's text, for a service that writes it itself), params and
+  // files.
+  se::builtins::register_fn(env, "mol.dock-input", [](std::span<const se::value_t> args) {
+    if (args.size() > 2)
+      throw se::dsl_error("TypeError", "mol.dock-input: takes params and the files", "native");
+    const param_result<mol::dock_params> pr =
+        params_from_value<mol::dock_params>(args.empty() ? se::value_t() : args[0]);
+    if (!pr.ok())
+      throw se::dsl_error("ValueError", "mol.dock-input: " + pr.message(), "native");
+    mol::dock_input in;
+    in.params = pr.value;
+    in.inputs = inputs_of_value(args.size() > 1 ? args[1] : se::value_t());
+    std::ostringstream text;
+    mol::write_dock_input(text, in);
+    const se::value_t params = params_to_dict(in.params);
+    const se::value_t files = inputs_value(in.inputs);
+    return se::make_dict({{"input", object(std::make_shared<const mol::dock_input>(std::move(in)),
+                                           "cvc::mol::dock_input")},
+                          {"text", se::value_t(text.str())},
+                          {"params", params},
+                          {"files", files}});
+  });
+  // (mol.dock-read TEXT) -> a dict: poses (a cvc::mol::dock_results), count, reranked and
+  // statistics, from the text of F2Dock's pose table.
+  se::builtins::register_fn(env, "mol.dock-read", [](std::span<const se::value_t> args) {
+    const std::string *text = args.size() == 1 ? std::get_if<std::string>(&args[0].v) : nullptr;
+    if (!text)
+      throw se::dsl_error("TypeError", "mol.dock-read: takes the table's text", "native");
+    std::istringstream in(*text);
+    try {
+      auto r = std::make_shared<const mol::dock_results>(mol::read_dock_results(in, "<text>"));
+      return se::make_dict(results_entries(r));
+    } catch (const std::exception &e) {
+      throw se::dsl_error("ValueError", std::string("mol.dock-read: ") + e.what(), "native");
+    }
+  });
+  // (mol.dock-read-input TEXT) -> a dict as mol.dock-input's, from the text of a .inp.
+  se::builtins::register_fn(env, "mol.dock-read-input", [](std::span<const se::value_t> args) {
+    const std::string *text = args.size() == 1 ? std::get_if<std::string>(&args[0].v) : nullptr;
+    if (!text)
+      throw se::dsl_error("TypeError", "mol.dock-read-input: takes the file's text", "native");
+    std::istringstream in(*text);
+    try {
+      mol::dock_input read = mol::read_dock_input(in, "<text>");
+      const se::value_t params = params_to_dict(read.params);
+      const se::value_t files = inputs_value(read.inputs);
+      return se::make_dict(
+          {{"input", object(std::make_shared<const mol::dock_input>(std::move(read)),
+                            "cvc::mol::dock_input")},
+           {"params", params},
+           {"files", files}});
+    } catch (const std::exception &e) {
+      throw se::dsl_error("ValueError", std::string("mol.dock-read-input: ") + e.what(), "native");
+    }
+  });
+  // (mol.dock-results r) -> the run: count, reranked, statistics, and poses (the same data).
+  se::builtins::register_fn(env, "mol.dock-results", [a, c](std::span<const se::value_t> args) {
+    if (args.size() != 1)
+      throw se::dsl_error("TypeError", "mol.dock-results: takes a run's results", "native");
+    const job_call call(*a, *c, "mol.dock-results",
+                        std::vector<se::value_t>(args.begin(), args.end()), se::value_t());
+    return se::make_dict(results_entries(call.input_as<mol::dock_results>(0)));
+  });
+  // (mol.dock-poses r [start [count]]) -> the poses, best first, a dict each: the table's rows.
+  se::builtins::register_fn(env, "mol.dock-poses", [a, c](std::span<const se::value_t> args) {
+    if (args.empty() || args.size() > 3)
+      throw se::dsl_error("TypeError", "mol.dock-poses: takes a run's results, start and count",
+                          "native");
+    const job_call call(*a, *c, "mol.dock-poses",
+                        std::vector<se::value_t>(args.begin(), args.begin() + 1), se::value_t());
+    const std::shared_ptr<const mol::dock_results> r = call.input_as<mol::dock_results>(0);
+    const auto all = static_cast<std::int64_t>(r->poses.size());
+    std::int64_t start = args.size() > 1 ? whole_arg(args[1], "mol.dock-poses: start") : 0;
+    if (start < 0)
+      start = 0;
+    std::int64_t count = args.size() > 2 ? whole_arg(args[2], "mol.dock-poses: count") : all;
+    if (count < 0 || start + count > all)
+      count = all - start;
+    std::vector<se::value_t> out;
+    for (std::int64_t i = start; i < start + std::max<std::int64_t>(count, 0) && i < all; ++i)
+      out.push_back(pose_value(r->poses[static_cast<std::size_t>(i)]));
+    return se::make_list(std::move(out));
+  });
+  // (mol.dock-pose r RANK) -> the pose of that rank (1 the best), or nil.
+  se::builtins::register_fn(env, "mol.dock-pose", [a, c](std::span<const se::value_t> args) {
+    if (args.size() != 2)
+      throw se::dsl_error("TypeError", "mol.dock-pose: takes a run's results and a rank", "native");
+    const job_call call(*a, *c, "mol.dock-pose",
+                        std::vector<se::value_t>(args.begin(), args.begin() + 1), se::value_t());
+    const std::shared_ptr<const mol::dock_results> r = call.input_as<mol::dock_results>(0);
+    const mol::dock_pose *p =
+        r->pose_of_rank(static_cast<int>(whole_arg(args[1], "mol.dock-pose: the rank")));
+    return p ? pose_value(*p) : se::value_t();
+  });
+  // (mol.apply-pose m POSE) -> a dict: molecule (the ligand under the pose) and atoms. POSE is
+  // mol.dock-pose's dict or a list of twelve numbers.
+  se::builtins::register_fn(env, "mol.apply-pose", [a, c](std::span<const se::value_t> args) {
+    if (args.size() != 2)
+      throw se::dsl_error("TypeError", "mol.apply-pose: takes a molecule and a pose", "native");
+    const job_call call(*a, *c, "mol.apply-pose",
+                        std::vector<se::value_t>(args.begin(), args.begin() + 1), se::value_t());
+    const mol::dock_pose pose = pose_of_value(args[1], "mol.apply-pose");
+    mol::molecule posed = mol::apply_pose(*call.input_as<mol::molecule>(0), pose);
+    const auto atoms = static_cast<std::int64_t>(posed.atoms.size());
+    return se::make_dict(
+        {{"molecule",
+          object(std::make_shared<const mol::molecule>(std::move(posed)), "cvc::mol::molecule")},
+         {"atoms", se::value_t(atoms)}});
+  });
+  // (mol.pose-rmsd a b) -> the RMSD between two molecules' atoms, atom by atom.
+  se::builtins::register_fn(env, "mol.pose-rmsd", [a, c](std::span<const se::value_t> args) {
+    if (args.size() != 2)
+      throw se::dsl_error("TypeError", "mol.pose-rmsd: takes two molecules", "native");
+    const job_call call(*a, *c, "mol.pose-rmsd", std::vector<se::value_t>(args.begin(), args.end()),
+                        se::value_t());
+    try {
+      return se::value_t(
+          mol::pose_rmsd(*call.input_as<mol::molecule>(0), *call.input_as<mol::molecule>(1)));
+    } catch (const std::invalid_argument &e) {
+      throw se::dsl_error("ValueError", std::string("mol.pose-rmsd: ") + e.what(), "native");
+    }
+  });
+}
+
 void register_molecule_intrinsics(se::environment_ptr env, se::intrinsics_context &ictx,
                                   cvc::app &app) {
   register_job_op(env, ictx, app, molecule_torsions_op());
@@ -355,6 +707,7 @@ void register_molecule_intrinsics(se::environment_ptr env, se::intrinsics_contex
                           {"exterior", std::move(exterior)},
                           {"skin", std::move(skin)}});
   });
+  register_dock_intrinsics(env, ictx, app);
 }
 
 void install_molecule_intrinsics(cvc::app &app) {

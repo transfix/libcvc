@@ -3166,6 +3166,66 @@ TEST_F(CvcCliTest, MolF2dWritesTheF2dAndItsPqr) {
   EXPECT_NE(std::string::npos, bad.output.find("role")) << bad.output;
 }
 
+// T4: F2Dock's parameter file, and its pose table with a pose applied to a ligand.
+TEST_F(CvcCliTest, MolDockInputAndResults) {
+  const std::string goldens = std::string(CVC_REPO_DIR) + "/src/cvc/tests/data/f2dock-goldens/";
+  const std::string inp = path("job.inp");
+  auto r = cvc("mol-dock-input \"" + inp +
+               "\" --receptor-f2d r.f2d --ligand-f2d l.f2d"
+               " --pose-table out.txt --complex enzyme --preset --threads 8");
+  ASSERT_EQ(0, r.exit_code) << r.output;
+  EXPECT_NE(std::string::npos, r.output.find("enzyme run")) << r.output;
+  {
+    std::ifstream in(inp);
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_NE(text.find("complexType E"), std::string::npos) << text;
+    EXPECT_NE(text.find("staticMolecule r.f2d"), std::string::npos) << text;
+    EXPECT_NE(text.find("outFile out.txt"), std::string::npos) << text;
+    EXPECT_NE(text.find("numThreads 8"), std::string::npos) << text;
+    EXPECT_NE(text.find("coreCoreWeight 5"), std::string::npos) << text; // the enzyme preset
+  }
+  // F2Dock's own file read and written again, with a parameter changed over it.
+  auto from = cvc("mol-dock-input \"" + path("again.inp") + "\" --from \"" + goldens +
+                  "1ACB.inp\" --threads 2");
+  ASSERT_EQ(0, from.exit_code) << from.output;
+  {
+    std::ifstream in(path("again.inp"));
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    EXPECT_NE(text.find("numThreads 2"), std::string::npos) << text;
+    EXPECT_NE(text.find("rotFile deg15.mtx"), std::string::npos) << text;
+    EXPECT_NE(text.find("numRerank 2000"), std::string::npos) << text;
+  }
+  auto bad = cvc("mol-dock-input \"" + path("b.inp") + "\" --grid-spacing 0");
+  EXPECT_NE(0, bad.exit_code);
+  EXPECT_NE(std::string::npos, bad.output.find("grid_spacing")) << bad.output;
+
+  // The pose table: the run's numbers and the best poses.
+  auto poses = cvc("mol-dock-results \"" + goldens + "1ACB_smoke_out.txt\" --top 3");
+  ASSERT_EQ(0, poses.exit_code) << poses.output;
+  EXPECT_NE(std::string::npos, poses.output.find("54 poses in 32 columns")) << poses.output;
+  EXPECT_NE(std::string::npos, poses.output.find("54 rotations")) << poses.output;
+  EXPECT_NE(std::string::npos, poses.output.find("best peak: rank 18")) << poses.output;
+  EXPECT_NE(std::string::npos, poses.output.find("85.06497")) << poses.output;
+  auto csv = cvc("mol-dock-results \"" + goldens + "1ACB_smoke_out.txt\" --top 2 --csv");
+  ASSERT_EQ(0, csv.exit_code) << csv.output;
+  EXPECT_NE(std::string::npos, csv.output.find("rank,score,shape")) << csv.output;
+
+  // A ligand under the best pose, written as a PDB.
+  const std::string lig = path("pep.pdb"), posed = path("posed.pdb");
+  write_tripeptide(lig);
+  auto show = cvc("mol-dock-results \"" + goldens + "1ACB_smoke_out.txt\" --top 0 --ligand \"" +
+                  lig + "\" --rank 1 --output \"" + posed + "\" --reference \"" + lig + "\"");
+  ASSERT_EQ(0, show.exit_code) << show.output;
+  EXPECT_NE(std::string::npos, show.output.find("12 atoms")) << show.output;
+  EXPECT_NE(std::string::npos, show.output.find("RMSD against")) << show.output;
+  std::ifstream out(posed);
+  EXPECT_TRUE(out.good());
+  auto missing = cvc("mol-dock-results \"" + goldens + "1ACB_smoke_out.txt\" --top 0 --ligand \"" +
+                     lig + "\" --rank 999 --output \"" + path("none.pdb") + "\"");
+  EXPECT_NE(0, missing.exit_code);
+  EXPECT_NE(std::string::npos, missing.output.find("rank 999")) << missing.output;
+}
+
 // T1 part 2: the SES field.
 TEST_F(CvcCliTest, MolSesWritesAField) {
   const std::string in = path("pep.pdb");

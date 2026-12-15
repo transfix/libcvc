@@ -61,6 +61,7 @@
 #include <cvc/geometry/tiler.h>
 #include <cvc/geometry/tiler_params.h>
 #include <cvc/mol/blur.h>
+#include <cvc/mol/dock_io.h>
 #include <cvc/mol/f2d.h>
 #include <cvc/mol/f2d_io.h>
 #include <cvc/mol/groups.h>
@@ -2078,6 +2079,196 @@ static int cmd_mol_f2d(cvc::app &app, int argc, char **argv) {
   cvc::mol::write_molecule(app, f.atoms, pqr);
   std::cout << "Wrote " << out << " and " << pqr << " (" << f.size() << " records from "
             << m.atoms.size() << " atoms and " << points.points.size() << " points)\n";
+  return 0;
+}
+
+// The file names a docking run gives the engine, as flags.
+static void add_dock_input_options(po::options_description &desc) {
+  desc.add_options()("receptor-f2d", po::value<std::string>(),
+                     "the receptor's .f2d (staticMolecule)")("ligand-f2d", po::value<std::string>(),
+                                                             "the ligand's .f2d (movingMolecule)")(
+      "receptor-pqr", po::value<std::string>(), "the receptor's PQR (staticMoleculePQR)")(
+      "ligand-pqr", po::value<std::string>(), "the ligand's PQR (movingMoleculePQR)")(
+      "receptor-quad", po::value<std::string>(),
+      "the receptor's quadrature points (staticMoleculeQUAD)")(
+      "ligand-quad", po::value<std::string>(),
+      "the ligand's quadrature points")("rmsd-atoms", po::value<std::string>(),
+                                        "the RMSD reference a redocking run measures against")(
+      "rotations-file", po::value<std::string>(),
+      "the rotation set (rotFile; by default deg<rotation-separation>.mtx)")(
+      "grid-file", po::value<std::string>(), "the efficient grid sizes (effGridFile)")(
+      "pose-table", po::value<std::string>(), "where the engine writes its pose table (outFile)");
+}
+
+static void dock_inputs_from_options(const po::variables_map &vm, cvc::mol::dock_inputs &in) {
+  const std::pair<const char *, std::string *> paths[] = {
+      {"receptor-f2d", &in.receptor_f2d},   {"ligand-f2d", &in.ligand_f2d},
+      {"receptor-pqr", &in.receptor_pqr},   {"ligand-pqr", &in.ligand_pqr},
+      {"receptor-quad", &in.receptor_quad}, {"ligand-quad", &in.ligand_quad},
+      {"rmsd-atoms", &in.rmsd_atoms},       {"rotations-file", &in.rotations_file},
+      {"grid-file", &in.grid_file},         {"pose-table", &in.output},
+  };
+  for (const auto &p : paths)
+    if (vm.count(p.first))
+      *p.second = vm[p.first].as<std::string>();
+}
+
+static int cmd_mol_dock_input(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-dock-input - F2Dock's parameter file for a docking run (cvc::mol::dock_params, "
+      "TexMol's F2DockClient)\n\n"
+      "Writes the .inp F2Dock reads: a key and a value a line. The parameter flags are "
+      "dock_params' fields (docs/PORT_PARAMETERS.md); --preset sets the weights and the peak "
+      "count of --complex first, so a flag after it still wins. --from reads an existing .inp and "
+      "writes it again, keeping every key dock_params does not model, which is how a legacy job's "
+      "file is brought up to date. Nothing here runs a docking: the engine is F2Dock's own.\n\n"
+      "Examples:\n"
+      "  cvc mol-dock-input 1ACB.inp --receptor-f2d 1ACB_r.f2d --ligand-f2d 1ACB_l.f2d \\\n"
+      "      --pose-table 1ACB_out.txt --complex enzyme --preset\n"
+      "  cvc mol-dock-input new.inp --from old.inp --threads 8 --rerank\n");
+  desc.add_options()("help,h", "show help")("output,o", po::value<std::string>()->required(),
+                                            "the .inp to write ('-' writes to stdout)")(
+      "from", po::value<std::string>(), "an existing .inp the parameters start from")(
+      "preset", "apply the complex type's preset weights before the other flags");
+  add_dock_input_options(desc);
+  cvc::add_param_options<cvc::mol::dock_params>(desc);
+  po::positional_options_description pos;
+  pos.add("output", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  cvc::mol::dock_input in;
+  if (vm.count("from"))
+    in = cvc::mol::read_dock_input(app, vm["from"].as<std::string>());
+  // --complex first, so --preset knows which preset, then the preset, then every flag over it.
+  const cvc::param_result<cvc::mol::dock_params> named =
+      cvc::params_from_options<cvc::mol::dock_params>(vm, std::string(), in.params);
+  if (!named.ok())
+    throw std::runtime_error("cvc mol-dock-input: " + named.message());
+  cvc::mol::dock_params base = in.params;
+  base.complex = named.value.complex;
+  if (vm.count("preset"))
+    cvc::mol::apply_complex_preset(base, base.complex);
+  const cvc::param_result<cvc::mol::dock_params> p =
+      cvc::params_from_options<cvc::mol::dock_params>(vm, std::string(), base);
+  if (!p.ok())
+    throw std::runtime_error("cvc mol-dock-input: " + p.message());
+  in.params = p.value;
+  dock_inputs_from_options(vm, in.inputs);
+  const std::string out = vm["output"].as<std::string>();
+  if (out == "-") {
+    cvc::mol::write_dock_input(std::cout, in);
+    return 0;
+  }
+  cvc::mol::write_dock_input(app, in, out);
+  std::cout << "Wrote " << out << ": a " << cvc::param_detail::scalar_text(in.params.complex)
+            << " run of " << in.params.rotations << " rotations at " << in.params.grid_spacing
+            << " A, keeping " << in.params.solutions << " poses"
+            << (in.inputs.extra.empty()
+                    ? std::string()
+                    : " (" + std::to_string(in.inputs.extra.size()) + " other engine keys kept)")
+            << "\n";
+  return 0;
+}
+
+static int cmd_mol_dock_results(cvc::app &app, int argc, char **argv) {
+  po::options_description desc(
+      "cvc mol-dock-results - F2Dock's pose table: its poses, its statistics, and a pose applied "
+      "to the ligand (cvc::mol::dock_results)\n\n"
+      "Reads the table F2Dock writes (its runs name it <name>_out.txt) and prints the run's "
+      "statistics and the best --top poses, best first; the columns are read by the file's COLNAME "
+      "lines, so the 32-column table, the 29-column one and GB-Rerank's all read. With --ligand "
+      "and --output it writes that ligand under the pose of --rank (x' = M x + t), the file's "
+      "format by its extension, and prints the RMSD against --reference when there is one.\n\n"
+      "Examples:\n"
+      "  cvc mol-dock-results 1ACB_out.txt --top 20\n"
+      "  cvc mol-dock-results 1ACB_out.txt --ligand 1ACB_l.pdb --rank 1 --output pose1.pdb\n");
+  desc.add_options()("help,h", "show help")("input,i", po::value<std::string>()->required(),
+                                            "the pose table (F2Dock's .out)")(
+      "top", po::value<int>()->default_value(10), "how many poses to print (0: none, -1: all)")(
+      "csv", "print the poses as CSV, one row a pose")("ligand", po::value<std::string>(),
+                                                       "a ligand molecule to put under a pose")(
+      "rank", po::value<int>()->default_value(1), "which pose --ligand is put under (1 the best)")(
+      "output,o", po::value<std::string>(), "where the posed ligand is written")(
+      "reference", po::value<std::string>(),
+      "a molecule the posed ligand's RMSD is measured against");
+  cvc::add_param_options<cvc::mol::molecule_read_params>(desc);
+  po::positional_options_description pos;
+  pos.add("input", 1);
+  po::variables_map vm;
+  po::store(po::command_line_parser(argc, argv).options(desc).positional(pos).run(), vm);
+  if (vm.count("help")) {
+    std::cout << desc << "\n";
+    return 0;
+  }
+  po::notify(vm);
+  const std::string input = vm["input"].as<std::string>();
+  const cvc::mol::dock_results r = cvc::mol::read_dock_results(app, input);
+  const cvc::mol::dock_statistics &s = r.statistics;
+  std::cout << input << ": " << r.poses.size() << " poses in " << s.columns << " columns"
+            << (r.reranked ? ", reranked by GB-Rerank" : "") << "\n";
+  if (!std::isnan(s.grid_spacing))
+    std::cout << "  grid spacing " << s.grid_spacing << " A";
+  if (s.rotations >= 0)
+    std::cout << (std::isnan(s.grid_spacing) ? "  " : ", ") << s.rotations << " rotations";
+  if (!std::isnan(s.compute_seconds))
+    std::cout << ", " << s.compute_seconds << " s of computation";
+  if (!std::isnan(s.total_seconds))
+    std::cout << ", " << s.total_seconds << " s in all";
+  if (!std::isnan(s.grid_spacing) || s.rotations >= 0 || !std::isnan(s.compute_seconds))
+    std::cout << "\n";
+  if (s.best_rank >= 0)
+    std::cout << "  best peak: rank " << s.best_rank << ", RMSD " << s.best_rmsd << " A\n";
+  const int top = vm["top"].as<int>();
+  const std::size_t rows =
+      top < 0 ? r.poses.size() : std::min<std::size_t>(r.poses.size(), std::size_t(top));
+  const bool csv = vm.count("csv") > 0;
+  if (rows > 0 && csv)
+    std::cout << "rank,score,shape,elec,hbond,vdw,clashes,conformation,rmsd\n";
+  else if (rows > 0)
+    std::cout << "    rank            score            shape  clashes      rmsd\n";
+  for (std::size_t i = 0; i < rows; ++i) {
+    const cvc::mol::dock_pose &p = r.poses[i];
+    if (csv) {
+      std::cout << p.rank << "," << p.score << "," << p.shape << "," << p.elec << "," << p.hbond
+                << "," << p.vdw << "," << p.clashes << "," << p.conformation << "," << p.rmsd
+                << "\n";
+      continue;
+    }
+    std::cout << std::setw(8) << p.rank << std::setw(17) << std::fixed << std::setprecision(5)
+              << p.score << std::setw(17) << p.shape << std::setw(9) << p.clashes << std::setw(10)
+              << std::setprecision(2) << p.rmsd << std::defaultfloat << "\n";
+  }
+  if (!vm.count("ligand"))
+    return 0;
+  const cvc::param_result<cvc::mol::molecule_read_params> pr =
+      cvc::params_from_options<cvc::mol::molecule_read_params>(vm);
+  if (!pr.ok())
+    throw std::runtime_error("cvc mol-dock-results: " + pr.message());
+  const int rank = vm["rank"].as<int>();
+  const cvc::mol::dock_pose *pose = r.pose_of_rank(rank);
+  if (!pose)
+    throw std::runtime_error("cvc mol-dock-results: " + input + " has no pose of rank " +
+                             std::to_string(rank));
+  const cvc::mol::molecule ligand =
+      cvc::mol::read_molecule(app, vm["ligand"].as<std::string>(), pr.value);
+  const cvc::mol::molecule posed = cvc::mol::apply_pose(ligand, *pose);
+  if (vm.count("output")) {
+    const std::string out = vm["output"].as<std::string>();
+    cvc::mol::write_molecule(app, posed, out);
+    std::cout << "Wrote " << out << ": " << posed.atoms.size() << " atoms of "
+              << vm["ligand"].as<std::string>() << " under the pose of rank " << pose->rank << "\n";
+  }
+  if (vm.count("reference")) {
+    const cvc::mol::molecule reference =
+        cvc::mol::read_molecule(app, vm["reference"].as<std::string>(), pr.value);
+    std::cout << "  RMSD against " << vm["reference"].as<std::string>() << ": "
+              << cvc::mol::pose_rmsd(posed, reference) << " A\n";
+  }
   return 0;
 }
 
@@ -5549,6 +5740,8 @@ static const command_entry commands[] = {
   {"mol-skin",       "Molecules",       "a receptor's skin points from its surface",       cmd_mol_skin},
   {"mol-populate",   "Molecules",       "a receptor's skin points on a grid",              cmd_mol_populate},
   {"mol-f2d",        "Molecules",       "F2Dock's input file from a molecule and its points", cmd_mol_f2d},
+  {"mol-dock-input", "Molecules",       "F2Dock's parameter file for a docking run", cmd_mol_dock_input},
+  {"mol-dock-results", "Molecules",     "F2Dock's pose table and a posed ligand", cmd_mol_dock_results},
 
   // ── Volume arithmetic ──
   {"add",            "Vol Arithmetic",  "add two volumes element-wise",                   cmd_add},
