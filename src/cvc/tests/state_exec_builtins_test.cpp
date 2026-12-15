@@ -81,6 +81,82 @@ TEST_F(BuiltinsTest, LessEqual) {
   EXPECT_TRUE(std::get<bool>(call("<=", {int64_t{3}, int64_t{3}}).v));
 }
 
+// The comparisons go by exact values. As doubles, 2^53 and 2^53 + 1 are one number, and so are
+// INT64_MAX and 2^63.0.
+TEST_F(BuiltinsTest, TwoIntsCompareExactlyPast2To53) {
+  auto is = [&](const char *op, int64_t a, int64_t b) {
+    return std::get<bool>(call(op, {a, b}).v);
+  };
+  const int64_t two53 = 9007199254740992, max = std::numeric_limits<int64_t>::max();
+  EXPECT_TRUE(is("<", two53, two53 + 1));
+  EXPECT_FALSE(is(">", two53, two53 + 1));
+  EXPECT_FALSE(is(">=", two53, two53 + 1));
+  EXPECT_TRUE(is("<=", two53, two53 + 1));
+  EXPECT_TRUE(is(">", two53 + 1, two53));
+  EXPECT_TRUE(is("<", max - 1, max));
+  EXPECT_TRUE(is("<=", two53, two53));
+  EXPECT_TRUE(is(">=", two53, two53));
+  EXPECT_FALSE(is("<", two53, two53));
+}
+
+TEST_F(BuiltinsTest, AnIntAndAFloatCompareExactly) {
+  auto is = [&](const char *op, value_t a, value_t b) {
+    return std::get<bool>(call(op, {std::move(a), std::move(b)}).v);
+  };
+  const int64_t two53 = 9007199254740992;
+  const double two53f = 9007199254740992.0, two63f = 9223372036854775808.0;
+  const double inf = std::numeric_limits<double>::infinity();
+  const int64_t max = std::numeric_limits<int64_t>::max(),
+                min = std::numeric_limits<int64_t>::min();
+  // 2^53 + 1 is above 2^53.0, which equals 2^53.
+  EXPECT_TRUE(is(">", two53 + 1, two53f));
+  EXPECT_FALSE(is("<=", two53 + 1, two53f));
+  EXPECT_TRUE(is("<", two53f, two53 + 1));
+  EXPECT_FALSE(is(">=", two53f, two53 + 1));
+  EXPECT_TRUE(is("<=", two53, two53f));
+  EXPECT_TRUE(is(">=", two53, two53f));
+  EXPECT_FALSE(is("<", two53, two53f));
+  EXPECT_FALSE(is(">", two53f, two53));
+  // Every int64 is below 2^63.0; INT64_MIN equals -2^63.0.
+  EXPECT_TRUE(is("<", max, two63f));
+  EXPECT_TRUE(is(">", two63f, max));
+  EXPECT_TRUE(is("<=", min, -two63f));
+  EXPECT_TRUE(is(">=", min, -two63f));
+  EXPECT_FALSE(is("<", -two63f, min));
+  EXPECT_TRUE(is("<", max, inf));
+  EXPECT_TRUE(is(">", min, -inf));
+  // A fraction decides between an int and a float with the same whole part.
+  EXPECT_TRUE(is("<", int64_t{2}, 2.5));
+  EXPECT_TRUE(is(">", int64_t{3}, 2.5));
+  EXPECT_TRUE(is(">", int64_t{-2}, -2.5));
+  EXPECT_TRUE(is("<", int64_t{-3}, -2.5));
+  EXPECT_TRUE(is("<", 1.5, 2.5));
+}
+
+TEST_F(BuiltinsTest, NaNComparesFalseEveryWay) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (const char *op : {"<", ">", "<=", ">="}) {
+    EXPECT_FALSE(std::get<bool>(call(op, {int64_t{1}, nan}).v)) << op;
+    EXPECT_FALSE(std::get<bool>(call(op, {nan, int64_t{1}}).v)) << op;
+    EXPECT_FALSE(std::get<bool>(call(op, {1.0, nan}).v)) << op;
+    EXPECT_FALSE(std::get<bool>(call(op, {nan, nan}).v)) << op;
+  }
+}
+
+TEST_F(BuiltinsTest, ComparingANonNumberIsATypeError) {
+  for (const char *op : {"<", ">", "<=", ">="}) {
+    for (const auto &[a, b] : {std::pair<value_t, value_t>{std::string("a"), int64_t{1}},
+                               std::pair<value_t, value_t>{2.5, std::string("b")}}) {
+      try {
+        call(op, {a, b});
+        ADD_FAILURE() << op << " did not throw";
+      } catch (const dsl_error &e) {
+        EXPECT_EQ(e.class_name(), "TypeError") << op;
+      }
+    }
+  }
+}
+
 TEST_F(BuiltinsTest, Equality) {
   EXPECT_TRUE(std::get<bool>(call("=", {int64_t{42}, int64_t{42}}).v));
   EXPECT_FALSE(std::get<bool>(call("=", {int64_t{1}, int64_t{2}}).v));

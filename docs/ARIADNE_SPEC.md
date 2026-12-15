@@ -3681,10 +3681,14 @@ keep the built-in.
 
 | Call | Result |
 |---|---|
-| `(< x y)`, `(> x y)`, `(<= x y)`, `(>= x y)` | a bool; `x` and `y` are numbers, an int compared with a float by value |
+| `(< x y)`, `(> x y)`, `(<= x y)`, `(>= x y)` | a bool; `x` and `y` are numbers, compared exactly |
 | `(= x y)`, `(!= x y)` | whether the two are, or are not, the same value |
 
 - Each takes exactly two arguments.
+- `<`, `>`, `<=` and `>=` compare two ints, and an int with a float, exactly, without rounding
+  the int to a float: `(< 9007199254740992 9007199254740993)` and
+  `(< 9007199254740992.0 9007199254740993)` are true. Each is false when either side is NaN.
+  Anything but a number is a TypeError.
 - `=` is true when both have the same type and value. An int and a float are never equal:
   `(= 1 1.0)` is false.
 - Strings, bytes, symbols, booleans and numbers compare by value.

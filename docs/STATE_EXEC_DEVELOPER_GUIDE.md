@@ -156,7 +156,8 @@ form and `if` dropped forms after its else branch, silently; scripts that wrappe
 ### Built-in Functions
 
 **Arithmetic:** `+`, `-`, `*`, `/`, `%`
-**Comparison:** `<`, `>`, `<=`, `>=`, `=`, `!=`
+**Comparison:** `<`, `>`, `<=`, `>=`, `=`, `!=` (`<` and the rest by exact value, an int against a
+float too, and false with NaN)
 **Logic:** `not`, `and`, `or`
 **String:** `str` (convert to string), `str-concat`, `url-encode`, `url-decode`
 **JSON:** `json-parse`, `json-encode` ([below](#json))
