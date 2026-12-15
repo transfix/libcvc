@@ -20,6 +20,7 @@
 #include <cvc/ariadne/principal.h> // (data-open, data-load): a sandboxed caller's principal
 #include <cvc/ariadne/requires.h> // requires:, free_heads (what a document needs from its host)
 #include <cvc/ariadne/sandbox.h>  // (data-open, data-load): what a sandboxed caller may read
+#include <cvc/ariadne/scene_geometry.h> // SH17d-6 a mount's scene parsed in its process
 #include <cvc/ariadne/script_engine.h> // a scripting host's engines: their blocks and lanes
 #include <cvc/ariadne/uri.h>           // register_cvc_uri_handler
 #include <cvc/ariadne/uri_http_cache.h> // clear_http_cache (http_cache.clear)
@@ -2368,9 +2369,20 @@ void AppRuntime::sync_mount_scenes() {
       RealizedMount &rm = it->second;
       rm.scene = m.scene;
       std::vector<std::string> warns;
-      rm.realized = std::make_shared<const Scene>(mount_world_scene(*m.scene, &warns));
+      Scene realized = mount_world_scene(*m.scene, &warns);
+      // SH17d-6 an application that runs in a process of its own has the files its nodes name
+      // parsed there (stamp_scene_process), its scene's and its scenes:' alike.
+      const std::vector<Scene> *scenes = &m.scene->scenes;
+      if (rt_.sandbox_decodes(m.scope)) {
+        stamp_scene_process(realized, m.scope);
+        rm.scenes = m.scene->scenes;
+        for (Scene &s : rm.scenes)
+          stamp_scene_process(s, m.scope);
+        scenes = &rm.scenes;
+      }
+      rm.realized = std::make_shared<const Scene>(std::move(realized));
       if (scene_)
-        rm.drawn = scene_->realize_mount(m.scope, *rm.realized, m.scene->scenes, m.scope, &warns);
+        rm.drawn = scene_->realize_mount(m.scope, *rm.realized, *scenes, m.scope, &warns);
       else
         warns.push_back("ari: this host draws no scene: the scene of " + m.name + " (mounted at '" +
                         m.scope + "') is not drawn");

@@ -19,6 +19,7 @@
 
 #include <cvc/ariadne/uri.h> // ResolvedFile
 #include <cvc/geometry/geometry.h>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -26,10 +27,13 @@
 namespace cvc {
 
 class height_field;
+class image;
 struct model;
+class volume;
 
 namespace ariadne {
 
+struct Scene;
 struct SceneNode;
 struct SceneHeightfield;
 
@@ -101,6 +105,56 @@ cvc::geometry read_scene_mesh_file(cvc::app &ctx, const std::string &path, bool 
 // naming the node, and returns false for a node with no file or one no handler reads.
 bool read_scene_node_model(cvc::app &ctx, const SceneNode &node, cvc::model &model,
                            std::vector<std::string> *warnings);
+
+// SH17d-6 (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6) the files a scene node's keys name, parsed in
+// the sandbox process of the mount whose application declared it, when that application runs in
+// one. The shell resolves and fetches each file as it would to read it (resolve_node_file, with the
+// sandbox's checks), and the process parses it with the same readers. What comes back is checked
+// whole before the shell builds anything from it.
+//
+// What a node asks of its process: the file `key` names (its `source:` file, its `sdf:` mesh or its
+// `material:` texture), decoded `as` a mesh (a model merged, as read_scene_mesh_file reads it), a
+// volume or a picture.
+struct SceneSourceAsk {
+  std::string node;                         // the node's id
+  std::string key;                          // "source", "sdf" or "texture"
+  std::string as;                           // "mesh", "volume" or "picture"
+  std::string uri;                          // as the node wrote it
+  std::string name;                         // the file's name, which picks its reader
+  std::shared_ptr<const std::string> bytes; // the file, as the shell fetched it
+  std::string sandbox;                      // its document's principal; "" for a trusted one
+};
+// What it decoded to: the one it was asked for.
+struct SceneSourceDecoded {
+  std::shared_ptr<const cvc::geometry> mesh;
+  std::shared_ptr<const cvc::volume> volume;
+  std::shared_ptr<const cvc::image> picture;
+};
+// A scope's route: on the caller's thread (it may block); throws std::runtime_error saying why
+// there is no answer (its process stopped, the reader's own error, what was refused of its reply).
+using SceneSourceRoute =
+    std::function<SceneSourceDecoded(cvc::app &app, const SceneSourceAsk &ask)>;
+// The nodes stamped with `scope` (SceneNode::process) have their files parsed through `route`. The
+// Runtime sets one as a mount's process starts, beside the data store's and the image cache's; an
+// empty route forgets it. A node whose scope has no route fails ("its sandbox process is not
+// running"): it is never read here instead. Thread-safe, per app.
+void set_scene_source_route(cvc::app &app, const std::string &scope, SceneSourceRoute route);
+// Every node of `scene` (and each one's children) stamped with `scope` (SceneNode::process): what
+// AppRuntime does to a mount's scene before it is realized, when the mount's application runs in a
+// process of its own.
+void stamp_scene_process(Scene &scene, const std::string &scope);
+
+// The object behind the file `f` that node `n`'s `key` names (`uri` as written, `f` resolved from
+// it and alive while this runs). A node with no process: read here, as the scene readers read it
+// (read_scene_mesh_file; cvc::volume's readers; read_image). Otherwise the file's bytes go to its
+// scope's route; a built-in mesh (sandbox_builtin_mesh: stanford.bunny), which has no file, is made
+// here either way. Throws what the reader throws, or the route's reason.
+cvc::geometry read_scene_source_mesh(cvc::app &app, const SceneNode &n, const std::string &key,
+                                     const std::string &uri, const ResolvedFile &f);
+cvc::volume read_scene_source_volume(cvc::app &app, const SceneNode &n, const std::string &key,
+                                     const std::string &uri, const ResolvedFile &f);
+cvc::image read_scene_source_picture(cvc::app &app, const SceneNode &n, const std::string &key,
+                                     const std::string &uri, const ResolvedFile &f);
 
 // A node's local transform (`transform: { position, rotation, scale }`) as a row-major 4x4:
 // T * Rz * Ry * Rx * S, so a point is scaled along the node's own axes, turned (degrees, about the

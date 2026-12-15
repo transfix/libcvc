@@ -398,6 +398,12 @@ struct SceneNode {
   // state keys name as the mount's own files were checked (sandbox_uri_refusal,
   // sandbox_format_refusal).
   std::shared_ptr<const ScopePrincipal> sandbox;
+  // SH17d-6 (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6) the scope of the sandbox process that decodes
+  // the files its keys name (its `source:` file, its `sdf:` mesh, its `material:` texture): a mount
+  // whose application runs in a process of its own, stamped by AppRuntime as it realizes the
+  // mount's scene (stamp_scene_process). "" reads them here. The shell still fetches them; the
+  // process parses them (set_scene_source_route).
+  std::string process;
 
   bool has_transform = false;
   float position[3] = {0.0f, 0.0f, 0.0f};

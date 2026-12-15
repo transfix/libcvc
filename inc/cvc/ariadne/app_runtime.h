@@ -492,6 +492,9 @@ private:
     std::shared_ptr<const MountScene> scene;
     // Its scene as realized: with its world: block's vehicles (mount_world_scene).
     std::shared_ptr<const Scene> realized;
+    // SH17d-6 its scenes:, stamped with its process (stamp_scene_process), when its application
+    // runs in one; empty otherwise (scene->scenes are realized as they are).
+    std::vector<Scene> scenes;
     bool hold = false;
     bool drawn = false; // the adapter realized it (else no adapter draws it)
     // Not drawn, its world runs here (ARIADNE_WORLDS.md section 14, "Headless first"), as the

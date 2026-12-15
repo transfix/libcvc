@@ -8769,6 +8769,15 @@ processes.max    the most such processes at once (16); past it, a document is re
   - a grant withdrawn while a program runs refuses at its next call, not only in programs started
     after it;
   - Quit ends its spawned children too, with its process.
+- **The files its scene names** (SH17d-6a). The meshes, volumes and textures its `scene:` nodes
+  name (`source: { file }`, an SDF's `mesh:`, `material: { texture }`, its assets' meshes) are
+  parsed in its process. The shell fetches each file as before, sends its bytes, and draws what
+  comes back once it has checked it; what it holds of them counts toward the application's memory.
+  A built-in mesh (`stanford.bunny`) has no file and is made in the shell, as before. None is read
+  in the shell's process instead: one that cannot be parsed there is not drawn, and
+  says why. Two are not read there yet, and say so: a model's animation clips (the node is drawn,
+  and a clip track on it does not play) and a heightfield's DEM `file:` (the node is not drawn).
+  (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6a.)
 - **Moving one out** (SH17f). A document from a file or the network that runs in the shell's
   process (it opened while `own` was off) moves to a process of its own while it runs: from its
   menu's *Move to its own process*, and by itself when `own` is turned on. Its programs move as
