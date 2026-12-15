@@ -37,7 +37,8 @@
 // functions first, and each frame a tick; every host verb is a call to the shell. A reader thread
 // reads the pipe; the main thread feeds what it read to the transport, runs the programs a slice
 // at a time, and sleeps until input arrives or its scheduler's next timer is due. It is not
-// confined yet (SH17e).
+// confined yet (SH17e): SandboxProcess::confined() is false, so the shell badges its application
+// "not isolated".
 //
 // Built with CVC_SANDBOX_TEST_HOOKS (ari-sandbox-test), it also takes the tests' hooks:
 //   --test-crash-at-start          crash before Hello

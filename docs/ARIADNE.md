@@ -8744,7 +8744,8 @@ processes.max    the most such processes at once (16); past it, a document is re
   writes the shell has not yet applied, the application stops, with the reason.
 - **Without sandbox processes.** A libcvc built without protobuf has no `ari-sandbox`
   (`CVC_SANDBOX_PROCESSES`): its shell runs such a document in its own process, under the sandbox
-  above, and the entry's `badge` says *not isolated*.
+  above, and the entry's `badge` says *not isolated*, as it does for a process the OS does not
+  confine (below).
 - **Its programs** (SH17c). Every program the shell starts for the application runs in its
   process: its `init:`, its `on_tick:`, each handler (a widget's, a menu's, a delegated key, pointer
   event or signal, a notification's click), and what those spawn and fork. Its pids come from a
@@ -8782,7 +8783,13 @@ processes.max    the most such processes at once (16); past it, a document is re
   &lt;why&gt;*), and the application runs on in the shell's process. So it does when its new
   process refuses it or does not answer in 5 s. Its programs never run in both processes at once.
   A move the setting began and gave up on is not tried again until `own` goes off and on.
-- In this phase the process is not yet confined by the OS (SH17e).
+- **Not isolated.** An entry whose process the OS does not confine says *not isolated* in its
+  `badge` (after its origin and trust when its slot has `opening:`), after each of its windows'
+  titles and in its application menu, as the badge above is shown. No platform confines the
+  process yet (SH17e), so every entry with a process of its own says so: from its first process,
+  from each one it gets when opened again, and, for one moved out, from its move. `own` stays off
+  by default until then. Once SH17e confines the process on a platform, entries there lose the
+  badge.
 
 **The main view** ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.4, SH6). An application's scene
 is drawn in its scene window, or in the main view as the document's front application: the one

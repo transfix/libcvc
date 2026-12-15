@@ -4753,11 +4753,8 @@ passed to `apply`, so it only warns; `requires:` is the authoritative list. A ca
 
 ## 12. Where libcvc 4.0.16 differs
 
-Each difference is a defect in libcvc, to be fixed in the code, and is listed here until it is
-fixed.
-
-- §4.4: no platform's process for a `mounts:` entry is confined yet, and such an entry shows
-  *not isolated* only where the reader cannot start such processes at all.
+None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
+libcvc to be fixed in the code, until it is fixed.
 
 ## 13. Not yet specified
 
