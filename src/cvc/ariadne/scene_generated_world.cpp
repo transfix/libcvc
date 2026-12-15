@@ -32,6 +32,7 @@
 #include <cvc/ariadne/conference/room_calls.h> // GeneratedWorldRelay: server.regenerate
 #include <cvc/ariadne/conference/room_scene.h> // GeneratedWorldRelay: room_world_on
 #include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_caps.h>
 #include <cvc/ariadne/scene_generated_world.h>
 #include <cvc/ariadne/uri.h>
 #include <cvc/core/app.h>
@@ -215,6 +216,10 @@ GeneratedWorldKeys generated_world_keys(cvc::app &app, const SceneNode &n,
                                         const std::string &bind_prefix,
                                         const world::generated_world_params &b, int color) {
   GeneratedWorldKeys k;
+  k.max_trees = scene_cap(n, "trees", k.max_trees);
+  k.max_rocks = scene_cap(n, "rocks", k.max_rocks);
+  k.max_buildings = scene_cap(n, "buildings", k.max_buildings);
+  k.max_tree_gen = scene_cap(n, "tree_gen", k.max_tree_gen);
   auto key = [&](const char *leaf) { return resolve_bind(bind_prefix, node_key(n, leaf)); };
   auto seed_key = [&](const char *leaf, double def) {
     const std::string path = key(leaf);
@@ -297,10 +302,12 @@ world::generated_world_params read_generated_world_params(cvc::app &app,
   world::generated_world_params p = b;
   p.seed = read_seed(app, k.seed, b.seed);
   p.half_m = read_or<double>(app, k.half, b.half_m);
-  p.trees = static_cast<int>(read_or<double>(app, k.trees, b.trees));
-  p.rocks = static_cast<int>(read_or<double>(app, k.rocks, b.rocks));
-  p.buildings = static_cast<int>(read_or<double>(app, k.buildings, b.buildings));
-  p.tree_gen = static_cast<int>(read_or<double>(app, k.tree_gen, b.tree_gen));
+  p.trees = static_cast<int>(std::min(read_or<double>(app, k.trees, b.trees), k.max_trees));
+  p.rocks = static_cast<int>(std::min(read_or<double>(app, k.rocks, b.rocks), k.max_rocks));
+  p.buildings =
+      static_cast<int>(std::min(read_or<double>(app, k.buildings, b.buildings), k.max_buildings));
+  p.tree_gen =
+      static_cast<int>(std::min(read_or<double>(app, k.tree_gen, b.tree_gen), k.max_tree_gen));
   p.amp_m = read_or<double>(app, k.amp, b.amp_m);
   p.water_level_m = read_or<double>(app, k.water_level, b.water_level_m);
   p.preset = static_cast<int>(read_or<double>(app, k.preset, b.preset));

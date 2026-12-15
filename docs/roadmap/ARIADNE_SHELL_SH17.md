@@ -669,7 +669,8 @@ process stops.
 - **Procedural nodes.** Nodes whose parameters make the shell compute (L-systems, swarms, water,
   weather, vehicles, physics bodies) get caps on those parameters for an out-of-process mount, in
   SH17d. Examples: an L-system's iterations, a swarm's count, a body count. Past a cap, the node is
-  refused by name, not built.
+  refused by name, not built. (As built in SH17d-6b, 5.5: the caps' table is `scene_caps.h`, and a
+  live key a program writes later is read at its cap.)
 - **Heavy parts.** Meshes, textures, volumes, decoded datasets, pictures, rasters and video frames
   are decoded in the sandbox process (4.6), then cross as typed buffers.
 - **The world clock and physics** (SH3) stay in the shell, fed by the scene's state and the
@@ -2219,9 +2220,54 @@ call that asks the node's process when it has one.
     texture, a volume node and an SDF's mesh are drawn from what the route sent, each asked with its
     file's bytes by node and key, nothing of them read here; a built-in bunny is made here and not
     asked for; a node whose process has no route is not drawn and says why.
-- **Left for later** (SH17d-6b): mesh_lab's PDB surface and source mesh, procedural nodes'
-  parameter caps, a model's clips and a DEM's file. An application SH17f moved out still has no
-  route, so its scene's files are read here, as its data's are.
+- **Left for later**: mesh_lab's PDB surface and source mesh (SH17d-6c), a model's clips and a
+  DEM's file (SH17d-6d). Procedural nodes' parameter caps are SH17d-6b's. An application SH17f
+  moved out still has no route, so its scene's files are read here, as its data's are.
+
+**SH17d-6b: procedural nodes' parameter caps.** 4.4's procedural nodes: the shell computes what
+their parameters ask for, so for an application in a process of its own each such parameter has a
+cap. Past one, as the document wrote it, the node is refused by name and not built; a live key a
+program writes later is read at its cap.
+
+- **The caps** (`scene_caps.h`, `scene_param_caps`). Each is well above what the shipped examples
+  ask (80 trees of 4 levels and 3 branches, a 500-tree world, 800 agents on a 120 grid, an SDF of
+  96 a side, 34 bodies in one scene) and well below what would hold the shell's frames:
+
+  | Node type | Parameter | Cap |
+  |---|---|---|
+  | `forest_trees` | `count`, `levels`, `branches` | 500 trees, 5, 4 (its mesh grows as count x (branches + 0.4)^levels) |
+  | `cloud_sky` | `variants`, `layers` | 8, 32 |
+  | `nav_swarm` | `agents` (or its `vehicles:` list's length), `grid` | 5000, 256 a side; a `private` belief at most 16 M cells (agents x grid x grid) |
+  | `generated_world` | `trees`, `rocks`, `buildings`, `tree_gen` (after its preset) | 5000, 2000, 1000, 7 |
+  | `entity_layer` | `promote`, `threshold` | 256, 256 |
+  | `ribbon` | `capacity`, `source: { depth }` | 1,000,000 points, 64 |
+  | any node | an SDF's `dim` | 256 a side |
+  | a scene | nodes with a `body:` | 1024 |
+
+  The types whose work no parameter grows past their realizers' own clamps (`water`'s cells and
+  spray, `weather`'s rain, `swarm_layer`'s segments, `draped_link`'s stations, `wave_sea`,
+  `vehicle_preview`) have none here.
+- **As written.** `refuse_scene_past_caps`, in `AppRuntime::sync_mount_scenes` right after the
+  scene is stamped with its process (SH17d-6a), removes each node past a cap, with its children,
+  and warns *ari: scene node 'forest' (forest_trees): its count 100000 is past its cap of 500
+  trees for an application in a process of its own; it is not built*. Past 1024 nodes with a
+  body, each one more goes the same way. A value that is not a number (a bound one) is left to
+  its realizer, which reads it at its cap.
+- **Live keys.** `scene_cap(n, prop, otherwise)`, the lesser of the cap and the realizer's own:
+  `forest_trees`' `forest.count`, `.levels` and `.branches`; `nav_swarm`'s agents key, and its
+  private belief's cells (`swarm_spec::max_agents`, `max_private_cells`); `generated_world`'s
+  `world.trees`, `.rocks`, `.buildings` and `.tree_gen` (`GeneratedWorldKeys`). A node in the
+  shell's process has no caps here: its realizers' own clamps apply, as before.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: each cap refuses by name past it and not at it, as written
+    (a nav_swarm's grid as written, not as clamped; a generated world's preset within them; a
+    ribbon's `source.depth`; an SDF's `dim` only with an SDF), and a private belief by its cells;
+    nothing is capped in the shell's process; a scene loses the nodes past a cap with their
+    children and keeps the rest, and past 1024 bodies each one more; a generated world's live
+    keys are read at their caps;
+  - in `ariadne_sandbox_process_test`: a mounted scene's forest of 100000 trees is refused by name
+    and never reaches the adapter when its application runs in a process of its own, and is
+    built in the shell's process.
 
 ### 5.6 As built in SH17f
 
