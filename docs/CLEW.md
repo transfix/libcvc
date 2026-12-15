@@ -63,9 +63,10 @@ clew document, because a line that starts with `(` reads the same either way.
 4. **A block** is the lines under a line, indented deeper, all at one column. Blank lines and
    comment lines don't count. A tab in indentation is an error, and so is a line that is indented
    deeper with no line to belong to, or that dedents to a column no open block uses.
-5. **Assignment is the one infix.** When a line's second item is `<-`, the line is
-   `(<- first REST)`, where `REST` is the rest of the line and its block, read as a line of its
-   own. Inside parentheses there is no infix: `(x <- y)` is a list of three symbols.
+5. **Assignment is the one infix.** When a line's second item is `<-` or `<<-`, the line is
+   `(<- first REST)` or `(<<- first REST)`, where `REST` is the rest of the line and its block,
+   read as a line of its own. Inside parentheses there is no infix: `(x <- y)` is a list of three
+   symbols.
 6. **`\` groups.** A line holding only `\` is a list of its block's lines, with no head. It is
    for a list of lists written one per line, such as a long `let` binding list.
 
@@ -165,14 +166,14 @@ global of the same name keeps its value. To change a variable of an enclosing sc
 ```clew
 calls <- 0
 defun bump ()
-  <<- calls (+ calls 1)
+  calls <<- + calls 1
 ```
 
 `<<-` assigns in the nearest scope around the current one that binds the name. When no scope
 does, it is a `NameError`. At the top level of a program, a global is not around the current
 scope, so use `<-` there.
 
-Only `<-` is infix (rule 5), so a `<<-` line is written as a call is, with `<<-` first.
+`<<-` is infix as `<-` is (rule 5): `calls <<- + calls 1` reads as `(<<- calls (+ calls 1))`.
 
 `for` binds its variable in the scope it runs in, so the variable is still bound after the loop,
 holding the last element.
