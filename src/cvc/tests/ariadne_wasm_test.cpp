@@ -1858,6 +1858,8 @@ const char kStateGuest[] = R"WAT(
   (data (i32.const 72) "count")
   (data (i32.const 80) "state-incr")
   (data (i32.const 96) "\81\65count")
+  (data (i32.const 112) "state-set-typed")
+  (data (i32.const 128) "\82\61n\6299")
   ;; (bump): (state-set "n" 41), then (state-incr "n").
   (func (export "bump") (param i32 i32) (result i64)
     (drop (call $ok (call $set (i32.const 16) (i32.const 1) (i32.const 24) (i32.const 2))))
@@ -1891,6 +1893,9 @@ const char kStateGuest[] = R"WAT(
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br_if $l (i32.lt_u (local.get $i) (i32.const 500))))
     (i64.const 0))
+  ;; (set-typed): (state-set-typed "n" "99") through call.
+  (func (export "set-typed") (param i32 i32) (result i64)
+    (call $ok (call $call (i32.const 112) (i32.const 15) (i32.const 128) (i32.const 6))))
 )
 )WAT";
 
@@ -1899,7 +1904,7 @@ std::string state_doc(const std::string &extra = std::string()) {
          "wasm:\n"
          "  module: state.wat\n"
          "  export: [bump, get-n, cas-flag, swap-flag, kids, is-gone, del, count-fast, "
-         "count-slow]\n" +
+         "count-slow, set-typed]\n" +
          extra + "root:\n  - text: hi\n";
 }
 
@@ -1960,6 +1965,33 @@ TEST_F(WasmStateTest, ImportsNarrowTheStateImports) {
     EXPECT_NE(val(app, k).find("PermissionError"), std::string::npos) << k << ": " << val(app, k);
   EXPECT_EQ(val(app, "ui.wa.n"), "7");
   EXPECT_EQ(val(app, "ui.wa.flag"), "");
+}
+
+// state-set-typed writes a node's value, so it is state.write's: under imports: [state.read] a
+// guest's call to it is a PermissionError and the node keeps its value; with state.write it
+// writes.
+TEST_F(WasmStateTest, StateSetTypedIsAStateWriter) {
+  REQUIRE_YAML();
+  cvc::app app;
+  AppRuntime narrow(app, "ui.wa");
+  narrow.use_script_engine(engine);
+  ASSERT_NO_THROW(
+      narrow.load(write("narrow.ari", state_doc("  imports: [state.read]\n")).string()));
+  cvc::state::instance(app)("ui.wa.n").value(std::string("7"));
+  EXPECT_EQ(run(narrow, "(state-set \"m\" (try (set-typed) "
+                        "(catch (WasmError e) (get-attr e \"message\"))))"),
+            "");
+  EXPECT_NE(val(app, "ui.wa.m").find("PermissionError"), std::string::npos) << val(app, "ui.wa.m");
+  EXPECT_EQ(val(app, "ui.wa.n"), "7") << "refused before it wrote";
+
+  AppRuntime wide(app, "ui.wb");
+  wide.use_script_engine(engine);
+  ASSERT_NO_THROW(
+      wide.load(write("wide.ari", state_doc("  imports: [state.read, state.write]\n")).string()));
+  cvc::state::instance(app)("ui.wb.n").value(7);
+  EXPECT_EQ(run(wide, "(assert (= (set-typed) \"99\") \"the text stored\")"), "");
+  EXPECT_EQ(val(app, "ui.wb.n"), "99");
+  EXPECT_EQ(cvc::state::instance(app)("ui.wb.n").valueTypeName(), "int") << "its type kept";
 }
 
 // A state import is a step, made in the guest's slice; a call ends the slice for the activation's
