@@ -516,10 +516,20 @@ def test_the_gil_is_released():
         for _ in range(3):
             pycvc.build_view(app, grl, style="cartoon", subdivisions=16)
         during = ticks[0] - before
+        # The long calls the headers declare, whose maps sit above the %include: SWIG applies only
+        # a map it has in hand when it parses the declaration, so one written below the headers
+        # never reaches the call and it keeps the GIL.
+        before = ticks[0]
+        for _ in range(3):
+            pycvc.torsions(grl)
+            pycvc.build_group_tree(grl)
+            pycvc.find_bonds(grl)
+        during_headers = ticks[0] - before
     finally:
         stop.set()
         t.join()
     assert during > 0
+    assert during_headers > 0
 
 
 def test_the_jobs():
