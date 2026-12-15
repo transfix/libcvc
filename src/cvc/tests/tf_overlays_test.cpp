@@ -12,6 +12,7 @@
 // request bits, components_at, compute_overlays on small synthetic volumes, and the
 // publish / read round trip through a cvc::app's state.
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -208,6 +209,87 @@ TEST(TfOverlaysCodec, RequestBitsCsv) {
   EXPECT_EQ(overlay_bits_to_csv(overlay_contour_tree), "contour_tree");
   for (unsigned b = 0; b <= overlay_all; ++b)
     EXPECT_EQ(overlay_bits_from_csv(overlay_bits_to_csv(b)), b);
+}
+
+// --- fit_opacity ----------------------------------------------------------------------------
+
+// A CT's shape (vh4's, in 20 bins): most voxels are background at the bottom, then soft tissue,
+// then a thin tail of bone.
+std::vector<double> ct_histogram() {
+  return {7191, 256, 299, 180, 640, 1225, 115, 46, 24, 15, 6, 2, 0, 0, 0, 0, 0, 0, 0, 0};
+}
+
+TEST(TfFitOpacity, ABackgroundAtTheBottomIsClearAndTheRestRampsUpCubed) {
+  const model base = model::default_model();
+  const model fit = fit_opacity(base, ct_histogram());
+  // Only the background's bin holds 5% of its count: clear up to its edge, then the ramp.
+  ASSERT_EQ(fit.alpha.size(), 3u);
+  EXPECT_DOUBLE_EQ(fit.alpha[0].at, 0.0);
+  EXPECT_FLOAT_EQ(fit.alpha[0].a, 0.f);
+  EXPECT_DOUBLE_EQ(fit.alpha[1].at, 1.0 / 20.0);
+  EXPECT_FLOAT_EQ(fit.alpha[1].a, 0.f);
+  EXPECT_DOUBLE_EQ(fit.alpha[2].at, 1.0);
+  EXPECT_FLOAT_EQ(fit.alpha[2].a, 1.f);
+  EXPECT_TRUE(fit.opacity_cubed);
+  EXPECT_FLOAT_EQ(fit.alpha_at(0.02), 0.f); // background
+  EXPECT_LT(fit.alpha_at(0.275), 0.02f);    // soft tissue: faint
+  EXPECT_GT(fit.alpha_at(0.55), 0.1f);      // bone: dense
+  EXPECT_FLOAT_EQ(fit.alpha_at(1.0), 1.f);
+  // The colours, isocontours and domain are the model's.
+  ASSERT_EQ(fit.color.size(), base.color.size());
+  for (std::size_t i = 0; i < base.color.size(); ++i) {
+    EXPECT_DOUBLE_EQ(fit.color[i].at, base.color[i].at);
+    EXPECT_FLOAT_EQ(fit.color[i].r, base.color[i].r);
+  }
+  EXPECT_EQ(fit.domain.automatic, base.domain.automatic);
+}
+
+TEST(TfFitOpacity, TheBackgroundRunTakesNeighboursAndBridgesOneEmptyBin) {
+  // A background spread over bins 1..3 with an empty bin (integer data binned finer than its
+  // step) inside it, the share 5% of 1000: the run ends after bin 5, not at the gap.
+  std::vector<double> h(16, 0.0);
+  h[0] = 30;   // below the peak: background too
+  h[1] = 1000; // the peak
+  h[2] = 300;
+  h[3] = 0; // a gap
+  h[4] = 120;
+  h[5] = 60;
+  h[6] = 10; // under the share,
+  h[7] = 5;  // twice: the run ended at bin 5
+  h[10] = 40;
+  const model fit = fit_opacity(model::preset("grayscale"), h);
+  ASSERT_EQ(fit.alpha.size(), 3u);
+  EXPECT_DOUBLE_EQ(fit.alpha[1].at, 6.0 / 16.0);
+  EXPECT_FLOAT_EQ(fit.alpha_at(0.0), 0.f);
+  EXPECT_FLOAT_EQ(fit.alpha_at(6.0 / 16.0), 0.f);
+  EXPECT_GT(fit.alpha_at(0.9), 0.f);
+  // A larger share ends the run at the first bin under it.
+  const model tight = fit_opacity(model::preset("grayscale"), h, 0.5);
+  EXPECT_DOUBLE_EQ(tight.alpha[1].at, 2.0 / 16.0);
+}
+
+TEST(TfFitOpacity, ABackgroundAtTheTopRampsDownToItsEdge) {
+  std::vector<double> h = ct_histogram();
+  std::reverse(h.begin(), h.end()); // bright background, dense dark material
+  const model fit = fit_opacity(model::default_model(), h);
+  ASSERT_EQ(fit.alpha.size(), 3u);
+  EXPECT_FLOAT_EQ(fit.alpha[0].a, 1.f);
+  EXPECT_DOUBLE_EQ(fit.alpha[1].at, 19.0 / 20.0);
+  EXPECT_FLOAT_EQ(fit.alpha[1].a, 0.f);
+  EXPECT_FLOAT_EQ(fit.alpha_at(0.99), 0.f);
+  EXPECT_TRUE(fit.opacity_cubed);
+}
+
+TEST(TfFitOpacity, NoBackgroundLeavesTheModelAsItIs) {
+  const model base = model::default_model();
+  const std::string as_is = to_string(base);
+  EXPECT_EQ(to_string(fit_opacity(base, {})), as_is);              // no histogram
+  EXPECT_EQ(to_string(fit_opacity(base, {1, 2, 3})), as_is);       // too few bins
+  EXPECT_EQ(to_string(fit_opacity(base, {0, 0, 0, 0, 0})), as_is); // no counts
+  // The commonest value in the middle half: nothing to call background.
+  EXPECT_EQ(to_string(fit_opacity(base, {1, 2, 3, 9, 8, 3, 2, 1})), as_is);
+  // Every bin up to the end holds the share: no ramp is left.
+  EXPECT_EQ(to_string(fit_opacity(base, {9, 9, 9, 9, 9, 9, 9, 9})), as_is);
 }
 
 // --- components_at ------------------------------------------------------------------------

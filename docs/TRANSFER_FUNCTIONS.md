@@ -314,6 +314,50 @@ renderer draws them over, so the first unrelated edit changes nothing:
 A volren node's `isosurfaces:` become isocontours (their colours and opacities as overrides, their
 shininess kept).
 
+A model's opacity is per voxel in every renderer: volren adds each cell a ray crosses, volslice
+each slice, and VTK's GPU mapper corrects it to a scalar opacity unit distance of one voxel, the
+mean of its sides (`VolumeNode::setOpacityPerVoxel`, the node's `opacity_per_voxel` key, which
+every binding of a model to a VTK volume turns on). Before 4.0.18 VTK's unit was the voxel's
+diagonal / 100, which compounded every opacity some 58 times per voxel, so a faint material drew as
+an opaque body under VTK alone. A VolumeNode a program fills with tables of its own keeps that
+legacy unit unless it turns the key on (the sea's and the clouds' tables were tuned under it).
+
+Two more keys say what the node's binding does with the model rather than what the model is.
+`volume_render`, `volume_grid` and `volume_slice` read them (`apply_transfer_function_options`,
+[`volume_slice_nodes.h`](../inc/cvc/gl/ariadne/volume_slice_nodes.h)):
+
+```yaml
+transfer_function: { preset: default, fit_opacity: true }   # the main view's volume
+transfer_function: { follow: render }                       # a second graphic of it
+```
+
+- **`fit_opacity: true`** fits the seed's opacity to each volume's histogram while nobody has
+  edited the model (`cvc::tf::fit_opacity`, [`overlays.h`](../inc/cvc/tf/overlays.h)). The
+  most populated bin, at either end of the axis, is the background: it stays clear, with the bins
+  beside it holding at least 5% of its count; from its edge to the far end the opacity ramps to 1,
+  cubed (`opacity_cubed`), so the commonest material past the background is faint and the densest
+  solid. A CT's air is clear, its soft tissue a faint shell, its bone solid (in VTK and volslice;
+  volren's quad keeps a pixel of its image only past half coverage, so faint tissue there is
+  dropped or drawn solid), where a preset's fixed opacity (the `default` preset's 0.75 at a quarter of the range) fills
+  the volume's box. When a histogram arrives and the key still holds the seed, or the fit an
+  earlier histogram gave, the fit replaces it; a new volume is fitted again. An edit (an editor,
+  a script, a restored session) ends it for that key. A renderer swapped under the node keeps the
+  fit; a document that seeds the key afresh starts it again. It needs an `auto` domain (the
+  histogram is over the data range); with no background to find (the commonest value in the
+  middle half of the range) the seed stays as it is.
+- **`follow: <id>`** draws the model of the node `<id>` beside it (its sibling: for a top-level
+  node, another top-level node) instead of a model of its own: two graphics of one volume, such as
+  arirov's main view and its volume grid, through one transfer function, which every editor bound
+  to it edits (each editor re-reads the model every frame, so each shows the others' edits). The
+  follower's binding (`tf_binding_options::publish` false) lowers the model onto its renderer
+  over its own volume's range and writes nothing beside the model: no seed, no range, no
+  histogram, no status; `<id>`'s binding does those once. The node's own `transfer_function` key
+  goes unused, and so do any model keys given with `follow:`. `volume_render` and `volume_grid`
+  take it; a `volume_slice` shares a plane's model through `volume_of:` instead, and `follow:` on
+  one warns. A `volume_grid` that follows gives its component the `tf_window` arg, the id of the
+  window editing the followed model, so its Transfer function tab opens that window rather than
+  embedding an editor on its unused key.
+
 ### What a binding does
 
 Every volume-type node and every `fe_lab` gets a `tf_binding`

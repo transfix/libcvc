@@ -358,6 +358,10 @@ struct MockBackend : Backend {
   // outlive the call), and a programmable edit. The default {drawn:false} makes the core compose
   // the editor from the leaves above.
   TfEdit tf_ret{};
+  // Per editor instance (the key the core passes, "<model path>#<id>"): an edit to return in place
+  // of tf_ret, and the model each instance was last handed.
+  std::map<std::string, TfEdit> tf_ret_by_key;
+  std::map<std::string, cvc::tf::model> tf_models;
   int tf_calls = 0;
   std::string last_tf_key;
   TfEditorInput last_tf_in;
@@ -372,7 +376,9 @@ struct MockBackend : Backend {
     last_tf_model = in.model ? *in.model : cvc::tf::model();
     last_tf_overlays = in.overlays ? *in.overlays : cvc::tf::overlays();
     rec(std::string("tf_editor:") + l + "@" + last_tf_key);
-    return tf_ret;
+    tf_models[last_tf_key] = last_tf_model;
+    const auto it = tf_ret_by_key.find(last_tf_key);
+    return it != tf_ret_by_key.end() ? it->second : tf_ret;
   }
 };
 
@@ -10355,6 +10361,66 @@ TEST(AriadneTfEditor, BackendCommitWritesTheNormalizedModelAndFiresOn) {
   rt.drain();
   EXPECT_EQ(fired, 1);
   EXPECT_EQ(cvc::tf::to_string(mb.last_tf_model), cvc::tf::to_string(expect)); // what it draws
+}
+
+// Two editors on one model -- a document's Transfer function window and an editor in a tool's tab,
+// say: an edit committed through either is the model, and the other draws it on the next frame,
+// in either direction; a write from anywhere else (a script, a peer, a binding's fit) reaches both.
+TEST(AriadneTfEditor, TwoEditorsOnOneModelEachDrawTheOthersEdits) {
+  cvc::app app;
+  Runtime rt(app, "ui");
+  MockBackend mb;
+  rt.set_backend(&mb);
+  mb.tf_ret.drawn = true;
+  Widget a = tf_editor("A", "tf");
+  a.id = "tf_a";
+  Widget b = tf_editor("B", "tf");
+  b.id = "tf_b";
+  rt.set_root(group({a, b}));
+  rt.render(); // the first seeds the key; the second shows that seed
+  rt.drain();
+  const std::string ka = "ui.tf#tf_a", kb = "ui.tf#tf_b";
+  ASSERT_EQ(mb.tf_models.count(ka), 1u);
+  ASSERT_EQ(mb.tf_models.count(kb), 1u);
+  const std::string seeded = tf_val(app, "ui.tf");
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[ka]), seeded);
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[kb]), seeded);
+
+  const auto commit = [&](const std::string &key, const cvc::tf::model &m) {
+    TfEdit e;
+    e.drawn = e.changed = e.committed = true;
+    e.model = m;
+    mb.tf_ret_by_key[key] = e;
+    rt.render(); // the edit lands
+    rt.drain();
+    mb.tf_ret_by_key.clear();
+    rt.render(); // both editors draw what the key holds now
+    rt.drain();
+  };
+
+  // A drags: the model is A's edit, and B draws it.
+  const cvc::tf::model first = tf_sample();
+  commit(ka, first);
+  EXPECT_EQ(tf_val(app, "ui.tf"), cvc::tf::to_string(first));
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[kb]), cvc::tf::to_string(first));
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[ka]), cvc::tf::to_string(first));
+
+  // B drags it on: A follows.
+  cvc::tf::model second = first;
+  second.alpha = {{0.0, 0.f}, {0.4, 0.9f}, {1.0, 0.2f}};
+  second.normalize();
+  commit(kb, second);
+  EXPECT_EQ(tf_val(app, "ui.tf"), cvc::tf::to_string(second));
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[ka]), cvc::tf::to_string(second));
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[kb]), cvc::tf::to_string(second));
+
+  // Someone else writes the key: both draw it.
+  const std::string grey = cvc::tf::to_string(cvc::tf::model::preset("grayscale"));
+  tf_set(app, "ui.tf", grey);
+  rt.render();
+  rt.drain();
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[ka]), grey);
+  EXPECT_EQ(cvc::tf::to_string(mb.tf_models[kb]), grey);
 }
 
 TEST(AriadneTfEditor, UncommittedEditDoesNotWrite) {
