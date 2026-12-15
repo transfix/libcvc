@@ -124,6 +124,14 @@ std::string mujoco_robot::version() {
 #endif
 }
 
+std::uint64_t mujoco_robot::models_compiled() {
+#ifdef CVC_WITH_MUJOCO
+  return detail::mujoco_models_compiled();
+#else
+  return 0;
+#endif
+}
+
 mujoco_robot::mujoco_robot(const mujoco_robot_options &o) {
 #ifdef CVC_WITH_MUJOCO
   validate(o);

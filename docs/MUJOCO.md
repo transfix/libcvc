@@ -61,6 +61,15 @@ go2.step(1000);
 cvc::physics::mujoco_books b = go2.books(); // the work each force did, and MuJoCo's dE
 ```
 
+**Compiling.** A robot's model is its MJCF parsed (the meshes it names loaded, collision hulls
+built), its floor given the ground, and compiled: most of what building one costs (about 300 ms
+for the G1). The last four compiled models are kept, by what they were built from (the MJCF's
+path and its own text, the terrain or the floor's height, `timestep` and `energy`), and a robot
+built again from the same copies one with `mj_copyModel` (the same numbers: it steps to the bit
+as a fresh compile). The files the MJCF includes and the meshes it names are taken to stay as
+they were while the process runs; an MJCF rewritten under its name is compiled again.
+`mujoco_robot::models_compiled()` counts the models the process has compiled.
+
 **Terrain.** `terrain` replaces the model's `floor` geom with a MuJoCo hfield. The floor's
 contact and visual parameters carry over. Checked against MuJoCo 4.0.0:
 
