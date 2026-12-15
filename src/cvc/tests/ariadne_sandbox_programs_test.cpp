@@ -719,10 +719,17 @@ root:
       - text: slow
 )");
   cvc::state::instance(s.app)("ui.shell.apps.boxed.uri").value(p.generic_string());
+  // Its window, whatever its badge adds to the title ("not isolated" until SH17e, 4.7).
+  const auto shown = [&] {
+    for (const std::string &t : s.be.windows)
+      if (t.starts_with("Slow window"))
+        return true;
+    return false;
+  };
   bool held = false;
   ASSERT_TRUE(s.pump_until([&] {
     if (s.process() && s.status() == "starting" && !val(s.app, s.sub + ".ran").size()) {
-      held = held || !s.be.windows.count("Slow window");
+      held = held || !shown();
       s.be.windows.clear();
     }
     return val(s.app, s.sub + ".ran") == "1" && s.status() == "open";
@@ -730,7 +737,7 @@ root:
       << ": " << s.error();
   EXPECT_TRUE(held) << "its window waited while its init: ran";
   s.be.windows.clear();
-  ASSERT_TRUE(s.pump_until([&] { return s.be.windows.count("Slow window") != 0; }));
+  ASSERT_TRUE(s.pump_until(shown));
 }
 
 // 4.3: where its program cannot park (a generator's body), a host verb says it needs the shell.

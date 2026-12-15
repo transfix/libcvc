@@ -35,10 +35,10 @@ windows:
   - include: volume_grid
     args: { node: grid, id: vg, title: Volume grid, view_size: 230 }
     pos: [8, 8]
-    size: [944, 470]
+    size: [600, 690]
   - window: Bones
     id: bones
-    pos: [8, 486]
+    pos: [616, 8]
     size: [340, 226]
     children:
       - type: viewport

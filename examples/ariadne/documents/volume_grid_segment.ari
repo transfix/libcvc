@@ -61,11 +61,11 @@ windows:
   - include: volume_grid
     args: { node: grid, id: vg, title: Volume grid, view_size: 300 }
     pos: [8, 8]
-    size: [1010, 600]
+    size: [720, 720]
   # The classes' surfaces alone: a view showing the grid's surfaces group (its `surfaces` tag).
   - window: Bones
     id: bones
-    pos: [1026, 8]
+    pos: [736, 8]
     size: [330, 360]
     children:
       - type: viewport

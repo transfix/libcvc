@@ -1495,7 +1495,9 @@ TEST(RoomRelayLoopbackTest, ServerDocumentPublishesItsNamespaceOnly) {
   const long ticks = tree_number(A.app, "echo.ticks");
   ASSERT_TRUE(run_room(r, cs, 3.0, {}, [&] { return tree_number(A.app, "echo.ticks") > ticks; }))
       << "echo.ticks stopped reaching A live";
-  EXPECT_EQ(tree_value(W.app, "echo.status"), "up");
+  // W and B are waited for on their own: their links are not A's.
+  EXPECT_TRUE(run_room(r, cs, 3.0, {}, [&] { return tree_value(W.app, "echo.status") == "up"; }))
+      << "W has echo.status as \"" << tree_value(W.app, "echo.status") << "\"";
   {
     std::lock_guard<std::mutex> lk(seen_a.mu);
     EXPECT_GE(seen_a.revs, 10) << "echo.board.rev moved every step";
@@ -1503,8 +1505,9 @@ TEST(RoomRelayLoopbackTest, ServerDocumentPublishesItsNamespaceOnly) {
     EXPECT_GT(seen_a.last_tick, 0) << "the document saw the world clock";
     EXPECT_EQ(seen_a.ticks_back, 0) << "the world clock went backwards";
   }
+  EXPECT_TRUE(run_room(r, cs, 3.0, {}, [&] { return B.shard->total_remote_filtered_out() > 0u; }))
+      << "B was sent echo all the same";
   EXPECT_EQ(B.app.root().findDescendant("echo"), nullptr) << "B never subscribed";
-  EXPECT_GT(B.shard->total_remote_filtered_out(), 0u) << "B was sent echo all the same";
 
   // W writes echo from its own replica: bound writes refuse it, as any path outside W's own.
   const std::uint64_t refused = r.inbound_rejected();

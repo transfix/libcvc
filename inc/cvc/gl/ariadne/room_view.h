@@ -35,6 +35,11 @@
 //     the marker between the two, and avatar_marker_matrix lays it with its top where the floating
 //     box's top is, a head just out. The local avatar's motion is its prediction's
 //     (holon::motion), a peer's what the relay publishes (room_avatar.h: read_avatar_motion).
+//   * A humanoid whose archetype names a skin (avatar_archetype::skin) is drawn as that character
+//     rather than its robot's boxes, where this host has the file (find_avatar_skin): one mesh
+//     carried by the robot's bodies on the same joints (humanoid_skin.h: pose_humanoid_skin),
+//     coloured by the skin's texture, else its look's body colour. A skin this host has not, or one
+//     that will not load or pose, is the boxes, with a warning (once).
 //   * Third-person controls: intent_from_keys turns held WASD / arrow keys into forward / back /
 //     strafe relative to the avatar's FACING; the host turns the avatar by a click on the scene
 //     (pick_ground -> face that point). self_position is where the host keeps the orbit centre.
@@ -66,6 +71,7 @@
 #include <cvc/ariadne/avatar_sim.h>             // avatar_intent
 #include <cvc/ariadne/conference/room_avatar.h> // avatar_catalog, avatar_look
 #include <cvc/ariadne/humanoid_pose.h>          // humanoid_pose: a humanoid's skeleton
+#include <cvc/ariadne/humanoid_skin.h>          // humanoid_skin: a character over it
 #include <cvc/ariadne/section.h>                // section_stamp
 #include <cvc/gl/ariadne/entity_view.h>         // the entities at scale
 #include <cvc/lod/select.h>                     // quality_preset
@@ -78,6 +84,7 @@
 
 namespace cvc {
 class app;
+class image;
 namespace ariadne {
 class entity_playout;
 class holon;
@@ -232,6 +239,9 @@ public:
   static std::string bone_node_id(const std::string &pid, std::size_t i) {
     return avatar_node_id(pid) + "_bone" + std::to_string(i);
   }
+  // The skin file PID is drawn with (its archetype's, as found here), or "" while it is not.
+  std::string avatar_skin(const std::string &pid) const;
+  static std::string skin_node_id(const std::string &pid) { return avatar_node_id(pid) + "_skin"; }
 
   // The SceneGraph node ids room_view uses, for hosts and tests.
   static std::string object_node_id(const std::string &id) { return "room_" + id; }
@@ -257,6 +267,19 @@ private:
   void build_skeleton(const std::string &pid, const std::string &skeleton,
                       const cvc::ariadne::conference::avatar_look &look);
   void remove_skeleton(const std::string &pid);
+  // humanoid@1: the skin PID's archetype names, found here and loaded once for every pid that
+  // wears it (null: none, or one this host has not or that would not load; the boxes); and PID's
+  // skin mesh, drawn on POSE at FEET (false, and none, when it will not pose there).
+  struct loaded_skin {
+    std::string path; // "" none here
+    std::shared_ptr<const cvc::ariadne::humanoid_skin> skin;
+    std::shared_ptr<const cvc::image> texture; // null: the look's body colour
+  };
+  const loaded_skin *skin_of(cvc::ariadne::holon &h, const std::string &pid);
+  bool draw_skin(const std::string &pid, const loaded_skin &skin,
+                 const cvc::ariadne::humanoid_pose &pose, const cvc::physics::vec3 &feet,
+                 const cvc::ariadne::conference::avatar_look &look);
+  void remove_skin(const std::string &pid);
   void sync_names();
   void select_lod();
 
@@ -286,6 +309,16 @@ private:
   // pid -> the skeleton it is drawn as, and its boxes' pose matrices as shown.
   std::map<std::string, std::string> _skeletons;
   std::map<std::string, std::vector<std::array<double, 16>>> _bones_posed;
+  // The skins archetypes have named (by file and texture), as found and loaded here; and pid ->
+  // the one it is drawn with and the pose it shows (re-posed only once that moves).
+  std::map<std::string, loaded_skin> _skin_files;
+  struct shown_skin {
+    const loaded_skin *file = nullptr;
+    cvc::ariadne::humanoid_pose pose;
+    cvc::physics::vec3 feet;
+  };
+  std::map<std::string, shown_skin> _skins;
+  std::set<std::string> _skin_refused; // skin files that would not pose: warned of once
   // What each participant wears: the room's catalog (re-read when its revision moves) and each
   // pid's resolved look, re-read a few times a second like the names.
   cvc::ariadne::conference::avatar_catalog _catalog;

@@ -25,6 +25,7 @@
 #include <cvc/ariadne/avatar_sim.h>
 #include <cvc/ariadne/holon.h>
 #include <cvc/ariadne/humanoid_pose.h>
+#include <cvc/ariadne/humanoid_skin.h>
 #include <cvc/ariadne/section.h> // section_stamp: the rules tests
 #include <cvc/ariadne/vehicle_dynamics.h>
 #include <cvc/ariadne/vehicle_kinematics.h>
@@ -36,6 +37,7 @@
 #include <cvc/physics/body.h>
 #include <cvc/physics/g1_walker.h>
 #include <cvc/physics/types.h>
+#include <cvc/physics/walk_policy.h> // g1_body_poses: a skin's bodies
 #include <cvc/physics/world.h>
 #include <cvc/volume/volume.h> // a lake for the boat
 #include <deque>
@@ -2956,6 +2958,55 @@ TEST(HolonHumanoidTest, AClientPredictsWithTheWalkerUnlessAsked) {
   EXPECT_NE(full.walker("A"), nullptr);
 }
 
+// A client predicting its G1 with the full model takes the server's root at a reconcile and keeps
+// its gait: its robot is put back as predicted at the server's tick, carried to the server's root
+// and replayed, not stood afresh from its keyframe (which would start its stride over).
+TEST(HolonHumanoidTest, AReconcileKeepsThePredictedRobotsGait) {
+  if (!humanoid_runs())
+    GTEST_SKIP() << "built without MuJoCo (CVC_WITH_MUJOCO)";
+  holon_config cfg = humanoid_config();
+  cfg.humanoid_prediction = true;
+  holon client(holon_role::client, cfg);
+  if (!client.physics())
+    GTEST_SKIP() << "no Jolt backend in this build";
+  client.set_statics(room_statics(), 1);
+  client.add_participant("A", true, at(4.0, 0.0));
+  const cvc::physics::g1_walker *g = client.walker("A");
+  ASSERT_NE(g, nullptr);
+  avatar_intent walk;
+  walk.move = vec3{0.6, 0.0, 0.0};
+  walk.yaw = 0.0;
+  client.set_intent("A", walk);
+  run(client, 240); // 2 s: in its stride
+  const std::uint64_t t0 = client.tick();
+  const body_state s0 = client.state("A"); // as predicted at t0
+  run(client, 12);                         // 0.1 s more predicted, not yet acknowledged
+  const std::int64_t steps = g->steps();
+  const vec3 pelvis = g->pelvis_position();
+  const cvc::physics::g1_joints joints = g->joint_angles();
+  const body_state now = client.state("A");
+
+  body_state auth = s0; // the server had it 0.25 m further north at t0
+  auth.position.y += 0.25;
+  client.apply_authoritative("A", auth, t0);
+  g = client.walker("A");
+  ASSERT_NE(g, nullptr);
+  EXPECT_EQ(g->steps(), steps) << "the robot replayed from t0, not stood afresh";
+  EXPECT_NEAR(g->pelvis_position().x, pelvis.x, 0.02);
+  EXPECT_NEAR(g->pelvis_position().y, pelvis.y + 0.25, 0.02) << "on the server's root";
+  double worst = 0.0;
+  const cvc::physics::g1_joints j = g->joint_angles();
+  for (std::size_t i = 0; i < j.size(); ++i)
+    worst = std::max(worst, std::fabs(j[i] - joints[i]));
+  EXPECT_LT(worst, 0.05) << "its stride where it was";
+  EXPECT_NEAR(client.state("A").position.y, now.position.y + 0.25, 0.02);
+
+  const double x = client.state("A").position.x;
+  run(client, 120);
+  EXPECT_FALSE(client.walker("A")->fallen());
+  EXPECT_GT(client.state("A").position.x - x, 0.3) << "and it walks on";
+}
+
 // Without the robot's model the avatar walks as walker@1's box, and nothing throws.
 TEST(HolonHumanoidTest, WithoutItsModelAHumanoidWalksAsABox) {
   if (!humanoid_runs())
@@ -3499,4 +3550,187 @@ TEST(HumanoidPoseTest, TheBlockKeepsThePoseToItsSteps) {
   EXPECT_THROW(cvc::ariadne::encode_humanoid_pose(p), std::invalid_argument);
   p.skeleton = "h2";
   EXPECT_THROW(cvc::ariadne::encode_humanoid_pose(p), std::invalid_argument);
+}
+
+namespace {
+namespace ph = cvc::physics;
+
+// Q's rotation of V.
+vec3 turned(const ph::quat &q, const vec3 &v) {
+  const vec3 u{q.x, q.y, q.z};
+  const vec3 t = 2.0 * vec3{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
+  return v + q.w * t + vec3{u.y * t.z - u.z * t.y, u.z * t.x - u.x * t.z, u.x * t.y - u.y * t.x};
+}
+
+int g1_body(const char *name) {
+  for (int b = 0; b < ph::g1_body_count; ++b)
+    if (std::strcmp(ph::g1_body_name(b), name) == 0)
+      return b;
+  return -1;
+}
+
+// A skin bound to the G1 standing as POSE on FEET: two triangles carried by the pelvis, two by the
+// left knee's link, the four vertices of each at LOCAL offsets in its body's frame; vertex 8 half
+// on each.
+const vec3 kLocal[4] = {{0.05, 0.0, 0.0}, {0.0, 0.05, 0.0}, {0.0, 0.0, 0.05}, {0.03, 0.03, 0.03}};
+
+cvc::ariadne::humanoid_skin bound_skin(const cvc::ariadne::humanoid_pose &pose, const vec3 &feet) {
+  ph::g1_joints q{};
+  std::copy(pose.joints.begin(), pose.joints.end(), q.begin());
+  const auto bodies = ph::g1_body_poses(feet + pose.pelvis, pose.pelvis_rotation, q);
+  cvc::ariadne::humanoid_skin s;
+  const char *names[2] = {"pelvis", "left_knee_link"};
+  for (int k = 0; k < 2; ++k) {
+    const ph::g1_body_pose &b = bodies[static_cast<std::size_t>(g1_body(names[k]))];
+    cvc::ariadne::humanoid_skin::bone bone;
+    bone.body = names[k];
+    bone.bind_position = b.position;
+    bone.bind_rotation = b.rotation;
+    for (int v = 0; v < 4; ++v) {
+      const vec3 w = b.position + turned(b.rotation, kLocal[v]);
+      s.vertices.insert(s.vertices.end(), {float(w.x), float(w.y), float(w.z)});
+      bone.vertices.push_back(4 * k + v);
+      bone.weights.push_back(2.0f); // scaled to 1 on reading
+      s.texcoords.insert(s.texcoords.end(), {0.25f * float(v), 0.5f * float(k)});
+    }
+    s.faces.insert(s.faces.end(), {4 * k, 4 * k + 1, 4 * k + 2, 4 * k, 4 * k + 2, 4 * k + 3});
+    s.bones.push_back(bone);
+  }
+  // Vertex 8: the midpoint of the two bodies' origins, carried half by each.
+  const vec3 mid = 0.5 * (s.bones[0].bind_position + s.bones[1].bind_position);
+  s.vertices.insert(s.vertices.end(), {float(mid.x), float(mid.y), float(mid.z)});
+  s.texcoords.insert(s.texcoords.end(), {1.0f, 1.0f});
+  s.faces.insert(s.faces.end(), {0, 4, 8});
+  for (auto &bone : s.bones) {
+    bone.vertices.push_back(8);
+    bone.weights.push_back(0.5f);
+  }
+  return s;
+}
+
+cvc::ariadne::humanoid_pose g1_at_rest() {
+  cvc::ariadne::humanoid_pose p;
+  p.pelvis = vec3{0.0, 0.0, 0.793};
+  p.joints.assign(29, 0.0);
+  return p;
+}
+} // namespace
+
+// A skin travels as MuJoCo's SKN file: read back as written, each vertex's weights scaled to sum
+// to 1, and anything that is not one refused with why.
+TEST(HumanoidSkinTest, AnSknFileReadsBackAsWritten) {
+  const cvc::ariadne::humanoid_skin s = bound_skin(g1_at_rest(), vec3{});
+  const std::string bytes = cvc::ariadne::encode_skn(s);
+  cvc::ariadne::humanoid_skin r;
+  std::string why;
+  ASSERT_TRUE(cvc::ariadne::read_skn(bytes, r, why)) << why;
+  EXPECT_EQ(r.vertex_count(), 9u);
+  EXPECT_EQ(r.vertices, s.vertices);
+  EXPECT_EQ(r.texcoords, s.texcoords);
+  EXPECT_EQ(r.faces, s.faces);
+  ASSERT_EQ(r.bones.size(), 2u);
+  EXPECT_EQ(r.bones[1].body, "left_knee_link");
+  EXPECT_EQ(r.bones[1].vertices, s.bones[1].vertices);
+  EXPECT_NEAR(r.bones[1].bind_position.z, s.bones[1].bind_position.z, 1e-6);
+  EXPECT_FLOAT_EQ(r.bones[0].weights[0], 1.0f) << "a vertex on one bone: all its";
+  EXPECT_FLOAT_EQ(r.bones[0].weights[4], 0.5f) << "vertex 8: half on each";
+  EXPECT_FLOAT_EQ(r.bones[1].weights[4], 0.5f);
+
+  const cvc::ariadne::humanoid_skin before = r;
+  const auto refused = [&](const std::string &b, const std::string &says) {
+    std::string w;
+    EXPECT_FALSE(cvc::ariadne::read_skn(b, r, w)) << says;
+    EXPECT_NE(w.find(says), std::string::npos) << w;
+    EXPECT_EQ(r.vertices, before.vertices) << "OUT untouched";
+  };
+  refused(bytes.substr(0, 12), "starts with four counts");
+  refused(bytes.substr(0, bytes.size() - 4), "bone 'left_knee_link' has 5 vertices, past the file");
+  refused(bytes + "xxxx", "4 bytes past the last bone");
+  std::string bad = bytes;
+  const std::size_t face0 = 16 + 4 * (3 * 9 + 2 * 9);
+  bad[face0] = 9; // a face naming vertex 9 of 9
+  refused(bad, "a face names vertex 9 of 9");
+  cvc::ariadne::humanoid_skin loose = s;
+  loose.bones[0].vertices.pop_back(); // vertex 8 on the knee alone: fine
+  loose.bones[0].weights.pop_back();
+  loose.bones[1].vertices.pop_back(); // and now on no bone
+  loose.bones[1].weights.pop_back();
+  refused(cvc::ariadne::encode_skn(loose), "vertex 8 has no bone carrying it");
+  cvc::ariadne::humanoid_skin long_name = s;
+  long_name.bones[0].body = std::string(40, 'x');
+  EXPECT_THROW(cvc::ariadne::encode_skn(long_name), std::invalid_argument);
+}
+
+// A skin is carried by the robot's bodies as MuJoCo carries it: posed as bound, every vertex where
+// it was bound; with the knee bent, the pelvis turned and the robot elsewhere, a vertex on one body
+// moves with that body, rigidly, and one half on two is halfway between where each would carry it.
+TEST(HumanoidSkinTest, ASkinMovesWithTheBodiesCarryingIt) {
+  const vec3 feet0{0.3, -0.2, 0.0};
+  const cvc::ariadne::humanoid_pose rest = g1_at_rest();
+  cvc::ariadne::humanoid_skin s;
+  std::string why;
+  ASSERT_TRUE(cvc::ariadne::read_skn(cvc::ariadne::encode_skn(bound_skin(rest, feet0)), s, why));
+  std::vector<double> xyz, nrm;
+  ASSERT_TRUE(cvc::ariadne::pose_humanoid_skin(s, rest, feet0, xyz, nrm, &why)) << why;
+  ASSERT_EQ(xyz.size(), 27u);
+  ASSERT_EQ(nrm.size(), 27u);
+  for (std::size_t i = 0; i < 27; ++i)
+    EXPECT_NEAR(xyz[i], s.vertices[i], 1e-5) << "as bound, vertex " << i / 3;
+  for (std::size_t v = 0; v < 9; ++v)
+    EXPECT_NEAR(std::sqrt(nrm[3 * v] * nrm[3 * v] + nrm[3 * v + 1] * nrm[3 * v + 1] +
+                          nrm[3 * v + 2] * nrm[3 * v + 2]),
+                1.0, 1e-9)
+        << "a unit normal at vertex " << v;
+
+  cvc::ariadne::humanoid_pose moved = rest;
+  moved.joints[3] = 1.2;  // left knee
+  moved.joints[0] = -0.4; // left hip pitch
+  const double a = 0.6;   // the pelvis turned about +Z
+  moved.pelvis_rotation = ph::quat{std::cos(0.5 * a), 0.0, 0.0, std::sin(0.5 * a)};
+  const vec3 feet1{4.0, 1.0, 0.25};
+  ASSERT_TRUE(cvc::ariadne::pose_humanoid_skin(s, moved, feet1, xyz, nrm, &why)) << why;
+  ph::g1_joints q{};
+  std::copy(moved.joints.begin(), moved.joints.end(), q.begin());
+  const auto bodies = ph::g1_body_poses(feet1 + moved.pelvis, moved.pelvis_rotation, q);
+  const char *names[2] = {"pelvis", "left_knee_link"};
+  for (int k = 0; k < 2; ++k) {
+    const ph::g1_body_pose &b = bodies[static_cast<std::size_t>(g1_body(names[k]))];
+    for (int v = 0; v < 4; ++v) {
+      const vec3 want = b.position + turned(b.rotation, kLocal[v]);
+      const std::size_t i = static_cast<std::size_t>(4 * k + v);
+      EXPECT_NEAR(xyz[3 * i], want.x, 1e-5) << names[k] << " vertex " << v;
+      EXPECT_NEAR(xyz[3 * i + 1], want.y, 1e-5) << names[k] << " vertex " << v;
+      EXPECT_NEAR(xyz[3 * i + 2], want.z, 1e-5) << names[k] << " vertex " << v;
+    }
+  }
+  // Vertex 8 sat at the bodies' midpoint, at each body's origin offset by half the gap: each
+  // carries it rigidly, and it is the mean of the two.
+  const vec3 gap = s.bones[1].bind_position - s.bones[0].bind_position;
+  const auto local_of = [&](int k, const vec3 &w) { // W in bone k's bind frame
+    const ph::quat &r = s.bones[static_cast<std::size_t>(k)].bind_rotation;
+    return turned(ph::quat{r.w, -r.x, -r.y, -r.z}, w);
+  };
+  vec3 want8{};
+  for (int k = 0; k < 2; ++k) {
+    const ph::g1_body_pose &b = bodies[static_cast<std::size_t>(g1_body(names[k]))];
+    const vec3 off = local_of(k, (k == 0 ? 0.5 : -0.5) * gap);
+    want8 = want8 + 0.5 * (b.position + turned(b.rotation, off));
+  }
+  EXPECT_NEAR(xyz[24], want8.x, 1e-5);
+  EXPECT_NEAR(xyz[25], want8.y, 1e-5);
+  EXPECT_NEAR(xyz[26], want8.z, 1e-5);
+
+  // A bone on a body the G1 has not, or a block for another skeleton: refused, outputs untouched.
+  const std::vector<double> kept = xyz;
+  cvc::ariadne::humanoid_skin odd = s;
+  odd.bones[1].body = "tail_link";
+  EXPECT_FALSE(cvc::ariadne::pose_humanoid_skin(odd, moved, feet1, xyz, nrm, &why));
+  EXPECT_NE(why.find("bone 'tail_link' is no body of the G1"), std::string::npos) << why;
+  cvc::ariadne::humanoid_pose h2 = moved;
+  h2.skeleton = "h2";
+  EXPECT_FALSE(cvc::ariadne::pose_humanoid_skin(s, h2, feet1, xyz, nrm, &why));
+  h2 = moved;
+  h2.joints.pop_back();
+  EXPECT_FALSE(cvc::ariadne::pose_humanoid_skin(s, h2, feet1, xyz, nrm, &why));
+  EXPECT_EQ(xyz, kept);
 }

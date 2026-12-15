@@ -739,7 +739,7 @@ build (cyconv §2.5). arimol's parity list is what TexMol computes and shows, no
 | Volumes (`.rawiv`, `.mrc`, `.dx`) | `volume/` | Built, `.dx` is T6 |
 | Lighting, viewing parameters, image and movie save | `stage_lighting`, `viewer_settings`, "Save image" and "Save video" (#1533) | Built |
 | F2Dock (the six dialogs) | aridock's documents, mounted (cyconv D8) | F3, F4 |
-| Download PDB | `mol/rcsb`: search the RCSB PDB and open an entry into the app's data, through the host's network allowlist | Built for AM1; PDB-format entries only until libcvc reads mmCIF |
+| Download PDB | `mol/rcsb`: search the RCSB PDB and open an entry into the app's data, through the host's network allowlist | Built for AM1; opens every entry from its mmCIF file (`.cif`, read by `read_mmcif`) |
 | GB and PB energy | — | Only if rewritten (TexMol plan §2.3) |
 | NURBS | — | Left behind with TexMol's renderers |
 
@@ -756,7 +756,8 @@ build (cyconv §2.5). arimol's parity list is what TexMol computes and shows, no
   in its CI. libcvc needed nothing else beyond arirov's pieces (#1755). Not in it yet: HLS (V4,
   #1816, a disabled menu item until it merges); pockets (T2), T3, T6 and F2Dock are later phases.
 - **AM2 arimol analysis and docking (M):** T3, T4 and T6's windows; aridock mounted for docking,
-  locally and against the F2Dock service (F3, F4).
+  locally and against the F2Dock service (F3, F4). That service is built on the `arisrvx` side as
+  part of the shared world work (Joe, 2026-12-13; TEXMOL-F2DOCK-ARISRV-ROADMAP.md §3.2 F3).
 - **AM3 arimol in the shell, and the retirement (S–M):** as AR3; then TexMol's Qt app retires from
   its master.
 
