@@ -595,12 +595,14 @@ int third(const std::string &dir, const std::string &grpc_addr, const std::strin
     return 1;
   }
   const std::string room = std::string("call-") + call;
-  client c("n83", /*grpc=*/true, room);
+  // What its watch writes, declared before the client so that it outlives it: ~client stops the
+  // transports, which may deliver a frame meanwhile.
   std::mutex mu;
   std::map<std::string, int> raw, opened, since_first; // since_first: from its first opened on
   int clear = 0, shapeless = 0;
   bool leaving = false; // its e2ee stopping: nothing opens from then
   std::shared_ptr<rc::call_e2ee> e2ee;
+  client c("n83", /*grpc=*/true, room);
   c.watch = [&](const cvc::media_frame &f) {
     std::uint64_t kid = 0, ctr = 0;
     std::size_t hb = 0;
