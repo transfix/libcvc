@@ -4089,9 +4089,10 @@ absent.
   `int64` ...) takes an integer in its range, stored as its digits; `float` and `double` a
   number, in its shortest form; `bool` `true`, `false`, `1` or `0`, stored as `1` or `0`; `char`
   one character; any other type the text as it is. The node keeps its type, where `state-set`
-  makes it `"std::string"`; with `type`, it takes that one. An absent node with no `type` is
-  written as `state-set` writes it. A value not of the type is a `ValueError` and a read-only node
-  a `PermissionError`; neither writes anything.
+  makes it `"std::string"`; with `type`, it takes that one. A write that changes only the type is
+  a change: watches fire, and peers get the new type. An absent node with no `type` is written as
+  `state-set` writes it. A value not of the type is a `ValueError` and a read-only node a
+  `PermissionError`; neither writes anything.
 
 #### Atomic updates
 
@@ -4113,6 +4114,12 @@ Each reads and writes one node with no other write between: not another program,
   always make it.
 - A path through a read-only hole is an error: these verbs never write the hole's own node.
 - A write whose new text equals the old one succeeds without writing.
+- A node keeps its type when the new text is already that type's stored form, as
+  `state-set-typed` would store it: an `int` counter stays an `int` after `state-incr`, and a
+  `bool` stays a `bool` after `(state-swap p "0")`. Otherwise the node becomes text
+  (`"std::string"`), as `state-set` makes it: an `int` bumped by 0.5, or past the type's range.
+  `#t` and `#f` store as `true` and `false`, not a `bool`'s `1` and `0`, so they make a `bool`
+  node text.
 
 #### Watches
 
