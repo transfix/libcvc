@@ -510,7 +510,7 @@ int main(int argc, char **argv) {
       } else {
         readers.set_tamper([how, a = &readers.app()](const std::string &type, std::string &bytes) {
           if (how == "magic" && type != "state" && type != "bytes" && !bytes.empty())
-            bytes[0] = static_cast<char>(bytes[0] ^ 0x5a); // a malformed header
+            bytes[0] = static_cast<char>(bytes[0] ^ 0x5a);    // a malformed header
           if (how == "big_picture" && type == "cvc::image") { // past the long side asked for
             cvc::state_codec_registry codecs;
             cvc::register_volume_geometry_codecs(*a, codecs);

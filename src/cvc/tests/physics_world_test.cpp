@@ -592,6 +592,190 @@ TEST(PhysicsJolt, HeightfieldTooRoughForMaxErrorIsRefused) {
   EXPECT_THROW(w.add_body({terrain{field, {}, 1e-6}, motion_type::static_}), cvc::physics_error);
 }
 
+// --- kinematic poses ---------------------------------------------------------------
+//
+// A kinematic body given a pose (move_kinematic) reaches it at the end of the next step, at the
+// velocities that take it there, so it pushes what it passes; after its last pose it holds still
+// there. One moved only by its own velocities keeps moving.
+
+namespace {
+
+// The rotation by `angle` (rad) about the unit `axis`.
+quat axis_angle(const vec3 &axis, double angle) {
+  const double s = std::sin(0.5 * angle);
+  return {std::cos(0.5 * angle), axis.x * s, axis.y * s, axis.z * s};
+}
+
+void expect_near(const vec3 &got, const vec3 &want, double tol, const std::string &what) {
+  EXPECT_NEAR(got.x, want.x, tol) << what;
+  EXPECT_NEAR(got.y, want.y, tol) << what;
+  EXPECT_NEAR(got.z, want.z, tol) << what;
+}
+
+// q and -q are one rotation.
+void expect_near(const quat &got, const quat &want, double tol, const std::string &what) {
+  const double s =
+      got.w * want.w + got.x * want.x + got.y * want.y + got.z * want.z < 0.0 ? -1.0 : 1.0;
+  EXPECT_NEAR(s * got.w, want.w, tol) << what;
+  EXPECT_NEAR(s * got.x, want.x, tol) << what;
+  EXPECT_NEAR(s * got.y, want.y, tol) << what;
+  EXPECT_NEAR(s * got.z, want.z, tol) << what;
+}
+
+void expect_at_rest(const body_state &s, const std::string &what) {
+  EXPECT_EQ(s.linear_velocity.x, 0.0) << what;
+  EXPECT_EQ(s.linear_velocity.y, 0.0) << what;
+  EXPECT_EQ(s.linear_velocity.z, 0.0) << what;
+  EXPECT_EQ(s.angular_velocity.x, 0.0) << what;
+  EXPECT_EQ(s.angular_velocity.y, 0.0) << what;
+  EXPECT_EQ(s.angular_velocity.z, 0.0) << what;
+}
+
+// Two poses, then none: the body ends each posed step at its pose, moving at the velocities that
+// took it there, and from the step after the last one stays at that pose, at rest. `tol` is the
+// backend's precision (m, and unit-quaternion components).
+void kinematic_holds_after_its_last_pose(const world_config &c, double tol) {
+  world w(c);
+  const double dt = c.fixed_dt;
+  const body_id b = w.add_body({box{{0.5, 0.25, 0.1}}, motion_type::kinematic, {0.0, 0.0, 1.0}});
+  const vec3 tilt{0.6, 0.0, 0.8};
+  const vec3 p1{0.02, 0.01, 1.0}, p2{0.05, 0.015, 1.01};
+  const quat q1 = axis_angle(tilt, 0.01), q2 = axis_angle(tilt, 0.03);
+  w.move_kinematic(b, p1, q1);
+  w.step();
+  expect_near(w.state(b).position, p1, tol, "at the first pose");
+  w.move_kinematic(b, p2, q2);
+  w.step();
+  body_state s = w.state(b);
+  expect_near(s.position, p2, tol, "at the last pose");
+  expect_near(s.rotation, q2, tol, "at the last pose");
+  expect_near(s.linear_velocity, (p2 - p1) * (1.0 / dt), tol / dt, "moving there");
+  expect_near(s.angular_velocity, tilt * (0.02 / dt), tol / dt, "turning there");
+  for (int i = 1; i <= 20; ++i) {
+    w.step();
+    s = w.state(b);
+    const std::string what = std::to_string(i) + " steps after the last pose";
+    expect_near(s.position, p2, tol, what);
+    expect_near(s.rotation, q2, tol, what);
+    expect_at_rest(s, what);
+  }
+}
+
+// A body with velocities and no pose moves at them, step after step; posed, and then given
+// velocities by set_state, it moves on at those.
+void kinematic_velocity_keeps_it_moving(const world_config &c, double tol) {
+  world w(c);
+  body_desc d{box{{0.5, 0.25, 0.1}}, motion_type::kinematic, {0.0, 0.0, 1.0}};
+  d.linear_velocity = {1.0, -0.5, 0.25};
+  d.angular_velocity = {0.0, 0.0, 0.5};
+  const body_id b = w.add_body(d);
+  w.step(50);
+  body_state s = w.state(b);
+  expect_near(s.position, {0.5, -0.25, 1.125}, tol, "after 50 steps");
+  expect_near(s.rotation, axis_angle({0.0, 0.0, 1.0}, 0.25), tol, "after 50 steps");
+  expect_near(s.linear_velocity, d.linear_velocity, tol, "after 50 steps");
+  expect_near(s.angular_velocity, d.angular_velocity, tol, "after 50 steps");
+  w.step(50);
+  expect_near(w.state(b).position, {1.0, -0.5, 1.25}, tol, "after 100 steps");
+
+  const vec3 to = w.state(b).position + vec3{0.02, 0.0, 0.0};
+  w.move_kinematic(b, to, w.state(b).rotation);
+  w.step();
+  s = w.state(b);
+  s.linear_velocity = {0.0, 1.0, 0.0};
+  s.angular_velocity = {};
+  w.set_state(b, s);
+  w.step(10);
+  s = w.state(b);
+  expect_near(s.position, to + vec3{0.0, 0.1, 0.0}, tol, "moving on at set_state's velocity");
+  expect_near(s.linear_velocity, {0.0, 1.0, 0.0}, tol, "moving on at set_state's velocity");
+}
+
+// A save with a pose given and not yet stepped, or with one just stepped, restores to the same
+// run: the body reaches its pose and then holds still. A save with no pose, restored after one,
+// leaves the body moving at its own velocity.
+void kinematic_pose_survives_save_restore(const world_config &c) {
+  world w(c);
+  body_desc d{box{}, motion_type::kinematic, {0.0, 0.0, 1.0}};
+  d.linear_velocity = {0.5, 0.0, 0.0};
+  const body_id b = w.add_body(d);
+  const std::vector<std::uint8_t> unposed = w.save();
+  w.move_kinematic(b, {0.03, 0.0, 1.0}, quat{});
+  const std::vector<std::uint8_t> pending = w.save();
+  w.step();
+  const std::vector<std::uint8_t> posed = w.save();
+  w.step(5);
+  const std::uint64_t h = w.state_hash();
+  const body_state held = w.state(b);
+  expect_at_rest(held, "held");
+
+  w.restore(pending);
+  w.step(6);
+  EXPECT_EQ(w.state_hash(), h) << "from a pose given, not yet stepped";
+  w.restore(posed);
+  w.step(5);
+  EXPECT_EQ(w.state_hash(), h) << "from a pose just stepped";
+  EXPECT_EQ(w.state(b).position.x, held.position.x);
+  expect_at_rest(w.state(b), "restored and held");
+
+  w.restore(pending);
+  w.step(); // posed: the next step would hold it
+  w.restore(unposed);
+  w.step(10);
+  EXPECT_NEAR(w.state(b).position.x, 0.05, 1e-5) << "no pose: it moves at its velocity";
+  EXPECT_NEAR(w.state(b).linear_velocity.x, 0.5, 1e-5);
+}
+
+} // namespace
+
+TEST(PhysicsWorld, NullKinematicHoldsStillAfterItsLastPose) {
+  kinematic_holds_after_its_last_pose(null_config(), 1e-12);
+}
+
+TEST(PhysicsWorld, NullKinematicVelocityKeepsItMoving) {
+  kinematic_velocity_keeps_it_moving(null_config(), 1e-6);
+}
+
+TEST(PhysicsWorld, NullKinematicPoseSurvivesSaveRestore) {
+  kinematic_pose_survives_save_restore(null_config());
+}
+
+TEST(PhysicsJolt, KinematicHoldsStillAfterItsLastPose) {
+  REQUIRE_JOLT();
+  kinematic_holds_after_its_last_pose(jolt_config(), 1e-5);
+}
+
+TEST(PhysicsJolt, KinematicVelocityKeepsItMoving) {
+  REQUIRE_JOLT();
+  kinematic_velocity_keeps_it_moving(jolt_config(), 1e-4); // float positions
+}
+
+TEST(PhysicsJolt, KinematicPoseSurvivesSaveRestore) {
+  REQUIRE_JOLT();
+  kinematic_pose_survives_save_restore(jolt_config());
+}
+
+// Posed a centimetre a step across a crate, the plow pushes it, as one moving at its velocity
+// does (KinematicBodyPushesADynamicOne), and stays at its last pose when the poses stop.
+TEST(PhysicsJolt, KinematicPosesPushADynamicOne) {
+  REQUIRE_JOLT();
+  world w(jolt_config());
+  w.add_body({box{{20.0, 20.0, 0.5}}, motion_type::static_, {0.0, 0.0, -0.5}});
+  const body_id crate =
+      w.add_body({box{{0.25, 0.25, 0.25}}, motion_type::dynamic, {0.0, 0.0, 0.25}});
+  const body_id plow =
+      w.add_body({box{{0.1, 1.0, 0.3}}, motion_type::kinematic, {-2.0, 0.0, 0.35}});
+  for (int i = 1; i <= 300; ++i) {
+    w.move_kinematic(plow, {-2.0 + 0.01 * i, 0.0, 0.35}, quat{});
+    w.step();
+  }
+  EXPECT_GT(w.state(crate).position.x, 0.3);
+  w.step(100);
+  const body_state s = w.state(plow);
+  EXPECT_NEAR(s.position.x, 1.0, 1e-4);
+  expect_at_rest(s, "the plow after its last pose");
+}
+
 // --- reconfigure and set_material ------------------------------------------------
 
 TEST(PhysicsWorld, ReconfigureChangesRuntimeSettingsOnly) {

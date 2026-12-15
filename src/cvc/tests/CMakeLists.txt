@@ -318,6 +318,7 @@ add_executable(nav_trace_test nav_trace_test.cpp)
 add_executable(nav_arms_test nav_arms_test.cpp)
 add_executable(nav_scrub_test nav_scrub_test.cpp)
 add_executable(nav_run_collection_test nav_run_collection_test.cpp)
+add_executable(nav_runs_view_test nav_runs_view_test.cpp)
 add_executable(nav_coef_train_worlds_test nav_coef_train_worlds_test.cpp)
 add_executable(input_trace_test input_trace_test.cpp)
 add_executable(nav_sim_world_agents_test nav_sim_world_agents_test.cpp)
@@ -707,6 +708,7 @@ set(TEST_TARGETS
   nav_arms_test
   nav_scrub_test
   nav_run_collection_test
+  nav_runs_view_test
   nav_coef_train_worlds_test
   input_trace_test
   nav_sim_world_agents_test
@@ -3108,6 +3110,12 @@ target_link_libraries(nav_run_collection_test
     GTest::gtest
     GTest::gtest_main
 )
+target_link_libraries(nav_runs_view_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
 target_link_libraries(nav_coef_train_worlds_test
   PRIVATE
     cvc
@@ -3594,6 +3602,7 @@ target_compile_features(nav_trace_test PRIVATE cxx_std_17)
 target_compile_features(nav_arms_test PRIVATE cxx_std_20)
 target_compile_features(nav_scrub_test PRIVATE cxx_std_20)
 target_compile_features(nav_run_collection_test PRIVATE cxx_std_20)
+target_compile_features(nav_runs_view_test PRIVATE cxx_std_20)
 target_compile_features(nav_coef_train_worlds_test PRIVATE cxx_std_17)
 target_compile_features(input_trace_test PRIVATE cxx_std_17)
 target_compile_features(nav_sim_world_agents_test PRIVATE cxx_std_17)
@@ -4334,6 +4343,7 @@ cvc_discover_tests(nav_trace_test)
 cvc_discover_tests(nav_arms_test)
 cvc_discover_tests(nav_scrub_test)
 cvc_discover_tests(nav_run_collection_test)
+cvc_discover_tests(nav_runs_view_test)
 cvc_discover_tests(nav_coef_train_worlds_test)
 cvc_discover_tests(input_trace_test)
 cvc_discover_tests(nav_sim_world_agents_test)

@@ -237,6 +237,20 @@ std::string sandbox_uri_refusal(const ScopePrincipal &who, const std::string &ur
   return std::string();
 }
 
+std::string sandbox_write_refusal(const ScopePrincipal &who, const std::string &file,
+                                  const std::string &base) {
+  if (who.local())
+    return std::string();
+  const std::string by = " (a sandboxed document, " + who.principal + "; ARIADNE_SHELL.md 4.12)";
+  const std::string root = starts_with(who.principal, "file:") ? sandbox_files_root(who) : "";
+  if (root.empty())
+    return "'" + file + "': it has no directory of its own to write in" + by;
+  const std::filesystem::path p = canonical_path(resolve_file_path(file, base));
+  if (!within(std::filesystem::path(root), p))
+    return "'" + file + "' is outside its own directory (" + root + ")" + by;
+  return std::string();
+}
+
 std::string sandbox_root_refusal(const std::string &principal, const std::string &key,
                                  const std::string &verb) {
   return "'" + key + "' is at the app root, which a sandboxed document (" + principal +

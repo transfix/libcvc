@@ -456,6 +456,28 @@ TEST(StreamRegistry, RoundTripFirstWriterWinsPerApp) {
   EXPECT_EQ(r1.lookup("tok"), nullptr);
 }
 
+// A token installed again (its stream closed and opened anew) is a new install, even for a channel
+// at the same address: what a consumer compares to know its subscription is the live one's.
+TEST(StreamRegistry, EachInstallOfATokenIsNumberedAnew) {
+  cvc::app a;
+  auto pool = frame_pool::create(16, 4);
+  stream_channel c(a, "s", rgba(2, 2), pool, 2, 1);
+  auto &r = stream_registry::for_app(a);
+  EXPECT_EQ(r.find("tok").channel, nullptr);
+  EXPECT_EQ(r.find("tok").install, 0u);
+  ASSERT_TRUE(r.install("tok", &c));
+  const stream_registry::live first = r.find("tok");
+  EXPECT_EQ(first.channel, &c);
+  EXPECT_NE(first.install, 0u);
+  r.uninstall("tok", &c);
+  EXPECT_EQ(r.find("tok").install, 0u);
+  ASSERT_TRUE(r.install("tok", &c)); // the same token, the same address
+  const stream_registry::live again = r.find("tok");
+  EXPECT_EQ(again.channel, &c);
+  EXPECT_NE(again.install, first.install);
+  EXPECT_NE(again.install, 0u);
+}
+
 // --------------------------------------------------------------------------
 // producer_thread
 // --------------------------------------------------------------------------

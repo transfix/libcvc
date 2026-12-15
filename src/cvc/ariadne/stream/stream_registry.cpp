@@ -42,21 +42,27 @@ bool stream_registry::install(const std::string &token, stream_channel *ch) {
   auto it = by_token_.find(token);
   if (it != by_token_.end())
     return false; // first-writer-wins
-  by_token_.emplace(token, ch);
+  by_token_.emplace(token, live{ch, ++installs_});
   return true;
 }
 
 void stream_registry::uninstall(const std::string &token, stream_channel *ch) {
   std::lock_guard<std::mutex> lk(mu_);
   auto it = by_token_.find(token);
-  if (it != by_token_.end() && it->second == ch)
+  if (it != by_token_.end() && it->second.channel == ch)
     by_token_.erase(it);
 }
 
 stream_channel *stream_registry::lookup(const std::string &token) const {
   std::lock_guard<std::mutex> lk(mu_);
   auto it = by_token_.find(token);
-  return it == by_token_.end() ? nullptr : it->second;
+  return it == by_token_.end() ? nullptr : it->second.channel;
+}
+
+stream_registry::live stream_registry::find(const std::string &token) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  auto it = by_token_.find(token);
+  return it == by_token_.end() ? live{} : it->second;
 }
 
 std::size_t stream_registry::size() const {
