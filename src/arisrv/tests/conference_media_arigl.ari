@@ -16,13 +16,18 @@
 # room_media_client; the test runs the same before and after.
 #
 # Each prints "conference_media_arigl <name>: ok, camera and mic from <peer>" and goes on sending
-# for 10 s, so the other gets its media too, then quits 0. A budget of 1500 ticks (75 s at
-# snapshot's 20 frames a second, short of the ctests' --frames 1800) quits 1, saying what it lacked.
+# for --linger seconds (10), so the other gets its media too, then quits 0. Without the other's
+# media by --budget seconds from its load (75), it quits 1, saying what it lacked and how many
+# frames it drew. Both are seconds, not frames: snapshot asks for 20 frames a second, but a slow
+# host draws far fewer (macOS CI's runners draw a conference's room about once a second), and the
+# ctests' relay_pair.py stops a client still running at 100 s.
 meta: { name: conference media between two participants, min_libcvc: 4.0.16 }
 requires: [room-join, room-roster, stream-open, stream-capture-audio, stream-capture-camera]
 
 args:
   peer: { type: string, default: Bob, help: "the other participant's name" }
+  budget: { type: int, default: 75, help: "seconds from the load to have the other's media" }
+  linger: { type: int, default: 10, help: "seconds it goes on sending once it has them" }
 
 functions: |
   (defun t-say (s) (print (str-concat "conference_media_arigl " (state-get "conf.self") ": " s)))
@@ -62,13 +67,17 @@ functions: |
 init: |
   (state-set "t.frames" 0)
   (state-set "t.peer" "")
+  (state-set "t.deadline" (+ (int (time-now)) (int (state-get "args.budget"))))
   (t-phase "join")
 
 on_tick: |
   (state-set "t.frames" (+ 1 (int (state-get "t.frames"))))
-  (if (> (int (state-get "t.frames")) 1500)
+  (if (and (not (= (state-get "t.phase") "linger"))
+           (>= (int (time-now)) (int (state-get "t.deadline"))))
       (begin
-        (t-say (str-concat "gave up at phase " (str (state-get "t.phase")) ", peer pid '"
+        (t-say (str-concat "gave up after " (str (int (state-get "args.budget"))) " s ("
+                           (str (int (state-get "t.frames"))) " frames) at phase "
+                           (str (state-get "t.phase")) ", peer pid '"
                            (str (state-get "t.peer")) "', camera " (if (t-camera) "yes" "no")
                            ", mic " (if (t-mic) "yes" "no") ", relay.status "
                            (str (state-get "relay.status"))))
@@ -89,8 +98,8 @@ on_tick: |
   (if (and (= (state-get "t.phase") "wait") (t-camera) (t-mic))
       (begin
         (t-say (str-concat "ok, camera and mic from " (state-get "args.peer")))
-        (state-set "t.done" (state-get "t.frames"))
+        (state-set "t.done" (int (time-now)))
         (t-phase "linger")))
   (if (and (= (state-get "t.phase") "linger")
-           (> (- (int (state-get "t.frames")) (int (state-get "t.done"))) 200))
+           (>= (- (int (time-now)) (int (state-get "t.done"))) (int (state-get "args.linger"))))
       (quit 0))

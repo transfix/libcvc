@@ -204,7 +204,9 @@ def run_arigl(a, d, port) -> int:
                    SDL_AUDIODRIVER="dummy")
         if conference:
             env.update(CVC_ARIADNE_RELAY=url, CVC_ARIADNE_ROOM="ctest", CVC_ARIADNE_NAME=name)
-        args = [a.arigl, "snapshot", "--frames", "1800", "--png", os.path.join(d, name + ".png"),
+        # The document's own budget and linger end it (call_media_arigl.ari: 200 s and 20 s, in
+        # seconds); the frames (4800, 240 s at snapshot's 20 a second) only outlast them.
+        args = [a.arigl, "snapshot", "--frames", "4800", "--png", os.path.join(d, name + ".png"),
                 a.arigl_doc, "--url", url, "--token", token, "--name", name, "--peer", peer]
         print(f"calls_e2e: arigl {name} on {url}" + (" and the conference" if conference else ""))
         sys.stdout.flush()
