@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/coverage.h>
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/generator.h>
 #include <cvc/state/state_exec/heap.h>
@@ -319,6 +320,86 @@ void hand_up(exec_context &ctx, evaluator_state &state, value_t &&v) {
   }
 }
 
+// -- DSL coverage (coverage.h; transfix/workstreams ariadne-coverage, ACV-2) -------------------
+//
+// The step path tests exec_context::coverage where it counts (step_init's list forms, each
+// decision's arm, a DSL function's entry) and, when the context names a shard, calls one of these.
+// They are kept out of line, so with coverage off a step pays that one test (a well-predicted
+// branch on a field of the context it already reads) and nothing else: no change to its frames,
+// its step count or its allocations.
+#if defined(_MSC_VER)
+#define CVC_COVERAGE_HOOK __declspec(noinline)
+#else
+#define CVC_COVERAGE_HOOK __attribute__((noinline, cold))
+#endif
+
+// The list a frame evaluates: its form's element vector, the key a shard counts it under.
+const void *form_of(const eval_frame &f) { return std::get<list_ptr>(f.expr.v).get(); }
+
+// A list form reached step_init. A (begin ...) or a %-named call may be the evaluator's own (a
+// body of several forms, a program's forms, a finally clause; a for loop's %generator-next): it
+// counts as a form only if a program registered it. A user macro's call also counts its
+// template, which runs as it expands (ACV 2.3).
+CVC_COVERAGE_HOOK void count_form(coverage_shard &cov, const std::vector<value_t> &elems,
+                                  const evaluator_state &state) {
+  const symbol *head = elems.empty() ? nullptr : std::get_if<symbol>(&elems[0].v);
+  if (head) {
+    const std::string &name = head->name;
+    if (name == "begin" || (!name.empty() && name[0] == '%')) {
+      cov.evaluator_form(&elems);
+      return;
+    }
+    if (!state.user_macros.empty() &&
+        detail::special_form_of(name) == detail::special_form::none) // a special form wins
+      if (const auto it = state.user_macros.find(name); it != state.user_macros.end())
+        if (const auto *body = std::get_if<list_ptr>(&it->second.second.v); body && *body) {
+          cov.macro_template(body->get());
+          // defmacro's (begin ...) of a body of several forms: each of them is a template.
+          const std::vector<value_t> &b = **body;
+          const symbol *bh = b.empty() ? nullptr : std::get_if<symbol>(&b[0].v);
+          if (bh && bh->name == "begin")
+            for (std::size_t i = 1; i < b.size(); ++i)
+              if (const auto *t = std::get_if<list_ptr>(&b[i].v); t && *t)
+                cov.macro_template(t->get());
+        }
+  }
+  cov.form(&elems);
+}
+
+// The decision form `f` evaluates took arm `arm` (coverage.h's decision_kind, in its order).
+CVC_COVERAGE_HOOK void count_arm(coverage_shard &cov, const eval_frame &f, std::uint32_t arm) {
+  cov.arm(form_of(f), arm);
+}
+
+// A for loop's frame `f` pushes its body (`iterated`: arm 0, once an iteration) or ends (arm 1
+// when it ends before any iteration: the collection was empty).
+CVC_COVERAGE_HOOK void count_for(coverage_shard &cov, const eval_frame &f, bool iterated) {
+  if (iterated)
+    cov.arm(form_of(f), 0);
+  else if (f.index == 0)
+    cov.arm(form_of(f), 1);
+}
+
+// A with-lock frame `f` was woken from its wait with `o`: arm 0, a grant; arm 2, a TimeoutError
+// (a DeadlockError is neither).
+CVC_COVERAGE_HOOK void count_lock_wait(coverage_shard &cov, const eval_frame &f,
+                                       const detail::frame_outcome &o) {
+  if (o.hold)
+    cov.arm(form_of(f), 0);
+  else if (is_instance(o.error, exception_class("TimeoutError")))
+    cov.arm(form_of(f), 2);
+}
+
+// With coverage on, a closure whose body starts with an atom keeps `form`, the list that defined
+// it, as its body_expr (types.h): coverage_shard::call's key. A call ignores it (it is no (begin
+// body...)), so such a closure of several forms builds its (begin ...) at each call, as one made
+// elsewhere.
+CVC_COVERAGE_HOOK void keep_defining_form(closure &cls, const list_ptr &form) {
+  const auto *first = cls.body.empty() ? nullptr : std::get_if<list_ptr>(&cls.body[0].v);
+  if (!first || !*first)
+    cls.body_expr = form;
+}
+
 // A loop's body: the form at args[first], or, when there are several, all of them in order as a
 // (begin ...). A single-form body stays as it is, so its frames are what they always were.
 value_t loop_body(std::span<const value_t> args, std::size_t first) {
@@ -560,8 +641,9 @@ void release_lock_frame(eval_frame &f) noexcept {
 
 // Unwind `exc` from the top frame to the nearest try that handles it: a try running its body
 // tries its catches, and one with a finally runs it on the way out. With none, the state is
-// done, the exception uncaught.
-void unwind_exception(evaluator_state &state, value_t exc) {
+// done, the exception uncaught. `cov`: the step's coverage shard (exec_context::coverage), where
+// the catch that handles it counts as its try's arm.
+void unwind_exception(evaluator_state &state, value_t exc, coverage_shard *cov) {
   for (;;) {
     drop_orphaned_work(state);
     if (state.stack.empty()) {
@@ -573,10 +655,14 @@ void unwind_exception(evaluator_state &state, value_t exc) {
     eval_frame &top = state.stack.back();
     if (top.phase == eval_phase::try_body) {
       try {
+        std::uint32_t arm = 0; // try's arm 1 + i: catch clause i ran
         for (const value_t &clause : top.extra_lists[0]) {
+          ++arm;
           std::string var;
           if (!catch_matches(top.env, clause, exc, var))
             continue;
+          if (cov) [[unlikely]]
+            count_arm(*cov, top, arm);
           value_t handler = body_of(catch_handler(clause));
           top.phase = eval_phase::try_handler;
           top.extra_strs[0] = "handling";
@@ -1116,14 +1202,14 @@ void stackless_evaluator::fail_step(evaluator_state &state, const std::exception
     release_lock_frame(state.stack.back());
     state.stack.pop_back(); // the frame that raised it
   }
-  unwind_exception(state, std::move(exc));
+  unwind_exception(state, std::move(exc), coverage());
 }
 
 void stackless_evaluator::raise(evaluator_state &state, value_t exc) {
   if (!is_exception(exc))
     throw std::invalid_argument("raise: not an exception: " + exc.type_name());
   annotate(state, exc);
-  unwind_exception(state, std::move(exc));
+  unwind_exception(state, std::move(exc), coverage());
 }
 
 value_t stackless_evaluator::run(evaluator_state &state, std::optional<uint64_t> max_steps,
@@ -1261,6 +1347,8 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
     return;
   }
   auto &elems = **lp;
+  if (coverage_shard *cov = coverage()) [[unlikely]] // DSL coverage: a form ran
+    count_form(*cov, elems, state);
   if (elems.empty()) {
     pop_frame(state, make_list());
     return;
@@ -1391,6 +1479,8 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
     cls->variadic = variadic;
     cls->body = std::vector<value_t>(args.begin() + 1, args.end());
     cls->body_expr = detail::shared_body_expr(ctx(), lp->get(), cls->body);
+    if (coverage()) [[unlikely]] // DSL coverage: a body that starts with an atom
+      keep_defining_form(*cls, *lp);
     cls->env_snapshot = env;
     track_captured_env(&ctx(), env); // bound back into env (or anything it holds): a cycle
     pop_frame(state, value_t{std::move(cls)});
@@ -1482,6 +1572,8 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
     cls->variadic = variadic;
     cls->body = std::vector<value_t>(args.begin() + 2, args.end());
     cls->body_expr = detail::shared_body_expr(ctx(), lp->get(), cls->body);
+    if (coverage()) [[unlikely]] // DSL coverage: a body that starts with an atom
+      keep_defining_form(*cls, *lp);
     cls->env_snapshot = env;
     track_captured_env(&ctx(), env); // bound in the env it captured: a cycle
     env->set(name_sym->name, value_t{cls}, ctx());
@@ -1697,6 +1789,8 @@ void stackless_evaluator::apply_native(evaluator_state &state, eval_frame &frame
 
 void stackless_evaluator::step_if_cond(evaluator_state &state, eval_frame &frame) {
   bool cond = frame.results.back().is_truthy();
+  if (coverage_shard *cov = coverage()) [[unlikely]] // arms: then, else
+    count_arm(*cov, frame, cond ? 0 : 1);
   auto &args = frame.extra_vals;
   frame.phase = eval_phase::if_branch;
   if (cond) {
@@ -1731,7 +1825,11 @@ void stackless_evaluator::step_begin_next(evaluator_state &state, eval_frame &fr
 void stackless_evaluator::step_and_or_next(evaluator_state &state, eval_frame &frame) {
   const bool is_and = frame.phase == eval_phase::and_next;
   value_t &v = frame.results.back();
-  if (v.is_truthy() != is_and) {
+  const bool decides = v.is_truthy() != is_and;
+  if (coverage_shard *cov = coverage()) [[unlikely]] // arms: the operand that decided (or last)
+    if (decides || static_cast<size_t>(frame.index) + 1 >= frame.extra_vals.size())
+      count_arm(*cov, frame, static_cast<std::uint32_t>(frame.index));
+  if (decides) {
     hand_up(ctx(), state, is_and ? false_value() : std::move(v));
     return;
   }
@@ -1749,7 +1847,10 @@ void stackless_evaluator::step_and_or_next(evaluator_state &state, eval_frame &f
 // ---------------------------------------------------------------------------
 
 void stackless_evaluator::step_while_cond(evaluator_state &state, eval_frame &frame) {
-  if (frame.results.back().is_truthy()) {
+  const bool cond = frame.results.back().is_truthy();
+  if (coverage_shard *cov = coverage()) [[unlikely]] // arms: the condition true, false
+    count_arm(*cov, frame, cond ? 0 : 1);
+  if (cond) {
     frame.phase = eval_phase::while_body;
     frame.results.clear();
     push_frame(state, frame.extra_vals[1], frame.env);
@@ -1781,6 +1882,8 @@ void stackless_evaluator::step_for_body(evaluator_state &state, eval_frame &fram
     const value_t got = std::move(frame.results.back());
     frame.results.clear();
     const auto &l = *std::get<list_ptr>(got.v);
+    if (coverage_shard *cov = coverage()) [[unlikely]] // arms: iterated, empty
+      count_for(*cov, frame, !l.empty());
     if (l.empty()) {
       pop_frame(state, nil_value());
       return;
@@ -1823,6 +1926,8 @@ void stackless_evaluator::step_for_body(evaluator_state &state, eval_frame &fram
     }
     if (gp) { // range and friends: one cheap value, here
       auto next = *gp ? generator_next(ctx(), **gp) : std::nullopt;
+      if (coverage_shard *cov = coverage()) [[unlikely]]
+        count_for(*cov, frame, next.has_value());
       if (!next) {
         pop_frame(state, nil_value());
         return;
@@ -1835,7 +1940,10 @@ void stackless_evaluator::step_for_body(evaluator_state &state, eval_frame &fram
 
   // List path
   auto &iter = frame.extra_lists[0];
-  if (static_cast<size_t>(frame.index) < iter.size()) {
+  const bool iterated = static_cast<size_t>(frame.index) < iter.size();
+  if (coverage_shard *cov = coverage()) [[unlikely]]
+    count_for(*cov, frame, iterated);
+  if (iterated) {
     frame.env->set(frame.extra_strs[0], iter[frame.index], ctx());
     push_frame(state, frame.extra_vals[0], frame.env);
   } else {
@@ -1951,6 +2059,9 @@ void stackless_evaluator::step_break_unwind(evaluator_state &state, eval_frame &
 
 void stackless_evaluator::step_try_done(evaluator_state &state, eval_frame &frame) {
   // The body or a handler finished: its value is the try's, once the finally has run.
+  if (coverage_shard *cov = coverage()) [[unlikely]] // arm 0: the body ended normally
+    if (frame.phase == eval_phase::try_body)
+      count_arm(*cov, frame, 0);
   value_t value = std::move(frame.results.back());
   if (has_finally(frame))
     start_finally(state, frame, "value", std::move(value));
@@ -1963,7 +2074,7 @@ void stackless_evaluator::step_try_finally(evaluator_state &state, eval_frame &f
   const std::string way = frame.extra_strs[0];
   value_t payload = std::move(frame.extra_vals[try_payload_slot]);
   if (way == "raise")
-    unwind_exception(state, std::move(payload)); // from this try, past its catches
+    unwind_exception(state, std::move(payload), coverage()); // from this try, past its catches
   else if (way == "return" || way == "break")
     unwind_jump(state, way == "return", std::move(payload));
   else
@@ -2232,6 +2343,8 @@ void stackless_evaluator::lock_acquire(evaluator_state &state, std::size_t fi, c
 
   const detail::enter_result r = home.try_enter(p, req, ctx.root_path);
   if (r.what != detail::enter_result::kind::busy) {
+    if (coverage_shard *cov = coverage()) [[unlikely]] // with-lock's arm 0: acquired
+      count_arm(*cov, frame, 0);
     frame.phase = eval_phase::lock_body;
     frame.extra_vals[lock_slot(detail::lock_frame_slot::hold)] =
         value_t(static_cast<int64_t>(r.hold));
@@ -2248,6 +2361,8 @@ void stackless_evaluator::lock_acquire(evaluator_state &state, std::size_t fi, c
   }
   if (flags & lock_if_available) {
     // Busy, :if-available: :else is the body, holding nothing; :as is nil in it.
+    if (coverage_shard *cov = coverage()) [[unlikely]] // arm 1: refused
+      count_arm(*cov, frame, 1);
     if (as_value)
       *as_value = nil_value();
     value_t else_form = frame.extra_vals[lock_slot(detail::lock_frame_slot::else_form)];
@@ -2259,10 +2374,13 @@ void stackless_evaluator::lock_acquire(evaluator_state &state, std::size_t fi, c
   }
   const std::optional<double> wait_for =
       (flags & lock_timeout_given) ? timeout : ctx.lock_default_timeout;
-  if (!ctx.lock_wait_allowed || (wait_for && *wait_for <= 0))
+  if (!ctx.lock_wait_allowed || (wait_for && *wait_for <= 0)) {
+    if (coverage_shard *cov = coverage()) [[unlikely]] // arm 2: timed out (no wait allowed)
+      count_arm(*cov, frame, 2);
     throw dsl_error("TimeoutError", "with-lock: not granted at once", "dsl",
                     {{"key", shown_request(req, ctx.root_path)},
                      {"mode", value_t(std::string(lock_mode_name(mode)))}});
+  }
 
   // Busy, and it may wait (protocol 5.2): the frame waits in lock_enter on a %lock-wait child,
   // which keeps KEYS as written (a restore resolves them in the restoring chroot), MODE and the
@@ -2343,6 +2461,8 @@ void stackless_evaluator::step_lock_enter(evaluator_state &state, eval_frame &fr
   if (const detail::lock_test_hooks *hooks = ops.ctx->sched->locks()->manager().test_hooks();
       hooks && hooks->in_step_lock_enter)
     hooks->in_step_lock_enter(p.pid, ctx());
+  if (coverage_shard *cov = coverage()) [[unlikely]] // arms 0: acquired; 2: timed out
+    count_lock_wait(*cov, frame, *o);
   if (!o->hold)
     throw dsl_exception(o->error); // TimeoutError or DeadlockError, raised at the form
 
@@ -2568,6 +2688,8 @@ void stackless_evaluator::call_closure(evaluator_state &state, eval_frame & /*fr
   // position: its binding is in the scope this frame evaluates in).
   environment_ptr local = bind_closure_args(ctx(), cls, args);
   value_t body = detail::body_expr_of(*cls);
+  if (coverage_shard *cov = coverage()) [[unlikely]] // DSL coverage: a function was entered
+    cov->call(*cls);
 
   // Replace current frame with body evaluation
   pop_top(ctx(), state.stack);
@@ -2576,6 +2698,8 @@ void stackless_evaluator::call_closure(evaluator_state &state, eval_frame & /*fr
 
 void stackless_evaluator::push_closure_body(evaluator_state &state, const closure_ptr &cls,
                                             environment_ptr local) {
+  if (coverage_shard *cov = coverage()) [[unlikely]] // DSL coverage: a function was entered
+    cov->call(*cls);
   push_body_frame(state.stack, detail::body_expr_of(*cls), std::move(local));
 }
 
@@ -2681,6 +2805,8 @@ void stackless_evaluator::handle_defclass(evaluator_state &state, eval_frame &fr
     mcls->variadic = variadic;
     mcls->body = std::vector<value_t>(mlist.begin() + 2, mlist.end());
     mcls->body_expr = detail::shared_body_expr(ctx(), &mlist, mcls->body);
+    if (coverage()) [[unlikely]] // DSL coverage: a body that starts with an atom
+      keep_defining_form(*mcls, *ml);
     mcls->env_snapshot = env;
     track_captured_env(&ctx(), env); // the class is bound in env: a cycle candidate
 

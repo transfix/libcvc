@@ -10,6 +10,7 @@
 #include <cvc/core/app.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex
 #include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/coverage.h>
 #include <cvc/state/state_exec/data_job.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/generator.h>
@@ -918,6 +919,8 @@ value_t builtin_generator(call_args args) {
   if (!cp || !*cp)
     throw dsl_error("TypeError", "generator: expected closure");
   auto &cls = **cp;
+  if (exec_context *cx = args.context(); cx && cx->coverage) [[unlikely]]
+    cx->coverage->call(cls); // DSL coverage: its body runs from here, as a call's would
 
   auto gen = std::make_shared<generator>(cls.env_snapshot ? cls.env_snapshot
                                                           : std::make_shared<environment>());

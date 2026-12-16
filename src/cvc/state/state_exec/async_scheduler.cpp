@@ -9,6 +9,7 @@
 #include <cvc/state/state_exec/async_call.h>
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/coverage.h>
 #include <cvc/state/state_exec/detail/priority.h>
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/intrinsics.h>        // intrinsics_context (MC.7)
@@ -180,6 +181,23 @@ void async_scheduler::set_random_stream(random_stream *s) {
   evaluator_.context().random = s;
 }
 
+void async_scheduler::set_coverage(coverage_registry *r) {
+  if (!r && !coverage_shard_)
+    return; // never bound: nothing to unbind (and the evaluator's context stays as it is)
+  merge_coverage();
+  coverage_ = r;
+  if (r && !coverage_shard_)
+    coverage_shard_ = std::make_unique<coverage_shard>();
+  evaluator_.context().coverage = r ? coverage_shard_.get() : nullptr;
+  parser_defaults_.coverage = r; // what execute() and spawns parse with (submit_settings)
+  submit_valid_ = false;
+}
+
+void async_scheduler::merge_coverage() {
+  if (coverage_ && coverage_shard_)
+    coverage_->merge(*coverage_shard_);
+}
+
 void async_scheduler::set_pid_source(std::shared_ptr<std::atomic<int>> source) {
   if (source) {
     // Above every pid issued here (process_table's insert rule): the own counter's, and every pid
@@ -345,6 +363,11 @@ bool follows_pid(control_cmd::kind k) noexcept {
 } // namespace
 
 async_scheduler::~async_scheduler() {
+  // What its processes ran, counted for the registry before anything goes; nothing counts after.
+  if (coverage_shard_) {
+    merge_coverage();
+    evaluator_.context().coverage = nullptr;
+  }
   // No post reaches it through its router handle from here on, and the handle is done
   // (exec_router.h; group 0's teardown: an app's groups finished theirs in leave_router). What its
   // late queue held (a handle closed outside leave_router) is refused below with the ingress.

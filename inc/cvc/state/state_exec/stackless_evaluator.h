@@ -398,6 +398,9 @@ private:
 
   // The context of the step in progress, else the evaluator's own.
   exec_context &ctx() { return run_ ? *run_ : context(); }
+  // That context's DSL coverage shard (exec_context::coverage), or null; read without making the
+  // evaluator's own registry as context() does.
+  coverage_shard *coverage() const noexcept { return run_ ? run_->coverage : own_.coverage; }
 
   // A state that evaluates `forms` as a script: done when empty, the form itself when one, a
   // (begin ...) of them otherwise.
