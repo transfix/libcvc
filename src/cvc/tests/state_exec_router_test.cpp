@@ -6746,6 +6746,124 @@ TEST(Router, MS11_RemotePendingIsAtMostAPumpStale) {
   }
 }
 
+namespace {
+
+// What (ps1-move-then ps) does for PS01's own-group cell, in one step of the caller (a step
+// drains its group's ingress first, so (ps) in a later step might see the mover adopted). It posts
+// a move of `pid` to `to` (pool.post_move, which any thread may call, inside pool work too), then
+// drains the source, `from`, on a thread of its own (its token is free: nothing else pumps it), so
+// the move applies there and posts the adopt to `to`; with `republish` that drain is a pump of 0
+// steps, whose run loop republishes the source without the pid. It waits for that thread, so the
+// adopt is posted to the caller's own group while that group's pump runs the caller, and records
+// what the directory and the source show then. Then it calls its argument, the (ps) native, and
+// records whether the caller's group had adopted the mover by its end: the window is checked.
+struct s2ck_mover {
+  cvc::exec_pool *pool = nullptr;
+  const exec_directory *directory = nullptr;
+  exec_group *from = nullptr;
+  exec_group *to = nullptr;
+  int pid = -1;
+  bool republish = false;
+  bool moved = false; // the move's done, on the helper thread (read after its join)
+  std::string error;
+  bool named_to = false;   // after the move: the directory names `to`
+  bool source_row = false; // after the move: the source still publishes a row of it
+  int adopted = -1;        // after (ps): 1 when `to` had it in its table (its own pump's thread)
+
+  value_t move_then(call_args a) {
+    if (a.size() != 1 || !std::holds_alternative<native_fn>(a[0].v))
+      throw std::runtime_error("ps1-move-then: give it ps");
+    std::thread helper([this] {
+      try {
+        if (!pool->post_move(pid, *to, [this](bool ok) { moved = ok; })) {
+          error = "post_move refused";
+          return;
+        }
+        if (republish) {
+          from->pump({0, kRtInf});
+        } else {
+          async_scheduler::pump_owner_scope token(from->sched());
+          from->sched().drain_ingress();
+        }
+      } catch (const std::exception &e) {
+        error = e.what();
+      }
+    });
+    helper.join();
+    const std::optional<directory_entry> e = directory->find(pid);
+    named_to = e && e->group == to->route();
+    source_row = from->sched().published_info(pid).has_value();
+    value_t rows = std::get<native_fn>(a[0].v)(call_args(std::span<const value_t>{}, a.context()));
+    adopted = to->sched().get_process_info(pid) ? 1 : 0;
+    return rows;
+  }
+};
+
+// PS01's cell for a move into the caller's own group: a listed set "doc1" of two groups whose
+// children have (ps1-move-then); the mover spawned first (into one group), the caller second (into
+// the other); the mover's group pumped once (it publishes the mover). The caller's
+// (ps1-move-then ps) moves the mover into its own group and lists, with the adopt posted to that
+// group and not drained, the source's row stale or, with `republish`, gone. The mover is listed
+// exactly once.
+void s2ck_ps_own_group(bool republish) {
+  rt_app w(rt_pool(0));
+  cvc::exec_pool &pool = w.pool();
+  s2ck_mover m;
+  m.pool = &pool;
+  m.directory = &w.router().directory();
+  m.republish = republish;
+  cvc::spawn_set::options so;
+  so.groups = 2;
+  so.how = cvc::spawn_set::drive::listed;
+  // The children may move (the mover must): (ps1-move-then) reaches no scheduler, host or group of
+  // the child's, only the case's s2ck_mover, and only the caller, which never moves, calls it.
+  so.context = make_spawn_context(
+      nullptr,
+      [&m](const environment_ptr &env, intrinsics_context &) {
+        builtins::register_fn(env, "ps1-move-then",
+                              [mp = &m](call_args a) -> value_t { return mp->move_then(a); });
+      },
+      spawn_flags{true});
+  std::unique_ptr<cvc::spawn_set> set = s3b_make_set(w.app, "doc1", std::move(so));
+  ASSERT_TRUE(set);
+  const std::vector<exec_group *> gs = set->groups();
+  ASSERT_EQ(gs.size(), 2u);
+  execute_options eo;
+  eo.max_time = kRtProcessCeiling;
+  const int mover = set->spawn(rt_loop(), eo, nil_value());
+  const int caller = set->spawn("(ps1-move-then ps)", eo, nil_value());
+  const auto group_of = [&](int pid) -> exec_group * {
+    const std::optional<directory_entry> e = w.router().directory().find(pid);
+    for (exec_group *g : gs)
+      if (e && e->group == g->route())
+        return g;
+    return nullptr;
+  };
+  m.pid = mover;
+  m.from = group_of(mover);
+  m.to = group_of(caller);
+  ASSERT_TRUE(m.from && m.to && m.from != m.to) << "the mover and the caller share a group";
+  const std::vector<exec_group *> first{m.from}, second{m.to};
+  pool.pump_all(first, {500, kRtInf}, kRtNoDeadline); // the mover runs; its group publishes it
+  ASSERT_TRUE(m.from->sched().published_info(mover)) << "the source published no row for it";
+  pool.pump_all(second, {kRtSteps, kRtInf}, kRtNoDeadline); // the caller: the move, then (ps)
+  ASSERT_EQ(m.error, "");
+  ASSERT_TRUE(m.moved) << "the move was not taken";
+  ASSERT_TRUE(rt_finished(m.to->sched(), caller)) << rt_outcome(m.to->sched(), caller);
+  // The window: the directory named the caller's group, which had not adopted the mover by the
+  // end of its (ps).
+  ASSERT_TRUE(m.named_to) << "the directory did not name the target after the move";
+  ASSERT_EQ(m.adopted, 0) << "(ps) not run (-1), or the mover adopted by its end (1)";
+  EXPECT_EQ(m.source_row, !republish) << "the source's row of the mover after the move";
+  const std::vector<int> pids = s2ck_pids(s2ck_rows(m.to->sched(), caller));
+  EXPECT_EQ(std::count(pids.begin(), pids.end(), mover), 1)
+      << "a process moving into the caller's own group, listed "
+      << std::count(pids.begin(), pids.end(), mover) << " times";
+  EXPECT_EQ(pids, (std::vector<int>{caller, mover})) << "the caller's row, then the mover's";
+}
+
+} // namespace
+
 // S2c ps (S2-Q8, S2.md 4; S2c.2): an owned caller's (ps) lists its owner's processes in every
 // group, from the other groups' published rows. Groups B (created first, so its pids are lower)
 // and A of owner doc1, U unowned. B runs b1 and b2 (doc1, uid ub) and bx (doc2); A runs a1
@@ -6755,9 +6873,13 @@ TEST(Router, MS11_RemotePendingIsAtMostAPumpStale) {
 //   B's table has them; bx is absent;
 // - a doc2 caller in A lists itself, then bx;
 // - an unowned caller in U lists U's rows only.
-// A process moved between groups (pool.move between a listed set's two groups, the target pumped
-// once and the source not since, so its published rows still have it): listed once. Between the
-// move and the target's pump, never twice (the count is printed).
+// A process moved between groups (pool.post_move between a listed set's two groups, applied at
+// the source's drain) is listed exactly once at each point: with the target's adopt posted and the
+// source's row stale; with the source republished without it (a 0-step pump) and the target's
+// adopt still posted; and once the target published it. And moved into the caller's own group
+// (s2ck_ps_own_group), with the source's row stale, then with it republished: listed exactly
+// once, though the caller's live table has no row of it then (the directory places it in the
+// caller's own group, whose arriving row has it).
 TEST(Router, S2cPS01_MergedPsAcrossGroups) {
   {
     SCOPED_TRACE("two groups of one owner");
@@ -6852,24 +6974,47 @@ TEST(Router, S2cPS01_MergedPsAcrossGroups) {
       const auto [pids, want] = listed();
       EXPECT_EQ(pids, want) << "before the move";
     }
-    ASSERT_TRUE(pool.move(mover, *to));
+    // The move posted (post_move: pool.move's wait would drain the target too) and applied at the
+    // source's drain, which posts the adopt to the target and does not publish.
+    bool moved = false;
+    ASSERT_TRUE(pool.post_move(mover, *to, [&moved](bool ok) { moved = ok; }));
+    {
+      async_scheduler::pump_owner_scope token(src->sched());
+      src->sched().drain_ingress();
+    }
+    ASSERT_TRUE(moved) << "the move was refused";
     const std::optional<directory_entry> now = w.router().directory().find(mover);
     ASSERT_TRUE(now && now->group == to->route()) << "the directory does not name the target";
+    const std::vector<exec_group *> source{src}, target{to};
     {
+      SCOPED_TRACE("the target's adopt posted, the source's row stale");
+      ASSERT_TRUE(src->sched().published_info(mover));
+      ASSERT_FALSE(to->sched().get_process_info(mover));
       const auto [pids, want] = listed();
-      const auto n = std::count(pids.begin(), pids.end(), mover);
-      EXPECT_LE(n, 1) << "listed twice between the move and the target's publish";
-      std::printf("S2cPS01: between the move and the target's publish the mover is listed %d "
-                  "time(s); the source's stale row is %s\n",
-                  static_cast<int>(n),
-                  src->sched().published_info(mover) ? "still published" : "gone");
+      EXPECT_EQ(std::count(pids.begin(), pids.end(), mover), 1);
+      EXPECT_EQ(pids, want);
     }
-    const std::vector<exec_group *> target{to};
+    pool.pump_all(source, {0, kRtInf}, kRtNoDeadline); // the source republishes without it
+    {
+      SCOPED_TRACE("the target's adopt posted, the source republished");
+      ASSERT_FALSE(src->sched().published_info(mover));
+      ASSERT_FALSE(to->sched().get_process_info(mover));
+      const auto [pids, want] = listed();
+      EXPECT_EQ(std::count(pids.begin(), pids.end(), mover), 1);
+      EXPECT_EQ(pids, want);
+    }
     pool.pump_all(target, {500, kRtInf}, kRtNoDeadline); // the target publishes it
     ASSERT_TRUE(to->sched().published_info(mover)) << "the target published no row for it";
     {
       const auto [pids, want] = listed();
       EXPECT_EQ(pids, want) << "after the target published: each child once";
+    }
+  }
+  if (threads_compiled_in) { // (ps1-move-then)'s drain runs on a thread of its own
+    for (const bool republish : {false, true}) {
+      SCOPED_TRACE(republish ? "moved into the caller's own group, the source republished"
+                             : "moved into the caller's own group, the source's row stale");
+      s2ck_ps_own_group(republish);
     }
   }
 }

@@ -1440,15 +1440,39 @@ value_t intrinsic_ps(intrinsics_context *ctx, std::span<const value_t> args) {
         row(pi.pid, pi.name, pi.status, pi.priority, pi.uid, pi.step_count, pi.scope, pi.owner));
     listed.push_back(pi.pid);
   }
-  // S2c (S2-Q8): an owned caller's processes in other groups, as each last published them, after
-  // the local rows, in pid order (exec_router::owner_rows; a pid listed here is not repeated). An
-  // unowned caller's ps stays local (S2-Q7).
+  // S2c (S2-Q8): an owned caller's processes in other groups, and those moving into this one, as
+  // each last published them, after the local rows, in pid order (exec_router::owner_rows: one row
+  // per pid, mid-move too; a pid listed here is not repeated). An unowned caller's ps stays local
+  // (S2-Q7).
   exec_router *const router = owner.empty() ? nullptr : ctx->sched->app_router();
   if (!router)
     return make_list(std::move(result));
   std::sort(listed.begin(), listed.end());
   const auto *here = dynamic_cast<const async_scheduler *>(&ctx->sched->resolved());
-  for (const published_process &r : router->owner_rows(owner, here))
+  std::vector<published_process> merged = router->owner_rows(owner, here);
+  if (here && here->route_self()) {
+    // A process moving into this group: the directory places it here, this table has no row of it
+    // yet, and this group's arriving row has it (published_rows: pub_mu_ alone, then the
+    // directory's shard mutex alone; nothing posted). Read after owner_rows: a move whose source
+    // republished before owner_rows read it wrote this row first. A pid both list (the directory
+    // turned to here between the two reads) is listed once.
+    for (published_process &r : here->published_rows()) {
+      if (r.owner != owner || std::binary_search(listed.begin(), listed.end(), r.pid))
+        continue;
+      const std::optional<directory_entry> e = router->directory().find(r.pid);
+      if (e && e->group == here->route_self())
+        merged.push_back(std::move(r));
+    }
+    std::stable_sort(
+        merged.begin(), merged.end(),
+        [](const published_process &x, const published_process &y) { return x.pid < y.pid; });
+    merged.erase(std::unique(merged.begin(), merged.end(),
+                             [](const published_process &x, const published_process &y) {
+                               return x.pid == y.pid;
+                             }),
+                 merged.end());
+  }
+  for (const published_process &r : merged)
     if (!std::binary_search(listed.begin(), listed.end(), r.pid))
       result.push_back(
           row(r.pid, r.name, r.status, r.base_priority, r.uid, r.steps, r.scope, r.owner));
