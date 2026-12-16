@@ -28,6 +28,7 @@
 #include <cvc/state/state_message.h>
 #include <cvc/state/state_message_bus.h>
 #include <exception>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -718,24 +719,51 @@ bool exec_coordinator::pool_rows(std::vector<process_info> &out) const {
   const pool_state *const ps = pool_.get();
   if (!ps)
     return false;
-  // Each group's rows of this node's owner (its any-thread read, never its table) that the
-  // directory still places there: a reaped job is gone, and one mid-move is listed once.
+  // Each group's rows of this node's owner (its any-thread read, never its table), one per job:
+  // the rule of exec_router::owner_rows (exec_control.cpp), repeated here. A job moving between two
+  // of the groups always has a row in one of them (post_adopt writes the target's arriving row
+  // before the directory names the target and before the source can publish again), but a read of
+  // the groups one by one can miss it (the target read first, then the move and the source's
+  // republish, then the source): so the groups are read twice, routes() taken again. Each pid the
+  // directory still places in a group read is listed once, from that group, else (mid-move, its
+  // row there not read) from the lowest group id that has one; of two reads of one group, the
+  // second. A reaped job is gone; one the directory places in no group read (moved away, or out
+  // of these groups) is not listed. (A job moved twice during one call can be missed.)
   const exec_directory &dir = ps->app->exec_router().directory();
-  const std::size_t first = out.size();
-  for (const group_ref &r : ps->routes()) {
-    std::vector<published_process> rows;
-    if (!r.visit([&](async_scheduler &s) { rows = s.published_rows(); }))
-      continue; // torn down meanwhile
-    for (const published_process &row : rows) {
-      if (row.owner != ps->owner)
-        continue;
-      const std::optional<directory_entry> e = dir.find(row.pid);
-      if (e && e->group == r)
-        out.push_back(info_of(row));
+  struct found {
+    published_process row;
+    group_ref group;
+  };
+  std::vector<found> rows;
+  std::vector<group_ref> read;
+  for (int pass = 0; pass < 2; ++pass)
+    for (const group_ref &r : ps->routes()) {
+      std::vector<published_process> got;
+      if (!r.visit([&](async_scheduler &s) { got = s.published_rows(); }))
+        continue; // torn down meanwhile
+      read.push_back(r);
+      for (published_process &row : got)
+        if (row.owner == ps->owner)
+          rows.push_back({std::move(row), r});
     }
+  // Outside every visit: the directory's shard mutex is a leaf.
+  std::stable_sort(rows.begin(), rows.end(),
+                   [](const found &a, const found &b) { return a.row.pid < b.row.pid; });
+  for (auto at = rows.begin(); at != rows.end();) {
+    const auto end = std::find_if(at, rows.end(),
+                                  [pid = at->row.pid](const found &f) { return f.row.pid != pid; });
+    const std::optional<directory_entry> e = dir.find(at->row.pid);
+    if (e && e->group && std::find(read.begin(), read.end(), e->group) != read.end()) {
+      const found *pick = &*at;
+      for (auto f = std::next(at); f != end; ++f) {
+        const bool placed = f->group == e->group, pick_placed = pick->group == e->group;
+        if (placed != pick_placed ? placed : f->group.id() <= pick->group.id())
+          pick = &*f;
+      }
+      out.push_back(info_of(pick->row));
+    }
+    at = end;
   }
-  std::sort(out.begin() + static_cast<std::ptrdiff_t>(first), out.end(),
-            [](const process_info &a, const process_info &b) { return a.pid < b.pid; });
   return true;
 }
 

@@ -2774,3 +2774,90 @@ TEST(Coordinator, AR07_JobsInJobGroups) {
     ar7k_cell(threads);
   }
 }
+
+#include <cvc/state/state_exec/exec_group.h>
+
+namespace {
+
+// This node's rows of `pid` in ps_all.
+int ar7k_listed(exec_coordinator &coord, int pid) {
+  int n = 0;
+  for (const cluster_process_info &c : coord.ps_all())
+    n += c.info.pid == pid ? 1 : 0;
+  return n;
+}
+
+} // namespace
+
+// A coordinator job moved between two of its job groups is listed by ps_all exactly once at each
+// point (exec_coordinator::pool_rows, the rule of exec_router::owner_rows). At threads 0, on the
+// attaching thread; two looping jobs, one per job group, neither with an on_end (a job with one
+// may not move). First pool.move (its wait drains the target too): after it, the target adopted
+// the job and the source's row is stale; then the source republished without it (a 0-step pump);
+// then the target published it. Then back with pool.post_move, applied at a drain of the source
+// alone (under its token): the adopt posted to the target and not drained, the source's row stale;
+// the source republished; the target pumped (adopted and published). Each of these points lists
+// it once with the old rule too (a row kept only where the directory places it): the target's
+// arriving row has it from the move on. The old rule's miss needs a move between pool_rows' reads
+// of the two groups (the target read first, then the move and the source's republish, then the
+// source), which a test on one thread cannot place.
+TEST(Coordinator, S2cAR07b_AJobMidMoveIsListedOnce) {
+  o_world w(0);
+  w.coord.attach_pool(w.app, 2);
+  execute_options eo;
+  eo.name = "mover";
+  const int mover = w.coord.submit("(while #t nil)", eo).pid;
+  eo.name = "stays";
+  const int stays = w.coord.submit("(while #t nil)", eo).pid;
+  ASSERT_GT(mover, 0);
+  ASSERT_GT(stays, 0);
+  ASSERT_TRUE(w.until([&] {
+    return ar7k_listed(w.coord, mover) == 1 && ar7k_listed(w.coord, stays) == 1;
+  })) << "the jobs were never published; "
+      << w.seen();
+  const exec_directory &dir = w.app.exec_router().directory();
+  const std::optional<directory_entry> at_a = dir.find(mover), at_b = dir.find(stays);
+  ASSERT_TRUE(at_a && at_b && at_a->group && at_b->group);
+  ASSERT_NE(at_a->group, at_b->group) << "the two jobs share a job group";
+  exec_group *const a = at_a->group.group();
+  exec_group *const b = at_b->group.group();
+  ASSERT_TRUE(a && b);
+  const pump_budget republish{0, std::numeric_limits<double>::infinity()};
+  const auto once = [&](const char *when) {
+    EXPECT_EQ(ar7k_listed(w.coord, mover), 1) << when << "; " << w.seen();
+    EXPECT_EQ(ar7k_listed(w.coord, stays), 1) << when;
+  };
+
+  ASSERT_TRUE(w.pool().move(mover, *b)) << "the move was refused";
+  ASSERT_EQ(dir.find(mover)->group, b->route()) << "the directory does not name the target";
+  ASSERT_TRUE(a->sched().published_info(mover)) << "the source's row is not stale";
+  once("pool.move: the target adopted, the source's row stale");
+  a->pump(republish);
+  ASSERT_FALSE(a->sched().published_info(mover));
+  once("pool.move: the source republished");
+  b->pump(republish); // the target publishes it
+  ASSERT_TRUE(b->sched().published_info(mover));
+  once("pool.move: the target published");
+
+  bool moved = false;
+  ASSERT_TRUE(w.pool().post_move(mover, *a, [&moved](bool ok) { moved = ok; }));
+  {
+    async_scheduler::pump_owner_scope token(b->sched());
+    b->sched().drain_ingress();
+  }
+  ASSERT_TRUE(moved) << "the move back was refused";
+  ASSERT_EQ(dir.find(mover)->group, a->route());
+  ASSERT_FALSE(a->sched().get_process_info(mover)) << "adopted already";
+  ASSERT_TRUE(b->sched().published_info(mover)) << "the source's row is not stale";
+  once("post_move: the adopt posted, the source's row stale");
+  b->pump(republish);
+  ASSERT_FALSE(b->sched().published_info(mover));
+  ASSERT_FALSE(a->sched().get_process_info(mover)) << "adopted already";
+  once("post_move: the adopt posted, the source republished");
+  a->pump(republish);
+  ASSERT_TRUE(a->sched().get_process_info(mover));
+  once("post_move: the target adopted and published");
+
+  w.coord.detach_pool();
+  EXPECT_TRUE(w.coord.ps_all().empty());
+}

@@ -274,30 +274,60 @@ std::vector<published_process> exec_router::owner_rows(const std::string &owner,
   std::vector<published_process> out;
   if (owner.empty())
     return out;
-  for (const group_ref &g : directory_.groups_of(owner)) {
-    std::vector<published_process> rows;
-    g.visit([&](async_scheduler &s) { // under the handle's lock, then pub_mu_: nothing posted
-      if (&s != except)
-        rows = s.published_rows();
-    });
-    // Outside the visit (the directory's shard mutex is a leaf): a row is listed where the
-    // directory places its pid, so a process mid-move, or one a stale row still shows after it
-    // left, is listed once, from the group it is in now.
-    for (published_process &r : rows) {
-      if (r.owner != owner)
+  // Each row of `owner` found, with the group it came from. A process mid-move between groups
+  // always has a row in one of them: post_adopt writes the target's arriving row (which
+  // published_rows includes, until the target publishes the process) in the source's drain,
+  // before the directory names the target and before the source can publish again without it. A
+  // read of the groups one by one can still miss it (the target read first, then the move and the
+  // source's republish, then the source), so every group is read twice, the second time with
+  // groups_of read again after the first's rows: by then the target has the row and the
+  // directory has the target among the owner's groups. (A process moved twice during one call
+  // can be missed.) A pid the directory places in `except` is the caller's to list (its table,
+  // and its own arriving rows for a process moving into it: intrinsic_ps).
+  // exec_coordinator::pool_rows (exec_coordinator.cpp) repeats this rule for a coordinator's jobs.
+  struct found {
+    published_process row;
+    group_ref group;
+  };
+  std::vector<found> rows;
+  const group_ref self = except ? except->route_self() : group_ref();
+  const auto take = [&](std::vector<published_process> &&got, const group_ref &g) {
+    for (published_process &r : got)
+      if (r.owner == owner)
+        rows.push_back({std::move(r), g});
+  };
+  for (int pass = 0; pass < 2; ++pass) {
+    for (const group_ref &g : directory_.groups_of(owner)) {
+      if (except && g == self)
         continue;
-      const std::optional<directory_entry> e = directory_.find(r.pid);
-      if (e && e->group == g)
-        out.push_back(std::move(r));
+      std::vector<published_process> got;
+      g.visit([&](async_scheduler &s) { // under the handle's lock, then pub_mu_: nothing posted
+        got = s.published_rows();
+      });
+      take(std::move(got), g);
     }
   }
-  std::sort(out.begin(), out.end(),
-            [](const published_process &a, const published_process &b) { return a.pid < b.pid; });
-  out.erase(std::unique(out.begin(), out.end(),
-                        [](const published_process &a, const published_process &b) {
-                          return a.pid == b.pid;
-                        }),
-            out.end());
+  // Outside every visit (the directory's shard mutex is a leaf): one row per pid the directory
+  // still has in a group but `except` (a reaped one is gone, a moved-away one names no group),
+  // from the group it places the pid in, else (mid-move, its target's row not read) from the
+  // lowest group id that has one; of two reads of one group, the second.
+  std::stable_sort(rows.begin(), rows.end(),
+                   [](const found &a, const found &b) { return a.row.pid < b.row.pid; });
+  for (auto at = rows.begin(); at != rows.end();) {
+    const auto end = std::find_if(at, rows.end(),
+                                  [pid = at->row.pid](const found &f) { return f.row.pid != pid; });
+    const std::optional<directory_entry> e = directory_.find(at->row.pid);
+    if (e && e->group && !(except && e->group == self)) {
+      const found *pick = &*at;
+      for (auto f = std::next(at); f != end; ++f) {
+        const bool placed = f->group == e->group, pick_placed = pick->group == e->group;
+        if (placed != pick_placed ? placed : f->group.id() <= pick->group.id())
+          pick = &*f;
+      }
+      out.push_back(pick->row);
+    }
+    at = end;
+  }
   return out;
 }
 
