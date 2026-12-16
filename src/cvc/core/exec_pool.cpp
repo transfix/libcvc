@@ -250,6 +250,11 @@ struct pool_state {
   std::uint64_t host_first_skipped_since = 0;
   bool single_noted = false; // a single-manager group was kept on the caller (logged once)
   std::vector<std::string> notes;
+  // S2c.4: the workers that applied a worker_class other than normal, and those the OS refused,
+  // reported as each starts; the constructor waits for them all, then notes the result once.
+  unsigned class_reported = 0;
+  unsigned class_refused = 0;
+  std::condition_variable class_cv;
   std::vector<std::unique_ptr<boost::thread>> workers;
   // Numbers this pool's pump_all calls: a skipped group's (or host_first's) stamp is the call that
   // first skipped it, and the oldest stamp starts first (N1, S-M1). An app's groups are pumped by
@@ -1210,8 +1215,14 @@ void pool_state::worker_main(int index, bool p_core, bool place) {
   // No exception leaves a worker (td 4.17): a pump's is caught in pump_entry (pump_attached), and
   // they and finish_group (release) do not throw, so a group taken is always finished; anything
   // else ends the worker.
+  const bool classed = opts.worker_class != thread_class::normal;
+  bool class_taken = false;
   try {
     detail::apply_process_class_here();
+    // S2c.4: the workers' class, once, after the process class, so it is the class they run at;
+    // normal changes nothing. The result is reported below, and noted once by the constructor.
+    if (classed)
+      class_taken = set_current_thread_class(opts.worker_class);
     if (place)
       place_current_thread(opts.placement, static_cast<unsigned>(index - 1));
   } catch (...) {
@@ -1221,6 +1232,12 @@ void pool_state::worker_main(int index, bool p_core, bool place) {
   try {
     std::unique_lock<std::mutex> lk(m);
     w.id = std::this_thread::get_id();
+    if (classed) {
+      ++class_reported;
+      if (!class_taken)
+        ++class_refused;
+      class_cv.notify_all();
+    }
     bool woke = false; // back from a park nothing explains: an empty wake if it finds nothing
     bool spun = false; // spun since it last found work
     for (;;) {
@@ -2007,6 +2024,20 @@ exec_pool::exec_pool(const pool_options &opts) : impl_(std::make_unique<impl>())
     }
   }
   p.threads = static_cast<unsigned>(p.workers.size());
+  if (opts.worker_class != thread_class::normal && p.threads > 0) {
+    // S2c.4: the workers' class is best effort, and its result is logged (td 4.1; thread_class.h):
+    // each worker reports as it starts, and the result is noted once, for the owner's log.
+    std::unique_lock<std::mutex> lk(p.m);
+    p.class_cv.wait(lk, [&] { return p.class_reported >= p.threads; });
+    const char *name = opts.worker_class == thread_class::background ? "background" : "utility";
+    if (p.class_refused == 0)
+      p.notes.push_back("exec_pool: the " + std::to_string(p.threads) +
+                        " workers run at worker_class " + name);
+    else
+      p.notes.push_back("exec_pool: worker_class " + std::string(name) + ": the OS refused it on " +
+                        std::to_string(p.class_refused) + " of " + std::to_string(p.threads) +
+                        " workers");
+  }
 }
 
 exec_pool::~exec_pool() {

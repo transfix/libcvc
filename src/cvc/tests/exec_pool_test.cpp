@@ -5838,7 +5838,8 @@ TEST(PoolMove, AMoveWhosePidLeftAFailedSourceGoesOnWaiting) {
 //
 // S2c.3 (td 4.4, S2-Q13; D0): with pool_options::priority_weights, a group under a priority policy
 // advances its virtual time by a pump's seconds * 1024 / weight_of(its best_runnable), round-robin
-// groups by the seconds, and pump_all's LPT ties go to the better best_runnable. The pump counts
+// groups by the seconds, and pump_all's LPT ties go to the better best_runnable. S2c.4: the workers
+// take pool_options::worker_class as they start; the calling thread keeps its own. The pump counts
 // are counts (no time is asserted): the share's ratio is prio.groups_weighted's gate, not these.
 
 namespace {
@@ -6046,5 +6047,122 @@ TEST(ExecPoolS2c, P05_DeterministicRunsRepeatWithTheWeightsOn) {
     for (std::size_t i = 0; i < first.size(); ++i)
       EXPECT_EQ(first[i], names[i % 3])
           << (continuous ? "continuous" : "pump_all") << ", pump " << i;
+  }
+}
+
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+#include <cerrno>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
+
+namespace {
+
+// The calling thread's OS class as the platform reports it (thread_class.h's table): Windows'
+// thread priority, Linux's nice value, macOS's QoS class; nullopt where there is none to read.
+std::optional<int> p_class_here() {
+#if defined(_WIN32)
+  return GetThreadPriority(GetCurrentThread());
+#elif defined(__linux__) && !defined(__EMSCRIPTEN__)
+  errno = 0;
+  const int nice = getpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)));
+  if (nice == -1 && errno != 0)
+    return std::nullopt;
+  return nice;
+#elif defined(__APPLE__)
+  return static_cast<int>(qos_class_self());
+#else
+  return std::nullopt;
+#endif
+}
+
+// What p_class_here reads on a thread in thread_class::utility.
+std::optional<int> p_utility_reading() {
+#if defined(_WIN32)
+  return THREAD_PRIORITY_BELOW_NORMAL;
+#elif defined(__linux__) && !defined(__EMSCRIPTEN__)
+  return 5;
+#elif defined(__APPLE__)
+  return static_cast<int>(QOS_CLASS_UTILITY);
+#else
+  return std::nullopt;
+#endif
+}
+
+} // namespace
+
+// S2c.4: a pool's workers run at its worker_class (utility here), read by a native on the worker
+// pumping it; the calling thread's class is unchanged; the result is noted once (take_notes).
+// worker_class normal changes nothing (the workers read as a new thread does) and notes nothing.
+TEST(ExecPoolS2c, P06_WorkerClassReachesTheWorkersOnly) {
+  const std::optional<int> utility = p_utility_reading();
+  const std::optional<int> before = p_class_here();
+  if (!utility || !before)
+    GTEST_SKIP() << "no thread class to read on this platform";
+  std::optional<int> fresh; // a new thread's class: what a worker left at normal reads
+  std::thread([&fresh] { fresh = p_class_here(); }).join();
+  for (const cvc::thread_class cls : {cvc::thread_class::normal, cvc::thread_class::utility}) {
+    const bool classed = cls == cvc::thread_class::utility;
+    cvc::pool_options po;
+    po.threads = 2;
+    po.pump_steps = 200;
+    po.worker_class = cls;
+    cvc::exec_pool pool(po);
+    if (pool.threads() == 0)
+      GTEST_SKIP() << "no worker on this machine";
+    std::string noted;
+    for (const std::string &n : pool.take_notes())
+      if (n.find("worker_class") != std::string::npos)
+        noted += n + "\n";
+    // On Linux a thread can't take a nice value below the one it started with unprivileged: from
+    // a caller above 5, utility is refused, and noted so.
+    const bool refused = noted.find("refused") != std::string::npos;
+    if (!classed)
+      EXPECT_EQ(noted, "");
+    else if (refused)
+      EXPECT_GT(*before, *utility) << noted;
+    else
+      EXPECT_NE(noted.find("run at worker_class utility"), std::string::npos) << noted;
+    cvc::app app;
+    share_locks(app);
+    std::mutex m;
+    std::vector<std::pair<std::thread::id, std::optional<int>>> seen;
+    std::atomic<bool> fin{false};
+    environment_ptr env = env_with_fin(fin);
+    builtins::register_fn(env, "probe", [&](std::span<const value_t>) -> value_t {
+      const std::optional<int> c = p_class_here();
+      std::lock_guard<std::mutex> lock(m);
+      seen.emplace_back(std::this_thread::get_id(), c);
+      return nil_value();
+    });
+    exec_group g(opts_for(app, "classed"));
+    execute_options eo;
+    eo.env = env;
+    const int pid = g.execute(std::string("(begin (probe) (set i 0) (while (< i 2000) (begin "
+                                          "(probe) (set i (+ i 1)))) (fin) i)"),
+                              eo);
+    pool.attach(g);
+    const bool done = settles([&] { return fin.load(); }, 30.0);
+    pool.detach(g);
+    ASSERT_TRUE(done);
+    EXPECT_EQ(result_of(g, pid), "2000");
+    std::lock_guard<std::mutex> lock(m);
+    ASSERT_FALSE(seen.empty());
+    // The probes that ran on the caller, and those that read another class than the case expects
+    // (utility when it was taken; a new thread's at normal; nothing to expect once refused).
+    std::size_t on_caller = 0, other_class = 0;
+    for (const auto &[id, c] : seen) {
+      on_caller += id == std::this_thread::get_id();
+      other_class += classed ? !refused && c != utility : c != fresh;
+    }
+    EXPECT_EQ(on_caller, 0u) << "an any group was pumped on the caller";
+    EXPECT_EQ(other_class, 0u) << seen.size() << " probes; "
+                               << (classed ? "a worker is not at worker_class utility"
+                                           : "worker_class normal changed a worker's class");
+    EXPECT_EQ(p_class_here(), before) << "the calling thread's class changed";
   }
 }

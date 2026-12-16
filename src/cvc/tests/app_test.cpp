@@ -3869,3 +3869,21 @@ TEST(AppExecPool, S2cP_TheTreeSetsTheWeights) {
       << logged;
 #endif
 }
+
+// S2c.4 (td 4.13): app::exec_pool() reads state_exec.worker_class into the pool's options:
+// background, utility or normal; unset, normal. An unknown value is logged and normal used.
+TEST(AppExecPool, S2cP_TheTreeSetsTheWorkerClass) {
+  EXPECT_EQ(s2cp_options(nullptr, nullptr).worker_class, cvc::thread_class::normal);
+  for (const auto &[v, cls] :
+       {std::pair<const char *, cvc::thread_class>{"background", cvc::thread_class::background},
+        {"utility", cvc::thread_class::utility},
+        {"normal", cvc::thread_class::normal}})
+    EXPECT_EQ(s2cp_options("state_exec.worker_class", v).worker_class, cls) << v;
+  std::string logged;
+  EXPECT_EQ(s2cp_options("state_exec.worker_class", "idle", &logged).worker_class,
+            cvc::thread_class::normal);
+#ifndef USING_LOG4CPLUS_DEFAULT
+  EXPECT_NE(logged.find("state_exec.worker_class: unknown value 'idle'"), std::string::npos)
+      << logged;
+#endif
+}

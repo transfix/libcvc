@@ -1462,8 +1462,9 @@ new_app_lock_manager(cvc::app &app, bool pool_threads, std::string &note) {
 }
 
 // The pool's options from the tree (td 4.13): state_exec.threads (CVC_EXEC_THREADS first; a whole
-// number or auto), state_exec.cpu_set (performance or all), state_exec.deterministic and
-// state_exec.groups.priority_weights (S2c.3). An unknown value is noted and the default used.
+// number or auto), state_exec.cpu_set (performance or all), state_exec.deterministic,
+// state_exec.groups.priority_weights (S2c.3) and state_exec.worker_class (S2c.4: background,
+// utility or normal). An unknown value is noted and the default used.
 cvc::pool_options pool_options_from_state(cvc::state &root,
                                           std::vector<std::pair<unsigned, std::string>> &notes) {
   namespace se = cvc::state_exec;
@@ -1502,6 +1503,14 @@ cvc::pool_options pool_options_from_state(cvc::state &root,
            weights != "no")
     notes.emplace_back(1, "state_exec.groups.priority_weights: unknown value '" + weights +
                               "' (true or false); using false");
+  const std::string cls = se::detail::setting_value(root, "state_exec.worker_class").value_or("");
+  if (cls == "background")
+    o.worker_class = thread_class::background;
+  else if (cls == "utility")
+    o.worker_class = thread_class::utility;
+  else if (!cls.empty() && cls != "normal")
+    notes.emplace_back(1, "state_exec.worker_class: unknown value '" + cls +
+                              "' (background, utility or normal); using normal");
   return o;
 }
 
