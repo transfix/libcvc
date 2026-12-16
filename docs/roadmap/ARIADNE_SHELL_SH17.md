@@ -2305,10 +2305,10 @@ one.
   - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a mesh_lab's mesh, a
     mesh_lab's molecule (asked as `molecule_surface` with its params) and an fe_lab's volume are
     drawn from what the route sent, each asked with its file's bytes, nothing of them read here.
-- **Left for later** (SH17d-6e): the `mesh` and `sdf` data generators (`data: { generate: mesh }`
-  and `{ generate: sdf }`) parse the mesh file their params name in the shell, for an application
-  in a process of its own too: SH17d-3b counted generators as the host's code, and these two read
-  a stranger's bytes.
+- **Left for later** (SH17d-6e, below): the `mesh` and `sdf` data generators (`data: { generate:
+  mesh }` and `{ generate: sdf }`) parse the mesh file their params name in the shell, for an
+  application in a process of its own too: SH17d-3b counted generators as the host's code, and
+  these two read a stranger's bytes.
 
 **SH17d-6d: a model's clips and a DEM's samples, read in the process.** The two reads SH17d-6a
 refused for a node of an application in a process of its own now cross: an `animations:` clip
@@ -2375,7 +2375,44 @@ track's model, and a `dem` heightfield's `.npy`.
 - **Left for later** (SH17d-6f, after SH17d-6e): a `generated_world` node's `terrain_file` and
   its building library (`scene_generated_world.cpp`: `resolve_to_file`, then the world builder's
   `read_npy`) are still read in the shell for a node in a process. They are a stranger's files
-  parsed in the shell for an application in a process of its own, as 6e's generators' are.
+  parsed in the shell for an application in a process of its own, as 6e's generators' were.
+
+**SH17d-6e: the mesh and sdf data generators' files, parsed in the process.** `data: { generate:
+mesh }` and `{ generate: sdf }` (cvcGL's `register_mesh_data_generator` and
+`register_sdf_data_generator`) read the mesh file their params name. They run in the shell, as
+every generator does (SH17d-3b), so for an application in a process of its own that file was a
+stranger's bytes parsed in the shell. A sandboxed document may use no generator at all (the
+sandbox refuses one at mount); this is a local document's, run in its own process.
+
+- **Which requests.** One with `DataSpec::process` set, which `DataStore::bind` gives every
+  request made under a routed mount, generated ones too. With none, the generators read here, as
+  before.
+- **How.** The params' `mesh` is resolved here as a scene node's file is (`resolve_node_file`,
+  against the document's directory, then the working directory) and asked of the process through
+  the scene-source route of the request's scope: `read_scene_source_mesh`, or for a molecule file
+  `read_scene_source_molecule` with its `blobbiness`, `resolution`, `isovalue` and `hydrogens`
+  (6c's `molecule_surface`). The origin is the dataset's store node (`data.<key>`). What the
+  generator does with the mesh after, decimating to `triangles`, fitting, the SDF, is done here,
+  as 6a does an SDF node's. A built-in mesh (`stanford.bunny`) is made here, as 6a makes one.
+- **Never here instead.** With no route for its scope the load fails, *generate: mesh: its sandbox
+  process is not running*; a reply refused fails it in the route's words, prefixed the same way.
+- **A sandboxed caller's request.** A granted `data-generate` records its caller's principal
+  (`DataSpec::sandbox`, #1883), which makes it a dataset of its own; `bind` still gives it its
+  scope's route. Both hold: its file is resolved in its document's directory only, and the ask
+  carries the principal, so the process reads the file as a stranger's (`untrusted`), as it reads
+  a sandboxed document's scene sources.
+- **The app is held while it waits.** A generator runs holding the store's app, as a decoder does
+  (`with_app`), so the round trip to the process holds it too, as the generator's own work did
+  before. The reply comes on the process's pipe thread, never the frame thread, so the wait cannot
+  close on itself; the frame's `data-put` waits for it, as it waited for a generated world.
+- **Unchanged.** `sandbox_programs.cpp`, `ariadne.cpp` and the sandbox's format list.
+- **Tested** in `cvcgl_ariadne_realize` (`test_generators_from_a_process`): through a route that
+  records what it is asked, `generate: mesh` draws the mesh the route sent, fitted here to the
+  height asked; `generate: sdf` makes the SDF of it here; a molecule is asked for as
+  `molecule_surface` with its params; each file went with its bytes under its dataset's store
+  node; `stanford.bunny` is made here with nothing asked; a sandboxed caller's same request is a
+  dataset of its own, asked for with its principal; a request whose scope has no route fails
+  saying so.
 
 ### 5.6 As built in SH17f
 

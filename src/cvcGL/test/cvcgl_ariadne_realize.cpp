@@ -11,10 +11,12 @@
 
 #include <algorithm>
 #include <array>
+#include <boost/any.hpp>
 #include <chrono> // mesh_lab test: bounded waits on the node's worker lane
 #include <cmath>
 #include <cstdio>
 #include <cstring> // strstr: WebGL2's units, a draw that ran out
+#include <cvc/ariadne/data.h> // SH17d-6e the generators' requests
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_geometry.h>
 #include <cvc/ariadne/scene_water.h>   // scene_water_spec: the scene wind's case (O14)
@@ -41,6 +43,7 @@
 #include <cvc/gl/VolumeNode.h>
 #include <cvc/gl/ariadne/extensions.h>
 #include <cvc/gl/ariadne/lsystem_nodes.h>
+#include <cvc/gl/ariadne/mesh_nodes.h> // SH17d-6e molecule_surface_spec's defaults
 #include <cvc/gl/ariadne/scene_realize.h>
 #include <cvc/image/image.h>
 #include <cvc/ocean/sea_surface.h>                // F4: sea_fronts, what scene_fronts hands back
@@ -57,7 +60,10 @@
 #include <filesystem>          // mesh_lab / fe_lab sources: a temp "document directory"
 #include <fstream>             // a sandboxed mesh_lab's files
 #include <functional>
+#include <map>
+#include <mutex>
 #include <thread>
+#include <typeinfo>
 #include <vtkAbstractVolumeMapper.h>
 #include <vtkActor.h> // LOD test: a rung's material
 #include <vtkCamera.h>
@@ -886,6 +892,153 @@ static void test_scene_sources_from_a_process(cvc::app &app) {
   ca::set_scene_source_route(app, "ui.p", {});
 }
 
+// SH17d-6e the mesh and sdf data generators for a request of an application in a process of its
+// own (DataSpec::process): the mesh file their params name is asked of the process with its bytes,
+// a molecule's as its surface with its params; what they make of it (fitted, its SDF) is made
+// here. With no route for its scope the load fails saying so, and nothing is read here.
+static void test_generators_from_a_process(cvc::app &app) {
+  namespace ca = cvc::ariadne;
+  printf("== SH17d-6e: the mesh and sdf generators' files parsed in a process ==\n");
+  cvc::gl::ariadne::register_mesh_data_generator(app);
+  cvc::gl::ariadne::register_sdf_data_generator(app);
+  cvc_test::TempFiles files;
+  const auto junk = [&files](const std::string &name) {
+    const std::string path = files.add(name).generic_string();
+    std::ofstream(path, std::ios::binary) << "not " << name << ", for the route to parse";
+    return path;
+  };
+  const std::string mesh = junk("ari_generated.off"), mol = junk("ari_generated.pdb");
+  std::mutex mu; // the route runs on the load's worker thread
+  std::vector<ca::SceneSourceAsk> asks;
+  ca::set_scene_source_route(app, "ui.g", [&](cvc::app &, const ca::SceneSourceAsk &ask) {
+    {
+      std::lock_guard<std::mutex> l(mu);
+      asks.push_back(ask);
+    }
+    auto tet = std::make_shared<cvc::geometry>(); // a closed tetrahedron, 1 tall
+    for (const auto &pt : {std::array<double, 3>{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}})
+      tet->points().push_back({pt[0], pt[1], pt[2]});
+    for (const auto &tri : {std::array<unsigned int, 3>{0, 2, 1}, {0, 1, 3}, {0, 3, 2}, {1, 2, 3}})
+      tet->tris().push_back({tri[0], tri[1], tri[2]});
+    ca::SceneSourceDecoded d;
+    d.mesh = tet;
+    return d;
+  });
+  const std::shared_ptr<ca::DataStore> store = ca::DataStore::of(app);
+  cvc::state &root = cvc::state::instance(app);
+  const auto said = [](const std::string &what, const std::string &error) {
+    return error.empty() ? what : what + " -- " + error;
+  };
+  const auto make = [&](const std::string &name, const std::string &generate,
+                        const std::string &params, const std::string &scope,
+                        const std::string &sandbox = std::string()) {
+    ca::DataSpec s;
+    s.name = name;
+    s.generate = generate;
+    s.params = params;
+    s.process = scope;
+    s.sandbox = sandbox; // a sandboxed caller's, as data-generate records it
+    const std::string node = store->bind("gen6e", s);
+    store->wait(node, 120.0);
+    return node;
+  };
+
+  const std::string m =
+      make("m", "mesh", "{\"mesh\": \"" + mesh + "\", \"fit\": {\"height\": 4}}", "ui.g");
+  std::shared_ptr<const cvc::geometry> g;
+  try {
+    g = boost::any_cast<std::shared_ptr<const cvc::geometry>>(root(m + ".geometry").data());
+  } catch (const boost::bad_any_cast &) {
+  }
+  const cvc::bounding_box e = g ? g->extents() : cvc::bounding_box();
+  chk(g && g->const_points().size() == 4 && std::fabs((e.maxz - e.minz) - 4.0) < 1e-6,
+      said("generate: mesh: the mesh its process sent, fitted here to 4 tall",
+           root(m + ".error").value()));
+
+  const std::string s = make("s", "sdf", "{\"mesh\": \"" + mesh + "\", \"dim\": 8}", "ui.g");
+  std::shared_ptr<const cvc::volume> v;
+  try {
+    v = boost::any_cast<std::shared_ptr<const cvc::volume>>(root(s + ".volume").data());
+  } catch (const boost::bad_any_cast &) {
+  }
+  const std::string sdf_error = root(s + ".error").value();
+  chk((v && v->XDim() == 8 && v->ZDim() == 8) ||
+          (!v && sdf_error.find("CVC_ENABLE_SDF") != std::string::npos),
+      said("generate: sdf: the SDF of the mesh its process sent, made here", sdf_error));
+
+  const std::string p =
+      make("p", "mesh", "{\"mesh\": \"" + mol + "\", \"resolution\": 2, \"isovalue\": 10}", "ui.g");
+  chk(root(p + ".geometry").data().type() == typeid(std::shared_ptr<const cvc::geometry>),
+      said("generate: mesh: a molecule's surface, made in its process",
+           root(p + ".error").value()));
+
+  const std::string b = make("b", "mesh", "{\"mesh\": \"stanford.bunny\"}", "ui.g");
+  std::shared_ptr<const cvc::geometry> bunny;
+  try {
+    bunny = boost::any_cast<std::shared_ptr<const cvc::geometry>>(root(b + ".geometry").data());
+  } catch (const boost::bad_any_cast &) {
+  }
+  chk(bunny && bunny->const_points().size() > 4,
+      said("generate: mesh: a built-in mesh (stanford.bunny) is made here, not asked for",
+           root(b + ".error").value()));
+
+  // A sandboxed caller's request in a process app (data-generate records its principal; bind adds
+  // the route): its own dataset, still parsed in the process, and asked for with its principal so
+  // the process reads it as a stranger's. Neither drops the other.
+  const std::string principal =
+      "file:" + std::filesystem::path(mesh).parent_path().generic_string();
+  const std::string gs = make(
+      "gm", "mesh", "{\"mesh\": \"" + mesh + "\", \"fit\": {\"height\": 4}}", "ui.g", principal);
+  std::shared_ptr<const cvc::geometry> sg;
+  try {
+    sg = boost::any_cast<std::shared_ptr<const cvc::geometry>>(root(gs + ".geometry").data());
+  } catch (const boost::bad_any_cast &) {
+  }
+  chk(gs != m && sg && sg->const_points().size() == 4,
+      said("a sandboxed caller's same request is a dataset of its own, made from what its process "
+           "sent",
+           root(gs + ".error").value()));
+
+  const std::string lost = make("l", "mesh", "{\"mesh\": \"" + mesh + "\"}", "ui.none");
+  chk(root(lost + ".error").value().find("its sandbox process is not running") != std::string::npos,
+      said("a request whose scope has no route fails saying so", root(lost + ".error").value()));
+
+  std::vector<std::string> seen;
+  {
+    std::lock_guard<std::mutex> l(mu);
+    const std::map<std::string, std::string> dataset{{m, "m"}, {s, "s"}, {p, "p"}, {gs, "gs"}};
+    for (const ca::SceneSourceAsk &a : asks) {
+      const auto d = dataset.find(a.node);
+      seen.push_back((d == dataset.end() ? a.node : d->second) + " " + a.key + " " + a.as + " " +
+                     a.name + " " + (a.bytes ? *a.bytes : std::string("(none)")) +
+                     (a.params.empty() ? std::string() : " " + a.params) +
+                     (a.sandbox.empty() ? std::string() : " [" + a.sandbox + "]"));
+    }
+  }
+  for (const std::string &x : seen)
+    printf("     asked: %s\n", x.c_str());
+  const auto named = [](const std::string &path, const std::string &as) {
+    return std::filesystem::path(path).filename().string() + " not " + as +
+           ", for the route to parse";
+  };
+  const ca::MoleculeSurfaceParams want_p = [] {
+    ca::MoleculeSurfaceParams q;
+    q.blobbiness = cvc::gl::ariadne::molecule_surface_spec().blobbiness;
+    q.resolution = 2;
+    q.isovalue = 10;
+    return q;
+  }();
+  const std::vector<std::string> want{"m mesh mesh " + named(mesh, "ari_generated.off"),
+                                      "s mesh mesh " + named(mesh, "ari_generated.off"),
+                                      "p mesh molecule_surface " + named(mol, "ari_generated.pdb") +
+                                          " " + ca::molecule_surface_params_json(want_p),
+                                      "gs mesh mesh " + named(mesh, "ari_generated.off") + " [" +
+                                          principal + "]"};
+  chk(seen == want, "each file went to its process as its bytes, under its dataset's store node, "
+                    "a sandboxed caller's with its principal");
+  ca::set_scene_source_route(app, "ui.g", {});
+}
+
 #ifdef CVC_ENABLE_LIBIGL
 // SH17d-6c mesh_lab's source mesh and its molecule's surface, and fe_lab's volume, from a node's
 // process: what the route sent is drawn, each file asked for with its bytes, nothing read here.
@@ -1330,6 +1483,7 @@ int main() {
   }
 
   test_scene_sources_from_a_process(app);
+  test_generators_from_a_process(app);
 
   // ── material: { texture } -> an image is read + applied through the mesh UVs ──
   {
