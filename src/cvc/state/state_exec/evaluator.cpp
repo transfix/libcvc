@@ -11,6 +11,7 @@
 #include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/heap.h> // track_captured_env
 #include <cvc/state/state_exec/parser.h>
+#include <string_view>
 #include <thread>
 
 namespace cvc::state_exec {
@@ -489,7 +490,10 @@ value_t evaluator::do_assign(const std::vector<value_t> &args, const environment
     env->set(plan.name->name, val);
     return val;
   }
-  const std::size_t segments = plan.callee == detail::kStatePut ? plan.operands.size() : 0;
+  // Compare the names, not the pointers: each translation unit has its own copy of the literal,
+  // and only a linker that merges them (a release build's) makes the two addresses equal.
+  const std::size_t segments =
+      std::string_view(plan.callee) == detail::kStatePut ? plan.operands.size() : 0;
   return call_form(plan.callee, plan.operands, &args[1], segments, "<-", env);
 }
 
