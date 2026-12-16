@@ -352,6 +352,10 @@ struct exec_coordinator::pool_state {
   std::vector<own_group> own;
   std::vector<std::uint64_t> job_seen;
   std::uint64_t own_made = 0; // names
+  // The attaching thread's: the job groups whose attach after a failure threw (R2a N-6), room for
+  // each reserved at attach. The set still places in them (it has no way not to): service_jobs
+  // attaches each again when it can and, until then, kills what is placed there.
+  std::vector<exec_group *> unattached;
   // The attaching thread's: service_jobs is on its stack (pool work, below).
   bool servicing = false;
   std::mutex submit_mu;
@@ -521,6 +525,7 @@ void exec_coordinator::attach_pool(cvc::app &app, int groups) {
   for (exec_group *g : ps->job_groups)
     ps->job_routes.push_back(g->route());
   ps->job_seen.assign(ps->job_groups.size(), ~std::uint64_t{0});
+  ps->unattached.reserve(ps->job_groups.size()); // service_jobs' push never allocates
   std::unique_lock<std::shared_mutex> lock(pool_mu_);
   pool_ = std::move(ps);
   pool_on_.store(true, std::memory_order_release);
@@ -558,6 +563,13 @@ bool exec_coordinator::service_jobs() {
     }
   }
 
+  // Every ended process of `s` reaped, under its token.
+  const auto reap_finished = [&](async_scheduler &s) {
+    for (const process_info &info : s.list_processes())
+      if (is_finished(info.status))
+        s.reap(info.pid);
+  };
+
   // The groups whose pump failed (their processes killed with "internal error"), detached by
   // take_failed: an own group is dropped; a job group is logged, counted and attached again, so
   // its placements (it has the fewest live processes now) are pumped (never a crash). take_failed
@@ -585,10 +597,54 @@ bool exec_coordinator::service_jobs() {
     try {
       pool.attach(*failed);
     } catch (...) {
+      ps->unattached.push_back(failed); // reserved
       note = "exec_coordinator '" + node_id_ + "': job group '" + failed->opts().name +
-             "' failed, and attaching it again threw: " + what_of(std::current_exception());
+             "' failed, and attaching it again threw (" + what_of(std::current_exception()) +
+             "): what is placed there is killed until it attaches";
     }
     ps->app->log(1, note);
+  }
+
+  // R2a N-6: a job group whose attach threw, which the set still places in and nothing pumps:
+  // attached again once that works; until then what is placed there is made (its spawn entries
+  // drained), killed and reaped here, under its token, so no job waits on it.
+  for (std::size_t i = 0; i < ps->unattached.size();) {
+    exec_group &g = *ps->unattached[i];
+    try {
+      pool.attach(g);
+      ps->unattached.erase(ps->unattached.begin() + static_cast<std::ptrdiff_t>(i));
+      ps->app->log(1, "exec_coordinator '" + node_id_ + "': job group '" + g.opts().name +
+                          "' is attached again");
+      did = true;
+      continue;
+    } catch (...) {
+    }
+    std::size_t killed = 0;
+    try {
+      pool.with_group(g, [&] {
+        async_scheduler &s = g.sched();
+        try {
+          s.drain_ingress();
+        } catch (...) {
+          // What it applied is killed below; the rest is drained at the next service_jobs.
+        }
+        for (const process_info &info : s.list_processes())
+          if (!is_finished(info.status) &&
+              s.kill(info.pid, "its job group is not attached: its pump failed, and attaching "
+                               "it again threw"))
+            ++killed;
+        reap_finished(s);
+      });
+    } catch (...) {
+      // Its token held elsewhere (a kill_owner's drain): tried again at the next service_jobs.
+    }
+    if (killed > 0) {
+      did = true;
+      ps->app->log(1, "exec_coordinator '" + node_id_ + "': killed " + std::to_string(killed) +
+                          " job(s) placed in job group '" + g.opts().name +
+                          "', which is not attached");
+    }
+    ++i;
   }
 
   // The own-group submissions queued (by other threads, or by callbacks in pool work), each in a
@@ -644,9 +700,7 @@ bool exec_coordinator::service_jobs() {
     bool empty = false;
     pool.with_group(g, [&] {
       async_scheduler &s = g.sched();
-      for (const process_info &info : s.list_processes())
-        if (is_finished(info.status))
-          s.reap(info.pid);
+      reap_finished(s);
       empty = s.process_count() == 0 && s.live_processes() == 0;
     });
     return empty;

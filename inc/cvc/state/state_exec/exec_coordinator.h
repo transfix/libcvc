@@ -190,9 +190,10 @@ public:
   /// groups left with no process. Whether it did anything. Nothing with no pool attached.
   /// A job's callback that runs inside it (pool work: here, in a pool callback or a pump of the
   /// coordinator's groups) has its own-group submissions queued for the next call, and its
-  /// detach_pool refused. A failed group that is not the coordinator's (one the host attached on
-  /// this thread) is logged and left detached: a host attaches no other group on the coordinator's
-  /// attaching thread.
+  /// detach_pool refused. A failed job group is attached again; one whose attach throws is tried
+  /// again at each call, and what is placed there is killed meanwhile (the set still places in it).
+  /// A failed group that is not the coordinator's (one the host attached on this thread) is logged
+  /// and left detached: a host attaches no other group on the coordinator's attaching thread.
   bool service_jobs();
   /// The attaching thread, outside pool work (service_jobs, a pool callback, a pump of the
   /// coordinator's groups; std::logic_error there, before anything is torn down): kill this
