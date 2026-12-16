@@ -317,12 +317,13 @@ std::string what_of(std::exception_ptr e) {
 // reaps and tears them down outside their pumps, under their tokens (exec_pool::with_group). Any
 // thread submits (spawn_set::spawn places from any thread; an own-group job off the attaching
 // thread is queued for service_jobs), controls (exec_router::post_control) and reads (the groups'
-// published rows through their handles, group_ref::visit), holding pool_mu_ shared throughout. Lock
-// order: pool_mu_, then submit_mu (the max_processes check and the post it admits, so concurrent
-// submissions don't pass one check together), then mu (a leaf), then the pool's own (a group_ref's
-// lock, a spawn set's, an ingress mutex, its notifier's, the pool's). Nothing the coordinator posts
-// carries a done or hook of its own, so no post calls back into it; and it sends no message while
-// it holds any of these.
+// published rows through their handles, group_ref::visit), holding pool_mu_ shared throughout,
+// except for start_own on the attaching thread, made once it is released, since it may run a
+// host callback that calls in again (R2a N-1). Lock order: pool_mu_, then submit_mu (the
+// max_processes check and the post it admits, so concurrent submissions don't pass one check
+// together), then mu (a leaf), then the pool's own (a group_ref's lock, a spawn set's, an ingress
+// mutex, its notifier's, the pool's). Nothing the coordinator posts carries a done or hook of its
+// own, so no post calls back into it; and it sends no message while it holds any of these.
 //
 // Pool work (R2a SF-1, N-7): service_jobs, a pool callback (a deferred on_complete or a host body,
 // which pump_host, wait_for_work, with_group and detach run) and a pump of one of the coordinator's
@@ -742,9 +743,15 @@ submit_result exec_coordinator::submit_pool(const std::string &script, const exe
     }
   }
   // An own group, made on the attaching thread now; elsewhere the job waits for the next
-  // service_jobs and the result is pending, as a forwarded submission's is.
-  if (start_here)
+  // service_jobs and the result is pending, as a forwarded submission's is. Made after pool_mu_ is
+  // released (R2a N-1): its execute's with_group may run host callbacks, which may submit or route
+  // a control (pool_mu_ shared, taken again) or detach the pool (refused: pool work). Safe
+  // unlocked: only the attaching thread, this one, frees ps, in detach_pool, which a callback here
+  // can't reach.
+  if (start_here) {
+    attached.unlock();
     pid = ps->start_own(script, std::move(v));
+  }
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
     ++stats_.submissions_received;

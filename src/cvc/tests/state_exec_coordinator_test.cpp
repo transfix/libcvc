@@ -2699,6 +2699,37 @@ TEST(CoordinatorPool, MaxProcessesCountsAJobBeingStartedOnce) {
   }
 }
 
+// R2a N-1: start_own runs once the submission released pool_mu_, so a host callback in its execute
+// that calls in again takes no second shared hold. While it runs ("own_started"), another
+// thread's exclusive hold (pool_test_point_for_test, which keeps the point set) is not kept
+// waiting; under the shared hold it waited until the submission returned.
+TEST(CoordinatorPool, StartOwnRunsOutsidePoolMu) {
+  std::mutex m;
+  std::condition_variable cv;
+  bool probed = false;
+  bool probed_inside = false;
+  std::thread prober;
+  o_world w(0);
+  w.coord.attach_pool(w.app, 1);
+  pool_test_point_for_test(w.coord, [&](const char *point) {
+    if (std::strcmp(point, "own_started") != 0 || prober.joinable())
+      return;
+    prober = std::thread([&] {
+      pool_test_point_for_test(w.coord, [](const char *) {});
+      f1_set(m, cv, probed);
+    });
+    probed_inside = f1_wait(m, cv, probed);
+  });
+  const submit_result r =
+      w.coord.submit(o_recv("s2co.n1"), w.job("own"), exec_coordinator::job_group::own);
+  if (prober.joinable())
+    prober.join();
+  pool_test_point_for_test(w.coord, nullptr);
+  EXPECT_TRUE(r.accepted) << r.error;
+  EXPECT_GE(r.pid, 0);
+  EXPECT_TRUE(probed_inside) << "start_own ran under pool_mu_: an exclusive hold waited for it";
+}
+
 // R2a N-7 and U-1: detach_pool from a job's callback (pool work: inline in service_jobs' pump at
 // threads 0, a host entry at threads 2) is refused with std::logic_error before anything is torn
 // down; the pool stays attached and runs the next job, and detach_pool outside pool work leaves
