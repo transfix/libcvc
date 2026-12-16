@@ -84,7 +84,8 @@ TEST(NavRunCollection, MembersResolveToTheirWorldsParams) {
   const run_collection c = run_collection::open({dir.string()});
   ASSERT_EQ(c.episodes().size(), 5u);
   ASSERT_EQ(c.trainings().size(), 1u);
-  EXPECT_EQ(c.trainings()[0].text("history"), (dir / "runs/h.jsonl").lexically_normal().string());
+  EXPECT_EQ(c.trainings()[0].text("history"),
+            (dir / "runs/h.jsonl").lexically_normal().generic_string());
   for (int k = 0; k < 4; ++k) {
     const run_row &r = c.episodes()[static_cast<std::size_t>(k)];
     const auto spec = fam.member(static_cast<std::uint64_t>(10000 + k));
@@ -337,7 +338,8 @@ TEST(NavRunCollection, ADirectoryOfRunLogsAndHistoriesIndexesItself) {
   EXPECT_EQ(c.episodes()[1].num("metrics.reach"), 0.5);
   EXPECT_EQ(c.episodes()[1].num("metrics.success"), 0.0);
   EXPECT_EQ(c.episodes()[1].num("metrics.makespan_s"), 12.0);
-  EXPECT_EQ(c.episodes()[0].text("log"), (dir / "logs" / "run.cvcrun").lexically_normal().string());
+  EXPECT_EQ(c.episodes()[0].text("log"),
+            (dir / "logs" / "run.cvcrun").lexically_normal().generic_string());
   ASSERT_EQ(c.trainings().size(), 1u);
   EXPECT_EQ(c.trainings()[0].text("family"), "f1");
   EXPECT_EQ(c.trainings()[0].text("role"), "train");
@@ -371,4 +373,21 @@ TEST(NavRunCollection, NotAnIndexIsRefused) {
                               "\n");
   EXPECT_THROW(run_collection::open({(dir / "x.runs.jsonl").string()}), std::runtime_error);
   EXPECT_THROW(run_collection::open({(dir / "missing").string()}), std::runtime_error);
+}
+
+TEST(NavRunCollection, AParentOfIndexedDirectoriesReadsThemAll) {
+  cvc_test::TempPath dir("nav_runs_parent");
+  const auto fam = cvc::world::world_family::from_json(kFamily);
+  for (const char *cell : {"cell_a", "cell_b"}) {
+    write(dir / cell / "town.family.json", kFamily);
+    write(dir / cell / "index.jsonl",
+          header() + episode(fam.id(), 1, cell, 0, 0, 1.0) + episode(fam.id(), 2, cell, 0, 0, 0.0));
+  }
+  const run_collection c = run_collection::open({dir.string()});
+  ASSERT_EQ(c.episodes().size(), 4u);
+  EXPECT_EQ(c.episodes()[0].text("policy"), "cell_a");
+  EXPECT_EQ(c.episodes()[3].text("policy"), "cell_b");
+  for (const run_row &r : c.episodes())
+    EXPECT_EQ(r.num("world.resolved"), 1.0); // each cell's family, relative to its own index
+  EXPECT_TRUE(c.notes().empty());
 }

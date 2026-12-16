@@ -660,7 +660,8 @@ TEST_F(Move, NoAnswerIn5sRollsItBack) {
 
 // SH17 turned on while it runs here: it moves, its on_tick: resident with it (the same pid, so
 // not started again) and its init: not run again; then the shell's (kill pid) for that pid stops
-// it there, where it is restarted with a pid of its process's own.
+// it there, where it is restarted with a pid of its process's own. Its badge, empty here, says
+// "not isolated" there (4.7: no platform confines that process until SH17e).
 TEST_F(Move, TurningTheSettingOnMovesARunningApplication) {
   Shell s(dir);
   s.load();
@@ -669,10 +670,13 @@ TEST_F(Move, TurningTheSettingOnMovesARunningApplication) {
   const std::string rpid = s.get("rpid");
   ASSERT_FALSE(rpid.empty());
   EXPECT_FALSE(s.process());
+  EXPECT_EQ(val(s.app, "ui.shell.apps.boxed.badge"), "");
   cvc::state::instance(s.app)("ui.shell.settings.processes.own").value("1");
   ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
       << posted(s.app, "was not moved");
   EXPECT_EQ(s.shell_processes_in_app(), 0u);
+  EXPECT_FALSE(s.process()->confined());
+  EXPECT_EQ(val(s.app, "ui.shell.apps.boxed.badge"), "not isolated");
   const int ticks = std::atoi(s.get("ticks").c_str());
   ASSERT_TRUE(s.pump_until([&] { return std::atoi(s.get("ticks").c_str()) > ticks + 3; }))
       << "its resident ticks there";

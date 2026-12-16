@@ -266,6 +266,17 @@ public:
   cycle_registry *registry() const noexcept { return registry_; }
   /// Use `s` (null: none) for math.random, in its evaluation context. The owner keeps it alive.
   void set_random_stream(random_stream *s);
+  /// DSL coverage (coverage.h): count what its processes run into a shard of its own, bound in
+  /// its evaluation context, and register the scripts it parses (and its spawns') in `r`. The
+  /// shard merges into `r` when the scheduler goes, at merge_coverage(), and when coverage is set
+  /// again (null: off, after merging what was counted). The owner keeps `r` alive past the
+  /// scheduler. Call it while nothing steps the scheduler (an exec_group's options::coverage
+  /// calls it as the group is made).
+  void set_coverage(coverage_registry *r);
+  coverage_registry *coverage() const noexcept { return coverage_; }
+  /// Merge what the shard counted so far into the registry set_coverage() gave (nothing without
+  /// one). Only while nothing steps the scheduler: between pumps, or under its pump token.
+  void merge_coverage();
   /// The context its processes' steps run in (exec_context): its registry and random stream, and
   /// during a step the step's deadline and allocation guard. An exec_group's pump sets the group
   /// in it.
@@ -876,6 +887,8 @@ public:
   /// at submit) unless the host sets it.
   void set_parser_defaults(const parse_options &defaults) {
     parser_defaults_ = defaults;
+    if (coverage_) // set_coverage's registry stays
+      parser_defaults_.coverage = coverage_;
     submit_valid_ = false;
   }
   const parse_options &parser_defaults() const { return parser_defaults_; }
@@ -1277,6 +1290,9 @@ private:
   random_stream *random_ = nullptr;
   std::shared_ptr<std::atomic<int>> pid_source_;
   std::atomic<std::thread::id> pump_owner_{};
+  /// DSL coverage (set_coverage): the registry, and the shard its evaluation context counts into.
+  coverage_registry *coverage_ = nullptr;
+  std::unique_ptr<coverage_shard> coverage_shard_;
 
   /// Stage 2 (S2a): the last run loop's report (last_run_report), and the long-step monitor's
   /// sink, default threshold and count.

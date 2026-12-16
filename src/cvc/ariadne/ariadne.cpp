@@ -32,6 +32,7 @@
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/data.h>     // ARIADNE_SHELL.md 4.3 a mount's datasets, bound as it opens
 #include <cvc/ariadne/doc_args.h> // ARIADNE_SHELL.md 4.6 a mount's command line
+#include <cvc/ariadne/doc_coverage.h> // ACV-5 the runtime layer of document coverage
 #include <cvc/ariadne/files.h>    // §10.8 (file-pick): the files the app's programs hold
 #include <cvc/ariadne/grants.h>   // ARIADNE_SHELL.md 4.5 what a mount asks for and holds
 #include <cvc/ariadne/icons.h>    // §5.22 a tray icon's named glyphs
@@ -879,6 +880,18 @@ std::string run_scoped_program(cvc::app &app, const std::string &prefix, const s
 }
 } // namespace
 
+namespace {
+// ACV-5 how an init: script ended (run_scoped_program's report: empty when it finished), counted
+// against its text. Its scope's functions come before it: doc_coverage finds the script after them.
+CVC_ARI_NOINLINE void cov_init_ended(doc_coverage &t, const std::string &script,
+                                     const std::string &e) {
+  t.program_started(script);
+  t.program_ended(script, e.empty()                                         ? program_end::ok
+                          : e.find("did not complete") != std::string::npos ? program_end::killed
+                                                                            : program_end::raised);
+}
+} // namespace
+
 bool run_init(cvc::app &app, const std::string &prefix, const std::string &script,
               std::vector<std::string> *errors, const std::function<bool(const std::string &)> &has,
               const ActionIntrinsicProvider &own, std::uint64_t max_bytes) {
@@ -893,6 +906,8 @@ bool run_init(cvc::app &app, const std::string &prefix, const std::string &scrip
   static constexpr double kInitMaxSeconds = 5.0;
   const std::string e =
       run_scoped_program(app, prefix, script, kInitMaxSteps, kInitMaxSeconds, max_bytes, has, own);
+  if (coverage_tables *cov = exec_coverage(app)) [[unlikely]]
+    cov_init_ended(cov->doc, script, e);
   if (!e.empty()) {
     err("ari: init: script " + e);
     return false;
@@ -2619,6 +2634,13 @@ struct Runtime::Impl {
   // with no reactive fields pays nothing), plus de-duplicated diagnostics surfaced by
   // take_reactive_warnings(). reactive_warned keeps the dedup set across drains.
   std::unique_ptr<ReactiveEngine> reactive;
+  // ACV-5 (PLAN 3.3) the document coverage table while coverage is on (CVC_ARI_COVERAGE), else
+  // null: each hook below is this one check. cov_clean_: the last predicate() was evaluated (not
+  // skipped by the budget, no error), so its value counts.
+  doc_coverage *cov_ = nullptr;
+  bool cov_clean_ = false;
+  CVC_ARI_NOINLINE void cov_emitted(const Widget &w);
+  CVC_ARI_NOINLINE void cov_predicate(const Widget &w, doc_predicate which, bool value);
   // register_read_function's, bound into the engine when it is made, and into a live one at once.
   std::map<std::string, Runtime::ReadFunction> read_functions;
   double reactive_budget = 0.030; // set_reactive_frame_budget; the engine's default
@@ -3868,8 +3890,8 @@ struct Runtime::Impl {
     bool awaiting_hello = false; // its first process is starting: it opens once that answers
     std::shared_ptr<SandboxProcess> process;
     // SH17b its state across that process's pipe, while the process runs and it is open; and
-    // whether it asked for a process this shell cannot start (SH17-Q9: it runs here, "not
-    // isolated").
+    // whether it is "not isolated": it asked for a process this shell cannot start (SH17-Q9: it
+    // runs here), or its process is one the OS does not confine (4.7: every one until SH17e).
     std::unique_ptr<SandboxReplica> replica;
     // SH17d its data, decoded in that process: the route the data store sends its requests to.
     std::shared_ptr<SandboxDecodeRoute> decodes;
@@ -3902,6 +3924,8 @@ struct Runtime::Impl {
   Processes processes_of(const ProcessesSpec &spec, const std::string &scope) const;
   bool wants_own_process(const MountSlot &slot, const Widget &w) const;
   std::string start_sandbox(MountSlot &slot); // "" started, else why not
+  // 4.7 its process answered: "not isolated" unless the OS confines that process.
+  void note_confinement(const std::string &sub, MountSlot &slot);
   void open_or_start(MountSlot &slot, const Widget &w);
   void stop_sandboxed(const std::string &sub, MountSlot &slot, const std::string &why);
   void watch_sandboxes();
@@ -4117,6 +4141,7 @@ struct Runtime::Impl {
   bool open_by_opening(MountSlot &slot, const MountsSpec &spec, const MountResult &r,
                        const std::string &sub);
   std::string sheet_badge(const MountSlot &slot) const; // its origin and how far it is trusted
+  void set_badge(const std::string &sub, MountSlot &slot); // the slot's badge, and badges_
   void emit_sheet_window();
   bool sheet_answered(const std::string &sub, const MountSlot &slot) const;
   void answer_sheet(const std::string &sub, const std::string &how);
@@ -4463,6 +4488,8 @@ struct Runtime::Impl {
 
 bool Runtime::Impl::predicate(const std::string &src, bool dflt) {
   const ReactiveEngine::Outcome o = ensure_reactive().eval_bool(src, dflt);
+  if (cov_) [[unlikely]]
+    cov_clean_ = !o.skipped && o.error.empty();
   if (o.skipped) {
     // The frame's budget ran out before it (a slow frame in wasm, a big feed): keep last frame's
     // answer rather than hide or disable the widget for a frame, which flickers it; never ran, the
@@ -4481,19 +4508,55 @@ bool Runtime::Impl::predicate(const std::string &src, bool dflt) {
 bool Runtime::Impl::visible(const Widget &w) {
   if (w.visible_when.empty())
     return true;
-  return predicate(w.visible_when, /*dflt=*/false);
+  const bool v = predicate(w.visible_when, /*dflt=*/false);
+  if (cov_) [[unlikely]]
+    cov_predicate(w, doc_predicate::visible_when, v);
+  return v;
 }
 
 bool Runtime::Impl::disabled(const Widget &w) {
   if (w.enabled_when.empty() && w.disabled_when.empty())
     return false;
   // enabled_when falsy -> disabled (fail-safe dflt=false: a broken predicate disables).
-  if (!w.enabled_when.empty() && !predicate(w.enabled_when, /*dflt=*/false))
-    return true;
+  if (!w.enabled_when.empty()) {
+    const bool on = predicate(w.enabled_when, /*dflt=*/false);
+    if (cov_) [[unlikely]]
+      cov_predicate(w, doc_predicate::enabled_when, on);
+    if (!on)
+      return true;
+  }
   // disabled_when truthy -> disabled (fail-safe dflt=true: a broken predicate disables).
-  if (!w.disabled_when.empty() && predicate(w.disabled_when, /*dflt=*/true))
-    return true;
+  if (!w.disabled_when.empty()) {
+    const bool off = predicate(w.disabled_when, /*dflt=*/true);
+    if (cov_) [[unlikely]]
+      cov_predicate(w, doc_predicate::disabled_when, off);
+    if (off)
+      return true;
+  }
   return false;
+}
+
+// ACV-5 (PLAN 2.2) a widget the walk reached past its visibility gate. A window, a menu and a
+// dialog count when they open (emit_node's cases, emit_dialog_widget), a mounts: slot as a
+// document opens in it (open_mount); a context menu's items as it opens and draws them.
+void Runtime::Impl::cov_emitted(const Widget &w) {
+  switch (w.kind) {
+  case Kind::Window:
+  case Kind::Menu:
+  case Kind::MessageDialog:
+  case Kind::FileDialog:
+  case Kind::Mounts:
+    return;
+  default:
+    cov_->realized(w.origin);
+  }
+}
+
+// ACV-5 one arm of a widget's predicate, when it was evaluated (not kept from a frame before, no
+// error): the arm it took this time.
+void Runtime::Impl::cov_predicate(const Widget &w, doc_predicate which, bool value) {
+  if (cov_clean_)
+    cov_->predicate(w.origin, which, value);
 }
 
 namespace {
@@ -5237,8 +5300,13 @@ void Runtime::Impl::emit_container(const Widget &w) {
   // §6.6 the root's and a mount's functions are the ones programs started in its subtree get.
   if (w.functions)
     fn_stack.push_back(w.functions.get());
-  // §3.0.2 `max_width:` the children's line at most that wide, the column centred in a wider room
-  // (a feed's cards in a maximized window). Pushed first, so it ends after the group's own frame.
+  // §3.0.2 `scroll: true` the children in a region of the room left below, which scrolls them;
+  // `max_width:` their line at most that wide, the column centred in a wider room (a feed's cards
+  // in a maximized window). Pushed first, so they end after the group's own frame, the region last.
+  if (w.scroll) {
+    b.begin_scroll(grid_id(w).c_str());
+    push_then([this] { backend->end_scroll(); });
+  }
   if (w.max_width > 0.0) {
     b.begin_max_width(static_cast<float>(w.max_width));
     push_then([this] { backend->end_max_width(); });
@@ -5767,6 +5835,8 @@ void Runtime::Impl::emit_context_menu(const Widget &w, ContextMenuOver over,
 void Runtime::Impl::emit_node(const Widget &w) {
   if (w.kind == Kind::TrayIcon) // emit_tray draws it, after the bar's menus; not here, where its
     return;                     // tooltip and pointer handlers would land on the item before it
+  if (cov_) [[unlikely]]
+    cov_emitted(w);
   Backend &b = *backend;
   const bool cell = std::exchange(next_is_cell, false); // a grid's cell (§5.26)
   // §4 read-lane: wrap the widget (and its subtree, emitted within the cases) in the
@@ -5894,6 +5964,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
     const std::string shown = is_expr(w.label) ? eval_text_or_literal(w.label) : w.label;
     if (b.begin_menu(shown.c_str())) {
       ++menu_depth;
+      if (cov_) [[unlikely]]
+        cov_->realized(w.origin); // ACV-5 a menu: realized when open
       WalkFrame after; // its items, then the Windows menu's when it merges, end_menu (leave_node)
       after.op = WalkFrame::Op::Node;
       after.w = &w;
@@ -5947,6 +6019,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
         (w.closable ? read_bool_or_seed(app, open_path, 1) : read_bool_or(app, open_path, 1)) != 0;
     if (!open)
       break; // closed -> skip the geometry seed + body entirely
+    if (cov_) [[unlikely]]
+      cov_->realized(w.origin); // ACV-5 a window: realized when open
     // §11.4 two-way geometry edge: seed the window from a persisted tree.<id>.geometry (if any)
     // BEFORE opening it, then write the post-interaction geometry back AFTER — so the state node is
     // the authority next frame. The backend never touches cvc::state; it only seeds/reports.
@@ -9792,18 +9866,12 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
     }
   }
   slot.wrapper = std::make_unique<Widget>(std::move(r.wrapper));
+  if (cov_) [[unlikely]]
+    cov_->realized(w.origin); // ACV-5 a mounts: slot, realized as a document opens in it
   if (!slot.wrapper->app_name.empty())
     slot.name = slot.wrapper->app_name;
   slot.refused.clear();
-  // 4.12 (SH14) the badge its windows and its menu carry: where it comes from, how far it is
-  // trusted, and who asked to open it.
-  slot.badge = slot.opening ? sheet_badge(slot) : std::string();
-  if (slot.not_isolated) // ARIADNE_SHELL_SH17.md SH17-Q9 it asked for a process of its own
-    slot.badge += (slot.badge.empty() ? "" : ", ") + std::string("not isolated");
-  if (slot.badge.empty())
-    badges_.erase(sub);
-  else
-    badges_[sub] = slot.badge;
+  set_badge(sub, slot);
   if (slot.opened == 0) // ARIADNE_SHELL.md 4.14 its place in the order (kept when parsed again)
     slot.opened = ++mounts_opened_;
   slot.tests = std::move(r.tests);
@@ -9975,16 +10043,25 @@ std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
   std::string why;
   slot.process = sandboxes_->start(slot.as, &why);
   slot.responding = true;
-  // SH17d what it binds is decoded in its process: the store sends its scope's requests there, and
-  // the image cache its widgets' pictures.
+  // SH17d what it binds is decoded in its process: the store sends its scope's requests there, the
+  // image cache its widgets' pictures, and its scene's nodes the files they name (SH17d-6).
   if (!slot.decodes) {
     slot.decodes = std::make_shared<SandboxDecodeRoute>();
     const std::string scope = resolve_bind(slot.parent_scope, "includes." + slot.as);
     DataStore::of(app)->set_decode_route(scope, SandboxDecodeRoute::route_of(slot.decodes));
     image_cache().set_decode_route(scope, SandboxDecodeRoute::picture_route_of(slot.decodes));
+    set_scene_source_route(app, scope, SandboxDecodeRoute::scene_route_of(slot.decodes));
   }
   slot.decodes->set_process(slot.process);
   return slot.process ? std::string() : why;
+}
+
+// 4.7 each process it runs in, once that answers (its first, one opened again, the one it moved
+// to): no platform confines a sandbox process until SH17e, so its badge says "not isolated".
+void Runtime::Impl::note_confinement(const std::string &sub, MountSlot &slot) {
+  slot.not_isolated = !slot.process || !slot.process->confined();
+  if (slot.wrapper)
+    set_badge(sub, slot);
 }
 
 // 4.1 the first open: its process starts (refused past the limit, naming it), and the application
@@ -10020,6 +10097,8 @@ void Runtime::Impl::open_or_start(MountSlot &slot, const Widget &w) {
     slot.link = std::make_unique<ProgramLink>();
     slot.link->process = slot.process;
   }
+  if (slot.own_process && slot.process) // it answered: open_mount badges it
+    note_confinement(sub, slot);
   open_mount(slot, w);
   // Refused after all (not fetching, not asking): no application, so no process.
   if (slot.process && !slot.wrapper && !slot.pending && slot.waiting.empty() &&
@@ -10077,6 +10156,7 @@ void Runtime::Impl::watch_sandboxes() {
     if (slot.holding) { // opened again: it runs once its new process answers
       if (st == SandboxState::running) {
         slot.holding = false;
+        note_confinement(sub, slot);
         quit_apps.erase(sub);
         publish_mount_status(slot);
         mirror_apps();
@@ -10461,6 +10541,8 @@ Runtime::Impl::start_remote(ProgramLink &l, const std::string &kind, const std::
   fields.emplace_back("scope", se::value_t(scope));
   fields.emplace_back("version", se::value_t(d.first));
   fields.emplace_back("source", se::value_t(source));
+  if (cov_) [[unlikely]] // ACV-5 where it is written: its process counts its outcome there
+    fields.emplace_back("cov", se::value_t(cov_->origins_text(source)));
   link_send(l, se::make_dict(std::move(fields)));
   if (kind != "tick") // a resident never ends on its own; its process restarts it
     l.pending[id] = ProgramLink::Pending{kind, scope, source, std::move(done)};
@@ -11201,6 +11283,7 @@ void Runtime::Impl::finish_move(const std::string &sub, MountSlot &slot) {
   slot.link = std::move(m.link);
   slot.own_process = true;
   slot.responding = true;
+  note_confinement(sub, slot); // in process it was not badged
   {
     std::lock_guard<std::mutex> lock(remote_->m);
     remote_->apps[sub].process = slot.process;
@@ -12324,6 +12407,19 @@ std::string Runtime::Impl::sheet_badge(const MountSlot &slot) const {
   for (const std::string &p : parts)
     out += (out.empty() ? "" : ", ") + p;
   return out;
+}
+
+// 4.12 (SH14) the badge its windows and its menu carry: where it comes from, how far it is trusted,
+// and who asked to open it; then ARIADNE_SHELL_SH17.md SH17-Q9, 4.7 "not isolated" when it asked
+// for a process of its own and runs here instead, or in one the OS does not confine.
+void Runtime::Impl::set_badge(const std::string &sub, MountSlot &slot) {
+  slot.badge = slot.opening ? sheet_badge(slot) : std::string();
+  if (slot.not_isolated)
+    slot.badge += (slot.badge.empty() ? "" : ", ") + std::string("not isolated");
+  if (slot.badge.empty())
+    badges_.erase(sub);
+  else
+    badges_[sub] = slot.badge;
 }
 
 std::string Runtime::Impl::window_badge() const {
@@ -16355,6 +16451,8 @@ void Runtime::Impl::emit_dialog_widget(const Widget &w) {
       open_one->dialog->close(); // emit_dialogs drops it
     return;
   }
+  if (cov_) [[unlikely]]
+    cov_->realized(w.origin); // ACV-5 a dialog: realized while shown
   if (open_one != h.stack.end())
     return;
   const std::string scope = current_prefix();
@@ -16852,6 +16950,8 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     ac->ictx.on_child = [raw = ac.get()](int pid) { raw->children.push_back(pid); };
     ac->done = action.done;
     ac->script = script;
+    if (cov_) [[unlikely]]
+      cov_->program_started(ac->cov_text = script);
     se::execute_options opts;
     opts.env = ac->env;
     opts.owner = owner_; // so ~Impl's kill_owner reaps exactly this document's processes
@@ -16865,6 +16965,8 @@ void Runtime::Impl::submit_action(const QueuedAction &action) {
     live_actions_[pid] = std::move(ac); // keep the context alive until the process (and the
                                         // children it forked) end
   } catch (const std::exception &e) {
+    if (cov_ && dynamic_cast<const se::parse_error *>(&e)) [[unlikely]]
+      cov_->program_ended(script, program_end::killed); // ACV-5 a syntax error ended it
     if (action.done)
       action.done(std::string("failed: ") + e.what());
     else
@@ -17058,6 +17160,8 @@ void Runtime::Impl::sweep_actions(cvc::state_exec::async_scheduler &sched) {
     ActionContext &ac = *it->second;
     se::exec_group *const in = group_for(ac.ictx.sched);
     se::async_scheduler &where = in ? in->sched() : sched;
+    if (cov_ && !ac.ended) [[unlikely]]
+      count_program(*cov_, where, it->first, ac);
     if (!ac.ended)
       ac.ended = reap_ended(where, it->first, "action program", ac.script, ac.done);
     // The children it forked share its context, so the context stays until they end too.
@@ -17094,6 +17198,8 @@ void Runtime::Impl::retire_if_stopped(cvc::state_exec::async_scheduler &sched, R
   namespace se = cvc::state_exec;
   if (r.pid < 0)
     return;
+  if (cov_ && r.ctx) [[unlikely]]
+    count_program(*cov_, sched, r.pid, *r.ctx);
   const auto info = sched.get_process_info(r.pid);
   if (!info || !se::is_finished(info->status))
     return;
@@ -17194,6 +17300,8 @@ void Runtime::Impl::ensure_resident(const std::string &channel, const std::strin
     // restarted (retire_if_stopped).
     opts.max_step_time = resident_max_step_time(cvc::state::instance(app));
     r.pid = sched.execute(wrapped, opts);
+    if (cov_) [[unlikely]]
+      cov_->program_started(ac->cov_text = body);
     r.ctx = std::move(ac);
     r.started = drains_;
   } catch (const std::exception &e) {
@@ -17349,7 +17457,11 @@ void Runtime::Impl::deliver_tapped() {
       tap_(kind, event);
 }
 
-Runtime::Runtime(cvc::app &app, std::string prefix) : m_(new Impl(app, std::move(prefix))) {}
+Runtime::Runtime(cvc::app &app, std::string prefix) : m_(new Impl(app, std::move(prefix))) {
+  // ACV-5 CVC_ARI_COVERAGE, read once per app; or a host that turned coverage on itself.
+  if (coverage_tables *t = enable_exec_coverage_from_env(app)) [[unlikely]]
+    m_->cov_ = &t->doc;
+}
 
 Runtime::~Runtime() = default;
 
@@ -17481,6 +17593,9 @@ void Runtime::set_media_base(std::string dir) {
 void Runtime::set_save_dir(std::string dir) { m_->saves->dir = std::move(dir); }
 
 void Runtime::set_root(Widget root) {
+  if (!m_->cov_) [[likely]] // ACV-5 a host that turned coverage on after making this runtime
+    if (coverage_tables *t = exec_coverage(m_->app)) [[unlikely]]
+      m_->cov_ = &t->doc;
   // ARIADNE_SHELL.md 4.2 the document's own first mounts: slot (none inside a mount), whose key
   // (app-open) writes: known before the first frame, so a resident started first finds it.
   {
@@ -17928,6 +18043,8 @@ int Runtime::start_process(LaneProcess p) {
   // §6.6 in the document's own scope, its functions first, as an action has them.
   const bool own_scope = p.scope.empty() || p.scope == m_->prefix;
   const int pid = sched.execute(own_scope ? m_->doc_functions + p.program : p.program, opts);
+  if (m_->cov_) [[unlikely]]
+    m_->cov_->program_started(ac->cov_text = p.program);
   if (m_->sweeping_actions_) // from a done the sweep is calling: not into the map it walks
     m_->started_in_sweep_.emplace_back(pid, std::move(ac));
   else

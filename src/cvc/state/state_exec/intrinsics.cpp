@@ -282,6 +282,8 @@ state_ptr atomic_node(intrinsics_context *ctx, const std::string &path, chain_pi
 // (state-cas path expected new): #t when the value equalled `expected` and is now `new` (an equal
 // `new` succeeds without writing), else #f. An absent node matches only a nil (or "") expected, and
 // is made only then.
+// Like state-swap and state-incr, a changed node keeps a type the new value still fits
+// (atomic_value_type); otherwise it becomes text.
 value_t intrinsic_state_cas(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 3, "state-cas");
   require_root(ctx, "state-cas");
@@ -291,17 +293,19 @@ value_t intrinsic_state_cas(intrinsics_context *ctx, std::span<const value_t> ar
   if (!read_node(ctx, path) && !expected.empty())
     return value_t(false);
   chain_pins pins(ctx->pin_scratch);
-  return value_t(atomic_node(ctx, path, pins)->compareAndSetValue(expected, desired));
+  return value_t(
+      atomic_node(ctx, path, pins)->compareAndSetValue(expected, desired, atomic_value_type));
 }
 
 // (state-swap path new): the value it replaced, nil when the node was absent or "".
+// The node keeps a type the new value still fits (atomic_value_type); otherwise it becomes text.
 value_t intrinsic_state_swap(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 2, "state-swap");
   require_root(ctx, "state-swap");
   const auto &path = as_string(args[0], "state-swap");
   const std::string desired = atomic_scalar(args[1], "state-swap");
   chain_pins pins(ctx->pin_scratch);
-  std::string old = atomic_node(ctx, path, pins)->exchangeValue(desired);
+  std::string old = atomic_node(ctx, path, pins)->exchangeValue(desired, atomic_value_type);
   return old.empty() ? nil_value() : value_t(std::move(old));
 }
 
@@ -309,7 +313,8 @@ value_t intrinsic_state_swap(intrinsics_context *ctx, std::span<const value_t> a
 // An absent or empty node counts as 0. The node's text is read as a DSL number token
 // (detail::read_number_text); anything else is a ValueError and the node is left as it was. An int
 // plus an int stays an int (an overflow is an ArithmeticError); otherwise the sum is a float,
-// stored in its shortest round-trip form.
+// stored in its shortest round-trip form. The node keeps a type the sum still fits
+// (atomic_value_type): an int counter stays an int, and one bumped by 0.5 becomes text.
 value_t intrinsic_state_incr(intrinsics_context *ctx, std::span<const value_t> args) {
   if (args.empty() || args.size() > 2)
     throw std::runtime_error("state-incr: expected 1 or 2 argument(s), got " +
@@ -325,7 +330,7 @@ value_t intrinsic_state_incr(intrinsics_context *ctx, std::span<const value_t> a
   }
   value_t result;
   chain_pins pins(ctx->pin_scratch);
-  atomic_node(ctx, path, pins)->updateValue([&](const std::string &old) {
+  const auto add = [&](const std::string &old) {
     value_t cur(int64_t(0));
     if (!old.empty()) {
       std::optional<value_t> number = detail::read_number_text(old);
@@ -346,7 +351,8 @@ value_t intrinsic_state_incr(intrinsics_context *ctx, std::span<const value_t> a
     const double sum = as_number(cur, "state-incr") + as_number(delta, "state-incr");
     result = value_t(sum);
     return format_number_shortest(sum);
-  });
+  };
+  atomic_node(ctx, path, pins)->updateValue(add, atomic_value_type);
   return result;
 }
 

@@ -35,6 +35,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cvc/tf/model.h>
 #include <memory>
 #include <string>
 #include <utility>
@@ -112,6 +113,21 @@ std::string spectrum_to_string(const spectrum_overlay &s);
 bool spectrum_from_string(const std::string &s, spectrum_overlay &out);
 std::string tree_to_string(const tree_overlay &t);
 bool tree_from_string(const std::string &s, tree_overlay &out);
+
+// --- a starting opacity fitted to a histogram ----------------------------------------------------
+// `m` with its opacity fitted to `histogram` (bin counts uniform over the model's domain, as
+// T.histogram holds them over T.range): none over the background, and from the background's edge
+// to the far end of the axis a linear ramp to 1 that the model cubes (opacity_cubed, ColorTable2's
+// low-opacity emphasis), so the commonest material past the background is faint and the rarest,
+// densest one solid. The background is the most populated bin, with the run of bins beside it that
+// hold at least `background_share` of its count (one bin under the share inside the run is a gap,
+// not its end); bins below it on the near side are background too. A background in the bottom
+// quarter of the axis ramps up from its upper edge; one in the top quarter ramps down to its lower
+// edge. The colours, isocontours, domain and resolution are m's. m comes back unchanged when there
+// is no background to find: fewer than 4 bins, no counts, or the most populated bin in the middle
+// half of the axis.
+model fit_opacity(const model &m, const std::vector<double> &histogram,
+                  double background_share = 0.05);
 
 // --- computing them from a volume --------------------------------------------------------------
 struct overlay_options {

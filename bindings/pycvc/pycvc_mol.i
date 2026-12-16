@@ -21,6 +21,17 @@
 //   pts = pycvc.skin_points(m, s.mesh, clash_distance=1.1)   # SkinGenerator: atoms, then the skin
 //   g = pycvc.populate_skin(m, dims=[64, 64, 64], seed=1)    # AtomPopulator: g.points, g.boundary
 //
+// A docking run (cvc/mol/dock.h, dock_io.h; the F2Dock service of arisrvx runs it from here):
+//
+//   p = pycvc.dock_preset("enzyme", solutions=5000)       # dock_params, the preset's weights
+//   i = pycvc.make_dock_input(p, receptor_f2d="r.f2d", ligand_f2d="l.f2d", output="r_out.txt")
+//   pycvc.write_dock_input(app, i, "job.inp")             # or pycvc.dock_input_text(i), the text
+//   r = pycvc.read_dock_results(app, "r_out.txt")         # the poses the engine found, best first
+//   r = pycvc.dock_results_from_text(open("r_out.txt").read())          # or from what you hold
+//   len(r.poses), r.poses[0].score, r.poses[0].transform, r.statistics.best_rmsd
+//   posed = pycvc.apply_pose(ligand, r.poses[0])          # the ligand under the pose
+//   pycvc.pose_rmsd(posed, bound_ligand)                  # how far a redocking run's pose is
+//
 // An enum keyword takes its name as text (style="cartoon", color_by="chain", radii=
 // "solvent_enlarged"), or the constant (pycvc.view_style_cartoon). The long ones (read and write,
 // build_view, torsions, build_group_tree, blur) release the GIL; pycvc_jobs.i has them as resumable
@@ -29,6 +40,8 @@
 // built in Python, is how Python passes one.
 %{
 #include <cvc/mol/blur.h>
+#include <cvc/mol/dock.h>
+#include <cvc/mol/dock_io.h>
 #include <cvc/mol/f2d.h>
 #include <cvc/mol/f2d_io.h>
 #include <cvc/mol/groups.h>
@@ -69,6 +82,14 @@ inline cvc::mol::f2d_kind f2d_kind_of(const std::string &name) {
     return cvc::mol::f2d_kind::skin;
   throw std::invalid_argument("'" + name + "' is not interior, exterior or skin");
 }
+// A complex type by name (ValueError for another name), for dock_preset.
+inline cvc::mol::complex_type complex_type_of(const std::string &name) {
+  cvc::mol::complex_type c{};
+  if (!cvc::param_detail::enum_from_name(std::string_view(name), c))
+    throw std::invalid_argument("'" + name +
+                                "' is not antibody, enzyme, generic or unknown");
+  return c;
+}
 } // namespace pycvc
 %}
 
@@ -80,6 +101,7 @@ namespace std {
   %template(MolTorsionsVector) vector<cvc::mol::residue_torsions>;
   %template(MolGroupVector) vector<cvc::mol::group>;
   %template(MolF2dPointVector) vector<cvc::mol::f2d_point>;
+  %template(MolDockPoseVector) vector<cvc::mol::dock_pose>;
 }
 
 // What Python has no use for or can't hold: the table's rows (string_view), the handler registry,
@@ -191,8 +213,62 @@ namespace std {
 %naturalvar cvc::mol::populated_skin::box;
 %naturalvar cvc::mol::populate_params::dims;
 
+// Docking: the handlers, the streams and the app's own readers (given below with an app), the
+// fixed-size arrays and the key lists (given as lists and dicts by the %extend below).
+%ignore cvc::mol::dock_results_file_io;
+%ignore cvc::mol::dock_input_file_io;
+%ignore cvc::mol::dock_results_handlers;
+%ignore cvc::mol::dock_input_handlers;
+%ignore cvc::mol::read_dock_results;
+%ignore cvc::mol::write_dock_results;
+%ignore cvc::mol::read_dock_input;
+%ignore cvc::mol::write_dock_input;
+%ignore cvc::mol::apply_pose_to_points;
+%ignore cvc::mol::dock_pose::transform;
+%ignore cvc::mol::dock_pose::translation;
+%ignore cvc::mol::dock_statistics::centers;
+%ignore cvc::mol::dock_statistics::hits_in_range;
+%ignore cvc::mol::dock_statistics::parameters;
+%ignore cvc::mol::dock_inputs::extra;
+%naturalvar cvc::mol::dock_results::poses;
+
 // pycvc.view_params is cvc::lod's.
 %rename(molecule_view_params) cvc::mol::view_params;
+
+// Files: IOError for one that can't be read or written, ValueError for parameters.
+%define PYCVC_MOL_FILE(FN)
+%exception FN {
+  try {
+    pycvc::gil_release pycvc_nogil;
+    $action
+  } catch (const cvc::mol::molecule_file_error &e) {
+    SWIG_exception(SWIG_IOError, e.what());
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%enddef
+
+// The long ones: the GIL released, bad parameters ValueError.
+%define PYCVC_MOL_LONG(FN)
+%exception FN {
+  try {
+    pycvc::gil_release pycvc_nogil;
+    $action
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+%enddef
+
+// A header's own calls take their map here: SWIG applies only a map it already has in hand when it
+// parses the declaration. The calls written further down this file take theirs there.
+PYCVC_MOL_FILE(cvc::mol::apply_pose)
+PYCVC_MOL_FILE(cvc::mol::pose_rmsd)
 
 %include "cvc/mol/molecule.h"
 %include "cvc/mol/blur.h"
@@ -200,6 +276,7 @@ namespace std {
 %include "cvc/mol/ses.h"
 %include "cvc/mol/surface.h"
 %include "cvc/mol/f2d.h"
+%include "cvc/mol/dock.h"
 %include "cvc/mol/skin.h"
 %include "cvc/mol/groups.h"
 %include "cvc/mol/torsions.h"
@@ -208,6 +285,7 @@ PYCVC_PARAM_TABLE(blur_params, cvc::mol::blur_params)
 PYCVC_PARAM_TABLE(ses_params, cvc::mol::ses_params)
 PYCVC_PARAM_TABLE(surface_params, cvc::mol::surface_params)
 PYCVC_PARAM_TABLE(f2d_params, cvc::mol::f2d_params)
+PYCVC_PARAM_TABLE(dock_params, cvc::mol::dock_params)
 PYCVC_PARAM_TABLE(skin_params, cvc::mol::skin_params)
 PYCVC_PARAM_TABLE(populate_params, cvc::mol::populate_params)
 PYCVC_PARAM_TABLE(molecule_view_params, cvc::mol::view_params)
@@ -306,6 +384,143 @@ PYCVC_PARAM_TABLE(molecule_view_params, cvc::mol::view_params)
   %}
 }
 
+// A transform of the wrong length is a parameter mistake, so ValueError, as the file and the long
+// calls give it; written out rather than PYCVC_MOL_LONG because a twelve-number setter has no
+// reason to drop the GIL.
+%exception cvc::mol::dock_pose::set_transform {
+  try {
+    $action
+  } catch (const std::invalid_argument &e) {
+    SWIG_exception(SWIG_ValueError, e.what());
+  } catch (const std::exception &e) {
+    SWIG_exception(SWIG_RuntimeError, e.what());
+  }
+}
+
+// A pose: its transform a list of twelve (row by row), its translation a list of three.
+%extend cvc::mol::dock_pose {
+  std::vector<double> transform_list() const {
+    return std::vector<double>($self->transform.begin(), $self->transform.end());
+  }
+  std::vector<double> translation_list() const {
+    const std::array<double, 3> t = $self->translation();
+    return std::vector<double>(t.begin(), t.end());
+  }
+  void set_transform(const std::vector<double> &m) {
+    if (m.size() != 12)
+      throw std::invalid_argument("transform: twelve numbers, row by row, not " +
+                                  std::to_string(m.size()));
+    std::copy(m.begin(), m.end(), $self->transform.begin());
+  }
+  %pythoncode %{
+    transform = property(transform_list, set_transform,
+                         doc="The pose's 3x4 transform, row by row: x' = M x + t.")
+    translation = property(translation_list, doc="The transform's translation, [x, y, z].")
+
+    def __repr__(self):
+        return "<dock_pose: rank %d, score %.5f, rmsd %.2f>" % (
+            self.rank, self.score, self.rmsd)
+  %}
+}
+
+// A run's statistics: the centres and the hit counts as lists, the echoed parameters as a dict.
+%extend cvc::mol::dock_statistics {
+  std::vector<double> centers_list() const {
+    std::vector<double> out;
+    for (const std::array<double, 3> &c : $self->centers)
+      out.insert(out.end(), c.begin(), c.end());
+    return out;
+  }
+  std::vector<int> hits_list() const {
+    return std::vector<int>($self->hits_in_range.begin(), $self->hits_in_range.end());
+  }
+  std::vector<std::string> parameter_keys() const {
+    std::vector<std::string> out;
+    for (const auto &kv : $self->parameters)
+      out.push_back(kv.first);
+    return out;
+  }
+  %pythoncode %{
+    @property
+    def centers(self):
+        """The second molecule's centre a conformation, [x, y, z] each."""
+        flat = list(self.centers_list())
+        return [flat[i:i + 3] for i in range(0, len(flat), 3)]
+
+    @property
+    def hits_in_range(self):
+        """The good peaks in the first 1, 10, 100, 1000, 10000 and 100000 (-1: not said)."""
+        return [int(n) for n in self.hits_list()]
+
+    @property
+    def parameters(self):
+        """The parameters the run's header echoed, by F2Dock's own key."""
+        return {k: self.parameter(k) for k in self.parameter_keys()}
+
+    def __repr__(self):
+        return "<dock_statistics: %d peaks, %d columns>" % (self.peaks, self.columns)
+  %}
+}
+
+%extend cvc::mol::dock_results {
+  %pythoncode %{
+    def __len__(self):
+        return len(self.poses)
+
+    def pose(self, rank):
+        """The pose of that rank (1 the best), or None."""
+        for p in self.poses:
+            if p.rank == rank:
+                return p
+        return None
+
+    def __repr__(self):
+        return "<dock_results: %d poses%s>" % (
+            len(self.poses), ", reranked" if self.reranked else "")
+  %}
+}
+
+// The files a run names: the engine keys dock_params does not model as a dict.
+%extend cvc::mol::dock_inputs {
+  std::vector<std::string> extra_keys() const {
+    std::vector<std::string> out;
+    for (const auto &kv : $self->extra)
+      out.push_back(kv.first);
+    return out;
+  }
+  std::string extra_value(const std::string &key) const {
+    for (const auto &kv : $self->extra)
+      if (kv.first == key)
+        return kv.second;
+    return std::string();
+  }
+  void set_extra(const std::string &key, const std::string &value) {
+    for (auto &kv : $self->extra)
+      if (kv.first == key) {
+        kv.second = value;
+        return;
+      }
+    $self->extra.emplace_back(key, value);
+  }
+  %pythoncode %{
+    @property
+    def extra(self):
+        """Any other engine key the run names (numFreq, blobbiness, ...), by its own key."""
+        return {k: self.extra_value(k) for k in self.extra_keys()}
+
+    def __repr__(self):
+        return "<dock_inputs: %s, %s>" % (self.receptor_f2d or "no receptor",
+                                          self.ligand_f2d or "no ligand")
+  %}
+}
+
+%extend cvc::mol::dock_input {
+  %pythoncode %{
+    def __repr__(self):
+        return "<dock_input: %r, %r>" % (self.params, self.inputs)
+  %}
+}
+
 %extend cvc::mol::molecular_surface {
   cvc::geometry mesh_copy() const { return $self->mesh; }
   %pythoncode %{
@@ -385,37 +600,9 @@ PYCVC_PARAM_TABLE(molecule_view_params, cvc::mol::view_params)
   %}
 }
 
-// Files: IOError for one that can't be read or written, ValueError for parameters.
-%define PYCVC_MOL_FILE(FN)
-%exception FN {
-  try {
-    pycvc::gil_release pycvc_nogil;
-    $action
-  } catch (const cvc::mol::molecule_file_error &e) {
-    SWIG_exception(SWIG_IOError, e.what());
-  } catch (const std::invalid_argument &e) {
-    SWIG_exception(SWIG_ValueError, e.what());
-  } catch (const std::exception &e) {
-    SWIG_exception(SWIG_RuntimeError, e.what());
-  }
-}
-%enddef
+// The maps (defined above the headers) over the calls written in this file.
 PYCVC_MOL_FILE(_read_molecule)
 PYCVC_MOL_FILE(write_molecule)
-
-// The long ones: the GIL released, bad parameters ValueError.
-%define PYCVC_MOL_LONG(FN)
-%exception FN {
-  try {
-    pycvc::gil_release pycvc_nogil;
-    $action
-  } catch (const std::invalid_argument &e) {
-    SWIG_exception(SWIG_ValueError, e.what());
-  } catch (const std::exception &e) {
-    SWIG_exception(SWIG_RuntimeError, e.what());
-  }
-}
-%enddef
 PYCVC_MOL_LONG(_build_view)
 PYCVC_MOL_LONG(_blur)
 PYCVC_MOL_LONG(_blur_with_colors)
@@ -429,6 +616,16 @@ PYCVC_MOL_FILE(read_f2d)
 PYCVC_MOL_FILE(write_f2d)
 PYCVC_MOL_FILE(read_f2d_points)
 PYCVC_MOL_FILE(write_f2d_points)
+PYCVC_MOL_FILE(read_dock_results)
+PYCVC_MOL_FILE(write_dock_results)
+PYCVC_MOL_FILE(read_dock_input)
+PYCVC_MOL_FILE(write_dock_input)
+PYCVC_MOL_FILE(dock_results_from_text)
+PYCVC_MOL_FILE(dock_results_text)
+PYCVC_MOL_FILE(dock_input_from_text)
+PYCVC_MOL_FILE(dock_input_text)
+PYCVC_MOL_FILE(_dock_preset)
+PYCVC_MOL_FILE(_posed_points)
 PYCVC_MOL_LONG(pycvc_blur_weight)
 PYCVC_MOL_LONG(cvc::mol::torsions)
 PYCVC_MOL_LONG(cvc::mol::build_group_tree)
@@ -534,6 +731,62 @@ void write_f2d_points(std::shared_ptr<cvc::app> app, const cvc::mol::f2d_points 
     throw std::invalid_argument("write_f2d_points: app is None");
   cvc::mol::write_f2d_points(*app, p, path);
 }
+// A docking run's files, through the app's handlers (.out: the pose table; .inp: its parameters).
+cvc::mol::dock_results read_dock_results(std::shared_ptr<cvc::app> app, const std::string &path) {
+  if (!app)
+    throw std::invalid_argument("read_dock_results: app is None");
+  return cvc::mol::read_dock_results(*app, path);
+}
+void write_dock_results(std::shared_ptr<cvc::app> app, const cvc::mol::dock_results &r,
+                        const std::string &path) {
+  if (!app)
+    throw std::invalid_argument("write_dock_results: app is None");
+  cvc::mol::write_dock_results(*app, r, path);
+}
+cvc::mol::dock_input read_dock_input(std::shared_ptr<cvc::app> app, const std::string &path) {
+  if (!app)
+    throw std::invalid_argument("read_dock_input: app is None");
+  return cvc::mol::read_dock_input(*app, path);
+}
+void write_dock_input(std::shared_ptr<cvc::app> app, const cvc::mol::dock_input &in,
+                      const std::string &path) {
+  if (!app)
+    throw std::invalid_argument("write_dock_input: app is None");
+  cvc::mol::write_dock_input(*app, in, path);
+}
+// The same on text, for a service that holds the bytes and writes no file.
+cvc::mol::dock_results dock_results_from_text(const std::string &text) {
+  std::istringstream in(text);
+  return cvc::mol::read_dock_results(in, "<text>");
+}
+std::string dock_results_text(const cvc::mol::dock_results &r) {
+  std::ostringstream out;
+  cvc::mol::write_dock_results(out, r);
+  return out.str();
+}
+cvc::mol::dock_input dock_input_from_text(const std::string &text) {
+  std::istringstream in(text);
+  return cvc::mol::read_dock_input(in, "<text>");
+}
+std::string dock_input_text(const cvc::mol::dock_input &in) {
+  std::ostringstream out;
+  cvc::mol::write_dock_input(out, in);
+  return out.str();
+}
+// pycvc.dock_preset(kind): `base` with that complex type's preset weights and peak count.
+cvc::mol::dock_params _dock_preset(const cvc::mol::dock_params &base, const std::string &kind) {
+  cvc::mol::dock_params p = base;
+  p.complex = pycvc::complex_type_of(kind);
+  cvc::mol::apply_complex_preset(p, p.complex);
+  return p;
+}
+// pycvc.posed_points(xyz, pose): the points (x, y, z, x, y, z, ...) under the pose.
+std::vector<double> _posed_points(const std::vector<double> &xyz,
+                                  const cvc::mol::dock_pose &pose) {
+  std::vector<double> out = xyz;
+  cvc::mol::apply_pose_to_points(out, pose);
+  return out;
+}
 // pycvc.blur_weight(atom, "charge"): the weight the atom's blob carries under that function.
 double pycvc_blur_weight(const cvc::mol::atom &a, const std::string &function) {
   cvc::mol::blur_function f{};
@@ -633,6 +886,56 @@ def make_f2d(molecule, points, params=None, **keywords):
             raise ValueError('make_f2d: each point is ("I" or "E", x, y, z)')
         points = _f2d_points([str(r[0]) for r in rows], [float(v) for r in rows for v in r[1:]])
     return _make_f2d(molecule, points, _params_from(f2d_params, params, keywords, "make_f2d"))
+
+
+def dock_preset(kind="unknown", params=None, **keywords):
+    """A docking run's parameters with a complex type's preset weights and peak count
+    (cvc::mol::apply_complex_preset, F2DockClient's setDefaultsBasedOnComplexType): kind is
+    "antibody", "enzyme", "generic" or "unknown". The keywords, or a dock_params, come over the
+    preset: dock_preset("enzyme", solutions=5000, threads=8). dock_params() alone is F2Dock's
+    own defaults."""
+    p = _dock_preset(params if params is not None else dock_params(), kind)
+    valid = dock_params.fields()
+    for k, v in keywords.items():
+        if k not in valid:
+            raise TypeError("dock_preset: unknown keyword '%s'; valid: %s"
+                            % (k, ", ".join(valid)))
+        if isinstance(v, str):
+            p.set_text(k, v)
+        else:
+            setattr(p, k, v)
+    return p
+
+
+def make_dock_input(params=None, files=None, **keywords):
+    """A whole F2Dock run: a dock_input, its params (a dock_params) and inputs (the files it
+    names). The keywords are the file names: receptor_f2d, ligand_f2d, receptor_pqr, ligand_pqr,
+    receptor_quad, ligand_quad, rmsd_atoms, rotations_file, grid_file and output (the engine's
+    outFile), or extra={"numFreq": "64"} for any other engine key. write_dock_input writes it as
+    F2Dock's .inp, dock_input_text gives that text."""
+    i = dock_input()
+    if params is not None:
+        i.params = params
+    inputs = files if files is not None else dock_inputs()
+    names = ("receptor_f2d", "ligand_f2d", "receptor_pqr", "ligand_pqr", "receptor_quad",
+             "ligand_quad", "rmsd_atoms", "rotations_file", "grid_file", "output")
+    for k, v in keywords.items():
+        if k == "extra":
+            for key, value in dict(v).items():
+                inputs.set_extra(str(key), str(value))
+            continue
+        if k not in names:
+            raise TypeError("make_dock_input: unknown file '%s'; valid: %s, extra"
+                            % (k, ", ".join(names)))
+        setattr(inputs, k, str(v))
+    i.inputs = inputs
+    return i
+
+
+def posed_points(xyz, pose):
+    """The points (x, y, z, x, y, z, ...) under a pose: x' = M x + t. A list a third as long
+    raises ValueError."""
+    return list(_posed_points([float(v) for v in xyz], pose))
 
 
 def _flat_colors(colors):

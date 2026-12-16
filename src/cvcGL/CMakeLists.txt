@@ -1529,6 +1529,12 @@ if(NOT EMSCRIPTEN)
                                PRIVATE CVC_VTK_HAS_LIGHTING_UNIFORMS_EVERY_RENDER=1)
   endif()
   add_test(NAME cvcgl_ariadne_view_stacking COMMAND cvcgl_ariadne_view_stacking)
+  # A viewport's fill: (docs/ARIADNE.md 5.18): views stacked in a grid's column share the window's
+  # height (fill: 50%, then fill: true) and follow it as it is resized, with no scroll; a share
+  # alone; a window that fits its content keeps a filling view at its px size.
+  add_executable(cvcgl_ariadne_viewport_fill test/cvcgl_ariadne_viewport_fill.cpp)
+  target_link_libraries(cvcgl_ariadne_viewport_fill PRIVATE cvcGL)
+  add_test(NAME cvcgl_ariadne_viewport_fill COMMAND cvcgl_ariadne_viewport_fill)
   # Scenes of mounted documents (docs/roadmap/ARIADNE_SHELL.md 4.3, 4.4): each mount's scene apart
   # at its sub-prefix, its binds there, its scene window and a further view of it, its world on a
   # clock of its own (its rate or the shell's), held in the background while its window is closed.
@@ -1809,6 +1815,13 @@ endif()
 add_executable(cvcgl_city_sun_shadows test/cvcgl_city_sun_shadows.cpp)
 target_link_libraries(cvcgl_city_sun_shadows PRIVATE cvcGL)
 add_test(NAME cvcgl_city_sun_shadows COMMAND cvcgl_city_sun_shadows)
+
+# A focus that follows a moving camera moves no shadow: each light's map keeps VTK's view and
+# only its window moves onto the focus, by whole texels, at a size from a fixed ladder. Renders;
+# skips without GL.
+add_executable(cvcgl_shadow_focus_stable test/cvcgl_shadow_focus_stable.cpp)
+target_link_libraries(cvcgl_shadow_focus_stable PRIVATE cvcGL)
+add_test(NAME cvcgl_shadow_focus_stable COMMAND cvcgl_shadow_focus_stable)
 
 # Changing the shadow interval or resolution used to rebuild the whole pass chain
 # (the state echo re-ran setShadowsEnabled(true)), dropping the old baker with its
@@ -2133,7 +2146,8 @@ cvc_document_host_stack(cvcgl_ariadne_realize cvcgl_ari_switch cvcgl_ari_golden 
                         cvcgl_local_user cvcgl_scene_holons
                         cvcgl_shell_remote_golden
                         cvcgl_ariadne_volume_restyle
-                        cvcgl_ariadne_view_stacking cvcgl_ariadne_mount_scenes cvcgl_ari_frame_bench
+                        cvcgl_ariadne_view_stacking cvcgl_ariadne_viewport_fill
+                        cvcgl_ariadne_mount_scenes cvcgl_ari_frame_bench
                         cvcgl_ariadne_shell_apps
                         cvcgl_ariadne_main_window cvcgl_ariadne_main_view
                         cvcgl_ariadne_scenes cvcgl_ariadne_repeat cvcgl_ariadne_animation

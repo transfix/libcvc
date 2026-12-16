@@ -32,7 +32,8 @@
 // or, with the volume in hand, grid->setSource(std::make_shared<cvc::slice_source>(vol)).
 //
 // CHILDREN. `slice_xy`, `slice_xz` and `slice_zy` (VolumeSliceNode, down z, y and x) colour through
-// the grid's own <node>.transfer_function, so one tf_editor drives all three; each holds two
+// the grid's own <node>.transfer_function (or the model setModelKey names: another node's, which
+// the grid then draws), so one tf_editor drives all three; each holds two
 // overlay children, `points` (the classes' points on that plane, as disks of their radius in
 // voxels, unlit) and `lines` (the selection's rings, the crosshairs where the other two planes
 // cross it, and a rubber band being dragged), then the contours' two (VolumeGridContours).
@@ -85,7 +86,8 @@
 //   grid.busy, stoppable, progress, phase, status, stats.work_ms   the §1.9 job keys
 //                  (cvc/core/job_keys.h); status says what the last request or gesture did
 //   grid.info.{dims,min,max,span,source}  published: the volume's (source: the key it is at)
-//   transfer_function   the cvc::tf::model all three planes colour through
+//   transfer_function   the cvc::tf::model all three planes colour through (unless setModelKey
+//                       named another node's)
 // DATA CHANNEL: grid.points (std::shared_ptr<const cvc::point_classes>; a write from outside, a
 // DSL program's state-data-set or pycvc, replaces the classes), grid.selection (the selected
 // points as a point_classes), grid.session (std::shared_ptr<const cvc::volume_grid_session>: the
@@ -160,6 +162,12 @@ public:
   // The child names: "slice_zy", "slice_xz", "slice_xy" (down x, y, z).
   static const char *sliceName(cvc::slice_axis a);
 
+  // The transfer-function model the planes, the 3D view's volume and the session use: an absolute
+  // state path, the grid's own <node>.transfer_function unless setModelKey named another (a scene
+  // node whose transfer_function: follows another node's model). Set it before the first tick.
+  void setModelKey(const std::string &path);
+  std::string modelKey() const;
+
   // The volume the transfer function's histogram is taken over: the volume in memory (the one
   // the app holds), or (a file read plane by plane) the first plane shown, over the file's range.
   // Null before the first volume.
@@ -219,6 +227,7 @@ private:
   std::string m_label;
   int m_var = 0, m_time = 0; // what the source holds (the editor shows these classes)
   std::string m_scope;
+  std::string m_modelKey; // setModelKey; "" the grid's own <node>.transfer_function
   cvc::followed_key m_followVolume, m_followPoints, m_followSession;
   std::string m_waitingFor; // the status last said the node is waiting for a volume here
   std::string m_volumesSignature; // what grid.volumes was last made from (the entries, their revs)

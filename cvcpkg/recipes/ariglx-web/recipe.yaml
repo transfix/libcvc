@@ -1,7 +1,7 @@
 schema_version: 1
 recipe:
   name: ariglx-web
-  upstream_version: "4.0.17"
+  upstream_version: "4.0.18"
   cvc_revision: 1
   maintainer: "cvcpkg group"
   maintainer_email: "info@cvcpkg.org"
@@ -9,9 +9,11 @@ recipe:
   description: "ariglx-web — arigl-web with an embedded Python: the browser host for Ariadne (.ari) documents that carry Python, in share/ariglx-web/ (index.html with arigl-web.js and arigl-web.css, ariglx.js, ariglx.wasm and python312.zip). CPython 3.12 with pycvc, pycvc_gl and numpy is linked into the module, and python312.zip holds the stdlib and the pure-Python packages, fetched with it before it starts. A document's python: block runs at load and the functions it exports are the document's to call; ?src=app.py runs a Python program in place of the document, its pycvc.ari.Host() adopting the page's canvas (host.run() returns at once in a browser: the page runs the frames once the program returns; the files the program loads go in the page config's preload, since only a document's own imports are followed). Serve the files beside your documents and open ?src=main.ari, as for arigl-web. The single-threaded build (wasm) needs no special headers; the threaded one (wasm-mt), where Python's threads are real, needs a cross-origin-isolated page (COOP/COEP)."
   homepage: https://github.com/transfix/libcvc
   # BSD-3-Clause: the module links cvcGL statically (code derived from VTK 9.5.0); PSF-2.0: CPython,
-  # linked in, and its stdlib in python312.zip; BSD-3-Clause again for numpy. The notices are in
-  # THIRD_PARTY_NOTICES.md and python312.zip's LICENSE.txt, shipped beside the page.
-  license: "LGPL-2.1-only AND BSD-3-Clause AND PSF-2.0"
+  # linked in, and its stdlib in python312.zip; BSD-3-Clause again for numpy; Apache-2.0: MuJoCo,
+  # linked in (and BSD-3-Clause for the Menagerie's G1, shipped beside the page). The notices are
+  # in THIRD_PARTY_NOTICES.md, python312.zip's LICENSE.txt, licenses/mujoco/ (MuJoCo's and those
+  # of what its bundle carries) and mujoco-menagerie/unitree_g1/LICENSE, shipped beside the page.
+  license: "LGPL-2.1-only AND BSD-3-Clause AND PSF-2.0 AND Apache-2.0"
   tags: [ui, wasm, web, graphics, vtk, imgui, python, scripting]
 
 # arigl-web's closure (its recipe says what each dependency is for) compiled from the repo root with
@@ -76,6 +78,12 @@ depends:
     - name: bzip2
     - name: libxml2
     - name: freetype
+    # humanoid@1's robot (build-wasm.sh): MuJoCo 4, linked in, and the Menagerie's G1, shipped
+    # beside the page. mujoco must be 4.0.0+cvc.5 or later, whose wasm miniz has names of its own
+    # (assimp's zip.c defines miniz too); build-wasm.sh checks the installed archive, since
+    # cvcpkg's version ranges ignore +cvc.N.
+    - name: mujoco
+    - name: mujoco-menagerie
   # Nothing at run time: page files only (see arigl-web's recipe).
   runtime: []
   host_tools:

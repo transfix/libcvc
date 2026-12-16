@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/data.h>    // source: { data } — a dataset of the document's data: block
+#include <cvc/ariadne/doc_coverage.h> // ACV-5 a scene node, realized as it is made
 #include <cvc/ariadne/sandbox.h> // sandbox_builtin_mesh: a sandboxed SDF's bunny is no file
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_animation.h>
@@ -972,9 +973,10 @@ void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::s
       if (g && n.has_heightfield && !n.heightfield.colors.empty())
         g->setUseSingleColor(false);
       // material: { texture: <uri> } — resolve the URI (a relative path the document's, else the
-      // working directory's), read the image, sample it through the mesh's UVs. Warn (never
-      // throw) on an unresolved URI or an unreadable image so the rest of the scene still
-      // realizes; a mesh with no UVs simply shows the texture's (0,0) texel.
+      // working directory's), read the image (in the node's sandbox process when it has one,
+      // SH17d-6), sample it through the mesh's UVs. Warn (never throw) on an unresolved URI or an
+      // unreadable image so the rest of the scene still realizes; a mesh with no UVs simply shows
+      // the texture's (0,0) texel.
       if (g && !n.material_texture.empty()) {
         cvc::ariadne::ResolvedFile tex = cvc::ariadne::resolve_node_file(
             sg.appContext(), n.material_texture, n.base_dir, n.sandbox != nullptr);
@@ -982,7 +984,8 @@ void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::s
           warn(warnings, "ari: scene node '" + n.id + "': texture " + tex.error);
         } else {
           try {
-            g->setTexture(cvc::read_image(sg.appContext(), tex.path));
+            g->setTexture(cvc::ariadne::read_scene_source_picture(sg.appContext(), n, "texture",
+                                                                  n.material_texture, tex));
           } catch (const std::exception &e) {
             warn(warnings, "ari: scene node '" + n.id + "': texture '" + n.material_texture +
                                "': " + e.what());
@@ -1004,7 +1007,9 @@ void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::s
       return;
     std::shared_ptr<VolumeNode> vnode;
     try {
-      cvc::volume vol(sg.appContext(), src.path); // reads on construct; throws on a bad file
+      // Read here, or in the node's sandbox process (SH17d-6); throws on a bad file.
+      cvc::volume vol =
+          cvc::ariadne::read_scene_source_volume(sg.appContext(), n, "source", n.source_file, src);
       if (parent) {
         // Nested: local transform composes with the parent. createChild -> setVolume
         // sets the default grayscale TF, enough to render a single volume. Multi-volume
@@ -1152,6 +1157,9 @@ void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::s
   bind_live_texture(sg, n, node, bind_prefix, out, warnings); // material: { texture: { stream } }
   if (n.body.present && n.source_data.empty()) // a data node's come with its dataset
     bodies.push_back({&n, node});              // added once every node exists (realize_physics)
+  if (n.origin) [[unlikely]] // ACV-5 (PLAN 2.2) built: its source read and the node made
+    if (cvc::ariadne::coverage_tables *t = cvc::ariadne::exec_coverage(sg.appContext()))
+      t->doc.realized(n.origin);
   out.nodes.push_back({n.id, n.tags, node, true, n.on_pick});
 
   // Children nest UNDER this node, so each child's transform is local to it.
@@ -1556,7 +1564,7 @@ void realize_light(SceneGraph &sg, const cvc::ariadne::SceneLight &l, RealizedSc
   ln->setColor(l.color[0], l.color[1], l.color[2]);
   ln->setIntensity(l.intensity);
   if (kind == LightNode::Kind::Directional) {
-    ln->setDirection(l.azimuth, l.elevation); // a compass sun; pos/target don't apply
+    ln->setDirection(l.azimuth, l.elevation); // a sun (SceneGraph's azimuth); no pos/target
   } else {
     ln->setPosition(l.pos[0], l.pos[1], l.pos[2]);
     ln->setTarget(l.target[0], l.target[1], l.target[2]);
@@ -1855,6 +1863,14 @@ cvc::volume load_node_volume(SceneGraph &sg, const cvc::ariadne::SceneNode &n,
     if (file.ok && (std::filesystem::exists(file.path, ec) ||
                     (sandboxed && !cvc::ariadne::sandbox_builtin_mesh(mesh))))
       mesh = file.path;
+    if (!n.process.empty() && file.ok && mesh == file.path) {
+      // SH17d-6 the mesh's file parsed in the node's sandbox process; its SDF made here, as below.
+      cvc::geometry g =
+          cvc::ariadne::read_scene_source_mesh(sg.appContext(), n, "sdf", n.source_sdf_mesh, file);
+      if (n.has_fit)
+        g = fit_to_ground(g, cvc::ariadne::fit_up_axis(n), n.fit_flip, n.fit_height);
+      return sdf_volume_of_mesh(sg.appContext(), g, n.sdf_dim, alg);
+    }
     return sdf_volume_from_mesh(sg.appContext(), mesh, n.sdf_dim, n.has_fit,
                                 cvc::ariadne::fit_up_axis(n), n.fit_flip, n.fit_height, alg,
                                 sandboxed);
@@ -1862,7 +1878,7 @@ cvc::volume load_node_volume(SceneGraph &sg, const cvc::ariadne::SceneNode &n,
   cvc::ariadne::ResolvedFile src = resolve_source(sg.appContext(), n, warnings);
   if (!src.ok)
     throw std::runtime_error("unresolved source");
-  return cvc::volume(sg.appContext(), src.path);
+  return cvc::ariadne::read_scene_source_volume(sg.appContext(), n, "source", n.source_file, src);
 }
 
 namespace {

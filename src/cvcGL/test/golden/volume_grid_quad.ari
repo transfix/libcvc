@@ -1,7 +1,7 @@
 # volume_grid_quad.ari — golden: the volume_grid component in its quad layout: the XY, XZ and ZY
-# slice views and the 3D view in a 2 x 2 grid, each slice view with its plane's slider, beside the
-# Probe tab, over the same volume and point classes as volume_grid.ari (the bunny's 32^3 signed
-# distance field, volume_grid.vgr).
+# slice views and the 3D view in a 2 x 2 grid filling the window, each slice view under its plane's
+# slider, beside the Probe tab, over the same volume and point classes as volume_grid.ari (the
+# bunny's 32^3 signed distance field, volume_grid.vgr).
 
 meta:
   name: golden volume_grid quad

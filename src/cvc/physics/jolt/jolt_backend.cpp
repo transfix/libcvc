@@ -71,6 +71,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -382,6 +383,9 @@ public:
   size_t pos = 0;
   bool failed = false;
 };
+
+// Begins the posed bodies' section that follows Jolt's bytes (jolt_backend::save_engine).
+constexpr char kPosedMagic[8] = {'c', 'v', 'c', 'p', 'o', 's', 'e', 'd'};
 
 // --- shapes ---------------------------------------------------------------------
 
@@ -880,6 +884,8 @@ public:
     JPH::BodyInterface &bi = _ps->GetBodyInterface();
     bi.RemoveBody(jid);
     bi.DestroyBody(jid);
+    _posing.erase(id.value);
+    _posed.erase(id.value);
   }
 
   bool contains(body_id id) const override {
@@ -944,6 +950,9 @@ public:
       // air (a vehicle set back on its wheels) would hang there.
       bi.ActivateBody(jid);
     }
+    // A kinematic body moves on at these velocities, posed no more.
+    _posing.erase(id.value);
+    _posed.erase(id.value);
   }
 
   void add_force(body_id id, const vec3 &f) override {
@@ -1003,12 +1012,23 @@ public:
     if (bi.GetMotionType(jid) != JPH::EMotionType::Kinematic)
       throw std::invalid_argument("move_kinematic: the body is not kinematic");
     bi.MoveKinematic(jid, to_engine(p), to_jolt(q), static_cast<float>(_cfg.fixed_dt));
+    _posing.insert(id.value);
   }
 
   void step(std::vector<contact_event> &out, step_report &report) override {
     if (_added_since_step) {
       _ps->OptimizeBroadPhase();
       _added_since_step = false;
+    }
+    // MoveKinematic only sets a body's velocities, and Jolt keeps them: a body the last step
+    // moved to its pose, given none since, would drift on along them. It holds still there.
+    {
+      JPH::BodyInterface &bi = _ps->GetBodyInterface();
+      for (const std::uint32_t v : _posed)
+        if (_posing.count(v) == 0)
+          bi.SetLinearAndAngularVelocity(JPH::BodyID(v), JPH::Vec3::sZero(), JPH::Vec3::sZero());
+      _posed.swap(_posing);
+      _posing.clear();
     }
     _contacts.begin(_origin);
     for (auto &entry : _vehicles) {
@@ -1606,19 +1626,55 @@ public:
     }
   }
 
+  // Jolt's state, then, only while a kinematic body is posed (move_kinematic), the bodies posed
+  // since the last step and those the last step posed: a world with none saves as before.
   std::string save_engine() const override {
     byte_recorder rec;
     _ps->SaveState(rec);
     if (rec.failed)
       throw std::bad_alloc();
+    if (!_posing.empty() || !_posed.empty()) {
+      rec.bytes.append(kPosedMagic, sizeof(kPosedMagic));
+      for (const std::set<std::uint32_t> *ids : {&_posing, &_posed}) {
+        const std::uint32_t n = static_cast<std::uint32_t>(ids->size());
+        rec.bytes.append(reinterpret_cast<const char *>(&n), sizeof(n));
+        for (const std::uint32_t v : *ids)
+          rec.bytes.append(reinterpret_cast<const char *>(&v), sizeof(v));
+      }
+    }
     return std::move(rec.bytes);
   }
 
   void restore_engine(const std::string &bytes, const vec3 &origin) override {
     byte_recorder rec;
     rec.bytes = bytes;
-    if (!_ps->RestoreState(rec) || rec.IsFailed() || !rec.IsEOF())
+    if (!_ps->RestoreState(rec) || rec.IsFailed())
       throw std::runtime_error("the engine refused the saved state (a different body set?)");
+    std::set<std::uint32_t> posing, posed;
+    if (!rec.IsEOF()) {
+      char magic[sizeof(kPosedMagic)];
+      rec.ReadBytes(magic, sizeof(magic));
+      if (rec.IsFailed() || std::memcmp(magic, kPosedMagic, sizeof(magic)) != 0)
+        throw std::runtime_error("the engine refused the saved state (a different body set?)");
+      for (std::set<std::uint32_t> *ids : {&posing, &posed}) {
+        std::uint32_t n = 0;
+        rec.ReadBytes(&n, sizeof(n));
+        for (std::uint32_t i = 0; i < n && !rec.IsFailed(); ++i) {
+          std::uint32_t v = 0;
+          rec.ReadBytes(&v, sizeof(v));
+          ids->insert(v);
+        }
+      }
+      const auto kinematic = [&](std::uint32_t v) {
+        JPH::BodyLockRead lock(_ps->GetBodyLockInterface(), JPH::BodyID(v));
+        return lock.Succeeded() && lock.GetBody().IsKinematic();
+      };
+      if (rec.IsFailed() || !rec.IsEOF() || !std::all_of(posing.begin(), posing.end(), kinematic) ||
+          !std::all_of(posed.begin(), posed.end(), kinematic))
+        throw std::runtime_error("the engine refused the saved state (its posed bodies)");
+    }
+    _posing = std::move(posing);
+    _posed = std::move(posed);
     _origin = origin;
   }
 
@@ -1690,6 +1746,10 @@ private:
   JPH::Ref<collision_groups> _groups = new collision_groups; // set_collision_group's filter
   std::unique_ptr<JPH::PhysicsSystem> _ps;
   bool _added_since_step = false;
+  // Kinematic bodies (body_id values) given a pose since the last step, and those the last step
+  // moved to one: a body in _posed and not in _posing holds still from the next step on.
+  // Sorted, so a save lists them in one order.
+  std::set<std::uint32_t> _posing, _posed;
   medium_probe _probe;        // the media vehicles' wheels sink into (the facade's fields)
   double _medium_reach = 0.0; // how far below a wheel's reach the ground may lie under one
   std::map<std::uint32_t, std::unique_ptr<jolt_vehicle>> _vehicles;

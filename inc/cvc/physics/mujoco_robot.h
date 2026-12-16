@@ -179,6 +179,10 @@ public:
   // Whether this build has MuJoCo, and which: e.g. "MuJoCo 4.0.0" ("" without it).
   static bool available();
   static std::string version();
+  // How many models this process has compiled. A robot built from the MJCF, ground and options
+  // one of the last few was built from copies that one's compiled model and compiles none (0
+  // without MuJoCo).
+  static std::uint64_t models_compiled();
 
   // Loads options.model, puts the terrain in, places the robot. Throws cvc::physics_error when
   // the model does not load or compile, the floor is missing, the keyframe is unknown, or an
@@ -310,6 +314,11 @@ public:
   // places its start (the options' align_to_terrain and rest_on_terrain), its books begun again.
   // Throws cvc::physics_error for a start off the terrain or not finite.
   void reset(double x, double y, double yaw);
+  // The robot moved rigidly, mid-motion: its floating base translated by BY and turned by TURN
+  // (rad) about +Z through the base, its joints and their speeds kept, its linear velocity turned
+  // with it (the angular is in body axes, and stays). The books take the move as no work: the
+  // energy it starts from moves with the robot's. Without a free joint, nothing.
+  void move_base(const vec3 &by, double turn);
 
 private:
   std::unique_ptr<detail::mujoco_engine> _e;

@@ -251,6 +251,9 @@ struct GeneratedWorldKeys {
   // app's registry) and world.digest (its digest). While joined to a relay that runs the node,
   // world.verify: the world shown against the relay's (verify_generated_world).
   std::string spec, id, digest, verify;
+  // SH17d-6b the most trees, rocks, buildings and L-system generations its keys may ask for: an
+  // application in a process of its own has caps on them (scene_cap); none otherwise.
+  double max_trees = 1e9, max_rocks = 1e9, max_buildings = 1e9, max_tree_gen = 1e9;
 };
 
 // The keys for node n under `bind_prefix`, each seeded from `base` (and `color`, a

@@ -126,7 +126,7 @@ struct grid_tf {
         }
       tf_binding_options o = opt;
       if (node)
-        o.model_key = g->stateName("transfer_function");
+        o.model_key = g->modelKey();
       else
         node = g;
       const std::shared_ptr<const cvc::volume> now = g->histogramVolume();
@@ -259,6 +259,13 @@ std::shared_ptr<GraphicsNode> realize_volume_grid(SceneGraph &sg, const ari::Sce
     sg.registerGraphics(n.id, g);
   g->setScope(prefix);
   g->ensureChildren();
+  // The transfer function's model: the grid's own, or (transfer_function: { follow: <id> }) the
+  // model of the node beside it, which the planes and the 3D view then draw through as a follower.
+  tf_binding_options opt;
+  opt.seed = transfer_function_prop(n, warnings);
+  if (const std::string followed = apply_transfer_function_options(n, *g, opt, true, warnings);
+      !followed.empty())
+    g->setModelKey(followed);
   seed_keys(*g, n, volume, points, session, warnings);
   const std::string contour_data = seed_volume_grid_contour_props(app, prefix, *g, n, warnings);
 
@@ -279,8 +286,6 @@ std::shared_ptr<GraphicsNode> realize_volume_grid(SceneGraph &sg, const ari::Sce
 
   // The transfer function, over the volume (or the stand-in plane of a slice_source read plane by
   // plane); it follows the volume as it changes, and has none until the first arrives.
-  tf_binding_options opt;
-  opt.seed = transfer_function_prop(n, warnings);
   std::weak_ptr<VolumeGridNode> weak = g;
   opt.volume_source = [weak]() -> std::shared_ptr<const cvc::volume> {
     const std::shared_ptr<VolumeGridNode> node = weak.lock();

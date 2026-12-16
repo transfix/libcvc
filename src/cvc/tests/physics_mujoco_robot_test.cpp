@@ -194,6 +194,32 @@ TEST(MujocoRobot, TerrainIsTheHeightFieldsTriangles) {
   std::remove(xml.c_str());
 }
 
+// A robot built again copies the model compiled for the last one built from the same MJCF, ground
+// and options; an MJCF rewritten under the same name is another model, compiled again.
+TEST(MujocoRobot, AnMjcfRewrittenUnderItsNameIsCompiledAgain) {
+  NEED_MUJOCO();
+  cvc_test::TempFiles files;
+  const std::string xml = files.add("cvc_mujoco_rewritten.xml").string();
+  const auto write = [&xml](int balls) {
+    std::ofstream f(xml, std::ios::binary | std::ios::trunc);
+    f << "<mujoco><option timestep='0.002'/><worldbody>"
+         "<geom name='floor' type='plane' size='0 0 0.05'/><body name='ball' pos='0 0 0.1'>"
+         "<freejoint/>";
+    for (int i = 0; i < balls; ++i)
+      f << "<geom type='sphere' size='0.01' pos='" << 0.03 * i << " 0 0' mass='0.1'/>";
+    f << "</body></worldbody></mujoco>";
+  };
+  mujoco_robot_options o;
+  o.model = xml;
+  o.keyframe.clear();
+  write(1);
+  const int one = mujoco_robot(o).geoms();
+  EXPECT_EQ(mujoco_robot(o).geoms(), one) << "built again: the same model";
+  write(3);
+  EXPECT_EQ(mujoco_robot(o).geoms(), one + 2) << "rewritten: compiled again";
+  std::remove(xml.c_str());
+}
+
 TEST(MujocoRobot, Go2StandsOnFlatGround) {
   NEED_MUJOCO();
   mujoco_trial_options t;

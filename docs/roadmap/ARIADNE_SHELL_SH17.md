@@ -669,7 +669,8 @@ process stops.
 - **Procedural nodes.** Nodes whose parameters make the shell compute (L-systems, swarms, water,
   weather, vehicles, physics bodies) get caps on those parameters for an out-of-process mount, in
   SH17d. Examples: an L-system's iterations, a swarm's count, a body count. Past a cap, the node is
-  refused by name, not built.
+  refused by name, not built. (As built in SH17d-6b, 5.5: the caps' table is `scene_caps.h`, and a
+  live key a program writes later is read at its cap.)
 - **Heavy parts.** Meshes, textures, volumes, decoded datasets, pictures, rasters and video frames
   are decoded in the sandbox process (4.6), then cross as typed buffers.
 - **The world clock and physics** (SH3) stay in the shell, fed by the scene's state and the
@@ -707,9 +708,12 @@ process stops.
 - **Rasters and streams**: `raster-*` painting and granted `stream-*` verbs run in the sandbox
   process. Each published frame crosses as a picture. (As built, a raster's frames cross as the
   `rgba8.patch` frames they are in process, checked in the shell; 5.5, SH17d-5.)
-- **Scene sources**: `source: { file }`, material textures, SDF meshes and assets.
+- **Scene sources**: `source: { file }`, material textures, SDF meshes and assets. (As built,
+  each file the shell fetched crosses as bytes, and the shell builds its nodes from what comes
+  back; 5.5, SH17d-6a.)
 - **mesh_lab's PDB surface.**
-- **SceneWorld's body meshes** on a host without GL (`scene_world.cpp:1263-1273`).
+- **SceneWorld's body meshes** on a host without GL (`scene_world.cpp:1263-1273`). (As built,
+  they are the scene's nodes' meshes, so they come from the process too; SH17d-6a.)
 
 **In the shell:**
 
@@ -881,6 +885,14 @@ then the badge says *not isolated* there. NetBSD and Haiku have no equivalent.
 **Where no OS confinement exists** (SH17-Q9): NetBSD, Haiku, an untested BSD, or a Linux with none
 of user namespaces, seccomp or Landlock. The application runs in process under SH12, and its badge
 says *not isolated*. A setting refuses such documents instead.
+
+**Until SH17e confines it** (Joe, 2026-12-13): the badge comes before SH17e, not with it. An entry
+whose sandbox process the OS does not confine says *not isolated* on its badge.
+`SandboxProcess::confined()` answers that, and is false on every platform until SH17e. So every
+entry with a process of its own says *not isolated* today: the shell reads `confined()` each time
+one of its processes answers (its first, one opened again after Quit, the one it moved out to,
+4.14). `processes.own` stays off by default (SH17-Q10). SH17e makes `confined()` true on a platform
+once the confinement above is applied and checked before `Hello`, and the badge goes there.
 
 **arigl-web** (SH17-Q15).
 
@@ -1183,7 +1195,7 @@ programs or drawing, as section 1 of the shell doc requires.
 | SH17b | `state_transport_pipe` on the `Frame` wire; the replicating shard; the `mount_write_gate` with links, types, owners, HLC stamping, rates and the memory cap; the read scope and the holes' values; the subtree's snapshot on open; `fuzz_sh17_pipe`; the bench point `sh17.roundtrip`; the frame-count latency test. Needs SH17-Q14's escape fixes merged | writes under the mount cross both ways; each is refused and counted: a write outside the mount, one through a link to outside, one to a shell-owned key, a delegation, an unlisted `type_name`, an oversize frame, an oversize value, a write past the memory cap; a refused write outside the mount gets no value back; a far-future HLC is restamped; a write through a granted read-write hole lands, and one through a read-only hole does not; a hole's target change reaches the child; the backlog limit stops the application; a reopened mount's state arrives, with no key from outside the mount; every unlisted `Frame` kind closes the pipe; the transport passes the suite the gRPC and WS transports pass (`state_transport_*_test`); the fuzz smoke pass; the click's write by frame N+1; the bench is recorded |
 | SH17c | Programs in the sandbox process: the program host factored out of `Runtime::Impl`; `define` and `start` (init with windows held as *starting*, the resident, actions, and every other started program by the rule of 4.3); spawned and forked children; host verbs as calls through the call gate, with its quantities; the `has?` table; handles and file capabilities; notifications; ticks and the accounts; pushed `ps` rows and `kill`; signals and shutdown; Quit kills spawned children | every SH12 refusal in `ariadne_sandbox_test` holds out of process, with the same text; each of 4.3's differences, as stated there; a granted verb works, and a withdrawn one refuses at its next call; each quantity of the call gate refuses its excess; `(ps)` is confined and merged; a busy loop leaves the shell's frame time unchanged and posts the notice; Kill from `processes.ari`; hot reload sends a new `define` and keeps an unchanged resident; Restart; SIGTERM reaches a handler, then the child is killed after 2 s; the tmux runs on FTXUI and tvision; `init:`'s windows are held, then shown; a request.open with no input before it is dropped |
 | SH17d | Readers in the sandbox process, each reading from memory (OFF, RawIV, MRC, Assimp's embedded textures, scene sources and SDF meshes made to take bytes): data entries, routed pictures and players (decode there, present here, sound as PCM), rasters and streams as pictures, scene sources (the `realize_scene` split), mesh_lab, SceneWorld meshes, the decode-only process for icons; brokered file reads and proxied fetches; the validators and caps of 4.6, each against the memory cap; the write gate's buffer codecs (4.5's Type rule, staged in SH17b: SH17b's gate refuses every `set_data`; SH17d admits each codec with its validator, `MountWriteGate::set_codecs`, 5.2); procedural nodes' parameter caps; the mount's memory counting its buffers; shared memory only if measured | each format is decoded out of process and drawn as in process (the SH3 and SH12 goldens); a video plays in sync with its sound; each is refused, by name: a malformed buffer header, an index out of range, an oversize image, a buffer codec's `set_data` whose header claims more than its bytes hold (refused before any allocation), a buffer past the remaining memory cap, a procedural parameter past its cap; a crash injected in a decoder (a test-only format) stops only that application; the memory cap counts a loaded volume; SH1's shipped-examples check passes with SH17 on; `ari` shows a picture |
-| SH17e | The OS sandbox: the Windows token, job and mitigations; Linux seccomp, namespaces or Landlock, rlimits and the delegated cgroup; the macOS profile and footprint watch; OpenBSD and FreeBSD, untested until a BSD leg exists; the confinement check before `Hello`; the *not isolated* badge and the refusal setting; then the setting on by default where confinement exists. Needs SH17d, so that the readers run under confinement before it is on by default | a test-only probe build of `ari-sandbox` (`CVC_SH17_PROBES`) tries each of these from inside: open a file, connect a socket, start a process, allocate past the cap, open another process, read the clipboard, map executable memory. Each is denied or kills the process. CI legs: Windows; macOS; Linux on the namespace path; Linux with seccomp and Landlock alone (Ubuntu 24.04's AppArmor default). SH17c's and SH17d's suites run again under confinement |
+| SH17e | The OS sandbox: the Windows token, job and mitigations; Linux seccomp, namespaces or Landlock, rlimits and the delegated cgroup; the macOS profile and footprint watch; OpenBSD and FreeBSD, untested until a BSD leg exists; the confinement check before `Hello`, which makes `SandboxProcess::confined()` true there and takes off the *not isolated* badge that every entry with a process of its own has until then (4.7); the refusal setting; then the setting on by default where confinement exists. Needs SH17d, so that the readers run under confinement before it is on by default | a test-only probe build of `ari-sandbox` (`CVC_SH17_PROBES`) tries each of these from inside: open a file, connect a socket, start a process, allocate past the cap, open another process, read the clipboard, map executable memory. Each is denied or kills the process. CI legs: Windows; macOS; Linux on the namespace path; Linux with seccomp and Landlock alone (Ubuntu 24.04's AppArmor default). SH17c's and SH17d's suites run again under confinement |
 | SH17f | Moving a running application out (4.14), on section 6's commits | a family moved mid-run ends as an unmoved one does (results, step counts); scopes that forks share stay shared; parked receivers get their messages; a move is refused while a call is in flight, a lock is held, or an object is shared with the shell, then made once it is free; a failure leaves the in-process family running |
 | SH17g | The golden: `shell_remote_golden` (SH15) run with SH17 on | its own checks, and: the remote document's process is confined (the probes are refused); killing it leaves the feed and nicotina's stand-in running |
 
@@ -2157,6 +2169,105 @@ before.
     and `move_state_refusal` refuses a move while there is data there.)
 - **Left for later.** A raster's `mirror` in the sandbox process. The `stream-*` verbs and a
   player's frames (SH17d-7).
+
+**SH17d-6a: a mounted scene's sources, parsed in the sandbox process.** 4.6's scene sources: the
+files an application's `scene:` nodes name, when the application runs in a process of its own, are
+parsed there. The shell still resolves and fetches each one as before (`resolve_node_file`, with
+the sandbox's checks); what it sends is the file's bytes, and what it builds its nodes from is what
+came back, checked. `realize_scene` is not split: each place that read a file reads it through one
+call that asks the node's process when it has one.
+
+- **Which nodes.** `SceneNode::process`, the scope of the process that parses the node's files.
+  `AppRuntime::sync_mount_scenes` stamps every node of a mount's scene with it
+  (`stamp_scene_process`: the nodes, their children, the assets' sources) when the mount's
+  application has a decode route (`Runtime::sandbox_decodes`), its `scenes:` too, before the
+  adapter realizes them. A mount's scene enters the plan only once its process answered, after
+  `start_sandbox` set its route, so no node of it is realized here first. A node with no process
+  reads here, as before. A built-in mesh (`sandbox_builtin_mesh`: `stanford.bunny`, which the mesh
+  readers make whatever its name) has no file and nothing to parse, so it is made here either way.
+- **Which files** (`scene_geometry.h`): `read_scene_source_mesh`, `read_scene_source_volume` and
+  `read_scene_source_picture`, for:
+  - a `geometry` node's `source: { file }` (`read_scene_node_geometry`), and with it an asset's
+    mesh and SceneWorld's body meshes, on a host with GL or without;
+  - a `volume`, `volren` or `volslice` node's `source: { file }` (`load_node_volume`, cvcGL). A
+    routed `volslice` takes the whole volume rather than the regions it reads here;
+  - an SDF's `mesh:` file: the mesh is parsed there and its SDF made here, from it;
+  - a `material: { texture }`.
+- **The route.** `set_scene_source_route(app, scope, route)`, a per-app table (an `app.slot`), set
+  by `start_sandbox` with the slot's decode route (`SandboxDecodeRoute::scene_route_of`, which holds
+  it weakly). `SandboxDecodeRoute::scene_source` sends a mesh or a volume as a `decode` of one file
+  (SH17d-3's request, its reply pulled and checked the same way, past no more than the mount's
+  memory left), and a picture as SH17d-4a's `picture`, at the full size the caps allow. What it
+  holds counts toward the mount's memory, once per node and key (`scene.<node>.<key>`).
+- **Never here instead.** A node whose scope has no route, or whose process stopped, is not drawn
+  and warns *its sandbox process is not running*. A reply refused (the reader's own error, a buffer
+  past the memory left, one that is not the kind asked for) is said in the same way, naming the
+  node. Two reads do not cross yet, and are refused rather than read here: a model's clips, skins
+  and morph targets (`read_scene_node_model` warns *its model's clips are not read in its sandbox
+  process (only its mesh is)*: the node is drawn, and an `animations:` clip track on it does not
+  play), and a DEM heightfield's `file:` (the node is not drawn).
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: a mesh, a volume and a texture parsed in a real
+    `ari-sandbox-test` come back as they read here (points and triangles, voxels, pixels) and count
+    for the mount; a node of a scope with no route, or whose route went with its slot, says its
+    process is not running; the reader's error comes back in its own words, a buffer past the room
+    left is refused, and a model's clips and a DEM's file are refused; stamping reaches every node,
+    child and asset;
+  - in `ariadne_sandbox_process_test`: a shell whose applications run in their own processes draws
+    a mounted scene's mesh from its process (its node stamped, one decode counted); with the
+    setting off the same mesh is read here;
+  - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a node's mesh, its
+    texture, a volume node and an SDF's mesh are drawn from what the route sent, each asked with its
+    file's bytes by node and key, nothing of them read here; a built-in bunny is made here and not
+    asked for; a node whose process has no route is not drawn and says why.
+- **Left for later**: mesh_lab's PDB surface and source mesh (SH17d-6c), a model's clips and a
+  DEM's file (SH17d-6d). Procedural nodes' parameter caps are SH17d-6b's. An application SH17f
+  moved out still has no route, so its scene's files are read here, as its data's are.
+
+**SH17d-6b: procedural nodes' parameter caps.** 4.4's procedural nodes: the shell computes what
+their parameters ask for, so for an application in a process of its own each such parameter has a
+cap. Past one, as the document wrote it, the node is refused by name and not built; a live key a
+program writes later is read at its cap.
+
+- **The caps** (`scene_caps.h`, `scene_param_caps`). Each is well above what the shipped examples
+  ask (80 trees of 4 levels and 3 branches, a 500-tree world, 800 agents on a 120 grid, an SDF of
+  96 a side, 34 bodies in one scene) and well below what would hold the shell's frames:
+
+  | Node type | Parameter | Cap |
+  |---|---|---|
+  | `forest_trees` | `count`, `levels`, `branches` | 500 trees, 5, 4 (its mesh grows as count x (branches + 0.4)^levels) |
+  | `cloud_sky` | `variants`, `layers` | 8, 32 |
+  | `nav_swarm` | `agents` (or its `vehicles:` list's length), `grid` | 5000, 256 a side; a `private` belief at most 16 M cells (agents x grid x grid) |
+  | `generated_world` | `trees`, `rocks`, `buildings`, `tree_gen` (after its preset) | 5000, 2000, 1000, 7 |
+  | `entity_layer` | `promote`, `threshold` | 256, 256 |
+  | `ribbon` | `capacity`, `source: { depth }` | 1,000,000 points, 64 |
+  | any node | an SDF's `dim` | 256 a side |
+  | a scene | nodes with a `body:` | 1024 |
+
+  The types whose work no parameter grows past their realizers' own clamps (`water`'s cells and
+  spray, `weather`'s rain, `swarm_layer`'s segments, `draped_link`'s stations, `wave_sea`,
+  `vehicle_preview`) have none here.
+- **As written.** `refuse_scene_past_caps`, in `AppRuntime::sync_mount_scenes` right after the
+  scene is stamped with its process (SH17d-6a), removes each node past a cap, with its children,
+  and warns *ari: scene node 'forest' (forest_trees): its count 100000 is past its cap of 500
+  trees for an application in a process of its own; it is not built*. Past 1024 nodes with a
+  body, each one more goes the same way. A value that is not a number (a bound one) is left to
+  its realizer, which reads it at its cap.
+- **Live keys.** `scene_cap(n, prop, otherwise)`, the lesser of the cap and the realizer's own:
+  `forest_trees`' `forest.count`, `.levels` and `.branches`; `nav_swarm`'s agents key, and its
+  private belief's cells (`swarm_spec::max_agents`, `max_private_cells`); `generated_world`'s
+  `world.trees`, `.rocks`, `.buildings` and `.tree_gen` (`GeneratedWorldKeys`). A node in the
+  shell's process has no caps here: its realizers' own clamps apply, as before.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: each cap refuses by name past it and not at it, as written
+    (a nav_swarm's grid as written, not as clamped; a generated world's preset within them; a
+    ribbon's `source.depth`; an SDF's `dim` only with an SDF), and a private belief by its cells;
+    nothing is capped in the shell's process; a scene loses the nodes past a cap with their
+    children and keeps the rest, and past 1024 bodies each one more; a generated world's live
+    keys are read at their caps;
+  - in `ariadne_sandbox_process_test`: a mounted scene's forest of 100000 trees is refused by name
+    and never reaches the adapter when its application runs in a process of its own, and is
+    built in the shell's process.
 
 ### 5.6 As built in SH17f
 

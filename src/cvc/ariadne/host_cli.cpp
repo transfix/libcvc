@@ -13,6 +13,7 @@
 #include <cmath>              // isfinite (--action-time)
 #include <cstdlib>            // strtod (--settle, --timeout, --action-time)
 #include <cvc/ariadne/bind.h> // resolve_bind, write (--set)
+#include <cvc/ariadne/doc_coverage.h> // set_coverage_env (--coverage)
 #include <cvc/ariadne/host_cli.h>
 #include <cvc/net/credentials.h>
 #include <cvc/net/net_policy.h>
@@ -51,6 +52,7 @@ constexpr const char *kValueFlags[] = {"--prefix",
                                        "--timeout",
                                        "--action-time",
                                        "--log",
+                                       "--coverage",
                                        "--oidc-issuer",
                                        "--oidc-client",
                                        "--oidc-redirect-uri",
@@ -189,6 +191,14 @@ bool apply(const po::option &opt, HostOptions &o) {
     o.mp4 = value;
   } else if (a == "--log") {
     o.log = value;
+  } else if (a == "--coverage") {
+    if (value.empty()) {
+      o.error = "--coverage needs a directory";
+      return false;
+    }
+    // ACV-5 CVC_ARI_COVERAGE for this process, before it makes its app, and for the processes it
+    // starts (a sandboxed application's, SH17): each writes its own shard there.
+    o.coverage = set_coverage_env(value);
   } else if (a == "--settings-dir") {
     if (value.empty()) {
       o.error = "--settings-dir needs a directory";
@@ -392,6 +402,8 @@ std::string host_flags_help() {
          "  --timeout S            test: fail a document still running after S seconds\n"
          "  --action-time S        test: how long one program may run (default: the --timeout;\n"
          "                         0.1 is a running app's, 0 no limit)\n"
+         "  --coverage DIR         write the run's document coverage (ari-coverage/1 shards)\n"
+         "                         into DIR, as CVC_ARI_COVERAGE=DIR does\n"
          "  --ansi                 snapshot: keep colour escapes\n"
          "  --png FILE             snapshot: also write a PNG\n"
          "  --seconds S            snapshot: run the scene clock S seconds, --fps frames a\n"

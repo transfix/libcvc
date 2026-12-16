@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -608,6 +609,48 @@ TEST(G1Walker, SnapshotsAndResetsReplayToTheBit) {
   EXPECT_FALSE(g1.fallen());
 }
 
+// move_to (a predicting client's reconcile): a walker carried mid-stride walks on as it was
+// walking, only elsewhere. Moved 1.5 m and turned 0.4 rad, it keeps its joints to the bit; a second
+// later its joints are still its unmoved twin's, and its pelvis has gone the twin's way, turned.
+TEST(G1Walker, AWalkerCarriedMidStrideWalksOnAsItWas) {
+  NEED_WALKER();
+  g1_walker a(g1_on(flat())), b(g1_on(flat()));
+  for (g1_walker *g : {&a, &b}) {
+    g->set_command(0.5, 0.0, 0.0);
+    g->step(100); // 2 s: in its stride
+  }
+  ASSERT_EQ(a.digest(), b.digest());
+  const g1_joints j0 = a.joint_angles();
+  const vec3 p0 = a.pelvis_position();
+  const double turn = 0.4;
+  const double x = p0.x + 1.0, y = p0.y - 1.1, yaw = a.heading() + turn;
+  a.move_to(x, y, yaw);
+  EXPECT_NEAR(a.pelvis_position().x, x, 1e-9);
+  EXPECT_NEAR(a.pelvis_position().y, y, 1e-9);
+  EXPECT_NEAR(a.pelvis_position().z, p0.z, 1e-9) << "the same height over the flat ground";
+  EXPECT_NEAR(std::remainder(a.heading() - yaw, 2.0 * std::acos(-1.0)), 0.0, 1e-9);
+  EXPECT_EQ(std::memcmp(j0.data(), a.joint_angles().data(), sizeof j0), 0) << "its joints kept";
+  const vec3 va = a.velocity(), vb = b.velocity();
+  EXPECT_NEAR(va.x, vb.x, 1e-9) << "its velocity turned with it: the same in its heading's frame";
+  EXPECT_NEAR(va.y, vb.y, 1e-9);
+
+  const vec3 pa = a.pelvis_position(), pb = b.pelvis_position();
+  a.step(50);
+  b.step(50); // a second on
+  double worst = 0.0;
+  const g1_joints ja = a.joint_angles(), jb = b.joint_angles();
+  for (std::size_t i = 0; i < ja.size(); ++i)
+    worst = std::max(worst, std::fabs(ja[i] - jb[i]));
+  std::printf("G1 carried mid-stride: joints within %.2g rad of its twin's a second on\n", worst);
+  EXPECT_LT(worst, 0.05);
+  const vec3 db = b.pelvis_position() - pb, da = a.pelvis_position() - pa;
+  const double c = std::cos(turn), s = std::sin(turn);
+  EXPECT_NEAR(da.x, c * db.x - s * db.y, 0.03);
+  EXPECT_NEAR(da.y, s * db.x + c * db.y, 0.03);
+  EXPECT_GT(std::hypot(db.x, db.y), 0.3) << "the twin walked";
+  EXPECT_FALSE(a.fallen());
+}
+
 // advance(): a host on another clock takes the MuJoCo steps its time reaches, in pieces that need
 // not be whole control periods (a holon's 1/120 s is 4 or 5 of them). The controller still runs
 // at each period's start, so the pieces replay whole periods' steps to the bit.
@@ -641,6 +684,45 @@ TEST(G1Walker, AdvanceInPiecesIsStepToTheBit) {
   EXPECT_EQ(b.steps(), 610);
   b.advance(7);
   EXPECT_EQ(b.digest(), d);
+}
+
+// A robot built again from the MJCF, ground and options another was built from copies that one's
+// compiled model rather than parsing the MJCF, loading the G1's meshes and compiling again (a
+// room's join): it compiles nothing, and walks the same to the bit as one compiled afresh (once
+// the last few models compiled have pushed its own out). The times are printed, not tested: a
+// loaded runner makes any ratio flaky.
+TEST(G1Walker, ARobotBuiltAgainCopiesItsCompiledModel) {
+  NEED_WALKER();
+  const auto build = [](double floor, double &ms) {
+    g1_walker_options o = g1_on(nullptr);
+    o.floor_height = floor; // a height no other test builds at: its own compiled model
+    const auto t0 = std::chrono::steady_clock::now();
+    auto g = std::make_unique<g1_walker>(o);
+    ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return g;
+  };
+  const auto walk = [](g1_walker &g) {
+    g.set_command(0.6, 0.0, 0.2);
+    g.step(150); // 3 s
+    return g.digest();
+  };
+  double first_ms = 0.0, again_ms = 0.0, fresh_ms = 0.0, other_ms = 0.0;
+  const std::uint64_t before = mujoco_robot::models_compiled();
+  std::unique_ptr<g1_walker> first = build(0.371, first_ms);
+  EXPECT_EQ(mujoco_robot::models_compiled(), before + 1) << "the first is compiled";
+  std::unique_ptr<g1_walker> again = build(0.371, again_ms);
+  EXPECT_EQ(mujoco_robot::models_compiled(), before + 1) << "built again: a copy, no compile";
+  EXPECT_EQ(walk(*first), walk(*again));
+  for (const double other : {0.372, 0.373, 0.374, 0.375}) // four other models: 0.371's goes
+    build(other, other_ms);
+  EXPECT_EQ(mujoco_robot::models_compiled(), before + 5);
+  std::unique_ptr<g1_walker> fresh = build(0.371, fresh_ms);
+  EXPECT_EQ(mujoco_robot::models_compiled(), before + 6) << "pushed out: compiled afresh";
+  EXPECT_EQ(walk(*fresh), first->digest()) << "a copy walks as a fresh compile does";
+  EXPECT_NEAR(first->pelvis_position().z - 0.371, 0.75, 0.1) << "it stands on its raised floor";
+  std::printf("G1: built in %.1f ms compiled, %.1f ms from the kept model, %.1f ms compiled "
+              "afresh\n",
+              first_ms, again_ms, fresh_ms);
 }
 
 // The G1's forward kinematics without MuJoCo (g1_body_poses) put every body where MuJoCo has it,
