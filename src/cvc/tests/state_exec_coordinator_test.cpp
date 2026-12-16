@@ -2699,6 +2699,47 @@ TEST(CoordinatorPool, MaxProcessesCountsAJobBeingStartedOnce) {
   }
 }
 
+// R2a N-7 and U-1: detach_pool from a job's callback (pool work: inline in service_jobs' pump at
+// threads 0, a host entry at threads 2) is refused with std::logic_error before anything is torn
+// down; the pool stays attached and runs the next job, and detach_pool outside pool work leaves
+// nothing attached. It used to tear the job's own group down inside its own callback (an abort).
+TEST(CoordinatorPool, DetachPoolFromACallbackIsRefused) {
+  for (const unsigned threads : {0u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    std::string refused;
+    bool attached_inside = false;
+    int calls = 0;
+    o_world w(threads);
+    w.coord.attach_pool(w.app, 1);
+    execute_options o = w.job("detacher");
+    o.on_complete = [&](value_t) {
+      ++calls;
+      try {
+        w.coord.detach_pool();
+      } catch (const std::logic_error &e) {
+        refused = e.what();
+      }
+      attached_inside = w.coord.pool_attached();
+    };
+    const submit_result r = w.coord.submit(kOCount, o, exec_coordinator::job_group::own);
+    ASSERT_TRUE(r.accepted) << r.error;
+    ASSERT_GE(r.pid, 0);
+    EXPECT_TRUE(w.until([&] { return calls == 1 && !w.in_directory(r.pid) && w.attached() == 1u; }))
+        << "the job never ended, or its group stayed; " << w.seen();
+    EXPECT_NE(refused.find("detach_pool"), std::string::npos)
+        << "detach_pool in a job's callback was not refused";
+    EXPECT_TRUE(attached_inside);
+    EXPECT_TRUE(w.coord.pool_attached());
+    const submit_result next = w.coord.submit(kOCount, w.job("next"));
+    ASSERT_TRUE(next.accepted) << next.error;
+    EXPECT_TRUE(w.until([&] { return w.ends.status(next.pid) == process_status::terminated; }))
+        << w.seen();
+    w.coord.detach_pool();
+    EXPECT_FALSE(w.coord.pool_attached());
+    EXPECT_EQ(w.attached(), 0u);
+  }
+}
+
 // --- S2c: across groups (S2.md 4) ---
 //
 // K's case (S2c.6: AR-7), written against S2c.0's declarations (exec_coordinator::attach_pool,

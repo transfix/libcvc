@@ -161,6 +161,9 @@ public:
   };
 
   exec_coordinator();
+  /// With a scheduler attached: on its thread, or while nothing pumps it. With a pool attached: on
+  /// the attaching thread, outside service_jobs, a pool callback and a pump of its groups (it
+  /// aborts there, where detach_pool would refuse); it stops, then detaches the pool.
   ~exec_coordinator();
 
   exec_coordinator(const exec_coordinator &) = delete;
@@ -186,11 +189,15 @@ public:
   /// (spawn_set::service), reap the jobs that ended (under each group's token), and destroy own
   /// groups left with no process. Whether it did anything. Nothing with no pool attached.
   /// A job's callback that runs inside it (pool work: here, in a pool callback or a pump of the
-  /// coordinator's groups) has its own-group submissions queued for the next call.
+  /// coordinator's groups) has its own-group submissions queued for the next call, and its
+  /// detach_pool refused. A failed group that is not the coordinator's (one the host attached on
+  /// this thread) is logged and left detached: a host attaches no other group on the coordinator's
+  /// attaching thread.
   bool service_jobs();
-  /// The attaching thread, outside a pump of the job groups: kill this node's jobs and tear the
-  /// job groups down (the spawn set's teardown), so no job of it is left. The destructor does it
-  /// when it was not called. Nothing with no pool attached.
+  /// The attaching thread, outside pool work (service_jobs, a pool callback, a pump of the
+  /// coordinator's groups; std::logic_error there, before anything is torn down): kill this
+  /// node's jobs and tear the job groups down (the spawn set's teardown), so no job of it is left.
+  /// The destructor does it when it was not called. Nothing with no pool attached.
   void detach_pool();
   bool pool_attached() const noexcept;
   void attach_shard(cvc::state_cluster_shard *shard);

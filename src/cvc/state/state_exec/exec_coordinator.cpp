@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cvc/core/app.h>
 #include <cvc/core/exec_pool.h>
@@ -322,11 +324,12 @@ std::string what_of(std::exception_ptr e) {
 // carries a done or hook of its own, so no post calls back into it; and it sends no message while
 // it holds any of these.
 //
-// Pool work (R2a SF-1): service_jobs, a pool callback (a deferred on_complete or a host body,
+// Pool work (R2a SF-1, N-7): service_jobs, a pool callback (a deferred on_complete or a host body,
 // which pump_host, wait_for_work, with_group and detach run) and a pump of one of the coordinator's
 // groups (an inline on_complete, at threads 0) may run a job's callback on the attaching thread.
-// There an own-group submission is queued as another thread's is, and service_jobs holds no
-// iterator into `own` across a call that runs callbacks.
+// There an own-group submission is queued as another thread's is, and detach_pool is refused. So
+// while service_jobs runs only it changes `own`, and it holds no iterator into `own` across a call
+// that runs callbacks.
 struct exec_coordinator::pool_state {
   cvc::app *app = nullptr;
   std::thread::id attaching; // the thread that called attach_pool
@@ -470,6 +473,15 @@ void pool_test_point_for_test(exec_coordinator &c, std::function<void(const char
 exec_coordinator::exec_coordinator() = default;
 
 exec_coordinator::~exec_coordinator() {
+  // S2c.5: on the attaching thread, outside pool work (exec_coordinator.h). Inside it detach_pool
+  // refuses; a destructor can't, so it aborts there, as ~exec_group does inside its own pump.
+  if (const pool_state *const ps = pool_.get(); ps && ps->in_pool_work()) {
+    std::fputs("exec_coordinator: destroyed inside service_jobs, a pool callback or a pump of its "
+               "groups\n",
+               stderr);
+    std::fflush(stderr);
+    std::abort();
+  }
   if (running_)
     stop();
   detach_pool();  // S2c.5: after stop(), on the attaching thread; nothing with no pool attached
@@ -645,14 +657,23 @@ bool exec_coordinator::service_jobs() {
 }
 
 void exec_coordinator::detach_pool() {
+  // The attaching thread's call: only it changes pool_, so it reads pool_ here without the lock.
+  if (const pool_state *const live = pool_.get()) {
+    assert(live->on_attaching_thread() &&
+           "exec_coordinator::detach_pool: not the attaching thread");
+    // Refused in pool work (R2a N-7, U-1), before anything is torn down: the teardown would take
+    // a token the caller holds, or destroy a group inside its own callback or pump, and
+    // service_jobs would go on with a freed pool_state.
+    if (live->in_pool_work())
+      throw std::logic_error("exec_coordinator::detach_pool: inside service_jobs, a pool callback "
+                             "or a pump of the coordinator's groups; call it outside them");
+  }
   std::unique_ptr<pool_state> ps;
   {
     // Exclusive: waits for the submissions, controls and reads in progress on other threads.
     std::unique_lock<std::shared_mutex> lock(pool_mu_);
     if (!pool_)
       return;
-    assert(pool_->on_attaching_thread() &&
-           "exec_coordinator::detach_pool: not the attaching thread");
     ps = std::move(pool_);
     pool_on_.store(false, std::memory_order_release);
   }
