@@ -8,6 +8,16 @@
 
 namespace cvc::state_exec {
 
+// -- Shards -----------------------------------------------------------------------------------
+
+void coverage_shard::call(const closure &cls) {
+  const auto *first = cls.body.empty() ? nullptr : std::get_if<list_ptr>(&cls.body[0].v);
+  if (first && *first)
+    function(first->get());
+  else
+    function_form(cls.body_expr.get());
+}
+
 // -- Origins ----------------------------------------------------------------------------------
 
 file_position map_to_file(const source_origin &origin, std::uint32_t text_line,
@@ -263,18 +273,33 @@ std::vector<coverage_key> coverage_registry::keys_of(const void *list) const {
   return out;
 }
 
+void coverage_registry::count_form(const location &at, std::uint64_t n) {
+  program_rec &p = *_programs[at.program];
+  p.form_hits[at.list] += n;
+  if (p.origins.empty())
+    _anonymous_hits += n;
+}
+
 void coverage_registry::merge(coverage_shard &shard) {
   std::lock_guard<std::mutex> lock(_mutex);
   shard.forms().for_each([&](const void *list, std::uint64_t n) {
-    const location *at = locate(list);
-    if (!at) {
+    if (const location *at = locate(list))
+      count_form(*at, n);
+    else
       _unmapped += n;
-      return;
-    }
-    program_rec &p = *_programs[at->program];
-    p.form_hits[at->list] += n;
-    if (p.origins.empty())
-      _anonymous_hits += n;
+  });
+  shard.evaluator_forms().for_each([&](const void *list, std::uint64_t n) {
+    if (const location *at = locate(list))
+      count_form(*at, n); // a program's own (begin ...)
+    else
+      _evaluator_hits += n;
+  });
+  shard.templates().for_each([&](const void *list, std::uint64_t n) {
+    // Only a registered macro template counts: the (begin ...) defmacro made of several, and the
+    // lists inside a one-form template (data), are passed over.
+    if (const location *at = locate(list);
+        at && _programs[at->program]->lists[at->list].cls.kind == list_kind::macro_template)
+      count_form(*at, n);
   });
   shard.arms().for_each([&](const detail::tagged_address &k, std::uint64_t n) {
     const location *at = locate(k.list);
@@ -339,6 +364,29 @@ std::uint64_t coverage_registry::anonymous_hits() const {
   return _anonymous_hits;
 }
 
+std::uint64_t coverage_registry::evaluator_hits() const {
+  std::lock_guard<std::mutex> lock(_mutex);
+  return _evaluator_hits;
+}
+
+coverage_registry::program_counts coverage_registry::counts(std::size_t program) const {
+  std::lock_guard<std::mutex> lock(_mutex);
+  program_counts out;
+  if (program >= _programs.size())
+    return out;
+  const program_rec &p = *_programs[program];
+  out.forms = p.form_hits;
+  out.arms.resize(p.lists.size());
+  for (std::size_t i = 0; i < p.lists.size(); ++i) {
+    const program_rec::list_rec &r = p.lists[i];
+    if (r.arm_base != npos)
+      out.arms[i].assign(p.arm_hits.begin() + r.arm_base,
+                         p.arm_hits.begin() + r.arm_base + r.cls.arms);
+  }
+  out.functions = p.function_hits;
+  return out;
+}
+
 void coverage_registry::reset() {
   std::vector<std::unique_ptr<program_rec>> dropped;
   {
@@ -347,6 +395,7 @@ void coverage_registry::reset() {
     _by_address.clear();
     _unmapped = 0;
     _anonymous_hits = 0;
+    _evaluator_hits = 0;
   }
   // The lists are freed here, outside the lock.
 }

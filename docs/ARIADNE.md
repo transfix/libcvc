@@ -12474,6 +12474,41 @@ refused with `test`. A job that takes longer than 30 s wants a longer `--timeout
 transfix/volrover) tests its tools on the stock host; it needs a GL context, as `snapshot` does
 (llvmpipe on a CI runner). `src/arigl/arigl_test_command_test.cpp` covers it.
 
+**Document coverage: `--coverage DIR` and `ari coverage report`.** Any host's `--coverage DIR`
+(`ari test`, `arigl test`, `snapshot`, `run` ...), or `CVC_ARI_COVERAGE=DIR` in its environment for
+a host started some other way, measures which parts of the documents a run used. The variable is
+read once per app, as its first document loads or its runtime is made; off, which is the
+default, every hook is one null check, and a browser build never turns it on. Each app writes one
+shard when it is destroyed: `DIR/<host>-<pid>-<seq>.json`, format `ari-coverage/1`, keyed by file, line, column and kind,
+never by address. A sandboxed application in a process of its own (ARIADNE_SHELL_SH17.md) is
+passed the variable and writes its own shard, its programs counted at the lines the shell
+loaded them from. A shard has two layers:
+
+- `parse`: each element the loader read (a block, a widget, an `include:`/`load:`/`mounts:` site,
+  a scene node, a `use:`, a `data:` or `import:` entry, a `functions:` form, a key of a settings
+  block such as `meta:`);
+- `runtime`: what the run realized: a widget drawn past its `visible_when`, a window, menu or
+  dialog opened, a context menu's items drawn as it opens, a mount opened, a scene node built
+  (`arigl`), a `data:` entry's load ended (ready or failed); each `visible_when`, `enabled_when`
+  and `disabled_when` seen truthy and seen falsy; and each document program (`init:`, an `on:`
+  handler, a resident, a `tests:` case) started, ended ok, raised, killed (a cap, a syntax error)
+  or parked at least once. A program is found by its text; text written in more than one place
+  counts at each (`--strict` in the report counts it at none).
+
+`ari coverage report --code-base FILE --shards DIR --lcov OUT.info [--summary OUT.md]
+[--map FROM=TO]... [--strict] [--root DIR]` adds the shards up over a code base
+(`tools/ari_coverage/code_base.txt`: `gate`, `report` and `exclude` lines of globs under the root)
+and walks each of its files as the loader reads it, so a file no run loaded counts at 0 %. A line
+is covered by the strongest rule for what starts on it: a realizable element (a widget, a site, a
+scene node, a mount, a `data:` entry) when it was realized, else any element when it was read.
+The lcov has `DA` for those lines, `BRDA` for each predicate's two arms and `FN`/`FNDA` for each
+document program (by its key path); the summary leads with the gated areas' document %, then
+parsed %, realized %, branches and programs by area and by file. A line a DSL form starts on gets
+no `DA` until a shard has the DSL layer, which the state_exec side adds: it is not measured, so
+neither covered nor uncovered. `--map` rewrites the files the shards name (an installed path to
+the source tree's). `src/ari/ari_coverage_test.cpp` and `src/cvc/tests/ariadne_doc_coverage_test.cpp`
+cover it.
+
 Interactive behaviour, keys and both terminal backends are tested by driving `ari run` in tmux,
 as `src/ari/tests/run_in_tmux_test.sh` (transfix/libcvc#883) does. Scripted input for `snapshot` and `test`, and file
 descriptors as state channels, are on the agenda (transfix/libcvc#894).

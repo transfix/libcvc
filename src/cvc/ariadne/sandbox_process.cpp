@@ -850,10 +850,11 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   for (const std::string &a : p.opt.extra_args)
     cmd += L" " + quote_arg(widen(a));
   // An empty environment but for what its loader needs: SystemRoot, and PATH, where libcvc's own
-  // DLLs are found when they are not beside it (a build tree, a deps prefix). Sorted, as Windows
-  // keeps a block.
+  // DLLs are found when they are not beside it (a build tree, a deps prefix); and CVC_ARI_COVERAGE,
+  // where it writes its coverage shard when the shell's run is measured (ACV-5). Sorted, as
+  // Windows keeps a block.
   std::wstring env;
-  for (const wchar_t *name : {L"PATH", L"SystemRoot"}) {
+  for (const wchar_t *name : {L"CVC_ARI_COVERAGE", L"PATH", L"SystemRoot"}) {
     const std::wstring v = env_var(name);
     if (!v.empty())
       env += std::wstring(name) + L"=" + v + L'\0';
@@ -1048,9 +1049,10 @@ bool spawn(Proc &p, const std::filesystem::path &binary, const std::filesystem::
   for (std::string &a : args)
     argv.push_back(a.data());
   argv.push_back(nullptr);
-  // An empty environment, but for where the loader finds libcvc's libraries when it is told.
+  // An empty environment, but for where the loader finds libcvc's libraries when it is told, and
+  // where it writes its coverage shard when the shell's run is measured (ACV-5).
   std::vector<std::string> envs;
-  for (const char *name : {"LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"})
+  for (const char *name : {"CVC_ARI_COVERAGE", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"})
     if (const char *v = std::getenv(name); v && *v)
       envs.push_back(std::string(name) + "=" + v);
   std::vector<char *> envp;

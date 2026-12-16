@@ -75,6 +75,7 @@
 #include <cvc/ariadne/aria.h> // ari pack: .aria archives (ARIADNE_SHELL.md 4.12)
 #include <cvc/ariadne/conference/relay_session.h> // --relay, a relay: block
 #include <cvc/ariadne/doc_args.h>
+#include <cvc/ariadne/doc_coverage.h> // ari coverage report (ACV-5)
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/host_cli.h>
 #include <cvc/ariadne/host_info.h>
@@ -226,6 +227,8 @@ int usage(int code) {
                "       ari schema\n"
                "       ari info [--json] [--functions] [--backend B] [--graphics MODE]\n"
                "       ari pack DIR [-o OUT.aria] [--sign KEYFILE]   (ari pack --help)\n"
+               "       ari coverage report --code-base FILE --shards DIR --lcov OUT.info ...\n"
+               "                (ari coverage --help)\n"
                "\n"
                "flags (before the document):\n"
                "%s"
@@ -638,6 +641,145 @@ int run_validate(const cvc::ariadne::HostOptions &o) {
   return worst;
 }
 
+// ari coverage report (ACV-5, docs/ARIADNE.md §13, "Document coverage"): the ari-coverage/1 shards
+// in a directory, written by runs with --coverage or CVC_ARI_COVERAGE, added up over a code base's
+// .ari files, as lcov and a Markdown summary. Exits 0, 1 when it failed, 2 for a bad command line.
+int run_coverage(const std::vector<std::string> &args) {
+  namespace ari = cvc::ariadne;
+  namespace se = cvc::state_exec;
+  const auto coverage_usage = [](int code) {
+    std::fprintf(
+        code ? stderr : stdout,
+        "usage: ari coverage report --code-base FILE --shards DIR --lcov OUT.info\n"
+        "                           [--summary OUT.md] [--map FROM=TO]... [--strict]\n"
+        "                           [--root DIR] [--test-name NAME]\n"
+        "\n"
+        "Adds up the shards in DIR (ari test --coverage DIR, or CVC_ARI_COVERAGE=DIR) over\n"
+        "the code base's .ari files under --root (default: here), each file read as the\n"
+        "loader reads it, so a file no run loaded counts at 0 %%. lcov: DA for each line an\n"
+        "element starts on (realized, for a widget, a scene node, a mount, a data: entry;\n"
+        "read, for the rest), BRDA for each UI predicate's truthy and falsy arms, FN/FNDA\n"
+        "for each document program. A line a DSL form starts on is not measured until a\n"
+        "shard has the DSL layer. --map rewrites the files the shards name (an installed\n"
+        "path to the source path); --strict credits no program whose text is written in\n"
+        "more than one place. The summary leads with the gated areas' document %%.\n");
+    return code;
+  };
+  if (!args.empty() && (args[0] == "-h" || args[0] == "--help"))
+    return coverage_usage(0);
+  if (args.empty() || args[0] != "report") {
+    std::fprintf(stderr, "ari coverage: the command is 'report'\n");
+    return coverage_usage(2);
+  }
+  std::string code_base_file, shards, lcov, summary, root, test_name;
+  std::vector<std::pair<std::string, std::string>> map;
+  bool strict = false;
+  for (std::size_t i = 1; i < args.size(); ++i) {
+    std::string a = args[i], v;
+    bool has_value = false;
+    if (const std::size_t eq = a.find('='); a.rfind("--", 0) == 0 && eq != std::string::npos) {
+      v = a.substr(eq + 1);
+      a.resize(eq);
+      has_value = true;
+    }
+    if (a == "-h" || a == "--help")
+      return coverage_usage(0);
+    if (a == "--strict") {
+      strict = true;
+      continue;
+    }
+    if (a != "--code-base" && a != "--shards" && a != "--lcov" && a != "--summary" &&
+        a != "--map" && a != "--root" && a != "--test-name") {
+      std::fprintf(stderr, "ari coverage report: unknown argument '%s'\n", a.c_str());
+      return coverage_usage(2);
+    }
+    if (!has_value) {
+      if (i + 1 >= args.size()) {
+        std::fprintf(stderr, "ari coverage report: %s needs a value\n", a.c_str());
+        return coverage_usage(2);
+      }
+      v = args[++i];
+    }
+    if (a == "--map") {
+      const std::size_t eq = v.find('=');
+      if (eq == std::string::npos || eq == 0) {
+        std::fprintf(stderr, "ari coverage report: --map is FROM=TO, not '%s'\n", v.c_str());
+        return coverage_usage(2);
+      }
+      map.emplace_back(v.substr(0, eq), v.substr(eq + 1));
+    } else {
+      (a == "--code-base" ? code_base_file
+       : a == "--shards"  ? shards
+       : a == "--lcov"    ? lcov
+       : a == "--summary" ? summary
+       : a == "--root"    ? root
+                          : test_name) = v;
+    }
+  }
+  if (code_base_file.empty() || shards.empty() || lcov.empty()) {
+    std::fprintf(stderr, "ari coverage report: --code-base, --shards and --lcov are needed\n");
+    return coverage_usage(2);
+  }
+  std::ifstream in(code_base_file, std::ios::binary);
+  if (!in) {
+    std::fprintf(stderr, "ari coverage report: cannot read %s\n", code_base_file.c_str());
+    return 1;
+  }
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  ari::code_base cb;
+  std::string why;
+  if (!ari::parse_code_base(text, cb, &why)) {
+    std::fprintf(stderr, "ari coverage report: %s: %s\n", code_base_file.c_str(), why.c_str());
+    return 1;
+  }
+  if (!std::filesystem::is_directory(shards)) {
+    std::fprintf(stderr, "ari coverage report: no directory %s\n", shards.c_str());
+    return 1;
+  }
+  std::vector<std::string> errors;
+  se::coverage_sum sum;
+  for (const se::coverage_file &f : se::read_shards(shards, &errors))
+    sum.add(f);
+  for (const std::string &e : errors)
+    std::fprintf(stderr, "ari coverage report: warning: %s\n", e.c_str());
+  // The report reads the documents with an app of its own, which counts nothing: a variable left
+  // set by the run it reports on would have it write a shard into what it reads.
+  ari::set_coverage_env(std::string());
+  cvc::app app;
+  ari::report_options ro;
+  ro.root = root;
+  ro.map = std::move(map);
+  ro.strict = strict;
+  ro.test_name = test_name;
+  const ari::coverage_report_result r = ari::coverage_report(app, cb, sum, ro);
+  for (const std::string &w : r.warnings)
+    std::fprintf(stderr, "ari coverage report: warning: %s\n", w.c_str());
+  const auto write = [](const std::string &path, const std::string &body) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f << body;
+    f.close();
+    if (!f) {
+      std::fprintf(stderr, "ari coverage report: cannot write %s\n", path.c_str());
+      return false;
+    }
+    return true;
+  };
+  if (!write(lcov, r.lcov) || (!summary.empty() && !write(summary, r.summary)))
+    return 1;
+  std::size_t lines = 0, hit = 0;
+  for (const ari::file_figures &f : r.files)
+    if (f.gated && f.error.empty()) {
+      lines += f.lines;
+      hit += f.lines_hit;
+    }
+  std::printf("ari coverage report: %zu shard(s), %zu file(s); gated document %%: %.1f %% (%zu "
+              "of %zu lines)\n",
+              r.shards, r.files.size(),
+              lines ? 100.0 * static_cast<double>(hit) / static_cast<double>(lines) : 0.0, hit,
+              lines);
+  return 0;
+}
+
 // ari pack (docs/roadmap/ARIADNE_SHELL.md 4.12): a directory into an .aria archive, a new signing
 // key, or an archive checked as the shell reads one. Exits 0, 1 when it failed (or the archive was
 // refused), 2 for a bad command line.
@@ -789,6 +931,8 @@ int main(int argc, char **argv) {
   namespace ari = cvc::ariadne;
   if (argc >= 2 && std::string(argv[1]) == "pack") // before the host's flags: pack has its own
     return run_pack(std::vector<std::string>(argv + 2, argv + argc));
+  if (argc >= 2 && std::string(argv[1]) == "coverage") // ACV-5 so has coverage
+    return run_coverage(std::vector<std::string>(argv + 2, argv + argc));
 #ifdef CVC_ARIADNE_WASM_DOC
   // The browser build (ari.html over xterm.js). Opened on ?src=, the page passes a command line
   // naming the document by URL; without one, run the document baked into MEMFS (see the

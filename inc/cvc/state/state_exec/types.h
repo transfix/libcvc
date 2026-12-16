@@ -289,7 +289,10 @@ struct closure {
   /// call needn't build it again: made when the stackless evaluator makes the closure, and shared
   /// by the closures one lambda form makes. Only a cache: null when nobody made it (a one-form
   /// body, a closure built elsewhere), and ignored once it no longer matches `body`. Not
-  /// serialized, printed or compared.
+  /// serialized, printed or compared. With DSL coverage on (exec_context::coverage), a closure
+  /// whose body starts with an atom holds the list that defined it here instead (the lambda, the
+  /// defun or the class method), which names the function its calls count for; a call ignores
+  /// it, as any list that is not (begin body...).
   list_ptr body_expr;
 };
 
@@ -377,6 +380,8 @@ class eval_alloc_guard;
 struct cycle_registry; // heap.h
 struct random_stream;  // stdlib.h
 class exec_group;      // exec_group.h
+class coverage_shard;  // coverage.h
+class coverage_registry; // coverage.h
 namespace detail {
 class data_step_scope; // data_job.h
 struct await_slot;     // stackless_evaluator.cpp
@@ -414,6 +419,10 @@ public:
   random_stream *random = nullptr;         ///< math.random's stream (null: its registry's own)
   exec_group *group = nullptr;             ///< the group a pump of it runs (exec_group::current)
   detail::data_step_scope *data = nullptr; ///< the stackless evaluator step's data side
+  /// Where the stackless evaluator counts the forms, branch arms and functions it runs (DSL
+  /// coverage, coverage.h): its owner's shard (a scheduler's, a group's). Null, the default: no
+  /// counting, and the step path pays one test of this field per list form and decision.
+  coverage_shard *coverage = nullptr;
   std::size_t native_depth = 0;            ///< levels of native nesting (detail::native_nesting)
   detail::await_slot *await = nullptr;     ///< the native call that may park (can_await)
   /// The environment of the frame applying the native call in progress, or null: a call no frame

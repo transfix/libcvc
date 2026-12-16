@@ -18,8 +18,11 @@
  * - coverage_shard: hit counts by address, written by one thread with no lock (an evaluation
  *   context's own), and merged into the registry between pumps.
  *
- * Nothing here is on the evaluator's step path yet: ACV-2 binds a shard into the evaluation
- * context and adds the hooks.
+ * The stackless evaluator counts into the shard its context names (exec_context::coverage; null:
+ * no counting): every list form step_init reaches, the arm each decision takes, and each call of
+ * a DSL function. A scheduler binds a shard of its own (scheduler::set_coverage,
+ * async_scheduler::set_coverage; an exec_group's options::coverage), registers the scripts it
+ * parses, and merges the shard when it goes or when its owner asks between pumps.
  */
 #ifndef CVC_STATE_EXEC_COVERAGE_H
 #define CVC_STATE_EXEC_COVERAGE_H
@@ -225,6 +228,16 @@ class coverage_shard {
 public:
   /// A form ran: `list` is the element vector of the list the evaluator inits.
   void form(const void *list) { _forms.add(list); }
+  /// A form ran that the evaluator may have built itself: a (begin ...) (the one it makes of a
+  /// body of several forms, of a program's top-level forms, of a finally clause) or a call of one
+  /// of its own natives (a head named %...). It counts as form() when `list` is registered (a
+  /// program's own begin), else as the evaluator's own (coverage_registry::evaluator_hits()), not
+  /// as unmapped.
+  void evaluator_form(const void *list) { _evaluator_forms.add(list); }
+  /// A user macro expanded: `list` is its template, or one of the forms of the (begin ...)
+  /// defmacro makes of several. It counts for a list registered as a macro template
+  /// (list_kind::macro_template) and is dropped for any other (that begin, a template's data).
+  void macro_template(const void *list) { _templates.add(list); }
   /// A decision form took arm `arm` (decision_kind's arms, in order).
   void arm(const void *form, std::uint32_t arm) { _arms.add({form, arm}); }
   /// A function was entered (its body pushed), its body starting with the list `first_body`.
@@ -232,15 +245,31 @@ public:
   /// A function was entered whose body starts with an atom: `form` is the list that defined it
   /// (the lambda, the defun or the class method).
   void function_form(const void *form) { _functions.add({form, 1}); }
+  /// A DSL function `cls` was entered (a call pushed its body, a generator was made of it):
+  /// function() of its first body form, or, for a body that starts with an atom, function_form()
+  /// of the list that defined it (closure::body_expr, which keeps it when coverage made the
+  /// closure). A closure made without coverage has neither: unmapped.
+  void call(const closure &cls);
 
-  bool empty() const { return _forms.empty() && _arms.empty() && _functions.empty(); }
+  bool empty() const {
+    return _forms.empty() && _evaluator_forms.empty() && _templates.empty() && _arms.empty() &&
+           _functions.empty();
+  }
   void clear() {
     _forms.clear();
+    _evaluator_forms.clear();
+    _templates.clear();
     _arms.clear();
     _functions.clear();
   }
 
   const detail::count_table<const void *, detail::address_hash> &forms() const { return _forms; }
+  const detail::count_table<const void *, detail::address_hash> &evaluator_forms() const {
+    return _evaluator_forms;
+  }
+  const detail::count_table<const void *, detail::address_hash> &templates() const {
+    return _templates;
+  }
   const detail::count_table<detail::tagged_address, detail::tagged_address_hash> &arms() const {
     return _arms;
   }
@@ -251,6 +280,8 @@ public:
 
 private:
   detail::count_table<const void *, detail::address_hash> _forms;
+  detail::count_table<const void *, detail::address_hash> _evaluator_forms;
+  detail::count_table<const void *, detail::address_hash> _templates;
   detail::count_table<detail::tagged_address, detail::tagged_address_hash> _arms;
   detail::count_table<detail::tagged_address, detail::tagged_address_hash> _functions;
 };
@@ -342,7 +373,7 @@ public:
 
   /// Add `shard`'s counts and clear it. A hit on an address never registered (a list a program
   /// built while it ran, a macro's expansion) counts as unmapped, and so does an arm a form does
-  /// not have.
+  /// not have. Only while nothing writes the shard: between pumps, or when its context goes.
   void merge(coverage_shard &shard);
   /// Counts merged so far.
   std::uint64_t form_hits(const void *list) const;
@@ -351,6 +382,17 @@ public:
   std::uint64_t unmapped() const;
   /// Hits merged on lists of <anonymous> programs (counted in form_hits too).
   std::uint64_t anonymous_hits() const;
+  /// Hits merged on lists the evaluator built itself (coverage_shard::evaluator_form) that no
+  /// program registered: neither a program's form nor unmapped.
+  std::uint64_t evaluator_hits() const;
+
+  /// Every count merged so far for one program, by index.
+  struct program_counts {
+    std::vector<std::uint64_t> forms;             ///< by list index (list_info::index)
+    std::vector<std::vector<std::uint64_t>> arms; ///< by list index; empty for a non-decision
+    std::vector<std::uint64_t> functions;         ///< by function index (functions())
+  };
+  program_counts counts(std::size_t program) const;
 
   /// Forget every program and count, freeing the lists kept alive. Origins and texts stay (they
   /// describe the documents, not a run), and so do their ids.
@@ -371,9 +413,11 @@ private:
   std::unordered_map<const void *, location> _by_address;
   std::uint64_t _unmapped = 0;
   std::uint64_t _anonymous_hits = 0;
+  std::uint64_t _evaluator_hits = 0;
 
-  const location *locate(const void *list) const; // _mutex held
-  list_info info_of(const location &at) const;    // _mutex held
+  const location *locate(const void *list) const;       // _mutex held
+  list_info info_of(const location &at) const;          // _mutex held
+  void count_form(const location &at, std::uint64_t n); // _mutex held
 };
 
 } // namespace cvc::state_exec

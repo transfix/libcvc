@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cvc/ariadne/doc_coverage.h> // ACV-5 the replica's coverage
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/program_host.h>
 #include <cvc/ariadne/sandbox_move.h>
@@ -200,10 +201,16 @@ struct SandboxPrograms::Impl {
   std::map<std::int64_t, MoveIn> moving;
   std::map<std::int64_t, std::vector<int>> frozen;
   std::set<int> adopted;
+  // ACV-5 the replica app's document coverage while it is on (CVC_ARI_COVERAGE, which ari-sandbox
+  // reads for it), else null: the programs the shell starts here are counted here, where the shell
+  // says they are written (its start's `cov`), and this process writes its own shard.
+  doc_coverage *cov = nullptr;
 
   Impl(cvc::app &a, Send s, std::shared_ptr<std::atomic<int>> pids)
       : app(a), send(std::move(s)), sched(a.exec_scheduler()), host(a.exec_async_host()),
         range(static_cast<std::int64_t>(pids->load()) >> kSandboxPidShift) {
+    if (coverage_tables *t = exec_coverage(a)) [[unlikely]]
+      cov = &t->doc;
     sched.set_pid_source(std::move(pids));
     sched.set_wake_notifier(&Impl::notified, this);
   }
@@ -424,6 +431,8 @@ struct SandboxPrograms::Impl {
     const auto p = s->preludes.find(integer(field(msg, "version")));
     const std::string prelude = p == s->preludes.end() ? std::string() : p->second;
     const std::string source = text(field(msg, "source"));
+    if (cov) [[unlikely]]
+      cov->add_origins_text(source, text(field(msg, "cov")));
     if (kind == "tick") {
       Resident &r = residents[scope];
       stop(r);
@@ -468,6 +477,8 @@ struct SandboxPrograms::Impl {
       ended(id, std::string("failed: ") + e.what());
       return true;
     }
+    if (cov) [[unlikely]]
+      cov->program_started(ctx->cov_text = source);
     if (init)
       initing.insert(scope);
     started[pid] = Started{id, kind, scope, std::move(ctx)};
@@ -519,6 +530,8 @@ struct SandboxPrograms::Impl {
       r.pid = sched.execute(r.prelude + "(while t (let ((event (msg-recv \"" + r.channel +
                                 "\"))) " + r.body + "))",
                             opts);
+      if (cov) [[unlikely]]
+        cov->program_started(r.ctx->cov_text = r.body);
       r.started = ticks;
     } catch (const std::exception &e) {
       r.given_up = true; // its text is what failed: starting it again would fail the same way
@@ -537,6 +550,8 @@ struct SandboxPrograms::Impl {
   void retire_if_stopped(const std::string &scope, Resident &r) {
     if (r.pid < 0)
       return;
+    if (cov && r.ctx) [[unlikely]]
+      count_program(*cov, sched, r.pid, *r.ctx);
     const auto info = sched.get_process_info(r.pid);
     if (info && !se::is_finished(info->status))
       return;
@@ -822,6 +837,8 @@ struct SandboxPrograms::Impl {
     std::vector<std::string> inited;
     for (auto it = started.begin(); it != started.end();) {
       const int pid = it->first;
+      if (cov && it->second.ctx) [[unlikely]]
+        count_program(*cov, sched, pid, *it->second.ctx);
       const auto info = sched.get_process_info(pid);
       if (info && !se::is_finished(info->status)) {
         ++it;

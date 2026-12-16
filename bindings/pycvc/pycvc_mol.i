@@ -269,6 +269,9 @@ namespace std {
 // parses the declaration. The calls written further down this file take theirs there.
 PYCVC_MOL_FILE(cvc::mol::apply_pose)
 PYCVC_MOL_FILE(cvc::mol::pose_rmsd)
+PYCVC_MOL_LONG(cvc::mol::find_bonds)
+PYCVC_MOL_LONG(cvc::mol::build_group_tree)
+PYCVC_MOL_LONG(cvc::mol::torsions)
 
 %include "cvc/mol/molecule.h"
 %include "cvc/mol/blur.h"
@@ -627,9 +630,6 @@ PYCVC_MOL_FILE(dock_input_text)
 PYCVC_MOL_FILE(_dock_preset)
 PYCVC_MOL_FILE(_posed_points)
 PYCVC_MOL_LONG(pycvc_blur_weight)
-PYCVC_MOL_LONG(cvc::mol::torsions)
-PYCVC_MOL_LONG(cvc::mol::build_group_tree)
-PYCVC_MOL_LONG(cvc::mol::find_bonds)
 PYCVC_MOL_LONG(dihedral)
 
 %inline %{

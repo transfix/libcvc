@@ -147,6 +147,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_exec/types.h
   ../../inc/cvc/state/state_exec/parser.h
   ../../inc/cvc/state/state_exec/coverage.h
+  ../../inc/cvc/state/state_exec/coverage_file.h
   ../../inc/cvc/state/state_exec/builtins.h
   ../../inc/cvc/state/state_exec/evaluator.h
   ../../inc/cvc/state/state_exec/stackless_evaluator.h
@@ -467,6 +468,7 @@ set(SOURCE_FILES
   state/state_exec/types.cpp
   state/state_exec/parser.cpp
   state/state_exec/coverage.cpp
+  state/state_exec/coverage_file.cpp
   state/state_exec/form_class.cpp
   state/state_exec/form_class.h
   state/state_exec/builtins.cpp
@@ -1953,6 +1955,8 @@ list(APPEND SOURCE_FILES ariadne/ariadne.cpp ariadne/loader.cpp ariadne/uri.cpp 
 list(APPEND SOURCE_FILES ariadne/scene_caps.cpp)
 # Document coverage (doc_coverage.h): what a load parsed, the .ari census and its lcov.
 list(APPEND SOURCE_FILES ariadne/doc_coverage.cpp)
+# ACV-5 its runtime layer's report: shards merged into lcov and a summary (ari coverage report).
+list(APPEND SOURCE_FILES ariadne/doc_coverage_report.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/doc_coverage.h)
 # A document set fetched from a URL, and a runtime's browser page loading one (arigl-web, ari).
 list(APPEND SOURCE_FILES ariadne/doc_fetch.cpp ariadne/web_document.cpp)

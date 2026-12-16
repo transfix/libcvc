@@ -98,6 +98,9 @@ struct HostOptions {
   std::string mp4;      // --mp4 FILE: snapshot records its --seconds of frames as a video
   double seconds = 0;   // --seconds S: snapshot runs S seconds of scene time; 0 = not given
   std::string log;      // --log FILE: the run's warnings, appended as they happen (host_warnings.h)
+  // --coverage DIR: document coverage on (ACV-5); parse_host_args sets CVC_ARI_COVERAGE to DIR,
+  // made absolute, which this holds.
+  std::string coverage;
   std::string graphics; // empty = auto (FtxuiBackend::Options::ImageColor)
   std::vector<std::pair<std::string, std::string>> images; // --image NAME=FILE, in order
   std::vector<std::pair<std::string, std::string>> sets;   // --set KEY=VALUE, in order

@@ -114,6 +114,10 @@ struct DataSpec {
   // fetched file's does. A reload reads it again (a file on disk that changed size since it was
   // picked fails, as http-upload's does).
   std::shared_ptr<FileSource> file;
+  // ACV-5 coverage (doc_coverage.h): the data: entry's element, which the store counts as realized
+  // when its load ends, ready or failed; 0 (coverage off, or not from a document) counts nothing.
+  // Not part of the request.
+  std::uint32_t origin = 0;
 };
 
 // A file's bytes, as a store node holds them.
