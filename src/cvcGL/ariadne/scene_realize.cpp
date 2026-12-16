@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/data.h>    // source: { data } — a dataset of the document's data: block
+#include <cvc/ariadne/doc_coverage.h> // ACV-5 a scene node, realized as it is made
 #include <cvc/ariadne/sandbox.h> // sandbox_builtin_mesh: a sandboxed SDF's bunny is no file
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_animation.h>
@@ -1156,6 +1157,9 @@ void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::s
   bind_live_texture(sg, n, node, bind_prefix, out, warnings); // material: { texture: { stream } }
   if (n.body.present && n.source_data.empty()) // a data node's come with its dataset
     bodies.push_back({&n, node});              // added once every node exists (realize_physics)
+  if (n.origin) [[unlikely]] // ACV-5 (PLAN 2.2) built: its source read and the node made
+    if (cvc::ariadne::coverage_tables *t = cvc::ariadne::exec_coverage(sg.appContext()))
+      t->doc.realized(n.origin);
   out.nodes.push_back({n.id, n.tags, node, true, n.on_pick});
 
   // Children nest UNDER this node, so each child's transform is local to it.

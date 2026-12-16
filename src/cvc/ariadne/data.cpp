@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cvc/ariadne/bind.h> // read_or
 #include <cvc/ariadne/data.h>
+#include <cvc/ariadne/doc_coverage.h> // ACV-5 a data: entry, realized as its load ends
 #include <cvc/ariadne/files.h> // a picked file (DataSpec::file)
 #include <cvc/ariadne/net_host.h>
 #include <cvc/ariadne/sandbox.h> // a sandboxed request: what it fetched, checked again
@@ -1613,6 +1614,19 @@ template <class F> void with_app(const std::shared_ptr<DataStoreLife> &life, F &
   f(*life->app);
 }
 
+// ACV-5 (PLAN 2.2) a data: entry is realized when its load ends, ready or failed. Only an entry the
+// loader marked (DataSpec::origin, set while coverage is on) comes here.
+void cov_data_ended(cvc::app &app, std::uint32_t origin) {
+  if (coverage_tables *t = exec_coverage(app))
+    t->doc.realized(origin);
+}
+void cov_data_ended(const std::shared_ptr<DataStoreLife> &life, std::uint32_t origin) {
+  try {
+    with_app(life, [&](cvc::app &a) { cov_data_ended(a, origin); });
+  } catch (const stopped_error &) {
+  }
+}
+
 void set_status(cvc::app &app, const std::string &node, const std::string &status,
                 double progress) {
   cvc::state &n = cvc::state::instance(app)(node);
@@ -1781,9 +1795,13 @@ void run_load(std::shared_ptr<DataStoreLife> life, DataSpec spec, std::string no
                          fetch(spec, registry, net, lim, root, with_app_resolve));
     }
     decode_loaded(life, spec, node, l);
+    if (spec.origin) [[unlikely]]
+      cov_data_ended(life, spec.origin);
   } catch (const stopped_error &) {
   } catch (const std::exception &e) {
     fail_load(life, node, e.what());
+    if (spec.origin) [[unlikely]]
+      cov_data_ended(life, spec.origin);
   }
 }
 
@@ -1917,8 +1935,11 @@ std::string DataStore::load(const DataSpec &spec, bool reload) {
     return node; // loading
   cvc::state &n = im.root()(node);
   const std::string status = n(std::string("status")).value();
-  if (!reload && status == "ready")
+  if (!reload && status == "ready") {
+    if (spec.origin) [[unlikely]]
+      cov_data_ended(im.app, spec.origin); // ACV-5 loaded already, for another entry
     return node;
+  }
   n(std::string("uri")).value(spec.uri);
   set_status(im.app, node, "fetching", 0.0);
   Limits lim;

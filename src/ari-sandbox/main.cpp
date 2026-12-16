@@ -73,6 +73,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <cvc/ariadne/doc_coverage.h> // ACV-5 CVC_ARI_COVERAGE: the replica writes its own shard
 #include <cvc/ariadne/sandbox_build.h>
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_programs.h>
@@ -417,6 +418,9 @@ int main(int argc, char **argv) {
       }
       transport.unregister_shard(replica ? replica->shard.get() : nullptr);
       replica = std::make_unique<Replica>();
+      // ACV-5 coverage on (the shell's run passed CVC_ARI_COVERAGE on): the programs it runs are
+      // counted in its app, which writes its shard when the replica goes.
+      ca::enable_exec_coverage_from_env(replica->app);
       replica->root = root;
       replica->shard = std::make_unique<cvc::state_cluster_shard>(replica->app, ca::kSandboxCluster,
                                                                   transport.node_id(), root);

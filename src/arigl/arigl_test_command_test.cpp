@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cvc/core/app.h>
+#include <cvc/state/state_exec/coverage_file.h> // ACV-5 arigl test --coverage
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
 #include <cvc/volume/volume_file_io.h>
@@ -100,6 +101,34 @@ TEST(AriglTest, PassingDocumentWithItsScene) {
   EXPECT_EQ(r.status, 0) << r.output;
   EXPECT_TRUE(has(r, "ok   " + p.string() + ran)) << r.output;
   EXPECT_TRUE(has(r, "arigl test: 1 document, 0 failed")) << r.output;
+}
+
+// ACV-5 document coverage: arigl test --coverage DIR writes the run's shard, whose runtime layer
+// has the scene's node, built as the scene was realized, and the window, drawn.
+TEST(AriglTest, CoverageCountsTheSceneNodeBuilt) {
+  REQUIRE_ARIGL();
+  namespace se = cvc::state_exec;
+  TempDir dir;
+  const fs::path p = dir.write("scene.ari", scene_doc("tests:\n  waits: (sleep 0.05)\n"));
+  const fs::path shards = dir.path / "shards";
+  const AriRun r =
+      arigl("test --coverage " + quoted(shards) + " --width 320 --height 240 " + quoted(p));
+  EXPECT_EQ(r.status, 0) << r.output;
+  se::coverage_sum sum;
+  for (const se::coverage_file &f : se::read_shards(shards.string()))
+    sum.add(f);
+  ASSERT_EQ(sum.shards(), 1u) << r.output;
+  std::uint64_t node = 0, window = 0;
+  for (const auto &[k, c] : sum.get("runtime")) {
+    const auto it = c.find("realized");
+    const std::uint64_t n = it == c.end() ? 0 : it->second;
+    if (k.kind == "scene_node" && k.line == 14 && k.column == 7) // - node: bunny
+      node += n;
+    if (k.kind == "widget" && k.line == 4 && k.column == 5) // - window: Panel
+      window += n;
+  }
+  EXPECT_GT(node, 0u) << "the bunny node was built";
+  EXPECT_GT(window, 0u) << "its window was drawn";
 }
 
 TEST(AriglTest, AFailingTestFailsTheRun) {

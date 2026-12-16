@@ -1,9 +1,11 @@
 # parsed: lines hit/found, elements hit/found
-fixture.ari 27/30 27/30
-fixture_frag.ari 3/3 3/3
-fixture_lib.ari 4/6 4/6
+fixture.ari 27/30 29/32
+fixture_frag.ari 3/3 4/4
+fixture_lib.ari 4/6 5/7
 # elements: line:column kind key_path parsed
 fixture.ari 3:1 block meta 1
+fixture.ari 3:9 config meta.min_libcvc 1
+fixture.ari 3:30 config meta.name 1
 fixture.ari 4:1 block import 1
 fixture.ari 5:5 import import[0] 1
 fixture.ari 6:1 block units 1
@@ -34,9 +36,11 @@ fixture.ari 48:9 include root[0].children[2] 1
 fixture.ari 49:9 load root[0].children[3] 1
 fixture.ari 50:9 mount root[0].children[4] 1
 fixture_frag.ari 2:1 block meta 1
+fixture_frag.ari 2:9 config meta.min_libcvc 1
 fixture_frag.ari 3:1 block root 1
 fixture_frag.ari 4:5 widget root[0] 1
 fixture_lib.ari 2:1 block meta 1
+fixture_lib.ari 2:9 config meta.min_libcvc 1
 fixture_lib.ari 3:1 block units 1
 fixture_lib.ari 5:5 widget units.lib_used 1
 fixture_lib.ari 7:9 widget units.lib_used.children[0] 1

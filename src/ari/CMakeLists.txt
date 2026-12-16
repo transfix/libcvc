@@ -376,6 +376,14 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
   add_dependencies(ari_test_command_test ari)
   gtest_discover_tests(ari_test_command_test
                        PROPERTIES ENVIRONMENT "ARI_BINARY=$<TARGET_FILE:ari>")
+  # Document coverage end to end (ari_coverage_test.cpp, ACV-5): ari test --coverage, the variable,
+  # --mounted, shards adding up, and ari coverage report against its golden.
+  add_executable(ari_coverage_test ari_coverage_test.cpp)
+  target_link_libraries(ari_coverage_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_definitions(ari_coverage_test PRIVATE
+    ARI_COVERAGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/../cvc/tests/ari_coverage")
+  add_dependencies(ari_coverage_test ari)
+  gtest_discover_tests(ari_coverage_test PROPERTIES ENVIRONMENT "ARI_BINARY=$<TARGET_FILE:ari>")
   # Sign-in in the hosts as a person runs them (tests/oidc_hosts_test.sh): ari (FTXUI, tvision) and
   # arigl --terminal in tmux, with a device code and through the loopback redirect, and arigl's
   # window snapshot where there is a display. No output may carry a token. Skipped (77) without
