@@ -4012,3 +4012,61 @@ TEST(MovedAway, OnlyOwnEntriesAndForwardableControls) {
   EXPECT_TRUE(dir.find(q)); // sandbox:4's
   app.exec_router().set_moved_away_forwarder(nullptr);
 }
+
+// --- S2c (F2) ---
+
+// R2b N-1: a set_priority_as (S2c, S2-Q8: a program's set-priority of a pid in another group) for
+// a pid whose family moved away is not the forwarder's (it takes kill, pause, resume, signal and
+// set_priority) and is settled false: counted in priority_refused, as its target's refusals are,
+// never in control_refused. Before, it was counted nowhere. A forwardable control is not counted.
+TEST(MovedAway, F2_ASetPriorityAsForAMovedPidIsCountedRefused) {
+  cvc::app app;
+  exec_group::options o;
+  o.name = "src";
+  o.app = &app;
+  exec_group g(o);
+  async_scheduler &s = g.sched();
+  execute_options opts;
+  opts.owner = "doc";
+  const int moved = s.execute(std::string("1"), opts);
+  ASSERT_TRUE(s.kill(moved));
+  ASSERT_EQ(s.moved_away(std::vector<int>{moved}, "sandbox:3", {{moved, moved + 100}}), 1u);
+  ASSERT_TRUE(s.reap(moved));
+  std::vector<control_cmd::kind> forwarded;
+  app.exec_router().set_moved_away_forwarder([&](const directory_entry &, const control_cmd &cmd) {
+    forwarded.push_back(cmd.what);
+    return true;
+  });
+  const async_scheduler::ingress_stats before = s.ingress_counters();
+  std::optional<bool> done;
+  control_cmd set;
+  set.what = control_cmd::kind::set_priority_as;
+  set.value = 5;
+  auto caller = std::make_shared<caller_identity>();
+  caller->pid = moved + 1;
+  caller->owner = "doc";
+  set.caller = std::move(caller);
+  set.done = [&](bool r) { done = r; };
+  ASSERT_TRUE(s.post_control(moved, std::move(set)));
+  s.drain_ingress();
+  EXPECT_EQ(done, std::optional<bool>(false));
+  EXPECT_TRUE(forwarded.empty()) << "a set_priority_as was forwarded";
+  async_scheduler::ingress_stats after = s.ingress_counters();
+  EXPECT_EQ(after.priority_refused, before.priority_refused + 1);
+  EXPECT_EQ(after.control_refused, before.control_refused);
+
+  std::optional<bool> paused;
+  control_cmd pause;
+  pause.what = control_cmd::kind::pause;
+  pause.done = [&](bool r) { paused = r; };
+  ASSERT_TRUE(s.post_control(moved, std::move(pause)));
+  s.drain_ingress();
+  EXPECT_EQ(paused, std::optional<bool>(true));
+  EXPECT_EQ(forwarded, std::vector<control_cmd::kind>{control_cmd::kind::pause});
+  after = s.ingress_counters();
+  EXPECT_EQ(after.priority_refused, before.priority_refused + 1);
+  EXPECT_EQ(after.control_refused, before.control_refused);
+
+  app.exec_router().directory().forget_moved_away(moved);
+  app.exec_router().set_moved_away_forwarder(nullptr);
+}
