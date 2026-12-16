@@ -1728,7 +1728,7 @@ section 6). The method is Stage 2a's.
   decision D1: its 5% gate moved to the sharding question); `prio.groups_weighted` at
   `weights=off`, the unweighted shares beside the weighted ones.
 - **Unchanged**: `pump_all`'s order with the weights off. Its tie-break by `best_runnable` is
-  behind `priority_weights` (S2c's decision D0), so `mt.groups` fork-join needs no new gate.
+  behind `priority_weights` (td 9.2's S2c decision D0), so `mt.groups` fork-join needs no new gate.
 - **In CTest and CI**: no new pin; `state_exec_bench_smoke` runs both scenarios' smoke points. The
   sanitizer legs require S2c's cases (`SAN_REQUIRED_S2C`; docs/TESTING.md, "The Sanitizer Jobs").
 

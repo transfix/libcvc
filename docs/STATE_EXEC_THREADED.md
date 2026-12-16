@@ -1371,10 +1371,10 @@ context).
 - **Priority across groups** (S2c; S2-Q8; `async_scheduler::set_priority_checked` and
   `get_priority_as`, LG-4). A pid the caller's table lacks is looked up in the directory, never
   `home_of`, and is unknown (`#f` for `set-priority`, nil for `get-priority`) when it has no entry,
-  its entry moved away (Stage M; S2c-report D6), its owner is not the caller's, or the caller's
+  its entry moved away (Stage M; 9.2's D6), its owner is not the caller's, or the caller's
   owner is `""`. Across groups a caller sees a live process of its own owner and its own uid
   (`detail::visible_to` on a `caller_identity`); descent by parent pid is followed only within one
-  group's table (S2c-report D3). `set-priority` checks the target's published row, when its group
+  group's table (9.2's D3). `set-priority` checks the target's published row, when its group
   has published one: a row the caller does not see gives `#f`, and a raise past the worse of the
   target's floor and the caller's raises PermissionError at the caller
   ([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 7.2). Otherwise it posts `set_priority_as`
@@ -5218,7 +5218,7 @@ binary's records match the candidate's default points (`driver=spin`, `base=own`
     workload without `with-lock` in the same rep, by thread count and section length. S2c changes
     nothing on the lock path, so this measures L1's per-lock cost, and the 5% gate this list first
     set moved to the sharding item ([`docs/STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) 14.2 item 9;
-    S2c-report D1). The shared `/` key half and the handoff latency are not built;
+    9.2's D1). The shared `/` key half and the handoff latency are not built;
   - S2c: `prio.groups_weighted` within 20% of the CFS ratio expected for each configuration
     (about 9.3 between a 0 and a 10 group), or the weights ship off. Weights matter only while
     runnable groups outnumber workers, so the scenario fixes the thread count, and its
@@ -5597,7 +5597,7 @@ S2b.0-S2b.9, with S2b.0a's amendments).
   `CVC_EXEC_SLICE_STEPS=256`; the sanitizer legs are clean with `SAN_REQUIRED_S2B` found; the S2b
   gates (6.3) pass or are recorded as no verdict with the owner's agreement.
 
-**S2c** (built in `perf/threaded-s2c`, S2c.0-S2c.6; the decisions are S2c-report D0-D7):
+**S2c** (built in `perf/threaded-s2c`, S2c.0-S2c.6; the decisions are 9.2's D0-D7):
 - **Files:**
   - `scheduler_base.h`: `caller_identity`, `control_cmd`'s `set_priority_as` and `caller`, and
     `published_process`'s policy, `floor_explicit`, gid, limits, `peak_memory` and
@@ -6415,7 +6415,7 @@ approved as recommended on 2026-11-12 (its section 1 keeps the alternatives weig
   S2a (built), with the virtual-time clamp; LG-4, `best_runnable`'s use, the weights (shipped off,
   `priority_weights` false) and `worker_class` in S2c (built; per-group classes wait).
 - **S2-Q14. The coordinator**: CB-1 and CB-2 as two small PRs from master; `attach_pool` with k job
-  groups in S2c (built, test-only for now: S2c-report D5).
+  groups in S2c (built, test-only for now: 9.2's D5).
 - **S2-Q15. Model checking and fuzzing** (built in S2a): a Python model of the state word in
   `tools/locks_model`'s style, with no C++ port, in CTest and a `locks-deep.yml` lane (PL-1);
   `CVC_EXEC_FUZZ` points at the word's transitions, the ingress push and the eventcount, the
@@ -6493,7 +6493,7 @@ text; the lead amended it as S2b.0a, before the implementation:
   own keys' messages: they die with it, counted, as a Stage 1 group's do.
 - Kept as documented: the requeue position (`gap-requeue-order`).
 
-S2c's report recorded eight decisions within the S2 decisions, which the user accepted as
+S2c's report recorded eight decisions within the S2 decisions, which Joe accepted as
 recommended on 2026-12-13:
 - **D0.** S2c started before the triage of the 2026-12-13 A/B night's regressions, since it changes
   no default hot path; `pump_all`'s tie-break went behind `priority_weights` with the weights
