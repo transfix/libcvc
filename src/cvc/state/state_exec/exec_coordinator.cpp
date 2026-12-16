@@ -8,6 +8,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cvc/core/app.h>
 #include <cvc/core/exec_pool.h>
@@ -32,6 +35,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace cvc::state_exec {
 
@@ -247,11 +251,17 @@ process_info info_of(const published_process &r) {
   pi.effective_priority = r.effective_priority;
   pi.priority_floor = r.floor;
   pi.uid = r.uid;
+  pi.gid = r.gid;
   pi.scope = r.scope;
   pi.owner = r.owner;
   pi.step_count = r.steps;
   pi.elapsed_time = r.run_seconds;
   pi.current_memory = r.memory;
+  pi.peak_memory = r.peak_memory;
+  pi.max_memory = r.max_memory;
+  pi.max_time = r.max_time;
+  pi.message_count = r.message_count;
+  pi.max_messages = r.max_messages;
   pi.parent_pid = r.parent_pid;
   pi.locks_held = r.locks_held.size();
   if (!r.waits_on.empty())
@@ -315,12 +325,21 @@ std::string what_of(std::exception_ptr e) {
 // reaps and tears them down outside their pumps, under their tokens (exec_pool::with_group). Any
 // thread submits (spawn_set::spawn places from any thread; an own-group job off the attaching
 // thread is queued for service_jobs), controls (exec_router::post_control) and reads (the groups'
-// published rows through their handles, group_ref::visit), holding pool_mu_ shared throughout. Lock
-// order: pool_mu_, then submit_mu (the max_processes check and the post it admits, so concurrent
-// submissions don't pass one check together), then mu (a leaf), then the pool's own (a group_ref's
-// lock, a spawn set's, an ingress mutex, its notifier's, the pool's). Nothing the coordinator posts
-// carries a done or hook of its own, so no post calls back into it; and it sends no message while
-// it holds any of these.
+// published rows through their handles, group_ref::visit), holding pool_mu_ shared throughout,
+// except for two calls made once it is released, since each may run a host callback that calls in
+// again: start_own on the attaching thread (R2a N-1) and a control's post (counted in `routing`,
+// which detach_pool waits for; R2a N-2). Lock order: pool_mu_, then submit_mu (the max_processes
+// check and the post it admits, so concurrent submissions don't pass one check together), then mu
+// (a leaf), then the pool's own (a group_ref's lock, a spawn set's, an ingress mutex, its
+// notifier's, the pool's). Nothing the coordinator posts carries a done or hook of its own, so no
+// post calls back into it; and it sends no message while it holds any of these.
+//
+// Pool work (R2a SF-1, N-7): service_jobs, a pool callback (a deferred on_complete or a host body,
+// which pump_host, wait_for_work, with_group and detach run) and a pump of one of the coordinator's
+// groups (an inline on_complete, at threads 0) may run a job's callback on the attaching thread.
+// There an own-group submission is queued as another thread's is, and detach_pool is refused. So
+// while service_jobs runs only it changes `own`, and it holds no iterator into `own` across a call
+// that runs callbacks.
 struct exec_coordinator::pool_state {
   cvc::app *app = nullptr;
   std::thread::id attaching; // the thread that called attach_pool
@@ -340,10 +359,17 @@ struct exec_coordinator::pool_state {
   std::vector<own_group> own;
   std::vector<std::uint64_t> job_seen;
   std::uint64_t own_made = 0; // names
+  // The attaching thread's: the job groups whose attach after a failure threw (R2a N-6), room for
+  // each reserved at attach. The set still places in them (it has no way not to): service_jobs
+  // attaches each again when it can and, until then, kills what is placed there.
+  std::vector<exec_group *> unattached;
+  // The attaching thread's: service_jobs is on its stack (pool work, below).
+  bool servicing = false;
   std::mutex submit_mu;
   // Under mu: the own groups' handles (for any thread's reads), the own-group submissions queued
-  // for service_jobs, and those being started now (counted by max_processes until their group's
-  // handle is listed).
+  // for service_jobs, those being started now (counted by max_processes until their group's
+  // handle is listed), and the controls being posted outside pool_mu_ (`routed` notified when the
+  // last ends).
   struct queued_job {
     std::string script;
     execute_options opts;
@@ -352,25 +378,51 @@ struct exec_coordinator::pool_state {
   std::vector<group_ref> own_routes;
   std::vector<queued_job> queued;
   std::size_t starting = 0;
+  std::size_t routing = 0;
+  std::condition_variable routed;
+  // Tests only (pool_test_point_for_test), set before another thread uses the pool: called on the
+  // thread that reaches a point, with its name: "own_started" (start_own: the job executed, its
+  // group not listed yet) and "admission" (the max_processes check: its snapshot taken).
+  std::function<void(const char *)> test_point;
 
   bool on_attaching_thread() const noexcept { return std::this_thread::get_id() == attaching; }
-  // Every group's handle: the job groups', then the own groups'.
-  std::vector<group_ref> routes() const {
+  // The attaching thread: whether it is inside pool work now (above).
+  bool in_pool_work() const;
+  // Every group's handle: the job groups', then the own groups'. With `pending`, the own-group
+  // jobs queued or being started, read in the same hold of mu, so a job that start_own's guard
+  // moves from `starting` to its group's handle meanwhile is counted once (R2a SF-2).
+  std::vector<group_ref> routes(std::size_t *pending = nullptr) const {
     std::vector<group_ref> out = job_routes;
     std::lock_guard<std::mutex> lock(mu);
     out.insert(out.end(), own_routes.begin(), own_routes.end());
+    if (pending)
+      *pending = queued.size() + starting;
     return out;
   }
-  // The attaching thread: run `script` in a group of its own, made and attached now; its pid.
-  // Consumes one `starting`, which the caller took.
+  // The attaching thread, outside pool work: run `script` in a group of its own, made and attached
+  // now; its pid. Consumes one `starting`, which the caller took.
   int start_own(const std::string &script, execute_options opts);
-  // The attaching thread, outside its pump: destroy own group `at` (detached first, unless
-  // take_failed did it); the next one.
-  std::vector<own_group>::iterator drop_own(std::vector<own_group>::iterator at);
+  // The attaching thread, outside its pump: destroy own group `g`, if it is one still (detached
+  // first, unless take_failed did it).
+  void drop_own(exec_group *g);
 };
 
+bool exec_coordinator::pool_state::in_pool_work() const {
+  if (servicing || cvc::detail::in_pool_callback(app))
+    return true;
+  for (const exec_group *g : job_groups)
+    if (g->pumping_here())
+      return true;
+  for (const own_group &o : own)
+    if (o.group && o.group->pumping_here())
+      return true;
+  return false;
+}
+
 int exec_coordinator::pool_state::start_own(const std::string &script, execute_options opts) {
-  // `starting` dropped with the group's handle listed, or on a throw.
+  // `starting` dropped with the group's handle listed, or on a throw. Nothing allocates there
+  // (R2a N-4): the room is reserved before the execute, and no other start can take it, since
+  // only this thread starts one, outside pool work.
   struct started {
     pool_state &ps;
     const group_ref *route = nullptr;
@@ -381,6 +433,11 @@ int exec_coordinator::pool_state::start_own(const std::string &script, execute_o
       --ps.starting;
     }
   } done{*this};
+  own.reserve(own.size() + 1);
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    own_routes.reserve(own_routes.size() + 1);
+  }
   exec_group::options o;
   o.name = owner + ".own." + std::to_string(own_made++);
   o.owner = owner;
@@ -405,29 +462,50 @@ int exec_coordinator::pool_state::start_own(const std::string &script, execute_o
   const int pid = g->execute(script, opts);
   if (setup.spawned)
     setup.spawned(pid);
+  if (test_point)
+    test_point("own_started");
   own.push_back({std::move(g)});
   done.route = &own.back().group->route();
   return pid;
 }
 
-std::vector<exec_coordinator::pool_state::own_group>::iterator
-exec_coordinator::pool_state::drop_own(std::vector<own_group>::iterator at) {
-  std::unique_ptr<exec_group> g = std::move(at->group);
+void exec_coordinator::pool_state::drop_own(exec_group *g) {
+  const auto at =
+      std::find_if(own.begin(), own.end(), [&](const own_group &o) { return o.group.get() == g; });
+  if (at == own.end())
+    return;
+  std::unique_ptr<exec_group> held = std::move(at->group);
   {
     std::lock_guard<std::mutex> lock(mu);
-    const auto r = std::find(own_routes.begin(), own_routes.end(), g->route());
+    const auto r = std::find(own_routes.begin(), own_routes.end(), held->route());
     if (r != own_routes.end())
       own_routes.erase(r);
   }
-  const auto next = own.erase(at);
-  app->exec_pool().detach(*g); // nothing when take_failed detached it
-  g.reset();                   // its teardown kills and reaps what is left
-  return next;
+  own.erase(at);                  // before the detach, which runs the group's queued callbacks
+  app->exec_pool().detach(*held); // nothing when take_failed detached it
+  held.reset();                   // its teardown kills and reaps what is left
+}
+
+void pool_test_point_for_test(exec_coordinator &c, std::function<void(const char *)> fn) {
+  // Under pool_mu_ held exclusively, so a test may also use the call to find a shared hold in
+  // progress. A point set is kept until cleared: a call never replaces one another thread runs.
+  std::unique_lock<std::shared_mutex> lock(c.pool_mu_);
+  if (c.pool_ && static_cast<bool>(fn) != static_cast<bool>(c.pool_->test_point))
+    c.pool_->test_point = std::move(fn);
 }
 
 exec_coordinator::exec_coordinator() = default;
 
 exec_coordinator::~exec_coordinator() {
+  // S2c.5: on the attaching thread, outside pool work (exec_coordinator.h). Inside it detach_pool
+  // refuses; a destructor can't, so it aborts there, as ~exec_group does inside its own pump.
+  if (const pool_state *const ps = pool_.get(); ps && ps->in_pool_work()) {
+    std::fputs("exec_coordinator: destroyed inside service_jobs, a pool callback or a pump of its "
+               "groups\n",
+               stderr);
+    std::fflush(stderr);
+    std::abort();
+  }
   if (running_)
     stop();
   detach_pool();  // S2c.5: after stop(), on the attaching thread; nothing with no pool attached
@@ -454,6 +532,7 @@ void exec_coordinator::attach_pool(cvc::app &app, int groups) {
   for (exec_group *g : ps->job_groups)
     ps->job_routes.push_back(g->route());
   ps->job_seen.assign(ps->job_groups.size(), ~std::uint64_t{0});
+  ps->unattached.reserve(ps->job_groups.size()); // service_jobs' push never allocates
   std::unique_lock<std::shared_mutex> lock(pool_mu_);
   pool_ = std::move(ps);
   pool_on_.store(true, std::memory_order_release);
@@ -471,6 +550,13 @@ bool exec_coordinator::service_jobs() {
   assert(ps->on_attaching_thread() && "exec_coordinator::service_jobs: not the attaching thread");
   cvc::exec_pool &pool = ps->app->exec_pool();
   bool did = false;
+  // Pool work until it returns (the pool_state comment): a job's callback run here queues its
+  // own-group submissions and can't detach the pool.
+  struct servicing_scope {
+    bool &flag;
+    const bool outer;
+    ~servicing_scope() { flag = outer; }
+  } servicing{ps->servicing, std::exchange(ps->servicing, true)};
 
   // The groups pumped here (caller-pumped: threads 0, deterministic mode) and this thread's host
   // queue served: spawn_set::service()'s pass, widened to the own groups, with its result.
@@ -484,6 +570,14 @@ bool exec_coordinator::service_jobs() {
     }
   }
 
+  // Every ended process of `s` reaped, under its token. Its steps are counted once the reap has
+  // taken it out of the directory, which pool_stats reads after the count (R2b SF-3).
+  const auto reap_finished = [&](async_scheduler &s) {
+    for (const process_info &info : s.list_processes())
+      if (is_finished(info.status) && s.reap(info.pid))
+        pool_reaped_steps_.fetch_add(info.step_count, std::memory_order_release);
+  };
+
   // The groups whose pump failed (their processes killed with "internal error"), detached by
   // take_failed: an own group is dropped; a job group is logged, counted and attached again, so
   // its placements (it has the fewest live processes now) are pumped (never a crash). take_failed
@@ -491,10 +585,9 @@ bool exec_coordinator::service_jobs() {
   // detached (a host attaches no other group on the coordinator's attaching thread).
   for (exec_group *failed : pool.take_failed()) {
     did = true;
-    const auto own = std::find_if(ps->own.begin(), ps->own.end(),
-                                  [&](const auto &o) { return o.group.get() == failed; });
-    if (own != ps->own.end()) {
-      ps->drop_own(own);
+    if (std::any_of(ps->own.begin(), ps->own.end(),
+                    [&](const pool_state::own_group &o) { return o.group.get() == failed; })) {
+      ps->drop_own(failed);
       continue;
     }
     if (std::find(ps->job_groups.begin(), ps->job_groups.end(), failed) == ps->job_groups.end()) {
@@ -512,14 +605,64 @@ bool exec_coordinator::service_jobs() {
     try {
       pool.attach(*failed);
     } catch (...) {
+      ps->unattached.push_back(failed); // reserved
       note = "exec_coordinator '" + node_id_ + "': job group '" + failed->opts().name +
-             "' failed, and attaching it again threw: " + what_of(std::current_exception());
+             "' failed, and attaching it again threw (" + what_of(std::current_exception()) +
+             "): what is placed there is killed until it attaches";
     }
     ps->app->log(1, note);
   }
 
-  // The own-group submissions queued by other threads, each in a group made now.
-  for (;;) {
+  // R2a N-6: a job group whose attach threw, which the set still places in and nothing pumps:
+  // attached again once that works; until then what is placed there is made (its spawn entries
+  // drained), killed and reaped here, under its token, so no job waits on it.
+  for (std::size_t i = 0; i < ps->unattached.size();) {
+    exec_group &g = *ps->unattached[i];
+    try {
+      pool.attach(g);
+      ps->unattached.erase(ps->unattached.begin() + static_cast<std::ptrdiff_t>(i));
+      ps->app->log(1, "exec_coordinator '" + node_id_ + "': job group '" + g.opts().name +
+                          "' is attached again");
+      did = true;
+      continue;
+    } catch (...) {
+    }
+    std::size_t killed = 0;
+    try {
+      pool.with_group(g, [&] {
+        async_scheduler &s = g.sched();
+        try {
+          s.drain_ingress();
+        } catch (...) {
+          // What it applied is killed below; the rest is drained at the next service_jobs.
+        }
+        for (const process_info &info : s.list_processes())
+          if (!is_finished(info.status) &&
+              s.kill(info.pid, "its job group is not attached: its pump failed, and attaching "
+                               "it again threw"))
+            ++killed;
+        reap_finished(s);
+      });
+    } catch (...) {
+      // Its token held elsewhere (a kill_owner's drain): tried again at the next service_jobs.
+    }
+    if (killed > 0) {
+      did = true;
+      ps->app->log(1, "exec_coordinator '" + node_id_ + "': killed " + std::to_string(killed) +
+                          " job(s) placed in job group '" + g.opts().name +
+                          "', which is not attached");
+    }
+    ++i;
+  }
+
+  // The own-group submissions queued (by other threads, or by callbacks in pool work), each in a
+  // group made now; those queued while this loop runs wait for the next service_jobs.
+  std::size_t left = 0;
+  {
+    std::lock_guard<std::mutex> lock(ps->mu);
+    left = ps->queued.size();
+  }
+  for (; left > 0; --left) {
     pool_state::queued_job job;
     {
       std::lock_guard<std::mutex> lock(ps->mu);
@@ -540,59 +683,80 @@ bool exec_coordinator::service_jobs() {
 
   // The ended jobs reaped, under each group's token, in a group whose published rows (S2-Q9) show
   // one the directory still has there; looked at once per publish of the group. An own group left
-  // with no process is destroyed.
+  // with no process is destroyed. with_group and drop_own's detach run callbacks: no iterator into
+  // `own` is held across them (R2a SF-1).
   const exec_directory &dir = ps->app->exec_router().directory();
-  const auto reap = [&](exec_group &g, std::uint64_t &seen, bool *empty) {
+  // Whether `g`'s rows show an ended job, once per publish (`seen`); runs no callback.
+  const auto ended = [&](exec_group &g, std::uint64_t &seen) {
     async_scheduler &s = g.sched();
     const std::uint64_t publishes = s.published().publishes;
     if (publishes == seen)
-      return;
+      return false;
     seen = publishes;
-    bool ended = false;
     for (const published_process &r : s.published_rows()) {
       if (!is_finished(r.status))
         continue;
       const std::optional<directory_entry> e = dir.find(r.pid);
-      if (e && e->group == g.route()) {
-        ended = true;
-        break;
-      }
+      if (e && e->group == g.route())
+        return true;
     }
-    if (!ended)
-      return;
+    return false;
+  };
+  // Reap `g`'s ended jobs; whether it has no process left.
+  const auto reap = [&](exec_group &g) {
     did = true;
+    bool empty = false;
     pool.with_group(g, [&] {
-      for (const process_info &info : s.list_processes())
-        if (is_finished(info.status))
-          s.reap(info.pid);
-      if (empty)
-        *empty = s.process_count() == 0 && s.live_processes() == 0;
+      async_scheduler &s = g.sched();
+      reap_finished(s);
+      empty = s.process_count() == 0 && s.live_processes() == 0;
     });
+    return empty;
   };
   for (std::size_t i = 0; i < ps->job_groups.size(); ++i)
-    reap(*ps->job_groups[i], ps->job_seen[i], nullptr);
-  for (auto it = ps->own.begin(); it != ps->own.end();) {
-    bool empty = false;
-    reap(*it->group, it->seen, &empty);
-    if (empty)
-      it = ps->drop_own(it);
-    else
-      ++it;
+    if (ended(*ps->job_groups[i], ps->job_seen[i]))
+      reap(*ps->job_groups[i]);
+  std::vector<exec_group *> owns; // by pointer, each found again in `own` before it is used
+  owns.reserve(ps->own.size());
+  for (const pool_state::own_group &o : ps->own)
+    owns.push_back(o.group.get());
+  for (exec_group *g : owns) {
+    const auto at = std::find_if(ps->own.begin(), ps->own.end(),
+                                 [&](const auto &o) { return o.group.get() == g; });
+    if (at == ps->own.end() || !ended(*g, at->seen))
+      continue;
+    if (reap(*g))
+      ps->drop_own(g);
   }
   return did;
 }
 
 void exec_coordinator::detach_pool() {
+  // The attaching thread's call: only it changes pool_, so it reads pool_ here without the lock.
+  if (const pool_state *const live = pool_.get()) {
+    assert(live->on_attaching_thread() &&
+           "exec_coordinator::detach_pool: not the attaching thread");
+    // Refused in pool work (R2a N-7, U-1), before anything is torn down: the teardown would take
+    // a token the caller holds, or destroy a group inside its own callback or pump, and
+    // service_jobs would go on with a freed pool_state.
+    if (live->in_pool_work())
+      throw std::logic_error("exec_coordinator::detach_pool: inside service_jobs, a pool callback "
+                             "or a pump of the coordinator's groups; call it outside them");
+  }
   std::unique_ptr<pool_state> ps;
   {
     // Exclusive: waits for the submissions, controls and reads in progress on other threads.
     std::unique_lock<std::shared_mutex> lock(pool_mu_);
     if (!pool_)
       return;
-    assert(pool_->on_attaching_thread() &&
-           "exec_coordinator::detach_pool: not the attaching thread");
     ps = std::move(pool_);
     pool_on_.store(false, std::memory_order_release);
+  }
+  {
+    // And for the controls posted after their pool_mu_ was released (route_control), so no thread
+    // uses the app for this coordinator once this returns.
+    std::unique_lock<std::mutex> lock(ps->mu);
+    ps->routed.wait(lock, [&] { return ps->routing == 0; });
   }
   // No thread reaches the groups now. The set first closed (a job's spawn-isolated raises), its
   // groups no longer driven; then the own groups, last made first; then the set's groups (the
@@ -625,20 +789,22 @@ submit_result exec_coordinator::submit_pool(const std::string &script, const exe
   if (!ps)
     return {-1, false, "no scheduler attached", ""}; // detached meanwhile
   v.owner = ps->owner;
-  const bool start_here = where == job_group::own && ps->on_attaching_thread();
+  // An own group is made here only on the attaching thread outside pool work (the pool_state
+  // comment; R2a SF-1); elsewhere the job is queued for service_jobs.
+  const bool start_here =
+      where == job_group::own && ps->on_attaching_thread() && !ps->in_pool_work();
   int pid = -1;
   {
     std::lock_guard<std::mutex> admit(ps->submit_mu);
     if (policy.max_processes > 0) {
       // The live processes of every group (spawn entries posted and not yet applied included),
-      // with the own-group jobs queued or being started.
+      // with the own-group jobs queued or being started (taken with the handles, R2a SF-2).
       std::size_t live = 0;
-      for (const group_ref &r : ps->routes())
+      const std::vector<group_ref> all = ps->routes(&live);
+      if (ps->test_point)
+        ps->test_point("admission");
+      for (const group_ref &r : all)
         r.visit([&](async_scheduler &s) { live += s.live_processes(); });
-      {
-        std::lock_guard<std::mutex> lock(ps->mu);
-        live += ps->queued.size() + ps->starting;
-      }
       if (live >= static_cast<std::size_t>(policy.max_processes)) {
         std::lock_guard<std::mutex> lk(stats_mu_);
         ++stats_.submissions_received;
@@ -656,10 +822,16 @@ submit_result exec_coordinator::submit_pool(const std::string &script, const exe
         ps->queued.push_back({script, std::move(v)});
     }
   }
-  // An own group, made on the attaching thread now; from any other thread the job waits for the
-  // next service_jobs and the result is pending, as a forwarded submission's is.
-  if (start_here)
+  // An own group, made on the attaching thread now; elsewhere the job waits for the next
+  // service_jobs and the result is pending, as a forwarded submission's is. Made after pool_mu_ is
+  // released (R2a N-1): its execute's with_group may run host callbacks, which may submit or route
+  // a control (pool_mu_ shared, taken again) or detach the pool (refused: pool work). Safe
+  // unlocked: only the attaching thread, this one, frees ps, in detach_pool, which a callback here
+  // can't reach.
+  if (start_here) {
+    attached.unlock();
     pid = ps->start_own(script, std::move(v));
+  }
   {
     std::lock_guard<std::mutex> lk(stats_mu_);
     ++stats_.submissions_received;
@@ -703,15 +875,52 @@ bool exec_coordinator::route_control(int pid, control_cmd cmd) {
     return sched_->post_control(pid, std::move(cmd));
   // On a pool: the app's directory finds the job's group, a moved job's included, and the router
   // posts it there. Only this node's jobs: the directory spans the whole app.
-  std::shared_lock<std::shared_mutex> attached(pool_mu_);
-  const pool_state *const ps = pool_.get();
-  if (!ps)
+  pool_state *ps = nullptr;
+  exec_router *router = nullptr;
+  {
+    std::shared_lock<std::shared_mutex> attached(pool_mu_);
+    ps = pool_.get();
+    if (!ps)
+      return false;
+    router = &ps->app->exec_router();
+    const std::optional<directory_entry> e = router->directory().find(pid);
+    if (!e || e->owner != ps->owner)
+      return false;
+    std::lock_guard<std::mutex> lock(ps->mu);
+    ++ps->routing;
+  }
+  // Posted once pool_mu_ is released (R2a N-2): a moved-away pid's forwarder is a host callback,
+  // which may call in again (a bus message delivered at once). detach_pool waits for `routing` to
+  // fall to 0 before ps goes, and the app outlives the attachment (attach_pool), so the router and
+  // ps live until the post returns.
+  struct routed {
+    pool_state &ps;
+    ~routed() {
+      std::lock_guard<std::mutex> lock(ps.mu);
+      if (--ps.routing == 0)
+        ps.routed.notify_all(); // under mu: the waiter frees ps only once mu is released
+    }
+  } done{*ps};
+  return router->post_control(pid, std::move(cmd));
+}
+
+bool exec_coordinator::pool_stats(std::vector<process_info> &rows, scheduler_stats &out) const {
+  // The reaped jobs' steps first, then the rows (R2b SF-3): service_jobs counts a job's steps once
+  // its reap has taken it out of the directory, and pool_rows lists only what the directory
+  // places, so a job reaped meanwhile is counted in neither, never in both. The high-water mark
+  // keeps that dip (and a failed own group's lost rows) from showing: total_steps never falls, as
+  // get_stats' never does.
+  const std::uint64_t reaped = pool_reaped_steps_.load(std::memory_order_acquire);
+  if (!pool_rows(rows))
     return false;
-  exec_router &router = ps->app->exec_router();
-  const std::optional<directory_entry> e = router.directory().find(pid);
-  if (!e || e->owner != ps->owner)
-    return false;
-  return router.post_control(pid, std::move(cmd));
+  out = stats_of(rows);
+  const std::uint64_t total = out.total_steps + reaped;
+  std::uint64_t seen = pool_steps_seen_.load(std::memory_order_relaxed);
+  while (seen < total &&
+         !pool_steps_seen_.compare_exchange_weak(seen, total, std::memory_order_relaxed)) {
+  }
+  out.total_steps = std::max(seen, total);
+  return true;
 }
 
 bool exec_coordinator::pool_rows(std::vector<process_info> &out) const {
@@ -1018,9 +1227,8 @@ void exec_coordinator::emit_heartbeat() {
     s = sched_->get_stats();
   } else {
     std::vector<process_info> rows; // S2c.5: on a pool, the jobs' published rows (S2-Q9)
-    if (!pool_rows(rows))
+    if (!pool_stats(rows, s))
       return;
-    s = stats_of(rows);
   }
 
   std::ostringstream os;
@@ -1085,9 +1293,8 @@ void exec_coordinator::emit_status_broadcast() {
     procs = sched_->list_processes();
     s = sched_->get_stats();
   } else {
-    if (!pool_rows(procs)) // S2c.5: on a pool, the jobs' published rows (S2-Q9)
+    if (!pool_stats(procs, s)) // S2c.5: on a pool, the jobs' published rows (S2-Q9)
       return;
-    s = stats_of(procs);
   }
   std::ostringstream os;
   os << '{';
@@ -1652,8 +1859,7 @@ cluster_exec_stats exec_coordinator::cluster_stats() const {
     result.total_running += result.local.running;
   } else {
     std::vector<process_info> rows; // S2c.5: on a pool, from the published rows, as ps_all
-    if (pool_rows(rows)) {
-      result.local = stats_of(rows);
+    if (pool_stats(rows, result.local)) {
       result.total_processes += result.local.total_processes;
       result.total_running += result.local.running;
     }

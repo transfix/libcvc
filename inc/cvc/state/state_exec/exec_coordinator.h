@@ -161,6 +161,9 @@ public:
   };
 
   exec_coordinator();
+  /// With a scheduler attached: on its thread, or while nothing pumps it. With a pool attached: on
+  /// the attaching thread, outside service_jobs, a pool callback and a pump of its groups (it
+  /// aborts there, where detach_pool would refuse); it stops, then detaches the pool.
   ~exec_coordinator();
 
   exec_coordinator(const exec_coordinator &) = delete;
@@ -181,14 +184,25 @@ public:
   /// (service_jobs). Call set_node_id first, and before start(). Exclusive with attach_scheduler,
   /// and attached once: std::logic_error otherwise. Test-only for now (S2c; D5): the CLI keeps
   /// attach_scheduler. `app` must outlive the coordinator, or detach_pool.
+  /// Every job runs under the owner "coordinator:<node_id>", whatever execute_options::owner the
+  /// submitter gave (the sync path keeps it). max_processes counts the jobs live in the groups,
+  /// with the own-group jobs queued or being started; a job that ended and was not reaped yet
+  /// counts no longer (the sync path counts it until its reap).
   void attach_pool(cvc::app &app, int groups = 0);
   /// The attaching thread, outside a pump of the job groups: service them once
   /// (spawn_set::service), reap the jobs that ended (under each group's token), and destroy own
   /// groups left with no process. Whether it did anything. Nothing with no pool attached.
+  /// A job's callback that runs inside it (pool work: here, in a pool callback or a pump of the
+  /// coordinator's groups) has its own-group submissions queued for the next call, and its
+  /// detach_pool refused. A failed job group is attached again; one whose attach throws is tried
+  /// again at each call, and what is placed there is killed meanwhile (the set still places in it).
+  /// A failed group that is not the coordinator's (one the host attached on this thread) is logged
+  /// and left detached: a host attaches no other group on the coordinator's attaching thread.
   bool service_jobs();
-  /// The attaching thread, outside a pump of the job groups: kill this node's jobs and tear the
-  /// job groups down (the spawn set's teardown), so no job of it is left. The destructor does it
-  /// when it was not called. Nothing with no pool attached.
+  /// The attaching thread, outside pool work (service_jobs, a pool callback, a pump of the
+  /// coordinator's groups; std::logic_error there, before anything is torn down): kill this
+  /// node's jobs and tear the job groups down (the spawn set's teardown), so no job of it is left.
+  /// The destructor does it when it was not called. Nothing with no pool attached.
   void detach_pool();
   bool pool_attached() const noexcept;
   void attach_shard(cvc::state_cluster_shard *shard);
@@ -219,8 +233,9 @@ public:
   submit_result submit(const value_t &expr, const execute_options &opts = {});
   /// S2c.5: on a pool-attached coordinator, `where` chooses the job's group (job_group); a
   /// forwarded submission carries it to the leader. With a scheduler attached it is ignored.
-  /// An own-group job submitted off the attaching thread is queued for the next service_jobs,
-  /// and the result is pending, as a forwarded one's is: {-1, true, "", this node's id}.
+  /// An own-group job submitted off the attaching thread, or on it in pool work (service_jobs), is
+  /// queued for the next service_jobs, and the result is pending, as a forwarded one's is:
+  /// {-1, true, "", this node's id}.
   submit_result submit(const std::string &script, const execute_options &opts, job_group where);
 
   // -- Process migration (Step 30) --
@@ -328,6 +343,11 @@ private:
   bool route_control(int pid, control_cmd cmd);
   // S2-Q9: this node's jobs as their groups last published them, into `out`; false with no pool.
   bool pool_rows(std::vector<process_info> &out) const;
+  // pool_rows, and their stats into `out`, total_steps with the reaped jobs' steps (R2b SF-3).
+  bool pool_stats(std::vector<process_info> &rows, scheduler_stats &out) const;
+  // Tests only (exec_coordinator.cpp): `fn` is called at the pool's interleaving points, by name.
+  // Set unless one is; an empty `fn` clears it. Takes pool_mu_ exclusively.
+  friend void pool_test_point_for_test(exec_coordinator &c, std::function<void(const char *)> fn);
 
   // Message sending
   void send_message(const std::string &path, const std::string &content_type,
@@ -349,6 +369,10 @@ private:
   std::unique_ptr<pool_state> pool_;
   mutable std::shared_mutex pool_mu_;
   std::atomic<bool> pool_on_{false};
+  // The steps of the jobs service_jobs reaped, and the most total_steps pool_stats gave, so a
+  // pool's total_steps is cumulative, as get_stats' is (R2b SF-3).
+  std::atomic<std::uint64_t> pool_reaped_steps_{0};
+  mutable std::atomic<std::uint64_t> pool_steps_seen_{0};
   cvc::state_cluster_shard *shard_ = nullptr;
   cvc::state_cluster_membership *membership_ = nullptr;
   cvc::state_message_bus *bus_ = nullptr;

@@ -160,7 +160,8 @@ struct process_info {
 /// One process as its group publishes it (S2-Q9; td 4.5's published info), for readers on other
 /// threads: exec_pool::info(pid), and in S2c cross-group ps, inspect, set-priority's check and the
 /// pool's weights. No value_t, so a reader shares nothing with the group. Status and identity are
-/// as of the publishing run loop's end; steps, run_seconds and memory may lag up to 100 ms.
+/// as of the publishing run loop's end; steps, run_seconds and memory may lag up to 100 ms; the
+/// gid, the limits, peak_memory and message_count are as of the row's last rebuild.
 struct published_process {
   int pid = -1;
   std::string name;
@@ -174,10 +175,6 @@ struct published_process {
   int base_priority = 0;
   int effective_priority = 0;
   int floor = 0;
-  /// Its group's policy and whether its floor is a host's (priority_info's, S2c): get-priority of
-  /// a pid in another group reads them from the row.
-  scheduling_policy policy = scheduling_policy::round_robin;
-  bool floor_explicit = false;
   /// The absolute keys of its holds (docs/STATE_EXEC_LOCKS.md 5.10), in the order it took them.
   std::vector<std::string> locks_held;
   /// process_info::waiting_on, or "" when it waits for nothing.
@@ -185,6 +182,18 @@ struct published_process {
   std::uint64_t steps = 0;
   double run_seconds = 0.0;
   std::size_t memory = 0;
+  /// Its group's policy and whether its floor is a host's (priority_info's, S2c): get-priority of
+  /// a pid in another group reads them from the row.
+  scheduling_policy policy = scheduling_policy::round_robin;
+  bool floor_explicit = false;
+  /// process_info's fields of the same names (S2c): a pool-attached exec_coordinator's status
+  /// broadcast gives its peers these from the row.
+  std::string gid;
+  std::uint64_t peak_memory = 0;
+  std::uint64_t max_memory = 0;
+  double max_time = 0.0;
+  std::uint64_t message_count = 0;
+  std::uint64_t max_messages = 0;
 };
 
 /// Fill `info`'s budget-by-kind fields from a process's evaluation stats.
