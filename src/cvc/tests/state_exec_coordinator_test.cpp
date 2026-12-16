@@ -2550,3 +2550,227 @@ TEST(CoordinatorPool, ExpressionsAreRefusedAndOwnGroupSubmissionsForward) {
   EXPECT_EQ(w.attached(), 2u); // in a group of its own
   EXPECT_EQ(w.coord.ps_all()[0].info.name, "forwarded");
 }
+
+// --- S2c: across groups (S2.md 4) ---
+//
+// K's case (S2c.6: AR-7), written against S2c.0's declarations (exec_coordinator::attach_pool,
+// service_jobs, detach_pool, pool_attached) before S2c.5. Its coordinator has no scheduler: it runs
+// node-A's jobs in job groups on the app's pool, and the test thread, which attached them, services
+// them.
+
+#include <algorithm>
+#include <cstdio>
+#include <cvc/core/exec_pool.h>
+#include <cvc/state/state_exec/exec_router.h>
+#include <limits>
+#include <set>
+
+namespace {
+
+// A job's program: it writes "<i*i> <its owner, as inspect shows it>" under ar7.r<i>, and returns
+// i*i.
+std::string ar7k_job(int i) {
+  const std::string n = std::to_string(i);
+  return "(begin (state-set \"ar7.r" + n + "\" (str-concat (str (* " + n + " " + n +
+         ")) \" \" (get-attr (inspect (self-pid)) \"owner\"))) (* " + n + " " + n + "))";
+}
+
+// A job parked in msg-recv on a key of its own group (a '#' key is never routed); it writes
+// ar7.park only if it ever receives.
+constexpr const char *kAr7kPark =
+    R"((begin (msg-recv "ar7#park") (state-set "ar7.park" "received") "received"))";
+
+double ar7k_since(std::chrono::steady_clock::time_point t) {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+}
+
+// AR-7 at `threads` workers (the cell is skipped when the pool has none at threads above 0).
+void ar7k_cell(unsigned threads) {
+  const std::string owner = "coordinator:node-A";
+  cvc::app app;
+  app.root()("state_exec.locks.threading").value(std::string("shared"));
+  app.root()("state_exec.defaults.limits.async_steps_per_cpu_ms").value(std::string("0"));
+  cvc::pool_options po;
+  po.threads = threads;
+  cvc::exec_pool &pool = app.exec_pool(po);
+  if (threads > 0 && pool.threads() == 0) {
+    std::printf("AR-7 threads %u: the pool has no worker; skipped\n", threads);
+    return;
+  }
+  state_message_bus bus;
+  exec_coordinator coord;
+  coord.set_node_id("node-A");
+  coord.set_cluster_id("cluster-1");
+  try {
+    coord.attach_pool(app);
+  } catch (const std::exception &e) {
+    ADD_FAILURE() << "attach_pool threw: " << e.what();
+    return;
+  }
+  ASSERT_TRUE(coord.pool_attached());
+  coord.attach_message_bus(&bus);
+  coord.start();
+  coord.on_message(state_message::make_text(
+      "__state_exec.cluster-1.election", "{\"type\":\"election-victory\",\"node_id\":\"node-A\"}",
+      MIME_EXEC_ELECTION));
+  ASSERT_TRUE(coord.is_leader());
+  exec_directory &dir = app.exec_router().directory();
+
+  // The parked job, then 16: 8 from this thread, 8 from another at once (one thread without
+  // threads).
+  const submit_result park = coord.submit(kAr7kPark);
+  ASSERT_TRUE(park.accepted) << park.error;
+  ASSERT_EQ(park.node_id, "node-A");
+  std::vector<submit_result> jobs(16);
+  const auto submit_range = [&](int from, int to) {
+    for (int i = from; i < to; ++i)
+      jobs[static_cast<std::size_t>(i)] = coord.submit(ar7k_job(i));
+  };
+  if (threads_compiled_in) {
+    std::thread other([&] { submit_range(8, 16); });
+    submit_range(0, 8);
+    other.join();
+  } else {
+    submit_range(0, 16);
+  }
+  std::vector<int> pids{park.pid};
+  std::set<std::uint64_t> groups;
+  for (int i = 0; i < 16; ++i) {
+    const submit_result &r = jobs[static_cast<std::size_t>(i)];
+    ASSERT_TRUE(r.accepted) << "job " << i << ": " << r.error;
+    ASSERT_GE(r.pid, 0) << "job " << i;
+    pids.push_back(r.pid);
+  }
+  for (const int pid : pids) {
+    // Reaped only by service_jobs, which has not run yet: every job is in the directory.
+    const std::optional<directory_entry> e = dir.find(pid);
+    ASSERT_TRUE(e && e->group) << "pid " << pid << " is in no group";
+    EXPECT_FALSE(e->group.is_group0()) << "pid " << pid << " ran in group 0";
+    EXPECT_EQ(e->owner, owner) << "pid " << pid;
+    groups.insert(e->group.id());
+  }
+  EXPECT_LE(groups.size(), static_cast<std::size_t>(std::max(1u, pool.threads())))
+      << "more job groups than the pool's threads";
+
+  // Service the job groups until every job wrote its key and the parked one waits.
+  const auto written = [&] {
+    for (int i = 0; i < 16; ++i)
+      if (app.root()("ar7.r" + std::to_string(i)).value().empty())
+        return false;
+    return true;
+  };
+  const auto status_of = [&](int pid) -> std::optional<process_status> {
+    const std::optional<published_process> row = pool.info(pid);
+    return row ? std::optional<process_status>(row->status) : std::nullopt;
+  };
+  const auto t0 = std::chrono::steady_clock::now();
+  while (!(written() && status_of(park.pid) == process_status::waiting)) {
+    if (ar7k_since(t0) > 60.0) {
+      ADD_FAILURE() << "the jobs never all ran (a 60 s hang guard)";
+      break;
+    }
+    if (!coord.service_jobs())
+      pool.wait_for_work(0.002);
+  }
+  for (int i = 0; i < 16; ++i)
+    EXPECT_EQ(app.root()("ar7.r" + std::to_string(i)).value(), std::to_string(i * i) + " " + owner)
+        << "job " << i;
+
+  // ps_all: the parked job, this node's; every row this node's and one of its jobs.
+  {
+    bool seen = false;
+    for (const cluster_process_info &c : coord.ps_all()) {
+      EXPECT_EQ(c.node_id, "node-A") << "pid " << c.info.pid;
+      EXPECT_NE(std::find(pids.begin(), pids.end(), c.info.pid), pids.end())
+          << "pid " << c.info.pid << " is no job of this node";
+      if (c.info.pid == park.pid) {
+        seen = true;
+        EXPECT_EQ(c.info.status, process_status::waiting);
+        EXPECT_EQ(c.info.owner, owner);
+      }
+    }
+    EXPECT_TRUE(seen) << "ps_all does not list the parked job";
+  }
+
+  // migrate: refused by name, counted, the job left where it was.
+  {
+    const std::uint64_t failed = coord.stats().migrations_failed;
+    const migrate_result m = coord.migrate(park.pid, "node-B");
+    EXPECT_FALSE(m.success);
+    EXPECT_EQ(m.new_pid, -1);
+    EXPECT_EQ(m.target_node, "node-B");
+    EXPECT_EQ(m.error, "migrate is not supported on a pool-attached coordinator");
+    EXPECT_EQ(coord.stats().migrations_failed, failed + 1);
+    EXPECT_TRUE(status_of(park.pid) == process_status::waiting)
+        << "a refused migrate moved the job";
+  }
+
+  // A control message from a bus thread kills the parked job: routed to its group, applied at its
+  // next drain. Driven without service_jobs until its row says killed, so it is not reaped first.
+  {
+    state_message kill_msg = state_message::make_text(
+        "__state_exec.cluster-1.control.node-A",
+        "{\"command\":\"kill\",\"pid\":" + std::to_string(park.pid) + ",\"from\":\"node-B\"}",
+        MIME_EXEC_CONTROL);
+    kill_msg.cluster_id = "cluster-1";
+    kill_msg.origin_node_id = "node-B";
+    if (threads_compiled_in) {
+      std::thread bus_thread([&] { coord.on_message(kill_msg); });
+      bus_thread.join();
+    } else {
+      coord.on_message(kill_msg);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    while (status_of(park.pid) != process_status::killed) {
+      if (ar7k_since(t1) > 60.0) {
+        ADD_FAILURE() << "the parked job was never killed (a 60 s hang guard)";
+        break;
+      }
+      if (!pool.pump_host(std::numeric_limits<double>::infinity()))
+        pool.wait_for_work(0.002);
+    }
+  }
+
+  // service_jobs reaps them all.
+  const auto t2 = std::chrono::steady_clock::now();
+  const auto any_left = [&] {
+    return std::any_of(pids.begin(), pids.end(),
+                       [&](int pid) { return dir.find(pid).has_value(); });
+  };
+  while (any_left()) {
+    if (ar7k_since(t2) > 60.0) {
+      ADD_FAILURE() << "service_jobs never reaped every job (a 60 s hang guard)";
+      break;
+    }
+    if (!coord.service_jobs())
+      pool.wait_for_work(0.002);
+  }
+  EXPECT_EQ(app.root()("ar7.park").value(), "") << "the parked job received something";
+
+  // detach_pool: no job group left, nothing listed.
+  coord.detach_pool();
+  EXPECT_FALSE(coord.pool_attached());
+  EXPECT_TRUE(dir.groups_of(owner).empty());
+  EXPECT_TRUE(coord.ps_all().empty());
+  coord.stop();
+}
+
+} // namespace
+
+// AR-7 (td 8.6; S2-Q14, S2.md 4; S2c.5): a coordinator with node id node-A and attach_pool(app)
+// runs its jobs in job groups on the app's pool (owner "coordinator:node-A"), at threads 2 and 0.
+// 16 jobs, 8 submitted from the test thread and 8 from another std::thread at once, each in a job
+// group (its directory entry: not group 0, the coordinator's owner; at most max(1, threads)
+// groups), each writing "<i*i> <its owner>" under its own key, all run as the test loops
+// service_jobs (a 60 s hang guard); ps_all lists a job parked in msg-recv, with this node's id;
+// migrate is refused by name and counted in migrations_failed; a kill control message delivered
+// through on_message on another std::thread kills the parked job; service_jobs reaps every job;
+// detach_pool leaves no job group and ps_all empty. Counts and outcomes only.
+TEST(Coordinator, AR07_JobsInJobGroups) {
+  for (const unsigned threads : {2u, 0u}) {
+    if (threads > 0 && !threads_compiled_in)
+      continue;
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    ar7k_cell(threads);
+  }
+}

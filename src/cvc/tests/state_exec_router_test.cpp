@@ -6588,3 +6588,331 @@ TEST(RouterS2cR, MsgPendingElsewhereOnAPool) {
     EXPECT_EQ(h.sched->published_pending("h.k"), static_cast<std::size_t>(kMessages));
   }
 }
+
+// --- S2c: across groups (S2.md 4) ---
+//
+// K's cases (S2c.6: MS-11, the merged ps and inspect), written against S2c.0's declarations
+// (async_scheduler::published_pending, exec_router::owner_rows and published_pending) before
+// S2c.2. The groups are rt_nodes pumped by hand, so a read in one group follows the pump of
+// another that published what it reads; the moved process's cell uses Stage 3's pool.move
+// between the groups of a listed spawn set, each pumped fewer than 10 times (no forced move under
+// CVC_EXEC_FORCE_PROCESS_MOVE=1).
+
+namespace {
+
+// `script` submitted to group node `n` as `owner` and `uid`.
+int s2ck_submit_as(rt_node &n, const std::string &script, const std::string &owner,
+                   const std::string &uid) {
+  execute_options o;
+  o.env = environment::extend(n.env());
+  o.max_time = kRtProcessCeiling;
+  o.owner = owner;
+  o.uid = uid;
+  return n.group()->execute(script, o);
+}
+
+// Pump `n` by hand until `pid` ended (a hang guard of 200 pumps): what it came to.
+std::string s2ck_run(rt_node &n, int pid) {
+  for (int i = 0; i < 200 && !n.finished(pid); ++i)
+    n.pump();
+  return n.outcome(pid);
+}
+
+// A value as text: a string bare, anything else as to_string writes it.
+std::string s2ck_text(const value_t &v) {
+  if (const auto *s = std::get_if<std::string>(&v.v))
+    return *s;
+  return to_string(v);
+}
+
+// One dict of a result: its keys in order, and each key's value as text.
+struct s2ck_dict {
+  std::vector<std::string> keys;
+  std::map<std::string, std::string> text;
+  std::map<std::string, value_t> value;
+  std::string at(const std::string &k) const {
+    const auto it = text.find(k);
+    return it == text.end() ? "<absent>" : it->second;
+  }
+};
+
+s2ck_dict s2ck_dict_of(const value_t &v) {
+  s2ck_dict out;
+  if (const auto *d = std::get_if<dict_ptr>(&v.v))
+    for (const auto &[k, x] : **d) {
+      out.keys.push_back(k);
+      out.text[k] = s2ck_text(x);
+      out.value.emplace(k, x);
+    }
+  return out;
+}
+
+// `pid`'s result at `sched` as a list of dicts (a (ps)): empty, and a failure, for anything else.
+std::vector<s2ck_dict> s2ck_rows(async_scheduler &sched, int pid) {
+  std::vector<s2ck_dict> out;
+  const std::optional<value_t> r = sched.get_result(pid);
+  if (!r || !std::holds_alternative<list_ptr>(r->v)) {
+    ADD_FAILURE() << "(ps) gave no list: " << rt_outcome(sched, pid);
+    return out;
+  }
+  for (const value_t &x : *std::get<list_ptr>(r->v))
+    out.push_back(s2ck_dict_of(x));
+  return out;
+}
+
+std::vector<int> s2ck_pids(const std::vector<s2ck_dict> &rows) {
+  std::vector<int> out;
+  for (const s2ck_dict &d : rows)
+    out.push_back(std::atoi(d.at("pid").c_str()));
+  return out;
+}
+
+// The pids of `sched`'s table of `owner` ("" every one), in its list_processes order.
+std::vector<int> s2ck_local_pids(async_scheduler &sched, const std::string &owner) {
+  std::vector<int> out;
+  for (const process_info &i : sched.list_processes())
+    if (owner.empty() || i.owner == owner)
+      out.push_back(i.pid);
+  return out;
+}
+
+// A (ps) row's keys, in local (ps)'s order.
+std::vector<std::string> s2ck_ps_keys() {
+  return {"pid", "name", "status", "priority", "uid", "steps", "scope", "owner"};
+}
+
+} // namespace
+
+// MS-11 (td 8.4; S2-Q9, S2.md 4; S2c.2): (msg-pending key) in a group other than the key's home
+// reads the count the home last published, so it is at most a pump stale. H homes docs.h; S sends
+// to docs.h.k, R reads. Before H drained the sends R reads 0; once H pumped, 3; a fourth send
+// posted and not yet drained: still 3; after H's next pump, 4; a receiver at H takes one: 3 after
+// that pump; three more taken: 0. With group 0 alone (RT-1), msg-pending never consults the
+// router.
+TEST(Router, MS11_RemotePendingIsAtMostAPumpStale) {
+  {
+    SCOPED_TRACE("a key homed in another group");
+    rt_app a(rt_pool(0));
+    rt_node h(a.app, "h", {"docs.h"}, "h");
+    rt_node r(a.app, "r", {"docs.r"}, "r");
+    rt_node s(a.app, "s", {"docs.s"}, "s");
+    ASSERT_TRUE(a.router().active());
+    const auto pending = [&] {
+      return s2ck_run(r, r.submit("(msg-pending \"" + std::string(kMsKey) + "\")"));
+    };
+    const auto send = [&](int n) {
+      std::string script = "(begin";
+      for (int k = 0; k < n; ++k)
+        script += " (msg-send \"" + std::string(kMsKey) + "\" \"m" + std::to_string(k) + "\")";
+      EXPECT_EQ(s2ck_run(s, s.submit(script + " \"sent\")")), "sent");
+    };
+    const auto take = [&](int n) {
+      std::vector<int> pids;
+      for (int k = 0; k < n; ++k)
+        pids.push_back(h.submit(rt_recv(kMsKey)));
+      h.pump();
+      for (const int pid : pids)
+        EXPECT_TRUE(h.finished(pid))
+            << "a receive at the home did not take a pending message: " << h.outcome(pid);
+    };
+    h.pump(); // H's first run loop: nothing pending yet
+    EXPECT_EQ(pending(), "0");
+    send(3);
+    EXPECT_TRUE(h.posted()) << "S's sends were not posted to the home";
+    EXPECT_EQ(pending(), "0") << "read before the home drained the sends";
+    h.pump();
+    EXPECT_EQ(pending(), "3") << "the home's published count, after its pump";
+    send(1);
+    EXPECT_EQ(pending(), "3") << "a send not yet drained at the home: a pump stale";
+    h.pump();
+    EXPECT_EQ(pending(), "4");
+    take(1);
+    EXPECT_EQ(pending(), "3") << "one taken at the home";
+    take(3);
+    EXPECT_EQ(pending(), "0") << "all taken at the home (the key's count erased)";
+  }
+  {
+    SCOPED_TRACE("group 0 alone (RT-1)");
+    rt_app a;
+    rt_node g0(a.app);
+    EXPECT_EQ(
+        s2ck_run(g0,
+                 g0.submit(R"((begin (msg-send "ms11.q" "a") (msg-send "ms11.q" "b") "sent"))")),
+        "sent");
+    EXPECT_FALSE(a.router().active());
+    const std::uint64_t before = a.router().consulted();
+    EXPECT_EQ(s2ck_run(g0, g0.submit(R"((msg-pending "ms11.q"))")), "2");
+    EXPECT_EQ(a.router().consulted(), before) << "msg-pending consulted the router";
+  }
+}
+
+// S2c ps (S2-Q8, S2.md 4; S2c.2): an owned caller's (ps) lists its owner's processes in every
+// group, from the other groups' published rows. Groups B (created first, so its pids are lower)
+// and A of owner doc1, U unowned. B runs b1 and b2 (doc1, uid ub) and bx (doc2); A runs a1
+// (doc1). Once B published:
+// - a doc1 caller in A lists A's doc1 rows first, as local (ps) does, then b1 and b2 in pid order,
+//   with the local rows' keys, and pid, name, status, priority (the base), uid, scope and owner as
+//   B's table has them; bx is absent;
+// - a doc2 caller in A lists itself, then bx;
+// - an unowned caller in U lists U's rows only.
+// A process moved between groups (pool.move between a listed set's two groups, the target pumped
+// once and the source not since, so its published rows still have it): listed once. Between the
+// move and the target's pump, never twice (the count is printed).
+TEST(Router, S2cPS01_MergedPsAcrossGroups) {
+  {
+    SCOPED_TRACE("two groups of one owner");
+    rt_app w(rt_pool(0));
+    rt_node b(w.app, "ps1b", {"docs.ps1b"}, "doc1");
+    rt_node a(w.app, "ps1a", {"docs.ps1a"}, "doc1");
+    rt_node u(w.app, "ps1u", {"docs.ps1u"}, "");
+    const int b1 = s2ck_submit_as(b, rt_loop(), "doc1", "ub");
+    const int b2 = s2ck_submit_as(b, rt_loop(), "doc1", "ub");
+    const int bx = s2ck_submit_as(b, rt_loop(), "doc2", "ux");
+    const int a1 = s2ck_submit_as(a, rt_loop(), "doc1", "ua");
+    b.pump(); // B publishes its rows
+    a.pump();
+    ASSERT_TRUE(b.sched().published_info(b1)) << "B published no row for b1";
+
+    const int c1 = s2ck_submit_as(a, "(ps)", "doc1", "ua");
+    s2ck_run(a, c1);
+    const std::vector<s2ck_dict> rows = s2ck_rows(a.sched(), c1);
+    std::vector<int> want = s2ck_local_pids(a.sched(), "doc1");
+    {
+      std::vector<int> local = want;
+      std::sort(local.begin(), local.end());
+      EXPECT_EQ(local, (std::vector<int>{a1, c1})) << "A's own doc1 rows";
+    }
+    want.push_back(b1);
+    want.push_back(b2);
+    EXPECT_EQ(s2ck_pids(rows), want) << "A's rows, then B's of doc1 in pid order";
+    for (const s2ck_dict &d : rows)
+      EXPECT_EQ(d.keys, s2ck_ps_keys()) << "pid " << d.at("pid");
+    for (const process_info &i : b.sched().list_processes()) {
+      if (i.pid != b1 && i.pid != b2)
+        continue;
+      SCOPED_TRACE("B's pid " + std::to_string(i.pid));
+      const auto it = std::find_if(rows.begin(), rows.end(), [&](const s2ck_dict &d) {
+        return d.at("pid") == std::to_string(i.pid);
+      });
+      if (it == rows.end())
+        continue; // the pid list above failed
+      EXPECT_EQ(it->at("name"), i.name);
+      EXPECT_EQ(it->at("status"), to_string(i.status));
+      EXPECT_EQ(it->at("priority"), std::to_string(i.priority));
+      EXPECT_EQ(it->at("uid"), "ub");
+      EXPECT_EQ(it->at("scope"), i.scope);
+      EXPECT_EQ(it->at("owner"), "doc1");
+      EXPECT_TRUE(std::holds_alternative<int64_t>(it->value.at("steps").v));
+    }
+
+    const int c2 = s2ck_submit_as(a, "(ps)", "doc2", "ux");
+    s2ck_run(a, c2);
+    EXPECT_EQ(s2ck_pids(s2ck_rows(a.sched(), c2)), (std::vector<int>{c2, bx}))
+        << "another owner's caller: its own rows here, then bx";
+
+    const int cu = s2ck_submit_as(u, "(ps)", "", "");
+    s2ck_run(u, cu);
+    EXPECT_EQ(s2ck_pids(s2ck_rows(u.sched(), cu)), (std::vector<int>{cu}))
+        << "an unowned caller's (ps) is local";
+  }
+  {
+    SCOPED_TRACE("a process moved between groups");
+    rt_app w(rt_pool(0));
+    cvc::exec_pool &pool = w.pool();
+    rt_node a(w.app, "ps1m", {"docs.ps1m"}, "doc1");
+    std::unique_ptr<cvc::spawn_set> set =
+        s3b_make_set(w.app, "doc1", {.groups = 2, .how = cvc::spawn_set::drive::listed});
+    ASSERT_TRUE(set);
+    const std::vector<exec_group *> gs = set->groups();
+    ASSERT_EQ(gs.size(), 2u);
+    std::vector<int> kids;
+    execute_options eo;
+    eo.max_time = kRtProcessCeiling;
+    for (int k = 0; k < 3; ++k)
+      kids.push_back(set->spawn(rt_loop(), eo, nil_value()));
+    pool.pump_all(gs, {500, kRtInf}, kRtNoDeadline); // each group once: they publish
+    const int mover = kids[0];
+    const std::optional<directory_entry> at = w.router().directory().find(mover);
+    ASSERT_TRUE(at);
+    exec_group *const src = at->group == gs[0]->route() ? gs[0] : gs[1];
+    exec_group *const to = src == gs[0] ? gs[1] : gs[0];
+    ASSERT_TRUE(src->sched().published_info(mover)) << "the source published no row for it";
+    // A doc1 caller's (ps) in A: its pids, and what they should be (A's doc1 rows, the callers so
+    // far, then the children in pid order).
+    std::vector<int> sorted_kids = kids;
+    std::sort(sorted_kids.begin(), sorted_kids.end());
+    const auto listed = [&] {
+      const int c = s2ck_submit_as(a, "(ps)", "doc1", "ua");
+      s2ck_run(a, c);
+      std::vector<int> want = s2ck_local_pids(a.sched(), "doc1");
+      want.insert(want.end(), sorted_kids.begin(), sorted_kids.end());
+      return std::make_pair(s2ck_pids(s2ck_rows(a.sched(), c)), want);
+    };
+    {
+      const auto [pids, want] = listed();
+      EXPECT_EQ(pids, want) << "before the move";
+    }
+    ASSERT_TRUE(pool.move(mover, *to));
+    const std::optional<directory_entry> now = w.router().directory().find(mover);
+    ASSERT_TRUE(now && now->group == to->route()) << "the directory does not name the target";
+    {
+      const auto [pids, want] = listed();
+      const auto n = std::count(pids.begin(), pids.end(), mover);
+      EXPECT_LE(n, 1) << "listed twice between the move and the target's publish";
+      std::printf("S2cPS01: between the move and the target's publish the mover is listed %d "
+                  "time(s); the source's stale row is %s\n",
+                  static_cast<int>(n),
+                  src->sched().published_info(mover) ? "still published" : "gone");
+    }
+    const std::vector<exec_group *> target{to};
+    pool.pump_all(target, {500, kRtInf}, kRtNoDeadline); // the target publishes it
+    ASSERT_TRUE(to->sched().published_info(mover)) << "the target published no row for it";
+    {
+      const auto [pids, want] = listed();
+      EXPECT_EQ(pids, want) << "after the target published: each child once";
+    }
+  }
+}
+
+// S2c inspect (S2-Q9, S2.md 4; S2c.2): (inspect pid) of a process in another group of the caller's
+// owner has elapsed_time (its row's run_seconds) and memory (its row's memory), as local inspect
+// names them, and pid, name, status, priority, uid, scope, owner, steps, parent_pid, locks_held,
+// effective_priority and priority_floor from the row, as before.
+TEST(Router, S2cPS02_InspectElsewhereHasElapsedAndMemory) {
+  rt_app w(rt_pool(0));
+  rt_node b(w.app, "ps2b", {"docs.ps2b"}, "doc1");
+  rt_node a(w.app, "ps2a", {"docs.ps2a"}, "doc1");
+  const int b1 = s2ck_submit_as(b, rt_loop(), "doc1", "ub");
+  b.pump();
+  const std::optional<published_process> row = b.sched().published_info(b1);
+  ASSERT_TRUE(row) << "B published no row for b1";
+  const int c = s2ck_submit_as(a, "(inspect " + std::to_string(b1) + ")", "doc1", "ua");
+  s2ck_run(a, c);
+  const std::optional<value_t> r = a.sched().get_result(c);
+  ASSERT_TRUE(r && std::holds_alternative<dict_ptr>(r->v)) << a.outcome(c);
+  const s2ck_dict d = s2ck_dict_of(*r);
+  std::string keys;
+  for (const std::string &k : d.keys)
+    keys += k + " ";
+  SCOPED_TRACE("keys: " + keys);
+  ASSERT_TRUE(d.value.count("elapsed_time")) << "no elapsed_time";
+  ASSERT_TRUE(d.value.count("memory")) << "no memory";
+  const value_t &elapsed = d.value.at("elapsed_time");
+  ASSERT_TRUE(std::holds_alternative<double>(elapsed.v)) << "elapsed_time is not a float";
+  EXPECT_EQ(std::get<double>(elapsed.v), row->run_seconds);
+  const value_t &memory = d.value.at("memory");
+  ASSERT_TRUE(std::holds_alternative<int64_t>(memory.v)) << "memory is not an int";
+  EXPECT_EQ(std::get<int64_t>(memory.v), static_cast<int64_t>(row->memory));
+  EXPECT_EQ(d.at("pid"), std::to_string(b1));
+  EXPECT_EQ(d.at("name"), row->name);
+  EXPECT_EQ(d.at("status"), to_string(row->status));
+  EXPECT_EQ(d.at("priority"), std::to_string(row->base_priority));
+  EXPECT_EQ(d.at("uid"), "ub");
+  EXPECT_EQ(d.at("scope"), row->scope);
+  EXPECT_EQ(d.at("owner"), "doc1");
+  EXPECT_EQ(d.at("steps"), std::to_string(row->steps));
+  EXPECT_EQ(d.at("parent_pid"), std::to_string(row->parent_pid));
+  EXPECT_EQ(d.at("locks_held"), std::to_string(row->locks_held.size()));
+  EXPECT_EQ(d.at("effective_priority"), std::to_string(row->effective_priority));
+  EXPECT_EQ(d.at("priority_floor"), std::to_string(row->floor));
+}
