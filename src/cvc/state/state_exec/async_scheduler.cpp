@@ -1674,10 +1674,16 @@ void async_scheduler::publish_pending() {
     if (!r.keys.empty())
       r.keys.clear();
     if (r.on) {
-      std::unordered_map<std::string, std::size_t> old;
-      {
+      try {
+        std::unordered_map<std::string, std::size_t> old; // MSVC's empty map allocates
+        {
+          std::lock_guard<std::mutex> lock(pub_mu_);
+          old.swap(pub_pending_); // freed outside the lock
+        }
+      } catch (...) {
+        // No memory for it (it must not throw out of publish_info; R2a N-3): freed under the lock.
         std::lock_guard<std::mutex> lock(pub_mu_);
-        old.swap(pub_pending_); // freed outside the lock
+        pub_pending_.clear();
       }
       r.on = false;
     }
