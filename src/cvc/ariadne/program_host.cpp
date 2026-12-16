@@ -208,23 +208,32 @@ ProgramHost::confine(const cvc::state_exec::environment_ptr &env,
     });
   // A pid its own scheduler does not have answers #f, as an unknown pid does (S3d, S3-Q11): the
   // core verb would post it to whatever group the directory has it in for the owner, which every
-  // action group shares.
-  for (const char *verb : {"kill", "pause", "resume"})
-    if (se::native_fn fn = core_fn(verb))
+  // action group shares. The priority verbs alike, in the forms that name a pid: since S2c the
+  // core set-priority posts across groups and get-priority reads another group's published row
+  // (R2b SF-1); get-priority's unknown pid is nil.
+  struct pid_verb {
+    const char *name;
+    std::size_t arity; // the form that names a pid, first
+    bool nil;          // an unknown pid gives nil rather than #f
+  };
+  for (const pid_verb v :
+       {pid_verb{"kill", 1, false}, pid_verb{"pause", 1, false}, pid_verb{"resume", 1, false},
+        pid_verb{"set-priority", 2, false}, pid_verb{"get-priority", 1, true}})
+    if (se::native_fn fn = core_fn(v.name))
       se::builtins::register_fn(
-          env, verb,
-          [fn, c, mine, not_mine, verb, foreign = hooks_.foreign_pid](se::call_args args) {
+          env, v.name,
+          [fn, c, mine, not_mine, v, foreign = hooks_.foreign_pid](se::call_args args) {
             const std::int64_t *n =
-                args.size() == 1 ? std::get_if<std::int64_t>(&args[0].v) : nullptr;
+                args.size() == v.arity ? std::get_if<std::int64_t>(&args[0].v) : nullptr;
             if (n && c->sched) {
               const std::optional<se::process_info> p =
                   c->sched->get_process_info(static_cast<int>(*n));
               if (!p && foreign && foreign(*n))
-                throw not_mine(verb, *n);
+                throw not_mine(v.name, *n);
               if (!p)
-                return se::value_t(false);
+                return v.nil ? se::value_t() : se::value_t(false);
               if (!mine(*p))
-                throw not_mine(verb, *n);
+                throw not_mine(v.name, *n);
             }
             return fn(args);
           });

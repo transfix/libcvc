@@ -123,9 +123,10 @@ public:
     // shell keeps current, does, so its has? follows a grant at once (ARIADNE_SHELL_SH17.md 4.3).
     bool has_knows_denied = false;
     // Whether a pid its scheduler does not have is still another's process, which a sandboxed
-    // program's kill, pause and resume refuse as not its own (as one its scheduler has is). Empty:
-    // such a pid is unknown (#f). ari-sandbox's: a pid outside its range, a process of the shell's
-    // or of another application's (ARIADNE_SHELL_SH17.md 4.4).
+    // program's kill, pause, resume, set-priority and get-priority refuse as not its own (as one
+    // its scheduler has is). Empty: such a pid is unknown (#f, or nil for get-priority).
+    // ari-sandbox's: a pid outside its range, a process of the shell's or of another
+    // application's (ARIADNE_SHELL_SH17.md 4.4).
     std::function<bool(std::int64_t pid)> foreign_pid;
   };
 

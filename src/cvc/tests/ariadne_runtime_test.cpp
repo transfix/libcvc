@@ -20595,3 +20595,61 @@ TEST(SpawnContext, IS10_TeardownWithChildrenInFourSpawnGroups) {
         << "pid " << pid << " is still in the directory";
   clear_action_intrinsics(app);
 }
+
+// --- S2c (F2) ---
+
+// R2b SF-1, PA-1's (S3d.2, S3-Q11) for the priority verbs: since S2c the core set-priority posts
+// a change of a pid in another group to that group (set_priority_as) and get-priority reads its
+// published row. A sandboxed program's (set-priority pid p) answers #f and its (get-priority pid)
+// nil for a pid its own scheduler does not have, though the Runtime's owner, which every group of
+// the document shares, has that pid in an action group; the target keeps its priority. Before,
+// the change was posted and applied there, and the row read.
+TEST(AriadneIsolatedDocs, F2_ASandboxCannotSetOrGetPriorityAcrossGroups) {
+  namespace se = cvc::state_exec;
+  if (!have_yaml())
+    GTEST_SKIP() << "libcvc built without yaml-cpp";
+  cvc::app app;
+  parallel_actions(app, 0, "2");
+  S3dShell shell(app, "docs.paf2", "paf2");
+  Runtime &rt = shell.rt();
+  ASSERT_NE(rt.isolated_group(), nullptr) << rt.isolation_reason();
+  ASSERT_EQ(rt.action_groups().size(), 2u);
+  ASSERT_TRUE(shell.opened());
+  std::string target_how = "pending";
+  rt.run_program("(begin (state-set \"tpid\" (self-pid)) (msg-recv \"paf2.never\"))",
+                 [&](const std::string &h) { target_how = h; });
+  ASSERT_TRUE(pump_until(rt, [&] { return !peek(app, "docs.paf2.tpid").empty(); }));
+  const std::string tpid = peek(app, "docs.paf2.tpid");
+  const int pid = std::stoi(tpid);
+  const int at = action_group_of(rt, pid);
+  ASSERT_GE(at, 0) << "the document's action did not run in an action group";
+  se::async_scheduler &target = rt.action_groups()[static_cast<std::size_t>(at)]->sched();
+  const std::optional<se::process_info> before = target.get_process_info(pid);
+  ASSERT_TRUE(before.has_value());
+  ASSERT_NE(before->priority, 19);
+  // Its group published its row: a read across groups would find it.
+  for (int f = 0; f < 2; ++f) {
+    rt.render();
+    rt.drain();
+  }
+  std::string how = "pending";
+  ASSERT_TRUE(rt.run_program_in_mount(
+      "sbx",
+      "(begin (state-set \"set\" (if (set-priority " + tpid +
+          " 19) \"set\" \"refused\")) (state-set \"get\" (if (is-null (get-priority " + tpid +
+          ")) \"nil\" \"read\")))",
+      [&](const std::string &h) { how = h; }));
+  ASSERT_TRUE(pump_until(rt, [&] { return how != "pending"; }));
+  EXPECT_EQ(how, "");
+  EXPECT_EQ(peek(app, "docs.paf2.includes.sbx.set"), "refused");
+  EXPECT_EQ(peek(app, "docs.paf2.includes.sbx.get"), "nil");
+  for (int f = 0; f < 3; ++f) {
+    rt.render();
+    rt.drain();
+  }
+  const std::optional<se::process_info> info = target.get_process_info(pid);
+  ASSERT_TRUE(info.has_value()) << "the target is gone";
+  EXPECT_EQ(info->priority, before->priority) << "the sandbox changed the target's priority";
+  EXPECT_EQ(info->status, se::process_status::waiting);
+  EXPECT_EQ(target_how, "pending");
+}
