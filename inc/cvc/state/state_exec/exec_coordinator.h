@@ -184,6 +184,10 @@ public:
   /// (service_jobs). Call set_node_id first, and before start(). Exclusive with attach_scheduler,
   /// and attached once: std::logic_error otherwise. Test-only for now (S2c; D5): the CLI keeps
   /// attach_scheduler. `app` must outlive the coordinator, or detach_pool.
+  /// Every job runs under the owner "coordinator:<node_id>", whatever execute_options::owner the
+  /// submitter gave (the sync path keeps it). max_processes counts the jobs live in the groups,
+  /// with the own-group jobs queued or being started; a job that ended and was not reaped yet
+  /// counts no longer (the sync path counts it until its reap).
   void attach_pool(cvc::app &app, int groups = 0);
   /// The attaching thread, outside a pump of the job groups: service them once
   /// (spawn_set::service), reap the jobs that ended (under each group's token), and destroy own
