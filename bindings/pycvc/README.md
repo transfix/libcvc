@@ -611,7 +611,10 @@ pool.close()
   their spawned and forked children keep (a plain `Exec`'s programs have owner `""`;
   `process_info.owner` shows it). A program controls only its own owner's processes across groups:
   a `(kill pid)`, `(pause pid)` or `(resume pid)` of another pooled `Exec`'s process gives `#f` and
-  leaves it running, as an unknown pid does (`docs/STATE_EXEC_THREADED.md` 4.5, the owner rule).
+  leaves it running, as an unknown pid does (`docs/STATE_EXEC_THREADED.md` 4.5, the owner rule), and
+  so does a `(set-priority pid p)` (`(get-priority pid)` gives `nil`). Its `(ps)` lists its own
+  group's processes, then its owner's in other groups (its children in the spawn groups) as each
+  group last published them.
   `(lock-query)` in a pooled program shows the pids of its own `Exec`'s holds.
 - **Channels.** Each pooled `Exec`'s group is the home of the channels under its chroot, so a
   program's own channels stay in its group. A key outside it (`"/jobs"`) is app-global: its home is
@@ -622,7 +625,8 @@ pool.close()
   `(msg-recv "inbox")` waits on is `"/<prefix>.1.channels.inbox"` (a relative channel resolves under
   the chroot's `channels`). A post to group 0 from outside the
   batch is found at the batch wait's end (at most 50 ms). `msg-pending` on a key another group is
-  the home of gives 0 (the queue is at the home).
+  the home of gives the count that group published at the end of its last pump (the queue is at
+  the home).
 - **One thread for `run_all` and an `AriApp` on one app.** Both drive the app's exec scheduler
   (group 0): an Ariadne frame pumps it, and its runtime submits programs to it and kills them
   between frames without taking its pump owner, while `run_all` drains it before each round. On

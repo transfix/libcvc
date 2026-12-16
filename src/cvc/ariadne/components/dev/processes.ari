@@ -25,9 +25,10 @@
 # (inspect) elapsed_time over the change in (time-now), "" until a second poll has sampled it
 # (ROWS.sample, "pid=seconds;...", and ROWS.sample_at hold the last poll's). Like top's, the shares
 # of processes in different execution groups, which run at once, can add up past 100%.
-# ROWS.sort is the table's sort (its bind:): "" in pid order, as (ps) gives them (the default),
-# "steps" ascending by a column's key, "-steps" descending. A click on a column's header writes it
-# and polls again at the next step. The keys: app, pid, name, status, cpu, steps (by the count),
+# ROWS.sort is the table's sort (its bind:): "" in (ps)'s order (the default): the processes of the
+# group it runs in by pid, then, since threaded execution's S2c, its owner's in its other groups by
+# pid; "steps" ascending by a column's key, "-steps" descending. A click on a column's header writes
+# it and polls again at the next step. The keys: app, pid, name, status, cpu, steps (by the count),
 # waits and memory (by its bytes). The rows are sorted before the cap, so "-memory" writes the
 # ROWS.max biggest; a sort by cpu, waits or memory inspects every process, not only the rows
 # written.
@@ -54,7 +55,9 @@
 # It lists its Runtime's processes: the document's own and every mount's (since threaded
 # execution's S2b a program with an owner sees only its owner's, so other documents' in execution
 # group 0 are not listed). An isolated document (ariadne.exec.isolate_documents) sees its own
-# group's.
+# group's and, since S2c, its processes in its other groups (its action and spawn groups) as each
+# group last published them: one started since that group's last pump is not listed yet, and their
+# cpu and memory are as of that pump.
 
 functions: |
   ; A number at KEY, or DEFAULT when it is unset or empty.
