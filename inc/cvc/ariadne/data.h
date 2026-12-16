@@ -86,7 +86,7 @@ struct DataSpec {
   // dataset, for one its owner remakes in place (a generated_world node's: DataStore::put);
   // without one the params name it. Either way `base` is part of it too (the generator resolves
   // the params' relative paths there), so the same params share one dataset only from one
-  // directory.
+  // directory, however its path is spelled.
   std::string generate;
   std::string params;
   // `uri: { arg: <name> }` (docs/roadmap/ARIADNE_SHELL.md 4.1): the uri is the document's argument
@@ -114,6 +114,10 @@ struct DataSpec {
   // fetched file's does. A reload reads it again (a file on disk that changed size since it was
   // picked fails, as http-upload's does).
   std::shared_ptr<FileSource> file;
+  // ACV-5 coverage (doc_coverage.h): the data: entry's element, which the store counts as realized
+  // when its load ends, ready or failed; 0 (coverage off, or not from a document) counts nothing.
+  // Not part of the request.
+  std::uint32_t origin = 0;
 };
 
 // A file's bytes, as a store node holds them.
@@ -140,14 +144,18 @@ using DataDecoder = std::function<void(DataDecode &)>;
 
 // Register (or replace) `app`'s decoder named `as` (an empty decoder removes it). Every app
 // starts with the built-ins: files, bytes, text, json, mesh, heightfield, volume, city_bundle,
-// point_classes (a .vgr's classes, cvc/volume/point_classes.h, at `classes`),
+// point_classes (a .vgr's classes, cvc/volume/point_classes.h, at `classes`), nav_runs (a
+// cvc::nav::run_collection from a cvc.nav.runs/1 index and the files it names, at `runs`),
 // volume_grid_session (a volume grid session's JSON, cvc/volume/volume_grid.h, at `session`),
 // contours (a cvc::contour_stack, cvc/geometry/contours.h, at `contours`: .ser, .contour, .cvcc and
 // the other formats the app reads; a .ser's section files come from its archive or the page's
 // preload), molecule (a cvc::mol::molecule, cvc/mol/molecule.h, at `molecule`: .pdb, .ent, .pqr
 // and .xyzr, and any other format the app's molecule handlers read), f2d (F2Dock's input, a
-// cvc::mol::f2d_molecule, cvc/mol/f2d_io.h, at `f2d`: .f2d) and f2d_points (TexMol's points file, a
-// cvc::mol::f2d_points, at `points`; named by as: alone, since .xyz is other software's too).
+// cvc::mol::f2d_molecule, cvc/mol/f2d_io.h, at `f2d`: .f2d), f2d_points (TexMol's points file, a
+// cvc::mol::f2d_points, at `points`; named by as: alone, since .xyz is other software's too),
+// dock_results (a docking run's poses, a cvc::mol::dock_results, cvc/mol/dock_io.h, at `poses`:
+// .out, and a <name>_out.txt by as: alone) and dock_input (a run's parameters and the files it
+// names, a cvc::mol::dock_input, at `input`: .inp).
 // Thread-safe; a decoder runs on a load's worker thread and throws std::exception to fail the
 // load. Another app's documents don't see it.
 void register_data_decoder(cvc::app &app, const std::string &as, DataDecoder decoder);
@@ -208,9 +216,11 @@ using DataEncoder = std::function<std::string(const DataEncode &)>;
 // extension: .off, .ply, .raw, ...), point_classes (cvc::point_classes as .vgr),
 // volume_grid_session (its JSON), contours (a cvc::contour_stack in a one-file format: .cvcc,
 // .contour or .pcd), molecule (a cvc::mol::molecule as .pdb, .ent, .pqr or .xyzr, by the file's
-// extension), f2d (a cvc::mol::f2d_molecule as .f2d) and f2d_points (a cvc::mol::f2d_points as
-// TexMol's points file). Each takes the payload as a std::shared_ptr<const T>, a std::shared_ptr<T>
-// or a T. Thread-safe and per app, as the decoders are.
+// extension), f2d (a cvc::mol::f2d_molecule as .f2d), f2d_points (a cvc::mol::f2d_points as
+// TexMol's points file), dock_results (a cvc::mol::dock_results as F2Dock's pose table) and
+// dock_input (a cvc::mol::dock_input as F2Dock's .inp). Each takes the payload as a
+// std::shared_ptr<const T>, a std::shared_ptr<T> or a T. Thread-safe and per app, as the decoders
+// are.
 void register_data_encoder(cvc::app &app, const std::string &as, DataEncoder encoder);
 bool has_data_encoder(cvc::app &app, const std::string &as);
 std::vector<std::string> data_encoders(cvc::app &app);
@@ -254,7 +264,8 @@ DataSaved data_save_files(cvc::app &app, const std::string &path, const std::str
                           const DataSaveOptions &options = {});
 
 // The store key of a request: a slug of its source and a hash of the request (uri, path, as; a
-// made one's generator, params or uri, as and base) and of its sandbox, when it has one.
+// made one's generator, params or uri, as and base) and of its sandbox and process, when it has
+// them.
 std::string data_key(const DataSpec &spec);
 
 // The local cache of downloaded archives, by hash: CVC_DATA_CACHE, else the user's cache directory

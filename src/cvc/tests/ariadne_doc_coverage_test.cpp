@@ -240,12 +240,21 @@ TEST(AriadneDocCoverage, TwoInstancesOneOrigin) {
   ASSERT_EQ(b.children.size(), 1u);
   EXPECT_EQ(a.children[0].label, "a");
   EXPECT_EQ(b.children[0].label, "b");
+  // ACV-5 each instance's root carries its own include: site, which stands for the unit's root
+  // (realizing the site realizes it); what is inside the unit carries the template's origin.
   ASSERT_NE(a.origin, 0u);
-  EXPECT_EQ(a.origin, b.origin);
+  ASSERT_NE(b.origin, 0u);
+  EXPECT_NE(a.origin, b.origin);
+  EXPECT_EQ(cov.doc.element(a.origin).kind, doc_element_kind::include);
+  EXPECT_EQ(cov.doc.element(a.origin).line, 10u);
+  EXPECT_EQ(cov.doc.element(b.origin).line, 12u);
+  const std::uint32_t unit_root = cov.doc.instance_of(a.origin);
+  ASSERT_NE(unit_root, 0u);
+  EXPECT_EQ(cov.doc.instance_of(b.origin), unit_root);
   ASSERT_NE(a.children[0].origin, 0u);
   EXPECT_EQ(a.children[0].origin, b.children[0].origin);
 
-  const doc_element root = cov.doc.element(a.origin);
+  const doc_element root = cov.doc.element(unit_root);
   EXPECT_EQ(root.kind, doc_element_kind::widget);
   EXPECT_EQ(root.line, 4u); // the unit's map starts at its first key, args:
   EXPECT_EQ(root.parsed, 2u);
@@ -256,6 +265,13 @@ TEST(AriadneDocCoverage, TwoInstancesOneOrigin) {
   // The include sites are elements of their own, one each.
   EXPECT_EQ(cov.doc.count(root.file, 10, 5, doc_element_kind::include), 1u);
   EXPECT_EQ(cov.doc.count(root.file, 12, 5, doc_element_kind::include), 1u);
+  // Realizing a site realizes the unit's root, once for each site realized.
+  cov.doc.realized(a.origin);
+  EXPECT_EQ(cov.doc.realized_count(a.origin), 1u);
+  EXPECT_EQ(cov.doc.realized_count(b.origin), 0u);
+  EXPECT_EQ(cov.doc.realized_count(unit_root), 1u);
+  cov.doc.realized(b.origin);
+  EXPECT_EQ(cov.doc.realized_count(unit_root), 2u);
 
   const std::vector<se::coverage_registry::origin_id> oa =
       cov.dsl.origins_of_text("(state-set \"a\" 1)");
@@ -480,4 +496,275 @@ TEST(AriadneDocCoverage, WalkerAndLoaderAgreeOnEveryDocument) {
             << " loaded), " << elements << " elements listed, " << recorded
             << " recorded by loads (" << outside << " outside), in "
             << std::chrono::duration<double>(t1 - t0).count() << " s\n";
+}
+
+// -- ACV-5: the runtime layer, its shard and the report ---------------------------------------
+
+namespace {
+// The record of `kind` in layer `layer` of `f` at (line, column), or null.
+const se::coverage_record *record_at(const se::coverage_file &f, const std::string &layer,
+                                     std::uint32_t line, std::uint32_t column,
+                                     const std::string &kind) {
+  const auto it = f.layers.find(layer);
+  if (it == f.layers.end())
+    return nullptr;
+  for (const se::coverage_record &r : it->second)
+    if (r.key.line == line && r.key.column == column && r.key.kind == kind)
+      return &r;
+  return nullptr;
+}
+std::uint64_t counter_of(const se::coverage_record *r, const std::string &name) {
+  if (!r)
+    return 0;
+  const auto it = r->counts.find(name);
+  return it == r->counts.end() ? 0 : it->second;
+}
+} // namespace
+
+// A shard reads back as it was written; shards add up to their sum whichever comes first; one
+// process's shards never overwrite each other.
+TEST(AriadneDocCoverage, ShardsRoundTripAndAddUpInEitherOrder) {
+  se::coverage_file a;
+  a.host = "ari";
+  a.pid = 7;
+  a.version = "1.2.3";
+  a.unmapped = 1;
+  a.anonymous = 2;
+  a.layers["parse"].push_back({{"x.ari", 3, 5, "widget", false}, {{"parsed", 1}}});
+  a.layers["runtime"].push_back({{"x.ari", 3, 5, "widget", false}, {{"realized", 4}}});
+  a.layers["runtime"].push_back(
+      {{"x.ari", 4, 19, "predicate", false}, {{"true", 2}, {"false", 1}}});
+  se::coverage_file b = a;
+  b.host = "ari-sandbox";
+  b.pid = 8;
+  b.layers["runtime"].push_back({{"x.ari", 9, 7, "program", true}, {{"runs", 1}, {"raised", 1}}});
+  std::string error;
+  se::coverage_file back;
+  ASSERT_TRUE(se::from_json(se::to_json(b), back, &error)) << error;
+  EXPECT_EQ(se::to_json(back), se::to_json(b));
+
+  se::coverage_sum ab, ba;
+  ab.add(a);
+  ab.add(b);
+  ba.add(b);
+  ba.add(a);
+  EXPECT_EQ(ab, ba);
+  EXPECT_EQ(ab.shards(), 2u);
+  EXPECT_EQ(ab.unmapped(), 2u);
+  EXPECT_EQ(ab.anonymous(), 4u);
+  EXPECT_EQ(ab.count("runtime", {"x.ari", 3, 5, "widget", false}, "realized"), 8u);
+  EXPECT_EQ(ab.count("runtime", {"x.ari", 4, 19, "predicate", false}, "false"), 2u);
+  EXPECT_EQ(ab.count("runtime", {"x.ari", 9, 7, "program", true}, "raised"), 1u);
+  EXPECT_FALSE(ab.has_layer("dsl"));
+
+  TempPath dir("acv5_shards");
+  const std::string first = se::write_shard(dir.string(), a, &error);
+  ASSERT_FALSE(first.empty()) << error;
+  const std::string second = se::write_shard(dir.string(), a, &error);
+  ASSERT_FALSE(second.empty()) << error;
+  EXPECT_NE(first, second);
+  EXPECT_NE(fs::path(first).filename().string().find("ari-7-"), std::string::npos) << first;
+  std::vector<std::string> errors;
+  EXPECT_EQ(se::read_shards(dir.string(), &errors).size(), 2u) << joined(errors);
+}
+
+// CVC_ARI_COVERAGE is read once per app: an app made while it is unset never counts; one made
+// while it is set counts, and writes its shard into the directory as it goes.
+TEST(AriadneDocCoverage, TheEnvironmentTurnsItOnPerApp) {
+  TempPath dir("acv5_env");
+  set_coverage_env(std::string());
+  cvc::app off;
+  EXPECT_EQ(enable_exec_coverage_from_env(off), nullptr);
+  EXPECT_EQ(exec_coverage(off), nullptr);
+  const std::string abs = set_coverage_env(dir.string());
+  EXPECT_TRUE(fs::path(abs).is_absolute()) << abs;
+  {
+    cvc::app on;
+    coverage_tables *t = enable_exec_coverage_from_env(on, "acv5-test");
+    ASSERT_NE(t, nullptr);
+    EXPECT_EQ(t->shard_dir, abs);
+    EXPECT_EQ(enable_exec_coverage_from_env(on), t);
+    t->doc.program_started("(nothing)"); // anonymous: no origin was recorded for it
+    EXPECT_EQ(enable_exec_coverage_from_env(off), nullptr) << "read once: off stays off";
+  }
+  set_coverage_env(std::string());
+  std::vector<std::string> errors;
+  const std::vector<se::coverage_file> shards = se::read_shards(dir.string(), &errors);
+  ASSERT_EQ(shards.size(), 1u) << joined(errors);
+  EXPECT_EQ(shards[0].host, "acv5-test");
+  EXPECT_EQ(shards[0].pid, se::current_pid());
+  EXPECT_EQ(shards[0].anonymous, 1u);
+}
+
+// What the runtime reports, by where it is written: a widget realized, its predicate's arms, how
+// each program ended (found after its scope's functions too), and what has no origin.
+TEST(AriadneDocCoverage, RuntimeCountsByWhereTheyAreWritten) {
+  SKIP_WITHOUT_YAML();
+  TempPath dir("acv5_runtime");
+  fs::create_directories(dir);
+  const fs::path doc = dir / "runtime.ari";
+  write_text(doc, "meta: { min_libcvc: \"0.0.0\" }\n"
+                  "functions: |\n"
+                  "  (defun twice (x) (* 2 x))\n"
+                  "init: (state-set \"a\" (twice 1))\n"
+                  "root:\n"
+                  "  - text: Shown\n"
+                  "    visible_when: (= (state-get \"a\") 2)\n"
+                  "  - button: Go\n"
+                  "    on: (state-set \"go\" 1)\n");
+  cvc::app app;
+  coverage_tables &cov = enable_exec_coverage(app);
+  const LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  ASSERT_EQ(r.root.children.size(), 2u);
+  const Widget &text = r.root.children[0];
+  ASSERT_NE(text.origin, 0u);
+  cov.doc.realized(text.origin);
+  cov.doc.realized(text.origin);
+  cov.doc.predicate(text.origin, doc_predicate::visible_when, true);
+  cov.doc.predicate(text.origin, doc_predicate::visible_when, false);
+  cov.doc.predicate(text.origin, doc_predicate::visible_when, true);
+  cov.doc.predicate(text.origin, doc_predicate::enabled_when, true); // it has none: anonymous
+  cov.doc.program_started("(state-set \"go\" 1)");
+  cov.doc.program_parked("(state-set \"go\" 1)");
+  cov.doc.program_ended("(state-set \"go\" 1)", program_end::killed);
+  // init: runs after its scope's functions (FunctionScope::prelude): found all the same.
+  const std::string with_prelude = "(defun twice (x) (* 2 x))\n(state-set \"a\" (twice 1))";
+  cov.doc.program_started(with_prelude);
+  cov.doc.program_ended(with_prelude, program_end::ok);
+  cov.doc.program_started("(state-set \"elsewhere\" 1)"); // written nowhere: anonymous
+
+  const se::coverage_file f = cov.shard();
+  EXPECT_EQ(f.anonymous, 2u);
+  EXPECT_EQ(counter_of(record_at(f, "runtime", 6, 5, "widget"), "realized"), 2u);
+  EXPECT_EQ(counter_of(record_at(f, "parse", 6, 5, "widget"), "parsed"), 1u);
+  EXPECT_EQ(record_at(f, "runtime", 8, 5, "widget"), nullptr) << "never realized: no record";
+  const se::coverage_record *pred = record_at(f, "runtime", 7, 19, "predicate");
+  EXPECT_EQ(counter_of(pred, "true"), 2u);
+  EXPECT_EQ(counter_of(pred, "false"), 1u);
+  const se::coverage_record *on = record_at(f, "runtime", 9, 9, "program");
+  EXPECT_EQ(counter_of(on, "runs"), 1u);
+  EXPECT_EQ(counter_of(on, "parked"), 1u);
+  EXPECT_EQ(counter_of(on, "killed"), 1u);
+  EXPECT_EQ(counter_of(on, "ok"), 0u);
+  const se::coverage_record *init = record_at(f, "runtime", 4, 7, "program");
+  EXPECT_EQ(counter_of(init, "runs"), 1u);
+  EXPECT_EQ(counter_of(init, "ok"), 1u);
+  // A key of a settings block is an element, read once loaded (ACV-D6).
+  EXPECT_EQ(counter_of(record_at(f, "parse", 1, 9, "config"), "parsed"), 1u);
+  // The sandbox hand-off: where a program is written, sent and recorded again in another table.
+  const std::string where = cov.doc.origins_text("(state-set \"go\" 1)");
+  EXPECT_NE(where.find("runtime.ari\t9\t9\t"), std::string::npos) << where;
+  coverage_tables child;
+  child.doc.add_origins_text("(state-set \"go\" 1)", where);
+  child.doc.program_started("(state-set \"go\" 1)");
+  EXPECT_EQ(counter_of(record_at(child.shard(), "runtime", 9, 9, "program"), "runs"), 1u);
+  EXPECT_EQ(child.doc.anonymous(), 0u);
+}
+
+// The report: a file no run loaded is in at 0 %; the lines a DSL form starts on are not measured
+// until a shard has the DSL layer; realized elements and predicate arms come from the runtime
+// layer.
+TEST(AriadneDocCoverage, ReportOverACodeBase) {
+  SKIP_WITHOUT_YAML();
+  TempPath dir("acv5_report");
+  fs::create_directories(dir);
+  write_text(dir / "loaded.ari", "meta: { min_libcvc: \"0.0.0\" }\n"
+                                 "root:\n"
+                                 "  - text: Shown\n"
+                                 "    visible_when: (= (state-get \"a\") 2)\n"
+                                 "  - button: Go\n"
+                                 "    on: (state-set \"go\" 1)\n");
+  write_text(dir / "never.ari", "meta: { min_libcvc: \"0.0.0\" }\nroot:\n  - text: Never\n");
+  code_base cb;
+  ASSERT_TRUE(parse_code_base("gate docs *.ari\n", cb));
+  se::coverage_sum sum;
+  {
+    cvc::app app;
+    coverage_tables &cov = enable_exec_coverage(app);
+    const LoadResult r = load_file(app, (dir / "loaded.ari").string());
+    ASSERT_TRUE(r.ok) << r.error;
+    cov.doc.realized(r.root.children[0].origin);
+    cov.doc.predicate(r.root.children[0].origin, doc_predicate::visible_when, false);
+    cov.doc.program_started("(state-set \"go\" 1)");
+    cov.doc.program_ended("(state-set \"go\" 1)", program_end::raised);
+    sum.add(cov.shard());
+  }
+  cvc::app app;
+  report_options o;
+  o.root = dir.string();
+  o.test_name = "t";
+  coverage_report_result rep = coverage_report(app, cb, sum, o);
+  ASSERT_EQ(rep.files.size(), 2u) << rep.summary;
+  const file_figures &loaded = rep.files[0], &never = rep.files[1];
+  EXPECT_EQ(loaded.file, "loaded.ari");
+  EXPECT_EQ(never.file, "never.ari");
+  EXPECT_TRUE(loaded.gated);
+  EXPECT_EQ(loaded.realizable, 2u);
+  EXPECT_EQ(loaded.realized, 1u);
+  EXPECT_EQ(loaded.branches, 2u);
+  EXPECT_EQ(loaded.branches_hit, 1u);
+  EXPECT_EQ(loaded.programs, 1u);
+  EXPECT_EQ(loaded.programs_run, 1u);
+  EXPECT_EQ(loaded.raised, 1u);
+  EXPECT_EQ(loaded.dsl_lines, 2u); // the predicate's and the handler's
+  EXPECT_FALSE(loaded.dsl_measured);
+  // Lines 1, 2 (blocks: read), 3 (realized), 5 (not realized); 4 and 6 are DSL: not measured.
+  EXPECT_EQ(loaded.lines, 4u);
+  EXPECT_EQ(loaded.lines_hit, 3u);
+  EXPECT_EQ(never.parsed, 0u);
+  EXPECT_EQ(never.lines_hit, 0u);
+  EXPECT_GT(never.lines, 0u);
+  EXPECT_NE(rep.lcov.find("SF:loaded.ari\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("DA:3,1\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("DA:5,0\n"), std::string::npos) << rep.lcov;
+  EXPECT_EQ(rep.lcov.find("\nDA:4,"), std::string::npos) << "a DSL line, not measured";
+  EXPECT_NE(rep.lcov.find("BRDA:4,0,0,0\nBRDA:4,0,1,1\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("FN:6,root[1].on\nFNDA:1,root[1].on\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.summary.find("Gated document %: 42.9 %"), std::string::npos) << rep.summary;
+
+  // With the DSL layer measured, its lines are measured too.
+  se::coverage_file dsl;
+  dsl.layers["dsl"].push_back(
+      {{(dir / "loaded.ari").generic_string(), 6, 9, "form", false}, {{"evaluated", 1}}});
+  sum.add(dsl);
+  rep = coverage_report(app, cb, sum, o);
+  ASSERT_EQ(rep.files.size(), 2u);
+  EXPECT_TRUE(rep.files[0].dsl_measured);
+  EXPECT_EQ(rep.files[0].lines, 6u);
+  EXPECT_EQ(rep.files[0].lines_hit, 4u);
+  EXPECT_NE(rep.lcov.find("DA:6,1\n"), std::string::npos) << rep.lcov;
+}
+
+// The loader records weakly canonical paths, so a root named another way (through a link, or by
+// a Windows short name such as a CI runner's C:/Users/RUNNER~1) still holds the files it loaded.
+TEST(AriadneDocCoverage, ReportRootNamedThroughALink) {
+  SKIP_WITHOUT_YAML();
+  TempPath dir("acv5_report_link");
+  fs::create_directories(dir / "real");
+  write_text(dir / "real" / "doc.ari", "root:\n  - text: Shown\n");
+  code_base cb;
+  ASSERT_TRUE(parse_code_base("report docs *.ari\n", cb));
+  std::error_code ec;
+  fs::create_directory_symlink(dir / "real", dir / "link", ec);
+  if (ec)
+    GTEST_SKIP() << "no directory links here: " << ec.message();
+  se::coverage_sum sum;
+  {
+    cvc::app app;
+    coverage_tables &cov = enable_exec_coverage(app);
+    const LoadResult r = load_file(app, (dir / "link" / "doc.ari").string());
+    ASSERT_TRUE(r.ok) << r.error;
+    cov.doc.realized(r.root.children[0].origin);
+    sum.add(cov.shard());
+  }
+  cvc::app app;
+  report_options o;
+  o.root = (dir / "link").string();
+  const coverage_report_result rep = coverage_report(app, cb, sum, o);
+  ASSERT_EQ(rep.files.size(), 1u) << rep.summary;
+  EXPECT_EQ(rep.files[0].file, "doc.ari");
+  EXPECT_EQ(rep.files[0].realized, 1u) << rep.summary;
+  for (const std::string &w : rep.warnings)
+    EXPECT_EQ(w.find("outside"), std::string::npos) << w;
 }

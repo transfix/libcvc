@@ -95,28 +95,6 @@ const value_t &as_function(const value_t &v, const char *name, const char *which
   throw std::runtime_error(std::string(name) + ": " + which + " argument must be a function");
 }
 
-// The order collections.sort sorts by: numbers by value, strings by bytes; anything else is
-// unordered (a merge sort keeps such elements stable, whatever the comparison says).
-bool sort_less(const value_t &a, const value_t &b) {
-  if (auto *ai = std::get_if<int64_t>(&a.v)) {
-    if (auto *bi = std::get_if<int64_t>(&b.v))
-      return *ai < *bi;
-    if (auto *bd = std::get_if<double>(&b.v))
-      return static_cast<double>(*ai) < *bd;
-  }
-  if (auto *ad = std::get_if<double>(&a.v)) {
-    if (auto *bi = std::get_if<int64_t>(&b.v))
-      return *ad < static_cast<double>(*bi);
-    if (auto *bd = std::get_if<double>(&b.v))
-      return *ad < *bd;
-  }
-  if (auto *as = std::get_if<std::string>(&a.v)) {
-    if (auto *bs = std::get_if<std::string>(&b.v))
-      return *as < *bs;
-  }
-  return false;
-}
-
 // Strings in natural order: a run of digits compares with a run of digits as the number it is
 // ("1.9" < "1.10", "build2" < "build10"), anything else byte by byte. Strings equal so (only
 // their leading zeros differ) compare by their bytes. <0, 0 or >0, as compare does.
@@ -153,9 +131,9 @@ int natural_compare(std::string_view a, std::string_view b) {
   return a.compare(b);
 }
 
-// collections.sort-by's order on keys: nil (a missing key) first, then numbers by value, then
-// strings in natural order, then anything else, unordered among itself (the sort keeps such keys
-// in the order they came, as it does equal ones).
+// collections.sort-by's order on keys: nil (a missing key) first, then numbers by value (NaN
+// after every other number), then strings in natural order, then anything else, unordered among
+// itself (the sort keeps such keys in the order they came, as it does equal ones).
 int sort_by_rank(const value_t &v) {
   if (v.is_nil())
     return 0;
@@ -166,18 +144,41 @@ int sort_by_rank(const value_t &v) {
   return 3;
 }
 
+// Two numbers (sort_by_rank 1) in the order both sorts use: two ints exactly, an int and a float
+// by value, NaN after every other number, two NaNs equal. A plain x < y would make NaN equal to
+// every number, which is no order for a merge sort to keep.
+bool sort_number_less(const value_t &a, const value_t &b) {
+  const auto *ai = std::get_if<int64_t>(&a.v), *bi = std::get_if<int64_t>(&b.v);
+  if (ai && bi)
+    return *ai < *bi;
+  const double x = ai ? static_cast<double>(*ai) : std::get<double>(a.v);
+  const double y = bi ? static_cast<double>(*bi) : std::get<double>(b.v);
+  if (std::isnan(x) || std::isnan(y))
+    return !std::isnan(x); // a number before NaN; two NaNs equal
+  return x < y;
+}
+
+// The order collections.sort sorts by, a total one with sort-by's ranks: nil first, then numbers
+// by value (sort_number_less), then strings by bytes, then anything else, unordered among itself
+// (the stable sort keeps it in the order it came, as equal values).
+bool sort_less(const value_t &a, const value_t &b) {
+  const int ra = sort_by_rank(a), rb = sort_by_rank(b);
+  if (ra != rb)
+    return ra < rb;
+  if (ra == 1)
+    return sort_number_less(a, b);
+  if (ra == 2)
+    return std::get<std::string>(a.v) < std::get<std::string>(b.v);
+  return false;
+}
+
+// collections.sort-by's order on keys: sort_less's, but strings in natural order.
 bool sort_by_less(const value_t &a, const value_t &b) {
   const int ra = sort_by_rank(a), rb = sort_by_rank(b);
   if (ra != rb)
     return ra < rb;
-  if (ra == 1) {
-    const auto *ai = std::get_if<int64_t>(&a.v), *bi = std::get_if<int64_t>(&b.v);
-    if (ai && bi)
-      return *ai < *bi;
-    const double x = ai ? static_cast<double>(*ai) : std::get<double>(a.v);
-    const double y = bi ? static_cast<double>(*bi) : std::get<double>(b.v);
-    return x < y;
-  }
+  if (ra == 1)
+    return sort_number_less(a, b);
   if (ra == 2)
     return natural_compare(std::get<std::string>(a.v), std::get<std::string>(b.v)) < 0;
   return false;

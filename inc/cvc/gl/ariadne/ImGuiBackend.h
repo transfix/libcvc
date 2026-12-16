@@ -149,6 +149,14 @@ public:
   float available_width(float at_least) const override;
   void begin_max_width(float px) override;
   void end_max_width() override;
+  void begin_scroll(const char *id) override; // §3.0.2 a child window of room_below()'s height
+  void end_scroll() override;
+  // The room left below the cursor in the current window, in screen px, down to its content's
+  // bottom: measured on the window's own content rect, which holds in a grid's cell as anywhere (a
+  // cell's own room is not the window's), less the bottom padding of each grid row it sits in
+  // (left in, the window would scroll by that much). < 0 in a window that fits its content, which
+  // has no room of its own to share. A viewport's fill: and a group's scroll: take it.
+  static float room_below();
   bool item_dragged() override; // §4.6 widget on_drag: IsItemActive() && IsMouseDragging() on it
   bool item_drag_started() override; // §4.6 on_drag_start: ImGui::IsItemActivated() (gesture begin)
   bool item_drag_ended() override;   // §4.6 on_drag_end: ImGui::IsItemDeactivated() (gesture end)
@@ -396,6 +404,12 @@ private:
     float room = 0.0f;
     unsigned int fill_key = 0;
     std::vector<float> row_y;
+    // table mode, in a window that fits its content: whether each column comes after a stretch
+    // one (its left edge moves with the window's width), and the window's ideal right edge (an
+    // ImGui IdealMaxPos.x) as the current cell began, which such a cell leaves as it found it.
+    bool fits = false;
+    std::vector<bool> after_stretch;
+    float ideal_x = 0.0f;
   };
   std::vector<GridState> m_grids;
   // A table that fills its window (Layout::fill), kept across frames under its ImGui id: its px
@@ -564,6 +578,9 @@ private:
     float right = 0.0f;
   };
   std::vector<MaxWidthFrame> m_maxWidths;
+  // §3.0.2 groups with scroll: open, innermost last: whether each opened a child window (not in a
+  // window that fits its content).
+  std::vector<bool> m_scrolls;
   unsigned int m_groupHitId = 0;
   bool m_groupHit = false;
   // §5.30 the document's context areas open, innermost last (true: an item's, an ImGui group); the

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <boost/any.hpp>
 #include <chrono>
+#include <cmath>
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/loader.h>
@@ -146,6 +147,10 @@ void run() {
   check(val(app, model) == edited && cvc::gl::ariadne::find_transfer_function(app, model) &&
             !val(app, v->renderer()->stateName("transfer_function.color")).empty(),
         "the edited model carries over the switch, bound to the new renderer and lowered");
+  check(vn && vn->getOpacityPerVoxel() &&
+            std::fabs(vn->getScalarOpacityUnitDistance() - vn->getVolume()->XSpan()) < 1e-9,
+        "VTK applies the model's opacity per voxel, as volren and volslice do",
+        vn ? std::to_string(vn->getScalarOpacityUnitDistance()) : "");
   set(app, k + ".renderer", "volslice");
   d.tick();
   check(std::dynamic_pointer_cast<cvc::gl::VolSliceNode>(v->renderer()) != nullptr &&
@@ -217,6 +222,131 @@ void run() {
         "an app that has not registered cvcGL's extensions has no volume_render type");
 }
 
+// A ball: 1 at the centre falling to 0 at r = 0.9, 0 outside: most voxels are background.
+cvc::volume ball(cvc::app &app, int n) {
+  cvc::volume v(app, cvc::dimension(n, n, n), cvc::Float,
+                cvc::bounding_box(-1.0, -1.0, -1.0, 1.0, 1.0, 1.0));
+  for (int k = 0; k < n; ++k)
+    for (int j = 0; j < n; ++j)
+      for (int i = 0; i < n; ++i) {
+        const double x = -1.0 + 2.0 * i / (n - 1), y = -1.0 + 2.0 * j / (n - 1),
+                     z = -1.0 + 2.0 * k / (n - 1);
+        const double r = std::sqrt(x * x + y * y + z * z);
+        v(i, j, k, r >= 0.9 ? 0.0 : 1.0 - r / 0.9);
+      }
+  return v;
+}
+
+// The model's overlays and its fit computed now (no Runtime pumps the scheduler here), then a
+// frame to lower what they wrote.
+void settle(cvc::app &app, const std::string &model, realized_doc &d) {
+  for (int i = 0; i < 3; ++i) {
+    if (const auto b = cvc::gl::ariadne::find_transfer_function(app, model))
+      b->wait_overlays(30.0);
+    d.tick();
+  }
+}
+
+// One model, two graphics: the main view's volume_render owns it (seeds it, publishes its range and
+// histogram, fits its opacity), and a volume_grid whose transfer_function: follows it draws its
+// planes and its 3D volume through it, publishing nothing of its own.
+void shared() {
+  cvc::app app;
+  app.properties("system.log_verbosity", "0");
+  cvc::gl::ariadne::register_cvcgl_extensions(app);
+  cvc::state::instance(app)("vols.b").data(
+      boost::any(std::make_shared<const cvc::volume>(ball(app, 17))));
+  realized_doc d(app, "vr_shared", R"(meta:
+  name: one transfer function
+  min_libcvc: 4.0.0
+scene:
+  nodes:
+    - node: render
+      type: volume_render
+      source: { state: /vols.b }
+      renderer: vtk
+      transfer_function: { preset: default, fit_opacity: true }
+    - node: grid
+      type: volume_grid
+      source: { state: /vols.b }
+      transfer_function: { follow: render }
+)");
+  for (const std::string &w : d.warnings)
+    check(false, "the shared document realizes without warnings", w);
+  auto v = std::dynamic_pointer_cast<VolumeRenderNode>(d.sg.getGraphics("render"));
+  auto g = std::dynamic_pointer_cast<cvc::gl::VolumeGridNode>(d.sg.getGraphics("grid"));
+  if (!check(v && g, "the render node and the grid following it realize"))
+    return;
+  const std::string model = v->stateName("transfer_function");
+  const std::string own = g->stateName("transfer_function");
+  check(g->modelKey() == model, "the grid's model is the render node's", g->modelKey());
+  set(app, g->stateName("grid.display.render"), "vtk");
+  d.tick();
+  settle(app, model, d);
+
+  const auto owner = cvc::gl::ariadne::find_transfer_function(app, model);
+  check(owner && owner->publishes() && !cvc::gl::ariadne::find_transfer_function(app, own),
+        "the render node's binding is the model's; the grid's follower is no key's binding");
+  check(val(app, own).empty() && val(app, own + ".range").empty() &&
+            val(app, own + ".histogram").empty() && !val(app, model + ".histogram").empty(),
+        "nothing is seeded or published at the grid's own key; the histogram is the model's");
+
+  // The fit: the ball's background (r >= 0.9, most voxels at 0) is clear, a cubed ramp past it.
+  cvc::tf::model m;
+  const bool parsed = cvc::tf::from_string(val(app, model), m);
+  check(parsed && m.opacity_cubed && m.alpha.size() == 3 && m.alpha[1].a == 0.f &&
+            m.alpha[1].at > 0.0 && m.alpha[1].at < 0.1 && m.alpha[2].a == 1.f,
+        "fit_opacity: the default preset's opacity becomes clear over the background, then a "
+        "cubed ramp",
+        val(app, model));
+  const std::string fitted = val(app, model);
+
+  // Both graphics draw it: the same VTK tables over the same volume.
+  const auto tables = [&](const std::shared_ptr<VolumeRenderNode> &n) {
+    return n && n->renderer() ? val(app, n->renderer()->stateName("transfer_function.opacity"))
+                              : std::string();
+  };
+  const std::shared_ptr<VolumeRenderNode> gv = g->volumeRender();
+  check(!tables(v).empty() && tables(v) == tables(gv),
+        "the grid's 3D volume lowers the same model as the main view", tables(gv));
+  check(g->session().transfer_function == fitted, "the grid's session holds the shared model");
+
+  // A renderer swapped under the owner keeps the fit (its new binding fits the same again).
+  set(app, v->stateName("renderer"), "volren");
+  d.tick();
+  settle(app, model, d);
+  check(val(app, model) == fitted, "a renderer swap keeps the fitted model", val(app, model));
+
+  // An edit, from any editor on the model, is drawn by both; no later histogram undoes it.
+  cvc::tf::model edit = cvc::tf::model::preset("hot");
+  const std::string edited = cvc::tf::to_string(edit);
+  set(app, model, edited);
+  d.tick();
+  set(app, v->stateName("renderer"), "vtk"); // a new binding, a new histogram
+  d.tick();
+  settle(app, model, d);
+  check(val(app, model) == edited, "an edit ends the fit: a new histogram leaves it",
+        val(app, model));
+  check(!tables(v).empty() && tables(v) == tables(gv), "and both graphics draw the edit");
+
+  // follow: is volume_render's and volume_grid's; a volume_slice shares a plane's model through
+  // volume_of: instead.
+  realized_doc s(app, "vr_slice_follow", R"(meta:
+  name: slice follow
+  min_libcvc: 4.0.0
+scene:
+  nodes:
+    - node: s
+      type: volume_slice
+      source: { state: /vols.b }
+      transfer_function: { follow: render }
+)");
+  bool warned = false;
+  for (const std::string &w : s.warnings)
+    warned = warned || w.find("follow: is volume_render's and volume_grid's") != std::string::npos;
+  check(warned, "follow: on a volume_slice warns and is ignored");
+}
+
 // Offscreen: each renderer draws the volume (some pixels lit over a black background).
 void rendered() {
   cvc::app app;
@@ -264,6 +394,7 @@ scene:
 
 int main() {
   run();
+  shared();
   rendered();
   return cvcgl_test::finish("cvcgl_volume_render");
 }

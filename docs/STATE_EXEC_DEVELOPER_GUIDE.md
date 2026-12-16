@@ -3978,15 +3978,23 @@ builtin, a stdlib function, a host function (pycvc's `register_fn`) or a DSL fun
 `return` in it returns from it. C++ that calls the registry's function directly, with no
 running program, can pass only a native function.
 
+`(collections.sort list)` orders any list, whatever it mixes, in one total order with
+`collections.sort-by`'s ranks: nil first; then numbers by value, ints and floats together (two
+ints exactly), NaN after every other number; then strings by their bytes; then every other value
+(a bool, a list, a dict, a function), in the order it came. It is stable: equal elements keep
+their order.
+
 `(collections.sort-by list key [desc])` sorts a list of rows by a key: a string key is a dict
 element's field, an integer key a list element's index. It is stable both ways: elements with
 equal keys keep their order, ascending and, with `desc` truthy, descending. Numbers compare by
-value and come before strings. Strings compare naturally: a run of digits compares with a run of
-digits as the number it is, so `"1.9"` comes before `"1.10"` and `"build2"` before `"build10"`;
-anything else compares by bytes (and two strings that differ only in leading zeros, by bytes). A
-missing key (a dict without the field, an index past a list's end, a key of the other kind) or a
-nil one sorts first ascending and last descending; any other value sorts after the strings. It is
-on Ariadne's read lane, as `collections.sort` is, and an Ariadne table's sort (docs/ARIADNE.md,
+value, as `collections.sort` orders them (two ints exactly, NaN after every other number), and
+come before strings. Strings compare naturally: a run of digits compares with a run of digits as
+the number it is, so `"1.9"` comes before `"1.10"` and `"build2"` before `"build10"`; anything
+else compares by bytes (and two strings that differ only in leading zeros, by bytes). A missing
+key (a dict without the field, an index past a list's end, a key of the other kind) or a nil one
+sorts first ascending and last descending; any other value sorts after the strings. Descending
+reverses the whole order, so a NaN key comes first among the numbers, as a nil key comes last. It
+is on Ariadne's read lane, as `collections.sort` is, and an Ariadne table's sort (docs/ARIADNE.md,
 *Tables* in §5.3) gives the key and `desc` straight from its `"name"` / `"-name"` value.
 
 ```lisp
@@ -3998,9 +4006,11 @@ on Ariadne's read lane, as `collections.sort` is, and an Ariadne table's sort (d
 (collections.reduce (list 1 2 3) (lambda (acc x) (+ acc (* x x))) 0) ;; => 14
 (collections.zip (list 1 2) (list "a" "b"))       ;; => ((1 "a") (2 "b"))
 (collections.flatten (list (list 1 2) 3 (list 4))) ;; => (1 2 3 4)   one level
-(collections.sort (list 3 1 2))                   ;; => (1 2 3)   numbers by value, strings by bytes; stable
+(collections.sort (list 3 1 2))                   ;; => (1 2 3)   stable
+(collections.sort (list "b" (list 1) 2.5 nil "a" 1)) ;; => (nil 1 2.5 "a" "b" (1))   nil, numbers, strings, the rest
 (collections.sort-by (list (dict "v" "1.10") (dict "v" "1.9")) "v")      ;; => ({"v": "1.9"} {"v": "1.10"})
 (collections.sort-by (list (list 1 "a") (list 2 "b")) 0 t)              ;; => ((2 "b") (1 "a"))   descending
+(collections.sort-by (list (list nan) (list 2) (list 1.5)) 0)           ;; => ((1.5) (2) (nan))   NaN after the numbers
 (collections.reverse (list 1 2 3))                ;; => (3 2 1)
 (collections.range 1 5)                           ;; => (1 2 3 4)
 (collections.range 5 0 -2)                        ;; => (5 3 1)

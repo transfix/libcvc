@@ -565,7 +565,9 @@ run is byte-unchanged.
 **Landed in part 2: `--controller coph`.** `pycvc.NavCophDriver` binds C5's `coph_driver` to a
 `nav_sim_world_create` handle. `pycvc_gl.cars` uses it: `Cars(..., coph={...})` and
 `step_coph()`, the template's `--controller coph` and the Run panel's CoPH choice (docs/CARS.md,
-"CoPH, natively").
+"CoPH, natively"). ARIADNE_WORLDS.md OW7k (c) (2026-12-13) deleted `Cars`: the template's cars
+are a document's vehicles, its `--controller coph` is `CophControl` from their state, and
+`pycvc.NavCophDriver` stays for a script's own `sim_world`.
 - **The Froude scale.** By default it is the car's length over a RoboRacer's: 1 for a RoboRacer,
   about 9 for a Humvee (D3, D4). `--coph-scale` sets it.
 - **The coefficient plots.** They show each car's account: the allocation residual, the work, the

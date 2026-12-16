@@ -42,10 +42,12 @@ Linked as its own library, never compiled into libcvc: MuJoCo (Apache-2.0, Googl
 comes from the cvcpkg `mujoco` package, whose licence and third-party notices install to
 `share/licenses/mujoco/`. The robot the tests load, the Unitree Go2 from the cvcpkg
 `mujoco-menagerie` bundle (BSD-3-Clause), is read from that package at run time and is not in this
-repository, nor is the Unitree G1 the walking tests load from the same bundle. Built with
-`CVC_ARIGLX_WEB_MUJOCO=on`, the ariglx-web page (cvcpkg/recipes/ariglx-web) links MuJoCo into its
-WebAssembly module and ships the Menagerie's G1 files beside the page, with the Menagerie's
-LICENSE for them in `mujoco-menagerie/unitree_g1/`.
+repository, nor is the Unitree G1 the walking tests load from the same bundle. The ariglx-web page
+(cvcpkg/recipes/ariglx-web; not when built with `CVC_ARIGLX_WEB_MUJOCO=off`) links MuJoCo into its
+WebAssembly module, with MuJoCo's licence and the notices of what its bundle carries (miniz, Qhull,
+libccd, lodepng, tinyxml2, tinyobjloader) beside the page in `licenses/mujoco/`, and ships the
+Menagerie's G1 files beside the page, with the Menagerie's LICENSE for them in
+`mujoco-menagerie/unitree_g1/`.
 
 Compiled into libcvc when built with `CVC_WITH_MUJOCO` (`cvc::physics::g1_walk_policy`,
 `cvc/physics/walk_policy.h`; docs/MUJOCO.md, "Walking"): the weights of
@@ -1474,6 +1476,22 @@ mmCIF reader's tests (`src/cvc/tests/data/mmcif/README.md`). Described in:
 License: the PDB archive's files are free of copyright restrictions, under CC0 1.0 Universal
 (public domain dedication), https://creativecommons.org/publicdomain/zero/1.0/. The wwPDB asks
 that users cite the structures' authors.
+
+## F2Dock's own test files
+
+- `src/cvc/tests/data/f2dock-goldens/1ACB.inp` -- F2Dock's parameter file for its 1ACB test (the
+  alpha-chymotrypsin / eglin c complex), from `tests/1ACB.inp`.
+- `src/cvc/tests/data/f2dock-goldens/1ACB_smoke_out.txt` and `1A2K_smoke_out.txt` -- the pose
+  tables F2Dock wrote in its own smoke tests (54 and 108 poses, 32 columns), from
+  `tests/integration/expected/`.
+
+`cvc::mol`'s docking reader and writer (`inc/cvc/mol/dock_io.h`) are tested against these: the
+format they must read is the one the engine writes.
+
+Source: transfix/F2Dock at `bfd4a19` (the files' own last change, `74df56dc`).
+
+License: LGPL-2.1, The University of Texas at Austin (F2Dock's `LICENSE`), the same terms as
+libcvc.
 
 ## CMake modules (build scripts only)
 

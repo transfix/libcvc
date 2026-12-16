@@ -37,7 +37,8 @@
 // functions first, and each frame a tick; every host verb is a call to the shell. A reader thread
 // reads the pipe; the main thread feeds what it read to the transport, runs the programs a slice
 // at a time, and sleeps until input arrives or its scheduler's next timer is due. It is not
-// confined yet (SH17e).
+// confined yet (SH17e): SandboxProcess::confined() is false, so the shell badges its application
+// "not isolated".
 //
 // Built with CVC_SANDBOX_TEST_HOOKS (ari-sandbox-test), it also takes the tests' hooks:
 //   --test-crash-at-start          crash before Hello
@@ -72,6 +73,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <cvc/ariadne/doc_coverage.h> // ACV-5 CVC_ARI_COVERAGE: the replica writes its own shard
 #include <cvc/ariadne/sandbox_build.h>
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_programs.h>
@@ -416,6 +418,9 @@ int main(int argc, char **argv) {
       }
       transport.unregister_shard(replica ? replica->shard.get() : nullptr);
       replica = std::make_unique<Replica>();
+      // ACV-5 coverage on (the shell's run passed CVC_ARI_COVERAGE on): the programs it runs are
+      // counted in its app, which writes its shard when the replica goes.
+      ca::enable_exec_coverage_from_env(replica->app);
       replica->root = root;
       replica->shard = std::make_unique<cvc::state_cluster_shard>(replica->app, ca::kSandboxCluster,
                                                                   transport.node_id(), root);
@@ -510,7 +515,7 @@ int main(int argc, char **argv) {
       } else {
         readers.set_tamper([how, a = &readers.app()](const std::string &type, std::string &bytes) {
           if (how == "magic" && type != "state" && type != "bytes" && !bytes.empty())
-            bytes[0] = static_cast<char>(bytes[0] ^ 0x5a); // a malformed header
+            bytes[0] = static_cast<char>(bytes[0] ^ 0x5a);    // a malformed header
           if (how == "big_picture" && type == "cvc::image") { // past the long side asked for
             cvc::state_codec_registry codecs;
             cvc::register_volume_geometry_codecs(*a, codecs);

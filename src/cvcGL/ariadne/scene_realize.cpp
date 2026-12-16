@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/data.h>    // source: { data } — a dataset of the document's data: block
+#include <cvc/ariadne/doc_coverage.h> // ACV-5 a scene node, realized as it is made
 #include <cvc/ariadne/principal.h> // SH17d-6e a sandboxed caller's generator file
 #include <cvc/ariadne/sandbox.h> // sandbox_builtin_mesh: a sandboxed SDF's bunny is no file
 #include <cvc/ariadne/scene.h>
@@ -1157,6 +1158,9 @@ void realize_node(SceneGraph &sg, const cvc::ariadne::SceneNode &n, const std::s
   bind_live_texture(sg, n, node, bind_prefix, out, warnings); // material: { texture: { stream } }
   if (n.body.present && n.source_data.empty()) // a data node's come with its dataset
     bodies.push_back({&n, node});              // added once every node exists (realize_physics)
+  if (n.origin) [[unlikely]] // ACV-5 (PLAN 2.2) built: its source read and the node made
+    if (cvc::ariadne::coverage_tables *t = cvc::ariadne::exec_coverage(sg.appContext()))
+      t->doc.realized(n.origin);
   out.nodes.push_back({n.id, n.tags, node, true, n.on_pick});
 
   // Children nest UNDER this node, so each child's transform is local to it.
@@ -1561,7 +1565,7 @@ void realize_light(SceneGraph &sg, const cvc::ariadne::SceneLight &l, RealizedSc
   ln->setColor(l.color[0], l.color[1], l.color[2]);
   ln->setIntensity(l.intensity);
   if (kind == LightNode::Kind::Directional) {
-    ln->setDirection(l.azimuth, l.elevation); // a compass sun; pos/target don't apply
+    ln->setDirection(l.azimuth, l.elevation); // a sun (SceneGraph's azimuth); no pos/target
   } else {
     ln->setPosition(l.pos[0], l.pos[1], l.pos[2]);
     ln->setTarget(l.target[0], l.target[1], l.target[2]);

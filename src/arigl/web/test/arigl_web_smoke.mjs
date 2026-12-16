@@ -92,6 +92,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {child, tempDir} from './tmp_dirs.mjs';
 
 const argv = process.argv.slice(2);
 const opt = name => {
@@ -496,12 +497,13 @@ async function devtoolsSocket(url) {
   return {send, on: f => listeners.push(f), close: () => ws.close(), stats};
 }
 
-// Chrome, headless, with a profile of its own, its DevTools endpoint on a port it picks, and a
-// DevTools socket on the browser. What it writes to stderr is kept (the last 500 lines, timed) for
-// a case that fails: a GPU process or a renderer that died says so there.
+// Chrome, headless, with a profile of its own (removed at exit, however the run ends), its
+// DevTools endpoint on a port it picks, and a DevTools socket on the browser. What it writes to
+// stderr is kept (the last 500 lines, timed) for a case that fails: a GPU process or a renderer
+// that died says so there.
 async function startChrome() {
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'arigl-web-smoke-'));
-  const proc = spawn(CHROME, [
+  const profile = tempDir('arigl-web-smoke-');
+  const proc = child(spawn(CHROME, [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
     '--no-first-run', '--no-default-browser-check', '--no-sandbox',
     '--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--ignore-gpu-blocklist',
@@ -511,7 +513,7 @@ async function startChrome() {
     // the renderer dies of a SIGSEGV (crbug.com/558415432). Chromium main@{#1753072}, in Chrome
     // 160, turns this guard on by default on Linux; this turns it on in the Chromes before.
     '--enable-features=StackScanMaxFramePointerToStackEndGap',
-    '--window-size=1024,768', 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe']});
+    '--window-size=1024,768', 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe']}));
   const stderr = [];
   let partial = '';
   const devtools = await new Promise((resolve, reject) => {
@@ -543,9 +545,8 @@ async function startChrome() {
 }
 
 // Close Chrome over its browser DevTools socket, which stops every process it started. A SIGTERM
-// to the main process alone leaves its helpers writing the profile after it has exited, so
-// removing the profile failed with ENOTEMPTY (in CI, and here). A profile left behind in a temp
-// directory never fails the run.
+// to the main process alone leaves its helpers writing the profile for a moment after it has
+// exited. The profile is removed at exit (tmp_dirs.mjs), and one left behind never fails the run.
 async function closeChrome(c) {
   const {proc} = c;
   if (proc.exitCode === null && proc.signalCode === null) {
@@ -558,13 +559,6 @@ async function closeChrome(c) {
     }
   }
   c.browser.close();
-  if (!argv.includes('--keep')) {
-    try {
-      fs.rmSync(c.profile, {recursive: true, force: true, maxRetries: 5, retryDelay: 200});
-    } catch (e) {
-      console.warn(`could not remove ${c.profile}: ${e.message}`);
-    }
-  }
 }
 
 let chrome = await startChrome();

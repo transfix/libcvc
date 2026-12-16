@@ -888,6 +888,14 @@ then the badge says *not isolated* there. NetBSD and Haiku have no equivalent.
 of user namespaces, seccomp or Landlock. The application runs in process under SH12, and its badge
 says *not isolated*. A setting refuses such documents instead.
 
+**Until SH17e confines it** (Joe, 2026-12-13): the badge comes before SH17e, not with it. An entry
+whose sandbox process the OS does not confine says *not isolated* on its badge.
+`SandboxProcess::confined()` answers that, and is false on every platform until SH17e. So every
+entry with a process of its own says *not isolated* today: the shell reads `confined()` each time
+one of its processes answers (its first, one opened again after Quit, the one it moved out to,
+4.14). `processes.own` stays off by default (SH17-Q10). SH17e makes `confined()` true on a platform
+once the confinement above is applied and checked before `Hello`, and the badge goes there.
+
 **arigl-web** (SH17-Q15).
 
 - **What the browser's sandbox covers.** It protects the user's machine, not the shell's other
@@ -1189,7 +1197,7 @@ programs or drawing, as section 1 of the shell doc requires.
 | SH17b | `state_transport_pipe` on the `Frame` wire; the replicating shard; the `mount_write_gate` with links, types, owners, HLC stamping, rates and the memory cap; the read scope and the holes' values; the subtree's snapshot on open; `fuzz_sh17_pipe`; the bench point `sh17.roundtrip`; the frame-count latency test. Needs SH17-Q14's escape fixes merged | writes under the mount cross both ways; each is refused and counted: a write outside the mount, one through a link to outside, one to a shell-owned key, a delegation, an unlisted `type_name`, an oversize frame, an oversize value, a write past the memory cap; a refused write outside the mount gets no value back; a far-future HLC is restamped; a write through a granted read-write hole lands, and one through a read-only hole does not; a hole's target change reaches the child; the backlog limit stops the application; a reopened mount's state arrives, with no key from outside the mount; every unlisted `Frame` kind closes the pipe; the transport passes the suite the gRPC and WS transports pass (`state_transport_*_test`); the fuzz smoke pass; the click's write by frame N+1; the bench is recorded |
 | SH17c | Programs in the sandbox process: the program host factored out of `Runtime::Impl`; `define` and `start` (init with windows held as *starting*, the resident, actions, and every other started program by the rule of 4.3); spawned and forked children; host verbs as calls through the call gate, with its quantities; the `has?` table; handles and file capabilities; notifications; ticks and the accounts; pushed `ps` rows and `kill`; signals and shutdown; Quit kills spawned children | every SH12 refusal in `ariadne_sandbox_test` holds out of process, with the same text; each of 4.3's differences, as stated there; a granted verb works, and a withdrawn one refuses at its next call; each quantity of the call gate refuses its excess; `(ps)` is confined and merged; a busy loop leaves the shell's frame time unchanged and posts the notice; Kill from `processes.ari`; hot reload sends a new `define` and keeps an unchanged resident; Restart; SIGTERM reaches a handler, then the child is killed after 2 s; the tmux runs on FTXUI and tvision; `init:`'s windows are held, then shown; a request.open with no input before it is dropped |
 | SH17d | Readers in the sandbox process, each reading from memory (OFF, RawIV, MRC, Assimp's embedded textures, scene sources and SDF meshes made to take bytes): data entries, routed pictures and players (decode there, present here, sound as PCM), rasters and streams as pictures, scene sources (the `realize_scene` split), mesh_lab, SceneWorld meshes, the decode-only process for icons; brokered file reads and proxied fetches; the validators and caps of 4.6, each against the memory cap; the write gate's buffer codecs (4.5's Type rule, staged in SH17b: SH17b's gate refuses every `set_data`; SH17d admits each codec with its validator, `MountWriteGate::set_codecs`, 5.2); procedural nodes' parameter caps; the mount's memory counting its buffers; shared memory only if measured | each format is decoded out of process and drawn as in process (the SH3 and SH12 goldens); a video plays in sync with its sound; each is refused, by name: a malformed buffer header, an index out of range, an oversize image, a buffer codec's `set_data` whose header claims more than its bytes hold (refused before any allocation), a buffer past the remaining memory cap, a procedural parameter past its cap; a crash injected in a decoder (a test-only format) stops only that application; the memory cap counts a loaded volume; SH1's shipped-examples check passes with SH17 on; `ari` shows a picture |
-| SH17e | The OS sandbox: the Windows token, job and mitigations; Linux seccomp, namespaces or Landlock, rlimits and the delegated cgroup; the macOS profile and footprint watch; OpenBSD and FreeBSD, untested until a BSD leg exists; the confinement check before `Hello`; the *not isolated* badge and the refusal setting; then the setting on by default where confinement exists. Needs SH17d, so that the readers run under confinement before it is on by default | a test-only probe build of `ari-sandbox` (`CVC_SH17_PROBES`) tries each of these from inside: open a file, connect a socket, start a process, allocate past the cap, open another process, read the clipboard, map executable memory. Each is denied or kills the process. CI legs: Windows; macOS; Linux on the namespace path; Linux with seccomp and Landlock alone (Ubuntu 24.04's AppArmor default). SH17c's and SH17d's suites run again under confinement |
+| SH17e | The OS sandbox: the Windows token, job and mitigations; Linux seccomp, namespaces or Landlock, rlimits and the delegated cgroup; the macOS profile and footprint watch; OpenBSD and FreeBSD, untested until a BSD leg exists; the confinement check before `Hello`, which makes `SandboxProcess::confined()` true there and takes off the *not isolated* badge that every entry with a process of its own has until then (4.7); the refusal setting; then the setting on by default where confinement exists. Needs SH17d, so that the readers run under confinement before it is on by default | a test-only probe build of `ari-sandbox` (`CVC_SH17_PROBES`) tries each of these from inside: open a file, connect a socket, start a process, allocate past the cap, open another process, read the clipboard, map executable memory. Each is denied or kills the process. CI legs: Windows; macOS; Linux on the namespace path; Linux with seccomp and Landlock alone (Ubuntu 24.04's AppArmor default). SH17c's and SH17d's suites run again under confinement |
 | SH17f | Moving a running application out (4.14), on section 6's commits | a family moved mid-run ends as an unmoved one does (results, step counts); scopes that forks share stay shared; parked receivers get their messages; a move is refused while a call is in flight, a lock is held, or an object is shared with the shell, then made once it is free; a failure leaves the in-process family running |
 | SH17g | The golden: `shell_remote_golden` (SH15) run with SH17 on | its own checks, and: the remote document's process is confined (the probes are refused); killing it leaves the feed and nicotina's stand-in running |
 
@@ -2338,13 +2346,10 @@ track's model, and a `dem` heightfield's `.npy`.
   instead. Another generator's file is refused (*its 'fbm' generator's file is not read in its
   sandbox process*): a registered generator takes a path and would read it here. With no
   generator the file is read by nothing, as before.
-- **Reading .npy**, a fix to code master already runs: the built-in `dem` generator reads any
-  document's `.npy` through `read_npy`, in the shell's process. Where a `long` is 64 bits (Linux,
-  macOS), a shape whose product wraps past 2^64 to a count the file holds passed its size check,
-  and its sides, cast to `int`, named a larger grid than the samples read, which the DEM read
-  past. `read_npy_bytes` reads each side as a `long long`, refuses one past what an `int` holds,
-  and compares the product with the bytes in 64 bits; `dem_heightfield` also checks that the
-  samples are rows x columns.
+- **Reading .npy.** The process reads a DEM's bytes with master's `read_npy_bytes` (#1891: each
+  side at most an `int`, their product compared with the bytes in 64 bits). `dem_heightfield`
+  takes samples already read, so it checks that they are rows x columns and names the DEM when
+  they are not; `raster_heightfield`'s constructor refused such a grid before too, unnamed.
 - **Unchanged.** `sandbox_programs.cpp`, `ariadne.cpp` and the sandbox's format list: a sandboxed
   document's `.npy` is still refused at mount unless a `cvcpkg://` URI names it, and its models
   are the `.glb` and `.off` the list had.
@@ -2361,8 +2366,8 @@ track's model, and a `dem` heightfield's `.npy`.
     coordinates cross with it; a DEM's samples come back row by row and make the ground the file
     makes here; a DEM it cannot read is refused in its reader's words, and one with a NaN as here;
     a file that is no model, and another generator's file, are refused by name;
-  - in `world_terrain_test`: a shape whose product wraps past 2^64 is refused by name, a body
-    shorter than its shape is refused, and a DEM's samples must be rows x columns;
+  - in `world_terrain_test`: a DEM's samples must be rows x columns (the shape checks are
+    #1891's);
   - in `cvcgl_ariadne_clip`: a node of a process asks it for its mesh and its model, each crossing
     as its codec writes it, and its clip track poses it as the node read here;
   - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a `dem`

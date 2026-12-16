@@ -252,6 +252,12 @@ public:
     /// are made, before any is pumped, and never changes it after, so S3c's forced-move trigger
     /// reads it on any thread without the set. Null: not a spawn group.
     std::shared_ptr<const std::vector<group_ref>> spawn_peers;
+    /// DSL coverage (coverage.h): the registry the scripts it is given to parse register in, and
+    /// its coverage shard merges into, at its teardown and at merge_coverage(). The group's
+    /// scheduler binds the shard (async_scheduler::set_coverage): one per group, so the group's
+    /// pump token gives it its one writer. The host keeps the registry alive past the group. Null
+    /// (the default): no coverage, nothing counted.
+    coverage_registry *coverage = nullptr;
     /// Tests: called inside each pump, holding the token (GR-12 throws from it).
     std::function<void(exec_group &)> pump_hook_for_test;
     /// Tests: called in the teardown between closing the lock port and the kills (GL-2).
@@ -327,6 +333,10 @@ public:
   bool failed() const;
   /// The group's cycle registry, which its scheduler binds.
   cycle_registry *registry() const;
+  /// Merge what its coverage shard counted so far into options::coverage (nothing without one),
+  /// as its teardown does: taking the group's token, so between pumps (a fork-join round's end) or
+  /// inside the caller's own with_group (continuous mode). Another thread pumping it throws.
+  void merge_coverage();
   /// The group whose pump runs the work `ctx` is the context of (a native's
   /// call_args::context()), or null (null `ctx`, or no group's pump).
   static exec_group *current(const exec_context *ctx);

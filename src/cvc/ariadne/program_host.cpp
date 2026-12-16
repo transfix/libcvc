@@ -10,6 +10,7 @@
 
 // The Ariadne program host (program_host.h; docs/roadmap/ARIADNE_SHELL_SH17.md 4.3, SH17c).
 
+#include <cvc/ariadne/doc_coverage.h> // ACV-5 count_program
 #include <cvc/ariadne/principal.h> // scope_principal: who a program's scope runs as (SH11, SH12)
 #include <cvc/ariadne/program_host.h>
 #include <cvc/ariadne/sandbox.h> // SH12: a document from a file or the network, default deny
@@ -301,6 +302,28 @@ ProgramHost::spawn_child(const cvc::state_exec::intrinsics_context &parent,
   // child it forks shares `pc`, which the fork's process keeps alive too (process::keep_alive).
   pc->ictx.on_child = [record](int pid) { record->push_back(pid); };
   return se::spawn_setup{pc->env, pc, [record](int pid) { record->push_back(pid); }};
+}
+
+void count_program(doc_coverage &cov, const cvc::state_exec::scheduler_base &on, int pid,
+                   ProgramContext &pc) {
+  namespace se = cvc::state_exec;
+  if (pc.cov_text.empty())
+    return;
+  const auto info = on.get_process_info(pid);
+  if (!info)
+    return;
+  if (!se::is_finished(info->status)) {
+    if (info->status == se::process_status::waiting && !pc.cov_parked) {
+      pc.cov_parked = true;
+      cov.program_parked(pc.cov_text);
+    }
+    return;
+  }
+  cov.program_ended(pc.cov_text, info->status == se::process_status::terminated ? program_end::ok
+                                 : info->status == se::process_status::failed
+                                     ? program_end::raised
+                                     : program_end::killed);
+  pc.cov_text.clear(); // counted once, though a resident's record stays until it is reaped
 }
 
 } // namespace cvc::ariadne

@@ -501,7 +501,7 @@ The TexMol plan's §8 stands; this table is its status on 2026-11-27.
 | T1 surfaces | Part 1 built (#1428, the blur density). Part 2 (T1b) started, merged with #1626: the hydrophobicity and charge densities, an explicit box and colour (#1636); the solvent-excluded surface's field, SkinRegion2 (#1642); F2D generation (#1643). The molecular surface as a job, with its area and enclosed volume from the contour spectrum (#1743); the skin points (SkinGenerator, AtomPopulator, exact against TexMol), in review | **Part 2:** review. The multilevel blur stays behind: broken in TexMol |
 | T2 SES and pockets | HLevelSet built as V4 (#1816): `mol.hls`, `cvc::hls_surface` on a molecule's atoms, bit for bit against TexMol | Pocket on `cvc::sdf` and `cvc::iso`, and `mol/`'s component |
 | T3 docking analysis | Not started | InterfaceStats, MolecularCharacteristics, the shared `cvc::mol` filters (needs T0's rulings) |
-| T4 docking inputs and results | Not started | F2DockClient's parameter structs, `.inp` writers and `.out` parser |
+| T4 docking inputs and results | Built (2026-12-13, in review, #1882): `cvc::mol`'s `dock_params` (a parameter table, the legacy client's four presets), `dock_results` (the pose table best first, with the run's statistics), `apply_pose`; F2Dock's `.inp` and `.out` as the apps' handlers and the data system's `dock_input` / `dock_results` codecs; nine `mol.dock-*` intrinsics, `cvc mol-dock-input` / `mol-dock-results`, pycvc's whole run path, and the `mol/dock_results.ari` component against F2Dock's own files | None; the engine is F1/F4, the service F3 (on the arisrvx side) |
 | T5 tunnels and secondary structure | Cores built (#1439, #1440). T5b built (#1691): `cvc pockets` and `cvc secondary`, `pycvc.pocket_tunnel` and `find_secondary_structures` / `select_secondary_structures`, `pocket-tunnel.compute` and `secondary-structures.compute` / `.select`, mesh_lab's `pocket_tunnel` and `secondary_structures` requests, the components `mesh/pocket_tunnel.ari` and `mesh/secondary_structures.ari`, and the 1GRL demo `protein_features_lab.ari` with its golden, in the gallery as `protein_features_lab_ari`; macOS has its own golden, `protein_features.macos.png` (its arm64 runner finds 30 pockets to llvmpipe's 29) | None |
 | T6 small pieces | Not started | Curvatures, ColorSurfaceByFunction, the DX volume reader |
 | J0, J1 jobs | Not started | `cvc::jobs`, then the server fronts and `jobs.ari` (the job panel, §7.5) |
@@ -739,7 +739,7 @@ build (cyconv §2.5). arimol's parity list is what TexMol computes and shows, no
 | Volumes (`.rawiv`, `.mrc`, `.dx`) | `volume/` | Built, `.dx` is T6 |
 | Lighting, viewing parameters, image and movie save | `stage_lighting`, `viewer_settings`, "Save image" and "Save video" (#1533) | Built |
 | F2Dock (the six dialogs) | aridock's documents, mounted (cyconv D8) | F3, F4 |
-| Download PDB | `mol/rcsb`: search the RCSB PDB and open an entry into the app's data, through the host's network allowlist | Built for AM1; PDB-format entries only until libcvc reads mmCIF |
+| Download PDB | `mol/rcsb`: search the RCSB PDB and open an entry into the app's data, through the host's network allowlist | Built for AM1; opens every entry from its mmCIF file (`.cif`, read by `read_mmcif`) |
 | GB and PB energy | — | Only if rewritten (TexMol plan §2.3) |
 | NURBS | — | Left behind with TexMol's renderers |
 
@@ -756,7 +756,12 @@ build (cyconv §2.5). arimol's parity list is what TexMol computes and shows, no
   in its CI. libcvc needed nothing else beyond arirov's pieces (#1755). Not in it yet: HLS (V4,
   #1816, a disabled menu item until it merges); pockets (T2), T3, T6 and F2Dock are later phases.
 - **AM2 arimol analysis and docking (M):** T3, T4 and T6's windows; aridock mounted for docking,
-  locally and against the F2Dock service (F3, F4).
+  locally and against the F2Dock service (F3, F4). That service is built on the `arisrvx` side as
+  part of the shared world work (Joe, 2026-12-13; TEXMOL-F2DOCK-ARISRV-ROADMAP.md §3.2 F3).
+  *Ready to mount (2026-12-13):* T4's window is `cvc://components/mol/dock_results.ari`, a run's
+  poses over a dataset the app loaded (a `.out` decoded as `dock_results`), with the ligand under
+  the pose picked put in a dataset of its own for a scene node to draw. It needs a libcvc release
+  carrying T4; the arimol menu item and its scene are a TexMol PR after that.
 - **AM3 arimol in the shell, and the retirement (S–M):** as AR3; then TexMol's Qt app retires from
   its master.
 

@@ -8,7 +8,8 @@
 // cvc::mol in the DSL (cvc/mol/molecule_intrinsics.h), the T10 rows: mol.info at once (its chains
 // by whole name, 120 of them longer than one character);
 // mol.torsions, mol.blur and mol.view in their three forms on the app's scheduler, cooperative and
-// threaded, each giving what the C++ call gives; a bad parameter raising at the call;
+// threaded, each giving what the C++ call gives; the docking intrinsics (T4) over a run's table on
+// the tree; a bad parameter raising at the call;
 // params.defaults; a -start job's keys and result; job.cancel part-way through; and the provider on
 // an app, which another app does not see. Runs natively and under node (the ports lane).
 #include <chrono>
@@ -19,6 +20,7 @@
 #include <cvc/core/app.h>
 #include <cvc/core/job_intrinsics.h>
 #include <cvc/mol/blur.h>
+#include <cvc/mol/dock_io.h>
 #include <cvc/mol/f2d.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/mol/molecule_intrinsics.h>
@@ -591,6 +593,174 @@ TEST(MoleculeAriadne, AnActionReadsAMoleculeThroughTheAppsOwnProvider) {
   click_once(without, action);
   EXPECT_TRUE(without.root()("doc.atoms").value().empty());
   cvc::ariadne::clear_action_intrinsics(with);
+}
+
+// ---- docking (cvc/mol/dock.h, dock_io.h; T4) ----
+
+// mol.dock-params gives the complex type's preset, and mol.dock-input the .inp a service writes.
+TEST_P(MoleculeIntrinsics, DockParamsAndInput) {
+  const int pid = run("(let ((p (mol.dock-params (dict \"complex\" \"enzyme\"))))"
+                      "  (state-set \"r.cc\" (str (get-attr p \"core_core_weight\")))"
+                      "  (state-set \"r.ss\" (str (get-attr p \"skin_skin_weight\")))"
+                      "  (state-set \"r.peaks\" (str (get-attr p \"peaks_per_rotation\")))"
+                      "  (state-set \"r.complex\" (get-attr p \"complex\")))");
+  ASSERT_TRUE(pump_until([&] { return finished(pid); }));
+  EXPECT_EQ(exit_error(pid), "");
+  EXPECT_DOUBLE_EQ(std::stod(key("r.cc")), 5.0);
+  EXPECT_DOUBLE_EQ(std::stod(key("r.ss")), 0.78);
+  EXPECT_EQ(key("r.peaks"), "2");
+  EXPECT_EQ(key("r.complex"), "enzyme");
+
+  const int inp =
+      run("(let ((i (mol.dock-input (dict \"complex\" \"enzyme\" \"threads\" 8)"
+          "                         (dict \"receptor_f2d\" \"r.f2d\" \"ligand_f2d\" \"l.f2d\""
+          "                               \"output\" \"r_out.txt\""
+          "                               \"extra\" (dict \"numFreq\" \"64\")))))"
+          "  (state-set \"r.text\" (get-attr i \"text\"))"
+          "  (state-set \"r.receptor\" (get-attr (get-attr i \"files\") \"receptor_f2d\"))"
+          "  (state-data-set \"r.input\" (get-attr i \"input\")))");
+  ASSERT_TRUE(pump_until([&] { return finished(inp); }));
+  EXPECT_EQ(exit_error(inp), "");
+  EXPECT_EQ(key("r.receptor"), "r.f2d");
+  const std::string text = key("r.text");
+  EXPECT_NE(text.find("complexType E"), std::string::npos) << text;
+  EXPECT_NE(text.find("numThreads 8"), std::string::npos) << text;
+  EXPECT_NE(text.find("staticMolecule r.f2d"), std::string::npos) << text;
+  EXPECT_NE(text.find("numFreq 64"), std::string::npos) << text;
+  const std::shared_ptr<const mol::dock_input> in = data<mol::dock_input>("r.input");
+  ASSERT_TRUE(in);
+  EXPECT_EQ(in->params.threads, 8);
+  EXPECT_EQ(in->inputs.output, "r_out.txt");
+  // A file the struct does not name, and a parameter it does not have, each say so.
+  const int bad = run("(mol.dock-input (dict \"complex\" \"enzyme\") (dict \"nope\" \"x\"))");
+  ASSERT_TRUE(pump_until([&] { return finished(bad); }));
+  EXPECT_NE(exit_error(bad).find("unknown file"), std::string::npos) << exit_error(bad);
+  const int worse = run("(mol.dock-params (dict \"nope\" 1))");
+  ASSERT_TRUE(pump_until([&] { return finished(worse); }));
+  EXPECT_NE(exit_error(worse).find("mol.dock-params"), std::string::npos) << exit_error(worse);
+}
+
+// mol.dock-read parses a table a document holds, and mol.dock-read-input a .inp's text.
+TEST_P(MoleculeIntrinsics, DockReadFromText) {
+  const int pid =
+      run("(let ((r (mol.dock-read (string.join (list"
+          "   \"# OUTPUT FORMAT: 3\" \"#\\t COLNAME rank int \" \"#\\t COLNAME score float \""
+          "   \"#\\t COLNAME rmsd float \" \"# START PEAKS\" \"2 10.5 8.25 \" \"1 20.5 1.5 \""
+          "   \"# END PEAKS\" \"\") \"\\n\"))))"
+          "  (state-set \"r.count\" (str (get-attr r \"count\")))"
+          "  (state-set \"r.reranked\" (str (get-attr r \"reranked\")))"
+          "  (state-data-set \"r.poses\" (get-attr r \"poses\")))");
+  ASSERT_TRUE(pump_until([&] { return finished(pid); }));
+  EXPECT_EQ(exit_error(pid), "");
+  EXPECT_EQ(key("r.count"), "2");
+  const std::shared_ptr<const mol::dock_results> r = data<mol::dock_results>("r.poses");
+  ASSERT_TRUE(r);
+  ASSERT_EQ(r->poses.size(), 2u);
+  EXPECT_EQ(r->poses[0].rank, 1); // best first, where the file writes them worst first
+  EXPECT_DOUBLE_EQ(r->poses[0].score, 20.5);
+
+  const int inp = run("(let ((i (mol.dock-read-input \"complexType G\\nnumRot 7\\n\")))"
+                      "  (state-set \"r.rot\" (str (get-attr (get-attr i \"params\") "
+                      "\"rotations\")))"
+                      "  (state-set \"r.kind\" (get-attr (get-attr i \"params\") "
+                      "\"complex\")))");
+  ASSERT_TRUE(pump_until([&] { return finished(inp); }));
+  EXPECT_EQ(exit_error(inp), "");
+  EXPECT_EQ(key("r.rot"), "7");
+  EXPECT_EQ(key("r.kind"), "generic");
+  // A table with no peaks says what is wrong, at the call.
+  const int bad = run("(mol.dock-read \"# nothing\\n\")");
+  ASSERT_TRUE(pump_until([&] { return finished(bad); }));
+  EXPECT_NE(exit_error(bad).find("mol.dock-read"), std::string::npos) << exit_error(bad);
+}
+
+// A run's table on the tree, as a document's data: entry puts it there (as: dock_results), read
+// through the intrinsics the dock_results component is built on.
+TEST_P(MoleculeIntrinsics, DockResultsOnTheTree) {
+  std::ifstream golden(kRepo + "/src/cvc/tests/data/f2dock-goldens/1ACB_smoke_out.txt",
+                       std::ios::binary);
+  ASSERT_TRUE(golden.good());
+  app.root()("doc.run.poses")
+      .data(boost::any(std::make_shared<const mol::dock_results>(
+          mol::read_dock_results(golden, "1ACB_smoke_out.txt"))));
+
+  const int pid = run("(let ((r (mol.dock-results \"doc.run.poses\")))"
+                      "  (state-set \"r.count\" (str (get-attr r \"count\")))"
+                      "  (state-set \"r.reranked\" (str (get-attr r \"reranked\")))"
+                      "  (state-set \"r.columns\" (str (get-attr (get-attr r \"statistics\")"
+                      "                                          \"columns\")))"
+                      "  (state-set \"r.best\" (str (get-attr (get-attr r \"statistics\")"
+                      "                                       \"best_rank\")))"
+                      "  (state-set \"r.threads\" (get-attr (get-attr (get-attr r \"statistics\")"
+                      "                                               \"parameters\")"
+                      "                                    \"numThreads\")))");
+  ASSERT_TRUE(pump_until([&] { return finished(pid); }));
+  EXPECT_EQ(exit_error(pid), "");
+  EXPECT_EQ(key("r.count"), "54");
+  EXPECT_EQ(key("r.columns"), "32");
+  EXPECT_EQ(key("r.best"), "18");
+  EXPECT_EQ(key("r.threads"), "1");
+
+  // The page the component's table shows, and one pose by its rank.
+  const int page = run("(let ((rows (mol.dock-poses \"doc.run.poses\" 0 3)))"
+                       "  (state-set \"r.rows\" (str (length rows)))"
+                       "  (state-set \"r.first\" (str (get-attr (nth rows 0) \"rank\")))"
+                       "  (state-set \"r.third\" (str (get-attr (nth rows 2) \"rank\")))"
+                       "  (state-set \"r.score\" (str (get-attr (nth rows 0) \"score\")))"
+                       "  (state-set \"r.mat\" (str (length (get-attr (nth rows 0) "
+                       "\"transform\")))))");
+  ASSERT_TRUE(pump_until([&] { return finished(page); }));
+  EXPECT_EQ(exit_error(page), "");
+  EXPECT_EQ(key("r.rows"), "3");
+  EXPECT_EQ(key("r.first"), "1");
+  EXPECT_EQ(key("r.third"), "3");
+  EXPECT_EQ(key("r.mat"), "12");
+  EXPECT_NEAR(std::stod(key("r.score")), 85.06497, 1e-5);
+  // Past the end: no rows, and no error.
+  const int past = run("(state-set \"r.none\" (str (length (mol.dock-poses \"doc.run.poses\" "
+                       "1000 10))))");
+  ASSERT_TRUE(pump_until([&] { return finished(past); }));
+  EXPECT_EQ(exit_error(past), "");
+  EXPECT_EQ(key("r.none"), "0");
+
+  // The pose of a rank, applied to the ligand: what Show does in the component.
+  const int show = run("(let ((p (mol.dock-pose \"doc.run.poses\" 18)))"
+                       "  (state-set \"r.rmsd\" (str (get-attr p \"rmsd\")))"
+                       "  (let ((posed (mol.apply-pose \"doc.mol\" p)))"
+                       "    (state-set \"r.atoms\" (str (get-attr posed \"atoms\")))"
+                       "    (state-data-set \"r.posed\" (get-attr posed \"molecule\"))))");
+  ASSERT_TRUE(pump_until([&] { return finished(show); }));
+  EXPECT_EQ(exit_error(show), "");
+  EXPECT_NEAR(std::stod(key("r.rmsd")), 16.1, 1e-6);
+  EXPECT_EQ(key("r.atoms"), "4186");
+  const std::shared_ptr<const mol::molecule> posed = data<mol::molecule>("r.posed");
+  ASSERT_TRUE(posed);
+  ASSERT_EQ(posed->atoms.size(), m->atoms.size());
+  EXPECT_NE(posed->atoms[0].x, m->atoms[0].x); // it moved
+  EXPECT_EQ(posed->atoms[0].name, m->atoms[0].name);
+  // The same pose as a bare list of twelve, and the RMSD between two molecules.
+  const int bare = run("(let ((posed (mol.apply-pose \"doc.mol\""
+                       "              (list 1 0 0 3 0 1 0 0 0 0 1 4))))"
+                       "  (state-data-set \"r.shifted\" (get-attr posed \"molecule\"))"
+                       "  (state-set \"r.moved\" (str (mol.pose-rmsd \"doc.mol\" "
+                       "(get-attr posed \"molecule\")))))");
+  ASSERT_TRUE(pump_until([&] { return finished(bare); }));
+  EXPECT_EQ(exit_error(bare), "");
+  EXPECT_NEAR(std::stod(key("r.moved")), 5.0, 1e-9);
+  EXPECT_DOUBLE_EQ(mol::pose_rmsd(*m, *m), 0.0);
+
+  // A rank the run has not got is nil, not an error; a pose that is not twelve numbers says so.
+  const int none = run("(state-set \"r.missing\" (if (is-null (mol.dock-pose "
+                       "\"doc.run.poses\" 99)) \"nil\" \"something\"))");
+  ASSERT_TRUE(pump_until([&] { return finished(none); }));
+  EXPECT_EQ(exit_error(none), "");
+  EXPECT_EQ(key("r.missing"), "nil");
+  const int bad = run("(mol.apply-pose \"doc.mol\" (list 1 2 3))");
+  ASSERT_TRUE(pump_until([&] { return finished(bad); }));
+  EXPECT_NE(exit_error(bad).find("twelve"), std::string::npos) << exit_error(bad);
+  const int worse = run("(mol.dock-results \"doc.mol\")"); // a molecule is not a run's results
+  ASSERT_TRUE(pump_until([&] { return finished(worse); }));
+  EXPECT_NE(exit_error(worse).find("mol.dock-results"), std::string::npos) << exit_error(worse);
 }
 
 INSTANTIATE_TEST_SUITE_P(Threading, MoleculeIntrinsics,
