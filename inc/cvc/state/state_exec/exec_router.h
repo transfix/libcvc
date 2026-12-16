@@ -476,9 +476,12 @@ public:
   std::optional<published_process> info(int pid) const;
   /// S2c (S2-Q8): `owner`'s rows in every group but `except`, as each last published them, in pid
   /// order, for a merged (ps): the groups the directory has a process of `owner` in, each one's
-  /// rows of that owner that the directory still places there (a process mid-move is listed
-  /// once, where the directory has it). A process made since its group's last publish is not
-  /// listed yet. Empty for owner "" (an unowned caller's ps stays local).
+  /// rows of that owner, one per pid the directory still has outside `except`: from the group
+  /// it places the pid in, else (mid-move, that group's row not read) from the lowest group id
+  /// that has one. The groups are read twice, so a process moved once during the call is
+  /// listed. A pid the directory places in `except` is the caller's to list. A process made
+  /// since its group's last publish is not listed yet. Empty for owner "" (an unowned caller's
+  /// ps stays local).
   std::vector<published_process> owner_rows(const std::string &owner,
                                             const async_scheduler *except) const;
   /// S2c (MS-11): `key`'s pending count as its home last published it
