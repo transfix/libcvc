@@ -504,7 +504,7 @@ bool exec_coordinator::service_jobs() {
     }
     {
       std::lock_guard<std::mutex> lock(stats_mu_);
-      ++job_groups_failed_;
+      ++stats_.job_groups_failed;
     }
     std::string note = "exec_coordinator '" + node_id_ + "': job group '" + failed->opts().name +
                        "' failed; its jobs were killed, and it takes new ones";

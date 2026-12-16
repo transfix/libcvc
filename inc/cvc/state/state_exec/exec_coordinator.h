@@ -111,6 +111,9 @@ struct coordinator_stats {
   /// killing it): the process is left paused on the source, never resumed, rather than run on
   /// both nodes. A host decides what becomes of it (admin_kill, or resume to keep it here).
   uint64_t migrations_kill_failed = 0;
+  /// S2c.5: job groups whose pump failed (exec_pool::take_failed) on a pool-attached coordinator:
+  /// their jobs were killed, and service_jobs attached the group again.
+  uint64_t job_groups_failed = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -144,7 +147,10 @@ struct coordinator_stats {
 // any thread: submissions are placed (spawn_set::spawn), controls are routed (exec_router::
 // post_control), and ps_all, cluster_stats and the heartbeat's figures read the job groups'
 // published rows (S2-Q9). migrate() and an incoming migrate are refused by name until Stage M's
-// PR E (SM2-Q10). The sync paths are unchanged.
+// PR E (SM2-Q10). detach_pool waits for the submissions, controls and reads in progress on other
+// threads and refuses later ones ("no scheduler attached", false, nothing listed), so a bus
+// thread needs no stop() first; it drops the own-group jobs still queued. The sync paths are
+// unchanged.
 // ---------------------------------------------------------------------------
 class exec_coordinator {
 public:
@@ -178,7 +184,7 @@ public:
   void attach_pool(cvc::app &app, int groups = 0);
   /// The attaching thread, outside a pump of the job groups: service them once
   /// (spawn_set::service), reap the jobs that ended (under each group's token), and destroy own
-  /// groups whose job ended. Whether it did anything. Nothing with no pool attached.
+  /// groups left with no process. Whether it did anything. Nothing with no pool attached.
   bool service_jobs();
   /// The attaching thread, outside a pump of the job groups: kill this node's jobs and tear the
   /// job groups down (the spawn set's teardown), so no job of it is left. The destructor does it
@@ -213,6 +219,8 @@ public:
   submit_result submit(const value_t &expr, const execute_options &opts = {});
   /// S2c.5: on a pool-attached coordinator, `where` chooses the job's group (job_group); a
   /// forwarded submission carries it to the leader. With a scheduler attached it is ignored.
+  /// An own-group job submitted off the attaching thread is queued for the next service_jobs,
+  /// and the result is pending, as a forwarded one's is: {-1, true, "", this node's id}.
   submit_result submit(const std::string &script, const execute_options &opts, job_group where);
 
   // -- Process migration (Step 30) --
@@ -253,7 +261,8 @@ public:
   void on_membership_event(int kind, const std::string &node_id);
 
   // -- Heartbeat (public for testing) --
-  /// Scheduler-thread calls, as ps_all() is: they read the scheduler's stats and processes.
+  /// Scheduler-thread calls, as ps_all() is: they read the scheduler's stats and processes. On a
+  /// pool, any thread: they read the job groups' published rows (S2c.5).
   void emit_heartbeat();
   void emit_status_broadcast();
 
@@ -377,8 +386,6 @@ private:
   // Counters
   mutable std::mutex stats_mu_;
   coordinator_stats stats_;
-  // S2c.5: job groups whose pump failed (exec_pool::take_failed), under stats_mu_.
-  uint64_t job_groups_failed_ = 0;
 };
 
 } // namespace cvc::state_exec
