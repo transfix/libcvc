@@ -409,7 +409,9 @@ bool exec_coordinator::pool_state::in_pool_work() const {
 }
 
 int exec_coordinator::pool_state::start_own(const std::string &script, execute_options opts) {
-  // `starting` dropped with the group's handle listed, or on a throw.
+  // `starting` dropped with the group's handle listed, or on a throw. Nothing allocates there
+  // (R2a N-4): the room is reserved before the execute, and no other start can take it, since
+  // only this thread starts one, outside pool work.
   struct started {
     pool_state &ps;
     const group_ref *route = nullptr;
@@ -420,6 +422,11 @@ int exec_coordinator::pool_state::start_own(const std::string &script, execute_o
       --ps.starting;
     }
   } done{*this};
+  own.reserve(own.size() + 1);
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    own_routes.reserve(own_routes.size() + 1);
+  }
   exec_group::options o;
   o.name = owner + ".own." + std::to_string(own_made++);
   o.owner = owner;
