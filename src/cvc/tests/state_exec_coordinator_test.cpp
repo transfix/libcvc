@@ -2551,6 +2551,85 @@ TEST(CoordinatorPool, ExpressionsAreRefusedAndOwnGroupSubmissionsForward) {
   EXPECT_EQ(w.coord.ps_all()[0].info.name, "forwarded");
 }
 
+// --- S2c (F1) ---
+// The review fixes for the coordinator on the pool (reviews R2a and R2b), each test naming its
+// finding. Counts and outcomes only; each wait is a hang guard.
+
+// R2a SF-1 and note 2: an own job's on_complete that submits an own-group job runs on the
+// attaching thread in pool work (inline in service_jobs' pump at threads 0, a host entry at threads
+// 2), so its submission is queued ({-1, accepted, node-A}) and starts at a later service_jobs.
+// Started inline it threw K-2 out of service_jobs (threads 0), or pushed to the own groups while
+// service_jobs went through them (threads 2). A chain of 6 such jobs, with 4 own-group jobs from
+// another thread meanwhile: all end terminated, and no own group is left.
+TEST(CoordinatorPool, CallbackOwnGroupSubmissionsAreQueued) {
+  for (const unsigned threads : {0u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    using jg = exec_coordinator::job_group;
+    constexpr std::size_t kChain = 6;
+    constexpr std::size_t kOther = 4;
+    std::mutex m;
+    std::vector<submit_result> from_callbacks;
+    int off_thread = 0; // callbacks run off the attaching thread
+    std::function<execute_options(std::size_t)> link;
+    const std::thread::id attaching = std::this_thread::get_id();
+    o_world w(threads); // after what its jobs' callbacks use, so it goes first
+    link = [&](std::size_t k) {
+      execute_options o = w.job("chain" + std::to_string(k));
+      if (k + 1 < kChain)
+        o.on_complete = [&, k](value_t) {
+          const submit_result r = w.coord.submit(kOCount, link(k + 1), jg::own);
+          std::lock_guard<std::mutex> lock(m);
+          from_callbacks.push_back(r);
+          if (std::this_thread::get_id() != attaching)
+            ++off_thread;
+        };
+      return o;
+    };
+    w.coord.attach_pool(w.app, 1);
+    const submit_result first = w.coord.submit(kOCount, link(0), jg::own);
+    ASSERT_TRUE(first.accepted) << first.error;
+    ASSERT_GE(first.pid, 0);
+    std::thread other([&] {
+      for (std::size_t k = 0; k < kOther; ++k)
+        w.coord.submit(kOCount, w.job("other" + std::to_string(k)), jg::own);
+    });
+    const auto settled = [&] {
+      std::lock_guard<std::mutex> lock(m);
+      return from_callbacks.size() == kChain - 1 && w.ends.count() == kChain + kOther &&
+             w.attached() == 1u;
+    };
+    std::string thrown;
+    const auto end = std::chrono::steady_clock::now() + kOCeiling;
+    while (!settled() && std::chrono::steady_clock::now() < end) {
+      try {
+        w.coord.service_jobs();
+        w.pool().wait_for_work(0.0005);
+      } catch (const std::exception &e) {
+        thrown = e.what();
+        break;
+      }
+    }
+    other.join();
+    EXPECT_EQ(thrown, "") << "service_jobs threw";
+    EXPECT_TRUE(settled()) << "the chain never ran to its end; " << w.seen();
+    {
+      std::lock_guard<std::mutex> lock(m);
+      EXPECT_EQ(off_thread, 0);
+      for (const submit_result &r : from_callbacks) {
+        EXPECT_TRUE(r.accepted) << r.error;
+        EXPECT_EQ(r.pid, -1) << "a callback's own-group job started inline";
+        EXPECT_EQ(r.node_id, "node-A");
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lock(w.ends.m);
+      for (const auto &[pid, status] : w.ends.ended)
+        EXPECT_EQ(status, process_status::terminated) << "pid " << pid;
+    }
+    EXPECT_EQ(w.coord.stats().submissions_accepted, kChain + kOther);
+  }
+}
+
 // --- S2c: across groups (S2.md 4) ---
 //
 // K's case (S2c.6: AR-7), written against S2c.0's declarations (exec_coordinator::attach_pool,

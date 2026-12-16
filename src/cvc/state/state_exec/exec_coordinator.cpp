@@ -31,6 +31,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace cvc::state_exec {
 
@@ -320,6 +321,12 @@ std::string what_of(std::exception_ptr e) {
 // lock, a spawn set's, an ingress mutex, its notifier's, the pool's). Nothing the coordinator posts
 // carries a done or hook of its own, so no post calls back into it; and it sends no message while
 // it holds any of these.
+//
+// Pool work (R2a SF-1): service_jobs, a pool callback (a deferred on_complete or a host body,
+// which pump_host, wait_for_work, with_group and detach run) and a pump of one of the coordinator's
+// groups (an inline on_complete, at threads 0) may run a job's callback on the attaching thread.
+// There an own-group submission is queued as another thread's is, and service_jobs holds no
+// iterator into `own` across a call that runs callbacks.
 struct exec_coordinator::pool_state {
   cvc::app *app = nullptr;
   std::thread::id attaching; // the thread that called attach_pool
@@ -339,6 +346,8 @@ struct exec_coordinator::pool_state {
   std::vector<own_group> own;
   std::vector<std::uint64_t> job_seen;
   std::uint64_t own_made = 0; // names
+  // The attaching thread's: service_jobs is on its stack (pool work, below).
+  bool servicing = false;
   std::mutex submit_mu;
   // Under mu: the own groups' handles (for any thread's reads), the own-group submissions queued
   // for service_jobs, and those being started now (counted by max_processes until their group's
@@ -353,6 +362,8 @@ struct exec_coordinator::pool_state {
   std::size_t starting = 0;
 
   bool on_attaching_thread() const noexcept { return std::this_thread::get_id() == attaching; }
+  // The attaching thread: whether it is inside pool work now (above).
+  bool in_pool_work() const;
   // Every group's handle: the job groups', then the own groups'.
   std::vector<group_ref> routes() const {
     std::vector<group_ref> out = job_routes;
@@ -360,13 +371,25 @@ struct exec_coordinator::pool_state {
     out.insert(out.end(), own_routes.begin(), own_routes.end());
     return out;
   }
-  // The attaching thread: run `script` in a group of its own, made and attached now; its pid.
-  // Consumes one `starting`, which the caller took.
+  // The attaching thread, outside pool work: run `script` in a group of its own, made and attached
+  // now; its pid. Consumes one `starting`, which the caller took.
   int start_own(const std::string &script, execute_options opts);
-  // The attaching thread, outside its pump: destroy own group `at` (detached first, unless
-  // take_failed did it); the next one.
-  std::vector<own_group>::iterator drop_own(std::vector<own_group>::iterator at);
+  // The attaching thread, outside its pump: destroy own group `g`, if it is one still (detached
+  // first, unless take_failed did it).
+  void drop_own(exec_group *g);
 };
+
+bool exec_coordinator::pool_state::in_pool_work() const {
+  if (servicing || cvc::detail::in_pool_callback(app))
+    return true;
+  for (const exec_group *g : job_groups)
+    if (g->pumping_here())
+      return true;
+  for (const own_group &o : own)
+    if (o.group && o.group->pumping_here())
+      return true;
+  return false;
+}
 
 int exec_coordinator::pool_state::start_own(const std::string &script, execute_options opts) {
   // `starting` dropped with the group's handle listed, or on a throw.
@@ -409,19 +432,21 @@ int exec_coordinator::pool_state::start_own(const std::string &script, execute_o
   return pid;
 }
 
-std::vector<exec_coordinator::pool_state::own_group>::iterator
-exec_coordinator::pool_state::drop_own(std::vector<own_group>::iterator at) {
-  std::unique_ptr<exec_group> g = std::move(at->group);
+void exec_coordinator::pool_state::drop_own(exec_group *g) {
+  const auto at =
+      std::find_if(own.begin(), own.end(), [&](const own_group &o) { return o.group.get() == g; });
+  if (at == own.end())
+    return;
+  std::unique_ptr<exec_group> held = std::move(at->group);
   {
     std::lock_guard<std::mutex> lock(mu);
-    const auto r = std::find(own_routes.begin(), own_routes.end(), g->route());
+    const auto r = std::find(own_routes.begin(), own_routes.end(), held->route());
     if (r != own_routes.end())
       own_routes.erase(r);
   }
-  const auto next = own.erase(at);
-  app->exec_pool().detach(*g); // nothing when take_failed detached it
-  g.reset();                   // its teardown kills and reaps what is left
-  return next;
+  own.erase(at);                  // before the detach, which runs the group's queued callbacks
+  app->exec_pool().detach(*held); // nothing when take_failed detached it
+  held.reset();                   // its teardown kills and reaps what is left
 }
 
 exec_coordinator::exec_coordinator() = default;
@@ -470,6 +495,13 @@ bool exec_coordinator::service_jobs() {
   assert(ps->on_attaching_thread() && "exec_coordinator::service_jobs: not the attaching thread");
   cvc::exec_pool &pool = ps->app->exec_pool();
   bool did = false;
+  // Pool work until it returns (the pool_state comment): a job's callback run here queues its
+  // own-group submissions and can't detach the pool.
+  struct servicing_scope {
+    bool &flag;
+    const bool outer;
+    ~servicing_scope() { flag = outer; }
+  } servicing{ps->servicing, std::exchange(ps->servicing, true)};
 
   // The groups pumped here (caller-pumped: threads 0, deterministic mode) and this thread's host
   // queue served: spawn_set::service()'s pass, widened to the own groups, with its result.
@@ -490,10 +522,9 @@ bool exec_coordinator::service_jobs() {
   // detached (a host attaches no other group on the coordinator's attaching thread).
   for (exec_group *failed : pool.take_failed()) {
     did = true;
-    const auto own = std::find_if(ps->own.begin(), ps->own.end(),
-                                  [&](const auto &o) { return o.group.get() == failed; });
-    if (own != ps->own.end()) {
-      ps->drop_own(own);
+    if (std::any_of(ps->own.begin(), ps->own.end(),
+                    [&](const pool_state::own_group &o) { return o.group.get() == failed; })) {
+      ps->drop_own(failed);
       continue;
     }
     if (std::find(ps->job_groups.begin(), ps->job_groups.end(), failed) == ps->job_groups.end()) {
@@ -517,8 +548,14 @@ bool exec_coordinator::service_jobs() {
     ps->app->log(1, note);
   }
 
-  // The own-group submissions queued by other threads, each in a group made now.
-  for (;;) {
+  // The own-group submissions queued (by other threads, or by callbacks in pool work), each in a
+  // group made now; those queued while this loop runs wait for the next service_jobs.
+  std::size_t left = 0;
+  {
+    std::lock_guard<std::mutex> lock(ps->mu);
+    left = ps->queued.size();
+  }
+  for (; left > 0; --left) {
     pool_state::queued_job job;
     {
       std::lock_guard<std::mutex> lock(ps->mu);
@@ -539,44 +576,52 @@ bool exec_coordinator::service_jobs() {
 
   // The ended jobs reaped, under each group's token, in a group whose published rows (S2-Q9) show
   // one the directory still has there; looked at once per publish of the group. An own group left
-  // with no process is destroyed.
+  // with no process is destroyed. with_group and drop_own's detach run callbacks: no iterator into
+  // `own` is held across them (R2a SF-1).
   const exec_directory &dir = ps->app->exec_router().directory();
-  const auto reap = [&](exec_group &g, std::uint64_t &seen, bool *empty) {
+  // Whether `g`'s rows show an ended job, once per publish (`seen`); runs no callback.
+  const auto ended = [&](exec_group &g, std::uint64_t &seen) {
     async_scheduler &s = g.sched();
     const std::uint64_t publishes = s.published().publishes;
     if (publishes == seen)
-      return;
+      return false;
     seen = publishes;
-    bool ended = false;
     for (const published_process &r : s.published_rows()) {
       if (!is_finished(r.status))
         continue;
       const std::optional<directory_entry> e = dir.find(r.pid);
-      if (e && e->group == g.route()) {
-        ended = true;
-        break;
-      }
+      if (e && e->group == g.route())
+        return true;
     }
-    if (!ended)
-      return;
+    return false;
+  };
+  // Reap `g`'s ended jobs; whether it has no process left.
+  const auto reap = [&](exec_group &g) {
     did = true;
+    bool empty = false;
     pool.with_group(g, [&] {
+      async_scheduler &s = g.sched();
       for (const process_info &info : s.list_processes())
         if (is_finished(info.status))
           s.reap(info.pid);
-      if (empty)
-        *empty = s.process_count() == 0 && s.live_processes() == 0;
+      empty = s.process_count() == 0 && s.live_processes() == 0;
     });
+    return empty;
   };
   for (std::size_t i = 0; i < ps->job_groups.size(); ++i)
-    reap(*ps->job_groups[i], ps->job_seen[i], nullptr);
-  for (auto it = ps->own.begin(); it != ps->own.end();) {
-    bool empty = false;
-    reap(*it->group, it->seen, &empty);
-    if (empty)
-      it = ps->drop_own(it);
-    else
-      ++it;
+    if (ended(*ps->job_groups[i], ps->job_seen[i]))
+      reap(*ps->job_groups[i]);
+  std::vector<exec_group *> owns; // by pointer, each found again in `own` before it is used
+  owns.reserve(ps->own.size());
+  for (const pool_state::own_group &o : ps->own)
+    owns.push_back(o.group.get());
+  for (exec_group *g : owns) {
+    const auto at = std::find_if(ps->own.begin(), ps->own.end(),
+                                 [&](const auto &o) { return o.group.get() == g; });
+    if (at == ps->own.end() || !ended(*g, at->seen))
+      continue;
+    if (reap(*g))
+      ps->drop_own(g);
   }
   return did;
 }
@@ -624,7 +669,10 @@ submit_result exec_coordinator::submit_pool(const std::string &script, const exe
   if (!ps)
     return {-1, false, "no scheduler attached", ""}; // detached meanwhile
   v.owner = ps->owner;
-  const bool start_here = where == job_group::own && ps->on_attaching_thread();
+  // An own group is made here only on the attaching thread outside pool work (the pool_state
+  // comment; R2a SF-1); elsewhere the job is queued for service_jobs.
+  const bool start_here =
+      where == job_group::own && ps->on_attaching_thread() && !ps->in_pool_work();
   int pid = -1;
   {
     std::lock_guard<std::mutex> admit(ps->submit_mu);
@@ -655,8 +703,8 @@ submit_result exec_coordinator::submit_pool(const std::string &script, const exe
         ps->queued.push_back({script, std::move(v)});
     }
   }
-  // An own group, made on the attaching thread now; from any other thread the job waits for the
-  // next service_jobs and the result is pending, as a forwarded submission's is.
+  // An own group, made on the attaching thread now; elsewhere the job waits for the next
+  // service_jobs and the result is pending, as a forwarded submission's is.
   if (start_here)
     pid = ps->start_own(script, std::move(v));
   {
