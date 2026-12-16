@@ -1449,7 +1449,27 @@ private:
   /// count fell to 0 erased; and the keys whose pending FIFO changed since the last publish,
   /// scheduler thread. publish_pending, called by publish_info, writes the first from the second.
   std::unordered_map<std::string, std::size_t> pub_pending_;
-  std::vector<std::string> pending_changed_;
+  /// Recorded only while the router is on (S2c-report D4), each key with its FIFO's size at its
+  /// last change ('#' keys, never routed, are not). The next publish takes every key instead when
+  /// the last one saw the router off (none recorded meanwhile), the router's epoch moved since (an
+  /// off and on again between two publishes moves it), or `all` is set (a record found no memory,
+  /// a teardown emptied the FIFOs).
+  struct pending_record {
+    std::unordered_map<std::string, std::size_t> keys;
+    bool on = false;         // the last publish saw the router on
+    bool all = false;        // the next publish takes every key
+    std::uint64_t epoch = 0; // the router's epoch at the last publish
+    /// `key`'s FIFO holds `size` now; never throws (no memory: `all`).
+    void note(const std::string &key, std::size_t size) noexcept {
+      if (key.find('#') != std::string::npos)
+        return;
+      try {
+        keys.insert_or_assign(key, size);
+      } catch (...) {
+        all = true;
+      }
+    }
+  } pending_changed_;
   void publish_pending();
   /// Publish at the run loop's end (S2-Q9): the summary always; the rows when the table's
   /// generation moved, their counters at most every 100 ms. Pump owner; nothing without a router.

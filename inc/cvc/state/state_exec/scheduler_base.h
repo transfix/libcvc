@@ -397,8 +397,9 @@ public:
   // subscribes at the home; deliver_to_receivers posts a send to the home and returns 0 once the
   // home took it, or -1 when the home's ingress refused it (its cap: msg-send's "ingress full") or
   // no home is left (~app);
-  // pop_pending_message finds nothing and pending_message_count gives 0 for such a key (S2c reads
-  // the home's published count, MS-11). Never for a '#' key.
+  // pop_pending_message finds nothing for such a key, and pending_message_count gives the count
+  // its home last published (MS-11: at most a pump stale; 0 once that home is closed). Never for
+  // a '#' key.
   virtual bool receive_message(int pid, const std::string &path) = 0;
   virtual int deliver_to_receivers(const std::string &path, const value_t &msg) = 0;
   virtual std::optional<value_t> pop_pending_message(const std::string &path) = 0;

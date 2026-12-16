@@ -1593,10 +1593,13 @@ int async_scheduler::deliver_home(const std::string &path, const value_t &msg, b
   // and counted; an uncapped one (rehomed: its old home had accepted it) goes past the cap.
   if (woken == 0 && remote == 0) {
     auto &q = pending_messages_[path];
-    if (uncapped || max_pending_messages == 0 || q.size() < max_pending_messages)
+    if (uncapped || max_pending_messages == 0 || q.size() < max_pending_messages) {
       q.push_back(msg);
-    else
+      if (routing_on())
+        pending_changed_.note(path, q.size()); // for the next publish (MS-11)
+    } else {
       ingress_counts_.pending_dropped.fetch_add(1, std::memory_order_relaxed);
+    }
   }
   return woken + static_cast<int>(remote);
 }
@@ -1635,27 +1638,89 @@ std::optional<value_t> async_scheduler::pop_pending_message(const std::string &p
     return std::nullopt;
   auto msg = std::move(it->second.front());
   it->second.pop_front();
+  if (routing_on())
+    pending_changed_.note(path, it->second.size()); // MS-11
   if (it->second.empty())
     pending_messages_.erase(it);
   return msg;
 }
 
 std::size_t async_scheduler::pending_message_count(const std::string &path) const {
-  if (homed_elsewhere(path, nullptr))
-    return 0; // at its home (S2c reads the home's published count, MS-11)
+  // A key homed in another group: the count its home last published, at most a pump stale
+  // (MS-11, S2c-report D4); 0 once that home is closed. The home is the cache's, as every message
+  // operation's here.
+  if (group_ref home; homed_elsewhere(path, &home)) {
+    std::size_t n = 0;
+    home.visit([&](async_scheduler &s) { n = s.published_pending(path); });
+    return n;
+  }
   auto it = pending_messages_.find(path);
   if (it == pending_messages_.end())
     return 0;
   return it->second.size();
 }
 
-// S2c.0 stubs (S2c.2, MS-11, builds them): nothing is published yet.
 std::size_t async_scheduler::published_pending(const std::string &key) const {
-  (void)key;
-  return 0;
+  std::lock_guard<std::mutex> lock(pub_mu_);
+  const auto it = pub_pending_.find(key);
+  return it == pub_pending_.end() ? 0 : it->second;
 }
 
-void async_scheduler::publish_pending() {}
+void async_scheduler::publish_pending() {
+  // publish_info's (a router set), at the run loop's end. Off, nothing reads the counts (no group
+  // has a key homed elsewhere: RT-1) and nothing is recorded: what was published goes.
+  pending_record &r = pending_changed_;
+  if (!routing_on()) {
+    if (!r.keys.empty())
+      r.keys.clear();
+    if (r.on) {
+      std::unordered_map<std::string, std::size_t> old;
+      {
+        std::lock_guard<std::mutex> lock(pub_mu_);
+        old.swap(pub_pending_); // freed outside the lock
+      }
+      r.on = false;
+    }
+    return;
+  }
+  const std::uint64_t epoch = router_->epoch();
+  try {
+    if (!r.on || r.all || epoch != r.epoch) {
+      // Every key: their FIFOs may have changed unrecorded since the last publish. The router is
+      // off only while no group but group 0 registered (no reader), and that ends with an epoch
+      // move.
+      std::unordered_map<std::string, std::size_t> counts;
+      for (const auto &[key, q] : pending_messages_)
+        if (!q.empty() && key.find('#') == std::string::npos)
+          counts.emplace(key, q.size());
+      std::lock_guard<std::mutex> lock(pub_mu_);
+      pub_pending_.swap(counts); // the old counts are freed after the lock, as counts goes
+    } else if (!r.keys.empty()) {
+      // The changed keys, a zero erasing; a new key's node moves over (no allocation under the
+      // lock but a rehash).
+      std::lock_guard<std::mutex> lock(pub_mu_);
+      for (auto it = r.keys.begin(); it != r.keys.end();) {
+        const auto at = it++;
+        if (at->second == 0)
+          pub_pending_.erase(at->first);
+        else if (const auto p = pub_pending_.find(at->first); p != pub_pending_.end())
+          p->second = at->second;
+        else
+          pub_pending_.insert(r.keys.extract(at));
+      }
+    }
+    if (!r.keys.empty())
+      r.keys.clear();
+    r.on = true;
+    r.all = false;
+    r.epoch = epoch;
+  } catch (...) {
+    // No memory (it must not throw out of publish_info): the next publish takes every key.
+    r.keys.clear();
+    r.on = true; // what was published (partly updated) goes once the router is off
+    r.all = true;
+  }
+}
 
 std::size_t async_scheduler::total_pending_messages() const {
   std::size_t total = 0;
@@ -2204,6 +2269,8 @@ void async_scheduler::park_restored_receiver(process &p) {
     p.recv_deadline.reset();
     procs_.set_status(p, process_status::ready);
     queue->second.pop_front();
+    if (routing_on())
+      pending_changed_.note(key, queue->second.size()); // MS-11
     if (queue->second.empty())
       pending_messages_.erase(queue);
   } else if (routing_on()) {
@@ -2923,6 +2990,8 @@ std::vector<family_messages> async_scheduler::take_pending_messages(
     if (drop < q.size())
       since.push_back({it->first, std::vector<value_t>(
                                       q.begin() + static_cast<std::ptrdiff_t>(drop), q.end())});
+    if (routing_on())
+      pending_changed_.note(it->first, 0); // MS-11
     it = pending_messages_.erase(it);
   }
   std::sort(since.begin(), since.end(),

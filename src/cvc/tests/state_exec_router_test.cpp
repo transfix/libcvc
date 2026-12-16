@@ -6409,3 +6409,182 @@ TEST(OwnerRowsC, AProcessMidMoveIsListedOnceWhereTheDirectoryHasIt) {
 }
 
 } // namespace c_tests
+
+// --- S2c (R) ---
+// S2c.2's msg-pending across groups (MS-11; S2c-report D4): while the router is on, a home
+// publishes, at each run loop's end, the pending count of every key whose FIFO changed since its
+// last publish; msg-pending in a group the key is not homed in reads it.
+
+// A home's published counts follow its FIFOs a pump behind: host posts with no receiver, a pop, a
+// receive, a requeue at the front, a family's keys taken by a move, and the last pop (the key
+// erased). A key never sent on, and a '#' key, read 0, here and through the router.
+TEST(RouterS2cR, AHomePublishesItsPendingCountsAtEachPump) {
+  cvc::app app;
+  r_world h(app, "h", {"h"}); // a prefix: the router on
+  ASSERT_TRUE(app.exec_router().active());
+  for (const char *m : {"a", "b", "c"})
+    ASSERT_TRUE(h.sched->post_message("h.k", str(m)));
+  ASSERT_TRUE(h.sched->post_message("h.r#1", str("reply")));
+  h.sched->drain_ingress(); // queued, and no run loop has ended since
+  EXPECT_EQ(h.sched->pending_message_count("h.k"), 3u);
+  EXPECT_EQ(h.sched->published_pending("h.k"), 0u) << "published before a run loop ended";
+  h.pump();
+  EXPECT_EQ(h.sched->published_pending("h.k"), 3u);
+  EXPECT_EQ(app.exec_router().published_pending("h.k"), 3u);
+  EXPECT_EQ(h.sched->published_pending("h.none"), 0u);
+  EXPECT_EQ(app.exec_router().published_pending("h.none"), 0u);
+  EXPECT_EQ(h.sched->published_pending("h.r#1"), 0u) << "a '#' key is never routed";
+  EXPECT_EQ(app.exec_router().published_pending("h.r#1"), 0u);
+
+  ASSERT_TRUE(h.sched->pop_pending_message("h.k"));
+  EXPECT_EQ(h.sched->published_pending("h.k"), 3u) << "changed before its next publish";
+  h.pump();
+  EXPECT_EQ(h.sched->published_pending("h.k"), 2u);
+  const int pid = h.submit(R"((msg-recv "h.k"))");
+  h.pump();
+  ASSERT_TRUE(se::is_finished(h.status(pid)));
+  EXPECT_EQ(h.sched->published_pending("h.k"), 1u);
+  ASSERT_TRUE(h.sched->post_route(entry(route_kind::requeue, "h.k", str("z"))));
+  h.pump();
+  EXPECT_EQ(h.sched->published_pending("h.k"), 2u);
+
+  ASSERT_TRUE(h.sched->post_message("h.fam.box", str("x")));
+  h.pump();
+  EXPECT_EQ(h.sched->published_pending("h.fam.box"), 1u);
+  const std::vector<std::string> roots{"h.fam"};
+  EXPECT_EQ(h.sched->take_pending_messages(roots, {}).size(), 1u);
+  h.pump();
+  EXPECT_EQ(h.sched->published_pending("h.fam.box"), 0u);
+
+  EXPECT_EQ(drain_fifo(*h.sched, "h.k"), (std::vector<std::string>{"z", "c"}));
+  h.pump();
+  EXPECT_EQ(h.sched->published_pending("h.k"), 0u);
+  EXPECT_EQ(app.exec_router().published_pending("h.k"), 0u);
+}
+
+// msg-pending in a group the key is not homed in reads its home's published count (MS-11): 0 until
+// the home applied the sends and published, then each change one pump of the home later (here a
+// receive in the reader's group, which its home answers from the FIFO).
+TEST(RouterS2cR, MsgPendingElsewhereReadsTheHomesCount) {
+  cvc::app app;
+  r_world h(app, "h", {"h"}), r(app, "r");
+  const auto pending = [&] {
+    const int pid = r.submit(R"((msg-pending "h.k"))");
+    r.pump();
+    const std::optional<value_t> n = r.sched->get_result(pid);
+    return n ? se::to_string(*n) : std::string("(no result)");
+  };
+  const int ps = r.submit(R"((begin (msg-send "h.k" "a") (msg-send "h.k" "b") "sent"))");
+  r.pump();
+  ASSERT_EQ(r.result(ps), "sent");
+  EXPECT_EQ(pending(), "0") << "its home has not applied the sends";
+  h.pump();
+  EXPECT_EQ(pending(), "2");
+  EXPECT_EQ(r.sched->pending_message_count("h.k"), 2u);
+  EXPECT_EQ(r.sched->total_pending_messages(), 0u) << "the FIFO is at the home";
+
+  const int pr = r.submit(kReceive);
+  r.pump(); // subscribes at h
+  EXPECT_EQ(pending(), "2") << "its home has not answered";
+  h.pump(); // answers from its FIFO: one left
+  r.pump();
+  EXPECT_EQ(r.result(pr), "a");
+  EXPECT_EQ(pending(), "1");
+  EXPECT_EQ(drain_fifo(*h.sched, "h.k"), (std::vector<std::string>{"b"}));
+  EXPECT_EQ(pending(), "1") << "a pump stale";
+  h.pump();
+  EXPECT_EQ(pending(), "0");
+}
+
+// The router turning on: a home's FIFOs that changed while it was off were never recorded, so the
+// first publish with it on takes every key. An off and on again between two publishes moves the
+// router's epoch, which does the same; and a publish with it off drops what was published.
+TEST(RouterS2cR, KeysPendingBeforeTheRouterTurnedOnArePublished) {
+  cvc::app app;
+  r_world g0(app);
+  ASSERT_TRUE(g0.sched->post_message("q.k", str("a")));
+  ASSERT_TRUE(g0.sched->post_message("q.k", str("b")));
+  g0.pump();
+  ASSERT_FALSE(app.exec_router().active());
+  EXPECT_EQ(g0.sched->published_pending("q.k"), 0u) << "published with the router off";
+  auto p = std::make_unique<r_world>(app, "p", std::vector<std::string>{"p"}); // on
+  g0.pump(); // nothing changed since its last publish
+  EXPECT_EQ(g0.sched->published_pending("q.k"), 2u);
+  EXPECT_EQ(p->sched->pending_message_count("q.k"), 2u) << "homed at group 0 for p";
+
+  p.reset(); // off
+  ASSERT_FALSE(app.exec_router().active());
+  ASSERT_TRUE(g0.sched->pop_pending_message("q.k"));                        // not recorded
+  p = std::make_unique<r_world>(app, "p2", std::vector<std::string>{"p2"}); // on again
+  g0.pump();
+  EXPECT_EQ(g0.sched->published_pending("q.k"), 1u) << "a change made while off was missed";
+  EXPECT_EQ(p->sched->pending_message_count("q.k"), 1u);
+
+  p.reset();
+  g0.pump(); // off
+  EXPECT_EQ(g0.sched->published_pending("q.k"), 0u) << "kept with the router off";
+  EXPECT_EQ(g0.sched->pending_message_count("q.k"), 1u);
+}
+
+// RT-1: with group 0 alone, msg-pending reads the local FIFO as today, nothing is published, and
+// the router is never consulted, exec_router::published_pending's included.
+TEST(RouterS2cR, OneGroupPublishesNothingAndNeverConsults) {
+  cvc::app app;
+  r_world g0(app);
+  const int pid = g0.submit(R"((begin (msg-send "z" "a") (msg-send "z" "b") (msg-pending "z")))");
+  g0.pump();
+  const std::optional<value_t> n = g0.sched->get_result(pid);
+  ASSERT_TRUE(n);
+  EXPECT_EQ(se::to_string(*n), "2");
+  EXPECT_EQ(g0.sched->published_pending("z"), 0u);
+  EXPECT_EQ(app.exec_router().published_pending("z"), 0u);
+  EXPECT_FALSE(app.exec_router().active());
+  EXPECT_EQ(app.exec_router().consulted(), 0u);
+}
+
+// On a continuous pool (threads 0, 1, 2, 4): a process in R polls (msg-pending) of a key homed at H
+// while S sends to it, and sees every message once H applied and published them: read on R's
+// thread from H's publish on another. CVC_ROUTER_R_THREADS=<n> runs one thread count.
+TEST(RouterS2cR, MsgPendingElsewhereOnAPool) {
+  std::vector<unsigned> counts{0, 1, 2, 4};
+  if (const char *v = std::getenv("CVC_ROUTER_R_THREADS"); v && *v)
+    counts = {static_cast<unsigned>(std::strtoul(v, nullptr, 10))};
+  constexpr int kMessages = 200;
+  for (const unsigned threads : counts) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    cvc::app app;
+    cvc::state::instance(app)("state_exec.defaults.limits.async_steps_per_cpu_ms")
+        .value(std::string("0"));
+    cvc::pool_options opts;
+    opts.threads = threads;
+    opts.pump_steps = 97;
+    opts.pump_seconds = std::numeric_limits<double>::infinity();
+    cvc::exec_pool &pool = app.exec_pool(opts);
+    r_world h(app, "h", {"h"}), r(app, "r"), s(app, "s");
+    const std::string n = std::to_string(kMessages);
+    const int pr = r.submit("(begin (set seen 0) (while (< seen " + n +
+                            ") (begin (set seen (msg-pending \"h.k\")) (if (< seen " + n +
+                            ") (sleep 0.001) nil))) seen)");
+    const int ps =
+        s.submit("(begin (for i (range " + n + ") (msg-send \"h.k\" (str i))) \"sent\")");
+    for (r_world *w : {&h, &r, &s})
+      pool.attach(*w->group);
+    bool done = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!done &&
+           std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60)) { // hang guard
+      if (!pool.pump_host(std::numeric_limits<double>::infinity()))
+        pool.wait_for_work(0.01);
+      pool.with_group(*r.group, [&] { done = se::is_finished(r.status(pr)); });
+    }
+    for (r_world *w : {&h, &r, &s})
+      pool.detach(*w->group);
+    ASSERT_TRUE(done) << "the reader never saw every message";
+    const std::optional<value_t> seen = r.sched->get_result(pr);
+    ASSERT_TRUE(seen);
+    EXPECT_EQ(se::to_string(*seen), n);
+    EXPECT_EQ(s.result(ps), "sent");
+    EXPECT_EQ(h.sched->pending_message_count("h.k"), static_cast<std::size_t>(kMessages));
+    EXPECT_EQ(h.sched->published_pending("h.k"), static_cast<std::size_t>(kMessages));
+  }
+}
