@@ -41,6 +41,10 @@ namespace detail {
 bool in_pool_callback(const cvc::app *app) noexcept; // below
 } // namespace detail
 
+// Only app::exec_pool() reads the tree's keys into these (state_exec.threads, cpu_set,
+// deterministic, worker_class and groups.priority_weights, td 4.13): a pool built with options
+// given (app::exec_pool(opts), pycvc's ExecPool(threads=N)) takes them as given, with none of the
+// tree's merged in.
 struct pool_options {
   // threads: auto.
   static constexpr unsigned auto_threads = static_cast<unsigned>(-1);

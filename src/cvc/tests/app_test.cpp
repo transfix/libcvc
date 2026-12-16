@@ -3887,3 +3887,36 @@ TEST(AppExecPool, S2cP_TheTreeSetsTheWorkerClass) {
       << logged;
 #endif
 }
+
+// --- S2c (F2) ---
+
+// R2b N-5: app::exec_pool(opts) on a pool built already logs that the options given now are not
+// applied when one differs from those it was built with, S2c's priority_weights and worker_class
+// included (before, only threads, placement, deterministic and inline_below were compared). The
+// same options again log nothing.
+TEST(AppExecPool, F2_ABuiltPoolNotesUnappliedWeightsAndClass) {
+  for (const char *field : {"priority_weights", "worker_class"}) {
+    SCOPED_TRACE(field);
+    app a;
+    const std::string log_key("f2_log");
+    a.data(log_key, std::string());
+    a.properties("system.log_output", log_key);
+    const cvc::pool_options built; // no workers: the build changes nothing it is given
+    a.exec_pool(built);
+    const std::string before = a.data<std::string>(log_key);
+    a.exec_pool(built);
+    EXPECT_EQ(a.data<std::string>(log_key), before) << "the same options were noted";
+    cvc::pool_options now = built;
+    if (std::string(field) == "priority_weights")
+      now.priority_weights = !built.priority_weights;
+    else
+      now.worker_class = cvc::thread_class::background;
+    a.exec_pool(now);
+    EXPECT_EQ(a.exec_pool().options().priority_weights, built.priority_weights);
+    EXPECT_EQ(a.exec_pool().options().worker_class, built.worker_class);
+#ifndef USING_LOG4CPLUS_DEFAULT
+    const std::string after = a.data<std::string>(log_key);
+    EXPECT_NE(after.find("exec_pool: built already", before.size()), std::string::npos) << after;
+#endif
+  }
+}
