@@ -352,14 +352,8 @@ std::shared_ptr<cvc::height_field> make_height_field(cvc::app &, const SceneHeig
   if (hf.generator != "dem")
     throw std::runtime_error("a DEM's samples make the dem generator's ground, not the '" +
                              hf.generator + "' generator's");
-  if (dem.ZDim() != 1 || dem.voxelType() != cvc::Float || dem.XDim() < 2 || dem.YDim() < 2 ||
-      dem.XDim() > 0x7fffffffu || dem.YDim() > 0x7fffffffu)
-    throw std::runtime_error("a DEM of " + std::to_string(dem.XDim()) + " x " +
-                             std::to_string(dem.YDim()) + " x " + std::to_string(dem.ZDim()) + " " +
-                             dem.voxelTypeStr() + " samples, not a grid of floats");
-  const int cols = static_cast<int>(dem.XDim()), rows = static_cast<int>(dem.YDim());
-  std::vector<float> samples(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
-  std::memcpy(samples.data(), *dem, samples.size() * sizeof(float));
+  int rows = 0, cols = 0;
+  std::vector<float> samples = dem_samples(dem, rows, cols);
   return height_field_over(
       hf, cvc::world::dem_terrain(terrain_params(hf), std::move(samples), rows, cols, name));
 }
@@ -806,6 +800,19 @@ cvc::volume dem_from_bytes(cvc::app &app, const std::string &name, const std::st
   return cvc::volume(app, reinterpret_cast<const unsigned char *>(h.data()),
                      cvc::dimension(cols, rows, 1), cvc::Float,
                      cvc::bounding_box(0, 0, 0, cols - 1, rows - 1, 0));
+}
+
+std::vector<float> dem_samples(const cvc::volume &dem, int &rows, int &cols) {
+  if (dem.ZDim() != 1 || dem.voxelType() != cvc::Float || dem.XDim() < 2 || dem.YDim() < 2 ||
+      dem.XDim() > 0x7fffffffu || dem.YDim() > 0x7fffffffu)
+    throw std::runtime_error("a DEM of " + std::to_string(dem.XDim()) + " x " +
+                             std::to_string(dem.YDim()) + " x " + std::to_string(dem.ZDim()) + " " +
+                             dem.voxelTypeStr() + " samples, not a grid of floats");
+  cols = static_cast<int>(dem.XDim());
+  rows = static_cast<int>(dem.YDim());
+  std::vector<float> samples(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
+  std::memcpy(samples.data(), *dem, samples.size() * sizeof(float));
+  return samples;
 }
 
 cvc::volume read_scene_source_dem(cvc::app &app, const SceneSourceOrigin &o, const std::string &key,

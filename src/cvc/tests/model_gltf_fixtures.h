@@ -9,9 +9,9 @@
 */
 
 // model_gltf_fixtures.h -- glTF 2.0 files built in code for the tests: a model with a clip over its
-// nodes and a morph target (clip_gltf), and a skinned one (skin_gltf). Each stands alone (its
-// buffer a data: URI), so it reads from memory as ".gltf". model_test reads them; the sandbox's
-// readers test reads them in a sandbox process.
+// nodes and a morph target (clip_gltf), a skinned one (skin_gltf) and a building library
+// (buildings_gltf). Each stands alone (its buffer a data: URI), so it reads from memory as
+// ".gltf". model_test reads them; the sandbox's readers test reads them in a sandbox process.
 #ifndef CVC_TESTS_MODEL_GLTF_FIXTURES_H
 #define CVC_TESTS_MODEL_GLTF_FIXTURES_H
 
@@ -189,6 +189,36 @@ inline std::string skin_gltf() {
          s(a_t1) + R"(, "output": )" + s(a_turn) + R"(}]}],
  )" + b.tail() +
          "}";
+}
+
+// A building library (cvc::world::load_building_library): three meshes, each a tetrahedron on its
+// own node. Two are building "b1"'s, its walls and its roof (an archetype is the meshes named up
+// to their last '_'), the third building "b2"'s.
+inline std::string buildings_gltf() {
+  gltf_bin b;
+  const float walls[12] = {0, 0, 0, 8, 0, 0, 0, 6, 0, 0, 0, 10};
+  const float roof[12] = {0, 0, 10, 8, 0, 10, 0, 6, 10, 4, 3, 13};
+  const float body[12] = {0, 0, 0, 5, 0, 0, 0, 5, 0, 2, 2, 20};
+  const unsigned short idx[12] = {0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3};
+  const auto positions = [&b](const float *p, const std::string &bounds) {
+    return b.add(p, 12 * sizeof(float),
+                 R"("componentType": 5126, "count": 4, "type": "VEC3", )" + bounds);
+  };
+  const int a_walls = positions(walls, R"("min": [0, 0, 0], "max": [8, 6, 10])");
+  const int a_roof = positions(roof, R"("min": [0, 0, 10], "max": [8, 6, 13])");
+  const int a_body = positions(body, R"("min": [0, 0, 0], "max": [5, 5, 20])");
+  const int a_idx =
+      b.add(idx, sizeof idx, R"("componentType": 5123, "count": 12, "type": "SCALAR")");
+  const auto mesh = [a_idx](const std::string &name, int a) {
+    return R"({"name": ")" + name + R"(", "primitives": [{"attributes": {"POSITION": )" +
+           std::to_string(a) + R"(}, "indices": )" + std::to_string(a_idx) + "}]}";
+  };
+  return R"({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0, 1, 2]}],
+ "nodes": [{"name": "b1_walls", "mesh": 0}, {"name": "b1_roof", "mesh": 1},
+           {"name": "b2_body", "mesh": 2}],
+ "meshes": [)" +
+         mesh("b1_walls", a_walls) + ", " + mesh("b1_roof", a_roof) + ", " +
+         mesh("b2_body", a_body) + "],\n " + b.tail() + "}";
 }
 
 } // namespace cvc_test

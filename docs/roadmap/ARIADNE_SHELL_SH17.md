@@ -2372,9 +2372,9 @@ track's model, and a `dem` heightfield's `.npy`.
     as its codec writes it, and its clip track poses it as the node read here;
   - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a `dem`
     heightfield is drawn from the samples the route sent, asked as `dem` with its file's bytes.
-- **Left for later** (SH17d-6f, after SH17d-6e): a `generated_world` node's `terrain_file` and
-  its building library (`scene_generated_world.cpp`: `resolve_to_file`, then the world builder's
-  `read_npy`) are still read in the shell for a node in a process. They are a stranger's files
+- **Left for later** (SH17d-6f, below): a `generated_world` node's `terrain_file` and its
+  building library (`scene_generated_world.cpp`: `resolve_to_file`, then the world builder's
+  `read_npy`) were still read in the shell for a node in a process. They are a stranger's files
   parsed in the shell for an application in a process of its own, as 6e's generators' were.
 
 **SH17d-6e: the mesh and sdf data generators' files, parsed in the process.** `data: { generate:
@@ -2413,6 +2413,55 @@ sandbox refuses one at mount); this is a local document's, run in its own proces
   node; `stanford.bunny` is made here with nothing asked; a sandboxed caller's same request is a
   dataset of its own, asked for with its principal; a request whose scope has no route fails
   saying so.
+
+**SH17d-6f: a generated world's DEM and building library, parsed in the process.** A
+`generated_world` node reads two files its document names: its `terrain_file`, the `dem`
+generator's `.npy`, read by the world builder (`read_npy`), and its `building_library`, a glTF
+model made into building archetypes (`load_building_library`, `cvc::read_model`). For a node of
+an application in a process of its own (`SceneNode::process`) both were parsed in the shell.
+
+- **Where a world is made.** Four places, all now the same: the node's first world
+  (`first_generated_world`), a rebuild in the core runtime (`GeneratedWorldRuntime`) and in
+  cvcGL's node (`WorldTask`, stepped on the pool), and a world dataset (`data: { generate:
+  generated_world }`, `generated_world_dataset`, for a request with `DataSpec::process`).
+- **The DEM.** The world's spec and id still take the file's bytes, hashed here; nothing is parsed
+  to hash it. The relief is made from samples the process read: `generated_world_terrain` gives
+  the builder a terrain generator (`world_builder`'s and `generate_world`'s new `terrain`, which
+  takes the place of the app's `p.terrain` one) that asks the scope's route for the file as
+  `dem` (`read_scene_source_dem`, key `terrain_file`, under the name the document gives it) and
+  lays its samples out as the built-in `dem` generator does (`cvc::world::dem_generator`, which
+  `dem_terrain` now uses too). It reads as the builder makes the relief, so cvcGL's node asks on
+  the pool, not the frame thread. Another generator's `terrain_file` is refused, as 6d refuses a
+  heightfield's (*its 'fbm' generator's file is not read in its sandbox process*): a generator
+  the host registers takes the path, and would parse the file here.
+- **The building library.** The node's own is resolved here and asked of the process as a
+  `model` (`read_scene_source_model`, key `building_library`); its archetypes are made here from
+  the checked model that comes back (`building_library_from_model`, which reads its meshes' names
+  and geometry, both of which cvc.model.v1 carries). Each is read once per process and bytes,
+  kept in an app slot for as long as the app, as `building_library_at` keeps those read here. One
+  the process cannot read, or that holds no buildings, is warned of and the search goes on where
+  every host looks (`building_library_search`: $CVC_NAV_BUNDLE, the wasm mount), which are this
+  host's own files and read here, as before. A spec that names a library anywhere else (a
+  followed world's) has it parsed in the process too.
+- **Never here instead.** With no route for its scope the relief fails, *terrain_file 'dem.npy':
+  its sandbox process is not running*, and the node starts from the default ground saying so, as
+  for any generator that fails; a world dataset's request fails.
+- **Unchanged.** `sandbox_programs.cpp`, `ariadne.cpp`, the sandbox's format list and the
+  process's readers: the `dem` and `model` asks are 6d's. A node's `world: { spec, registry }`
+  files are JSON the shell reads, as it reads the document.
+- **Tested**:
+  - in `world_generated_test`: a DEM given through `dem_generator` makes the world its file
+    makes, its city and ground, stepped or not, and the app's own `dem` is not asked;
+  - in `ariadne_scene_world_test`, through a route that records what it is asked and answers as
+    the process does: a world in a process asks for its DEM as `terrain_file` and makes the world
+    the file makes here (the same id and ground); with no process running it says so and starts
+    from the default ground; an `fbm` world's `terrain_file` is refused and nothing asked; its
+    library is asked as `building_library`, and one the process cannot read is warned of and left
+    out of the spec; a world dataset's DEM is asked under its store node, the dataset's files
+    equal those made here, and with no process running it fails saying so;
+  - in `ariadne_sandbox_readers_test`, in a real `ari-sandbox-test`: a world's DEM and building
+    library (a glTF of two buildings, three meshes) read there make the world they make here, the
+    same spec id, archetypes, buildings and ground.
 
 ### 5.6 As built in SH17f
 

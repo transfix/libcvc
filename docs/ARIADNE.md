@@ -8819,6 +8819,12 @@ processes.max    the most such processes at once (16); past it, a document is re
 - **Its generated meshes** (SH17d-6e). The mesh file a `data: { generate: mesh }` or `{ generate:
   sdf }` entry names is parsed in its process too; the decimating, fitting and SDF are done in the
   shell from what comes back. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6e.)
+- **Its generated worlds** (SH17d-6f). A `generated_world` node's `terrain_file` (the `dem`
+  generator's `.npy`) and `building_library` are parsed in its process too, and a world dataset's
+  (`data: { generate: generated_world }`); the world is built in the shell from what comes back.
+  Another generator's `terrain_file` is refused. A library where every host looks
+  (`$CVC_NAV_BUNDLE`) is the host's own, read in the shell. (`ARIADNE_SHELL_SH17.md` 5.5,
+  SH17d-6f.)
 - **Moving one out** (SH17f). A document from a file or the network that runs in the shell's
   process (it opened while `own` was off) moves to a process of its own while it runs: from its
   menu's *Move to its own process*, and by itself when `own` is turned on. Its programs move as
