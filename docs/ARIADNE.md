@@ -8800,9 +8800,13 @@ processes.max    the most such processes at once (16); past it, a document is re
   comes back once it has checked it; what it holds of them counts toward the application's memory.
   A built-in mesh (`stanford.bunny`) has no file and is made in the shell, as before. None is read
   in the shell's process instead: one that cannot be parsed there is not drawn, and
-  says why. Two are not read there yet, and say so: a model's animation clips (the node is drawn,
-  and a clip track on it does not play) and a heightfield's DEM `file:` (the node is not drawn).
-  (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6a.)
+  says why. A mesh's texture coordinates come back with it. (`ARIADNE_SHELL_SH17.md` 5.5,
+  SH17d-6a.)
+- **Its clips and DEMs** (SH17d-6d). The model a clip track poses (its clips, skins and morph
+  targets) is read in its process too, and checked whole before the shell decodes it: every index
+  in range, its nodes one tree, what it draws within the caps. A `dem` heightfield's `.npy` is
+  read there and only its samples come back; the shell builds the ground from them. Another
+  generator's `file:` is not read, and says so. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6d.)
 - **Its procedural nodes** (SH17d-6b). What the shell computes for a scene's procedural nodes has
   caps: a `forest_trees`' 500 trees of at most 5 levels and 4 branches, a `nav_swarm`'s 5000
   agents on a grid of at most 256, a `generated_world`'s 5000 trees, 2000 rocks, 1000 buildings and

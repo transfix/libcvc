@@ -763,7 +763,7 @@ static void test_scene_sources_from_a_process(cvc::app &app) {
     return path;
   };
   const std::string mesh = junk("ari_routed.off"), tex = junk("ari_routed.png"),
-                    vol = junk("ari_routed.rawiv");
+                    vol = junk("ari_routed.rawiv"), dem = junk("ari_routed.npy");
   std::vector<ca::SceneSourceAsk> asks;
   ca::set_scene_source_route(app, "ui.p", [&asks](cvc::app &a, const ca::SceneSourceAsk &ask) {
     asks.push_back(ask);
@@ -777,6 +777,12 @@ static void test_scene_sources_from_a_process(cvc::app &app) {
       d.mesh = quad;
     } else if (ask.as == "volume") {
       d.volume = std::make_shared<const cvc::volume>(a, cvc::dimension(4, 5, 6), cvc::Float);
+    } else if (ask.as == "dem") { // SH17d-6d a DEM's samples: 3 x 3, rising to the east
+      auto v = std::make_shared<cvc::volume>(a, cvc::dimension(3, 3, 1), cvc::Float);
+      for (int j = 0; j < 3; ++j)
+        for (int i = 0; i < 3; ++i)
+          (*v)(i, j, 0, 10.0 * i);
+      d.volume = v;
     } else {
       d.picture = std::make_shared<const cvc::image>(4, 4);
     }
@@ -806,6 +812,16 @@ static void test_scene_sources_from_a_process(cvc::app &app) {
   s.sdf_dim = 8;
   s.process = "ui.p";
   scene.nodes.push_back(s);
+  SceneNode land; // SH17d-6d the dem generator's ground, its samples read in its process
+  land.id = "land";
+  land.type = "geometry";
+  land.has_heightfield = true;
+  land.heightfield.size = 100.0f;
+  land.heightfield.resolution = 5;
+  land.heightfield.generator = "dem";
+  land.heightfield.file = dem;
+  land.process = "ui.p";
+  scene.nodes.push_back(land);
   SceneNode bunny; // a built-in mesh: no file, nothing to send
   bunny.id = "bunny";
   bunny.type = "geometry";
@@ -832,6 +848,18 @@ static void test_scene_sources_from_a_process(cvc::app &app) {
   auto bn = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(sg.getGraphics("bunny"));
   chk(bn && bn->getGeometry() && bn->getGeometry()->const_points().size() > 1000,
       "a built-in mesh is made here, with no file to send its process");
+  auto ln = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(sg.getGraphics("land"));
+  bool rises = ln && ln->getGeometry() && ln->getGeometry()->const_points().size() == 25;
+  if (rises) { // the DEM rises to the east: the east half stands above the west
+    double east = 0.0, west = 0.0;
+    for (const auto &pt : ln->getGeometry()->const_points())
+      if (pt[0] > 0.0)
+        east += pt[2];
+      else if (pt[0] < 0.0)
+        west += pt[2];
+    rises = east > west;
+  }
+  chk(rises, "a routed DEM: the dem generator's ground from the samples its process sent");
   chk(sg.getGraphics("lost") == nullptr, "a node whose process has no route is not drawn");
   chk(std::count(warnings.begin(), warnings.end(),
                  "ari: scene node 'lost': its sandbox process is not running") == 1,
@@ -847,7 +875,8 @@ static void test_scene_sources_from_a_process(cvc::app &app) {
   const std::vector<std::string> want{"mesh source mesh " + named(mesh, "ari_routed.off"),
                                       "mesh texture picture " + named(tex, "ari_routed.png"),
                                       "vol source volume " + named(vol, "ari_routed.rawiv"),
-                                      "sdf sdf mesh " + named(mesh, "ari_routed.off")};
+                                      "sdf sdf mesh " + named(mesh, "ari_routed.off"),
+                                      "land heightfield dem " + named(dem, "ari_routed.npy")};
   for (const std::string &x : seen)
     printf("     asked: %s\n", x.c_str());
   chk(seen == want, "each file went to its process as the bytes fetched here, by node and key");

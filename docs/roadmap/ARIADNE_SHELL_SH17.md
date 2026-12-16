@@ -2203,21 +2203,19 @@ call that asks the node's process when it has one.
   it weakly). `SandboxDecodeRoute::scene_source` sends a mesh or a volume as a `decode` of one file
   (SH17d-3's request, its reply pulled and checked the same way, past no more than the mount's
   memory left), and a picture as SH17d-4a's `picture`, at the full size the caps allow. What it
-  holds counts toward the mount's memory, once per node and key (`scene.<node>.<key>`).
+  holds counts toward the mount's memory, once per node and key (`scene.<node>.<key>`; SH17d-6d
+  adds the kind, `.<as>`, since a node's mesh and its clips' model are both held).
 - **Never here instead.** A node whose scope has no route, or whose process stopped, is not drawn
   and warns *its sandbox process is not running*. A reply refused (the reader's own error, a buffer
   past the memory left, one that is not the kind asked for) is said in the same way, naming the
-  node. Two reads do not cross yet, and are refused rather than read here: a model's clips, skins
-  and morph targets (`read_scene_node_model` warns *its model's clips are not read in its sandbox
-  process (only its mesh is)*: the node is drawn, and an `animations:` clip track on it does not
-  play), and a DEM heightfield's `file:` (the node is not drawn).
+  node. Two reads did not cross in 6a, and were refused rather than read here: a model's clips,
+  skins and morph targets, and a DEM heightfield's `file:`. SH17d-6d reads both in the process.
 - **Tested**:
   - in `ariadne_sandbox_readers_test`: a mesh, a volume and a texture parsed in a real
     `ari-sandbox-test` come back as they read here (points and triangles, voxels, pixels) and count
     for the mount; a node of a scope with no route, or whose route went with its slot, says its
-    process is not running; the reader's error comes back in its own words, a buffer past the room
-    left is refused, and a model's clips and a DEM's file are refused; stamping reaches every node,
-    child and asset;
+    process is not running; the reader's error comes back in its own words, and a buffer past the
+    room left is refused; stamping reaches every node, child and asset;
   - in `ariadne_sandbox_process_test`: a shell whose applications run in their own processes draws
     a mounted scene's mesh from its process (its node stamped, one decode counted); with the
     setting off the same mesh is read here;
@@ -2225,7 +2223,7 @@ call that asks the node's process when it has one.
     texture, a volume node and an SDF's mesh are drawn from what the route sent, each asked with its
     file's bytes by node and key, nothing of them read here; a built-in bunny is made here and not
     asked for; a node whose process has no route is not drawn and says why.
-- **Left for later**: a model's clips and a DEM's file (SH17d-6d); the `mesh` and `sdf` data
+- **Left for later**: a model's clips and a DEM's file (SH17d-6d, below); the `mesh` and `sdf` data
   generators' mesh files, which they parse in the shell (SH17d-6e). Procedural nodes' parameter
   caps are SH17d-6b's; mesh_lab's and fe_lab's sources and the PDB surface, SH17d-6c's. An
   application SH17f moved out still has no route, so its scene's files are read here, as its
@@ -2311,6 +2309,73 @@ one.
   and `{ generate: sdf }`) parse the mesh file their params name in the shell, for an application
   in a process of its own too: SH17d-3b counted generators as the host's code, and these two read
   a stranger's bytes.
+
+**SH17d-6d: a model's clips and a DEM's samples, read in the process.** The two reads SH17d-6a
+refused for a node of an application in a process of its own now cross: an `animations:` clip
+track's model, and a `dem` heightfield's `.npy`.
+
+- **A model.** `read_scene_node_model` reads through `read_scene_source_model`, which asks the
+  node's process for `model`, a decode kind of the process's own (`scene_model_from_bytes`: a
+  format that reads from memory, `.glb`, read so, untrusted for a sandboxed document's; `.off` as
+  one mesh; any other refused by name). It crosses as `cvc.model.v1`, a new codec in
+  `state_volume_codec`: its materials (their names, numbers and texture paths, never a picture),
+  its meshes (each a `cvc.geometry.v1` buffer), their skins and morph targets, its nodes and its
+  clips. `bind_clip` poses the node with it as before. The node draws its mesh as 6a asks for it
+  (`mesh`); the model's own pictures do not cross.
+- **What the shell checks of a model** (`check_buffer`, before the decoder sizes anything):
+  every count against the bytes left; each mesh's buffer as a mesh is checked, against what the
+  caps leave of the vertices and triangles; every index in range (a mesh's material, a node's mesh,
+  a bone's node or none, an influence's bone, a channel's node); a skin's firsts rising from 0 to
+  its influences, one per vertex and one more; morph deltas one per vertex; the nodes one tree,
+  each child numbered after its parent and under one parent alone. That last is what
+  `model::instances()` needs: it guards a cycle, but a node under two parents is drawn once for
+  each path to it, so a chain of them is 2^n meshes. What the model draws (each node's meshes,
+  or each mesh once with no nodes) is counted against the vertex and triangle caps. Strict, every
+  number is finite, the unit is above 0, a clip's length is 0 or more, and a key's step flag is 0
+  or 1.
+- **A mesh's texture coordinates.** `cvc.geometry.v1` carried none, so a mesh from a process
+  wore a texture as one texel. It gains a trailer after its face materials: `UV01`, a count (one
+  per vertex) and the coordinates, checked as the rest are. A mesh with none writes what it wrote
+  before. Tangents do not cross: only `LodPyramidCache` reads them, here.
+- **A DEM.** A `dem` heightfield's `file:` (`read_scene_source_dem`, as `dem`) is read there as
+  its samples (`dem_from_bytes`, `cvc::world::read_npy_bytes`: the shape checked against the bytes
+  before anything is sized, at least 2 x 2, each sample finite) and crosses as a one-slice float
+  volume, columns x rows, row 0 first. `make_height_field` builds the dem generator's ground from
+  it (`cvc::world::dem_terrain`, the built-in generator's own relief, shore and water line). A
+  `cvc::height_field` would cross with its mesh, about 70 bytes a sample, so the samples cross
+  instead. Another generator's file is refused (*its 'fbm' generator's file is not read in its
+  sandbox process*): a registered generator takes a path and would read it here. With no
+  generator the file is read by nothing, as before.
+- **Reading .npy.** The process reads a DEM's bytes with master's `read_npy_bytes` (#1891: each
+  side at most an `int`, their product compared with the bytes in 64 bits). `dem_heightfield`
+  takes samples already read, so it checks that they are rows x columns and names the DEM when
+  they are not; `raster_heightfield`'s constructor refused such a grid before too, unnamed.
+- **Unchanged.** `sandbox_programs.cpp`, `ariadne.cpp` and the sandbox's format list: a sandboxed
+  document's `.npy` is still refused at mount unless a `cvcpkg://` URI names it, and its models
+  are the `.glb` and `.off` the list had.
+- **Tested**:
+  - in `state_volume_codec_test`: a model crosses with what its clips pose (the same points at
+    every time, through each clip), its pictures left behind; its indices and node tree are
+    checked lenient and strict, and the decoder throws the same words; a node under two parents is
+    refused; strict checks and caps refuse by name, what it draws counted once per node; a forged
+    count is refused before anything is sized; every truncation is refused; model_test's clip and
+    skin files pose the same through the codec; a mesh's texture coordinates cross after its face
+    materials and are checked;
+  - in `ariadne_sandbox_readers_test`: a node's model read in a real `ari-sandbox-test` poses as
+    the one read here (its clips, skin and morph targets, at every time); a textured mesh's
+    coordinates cross with it; a DEM's samples come back row by row and make the ground the file
+    makes here; a DEM it cannot read is refused in its reader's words, and one with a NaN as here;
+    a file that is no model, and another generator's file, are refused by name;
+  - in `world_terrain_test`: a DEM's samples must be rows x columns (the shape checks are
+    #1891's);
+  - in `cvcgl_ariadne_clip`: a node of a process asks it for its mesh and its model, each crossing
+    as its codec writes it, and its clip track poses it as the node read here;
+  - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a `dem`
+    heightfield is drawn from the samples the route sent, asked as `dem` with its file's bytes.
+- **Left for later** (SH17d-6f, after SH17d-6e): a `generated_world` node's `terrain_file` and
+  its building library (`scene_generated_world.cpp`: `resolve_to_file`, then the world builder's
+  `read_npy`) are still read in the shell for a node in a process. They are a stranger's files
+  parsed in the shell for an application in a process of its own, as 6e's generators' are.
 
 ### 5.6 As built in SH17f
 

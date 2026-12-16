@@ -207,6 +207,13 @@ std::vector<std::string> terrain_generator_names(cvc::app &app);
 std::shared_ptr<const terrain_source> make_terrain(cvc::app &app, const generated_world_params &p);
 // The analytic relief's params for p (the "fbm" generator), scaled to the world size.
 heightfield_params fbm_terrain_params(const generated_world_params &p);
+// The ground make_terrain makes for p with the built-in "dem" generator (its shore and water level
+// too), from an elevation grid already read (`samples`, rows x cols, as read_npy returns them) in
+// place of the file at p.terrain_file: one a sandbox process read (ARIADNE_SHELL_SH17.md,
+// SH17d-6d). `name` names the grid in errors. Throws as the generator does.
+std::shared_ptr<const terrain_source> dem_terrain(const generated_world_params &p,
+                                                  std::vector<float> samples, int rows, int cols,
+                                                  const std::string &name);
 
 // A city generator lays out the streets; the lots and buildings along them are the same for all.
 struct city_streets {

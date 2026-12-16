@@ -122,11 +122,19 @@ raster_heightfield load_dem(const std::string &path, double half_m, double relie
                             double floor_m) {
   int rows = 0, cols = 0;
   std::vector<float> h = read_npy(path, rows, cols);
+  return dem_heightfield(std::move(h), rows, cols, half_m, relief_m, floor_m, path);
+}
+
+raster_heightfield dem_heightfield(std::vector<float> h, int rows, int cols, double half_m,
+                                   double relief_m, double floor_m, const std::string &name) {
   if (rows < 2 || cols < 2)
-    throw std::runtime_error("a DEM needs at least 2 x 2 samples: " + path);
+    throw std::runtime_error("a DEM needs at least 2 x 2 samples: " + name);
+  if (h.size() != std::size_t(rows) * std::size_t(cols))
+    throw std::runtime_error("a DEM of " + std::to_string(rows) + " x " + std::to_string(cols) +
+                             " samples holds " + std::to_string(h.size()) + ": " + name);
   for (float v : h)
     if (!std::isfinite(v))
-      throw std::runtime_error("a DEM's samples must be finite (no NaN no-data): " + path);
+      throw std::runtime_error("a DEM's samples must be finite (no NaN no-data): " + name);
   const auto mm = std::minmax_element(h.begin(), h.end());
   const double lo = *mm.first, span = double(*mm.second) - lo;
   // Anchored: the floor at floor_m, so the water level means the same thing on every generator;

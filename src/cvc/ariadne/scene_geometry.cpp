@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cvc/ariadne/sandbox.h> // sandbox_builtin_mesh: a built-in mesh is made here
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_geometry.h>
@@ -34,6 +35,7 @@
 #include <cvc/utility/algorithm.h> // cvc::iso: a molecule's surface
 #include <cvc/volume/volume.h>
 #include <cvc/world/generated_world.h> // source.heightfield.generator: a cvc::world terrain
+#include <cvc/world/npy.h>             // a DEM's samples, read from memory
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -236,32 +238,28 @@ cvc::geometry make_sphere_geometry(float radius) {
   return g;
 }
 
-// A procedural heightfield (source: { heightfield: {...} }), the reusable terrain primitive, as
-// the world's own cvc::height_field: a res x res grid over [-size/2, size/2]^2 in XY (row 0 at -y),
-// displaced in Z by the sum of the dome/wave layers. The field's mesh is what the node draws, so
-// the renderer, a body resting on it and a forest planted on it see one surface: each cell split
-// south-west to north-east, normals from the grid. World->[0,1]^2 UVs and optional per-vertex
-// band colours ride on the mesh. All CPU, no asset. With a generator the ground starts as that
-// cvc::world terrain (`dem_path`: its resolved .npy) and the layers add on top. Throws
-// cvc::geometry_error for a size that is not > 0, std::invalid_argument for an unknown generator.
-std::shared_ptr<cvc::height_field> make_height_field(cvc::app &app, const SceneHeightfield &hf,
-                                                     const std::string &dem_path) {
+namespace {
+
+// The cvc::world terrain params a heightfield's generator takes.
+cvc::world::generated_world_params terrain_params(const SceneHeightfield &hf) {
+  cvc::world::generated_world_params p;
+  p.half_m = 0.5 * static_cast<double>(hf.size);
+  p.seed = static_cast<std::uint64_t>(std::max(0.0, hf.seed));
+  p.amp_m = hf.amp;
+  p.water_level_m = hf.water_level;
+  p.preset = cvc::world::world_preset_from_name(hf.preset);
+  p.terrain = hf.generator;
+  return p;
+}
+
+// The grid over `ground` (none: flat), its layers added.
+std::shared_ptr<cvc::height_field>
+height_field_over(const SceneHeightfield &hf,
+                  std::shared_ptr<const cvc::world::terrain_source> ground) {
   constexpr double kTwoPi = 6.283185307179586;
   const int res = std::max(2, hf.resolution);
   const double half = 0.5 * static_cast<double>(hf.size);
   const double step = static_cast<double>(hf.size) / (res - 1);
-  std::shared_ptr<const cvc::world::terrain_source> ground;
-  if (!hf.generator.empty()) {
-    cvc::world::generated_world_params p;
-    p.half_m = half;
-    p.seed = static_cast<std::uint64_t>(std::max(0.0, hf.seed));
-    p.amp_m = hf.amp;
-    p.water_level_m = hf.water_level;
-    p.preset = cvc::world::world_preset_from_name(hf.preset);
-    p.terrain = hf.generator;
-    p.terrain_file = dem_path;
-    ground = cvc::world::make_terrain(app, p);
-  }
 
   const auto height_at = [&](double x, double y) {
     double h = ground ? ground->sample(x, y) : 0.0;
@@ -324,6 +322,46 @@ std::shared_ptr<cvc::height_field> make_height_field(cvc::app &app, const SceneH
             band_color(field->height_at(j, i));
   }
   return field;
+}
+
+} // namespace
+
+// A procedural heightfield (source: { heightfield: {...} }), the reusable terrain primitive, as
+// the world's own cvc::height_field: a res x res grid over [-size/2, size/2]^2 in XY (row 0 at -y),
+// displaced in Z by the sum of the dome/wave layers. The field's mesh is what the node draws, so
+// the renderer, a body resting on it and a forest planted on it see one surface: each cell split
+// south-west to north-east, normals from the grid. World->[0,1]^2 UVs and optional per-vertex
+// band colours ride on the mesh. All CPU, no asset. With a generator the ground starts as that
+// cvc::world terrain (`dem_path`: its resolved .npy) and the layers add on top. Throws
+// cvc::geometry_error for a size that is not > 0, std::invalid_argument for an unknown generator.
+std::shared_ptr<cvc::height_field> make_height_field(cvc::app &app, const SceneHeightfield &hf,
+                                                     const std::string &dem_path) {
+  std::shared_ptr<const cvc::world::terrain_source> ground;
+  if (!hf.generator.empty()) {
+    cvc::world::generated_world_params p = terrain_params(hf);
+    p.terrain_file = dem_path;
+    ground = cvc::world::make_terrain(app, p);
+  }
+  return height_field_over(hf, std::move(ground));
+}
+
+// SH17d-6d the dem generator's ground from its samples, read in a sandbox process.
+std::shared_ptr<cvc::height_field> make_height_field(cvc::app &, const SceneHeightfield &hf,
+                                                     const cvc::volume &dem,
+                                                     const std::string &name) {
+  if (hf.generator != "dem")
+    throw std::runtime_error("a DEM's samples make the dem generator's ground, not the '" +
+                             hf.generator + "' generator's");
+  if (dem.ZDim() != 1 || dem.voxelType() != cvc::Float || dem.XDim() < 2 || dem.YDim() < 2 ||
+      dem.XDim() > 0x7fffffffu || dem.YDim() > 0x7fffffffu)
+    throw std::runtime_error("a DEM of " + std::to_string(dem.XDim()) + " x " +
+                             std::to_string(dem.YDim()) + " x " + std::to_string(dem.ZDim()) + " " +
+                             dem.voxelTypeStr() + " samples, not a grid of floats");
+  const int cols = static_cast<int>(dem.XDim()), rows = static_cast<int>(dem.YDim());
+  std::vector<float> samples(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
+  std::memcpy(samples.data(), *dem, samples.size() * sizeof(float));
+  return height_field_over(
+      hf, cvc::world::dem_terrain(terrain_params(hf), std::move(samples), rows, cols, name));
 }
 
 // Up axis y: (x, y, z) -> (x, -z, y), +90 degrees about x. Up axis x: the cyclic (x, y, z) ->
@@ -459,15 +497,25 @@ bool read_scene_node_geometry(cvc::app &ctx, const SceneNode &n, cvc::geometry &
     // A procedural displaced grid, no asset: the world's own height field, drawn as its mesh.
     try {
       ResolvedFile dem; // alive while the field is made (a fetched URI's temp file)
+      // SH17d-6d under a process, a DEM's .npy is read there. Another generator would read its
+      // file here (cvc::world terrain generators take a path): refused. With none, it is unread.
+      const std::string &gen = n.heightfield.generator;
+      const bool there = !n.process.empty() && !n.heightfield.file.empty() && gen == "dem";
+      if (!n.process.empty() && !n.heightfield.file.empty() && !gen.empty() && gen != "dem")
+        throw std::runtime_error("its '" + gen +
+                                 "' generator's file is not read in its sandbox process (only "
+                                 "the dem generator's .npy is)");
       if (!n.heightfield.file.empty()) {
-        if (!n.process.empty()) // SH17d-6 a DEM is not parsed in a sandbox process yet
-          throw std::runtime_error("its file is not read in its sandbox process (only meshes, "
-                                   "volumes and pictures are)");
         dem = resolve_to_file(ctx, n.heightfield.file, n.base_dir);
         if (!dem.ok)
           throw std::runtime_error("file " + dem.error);
       }
-      std::shared_ptr<cvc::height_field> f = make_height_field(ctx, n.heightfield, dem.path);
+      std::shared_ptr<cvc::height_field> f =
+          there ? make_height_field(ctx, n.heightfield,
+                                    read_scene_source_dem(ctx, scene_source_origin(n),
+                                                          "heightfield", n.heightfield.file, dem),
+                                    n.heightfield.file)
+                : make_height_field(ctx, n.heightfield, dem.path);
       geom = *f;
       field = f;
     } catch (const std::exception &e) {
@@ -521,21 +569,11 @@ bool read_scene_node_model(cvc::app &ctx, const SceneNode &n, cvc::model &model,
     warn(warnings, "ari: scene node '" + n.id + "' draws no model file");
     return false;
   }
-  if (!n.process.empty()) {
-    // SH17d-6 a model's clips, skins and morph targets do not cross from a sandbox process yet:
-    // only its merged mesh does (read_scene_source_mesh). Never read here instead.
-    warn(warnings, "ari: scene node '" + n.id + "': its model's clips are not read in its " +
-                       "sandbox process (only its mesh is)");
-    return false;
-  }
   ResolvedFile src = resolve_source(ctx, n, warnings);
   if (!src.ok)
     return false;
   try {
-    std::optional<cvc::model> untrusted;
-    if (n.sandbox) // a sandboxed document's: a stranger's model
-      untrusted = read_untrusted_model(ctx, src.path);
-    model = untrusted ? std::move(*untrusted) : cvc::read_model(ctx, src.path);
+    model = read_scene_source_model(ctx, scene_source_origin(n), "source", n.source_file, src);
   } catch (const std::exception &e) {
     warn(warnings, "ari: scene node '" + n.id + "': " + e.what());
     return false;
@@ -722,6 +760,62 @@ cvc::geometry read_scene_source_molecule(cvc::app &app, const SceneSourceOrigin 
   if (!d.mesh)
     throw std::runtime_error("its sandbox process sent no mesh");
   return *d.mesh;
+}
+
+cvc::model scene_model_from_bytes(cvc::app &app, const std::string &name, const std::string &bytes,
+                                  bool untrusted) {
+  const std::string ext = lower_ext(name);
+  if (ext != ".off" && cvc::can_read_model_from_memory(ext)) { // .off: libcvc's own reader
+    cvc::model_read_options options;
+    options.untrusted = untrusted;
+    return cvc::read_model_from_memory(app, bytes.data(), bytes.size(), ext, options);
+  }
+  if (cvc::can_read_geometry_from_memory(app, name)) {
+    cvc::model m;
+    m.meshes.emplace_back();
+    m.meshes.back().geom = cvc::read_geometry_from_memory(app, bytes.data(), bytes.size(), name);
+    return m;
+  }
+  throw std::runtime_error("'" + name + "' is not a model a sandbox process reads");
+}
+
+cvc::model read_scene_source_model(cvc::app &app, const SceneSourceOrigin &o,
+                                   const std::string &key, const std::string &uri,
+                                   const ResolvedFile &f) {
+  if (o.process.empty() || sandbox_builtin_mesh(uri)) {
+    std::optional<cvc::model> untrusted;
+    if (o.sandbox) // a sandboxed document's: a stranger's model
+      untrusted = read_untrusted_model(app, f.path);
+    return untrusted ? std::move(*untrusted) : cvc::read_model(app, f.path);
+  }
+  const SceneSourceDecoded d = decode_in_process(app, o, key, "model", uri, f);
+  if (!d.model)
+    throw std::runtime_error("its sandbox process sent no model");
+  return *d.model;
+}
+
+cvc::volume dem_from_bytes(cvc::app &app, const std::string &name, const std::string &bytes) {
+  int rows = 0, cols = 0;
+  const std::vector<float> h = cvc::world::read_npy_bytes(
+      reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size(), rows, cols, name);
+  if (rows < 2 || cols < 2)
+    throw std::runtime_error("a DEM needs at least 2 x 2 samples: " + name);
+  for (const float v : h)
+    if (!std::isfinite(v))
+      throw std::runtime_error("a DEM's samples must be finite (no NaN no-data): " + name);
+  return cvc::volume(app, reinterpret_cast<const unsigned char *>(h.data()),
+                     cvc::dimension(cols, rows, 1), cvc::Float,
+                     cvc::bounding_box(0, 0, 0, cols - 1, rows - 1, 0));
+}
+
+cvc::volume read_scene_source_dem(cvc::app &app, const SceneSourceOrigin &o, const std::string &key,
+                                  const std::string &uri, const ResolvedFile &f) {
+  if (o.process.empty())
+    return dem_from_bytes(app, f.path, *file_bytes(f.path));
+  const SceneSourceDecoded d = decode_in_process(app, o, key, "dem", uri, f);
+  if (!d.volume)
+    throw std::runtime_error("its sandbox process sent no DEM");
+  return *d.volume;
 }
 
 cvc::image read_scene_source_picture(cvc::app &app, const SceneNode &n, const std::string &key,
