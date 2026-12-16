@@ -1515,11 +1515,26 @@ protected:
   // texel fell under the "nothing drawn" threshold and read lit. The bake keeps its depth; the
   // texture only contributes its alpha, so a cut-out (a leaf's transparent texels) still casts
   // nothing where it is clear.
+  //
+  // A directional light's depth: VTK's bake stores gl_FragCoord.z for a parallel light camera
+  // (and 1 / gl_FragCoord.w, its view depth, for a spot's), while the lookup compares it with
+  // the receiver's depth computed from its interpolated view position (FilteredShadowMapPass,
+  // shadowTransform * vertexVC). Where gl_FragCoord.z is not that same plane sampled at the
+  // texel's centre, the two disagree: Apple's software renderer (macOS CI) gives a sunlit
+  // ground acne the spot never shows, and a map moved over the scene by whole texels (a moving
+  // focus) moves the acne with the framebuffer, not the scene (cvcgl_shadow_focus_stable's sun
+  // case: about 15,000 px of 230k changed a step there, 0 elsewhere). So a lit caster's bake
+  // takes its depth as the lookup does, from its view position in the light's view:
+  // (-z - near) / (far - near), which is what gl_FragCoord.z is for a parallel view. An unlit
+  // one (no vertexVC) keeps VTK's.
   bool PostReplaceShaderValues(std::string &vertexShader, std::string &geometryShader,
                                std::string &fragmentShader, vtkAbstractMapper *mapper,
                                vtkProp *prop) override {
     vtkShaderProgram::Substitute(fragmentShader, "gl_FragData[0] = gl_FragData[0] * tcolor;",
                                  "gl_FragData[0].a = gl_FragData[0].a * tcolor.a;", true);
+    if (fragmentShader.find("vec4 vertexVC = vertexVCVSOutput;") != std::string::npos)
+      vtkShaderProgram::Substitute(fragmentShader, "float ldepth =  gl_FragCoord.z;",
+                                   "float ldepth = (-vertexVC.z - nearZ)/(farZ - nearZ);", false);
     return this->Superclass::PostReplaceShaderValues(vertexShader, geometryShader, fragmentShader,
                                                      mapper, prop);
   }
