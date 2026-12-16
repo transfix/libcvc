@@ -4699,3 +4699,25 @@ TEST(ProcessTableOom, AHandOverOfWaitersThatRunsOutLeavesThemWaiting) {
   if (failures == 0)
     GTEST_SKIP() << "no allocation failed: the fault hook does not reach this build";
 }
+
+// --- S2c (F2) ---
+
+#include <cstddef>
+#include <cstdint>
+
+// R2b N-4: ingress_stats' fields are appended (S2.md section 8), so a positional aggregate or a
+// structured binding of the older ones stays as it was: S2c's priority_refused, the newest, is
+// the last, and ingress_counters() fills it. Before, it sat between control_refused and
+// throw_dropped (a build of this test fails).
+static_assert(offsetof(async_scheduler::ingress_stats, priority_refused) + sizeof(std::uint64_t) ==
+                  sizeof(async_scheduler::ingress_stats),
+              "ingress_stats::priority_refused is not its last field");
+static_assert(offsetof(async_scheduler::ingress_stats, destroy_dropped) <
+                  offsetof(async_scheduler::ingress_stats, priority_refused),
+              "ingress_stats::priority_refused is not after destroy_dropped");
+TEST(IngressStatsF2, PriorityRefusedIsTheLastField) {
+  async_scheduler s;
+  const async_scheduler::ingress_stats c = s.ingress_counters();
+  EXPECT_EQ(c.priority_refused, 0u);
+  EXPECT_EQ(c.destroy_dropped, 0u);
+}

@@ -403,13 +403,14 @@ public:
         0; ///< stale deliveries dropped (a waiter already had the message)
     std::uint64_t pending_dropped = 0; ///< messages a full pending FIFO dropped
     std::uint64_t control_refused = 0; ///< commands refused (never applied, or one that threw)
-    /// set_priority_as commands the target's check refused (S2c, S2-Q8: silent, counted here, not
-    /// in control_refused)
-    std::uint64_t priority_refused = 0;
     std::uint64_t throw_dropped = 0;   ///< entries a drain's throw left unapplied, not put back
     /// messages and router entries no home took: the destructor's, a teardown's ('#' keys, an
     /// island's own messages) and a forward that found no home left (~app)
     std::uint64_t destroy_dropped = 0;
+    /// set_priority_as commands the target's check refused (S2c, S2-Q8: silent, counted here, not
+    /// in control_refused), and one settled false for a pid moved away (MC.8). Last, as fields
+    /// are appended (S2.md section 8).
+    std::uint64_t priority_refused = 0;
   };
   ingress_stats ingress_counters() const noexcept;
 
