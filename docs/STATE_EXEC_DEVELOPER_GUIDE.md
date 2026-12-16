@@ -124,6 +124,9 @@ The full syntax (literals, escapes, Unicode rules) is specified in
 | Form | Syntax | Description |
 |------|--------|-------------|
 | `set` | `(set x 42)` | Bind a variable |
+| `<-` | `(<- place value)` | Assign: a name as `set` does, a state node typed, or a list or dict element. Returns the value; see [Places](#places-----and-ref) |
+| `<<-` | `(<<- name value)` | Assign `name` in the nearest enclosing scope that binds it, not this one |
+| `ref` | `(ref seg ...)` | The state node at the path its segments join to, read typed: an `int` node is an int |
 | `defun` | `(defun name (params...) body...)` | Define a named function |
 | `lambda` | `(lambda (x y) (+ x y))` | Anonymous function |
 | `if` | `(if cond then [else])` | Conditional; more than one else form is an error |
@@ -143,6 +146,7 @@ The full syntax (literals, escapes, Unicode rules) is specified in
 | `eval` | `(eval expr)` | Evaluate a quoted expression |
 | `defclass` | `(defclass Name ...)` | OOP class definition |
 | `root` | `(root)` | Returns the root expression |
+| `super` | `(super self method args...)` | Call parent class method |
 
 `with-lock` is not a special form: it is the lock form the intrinsics bind, recognized by what
 its name is bound to ([Locks](#locks-with-lock)).
@@ -151,7 +155,75 @@ Extra arguments are an error, not ignored: `(if c a b d)`, `(return a b)`, `(yie
 `(break a b)` throw, naming the form. Until 2026-10 `while` and `for` ran only their first body
 form and `if` dropped forms after its else branch, silently; scripts that wrapped a loop body in
 `(begin ...)` behave exactly as before.
-| `super` | `(super self method args...)` | Call parent class method |
+
+### Places: `<-`, `<<-` and `ref`
+
+`<-` assigns to a place and returns the value. What it does depends on the place:
+
+| Place | Example | Stands for |
+|-------|---------|------------|
+| a name | `(<- x 5)` | `(set x 5)`: binds `x` in this scope |
+| a state path | `(<- "ui.page" 2)` | `(state-put "ui.page" 2)` |
+| `(ref seg ...)` | `(<- (ref "t" "row" i) 0)` | `(state-put "t.row.<i>" 0)` |
+| `(nth xs i)` | `(<- (nth row 0) 1)` | `(set-nth row 0 1)` |
+| `(get-attr d k)` | `(<- (get-attr cfg "w") 640)` | `(set-attr cfg "w" 640)` |
+
+`(ref seg ...)` reads the node at the path its segments join to: `(ref "t" "row" 3)` reads
+`t.row.3`. A segment is a string or an integer. It stands for `(state-ref PATH)`, and a missing
+node is nil.
+
+```lisp
+(<- "app.count" 0)                   ; an int node
+(<- "app.count" (+ (ref "app.count") 1))
+(ref "app.count")                    ;; => 1, an int: no (int ...) needed
+(<- (ref "app" "rows" 2) "third")    ; app.rows.2
+(defun bump () (<<- calls (+ calls 1)))
+```
+
+**Typed state.** `state-put` writes text and type together, where `state-set` stores text. A
+node keeps its type when the new value fits it: an int in an integer or float node, a float in
+a float node, a bool in a `bool` node, a one-character string in a `char` node. In a `bool`
+node, nil (which `false` and `#f` read as) is false. Otherwise the node takes the value's own
+type:
+
+- an int is `int`, or `int64` beyond an `int`;
+- a float is `double`, in its shortest round-trip text;
+- `true` is `bool`, stored as `1`;
+- a string is `std::string`, and nil is the empty string.
+
+So a native's declared type survives a DSL write. A list or dict is a `TypeError`: write a
+subtree with `state-set-tree`, or the whole value on the data channel with `state-data-set`.
+`state-ref` reads the type back: a `bool` node is a bool, an integer node an int, a float node a
+float, and anything else its text.
+
+**`<<-`** starts at the scope that encloses the one it is in, and assigns the name in the first
+scope that binds it. When no scope binds it, it is a `NameError`. At the top level of a program
+the global scope is the one it is in, so `<<-` there doesn't reach a global. A name bound in a
+read-only scope, such as the stdlib's `math.sqrt`, is a `RuntimeError`; shadow it with `<-`
+instead.
+
+**What is refused.** These are `TypeError`s, raised before anything is evaluated:
+
+- A place whose container is a state read: `(<- (nth (ref "t.l") 0) 1)`. The read returns a new
+  value each time, so the node would not change. Read it into a name, change that, and write it
+  back.
+- A place whose container is a quoted literal: `(<- (nth '(1 2) 0) 9)` would change the
+  program's own list.
+- Any other list as a place, such as `(<- (f x) 1)`.
+
+**What the forms call.** A state place calls `state-put` and `ref` calls `state-ref`, as the
+environment binds them. Each form takes exactly the steps of the call it stands for. An
+environment that doesn't bind the function has no such form: `(<- "a" 1)` there is a
+`NameError` (`<-: calls state-put, which isn't bound here`). Sandboxes therefore keep their
+rules:
+
+- Ariadne's predicates bind `state-ref` and not `state-put`. They allow `<-` of a name and
+  `ref`, but not `<<-`.
+- A relay's client programs gate `state-put` as they gate `state-set`.
+- A WASM guest's `state-put` is a state write.
+
+In the clew dialect, `x <- v` on a line reads as `(<- x v)`
+([CLEW.md](CLEW.md)).
 
 ### Built-in Functions
 
@@ -225,6 +297,11 @@ function alike. A DSL function runs as the program's own frames on the same eval
 - `/` always gives a float: `(/ 7 2)` is `3.5`, and `(/ 6 3)` is the float 2 (`is-float` is true;
   it prints as `2`). For a whole quotient use `(math.floor (/ 7 2))` (`3`, an int) or
   `(int (/ 7 2))`, which truncates toward zero; `%` is the remainder.
+- `(<- x v)` in a function binds a local `x`, as `set` does. Use `<<-` to change an enclosing
+  scope's `x` (§12.11).
+- `ref` and `<-` on a state path read and write typed values; `state-get` and `state-set` read
+  and write text. `(state-set "n" 10)` makes a text node, so `(ref "n")` is `"10"`, while
+  `(<- "n" 10)` makes an `int` node, so `(ref "n")` is `10`.
 - `collections.map`, `filter` and `reduce` take the list first, then the function:
   `(collections.map (list 1 2 3) (lambda (x) (* x x)))`.
 
@@ -2133,6 +2210,10 @@ which nothing else sees, until the context goes.
 ;; Read it back
 (state-get "myapp.config.timeout")   ;; => "30"
 
+;; Write and read typed: an int node, read back as an int (what <- and ref call; see Places)
+(state-put "myapp.config.retries" 3)
+(state-ref "myapp.config.retries")   ;; => 3
+
 ;; Check existence
 (state-exists "myapp.config.timeout")  ;; => true
 
@@ -2158,6 +2239,9 @@ which nothing else sees, until the context goes.
 (state-get "feed.items")          ;; => "2", the list's length
 (state-get "feed.items.1.text")   ;; => "yo"
 ```
+
+`state-put` and `state-ref` keep a value's type with its text: they are what `(<- "path" v)`
+and `(ref ...)` call, and [Places](#places-----and-ref) gives their rules.
 
 A node holds text, so `state-set` turns any other value into text. A string is stored as it is.
 An int is stored as its digits (`10` as `"10"`). A float is stored as the shortest text that
@@ -4206,6 +4290,30 @@ socket files in `/tmp`.  If a test is killed before cleanup, stale
 socket files cause "address already in use" on the next run.  Use
 unique socket paths (incorporating PID or a UUID) and
 `std::filesystem::remove()` in both setup and teardown.
+
+### 12.11 `<-` Binds Locally; `<<-` Doesn't Reach a Global From the Top Level
+
+`(<- x v)` is `(set x v)`: inside a function it makes a local `x`, and the global keeps its
+value. To change a variable of an enclosing scope from a function, use `(<<- x v)`:
+
+```lisp
+(<- calls 0)
+(defun bump () (<- calls (+ calls 1)))   ; a local calls: the global stays 0
+(defun bump () (<<- calls (+ calls 1)))  ; the global calls
+```
+
+`<<-` starts one scope out, so at the top level of a program a global is not "enclosing" and
+`(<<- calls 1)` there is a `NameError`. Use `<-` at the top level.
+
+### 12.12 `ref` Reads a Copy
+
+`(ref "a.b")` returns the node's value, not the node. Changing what it returned changes nothing
+in the tree, so `<-` refuses a place built on a read, such as `(<- (nth (ref "t.l") 0) 1)`.
+Read the value into a name, change it, and write it back with `<-`.
+
+`(ref ...)` and `(state-get ...)` read the same node differently. `state-get` returns the text
+(`"10"`), and `ref` returns the value its type says (`10` for an `int` node). A node that
+`state-set` wrote is a `std::string` node, so `ref` returns its text too.
 
 ---
 

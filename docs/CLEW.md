@@ -1,0 +1,195 @@
+# Clew: the state_exec DSL without the parentheses
+
+Clew is a second way to write the state_exec DSL. It is the same language with the same forms,
+values and evaluator. Indentation shows the nesting that parentheses show in the classic text.
+A clew text reads into the same s-expressions, so a program runs, steps, snapshots and reports
+coverage exactly as its classic spelling does.
+
+```lisp
+(defun total (rows)
+  (<- sum 0)
+  (for r rows
+    (<- sum (+ sum (get-attr r "n"))))
+  sum)
+```
+
+```clew
+defun total (rows)
+  sum <- 0
+  for r rows
+    sum <- + sum (get-attr r "n")
+  sum
+```
+
+> **Status (T1-1).** The forms this guide uses, `<-`, `<<-` and `ref`, are in the DSL now, in
+> both spellings' meaning. The clew reader is not built yet (T1-2), so nothing reads a `clew`
+> block today. Until it lands, the `clew` examples here are the design: CI does not check them
+> yet. From T1-2, every `clew` block paired with a `lisp` block must read as the same forms, and
+> CI checks that. The design and its evidence are in the state-exec-lang workstream's
+> `SCOPING.md` §2.2.
+
+Contents:
+
+- [Which text is clew](#which-text-is-clew)
+- [The six rules](#the-six-rules)
+- [State and places](#state-and-places)
+- [Scope: `<-` and `<<-`](#scope---and--)
+- [Surprises](#surprises)
+- [Converting a file](#converting-a-file)
+
+## Which text is clew
+
+Clew is opt-in, and nothing guesses. Classic text stays classic. The planned ways to mark clew
+(T1-4) are:
+
+- a `.clew` script file;
+- in an `.ari` document, `dsl: clew` for the whole document, or the YAML tag `!clew` on one field
+  (`functions: !clew |`).
+
+A one-line field such as `on:` or `visible_when:` gains little from clew. It can stay classic in a
+clew document, because a line that starts with `(` reads the same either way.
+
+## The six rules
+
+1. **Inside parentheses, nothing changes.** Newlines and indentation mean nothing there. Quotes,
+   strings, raw strings, bytes and comments are as in the classic text
+   ([STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md)).
+2. **A line is a form.** Outside parentheses, the first token on a physical line starts a
+   logical line. A parenthesized datum that runs over several lines continues its line, so what
+   follows its `)` belongs to the same line.
+3. **A line's value.** A line with one item and no block under it is that item: `x` is `x` and
+   `(f)` is `(f)`. Any other line is a list of its items, followed by one element for each line
+   of its block.
+4. **A block** is the lines under a line, indented deeper, all at one column. Blank lines and
+   comment lines don't count. A tab in indentation is an error, and so is a line that is indented
+   deeper with no line to belong to, or that dedents to a column no open block uses.
+5. **Assignment is the one infix.** When a line's second item is `<-` or `<<-`, the line is
+   `(<- first REST)` or `(<<- first REST)`, where `REST` is the rest of the line and its block,
+   read as a line of its own. Inside parentheses there is no infix: `(x <- y)` is a list of three
+   symbols.
+6. **`\` groups.** A line holding only `\` is a list of its block's lines, with no head. It is
+   for a list of lists written one per line, such as a long `let` binding list.
+
+Rule 3, a call with a block. Each line under `defun` is one element, and a line with more than
+one item is a call:
+
+```lisp
+(defun clamp (n)
+  (print "clamping" n)
+  (if (> n 10) 10 n))
+```
+
+```clew
+defun clamp (n)
+  print "clamping" n
+  if (> n 10) 10 n
+```
+
+Rule 5 takes the rest of the line as the value, so a value can be a call without parentheses,
+and a value with a block spans its lines:
+
+```lisp
+(<- n (+ n 1))
+(<- label (if (> n 1) "many" "one"))
+```
+
+```clew
+n <- + n 1
+label <- if (> n 1)
+  "many"
+  "one"
+```
+
+Rule 6, a `let` with its bindings one per line:
+
+```lisp
+(let ((w 640)
+      (h 480))
+  (* w h))
+```
+
+```clew
+let
+  \
+    w 640
+    h 480
+  * w h
+```
+
+## State and places
+
+`<-` assigns to a place. The place says what is written:
+
+| Place | Clew | Classic | Writes |
+|-------|------|---------|--------|
+| a name | `x <- 5` | `(<- x 5)` | the name, in this scope (`set`) |
+| a state path | `"ui.page" <- 2` | `(<- "ui.page" 2)` | the node, typed (`state-put`) |
+| `(ref seg ...)` | `(ref "t" "row" i) <- 0` | `(<- (ref "t" "row" i) 0)` | the node at the joined path |
+| `(nth xs i)` | `(nth row 0) <- 1` | `(<- (nth row 0) 1)` | the list element (`set-nth`) |
+| `(get-attr d k)` | `(get-attr cfg "w") <- 640` | `(<- (get-attr cfg "w") 640)` | the dict entry (`set-attr`) |
+
+`(ref seg ...)` reads a node. Its segments join with `.`, so `(ref "t" "row" 3)` reads `t.row.3`.
+It reads the node's value as its type says, so an `int` node is an int and needs no `(int ...)`:
+
+```lisp
+(<- "app.count" 0)
+(<- "app.count" (+ (ref "app.count") 1))
+(if (> (ref "app.count") 10) (print "busy"))
+```
+
+```clew
+"app.count" <- 0
+"app.count" <- + (ref "app.count") 1
+if (> (ref "app.count") 10)
+  print "busy"
+```
+
+A state write through `<-` keeps the node's type when the value fits it, so a native's `double`
+stays a `double`. Otherwise the node takes the value's own type: `int`, `double`, `bool` or
+`std::string`. A list or dict is an error: write it with `state-set-tree` or `state-data-set`.
+The developer guide's [Places](STATE_EXEC_DEVELOPER_GUIDE.md#places-----and-ref) section has the
+rules.
+
+`@ui.page` will be shorthand for `(ref "ui.page")` (planned, T1-6). It is not in the DSL yet.
+
+## Scope: `<-` and `<<-`
+
+`x <- v` binds `x` in the scope it runs in, as `set` does. In a function that is a local, and a
+global of the same name keeps its value. To change a variable of an enclosing scope, use `<<-`:
+
+```lisp
+(<- calls 0)
+(defun bump ()
+  (<<- calls (+ calls 1)))
+```
+
+```clew
+calls <- 0
+defun bump ()
+  calls <<- + calls 1
+```
+
+`<<-` assigns in the nearest scope around the current one that binds the name. When no scope
+does, it is a `NameError`. At the top level of a program, a global is not around the current
+scope, so use `<-` there.
+
+`<<-` is infix as `<-` is (rule 5): `calls <<- + calls 1` reads as `(<<- calls (+ calls 1))`.
+
+`for` binds its variable in the scope it runs in, so the variable is still bound after the loop,
+holding the last element.
+
+## Surprises
+
+- `(ref ...)` returns a value, not the node. Changing what it returned changes nothing in the
+  tree, so `(nth (ref "t.l") 0) <- 1` is refused. Read the value into a name, change it, and
+  write it back.
+- `state-get` returns a node's text and `ref` its typed value. A node written by `state-set` is a
+  text node, so `ref` returns its text: `(state-set "n" 10)` then `(ref "n")` is `"10"`. After
+  `"n" <- 10`, `(ref "n")` is `10`.
+- A quoted list is the program's own data, so `(nth '(1 2) 0) <- 9` is refused. Build the value
+  with `list` or `dict`.
+
+## Converting a file
+
+A printer that writes clew from classic text, and `ari fmt` to run it on a file, are planned for
+T1-3. Until then, write clew by hand from the rules above.

@@ -10112,7 +10112,8 @@ wasm:
   `msg`, `net`, `call` for the rest); a call outside them fails with a `PermissionError`.
   `state.write` holds every state function that writes: `state-set`, `state-set-tree`,
   `state-set-typed`, `state-data-set`, `state-from-json`, `state-delete`, the atomics
-  (`state-cas`, `state-swap`, `state-incr`) and the expiry setters.
+  (`state-cas`, `state-swap`, `state-incr`), the expiry setters, and `state-put` (what `<-` of a
+  state path calls).
 - **State, quickly.** The state imports (`state_get`, `state_exists`, `state_children`,
   `state_data_get`, `state_set`, `state_data_set`, `state_delete`, `state_swap`, `state_incr`,
   `state_cas`) call the same functions `call` reaches, under the same prefix, `link:` holes and

@@ -813,6 +813,37 @@ TEST(ServerDocumentTest, AClientProgramWritesOnlyWhatItsClientMay) {
   EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p2.device"), "<absent>");
 }
 
+// T1-1: (<- "path" v) writes through state-put, which the gate wraps as it wraps state-set, and
+// (ref ...) reads through state-ref, a read-lane builtin.
+TEST(ServerDocumentTest, AClientProgramsAssignmentIsGatedAsItsWrites) {
+  if (!ari::AppRuntime::have_yaml())
+    GTEST_SKIP() << "built without yaml-cpp";
+  TempDir dir;
+  const std::string path = dir.write("server.ari", kClientProgramsDoc);
+  cvc::app app;
+  cvc::state::instance(app)("conf.rooms.standup.participants.p1.pose").value(std::string("relay"));
+  ari::ServerDocument doc(app, kRoom);
+  ASSERT_EQ(doc.read(path), "");
+  doc.load(path);
+
+  const auto own = run_client(doc, "p1", "(<- \"score\" 5) (+ (ref \"score\") 1)");
+  step_until_done(doc, {own});
+  ASSERT_TRUE(own->done);
+  ASSERT_TRUE(own->outcome.ok) << own->outcome.code << ": " << own->outcome.message;
+  EXPECT_EQ(text(own->outcome.value), "6");
+  EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p1.score"), "5");
+  EXPECT_EQ(cvc::state::instance(app)("conf.rooms.standup.participants.p1.score").valueTypeName(),
+            "int");
+
+  const auto pose = run_client(doc, "p1", "(<- \"pose\" \"teleported\")");
+  step_until_done(doc, {pose});
+  ASSERT_TRUE(pose->done);
+  EXPECT_FALSE(pose->outcome.ok);
+  EXPECT_NE(pose->outcome.message.find("PermissionError"), std::string::npos)
+      << pose->outcome.message;
+  EXPECT_EQ(value_at(app, "conf.rooms.standup.participants.p1.pose"), "relay");
+}
+
 // Its environment is default-deny: nothing that spawns, messages, watches or stops the relay.
 TEST(ServerDocumentTest, AClientProgramHasNoWayOut) {
   if (!ari::AppRuntime::have_yaml())

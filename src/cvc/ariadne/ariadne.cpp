@@ -944,6 +944,8 @@ constexpr const char *kReadLaneBuiltins[] = {
     // state-json writes its document as sliced data steps, under the allocation limit)
     "state-get", "state-exists", "state-children", "state-data-get", "state-json",
     "state-root-path", "state-has-expiry", "state-is-expired",
+    // (ref seg ...) and @path's typed read (assign_forms.h): a state-get that decodes the type
+    "state-ref",
     // SDK-8: one level of names, and a node's record (the state inspector's reads)
     "state-child-names", "state-info",
     // JSON text to values and back: pure, sliced data steps under the allocation limit
@@ -1050,10 +1052,12 @@ public:
         root.childChanged.connect([log = writes_](const std::string &path) { log->note(path); });
     ev_ = std::make_unique<se::stackless_evaluator>(env_);
     // Special-form gate: allow control flow, binding, functions, literals and loops (all
-    // step-capped or bounded); DENY the code-generation / object-graph forms.
+    // step-capped or bounded); DENY the code-generation / object-graph forms. `<-` is set or a
+    // call the lane's builtins govern (a write finds no state-put here), and ref reads through
+    // state-ref; `<<-` stays out, since it writes a scope that encloses the predicate's own.
     ev_->restrict_special_forms(std::make_shared<const std::set<std::string>>(
         std::set<std::string>{"if", "begin", "and", "or", "let", "while", "for", "lambda", "defun",
-                              "set", "return", "quote", "yield", "break"}));
+                              "set", "return", "quote", "yield", "break", "<-", "ref"}));
     resolve_data_settings();
   }
 
@@ -1491,7 +1495,7 @@ private:
                 })));
     };
     for (const char *name : {"state-get", "state-exists", "state-children", "state-data-get",
-                             "state-json", "state-child-names", "state-info"})
+                             "state-json", "state-child-names", "state-info", "state-ref"})
       wrap(name, false);
     for (const char *name : {"time-now", "state-is-expired", "state-has-expiry"})
       wrap(name, true);

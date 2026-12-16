@@ -24,6 +24,7 @@ enum class place : std::uint8_t {
   catch_clause,   // (catch (Type var) handler...): syntax, its handlers code
   finally_clause, // (finally cleanup...): syntax, its cleanup code
   method,         // a defclass method (name (params) body...): syntax, its body code
+  place_form,     // <-'s (ref seg ...), (nth xs i) or (get-attr d k): syntax, its operands code
 };
 
 // A value still to be labelled. `function` names a function whose defining list (fills_body
@@ -50,6 +51,7 @@ list_kind kind_at(place p) {
   case place::catch_clause:
   case place::finally_clause:
   case place::method:
+  case place::place_form:
     break;
   }
   return list_kind::syntax;
@@ -60,6 +62,18 @@ const symbol *symbol_of(const value_t &v) { return std::get_if<symbol>(&v.v); }
 const std::vector<value_t> *list_of(const value_t &v) {
   const auto *lp = std::get_if<list_ptr>(&v.v);
   return lp && *lp ? lp->get() : nullptr;
+}
+
+// A list <- takes for a place whose operands it evaluates (assign_forms.cpp plan_assign): (ref seg
+// ...), (nth xs i) or (get-attr d k). Any other list is refused before anything is evaluated.
+bool is_place_form(const value_t &v) {
+  const auto *l = list_of(v);
+  const symbol *head = l && !l->empty() ? symbol_of((*l)[0]) : nullptr;
+  if (!head)
+    return false;
+  if (head->name == "ref")
+    return l->size() > 1;
+  return (head->name == "nth" || head->name == "get-attr") && l->size() == 3;
 }
 
 // "catch" or "finally" for a try clause, else "" (exceptions.cpp's clause_head).
@@ -148,6 +162,10 @@ classified_program classify_program(std::span<const value_t> forms) {
       for (std::size_t i = 1; i < n; ++i)
         at[i] = place::code;
       break;
+    case place::place_form:
+      for (std::size_t i = 1; i < n; ++i)
+        at[i] = place::code;
+      break;
     case place::method:
       for (std::size_t i = 2; i < n; ++i)
         at[i] = place::code;
@@ -208,6 +226,17 @@ classified_program classify_program(std::span<const value_t> forms) {
         break;
       case special_form::set: // (set var value)
         code_from(2);
+        break;
+      case special_form::assign: // (<- place value): a place form's operands are evaluated
+        code_from(2);
+        if (n > 1 && is_place_form(e[1]))
+          at[1] = place::place_form;
+        break;
+      case special_form::assign_outer: // (<<- name value)
+        code_from(2);
+        break;
+      case special_form::ref: // (ref seg ...)
+        code_from(1);
         break;
       case special_form::begin:
       case special_form::return_:

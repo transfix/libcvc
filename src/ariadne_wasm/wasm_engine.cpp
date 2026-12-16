@@ -71,11 +71,11 @@ std::uint64_t count_setting(cvc::state &root, const char *key, std::uint64_t fal
 
 // The DSL's state natives that write: state.write's. The other state- natives read, so a writer
 // missing here is open to a guest with state.read alone.
-const char *const kStateWriters[] = {"state-set",          "state-set-tree",  "state-set-typed",
-                                     "state-data-set",     "state-from-json", "state-delete",
-                                     "state-cas",          "state-swap",      "state-incr",
-                                     "state-expire",       "state-expire-at", "state-clear-expiry",
-                                     "state-sweep-expired"};
+const char *const kStateWriters[] = {"state-set",           "state-set-tree",  "state-set-typed",
+                                     "state-data-set",      "state-from-json", "state-delete",
+                                     "state-cas",           "state-swap",      "state-incr",
+                                     "state-expire",        "state-expire-at", "state-clear-expiry",
+                                     "state-sweep-expired", "state-put"};
 
 // The groups a block's imports: names (§8.6), by the function's name.
 const char *import_group(const std::string &f) {
