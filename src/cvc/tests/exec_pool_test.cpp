@@ -6234,3 +6234,60 @@ TEST(SpawnSet, F2_TheEndedRingKeepsTheChildsMemory) {
     EXPECT_EQ(row->memory, 4096u) << "the ring did not keep its memory";
   }
 }
+
+#include "state_exec_alloc_fault.h" // last: on Windows it brings in windows.h
+
+// R2a N-5: the constructor's S2c worker_class note is made after its workers started; out of
+// memory there, the note is dropped and the constructor returns (a throw would leave the workers
+// on a freed pool, ~exec_pool never running). The allocations this thread makes building a pool
+// with no class are counted, and a pool with a class is built with every allocation from that
+// count on failing: its note's. A build whose fault hook reaches nothing, or whose counts vary,
+// skips.
+TEST(ExecPoolF2, AWorkerClassNoteWithNoMemoryIsDropped) {
+  if (!threads_compiled_in || std::thread::hardware_concurrency() < 2)
+    GTEST_SKIP() << "no workers here";
+  constexpr std::size_t kNever = std::size_t(1) << 40;
+  // A pool built with allocation `fail_from` on failing (this thread's), and whether it threw;
+  // `made`: the allocations it made, when none failed.
+  const auto build = [](cvc::thread_class c, std::size_t fail_from, std::size_t *made) {
+    cvc::pool_options o;
+    o.threads = 1;
+    o.worker_class = c;
+    std::unique_ptr<cvc::exec_pool> pool;
+    bool threw = false;
+    cvc_test::alloc_fault::arm(fail_from);
+    try {
+      pool = std::make_unique<cvc::exec_pool>(o);
+    } catch (const std::bad_alloc &) {
+      threw = true;
+    }
+    const std::size_t left = cvc_test::alloc_fault::left;
+    cvc_test::alloc_fault::disarm();
+    if (made)
+      *made = fail_from - left;
+    return std::make_pair(std::move(pool), threw);
+  };
+  build(cvc::thread_class::normal, kNever, nullptr); // what a first pool makes once
+  std::size_t plain = 0, again = 0, classed = 0;
+  build(cvc::thread_class::normal, kNever, &plain);
+  build(cvc::thread_class::normal, kNever, &again);
+  build(cvc::thread_class::background, kNever, &classed);
+  if (plain == 0 || plain != again || classed <= plain)
+    GTEST_SKIP() << "the fault hook counts nothing here, or the counts vary (" << plain << ", "
+                 << again << ", " << classed << ")";
+  const auto noted = [](cvc::exec_pool &pool) {
+    for (const std::string &n : pool.take_notes())
+      if (n.find("worker_class") != std::string::npos)
+        return true;
+    return false;
+  };
+  auto [faulted, threw] = build(cvc::thread_class::background, plain, nullptr);
+  EXPECT_FALSE(threw) << "the note's bad_alloc left the constructor after its worker started";
+  ASSERT_TRUE(faulted);
+  EXPECT_EQ(faulted->threads(), 1u);
+  EXPECT_FALSE(noted(*faulted)) << "a note was made with no memory";
+  auto [whole, threw_whole] = build(cvc::thread_class::background, kNever, nullptr);
+  ASSERT_TRUE(whole);
+  EXPECT_FALSE(threw_whole);
+  EXPECT_TRUE(noted(*whole)) << "with memory the note is made";
+}

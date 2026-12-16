@@ -2030,13 +2030,18 @@ exec_pool::exec_pool(const pool_options &opts) : impl_(std::make_unique<impl>())
     std::unique_lock<std::mutex> lk(p.m);
     p.class_cv.wait(lk, [&] { return p.class_reported >= p.threads; });
     const char *name = opts.worker_class == thread_class::background ? "background" : "utility";
-    if (p.class_refused == 0)
-      p.notes.push_back("exec_pool: the " + std::to_string(p.threads) +
-                        " workers run at worker_class " + name);
-    else
-      p.notes.push_back("exec_pool: worker_class " + std::string(name) + ": the OS refused it on " +
-                        std::to_string(p.class_refused) + " of " + std::to_string(p.threads) +
-                        " workers");
+    // The workers run: a throw out of here would leave them on a freed pool_state (no destructor
+    // runs for a constructor that threw). No memory for the note: it is dropped (R2a N-5).
+    try {
+      if (p.class_refused == 0)
+        p.notes.push_back("exec_pool: the " + std::to_string(p.threads) +
+                          " workers run at worker_class " + name);
+      else
+        p.notes.push_back("exec_pool: worker_class " + std::string(name) +
+                          ": the OS refused it on " + std::to_string(p.class_refused) + " of " +
+                          std::to_string(p.threads) + " workers");
+    } catch (...) {
+    }
   }
 }
 
