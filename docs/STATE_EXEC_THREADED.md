@@ -5625,8 +5625,11 @@ S2b.0-S2b.9, with S2b.0a's amendments).
   - docs: this document, [`STATE_EXEC_LOCKS.md`](STATE_EXEC_LOCKS.md) (7.2, 7.5, 7.6, 12),
     [`STATE_EXEC_DEVELOPER_GUIDE.md`](STATE_EXEC_DEVELOPER_GUIDE.md), [`ARIADNE.md`](ARIADNE.md),
     [`ARIADNE_SPEC.md`](ARIADNE_SPEC.md), [`APP_API.md`](APP_API.md),
-    [`STATE_EXEC_BENCH.md`](STATE_EXEC_BENCH.md), [`TESTING.md`](TESTING.md),
-    `bindings/pycvc/README.md` and `components/dev/processes.ari`'s comment.
+    [`THREAD_POOL.md`](THREAD_POOL.md), [`STATE_EXEC_BENCH.md`](STATE_EXEC_BENCH.md),
+    [`TESTING.md`](TESTING.md), [`ARIADNE_SHELL.md`](roadmap/ARIADNE_SHELL.md) (4.12),
+    `bindings/pycvc/README.md`, `components/dev/processes.ari`'s comment, and the comments S2c's
+    review asked for (`async_scheduler`, `exec_router.h`, `exec_pool.h`, `scheduler_base.h`,
+    `exec_coordinator.h`).
 - **Tests:** MS-11, AR-7, LG-4, LG-5 (8.4, 8.6, 8.11), and the implementers' own beside them
   ([`docs/TESTING.md`](TESTING.md) lists them).
 - **Exit:** these pass; the sanitizer legs are clean with `SAN_REQUIRED_S2C` found; the S2c gates

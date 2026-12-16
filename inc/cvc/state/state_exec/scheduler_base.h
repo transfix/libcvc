@@ -286,7 +286,8 @@ struct move_order; // async_scheduler.h (Stage 3)
 /// the target against `caller` and its live table (detail::check_priority_change on the identity);
 /// done(true) once applied, done(false) for a refusal there, which is silent and counted
 /// (async_scheduler::ingress_stats::priority_refused). Like set_priority it follows the pid across
-/// a move; a moved-away pid's forwarder does not take it. The sync scheduler refuses it.
+/// a move; a moved-away pid's forwarder does not take it, so the target settles it false, counted
+/// in priority_refused (R2b N-1). The sync scheduler refuses it.
 struct control_cmd {
   enum class kind {
     set_priority,

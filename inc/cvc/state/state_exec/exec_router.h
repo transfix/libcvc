@@ -398,8 +398,9 @@ public:
   /// registers "" when it is built; Ariadne a document group its prefix, a pooled Exec its chroot
   /// (exec_group::options::channel_prefixes, registered by the group's constructor). The epoch
   /// moves. One that turns the router on posts group 0 a no-op after the router's lock is
-  /// released, when group 0 holds a message, so a group 0 idle meanwhile is pumped and
-  /// publishes its pending counts (R2b SF-2).
+  /// released, when group 0 holds a message or another thread holds its token (so whether it
+  /// holds one is not known), so a group 0 idle meanwhile is pumped and publishes its pending
+  /// counts (R2b SF-2).
   void register_prefix(const group_ref &group, std::string prefix);
   /// Drop every prefix `group` registered (its teardown, async_scheduler::leave_router). The epoch
   /// moves.

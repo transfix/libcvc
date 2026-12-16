@@ -81,8 +81,9 @@ struct pool_options {
   double pump_seconds = 2e-3;
   // Virtual time weighted by each group's best_runnable (td 4.4, S2-Q13; S2c.3): under a priority
   // policy a group's weight is detail::weight_of(its best_runnable), round-robin groups keep 1024,
-  // and a pump's seconds advance its virtual time by seconds * 1024 / weight; pump_all's order
-  // breaks its ties by best_runnable. Off by default (the tree's
+  // and a pump's seconds advance its virtual time by seconds * 1024 / weight; a threaded
+  // pump_all's order breaks its ties by best_runnable (not at threads 0 or in deterministic mode,
+  // where the caller pumps every group in creation order). Off by default (the tree's
   // state_exec.groups.priority_weights): a one-line change turns it on once prio.groups_weighted
   // passes in a quiet window.
   bool priority_weights = false;

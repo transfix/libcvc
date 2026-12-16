@@ -1694,7 +1694,8 @@ void async_scheduler::publish_pending() {
     if (!r.on || r.all || epoch != r.epoch) {
       // Every key: their FIFOs may have changed unrecorded since the last publish. The router is
       // off only while no group but group 0 registered (no reader), and that ends with an epoch
-      // move.
+      // move; the registration that turns it on posts group 0 a no-op so that group 0, which
+      // may have nothing else to run, publishes at its next run loop (register_prefix; R2b SF-2).
       std::unordered_map<std::string, std::size_t> counts;
       for (const auto &[key, q] : pending_messages_)
         if (!q.empty() && key.find('#') == std::string::npos)
@@ -3331,7 +3332,8 @@ void async_scheduler::apply_control(int pid, control_cmd &cmd, bool &counted_out
       break;
     case control_cmd::kind::set_priority_as: {
       // S2c (S2-Q8): a program's set-priority from another group, checked again here against the
-      // live table. A refusal is silent and counted here only, never in control_refused.
+      // live table. A refusal here is silent and counted in priority_refused, not control_refused
+      // (a command refused before this check, by a throw or the destructor, is counted there).
       const process *target = cmd.caller ? procs_.find(pid) : nullptr;
       if (target && !is_finished(target->status) &&
           detail::check_priority_change(*cmd.caller, *target, cmd.value) ==

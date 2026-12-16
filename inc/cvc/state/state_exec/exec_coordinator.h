@@ -249,21 +249,24 @@ public:
 
   // -- Cross-cluster observation (Step 31) --
   /// Scheduler-thread calls: they read the scheduler directly, not posted, so a host with no
-  /// pump thread can call them between steps.
+  /// pump thread can call them between steps. On a pool, any thread: they read the job groups'
+  /// published rows (S2c.5).
   std::vector<cluster_process_info> ps_all() const;
   cluster_exec_stats cluster_stats() const;
 
   // -- Admin controls (Step 32) --
   /// On this node (`node_id` empty or its own) the command is posted to the scheduler
   /// (post_control) and applied at its next step, so any thread may call them: true once posted,
-  /// false with no scheduler attached. On another node it is a control message: true once sent.
+  /// false with no scheduler attached. On a pool it is routed to the job's group (route_control):
+  /// false for a pid that is not this node's job. On another node it is a control message: true
+  /// once sent.
   bool admin_pause(int pid, const std::string &node_id = {});
   bool admin_resume(int pid, const std::string &node_id = {});
   bool admin_kill(int pid, const std::string &node_id = {});
   /// Set process `pid`'s base priority on `node_id` (empty: this node), unchecked, as a host does
   /// (docs/STATE_EXEC_LOCKS.md 7.4). Locally it is posted to the scheduler (post_control) and
   /// applied at its next step, so any thread may call it; remotely it is a control message. True
-  /// once posted or sent; false with no scheduler attached.
+  /// once posted or sent; false with no scheduler attached (on a pool, routed as admin_kill is).
   bool admin_set_priority(int pid, const std::string &node_id, int priority);
   bool admin_set_policy(const resource_policy &policy, const std::string &target_cluster = {});
   bool admin_handoff(const std::string &target_node_id);

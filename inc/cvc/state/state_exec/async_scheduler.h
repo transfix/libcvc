@@ -408,8 +408,9 @@ public:
     /// island's own messages) and a forward that found no home left (~app)
     std::uint64_t destroy_dropped = 0;
     /// set_priority_as commands the target's check refused (S2c, S2-Q8: silent, counted here, not
-    /// in control_refused), and one settled false for a pid moved away (MC.8). Last, as fields
-    /// are appended (S2.md section 8).
+    /// in control_refused), and one settled false for a pid moved away (MC.8). One refused before
+    /// that check (the destructor's, a drain's throw, a requeue or forward that failed) counts in
+    /// control_refused, as any command does. Last, as fields are appended (S2.md section 8).
     std::uint64_t priority_refused = 0;
   };
   ingress_stats ingress_counters() const noexcept;
