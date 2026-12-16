@@ -6541,3 +6541,312 @@ TEST(LocksGroups, LG03_ARekeyThatThrowsAfterTheRekeyRefusesTheMove) { lg3_rekey_
 // self check finds) is refused as any throw is, and kept: the source home's check_quiescent
 // reports it from then on, so a protocol fault in a move is not lost as a refused move.
 TEST(LocksGroups, LG03_AViolationInARekeyIsReportedByTheChecks) { lg3_rekey_throws(true, true); }
+
+// --- S2c: across groups (S2.md 4) ---
+//
+// K's cases (S2c.6: LG-4, LG-5), written against S2c.0's declarations (scheduler_base.h's
+// caller_identity and control_cmd::kind::set_priority_as, exec_pool.h's priority_weights) before
+// S2c.1 and S2c.3. They reuse LG-1's groups (lg_group): LG-4 pumps two of them by hand, so each
+// cross-group read follows the pump that published it; LG-5 attaches them to a pool in continuous
+// mode and counts each group's pumps.
+
+#include <cvc/state/state_exec/exec_router.h>
+
+namespace {
+
+// A busy process for LG-4's targets and LG-5's groups.
+constexpr const char *kS2ckBusy = "(begin (set i 0) (while #t (set i (+ i 1))))";
+
+// `script` submitted to `g` as `owner` (the group's when empty), `uid`, at base `priority`.
+int s2ck_submit(lg_group &g, const std::string &script, const std::string &owner,
+                const std::string &uid, int priority = 0) {
+  execute_options eo;
+  eo.env = environment::extend(g.env);
+  eo.owner = owner;
+  eo.uid = uid;
+  eo.priority = priority;
+  eo.max_time = 300.0; // a backstop only
+  return g.g().execute(script, eo);
+}
+
+// One hand pump of an unattached group, on steps only.
+void s2ck_pump(lg_group &g) { g.g().pump(pump_budget{2000, kLgInf}); }
+
+// A program's (set-priority pid p): "#t", "#f" or "PermissionError".
+std::string s2ck_set(int pid, int p) {
+  return "(try (if (set-priority " + std::to_string(pid) + " " + std::to_string(p) +
+         ") \"#t\" \"#f\") (catch (PermissionError e) \"PermissionError\"))";
+}
+
+// A program's (get-priority pid) as "base effective floor policy", or "nil".
+std::string s2ck_get(int pid) {
+  return "(begin (set d (get-priority " + std::to_string(pid) +
+         ")) (if (is-null d) \"nil\" (str-concat (str (get-attr d \"base\")) \" \" (str (get-attr "
+         "d \"effective\")) \" \" (str (get-attr d \"floor\")) \" \" (get-attr d \"policy\"))))";
+}
+
+// The same reading on `pid`'s own scheduler, under the priority policy.
+std::string s2ck_local(async_scheduler &s, int pid) {
+  const std::optional<priority_info> i = s.get_priority(pid);
+  if (!i)
+    return "nil";
+  EXPECT_EQ(i->policy, scheduling_policy::priority);
+  return std::to_string(i->base) + " " + std::to_string(i->effective) + " " +
+         std::to_string(i->floor) + " priority";
+}
+
+int s2ck_base(async_scheduler &s, int pid) {
+  const std::optional<priority_info> i = s.get_priority(pid);
+  return i ? i->base : -100;
+}
+
+} // namespace
+
+// LG-4 (td 8.11; S2-Q8, S2.md 4; S2c-report-1 D3, D6): set-priority and get-priority of a pid in
+// another group. Groups A (owner "", its callers' owners given each) and B (owner "doc"), prefixes
+// of their own (the router on), the priority policy, pumped by hand. B's targets are busy, of
+// owner doc and uid u1 unless named.
+// - Same owner and uid: (set-priority t 8) is #t ("requested"), posted to B and applied at B's
+//   next drain (B's own base 8); then (get-priority t) from A is B's row: base, effective, floor
+//   and policy as B's scheduler reads them.
+// - Another owner, the same owner with another uid, an unowned caller: #f and nil, nothing posted,
+//   t unchanged. Another owner's target: nil.
+// - Raising past the target's floor (B's host sets it, published at B's pump) or past the caller's
+//   own floor: PermissionError at the caller, nothing posted; raising to exactly the worse floor
+//   is requested and applied.
+// - A refusal at the target: set_priority_as posted by hand with identities B's live table
+//   refuses (another owner's; the owner's with a floor of 9): done(false) each, counted in
+//   priority_refused, not control_refused; t unchanged and running on; nothing raised.
+// - A moved-away pid (the directory's move_away, then its copy here killed): #f and nil, and the
+//   moved-away forwarder is never handed it.
+TEST(LocksGroups, LG04_SetPriorityAcrossGroups) {
+  lg_app w(0);
+  w.tree("state_exec.policy").value(std::string("priority"));
+  lg_group a(w.app, w.tree, "lg4a", nullptr, [](exec_group::options &o) {
+    o.owner = "";
+    o.channel_prefixes = {"lg4a"};
+  });
+  lg_group b(w.app, w.tree, "lg4b", nullptr, [](exec_group::options &o) {
+    o.owner = "doc";
+    o.channel_prefixes = {"lg4b"};
+  });
+  exec_router &router = w.app.exec_router();
+  ASSERT_TRUE(router.active());
+  ASSERT_EQ(b.sched().policy(), scheduling_policy::priority);
+  const int t1 = s2ck_submit(b, kS2ckBusy, "doc", "u1", 5);
+  const int t2 = s2ck_submit(b, kS2ckBusy, "doc", "u1", 10);
+  const int tx = s2ck_submit(b, kS2ckBusy, "other", "u1", 5);
+  const int tm = s2ck_submit(b, kS2ckBusy, "doc", "u1", 5);
+  s2ck_pump(b); // B publishes its rows
+  int last_caller = -1;
+  // A caller in A as `owner` and `uid` at base `priority` (its floor), run to its end; B not
+  // pumped meanwhile.
+  const auto ask = [&](const std::string &owner, const std::string &uid, int priority,
+                       const std::string &script) {
+    last_caller = s2ck_submit(a, script, owner, uid, priority);
+    for (int i = 0; i < 100 && !a.finished(last_caller); ++i)
+      s2ck_pump(a);
+    return a.outcome(last_caller);
+  };
+
+  {
+    SCOPED_TRACE("the same owner and uid");
+    EXPECT_EQ(ask("doc", "u1", 0, s2ck_set(t1, 8)), "#t");
+    EXPECT_TRUE(b.sched().has_pending_control()) << "nothing was posted to the target's group";
+    EXPECT_EQ(s2ck_base(b.sched(), t1), 5) << "applied before its group drained";
+    s2ck_pump(b);
+    EXPECT_EQ(s2ck_base(b.sched(), t1), 8) << "not applied at its group's next drain";
+    EXPECT_EQ(s2ck_local(b.sched(), t1), "8 8 5 priority");
+    EXPECT_EQ(ask("doc", "u1", 0, s2ck_get(t1)), s2ck_local(b.sched(), t1))
+        << "get-priority across groups is not the target's row";
+    EXPECT_EQ(ask("doc", "u1", 0, s2ck_get(tx)), "nil") << "another owner's process";
+  }
+  struct stranger {
+    const char *who, *owner, *uid;
+  };
+  for (const stranger &c : {stranger{"another owner", "other", "u1"},
+                            stranger{"the same owner, another uid", "doc", "u2"},
+                            stranger{"an unowned caller", "", "u1"}}) {
+    SCOPED_TRACE(c.who);
+    EXPECT_EQ(ask(c.owner, c.uid, 0, s2ck_set(t1, 9)), "#f");
+    EXPECT_EQ(ask(c.owner, c.uid, 0, s2ck_get(t1)), "nil");
+    EXPECT_FALSE(b.sched().has_pending_control()) << "something was posted to the target's group";
+    s2ck_pump(b);
+    EXPECT_EQ(s2ck_base(b.sched(), t1), 8);
+  }
+  {
+    SCOPED_TRACE("past the target's floor");
+    ASSERT_TRUE(b.sched().set_priority_floor(t2, 7));
+    s2ck_pump(b); // the floor published
+    EXPECT_EQ(ask("doc", "u1", 0, s2ck_set(t2, 4)), "PermissionError");
+    EXPECT_FALSE(b.sched().has_pending_control()) << "a refused raise was posted";
+    EXPECT_EQ(ask("doc", "u1", 0, s2ck_set(t2, 7)), "#t") << "a raise to the target's floor";
+    s2ck_pump(b);
+    EXPECT_EQ(s2ck_base(b.sched(), t2), 7);
+  }
+  {
+    SCOPED_TRACE("past the caller's own floor");
+    // t1: base 8, floor 5. The caller's floor is 6, the worse of the two.
+    EXPECT_EQ(ask("doc", "u1", 6, s2ck_set(t1, 5)), "PermissionError");
+    EXPECT_FALSE(b.sched().has_pending_control()) << "a refused raise was posted";
+    EXPECT_EQ(ask("doc", "u1", 6, s2ck_set(t1, 6)), "#t") << "a raise to the caller's floor";
+    s2ck_pump(b);
+    EXPECT_EQ(s2ck_base(b.sched(), t1), 6);
+  }
+  {
+    SCOPED_TRACE("a refusal at the target");
+    const async_scheduler::ingress_stats before = b.sched().ingress_counters();
+    std::vector<int> dones; // B's drains run on this thread: 1 for done(true), 0 for done(false)
+    const auto post_as = [&](caller_identity who, int p) {
+      control_cmd cmd;
+      cmd.what = control_cmd::kind::set_priority_as;
+      cmd.value = p;
+      cmd.caller = std::make_shared<const caller_identity>(std::move(who));
+      cmd.done = [&dones](bool ok) { dones.push_back(ok ? 1 : 0); };
+      return router.post_control(t1, std::move(cmd));
+    };
+    EXPECT_TRUE(post_as(caller_identity{last_caller, "other", "u1", 0}, 7));
+    s2ck_pump(b);
+    EXPECT_EQ(dones, std::vector<int>{0});
+    EXPECT_EQ(b.sched().ingress_counters().priority_refused, before.priority_refused + 1);
+    EXPECT_TRUE(post_as(caller_identity{last_caller, "doc", "u1", 9}, 3));
+    s2ck_pump(b);
+    EXPECT_EQ(dones, (std::vector<int>{0, 0}));
+    const async_scheduler::ingress_stats after = b.sched().ingress_counters();
+    EXPECT_EQ(after.priority_refused, before.priority_refused + 2);
+    EXPECT_EQ(after.control_refused, before.control_refused) << "counted as a refused control";
+    EXPECT_EQ(after.throw_dropped, before.throw_dropped);
+    EXPECT_EQ(s2ck_base(b.sched(), t1), 6) << "a refused change was applied";
+    EXPECT_FALSE(b.finished(t1)) << "the target did not run on";
+  }
+  {
+    SCOPED_TRACE("a moved-away pid (D6)");
+    auto forwarded = std::make_shared<std::atomic<int>>(0);
+    router.set_moved_away_forwarder([forwarded](const directory_entry &, const control_cmd &) {
+      forwarded->fetch_add(1);
+      return true;
+    });
+    // Its family "left" for another place: the directory says so first, then its copy here ends
+    // (killed directly, as a host's move does; the entry stays, its reap included).
+    ASSERT_TRUE(router.directory().move_away(tm, "lg4-elsewhere", 4242));
+    ASSERT_TRUE(b.sched().kill(tm));
+    s2ck_pump(b);
+    EXPECT_EQ(ask("doc", "u1", 0, s2ck_set(tm, 9)), "#f");
+    EXPECT_EQ(ask("doc", "u1", 0, s2ck_get(tm)), "nil");
+    EXPECT_FALSE(b.sched().has_pending_control()) << "something was posted to the target's group";
+    EXPECT_EQ(forwarded->load(), 0) << "a checked set-priority reached the moved-away forwarder";
+    router.set_moved_away_forwarder(nullptr);
+    router.directory().forget_moved_away(tm);
+  }
+}
+
+namespace {
+
+// LG-5's run: one group per entry of `prios`, each running one busy process at that priority
+// under the priority policy, attached to a pool of `threads` workers (continuous mode; pumps of
+// 200 steps, no time budget), priority_weights `weights`; each group's pumps counted
+// (pump_hook_for_test, on whichever thread pumps it) until they total `total`. The counts in the
+// groups' order, and the pool's workers; no counts when it has none.
+std::pair<std::vector<std::uint64_t>, unsigned>
+lg5_run(unsigned threads, const std::vector<int> &prios, bool weights, std::uint64_t total) {
+  cvc::app app;
+  cvc::state &tree = cvc::state::instance(app);
+  tree("state_exec.locks.threading").value(std::string("shared"));
+  tree("state_exec.defaults.limits.async_steps_per_cpu_ms").value(std::string("0"));
+  tree("state_exec.policy").value(std::string("priority"));
+  cvc::pool_options o;
+  o.threads = threads;
+  o.pump_steps = 200;
+  o.pump_seconds = kLgInf;
+  o.priority_weights = weights;
+  cvc::exec_pool &pool = app.exec_pool(o);
+  const unsigned workers = pool.threads();
+  if (workers == 0)
+    return {{}, 0};
+  const std::size_t n = prios.size();
+  const auto pumps = std::make_unique<std::atomic<std::uint64_t>[]>(n);
+  std::vector<std::unique_ptr<lg_group>> gs;
+  for (std::size_t k = 0; k < n; ++k) {
+    std::atomic<std::uint64_t> *const count = &pumps[k];
+    gs.push_back(std::make_unique<lg_group>(app, tree, "lg5_" + std::to_string(k), nullptr,
+                                            [count](exec_group::options &go) {
+                                              go.pump_hook_for_test = [count](exec_group &) {
+                                                count->fetch_add(1, std::memory_order_relaxed);
+                                              };
+                                            }));
+    s2ck_submit(*gs.back(), kS2ckBusy, "", "", prios[k]);
+  }
+  const auto sum = [&] {
+    std::uint64_t s = 0;
+    for (std::size_t k = 0; k < n; ++k)
+      s += pumps[k].load(std::memory_order_relaxed);
+    return s;
+  };
+  {
+    lg_attached att(pool);
+    for (auto &g : gs)
+      att.attach(g->g());
+    EXPECT_TRUE(lg_drive(
+        pool, [&] { return sum() >= total; }, 60.0))
+        << "the pumps never totalled " << total;
+    att.detach_all();
+  }
+  std::vector<std::uint64_t> out;
+  for (std::size_t k = 0; k < n; ++k)
+    out.push_back(pumps[k].load(std::memory_order_relaxed));
+  return {out, workers};
+}
+
+} // namespace
+
+// LG-5 (td 8.11; S2-Q13, S2.md 4; S2c.3): with pool_options::priority_weights on, groups under
+// the priority policy are pumped in the order of their weights (detail::weight_of of each one's
+// best runnable priority): two busy groups at 0 and 10 on one worker, and four at 0, 0, 10 and 10
+// on two workers, continuous mode: the 0 groups' pumps are at least 3 times the 10 groups' (the
+// CFS ratio is about 9.3; the bench's prio.groups_weighted measures it, this asserts only the
+// order), each 0 group's above each 10 group's, and the 10 groups still pumped. With the weights
+// off, every group has at least a quarter of an equal share: none starves. Counts only; skipped
+// without threads (the cells need workers).
+TEST(LocksGroups, LG05_WeightsOrderGroups) {
+  if (!threads_compiled_in)
+    GTEST_SKIP() << "no threads in this build";
+  const std::uint64_t per_group = under_sanitizer() ? 150 : 400;
+  struct cell {
+    const char *name;
+    unsigned threads;
+    std::vector<int> prios;
+  };
+  for (const cell &c : {cell{"two groups at 0 and 10, one worker", 1, {0, 10}},
+                        cell{"four groups at 0, 0, 10 and 10, two workers", 2, {0, 0, 10, 10}}}) {
+    for (const bool weights : {true, false}) {
+      SCOPED_TRACE(std::string(c.name) + (weights ? ", weights on" : ", weights off"));
+      const auto [n, workers] = lg5_run(c.threads, c.prios, weights, per_group * c.prios.size());
+      if (n.empty()) {
+        std::printf("LG-5 %s: the pool has no worker; skipped\n", c.name);
+        continue;
+      }
+      std::uint64_t best = 0, worse = 0, total = 0;
+      std::string shown;
+      for (std::size_t k = 0; k < n.size(); ++k) {
+        (c.prios[k] == 0 ? best : worse) += n[k];
+        total += n[k];
+        shown += (k ? ", " : "") + std::to_string(n[k]) + " at " + std::to_string(c.prios[k]);
+      }
+      std::printf("LG-5 %s, weights %s, %u workers: pumps %s\n", c.name, weights ? "on" : "off",
+                  workers, shown.c_str());
+      if (weights) {
+        EXPECT_GE(best, 3 * worse) << "the weights did not order the groups: " << shown;
+        for (std::size_t k = 0; k < n.size(); ++k)
+          for (std::size_t j = 0; j < n.size(); ++j)
+            if (c.prios[k] == 0 && c.prios[j] == 10)
+              EXPECT_GT(n[k], n[j]) << "group " << k << " against group " << j << ": " << shown;
+        for (std::size_t j = 0; j < n.size(); ++j)
+          if (c.prios[j] == 10)
+            EXPECT_GT(n[j], 0u) << "group " << j << " starved: weighted, not strict: " << shown;
+      } else {
+        for (std::size_t k = 0; k < n.size(); ++k)
+          EXPECT_GE(n[k] * 4 * n.size(), total) << "group " << k << " starved: " << shown;
+      }
+    }
+  }
+}
