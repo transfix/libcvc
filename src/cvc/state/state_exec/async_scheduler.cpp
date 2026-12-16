@@ -1674,10 +1674,16 @@ void async_scheduler::publish_pending() {
     if (!r.keys.empty())
       r.keys.clear();
     if (r.on) {
-      std::unordered_map<std::string, std::size_t> old;
-      {
+      try {
+        std::unordered_map<std::string, std::size_t> old; // MSVC's empty map allocates
+        {
+          std::lock_guard<std::mutex> lock(pub_mu_);
+          old.swap(pub_pending_); // freed outside the lock
+        }
+      } catch (...) {
+        // No memory for it (it must not throw out of publish_info; R2a N-3): freed under the lock.
         std::lock_guard<std::mutex> lock(pub_mu_);
-        old.swap(pub_pending_); // freed outside the lock
+        pub_pending_.clear();
       }
       r.on = false;
     }
@@ -3286,7 +3292,12 @@ void async_scheduler::apply_control(int pid, control_cmd &cmd, bool &counted_out
   if (const process *here = router_ && follows_pid(cmd.what) ? procs_.find(pid) : nullptr;
       router_ && follows_pid(cmd.what) && (!here || is_finished(here->status)))
     if (const std::optional<directory_entry> e = router_->directory().find(pid); e && e->moved) {
-      settle(router_->forward_moved_away(*e, cmd)); // one that throws: refused by the batch
+      const bool forwarded = router_->forward_moved_away(*e, cmd); // a throw: refused by the batch
+      // A set_priority_as, which the forwarder does not take (control_cmd), is settled false and
+      // counted as a refusal at its target is (S2-Q8; R2b N-1).
+      if (!forwarded && cmd.what == control_cmd::kind::set_priority_as)
+        ingress_counts_.priority_refused.fetch_add(1, std::memory_order_relaxed);
+      settle(forwarded);
       return;
     }
   bool applied = false;

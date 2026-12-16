@@ -7061,3 +7061,141 @@ TEST(Router, S2cPS02_InspectElsewhereHasElapsedAndMemory) {
   EXPECT_EQ(d.at("effective_priority"), std::to_string(row->effective_priority));
   EXPECT_EQ(d.at("priority_floor"), std::to_string(row->floor));
 }
+
+// --- S2c (F2) ---
+
+#include <cvc/state/state_exec/exceptions.h> // exception_summary
+
+namespace {
+
+// (msg-pending key) read by a new process in `w`'s group, pumped once: its result as text.
+std::string f2_pending(r_world &w, const std::string &key) {
+  const int pid = w.submit("(msg-pending \"" + key + "\")");
+  w.pump();
+  const std::optional<value_t> n = w.sched->get_result(pid);
+  return n ? se::to_string(*n) : std::string("(no result)");
+}
+
+// A process of `owner` parked in `w`'s scheduler (a receive on a key nothing sends), not yet run.
+int f2_parked(r_world &w, const std::string &owner, const std::string &key) {
+  se::execute_options o;
+  o.env = se::environment::extend(w.env);
+  o.owner = owner;
+  o.max_time = 300.0; // a backstop only
+  const std::string src = "(get-attr (msg-recv \"" + key + "\") \"payload\")";
+  return w.group ? w.group->execute(src, o) : w.sched->execute(src, o);
+}
+
+// How `pid` ended, for a failure's message.
+std::string f2_how(r_world &w, int pid) {
+  const std::optional<value_t> e = w.sched->get_exit_exception(pid);
+  return e ? se::exception_summary(*e) : w.sched->get_exit_error(pid).value_or("");
+}
+
+} // namespace
+
+// R2b SF-2: group 0, alone (the router off), holds two messages on a key no prefix covers, and is
+// idle: no process, nothing queued. A prefixed group's registration turns the router on, and
+// nothing else is posted to group 0: the next frame pumps it all the same (the registration's
+// no-op), its run loop publishes every key, and msg-pending in the other group reads 2. Before,
+// nothing pumped an idle group 0 and the read stayed 0. A registration with the router on already
+// posts nothing, the no-op changes no FIFO or counter, and a group 0 that holds no message is not
+// woken (a frame pumps it no more than before).
+TEST(RouterF2, GroupZerosCountsArePublishedWhenTheRouterTurnsOn) {
+  cvc::app app;
+  se::async_scheduler &g0 = app.exec_scheduler();
+  {
+    r_world c(app, "c", {"c"}); // on, group 0 holding nothing
+    EXPECT_FALSE(g0.has_pending_ingress()) << "a group 0 with no message was woken";
+  } // off
+  ASSERT_FALSE(app.exec_router().active());
+  ASSERT_TRUE(app.exec_router().post_message("jobs.q", str("a")));
+  ASSERT_TRUE(app.exec_router().post_message("jobs.q", str("b")));
+  app.exec_pump_frame(); // group 0 pumped for them: queued
+  ASSERT_FALSE(app.exec_router().active());
+  ASSERT_FALSE(g0.has_pending_ingress());
+  ASSERT_EQ(g0.pending_message_count("jobs.q"), 2u);
+  EXPECT_EQ(g0.published_pending("jobs.q"), 0u) << "published with the router off";
+  const se::async_scheduler::ingress_stats before = g0.ingress_counters();
+  r_world d(app, "d", {"d"}); // on
+  ASSERT_TRUE(app.exec_router().active());
+  app.exec_pump_frame();
+  EXPECT_EQ(g0.published_pending("jobs.q"), 2u) << "group 0 was not pumped once the router was on";
+  EXPECT_EQ(f2_pending(d, "jobs.q"), "2");
+  EXPECT_FALSE(g0.has_pending_ingress());
+  EXPECT_EQ(g0.pending_message_count("jobs.q"), 2u) << "the no-op changed a FIFO";
+  const se::async_scheduler::ingress_stats after = g0.ingress_counters();
+  EXPECT_EQ(after.control_refused, before.control_refused);
+  EXPECT_EQ(after.throw_dropped, before.throw_dropped);
+  EXPECT_EQ(after.destroy_dropped, before.destroy_dropped);
+  EXPECT_EQ(after.stale_dropped, before.stale_dropped);
+  r_world e(app, "e", {"e"}); // the router on already
+  EXPECT_FALSE(g0.has_pending_ingress()) << "a registration with the router on posted to group 0";
+}
+
+// R2b U-1: pool.kill_owner drains group 0 on the calling thread (its token free), applying the
+// sends queued there and the kill of its last process outside a run loop; with no process and
+// nothing queued after, no frame pumps group 0. The drain publishes what it applied: msg-pending
+// in another group reads the two messages, and the killed process's published row says killed.
+// Before, both stayed as group 0's last run loop published them (0, and waiting).
+TEST(RouterF2, AKillOwnersDrainOfGroupZeroIsPublished) {
+  cvc::app app;
+  r_world zero(app);
+  r_world d(app, "d", {"d"}); // the router on
+  const int pid = f2_parked(zero, "x", "f2.never");
+  app.exec_pump_frame(); // it parks; group 0 publishes
+  ASSERT_EQ(zero.status(pid), se::process_status::waiting) << f2_how(zero, pid);
+  ASSERT_FALSE(zero.sched->has_pending_ingress());
+  ASSERT_TRUE(app.exec_router().post_message("jobs.q", str("a")));
+  ASSERT_TRUE(app.exec_router().post_message("jobs.q", str("b")));
+  app.exec_pool().kill_owner("x");
+  ASSERT_FALSE(zero.sched->has_pending_ingress());
+  ASSERT_EQ(zero.status(pid), se::process_status::killed);
+  ASSERT_EQ(zero.sched->pending_message_count("jobs.q"), 2u);
+  for (int f = 0; f < 3; ++f)
+    app.exec_pump_frame(); // group 0 is idle: skipped
+  EXPECT_EQ(zero.sched->published_pending("jobs.q"), 2u);
+  EXPECT_EQ(f2_pending(d, "jobs.q"), "2");
+  const std::optional<se::published_process> row = app.exec_router().info(pid);
+  ASSERT_TRUE(row);
+  EXPECT_EQ(row->status, se::process_status::killed) << "the kill was not published";
+}
+
+// R2b U-1 for a group attached to the calling thread (a continuous pool with no workers), the
+// half that was not a gap: kill_owner drains it under with_group, whose release queues it again,
+// so its host's next pump runs a run loop that publishes what the drain applied: msg-pending
+// elsewhere reads it, and the kill's row says killed. (It passed before the fix too.)
+TEST(RouterF2, AKillOwnersDrainOfAnAttachedGroupIsPublishedByItsHost) {
+  cvc::app app;
+  cvc::pool_options po;
+  po.threads = 0;
+  po.pump_seconds = std::numeric_limits<double>::infinity();
+  cvc::exec_pool &pool = app.exec_pool(po);
+  r_world h(app, "h", {"h"}), r(app, "r");
+  const int pid = f2_parked(h, "y", "h.never");
+  pool.attach(*h.group);
+  const auto status = [&] {
+    se::process_status s = se::process_status::ready;
+    pool.with_group(*h.group, [&] { s = h.status(pid); });
+    return s;
+  };
+  const auto t0 = std::chrono::steady_clock::now();
+  while (status() != se::process_status::waiting &&
+         std::chrono::steady_clock::now() - t0 < std::chrono::seconds(30)) // hang guard
+    pool.pump_host(std::numeric_limits<double>::infinity());
+  ASSERT_EQ(status(), se::process_status::waiting) << f2_how(h, pid);
+  for (int i = 0; i < 3; ++i)
+    pool.pump_host(std::numeric_limits<double>::infinity()); // nothing left to do there
+  ASSERT_TRUE(app.exec_router().post_message("h.q", str("a")));
+  ASSERT_TRUE(app.exec_router().post_message("h.q", str("b")));
+  pool.kill_owner("y");
+  ASSERT_EQ(status(), se::process_status::killed);
+  for (int i = 0; i < 3; ++i)
+    pool.pump_host(std::numeric_limits<double>::infinity()); // the host's loop
+  EXPECT_EQ(h.sched->published_pending("h.q"), 2u);
+  EXPECT_EQ(f2_pending(r, "h.q"), "2");
+  const std::optional<se::published_process> row = app.exec_router().info(pid);
+  ASSERT_TRUE(row);
+  EXPECT_EQ(row->status, se::process_status::killed) << "the kill was not published";
+  pool.detach(*h.group);
+}

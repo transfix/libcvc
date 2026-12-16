@@ -49,10 +49,11 @@
 //   entry's placed(pid, true)), never for a refused entry: a host that records children where
 //   they run (Ariadne's spawn_child) then writes that group's record from its own thread only.
 // - The ended ring: each child's execute_options::on_end records its row (status, name, owner,
-//   parent, steps) in a ring of the last 1024 ended children, read by ended() (`inspect` of an
-//   ended child). on_end and the entry's placed run on the thread that ends or refuses the child,
-//   possibly from a group's destructor after the group's host is gone: they hold only the set's
-//   shared state (never a group), and touch nothing of the group.
+//   parent, steps, and its memory: its group's tracker's count at its end) in a ring of the last
+//   1024 ended children, read by ended() (`inspect` of an ended child). on_end and the entry's
+//   placed run on the thread that ends or refuses the child, possibly from a group's destructor
+//   after the group's host is gone: they hold only the set's shared state (never a group), and
+//   touch nothing of the group but on_end's read of that tracker, on that thread.
 // - Reaping: the set reaps nothing. Ended children stay in their groups' tables and the directory
 //   (each with its env and context) until the host reaps them, between pumps or under the group's
 //   token (exec_pool::with_group for an attached group), as Ariadne's sweep does (R3a F4); the ring

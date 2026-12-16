@@ -1926,4 +1926,115 @@ root:
   fs::remove_all(dir);
 }
 
+// --- S2c (F2) ---
+
+// R2b SF-1, ItSeesAndStopsOnlyItsOwnProcesses' for the priority verbs (S3d.2): since S2c the core
+// set-priority and get-priority reach a pid the caller's owner may see. A sandboxed program's
+// (set-priority pid p) and (get-priority pid) of another's process raise PermissionError, as its
+// kill does, and the shell's process keeps its priority; its own it may change and read. Before,
+// the box lowered the shell's process and read its priority.
+TEST(AriadneSandbox, F2_ItSetsAndGetsOnlyItsOwnProcessesPriorities) {
+  cvc::app app;
+  Loaded doc(app, "shell", "priorities");
+  AppRuntime &art = doc.art;
+  const std::string box = "shell.includes.box";
+  ASSERT_EQ(set_scope_principal(app, box, as("remote:https://apps.example.org")), "");
+  LaneProcess shell;
+  shell.program = "(begin (state-set \"pid\" (self-pid)) (while t (sleep 0.01)))";
+  shell.name = "shell-loop";
+  shell.scope = "shell";
+  art.runtime().start_process(std::move(shell));
+  LaneProcess own;
+  own.program = "(begin (state-set \"pid\" (self-pid)) (while t (sleep 0.01)))";
+  own.name = "box-loop";
+  own.scope = box;
+  art.runtime().start_process(std::move(own));
+  for (int i = 0; i < 50 && (val(app, "shell.pid").empty() || val(app, box + ".pid").empty()); ++i)
+    art.drain();
+  const std::string theirs = val(app, "shell.pid"), mine = val(app, box + ".pid");
+  ASSERT_FALSE(theirs.empty());
+  ASSERT_FALSE(mine.empty());
+  const auto base_of = [&](const std::string &pid) {
+    EXPECT_EQ(
+        run_in(art, "shell", "(state-set \"base\" (get-attr (get-priority " + pid + ") \"base\"))"),
+        "");
+    return val(app, "shell.base");
+  };
+  const std::string before = base_of(theirs);
+  ASSERT_NE(before, "");
+  ASSERT_NE(before, "19");
+  for (const std::string &call :
+       {"(set-priority " + theirs + " 19)", "(get-priority " + theirs + ")"}) {
+    const std::string verb = call.substr(1, call.find(' ') - 1);
+    const std::string how = run_in(art, box, call);
+    EXPECT_TRUE(contains(how, "PermissionError: " + verb + ": process " + theirs +
+                                  " is not this sandboxed document's"))
+        << call << " -> " << how;
+  }
+  for (int i = 0; i < 3; ++i)
+    art.drain();
+  EXPECT_EQ(base_of(theirs), before) << "the box changed the shell's process's priority";
+  ASSERT_EQ(run_in(art, box,
+                   "(begin (state-set \"set\" (set-priority " + mine +
+                       " 19)) (state-set \"base\" (get-attr (get-priority " + mine +
+                       ") \"base\")))"),
+            "");
+  EXPECT_EQ(val(app, box + ".set"), "true") << "its own it may";
+  EXPECT_EQ(val(app, box + ".base"), "19");
+}
+
+// R2b SF-1 with a host's foreign_pid (ari-sandbox's, sandbox_programs.cpp): a pid the program's
+// scheduler does not have, which the host calls another's, raises PermissionError for a
+// sandboxed program's set-priority and get-priority, as for its kill; one it does not is unknown,
+// #f and nil, as before. Before, the foreign pid was unknown too.
+TEST(AriadneSandbox, F2_AForeignPidsPriorityIsRefused) {
+  namespace se = cvc::state_exec;
+  cvc::app app;
+  ASSERT_EQ(set_scope_principal(app, "doc.includes.box", as("file:/tmp/apps")), "");
+  se::channel_policy channels;
+  se::document_scope document;
+  constexpr std::int64_t kForeign = 900001, kUnknown = 900002;
+  ProgramHost::Hooks hooks;
+  hooks.foreign_pid = [](std::int64_t pid) { return pid == kForeign; };
+  ProgramHost host(app, "doc", "owner#1", &channels, &document, std::move(hooks));
+  se::async_scheduler &sched = app.exec_scheduler();
+  const std::string box = "doc.includes.box";
+  // Runs `program` at the box to its end: "" or how it failed.
+  const auto run = [&](const std::string &program) {
+    // The context outlives the program: its natives point into it.
+    const std::shared_ptr<ProgramContext> pc =
+        host.make_context(box, sched, app.exec_async_host(), std::nullopt,
+                          std::make_shared<const NotifyScope>(), nullptr, nullptr, nullptr);
+    se::execute_options opts;
+    opts.env = pc->env;
+    opts.owner = host.owner();
+    opts.owner_root = host.root();
+    opts.root_path = box;
+    const int pid = sched.execute(program, opts);
+    sched.sync_run(100000, 5.0);
+    const std::optional<se::process_info> info = sched.get_process_info(pid);
+    std::string how;
+    if (info && info->status == se::process_status::failed)
+      how = se::exception_summary(sched.get_exit_exception(pid).value_or(se::value_t()));
+    else if (!info || info->status != se::process_status::terminated)
+      how = "did not end: " + sched.get_exit_error(pid).value_or("?");
+    sched.reap(pid);
+    return how;
+  };
+  const std::string foreign = std::to_string(kForeign), unknown = std::to_string(kUnknown);
+  for (const std::string &call :
+       {"(set-priority " + foreign + " 19)", "(get-priority " + foreign + ")"}) {
+    const std::string verb = call.substr(1, call.find(' ') - 1);
+    const std::string how = run(call);
+    EXPECT_TRUE(contains(how, "PermissionError: " + verb + ": process " + foreign +
+                                  " is not this sandboxed document's"))
+        << call << " -> " << how;
+  }
+  ASSERT_EQ(run("(begin (state-set \"set\" (set-priority " + unknown +
+                " 19)) (state-set \"get\" (is-null (get-priority " + unknown + "))))"),
+            "");
+  EXPECT_EQ(val(app, box + ".set"), "false");
+  EXPECT_EQ(val(app, box + ".get"), "true");
+}
+
 } // namespace

@@ -1684,7 +1684,9 @@ cvc::exec_pool &app::exec_pool(const pool_options &opts) {
     if (_execPool) {
       const pool_options &built = _execPool->options();
       if (built.threads != opts.threads || built.placement != opts.placement ||
-          built.deterministic != opts.deterministic || built.inline_below != opts.inline_below)
+          built.deterministic != opts.deterministic || built.inline_below != opts.inline_below ||
+          built.priority_weights != opts.priority_weights ||
+          built.worker_class != opts.worker_class) // S2c.3, S2c.4 (R2b N-5)
         notes.emplace_back(1, "exec_pool: built already, with " +
                                   std::to_string(_execPool->threads()) +
                                   " workers; the options given now are not applied");

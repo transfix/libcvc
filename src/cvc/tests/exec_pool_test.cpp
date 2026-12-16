@@ -6193,3 +6193,101 @@ TEST(ExecPoolS2c, P06_WorkerClassReachesTheWorkersOnly) {
     EXPECT_EQ(p_class_here(), before) << "the calling thread's class changed";
   }
 }
+
+// --- S2c (F2) ---
+
+#include <cvc/state/state_exec/memory_tracker.h>
+
+// R2b N-6: the ended ring records a child's memory, its group's tracker's count for it at its end,
+// so inspect of an ended child gives what a live row gave (memory_tracker::current_bytes): through
+// its context's tracker for a movable child (make_movable's, which a move repoints), and the group
+// it was placed in for one that never moves. No intrinsic charges the tracker yet: the host writes
+// it here, between pumps, as the scheduler's own tests do. Before, the ring's rows had 0.
+TEST(SpawnSet, F2_TheEndedRingKeepsTheChildsMemory) {
+  for (const bool movable : {true, false}) {
+    SCOPED_TRACE(movable ? "movable" : "not movable");
+    cvc::app app;
+    ss_pool(app, 0);
+    ss_spawned spawned;
+    ss_parent parent(app);
+    ss_ends ends;
+    cvc::spawn_set::options so = ss_opts(1, ss_drive::listed);
+    so.context = [base = spawned.context(), movable](const intrinsics_context &view) {
+      spawn_setup s = base(view);
+      s.movable = s.movable && movable;
+      return s;
+    };
+    cvc::spawn_set set(app, "doc", so);
+    const auto targets = app.exec_router().spawn_targets_of("doc");
+    const int pid = targets->place(ss_request(kSsLoop, &parent.ictx, ends.hook()));
+    ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed, [&] { return spawned.has(pid); }));
+    exec_group *g = ss_group_of(app, pid);
+    ASSERT_NE(g, nullptr);
+    const_cast<memory_tracker &>(g->sched().mem_tracker()).record_write(pid, 0xf2, 4096);
+    ASSERT_EQ(g->sched().get_process_info(pid)->current_memory, 4096u);
+    g->sched().kill(pid);
+    ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed,
+                               [&] { return ends.status_of(pid) != process_status::ready; }));
+    const auto row = set.ended(pid);
+    ASSERT_TRUE(row);
+    EXPECT_TRUE(row->status == process_status::killed);
+    EXPECT_EQ(row->memory, 4096u) << "the ring did not keep its memory";
+  }
+}
+
+#include "state_exec_alloc_fault.h" // last: on Windows it brings in windows.h
+
+// R2a N-5: the constructor's S2c worker_class note is made after its workers started; out of
+// memory there, the note is dropped and the constructor returns (a throw would leave the workers
+// on a freed pool, ~exec_pool never running). The allocations this thread makes building a pool
+// with no class are counted, and a pool with a class is built with every allocation from that
+// count on failing: its note's. A build whose fault hook reaches nothing, or whose counts vary,
+// skips.
+TEST(ExecPoolF2, AWorkerClassNoteWithNoMemoryIsDropped) {
+  if (!threads_compiled_in || std::thread::hardware_concurrency() < 2)
+    GTEST_SKIP() << "no workers here";
+  constexpr std::size_t kNever = std::size_t(1) << 40;
+  // A pool built with allocation `fail_from` on failing (this thread's), and whether it threw;
+  // `made`: the allocations it made, when none failed.
+  const auto build = [](cvc::thread_class c, std::size_t fail_from, std::size_t *made) {
+    cvc::pool_options o;
+    o.threads = 1;
+    o.worker_class = c;
+    std::unique_ptr<cvc::exec_pool> pool;
+    bool threw = false;
+    cvc_test::alloc_fault::arm(fail_from);
+    try {
+      pool = std::make_unique<cvc::exec_pool>(o);
+    } catch (const std::bad_alloc &) {
+      threw = true;
+    }
+    const std::size_t left = cvc_test::alloc_fault::left;
+    cvc_test::alloc_fault::disarm();
+    if (made)
+      *made = fail_from - left;
+    return std::make_pair(std::move(pool), threw);
+  };
+  build(cvc::thread_class::normal, kNever, nullptr); // what a first pool makes once
+  std::size_t plain = 0, again = 0, classed = 0;
+  build(cvc::thread_class::normal, kNever, &plain);
+  build(cvc::thread_class::normal, kNever, &again);
+  build(cvc::thread_class::background, kNever, &classed);
+  if (plain == 0 || plain != again || classed <= plain)
+    GTEST_SKIP() << "the fault hook counts nothing here, or the counts vary (" << plain << ", "
+                 << again << ", " << classed << ")";
+  const auto noted = [](cvc::exec_pool &pool) {
+    for (const std::string &n : pool.take_notes())
+      if (n.find("worker_class") != std::string::npos)
+        return true;
+    return false;
+  };
+  auto [faulted, threw] = build(cvc::thread_class::background, plain, nullptr);
+  EXPECT_FALSE(threw) << "the note's bad_alloc left the constructor after its worker started";
+  ASSERT_TRUE(faulted);
+  EXPECT_EQ(faulted->threads(), 1u);
+  EXPECT_FALSE(noted(*faulted)) << "a note was made with no memory";
+  auto [whole, threw_whole] = build(cvc::thread_class::background, kNever, nullptr);
+  ASSERT_TRUE(whole);
+  EXPECT_FALSE(threw_whole);
+  EXPECT_TRUE(noted(*whole)) << "with memory the note is made";
+}

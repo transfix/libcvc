@@ -2030,13 +2030,18 @@ exec_pool::exec_pool(const pool_options &opts) : impl_(std::make_unique<impl>())
     std::unique_lock<std::mutex> lk(p.m);
     p.class_cv.wait(lk, [&] { return p.class_reported >= p.threads; });
     const char *name = opts.worker_class == thread_class::background ? "background" : "utility";
-    if (p.class_refused == 0)
-      p.notes.push_back("exec_pool: the " + std::to_string(p.threads) +
-                        " workers run at worker_class " + name);
-    else
-      p.notes.push_back("exec_pool: worker_class " + std::string(name) + ": the OS refused it on " +
-                        std::to_string(p.class_refused) + " of " + std::to_string(p.threads) +
-                        " workers");
+    // The workers run: a throw out of here would leave them on a freed pool_state (no destructor
+    // runs for a constructor that threw). No memory for the note: it is dropped (R2a N-5).
+    try {
+      if (p.class_refused == 0)
+        p.notes.push_back("exec_pool: the " + std::to_string(p.threads) +
+                          " workers run at worker_class " + name);
+      else
+        p.notes.push_back("exec_pool: worker_class " + std::string(name) +
+                          ": the OS refused it on " + std::to_string(p.class_refused) + " of " +
+                          std::to_string(p.threads) + " workers");
+    } catch (...) {
+    }
   }
 }
 
@@ -3031,6 +3036,19 @@ bool drain_group0(cvc::app &app, std::exception_ptr &err) {
     return false;
   }
   drain_all(s, err);
+  // What the drain applied is published (R2b U-1): the kills, and the sends and takes that changed
+  // group 0's pending FIFOs, were applied outside a run loop, whose end publishes the rows and
+  // MS-11's counts (async_scheduler::publish_info), and a group 0 they leave with no process and
+  // nothing queued is pumped by nothing (exec_pump_frame and Ariadne's drain skip it). So a run of
+  // no steps, under the token held here, publishes them now. A group of the pool needs none: one
+  // attached here is queued again by with_group's release, and its host pumps it; a fork-join
+  // one is pumped at every pump_all that lists it.
+  try {
+    s.sync_run_steps(0);
+  } catch (...) {
+    if (!err)
+      err = std::current_exception();
+  }
   return true;
 }
 
