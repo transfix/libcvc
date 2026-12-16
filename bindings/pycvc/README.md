@@ -555,17 +555,20 @@ Contract tests: `test_pycvc_exec.py`, `test_pycvc_state_exec.py`,
 `pycvc.ExecPool(app, threads=None, size=None, prefix="exec_pool", fresh_env=False,
 idle_timeout=60.0, spawn_groups=0, mode=None)` runs batches of programs on the app's pool of
 execution groups (`docs/STATE_EXEC_THREADED.md` 4.1, 4.12), in fork-join rounds (the default) or
-continuously (`mode="continuous"`, below). The app has one pool, sized by whoever builds it
-first: `threads` (workers besides the calling thread), else the tree's `state_exec.threads`; a
-later different request keeps the built size and logs a warning, and `pool.threads` is the real
-count. The pool holds `size` pooled `Exec`s (the real `pool.threads` by default, at least 1),
-each its own group: its own scheduler, async host, cycle registry and `math.random` stream, its
-natives over the one frozen builtins scope, and its context chrooted at `"<prefix>.<i>"`, so its
-programs' state keys, channels and lock keys resolve under it. Each live pool of an app has a prefix
-of its own: the default, `"exec_pool"`, takes the first free of `exec_pool`, `exec_pool_2`,
-`exec_pool_3`, ..., and `pool.prefix` says which; any other prefix a live pool of the app already
-uses raises `ValueError` (a closed pool's prefix is free again). The pooled `Exec`s are not
-exposed; `info(pid)` reads what their groups publish.
+continuously (`mode="continuous"`, below). The app has one pool, sized by whoever builds it first:
+`threads` (workers besides the calling thread), else the tree's `state_exec.threads`; a later
+different request keeps the built size and logs a warning, and `pool.threads` is the real count.
+With `threads` given the pool is built with that count and the defaults for everything else: the
+tree's other pool keys (`state_exec.cpu_set`, `state_exec.deterministic`,
+`state_exec.groups.priority_weights` and `state_exec.worker_class`) are read only when no `threads`
+is given (`docs/APP_API.md`, `exec_pool()`). The pool holds `size` pooled `Exec`s (the real
+`pool.threads` by default, at least 1), each its own group: its own scheduler, async host, cycle
+registry and `math.random` stream, its natives over the one frozen builtins scope, and its context
+chrooted at `"<prefix>.<i>"`, so its programs' state keys, channels and lock keys resolve under it.
+Each live pool of an app has a prefix of its own: the default, `"exec_pool"`, takes the first free
+of `exec_pool`, `exec_pool_2`, `exec_pool_3`, ..., and `pool.prefix` says which; any other prefix a
+live pool of the app already uses raises `ValueError` (a closed pool's prefix is free again). The
+pooled `Exec`s are not exposed; `info(pid)` reads what their groups publish.
 
 ```python
 pool = pycvc.ExecPool(app, threads=8)
