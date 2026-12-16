@@ -40,13 +40,15 @@
 // of arigl's frames is a long task (about 100 ms), unless --gpu (the machine's GPU through ANGLE
 // on OpenGL, as a desktop browser draws). --csp serves the pages under arigl_web_smoke.mjs's
 // strict Content-Security-Policy (the relay allowed). Exit status 0 when every case ran (and, with --expect, passed).
+// The temp directory (the Chromes' profiles, the fake mics, arisrv's log) is removed however the
+// run ends; ARIGL_KEEP_TMP=1 keeps a failed run's (tmp_dirs.mjs).
 
 import {spawn} from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
+import {child, stopChildren, tempDir} from './tmp_dirs.mjs';
 
 const argv = process.argv.slice(2);
 const opt = (name, dflt) => {
@@ -74,14 +76,7 @@ if ((!WEB || !DOC || !ARISRV || !CHROME) && !argv.includes('--analyze')) {
 }
 const TONE_HZ = 440, RATE = 48000;
 const sleep = ms => new Promise(ok => setTimeout(ok, ms));
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'arigl-web-audio-'));
-const children = [];
-const cleanup = () => {
-  for (const c of children)
-    try { c.kill('SIGKILL'); } catch (e) {}
-};
-process.on('exit', cleanup);
-process.on('SIGINT', () => process.exit(130));
+const tmp = tempDir('arigl-web-audio-');
 
 // ── the fake mics: 10 s of 16-bit mono, looped by Chrome (4400 whole periods, so the loop is
 // seamless), and 10 s of silence ──
@@ -110,10 +105,9 @@ async function startRelay() {
   const [st, media, ws] = [await freePort(), await freePort(), await freePort()];
   const log = path.join(tmp, 'arisrv.log');
   const fd = fs.openSync(log, 'w');
-  const srv = spawn(ARISRV, ['--room', 'audiotest', '--state-listen', `127.0.0.1:${st}`,
-                             '--media-listen', `127.0.0.1:${media}`, '--ws-listen', `127.0.0.1:${ws}`],
-                    {stdio: ['ignore', fd, fd]});
-  children.push(srv);
+  const srv = child(spawn(ARISRV, ['--room', 'audiotest', '--state-listen', `127.0.0.1:${st}`,
+                                   '--media-listen', `127.0.0.1:${media}`, '--ws-listen', `127.0.0.1:${ws}`],
+                          {stdio: ['ignore', fd, fd]}));
   for (let i = 0; i < 100; i++) {
     if (fs.readFileSync(log, 'utf8').includes('relay up'))
       return {ws, log};
@@ -254,7 +248,7 @@ function startSite(relayWs) {
 // ── Chrome over the DevTools protocol ──
 async function launch(name, micWav) {
   const prof = fs.mkdtempSync(path.join(tmp, name + '-'));
-  const ch = spawn(CHROME, [
+  const ch = child(spawn(CHROME, [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${prof}`, '--no-first-run',
     '--no-default-browser-check', '--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream',
     `--use-file-for-fake-audio-capture=${micWav}`, '--autoplay-policy=no-user-gesture-required',
@@ -264,8 +258,7 @@ async function launch(name, micWav) {
     '--enable-features=StackScanMaxFramePointerToStackEndGap',
     '--window-size=1280,800',
     ...(AUDIBLE ? [] : ['--mute-audio']), 'about:blank'
-  ], {stdio: ['ignore', 'ignore', 'pipe']});
-  children.push(ch);
+  ], {stdio: ['ignore', 'ignore', 'pipe']}));
   const url = await new Promise((ok, no) => {
     let b = '';
     ch.stderr.on('data', d => { b += d; const m = b.match(/ws:\/\/\S+/); if (m) ok(m[0]); });
@@ -507,5 +500,5 @@ for (const kase of CASES)
   }
 if (OUT)
   fs.writeFileSync(path.join(OUT, 'results.json'), JSON.stringify(results, null, 2));
-cleanup();
+await stopChildren(); // the Chromes and arisrv gone before their temp directory is removed
 process.exit(failed ? 1 : 0);

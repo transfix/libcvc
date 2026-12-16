@@ -34,8 +34,8 @@
 import {spawn} from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
-import os from 'node:os';
 import path from 'node:path';
+import {child, stopChildren, tempDir} from './tmp_dirs.mjs';
 
 const argv = process.argv.slice(2);
 const opt = name => {
@@ -89,14 +89,14 @@ const server = http.createServer((req, res) => {
 await new Promise(r => server.listen(0, '127.0.0.1', r));
 const ORIGIN = `http://127.0.0.1:${server.address().port}`;
 
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'arigl-web-clipboard-'));
-const chrome = spawn(CHROME, [
+const profile = tempDir('arigl-web-clipboard-'); // removed at exit, however the test ends
+const chrome = child(spawn(CHROME, [
   '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`,
   '--no-first-run', '--no-default-browser-check', '--no-sandbox',
   '--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--ignore-gpu-blocklist',
   // Chrome 158-159's renderer SIGSEGV on a JSPI stack: see arigl_web_smoke.mjs's startChrome.
   '--enable-features=StackScanMaxFramePointerToStackEndGap',
-  '--window-size=1024,768', 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe']});
+  '--window-size=1024,768', 'about:blank'], {stdio: ['ignore', 'ignore', 'pipe']}));
 const devtools = await new Promise((resolve, reject) => {
   let err = '';
   const t = setTimeout(() => reject(new Error('Chrome did not start:\n' + err)), 30000);
@@ -367,16 +367,7 @@ try {
 
 page.ws.close();
 browser.ws.close();
-const exited = new Promise(r => chrome.once('exit', r));
-chrome.kill();
-await Promise.race([exited, sleep(5000)]); // Chrome writes its profile until it has gone
+await stopChildren(); // Chrome writes its profile until it has gone
 server.close();
-if (!argv.includes('--keep')) {
-  try {
-    fs.rmSync(profile, {recursive: true, force: true, maxRetries: 10, retryDelay: 300});
-  } catch (e) {
-    console.warn('could not remove the profile ' + profile + ': ' + e.message);
-  }
-}
 console.log(failures ? `FAILED (${failures})` : 'passed');
 process.exit(failures ? 1 : 0);

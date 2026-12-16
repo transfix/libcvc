@@ -676,6 +676,34 @@ TEST(StdlibSlicedTest, ADslFunctionNeedsARunningProgram) {
             std::string::npos);
 }
 
+// --- collections.sort ----------------------------------------------------------------------
+
+// One order whatever a list mixes: nil first, then numbers by value (ints and floats together,
+// NaN after every other number), then strings by bytes, then every other value in the order it
+// came. The same however the work is sliced.
+TEST(StdlibSortTest, MixedValuesSortInOneOrder) {
+  const std::string mixed = "(list \"b\" (list 2) nan 3 #t nil (dict \"k\" 1) 2.5 \"a\" -inf "
+                            "(not #t) -1 (list 1) 10 \"B\" nil inf nan 1 (dict \"k\" 0))";
+  for (const std::size_t slice : {0u, 1u, 3u, 64u}) {
+    SCOPED_TRACE(slice);
+    sliced_scheduler s(slice);
+    EXPECT_EQ(s.run("(collections.sort " + mixed + ")").first,
+              "(nil nil -inf -1 1 2.5 3 10 inf nan nan \"B\" \"a\" \"b\" (2) #t {\"k\": 1} #f (1) "
+              "{\"k\": 0})");
+    EXPECT_EQ(s.run("(collections.sort (list 2 \"x\" \"y\" 1))").first, "(1 2 \"x\" \"y\")");
+  }
+}
+
+// Two ints compare exactly, past where a double tells them apart; an int and a float equal by
+// value keep the order they came in.
+TEST(StdlibSortTest, NumbersByValue) {
+  sliced_scheduler s(3);
+  EXPECT_EQ(s.run("(collections.sort (list 9007199254740993 9007199254740992))").first,
+            "(9007199254740992 9007199254740993)");
+  EXPECT_EQ(s.run("(collections.sort (list 1 -0.0 0 0.5 -0.0 nan -1))").first,
+            "(-1 -0 0 -0 0.5 1 nan)");
+}
+
 // --- collections.sort-by -------------------------------------------------------------------
 
 namespace {
@@ -756,6 +784,51 @@ TEST(StdlibSortByTest, NumbersBeforeStringsAndMissingKeysAtTheEnds) {
       << "a list has no field: its key is missing";
   EXPECT_EQ(sort_by("(collections.sort-by (list (list 2) (list 1 0) (list)) 1)"), "((2) () (1 0))")
       << "no element 1: missing, so first, in the order they came";
+}
+
+// A NaN key sorts after every other number, as in collections.sort: last of the numbers
+// ascending, first of them descending (the whole order reversed, as a nil key goes last). Two NaN
+// keys, or an int and a float of the same value, keep the order they came in. The same however
+// the work is sliced.
+TEST(StdlibSortByTest, NanKeysAfterEveryOtherNumber) {
+  const std::string rows = "(list (list nan \"a\") (list 3 \"b\") (list \"s\" \"c\") (list -inf "
+                           "\"d\") (list 1.5 \"e\") (list nil \"f\") (list nan \"g\") (list inf "
+                           "\"h\") (list -2 \"i\") (list 0 \"j\") (list 2.0 \"k\") (list 2 \"l\"))";
+  const auto tags = [&](sliced_scheduler &s, const char *desc) {
+    const std::string script =
+        "(collections.map (collections.sort-by " + rows + " 0" + desc + ") (lambda (r) (nth r 1)))";
+    return s.run(script).first;
+  };
+  // Keys 0 2 NaN 1: with NaN equal to every number, the last merge never took 1 before 2.
+  const std::string zero_two_nan_one = "(list (list 0) (list 2) (list nan) (list 1))";
+  // Many merge passes: sort-by's keys come out as collections.sort orders them (ints, floats
+  // none of which equals an int, and NaNs, so reversing equal keys shows no difference).
+  const std::string keys = "(collections.map (collections.range 200) (lambda (x) (if (= (% x 7) "
+                           "3) nan (if (= (% x 11) 5) (+ x 0.25) (% (* x 37) 101)))))";
+  const std::string keys_sorted_by = "(collections.map (collections.sort-by (collections.map " +
+                                     keys + " (lambda (k) (list k))) 0%s) (lambda (r) (nth r 0)))";
+  const auto by = [&](const char *desc) {
+    std::string s = keys_sorted_by;
+    s.replace(s.find("%s"), 2, desc);
+    return s;
+  };
+  for (const std::size_t slice : {0u, 1u, 3u, 64u}) {
+    SCOPED_TRACE(slice);
+    sliced_scheduler s(slice);
+    EXPECT_EQ(tags(s, ""),
+              "(\"f\" \"d\" \"i\" \"j\" \"e\" \"k\" \"l\" \"b\" \"h\" \"a\" \"g\" \"c\")");
+    EXPECT_EQ(tags(s, " t"),
+              "(\"c\" \"a\" \"g\" \"h\" \"b\" \"k\" \"l\" \"e\" \"j\" \"i\" \"d\" \"f\")");
+    EXPECT_EQ(s.run("(collections.sort-by " + zero_two_nan_one + " 0)").first,
+              "((0) (1) (2) (nan))");
+    EXPECT_EQ(s.run("(collections.sort-by " + zero_two_nan_one + " 0 t)").first,
+              "((nan) (2) (1) (0))");
+    const std::string sorted = s.run("(collections.sort " + keys + ")").first;
+    EXPECT_NE(sorted.find("nan"), std::string::npos);
+    EXPECT_EQ(s.run(by("")).first, sorted);
+    EXPECT_EQ(s.run(by(" t")).first,
+              s.run("(collections.reverse (collections.sort " + keys + "))").first);
+  }
 }
 
 TEST(StdlibSortByTest, TheKeyIsAStringOrAnInteger) {

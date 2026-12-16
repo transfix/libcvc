@@ -483,7 +483,7 @@ SceneNode scene_node_instance(const SceneNode &n, int index);
 // A scene light (§9.2). Either an explicit light (kind/pos/target/cone/intensity/
 // color, or azimuth/elevation for a directional sun) or a named StageLighting preset
 // rig. Realized by cvc::gl::ariadne::realize_scene into a cvc::gl::LightNode (or a
-// StageLighting rig). A directional light uses azimuth/elevation (a compass sun),
+// StageLighting rig). A directional light uses azimuth/elevation (SceneGraph's sun),
 // not pos/target — those drive spot/fill.
 struct SceneLight {
   std::string id;
@@ -491,7 +491,7 @@ struct SceneLight {
   float pos[3] = {0.0f, 0.0f, 0.0f};
   float target[3] = {0.0f, 0.0f, 0.0f};
   float cone = 45.0f;      // spot/fill cone angle (degrees)
-  float azimuth = 0.0f;    // directional: compass bearing (0 = +Y toward +X)
+  float azimuth = 0.0f;    // directional: 0 sits toward -Y, shining toward +Y; 90 toward +X
   float elevation = 45.0f; // directional: degrees above the horizon
   float intensity = 1.0f;
   float color[3] = {1.0f, 1.0f, 1.0f}; // light colour (default white)

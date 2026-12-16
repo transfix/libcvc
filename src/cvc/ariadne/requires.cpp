@@ -103,6 +103,9 @@ std::span<const TokenRule> rules() {
       {{"group.max_width", "a group takes max_width: (its children's line at most that wide, the "
                            "column centred; where the backend measures the line)"},
        [](const HostFacts &) { return true; }},
+      {{"group.scroll", "a group takes scroll: true (its children in a region as tall as the room "
+                        "left below it, scrolled on their own; inline where the backend has none)"},
+       [](const HostFacts &) { return true; }},
       {{"image.fullscreen", "image: and video: take fullscreen: true: a click on the picture (a "
                             "video's Full screen button) shows it alone, filling the window or the "
                             "terminal, until Esc (not on the tvision desktop)"},

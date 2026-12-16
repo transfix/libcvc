@@ -1097,6 +1097,14 @@ public:
   // after its widgets are drawn, so the line's room is its own).
   virtual void begin_max_width(float px) { (void)px; }
   virtual void end_max_width() {}
+  // §3.0.2 a group's `scroll: true`: between begin_scroll and end_scroll (balanced, nested like
+  // begin_max_width, and outside it) the children are drawn in a region as tall as the room left
+  // below it in its window, which scrolls them on its own: a column of tools taller than the window
+  // scrolls beside the views, and the window does not. `id` names the region (the group's). In a
+  // window that fits its content the children are drawn inline, as the window fits them. Default:
+  // inline (a terminal's window scrolls its own lines).
+  virtual void begin_scroll(const char *id) { (void)id; }
+  virtual void end_scroll() {}
 
   // §4.6 widget-level on_drag_start / on_drag_end: one-shot EDGES for the LAST item drawn.
   // item_drag_started(): the item just became active this frame (a press/drag gesture began).

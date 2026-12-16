@@ -51,6 +51,14 @@ value_t state_info(cvc::state &root, const std::string &path);
 /// Throws std::invalid_argument naming the type when `text` is not one.
 std::string typed_value_text(const std::string &type, const std::string &text);
 
+/// The type name a node's new value takes in the DSL's atomic updates (state-cas, state-swap,
+/// state-incr), as cvc::state's type rule: the node's type `old_type` when `text` is already that
+/// type's stored form (typed_value_text gives `text` back), else "std::string". So an int counter
+/// stays an int after (state-incr), and one bumped by 0.5 becomes text, as every atomic update made
+/// it before. A type with no rule keeps its name, as state-set-typed keeps it. A node never written
+/// (type "") or holding text takes "std::string". Never throws std::invalid_argument.
+std::string atomic_value_type(const std::string &old_type, const std::string &text);
+
 /// (state-set-typed PATH TEXT [TYPE]) under `root`: writes `text` to the node a write of `path`
 /// lands on, as a value of the type the node holds now (typed_value_text), and keeps that type
 /// name, where state-set makes it "std::string". With `as_type`, the node takes that type instead

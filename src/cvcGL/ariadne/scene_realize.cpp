@@ -1560,7 +1560,7 @@ void realize_light(SceneGraph &sg, const cvc::ariadne::SceneLight &l, RealizedSc
   ln->setColor(l.color[0], l.color[1], l.color[2]);
   ln->setIntensity(l.intensity);
   if (kind == LightNode::Kind::Directional) {
-    ln->setDirection(l.azimuth, l.elevation); // a compass sun; pos/target don't apply
+    ln->setDirection(l.azimuth, l.elevation); // a sun (SceneGraph's azimuth); no pos/target
   } else {
     ln->setPosition(l.pos[0], l.pos[1], l.pos[2]);
     ln->setTarget(l.target[0], l.target[1], l.target[2]);

@@ -142,27 +142,50 @@ std::vector<std::uint8_t> npy_claiming(const std::string &shape, std::size_t cou
   return b;
 }
 
-std::string npy_refusal(const std::vector<std::uint8_t> &b) {
-  int rows = 0, cols = 0;
-  try {
-    (void)read_npy_bytes(b.data(), b.size(), rows, cols, "forged.npy");
-  } catch (const std::runtime_error &e) {
-    return e.what();
+// What read_npy says of a file holding `b`, or "" when it reads it.
+std::string npy_file_refusal(const std::vector<std::uint8_t> &b) {
+  const std::string f = temp_path("cvc_world_terrain_test_forged.npy");
+  if (std::FILE *fp = std::fopen(f.c_str(), "wb")) {
+    std::fwrite(b.data(), 1, b.size(), fp);
+    std::fclose(fp);
   }
-  return std::string();
+  int rows = 0, cols = 0;
+  std::string why;
+  try {
+    (void)read_npy(f, rows, cols);
+  } catch (const std::runtime_error &e) {
+    why = e.what();
+  }
+  std::remove(f.c_str());
+  const std::string::size_type at = why.rfind(": ");
+  return at == std::string::npos ? why : why.substr(0, at); // its words, not the temp path
 }
 
 } // namespace
 
-// A shape's product is taken in 64 bits and checked against the bytes before anything is sized.
-// 6148914691236517208 x 3 wraps past 2^64 to 8: a 64-bit long read 8 samples and a grid of
-// 1431655768 x 3 (each side cast to int), which the DEM read past. Each side must fit an int.
+// A shape's sides are each at most an int, and their product, taken in 64 bits, is checked against
+// the body before anything is sized. 6148914691236517208 x 3 wraps past 2^64 to 8: where a long is
+// 64 bits, read_npy took the product as one, read 8 samples, and named a grid of 1431655768 x 3
+// (each side cast to int) over them, a shape its samples are not.
 TEST(WorldTerrain, ANpysShapeIsCheckedBeforeItIsBelieved) {
-  EXPECT_EQ(npy_refusal(npy_claiming("(2, 3)", 6)), "");
-  EXPECT_EQ(npy_refusal(npy_claiming("(6148914691236517208, 3)", 8)),
-            ".npy shape (6148914691236517208, 3) is past what a grid holds: forged.npy");
-  EXPECT_EQ(npy_refusal(npy_claiming("(60000, 60000)", 8)), "truncated .npy body: forged.npy");
-  EXPECT_EQ(npy_refusal(npy_claiming("(2, 3)", 5)), "truncated .npy body: forged.npy");
+  EXPECT_EQ(npy_file_refusal(npy_claiming("(2, 3)", 6)), "");
+  EXPECT_EQ(npy_file_refusal(npy_claiming("(6148914691236517208, 3)", 8)),
+            ".npy shape (6148914691236517208, 3) is past what a grid holds");
+  EXPECT_EQ(npy_file_refusal(npy_claiming("(60000, 60000)", 8)), "truncated .npy body");
+  EXPECT_EQ(npy_file_refusal(npy_claiming("(2, 3)", 5)), "truncated .npy body");
+
+  // From memory, as a reader with no file reads one, in the same words.
+  const std::vector<std::uint8_t> wraps = npy_claiming("(6148914691236517208, 3)", 8);
+  int rows = 0, cols = 0;
+  EXPECT_THROW((void)read_npy_bytes(wraps.data(), wraps.size(), rows, cols, "forged.npy"),
+               std::runtime_error);
+  const std::vector<std::uint8_t> ok = npy_claiming("(2, 3)", 6);
+  EXPECT_EQ(read_npy_bytes(ok.data(), ok.size(), rows, cols, "ok.npy").size(), 6u);
+  EXPECT_EQ(rows, 2);
+  EXPECT_EQ(cols, 3);
+
+  // A DEM's heights are its grid's, or it is refused (dem_heightfield, as a reader in its own
+  // process hands them over): 8 samples are no 3 x 3.
   EXPECT_THROW(dem_heightfield(std::vector<float>(8, 1.0f), 3, 3, 200.0, 80.0, 0.0, "d.npy"),
                std::runtime_error);
 }

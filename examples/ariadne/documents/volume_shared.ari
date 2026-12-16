@@ -96,8 +96,8 @@ windows:
         tooltip: "the dataset's rev: up one each time a volume is put back or made again"
   - include: volume_grid
     args: { node: grid, title: Volume grid, id: volume_grid, view_size: 200 }
-    pos: [12, 400]
-    size: [936, 310]
+    pos: [560, 30]
+    size: [640, 680]
 
 scene:
   chrome: false

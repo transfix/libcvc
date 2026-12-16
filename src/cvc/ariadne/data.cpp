@@ -33,8 +33,10 @@
 #include <cvc/image/image_decode.h> // a city's satellite.png, from its bytes
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h> // read_model_from_memory
+#include <cvc/mol/dock_io.h>
 #include <cvc/mol/f2d_io.h>
 #include <cvc/mol/molecule.h>
+#include <cvc/nav/run_collection.h>
 #include <cvc/net/http_client.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_blob_store.h> // sha256_hex
@@ -335,6 +337,37 @@ void decode_point_classes(DataDecode &d) {
   d.out("classes").data(boost::any(std::shared_ptr<const cvc::point_classes>(std::move(pc))));
 }
 
+// A run collection (cvc/nav/run_collection.h, docs/roadmap/NAV_RUN_COLLECTIONS.md): its
+// cvc.nav.runs/1 index (index.jsonl, else the first *.runs.jsonl), and the family files and spec
+// registry the index names, read from the dataset's files; at `runs` (its value the episodes'
+// count) a cvc::nav::run_collection, and `trainings` (their count). An episode's log path is a
+// path among the dataset's files.
+void decode_nav_runs(DataDecode &d) {
+  const cvc::archive::file *idx = d.find("index.jsonl");
+  if (!idx)
+    for (const auto &f : d.files)
+      if (f.path.size() > 11 && f.path.compare(f.path.size() - 11, 11, ".runs.jsonl") == 0) {
+        idx = &f;
+        break;
+      }
+  if (!idx)
+    throw std::runtime_error("nav_runs: no index.jsonl or *.runs.jsonl among the dataset's files");
+  const std::size_t slash = idx->path.rfind('/');
+  const std::string dir = slash == std::string::npos ? std::string() : idx->path.substr(0, slash);
+  auto c = std::make_shared<cvc::nav::run_collection>();
+  c->add_index(*idx->bytes, dir, idx->path, [&d](const std::string &path) {
+    std::string p = path;
+    std::replace(p.begin(), p.end(), '\\', '/');
+    const DataBytes b = d.file(p);
+    if (!b)
+      throw std::runtime_error("nav_runs: " + p + " is not among the dataset's files");
+    return *b;
+  });
+  d.out("runs").value(std::to_string(c->episodes().size()));
+  d.out("trainings").value(std::to_string(c->trainings().size()));
+  d.out("runs").data(boost::any(std::shared_ptr<const cvc::nav::run_collection>(std::move(c))));
+}
+
 // A contour stack (cvc/geometry/contours.h: any format the app reads, by extension), at `contours`.
 // A Reconstruct series is its .ser and the section files beside it: an archive's, or the files a
 // page preloads with it; the .ser (else the one contour file) is what is read.
@@ -422,6 +455,26 @@ void decode_f2d(DataDecode &d) {
     fail(f.path + " holds no F2D records");
   d.out("f2d").value(std::to_string(r.size()));
   d.out("f2d").data(boost::any(std::make_shared<const cvc::mol::f2d_molecule>(std::move(r))));
+}
+
+// A docking run's results (cvc/mol/dock.h, dock_io.h), at `poses`: F2Dock's pose table read from
+// its bytes, best pose first. Its value is the pose count.
+void decode_dock_results(DataDecode &d) {
+  const auto &f = only_file(d);
+  std::istringstream in(*f.bytes);
+  cvc::mol::dock_results r = cvc::mol::read_dock_results(in, f.path);
+  d.out("poses").value(std::to_string(r.poses.size()));
+  d.out("poses").data(boost::any(std::make_shared<const cvc::mol::dock_results>(std::move(r))));
+}
+
+// A docking run's parameters and the files it names (cvc/mol/dock.h, dock_io.h), at `input`:
+// F2Dock's .inp read from its bytes. Its value is the complex type the file names.
+void decode_dock_input(DataDecode &d) {
+  const auto &f = only_file(d);
+  std::istringstream in(*f.bytes);
+  cvc::mol::dock_input i = cvc::mol::read_dock_input(in, f.path);
+  d.out("input").value(cvc::param_detail::scalar_text(i.params.complex));
+  d.out("input").data(boost::any(std::make_shared<const cvc::mol::dock_input>(std::move(i))));
 }
 
 // TexMol's points (cvc/mol/f2d_io.h), at `points`: the file read from its bytes as TexMol's points
@@ -561,11 +614,14 @@ struct decoder_table {
       {"heightfield", decode_heightfield},
       {"city_bundle", decode_city_bundle},
       {"point_classes", decode_point_classes},
+      {"nav_runs", decode_nav_runs},
       {"volume_grid_session", decode_volume_grid_session},
       {"contours", decode_contours},
       {"molecule", decode_molecule},
       {"f2d", decode_f2d},
       {"f2d_points", decode_f2d_points},
+      {"dock_results", decode_dock_results},
+      {"dock_input", decode_dock_input},
   };
 };
 
@@ -627,6 +683,12 @@ std::string default_decoder(bool many, const std::string &name) {
     return "contours";
   if (ext == ".f2d")
     return "f2d";
+  // F2Dock's own runs name their pose table <name>_out.txt, which is `text` above: that one needs
+  // as: dock_results.
+  if (ext == ".out")
+    return "dock_results";
+  if (ext == ".inp")
+    return "dock_input";
   return "bytes";
 }
 
@@ -741,6 +803,26 @@ std::string encode_f2d(const DataEncode &e) {
   return read_whole(p);
 }
 
+// A docking run's results as F2Dock's pose table, whatever the file's extension.
+std::string encode_dock_results(const DataEncode &e) {
+  const std::shared_ptr<const cvc::mol::dock_results> r = held<cvc::mol::dock_results>(e.payload);
+  if (!r)
+    fail("dock_results: the data are not docking results");
+  std::ostringstream out;
+  cvc::mol::write_dock_results(out, *r);
+  return out.str();
+}
+
+// A docking run's parameters as F2Dock's .inp, whatever the file's extension.
+std::string encode_dock_input(const DataEncode &e) {
+  const std::shared_ptr<const cvc::mol::dock_input> i = held<cvc::mol::dock_input>(e.payload);
+  if (!i)
+    fail("dock_input: the data are not a docking run's input");
+  std::ostringstream out;
+  cvc::mol::write_dock_input(out, *i);
+  return out.str();
+}
+
 // Points as TexMol's points file, whatever the file's extension.
 std::string encode_f2d_points(const DataEncode &e) {
   const std::shared_ptr<const cvc::mol::f2d_points> p = held<cvc::mol::f2d_points>(e.payload);
@@ -773,6 +855,8 @@ struct encoder_table {
       {"molecule", encode_molecule},
       {"f2d", encode_f2d},
       {"f2d_points", encode_f2d_points},
+      {"dock_results", encode_dock_results},
+      {"dock_input", encode_dock_input},
   };
 };
 
@@ -1153,17 +1237,33 @@ std::string slug(const std::string &uri) {
   return out.empty() ? std::string("data") : out;
 }
 
+// A made dataset's directory, one spelling per directory: a local one resolved as a fetched file's
+// path is (its `..`, links and, where names ignore it, letter case), a URL's as written. The
+// loader and a host work a document's directory out each its own way.
+std::string canonical_base(const std::string &base) {
+  if (base.empty())
+    return base;
+  const Uri u = parse_uri(base);
+  if (u.scheme != "file")
+    return base;
+  fs::path p(resolve_file_path(u.path, std::string()));
+  if (!p.has_filename() && p.has_relative_path()) // "dir/": the directory, not an empty name in it
+    p = p.parent_path();
+  return p.string();
+}
+
 std::string canonical_request(const DataSpec &spec) {
-  const std::string sandbox = spec.sandbox.empty() ? std::string() : "\nsandbox " + spec.sandbox;
+  // Who asks, for a made dataset as for a fetched one: a sandbox, a process that decodes.
+  const std::string who = (spec.sandbox.empty() ? std::string() : "\nsandbox " + spec.sandbox) +
+                          (spec.process.empty() ? std::string() : "\nprocess " + spec.process);
   // A made dataset: named by its uri when it has one, else its params; and by the directory its
   // generator resolves their relative paths in, so callers in two directories get one each.
   if (!spec.generate.empty())
     return "generate\n" + spec.generate + "\n" + (spec.uri.empty() ? spec.params : spec.uri) +
-           "\n" + spec.as + "\nbase " + spec.base + sandbox;
+           "\n" + spec.as + "\nbase " + canonical_base(spec.base) + who;
   const Uri u = parse_uri(spec.uri);
   const std::string source = u.scheme == "file" ? resolve_file_path(u.path, spec.base) : spec.uri;
-  return source + "\n" + cvc::archive::safe_path(spec.path) + "\n" + spec.as + sandbox +
-         (spec.process.empty() ? std::string() : "\nprocess " + spec.process);
+  return source + "\n" + cvc::archive::safe_path(spec.path) + "\n" + spec.as + who;
 }
 
 } // namespace
@@ -1280,6 +1380,10 @@ std::string default_data_encoder(const boost::any &payload) {
     return "f2d";
   if (held<cvc::mol::f2d_points>(payload))
     return "f2d_points";
+  if (held<cvc::mol::dock_results>(payload))
+    return "dock_results";
+  if (held<cvc::mol::dock_input>(payload))
+    return "dock_input";
   if (boost::any_cast<DataBytes>(&payload) || boost::any_cast<std::string>(&payload))
     return "bytes";
   return std::string();
@@ -1605,8 +1709,9 @@ void decode_loaded(const std::shared_ptr<DataStoreLife> &life, const DataSpec &s
   const bool made_outputs = !spec.generate.empty() && l.files.empty() && spec.as.empty();
   decoded.as = made_outputs ? std::string() : decoder_name(spec, l.many, l.files);
   // ... and each file by the name it arrived under (a redirect's, a directory's), which the
-  // decoders pick their readers by.
-  if (!spec.sandbox.empty())
+  // decoders pick their readers by. A generator's files were made here by native code, not
+  // fetched: they are not checked.
+  if (!spec.sandbox.empty() && spec.generate.empty())
     for (const cvc::archive::file &file : l.files)
       if (std::string why = sandbox_fetched_name_refusal(spec.uri, file.path, decoded.as);
           !why.empty())

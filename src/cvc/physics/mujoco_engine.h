@@ -128,6 +128,8 @@ public:
   // reset(), then the base placed over `ground` heading `yaw` as at the start, its books begun
   // again.
   virtual void reset_at(const mujoco_ground &ground, double yaw) = 0;
+  // mujoco_robot::move_base.
+  virtual void move_base(const vec3 &by, double turn) = 0;
 };
 
 // Builds the robot: options' model, with `grid` (null: keep the model's floor) in place of
@@ -136,6 +138,7 @@ std::unique_ptr<mujoco_engine> make_mujoco_engine(const mujoco_robot_options &op
                                                   const mujoco_grid *grid,
                                                   const mujoco_ground &ground);
 std::string mujoco_version();
+std::uint64_t mujoco_models_compiled();
 
 } // namespace detail
 } // namespace physics

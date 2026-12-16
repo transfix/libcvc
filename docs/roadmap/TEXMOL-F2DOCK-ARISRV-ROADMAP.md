@@ -101,6 +101,33 @@ scheduler in slices with progress for the UI, interactive on one thread (§1 ite
   point. Not kept: TexMol's byte counter of the spheres over a grid point, which wraps at 256.
   `mol.skin`, `mol.populate`, `cvc mol-skin`, `cvc mol-populate`, pycvc's `skin_points` and
   `populate_skin` (and their jobs), and `mol_skin` and `mol_populate` panels.
+- **T4, the docking inputs and results** (2026-12-13, in review, #1882): `cvc::mol`'s docking
+  values and their files, so a run F2Dock made loads into arimol and a service can drive one from
+  Python.
+  `inc/cvc/mol/dock.h`: `dock_params`, F2DockClient's 23 run parameters with a `cvc::param_table`
+  (so the CLI flags, the DSL dict, pycvc's keywords, the Markdown and the `mol_dock` panel are all
+  generated), and its four complex types' presets, which are the legacy client's own numbers;
+  `dock_inputs`, the files a run names; `dock_pose`, one row of the pose table held by value (rank,
+  score and its eleven parts, the 3x4 transform, conformation and RMSD, and GB-Rerank's four
+  columns); `dock_statistics`, the run's own numbers; `dock_results`, the poses best first with the
+  statistics and the parameters F2Dock echoed. `apply_pose` puts a ligand under a pose
+  (x' = M x + t), `apply_pose_to_points` any points, `pose_rmsd` the distance between two
+  molecules' atoms. Files are libcvc's (`inc/cvc/mol/dock_io.h`): F2Dock's `.inp` and its pose
+  table (`.out`, `<name>_out.txt`) as each app's own handlers (no singletons) and as the data
+  system's `dock_results` and `dock_input` codecs, so File > Open decodes a run's results.
+  `mol.dock-params`, `mol.dock-input`, `mol.dock-read`, `mol.dock-read-input`, `mol.dock-results`,
+  `mol.dock-poses`, `mol.dock-pose`, `mol.apply-pose` and `mol.pose-rmsd`; `cvc mol-dock-input` and
+  `cvc mol-dock-results`; pycvc's `dock_preset`, `make_dock_input`, `read_dock_results`,
+  `apply_pose` and the rest, which is the whole path the F2Dock service of arisrvx needs from
+  Python (F3). The component is `mol/dock_results.ari`, the pose table over the data the app put on
+  the state tree, where picking a row shows that pose's ligand: the window AM2 mounts. Written from
+  the file format and F2Dock's own writer (`Docking.cpp`, `GB-rerank.cpp`) with F2DockClient's
+  structs beside it, all UT LGPL-2.1 (TexMol#7 merged, `ed20eae`). Tested against F2Dock's own
+  files (`tests/1ACB.inp` and two smoke-test tables, 54 and 108 poses in 32 columns, in
+  `src/cvc/tests/data/f2dock-goldens`), round trips at the file's precision, and malformed files.
+  A file whose COLNAME lines are not one a column is refused rather than read wrongly (an old
+  antibody build wrote 57 lines over 32 values). The engine itself is F1/F4; this is only what goes
+  in and what comes out.
 **Asked for (Joe, 2026-11-09):** port TexMol's legacy libraries; port the F2Dock server to arisrv
 and Ariadne documents, with TexMol talking to it; consider conference mode for this; make arisrv
 general for TexMol and VolumeRover compute tasks; and load scientific visualizations and digital
@@ -186,7 +213,8 @@ twins in different rooms with different scenes, in the conference mode cyprty us
        stepper (sliced within a rotation, so it runs even on single-threaded wasm), progress by
        rotation, cancel, and results by value (F1);
     3. an A/B against the legacy executable (F2);
-    4. then the service on the job layer (F3);
+    4. then the service (F3), built on the `arisrvx` side as part of the shared world work
+       (ARIADNE_WORLDS.md), as Joe set it on 2026-12-13;
     5. `cvc::dock` inside libcvc later (F4).
 - **arisrv becomes a many-room server** (§4) that hosts **scene rooms** and **compute services**
   side by side.
@@ -218,8 +246,11 @@ twins in different rooms with different scenes, in the conference mode cyprty us
   - Then the arisrvx stages the services need: S1, S2, S5, S6, as cyconv's D14 orders them.
   - Then rooms, room features, the job service and the scene format, in parallel with the library
     ports.
-- **Decisions for Joe** (§9): native C++ job service vs Python-only, rooms per process, MolSurf /
-  PDB2PQR in-process, the arisrvx order, and names. The legacy F2Dock client is settled: retired.
+- **Decisions for Joe** (§9): rooms per process, MolSurf / PDB2PQR in-process, the arisrvx order,
+  and names. Settled:
+  - the legacy F2Dock client: retired;
+  - F2Dock's server: on the `arisrvx` side, in the shared world work (Joe, 2026-12-13; §3.2 F3);
+  - the job core, J0: C++ in libcvc (Joe, 2026-12-13; §5, §9 item 1).
 
 ---
 
@@ -586,6 +617,15 @@ complexes and on new ones:
 This is the VolumeRover plan's T16, with the legacy program as side A.
 
 **F3, the service** (§5). Docking becomes a `cvc::jobs` kind, `dock`.
+- **Where it is built** (Joe, 2026-12-13: "note that the f2dock server functionality should be
+  built on the arisrvx side as part of the shared world work"):
+  - F2Dock's server functionality lives in `arisrvx`, not in a server of its own: submitting,
+    workers, progress, results and the FastAPI and `room-call` fronts.
+  - It comes with the shared world work of ARIADNE_WORLDS.md: rooms (§10, RM1), a room's
+    features (§11, CF1) and server programs (§7). The docking lab is a room whose features
+    include docking, and its poses go into that room's scene.
+  - libcvc keeps what the server calls: T4's parameter and result types with their pycvc API,
+    and later `libf2dock` and `cvc::dock` (F1, F4).
 - Before F1 passes its no-singletons scan and its bad-input tests, the service runs the legacy
   executable in a worker process, as cyconv's §9.3 describes.
 - After that, it runs `libf2dock` in-process or in a worker, by configuration.
@@ -797,6 +837,8 @@ per cyconv's §9.3.
   the same schema.
 - Python services register kinds on the same layer. **Recommended:** the C++ layer, with Python
   kinds on it; cyconv's F2Dock package becomes a set of kinds rather than its own service.
+- **Settled (Joe, 2026-12-13):** "J0 should be C++ in libcvc". The server around it, F2Dock's
+  included, is `arisrvx`'s, in the shared world work (§3.2 F3).
 
 ---
 
@@ -844,7 +886,7 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 | T1 Surfaces | L | Blurmaps with Summation, DPG and SphericalPatchIntersections: densities, molecular surfaces, SAS, skin regions, F2D generation; `mol.surface` / `mol.blur` kinds | M0, VolumeRover P0a–P0b |
 | T2 SES and pockets | M | HLevelSet; Pocket rebuilt on `cvc::sdf` and `cvc::iso`; `mol.hls` / `mol.pockets` | T1 |
 | T3 Docking analysis | M | InterfaceStats, MolecularCharacteristics, and the `cvc::mol` filters (clash, pseudo-Gsol, LJ, residue contacts) shared with F2Dock, with an A/B against `libf2dock`'s copies | M0, the D13 rulings |
-| T4 Docking inputs and results | S | F2DockClient's Qt-free parameter structs, `.inp` writers and `.out` parser, so legacy jobs load into arimol | M0 |
+| T4 Docking inputs and results | S | **Built (2026-12-13, in review, #1882):** F2DockClient's Qt-free parameter structs, `.inp` writer and `.out` parser as `cvc::mol`'s `dock_params` / `dock_results` with their codecs, intrinsics, CLI, pycvc and the `mol/dock_results` component, so legacy jobs load into arimol and a Python service can drive a run | M0 |
 | T5 Tunnels and secondary structure | M | PocketTunnel and SecondaryStructures on the cocone core (both cores, their tests and legacy A/Bs built); T5b: their CLI, pycvc, DSL, mesh_lab requests and components (built) | VolumeRover P1 (SecondaryStructures' licence settled 2026-11-21: LGPL-2.1) |
 | T6 Small pieces | S | Curvatures, ColorSurfaceByFunction, the DX volume reader | T1 |
 | F0 F2Dock fixes | S–M | §3.2 F0, in transfix/F2Dock | — |
@@ -857,7 +899,7 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 | R1 Many rooms | L | `room_host`, the lobby, run-time rooms, bound reads per room, real `room-join` wiring, room parameters for arigl and arigl-web | VolumeRover P0a, S6 |
 | R2 Room features | M | `presence` / `avatars` / `media` / `scene` / `compute` (CF1), workspaces with no holon or media (SDK-19) | R1 |
 | R3 Science scenes | L | Room scene sections for volumes, molecules, port geometry and `data:` sources, assets by hash (AD1), fetch by need (AD2) | R1, M0 |
-| F3 Docking service | M | `dock` and `dock.rerank` kinds: legacy executable in a worker first, then `libf2dock`; then `F2DockServer` and F2Dock's `cvc::xmlrpc` dependency deleted (§1 item 6) | J1, F1 for in-process |
+| F3 Docking service | M | On the `arisrvx` side, as part of the shared world work (Joe, 2026-12-13; §3.2 F3): `dock` and `dock.rerank` kinds, legacy executable in a worker first, then `libf2dock`; then `F2DockServer` and F2Dock's `cvc::xmlrpc` dependency deleted (§1 item 6) | J1, the worlds plan's RM1 and CF1, T4, F1 for in-process |
 | C1 cyprty rooms | M | The lobby and the docking lab, volume lab and twin rooms, a relay past S0 / WD1, the page's room parameter | R2, R3, J1, F3 |
 | F4 `cvc::dock` | L | `libf2dock`'s implementation inside libcvc, docking intrinsics, the browser's arimol docking in wasm, single-threaded (cooperative) and wasm-mt (threaded) | F2, M0 |
 
@@ -879,6 +921,14 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 
    **Recommended:** C++, with FastAPI from `arisrvx` and the F2Dock package as kinds. That amends
    cyconv's D8 without reversing it: the server still runs in `arisrvx`, with FastAPI.
+
+   **Answered for the server side (Joe, 2026-12-13):** "note that the f2dock server
+   functionality should be built on the arisrvx side as part of the shared world work". F3 is
+   `arisrvx`'s, built with ARIADNE_WORLDS.md's rooms and features (§3.2 F3).
+
+   **Answered for the job core (Joe, 2026-12-13):** "J0 should be C++ in libcvc". So `cvc::jobs`
+   is C++ in libcvc, shared with local apps, the CLI and wasm hosts. `arisrvx`'s Python registers
+   kinds on it and serves its FastAPI front, as recommended.
 2. **Many rooms in one process, or a process per room behind a lobby?**
    - One process is simpler to operate and is what the worlds plan describes.
    - Processes isolate a crashed room.
@@ -889,7 +939,7 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
    with R1 right after S6. Confirm D14.
 4. **The legacy TexMol `F2DockClient`. Settled 2026-11-09: retired, with no XML-RPC shim.** Joe
    asked for XML-RPC to go altogether (§1 item 6), and arimol replaces the client. Its Qt-free
-   parameter structs, `.inp` writers and `.out` parser still come over (T4).
+   parameter structs, `.inp` writers and `.out` parser still come over (T4, built 2026-12-13).
 5. **Input preparation in-process.** Bring MolSurf's F2D and QUAD generation into libcvc (§3.2),
    and replace PDB2PQR (Python) with a native step or a worker kind?
 

@@ -127,6 +127,18 @@ std::string typed_value_text(const std::string &type, const std::string &text) {
   return text; // a string, or a type with no rule
 }
 
+std::string atomic_value_type(const std::string &old_type, const std::string &text) {
+  constexpr std::string_view string_type = "std::string"; // not a static: no process-wide state
+  if (old_type.empty() || old_type == string_type)
+    return std::string(string_type);
+  try {
+    if (typed_value_text(old_type, text) == text)
+      return old_type;
+  } catch (const std::exception &) { // not of the type: it becomes text
+  }
+  return std::string(string_type);
+}
+
 value_t state_info(cvc::state &root, const std::string &path) {
   const std::string key = cvc::state::normalize_path(path);
   const state_ptr node = key.empty() ? root.shared_from_this() : root.findThroughLinksShared(key);
@@ -191,11 +203,13 @@ std::string state_set_typed(cvc::state &root, const std::string &path, const std
   std::vector<state_ptr> pins; // the chain, which the write's childChanged walks
   const state_ptr target =
       key.empty() ? root.shared_from_this() : root.childThroughLinksShared(key, false, &pins);
-  // A declared type goes on first, so the write's signal sees it.
-  if (!as_type.empty())
-    (seen ? seen : target)->valueTypeName(as_type);
   // A node never written has no type: it takes the text as a string, as state-set writes it.
-  target->value(stored, /*setValueType=*/type.empty());
+  // Otherwise text and type go on together, so a change of type alone is a change: it fires, and
+  // replication journals the new type.
+  if (type.empty())
+    target->value(stored);
+  else
+    target->valueWithType(stored, type);
   return stored;
 }
 

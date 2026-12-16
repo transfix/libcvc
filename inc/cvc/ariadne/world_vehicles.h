@@ -729,6 +729,15 @@ public:
   // std::invalid_argument for a tick that is not finite and > 0.
   void set_tick(double seconds);
   double tick() const;
+  // The navigators' normalized units per metre: the frame nav@1 and its policy see the world in
+  // (cvc::nav::configure's scale), 0.05 by default as libcvc's nav demos. A .cvcnav policy drives
+  // as it was trained only in the frame it was trained in (GRL-SNAM's at 1/300). A new scale makes
+  // the navigators again at once, on the grid they have, and every vehicle goes back to its start
+  // (as set_sense does); the settings under <prefix>.nav (set_nav_keys) are in metres and keep
+  // their meaning. A saved state restores only at the scale it was saved at. Throws
+  // std::invalid_argument for a scale that is not finite and > 0.
+  void set_nav_scale(double scale);
+  double nav_scale() const;
   // The navigator's grid of the world on (null without one).
   std::shared_ptr<const nav::world_grid> grid() const;
 

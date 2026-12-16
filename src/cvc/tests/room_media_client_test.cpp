@@ -515,6 +515,42 @@ TEST(RoomMediaClient, AStreamThatTakesNoMoreSubscribersIsRefused) {
   EXPECT_TRUE(c.publish("camera", "streams.nothing.0")); // not open yet: bound when it opens
 }
 
+// A stream closed and opened again under its token (its channel may land at the old one's
+// address): the capture run anew on it publishes the same token, and the client binds the new
+// stream, on a link and in the conference alike, whether or not a frame came between.
+TEST(RoomMediaClient, AStreamOpenedAgainUnderItsTokenIsBoundAfresh) {
+  for (const bool link_mode : {false, true})
+    for (const bool frame_between : {false, true}) {
+      SCOPED_TRACE(std::string(link_mode ? "link" : "conference") +
+                   (frame_between ? ", a frame between" : ", no frame between"));
+      cvc::app app;
+      link l;
+      cf::room_media_client c(app, nullptr,
+                              link_mode ? link_opts("alice", "doc.relays.rl1") : opts("alice"));
+      c.attach(l.fn());
+      c.set_clock(1.0, 10.0);
+      auto mic = open_mic(app);
+      ASSERT_TRUE(mic);
+      const std::string token = mic->token();
+      ASSERT_TRUE(c.publish("mic", token));
+      put_chunk(*mic, 0.25f, 0.0);
+      c.forward(1.0);
+      ASSERT_FALSE(l.take().empty());
+      mic.reset(); // closed,
+      if (frame_between)
+        c.forward(1.0);
+      mic = open_mic(app); // and opened again: the same token
+      ASSERT_TRUE(mic);
+      ASSERT_EQ(mic->token(), token);
+      std::string why;
+      EXPECT_TRUE(c.publish("mic", token, &why)) << why; // the capture run anew on it
+      put_chunk(*mic, 0.25f, 0.02);
+      c.forward(1.0);
+      EXPECT_FALSE(l.take().empty()) << "the reopened stream's chunks are sent";
+      EXPECT_EQ(mic->channel().subscriber_count(), 1u);
+    }
+}
+
 // A link that leaves gives its slot back, so one opened again on the same capture is taken.
 TEST(RoomMediaClient, ALinkThatStopsGivesItsSubscriberSlotBack) {
   cvc::app app;

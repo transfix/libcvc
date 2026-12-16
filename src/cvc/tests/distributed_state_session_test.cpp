@@ -563,6 +563,60 @@ TEST(DistributedStateSession, TwoNodeValueTypeNamePreserved) {
   s3.detach();
 }
 
+// A change of type alone replicates (T1-0): a typed write that changes only the type fires and is
+// journaled with the new type, and the peer applies it as a typed write, so its watchers fire too.
+// An atomic update with a type rule carries the type it keeps.
+TEST(DistributedStateSession, TwoNodeTypeOnlyChangeReplicates) {
+  app a1, a2;
+
+  state_transport_inproc shared_transport;
+  state_cluster_shard s1(a1, "cluster", "node1");
+  state_cluster_shard s2(a2, "cluster", "node2");
+  s1.attach();
+  s2.attach();
+  shared_transport.register_shard(&s1);
+  shared_transport.register_shard(&s2);
+
+  // Set twice (first write consumed on node creation), as above.
+  state &n1 = state::instance(a1)("typed.flag");
+  n1.value(0);
+  n1.value(1);
+  shared_transport.pump_all();
+  state &n2 = state::instance(a2)("typed.flag");
+  ASSERT_EQ(n2.value(), "1");
+  ASSERT_EQ(n2.valueTypeName(), "int");
+
+  int peer_fired = 0;
+  boost::signals2::scoped_connection c(n2.valueChanged.connect([&] { ++peer_fired; }));
+
+  // The same text as a bool: only the type changes, and the peer follows.
+  n1.valueWithType("1", "bool");
+  shared_transport.pump_all();
+  EXPECT_EQ(n2.value(), "1");
+  EXPECT_EQ(n2.valueTypeName(), "bool") << "a change of type alone did not replicate";
+  EXPECT_EQ(peer_fired, 1) << "the peer's watchers did not hear of it";
+
+  // A write of equal text as text changes nothing anywhere.
+  n1.value(std::string("1"));
+  shared_transport.pump_all();
+  EXPECT_EQ(n2.valueTypeName(), "bool");
+  EXPECT_EQ(peer_fired, 1);
+
+  // An atomic update that keeps the type carries it to the peer.
+  n1.value(41);
+  n1.updateValue([](const std::string &old) { return std::to_string(std::stoi(old) + 1); },
+                 [](const std::string &old_type, const std::string &) { return old_type; });
+  ASSERT_EQ(n1.valueTypeName(), "int");
+  shared_transport.pump_all();
+  EXPECT_EQ(n2.value(), "42");
+  EXPECT_EQ(n2.valueTypeName(), "int") << "the atomic update's kept type did not replicate";
+
+  shared_transport.unregister_shard(&s1);
+  shared_transport.unregister_shard(&s2);
+  s1.detach();
+  s2.detach();
+}
+
 // set_data echo-suppression (S5): §52 requires that applying a remote set_data must NOT re-emit a
 // set_data back toward the origin (no ping-pong). The mechanism is apply_remote's
 // suppression_guard, which makes the dataChanged the apply triggers early-return instead of

@@ -351,10 +351,9 @@ std::string state::valueTypeName() {
   return _valueTypeName;
 }
 
-// Set the declared value type directly, without touching the value or emitting a change signal.
-// Replication apply/snapshot uses this to preserve a value's source type across a receive-only node
-// (see the header). Deliberately signal-free: the value itself is set separately, under the sync
-// adapter's thread-suppression guard, so this must not re-enter the journal.
+// Set the declared value type directly, without touching the value or emitting a change signal
+// (see the header). Replication's apply and snapshot resync write text and type together with
+// valueWithType() instead, so a change of type alone reaches a peer's watchers.
 void state::valueTypeName(const std::string &typeName) {
   boost::this_thread::interruption_point();
   boost::mutex::scoped_lock lock(_mutex);
@@ -577,18 +576,38 @@ std::vector<std::string> state::values(bool unique) {
 // 02/18/2012 -- Joe R. -- Creation.
 // 03/15/2012 -- Joe R. -- Added initialized flag.
 state &state::value(const std::string &v, bool setValueType) {
+  if (!setValueType)
+    return assignValue(v, nullptr, /*typeCounts=*/false);
+  // A local, not a static: libcvc keeps no process-wide state, and the name fits the string's
+  // own buffer, so this allocates nothing.
+  const std::string string_type("std::string");
+  return assignValue(v, &string_type, /*typeCounts=*/false);
+}
+
+// --------------------
+// state::valueWithType
+// --------------------
+// Purpose:
+//   A typed write: the value and its type name together, where a change of type alone is a
+//   change (see the header).
+state &state::valueWithType(const std::string &v, const std::string &typeName) {
+  return assignValue(v, &typeName, /*typeCounts=*/true);
+}
+
+state &state::assignValue(const std::string &v, const std::string *type, bool typeCounts) {
   boost::this_thread::interruption_point();
 
   // One hold of the lock reads all the write depends on: whether it routes through a link, whether
   // the node is read-only, and whether `v` is its value already (a publisher's every-frame write
-  // of an unchanged value then costs one lock and no copy).
+  // of an unchanged value then costs one lock and no copy). For a typed write, the value is the
+  // text and its type name.
   bool route = false, read_only = false, equal = false;
   {
     boost::mutex::scoped_lock lock(_mutex);
     route = !_linkTarget.empty() && _linkMode == link_mode::transparent && _linkWritable;
     if (!route) {
       read_only = _readOnly;
-      equal = _value == v;
+      equal = _value == v && (!typeCounts || _valueTypeName == *type);
     }
   }
 
@@ -598,7 +617,7 @@ state &state::value(const std::string &v, bool setValueType) {
   // accept writes on the link node itself (the historical default).
   if (route) {
     link_resolution r = resolveWriteLink();
-    r.target->value(v, setValueType);
+    r.target->assignValue(v, type, typeCounts);
     return *this;
   }
 
@@ -618,8 +637,8 @@ state &state::value(const std::string &v, bool setValueType) {
     _initialized = true;
     _revision.fetch_add(1, std::memory_order_release);
 
-    if (setValueType)
-      _valueTypeName = std::string("std::string");
+    if (type)
+      _valueTypeName = *type;
 
     // Notify any threads waiting for value
     _valueCondition.notify_all();
@@ -637,8 +656,9 @@ state &state::value(const std::string &v, bool setValueType) {
 // Purpose:
 //   Atomic single-node updates: the compare (or the computation) and the assignment under one
 //   hold of the node's mutex (docs/STATE_EXEC_LOCKS.md, 4.4). See the header.
-std::string
-state::atomicUpdate(const std::function<bool(const std::string &old, std::string &out)> &next) {
+std::string state::atomicUpdate(
+    const std::function<bool(const std::string &old, std::string &out)> &next,
+    const std::function<std::string(const std::string &, const std::string &)> *rule) {
   boost::this_thread::interruption_point();
 
   // The node a read through a transparent link sees (the DSL's state-get reads through any
@@ -676,11 +696,13 @@ state::atomicUpdate(const std::function<bool(const std::string &old, std::string
     old = target->_value;
     std::string out;
     if (next(old, out) && out != old) { // an exception from next leaves the node as it was
+      // So does one from the rule: the type is decided before anything is written.
+      std::string type = rule ? (*rule)(target->_valueTypeName, out) : std::string("std::string");
       target->_value = std::move(out);
       target->_lastMod = boost::posix_time::microsec_clock::universal_time();
       target->_initialized = true;
       target->_revision.fetch_add(1, std::memory_order_release);
-      target->_valueTypeName = std::string("std::string");
+      target->_valueTypeName = std::move(type);
       target->_valueCondition.notify_all();
       changed = true;
     }
@@ -694,31 +716,52 @@ state::atomicUpdate(const std::function<bool(const std::string &old, std::string
   return old;
 }
 
+// Without a rule, a changed value's type name becomes "std::string" (an empty rule means that).
 bool state::compareAndSetValue(const std::string &expected, const std::string &desired) {
-  bool matched = false;
-  atomicUpdate([&](const std::string &old, std::string &out) {
-    matched = old == expected;
-    if (matched)
-      out = desired;
-    return matched;
-  });
-  return matched;
+  return compareAndSetValue(expected, desired, value_type_rule());
 }
 
 std::string state::exchangeValue(const std::string &desired) {
-  return atomicUpdate([&](const std::string &, std::string &out) {
-    out = desired;
-    return true;
-  });
+  return exchangeValue(desired, value_type_rule());
 }
 
 std::string state::updateValue(const std::function<std::string(const std::string &)> &f) {
+  return updateValue(f, value_type_rule());
+}
+
+bool state::compareAndSetValue(const std::string &expected, const std::string &desired,
+                               const value_type_rule &rule) {
+  bool matched = false;
+  atomicUpdate(
+      [&](const std::string &old, std::string &out) {
+        matched = old == expected;
+        if (matched)
+          out = desired;
+        return matched;
+      },
+      rule ? &rule : nullptr);
+  return matched;
+}
+
+std::string state::exchangeValue(const std::string &desired, const value_type_rule &rule) {
+  return atomicUpdate(
+      [&](const std::string &, std::string &out) {
+        out = desired;
+        return true;
+      },
+      rule ? &rule : nullptr);
+}
+
+std::string state::updateValue(const std::function<std::string(const std::string &)> &f,
+                               const value_type_rule &rule) {
   std::string result;
-  atomicUpdate([&](const std::string &old, std::string &out) {
-    out = f(old);
-    result = out;
-    return true;
-  });
+  atomicUpdate(
+      [&](const std::string &old, std::string &out) {
+        out = f(old);
+        result = out;
+        return true;
+      },
+      rule ? &rule : nullptr);
   return result;
 }
 

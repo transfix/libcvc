@@ -924,6 +924,92 @@ windows:
   EXPECT_FALSE(r.schema_issues.empty()) << "select: several is not a value the schema takes";
 }
 
+// type: table with columns: {bind} and cells: {bind} (columns from state): the keys kept for the
+// walk, no columns or cells of its own, valid to the schema and no warning. One from state and the
+// other a list warns, saying what it draws; so do columns from state with no cells:, a {bind}
+// that is no state key (an expression: none) and another key beside bind:.
+TEST(AriadneLoader, TableFromState) {
+  SKIP_WITHOUT_YAML();
+  const LoadResult r = fresh_load(R"(
+meta: { name: T, min_libcvc: 4.0.0 }
+windows:
+  - window: W
+    children:
+      - type: table
+        id: runs
+        rows: runs.table.count
+        columns: { bind: runs.table.columns }
+        cells: { bind: runs.table.cells }
+        select: single
+        row_key: runs.table.keys.{i}
+        on_activate: (state-set "open" (get-attr event "key"))
+)");
+  ASSERT_TRUE(r.ok) << r.error;
+  const Widget *t = find(r.root, Kind::Table);
+  ASSERT_NE(t, nullptr);
+  ASSERT_TRUE(t->table);
+  EXPECT_EQ(t->table->columns_bind, "runs.table.columns");
+  EXPECT_EQ(t->table->cells_bind, "runs.table.cells");
+  EXPECT_TRUE(t->table->columns.empty());
+  EXPECT_TRUE(t->children.empty());
+  EXPECT_TRUE(t->layout.col_widths.empty()) << "the walk lays the grid out from state";
+  EXPECT_TRUE(t->layout.header_row);
+  EXPECT_TRUE(t->layout.resizable);
+  EXPECT_EQ(t->table->select.mode, SelectMode::Single);
+  EXPECT_EQ(t->table->row_key, "runs.table.keys.{i}");
+  EXPECT_TRUE(r.warnings.empty()) << ::testing::PrintToString(r.warnings);
+  EXPECT_TRUE(r.schema_issues.empty());
+
+  const LoadResult m = fresh_load(R"(
+meta: { name: T, min_libcvc: 4.0.0 }
+windows:
+  - window: W
+    children:
+      - type: table
+        id: listed
+        rows: 1
+        columns: { bind: cols }
+        cells:
+          - text: a{i}
+      - type: table
+        id: fixed
+        rows: 1
+        columns: [a, b]
+        cells: { bind: cells }
+      - type: table
+        id: bare
+        rows: 1
+        columns: { bind: cols }
+      - type: table
+        id: expr
+        rows: 1
+        columns: { bind: (state-get "k") }
+        cells: { bind: cells, as: text }
+)");
+  ASSERT_TRUE(m.ok) << m.error;
+  const Widget *w = find(m.root, Kind::Window);
+  ASSERT_NE(w, nullptr);
+  ASSERT_EQ(w->children.size(), 4u);
+  const Widget &listed = w->children[0], &fixed = w->children[1], &expr = w->children[3];
+  EXPECT_EQ(listed.table->columns_bind, "cols");
+  ASSERT_EQ(listed.children.size(), 1u) << "kept: column 0 draws it";
+  EXPECT_TRUE(has_warning(m, "table 'listed': columns: {bind} over a cells: list — column j "
+                             "draws the list's cell j"))
+      << ::testing::PrintToString(m.warnings);
+  EXPECT_EQ(fixed.table->cells_bind, "cells");
+  EXPECT_EQ(fixed.table->columns.size(), 2u);
+  EXPECT_TRUE(has_warning(m, "table 'fixed': cells: {bind} under a columns: list — row i's "
+                             "column j is the text at cells.<i>.<j>"));
+  EXPECT_TRUE(has_warning(m, "table 'bare' has no cells: — its rows are empty"));
+  EXPECT_FALSE(has_warning(m, "table 'listed' has 1 cells:")) << "no count to hold it to";
+  EXPECT_EQ(expr.table->columns_bind, "") << "an expression is no key";
+  EXPECT_TRUE(has_warning(m, "table 'expr': columns: {bind} takes a state key, not an expression"));
+  EXPECT_TRUE(has_warning(m, "table 'expr' has no columns:"));
+  EXPECT_EQ(expr.table->cells_bind, "cells");
+  EXPECT_TRUE(has_warning(m, "table 'expr': cells: as: is not { bind } — ignored"));
+  EXPECT_FALSE(m.schema_issues.empty()) << "as: is not a key of cells: {bind}";
+}
+
 // type: tree (SDK-7): its root (bind:), selection (single by default), field:, depth:, rows:,
 // empty:, its handlers and its context_menu:; tree: <label> is its short form.
 TEST(AriadneLoader, TreeWidget) {

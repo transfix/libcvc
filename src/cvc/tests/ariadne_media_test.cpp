@@ -927,6 +927,8 @@ struct ImageBackend : Backend {
     columns.push_back("begin:" + std::to_string(static_cast<int>(px)));
   }
   void end_max_width() override { columns.push_back("end"); }
+  void begin_scroll(const char *id) override { columns.push_back(std::string("scroll:") + id); }
+  void end_scroll() override { columns.push_back("unscroll"); }
 };
 
 // Every value in the app's state tree, for a scan for the token.
@@ -2760,6 +2762,47 @@ TEST(MediaFill, AGroupsMaxWidthBracketsItsChildren) {
   ASSERT_EQ(b.drawn.size(), 2u);
   EXPECT_EQ(b.drawn_w[0], 600.0f);
   EXPECT_EQ(b.drawn_w[1], 64.0f);
+}
+
+// §3.0.2 a group's scroll: true: the loader reads it, the schema knows it, and the walk draws its
+// children between begin_scroll (named by the group's id) and end_scroll, around a max_width:
+// column; a group without it opens no region.
+TEST(MediaFill, AGroupsScrollBracketsItsChildrenAroundItsColumn) {
+  cvc::app app;
+  LoadResult lr = load_string(app, "windows:\n"
+                                   "  - window: W\n"
+                                   "    children:\n"
+                                   "      - type: group\n"
+                                   "        id: tools\n"
+                                   "        scroll: true\n"
+                                   "        max_width: 300\n"
+                                   "        children:\n"
+                                   "          - image: inside\n"
+                                   "            src: pic\n"
+                                   "            size: 64\n"
+                                   "      - type: group\n"
+                                   "        children:\n"
+                                   "          - image: outside\n"
+                                   "            src: pic\n"
+                                   "            size: 64\n");
+  ASSERT_TRUE(lr.ok) << lr.error;
+  for (const std::string &w : lr.warnings)
+    EXPECT_EQ(w.find("schema"), std::string::npos) << w;
+  EXPECT_TRUE(lr.root.children.at(0).children.at(0).scroll);
+  EXPECT_FALSE(lr.root.children.at(0).children.at(1).scroll);
+  Runtime rt(app);
+  ImageBackend b;
+  b.set_image("pic", checker(8, 4));
+  rt.set_backend(&b);
+  rt.set_root(std::move(lr.root));
+  b.avail = 600.0f;
+  rt.render();
+  ASSERT_EQ(b.columns.size(), 4u);
+  EXPECT_EQ(b.columns[0], "scroll:tools");
+  EXPECT_EQ(b.columns[1], "begin:300");
+  EXPECT_EQ(b.columns[2], "end");
+  EXPECT_EQ(b.columns[3], "unscroll");
+  EXPECT_EQ(b.drawn.size(), 2u);
 }
 
 // §5.11 max_aspect: a picture far taller than wide (a long screenshot) is drawn in the box the

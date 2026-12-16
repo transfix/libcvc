@@ -124,6 +124,14 @@ std::string mujoco_robot::version() {
 #endif
 }
 
+std::uint64_t mujoco_robot::models_compiled() {
+#ifdef CVC_WITH_MUJOCO
+  return detail::mujoco_models_compiled();
+#else
+  return 0;
+#endif
+}
+
 mujoco_robot::mujoco_robot(const mujoco_robot_options &o) {
 #ifdef CVC_WITH_MUJOCO
   validate(o);
@@ -385,6 +393,16 @@ void mujoco_robot::reset(double x, double y, double yaw) {
   guarded([&] { _e->reset_at(ground, yaw); });
 #else
   (void)x, (void)y, (void)yaw;
+#endif
+}
+
+void mujoco_robot::move_base(const vec3 &by, double turn) {
+#ifdef CVC_WITH_MUJOCO
+  if (!std::isfinite(by.x) || !std::isfinite(by.y) || !std::isfinite(by.z) || !std::isfinite(turn))
+    throw cvc::physics_error("mujoco_robot: a move must be finite");
+  guarded([&] { _e->move_base(by, turn); });
+#else
+  (void)by, (void)turn;
 #endif
 }
 
