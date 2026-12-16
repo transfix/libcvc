@@ -5845,17 +5845,22 @@ TEST(PoolMove, AMoveWhosePidLeftAFailedSourceGoesOnWaiting) {
 namespace {
 
 // Two busy groups attached to a pool of one worker, the app's policy `policy`, their processes at
-// priorities 0 and 10: each group's pumps among `window` pumps once both have run a while.
+// priorities 0 and 10: each group's pumps in a window of at least `window` pumps once both have run
+// a while, the window running on until the 10 group has had `min10` pumps in it. A pump's seconds
+// are wall time, so a 10 group pump the OS stalls for 100 ms costs it about 930 ms of virtual time
+// with the weights on, hundreds of 0 group pumps: a fixed window can miss its next pump under
+// load, while the hang guard bounds the wait.
 struct p_shares {
   unsigned threads = 0; // the pool's workers: 0 skips the case
   std::size_t best0 = 0, best10 = 0;
 };
 
-p_shares p_share(bool weights, const char *policy, std::size_t window = 200) {
+p_shares p_share(bool weights, const char *policy, std::size_t window = 200,
+                 std::size_t min10 = 0) {
   p_shares out;
   cvc::pool_options po;
   po.threads = 1;
-  po.priority_weights = weights; // the default pump budget: 2 ms, so a preempted pump skews little
+  po.priority_weights = weights; // the default pump budget, 2 ms
   cvc::exec_pool pool(po);
   out.threads = pool.threads();
   if (out.threads == 0)
@@ -5878,31 +5883,53 @@ p_shares p_share(bool weights, const char *policy, std::size_t window = 200) {
     std::lock_guard<std::mutex> lock(order.m);
     from = order.names.size();
   }
-  const bool done = warm && settles([&] { return order.size() >= from + window; }, 60.0);
+  // The window [from, end): the first end at least `window` pumps on with `min10` 10 group pumps.
+  const auto window_end = [&]() -> std::size_t {
+    std::size_t n10 = 0;
+    for (std::size_t i = from; i < order.names.size(); ++i) {
+      n10 += order.names[i] == "p10";
+      if (i + 1 - from >= window && n10 >= min10)
+        return i + 1;
+    }
+    return 0;
+  };
+  const auto window_done = [&] {
+    std::lock_guard<std::mutex> lock(order.m);
+    return window_end() != 0;
+  };
+  const bool done = warm && settles(window_done, 60.0);
   pool.detach(g0);
   pool.detach(g10);
-  EXPECT_TRUE(done) << "the pool stopped pumping";
+  EXPECT_TRUE(done) << "the pool stopped pumping, or the priority 10 group starved";
   if (!done)
     return out;
   std::lock_guard<std::mutex> lock(order.m);
-  for (std::size_t i = from; i < from + window; ++i)
+  const std::size_t end = window_end();
+  for (std::size_t i = from; i < end; ++i)
     ++(order.names[i] == "p0" ? out.best0 : out.best10);
   std::cout << policy << (weights ? ", weights on" : ", weights off") << ": priority 0 group "
-            << out.best0 << " pumps, priority 10 group " << out.best10 << " of " << window << "\n";
+            << out.best0 << " pumps, priority 10 group " << out.best10 << " of " << end - from
+            << "\n";
   return out;
 }
 
 } // namespace
 
 // With the weights on, under each priority policy, of two busy groups at best priorities 0 and 10
-// on one worker the 0 group gets many times the 10 group's pumps (the CFS ratio is about 9.3), and
-// the 10 group still gets some (none starves).
+// on one worker the 0 group gets the larger share of the pumps, and the 10 group still gets some
+// (none starves: it is pumped within the hang guard). The weights' order, as LG-5 asserts it: the
+// CFS ratio (about 9.3; 9:1 here in a quiet run, 1:1 without the weights) is in virtual time,
+// which charges a pump's wall time, so under load one OS stall of 100-200 ms moves the counts by
+// tens of pumps either way. With 4 copies on 2 cores the 0 group's many pumps take the stalls while
+// the 10 group's few often take none: the counts fell to 117:83 in 200 pumps with the time shares
+// still about 9:1 (and an unweighted run under load gave 149:51). So the case asserts 5:4 over 400
+// pumps, which a quiet unweighted run never reaches, and leaves the ratio to prio.groups_weighted.
 TEST(ExecPoolS2c, P01_WeightsGiveTheBetterGroupTheLargerShare) {
   for (const char *policy : {"priority", "priority_rr"}) {
-    const p_shares s = p_share(true, policy);
+    const p_shares s = p_share(true, policy, 400, 1);
     if (s.threads == 0)
       GTEST_SKIP() << "no worker on this machine";
-    EXPECT_GE(s.best0, 3 * s.best10) << policy;
+    EXPECT_GE(4 * s.best0, 5 * s.best10) << policy;
     EXPECT_GT(s.best10, 0u) << policy << ": the priority 10 group starved";
   }
 }
