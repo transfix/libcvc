@@ -28,6 +28,7 @@
 #include <cvc/core/thread_class.h>
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/detail/lock_home.h>
+#include <cvc/state/state_exec/detail/priority.h>
 #include <cvc/state/state_exec/exec_group.h>
 #include <cvc/state/state_exec/exec_router.h>
 #include <cvc/state/state_exec/heap.h>
@@ -102,6 +103,9 @@ struct entry {
   bool caller_body = false;
   std::vector<std::function<void()>> deferred; // its on_complete calls, for after the join
   std::uint64_t finished = 0;                  // when its pump ended (the callbacks' order)
+  // S2c.3 (priority_weights on): its published best_runnable when the call began, LPT's tie-break
+  // (lower first); int max: none runnable, or nothing published.
+  int best = std::numeric_limits<int>::max();
 };
 
 struct host_call {
@@ -246,6 +250,11 @@ struct pool_state {
   std::uint64_t host_first_skipped_since = 0;
   bool single_noted = false; // a single-manager group was kept on the caller (logged once)
   std::vector<std::string> notes;
+  // S2c.4: the workers that applied a worker_class other than normal, and those the OS refused,
+  // reported as each starts; the constructor waits for them all, then notes the result once.
+  unsigned class_reported = 0;
+  unsigned class_refused = 0;
+  std::condition_variable class_cv;
   std::vector<std::unique_ptr<boost::thread>> workers;
   // Numbers this pool's pump_all calls: a skipped group's (or host_first's) stamp is the call that
   // first skipped it, and the oldest stamp starts first (N1, S-M1). An app's groups are pumped by
@@ -1007,7 +1016,22 @@ struct pump_outcome {
   double seconds = 0.0;
   std::exception_ptr error; // a host exception out of the pump (an inline on_complete's)
   bool forced_move = false; // it posted a forced process move (S3c.1)
+  int weight = 1024;        // its group's weight at the pump's end (S2c.3; pump_weight)
 };
+
+// S2c.3 (td 4.4, S2-Q13): the weight a pump of `g` is charged at, on the thread that pumped it,
+// right after the pump: with priority_weights, under a priority policy the CFS weight of the
+// pump's own best_runnable (1024 with none runnable); round robin, or the weights off, 1024. The
+// pump's own report is the current one: it was computed at its run loop's end, after the drain
+// that applied every wake and relevel posted before the pump, so a holder a relevel boosted is
+// charged at its new weight for the pump it ran boosted. No weight is kept between pumps: the
+// clamp at a wake and the queue's order are in virtual time alone (S2-Q13), so none goes stale.
+int pump_weight(const pool_state &p, se::exec_group &g, const se::pump_result &r) noexcept {
+  if (!p.opts.priority_weights || r.failed || !r.best_runnable ||
+      g.sched().policy() == se::scheduling_policy::round_robin)
+    return 1024;
+  return se::detail::weight_of(*r.best_runnable);
+}
 
 // Pump `a` once on the calling thread, which claimed it (no lock held; exec_group.h's pump):
 // clear notified, then the pool's budget (deterministic mode: steps only), the token taken in
@@ -1030,6 +1054,7 @@ pump_outcome pump_attached(pool_state &p, attachment &a) noexcept {
     out.error = std::current_exception();
   }
   out.seconds = std::chrono::duration<double>(clock_type::now() - start).count();
+  out.weight = pump_weight(p, g, out.r);
   if (out.r.failed)
     kill_failed_group(g);
   else
@@ -1059,7 +1084,9 @@ void release(pool_state &p, attachment &a, const pump_outcome &out, worker_rec *
     ++p.stats.moves;
   link.last_thread = thread;
   link.last_pump_seconds = out.seconds;
-  a.vtime += out.seconds;
+  // Weighted virtual time (S2c.3): seconds * 1024 / weight, the pump's own weight; 1024 (the
+  // weights off, round robin) adds the seconds unchanged.
+  a.vtime += out.weight == 1024 ? out.seconds : out.seconds * 1024.0 / out.weight;
   notify_waiters(a);
   if (a.entries > 0)
     a.host->wake.notify(); // its host entries may run now
@@ -1188,8 +1215,14 @@ void pool_state::worker_main(int index, bool p_core, bool place) {
   // No exception leaves a worker (td 4.17): a pump's is caught in pump_entry (pump_attached), and
   // they and finish_group (release) do not throw, so a group taken is always finished; anything
   // else ends the worker.
+  const bool classed = opts.worker_class != thread_class::normal;
+  bool class_taken = false;
   try {
     detail::apply_process_class_here();
+    // S2c.4: the workers' class, once, after the process class, so it is the class they run at;
+    // normal changes nothing. The result is reported below, and noted once by the constructor.
+    if (classed)
+      class_taken = set_current_thread_class(opts.worker_class);
     if (place)
       place_current_thread(opts.placement, static_cast<unsigned>(index - 1));
   } catch (...) {
@@ -1199,6 +1232,12 @@ void pool_state::worker_main(int index, bool p_core, bool place) {
   try {
     std::unique_lock<std::mutex> lk(m);
     w.id = std::this_thread::get_id();
+    if (classed) {
+      ++class_reported;
+      if (!class_taken)
+        ++class_refused;
+      class_cv.notify_all();
+    }
     bool woke = false; // back from a park nothing explains: an empty wake if it finds nothing
     bool spun = false; // spun since it last found work
     for (;;) {
@@ -1985,6 +2024,20 @@ exec_pool::exec_pool(const pool_options &opts) : impl_(std::make_unique<impl>())
     }
   }
   p.threads = static_cast<unsigned>(p.workers.size());
+  if (opts.worker_class != thread_class::normal && p.threads > 0) {
+    // S2c.4: the workers' class is best effort, and its result is logged (td 4.1; thread_class.h):
+    // each worker reports as it starts, and the result is noted once, for the owner's log.
+    std::unique_lock<std::mutex> lk(p.m);
+    p.class_cv.wait(lk, [&] { return p.class_reported >= p.threads; });
+    const char *name = opts.worker_class == thread_class::background ? "background" : "utility";
+    if (p.class_refused == 0)
+      p.notes.push_back("exec_pool: the " + std::to_string(p.threads) +
+                        " workers run at worker_class " + name);
+    else
+      p.notes.push_back("exec_pool: worker_class " + std::string(name) + ": the OS refused it on " +
+                        std::to_string(p.class_refused) + " of " + std::to_string(p.threads) +
+                        " workers");
+  }
 }
 
 exec_pool::~exec_pool() {
@@ -2229,6 +2282,14 @@ std::vector<state_exec::exec_group *> exec_pool::pump_all(
       }
     }
     std::sort(host.begin(), host.end(), by_creation);
+    // S2c.3 (S2-Q13; D0): with priority_weights, LPT's ties go to the better best_runnable, as
+    // each group last published it (any thread; a fork-join group's own report is not recomputed
+    // without a notifier), none last. Off: today's order exactly.
+    const bool by_best = p.opts.priority_weights;
+    if (by_best)
+      for (std::size_t i : c.list)
+        if (const std::optional<int> best = c.entries[i].group->sched().published().best_runnable)
+          c.entries[i].best = *best;
     std::sort(c.list.begin(), c.list.end(), [&](std::size_t a, std::size_t b) {
       const entry &ea = c.entries[a], &eb = c.entries[b];
       if (ea.skipped_since != eb.skipped_since)
@@ -2237,6 +2298,8 @@ std::vector<state_exec::exec_group *> exec_pool::pump_all(
       const double lb = eb.group->pool_link().last_pump_seconds;
       if (la != lb)
         return la > lb;
+      if (by_best && ea.best != eb.best)
+        return ea.best < eb.best;
       return ea.group->pool_link().seq < eb.group->pool_link().seq;
     });
     c.back = c.list.size();
