@@ -6193,3 +6193,44 @@ TEST(ExecPoolS2c, P06_WorkerClassReachesTheWorkersOnly) {
     EXPECT_EQ(p_class_here(), before) << "the calling thread's class changed";
   }
 }
+
+// --- S2c (F2) ---
+
+#include <cvc/state/state_exec/memory_tracker.h>
+
+// R2b N-6: the ended ring records a child's memory, its group's tracker's count for it at its end,
+// so inspect of an ended child gives what a live row gave (memory_tracker::current_bytes): through
+// its context's tracker for a movable child (make_movable's, which a move repoints), and the group
+// it was placed in for one that never moves. No intrinsic charges the tracker yet: the host writes
+// it here, between pumps, as the scheduler's own tests do. Before, the ring's rows had 0.
+TEST(SpawnSet, F2_TheEndedRingKeepsTheChildsMemory) {
+  for (const bool movable : {true, false}) {
+    SCOPED_TRACE(movable ? "movable" : "not movable");
+    cvc::app app;
+    ss_pool(app, 0);
+    ss_spawned spawned;
+    ss_parent parent(app);
+    ss_ends ends;
+    cvc::spawn_set::options so = ss_opts(1, ss_drive::listed);
+    so.context = [base = spawned.context(), movable](const intrinsics_context &view) {
+      spawn_setup s = base(view);
+      s.movable = s.movable && movable;
+      return s;
+    };
+    cvc::spawn_set set(app, "doc", so);
+    const auto targets = app.exec_router().spawn_targets_of("doc");
+    const int pid = targets->place(ss_request(kSsLoop, &parent.ictx, ends.hook()));
+    ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed, [&] { return spawned.has(pid); }));
+    exec_group *g = ss_group_of(app, pid);
+    ASSERT_NE(g, nullptr);
+    const_cast<memory_tracker &>(g->sched().mem_tracker()).record_write(pid, 0xf2, 4096);
+    ASSERT_EQ(g->sched().get_process_info(pid)->current_memory, 4096u);
+    g->sched().kill(pid);
+    ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed,
+                               [&] { return ends.status_of(pid) != process_status::ready; }));
+    const auto row = set.ended(pid);
+    ASSERT_TRUE(row);
+    EXPECT_TRUE(row->status == process_status::killed);
+    EXPECT_EQ(row->memory, 4096u) << "the ring did not keep its memory";
+  }
+}
