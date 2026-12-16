@@ -12,6 +12,7 @@
 #include <limits>
 #include <mutex>
 #include <shared_mutex>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -255,21 +256,55 @@ void exec_router::register_prefix(const group_ref &group, std::string prefix) {
     return;
   }
   impl &m = *impl_;
+  group_ref wake; // group 0, when this registration turns the router on
   {
     std::unique_lock<std::shared_mutex> lock(m.mu);
     if (non_island) {
       if (std::find(m.non_islands.begin(), m.non_islands.end(), group) == m.non_islands.end()) {
         m.non_islands.push_back(group);
-        others_.fetch_add(1, std::memory_order_relaxed); // the router is on while it is registered
+        // the router is on while it is registered
+        if (others_.fetch_add(1, std::memory_order_relaxed) == 0)
+          wake = m.group0;
       }
     } else if (prefix.empty() && group.is_group0()) {
       m.group0 = group;
     } else {
       m.regs.push_back({std::move(prefix), group});
-      if (!group.is_group0())
-        others_.fetch_add(1, std::memory_order_relaxed);
+      if (!group.is_group0() && others_.fetch_add(1, std::memory_order_relaxed) == 0)
+        wake = m.group0;
     }
     m.epoch.fetch_add(1, std::memory_order_release);
+  }
+  // The router turned on (R2b SF-2): group 0's FIFOs changed unrecorded while it was off, and its
+  // next run loop's end publishes every key (MS-11, async_scheduler::publish_pending), but an idle
+  // group 0 is pumped by nothing (exec_pump_frame and Ariadne's drain skip it until something is
+  // posted there). So when it holds a message, a no-op is posted to it, outside the router's lock,
+  // and its driver pumps it once: a `taken` of no broadcast (ids are never 0), which applies as
+  // nothing. Whether it holds one is read under its token, tried and never waited for; held by
+  // another thread, the no-op is posted all the same (the holder may not publish). A group 0
+  // holding none needs no pump: nothing of it is published. None for a registration with the
+  // router on already: group 0 recorded its changes meanwhile. No memory for it: no wake, and the
+  // counts wait for group 0's next run loop, as before.
+  if (wake && !wake.closed()) {
+    bool holds = true;
+    try {
+      wake.visit([&holds](async_scheduler &s) {
+        try {
+          async_scheduler::pump_owner_scope token(s); // throws if another thread holds it
+          holds = s.total_pending_messages() > 0;
+        } catch (const std::runtime_error &) { // kPumpedElsewhereError
+        }
+      });
+    } catch (...) {
+    }
+    if (holds) {
+      try {
+        detail::route_entry e;
+        e.what = detail::route_entry::kind::taken;
+        wake.post(std::move(e));
+      } catch (...) {
+      }
+    }
   }
 }
 

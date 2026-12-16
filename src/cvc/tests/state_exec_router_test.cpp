@@ -6916,3 +6916,58 @@ TEST(Router, S2cPS02_InspectElsewhereHasElapsedAndMemory) {
   EXPECT_EQ(d.at("effective_priority"), std::to_string(row->effective_priority));
   EXPECT_EQ(d.at("priority_floor"), std::to_string(row->floor));
 }
+
+// --- S2c (F2) ---
+
+#include <cvc/state/state_exec/exceptions.h> // exception_summary
+
+namespace {
+
+// (msg-pending key) read by a new process in `w`'s group, pumped once: its result as text.
+std::string f2_pending(r_world &w, const std::string &key) {
+  const int pid = w.submit("(msg-pending \"" + key + "\")");
+  w.pump();
+  const std::optional<value_t> n = w.sched->get_result(pid);
+  return n ? se::to_string(*n) : std::string("(no result)");
+}
+
+} // namespace
+
+// R2b SF-2: group 0, alone (the router off), holds two messages on a key no prefix covers, and is
+// idle: no process, nothing queued. A prefixed group's registration turns the router on, and
+// nothing else is posted to group 0: the next frame pumps it all the same (the registration's
+// no-op), its run loop publishes every key, and msg-pending in the other group reads 2. Before,
+// nothing pumped an idle group 0 and the read stayed 0. A registration with the router on already
+// posts nothing, the no-op changes no FIFO or counter, and a group 0 that holds no message is not
+// woken (a frame pumps it no more than before).
+TEST(RouterF2, GroupZerosCountsArePublishedWhenTheRouterTurnsOn) {
+  cvc::app app;
+  se::async_scheduler &g0 = app.exec_scheduler();
+  {
+    r_world c(app, "c", {"c"}); // on, group 0 holding nothing
+    EXPECT_FALSE(g0.has_pending_ingress()) << "a group 0 with no message was woken";
+  } // off
+  ASSERT_FALSE(app.exec_router().active());
+  ASSERT_TRUE(app.exec_router().post_message("jobs.q", str("a")));
+  ASSERT_TRUE(app.exec_router().post_message("jobs.q", str("b")));
+  app.exec_pump_frame(); // group 0 pumped for them: queued
+  ASSERT_FALSE(app.exec_router().active());
+  ASSERT_FALSE(g0.has_pending_ingress());
+  ASSERT_EQ(g0.pending_message_count("jobs.q"), 2u);
+  EXPECT_EQ(g0.published_pending("jobs.q"), 0u) << "published with the router off";
+  const se::async_scheduler::ingress_stats before = g0.ingress_counters();
+  r_world d(app, "d", {"d"}); // on
+  ASSERT_TRUE(app.exec_router().active());
+  app.exec_pump_frame();
+  EXPECT_EQ(g0.published_pending("jobs.q"), 2u) << "group 0 was not pumped once the router was on";
+  EXPECT_EQ(f2_pending(d, "jobs.q"), "2");
+  EXPECT_FALSE(g0.has_pending_ingress());
+  EXPECT_EQ(g0.pending_message_count("jobs.q"), 2u) << "the no-op changed a FIFO";
+  const se::async_scheduler::ingress_stats after = g0.ingress_counters();
+  EXPECT_EQ(after.control_refused, before.control_refused);
+  EXPECT_EQ(after.throw_dropped, before.throw_dropped);
+  EXPECT_EQ(after.destroy_dropped, before.destroy_dropped);
+  EXPECT_EQ(after.stale_dropped, before.stale_dropped);
+  r_world e(app, "e", {"e"}); // the router on already
+  EXPECT_FALSE(g0.has_pending_ingress()) << "a registration with the router on posted to group 0";
+}
