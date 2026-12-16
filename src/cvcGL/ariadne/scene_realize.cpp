@@ -10,7 +10,7 @@
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/data.h>    // source: { data } — a dataset of the document's data: block
 #include <cvc/ariadne/doc_coverage.h> // ACV-5 a scene node, realized as it is made
-#include <cvc/ariadne/principal.h> // SH17d-6e a sandboxed caller's generator file
+#include <cvc/ariadne/principal.h>    // SH17d-6e a sandboxed caller's generator file
 #include <cvc/ariadne/sandbox.h> // sandbox_builtin_mesh: a sandboxed SDF's bunny is no file
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_animation.h>
