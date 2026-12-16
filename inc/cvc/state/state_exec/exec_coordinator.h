@@ -29,6 +29,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -305,6 +306,20 @@ private:
   // policy_, read under remote_mu_: a bus thread may replace it (handle_policy) meanwhile.
   resource_policy policy_snapshot() const;
 
+  // S2c.5, on the app's pool (exec_coordinator.cpp has the rules). A submission here, validated as
+  // submit_local validates: placed in a job group, or run in a group of its own (the attaching
+  // thread) or queued for service_jobs (any other thread). Any thread.
+  submit_result submit_pool(const std::string &script, const execute_options &opts,
+                            job_group where);
+  // A forwarded submission (not the leader): the message to the leader, and the pending result.
+  submit_result forward_submit(const std::string &script, const execute_options &opts,
+                               bool own_group);
+  // D2: where every local control goes (admin_* on this node, handle_control): on a pool, through
+  // the app's router to the job's group; with a scheduler, its post_control. True once posted.
+  bool route_control(int pid, control_cmd cmd);
+  // S2-Q9: this node's jobs as their groups last published them, into `out`; false with no pool.
+  bool pool_rows(std::vector<process_info> &out) const;
+
   // Message sending
   void send_message(const std::string &path, const std::string &content_type,
                     const std::string &payload);
@@ -317,9 +332,14 @@ private:
   // Attached components (non-owning)
   scheduler *sched_ = nullptr;
   // S2c.5: the job groups, the app and the own groups of a pool-attached coordinator
-  // (exec_coordinator.cpp); null with none attached.
+  // (exec_coordinator.cpp); null with none attached. Set and reset only on the attaching thread,
+  // under pool_mu_ held exclusively; another thread reads it under pool_mu_ shared, for the whole
+  // of its use (a submission, a control, a read), so detach_pool waits for those in progress and
+  // none starts on a pool it tears down. pool_on_ says whether it is set, lock-free.
   struct pool_state;
   std::unique_ptr<pool_state> pool_;
+  mutable std::shared_mutex pool_mu_;
+  std::atomic<bool> pool_on_{false};
   cvc::state_cluster_shard *shard_ = nullptr;
   cvc::state_cluster_membership *membership_ = nullptr;
   cvc::state_message_bus *bus_ = nullptr;
@@ -357,6 +377,8 @@ private:
   // Counters
   mutable std::mutex stats_mu_;
   coordinator_stats stats_;
+  // S2c.5: job groups whose pump failed (exec_pool::take_failed), under stats_mu_.
+  uint64_t job_groups_failed_ = 0;
 };
 
 } // namespace cvc::state_exec

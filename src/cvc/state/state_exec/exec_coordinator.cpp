@@ -7,20 +7,30 @@
 */
 
 #include <algorithm>
+#include <cassert>
 #include <cstring>
+#include <cvc/core/app.h>
+#include <cvc/core/exec_pool.h>
+#include <cvc/core/spawn_set.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_membership.h>
 #include <cvc/state/state_cluster_shard.h>
+#include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/exec_coordinator.h>
+#include <cvc/state/state_exec/exec_group.h>
+#include <cvc/state/state_exec/exec_router.h>
+#include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/memory_tracker.h>
 #include <cvc/state/state_exec/process.h>
 #include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/state_value_codec.h>
 #include <cvc/state/state_message.h>
 #include <cvc/state/state_message_bus.h>
+#include <exception>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 namespace cvc::state_exec {
 
@@ -209,47 +219,535 @@ control_cmd control_of(control_cmd::kind what) {
   return cmd;
 }
 
+// S2c.5's refusals by name (D2, SM2-Q10).
+constexpr const char *kMigrateOnPool = "migrate is not supported on a pool-attached coordinator";
+constexpr const char *kExprOnPool =
+    "expression submission is not supported on a pool-attached coordinator";
+
+// `opts` with `policy`'s limits, as submit_local validates them.
+execute_options with_limits(const resource_policy &policy, const execute_options &opts) {
+  const process_limits validated =
+      validate_limits(policy, {opts.max_steps, opts.max_time, opts.max_memory, opts.max_messages});
+  execute_options out = opts;
+  out.max_steps = validated.max_steps;
+  out.max_time = validated.max_time;
+  out.max_memory = validated.max_memory;
+  out.max_messages = validated.max_messages;
+  return out;
+}
+
+// A published row (S2-Q9) as ps_all lists it: the fields a row has, the rest default.
+process_info info_of(const published_process &r) {
+  process_info pi{};
+  pi.pid = r.pid;
+  pi.name = r.name;
+  pi.status = r.status;
+  pi.priority = r.base_priority;
+  pi.effective_priority = r.effective_priority;
+  pi.priority_floor = r.floor;
+  pi.uid = r.uid;
+  pi.scope = r.scope;
+  pi.owner = r.owner;
+  pi.step_count = r.steps;
+  pi.elapsed_time = r.run_seconds;
+  pi.current_memory = r.memory;
+  pi.parent_pid = r.parent_pid;
+  pi.locks_held = r.locks_held.size();
+  if (!r.waits_on.empty())
+    pi.waiting_on = r.waits_on;
+  return pi;
+}
+
+// The rows' counts by status, as a scheduler's get_stats counts its table, their steps summed.
+scheduler_stats stats_of(const std::vector<process_info> &rows) {
+  scheduler_stats s;
+  s.total_processes = static_cast<int>(rows.size());
+  for (const process_info &pi : rows) {
+    s.total_steps += pi.step_count;
+    switch (pi.status) {
+    case process_status::running:
+      ++s.running;
+      break;
+    case process_status::ready:
+      ++s.ready;
+      break;
+    case process_status::paused:
+      ++s.paused;
+      break;
+    case process_status::terminated:
+      ++s.terminated;
+      break;
+    case process_status::killed:
+      ++s.killed;
+      break;
+    case process_status::failed:
+      ++s.failed;
+      break;
+    default:
+      break;
+    }
+  }
+  return s;
+}
+
+std::string what_of(std::exception_ptr e) {
+  try {
+    std::rethrow_exception(e);
+  } catch (const std::exception &x) {
+    return x.what();
+  } catch (...) {
+    return "unknown exception";
+  }
+}
+
 } // anonymous namespace
 
 // ===========================================================================
 // Construction / destruction
 // ===========================================================================
 
-// S2c.5: a pool-attached coordinator's job groups (S2c.0: declared, not built yet).
-struct exec_coordinator::pool_state {};
+// S2c.5 (S2-Q14, td 4.12, AR-7): a pool-attached coordinator's jobs. They run under owner
+// "coordinator:<node>" in a spawn set's job groups (spawn_set.h: placed by the fewest live
+// processes, driven attached on the attaching thread) or, per job, in an exec_group of their own,
+// attached on that thread too and destroyed once its processes ended and were reaped. The
+// attaching thread alone changes the groups (attach_pool, service_jobs, detach_pool): it services,
+// reaps and tears them down outside their pumps, under their tokens (exec_pool::with_group). Any
+// thread submits (spawn_set::spawn places from any thread; an own-group job off the attaching
+// thread is queued for service_jobs), controls (exec_router::post_control) and reads (the groups'
+// published rows through their handles, group_ref::visit), holding pool_mu_ shared throughout. Lock
+// order: pool_mu_, then submit_mu (the max_processes check and the post it admits, so concurrent
+// submissions don't pass one check together), then mu (a leaf), then the pool's own (a group_ref's
+// lock, a spawn set's, an ingress mutex, its notifier's, the pool's). Nothing the coordinator posts
+// carries a done or hook of its own, so no post calls back into it; and it sends no message while
+// it holds any of these.
+struct exec_coordinator::pool_state {
+  cvc::app *app = nullptr;
+  std::thread::id attaching; // the thread that called attach_pool
+  std::string owner;
+  // The host's default job context, made once (as spawn_set makes its own): an own group's job
+  // gets what a job group's gets.
+  std::function<spawn_setup(const intrinsics_context &)> context;
+  std::unique_ptr<cvc::spawn_set> jobs;
+  std::vector<exec_group *> job_groups; // jobs->groups(), the attaching thread's
+  std::vector<group_ref> job_routes;    // their handles, fixed at attach: any thread reads them
+  // The attaching thread's: each own group, and per group the publish count service_jobs last
+  // looked at (async_scheduler::published).
+  struct own_group {
+    std::unique_ptr<exec_group> group;
+    std::uint64_t seen = ~std::uint64_t{0};
+  };
+  std::vector<own_group> own;
+  std::vector<std::uint64_t> job_seen;
+  std::uint64_t own_made = 0; // names
+  std::mutex submit_mu;
+  // Under mu: the own groups' handles (for any thread's reads), the own-group submissions queued
+  // for service_jobs, and those being started now (counted by max_processes until their group's
+  // handle is listed).
+  struct queued_job {
+    std::string script;
+    execute_options opts;
+  };
+  mutable std::mutex mu;
+  std::vector<group_ref> own_routes;
+  std::vector<queued_job> queued;
+  std::size_t starting = 0;
+
+  bool on_attaching_thread() const noexcept { return std::this_thread::get_id() == attaching; }
+  // Every group's handle: the job groups', then the own groups'.
+  std::vector<group_ref> routes() const {
+    std::vector<group_ref> out = job_routes;
+    std::lock_guard<std::mutex> lock(mu);
+    out.insert(out.end(), own_routes.begin(), own_routes.end());
+    return out;
+  }
+  // The attaching thread: run `script` in a group of its own, made and attached now; its pid.
+  // Consumes one `starting`, which the caller took.
+  int start_own(const std::string &script, execute_options opts);
+  // The attaching thread, outside its pump: destroy own group `at` (detached first, unless
+  // take_failed did it); the next one.
+  std::vector<own_group>::iterator drop_own(std::vector<own_group>::iterator at);
+};
+
+int exec_coordinator::pool_state::start_own(const std::string &script, execute_options opts) {
+  // `starting` dropped with the group's handle listed, or on a throw.
+  struct started {
+    pool_state &ps;
+    const group_ref *route = nullptr;
+    ~started() {
+      std::lock_guard<std::mutex> lock(ps.mu);
+      if (route)
+        ps.own_routes.push_back(*route);
+      --ps.starting;
+    }
+  } done{*this};
+  exec_group::options o;
+  o.name = owner + ".own." + std::to_string(own_made++);
+  o.owner = owner;
+  o.affinity = group_affinity::any;
+  o.app = app;
+  o.island = false; // as a job group: a key no prefix covers goes to group 0 (S3d.0)
+  auto g = std::make_unique<exec_group>(std::move(o));
+  // The job's context as the spawn set makes a host's (spawn_set.h): on a view over the app's
+  // root, chrooted at opts.root_path, with the group's sched, host and tracker.
+  intrinsics_context view;
+  view.root = &app->root();
+  apply_chroot(view, app->root(), opts.root_path);
+  view.uid = opts.uid;
+  view.sched = &g->sched();
+  view.host = &g->host();
+  view.tracker = const_cast<memory_tracker *>(&g->sched().mem_tracker());
+  spawn_setup setup = context(view);
+  opts.env = std::move(setup.env);
+  opts.keep_alive = std::move(setup.context);
+  app->exec_pool().attach(*g);
+  // A throw (a script that doesn't parse) destroys the group here, on its attaching thread.
+  const int pid = g->execute(script, opts);
+  if (setup.spawned)
+    setup.spawned(pid);
+  own.push_back({std::move(g)});
+  done.route = &own.back().group->route();
+  return pid;
+}
+
+std::vector<exec_coordinator::pool_state::own_group>::iterator
+exec_coordinator::pool_state::drop_own(std::vector<own_group>::iterator at) {
+  std::unique_ptr<exec_group> g = std::move(at->group);
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    const auto r = std::find(own_routes.begin(), own_routes.end(), g->route());
+    if (r != own_routes.end())
+      own_routes.erase(r);
+  }
+  const auto next = own.erase(at);
+  app->exec_pool().detach(*g); // nothing when take_failed detached it
+  g.reset();                   // its teardown kills and reaps what is left
+  return next;
+}
 
 exec_coordinator::exec_coordinator() = default;
 
 exec_coordinator::~exec_coordinator() {
   if (running_)
     stop();
+  detach_pool();  // S2c.5: after stop(), on the attaching thread; nothing with no pool attached
   alive_.reset(); // what is still queued on the scheduler finds the coordinator gone
 }
 
-// S2c.0 stubs (S2c.5 builds them).
 void exec_coordinator::attach_pool(cvc::app &app, int groups) {
-  (void)app;
-  (void)groups;
-  throw std::logic_error("exec_coordinator::attach_pool: not built yet (S2c.5)");
+  if (pool_attached())
+    throw std::logic_error("exec_coordinator::attach_pool: a pool is attached already");
+  if (sched_)
+    throw std::logic_error("exec_coordinator::attach_pool: a scheduler is attached");
+  auto ps = std::make_unique<pool_state>();
+  ps->app = &app;
+  ps->attaching = std::this_thread::get_id();
+  ps->owner = "coordinator:" + node_id_;
+  ps->context = make_spawn_context();
+  // The set builds the app's pool, makes the job groups and attaches them here; a second set for
+  // the owner (another coordinator of this node id on the app) throws.
+  cvc::spawn_set::options so;
+  so.groups = groups;
+  so.how = cvc::spawn_set::drive::attached;
+  ps->jobs = std::make_unique<cvc::spawn_set>(app, ps->owner, std::move(so));
+  ps->job_groups = ps->jobs->groups();
+  for (exec_group *g : ps->job_groups)
+    ps->job_routes.push_back(g->route());
+  ps->job_seen.assign(ps->job_groups.size(), ~std::uint64_t{0});
+  std::unique_lock<std::shared_mutex> lock(pool_mu_);
+  pool_ = std::move(ps);
+  pool_on_.store(true, std::memory_order_release);
 }
 
-bool exec_coordinator::service_jobs() { return false; }
+bool exec_coordinator::pool_attached() const noexcept {
+  return pool_on_.load(std::memory_order_acquire);
+}
 
-void exec_coordinator::detach_pool() {}
+bool exec_coordinator::service_jobs() {
+  // The attaching thread's call: only it changes pool_, so it reads pool_ without the lock.
+  pool_state *const ps = pool_.get();
+  if (!ps)
+    return false;
+  assert(ps->on_attaching_thread() && "exec_coordinator::service_jobs: not the attaching thread");
+  cvc::exec_pool &pool = ps->app->exec_pool();
+  bool did = false;
 
-bool exec_coordinator::pool_attached() const noexcept { return pool_ != nullptr; }
+  // The groups pumped here (caller-pumped: threads 0, deterministic mode) and this thread's host
+  // queue served: spawn_set::service()'s pass, widened to the own groups, with its result.
+  if (pool.deterministic()) {
+    did = pool.pump_host(0.0) || did;
+  } else {
+    for (std::size_t i = 0, n = ps->job_groups.size() + ps->own.size(); i < n; ++i) {
+      if (!pool.pump_host(0.0))
+        break;
+      did = true;
+    }
+  }
+
+  // The groups whose pump failed (their processes killed with "internal error"), detached by
+  // take_failed: an own group is dropped; a job group is logged, counted and attached again, so
+  // its placements (it has the fewest live processes now) are pumped (never a crash). take_failed
+  // returns every failed group attached on this thread: one of the host's own is logged and left
+  // detached (a host attaches no other group on the coordinator's attaching thread).
+  for (exec_group *failed : pool.take_failed()) {
+    did = true;
+    const auto own = std::find_if(ps->own.begin(), ps->own.end(),
+                                  [&](const auto &o) { return o.group.get() == failed; });
+    if (own != ps->own.end()) {
+      ps->drop_own(own);
+      continue;
+    }
+    if (std::find(ps->job_groups.begin(), ps->job_groups.end(), failed) == ps->job_groups.end()) {
+      ps->app->log(1, "exec_coordinator '" + node_id_ + "': group '" + failed->opts().name +
+                          "' failed on the coordinator's attaching thread; it is not one of its "
+                          "job groups, and is left detached");
+      continue;
+    }
+    {
+      std::lock_guard<std::mutex> lock(stats_mu_);
+      ++job_groups_failed_;
+    }
+    std::string note = "exec_coordinator '" + node_id_ + "': job group '" + failed->opts().name +
+                       "' failed; its jobs were killed, and it takes new ones";
+    try {
+      pool.attach(*failed);
+    } catch (...) {
+      note = "exec_coordinator '" + node_id_ + "': job group '" + failed->opts().name +
+             "' failed, and attaching it again threw: " + what_of(std::current_exception());
+    }
+    ps->app->log(1, note);
+  }
+
+  // The own-group submissions queued by other threads, each in a group made now.
+  for (;;) {
+    pool_state::queued_job job;
+    {
+      std::lock_guard<std::mutex> lock(ps->mu);
+      if (ps->queued.empty())
+        break;
+      job = std::move(ps->queued.front());
+      ps->queued.erase(ps->queued.begin());
+      ++ps->starting; // counted on until its group is listed
+    }
+    did = true;
+    try {
+      ps->start_own(job.script, std::move(job.opts));
+    } catch (...) {
+      ps->app->log(1, "exec_coordinator '" + node_id_ +
+                          "': a queued own-group job: " + what_of(std::current_exception()));
+    }
+  }
+
+  // The ended jobs reaped, under each group's token, in a group whose published rows (S2-Q9) show
+  // one the directory still has there; looked at once per publish of the group. An own group left
+  // with no process is destroyed.
+  const exec_directory &dir = ps->app->exec_router().directory();
+  const auto reap = [&](exec_group &g, std::uint64_t &seen, bool *empty) {
+    async_scheduler &s = g.sched();
+    const std::uint64_t publishes = s.published().publishes;
+    if (publishes == seen)
+      return;
+    seen = publishes;
+    bool ended = false;
+    for (const published_process &r : s.published_rows()) {
+      if (!is_finished(r.status))
+        continue;
+      const std::optional<directory_entry> e = dir.find(r.pid);
+      if (e && e->group == g.route()) {
+        ended = true;
+        break;
+      }
+    }
+    if (!ended)
+      return;
+    did = true;
+    pool.with_group(g, [&] {
+      for (const process_info &info : s.list_processes())
+        if (is_finished(info.status))
+          s.reap(info.pid);
+      if (empty)
+        *empty = s.process_count() == 0 && s.live_processes() == 0;
+    });
+  };
+  for (std::size_t i = 0; i < ps->job_groups.size(); ++i)
+    reap(*ps->job_groups[i], ps->job_seen[i], nullptr);
+  for (auto it = ps->own.begin(); it != ps->own.end();) {
+    bool empty = false;
+    reap(*it->group, it->seen, &empty);
+    if (empty)
+      it = ps->drop_own(it);
+    else
+      ++it;
+  }
+  return did;
+}
+
+void exec_coordinator::detach_pool() {
+  std::unique_ptr<pool_state> ps;
+  {
+    // Exclusive: waits for the submissions, controls and reads in progress on other threads.
+    std::unique_lock<std::shared_mutex> lock(pool_mu_);
+    if (!pool_)
+      return;
+    assert(pool_->on_attaching_thread() &&
+           "exec_coordinator::detach_pool: not the attaching thread");
+    ps = std::move(pool_);
+    pool_on_.store(false, std::memory_order_release);
+  }
+  // No thread reaches the groups now. The set first closed (a job's spawn-isolated raises), its
+  // groups no longer driven; then the own groups, last made first; then the set's groups (the
+  // spawn set's teardown). Each group's teardown kills and reaps its processes, so no job is
+  // left; the own-group submissions still queued are dropped.
+  ps->jobs->retire();
+  while (!ps->own.empty())
+    ps->own.pop_back();
+  ps->jobs.reset();
+}
 
 submit_result exec_coordinator::submit(const std::string &script, const execute_options &opts,
                                        job_group where) {
-  (void)where;
-  return submit(script, opts);
+  if (!pool_attached())
+    return submit(script, opts); // with a scheduler (or none) `where` is ignored
+  if (is_leader_ || leader_node_id().empty())
+    return submit_pool(script, opts, where);
+  return forward_submit(script, opts, where == job_group::own);
+}
+
+submit_result exec_coordinator::submit_pool(const std::string &script, const execute_options &opts,
+                                            job_group where) {
+  // Validated as submit_local validates: the limits, the floor, max_processes.
+  const resource_policy policy = policy_snapshot();
+  execute_options v = with_limits(policy, opts);
+  apply_priority_floor(policy, v);
+
+  std::shared_lock<std::shared_mutex> attached(pool_mu_);
+  pool_state *const ps = pool_.get();
+  if (!ps)
+    return {-1, false, "no scheduler attached", ""}; // detached meanwhile
+  v.owner = ps->owner;
+  const bool start_here = where == job_group::own && ps->on_attaching_thread();
+  int pid = -1;
+  {
+    std::lock_guard<std::mutex> admit(ps->submit_mu);
+    if (policy.max_processes > 0) {
+      // The live processes of every group (spawn entries posted and not yet applied included),
+      // with the own-group jobs queued or being started.
+      std::size_t live = 0;
+      for (const group_ref &r : ps->routes())
+        r.visit([&](async_scheduler &s) { live += s.live_processes(); });
+      {
+        std::lock_guard<std::mutex> lock(ps->mu);
+        live += ps->queued.size() + ps->starting;
+      }
+      if (live >= static_cast<std::size_t>(policy.max_processes)) {
+        std::lock_guard<std::mutex> lk(stats_mu_);
+        ++stats_.submissions_received;
+        ++stats_.submissions_rejected;
+        return {-1, false, "max_processes limit reached", node_id_};
+      }
+    }
+    if (where == job_group::shared) {
+      pid = ps->jobs->spawn(script, v, nil_value());
+    } else {
+      std::lock_guard<std::mutex> lock(ps->mu);
+      if (start_here)
+        ++ps->starting;
+      else
+        ps->queued.push_back({script, std::move(v)});
+    }
+  }
+  // An own group, made on the attaching thread now; from any other thread the job waits for the
+  // next service_jobs and the result is pending, as a forwarded submission's is.
+  if (start_here)
+    pid = ps->start_own(script, std::move(v));
+  {
+    std::lock_guard<std::mutex> lk(stats_mu_);
+    ++stats_.submissions_received;
+    ++stats_.submissions_accepted;
+  }
+  if (where == job_group::own && !start_here)
+    return {-1, true, "", node_id_};
+  return {pid, true, "", node_id_};
+}
+
+submit_result exec_coordinator::forward_submit(const std::string &script,
+                                               const execute_options &opts, bool own_group) {
+  std::ostringstream os;
+  os << '{';
+  bool f = true;
+  jkv(os, "action", std::string("submit"), f);
+  jkv(os, "script", script, f);
+  jkv(os, "name", opts.name, f);
+  jkv(os, "priority", opts.priority, f);
+  if (opts.priority_floor)
+    jkv(os, "priority_floor", *opts.priority_floor, f);
+  jkv(os, "uid", opts.uid, f);
+  jkv(os, "gid", opts.gid, f);
+  jkv(os, "max_steps", opts.max_steps, f);
+  jkv(os, "max_time", opts.max_time, f);
+  jkv(os, "max_memory", opts.max_memory, f);
+  jkv(os, "max_messages", opts.max_messages, f);
+  jkv(os, "reply_node", node_id_, f);
+  if (own_group)
+    jkv(os, "own_group", true, f); // S2c.5: the leader runs it in a group of its own
+  os << '}';
+
+  send_message(make_path(cluster_id_, "submit"), MIME_EXEC_SUBMIT, os.str());
+
+  // For forwarded submissions, we return a pending result
+  return {-1, true, "", leader_node_id()};
+}
+
+bool exec_coordinator::route_control(int pid, control_cmd cmd) {
+  if (sched_)
+    return sched_->post_control(pid, std::move(cmd));
+  // On a pool: the app's directory finds the job's group, a moved job's included, and the router
+  // posts it there. Only this node's jobs: the directory spans the whole app.
+  std::shared_lock<std::shared_mutex> attached(pool_mu_);
+  const pool_state *const ps = pool_.get();
+  if (!ps)
+    return false;
+  exec_router &router = ps->app->exec_router();
+  const std::optional<directory_entry> e = router.directory().find(pid);
+  if (!e || e->owner != ps->owner)
+    return false;
+  return router.post_control(pid, std::move(cmd));
+}
+
+bool exec_coordinator::pool_rows(std::vector<process_info> &out) const {
+  std::shared_lock<std::shared_mutex> attached(pool_mu_);
+  const pool_state *const ps = pool_.get();
+  if (!ps)
+    return false;
+  // Each group's rows of this node's owner (its any-thread read, never its table) that the
+  // directory still places there: a reaped job is gone, and one mid-move is listed once.
+  const exec_directory &dir = ps->app->exec_router().directory();
+  const std::size_t first = out.size();
+  for (const group_ref &r : ps->routes()) {
+    std::vector<published_process> rows;
+    if (!r.visit([&](async_scheduler &s) { rows = s.published_rows(); }))
+      continue; // torn down meanwhile
+    for (const published_process &row : rows) {
+      if (row.owner != ps->owner)
+        continue;
+      const std::optional<directory_entry> e = dir.find(row.pid);
+      if (e && e->group == r)
+        out.push_back(info_of(row));
+    }
+  }
+  std::sort(out.begin() + static_cast<std::ptrdiff_t>(first), out.end(),
+            [](const process_info &a, const process_info &b) { return a.pid < b.pid; });
+  return true;
 }
 
 // ===========================================================================
 // Wiring
 // ===========================================================================
 
-void exec_coordinator::attach_scheduler(scheduler *sched) { sched_ = sched; }
+void exec_coordinator::attach_scheduler(scheduler *sched) {
+  if (pool_attached())
+    throw std::logic_error("exec_coordinator::attach_scheduler: a pool is attached");
+  sched_ = sched;
+}
 
 void exec_coordinator::attach_shard(cvc::state_cluster_shard *shard) { shard_ = shard; }
 
@@ -303,7 +801,7 @@ void exec_coordinator::start() {
     return;
   if (!bus_)
     throw std::runtime_error("exec_coordinator: message bus required");
-  if (!sched_)
+  if (!sched_ && !pool_attached())
     throw std::runtime_error("exec_coordinator: scheduler required");
 
   // Subscribe to all state_exec messages
@@ -487,10 +985,16 @@ void exec_coordinator::on_membership_event(int kind, const std::string &nid) {
 // ===========================================================================
 
 void exec_coordinator::emit_heartbeat() {
-  if (!sched_)
-    return;
+  scheduler_stats s;
+  if (sched_) {
+    s = sched_->get_stats();
+  } else {
+    std::vector<process_info> rows; // S2c.5: on a pool, the jobs' published rows (S2-Q9)
+    if (!pool_rows(rows))
+      return;
+    s = stats_of(rows);
+  }
 
-  auto s = sched_->get_stats();
   std::ostringstream os;
   os << '{';
   bool f = true;
@@ -547,16 +1051,22 @@ void exec_coordinator::handle_heartbeat(const cvc::state_message &msg) {
 // ===========================================================================
 
 void exec_coordinator::emit_status_broadcast() {
-  if (!sched_)
-    return;
-
-  auto procs = sched_->list_processes();
+  std::vector<process_info> procs;
+  scheduler_stats s;
+  if (sched_) {
+    procs = sched_->list_processes();
+    s = sched_->get_stats();
+  } else {
+    if (!pool_rows(procs)) // S2c.5: on a pool, the jobs' published rows (S2-Q9)
+      return;
+    s = stats_of(procs);
+  }
   std::ostringstream os;
   os << '{';
   bool f = true;
   jkv(os, "node_id", node_id_, f);
   jkv(os, "processes", serialize_process_list(procs), f);
-  jkv(os, "stats", serialize_scheduler_stats(sched_->get_stats()), f);
+  jkv(os, "stats", serialize_scheduler_stats(s), f);
   os << '}';
 
   send_message(make_path(cluster_id_, "status"), MIME_EXEC_STATUS, os.str());
@@ -599,6 +1109,8 @@ void exec_coordinator::handle_status(const cvc::state_message &msg) {
 // ===========================================================================
 
 submit_result exec_coordinator::submit(const std::string &script, const execute_options &opts) {
+  if (pool_attached())
+    return submit(script, opts, job_group::shared); // S2c.5
   if (!sched_)
     return {-1, false, "no scheduler attached", ""};
 
@@ -609,31 +1121,17 @@ submit_result exec_coordinator::submit(const std::string &script, const execute_
   }
 
   // Forward to leader via message
-  std::ostringstream os;
-  os << '{';
-  bool f = true;
-  jkv(os, "action", std::string("submit"), f);
-  jkv(os, "script", script, f);
-  jkv(os, "name", opts.name, f);
-  jkv(os, "priority", opts.priority, f);
-  if (opts.priority_floor)
-    jkv(os, "priority_floor", *opts.priority_floor, f);
-  jkv(os, "uid", opts.uid, f);
-  jkv(os, "gid", opts.gid, f);
-  jkv(os, "max_steps", opts.max_steps, f);
-  jkv(os, "max_time", opts.max_time, f);
-  jkv(os, "max_memory", opts.max_memory, f);
-  jkv(os, "max_messages", opts.max_messages, f);
-  jkv(os, "reply_node", node_id_, f);
-  os << '}';
-
-  send_message(make_path(cluster_id_, "submit"), MIME_EXEC_SUBMIT, os.str());
-
-  // For forwarded submissions, we return a pending result
-  return {-1, true, "", leader_node_id()};
+  return forward_submit(script, opts, false);
 }
 
 submit_result exec_coordinator::submit(const value_t &expr, const execute_options &opts) {
+  if (pool_attached()) {
+    // S2c.5: a job group takes a script only (spawn_set::spawn).
+    std::lock_guard lk(stats_mu_);
+    ++stats_.submissions_received;
+    ++stats_.submissions_rejected;
+    return {-1, false, kExprOnPool, node_id_};
+  }
   if (!sched_)
     return {-1, false, "no scheduler attached", ""};
 
@@ -772,6 +1270,23 @@ void exec_coordinator::handle_submit(const cvc::state_message &msg) {
     std::string reply_path;
     if (!reply_node.empty())
       reply_path = make_path(cluster_id_, "submit.reply." + reply_node);
+    if (pool_attached()) {
+      // S2c.5: on a pool any thread submits, this bus thread too; an own-group job is queued.
+      bool own_group = false;
+      xbool(json, "own_group", own_group);
+      submit_result result;
+      try {
+        result = submit_pool(script, opts, own_group ? job_group::own : job_group::shared);
+      } catch (const std::exception &e) {
+        result = {-1, false, e.what(), node_id_};
+        std::lock_guard lk(stats_mu_);
+        ++stats_.submissions_received;
+        ++stats_.submissions_rejected;
+      }
+      if (!reply_path.empty())
+        send_submit_response(reply_path, result);
+      return;
+    }
     post_entry([script = std::move(script), opts = std::move(opts),
                 reply_path = std::move(reply_path)](exec_coordinator &self, scheduler &s) {
       submit_result result;
@@ -813,6 +1328,12 @@ void exec_coordinator::send_submit_response(const std::string &reply_path,
 // ===========================================================================
 
 migrate_result exec_coordinator::migrate(int pid, const std::string &target_node_id) {
+  if (pool_attached()) {
+    // S2c.5 (D2, SM2-Q10): refused by name until Stage M's PR E ports migrate to the pool.
+    std::lock_guard lk(stats_mu_);
+    ++stats_.migrations_failed;
+    return {false, -1, target_node_id, kMigrateOnPool};
+  }
   if (!sched_)
     return {false, -1, target_node_id, "no scheduler"};
   if (target_node_id == node_id_)
@@ -900,6 +1421,27 @@ void exec_coordinator::handle_migrate(const cvc::state_message &msg) {
     xstr(json, "source_node", source_node);
     xi64(json, "source_pid", source_pid);
     xstr(json, "process_data", process_data);
+
+    if (pool_attached()) {
+      // S2c.5 (D2, SM2-Q10): refused by name, nothing ingested, until Stage M's PR E. The source
+      // hears it as a failed ingest (migrate-ack, success false), with the reason.
+      std::ostringstream os;
+      os << '{';
+      bool f = true;
+      jkv(os, "action", std::string("migrate-ack"), f);
+      jkv(os, "source_pid", source_pid, f);
+      jkv(os, "new_pid", static_cast<int64_t>(-1), f);
+      jkv(os, "target_node", node_id_, f);
+      jkv(os, "success", false, f);
+      jkv(os, "error", std::string(kMigrateOnPool), f);
+      os << '}';
+      {
+        std::lock_guard lk(stats_mu_);
+        ++stats_.migrations_failed;
+      }
+      send_message(make_path(cluster_id_, "migrate." + source_node), MIME_EXEC_MIGRATE, os.str());
+      return;
+    }
 
     // The ingest makes a process: it runs in a posted entry, on the scheduler's thread (td 4.12).
     // A request reaches here on the bus's thread, or on the source's scheduler thread when both
@@ -1052,6 +1594,12 @@ std::vector<cluster_process_info> exec_coordinator::ps_all() const {
     for (const auto &pi : sched_->list_processes()) {
       result.push_back({pi, node_id_});
     }
+  } else {
+    // S2c.5: on a pool, the jobs' published rows (S2-Q9), any thread.
+    std::vector<process_info> rows;
+    if (pool_rows(rows))
+      for (process_info &pi : rows)
+        result.push_back({std::move(pi), node_id_});
   }
 
   // Remote processes from status broadcasts
@@ -1074,6 +1622,13 @@ cluster_exec_stats exec_coordinator::cluster_stats() const {
     result.local = sched_->get_stats();
     result.total_processes += result.local.total_processes;
     result.total_running += result.local.running;
+  } else {
+    std::vector<process_info> rows; // S2c.5: on a pool, from the published rows, as ps_all
+    if (pool_rows(rows)) {
+      result.local = stats_of(rows);
+      result.total_processes += result.local.total_processes;
+      result.total_running += result.local.running;
+    }
   }
 
   {
@@ -1100,9 +1655,7 @@ bool exec_coordinator::admin_pause(int pid, const std::string &node_id) {
 
   // Local operation: posted, not applied here, as admin_set_priority is (td 4.12)
   if (node_id.empty() || node_id == node_id_) {
-    if (!sched_)
-      return false;
-    return sched_->post_control(pid, control_of(control_cmd::kind::pause));
+    return route_control(pid, control_of(control_cmd::kind::pause));
   }
 
   // Remote: send control message
@@ -1125,9 +1678,7 @@ bool exec_coordinator::admin_resume(int pid, const std::string &node_id) {
   }
 
   if (node_id.empty() || node_id == node_id_) {
-    if (!sched_)
-      return false;
-    return sched_->post_control(pid, control_of(control_cmd::kind::resume));
+    return route_control(pid, control_of(control_cmd::kind::resume));
   }
 
   std::ostringstream os;
@@ -1149,9 +1700,7 @@ bool exec_coordinator::admin_kill(int pid, const std::string &node_id) {
   }
 
   if (node_id.empty() || node_id == node_id_) {
-    if (!sched_)
-      return false;
-    return sched_->post_control(pid, control_of(control_cmd::kind::kill));
+    return route_control(pid, control_of(control_cmd::kind::kill));
   }
 
   std::ostringstream os;
@@ -1173,12 +1722,10 @@ bool exec_coordinator::admin_set_priority(int pid, const std::string &node_id, i
   }
 
   if (node_id.empty() || node_id == node_id_) {
-    if (!sched_)
-      return false;
     // Posted, not applied here: the caller need not be the scheduler's thread (td B17).
     control_cmd cmd = control_of(control_cmd::kind::set_priority);
     cmd.value = priority;
-    return sched_->post_control(pid, std::move(cmd));
+    return route_control(pid, std::move(cmd));
   }
 
   std::ostringstream os;
@@ -1258,11 +1805,8 @@ void exec_coordinator::handle_control(const cvc::state_message &msg) {
     pid = static_cast<int>(v);
   }
 
-  if (!sched_)
-    return;
-
   // A bus thread is not the scheduler's: every command is posted and applied between its steps
-  // (post_control, td 4.12), fire and forget.
+  // (post_control, td 4.12), fire and forget; on a pool, routed to the job's group (S2c.5, D2).
   control_cmd cmd;
   if (command == "pause") {
     cmd = control_of(control_cmd::kind::pause);
@@ -1280,7 +1824,7 @@ void exec_coordinator::handle_control(const cvc::state_message &msg) {
   } else {
     return;
   }
-  sched_->post_control(pid, std::move(cmd));
+  route_control(pid, std::move(cmd));
 }
 
 void exec_coordinator::handle_policy(const cvc::state_message &msg) {
