@@ -181,8 +181,14 @@ private:
   std::shared_ptr<Impl> m_;
 };
 
+// The longest params (DataSpec::params, JSON) one decode sends: SH17d-6c a molecule surface's.
+inline constexpr std::size_t kSandboxDecodeParams = 4096;
+
 // The sandbox process's end, made as it starts. Its decoders run in an app of its own, never the
-// replica's, on a thread per decode. Thread-safe.
+// replica's, on a thread per decode. Thread-safe. Besides the built-in decoders, its app has
+// SH17d-6c's molecule_surface: a molecule file's surface as a mesh, at `geometry`
+// (molecule_surface_from_bytes, with DataSpec::params' molecule_surface_params_from_json), which
+// the shell asks for a scene source's molecule (SandboxDecodeRoute::scene_source).
 class SandboxReaders {
 public:
   using Send = std::function<bool(const cvc::state_exec::value_t &msg)>;

@@ -857,6 +857,93 @@ static void test_scene_sources_from_a_process(cvc::app &app) {
   ca::set_scene_source_route(app, "ui.p", {});
 }
 
+#ifdef CVC_ENABLE_LIBIGL
+// SH17d-6c mesh_lab's source mesh and its molecule's surface, and fe_lab's volume, from a node's
+// process: what the route sent is drawn, each file asked for with its bytes, nothing read here.
+static void test_lab_sources_from_a_process(cvc::app &app) {
+  namespace ca = cvc::ariadne;
+  printf("== SH17d-6c: mesh_lab's and fe_lab's sources from its sandbox process ==\n");
+  cvc_test::TempFiles files;
+  const auto junk = [&files](const std::string &name) {
+    const std::string path = files.add(name).string();
+    std::ofstream(path, std::ios::binary) << "not " << name << ", for the route to parse";
+    return path;
+  };
+  const std::string mesh = junk("ari_lab.off"), pdb = junk("ari_lab.pdb"),
+                    vol = junk("ari_lab.rawiv");
+  std::vector<ca::SceneSourceAsk> asks;
+  ca::set_scene_source_route(app, "ui.q", [&asks](cvc::app &a, const ca::SceneSourceAsk &ask) {
+    asks.push_back(ask);
+    ca::SceneSourceDecoded d;
+    if (ask.as == "volume") {
+      d.volume = std::make_shared<const cvc::volume>(a, cvc::dimension(4, 5, 6), cvc::Float);
+    } else {
+      auto quad = std::make_shared<cvc::geometry>();
+      for (const auto &pt : {std::array<double, 3>{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}})
+        quad->points().push_back({pt[0], pt[1], pt[2]});
+      quad->tris().push_back({0, 1, 2});
+      quad->tris().push_back({0, 2, 3});
+      d.mesh = quad;
+    }
+    return d;
+  });
+  SceneGraph sg(app, "labsrc");
+  SceneRenderer view(sg, 64, 64, /*offscreen=*/true, "main");
+  Scene scene;
+  SceneNode lab;
+  lab.id = "lab";
+  lab.type = "mesh_lab";
+  lab.source_file = mesh;
+  lab.process = "ui.q";
+  scene.nodes.push_back(lab);
+  SceneNode mol = lab;
+  mol.id = "mol";
+  mol.source_file = pdb;
+  scene.nodes.push_back(mol);
+  SceneNode fe;
+  fe.id = "fe";
+  fe.type = "fe_lab";
+  fe.source_file = vol;
+  fe.process = "ui.q";
+  scene.nodes.push_back(fe);
+  std::vector<std::string> warnings;
+  cvc::gl::ariadne::realize_scene(sg, scene, "labsrc", &warnings);
+  for (const std::string &w : warnings)
+    printf("     warning: %s\n", w.c_str());
+
+  for (const char *id : {"lab", "mol"}) {
+    auto ln = std::dynamic_pointer_cast<cvc::gl::GeometryNode>(sg.getGraphics(id));
+    chk(ln && ln->getGeometry() && ln->getGeometry()->const_points().size() == 4,
+        std::string("a routed mesh_lab '") + id + "' draws what its process sent");
+  }
+  chk(sg.getGraphics("fe") != nullptr, "a routed fe_lab frames the volume its process sent");
+  const auto mol_ask = std::find_if(asks.begin(), asks.end(), [](const ca::SceneSourceAsk &a) {
+    return a.as == "molecule_surface";
+  });
+  chk(mol_ask != asks.end() &&
+          mol_ask->params == ca::molecule_surface_params_json(ca::MoleculeSurfaceParams{}),
+      "a molecule's surface is asked for with its params (TexMol's defaults here)");
+  std::vector<std::string> seen;
+  for (const ca::SceneSourceAsk &a : asks)
+    seen.push_back(a.node + " " + a.key + " " + a.as + " " + a.name + " " +
+                   (a.bytes ? *a.bytes : std::string("(none)")));
+  const auto named = [](const std::string &path, const std::string &as) {
+    return std::filesystem::path(path).filename().string() + " not " + as +
+           ", for the route to parse";
+  };
+  const std::vector<std::string> want{"lab source mesh " + named(mesh, "ari_lab.off"),
+                                      "mol source molecule_surface " + named(pdb, "ari_lab.pdb"),
+                                      "fe source volume " + named(vol, "ari_lab.rawiv")};
+  for (const std::string &x : seen)
+    printf("     asked: %s\n", x.c_str());
+  chk(seen == want, "each lab's file went to its process as the bytes fetched here, by node");
+  chk(std::none_of(warnings.begin(), warnings.end(),
+                   [](const std::string &w) { return w.find("ari_lab") != std::string::npos; }),
+      "nothing of them was read here (no reader here said a word about them)");
+  ca::set_scene_source_route(app, "ui.q", {});
+}
+#endif
+
 int main() {
   cvc::app app;
   app.properties("system.log_verbosity", "0");
@@ -4497,8 +4584,10 @@ int main() {
   }
   if (cvc::gl::ariadne::has_scene_node_type(app, "fe_lab"))
     test_lab_sources(app);
-  if (cvc::gl::ariadne::has_scene_node_type(app, "mesh_lab"))
+  if (cvc::gl::ariadne::has_scene_node_type(app, "mesh_lab")) {
     test_lab_sandboxed_source(app);
+    test_lab_sources_from_a_process(app);
+  }
 #endif
 
   printf("\n%s (%d failure%s)\n", fails ? "FAILED" : "PASSED", fails, fails == 1 ? "" : "s");

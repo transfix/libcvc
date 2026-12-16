@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <boost/any.hpp>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/sandbox_buffers.h>
@@ -63,6 +64,8 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -1212,4 +1215,141 @@ TEST(AriSceneCaps, AScenesNodesPastTheirCapsAreNotBuilt) {
   ca::refuse_scene_past_caps(bodies, &w);
   EXPECT_EQ(bodies.nodes.size(), 1026u);
   EXPECT_TRUE(w.empty());
+}
+
+// ── SH17d-6c: a molecule's surface, made in its process ──
+
+namespace {
+
+// A small molecule as PDB ATOM records: three carbons, an oxygen and a hydrogen.
+std::string small_pdb() {
+  struct A {
+    const char *name, *element;
+    double x, y, z;
+  };
+  const A atoms[] = {{"C1", "C", 0.0, 0.0, 0.0},
+                     {"C2", "C", 1.5, 0.0, 0.0},
+                     {"C3", "C", 2.2, 1.3, 0.0},
+                     {"O1", "O", 3.4, 1.3, 0.4},
+                     {"H1", "H", -0.6, -0.9, 0.0}};
+  std::string out;
+  int serial = 0;
+  for (const A &a : atoms) {
+    char line[96];
+    std::snprintf(line, sizeof line,
+                  "ATOM  %5d %-4s LIG A   1    %8.3f%8.3f%8.3f  1.00  0.00          %2s\n",
+                  ++serial, a.name, a.x, a.y, a.z, a.element);
+    out += line;
+  }
+  return out + "END\n";
+}
+
+} // namespace
+
+// A molecule surface's params cross as JSON and come back as they were; a key not given keeps its
+// default; what is not such an object, or a resolution that is not positive, is refused.
+TEST(AriMoleculeSurface, ItsParamsCrossAsJson) {
+  ca::MoleculeSurfaceParams p;
+  p.blobbiness = -1.25;
+  p.resolution = 0.75;
+  p.isovalue = 0.5;
+  p.hydrogens = true;
+  const ca::MoleculeSurfaceParams q =
+      ca::molecule_surface_params_from_json(ca::molecule_surface_params_json(p));
+  EXPECT_EQ(q.blobbiness, p.blobbiness);
+  EXPECT_EQ(q.resolution, p.resolution);
+  EXPECT_EQ(q.isovalue, p.isovalue);
+  EXPECT_TRUE(q.hydrogens);
+  const ca::MoleculeSurfaceParams d = ca::molecule_surface_params_from_json("");
+  EXPECT_EQ(d.blobbiness, -2.3442);
+  EXPECT_EQ(d.resolution, 1.0);
+  EXPECT_FALSE(d.hydrogens);
+  for (const char *bad : {"not json", "{\"resolution\": 0}", "{\"resolution\": -1}",
+                          "{\"isovalue\": \"high\"}", "{\"hydrogens\": \"some\"}"})
+    EXPECT_THROW(ca::molecule_surface_params_from_json(bad), std::runtime_error) << bad;
+
+  cvc::app app;
+  try {
+    ca::molecule_surface_from_bytes(app, "m.mol2", small_pdb(), p);
+    ADD_FAILURE() << "a .mol2 was read";
+  } catch (const std::runtime_error &e) {
+    EXPECT_TRUE(contains(e.what(), "is not a molecule file a sandbox process reads")) << e.what();
+  }
+}
+
+// A decode's params, which a molecule's surface is made with, are a string of at most 4096 bytes:
+// anything else is a malformed decode. A shell before SH17d-6c sends none.
+TEST(AriMoleculeSurface, ADecodesParamsAreAStringOfAtMostTheirCap) {
+  std::vector<se::value_t> sent;
+  std::mutex mu;
+  ca::SandboxReaders readers(
+      [&](const se::value_t &m) {
+        std::lock_guard<std::mutex> l(mu);
+        sent.push_back(m);
+        return true;
+      },
+      [](const std::string &, std::vector<unsigned char> &) { return false; });
+  int job = 0;
+  const auto decode = [&](std::optional<se::value_t> params) {
+    std::vector<std::pair<std::string, se::value_t>> f = {
+        {"k", se::value_t(std::string("decode"))},
+        {"job", se::value_t(std::to_string(++job))},
+        {"id", se::value_t(std::int64_t{job})},
+        {"as", se::value_t(std::string("molecule_surface"))},
+        {"uri", se::value_t(std::string("m.pdb"))},
+        {"sandbox", se::value_t(std::string())},
+        {"files", se::make_list({})}};
+    if (params)
+      f.emplace_back("params", *params);
+    std::string why;
+    const bool ok = readers.on_control("decode", se::make_dict(std::move(f)), why);
+    return ok ? std::string() : why;
+  };
+  EXPECT_EQ(decode(se::value_t(std::int64_t{7})), "a malformed decode");
+  EXPECT_EQ(decode(se::value_t(std::string(ca::kSandboxDecodeParams + 1, ' '))),
+            "a malformed decode");
+  EXPECT_EQ(decode(se::value_t(std::string("{}"))), "");
+  EXPECT_EQ(decode(std::nullopt), "") << "none: a shell before SH17d-6c";
+}
+
+// A molecule's surface, made in its process from the file the shell fetched, is the one made here:
+// the same points and triangles, with its hydrogens or without; the reader's own words come back
+// when the surface is empty.
+TEST_F(Readers, AMoleculesSurfaceIsMadeThereAsItIsMadeHere) {
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  std::ofstream(dir / "mol.pdb", std::ios::binary) << small_pdb();
+  const ca::ResolvedFile f = ca::resolve_node_file(here, "mol.pdb", dir.generic_string());
+  ASSERT_TRUE(f.ok) << f.error;
+  ca::SceneSourceOrigin h, t;
+  h.node = t.node = "n";
+  t.process = "m";
+  ca::MoleculeSurfaceParams p;
+  p.resolution = 0.5;
+  const cvc::geometry gh = ca::read_scene_source_molecule(here, h, "source", "mol.pdb", f, p);
+  const cvc::geometry gt = ca::read_scene_source_molecule(shell, t, "source", "mol.pdb", f, p);
+  ASSERT_GT(gh.const_tris().size(), 0u);
+  EXPECT_EQ(gt.const_points(), gh.const_points());
+  EXPECT_EQ(gt.const_tris(), gh.const_tris());
+
+  p.hydrogens = true;
+  const cvc::geometry hh = ca::read_scene_source_molecule(here, h, "source", "mol.pdb", f, p);
+  const cvc::geometry ht = ca::read_scene_source_molecule(shell, t, "source", "mol.pdb", f, p);
+  EXPECT_NE(hh.const_points().size(), gh.const_points().size()) << "its hydrogen, kept";
+  EXPECT_EQ(ht.const_points(), hh.const_points());
+  EXPECT_EQ(ht.const_tris(), hh.const_tris());
+
+  p.isovalue = 1e6;
+  const auto words = [&](cvc::app &a, const ca::SceneSourceOrigin &o) {
+    try {
+      ca::read_scene_source_molecule(a, o, "source", "mol.pdb", f, p);
+      return std::string();
+    } catch (const std::exception &e) {
+      return std::string(e.what());
+    }
+  };
+  const std::string own = words(here, h);
+  EXPECT_TRUE(contains(own, "is empty: its density peaks at")) << own;
+  EXPECT_EQ(words(shell, t), own);
+  EXPECT_EQ(route->stats().decoded, 2u);
+  EXPECT_EQ(route->stats().failed, 1u);
 }

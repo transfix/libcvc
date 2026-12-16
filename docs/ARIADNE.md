@@ -8809,6 +8809,9 @@ processes.max    the most such processes at once (16); past it, a document is re
   7 generations, a `cloud_sky`'s 8 variants and 32 layers, an `entity_layer`'s 256, a `ribbon`'s
   million points, an SDF's 256 a side, and 1024 bodies a scene. A node past one, as written, is not
   built and says why; a live key past one is read at it. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6b.)
+- **mesh_lab's and fe_lab's files** (SH17d-6c). The meshes and volumes their `source.*` keys name,
+  even ones a program writes later, are parsed in its process too; a molecule file's surface is
+  made there, and only its mesh comes back. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6c.)
 - **Moving one out** (SH17f). A document from a file or the network that runs in the shell's
   process (it opened while `own` was off) moves to a process of its own while it runs: from its
   menu's *Move to its own process*, and by itself when `own` is turned on. Its programs move as

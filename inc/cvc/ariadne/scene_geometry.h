@@ -31,11 +31,16 @@ class image;
 struct model;
 class volume;
 
+namespace mol {
+struct molecule;
+}
+
 namespace ariadne {
 
 struct Scene;
 struct SceneNode;
 struct SceneHeightfield;
+struct ScopePrincipal;
 
 // A flat quad over [-size/2, size/2]^2 at z = 0 with up normals: `source: { plane: { size } }`.
 cvc::geometry make_plane_geometry(float size);
@@ -115,14 +120,18 @@ bool read_scene_node_model(cvc::app &ctx, const SceneNode &node, cvc::model &mod
 // What a node asks of its process: the file `key` names (its `source:` file, its `sdf:` mesh or its
 // `material:` texture), decoded `as` a mesh (a model merged, as read_scene_mesh_file reads it), a
 // volume or a picture.
+//
+// SH17d-6c: or "molecule_surface", a molecule file's surface (molecule_surface_from_bytes) as a
+// mesh, made with `params` (molecule_surface_params_json): mesh_lab's molecule source.
 struct SceneSourceAsk {
   std::string node;                         // the node's id
   std::string key;                          // "source", "sdf" or "texture"
-  std::string as;                           // "mesh", "volume" or "picture"
+  std::string as;                           // "mesh", "volume", "picture" or "molecule_surface"
   std::string uri;                          // as the node wrote it
   std::string name;                         // the file's name, which picks its reader
   std::shared_ptr<const std::string> bytes; // the file, as the shell fetched it
   std::string sandbox;                      // its document's principal; "" for a trusted one
+  std::string params;                       // molecule_surface's, as JSON; "" for the others
 };
 // What it decoded to: the one it was asked for.
 struct SceneSourceDecoded {
@@ -155,6 +164,53 @@ cvc::volume read_scene_source_volume(cvc::app &app, const SceneNode &n, const st
                                      const std::string &uri, const ResolvedFile &f);
 cvc::image read_scene_source_picture(cvc::app &app, const SceneNode &n, const std::string &key,
                                      const std::string &uri, const ResolvedFile &f);
+
+// SH17d-6c who asks for a file, where no SceneNode is at hand: mesh_lab's and fe_lab's source.*
+// keys, which their programs may rewrite after the node is built. The node's id, its scope
+// (SceneNode::process: "" reads here) and its document's principal (SceneNode::sandbox).
+struct SceneSourceOrigin {
+  std::string node;
+  std::string process;
+  std::shared_ptr<const ScopePrincipal> sandbox;
+};
+SceneSourceOrigin scene_source_origin(const SceneNode &n);
+// As read_scene_source_mesh and _volume, for an origin.
+cvc::geometry read_scene_source_mesh(cvc::app &app, const SceneSourceOrigin &o,
+                                     const std::string &key, const std::string &uri,
+                                     const ResolvedFile &f);
+cvc::volume read_scene_source_volume(cvc::app &app, const SceneSourceOrigin &o,
+                                     const std::string &key, const std::string &uri,
+                                     const ResolvedFile &f);
+
+// A molecule's surface as mesh_lab makes it: the isosurface at `isovalue` of its blur map
+// (cvc::mol::blur, TexMol's GOABlur) with this blobbiness and grid spacing, of its heavy atoms
+// unless `hydrogens`. The defaults are TexMol's: near the van der Waals surface.
+struct MoleculeSurfaceParams {
+  double blobbiness = -2.3442;
+  double resolution = 1.0;
+  double isovalue = 1.0;
+  bool hydrogens = false;
+};
+// As JSON ({"blobbiness": ..., "resolution": ..., "isovalue": ..., "hydrogens": true|false}), and
+// back: a key not given keeps its default. Throws std::runtime_error for text that is not such an
+// object, a key given that is not what it names, or a resolution that is not positive.
+std::string molecule_surface_params_json(const MoleculeSurfaceParams &p);
+MoleculeSurfaceParams molecule_surface_params_from_json(const std::string &json);
+// m's surface (its atoms as read: hydrogens are dropped as the file is read). Throws
+// std::runtime_error when it is empty (saying where the density peaks), and on a build without
+// CVC_ENABLE_MESHER.
+cvc::geometry molecule_blur_surface(cvc::app &app, const cvc::mol::molecule &m,
+                                    const MoleculeSurfaceParams &p);
+// The surface of the molecule file `name` holds (`bytes`): a .pdb, .ent, .pdb1, .cif, .mmcif, .pqr
+// or .xyzr read from memory. Any other name is refused: a sandbox process reads no other molecule.
+cvc::geometry molecule_surface_from_bytes(cvc::app &app, const std::string &name,
+                                          const std::string &bytes, const MoleculeSurfaceParams &p);
+// The surface of the molecule file `f` that origin `o`'s `key` names: read here with app's molecule
+// handlers (cvc::mol::read_molecule) when o has no process, else made in o's process
+// ("molecule_surface"). Throws as read_scene_source_mesh does.
+cvc::geometry read_scene_source_molecule(cvc::app &app, const SceneSourceOrigin &o,
+                                         const std::string &key, const std::string &uri,
+                                         const ResolvedFile &f, const MoleculeSurfaceParams &p);
 
 // A node's local transform (`transform: { position, rotation, scale }`) as a row-major 4x4:
 // T * Rz * Ry * Rx * S, so a point is scaled along the node's own axes, turned (degrees, about the
