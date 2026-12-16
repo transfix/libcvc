@@ -703,7 +703,12 @@ TEST_F(EvaluatorStateCodecTest, AnOuterAssignmentRestoredMidWayWritesTheEnclosin
   ASSERT_FALSE(state.done);
   auto &node = ctx.root()("__es_assign_outer__");
   encode_evaluator_state(node, state);
-  auto restored = decode_evaluator_state(node);
+  // The decoded global scope binds bump, whose closure captures that scope: decode in a context
+  // whose registry frees the cycle once `restored` is gone (made before it, so it outlives it).
+  cycle_registry_ptr registry = make_cycle_registry();
+  exec_context decode_ctx;
+  decode_ctx.registry = registry.get();
+  auto restored = decode_evaluator_state(node, &decode_ctx);
   bool phase_kept = false;
   for (const eval_frame &f : restored.stack)
     phase_kept = phase_kept || f.phase == eval_phase::set_outer_value;
