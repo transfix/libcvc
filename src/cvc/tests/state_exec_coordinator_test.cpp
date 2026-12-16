@@ -2808,6 +2808,97 @@ TEST(CoordinatorPool, DetachPoolFromACallbackIsRefused) {
   }
 }
 
+// R2b SF-3: a peer's view of a pool job (the status broadcast, parsed by another coordinator on the
+// bus) has the gid and limits it was submitted with, and its message count (two sends before it
+// parks), from its published row. They were defaults: gid "" and limits 0, which read as
+// unlimited. (peak_memory is copied too, but no script charges the memory tracker.)
+TEST(CoordinatorPool, PeersSeeTheJobsGidAndLimits) {
+  for (const unsigned threads : {0u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    o_world w(threads);
+    w.coord.attach_pool(w.app, 1);
+    execute_options o = w.job("limited");
+    o.gid = "g1";
+    o.max_memory = std::uint64_t{64} << 20;
+    o.max_time = 600.0;
+    o.max_messages = 7;
+    const submit_result r = w.coord.submit(
+        "(begin (msg-send \"s2co.lim.out\" \"a\") (msg-send \"s2co.lim.out\" \"b\") " +
+            o_recv("s2co.lim") + ")",
+        o);
+    ASSERT_TRUE(r.accepted) << r.error;
+    ASSERT_TRUE(w.until([&] { return w.waiting().size() == 1; }))
+        << "it never parked; " << w.seen();
+    scheduler peer_sched;
+    exec_coordinator peer;
+    peer.set_node_id("node-B");
+    peer.set_cluster_id("cluster-1");
+    peer.attach_message_bus(&w.bus);
+    peer.attach_scheduler(&peer_sched);
+    peer.start();
+    w.coord.emit_status_broadcast();
+    std::optional<process_info> seen;
+    for (const cluster_process_info &c : peer.ps_all())
+      if (c.node_id == "node-A" && c.info.pid == r.pid)
+        seen = c.info;
+    peer.stop();
+    ASSERT_TRUE(seen.has_value()) << "the peer has no row for the job";
+    EXPECT_EQ(seen->gid, "g1");
+    EXPECT_EQ(seen->max_memory, std::uint64_t{64} << 20);
+    EXPECT_EQ(seen->max_time, 600.0);
+    EXPECT_EQ(seen->max_messages, 7u);
+    EXPECT_EQ(seen->message_count, 2u);
+  }
+}
+
+// R2b SF-3: cluster_stats' total_steps on a pool is cumulative, as the sync path's get_stats is:
+// it doesn't fall when service_jobs reaps an ended job (it used to drop to the rows left), and a
+// job that ends later adds its steps to the reaped one's.
+TEST(CoordinatorPool, TotalStepsStayCumulativeAcrossReaps) {
+  for (const unsigned threads : {0u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    o_world w(threads);
+    w.coord.attach_pool(w.app, 1);
+    // Driven without service_jobs, so an ended job stays unreaped.
+    const auto drive = [&](const std::function<bool()> &done) {
+      const auto end = std::chrono::steady_clock::now() + kOCeiling;
+      while (!done()) {
+        if (std::chrono::steady_clock::now() >= end)
+          return false;
+        if (!w.pool().pump_host(0.0))
+          w.pool().wait_for_work(0.0005);
+      }
+      return true;
+    };
+    const auto row = [&](int pid) -> std::optional<process_info> {
+      for (const cluster_process_info &c : w.coord.ps_all())
+        if (c.node_id == "node-A" && c.info.pid == pid)
+          return c.info;
+      return std::nullopt;
+    };
+    const auto ended = [&](int pid) {
+      const std::optional<process_info> r = row(pid);
+      return r && r->status == process_status::terminated;
+    };
+    const auto total = [&] { return w.coord.cluster_stats().local.total_steps; };
+
+    const submit_result a = w.coord.submit(kOCount, w.job("a"));
+    ASSERT_TRUE(a.accepted) << a.error;
+    ASSERT_TRUE(drive([&] { return ended(a.pid); })) << "a never ended; " << w.seen();
+    const std::uint64_t a_steps = row(a.pid)->step_count;
+    ASSERT_GT(a_steps, 0u);
+    EXPECT_EQ(total(), a_steps);
+    ASSERT_TRUE(w.until([&] { return !w.in_directory(a.pid); })) << "a never reaped; " << w.seen();
+    EXPECT_EQ(total(), a_steps) << "total_steps changed when a was reaped";
+
+    const submit_result b = w.coord.submit(kOCount, w.job("b"));
+    ASSERT_TRUE(b.accepted) << b.error;
+    ASSERT_TRUE(drive([&] { return ended(b.pid); })) << "b never ended; " << w.seen();
+    const std::uint64_t b_steps = row(b.pid)->step_count;
+    EXPECT_EQ(total(), a_steps + b_steps);
+  }
+}
+
 // --- S2c: across groups (S2.md 4) ---
 //
 // K's case (S2c.6: AR-7), written against S2c.0's declarations (exec_coordinator::attach_pool,

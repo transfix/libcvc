@@ -339,6 +339,8 @@ private:
   bool route_control(int pid, control_cmd cmd);
   // S2-Q9: this node's jobs as their groups last published them, into `out`; false with no pool.
   bool pool_rows(std::vector<process_info> &out) const;
+  // pool_rows, and their stats into `out`, total_steps with the reaped jobs' steps (R2b SF-3).
+  bool pool_stats(std::vector<process_info> &rows, scheduler_stats &out) const;
   // Tests only (exec_coordinator.cpp): `fn` is called at the pool's interleaving points, by name.
   // Set unless one is; an empty `fn` clears it. Takes pool_mu_ exclusively.
   friend void pool_test_point_for_test(exec_coordinator &c, std::function<void(const char *)> fn);
@@ -363,6 +365,10 @@ private:
   std::unique_ptr<pool_state> pool_;
   mutable std::shared_mutex pool_mu_;
   std::atomic<bool> pool_on_{false};
+  // The steps of the jobs service_jobs reaped, and the most total_steps pool_stats gave, so a
+  // pool's total_steps is cumulative, as get_stats' is (R2b SF-3).
+  std::atomic<std::uint64_t> pool_reaped_steps_{0};
+  mutable std::atomic<std::uint64_t> pool_steps_seen_{0};
   cvc::state_cluster_shard *shard_ = nullptr;
   cvc::state_cluster_membership *membership_ = nullptr;
   cvc::state_message_bus *bus_ = nullptr;

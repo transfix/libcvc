@@ -250,11 +250,17 @@ process_info info_of(const published_process &r) {
   pi.effective_priority = r.effective_priority;
   pi.priority_floor = r.floor;
   pi.uid = r.uid;
+  pi.gid = r.gid;
   pi.scope = r.scope;
   pi.owner = r.owner;
   pi.step_count = r.steps;
   pi.elapsed_time = r.run_seconds;
   pi.current_memory = r.memory;
+  pi.peak_memory = r.peak_memory;
+  pi.max_memory = r.max_memory;
+  pi.max_time = r.max_time;
+  pi.message_count = r.message_count;
+  pi.max_messages = r.max_messages;
   pi.parent_pid = r.parent_pid;
   pi.locks_held = r.locks_held.size();
   if (!r.waits_on.empty())
@@ -563,11 +569,12 @@ bool exec_coordinator::service_jobs() {
     }
   }
 
-  // Every ended process of `s` reaped, under its token.
+  // Every ended process of `s` reaped, under its token. Its steps are counted once the reap has
+  // taken it out of the directory, which pool_stats reads after the count (R2b SF-3).
   const auto reap_finished = [&](async_scheduler &s) {
     for (const process_info &info : s.list_processes())
-      if (is_finished(info.status))
-        s.reap(info.pid);
+      if (is_finished(info.status) && s.reap(info.pid))
+        pool_reaped_steps_.fetch_add(info.step_count, std::memory_order_release);
   };
 
   // The groups whose pump failed (their processes killed with "internal error"), detached by
@@ -896,6 +903,25 @@ bool exec_coordinator::route_control(int pid, control_cmd cmd) {
   return router->post_control(pid, std::move(cmd));
 }
 
+bool exec_coordinator::pool_stats(std::vector<process_info> &rows, scheduler_stats &out) const {
+  // The reaped jobs' steps first, then the rows (R2b SF-3): service_jobs counts a job's steps once
+  // its reap has taken it out of the directory, and pool_rows lists only what the directory
+  // places, so a job reaped meanwhile is counted in neither, never in both. The high-water mark
+  // keeps that dip (and a failed own group's lost rows) from showing: total_steps never falls, as
+  // get_stats' never does.
+  const std::uint64_t reaped = pool_reaped_steps_.load(std::memory_order_acquire);
+  if (!pool_rows(rows))
+    return false;
+  out = stats_of(rows);
+  const std::uint64_t total = out.total_steps + reaped;
+  std::uint64_t seen = pool_steps_seen_.load(std::memory_order_relaxed);
+  while (seen < total &&
+         !pool_steps_seen_.compare_exchange_weak(seen, total, std::memory_order_relaxed)) {
+  }
+  out.total_steps = std::max(seen, total);
+  return true;
+}
+
 bool exec_coordinator::pool_rows(std::vector<process_info> &out) const {
   std::shared_lock<std::shared_mutex> attached(pool_mu_);
   const pool_state *const ps = pool_.get();
@@ -1173,9 +1199,8 @@ void exec_coordinator::emit_heartbeat() {
     s = sched_->get_stats();
   } else {
     std::vector<process_info> rows; // S2c.5: on a pool, the jobs' published rows (S2-Q9)
-    if (!pool_rows(rows))
+    if (!pool_stats(rows, s))
       return;
-    s = stats_of(rows);
   }
 
   std::ostringstream os;
@@ -1240,9 +1265,8 @@ void exec_coordinator::emit_status_broadcast() {
     procs = sched_->list_processes();
     s = sched_->get_stats();
   } else {
-    if (!pool_rows(procs)) // S2c.5: on a pool, the jobs' published rows (S2-Q9)
+    if (!pool_stats(procs, s)) // S2c.5: on a pool, the jobs' published rows (S2-Q9)
       return;
-    s = stats_of(procs);
   }
   std::ostringstream os;
   os << '{';
@@ -1807,8 +1831,7 @@ cluster_exec_stats exec_coordinator::cluster_stats() const {
     result.total_running += result.local.running;
   } else {
     std::vector<process_info> rows; // S2c.5: on a pool, from the published rows, as ps_all
-    if (pool_rows(rows)) {
-      result.local = stats_of(rows);
+    if (pool_stats(rows, result.local)) {
       result.total_processes += result.local.total_processes;
       result.total_running += result.local.running;
     }

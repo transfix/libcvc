@@ -431,6 +431,13 @@ published_process async_scheduler::make_row(const process &p, clock::time_point 
   r.steps = p.step_count();
   r.run_seconds = p.elapsed_time(now);
   r.memory = mem_tracker_.current_bytes(p.pid);
+  // As make_info reads them (S2c: the coordinator's peers get them, R2b SF-3).
+  r.gid = p.gid;
+  r.peak_memory = mem_tracker_.peak_bytes(p.pid);
+  r.max_memory = p.max_memory;
+  r.max_time = p.max_time;
+  r.message_count = p.message_count;
+  r.max_messages = p.max_messages;
   return r;
 }
 
