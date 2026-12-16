@@ -5833,3 +5833,218 @@ TEST(PoolMove, AMoveWhosePidLeftAFailedSourceGoesOnWaiting) {
   EXPECT_EQ(pool.take_failed().size(), 1u);
   pool.detach(*gs[1]);
 }
+
+// --- S2c (P) ---
+//
+// S2c.3 (td 4.4, S2-Q13; D0): with pool_options::priority_weights, a group under a priority policy
+// advances its virtual time by a pump's seconds * 1024 / weight_of(its best_runnable), round-robin
+// groups by the seconds, and pump_all's LPT ties go to the better best_runnable. The pump counts
+// are counts (no time is asserted): the share's ratio is prio.groups_weighted's gate, not these.
+
+namespace {
+
+// Two busy groups attached to a pool of one worker, the app's policy `policy`, their processes at
+// priorities 0 and 10: each group's pumps among `window` pumps once both have run a while.
+struct p_shares {
+  unsigned threads = 0; // the pool's workers: 0 skips the case
+  std::size_t best0 = 0, best10 = 0;
+};
+
+p_shares p_share(bool weights, const char *policy, std::size_t window = 200) {
+  p_shares out;
+  cvc::pool_options po;
+  po.threads = 1;
+  po.priority_weights = weights; // the default pump budget: 2 ms, so a preempted pump skews little
+  cvc::exec_pool pool(po);
+  out.threads = pool.threads();
+  if (out.threads == 0)
+    return out;
+  cvc::app app;
+  share_locks(app);
+  app.root()("state_exec.policy").value(std::string(policy));
+  pump_order order;
+  exec_group g0(logged_opts(app, "p0", order)), g10(logged_opts(app, "p10", order));
+  execute_options e0, e10;
+  e0.priority = 0;
+  e10.priority = 10;
+  g0.execute(std::string("(while #t nil)"), e0);
+  g10.execute(std::string("(while #t nil)"), e10);
+  pool.attach(g10);
+  pool.attach(g0);
+  const bool warm = settles([&] { return order.size() >= 20; }, 60.0);
+  std::size_t from = 0;
+  {
+    std::lock_guard<std::mutex> lock(order.m);
+    from = order.names.size();
+  }
+  const bool done = warm && settles([&] { return order.size() >= from + window; }, 60.0);
+  pool.detach(g0);
+  pool.detach(g10);
+  EXPECT_TRUE(done) << "the pool stopped pumping";
+  if (!done)
+    return out;
+  std::lock_guard<std::mutex> lock(order.m);
+  for (std::size_t i = from; i < from + window; ++i)
+    ++(order.names[i] == "p0" ? out.best0 : out.best10);
+  std::cout << policy << (weights ? ", weights on" : ", weights off") << ": priority 0 group "
+            << out.best0 << " pumps, priority 10 group " << out.best10 << " of " << window << "\n";
+  return out;
+}
+
+} // namespace
+
+// With the weights on, under each priority policy, of two busy groups at best priorities 0 and 10
+// on one worker the 0 group gets many times the 10 group's pumps (the CFS ratio is about 9.3), and
+// the 10 group still gets some (none starves).
+TEST(ExecPoolS2c, P01_WeightsGiveTheBetterGroupTheLargerShare) {
+  for (const char *policy : {"priority", "priority_rr"}) {
+    const p_shares s = p_share(true, policy);
+    if (s.threads == 0)
+      GTEST_SKIP() << "no worker on this machine";
+    EXPECT_GE(s.best0, 3 * s.best10) << policy;
+    EXPECT_GT(s.best10, 0u) << policy << ": the priority 10 group starved";
+  }
+}
+
+// With the weights off (the default), the same two groups each get a fair part of the pumps.
+TEST(ExecPoolS2c, P02_WithoutTheWeightsNeitherGroupStarves) {
+  const p_shares s = p_share(false, "priority");
+  if (s.threads == 0)
+    GTEST_SKIP() << "no worker on this machine";
+  EXPECT_GE(s.best0, 20u);
+  EXPECT_GE(s.best10, 20u);
+}
+
+// Round-robin groups weigh 1024 whatever their processes' priorities: with the weights on, neither
+// group gets the weighted share.
+TEST(ExecPoolS2c, P03_RoundRobinGroupsAreNotWeighted) {
+  const p_shares s = p_share(true, "round_robin");
+  if (s.threads == 0)
+    GTEST_SKIP() << "no worker on this machine";
+  EXPECT_GE(s.best0, 20u);
+  EXPECT_GE(s.best10, 20u);
+  EXPECT_LT(s.best0, 3 * s.best10);
+  EXPECT_LT(s.best10, 3 * s.best0);
+}
+
+// pump_all's LPT order (D0): groups equal on skipped_since and last_pump_seconds (all set to 1 ms,
+// over inline_below, so a helper is woken) go by the best_runnable each last published, the
+// better (lower) first and a group with none runnable last, only with the weights on; off, by
+// creation order. The caller is held in a host group's pump (hold_caller) until the last of them
+// is pumped, so the one worker takes the whole list, in its order.
+TEST(ExecPoolS2c, P04_PumpAllTiesGoToTheBetterBestRunnable) {
+  for (const bool weights : {false, true}) {
+    cvc::pool_options po;
+    po.threads = 1;
+    po.priority_weights = weights;
+    cvc::exec_pool pool(po);
+    if (pool.threads() == 0)
+      GTEST_SKIP() << "no worker on this machine";
+    cvc::app app;
+    share_locks(app);
+    app.root()("state_exec.policy").value(std::string("priority"));
+    pump_order order;
+    std::unique_ptr<hold_caller> hold;
+    const auto opts = [&](const std::string &name) {
+      exec_group::options o = opts_for(app, name);
+      o.pump_hook_for_test = [&](exec_group &g) {
+        order.add(g);
+        if (hold && order.size() == 4)
+          hold->go = true;
+      };
+      return o;
+    };
+    exec_group gn(opts("none")), g10(opts("p10")), g0(opts("p0")), g5(opts("p5"));
+    for (const auto &[g, prio] : {std::pair{&g10, 10}, std::pair{&g0, 0}, std::pair{&g5, 5}}) {
+      execute_options eo;
+      eo.priority = prio;
+      g->execute(std::string("(while #t nil)"), eo);
+    }
+    // Each publishes its best_runnable at a run loop of no steps, outside the pool.
+    for (exec_group *g : {&gn, &g10, &g0, &g5}) {
+      g->pump(pump_budget{0, kInf});
+      pool.set_last_pump_for_test(*g, 1e-3);
+    }
+    ASSERT_EQ(g10.sched().published().best_runnable.value_or(-100), 10);
+    ASSERT_FALSE(gn.sched().published().best_runnable.has_value());
+    {
+      std::lock_guard<std::mutex> lock(order.m);
+      order.names.clear();
+      order.threads.clear();
+    }
+    hold = std::make_unique<hold_caller>(app);
+    std::vector<exec_group *> groups{hold->g.get(), &gn, &g10, &g0, &g5};
+    pool.pump_all(groups, pump_budget{10, kInf}, far_deadline());
+    const std::vector<std::string> want = weights
+                                              ? std::vector<std::string>{"p0", "p5", "p10", "none"}
+                                              : std::vector<std::string>{"none", "p10", "p0", "p5"};
+    std::lock_guard<std::mutex> lock(order.m);
+    EXPECT_EQ(order.names, want) << (weights ? "weights on" : "weights off");
+    for (const std::thread::id &t : order.threads)
+      EXPECT_NE(t, std::this_thread::get_id()) << "the held caller pumped one of the list";
+    EXPECT_EQ(pool.stats().helper_wakes, 1u);
+  }
+}
+
+// Deterministic mode with the weights on repeats: two runs of three groups at priorities 10, 0 and
+// 5 pump them in the same order, the creation-order rotation, attached (continuous) and through
+// pump_all (whose order at threads 0 and in deterministic mode is creation order).
+TEST(ExecPoolS2c, P05_DeterministicRunsRepeatWithTheWeightsOn) {
+  for (const bool continuous : {true, false}) {
+    const auto run = [continuous] {
+      cvc::pool_options po;
+      po.threads = 2;
+      po.deterministic = true;
+      po.priority_weights = true;
+      po.pump_steps = 100;
+      cvc::exec_pool pool(po);
+      cvc::app app;
+      share_locks(app);
+      app.root()("state_exec.policy").value(std::string("priority"));
+      pump_order order;
+      exec_group g1(logged_opts(app, "g1", order)), g2(logged_opts(app, "g2", order)),
+          g3(logged_opts(app, "g3", order));
+      const std::string loop = "(begin (set i 0) (while (< i 300) (set i (+ i 1))) i)";
+      std::vector<std::pair<exec_group *, int>> pids;
+      for (const auto &[g, prio] : {std::pair{&g1, 10}, std::pair{&g2, 0}, std::pair{&g3, 5}}) {
+        execute_options eo;
+        eo.priority = prio;
+        pids.emplace_back(g, g->execute(loop, eo));
+      }
+      bool done = false;
+      if (continuous) {
+        pool.attach(g3);
+        pool.attach(g1);
+        pool.attach(g2);
+        done = drive(pool, [&] {
+          for (const auto &[g, pid] : pids)
+            if (!finished_held(pool, *g, pid))
+              return false;
+          return true;
+        });
+        pool.detach(g1);
+        pool.detach(g2);
+        pool.detach(g3);
+      } else {
+        std::vector<exec_group *> groups{&g3, &g1, &g2};
+        for (int r = 0; r < 1000 && !done; ++r) {
+          pool.pump_all(groups, pump_budget{100, kInf}, far_deadline());
+          done = std::all_of(pids.begin(), pids.end(),
+                             [](const auto &gp) { return finished(*gp.first, gp.second); });
+        }
+      }
+      EXPECT_TRUE(done);
+      for (const auto &[g, pid] : pids)
+        EXPECT_EQ(result_of(*g, pid), "300");
+      std::lock_guard<std::mutex> lock(order.m);
+      return order.names;
+    };
+    const std::vector<std::string> first = run(), second = run();
+    EXPECT_EQ(first, second) << (continuous ? "continuous" : "pump_all");
+    ASSERT_GE(first.size(), 6u);
+    const std::vector<std::string> names{"g1", "g2", "g3"};
+    for (std::size_t i = 0; i < first.size(); ++i)
+      EXPECT_EQ(first[i], names[i % 3])
+          << (continuous ? "continuous" : "pump_all") << ", pump " << i;
+  }
+}

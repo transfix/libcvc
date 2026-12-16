@@ -3827,3 +3827,45 @@ TEST(AppCounters, DataTypesAreConstants) {
   EXPECT_EQ(cvc::dataTypeName(cvc::Double), "double");
   EXPECT_STREQ(cvc::data_type_strings[cvc::Int64], "int64");
 }
+
+// --- S2c (P) ---
+
+#include <cvc/core/exec_pool.h>
+
+namespace {
+
+// The options app::exec_pool() builds its pool with from the tree's `key` set to `value`, and
+// what the build logged.
+cvc::pool_options s2cp_options(const char *key, const char *value, std::string *logged = nullptr) {
+  app a;
+  const std::string log_key("s2cp_log");
+  a.data(log_key, std::string());
+  a.properties("system.log_output", log_key);
+  if (key)
+    cvc::state::instance(a)(key).value(value);
+  const cvc::pool_options o = a.exec_pool().options();
+  if (logged)
+    *logged = a.data<std::string>(log_key);
+  return o;
+}
+
+} // namespace
+
+// S2c.3 (td 4.13): app::exec_pool() reads state_exec.groups.priority_weights into the pool's
+// options: true, 1, on or yes; false, 0, off or no (as state_exec.deterministic); unset, off. An
+// unknown value is logged and off used.
+TEST(AppExecPool, S2cP_TheTreeSetsTheWeights) {
+  EXPECT_FALSE(s2cp_options(nullptr, nullptr).priority_weights);
+  for (const char *v : {"true", "1", "on", "yes"})
+    EXPECT_TRUE(s2cp_options("state_exec.groups.priority_weights", v).priority_weights) << v;
+  for (const char *v : {"false", "0", "off", "no"})
+    EXPECT_FALSE(s2cp_options("state_exec.groups.priority_weights", v).priority_weights) << v;
+  std::string logged;
+  EXPECT_FALSE(
+      s2cp_options("state_exec.groups.priority_weights", "sometimes", &logged).priority_weights);
+#ifndef USING_LOG4CPLUS_DEFAULT
+  EXPECT_NE(logged.find("state_exec.groups.priority_weights: unknown value 'sometimes'"),
+            std::string::npos)
+      << logged;
+#endif
+}

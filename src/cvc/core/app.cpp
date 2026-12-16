@@ -1462,8 +1462,8 @@ new_app_lock_manager(cvc::app &app, bool pool_threads, std::string &note) {
 }
 
 // The pool's options from the tree (td 4.13): state_exec.threads (CVC_EXEC_THREADS first; a whole
-// number or auto), state_exec.cpu_set (performance or all) and state_exec.deterministic. An
-// unknown value is noted and the default used.
+// number or auto), state_exec.cpu_set (performance or all), state_exec.deterministic and
+// state_exec.groups.priority_weights (S2c.3). An unknown value is noted and the default used.
 cvc::pool_options pool_options_from_state(cvc::state &root,
                                           std::vector<std::pair<unsigned, std::string>> &notes) {
   namespace se = cvc::state_exec;
@@ -1493,6 +1493,14 @@ cvc::pool_options pool_options_from_state(cvc::state &root,
     o.deterministic = true;
   else if (!det.empty() && det != "false" && det != "0" && det != "off" && det != "no")
     notes.emplace_back(1, "state_exec.deterministic: unknown value '" + det +
+                              "' (true or false); using false");
+  const std::string weights =
+      se::detail::setting_value(root, "state_exec.groups.priority_weights").value_or("");
+  if (weights == "true" || weights == "1" || weights == "on" || weights == "yes")
+    o.priority_weights = true;
+  else if (!weights.empty() && weights != "false" && weights != "0" && weights != "off" &&
+           weights != "no")
+    notes.emplace_back(1, "state_exec.groups.priority_weights: unknown value '" + weights +
                               "' (true or false); using false");
   return o;
 }
