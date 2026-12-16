@@ -3031,6 +3031,19 @@ bool drain_group0(cvc::app &app, std::exception_ptr &err) {
     return false;
   }
   drain_all(s, err);
+  // What the drain applied is published (R2b U-1): the kills, and the sends and takes that changed
+  // group 0's pending FIFOs, were applied outside a run loop, whose end publishes the rows and
+  // MS-11's counts (async_scheduler::publish_info), and a group 0 they leave with no process and
+  // nothing queued is pumped by nothing (exec_pump_frame and Ariadne's drain skip it). So a run of
+  // no steps, under the token held here, publishes them now. A group of the pool needs none: one
+  // attached here is queued again by with_group's release, and its host pumps it; a fork-join
+  // one is pumped at every pump_all that lists it.
+  try {
+    s.sync_run_steps(0);
+  } catch (...) {
+    if (!err)
+      err = std::current_exception();
+  }
   return true;
 }
 
