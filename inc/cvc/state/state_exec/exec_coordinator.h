@@ -331,6 +331,9 @@ private:
   bool route_control(int pid, control_cmd cmd);
   // S2-Q9: this node's jobs as their groups last published them, into `out`; false with no pool.
   bool pool_rows(std::vector<process_info> &out) const;
+  // Tests only (exec_coordinator.cpp): `fn` is called at the pool's interleaving points, by name.
+  // Set unless one is; an empty `fn` clears it. Takes pool_mu_ exclusively.
+  friend void pool_test_point_for_test(exec_coordinator &c, std::function<void(const char *)> fn);
 
   // Message sending
   void send_message(const std::string &path, const std::string &content_type,

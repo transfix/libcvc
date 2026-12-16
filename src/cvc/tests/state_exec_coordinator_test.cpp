@@ -2555,6 +2555,29 @@ TEST(CoordinatorPool, ExpressionsAreRefusedAndOwnGroupSubmissionsForward) {
 // The review fixes for the coordinator on the pool (reviews R2a and R2b), each test naming its
 // finding. Counts and outcomes only; each wait is a hang guard.
 
+#include <condition_variable>
+#include <cstring>
+
+// pool_test_point_for_test (a friend of the coordinator's, exec_coordinator.cpp) places an
+// interleaving at a named point, and its exclusive hold of pool_mu_ probes for a shared one.
+namespace {
+
+// Wait for `flag` under `m`: whether it was set within a 30 s hang guard.
+bool f1_wait(std::mutex &m, std::condition_variable &cv, const bool &flag) {
+  std::unique_lock<std::mutex> lock(m);
+  return cv.wait_for(lock, std::chrono::seconds(30), [&] { return flag; });
+}
+
+void f1_set(std::mutex &m, std::condition_variable &cv, bool &flag) {
+  {
+    std::lock_guard<std::mutex> lock(m);
+    flag = true;
+  }
+  cv.notify_all();
+}
+
+} // namespace
+
 // R2a SF-1 and note 2: an own job's on_complete that submits an own-group job runs on the
 // attaching thread in pool work (inline in service_jobs' pump at threads 0, a host entry at threads
 // 2), so its submission is queued ({-1, accepted, node-A}) and starts at a later service_jobs.
@@ -2627,6 +2650,52 @@ TEST(CoordinatorPool, CallbackOwnGroupSubmissionsAreQueued) {
         EXPECT_EQ(status, process_status::terminated) << "pid " << pid;
     }
     EXPECT_EQ(w.coord.stats().submissions_accepted, kChain + kOther);
+  }
+}
+
+// R2a SF-2: max_processes counts a job that start_own is starting once, whether its group's handle
+// is listed yet or not. The test point places it: the attaching thread's own-group job has
+// executed, its group not listed ("own_started"); another thread's check takes its snapshot
+// ("admission") and waits; the attaching thread lists the group; the check goes on. With
+// max_processes 1 the second job is refused. Read under two holds of mu, the job was counted 0
+// times and a second admitted.
+TEST(CoordinatorPool, MaxProcessesCountsAJobBeingStartedOnce) {
+  for (const unsigned threads : {0u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    std::mutex m;
+    std::condition_variable cv;
+    bool admitting = false;
+    bool listed = false;
+    bool saw_admitting = false;
+    submit_result there;
+    std::thread checker;
+    o_world w(threads);
+    resource_policy policy;
+    policy.max_processes = 1;
+    w.coord.set_resource_policy(policy);
+    w.coord.attach_pool(w.app, 1);
+    const std::thread::id attaching = std::this_thread::get_id();
+    pool_test_point_for_test(w.coord, [&](const char *point) {
+      const bool here = std::this_thread::get_id() == attaching;
+      if (here && std::strcmp(point, "own_started") == 0) {
+        checker = std::thread([&] { there = w.coord.submit(o_recv("s2co.sf2"), w.job("there")); });
+        saw_admitting = f1_wait(m, cv, admitting);
+      } else if (!here && std::strcmp(point, "admission") == 0) {
+        f1_set(m, cv, admitting);
+        f1_wait(m, cv, listed);
+      }
+    });
+    const submit_result own =
+        w.coord.submit(o_recv("s2co.sf2"), w.job("own"), exec_coordinator::job_group::own);
+    f1_set(m, cv, listed);
+    if (checker.joinable())
+      checker.join();
+    pool_test_point_for_test(w.coord, nullptr);
+    EXPECT_TRUE(own.accepted) << own.error;
+    EXPECT_GE(own.pid, 0);
+    EXPECT_TRUE(saw_admitting) << "the other thread's check never took its snapshot";
+    EXPECT_FALSE(there.accepted) << "the job being started was counted 0 times: a second admitted";
+    EXPECT_EQ(there.error, "max_processes limit reached");
   }
 }
 

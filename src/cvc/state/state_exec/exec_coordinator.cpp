@@ -360,15 +360,23 @@ struct exec_coordinator::pool_state {
   std::vector<group_ref> own_routes;
   std::vector<queued_job> queued;
   std::size_t starting = 0;
+  // Tests only (pool_test_point_for_test), set before another thread uses the pool: called on the
+  // thread that reaches a point, with its name: "own_started" (start_own: the job executed, its
+  // group not listed yet) and "admission" (the max_processes check: its snapshot taken).
+  std::function<void(const char *)> test_point;
 
   bool on_attaching_thread() const noexcept { return std::this_thread::get_id() == attaching; }
   // The attaching thread: whether it is inside pool work now (above).
   bool in_pool_work() const;
-  // Every group's handle: the job groups', then the own groups'.
-  std::vector<group_ref> routes() const {
+  // Every group's handle: the job groups', then the own groups'. With `pending`, the own-group
+  // jobs queued or being started, read in the same hold of mu, so a job that start_own's guard
+  // moves from `starting` to its group's handle meanwhile is counted once (R2a SF-2).
+  std::vector<group_ref> routes(std::size_t *pending = nullptr) const {
     std::vector<group_ref> out = job_routes;
     std::lock_guard<std::mutex> lock(mu);
     out.insert(out.end(), own_routes.begin(), own_routes.end());
+    if (pending)
+      *pending = queued.size() + starting;
     return out;
   }
   // The attaching thread, outside pool work: run `script` in a group of its own, made and attached
@@ -427,6 +435,8 @@ int exec_coordinator::pool_state::start_own(const std::string &script, execute_o
   const int pid = g->execute(script, opts);
   if (setup.spawned)
     setup.spawned(pid);
+  if (test_point)
+    test_point("own_started");
   own.push_back({std::move(g)});
   done.route = &own.back().group->route();
   return pid;
@@ -447,6 +457,14 @@ void exec_coordinator::pool_state::drop_own(exec_group *g) {
   own.erase(at);                  // before the detach, which runs the group's queued callbacks
   app->exec_pool().detach(*held); // nothing when take_failed detached it
   held.reset();                   // its teardown kills and reaps what is left
+}
+
+void pool_test_point_for_test(exec_coordinator &c, std::function<void(const char *)> fn) {
+  // Under pool_mu_ held exclusively, so a test may also use the call to find a shared hold in
+  // progress. A point set is kept until cleared: a call never replaces one another thread runs.
+  std::unique_lock<std::shared_mutex> lock(c.pool_mu_);
+  if (c.pool_ && static_cast<bool>(fn) != static_cast<bool>(c.pool_->test_point))
+    c.pool_->test_point = std::move(fn);
 }
 
 exec_coordinator::exec_coordinator() = default;
@@ -678,14 +696,13 @@ submit_result exec_coordinator::submit_pool(const std::string &script, const exe
     std::lock_guard<std::mutex> admit(ps->submit_mu);
     if (policy.max_processes > 0) {
       // The live processes of every group (spawn entries posted and not yet applied included),
-      // with the own-group jobs queued or being started.
+      // with the own-group jobs queued or being started (taken with the handles, R2a SF-2).
       std::size_t live = 0;
-      for (const group_ref &r : ps->routes())
+      const std::vector<group_ref> all = ps->routes(&live);
+      if (ps->test_point)
+        ps->test_point("admission");
+      for (const group_ref &r : all)
         r.visit([&](async_scheduler &s) { live += s.live_processes(); });
-      {
-        std::lock_guard<std::mutex> lock(ps->mu);
-        live += ps->queued.size() + ps->starting;
-      }
       if (live >= static_cast<std::size_t>(policy.max_processes)) {
         std::lock_guard<std::mutex> lk(stats_mu_);
         ++stats_.submissions_received;
