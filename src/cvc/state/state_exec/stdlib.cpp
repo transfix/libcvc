@@ -1,3 +1,5 @@
+#include "number_compare.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cvc/state/state_exec/builtins.h>
@@ -144,18 +146,23 @@ int sort_by_rank(const value_t &v) {
   return 3;
 }
 
-// Two numbers (sort_by_rank 1) in the order both sorts use: two ints exactly, an int and a float
-// by value, NaN after every other number, two NaNs equal. A plain x < y would make NaN equal to
-// every number, which is no order for a merge sort to keep.
+// Two numbers (sort_by_rank 1) in the order both sorts use: by their exact values (two ints
+// exactly, an int and a float by compare_int_float: a cast would make 2^53 and 2^53 + 1 both
+// equal to 2^53.0), NaN after every other number, two NaNs equal. A plain x < y would make NaN
+// equal to every number. Neither is an order for a merge sort to keep.
 bool sort_number_less(const value_t &a, const value_t &b) {
   const auto *ai = std::get_if<int64_t>(&a.v), *bi = std::get_if<int64_t>(&b.v);
   if (ai && bi)
     return *ai < *bi;
-  const double x = ai ? static_cast<double>(*ai) : std::get<double>(a.v);
-  const double y = bi ? static_cast<double>(*bi) : std::get<double>(b.v);
-  if (std::isnan(x) || std::isnan(y))
-    return !std::isnan(x); // a number before NaN; two NaNs equal
-  return x < y;
+  const bool a_nan = !ai && std::isnan(std::get<double>(a.v));
+  const bool b_nan = !bi && std::isnan(std::get<double>(b.v));
+  if (a_nan || b_nan)
+    return !a_nan; // a number before NaN; two NaNs equal
+  if (ai)
+    return detail::compare_int_float(*ai, std::get<double>(b.v)) < 0;
+  if (bi)
+    return detail::compare_int_float(*bi, std::get<double>(a.v)) > 0;
+  return std::get<double>(a.v) < std::get<double>(b.v);
 }
 
 // The order collections.sort sorts by, a total one with sort-by's ranks: nil first, then numbers

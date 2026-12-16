@@ -3704,10 +3704,14 @@ keep the built-in.
 
 | Call | Result |
 |---|---|
-| `(< x y)`, `(> x y)`, `(<= x y)`, `(>= x y)` | a bool; `x` and `y` are numbers, an int compared with a float by value |
+| `(< x y)`, `(> x y)`, `(<= x y)`, `(>= x y)` | a bool; `x` and `y` are numbers, compared exactly |
 | `(= x y)`, `(!= x y)` | whether the two are, or are not, the same value |
 
 - Each takes exactly two arguments.
+- `<`, `>`, `<=` and `>=` compare two ints, and an int with a float, exactly, without rounding
+  the int to a float: `(< 9007199254740992 9007199254740993)` and
+  `(< 9007199254740992.0 9007199254740993)` are true. Each is false when either side is NaN.
+  Anything but a number is a TypeError.
 - `=` is true when both have the same type and value. An int and a float are never equal:
   `(= 1 1.0)` is false.
 - Strings, bytes, symbols, booleans and numbers compare by value.
@@ -4013,9 +4017,9 @@ Indices and lengths count code points.
 - `map`, `filter` and `reduce` take the list first. `f` is a closure or a native function; a
   closure runs as the program's own steps, under the read lane's rules when called there.
 - `sort` orders any list, whatever it mixes: nil first; then numbers by value, ints and floats
-  together, NaN after every other number; then strings by their bytes; then every other value
-  (a bool, a list, a dict, a function), in the order it came. These are the ranks `sort-by`
-  gives its keys.
+  together and exactly (2^53 + 1 after 2^53.0, which equals 2^53), NaN after every other number;
+  then strings by their bytes; then every other value (a bool, a list, a dict, a function), in
+  the order it came. These are the ranks `sort-by` gives its keys.
 - `sort-by`'s `key` is a string, a dict element's field, or an int, a list element's index;
   anything else is an error. Numbers compare by value, as `sort` orders them (NaN after every
   other number), and come before strings. Strings compare naturally: a run of digits against a

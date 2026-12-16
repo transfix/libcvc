@@ -156,7 +156,8 @@ form and `if` dropped forms after its else branch, silently; scripts that wrappe
 ### Built-in Functions
 
 **Arithmetic:** `+`, `-`, `*`, `/`, `%`
-**Comparison:** `<`, `>`, `<=`, `>=`, `=`, `!=`
+**Comparison:** `<`, `>`, `<=`, `>=`, `=`, `!=` (`<` and the rest by exact value, an int against a
+float too, and false with NaN)
 **Logic:** `not`, `and`, `or`
 **String:** `str` (convert to string), `str-concat`, `url-encode`, `url-decode`
 **JSON:** `json-parse`, `json-encode` ([below](#json))
@@ -3979,15 +3980,16 @@ builtin, a stdlib function, a host function (pycvc's `register_fn`) or a DSL fun
 running program, can pass only a native function.
 
 `(collections.sort list)` orders any list, whatever it mixes, in one total order with
-`collections.sort-by`'s ranks: nil first; then numbers by value, ints and floats together (two
-ints exactly), NaN after every other number; then strings by their bytes; then every other value
+`collections.sort-by`'s ranks: nil first; then numbers by value, ints and floats together and
+exactly (two ints, and an int against a float: 2^53 + 1 comes after 2^53.0, which equals 2^53),
+NaN after every other number; then strings by their bytes; then every other value
 (a bool, a list, a dict, a function), in the order it came. It is stable: equal elements keep
 their order.
 
 `(collections.sort-by list key [desc])` sorts a list of rows by a key: a string key is a dict
 element's field, an integer key a list element's index. It is stable both ways: elements with
 equal keys keep their order, ascending and, with `desc` truthy, descending. Numbers compare by
-value, as `collections.sort` orders them (two ints exactly, NaN after every other number), and
+value, as `collections.sort` orders them (exactly, NaN after every other number), and
 come before strings. Strings compare naturally: a run of digits compares with a run of digits as
 the number it is, so `"1.9"` comes before `"1.10"` and `"build2"` before `"build10"`; anything
 else compares by bytes (and two strings that differ only in leading zeros, by bytes). A missing
