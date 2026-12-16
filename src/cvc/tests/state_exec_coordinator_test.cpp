@@ -2730,6 +2730,43 @@ TEST(CoordinatorPool, StartOwnRunsOutsidePoolMu) {
   EXPECT_TRUE(probed_inside) << "start_own ran under pool_mu_: an exclusive hold waited for it";
 }
 
+// R2a N-2: a routed control is posted once pool_mu_ is released, so a moved-away pid's forwarder
+// (a host callback, MC.8) that calls in again takes no second shared hold. While the forwarder
+// runs, another thread's exclusive hold (pool_test_point_for_test) is not kept waiting; under the
+// shared hold it waited until admin_kill returned.
+TEST(CoordinatorPool, ARoutedControlIsPostedOutsidePoolMu) {
+  std::mutex m;
+  std::condition_variable cv;
+  bool probed = false;
+  bool probed_inside = false;
+  int forwarded = 0;
+  std::thread prober;
+  o_world w(0);
+  w.coord.attach_pool(w.app, 1);
+  const submit_result r = w.coord.submit(o_recv("s2co.n2"), w.job("moved"));
+  ASSERT_TRUE(r.accepted) << r.error;
+  ASSERT_TRUE(w.until([&] { return w.waiting().size() == 1; })) << "it never parked; " << w.seen();
+  exec_router &router = w.app.exec_router();
+  ASSERT_TRUE(router.directory().move_away(r.pid, "elsewhere", 7));
+  router.set_moved_away_forwarder([&](const directory_entry &, const control_cmd &) {
+    ++forwarded;
+    prober = std::thread([&] {
+      pool_test_point_for_test(w.coord, nullptr);
+      f1_set(m, cv, probed);
+    });
+    probed_inside = f1_wait(m, cv, probed);
+    return true;
+  });
+  EXPECT_TRUE(w.coord.admin_kill(r.pid));
+  if (prober.joinable())
+    prober.join();
+  router.set_moved_away_forwarder(nullptr);
+  EXPECT_EQ(forwarded, 1);
+  EXPECT_TRUE(probed_inside) << "the post ran under pool_mu_: an exclusive hold waited for it";
+  w.coord.detach_pool();
+  router.directory().forget_moved_away(r.pid);
+}
+
 // R2a N-7 and U-1: detach_pool from a job's callback (pool work: inline in service_jobs' pump at
 // threads 0, a host entry at threads 2) is refused with std::logic_error before anything is torn
 // down; the pool stays attached and runs the next job, and detach_pool outside pool work leaves

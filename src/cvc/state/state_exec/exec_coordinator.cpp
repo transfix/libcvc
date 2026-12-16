@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -318,12 +319,13 @@ std::string what_of(std::exception_ptr e) {
 // thread submits (spawn_set::spawn places from any thread; an own-group job off the attaching
 // thread is queued for service_jobs), controls (exec_router::post_control) and reads (the groups'
 // published rows through their handles, group_ref::visit), holding pool_mu_ shared throughout,
-// except for start_own on the attaching thread, made once it is released, since it may run a
-// host callback that calls in again (R2a N-1). Lock order: pool_mu_, then submit_mu (the
-// max_processes check and the post it admits, so concurrent submissions don't pass one check
-// together), then mu (a leaf), then the pool's own (a group_ref's lock, a spawn set's, an ingress
-// mutex, its notifier's, the pool's). Nothing the coordinator posts carries a done or hook of its
-// own, so no post calls back into it; and it sends no message while it holds any of these.
+// except for two calls made once it is released, since each may run a host callback that calls in
+// again: start_own on the attaching thread (R2a N-1) and a control's post (counted in `routing`,
+// which detach_pool waits for; R2a N-2). Lock order: pool_mu_, then submit_mu (the max_processes
+// check and the post it admits, so concurrent submissions don't pass one check together), then mu
+// (a leaf), then the pool's own (a group_ref's lock, a spawn set's, an ingress mutex, its
+// notifier's, the pool's). Nothing the coordinator posts carries a done or hook of its own, so no
+// post calls back into it; and it sends no message while it holds any of these.
 //
 // Pool work (R2a SF-1, N-7): service_jobs, a pool callback (a deferred on_complete or a host body,
 // which pump_host, wait_for_work, with_group and detach run) and a pump of one of the coordinator's
@@ -354,8 +356,9 @@ struct exec_coordinator::pool_state {
   bool servicing = false;
   std::mutex submit_mu;
   // Under mu: the own groups' handles (for any thread's reads), the own-group submissions queued
-  // for service_jobs, and those being started now (counted by max_processes until their group's
-  // handle is listed).
+  // for service_jobs, those being started now (counted by max_processes until their group's
+  // handle is listed), and the controls being posted outside pool_mu_ (`routed` notified when the
+  // last ends).
   struct queued_job {
     std::string script;
     execute_options opts;
@@ -364,6 +367,8 @@ struct exec_coordinator::pool_state {
   std::vector<group_ref> own_routes;
   std::vector<queued_job> queued;
   std::size_t starting = 0;
+  std::size_t routing = 0;
+  std::condition_variable routed;
   // Tests only (pool_test_point_for_test), set before another thread uses the pool: called on the
   // thread that reaches a point, with its name: "own_started" (start_own: the job executed, its
   // group not listed yet) and "admission" (the max_processes check: its snapshot taken).
@@ -678,6 +683,12 @@ void exec_coordinator::detach_pool() {
     ps = std::move(pool_);
     pool_on_.store(false, std::memory_order_release);
   }
+  {
+    // And for the controls posted after their pool_mu_ was released (route_control), so no thread
+    // uses the app for this coordinator once this returns.
+    std::unique_lock<std::mutex> lock(ps->mu);
+    ps->routed.wait(lock, [&] { return ps->routing == 0; });
+  }
   // No thread reaches the groups now. The set first closed (a job's spawn-isolated raises), its
   // groups no longer driven; then the own groups, last made first; then the set's groups (the
   // spawn set's teardown). Each group's teardown kills and reaps its processes, so no job is
@@ -795,15 +806,33 @@ bool exec_coordinator::route_control(int pid, control_cmd cmd) {
     return sched_->post_control(pid, std::move(cmd));
   // On a pool: the app's directory finds the job's group, a moved job's included, and the router
   // posts it there. Only this node's jobs: the directory spans the whole app.
-  std::shared_lock<std::shared_mutex> attached(pool_mu_);
-  const pool_state *const ps = pool_.get();
-  if (!ps)
-    return false;
-  exec_router &router = ps->app->exec_router();
-  const std::optional<directory_entry> e = router.directory().find(pid);
-  if (!e || e->owner != ps->owner)
-    return false;
-  return router.post_control(pid, std::move(cmd));
+  pool_state *ps = nullptr;
+  exec_router *router = nullptr;
+  {
+    std::shared_lock<std::shared_mutex> attached(pool_mu_);
+    ps = pool_.get();
+    if (!ps)
+      return false;
+    router = &ps->app->exec_router();
+    const std::optional<directory_entry> e = router->directory().find(pid);
+    if (!e || e->owner != ps->owner)
+      return false;
+    std::lock_guard<std::mutex> lock(ps->mu);
+    ++ps->routing;
+  }
+  // Posted once pool_mu_ is released (R2a N-2): a moved-away pid's forwarder is a host callback,
+  // which may call in again (a bus message delivered at once). detach_pool waits for `routing` to
+  // fall to 0 before ps goes, and the app outlives the attachment (attach_pool), so the router and
+  // ps live until the post returns.
+  struct routed {
+    pool_state &ps;
+    ~routed() {
+      std::lock_guard<std::mutex> lock(ps.mu);
+      if (--ps.routing == 0)
+        ps.routed.notify_all(); // under mu: the waiter frees ps only once mu is released
+    }
+  } done{*ps};
+  return router->post_control(pid, std::move(cmd));
 }
 
 bool exec_coordinator::pool_rows(std::vector<process_info> &out) const {
