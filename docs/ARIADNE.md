@@ -12501,6 +12501,33 @@ refused with `test`. A job that takes longer than 30 s wants a longer `--timeout
 transfix/volrover) tests its tools on the stock host; it needs a GL context, as `snapshot` does
 (llvmpipe on a CI runner). `src/arigl/arigl_test_command_test.cpp` covers it.
 
+**Registering a document's tests with ctest.** libcvc's build registers documents' `tests:`
+blocks with [`CMake/AriDocumentTests.cmake`](../CMake/AriDocumentTests.cmake):
+
+```cmake
+ari_add_document_tests(GLOB tests/*.ari ../../examples/ariadne/documents/*.ari
+                       EXCLUDE ../../examples/ariadne/documents/hls_surface.ari
+                       ARGS --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne")
+```
+
+adds a ctest for each document the patterns match that has a top-level `tests:` block. It runs
+`<HOST> test <ARGS>... <document>` (`HOST` defaults to `ari`) and is named `<host>_<stem>`
+(`ari_chat_component`), or as `PREFIX` or `NAME` say. Documents with no `tests:` are skipped, so
+a pattern may take a whole directory, and a document given `tests:` later is registered at the
+next build. `src/ari/CMakeLists.txt` registers `src/ari/tests/` and `examples/ariadne/documents/`
+this way. A document whose tests run some other way names the tests that run it:
+`ari_document_tests_cover(tests/call_client.ari BY arisrvx_room_call_grpc)` (a relay pair, a
+gtest). One that should not run says why: `ari_document_tests_exclude(<document> REASON "...")`.
+
+Configure checks that every `.ari` file git tracks with a top-level `tests:` is taken by one of
+the three, and fails naming each one that isn't. Document coverage (below) is measured over what
+the registered tests run, so a document left out would drop out of the figure unnoticed. The
+check reads the calls from the `CMakeLists.txt` files instead of running them, so it gives the
+same answer whatever the build includes; their paths are relative to the directory, or start
+with `${CMAKE_CURRENT_SOURCE_DIR}`. `cmake -DARI_DOCUMENT_TESTS_CHECK_ROOT=. -P
+CMake/AriDocumentTests.cmake` runs it without configuring, and the ctest
+`ari_document_tests_check` runs it on fixtures.
+
 **Document coverage: `--coverage DIR` and `ari coverage report`.** Any host's `--coverage DIR`
 (`ari test`, `arigl test`, `snapshot`, `run` ...), or `CVC_ARI_COVERAGE=DIR` in its environment for
 a host started some other way, measures which parts of the documents a run used. The variable is
