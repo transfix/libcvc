@@ -247,6 +247,9 @@ cvc::volume dem_from_bytes(cvc::app &app, const std::string &name, const std::st
 // read in o's process ("dem") and checked whole.
 cvc::volume read_scene_source_dem(cvc::app &app, const SceneSourceOrigin &o, const std::string &key,
                                   const std::string &uri, const ResolvedFile &f);
+// The samples of a DEM read so (dem_from_bytes's volume), as cvc::world::read_npy returns them:
+// rows x cols, row 0 first. Throws std::runtime_error for a volume that is no such grid of floats.
+std::vector<float> dem_samples(const cvc::volume &dem, int &rows, int &cols);
 
 // A node's local transform (`transform: { position, rotation, scale }`) as a row-major 4x4:
 // T * Rz * Ry * Rx * S, so a point is scaled along the node's own axes, turned (degrees, about the

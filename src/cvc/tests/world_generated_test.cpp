@@ -497,6 +497,47 @@ TEST(WorldGenerated, DemTerrainFromAFile) {
   EXPECT_GT(w.road_length, 100.0);
 }
 
+// SH17d-6f a DEM read elsewhere (in a sandbox process) makes, through dem_generator, the world the
+// file makes: the same ground and the same city. The builder asks it, not the app's own "dem".
+TEST(WorldGenerated, ADemReadElsewhereMakesTheWorldItsFileMakes) {
+  cvc::app app;
+  cvc_test::TempFiles files;
+  const std::string f = files.add("cvc_world_generated_test_dem_elsewhere.npy").string();
+  const int rows = 33, cols = 29;
+  std::vector<float> h;
+  for (int r = 0; r < rows; ++r)
+    for (int c = 0; c < cols; ++c)
+      h.push_back(float(300.0 + 0.7 * c - 0.2 * r + 3.0 * std::sin(0.3 * r) * std::cos(0.2 * c)));
+  write_npy(f, h, rows, cols);
+  generated_world_params p = small_world();
+  p.terrain = "dem";
+  p.terrain_file = f;
+  p.amp_m = 30.0;
+  const generated_world here = generate_world(app, p);
+  std::remove(f.c_str());
+
+  cvc::app other; // whose "dem" would fail: it is not asked
+  register_terrain_generator(
+      other, "dem", [](const generated_world_params &) -> std::shared_ptr<const terrain_source> {
+        throw std::runtime_error("the app's dem generator was asked");
+      });
+  const generated_world there =
+      generate_world(other, p, nullptr, dem_generator(h, rows, cols, "dem.npy"));
+  EXPECT_EQ(there.building_count, here.building_count);
+  EXPECT_EQ(there.road_length, here.road_length);
+  EXPECT_EQ(there.buildings.const_points(), here.buildings.const_points());
+  for (const double x : {-180.0, -40.0, 0.0, 75.0, 190.0})
+    for (const double y : {-170.0, 10.0, 160.0})
+      EXPECT_EQ(there.height(x, y), here.height(x, y)) << x << "," << y;
+
+  // A builder stepped as the node steps it takes the same relief; without one, the app's is asked.
+  world_builder b(other, p, nullptr, dem_generator(h, rows, cols, "dem.npy"));
+  while (!b.step(5000)) {
+  }
+  EXPECT_EQ(b.take().buildings.const_points(), here.buildings.const_points());
+  EXPECT_THROW(generate_world(other, p), std::runtime_error);
+}
+
 // A generator's channel mask keeps the streets and lots off it, though the ground there is flat
 // and dry.
 TEST(WorldGenerated, ChannelMaskKeepsTheCityOff) {

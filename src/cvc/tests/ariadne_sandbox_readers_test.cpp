@@ -59,8 +59,10 @@
 #include <cvc/state/state_volume_codec.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
+#include <cvc/world/building_archetypes.h>
 #include <cvc/world/generated_world.h>
 #include <cvc/world/npy.h>
+#include <cvc/world/world_spec.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -1512,4 +1514,90 @@ TEST_F(Readers, ADemItCannotReadIsRefusedInItsReadersWords) {
   ASSERT_EQ(w.size(), 1u);
   EXPECT_TRUE(contains(w[0], "must be finite")) << w[0];
   EXPECT_TRUE(contains(w[0], "holes.npy")) << w[0];
+}
+
+// ---- SH17d-6f a generated world's terrain_file and building library ----
+
+namespace {
+
+// A generated_world node `w` over the dem generator's ground from dem.npy, its city's buildings
+// from buildings.gltf, read by `process` ("": here).
+ca::SceneNode world_node(const fs::path &dir, const std::string &process) {
+  ca::SceneNode n;
+  n.id = "w";
+  n.base_dir = dir.generic_string();
+  n.process = process;
+  n.props.kind = ca::Value::Kind::Map;
+  const std::pair<const char *, const char *> props[] = {{"seed", "7"},
+                                                         {"half", "150"},
+                                                         {"trees", "0"},
+                                                         {"rocks", "0"},
+                                                         {"buildings", "40"},
+                                                         {"terrain", "dem"},
+                                                         {"amp", "20"},
+                                                         {"terrain_file", "dem.npy"},
+                                                         {"building_library", "buildings.gltf"}};
+  for (const auto &[key, text] : props) {
+    ca::Value::Entry e;
+    e.first = key;
+    e.second.scalar = text;
+    n.props.entries.push_back(std::move(e));
+  }
+  return n;
+}
+
+// What node n makes in `app` as its runtime makes its first world: the world's spec id, its
+// library's archetypes by name, and the world.
+struct MadeWorld {
+  std::string id;
+  std::vector<std::string> archetypes;
+  std::shared_ptr<const cvc::world::generated_world> world;
+};
+MadeWorld make_world(cvc::app &app, const ca::SceneNode &n, std::vector<std::string> &warnings) {
+  ca::GeneratedWorldIdentity identity(app, n, &warnings);
+  const cvc::world::world_spec s = identity.spec_of(ca::generated_world_params_from(n));
+  auto f = std::make_shared<ca::ResolvedFile>();
+  const cvc::world::building_library *library = nullptr;
+  const cvc::world::generated_world_params made = identity.params_of(s, *f, &library);
+  MadeWorld out;
+  out.id = cvc::world::world_id(s);
+  for (const cvc::world::building_archetype &a : identity.library().archetypes)
+    out.archetypes.push_back(a.name);
+  out.world = std::make_shared<const cvc::world::generated_world>(
+      cvc::world::generate_world(app, made, library, identity.terrain_for(s, made, f)));
+  return out;
+}
+
+} // namespace
+
+// A generated world's DEM and building library, parsed in its process, make the world its files
+// make here: the same spec (its inputs are the same bytes), the same archetypes, the same city on
+// the same ground.
+TEST_F(Readers, AGeneratedWorldsFilesAreReadThereAsTheyAreReadHere) {
+  if (!cvc::can_read_model_from_memory(".gltf"))
+    GTEST_SKIP() << "no glTF reader in this build";
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  std::vector<float> h;
+  for (int r = 0; r < 17; ++r)
+    for (int c = 0; c < 19; ++c)
+      h.push_back(static_cast<float>(40.0 + 0.5 * c + 0.25 * r));
+  cvc::world::write_npy((dir / "dem.npy").generic_string(), h, 17, 19);
+  std::ofstream(dir / "buildings.gltf", std::ios::binary) << cvc_test::buildings_gltf();
+
+  std::vector<std::string> wh, wt;
+  const MadeWorld mh = make_world(here, world_node(dir, ""), wh);
+  const MadeWorld mt = make_world(shell, world_node(dir, "m"), wt);
+  EXPECT_TRUE(wh.empty()) << ::testing::PrintToString(wh);
+  EXPECT_TRUE(wt.empty()) << ::testing::PrintToString(wt);
+  EXPECT_EQ(mh.archetypes, (std::vector<std::string>{"b1", "b2"}));
+  EXPECT_EQ(mt.archetypes, mh.archetypes);
+  EXPECT_EQ(mt.id, mh.id);
+  EXPECT_GT(mh.world->building_count, 0u);
+  EXPECT_EQ(mt.world->building_count, mh.world->building_count);
+  EXPECT_EQ(mt.world->buildings.const_points(), mh.world->buildings.const_points());
+  for (const double x : {-140.0, -30.0, 0.0, 55.0, 145.0})
+    for (const double y : {-120.0, 0.0, 130.0})
+      EXPECT_EQ(mt.world->height(x, y), mh.world->height(x, y)) << x << "," << y;
+  EXPECT_EQ(route->stats().decoded, 2u); // the library and the DEM
+  EXPECT_EQ(route->stats().failed, 0u);
 }

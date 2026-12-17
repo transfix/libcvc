@@ -1755,11 +1755,13 @@ std::shared_ptr<const terrain_source> dem_terrain(const generated_world_params &
                                                   const std::string &name) {
   generated_world_params q = p;
   q.terrain = "dem";
-  return terrainFrom(
-      [&](const generated_world_params &at) {
-        return demRelief(at, std::move(samples), rows, cols, name);
-      },
-      q);
+  return terrainFrom(dem_generator(std::move(samples), rows, cols, name), q);
+}
+terrain_generator dem_generator(std::vector<float> samples, int rows, int cols, std::string name) {
+  auto h = std::make_shared<const std::vector<float>>(std::move(samples));
+  return [h, rows, cols, name = std::move(name)](const generated_world_params &at) {
+    return demRelief(at, *h, rows, cols, name);
+  };
 }
 void register_city_generator(cvc::app &app, const std::string &name, city_generator g) {
   generators(app).city.put(name, std::move(g));
@@ -2358,7 +2360,7 @@ struct world_builder::impl {
 };
 
 world_builder::world_builder(cvc::app &app, const generated_world_params &p,
-                             const building_library *library)
+                             const building_library *library, terrain_generator terrain)
     : d_(std::make_unique<impl>()) {
   d_->w.params = p;
   d_->w.params.half_m = std::max(50.0, p.half_m);
@@ -2381,7 +2383,7 @@ world_builder::world_builder(cvc::app &app, const generated_world_params &p,
       throw std::invalid_argument("generate_world: cell_m must be positive");
     world_generators &g = generators(app);
     d_->city = g.city.get(p.city, "city");
-    d_->terrain = g.terrain.get(p.terrain, "terrain");
+    d_->terrain = terrain ? std::move(terrain) : g.terrain.get(p.terrain, "terrain");
     if (!p.theme.empty()) {
       if (!find_world_theme(app, p.theme, d_->theme))
         throw std::invalid_argument("generate_world: unknown world theme '" + p.theme + "'");
@@ -2434,8 +2436,8 @@ generated_world world_builder::take() {
 }
 
 generated_world generate_world(cvc::app &app, const generated_world_params &p,
-                               const building_library *library) {
-  world_builder b(app, p, library);
+                               const building_library *library, terrain_generator terrain) {
+  world_builder b(app, p, library, std::move(terrain));
   b.step(0);
   return b.take();
 }

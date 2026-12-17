@@ -71,6 +71,7 @@ struct GeneratedWorldKeys;
 struct GeneratedWorldPoll;
 struct ResolvedFile;
 struct SceneNode;
+struct SceneSourceOrigin;
 
 // What a node's body: collides with when the node makes it at run time (a generated world, a
 // dataset): static geometry, replaced whole. Whoever owns it bumps `revision` with each new
@@ -111,7 +112,8 @@ cvc::world::generated_world_params generated_world_params_from(const SceneNode &
 // document), then where every host looks (world::building_library_search: $CVC_NAV_BUNDLE, the
 // wasm mount /bundle/buildings.glb). The first that loads wins, each loaded once per app (with its
 // model handlers); empty when none does (the city's buildings are then procedural, and the world's
-// spec names no library).
+// spec names no library). SH17d-6f a node in a process of its own (SceneNode::process) has its
+// own library parsed there, as generated_world_library_file says.
 const cvc::world::building_library &generated_world_library(cvc::app &app, const SceneNode &n,
                                                             std::vector<std::string> *warnings);
 // The same from a building_library URI (empty: none) relative to `base_dir`; `owner` names who
@@ -121,9 +123,32 @@ const cvc::world::building_library &generated_world_library(cvc::app &app, const
                                                             const std::string &owner,
                                                             std::vector<std::string> *warnings);
 // The same with its file: its path and its bytes as the spec's building_library input.
+//
+// SH17d-6f with an `origin` in a process (SceneSourceOrigin::process: an application in a process
+// of its own) the library `uri` names is a stranger's file: it is resolved here and parsed in that
+// process (read_scene_source_model, as "building_library"), its archetypes made here from the
+// model that comes back (world::building_library_from_model), once per process and bytes for as
+// long as the app lives. Its bytes are hashed here for the spec, nothing parsed. When the process
+// cannot read it, or it holds no buildings, that is warned and the search goes on where every
+// host looks, as for a file that cannot be read here: those are this host's own files, read here.
 cvc::world::building_library_file
 generated_world_library_file(cvc::app &app, const std::string &uri, const std::string &base_dir,
-                             const std::string &owner, std::vector<std::string> *warnings);
+                             const std::string &owner, std::vector<std::string> *warnings,
+                             const SceneSourceOrigin *origin = nullptr);
+
+// SH17d-6f the relief a world made from params `p` (its terrain_file resolved to `f`, which the
+// document names `uri`) has when `origin` is in a process: the built-in "dem" generator over the
+// DEM's samples read there (read_scene_source_dem, as "terrain_file"), for world_builder's
+// `terrain`. The samples are read as the builder makes the relief, so `f` must outlive the builder.
+// Empty (the app's generator, which reads the file here) when origin has no process or p has no
+// terrain_file. Throws std::runtime_error for another generator's terrain_file: a generator the
+// host registered takes the path, and would parse it here. The relief, when it is made, throws the
+// process's reason ("terrain_file 'dem.npy': its sandbox process is not running").
+cvc::world::terrain_generator generated_world_terrain(cvc::app &app,
+                                                      const SceneSourceOrigin &origin,
+                                                      const cvc::world::generated_world_params &p,
+                                                      const std::string &uri,
+                                                      std::shared_ptr<const ResolvedFile> f);
 
 // A document's world by its id (WORLD_IDENTITY.md section 6): a generated_world node with
 //   world: { id: <id or a prefix of 8 or more>, registry: worlds.jsonl }   or
@@ -141,8 +166,9 @@ std::optional<cvc::world::world_spec> document_world_spec(cvc::app &app, const S
 class GeneratedWorldIdentity {
 public:
   GeneratedWorldIdentity();
-  // Node n's: its building library found (generated_world_library_file) and its document's
-  // directory, for a relative terrain_file.
+  // Node n's: its building library found (generated_world_library_file, with n's origin: SH17d-6f
+  // parsed in n's process when it has one) and its document's directory, for a relative
+  // terrain_file.
   GeneratedWorldIdentity(cvc::app &app, const SceneNode &n, std::vector<std::string> *warnings);
   ~GeneratedWorldIdentity();
   GeneratedWorldIdentity(GeneratedWorldIdentity &&) noexcept;
@@ -162,9 +188,16 @@ public:
   // What a spec's world is made from here: its params with its terrain_file's local path (`file`
   // keeps a fetched one alive until the world is made) and its building library, every input found
   // here and checked against its SHA-256. Throws std::invalid_argument naming an input that is
-  // not here or differs.
+  // not here or differs. SH17d-6f for a node in a process a library found anywhere but where
+  // every host looks is parsed in that process, as generated_world_library_file parses the node's.
   cvc::world::generated_world_params params_of(const cvc::world::world_spec &s, ResolvedFile &file,
                                                const cvc::world::building_library **library);
+  // SH17d-6f the relief `made` (params_of(s, *file, ...)) is made with: generated_world_terrain
+  // for this node's origin, the DEM named as spec s names its terrain_file input. Empty for a node
+  // with no process: the app's generator.
+  cvc::world::terrain_generator terrain_for(const cvc::world::world_spec &s,
+                                            const cvc::world::generated_world_params &made,
+                                            std::shared_ptr<const ResolvedFile> file) const;
 
   // A spec to make at the next "follow" request (SceneWorld::follow_generated,
   // GeneratedWorldRelay): the relay's, exactly, rather than what the keys make here. Taken by

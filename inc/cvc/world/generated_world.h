@@ -214,6 +214,10 @@ heightfield_params fbm_terrain_params(const generated_world_params &p);
 std::shared_ptr<const terrain_source> dem_terrain(const generated_world_params &p,
                                                   std::vector<float> samples, int rows, int cols,
                                                   const std::string &name);
+// The built-in "dem" generator with its grid already read, as dem_terrain takes it: for a builder
+// (world_builder's `terrain`) whose DEM a sandbox process read (SH17d-6f). Each call lays the same
+// samples over that call's params.
+terrain_generator dem_generator(std::vector<float> samples, int rows, int cols, std::string name);
 
 // A city generator lays out the streets; the lots and buildings along them are the same for all.
 struct city_streets {
@@ -415,10 +419,12 @@ cvc::geometry prop_span_mesh(const cvc::geometry &g, const generated_world::prop
 constexpr double prop_rung_radius_m[2] = {260.0, 700.0};
 
 // Generate, with the app's generators. `library` may be null or empty: the city's buildings are
-// then procedural massing. Throws std::invalid_argument on an unknown generator name.
-// world_builder stepped to its end.
+// then procedural massing. `terrain`, when not empty, makes the relief in place of the app's
+// p.terrain generator (dem_generator: a DEM read elsewhere). Throws std::invalid_argument on an
+// unknown generator name. world_builder stepped to its end.
 generated_world generate_world(cvc::app &app, const generated_world_params &p,
-                               const building_library *library = nullptr);
+                               const building_library *library = nullptr,
+                               terrain_generator terrain = {});
 
 // generate_world as a resumable job, for a caller that must not block: the generated_world node
 // steps one on the app's scheduler (cvc/core/sliced_task.h), a few milliseconds a frame on
@@ -431,11 +437,12 @@ generated_world generate_world(cvc::app &app, const generated_world_params &p,
 // "props", "water", "shore", "lod"), a static
 // string. A throw (an unknown generator, a missing DEM) comes out of the step that hit it
 // and every later one. The generators are the app's as the builder is made (it keeps them, not
-// the app). The library must outlive the builder.
+// the app), but for `terrain` when it is given (as generate_world's). The library must outlive
+// the builder.
 class world_builder {
 public:
   world_builder(cvc::app &app, const generated_world_params &p,
-                const building_library *library = nullptr);
+                const building_library *library = nullptr, terrain_generator terrain = {});
   ~world_builder();
   world_builder(const world_builder &) = delete;
   world_builder &operator=(const world_builder &) = delete;
