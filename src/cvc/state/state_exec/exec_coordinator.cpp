@@ -407,8 +407,8 @@ struct exec_coordinator::pool_state {
   // now; its pid. Consumes one `starting`, which the caller took.
   int start_own(const std::string &script, execute_options opts);
   // The attaching thread, outside its pump: destroy own group `g`, if it is one still (detached
-  // first, unless take_failed did it).
-  void drop_own(exec_group *g);
+  // first, unless take_failed did it), the steps of its jobs left added to `reaped_steps`.
+  void drop_own(exec_group *g, std::atomic<std::uint64_t> &reaped_steps);
 };
 
 bool exec_coordinator::pool_state::in_pool_work() const {
@@ -474,7 +474,8 @@ int exec_coordinator::pool_state::start_own(const std::string &script, execute_o
   return pid;
 }
 
-void exec_coordinator::pool_state::drop_own(exec_group *g) {
+void exec_coordinator::pool_state::drop_own(exec_group *g,
+                                            std::atomic<std::uint64_t> &reaped_steps) {
   const auto at =
       std::find_if(own.begin(), own.end(), [&](const own_group &o) { return o.group.get() == g; });
   if (at == own.end())
@@ -488,7 +489,18 @@ void exec_coordinator::pool_state::drop_own(exec_group *g) {
   }
   own.erase(at);                  // before the detach, which runs the group's queued callbacks
   app->exec_pool().detach(*held); // nothing when take_failed detached it
-  held.reset();                   // its teardown kills and reaps what is left
+  // The steps of the jobs left (a failed group's, killed), which its teardown reaps uncounted, are
+  // added now (skeptic F-F): nothing pumps it, and its handle is out of routes(), so pool_stats
+  // counts none of them both here and in its rows.
+  try {
+    app->exec_pool().with_group(*held, [&] {
+      for (const process_info &info : held->sched().list_processes())
+        reaped_steps.fetch_add(info.step_count, std::memory_order_release);
+    });
+  } catch (...) {
+    // Its token held by another thread's drain (a kill_owner's): those steps go uncounted.
+  }
+  held.reset(); // its teardown kills and reaps what is left
 }
 
 void pool_test_point_for_test(exec_coordinator &c, std::function<void(const char *)> fn) {
@@ -620,7 +632,7 @@ bool exec_coordinator::service_jobs() {
     did = true;
     if (std::any_of(ps->own.begin(), ps->own.end(),
                     [&](const pool_state::own_group &o) { return o.group.get() == failed; })) {
-      ps->drop_own(failed);
+      ps->drop_own(failed, pool_reaped_steps_);
       continue;
     }
     if (std::find(ps->job_groups.begin(), ps->job_groups.end(), failed) == ps->job_groups.end()) {
@@ -763,7 +775,7 @@ bool exec_coordinator::service_jobs() {
     if (at == ps->own.end() || !ended(*g, at->seen))
       continue;
     if (reap(*g))
-      ps->drop_own(g);
+      ps->drop_own(g, pool_reaped_steps_);
   }
   return did;
 }
@@ -950,9 +962,10 @@ bool exec_coordinator::route_control(int pid, control_cmd cmd) {
 bool exec_coordinator::pool_stats(std::vector<process_info> &rows, scheduler_stats &out) const {
   // The reaped jobs' steps first, then the rows (R2b SF-3): service_jobs counts a job's steps once
   // its reap has taken it out of the directory, and pool_rows lists only what the directory
-  // places, so a job reaped meanwhile is counted in neither, never in both. The high-water mark
-  // keeps that dip (and a failed own group's lost rows) from showing: total_steps never falls, as
-  // get_stats' never does.
+  // places, so a job reaped meanwhile is counted in neither, never in both; a failed own group's
+  // jobs are counted as it is dropped (drop_own). The high-water mark hides only a dip: that one,
+  // and a job's moving out of these groups, whose steps total_steps loses (it stays flat until the
+  // others' steps make them up). total_steps never falls, as get_stats' never does.
   const std::uint64_t reaped = pool_reaped_steps_.load(std::memory_order_acquire);
   if (!pool_rows(rows))
     return false;

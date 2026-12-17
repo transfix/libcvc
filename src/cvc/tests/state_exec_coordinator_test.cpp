@@ -2923,6 +2923,14 @@ exec_group *f3_group_of(o_world &w, int pid) {
   return e ? e->group.group() : nullptr;
 }
 
+// This node's ps_all row for `pid`, if listed.
+std::optional<process_info> f3_row(o_world &w, int pid) {
+  for (const cluster_process_info &c : w.coord.ps_all())
+    if (c.node_id == "node-A" && c.info.pid == pid)
+      return c.info;
+  return std::nullopt;
+}
+
 std::string f3_error(o_world &w, int pid) {
   std::lock_guard<std::mutex> lock(w.ends.m);
   const auto it = w.ends.errors.find(pid);
@@ -3107,6 +3115,67 @@ TEST(CoordinatorPool, AJobGroupThatCannotAttachKillsWhatIsPlacedThere) {
     EXPECT_TRUE(w.until([&] { return w.ends.status(c.pid) == process_status::terminated; }))
         << w.seen();
     EXPECT_EQ(w.coord.stats().job_groups_failed, 1u);
+  }
+}
+
+// Skeptic F-F: a failed own group's job (killed, then reaped by the group's teardown in drop_own)
+// keeps its steps in cluster_stats' total_steps: drop_own counts them, as a reap does. They were
+// lost: the high-water mark held total_steps flat until the other jobs' steps made the loss up, and
+// it was low by that much from then on. Own job J takes S_J steps and parks; its group's pump
+// fails; job K takes S_K < S_J steps and is reaped: total_steps is S_J + S_K (it was S_J).
+TEST(CoordinatorPool, AFailedOwnGroupsStepsStayCounted) {
+  for (const unsigned threads : {0u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    std::atomic<exec_group *> fail{nullptr};
+    o_world w(threads);
+    pool_pump_hook_for_test(w.coord, f3_fail_once(fail));
+    w.coord.attach_pool(w.app, 1);
+    const auto total = [&] { return w.coord.cluster_stats().local.total_steps; };
+    // Driven without service_jobs, so an ended job stays unreaped.
+    const auto drive = [&](const std::function<bool()> &done) {
+      const auto end = std::chrono::steady_clock::now() + kOCeiling;
+      while (!done()) {
+        if (std::chrono::steady_clock::now() >= end)
+          return false;
+        if (!w.pool().pump_host(0.0))
+          w.pool().wait_for_work(0.0005);
+      }
+      return true;
+    };
+
+    const submit_result j =
+        w.coord.submit("(begin (set i 0) (while (< i 60) (set i (+ i 1))) " + o_recv("f3.ff") + ")",
+                       w.job("j"), exec_coordinator::job_group::own);
+    ASSERT_TRUE(j.accepted) << j.error;
+    ASSERT_TRUE(w.until([&] {
+      const std::optional<process_info> r = f3_row(w, j.pid);
+      return r && r->status == process_status::waiting;
+    })) << "j never parked; "
+        << w.seen();
+    const std::uint64_t j_steps = f3_row(w, j.pid)->step_count;
+    ASSERT_EQ(total(), j_steps);
+    exec_group *const g = f3_group_of(w, j.pid);
+    ASSERT_NE(g, nullptr);
+    fail = g;
+    ASSERT_TRUE(w.coord.admin_pause(j.pid)); // its group is pumped: the pump fails
+    ASSERT_TRUE(w.until([&] {
+      return w.ends.status(j.pid) && !w.in_directory(j.pid) && w.attached() == 1u;
+    })) << "j's group stayed; "
+        << w.seen();
+    EXPECT_TRUE(w.ends.status(j.pid) == process_status::killed);
+    EXPECT_EQ(total(), j_steps);
+
+    const submit_result k = w.coord.submit(kOCount, w.job("k"));
+    ASSERT_TRUE(k.accepted) << k.error;
+    ASSERT_TRUE(drive([&] {
+      const std::optional<process_info> r = f3_row(w, k.pid);
+      return r && r->status == process_status::terminated;
+    })) << "k never ended; "
+        << w.seen();
+    const std::uint64_t k_steps = f3_row(w, k.pid)->step_count;
+    ASSERT_LT(k_steps, j_steps);
+    ASSERT_TRUE(w.until([&] { return !w.in_directory(k.pid); })) << "k never reaped; " << w.seen();
+    EXPECT_EQ(total(), j_steps + k_steps) << "the failed own group's steps were lost";
   }
 }
 
