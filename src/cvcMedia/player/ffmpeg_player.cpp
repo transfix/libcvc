@@ -302,6 +302,12 @@ private:
     pictures_.clear();
     sound_.clear();
     const bool more = feed_->step(pictures_, sound_, target);
+    if (!more && !failed_) // SH17d-7b a feed that can give no more (its process stopped)
+      if (std::string why = feed_->failure(); !why.empty()) {
+        failed_ = true;
+        fail(why);
+        return false;
+      }
     if (!pictures_.empty()) {
       std::lock_guard<std::mutex> lock(sh_.mu);
       for (am::FeedPicture &p : pictures_) {
@@ -357,6 +363,8 @@ private:
         break;
       }
     }
+    if (failed_)
+      return;
     {
       std::lock_guard<std::mutex> lock(sh_.mu);
       if (sh_.state == am::PlayerState::Loading)
@@ -365,7 +373,7 @@ private:
     }
     for (;;) {
       std::unique_lock<std::mutex> lock(sh_.mu);
-      if (sh_.quit)
+      if (sh_.quit || failed_)
         return;
       if (sh_.seek_to >= 0.0) {
         const double to = sh_.seek_to;
@@ -448,6 +456,7 @@ private:
   std::vector<am::FeedPicture> pictures_;
   std::vector<am::FeedSound> sound_;
   bool eof_ = false;
+  bool failed_ = false; // its feed failed: the player has, saying why
 };
 
 } // namespace
@@ -459,6 +468,8 @@ std::unique_ptr<am::Player> make_feed_player(const am::PlayerSource &src, const 
 
 std::unique_ptr<am::Player> make_ffmpeg_player(const am::PlayerSource &src,
                                                const PlayerOptions &opt) {
+  if (src.feed) // SH17d-7b decoded in its application's process, never here
+    return make_feed_player(src, opt, src.feed());
   if (!have_media_decoder())
     return nullptr;
   return make_feed_player(src, opt, make_decoder_feed());

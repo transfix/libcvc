@@ -2017,6 +2017,10 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_rasters.h)
 # readers (4.6). Without sandbox processes the route has no process and every decode fails.
 list(APPEND SOURCE_FILES ariadne/sandbox_readers.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_readers.h)
+# SH17d-7b: a sandboxed application's players, decoded in its process and presented in the shell
+# (4.6): the shell's feed and route, and the process's players. Neither needs the pipe.
+list(APPEND SOURCE_FILES ariadne/sandbox_players.cpp)
+list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_players.h)
 # SH17f: moving a running application out (4.14): the snapshot's bytes and the moved pids'
 # forwarder. It needs no pipe of its own.
 list(APPEND SOURCE_FILES ariadne/sandbox_move.cpp)

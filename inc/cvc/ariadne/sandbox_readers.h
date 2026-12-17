@@ -114,6 +114,9 @@ public:
   // their codecs count them), for the mount's memory: each store node's last decode.
   std::uint64_t held_bytes() const;
   SandboxDecodeStats stats() const;
+  // The buffers it offers its process's files with, which answer that process's chunk requests
+  // (null while it has no process): SH17d-7b's players offer their media with them.
+  std::shared_ptr<SandboxBuffers> buffers() const;
 
   // A DataDecodeRoute's work: `spec`'s files decoded in the process, and what writes the outputs
   // under the store node. Throws std::runtime_error saying why: no process, its process stopped or

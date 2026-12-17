@@ -65,6 +65,7 @@
 #include <cstdint>
 #include <cvc/state/state_exec/types.h>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -121,8 +122,10 @@ cvc::state_exec::value_t sandbox_field(const cvc::state_exec::value_t &msg, cons
 std::string sandbox_kind(const cvc::state_exec::value_t &msg);
 
 // ari-sandbox where the shell looks for it: next to the libcvc library that holds this code (or the
-// program, when libcvc is linked in), else in ../bin beside it. Empty when neither exists.
-std::filesystem::path sandbox_binary();
+// program, when libcvc is linked in), else in ../bin beside it. Empty when neither exists. `name`:
+// one of its variants (SH17-Q17), such as ari-sandbox-media, the one with players; ".exe" is added
+// on Windows.
+std::filesystem::path sandbox_binary(std::string_view name = "ari-sandbox");
 
 enum class SandboxState { starting, running, stopped };
 const char *sandbox_state_name(SandboxState s);
@@ -192,6 +195,12 @@ public:
   // SH17c what its programs sent since the last take (call, ended, ack, ps, warn), in order: the
   // shell's thread takes them each frame (sandbox_programs.h).
   std::vector<cvc::state_exec::value_t> take_messages();
+  // SH17d-7b where its players' messages go (sandbox_players.h: player.opened, .picture, .sound,
+  // .end), on the pipe's reader thread as they come, not each frame: a sink's false, with why,
+  // stops it. With none they are dropped.
+  using PlayerSink = std::function<bool(const std::string &kind,
+                                        const cvc::state_exec::value_t &msg, std::string &why)>;
+  void set_player_sink(PlayerSink sink);
   // The shell's end of its pipe (null in a build without sandbox processes): the mount's state
   // crosses on it (SandboxReplica, sandbox_replica.h).
   std::shared_ptr<cvc::state_transport_pipe> transport() const;
