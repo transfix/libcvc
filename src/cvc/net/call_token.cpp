@@ -192,9 +192,14 @@ const char *call_token_status_name(call_token_status s) noexcept {
   return "refused";
 }
 
-call_token_check check_call_token(const std::string &jwt, const call_key_set &keys,
-                                  const std::string &issuer, const std::string &audience,
-                                  std::int64_t now_s) {
+namespace {
+
+// check_call_token, as the relay admits (MEMBER_CALL null), or as a member takes a peer's token in
+// call *MEMBER_CALL (check_call_token_member): then no iat, nbf or jti, and exp only within
+// kCallTokenMaxAgeS.
+call_token_check check(const std::string &jwt, const call_key_set &keys, const std::string &issuer,
+                       const std::string &audience, std::int64_t now_s,
+                       const std::string *member_call) {
   call_token_check out;
   const auto refuse = [&out](std::string why) {
     out.status = call_token_status::refused;
@@ -252,17 +257,23 @@ call_token_check check_call_token(const std::string &jwt, const call_key_set &ke
     return refuse("iat or exp is not a whole number of seconds from 0 to 2^40");
   if (*exp <= *iat || *exp - *iat > kCallTokenLifeMaxS)
     return refuse("exp - iat is not 1 to 300 s");
-  if (now_s > *exp + kCallTokenSkewS) {
+  if (member_call) {
+    // exp bounds admission, which the relay checked: a member takes a peer admitted earlier,
+    // within a bound, so an old token is not replayed across days.
+    if (now_s > *exp + kCallTokenMaxAgeS)
+      return refuse("exp is more than 24 h past");
+  } else if (now_s > *exp + kCallTokenSkewS) {
     out.status = call_token_status::expired;
     out.why = "exp has passed";
     return out;
   }
-  if (*iat - kCallTokenSkewS > now_s)
+  if (!member_call && *iat - kCallTokenSkewS > now_s)
     return refuse("iat is in the future");
   if (const json_lite::Value *nbf = p->get("nbf")) {
     const std::optional<std::int64_t> n = whole(nbf);
-    if (!n || *n >= kTimeMax || *n - kCallTokenSkewS > now_s)
-      return refuse("nbf is in the future");
+    if (!n || *n >= kTimeMax || (!member_call && *n - kCallTokenSkewS > now_s))
+      return refuse(member_call ? "nbf is not a whole number of seconds from 0 to 2^40"
+                                : "nbf is in the future");
   }
   // 4. The rest of the claims.
   call_claims c;
@@ -273,6 +284,8 @@ call_token_check check_call_token(const std::string &jwt, const call_key_set &ke
   c.call = text(p->get("call")).value_or("");
   if (!valid_call_id(c.call))
     return refuse("call is not 1 to 64 of [A-Za-z0-9_-]");
+  if (member_call && c.call != *member_call)
+    return refuse("call is not " + *member_call);
   c.sub = text(p->get("sub")).value_or("");
   if (c.sub.empty() || !clean_text(c.sub, kSubMax))
     return refuse("sub is not 1 to 128 bytes of text");
@@ -304,6 +317,20 @@ call_token_check check_call_token(const std::string &jwt, const call_key_set &ke
   return out;
 }
 
+} // namespace
+
+call_token_check check_call_token(const std::string &jwt, const call_key_set &keys,
+                                  const std::string &issuer, const std::string &audience,
+                                  std::int64_t now_s) {
+  return check(jwt, keys, issuer, audience, now_s, nullptr);
+}
+
+call_token_check check_call_token_member(const std::string &jwt, const call_key_set &keys,
+                                         const std::string &issuer, const std::string &audience,
+                                         const std::string &call, std::int64_t now_s) {
+  return check(jwt, keys, issuer, audience, now_s, &call);
+}
+
 std::string call_token_call(const std::string &jwt) {
   const std::size_t a = jwt.find('.');
   const std::size_t b = a == std::string::npos ? a : jwt.find('.', a + 1);
@@ -315,6 +342,18 @@ std::string call_token_call(const std::string &jwt) {
     return std::string();
   const std::string call = text(p->get("call")).value_or("");
   return valid_call_id(call) ? call : std::string();
+}
+
+std::string call_token_audience(const std::string &jwt) {
+  const std::size_t a = jwt.find('.');
+  const std::size_t b = a == std::string::npos ? a : jwt.find('.', a + 1);
+  if (b == std::string::npos || jwt.size() > kCallTokenMax)
+    return std::string();
+  const std::optional<std::string> payload = strict_base64url(jwt.substr(a + 1, b - a - 1));
+  const std::optional<json_lite::Value> p = payload ? json_lite::parse(*payload) : std::nullopt;
+  if (!p || !p->is_object())
+    return std::string();
+  return text(p->get("aud")).value_or("");
 }
 
 } // namespace net

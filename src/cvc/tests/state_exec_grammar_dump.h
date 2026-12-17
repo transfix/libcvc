@@ -211,11 +211,11 @@ inline std::string error(const parse_error &e) {
   return "!error " + std::to_string(e.line()) + ":" + std::to_string(e.col());
 }
 
-/// parse_all(src), one dumped value per line.
-inline std::string dump_all(const std::string &src) {
+/// parse_all(src, opts), one dumped value per line.
+inline std::string dump_all(const std::string &src, const parse_options &opts = {}) {
   try {
     std::string out;
-    for (const value_t &v : parse_all(src)) {
+    for (const value_t &v : parse_all(src, opts)) {
       if (!out.empty())
         out += '\n';
       value(v, out);
@@ -226,10 +226,10 @@ inline std::string dump_all(const std::string &src) {
   }
 }
 
-/// parse(src), dumped.
-inline std::string dump_one(const std::string &src) {
+/// parse(src, opts), dumped.
+inline std::string dump_one(const std::string &src, const parse_options &opts = {}) {
   try {
-    return value(parse(src));
+    return value(parse(src, opts));
   } catch (const parse_error &e) {
     return error(e);
   }

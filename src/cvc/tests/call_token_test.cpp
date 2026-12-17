@@ -120,6 +120,39 @@ TEST(CallTokenTest, ItsTimesHoldWithThirtySecondsOfSkew) {
   EXPECT_EQ(check(kToken, 0).status, cn::call_token_status::refused);
 }
 
+// A member takes a peer's token (ARIADNE_CALLS.md §4.2) long after its admission, but not across
+// days, and only for its own call; the signature, the issuer and the audience still hold.
+TEST(CallTokenTest, AMemberTakesAPeersTokenWithinADayOfItsExp) {
+  if (!cvc::device_keys_available())
+    GTEST_SKIP() << "no Ed25519 in this build";
+  const auto member = [](const std::string &jwt, std::int64_t now,
+                         const std::string &call = "c4llT3stVector000000AA") {
+    return cn::check_call_token_member(jwt, vector_keys(), kIssuer, kAudience, call, now);
+  };
+  EXPECT_EQ(member(kToken, kIat + 60).status, cn::call_token_status::ok);
+  const cn::call_token_check late = member(kToken, kExp + 23 * 3600);
+  EXPECT_EQ(late.status, cn::call_token_status::ok) << late.why << ": 23 h past its exp";
+  EXPECT_EQ(late.claims.sub, "42");
+  EXPECT_EQ(late.claims.dk.size(), 32u);
+  EXPECT_EQ(member(kToken, kExp + cn::kCallTokenMaxAgeS).status, cn::call_token_status::ok);
+  const cn::call_token_check old = member(kToken, kExp + 25 * 3600);
+  EXPECT_EQ(old.status, cn::call_token_status::refused) << "25 h past its exp";
+  EXPECT_NE(old.why.find("24 h"), std::string::npos) << old.why;
+  EXPECT_EQ(member(kToken, kIat - 3600).status, cn::call_token_status::ok)
+      << "its iat is not checked against this member's clock";
+  EXPECT_EQ(member(kToken, kIat + 60, "another_call").status, cn::call_token_status::refused);
+  parts t = split(kToken);
+  t.signature[3] = t.signature[3] == 'A' ? 'B' : 'A';
+  EXPECT_EQ(member(t.header + "." + t.payload + "." + t.signature, kIat + 60).status,
+            cn::call_token_status::refused)
+      << "the signature still holds";
+  EXPECT_EQ(cn::check_call_token_member(kToken, vector_keys(), kIssuer, "wss://elsewhere",
+                                        "c4llT3stVector000000AA", kIat + 60)
+                .status,
+            cn::call_token_status::refused)
+      << "and the audience";
+}
+
 TEST(CallTokenTest, AFlippedSignatureByteIsRefused) {
   if (!cvc::device_keys_available())
     GTEST_SKIP() << "no Ed25519 in this build";

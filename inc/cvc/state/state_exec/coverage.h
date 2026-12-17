@@ -23,6 +23,11 @@
  * a DSL function. A scheduler binds a shard of its own (scheduler::set_coverage,
  * async_scheduler::set_coverage; an exec_group's options::coverage), registers the scripts it
  * parses, and merges the shard when it goes or when its owner asks between pumps.
+ *
+ * A host joins texts into one program (Ariadne runs a scope's functions ahead of each program):
+ * a program whose whole text was recorded nowhere is credited run by run, each run of sibling
+ * forms whose text was recorded (add_text) to that text's origins. The registry's counts become a
+ * shard's `dsl` layer (coverage_file.h) at collect().
  */
 #ifndef CVC_STATE_EXEC_COVERAGE_H
 #define CVC_STATE_EXEC_COVERAGE_H
@@ -41,6 +46,8 @@
 #include <vector>
 
 namespace cvc::state_exec {
+
+struct coverage_file; // coverage_file.h
 
 // -- Origins ----------------------------------------------------------------------------------
 
@@ -131,9 +138,10 @@ public:
     std::uint64_t count = 0; ///< 0: an empty slot
   };
 
-  void add(const Key &key, std::uint64_t n = 1) {
+  /// Add `n` to `key`'s count. True when the key was not counted yet (since the last clear()).
+  bool add(const Key &key, std::uint64_t n = 1) {
     if (n == 0)
-      return;
+      return false;
     if ((_size + 1) * 4 > _slots.size() * 3)
       grow();
     const std::size_t mask = _slots.size() - 1;
@@ -143,11 +151,11 @@ public:
         e.key = key;
         e.count = n;
         ++_size;
-        return;
+        return true;
       }
       if (e.key == key) {
         e.count += n;
-        return;
+        return false;
       }
     }
   }
@@ -224,27 +232,43 @@ struct tagged_address_hash {
 /// Hits by address, from one writer: an evaluation context's own (ACV 3.1). Not thread-safe; the
 /// thread that steps the context is the only one that writes it, and a host merges it into the
 /// registry (coverage_registry::merge) only between pumps, or when the context goes.
+///
+/// An address names one list only while that list lives. A registered list lives as long as the
+/// registry, but one the evaluator built (a program's (begin ...), a loop's body, a call's) goes
+/// when its frame does, and a list registered after that can have its address. So each hook has a
+/// form taking the list itself, which the evaluator uses: the shard keeps each list it counts until
+/// it is merged (or cleared), and a hit is never credited to a list that did not run. The forms
+/// taking an address are for a list some other owner keeps alive. With coverage on, then, the
+/// lists a context built and ran stay until its shard merges.
 class coverage_shard {
 public:
   /// A form ran: `list` is the element vector of the list the evaluator inits.
   void form(const void *list) { _forms.add(list); }
+  void form(const list_ptr &list) { keep(_forms.add(list.get()), list); }
   /// A form ran that the evaluator may have built itself: a (begin ...) (the one it makes of a
   /// body of several forms, of a program's top-level forms, of a finally clause) or a call of one
   /// of its own natives (a head named %...). It counts as form() when `list` is registered (a
   /// program's own begin), else as the evaluator's own (coverage_registry::evaluator_hits()), not
   /// as unmapped.
   void evaluator_form(const void *list) { _evaluator_forms.add(list); }
+  void evaluator_form(const list_ptr &list) { keep(_evaluator_forms.add(list.get()), list); }
   /// A user macro expanded: `list` is its template, or one of the forms of the (begin ...)
   /// defmacro makes of several. It counts for a list registered as a macro template
   /// (list_kind::macro_template) and is dropped for any other (that begin, a template's data).
   void macro_template(const void *list) { _templates.add(list); }
+  void macro_template(const list_ptr &list) { keep(_templates.add(list.get()), list); }
   /// A decision form took arm `arm` (decision_kind's arms, in order).
   void arm(const void *form, std::uint32_t arm) { _arms.add({form, arm}); }
+  void arm(const list_ptr &form, std::uint32_t arm) { keep(_arms.add({form.get(), arm}), form); }
   /// A function was entered (its body pushed), its body starting with the list `first_body`.
   void function(const void *first_body) { _functions.add({first_body, 0}); }
+  void function(const list_ptr &first_body) {
+    keep(_functions.add({first_body.get(), 0}), first_body);
+  }
   /// A function was entered whose body starts with an atom: `form` is the list that defined it
   /// (the lambda, the defun or the class method).
   void function_form(const void *form) { _functions.add({form, 1}); }
+  void function_form(const list_ptr &form) { keep(_functions.add({form.get(), 1}), form); }
   /// A DSL function `cls` was entered (a call pushed its body, a generator was made of it):
   /// function() of its first body form, or, for a body that starts with an atom, function_form()
   /// of the list that defined it (closure::body_expr, which keeps it when coverage made the
@@ -261,7 +285,10 @@ public:
     _templates.clear();
     _arms.clear();
     _functions.clear();
+    _alive.clear();
   }
+  /// How many lists it keeps (the evaluator's hooks): those it counted since it last merged.
+  std::size_t kept() const { return _alive.size(); }
 
   const detail::count_table<const void *, detail::address_hash> &forms() const { return _forms; }
   const detail::count_table<const void *, detail::address_hash> &evaluator_forms() const {
@@ -284,6 +311,12 @@ private:
   detail::count_table<const void *, detail::address_hash> _templates;
   detail::count_table<detail::tagged_address, detail::tagged_address_hash> _arms;
   detail::count_table<detail::tagged_address, detail::tagged_address_hash> _functions;
+  std::vector<list_ptr> _alive; // each list a list_ptr hook counted, once
+
+  void keep(bool fresh, const list_ptr &list) {
+    if (fresh)
+      _alive.push_back(list);
+  }
 };
 
 // -- The registry -----------------------------------------------------------------------------
@@ -320,17 +353,20 @@ public:
   /// Record that `text` was written at `origin` (a loader does, for each DSL scalar it reads, a
   /// templated one under its template's origin). A program registered with no origin of its own
   /// and exactly this text is credited to every origin recorded for it (ACV-D3); with two or more
-  /// it is shared. Adding the same pair again changes nothing.
+  /// it is shared. A program whose whole text was recorded nowhere is credited in parts: a run of
+  /// sibling lists in it whose text is this one (leading whitespace and `;` comments, and trailing
+  /// whitespace, left out of both) is credited to this text's origins, at the run's place in it.
+  /// Adding the same pair again changes nothing.
   void add_text(std::string_view text, origin_id origin);
   /// The origins recorded for `text`, in the order they were first added.
   std::vector<origin_id> origins_of_text(std::string_view text) const;
 
   /// Register a program the parser read (parse(), parse_all() and script_reader call this when
-  /// parse_options::coverage is set): its top-level forms, its text, where its lists start in
-  /// the text (parser::spans()), and its origin (0: those recorded for the text, if any, else
-  /// none: <anonymous>). Every list in `forms` is classified and kept alive until reset(). A list
-  /// registered already (the same vector, still alive) keeps its first registration. Returns the
-  /// program's index.
+  /// parse_options::coverage is set): its top-level forms, its text, where its lists are in the
+  /// text (parser::spans()), and its origin (0: those recorded for the text, if any, else the
+  /// recorded runs of it, add_text(); what is in none is <anonymous>). Every list in `forms` is
+  /// classified and kept alive until reset(). A list registered already (the same vector, still
+  /// alive) keeps its first registration. Returns the program's index.
   std::size_t register_program(std::vector<value_t> forms, std::string_view text,
                                std::vector<list_span> spans, origin_id origin = 0);
 
@@ -358,18 +394,21 @@ public:
 
   /// One registered program.
   struct program_info {
-    std::vector<origin_id> origins; ///< empty: <anonymous>
+    std::vector<origin_id> origins; ///< empty: <anonymous>, or credited in parts (`segments`)
     bool shared = false;            ///< credited to two or more origins (ACV-D3)
     std::size_t lists = 0;
     std::size_t functions = 0;
+    std::size_t segments = 0; ///< with no origins of its own: the runs of it credited (add_text)
   };
   std::size_t programs() const;
   program_info program(std::size_t program) const;
 
-  /// The stable keys of a registered list: one for each origin its program is credited to, its
-  /// position mapped into that origin's file. Empty for a list of an <anonymous> program, or one
-  /// never registered.
+  /// The stable keys of a registered list: one for each origin its program (or the run of it the
+  /// list is in) is credited to, its position mapped into that origin's file. Empty for a list
+  /// credited to none, or one never registered.
   std::vector<coverage_key> keys_of(const void *list) const;
+  /// The same for list `list` (list_info::index) of program `program`.
+  std::vector<coverage_key> keys_of(std::size_t program, std::uint32_t list) const;
 
   /// Add `shard`'s counts and clear it. A hit on an address never registered (a list a program
   /// built while it ran, a macro's expansion) counts as unmapped, and so does an arm a form does
@@ -394,6 +433,15 @@ public:
   };
   program_counts counts(std::size_t program) const;
 
+  /// Add the counts merged so far to `out` as its `dsl` layer (coverage_file.h), made even when
+  /// nothing ran: a record per counted thing that ran, by its key (keys_of(), kind as
+  /// to_string(list_kind)), with counter `hits` for a code form or macro template that ran, a
+  /// record of kind `branch` with counter "0", "1", ... for each arm a decision took, and one of
+  /// kind `function` at the defining list with counter `calls`. Lists credited to no origin are
+  /// left out (their hits are anonymous_hits()); `out`'s unmapped and anonymous counts are left
+  /// as they are.
+  void collect(coverage_file &out) const;
+
   /// Forget every program and count, freeing the lists kept alive. Origins and texts stay (they
   /// describe the documents, not a run), and so do their ids.
   void reset();
@@ -405,10 +453,22 @@ private:
     std::uint32_t list;
   };
 
+  // An origin of a recorded text, and where the text's first form starts in it (add_text).
+  struct text_origin {
+    origin_id id = 0;
+    std::uint32_t line = 1;
+    std::uint32_t column = 1;
+  };
+
   mutable std::mutex _mutex;
   std::vector<source_origin> _origins;                    // [id - 1]
   std::unordered_map<std::string, origin_id> _origin_ids; // by the origin's fields (add_origin)
   std::unordered_map<std::string, std::vector<origin_id>> _texts;
+  // The recorded texts trimmed (add_text), and how long they are: what a run of a program's
+  // lists is matched against.
+  std::unordered_map<std::string, std::vector<text_origin>> _trimmed;
+  std::unordered_map<std::size_t, std::uint32_t> _trimmed_sizes; // size -> how many
+  std::size_t _trimmed_longest = 0;
   std::vector<std::unique_ptr<program_rec>> _programs;
   std::unordered_map<const void *, location> _by_address;
   std::uint64_t _unmapped = 0;
@@ -418,6 +478,12 @@ private:
   const location *locate(const void *list) const;       // _mutex held
   list_info info_of(const location &at) const;          // _mutex held
   void count_form(const location &at, std::uint64_t n); // _mutex held
+  // The keys of list `list` of `p`, as keys_of() gives them.
+  void keys_locked(const program_rec &p, std::uint32_t list,
+                   std::vector<coverage_key> &out) const; // _mutex held
+  // Credit `p`'s recorded runs (add_text), its text being `text` and its lists at `spans`.
+  void find_segments(program_rec &p, std::string_view text,
+                     const std::vector<list_span> &spans) const; // _mutex held
 };
 
 } // namespace cvc::state_exec

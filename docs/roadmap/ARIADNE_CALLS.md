@@ -76,7 +76,7 @@ Not asked:
   Ratchet sessions between members' long-term keys, sender keys, and SFrame media. None of it is
   built. CR3 is a narrower first step, with per-call keys and no long-term identity keys, so that
   guests and browsers are covered: TX.WTF's E2EE store doesn't open in a browser (docs/E2EE.md).
-  §4.7 says how CR3 grows into E3.
+  §4.8 says how CR3 grows into E3.
 
 ## 2. CR1: call rooms and token admission
 
@@ -382,13 +382,29 @@ Each member has, for each call:
 
 - When admitted, each member writes `call.hello`: a version byte (1), its device key (32), its
   ephemeral key (32) and an Ed25519 signature (64). That is 129 bytes, as X9's hello is.
-- The signed bytes are `"cvc-call-v1"`, the call id, its own pid, its device key and its ephemeral
-  key, each length-prefixed as `x9_signed_message` does it.
+- The signed bytes are `"cvc-call-v1"`, the call id, its own pid, the BLAKE2b-256 digest of its
+  own `call.token`, its device key and its ephemeral key, each length-prefixed as
+  `x9_signed_message` does it.
+  - The digest binds the hello to the token (decided 2026-12-13). A receiver hashes the
+    `call.token` the relay shows at that pid, so another valid token that names the same device
+    key doesn't verify there.
+  - The hello on the wire stays 129 bytes.
+  - TX.WTF's own check, that an app holds the device key it asks a token for, is a later item
+    (§4.7).
 - A member uses a peer's hello only if:
   - the peer's `call.token` verifies under TX.WTF's key (fetched from TX.WTF by the app, not from
     the relay), with the right `call` and `aud`;
   - its `dk` equals the relay's `device.key`;
   - and the hello's signature verifies under that key.
+- **The token's times** (decided 2026-12-13). A member doesn't check a peer's `iat`, `nbf` or
+  `jti` against its own clock: the relay checked them at admission, and `exp` bounds admission
+  only. But a peer's token whose `exp` is more than a day past (`kCallTokenMaxAgeS`) is refused,
+  so an old token isn't replayed across days. Replaying one at all takes its `dk`'s private key,
+  since the hello must verify under it.
+- **The known limit:** a member whom TX.WTF removes can be readmitted by a misbehaving relay until
+  that bound, since members see no revocations. Real revocation is later work.
+- **The keys come from the app.** `relay-open` takes them as `call_keys` and `call_issuer`, and
+  refuses a call's link without them: it fails closed.
 
 ### 4.3 Handing out sender keys
 
@@ -406,8 +422,29 @@ Each member has, for each call:
     key), or 1 s has passed, then sends under the new key.
   - After a leave, it switches at once: the leaver mustn't read another frame. A member still
     waiting for the key drops a few frames.
-- **Old keys.** A receiver keeps a sender's previous key for 2 s after the first frame under the new
-  one, for frames still in flight.
+- **Old keys** (as decided 2026-12-13). A receiver keeps a sender's older key, for frames still in
+  flight, until a newer one has either opened a frame 2 s ago or been taken 3 s ago, whichever
+  comes first, so a quiet sender's old key goes too.
+  - After a leave it sees, every key it took before the leave goes 3 s later, a newer one or not
+    (the leaver's own keys aside). A relay that holds back a sender's new wrap doesn't keep alive
+    the old key the leaver also has. A relay that hides the leave shows in the safety code: that is
+    the limit.
+  - It never drops the key that last opened a frame to make room.
+  - A member that left is opened for 2 s more, then not, and its state goes.
+- **No going back.** A receiver keeps, for the whole call, a record per sender pid, ephemeral key
+  (an epoch) and kid: the key's replay windows (one per stream) and when it goes. The record outlives
+  the sender's entry, so a relay that hides a member and shows it again, or shows inputs that fail
+  a check for a while, changes nothing.
+  - Within an epoch it takes only a kid newer than any it has taken, or one it took before that
+    hasn't gone yet. That one comes back with its old windows and its deadline, so what was
+    sealed under it doesn't open again. A wrap of a key that has gone brings nothing back.
+  - A key that has gone has its record erased. The epoch keeps only the newest kid it has taken, and
+    that is enough for the rule above. So a member that rekeys at will costs the others only the
+    keys still in their time.
+  - A hello whose ephemeral key the sender has already replaced is refused, so an old epoch's keys
+    and frames don't come back either.
+  - A replay window is added only for a frame that authenticates, and for at most 16 streams a key.
+    A frame on a 17th stream counts as failed.
 
 ### 4.4 The frame
 
@@ -440,20 +477,98 @@ Each member has, for each call:
 
 ### 4.5 The safety code
 
-- It is BLAKE2b (`crypto_generichash`, 32 bytes) of `"cvc-call-safety-v1"` and every present
-  member's device key, sorted. It shows as 20 decimal digits in 4 groups of 5: the first 9 bytes as
-  a big-endian number, mod 10^20. That is short enough to read aloud on the call.
-- It changes when someone joins or leaves, and the call window says so.
+- **What's hashed** (decided 2026-12-13): BLAKE2b (`crypto_generichash`, 64 bytes, no key) over
+  `"cvc-call-safety-v1"`, the call id (length-prefixed), and the 32-byte device keys of every
+  present verified member, this one's included, sorted and without repeats.
+  - Not the pids or the ephemeral keys. The ephemeral keys are already bound by the device keys'
+    signatures on the hellos, and both change at every reconnect.
+  - A code that changed whenever someone rejoined would teach members to ignore it. This one
+    changes only when the set of devices does, which is what a substituted `dk` changes, whether
+    it came from a relay or from a token mint.
+- **The digits, without bias:**
+  - Take the 64 bytes as eight 8-byte big-endian numbers, and keep those below
+    floor(2^64 / 10^10) × 10^10.
+  - The first two kept give the two halves, each that number mod 10^10, zero-padded to 10
+    digits.
+  - A number is set aside with a chance of about 2 × 10^-10. If fewer than two of the eight are
+    kept, the hash is taken again with a counter byte after the domain string.
+  - It shows as 20 digits in 4 groups of 5, short enough to read aloud on the call.
+- **When it changes:** a device joins or leaves. A member who reconnects from the same device
+  leaves it as it was, and two members whose views differ by a hidden or swapped device see
+  different codes. The call window says when it changes, and reads it at
+  `relays.<H>.call.safety`, with how many devices it covers at `call.safety_members`.
 - **Who's who.** The window names each tile from the member's verified `call.token`: its `name`, its
   `sub` and a guest badge. A relay that lies about names is caught, unless TX.WTF itself lies. The
   safety code is for members who trust neither.
 
-### 4.6 What the relay sees
+### 4.6 As built (CR3)
 
-Who is in which call (each `sub`, as its token says), each member's device key, frame sizes and
-timing, and the clear fields: stream kind, codec, video size. It doesn't see audio, video or keys.
+The pieces:
+- the byte formats in `cvc/ariadne/conference/call_frame.h`: the hello's signed bytes, the wrap,
+  the SFrame header and frame, and the replay window;
+- each call link's session in `cvc/ariadne/conference/call_e2ee.h`;
+- the member's token check, `check_call_token_member`, in `cvc/net/call_token.h`.
 
-### 4.7 Growing into E3
+`relay_session` runs a call link's media through the session: it seals each frame it sends and
+opens each frame it takes. ARIADNE.md §9.8.10 is the guide. What this section left open, as CR3
+settled it:
+
+- **Acks are per pair.** In each receiver B's own subtree, `call.acks.<A>` is the decimal kid of
+  sender A's key that B holds. It's the `call.acks.<pid>` entry CR1's write gate takes. A sender
+  switches to its new key once every present verified member's `call.acks.<sender>` names it, or
+  1 s after a join, or at once after a leave.
+- **The sender's pid** is in the frame's associated data as `origin_node_id`. The receiver also
+  finds the key by it, and the relay pins it to the connection that sent the frame.
+- **The layer's byte is injective.** `MediaFrame.layer` is a `uint32` in the proto, carried by
+  both transports. The associated data holds it as one byte, so a sender refuses a layer above
+  255, and a receiver drops one before decrypting.
+- **The counter** is one 64-bit counter per sender key, across every stream and layer, starting at
+  0. It isn't kept across connections, and needn't be: a call's link connects once, and a new
+  connection is a new session with a new ephemeral key and new random sender keys. If the counter
+  ever reaches its end, a new key is made.
+- **A peer's new hello** (its next connection, taking over its silent pid) starts a new epoch.
+  Its old epoch's keys and records go (only that the epoch was replaced is kept), and it counts as
+  a join. So does a member that comes back
+  present with the hello it had, since it holds none of the keys made while it was away.
+- **Replay windows are per stream.** The 64-frame window is kept per (key, `stream_id`), since
+  `stream_id` is in the associated data, in the key's record. A frame that doesn't authenticate
+  adds none, so a relay inventing streams costs nothing. A key keeps windows for 16 streams at
+  most, since its sender picks the stream ids. A key that has gone is erased with its windows.
+- **A member that doesn't verify is checked again at most once a second,** or when what it shows
+  changes, so a bad token doesn't cost a check every frame.
+- **Only a call's link takes a call's token.** A `cvc-call.` token given any other way is refused:
+  through `token`, a `relay:` block, a credential, `env:` or `file:`. So is a `call-` room on a
+  room token's link. Otherwise the link's media would go in the clear.
+  - A link's token is one bearer token, however it was given. The WebSocket relay reads a comma as
+    a second subprotocol, so `x,cvc-call.…` would otherwise be offered as a call's token.
+- **Ending wipes the keys.** A call link that ends, refused or lost, wipes its keys then, not at
+  `relay-close`. A peer that fails a check has its pair keys wiped.
+- **The known answer.** `call_frame_test` pins one frame to bytes computed apart from libcvc
+  (Python's BLAKE2b and the cryptography package's ChaCha20-Poly1305).
+
+### 4.7 What the relay sees
+
+The relay sees:
+- who is in which call (each `sub`, as its token says) and each member's device key;
+- frame sizes and timing, and the clear fields: stream kind, codec, video size;
+- each member's `voice.talking` and `video.off`, which stay in the clear in the room's tree.
+
+It doesn't see audio, video or keys. What it can still do, as in SFrame:
+- **Forge, with a member's help.** Sender keys are symmetric, so a member who holds another's key
+  can, with the relay, forge frames as that member.
+- **Readmit a removed member for a day.** A member removed by TX.WTF can be readmitted by a
+  misbehaving relay until its token's `exp` is a day past, since members see no revocations.
+- **Show a newcomer's refusal in a long call.** A call longer than 24 h has a newcomer refuse a
+  long-present member's token.
+- **Cut off a sender's media to a member until its next rekey.** The relay can deliver a sender's
+  new wrap, the one made after a leave, before the leave itself. Then the leave's deadline expires
+  that new key, and the member gets `nokey` for the sender until the sender rekeys again. A relay can
+  deny service anyway; this is one more way.
+
+Real revocation, and TX.WTF checking that an app holds the device key it asks a token for, are
+later work.
+
+### 4.8 Growing into E3
 
 ARIADNE_WORLDS.md §13's E2 and E3 keep sender keys and SFrame-shaped media. What changes is how keys
 travel, over Double Ratchet sessions between long-term identity keys instead of per-call ephemeral

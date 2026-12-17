@@ -3,7 +3,11 @@
 #include "form_class.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cvc/state/state_exec/coverage.h>
+#include <cvc/state/state_exec/coverage_file.h>
+#include <iterator>
+#include <map>
 #include <utility>
 
 namespace cvc::state_exec {
@@ -13,9 +17,11 @@ namespace cvc::state_exec {
 void coverage_shard::call(const closure &cls) {
   const auto *first = cls.body.empty() ? nullptr : std::get_if<list_ptr>(&cls.body[0].v);
   if (first && *first)
-    function(first->get());
+    function(*first);
+  else if (cls.body_expr)
+    function_form(cls.body_expr);
   else
-    function_form(cls.body_expr.get());
+    function_form(static_cast<const void *>(nullptr)); // made without coverage: unmapped
 }
 
 // -- Origins ----------------------------------------------------------------------------------
@@ -94,11 +100,33 @@ struct coverage_registry::program_rec {
   std::vector<function_info> functions;
   std::unordered_map<std::uint32_t, std::uint32_t> function_by_body; // list index -> function
   std::unordered_map<std::uint32_t, std::uint32_t> function_by_form;
-  std::vector<origin_id> origins; // empty: <anonymous>
+  std::vector<origin_id> origins; // empty: <anonymous>, or credited by segment
   bool shared = false;
+  // With no origins of its own: a run of sibling lists, and every list in them, whose text was
+  // recorded (add_text), credited to that text's origins. By `first`.
+  struct segment {
+    std::uint32_t first = 0; // its lists' indices, first to last (pre-order: one range)
+    std::uint32_t last = 0;
+    std::uint32_t line = 0; // where it starts in the program's text
+    std::uint32_t column = 0;
+    std::vector<text_origin> origins;
+  };
+  std::vector<segment> segments;
   std::vector<std::uint64_t> form_hits; // by list index
   std::vector<std::uint64_t> arm_hits;  // by list_rec::arm_base + arm
   std::vector<std::uint64_t> function_hits;
+
+  // The segment list `list` is in, or null.
+  const segment *segment_of(std::uint32_t list) const {
+    const auto it = std::upper_bound(segments.begin(), segments.end(), list,
+                                     [](std::uint32_t l, const segment &s) { return l < s.first; });
+    if (it == segments.begin())
+      return nullptr;
+    const segment &s = *std::prev(it);
+    return list <= s.last ? &s : nullptr;
+  }
+  // Whether a hit on list `list` is anonymous: credited to no origin.
+  bool anonymous(std::uint32_t list) const { return origins.empty() && !segment_of(list); }
 };
 
 namespace {
@@ -114,6 +142,53 @@ std::string origin_text(const source_origin &o) {
   k += '\0';
   k += o.key_path;
   return k;
+}
+
+// Where `text` is once leading whitespace and `;` comments, and trailing whitespace, are left out
+// (from, to), and the 1-based line and column (in bytes, as the parser counts) of its start.
+struct trimmed_at {
+  std::size_t from = 0, to = 0;
+  std::uint32_t line = 1, column = 1;
+};
+trimmed_at trim_text(std::string_view text) {
+  trimmed_at t;
+  std::size_t bol = 0;
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const char c = text[i];
+    if (c == ';') {
+      while (i < text.size() && text[i] != '\n')
+        ++i;
+    } else if (std::isspace(static_cast<unsigned char>(c))) {
+      if (c == '\n') {
+        ++t.line;
+        bol = i + 1;
+      }
+      ++i;
+    } else {
+      break;
+    }
+  }
+  std::size_t to = text.size();
+  while (to > i && std::isspace(static_cast<unsigned char>(text[to - 1])))
+    --to;
+  t.from = i;
+  t.to = to;
+  t.column = static_cast<std::uint32_t>(i - bol + 1);
+  return t;
+}
+
+// Whether text[from, to) holds only whitespace and `;` comments.
+bool blank(std::string_view text, std::size_t from, std::size_t to) {
+  for (std::size_t i = from; i < to; ++i) {
+    if (text[i] == ';') {
+      while (i < to && text[i] != '\n')
+        ++i;
+    } else if (!std::isspace(static_cast<unsigned char>(text[i]))) {
+      return false;
+    }
+  }
+  return true;
 }
 } // namespace
 
@@ -144,6 +219,18 @@ void coverage_registry::add_text(std::string_view text, origin_id origin) {
   std::vector<origin_id> &ids = _texts[std::string(text)];
   if (std::find(ids.begin(), ids.end(), origin) == ids.end())
     ids.push_back(origin);
+  // And trimmed, for a program that holds it among other text (find_segments).
+  const trimmed_at t = trim_text(text);
+  if (t.to <= t.from)
+    return;
+  auto [it, fresh] = _trimmed.try_emplace(std::string(text.substr(t.from, t.to - t.from)));
+  if (fresh) {
+    ++_trimmed_sizes[it->first.size()];
+    _trimmed_longest = std::max(_trimmed_longest, it->first.size());
+  }
+  std::vector<text_origin> &at = it->second;
+  if (std::none_of(at.begin(), at.end(), [&](const text_origin &o) { return o.id == origin; }))
+    at.push_back({origin, t.line, t.column});
 }
 
 std::vector<coverage_registry::origin_id>
@@ -157,10 +244,11 @@ std::size_t coverage_registry::register_program(std::vector<value_t> forms, std:
                                                 std::vector<list_span> spans, origin_id origin) {
   // Classify outside the lock: it touches only `forms`.
   detail::classified_program classified = detail::classify_program(forms);
-  std::unordered_map<const void *, std::pair<std::uint32_t, std::uint32_t>> starts;
-  starts.reserve(spans.size());
+  std::unordered_map<const void *, const list_span *> span_of;
+  span_of.reserve(spans.size());
   for (const list_span &s : spans)
-    starts.try_emplace(s.list, s.line, s.column);
+    span_of.try_emplace(s.list, &s);
+  std::vector<list_span> by_index(classified.lists.size()); // each list's span, by its index
 
   auto rec = std::make_unique<program_rec>();
   rec->keep.reserve(classified.lists.size());
@@ -170,9 +258,10 @@ std::size_t coverage_registry::register_program(std::vector<value_t> forms, std:
     program_rec::list_rec r;
     r.parent = cl.parent;
     r.cls = cl.cls;
-    if (const auto it = starts.find(cl.list.get()); it != starts.end()) {
-      r.line = it->second.first;
-      r.column = it->second.second;
+    if (const auto it = span_of.find(cl.list.get()); it != span_of.end()) {
+      r.line = it->second->line;
+      r.column = it->second->column;
+      by_index[rec->lists.size()] = *it->second;
     }
     if (cl.cls.arms > 0) {
       r.arm_base = arms;
@@ -199,6 +288,8 @@ std::size_t coverage_registry::register_program(std::vector<value_t> forms, std:
     rec->origins.push_back(origin);
   } else if (const auto it = _texts.find(std::string(text)); it != _texts.end()) {
     rec->origins = it->second;
+  } else if (!_trimmed.empty()) {
+    find_segments(*rec, text, by_index);
   }
   rec->shared = rec->origins.size() > 1;
   const auto program = static_cast<std::uint32_t>(_programs.size());
@@ -206,6 +297,77 @@ std::size_t coverage_registry::register_program(std::vector<value_t> forms, std:
     _by_address.try_emplace(rec->keep[i].get(), location{program, i}); // the first one stays
   _programs.push_back(std::move(rec));
   return program;
+}
+
+void coverage_registry::find_segments(program_rec &p, std::string_view text,
+                                      const std::vector<list_span> &spans) const {
+  // Each list's lists, in order, and where its own end in the pre-order (its last descendant).
+  const auto n = static_cast<std::uint32_t>(p.lists.size());
+  std::vector<std::vector<std::uint32_t>> kids(n);
+  std::vector<std::uint32_t> top, subtree_end(n);
+  for (std::uint32_t i = 0; i < n; ++i) {
+    subtree_end[i] = i;
+    (p.lists[i].parent == npos ? top : kids[p.lists[i].parent]).push_back(i);
+  }
+  for (std::uint32_t i = n; i-- > 0;)
+    if (const std::uint32_t up = p.lists[i].parent; up != npos)
+      subtree_end[up] = std::max(subtree_end[up], subtree_end[i]);
+  const auto spanned = [&](std::uint32_t i) {
+    return spans[i].end > spans[i].offset && spans[i].end <= text.size();
+  };
+
+  // A level's lists, matched from the left: at each, the longest run of it and its next siblings
+  // whose text was recorded. At the top any run counts (a host joins texts one after another);
+  // inside a code form, only one that runs to the form's end (a host wraps a text in a form of
+  // its own, as a resident's loop holds its body), so a form that merely equals a recorded text
+  // is not credited to it. A code form no run covers is looked into in turn.
+  struct level {
+    const std::vector<std::uint32_t> *lists;
+    std::uint32_t parent;
+  };
+  std::vector<level> work{{&top, npos}};
+  while (!work.empty()) {
+    const level at = work.back();
+    work.pop_back();
+    const std::vector<std::uint32_t> &c = *at.lists;
+    for (std::size_t i = 0; i < c.size();) {
+      std::size_t best = c.size();
+      const std::vector<text_origin> *origins = nullptr;
+      if (spanned(c[i])) {
+        const std::size_t from = spans[c[i]].offset;
+        for (std::size_t j = i; j < c.size(); ++j) {
+          if (!spanned(c[j]))
+            continue;
+          const std::size_t len = spans[c[j]].end - from;
+          if (len > _trimmed_longest)
+            break;
+          if (at.parent != npos &&
+              !blank(text, spans[c[j]].end, spans[at.parent].end - 1)) // the form's `)`
+            continue;
+          if (!_trimmed_sizes.count(len))
+            continue;
+          if (const auto it = _trimmed.find(std::string(text.substr(from, len)));
+              it != _trimmed.end()) {
+            best = j;
+            origins = &it->second;
+          }
+        }
+      }
+      if (origins) {
+        p.segments.push_back(
+            {c[i], subtree_end[c[best]], spans[c[i]].line, spans[c[i]].column, *origins});
+        i = best + 1;
+        continue;
+      }
+      if (p.lists[c[i]].cls.kind == list_kind::code && spanned(c[i]) && !kids[c[i]].empty())
+        work.push_back({&kids[c[i]], c[i]});
+      ++i;
+    }
+  }
+  std::sort(p.segments.begin(), p.segments.end(),
+            [](const program_rec::segment &a, const program_rec::segment &b) {
+              return a.first < b.first;
+            });
 }
 
 const coverage_registry::location *coverage_registry::locate(const void *list) const {
@@ -254,29 +416,55 @@ coverage_registry::program_info coverage_registry::program(std::size_t program) 
   if (program >= _programs.size())
     return {};
   const program_rec &p = *_programs[program];
-  return {p.origins, p.shared, p.lists.size(), p.functions.size()};
+  return {p.origins, p.shared, p.lists.size(), p.functions.size(), p.segments.size()};
 }
 
-std::vector<coverage_key> coverage_registry::keys_of(const void *list) const {
-  std::lock_guard<std::mutex> lock(_mutex);
-  std::vector<coverage_key> out;
-  const location *at = locate(list);
-  if (!at)
-    return out;
-  const program_rec &p = *_programs[at->program];
-  const program_rec::list_rec &r = p.lists[at->list];
+void coverage_registry::keys_locked(const program_rec &p, std::uint32_t list,
+                                    std::vector<coverage_key> &out) const {
+  const program_rec::list_rec &r = p.lists[list];
   for (origin_id id : p.origins) {
     const source_origin &o = _origins[id - 1];
     const file_position pos = map_to_file(o, r.line, r.column);
     out.push_back({o.file, pos.line, pos.column, r.cls.kind, p.shared});
   }
+  if (!p.origins.empty())
+    return;
+  const program_rec::segment *s = p.segment_of(list);
+  if (!s || r.line < s->line)
+    return;
+  // Its place in the run, then in the text the run was recorded as (whose later lines are the
+  // run's), then in that text's file.
+  const std::uint32_t rel_line = r.line - s->line + 1;
+  const std::uint32_t rel_column = rel_line == 1 ? r.column - s->column + 1 : r.column;
+  for (const text_origin &t : s->origins) {
+    const source_origin &o = _origins[t.id - 1];
+    const file_position pos = map_to_file(o, t.line + rel_line - 1,
+                                          rel_line == 1 ? t.column + rel_column - 1 : rel_column);
+    out.push_back({o.file, pos.line, pos.column, r.cls.kind, s->origins.size() > 1});
+  }
+}
+
+std::vector<coverage_key> coverage_registry::keys_of(const void *list) const {
+  std::lock_guard<std::mutex> lock(_mutex);
+  std::vector<coverage_key> out;
+  if (const location *at = locate(list))
+    keys_locked(*_programs[at->program], at->list, out);
+  return out;
+}
+
+std::vector<coverage_key> coverage_registry::keys_of(std::size_t program,
+                                                     std::uint32_t list) const {
+  std::lock_guard<std::mutex> lock(_mutex);
+  std::vector<coverage_key> out;
+  if (program < _programs.size() && list < _programs[program]->lists.size())
+    keys_locked(*_programs[program], list, out);
   return out;
 }
 
 void coverage_registry::count_form(const location &at, std::uint64_t n) {
   program_rec &p = *_programs[at.program];
   p.form_hits[at.list] += n;
-  if (p.origins.empty())
+  if (p.anonymous(at.list))
     _anonymous_hits += n;
 }
 
@@ -385,6 +573,42 @@ coverage_registry::program_counts coverage_registry::counts(std::size_t program)
   }
   out.functions = p.function_hits;
   return out;
+}
+
+void coverage_registry::collect(coverage_file &out) const {
+  std::vector<coverage_record> &layer = out.layers["dsl"]; // measured, whatever ran
+  std::map<coverage_record_key, std::map<std::string, std::uint64_t>> records;
+  std::vector<coverage_key> keys;
+  const auto add = [&](const program_rec &p, std::uint32_t list, const char *kind,
+                       const std::string &counter, std::uint64_t n) {
+    keys.clear();
+    keys_locked(p, list, keys);
+    for (const coverage_key &k : keys)
+      if (k.line != 0)
+        records[{k.file, k.line, k.column, kind ? kind : to_string(k.kind), k.shared}][counter] +=
+            n;
+  };
+  std::lock_guard<std::mutex> lock(_mutex);
+  for (const auto &rec : _programs) {
+    const program_rec &p = *rec;
+    for (std::uint32_t i = 0; i < p.lists.size(); ++i) {
+      const program_rec::list_rec &r = p.lists[i];
+      if (const std::uint64_t n = p.form_hits[i];
+          n != 0 && (r.cls.kind == list_kind::code || r.cls.kind == list_kind::macro_template))
+        add(p, i, nullptr, "hits", n);
+      if (r.arm_base != npos)
+        for (std::uint32_t arm = 0; arm < r.cls.arms; ++arm)
+          if (const std::uint64_t n = p.arm_hits[r.arm_base + arm])
+            add(p, i, "branch", std::to_string(arm), n);
+    }
+    for (std::size_t f = 0; f < p.functions.size(); ++f)
+      if (const std::uint64_t n = p.function_hits[f];
+          n != 0 && p.functions[f].form < p.lists.size())
+        add(p, p.functions[f].form, "function", "calls", n);
+  }
+  layer.reserve(layer.size() + records.size());
+  for (auto &[k, c] : records)
+    layer.push_back({k, std::move(c)});
 }
 
 void coverage_registry::reset() {

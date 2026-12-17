@@ -187,7 +187,10 @@ def main() -> int:
 def run_arigl(a, d, port) -> int:
     """Two arigl members of one call, each with a token minted for its own device's key for the
     URL it dials: n81 on gRPC, in arigl's conference mode on the main room as well, and n82 on the
-    WebSocket. Both must print their ok line and exit 0."""
+    WebSocket. Both must print their ok line and exit 0. A third member (calls_e2e.cpp's `third`,
+    n83) joins once it can open both members' media, holds, and leaves: it finds every frame the
+    relay delivered SFrame-shaped and none in the clear, and the two must print the same safety
+    code after it has gone, another than the one they had with it."""
     def tool(*args) -> str:
         return subprocess.run([a.client, *args], capture_output=True, text=True,
                               check=True).stdout.strip()
@@ -207,13 +210,18 @@ def run_arigl(a, d, port) -> int:
         # The document's own budget and linger end it (call_media_arigl.ari: 200 s and 20 s, in
         # seconds); the frames (4800, 240 s at snapshot's 20 a second) only outlast them.
         args = [a.arigl, "snapshot", "--frames", "4800", "--png", os.path.join(d, name + ".png"),
-                a.arigl_doc, "--url", url, "--token", token, "--name", name, "--peer", peer]
+                a.arigl_doc, "--url", url, "--token", token, "--name", name, "--peer", peer,
+                "--keys", keys_json(d), "--issuer", "https://txwtf.test", "--third", "yes"]
         print(f"calls_e2e: arigl {name} on {url}" + (" and the conference" if conference else ""))
         sys.stdout.flush()
         procs.append((name, peer, subprocess.Popen(args, env=env, stdout=subprocess.PIPE,
                                                    stderr=subprocess.STDOUT, text=True,
                                                    encoding="utf-8", errors="replace")))
+    third = subprocess.Popen([a.client, "third", d, f"127.0.0.1:{port['grpc']}", "cr2bcall", "6"],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                             encoding="utf-8", errors="replace")
     status = 0
+    codes = {}
     for name, peer, p in procs:
         try:
             out, _ = p.communicate(timeout=240)
@@ -229,7 +237,41 @@ def run_arigl(a, d, port) -> int:
             print(f"calls_e2e: arigl {name} exited {p.returncode}" +
                   ("" if want in out else f", without {want!r}"))
             status = 1
+        m = re.search(rf"call_media_arigl {name}: safety ([0-9 ]{{23}}) after a third member came "
+                      r"and went \(with it ([0-9 ]{23})\)", out)
+        if not m:
+            print(f"calls_e2e: arigl {name} printed no safety code after the third member")
+            status = 1
+        else:
+            codes[name] = m.groups()
+    try:
+        tout, _ = third.communicate(timeout=60)
+    except subprocess.TimeoutExpired:
+        third.kill()
+        tout, _ = third.communicate()
+    print("---- third member ----")
+    print(tout)
+    if third.returncode != 0 or "calls_e2e third: PASSED" not in tout:
+        print(f"calls_e2e: the third member exited {third.returncode}")
+        status = 1
+    if len(codes) == 2:
+        (a1, a3), (b1, b3) = codes["n81"], codes["n82"]
+        if a1 != b1 or a3 != b3:
+            print(f"calls_e2e: the members' safety codes differ: n81 {a1} / {a3}, n82 {b1} / {b3}")
+            status = 1
+        elif a1 == a3:
+            print("calls_e2e: the safety code did not change with a third device")
+            status = 1
+        else:
+            print(f"calls_e2e: both members show safety {a1} (and {a3} with the third)")
     return status
+
+
+def keys_json(d) -> str:
+    """The test TX.WTF key set (calls_e2e.cpp wrote it), as a member's app has it from TX.WTF: a
+    call's link needs it for its end-to-end encryption (CR3)."""
+    with open(os.path.join(d, "keys.json"), encoding="utf-8") as f:
+        return f.read().strip()
 
 
 def run_ari(a, d, port) -> int:
@@ -249,6 +291,8 @@ def run_ari(a, d, port) -> int:
         "calls.token2": tool("mint", d, seed, url, "cr2call2", "78"),
         "calls.late": tool("mint", d, seed, url, "cr2call1", "79", "-60"),
         "calls.room": "ctest",
+        "calls.keys": keys_json(d),
+        "calls.issuer": "https://txwtf.test",
     }
     args = [a.ari, "test", "--tap", "--relay", f"grpc://127.0.0.1:{port['grpc']}", "--relay-room",
             "ctest"]

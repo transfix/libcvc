@@ -200,7 +200,8 @@ twins in different rooms with different scenes, in the conference mode cyprty us
 - **F2Dock** (§3) needs more than a move: today there is no engine library and no real server.
   - **The engine** is globbed into the executable, with all defaults inside `main()`.
     - It keeps its work queues in globals, so two jobs in one process corrupt each other.
-    - It calls `exit()` 55 times, including on a malformed input. One bad job kills the host.
+    - It calls `exit()` on a malformed input, so one bad job kills the host: 53 calls reachable
+      from the engine, mostly in the filter libraries rather than `src/f2dock` (§3.1).
     - It mutates its own inputs. The multi-state goldens bake that in.
   - **The XML-RPC "server" never calls the engine.** It writes a shell script that runs the
     F2Dock, GB-Rerank, MolSurf and PDB2PQR executables, and runs it inside `Submit`, blocking.
@@ -351,7 +352,8 @@ intrinsics, a job kind, and Ariadne components, wasm included.
 - **MultiresolutionSurface,** which links GPL FFTW; it could move to PocketFFT.
 - **libCG** (coarse-graining), which has no licence headers and uses GPL levmar; Eigen could
   replace levmar.
-- **ASpline and TriElement,** only if a boundary-element solver is planned.
+- **TriElement,** only if a boundary-element solver is planned. ASpline is no longer on this list:
+  QUAD generation needs it (§3.2, input preparation).
 - **AssemblyUtils and VirusAssembly,** which only test executables use.
 
 ### 2.4 What stays behind
@@ -373,7 +375,8 @@ intrinsics, a job kind, and Ariadne components, wasm included.
     surfaces.
   - **levmar** (GPL), **KIFMM3D** (GPL), **FastSummation** (its `fastsum.c` is GPL).
 - **Dead code:** Docking and F2DockAnimator (they can't build), PatchComplex, Interface (an older
-  copy of the filters), MolSurfAPI (its own `WARNING.txt` says to remove it), vis-lib,
+  copy of the filters), MolSurfAPI (its own `WARNING.txt` says to remove it; its QUAD path is
+  ASpline's, which is ported instead, §3.2), vis-lib,
   DynamicAdaptiveGrid and the small helpers.
 
 ### 2.5 Found on the way (for TexMol's own tracker)
@@ -495,8 +498,13 @@ parallelism is across rotations. PocketFFT measures 1.3–1.7× slower than FFTW
 - The adaptive pseudo-Gsol cutoff keeps function statics that are never reset (`:6227`), so even a
   second job run after the first differs.
 - `srand(time(NULL))` runs in `main` and in the cuckoo hash.
-- 55 `exit()` calls, including in filter constructors on an unreadable PQR or a parameter file
-  missing its QUAD keys.
+- 53 `exit()` calls reachable from the engine, including in filter constructors on an unreadable
+  PQR or a parameter file missing its QUAD keys. Measured 2026-12-17 over `libf2dock`'s link
+  closure in the default configuration, with comments and string literals stripped; they sit in
+  the filter libraries rather than the engine itself -- fast-GB 16, fast-LJ 10, fast-hydro 10,
+  fast-clash 8, fast-resCont 7, and only 2 in `src/f2dock`. `libmol` holds 100 more, which reach
+  the default path only if cyconv's D13 rules it back in, and the bundled test programs' own
+  `main()`s hold 6 that nothing in the engine reaches.
 - `dockingMain` centres and rotates the caller's coordinates in place, and rewrites the caller's
   grid parameters and rotations.
 
@@ -589,9 +597,25 @@ VolumeRover plan's §1.4 shape:
   a time is sliced as above. Both feed the same pose queue, so with the deterministic cutoff
   (below) the results don't depend on the mode.
 - **No exits:** `exit()` becomes exceptions, and the `printf`s become the warnings sink and
-  `app.log()`.
-- **Determinism:** the adaptive pseudo-Gsol cutoff is shared by all workers, so with more than one
-  thread its result can depend on scheduling (unverified). F1 makes it per-job, and offers a
+  `app.log()`. The scope is the whole link closure, not `src/f2dock`: 53 `exit()` and 590 console
+  writes (395 `printf`, 195 `fprintf`), of which the engine's own four translation units hold 2
+  and 359. Because a library that exits kills its host, this comes before `dock_params` and the
+  stepper: F3's in-process service and any embedding app need it first. F1's parts are listed
+  here without an order, and cyconv agreed to this one on 2026-12-17.
+- **No stray `main()`s reachable from the library.** `fast-GB`, `fast-LJ` and `fast-hydro` are
+  globbed from `*.cpp`, so their bundled test programs' `main()`s sit inside those static
+  libraries and resolve `main` ahead of `GTest::gtest_main` -- a test that links the engine runs
+  F2Dock's argument parser instead of its tests unless it defines its own `main()`, which is what
+  happened to `test_dock_context` in F2Dock#44. `libmol` and `hbondFilter` add three more if D13
+  rules them in. The engine's own command line is unaffected: `F2Dock.cpp` is the only `main()`
+  in `src/f2dock`, and F2Dock#45 leaves it out of the library.
+- **Determinism:** the adaptive pseudo-Gsol cutoff was shared across whole jobs, not just
+  workers, and F2Dock#44 verified the cause: `updatePseudoGsolCutoff()` locked the per-job
+  `pseudoGsolLock` while mutating three function statics, so two jobs in one process took
+  different locks over the same accumulators and the mutex ordered nothing, while
+  `maxAttempts += 2` was never reset, so a job's adaptation rate depended on whatever ran before
+  it in the process. Harmless while the engine is an executable running one job per process. F1
+  makes it per-job -- merged in #44 -- and offers a
   deterministic variant that does not depend on thread order. That variant is new behaviour,
   compared by tolerance, not exactly.
 - **Wasm:** a rotation costs 0.5–1.8 s natively, far too long for one frame, which is why a step
@@ -646,8 +670,17 @@ external programs, which the legacy server shells out to.
 - **TexMol's Blurmaps already has an `F2dGenerator`,** so the F2D step comes in-process with the
   Blurmaps port (§2.2). That is what makes docking in the browser possible: a browser can't run
   MolSurf.
-- **QUAD (surface quadrature) generation:** where its source lives is unverified. MolSurf is not
-  among TexMol's libraries. It is ported or rewritten on Blurmaps' skin surfaces once found.
+- **QUAD (surface quadrature) generation is in TexMol** (found 2026-12-17). MolSurf's
+  `-aSpline -quad` mode is `aSplineRawQuad()` in `src/MolSurfAPI/molsurf.cpp:172-178`, which
+  calls ASpline's `Triangle_Bezier_Patch_With_Quadrature`, `printRawnWithQuadrature` and
+  `printQuadratureResults`.
+  - **Licence:** `molsurf.cpp` and ASpline (`src/ASpline/ASpline.cpp`, `bezier.cpp` and
+    `quadrature.cpp`, about 1.8k lines, and `inc/ASpline/`) are UT 2011 under LGPL-2.1.
+    transfix/MolSurf, a mirror of CVC-Lab/MolSurf described as GPL v2, is not the copy to port.
+  - **What the port takes:** ASpline's Bezier patches and quadrature, run on Blurmaps' surfaces,
+    giving QUAD (and RAWN) in memory. MolSurfAPI is dead code (§2.4), so its wrapper stays
+    behind. ASpline needs TexMol's Utility and Geometry and LBIE_lib's `Geoframe`.
+  - **Not started;** no phase in §8 names it yet.
 - **PDB2PQR** stays a worker kind (`mol.pqr`) until a native replacement is worth writing
   (§9 item 5).
 
@@ -890,7 +923,7 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 | T5 Tunnels and secondary structure | M | PocketTunnel and SecondaryStructures on the cocone core (both cores, their tests and legacy A/Bs built); T5b: their CLI, pycvc, DSL, mesh_lab requests and components (built) | VolumeRover P1 (SecondaryStructures' licence settled 2026-11-21: LGPL-2.1) |
 | T6 Small pieces | S | Curvatures, ColorSurfaceByFunction, the DX volume reader | T1 |
 | F0 F2Dock fixes | S–M | §3.2 F0, in transfix/F2Dock. **Done, all five merged 2026-12-15/16, each on its own green run:** #43 configure accepts libcvc 3.3 through 4.x (`e45a1fa`; it has since taken 4.0.18 with no change, where `SameMajorVersion` would have broken again), #39 auto-detect and parser (`579d7bb`), #40 one output per state from uncentred coordinates (`357fbf9`), #41 `deg15.mtx` / `f2dock::fft` / NFFT3 opt-in (`2bd6ad6`), #42 PocketFFT goldens and four-thread runs (`01a6bad`). The package lanes' qhull blocker is cleared: qhull entered F2Dock's bundles with libcvc 4.x and its package carried no licence texts, so F2Dock's own licence gate stopped there until cy-pca/cvcpkg#673 shipped them as `8.0.2+cvc.4` — nothing in F2Dock changed for it. `GetOutput` dropped: the server is retired on the arisrvx side (F3) | — |
-| F1 `libf2dock` | L | §3.2 F1, with `dock_stepper` sliced within a rotation (T7 natively and under node, single-threaded included) | F0 |
+| F1 `libf2dock` | L | §3.2 F1, with `dock_stepper` sliced within a rotation (T7 natively and under node, single-threaded included). **Started 2026-12-16 in transfix/F2Dock, roughly ten increments:** #44 moved the engine's eleven pieces of per-process state into a per-job `DOCK_CONTEXT` (`62ee3631`, 10/10 green), which is the no-singletons scan F3 is gated on; #45 builds the engine's four non-`main` translation units as `libf2dock` (target `f2dock-engine`, open 2026-12-17). Next is `exit()` to exceptions and the warnings sink, ahead of `dock_params` and the stepper, because a library that exits kills its host. | F0 |
 | F2 F2Dock A/B | S | §3.2 F2 | F1 |
 | M0 Molecular types | M | Molecules, F2D / PQR / PDB / QUAD readers on the app, molecule scene nodes (cyconv's SDK-15) | VolumeRover P0a |
 | J0 `cvc::jobs` core | M | Kinds, specs from parameter tables, in-process executor running each kind's stepper as a sliced task (`result_job`), the published `jobs.*` layout, the store; works in a local app and the CLI with no server | VolumeRover P0b |

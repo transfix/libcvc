@@ -353,37 +353,39 @@ void hand_up(exec_context &ctx, evaluator_state &state, value_t &&v) {
 #define CVC_COVERAGE_HOOK __attribute__((noinline, cold))
 #endif
 
-// The list a frame evaluates: its form's element vector, the key a shard counts it under.
-const void *form_of(const eval_frame &f) { return std::get<list_ptr>(f.expr.v).get(); }
+// The list a frame evaluates: its form, whose element vector is the key a shard counts it under
+// (and which the shard keeps until it merges, so that the key names it alone until then).
+const list_ptr &form_of(const eval_frame &f) { return std::get<list_ptr>(f.expr.v); }
 
 // A list form reached step_init. A (begin ...) or a %-named call may be the evaluator's own (a
 // body of several forms, a program's forms, a finally clause; a for loop's %generator-next): it
 // counts as a form only if a program registered it. A user macro's call also counts its
 // template, which runs as it expands (ACV 2.3).
-CVC_COVERAGE_HOOK void count_form(coverage_shard &cov, const std::vector<value_t> &elems,
+CVC_COVERAGE_HOOK void count_form(coverage_shard &cov, const list_ptr &list,
                                   const evaluator_state &state) {
+  const std::vector<value_t> &elems = *list;
   const symbol *head = elems.empty() ? nullptr : std::get_if<symbol>(&elems[0].v);
   if (head) {
     const std::string &name = head->name;
     if (name == "begin" || (!name.empty() && name[0] == '%')) {
-      cov.evaluator_form(&elems);
+      cov.evaluator_form(list);
       return;
     }
     if (!state.user_macros.empty() &&
         detail::special_form_of(name) == detail::special_form::none) // a special form wins
       if (const auto it = state.user_macros.find(name); it != state.user_macros.end())
         if (const auto *body = std::get_if<list_ptr>(&it->second.second.v); body && *body) {
-          cov.macro_template(body->get());
+          cov.macro_template(*body);
           // defmacro's (begin ...) of a body of several forms: each of them is a template.
           const std::vector<value_t> &b = **body;
           const symbol *bh = b.empty() ? nullptr : std::get_if<symbol>(&b[0].v);
           if (bh && bh->name == "begin")
             for (std::size_t i = 1; i < b.size(); ++i)
               if (const auto *t = std::get_if<list_ptr>(&b[i].v); t && *t)
-                cov.macro_template(t->get());
+                cov.macro_template(*t);
         }
   }
-  cov.form(&elems);
+  cov.form(list);
 }
 
 // The decision form `f` evaluates took arm `arm` (coverage.h's decision_kind, in its order).
@@ -1371,7 +1373,7 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
   }
   auto &elems = **lp;
   if (coverage_shard *cov = coverage()) [[unlikely]] // DSL coverage: a form ran
-    count_form(*cov, elems, state);
+    count_form(*cov, *lp, state);
   if (elems.empty()) {
     pop_frame(state, make_list());
     return;

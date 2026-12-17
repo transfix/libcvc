@@ -7,6 +7,10 @@
  * line comments.  Reports parse errors with line/column information.  The
  * syntax is specified in docs/STATE_EXEC_GRAMMAR.md, which also lists where
  * this parser still differs from it.
+ *
+ * The same data can also be written as clew (docs/CLEW.md), with lines and
+ * indentation in place of most parentheses; clew_reader reads it, and
+ * parse_options::dialect selects it.
  */
 #ifndef CVC_STATE_EXEC_PARSER_H
 #define CVC_STATE_EXEC_PARSER_H
@@ -14,10 +18,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cvc/state/state_exec/types.h>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace cvc {
@@ -28,13 +34,16 @@ namespace cvc::state_exec {
 
 class coverage_registry; // coverage.h
 
-/// Where a parsed list starts in the text it was read from: the line and column (1-based, a
-/// column counted in bytes) of its `(`, or of the `'` that made a (quote x). The parser records
-/// these only for a parse with parse_options::coverage set.
+/// Where a parsed list is in the text it was read from: the line and column (1-based, a column
+/// counted in bytes) of its `(`, or of the `'` that made a (quote x), and the byte offsets of that
+/// character and of the one after the list's end. The parser records these only for a parse with
+/// parse_options::coverage set.
 struct list_span {
   const std::vector<value_t> *list = nullptr; ///< the list's element vector (its identity)
   std::uint32_t line = 0;
   std::uint32_t column = 0;
+  std::uint32_t offset = 0; ///< where it starts in the text
+  std::uint32_t end = 0;    ///< one past its last character
 };
 
 /// Parse error with location information.
@@ -49,6 +58,13 @@ public:
 private:
   std::size_t _line;
   std::size_t _col;
+};
+
+/// How a text is written: classic s-expressions, or clew (docs/CLEW.md), which reads into the same
+/// forms.
+enum class text_dialect {
+  sexp, ///< s-expressions (docs/STATE_EXEC_GRAMMAR.md)
+  clew, ///< lines and indented blocks around classic data (clew_reader)
 };
 
 /// Parser settings ("Parser settings" in docs/STATE_EXEC_GRAMMAR.md). Hosts keep them on the
@@ -81,6 +97,11 @@ struct parse_options {
   /// (none) lets the registry find the text's origins by the text itself
   /// (coverage_registry::add_text()).
   std::uint32_t origin = 0;
+
+  /// How the text is written. text_dialect::clew reads it with clew_reader: parse(), parse_all()
+  /// and script_reader alike. Clew is opt-in per text, so this is not a state-tree setting: a host
+  /// sets it for a text it knows is clew (a `.clew` file, an `.ari` field marked for it).
+  text_dialect dialect = text_dialect::sexp;
 };
 
 /// Resolve parser settings from a state tree, per key: `state_exec.schedulers.<scheduler_id>.
@@ -177,11 +198,66 @@ private:
   value_t parse_number_or_symbol(char first);
   // Append the input from here up to `stop` (no quote or escape in it) to `into`, moving past it.
   void skip_run(std::size_t stop, std::string &into);
+
+  // The clew reader reads each item with a parser and needs where the next one starts: it skips
+  // atmosphere and reads the position between items, never inside read().
+  friend class clew_reader;
+};
+
+/// Reads clew (docs/CLEW.md; the rules are "Clew" in docs/STATE_EXEC_GRAMMAR.md): classic data,
+/// laid out in logical lines and indented blocks. Each item is a classic datum, read by a
+/// `parser` over the same text; the reader adds only the lines and blocks around them, so the
+/// classic path is unchanged. Like the parser it is stackless (open lines are a heap stack) and
+/// resumable: read() stops after `budget` tokens, and open lines carry over between calls. A
+/// top-level form is complete when the next line at its column or to its left starts, or at the
+/// end of the text.
+class clew_reader {
+public:
+  explicit clew_reader(std::string_view input, const parse_options &opts = {});
+
+  /// Read until a top-level form completes, the input ends, or `budget` tokens have been read, as
+  /// parser::read() does.
+  /// @throws parse_error on syntax errors: the classic ones, a tab in indentation, a dedent to a
+  /// column that no open block uses, a `)` outside parentheses, `\` with other items on its line,
+  /// `<-` with no value, and lines nested past parse_options::max_depth.
+  parser::read_status read(value_t &out, std::size_t &budget);
+
+  /// With parse_options::coverage set: where each list read so far starts, the parenthesized ones
+  /// and the ones made from lines. Take them out (the reader's lists are left empty).
+  std::vector<list_span> take_spans();
+
+private:
+  /// An open logical line: its items so far and the values of its block's lines.
+  struct line {
+    std::uint32_t line_no = 0; ///< where its first item starts
+    std::uint32_t column = 0;
+    std::uint32_t block_column = 0; ///< its block's column; 0 until its block has a line
+    std::vector<value_t> items;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> item_at; ///< (line, column) per item
+    std::vector<value_t> block;
+  };
+
+  std::string_view _input;
+  parse_options _opts;
+  parser _parser;
+  std::vector<line> _open; // innermost last; its size is how deep the lines nest
+  bool _in_item = false;   // an item has started and the parser is reading it
+  std::uint32_t _item_line = 0, _item_column = 0; // where that item starts
+  std::size_t _last_end_line = 0; // the line the last item ended on; 0 before the first item
+  std::vector<list_span> _spans;  // coverage only: the lists made from lines
+
+  std::optional<value_t> start_line();
+  std::optional<value_t> close_line();
+  value_t line_value(line &l);
+  value_t make_line_list(std::vector<value_t> elements, std::uint32_t line_no,
+                         std::uint32_t column);
+  [[noreturn]] void error(const std::string &msg, std::size_t line_no, std::size_t column) const;
 };
 
 /// Reads a whole script a slice at a time. A scheduler drives it from a process's steps when
 /// parse_options::step_tokens is set. It owns its copy of the source, which its parser views, so
-/// it can be neither copied nor moved; hold it by pointer.
+/// it can be neither copied nor moved; hold it by pointer. A clew script (parse_options::dialect)
+/// is read with a clew_reader.
 class script_reader {
 public:
   script_reader(std::string source, const parse_options &opts);
@@ -201,6 +277,7 @@ private:
   std::string _source; // declared before _parser, which views it
   parse_options _opts;
   parser _parser;
+  std::unique_ptr<clew_reader> _clew; // a clew script's reader (it views _source too); else null
   std::vector<value_t> _forms;
   bool _registered = false; // with coverage: the script went to the registry (once)
 };

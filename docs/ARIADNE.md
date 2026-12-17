@@ -10957,7 +10957,7 @@ that joins relays has these verbs (ari, arigl, arigl-web):
 | verb | does |
 |---|---|
 | `(relay-device-key URL)` | this device's public key for the relay at URL, base64url, without connecting: the key its device proof shows there. The app sends it to TX.WTF as it accepts a call, and the token names it as `dk`. |
-| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`; or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. |
+| `(relay-open URL OPTS)` | opens a link and returns its handle, `rl1`, `rl2`, ... OPTS: `call`, a call token, sent as `cvc-call.<jwt>`, the room `call-<call>`, with `call_keys` (TX.WTF's `GET /calls/keys` JWK Set, as text) and `call_issuer` (its base URL); or `token`, a room token, with `room` (default `standup`); and `name`, the start of its participant id. |
 | `(relay-close H)` | closes it: `#t` when it was open. |
 | `(device-sign-challenge URL CHALLENGE)` | signs a TX.WTF instance's guest challenge with this device's key for URL, the instance's base URL, and returns `{key, signature}` in base64url. The signed bytes are built here: `txwtf-guest-v1`, a NUL, URL, a NUL and CHALLENGE as TX.WTF sent it, so a document can't sign anything else with the device's key. |
 
@@ -10967,6 +10967,23 @@ that joins relays has these verbs (ari, arigl, arigl-web):
 - **A call's link is one connection.** Its token is good for one, so once the relay refuses it or
   it is lost it has `ended`, with the relay's reason in `error` (`expired`, `full` or `refused`),
   and a new one takes a new token. A room token's link dials again as a `relay:` block's does.
+- **A call's media is end-to-end encrypted** (ARIADNE_CALLS.md §4). `relay-open` refuses a call's
+  link without `call_keys` and `call_issuer`: it fails closed.
+  - A member checks each other member's `call.token` with those keys. They are TX.WTF's, which
+    the app fetches from TX.WTF and never from the relay. It also checks that the token's `dk` is
+    the relay's `device.key` for that member, and that the member's hello is signed by it.
+  - Only then does it hand that member its sender key, and open that member's frames.
+  - The relay carries the frames and the keys' wraps, and can open neither.
+  - **The state, under `relays.<H>.call`:**
+    - `e2ee`: `waiting` until another member verifies, then `on`; or `refused: ...` when this
+      member's own token doesn't verify under `call_keys`;
+    - `members.<pid>.{name, sub, guest, verified}`, from each member's verified token;
+    - `safety`, the code to compare on the call.
+  - **Each member's frames** are counted at `relays.<H>.media.<pid>.e2ee.{ok, failed, nokey}`.
+  - Until this member holds a member's key, that member's frames are dropped, and nothing is sent
+    in the clear.
+  - **The known limit:** a member removed by TX.WTF can be readmitted by a misbehaving relay for a
+    day after its token's `exp`, since members see no revocations.
 - **The room verbs** take a link's handle as their room: `room-join` (on a call's link it only
   takes the handle, since the relay joined the member), `room-roster`, `room-bridged-rev` and the
   chat verbs, which send through the link (§5.16). A call room has no chat; its text chat is
@@ -12492,7 +12509,7 @@ default, every hook is one null check, and a browser build never turns it on. Ea
 shard when it is destroyed: `DIR/<host>-<pid>-<seq>.json`, format `ari-coverage/1`, keyed by file, line, column and kind,
 never by address. A sandboxed application in a process of its own (ARIADNE_SHELL_SH17.md) is
 passed the variable and writes its own shard, its programs counted at the lines the shell
-loaded them from. A shard has two layers:
+loaded them from. A shard has three layers:
 
 - `parse`: each element the loader read (a block, a widget, an `include:`/`load:`/`mounts:` site,
   a scene node, a `use:`, a `data:` or `import:` entry, a `functions:` form, a key of a settings
@@ -12503,7 +12520,16 @@ loaded them from. A shard has two layers:
   and `disabled_when` seen truthy and seen falsy; and each document program (`init:`, an `on:`
   handler, a resident, a `tests:` case) started, ended ok, raised, killed (a cap, a syntax error)
   or parked at least once. A program is found by its text; text written in more than one place
-  counts at each (`--strict` in the report counts it at none).
+  counts at each (`--strict` in the report counts it at none);
+- `dsl`: what the state_exec code ran, where it is written: each code form (`hits`), each arm a
+  decision took (`branch`, counters `0`, `1`, ...: `if`'s then and else, `and`/`or`'s deciding
+  operand, `while`/`for`/`try`/`with-lock`'s), and each function called (`function`, `calls`, at
+  its `defun` or `lambda`). It counts every lane: the app's exec scheduler, each document's group
+  with its action and spawn groups, `init:`, and the predicates' read lane. A program the runtime
+  joins of several texts (its scope's `functions:` ahead of it, a resident's body inside its loop)
+  is credited text by text, each where it is written; a form it built itself is anonymous (the
+  shard's `anonymous` count), and one no program parsed (a list a program made and `eval`ed, a
+  macro's expansion) is `unmapped`.
 
 `ari coverage report --code-base FILE --shards DIR --lcov OUT.info [--summary OUT.md]
 [--map FROM=TO]... [--strict] [--root DIR]` adds the shards up over a code base
@@ -12511,12 +12537,16 @@ loaded them from. A shard has two layers:
 and walks each of its files as the loader reads it, so a file no run loaded counts at 0 %. A line
 is covered by the strongest rule for what starts on it: a realizable element (a widget, a site, a
 scene node, a mount, a `data:` entry) when it was realized, else any element when it was read.
-The lcov has `DA` for those lines, `BRDA` for each predicate's two arms and `FN`/`FNDA` for each
-document program (by its key path); the summary leads with the gated areas' document %, then
-parsed %, realized %, branches and programs by area and by file. A line a DSL form starts on gets
-no `DA` until a shard has the DSL layer, which the state_exec side adds: it is not measured, so
-neither covered nor uncovered. `--map` rewrites the files the shards name (an installed path to
-the source tree's). `src/ari/ari_coverage_test.cpp` and `src/cvc/tests/ariadne_doc_coverage_test.cpp`
+A line a DSL code form starts on is covered when the most any form on it ran is above 0; the
+report finds those forms, each decision's arms and each function by parsing the document's DSL
+text as a run does (`state_exec/coverage_report.h`), so a form never run counts at 0. The lcov has
+`DA` for those lines, `BRDA` for each predicate's two arms and each DSL decision's arms (`-` for
+a decision never reached), and `FN`/`FNDA` for each document program (by its key path) and each
+DSL function (by its name; a name used twice in a file gets `@line:column`, as each `lambda`
+does). The summary leads with the gated areas' document %, then parsed %, realized %, branches,
+functions and programs by area and by file. Until a shard has the DSL layer, a DSL line gets no
+`DA` and no DSL branch or function is listed: it is not measured, so neither covered nor
+uncovered. `--map` rewrites the files the shards name (an installed path to the source tree's). `src/ari/ari_coverage_test.cpp` and `src/cvc/tests/ariadne_doc_coverage_test.cpp`
 cover it.
 
 Interactive behaviour, keys and both terminal backends are tested by driving `ari run` in tmux,

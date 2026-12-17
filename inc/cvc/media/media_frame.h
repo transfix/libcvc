@@ -39,6 +39,9 @@ struct media_frame {
   double pts_seconds = 0.0;      // producer presentation timestamp
   std::uint32_t sample_rate = 0; // audio (0 for video)
   std::uint32_t channels = 0;
+  // The encoding: 0 the full one, 1 a reduced one (a camera's second layer, ARIADNE_CALLS.md §4.4).
+  // In a call it is in the frame's associated data as one byte, so at most 255 there.
+  std::uint32_t layer = 0;
   std::vector<std::uint8_t> payload; // one whole frame
   // On a relay, the call whose room the frame came from ("" for the relay's main room): set by the
   // transport that took it in, never sent. The relay delivers it only to the other connections of
