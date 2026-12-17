@@ -284,7 +284,11 @@ void exec_router::register_prefix(const group_ref &group, std::string prefix) {
   // no-op is posted to it, outside the router's lock, and its driver pumps it once: a `taken` of
   // no broadcast (ids are never 0), which applies as nothing. Whether it does is read under its
   // token, tried and never waited for; held by another thread, the no-op is posted all the same
-  // (the holder may not publish). A group 0 holding no message and publishing no count needs no
+  // (the holder may not publish). The try holds the token for the read, on this thread, as
+  // pycvc's run_all and kill_owner's drain_group0 hold it from other threads (F-E): a frame that
+  // tries it then skips group 0 once (exec_pump_frame, Ariadne's drain), and a debug or
+  // CVC_EXEC_VERIFY host calling group 0 unowned then fails verification (kPumpedElsewhereError),
+  // as with those: a host's race. A group 0 holding no message and publishing no count needs no
   // pump: its next publish would change nothing. None for a registration with the router on
   // already: group 0 recorded its changes meanwhile. No memory for it: no wake, and the counts
   // wait for group 0's next run loop, as before.
