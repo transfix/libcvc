@@ -2899,6 +2899,67 @@ TEST(CoordinatorPool, TotalStepsStayCumulativeAcrossReaps) {
   }
 }
 
+// --- S2c (F3) ---
+// The coordinator fixes of the skeptic's pass (reviews/skeptic.md), each test naming its finding.
+// What a job's callback or the pump hook uses is declared before the world, so it goes last.
+
+// Skeptic F-A: service_jobs called from a job's callback, which runs in pool work (inline in the
+// outer service_jobs' pump at threads 0, a host entry at threads 2), does nothing and returns
+// false; the outer call, or the next, starts what was queued. Own job J's on_complete has another
+// thread queue own job Q, then calls service_jobs. That call took Q (true) and started it inside
+// the pump, where its execute threw K-2 (threads 0): Q was lost, with a log line only.
+TEST(CoordinatorPool, ServiceJobsFromACallbackLosesNoJob) {
+  for (const unsigned threads : {0u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    using jg = exec_coordinator::job_group;
+    std::optional<bool> nested; // what the callback's service_jobs returned
+    std::string nested_threw, outer_threw;
+    submit_result q;
+    std::atomic<bool> q_done{false};
+    o_world w(threads);
+    w.coord.attach_pool(w.app, 1);
+    execute_options j = w.job("j");
+    j.on_complete = [&](value_t) {
+      std::thread([&] {
+        execute_options o = w.job("q");
+        o.on_complete = [&](value_t) { q_done = true; };
+        q = w.coord.submit(kOCount, o, jg::own);
+      }).join();
+      try {
+        nested = w.coord.service_jobs();
+      } catch (const std::exception &e) {
+        nested_threw = e.what();
+      }
+    };
+    const submit_result r = w.coord.submit(kOCount, j, jg::own);
+    ASSERT_TRUE(r.accepted) << r.error;
+    ASSERT_GE(r.pid, 0);
+    const auto end = std::chrono::steady_clock::now() + kOCeiling;
+    while (!(w.ends.count() == 2 && q_done) && std::chrono::steady_clock::now() < end) {
+      try {
+        w.coord.service_jobs();
+      } catch (const std::exception &e) {
+        outer_threw = e.what();
+      }
+      w.pool().wait_for_work(0.0005);
+    }
+    EXPECT_TRUE(q_done) << "Q never ran; " << w.seen();
+    ASSERT_TRUE(nested.has_value()) << "the callback's service_jobs threw: " << nested_threw;
+    EXPECT_FALSE(*nested) << "the callback's service_jobs did work";
+    EXPECT_EQ(outer_threw, "");
+    EXPECT_TRUE(q.accepted) << q.error;
+    EXPECT_EQ(q.pid, -1) << "Q was not queued";
+    EXPECT_TRUE(w.ends.status(r.pid) == process_status::terminated) << w.seen();
+    {
+      std::lock_guard<std::mutex> lock(w.ends.m);
+      EXPECT_EQ(w.ends.ended.size(), 2u);
+      for (const auto &[pid, status] : w.ends.ended)
+        EXPECT_TRUE(status == process_status::terminated) << pid;
+    }
+    EXPECT_TRUE(w.until([&] { return w.attached() == 1u; })) << "an own group stayed; " << w.seen();
+  }
+}
+
 // --- S2c: across groups (S2.md 4) ---
 //
 // K's case (S2c.6: AR-7), written against S2c.0's declarations (exec_coordinator::attach_pool,

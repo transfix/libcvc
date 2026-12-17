@@ -189,15 +189,16 @@ public:
   /// with the own-group jobs queued or being started; a job that ended and was not reaped yet
   /// counts no longer (the sync path counts it until its reap).
   void attach_pool(cvc::app &app, int groups = 0);
-  /// The attaching thread, outside a pump of the job groups: service them once
-  /// (spawn_set::service), reap the jobs that ended (under each group's token), and destroy own
-  /// groups left with no process. Whether it did anything. Nothing with no pool attached.
-  /// A job's callback that runs inside it (pool work: here, in a pool callback or a pump of the
-  /// coordinator's groups) has its own-group submissions queued for the next call, and its
-  /// detach_pool refused. A failed job group is attached again; one whose attach throws is tried
-  /// again at each call, and what is placed there is killed meanwhile (the set still places in it).
-  /// A failed group that is not the coordinator's (one the host attached on this thread) is logged
-  /// and left detached: a host attaches no other group on the coordinator's attaching thread.
+  /// The attaching thread: service the job groups once (spawn_set::service), reap the jobs that
+  /// ended (under each group's token), and destroy own groups left with no process. Whether it did
+  /// anything. Nothing with no pool attached.
+  /// Nothing (false) inside pool work: a callback's call waits for the next one. A job's callback
+  /// that runs inside it (pool work: here, in a pool callback or a pump of the coordinator's
+  /// groups) has its own-group submissions queued for the next call, and its detach_pool refused.
+  /// A failed job group is attached again; one whose attach throws is tried again at each call,
+  /// and what is placed there is killed meanwhile (the set still places in it). A failed group
+  /// that is not the coordinator's (one the host attached on this thread) is logged and left
+  /// detached: a host attaches no other group on the coordinator's attaching thread.
   bool service_jobs();
   /// The attaching thread, outside pool work (service_jobs, a pool callback, a pump of the
   /// coordinator's groups; std::logic_error there, before anything is torn down): kill this

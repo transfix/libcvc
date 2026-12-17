@@ -548,6 +548,11 @@ bool exec_coordinator::service_jobs() {
   if (!ps)
     return false;
   assert(ps->on_attaching_thread() && "exec_coordinator::service_jobs: not the attaching thread");
+  // Nothing inside pool work (skeptic F-A): a job's callback that calls it waits for the next call.
+  // A pass inside another would start own groups inside a pump (K-2, the job lost) or destroy one
+  // the outer pass is reaping; the outer pass, or the next, does the work.
+  if (ps->in_pool_work())
+    return false;
   cvc::exec_pool &pool = ps->app->exec_pool();
   bool did = false;
   // Pool work until it returns (the pool_state comment): a job's callback run here queues its
