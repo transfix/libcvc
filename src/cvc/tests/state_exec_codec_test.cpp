@@ -566,6 +566,46 @@ TEST_F(EvaluatorStateCodecTest, StateStillReadingItsScript) {
   EXPECT_EQ(std::get<int64_t>(ev->run(restored).v), 42);
 }
 
+TEST_F(EvaluatorStateCodecTest, AClewScriptStillBeingReadIsReadAsClewAfterARestore) {
+  // A snapshot taken mid-read keeps the script's dialect: read again as s-expressions, this
+  // script would be the four forms x, <-, 20 and (+ x 22)... and fail on the unbound x.
+  parse_options popts;
+  popts.step_tokens = 2;
+  popts.dialect = text_dialect::clew;
+  const std::string script = "x <- 20\n+ x 22\n";
+  auto state = ev->create_state(script, nullptr, popts);
+  ev->step(state); // part way through reading
+  ASSERT_TRUE(state.reading);
+
+  auto &node = ctx.root()("__es_reading_clew__");
+  encode_evaluator_state(node, state);
+  EXPECT_EQ(node("reading")("dialect").value(), "clew");
+  auto restored = decode_evaluator_state(node);
+  ASSERT_TRUE(restored.reading);
+  EXPECT_EQ(restored.reading->source(), script);
+  EXPECT_EQ(restored.reading->options().dialect, text_dialect::clew);
+
+  ASSERT_TRUE(restored.global_env);
+  environment_ptr root_env = restored.global_env;
+  while (root_env->outer)
+    root_env = root_env->outer;
+  const auto builtins_env = builtins::make_default_environment(); // must outlive the loop
+  for (auto &[name, val] : builtins_env->bindings)
+    root_env->set(name, val);
+  EXPECT_EQ(std::get<int64_t>(ev->run(restored).v), 42);
+
+  // An s-expression script's snapshot has no dialect, as before clew.
+  parse_options classic;
+  classic.step_tokens = 2;
+  auto other = ev->create_state(std::string("(set x 20) (+ x 22)"), nullptr, classic);
+  ev->step(other);
+  ASSERT_TRUE(other.reading);
+  auto &other_node = ctx.root()("__es_reading_sexp__");
+  encode_evaluator_state(other_node, other);
+  EXPECT_EQ(other_node.findDescendant("reading.dialect"), nullptr);
+  EXPECT_EQ(decode_evaluator_state(other_node).reading->options().dialect, text_dialect::sexp);
+}
+
 TEST_F(EvaluatorStateCodecTest, PausedState) {
   // Run a program partially (10 steps of a loop)
   auto state =

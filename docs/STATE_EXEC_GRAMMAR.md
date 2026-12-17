@@ -15,6 +15,10 @@ From P2 on, the parser is built from this declaration. Each production below bec
 [PEGTL](https://github.com/taocpp/PEGTL) rule with the same name in
 `src/cvc/state/state_exec/grammar.h`, and `state_exec_grammar_test` checks that the names match.
 
+The same data can also be written as [clew](#clew), with lines and indentation in place of most
+parentheses. [docs/CLEW.md](CLEW.md) is the guide for writing it. The [Clew](#clew) section below
+is its reference.
+
 ## Notation
 
 The grammar uses the [W3C EBNF notation](https://www.w3.org/TR/xml/#sec-notation): `::=` defines
@@ -429,6 +433,85 @@ touching the quote, or the `#` fence of a raw string. `ab"x"` is the symbol `ab`
 string `x`, and `r#foo` is a symbol. Once a datum starts with `b"`, `r"`, `br"` or a prefix,
 hashes and `"`, it is a string literal, and leaving it unterminated is an error.
 
+## Clew
+
+Clew writes the data above in logical lines and indented blocks. A clew text reads into the same
+values as the classic text it stands for, so a program runs, steps, snapshots and reports coverage
+the same either way.
+
+`clew_reader` (`parser.h`) reads it. Set `parse_options::dialect` to `text_dialect::clew` to have
+`parse()`, `parse_all()` and `script_reader` use it. Nothing selects clew by default, and nothing
+guesses it from the text.
+
+**Items.** A clew text is a sequence of items separated by `atmosphere`. Each item is one
+`datum` of the grammar above, and the classic reader reads it. Inside an item the classic rules
+apply unchanged, so newlines and indentation inside parentheses, strings and quotes mean nothing.
+
+**Logical lines.**
+- An item starts a logical line when the item before it ended on an earlier physical line.
+- Otherwise it continues that item's logical line. So the items after a multi-line datum's last
+  `)`, on the same physical line, belong to the line the datum started.
+- A line's column is its first item's column. Columns are 1-based and counted in bytes, as
+  `parse_error` counts them.
+- Blank lines and comment lines start nothing.
+
+**Blocks.**
+- A line's block is the lines after it that start right of its column, up to the next line that
+  starts at or left of it.
+- The block's lines all start at one column, the column of its first line. Each line of the block
+  is one element of the line's value.
+
+**The top level.** Top-level lines may start at any column. A line at or left of the current
+top-level line's column starts the next top-level form, and a line right of it is in its block.
+
+**A line's value:**
+
+| Line | Value |
+|---|---|
+| `\` and nothing else | a list of its block's values, with no head; `()` with no block |
+| second item `<-` or `<<-`: `a <- r…` | `(<- a R)` or `(<<- a R)`. `R` is the rest of the line and its block, read as a line of its own: one item and no block is that item, no item and one block line is that line's value, and anything else is a list of the items and then the block's values |
+| one item, no block | the item |
+| anything else | a list of its items, then one element per line of its block |
+
+`<-`, `<<-` and `\` have this meaning only as items of a line. Inside parentheses they are
+ordinary symbols, so `(x <- y)` is a three-element list.
+
+**Errors.** Each is a `parse_error` with the line and column shown.
+
+| Message | When | Position |
+|---|---|---|
+| `tab in indentation` | a tab before a line's first item | the tab |
+| `dedent to column N matches no open block` | a line left of the block it would join, but right of that block's parent line | the line's first item |
+| `unexpected ')' outside parentheses` | a `)` where an item would start | the `)` |
+| `` `\` (a group) must be alone on its line `` | `\` with other items on its line | the `\` |
+| `<- with no value`, `<<- with no value` | `a <-` with nothing after it and no block | the `<-` |
+| `lines nested deeper than N levels (state_exec setting parser.max_depth)` | blocks nested past `max_depth` | the line's first item |
+
+An item's own errors are the classic ones, at the same positions. `max_depth` bounds how deeply
+lines nest, and separately how deeply each item's lists and quotes nest.
+
+**Positions.** With `parse_options::coverage` set, each list gets a start, as classic lists do:
+- a list made from a line starts at the line's first item;
+- a `<-` line's `R`, when it is a list, starts at its first item after the `<-`, or at the line
+  when `R` is only its block;
+- a `\` group starts at the `\`;
+- a parenthesized list starts at its `(`, as in classic text.
+
+**Reading in slices.** Like `parser`, `clew_reader` is stackless: its open lines are a heap stack.
+It is also resumable: `read(out, budget)` counts only the items' tokens. A top-level form is
+complete when the next line at or left of its column starts, or when the text ends. So a scheduler
+reads a clew script in slices with `parser.step_tokens`, as it reads classic text. A process
+snapshotted while reading keeps the script's dialect (`reading.dialect` in the snapshot).
+
+**Classic text read as clew.** Clew is almost a superset of the classic text:
+- a script with one top-level form per line, whose continuation lines are inside its parentheses,
+  reads the same;
+- several top-level forms on one line read as one list of them;
+- a form followed by a more deeply indented one reads as a list of both.
+
+`state_exec_corpus_test` reads every corpus script both ways and pins the few that differ. Clew
+stays opt-in because of them.
+
 ## Changes from the pre-grammar parser
 
 Phase P1b adds the nesting limit and the parser settings to the hand-written parser. Phase P2
@@ -501,6 +584,11 @@ These were considered and left out. Each would need its own decision:
   drawn from the `.ari` files, the docs' `lisp` blocks, the C++ test sources and the pycvc tests.
   It compares each parse with `state_exec_corpus/expected.txt`, so a parser change cannot alter
   how an existing script reads without that file changing in the same PR.
+  - It also reads each corpus script as clew and pins the scripts that read differently.
+  - It checks that every `clew` block in the docs reads as the same forms as the `lisp` block
+    before it.
+- `src/cvc/tests/state_exec_parser_test.cpp` has the clew reader's cases (`ClewReader.*`): each
+  rule, each error and its position, the top level, and reading in slices.
 
 To regenerate the corpus after adding scripts, run the extractor (it needs PyYAML), then rewrite
 the expected parses:

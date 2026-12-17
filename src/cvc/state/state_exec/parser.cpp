@@ -16,6 +16,16 @@ namespace cvc::state_exec {
 // -- Free functions ----------------------------------------------------------
 
 value_t parse(const std::string &input, const parse_options &opts) {
+  if (opts.dialect == text_dialect::clew) { // the first top-level form, as for s-expressions
+    clew_reader r(input, opts);
+    std::size_t unlimited = static_cast<std::size_t>(-1);
+    value_t result;
+    if (r.read(result, unlimited) != parser::read_status::datum)
+      result = nil_value();
+    if (opts.coverage)
+      opts.coverage->register_program({result}, input, r.take_spans(), opts.origin);
+    return result;
+  }
   parser p(input, opts);
   auto result = p.parse_expr();
   if (opts.coverage)
@@ -24,6 +34,16 @@ value_t parse(const std::string &input, const parse_options &opts) {
 }
 
 std::vector<value_t> parse_all(const std::string &input, const parse_options &opts) {
+  if (opts.dialect == text_dialect::clew) {
+    clew_reader r(input, opts);
+    std::vector<value_t> results;
+    std::size_t unlimited = static_cast<std::size_t>(-1);
+    for (value_t form; r.read(form, unlimited) == parser::read_status::datum;)
+      results.push_back(std::move(form));
+    if (opts.coverage)
+      opts.coverage->register_program(results, input, r.take_spans(), opts.origin);
+    return results;
+  }
   parser p(input, opts);
   std::vector<value_t> results;
   while (!p.at_end()) {
@@ -248,19 +268,23 @@ template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std
 // -- script_reader -------------------------------------------------------------
 
 script_reader::script_reader(std::string source, const parse_options &opts)
-    : _source(std::move(source)), _opts(opts), _parser(_source, opts) {}
+    : _source(std::move(source)), _opts(opts), _parser(_source, opts) {
+  if (opts.dialect == text_dialect::clew)
+    _clew = std::make_unique<clew_reader>(_source, opts);
+}
 
 bool script_reader::step(std::size_t budget) {
   for (;;) {
     value_t form;
-    switch (_parser.read(form, budget)) {
+    switch (_clew ? _clew->read(form, budget) : _parser.read(form, budget)) {
     case parser::read_status::datum:
       _forms.push_back(std::move(form));
       break;
     case parser::read_status::end:
       if (_opts.coverage && !_registered) {
         _registered = true;
-        _opts.coverage->register_program(_forms, _source, _parser.take_spans(), _opts.origin);
+        _opts.coverage->register_program(
+            _forms, _source, _clew ? _clew->take_spans() : _parser.take_spans(), _opts.origin);
       }
       return true;
     case parser::read_status::more:
