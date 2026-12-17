@@ -28,13 +28,16 @@ namespace cvc::state_exec {
 
 class coverage_registry; // coverage.h
 
-/// Where a parsed list starts in the text it was read from: the line and column (1-based, a
-/// column counted in bytes) of its `(`, or of the `'` that made a (quote x). The parser records
-/// these only for a parse with parse_options::coverage set.
+/// Where a parsed list is in the text it was read from: the line and column (1-based, a column
+/// counted in bytes) of its `(`, or of the `'` that made a (quote x), and the byte offsets of that
+/// character and of the one after the list's end. The parser records these only for a parse with
+/// parse_options::coverage set.
 struct list_span {
   const std::vector<value_t> *list = nullptr; ///< the list's element vector (its identity)
   std::uint32_t line = 0;
   std::uint32_t column = 0;
+  std::uint32_t offset = 0; ///< where it starts in the text
+  std::uint32_t end = 0;    ///< one past its last character
 };
 
 /// Parse error with location information.

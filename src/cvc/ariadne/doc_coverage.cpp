@@ -10,6 +10,7 @@
 #include <cvc/core/app.h>
 #include <cvc/core/config.h>  // CVC_VERSION_STRING, the shard's version
 #include <cvc/core/process.h> // self_path: the shard's host
+#include <cvc/state/state_exec/async_scheduler.h>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -327,17 +328,10 @@ std::vector<doc_coverage::predicate_place> doc_coverage::predicate_places() cons
 }
 
 std::vector<std::uint32_t> doc_coverage::program_origins(std::string_view text) const {
-  std::vector<se::coverage_registry::origin_id> ids;
-  if (!_dsl)
-    return ids;
-  ids = _dsl->origins_of_text(text);
-  // The functions of its scope may come first (FunctionScope::prelude: each (defun ...) and a
-  // newline, as init: runs): the program is the text after one of those newlines, the first that
-  // was written somewhere.
-  for (std::size_t at = text.find('\n'); ids.empty() && at != std::string_view::npos;
-       at = text.find('\n', at + 1))
-    ids = _dsl->origins_of_text(text.substr(at + 1));
-  return ids;
+  // The program's own text: a host that runs its scope's functions ahead of it counts it by its
+  // own (run_init's cov_text), and the DSL registry credits those functions where they are
+  // written (coverage_registry::add_text).
+  return _dsl ? _dsl->origins_of_text(text) : std::vector<se::coverage_registry::origin_id>{};
 }
 
 void doc_coverage::program_event(std::string_view text, int what) {
@@ -463,6 +457,7 @@ se::coverage_file coverage_tables::shard() const {
   f.unmapped = dsl.unmapped();
   f.anonymous = dsl.anonymous_hits() + doc.anonymous();
   doc.collect(f);
+  dsl.collect(f); // the DSL layer: what the schedulers bound to it ran, merged so far
   return f;
 }
 
@@ -484,10 +479,22 @@ struct coverage_slot {
   std::mutex m;
   std::unique_ptr<coverage_tables> tables;
   std::atomic<coverage_tables *> on{nullptr};
-  bool env_read = false; // enable_exec_coverage_from_env has looked (once per app)
+  bool env_read = false;     // enable_exec_coverage_from_env has looked (once per app)
+  cvc::app *bound = nullptr; // bind_exec_coverage bound this app's exec scheduler
   coverage_slot() = default;
   coverage_slot(const coverage_slot &) = delete;
   coverage_slot &operator=(const coverage_slot &) = delete;
+  // As the app stops (first thing in ~app, its scheduler still whole and no longer pumped): the
+  // exec scheduler's counts merged and its shard unbound, since this slot, and the registry with
+  // it, goes before the scheduler does. What the shard then says is all it counted.
+  void app_stop() {
+    std::lock_guard<std::mutex> lock(m);
+    if (!bound)
+      return;
+    if (se::async_scheduler *s = bound->exec_scheduler_probe())
+      s->set_coverage(nullptr); // merges first
+    bound = nullptr;
+  }
   ~coverage_slot() {
     if (!tables || tables->shard_dir.empty())
       return;
@@ -515,6 +522,18 @@ coverage_tables &enable_exec_coverage(cvc::app &app) {
     s.on.store(s.tables.get(), std::memory_order_release);
   }
   return *s.tables;
+}
+
+coverage_tables *bind_exec_coverage(cvc::app &app) {
+  coverage_slot &s = app.slot<coverage_slot>();
+  std::lock_guard<std::mutex> lock(s.m);
+  if (!s.tables)
+    return nullptr;
+  if (!s.bound) {
+    app.exec_scheduler().set_coverage(&s.tables->dsl);
+    s.bound = &app;
+  }
+  return s.tables.get();
 }
 
 coverage_tables *enable_exec_coverage_from_env(cvc::app &app, std::string_view host) {

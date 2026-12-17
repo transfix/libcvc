@@ -421,6 +421,7 @@ int main(int argc, char **argv) {
       // ACV-5 coverage on (the shell's run passed CVC_ARI_COVERAGE on): the programs it runs are
       // counted in its app, which writes its shard when the replica goes.
       ca::enable_exec_coverage_from_env(replica->app);
+      ca::bind_exec_coverage(replica->app); // and what its exec scheduler runs (the DSL layer)
       replica->root = root;
       replica->shard = std::make_unique<cvc::state_cluster_shard>(replica->app, ca::kSandboxCluster,
                                                                   transport.node_id(), root);

@@ -148,6 +148,7 @@ set(INCLUDE_FILES
   ../../inc/cvc/state/state_exec/parser.h
   ../../inc/cvc/state/state_exec/coverage.h
   ../../inc/cvc/state/state_exec/coverage_file.h
+  ../../inc/cvc/state/state_exec/coverage_report.h
   ../../inc/cvc/state/state_exec/builtins.h
   ../../inc/cvc/state/state_exec/evaluator.h
   ../../inc/cvc/state/state_exec/stackless_evaluator.h
@@ -469,6 +470,7 @@ set(SOURCE_FILES
   state/state_exec/parser.cpp
   state/state_exec/coverage.cpp
   state/state_exec/coverage_file.cpp
+  state/state_exec/coverage_report.cpp
   state/state_exec/form_class.cpp
   state/state_exec/form_class.h
   state/state_exec/assign_forms.cpp

@@ -142,8 +142,8 @@ template <bool Coverage> void parser::open_frame(bool quote) {
     error("nesting deeper than " + std::to_string(_opts.max_depth) +
           " levels (state_exec setting parser.max_depth)");
   if constexpr (Coverage) // where the `(` or `'` (not yet read) is
-    _open_at.push_back(
-        {nullptr, static_cast<std::uint32_t>(_line), static_cast<std::uint32_t>(_col)});
+    _open_at.push_back({nullptr, static_cast<std::uint32_t>(_line),
+                        static_cast<std::uint32_t>(_col), static_cast<std::uint32_t>(_pos), 0});
   frame f{quote, {}};
   if (!quote) {
     // Collect the elements in a kept vector, or one with room for a typical form's, so that
@@ -159,11 +159,12 @@ template <bool Coverage> void parser::open_frame(bool quote) {
 }
 
 // Coverage: `list`, just made from the innermost frame, which is about to close, starts where
-// that frame opened.
+// that frame opened and ends here.
 void parser::record_span(const value_t &list) {
   list_span span = _open_at.back();
   _open_at.pop_back();
   span.list = std::get<list_ptr>(list.v).get();
+  span.end = static_cast<std::uint32_t>(_pos);
   _spans.push_back(span);
 }
 

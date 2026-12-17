@@ -1828,7 +1828,7 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
                                : lr.root.functions->prelude + lr.init_script;
   run_init(
       app_, prefix_, init, &initErrors, [this](const std::string &n) { return rt_.has_in_init(n); },
-      rt_.program_intrinsics());
+      rt_.program_intrinsics(), 0, lr.init_script); // counted by its own text (ACV-2)
   for (std::string &e : initErrors) // a failed init: is not fatal, but it must not be silent
     lr.warnings.push_back(std::move(e));
   rt_.set_tick_program(lr.on_tick_script);          // empty = no resident (safe)

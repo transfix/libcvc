@@ -12492,7 +12492,7 @@ default, every hook is one null check, and a browser build never turns it on. Ea
 shard when it is destroyed: `DIR/<host>-<pid>-<seq>.json`, format `ari-coverage/1`, keyed by file, line, column and kind,
 never by address. A sandboxed application in a process of its own (ARIADNE_SHELL_SH17.md) is
 passed the variable and writes its own shard, its programs counted at the lines the shell
-loaded them from. A shard has two layers:
+loaded them from. A shard has three layers:
 
 - `parse`: each element the loader read (a block, a widget, an `include:`/`load:`/`mounts:` site,
   a scene node, a `use:`, a `data:` or `import:` entry, a `functions:` form, a key of a settings
@@ -12503,7 +12503,16 @@ loaded them from. A shard has two layers:
   and `disabled_when` seen truthy and seen falsy; and each document program (`init:`, an `on:`
   handler, a resident, a `tests:` case) started, ended ok, raised, killed (a cap, a syntax error)
   or parked at least once. A program is found by its text; text written in more than one place
-  counts at each (`--strict` in the report counts it at none).
+  counts at each (`--strict` in the report counts it at none);
+- `dsl`: what the state_exec code ran, where it is written: each code form (`hits`), each arm a
+  decision took (`branch`, counters `0`, `1`, ...: `if`'s then and else, `and`/`or`'s deciding
+  operand, `while`/`for`/`try`/`with-lock`'s), and each function called (`function`, `calls`, at
+  its `defun` or `lambda`). It counts every lane: the app's exec scheduler, each document's group
+  with its action and spawn groups, `init:`, and the predicates' read lane. A program the runtime
+  joins of several texts (its scope's `functions:` ahead of it, a resident's body inside its loop)
+  is credited text by text, each where it is written; a form it built itself is anonymous (the
+  shard's `anonymous` count), and one no program parsed (a list a program made and `eval`ed, a
+  macro's expansion) is `unmapped`.
 
 `ari coverage report --code-base FILE --shards DIR --lcov OUT.info [--summary OUT.md]
 [--map FROM=TO]... [--strict] [--root DIR]` adds the shards up over a code base
@@ -12511,12 +12520,16 @@ loaded them from. A shard has two layers:
 and walks each of its files as the loader reads it, so a file no run loaded counts at 0 %. A line
 is covered by the strongest rule for what starts on it: a realizable element (a widget, a site, a
 scene node, a mount, a `data:` entry) when it was realized, else any element when it was read.
-The lcov has `DA` for those lines, `BRDA` for each predicate's two arms and `FN`/`FNDA` for each
-document program (by its key path); the summary leads with the gated areas' document %, then
-parsed %, realized %, branches and programs by area and by file. A line a DSL form starts on gets
-no `DA` until a shard has the DSL layer, which the state_exec side adds: it is not measured, so
-neither covered nor uncovered. `--map` rewrites the files the shards name (an installed path to
-the source tree's). `src/ari/ari_coverage_test.cpp` and `src/cvc/tests/ariadne_doc_coverage_test.cpp`
+A line a DSL code form starts on is covered when the most any form on it ran is above 0; the
+report finds those forms, each decision's arms and each function by parsing the document's DSL
+text as a run does (`state_exec/coverage_report.h`), so a form never run counts at 0. The lcov has
+`DA` for those lines, `BRDA` for each predicate's two arms and each DSL decision's arms (`-` for
+a decision never reached), and `FN`/`FNDA` for each document program (by its key path) and each
+DSL function (by its name; a name used twice in a file gets `@line:column`, as each `lambda`
+does). The summary leads with the gated areas' document %, then parsed %, realized %, branches,
+functions and programs by area and by file. Until a shard has the DSL layer, a DSL line gets no
+`DA` and no DSL branch or function is listed: it is not measured, so neither covered nor
+uncovered. `--map` rewrites the files the shards name (an installed path to the source tree's). `src/ari/ari_coverage_test.cpp` and `src/cvc/tests/ariadne_doc_coverage_test.cpp`
 cover it.
 
 Interactive behaviour, keys and both terminal backends are tested by driving `ari run` in tmux,

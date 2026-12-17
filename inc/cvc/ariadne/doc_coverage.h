@@ -33,7 +33,9 @@
  *   text.
  * - The shard: coverage_tables::shard() gives the parse and runtime layers as an `ari-coverage/1`
  *   file (state_exec/coverage_file.h), which the app writes into its directory when it is destroyed
- *   (enable_exec_coverage_from_env, CVC_ARI_COVERAGE). The DSL layer is ACV-2's.
+ *   (enable_exec_coverage_from_env, CVC_ARI_COVERAGE), with the DSL layer: what the schedulers
+ *   bound to the app's registry ran (bind_exec_coverage, and the Runtime's groups and lanes),
+ *   credited where each form is written (coverage_registry::collect).
  * - The report: coverage_report() adds the shards up over a code base's census and gives lcov and
  *   a Markdown summary, which `ari coverage report` writes.
  */
@@ -189,7 +191,7 @@ public:
   /// A program whose text is `text` started; then it parked (it was still running at a sweep,
   /// counted once per run by the caller), and it ended. Each is credited to every origin the
   /// registry has for the text (ACV-D3: shared when there are two or more); text with none is
-  /// anonymous.
+  /// anonymous. `text` is the program's own, without the functions of its scope run ahead of it.
   void program_started(std::string_view text);
   void program_parked(std::string_view text);
   void program_ended(std::string_view text, program_end how);
@@ -239,7 +241,7 @@ private:
   std::uint64_t _anonymous = 0;
 
   void program_event(std::string_view text, int what); // -1 started, -2 parked, else program_end
-  // The origins recorded for a program's text, or for the text after its scope's functions.
+  // The origins recorded for a program's own text.
   std::vector<std::uint32_t> program_origins(std::string_view text) const;
 
   cvc::state_exec::source_origin origin_locked(const std::string &file, std::uint32_t line,
@@ -269,6 +271,12 @@ coverage_tables *exec_coverage(cvc::app &app);
 /// Turn coverage on for `app`: its tables, made at the first call, the same ones after it. The
 /// app owns them; they go with it.
 coverage_tables &enable_exec_coverage(cvc::app &app);
+/// Count what `app`'s exec scheduler runs into exec_coverage(app)'s DSL registry, until the app
+/// stops (its slot then merges and unbinds it, before the registry goes). Call it on the thread
+/// that pumps that scheduler, outside a pump: a Runtime's constructor does, and ari-sandbox for its
+/// replica. The first call binds it; a later one changes nothing. Null, binding nothing, while
+/// coverage is off for `app`.
+coverage_tables *bind_exec_coverage(cvc::app &app);
 /// Turn coverage on for `app` when the environment asks (CVC_ARI_COVERAGE=<dir>, read here, at
 /// most once per app): its tables then write their shard into <dir> as the app goes, named for
 /// `host` (empty: this program's file name). Null when the variable is unset or empty and the app
@@ -389,9 +397,10 @@ struct file_figures {
   std::size_t elements = 0, parsed = 0;             ///< parsed %: elements the loader read
   std::size_t realizable = 0, realized = 0;         ///< realized %: realizable elements realized
   std::size_t lines = 0, lines_hit = 0;             ///< document %: the lcov DA lines
-  std::size_t dsl_lines = 0;                        ///< lines a DSL form starts on
-  bool dsl_measured = false;                        ///< whether any shard has the DSL layer (ACV-2)
-  std::size_t branches = 0, branches_hit = 0;       ///< UI predicate arms (BRDA)
+  std::size_t dsl_lines = 0;                        ///< lines a DSL code form starts on
+  bool dsl_measured = false;                        ///< whether any shard has the DSL layer
+  std::size_t branches = 0, branches_hit = 0;       ///< UI predicate and DSL decision arms (BRDA)
+  std::size_t functions = 0, functions_hit = 0;     ///< DSL functions (FN; called: FNDA above 0)
   std::size_t programs = 0, programs_run = 0;       ///< document programs (FN, FNDA above 0)
   std::uint64_t raised = 0, killed = 0, parked = 0; ///< how its program runs ended
   std::string error;                                ///< the census could not read it
