@@ -352,7 +352,8 @@ intrinsics, a job kind, and Ariadne components, wasm included.
 - **MultiresolutionSurface,** which links GPL FFTW; it could move to PocketFFT.
 - **libCG** (coarse-graining), which has no licence headers and uses GPL levmar; Eigen could
   replace levmar.
-- **ASpline and TriElement,** only if a boundary-element solver is planned.
+- **TriElement,** only if a boundary-element solver is planned. ASpline is no longer on this list:
+  QUAD generation needs it (§3.2, input preparation).
 - **AssemblyUtils and VirusAssembly,** which only test executables use.
 
 ### 2.4 What stays behind
@@ -374,7 +375,8 @@ intrinsics, a job kind, and Ariadne components, wasm included.
     surfaces.
   - **levmar** (GPL), **KIFMM3D** (GPL), **FastSummation** (its `fastsum.c` is GPL).
 - **Dead code:** Docking and F2DockAnimator (they can't build), PatchComplex, Interface (an older
-  copy of the filters), MolSurfAPI (its own `WARNING.txt` says to remove it), vis-lib,
+  copy of the filters), MolSurfAPI (its own `WARNING.txt` says to remove it; its QUAD path is
+  ASpline's, which is ported instead, §3.2), vis-lib,
   DynamicAdaptiveGrid and the small helpers.
 
 ### 2.5 Found on the way (for TexMol's own tracker)
@@ -668,8 +670,17 @@ external programs, which the legacy server shells out to.
 - **TexMol's Blurmaps already has an `F2dGenerator`,** so the F2D step comes in-process with the
   Blurmaps port (§2.2). That is what makes docking in the browser possible: a browser can't run
   MolSurf.
-- **QUAD (surface quadrature) generation:** where its source lives is unverified. MolSurf is not
-  among TexMol's libraries. It is ported or rewritten on Blurmaps' skin surfaces once found.
+- **QUAD (surface quadrature) generation is in TexMol** (found 2026-12-17). MolSurf's
+  `-aSpline -quad` mode is `aSplineRawQuad()` in `src/MolSurfAPI/molsurf.cpp:172-178`, which
+  calls ASpline's `Triangle_Bezier_Patch_With_Quadrature`, `printRawnWithQuadrature` and
+  `printQuadratureResults`.
+  - **Licence:** `molsurf.cpp` and ASpline (`src/ASpline/ASpline.cpp`, `bezier.cpp` and
+    `quadrature.cpp`, about 1.8k lines, and `inc/ASpline/`) are UT 2011 under LGPL-2.1.
+    transfix/MolSurf, a mirror of CVC-Lab/MolSurf described as GPL v2, is not the copy to port.
+  - **What the port takes:** ASpline's Bezier patches and quadrature, run on Blurmaps' surfaces,
+    giving QUAD (and RAWN) in memory. MolSurfAPI is dead code (§2.4), so its wrapper stays
+    behind. ASpline needs TexMol's Utility and Geometry and LBIE_lib's `Geoframe`.
+  - **Not started;** no phase in §8 names it yet.
 - **PDB2PQR** stays a worker kind (`mol.pqr`) until a native replacement is worth writing
   (§9 item 5).
 
