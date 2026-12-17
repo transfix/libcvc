@@ -8,17 +8,17 @@
   License version 2.1 as published by the Free Software Foundation.
 */
 
-// cvcMedia's FFmpeg + SDL3 player. See inc/cvc/media/player.h.
+// cvcMedia's player: a presenter (the clock on SDL3's sound device, the pictures queued and the
+// one due shown) that plays what a feed decodes. See inc/cvc/media/player.h.
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cmath>
 #include <condition_variable>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/media.h> // fetch_bytes: the host's network policy, credentials and cache
+#include <cvc/media/decoder.h>
 #include <cvc/media/playback/audio_output.h>
 #include <cvc/media/player.h>
 #include <deque>
@@ -28,78 +28,23 @@
 #include <utility>
 #include <vector>
 
-#if CVC_MEDIA_FFMPEG
-extern "C" {
-#include <libavcodec/avcodec.h>
-#include <libavformat/avformat.h>
-#include <libavutil/channel_layout.h>
-#include <libavutil/imgutils.h>
-#include <libswresample/swresample.h>
-#include <libswscale/swscale.h>
-}
-#endif
-
 namespace cvc {
 namespace media {
 
 namespace am = cvc::ariadne::media;
 
-bool have_ffmpeg_player() {
-#if CVC_MEDIA_FFMPEG
-  return true;
-#else
-  return false;
-#endif
-}
+bool have_ffmpeg_player() { return have_media_decoder(); }
 
-#if CVC_MEDIA_FFMPEG
 namespace {
 
 using clock_type = std::chrono::steady_clock;
 
-constexpr int kOutRate = 48000;
-constexpr int kOutChannels = 2;
+constexpr int kOutRate = am::kFeedRate;
+constexpr int kOutChannels = am::kFeedChannels;
 constexpr double kAudioAhead = 0.25; // seconds of sound queued ahead of the device
 constexpr std::size_t kFramesAhead = 6;
 
-std::string av_error(int err) {
-  char buf[AV_ERROR_MAX_STRING_SIZE] = {0};
-  av_strerror(err, buf, sizeof(buf));
-  return buf;
-}
-
-// The fetched bytes, read by FFmpeg through an AVIOContext.
-struct MemReader {
-  std::string bytes;
-  std::size_t pos = 0;
-  static int read(void *opaque, uint8_t *buf, int size) {
-    auto *r = static_cast<MemReader *>(opaque);
-    const std::size_t left = r->bytes.size() - r->pos;
-    const std::size_t n = std::min<std::size_t>(left, static_cast<std::size_t>(size));
-    if (n == 0)
-      return AVERROR_EOF;
-    std::memcpy(buf, r->bytes.data() + r->pos, n);
-    r->pos += n;
-    return static_cast<int>(n);
-  }
-  static int64_t seek(void *opaque, int64_t offset, int whence) {
-    auto *r = static_cast<MemReader *>(opaque);
-    if (whence & AVSEEK_SIZE)
-      return static_cast<int64_t>(r->bytes.size());
-    whence &= ~AVSEEK_FORCE;
-    int64_t at = offset;
-    if (whence == SEEK_CUR)
-      at = static_cast<int64_t>(r->pos) + offset;
-    else if (whence == SEEK_END)
-      at = static_cast<int64_t>(r->bytes.size()) + offset;
-    if (at < 0 || at > static_cast<int64_t>(r->bytes.size()))
-      return -1;
-    r->pos = static_cast<std::size_t>(at);
-    return at;
-  }
-};
-
-// What the decode thread and the frame thread share, under `mu`.
+// What the presenting thread and the frame thread share, under `mu`.
 struct Shared {
   std::mutex mu;
   std::condition_variable cv;
@@ -124,8 +69,8 @@ struct Shared {
   bool clock_running = false;
   double base_pts = 0.0;
   clock_type::time_point base_time;
-  // Sound: the decode thread asks for a device; the frame thread opens it (SDL wants that) and
-  // hands it over; the frame thread closes it too, after the decode thread has stopped.
+  // Sound: the presenting thread asks for a device; the frame thread opens it (SDL wants that) and
+  // hands it over; the frame thread closes it too, after the presenting thread has stopped.
   bool need_sink = false;
   bool sink_tried = false;
   std::shared_ptr<playback::audio_output> sink;
@@ -152,33 +97,26 @@ struct Shared {
   }
 };
 
-// FFmpeg logs to stderr, which a terminal backend's full screen owns: quiet unless asked for
-// (CVC_MEDIA_FFMPEG_LOG=1).
-void quiet_ffmpeg() {
-  static std::once_flag once;
-  std::call_once(once, [] {
-    const char *v = std::getenv("CVC_MEDIA_FFMPEG_LOG");
-    av_log_set_level(v && *v && *v != '0' ? AV_LOG_WARNING : AV_LOG_QUIET);
-  });
-}
-
-class FfmpegPlayer : public am::Player {
+class FeedPlayer : public am::Player {
 public:
-  FfmpegPlayer(const am::PlayerSource &src, const PlayerOptions &opt)
-      : src_(src), box_w_(src.frame_w), box_h_(src.frame_h), opt_(opt) {
-    quiet_ffmpeg();
+  FeedPlayer(const am::PlayerSource &src, const PlayerOptions &opt,
+             std::unique_ptr<am::MediaFeed> feed)
+      : src_(src), box_w_(src.frame_w), box_h_(src.frame_h), opt_(opt), feed_(std::move(feed)) {
     sh_.muted = src.muted;
     sh_.loop = src.loop;
     worker_ = std::thread([this] { run(); });
   }
-  ~FfmpegPlayer() override {
+  ~FeedPlayer() override {
     {
       std::lock_guard<std::mutex> lock(sh_.mu);
       sh_.quit = true;
     }
     sh_.cv.notify_all();
+    if (feed_)
+      feed_->cancel(); // a feed waiting (one across a pipe) returns
     if (worker_.joinable())
       worker_.join();
+    feed_.reset(); // on this thread, after the presenting thread is done with it
     std::lock_guard<std::mutex> lock(sh_.mu);
     sh_.sink.reset(); // on this, the frame, thread, as SDL wants
   }
@@ -214,7 +152,7 @@ public:
     sh_.loop = loop;
   }
   am::PlayerState state() const override {
-    const_cast<FfmpegPlayer *>(this)->service();
+    const_cast<FeedPlayer *>(this)->service();
     std::lock_guard<std::mutex> lock(sh_.mu);
     return sh_.state;
   }
@@ -231,7 +169,7 @@ public:
     std::lock_guard<std::mutex> lock(sh_.mu);
     return sh_.error;
   }
-  // The decoder thread scales the frames it makes from now on to the new box.
+  // The feed scales the pictures it makes from now on to the new box.
   void set_frame_box(int w, int h) override {
     box_w_ = w;
     box_h_ = h;
@@ -260,7 +198,7 @@ public:
   }
 
 private:
-  // On the frame thread: open the sound device the decode thread asked for.
+  // On the frame thread: open the sound device the presenting thread asked for.
   void service() {
     std::unique_lock<std::mutex> lock(sh_.mu);
     if (!sh_.need_sink || sh_.sink_tried)
@@ -287,9 +225,9 @@ private:
     return sh_.quit;
   }
 
-  // The decode thread. The whole file is fetched first: an http(s) one without auth: through the
-  // app's HTTP cache (fetch_bytes), so playing it again does not download it again while it is
-  // fresh.
+  // The presenting thread. The whole file is fetched first: an http(s) one without auth: through
+  // the app's HTTP cache (fetch_bytes), so playing it again does not download it again while it is
+  // fresh. Then the feed opens it.
   void run() {
     am::FetchResult fetched;
     if (src_.app)
@@ -303,136 +241,35 @@ private:
       fail(fetched.error.empty() ? std::string("could not fetch the media") : fetched.error);
       return;
     }
-    reader_.bytes = fetched.bytes;
-    if (!open()) {
-      close();
+    if (!feed_) {
+      fail("no decoder for it");
       return;
     }
+    am::FeedOptions o;
+    o.video = src_.video;
+    o.audio = src_.audio;
+    o.box_w = fed_w_ = box_w_;
+    o.box_h = fed_h_ = box_h_;
+    am::FeedOpened opened;
+    std::string why;
+    if (!feed_->open(std::move(fetched.bytes), o, opened, why)) {
+      if (!quitting())
+        fail(why.empty() ? std::string("could not open the media") : why);
+      return;
+    }
+    video_ = opened.video;
+    audio_ = opened.audio;
+    {
+      std::lock_guard<std::mutex> lock(sh_.mu);
+      sh_.duration = opened.duration;
+      if (audio_ && opt_.audio)
+        sh_.need_sink = true; // the frame thread opens it (service), at its next call
+    }
     loop();
-    close();
   }
 
-  bool open() {
-    const int io_size = 64 * 1024;
-    auto *io_buf = static_cast<unsigned char *>(av_malloc(io_size));
-    io_ = avio_alloc_context(io_buf, io_size, 0, &reader_, &MemReader::read, nullptr,
-                             &MemReader::seek);
-    fmt_ = avformat_alloc_context();
-    if (!io_ || !fmt_) {
-      fail("out of memory");
-      return false;
-    }
-    fmt_->pb = io_;
-    fmt_->flags |= AVFMT_FLAG_CUSTOM_IO;
-    int err = avformat_open_input(&fmt_, nullptr, nullptr, nullptr);
-    if (err < 0) {
-      fmt_ = nullptr; // freed by avformat_open_input on failure
-      fail("not a media file this build can read (" + av_error(err) + ")");
-      return false;
-    }
-    if ((err = avformat_find_stream_info(fmt_, nullptr)) < 0) {
-      fail("could not read the media's streams (" + av_error(err) + ")");
-      return false;
-    }
-    if (src_.video)
-      vidx_ = av_find_best_stream(fmt_, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
-    // A silent picture (a decorative video) takes no sound: no audio stream, no device.
-    aidx_ = src_.audio ? av_find_best_stream(fmt_, AVMEDIA_TYPE_AUDIO, -1, vidx_ >= 0 ? vidx_ : -1,
-                                             nullptr, 0)
-                       : -1;
-    if (vidx_ < 0 && aidx_ < 0) {
-      fail(src_.video ? "the file has no video or audio stream" : "the file has no audio stream");
-      return false;
-    }
-    if (vidx_ >= 0 && !open_decoder(vidx_, vdec_))
-      vidx_ = -1;
-    if (aidx_ >= 0 && !open_decoder(aidx_, adec_))
-      aidx_ = -1;
-    if (vidx_ < 0 && aidx_ < 0) {
-      fail("no decoder in this build for the file's streams");
-      return false;
-    }
-    if (aidx_ >= 0) {
-      AVChannelLayout out_layout;
-      av_channel_layout_default(&out_layout, kOutChannels);
-      err = swr_alloc_set_opts2(&swr_, &out_layout, AV_SAMPLE_FMT_FLT, kOutRate, &adec_->ch_layout,
-                                adec_->sample_fmt, adec_->sample_rate, 0, nullptr);
-      av_channel_layout_uninit(&out_layout);
-      if (err < 0 || swr_init(swr_) < 0) {
-        swr_free(&swr_);
-        aidx_ = -1; // play it silent rather than not at all
-      }
-    }
-    pkt_ = av_packet_alloc();
-    frm_ = av_frame_alloc();
-    double dur = fmt_->duration > 0 ? static_cast<double>(fmt_->duration) / AV_TIME_BASE : 0.0;
-    std::unique_lock<std::mutex> lock(sh_.mu);
-    sh_.duration = dur;
-    if (aidx_ >= 0 && opt_.audio) {
-      sh_.need_sink = true; // the frame thread opens it (service), at its next call
-    }
-    return true;
-  }
-
-  bool open_decoder(int idx, AVCodecContext *&ctx) {
-    const AVCodecParameters *par = fmt_->streams[idx]->codecpar;
-    const AVCodec *codec = avcodec_find_decoder(par->codec_id);
-    if (!codec)
-      return false;
-    ctx = avcodec_alloc_context3(codec);
-    if (!ctx || avcodec_parameters_to_context(ctx, par) < 0)
-      return false;
-    ctx->thread_count = 2;
-    return avcodec_open2(ctx, codec, nullptr) >= 0;
-  }
-
-  void close() {
-    av_frame_free(&frm_);
-    av_packet_free(&pkt_);
-    swr_free(&swr_);
-    if (sws_)
-      sws_freeContext(sws_);
-    sws_ = nullptr;
-    avcodec_free_context(&vdec_);
-    avcodec_free_context(&adec_);
-    if (fmt_)
-      avformat_close_input(&fmt_);
-    if (io_) {
-      av_freep(&io_->buffer);
-      avio_context_free(&io_);
-    }
-  }
-
-  double pts_of(const AVFrame *f, int idx) const {
-    const int64_t ts =
-        f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
-    if (ts == AV_NOPTS_VALUE)
-      return -1.0;
-    return static_cast<double>(ts) * av_q2d(fmt_->streams[idx]->time_base);
-  }
-
-  // A decoded video frame as RGBA, scaled to fit the widget's box (never up).
-  cvc::image to_rgba(const AVFrame *f) {
-    int w = f->width, h = f->height;
-    const int bw = box_w_, bh = box_h_;
-    if (bw > 0 && bh > 0) {
-      const double k = std::min({1.0, double(bw) / w, double(bh) / h});
-      w = std::max(2, static_cast<int>(w * k)) & ~1;
-      h = std::max(2, static_cast<int>(h * k)) & ~1;
-    }
-    sws_ = sws_getCachedContext(sws_, f->width, f->height, static_cast<AVPixelFormat>(f->format), w,
-                                h, AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
-    if (!sws_)
-      return cvc::image();
-    cvc::image out(w, h, cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
-    uint8_t *dst[4] = {out.data(), nullptr, nullptr, nullptr};
-    int stride[4] = {w * 4, 0, 0, 0};
-    sws_scale(sws_, f->data, f->linesize, 0, f->height, dst, stride);
-    return out;
-  }
-
-  // Sound for `f`, resampled, to the sink (silence when muted, so the clock still runs on it).
-  void play_audio(const AVFrame *f, double pts) {
+  // Sound to the sink (silence when muted, so the clock still runs on it).
+  void play_audio(am::FeedSound &s) {
     std::shared_ptr<playback::audio_output> sink;
     bool muted = false;
     {
@@ -440,85 +277,48 @@ private:
       sink = sh_.sink;
       muted = sh_.muted;
     }
-    if (!sink || !swr_)
-      return;
-    const int max_out = swr_get_out_samples(swr_, f->nb_samples);
-    if (max_out <= 0)
-      return;
-    std::vector<float> buf(static_cast<std::size_t>(max_out) * kOutChannels);
-    uint8_t *out[1] = {reinterpret_cast<uint8_t *>(buf.data())};
-    const int got = swr_convert(swr_, out, max_out, const_cast<const uint8_t **>(f->extended_data),
-                                f->nb_samples);
-    if (got <= 0)
+    const std::size_t frames = s.samples.size() / kOutChannels;
+    if (!sink || frames == 0)
       return;
     if (muted)
-      std::fill(buf.begin(), buf.begin() + got * kOutChannels, 0.0f);
-    sink->play(buf.data(), static_cast<std::size_t>(got) * kOutChannels * sizeof(float));
+      std::fill(s.samples.begin(), s.samples.end(), 0.0f);
+    sink->play(s.samples.data(), frames * kOutChannels * sizeof(float));
     std::lock_guard<std::mutex> lock(sh_.mu);
-    if (pts >= 0.0)
-      sh_.audio_end_pts = pts + static_cast<double>(got) / kOutRate;
+    if (s.pts >= 0.0)
+      sh_.audio_end_pts = s.pts + static_cast<double>(frames) / kOutRate;
     else if (sh_.audio_end_pts >= 0.0)
-      sh_.audio_end_pts += static_cast<double>(got) / kOutRate;
+      sh_.audio_end_pts += static_cast<double>(frames) / kOutRate;
   }
 
-  // Decode one packet's frames into the picture queue / the sink. `target` > 0: drop what comes
-  // before it (after a seek). Returns false at the end of the file.
+  // One step of the feed: its pictures to the queue, its sound to the sink. `target` > 0: what
+  // comes before it is dropped (after a seek). Returns false at the end of the media.
   bool step(double target) {
-    const int err = av_read_frame(fmt_, pkt_);
-    const bool eof = err < 0;
-    AVCodecContext *dec = nullptr;
-    int idx = -1;
-    if (eof) {
-      // Drain both decoders.
-      for (AVCodecContext *d : {vdec_, adec_})
-        if (d)
-          avcodec_send_packet(d, nullptr);
-    } else if (pkt_->stream_index == vidx_) {
-      dec = vdec_;
-      idx = vidx_;
-    } else if (pkt_->stream_index == aidx_) {
-      dec = adec_;
-      idx = aidx_;
+    const int w = box_w_, h = box_h_;
+    if (w != fed_w_ || h != fed_h_) {
+      fed_w_ = w;
+      fed_h_ = h;
+      feed_->set_box(w, h);
     }
-    if (dec)
-      avcodec_send_packet(dec, pkt_);
-    av_packet_unref(pkt_);
-    const auto receive = [&](AVCodecContext *d, int i) {
-      while (d && avcodec_receive_frame(d, frm_) >= 0) {
-        const double pts = pts_of(frm_, i);
-        if (target > 0.0 && pts >= 0.0 && pts + 0.05 < target) {
-          av_frame_unref(frm_);
+    pictures_.clear();
+    sound_.clear();
+    const bool more = feed_->step(pictures_, sound_, target);
+    if (!pictures_.empty()) {
+      std::lock_guard<std::mutex> lock(sh_.mu);
+      for (am::FeedPicture &p : pictures_) {
+        if (p.image.empty())
           continue;
-        }
-        if (d == vdec_) {
-          cvc::image img = to_rgba(frm_);
-          std::unique_lock<std::mutex> lock(sh_.mu);
-          if (!img.empty()) {
-            sh_.pics.push_back({std::move(img), pts});
-            if (sh_.shown.empty() && sh_.state == am::PlayerState::Loading)
-              sh_.state = am::PlayerState::Ready; // the first picture: the poster
-          }
-        } else {
-          play_audio(frm_, pts);
-        }
-        av_frame_unref(frm_);
+        sh_.pics.push_back({std::move(p.image), p.pts});
+        if (sh_.shown.empty() && sh_.state == am::PlayerState::Loading)
+          sh_.state = am::PlayerState::Ready; // the first picture: the poster
       }
-    };
-    if (eof) {
-      receive(vdec_, vidx_);
-      receive(adec_, aidx_);
-      return false;
     }
-    receive(dec, idx);
-    return true;
+    for (am::FeedSound &s : sound_)
+      play_audio(s);
+    return more;
   }
 
   void do_seek(double to) {
-    const int64_t ts = static_cast<int64_t>(to * AV_TIME_BASE);
-    av_seek_frame(fmt_, -1, ts, AVSEEK_FLAG_BACKWARD);
-    for (AVCodecContext *d : {vdec_, adec_})
-      if (d)
-        avcodec_flush_buffers(d);
+    feed_->seek(to);
     std::shared_ptr<playback::audio_output> sink;
     {
       std::lock_guard<std::mutex> lock(sh_.mu);
@@ -539,14 +339,14 @@ private:
         break;
       }
       std::lock_guard<std::mutex> lock(sh_.mu);
-      if (!sh_.pics.empty() || (vidx_ < 0 && sh_.audio_end_pts >= 0.0))
+      if (!sh_.pics.empty() || (!video_ && sh_.audio_end_pts >= 0.0))
         break;
     }
   }
 
   void loop() {
     // Up to the first picture (or, sound only, opened): Ready.
-    for (int i = 0; i < 400 && vidx_ >= 0; ++i) {
+    for (int i = 0; i < 400 && video_; ++i) {
       {
         std::lock_guard<std::mutex> lock(sh_.mu);
         if (sh_.quit || !sh_.pics.empty())
@@ -593,7 +393,7 @@ private:
         continue;
       }
       // Playing.
-      if (aidx_ >= 0 && opt_.audio && !sh_.sink_tried) { // wait for the frame thread's device
+      if (audio_ && opt_.audio && !sh_.sink_tried) { // wait for the frame thread's device
         sh_.cv.wait_for(lock, std::chrono::milliseconds(20));
         continue;
       }
@@ -605,8 +405,8 @@ private:
       }
       sh_.state = am::PlayerState::Playing;
       // Enough ahead? Then wait for the picture or the sound to use some.
-      const bool pics_full = vidx_ < 0 || sh_.pics.size() >= kFramesAhead;
-      const bool sound_full = !sh_.sink || aidx_ < 0 ||
+      const bool pics_full = !video_ || sh_.pics.size() >= kFramesAhead;
+      const bool sound_full = !sh_.sink || !audio_ ||
                               static_cast<double>(sh_.sink->queued_bytes()) /
                                       (sizeof(float) * kOutChannels * kOutRate) >=
                                   kAudioAhead;
@@ -616,7 +416,7 @@ private:
         if (eof_)
           while (!sh_.pics.empty() && sh_.pics.front().pts < sh_.clock() - 0.1)
             sh_.pics.pop_front();
-        if (eof_ && sh_.pics.empty() && (!sh_.sink || sh_.sink->queued_bytes() == 0 || aidx_ < 0) &&
+        if (eof_ && sh_.pics.empty() && (!sh_.sink || sh_.sink->queued_bytes() == 0 || !audio_) &&
             (sh_.duration <= 0 || sh_.clock() >= sh_.shown_pts)) {
           if (sh_.loop) {
             sh_.seek_to = 0.0;
@@ -637,35 +437,31 @@ private:
   }
 
   am::PlayerSource src_;
-  std::atomic<int> box_w_, box_h_; // the picture's box (set_frame_box), read by the decoder
+  std::atomic<int> box_w_, box_h_; // the picture's box (set_frame_box), read by the presenter
   PlayerOptions opt_;
+  std::unique_ptr<am::MediaFeed> feed_;
   mutable Shared sh_;
   std::thread worker_;
-  // The decode thread's own.
-  MemReader reader_;
-  AVIOContext *io_ = nullptr;
-  AVFormatContext *fmt_ = nullptr;
-  AVCodecContext *vdec_ = nullptr, *adec_ = nullptr;
-  int vidx_ = -1, aidx_ = -1;
-  SwrContext *swr_ = nullptr;
-  SwsContext *sws_ = nullptr;
-  AVPacket *pkt_ = nullptr;
-  AVFrame *frm_ = nullptr;
+  // The presenting thread's own.
+  int fed_w_ = 0, fed_h_ = 0; // the box the feed was last given
+  bool video_ = false, audio_ = false;
+  std::vector<am::FeedPicture> pictures_;
+  std::vector<am::FeedSound> sound_;
   bool eof_ = false;
 };
 
 } // namespace
-#endif // CVC_MEDIA_FFMPEG
+
+std::unique_ptr<am::Player> make_feed_player(const am::PlayerSource &src, const PlayerOptions &opt,
+                                             std::unique_ptr<am::MediaFeed> feed) {
+  return std::make_unique<FeedPlayer>(src, opt, std::move(feed));
+}
 
 std::unique_ptr<am::Player> make_ffmpeg_player(const am::PlayerSource &src,
                                                const PlayerOptions &opt) {
-#if CVC_MEDIA_FFMPEG
-  return std::make_unique<FfmpegPlayer>(src, opt);
-#else
-  (void)src;
-  (void)opt;
-  return nullptr;
-#endif
+  if (!have_media_decoder())
+    return nullptr;
+  return make_feed_player(src, opt, make_decoder_feed());
 }
 
 bool register_ariadne_player(cvc::app &app) {

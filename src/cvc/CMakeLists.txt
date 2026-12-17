@@ -2071,6 +2071,7 @@ list(APPEND INCLUDE_FILES
   ../../inc/cvc/ariadne/world_model_packages.h
   ../../inc/cvc/ariadne/media.h
   ../../inc/cvc/ariadne/media_player.h
+  ../../inc/cvc/ariadne/media_feed.h
   ../../inc/cvc/ariadne/stream_intrinsics.h
   ../../inc/cvc/ariadne/conference/room_intrinsics.h
   ../../inc/cvc/ariadne/conference/room_media_intrinsics.h
