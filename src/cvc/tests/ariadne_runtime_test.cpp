@@ -2518,22 +2518,56 @@ TEST(AriadneIsolatedDocs, AnAttachedGroupsTeardownIsNotRefused) {
   EXPECT_EQ(pool.stats().attached, 0u);
 }
 
+namespace {
+
+// The teardown death tests' document at `prefix`: one text, its channels open. Each test makes it
+// first in the test itself, to skip where it is not isolated, then again in the death test's child.
+std::unique_ptr<Runtime> teardown_doc(cvc::app &app, MockBackend &mb, const std::string &prefix,
+                                      const std::string &label) {
+  auto doc = std::make_unique<Runtime>(app, prefix);
+  doc->set_backend(&mb);
+  doc->set_channel_policy({}, {}, true, true);
+  doc->set_root(group({text(label)}));
+  return doc;
+}
+
+// A death test's child that does not die as its case expects says why on stderr (the failure
+// shows it as the child's output) and exits with a code of its own: 2 when its document is not
+// placed as the test itself found it, 4 when the native that tears the victim down never ran, 5
+// when the teardown went through. (3 is abort()'s status on Windows.)
+[[noreturn]] void child_exit(int code, const std::string &why) {
+  std::fprintf(stderr, "death test child, exit %d: %s\n", code, why.c_str());
+  std::fflush(stderr);
+  std::exit(code);
+}
+
+// The end of what refuse_if_held writes (ariadne.cpp), matched whole: no other output of a child
+// passes for it.
+constexpr const char *kHeldGroupRefused = "holds its group: refused";
+
+} // namespace
+
 // R1b-mid c-m4, R1b skeptic m2: tearing down a document whose group a pump_all holds is refused in
 // every build: logged, then aborted before anything is touched. Here a group-0 native, run while
 // exec_pump_frame pumps group 0 first, closes an isolated document whose group the same call holds.
 TEST(AriadneIsolatedDocsDeathTest, ATeardownInsideAPumpIsRefused) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
+  {
+    cvc::app app;
+    isolate_documents(app, 0);
+    MockBackend mb;
+    const auto doc = teardown_doc(app, mb, "docs.victim", "victim");
+    if (!doc->isolated_group())
+      GTEST_SKIP() << "not isolated: " << doc->isolation_reason();
+  }
   EXPECT_DEATH(
       {
         cvc::app app;
         isolate_documents(app, 0);
         MockBackend mb;
-        auto victim = std::make_unique<Runtime>(app, "docs.victim");
-        victim->set_backend(&mb);
-        victim->set_channel_policy({}, {}, true, true);
-        victim->set_root(group({text("victim")}));
+        auto victim = teardown_doc(app, mb, "docs.victim", "victim");
         if (!victim->isolated_group())
-          std::exit(0); // not isolated: no group for the pump to hold
+          child_exit(2, "not isolated in the child: " + victim->isolation_reason());
         register_action_intrinsics(app, [&](std::shared_ptr<cvc::state_exec::environment> env,
                                             cvc::state_exec::intrinsics_context &) {
           cvc::state_exec::builtins::register_fn(env, "close-victim",
@@ -2547,16 +2581,39 @@ TEST(AriadneIsolatedDocsDeathTest, ATeardownInsideAPumpIsRefused) {
         closer.run_program("(close-victim)", [](const std::string &) {});
         closer.drain_begin();
         victim->drain_begin();
-        app.exec_pump_frame(); // the victim's group is a frame group: this call holds it
-        std::exit(0);          // not refused
+        // The victim's group is a frame group: each call holds it. Group 0 gets what is left of
+        // the frame's 0.1 s when its turn comes, none once that has passed (the child descheduled
+        // on a loaded machine), and goes first in the next frame: so frames until the native ran.
+        for (int f = 0; f < 50 && victim; ++f)
+          app.exec_pump_frame();
+        if (victim)
+          child_exit(4, "(close-victim) did not run in 50 frames");
+        child_exit(5, "the victim was torn down inside the pump, and no abort");
       },
-      "refused");
+      kHeldGroupRefused);
 }
 
 // R1b skeptic m2: the refusal is by the held group, from any thread: a teardown on another thread
 // while the frame thread's pump holds the document's group is refused too.
 TEST(AriadneIsolatedDocsDeathTest, ATeardownFromAnotherThreadWhileAPumpHoldsItsGroupIsRefused) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
+  {
+    cvc::app app;
+    isolate_documents(app, 0);
+    register_action_intrinsics( // as the child's, binding the same name
+        app,
+        [](std::shared_ptr<cvc::state_exec::environment> env,
+           cvc::state_exec::intrinsics_context &) {
+          cvc::state_exec::builtins::register_fn(
+              env, "hold-the-pump",
+              [](std::span<const cvc::state_exec::value_t>) { return cvc::state_exec::value_t{}; });
+        },
+        cvc::state_exec::provider_affinity::any);
+    MockBackend mb;
+    const auto doc = teardown_doc(app, mb, "docs.held", "held");
+    if (!doc->isolated_group())
+      GTEST_SKIP() << "not isolated: " << doc->isolation_reason();
+  }
   EXPECT_DEATH(
       {
         cvc::app app;
@@ -2576,22 +2633,25 @@ TEST(AriadneIsolatedDocsDeathTest, ATeardownFromAnotherThreadWhileAPumpHoldsItsG
             },
             cvc::state_exec::provider_affinity::any);
         MockBackend mb;
-        auto victim = std::make_unique<Runtime>(app, "docs.held");
-        victim->set_backend(&mb);
-        victim->set_channel_policy({}, {}, true, true);
-        victim->set_root(group({text("held")}));
+        auto victim = teardown_doc(app, mb, "docs.held", "held");
         if (!victim->isolated_group())
-          std::exit(0);
+          child_exit(2, "not isolated in the child: " + victim->isolation_reason());
         victim->run_program("(hold-the-pump)", [](const std::string &) {});
         victim->drain_begin();
-        std::thread frame([&app] { app.exec_pump_frame(); });
+        // Frames until the native runs (a frame whose 0.1 s passed before the victim's group's
+        // turn skips it); from then on the frame thread stays in its pump.
+        std::thread frame([&app, inside] {
+          while (!inside->load())
+            app.exec_pump_frame();
+        });
         frame.detach();
         while (!inside->load())
           std::this_thread::sleep_for(std::chrono::milliseconds(1));
         victim.reset(); // this thread, while the frame thread's pump holds the group
-        std::exit(0);   // not refused
+        child_exit(5, "the victim was torn down while another thread's pump held its group, and "
+                      "no abort");
       },
-      "refused");
+      kHeldGroupRefused);
 }
 
 // R1b skeptic m2: a teardown that touches no group a pump holds is allowed inside a pump: here an
@@ -2599,6 +2659,25 @@ TEST(AriadneIsolatedDocsDeathTest, ATeardownFromAnotherThreadWhileAPumpHoldsItsG
 // pool) destroys a group-0 document that never ran.
 TEST(AriadneIsolatedDocsDeathTest, TearingDownAnUnpumpedDocumentInsideAPumpIsAllowed) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
+  {
+    namespace se = cvc::state_exec;
+    cvc::app app;
+    isolate_documents(app, 0);
+    register_action_intrinsics( // as the child's, binding the same name
+        app,
+        [](std::shared_ptr<se::environment> env, se::intrinsics_context &) {
+          se::builtins::register_fn(env, "close-victim",
+                                    [](std::span<const se::value_t>) { return se::value_t{}; });
+        },
+        se::provider_affinity::host_only);
+    MockBackend mb;
+    const auto doc = teardown_doc(app, mb, "docs.closer", "closer");
+    se::exec_group *g = doc->isolated_group();
+    if (!g)
+      GTEST_SKIP() << "not isolated: " << doc->isolation_reason();
+    if (g->opts().affinity != se::group_affinity::host)
+      GTEST_SKIP() << "the closer's group is not host-affinity";
+  }
   EXPECT_EXIT(
       {
         namespace se = cvc::state_exec;
@@ -2621,14 +2700,18 @@ TEST(AriadneIsolatedDocsDeathTest, TearingDownAnUnpumpedDocumentInsideAPumpIsAll
         closer.set_channel_policy({}, {}, true, true);
         closer.set_root(group({text("closer")}));
         se::exec_group *g = closer.isolated_group();
-        if (!g || g->opts().affinity != se::group_affinity::host)
-          std::exit(5); // not the setting this case needs (3 is abort()'s status on Windows)
+        if (!g)
+          child_exit(2, "not isolated in the child: " + closer.isolation_reason());
+        if (g->opts().affinity != se::group_affinity::host)
+          child_exit(2, "the closer's group is not host-affinity in the child");
         closer.run_program("(close-victim)", [](const std::string &) {});
         for (int f = 0; f < 5; ++f) {
           closer.render();
           closer.drain();
         }
-        std::exit(victim ? 4 : 0);
+        if (victim)
+          child_exit(4, "(close-victim) did not run in 5 frames");
+        std::exit(0);
       },
       ::testing::ExitedWithCode(0), "");
 }
