@@ -7199,3 +7199,55 @@ TEST(RouterF2, AKillOwnersDrainOfAnAttachedGroupIsPublishedByItsHost) {
   EXPECT_EQ(row->status, se::process_status::killed) << "the kill was not published";
   pool.detach(*h.group);
 }
+
+// --- S2c (F4) ---
+
+// The skeptic's U-1 (reviews/skeptic.md, "Unconfirmed"): pool.kill_owner from a group-0 callback
+// run between the steps of a group-0 run loop (an on_end that a posted kill runs: current_pid()
+// is -1 there, so kill_owner's in-pump check lets it through) drains group 0 under its token,
+// inside that run loop. Its publish runs no run loop of its own there: the outer run stays
+// running, honours a stop() made before the call, and its end publishes the kill. Before, a
+// nested 0-step run reset the outer run: is_running() read false in the callback once kill_owner
+// returned, and the run went on to its whole step budget.
+TEST(RouterF4, AKillOwnerInsideGroupZerosRunLeavesThatRunAlone) {
+  cvc::app app;
+  r_world zero(app);
+  r_world d(app, "d", {"d"}); // the router on
+  se::async_scheduler &g0 = *zero.sched;
+  cvc::exec_pool &pool = app.exec_pool();
+  const int y = f2_parked(zero, "y", "f4.never");
+  bool hooked = false, threw = false, running_after = false;
+  se::execute_options o;
+  o.env = se::environment::extend(zero.env);
+  o.owner = "x";
+  o.max_time = 300.0; // a backstop only
+  o.on_end = [&](const se::process &) {
+    hooked = true;
+    g0.stop(); // the outer run stops after this step
+    try {
+      pool.kill_owner("y");
+    } catch (...) {
+      threw = true;
+    }
+    running_after = g0.is_running();
+  };
+  const int x = g0.execute(std::string(R"((get-attr (msg-recv "f4.never") "payload"))"), o);
+  app.exec_pump_frame(); // both park
+  ASSERT_EQ(zero.status(x), se::process_status::waiting) << f2_how(zero, x);
+  ASSERT_EQ(zero.status(y), se::process_status::waiting) << f2_how(zero, y);
+  const int spinner = zero.submit(c_tests::kSpins); // runnable: the run steps it
+  se::control_cmd kill;
+  kill.what = se::control_cmd::kind::kill;
+  ASSERT_TRUE(g0.post_control(x, std::move(kill))); // applied by the run's first drain
+  constexpr std::uint64_t kBudget = 20000;
+  const std::uint64_t taken = g0.sync_run_steps(kBudget);
+  ASSERT_TRUE(hooked) << "the kill's on_end never ran";
+  EXPECT_FALSE(threw);
+  EXPECT_TRUE(running_after) << "a run nested in the outer run ended it";
+  EXPECT_LT(taken, kBudget) << "the outer run dropped the stop() made before kill_owner";
+  EXPECT_EQ(zero.status(y), se::process_status::killed);
+  const std::optional<se::published_process> row = app.exec_router().info(y);
+  ASSERT_TRUE(row);
+  EXPECT_EQ(row->status, se::process_status::killed) << "the outer run's end did not publish it";
+  g0.kill(spinner);
+}
