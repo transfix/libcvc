@@ -27,8 +27,25 @@ endif()
 get_filename_component(_CVCMEDIA_INC "${CMAKE_CURRENT_SOURCE_DIR}/../../inc" ABSOLUTE)
 
 add_library(cvcMedia playback/audio_output.cpp playback/audio_stream_player.cpp
-                     player/ffmpeg_player.cpp record/video_writer.cpp web_audio.cpp)
+                     player/ffmpeg_player.cpp player/media_decoder.cpp record/video_writer.cpp
+                     web_audio.cpp)
 add_library(cvc::cvcMedia ALIAS cvcMedia)
+# The decoder alone (cvc/media/decoder.h): cvc and FFmpeg, no SDL3 and no sound device, for a
+# process that decodes for another to present (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d-7).
+# The same source cvcMedia carries, so a binary links one or the other, never both. Built in-tree
+# only (no install, no export set): it is linked statically into what uses it.
+set(_cvcmedia_decode OFF)
+if(NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  set(_cvcmedia_decode ON)
+  add_library(cvcMediaDecode STATIC player/media_decoder.cpp)
+  set_target_properties(cvcMediaDecode PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(cvcMediaDecode PUBLIC "${_CVCMEDIA_INC}")
+  if(TARGET cvc::cvc)
+    target_link_libraries(cvcMediaDecode PUBLIC cvc::cvc)
+  else()
+    target_link_libraries(cvcMediaDecode PUBLIC cvc)
+  endif()
+endif()
 # A browser's mic and speaker through AudioWorklets (cvc/media/web_audio.h). The worklets are
 # web/cvc-audio-worklet.js, which a page serves beside itself; web_audio.cpp also carries a copy,
 # for a page that does not.
@@ -102,6 +119,9 @@ if(NOT _ffmpeg_libs AND NOT EMSCRIPTEN AND CVC_MEDIA_WITH_FFMPEG)
   endforeach()
   if(CVC_FFMPEG_INCLUDE_DIR AND _ffmpeg_all)
     target_include_directories(cvcMedia PRIVATE "${CVC_FFMPEG_INCLUDE_DIR}")
+    if(_cvcmedia_decode)
+      target_include_directories(cvcMediaDecode PRIVATE "${CVC_FFMPEG_INCLUDE_DIR}")
+    endif()
     foreach(_lib avformat avcodec swscale swresample avutil)
       list(APPEND _ffmpeg_libs "${CVC_FFMPEG_${_lib}_LIBRARY}")
     endforeach()
@@ -111,6 +131,10 @@ set(CVC_MEDIA_HAVE_FFMPEG OFF CACHE INTERNAL "cvcMedia was built with its FFmpeg
 if(_ffmpeg_libs)
   target_link_libraries(cvcMedia PRIVATE ${_ffmpeg_libs})
   target_compile_definitions(cvcMedia PRIVATE CVC_MEDIA_FFMPEG=1)
+  if(_cvcmedia_decode)
+    target_link_libraries(cvcMediaDecode PRIVATE ${_ffmpeg_libs})
+    target_compile_definitions(cvcMediaDecode PRIVATE CVC_MEDIA_FFMPEG=1)
+  endif()
   set(CVC_MEDIA_HAVE_FFMPEG ON CACHE INTERNAL "cvcMedia was built with its FFmpeg player")
   message(STATUS "cvcMedia: FFmpeg player ENABLED (${_ffmpeg_libs})")
 else()
@@ -128,8 +152,8 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND NOT CVC_MEDIA_NO_I
     RUNTIME DESTINATION bin)
   install(DIRECTORY "${_CVCMEDIA_INC}/cvc/media/playback" DESTINATION include/cvc/media
           FILES_MATCHING PATTERN "*.h")
-  install(FILES "${_CVCMEDIA_INC}/cvc/media/player.h" "${_CVCMEDIA_INC}/cvc/media/video_writer.h"
-                "${_CVCMEDIA_INC}/cvc/media/web_audio.h"
+  install(FILES "${_CVCMEDIA_INC}/cvc/media/player.h" "${_CVCMEDIA_INC}/cvc/media/decoder.h"
+                "${_CVCMEDIA_INC}/cvc/media/video_writer.h" "${_CVCMEDIA_INC}/cvc/media/web_audio.h"
           DESTINATION include/cvc/media)
   install(EXPORT cvcMediaTargets NAMESPACE cvc:: FILE cvcMediaTargets.cmake
           DESTINATION lib/cmake/cvcMedia)
@@ -161,4 +185,16 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL 
     CVC_MEDIA_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/../ari/tests/media")
   add_test(NAME cvcmedia_player COMMAND cvcmedia_player)
   set_tests_properties(cvcmedia_player PROPERTIES TIMEOUT 60)
+  # The presenter on a feed the test scripts (SH17d-7): no FFmpeg and no device needed.
+  add_executable(cvcmedia_feed_player test/cvcmedia_feed_player.cpp)
+  target_link_libraries(cvcmedia_feed_player PRIVATE cvcMedia)
+  add_test(NAME cvcmedia_feed_player COMMAND cvcmedia_feed_player)
+  set_tests_properties(cvcmedia_feed_player PROPERTIES TIMEOUT 60)
+  # The decoder alone, linked without cvcMedia: no SDL3 (SH17d-7).
+  add_executable(cvcmedia_decoder test/cvcmedia_decoder.cpp)
+  target_link_libraries(cvcmedia_decoder PRIVATE cvcMediaDecode)
+  target_compile_definitions(cvcmedia_decoder PRIVATE
+    CVC_MEDIA_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/../ari/tests/media")
+  add_test(NAME cvcmedia_decoder COMMAND cvcmedia_decoder)
+  set_tests_properties(cvcmedia_decoder PROPERTIES TIMEOUT 60)
 endif()

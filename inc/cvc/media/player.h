@@ -17,6 +17,12 @@
 // subsystem (cvc::media::playback::audio_output). Sound is the clock; with no sound (no audio
 // stream, no device, muted is still sound) the wall clock is.
 //
+// It is two parts (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d-7): a presenter, which keeps the
+// clock on the device, queues the pictures and shows the one due, and a feed, which decodes
+// (cvc/ariadne/media_feed.h). make_ffmpeg_player's feed is cvcMedia's FFmpeg decoder in this
+// process (cvc/media/decoder.h); make_feed_player takes any, so a sandbox process can decode and
+// this process present.
+//
 // FFmpeg is linked as shared libraries (cvcpkg's ffmpeg-lgpl: LGPL-2.1, the decoders only), so
 // the LGPL's terms are kept by dynamic linking; cvcMedia itself is LGPL-2.1 like libcvc. Without
 // FFmpeg in the build, have_ffmpeg_player() is false and register_ariadne_player() registers
@@ -25,6 +31,7 @@
 // The source is fetched whole first (ariadne::media::fetch_bytes: the host's network policy and
 // credentials, file://, cvc://, state://), at most 64 MiB, and read from memory.
 
+#include <cvc/ariadne/media_feed.h>
 #include <cvc/ariadne/media_player.h>
 #include <memory>
 
@@ -47,6 +54,13 @@ struct PlayerOptions {
 // SDL's audio device is opened and closed there, as SDL wants.
 std::unique_ptr<cvc::ariadne::media::Player>
 make_ffmpeg_player(const cvc::ariadne::media::PlayerSource &src, const PlayerOptions &opt = {});
+
+// A player for `src` that plays what `feed` decodes: it fetches the source as `src` says, hands
+// the feed the bytes, and presents what comes back on this process's sound device and clock. On
+// one thread, as make_ffmpeg_player's. A null feed fails, saying there is no decoder.
+std::unique_ptr<cvc::ariadne::media::Player>
+make_feed_player(const cvc::ariadne::media::PlayerSource &src, const PlayerOptions &opt,
+                 std::unique_ptr<cvc::ariadne::media::MediaFeed> feed);
 
 } // namespace media
 } // namespace cvc

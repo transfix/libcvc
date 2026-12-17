@@ -2463,6 +2463,37 @@ an application in a process of its own (`SceneNode::process`) both were parsed i
     library (a glTF of two buildings, three meshes) read there make the world they make here, the
     same spec id, archetypes, buildings and ground.
 
+**SH17d-7a: the player in two parts, a presenter and a feed.** 4.6's players decode in the
+sandbox process and present in the shell. This first step splits cvcMedia's FFmpeg player along
+that line, in one process; nothing yet crosses a pipe, and nothing a user sees changes.
+
+- **The feed** (`cvc/ariadne/media_feed.h`, in libcvc so the shell's side of a pipe can be one):
+  `MediaFeed` opens a whole media file from bytes and, step by step, gives timed RGBA pictures fit
+  to a box and timed 48 kHz stereo float sound; it seeks, takes a new box, and can be cancelled
+  from another thread while a call waits.
+- **The decoder** (`cvc/media/decoder.h`, `media_decoder.cpp`): the FFmpeg demuxing, decoding,
+  scaling and resampling that were the player's, unchanged, with no sound device and no thread of
+  its own. `make_decoder_feed` is it as a feed. The new `cvcMediaDecode` static library is this
+  file with cvc and FFmpeg alone, no SDL3, for 7b's `ari-sandbox-media`.
+- **The presenter** (`ffmpeg_player.cpp`, `make_feed_player`): the clock on the sound device, the
+  pictures queued six ahead and the one due shown, a quarter second of sound ahead, the states,
+  play, pause, seek, loop and the end, as before; it fetches the source as the widget's principal
+  and hands the feed the bytes. `make_ffmpeg_player` is the presenter on the decoder feed, so
+  ari-media and arigl play as they did.
+- **Tested**:
+  - `cvcmedia_player` (the FFmpeg player on the 2 s clip and the tone), unchanged, passes;
+  - `cvcmedia_decoder`, linked to `cvcMediaDecode` alone: the clip's pictures fit the box in time
+    order with about 2 s of sound, a new box takes effect, a seek drops what comes before it, an
+    `audio:` widget's ask takes no pictures, the tone is sound only, and bytes that are no media
+    fail saying why; without FFmpeg it says the decoder is absent;
+  - `cvcmedia_feed_player`, on a feed the test scripts (no FFmpeg, no device): the presenter
+    hands the feed the fetched bytes and the box, opens to its first picture, plays, passes on a
+    new box, seeks, pauses, ends, loops and starts over; a feed that cannot open fails the player
+    in its words, no feed fails it, and a player whose feed is waiting goes at once, the feed
+    cancelled.
+- **Left for later** (SH17d-7b): `ari-sandbox-media`, the feed across a sandbox process's pipe,
+  and players routed to it by scope; then (SH17d-7c) the `stream-*` verbs.
+
 ### 5.6 As built in SH17f
 
 SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as section 6 left them
