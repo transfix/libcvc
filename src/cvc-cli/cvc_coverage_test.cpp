@@ -282,7 +282,9 @@ TEST(CvcCoverage, LcovAndGenhtmlAcceptTheReport) {
   std::string bin;
   if (const char *prefix = std::getenv("LCOV_PREFIX"); prefix && *prefix)
     bin = (fs::path(prefix) / "bin").string() + "/";
-  const std::string lcov_tool = quoted(bin + "lcov"), genhtml = quoted(bin + "genhtml");
+  // fs::path: a std::string argument would find std::quoted by argument-dependent lookup.
+  const std::string lcov_tool = quoted(fs::path(bin + "lcov")),
+                    genhtml = quoted(fs::path(bin + "genhtml"));
   if (shell(lcov_tool + " --version").status != 0 || shell(genhtml + " --version").status != 0)
     GTEST_SKIP() << "lcov or genhtml is not installed";
   TempDir dir;
