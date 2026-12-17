@@ -57,6 +57,7 @@
 #include <cvc/ariadne/sandbox_rasters.h>   // SH17d-5: ... and its rasters painted there
 #include <cvc/ariadne/sandbox_readers.h>   // SH17d: ... and its data decoded there
 #include <cvc/ariadne/sandbox_replica.h>   // SH17b: ... its state across the pipe
+#include <cvc/ariadne/stream/stream_registry.h> // SH17d-7c an application's process's scope
 #include <cvc/ariadne/stream_intrinsics.h> // retarget_document_streams: a move takes its streams
 #include <cvc/ariadne/uri.h>               // parse_uri: a mount's principal (ARIADNE_SHELL.md 4.12)
 #include <cvc/core/app.h>
@@ -9297,6 +9298,14 @@ void Runtime::Impl::quit_app(const std::string &scope) {
     } catch (const std::exception &) {
     }
   }
+  // ARIADNE_SHELL_SH17.md SH17d-7c the streams its programs opened, or took, go with them: their
+  // producers (a camera, a microphone) stop, and the players draining them. In process and out
+  // alike: an application in its own process opens its streams here, at its calls.
+  try {
+    close_scope_streams(app, &doc_scope_, scope);
+  } catch (const std::exception &e) {
+    warn_once("ari: quitting '" + scope + "': closing its streams: " + e.what());
+  }
   quit_apps.insert(scope);
 }
 
@@ -9970,6 +9979,8 @@ void Runtime::Impl::close_mount(const std::string &sub, bool forget_init) {
   // 4.12: its programs and their children are gone (cleared only now, so none is built in between
   // as the scope's parent); the next open records it again.
   clear_scope_principal(app, sub);
+  // SH17d-7c its scope is no process's: a stream opened there keeps its descriptor again.
+  cvc::ariadne::stream::stream_registry::for_app(app).set_process_scope(sub, false);
   for (auto e = mount_bases_.begin(); e != mount_bases_.end();) { // §12 and its directory
     if (!path_under(e->first, sub)) {
       ++e;
@@ -10101,6 +10112,11 @@ std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
   }
   slot.decodes->set_process(slot.process);
   slot.players->set_process(slot.process);
+  // SH17d-7c its scope's state is its process's replica: a stream the shell opens for it, at its
+  // calls, keeps no descriptor there.
+  if (slot.process)
+    cvc::ariadne::stream::stream_registry::for_app(app).set_process_scope(
+        resolve_bind(slot.parent_scope, "includes." + slot.as), true);
   return slot.process ? std::string() : why;
 }
 
@@ -11153,6 +11169,13 @@ std::string Runtime::Impl::try_move(const std::string &sub, MountSlot &slot) {
     }
     frozen.push_back(pid);
   }
+  // SH17d-7c a stream it holds here (a camera's, a call's) keeps its descriptor in its state, and
+  // its producer here: a move does not carry one yet.
+  if (const std::vector<std::string> open = scope_streams(&doc_scope_, sub); !open.empty()) {
+    thaw();
+    return "it has " + std::to_string(open.size()) + (open.size() == 1 ? " stream" : " streams") +
+           " open (" + open.front() + "), which a move does not carry yet";
+  }
   // Its state crosses as its nodes' values: data on one (state-data-set's) waits (5.6).
   if (cvc::state *top = root.findDescendant(sub))
     if (std::string why = move_state_refusal(*top); !why.empty()) {
@@ -11332,6 +11355,7 @@ void Runtime::Impl::finish_move(const std::string &sub, MountSlot &slot) {
   slot.replica = std::move(m.replica);
   slot.link = std::move(m.link);
   slot.own_process = true;
+  cvc::ariadne::stream::stream_registry::for_app(app).set_process_scope(sub, true); // SH17d-7c
   slot.responding = true;
   note_confinement(sub, slot); // in process it was not badged
   {

@@ -25,7 +25,9 @@
 //   - a main window look a moved application sets, with a credential its principal holds, is
 //     fetched as its principal, as an unmoved one's is (ARIADNE_SHELL_SH18b.md 9.2);
 //   - SH17d-5 once moved, its rasters (its resident's and a new program's) are painted there and
-//     shown here at the tokens they have in process.
+//     shown here at the tokens they have in process;
+//   - SH17d-7c a stream it holds here refuses a move, naming it; once moved, a stream it opens at
+//     its call keeps nothing in state.
 
 #include "temp_path.h"
 
@@ -725,6 +727,38 @@ TEST_F(Move, AMovedApplicationsRastersArePaintedThereAndShownHere) {
 
   const std::vector<std::string> kids = cvc::state::instance(s.app)(s.sub).childNames();
   EXPECT_EQ(std::count(kids.begin(), kids.end(), "streams"), 0) << "nothing of them in state";
+  const ca::SandboxReplica *r = s.rt().sandbox_replica(s.sub);
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->stats().refused, 0u) << r->stats().last_refusal;
+}
+
+// SH17d-7c a stream it holds here refuses a move, naming it: its producer is here and its
+// descriptor in its state. Closed, and its descriptor deleted (a closed stream's stats are data,
+// which a move does not carry, 5.6), it moves; there, a stream it opens at its call is the shell's
+// and keeps nothing in state, and the replica refuses nothing.
+TEST_F(Move, AStreamItHoldsRefusesAMoveAndOnceMovedItsStreamsKeepNothingInState) {
+  Shell s(dir, {"stream-open", "stream-close"});
+  ca::register_stream_intrinsics(s.app);
+  s.load();
+  ASSERT_TRUE(s.open()) << s.status();
+  const std::string cam = s.sub + ".streams.cam";
+  EXPECT_EQ(s.run("(stream-open (dict \"id\" \"cam\" \"w\" 16 \"h\" 16))"), "");
+  EXPECT_EQ(val(s.app, cam), "live");
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return !posted(s.app, "was not moved").empty(); }, 10000));
+  const std::string notice = posted(s.app, "was not moved");
+  EXPECT_TRUE(contains(notice, "it has 1 stream open (" + cam + "), which a move does not carry"))
+      << notice;
+  EXPECT_FALSE(s.process());
+  EXPECT_EQ(s.run("(begin (stream-close \"" + cam + "\") (state-delete \"streams\"))"), "");
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  const std::string moved = s.sub + ".streams.moved";
+  EXPECT_EQ(s.run("(stream-open (dict \"id\" \"moved\" \"w\" 16 \"h\" 16))"), "");
+  EXPECT_TRUE(s.pump_until([&] { return sx::stream_registry::for_app(s.app).lookup(moved); }));
+  const std::vector<std::string> kids = cvc::state::instance(s.app)(s.sub).childNames();
+  EXPECT_EQ(std::count(kids.begin(), kids.end(), "streams"), 0) << "nothing of it in state";
   const ca::SandboxReplica *r = s.rt().sandbox_replica(s.sub);
   ASSERT_TRUE(r);
   EXPECT_EQ(r->stats().refused, 0u) << r->stats().last_refusal;

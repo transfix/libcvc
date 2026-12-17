@@ -473,6 +473,16 @@ void register_media_intrinsics(cvc::app &app) {
         });
   };
   cvc::ariadne::register_action_intrinsics(app, "cvc.gl.media-verbs", provider);
+  // ARIADNE_SHELL_SH17.md SH17d-7c: the streams of an application that quit, whose process stopped
+  // or whose mount closed, go (close_scope_streams); each one's player first, its pump joined and
+  // its sound device closed, before the stream it drains. The host thread, as these verbs run.
+  cvc::ariadne::add_stream_closer(
+      app, kAudioPlayerSlot, [](se::document_scope *doc, const std::vector<std::string> &tokens) {
+        if (audio_player_table *pt =
+                doc ? doc->slot<audio_player_table>(kAudioPlayerSlot) : nullptr)
+          for (const std::string &token : tokens)
+            pt->by_token.erase(token);
+      });
 }
 
 } // namespace ariadne
