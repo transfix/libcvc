@@ -100,4 +100,15 @@ if(CVC_BUILD_TESTS AND NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   gtest_discover_tests(cvc_cli_test
     PROPERTIES ENVIRONMENT "CVC_CLI_BINARY=$<TARGET_FILE:cvc-cli>"
   )
+
+  # DSL coverage of .sx scripts end to end (cvc_coverage_test.cpp, ACV-3): cvc exec --coverage,
+  # CVC_ARI_COVERAGE, and cvc coverage report over sx_coverage/'s scripts.
+  add_executable(cvc_coverage_test cvc_coverage_test.cpp)
+  target_link_libraries(cvc_coverage_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_definitions(cvc_coverage_test PRIVATE
+    SX_COVERAGE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/sx_coverage")
+  add_dependencies(cvc_coverage_test cvc-cli)
+  gtest_discover_tests(cvc_coverage_test
+    PROPERTIES ENVIRONMENT "CVC_BINARY=$<TARGET_FILE:cvc-cli>"
+  )
 endif()

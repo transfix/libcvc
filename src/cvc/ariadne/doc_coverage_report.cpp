@@ -14,15 +14,19 @@
 // for what starts on it: a DSL code form (the `dsl` layer; until a shard has it, the line is "not
 // measured" and gets no DA record), else a realizable element realized, else an element read.
 // Branches are UI predicates' arms and DSL decisions' arms; functions are the document's programs
-// and its DSL functions (coverage_report.h).
+// and its DSL functions (coverage_report.h). A code base's .sx scripts (cvc exec -f, ACV-3) are
+// files of DSL text alone. coverage_command is `ari coverage` and `cvc coverage`.
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdio>
 #include <cvc/ariadne/doc_coverage.h>
+#include <cvc/core/app.h> // coverage_command's own
 #include <cvc/state/state_exec/coverage_report.h>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <sstream>
@@ -124,6 +128,23 @@ se::dsl_model dsl_model_of(const doc_census &c) {
   return m;
 }
 
+// Whether `rel` is a state_exec script (cvc exec -f), not a document.
+bool is_script(const std::string &rel) {
+  return rel.size() > 3 && rel.compare(rel.size() - 3, 3, ".sx") == 0;
+}
+
+// A script's model: its whole text, as cvc exec --coverage registers it. An error, or "".
+std::string script_model(const std::string &path, se::dsl_model &m) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in)
+    return path + ": cannot read it";
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  std::string why;
+  if (!m.add(text, {path, 1, 1, se::source_style::none, ""}, &why))
+    return path + ": " + why;
+  return std::string();
+}
+
 std::string percent(std::size_t hit, std::size_t of) {
   if (of == 0)
     return "n/a";
@@ -219,7 +240,13 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
   }
 
   std::ostringstream lcov;
-  const std::vector<std::vector<std::string>> areas = code_base_files(cb, root);
+  // Each area's documents and, ACV-3, its state_exec scripts (cvc exec -f), in one sorted list.
+  std::vector<std::vector<std::string>> areas = code_base_files(cb, root);
+  const std::vector<std::vector<std::string>> scripts = code_base_files(cb, root, ".sx");
+  for (std::size_t a = 0; a < areas.size() && a < scripts.size(); ++a) {
+    areas[a].insert(areas[a].end(), scripts[a].begin(), scripts[a].end());
+    std::sort(areas[a].begin(), areas[a].end());
+  }
   std::set<std::string> in_code_base;
   const file_counts none;
   for (std::size_t a = 0; a < areas.size(); ++a) {
@@ -230,10 +257,21 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
       fig.area = cb.areas[a].name;
       fig.gated = cb.areas[a].gated;
       fig.dsl_measured = dsl_measured;
-      const doc_census census = census_file(app, root + "/" + rel);
-      if (!census.error.empty()) {
-        fig.error = census.error;
-        out.warnings.push_back(census.error);
+      // A document is walked as the loader reads it; a script (.sx) is DSL text alone, its forms
+      // where the file has them.
+      const bool script = is_script(rel);
+      std::string error;
+      const doc_census census = script ? doc_census{} : census_file(app, root + "/" + rel);
+      se::dsl_model model;
+      if (script)
+        error = script_model(root + "/" + rel, model);
+      else if (census.error.empty())
+        model = dsl_model_of(census);
+      else
+        error = census.error;
+      if (!error.empty()) {
+        fig.error = error;
+        out.warnings.push_back(error);
         out.files.push_back(std::move(fig));
         continue;
       }
@@ -267,7 +305,7 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
         }
       }
       // DSL text: its lines, decisions and functions, each counted only once a shard measured it.
-      const se::dsl_lcov dsl = se::dsl_report(dsl_model_of(census), fc.dsl);
+      const se::dsl_lcov dsl = se::dsl_report(model, fc.dsl);
       fig.dsl_lines = dsl.lines.size();
       std::map<std::uint32_t, std::uint64_t> da;
       for (const auto &[line, l] : lines)
@@ -473,6 +511,145 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
   }
   out.summary = md.str();
   return out;
+}
+
+int coverage_command(const std::vector<std::string> &args, const std::string &program) {
+  const std::string me = program + " coverage report";
+  const auto usage = [&program](int code) {
+    std::FILE *out = code ? stderr : stdout;
+    std::fprintf(out,
+                 "usage: %s coverage report --code-base FILE --shards DIR --lcov OUT.info\n"
+                 "       [--summary OUT.md] [--map FROM=TO]... [--strict] [--root DIR]\n"
+                 "       [--test-name NAME]\n",
+                 program.c_str());
+    std::fprintf(
+        out,
+        "\n"
+        "Adds up the shards in DIR (written by ari test --coverage DIR, cvc exec --coverage\n"
+        "DIR, or any host run with CVC_ARI_COVERAGE=DIR) over the code base's .ari documents\n"
+        "and .sx scripts under --root (default: here), each file read as a run reads it, so a\n"
+        "file no run loaded counts at 0 %%. lcov: DA for each line an element starts on\n"
+        "(realized, for a widget, a scene node, a mount, a data: entry; read, for the rest;\n"
+        "for a DSL code form, run), BRDA for each UI predicate's truthy and falsy arms and\n"
+        "each DSL decision's arms, FN/FNDA for each document program and each DSL function.\n"
+        "DSL lines, branches and functions are not measured until a shard has the DSL layer.\n"
+        "--map rewrites the files the shards name (an installed path to the source path);\n"
+        "--strict credits no program whose text is written in more than one place. The\n"
+        "summary leads with the gated areas' document %%.\n");
+    return code;
+  };
+  if (!args.empty() && (args[0] == "-h" || args[0] == "--help"))
+    return usage(0);
+  if (args.empty() || args[0] != "report") {
+    std::fprintf(stderr, "%s coverage: the command is 'report'\n", program.c_str());
+    return usage(2);
+  }
+  std::string code_base_file, shards, lcov, summary, root, test_name;
+  std::vector<std::pair<std::string, std::string>> map;
+  bool strict = false;
+  for (std::size_t i = 1; i < args.size(); ++i) {
+    std::string a = args[i], v;
+    bool has_value = false;
+    if (const std::size_t eq = a.find('='); a.rfind("--", 0) == 0 && eq != std::string::npos) {
+      v = a.substr(eq + 1);
+      a.resize(eq);
+      has_value = true;
+    }
+    if (a == "-h" || a == "--help")
+      return usage(0);
+    if (a == "--strict") {
+      strict = true;
+      continue;
+    }
+    if (a != "--code-base" && a != "--shards" && a != "--lcov" && a != "--summary" &&
+        a != "--map" && a != "--root" && a != "--test-name") {
+      std::fprintf(stderr, "%s: unknown argument '%s'\n", me.c_str(), a.c_str());
+      return usage(2);
+    }
+    if (!has_value) {
+      if (i + 1 >= args.size()) {
+        std::fprintf(stderr, "%s: %s needs a value\n", me.c_str(), a.c_str());
+        return usage(2);
+      }
+      v = args[++i];
+    }
+    if (a == "--map") {
+      const std::size_t eq = v.find('=');
+      if (eq == std::string::npos || eq == 0) {
+        std::fprintf(stderr, "%s: --map is FROM=TO, not '%s'\n", me.c_str(), v.c_str());
+        return usage(2);
+      }
+      map.emplace_back(v.substr(0, eq), v.substr(eq + 1));
+    } else {
+      (a == "--code-base" ? code_base_file
+       : a == "--shards"  ? shards
+       : a == "--lcov"    ? lcov
+       : a == "--summary" ? summary
+       : a == "--root"    ? root
+                          : test_name) = v;
+    }
+  }
+  if (code_base_file.empty() || shards.empty() || lcov.empty()) {
+    std::fprintf(stderr, "%s: --code-base, --shards and --lcov are needed\n", me.c_str());
+    return usage(2);
+  }
+  std::ifstream in(code_base_file, std::ios::binary);
+  if (!in) {
+    std::fprintf(stderr, "%s: cannot read %s\n", me.c_str(), code_base_file.c_str());
+    return 1;
+  }
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  code_base cb;
+  std::string why;
+  if (!parse_code_base(text, cb, &why)) {
+    std::fprintf(stderr, "%s: %s: %s\n", me.c_str(), code_base_file.c_str(), why.c_str());
+    return 1;
+  }
+  if (!std::filesystem::is_directory(shards)) {
+    std::fprintf(stderr, "%s: no directory %s\n", me.c_str(), shards.c_str());
+    return 1;
+  }
+  std::vector<std::string> errors;
+  se::coverage_sum sum;
+  for (const se::coverage_file &f : se::read_shards(shards, &errors))
+    sum.add(f);
+  for (const std::string &e : errors)
+    std::fprintf(stderr, "%s: warning: %s\n", me.c_str(), e.c_str());
+  // The report reads the documents with an app of its own, which counts nothing: a variable left
+  // set by the run it reports on would have it write a shard into what it reads.
+  set_coverage_env(std::string());
+  cvc::app app;
+  report_options ro;
+  ro.root = root;
+  ro.map = std::move(map);
+  ro.strict = strict;
+  ro.test_name = test_name;
+  const coverage_report_result r = coverage_report(app, cb, sum, ro);
+  for (const std::string &w : r.warnings)
+    std::fprintf(stderr, "%s: warning: %s\n", me.c_str(), w.c_str());
+  const auto write = [&me](const std::string &path, const std::string &body) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f << body;
+    f.close();
+    if (!f) {
+      std::fprintf(stderr, "%s: cannot write %s\n", me.c_str(), path.c_str());
+      return false;
+    }
+    return true;
+  };
+  if (!write(lcov, r.lcov) || (!summary.empty() && !write(summary, r.summary)))
+    return 1;
+  std::size_t lines = 0, hit = 0;
+  for (const file_figures &f : r.files)
+    if (f.gated && f.error.empty()) {
+      lines += f.lines;
+      hit += f.lines_hit;
+    }
+  std::printf("%s: %zu shard(s), %zu file(s); gated document %%: %.1f %% (%zu of %zu lines)\n",
+              me.c_str(), r.shards, r.files.size(),
+              lines ? 100.0 * static_cast<double>(hit) / static_cast<double>(lines) : 0.0, hit,
+              lines);
+  return 0;
 }
 
 } // namespace cvc::ariadne
