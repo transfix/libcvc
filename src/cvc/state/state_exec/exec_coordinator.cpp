@@ -7,7 +7,6 @@
 */
 
 #include <algorithm>
-#include <cassert>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -497,9 +496,19 @@ void pool_test_point_for_test(exec_coordinator &c, std::function<void(const char
 exec_coordinator::exec_coordinator() = default;
 
 exec_coordinator::~exec_coordinator() {
-  // S2c.5: on the attaching thread, outside pool work (exec_coordinator.h). Inside it detach_pool
-  // refuses; a destructor can't, so it aborts there, as ~exec_group does inside its own pump.
-  if (const pool_state *const ps = pool_.get(); ps && ps->in_pool_work()) {
+  // S2c.5: on the attaching thread, outside pool work (exec_coordinator.h). Elsewhere detach_pool
+  // throws; a destructor can't, so it aborts there, as ~exec_group does inside its own pump.
+  const pool_state *ps = nullptr;
+  {
+    std::shared_lock<std::shared_mutex> attached(pool_mu_);
+    ps = pool_.get();
+  }
+  if (ps && !ps->on_attaching_thread()) {
+    std::fputs("exec_coordinator: destroyed off its pool's attaching thread\n", stderr);
+    std::fflush(stderr);
+    std::abort();
+  }
+  if (ps && ps->in_pool_work()) {
     std::fputs("exec_coordinator: destroyed inside service_jobs, a pool callback or a pump of its "
                "groups\n",
                stderr);
@@ -543,11 +552,17 @@ bool exec_coordinator::pool_attached() const noexcept {
 }
 
 bool exec_coordinator::service_jobs() {
-  // The attaching thread's call: only it changes pool_, so it reads pool_ without the lock.
-  pool_state *const ps = pool_.get();
+  // The attaching thread's call (skeptic F-C): refused elsewhere, where pool_ may change meanwhile,
+  // so it is read under pool_mu_. Only the attaching thread changes it, so it uses it unlocked.
+  pool_state *ps = nullptr;
+  {
+    std::shared_lock<std::shared_mutex> attached(pool_mu_);
+    ps = pool_.get();
+    if (ps && !ps->on_attaching_thread())
+      throw std::logic_error("exec_coordinator::service_jobs: not the attaching thread");
+  }
   if (!ps)
     return false;
-  assert(ps->on_attaching_thread() && "exec_coordinator::service_jobs: not the attaching thread");
   // Nothing inside pool work (skeptic F-A): a job's callback that calls it waits for the next call.
   // A pass inside another would start own groups inside a pump (K-2, the job lost) or destroy one
   // the outer pass is reaping; the outer pass, or the next, does the work.
@@ -737,17 +752,23 @@ bool exec_coordinator::service_jobs() {
 }
 
 void exec_coordinator::detach_pool() {
-  // The attaching thread's call: only it changes pool_, so it reads pool_ here without the lock.
-  if (const pool_state *const live = pool_.get()) {
-    assert(live->on_attaching_thread() &&
-           "exec_coordinator::detach_pool: not the attaching thread");
-    // Refused in pool work (R2a N-7, U-1), before anything is torn down: the teardown would take
-    // a token the caller holds, or destroy a group inside its own callback or pump, and
-    // service_jobs would go on with a freed pool_state.
-    if (live->in_pool_work())
-      throw std::logic_error("exec_coordinator::detach_pool: inside service_jobs, a pool callback "
-                             "or a pump of the coordinator's groups; call it outside them");
+  // The attaching thread's call (skeptic F-C), as service_jobs' is: refused elsewhere, before
+  // anything is torn down. Only the attaching thread changes pool_: past the check, it reads it
+  // unlocked.
+  {
+    std::shared_lock<std::shared_mutex> attached(pool_mu_);
+    const pool_state *const live = pool_.get();
+    if (!live)
+      return;
+    if (!live->on_attaching_thread())
+      throw std::logic_error("exec_coordinator::detach_pool: not the attaching thread");
   }
+  // Refused in pool work (R2a N-7, U-1), before anything is torn down: the teardown would take a
+  // token the caller holds, or destroy a group inside its own callback or pump, and service_jobs
+  // would go on with a freed pool_state.
+  if (pool_->in_pool_work())
+    throw std::logic_error("exec_coordinator::detach_pool: inside service_jobs, a pool callback "
+                           "or a pump of the coordinator's groups; call it outside them");
   std::unique_ptr<pool_state> ps;
   {
     // Exclusive: waits for the submissions, controls and reads in progress on other threads.

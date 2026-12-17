@@ -2960,6 +2960,72 @@ TEST(CoordinatorPool, ServiceJobsFromACallbackLosesNoJob) {
   }
 }
 
+// Skeptic F-C: service_jobs and detach_pool are the attaching thread's calls, refused on any other
+// with std::logic_error before anything is touched, in a release build too: they were asserted
+// only, so a release build ran the pass, or tore the pool down, on the other thread. The pool works
+// on after the refusals: the parked job is where it was, a new one runs to its end, and the
+// attaching thread detaches.
+TEST(CoordinatorPool, ServiceJobsAndDetachPoolOffTheAttachingThreadThrow) {
+  for (const unsigned threads : {0u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    std::string service_error, detach_error;
+    o_world w(threads);
+    w.coord.attach_pool(w.app, 1);
+    const submit_result parked = w.coord.submit(o_recv("f3.fc"), w.job("parked"));
+    ASSERT_TRUE(parked.accepted) << parked.error;
+    ASSERT_TRUE(w.until([&] { return w.waiting().size() == 1; }))
+        << "it never parked; " << w.seen();
+    std::thread([&] {
+      try {
+        w.coord.service_jobs();
+      } catch (const std::logic_error &e) {
+        service_error = e.what();
+      }
+      try {
+        w.coord.detach_pool();
+      } catch (const std::logic_error &e) {
+        detach_error = e.what();
+      }
+    }).join();
+    EXPECT_NE(service_error.find("service_jobs: not the attaching thread"), std::string::npos)
+        << "service_jobs off the attaching thread: \"" << service_error << "\"";
+    EXPECT_NE(detach_error.find("detach_pool: not the attaching thread"), std::string::npos)
+        << "detach_pool off the attaching thread: \"" << detach_error << "\"";
+    ASSERT_TRUE(w.coord.pool_attached());
+    EXPECT_EQ(w.attached(), 1u);
+    EXPECT_EQ(w.waiting(), std::vector<int>{parked.pid});
+    const submit_result next = w.coord.submit(kOCount, w.job("next"));
+    ASSERT_TRUE(next.accepted) << next.error;
+    EXPECT_TRUE(w.until([&] { return w.ends.status(next.pid) == process_status::terminated; }))
+        << w.seen();
+    w.coord.detach_pool();
+    EXPECT_FALSE(w.coord.pool_attached());
+    EXPECT_EQ(w.attached(), 0u);
+    EXPECT_TRUE(w.ends.status(parked.pid) == process_status::killed) << w.seen();
+  }
+}
+
+// Skeptic F-C: the destructor, which can't throw, aborts off the attaching thread with a pool
+// attached (detach_pool would throw there), as it does in pool work. It went on to detach the pool
+// from that thread.
+TEST(CoordinatorPoolDeathTest, DestroyedOffTheAttachingThreadAborts) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_DEATH(
+      {
+        cvc::app app;
+        cvc::pool_options po;
+        po.threads = 0;
+        app.exec_pool(po);
+        app.exec_scheduler();
+        auto coord = std::make_unique<exec_coordinator>();
+        coord->set_node_id("node-A");
+        coord->set_cluster_id("cluster-1");
+        coord->attach_pool(app, 1);
+        std::thread([&] { coord.reset(); }).join();
+      },
+      "destroyed off its pool's attaching thread");
+}
+
 // --- S2c: across groups (S2.md 4) ---
 //
 // K's case (S2c.6: AR-7), written against S2c.0's declarations (exec_coordinator::attach_pool,
