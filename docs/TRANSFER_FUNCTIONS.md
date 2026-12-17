@@ -104,9 +104,11 @@ adapter and a conference peer all read and write the same key, and it persists
   (any size; ColorTable2's `getTable` only worked at 256).
 - `color_table(m, lo, hi)` / `opacity_table(m, lo, hi)`: the flat `value,r,g,b…` / `value,a…`
   tables in data units that `cvc::volren`, `cvc::volslice` and `cvc::gl::VolumeNode` take. A
-  cubed opacity is resampled (a cubed ramp is not piecewise-linear in the node positions). A
-  fully transparent model lowers to **empty** tables, so a renderer keeps its "no transfer
-  function" path.
+  cubed opacity is resampled (a cubed ramp is not piecewise-linear in the node positions): a
+  uniform grid of `resolution` points merged with every node. An interior grid point closer than
+  an eighth of the spacing to a node is left out, because VTK sizes its opacity texture by the
+  table's closest two positions. A fully transparent model lowers to **empty** tables, so a
+  renderer keeps its "no transfer function" path.
 - `isovalues(m, lo, hi)`: the data value of each isocontour.
 
 ## 3. State layout
