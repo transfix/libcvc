@@ -133,7 +133,7 @@ namespace {
 // One player's state at the shell's end, under its route's mutex.
 struct Remote {
   std::uint64_t id = 0;
-  bool opened = false; // its player.opened came
+  bool opened = false;  // its player.opened came
   bool playing = false; // and said it opened, well formed: open() succeeds
   std::string open_error;
   am::FeedOpened info;
