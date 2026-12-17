@@ -1387,7 +1387,13 @@ void check_host_requirements(cvc::app &app, const Runtime &rt, LoadResult &lr) {
     if (!script->empty())
       programs.push_back({where, *script, own, declared});
   for (const auto &[name, script] : lr.tests)
-    programs.push_back({"test '" + name + "'", script, own, declared});
+    if (!script.empty()) // a scripted case's programs are its run: steps (§13)
+      programs.push_back({"test '" + name + "'", script, own, declared});
+  for (const auto &[name, input] : lr.test_inputs)
+    for (std::size_t i = 0; i < input.steps.size(); ++i)
+      if (input.steps[i].kind == InputStep::Kind::Run)
+        programs.push_back({"test '" + name + "' step " + std::to_string(i + 1),
+                            input.steps[i].source, own, declared});
   collect_programs(lr.root, nullptr, declared, reqs, programs); // and checks the modules' requires:
   for (std::string &w : reqs.warnings)
     lr.warnings.push_back(std::move(w));
@@ -1729,6 +1735,7 @@ void AppRuntime::set_document_args(std::vector<std::string> argv, std::string in
 bool AppRuntime::has_args_block() const { return hasArgsBlock_; }
 
 const std::vector<std::pair<std::string, std::string>> &AppRuntime::tests() const { return tests_; }
+const std::map<std::string, InputScript> &AppRuntime::test_inputs() const { return test_inputs_; }
 
 std::vector<std::string> AppRuntime::load(const std::string &requested) {
   register_cvc_uri_handler(app_, componentPaths_); // BEFORE load (cvc:// import resolver)
@@ -1967,7 +1974,12 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   { // what the isolation rules read beside the tree and the lanes: init: and tests:, run elsewhere
     std::vector<std::string> elsewhere = {lr.init_script};
     for (const auto &[name, script] : lr.tests)
-      elsewhere.push_back(script);
+      if (!script.empty())
+        elsewhere.push_back(script);
+    for (const auto &[name, input] : lr.test_inputs)
+      for (const InputStep &s : input.steps)
+        if (s.kind == InputStep::Kind::Run)
+          elsewhere.push_back(s.source);
     rt_.set_document_programs(std::move(elsewhere));
   }
   rt_.set_root(std::move(lr.root)); // applied at the next frame boundary
@@ -1976,6 +1988,7 @@ std::vector<std::string> AppRuntime::load(const std::string &requested) {
   (void)rt_.isolated_group();
   sources_ = std::move(lr.sources);
   tests_ = std::move(lr.tests);
+  test_inputs_ = std::move(lr.test_inputs);
   stamps_ = std::move(lr.source_stamps);
   return lr.warnings;
 }
