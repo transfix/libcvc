@@ -91,7 +91,8 @@ tests:
     (assert (= (stub-count "net.fetch") 1))
     (assert (= (stub-count "net_fetch") 1) "a dot is an underscore in the state key")
   a_resident_records_its_calls_too: |
-    (assert (wait-until (lambda () (> (stub-count "tide") 2))) "on_tick's calls, from its own process")
+    (assert (wait-until (lambda () (> (stub-count "tide") 2)))
+            "on_tick's calls, from its own process")
     (assert (= (stub-last "tide") (list "tick")) (str (stub-last "tide")))
   the_last_100_calls_are_kept: |
     (stub-reset "weather")
@@ -166,6 +167,17 @@ tests:
     (assert (= (room-bridged-rev "r") 3) "and moved once it is let go")
     (room-fake-leave "bob")
     (assert (= (length (room-roster "r")) 1))
+  a_read_is_recorded_once_watched: |
+    (stub-reset)
+    (chat-rev "r")
+    (assert (= (stub-count "chat-rev") 0) "unset, the room's reads are not recorded")
+    (stub-watch "chat-rev")
+    (room-fake-message "" "alice" "hi")
+    (assert (= (chat-rev "r") 1) "watched, it still answers the room's")
+    (assert (= (stub-last "chat-rev") (list "r")) (str (stub-last "chat-rev")))
+    (stub-reset "chat-rev")
+    (chat-rev "r")
+    (assert (= (stub-count "chat-rev") 0) "reset: not watched")
   reset_forgets_every_stub: |
     (stub-reset)
     (assert (= (stub-count "http-get") 0))

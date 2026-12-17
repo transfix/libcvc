@@ -12512,9 +12512,11 @@ the verbs answer and were asked, and with no verb, every stub.
 A document's programs are processes that share no values, so the stubs keep what they are told and
 asked in the state tree, under `stubs.<verb>` below the program's prefix: a test, the document's
 actions and its residents share it, and a call takes its number with `state-incr`, so two programs
-that call at once each record their own. A call runs some dozens of the library's forms in the
-calling program, which count toward its step cap (an action's is 5000, §2.2), and `stub-calls`
-some per call it returns. The read lane (`bind:`, `visible_when:`) has no functions, so a stub
+that call at once each record their own. The library's forms count toward the calling program's
+step cap (an action's is 5000, §2.2). Measured under `ari test`, a call costs about 110 steps when
+the default answers it and 200 when a test set the reply; `stub-reply` costs about 140,
+`stub-count` 60, and `stub-calls` 35 per call it returns, so a test that reads a full window of 100
+spends most of its steps on it. The read lane (`bind:`, `visible_when:`) has no functions, so a stub
 cannot play a verb a reactive expression calls.
 
 **Only a test run imports it.** `stubs.ari` is a test-only library: its `meta:` says
@@ -12531,9 +12533,14 @@ channel (`""` the room, or a peer's pid), `(room-fake-held-from CH SEQ)` makes t
 channel's messages from SEQ on (and with 0, the older page `chat-more` asked for arrives),
 `(room-fake-dm PEER NAME)` makes a conversation, and `(room-fake-join ENTRY)`, `room-fake-leave`,
 `(room-fake-bridge ENTRY)` and `room-fake-unbridge` fill the roster. The verbs answer from that
-room, and each is a stub: its calls are recorded (`(stub-last "chat-post")` is what the document
-posted), and `stub-reply` and the others replace the room's answer, as
+room, and each is a stub: `stub-reply` and the others replace the room's answer, as
 `(stub-reply "room-bridged-rev" 7)` holds the bridged users' rev while the room changes.
+`chat-post` and `chat-more` record every call (`(stub-last "chat-post")` is what the document
+posted). The reads (`chat-rev`, `chat-info`, `chat-messages`, `chat-conversations`, `room-roster`,
+`room-bridged-count`, `room-bridged-rev`), which a document calls every frame, record theirs only
+once a test sets their answer or calls `(stub-watch VERB)`: unset, a read costs about 35 steps more
+than the room's answer, where a recorded call costs about 85. A library of fakes of its own does the
+same with `stub-at` and `stub-read-at` (see `stubs.ari`).
 [`src/ari/tests/chat_component.ari`](../src/ari/tests/chat_component.ari) tests the chat and users
 components on it, and [`src/ari/tests/stubs_library.ari`](../src/ari/tests/stubs_library.ari) tests
 the library. Both libraries are installed beside the components (`share/libcvc/ariadne/testing`).

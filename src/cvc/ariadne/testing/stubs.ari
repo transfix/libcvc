@@ -31,14 +31,20 @@
 #   (stub-calls VERB)           their argument lists, oldest first: the last 100
 #   (stub-last VERB)            the last one's, or nil
 #   (stub-reset VERB...)        forget what these verbs answer and were asked; with none, every stub
+#   (stub-watch VERB)           record a fake's read verb's calls too (below)
 # An argument json-encode cannot write (bytes, a function) is recorded as its printed form.
+#
+# A library of fakes calls (stub-at KEY VERB ARGS #t DEFAULT), KEY written out as (stub-key VERB)
+# would give it, and for a read a document makes every frame, (stub-read-at KEY VERB ARGS DEFAULT):
+# DEFAULT, unrecorded, until a test sets the verb's answer or watches it.
 #
 # A document's programs are processes that share no values, so a stub keeps what it is told and
 # what it is asked in the state tree, under stubs.<verb> (a dot in the name an underscore), below
 # the program's prefix: a test, its document's actions and residents share it. A call takes its
-# number with state-incr, so programs that call at once each record their own. A call runs some
-# dozens of this library's forms in the calling program, which count toward its step cap (an
-# action's is 5000), and (stub-calls VERB) some per call it returns.
+# number with state-incr, so programs that call at once each record their own. The calls cost the
+# calling program steps of its step cap (an action's is 5000; measured with ari test): about 110
+# for a call the default answers, 200 when a test set the reply, 35 for an unset stub-read-at more
+# than its default; stub-reply about 140, stub-count 60, stub-calls 35 per call it returns.
 
 meta: { name: host-verb stubs, min_libcvc: 4.0.19, test_only: true }
 
@@ -52,41 +58,46 @@ functions: |
     (json-encode (collections.map args (lambda (x)
                                          (try (begin (json-encode x) x)
                                            (catch (Exception e) (str x)))))))
-  ; What a test set for the stub at K, one JSON dict at K.cfg: script (a list), from (the call
-  ; count when the script was set), raise ("" for none), has (a reply is set) and reply.
-  (defun stub-cfg (k)
-    (let ((c (state-get (str-concat k ".cfg"))))
-      (if (or (is-null c) (= c ""))
-        (dict "script" (list) "from" 0 "raise" "" "has" #f "reply" nil)
-        (json-parse c))))
   (defun stub-unset (verb)
     (error (str-concat "stub: (" verb " ...) was called, but no reply is set: (stub-reply \"" verb
                        "\" VALUE)")))
-  ; Call VERB with ARGS: record it (its number, from 1, with state-incr; the last 100 kept) and
-  ; answer: the script's entry for this call, else the raise, else the reply, else DEFAULT when
-  ; HAS-DEFAULT, else an error. One state read when a test has set nothing.
-  (defun stub-answer (verb args has-default default)
-    (set k (stub-key verb))
+  ; Call VERB, whose record is at state key K (its stub-key), with ARGS: record the call (its
+  ; number I, from 1, with state-incr; at slot I % 100 of K.calls) and answer. A library of fakes
+  ; (room.ari) calls it with K written out, to save the key's steps on every call.
+  (defun stub-at (k verb args has-default default)
     (set i (state-incr (str-concat k ".n")))
-    (state-set (str-concat k ".calls." (str (% (- i 1) 100)))
+    (state-set (str-concat k ".calls." (str (% i 100)))
                (try (json-encode args) (catch (Exception e) (stub-printed args))))
     (set c (state-get (str-concat k ".cfg")))
-    (if (or (is-null c) (= c ""))
+    (if (is-null c)
       (if has-default default (stub-unset verb))
-      (begin
-        (set c (json-parse c))
-        (set s (- (- i 1) (get-attr c "from")))
-        (set script (get-attr c "script"))
-        (if (and (>= s 0) (< s (length script)))
-          (nth script s)
-          (if (!= (get-attr c "raise") "")
-            (error (get-attr c "raise"))
-            (if (get-attr c "has")
-              (get-attr c "reply")
-              (if has-default default (stub-unset verb))))))))
-  (defun stub-call (verb args) (stub-answer verb args #f nil))
-  (defun stub-call-or (verb args default) (stub-answer verb args #t default))
-  ; Set the stub at K's settings: one write, so a call reads all of the old or all of the new.
+      (stub-set-answer verb i (json-parse c) has-default default)))
+  ; What a test set, C (K.cfg: script, from, raise, has, reply), answers call I: the script's entry
+  ; for it, else the raise, else the reply, else DEFAULT when HAS-DEFAULT, else an error.
+  (defun stub-set-answer (verb i c has-default default)
+    (set s (- (- i 1) (get-attr c "from")))
+    (set script (get-attr c "script"))
+    (if (and (>= s 0) (< s (length script)))
+      (nth script s)
+      (if (!= (get-attr c "raise") "")
+        (error (get-attr c "raise"))
+        (if (get-attr c "has")
+          (get-attr c "reply")
+          (if has-default default (stub-unset verb))))))
+  ; A fake's read verb, which a document may call every frame: DEFAULT, unrecorded, until a test
+  ; sets something for it (stub-reply, stub-raise, stub-replies) or watches it (stub-watch); then
+  ; as stub-at. Unset, a call costs one state read.
+  (defun stub-read-at (k verb args default)
+    (if (is-null (state-get (str-concat k ".cfg"))) default (stub-at k verb args #t default)))
+  (defun stub-call (verb args) (stub-at (stub-key verb) verb args #f nil))
+  (defun stub-call-or (verb args default) (stub-at (stub-key verb) verb args #t default))
+  ; The stub at K's settings, and K's settings made C: one value, so a call reads all of the old
+  ; or all of the new.
+  (defun stub-cfg (k)
+    (let ((c (state-get (str-concat k ".cfg"))))
+      (if (is-null c)
+        (dict "script" (list) "from" 0 "raise" "" "has" #f "reply" nil)
+        (json-parse c))))
   (defun stub-set-cfg (k c) (state-set (str-concat k ".cfg") (json-encode c)) c)
   (defun stub-reply (verb value)
     (set k (stub-key verb))
@@ -112,25 +123,27 @@ functions: |
     (set-attr c "from" (stub-int (str-concat k ".n")))
     (stub-set-cfg k c)
     (length values))
+  ; Record a fake's read verb's calls from now on, its answer unchanged.
+  (defun stub-watch (verb) (set k (stub-key verb)) (stub-set-cfg k (stub-cfg k)) #t)
   (defun stub-count (verb) (stub-int (str-concat (stub-key verb) ".n")))
-  ; The kept calls' arguments, oldest first: one read of the record, each call's from its slot.
-  ; A call another program is recording at that moment may have its number but not yet its slot:
-  ; nil.
+  ; The kept calls' arguments, oldest first: the record read once (state-json), each call's from
+  ; its slot. A call another program is recording at that moment may have its number but not yet
+  ; its slot: nil.
   (defun stub-calls (verb)
     (set k (stub-key verb))
     (set n (stub-int (str-concat k ".n")))
     (set kept (state-json (str-concat k ".calls")))
     (set kept (if (is-null kept) (dict) (json-parse kept)))
     (set out (list))
-    (for i (range (if (> n 100) (- n 100) 0) n)
+    (for i (range (if (> n 100) (- n 99) 1) (+ n 1))
       (append out (try (json-parse (get-attr kept (str (% i 100)))) (catch (Exception e) nil))))
     out)
   (defun stub-last (verb)
     (set k (stub-key verb))
     (set n (stub-int (str-concat k ".n")))
     (if (= n 0) nil
-      (let ((text (state-get (str-concat k ".calls." (str (% (- n 1) 100))))))
-        (if (or (is-null text) (= text "")) nil (json-parse text)))))
+      (let ((text (state-get (str-concat k ".calls." (str (% n 100))))))
+        (if (is-null text) nil (json-parse text)))))
   (defun stub-reset (&rest verbs)
     (if (= (length verbs) 0)
       (state-delete "stubs")
