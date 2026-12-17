@@ -467,6 +467,7 @@ set(SOURCE_FILES
   state/state_memory_manager.cpp
   state/state_exec/types.cpp
   state/state_exec/parser.cpp
+  state/state_exec/clew_reader.cpp
   state/state_exec/coverage.cpp
   state/state_exec/coverage_file.cpp
   state/state_exec/form_class.cpp

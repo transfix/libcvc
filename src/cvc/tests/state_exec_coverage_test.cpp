@@ -209,6 +209,46 @@ TEST(StateExecCoverage, SteppedReadingGivesTheSameSpans) {
   }
 }
 
+// Clew (docs/CLEW.md): a list made from a line starts at the line's first item, the value of a
+// `<-` line at its first item after the `<-` (or at the line, when that is all block), and a
+// parenthesized list at its `(` as in classic text. Read a slice at a time, the spans are the same.
+TEST(StateExecCoverage, ClewListsStartAtTheirLinesFirstItem) {
+  const std::string src = "defun f (n)\n"
+                          "  total <- + n 1\n"
+                          "  if (< n 2)\n"
+                          "    n\n"
+                          "    f (- n 1)\n"
+                          "  rows <-\n"
+                          "    a\n"
+                          "    b\n"
+                          "  let\n"
+                          "    \\\n"
+                          "      w 640\n"
+                          "    w\n";
+  se::parse_options opts;
+  se::coverage_registry whole;
+  opts = with(whole);
+  opts.dialect = se::text_dialect::clew;
+  const auto forms = se::parse_all(src, opts);
+  const auto expected = spans(whole, forms);
+  EXPECT_EQ(expected,
+            (strings{"(defun f (n) (<- total (+ n 1)) (if (< n 2) n (f (- n 1))) (<- rows (a b)) "
+                     "(let ((w 640)) w)) 1:1",
+                     "(n) 1:9", "(<- total (+ n 1)) 2:3", "(+ n 1) 2:12",
+                     "(if (< n 2) n (f (- n 1))) 3:3", "(< n 2) 3:6", "(f (- n 1)) 5:5",
+                     "(- n 1) 5:7", "(<- rows (a b)) 6:3", "(a b) 6:3", "(let ((w 640)) w) 9:3",
+                     "((w 640)) 10:5", "(w 640) 11:7"}));
+  for (std::size_t budget : {1u, 2u, 1000u}) {
+    se::coverage_registry reg;
+    se::parse_options sliced = with(reg);
+    sliced.dialect = se::text_dialect::clew;
+    se::script_reader reader(src, sliced);
+    while (!reader.step(budget)) {
+    }
+    EXPECT_EQ(spans(reg, reader.forms()), expected) << "budget " << budget;
+  }
+}
+
 // The corpus of every DSL script in the repo (state_exec_corpus_test's): with coverage the parse
 // is the same; every list has a span that points at its `(` or `'`; spans grow in pre-order;
 // reading a slice at a time gives the same spans and labels.

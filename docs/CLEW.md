@@ -21,17 +21,18 @@ defun total (rows)
   sum
 ```
 
-> **Status (T1-1).** The forms this guide uses, `<-`, `<<-` and `ref`, are in the DSL now, in
-> both spellings' meaning. The clew reader is not built yet (T1-2), so nothing reads a `clew`
-> block today. Until it lands, the `clew` examples here are the design: CI does not check them
-> yet. From T1-2, every `clew` block paired with a `lisp` block must read as the same forms, and
-> CI checks that. The design and its evidence are in the state-exec-lang workstream's
-> `SCOPING.md` §2.2.
+> **Status (T1-2).** The clew reader is built. Every `clew` block in this guide is paired with
+> the `lisp` block before it, and `state_exec_corpus_test` checks that the two read as the same
+> forms. Hosts can't select clew yet: `.clew` files and the `.ari` markings are planned for T1-4.
+> Until then, C++ reads clew with `parse_options::dialect = text_dialect::clew`. The exact rules,
+> errors and positions are in [STATE_EXEC_GRAMMAR.md](STATE_EXEC_GRAMMAR.md#clew). The design and
+> its evidence are in the state-exec-lang workstream's `SCOPING.md` §2.2.
 
 Contents:
 
 - [Which text is clew](#which-text-is-clew)
 - [The six rules](#the-six-rules)
+- [Errors](#errors)
 - [State and places](#state-and-places)
 - [Scope: `<-` and `<<-`](#scope---and--)
 - [Surprises](#surprises)
@@ -39,8 +40,8 @@ Contents:
 
 ## Which text is clew
 
-Clew is opt-in, and nothing guesses. Classic text stays classic. The planned ways to mark clew
-(T1-4) are:
+Clew is opt-in, and nothing guesses. Classic text stays classic. A C++ caller selects clew with
+`parse_options::dialect`. The planned ways to mark clew in files and documents (T1-4) are:
 
 - a `.clew` script file;
 - in an `.ari` document, `dsl: clew` for the whole document, or the YAML tag `!clew` on one field
@@ -61,8 +62,8 @@ clew document, because a line that starts with `(` reads the same either way.
    `(f)` is `(f)`. Any other line is a list of its items, followed by one element for each line
    of its block.
 4. **A block** is the lines under a line, indented deeper, all at one column. Blank lines and
-   comment lines don't count. A tab in indentation is an error, and so is a line that is indented
-   deeper with no line to belong to, or that dedents to a column no open block uses.
+   comment lines don't count. A tab in indentation is an error, and so is a line that dedents to
+   a column no open block uses. Top-level lines may start at any column.
 5. **Assignment is the one infix.** When a line's second item is `<-` or `<<-`, the line is
    `(<- first REST)` or `(<<- first REST)`, where `REST` is the rest of the line and its block,
    read as a line of its own. Inside parentheses there is no infix: `(x <- y)` is a list of three
@@ -115,6 +116,20 @@ let
     h 480
   * w h
 ```
+
+## Errors
+
+The reader stops at the first error and reports its line and column:
+
+| Error | Example |
+|---|---|
+| a tab in a line's indentation | a block line indented with a tab |
+| a dedent to a column no open block uses | `a`, then `    b`, then `  c`: `c` is left of `b`'s block and right of `a` |
+| a `)` outside parentheses | `f x)` |
+| `\` with other items on its line | `let \` |
+| `<-` or `<<-` with no value | `x <-` with no block under it |
+
+The text inside an item has the classic errors: an unclosed `(` or string, for instance.
 
 ## State and places
 

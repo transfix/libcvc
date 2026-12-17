@@ -1,6 +1,9 @@
+#include "state_exec_grammar_dump.h"
+
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/types.h>
 #include <gtest/gtest.h>
+#include <string>
 #include <vector>
 
 using namespace cvc::state_exec;
@@ -485,4 +488,210 @@ TEST(StateExecParserTest, LongAndShortListsBetweenEachOther) {
   }
   for (const value_t &e : top)
     EXPECT_EQ(std::get<list_ptr>(e.v).use_count(), 1);
+}
+
+// -- Clew (docs/CLEW.md; "Clew" in docs/STATE_EXEC_GRAMMAR.md) --
+
+namespace {
+
+namespace dump = cvc::state_exec::grammar_dump;
+
+parse_options clew_options() {
+  parse_options opts;
+  opts.dialect = text_dialect::clew;
+  return opts;
+}
+
+// parse_all() of clew text, dumped: one top-level form per line, or "!error line:col".
+std::string clew(const std::string &src) { return dump::dump_all(src, clew_options()); }
+
+// The message of the parse_error that reading `src` as clew throws, with its position.
+std::string clew_error(const std::string &src) {
+  try {
+    parse_all(src, clew_options());
+  } catch (const parse_error &e) {
+    return std::to_string(e.line()) + ":" + std::to_string(e.col()) + " " + e.what();
+  }
+  return "no error";
+}
+
+} // namespace
+
+TEST(ClewReader, ALineWithOneItemAndNoBlockIsTheItem) {
+  EXPECT_EQ(clew("x"), "x");
+  EXPECT_EQ(clew("(f)"), "(f)");
+  EXPECT_EQ(clew("42"), "42");
+  EXPECT_EQ(clew("\"s\""), "\"s\"");
+  EXPECT_EQ(clew("'x"), "(quote x)");
+  EXPECT_EQ(clew(""), "");
+  EXPECT_EQ(clew("; only a comment\n\n"), "");
+}
+
+TEST(ClewReader, ALineWithSeveralItemsIsAList) {
+  EXPECT_EQ(clew("print \"a\" 1"), "(print \"a\" 1)");
+  EXPECT_EQ(clew("+ (* 2 3) 4"), "(+ (* 2 3) 4)");
+  EXPECT_EQ(clew("f a\ng b"), "(f a)\n(g b)");
+}
+
+TEST(ClewReader, ABlockIsOneElementPerLine) {
+  EXPECT_EQ(clew("defun f (x)\n  print x\n  x\n"), "(defun f (x) (print x) x)");
+  // One item with a block is a list too.
+  EXPECT_EQ(clew("begin\n  a\n  b"), "(begin a b)");
+  EXPECT_EQ(clew("a\n  b\n    c\n  d\ne"), "(a (b c) d)\ne");
+  EXPECT_EQ(clew("if (> n 10)\n  10\n  n"), "(if (> n 10) 10 n)");
+}
+
+TEST(ClewReader, AParenthesizedDatumOverSeveralLinesContinuesItsLine) {
+  // Rule 2: what follows the `)` on its line belongs to the line the datum started.
+  EXPECT_EQ(clew("foo (bar\n  baz) qux\n  child"), "(foo (bar baz) qux child)");
+  // Inside parentheses, newlines and indentation mean nothing (rule 1).
+  EXPECT_EQ(clew("(defun f (x)\n        x)\n(f 1)"), "(defun f (x) x)\n(f 1)");
+  // A string over two lines continues its line too.
+  EXPECT_EQ(clew("print \"a\nb\" c\n  d"), "(print \"a\\nb\" c d)");
+}
+
+TEST(ClewReader, BlankAndCommentLinesDontCount) {
+  EXPECT_EQ(clew("a\n\n  ; a comment at any column\n; and here\n  b\n\n  c ; trailing\n"),
+            "(a b c)");
+}
+
+TEST(ClewReader, TopLevelLinesMayStartAtAnyColumn) {
+  EXPECT_EQ(clew("  a\n  b"), "a\nb");
+  // A line left of every open block starts a new top-level form.
+  EXPECT_EQ(clew("    a\n      b\n  c\n    d"), "(a b)\n(c d)");
+}
+
+TEST(ClewReader, AssignmentIsInfix) {
+  EXPECT_EQ(clew("n <- + n 1"), "(<- n (+ n 1))");
+  EXPECT_EQ(clew("n <- (+ n 1)"), "(<- n (+ n 1))");
+  EXPECT_EQ(clew("n <- 5"), "(<- n 5)");
+  EXPECT_EQ(clew("n <<- + n 1"), "(<<- n (+ n 1))");
+  EXPECT_EQ(clew("(ref \"t\" \"row\" i) <- 0"), "(<- (ref \"t\" \"row\" i) 0)");
+  EXPECT_EQ(clew("\"ui.page\" <- 2"), "(<- \"ui.page\" 2)");
+  // The rest of the line and its block read as a line of their own.
+  EXPECT_EQ(clew("rows <- if c\n  a\n  b"), "(<- rows (if c a b))");
+  EXPECT_EQ(clew("x <-\n  f y"), "(<- x (f y))");
+  EXPECT_EQ(clew("x <-\n  a\n  b"), "(<- x (a b))");
+  EXPECT_EQ(clew("label <- if (> n 1)\n  \"many\"\n  \"one\""),
+            "(<- label (if (> n 1) \"many\" \"one\"))");
+  // Only as a line's second item, and never inside parentheses.
+  EXPECT_EQ(clew("(x <- y)"), "(x <- y)");
+  EXPECT_EQ(clew("<- x 5"), "(<- x 5)");
+  EXPECT_EQ(clew("a b <- c"), "(a b <- c)");
+  EXPECT_EQ(clew("defun bump ()\n  calls <<- + calls 1"),
+            "(defun bump () (<<- calls (+ calls 1)))");
+}
+
+TEST(ClewReader, ABackslashGroupsItsBlock) {
+  EXPECT_EQ(clew("let\n  \\\n    w 640\n    h 480\n  * w h"), "(let ((w 640) (h 480)) (* w h))");
+  EXPECT_EQ(clew("\\\n  a\n  b c"), "(a (b c))");
+  EXPECT_EQ(clew("\\"), "()");
+  // Inside parentheses `\` is the classic symbol.
+  EXPECT_EQ(clew("(a \\ b)"), dump::dump_all("(a \\ b)"));
+}
+
+TEST(ClewReader, IndentationErrorsSayWhere) {
+  EXPECT_EQ(clew_error("a\n\tb"), "2:1 tab in indentation");
+  EXPECT_EQ(clew_error("a\n  \tb"), "2:3 tab in indentation");
+  EXPECT_EQ(clew_error("a\n    b\n  c"), "3:3 dedent to column 3 matches no open block");
+  EXPECT_EQ(clew_error("a\n  b\n    c\n   d"), "4:4 dedent to column 4 matches no open block");
+  // A tab between items, or inside parentheses, is ordinary whitespace.
+  EXPECT_EQ(clew("a\tb\n  (c\n\td)"), "(a b (c d))");
+}
+
+TEST(ClewReader, OtherErrorsSayWhere) {
+  EXPECT_EQ(clew_error("a )"), "1:3 unexpected ')' outside parentheses");
+  EXPECT_EQ(clew_error("(a))"), "1:4 unexpected ')' outside parentheses");
+  EXPECT_EQ(clew_error("a \\"), "1:3 `\\` (a group) must be alone on its line");
+  EXPECT_EQ(clew_error("x <-"), "1:3 <- with no value");
+  EXPECT_EQ(clew_error("x <<-"), "1:3 <<- with no value");
+  // The classic errors, from the items, as the classic parser reports them.
+  EXPECT_EQ(clew("a (b"), dump::dump_all("a (b"));
+  EXPECT_EQ(clew("a\n  \"open"), dump::dump_all("a\n  \"open"));
+  EXPECT_NE(clew("a (b").rfind("!error", 0), std::string::npos);
+}
+
+TEST(ClewReader, ParseReadsTheFirstForm) {
+  EXPECT_EQ(dump::dump_one("a\n  b\nc", clew_options()), "(a b)");
+  EXPECT_EQ(dump::dump_one("", clew_options()), "nil");
+  // It stops where the second form starts, as the classic parse() stops after its datum.
+  EXPECT_EQ(dump::dump_one("a\nb )", clew_options()), "a");
+}
+
+TEST(ClewReader, ItemsReadAsInClassicText) {
+  const std::string items = "1 -2 3.5 #t nil \"a\\tb\" b\"\\xff\" sym 'q '(1 2)";
+  EXPECT_EQ(clew(items), dump::dump_all("(" + items + ")"));
+}
+
+TEST(ClewReader, ReadsInSlicesAsItDoesWhole) {
+  const std::string src = "defun f (x)\n"
+                          "  total <- 0\n"
+                          "  for r x\n"
+                          "    total <- + total (get-attr r \"n\")\n"
+                          "  let\n"
+                          "    \\\n"
+                          "      a 1\n"
+                          "  total\n"
+                          "f (list (dict \"n\" 1))\n";
+  std::vector<std::string> whole;
+  for (const value_t &v : parse_all(src, clew_options()))
+    whole.push_back(dump::value(v));
+  ASSERT_EQ(whole.size(), 2u);
+
+  for (std::size_t slice : {1u, 2u, 3u, 7u}) {
+    script_reader reader(src, clew_options());
+    int slices = 1;
+    while (!reader.step(slice))
+      ++slices;
+    std::vector<std::string> sliced;
+    for (const value_t &v : reader.forms())
+      sliced.push_back(dump::value(v));
+    EXPECT_EQ(sliced, whole) << slice << " tokens a slice";
+    if (slice == 1)
+      EXPECT_GT(slices, 20);
+  }
+}
+
+TEST(ClewReader, ScriptReaderReportsClewErrorsWhenItReachesThem) {
+  script_reader reader("a\n  b\n c", clew_options());
+  EXPECT_FALSE(reader.step(1));
+  EXPECT_THROW(
+      {
+        while (!reader.step(1)) {
+        }
+      },
+      parse_error);
+}
+
+TEST(ClewReader, LinesNestAtMostMaxDepthDeep) {
+  parse_options opts = clew_options();
+  opts.max_depth = 3;
+  EXPECT_NO_THROW(parse_all("a\n b\n  c", opts));
+  try {
+    parse_all("a\n b\n  c\n   d", opts);
+    FAIL() << "no error";
+  } catch (const parse_error &e) {
+    EXPECT_EQ(e.line(), 4u);
+    EXPECT_EQ(e.col(), 4u);
+    EXPECT_NE(std::string(e.what()).find("parser.max_depth"), std::string::npos);
+  }
+  // Deep blocks are read without native recursion.
+  std::string deep;
+  for (int i = 0; i < 3000; ++i)
+    deep += std::string(static_cast<std::size_t>(i), ' ') + "a\n";
+  const std::vector<value_t> forms = parse_all(deep, clew_options());
+  ASSERT_EQ(forms.size(), 1u);
+}
+
+TEST(ClewReader, ClassicTextWithOneFormALineReadsTheSame) {
+  const std::string src = "(set counter 0)\n"
+                          "(defun bump ()\n"
+                          "  (set counter (+ counter 1)))\n"
+                          "\n"
+                          "  ; comment\n"
+                          "(bump)\n"
+                          "'(1 2)\n";
+  EXPECT_EQ(clew(src), dump::dump_all(src));
+  // Several forms on one line are one form in clew: a list of them.
+  EXPECT_EQ(clew("(set a 1) (set b 2) (+ a b)"), "((set a 1) (set b 2) (+ a b))");
 }
