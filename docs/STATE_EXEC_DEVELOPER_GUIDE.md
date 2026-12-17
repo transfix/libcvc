@@ -3320,16 +3320,19 @@ coord.detach_pool();                    // or the destructor, on the attaching t
   the reads use the groups' published rows (as of each group's last run loop). A control of a pid
   that is not one of this node's jobs gives false.
 - `max_processes` counts the jobs live in the groups and the own jobs queued or starting; a job
-  that ended and is not reaped yet no longer counts.
+  that ended and is not reaped yet no longer counts, and one moving between job groups can be
+  counted 0 or 2 times for that moment.
 - An expression (`submit(value_t)`) is refused ("expression submission is not supported on a
   pool-attached coordinator"), and so are `migrate()` and an incoming migration ("migrate is not
   supported on a pool-attached coordinator", counted in `stats().migrations_failed`), until the
   move between hosts reaches the pool.
-- `service_jobs()` and `detach_pool()` run on the attaching thread only, outside a pump of the job
-  groups; `detach_pool()` from another thread, a job's callback or inside `service_jobs()` throws
-  `std::logic_error`. It waits for the calls in progress on other threads, kills the jobs and
-  tears the groups down; later calls get "no scheduler attached", false, or nothing listed. A job
-  group whose pump failed is attached again, counted in `stats().job_groups_failed`.
+- `service_jobs()` and `detach_pool()` run on the attaching thread only: from another thread both
+  throw `std::logic_error`, and destroying the coordinator there aborts. Inside pool work (a job's
+  callback, `service_jobs()` itself, a pump of the coordinator's groups) `service_jobs()` does
+  nothing and returns false, and `detach_pool()` throws `std::logic_error`. `detach_pool()`
+  waits for the calls in progress on other threads, kills the jobs and tears the groups down;
+  later calls get "no scheduler attached", false, or nothing listed. A job group whose pump failed
+  is attached again, counted in `stats().job_groups_failed`.
 
 ### Multi-Node Setup
 

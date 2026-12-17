@@ -1414,9 +1414,9 @@ Ariadne's drain, `cvc::pump_exec_frame`):
   host), or when a lock hold moved. An uncontended grant or a release changes no status, and the
   lock home's paths are frozen for the locks track's speed work, so the publisher compares each
   holder's holds with its row instead: one walk of the table per publish when nothing else moved.
-  Otherwise steps, run seconds and memory are refreshed in place at most every 100 ms, so status
-  and identity are as of the run loop's end and the counters may lag 100 ms; the gid, the limits,
-  `peak_memory` and `message_count` are as of the row's last rebuild. A row set is built outside
+  Otherwise steps, run seconds, memory, `peak_memory` and `message_count` are refreshed in place
+  at most every 100 ms, so status and identity are as of the run loop's end and the counters may
+  lag 100 ms; the gid and the limits are as of the row's last rebuild. A row set is built outside
   the rows' mutex and swapped in under it; one that cannot be built (no memory) leaves the old
   rows, and the next run loop rebuilds.
 - **Pending counts** (S2c, MS-11; `async_scheduler::published_pending(key)`, any thread, under the
@@ -3603,7 +3603,8 @@ for now), the app's pool runs its jobs (Stage 2, below).
   - **Observation.** `ps_all`, `cluster_stats`, `emit_heartbeat` and `emit_status_broadcast` read
     the job groups' published rows (4.5) from any thread, keeping the coordinator's rows the
     directory still places in each group, by `owner_rows`' rule. A row gives the peers the job's
-    gid, its limits, `peak_memory` and `message_count`, as of the row's last rebuild;
+    gid and its limits, as of the row's last rebuild, and `peak_memory` and `message_count`,
+    at most 100 ms stale;
     `total_steps` is cumulative, the reaped jobs' steps included, as the sync path's is.
   - **Migration** is refused by name until Stage M's PR E (SM2-Q10): `migrate()` fails with
     "migrate is not supported on a pool-attached coordinator", and an incoming `migrate-request`
