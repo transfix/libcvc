@@ -7282,3 +7282,43 @@ TEST(RouterF2, GroupZerosStaleCountsAreClearedWhenTheRouterTurnsOn) {
   EXPECT_EQ(g0.published_pending("f4.k"), 0u) << "a count from before the router went off stayed";
   EXPECT_EQ(f2_pending(g2, "f4.k"), "0");
 }
+
+#include <cvc/state/state_exec/memory_tracker.h>
+
+// F1's request (a) (the skeptic's F-H): publish_info's counter refresh, at most every 100 ms
+// between rebuilds of the rows, takes peak_memory and message_count as it takes steps,
+// run_seconds and memory. A running process's sends move no generation (ready <-> running does
+// not), so its row is not rebuilt for them. Before, its published message_count and peak stayed
+// as of its last rebuild (0 here) while its steps moved on.
+TEST(RouterF4, ARunningProcesssSendsAndPeakAreRefreshedInItsRow) {
+  cvc::app app;
+  r_world zero(app);
+  se::async_scheduler &g0 = *zero.sched;
+  const int pid = zero.submit(R"((begin (set i 0)
+      (while (< i 5) (begin (msg-send "f4.sink" "x") (set i (+ i 1))))
+      (while #t (set i (+ i 1)))))");
+  g0.sync_run_steps(0); // a publish with no step: its row built, nothing run
+  std::optional<se::published_process> row = g0.published_info(pid);
+  ASSERT_TRUE(row);
+  ASSERT_EQ(row->steps, 0u);
+  ASSERT_EQ(row->message_count, 0u);
+  ASSERT_EQ(row->peak_memory, 0u);
+  // A peak, by hand (nothing in the library writes the tracker), and 0 bytes now.
+  auto &tracker = const_cast<se::memory_tracker &>(g0.mem_tracker());
+  tracker.record_write(pid, 0xf4, 4096);
+  tracker.record_delete(0xf4);
+  // Run until a publish refreshes the counters: its steps move only then (or at a rebuild, which
+  // nothing here causes). The refresh is at most every 100 ms; a 30 s hang guard.
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (row->steps == 0 && std::chrono::steady_clock::now() < give_up) {
+    g0.sync_run_steps(1000);
+    row = g0.published_info(pid);
+    ASSERT_TRUE(row);
+  }
+  ASSERT_GT(row->steps, 0u) << "no refresh in 30 s";
+  EXPECT_FALSE(se::is_finished(row->status));
+  EXPECT_EQ(row->message_count, 5u) << "its sends are not in its published row";
+  EXPECT_EQ(row->peak_memory, 4096u) << "its peak is not in its published row";
+  EXPECT_EQ(row->memory, 0u);
+  g0.kill(pid);
+}
