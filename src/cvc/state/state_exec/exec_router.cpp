@@ -278,20 +278,23 @@ void exec_router::register_prefix(const group_ref &group, std::string prefix) {
   // The router turned on (R2b SF-2): group 0's FIFOs changed unrecorded while it was off, and its
   // next run loop's end publishes every key (MS-11, async_scheduler::publish_pending), but an idle
   // group 0 is pumped by nothing (exec_pump_frame and Ariadne's drain skip it until something is
-  // posted there). So when it holds a message, a no-op is posted to it, outside the router's lock,
-  // and its driver pumps it once: a `taken` of no broadcast (ids are never 0), which applies as
-  // nothing. Whether it holds one is read under its token, tried and never waited for; held by
-  // another thread, the no-op is posted all the same (the holder may not publish). A group 0
-  // holding none needs no pump: nothing of it is published. None for a registration with the
-  // router on already: group 0 recorded its changes meanwhile. No memory for it: no wake, and the
-  // counts wait for group 0's next run loop, as before.
+  // posted there). So when it holds a message, or a count it published before the router went off
+  // is still there (a run loop that sees the router off drops them, but a FIFO emptied outside
+  // one, as a mount move's take_pending_messages empties it, leaves them: the skeptic's F-D), a
+  // no-op is posted to it, outside the router's lock, and its driver pumps it once: a `taken` of
+  // no broadcast (ids are never 0), which applies as nothing. Whether it does is read under its
+  // token, tried and never waited for; held by another thread, the no-op is posted all the same
+  // (the holder may not publish). A group 0 holding no message and publishing no count needs no
+  // pump: its next publish would change nothing. None for a registration with the router on
+  // already: group 0 recorded its changes meanwhile. No memory for it: no wake, and the counts
+  // wait for group 0's next run loop, as before.
   if (wake && !wake.closed()) {
     bool holds = true;
     try {
       wake.visit([&holds](async_scheduler &s) {
         try {
           async_scheduler::pump_owner_scope token(s); // throws if another thread holds it
-          holds = s.total_pending_messages() > 0;
+          holds = s.total_pending_messages() > 0 || s.has_published_pending();
         } catch (const std::runtime_error &) { // kPumpedElsewhereError
         }
       });

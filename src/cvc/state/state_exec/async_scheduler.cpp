@@ -1666,6 +1666,11 @@ std::size_t async_scheduler::published_pending(const std::string &key) const {
   return it == pub_pending_.end() ? 0 : it->second;
 }
 
+bool async_scheduler::has_published_pending() const {
+  std::lock_guard<std::mutex> lock(pub_mu_);
+  return !pub_pending_.empty();
+}
+
 void async_scheduler::publish_pending() {
   // publish_info's (a router set), at the run loop's end. Off, nothing reads the counts (no group
   // has a key homed elsewhere: RT-1) and nothing is recorded: what was published goes.

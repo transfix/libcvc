@@ -7251,3 +7251,34 @@ TEST(RouterF4, AKillOwnerInsideGroupZerosRunLeavesThatRunAlone) {
   EXPECT_EQ(row->status, se::process_status::killed) << "the outer run's end did not publish it";
   g0.kill(spinner);
 }
+
+// The skeptic's F-D: group 0 published f4.k:3 while the router was on. The router went off, and
+// the FIFO was emptied outside a run loop (take_pending_messages, as a mount move takes them,
+// under the token), so no run loop saw the router off and the published map still says 3. A
+// registration that turns the router on again wakes group 0 for that alone, with no message held:
+// the frame pumps it, and its run loop publishes 0. Before, the wake waited for a message, and
+// readers in other groups saw 3 until group 0 next ran, which for an idle group 0 is never.
+TEST(RouterF2, GroupZerosStaleCountsAreClearedWhenTheRouterTurnsOn) {
+  cvc::app app;
+  se::async_scheduler &g0 = app.exec_scheduler();
+  for (const char *m : {"a", "b", "c"})
+    ASSERT_TRUE(g0.post_message("f4.k", str(m)));
+  auto g1 = std::make_unique<r_world>(app, "g1", std::vector<std::string>{"g1"}); // on
+  app.exec_pump_frame(); // group 0 queues them and publishes
+  ASSERT_EQ(g0.pending_message_count("f4.k"), 3u);
+  ASSERT_EQ(g0.published_pending("f4.k"), 3u);
+  g1.reset(); // off
+  ASSERT_FALSE(app.exec_router().active());
+  {
+    se::async_scheduler::pump_owner_scope token(g0);
+    const std::vector<std::string> roots{"f4.k"};
+    (void)g0.take_pending_messages(roots, {});
+  }
+  ASSERT_EQ(g0.total_pending_messages(), 0u);
+  ASSERT_FALSE(g0.has_pending_ingress());
+  ASSERT_EQ(g0.published_pending("f4.k"), 3u) << "no run loop ran: as published";
+  r_world g2(app, "g2", {"g2"}); // on again
+  app.exec_pump_frame();
+  EXPECT_EQ(g0.published_pending("f4.k"), 0u) << "a count from before the router went off stayed";
+  EXPECT_EQ(f2_pending(g2, "f4.k"), "0");
+}
