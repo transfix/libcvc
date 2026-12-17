@@ -658,8 +658,9 @@ int run_coverage(const std::vector<std::string> &args) {
         "the code base's .ari files under --root (default: here), each file read as the\n"
         "loader reads it, so a file no run loaded counts at 0 %%. lcov: DA for each line an\n"
         "element starts on (realized, for a widget, a scene node, a mount, a data: entry;\n"
-        "read, for the rest), BRDA for each UI predicate's truthy and falsy arms, FN/FNDA\n"
-        "for each document program. A line a DSL form starts on is not measured until a\n"
+        "read, for the rest; for a DSL code form, run), BRDA for each UI predicate's truthy\n"
+        "and falsy arms and each DSL decision's arms, FN/FNDA for each document program and\n"
+        "each DSL function. DSL lines, branches and functions are not measured until a\n"
         "shard has the DSL layer. --map rewrites the files the shards name (an installed\n"
         "path to the source path); --strict credits no program whose text is written in\n"
         "more than one place. The summary leads with the gated areas' document %%.\n");

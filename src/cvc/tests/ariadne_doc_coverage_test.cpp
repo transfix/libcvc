@@ -597,7 +597,8 @@ TEST(AriadneDocCoverage, TheEnvironmentTurnsItOnPerApp) {
 }
 
 // What the runtime reports, by where it is written: a widget realized, its predicate's arms, how
-// each program ended (found after its scope's functions too), and what has no origin.
+// each program ended (by its own text, though its scope's functions run ahead of it), and what has
+// no origin. The text with those functions, as a scheduler parses it, is credited form by form.
 TEST(AriadneDocCoverage, RuntimeCountsByWhereTheyAreWritten) {
   SKIP_WITHOUT_YAML();
   TempPath dir("acv5_runtime");
@@ -628,14 +629,35 @@ TEST(AriadneDocCoverage, RuntimeCountsByWhereTheyAreWritten) {
   cov.doc.program_started("(state-set \"go\" 1)");
   cov.doc.program_parked("(state-set \"go\" 1)");
   cov.doc.program_ended("(state-set \"go\" 1)", program_end::killed);
-  // init: runs after its scope's functions (FunctionScope::prelude): found all the same.
-  const std::string with_prelude = "(defun twice (x) (* 2 x))\n(state-set \"a\" (twice 1))";
-  cov.doc.program_started(with_prelude);
-  cov.doc.program_ended(with_prelude, program_end::ok);
+  // init: runs after its scope's functions (FunctionScope::prelude), and is counted by its own
+  // text (run_init's cov_text).
+  const std::string init_text = "(state-set \"a\" (twice 1))";
+  cov.doc.program_started(init_text);
+  cov.doc.program_ended(init_text, program_end::ok);
   cov.doc.program_started("(state-set \"elsewhere\" 1)"); // written nowhere: anonymous
+  // The two parsed together, as the init lane does: the function is credited where functions:
+  // has it, the script where init: has it (coverage_registry::add_text, by segment).
+  se::parse_options po;
+  po.coverage = &cov.dsl;
+  const std::vector<se::value_t> joined =
+      se::parse_all("(defun twice (x) (* 2 x))\n" + init_text, po);
+  ASSERT_EQ(joined.size(), 2u);
+  const std::size_t program = cov.dsl.programs() - 1;
+  EXPECT_TRUE(cov.dsl.program(program).origins.empty());
+  EXPECT_EQ(cov.dsl.program(program).segments, 2u);
+  const std::vector<se::coverage_key> defun =
+      cov.dsl.keys_of(std::get<se::list_ptr>(joined[0].v).get());
+  ASSERT_EQ(defun.size(), 1u);
+  EXPECT_EQ(std::make_pair(defun[0].line, defun[0].column), std::make_pair(3u, 3u));
+  EXPECT_FALSE(defun[0].shared);
+  const std::vector<se::coverage_key> script =
+      cov.dsl.keys_of(std::get<se::list_ptr>(joined[1].v).get());
+  ASSERT_EQ(script.size(), 1u);
+  EXPECT_EQ(std::make_pair(script[0].line, script[0].column), std::make_pair(4u, 7u));
 
   const se::coverage_file f = cov.shard();
   EXPECT_EQ(f.anonymous, 2u);
+  EXPECT_EQ(f.layers.count("dsl"), 1u) << "measured, though nothing ran";
   EXPECT_EQ(counter_of(record_at(f, "runtime", 6, 5, "widget"), "realized"), 2u);
   EXPECT_EQ(counter_of(record_at(f, "parse", 6, 5, "widget"), "parsed"), 1u);
   EXPECT_EQ(record_at(f, "runtime", 8, 5, "widget"), nullptr) << "never realized: no record";
@@ -663,8 +685,8 @@ TEST(AriadneDocCoverage, RuntimeCountsByWhereTheyAreWritten) {
 }
 
 // The report: a file no run loaded is in at 0 %; the lines a DSL form starts on are not measured
-// until a shard has the DSL layer; realized elements and predicate arms come from the runtime
-// layer.
+// until a shard has the DSL layer (a shard of ACV-5's had none); realized elements and predicate
+// arms come from the runtime layer.
 TEST(AriadneDocCoverage, ReportOverACodeBase) {
   SKIP_WITHOUT_YAML();
   TempPath dir("acv5_report");
@@ -688,7 +710,10 @@ TEST(AriadneDocCoverage, ReportOverACodeBase) {
     cov.doc.predicate(r.root.children[0].origin, doc_predicate::visible_when, false);
     cov.doc.program_started("(state-set \"go\" 1)");
     cov.doc.program_ended("(state-set \"go\" 1)", program_end::raised);
-    sum.add(cov.shard());
+    // A shard with no DSL layer, as ACV-5's were (every shard has it now, empty or not).
+    se::coverage_file f = cov.shard();
+    EXPECT_EQ(f.layers.erase("dsl"), 1u);
+    sum.add(f);
   }
   cvc::app app;
   report_options o;
@@ -723,10 +748,10 @@ TEST(AriadneDocCoverage, ReportOverACodeBase) {
   EXPECT_NE(rep.lcov.find("FN:6,root[1].on\nFNDA:1,root[1].on\n"), std::string::npos) << rep.lcov;
   EXPECT_NE(rep.summary.find("Gated document %: 42.9 %"), std::string::npos) << rep.summary;
 
-  // With the DSL layer measured, its lines are measured too.
+  // With the DSL layer measured, its lines are measured too: the handler's form ran.
   se::coverage_file dsl;
   dsl.layers["dsl"].push_back(
-      {{(dir / "loaded.ari").generic_string(), 6, 9, "form", false}, {{"evaluated", 1}}});
+      {{(dir / "loaded.ari").generic_string(), 6, 9, "code", false}, {{"hits", 1}}});
   sum.add(dsl);
   rep = coverage_report(app, cb, sum, o);
   ASSERT_EQ(rep.files.size(), 2u);
@@ -734,6 +759,8 @@ TEST(AriadneDocCoverage, ReportOverACodeBase) {
   EXPECT_EQ(rep.files[0].lines, 6u);
   EXPECT_EQ(rep.files[0].lines_hit, 4u);
   EXPECT_NE(rep.lcov.find("DA:6,1\n"), std::string::npos) << rep.lcov;
+  EXPECT_NE(rep.lcov.find("DA:4,0\n"), std::string::npos) << "the predicate's: measured, not run";
+  EXPECT_NE(rep.summary.find("DSL lines: measured."), std::string::npos) << rep.summary;
 }
 
 // The loader records weakly canonical paths, so a root named another way (through a link, or by

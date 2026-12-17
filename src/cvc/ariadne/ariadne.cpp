@@ -809,6 +809,10 @@ std::string run_scoped_program(cvc::app &app, const std::string &prefix, const s
     // residents' and actions' holds. This thread pumps it: not cross_thread. The home attaches
     // here and detaches with the scheduler, at the end of this scope.
     sched.set_lock_manager(app.lock_manager());
+    // DSL coverage (ACV-2): what the script runs counts into the app's registry, merged as the
+    // scheduler goes at the end of this scope.
+    if (coverage_tables *cov = exec_coverage(app)) [[unlikely]]
+      sched.set_coverage(&cov->dsl);
     // Init's own inline host (S1-Q2): a provider registers its async verbs on *ictx.host, so here
     // they run inline, charged to init's process. Declared after sched, so it goes first.
     se::async_host init_host(&sched);
@@ -882,7 +886,7 @@ std::string run_scoped_program(cvc::app &app, const std::string &prefix, const s
 
 namespace {
 // ACV-5 how an init: script ended (run_scoped_program's report: empty when it finished), counted
-// against its text. Its scope's functions come before it: doc_coverage finds the script after them.
+// against its own text (without its scope's functions).
 CVC_ARI_NOINLINE void cov_init_ended(doc_coverage &t, const std::string &script,
                                      const std::string &e) {
   t.program_started(script);
@@ -894,7 +898,8 @@ CVC_ARI_NOINLINE void cov_init_ended(doc_coverage &t, const std::string &script,
 
 bool run_init(cvc::app &app, const std::string &prefix, const std::string &script,
               std::vector<std::string> *errors, const std::function<bool(const std::string &)> &has,
-              const ActionIntrinsicProvider &own, std::uint64_t max_bytes) {
+              const ActionIntrinsicProvider &own, std::uint64_t max_bytes,
+              const std::string &cov_text) {
   const auto err = [&](const std::string &m) {
     if (errors)
       errors->push_back(m);
@@ -907,7 +912,7 @@ bool run_init(cvc::app &app, const std::string &prefix, const std::string &scrip
   const std::string e =
       run_scoped_program(app, prefix, script, kInitMaxSteps, kInitMaxSeconds, max_bytes, has, own);
   if (coverage_tables *cov = exec_coverage(app)) [[unlikely]]
-    cov_init_ended(cov->doc, script, e);
+    cov_init_ended(cov->doc, cov_text.empty() ? script : cov_text, e);
   if (!e.empty()) {
     err("ari: init: script " + e);
     return false;
@@ -1059,7 +1064,21 @@ public:
         std::set<std::string>{"if", "begin", "and", "or", "let", "while", "for", "lambda", "defun",
                               "set", "return", "quote", "yield", "break", "<-", "ref"}));
     resolve_data_settings();
+    // DSL coverage (ACV-2): the predicates it parses register with the app's registry, and its
+    // evaluator counts into a shard of its own, which this thread alone writes and which merges as
+    // the engine goes (the Runtime, its owner, goes before the app).
+    if (coverage_tables *t = exec_coverage(app)) [[unlikely]] {
+      cov_registry_ = &t->dsl;
+      cov_shard_ = std::make_unique<se::coverage_shard>();
+      ev_->context().coverage = cov_shard_.get();
+    }
   }
+  ~ReactiveEngine() {
+    if (cov_shard_) [[unlikely]]
+      cov_registry_->merge(*cov_shard_);
+  }
+  ReactiveEngine(const ReactiveEngine &) = delete;
+  ReactiveEngine &operator=(const ReactiveEngine &) = delete;
 
   // Reset the per-FRAME aggregate budget — call once at the top of each render frame,
   // before the walk. Once the frame's cumulative predicate-eval time is spent, the
@@ -1417,7 +1436,9 @@ private:
     if (it != compiled_.end())
       return it->second ? &*it->second : nullptr;
     try {
-      se::value_t v = se::parse(src, se::parse_options_from_state(*tree_)); // parser.* settings
+      se::parse_options po = se::parse_options_from_state(*tree_); // parser.* settings
+      po.coverage = cov_registry_;                                 // null: coverage off
+      se::value_t v = se::parse(src, po);
       auto ins = compiled_.emplace(src, std::move(v));
       return &*ins.first->second;
     } catch (const se::parse_error &) {
@@ -1655,6 +1676,8 @@ private:
   se::environment_ptr env_;
   std::unique_ptr<se::stackless_evaluator> ev_;
   std::unordered_map<std::string, std::optional<se::value_t>> compiled_;
+  se::coverage_registry *cov_registry_ = nullptr; // DSL coverage: the app's registry, or null
+  std::unique_ptr<se::coverage_shard> cov_shard_; // ev_'s counts until they merge into it
 };
 
 // The app's exec scheduler if something has built it, else nullptr; never builds it. app::
@@ -3268,7 +3291,9 @@ struct Runtime::Impl {
   std::set<std::string> ran_inits;
   // Run a mounted fragment's init: once at its sub-prefix (chrooted there by run_init); any error
   // is surfaced as a one-time runtime warning rather than thrown into the frame.
-  void run_mount_init(const std::string &sub_prefix, const std::string &script);
+  // `fns`: its scope's functions, run ahead of `script` (FunctionScope::prelude).
+  void run_mount_init(const std::string &sub_prefix, const std::string &fns,
+                      const std::string &script);
 
   // §12 load: a mounted fragment's on_tick: — one resident per mount sub-prefix, chrooted there
   // with the mount's functions, on its own channel, woken by post_tick like the document's. Started
@@ -5171,7 +5196,9 @@ void Runtime::Impl::wire_holes(const std::string &parent_prefix, const std::stri
   }
 }
 
-void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::string &script) {
+void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::string &fns,
+                                   const std::string &own_script) {
+  const std::string script = fns + own_script;
   std::vector<std::string> errs;
   // (has? ...) and the document's own intrinsics as in its own init: and every action: a module's
   // host is the same host. A grant token answers from what the mount holds (ARIADNE_SHELL.md 4.5).
@@ -5207,8 +5234,10 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
     return;
   }
   if (l) {
+    // Its scope's functions as an action's are (defined once, run ahead of it there), so its
+    // process counts it by its own text.
     const std::int64_t id = start_remote(
-        *l, "init", sub_prefix, std::string(), script,
+        *l, "init", sub_prefix, fns, own_script,
         {{"max_memory", cvc::state_exec::value_t(static_cast<std::int64_t>(max_bytes))}},
         [this, sub_prefix](const std::string &how) {
           if (how.empty())
@@ -5248,7 +5277,7 @@ void Runtime::Impl::run_mount_init(const std::string &sub_prefix, const std::str
         if (policy)
           keep->push_back(std::move(policy));
       },
-      max_bytes);
+      max_bytes, own_script);
   for (const std::string &e : errs)
     warn_once("ari: mount init at '" + sub_prefix + "': " + e);
 }
@@ -5287,7 +5316,8 @@ void Runtime::Impl::emit_container(const Widget &w) {
     if ((!w.state_seeds.empty() || !w.init_script.empty()) && ran_inits.insert(sub_prefix).second) {
       seed_state(app, sub_prefix, w.state_seeds);
       if (!w.init_script.empty())
-        run_mount_init(sub_prefix, (w.functions ? w.functions->prelude : "") + w.init_script);
+        run_mount_init(sub_prefix, w.functions ? w.functions->prelude : std::string(),
+                       w.init_script);
     }
     if (!w.tick_script.empty())
       ensure_mount_tick(sub_prefix, w); // after its init:, so the first tick sees the seed
@@ -9913,7 +9943,7 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
       }
     }
     if (!wrapper.init_script.empty())
-      run_mount_init(sub, fns + wrapper.init_script);
+      run_mount_init(sub, fns, wrapper.init_script);
   }
   if (!slot.wrapper->tick_script.empty())
     ensure_mount_tick(sub, *slot.wrapper);
@@ -15377,6 +15407,8 @@ void Runtime::Impl::ensure_placement(bool submitting) {
         const std::shared_ptr<const void> family =
             actions_wanted > 0 || spawns_wanted > 0 ? std::make_shared<const int>(0) : nullptr;
         o.host_family = family;
+        se::coverage_registry *const cov = cov_ ? &exec_coverage(app)->dsl : nullptr;
+        o.coverage = cov; // ACV-2 DSL coverage: each group counts into a shard of its own
         group_ = std::make_unique<se::exec_group>(std::move(o));
         frame_handle_ = app.register_frame_group(*group_);
         // Its action groups (S3d): its options with no prefix, so the prefix's home stays group_,
@@ -15389,6 +15421,7 @@ void Runtime::Impl::ensure_placement(bool submitting) {
           a.app = &app;
           a.island = false;
           a.host_family = family;
+          a.coverage = cov;
           auto ag = std::make_unique<ActionGroup>();
           ag->group = std::make_unique<se::exec_group>(std::move(a));
           ag->frame_handle = app.register_frame_group(*ag->group);
@@ -15406,6 +15439,8 @@ void Runtime::Impl::ensure_placement(bool submitting) {
           s.host_family = family;
           auto set = std::make_unique<cvc::spawn_set>(app, owner_, std::move(s));
           for (se::exec_group *g : set->groups()) {
+            if (cov) [[unlikely]] // ACV-2 as group_'s, before any child is spawned into it
+              g->sched().set_coverage(cov);
             auto sg = std::make_unique<SpawnGroup>();
             sg->group = g;
             spawn_groups_.push_back(std::move(sg));
@@ -17463,8 +17498,10 @@ void Runtime::Impl::deliver_tapped() {
 
 Runtime::Runtime(cvc::app &app, std::string prefix) : m_(new Impl(app, std::move(prefix))) {
   // ACV-5 CVC_ARI_COVERAGE, read once per app; or a host that turned coverage on itself.
-  if (coverage_tables *t = enable_exec_coverage_from_env(app)) [[unlikely]]
+  if (coverage_tables *t = enable_exec_coverage_from_env(app)) [[unlikely]] {
     m_->cov_ = &t->doc;
+    bind_exec_coverage(app); // ACV-2 what the app's exec scheduler runs, counted (DSL layer)
+  }
 }
 
 Runtime::~Runtime() = default;

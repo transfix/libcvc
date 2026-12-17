@@ -1,6 +1,7 @@
 // Document coverage end to end (ACV-5, docs/ARIADNE.md §13, "Document coverage"): `ari test
 // --coverage DIR` and CVC_ARI_COVERAGE write one ari-coverage/1 shard per run, with the runtime
-// layer: what was drawn, each UI predicate's arms, how each program ended; nothing is written
+// layer: what was drawn, each UI predicate's arms, how each program ended; and the DSL layer
+// (ACV-2): each form, arm and function that ran, where it is written; nothing is written
 // without them; a mounted document counts as itself; shards add up in any order; and `ari coverage
 // report` turns them into lcov and a summary, pinned by ari_coverage/runtime.golden
 // (CVC_UPDATE_GOLDEN=1 rewrites it). The fixture is src/cvc/tests/ari_coverage/runtime.ari. The ari
@@ -91,11 +92,12 @@ std::size_t shard_files(const fs::path &dir) {
   return n;
 }
 
-// A counter of the runtime record of `kind` at the fixture's `needle` (0 when there is none).
-std::uint64_t runtime_count(const se::coverage_sum &sum, const std::string &needle,
-                            const std::string &kind, const std::string &counter) {
+// A counter of the `layer` record of `kind` at the fixture's `needle` (0 when there is none).
+std::uint64_t layer_count(const se::coverage_sum &sum, const std::string &layer,
+                          const std::string &needle, const std::string &kind,
+                          const std::string &counter) {
   const auto [line, column] = at(needle);
-  for (const auto &[k, c] : sum.get("runtime")) {
+  for (const auto &[k, c] : sum.get(layer)) {
     const std::string f = k.file;
     if (k.line != line || k.column != column || k.kind != kind || f.size() < 11 ||
         f.compare(f.size() - 11, 11, "runtime.ari") != 0)
@@ -104,6 +106,16 @@ std::uint64_t runtime_count(const se::coverage_sum &sum, const std::string &need
     return it == c.end() ? 0 : it->second;
   }
   return 0;
+}
+
+std::uint64_t runtime_count(const se::coverage_sum &sum, const std::string &needle,
+                            const std::string &kind, const std::string &counter) {
+  return layer_count(sum, "runtime", needle, kind, counter);
+}
+
+std::uint64_t dsl_count(const se::coverage_sum &sum, const std::string &needle,
+                        const std::string &kind, const std::string &counter) {
+  return layer_count(sum, "dsl", needle, kind, counter);
 }
 
 // `ari test --coverage dir/shards` on the fixture, with `flags` before it: its tests: run, and the
@@ -148,7 +160,7 @@ TEST(AriCoverage, TestWritesOneShardWithTheRuntimeLayer) {
   ASSERT_EQ(shard_files(shards), 1u) << r.output;
   const se::coverage_sum sum = read_sum(shards);
   ASSERT_EQ(sum.shards(), 1u);
-  EXPECT_FALSE(sum.has_layer("dsl")) << "the DSL layer is ACV-2's";
+  ASSERT_TRUE(sum.has_layer("dsl"));
   ASSERT_TRUE(sum.has_layer("parse"));
   // Drawn: the window, the text always shown, the one its test shows, the button; never the one
   // behind a predicate no test makes true.
@@ -177,6 +189,20 @@ TEST(AriCoverage, TestWritesOneShardWithTheRuntimeLayer) {
   EXPECT_EQ(runtime_count(sum, raises, "program", "runs"), 1u);
   EXPECT_EQ(runtime_count(sum, raises, "program", "raised"), 1u);
   EXPECT_EQ(runtime_count(sum, "(state-set \"pressed\"", "program", "runs"), 0u);
+
+  // The DSL layer (ACV-2): what ran, where it is written. The predicate ran in the read lane;
+  // init:, the tests and the functions in the exec lanes, the functions ahead of each program.
+  EXPECT_GT(dsl_count(sum, shown, "code", "hits"), 0u);
+  EXPECT_EQ(dsl_count(sum, "(state-set \"shown\" \"no\")", "code", "hits"), 1u);
+  EXPECT_EQ(dsl_count(sum, "(state-set \"sign\"", "code", "hits"), 1u);
+  EXPECT_EQ(dsl_count(sum, "(defun sign", "function", "calls"), 1u);
+  EXPECT_EQ(dsl_count(sum, "(if (> x 0)", "code", "hits"), 1u);
+  EXPECT_EQ(dsl_count(sum, "(if (> x 0)", "branch", "0"), 1u);
+  EXPECT_EQ(dsl_count(sum, "(if (> x 0)", "branch", "1"), 0u) << "the arm never taken";
+  EXPECT_GT(dsl_count(sum, "(defun never-called", "code", "hits"), 0u) << "defined each time";
+  EXPECT_EQ(dsl_count(sum, "(defun never-called", "function", "calls"), 0u);
+  EXPECT_EQ(dsl_count(sum, "(state-set \"unused\"", "code", "hits"), 0u);
+  EXPECT_EQ(dsl_count(sum, "(state-set \"pressed\"", "code", "hits"), 0u);
 }
 
 // No flag and no variable: nothing is written, and the run is what it always was.
@@ -254,7 +280,7 @@ TEST(AriCoverage, TheReportMatchesItsGolden) {
   ASSERT_EQ(r.status, 0) << r.output;
   EXPECT_NE(r.output.find("gated document %"), std::string::npos) << r.output;
   const std::string summary = read_text(md);
-  EXPECT_NE(summary.find("DSL lines: not measured"), std::string::npos) << summary;
+  EXPECT_NE(summary.find("DSL lines: measured."), std::string::npos) << summary;
   std::string row;
   std::istringstream lines(summary);
   for (std::string l; std::getline(lines, l);)

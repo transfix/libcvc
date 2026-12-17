@@ -11,15 +11,17 @@
 // The document coverage report (doc_coverage.h coverage_report, `ari coverage report`): the
 // shards' counts added up over a code base, each file walked statically (census_file) so a file
 // no run loaded is in the denominator at 0 %. PLAN 2.4: a line is covered by the strongest rule
-// for what starts on it: a DSL form (ACV-2/3's layer; until a shard has it, the line is "not
+// for what starts on it: a DSL code form (the `dsl` layer; until a shard has it, the line is "not
 // measured" and gets no DA record), else a realizable element realized, else an element read.
+// Branches are UI predicates' arms and DSL decisions' arms; functions are the document's programs
+// and its DSL functions (coverage_report.h).
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdio>
 #include <cvc/ariadne/doc_coverage.h>
-#include <cvc/state/state_exec/parser.h>
+#include <cvc/state/state_exec/coverage_report.h>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -99,7 +101,7 @@ struct file_counts {
     std::uint64_t runs = 0, ok = 0, raised = 0, killed = 0, parked = 0;
   };
   std::map<std::pair<std::uint32_t, std::uint32_t>, program> programs;
-  std::map<std::uint32_t, std::uint64_t> dsl; // a line's most, of any DSL record on it
+  se::dsl_counts dsl;
 };
 
 // A document program, by its scalar's key path: init:, on: and on_*: (a widget's handlers, the
@@ -113,31 +115,13 @@ bool is_program_key(const std::string &key_path) {
   return last == "init" || last == "on" || last.rfind("on_", 0) == 0;
 }
 
-// The lines of `c` a DSL form starts on: each list of each DSL scalar, where the file has it.
-std::set<std::uint32_t> dsl_lines(const doc_census &c) {
-  std::set<std::uint32_t> lines;
-  se::coverage_registry spans_only; // the parser records list spans only with one
-  se::parse_options po;
-  po.coverage = &spans_only;
-  for (const doc_scalar &s : c.scalars) {
-    try {
-      se::parser p(s.text, po);
-      std::vector<se::value_t> keep; // the spans name the lists: kept while they are read
-      se::value_t v;
-      for (;;) {
-        std::size_t budget = static_cast<std::size_t>(-1);
-        if (p.read(v, budget) != se::parser::read_status::datum)
-          break;
-        keep.push_back(std::move(v));
-      }
-      for (const se::list_span &sp : p.spans())
-        if (const se::file_position at = se::map_to_file(s.origin, sp.line, sp.column); at.line)
-          lines.insert(at.line);
-    } catch (const std::exception &) {
-      // Text that does not parse is no form: the loader says so where it reads it.
-    }
-  }
-  return lines;
+// What the DSL text of `c` could count: each scalar's code forms, decisions and functions, where
+// the file has them.
+se::dsl_model dsl_model_of(const doc_census &c) {
+  se::dsl_model m;
+  for (const doc_scalar &s : c.scalars)
+    m.add(s.text, s.origin);
+  return m;
 }
 
 std::string percent(std::size_t hit, std::size_t of) {
@@ -154,7 +138,8 @@ std::string ratio(std::size_t hit, std::size_t of) {
 
 struct totals {
   std::size_t files = 0, elements = 0, parsed = 0, realizable = 0, realized = 0, lines = 0,
-              lines_hit = 0, branches = 0, branches_hit = 0, programs = 0, programs_run = 0;
+              lines_hit = 0, branches = 0, branches_hit = 0, functions = 0, functions_hit = 0,
+              programs = 0, programs_run = 0;
   void add(const file_figures &f) {
     ++files;
     elements += f.elements;
@@ -165,6 +150,8 @@ struct totals {
     lines_hit += f.lines_hit;
     branches += f.branches;
     branches_hit += f.branches_hit;
+    functions += f.functions;
+    functions_hit += f.functions_hit;
     programs += f.programs;
     programs_run += f.programs_run;
   }
@@ -226,14 +213,9 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
   const bool dsl_measured = sum.has_layer("dsl");
   for (const auto &[k, c] : sum.get("dsl")) {
     if (opts.strict && k.shared)
-      continue;
-    if (file_counts *f = file_of(k)) {
-      std::uint64_t most = 0;
-      for (const auto &[name, n] : c)
-        most = std::max(most, n);
-      std::uint64_t &line = f->dsl[k.line];
-      line = std::max(line, most);
-    }
+      continue; // ACV-D3, as a program's counts
+    if (file_counts *f = file_of(k))
+      f->dsl.add(k, c);
   }
 
   std::ostringstream lcov;
@@ -284,15 +266,16 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
           l.n = std::max(l.n, p);
         }
       }
-      const std::set<std::uint32_t> dsl = dsl_lines(census);
-      fig.dsl_lines = dsl.size();
+      // DSL text: its lines, decisions and functions, each counted only once a shard measured it.
+      const se::dsl_lcov dsl = se::dsl_report(dsl_model_of(census), fc.dsl);
+      fig.dsl_lines = dsl.lines.size();
       std::map<std::uint32_t, std::uint64_t> da;
       for (const auto &[line, l] : lines)
-        if (!dsl.count(line))
+        if (!dsl.lines.count(line))
           da[line] = l.n;
       if (dsl_measured)
-        for (const std::uint32_t line : dsl)
-          da[line] = get(fc.dsl, line);
+        for (const auto &[line, n] : dsl.lines)
+          da[line] = n;
       for (const auto &[line, n] : da) {
         ++fig.lines;
         fig.lines_hit += n > 0 ? 1 : 0;
@@ -307,6 +290,16 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
       fig.branches = preds.size() * 2;
       for (const auto &[at, arms] : preds)
         fig.branches_hit += (arms[0] > 0 ? 1 : 0) + (arms[1] > 0 ? 1 : 0);
+      if (dsl_measured) {
+        for (const se::dsl_lcov::branch &b : dsl.branches)
+          for (const std::uint64_t n : b.arms) {
+            ++fig.branches;
+            fig.branches_hit += n > 0 ? 1 : 0;
+          }
+        fig.functions = dsl.functions.size();
+        for (const se::dsl_lcov::function &f : dsl.functions)
+          fig.functions_hit += f.calls > 0 ? 1 : 0;
+      }
 
       // Programs: the document's, by where their text starts.
       struct prog {
@@ -333,14 +326,23 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
       }
 
       lcov << "TN:" << opts.test_name << '\n' << "SF:" << rel << '\n';
+      // The document's programs, then its DSL functions (once measured).
+      const std::vector<se::dsl_lcov::function> no_functions;
+      const std::vector<se::dsl_lcov::function> &fns = dsl_measured ? dsl.functions : no_functions;
       std::size_t fnh = 0;
       for (const prog &p : progs)
         lcov << "FN:" << p.line << ',' << p.name << '\n';
+      for (const se::dsl_lcov::function &f : fns)
+        lcov << "FN:" << f.line << ',' << f.name << '\n';
       for (const prog &p : progs) {
         lcov << "FNDA:" << p.c.runs << ',' << p.name << '\n';
         fnh += p.c.runs > 0 ? 1 : 0;
       }
-      lcov << "FNF:" << progs.size() << '\n' << "FNH:" << fnh << '\n';
+      for (const se::dsl_lcov::function &f : fns) {
+        lcov << "FNDA:" << f.calls << ',' << f.name << '\n';
+        fnh += f.calls > 0 ? 1 : 0;
+      }
+      lcov << "FNF:" << progs.size() + fns.size() << '\n' << "FNH:" << fnh << '\n';
       std::size_t block = 0;
       for (const auto &[at, arms] : preds) {
         const bool seen = arms[0] + arms[1] > 0;
@@ -354,6 +356,18 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
         }
         ++block;
       }
+      if (dsl_measured)
+        for (const se::dsl_lcov::branch &b : dsl.branches) {
+          for (std::size_t arm = 0; arm < b.arms.size(); ++arm) {
+            lcov << "BRDA:" << b.line << ',' << block << ',' << arm << ',';
+            if (b.reached)
+              lcov << b.arms[arm];
+            else
+              lcov << '-';
+            lcov << '\n';
+          }
+          ++block;
+        }
       lcov << "BRF:" << fig.branches << '\n' << "BRH:" << fig.branches_hit << '\n';
       for (const auto &[line, n] : da)
         lcov << "DA:" << line << ',' << n << '\n';
@@ -421,33 +435,36 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
   md << "\n\n";
   md << "DSL lines: "
      << (dsl_measured ? "measured."
-                      : "not measured (no shard has the DSL layer, ACV-2): no DA "
-                        "record, so neither covered nor uncovered.")
+                      : "not measured (no shard has the DSL layer): no DA record, so neither "
+                        "covered nor uncovered, and no DSL branch or function.")
      << "\n\n";
-  md << "| Area | Gated | Files | Parsed % | Realized % | Document % | Branches | Programs run |\n";
-  md << "|---|---|---|---|---|---|---|---|\n";
+  md << "| Area | Gated | Files | Parsed % | Realized % | Document % | Branches | Functions | "
+        "Programs run |\n";
+  md << "|---|---|---|---|---|---|---|---|---|\n";
   for (const code_base::area &a : cb.areas) {
     const auto it = per_area.find(a.name);
     const totals t = it == per_area.end() ? totals{} : it->second;
     md << "| " << a.name << " | " << (a.gated ? "yes" : "no") << " | " << t.files << " | "
        << percent(t.parsed, t.elements) << " | " << percent(t.realized, t.realizable) << " | "
        << percent(t.lines_hit, t.lines) << " | " << ratio(t.branches_hit, t.branches) << " | "
-       << ratio(t.programs_run, t.programs) << " |\n";
+       << ratio(t.functions_hit, t.functions) << " | " << ratio(t.programs_run, t.programs)
+       << " |\n";
   }
-  md << "\n| File | Area | Parsed % | Realized % | Document % | DSL lines | Branches | Programs "
-        "run | Raised | Killed | Parked |\n";
-  md << "|---|---|---|---|---|---|---|---|---|---|---|\n";
+  md << "\n| File | Area | Parsed % | Realized % | Document % | DSL lines | Branches | Functions "
+        "| Programs run | Raised | Killed | Parked |\n";
+  md << "|---|---|---|---|---|---|---|---|---|---|---|---|\n";
   for (const file_figures &f : out.files) {
     if (!f.error.empty()) {
       md << "| " << f.file << " | " << f.area << " | not read: " << f.error
-         << " | | | | | | | | |\n";
+         << " | | | | | | | | | |\n";
       continue;
     }
     md << "| " << f.file << " | " << f.area << " | " << percent(f.parsed, f.elements) << " | "
        << percent(f.realized, f.realizable) << " | " << percent(f.lines_hit, f.lines) << " | "
        << f.dsl_lines << (f.dsl_measured ? "" : " (not measured)") << " | "
-       << ratio(f.branches_hit, f.branches) << " | " << ratio(f.programs_run, f.programs) << " | "
-       << f.raised << " | " << f.killed << " | " << f.parked << " |\n";
+       << ratio(f.branches_hit, f.branches) << " | " << ratio(f.functions_hit, f.functions) << " | "
+       << ratio(f.programs_run, f.programs) << " | " << f.raised << " | " << f.killed << " | "
+       << f.parked << " |\n";
   }
   if (!out.warnings.empty()) {
     md << "\nWarnings:\n\n";
