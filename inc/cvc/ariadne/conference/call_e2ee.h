@@ -88,6 +88,8 @@ public:
   std::int64_t sending_kid() const;
   // For tests: how many replay windows are kept, over every peer, epoch and key.
   std::size_t windows_for_test() const;
+  // For tests: how many keys' records are kept, over every peer and epoch (one gone is erased).
+  std::size_t records_for_test() const;
   // For tests: move the current key's counter forward to CTR (its exhaustion at UINT64_MAX); never
   // back.
   void set_counter_for_test(std::uint64_t ctr);
