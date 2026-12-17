@@ -188,6 +188,7 @@ void async_scheduler::set_coverage(coverage_registry *r) {
   coverage_ = r;
   if (r && !coverage_shard_)
     coverage_shard_ = std::make_unique<coverage_shard>();
+  coverage_shard_->follow(r ? &r->context_source() : nullptr); // its test, if any (ACV-8)
   evaluator_.context().coverage = r ? coverage_shard_.get() : nullptr;
   parser_defaults_.coverage = r; // what execute() and spawns parse with (submit_settings)
   submit_valid_ = false;

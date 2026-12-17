@@ -26,6 +26,7 @@
 #include <cvc/state/state_exec/coverage_report.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <set>
@@ -119,6 +120,17 @@ bool is_program_key(const std::string &key_path) {
   return last == "init" || last == "on" || last.rfind("on_", 0) == 0;
 }
 
+// ACV-8: the lcov test name (TN:) of test `name` of the document `file` (relative to the root
+// when it is under it): both, with each character lcov would not take ([A-Za-z0-9_] only) as '_',
+// joined by "__".
+std::string test_name(const std::string &file, const std::string &name) {
+  std::string tn = file + "__" + name;
+  for (char &c : tn)
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_')
+      c = '_';
+  return tn;
+}
+
 // What the DSL text of `c` could count: each scalar's code forms, decisions and functions, where
 // the file has them.
 se::dsl_model dsl_model_of(const doc_census &c) {
@@ -192,52 +204,99 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
   while (root.size() > 1 && root.back() == '/')
     root.pop_back();
 
-  // The shards' counts, by the file each names, relative to the root.
-  std::map<std::string, file_counts> by_file;
+  // The shards' counts, by the file each names, relative to the root: the totals, and (ACV-8)
+  // each test's part of them and what ran outside every test.
   std::set<std::string> outside;
   std::map<std::string, std::string> rel_of; // each file a shard names, looked up once
-  const auto file_of = [&](const se::coverage_record_key &k) -> file_counts * {
-    auto [it, fresh] = rel_of.try_emplace(k.file);
+  const auto rel_file = [&](const std::string &file) -> const std::string & {
+    auto [it, fresh] = rel_of.try_emplace(file);
     if (fresh)
-      it->second = relative_to_root(k.file, opts, root);
-    const std::string &rel = it->second;
-    if (rel.empty()) {
-      outside.insert(k.file);
-      return nullptr;
-    }
-    return &by_file[rel];
+      it->second = relative_to_root(file, opts, root);
+    return it->second;
   };
-  for (const auto &[k, c] : sum.get("parse"))
-    if (file_counts *f = file_of(k))
-      f->parsed[{k.line, k.column, k.kind}] += counter(c, "parsed");
-  for (const auto &[k, c] : sum.get("runtime")) {
-    file_counts *f = file_of(k);
-    if (!f)
-      continue;
-    if (k.kind == "predicate") {
-      auto &arms = f->predicates[{k.line, k.column}];
-      arms[0] += counter(c, "true");
-      arms[1] += counter(c, "false");
-    } else if (k.kind == "program") {
-      if (opts.strict && k.shared)
-        continue; // ACV-D3: written in more than one place, so credited to none
-      file_counts::program &p = f->programs[{k.line, k.column}];
-      p.runs += counter(c, "runs");
-      p.ok += counter(c, "ok");
-      p.raised += counter(c, "raised");
-      p.killed += counter(c, "killed");
-      p.parked += counter(c, "parked");
-    } else {
-      f->realized[{k.line, k.column, k.kind}] += counter(c, "realized");
+  using layer_of = std::function<const se::coverage_sum::layer &(const char *)>;
+  const auto counts_by_file = [&](const layer_of &layer) {
+    std::map<std::string, file_counts> by_file;
+    const auto file_of = [&](const se::coverage_record_key &k) -> file_counts * {
+      const std::string &rel = rel_file(k.file);
+      if (rel.empty()) {
+        outside.insert(k.file);
+        return nullptr;
+      }
+      return &by_file[rel];
+    };
+    for (const auto &[k, c] : layer("parse"))
+      if (file_counts *f = file_of(k))
+        f->parsed[{k.line, k.column, k.kind}] += counter(c, "parsed");
+    for (const auto &[k, c] : layer("runtime")) {
+      file_counts *f = file_of(k);
+      if (!f)
+        continue;
+      if (k.kind == "predicate") {
+        auto &arms = f->predicates[{k.line, k.column}];
+        arms[0] += counter(c, "true");
+        arms[1] += counter(c, "false");
+      } else if (k.kind == "program") {
+        if (opts.strict && k.shared)
+          continue; // ACV-D3: written in more than one place, so credited to none
+        file_counts::program &p = f->programs[{k.line, k.column}];
+        p.runs += counter(c, "runs");
+        p.ok += counter(c, "ok");
+        p.raised += counter(c, "raised");
+        p.killed += counter(c, "killed");
+        p.parked += counter(c, "parked");
+      } else {
+        f->realized[{k.line, k.column, k.kind}] += counter(c, "realized");
+      }
     }
-  }
+    for (const auto &[k, c] : layer("dsl")) {
+      if (opts.strict && k.shared)
+        continue; // ACV-D3, as a program's counts
+      if (file_counts *f = file_of(k))
+        f->dsl.add(k, c);
+    }
+    return by_file;
+  };
+  const std::map<std::string, file_counts> by_file = counts_by_file(
+      [&](const char *name) -> const se::coverage_sum::layer & { return sum.get(name); });
   const bool dsl_measured = sum.has_layer("dsl");
-  for (const auto &[k, c] : sum.get("dsl")) {
-    if (opts.strict && k.shared)
-      continue; // ACV-D3, as a program's counts
-    if (file_counts *f = file_of(k))
-      f->dsl.add(k, c);
+
+  // ACV-8: each test's part, under its lcov test name, and the totals less every test's part.
+  const se::coverage_sum::layer no_records;
+  const auto in = [&no_records](const se::coverage_sum::layers &layers,
+                                const char *name) -> const se::coverage_sum::layer & {
+    const auto it = layers.find(name);
+    return it == layers.end() ? no_records : it->second;
+  };
+  std::vector<std::pair<std::string, std::map<std::string, file_counts>>> by_test;
+  std::map<std::string, file_counts> untested; // what ran outside every test
+  if (!sum.tests().empty()) {
+    se::coverage_sum::layers rest;
+    for (const char *name : {"parse", "runtime", "dsl"})
+      rest[name] = sum.get(name);
+    for (const auto &[key, layers] : sum.tests()) {
+      by_test.emplace_back(
+          test_name(rel_file(key.file).empty() ? key.file : rel_file(key.file), key.name),
+          counts_by_file([&](const char *name) -> const se::coverage_sum::layer & {
+            return in(layers, name);
+          }));
+      for (const auto &[name, l] : layers) {
+        se::coverage_sum::layer &r = rest[name];
+        for (const auto &[k, c] : l) {
+          const auto it = r.find(k);
+          if (it == r.end())
+            continue;
+          for (const auto &[counter, n] : c) {
+            std::uint64_t &left = it->second[counter];
+            left = left > n ? left - n : 0;
+          }
+        }
+      }
+    }
+    untested = counts_by_file(
+        [&](const char *name) -> const se::coverage_sum::layer & { return in(rest, name); });
   }
+  out.tests = sum.tests().size();
 
   std::ostringstream lcov;
   // Each area's documents and, ACV-3, its state_exec scripts (cvc exec -f), in one sorted list.
@@ -249,6 +308,11 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
   }
   std::set<std::string> in_code_base;
   const file_counts none;
+  const auto counts_of = [&none](const std::map<std::string, file_counts> &m,
+                                 const std::string &rel) -> const file_counts & {
+    const auto it = m.find(rel);
+    return it == m.end() ? none : it->second;
+  };
   for (std::size_t a = 0; a < areas.size(); ++a) {
     for (const std::string &rel : areas[a]) {
       in_code_base.insert(rel);
@@ -275,141 +339,183 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
         out.files.push_back(std::move(fig));
         continue;
       }
-      const auto found = by_file.find(rel);
-      const file_counts &fc = found == by_file.end() ? none : found->second;
       const auto get = [](const auto &m, const auto &key) -> std::uint64_t {
         const auto it = m.find(key);
         return it == m.end() ? 0 : it->second;
       };
 
-      // Elements, and each line's count by the strongest rule an element on it gives.
-      struct line_state {
-        bool realizable = false;
-        std::uint64_t n = 0;
-      };
-      std::map<std::uint32_t, line_state> lines;
-      for (const doc_element &e : census.elements) {
-        const file_counts::at key{e.line, e.column, to_string(e.kind)};
-        const std::uint64_t p = get(fc.parsed, key);
-        ++fig.elements;
-        fig.parsed += p > 0 ? 1 : 0;
-        line_state &l = lines[e.line];
-        if (realizable(e.kind)) {
-          const std::uint64_t r = get(fc.realized, key);
-          ++fig.realizable;
-          fig.realized += r > 0 ? 1 : 0;
-          l.n = l.realizable ? std::max(l.n, r) : r;
-          l.realizable = true;
-        } else if (!l.realizable) {
-          l.n = std::max(l.n, p);
-        }
-      }
-      // DSL text: its lines, decisions and functions, each counted only once a shard measured it.
-      const se::dsl_lcov dsl = se::dsl_report(model, fc.dsl);
-      fig.dsl_lines = dsl.lines.size();
-      std::map<std::uint32_t, std::uint64_t> da;
-      for (const auto &[line, l] : lines)
-        if (!dsl.lines.count(line))
-          da[line] = l.n;
-      if (dsl_measured)
-        for (const auto &[line, n] : dsl.lines)
-          da[line] = n;
-      for (const auto &[line, n] : da) {
-        ++fig.lines;
-        fig.lines_hit += n > 0 ? 1 : 0;
-      }
-
-      // Predicates: two arms each, the census's and any a run counted that it did not list.
-      std::map<std::pair<std::uint32_t, std::uint32_t>, std::array<std::uint64_t, 2>> preds;
-      for (const doc_coverage::predicate_place &p : census.predicates)
-        preds[{p.line, p.column}] = {0, 0};
-      for (const auto &[at, arms] : fc.predicates)
-        preds[at] = arms;
-      fig.branches = preds.size() * 2;
-      for (const auto &[at, arms] : preds)
-        fig.branches_hit += (arms[0] > 0 ? 1 : 0) + (arms[1] > 0 ? 1 : 0);
-      if (dsl_measured) {
-        for (const se::dsl_lcov::branch &b : dsl.branches)
-          for (const std::uint64_t n : b.arms) {
-            ++fig.branches;
-            fig.branches_hit += n > 0 ? 1 : 0;
-          }
-        fig.functions = dsl.functions.size();
-        for (const se::dsl_lcov::function &f : dsl.functions)
-          fig.functions_hit += f.calls > 0 ? 1 : 0;
-      }
-
-      // Programs: the document's, by where their text starts.
+      // What one lcov record of the file says, from some counts: the totals (which give the
+      // figures), what ran outside every test, or one test's part.
       struct prog {
         std::uint32_t line = 0;
         std::string name;
         file_counts::program c;
       };
-      std::vector<prog> progs;
-      for (const doc_scalar &s : census.scalars) {
-        if (!is_program_key(s.key_path))
-          continue;
-        prog p;
-        p.line = s.origin.line;
-        p.name = s.key_path;
-        if (const auto it = fc.programs.find({s.origin.line, s.origin.column});
-            it != fc.programs.end())
-          p.c = it->second;
-        ++fig.programs;
-        fig.programs_run += p.c.runs > 0 ? 1 : 0;
-        fig.raised += p.c.raised;
-        fig.killed += p.c.killed;
-        fig.parked += p.c.parked;
-        progs.push_back(std::move(p));
-      }
-
-      lcov << "TN:" << opts.test_name << '\n' << "SF:" << rel << '\n';
-      // The document's programs, then its DSL functions (once measured).
-      const std::vector<se::dsl_lcov::function> no_functions;
-      const std::vector<se::dsl_lcov::function> &fns = dsl_measured ? dsl.functions : no_functions;
-      std::size_t fnh = 0;
-      for (const prog &p : progs)
-        lcov << "FN:" << p.line << ',' << p.name << '\n';
-      for (const se::dsl_lcov::function &f : fns)
-        lcov << "FN:" << f.line << ',' << f.name << '\n';
-      for (const prog &p : progs) {
-        lcov << "FNDA:" << p.c.runs << ',' << p.name << '\n';
-        fnh += p.c.runs > 0 ? 1 : 0;
-      }
-      for (const se::dsl_lcov::function &f : fns) {
-        lcov << "FNDA:" << f.calls << ',' << f.name << '\n';
-        fnh += f.calls > 0 ? 1 : 0;
-      }
-      lcov << "FNF:" << progs.size() + fns.size() << '\n' << "FNH:" << fnh << '\n';
-      std::size_t block = 0;
-      for (const auto &[at, arms] : preds) {
-        const bool seen = arms[0] + arms[1] > 0;
-        for (int arm = 0; arm < 2; ++arm) {
-          lcov << "BRDA:" << at.first << ',' << block << ',' << arm << ',';
-          if (seen)
-            lcov << arms[arm];
-          else
-            lcov << '-';
-          lcov << '\n';
-        }
-        ++block;
-      }
-      if (dsl_measured)
-        for (const se::dsl_lcov::branch &b : dsl.branches) {
-          for (std::size_t arm = 0; arm < b.arms.size(); ++arm) {
-            lcov << "BRDA:" << b.line << ',' << block << ',' << arm << ',';
-            if (b.reached)
-              lcov << b.arms[arm];
-            else
-              lcov << '-';
-            lcov << '\n';
+      struct section {
+        std::map<std::uint32_t, std::uint64_t> da;
+        std::map<std::pair<std::uint32_t, std::uint32_t>, std::array<std::uint64_t, 2>> preds;
+        se::dsl_lcov dsl;
+        std::vector<prog> progs;
+      };
+      const auto section_of = [&](const file_counts &fc, file_figures *fig) {
+        section s;
+        // Elements, and each line's count by the strongest rule an element on it gives.
+        struct line_state {
+          bool realizable = false;
+          std::uint64_t n = 0;
+        };
+        std::map<std::uint32_t, line_state> lines;
+        for (const doc_element &e : census.elements) {
+          const file_counts::at key{e.line, e.column, to_string(e.kind)};
+          const std::uint64_t p = get(fc.parsed, key);
+          if (fig) {
+            ++fig->elements;
+            fig->parsed += p > 0 ? 1 : 0;
           }
+          line_state &l = lines[e.line];
+          if (realizable(e.kind)) {
+            const std::uint64_t r = get(fc.realized, key);
+            if (fig) {
+              ++fig->realizable;
+              fig->realized += r > 0 ? 1 : 0;
+            }
+            l.n = l.realizable ? std::max(l.n, r) : r;
+            l.realizable = true;
+          } else if (!l.realizable) {
+            l.n = std::max(l.n, p);
+          }
+        }
+        // DSL text: its lines, decisions and functions, each counted only once a shard measured
+        // it.
+        s.dsl = se::dsl_report(model, fc.dsl);
+        for (const auto &[line, l] : lines)
+          if (!s.dsl.lines.count(line))
+            s.da[line] = l.n;
+        if (dsl_measured)
+          for (const auto &[line, n] : s.dsl.lines)
+            s.da[line] = n;
+        // Predicates: two arms each, the census's and any a run counted that it did not list.
+        for (const doc_coverage::predicate_place &p : census.predicates)
+          s.preds[{p.line, p.column}] = {0, 0};
+        for (const auto &[at, arms] : fc.predicates)
+          s.preds[at] = arms;
+        // Programs: the document's, by where their text starts.
+        for (const doc_scalar &sc : census.scalars) {
+          if (!is_program_key(sc.key_path))
+            continue;
+          prog p;
+          p.line = sc.origin.line;
+          p.name = sc.key_path;
+          if (const auto it = fc.programs.find({sc.origin.line, sc.origin.column});
+              it != fc.programs.end())
+            p.c = it->second;
+          s.progs.push_back(std::move(p));
+        }
+        if (!fig)
+          return s;
+        fig->dsl_lines = s.dsl.lines.size();
+        for (const auto &[line, n] : s.da) {
+          ++fig->lines;
+          fig->lines_hit += n > 0 ? 1 : 0;
+        }
+        fig->branches = s.preds.size() * 2;
+        for (const auto &[at, arms] : s.preds)
+          fig->branches_hit += (arms[0] > 0 ? 1 : 0) + (arms[1] > 0 ? 1 : 0);
+        if (dsl_measured) {
+          for (const se::dsl_lcov::branch &b : s.dsl.branches)
+            for (const std::uint64_t n : b.arms) {
+              ++fig->branches;
+              fig->branches_hit += n > 0 ? 1 : 0;
+            }
+          fig->functions = s.dsl.functions.size();
+          for (const se::dsl_lcov::function &f : s.dsl.functions)
+            fig->functions_hit += f.calls > 0 ? 1 : 0;
+        }
+        for (const prog &p : s.progs) {
+          ++fig->programs;
+          fig->programs_run += p.c.runs > 0 ? 1 : 0;
+          fig->raised += p.c.raised;
+          fig->killed += p.c.killed;
+          fig->parked += p.c.parked;
+        }
+        return s;
+      };
+
+      // A section as an lcov record under test name `tn`. With `ran_only` (a test's part), only
+      // what ran: what no test ran is said once, in the record of what ran outside them, and lcov
+      // adds a file's records up across test names. Block numbers are the same in every record.
+      const auto write = [&](const section &s, const std::string &tn, bool ran_only) {
+        std::ostringstream fn, br, da;
+        std::size_t fnf = 0, fnh = 0, brf = 0, brh = 0, lf = 0, lh = 0;
+        // The document's programs, then its DSL functions (once measured).
+        std::vector<std::pair<std::uint32_t, std::string>> names;
+        std::vector<std::pair<std::uint64_t, std::string>> calls;
+        for (const prog &p : s.progs)
+          if (!ran_only || p.c.runs > 0) {
+            names.emplace_back(p.line, p.name);
+            calls.emplace_back(p.c.runs, p.name);
+          }
+        if (dsl_measured)
+          for (const se::dsl_lcov::function &f : s.dsl.functions)
+            if (!ran_only || f.calls > 0) {
+              names.emplace_back(f.line, f.name);
+              calls.emplace_back(f.calls, f.name);
+            }
+        for (const auto &[line, name] : names)
+          fn << "FN:" << line << ',' << name << '\n';
+        for (const auto &[n, name] : calls) {
+          fn << "FNDA:" << n << ',' << name << '\n';
+          ++fnf;
+          fnh += n > 0 ? 1 : 0;
+        }
+        std::size_t block = 0;
+        const auto arm = [&](std::uint32_t line, std::size_t a, bool seen, std::uint64_t n) {
+          br << "BRDA:" << line << ',' << block << ',' << a << ',';
+          if (seen)
+            br << n;
+          else
+            br << '-';
+          br << '\n';
+          ++brf;
+          brh += seen && n > 0 ? 1 : 0;
+        };
+        for (const auto &[at, arms] : s.preds) {
+          const bool seen = arms[0] + arms[1] > 0;
+          if (seen || !ran_only)
+            for (std::size_t a = 0; a < 2; ++a)
+              arm(at.first, a, seen, arms[a]);
           ++block;
         }
-      lcov << "BRF:" << fig.branches << '\n' << "BRH:" << fig.branches_hit << '\n';
-      for (const auto &[line, n] : da)
-        lcov << "DA:" << line << ',' << n << '\n';
-      lcov << "LF:" << fig.lines << '\n' << "LH:" << fig.lines_hit << '\n' << "end_of_record\n";
+        if (dsl_measured)
+          for (const se::dsl_lcov::branch &b : s.dsl.branches) {
+            if (b.reached || !ran_only)
+              for (std::size_t a = 0; a < b.arms.size(); ++a)
+                arm(b.line, a, b.reached, b.arms[a]);
+            ++block;
+          }
+        for (const auto &[line, n] : s.da)
+          if (!ran_only || n > 0) {
+            da << "DA:" << line << ',' << n << '\n';
+            ++lf;
+            lh += n > 0 ? 1 : 0;
+          }
+        if (ran_only && fnf + brf + lf == 0)
+          return; // the test ran nothing of the file
+        lcov << "TN:" << tn << '\n' << "SF:" << rel << '\n';
+        lcov << fn.str() << "FNF:" << fnf << '\n' << "FNH:" << fnh << '\n';
+        lcov << br.str() << "BRF:" << brf << '\n' << "BRH:" << brh << '\n';
+        lcov << da.str() << "LF:" << lf << '\n' << "LH:" << lh << '\n' << "end_of_record\n";
+      };
+
+      const section total = section_of(counts_of(by_file, rel), &fig);
+      if (by_test.empty()) {
+        write(total, opts.test_name, false);
+      } else {
+        write(section_of(counts_of(untested, rel), nullptr), opts.test_name, false);
+        for (const auto &[tn, counts] : by_test)
+          if (const auto it = counts.find(rel); it != counts.end())
+            write(section_of(it->second, nullptr), tn, true);
+      }
       out.files.push_back(std::move(fig));
     }
   }
@@ -469,6 +575,8 @@ coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
     md << ")";
   }
   md << ". Unmapped: " << out.unmapped << ". Anonymous: " << out.anonymous << ".";
+  if (out.tests)
+    md << " Tests: " << out.tests << ", each its own lcov test (TN:).";
   md << (opts.strict ? " Strict: text written in more than one place is credited to none." : "");
   md << "\n\n";
   md << "DSL lines: "
@@ -535,7 +643,9 @@ int coverage_command(const std::vector<std::string> &args, const std::string &pr
         "DSL lines, branches and functions are not measured until a shard has the DSL layer.\n"
         "--map rewrites the files the shards name (an installed path to the source path);\n"
         "--strict credits no program whose text is written in more than one place. The\n"
-        "summary leads with the gated areas' document %%.\n");
+        "summary leads with the gated areas' document %%. When the shards counted tests (ari\n"
+        "test), each file has a record under --test-name for what ran outside every test, then\n"
+        "one per test that ran any of it (TN: <document>__<test>), with what that test ran.\n");
     return code;
   };
   if (!args.empty() && (args[0] == "-h" || args[0] == "--help"))

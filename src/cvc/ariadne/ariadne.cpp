@@ -1071,6 +1071,7 @@ public:
     if (coverage_tables *t = exec_coverage(app)) [[unlikely]] {
       cov_registry_ = &t->dsl;
       cov_shard_ = std::make_unique<se::coverage_shard>();
+      cov_shard_->follow(&t->dsl.context_source()); // the document test running (ACV-8)
       ev_->context().coverage = cov_shard_.get();
     }
   }
