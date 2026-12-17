@@ -362,8 +362,7 @@ TEST(AriTest, ScriptedInputFailures) {
        "after 0.3 s"},
       {"false", "    - wait: {until: (= 1 2), timeout: 0.3}\n", "still false after 0.3 s"},
       {"raises", "    - run: (assert false \"in a step\")\n",
-       "failed at step 1, run: (assert false \"in a step\"): AssertionError: assertion failed: in "
-       "a step"},
+       "failed at step 1, run: AssertionError: assertion failed: in a step"},
   };
   for (const Case &c : cases) {
     SCOPED_TRACE(c.name);
@@ -410,7 +409,7 @@ TEST(AriSnapshot, InputPlaysAScriptFirst) {
   const fs::path bad = dir.write("bad.yaml", "- press: Tab\n");
   const AriRun b = ari("snapshot --input " + quoted(bad) + " " + quoted(p));
   EXPECT_EQ(b.status, 2) << b.output;
-  EXPECT_TRUE(has(b, "step 1: a step is a map of one key: ")) << b.output;
+  EXPECT_TRUE(has(b, "step 1: 'press' is not a step: key, type, click")) << b.output;
   EXPECT_EQ(ari("snapshot --input " + quoted(dir.path / "missing.yaml") + " " + quoted(p)).status,
             2);
   const AriRun usage = ari("test --input " + quoted(good) + " " + quoted(p));

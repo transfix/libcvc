@@ -58,14 +58,15 @@ windows:
           (state-set "tree.ask.open" 0)
 
 tests:
-  # By keys: F10 opens the bar's first menu, Down and Return run its first item, and the dialog
-  # opens. Tab reaches the card first (the windows behind a modal one take no focus), and Return
-  # fires its on_click:. Tab to the field, type, Return keeps the text; Tab, Return presses OK.
+  # By keys: F10 opens the bar's first menu with its first item lit, Return runs it, and the
+  # dialog opens. Tab reaches the card first (the windows behind a modal one take no focus), and
+  # Return fires its on_click:. Tab to the field, type, Return keeps the text; Tab, Return presses
+  # OK.
   by_keys:
     - wait: {text: "log: nothing yet"}
     - key: F10
     - wait: {text: Open dialog}
-    - key: [Down, Return]
+    - key: Return
     - wait: {id: card}
     - key: [Tab, Return]
     - wait: (= (int (state-get "ui.cards")) 1)

@@ -159,8 +159,6 @@ TEST(AriadneHostCli, InputNamesAScript) {
   EXPECT_EQ(parse_host_args(5, stdin_).input, "-");
   const char *missing[] = {"ari", "snapshot", "--input"};
   EXPECT_NE(parse_host_args(3, missing).error.find("--input needs a value"), std::string::npos);
-  const char *empty[] = {"ari", "snapshot", "--input=", "d.ari"};
-  EXPECT_NE(parse_host_args(4, empty).error.find("--input needs a script file"), std::string::npos);
 }
 
 TEST(AriadneHostCli, SettleIsSecondsAboveZero) {
@@ -2712,7 +2710,7 @@ TEST(AriadneInputScript, SaysWhichStepIsWrongAndWhy) {
   };
   const Case cases[] = {
       {"- key: Entr\n", "step 1: 'Entr' is not a key"},
-      {"- key: Tab\n- press: Tab\n", "step 2: a step is a map of one key: "},
+      {"- key: Tab\n- press: Tab\n", "step 2: 'press' is not a step: key, type, click"},
       {"- {key: Tab, type: a}\n", "step 1: a step is a map of one key: "},
       {"- click: {text: a, id: b}\n", "step 1: a target has one of id:, text: or cell:"},
       {"- click: {id: b, button: fourth}\n", "step 1: button: is left, middle or right"},

@@ -12551,8 +12551,8 @@ group's `on_click:` and read what the screen shows, with no terminal and no tmux
 tests:
   by_keys:
     - wait: {text: "log: nothing yet"}  # until the screen shows it
-    - key: F10                          # the menu bar's first menu opens
-    - key: [Down, Return]               # its first item runs: the dialog opens
+    - key: F10                          # the menu bar's first menu opens, its first item lit
+    - key: Return                       # which runs: the dialog opens
     - wait: {id: card}                  # until the widget with id: card is drawn
     - key: [Tab, Return]                # the card takes the focus; Return fires its on_click:
     - wait: (= (int (state-get "ui.cards")) 1)
@@ -12601,15 +12601,15 @@ document's tests, which share one state tree, so a later test sees what an earli
 Under `--mounted`, waits read the application's scope and `run:` runs in it.
 
 A step that does not happen fails its test. The report gives the step (its number, and the step
-as written), why, and the screen as it was last laid out:
+as written; a `run:` step by its kind alone), why, and the screen as it was last laid out:
 
 ```
-FAIL tests/counter.ari (1 test, 0.64 s)
+FAIL tests/counter.ari (1 test, 0.58 s)
      test 'never' failed at step 2, wait: {text: "count: 5", timeout: 0.5}: not on the screen after 0.5 s
      the screen:
      | count: 1
-     |  Add
-     | Name: [          ]
+     | [ Add ]
+     | Name: []
 ```
 
 The other reasons are `still false`, `still on the screen`, `no widget with that id on the screen`
