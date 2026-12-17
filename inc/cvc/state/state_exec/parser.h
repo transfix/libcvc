@@ -165,7 +165,10 @@ private:
   char advance();
   void skip_whitespace_and_comments();
   [[noreturn]] void error(const std::string &msg);
-  void open_frame(bool quote);
+  // read() picks one of two loops by parse_options::coverage, once a call: without coverage the
+  // loop has no coverage code in it at all, so a parse costs what it did before coverage existed.
+  template <bool Coverage> read_status read_loop(value_t &out, std::size_t &budget);
+  template <bool Coverage> void open_frame(bool quote);
   void record_span(const value_t &list);
 
   value_t parse_atom();

@@ -704,6 +704,27 @@ TEST(StdlibSortTest, NumbersByValue) {
             "(-1 -0 0 -0 0.5 1 nan)");
 }
 
+// An int and a float compare exactly, past 2^53 where a double rounds the int: 2^53 + 1 is
+// above 2^53.0, and the largest int is below 2^63.0. A rounding compare made 2^53 + 1 equal to
+// 2^53.0, which equals 2^53, and left such lists out of order.
+TEST(StdlibSortTest, AnIntAndAFloatCompareExactly) {
+  for (const std::size_t slice : {0u, 1u, 3u, 64u}) {
+    SCOPED_TRACE(slice);
+    sliced_scheduler s(slice);
+    EXPECT_EQ(
+        s.run("(collections.sort (list 9007199254740993 9007199254740992.0 9007199254740992))")
+            .first,
+        s.run("(list 9007199254740992.0 9007199254740992 9007199254740993)").first);
+    EXPECT_EQ(s.run("(collections.sort (list inf 9223372036854775808.0 9223372036854775807 "
+                    "9223372036854775806 -inf))")
+                  .first,
+              s.run("(list -inf 9223372036854775806 9223372036854775807 9223372036854775808.0 "
+                    "inf)")
+                  .first);
+    EXPECT_EQ(s.run("(collections.sort (list 3 2.5 -2 -2.5 2 -3))").first, "(-3 -2.5 -2 2 2.5 3)");
+  }
+}
+
 // --- collections.sort-by -------------------------------------------------------------------
 
 namespace {
@@ -828,6 +849,26 @@ TEST(StdlibSortByTest, NanKeysAfterEveryOtherNumber) {
     EXPECT_EQ(s.run(by("")).first, sorted);
     EXPECT_EQ(s.run(by(" t")).first,
               s.run("(collections.reverse (collections.sort " + keys + "))").first);
+  }
+}
+
+// sort-by's number keys compare exactly too: 2^53 + 1 after 2^53.0 (equal to 2^53, so those two
+// keep their order), and the largest int before 2^63.0, both ways.
+TEST(StdlibSortByTest, AnIntAndAFloatKeyCompareExactly) {
+  const std::string rows = "(list (list 9007199254740993 \"a\") (list 9007199254740992.0 \"b\") "
+                           "(list 9007199254740992 \"c\") (list 9223372036854775808.0 \"d\") "
+                           "(list 9223372036854775807 \"e\"))";
+  const auto tags = [&](sliced_scheduler &s, const char *desc) {
+    return s
+        .run("(collections.map (collections.sort-by " + rows + " 0" + desc +
+             ") (lambda (r) (nth r 1)))")
+        .first;
+  };
+  for (const std::size_t slice : {0u, 1u, 3u, 64u}) {
+    SCOPED_TRACE(slice);
+    sliced_scheduler s(slice);
+    EXPECT_EQ(tags(s, ""), "(\"b\" \"c\" \"a\" \"e\" \"d\")");
+    EXPECT_EQ(tags(s, " t"), "(\"d\" \"e\" \"a\" \"b\" \"c\")");
   }
 }
 

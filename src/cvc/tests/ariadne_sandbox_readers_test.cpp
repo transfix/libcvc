@@ -20,11 +20,13 @@
 // name (a mesh, a volume, a texture), parsed in its process. SH17d-6b: procedural nodes' parameter
 // caps, for such an application.
 
+#include "model_gltf_fixtures.h"
 #include "temp_path.h"
 
 #include <algorithm>
 #include <boost/any.hpp>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/sandbox_buffers.h>
@@ -48,6 +50,7 @@
 #include <cvc/image/image.h>
 #include <cvc/image/image_encode.h>
 #include <cvc/model/model.h>
+#include <cvc/model/model_file_io.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_codec_registry.h>
 #include <cvc/state/state_exec/builtins.h>
@@ -57,12 +60,16 @@
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
 #include <cvc/world/generated_world.h>
+#include <cvc/world/npy.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -969,8 +976,8 @@ TEST_F(Readers, ANodeWhoseProcessIsNotRunningIsNotReadHere) {
 }
 
 // What the shell refuses of a scene source, by name: the reader's own error (in its words, as the
-// data decoder says them), a buffer past what the mount may still take, and what crosses from no
-// process yet: a model's clips and a heightfield's file.
+// data decoder says them), a buffer past what the mount may still take, a file that is no model
+// read as one, and a heightfield file another generator than dem would read here.
 TEST_F(Readers, WhatTheShellRefusesOfASceneSourceIsRefusedByName) {
   ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
   const std::string base = dir.generic_string();
@@ -1006,18 +1013,21 @@ TEST_F(Readers, WhatTheShellRefusesOfASceneSourceIsRefusedByName) {
   std::vector<std::string> w;
   cvc::model model;
   EXPECT_FALSE(ca::read_scene_node_model(shell, big, model, &w));
-  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': its model's clips are not read in "
-                                        "its sandbox process (only its mesh is)"});
+  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': 'big.rawiv' is not a model a sandbox "
+                                        "process reads"});
   ca::SceneNode dem = node_naming(dir, "", "m");
   dem.has_heightfield = true;
+  dem.heightfield.generator = "fbm";
   dem.heightfield.file = "dem.npy";
   cvc::geometry g;
   std::shared_ptr<const cvc::height_field> field;
   w.clear();
+  const std::uint64_t asked = route->stats().asked;
   EXPECT_FALSE(ca::read_scene_node_geometry(shell, dem, g, field, &w));
-  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': heightfield: its file is not read in "
-                                        "its sandbox process (only meshes, volumes and pictures "
-                                        "are)"});
+  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': heightfield: its 'fbm' generator's "
+                                        "file is not read in its sandbox process (only the dem "
+                                        "generator's .npy is)"});
+  EXPECT_EQ(route->stats().asked, asked) << "nothing asked of it";
 }
 
 // A built-in mesh (stanford.bunny) has no file: a node in a process makes it here, asking nothing,
@@ -1212,4 +1222,294 @@ TEST(AriSceneCaps, AScenesNodesPastTheirCapsAreNotBuilt) {
   ca::refuse_scene_past_caps(bodies, &w);
   EXPECT_EQ(bodies.nodes.size(), 1026u);
   EXPECT_TRUE(w.empty());
+}
+
+// ── SH17d-6c: a molecule's surface, made in its process ──
+
+namespace {
+
+// A small molecule as PDB ATOM records: three carbons, an oxygen and a hydrogen.
+std::string small_pdb() {
+  struct A {
+    const char *name, *element;
+    double x, y, z;
+  };
+  const A atoms[] = {{"C1", "C", 0.0, 0.0, 0.0},
+                     {"C2", "C", 1.5, 0.0, 0.0},
+                     {"C3", "C", 2.2, 1.3, 0.0},
+                     {"O1", "O", 3.4, 1.3, 0.4},
+                     {"H1", "H", -0.6, -0.9, 0.0}};
+  std::string out;
+  int serial = 0;
+  for (const A &a : atoms) {
+    char line[96];
+    std::snprintf(line, sizeof line,
+                  "ATOM  %5d %-4s LIG A   1    %8.3f%8.3f%8.3f  1.00  0.00          %2s\n",
+                  ++serial, a.name, a.x, a.y, a.z, a.element);
+    out += line;
+  }
+  return out + "END\n";
+}
+
+} // namespace
+
+// A molecule surface's params cross as JSON and come back as they were; a key not given keeps its
+// default; what is not such an object, or a resolution that is not positive, is refused.
+TEST(AriMoleculeSurface, ItsParamsCrossAsJson) {
+  ca::MoleculeSurfaceParams p;
+  p.blobbiness = -1.25;
+  p.resolution = 0.75;
+  p.isovalue = 0.5;
+  p.hydrogens = true;
+  const ca::MoleculeSurfaceParams q =
+      ca::molecule_surface_params_from_json(ca::molecule_surface_params_json(p));
+  EXPECT_EQ(q.blobbiness, p.blobbiness);
+  EXPECT_EQ(q.resolution, p.resolution);
+  EXPECT_EQ(q.isovalue, p.isovalue);
+  EXPECT_TRUE(q.hydrogens);
+  const ca::MoleculeSurfaceParams d = ca::molecule_surface_params_from_json("");
+  EXPECT_EQ(d.blobbiness, -2.3442);
+  EXPECT_EQ(d.resolution, 1.0);
+  EXPECT_FALSE(d.hydrogens);
+  for (const char *bad : {"not json", "{\"resolution\": 0}", "{\"resolution\": -1}",
+                          "{\"isovalue\": \"high\"}", "{\"hydrogens\": \"some\"}"})
+    EXPECT_THROW(ca::molecule_surface_params_from_json(bad), std::runtime_error) << bad;
+
+  cvc::app app;
+  try {
+    ca::molecule_surface_from_bytes(app, "m.mol2", small_pdb(), p);
+    ADD_FAILURE() << "a .mol2 was read";
+  } catch (const std::runtime_error &e) {
+    EXPECT_TRUE(contains(e.what(), "is not a molecule file a sandbox process reads")) << e.what();
+  }
+}
+
+// A decode's params, which a molecule's surface is made with, are a string of at most 4096 bytes:
+// anything else is a malformed decode. A shell before SH17d-6c sends none.
+TEST(AriMoleculeSurface, ADecodesParamsAreAStringOfAtMostTheirCap) {
+  std::vector<se::value_t> sent;
+  std::mutex mu;
+  ca::SandboxReaders readers(
+      [&](const se::value_t &m) {
+        std::lock_guard<std::mutex> l(mu);
+        sent.push_back(m);
+        return true;
+      },
+      [](const std::string &, std::vector<unsigned char> &) { return false; });
+  int job = 0;
+  const auto decode = [&](std::optional<se::value_t> params) {
+    std::vector<std::pair<std::string, se::value_t>> f = {
+        {"k", se::value_t(std::string("decode"))},
+        {"job", se::value_t(std::to_string(++job))},
+        {"id", se::value_t(std::int64_t{job})},
+        {"as", se::value_t(std::string("molecule_surface"))},
+        {"uri", se::value_t(std::string("m.pdb"))},
+        {"sandbox", se::value_t(std::string())},
+        {"files", se::make_list({})}};
+    if (params)
+      f.emplace_back("params", *params);
+    std::string why;
+    const bool ok = readers.on_control("decode", se::make_dict(std::move(f)), why);
+    return ok ? std::string() : why;
+  };
+  EXPECT_EQ(decode(se::value_t(std::int64_t{7})), "a malformed decode");
+  EXPECT_EQ(decode(se::value_t(std::string(ca::kSandboxDecodeParams + 1, ' '))),
+            "a malformed decode");
+  EXPECT_EQ(decode(se::value_t(std::string("{}"))), "");
+  EXPECT_EQ(decode(std::nullopt), "") << "none: a shell before SH17d-6c";
+}
+
+// A molecule's surface, made in its process from the file the shell fetched, is the one made here:
+// the same points and triangles, with its hydrogens or without; the reader's own words come back
+// when the surface is empty.
+TEST_F(Readers, AMoleculesSurfaceIsMadeThereAsItIsMadeHere) {
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  std::ofstream(dir / "mol.pdb", std::ios::binary) << small_pdb();
+  const ca::ResolvedFile f = ca::resolve_node_file(here, "mol.pdb", dir.generic_string());
+  ASSERT_TRUE(f.ok) << f.error;
+  ca::SceneSourceOrigin h, t;
+  h.node = t.node = "n";
+  t.process = "m";
+  ca::MoleculeSurfaceParams p;
+  p.resolution = 0.5;
+  const cvc::geometry gh = ca::read_scene_source_molecule(here, h, "source", "mol.pdb", f, p);
+  const cvc::geometry gt = ca::read_scene_source_molecule(shell, t, "source", "mol.pdb", f, p);
+  ASSERT_GT(gh.const_tris().size(), 0u);
+  EXPECT_EQ(gt.const_points(), gh.const_points());
+  EXPECT_EQ(gt.const_tris(), gh.const_tris());
+
+  p.hydrogens = true;
+  const cvc::geometry hh = ca::read_scene_source_molecule(here, h, "source", "mol.pdb", f, p);
+  const cvc::geometry ht = ca::read_scene_source_molecule(shell, t, "source", "mol.pdb", f, p);
+  EXPECT_NE(hh.const_points().size(), gh.const_points().size()) << "its hydrogen, kept";
+  EXPECT_EQ(ht.const_points(), hh.const_points());
+  EXPECT_EQ(ht.const_tris(), hh.const_tris());
+
+  p.isovalue = 1e6;
+  const auto words = [&](cvc::app &a, const ca::SceneSourceOrigin &o) {
+    try {
+      ca::read_scene_source_molecule(a, o, "source", "mol.pdb", f, p);
+      return std::string();
+    } catch (const std::exception &e) {
+      return std::string(e.what());
+    }
+  };
+  const std::string own = words(here, h);
+  EXPECT_TRUE(contains(own, "is empty: its density peaks at")) << own;
+  EXPECT_EQ(words(shell, t), own);
+  EXPECT_EQ(route->stats().decoded, 2u);
+  EXPECT_EQ(route->stats().failed, 1u);
+}
+
+// ---- SH17d-6d a model's clips and a heightfield's DEM ----
+
+namespace {
+
+// A DEM of rows x cols samples, no two neighbours alike, written to `path`.
+std::vector<float> write_dem(const fs::path &path, int rows, int cols) {
+  std::vector<float> h(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
+  for (std::size_t i = 0; i < h.size(); ++i)
+    h[i] = static_cast<float>((i * 7) % 11) * 1.5f - 3.0f;
+  cvc::world::write_npy(path.generic_string(), h, rows, cols);
+  return h;
+}
+
+// A heightfield node over the dem generator's ground from `file`, read by `process` ("": here).
+ca::SceneNode dem_node(const fs::path &dir, const std::string &file, const std::string &process) {
+  ca::SceneNode n = node_naming(dir, "", process);
+  n.has_heightfield = true;
+  n.heightfield.size = 200.0f;
+  n.heightfield.resolution = 9;
+  n.heightfield.generator = "dem";
+  n.heightfield.file = file;
+  return n;
+}
+
+// Whether a and b pose alike: the same points and normals through each clip (and none) at times
+// across its length.
+void expect_same_poses(const cvc::model &a, const cvc::model &b) {
+  for (int c = -1; c < static_cast<int>(a.clips.size()); ++c)
+    for (int k = 0; k <= 4; ++k) {
+      const double t = c < 0 ? 0.0 : a.clips[static_cast<std::size_t>(c)].duration * k / 4.0;
+      cvc::geometry::points_t pa, pb;
+      cvc::geometry::normals_t na, nb;
+      a.posed(c, t, pa, na);
+      b.posed(c, t, pb, nb);
+      ASSERT_FALSE(pa.empty());
+      EXPECT_EQ(pa, pb) << "clip " << c << " at " << t;
+      EXPECT_EQ(na, nb) << "clip " << c << " at " << t;
+    }
+}
+
+} // namespace
+
+// A node's model, read in its process for its clips, poses as the one read here: the same clips,
+// skin and morph targets, so the same points at every time. What the shell holds of it counts.
+TEST_F(Readers, AModelsClipsAreReadThereAsTheyAreReadHere) {
+  if (!cvc::can_read_model_from_memory(".gltf"))
+    GTEST_SKIP() << "no glTF reader in this build";
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  const std::pair<std::string, std::string> files[] = {{"act.gltf", cvc_test::clip_gltf()},
+                                                       {"skin.gltf", cvc_test::skin_gltf()}};
+  for (const auto &[name, text] : files) {
+    std::ofstream(dir / name, std::ios::binary) << text;
+    cvc::model mh, mt;
+    std::vector<std::string> w;
+    ASSERT_TRUE(ca::read_scene_node_model(here, node_naming(dir, name, ""), mh, &w))
+        << ::testing::PrintToString(w);
+    ASSERT_TRUE(ca::read_scene_node_model(shell, node_naming(dir, name, "m"), mt, &w))
+        << ::testing::PrintToString(w);
+    ASSERT_FALSE(mh.clips.empty()) << name;
+    ASSERT_EQ(mt.clips.size(), mh.clips.size()) << name;
+    for (std::size_t c = 0; c < mh.clips.size(); ++c) {
+      EXPECT_EQ(mt.clips[c].name, mh.clips[c].name) << name;
+      EXPECT_EQ(mt.clips[c].duration, mh.clips[c].duration) << name;
+    }
+    ASSERT_EQ(mt.nodes.size(), mh.nodes.size()) << name;
+    expect_same_poses(mh, mt);
+  }
+  EXPECT_EQ(route->stats().decoded, 2u);
+  EXPECT_EQ(route->stats().failed, 0u);
+  EXPECT_GT(route->held_bytes(), 0u);
+}
+
+// A textured mesh's coordinates cross with it: the process's mesh wears its texture as this one.
+TEST_F(Readers, AMeshsTextureCoordinatesCrossWithIt) {
+  if (!cvc::can_read_model_from_memory(".obj"))
+    GTEST_SKIP() << "no OBJ reader in this build";
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  std::ofstream(dir / "t.obj", std::ios::binary)
+      << "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nvt 1 1\n"
+         "f 1/1 2/2 3/3\nf 2/2 4/4 3/3\n";
+  const ca::ResolvedFile f = ca::resolve_node_file(here, "t.obj", dir.generic_string());
+  ASSERT_TRUE(f.ok) << f.error;
+  const cvc::geometry gh =
+      ca::read_scene_source_mesh(here, node_naming(dir, "t.obj", ""), "source", "t.obj", f);
+  const cvc::geometry gt =
+      ca::read_scene_source_mesh(shell, node_naming(dir, "t.obj", "m"), "source", "t.obj", f);
+  ASSERT_EQ(gh.const_uvs().size(), gh.const_points().size());
+  EXPECT_EQ(gt.const_points(), gh.const_points());
+  EXPECT_EQ(gt.const_uvs(), gh.const_uvs());
+}
+
+// A heightfield's DEM, read in its process, makes the ground the file makes here: its samples
+// cross as a one-slice volume, row by row, and the dem generator's terrain is built from them.
+TEST_F(Readers, AHeightfieldsDemIsReadThereAsItIsReadHere) {
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  const std::vector<float> h = write_dem(dir / "dem.npy", 5, 7);
+
+  const ca::ResolvedFile f = ca::resolve_node_file(here, "dem.npy", dir.generic_string());
+  ASSERT_TRUE(f.ok) << f.error;
+  const cvc::volume v = ca::read_scene_source_dem(
+      shell, ca::scene_source_origin(dem_node(dir, "dem.npy", "m")), "heightfield", "dem.npy", f);
+  ASSERT_EQ(v.XDim(), 7u);
+  ASSERT_EQ(v.YDim(), 5u);
+  ASSERT_EQ(v.ZDim(), 1u);
+  for (int j = 0; j < 5; ++j)
+    for (int i = 0; i < 7; ++i)
+      EXPECT_EQ(v(i, j, 0), h[static_cast<std::size_t>(j) * 7 + i]) << i << "," << j;
+
+  cvc::geometry gh, gt;
+  std::shared_ptr<const cvc::height_field> fh, ft;
+  std::vector<std::string> w;
+  ASSERT_TRUE(ca::read_scene_node_geometry(here, dem_node(dir, "dem.npy", ""), gh, fh, &w))
+      << ::testing::PrintToString(w);
+  ASSERT_TRUE(ca::read_scene_node_geometry(shell, dem_node(dir, "dem.npy", "m"), gt, ft, &w))
+      << ::testing::PrintToString(w);
+  ASSERT_TRUE(fh && ft);
+  ASSERT_EQ(ft->rows(), fh->rows());
+  ASSERT_EQ(ft->cols(), fh->cols());
+  for (int j = 0; j < fh->rows(); ++j)
+    for (int i = 0; i < fh->cols(); ++i)
+      EXPECT_EQ(ft->height_at(j, i), fh->height_at(j, i)) << i << "," << j;
+  EXPECT_EQ(gt.const_points(), gh.const_points());
+  EXPECT_EQ(route->stats().decoded, 2u);
+}
+
+// A DEM the process cannot read is refused in its reader's words, here as there; one with a NaN
+// for no data is refused as the file is here.
+TEST_F(Readers, ADemItCannotReadIsRefusedInItsReadersWords) {
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  std::ofstream(dir / "bad.npy", std::ios::binary) << "not a grid";
+  std::string own;
+  try {
+    (void)ca::dem_from_bytes(here, "bad.npy", "not a grid");
+  } catch (const std::exception &e) {
+    own = e.what();
+  }
+  ASSERT_FALSE(own.empty());
+  cvc::geometry g;
+  std::shared_ptr<const cvc::height_field> field;
+  std::vector<std::string> w;
+  EXPECT_FALSE(ca::read_scene_node_geometry(shell, dem_node(dir, "bad.npy", "m"), g, field, &w));
+  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': heightfield: " + own});
+
+  std::vector<float> holes(9, 1.0f);
+  holes[4] = std::numeric_limits<float>::quiet_NaN();
+  cvc::world::write_npy((dir / "holes.npy").generic_string(), holes, 3, 3);
+  w.clear();
+  EXPECT_FALSE(ca::read_scene_node_geometry(shell, dem_node(dir, "holes.npy", "m"), g, field, &w));
+  ASSERT_EQ(w.size(), 1u);
+  EXPECT_TRUE(contains(w[0], "must be finite")) << w[0];
+  EXPECT_TRUE(contains(w[0], "holes.npy")) << w[0];
 }

@@ -31,11 +31,16 @@ class image;
 struct model;
 class volume;
 
+namespace mol {
+struct molecule;
+}
+
 namespace ariadne {
 
 struct Scene;
 struct SceneNode;
 struct SceneHeightfield;
+struct ScopePrincipal;
 
 // A flat quad over [-size/2, size/2]^2 at z = 0 with up normals: `source: { plane: { size } }`.
 cvc::geometry make_plane_geometry(float size);
@@ -51,6 +56,13 @@ cvc::geometry make_sphere_geometry(float radius);
 // a size that is not > 0, std::invalid_argument for an unknown generator.
 std::shared_ptr<cvc::height_field> make_height_field(cvc::app &app, const SceneHeightfield &hf,
                                                      const std::string &dem_path = std::string());
+// SH17d-6d the same for the dem generator from its DEM's samples (dem_from_bytes' volume, named
+// `name` in errors) in place of its file: the built-in dem generator's ground
+// (cvc::world::dem_terrain), as a sandbox process read it. Throws std::runtime_error for another
+// generator or a volume that is not such samples.
+std::shared_ptr<cvc::height_field> make_height_field(cvc::app &app, const SceneHeightfield &hf,
+                                                     const cvc::volume &dem,
+                                                     const std::string &name);
 
 // `fit:` -- stand a mesh on the ground: turn the dataset's up axis (`x`, `y` or `z`) to +z, a half
 // turn about x when `flip`, centre it in XY, sit its base on z = 0 and scale its tallest extent to
@@ -115,20 +127,29 @@ bool read_scene_node_model(cvc::app &ctx, const SceneNode &node, cvc::model &mod
 // What a node asks of its process: the file `key` names (its `source:` file, its `sdf:` mesh or its
 // `material:` texture), decoded `as` a mesh (a model merged, as read_scene_mesh_file reads it), a
 // volume or a picture.
+//
+// SH17d-6c: or "molecule_surface", a molecule file's surface (molecule_surface_from_bytes) as a
+// mesh, made with `params` (molecule_surface_params_json): mesh_lab's molecule source.
+//
+// SH17d-6d: or "model", the node's model for its clips (scene_model_from_bytes), or "dem", a
+// heightfield's DEM (`key` "heightfield") as its samples (dem_from_bytes): a volume.
 struct SceneSourceAsk {
-  std::string node;                         // the node's id
-  std::string key;                          // "source", "sdf" or "texture"
-  std::string as;                           // "mesh", "volume" or "picture"
+  std::string node; // the node's id
+  std::string key;  // "source", "sdf", "texture" or "heightfield"
+  // "mesh", "volume", "picture", "molecule_surface", "model" or "dem"
+  std::string as;
   std::string uri;                          // as the node wrote it
   std::string name;                         // the file's name, which picks its reader
   std::shared_ptr<const std::string> bytes; // the file, as the shell fetched it
   std::string sandbox;                      // its document's principal; "" for a trusted one
+  std::string params;                       // molecule_surface's, as JSON; "" for the others
 };
 // What it decoded to: the one it was asked for.
 struct SceneSourceDecoded {
-  std::shared_ptr<const cvc::geometry> mesh;
-  std::shared_ptr<const cvc::volume> volume;
-  std::shared_ptr<const cvc::image> picture;
+  std::shared_ptr<const cvc::geometry> mesh; // a mesh or a molecule_surface
+  std::shared_ptr<const cvc::volume> volume; // a volume or a dem
+  std::shared_ptr<const cvc::image> picture; // a picture
+  std::shared_ptr<const cvc::model> model;   // a model
 };
 // A scope's route: on the caller's thread (it may block); throws std::runtime_error saying why
 // there is no answer (its process stopped, the reader's own error, what was refused of its reply).
@@ -155,6 +176,77 @@ cvc::volume read_scene_source_volume(cvc::app &app, const SceneNode &n, const st
                                      const std::string &uri, const ResolvedFile &f);
 cvc::image read_scene_source_picture(cvc::app &app, const SceneNode &n, const std::string &key,
                                      const std::string &uri, const ResolvedFile &f);
+
+// SH17d-6c who asks for a file, where no SceneNode is at hand: mesh_lab's and fe_lab's source.*
+// keys, which their programs may rewrite after the node is built. The node's id, its scope
+// (SceneNode::process: "" reads here) and its document's principal (SceneNode::sandbox).
+struct SceneSourceOrigin {
+  std::string node;
+  std::string process;
+  std::shared_ptr<const ScopePrincipal> sandbox;
+};
+SceneSourceOrigin scene_source_origin(const SceneNode &n);
+// As read_scene_source_mesh and _volume, for an origin.
+cvc::geometry read_scene_source_mesh(cvc::app &app, const SceneSourceOrigin &o,
+                                     const std::string &key, const std::string &uri,
+                                     const ResolvedFile &f);
+cvc::volume read_scene_source_volume(cvc::app &app, const SceneSourceOrigin &o,
+                                     const std::string &key, const std::string &uri,
+                                     const ResolvedFile &f);
+
+// A molecule's surface as mesh_lab makes it: the isosurface at `isovalue` of its blur map
+// (cvc::mol::blur, TexMol's GOABlur) with this blobbiness and grid spacing, of its heavy atoms
+// unless `hydrogens`. The defaults are TexMol's: near the van der Waals surface.
+struct MoleculeSurfaceParams {
+  double blobbiness = -2.3442;
+  double resolution = 1.0;
+  double isovalue = 1.0;
+  bool hydrogens = false;
+};
+// As JSON ({"blobbiness": ..., "resolution": ..., "isovalue": ..., "hydrogens": true|false}), and
+// back: a key not given keeps its default. Throws std::runtime_error for text that is not such an
+// object, a key given that is not what it names, or a resolution that is not positive.
+std::string molecule_surface_params_json(const MoleculeSurfaceParams &p);
+MoleculeSurfaceParams molecule_surface_params_from_json(const std::string &json);
+// m's surface (its atoms as read: hydrogens are dropped as the file is read). Throws
+// std::runtime_error when it is empty (saying where the density peaks), and on a build without
+// CVC_ENABLE_MESHER.
+cvc::geometry molecule_blur_surface(cvc::app &app, const cvc::mol::molecule &m,
+                                    const MoleculeSurfaceParams &p);
+// The surface of the molecule file `name` holds (`bytes`): a .pdb, .ent, .pdb1, .cif, .mmcif, .pqr
+// or .xyzr read from memory. Any other name is refused: a sandbox process reads no other molecule.
+cvc::geometry molecule_surface_from_bytes(cvc::app &app, const std::string &name,
+                                          const std::string &bytes, const MoleculeSurfaceParams &p);
+// The surface of the molecule file `f` that origin `o`'s `key` names: read here with app's molecule
+// handlers (cvc::mol::read_molecule) when o has no process, else made in o's process
+// ("molecule_surface"). Throws as read_scene_source_mesh does.
+cvc::geometry read_scene_source_molecule(cvc::app &app, const SceneSourceOrigin &o,
+                                         const std::string &key, const std::string &uri,
+                                         const ResolvedFile &f, const MoleculeSurfaceParams &p);
+
+// SH17d-6d a node's model, for its clips, and a heightfield's DEM, from its process.
+//
+// The model the file `name` holds (`bytes`), as a node's clips read it: a format that reads from
+// memory (.glb) read so (`untrusted`: a sandboxed document's, model_read_options::untrusted), any
+// other format a mesh reader reads from memory (.off) as one mesh. Any other name is refused.
+cvc::model scene_model_from_bytes(cvc::app &app, const std::string &name, const std::string &bytes,
+                                  bool untrusted);
+// The model behind the file `f` that origin `o`'s `key` names: read here as read_scene_node_model
+// reads it when o has no process (or names a built-in mesh), else read in o's process ("model")
+// and checked whole (cvc.model.v1: every index, one node tree, what it draws). Its pictures do not
+// cross: the node draws read_scene_source_mesh's mesh and is posed with this.
+cvc::model read_scene_source_model(cvc::app &app, const SceneSourceOrigin &o,
+                                   const std::string &key, const std::string &uri,
+                                   const ResolvedFile &f);
+// A DEM's samples, the 2-D .npy `name` holds (`bytes`; cvc::world::read_npy_bytes), as a
+// one-slice float volume: cols x rows x 1, x a column, y a row, row 0 first. Throws
+// std::runtime_error for bytes that are not such a .npy, a grid under 2 x 2, or a sample that is
+// not finite.
+cvc::volume dem_from_bytes(cvc::app &app, const std::string &name, const std::string &bytes);
+// The DEM behind the file `f` (a heightfield's `file:`): read here when o has no process, else
+// read in o's process ("dem") and checked whole.
+cvc::volume read_scene_source_dem(cvc::app &app, const SceneSourceOrigin &o, const std::string &key,
+                                  const std::string &uri, const ResolvedFile &f);
 
 // A node's local transform (`transform: { position, rotation, scale }`) as a row-major 4x4:
 // T * Rz * Ry * Rx * S, so a point is scaled along the node's own axes, turned (degrees, about the

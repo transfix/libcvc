@@ -273,6 +273,11 @@ public:
 
   std::string value();
   std::string valueTypeName();
+#ifndef SWIG
+  // The value and its type name, read under one hold of the node's mutex, so a typed write
+  // between them can't pair one write's text with another's type (the DSL's state-ref).
+  std::pair<std::string, std::string> valueAndTypeName();
+#endif
   // Set the value's declared type name directly, WITHOUT changing the value or emitting a change
   // signal, so neither watchers nor replication hear of it. Not for ordinary code, which sets the
   // type with a typed write: value<T>() or valueWithType() (replication's apply uses the latter).

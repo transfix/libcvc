@@ -183,6 +183,11 @@ TEST(WorldTerrain, ANpysShapeIsCheckedBeforeItIsBelieved) {
   EXPECT_EQ(read_npy_bytes(ok.data(), ok.size(), rows, cols, "ok.npy").size(), 6u);
   EXPECT_EQ(rows, 2);
   EXPECT_EQ(cols, 3);
+
+  // A DEM's heights are its grid's, or it is refused (dem_heightfield, as a reader in its own
+  // process hands them over): 8 samples are no 3 x 3.
+  EXPECT_THROW(dem_heightfield(std::vector<float>(8, 1.0f), 3, 3, 200.0, 80.0, 0.0, "d.npy"),
+               std::runtime_error);
 }
 
 // A DEM is laid over the world, its floor anchored at 0 and its relief stretched to the one asked.

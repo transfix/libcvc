@@ -68,7 +68,12 @@ class image;
 //     tag[4]        = 'F','M','0','1'
 //     count         = uint64 (num_tris + num_quads)
 //     materials[count] — uint16 each, triangles first, then quads
-//   A reader that predates the trailer stops after the lines, so the id stays v1.
+//   Optional trailer (when it has one texture coordinate per vertex), after the face materials:
+//     tag[4]        = 'U','V','0','1'
+//     count         = uint64 (num_points)
+//     uvs[count]    — 2 x double each
+//   A reader that predates a trailer stops after the lines, so the id stays v1. Tangents and the
+//   other per-vertex attributes do not cross.
 //
 // Wire format — cvc::image (codec id "cvc.image.v1"):
 //   Header (little-endian):
@@ -100,11 +105,23 @@ class image;
 //   x0, y0, dx, dy = double; rows * cols heights = float (row-major, row 0 first, NaN a hole);
 //   materials = uint64 (0, or one per cell), then uint16 each.
 //
+// A model a sandbox process reads for a scene node's clips (SH17d-6d) crosses as a fourth:
+//
+// Wire format — cvc::model (codec id "cvc.model.v1"):
+//   magic[4] = 'C','V','M','1'; metres_per_source_unit = double; the counts of materials, meshes,
+//   nodes and clips = uint64 each. Each material: its name, base colour, metallic, roughness,
+//   emissive and texture path (its picture does not cross). Each mesh: its name, material
+//   (int32), its geometry as a cvc.geometry.v1 buffer (uint64 length, then the bytes), its skin
+//   (bones, firsts, influences), its morph targets and rest weights. Each node: its name,
+//   transform, meshes and children (int32 each). Each clip: its name, duration, node channels
+//   (position, scale and rotation keys) and weights channels. state_volume_codec.cpp spells out
+//   each field.
+//
 // Each encoder takes the object, or a shared_ptr to it (as the data store keeps one); each decoder
 // returns the object.
 //
 
-// Register the volume, geometry, image, point class, contour and height field codecs on
+// Register the volume, geometry, image, point class, contour, height field and model codecs on
 // `registry`. Idempotent. A volume or geometry
 // they decode belongs to `ctx`, which must outlive the registry's use (a shard passes its own app).
 void register_volume_geometry_codecs(app &ctx, state_codec_registry &registry);
@@ -123,8 +140,8 @@ image image_from_codec(const std::vector<unsigned char> &bytes);
 // checked against sandbox_buffer_caps(), strictly.
 struct buffer_caps {
   // Each 0: no cap of that kind (the bytes still bound it). max_vertices also bounds point classes'
-  // points, contours' vertices and a height field's samples; max_triangles, a height field's two
-  // per cell.
+  // points, contours' vertices, a height field's samples and the points a model draws;
+  // max_triangles, a height field's two per cell and the triangles a model draws.
   std::uint64_t max_vertices = 0;  // a mesh's points
   std::uint64_t max_triangles = 0; // a mesh's triangles, a quad counting as two
   std::uint64_t max_voxels = 0;    // a volume's voxels
@@ -148,9 +165,11 @@ struct buffer_check {
 };
 
 // Check `size` bytes at `data` as the codec registered under `type_name` ("cvc::volume",
-// "cvc::geometry", "cvc::image", "cvc::point_classes", "cvc::contour_stack" or
-// "cvc::height_field") reads them. Reads only the bytes; never allocates from them (but for a
-// name's bytes, which the buffer holds).
+// "cvc::geometry", "cvc::image", "cvc::point_classes", "cvc::contour_stack",
+// "cvc::height_field" or "cvc::model") reads them. Reads only the bytes; never allocates from them
+// (but for a name's bytes, which the buffer holds, and a model's one entry per mesh and node it
+// counts). A model's check also holds its indices in range and its nodes to one tree, and caps
+// what it draws: each node's meshes, summed.
 // Thread-safe.
 buffer_check check_buffer(const std::string &type_name, const unsigned char *data, std::size_t size,
                           const buffer_caps &caps = {});

@@ -12,10 +12,14 @@
 // a headless host builds the same bodies a window draws.
 
 #include <algorithm>
+#include <boost/property_tree/json_parser.hpp>
+#include <boost/property_tree/ptree.hpp>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <cvc/ariadne/sandbox.h> // sandbox_builtin_mesh: a built-in mesh is made here
 #include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_geometry.h>
@@ -26,8 +30,12 @@
 #include <cvc/image/image.h>
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h>
+#include <cvc/mol/blur.h>
+#include <cvc/mol/molecule.h>
+#include <cvc/utility/algorithm.h> // cvc::iso: a molecule's surface
 #include <cvc/volume/volume.h>
 #include <cvc/world/generated_world.h> // source.heightfield.generator: a cvc::world terrain
+#include <cvc/world/npy.h>             // a DEM's samples, read from memory
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -35,6 +43,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 
 namespace cvc {
@@ -63,29 +72,45 @@ std::shared_ptr<const std::string> file_bytes(const std::string &path) {
   return std::make_shared<const std::string>(std::move(bytes));
 }
 
-// Node n's file `f`, which its `key` names (`uri` as written), decoded `as` in its process.
-SceneSourceDecoded decode_in_process(cvc::app &app, const SceneNode &n, const std::string &key,
-                                     const std::string &as, const std::string &uri,
-                                     const ResolvedFile &f) {
+// Origin o's file `f`, which its `key` names (`uri` as written), decoded `as` in its process
+// (molecule_surface's `params`, as JSON).
+SceneSourceDecoded decode_in_process(cvc::app &app, const SceneSourceOrigin &o,
+                                     const std::string &key, const std::string &as,
+                                     const std::string &uri, const ResolvedFile &f,
+                                     const std::string &params = std::string()) {
   SceneSourceRoute route;
   {
     scene_source_routes &r = app.slot<scene_source_routes>();
     std::lock_guard<std::mutex> l(r.m);
-    const auto it = r.routes.find(n.process);
+    const auto it = r.routes.find(o.process);
     if (it != r.routes.end())
       route = it->second;
   }
   if (!route)
     throw std::runtime_error("its sandbox process is not running");
   SceneSourceAsk ask;
-  ask.node = n.id;
+  ask.node = o.node;
   ask.key = key;
   ask.as = as;
   ask.uri = uri;
   ask.name = std::filesystem::path(f.path).filename().string();
   ask.bytes = file_bytes(f.path);
-  ask.sandbox = n.sandbox ? n.sandbox->principal : std::string();
+  ask.sandbox = o.sandbox ? o.sandbox->principal : std::string();
+  ask.params = params;
   return route(app, ask);
+}
+
+std::string lower_ext(const std::string &name) {
+  std::string ext = std::filesystem::path(name).extension().string();
+  for (char &c : ext)
+    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return ext;
+}
+
+std::string number_text(double x) {
+  char b[32];
+  std::snprintf(b, sizeof b, "%.17g", x);
+  return b;
 }
 
 // §13.4: resolve a node's source: URI to a local path a reader (read_geometry / cvc::volume) can
@@ -213,32 +238,28 @@ cvc::geometry make_sphere_geometry(float radius) {
   return g;
 }
 
-// A procedural heightfield (source: { heightfield: {...} }), the reusable terrain primitive, as
-// the world's own cvc::height_field: a res x res grid over [-size/2, size/2]^2 in XY (row 0 at -y),
-// displaced in Z by the sum of the dome/wave layers. The field's mesh is what the node draws, so
-// the renderer, a body resting on it and a forest planted on it see one surface: each cell split
-// south-west to north-east, normals from the grid. World->[0,1]^2 UVs and optional per-vertex
-// band colours ride on the mesh. All CPU, no asset. With a generator the ground starts as that
-// cvc::world terrain (`dem_path`: its resolved .npy) and the layers add on top. Throws
-// cvc::geometry_error for a size that is not > 0, std::invalid_argument for an unknown generator.
-std::shared_ptr<cvc::height_field> make_height_field(cvc::app &app, const SceneHeightfield &hf,
-                                                     const std::string &dem_path) {
+namespace {
+
+// The cvc::world terrain params a heightfield's generator takes.
+cvc::world::generated_world_params terrain_params(const SceneHeightfield &hf) {
+  cvc::world::generated_world_params p;
+  p.half_m = 0.5 * static_cast<double>(hf.size);
+  p.seed = static_cast<std::uint64_t>(std::max(0.0, hf.seed));
+  p.amp_m = hf.amp;
+  p.water_level_m = hf.water_level;
+  p.preset = cvc::world::world_preset_from_name(hf.preset);
+  p.terrain = hf.generator;
+  return p;
+}
+
+// The grid over `ground` (none: flat), its layers added.
+std::shared_ptr<cvc::height_field>
+height_field_over(const SceneHeightfield &hf,
+                  std::shared_ptr<const cvc::world::terrain_source> ground) {
   constexpr double kTwoPi = 6.283185307179586;
   const int res = std::max(2, hf.resolution);
   const double half = 0.5 * static_cast<double>(hf.size);
   const double step = static_cast<double>(hf.size) / (res - 1);
-  std::shared_ptr<const cvc::world::terrain_source> ground;
-  if (!hf.generator.empty()) {
-    cvc::world::generated_world_params p;
-    p.half_m = half;
-    p.seed = static_cast<std::uint64_t>(std::max(0.0, hf.seed));
-    p.amp_m = hf.amp;
-    p.water_level_m = hf.water_level;
-    p.preset = cvc::world::world_preset_from_name(hf.preset);
-    p.terrain = hf.generator;
-    p.terrain_file = dem_path;
-    ground = cvc::world::make_terrain(app, p);
-  }
 
   const auto height_at = [&](double x, double y) {
     double h = ground ? ground->sample(x, y) : 0.0;
@@ -301,6 +322,46 @@ std::shared_ptr<cvc::height_field> make_height_field(cvc::app &app, const SceneH
             band_color(field->height_at(j, i));
   }
   return field;
+}
+
+} // namespace
+
+// A procedural heightfield (source: { heightfield: {...} }), the reusable terrain primitive, as
+// the world's own cvc::height_field: a res x res grid over [-size/2, size/2]^2 in XY (row 0 at -y),
+// displaced in Z by the sum of the dome/wave layers. The field's mesh is what the node draws, so
+// the renderer, a body resting on it and a forest planted on it see one surface: each cell split
+// south-west to north-east, normals from the grid. World->[0,1]^2 UVs and optional per-vertex
+// band colours ride on the mesh. All CPU, no asset. With a generator the ground starts as that
+// cvc::world terrain (`dem_path`: its resolved .npy) and the layers add on top. Throws
+// cvc::geometry_error for a size that is not > 0, std::invalid_argument for an unknown generator.
+std::shared_ptr<cvc::height_field> make_height_field(cvc::app &app, const SceneHeightfield &hf,
+                                                     const std::string &dem_path) {
+  std::shared_ptr<const cvc::world::terrain_source> ground;
+  if (!hf.generator.empty()) {
+    cvc::world::generated_world_params p = terrain_params(hf);
+    p.terrain_file = dem_path;
+    ground = cvc::world::make_terrain(app, p);
+  }
+  return height_field_over(hf, std::move(ground));
+}
+
+// SH17d-6d the dem generator's ground from its samples, read in a sandbox process.
+std::shared_ptr<cvc::height_field> make_height_field(cvc::app &, const SceneHeightfield &hf,
+                                                     const cvc::volume &dem,
+                                                     const std::string &name) {
+  if (hf.generator != "dem")
+    throw std::runtime_error("a DEM's samples make the dem generator's ground, not the '" +
+                             hf.generator + "' generator's");
+  if (dem.ZDim() != 1 || dem.voxelType() != cvc::Float || dem.XDim() < 2 || dem.YDim() < 2 ||
+      dem.XDim() > 0x7fffffffu || dem.YDim() > 0x7fffffffu)
+    throw std::runtime_error("a DEM of " + std::to_string(dem.XDim()) + " x " +
+                             std::to_string(dem.YDim()) + " x " + std::to_string(dem.ZDim()) + " " +
+                             dem.voxelTypeStr() + " samples, not a grid of floats");
+  const int cols = static_cast<int>(dem.XDim()), rows = static_cast<int>(dem.YDim());
+  std::vector<float> samples(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
+  std::memcpy(samples.data(), *dem, samples.size() * sizeof(float));
+  return height_field_over(
+      hf, cvc::world::dem_terrain(terrain_params(hf), std::move(samples), rows, cols, name));
 }
 
 // Up axis y: (x, y, z) -> (x, -z, y), +90 degrees about x. Up axis x: the cyclic (x, y, z) ->
@@ -436,15 +497,25 @@ bool read_scene_node_geometry(cvc::app &ctx, const SceneNode &n, cvc::geometry &
     // A procedural displaced grid, no asset: the world's own height field, drawn as its mesh.
     try {
       ResolvedFile dem; // alive while the field is made (a fetched URI's temp file)
+      // SH17d-6d under a process, a DEM's .npy is read there. Another generator would read its
+      // file here (cvc::world terrain generators take a path): refused. With none, it is unread.
+      const std::string &gen = n.heightfield.generator;
+      const bool there = !n.process.empty() && !n.heightfield.file.empty() && gen == "dem";
+      if (!n.process.empty() && !n.heightfield.file.empty() && !gen.empty() && gen != "dem")
+        throw std::runtime_error("its '" + gen +
+                                 "' generator's file is not read in its sandbox process (only "
+                                 "the dem generator's .npy is)");
       if (!n.heightfield.file.empty()) {
-        if (!n.process.empty()) // SH17d-6 a DEM is not parsed in a sandbox process yet
-          throw std::runtime_error("its file is not read in its sandbox process (only meshes, "
-                                   "volumes and pictures are)");
         dem = resolve_to_file(ctx, n.heightfield.file, n.base_dir);
         if (!dem.ok)
           throw std::runtime_error("file " + dem.error);
       }
-      std::shared_ptr<cvc::height_field> f = make_height_field(ctx, n.heightfield, dem.path);
+      std::shared_ptr<cvc::height_field> f =
+          there ? make_height_field(ctx, n.heightfield,
+                                    read_scene_source_dem(ctx, scene_source_origin(n),
+                                                          "heightfield", n.heightfield.file, dem),
+                                    n.heightfield.file)
+                : make_height_field(ctx, n.heightfield, dem.path);
       geom = *f;
       field = f;
     } catch (const std::exception &e) {
@@ -498,21 +569,11 @@ bool read_scene_node_model(cvc::app &ctx, const SceneNode &n, cvc::model &model,
     warn(warnings, "ari: scene node '" + n.id + "' draws no model file");
     return false;
   }
-  if (!n.process.empty()) {
-    // SH17d-6 a model's clips, skins and morph targets do not cross from a sandbox process yet:
-    // only its merged mesh does (read_scene_source_mesh). Never read here instead.
-    warn(warnings, "ari: scene node '" + n.id + "': its model's clips are not read in its " +
-                       "sandbox process (only its mesh is)");
-    return false;
-  }
   ResolvedFile src = resolve_source(ctx, n, warnings);
   if (!src.ok)
     return false;
   try {
-    std::optional<cvc::model> untrusted;
-    if (n.sandbox) // a sandboxed document's: a stranger's model
-      untrusted = read_untrusted_model(ctx, src.path);
-    model = untrusted ? std::move(*untrusted) : cvc::read_model(ctx, src.path);
+    model = read_scene_source_model(ctx, scene_source_origin(n), "source", n.source_file, src);
   } catch (const std::exception &e) {
     warn(warnings, "ari: scene node '" + n.id + "': " + e.what());
     return false;
@@ -543,24 +604,217 @@ void stamp_scene_process(Scene &scene, const std::string &scope) {
   }
 }
 
-cvc::geometry read_scene_source_mesh(cvc::app &app, const SceneNode &n, const std::string &key,
-                                     const std::string &uri, const ResolvedFile &f) {
+SceneSourceOrigin scene_source_origin(const SceneNode &n) {
+  SceneSourceOrigin o;
+  o.node = n.id;
+  o.process = n.process;
+  o.sandbox = n.sandbox;
+  return o;
+}
+
+cvc::geometry read_scene_source_mesh(cvc::app &app, const SceneSourceOrigin &o,
+                                     const std::string &key, const std::string &uri,
+                                     const ResolvedFile &f) {
   // A built-in mesh (stanford.bunny) is made, not read: it has no file, and nothing to parse.
-  if (n.process.empty() || sandbox_builtin_mesh(uri))
-    return read_scene_mesh_file(app, f.path, n.sandbox != nullptr);
-  const SceneSourceDecoded d = decode_in_process(app, n, key, "mesh", uri, f);
+  if (o.process.empty() || sandbox_builtin_mesh(uri))
+    return read_scene_mesh_file(app, f.path, o.sandbox != nullptr);
+  const SceneSourceDecoded d = decode_in_process(app, o, key, "mesh", uri, f);
   if (!d.mesh)
     throw std::runtime_error("its sandbox process sent no mesh");
   return *d.mesh;
 }
 
-cvc::volume read_scene_source_volume(cvc::app &app, const SceneNode &n, const std::string &key,
+cvc::geometry read_scene_source_mesh(cvc::app &app, const SceneNode &n, const std::string &key,
                                      const std::string &uri, const ResolvedFile &f) {
-  if (n.process.empty())
+  return read_scene_source_mesh(app, scene_source_origin(n), key, uri, f);
+}
+
+cvc::volume read_scene_source_volume(cvc::app &app, const SceneSourceOrigin &o,
+                                     const std::string &key, const std::string &uri,
+                                     const ResolvedFile &f) {
+  if (o.process.empty())
     return cvc::volume(app, f.path); // reads on construct; throws on a bad file
-  const SceneSourceDecoded d = decode_in_process(app, n, key, "volume", uri, f);
+  const SceneSourceDecoded d = decode_in_process(app, o, key, "volume", uri, f);
   if (!d.volume)
     throw std::runtime_error("its sandbox process sent no volume");
+  return *d.volume;
+}
+
+cvc::volume read_scene_source_volume(cvc::app &app, const SceneNode &n, const std::string &key,
+                                     const std::string &uri, const ResolvedFile &f) {
+  return read_scene_source_volume(app, scene_source_origin(n), key, uri, f);
+}
+
+std::string molecule_surface_params_json(const MoleculeSurfaceParams &p) {
+  return "{\"blobbiness\": " + number_text(p.blobbiness) +
+         ", \"resolution\": " + number_text(p.resolution) +
+         ", \"isovalue\": " + number_text(p.isovalue) +
+         ", \"hydrogens\": " + (p.hydrogens ? "true" : "false") + "}";
+}
+
+MoleculeSurfaceParams molecule_surface_params_from_json(const std::string &json) {
+  namespace pt = boost::property_tree;
+  pt::ptree j;
+  try {
+    std::istringstream in(json.empty() ? std::string("{}") : json);
+    pt::read_json(in, j);
+  } catch (const std::exception &e) {
+    throw std::runtime_error(std::string("a molecule surface's params are not a JSON object: ") +
+                             e.what());
+  }
+  // A key given must be what it names: a number (or, for hydrogens, true or false).
+  const auto number = [&j](const char *key, double otherwise) {
+    const boost::optional<pt::ptree &> v = j.get_child_optional(key);
+    if (!v)
+      return otherwise;
+    const boost::optional<double> x = v->get_value_optional<double>();
+    if (!x)
+      throw std::runtime_error(std::string("a molecule surface's ") + key + " '" + v->data() +
+                               "' is not a number");
+    return *x;
+  };
+  MoleculeSurfaceParams p;
+  p.blobbiness = number("blobbiness", p.blobbiness);
+  p.resolution = number("resolution", p.resolution);
+  p.isovalue = number("isovalue", p.isovalue);
+  if (const boost::optional<pt::ptree &> v = j.get_child_optional("hydrogens")) {
+    const std::string h = v->data();
+    if (h != "true" && h != "false" && h != "1" && h != "0")
+      throw std::runtime_error("a molecule surface's hydrogens '" + h + "' is not true or false");
+    p.hydrogens = h == "true" || h == "1";
+  }
+  if (!(p.resolution > 0.0) || !std::isfinite(p.resolution))
+    throw std::runtime_error("a molecule surface's resolution must be positive");
+  if (!std::isfinite(p.blobbiness) || !std::isfinite(p.isovalue))
+    throw std::runtime_error("a molecule surface's blobbiness and isovalue must be numbers");
+  return p;
+}
+
+cvc::geometry molecule_blur_surface(cvc::app &app, const cvc::mol::molecule &m,
+                                    const MoleculeSurfaceParams &p) {
+#ifdef CVC_ENABLE_MESHER
+  cvc::mol::blur_params bp;
+  bp.blobbiness = p.blobbiness;
+  bp.resolution = p.resolution;
+  const cvc::volume v = cvc::mol::blur(app, m, bp);
+  cvc::geometry g = cvc::iso(v, p.isovalue);
+  if (g.const_tris().empty()) {
+    double peak = 0.0;
+    for (std::uint64_t z = 0; z < v.ZDim(); ++z)
+      for (std::uint64_t y = 0; y < v.YDim(); ++y)
+        for (std::uint64_t x = 0; x < v.XDim(); ++x)
+          peak = std::max(peak, v(x, y, z));
+    const auto text = [](double x) {
+      char b[32];
+      std::snprintf(b, sizeof b, "%.6g", x);
+      return std::string(b);
+    };
+    throw std::runtime_error("the molecule's surface at isovalue " + text(p.isovalue) +
+                             " is empty: its density peaks at " + text(peak));
+  }
+  return g;
+#else
+  (void)app;
+  (void)m;
+  (void)p;
+  throw std::runtime_error("this build has no isosurfacing (CVC_ENABLE_MESHER), so it can't make "
+                           "a molecule's surface");
+#endif
+}
+
+cvc::geometry molecule_surface_from_bytes(cvc::app &app, const std::string &name,
+                                          const std::string &bytes,
+                                          const MoleculeSurfaceParams &p) {
+  cvc::mol::molecule_read_params rp;
+  rp.hydrogens = p.hydrogens;
+  const std::string ext = lower_ext(name);
+  std::istringstream in(bytes);
+  cvc::mol::molecule m;
+  if (ext == ".pqr")
+    m = cvc::mol::read_pqr(in, rp, name);
+  else if (ext == ".cif" || ext == ".mmcif")
+    m = cvc::mol::read_mmcif(in, rp, name);
+  else if (ext == ".xyzr")
+    m = cvc::mol::read_xyzr(in, name);
+  else if (ext == ".pdb" || ext == ".ent" || ext == ".pdb1")
+    m = cvc::mol::read_pdb(in, rp, name);
+  else
+    throw std::runtime_error("'" + name +
+                             "' is not a molecule file a sandbox process reads (.pdb, .ent, "
+                             ".pdb1, .cif, .mmcif, .pqr or .xyzr)");
+  if (m.empty())
+    throw std::runtime_error(name + " holds no atoms");
+  return molecule_blur_surface(app, m, p);
+}
+
+cvc::geometry read_scene_source_molecule(cvc::app &app, const SceneSourceOrigin &o,
+                                         const std::string &key, const std::string &uri,
+                                         const ResolvedFile &f, const MoleculeSurfaceParams &p) {
+  if (o.process.empty()) {
+    cvc::mol::molecule_read_params rp;
+    rp.hydrogens = p.hydrogens;
+    return molecule_blur_surface(app, cvc::mol::read_molecule(app, f.path, rp), p);
+  }
+  const SceneSourceDecoded d =
+      decode_in_process(app, o, key, "molecule_surface", uri, f, molecule_surface_params_json(p));
+  if (!d.mesh)
+    throw std::runtime_error("its sandbox process sent no mesh");
+  return *d.mesh;
+}
+
+cvc::model scene_model_from_bytes(cvc::app &app, const std::string &name, const std::string &bytes,
+                                  bool untrusted) {
+  const std::string ext = lower_ext(name);
+  if (ext != ".off" && cvc::can_read_model_from_memory(ext)) { // .off: libcvc's own reader
+    cvc::model_read_options options;
+    options.untrusted = untrusted;
+    return cvc::read_model_from_memory(app, bytes.data(), bytes.size(), ext, options);
+  }
+  if (cvc::can_read_geometry_from_memory(app, name)) {
+    cvc::model m;
+    m.meshes.emplace_back();
+    m.meshes.back().geom = cvc::read_geometry_from_memory(app, bytes.data(), bytes.size(), name);
+    return m;
+  }
+  throw std::runtime_error("'" + name + "' is not a model a sandbox process reads");
+}
+
+cvc::model read_scene_source_model(cvc::app &app, const SceneSourceOrigin &o,
+                                   const std::string &key, const std::string &uri,
+                                   const ResolvedFile &f) {
+  if (o.process.empty() || sandbox_builtin_mesh(uri)) {
+    std::optional<cvc::model> untrusted;
+    if (o.sandbox) // a sandboxed document's: a stranger's model
+      untrusted = read_untrusted_model(app, f.path);
+    return untrusted ? std::move(*untrusted) : cvc::read_model(app, f.path);
+  }
+  const SceneSourceDecoded d = decode_in_process(app, o, key, "model", uri, f);
+  if (!d.model)
+    throw std::runtime_error("its sandbox process sent no model");
+  return *d.model;
+}
+
+cvc::volume dem_from_bytes(cvc::app &app, const std::string &name, const std::string &bytes) {
+  int rows = 0, cols = 0;
+  const std::vector<float> h = cvc::world::read_npy_bytes(
+      reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size(), rows, cols, name);
+  if (rows < 2 || cols < 2)
+    throw std::runtime_error("a DEM needs at least 2 x 2 samples: " + name);
+  for (const float v : h)
+    if (!std::isfinite(v))
+      throw std::runtime_error("a DEM's samples must be finite (no NaN no-data): " + name);
+  return cvc::volume(app, reinterpret_cast<const unsigned char *>(h.data()),
+                     cvc::dimension(cols, rows, 1), cvc::Float,
+                     cvc::bounding_box(0, 0, 0, cols - 1, rows - 1, 0));
+}
+
+cvc::volume read_scene_source_dem(cvc::app &app, const SceneSourceOrigin &o, const std::string &key,
+                                  const std::string &uri, const ResolvedFile &f) {
+  if (o.process.empty())
+    return dem_from_bytes(app, f.path, *file_bytes(f.path));
+  const SceneSourceDecoded d = decode_in_process(app, o, key, "dem", uri, f);
+  if (!d.volume)
+    throw std::runtime_error("its sandbox process sent no DEM");
   return *d.volume;
 }
 
@@ -568,7 +822,8 @@ cvc::image read_scene_source_picture(cvc::app &app, const SceneNode &n, const st
                                      const std::string &uri, const ResolvedFile &f) {
   if (n.process.empty())
     return cvc::read_image(app, f.path);
-  const SceneSourceDecoded d = decode_in_process(app, n, key, "picture", uri, f);
+  const SceneSourceDecoded d =
+      decode_in_process(app, scene_source_origin(n), key, "picture", uri, f);
   if (!d.picture)
     throw std::runtime_error("its sandbox process sent no picture");
   return *d.picture;

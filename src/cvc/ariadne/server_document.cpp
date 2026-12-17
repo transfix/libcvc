@@ -338,6 +338,7 @@ struct ClientWriter {
   cvc::state_mutation_op op;
 };
 constexpr ClientWriter kClientWriters[] = {{"state-set", cvc::state_mutation_op::set_value},
+                                           {"state-put", cvc::state_mutation_op::set_value},
                                            {"state-data-set", cvc::state_mutation_op::set_data},
                                            {"state-incr", cvc::state_mutation_op::set_value},
                                            {"state-cas", cvc::state_mutation_op::set_value},

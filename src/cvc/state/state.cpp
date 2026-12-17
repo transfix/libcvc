@@ -351,6 +351,12 @@ std::string state::valueTypeName() {
   return _valueTypeName;
 }
 
+std::pair<std::string, std::string> state::valueAndTypeName() {
+  boost::this_thread::interruption_point();
+  boost::mutex::scoped_lock lock(_mutex);
+  return {_value, _valueTypeName};
+}
+
 // Set the declared value type directly, without touching the value or emitting a change signal
 // (see the header). Replication's apply and snapshot resync write text and type together with
 // valueWithType() instead, so a change of type alone reaches a peer's watchers.

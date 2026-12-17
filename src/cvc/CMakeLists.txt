@@ -471,6 +471,8 @@ set(SOURCE_FILES
   state/state_exec/coverage_file.cpp
   state/state_exec/form_class.cpp
   state/state_exec/form_class.h
+  state/state_exec/assign_forms.cpp
+  state/state_exec/assign_forms.h
   state/state_exec/builtins.cpp
   state/state_exec/exceptions.cpp
   state/state_exec/evaluator.cpp
@@ -487,6 +489,7 @@ set(SOURCE_FILES
   state/state_exec/heap.cpp
   state/state_exec/closure_natives.h
   state/state_exec/builtin_class.h
+  state/state_exec/number_compare.h
   state/state_exec/process.cpp
   state/state_exec/memory_tracker.cpp
   state/state_exec/scheduler.cpp

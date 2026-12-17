@@ -426,6 +426,32 @@ value_t intrinsic_state_set_typed(intrinsics_context *ctx, std::span<const value
   }
 }
 
+// (state-ref path): the node's value as its type says it is (a bool, an int, a float, else its
+// text; state_inspect.h state_ref), nil when it is absent. What (ref seg ...) calls.
+value_t intrinsic_state_ref(intrinsics_context *ctx, std::span<const value_t> args) {
+  expect_exact(args, 1, "state-ref");
+  require_root(ctx, "state-ref");
+  return state_ref(pinned_root(ctx), as_string(args[0], "state-ref"));
+}
+
+// (state-put path value): writes `value` typed (state_inspect.h state_put_text: the node's type
+// when the value fits it, else the value's own) and returns it. What (<- "a.b" value) and
+// (<- (ref seg ...) value) call. A list or dict is a TypeError, a read-only node a
+// PermissionError, and neither writes.
+value_t intrinsic_state_put(intrinsics_context *ctx, std::span<const value_t> args) {
+  expect_exact(args, 2, "state-put");
+  require_root(ctx, "state-put");
+  auto &path = as_string(args[0], "state-put");
+  try {
+    state_put(pinned_root(ctx), path, args[1]);
+  } catch (const cvc::read_only_error &e) {
+    throw dsl_error("PermissionError", std::string("state-put: ") + e.what());
+  } catch (const std::invalid_argument &e) {
+    throw dsl_error("ValueError", "state-put: " + path + ": " + e.what());
+  }
+  return args[1];
+}
+
 value_t intrinsic_state_delete(intrinsics_context *ctx, std::span<const value_t> args) {
   expect_exact(args, 1, "state-delete");
   require_root(ctx, "state-delete");
@@ -1990,6 +2016,8 @@ void register_intrinsics(environment_ptr env, intrinsics_context *ctx) {
   reg("state-child-names", intrinsic_state_child_names);
   reg("state-info", intrinsic_state_info);
   reg("state-set-typed", intrinsic_state_set_typed);
+  reg("state-ref", intrinsic_state_ref);
+  reg("state-put", intrinsic_state_put);
   reg("state-delete", intrinsic_state_delete);
   reg("state-data-get", intrinsic_state_data_get);
   reg("state-data-set", intrinsic_state_data_set);

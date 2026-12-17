@@ -137,11 +137,11 @@ value_t parser::parse_expr() {
 
 // Push an open list or quote. The depth check comes first, so the error points at the `(` or `'`
 // that would go one level too deep.
-void parser::open_frame(bool quote) {
+template <bool Coverage> void parser::open_frame(bool quote) {
   if (_frames.size() >= _opts.max_depth)
     error("nesting deeper than " + std::to_string(_opts.max_depth) +
           " levels (state_exec setting parser.max_depth)");
-  if (_opts.coverage) // where the `(` or `'` (not yet read) is
+  if constexpr (Coverage) // where the `(` or `'` (not yet read) is
     _open_at.push_back(
         {nullptr, static_cast<std::uint32_t>(_line), static_cast<std::uint32_t>(_col)});
   frame f{quote, {}};
@@ -167,7 +167,13 @@ void parser::record_span(const value_t &list) {
   _spans.push_back(span);
 }
 
+// Coverage is decided once a call, not at each list or quote, so a parse without it runs the loop
+// the parser ran before coverage existed, with no coverage code in it.
 parser::read_status parser::read(value_t &out, std::size_t &budget) {
+  return _opts.coverage ? read_loop<true>(out, budget) : read_loop<false>(out, budget);
+}
+
+template <bool Coverage> parser::read_status parser::read_loop(value_t &out, std::size_t &budget) {
   while (budget > 0) {
     skip_whitespace_and_comments();
     value_t datum;
@@ -181,12 +187,12 @@ parser::read_status parser::read(value_t &out, std::size_t &budget) {
       --budget;
       const char c = peek();
       if (c == '(') {
-        open_frame(false);
+        open_frame<Coverage>(false);
         advance();
         continue;
       }
       if (c == '\'') { // 'expr -> (quote expr)
-        open_frame(true);
+        open_frame<Coverage>(true);
         advance();
         continue;
       }
@@ -205,7 +211,7 @@ parser::read_status parser::read(value_t &out, std::size_t &budget) {
           if (_spare_elements.size() < _frames.capacity())
             _spare_elements.push_back(std::move(elements));
         }
-        if (_opts.coverage)
+        if constexpr (Coverage)
           record_span(datum);
         _frames.pop_back();
       } else if (c == '"') {
@@ -227,7 +233,7 @@ parser::read_status parser::read(value_t &out, std::size_t &budget) {
     while (!_frames.empty() && _frames.back().quote) {
       _frames.pop_back();
       datum = make_list({value_t(symbol{"quote"}), std::move(datum)});
-      if (_opts.coverage)
+      if constexpr (Coverage)
         record_span(datum);
     }
     if (_frames.empty()) {

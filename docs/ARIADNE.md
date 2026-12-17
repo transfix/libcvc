@@ -8809,15 +8809,25 @@ processes.max    the most such processes at once (16); past it, a document is re
   comes back once it has checked it; what it holds of them counts toward the application's memory.
   A built-in mesh (`stanford.bunny`) has no file and is made in the shell, as before. None is read
   in the shell's process instead: one that cannot be parsed there is not drawn, and
-  says why. Two are not read there yet, and say so: a model's animation clips (the node is drawn,
-  and a clip track on it does not play) and a heightfield's DEM `file:` (the node is not drawn).
-  (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6a.)
+  says why. A mesh's texture coordinates come back with it. (`ARIADNE_SHELL_SH17.md` 5.5,
+  SH17d-6a.)
+- **Its clips and DEMs** (SH17d-6d). The model a clip track poses (its clips, skins and morph
+  targets) is read in its process too, and checked whole before the shell decodes it: every index
+  in range, its nodes one tree, what it draws within the caps. A `dem` heightfield's `.npy` is
+  read there and only its samples come back; the shell builds the ground from them. Another
+  generator's `file:` is not read, and says so. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6d.)
 - **Its procedural nodes** (SH17d-6b). What the shell computes for a scene's procedural nodes has
   caps: a `forest_trees`' 500 trees of at most 5 levels and 4 branches, a `nav_swarm`'s 5000
   agents on a grid of at most 256, a `generated_world`'s 5000 trees, 2000 rocks, 1000 buildings and
   7 generations, a `cloud_sky`'s 8 variants and 32 layers, an `entity_layer`'s 256, a `ribbon`'s
   million points, an SDF's 256 a side, and 1024 bodies a scene. A node past one, as written, is not
   built and says why; a live key past one is read at it. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6b.)
+- **mesh_lab's and fe_lab's files** (SH17d-6c). The meshes and volumes their `source.*` keys name,
+  even ones a program writes later, are parsed in its process too; a molecule file's surface is
+  made there, and only its mesh comes back. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6c.)
+- **Its generated meshes** (SH17d-6e). The mesh file a `data: { generate: mesh }` or `{ generate:
+  sdf }` entry names is parsed in its process too; the decimating, fitting and SDF are done in the
+  shell from what comes back. (`ARIADNE_SHELL_SH17.md` 5.5, SH17d-6e.)
 - **Moving one out** (SH17f). A document from a file or the network that runs in the shell's
   process (it opened while `own` was off) moves to a process of its own while it runs: from its
   menu's *Move to its own process*, and by itself when `own` is turned on. Its programs move as
@@ -10114,7 +10124,8 @@ wasm:
   `msg`, `net`, `call` for the rest); a call outside them fails with a `PermissionError`.
   `state.write` holds every state function that writes: `state-set`, `state-set-tree`,
   `state-set-typed`, `state-data-set`, `state-from-json`, `state-delete`, the atomics
-  (`state-cas`, `state-swap`, `state-incr`) and the expiry setters.
+  (`state-cas`, `state-swap`, `state-incr`), the expiry setters, and `state-put` (what `<-` of a
+  state path calls).
 - **State, quickly.** The state imports (`state_get`, `state_exists`, `state_children`,
   `state_data_get`, `state_set`, `state_data_set`, `state_delete`, `state_swap`, `state_incr`,
   `state_cas`) call the same functions `call` reaches, under the same prefix, `link:` holes and
