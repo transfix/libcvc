@@ -1519,22 +1519,31 @@ protected:
   // A directional light's depth: VTK's bake stores gl_FragCoord.z for a parallel light camera
   // (and 1 / gl_FragCoord.w, its view depth, for a spot's), while the lookup compares it with
   // the receiver's depth computed from its interpolated view position (FilteredShadowMapPass,
-  // shadowTransform * vertexVC). Where gl_FragCoord.z is not that same plane sampled at the
-  // texel's centre, the two disagree: Apple's software renderer (macOS CI) gives a sunlit
-  // ground acne the spot never shows, and a map moved over the scene by whole texels (a moving
-  // focus) moves the acne with the framebuffer, not the scene (cvcgl_shadow_focus_stable's sun
-  // case: about 15,000 px of 230k changed a step there, 0 elsewhere). So a lit caster's bake
-  // takes its depth as the lookup does, from its view position in the light's view:
-  // (-z - near) / (far - near), which is what gl_FragCoord.z is for a parallel view. An unlit
-  // one (no vertexVC) keeps VTK's.
+  // shadowTransform * vertexVC). On Apple's software renderer (macOS CI) the two disagreed: a
+  // sunlit ground had acne the spot never shows (cvcgl_shadow_focus_stable's ground beside the
+  // tower read 142.8 there, 148.0 elsewhere). So a lit caster's bake takes a parallel view's
+  // depth as the lookup does, from its position in the light's view: (-z - near) / (far -
+  // near), which is what gl_FragCoord.z is for a parallel view. The depth test ranks the
+  // fragments by that same depth (gl_FragDepth): with only the stored depth changed, it still
+  // ranked them by gl_FragCoord.z, and on macOS a cached bake and a whole one, which draw the
+  // casters in different orders, then disagreed (cvcgl_shadow_static_cache, the sun turned).
+  // An unlit caster (no vertexVC) keeps VTK's; a spot keeps VTK's depth test.
   bool PostReplaceShaderValues(std::string &vertexShader, std::string &geometryShader,
                                std::string &fragmentShader, vtkAbstractMapper *mapper,
                                vtkProp *prop) override {
     vtkShaderProgram::Substitute(fragmentShader, "gl_FragData[0] = gl_FragData[0] * tcolor;",
                                  "gl_FragData[0].a = gl_FragData[0].a * tcolor.a;", true);
-    if (fragmentShader.find("vec4 vertexVC = vertexVCVSOutput;") != std::string::npos)
-      vtkShaderProgram::Substitute(fragmentShader, "float ldepth =  gl_FragCoord.z;",
-                                   "float ldepth = (-vertexVC.z - nearZ)/(farZ - nearZ);", false);
+    if (fragmentShader.find("vec4 vertexVC = vertexVCVSOutput;") != std::string::npos) {
+      // What the depth test reads: for a parallel view the same depth, for a spot what VTK
+      // gave it (its coincident-topology offset, when it wrote one, else the rasterised z).
+      const bool vtkWrote = fragmentShader.find("gl_FragDepth =") != std::string::npos;
+      vtkShaderProgram::Substitute(
+          fragmentShader, "float ldepth =  gl_FragCoord.z;",
+          std::string("float ldepth = (-vertexVC.z - nearZ)/(farZ - nearZ);\n"
+                      "gl_FragDepth = cameraParallel != 0 ? ldepth : ") +
+              (vtkWrote ? "gl_FragDepth;" : "gl_FragCoord.z;"),
+          false);
+    }
     return this->Superclass::PostReplaceShaderValues(vertexShader, geometryShader, fragmentShader,
                                                      mapper, prop);
   }
@@ -1571,6 +1580,7 @@ protected:
   // spot) leaves VTK's view.
   static constexpr int kFocusSteps = 8;
   static constexpr int kNoStep = std::numeric_limits<int>::min();
+  static constexpr double kParallelSnap = 4.0; // texels; see the centre below
   void aimAtFocus(vtkCamera *cam, std::size_t light) {
     if (m_focusSteps.size() <= light)
       m_focusSteps.resize(light + 1, kNoStep);
@@ -1611,10 +1621,17 @@ protected:
     const double half = std::exp2(static_cast<double>(step) / kFocusSteps);
     if (!(half < full))
       return;
-    // A texel is 2 / Resolution of the window's half-size, the unit of its centre.
+    // A texel is 2 / Resolution of the window's half-size, the unit of its centre. A parallel
+    // view's centre moves in steps of kParallelSnap texels. On Apple's software renderer (macOS
+    // CI) a directional light's map moved by an odd number of texels across moved its shadows'
+    // edges (about 2,000 px of 230k in cvcgl_shadow_focus_stable), and one moved by 12 moved
+    // none. A spot's moved by 13 moved none there either. VTK fits a directional light's view
+    // to every prop's bounds, so its window can lie hundreds of half-widths off the axis
+    // (about 780 in that test); a spot's lies near its axis.
     const double texels = 0.5 * std::max(1u, this->Resolution);
-    const double cx = std::round(0.5 * (lo[0] + hi[0]) / half * texels) / texels;
-    const double cy = std::round(0.5 * (lo[1] + hi[1]) / half * texels) / texels;
+    const double snap = cam->GetParallelProjection() ? kParallelSnap : 1.0;
+    const double cx = snap * std::round(0.5 * (lo[0] + hi[0]) / half * texels / snap) / texels;
+    const double cy = snap * std::round(0.5 * (lo[1] + hi[1]) / half * texels / snap) / texels;
     if (cam->GetParallelProjection())
       cam->SetParallelScale(half);
     else
