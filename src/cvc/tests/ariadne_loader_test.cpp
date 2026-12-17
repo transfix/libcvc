@@ -9361,6 +9361,77 @@ TEST(AriadneFunctions, ImportMergesAndOwnWins) {
   EXPECT_FALSE(has_warning(r, "'one'"));
 }
 
+// §13 a test-only library (meta: test_only) is imported only while the app runs tests
+// (set_test_run, as ari test's DocumentTest does): elsewhere the import is skipped with a warning,
+// its units and functions with it, so a stub never replaces a host's verb in a running app.
+// Loaded as the document itself, it loads either way.
+TEST(AriadneFunctions, ATestOnlyLibraryIsImportedOnlyIntoATestRun) {
+  SKIP_WITHOUT_YAML();
+  const std::string lib =
+      write_temp_ari("fn_test_only_lib.ari", "meta: { min_libcvc: \"0.0.0\", test_only: true }\n"
+                                             "functions: |\n  (defun http-get (url) \"stubbed\")\n"
+                                             "units:\n  stub_panel: { text: stub }\n");
+  const std::string doc = write_temp_ari("fn_test_only_user.ari",
+                                         "meta: { min_libcvc: \"0.0.0\" }\n"
+                                         "import: [fn_test_only_lib.ari, fn_test_only_other.ari]\n"
+                                         "root: [ { text: hi } ]\n");
+  write_temp_ari("fn_test_only_other.ari", "functions: |\n  (defun two () 2)\n");
+  cvc::app app;
+  EXPECT_FALSE(test_run(app)) << "off by default";
+  LoadResult r = load_file(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(names_of(r.functions), (std::vector<std::string>{"two"})) << "the other import's";
+  EXPECT_TRUE(has_warning(r, "import 'fn_test_only_lib.ari' is a test-only library (meta: "
+                             "test_only), which only a test run (ari test, arigl test) imports"));
+  const LoadResult alone = load_file(app, lib);
+  ASSERT_TRUE(alone.ok) << alone.error;
+  EXPECT_EQ(names_of(alone.functions), (std::vector<std::string>{"http-get"}));
+
+  set_test_run(app, true);
+  EXPECT_TRUE(test_run(app));
+  r = load_file(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_EQ(names_of(r.functions), (std::vector<std::string>{"http-get", "two"}));
+  EXPECT_FALSE(has_warning(r, "test-only"));
+  cvc::app other;
+  EXPECT_FALSE(test_run(other)) << "an app's own";
+}
+
+// The shipped stubs (src/cvc/ariadne/testing): cvc://testing/stubs.ari and room.ari import clean
+// into a test run, room.ari bringing stubs.ari, and neither imports into anything else.
+TEST(AriadneFunctions, TheShippedStubsImportIntoATestRunOnly) {
+  SKIP_WITHOUT_YAML();
+  cvc::app app;
+  if (!register_source_components(app))
+    GTEST_SKIP() << "component sources not found";
+  const std::string doc = "meta: { min_libcvc: \"0.0.0\" }\n"
+                          "import: [cvc://testing/room.ari]\n"
+                          "root: [ { text: hi } ]\n";
+  LoadResult r = load_string(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  EXPECT_TRUE(r.functions.empty());
+  EXPECT_TRUE(has_warning(r, "is a test-only library"));
+  // Loaded as the document itself, room.ari imports stubs.ari: a test-only library may import
+  // another.
+  const UriResult room = resolve(app, "cvc://testing/room.ari");
+  ASSERT_TRUE(room.ok) << room.error;
+  const LoadResult direct = load_file(app, room.canonical);
+  ASSERT_TRUE(direct.ok) << direct.error;
+  EXPECT_FALSE(has_warning(direct, "test-only"));
+  const std::vector<std::string> own = names_of(direct.functions);
+  EXPECT_NE(std::find(own.begin(), own.end(), "stub-call-or"), own.end());
+  set_test_run(app, true);
+  r = load_string(app, doc);
+  ASSERT_TRUE(r.ok) << r.error;
+  for (const std::string &w : r.warnings)
+    ADD_FAILURE() << w;
+  const std::vector<std::string> names = names_of(r.functions);
+  for (const char *f : {"stub-call", "stub-call-or", "stub-reply", "stub-replies", "stub-raise",
+                        "stub-count", "stub-calls", "stub-last", "stub-reset", "room-fake-message",
+                        "room-fake-join", "chat-rev", "chat-post", "room-roster"})
+    EXPECT_NE(std::find(names.begin(), names.end(), f), names.end()) << f;
+}
+
 TEST(AriadneFunctions, AMountGetsOnlyWhatItIsGranted) {
   SKIP_WITHOUT_YAML();
   write_temp_ari("fn_mod.ari", "functions: |\n  (defun own () 0)\n"

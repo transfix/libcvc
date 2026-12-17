@@ -47,6 +47,9 @@ doxygen_warnings.txt
 
 # Testing artifacts
 Testing/
+# ... but not the Ariadne test libraries (cvc://testing/), which a case-insensitive file system
+# matches against CTest's Testing/
+!src/cvc/ariadne/testing/
 CTestTestfile.cmake
 
 # Configuration files (keep templates)

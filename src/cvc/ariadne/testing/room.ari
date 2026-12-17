@@ -1,0 +1,151 @@
+# room.ari — a fake room for a document's tests: the chat and roster verbs a conference document
+# calls (docs/ARIADNE.md §5.16), answered from a room the test builds, with no relay. Built on
+# stubs.ari, and like it test-only (meta: test_only; docs/ARIADNE.md §13, "Stubbing host verbs").
+#
+#   import: [cvc://components/chat.ari, cvc://testing/room.ari]
+#   tests:
+#     shows_a_message: |
+#       (room-fake-message "" "alice" "hello")
+#       (chat-ui-step "chat" "tok")
+#       (assert (= (state-get "chat.view.text") "[12:00] alice: hello"))
+#
+# Building the room, from init: or a test. CH is a channel: "" the room, or a peer's pid.
+#   (room-fake-message CH NAME TEXT)   NAME's message on CH; returns its seq, the channel's head
+#   (room-fake-held-from CH SEQ)       the client holds CH's messages from SEQ on; the older ones
+#                                      are the relay's, which chat-more asks for: the page it asked
+#                                      for arrives with (room-fake-held-from CH 0)
+#   (room-fake-dm PEER NAME)           a direct-message conversation with PEER, named NAME
+#   (room-fake-join ENTRY)             a participant: a dict with pid and name, and any field the
+#                                      document reads (video, ping...); bridged "0" if not given
+#   (room-fake-leave PID)
+#   (room-fake-bridge ENTRY)           a bridged user (another chat system's): a dict with pid, name
+#                                      and via; bridged "1". It moves room-bridged-rev.
+#   (room-fake-unbridge PID)           ... gone; it moves room-bridged-rev too
+# A participant or bridged user joined again with the same pid replaces the earlier entry.
+#
+# The verbs answer as the relay's do (§5.16), and each is a stub (stubs.ari): every call is
+# recorded ((stub-count "chat-post"), (stub-last "chat-post")), and what the room says is the
+# stub's default, which (stub-reply VERB VALUE), (stub-raise ...) and (stub-replies ...) replace:
+# (stub-reply "room-bridged-rev" 7) holds the rev while the room changes.
+#   (chat-rev ROOM)                    moves with every message, held-from and conversation
+#   (chat-info ROOM [CH])              the run of CH held: rev count oldest newest head first more
+#                                      loading error (available #t, first 0, loading #f, error "")
+#   (chat-messages ROOM [CH [AFTER]])  the run held, or the messages after seq AFTER, oldest first:
+#                                      seq name text, clock "12:00", mine #f, via ""
+#   (chat-post ROOM TEXT [TO])         {ok #t}: recorded, not added to the room
+#   (chat-more ROOM [CH])              {ok #t loading #f more #f}: recorded; no page arrives until
+#                                      the test says so
+#   (chat-conversations ROOM)          room-fake-dm's conversations: peer name head, present #t
+#   (room-roster ROOM [KIND [LIMIT]])  "participants" (the default), "bridged" (at most LIMIT of
+#                                      them) or "all" (the participants, then the bridged)
+#   (room-bridged-count ROOM)          how many bridged users
+#   (room-bridged-rev ROOM)            moves whenever one comes or goes
+# ROOM is not read: there is one room. Its state is under stubs.fake_room, so (stub-reset) empties
+# it too.
+
+meta: { name: fake room, min_libcvc: 4.0.19, test_only: true }
+
+import: stubs.ari
+
+functions: |
+  ; The room's state key K; channel CH's key K.
+  (defun room-fake-key (k) (str-concat "stubs.fake_room." k))
+  (defun room-fake-at (ch k) (room-fake-key (str-concat (if (= ch "") "_room" ch) "." k)))
+  ; CH's head (the next seq) and the oldest seq the client holds.
+  (defun room-fake-head (ch) (stub-int (room-fake-at ch "n")))
+  (defun room-fake-from (ch) (stub-int (room-fake-at ch "from")))
+  ; A push: chat-rev moves.
+  (defun room-fake-moved () (state-incr (room-fake-key "rev")))
+  ; Argument I of the list A, DEFAULT when A is shorter.
+  (defun room-fake-arg (a i default) (if (> (length a) i) (nth a i) default))
+  ; The list of entries at key K, and K's list made XS.
+  (defun room-fake-list (k)
+    (let ((v (state-get (room-fake-key k)))) (if (or (is-null v) (= v "")) (list) (json-parse v))))
+  (defun room-fake-put (k xs) (state-set (room-fake-key k) (json-encode xs)) xs)
+  ; K's list with E in place of the entry whose pid is E's, or E at the end.
+  (defun room-fake-upsert (k e)
+    (set found #f)
+    (set out (list))
+    (for x (room-fake-list k)
+      (if (= (get-attr x "pid") (get-attr e "pid"))
+        (begin (append out e) (set found #t))
+        (append out x)))
+    (if found #f (append out e))
+    (room-fake-put k out))
+  (defun room-fake-remove (k pid)
+    (room-fake-put k (collections.filter (room-fake-list k) (lambda (x) (!= (get-attr x "pid") pid)))))
+  ; Field F of the dict D, DEFAULT when D has none.
+  (defun room-fake-field (d f default) (try (get-attr d f) (catch (Exception e) default)))
+  ; The first N of XS.
+  (defun room-fake-take (xs n)
+    (set out (list))
+    (for x xs (if (< (length out) n) (append out x) #f))
+    out)
+
+  (defun room-fake-message (ch name text)
+    (set seq (room-fake-head ch))
+    (state-set (room-fake-at ch (str-concat (str seq) ".name")) name)
+    (state-set (room-fake-at ch (str-concat (str seq) ".text")) text)
+    (state-set (room-fake-at ch "n") (str (+ seq 1)))
+    (room-fake-moved)
+    seq)
+  (defun room-fake-held-from (ch seq)
+    (state-set (room-fake-at ch "from") (str seq))
+    (room-fake-moved)
+    seq)
+  (defun room-fake-dm (peer name)
+    (set out (collections.filter (room-fake-list "dms") (lambda (d) (!= (get-attr d "peer") peer))))
+    (append out (dict "peer" peer "name" name))
+    (room-fake-put "dms" out)
+    (room-fake-moved)
+    peer)
+  (defun room-fake-join (entry)
+    (if (is-null (room-fake-field entry "bridged" nil)) (set-attr entry "bridged" "0") #f)
+    (room-fake-upsert "people" entry)
+    (get-attr entry "pid"))
+  (defun room-fake-leave (pid) (room-fake-remove "people" pid) pid)
+  (defun room-fake-bridge (entry)
+    (set-attr entry "bridged" "1")
+    (room-fake-upsert "bridged" entry)
+    (state-incr (room-fake-key "brev"))
+    (get-attr entry "pid"))
+  (defun room-fake-unbridge (pid)
+    (room-fake-remove "bridged" pid)
+    (state-incr (room-fake-key "brev"))
+    pid)
+
+  (defun chat-rev (&rest a) (stub-call-or "chat-rev" a (stub-int (room-fake-key "rev"))))
+  (defun chat-info (&rest a)
+    (set ch (room-fake-arg a 1 ""))
+    (set n (room-fake-head ch))
+    (set from (room-fake-from ch))
+    (stub-call-or "chat-info" a
+      (dict "available" #t "rev" (+ (* 100000 from) n) "count" (- n from) "oldest" from
+            "newest" (- n 1) "head" n "first" 0 "more" (> from 0) "loading" #f "error" "")))
+  (defun chat-messages (&rest a)
+    (set ch (room-fake-arg a 1 ""))
+    (set out (list))
+    (for s (range (if (< (length a) 3) (room-fake-from ch) (+ 1 (int (nth a 2)))) (room-fake-head ch))
+      (append out (dict "seq" s "clock" "12:00" "mine" #f "via" ""
+                        "name" (state-get (room-fake-at ch (str-concat (str s) ".name")))
+                        "text" (state-get (room-fake-at ch (str-concat (str s) ".text"))))))
+    (stub-call-or "chat-messages" a out))
+  (defun chat-post (&rest a) (stub-call-or "chat-post" a (dict "ok" #t)))
+  (defun chat-more (&rest a) (stub-call-or "chat-more" a (dict "ok" #t "loading" #f "more" #f)))
+  (defun chat-conversations (&rest a)
+    (stub-call-or "chat-conversations" a
+      (collections.map (room-fake-list "dms")
+        (lambda (d) (dict "peer" (get-attr d "peer") "name" (get-attr d "name")
+                          "head" (room-fake-head (get-attr d "peer")) "present" #t)))))
+  (defun room-roster (&rest a)
+    (set kind (room-fake-arg a 1 "participants"))
+    (set bridged (room-fake-list "bridged"))
+    (if (> (length a) 2) (set bridged (room-fake-take bridged (int (nth a 2)))) #f)
+    (set out (list))
+    (if (= kind "bridged") #f (for p (room-fake-list "people") (append out p)))
+    (if (or (= kind "bridged") (= kind "all")) (for p bridged (append out p)) #f)
+    (stub-call-or "room-roster" a out))
+  (defun room-bridged-count (&rest a)
+    (stub-call-or "room-bridged-count" a (length (room-fake-list "bridged"))))
+  (defun room-bridged-rev (&rest a)
+    (stub-call-or "room-bridged-rev" a (stub-int (room-fake-key "brev"))))

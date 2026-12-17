@@ -1131,7 +1131,7 @@ fragment pulled in by `load:` carries its own `meta` and is gated independently
 new for this build warns and is an empty group, and a `mounts:` entry is refused when it opens.
 `schema` is the `.ari` schema version the document is written to (default 1,
 `kAriSchemaVersion`); one this build does not have is refused at the same point, the same way
-(§14.1).
+(§14.1). `test_only: true` marks a library only a test run imports (§6.2, §13).
 
 ```yaml
 meta:
@@ -5530,8 +5530,9 @@ on_tick: |
     (chat-ui-step "chat" (state-get "room.token")))
 ```
 
-`src/ari/tests/chat_component.ari` tests the components' logic under `ari test`. It stands in for
-the room verbs with functions. `src/arigl/tests/chat_driver.ari` and `chat_two_clients.sh` run
+`src/ari/tests/chat_component.ari` tests the components' logic under `ari test`. The room verbs are
+played by the fake room, `cvc://testing/room.ari` (§13, "Stubbing host verbs"), which a document's
+own tests can import too. `src/arigl/tests/chat_driver.ari` and `chat_two_clients.sh` run
 scripted arigl clients through a local arisrv: one posts, a late joiner pages back through
 everything, the two exchange direct messages, and a third checks it was pushed none of them.
 
@@ -7941,7 +7942,10 @@ list) through the shared resolver relative to the document's `base_dir`, merges 
 and cycle-guards on the resolved `canonical` identity (in `process_imports`,
 [`loader.cpp`](../src/cvc/ariadne/loader.cpp)), capped at `kMaxImportDepth = 32` /
 `kMaxImports = 4096` (`loader.cpp`'s constants). Local units
-override imported ones. This is how a document composes a library of shipped panels.
+override imported ones. This is how a document composes a library of shipped panels. A library
+whose `meta:` says `test_only: true`, such as `cvc://testing/stubs.ari`, is imported only by a test
+run (`ari test`, `arigl test`) and skipped with a warning anywhere else (§13, "Stubbing host
+verbs").
 
 An entry may be `{uri: URI, optional: true}`: a library the host may not have (a component
 newer than it), whose absence is no warning, so `ari test` does not fail on it. A document's
@@ -12459,6 +12463,80 @@ TAP version 13 instead: the plan, `ok N - doc # detail` or `not ok N - doc # det
 failure as a `# ` line, with no summary. A document's own `(print ...)` output goes to stdout
 between the lines. `ari test` exits 0 when every document passed, 1 when any failed, and 2 on a
 usage error.
+
+**Stubbing host verbs: `cvc://testing/stubs.ari`.** A document's code calls host verbs that a test
+cannot use as they are: `ari` has no relay for the room and chat verbs, and a test of what a
+document does with a reply must choose the reply. A test plays such a verb with a function of its
+name (§6.6), and the stub library, which it imports, does the rest: the function's body is
+`(stub-call VERB ARGS)`, which records the call and answers what the test said.
+
+```yaml
+meta: { min_libcvc: 4.0.19 }
+import: cvc://testing/stubs.ari
+functions: |
+  (defun http-get (&rest a) (stub-call "http-get" a))   ; (&rest a): all the arguments, a list
+  (defun check-version ()
+    (state-set "latest" (get-attr (http-get "https://example.org/version") "body")))
+tests:
+  reads_the_version: |
+    (stub-reply "http-get" (dict "status" 200 "body" "4.0.19"))
+    (check-version)
+    (assert (= (state-get "latest") "4.0.19"))
+    (assert (= (stub-count "http-get") 1))
+    (assert (= (stub-last "http-get") (list "https://example.org/version")))
+  offline: |
+    (stub-raise "http-get" "network is off")
+    (assert (= (try (check-version) (catch (RuntimeError e) (get-attr e "message")))
+               "network is off"))
+```
+
+A function the document defines replaces a host verb of the same name in its programs, so the stub
+plays the verb for every program of the document: its actions, its residents and its imported
+components' functions, as well as its tests. What a stub answers, at each call, is the first of:
+
+| set by | answer |
+|---|---|
+| `(stub-replies VERB LIST)` | `LIST`'s values, one per call, for the calls made after it is set |
+| `(stub-raise VERB MESSAGE)` | a `RuntimeError` with `MESSAGE` |
+| `(stub-reply VERB VALUE)` | `VALUE`, every call |
+| `(stub-call-or VERB ARGS DEFAULT)` in place of `stub-call` | `DEFAULT`: a fake that answers from a model of its own |
+
+and with none of them, `stub-call` raises a `RuntimeError` that says no reply is set.
+`stub-reply` and `stub-raise` replace each other. A reply goes through `json-encode` (§10.4): it is
+nil, a bool, a number, a string, a list or a dict, never bytes or a function. The calls are
+recorded whatever the stub answers: `(stub-count VERB)` is how many there were, `(stub-calls VERB)`
+their argument lists, oldest first (the last 100), and `(stub-last VERB)` the last one's, or nil.
+An argument JSON cannot hold is recorded as its printed form. `(stub-reset VERB...)` forgets what
+the verbs answer and were asked, and with no verb, every stub.
+
+A document's programs are processes that share no values, so the stubs keep what they are told and
+asked in the state tree, under `stubs.<verb>` below the program's prefix: a test, the document's
+actions and its residents share it, and a call takes its number with `state-incr`, so two programs
+that call at once each record their own. A call runs some dozens of the library's forms in the
+calling program, which count toward its step cap (an action's is 5000, §2.2), and `stub-calls`
+some per call it returns. The read lane (`bind:`, `visible_when:`) has no functions, so a stub
+cannot play a verb a reactive expression calls.
+
+**Only a test run imports it.** `stubs.ari` is a test-only library: its `meta:` says
+`test_only: true`. `ari test` and `arigl test` import such a library; any other run (`ari run`,
+`snapshot`, `check`, an app that loads the document) skips the import with a warning, its functions
+and units with it, so a stub never plays a verb in an application. A repository's own fake can say
+`test_only: true` too, and a test-only library may import another (`room.ari` imports
+`stubs.ari`). A C++ test that loads a document to run its tests turns the same switch on
+with `set_test_run(app, true)` ([`loader.h`](../inc/cvc/ariadne/loader.h)).
+
+**The fake room: `cvc://testing/room.ari`.** The chat and roster verbs of §5.16 as stubs over a
+room the test builds, with no relay. `(room-fake-message CH NAME TEXT)` posts NAME's message on a
+channel (`""` the room, or a peer's pid), `(room-fake-held-from CH SEQ)` makes the client hold a
+channel's messages from SEQ on (and with 0, the older page `chat-more` asked for arrives),
+`(room-fake-dm PEER NAME)` makes a conversation, and `(room-fake-join ENTRY)`, `room-fake-leave`,
+`(room-fake-bridge ENTRY)` and `room-fake-unbridge` fill the roster. The verbs answer from that
+room, and each is a stub: its calls are recorded (`(stub-last "chat-post")` is what the document
+posted), and `stub-reply` and the others replace the room's answer, as
+`(stub-reply "room-bridged-rev" 7)` holds the bridged users' rev while the room changes.
+[`src/ari/tests/chat_component.ari`](../src/ari/tests/chat_component.ari) tests the chat and users
+components on it, and [`src/ari/tests/stubs_library.ari`](../src/ari/tests/stubs_library.ari) tests
+the library. Both libraries are installed beside the components (`share/libcvc/ariadne/testing`).
 
 **`arigl test [flags] doc.ari...`.** The same run on the GL runtime, for a document whose tests
 need its scene: a `volume_grid`'s segmentation, a `mesh_lab` or `fe_lab` request, a `contour_lab`
