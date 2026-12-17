@@ -1345,8 +1345,11 @@ mounts or loads in turn):
   sandboxed document gets no verb that document lacks (it writes its own `mounts:` entries). A
   call the static scan sees to a denied verb is not refused at mount: it raises when it runs.
 - **Processes.** `(ps)` and `(inspect)` are confined to the processes under its scope (every mount
-  shares the Runtime's owner, so the owner rule alone did not); `(kill)`, `(pause)` and `(resume)`
-  of another's raise; at most `kSandboxMaxProcesses` (64) live at once.
+  shares the Runtime's owner, so the owner rule alone did not); `(kill)`, `(pause)`, `(resume)`,
+  `(set-priority pid p)` and `(get-priority pid)` of another's raise (the priority verbs since
+  threaded execution's S2c, which made them reach other groups), and of a pid its scheduler does
+  not have give `#f` or nil, or raise for one the host's `foreign_pid` names another's (SH17's
+  `ari-sandbox`); at most `kSandboxMaxProcesses` (64) live at once.
 - **The global `#` channels** (SH11's open item): `channel_policy::sandbox` in state_exec refuses a
   `/`-global and every `#` channel but its own tick and its own async replies, from `msg-send`,
   `msg-recv`, `msg-pending`, `(await)` and `(await-all)`, a forged channel future included; and a
