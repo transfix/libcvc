@@ -84,6 +84,10 @@ public:
   // default, as CoPH-Stagewise routes.
   void set_route_snap_fallback(bool on) { s_.route_snap_fallback = on; }
 
+  // The step guard's braking-path wall check (coph_route_context::guard_brake_path), likewise in
+  // the live context and every entry context, as demo 2c's learners set it. Off by default.
+  void set_guard_brake_path(bool on) { s_.guard_brake_path = on; }
+
   // CrossingLearner.observe: the observation (its readings carry the world's uids, which the
   // agent prefixes with '<id>:'), the shapes the sensor sees, and the transition that led here.
   void observe(const coph_observation &observation, const std::vector<coph_shape> &obstacles,

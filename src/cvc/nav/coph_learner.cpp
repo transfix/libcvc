@@ -386,9 +386,11 @@ projection<T> project(const coph_vec2_of<T> &raw, const coph_state_of<T> &x,
 bool maze(const coph_atlas &atlas) { return atlas.network && !atlas.network->nodes.empty(); }
 
 // guarded_control's guard: the step under u, at each damping, stays in the corridor (on a network,
-// with room to stop), clear of every shape in the geometry store, and under 1 m/s.
+// with room to stop), clear of every shape in the geometry store, and under 1 m/s. With brake_path
+// (coph_route_context::guard_brake_path), a wall need only clear the straight braking path, not a
+// stopping distance all round the step's end.
 bool guard(const coph_state &x, const coph_vec2 &u, double damping, const coph_atlas &atlas,
-           int &guard_steps) {
+           int &guard_steps, bool brake_path = false) {
   const coph_config &cfg = *atlas.cfg;
   bool valid = true;
   for (double d : sorted_dampings(cfg, damping)) {
@@ -407,7 +409,13 @@ bool guard(const coph_state &x, const coph_vec2 &u, double damping, const coph_a
     for (const coph_shape &o : atlas.geometry) {
       if (o.slab) {
         valid = slab_sweep(a, b, o) >= clear - 1e-9 && valid;
-        valid = coph_slab_distance(b, o) >= (clear + stopping) - 1e-9 && valid;
+        if (brake_path) {
+          const coph_vec2 end{b[0] + vel[0] / (speed + 1e-20) * stopping,
+                              b[1] + vel[1] / (speed + 1e-20) * stopping};
+          valid = slab_sweep(b, end, o) >= clear - 1e-9 && valid;
+        } else {
+          valid = coph_slab_distance(b, o) >= (clear + stopping) - 1e-9 && valid;
+        }
         continue;
       }
       valid = disk_sweep(a, b, o) >= (o.r + kAgentRadius + cfg.safety_margin) - 1e-9 && valid;
@@ -451,12 +459,14 @@ template <class T> T stage_risk(const coph_atlas &atlas, const coph_vec2_of<T> &
 
 // A context as an entry's: the update freezes the navigation context's reported geometry and
 // terrain anchors into every stage's entry context (MazeLearner.update, TerrainLearner.update).
-// The router's snap fallback, set at construction, is in every entry context too.
+// The router's snap fallback and the guard's braking-path wall check, set at construction, are in
+// every entry context too.
 coph_route_context entry_context(const coph_learner_state &s) {
   coph_route_context ctx;
   ctx.reported_geometry = s.reported_geometry;
   ctx.terrain_anchors = s.terrain_anchors;
   ctx.route_snap_fallback = s.route_snap_fallback;
+  ctx.guard_brake_path = s.guard_brake_path;
   return ctx;
 }
 
@@ -1326,8 +1336,8 @@ coph_control_of<T> coph_control(const coph_atlas &atlas, const coph_state_of<T> 
     candidate = project<T>(cmd.proposed, x, atlas.geometry, damping, cfg, on_network);
   out.meta.projection_candidates = candidate.count;
   const coph_state xv = values<T>(x);
-  if (candidate.point &&
-      guard(xv, values<T>(*candidate.point), damping, atlas, out.meta.guard_steps)) {
+  if (candidate.point && guard(xv, values<T>(*candidate.point), damping, atlas,
+                               out.meta.guard_steps, ctx.guard_brake_path)) {
     out.applied = *candidate.point;
     const coph_vec2 a = values<T>(out.applied), b = values<T>(nominal);
     out.meta.reason = norm2(a[0] - b[0], a[1] - b[1]) > 1e-9 ? "projected" : "nominal";
@@ -1339,7 +1349,8 @@ coph_control_of<T> coph_control(const coph_atlas &atlas, const coph_state_of<T> 
       scale = T(1.0);
     out.applied = {-cfg.force_limit * x[2] / floor * scale,
                    -cfg.force_limit * x[3] / floor * scale};
-    const bool ok = guard(xv, values<T>(out.applied), damping, atlas, out.meta.guard_steps);
+    const bool ok = guard(xv, values<T>(out.applied), damping, atlas, out.meta.guard_steps,
+                          ctx.guard_brake_path);
     out.meta.reason = atlas.overflow ? "geometry_overflow" : "brake";
     out.meta.infeasible = !ok;
   }

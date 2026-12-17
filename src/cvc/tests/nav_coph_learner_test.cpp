@@ -23,6 +23,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cvc/nav/coph_learner.h>
+#include <cvc/nav/coph_model.h>
+#include <cvc/nav/detail/coph_math.h>
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <string>
@@ -689,6 +691,44 @@ TEST(CophMazeRoute, BesideAWallsEndTheSnapFallbackFindsAWayOn) {
     EXPECT_EQ(*ctx.target, s.way_on) << s.name;
     EXPECT_GT(std::hypot(r.target[0] - s.q[0], r.target[1] - s.q[1]), 0.3) << s.name;
   }
+}
+
+// Stalls of GRL-SNAM's topology ladder after the snap fallback (CVC-Lab/GRL-SNAM#250): a robot,
+// pushed by the other to a wall's 0.17 m clearance, braked at every step until the horizon (on the
+// aisles, seed 81006, 0.1702 m from the wall between aisles 1 and 2). As CoPH-Stagewise guards, the
+// step's end must clear a wall by the clearance plus the stopping distance all round, so from the
+// clearance no step along the wall passes. With guard_brake_path set the wall need only clear the
+// straight braking path, as GRL-SNAM's moving discs do (its local change 12): the agent goes on
+// along the wall, and its step keeps the clearance.
+TEST(CophControl, AtAWallsClearanceTheBrakePathGuardLetsTheAgentSlideAlong) {
+  const coph_network aisles =
+      demo_2c_floor([](int a, int b) { return b == a + 1 || a % 8 <= 1; }); // six dead ends
+  std::vector<coph_shape> walls;
+  for (double y : {0.5, 1.5, 2.5, 3.5, 4.5})
+    walls.push_back(coph_shape::segment(4.5, y, 0.05, 3.0, 0.0));
+  const coph_config cfg = coph_profile();
+  coph_atlas atlas;
+  atlas.cfg = &cfg;
+  atlas.network = &aisles;
+  atlas.geometry = walls;
+  atlas.goal = {7.0, 1.0}; // down aisle 1
+  coph_frozen_stage stage;
+  stage.center = {2.3, 1.3};
+  stage.support = {{2.3, 1.3}};
+  atlas.stages.push_back(stage);
+  const coph_state x{2.2971914459762854, 1.279828057331391, 0.3, 0.0}; // 0.1702 m from y = 1.45
+  ASSERT_NEAR(detail::coph_slab_distance({x[0], x[1]}, walls[1]), 0.1702, 1e-4);
+  const coph_vec2 policy{1.0, 2.0};
+  coph_route_context vendored, ctx;
+  ctx.guard_brake_path = true;
+  const coph_control_of<double> held = coph_control<double>(atlas, x, 0, policy, 0.85, vendored, 0);
+  const coph_control_of<double> on = coph_control<double>(atlas, x, 0, policy, 0.85, ctx, 0);
+  EXPECT_EQ(held.meta.reason, "brake");
+  EXPECT_NE(on.meta.reason, "brake");
+  const coph_state y = coph_flow<double>(x, on.applied, 0.85, cfg.dt);
+  EXPECT_GT(y[0] - x[0], 0.01); // on along the wall
+  for (const coph_shape &w : walls)
+    EXPECT_GE(detail::coph_slab_distance({y[0], y[1]}, w), 0.17 - 1e-9);
 }
 
 TEST(CophMazeRoute, TheSnapFallbackLeavesAClearSnapAlone) {
