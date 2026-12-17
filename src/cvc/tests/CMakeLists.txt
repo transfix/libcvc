@@ -62,6 +62,8 @@ add_executable(ariadne_room_streams_test ariadne_room_streams_test.cpp)
 # Their end-to-end encryption (cvc/state/relay_stream_e2ee.h, X9); also built as plain wasm for node
 # (../CMakeLists.txt, CVC_BUILD_WASM_GUEST_TESTS).
 add_executable(relay_stream_e2ee_test relay_stream_e2ee_test.cpp)
+add_executable(call_frame_test call_frame_test.cpp)
+add_executable(call_e2ee_test call_e2ee_test.cpp)
 # The relay's stream table and its host's hooks (cvc/state/relay_streams.h, X8c).
 add_executable(relay_streams_test relay_streams_test.cpp)
 add_executable(net_oidc_test net_oidc_test.cpp)
@@ -589,6 +591,8 @@ set(TEST_TARGETS
   ariadne_e2ee_test
   ariadne_room_streams_test
   relay_stream_e2ee_test
+  call_frame_test
+  call_e2ee_test
   relay_streams_test
   net_oidc_test
   call_token_test
@@ -1385,6 +1389,18 @@ target_link_libraries(ariadne_room_streams_test
 )
 
 target_link_libraries(relay_stream_e2ee_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(call_frame_test
+  PRIVATE
+    cvc
+    GTest::gtest
+    GTest::gtest_main
+)
+target_link_libraries(call_e2ee_test
   PRIVATE
     cvc
     GTest::gtest
@@ -3806,6 +3822,18 @@ if(CVC_HAVE_SODIUM AND TARGET OpenSSL::Crypto)
 else()
   cvc_discover_tests(ariadne_room_streams_test)
   cvc_discover_tests(relay_stream_e2ee_test)
+endif()
+# A call's frames need libsodium alone: a build with it must run them (call_frame.h).
+if(CVC_HAVE_SODIUM)
+  cvc_discover_tests(call_frame_test PROPERTIES ENVIRONMENT "CVC_REQUIRE_E2EE=1")
+else()
+  cvc_discover_tests(call_frame_test)
+endif()
+# A call's session needs device keys (OpenSSL) as well.
+if(CVC_HAVE_SODIUM AND TARGET OpenSSL::Crypto)
+  cvc_discover_tests(call_e2ee_test PROPERTIES ENVIRONMENT "CVC_REQUIRE_E2EE=1")
+else()
+  cvc_discover_tests(call_e2ee_test)
 endif()
 cvc_discover_tests(relay_streams_test)
 cvc_discover_tests(net_oidc_test)

@@ -229,6 +229,7 @@ cvc::media_frame decode_media(const pb::MediaFrame &in) {
   m.pts_seconds = in.pts_seconds();
   m.sample_rate = in.sample_rate();
   m.channels = in.channels();
+  m.layer = in.layer();
   const std::string &p = in.payload();
   m.payload.assign(p.begin(), p.end());
   return m;
@@ -1449,6 +1450,7 @@ std::size_t state_transport_grpc::write_media(const media_frame &m, const void *
     mf->set_pts_seconds(src.pts_seconds);
     mf->set_sample_rate(src.sample_rate);
     mf->set_channels(src.channels);
+    mf->set_layer(src.layer);
     mf->set_payload(src.payload.data(), static_cast<int>(src.payload.size()));
   };
   pb::Frame frame;

@@ -24,6 +24,7 @@
 #include <cvc/net/credentials.h>   // CredentialStore, CredentialRenewer
 #include <cvc/net/net_policy.h>    // parse_origin
 #include <cvc/state/state.h>
+#include <cvc/state/state_call_gate.h> // kCallBearerPrefix: a call's token
 #include <cvc/state/state_cluster_shard.h>
 #include <cvc/state/state_device_key.h> // load_device_seed, state_device_signer
 #include <cvc/state/state_identity.h>   // default_device_id, scoped_device_id, valid_bearer_token
@@ -305,6 +306,14 @@ struct relay_session::link {
   }
 };
 
+// Why a call's token is refused on a link that is not a call's (relay_session::impl::token).
+constexpr const char *kCallTokenElsewhere =
+    "a call's token opens only a call's link (relay-open with call:, call_keys and call_issuer), "
+    "whose media is end-to-end encrypted";
+// Why a token that is not one bearer token is refused (relay_session::impl::prepare and token).
+constexpr const char *kNotOneToken =
+    "the token is not one token (1 to 4096 characters from [A-Za-z0-9._~-])";
+
 struct relay_session::impl {
   explicit impl(cvc::app &a)
       : app(a), source([&a](const std::string &name, const std::string &origin,
@@ -349,7 +358,11 @@ struct relay_session::impl {
   struct media_holder {
     std::mutex mu;
     std::shared_ptr<room_media_client> client;
+    bool sealed = false;             // a call's link: its media only through e2ee
+    std::shared_ptr<call_e2ee> e2ee; // once joined (a call's link)
   };
+  std::optional<call_e2ee::options> e2ee_opts; // set_call_e2ee
+  bool e2ee_failed = false;                    // it could not be made: said once
   std::shared_ptr<media_holder> media_box = std::make_shared<media_holder>();
   const link *media_on = nullptr; // the link its sends go through (the frame's)
 
@@ -396,6 +409,13 @@ struct relay_session::impl {
 
   // URL checks and the shard; "" or what is wrong with `j`.
   std::string prepare(const relay_join &j) {
+    // Whatever gave it (relay-open's token, a room token's variable), one token: the transports
+    // offer it as it is, and one with a comma would be offered as two.
+    if (!j.token.empty() && !cvc::valid_bearer_token(j.token))
+      return std::string("relay: ") + kNotOneToken;
+    if (!e2ee_opts &&
+        j.token.compare(0, std::strlen(cvc::kCallBearerPrefix), cvc::kCallBearerPrefix) == 0)
+      return std::string("relay: ") + kCallTokenElsewhere;
     join = j;
     const std::string &url = j.url;
     grpc = starts_with(url, "grpc://");
@@ -455,9 +475,23 @@ struct relay_session::impl {
 
   // The token for the next dial: the join's own, or its credential's; "" and `w` when none.
   std::string token(std::string &w) {
-    if (join.credential.empty())
-      return join.token;
-    return source ? source(join.credential, origin, rejected, w) : std::string();
+    const std::string t =
+        join.credential.empty()
+            ? join.token
+            : (source ? source(join.credential, origin, rejected, w) : std::string());
+    if (!t.empty() && !cvc::valid_bearer_token(t)) {
+      w = kNotOneToken;
+      return std::string();
+    }
+    // A call's token only on a call's link, whose media is end-to-end encrypted
+    // (set_call_e2ee): given any other way (a credential, a relay: block's token) it would admit a
+    // link whose media goes in the clear.
+    if (!e2ee_opts &&
+        t.compare(0, std::strlen(cvc::kCallBearerPrefix), cvc::kCallBearerPrefix) == 0) {
+      w = kCallTokenElsewhere;
+      return std::string();
+    }
+    return t;
   }
 
   // Wording for a failed dial, after "relay: <url> ".
@@ -491,13 +525,56 @@ struct relay_session::impl {
   std::function<void(const cvc::media_frame &)> media_sink() const {
     return [box = media_box](const cvc::media_frame &m) {
       std::shared_ptr<room_media_client> c;
+      std::shared_ptr<call_e2ee> e;
+      bool sealed = false;
       {
         std::lock_guard<std::mutex> lk(box->mu);
         c = box->client;
+        e = box->e2ee;
+        sealed = box->sealed;
       }
-      if (c)
+      if (!c)
+        return;
+      if (!sealed) {
         c->on_frame(m);
+        return;
+      }
+      cvc::media_frame plain = m; // a call's frame: opened, or dropped
+      if (e && e->open(plain))
+        c->on_frame(plain);
     };
+  }
+
+  // A call's link, joined: its e2ee made once (or why not, said once), then stepped each frame.
+  void step_e2ee() {
+    if (!e2ee_opts || e2ee_failed)
+      return;
+    std::shared_ptr<call_e2ee> e;
+    {
+      std::lock_guard<std::mutex> lk(media_box->mu);
+      e = media_box->e2ee;
+    }
+    if (!e) {
+      call_e2ee::options o = *e2ee_opts;
+      o.pid = pid;
+      o.signer = device_key;
+      std::string why;
+      std::unique_ptr<call_e2ee> made = call_e2ee::make(app, std::move(o), why);
+      if (!made) {
+        e2ee_failed = true;
+        std::fprintf(stderr, "relay: %s: no end-to-end encryption, so no media: %s\n",
+                     join.url.c_str(), why.c_str());
+        cvc::state &n = app.root()(e2ee_opts->base + cvc::state::SEPARATOR + "call" +
+                                   cvc::state::SEPARATOR + "e2ee");
+        n.value("refused: " + why);
+        return;
+      }
+      e = std::move(made);
+      std::lock_guard<std::mutex> lk(media_box->mu);
+      media_box->e2ee = e;
+    }
+    e->step(
+        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
   }
   std::shared_ptr<room_media_client> media_client() const {
     std::lock_guard<std::mutex> lk(media_box->mu);
@@ -520,6 +597,18 @@ struct relay_session::impl {
       if (live->ws)
         send = [p = live->ws.get()](const cvc::media_frame &f) { p->publish_media_frame(f); };
 #endif
+      // A call's link: each frame sealed first, and nothing sent without its e2ee.
+      if (send && e2ee_opts)
+        send = [plain = std::move(send), box = media_box](const cvc::media_frame &f) {
+          std::shared_ptr<call_e2ee> e;
+          {
+            std::lock_guard<std::mutex> lk(box->mu);
+            e = box->e2ee;
+          }
+          cvc::media_frame sealed = f;
+          if (e && e->seal(sealed))
+            plain(sealed);
+        };
       m->attach(std::move(send));
       media_on = live.get();
     }
@@ -690,13 +779,21 @@ struct relay_session::impl {
     back_off(w);
   }
 
-  // A one-connection session's end: nothing is dialed again.
+  // A one-connection session's end: nothing is dialed again, and a call's keys are wiped now
+  // rather than when the link is closed (which may be never).
   void end(const std::string &w) {
     {
       std::lock_guard<std::mutex> lk(dial_mu);
       why = refusal.empty() ? w : refusal;
     }
     now = phase::ended;
+    std::shared_ptr<call_e2ee> e;
+    {
+      std::lock_guard<std::mutex> lk(media_box->mu);
+      e = std::move(media_box->e2ee);
+    }
+    if (e)
+      e->stop();
   }
 
   void back_off(const std::string &w) {
@@ -834,9 +931,17 @@ struct relay_session::impl {
     std::shared_ptr<room_media_client> m = media_client();
     if (m)
       m->stop();
+    std::shared_ptr<call_e2ee> e;
+    {
+      std::lock_guard<std::mutex> lk(media_box->mu);
+      e = media_box->e2ee;
+    }
+    if (e)
+      e->stop(); // its secrets wiped; nothing more is sealed or opened
     {
       std::lock_guard<std::mutex> lk(media_box->mu);
       media_box->client.reset();
+      media_box->e2ee.reset();
     }
     media_on = nullptr;
     if (dialed)
@@ -981,6 +1086,7 @@ void relay_session::step() {
       return;
     s.live->tp->pump_all();
     s.publish_clock(t);
+    s.step_e2ee();
     s.step_media();
     return;
   }
@@ -1122,6 +1228,12 @@ void relay_session::set_scope_token_source(const std::string &scope) {
 bool relay_session::joined() const { return _impl->now == impl::phase::joined; }
 bool relay_session::ended() const { return _impl->now == impl::phase::ended; }
 void relay_session::set_once(bool once) { _impl->once = once; }
+void relay_session::set_call_e2ee(call_e2ee::options opts) {
+  impl &s = *_impl;
+  s.e2ee_opts = std::move(opts);
+  std::lock_guard<std::mutex> lk(s.media_box->mu);
+  s.media_box->sealed = true;
+}
 std::string relay_session::refusal() const {
   std::lock_guard<std::mutex> lk(_impl->dial_mu);
   return _impl->refusal;
