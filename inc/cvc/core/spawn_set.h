@@ -110,6 +110,9 @@ public:
     // document's token, so a host_proxied body of the document never runs beside a step of a
     // spawn group, whose children write the same subtree. Null: the groups' own rule.
     std::shared_ptr<const void> host_family;
+    // Tests only: given to each group as exec_group::options::pump_hook_for_test (called inside
+    // each of its pumps, holding its token; a throw fails the pump).
+    std::function<void(state_exec::exec_group &)> pump_hook_for_test;
   };
 
   // The host thread: make the groups now and register the set under `owner` in the app's router

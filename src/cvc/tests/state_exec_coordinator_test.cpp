@@ -2899,6 +2899,330 @@ TEST(CoordinatorPool, TotalStepsStayCumulativeAcrossReaps) {
   }
 }
 
+// --- S2c (F3) ---
+// The coordinator fixes of the skeptic's pass (reviews/skeptic.md), each test naming its finding.
+// What a job's callback or the pump hook uses is declared before the world, so it goes last.
+
+#include <cvc/state/state_exec/exec_group.h>
+
+namespace {
+
+// A pump hook (pool_pump_hook_for_test) that throws once in a pump of the group `fail` names, so
+// that pump fails (exec_pool::take_failed); a worker's pump may call it.
+std::function<void(exec_group &)> f3_fail_once(std::atomic<exec_group *> &fail) {
+  return [&fail](exec_group &g) {
+    exec_group *armed = &g;
+    if (fail.compare_exchange_strong(armed, nullptr))
+      throw std::runtime_error("f3: the pump hook throws");
+  };
+}
+
+// The group the app's directory places `pid` in, or null.
+exec_group *f3_group_of(o_world &w, int pid) {
+  const std::optional<directory_entry> e = w.app.exec_router().directory().find(pid);
+  return e ? e->group.group() : nullptr;
+}
+
+// This node's ps_all row for `pid`, if listed.
+std::optional<process_info> f3_row(o_world &w, int pid) {
+  for (const cluster_process_info &c : w.coord.ps_all())
+    if (c.node_id == "node-A" && c.info.pid == pid)
+      return c.info;
+  return std::nullopt;
+}
+
+std::string f3_error(o_world &w, int pid) {
+  std::lock_guard<std::mutex> lock(w.ends.m);
+  const auto it = w.ends.errors.find(pid);
+  return it == w.ends.errors.end() ? std::string() : it->second;
+}
+
+} // namespace
+
+// Skeptic F-A: service_jobs called from a job's callback, which runs in pool work (inline in the
+// outer service_jobs' pump at threads 0, a host entry at threads 2), does nothing and returns
+// false; the outer call, or the next, starts what was queued. Own job J's on_complete has another
+// thread queue own job Q, then calls service_jobs. That call took Q (true) and started it inside
+// the pump, where its execute threw K-2 (threads 0): Q was lost, with a log line only.
+TEST(CoordinatorPool, ServiceJobsFromACallbackLosesNoJob) {
+  for (const unsigned threads : {0u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    using jg = exec_coordinator::job_group;
+    std::optional<bool> nested; // what the callback's service_jobs returned
+    std::string nested_threw, outer_threw;
+    submit_result q;
+    std::atomic<bool> q_done{false};
+    o_world w(threads);
+    w.coord.attach_pool(w.app, 1);
+    execute_options j = w.job("j");
+    j.on_complete = [&](value_t) {
+      std::thread([&] {
+        execute_options o = w.job("q");
+        o.on_complete = [&](value_t) { q_done = true; };
+        q = w.coord.submit(kOCount, o, jg::own);
+      }).join();
+      try {
+        nested = w.coord.service_jobs();
+      } catch (const std::exception &e) {
+        nested_threw = e.what();
+      }
+    };
+    const submit_result r = w.coord.submit(kOCount, j, jg::own);
+    ASSERT_TRUE(r.accepted) << r.error;
+    ASSERT_GE(r.pid, 0);
+    const auto end = std::chrono::steady_clock::now() + kOCeiling;
+    while (!(w.ends.count() == 2 && q_done) && std::chrono::steady_clock::now() < end) {
+      try {
+        w.coord.service_jobs();
+      } catch (const std::exception &e) {
+        outer_threw = e.what();
+      }
+      w.pool().wait_for_work(0.0005);
+    }
+    EXPECT_TRUE(q_done) << "Q never ran; " << w.seen();
+    ASSERT_TRUE(nested.has_value()) << "the callback's service_jobs threw: " << nested_threw;
+    EXPECT_FALSE(*nested) << "the callback's service_jobs did work";
+    EXPECT_EQ(outer_threw, "");
+    EXPECT_TRUE(q.accepted) << q.error;
+    EXPECT_EQ(q.pid, -1) << "Q was not queued";
+    EXPECT_TRUE(w.ends.status(r.pid) == process_status::terminated) << w.seen();
+    {
+      std::lock_guard<std::mutex> lock(w.ends.m);
+      EXPECT_EQ(w.ends.ended.size(), 2u);
+      for (const auto &[pid, status] : w.ends.ended)
+        EXPECT_TRUE(status == process_status::terminated) << pid;
+    }
+    EXPECT_TRUE(w.until([&] { return w.attached() == 1u; })) << "an own group stayed; " << w.seen();
+  }
+}
+
+// Skeptic F-C: service_jobs and detach_pool are the attaching thread's calls, refused on any other
+// with std::logic_error before anything is touched, in a release build too: they were asserted
+// only, so a release build ran the pass, or tore the pool down, on the other thread. The pool works
+// on after the refusals: the parked job is where it was, a new one runs to its end, and the
+// attaching thread detaches.
+TEST(CoordinatorPool, ServiceJobsAndDetachPoolOffTheAttachingThreadThrow) {
+  for (const unsigned threads : {0u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    std::string service_error, detach_error;
+    o_world w(threads);
+    w.coord.attach_pool(w.app, 1);
+    const submit_result parked = w.coord.submit(o_recv("f3.fc"), w.job("parked"));
+    ASSERT_TRUE(parked.accepted) << parked.error;
+    ASSERT_TRUE(w.until([&] { return w.waiting().size() == 1; }))
+        << "it never parked; " << w.seen();
+    std::thread([&] {
+      try {
+        w.coord.service_jobs();
+      } catch (const std::logic_error &e) {
+        service_error = e.what();
+      }
+      try {
+        w.coord.detach_pool();
+      } catch (const std::logic_error &e) {
+        detach_error = e.what();
+      }
+    }).join();
+    EXPECT_NE(service_error.find("service_jobs: not the attaching thread"), std::string::npos)
+        << "service_jobs off the attaching thread: \"" << service_error << "\"";
+    EXPECT_NE(detach_error.find("detach_pool: not the attaching thread"), std::string::npos)
+        << "detach_pool off the attaching thread: \"" << detach_error << "\"";
+    ASSERT_TRUE(w.coord.pool_attached());
+    EXPECT_EQ(w.attached(), 1u);
+    EXPECT_EQ(w.waiting(), std::vector<int>{parked.pid});
+    const submit_result next = w.coord.submit(kOCount, w.job("next"));
+    ASSERT_TRUE(next.accepted) << next.error;
+    EXPECT_TRUE(w.until([&] { return w.ends.status(next.pid) == process_status::terminated; }))
+        << w.seen();
+    w.coord.detach_pool();
+    EXPECT_FALSE(w.coord.pool_attached());
+    EXPECT_EQ(w.attached(), 0u);
+    EXPECT_TRUE(w.ends.status(parked.pid) == process_status::killed) << w.seen();
+  }
+}
+
+// Skeptic F-C: the destructor, which can't throw, aborts off the attaching thread with a pool
+// attached (detach_pool would throw there), as it does in pool work. It went on to detach the pool
+// from that thread.
+TEST(CoordinatorPoolDeathTest, DestroyedOffTheAttachingThreadAborts) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  EXPECT_DEATH(
+      {
+        cvc::app app;
+        cvc::pool_options po;
+        po.threads = 0;
+        app.exec_pool(po);
+        app.exec_scheduler();
+        auto coord = std::make_unique<exec_coordinator>();
+        coord->set_node_id("node-A");
+        coord->set_cluster_id("cluster-1");
+        coord->attach_pool(app, 1);
+        std::thread([&] { coord.reset(); }).join();
+      },
+      "destroyed off its pool's attaching thread");
+}
+
+// R2a N-6, through the pump hook (fix briefs round 2, request b): a job group whose pump fails is
+// attached again at the next service_jobs; when that attach throws (here the "reattach" test
+// point), the group is tried again at each call, and what the set places there meanwhile is
+// killed, with N-6's reason, and reaped. Once the attach works the group runs jobs again. The job
+// in the failed pump was killed with "internal error", and job_groups_failed counts the failure.
+TEST(CoordinatorPool, AJobGroupThatCannotAttachKillsWhatIsPlacedThere) {
+  for (const unsigned threads : {0u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    std::atomic<exec_group *> fail{nullptr};
+    bool reattach_throws = true;
+    int reattaches = 0;
+    o_world w(threads);
+    pool_pump_hook_for_test(w.coord, f3_fail_once(fail));
+    w.coord.attach_pool(w.app, 1);
+    pool_test_point_for_test(w.coord, [&](const char *point) {
+      if (std::strcmp(point, "reattach") != 0)
+        return;
+      ++reattaches;
+      if (reattach_throws)
+        throw std::runtime_error("f3: the attach throws");
+    });
+    const auto gone = [&](int pid) { return w.ends.status(pid) && !w.in_directory(pid); };
+
+    const submit_result a = w.coord.submit(o_recv("f3.n6"), w.job("a"));
+    ASSERT_TRUE(a.accepted) << a.error;
+    ASSERT_TRUE(w.until([&] { return w.waiting().size() == 1; })) << "a never parked; " << w.seen();
+    exec_group *const g = f3_group_of(w, a.pid);
+    ASSERT_NE(g, nullptr);
+    fail = g;
+    ASSERT_TRUE(w.coord.admin_pause(a.pid)); // its group is pumped: the pump fails
+    ASSERT_TRUE(w.until([&] { return gone(a.pid); })) << "a was not ended; " << w.seen();
+    EXPECT_TRUE(w.ends.status(a.pid) == process_status::killed);
+    EXPECT_EQ(f3_error(w, a.pid), "internal error");
+    EXPECT_GE(reattaches, 1);
+    EXPECT_EQ(w.attached(), 0u) << "the job group was attached";
+    EXPECT_EQ(w.coord.stats().job_groups_failed, 1u);
+
+    const submit_result b = w.coord.submit(kOCount, w.job("b"));
+    ASSERT_TRUE(b.accepted) << b.error;
+    ASSERT_EQ(f3_group_of(w, b.pid), g);
+    ASSERT_TRUE(w.until([&] { return gone(b.pid); })) << "b was not ended; " << w.seen();
+    EXPECT_TRUE(w.ends.status(b.pid) == process_status::killed);
+    EXPECT_NE(f3_error(w, b.pid).find("its job group is not attached"), std::string::npos)
+        << f3_error(w, b.pid);
+    EXPECT_EQ(w.attached(), 0u);
+
+    reattach_throws = false;
+    ASSERT_TRUE(w.until([&] { return w.attached() == 1u; })) << "never attached; " << w.seen();
+    const submit_result c = w.coord.submit(kOCount, w.job("c"));
+    ASSERT_TRUE(c.accepted) << c.error;
+    EXPECT_TRUE(w.until([&] { return w.ends.status(c.pid) == process_status::terminated; }))
+        << w.seen();
+    EXPECT_EQ(w.coord.stats().job_groups_failed, 1u);
+  }
+}
+
+// Skeptic F-F: a failed own group's job (killed, then reaped by the group's teardown in drop_own)
+// keeps its steps in cluster_stats' total_steps: drop_own counts them, as a reap does. They were
+// lost: the high-water mark held total_steps flat until the other jobs' steps made the loss up, and
+// it was low by that much from then on. Own job J takes S_J steps and parks; its group's pump
+// fails; job K takes S_K < S_J steps and is reaped: total_steps is S_J + S_K (it was S_J).
+TEST(CoordinatorPool, AFailedOwnGroupsStepsStayCounted) {
+  for (const unsigned threads : {0u, 2u}) {
+    SCOPED_TRACE("threads " + std::to_string(threads));
+    std::atomic<exec_group *> fail{nullptr};
+    o_world w(threads);
+    pool_pump_hook_for_test(w.coord, f3_fail_once(fail));
+    w.coord.attach_pool(w.app, 1);
+    const auto total = [&] { return w.coord.cluster_stats().local.total_steps; };
+    // Driven without service_jobs, so an ended job stays unreaped.
+    const auto drive = [&](const std::function<bool()> &done) {
+      const auto end = std::chrono::steady_clock::now() + kOCeiling;
+      while (!done()) {
+        if (std::chrono::steady_clock::now() >= end)
+          return false;
+        if (!w.pool().pump_host(0.0))
+          w.pool().wait_for_work(0.0005);
+      }
+      return true;
+    };
+
+    const submit_result j =
+        w.coord.submit("(begin (set i 0) (while (< i 60) (set i (+ i 1))) " + o_recv("f3.ff") + ")",
+                       w.job("j"), exec_coordinator::job_group::own);
+    ASSERT_TRUE(j.accepted) << j.error;
+    ASSERT_TRUE(w.until([&] {
+      const std::optional<process_info> r = f3_row(w, j.pid);
+      return r && r->status == process_status::waiting;
+    })) << "j never parked; "
+        << w.seen();
+    const std::uint64_t j_steps = f3_row(w, j.pid)->step_count;
+    ASSERT_EQ(total(), j_steps);
+    exec_group *const g = f3_group_of(w, j.pid);
+    ASSERT_NE(g, nullptr);
+    fail = g;
+    ASSERT_TRUE(w.coord.admin_pause(j.pid)); // its group is pumped: the pump fails
+    ASSERT_TRUE(w.until([&] {
+      return w.ends.status(j.pid) && !w.in_directory(j.pid) && w.attached() == 1u;
+    })) << "j's group stayed; "
+        << w.seen();
+    EXPECT_TRUE(w.ends.status(j.pid) == process_status::killed);
+    EXPECT_EQ(total(), j_steps);
+
+    const submit_result k = w.coord.submit(kOCount, w.job("k"));
+    ASSERT_TRUE(k.accepted) << k.error;
+    ASSERT_TRUE(drive([&] {
+      const std::optional<process_info> r = f3_row(w, k.pid);
+      return r && r->status == process_status::terminated;
+    })) << "k never ended; "
+        << w.seen();
+    const std::uint64_t k_steps = f3_row(w, k.pid)->step_count;
+    ASSERT_LT(k_steps, j_steps);
+    ASSERT_TRUE(w.until([&] { return !w.in_directory(k.pid); })) << "k never reaped; " << w.seen();
+    EXPECT_EQ(total(), j_steps + k_steps) << "the failed own group's steps were lost";
+  }
+}
+
+// Skeptic Q8 (K round 2's two passes): a job that moves between two job groups while ps_all reads
+// them is listed once. pool_rows reads job group 0 (T) first; at the "rows_read" point after that
+// read, P moves there from job group 1 (S) and S publishes again without it, so S is read without
+// P: one pass of the groups did not list P. Threads 0: the move drains S on this thread.
+TEST(CoordinatorPool, AJobMovedWhilePsAllReadsIsListedOnce) {
+  bool fired = false, moved = false;
+  exec_group *t = nullptr, *s = nullptr;
+  o_world w(0);
+  w.coord.attach_pool(w.app, 2);
+  const auto listed = [&](int pid) {
+    std::size_t n = 0;
+    for (const cluster_process_info &c : w.coord.ps_all())
+      n += c.node_id == "node-A" && c.info.pid == pid;
+    return n;
+  };
+  const submit_result a = w.coord.submit(o_recv("f3.q8"), w.job("a"));
+  ASSERT_TRUE(a.accepted) << a.error;
+  ASSERT_TRUE(w.until([&] { return w.waiting().size() == 1; })) << "a never parked; " << w.seen();
+  const submit_result p = w.coord.submit("(while #t nil)", w.job("p"));
+  ASSERT_TRUE(p.accepted) << p.error;
+  ASSERT_TRUE(w.until([&] {
+    const std::optional<process_info> r = f3_row(w, p.pid);
+    return r && r->status == process_status::ready;
+  })) << "p has no row, ready; "
+      << w.seen();
+  t = f3_group_of(w, a.pid);
+  s = f3_group_of(w, p.pid);
+  ASSERT_TRUE(t && s && t != s) << "a and p are not in two groups";
+  ASSERT_EQ(t->opts().name, "coordinator:node-A.spawn.0") << "a is not in the group read first";
+  pool_test_point_for_test(w.coord, [&, pid = p.pid](const char *point) {
+    if (fired || std::strcmp(point, "rows_read") != 0)
+      return;
+    fired = true;
+    moved = w.pool().move(pid, *t);
+    w.pool().with_group(*s, [&] { s->sched().sync_run_steps(0); });
+  });
+  EXPECT_EQ(listed(p.pid), 1u) << "a job moved while ps_all read the groups";
+  pool_test_point_for_test(w.coord, {});
+  EXPECT_TRUE(fired);
+  EXPECT_TRUE(moved) << "p did not move";
+  EXPECT_EQ(f3_group_of(w, p.pid), t);
+  EXPECT_EQ(listed(p.pid), 1u) << "after the move";
+}
+
 // --- S2c: across groups (S2.md 4) ---
 //
 // K's case (S2c.6: AR-7), written against S2c.0's declarations (exec_coordinator::attach_pool,

@@ -7,7 +7,6 @@
 */
 
 #include <algorithm>
-#include <cassert>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -380,10 +379,15 @@ struct exec_coordinator::pool_state {
   std::size_t starting = 0;
   std::size_t routing = 0;
   std::condition_variable routed;
-  // Tests only (pool_test_point_for_test), set before another thread uses the pool: called on the
-  // thread that reaches a point, with its name: "own_started" (start_own: the job executed, its
-  // group not listed yet) and "admission" (the max_processes check: its snapshot taken).
+  // Tests only (pool_test_point_for_test), set on the attaching thread before another thread uses
+  // the pool: called on the thread that reaches a point, with its name: "own_started" (start_own:
+  // the job executed, its group not listed yet), "admission" (the max_processes check: its
+  // snapshot taken), "reattach" (service_jobs, before it attaches a failed job group again: a
+  // throw is the attach's) and "rows_read" (pool_rows, after each group's rows are read).
   std::function<void(const char *)> test_point;
+  // Tests only (pool_pump_hook_for_test): each own group's exec_group::options::pump_hook_for_test,
+  // as the job groups' (spawn_set::options).
+  std::function<void(exec_group &)> pump_hook;
 
   bool on_attaching_thread() const noexcept { return std::this_thread::get_id() == attaching; }
   // The attaching thread: whether it is inside pool work now (above).
@@ -403,8 +407,8 @@ struct exec_coordinator::pool_state {
   // now; its pid. Consumes one `starting`, which the caller took.
   int start_own(const std::string &script, execute_options opts);
   // The attaching thread, outside its pump: destroy own group `g`, if it is one still (detached
-  // first, unless take_failed did it).
-  void drop_own(exec_group *g);
+  // first, unless take_failed did it), the steps of its jobs left added to `reaped_steps`.
+  void drop_own(exec_group *g, std::atomic<std::uint64_t> &reaped_steps);
 };
 
 bool exec_coordinator::pool_state::in_pool_work() const {
@@ -444,6 +448,7 @@ int exec_coordinator::pool_state::start_own(const std::string &script, execute_o
   o.affinity = group_affinity::any;
   o.app = app;
   o.island = false; // as a job group: a key no prefix covers goes to group 0 (S3d.0)
+  o.pump_hook_for_test = pump_hook;
   auto g = std::make_unique<exec_group>(std::move(o));
   // The job's context as the spawn set makes a host's (spawn_set.h): on a view over the app's
   // root, chrooted at opts.root_path, with the group's sched, host and tracker.
@@ -469,7 +474,8 @@ int exec_coordinator::pool_state::start_own(const std::string &script, execute_o
   return pid;
 }
 
-void exec_coordinator::pool_state::drop_own(exec_group *g) {
+void exec_coordinator::pool_state::drop_own(exec_group *g,
+                                            std::atomic<std::uint64_t> &reaped_steps) {
   const auto at =
       std::find_if(own.begin(), own.end(), [&](const own_group &o) { return o.group.get() == g; });
   if (at == own.end())
@@ -483,7 +489,18 @@ void exec_coordinator::pool_state::drop_own(exec_group *g) {
   }
   own.erase(at);                  // before the detach, which runs the group's queued callbacks
   app->exec_pool().detach(*held); // nothing when take_failed detached it
-  held.reset();                   // its teardown kills and reaps what is left
+  // The steps of the jobs left (a failed group's, killed), which its teardown reaps uncounted, are
+  // added now (skeptic F-F): nothing pumps it, and its handle is out of routes(), so pool_stats
+  // counts none of them both here and in its rows.
+  try {
+    app->exec_pool().with_group(*held, [&] {
+      for (const process_info &info : held->sched().list_processes())
+        reaped_steps.fetch_add(info.step_count, std::memory_order_release);
+    });
+  } catch (...) {
+    // Its token held by another thread's drain (a kill_owner's): those steps go uncounted.
+  }
+  held.reset(); // its teardown kills and reaps what is left
 }
 
 void pool_test_point_for_test(exec_coordinator &c, std::function<void(const char *)> fn) {
@@ -494,12 +511,27 @@ void pool_test_point_for_test(exec_coordinator &c, std::function<void(const char
     c.pool_->test_point = std::move(fn);
 }
 
+void pool_pump_hook_for_test(exec_coordinator &c, std::function<void(exec_group &)> fn) {
+  // Before attach_pool, on the thread that calls it: attach_pool gives it to the groups it makes.
+  c.pool_pump_hook_ = std::move(fn);
+}
+
 exec_coordinator::exec_coordinator() = default;
 
 exec_coordinator::~exec_coordinator() {
-  // S2c.5: on the attaching thread, outside pool work (exec_coordinator.h). Inside it detach_pool
-  // refuses; a destructor can't, so it aborts there, as ~exec_group does inside its own pump.
-  if (const pool_state *const ps = pool_.get(); ps && ps->in_pool_work()) {
+  // S2c.5: on the attaching thread, outside pool work (exec_coordinator.h). Elsewhere detach_pool
+  // throws; a destructor can't, so it aborts there, as ~exec_group does inside its own pump.
+  const pool_state *ps = nullptr;
+  {
+    std::shared_lock<std::shared_mutex> attached(pool_mu_);
+    ps = pool_.get();
+  }
+  if (ps && !ps->on_attaching_thread()) {
+    std::fputs("exec_coordinator: destroyed off its pool's attaching thread\n", stderr);
+    std::fflush(stderr);
+    std::abort();
+  }
+  if (ps && ps->in_pool_work()) {
     std::fputs("exec_coordinator: destroyed inside service_jobs, a pool callback or a pump of its "
                "groups\n",
                stderr);
@@ -527,6 +559,8 @@ void exec_coordinator::attach_pool(cvc::app &app, int groups) {
   cvc::spawn_set::options so;
   so.groups = groups;
   so.how = cvc::spawn_set::drive::attached;
+  so.pump_hook_for_test = pool_pump_hook_;
+  ps->pump_hook = pool_pump_hook_;
   ps->jobs = std::make_unique<cvc::spawn_set>(app, ps->owner, std::move(so));
   ps->job_groups = ps->jobs->groups();
   for (exec_group *g : ps->job_groups)
@@ -543,11 +577,22 @@ bool exec_coordinator::pool_attached() const noexcept {
 }
 
 bool exec_coordinator::service_jobs() {
-  // The attaching thread's call: only it changes pool_, so it reads pool_ without the lock.
-  pool_state *const ps = pool_.get();
+  // The attaching thread's call (skeptic F-C): refused elsewhere, where pool_ may change meanwhile,
+  // so it is read under pool_mu_. Only the attaching thread changes it, so it uses it unlocked.
+  pool_state *ps = nullptr;
+  {
+    std::shared_lock<std::shared_mutex> attached(pool_mu_);
+    ps = pool_.get();
+    if (ps && !ps->on_attaching_thread())
+      throw std::logic_error("exec_coordinator::service_jobs: not the attaching thread");
+  }
   if (!ps)
     return false;
-  assert(ps->on_attaching_thread() && "exec_coordinator::service_jobs: not the attaching thread");
+  // Nothing inside pool work (skeptic F-A): a job's callback that calls it waits for the next call.
+  // A pass inside another would start own groups inside a pump (K-2, the job lost) or destroy one
+  // the outer pass is reaping; the outer pass, or the next, does the work.
+  if (ps->in_pool_work())
+    return false;
   cvc::exec_pool &pool = ps->app->exec_pool();
   bool did = false;
   // Pool work until it returns (the pool_state comment): a job's callback run here queues its
@@ -587,7 +632,7 @@ bool exec_coordinator::service_jobs() {
     did = true;
     if (std::any_of(ps->own.begin(), ps->own.end(),
                     [&](const pool_state::own_group &o) { return o.group.get() == failed; })) {
-      ps->drop_own(failed);
+      ps->drop_own(failed, pool_reaped_steps_);
       continue;
     }
     if (std::find(ps->job_groups.begin(), ps->job_groups.end(), failed) == ps->job_groups.end()) {
@@ -603,6 +648,8 @@ bool exec_coordinator::service_jobs() {
     std::string note = "exec_coordinator '" + node_id_ + "': job group '" + failed->opts().name +
                        "' failed; its jobs were killed, and it takes new ones";
     try {
+      if (ps->test_point)
+        ps->test_point("reattach");
       pool.attach(*failed);
     } catch (...) {
       ps->unattached.push_back(failed); // reserved
@@ -619,6 +666,8 @@ bool exec_coordinator::service_jobs() {
   for (std::size_t i = 0; i < ps->unattached.size();) {
     exec_group &g = *ps->unattached[i];
     try {
+      if (ps->test_point)
+        ps->test_point("reattach");
       pool.attach(g);
       ps->unattached.erase(ps->unattached.begin() + static_cast<std::ptrdiff_t>(i));
       ps->app->log(1, "exec_coordinator '" + node_id_ + "': job group '" + g.opts().name +
@@ -726,23 +775,29 @@ bool exec_coordinator::service_jobs() {
     if (at == ps->own.end() || !ended(*g, at->seen))
       continue;
     if (reap(*g))
-      ps->drop_own(g);
+      ps->drop_own(g, pool_reaped_steps_);
   }
   return did;
 }
 
 void exec_coordinator::detach_pool() {
-  // The attaching thread's call: only it changes pool_, so it reads pool_ here without the lock.
-  if (const pool_state *const live = pool_.get()) {
-    assert(live->on_attaching_thread() &&
-           "exec_coordinator::detach_pool: not the attaching thread");
-    // Refused in pool work (R2a N-7, U-1), before anything is torn down: the teardown would take
-    // a token the caller holds, or destroy a group inside its own callback or pump, and
-    // service_jobs would go on with a freed pool_state.
-    if (live->in_pool_work())
-      throw std::logic_error("exec_coordinator::detach_pool: inside service_jobs, a pool callback "
-                             "or a pump of the coordinator's groups; call it outside them");
+  // The attaching thread's call (skeptic F-C), as service_jobs' is: refused elsewhere, before
+  // anything is torn down. Only the attaching thread changes pool_: past the check, it reads it
+  // unlocked.
+  {
+    std::shared_lock<std::shared_mutex> attached(pool_mu_);
+    const pool_state *const live = pool_.get();
+    if (!live)
+      return;
+    if (!live->on_attaching_thread())
+      throw std::logic_error("exec_coordinator::detach_pool: not the attaching thread");
   }
+  // Refused in pool work (R2a N-7, U-1), before anything is torn down: the teardown would take a
+  // token the caller holds, or destroy a group inside its own callback or pump, and service_jobs
+  // would go on with a freed pool_state.
+  if (pool_->in_pool_work())
+    throw std::logic_error("exec_coordinator::detach_pool: inside service_jobs, a pool callback "
+                           "or a pump of the coordinator's groups; call it outside them");
   std::unique_ptr<pool_state> ps;
   {
     // Exclusive: waits for the submissions, controls and reads in progress on other threads.
@@ -907,9 +962,10 @@ bool exec_coordinator::route_control(int pid, control_cmd cmd) {
 bool exec_coordinator::pool_stats(std::vector<process_info> &rows, scheduler_stats &out) const {
   // The reaped jobs' steps first, then the rows (R2b SF-3): service_jobs counts a job's steps once
   // its reap has taken it out of the directory, and pool_rows lists only what the directory
-  // places, so a job reaped meanwhile is counted in neither, never in both. The high-water mark
-  // keeps that dip (and a failed own group's lost rows) from showing: total_steps never falls, as
-  // get_stats' never does.
+  // places, so a job reaped meanwhile is counted in neither, never in both; a failed own group's
+  // jobs are counted as it is dropped (drop_own). The high-water mark hides only a dip: that one,
+  // and a job's moving out of these groups, whose steps total_steps loses (it stays flat until the
+  // others' steps make them up). total_steps never falls, as get_stats' never does.
   const std::uint64_t reaped = pool_reaped_steps_.load(std::memory_order_acquire);
   if (!pool_rows(rows))
     return false;
@@ -950,6 +1006,8 @@ bool exec_coordinator::pool_rows(std::vector<process_info> &out) const {
       std::vector<published_process> got;
       if (!r.visit([&](async_scheduler &s) { got = s.published_rows(); }))
         continue; // torn down meanwhile
+      if (ps->test_point)
+        ps->test_point("rows_read");
       read.push_back(r);
       for (published_process &row : got)
         if (row.owner == ps->owner)
