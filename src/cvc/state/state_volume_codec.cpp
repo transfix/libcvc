@@ -17,6 +17,7 @@
 #include <cvc/geometry/geometry.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
+#include <cvc/model/model.h>
 #include <cvc/state/state_volume_codec.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
@@ -106,6 +107,7 @@ std::uint64_t u64_at(const unsigned char *p) {
 constexpr unsigned char VOL_MAGIC[4] = {'C', 'V', 'V', '1'};
 constexpr unsigned char GEO_MAGIC[4] = {'C', 'V', 'G', '1'};
 constexpr unsigned char GEO_FACE_MATERIALS_TAG[4] = {'F', 'M', '0', '1'};
+constexpr unsigned char GEO_UVS_TAG[4] = {'U', 'V', '0', '1'};
 constexpr unsigned char IMG_MAGIC[4] = {'C', 'V', 'I', '1'};
 
 // ---- checks, before anything is allocated (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6) ----
@@ -314,8 +316,34 @@ buffer_check check_geometry(const unsigned char *data, std::size_t size, const b
       c.refusal = "bad face materials";
       return c;
     }
+    p += 2 * nf;
     left -= 2 * nf;
     body += 2 * nf;
+  }
+  // The optional texture-coordinate trailer: one per vertex.
+  if (left >= 4 && std::memcmp(p, GEO_UVS_TAG, 4) == 0) {
+    p += 4;
+    left -= 4;
+    std::uint64_t nu = 0;
+    const bool counted = read_u64(p, end, nu);
+    if (counted)
+      left -= 8;
+    if (!counted || nu != points || nu > left / 16) {
+      c.refusal = "bad texture coordinates";
+      return c;
+    }
+    if (caps.strict)
+      for (std::uint64_t k = 0; k < 2 * nu; ++k) {
+        double v;
+        std::memcpy(&v, p + 8 * k, 8);
+        if (!std::isfinite(v)) {
+          c.refusal = "a texture coordinate that is not finite (" + std::to_string(k / 2) + ")";
+          return c;
+        }
+      }
+    p += 16 * nu;
+    left -= 16 * nu;
+    body += 16 * nu;
   }
   c.bytes = body;
   finish_check(c, left, caps);
@@ -561,6 +589,16 @@ std::vector<unsigned char> encode_geometry(const boost::any &val) {
       out.push_back(static_cast<unsigned char>(m >> 8));
     }
   }
+  // Optional trailer: one texture coordinate per vertex, after the face materials.
+  const auto &uv = geo.const_uvs();
+  if (!uv.empty() && uv.size() == np) {
+    out.insert(out.end(), GEO_UVS_TAG, GEO_UVS_TAG + 4);
+    write_u64(out, uv.size());
+    for (const auto &t : uv) {
+      write_f64(out, t[0]);
+      write_f64(out, t[1]);
+    }
+  }
 
   return out;
 }
@@ -657,6 +695,18 @@ boost::any decode_geometry(app &ctx, const std::vector<unsigned char> &bytes) {
     fm.resize(nf);
     for (std::uint64_t i = 0; i < nf; ++i, p += 2)
       fm[i] = static_cast<geometry::face_material_t>(p[0] | (p[1] << 8));
+  }
+  if (end - p >= 4 && std::memcmp(p, GEO_UVS_TAG, 4) == 0) {
+    p += 4;
+    std::uint64_t nu;
+    if (!read_u64(p, end, nu) || nu != np || static_cast<std::uint64_t>(end - p) / 16 < nu)
+      throw std::runtime_error("decode_geometry: bad texture coordinates");
+    auto &uv = geo.uvs();
+    uv.resize(nu);
+    for (std::uint64_t i = 0; i < nu; ++i) {
+      read_f64(p, end, uv[i][0]);
+      read_f64(p, end, uv[i][1]);
+    }
   }
 
   return boost::any(geo);
@@ -1231,6 +1281,561 @@ boost::any decode_height_field(const std::vector<unsigned char> &bytes) {
                                  std::move(heights), std::move(materials)));
 }
 
+// ---- model codec (docs/roadmap/ARIADNE_SHELL_SH17.md, SH17d-6d) ----
+//
+// Wire format: magic 'C','V','M','1'; metres_per_source_unit (f64); the counts of materials,
+// meshes, nodes and clips (u64 each). Each material: its name (u32 length, bytes), base colour
+// (4 f64), metallic and roughness (f64), emissive (3 f64) and its texture's path (a string; the
+// picture does not cross). Each mesh: its name, material (i32, -1: none), its geometry as a
+// cvc.geometry.v1 buffer (u64 length, then the bytes), its skin (bones: u64, per bone its node,
+// i32, and offset, 16 f64; first: u64, u32 each; influences: u64, per influence its bone, i32, and
+// weight, f64), its morph targets (u64; per target its name, position deltas and normal deltas,
+// each u64 then 3 f64 each) and rest weights (u64, f64 each). Each node: its name, transform
+// (16 f64), the meshes it draws (u64, i32 each) and its children (u64, i32 each). Each clip: its
+// name, duration (f64), node channels (u64; per channel its node, i32, then its position, scale and
+// rotation keys, each a step flag (u32), a count (u64), the times (f64 each) and the values (3 or
+// 4 f64 each)) and weights channels (u64; per channel its node, i32, step flag (u32), key count
+// (u64), the times (f64 each), then per key its weights (u64, f64 each)).
+
+constexpr unsigned char MDL_MAGIC[4] = {'C', 'V', 'M', '1'};
+
+void write_transform(std::vector<unsigned char> &out, const model::transform_t &m) {
+  for (const double v : m)
+    write_f64(out, v);
+}
+
+template <class Keys, class Values>
+void write_keys(std::vector<unsigned char> &out, const Keys &k, const Values &values) {
+  const std::size_t n = std::min(k.t.size(), values.size());
+  write_u32(out, k.step ? 1u : 0u);
+  write_u64(out, n);
+  for (std::size_t i = 0; i < n; ++i)
+    write_f64(out, k.t[i]);
+  for (std::size_t i = 0; i < n; ++i)
+    for (const double v : values[i])
+      write_f64(out, v);
+}
+
+std::vector<unsigned char> encode_model(const boost::any &val) {
+  const model &m = payload_of<model>(val);
+  std::vector<unsigned char> out(MDL_MAGIC, MDL_MAGIC + 4);
+  write_f64(out, m.metres_per_source_unit);
+  for (const std::size_t n : {m.materials.size(), m.meshes.size(), m.nodes.size(), m.clips.size()})
+    write_u64(out, n);
+  for (const material &mt : m.materials) {
+    write_str(out, mt.name);
+    for (const double v : mt.base_color)
+      write_f64(out, v);
+    write_f64(out, mt.metallic);
+    write_f64(out, mt.roughness);
+    for (const double v : mt.emissive)
+      write_f64(out, v);
+    write_str(out, mt.base_color_texture_path);
+  }
+  for (const model::mesh &me : m.meshes) {
+    write_str(out, me.name);
+    write_i32(out, me.material);
+    const std::vector<unsigned char> g = encode_geometry(boost::any(me.geom));
+    write_u64(out, g.size());
+    write_raw(out, g.data(), g.size());
+    write_u64(out, me.bones.bones.size());
+    for (const model::bone &b : me.bones.bones) {
+      write_i32(out, b.node);
+      write_transform(out, b.offset);
+    }
+    write_u64(out, me.bones.first.size());
+    for (const boost::uint32_t f : me.bones.first)
+      write_u32(out, f);
+    write_u64(out, me.bones.influences.size());
+    for (const auto &[bone, weight] : me.bones.influences) {
+      write_i32(out, bone);
+      write_f64(out, weight);
+    }
+    write_u64(out, me.morphs.size());
+    for (const model::morph_target &mt : me.morphs) {
+      write_str(out, mt.name);
+      for (const geometry::points_t *d : {&mt.position_deltas, &mt.normal_deltas}) {
+        write_u64(out, d->size());
+        for (const auto &v : *d)
+          for (int a = 0; a < 3; ++a)
+            write_f64(out, v[a]);
+      }
+    }
+    write_u64(out, me.morph_weights.size());
+    for (const double w : me.morph_weights)
+      write_f64(out, w);
+  }
+  for (const model::node &n : m.nodes) {
+    write_str(out, n.name);
+    write_transform(out, n.transform);
+    for (const std::vector<int> *list : {&n.meshes, &n.children}) {
+      write_u64(out, list->size());
+      for (const int i : *list)
+        write_i32(out, i);
+    }
+  }
+  for (const model::clip &c : m.clips) {
+    write_str(out, c.name);
+    write_f64(out, c.duration);
+    write_u64(out, c.nodes.size());
+    for (const model::clip::node_channel &ch : c.nodes) {
+      write_i32(out, ch.node);
+      write_keys(out, ch.position, ch.position.v);
+      write_keys(out, ch.scale, ch.scale.v);
+      write_keys(out, ch.rotation, ch.rotation.q);
+    }
+    write_u64(out, c.weights.size());
+    for (const model::clip::weights_channel &wc : c.weights) {
+      const std::size_t n = std::min(wc.t.size(), wc.weights.size());
+      write_i32(out, wc.node);
+      write_u32(out, wc.step ? 1u : 0u);
+      write_u64(out, n);
+      for (std::size_t i = 0; i < n; ++i)
+        write_f64(out, wc.t[i]);
+      for (std::size_t i = 0; i < n; ++i) {
+        write_u64(out, wc.weights[i].size());
+        for (const double w : wc.weights[i])
+          write_f64(out, w);
+      }
+    }
+  }
+  return out;
+}
+
+// Walks a model's bytes, checking each count against what is left before it is used, and, given
+// `out`, builds the model (its meshes in `ctx`). Never allocates from a count its bytes do not
+// hold: what it keeps while checking is one entry per mesh and per node they count.
+//
+// Beyond the bytes: every index in range (a mesh's material, a bone's node (-1: none), an
+// influence's bone, a node's meshes and children, a channel's node), a skin's first either none or
+// one per vertex and one past the last, rising from 0 to its influence count, morph deltas none or
+// one per vertex, and the nodes one tree under nodes[0], each child numbered after its parent and
+// the child of one node alone, as a file's reader makes them: a node listed under two parents
+// would be drawn once for each path to it, as many times as a forged buffer likes. The caps bound
+// what the model draws (each node's meshes, or each mesh once with no nodes): max_vertices its
+// points, max_triangles its triangles. Strict: every number finite, a duration not below 0, a
+// metres_per_source_unit above 0, a step flag 0 or 1, and no byte left over.
+buffer_check walk_model(const unsigned char *data, std::size_t size, const buffer_caps &caps,
+                        app *ctx, model *out) {
+  buffer_check c;
+  const unsigned char *p = data;
+  const unsigned char *const end = data + size;
+  const auto refused = [&c](std::string why) {
+    c.refusal = std::move(why);
+    return false;
+  };
+  const auto u32 = [&](std::uint32_t &v, const char *what) {
+    return read_u32(p, end, v) || refused(std::string("a truncated ") + what);
+  };
+  const auto u64 = [&](std::uint64_t &v, const char *what) {
+    return read_u64(p, end, v) || refused(std::string("a truncated ") + what);
+  };
+  const auto f64 = [&](double &v, const char *what) {
+    if (!read_f64(p, end, v))
+      return refused(std::string("a truncated ") + what);
+    return !caps.strict || std::isfinite(v) || refused(std::string(what) + " that is not finite");
+  };
+  const auto str = [&](std::string *v, const char *what) {
+    std::string s;
+    if (!read_str(p, end, s))
+      return refused(std::string("a truncated ") + what);
+    if (v)
+      *v = std::move(s);
+    return true;
+  };
+  // An index read as i32: in [lo, n).
+  const auto index = [&](int &v, int lo, std::uint64_t n, const char *what) {
+    std::uint32_t bits;
+    if (!read_u32(p, end, bits))
+      return refused(std::string("a truncated ") + what);
+    v = as_i32(bits);
+    if (v < lo || (v >= 0 && static_cast<std::uint64_t>(v) >= n))
+      return refused(std::string(what) + " out of range (" + std::to_string(v) + " of " +
+                     std::to_string(n) + ")");
+    return true;
+  };
+  // A count of items of at least `each` bytes, against what is left.
+  const auto count = [&](std::uint64_t &n, std::uint64_t each, const char *what) {
+    if (!read_u64(p, end, n))
+      return refused(std::string("a truncated ") + what + " count");
+    if (!fits(n, each, p, end))
+      return refused(std::string(kClaimsMore) + " (" + std::to_string(n) + " " + what + " in " +
+                     std::to_string(left_of(p, end)) + " bytes)");
+    return true;
+  };
+  const auto transform = [&](model::transform_t *t, const char *what) {
+    for (int i = 0; i < 16; ++i) {
+      double v;
+      if (!f64(v, what))
+        return false;
+      if (t)
+        (*t)[i] = v;
+    }
+    return true;
+  };
+
+  if (size < 4 || std::memcmp(p, MDL_MAGIC, 4) != 0) {
+    c.refusal = "not a model (its magic)";
+    return c;
+  }
+  p += 4;
+  double metres;
+  if (!f64(metres, "unit"))
+    return c;
+  if (caps.strict && metres <= 0) {
+    c.refusal = "a unit of " + std::to_string(metres) + " metres";
+    return c;
+  }
+  std::uint64_t nmat, nmesh, nnode, nclip;
+  // Each item's least size: a material 80 bytes, a mesh 56, a node 148, a clip 28.
+  if (!count(nmat, 80, "materials") || !count(nmesh, 56, "meshes") || !count(nnode, 148, "nodes") ||
+      !count(nclip, 28, "clips"))
+    return c;
+  if (out) {
+    out->metres_per_source_unit = metres;
+    out->materials.resize(nmat);
+    out->meshes.resize(nmesh);
+    out->nodes.resize(nnode);
+    out->clips.resize(nclip);
+  }
+  std::uint64_t held = 0;
+
+  for (std::uint64_t i = 0; i < nmat; ++i) {
+    material *mt = out ? &out->materials[i] : nullptr;
+    double v[9];
+    if (!str(mt ? &mt->name : nullptr, "material name"))
+      return c;
+    for (double &x : v)
+      if (!f64(x, "a material's factor"))
+        return c;
+    if (!str(mt ? &mt->base_color_texture_path : nullptr, "material's texture path"))
+      return c;
+    if (mt) {
+      std::copy(v, v + 4, mt->base_color.begin());
+      mt->metallic = v[4];
+      mt->roughness = v[5];
+      std::copy(v + 6, v + 9, mt->emissive.begin());
+    }
+    held += 80;
+  }
+
+  // Each mesh's points and triangles, for what the nodes draw.
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> drawn(static_cast<std::size_t>(nmesh));
+  buffer_caps one = caps; // a mesh checked whole; what the model draws is capped below
+  one.max_vertices = one.max_triangles = one.max_bytes = 0;
+  for (std::uint64_t i = 0; i < nmesh; ++i) {
+    model::mesh *me = out ? &out->meshes[i] : nullptr;
+    int mat;
+    std::uint64_t glen;
+    if (!str(me ? &me->name : nullptr, "mesh name") || !index(mat, -1, nmat, "a mesh's material") ||
+        !u64(glen, "mesh's geometry length"))
+      return c;
+    if (glen > left_of(p, end)) {
+      c.refusal = std::string(kClaimsMore) + " (a mesh of " + std::to_string(glen) + " bytes)";
+      return c;
+    }
+    const buffer_check g = check_geometry(p, static_cast<std::size_t>(glen), one);
+    if (!g.refusal.empty()) {
+      c.refusal = "mesh " + std::to_string(i) + ": " + g.refusal;
+      return c;
+    }
+    const std::uint64_t points = u64_at(p + 8), tris = u64_at(p + 32), quads = u64_at(p + 40);
+    drawn[static_cast<std::size_t>(i)] = {points, tris + 2 * quads};
+    if (me) {
+      me->material = mat;
+      me->geom =
+          boost::any_cast<geometry>(decode_geometry(*ctx, std::vector<unsigned char>(p, p + glen)));
+    }
+    p += glen;
+    held += g.bytes;
+
+    std::uint64_t nb, nf, ni;
+    if (!count(nb, 132, "bones"))
+      return c;
+    if (me)
+      me->bones.bones.resize(nb);
+    for (std::uint64_t b = 0; b < nb; ++b) {
+      int node;
+      if (!index(node, -1, nnode, "a bone's node") ||
+          !transform(me ? &me->bones.bones[b].offset : nullptr, "a bone's offset"))
+        return c;
+      if (me)
+        me->bones.bones[b].node = node;
+    }
+    if (!count(nf, 4, "skin firsts"))
+      return c;
+    if (nf != 0 && nf != points + 1) {
+      c.refusal =
+          "a skin of " + std::to_string(nf) + " firsts for " + std::to_string(points) + " vertices";
+      return c;
+    }
+    if (me)
+      me->bones.first.resize(nf);
+    std::uint32_t last = 0;
+    for (std::uint64_t k = 0; k < nf; ++k) {
+      std::uint32_t f;
+      read_u32(p, end, f);
+      if ((k == 0 && f != 0) || f < last) {
+        c.refusal = "a skin's firsts that do not rise from 0";
+        return c;
+      }
+      last = f;
+      if (me)
+        me->bones.first[k] = f;
+    }
+    if (!count(ni, 12, "influences"))
+      return c;
+    if (ni != (nf ? last : 0)) {
+      c.refusal =
+          std::to_string(ni) + " influences where its skin names " + std::to_string(nf ? last : 0);
+      return c;
+    }
+    if (me)
+      me->bones.influences.resize(ni);
+    for (std::uint64_t k = 0; k < ni; ++k) {
+      int bone;
+      double w;
+      if (!index(bone, 0, nb, "an influence's bone") || !f64(w, "an influence's weight"))
+        return c;
+      if (me)
+        me->bones.influences[k] = {bone, w};
+    }
+    held += nb * 132 + nf * 4 + ni * 16;
+
+    std::uint64_t nm;
+    if (!count(nm, 20, "morph targets"))
+      return c;
+    if (me)
+      me->morphs.resize(nm);
+    for (std::uint64_t k = 0; k < nm; ++k) {
+      model::morph_target *mt = me ? &me->morphs[k] : nullptr;
+      if (!str(mt ? &mt->name : nullptr, "morph target name"))
+        return c;
+      for (geometry::points_t *d :
+           {mt ? &mt->position_deltas : nullptr, mt ? &mt->normal_deltas : nullptr}) {
+        std::uint64_t nd;
+        if (!count(nd, 24, "morph deltas"))
+          return c;
+        if (nd != 0 && nd != points) {
+          c.refusal =
+              std::to_string(nd) + " morph deltas for " + std::to_string(points) + " vertices";
+          return c;
+        }
+        if (d)
+          d->resize(nd);
+        for (std::uint64_t v = 0; v < nd; ++v)
+          for (int a = 0; a < 3; ++a) {
+            double x;
+            if (!f64(x, "a morph delta"))
+              return c;
+            if (d)
+              (*d)[v][a] = x;
+          }
+        held += nd * 24;
+      }
+    }
+    std::uint64_t nw;
+    if (!count(nw, 8, "morph weights"))
+      return c;
+    if (me)
+      me->morph_weights.resize(nw);
+    for (std::uint64_t k = 0; k < nw; ++k) {
+      double w;
+      if (!f64(w, "a morph weight"))
+        return c;
+      if (me)
+        me->morph_weights[k] = w;
+    }
+    held += nw * 8;
+  }
+
+  // The nodes: one tree under nodes[0], each child after its parent, under one parent alone.
+  std::vector<char> parented(static_cast<std::size_t>(nnode), 0);
+  std::uint64_t points = 0, triangles = 0;
+  const auto draws = [&](std::uint64_t mesh) { // saturating: a forged count never wraps to small
+    const auto add = [](std::uint64_t &sum, std::uint64_t n) {
+      sum = n > UINT64_MAX - sum ? UINT64_MAX : sum + n;
+    };
+    add(points, drawn[static_cast<std::size_t>(mesh)].first);
+    add(triangles, drawn[static_cast<std::size_t>(mesh)].second);
+  };
+  for (std::uint64_t i = 0; i < nnode; ++i) {
+    model::node *n = out ? &out->nodes[i] : nullptr;
+    std::uint64_t nm, nc;
+    if (!str(n ? &n->name : nullptr, "node name") ||
+        !transform(n ? &n->transform : nullptr, "a node's transform") ||
+        !count(nm, 4, "node meshes"))
+      return c;
+    if (n)
+      n->meshes.resize(nm);
+    for (std::uint64_t k = 0; k < nm; ++k) {
+      int mesh;
+      if (!index(mesh, 0, nmesh, "a node's mesh"))
+        return c;
+      draws(static_cast<std::uint64_t>(mesh));
+      if (n)
+        n->meshes[k] = mesh;
+    }
+    if (!count(nc, 4, "node children"))
+      return c;
+    if (n)
+      n->children.resize(nc);
+    for (std::uint64_t k = 0; k < nc; ++k) {
+      int child;
+      if (!index(child, 0, nnode, "a node's child"))
+        return c;
+      if (static_cast<std::uint64_t>(child) <= i || parented[static_cast<std::size_t>(child)]) {
+        c.refusal = "node " + std::to_string(child) + " under node " + std::to_string(i) +
+                    ", which is not one tree with each child after its parent";
+        return c;
+      }
+      parented[static_cast<std::size_t>(child)] = 1;
+      if (n)
+        n->children[k] = child;
+    }
+    held += 148 + 4 * (nm + nc);
+  }
+  for (std::uint64_t i = 1; i < nnode; ++i)
+    if (!parented[static_cast<std::size_t>(i)]) {
+      c.refusal = "node " + std::to_string(i) + " under no node (the nodes are not one tree)";
+      return c;
+    }
+  if (nnode == 0)
+    for (std::uint64_t i = 0; i < nmesh; ++i)
+      draws(i);
+  if (caps.max_vertices && points > caps.max_vertices) {
+    c.refusal = past("vertices drawn", points, caps.max_vertices);
+    return c;
+  }
+  if (caps.max_triangles && triangles > caps.max_triangles) {
+    c.refusal = past("triangles drawn", triangles, caps.max_triangles);
+    return c;
+  }
+
+  for (std::uint64_t i = 0; i < nclip; ++i) {
+    model::clip *cl = out ? &out->clips[i] : nullptr;
+    double duration;
+    std::uint64_t nch;
+    if (!str(cl ? &cl->name : nullptr, "clip name") || !f64(duration, "a clip's duration"))
+      return c;
+    if (caps.strict && duration < 0) {
+      c.refusal = "a clip of " + std::to_string(duration) + " s";
+      return c;
+    }
+    if (cl)
+      cl->duration = duration;
+    const auto step = [&](bool *s) {
+      std::uint32_t v;
+      if (!u32(v, "step flag"))
+        return false;
+      if (caps.strict && v > 1)
+        return refused("a step flag of " + std::to_string(v));
+      if (s)
+        *s = v != 0;
+      return true;
+    };
+    // A channel's keys: its step flag, count, times and `width` values each.
+    const auto keys = [&](std::vector<double> *t, bool *s, int width, auto *values) {
+      std::uint64_t nk;
+      if (!step(s) || !count(nk, 8 * (1 + width), "keys"))
+        return false;
+      if (t)
+        t->resize(nk);
+      if (values)
+        values->resize(nk);
+      for (std::uint64_t k = 0; k < nk; ++k) {
+        double x;
+        if (!f64(x, "a key's time"))
+          return false;
+        if (t)
+          (*t)[k] = x;
+      }
+      for (std::uint64_t k = 0; k < nk; ++k)
+        for (int a = 0; a < width; ++a) {
+          double x;
+          if (!f64(x, "a key's value"))
+            return false;
+          if (values)
+            (*values)[k][a] = x;
+        }
+      held += nk * 8 * (1 + width);
+      return true;
+    };
+    if (!count(nch, 4 + 3 * 12, "channels"))
+      return c;
+    if (cl)
+      cl->nodes.resize(nch);
+    for (std::uint64_t k = 0; k < nch; ++k) {
+      model::clip::node_channel *ch = cl ? &cl->nodes[k] : nullptr;
+      int node;
+      if (!index(node, 0, nnode, "a channel's node") ||
+          !keys(ch ? &ch->position.t : nullptr, ch ? &ch->position.step : nullptr, 3,
+                ch ? &ch->position.v : nullptr) ||
+          !keys(ch ? &ch->scale.t : nullptr, ch ? &ch->scale.step : nullptr, 3,
+                ch ? &ch->scale.v : nullptr) ||
+          !keys(ch ? &ch->rotation.t : nullptr, ch ? &ch->rotation.step : nullptr, 4,
+                ch ? &ch->rotation.q : nullptr))
+        return c;
+      if (ch)
+        ch->node = node;
+    }
+    std::uint64_t nwc;
+    if (!count(nwc, 16, "weights channels"))
+      return c;
+    if (cl)
+      cl->weights.resize(nwc);
+    for (std::uint64_t k = 0; k < nwc; ++k) {
+      model::clip::weights_channel *wc = cl ? &cl->weights[k] : nullptr;
+      int node;
+      std::uint64_t nk;
+      if (!index(node, 0, nnode, "a channel's node") || !step(wc ? &wc->step : nullptr) ||
+          !count(nk, 16, "keys"))
+        return c;
+      if (wc) {
+        wc->node = node;
+        wc->t.resize(nk);
+        wc->weights.resize(nk);
+      }
+      for (std::uint64_t j = 0; j < nk; ++j) {
+        double x;
+        if (!f64(x, "a key's time"))
+          return c;
+        if (wc)
+          wc->t[j] = x;
+      }
+      for (std::uint64_t j = 0; j < nk; ++j) {
+        std::uint64_t nw;
+        if (!count(nw, 8, "weights"))
+          return c;
+        if (wc)
+          wc->weights[j].resize(nw);
+        for (std::uint64_t a = 0; a < nw; ++a) {
+          double w;
+          if (!f64(w, "a weight"))
+            return c;
+          if (wc)
+            wc->weights[j][a] = w;
+        }
+        held += 8 + nw * 8;
+      }
+    }
+  }
+  c.bytes = held;
+  finish_check(c, left_of(p, end), caps);
+  return c;
+}
+
+buffer_check check_model(const unsigned char *data, std::size_t size, const buffer_caps &caps) {
+  return walk_model(data, size, caps, nullptr, nullptr);
+}
+
+boost::any decode_model(app &ctx, const std::vector<unsigned char> &bytes) {
+  check_or_throw("decode_model", check_model, bytes); // before anything is sized
+  model m;
+  walk_model(bytes.data(), bytes.size(), buffer_caps{}, &ctx, &m);
+  return boost::any(std::move(m));
+}
+
 } // anonymous namespace
 
 void register_volume_geometry_codecs(app &ctx, state_codec_registry &registry) {
@@ -1250,6 +1855,10 @@ void register_volume_geometry_codecs(app &ctx, state_codec_registry &registry) {
                           "cvc.contours.v1");
   registry.register_codec("cvc::height_field", encode_height_field, decode_height_field,
                           "cvc.height_field.v1");
+  registry.register_codec(
+      "cvc::model", encode_model,
+      [a](const std::vector<unsigned char> &bytes) { return decode_model(*a, bytes); },
+      "cvc.model.v1");
 }
 
 image image_from_codec(const std::vector<unsigned char> &bytes) {
@@ -1281,6 +1890,8 @@ buffer_check check_buffer(const std::string &type_name, const unsigned char *dat
     return check_contours(data, size, caps);
   if (type_name == "cvc::height_field")
     return check_height_field(data, size, caps);
+  if (type_name == "cvc::model")
+    return check_model(data, size, caps);
   buffer_check c;
   c.refusal = "no check for data of type '" + type_name.substr(0, 64) + "'";
   return c;
@@ -1292,8 +1903,8 @@ bool has_buffer_check(const std::string &type_name) {
 }
 
 std::vector<std::string> buffer_check_types() {
-  return {"cvc::volume",        "cvc::geometry",      "cvc::image",
-          "cvc::point_classes", "cvc::contour_stack", "cvc::height_field"};
+  return {"cvc::volume",        "cvc::geometry",     "cvc::image", "cvc::point_classes",
+          "cvc::contour_stack", "cvc::height_field", "cvc::model"};
 }
 
 } // namespace cvc

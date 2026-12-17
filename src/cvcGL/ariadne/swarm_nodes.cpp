@@ -26,6 +26,7 @@
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/color_value.h> // a layer's color:
 #include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_caps.h>
 #include <cvc/ariadne/scene_swarm.h>
 #include <cvc/ariadne/world_vehicles.h> // vehicle_look_named, vehicle_desc_of
 #include <cvc/core/app.h>
@@ -1665,7 +1666,11 @@ std::shared_ptr<GraphicsNode> realize_nav_swarm(SceneGraph &sg, const ari::Scene
   view->id = n.id;
   view->prefix = out.bind_prefix;
   const std::string keys = ari::resolve_bind(out.bind_prefix, n.props.str("keys", "swarm"));
-  const ari::swarm_spec spec = ari::swarm_spec::from_props(n.props);
+  ari::swarm_spec spec = ari::swarm_spec::from_props(n.props);
+  // SH17d-6b an application in a process of its own: its live agents key read at the caps.
+  spec.max_agents = static_cast<int>(ari::scene_cap(n, "agents", spec.max_agents));
+  if (!n.process.empty())
+    spec.max_private_cells = ari::kSceneProcessPrivateBeliefCells;
   view->grid = spec.grid;
   try {
     view->swarm = std::make_shared<ari::SceneSwarm>(app, keys, spec);

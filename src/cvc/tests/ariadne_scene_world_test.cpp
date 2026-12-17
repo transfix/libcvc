@@ -53,6 +53,7 @@
 #include <cvc/core/world_clock.h>
 #include <cvc/geometry/geometry_file_io.h> // write_geometry: a node source on disk
 #include <cvc/geometry/height_field.h>
+#include <cvc/model/model.h>         // SH17d-6f a building library, as a process sends it
 #include <cvc/model/model_file_io.h> // can_write_model_to_memory: a bundle test
 #include <cvc/nav/coef_mlp.h>
 #include <cvc/nav/coef_train.h> // training_scene: the trainer's vehicle
@@ -71,6 +72,7 @@
 #include <cvc/physics/world_geometry.h> // wet_friction
 #include <cvc/state/state.h>
 #include <cvc/state/state_cluster_shard.h> // GB5: a joined lab's room_call_client
+#include <cvc/volume/volume.h>             // SH17d-6f a DEM, as a process sends it
 #include <cvc/world/city_bundle.h>         // SC1: Austin's joiners, on a real bundle
 #include <cvc/world/model_assets.h>        // a theme's models as catalog entries
 #include <cvc/world/npy.h>                 // a DEM for a world identity test
@@ -14514,6 +14516,236 @@ TEST(AriadneWorldIdentity, ATerrainFileIsAnInputByItsBytesNotItsPath) {
   fs::remove_all(base);
 }
 
+// ---- SH17d-6f a generated world's files, parsed in its application's process ----
+
+namespace {
+
+// A document in `dir` whose generated_world node `world` has the `terrain` generator and a DEM,
+// dem.npy, as its terrain_file, and `extra` lines of props after.
+fs::path world_files_doc(const fs::path &dir, const std::string &terrain,
+                         const std::string &extra = std::string()) {
+  fs::create_directories(dir);
+  std::vector<float> h;
+  for (int r = 0; r < 9; ++r)
+    for (int c = 0; c < 11; ++c)
+      h.push_back(float(20.0 + 0.8 * c + 0.3 * r + std::sin(0.9 * r * c)));
+  cvc::world::write_npy((dir / "dem.npy").string(), h, 9, 11);
+  const fs::path doc = dir / "world.ari";
+  std::ofstream(doc) << "scene:\n"
+                        "  physics: {}\n"
+                        "  nodes:\n"
+                        "    - node: world\n"
+                        "      type: generated_world\n"
+                        "      seed: 3\n"
+                        "      half: 100\n"
+                        "      trees: 2\n"
+                        "      rocks: 1\n"
+                        "      buildings: 6\n"
+                        "      terrain: "
+                     << terrain << "\n      terrain_file: dem.npy\n"
+                     << extra;
+  return doc;
+}
+
+// A sandbox process's route as a test sees it: what it is asked, answered as the process answers,
+// the bytes read with its readers (dem_from_bytes, scene_model_from_bytes).
+struct RecordingRoute {
+  std::vector<SceneSourceAsk> asks;
+  SceneSourceRoute route() {
+    return [this](cvc::app &a, const SceneSourceAsk &ask) {
+      asks.push_back(ask);
+      SceneSourceDecoded d;
+      if (ask.as == "dem")
+        d.volume = std::make_shared<const cvc::volume>(dem_from_bytes(a, ask.name, *ask.bytes));
+      else if (ask.as == "model")
+        d.model = std::make_shared<const cvc::model>(
+            scene_model_from_bytes(a, ask.name, *ask.bytes, !ask.sandbox.empty()));
+      else
+        throw std::runtime_error("asked for as '" + ask.as + "'");
+      return d;
+    };
+  }
+};
+
+} // namespace
+
+// The DEM of a generated world in an application's process of its own is read there, asked as the
+// node's terrain_file under the name its document gives it, and makes the world the file makes
+// here: the same spec (the same bytes), the same ground.
+TEST(AriadneWorldFiles, AWorldInItsOwnProcessHasItsDemReadThere) {
+  REQUIRE_YAML();
+  const fs::path dir = cvc_test::process_temp_path("ariadne_world_files_dem");
+  const fs::path doc = world_files_doc(dir, "dem");
+  std::string id_here;
+  std::shared_ptr<const cvc::world::generated_world> here;
+  {
+    cvc::app app;
+    LoadResult r = load_file(app, doc.string());
+    ASSERT_TRUE(r.ok) << r.error;
+    std::vector<std::string> warnings;
+    std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+    ASSERT_NE(w, nullptr);
+    here = w->generated_world("world");
+    id_here = w->world_id("world");
+  }
+  cvc::app app;
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  stamp_scene_process(r.scene, "ui.p");
+  RecordingRoute rec;
+  set_scene_source_route(app, "ui.p", rec.route());
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  EXPECT_TRUE(warnings.empty()) << ::testing::PrintToString(warnings);
+  ASSERT_EQ(rec.asks.size(), 1u) << val(app, "world.status");
+  EXPECT_EQ(rec.asks[0].as, "dem");
+  EXPECT_EQ(rec.asks[0].key, "terrain_file");
+  EXPECT_EQ(rec.asks[0].uri, "dem.npy");
+  EXPECT_EQ(rec.asks[0].node, "world");
+  EXPECT_EQ(rec.asks[0].name, "dem.npy");
+  ASSERT_TRUE(rec.asks[0].bytes);
+  const std::shared_ptr<const cvc::world::generated_world> there = w->generated_world("world");
+  ASSERT_TRUE(here && there);
+  EXPECT_EQ(there->params.terrain, "dem");
+  EXPECT_FALSE(id_here.empty());
+  EXPECT_EQ(w->world_id("world"), id_here);
+  for (const double x : {-90.0, -20.0, 0.0, 45.0, 95.0})
+    for (const double y : {-80.0, 5.0, 85.0})
+      EXPECT_EQ(there->height(x, y), here->height(x, y)) << x << "," << y;
+  set_scene_source_route(app, "ui.p", {});
+  w.reset();
+  fs::remove_all(dir);
+}
+
+// With no process running, its world is not made from the DEM: it says why, as for any generator
+// that fails, and starts from the default ground. Nothing is read here instead.
+TEST(AriadneWorldFiles, WithNoProcessRunningItsWorldSaysSo) {
+  REQUIRE_YAML();
+  const fs::path dir = cvc_test::process_temp_path("ariadne_world_files_none");
+  const fs::path doc = world_files_doc(dir, "dem");
+  cvc::app app;
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  stamp_scene_process(r.scene, "ui.p");
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  EXPECT_TRUE(any_contains(warnings, "terrain_file 'dem.npy': its sandbox process is not running"))
+      << ::testing::PrintToString(warnings);
+  ASSERT_TRUE(w->generated_world("world"));
+  EXPECT_EQ(w->generated_world("world")->params.terrain, "fbm");
+  w.reset();
+  fs::remove_all(dir);
+}
+
+// Another generator's terrain_file is not read in its process: a generator the host registered
+// takes the path, and would parse it here. It is refused by name, and nothing is asked.
+TEST(AriadneWorldFiles, AnotherGeneratorsTerrainFileIsRefusedInItsProcess) {
+  REQUIRE_YAML();
+  const fs::path dir = cvc_test::process_temp_path("ariadne_world_files_fbm");
+  const fs::path doc = world_files_doc(dir, "fbm");
+  cvc::app app;
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  stamp_scene_process(r.scene, "ui.p");
+  RecordingRoute rec;
+  set_scene_source_route(app, "ui.p", rec.route());
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  EXPECT_TRUE(
+      any_contains(warnings, "its 'fbm' generator's file is not read in its sandbox process"))
+      << ::testing::PrintToString(warnings);
+  EXPECT_TRUE(rec.asks.empty());
+  set_scene_source_route(app, "ui.p", {});
+  w.reset();
+  fs::remove_all(dir);
+}
+
+// Its building library is parsed in its process too, asked as the node's building_library. One
+// the process cannot read is warned of by name, and the world is made with the libraries every
+// host looks in (this host's own), here none: its spec names no library.
+TEST(AriadneWorldFiles, ItsBuildingLibraryIsParsedInItsProcess) {
+  REQUIRE_YAML();
+  const fs::path dir = cvc_test::process_temp_path("ariadne_world_files_library");
+  const fs::path doc = world_files_doc(dir, "dem", "      building_library: town.glb\n");
+  std::ofstream(dir / "town.glb", std::ios::binary) << "no model at all";
+  cvc::app app;
+  LoadResult r = load_file(app, doc.string());
+  ASSERT_TRUE(r.ok) << r.error;
+  stamp_scene_process(r.scene, "ui.p");
+  RecordingRoute rec;
+  set_scene_source_route(app, "ui.p", rec.route());
+  std::vector<std::string> warnings;
+  std::unique_ptr<SceneWorld> w = SceneWorld::from_scene(app, r.scene, "", "", &warnings);
+  ASSERT_NE(w, nullptr);
+  ASSERT_EQ(rec.asks.size(), 2u) << ::testing::PrintToString(warnings);
+  EXPECT_EQ(rec.asks[0].as, "model");
+  EXPECT_EQ(rec.asks[0].key, "building_library");
+  EXPECT_EQ(rec.asks[0].uri, "town.glb");
+  EXPECT_EQ(rec.asks[0].node, "world");
+  EXPECT_EQ(rec.asks[1].as, "dem");
+  EXPECT_TRUE(any_contains(warnings, "generated_world 'world': building_library 'town.glb': "))
+      << ::testing::PrintToString(warnings);
+  EXPECT_EQ(w->world_spec("world").inputs.count(cvc::world::world_input_building_library), 0u);
+  ASSERT_TRUE(w->generated_world("world"));
+  EXPECT_EQ(w->generated_world("world")->params.terrain, "dem");
+  set_scene_source_route(app, "ui.p", {});
+  w.reset();
+  fs::remove_all(dir);
+}
+
+// A world dataset (data: { generate: generated_world }) asked for by an application in a process
+// of its own (DataSpec::process) has its DEM read there too, under its store node, and is the
+// dataset made here. With no process running it fails saying so.
+TEST(AriadneWorldFiles, AWorldDatasetOfAProcessHasItsDemReadThere) {
+  const fs::path dir = cvc_test::process_temp_path("ariadne_world_files_dataset");
+  world_files_doc(dir, "dem");
+  DataSpec spec;
+  spec.name = "w";
+  spec.generate = "generated_world";
+  spec.base = dir.generic_string();
+  spec.params = R"({"seed": 3, "half": 100, "trees": 2, "rocks": 1, "buildings": 0,
+                    "terrain": "dem", "terrain_file": "dem.npy"})";
+  const std::vector<cvc::archive::file> none; // a generator reads no files of its own
+  cvc::app a;
+  DataDecode dh{a, spec, "data.w", none};
+  const std::vector<cvc::archive::file> here = generated_world_dataset(dh);
+
+  spec.process = "ui.p";
+  cvc::app b;
+  RecordingRoute rec;
+  set_scene_source_route(b, "ui.p", rec.route());
+  DataDecode dt{b, spec, "data.w", none};
+  const std::vector<cvc::archive::file> there = generated_world_dataset(dt);
+  ASSERT_EQ(rec.asks.size(), 1u);
+  EXPECT_EQ(rec.asks[0].as, "dem");
+  EXPECT_EQ(rec.asks[0].key, "terrain_file");
+  EXPECT_EQ(rec.asks[0].node, "data.w");
+  EXPECT_EQ(rec.asks[0].uri, "dem.npy");
+  ASSERT_EQ(there.size(), here.size());
+  for (std::size_t i = 0; i < here.size(); ++i) {
+    EXPECT_EQ(there[i].path, here[i].path);
+    ASSERT_TRUE(here[i].bytes && there[i].bytes) << here[i].path;
+    EXPECT_TRUE(*there[i].bytes == *here[i].bytes) << here[i].path;
+  }
+  set_scene_source_route(b, "ui.p", {});
+
+  cvc::app c;
+  DataDecode dn{c, spec, "data.w", none};
+  try {
+    generated_world_dataset(dn);
+    ADD_FAILURE() << "made with no process running";
+  } catch (const std::exception &e) {
+    EXPECT_NE(
+        std::string(e.what()).find("terrain_file 'dem.npy': its sandbox process is not running"),
+        std::string::npos)
+        << e.what();
+  }
+  fs::remove_all(dir);
+}
+
 TEST(AriadneWorldGym, EachEpisodeNamesItsWorldById) {
   REQUIRE_YAML();
   if (!jolt())
@@ -15569,4 +15801,199 @@ TEST(AriadneWorldVehicles, AnEntityKeepsALegOfNavStatsOnItsNavigator) {
   ASSERT_TRUE(of(a).placed) << "a host's entities outlive a restart";
   EXPECT_FALSE(v->nav_stats(a, ep)) << "the leg ended with its navigator";
   EXPECT_TRUE(v->save_state());
+}
+
+// The navigators plan in the world's nav scale (set_nav_scale; nav's normalized units per metre,
+// 0.05 by default): the frame a nav@1 policy sees the world in, which must be the one it was
+// trained in (GRL-SNAM's policy at 1/300; pycvc_gl.cars --nav-scale). A new scale makes the
+// navigators again in it and every vehicle goes back to its start; in metres nothing changes: the
+// navigator's reach, vehicle and settings (<prefix>.nav), and a car's drive to its goal.
+TEST(AriadneWorldVehicles, TheNavigatorsPlanAtTheWorldsNavScale) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles + kGymSquare;
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("nav_scale", doc).string());
+  art.drain();
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  v->set_wander(false);
+  const auto tick = [&] {
+    art.step_world(cvc::kSimTickQuanta);
+    art.drain();
+  };
+  const auto of = [&](std::uint64_t id) {
+    for (const entity_info &e : v->entities())
+      if (e.id == id)
+        return e;
+    return entity_info{};
+  };
+  EXPECT_DOUBLE_EQ(v->nav_scale(), 0.05) << "libcvc's nav demos' frame by default";
+  EXPECT_THROW(v->set_nav_scale(0.0), std::invalid_argument);
+  EXPECT_THROW(v->set_nav_scale(-1.0), std::invalid_argument);
+  EXPECT_THROW(v->set_nav_scale(std::numeric_limits<double>::quiet_NaN()), std::invalid_argument);
+  EXPECT_DOUBLE_EQ(v->nav_scale(), 0.05) << "a refused scale changes nothing";
+
+  entity_spec s;
+  s.archetype = "humvee";
+  s.plant = "kinematic";
+  s.controller = "nav@1";
+  s.placed = true;
+  s.x = 0.0;
+  s.y = -25.0;
+  s.yaw = 1.5707963267948966; // facing +y, toward its goal
+  std::string why;
+  const std::uint64_t id = v->spawn(s, &why);
+  ASSERT_NE(id, 0u) << why;
+  // Drive it from its start to (0, 15), 40 m ahead: how long it took (s), its top speed (m/s).
+  struct drive {
+    double seconds = -1.0, top = 0.0, start_y = 0.0;
+  };
+  const auto drive_to_goal = [&] {
+    drive out;
+    for (int i = 0; i < 50 && !of(id).placed; ++i)
+      tick();
+    EXPECT_TRUE(of(id).placed);
+    out.start_y = of(id).y;
+    EXPECT_TRUE(v->set_goal(id, 0.0, 15.0));
+    for (int k = 1; k <= 600; ++k) { // 35 s
+      tick();
+      const entity_info e = of(id);
+      out.top = std::max(out.top, std::fabs(e.speed));
+      if (e.reached) {
+        out.seconds = k * cvc::kSimTick; // s: a tick() is one
+        break;
+      }
+    }
+    return out;
+  };
+
+  const drive at_05 = drive_to_goal();
+  const navigator_params n05 = v->navigator();
+  ASSERT_TRUE(n05.ready);
+  EXPECT_DOUBLE_EQ(n05.scale, 0.05);
+  const double reach05 = of(id).reach;
+
+  // GRL-SNAM's policy's frame: the navigators are made again in it, at once.
+  v->set_nav_scale(1.0 / 300.0);
+  EXPECT_DOUBLE_EQ(v->nav_scale(), 1.0 / 300.0);
+  const navigator_params n300 = v->navigator();
+  ASSERT_TRUE(n300.ready);
+  EXPECT_DOUBLE_EQ(n300.scale, 1.0 / 300.0);
+  // The same navigator in metres: its reach, and its vehicle (normalized units over the scale).
+  EXPECT_NEAR(n300.reach, n05.reach, 1e-4);
+  EXPECT_NEAR(n300.vmax / n300.scale, n05.vmax / n05.scale, 1e-3);
+  EXPECT_NEAR(n300.rr / n300.scale, n05.rr / n05.scale, 1e-4);
+  EXPECT_NEAR(n300.L / n300.scale, n05.L / n05.scale, 1e-4);
+  EXPECT_NEAR(n300.a_max / n300.scale, n05.a_max / n05.scale, 1e-3);
+  EXPECT_NEAR(n300.vmax / n05.vmax, 1.0 / 15.0, 1e-5)
+      << "in nav's own units the vehicle is 15 times smaller";
+  // The navigator itself is in the frame: the settings it seeds under <prefix>.nav are in metres,
+  // converted with its own config's scale (sim_world::pull), so they read as at 0.05.
+  v->set_nav_keys(true, "probe");
+  v->pull_nav_keys();
+  EXPECT_NEAR(std::stod(val(app, "probe.nav.reach_tol")), n05.reach, 1e-3);
+  EXPECT_NEAR(std::stod(val(app, "probe.nav.vehicle.vmax")), n05.vmax / n05.scale, 1e-2);
+  EXPECT_NEAR(std::stod(val(app, "probe.nav.vehicle.wheelbase")), n05.L / n05.scale, 1e-3);
+  v->set_nav_keys(false);
+
+  const drive at_300 = drive_to_goal();
+  EXPECT_NEAR(at_300.start_y, at_05.start_y, 0.5) << "it went back to its start";
+  EXPECT_NEAR(of(id).reach, reach05, 1e-6);
+  std::printf("  nav scale: 0.05 reached its goal 40 m off in %.2f s (top %.1f m/s); 1/300 in %.2f "
+              "s (top %.1f m/s)\n",
+              at_05.seconds, at_05.top, at_300.seconds, at_300.top);
+  ASSERT_GT(at_05.seconds, 0.0) << "at 0.05 it got there";
+  ASSERT_GT(at_300.seconds, 0.0) << "at 1/300 it got there too";
+  const double vmax = n05.vmax / n05.scale + 0.5;
+  EXPECT_LE(at_05.top, vmax);
+  EXPECT_LE(at_300.top, vmax) << "no faster in metres: its envelope is the same";
+  EXPECT_GT(at_300.top, 2.0) << "and it drove";
+  // Made the same way, it would drive the same; a frame off by 15 would not (the drive's bicycle
+  // integrates in nav's units, the plant places it in metres).
+  EXPECT_NEAR(at_300.seconds, at_05.seconds, 0.5 * at_05.seconds);
+
+  // A saved state is the navigators' in their frame: it restores only at that scale.
+  const WorldVehicles::saved_state saved = v->save_state();
+  ASSERT_TRUE(saved);
+  v->set_nav_scale(0.05);
+  try {
+    v->restore_state(saved);
+    ADD_FAILURE() << "restored at another scale";
+  } catch (const std::runtime_error &ex) {
+    EXPECT_NE(std::string(ex.what()).find("units per metre"), std::string::npos) << ex.what();
+  }
+}
+
+// A vehicle far from its goal gets there and parks at any nav scale: the carrot FSM judges its
+// progress in metres. At 1/300 a Humvee covers 0.08 normalized units a second, so the FSM's
+// 0.15 units in 40 ticks (45 m there) took it for stalled about 110 ticks in; it followed a wall
+// that was not there and circled its goal ~40 m out. set_goal tracks the vehicle
+// (sim_world::retarget), the branch that test is in. A 40 m drive arrives before it trips.
+TEST(AriadneWorldVehicles, AVehicleFarFromItsGoalParksThereAtAnyNavScale) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles + kGymSquare;
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  cvc::app app;
+  AppRuntime art(app, "");
+  art.load(write_doc("nav_scale_far", doc).string());
+  art.drain();
+  ASSERT_NE(art.scene_world(), nullptr);
+  WorldVehicles *v = art.scene_world()->vehicles();
+  ASSERT_NE(v, nullptr);
+  v->set_wander(false);
+  const auto tick = [&] {
+    art.step_world(cvc::kSimTickQuanta);
+    art.drain();
+  };
+  const auto of = [&](std::uint64_t id) {
+    for (const entity_info &e : v->entities())
+      if (e.id == id)
+        return e;
+    return entity_info{};
+  };
+  entity_spec s;
+  s.archetype = "humvee";
+  s.plant = "kinematic";
+  s.controller = "nav@1";
+  s.placed = true;
+  s.x = 0.0;
+  s.y = -50.0;
+  s.yaw = 1.5707963267948966; // facing +y, toward its goal
+  std::string why;
+  const std::uint64_t id = v->spawn(s, &why);
+  ASSERT_NE(id, 0u) << why;
+  const double gx = 0.0, gy = 45.0; // 95 m ahead
+  std::vector<double> seconds;
+  for (const double scale : {0.05, 0.01, 1.0 / 300.0}) {
+    v->set_nav_scale(scale); // a new scale sends it back to its start
+    for (int i = 0; i < 50 && !of(id).placed; ++i)
+      tick();
+    ASSERT_TRUE(of(id).placed);
+    ASSERT_TRUE(v->set_goal(id, gx, gy));
+    double closest = 1e9, t = -1.0;
+    for (int k = 1; k <= 900; ++k) { // 52 s
+      tick();
+      const entity_info e = of(id);
+      closest = std::min(closest, std::hypot(e.x - gx, e.y - gy));
+      if (e.reached && t < 0.0)
+        t = k * cvc::kSimTick;
+    }
+    const entity_info e = of(id);
+    const double off = std::hypot(e.x - gx, e.y - gy);
+    std::printf("  nav scale %.5f: 95 m in %.2f s, closest %.1f m, parked %.1f m off at %.2f m/s\n",
+                scale, t, closest, off, e.speed);
+    EXPECT_GT(t, 0.0) << "at nav scale " << scale << " it got there (closest " << closest << " m)";
+    EXPECT_LT(off, 5.0) << "at nav scale " << scale << " it parked at its goal";
+    EXPECT_LT(std::fabs(e.speed), 0.5) << "at nav scale " << scale;
+    seconds.push_back(t);
+  }
+  // The same drive in metres, whatever frame it plans in.
+  EXPECT_NEAR(seconds[2], seconds[0], 0.5 * seconds[0]);
 }

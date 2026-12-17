@@ -1,0 +1,181 @@
+# mol_dock_panel.ari — GENERATED from cvc::param_table<cvc::mol::dock_params> (inc/cvc/mol/dock.h)
+# by cvc::param_panel_ari (inc/cvc/core/param_panel.h). Do not edit: src/cvc/tests/param_panel_test.cpp
+# fails when it is not current, and writes it again when run with CVC_WRITE_PARAM_PANELS=1.
+#
+# One widget per field, in table order, bound to <keys>.<field>: the keys the table's
+# params_to_state and params_from_state read and seed (docs/PORT_PARAMETERS.md).
+#
+# Units:
+#   mol_dock_panel   a window: args keys, title, id; slots before and after the widgets
+#   mol_dock_params  the widgets alone, to include in a window of your own: args keys
+#
+# Args (every one has a default, so a bare include works):
+#   keys   the key root the fields sit under (default mol_dock)
+#   title  the window's title (default F2Dock run)
+#   id     the instance id: the window's geometry persists under tree.<id> (default mol_dock_panel)
+#
+# Use it:
+#     import: cvc://components/params/mol_dock_panel.ari
+#     windows:
+#       - include: mol_dock_panel
+#         args: { keys: mol_dock }
+#         slots:
+#           after:
+#             - button: Run
+#               on: ...
+
+units:
+  mol_dock_params:
+    args: { keys: "mol_dock" }
+    type: group
+    children:
+      - combo: "Complex"
+        bind: "{keys}.complex"
+        options: ["Antibody", "Enzyme", "Generic", "Unknown"]
+        values: ["antibody", "enzyme", "generic", "unknown"]
+        def: "unknown"
+        tooltip: "complex: what the molecules are to each other: antibody (A), enzyme (E), generic (G) or unknown (U), whose preset weights apply_complex_preset gives"
+      - checkbox: "Bound"
+        bind: "{keys}.bound"
+        def: false
+        tooltip: "bound: the molecules come from the bound complex, so a redocking run"
+      - slider_int: "Rotation separation"
+        bind: "{keys}.rotation_separation"
+        lo: 1
+        hi: 180
+        range: key
+        def: 15
+        tooltip: "rotation_separation: the rotation set's separation: the file deg<NN>.mtx (4, 6, 8, 10, 12, 15 or 20 ship with F2Dock) (°; 1 .. 180)"
+      - input_int: "Rotations"
+        bind: "{keys}.rotations"
+        lo: 1
+        hi: 2147483647
+        def: 54000
+        tooltip: "rotations: how many of the rotation set's rotations are scanned (1 .. )"
+      - slider_float: "Grid spacing"
+        bind: "{keys}.grid_spacing"
+        lo: 0
+        hi: 12
+        range: key
+        fmt: "%g"
+        def: 1.2
+        tooltip: "grid_spacing: the Gaussian grid's spacing (Å; 0 .. ); the table sets no other end, so the slider's is a guess"
+      - input_int: "Solutions"
+        bind: "{keys}.solutions"
+        lo: 1
+        hi: 2147483647
+        def: 20000
+        tooltip: "solutions: how many poses the run keeps (1 .. )"
+      - slider_int: "Peaks per rotation"
+        bind: "{keys}.peaks_per_rotation"
+        lo: 1
+        hi: 10
+        range: key
+        def: 1
+        tooltip: "peaks_per_rotation: the peaks kept from each rotation's correlation (1 .. 10)"
+      - slider_float: "Skin skin weight"
+        bind: "{keys}.skin_skin_weight"
+        lo: -7
+        hi: 7
+        range: key
+        fmt: "%g"
+        def: 0.7
+        tooltip: "skin_skin_weight: the skin-skin term's weight in the score; the table sets no range, so the slider's is a guess"
+      - slider_float: "Core core weight"
+        bind: "{keys}.core_core_weight"
+        lo: -170
+        hi: 170
+        range: key
+        fmt: "%g"
+        def: 17
+        tooltip: "core_core_weight: the core-core term's weight; the table sets no range, so the slider's is a guess"
+      - slider_float: "Skin core weight"
+        bind: "{keys}.skin_core_weight"
+        lo: -2
+        hi: 2
+        range: key
+        fmt: "%g"
+        def: -0.2
+        tooltip: "skin_core_weight: the skin-core term's weight (a penalty: negative); the table sets no range, so the slider's is a guess"
+      - slider_float: "Elec weight"
+        bind: "{keys}.elec_weight"
+        lo: -8.6
+        hi: 8.6
+        range: key
+        fmt: "%g"
+        def: 0.86
+        tooltip: "elec_weight: the electrostatics term's weight; the table sets no range, so the slider's is a guess"
+      - slider_float: "Hbond weight"
+        bind: "{keys}.hbond_weight"
+        lo: -1
+        hi: 1
+        range: key
+        fmt: "%g"
+        def: 0
+        tooltip: "hbond_weight: the hydrogen-bonding term's weight; the table sets no range, so the slider's is a guess"
+      - slider_float: "Hydrophobicity weight"
+        bind: "{keys}.hydrophobicity_weight"
+        lo: -85
+        hi: 85
+        range: key
+        fmt: "%g"
+        def: 8.5
+        tooltip: "hydrophobicity_weight: the hydrophobicity term's weight; the table sets no range, so the slider's is a guess"
+      - slider_float: "Simple charge weight"
+        bind: "{keys}.simple_charge_weight"
+        lo: -20
+        hi: 20
+        range: key
+        fmt: "%g"
+        def: 2
+        tooltip: "simple_charge_weight: the simple charge complementarity term's weight; the table sets no range, so the slider's is a guess"
+      - checkbox: "Clash filter"
+        bind: "{keys}.clash_filter"
+        def: true
+        tooltip: "clash_filter: drop poses whose atoms clash"
+      - checkbox: "Vdw filter"
+        bind: "{keys}.vdw_filter"
+        def: true
+        tooltip: "vdw_filter: score poses by a Lennard-Jones potential"
+      - checkbox: "Pseudo gsol filter"
+        bind: "{keys}.pseudo_gsol_filter"
+        def: true
+        tooltip: "pseudo_gsol_filter: score poses by the pseudo-Gsol desolvation term"
+      - checkbox: "Dispersion filter"
+        bind: "{keys}.dispersion_filter"
+        def: false
+        tooltip: "dispersion_filter: score poses by the dispersion energy term"
+      - checkbox: "Basic rerank"
+        bind: "{keys}.basic_rerank"
+        def: false
+        tooltip: "basic_rerank: rerank the poses inside F2Dock, before GB-Rerank"
+      - input_int: "Threads"
+        bind: "{keys}.threads"
+        lo: 1
+        hi: 2147483647
+        def: 4
+        tooltip: "threads: worker threads the run asks for (1 .. )"
+      - checkbox: "Break down scores"
+        bind: "{keys}.break_down_scores"
+        def: false
+        tooltip: "break_down_scores: write the score's parts: the 32-column table, not the 29-column one"
+      - checkbox: "Rerank"
+        bind: "{keys}.rerank"
+        def: false
+        tooltip: "rerank: GB-Rerank the top poses after the run"
+      - input_int: "Rerank count"
+        bind: "{keys}.rerank_count"
+        lo: 0
+        hi: 2147483647
+        def: 2000
+        tooltip: "rerank_count: how many of the top poses GB-Rerank takes (0 .. )"
+
+  mol_dock_panel:
+    args: { keys: "mol_dock", title: "F2Dock run", id: mol_dock_panel }
+    window: "{title}"
+    id: "{id}"
+    children:
+      - slot: before
+      - include: mol_dock_params
+        args: { keys: "{keys}" }
+      - slot: after

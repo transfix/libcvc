@@ -669,7 +669,8 @@ process stops.
 - **Procedural nodes.** Nodes whose parameters make the shell compute (L-systems, swarms, water,
   weather, vehicles, physics bodies) get caps on those parameters for an out-of-process mount, in
   SH17d. Examples: an L-system's iterations, a swarm's count, a body count. Past a cap, the node is
-  refused by name, not built.
+  refused by name, not built. (As built in SH17d-6b, 5.5: the caps' table is `scene_caps.h`, and a
+  live key a program writes later is read at its cap.)
 - **Heavy parts.** Meshes, textures, volumes, decoded datasets, pictures, rasters and video frames
   are decoded in the sandbox process (4.6), then cross as typed buffers.
 - **The world clock and physics** (SH3) stay in the shell, fed by the scene's state and the
@@ -707,9 +708,14 @@ process stops.
 - **Rasters and streams**: `raster-*` painting and granted `stream-*` verbs run in the sandbox
   process. Each published frame crosses as a picture. (As built, a raster's frames cross as the
   `rgba8.patch` frames they are in process, checked in the shell; 5.5, SH17d-5.)
-- **Scene sources**: `source: { file }`, material textures, SDF meshes and assets.
-- **mesh_lab's PDB surface.**
-- **SceneWorld's body meshes** on a host without GL (`scene_world.cpp:1263-1273`).
+- **Scene sources**: `source: { file }`, material textures, SDF meshes and assets. (As built,
+  each file the shell fetched crosses as bytes, and the shell builds its nodes from what comes
+  back; 5.5, SH17d-6a.)
+- **mesh_lab's PDB surface.** (As built, the molecule's surface is made in the process from the
+  file's bytes and crosses as a mesh, as mesh_lab's and fe_lab's other source files do; 5.5,
+  SH17d-6c.)
+- **SceneWorld's body meshes** on a host without GL (`scene_world.cpp:1263-1273`). (As built,
+  they are the scene's nodes' meshes, so they come from the process too; SH17d-6a.)
 
 **In the shell:**
 
@@ -881,6 +887,14 @@ then the badge says *not isolated* there. NetBSD and Haiku have no equivalent.
 **Where no OS confinement exists** (SH17-Q9): NetBSD, Haiku, an untested BSD, or a Linux with none
 of user namespaces, seccomp or Landlock. The application runs in process under SH12, and its badge
 says *not isolated*. A setting refuses such documents instead.
+
+**Until SH17e confines it** (Joe, 2026-12-13): the badge comes before SH17e, not with it. An entry
+whose sandbox process the OS does not confine says *not isolated* on its badge.
+`SandboxProcess::confined()` answers that, and is false on every platform until SH17e. So every
+entry with a process of its own says *not isolated* today: the shell reads `confined()` each time
+one of its processes answers (its first, one opened again after Quit, the one it moved out to,
+4.14). `processes.own` stays off by default (SH17-Q10). SH17e makes `confined()` true on a platform
+once the confinement above is applied and checked before `Hello`, and the badge goes there.
 
 **arigl-web** (SH17-Q15).
 
@@ -1183,7 +1197,7 @@ programs or drawing, as section 1 of the shell doc requires.
 | SH17b | `state_transport_pipe` on the `Frame` wire; the replicating shard; the `mount_write_gate` with links, types, owners, HLC stamping, rates and the memory cap; the read scope and the holes' values; the subtree's snapshot on open; `fuzz_sh17_pipe`; the bench point `sh17.roundtrip`; the frame-count latency test. Needs SH17-Q14's escape fixes merged | writes under the mount cross both ways; each is refused and counted: a write outside the mount, one through a link to outside, one to a shell-owned key, a delegation, an unlisted `type_name`, an oversize frame, an oversize value, a write past the memory cap; a refused write outside the mount gets no value back; a far-future HLC is restamped; a write through a granted read-write hole lands, and one through a read-only hole does not; a hole's target change reaches the child; the backlog limit stops the application; a reopened mount's state arrives, with no key from outside the mount; every unlisted `Frame` kind closes the pipe; the transport passes the suite the gRPC and WS transports pass (`state_transport_*_test`); the fuzz smoke pass; the click's write by frame N+1; the bench is recorded |
 | SH17c | Programs in the sandbox process: the program host factored out of `Runtime::Impl`; `define` and `start` (init with windows held as *starting*, the resident, actions, and every other started program by the rule of 4.3); spawned and forked children; host verbs as calls through the call gate, with its quantities; the `has?` table; handles and file capabilities; notifications; ticks and the accounts; pushed `ps` rows and `kill`; signals and shutdown; Quit kills spawned children | every SH12 refusal in `ariadne_sandbox_test` holds out of process, with the same text; each of 4.3's differences, as stated there; a granted verb works, and a withdrawn one refuses at its next call; each quantity of the call gate refuses its excess; `(ps)` is confined and merged; a busy loop leaves the shell's frame time unchanged and posts the notice; Kill from `processes.ari`; hot reload sends a new `define` and keeps an unchanged resident; Restart; SIGTERM reaches a handler, then the child is killed after 2 s; the tmux runs on FTXUI and tvision; `init:`'s windows are held, then shown; a request.open with no input before it is dropped |
 | SH17d | Readers in the sandbox process, each reading from memory (OFF, RawIV, MRC, Assimp's embedded textures, scene sources and SDF meshes made to take bytes): data entries, routed pictures and players (decode there, present here, sound as PCM), rasters and streams as pictures, scene sources (the `realize_scene` split), mesh_lab, SceneWorld meshes, the decode-only process for icons; brokered file reads and proxied fetches; the validators and caps of 4.6, each against the memory cap; the write gate's buffer codecs (4.5's Type rule, staged in SH17b: SH17b's gate refuses every `set_data`; SH17d admits each codec with its validator, `MountWriteGate::set_codecs`, 5.2); procedural nodes' parameter caps; the mount's memory counting its buffers; shared memory only if measured | each format is decoded out of process and drawn as in process (the SH3 and SH12 goldens); a video plays in sync with its sound; each is refused, by name: a malformed buffer header, an index out of range, an oversize image, a buffer codec's `set_data` whose header claims more than its bytes hold (refused before any allocation), a buffer past the remaining memory cap, a procedural parameter past its cap; a crash injected in a decoder (a test-only format) stops only that application; the memory cap counts a loaded volume; SH1's shipped-examples check passes with SH17 on; `ari` shows a picture |
-| SH17e | The OS sandbox: the Windows token, job and mitigations; Linux seccomp, namespaces or Landlock, rlimits and the delegated cgroup; the macOS profile and footprint watch; OpenBSD and FreeBSD, untested until a BSD leg exists; the confinement check before `Hello`; the *not isolated* badge and the refusal setting; then the setting on by default where confinement exists. Needs SH17d, so that the readers run under confinement before it is on by default | a test-only probe build of `ari-sandbox` (`CVC_SH17_PROBES`) tries each of these from inside: open a file, connect a socket, start a process, allocate past the cap, open another process, read the clipboard, map executable memory. Each is denied or kills the process. CI legs: Windows; macOS; Linux on the namespace path; Linux with seccomp and Landlock alone (Ubuntu 24.04's AppArmor default). SH17c's and SH17d's suites run again under confinement |
+| SH17e | The OS sandbox: the Windows token, job and mitigations; Linux seccomp, namespaces or Landlock, rlimits and the delegated cgroup; the macOS profile and footprint watch; OpenBSD and FreeBSD, untested until a BSD leg exists; the confinement check before `Hello`, which makes `SandboxProcess::confined()` true there and takes off the *not isolated* badge that every entry with a process of its own has until then (4.7); the refusal setting; then the setting on by default where confinement exists. Needs SH17d, so that the readers run under confinement before it is on by default | a test-only probe build of `ari-sandbox` (`CVC_SH17_PROBES`) tries each of these from inside: open a file, connect a socket, start a process, allocate past the cap, open another process, read the clipboard, map executable memory. Each is denied or kills the process. CI legs: Windows; macOS; Linux on the namespace path; Linux with seccomp and Landlock alone (Ubuntu 24.04's AppArmor default). SH17c's and SH17d's suites run again under confinement |
 | SH17f | Moving a running application out (4.14), on section 6's commits | a family moved mid-run ends as an unmoved one does (results, step counts); scopes that forks share stay shared; parked receivers get their messages; a move is refused while a call is in flight, a lock is held, or an object is shared with the shell, then made once it is free; a failure leaves the in-process family running |
 | SH17g | The golden: `shell_remote_golden` (SH15) run with SH17 on | its own checks, and: the remote document's process is confined (the probes are refused); killing it leaves the feed and nicotina's stand-in running |
 
@@ -2006,7 +2020,10 @@ channel; 3b, the routing.
     then fails saying so.
 - **Left for later.** A typed buffer is copied once more as it is decoded in the shell (the
   registry decodes from a `std::vector`). Generators (`data-generate`) and `DataStore::put` still
-  run in the shell: they are the host's code, not a reader of a stranger's bytes.
+  run in the shell: they are the host's code, not a reader of a stranger's bytes. (Corrected in
+  SH17d-6c: two generators do read one. `mesh` and `sdf` (`register_mesh_data_generator` and
+  `register_sdf_data_generator`, `scene_realize.cpp`) parse a mesh file the document's params
+  name. For an application in a process of its own they move there in SH17d-6e.)
 
 **SH17d-4a: a mount's pictures decoded in its process.** 4.6's second reader: the image cache's
 decode, for every `ImageRequest` whose scope is a mount's that runs in a process of its own.
@@ -2157,6 +2174,294 @@ before.
     and `move_state_refusal` refuses a move while there is data there.)
 - **Left for later.** A raster's `mirror` in the sandbox process. The `stream-*` verbs and a
   player's frames (SH17d-7).
+
+**SH17d-6a: a mounted scene's sources, parsed in the sandbox process.** 4.6's scene sources: the
+files an application's `scene:` nodes name, when the application runs in a process of its own, are
+parsed there. The shell still resolves and fetches each one as before (`resolve_node_file`, with
+the sandbox's checks); what it sends is the file's bytes, and what it builds its nodes from is what
+came back, checked. `realize_scene` is not split: each place that read a file reads it through one
+call that asks the node's process when it has one.
+
+- **Which nodes.** `SceneNode::process`, the scope of the process that parses the node's files.
+  `AppRuntime::sync_mount_scenes` stamps every node of a mount's scene with it
+  (`stamp_scene_process`: the nodes, their children, the assets' sources) when the mount's
+  application has a decode route (`Runtime::sandbox_decodes`), its `scenes:` too, before the
+  adapter realizes them. A mount's scene enters the plan only once its process answered, after
+  `start_sandbox` set its route, so no node of it is realized here first. A node with no process
+  reads here, as before. A built-in mesh (`sandbox_builtin_mesh`: `stanford.bunny`, which the mesh
+  readers make whatever its name) has no file and nothing to parse, so it is made here either way.
+- **Which files** (`scene_geometry.h`): `read_scene_source_mesh`, `read_scene_source_volume` and
+  `read_scene_source_picture`, for:
+  - a `geometry` node's `source: { file }` (`read_scene_node_geometry`), and with it an asset's
+    mesh and SceneWorld's body meshes, on a host with GL or without;
+  - a `volume`, `volren` or `volslice` node's `source: { file }` (`load_node_volume`, cvcGL). A
+    routed `volslice` takes the whole volume rather than the regions it reads here;
+  - an SDF's `mesh:` file: the mesh is parsed there and its SDF made here, from it;
+  - a `material: { texture }`.
+- **The route.** `set_scene_source_route(app, scope, route)`, a per-app table (an `app.slot`), set
+  by `start_sandbox` with the slot's decode route (`SandboxDecodeRoute::scene_route_of`, which holds
+  it weakly). `SandboxDecodeRoute::scene_source` sends a mesh or a volume as a `decode` of one file
+  (SH17d-3's request, its reply pulled and checked the same way, past no more than the mount's
+  memory left), and a picture as SH17d-4a's `picture`, at the full size the caps allow. What it
+  holds counts toward the mount's memory, once per node and key (`scene.<node>.<key>`; SH17d-6d
+  adds the kind, `.<as>`, since a node's mesh and its clips' model are both held).
+- **Never here instead.** A node whose scope has no route, or whose process stopped, is not drawn
+  and warns *its sandbox process is not running*. A reply refused (the reader's own error, a buffer
+  past the memory left, one that is not the kind asked for) is said in the same way, naming the
+  node. Two reads did not cross in 6a, and were refused rather than read here: a model's clips,
+  skins and morph targets, and a DEM heightfield's `file:`. SH17d-6d reads both in the process.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: a mesh, a volume and a texture parsed in a real
+    `ari-sandbox-test` come back as they read here (points and triangles, voxels, pixels) and count
+    for the mount; a node of a scope with no route, or whose route went with its slot, says its
+    process is not running; the reader's error comes back in its own words, and a buffer past the
+    room left is refused; stamping reaches every node, child and asset;
+  - in `ariadne_sandbox_process_test`: a shell whose applications run in their own processes draws
+    a mounted scene's mesh from its process (its node stamped, one decode counted); with the
+    setting off the same mesh is read here;
+  - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a node's mesh, its
+    texture, a volume node and an SDF's mesh are drawn from what the route sent, each asked with its
+    file's bytes by node and key, nothing of them read here; a built-in bunny is made here and not
+    asked for; a node whose process has no route is not drawn and says why.
+- **Left for later**: a model's clips and a DEM's file (SH17d-6d, below); the `mesh` and `sdf` data
+  generators' mesh files, which they parse in the shell (SH17d-6e). Procedural nodes' parameter
+  caps are SH17d-6b's; mesh_lab's and fe_lab's sources and the PDB surface, SH17d-6c's. An
+  application SH17f moved out still has no route, so its scene's files are read here, as its
+  data's are.
+
+**SH17d-6b: procedural nodes' parameter caps.** 4.4's procedural nodes: the shell computes what
+their parameters ask for, so for an application in a process of its own each such parameter has a
+cap. Past one, as the document wrote it, the node is refused by name and not built; a live key a
+program writes later is read at its cap.
+
+- **The caps** (`scene_caps.h`, `scene_param_caps`). Each is well above what the shipped examples
+  ask (80 trees of 4 levels and 3 branches, a 500-tree world, 800 agents on a 120 grid, an SDF of
+  96 a side, 34 bodies in one scene) and well below what would hold the shell's frames:
+
+  | Node type | Parameter | Cap |
+  |---|---|---|
+  | `forest_trees` | `count`, `levels`, `branches` | 500 trees, 5, 4 (its mesh grows as count x (branches + 0.4)^levels) |
+  | `cloud_sky` | `variants`, `layers` | 8, 32 |
+  | `nav_swarm` | `agents` (or its `vehicles:` list's length), `grid` | 5000, 256 a side; a `private` belief at most 16 M cells (agents x grid x grid) |
+  | `generated_world` | `trees`, `rocks`, `buildings`, `tree_gen` (after its preset) | 5000, 2000, 1000, 7 |
+  | `entity_layer` | `promote`, `threshold` | 256, 256 |
+  | `ribbon` | `capacity`, `source: { depth }` | 1,000,000 points, 64 |
+  | any node | an SDF's `dim` | 256 a side |
+  | a scene | nodes with a `body:` | 1024 |
+
+  The types whose work no parameter grows past their realizers' own clamps (`water`'s cells and
+  spray, `weather`'s rain, `swarm_layer`'s segments, `draped_link`'s stations, `wave_sea`,
+  `vehicle_preview`) have none here.
+- **As written.** `refuse_scene_past_caps`, in `AppRuntime::sync_mount_scenes` right after the
+  scene is stamped with its process (SH17d-6a), removes each node past a cap, with its children,
+  and warns *ari: scene node 'forest' (forest_trees): its count 100000 is past its cap of 500
+  trees for an application in a process of its own; it is not built*. Past 1024 nodes with a
+  body, each one more goes the same way. A value that is not a number (a bound one) is left to
+  its realizer, which reads it at its cap.
+- **Live keys.** `scene_cap(n, prop, otherwise)`, the lesser of the cap and the realizer's own:
+  `forest_trees`' `forest.count`, `.levels` and `.branches`; `nav_swarm`'s agents key, and its
+  private belief's cells (`swarm_spec::max_agents`, `max_private_cells`); `generated_world`'s
+  `world.trees`, `.rocks`, `.buildings` and `.tree_gen` (`GeneratedWorldKeys`). A node in the
+  shell's process has no caps here: its realizers' own clamps apply, as before.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: each cap refuses by name past it and not at it, as written
+    (a nav_swarm's grid as written, not as clamped; a generated world's preset within them; a
+    ribbon's `source.depth`; an SDF's `dim` only with an SDF), and a private belief by its cells;
+    nothing is capped in the shell's process; a scene loses the nodes past a cap with their
+    children and keeps the rest, and past 1024 bodies each one more; a generated world's live
+    keys are read at their caps;
+  - in `ariadne_sandbox_process_test`: a mounted scene's forest of 100000 trees is refused by name
+    and never reaches the adapter when its application runs in a process of its own, and is
+    built in the shell's process.
+
+**SH17d-6c: mesh_lab's and fe_lab's sources, and a molecule's surface, made in the process.** The
+two labs read their sources from `source.*` keys their programs may rewrite after the node is
+built, so they read through no SceneNode: a `SourceSpec` now carries the node's id and its
+`SceneNode::process`, and every source file they read goes through the node's process when it has
+one.
+
+- **Which files.** mesh_lab's `source.file` (`load_source_mesh`), fe_lab's volume file
+  (`read_fe_volume`) and its SDF's mesh (`load_source_mesh` again): through
+  `read_scene_source_mesh` and `read_scene_source_volume` for a `SceneSourceOrigin` (`node`,
+  `process`, `sandbox`), the SceneNode overloads' new form. They are placed (turned, flipped,
+  fitted) here, from what came back.
+- **A molecule's surface** (`.pdb`, `.ent`, `.pdb1`, `.cif`, `.mmcif`, `.pqr`, `.xyzr`):
+  `read_scene_source_molecule` asks for `molecule_surface`, a decode kind of the process's own (its
+  `SandboxReaders` app registers it; documents get no new `as:`), with the surface's
+  `blobbiness`, `resolution`, `isovalue` and `hydrogens` as JSON (`MoleculeSurfaceParams`). A
+  decode now carries `params`, a string of at most 4096 bytes (`kSandboxDecodeParams`); a shell
+  from before sends none. There the molecule is read from the bytes
+  (`molecule_surface_from_bytes`: no other molecule format, and no temporary file) and blurred
+  and contoured (`molecule_blur_surface`, which mesh_lab's `molecule_mesh` here now calls too).
+  Only the mesh crosses, checked as a mesh is; the blur's volume never does.
+- **Unchanged.** `sandbox_programs.cpp` and the sandbox's format list: a sandboxed document's
+  mesh_lab reads the formats it read before.
+- **Tested**:
+  - in `ariadne_sandbox_readers_test`: a molecule's surface made in a real `ari-sandbox-test` from
+    the bytes fetched here has the points and triangles of the one made here, with its hydrogens
+    and without; an empty surface's words come back as they are said here; the params cross as
+    JSON and anything else is refused; a decode's params are a string of at most 4096 bytes or
+    none, else a malformed decode; a `.mol2` is refused by name;
+  - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a mesh_lab's mesh, a
+    mesh_lab's molecule (asked as `molecule_surface` with its params) and an fe_lab's volume are
+    drawn from what the route sent, each asked with its file's bytes, nothing of them read here.
+- **Left for later** (SH17d-6e, below): the `mesh` and `sdf` data generators (`data: { generate:
+  mesh }` and `{ generate: sdf }`) parse the mesh file their params name in the shell, for an
+  application in a process of its own too: SH17d-3b counted generators as the host's code, and
+  these two read a stranger's bytes.
+
+**SH17d-6d: a model's clips and a DEM's samples, read in the process.** The two reads SH17d-6a
+refused for a node of an application in a process of its own now cross: an `animations:` clip
+track's model, and a `dem` heightfield's `.npy`.
+
+- **A model.** `read_scene_node_model` reads through `read_scene_source_model`, which asks the
+  node's process for `model`, a decode kind of the process's own (`scene_model_from_bytes`: a
+  format that reads from memory, `.glb`, read so, untrusted for a sandboxed document's; `.off` as
+  one mesh; any other refused by name). It crosses as `cvc.model.v1`, a new codec in
+  `state_volume_codec`: its materials (their names, numbers and texture paths, never a picture),
+  its meshes (each a `cvc.geometry.v1` buffer), their skins and morph targets, its nodes and its
+  clips. `bind_clip` poses the node with it as before. The node draws its mesh as 6a asks for it
+  (`mesh`); the model's own pictures do not cross.
+- **What the shell checks of a model** (`check_buffer`, before the decoder sizes anything):
+  every count against the bytes left; each mesh's buffer as a mesh is checked, against what the
+  caps leave of the vertices and triangles; every index in range (a mesh's material, a node's mesh,
+  a bone's node or none, an influence's bone, a channel's node); a skin's firsts rising from 0 to
+  its influences, one per vertex and one more; morph deltas one per vertex; the nodes one tree,
+  each child numbered after its parent and under one parent alone. That last is what
+  `model::instances()` needs: it guards a cycle, but a node under two parents is drawn once for
+  each path to it, so a chain of them is 2^n meshes. What the model draws (each node's meshes,
+  or each mesh once with no nodes) is counted against the vertex and triangle caps. Strict, every
+  number is finite, the unit is above 0, a clip's length is 0 or more, and a key's step flag is 0
+  or 1.
+- **A mesh's texture coordinates.** `cvc.geometry.v1` carried none, so a mesh from a process
+  wore a texture as one texel. It gains a trailer after its face materials: `UV01`, a count (one
+  per vertex) and the coordinates, checked as the rest are. A mesh with none writes what it wrote
+  before. Tangents do not cross: only `LodPyramidCache` reads them, here.
+- **A DEM.** A `dem` heightfield's `file:` (`read_scene_source_dem`, as `dem`) is read there as
+  its samples (`dem_from_bytes`, `cvc::world::read_npy_bytes`: the shape checked against the bytes
+  before anything is sized, at least 2 x 2, each sample finite) and crosses as a one-slice float
+  volume, columns x rows, row 0 first. `make_height_field` builds the dem generator's ground from
+  it (`cvc::world::dem_terrain`, the built-in generator's own relief, shore and water line). A
+  `cvc::height_field` would cross with its mesh, about 70 bytes a sample, so the samples cross
+  instead. Another generator's file is refused (*its 'fbm' generator's file is not read in its
+  sandbox process*): a registered generator takes a path and would read it here. With no
+  generator the file is read by nothing, as before.
+- **Reading .npy.** The process reads a DEM's bytes with master's `read_npy_bytes` (#1891: each
+  side at most an `int`, their product compared with the bytes in 64 bits). `dem_heightfield`
+  takes samples already read, so it checks that they are rows x columns and names the DEM when
+  they are not; `raster_heightfield`'s constructor refused such a grid before too, unnamed.
+- **Unchanged.** `sandbox_programs.cpp`, `ariadne.cpp` and the sandbox's format list: a sandboxed
+  document's `.npy` is still refused at mount unless a `cvcpkg://` URI names it, and its models
+  are the `.glb` and `.off` the list had.
+- **Tested**:
+  - in `state_volume_codec_test`: a model crosses with what its clips pose (the same points at
+    every time, through each clip), its pictures left behind; its indices and node tree are
+    checked lenient and strict, and the decoder throws the same words; a node under two parents is
+    refused; strict checks and caps refuse by name, what it draws counted once per node; a forged
+    count is refused before anything is sized; every truncation is refused; model_test's clip and
+    skin files pose the same through the codec; a mesh's texture coordinates cross after its face
+    materials and are checked;
+  - in `ariadne_sandbox_readers_test`: a node's model read in a real `ari-sandbox-test` poses as
+    the one read here (its clips, skin and morph targets, at every time); a textured mesh's
+    coordinates cross with it; a DEM's samples come back row by row and make the ground the file
+    makes here; a DEM it cannot read is refused in its reader's words, and one with a NaN as here;
+    a file that is no model, and another generator's file, are refused by name;
+  - in `world_terrain_test`: a DEM's samples must be rows x columns (the shape checks are
+    #1891's);
+  - in `cvcgl_ariadne_clip`: a node of a process asks it for its mesh and its model, each crossing
+    as its codec writes it, and its clip track poses it as the node read here;
+  - in `cvcgl_ariadne_realize`: through a route that records what it is asked, a `dem`
+    heightfield is drawn from the samples the route sent, asked as `dem` with its file's bytes.
+- **Left for later** (SH17d-6f, below): a `generated_world` node's `terrain_file` and its
+  building library (`scene_generated_world.cpp`: `resolve_to_file`, then the world builder's
+  `read_npy`) were still read in the shell for a node in a process. They are a stranger's files
+  parsed in the shell for an application in a process of its own, as 6e's generators' were.
+
+**SH17d-6e: the mesh and sdf data generators' files, parsed in the process.** `data: { generate:
+mesh }` and `{ generate: sdf }` (cvcGL's `register_mesh_data_generator` and
+`register_sdf_data_generator`) read the mesh file their params name. They run in the shell, as
+every generator does (SH17d-3b), so for an application in a process of its own that file was a
+stranger's bytes parsed in the shell. A sandboxed document may use no generator at all (the
+sandbox refuses one at mount); this is a local document's, run in its own process.
+
+- **Which requests.** One with `DataSpec::process` set, which `DataStore::bind` gives every
+  request made under a routed mount, generated ones too. With none, the generators read here, as
+  before.
+- **How.** The params' `mesh` is resolved here as a scene node's file is (`resolve_node_file`,
+  against the document's directory, then the working directory) and asked of the process through
+  the scene-source route of the request's scope: `read_scene_source_mesh`, or for a molecule file
+  `read_scene_source_molecule` with its `blobbiness`, `resolution`, `isovalue` and `hydrogens`
+  (6c's `molecule_surface`). The origin is the dataset's store node (`data.<key>`). What the
+  generator does with the mesh after, decimating to `triangles`, fitting, the SDF, is done here,
+  as 6a does an SDF node's. A built-in mesh (`stanford.bunny`) is made here, as 6a makes one.
+- **Never here instead.** With no route for its scope the load fails, *generate: mesh: its sandbox
+  process is not running*; a reply refused fails it in the route's words, prefixed the same way.
+- **A sandboxed caller's request.** A granted `data-generate` records its caller's principal
+  (`DataSpec::sandbox`, #1883), which makes it a dataset of its own; `bind` still gives it its
+  scope's route. Both hold: its file is resolved in its document's directory only, and the ask
+  carries the principal, so the process reads the file as a stranger's (`untrusted`), as it reads
+  a sandboxed document's scene sources.
+- **The app is held while it waits.** A generator runs holding the store's app, as a decoder does
+  (`with_app`), so the round trip to the process holds it too, as the generator's own work did
+  before. The reply comes on the process's pipe thread, never the frame thread, so the wait cannot
+  close on itself; the frame's `data-put` waits for it, as it waited for a generated world.
+- **Unchanged.** `sandbox_programs.cpp`, `ariadne.cpp` and the sandbox's format list.
+- **Tested** in `cvcgl_ariadne_realize` (`test_generators_from_a_process`): through a route that
+  records what it is asked, `generate: mesh` draws the mesh the route sent, fitted here to the
+  height asked; `generate: sdf` makes the SDF of it here; a molecule is asked for as
+  `molecule_surface` with its params; each file went with its bytes under its dataset's store
+  node; `stanford.bunny` is made here with nothing asked; a sandboxed caller's same request is a
+  dataset of its own, asked for with its principal; a request whose scope has no route fails
+  saying so.
+
+**SH17d-6f: a generated world's DEM and building library, parsed in the process.** A
+`generated_world` node reads two files its document names: its `terrain_file`, the `dem`
+generator's `.npy`, read by the world builder (`read_npy`), and its `building_library`, a glTF
+model made into building archetypes (`load_building_library`, `cvc::read_model`). For a node of
+an application in a process of its own (`SceneNode::process`) both were parsed in the shell.
+
+- **Where a world is made.** Four places, all now the same: the node's first world
+  (`first_generated_world`), a rebuild in the core runtime (`GeneratedWorldRuntime`) and in
+  cvcGL's node (`WorldTask`, stepped on the pool), and a world dataset (`data: { generate:
+  generated_world }`, `generated_world_dataset`, for a request with `DataSpec::process`).
+- **The DEM.** The world's spec and id still take the file's bytes, hashed here; nothing is parsed
+  to hash it. The relief is made from samples the process read: `generated_world_terrain` gives
+  the builder a terrain generator (`world_builder`'s and `generate_world`'s new `terrain`, which
+  takes the place of the app's `p.terrain` one) that asks the scope's route for the file as
+  `dem` (`read_scene_source_dem`, key `terrain_file`, under the name the document gives it) and
+  lays its samples out as the built-in `dem` generator does (`cvc::world::dem_generator`, which
+  `dem_terrain` now uses too). It reads as the builder makes the relief, so cvcGL's node asks on
+  the pool, not the frame thread. Another generator's `terrain_file` is refused, as 6d refuses a
+  heightfield's (*its 'fbm' generator's file is not read in its sandbox process*): a generator
+  the host registers takes the path, and would parse the file here.
+- **The building library.** The node's own is resolved here and asked of the process as a
+  `model` (`read_scene_source_model`, key `building_library`); its archetypes are made here from
+  the checked model that comes back (`building_library_from_model`, which reads its meshes' names
+  and geometry, both of which cvc.model.v1 carries). Each is read once per process and bytes,
+  kept in an app slot for as long as the app, as `building_library_at` keeps those read here. One
+  the process cannot read, or that holds no buildings, is warned of and the search goes on where
+  every host looks (`building_library_search`: $CVC_NAV_BUNDLE, the wasm mount), which are this
+  host's own files and read here, as before. A spec that names a library anywhere else (a
+  followed world's) has it parsed in the process too.
+- **Never here instead.** With no route for its scope the relief fails, *terrain_file 'dem.npy':
+  its sandbox process is not running*, and the node starts from the default ground saying so, as
+  for any generator that fails; a world dataset's request fails.
+- **Unchanged.** `sandbox_programs.cpp`, `ariadne.cpp`, the sandbox's format list and the
+  process's readers: the `dem` and `model` asks are 6d's. A node's `world: { spec, registry }`
+  files are JSON the shell reads, as it reads the document.
+- **Tested**:
+  - in `world_generated_test`: a DEM given through `dem_generator` makes the world its file
+    makes, its city and ground, stepped or not, and the app's own `dem` is not asked;
+  - in `ariadne_scene_world_test`, through a route that records what it is asked and answers as
+    the process does: a world in a process asks for its DEM as `terrain_file` and makes the world
+    the file makes here (the same id and ground); with no process running it says so and starts
+    from the default ground; an `fbm` world's `terrain_file` is refused and nothing asked; its
+    library is asked as `building_library`, and one the process cannot read is warned of and left
+    out of the spec; a world dataset's DEM is asked under its store node, the dataset's files
+    equal those made here, and with no process running it fails saying so;
+  - in `ariadne_sandbox_readers_test`, in a real `ari-sandbox-test`: a world's DEM and building
+    library (a glTF of two buildings, three meshes) read there make the world they make here, the
+    same spec id, archetypes, buildings and ground.
 
 ### 5.6 As built in SH17f
 

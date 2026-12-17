@@ -101,6 +101,33 @@ scheduler in slices with progress for the UI, interactive on one thread (§1 ite
   point. Not kept: TexMol's byte counter of the spheres over a grid point, which wraps at 256.
   `mol.skin`, `mol.populate`, `cvc mol-skin`, `cvc mol-populate`, pycvc's `skin_points` and
   `populate_skin` (and their jobs), and `mol_skin` and `mol_populate` panels.
+- **T4, the docking inputs and results** (2026-12-13, in review, #1882): `cvc::mol`'s docking
+  values and their files, so a run F2Dock made loads into arimol and a service can drive one from
+  Python.
+  `inc/cvc/mol/dock.h`: `dock_params`, F2DockClient's 23 run parameters with a `cvc::param_table`
+  (so the CLI flags, the DSL dict, pycvc's keywords, the Markdown and the `mol_dock` panel are all
+  generated), and its four complex types' presets, which are the legacy client's own numbers;
+  `dock_inputs`, the files a run names; `dock_pose`, one row of the pose table held by value (rank,
+  score and its eleven parts, the 3x4 transform, conformation and RMSD, and GB-Rerank's four
+  columns); `dock_statistics`, the run's own numbers; `dock_results`, the poses best first with the
+  statistics and the parameters F2Dock echoed. `apply_pose` puts a ligand under a pose
+  (x' = M x + t), `apply_pose_to_points` any points, `pose_rmsd` the distance between two
+  molecules' atoms. Files are libcvc's (`inc/cvc/mol/dock_io.h`): F2Dock's `.inp` and its pose
+  table (`.out`, `<name>_out.txt`) as each app's own handlers (no singletons) and as the data
+  system's `dock_results` and `dock_input` codecs, so File > Open decodes a run's results.
+  `mol.dock-params`, `mol.dock-input`, `mol.dock-read`, `mol.dock-read-input`, `mol.dock-results`,
+  `mol.dock-poses`, `mol.dock-pose`, `mol.apply-pose` and `mol.pose-rmsd`; `cvc mol-dock-input` and
+  `cvc mol-dock-results`; pycvc's `dock_preset`, `make_dock_input`, `read_dock_results`,
+  `apply_pose` and the rest, which is the whole path the F2Dock service of arisrvx needs from
+  Python (F3). The component is `mol/dock_results.ari`, the pose table over the data the app put on
+  the state tree, where picking a row shows that pose's ligand: the window AM2 mounts. Written from
+  the file format and F2Dock's own writer (`Docking.cpp`, `GB-rerank.cpp`) with F2DockClient's
+  structs beside it, all UT LGPL-2.1 (TexMol#7 merged, `ed20eae`). Tested against F2Dock's own
+  files (`tests/1ACB.inp` and two smoke-test tables, 54 and 108 poses in 32 columns, in
+  `src/cvc/tests/data/f2dock-goldens`), round trips at the file's precision, and malformed files.
+  A file whose COLNAME lines are not one a column is refused rather than read wrongly (an old
+  antibody build wrote 57 lines over 32 values). The engine itself is F1/F4; this is only what goes
+  in and what comes out.
 **Asked for (Joe, 2026-11-09):** port TexMol's legacy libraries; port the F2Dock server to arisrv
 and Ariadne documents, with TexMol talking to it; consider conference mode for this; make arisrv
 general for TexMol and VolumeRover compute tasks; and load scientific visualizations and digital
@@ -859,10 +886,10 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
 | T1 Surfaces | L | Blurmaps with Summation, DPG and SphericalPatchIntersections: densities, molecular surfaces, SAS, skin regions, F2D generation; `mol.surface` / `mol.blur` kinds | M0, VolumeRover P0a–P0b |
 | T2 SES and pockets | M | HLevelSet; Pocket rebuilt on `cvc::sdf` and `cvc::iso`; `mol.hls` / `mol.pockets` | T1 |
 | T3 Docking analysis | M | InterfaceStats, MolecularCharacteristics, and the `cvc::mol` filters (clash, pseudo-Gsol, LJ, residue contacts) shared with F2Dock, with an A/B against `libf2dock`'s copies | M0, the D13 rulings |
-| T4 Docking inputs and results | S | F2DockClient's Qt-free parameter structs, `.inp` writers and `.out` parser, so legacy jobs load into arimol | M0 |
+| T4 Docking inputs and results | S | **Built (2026-12-13, in review, #1882):** F2DockClient's Qt-free parameter structs, `.inp` writer and `.out` parser as `cvc::mol`'s `dock_params` / `dock_results` with their codecs, intrinsics, CLI, pycvc and the `mol/dock_results` component, so legacy jobs load into arimol and a Python service can drive a run | M0 |
 | T5 Tunnels and secondary structure | M | PocketTunnel and SecondaryStructures on the cocone core (both cores, their tests and legacy A/Bs built); T5b: their CLI, pycvc, DSL, mesh_lab requests and components (built) | VolumeRover P1 (SecondaryStructures' licence settled 2026-11-21: LGPL-2.1) |
 | T6 Small pieces | S | Curvatures, ColorSurfaceByFunction, the DX volume reader | T1 |
-| F0 F2Dock fixes | S–M | §3.2 F0, in transfix/F2Dock | — |
+| F0 F2Dock fixes | S–M | §3.2 F0, in transfix/F2Dock. **Done, all five merged 2026-12-15/16, each on its own green run:** #43 configure accepts libcvc 3.3 through 4.x (`e45a1fa`; it has since taken 4.0.18 with no change, where `SameMajorVersion` would have broken again), #39 auto-detect and parser (`579d7bb`), #40 one output per state from uncentred coordinates (`357fbf9`), #41 `deg15.mtx` / `f2dock::fft` / NFFT3 opt-in (`2bd6ad6`), #42 PocketFFT goldens and four-thread runs (`01a6bad`). The package lanes' qhull blocker is cleared: qhull entered F2Dock's bundles with libcvc 4.x and its package carried no licence texts, so F2Dock's own licence gate stopped there until cy-pca/cvcpkg#673 shipped them as `8.0.2+cvc.4` — nothing in F2Dock changed for it. `GetOutput` dropped: the server is retired on the arisrvx side (F3) | — |
 | F1 `libf2dock` | L | §3.2 F1, with `dock_stepper` sliced within a rotation (T7 natively and under node, single-threaded included) | F0 |
 | F2 F2Dock A/B | S | §3.2 F2 | F1 |
 | M0 Molecular types | M | Molecules, F2D / PQR / PDB / QUAD readers on the app, molecule scene nodes (cyconv's SDK-15) | VolumeRover P0a |
@@ -912,7 +939,7 @@ Sizes: S is a PR or two, M a few, L a short series, XL a longer one.
    with R1 right after S6. Confirm D14.
 4. **The legacy TexMol `F2DockClient`. Settled 2026-11-09: retired, with no XML-RPC shim.** Joe
    asked for XML-RPC to go altogether (§1 item 6), and arimol replaces the client. Its Qt-free
-   parameter structs, `.inp` writers and `.out` parser still come over (T4).
+   parameter structs, `.inp` writers and `.out` parser still come over (T4, built 2026-12-13).
 5. **Input preparation in-process.** Bring MolSurf's F2D and QUAD generation into libcvc (§3.2),
    and replace PDB2PQR (Python) with a native step or a worker kind?
 

@@ -80,6 +80,7 @@
 #include <cvc/state/state_exec/async_host.h>
 #include <cvc/state/state_exec/async_scheduler.h>
 #include <cvc/state/state_exec/builtins.h>
+#include <cvc/state/state_exec/coverage.h>
 #include <cvc/state/state_exec/detail/lock_home.h>
 #include <cvc/state/state_exec/evaluator.h>
 #include <cvc/state/state_exec/exceptions.h>
@@ -2511,6 +2512,18 @@ int64_t int_arg(std::span<const se::value_t> args, std::size_t i, int64_t dflt) 
   return dflt;
 }
 
+// CVC_BENCH_COVERAGE=1 (DSL coverage, ACV-2): what counting costs. The evaluators the bench steps
+// (run_stackless's, the worlds' schedulers, mt.groups' groups) count into a shard bound to one
+// registry, merged when each goes, outside the measured region. Unset or 0, the default: null,
+// and nothing counts.
+se::coverage_registry *bench_coverage() {
+  static se::coverage_registry *const reg = []() -> se::coverage_registry * {
+    const char *v = std::getenv("CVC_BENCH_COVERAGE");
+    return v && *v && std::string_view(v) != "0" ? new se::coverage_registry : nullptr;
+  }();
+  return reg;
+}
+
 // The natives every benchmark environment has.
 void add_bench_natives(const se::environment_ptr &env) {
   // (bench-inc x): x + 1. A trivial native, the unit of the native-call scenarios.
@@ -2777,6 +2790,8 @@ struct world {
       throw std::invalid_argument("locks=" + o.locks + ": not none, private or shared");
     if (exec == "sync") {
       sync = std::make_unique<se::scheduler>(o.policy);
+      if (bench_coverage())
+        sync->set_coverage(bench_coverage());
       if (tree)
         sync->set_watch_root(tree);
       if (lock_mgr)
@@ -2794,6 +2809,7 @@ struct world {
       go.app = o.locks == "private" ? app : nullptr;
       go.watch_root = tree;
       go.base = env;
+      go.coverage = bench_coverage();
       group = std::make_unique<se::exec_group>(std::move(go));
       if (o.locks == "private")
         lock_mgr = app->lock_manager();
@@ -2801,6 +2817,8 @@ struct world {
       ictx.sched = &group->sched();
     } else {
       async = std::make_unique<se::async_scheduler>(o.policy);
+      if (bench_coverage())
+        async->set_coverage(bench_coverage());
       // What app::exec_scheduler() and pycvc's Exec give theirs: scripts read inside the
       // process, deep data a slice per step.
       async->set_parser_defaults(se::async_scheduler::host_parser_defaults());
@@ -3579,6 +3597,9 @@ int run_single(world &w, point_ctx &pc, meter &m, rep_out &o, const se::value_t 
 void run_stackless(meter &m, rep_out &o, const se::environment_ptr &env, const se::value_t &ast,
                    const std::string &expect) {
   se::stackless_evaluator ev(env);
+  se::coverage_shard shard;
+  if (bench_coverage())
+    ev.context().coverage = &shard; // dropped unmerged: what is measured is the counting
   m.begin();
   se::evaluator_state st = ev.create_state(ast);
   while (!ev.step(st)) {
@@ -4464,6 +4485,7 @@ struct group_set {
       se::exec_group::options o;
       o.name = "bench.g" + istr(k);
       o.app = &app;
+      o.coverage = bench_coverage();
       if (base)
         o.base = base(k);
       const int64_t t0 = now_ns();

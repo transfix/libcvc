@@ -43,3 +43,11 @@ catalog:
     for: "the Protein Data Bank at the RCSB (rcsb.org): look a PDB ID up or search the archive's text, a page of entries at a time (ID, title, method, resolution, atoms, year); Open loads the selected entry's mmCIF file (.cif, which every entry has)"
     args: { job: rcsb, data: "", title: Protein Data Bank, id: rcsb }   # defaults
     note: "no node; needs the host to allow https://search.rcsb.org, https://data.rcsb.org and https://files.rcsb.org (--net-allow, or a page config's flags): with the network off it says so. Open writes {job}.open.* and bumps open.n for an app with datasets of its own to follow, and with data loads the file into data.{data} (data-load)"
+  - component: dock_results
+    file: dock_results.ari
+    unit: dock_results
+    nodes: []
+    binds: "<prefix>.{job}.* (count, reranked, status, start, page, poses, poses.<i>.* as mol.dock-poses gives them, selected, stats.*, shown.{rank,atoms,n}, source, error) and, with result, the dataset data.{result}'s output molecule"
+    for: "a docking run's poses (F2Dock's pose table, T4): the table the app loaded as data (data.{data}.poses, a .out decoded as: dock_results), a page of rows at a time with the run's statistics; Show, or a double-click on a row, puts the ligand under that pose in the result dataset, where a scene's molecule node draws it beside the receptor"
+    args: { job: dock_results, data: poses, ligand: ligand, result: pose, title: Docking poses, id: dock_results }   # defaults
+    note: "no node: call (dock-results-step JOB DATA) from on_tick, which fills the page again when the dataset's table changes; it never loads a file and holds no copy of the table (mol.dock-poses reads the dataset's own data), and Show is (mol.apply-pose): the posed ligand goes into the dataset RESULT as its output `molecule` (data-put), where a scene node draws it (source: { data: pose, item: molecule })"

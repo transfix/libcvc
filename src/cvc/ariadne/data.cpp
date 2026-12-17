@@ -19,6 +19,7 @@
 #include <cstring>
 #include <cvc/ariadne/bind.h> // read_or
 #include <cvc/ariadne/data.h>
+#include <cvc/ariadne/doc_coverage.h> // ACV-5 a data: entry, realized as its load ends
 #include <cvc/ariadne/files.h> // a picked file (DataSpec::file)
 #include <cvc/ariadne/net_host.h>
 #include <cvc/ariadne/sandbox.h> // a sandboxed request: what it fetched, checked again
@@ -33,6 +34,7 @@
 #include <cvc/image/image_decode.h> // a city's satellite.png, from its bytes
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h> // read_model_from_memory
+#include <cvc/mol/dock_io.h>
 #include <cvc/mol/f2d_io.h>
 #include <cvc/mol/molecule.h>
 #include <cvc/nav/run_collection.h>
@@ -456,6 +458,26 @@ void decode_f2d(DataDecode &d) {
   d.out("f2d").data(boost::any(std::make_shared<const cvc::mol::f2d_molecule>(std::move(r))));
 }
 
+// A docking run's results (cvc/mol/dock.h, dock_io.h), at `poses`: F2Dock's pose table read from
+// its bytes, best pose first. Its value is the pose count.
+void decode_dock_results(DataDecode &d) {
+  const auto &f = only_file(d);
+  std::istringstream in(*f.bytes);
+  cvc::mol::dock_results r = cvc::mol::read_dock_results(in, f.path);
+  d.out("poses").value(std::to_string(r.poses.size()));
+  d.out("poses").data(boost::any(std::make_shared<const cvc::mol::dock_results>(std::move(r))));
+}
+
+// A docking run's parameters and the files it names (cvc/mol/dock.h, dock_io.h), at `input`:
+// F2Dock's .inp read from its bytes. Its value is the complex type the file names.
+void decode_dock_input(DataDecode &d) {
+  const auto &f = only_file(d);
+  std::istringstream in(*f.bytes);
+  cvc::mol::dock_input i = cvc::mol::read_dock_input(in, f.path);
+  d.out("input").value(cvc::param_detail::scalar_text(i.params.complex));
+  d.out("input").data(boost::any(std::make_shared<const cvc::mol::dock_input>(std::move(i))));
+}
+
 // TexMol's points (cvc/mol/f2d_io.h), at `points`: the file read from its bytes as TexMol's points
 // file, whatever its extension (.xyz is also other software's, so it names no decoder by itself).
 // Its value is the point count.
@@ -599,6 +621,8 @@ struct decoder_table {
       {"molecule", decode_molecule},
       {"f2d", decode_f2d},
       {"f2d_points", decode_f2d_points},
+      {"dock_results", decode_dock_results},
+      {"dock_input", decode_dock_input},
   };
 };
 
@@ -660,6 +684,12 @@ std::string default_decoder(bool many, const std::string &name) {
     return "contours";
   if (ext == ".f2d")
     return "f2d";
+  // F2Dock's own runs name their pose table <name>_out.txt, which is `text` above: that one needs
+  // as: dock_results.
+  if (ext == ".out")
+    return "dock_results";
+  if (ext == ".inp")
+    return "dock_input";
   return "bytes";
 }
 
@@ -774,6 +804,26 @@ std::string encode_f2d(const DataEncode &e) {
   return read_whole(p);
 }
 
+// A docking run's results as F2Dock's pose table, whatever the file's extension.
+std::string encode_dock_results(const DataEncode &e) {
+  const std::shared_ptr<const cvc::mol::dock_results> r = held<cvc::mol::dock_results>(e.payload);
+  if (!r)
+    fail("dock_results: the data are not docking results");
+  std::ostringstream out;
+  cvc::mol::write_dock_results(out, *r);
+  return out.str();
+}
+
+// A docking run's parameters as F2Dock's .inp, whatever the file's extension.
+std::string encode_dock_input(const DataEncode &e) {
+  const std::shared_ptr<const cvc::mol::dock_input> i = held<cvc::mol::dock_input>(e.payload);
+  if (!i)
+    fail("dock_input: the data are not a docking run's input");
+  std::ostringstream out;
+  cvc::mol::write_dock_input(out, *i);
+  return out.str();
+}
+
 // Points as TexMol's points file, whatever the file's extension.
 std::string encode_f2d_points(const DataEncode &e) {
   const std::shared_ptr<const cvc::mol::f2d_points> p = held<cvc::mol::f2d_points>(e.payload);
@@ -806,6 +856,8 @@ struct encoder_table {
       {"molecule", encode_molecule},
       {"f2d", encode_f2d},
       {"f2d_points", encode_f2d_points},
+      {"dock_results", encode_dock_results},
+      {"dock_input", encode_dock_input},
   };
 };
 
@@ -1329,6 +1381,10 @@ std::string default_data_encoder(const boost::any &payload) {
     return "f2d";
   if (held<cvc::mol::f2d_points>(payload))
     return "f2d_points";
+  if (held<cvc::mol::dock_results>(payload))
+    return "dock_results";
+  if (held<cvc::mol::dock_input>(payload))
+    return "dock_input";
   if (boost::any_cast<DataBytes>(&payload) || boost::any_cast<std::string>(&payload))
     return "bytes";
   return std::string();
@@ -1558,6 +1614,19 @@ template <class F> void with_app(const std::shared_ptr<DataStoreLife> &life, F &
   f(*life->app);
 }
 
+// ACV-5 (PLAN 2.2) a data: entry is realized when its load ends, ready or failed. Only an entry the
+// loader marked (DataSpec::origin, set while coverage is on) comes here.
+void cov_data_ended(cvc::app &app, std::uint32_t origin) {
+  if (coverage_tables *t = exec_coverage(app))
+    t->doc.realized(origin);
+}
+void cov_data_ended(const std::shared_ptr<DataStoreLife> &life, std::uint32_t origin) {
+  try {
+    with_app(life, [&](cvc::app &a) { cov_data_ended(a, origin); });
+  } catch (const stopped_error &) {
+  }
+}
+
 void set_status(cvc::app &app, const std::string &node, const std::string &status,
                 double progress) {
   cvc::state &n = cvc::state::instance(app)(node);
@@ -1726,9 +1795,13 @@ void run_load(std::shared_ptr<DataStoreLife> life, DataSpec spec, std::string no
                          fetch(spec, registry, net, lim, root, with_app_resolve));
     }
     decode_loaded(life, spec, node, l);
+    if (spec.origin) [[unlikely]]
+      cov_data_ended(life, spec.origin);
   } catch (const stopped_error &) {
   } catch (const std::exception &e) {
     fail_load(life, node, e.what());
+    if (spec.origin) [[unlikely]]
+      cov_data_ended(life, spec.origin);
   }
 }
 
@@ -1862,8 +1935,11 @@ std::string DataStore::load(const DataSpec &spec, bool reload) {
     return node; // loading
   cvc::state &n = im.root()(node);
   const std::string status = n(std::string("status")).value();
-  if (!reload && status == "ready")
+  if (!reload && status == "ready") {
+    if (spec.origin) [[unlikely]]
+      cov_data_ended(im.app, spec.origin); // ACV-5 loaded already, for another entry
     return node;
+  }
   n(std::string("uri")).value(spec.uri);
   set_status(im.app, node, "fetching", 0.0);
   Limits lim;

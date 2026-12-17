@@ -942,6 +942,152 @@ jobs:
           [ "$n" -eq 3 ] || { echo "::error::$n of arix's 3 wasm tests reached CTestTestfile.cmake"; exit 1; }
           ctest --test-dir build -R "$tests" --output-on-failure --timeout 600
 
+  # ─────────────── libcvc for wasi (wasm32-wasip1): it compiles, and its smokes run ───────────────
+  #
+  # publish-cvcgl-wasm.yml's libcvc (wasi) lane builds the wasi SDK only on a v* tag or a dispatch,
+  # so a change that does not compile for WASI was found by the next tag's publish run: geteuid
+  # (SH16), then <csignal>/<sys/wait.h> in sandbox_process.cpp (SH17), which failed v4.0.17's lane.
+  # This job runs that lane's build on every PR: wasi-sdk and wasmtime from the catalog, the
+  # recipe's own wasi dep closure (`cvcpkg install-deps`), the lane's configure, build and install
+  # checks, and its two smokes under wasmtime with the exception-handling proposal on
+  # (state_exec_wasm_smoke, image_magick_roundtrip_test). It packs and publishes nothing. Only when
+  # what cvc is built from, its CMake, the recipe or this file changed.
+  wasi-build:
+    name: wasi build (wasm32-wasip1, wasmtime)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    concurrency:
+      group: ci-${{ github.ref }}-wasi-build
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash # -eo pipefail: a failed install is not hidden behind `| tail`
+    env:
+      WASI_SDK: ${{ github.workspace }}/wasi-sdk
+      WASI_DEPS: ${{ github.workspace }}/wasi-deps
+      INST: ${{ github.workspace }}/wasi-inst
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # The wasi build compiles cvc (src/cvc, inc/cvc) and the two smokes in src/cvc/tests; ari,
+      # cvcGL and the other hosts are off.
+      - name: Did cvc change?
+        id: paths
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            base="${{ github.event.pull_request.base.sha }}"
+          else
+            base="${{ github.event.before }}"
+          fi
+          run=true
+          if [ -n "$base" ] && [ "$base" != "0000000000000000000000000000000000000000" ] \
+             && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            if ! git diff --name-only "$base" HEAD -- src/cvc inc/cvc src/CMakeLists.txt \
+                   CMakeLists.txt CMake share/cvc cvcpkg/recipes/libcvc \
+                   .github/workflows/ci.yml | grep -q .; then
+              run=false
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "cvc changed: $run"
+
+      - name: Install the cvcpkg CLI
+        if: steps.paths.outputs.run == 'true'
+        uses: ./.github/actions/cvcpkg-cli
+        with:
+          version: latest
+
+      - name: Install cmake/ninja, wasi-sdk and wasmtime from the catalog
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          cvcpkg install cmake ninja --prefix "$RUNNER_TEMP/tools" --config release --link shared
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+          # Host tools for the wasi target: wasi-sdk's clang + sysroot, and the wasmtime CLI the
+          # smokes run under. Their own prefix, so wasi-sdk's clang never shadows a host compiler.
+          cvcpkg install wasi-sdk wasmtime --platform linux --prefix "$WASI_SDK" \
+            --config release --link shared --no-fallback-to-source
+          test -f "$WASI_SDK/share/cmake/wasi-sdk-p1.cmake" \
+            || { echo "::error::wasi-sdk bundle has no share/cmake/wasi-sdk-p1.cmake"; exit 1; }
+          "$WASI_SDK/bin/wasmtime" --version
+
+      # pegtl's recipe, from cy-pca/cvcpkg after #646. The pegtl recipe in cvcpkg 2.5.16 has no wasi
+      # build, so install-deps takes pegtl for a host tool and leaves it out, and cvc's configure
+      # (find_package(pegtl) REQUIRED) fails. The catalog has pegtl for wasi; only the client's
+      # recipe lags. Drop this step and the --recipes-dir below once the cvcpkg that `version:
+      # latest` installs carries #646 (the publish lane needs that release too).
+      - name: Check out cvcpkg's pegtl recipe (cvcpkg 2.5.16 has no wasi pegtl)
+        if: steps.paths.outputs.run == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: cy-pca/cvcpkg
+          ref: 5ad9d19f956aa903983de123843ee574a5adc1b0
+          path: _cvcpkg-recipes
+          sparse-checkout: |
+            recipes/pegtl
+          sparse-checkout-cone-mode: false
+
+      - name: Install the recipe's wasi deps
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          mkdir -p "$WASI_DEPS"
+          cvcpkg install-deps cvcpkg/recipes/libcvc --prefix "$WASI_DEPS" \
+            --recipes-dir "$GITHUB_WORKSPACE/_cvcpkg-recipes/recipes" \
+            --platform wasi --arch wasm32 --config release --link static \
+            --no-fallback-to-source \
+            || { echo "::error::failed to install libcvc's wasi deps"; exit 1; }
+          test -f "$WASI_DEPS/share/pegtl/cmake/pegtl-config.cmake" \
+            || { echo "::error::install-deps left pegtl out of the wasi prefix"; exit 1; }
+
+      - name: Build + install libcvc (wasi)
+        if: steps.paths.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          # pkg-config must answer from the wasi prefix alone (ImageMagick's Q16/HDRI and its
+          # static codec closure come from MagickCore.pc), never from the runner's /usr.
+          export PKG_CONFIG_LIBDIR="$WASI_DEPS/lib/pkgconfig:$WASI_DEPS/share/pkgconfig"
+          export PKG_CONFIG_PATH="$PKG_CONFIG_LIBDIR"
+          cmake -G Ninja -S . -B build-wasi \
+            -DCMAKE_TOOLCHAIN_FILE="$WASI_SDK/share/cmake/wasi-sdk-p1.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$INST" \
+            -DCMAKE_FIND_ROOT_PATH="$WASI_DEPS" -DCMAKE_PREFIX_PATH="$WASI_DEPS" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCVC_ENABLE_CUDA=OFF -DCVC_BUILD_TESTS=OFF -DCVC_BUILD_CLI=OFF \
+            -DCVC_ENABLE_OPENMP=OFF -DDISABLE_CGAL=ON -DCVC_USING_HDF5=OFF \
+            -DCVC_USING_IMOD_MRC=OFF -DCVC_ENABLE_IMAGEMAGICK=ON -DCVC_ENABLE_FFTW=OFF \
+            -DCVC_FFT_PROVIDER=none -DCVC_ENABLE_ASSIMP=OFF -DCVC_ENABLE_MESHER=OFF \
+            -DCVC_BUILD_CVCGL=OFF -DCVC_BUILD_EXAMPLES=OFF \
+            -DCVC_BUILD_ARI=OFF -DCVC_BUILD_ARIGL=OFF -DCVC_BUILD_ARISRV=OFF \
+            -DCVC_BUILD_STATE_EXEC_WASM_SMOKE=ON -DCVC_BUILD_IMAGE_MAGICK_ROUNDTRIP=ON \
+            | tee configure-wasi.log
+          grep -q "ImageMagick found: .*(Q16, HDRI=1)" configure-wasi.log \
+            || { echo "::error::the wasi configure did not find ImageMagick (Q16 HDRI)"; exit 1; }
+          cmake --build build-wasi --target cvc state_exec_wasm_smoke image_magick_roundtrip_test \
+            -j"$(nproc)"
+          cmake --install build-wasi
+          test -f "$INST/lib/libcvc.a" || { echo "::error::wasi build produced no libcvc.a"; exit 1; }
+          grep -q "MAGICKCORE_HDRI_ENABLE=1" "$INST/lib/cmake/cvc/cvcTargets.cmake" \
+            || { echo "::error::libcvc wasi built WITHOUT ImageMagick, or with MAGICKCORE_HDRI_ENABLE not matching the Q16HDRI library"; exit 1; }
+          if grep -nF -e "$GITHUB_WORKSPACE" "$INST"/lib/cmake/cvc/*.cmake; then
+            echo "::error::cvc's installed CMake files name a path on this runner (not relocatable)"; exit 1
+          fi
+
+      - name: Run the smokes under wasmtime
+        if: steps.paths.outputs.run == 'true'
+        # Each takes seconds; a hang fails here instead of holding the job.
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # CMake's WASI platform gives executables no suffix: bin/<name> is the module.
+          run="$WASI_SDK/bin/wasmtime run -W exceptions=y"
+          $run build-wasi/bin/state_exec_wasm_smoke | tee smoke.txt
+          grep -qx STATE_EXEC_WASM_OK smoke.txt \
+            || { echo "::error::state_exec_wasm_smoke failed under wasmtime"; exit 1; }
+          mkdir -p wasi-tmp
+          $run --dir wasi-tmp::/tmp build-wasi/bin/image_magick_roundtrip_test
+
   # The permissive geometry libraries that replace CGAL's GPL packages in the VolumeRover ports
   # (docs/roadmap/VOLROVER-LIBRARY-PORTS-ROADMAP.md §1.2, §1.8): permissive_libs_test (reentrant
   # Qhull, Clipper2, CDT and Shewchuk's predicates on known answers, against each other and on two

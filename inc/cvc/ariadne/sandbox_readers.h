@@ -53,6 +53,7 @@
 #include <cvc/ariadne/media.h>
 #include <cvc/ariadne/sandbox_buffers.h>
 #include <cvc/ariadne/sandbox_process.h> // SandboxOptions (SandboxDecodeOnly)
+#include <cvc/ariadne/scene_geometry.h>  // SceneSourceAsk (scene_source)
 #include <cvc/state/state_exec/types.h>
 #include <functional>
 #include <memory>
@@ -131,6 +132,16 @@ public:
   // As the image cache takes it (ImageCache::set_decode_route), holding the route weakly.
   static media::PictureRoute picture_route_of(const std::shared_ptr<SandboxDecodeRoute> &route);
 
+  // SH17d-6 a file a scene node's key names (its source:, its sdf: mesh, its material: texture, its
+  // heightfield's DEM) decoded in the process: a mesh, a volume, a molecule's surface, a model or a
+  // DEM's samples by its data decoder (decode(), as one file), its object pulled and checked as
+  // decode() checks it; a picture as picture() decodes one, at the full size its caps allow. What
+  // it holds counts toward held_bytes(), by the node, key and kind. Throws std::runtime_error in
+  // the same words as decode().
+  SceneSourceDecoded scene_source(cvc::app &app, const SceneSourceAsk &ask);
+  // As the scene readers take it (set_scene_source_route), holding the route weakly.
+  static SceneSourceRoute scene_route_of(const std::shared_ptr<SandboxDecodeRoute> &route);
+
   struct Impl;
 
 private:
@@ -171,8 +182,16 @@ private:
   std::shared_ptr<Impl> m_;
 };
 
+// The longest params (DataSpec::params, JSON) one decode sends: SH17d-6c a molecule surface's.
+inline constexpr std::size_t kSandboxDecodeParams = 4096;
+
 // The sandbox process's end, made as it starts. Its decoders run in an app of its own, never the
-// replica's, on a thread per decode. Thread-safe.
+// replica's, on a thread per decode. Thread-safe. Besides the built-in decoders, its app has
+// SH17d-6c's molecule_surface: a molecule file's surface as a mesh, at `geometry`
+// (molecule_surface_from_bytes, with DataSpec::params' molecule_surface_params_from_json), which
+// the shell asks for a scene source's molecule (SandboxDecodeRoute::scene_source); and SH17d-6d's
+// model, a scene node's model for its clips, at `model` (scene_model_from_bytes, a cvc.model.v1
+// buffer), and dem, a heightfield's DEM as its samples, at `volume` (dem_from_bytes).
 class SandboxReaders {
 public:
   using Send = std::function<bool(const cvc::state_exec::value_t &msg)>;

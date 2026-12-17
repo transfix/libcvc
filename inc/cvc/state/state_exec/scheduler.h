@@ -148,6 +148,16 @@ public:
   cycle_registry *registry() const noexcept { return registry_; }
   /// Use `s` (null: none) for math.random, in its evaluation context. The owner keeps it alive.
   void set_random_stream(random_stream *s);
+  /// DSL coverage (coverage.h): count what its processes run into a shard of its own, bound in
+  /// its evaluation context, and register the scripts it parses in `r`. The shard merges into `r`
+  /// when the scheduler goes, at merge_coverage(), and when coverage is set again (null: off,
+  /// after merging what was counted). The owner keeps `r` alive past the scheduler. Call it while
+  /// nothing steps the scheduler.
+  void set_coverage(coverage_registry *r);
+  coverage_registry *coverage() const noexcept { return coverage_; }
+  /// Merge what the shard counted so far into the registry set_coverage() gave (nothing without
+  /// one). Only while nothing steps the scheduler: between pumps, or on its pump owner's thread.
+  void merge_coverage();
   /// The context its processes' steps run in (exec_context): its registry and random stream, and
   /// during a step the step's deadline and allocation guard. An exec_group's pump sets the group
   /// in it.
@@ -593,6 +603,9 @@ private:
   cycle_registry *registry_ = nullptr;
   random_stream *random_ = nullptr;
   std::atomic<std::thread::id> pump_owner_{};
+  /// DSL coverage (set_coverage): the registry, and the shard its evaluation context counts into.
+  coverage_registry *coverage_ = nullptr;
+  std::unique_ptr<coverage_shard> coverage_shard_;
 };
 
 /// limits.max_alloc_bytes from the state tree under `root`:

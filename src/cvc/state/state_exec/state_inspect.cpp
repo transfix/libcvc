@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cvc/core/exception.h>
 #include <cvc/state/state.h>
+#include <cvc/state/state_exec/exceptions.h>
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/state_inspect.h>
 #include <limits>
@@ -96,6 +97,23 @@ std::optional<std::string> integer_of(const std::string &type, const std::string
   return std::nullopt;
 }
 
+// What a type name says its node's text is, for state-ref and state-put.
+enum class type_kind { boolean, integer, floating, character, other };
+
+type_kind kind_of(const std::string &type) {
+  if (type == "bool" || type == "b")
+    return type_kind::boolean;
+  if (type == "double" || type == "float" || type == "long double" || type == "d" || type == "f" ||
+      type == "e")
+    return type_kind::floating;
+  if (type == "char" || type == "signed char" || type == "unsigned char" || type == "c" ||
+      type == "a" || type == "h")
+    return type_kind::character;
+  if (integer_of(type, "0"))
+    return type_kind::integer;
+  return type_kind::other;
+}
+
 } // namespace
 
 std::string typed_value_text(const std::string &type, const std::string &text) {
@@ -125,6 +143,106 @@ std::string typed_value_text(const std::string &type, const std::string &text) {
     return text;
   }
   return text; // a string, or a type with no rule
+}
+
+std::string atomic_value_type(const std::string &old_type, const std::string &text) {
+  constexpr std::string_view string_type = "std::string"; // not a static: no process-wide state
+  if (old_type.empty() || old_type == string_type)
+    return std::string(string_type);
+  try {
+    if (typed_value_text(old_type, text) == text)
+      return old_type;
+  } catch (const std::exception &) { // not of the type: it becomes text
+  }
+  return std::string(string_type);
+}
+
+value_t typed_value_of(const std::string &type, const std::string &text) {
+  switch (kind_of(type)) {
+  case type_kind::boolean:
+    if (text == "1" || equals_nocase(text, "true"))
+      return true_value();
+    if (text == "0" || equals_nocase(text, "false"))
+      return false_value();
+    break;
+  case type_kind::integer: {
+    std::int64_t n = 0;
+    const char *end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, n);
+    if (!text.empty() && ec == std::errc() && ptr == end)
+      return value_t(n);
+    break;
+  }
+  case type_kind::floating:
+    if (const std::optional<value_t> v = detail::read_number_text(text)) {
+      if (const auto *i = std::get_if<int64_t>(&v->v))
+        return value_t(static_cast<double>(*i));
+      return *v;
+    }
+    break;
+  case type_kind::character:
+  case type_kind::other:
+    break;
+  }
+  return value_t(text);
+}
+
+value_t state_ref(cvc::state &root, const std::string &path) {
+  const std::string key = cvc::state::normalize_path(path);
+  const state_ptr node = key.empty() ? root.shared_from_this() : root.findThroughLinksShared(key);
+  if (!node)
+    return nil_value();
+  const auto [text, type] = node->valueAndTypeName();
+  return typed_value_of(type, text);
+}
+
+std::pair<std::string, std::string> state_put_text(const std::string &node_type, const value_t &v) {
+  const type_kind kind = kind_of(node_type);
+  // Whether `text` is already what a node of the node's type stores.
+  const auto fits = [&node_type](const std::string &text) {
+    try {
+      return typed_value_text(node_type, text) == text;
+    } catch (const std::exception &) {
+      return false;
+    }
+  };
+  if (v.is_nil()) {
+    if (kind == type_kind::boolean)
+      return {"0", node_type};
+    return {std::string(), "std::string"};
+  }
+  if (const auto *b = std::get_if<bool>(&v.v))
+    return {*b ? "1" : "0", kind == type_kind::boolean ? node_type : std::string("bool")};
+  if (const auto *i = std::get_if<int64_t>(&v.v)) {
+    std::string text = std::to_string(*i);
+    if ((kind == type_kind::integer || kind == type_kind::floating) && fits(text))
+      return {std::move(text), node_type};
+    const bool in_int =
+        *i >= std::numeric_limits<int>::min() && *i <= std::numeric_limits<int>::max();
+    return {std::move(text), in_int ? "int" : "int64"};
+  }
+  if (const auto *d = std::get_if<double>(&v.v)) {
+    std::string text = format_number_shortest(*d);
+    if (kind == type_kind::floating && fits(text))
+      return {std::move(text), node_type};
+    return {std::move(text), "double"};
+  }
+  if (const auto *text = std::get_if<std::string>(&v.v)) {
+    if (kind == type_kind::character && text->size() == 1)
+      return {*text, node_type};
+    return {*text, "std::string"};
+  }
+  throw dsl_error("TypeError", "state-put: a " + v.type_name() +
+                                   " has no type in the state tree: write a list or dict as a "
+                                   "subtree with state-set-tree, or whole with state-data-set");
+}
+
+void state_put(cvc::state &root, const std::string &path, const value_t &v) {
+  const std::string key = cvc::state::normalize_path(path);
+  // The node a read sees, a writable link's target, which state_set_typed's write reaches too.
+  const state_ptr seen = key.empty() ? root.shared_from_this() : root.findThroughLinksShared(key);
+  const auto [text, type] = state_put_text(seen ? seen->valueTypeName() : std::string(), v);
+  state_set_typed(root, path, text, type);
 }
 
 value_t state_info(cvc::state &root, const std::string &path) {
@@ -191,11 +309,13 @@ std::string state_set_typed(cvc::state &root, const std::string &path, const std
   std::vector<state_ptr> pins; // the chain, which the write's childChanged walks
   const state_ptr target =
       key.empty() ? root.shared_from_this() : root.childThroughLinksShared(key, false, &pins);
-  // A declared type goes on first, so the write's signal sees it.
-  if (!as_type.empty())
-    (seen ? seen : target)->valueTypeName(as_type);
   // A node never written has no type: it takes the text as a string, as state-set writes it.
-  target->value(stored, /*setValueType=*/type.empty());
+  // Otherwise text and type go on together, so a change of type alone is a change: it fires, and
+  // replication journals the new type.
+  if (type.empty())
+    target->value(stored);
+  else
+    target->valueWithType(stored, type);
   return stored;
 }
 

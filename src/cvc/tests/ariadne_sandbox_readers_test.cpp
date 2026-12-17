@@ -16,19 +16,27 @@
 // SH17d-4a: a mount's pictures too, which the image cache sends to its process. SH17d-4b: the
 // shell's decode-only process, for the pictures the cache is asked to decode apart (applications'
 // icons). SH17d-5: an application's rasters, painted in its process and shown here: what its
-// process sends of them, and what the shell takes.
+// process sends of them, and what the shell takes. SH17d-6: the files a mounted scene's nodes
+// name (a mesh, a volume, a texture), parsed in its process. SH17d-6b: procedural nodes' parameter
+// caps, for such an application.
 
+#include "model_gltf_fixtures.h"
 #include "temp_path.h"
 
 #include <algorithm>
 #include <boost/any.hpp>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/sandbox_buffers.h>
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_rasters.h>
 #include <cvc/ariadne/sandbox_readers.h>
+#include <cvc/ariadne/scene.h>
+#include <cvc/ariadne/scene_caps.h>
+#include <cvc/ariadne/scene_generated_world.h>
+#include <cvc/ariadne/scene_geometry.h>
 #include <cvc/ariadne/stream/raster.h>
 #include <cvc/ariadne/stream/stream.h>
 #include <cvc/ariadne/stream/stream_channel.h>
@@ -41,6 +49,8 @@
 #include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
 #include <cvc/image/image_encode.h>
+#include <cvc/model/model.h>
+#include <cvc/model/model_file_io.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_codec_registry.h>
 #include <cvc/state/state_exec/builtins.h>
@@ -49,12 +59,19 @@
 #include <cvc/state/state_volume_codec.h>
 #include <cvc/volume/point_classes.h>
 #include <cvc/volume/volume.h>
+#include <cvc/world/building_archetypes.h>
+#include <cvc/world/generated_world.h>
+#include <cvc/world/npy.h>
+#include <cvc/world/world_spec.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -867,4 +884,720 @@ TEST(Rasters, TheShellRefusesWhatIsNoRasterOfItsApplication) {
       raster_msg({{"k", se::value_t("raster-closed")}, {"token", se::value_t(token)}}), why));
   EXPECT_EQ(relays.count(), ca::kSandboxRastersMax - 1);
   EXPECT_FALSE(relays.take("raster-what", raster_msg({}), why));
+}
+
+// ── SH17d-6: a mounted scene's sources, parsed in its process ──
+
+namespace {
+
+// A node whose source: is `uri` (a file in `dir`), whose files the process of scope `process`
+// parses ("": here).
+ca::SceneNode node_naming(const fs::path &dir, const std::string &uri, const std::string &process) {
+  ca::SceneNode n;
+  n.id = "n";
+  n.source_file = uri;
+  n.base_dir = dir.generic_string();
+  n.process = process;
+  return n;
+}
+
+} // namespace
+
+// A node's mesh, volume and texture, parsed in its process, come back as they are read here: the
+// same points and triangles, the same voxels, the same pixels. What the shell holds of them counts
+// for the mount, by node and key.
+TEST_F(Readers, AScenesSourcesAreParsedThereAsTheyAreReadHere) {
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  std::ofstream(dir / "m.off", std::ios::binary) << "OFF\n4 2 0\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n"
+                                                    "3 0 1 2\n3 1 3 2\n";
+  cvc::volume vol(here, cvc::dimension(3, 4, 5), cvc::Float, cvc::bounding_box(0, 0, 0, 2, 3, 4));
+  for (int k = 0; k < 5; ++k)
+    for (int j = 0; j < 4; ++j)
+      for (int i = 0; i < 3; ++i)
+        vol(i, j, k, i + 10.0 * j + 100.0 * k);
+  vol.write((dir / "v.rawiv").generic_string());
+  std::ofstream(dir / "t.png", std::ios::binary) << png_of(5, 3);
+  const std::string base = dir.generic_string();
+
+  const ca::SceneNode h = node_naming(dir, "m.off", ""), t = node_naming(dir, "m.off", "m");
+  const ca::ResolvedFile mf = ca::resolve_node_file(here, "m.off", base);
+  ASSERT_TRUE(mf.ok) << mf.error;
+  const cvc::geometry gh = ca::read_scene_source_mesh(here, h, "source", "m.off", mf);
+  const cvc::geometry gt = ca::read_scene_source_mesh(shell, t, "source", "m.off", mf);
+  ASSERT_EQ(gh.const_points().size(), 4u);
+  EXPECT_EQ(gt.const_points(), gh.const_points());
+  EXPECT_EQ(gt.const_tris(), gh.const_tris());
+
+  const ca::ResolvedFile vf = ca::resolve_node_file(here, "v.rawiv", base);
+  const cvc::volume vh = ca::read_scene_source_volume(here, h, "source", "v.rawiv", vf);
+  const cvc::volume vt = ca::read_scene_source_volume(shell, t, "source", "v.rawiv", vf);
+  ASSERT_EQ(vt.XDim(), vh.XDim());
+  ASSERT_EQ(vt.YDim(), vh.YDim());
+  ASSERT_EQ(vt.ZDim(), vh.ZDim());
+  for (int k = 0; k < 5; ++k)
+    for (int j = 0; j < 4; ++j)
+      for (int i = 0; i < 3; ++i)
+        EXPECT_EQ(vt(i, j, k), vh(i, j, k)) << i << "," << j << "," << k;
+
+  const ca::ResolvedFile tf = ca::resolve_node_file(here, "t.png", base);
+  const cvc::image ph = ca::read_scene_source_picture(here, h, "texture", "t.png", tf);
+  const cvc::image pt = ca::read_scene_source_picture(shell, t, "texture", "t.png", tf);
+  EXPECT_TRUE(same_pixels(pt, ph)) << pt.width() << "x" << pt.height();
+
+  EXPECT_EQ(route->stats().decoded, 3u);
+  EXPECT_EQ(route->stats().pictures, 1u);
+  EXPECT_EQ(route->stats().failed, 0u);
+  EXPECT_GE(route->held_bytes(), 5u * 3u * 4u) << "the texture, the mesh and the volume";
+}
+
+// A node of a scope with no route, or whose route's process has gone, is never read here instead:
+// it fails saying so, naming the node.
+TEST_F(Readers, ANodeWhoseProcessIsNotRunningIsNotReadHere) {
+  std::ofstream(dir / "m.off", std::ios::binary) << "OFF\n3 1 0\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n";
+  const ca::SceneNode n = node_naming(dir, "m.off", "s");
+  cvc::geometry g;
+  std::shared_ptr<const cvc::height_field> field;
+  std::vector<std::string> w;
+  EXPECT_FALSE(ca::read_scene_node_geometry(shell, n, g, field, &w));
+  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': its sandbox process is not running"});
+
+  ca::set_scene_source_route(shell, "s", ca::SandboxDecodeRoute::scene_route_of(route));
+  w.clear();
+  ASSERT_TRUE(ca::read_scene_node_geometry(shell, n, g, field, &w)) << ::testing::PrintToString(w);
+  EXPECT_EQ(g.const_points().size(), 3u);
+  EXPECT_EQ(route->stats().decoded, 1u);
+
+  route.reset(); // the mount's route goes with its slot
+  w.clear();
+  EXPECT_FALSE(ca::read_scene_node_geometry(shell, n, g, field, &w));
+  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': its sandbox process is not running"});
+  ca::set_scene_source_route(shell, "s", {});
+  w.clear();
+  EXPECT_FALSE(ca::read_scene_node_geometry(shell, n, g, field, &w));
+  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': its sandbox process is not running"});
+}
+
+// What the shell refuses of a scene source, by name: the reader's own error (in its words, as the
+// data decoder says them), a buffer past what the mount may still take, a file that is no model
+// read as one, and a heightfield file another generator than dem would read here.
+TEST_F(Readers, WhatTheShellRefusesOfASceneSourceIsRefusedByName) {
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  const std::string base = dir.generic_string();
+  const auto words = [&](auto &&read) {
+    try {
+      read();
+      return std::string();
+    } catch (const std::exception &e) {
+      return std::string(e.what());
+    }
+  };
+
+  std::ofstream(dir / "bad.off", std::ios::binary) << "OFF\nnot a mesh";
+  const ca::SceneNode bad = node_naming(dir, "bad.off", "m");
+  const ca::ResolvedFile bf = ca::resolve_node_file(shell, "bad.off", base);
+  const std::string own = at_home(spec_as("mesh"), one("bad.off", "OFF\nnot a mesh"));
+  ASSERT_FALSE(own.empty());
+  EXPECT_EQ(words([&] { ca::read_scene_source_mesh(shell, bad, "source", "bad.off", bf); }), own);
+
+  cvc::volume vol(here, cvc::dimension(32, 32, 32), cvc::Float);
+  vol.write((dir / "big.rawiv").generic_string());
+  const ca::SceneNode big = node_naming(dir, "big.rawiv", "m");
+  const ca::ResolvedFile vf = ca::resolve_node_file(shell, "big.rawiv", base);
+  route->set_room(64 << 10);
+  const std::string why =
+      words([&] { ca::read_scene_source_volume(shell, big, "source", "big.rawiv", vf); });
+  EXPECT_EQ(why.rfind("a buffer of ", 0), 0u) << why;
+  EXPECT_TRUE(contains(why, "bytes that may be taken")) << why;
+  route->set_room(~std::uint64_t{0});
+  EXPECT_EQ(words([&] { ca::read_scene_source_volume(shell, big, "source", "big.rawiv", vf); }),
+            "");
+
+  std::vector<std::string> w;
+  cvc::model model;
+  EXPECT_FALSE(ca::read_scene_node_model(shell, big, model, &w));
+  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': 'big.rawiv' is not a model a sandbox "
+                                        "process reads"});
+  ca::SceneNode dem = node_naming(dir, "", "m");
+  dem.has_heightfield = true;
+  dem.heightfield.generator = "fbm";
+  dem.heightfield.file = "dem.npy";
+  cvc::geometry g;
+  std::shared_ptr<const cvc::height_field> field;
+  w.clear();
+  const std::uint64_t asked = route->stats().asked;
+  EXPECT_FALSE(ca::read_scene_node_geometry(shell, dem, g, field, &w));
+  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': heightfield: its 'fbm' generator's "
+                                        "file is not read in its sandbox process (only the dem "
+                                        "generator's .npy is)"});
+  EXPECT_EQ(route->stats().asked, asked) << "nothing asked of it";
+}
+
+// A built-in mesh (stanford.bunny) has no file: a node in a process makes it here, asking nothing,
+// even with no route at all.
+TEST(AriSceneSources, ABuiltInMeshIsMadeHereNotAsked) {
+  cvc::app app;
+  ca::SceneNode n;
+  n.id = "bunny";
+  n.process = "ui.none";
+  const ca::ResolvedFile f = ca::resolve_node_file(app, "stanford.bunny", "", false);
+  ASSERT_TRUE(f.ok) << f.error;
+  const cvc::geometry g = ca::read_scene_source_mesh(app, n, "source", "stanford.bunny", f);
+  EXPECT_GT(g.const_points().size(), 1000u);
+  n.source_file = "ari_none.off"; // a file of its own still goes to its process, which is not there
+  const ca::ResolvedFile off = ca::resolve_node_file(app, "ari_none.off", "", false);
+  EXPECT_THROW(ca::read_scene_source_mesh(app, n, "source", "ari_none.off", off),
+               std::runtime_error);
+}
+
+// AppRuntime stamps a mount's scene with its process before it is realized: every node, each one's
+// children, and the document's assets.
+TEST(AriSceneSources, StampingAScenesProcessReachesEveryNode) {
+  ca::Scene s;
+  s.nodes.resize(2);
+  s.nodes[0].children.resize(1);
+  s.nodes[0].children[0].children.resize(2);
+  s.assets.resize(1);
+  s.assets[0].source.children.resize(1);
+  ca::stamp_scene_process(s, "ui.shell.includes.x");
+  std::vector<const ca::SceneNode *> all{&s.nodes[0],
+                                         &s.nodes[1],
+                                         &s.nodes[0].children[0],
+                                         &s.nodes[0].children[0].children[0],
+                                         &s.nodes[0].children[0].children[1],
+                                         &s.assets[0].source,
+                                         &s.assets[0].source.children[0]};
+  for (const ca::SceneNode *n : all)
+    EXPECT_EQ(n->process, "ui.shell.includes.x");
+}
+
+// ── SH17d-6b: procedural nodes' parameter caps, for an application in a process of its own ──
+
+namespace {
+
+// A node of `type` with props `yaml` (a flow map's entries), in the process of scope "p" or none.
+ca::SceneNode procedural(const std::string &id, const std::string &type,
+                         std::vector<std::pair<std::string, std::string>> props,
+                         bool in_process = true) {
+  ca::SceneNode n;
+  n.id = id;
+  n.type = type;
+  n.props.kind = ca::Value::Kind::Map;
+  for (auto &[k, v] : props) {
+    ca::Value x;
+    x.kind = ca::Value::Kind::Scalar;
+    x.scalar = v;
+    n.props.entries.emplace_back(k, std::move(x));
+  }
+  if (in_process)
+    n.process = "p";
+  return n;
+}
+
+const std::string kWhere = " for an application in a process of its own";
+
+} // namespace
+
+// A parameter past its cap refuses the node by name, as the document wrote it; at its cap, or in
+// the shell's process, it is built.
+TEST(AriSceneCaps, AParameterPastItsCapRefusesTheNodeByName) {
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("f", "forest_trees", {{"count", "501"}})),
+            "its count 501 is past its cap of 500 trees" + kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("f", "forest_trees", {{"count", "500"}})), "");
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("f", "forest_trees", {{"count", "1e6"}}, false)), "")
+      << "in the shell's process, no cap";
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("f", "forest_trees", {{"levels", "9"}})),
+            "its levels 9 is past its cap of 5 levels" + kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("c", "cloud_sky", {{"layers", "33"}})),
+            "its layers 33 is past its cap of 32 layers" + kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("s", "nav_swarm", {{"agents", "5001"}})),
+            "its agents 5001 is past its cap of 5000 agents" + kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("s", "nav_swarm", {{"grid", "4096"}})),
+            "its grid 4096 is past its cap of 256 cells a side" + kWhere)
+      << "as written, not as the swarm clamps it";
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("w", "generated_world", {{"tree_gen", "8"}})),
+            "its tree_gen 8 is past its cap of 7 generations" + kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("w", "generated_world", {{"preset", "forest"}})), "")
+      << "a preset's own counts are within the caps";
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("e", "entity_layer", {{"promote", "1000"}})),
+            "its promote 1000 is past its cap of 256 entities" + kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("r", "ribbon", {{"capacity", "2e6"}})),
+            "its capacity 2000000 is past its cap of 1000000 points" + kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural("f", "forest_trees", {{"count", "lots"}})), "")
+      << "not a number: its realizer reads it, at its cap";
+
+  ca::SceneNode deep = procedural("r", "ribbon", {});
+  ca::Value depth, source;
+  depth.kind = ca::Value::Kind::Scalar;
+  depth.scalar = "65";
+  source.kind = ca::Value::Kind::Map;
+  source.entries.emplace_back("depth", depth);
+  deep.props.entries.emplace_back("source", source);
+  EXPECT_EQ(ca::scene_cap_refusal(deep),
+            "its source.depth 65 is past its cap of 64 frames" + kWhere);
+
+  ca::SceneNode sdf = procedural("v", "volren", {});
+  sdf.source_sdf_mesh = "m.off";
+  sdf.sdf_dim = 512;
+  EXPECT_EQ(ca::scene_cap_refusal(sdf),
+            "its sdf.dim 512 is past its cap of 256 voxels a side" + kWhere);
+  sdf.source_sdf_mesh.clear();
+  EXPECT_EQ(ca::scene_cap_refusal(sdf), "") << "no SDF, no grid";
+
+  // A private belief keeps a grid per agent.
+  EXPECT_EQ(ca::scene_cap_refusal(procedural(
+                "s", "nav_swarm", {{"agents", "2000"}, {"grid", "120"}, {"belief", "private"}})),
+            "its private belief (2000 agents on a 120 grid, 28800000 cells) is past its cap of "
+            "16777216 cells" +
+                kWhere);
+  EXPECT_EQ(ca::scene_cap_refusal(procedural(
+                "s", "nav_swarm", {{"agents", "2000"}, {"grid", "120"}, {"belief", "grouped"}})),
+            "");
+}
+
+// A live key is read at its cap: the cap is the lesser of the node's and its realizer's own.
+TEST(AriSceneCaps, ALiveKeyIsHeldAtItsCap) {
+  EXPECT_EQ(ca::scene_cap(procedural("f", "forest_trees", {}), "count", 1e9), 500);
+  EXPECT_EQ(ca::scene_cap(procedural("f", "forest_trees", {}), "count", 100), 100);
+  EXPECT_EQ(ca::scene_cap(procedural("f", "forest_trees", {}, false), "count", 1e9), 1e9);
+  EXPECT_EQ(ca::scene_cap(procedural("f", "forest_trees", {}), "seed", 7), 7) << "no cap on it";
+
+  // A generated world's counts, as its keys hold them.
+  cvc::app app;
+  const ca::SceneNode n = procedural("w", "generated_world", {});
+  const cvc::world::generated_world_params base = ca::generated_world_params_from(n);
+  const ca::GeneratedWorldKeys k = ca::generated_world_keys(app, n, "doc", base, 0);
+  cvc::state &tree = cvc::state::instance(app);
+  tree(k.trees).value("99999");
+  tree(k.tree_gen).value("40");
+  tree(k.rocks).value("12");
+  const cvc::world::generated_world_params p = ca::read_generated_world_params(app, k, base);
+  EXPECT_EQ(p.trees, 5000);
+  EXPECT_EQ(p.tree_gen, 7);
+  EXPECT_EQ(p.rocks, 12) << "within its cap, as written";
+}
+
+// Before a mount's scene is realized, each node past a cap goes, with its children, and says so;
+// the rest stay. Past 1024 bodies, each one more goes too.
+TEST(AriSceneCaps, AScenesNodesPastTheirCapsAreNotBuilt) {
+  ca::Scene s;
+  s.nodes.push_back(procedural("ok", "forest_trees", {{"count", "80"}}));
+  s.nodes.push_back(procedural("big", "forest_trees", {{"count", "9000"}}));
+  s.nodes.back().children.push_back(procedural("under", "group", {}));
+  s.nodes.push_back(procedural("group", "group", {}));
+  s.nodes.back().children.push_back(procedural("inner", "cloud_sky", {{"variants", "50"}}));
+  s.nodes.back().children.push_back(procedural("kept", "cloud_sky", {{"variants", "8"}}));
+  std::vector<std::string> w;
+  ca::refuse_scene_past_caps(s, &w);
+  ASSERT_EQ(s.nodes.size(), 2u);
+  EXPECT_EQ(s.nodes[0].id, "ok");
+  EXPECT_EQ(s.nodes[1].id, "group");
+  ASSERT_EQ(s.nodes[1].children.size(), 1u);
+  EXPECT_EQ(s.nodes[1].children[0].id, "kept");
+  EXPECT_EQ(w,
+            (std::vector<std::string>{
+                "ari: scene node 'big' (forest_trees): its count 9000 is past its cap of 500 "
+                "trees" +
+                    kWhere + "; it is not built",
+                "ari: scene node 'inner' (cloud_sky): its variants 50 is past its cap of 8 cloud "
+                "maps" +
+                    kWhere + "; it is not built"}));
+
+  ca::Scene bodies;
+  for (int i = 0; i < 1030; ++i) {
+    bodies.nodes.push_back(procedural("b" + std::to_string(i), "geometry", {}));
+    bodies.nodes.back().body.present = true;
+  }
+  bodies.nodes.push_back(procedural("plain", "geometry", {}));
+  w.clear();
+  ca::refuse_scene_past_caps(bodies, &w);
+  EXPECT_EQ(bodies.nodes.size(), 1025u);
+  EXPECT_EQ(bodies.nodes.back().id, "plain");
+  ASSERT_EQ(w.size(), 6u);
+  EXPECT_EQ(w[0], "ari: scene node 'b1024' (geometry): its body: is past the 1024 bodies one scene "
+                  "may have" +
+                      kWhere + "; it is not built");
+
+  for (auto &n : bodies.nodes) // in the shell's process: none of this
+    n.process.clear();
+  bodies.nodes.push_back(procedural("big", "forest_trees", {{"count", "9000"}}, false));
+  w.clear();
+  ca::refuse_scene_past_caps(bodies, &w);
+  EXPECT_EQ(bodies.nodes.size(), 1026u);
+  EXPECT_TRUE(w.empty());
+}
+
+// ── SH17d-6c: a molecule's surface, made in its process ──
+
+namespace {
+
+// A small molecule as PDB ATOM records: three carbons, an oxygen and a hydrogen.
+std::string small_pdb() {
+  struct A {
+    const char *name, *element;
+    double x, y, z;
+  };
+  const A atoms[] = {{"C1", "C", 0.0, 0.0, 0.0},
+                     {"C2", "C", 1.5, 0.0, 0.0},
+                     {"C3", "C", 2.2, 1.3, 0.0},
+                     {"O1", "O", 3.4, 1.3, 0.4},
+                     {"H1", "H", -0.6, -0.9, 0.0}};
+  std::string out;
+  int serial = 0;
+  for (const A &a : atoms) {
+    char line[96];
+    std::snprintf(line, sizeof line,
+                  "ATOM  %5d %-4s LIG A   1    %8.3f%8.3f%8.3f  1.00  0.00          %2s\n",
+                  ++serial, a.name, a.x, a.y, a.z, a.element);
+    out += line;
+  }
+  return out + "END\n";
+}
+
+} // namespace
+
+// A molecule surface's params cross as JSON and come back as they were; a key not given keeps its
+// default; what is not such an object, or a resolution that is not positive, is refused.
+TEST(AriMoleculeSurface, ItsParamsCrossAsJson) {
+  ca::MoleculeSurfaceParams p;
+  p.blobbiness = -1.25;
+  p.resolution = 0.75;
+  p.isovalue = 0.5;
+  p.hydrogens = true;
+  const ca::MoleculeSurfaceParams q =
+      ca::molecule_surface_params_from_json(ca::molecule_surface_params_json(p));
+  EXPECT_EQ(q.blobbiness, p.blobbiness);
+  EXPECT_EQ(q.resolution, p.resolution);
+  EXPECT_EQ(q.isovalue, p.isovalue);
+  EXPECT_TRUE(q.hydrogens);
+  const ca::MoleculeSurfaceParams d = ca::molecule_surface_params_from_json("");
+  EXPECT_EQ(d.blobbiness, -2.3442);
+  EXPECT_EQ(d.resolution, 1.0);
+  EXPECT_FALSE(d.hydrogens);
+  for (const char *bad : {"not json", "{\"resolution\": 0}", "{\"resolution\": -1}",
+                          "{\"isovalue\": \"high\"}", "{\"hydrogens\": \"some\"}"})
+    EXPECT_THROW(ca::molecule_surface_params_from_json(bad), std::runtime_error) << bad;
+
+  cvc::app app;
+  try {
+    ca::molecule_surface_from_bytes(app, "m.mol2", small_pdb(), p);
+    ADD_FAILURE() << "a .mol2 was read";
+  } catch (const std::runtime_error &e) {
+    EXPECT_TRUE(contains(e.what(), "is not a molecule file a sandbox process reads")) << e.what();
+  }
+}
+
+// A decode's params, which a molecule's surface is made with, are a string of at most 4096 bytes:
+// anything else is a malformed decode. A shell before SH17d-6c sends none.
+TEST(AriMoleculeSurface, ADecodesParamsAreAStringOfAtMostTheirCap) {
+  std::vector<se::value_t> sent;
+  std::mutex mu;
+  ca::SandboxReaders readers(
+      [&](const se::value_t &m) {
+        std::lock_guard<std::mutex> l(mu);
+        sent.push_back(m);
+        return true;
+      },
+      [](const std::string &, std::vector<unsigned char> &) { return false; });
+  int job = 0;
+  const auto decode = [&](std::optional<se::value_t> params) {
+    std::vector<std::pair<std::string, se::value_t>> f = {
+        {"k", se::value_t(std::string("decode"))},
+        {"job", se::value_t(std::to_string(++job))},
+        {"id", se::value_t(std::int64_t{job})},
+        {"as", se::value_t(std::string("molecule_surface"))},
+        {"uri", se::value_t(std::string("m.pdb"))},
+        {"sandbox", se::value_t(std::string())},
+        {"files", se::make_list({})}};
+    if (params)
+      f.emplace_back("params", *params);
+    std::string why;
+    const bool ok = readers.on_control("decode", se::make_dict(std::move(f)), why);
+    return ok ? std::string() : why;
+  };
+  EXPECT_EQ(decode(se::value_t(std::int64_t{7})), "a malformed decode");
+  EXPECT_EQ(decode(se::value_t(std::string(ca::kSandboxDecodeParams + 1, ' '))),
+            "a malformed decode");
+  EXPECT_EQ(decode(se::value_t(std::string("{}"))), "");
+  EXPECT_EQ(decode(std::nullopt), "") << "none: a shell before SH17d-6c";
+}
+
+// A molecule's surface, made in its process from the file the shell fetched, is the one made here:
+// the same points and triangles, with its hydrogens or without; the reader's own words come back
+// when the surface is empty.
+TEST_F(Readers, AMoleculesSurfaceIsMadeThereAsItIsMadeHere) {
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  std::ofstream(dir / "mol.pdb", std::ios::binary) << small_pdb();
+  const ca::ResolvedFile f = ca::resolve_node_file(here, "mol.pdb", dir.generic_string());
+  ASSERT_TRUE(f.ok) << f.error;
+  ca::SceneSourceOrigin h, t;
+  h.node = t.node = "n";
+  t.process = "m";
+  ca::MoleculeSurfaceParams p;
+  p.resolution = 0.5;
+  const cvc::geometry gh = ca::read_scene_source_molecule(here, h, "source", "mol.pdb", f, p);
+  const cvc::geometry gt = ca::read_scene_source_molecule(shell, t, "source", "mol.pdb", f, p);
+  ASSERT_GT(gh.const_tris().size(), 0u);
+  EXPECT_EQ(gt.const_points(), gh.const_points());
+  EXPECT_EQ(gt.const_tris(), gh.const_tris());
+
+  p.hydrogens = true;
+  const cvc::geometry hh = ca::read_scene_source_molecule(here, h, "source", "mol.pdb", f, p);
+  const cvc::geometry ht = ca::read_scene_source_molecule(shell, t, "source", "mol.pdb", f, p);
+  EXPECT_NE(hh.const_points().size(), gh.const_points().size()) << "its hydrogen, kept";
+  EXPECT_EQ(ht.const_points(), hh.const_points());
+  EXPECT_EQ(ht.const_tris(), hh.const_tris());
+
+  p.isovalue = 1e6;
+  const auto words = [&](cvc::app &a, const ca::SceneSourceOrigin &o) {
+    try {
+      ca::read_scene_source_molecule(a, o, "source", "mol.pdb", f, p);
+      return std::string();
+    } catch (const std::exception &e) {
+      return std::string(e.what());
+    }
+  };
+  const std::string own = words(here, h);
+  EXPECT_TRUE(contains(own, "is empty: its density peaks at")) << own;
+  EXPECT_EQ(words(shell, t), own);
+  EXPECT_EQ(route->stats().decoded, 2u);
+  EXPECT_EQ(route->stats().failed, 1u);
+}
+
+// ---- SH17d-6d a model's clips and a heightfield's DEM ----
+
+namespace {
+
+// A DEM of rows x cols samples, no two neighbours alike, written to `path`.
+std::vector<float> write_dem(const fs::path &path, int rows, int cols) {
+  std::vector<float> h(static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols));
+  for (std::size_t i = 0; i < h.size(); ++i)
+    h[i] = static_cast<float>((i * 7) % 11) * 1.5f - 3.0f;
+  cvc::world::write_npy(path.generic_string(), h, rows, cols);
+  return h;
+}
+
+// A heightfield node over the dem generator's ground from `file`, read by `process` ("": here).
+ca::SceneNode dem_node(const fs::path &dir, const std::string &file, const std::string &process) {
+  ca::SceneNode n = node_naming(dir, "", process);
+  n.has_heightfield = true;
+  n.heightfield.size = 200.0f;
+  n.heightfield.resolution = 9;
+  n.heightfield.generator = "dem";
+  n.heightfield.file = file;
+  return n;
+}
+
+// Whether a and b pose alike: the same points and normals through each clip (and none) at times
+// across its length.
+void expect_same_poses(const cvc::model &a, const cvc::model &b) {
+  for (int c = -1; c < static_cast<int>(a.clips.size()); ++c)
+    for (int k = 0; k <= 4; ++k) {
+      const double t = c < 0 ? 0.0 : a.clips[static_cast<std::size_t>(c)].duration * k / 4.0;
+      cvc::geometry::points_t pa, pb;
+      cvc::geometry::normals_t na, nb;
+      a.posed(c, t, pa, na);
+      b.posed(c, t, pb, nb);
+      ASSERT_FALSE(pa.empty());
+      EXPECT_EQ(pa, pb) << "clip " << c << " at " << t;
+      EXPECT_EQ(na, nb) << "clip " << c << " at " << t;
+    }
+}
+
+} // namespace
+
+// A node's model, read in its process for its clips, poses as the one read here: the same clips,
+// skin and morph targets, so the same points at every time. What the shell holds of it counts.
+TEST_F(Readers, AModelsClipsAreReadThereAsTheyAreReadHere) {
+  if (!cvc::can_read_model_from_memory(".gltf"))
+    GTEST_SKIP() << "no glTF reader in this build";
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  const std::pair<std::string, std::string> files[] = {{"act.gltf", cvc_test::clip_gltf()},
+                                                       {"skin.gltf", cvc_test::skin_gltf()}};
+  for (const auto &[name, text] : files) {
+    std::ofstream(dir / name, std::ios::binary) << text;
+    cvc::model mh, mt;
+    std::vector<std::string> w;
+    ASSERT_TRUE(ca::read_scene_node_model(here, node_naming(dir, name, ""), mh, &w))
+        << ::testing::PrintToString(w);
+    ASSERT_TRUE(ca::read_scene_node_model(shell, node_naming(dir, name, "m"), mt, &w))
+        << ::testing::PrintToString(w);
+    ASSERT_FALSE(mh.clips.empty()) << name;
+    ASSERT_EQ(mt.clips.size(), mh.clips.size()) << name;
+    for (std::size_t c = 0; c < mh.clips.size(); ++c) {
+      EXPECT_EQ(mt.clips[c].name, mh.clips[c].name) << name;
+      EXPECT_EQ(mt.clips[c].duration, mh.clips[c].duration) << name;
+    }
+    ASSERT_EQ(mt.nodes.size(), mh.nodes.size()) << name;
+    expect_same_poses(mh, mt);
+  }
+  EXPECT_EQ(route->stats().decoded, 2u);
+  EXPECT_EQ(route->stats().failed, 0u);
+  EXPECT_GT(route->held_bytes(), 0u);
+}
+
+// A textured mesh's coordinates cross with it: the process's mesh wears its texture as this one.
+TEST_F(Readers, AMeshsTextureCoordinatesCrossWithIt) {
+  if (!cvc::can_read_model_from_memory(".obj"))
+    GTEST_SKIP() << "no OBJ reader in this build";
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  std::ofstream(dir / "t.obj", std::ios::binary)
+      << "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nvt 1 1\n"
+         "f 1/1 2/2 3/3\nf 2/2 4/4 3/3\n";
+  const ca::ResolvedFile f = ca::resolve_node_file(here, "t.obj", dir.generic_string());
+  ASSERT_TRUE(f.ok) << f.error;
+  const cvc::geometry gh =
+      ca::read_scene_source_mesh(here, node_naming(dir, "t.obj", ""), "source", "t.obj", f);
+  const cvc::geometry gt =
+      ca::read_scene_source_mesh(shell, node_naming(dir, "t.obj", "m"), "source", "t.obj", f);
+  ASSERT_EQ(gh.const_uvs().size(), gh.const_points().size());
+  EXPECT_EQ(gt.const_points(), gh.const_points());
+  EXPECT_EQ(gt.const_uvs(), gh.const_uvs());
+}
+
+// A heightfield's DEM, read in its process, makes the ground the file makes here: its samples
+// cross as a one-slice volume, row by row, and the dem generator's terrain is built from them.
+TEST_F(Readers, AHeightfieldsDemIsReadThereAsItIsReadHere) {
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  const std::vector<float> h = write_dem(dir / "dem.npy", 5, 7);
+
+  const ca::ResolvedFile f = ca::resolve_node_file(here, "dem.npy", dir.generic_string());
+  ASSERT_TRUE(f.ok) << f.error;
+  const cvc::volume v = ca::read_scene_source_dem(
+      shell, ca::scene_source_origin(dem_node(dir, "dem.npy", "m")), "heightfield", "dem.npy", f);
+  ASSERT_EQ(v.XDim(), 7u);
+  ASSERT_EQ(v.YDim(), 5u);
+  ASSERT_EQ(v.ZDim(), 1u);
+  for (int j = 0; j < 5; ++j)
+    for (int i = 0; i < 7; ++i)
+      EXPECT_EQ(v(i, j, 0), h[static_cast<std::size_t>(j) * 7 + i]) << i << "," << j;
+
+  cvc::geometry gh, gt;
+  std::shared_ptr<const cvc::height_field> fh, ft;
+  std::vector<std::string> w;
+  ASSERT_TRUE(ca::read_scene_node_geometry(here, dem_node(dir, "dem.npy", ""), gh, fh, &w))
+      << ::testing::PrintToString(w);
+  ASSERT_TRUE(ca::read_scene_node_geometry(shell, dem_node(dir, "dem.npy", "m"), gt, ft, &w))
+      << ::testing::PrintToString(w);
+  ASSERT_TRUE(fh && ft);
+  ASSERT_EQ(ft->rows(), fh->rows());
+  ASSERT_EQ(ft->cols(), fh->cols());
+  for (int j = 0; j < fh->rows(); ++j)
+    for (int i = 0; i < fh->cols(); ++i)
+      EXPECT_EQ(ft->height_at(j, i), fh->height_at(j, i)) << i << "," << j;
+  EXPECT_EQ(gt.const_points(), gh.const_points());
+  EXPECT_EQ(route->stats().decoded, 2u);
+}
+
+// A DEM the process cannot read is refused in its reader's words, here as there; one with a NaN
+// for no data is refused as the file is here.
+TEST_F(Readers, ADemItCannotReadIsRefusedInItsReadersWords) {
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  std::ofstream(dir / "bad.npy", std::ios::binary) << "not a grid";
+  std::string own;
+  try {
+    (void)ca::dem_from_bytes(here, "bad.npy", "not a grid");
+  } catch (const std::exception &e) {
+    own = e.what();
+  }
+  ASSERT_FALSE(own.empty());
+  cvc::geometry g;
+  std::shared_ptr<const cvc::height_field> field;
+  std::vector<std::string> w;
+  EXPECT_FALSE(ca::read_scene_node_geometry(shell, dem_node(dir, "bad.npy", "m"), g, field, &w));
+  EXPECT_EQ(w, std::vector<std::string>{"ari: scene node 'n': heightfield: " + own});
+
+  std::vector<float> holes(9, 1.0f);
+  holes[4] = std::numeric_limits<float>::quiet_NaN();
+  cvc::world::write_npy((dir / "holes.npy").generic_string(), holes, 3, 3);
+  w.clear();
+  EXPECT_FALSE(ca::read_scene_node_geometry(shell, dem_node(dir, "holes.npy", "m"), g, field, &w));
+  ASSERT_EQ(w.size(), 1u);
+  EXPECT_TRUE(contains(w[0], "must be finite")) << w[0];
+  EXPECT_TRUE(contains(w[0], "holes.npy")) << w[0];
+}
+
+// ---- SH17d-6f a generated world's terrain_file and building library ----
+
+namespace {
+
+// A generated_world node `w` over the dem generator's ground from dem.npy, its city's buildings
+// from buildings.gltf, read by `process` ("": here).
+ca::SceneNode world_node(const fs::path &dir, const std::string &process) {
+  ca::SceneNode n;
+  n.id = "w";
+  n.base_dir = dir.generic_string();
+  n.process = process;
+  n.props.kind = ca::Value::Kind::Map;
+  const std::pair<const char *, const char *> props[] = {{"seed", "7"},
+                                                         {"half", "150"},
+                                                         {"trees", "0"},
+                                                         {"rocks", "0"},
+                                                         {"buildings", "40"},
+                                                         {"terrain", "dem"},
+                                                         {"amp", "20"},
+                                                         {"terrain_file", "dem.npy"},
+                                                         {"building_library", "buildings.gltf"}};
+  for (const auto &[key, text] : props) {
+    ca::Value::Entry e;
+    e.first = key;
+    e.second.scalar = text;
+    n.props.entries.push_back(std::move(e));
+  }
+  return n;
+}
+
+// What node n makes in `app` as its runtime makes its first world: the world's spec id, its
+// library's archetypes by name, and the world.
+struct MadeWorld {
+  std::string id;
+  std::vector<std::string> archetypes;
+  std::shared_ptr<const cvc::world::generated_world> world;
+};
+MadeWorld make_world(cvc::app &app, const ca::SceneNode &n, std::vector<std::string> &warnings) {
+  ca::GeneratedWorldIdentity identity(app, n, &warnings);
+  const cvc::world::world_spec s = identity.spec_of(ca::generated_world_params_from(n));
+  auto f = std::make_shared<ca::ResolvedFile>();
+  const cvc::world::building_library *library = nullptr;
+  const cvc::world::generated_world_params made = identity.params_of(s, *f, &library);
+  MadeWorld out;
+  out.id = cvc::world::world_id(s);
+  for (const cvc::world::building_archetype &a : identity.library().archetypes)
+    out.archetypes.push_back(a.name);
+  out.world = std::make_shared<const cvc::world::generated_world>(
+      cvc::world::generate_world(app, made, library, identity.terrain_for(s, made, f)));
+  return out;
+}
+
+} // namespace
+
+// A generated world's DEM and building library, parsed in its process, make the world its files
+// make here: the same spec (its inputs are the same bytes), the same archetypes, the same city on
+// the same ground.
+TEST_F(Readers, AGeneratedWorldsFilesAreReadThereAsTheyAreReadHere) {
+  if (!cvc::can_read_model_from_memory(".gltf"))
+    GTEST_SKIP() << "no glTF reader in this build";
+  ca::set_scene_source_route(shell, "m", ca::SandboxDecodeRoute::scene_route_of(route));
+  std::vector<float> h;
+  for (int r = 0; r < 17; ++r)
+    for (int c = 0; c < 19; ++c)
+      h.push_back(static_cast<float>(40.0 + 0.5 * c + 0.25 * r));
+  cvc::world::write_npy((dir / "dem.npy").generic_string(), h, 17, 19);
+  std::ofstream(dir / "buildings.gltf", std::ios::binary) << cvc_test::buildings_gltf();
+
+  std::vector<std::string> wh, wt;
+  const MadeWorld mh = make_world(here, world_node(dir, ""), wh);
+  const MadeWorld mt = make_world(shell, world_node(dir, "m"), wt);
+  EXPECT_TRUE(wh.empty()) << ::testing::PrintToString(wh);
+  EXPECT_TRUE(wt.empty()) << ::testing::PrintToString(wt);
+  EXPECT_EQ(mh.archetypes, (std::vector<std::string>{"b1", "b2"}));
+  EXPECT_EQ(mt.archetypes, mh.archetypes);
+  EXPECT_EQ(mt.id, mh.id);
+  EXPECT_GT(mh.world->building_count, 0u);
+  EXPECT_EQ(mt.world->building_count, mh.world->building_count);
+  EXPECT_EQ(mt.world->buildings.const_points(), mh.world->buildings.const_points());
+  for (const double x : {-140.0, -30.0, 0.0, 55.0, 145.0})
+    for (const double y : {-120.0, 0.0, 130.0})
+      EXPECT_EQ(mt.world->height(x, y), mh.world->height(x, y)) << x << "," << y;
+  EXPECT_EQ(route->stats().decoded, 2u); // the library and the DEM
+  EXPECT_EQ(route->stats().failed, 0u);
 }

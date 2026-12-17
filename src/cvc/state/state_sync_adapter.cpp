@@ -588,12 +588,14 @@ bool state_sync_adapter::apply_remote(const state_mutation &m) {
   state &node = (m.path.empty()) ? state::instance(_ctx) : state::instance(_ctx)(m.path);
   switch (m.op) {
   case state_mutation_op::set_value:
-    node.value(m.string_value);
     // Preserve the source value's declared type: value(const std::string&) stamps "std::string",
-    // but the emit carried the real type (valueChanged sends m.type_name = n.valueTypeName()). The
-    // setter is signal-free and we are under the suppression guard, so this does not re-journal.
+    // but the emit carried the real type (valueChanged sends m.type_name = n.valueTypeName()). A
+    // typed write takes text and type together, so a change of type alone applies, and fires here
+    // as it did at the source. We are under the suppression guard, so it does not re-journal.
     if (!m.type_name.empty())
-      node.valueTypeName(m.type_name);
+      node.valueWithType(m.string_value, m.type_name);
+    else
+      node.value(m.string_value);
     break;
   case state_mutation_op::set_comment:
     node.comment(m.string_value);

@@ -2230,6 +2230,10 @@ int run_window(const ari::HostOptions &o, [[maybe_unused]] const Scripting &scri
         conf.pump(); // publish this frame's room-tree + media to the relay (run mode does this via
                      // the input pump, set below; a snapshot of a live conference must pump too)
         rt.frame(1.0 / 30.0);
+        // What the document printed this frame goes out now. To a pipe (a test harness reading
+        // it) stdout is written in blocks, and a snapshot the harness stops at its timeout would
+        // lose all of it.
+        std::fflush(stdout);
         // (quit code) ends the snapshot at the frame it quit on, as ari's does.
         const bool last = f + 1 == frames || rt.app_runtime().should_close();
         // The last frame waits for the document's requests and pictures (§5.11), if it has any out.

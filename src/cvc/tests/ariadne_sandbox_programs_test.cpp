@@ -38,6 +38,7 @@
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/data.h>  // DataStore: what a granted data-load bound
+#include <cvc/ariadne/doc_coverage.h> // ACV-5: its process's own shard
 #include <cvc/ariadne/files.h> // picked_files: a picked file's handle
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox.h>
@@ -54,6 +55,7 @@
 #include <cvc/core/process.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_exec/async_scheduler.h>
+#include <cvc/state/state_exec/coverage_file.h>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -302,6 +304,48 @@ TEST_F(Programs, ItsProgramsRunInItsProcess) {
   EXPECT_EQ(pid >> ca::kSandboxPidShift, s.process()->slot()) << "a pid from its own range";
   // A failure is reported as in process.
   EXPECT_TRUE(contains(s.run("(raise (ValueError \"no\"))"), "failed: ValueError: no"));
+}
+
+// ACV-5: with CVC_ARI_COVERAGE set, the application's process writes a shard of its own as it
+// ends, its programs counted there (the shell counts none of them) where the shell says they are
+// written: its on_tick: resident in apps/boxed.ari, started and parked on its channel.
+TEST_F(Programs, ItsProcessWritesItsOwnCoverageShard) {
+  const fs::path shards = dir / "shards";
+  ca::set_coverage_env(shards.string());
+  {
+    Shell s(dir, true);
+    s.load();
+    ASSERT_TRUE(s.open()) << s.status() << ": " << s.error();
+    ASSERT_TRUE(s.pump_until([&] { return std::atoi(val(s.app, s.sub + ".ticks").c_str()) > 3; }));
+  } // the shell closes it; its process ends, then the shell's app goes
+  ca::set_coverage_env(std::string());
+  // Its process writes its shard as it exits, which may be a moment after the shell has gone.
+  se::coverage_sum sum;
+  const auto end = std::chrono::steady_clock::now() + 20s;
+  for (;;) {
+    sum = se::coverage_sum{};
+    std::vector<std::string> errors;
+    for (const se::coverage_file &f : se::read_shards(shards.string(), &errors))
+      sum.add(f);
+    bool child = false;
+    for (const auto &[host, n] : sum.hosts())
+      child = child || host.rfind("ari-sandbox", 0) == 0;
+    if (child || std::chrono::steady_clock::now() > end)
+      break;
+    std::this_thread::sleep_for(50ms);
+  }
+  std::string hosts;
+  for (const auto &[host, n] : sum.hosts())
+    hosts += host + " ";
+  ASSERT_GE(sum.shards(), 2u) << "the shell's and its process's: " << hosts;
+  std::uint64_t runs = 0, parked = 0;
+  for (const auto &[k, c] : sum.get("runtime"))
+    if (k.kind == "program" && contains(k.file, "apps/boxed.ari")) {
+      runs += c.count("runs") ? c.at("runs") : 0;
+      parked += c.count("parked") ? c.at("parked") : 0;
+    }
+  EXPECT_GE(runs, 2u) << "its init: and its on_tick: ran in its process: " << hosts;
+  EXPECT_GE(parked, 1u) << "its on_tick: waits on its channel between ticks";
 }
 
 // Every SH12 refusal holds out of process, with the same text (rule 1). Each program runs in the
@@ -719,10 +763,17 @@ root:
       - text: slow
 )");
   cvc::state::instance(s.app)("ui.shell.apps.boxed.uri").value(p.generic_string());
+  // Its window, whatever its badge adds to the title ("not isolated" until SH17e, 4.7).
+  const auto shown = [&] {
+    for (const std::string &t : s.be.windows)
+      if (t.starts_with("Slow window"))
+        return true;
+    return false;
+  };
   bool held = false;
   ASSERT_TRUE(s.pump_until([&] {
     if (s.process() && s.status() == "starting" && !val(s.app, s.sub + ".ran").size()) {
-      held = held || !s.be.windows.count("Slow window");
+      held = held || !shown();
       s.be.windows.clear();
     }
     return val(s.app, s.sub + ".ran") == "1" && s.status() == "open";
@@ -730,7 +781,7 @@ root:
       << ": " << s.error();
   EXPECT_TRUE(held) << "its window waited while its init: ran";
   s.be.windows.clear();
-  ASSERT_TRUE(s.pump_until([&] { return s.be.windows.count("Slow window") != 0; }));
+  ASSERT_TRUE(s.pump_until(shown));
 }
 
 // 4.3: where its program cannot park (a generator's body), a host verb says it needs the shell.

@@ -258,29 +258,15 @@ bool is_molecule_path(cvc::app &app, const std::string &path) {
 cvc::geometry molecule_mesh(cvc::app &app, const std::string &path,
                             const molecule_surface_spec &spec) {
 #ifdef CVC_ENABLE_MESHER
+  // SH17d-6c the core's (molecule_blur_surface), which a sandbox process makes too.
+  cvc::ariadne::MoleculeSurfaceParams p;
+  p.blobbiness = spec.blobbiness;
+  p.resolution = spec.resolution;
+  p.isovalue = spec.isovalue;
+  p.hydrogens = spec.hydrogens;
   cvc::mol::molecule_read_params rp;
   rp.hydrogens = spec.hydrogens;
-  const cvc::mol::molecule m = cvc::mol::read_molecule(app, path, rp);
-  cvc::mol::blur_params bp;
-  bp.blobbiness = spec.blobbiness;
-  bp.resolution = spec.resolution;
-  const cvc::volume v = cvc::mol::blur(app, m, bp);
-  cvc::geometry g = cvc::iso(v, spec.isovalue);
-  if (g.const_tris().empty()) {
-    double peak = 0.0;
-    for (std::uint64_t z = 0; z < v.ZDim(); ++z)
-      for (std::uint64_t y = 0; y < v.YDim(); ++y)
-        for (std::uint64_t x = 0; x < v.XDim(); ++x)
-          peak = std::max(peak, v(x, y, z));
-    const auto text = [](double x) {
-      char b[32];
-      std::snprintf(b, sizeof b, "%.6g", x);
-      return std::string(b);
-    };
-    throw std::runtime_error("the molecule's surface at isovalue " + text(spec.isovalue) +
-                             " is empty: its density peaks at " + text(peak));
-  }
-  return g;
+  return cvc::ariadne::molecule_blur_surface(app, cvc::mol::read_molecule(app, path, rp), p);
 #else
   (void)app;
   (void)path;
@@ -745,6 +731,9 @@ struct SourceSpec {
   // trusted one. Its file, which its source.* keys name and its programs may write, is checked as
   // it is read (check_source_file), and a model read as a stranger's.
   std::shared_ptr<const ari::ScopePrincipal> sandbox;
+  // SH17d-6c the node it is for (its id), and the scope whose process parses its file
+  // (SceneNode::process; scene_geometry.h's SceneSourceOrigin): "" reads it here.
+  std::string node, process;
   // mesh_lab, a molecule file (.pdb, .ent, .pqr): its surface is the isosurface at `isovalue` of
   // its blur map (cvc::mol::blur, TexMol's GOABlur) with this blobbiness and grid spacing, of its
   // heavy atoms unless `hydrogens`. The defaults are TexMol's: near the van der Waals surface.
@@ -756,9 +745,17 @@ struct SourceSpec {
     return type + "|" + file + "|" + std::to_string(dim) + "|" + algorithm + "|" + up + "|" +
            (flip ? "1" : "0") + "|" + std::to_string(height) + "|" + base_dir + "|" +
            std::to_string(blobbiness) + "|" + std::to_string(resolution) + "|" +
-           std::to_string(isovalue) + "|" + (hydrogens ? "1" : "0");
+           std::to_string(isovalue) + "|" + (hydrogens ? "1" : "0") + "|" + process;
   }
 };
+
+ari::SceneSourceOrigin origin_of(const SourceSpec &s) {
+  ari::SceneSourceOrigin o;
+  o.node = s.node;
+  o.process = s.process;
+  o.sandbox = s.sandbox;
+  return o;
+}
 
 char up_axis(const std::string &s) {
   const char c =
@@ -811,27 +808,31 @@ bool is_molecule_file(cvc::app &app, const std::string &path) {
   return is_molecule_path(app, path);
 }
 
-// A molecule's surface: the isosurface of its blur map (SourceSpec says which).
-cvc::geometry molecule_surface(cvc::app &app, const std::string &path, const SourceSpec &s) {
-  molecule_surface_spec m;
-  m.blobbiness = s.blobbiness;
-  m.resolution = s.resolution;
-  m.isovalue = s.isovalue;
-  m.hydrogens = s.hydrogens;
-  return molecule_mesh(app, path, m);
+// A molecule's surface params (SourceSpec says which).
+ari::MoleculeSurfaceParams surface_params_of(const SourceSpec &s) {
+  ari::MoleculeSurfaceParams p;
+  p.blobbiness = s.blobbiness;
+  p.resolution = s.resolution;
+  p.isovalue = s.isovalue;
+  p.hydrogens = s.hydrogens;
+  return p;
 }
 
 // A source's mesh, read with app's geometry handlers (or, for a molecule file, its blur map's
-// isosurface) and placed: turned to z-up (and flipped), then fitted when height > 0.
+// isosurface) and placed: turned to z-up (and flipped), then fitted when height > 0. SH17d-6c the
+// file of a node in a process of its own (SourceSpec::process) is parsed there, the molecule's
+// surface made there too (read_scene_source_mesh, _molecule); placed here.
 cvc::geometry load_source_mesh(cvc::app &app, const SourceSpec &s) {
   if (s.file.empty())
     throw std::runtime_error("source.file is empty");
   const ari::ResolvedFile f = resolve_spec_file(app, s);
   if (!f.ok)
     throw std::runtime_error(f.error);
-  cvc::geometry g = is_molecule_file(app, f.path)
-                        ? molecule_surface(app, f.path, s)
-                        : ari::read_scene_mesh_file(app, f.path, s.sandbox != nullptr);
+  const ari::SceneSourceOrigin o = origin_of(s);
+  cvc::geometry g =
+      is_molecule_file(app, f.path)
+          ? ari::read_scene_source_molecule(app, o, "source", s.file, f, surface_params_of(s))
+          : ari::read_scene_source_mesh(app, o, "source", s.file, f);
   g = s.height > 0.0 ? fit_to_ground(g, s.up, s.flip, static_cast<float>(s.height))
                      : turn_up(g, s.up, s.flip);
   if (g.const_normals().size() != g.const_points().size())
@@ -1100,6 +1101,7 @@ struct MeshLabRT {
   std::string base_dir;
   std::shared_ptr<const ari::ScopePrincipal>
       sandbox;              // SceneNode::sandbox: its source.file, checked
+  std::string id, process;  // SH17d-6c the node's id and SceneNode::process (SourceSpec's)
   bool single_color = true; // the material's use_single_color, restored when no field shows
   std::shared_ptr<const cvc::geometry> source, current; // immutable snapshots
   std::string source_sig;    // the source keys `source` was read from ("" for a primitive)
@@ -1161,6 +1163,8 @@ SourceSpec mesh_source_from_keys(const MeshLabRT &rt) {
   s.height = std::isfinite(h) && h > 0.0 ? h : 0.0;
   s.base_dir = rt.base_dir;
   s.sandbox = rt.sandbox;
+  s.node = rt.id;
+  s.process = rt.process;
   s.blobbiness = ari::read_or<double>(a, rt.k.source_blobbiness, s.blobbiness);
   s.resolution = ari::read_or<double>(a, rt.k.source_resolution, s.resolution);
   s.isovalue = ari::read_or<double>(a, rt.k.source_isovalue, s.isovalue);
@@ -2232,6 +2236,8 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   spec.height = n.has_fit ? n.fit_height : 0.0;
   spec.base_dir = n.base_dir;
   spec.sandbox = n.sandbox;
+  spec.node = n.id;
+  spec.process = n.process;
   spec.blobbiness = n.props.num("blobbiness", spec.blobbiness);
   spec.resolution = n.props.num("resolution", spec.resolution);
   spec.isovalue = n.props.num("isovalue", spec.isovalue);
@@ -2266,6 +2272,8 @@ std::shared_ptr<GraphicsNode> realize_mesh_lab(SceneGraph &sg, const ari::SceneN
   rt->node = g;
   rt->base_dir = n.base_dir;
   rt->sandbox = n.sandbox;
+  rt->id = n.id;
+  rt->process = n.process;
   rt->single_color = g->getUseSingleColor();
 
   cvc::app &a = *rt->app;
@@ -2858,7 +2866,8 @@ struct FeLabRT {
   FeKeys k;
   std::string base_dir;
   std::shared_ptr<const ari::ScopePrincipal>
-      sandbox; // SceneNode::sandbox: its source.file, checked
+      sandbox;             // SceneNode::sandbox: its source.file, checked
+  std::string id, process; // SH17d-6c the node's id and SceneNode::process (SourceSpec's)
   bool single_color = true;
   cvc::volume volume;
   // `volume`'s shared owner, a new one per load: the transfer-function binding follows it.
@@ -2924,7 +2933,8 @@ cvc::volume read_fe_volume(cvc::app &app, const SourceSpec &s) {
   const ari::ResolvedFile f = resolve_spec_file(app, s);
   if (!f.ok)
     throw std::runtime_error(f.error);
-  return cvc::volume(app, f.path);
+  // SH17d-6c a node in a process of its own has its volume parsed there.
+  return ari::read_scene_source_volume(app, origin_of(s), "source", s.file, f);
 }
 
 // A volume source, loaded: its volume, where its elements go (fitted as they are made), and the
@@ -3577,6 +3587,8 @@ SourceSpec fe_source_from_keys(const FeLabRT &rt) {
   s.height = std::isfinite(h) && h > 0.0 ? h : 0.0;
   s.base_dir = rt.base_dir;
   s.sandbox = rt.sandbox;
+  s.node = rt.id;
+  s.process = rt.process;
   return s;
 }
 
@@ -4268,6 +4280,8 @@ SourceSpec fe_source_from_node(const ari::SceneNode &n) {
   s.height = n.has_fit ? n.fit_height : 0.0;
   s.base_dir = n.base_dir;
   s.sandbox = n.sandbox;
+  s.node = n.id;
+  s.process = n.process;
   return s;
 }
 
@@ -4310,6 +4324,8 @@ std::shared_ptr<GraphicsNode> realize_fe_lab(SceneGraph &sg, const ari::SceneNod
   }
   rt->base_dir = n.base_dir;
   rt->sandbox = n.sandbox;
+  rt->id = n.id;
+  rt->process = n.process;
   std::shared_ptr<GeometryNode> g = make_geometry_node(sg, parent, n.id, rt->placeholder);
   if (!g)
     return nullptr;

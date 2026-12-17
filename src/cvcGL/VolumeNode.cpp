@@ -183,6 +183,7 @@ VolumeNode::VolumeNode(cvc::app &ctx, const std::string &statePath, const std::s
 
     // Sampling properties
     getState("scalar_opacity_unit_distance").value(m_scalarOpacityUnitDistance);
+    getState("opacity_per_voxel").value(m_opacityPerVoxel ? 1 : 0);
     getState("sample_distance").value(m_sampleDistance);
     getState("auto_adjust_sample_distances").value(m_autoAdjustSampleDistances ? 1 : 0);
 
@@ -359,14 +360,12 @@ void VolumeNode::setVolume(const cvc::volume &vol) {
   app().log(3, "  Spans: [" + std::to_string(vol.XSpan()) + ", " + std::to_string(vol.YSpan()) +
                    ", " + std::to_string(vol.ZSpan()) + "]");
 
-  // Calculate appropriate scalar opacity unit distance based on volume diagonal
-  double dx = vol.XSpan();
-  double dy = vol.YSpan();
-  double dz = vol.ZSpan();
-  double diagonal = std::sqrt(dx * dx + dy * dy + dz * dz);
-  app().log(3, "  Diagonal: " + std::to_string(diagonal) +
-                   ", ScalarOpacityUnitDistance: " + std::to_string(diagonal / 100.0));
-  m_volumeProperty->SetScalarOpacityUnitDistance(diagonal / 100.0);
+  // The scalar opacity unit distance follows the voxel (XSpan is the spacing between samples, not
+  // the volume's extent): one voxel, or the legacy voxel diagonal / 100 (opacity_per_voxel).
+  m_voxelSpan[0] = vol.XSpan();
+  m_voxelSpan[1] = vol.YSpan();
+  m_voxelSpan[2] = vol.ZSpan();
+  applyOpacityUnit();
 
   // Re-fit the default ramp to the new range; a transfer function someone authored (an editor's
   // tf_binding, a script, setTransferFunction) is the user's and survives the reload.
@@ -783,6 +782,36 @@ void VolumeNode::setScalarOpacityUnitDistance(double value) {
 
 void VolumeNode::setSampleDistance(double value) { getState("sample_distance").value(value); }
 
+void VolumeNode::setOpacityPerVoxel(bool enabled) {
+  getState("opacity_per_voxel").value(enabled ? 1 : 0);
+}
+
+void VolumeNode::applyOpacityUnit() {
+  double unit = 1.0;
+  if (m_opacityPerVoxel) {
+    double sum = 0.0;
+    int sides = 0;
+    for (const double s : m_voxelSpan)
+      if (s > 0.0) {
+        sum += s;
+        ++sides;
+      }
+    if (sides)
+      unit = sum / sides;
+  } else {
+    const double d = std::sqrt(m_voxelSpan[0] * m_voxelSpan[0] + m_voxelSpan[1] * m_voxelSpan[1] +
+                               m_voxelSpan[2] * m_voxelSpan[2]);
+    if (d > 0.0)
+      unit = d / 100.0;
+  }
+  app().log(3, "  ScalarOpacityUnitDistance: " + std::to_string(unit) +
+                   (m_opacityPerVoxel ? " (one voxel)" : " (the voxel's diagonal / 100)"));
+  m_scalarOpacityUnitDistance = unit;
+  if (m_volumeProperty)
+    m_volumeProperty->SetScalarOpacityUnitDistance(unit);
+  getState("scalar_opacity_unit_distance").value(unit); // the key says what VTK uses
+}
+
 void VolumeNode::setVolumetricScattering(double value) {
   getState("volumetric_scattering").value(value);
 }
@@ -874,6 +903,18 @@ void VolumeNode::handleStateChanged(const std::string &childState) {
       m_scalarOpacityUnitDistance = getState("scalar_opacity_unit_distance").value<double>();
       if (m_volumeProperty) {
         m_volumeProperty->SetScalarOpacityUnitDistance(m_scalarOpacityUnitDistance);
+      }
+    });
+  } else if (childState == "opacity_per_voxel") {
+    runOnMainThread([this]() {
+      bool on = false;
+      try {
+        on = getState("opacity_per_voxel").value<int>() != 0;
+      } catch (const boost::bad_lexical_cast &) {
+      }
+      if (on != m_opacityPerVoxel) {
+        m_opacityPerVoxel = on;
+        applyOpacityUnit();
       }
     });
   } else if (childState == "sample_distance") {

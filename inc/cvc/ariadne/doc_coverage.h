@@ -24,15 +24,27 @@
  *   measures (tools/ari_coverage/code_base.txt in libcvc; each repository supplies its own). Paths
  *   and roots are inputs: nothing here assumes libcvc's layout.
  *
- * The runtime layer (realized %), the DSL layer (executed %) and the shard files are later stages
- * (ACV-5, ACV-2, ACV-3).
+ * The runtime layer (ACV-5; PLAN 2.2, 3.3, 3.5), here too:
+ *
+ * - What the runtime realized: doc_coverage::realized, by the origin a widget or a scene node
+ *   carries; a site (an include:, a use:) realizes its instance with it (realizes()). A UI
+ *   predicate's arms (seen truthy, seen falsy), by the widget that has it (predicate_site()). How
+ *   each program run ended (ok, raised, killed, parked), by its text, as ACV-D3 credits shared
+ *   text.
+ * - The shard: coverage_tables::shard() gives the parse and runtime layers as an `ari-coverage/1`
+ *   file (state_exec/coverage_file.h), which the app writes into its directory when it is destroyed
+ *   (enable_exec_coverage_from_env, CVC_ARI_COVERAGE). The DSL layer is ACV-2's.
+ * - The report: coverage_report() adds the shards up over a code base's census and gives lcov and
+ *   a Markdown summary, which `ari coverage report` writes.
  */
 #ifndef CVC_ARIADNE_DOC_COVERAGE_H
 #define CVC_ARIADNE_DOC_COVERAGE_H
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cvc/state/state_exec/coverage.h>
+#include <cvc/state/state_exec/coverage_file.h>
 #include <functional>
 #include <map>
 #include <memory>
@@ -61,8 +73,24 @@ enum class doc_element_kind : std::uint8_t {
   data,       ///< a data: entry
   import,     ///< an import: entry
   function,   ///< a (defun ...) form of a functions: block
+  config,     ///< a key of a top-level block that is only settings (meta:, args:, state:, ...)
 };
-inline constexpr std::size_t kDocElementKinds = 10;
+inline constexpr std::size_t kDocElementKinds = 11;
+
+/// Whether the runtime realizes an element of `kind` (PLAN 2.2, ACV-D6): a widget, a site that
+/// stands for one (include:, load:, mounts:), a scene node or a use:, a data: entry. The others
+/// (blocks, config keys, imports, functions) are covered once a load read them.
+bool realizable(doc_element_kind kind);
+
+/// Which UI predicate of a widget (doc_coverage::predicate).
+enum class doc_predicate : std::uint8_t { visible_when, enabled_when, disabled_when };
+
+/// How a program run ended (doc_coverage::program_ended).
+enum class program_end : std::uint8_t {
+  ok,     ///< it finished normally
+  raised, ///< an exception nothing caught ended it
+  killed, ///< a step, time or memory cap, a syntax error, or a kill ended it
+};
 
 /// The name of a kind, as reports and keys spell it.
 const char *to_string(doc_element_kind kind);
@@ -128,6 +156,58 @@ public:
   std::uint64_t count(std::string_view file, std::uint32_t line, std::uint32_t column,
                       doc_element_kind kind) const;
 
+  // -- The runtime layer (ACV-5) --------------------------------------------------------------
+
+  /// The runtime realized the element `origin` (a widget drawn past its visibility gate, a
+  /// dialog or menu opened, a scene node built, a data: entry loaded or failed, a mount opened),
+  /// and with it what it realizes (realizes()). 0 is no element: nothing is counted.
+  void realized(std::uint32_t origin);
+  /// The loader made `site` (an include: or use: site, a load: site) into the widget or node
+  /// whose own element is `instance`: realizing the site realizes the instance too.
+  void realizes(std::uint32_t site, std::uint32_t instance);
+  /// The element realizing `site` realizes too (realizes()); 0 for none.
+  std::uint32_t instance_of(std::uint32_t site) const;
+  /// How many times the element `origin` was realized (counting it through a site too).
+  std::uint64_t realized_count(std::uint32_t origin) const;
+
+  /// The widget whose element is `origin` has predicate `which` written at the scalar whose node
+  /// is at (line, column) of `file` (an include: site's own, or its unit's).
+  void predicate_site(std::uint32_t origin, doc_predicate which, std::string_view file,
+                      std::uint32_t line, std::uint32_t column);
+  /// The widget whose element is `origin` (or the instance it realizes) evaluated `which` to
+  /// `value`. A widget with no such site counts as anonymous.
+  void predicate(std::uint32_t origin, doc_predicate which, bool value);
+  /// Where a predicate is written: where its scalar's text starts.
+  struct predicate_place {
+    std::string file;
+    std::uint32_t line = 0, column = 0;
+    doc_predicate which = doc_predicate::visible_when;
+  };
+  /// Every place predicate_site() recorded, each once, in (file, line, column) order.
+  std::vector<predicate_place> predicate_places() const;
+
+  /// A program whose text is `text` started; then it parked (it was still running at a sweep,
+  /// counted once per run by the caller), and it ended. Each is credited to every origin the
+  /// registry has for the text (ACV-D3: shared when there are two or more); text with none is
+  /// anonymous.
+  void program_started(std::string_view text);
+  void program_parked(std::string_view text);
+  void program_ended(std::string_view text, program_end how);
+
+  /// Runtime counts that found no origin: predicates of widgets with no site, programs whose
+  /// text the registry does not know.
+  std::uint64_t anonymous() const;
+
+  /// SH17 a program the shell starts in a sandboxed application's own process: the origins
+  /// recorded for `text`, as text to send with it (a line each); and, in that process, those
+  /// origins recorded for the text again, so what it counts there is counted where it is written.
+  std::string origins_text(std::string_view text) const;
+  void add_origins_text(std::string_view text, std::string_view origins);
+
+  /// The parse and runtime layers as shard records (coverage_file.h), each keyed by where its
+  /// element, predicate or program is written.
+  void collect(cvc::state_exec::coverage_file &out) const;
+
   cvc::state_exec::coverage_registry *dsl() const { return _dsl; }
 
   /// A file name as the table keeps it: '/'-separated, lexically normal.
@@ -144,16 +224,43 @@ private:
   std::map<std::string, std::string> _files; // the text of each file read (scalar styles)
   std::map<std::string, std::vector<std::size_t>> _lines; // each file's line starts
 
+  // The runtime layer: per element (by origin - 1) its realized count and what it realizes; each
+  // widget's predicate sites, by (origin, which), where the scalar's text starts; their arms by
+  // that position; and program runs by the registry's origin id and whether the text is shared.
+  std::vector<std::uint64_t> _realized;
+  std::vector<std::uint32_t> _instance;
+  using place = std::tuple<std::string, std::uint32_t, std::uint32_t>;
+  std::map<std::pair<std::uint32_t, std::uint8_t>, place> _predicate_sites;
+  std::map<place, std::array<std::uint64_t, 2>> _predicates; // [0] truthy, [1] falsy
+  struct program_counts {
+    std::uint64_t runs = 0, ok = 0, raised = 0, killed = 0, parked = 0;
+  };
+  std::map<std::pair<std::uint32_t, bool>, program_counts> _programs;
+  std::uint64_t _anonymous = 0;
+
+  void program_event(std::string_view text, int what); // -1 started, -2 parked, else program_end
+  // The origins recorded for a program's text, or for the text after its scope's functions.
+  std::vector<std::uint32_t> program_origins(std::string_view text) const;
+
   cvc::state_exec::source_origin origin_locked(const std::string &file, std::uint32_t line,
                                                std::uint32_t column); // _mutex held
   const std::string *file_text(const std::string &file);              // _mutex held
 };
 
 /// What an app's coverage holds (PLAN 3.1, 3.3): the DSL registry and the document table, which
-/// registers its DSL scalars with it.
+/// registers its DSL scalars with it; and, when the app writes a shard, where and as whom.
 struct coverage_tables {
   cvc::state_exec::coverage_registry dsl;
   doc_coverage doc{&dsl};
+  std::string shard_dir; ///< where the app writes its shard when it goes; empty: it writes none
+  std::string host;      ///< the shard's host (the program's name)
+
+  /// The tables as a shard: the parse and runtime layers, the registry's unmapped count, and the
+  /// anonymous counts of both. Its pid is this process's.
+  cvc::state_exec::coverage_file shard() const;
+  /// Write shard() into shard_dir (coverage_file.h write_shard). Empty with `error` when it could
+  /// not; empty with no error when shard_dir is empty.
+  std::string write_shard(std::string *error = nullptr) const;
 };
 
 /// `app`'s coverage tables, or null while coverage is off for it (the default). One look-up of the
@@ -162,6 +269,17 @@ coverage_tables *exec_coverage(cvc::app &app);
 /// Turn coverage on for `app`: its tables, made at the first call, the same ones after it. The
 /// app owns them; they go with it.
 coverage_tables &enable_exec_coverage(cvc::app &app);
+/// Turn coverage on for `app` when the environment asks (CVC_ARI_COVERAGE=<dir>, read here, at
+/// most once per app): its tables then write their shard into <dir> as the app goes, named for
+/// `host` (empty: this program's file name). Null when the variable is unset or empty and the app
+/// has no tables. Every Ariadne host calls it as it makes its runtime (Runtime's constructor) and
+/// ari-sandbox for its replica's app; a browser build never does.
+coverage_tables *enable_exec_coverage_from_env(cvc::app &app, std::string_view host = {});
+
+/// Set CVC_ARI_COVERAGE to `dir`, made absolute, for this process and those it starts (a
+/// sandboxed application's, SH17): what a host's --coverage DIR does, before it makes its app.
+/// Returns the absolute directory. An empty `dir` turns it off (for the apps made after).
+std::string set_coverage_env(const std::string &dir);
 
 // -- The static walk --------------------------------------------------------------------------
 
@@ -170,6 +288,8 @@ struct doc_census {
   std::string file; ///< the file as the loader names it (doc_coverage::normal_file)
   std::vector<doc_element> elements; ///< in file order; `parsed` is 0
   std::vector<doc_scalar> scalars;   ///< in file order, with the file's own text
+  /// Its widgets' predicates (visible_when, enabled_when, disabled_when), in file order.
+  std::vector<doc_coverage::predicate_place> predicates;
   /// Positions the loader recorded in this file at which the file has no YAML node of that kind
   /// (`kind line:column`): a disagreement between what the loader records and the file. Empty
   /// when they agree.
@@ -244,6 +364,58 @@ int code_base_area(const code_base &cb, std::string_view relative);
 /// (".ari") found by walking `root`, each in the area code_base_area gives it.
 std::vector<std::vector<std::string>> code_base_files(const code_base &cb, const std::string &root,
                                                       const std::string &extension = ".ari");
+
+// -- The report (`ari coverage report`) -------------------------------------------------------
+
+/// How coverage_report reads shards and names files.
+struct report_options {
+  /// The repository root: the code base's globs are relative to it, and lcov names files relative
+  /// to it.
+  std::string root;
+  /// Rewrites of the files the shards name, FROM -> TO, the first that matches applied, before
+  /// they are matched to the code base's (an installed path to the source path). A file still
+  /// relative after them is taken relative to `root`.
+  std::vector<std::pair<std::string, std::string>> map;
+  /// ACV-D3: a count credited through text written in more than one place does not count.
+  bool strict = false;
+  std::string test_name; ///< lcov's TN:
+};
+
+/// One file's figures (PLAN 2.4).
+struct file_figures {
+  std::string file; ///< relative to the root, '/'-separated
+  std::string area;
+  bool gated = false;
+  std::size_t elements = 0, parsed = 0;             ///< parsed %: elements the loader read
+  std::size_t realizable = 0, realized = 0;         ///< realized %: realizable elements realized
+  std::size_t lines = 0, lines_hit = 0;             ///< document %: the lcov DA lines
+  std::size_t dsl_lines = 0;                        ///< lines a DSL form starts on
+  bool dsl_measured = false;                        ///< whether any shard has the DSL layer (ACV-2)
+  std::size_t branches = 0, branches_hit = 0;       ///< UI predicate arms (BRDA)
+  std::size_t programs = 0, programs_run = 0;       ///< document programs (FN, FNDA above 0)
+  std::uint64_t raised = 0, killed = 0, parked = 0; ///< how its program runs ended
+  std::string error;                                ///< the census could not read it
+};
+
+/// A report over a code base.
+struct coverage_report_result {
+  std::vector<file_figures> files; ///< every code-base file, in area then path order
+  std::string lcov;
+  std::string summary; ///< Markdown: the figures per area and per file
+  std::size_t shards = 0;
+  std::uint64_t unmapped = 0, anonymous = 0;
+  std::vector<std::string> warnings; ///< files the census could not read, shard files unmatched
+};
+
+/// The coverage of `cb`'s files under `opts.root`, from the shards added up in `sum`, each file
+/// walked statically (census_file, through `app` for its imports) so a file no run loaded is in
+/// the denominator at 0 %. A line is covered by the strongest rule for what starts on it (PLAN
+/// 2.4): a DSL form when the DSL layer was measured (else the line is "not measured", with no DA
+/// record), else a realizable element realized, else an element read. Predicates are BRDA records
+/// (truthy, falsy) and document programs FN records named by their key path.
+coverage_report_result coverage_report(cvc::app &app, const code_base &cb,
+                                       const cvc::state_exec::coverage_sum &sum,
+                                       const report_options &opts);
 
 } // namespace cvc::ariadne
 

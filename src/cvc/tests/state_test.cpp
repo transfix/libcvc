@@ -5401,6 +5401,164 @@ TEST_F(StateAtomicMembers, ReadOnlyNodeThrows) {
   EXPECT_EQ(n.value(), "5");
 }
 
+TEST_F(StateAtomicMembers, ATypeRuleNamesAChangedValuesType) {
+  state &root = state::instance(ctx);
+  state &n = root("rule");
+  n.value(5);
+  ASSERT_EQ(n.valueTypeName(), "int");
+  const state::value_type_rule keep = [](const std::string &old_type, const std::string &) {
+    return old_type;
+  };
+  EXPECT_EQ(n.updateValue([](const std::string &old) { return old + "0"; }, keep), "50");
+  EXPECT_EQ(n.valueTypeName(), "int");
+  EXPECT_EQ(n.exchangeValue("51", keep), "50");
+  EXPECT_TRUE(n.compareAndSetValue("51", "52", keep));
+  EXPECT_EQ(n.valueTypeName(), "int");
+  // The rule sees the old type and the new value, and its answer is the new type.
+  std::string seen_type, seen_value;
+  EXPECT_EQ(n.exchangeValue("x",
+                            [&](const std::string &old_type, const std::string &value) {
+                              seen_type = old_type;
+                              seen_value = value;
+                              return std::string("label");
+                            }),
+            "52");
+  EXPECT_EQ(seen_type, "int");
+  EXPECT_EQ(seen_value, "x");
+  EXPECT_EQ(n.valueTypeName(), "label");
+  // An empty rule, and the members without one, make a changed value text.
+  EXPECT_EQ(n.exchangeValue("y", state::value_type_rule()), "x");
+  EXPECT_EQ(n.valueTypeName(), "std::string");
+}
+
+TEST_F(StateAtomicMembers, ATypeRuleRunsOnlyForAChange) {
+  state &root = state::instance(ctx);
+  state &n = root("rule");
+  n.value(7);
+  atomic_signals sig(n, root, "rule");
+  int calls = 0;
+  const state::value_type_rule count = [&](const std::string &old_type, const std::string &) {
+    ++calls;
+    return old_type;
+  };
+  EXPECT_EQ(n.exchangeValue("7", count), "7");
+  EXPECT_TRUE(n.compareAndSetValue("7", "7", count));
+  EXPECT_FALSE(n.compareAndSetValue("6", "8", count));
+  EXPECT_EQ(calls, 0);
+  EXPECT_EQ(sig.changed, 0);
+  EXPECT_EQ(n.valueTypeName(), "int") << "an unchanged value keeps its type";
+}
+
+TEST_F(StateAtomicMembers, ARuleThatThrowsLeavesTheNode) {
+  state &root = state::instance(ctx);
+  state &n = root("rule");
+  n.value(7);
+  atomic_signals sig(n, root, "rule");
+  const state::value_type_rule throws = [](const std::string &,
+                                           const std::string &) -> std::string {
+    throw std::runtime_error("no");
+  };
+  EXPECT_THROW(n.exchangeValue("8", throws), std::runtime_error);
+  EXPECT_EQ(n.value(), "7");
+  EXPECT_EQ(n.valueTypeName(), "int");
+  EXPECT_EQ(sig.changed, 0);
+}
+
+TEST_F(StateAtomicMembers, ATypeRuleWritesThroughAWritableLink) {
+  state &root = state::instance(ctx);
+  root("t.v").value(1);
+  state &link = root("l");
+  link.linkTo("t.v", state::link_mode::transparent);
+  link.setLinkWritable(true);
+  EXPECT_EQ(link.exchangeValue(
+                "2", [](const std::string &old_type, const std::string &) { return old_type; }),
+            "1");
+  EXPECT_EQ(root("t.v").value(), "2");
+  EXPECT_EQ(root("t.v").valueTypeName(), "int") << "the target's type, kept";
+}
+
+// ===========================
+// Typed writes: value<T>() and valueWithType() take text and type together
+// ===========================
+
+using StateTypedWrites = StateTestFixture;
+
+TEST_F(StateTypedWrites, AChangeOfTypeAloneIsAChange) {
+  state &root = state::instance(ctx);
+  state &n = root("typed");
+  n.value(8);
+  ASSERT_EQ(n.valueTypeName(), "int");
+  const std::uint64_t rev = n.revision();
+  atomic_signals sig(n, root, "typed");
+  n.valueWithType("8", "std::string");
+  EXPECT_EQ(n.value(), "8");
+  EXPECT_EQ(n.valueTypeName(), "std::string");
+  EXPECT_EQ(sig.changed, 1);
+  EXPECT_EQ(sig.child, 1);
+  EXPECT_GT(n.revision(), rev);
+  n.valueWithType("8", "std::string"); // the same text and type: nothing
+  EXPECT_EQ(sig.changed, 1);
+  n.value(8); // value<T> too: the type alone changes back
+  EXPECT_EQ(n.valueTypeName(), "int");
+  EXPECT_EQ(sig.changed, 2);
+  EXPECT_EQ(sig.child, 2);
+  n.value(8);
+  EXPECT_EQ(sig.changed, 2);
+  n.valueWithType("9", "int"); // text and type together: one signal
+  EXPECT_EQ(n.value(), "9");
+  EXPECT_EQ(sig.changed, 3);
+}
+
+TEST_F(StateTypedWrites, ATypedWriteSeesItsTypeInItsSignal) {
+  state &root = state::instance(ctx);
+  state &n = root("typed");
+  n.value(std::string("1"));
+  std::string type_at_signal;
+  boost::signals2::scoped_connection c(
+      n.valueChanged.connect([&] { type_at_signal = n.valueTypeName(); }));
+  n.valueWithType("1", "bool");
+  EXPECT_EQ(type_at_signal, "bool");
+}
+
+TEST_F(StateTypedWrites, AnEqualTextWrittenAsTextKeepsTheType) {
+  state &root = state::instance(ctx);
+  state &n = root("typed");
+  n.value(5);
+  atomic_signals sig(n, root, "typed");
+  n.value(std::string("5")); // value(text): equal text is no change, whatever the type
+  n.value(std::string("5"), false);
+  n.value("5"); // a string literal is text, as value(text) takes it
+  const char *p = "5";
+  n.value(p);
+  EXPECT_EQ(n.valueTypeName(), "int");
+  EXPECT_EQ(sig.changed, 0);
+  n.value(std::string("6")); // a changed text is a change, made a string
+  EXPECT_EQ(n.valueTypeName(), "std::string");
+  EXPECT_EQ(sig.changed, 1);
+}
+
+TEST_F(StateTypedWrites, ATypedWriteRoutesThroughAWritableLink) {
+  state &root = state::instance(ctx);
+  root("t.v").value(3);
+  state &link = root("l");
+  link.linkTo("t.v", state::link_mode::transparent);
+  link.setLinkWritable(true);
+  link.valueWithType("3", "std::string");
+  EXPECT_EQ(root("t.v").valueTypeName(), "std::string");
+  EXPECT_EQ(link.value(), "");
+  link.value(3);
+  EXPECT_EQ(root("t.v").valueTypeName(), "int");
+}
+
+TEST_F(StateTypedWrites, ATypedWriteToAReadOnlyNodeThrows) {
+  state &n = state::instance(ctx)("typed");
+  n.value(4);
+  n.readOnly(true);
+  EXPECT_THROW(n.valueWithType("4", "std::string"), read_only_error);
+  EXPECT_THROW(n.value(4.5), read_only_error);
+  EXPECT_EQ(n.valueTypeName(), "int");
+}
+
 // ===========================
 // Path Walk Semantics
 // ===========================
@@ -5806,18 +5964,22 @@ TEST_F(StateStructureEpoch, ARevisionCountsAValuesChanges) {
   n.value("1");
   EXPECT_EQ(n.revision(), r0 + 1);
   n.value("1");
+  n.value(std::string("1"));
+  EXPECT_EQ(n.revision(), r0 + 1) << "the same text again";
   n.value(1);
-  EXPECT_EQ(n.revision(), r0 + 1) << "the same value again";
+  EXPECT_EQ(n.revision(), r0 + 2) << "the same text as an int: a change of type";
+  n.value(1);
+  EXPECT_EQ(n.revision(), r0 + 2) << "the same value and type again";
   n.value(2.5);
-  EXPECT_EQ(n.revision(), r0 + 2) << "a typed write";
+  EXPECT_EQ(n.revision(), r0 + 3) << "a typed write";
   n.data(std::string("payload"));
-  EXPECT_EQ(n.revision(), r0 + 3) << "data";
+  EXPECT_EQ(n.revision(), r0 + 4) << "data";
   EXPECT_TRUE(n.compareAndSetValue("2.5", "3"));
-  EXPECT_EQ(n.revision(), r0 + 4) << "an atomic update";
+  EXPECT_EQ(n.revision(), r0 + 5) << "an atomic update";
   EXPECT_TRUE(n.compareAndSetValue("3", "3"));
-  EXPECT_EQ(n.revision(), r0 + 4);
+  EXPECT_EQ(n.revision(), r0 + 5);
   n.touch();
-  EXPECT_EQ(n.revision(), r0 + 5) << "touch fires its signals: a change";
+  EXPECT_EQ(n.revision(), r0 + 6) << "touch fires its signals: a change";
   EXPECT_EQ(root("r").revision(), 0u) << "a child's write is not its parent's";
 }
 

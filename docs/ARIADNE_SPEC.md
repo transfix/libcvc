@@ -605,7 +605,9 @@ Programs run in one of two lanes.
 
 - A read-lane expression MUST NOT write state, send a message, or wait. Only the read-lane
   built-ins (and `has?`) are available, and only these special forms: `if`, `begin`, `and`,
-  `or`, `let`, `while`, `for`, `lambda`, `defun`, `set`, `return`, `quote`, `yield`, `break`.
+  `or`, `let`, `while`, `for`, `lambda`, `defun`, `set`, `return`, `quote`, `yield`, `break`,
+  `<-` and `ref`. `<-` of a state place or an element calls `state-put`, `set-nth` or
+  `set-attr`, which the read lane does not have, so there it assigns a name only (§11.2).
 - Each expression runs under a budget: by default 100,000 steps and 5 ms, and all of a frame's
   together 30 ms.
 - An expression that fails makes its widget fail safe, and the reader warns once per expression:
@@ -1543,6 +1545,18 @@ through a transfer function (`$defs/transfer_function`). It has two forms.
 A key of neither form warns. The node keeps its transfer function, as a model, at
 `<node>.transfer_function`, where a `tf_editor` edits it live.
 
+Two keys sit beside either form and say what the node does with its model:
+
+- **`fit_opacity: true`** fits the opacity to each volume's histogram while the model holds the
+  seed or an earlier fit: the commonest bin at either end of the axis, and the run of bins beside
+  it, is clear; past it a linear ramp to 1, cubed. An edit ends the fit. A value other than a flag
+  warns and is ignored.
+- **`follow: <id>`** (`volume_render` and `volume_grid`) draws through the model of the node `<id>`
+  beside this one, at `<id>.transfer_function`, instead of one of its own: this node seeds, ranges
+  and publishes nothing, and an edit to that model redraws both. An id that names no node beside
+  this one warns and is ignored, and so does `follow:` on a `volume_slice` (it shares a plane's
+  model through `volume_of:`).
+
 **Guide:** §5.4, §5.18.
 
 ### 9.6 Custom node types
@@ -2413,7 +2427,8 @@ not shown; it titles the group as a tab and names it as a grid.
 - `col_widths:` and `row_heights:` size the tracks. Each is an extent: px; `"N%"`, a share; a
   number between 0 and 1, a share of that percent; or `0` or `auto`, the content's size.
   `borders:` draws the seams between cells: `inner`, `outer`, `all` or `none` (the default), in its
-  `color:`.
+  `color:`. In a window that fits its content (no `size:`), a cell right of a share column does
+  not widen the window: a widget there wider than its cell (a tab bar's full titles) is cut to it.
 - With `layout: {resizable: true}` the user drags the seams. With `row_heights:` the grid is a
   stack of panes, whose heights persist at `tree.<id>.tracks`; otherwise its column widths persist
   at `tree.<id>.columns`. Each is comma-separated px, one entry per track, 0 for a track left at
@@ -2421,6 +2436,10 @@ not shown; it titles the group as a tab and names it as a grid.
   tree. The reader seeds the grid from the key before it opens, and writes back what the user
   dragged.
 - `size:` is the least area its `background:` takes. It does not size the children.
+- `scroll: true` draws the children in a region as wide as the line and as tall as the room left
+  below it in its window (in a grid's cell, the window's, less the cell's padding), which scrolls
+  them on its own, so the window does not scroll for them. In a window that fits its content the
+  children are drawn inline. A backend with no such regions draws them inline.
 - `background:`, `context_menu:`, `hover:` and the pointer handlers are §10.2's.
 
 **Guide:** §5.3, §5.12, §5.19, §7.1.
@@ -3340,6 +3359,12 @@ or a mounted document's (`scene: {mount: <as>}`). cvcGL's GL hosts register it
   `viewers.<view>.pick`), resolved as `bind:` is, then runs `on_pick:` with them in `event`.
   `pointer:` names a key the view writes a hover pick under.
 - Its right-click menu's `event` carries the pick at the click (§10.2, `context_menu:`).
+- Its size: `width:` in logical px (unset or 0: the room across) by `height:` (unset or 0: 3/4 of
+  the width). `fill: true` makes it the room across by the room left below it in its window; a
+  share, `"N%"` or a number between 0 and 1, makes it the room across by that share of the room
+  below, so views stacked in a window share its height. In a grid's cell the room below is still
+  the window's, less the cell's padding. In a window that fits its content (no `size:`, not
+  resized by the user) a filling view is its width by its height.
 - A scene the host has not realized draws a line of text saying so.
 
 **Guide:** §5.18.
@@ -3555,7 +3580,7 @@ program can catch with `try`.
 **The read-lane built-ins** are `+`, `-`, `*`, `/`, `%`, `<`, `>`, `<=`, `>=`, `=`, `!=`, `int`,
 `float`, `str`, `is-int`, `is-float`, `is-string`, `is-null`, `is-list`, `type-of`, `not`, `and`,
 `or`, `list`, `cons`, `car`, `cdr`, `nth`, `length`, `dict`, `get-attr`, `state-get`,
-`state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
+`state-ref`, `state-exists`, `state-children`, `state-child-names`, `state-info`, `state-data-get`,
 `state-json`, `state-root-path`, `state-has-expiry`, `state-is-expired`, `json-parse`,
 `json-encode`, `time-now`, and every
 standard-library function (§11.4) except `math.random`.
@@ -3603,6 +3628,20 @@ is a binding the state verbs add, and a program may rebind it.
 - `(set name e)`: binds `name` to the value of `e` in the innermost scope (the program's, a
   function call's, a `let`'s or a handler's), and gives the value. It does not change a binding
   of `name` in an outer scope.
+- `(<- place e)`: assigns the value of `e` to `place`, and gives the value.
+  - A name: `(set name e)`.
+  - A path string, or `(ref seg…)`: `(state-put path e)`, a typed write (§11.5).
+  - `(nth xs i)` or `(get-attr d k)`: `(set-nth xs i e)` or `(set-attr d k e)`.
+
+  A place's operands are evaluated, then `e`, as a call's arguments are. A place is checked
+  before anything is evaluated, and these are `TypeError`s: a place whose container is a state
+  read or a quoted literal, or any other list. A state place in an environment that does not
+  bind `state-put` is a `NameError`.
+- `(<<- name e)`: assigns `name` in the nearest scope enclosing the current one that binds it,
+  and gives the value. When none does, it is a `NameError`. A name bound in a read-only scope (the
+  stdlib's) is a `RuntimeError`. The read lane does not have `<<-`.
+- `(ref seg…)`: `(state-ref path)`, where `path` is the segments joined with `.`. A segment is a
+  string or an integer; anything else is a `TypeError`.
 - `(let ((name e)…) body…)`: a new scope. Each `e` is evaluated in order, in the new scope, so a
   binding sees the ones before it. The last body value. A binding that is not `(name e)` is a
   `TypeError`.
@@ -3681,10 +3720,14 @@ keep the built-in.
 
 | Call | Result |
 |---|---|
-| `(< x y)`, `(> x y)`, `(<= x y)`, `(>= x y)` | a bool; `x` and `y` are numbers, an int compared with a float by value |
+| `(< x y)`, `(> x y)`, `(<= x y)`, `(>= x y)` | a bool; `x` and `y` are numbers, compared exactly |
 | `(= x y)`, `(!= x y)` | whether the two are, or are not, the same value |
 
 - Each takes exactly two arguments.
+- `<`, `>`, `<=` and `>=` compare two ints, and an int with a float, exactly, without rounding
+  the int to a float: `(< 9007199254740992 9007199254740993)` and
+  `(< 9007199254740992.0 9007199254740993)` are true. Each is false when either side is NaN.
+  Anything but a number is a TypeError.
 - `=` is true when both have the same type and value. An int and a float are never equal:
   `(= 1 1.0)` is false.
 - Strings, bytes, symbols, booleans and numbers compare by value.
@@ -3990,14 +4033,16 @@ Indices and lengths count code points.
 - `map`, `filter` and `reduce` take the list first. `f` is a closure or a native function; a
   closure runs as the program's own steps, under the read lane's rules when called there.
 - `sort` orders any list, whatever it mixes: nil first; then numbers by value, ints and floats
-  together, NaN after every other number; then strings by their bytes; then every other value
-  (a bool, a list, a dict, a function), in the order it came. These are the ranks `sort-by`
-  gives its keys.
+  together and exactly (2^53 + 1 after 2^53.0, which equals 2^53), NaN after every other number;
+  then strings by their bytes; then every other value (a bool, a list, a dict, a function), in
+  the order it came. These are the ranks `sort-by` gives its keys.
 - `sort-by`'s `key` is a string, a dict element's field, or an int, a list element's index;
-  anything else is an error. Numbers compare by value and come before strings. Strings compare
-  naturally: a run of digits against a run of digits by its number, so `"1.9"` comes before
-  `"1.10"`; otherwise by bytes. An element without the key, or with a nil one, sorts first
-  ascending and last descending; any other value sorts after the strings.
+  anything else is an error. Numbers compare by value, as `sort` orders them (NaN after every
+  other number), and come before strings. Strings compare naturally: a run of digits against a
+  run of digits by its number, so `"1.9"` comes before `"1.10"`; otherwise by bytes. An element
+  without the key, or with a nil one, sorts first ascending and last descending; any other value
+  sorts after the strings. Descending reverses the whole order, so a NaN key comes first among
+  the numbers.
 
 **Guide:** [STATE_EXEC_DEVELOPER_GUIDE.md](STATE_EXEC_DEVELOPER_GUIDE.md) §11.
 
@@ -4017,6 +4062,7 @@ absent.
 | Call | Result |
 |---|---|
 | `(state-get p)` | the node's text; nil when it is absent |
+| `(state-ref p)` | the node's value as its type says: a `bool` node a bool, an integer node an int, a float node a float, any other its text; nil when it is absent. `(ref seg…)` calls it |
 | `(state-exists p)` | whether the node exists |
 | `(state-children p)` | a list of every node under `p`, its descendants included, in pre-order, each by its full name from the application's root; `()` when `p` is absent |
 | `(state-child-names p)` | the names of `p`'s own children, in name order; `()` when `p` is absent |
@@ -4053,6 +4099,7 @@ absent.
 | `(state-set-tree p x)` | writes a value of dicts, lists and scalars as the subtree at `p`; nil |
 | `(state-from-json p text)` | sets each value of JSON `text` (as `state-json` writes it) under `p`; nil |
 | `(state-set-typed p x [type])` | writes `x` as a value of the node's own type, or of `type`, keeping the type; the text stored |
+| `(state-put p x)` | writes `x` typed: as the node's type when it fits, else as its own; `x`. `(<- "p" x)` calls it |
 
 - `state-set` writes a string as it is, an int as its digits, a float in its shortest form
   (§11.1), a bool as `true` or `false`, nil as `""`, and any other value in its printed form.
@@ -4072,13 +4119,20 @@ absent.
   nesting deeper than 512, and an empty path are `ValueError`s.
 - `state-from-json` checks the whole document first; a malformed one changes nothing and is an
   error naming the line.
+- `state-put` keeps the node's type when `x` fits it: an int in an integer or float type, a
+  float in a float type, a bool in `bool`, a one-character string in `char`, and nil, as false,
+  in `bool`. Otherwise the node takes `x`'s own type: an int is `int` (`int64` beyond an `int`),
+  a float `double`, a bool `bool` (stored as `1` or `0`), a string `std::string`, and nil the empty
+  string. A list, dict or other value is a `TypeError`, and nothing is written. A read-only node
+  is a `PermissionError`.
 - `state-set-typed` is the state inspector's write-back. An integer type (`int`, `unsigned int`,
   `int64` ...) takes an integer in its range, stored as its digits; `float` and `double` a
   number, in its shortest form; `bool` `true`, `false`, `1` or `0`, stored as `1` or `0`; `char`
   one character; any other type the text as it is. The node keeps its type, where `state-set`
-  makes it `"std::string"`; with `type`, it takes that one. An absent node with no `type` is
-  written as `state-set` writes it. A value not of the type is a `ValueError` and a read-only node
-  a `PermissionError`; neither writes anything.
+  makes it `"std::string"`; with `type`, it takes that one. A write that changes only the type is
+  a change: watches fire, and peers get the new type. An absent node with no `type` is written as
+  `state-set` writes it. A value not of the type is a `ValueError` and a read-only node a
+  `PermissionError`; neither writes anything.
 
 #### Atomic updates
 
@@ -4100,6 +4154,12 @@ Each reads and writes one node with no other write between: not another program,
   always make it.
 - A path through a read-only hole is an error: these verbs never write the hole's own node.
 - A write whose new text equals the old one succeeds without writing.
+- A node keeps its type when the new text is already that type's stored form, as
+  `state-set-typed` would store it: an `int` counter stays an `int` after `state-incr`, and a
+  `bool` stays a `bool` after `(state-swap p "0")`. Otherwise the node becomes text
+  (`"std::string"`), as `state-set` makes it: an `int` bumped by 0.5, or past the type's range.
+  `#t` and `#f` store as `true` and `false`, not a `bool`'s `1` and `0`, so they make a `bool`
+  node text.
 
 #### Watches
 
@@ -4742,11 +4802,8 @@ passed to `apply`, so it only warns; `requires:` is the authoritative list. A ca
 
 ## 12. Where libcvc 4.0.16 differs
 
-Each difference is a defect in libcvc, to be fixed in the code, and is listed here until it is
-fixed.
-
-- §4.4: no platform's process for a `mounts:` entry is confined yet, and such an entry shows
-  *not isolated* only where the reader cannot start such processes at all.
+None known: libcvc keeps every rule above. A difference found later is listed here, as a defect in
+libcvc to be fixed in the code, until it is fixed.
 
 ## 13. Not yet specified
 

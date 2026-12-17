@@ -15,8 +15,15 @@
 # With --third yes it then waits for a third member to join and leave, and prints the safety code
 # the pair has after (calls_e2e.py checks both print the same one, and that it differs from the
 # code with three).
-# Each prints "call_media_arigl <name>: ok, camera and mic from <peer>", goes on sending for 10 s,
-# closes the link and quits 0. A budget of 1500 ticks quits 1, saying what it lacked.
+# Each prints "call_media_arigl <name>: ok, camera and mic from <peer>", goes on sending for
+# --linger seconds (20) (with --third yes, once the third member has come and gone), closes the link
+# and quits 0. Without the other's media (and the third member's coming and going) by --budget
+# seconds from its load (200), it quits 1, saying what it lacked and how many frames it drew. Both
+# are seconds, not frames: snapshot asks for 20 frames a second, but a slow host draws far fewer
+# (macOS CI's runners draw the conference member's room about once a second), and calls_e2e.py
+# stops a member still running at 240 s. The linger leaves a member that slow time to see the
+# other's media: it takes them in on the link only once it sends there (receiving is opt-in), and
+# needs a few frames after that.
 meta: { name: audio and video on a call link, min_libcvc: 4.0.16 }
 requires: [relay-open, relay-close, room-roster, stream-open, stream-capture-audio,
            stream-capture-camera]
@@ -29,6 +36,8 @@ args:
   keys: { type: string, default: "", help: "TX.WTF's call keys (its GET /calls/keys), JSON" }
   issuer: { type: string, default: "", help: "TX.WTF's base URL" }
   third: { type: string, default: "no", help: "yes: wait for a third member to come and go" }
+  budget: { type: int, default: 200, help: "seconds from the load to have the other's media" }
+  linger: { type: int, default: 20, help: "seconds it goes on sending once it has them" }
 
 functions: |
   (defun t-say (s) (print (str-concat "call_media_arigl " (state-get "args.name") ": " s)))
@@ -65,13 +74,17 @@ init: |
   (state-set "t.frames" 0)
   (state-set "t.peer" "")
   (state-set "t.h" "")
+  (state-set "t.deadline" (+ (int (time-now)) (int (state-get "args.budget"))))
   (t-phase "open")
 
 on_tick: |
   (state-set "t.frames" (+ 1 (int (state-get "t.frames"))))
-  (if (> (int (state-get "t.frames")) 1500)
+  (if (and (not (= (state-get "t.phase") "linger"))
+           (>= (int (time-now)) (int (state-get "t.deadline"))))
       (begin
-        (t-say (str-concat "gave up at phase " (str (state-get "t.phase")) ", link state "
+        (t-say (str-concat "gave up after " (str (int (state-get "args.budget"))) " s ("
+                           (str (int (state-get "t.frames"))) " frames) at phase "
+                           (str (state-get "t.phase")) ", link state "
                            (str (state-get (t-link "state"))) " " (str (state-get (t-link "error")))
                            ", peer pid '" (str (state-get "t.peer")) "', camera "
                            (if (t-camera) "yes" "no") ", mic " (if (t-mic) "yes" "no")))
@@ -98,7 +111,7 @@ on_tick: |
            (= (state-get (t-link "call.e2ee")) "on"))
       (begin
         (t-say (str-concat "ok, camera and mic from " (state-get "args.peer")))
-        (state-set "t.done" (state-get "t.frames"))
+        (state-set "t.done" (int (time-now)))
         (t-phase (if (= (state-get "args.third") "yes") "third" "linger"))))
   ; --third yes: a third member joins (calls_e2e.cpp's `third`) and leaves. The safety code covers
   ; three devices while it is there, and the pair's own again once it has gone.
@@ -111,10 +124,10 @@ on_tick: |
         (t-say (str-concat "safety " (state-get (t-link "call.safety"))
                            " after a third member came and went (with it "
                            (state-get "t.code3") ")"))
-        (state-set "t.done" (state-get "t.frames"))
+        (state-set "t.done" (int (time-now)))
         (t-phase "linger")))
   (if (and (= (state-get "t.phase") "linger")
-           (> (- (int (state-get "t.frames")) (int (state-get "t.done"))) 200))
+           (>= (- (int (time-now)) (int (state-get "t.done"))) (int (state-get "args.linger"))))
       (begin
         (relay-close (state-get "t.h"))
         (quit 0)))

@@ -1,15 +1,25 @@
-// DSL coverage, ACV-1 (coverage.h; transfix/workstreams ariadne-coverage/PLAN.md): where the
+// DSL coverage (coverage.h; transfix/workstreams ariadne-coverage/PLAN.md). ACV-1: where the
 // parser says each list starts, the classifier's label for every special form's parts, the
-// registry's keep-alive, origins and text lookup, and shard merging. Nothing here runs a program:
-// the evaluator's hooks are ACV-2.
+// registry's keep-alive, origins and text lookup, and shard merging. ACV-2: what the stackless
+// evaluator counts as it runs (every form, both arms of every decision, each function entered),
+// what it counts as unmapped (lists a program built, macro expansions, a restored process's), and
+// the schedulers' shards. state_exec_groups_test's CV-1 checks the counts on any threads.
 
 #include "state_exec_grammar_dump.h"
 
 #include <cstdint>
+#include <cvc/core/app.h>
+#include <cvc/state/state.h>
+#include <cvc/state/state_exec/async_scheduler.h>
+#include <cvc/state/state_exec/builtins.h>
 #include <cvc/state/state_exec/coverage.h>
+#include <cvc/state/state_exec/intrinsics.h>
 #include <cvc/state/state_exec/parser.h>
+#include <cvc/state/state_exec/process.h>
+#include <cvc/state/state_exec/scheduler.h>
 #include <cvc/state/state_exec/stackless_evaluator.h>
 #include <cvc/state/state_exec/types.h>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -316,6 +326,23 @@ const std::vector<classify_case> &classify_cases() {
        {"(for (x) (coll) (b)) => code for/2", "(x) => syntax", "(coll) => code", "(b) => code"}},
       {"(set x (v))", {"(set x (v)) => code", "(v) => code"}},
       {"(set (x) (v))", {"(set (x) (v)) => code", "(x) => syntax", "(v) => code"}},
+      {"(<- x (v))", {"(<- x (v)) => code", "(v) => code"}},
+      {"(<- \"a.b\" (v))", {"(<- \"a.b\" (v)) => code", "(v) => code"}},
+      // A place form is not called: its operands are evaluated, then the value.
+      {"(<- (ref \"a\" (i)) (v))",
+       {"(<- (ref \"a\" (i)) (v)) => code", "(ref \"a\" (i)) => syntax", "(i) => code",
+        "(v) => code"}},
+      {"(<- (nth (xs) (i)) (v))",
+       {"(<- (nth (xs) (i)) (v)) => code", "(nth (xs) (i)) => syntax", "(xs) => code",
+        "(i) => code", "(v) => code"}},
+      {"(<- (get-attr (d) (k)) (v))",
+       {"(<- (get-attr (d) (k)) (v)) => code", "(get-attr (d) (k)) => syntax", "(d) => code",
+        "(k) => code", "(v) => code"}},
+      // Any other list is refused before anything is evaluated.
+      {"(<- (f (a)) (v))",
+       {"(<- (f (a)) (v)) => code", "(f (a)) => syntax", "(a) => syntax", "(v) => code"}},
+      {"(<<- x (v))", {"(<<- x (v)) => code", "(v) => code"}},
+      {"(ref \"a\" (i))", {"(ref \"a\" (i)) => code", "(i) => code"}},
       {"(quote (a (b)))", {"(quote (a (b))) => code", "(a (b)) => data", "(b) => data"}},
       {"'(a '(b))",
        {"(quote (a (quote (b)))) => code", "(a (quote (b))) => data", "(quote (b)) => data",
@@ -675,4 +702,326 @@ TEST(StateExecCoverage, ShardTablesGrow) {
   shard.clear();
   EXPECT_TRUE(shard.empty());
   EXPECT_EQ(shard.forms().get(&lists[0]), 0u);
+}
+
+// -- The evaluator's hooks (ACV-2) ----------------------------------------------------------------
+
+namespace {
+
+// Run `src` on a fresh evaluator whose context counts into a shard, the program parsed into
+// `reg`, and merge the shard. Returns the program's value.
+se::value_t run_covered(se::coverage_registry &reg, const std::string &src) {
+  se::stackless_evaluator ev(se::builtins::make_default_environment());
+  se::coverage_shard shard;
+  ev.context().coverage = &shard;
+  se::evaluator_state st = ev.create_state(src, nullptr, with(reg));
+  const se::value_t v = ev.run(st);
+  reg.merge(shard);
+  return v;
+}
+
+// What `reg` counted for program `p` (its text `src`): each list in pre-order as "text hits",
+// with " [arm/arm...]" for a decision; each function as "fn name hits"; then the registry's
+// unmapped and evaluator hits.
+strings counted(const se::coverage_registry &reg, std::size_t p, const std::string &src) {
+  const auto lists = lists_of(se::parse_all(src));
+  const auto c = reg.counts(p);
+  EXPECT_EQ(c.forms.size(), lists.size()) << src;
+  strings out;
+  for (std::size_t i = 0; i < lists.size() && i < c.forms.size(); ++i) {
+    std::string s = se::to_string(se::value_t(lists[i])) + " " + std::to_string(c.forms[i]);
+    if (!c.arms[i].empty()) {
+      s += " [";
+      for (std::size_t a = 0; a < c.arms[i].size(); ++a)
+        s += (a ? "/" : "") + std::to_string(c.arms[i][a]);
+      s += "]";
+    }
+    out.push_back(s);
+  }
+  const auto fns = reg.functions(p);
+  for (std::size_t f = 0; f < fns.size(); ++f)
+    out.push_back("fn " + fns[f].name + " " + std::to_string(c.functions[f]));
+  out.push_back("unmapped " + std::to_string(reg.unmapped()));
+  out.push_back("evaluator " + std::to_string(reg.evaluator_hits()));
+  return out;
+}
+
+// The lines of `all` that contain `part`.
+strings having(const strings &all, const std::string &part) {
+  strings out;
+  for (const std::string &s : all)
+    if (s.find(part) != std::string::npos)
+      out.push_back(s);
+  return out;
+}
+
+} // namespace
+
+TEST(StateExecCoverage, NothingIsCountedWithoutAShard) {
+  se::coverage_registry reg;
+  se::stackless_evaluator ev(se::builtins::make_default_environment());
+  EXPECT_EQ(ev.context().coverage, nullptr);
+  const std::string src = "(if (< 1 2) (+ 1 1) 0)";
+  se::evaluator_state st = ev.create_state(src, nullptr, with(reg));
+  EXPECT_EQ(std::get<std::int64_t>(ev.run(st).v), 2);
+  EXPECT_EQ(counted(reg, 0, src), (strings{"(if (< 1 2) (+ 1 1) 0) 0 [0/0]", "(< 1 2) 0",
+                                           "(+ 1 1) 0", "unmapped 0", "evaluator 0"}));
+}
+
+// Every list that runs is counted once a run; syntax (a parameter list, let's bindings) and
+// quoted data never run. A program of several forms runs as the evaluator's own (begin ...).
+TEST(StateExecCoverage, EveryFormThatRunsIsCounted) {
+  se::coverage_registry reg;
+  const std::string src = "(defun sq (x) (* x x)) (set n (sq 3)) (let ((y 2)) (+ n y))"
+                          " (sq n) '(data (more))";
+  EXPECT_EQ(se::to_string(run_covered(reg, src)), "(data (more))");
+  EXPECT_EQ(counted(reg, 0, src),
+            (strings{"(defun sq (x) (* x x)) 1", "(x) 0", "(* x x) 2", "(set n (sq 3)) 1",
+                     "(sq 3) 1", "(let ((y 2)) (+ n y)) 1", "((y 2)) 0", "(y 2) 0", "(+ n y) 1",
+                     "(sq n) 1", "(quote (data (more))) 1", "(data (more)) 0", "(more) 0",
+                     "fn sq 2", "unmapped 0", "evaluator 1"}));
+}
+
+// Each kind of DSL function is counted when entered: under its first body form, or, for a body
+// that starts with an atom, under the list that defined it. A generator's function is entered
+// when the generator is made of it.
+TEST(StateExecCoverage, EveryKindOfFunctionIsCounted) {
+  se::coverage_registry reg;
+  const std::string src = "(defun k (x) x 1) (set f (lambda (y) y))"
+                          " (defclass P () (init (self) self) (get (self) (+ 2 3)))"
+                          " (set o (P)) (set r (+ (k 0) (f 1) (send o \"get\") (k 2)))"
+                          " (set g (generator (lambda () (yield 1) (yield 2)))) (for v g v) r";
+  EXPECT_EQ(std::get<std::int64_t>(run_covered(reg, src).v), 1 + 1 + 5 + 1);
+  EXPECT_EQ(having(counted(reg, 0, src), "fn "),
+            (strings{"fn k 2", "fn lambda 1", "fn P.init 1", "fn P.get 1", "fn lambda 1"}));
+  EXPECT_EQ(reg.unmapped(), 0u);
+}
+
+// Both arms of every kind of decision but with-lock's (WithLockCountsItsThreeArms): if (with and
+// without an else), and and or (the operand that decided, or the last), while (the condition true,
+// false), for (an iteration, an empty collection: a list, a range, a DSL generator) and try (the
+// body ended normally, catch clause i ran).
+TEST(StateExecCoverage, BothArmsOfEveryDecisionAreCounted) {
+  se::coverage_registry reg;
+  const std::string src = R"((if t 1 2) (if nil 1 2) (if nil 1)
+(and t nil t) (and t t) (or nil 5) (or 7 nil)
+(set i 0) (while (< i 2) (set i (+ i 1)))
+(for x (list 1 2) x) (for x (list) x) (for x (range 3) x) (for x (range 0) x)
+(set g (generator (lambda () (yield 1)))) (for x g x)
+(set h (generator (lambda () nil))) (for x h x)
+(try (+ 1 1) (catch (ValueError e) 0))
+(try (raise (ValueError "v")) (catch (TypeError e) 1) (catch (ValueError e) 2)))";
+  EXPECT_EQ(std::get<std::int64_t>(run_covered(reg, src).v), 2);
+  EXPECT_EQ(
+      having(counted(reg, 0, src), "["),
+      (strings{
+          "(if t 1 2) 1 [1/0]",
+          "(if nil 1 2) 1 [0/1]",
+          "(if nil 1) 1 [0/1]",
+          "(and t nil t) 1 [0/1/0]",
+          "(and t t) 1 [0/1]",
+          "(or nil 5) 1 [0/1]",
+          "(or 7 nil) 1 [1/0]",
+          "(while (< i 2) (set i (+ i 1))) 1 [2/1]",
+          "(for x (list 1 2) x) 1 [2/0]",
+          "(for x (list) x) 1 [0/1]",
+          "(for x (range 3) x) 1 [3/0]",
+          "(for x (range 0) x) 1 [0/1]",
+          "(for x g x) 1 [1/0]",
+          "(for x h x) 1 [0/1]",
+          "(try (+ 1 1) (catch (ValueError e) 0)) 1 [1/0]",
+          "(try (raise (ValueError \"v\")) (catch (TypeError e) 1) (catch (ValueError e) 2)) 1 "
+          "[0/0/1]",
+      }));
+  EXPECT_EQ(reg.unmapped(), 0u);
+  // The program's (begin ...), and the for loop's (%generator-next %generator) each time it
+  // advances a DSL generator: g twice, h once.
+  EXPECT_EQ(reg.evaluator_hits(), 4u);
+}
+
+// What a program builds as it runs is no program's: a list eval runs, a macro's expansion. The
+// macro's template counts as a form each time it expands, each form of it when it has several.
+TEST(StateExecCoverage, BuiltListsAndMacroExpansionsAreUnmapped) {
+  se::coverage_registry reg;
+  const std::string src = "(eval (list '+ 1 2)) (defmacro inc2 (v) (set v (+ v 2)))"
+                          " (defmacro two (v) (set v 1) (set v (+ v 1)))"
+                          " (set a 1) (inc2 a) (two b) (+ a b)";
+  EXPECT_EQ(std::get<std::int64_t>(run_covered(reg, src).v), 5);
+  EXPECT_EQ(counted(reg, 0, src),
+            (strings{"(eval (list (quote +) 1 2)) 1", "(list (quote +) 1 2) 1", "(quote +) 1",
+                     "(defmacro inc2 (v) (set v (+ v 2))) 1", "(v) 0", "(set v (+ v 2)) 1",
+                     "(+ v 2) 0", "(defmacro two (v) (set v 1) (set v (+ v 1))) 1", "(v) 0",
+                     "(set v 1) 1", "(set v (+ v 1)) 1", "(+ v 1) 0", "(set a 1) 1", "(inc2 a) 1",
+                     "(two b) 1", "(+ a b) 1",
+                     // (+ 1 2); (set a (+ a 2)) and (+ a 2); (set b 1),
+                     // (set b (+ b 1)) and (+ b 1)
+                     "unmapped 6",
+                     // the program's (begin ...), two's expansion
+                     "evaluator 2"}));
+}
+
+// A scheduler bound to a registry registers what it parses and counts into a shard of its own,
+// merged when its owner asks and when it goes: the sync scheduler and the async one.
+TEST(StateExecCoverage, SchedulersCountIntoTheirShards) {
+  se::coverage_registry reg;
+  const std::string src = "(begin (set s 0) (for x (range 4) (set s (+ s x))) s)";
+  const strings expected{"(begin (set s 0) (for x (range 4) (set s (+ s x))) s) 1",
+                         "(set s 0) 1",
+                         "(for x (range 4) (set s (+ s x))) 1 [4/0]",
+                         "(range 4) 1",
+                         "(set s (+ s x)) 4",
+                         "(+ s x) 4",
+                         "unmapped 0",
+                         "evaluator 0"};
+  {
+    se::scheduler sched;
+    EXPECT_EQ(sched.coverage(), nullptr);
+    sched.set_coverage(&reg);
+    EXPECT_EQ(sched.coverage(), &reg);
+    const int pid = sched.execute(src);
+    sched.run();
+    EXPECT_EQ(std::get<std::int64_t>(sched.get_result(pid)->v), 6);
+    ASSERT_EQ(reg.programs(), 1u);
+    EXPECT_EQ(reg.counts(0).forms[0], 0u); // not merged yet
+    sched.merge_coverage();
+    EXPECT_EQ(counted(reg, 0, src), expected);
+    const int again = sched.execute(src);
+    sched.run();
+    EXPECT_EQ(std::get<std::int64_t>(sched.get_result(again)->v), 6);
+  }
+  ASSERT_EQ(reg.programs(), 2u);
+  EXPECT_EQ(counted(reg, 1, src), expected); // merged as it went
+  {
+    se::async_scheduler sched;
+    sched.set_coverage(&reg);
+    EXPECT_EQ(sched.coverage(), &reg);
+    const int pid = sched.execute(src);
+    for (int i = 0; i < 100000 && !se::is_finished(sched.get_process_info(pid)->status); ++i)
+      sched.sync_step();
+    EXPECT_EQ(std::get<std::int64_t>(sched.get_result(pid)->v), 6);
+  }
+  ASSERT_EQ(reg.programs(), 3u);
+  EXPECT_EQ(counted(reg, 2, src), expected);
+  // Unbound, it counts nothing more.
+  {
+    se::scheduler sched;
+    sched.set_coverage(&reg);
+    sched.set_coverage(nullptr);
+    sched.execute(src);
+    sched.run();
+  }
+  EXPECT_EQ(reg.programs(), 3u);
+  EXPECT_EQ(counted(reg, 2, src), expected);
+}
+
+namespace {
+
+// Programs with the intrinsics (msg-recv), one context each, on one scheduler.
+struct lock_world {
+  cvc::app app;
+  cvc::state &tree;
+  std::deque<se::intrinsics_context> contexts;
+  lock_world() : tree(cvc::state::instance(app)) {}
+  int submit(se::scheduler &sched, const std::string &script) {
+    se::intrinsics_context &ctx = contexts.emplace_back();
+    ctx.sched = &sched;
+    ctx.root = &tree;
+    ctx.proc = se::make_process();
+    se::environment_ptr env = se::builtins::make_default_environment();
+    se::register_intrinsics(env, &ctx);
+    se::execute_options opts;
+    opts.env = env;
+    return sched.execute(script, opts);
+  }
+};
+
+std::string waiting_on(const se::scheduler &sched, int pid) {
+  const auto i = sched.get_process_info(pid);
+  return i && i->waiting_on ? *i->waiting_on : std::string();
+}
+
+} // namespace
+
+// with-lock's arms: acquired (at once, or after a wait), refused (busy, :if-available), timed out
+// (at once with :timeout 0, or after a wait).
+TEST(StateExecCoverage, WithLockCountsItsThreeArms) {
+  se::coverage_registry reg;
+  lock_world w;
+  const strings srcs{R"((with-lock "k" (msg-recv "go")))",
+                     R"((with-lock "k" :if-available :else 2 1))",
+                     R"((try (with-lock "k" :timeout 0 1) (catch (TimeoutError e) 3)))",
+                     R"((try (with-lock "k" :timeout 0.05 1) (catch (TimeoutError e) 4)))",
+                     R"((with-lock "k" 5))"};
+  {
+    se::scheduler sched;
+    sched.set_coverage(&reg);
+    std::vector<int> pids{w.submit(sched, srcs[0])};
+    for (int i = 0; i < 1000 && waiting_on(sched, pids[0]) != "msg go"; ++i)
+      sched.step();
+    ASSERT_EQ(waiting_on(sched, pids[0]), "msg go");
+    for (std::size_t i = 1; i + 1 < srcs.size(); ++i)
+      pids.push_back(w.submit(sched, srcs[i]));
+    sched.run(std::uint64_t(1) << 40, 20.0); // until only the holder waits
+    pids.push_back(w.submit(sched, srcs.back()));
+    for (int i = 0; i < 1000 && waiting_on(sched, pids.back()) != "lock /k"; ++i)
+      sched.step();
+    ASSERT_EQ(waiting_on(sched, pids.back()), "lock /k");
+    sched.deliver_to_receivers("go", se::value_t(std::string("go")));
+    sched.run(std::uint64_t(1) << 40, 20.0);
+    for (std::size_t i = 1; i < pids.size(); ++i) {
+      ASSERT_TRUE(se::is_finished(sched.get_process_info(pids[i])->status)) << srcs[i];
+      EXPECT_EQ(std::get<std::int64_t>(sched.get_result(pids[i])->v), std::int64_t(i + 1))
+          << srcs[i];
+    }
+  }
+  ASSERT_EQ(reg.programs(), srcs.size());
+  EXPECT_EQ(having(counted(reg, 0, srcs[0]), "["),
+            (strings{"(with-lock \"k\" (msg-recv \"go\")) 1 [1/0/0]"}));
+  EXPECT_EQ(having(counted(reg, 1, srcs[1]), "["),
+            (strings{"(with-lock \"k\" :if-available :else 2 1) 1 [0/1/0]"}));
+  EXPECT_EQ(having(counted(reg, 2, srcs[2]), "["),
+            (strings{"(try (with-lock \"k\" :timeout 0 1) (catch (TimeoutError e) 3)) 1 [0/1]",
+                     "(with-lock \"k\" :timeout 0 1) 1 [0/0/1]"}));
+  EXPECT_EQ(having(counted(reg, 3, srcs[3]), "["),
+            (strings{"(try (with-lock \"k\" :timeout 0.05 1) (catch (TimeoutError e) 4)) 1 [0/1]",
+                     "(with-lock \"k\" :timeout 0.05 1) 1 [0/0/1]"}));
+  EXPECT_EQ(having(counted(reg, 4, srcs[4]), "["), (strings{"(with-lock \"k\" 5) 1 [1/0/0]"}));
+  EXPECT_EQ(reg.unmapped(), 0u);
+}
+
+// ACV-7's gap, pinned: a snapshot is decoded into lists of its own, so what a restored process
+// runs is no registered program's: unmapped, and its program's counts stop at the snapshot.
+TEST(StateExecCoverage, ARestoredProcessCountsUnmapped) {
+  cvc::app app;
+  cvc::state &node = cvc::state::instance(app)("snap");
+  se::coverage_registry reg;
+  const std::string src = "(begin (set i 0) (while (< i 50) (set i (+ i 1))) i)";
+  {
+    se::scheduler a;
+    a.set_coverage(&reg);
+    const int pid = a.execute(src);
+    for (int k = 0; k < 40; ++k)
+      a.step();
+    ASSERT_FALSE(se::is_finished(a.get_process_info(pid)->status));
+    ASSERT_TRUE(a.snapshot(pid, node));
+  }
+  ASSERT_EQ(reg.programs(), 1u);
+  const auto before = reg.counts(0);
+  EXPECT_GT(before.arms[2][0], 0u); // the loop ran before the snapshot
+  EXPECT_EQ(reg.unmapped(), 0u);
+  {
+    se::scheduler b;
+    b.set_coverage(&reg);
+    const int pid = b.restore(node, se::builtins::make_default_environment());
+    b.run();
+    const auto result = b.get_result(pid);
+    ASSERT_TRUE(result);
+    EXPECT_EQ(se::to_string(*result), "50");
+  }
+  const auto after = reg.counts(0);
+  EXPECT_EQ(after.forms, before.forms);
+  EXPECT_EQ(after.arms, before.arms);
+  // The rest of the loop: at least its conditions and its last test, all unmapped.
+  EXPECT_GT(reg.unmapped(), 50u - before.arms[2][0]);
+  EXPECT_EQ(reg.programs(), 1u);
 }
