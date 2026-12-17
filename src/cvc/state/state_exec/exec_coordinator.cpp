@@ -382,8 +382,8 @@ struct exec_coordinator::pool_state {
   // Tests only (pool_test_point_for_test), set on the attaching thread before another thread uses
   // the pool: called on the thread that reaches a point, with its name: "own_started" (start_own:
   // the job executed, its group not listed yet), "admission" (the max_processes check: its
-  // snapshot taken) and "reattach" (service_jobs, before it attaches a failed job group again: a
-  // throw is the attach's).
+  // snapshot taken), "reattach" (service_jobs, before it attaches a failed job group again: a
+  // throw is the attach's) and "rows_read" (pool_rows, after each group's rows are read).
   std::function<void(const char *)> test_point;
   // Tests only (pool_pump_hook_for_test): each own group's exec_group::options::pump_hook_for_test,
   // as the job groups' (spawn_set::options).
@@ -1006,6 +1006,8 @@ bool exec_coordinator::pool_rows(std::vector<process_info> &out) const {
       std::vector<published_process> got;
       if (!r.visit([&](async_scheduler &s) { got = s.published_rows(); }))
         continue; // torn down meanwhile
+      if (ps->test_point)
+        ps->test_point("rows_read");
       read.push_back(r);
       for (published_process &row : got)
         if (row.owner == ps->owner)

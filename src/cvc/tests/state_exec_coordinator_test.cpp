@@ -3179,6 +3179,50 @@ TEST(CoordinatorPool, AFailedOwnGroupsStepsStayCounted) {
   }
 }
 
+// Skeptic Q8 (K round 2's two passes): a job that moves between two job groups while ps_all reads
+// them is listed once. pool_rows reads job group 0 (T) first; at the "rows_read" point after that
+// read, P moves there from job group 1 (S) and S publishes again without it, so S is read without
+// P: one pass of the groups did not list P. Threads 0: the move drains S on this thread.
+TEST(CoordinatorPool, AJobMovedWhilePsAllReadsIsListedOnce) {
+  bool fired = false, moved = false;
+  exec_group *t = nullptr, *s = nullptr;
+  o_world w(0);
+  w.coord.attach_pool(w.app, 2);
+  const auto listed = [&](int pid) {
+    std::size_t n = 0;
+    for (const cluster_process_info &c : w.coord.ps_all())
+      n += c.node_id == "node-A" && c.info.pid == pid;
+    return n;
+  };
+  const submit_result a = w.coord.submit(o_recv("f3.q8"), w.job("a"));
+  ASSERT_TRUE(a.accepted) << a.error;
+  ASSERT_TRUE(w.until([&] { return w.waiting().size() == 1; })) << "a never parked; " << w.seen();
+  const submit_result p = w.coord.submit("(while #t nil)", w.job("p"));
+  ASSERT_TRUE(p.accepted) << p.error;
+  ASSERT_TRUE(w.until([&] {
+    const std::optional<process_info> r = f3_row(w, p.pid);
+    return r && r->status == process_status::ready;
+  })) << "p has no row, ready; "
+      << w.seen();
+  t = f3_group_of(w, a.pid);
+  s = f3_group_of(w, p.pid);
+  ASSERT_TRUE(t && s && t != s) << "a and p are not in two groups";
+  ASSERT_EQ(t->opts().name, "coordinator:node-A.spawn.0") << "a is not in the group read first";
+  pool_test_point_for_test(w.coord, [&, pid = p.pid](const char *point) {
+    if (fired || std::strcmp(point, "rows_read") != 0)
+      return;
+    fired = true;
+    moved = w.pool().move(pid, *t);
+    w.pool().with_group(*s, [&] { s->sched().sync_run_steps(0); });
+  });
+  EXPECT_EQ(listed(p.pid), 1u) << "a job moved while ps_all read the groups";
+  pool_test_point_for_test(w.coord, {});
+  EXPECT_TRUE(fired);
+  EXPECT_TRUE(moved) << "p did not move";
+  EXPECT_EQ(f3_group_of(w, p.pid), t);
+  EXPECT_EQ(listed(p.pid), 1u) << "after the move";
+}
+
 // --- S2c: across groups (S2.md 4) ---
 //
 // K's case (S2c.6: AR-7), written against S2c.0's declarations (exec_coordinator::attach_pool,
