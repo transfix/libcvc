@@ -12549,6 +12549,14 @@ functions and programs by area and by file. Until a shard has the DSL layer, a D
 uncovered. `--map` rewrites the files the shards name (an installed path to the source tree's). `src/ari/ari_coverage_test.cpp` and `src/cvc/tests/ariadne_doc_coverage_test.cpp`
 cover it.
 
+In libcvc's CI, `package-linux / libcvc-release` runs its tests with `CVC_ARI_COVERAGE` set
+(the heavy suites of a push run aside). `tools/ari_coverage/ci_lane.sh report` then writes the
+strict report, genhtml's pages (artifact `ari-coverage-html`) and the summary into the job's
+summary, and the lcov goes to Codecov under flag `ariadne-dsl`, apart from the C++ figure (flag
+`cpp`). `ci_lane.sh gate` fails the job when the gated document % is below `ARI_COVERAGE_MIN`; while
+that is empty the lane only reports. The script holds no libcvc path: another repository with
+documents runs it with its own `code_base.txt` and a released `ari`.
+
 Interactive behaviour, keys and both terminal backends are tested by driving `ari run` in tmux,
 as `src/ari/tests/run_in_tmux_test.sh` (transfix/libcvc#883) does. Scripted input for `snapshot` and `test`, and file
 descriptors as state channels, are on the agenda (transfix/libcvc#894).
