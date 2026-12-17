@@ -7199,3 +7199,126 @@ TEST(RouterF2, AKillOwnersDrainOfAnAttachedGroupIsPublishedByItsHost) {
   EXPECT_EQ(row->status, se::process_status::killed) << "the kill was not published";
   pool.detach(*h.group);
 }
+
+// --- S2c (F4) ---
+
+// The skeptic's U-1 (reviews/skeptic.md, "Unconfirmed"): pool.kill_owner from a group-0 callback
+// run between the steps of a group-0 run loop (an on_end that a posted kill runs: current_pid()
+// is -1 there, so kill_owner's in-pump check lets it through) drains group 0 under its token,
+// inside that run loop. Its publish runs no run loop of its own there: the outer run stays
+// running, honours a stop() made before the call, and its end publishes the kill. Before, a
+// nested 0-step run reset the outer run: is_running() read false in the callback once kill_owner
+// returned, and the run went on to its whole step budget.
+TEST(RouterF4, AKillOwnerInsideGroupZerosRunLeavesThatRunAlone) {
+  cvc::app app;
+  r_world zero(app);
+  r_world d(app, "d", {"d"}); // the router on
+  se::async_scheduler &g0 = *zero.sched;
+  cvc::exec_pool &pool = app.exec_pool();
+  const int y = f2_parked(zero, "y", "f4.never");
+  bool hooked = false, threw = false, running_after = false;
+  se::execute_options o;
+  o.env = se::environment::extend(zero.env);
+  o.owner = "x";
+  o.max_time = 300.0; // a backstop only
+  o.on_end = [&](const se::process &) {
+    hooked = true;
+    g0.stop(); // the outer run stops after this step
+    try {
+      pool.kill_owner("y");
+    } catch (...) {
+      threw = true;
+    }
+    running_after = g0.is_running();
+  };
+  const int x = g0.execute(std::string(R"((get-attr (msg-recv "f4.never") "payload"))"), o);
+  app.exec_pump_frame(); // both park
+  ASSERT_EQ(zero.status(x), se::process_status::waiting) << f2_how(zero, x);
+  ASSERT_EQ(zero.status(y), se::process_status::waiting) << f2_how(zero, y);
+  const int spinner = zero.submit(c_tests::kSpins); // runnable: the run steps it
+  se::control_cmd kill;
+  kill.what = se::control_cmd::kind::kill;
+  ASSERT_TRUE(g0.post_control(x, std::move(kill))); // applied by the run's first drain
+  constexpr std::uint64_t kBudget = 20000;
+  const std::uint64_t taken = g0.sync_run_steps(kBudget);
+  ASSERT_TRUE(hooked) << "the kill's on_end never ran";
+  EXPECT_FALSE(threw);
+  EXPECT_TRUE(running_after) << "a run nested in the outer run ended it";
+  EXPECT_LT(taken, kBudget) << "the outer run dropped the stop() made before kill_owner";
+  EXPECT_EQ(zero.status(y), se::process_status::killed);
+  const std::optional<se::published_process> row = app.exec_router().info(y);
+  ASSERT_TRUE(row);
+  EXPECT_EQ(row->status, se::process_status::killed) << "the outer run's end did not publish it";
+  g0.kill(spinner);
+}
+
+// The skeptic's F-D: group 0 published f4.k:3 while the router was on. The router went off, and
+// the FIFO was emptied outside a run loop (take_pending_messages, as a mount move takes them,
+// under the token), so no run loop saw the router off and the published map still says 3. A
+// registration that turns the router on again wakes group 0 for that alone, with no message held:
+// the frame pumps it, and its run loop publishes 0. Before, the wake waited for a message, and
+// readers in other groups saw 3 until group 0 next ran, which for an idle group 0 is never.
+TEST(RouterF2, GroupZerosStaleCountsAreClearedWhenTheRouterTurnsOn) {
+  cvc::app app;
+  se::async_scheduler &g0 = app.exec_scheduler();
+  for (const char *m : {"a", "b", "c"})
+    ASSERT_TRUE(g0.post_message("f4.k", str(m)));
+  auto g1 = std::make_unique<r_world>(app, "g1", std::vector<std::string>{"g1"}); // on
+  app.exec_pump_frame(); // group 0 queues them and publishes
+  ASSERT_EQ(g0.pending_message_count("f4.k"), 3u);
+  ASSERT_EQ(g0.published_pending("f4.k"), 3u);
+  g1.reset(); // off
+  ASSERT_FALSE(app.exec_router().active());
+  {
+    se::async_scheduler::pump_owner_scope token(g0);
+    const std::vector<std::string> roots{"f4.k"};
+    (void)g0.take_pending_messages(roots, {});
+  }
+  ASSERT_EQ(g0.total_pending_messages(), 0u);
+  ASSERT_FALSE(g0.has_pending_ingress());
+  ASSERT_EQ(g0.published_pending("f4.k"), 3u) << "no run loop ran: as published";
+  r_world g2(app, "g2", {"g2"}); // on again
+  app.exec_pump_frame();
+  EXPECT_EQ(g0.published_pending("f4.k"), 0u) << "a count from before the router went off stayed";
+  EXPECT_EQ(f2_pending(g2, "f4.k"), "0");
+}
+
+#include <cvc/state/state_exec/memory_tracker.h>
+
+// F1's request (a) (the skeptic's F-H): publish_info's counter refresh, at most every 100 ms
+// between rebuilds of the rows, takes peak_memory and message_count as it takes steps,
+// run_seconds and memory. A running process's sends move no generation (ready <-> running does
+// not), so its row is not rebuilt for them. Before, its published message_count and peak stayed
+// as of its last rebuild (0 here) while its steps moved on.
+TEST(RouterF4, ARunningProcesssSendsAndPeakAreRefreshedInItsRow) {
+  cvc::app app;
+  r_world zero(app);
+  se::async_scheduler &g0 = *zero.sched;
+  const int pid = zero.submit(R"((begin (set i 0)
+      (while (< i 5) (begin (msg-send "f4.sink" "x") (set i (+ i 1))))
+      (while #t (set i (+ i 1)))))");
+  g0.sync_run_steps(0); // a publish with no step: its row built, nothing run
+  std::optional<se::published_process> row = g0.published_info(pid);
+  ASSERT_TRUE(row);
+  ASSERT_EQ(row->steps, 0u);
+  ASSERT_EQ(row->message_count, 0u);
+  ASSERT_EQ(row->peak_memory, 0u);
+  // A peak, by hand (nothing in the library writes the tracker), and 0 bytes now.
+  auto &tracker = const_cast<se::memory_tracker &>(g0.mem_tracker());
+  tracker.record_write(pid, 0xf4, 4096);
+  tracker.record_delete(0xf4);
+  // Run until a publish refreshes the counters: its steps move only then (or at a rebuild, which
+  // nothing here causes). The refresh is at most every 100 ms; a 30 s hang guard.
+  const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (row->steps == 0 && std::chrono::steady_clock::now() < give_up) {
+    g0.sync_run_steps(1000);
+    row = g0.published_info(pid);
+    ASSERT_TRUE(row);
+  }
+  ASSERT_GT(row->steps, 0u) << "no refresh in 30 s";
+  EXPECT_FALSE(se::is_finished(row->status));
+  EXPECT_EQ(row->message_count, 5u) << "its sends are not in its published row";
+  EXPECT_EQ(row->peak_memory, 4096u) << "its peak is not in its published row";
+  EXPECT_EQ(row->memory, 0u);
+  g0.kill(pid);
+}

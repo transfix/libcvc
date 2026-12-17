@@ -434,6 +434,10 @@ public:
   /// on, each publish writes the count of every key whose pending FIFO changed since the last
   /// one, so it is at most a pump stale. 0 for a key with none, and always with no router.
   std::size_t published_pending(const std::string &key) const;
+  /// S2c (MS-11): whether any key's count is published, any thread. A run loop that sees the
+  /// router off drops them all; until one runs, what was published while it was on stays (the
+  /// router's wake of group 0 reads it, exec_router::register_prefix).
+  bool has_published_pending() const;
 
   // --- Stage 3: posted processes and moves (S3a; the rules above the class) ---
 

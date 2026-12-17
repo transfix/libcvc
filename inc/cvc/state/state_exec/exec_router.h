@@ -398,8 +398,12 @@ public:
   /// registers "" when it is built; Ariadne a document group its prefix, a pooled Exec its chroot
   /// (exec_group::options::channel_prefixes, registered by the group's constructor). The epoch
   /// moves. One that turns the router on posts group 0 a no-op after the router's lock is
-  /// released, when group 0 holds a message, so a group 0 idle meanwhile is pumped and
-  /// publishes its pending counts (R2b SF-2).
+  /// released, when group 0 holds a message or a count it published before the router went off,
+  /// so a group 0 idle meanwhile is pumped and publishes its pending counts (R2b SF-2, F-D). To
+  /// know, it tries group 0's pump token for a moment on the calling thread, never waiting for it,
+  /// as pycvc's run_all and kill_owner's drain take it from other threads (F-E): a frame that
+  /// tries it in that moment skips group 0 once, and a debug or CVC_EXEC_VERIFY host that calls
+  /// group 0 without owning its pump in that moment fails verification, as with those.
   void register_prefix(const group_ref &group, std::string prefix);
   /// Drop every prefix `group` registered (its teardown, async_scheduler::leave_router). The epoch
   /// moves.

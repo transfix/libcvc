@@ -3043,11 +3043,18 @@ bool drain_group0(cvc::app &app, std::exception_ptr &err) {
   // no steps, under the token held here, publishes them now. A group of the pool needs none: one
   // attached here is queued again by with_group's release, and its host pumps it; a fork-join
   // one is pumped at every pump_all that lists it.
-  try {
-    s.sync_run_steps(0);
-  } catch (...) {
-    if (!err)
-      err = std::current_exception();
+  // Not inside a run loop of group 0 (the skeptic's U-1): the token is held, so only this thread
+  // can be running one, which calls this from a callback run between its steps (an on_end that a
+  // control's kill ran, where current_pid() is -1 and kill_owner's in-pump check lets it
+  // through). That run loop's end publishes; a run nested in it would drop its stop(), end its
+  // is_running() and clear its run budget for the rest of it.
+  if (!s.is_running()) {
+    try {
+      s.sync_run_steps(0);
+    } catch (...) {
+      if (!err)
+        err = std::current_exception();
+    }
   }
   return true;
 }

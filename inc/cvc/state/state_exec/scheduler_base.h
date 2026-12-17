@@ -160,8 +160,8 @@ struct process_info {
 /// One process as its group publishes it (S2-Q9; td 4.5's published info), for readers on other
 /// threads: exec_pool::info(pid), and in S2c cross-group ps, inspect, set-priority's check and the
 /// pool's weights. No value_t, so a reader shares nothing with the group. Status and identity are
-/// as of the publishing run loop's end; steps, run_seconds and memory may lag up to 100 ms; the
-/// gid, the limits, peak_memory and message_count are as of the row's last rebuild.
+/// as of the publishing run loop's end; steps, run_seconds, memory, peak_memory and message_count
+/// may lag up to 100 ms; the gid and the limits are as of the row's last rebuild.
 struct published_process {
   int pid = -1;
   std::string name;

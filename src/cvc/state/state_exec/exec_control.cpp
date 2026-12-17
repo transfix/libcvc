@@ -528,6 +528,9 @@ void async_scheduler::publish_info() {
           r.steps = p->step_count();
           r.run_seconds = p->elapsed_time(now);
           r.memory = mem_tracker_.current_bytes(r.pid);
+          // A running process's sends and peak move no generation (F1's request (a)).
+          r.peak_memory = mem_tracker_.peak_bytes(r.pid);
+          r.message_count = p->message_count;
         }
       pub_refreshed_ = now;
     }
