@@ -139,6 +139,9 @@ namespace ca = cvc::ariadne;
 namespace {
 
 struct Pipe {
+  // A frame goes out whole, one at a time: its players' threads write too (SH17d-7b), and a
+  // write may go out in parts, which another's would split.
+  std::mutex write_mu;
 #if defined(_WIN32)
   HANDLE in = nullptr, out = nullptr;
   long read(char *buf, std::size_t n) {
@@ -148,6 +151,7 @@ struct Pipe {
     return static_cast<long>(got);
   }
   bool write(const std::string &s) {
+    std::lock_guard<std::mutex> l(write_mu);
     std::size_t at = 0;
     while (at < s.size()) {
       DWORD put = 0;
@@ -169,6 +173,7 @@ struct Pipe {
     }
   }
   bool write(const std::string &s) {
+    std::lock_guard<std::mutex> l(write_mu);
     std::size_t at = 0;
     while (at < s.size()) {
 #if defined(MSG_NOSIGNAL)

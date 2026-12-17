@@ -134,6 +134,7 @@ namespace {
 struct Remote {
   std::uint64_t id = 0;
   bool opened = false; // its player.opened came
+  bool playing = false; // and said it opened, well formed: open() succeeds
   std::string open_error;
   am::FeedOpened info;
   std::string failure; // once it failed
@@ -284,16 +285,20 @@ public:
       if (p->state() != SandboxState::running)
         R.fail(*r_, stopped_words(*p));
     }
+    // Its player.opened decides: a picture refused once it opened (taken on the pipe's reader
+    // thread, maybe before this wakes) fails it at play, where step() and failure() say so.
     std::string result;
-    if (r_->cancelled)
+    if (r_->cancelled) {
       result = "the player went";
-    else if (!r_->failure.empty())
-      result = r_->failure;
-    else if (!r_->opened)
-      result = "its sandbox process did not open it in " +
-               std::to_string(static_cast<int>(kSandboxPlayerOpenWait)) + " s";
-    else if (!r_->open_error.empty())
-      result = r_->open_error; // the decoder's own words
+    } else if (!r_->playing) {
+      if (!r_->failure.empty())
+        result = r_->failure;
+      else if (!r_->opened)
+        result = "its sandbox process did not open it in " +
+                 std::to_string(static_cast<int>(kSandboxPlayerOpenWait)) + " s";
+      else
+        result = r_->open_error; // the decoder's own words
+    }
     if (!result.empty()) {
       const bool answered = r_->opened;
       l.unlock();
@@ -471,6 +476,7 @@ bool SandboxPlayerRoute::Impl::take(const std::string &kind, const se::value_t &
           r.info.duration = duration;
           r.info.video = video;
           r.info.audio = audio;
+          r.playing = true;
         }
         cv.notify_all();
         return true;

@@ -248,7 +248,8 @@ TEST_F(Players, AnOpenThatFailsSaysWhy) {
 }
 
 // A picture larger than the box it was asked for is refused: that player fails, saying why; the
-// process and its other players go on.
+// process and its other players go on. It fails at play, though the picture may be refused before
+// open() returns: the process sends it right after player.opened, which alone decides open().
 TEST_F(Players, APictureLargerThanItsBoxFailsThatPlayerOnly) {
   am::FeedOpened opened;
   std::string why;
@@ -326,6 +327,30 @@ TEST_F(Players, AtMostSixteenPlayersAtOnce) {
   EXPECT_EQ(why, "more than 16 players in its sandbox process");
   feeds.pop_back();
   EXPECT_TRUE(open("test-feed duration=1", box(16, 16), opened, why)) << why;
+}
+
+// Its players' threads write to its pipe at once, each picture far past what one write puts out;
+// each frame still goes out whole, so the shell reads them all and its process goes on.
+TEST_F(Players, PlayersAtOnceSendWholeFrames) {
+  am::FeedOpened opened;
+  std::string why;
+  std::vector<std::unique_ptr<am::MediaFeed>> feeds;
+  for (int i = 0; i < 8; ++i) {
+    feeds.push_back(open("test-feed duration=1 fps=25", box(320, 180), opened, why));
+    ASSERT_TRUE(feeds.back()) << i << ": " << why;
+  }
+  std::vector<Played> got(feeds.size());
+  std::vector<std::thread> presenters;
+  for (std::size_t i = 0; i < feeds.size(); ++i)
+    presenters.emplace_back([&, i] { got[i] = play(*feeds[i]); });
+  for (std::thread &t : presenters)
+    t.join();
+  for (std::size_t i = 0; i < got.size(); ++i) {
+    EXPECT_EQ(got[i].failure, "") << i;
+    EXPECT_EQ(got[i].pictures.size(), 25u) << i;
+  }
+  EXPECT_EQ(route->stats().refused, 0u) << route->stats().last_refusal;
+  EXPECT_EQ(p->state(), ca::SandboxState::running) << p->reason();
 }
 
 // An audio: widget asks for no pictures, and none come.
