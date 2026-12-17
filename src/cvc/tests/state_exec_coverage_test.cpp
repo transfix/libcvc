@@ -1098,15 +1098,6 @@ TEST(StateExecCoverage, ARestoredProcessCountsUnmapped) {
 
 namespace {
 
-// Corpus scripts this check cannot run: each takes the test process down.
-// - (let ((1 2)) 3): the stackless evaluator's step_let_bindings reads a binding's name as a
-//   symbol without checking it, a null dereference (state_exec_gaps_test sees a throw, from the
-//   recursive evaluator). Remove it here when that is fixed.
-const std::set<std::string> &crashing_scripts() {
-  static const std::set<std::string> scripts{"(let ((1 2)) 3)"};
-  return scripts;
-}
-
 // The corpus (state_exec_corpus/scripts.txt) as (source, script) pairs.
 std::vector<std::pair<std::string, std::string>> corpus_scripts() {
   const fs::path path = fs::path(__FILE__).parent_path() / "state_exec_corpus" / "scripts.txt";
@@ -1206,10 +1197,6 @@ TEST(StateExecCoverage, EveryCorpusCodeListRunsUnlessTheEvaluatorPassedItBy) {
   std::size_t lists_run = 0, syntax_lists = 0, syntax_checked = 0, data_run = 0;
   strings syntax_run, unexplained;
   for (const auto &[source, script] : scripts) {
-    if (crashing_scripts().count(script)) {
-      ++ends["skipped (crashes)"];
-      continue;
-    }
     se::coverage_registry reg;
     const run_end end = run_headless(reg, script);
     ++ends[to_string(end)];
