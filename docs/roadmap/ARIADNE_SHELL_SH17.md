@@ -2548,10 +2548,13 @@ presenter does in process.
     - a seek drops what came before it, and seeking again starts over;
     - a new box reaches the process;
     - an open that fails says the decoder's words;
-    - a picture larger than its box fails that player only;
+    - a picture larger than its box fails that player only, at play though the shell may refuse
+      it before the open returns (a player's open goes by its `player.opened` alone);
     - its players fail when its process crashes and when the shell lets it go;
     - a player that goes while its decoder waits returns at once, and the process answers on;
     - at most 16 at once, and an `audio:` widget's feed has no pictures;
+    - eight players stepped at once all play whole: the process writes a frame at a time (its
+      pipe's write holds a lock, since a write may go out in parts);
     - a message for a player it does not have is dropped, and one naming none refused;
     - with no process, or `ari-sandbox` (no players), the open says so;
     - `make_player` gives a widget the route of its innermost scope;

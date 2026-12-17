@@ -107,6 +107,7 @@ public:
   static constexpr const char *kControlPrefix = "@sandbox.";
 
   // Queues one framed frame for the pipe's writer: false once the pipe is closing (dropped).
+  // Called from each thread that sends, maybe at once: each frame must go out whole.
   using write_fn = std::function<bool(std::string framed)>;
   // The pipe must close, and why. Called once, from the thread that found it.
   using close_fn = std::function<void(const std::string &why)>;
