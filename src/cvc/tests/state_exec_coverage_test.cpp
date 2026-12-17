@@ -1,9 +1,11 @@
 // DSL coverage (coverage.h; transfix/workstreams ariadne-coverage/PLAN.md). ACV-1: where the
 // parser says each list starts, the classifier's label for every special form's parts, the
-// registry's keep-alive, origins and text lookup, and shard merging. ACV-2: what the stackless
-// evaluator counts as it runs (every form, both arms of every decision, each function entered),
-// what it counts as unmapped (lists a program built, macro expansions, a restored process's), and
-// the schedulers' shards. state_exec_groups_test's CV-1 checks the counts on any threads.
+// registry's keep-alive, origins and text lookup, and shard merging; and, over the corpus, that
+// the labels agree with what runs (the run-time cross-check, at the end). ACV-2: what the
+// stackless evaluator counts as it runs (every form, both arms of every decision, each function
+// entered), what it counts as unmapped (lists a program built, macro expansions, a restored
+// process's), and the schedulers' shards. state_exec_groups_test's CV-1 checks the counts on any
+// threads.
 
 #include "state_exec_grammar_dump.h"
 
@@ -1064,4 +1066,256 @@ TEST(StateExecCoverage, ARestoredProcessCountsUnmapped) {
   // The rest of the loop: at least its conditions and its last test, all unmapped.
   EXPECT_GT(reg.unmapped(), 50u - before.arms[2][0]);
   EXPECT_EQ(reg.programs(), 1u);
+}
+
+// -- ACV-1's run-time cross-check (PLAN.md, ACV-1's tests) ----------------------------------------
+//
+// Every corpus script runs headless, with coverage on: on a scheduler and a state tree of its own,
+// with the default environment and the intrinsics (the tree, processes, messages, locks), for a
+// bounded number of the scheduler's steps. None of that reaches outside the test process. Many
+// scripts call what only their host defines (Ariadne's widgets, a test's own natives) and stop
+// there, unbound; they still count for the first check.
+//
+// Taken literally, "every list the classifier calls code is entered" fails on every arm not
+// taken. So the check is in two parts, which together hold the classifier to what ran:
+//
+// 1. No list labelled syntax is ever entered as a form, in any script. A data list that runs is
+//    eval's or a spawned expression's, recorded where it runs, as the plan has it: counted only.
+// 2. In a clean run (every process the script started terminated normally, within the budget),
+//    every list labelled code is entered, unless the evaluator had a reason to pass it by:
+//    - the form it sits in did not run (that form is judged at its own level);
+//    - that form is a decision, and the list is in an arm not taken;
+//    - it is a function's body, and the function was never called;
+//    - it is an argument of a call to a macro the script defines (the expansion decides);
+//    - the script can leave a sequence early (return, break or raise in it, or a catch clause
+//      that ran), which may cut a body short, or it yields (a generator's body runs only as far
+//      as it is consumed).
+//    A code list passed by for none of these reasons is one the evaluator never runs: syntax
+//    labelled code.
+//
+// Both directions are known to be caught: labelling let's binding values syntax makes 101 syntax
+// lists run, and labelling defun's parameter list code leaves 21 code lists unexplained.
+
+namespace {
+
+// Corpus scripts this check cannot run: each takes the test process down.
+// - (let ((1 2)) 3): the stackless evaluator's step_let_bindings reads a binding's name as a
+//   symbol without checking it, a null dereference (state_exec_gaps_test sees a throw, from the
+//   recursive evaluator). Remove it here when that is fixed.
+const std::set<std::string> &crashing_scripts() {
+  static const std::set<std::string> scripts{"(let ((1 2)) 3)"};
+  return scripts;
+}
+
+// The corpus (state_exec_corpus/scripts.txt) as (source, script) pairs.
+std::vector<std::pair<std::string, std::string>> corpus_scripts() {
+  const fs::path path = fs::path(__FILE__).parent_path() / "state_exec_corpus" / "scripts.txt";
+  std::ifstream in(path, std::ios::binary);
+  std::stringstream ss;
+  ss << in.rdbuf();
+  std::string text = ss.str();
+  for (auto i = text.find("\r\n"); i != std::string::npos; i = text.find("\r\n", i))
+    text.erase(i, 1);
+  const std::string mark = "@@@ script ";
+  std::vector<std::pair<std::string, std::string>> out;
+  for (std::size_t pos = text.find("\n" + mark); pos != std::string::npos;) {
+    const std::size_t start = pos + 1, eol = text.find('\n', start);
+    const std::size_t next = text.find("\n" + mark, eol);
+    std::string body =
+        text.substr(eol + 1, (next == std::string::npos ? text.size() : next + 1) - (eol + 1));
+    if (!body.empty() && body.back() == '\n')
+      body.pop_back();
+    out.emplace_back(text.substr(start + mark.size(), eol - start - mark.size()), body);
+    pos = next;
+  }
+  return out;
+}
+
+// How a headless run of a corpus script ended.
+enum class run_end {
+  parse_error, // nothing ran
+  clean,       // every process it started terminated normally
+  failed,      // a process ended by an uncaught exception, or was killed
+  unfinished,  // a process still ran or waited when the budget ran out
+};
+
+const char *to_string(run_end e) {
+  switch (e) {
+  case run_end::parse_error:
+    return "parse error";
+  case run_end::clean:
+    return "clean";
+  case run_end::failed:
+    return "failed";
+  case run_end::unfinished:
+    break;
+  }
+  return "unfinished";
+}
+
+// The scheduler steps a corpus script gets: idle steps count at 100 ns each, so a sleep or a
+// wait longer than about 0.1 s leaves the run unfinished instead of waited out.
+constexpr std::uint64_t kCorpusSteps = 1'000'000;
+
+// Run `script` headless, counting into `reg` (which must outlive the run), and merge.
+run_end run_headless(se::coverage_registry &reg, const std::string &script) {
+  cvc::app app;
+  cvc::state &tree = cvc::state::instance(app);
+  se::intrinsics_context ctx; // outlives the scheduler, which holds processes that use it
+  se::scheduler sched;
+  sched.set_coverage(&reg);
+  ctx.sched = &sched;
+  ctx.root = &tree;
+  ctx.proc = se::make_process();
+  se::environment_ptr env = se::builtins::make_default_environment();
+  se::register_intrinsics(env, &ctx);
+  se::execute_options opts;
+  opts.env = env;
+  try {
+    sched.execute(script, opts);
+  } catch (const std::exception &) {
+    return run_end::parse_error;
+  }
+  sched.run(kCorpusSteps, 10.0);
+  sched.merge_coverage();
+  const se::scheduler_stats s = sched.get_stats();
+  if (s.failed > 0 || s.killed > 0)
+    return run_end::failed;
+  return s.terminated == s.total_processes ? run_end::clean : run_end::unfinished;
+}
+
+// "source line:column text" for a list, its text cut to a line.
+std::string where(const std::string &source, const se::coverage_registry::list_info &info,
+                  const se::list_ptr &list) {
+  std::string text = se::to_string(se::value_t(list));
+  if (text.size() > 100)
+    text = text.substr(0, 97) + "...";
+  return source + " " + std::to_string(info.line) + ":" + std::to_string(info.column) + " " + text;
+}
+
+} // namespace
+
+TEST(StateExecCoverage, EveryCorpusCodeListRunsUnlessTheEvaluatorPassedItBy) {
+  const auto scripts = corpus_scripts();
+  ASSERT_GT(scripts.size(), 100u);
+  constexpr std::uint32_t npos = se::coverage_registry::npos;
+
+  std::map<std::string, std::size_t> ends;    // scripts, by how their run ended
+  std::map<std::string, std::size_t> verdict; // code lists of clean runs, by verdict
+  // syntax_checked: syntax lists whose nearest enclosing code form ran (the ones that could have).
+  std::size_t lists_run = 0, syntax_lists = 0, syntax_checked = 0, data_run = 0;
+  strings syntax_run, unexplained;
+  for (const auto &[source, script] : scripts) {
+    if (crashing_scripts().count(script)) {
+      ++ends["skipped (crashes)"];
+      continue;
+    }
+    se::coverage_registry reg;
+    const run_end end = run_headless(reg, script);
+    ++ends[to_string(end)];
+    if (reg.programs() == 0)
+      continue;
+
+    // 1. No syntax list runs, in any program the script registered.
+    for (std::size_t p = 0; p < reg.programs(); ++p) {
+      const auto info = reg.lists(p);
+      const auto c = reg.counts(p);
+      for (std::size_t i = 0; i < info.size(); ++i) {
+        lists_run += c.forms[i] > 0;
+        if (info[i].cls.kind == se::list_kind::syntax) {
+          ++syntax_lists;
+          std::uint32_t a = info[i].parent;
+          while (a != npos && info[a].cls.kind != se::list_kind::code)
+            a = info[a].parent;
+          syntax_checked += a != npos && c.forms[a] > 0;
+          if (c.forms[i] > 0)
+            syntax_run.push_back(
+                source + " program " + std::to_string(p) + " " + std::to_string(info[i].line) +
+                ":" + std::to_string(info[i].column) + " ran " + std::to_string(c.forms[i]) + "x");
+        } else if (info[i].cls.kind == se::list_kind::data && c.forms[i] > 0) {
+          ++data_run;
+        }
+      }
+    }
+    if (end != run_end::clean)
+      continue;
+
+    // 2. The script's own program: every code list ran, or the evaluator had a reason not to.
+    const auto info = reg.lists(0);
+    const auto c = reg.counts(0);
+    const auto forms = se::parse_all(script);
+    const auto lists = lists_of(forms); // the same pre-order: lists[i] has info[i]'s shape
+    ASSERT_EQ(lists.size(), info.size()) << source;
+    std::map<std::uint32_t, std::size_t> function_of; // a defining list's index -> its function
+    const auto fns = reg.functions(0);
+    for (std::size_t f = 0; f < fns.size(); ++f)
+      function_of[fns[f].form] = f;
+    std::set<std::string> macros;
+    bool early_exit = false;
+    for (std::size_t i = 0; i < lists.size(); ++i) {
+      const auto &e = *lists[i];
+      const auto *head = !e.empty() ? std::get_if<se::symbol>(&e[0].v) : nullptr;
+      if (head && head->name == "defmacro" && e.size() > 1)
+        if (const auto *name = std::get_if<se::symbol>(&e[1].v))
+          macros.insert(name->name);
+      for (const se::value_t &v : e)
+        if (const auto *s = std::get_if<se::symbol>(&v.v))
+          early_exit |=
+              s->name == "return" || s->name == "break" || s->name == "yield" || s->name == "raise";
+      if (info[i].cls.decision == se::decision_kind::try_)
+        for (std::size_t a = 1; a < c.arms[i].size(); ++a)
+          early_exit |= c.arms[i][a] > 0;
+    }
+    for (std::size_t i = 0; i < lists.size(); ++i) {
+      if (info[i].cls.kind != se::list_kind::code)
+        continue;
+      if (c.forms[i] > 0) {
+        ++verdict["ran"];
+        continue;
+      }
+      // The nearest list above it that is code, or that defines a function.
+      std::uint32_t a = info[i].parent;
+      while (a != npos && !function_of.count(a) && info[a].cls.kind != se::list_kind::code)
+        a = info[a].parent;
+      std::string why;
+      if (a == npos) {
+        why = "";
+      } else if (const auto f = function_of.find(a); f != function_of.end()) {
+        why = c.functions[f->second] == 0 ? "function never called" : "";
+      } else if (c.forms[a] == 0) {
+        why = "enclosing form did not run";
+      } else if (info[a].cls.decision != se::decision_kind::none) {
+        why = "arm not taken";
+      } else if (const auto *head =
+                     !lists[a]->empty() ? std::get_if<se::symbol>(&(*lists[a])[0].v) : nullptr;
+                 head && macros.count(head->name)) {
+        why = "argument of a macro";
+      }
+      if (why.empty() && early_exit)
+        why = "after an early exit";
+      if (why.empty())
+        unexplained.push_back(where(source, info[i], lists[i]));
+      ++verdict[why.empty() ? "unexplained" : why];
+    }
+  }
+
+  std::cout << scripts.size() << " scripts:";
+  for (const auto &[k, n] : ends)
+    std::cout << " " << n << " " << k << ";";
+  std::cout << "\n"
+            << lists_run << " lists ran; " << syntax_lists << " syntax lists (" << syntax_checked
+            << " in a form that ran), " << syntax_run.size() << " of them run; " << data_run
+            << " data lists ran (eval)\n"
+            << "code lists of clean runs:";
+  for (const auto &[k, n] : verdict)
+    std::cout << " " << n << " " << k << ";";
+  std::cout << "\n";
+
+  EXPECT_GT(ends["clean"], 100u) << "too few scripts ran clean for the check to mean much";
+  EXPECT_GT(verdict["ran"], 1000u);
+  EXPECT_TRUE(syntax_run.empty()) << "lists labelled syntax that ran:\n"
+                                  << ::testing::PrintToString(syntax_run);
+  EXPECT_TRUE(unexplained.empty()) << "code lists of clean runs that did not run, for no reason "
+                                      "the evaluator has:\n"
+                                   << ::testing::PrintToString(unexplained);
 }
