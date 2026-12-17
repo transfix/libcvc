@@ -839,6 +839,17 @@ void push_await(evaluator_state &state, detail::await_request r, std::span<const
   begin_await(frame, std::move(r));
   state.stack.push_back(std::move(frame));
 }
+
+// A let binding, checked as the recursive evaluator's do_let checks it, before its value runs: a
+// list of exactly (name value) whose name is a symbol. Returns its two elements.
+const std::vector<value_t> &checked_let_binding(const value_t &binding) {
+  const auto *bp = std::get_if<list_ptr>(&binding.v);
+  if (!bp || !*bp || (*bp)->size() != 2)
+    throw dsl_error("TypeError", "let: each binding must be (name value)");
+  if (!std::holds_alternative<symbol>((**bp)[0].v))
+    throw dsl_error("TypeError", "let: binding name must be symbol");
+  return **bp;
+}
 } // namespace
 
 list_ptr detail::shared_body_expr(exec_context &ctx, const void *form,
@@ -1570,7 +1581,7 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
     if (args.size() < 2)
       throw dsl_error("TypeError", "let: expected at least 2 args");
     auto *bindings_lp = std::get_if<list_ptr>(&args[0].v);
-    if (!bindings_lp)
+    if (!bindings_lp || !*bindings_lp)
       throw dsl_error("TypeError", "let: first arg must be binding list");
     auto local = environment::extend(env, ctx());
     frame.phase = eval_phase::let_bindings;
@@ -1578,11 +1589,7 @@ void stackless_evaluator::step_init(evaluator_state &state, eval_frame &frame) {
     frame.extra_env = local;
     frame.index = 0;
     if (!(**bindings_lp).empty()) {
-      auto &first_binding = (**bindings_lp)[0];
-      auto *bp = std::get_if<list_ptr>(&first_binding.v);
-      if (!bp || (*bp)->size() != 2)
-        throw dsl_error("TypeError", "let: each binding must be (name value)");
-      push_frame(state, (**bp)[1], local);
+      push_frame(state, checked_let_binding((**bindings_lp)[0])[1], local);
     } else {
       // No bindings, go to body
       frame.phase = eval_phase::let_body;
@@ -2085,17 +2092,16 @@ void stackless_evaluator::step_let_bindings(evaluator_state &state, eval_frame &
   auto &bindings = *std::get<list_ptr>(bindings_val.v);
   auto &local = frame.extra_env;
 
-  // Store binding result
-  auto &binding = bindings[frame.index];
-  auto &bp = *std::get<list_ptr>(binding.v);
-  auto *sym = std::get_if<symbol>(&bp[0].v);
-  local->set(sym->name, frame.results.back(), ctx());
+  // Store binding result. The binding was checked before its value ran; it is checked again
+  // because an eval'd let's bindings are a list the program can change while a value runs.
+  if (static_cast<size_t>(frame.index) >= bindings.size())
+    throw dsl_error("TypeError", "let: each binding must be (name value)");
+  const auto &bp = checked_let_binding(bindings[frame.index]);
+  local->set(std::get<symbol>(bp[0].v).name, frame.results.back(), ctx());
   frame.index++;
 
   if (static_cast<size_t>(frame.index) < bindings.size()) {
-    auto &next_binding = bindings[frame.index];
-    auto &nbp = *std::get<list_ptr>(next_binding.v);
-    push_frame(state, nbp[1], local);
+    push_frame(state, checked_let_binding(bindings[frame.index])[1], local);
   } else {
     // All bindings done, evaluate body
     frame.phase = eval_phase::let_body;
