@@ -349,6 +349,10 @@ private:
   // Tests only (exec_coordinator.cpp): `fn` is called at the pool's interleaving points, by name.
   // Set unless one is; an empty `fn` clears it. Takes pool_mu_ exclusively.
   friend void pool_test_point_for_test(exec_coordinator &c, std::function<void(const char *)> fn);
+  // Tests only (exec_coordinator.cpp): before attach_pool, `fn` for the groups it makes (the job
+  // groups through spawn_set::options, the own groups as they are made) as their
+  // exec_group::options::pump_hook_for_test.
+  friend void pool_pump_hook_for_test(exec_coordinator &c, std::function<void(exec_group &)> fn);
 
   // Message sending
   void send_message(const std::string &path, const std::string &content_type,
@@ -374,6 +378,7 @@ private:
   // pool's total_steps is cumulative, as get_stats' is (R2b SF-3).
   std::atomic<std::uint64_t> pool_reaped_steps_{0};
   mutable std::atomic<std::uint64_t> pool_steps_seen_{0};
+  std::function<void(exec_group &)> pool_pump_hook_; // pool_pump_hook_for_test's, tests only
   cvc::state_cluster_shard *shard_ = nullptr;
   cvc::state_cluster_membership *membership_ = nullptr;
   cvc::state_message_bus *bus_ = nullptr;

@@ -379,10 +379,15 @@ struct exec_coordinator::pool_state {
   std::size_t starting = 0;
   std::size_t routing = 0;
   std::condition_variable routed;
-  // Tests only (pool_test_point_for_test), set before another thread uses the pool: called on the
-  // thread that reaches a point, with its name: "own_started" (start_own: the job executed, its
-  // group not listed yet) and "admission" (the max_processes check: its snapshot taken).
+  // Tests only (pool_test_point_for_test), set on the attaching thread before another thread uses
+  // the pool: called on the thread that reaches a point, with its name: "own_started" (start_own:
+  // the job executed, its group not listed yet), "admission" (the max_processes check: its
+  // snapshot taken) and "reattach" (service_jobs, before it attaches a failed job group again: a
+  // throw is the attach's).
   std::function<void(const char *)> test_point;
+  // Tests only (pool_pump_hook_for_test): each own group's exec_group::options::pump_hook_for_test,
+  // as the job groups' (spawn_set::options).
+  std::function<void(exec_group &)> pump_hook;
 
   bool on_attaching_thread() const noexcept { return std::this_thread::get_id() == attaching; }
   // The attaching thread: whether it is inside pool work now (above).
@@ -443,6 +448,7 @@ int exec_coordinator::pool_state::start_own(const std::string &script, execute_o
   o.affinity = group_affinity::any;
   o.app = app;
   o.island = false; // as a job group: a key no prefix covers goes to group 0 (S3d.0)
+  o.pump_hook_for_test = pump_hook;
   auto g = std::make_unique<exec_group>(std::move(o));
   // The job's context as the spawn set makes a host's (spawn_set.h): on a view over the app's
   // root, chrooted at opts.root_path, with the group's sched, host and tracker.
@@ -493,6 +499,11 @@ void pool_test_point_for_test(exec_coordinator &c, std::function<void(const char
     c.pool_->test_point = std::move(fn);
 }
 
+void pool_pump_hook_for_test(exec_coordinator &c, std::function<void(exec_group &)> fn) {
+  // Before attach_pool, on the thread that calls it: attach_pool gives it to the groups it makes.
+  c.pool_pump_hook_ = std::move(fn);
+}
+
 exec_coordinator::exec_coordinator() = default;
 
 exec_coordinator::~exec_coordinator() {
@@ -536,6 +547,8 @@ void exec_coordinator::attach_pool(cvc::app &app, int groups) {
   cvc::spawn_set::options so;
   so.groups = groups;
   so.how = cvc::spawn_set::drive::attached;
+  so.pump_hook_for_test = pool_pump_hook_;
+  ps->pump_hook = pool_pump_hook_;
   ps->jobs = std::make_unique<cvc::spawn_set>(app, ps->owner, std::move(so));
   ps->job_groups = ps->jobs->groups();
   for (exec_group *g : ps->job_groups)
@@ -623,6 +636,8 @@ bool exec_coordinator::service_jobs() {
     std::string note = "exec_coordinator '" + node_id_ + "': job group '" + failed->opts().name +
                        "' failed; its jobs were killed, and it takes new ones";
     try {
+      if (ps->test_point)
+        ps->test_point("reattach");
       pool.attach(*failed);
     } catch (...) {
       ps->unattached.push_back(failed); // reserved
@@ -639,6 +654,8 @@ bool exec_coordinator::service_jobs() {
   for (std::size_t i = 0; i < ps->unattached.size();) {
     exec_group &g = *ps->unattached[i];
     try {
+      if (ps->test_point)
+        ps->test_point("reattach");
       pool.attach(g);
       ps->unattached.erase(ps->unattached.begin() + static_cast<std::ptrdiff_t>(i));
       ps->app->log(1, "exec_coordinator '" + node_id_ + "': job group '" + g.opts().name +
