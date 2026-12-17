@@ -6235,6 +6235,34 @@ TEST(SpawnSet, F2_TheEndedRingKeepsTheChildsMemory) {
   }
 }
 
+// --- S2c (F3) ---
+
+// The tests' pump hook (options::pump_hook_for_test; fix briefs round 2, request b) is each group's
+// exec_group::options::pump_hook_for_test: called in each of its pumps, with that group. Before,
+// the set had no way to give its groups one.
+TEST(SpawnSet, F3_ThePumpHookIsEachGroups) {
+  cvc::app app;
+  ss_pool(app, 0);
+  ss_parent parent(app);
+  ss_ends ends;
+  std::mutex m;
+  std::set<std::string> pumped;
+  cvc::spawn_set::options so = ss_opts(2, ss_drive::listed);
+  so.pump_hook_for_test = [&](exec_group &g) {
+    std::lock_guard<std::mutex> lock(m);
+    pumped.insert(g.opts().name);
+  };
+  cvc::spawn_set set(app, "doc", so);
+  for (exec_group *g : set.groups())
+    EXPECT_TRUE(g->opts().pump_hook_for_test) << g->opts().name;
+  const auto targets = app.exec_router().spawn_targets_of("doc");
+  for (int i = 0; i < 2; ++i)
+    targets->place(ss_request(kSsCount, &parent.ictx, ends.hook()));
+  ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed, [&] { return ends.count() == 2; }));
+  std::lock_guard<std::mutex> lock(m);
+  EXPECT_EQ(pumped, (std::set<std::string>{"doc.spawn.0", "doc.spawn.1"}));
+}
+
 #include "state_exec_alloc_fault.h" // last: on Windows it brings in windows.h
 
 // R2a N-5: the constructor's S2c worker_class note is made after its workers started; out of

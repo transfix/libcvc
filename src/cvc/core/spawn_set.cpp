@@ -412,6 +412,7 @@ spawn_set::spawn_set(cvc::app &app, std::string owner, options opts) {
       o.app = &app;
       o.island = false; // a key no prefix covers goes to group 0 (S3d.0)
       o.host_family = opts.host_family;
+      o.pump_hook_for_test = opts.pump_hook_for_test;
       o.spawn_peers = peers;
       m->groups_.push_back(std::make_unique<se::exec_group>(std::move(o)));
     }
