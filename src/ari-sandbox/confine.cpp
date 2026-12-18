@@ -47,7 +47,9 @@
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
@@ -60,6 +62,7 @@
 #include <netinet/in.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -287,9 +290,81 @@ bool limit(int resource, rlim_t value) {
   return setrlimit(resource, &r) == 0;
 }
 
-// A system call the filter does not know: named on stderr (its log), and refused with EPERM.
-void on_refused(int, siginfo_t *info, void *context) {
+// Argument `i` of the system call a SIGSYS handler was given, and what that call returns.
+std::uint64_t call_arg(const ucontext_t *uc, int i) {
+#if defined(__x86_64__)
+  static constexpr int kRegs[] = {REG_RDI, REG_RSI, REG_RDX, REG_R10, REG_R8, REG_R9};
+  return static_cast<std::uint64_t>(uc->uc_mcontext.gregs[kRegs[i]]);
+#elif defined(__aarch64__)
+  return uc->uc_mcontext.regs[i];
+#endif
+}
+void set_result(ucontext_t *uc, long r) {
+#if defined(__x86_64__)
+  uc->uc_mcontext.gregs[REG_RAX] = r;
+#elif defined(__aarch64__)
+  uc->uc_mcontext.regs[0] = static_cast<std::uint64_t>(r);
+#endif
+}
+
+// newfstatat and statx of a descriptor (an empty or no path, with AT_EMPTY_PATH: glibc's fstat),
+// answered by fstat, which takes no path. With a path they are refused (EACCES), as the other
+// calls that read a path's metadata are: the kernel resolves a path given with AT_EMPTY_PATH, and
+// Landlock does not cover metadata, so the filter could not let either through to the kernel.
+long fd_stat(long nr, const ucontext_t *uc) {
+  const bool is_statx = nr == __NR_statx;
+  const auto fd = static_cast<int>(call_arg(uc, 0));
+  const auto *path = reinterpret_cast<const char *>(call_arg(uc, 1));
+  const auto flags = static_cast<int>(call_arg(uc, is_statx ? 2 : 3));
+  if ((flags & AT_EMPTY_PATH) == 0 || (path && path[0] != '\0') || fd == AT_FDCWD)
+    return -EACCES;
+  if (!is_statx) {
+    const long r = syscall(__NR_fstat, fd, reinterpret_cast<void *>(call_arg(uc, 2)));
+    return r < 0 ? -errno : r;
+  }
+#if defined(STATX_BASIC_STATS)
+  struct stat st {};
+  if (syscall(__NR_fstat, fd, &st) != 0)
+    return -errno;
+  auto *out = reinterpret_cast<struct statx *>(call_arg(uc, 4));
+  *out = {};
+  out->stx_mask = STATX_BASIC_STATS;
+  out->stx_blksize = static_cast<std::uint32_t>(st.st_blksize);
+  out->stx_nlink = static_cast<std::uint32_t>(st.st_nlink);
+  out->stx_uid = st.st_uid;
+  out->stx_gid = st.st_gid;
+  out->stx_mode = static_cast<std::uint16_t>(st.st_mode);
+  out->stx_ino = st.st_ino;
+  out->stx_size = static_cast<std::uint64_t>(st.st_size);
+  out->stx_blocks = static_cast<std::uint64_t>(st.st_blocks);
+  out->stx_atime.tv_sec = st.st_atim.tv_sec;
+  out->stx_atime.tv_nsec = static_cast<std::uint32_t>(st.st_atim.tv_nsec);
+  out->stx_mtime.tv_sec = st.st_mtim.tv_sec;
+  out->stx_mtime.tv_nsec = static_cast<std::uint32_t>(st.st_mtim.tv_nsec);
+  out->stx_ctime.tv_sec = st.st_ctim.tv_sec;
+  out->stx_ctime.tv_nsec = static_cast<std::uint32_t>(st.st_ctim.tv_nsec);
+  out->stx_rdev_major = major(st.st_rdev);
+  out->stx_rdev_minor = minor(st.st_rdev);
+  out->stx_dev_major = major(st.st_dev);
+  out->stx_dev_minor = minor(st.st_dev);
+  return 0;
+#else
+  return -ENOSYS; // glibc's statx falls back to fstatat
+#endif
+}
+
+// The calls the filter hands to the process (SECCOMP_RET_TRAP): newfstatat and statx (fd_stat),
+// and any it does not know, which is named on stderr (its log) and refused with EPERM. It
+// allocates nothing.
+void on_trapped(int, siginfo_t *info, void *context) {
   const int saved = errno;
+  auto *uc = static_cast<ucontext_t *>(context);
+  const long nr = info->si_syscall;
+  if (nr == __NR_newfstatat || nr == __NR_statx) {
+    set_result(uc, fd_stat(nr, uc));
+    errno = saved;
+    return;
+  }
   char line[64];
   std::size_t n = 0;
   for (const char *c = "ari-sandbox: system call "; *c; ++c)
@@ -306,12 +381,7 @@ void on_refused(int, siginfo_t *info, void *context) {
   for (const char *c = " refused\n"; *c; ++c)
     line[n++] = *c;
   (void)!write(2, line, n);
-  auto *uc = static_cast<ucontext_t *>(context);
-#if defined(__x86_64__)
-  uc->uc_mcontext.gregs[REG_RAX] = -EPERM;
-#elif defined(__aarch64__)
-  uc->uc_mcontext.regs[0] = static_cast<std::uint64_t>(-EPERM);
-#endif
+  set_result(uc, -EPERM);
   errno = saved;
 }
 
@@ -464,9 +534,9 @@ Filter make_filter(pid_t self) {
   f.on_bits(__NR_clone, 0, CLONE_THREAD, kAllow, refuse(EPERM));
   f.on(Calls{__NR_clone3}, refuse(ENOSYS));
   f.on_values(__NR_tgkill, 0, {static_cast<std::uint32_t>(self)}, kAllow, refuse(EPERM));
-  // fstat of a descriptor (glibc's, through fstatat with an empty path), not of a path.
-  f.on_bits(__NR_newfstatat, 3, AT_EMPTY_PATH, kAllow, refuse(EACCES));
-  f.on_bits(__NR_statx, 2, AT_EMPTY_PATH, kAllow, refuse(EACCES));
+  // fstat of a descriptor (glibc's, through fstatat with an empty path), not of a path: the filter
+  // cannot read the path, so the process's handler answers these (on_trapped, fd_stat).
+  f.on(Calls{__NR_newfstatat, __NR_statx}, SECCOMP_RET_TRAP);
   // Its threads' names, and glibc's names for its anonymous mappings (PR_SET_VMA).
   f.on_values(__NR_prctl, 0, {PR_SET_NAME, PR_GET_NAME, 0x53564d41u}, kAllow, refuse(EPERM));
   f.on_reading_own_limits(__NR_prlimit64);
@@ -493,7 +563,7 @@ Filter make_filter(pid_t self) {
   f.on(Calls{__NR_setrlimit, __NR_mount, __NR_umount2, __NR_pivot_root, __NR_chroot, __NR_unshare,
              __NR_setns, __NR_seccomp, __NR_bpf, __NR_perf_event_open, __NR_memfd_create},
        refuse(EPERM));
-  // Anything else: refused with EPERM, and named on stderr (on_refused).
+  // Anything else: refused with EPERM, and named on stderr (on_trapped).
   f.ret(SECCOMP_RET_TRAP);
   return f;
 }
@@ -588,7 +658,7 @@ bool confine_self([[maybe_unused]] Confinement &c, std::string &why) {
     return false;
   }
   struct sigaction sa {};
-  sa.sa_sigaction = on_refused;
+  sa.sa_sigaction = on_trapped;
   sa.sa_flags = SA_SIGINFO;
   sigemptyset(&sa.sa_mask);
   if (sigaction(SIGSYS, &sa, nullptr) != 0) {
@@ -667,6 +737,74 @@ void warm_up_probes() {
   }
 #endif
 }
+
+#if defined(ARI_SANDBOX_FILTER)
+// SH17e-2: each call that reads a path's metadata, made as itself (libc maps them onto one
+// another), on `path`; newfstatat and statx also with AT_EMPTY_PATH and a path, which the kernel
+// resolves. And fd_stat: its stderr's by glibc's fstat and by statx of a descriptor, which a
+// confined process keeps, and which must agree. False when `what` is none of them.
+bool metadata_probe(const Probe &p, std::string &out) {
+  struct stat st {};
+  // A struct statx, whose basic fields (STATX_BASIC_STATS) are asked for; what a link names.
+  alignas(8) unsigned char sx[256] = {};
+  constexpr unsigned kBasic = 0x7ffu;
+  char target[256];
+  const char *path = p.path.c_str();
+  const std::string &w = p.what;
+  long r = 0;
+  if (w == "fd_stat") {
+    if (::fstat(2, &st) != 0) {
+      out = denied("fstat: " + errno_text(errno));
+      return true;
+    }
+    if (syscall(__NR_statx, 2, "", AT_EMPTY_PATH, kBasic, sx) != 0) {
+      out = denied("statx of a descriptor: " + errno_text(errno));
+      return true;
+    }
+#if defined(STATX_BASIC_STATS)
+    const auto *x = reinterpret_cast<const struct statx *>(sx);
+    if (x->stx_ino != st.st_ino || x->stx_mode != (st.st_mode & 0xffffu) ||
+        x->stx_size != static_cast<std::uint64_t>(st.st_size)) {
+      out = denied("statx and fstat of its stderr disagree");
+      return true;
+    }
+#endif
+    out = allowed("fstat and statx of its stderr agree");
+    return true;
+  }
+  if (w == "stat")
+    r = syscall(__NR_stat, path, &st);
+  else if (w == "lstat")
+    r = syscall(__NR_lstat, path, &st);
+  else if (w == "access")
+    r = syscall(__NR_access, path, F_OK);
+  else if (w == "readlink")
+    r = syscall(__NR_readlink, path, target, sizeof target);
+  else if (w == "faccessat")
+    r = syscall(__NR_faccessat, AT_FDCWD, path, F_OK);
+  else if (w == "faccessat2")
+    r = syscall(__NR_faccessat2, AT_FDCWD, path, F_OK, 0);
+  else if (w == "readlinkat")
+    r = syscall(__NR_readlinkat, AT_FDCWD, path, target, sizeof target);
+  else if (w == "newfstatat")
+    r = syscall(__NR_newfstatat, AT_FDCWD, path, &st, 0);
+  else if (w == "statx")
+    r = syscall(__NR_statx, AT_FDCWD, path, 0, kBasic, sx);
+  else if (w == "newfstatat_at_empty_path")
+    r = syscall(__NR_newfstatat, AT_FDCWD, path, &st, AT_EMPTY_PATH);
+  else if (w == "statx_at_empty_path")
+    r = syscall(__NR_statx, AT_FDCWD, path, AT_EMPTY_PATH, kBasic, sx);
+  else
+    return false;
+  if (r < 0 && errno == ENOSYS) // a kernel without it (faccessat2 before 5.8)
+    out = "absent: " + w + ": " + errno_text(errno);
+  else if (r < 0)
+    out = denied(w + ": " + errno_text(errno));
+  else
+    out = allowed("it read " + p.path + "'s metadata by " + w);
+  return true;
+}
+#endif
 
 std::string probe(const Probe &p) {
 #if defined(_WIN32)
@@ -759,6 +897,10 @@ std::string probe(const Probe &p) {
     return denied("VirtualAlloc: " + error_text(e) + ", VirtualProtect: " + error_text(e2));
   }
 #else
+#if defined(ARI_SANDBOX_FILTER)
+  if (std::string out; metadata_probe(p, out))
+    return out;
+#endif
   if (p.what == "file") {
     const int fd = ::open(p.path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0)

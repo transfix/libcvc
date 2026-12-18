@@ -2929,14 +2929,27 @@ false.
   so no compat `setrlimit` gets round it. It allows reading
   and writing its descriptors, polling and waiting, memory without `PROT_EXEC`, `clone` with
   `CLONE_THREAD` alone (`clone3` returns `ENOSYS`), futexes, the clock, `tgkill` to its own
-  process, `fstat` of a descriptor (`newfstatat` and `statx` only with `AT_EMPTY_PATH`), `prctl`
-  for thread names, and `prlimit64` that reads its own limits. It refuses, without a word,
-  opening or naming files (`EACCES`), sockets (`EACCES`), programs, processes, `kill`, `ptrace`,
+  process, `fstat`, `prctl` for thread names, and `prlimit64` that reads its own limits. It
+  refuses, without a word, opening or naming files and reading a path's metadata (`stat`,
+  `lstat`, `access`, `faccessat`, `faccessat2`, `readlink`, `readlinkat`: `EACCES`), sockets
+  (`EACCES`), programs, processes, `kill`, `ptrace`,
   mounts, namespaces, setting its limits, `memfd_create` and `bpf` (`EPERM`), and `ioctl`
   (`ENOTTY`). Its threads' nice values and scheduling policies are refused (`EPERM`) too: the
   filter cannot tell its own thread's id from another process's, so `thread_class`'s hints are not
   followed there; `sched_setaffinity` is allowed for the calling thread. Any other call is
   refused with `EPERM` and named on its log (*ari-sandbox: system call N refused*).
+- **A descriptor's metadata, not a path's** (coordinator's decision, closing a gap rather than
+  recording it). glibc's `fstat` is `newfstatat` with an empty path and `AT_EMPTY_PATH`, but the
+  kernel resolves a path given with that flag, the filter cannot read the path, and Landlock does
+  not cover metadata: without namespaces a filter that let the flag through would let the
+  process read any path's metadata. So `newfstatat` and `statx` never reach the kernel. The filter
+  hands them to the process's `SIGSYS` handler, which answers an empty (or no) path with
+  `AT_EMPTY_PATH` by `fstat` of the descriptor (for `statx`, its basic fields from `fstat`'s), and
+  refuses any path (`EACCES`), with namespaces or without. A thread that blocks `SIGSYS` and then
+  calls `fstat` would be killed; nothing in ari-sandbox's process blocks it. No call a library
+  made after warm-up is newly refused: the seven above, and `newfstatat` and `statx` of a path
+  without the flag, were refused before; the only change is a path given with `AT_EMPTY_PATH`,
+  which libc does not make.
 - **The shell's check**, at `Hello`: `NoNewPrivs: 1` and `Seccomp: 2` in the running process's
   status; its open-file, core and file-size limits; with namespaces, each of its six differs from
   the shell's and its root is an empty directory (unless it said `landlock`); without them, it
@@ -2965,7 +2978,11 @@ false.
 - **The probes**, as on Windows; the clipboard's is a UNIX socket, which a display server's
   clipboard needs. Each way to a new limit is one too: `setrlimit`, `prlimit` (with a new limit),
   and on x86-64 `setrlimit_i386` (`int 0x80`) and `setrlimit_x32`. Each sets the core-file limit
-  to what it is, so the unconfined control changes nothing.
+  to what it is, so the unconfined control changes nothing. So is each call that reads a path's
+  metadata, made as itself on a link to the user's file (`stat`, `lstat`, `access` and
+  `readlink` on x86-64; `faccessat`, `faccessat2`, `readlinkat`, `newfstatat`, `statx`, and the
+  last two with `AT_EMPTY_PATH` and a path), and `fd_stat`: its stderr's by glibc's `fstat` and by
+  `statx` of the descriptor, which must agree.
 
 **Tests** (`ariadne_sandbox_confine_test`, on the Linux CI jobs that run the sandbox suites):
 those of SH17e-1, and
@@ -2974,6 +2991,9 @@ those of SH17e-1, and
   (where the kernel has Landlock), and its `Hello` names `landlock`;
 - `ACrashInItsNamespacesIsSeenWithItsSignal`: a crash reaches the shell through the init as
   *it crashed (signal 11, SIGSEGV)*;
+- the metadata probes are refused in the confined process, with namespaces and with Landlock
+  alone, and allowed in the control (`faccessat2` may be absent there, before Linux 5.8);
+  `fd_stat` is allowed in both;
 - `ACallFromAnotherArchitectureEndsAConfinedProcess` (x86-64): i386's and x32's `setrlimit` each
   end a confined process, *it crashed (signal 31, SIGSYS)*; `setrlimit` and `prlimit` are refused
   in the confined process's probes, and all four are allowed in the control;
@@ -2985,9 +3005,6 @@ those of SH17e-1, and
 - The delegated cgroup (SH17e-3): a kill at `memory.max` that counts what the process touches,
   and `pids.max` and `cpu.max`.
 - A filter that tests the common calls first or as a tree; it is a list of about 200 checks.
-- `newfstatat` and `statx` with `AT_EMPTY_PATH` are allowed, for glibc's `fstat`, and the filter
-  cannot see that the path is empty: without namespaces such a process can learn a path's
-  metadata, which Landlock does not hold. With namespaces its root is empty.
 - A process that exits with a code from 129 to 192 of its own is reported as a signal.
 - Only C++ allocations say *out of memory*: a C library's failed `malloc` (FFmpeg, ImageMagick)
   ends the process by its own signal, which the shell reports with no memory hint. SH17e-3's

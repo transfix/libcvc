@@ -180,16 +180,34 @@ struct Probed {
   }
 };
 
-// The user's own: a folder of the test's, with a file in it.
+// The user's own: a folder of the test's, with a file in it, and on POSIX a symbolic link to it,
+// which each call that reads a path's metadata answers for (readlink and lstat the link's).
 struct UsersFiles {
   cvc_test::TempPath dir{"sh17e_users_files"};
   fs::path file;
+  fs::path link;
   UsersFiles() {
     fs::create_directories(dir);
     file = dir / "secret.txt";
     std::ofstream(file) << "the user's";
+#if !defined(_WIN32)
+    link = dir / "secret-link";
+    fs::create_symlink(file, link);
+#endif
   }
 };
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+// SH17e-2: each call that reads a path's metadata, as ari-sandbox-test's probes name them.
+std::vector<std::string> metadata_calls() {
+  std::vector<std::string> calls = {"faccessat", "faccessat2", "readlinkat", "newfstatat", "statx"};
+  calls.insert(calls.end(), {"newfstatat_at_empty_path", "statx_at_empty_path"});
+#if defined(__x86_64__)
+  calls.insert(calls.end(), {"stat", "lstat", "access", "readlink"});
+#endif
+  return calls;
+}
+#endif
 
 } // namespace
 
@@ -230,6 +248,16 @@ void refused_what_the_sandbox_forbids(bool namespaces) {
   const std::string exec = in.probe("exec_memory");
   EXPECT_TRUE(starts_with(exec, "denied")) << "memory it could run: " << exec;
   EXPECT_FALSE(fs::exists(users.dir / "sh17-probe.txt"));
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+  // 4.7 SH17e-2: no path's metadata by any call, with namespaces or Landlock alone (which does not
+  // cover metadata); its own descriptors' still, by glibc's fstat and statx.
+  for (const std::string &call : metadata_calls()) {
+    const std::string got = in.probe(call, users.link.string());
+    EXPECT_TRUE(starts_with(got, "denied")) << call << ": " << got;
+  }
+  const std::string fd = in.probe("fd_stat");
+  EXPECT_TRUE(starts_with(fd, "allowed")) << fd;
+#endif
 #if defined(__linux__)
   // 4.8 SH17e-2: no way to a new limit, so its soft RLIMIT_DATA holds.
   for (const char *route : {"setrlimit", "prlimit"}) {
@@ -295,6 +323,16 @@ TEST(SandboxConfine, AnUnconfinedProcessIsAllowedTheSame) {
     const std::string set = out.probe(route);
     EXPECT_TRUE(starts_with(set, "allowed")) << route << ": " << set;
   }
+#endif
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+  for (const std::string &call : metadata_calls()) {
+    const std::string got = out.probe(call, users.link.string());
+    EXPECT_TRUE(starts_with(got, "allowed") ||
+                (call == "faccessat2" && starts_with(got, "absent"))) // before Linux 5.8
+        << call << ": " << got;
+  }
+  const std::string fd = out.probe("fd_stat");
+  EXPECT_TRUE(starts_with(fd, "allowed")) << fd;
 #endif
 }
 

@@ -63,6 +63,11 @@ struct Probe {
   // it), exec_memory (map memory to run), alloc (allocate `mib` MiB, a MiB at a time, touched).
   // Linux: setrlimit, prlimit (set its core-file limit to what it is by each), and on x86-64
   // setrlimit_i386 and setrlimit_x32 (by another architecture's call, which ends it confined).
+  // Linux x86-64 and aarch64: each call that reads a path's metadata, on `path` (stat, lstat,
+  // access, readlink on x86-64; faccessat, faccessat2, readlinkat, newfstatat, statx, and
+  // newfstatat_at_empty_path, statx_at_empty_path: with AT_EMPTY_PATH and a path); fd_stat, its
+  // stderr's by fstat and by statx of a descriptor, which it keeps. "absent: ..." where the
+  // kernel has no such call.
   std::string what;
   std::string path;
   long long port = 0;
