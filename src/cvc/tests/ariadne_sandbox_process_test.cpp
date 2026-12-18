@@ -26,9 +26,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/doc_coverage.h>
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/sandbox_process.h>
@@ -44,8 +46,10 @@
 #include <cvc/geometry/geometry.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/state/state.h>
+#include <cvc/state/state_exec/coverage_file.h>
 #include <cvc/state/state_exec/value_cbor.h>
 #include <cvc/state/state_transport_pipe.h>
+#include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <map>
@@ -658,6 +662,38 @@ TEST(AriSandbox, AnExitIsSeenWithItsCode) {
   p->send(se::make_dict({{"k", se::value_t("test.exit")}, {"code", se::value_t(std::int64_t{7})}}));
   ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 30.0));
   EXPECT_EQ(p->reason(), "it exited (code 7)");
+}
+
+// ACV-5, SH17e: the shell writes a shard its process sends only where the shell itself is measured,
+// as CVC_ARI_COVERAGE said when it started the process. Unmeasured, it drops the shard and writes
+// nothing (not where the variable says once the process has started either), and the process runs
+// on. The measured half shows the hook's shard is one the shell would write.
+TEST(AriSandbox, AShellNotMeasuredDropsTheShardsItsProcessSends) {
+  const char *was = std::getenv(se::kCoverageEnv);
+  const std::string saved = was ? was : "";
+  cvc_test::TempPath on{"sh17e_shards_on"}, later{"sh17e_shards_later"};
+  const auto shards_in = [](const std::filesystem::path &d) {
+    return std::filesystem::exists(d) ? se::read_shards(d.string()).size() : std::size_t{0};
+  };
+  {
+    ca::set_coverage_env(on.string());
+    ca::SandboxLauncher launcher(test_options());
+    const auto p = launcher.start("measured");
+    ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+    ASSERT_TRUE(p->send(msg("test.coverage")));
+    EXPECT_TRUE(p->ping(10.0)) << p->reason();
+    EXPECT_GE(shards_in(on), 1u) << "a measured shell writes it";
+  }
+  ca::set_coverage_env(std::string());
+  ca::SandboxLauncher launcher(test_options());
+  const auto p = launcher.start("unmeasured");
+  ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  ca::set_coverage_env(later.string()); // after it started: the shell went by the start
+  ASSERT_TRUE(p->send(msg("test.coverage")));
+  EXPECT_TRUE(p->ping(10.0)) << "it runs on: " << p->reason();
+  EXPECT_EQ(p->state(), ca::SandboxState::running);
+  EXPECT_EQ(shards_in(later), 0u) << "nothing written";
+  ca::set_coverage_env(saved);
 }
 
 TEST(AriSandbox, NoHelloStopsItAtItsDeadline) {

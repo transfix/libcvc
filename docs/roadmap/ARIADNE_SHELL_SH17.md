@@ -2811,8 +2811,10 @@ covers a post from the host and a send from one of the shell's programs.
 - **The mitigations, at creation:** win32k system calls off, no child processes (the child process
   policy), no images from remote or low-label files, strict handle checks, extension points off,
   dynamic code prohibited. `ari-sandbox-media` starts with win32k calls on until cvcpkg's
-  ffmpeg-lgpl stops importing `user32` and `gdi32`; everything else holds for it, and it counts
-  as confined. It loads FFmpeg in its warm-up (`cvc::media::warm_up_media_decoder`), since a
+  ffmpeg-lgpl stops importing `user32` and `gdi32`. Everything else is applied and checked for
+  it, but it is not `confined()` (coordinator's ruling: confined means every part of 4.7, win32k
+  included), so a media application keeps *not isolated* until the follow-up that turns win32k
+  off for it. It loads FFmpeg in its warm-up (`cvc::media::warm_up_media_decoder`), since a
   confined process can load no library, so one that plays nothing now loads it too (5.5 had it
   load at the first decode); `ari-sandbox` has no FFmpeg.
 - **The shell's check**, at `Hello`, before the application's first byte: its integrity is
@@ -2820,7 +2822,8 @@ covers a post from the host and a send from one of the shell's programs.
   it holds no privilege; none of its threads impersonates; each mitigation above is set; its job
   holds it, with its limits. Any that fails stops it: *ari-sandbox could not be confined
   (&lt;what&gt;)*, and the application stops with that reason.
-- **`confined()`** is that check's result. `sandbox_processes_confined()` says whether this build
+- **`confined()`** is that check's result, and false for `ari-sandbox-media` while it goes without
+  the win32k lockdown. `sandbox_processes_confined()` says whether this build
   confines the processes it starts: Windows 10 or later, whose child process policy it needs. The
   build declares Windows 7's API (`_WIN32_WINNT` 0x0601), so `sandbox_confine.cpp` declares
   Windows 10's for itself and finds `GetProcessMitigationPolicy` at run time; on an older Windows
@@ -2834,7 +2837,10 @@ covers a post from the host and a send from one of the shell's programs.
 - **Coverage** (ACV-5). A confined process cannot write its shard. Its replica's coverage tables
   have a sink (`coverage_tables::shard_sink`) that sends the shard to the shell as a `coverage`
   message; the shell checks it (`from_json`), names its host `ari-sandbox...`, sets its pid, and
-  writes it into the directory `CVC_ARI_COVERAGE` named as the process started.
+  writes it into the directory `CVC_ARI_COVERAGE` named as the process started; frames are 4 MiB
+  at most and a process sends 64 shards at most. A shell started unmeasured drops the shard and
+  the process runs on (`AriSandbox.AShellNotMeasuredDropsTheShardsItsProcessSends`, with
+  ari-sandbox-test's `test.coverage`).
 - **ImageMagick.** Its formats (TIFF, AVIF, HEIC, WebP without libwebp) cannot be decoded in a
   confined process: libcvc delay-loads ImageMagick, which imports `user32` and `gdi32`, and the
   process can load no library. `magick_decode_memory` refuses them by name there rather than let
@@ -2864,9 +2870,9 @@ mapped each.
 
 `OwnProcessShell.ItsBadgeGoesWhereTheOSConfinesItsProcess` checks the badge is gone from the
 entry and the title, also after a Quit and open; the *not isolated* test now starts its process
-with `confine` off. `cvcmedia_sandbox_player` checks that `ari-sandbox-media` is confined and
-loaded FFmpeg in its warm-up (it checked that it had not). The other sandbox suites run confined
-on Windows as they are.
+with `confine` off. `cvcmedia_sandbox_player` checks that `ari-sandbox-media` is not confined
+(no win32k lockdown) and loaded FFmpeg in its warm-up (it checked that it had not). The other
+sandbox suites run confined on Windows as they are.
 
 **Found.** The state accounting counts a key at 256 bytes plus its name and value
 (`kSandboxStateNodeBytes`), but a key costs the process several times that. In
@@ -2880,7 +2886,8 @@ limit before its own accounting parks it.
 - The accounting's cost of a key against the process's own, or headroom in the OS limit over the
   cap: a decision for 4.8.
 - The CPU rate cap, and a memory limit for the decode-only process.
-- Win32k lockdown for `ari-sandbox-media`, once ffmpeg-lgpl imports neither `user32` nor `gdi32`.
+- Win32k lockdown for `ari-sandbox-media`, once ffmpeg-lgpl imports neither `user32` nor `gdi32`
+  (cy-pca/cvcpkg#684): it then becomes `confined()` and a media application loses its badge.
 - An AppContainer, the stronger step 4.7 names.
 
 ## 6. state_exec prerequisites: Stage M's codec part

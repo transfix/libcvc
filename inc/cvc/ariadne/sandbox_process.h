@@ -43,7 +43,9 @@
 // Hello the shell lowers it to untrusted integrity and checks each part from outside before it
 // sends anything of the application's: one that does not hold stops it, "ari-sandbox could not be
 // confined (<what>)". confined() is then true, and the shell badges the application "not
-// isolated" only where it is false: every platform but Windows until their own SH17e parts.
+// isolated" only where it is false: every platform but Windows until their own SH17e parts, and
+// ari-sandbox-media on Windows, which runs without the win32k lockdown (its FFmpeg imports user32
+// and gdi32) until cvcpkg's ffmpeg-lgpl fix: everything else is applied and checked there.
 //
 // The wire (4.10, SH17b), in two layers. The framing: each frame is a 4-byte little-endian length,
 // then its body, at most 4 MiB; a longer one stops the process. The body is the state transport's
@@ -196,9 +198,10 @@ public:
   long long os_pid() const;   // 0 until it is started
   // Whether the OS confines it (4.7: SH17e's token, job and mitigations, seccomp with namespaces or
   // Landlock, the profile, pledge or Capsicum), checked by the shell at its Hello, so final once it
-  // is running. True on Windows (SH17e-1); false elsewhere until SH17e confines it there, and with
-  // SandboxOptions::confine off. The shell badges an application whose process is not confined
-  // "not isolated".
+  // is running. True on Windows (SH17e-1), but for ari-sandbox-media, which goes without the win32k
+  // lockdown until cvcpkg's ffmpeg-lgpl fix; false elsewhere until SH17e confines it there, and
+  // with SandboxOptions::confine off. The shell badges an application whose process is not
+  // confined "not isolated".
   bool confined() const;
   // Its node id on the pipe (sandbox_<slot>), which its Hello must name.
   std::string node_id() const;
