@@ -41,6 +41,7 @@ namespace {
 constexpr double kLeadS = 0.12;   // how far past now a tone is kept: a frame's gap and some
 constexpr double kMaxFeedS = 0.5; // the most one call adds (a call after a stall restarts it)
 constexpr double kRampS = 0.01;   // an on part's ramp in and out
+constexpr double kStaleS = 1.0; // a tone not fed this long gives up its place (it ran dry long ago)
 constexpr double kPi = 3.14159265358979323846;
 
 std::string mixer_key(const std::string &key) { return "tone/" + key; }
@@ -50,6 +51,7 @@ struct tone_registry {
   static constexpr const char *app_slot = "cvc.ariadne.audio-tone";
   struct tone {
     double start_s = 0.0;   // when it began, on its caller's clock
+    double fed_s = 0.0;     // when it was last fed
     std::uint64_t made = 0; // frames pushed since then
   };
   std::mutex mu;
@@ -184,15 +186,27 @@ bool feed_tone(cvc::app &app, const std::string &key, const tone_spec &spec, dou
   }
   tone_registry &reg = app.slot<tone_registry>();
   std::lock_guard<std::mutex> lk(reg.mu);
+  cvc::voice_mixer &mixer = out->mixer();
   if (!reg.tones.count(key) && reg.tones.size() >= kTonesMax) {
-    why = "too many tones playing";
-    return false;
+    // A tone not fed for a second gives up its place: the registry is the app's, and a document
+    // that closed (a mounted application's) leaves its tones behind.
+    for (auto i = reg.tones.begin(); i != reg.tones.end();)
+      if (i->second.fed_s < now_s - kStaleS) {
+        mixer.remove(mixer_key(i->first));
+        i = reg.tones.erase(i);
+      } else {
+        ++i;
+      }
+    if (reg.tones.size() >= kTonesMax) {
+      why = "too many tones playing";
+      return false;
+    }
   }
   auto [it, fresh] = reg.tones.try_emplace(key);
   tone_registry::tone &t = it->second;
   if (fresh)
     t.start_s = now_s;
-  cvc::voice_mixer &mixer = out->mixer();
+  t.fed_s = now_s;
   const int rate = mixer.rate(), channels = mixer.channels();
   const double elapsed = now_s - t.start_s;
   // Behind now (its calls stopped a while, or a stall): on from now, in its cadence, after the
@@ -210,6 +224,12 @@ bool feed_tone(cvc::app &app, const std::string &key, const tone_spec &spec, dou
   mixer.push(mixer_key(key), buf.data(), buf.size(), now_s);
   t.made += n;
   return true;
+}
+
+std::size_t tones_playing(cvc::app &app) {
+  tone_registry &reg = app.slot<tone_registry>();
+  std::lock_guard<std::mutex> lk(reg.mu);
+  return reg.tones.size();
 }
 
 void stop_tone(cvc::app &app, const std::string &key) {

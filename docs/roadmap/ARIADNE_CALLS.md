@@ -618,7 +618,8 @@ Decided 2026-12-18, from the plan the spec writer reviewed:
   choice, on `call-join`, when `ID.open` goes "0", and on `(audio-tone-stop KEY)`. With no audio
   output it answers `ok #f`. A KEY is at most 64 bytes (a ValueError past it), and at most 4 tones
   play at once in an app (a fifth answers `ok #f`, "too many tones playing"; one already playing
-  always tops up), so a document can't grow the tones or the mixer without bound.
+  always tops up), so a document can't grow the tones or the mixer without bound. A tone not fed
+  for a second gives up its place, so tones a closed document left behind don't block a ring.
 - **The tiles:** you first, then the others in pid order, at most 8 (a 9th and more are counted
   under them). A member's name comes only from its verified call token (`call.members.<pid>.name`),
   never from the relay's roster. A present member that doesn't verify shows "not verified: <why>",

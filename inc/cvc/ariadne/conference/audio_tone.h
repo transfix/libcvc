@@ -21,7 +21,8 @@
 //                            list of them, mixed), amp (0.15), on_ms (1000) and off_ms (2000), the
 //                            cadence. Returns { ok #t }, or { ok #f error } where the host has no
 //                            audio output (ari in a terminal), or where kTonesMax others are
-//                            already playing (an existing KEY always tops up). KEY is at most
+//                            already playing (an existing KEY always tops up; a tone not fed for a
+//                            second gives up its place). KEY is at most
 //                            kToneKeyMax bytes (a ValueError past it): a document cannot grow the
 //                            app's tones, or the mixer, without bound.
 //   (audio-tone-stop KEY)    stops it at once. Returns { ok #t }.
@@ -56,9 +57,12 @@ void render_tone(const tone_spec &spec, int rate, int channels, std::uint64_t st
 
 // Play KEY's tone in APP's output up to NOW_S (seconds, steady_clock's) and a little past it,
 // starting it if it is new; false, with WHY, where the output has no device, or where KEY is new
-// and kTonesMax tones are playing.
+// and kTonesMax tones are playing that were fed within the last second (one not fed for a second
+// gives up its place, and leaves the mix).
 bool feed_tone(cvc::app &app, const std::string &key, const tone_spec &spec, double now_s,
                std::string &why);
+// How many tones APP holds (for tests).
+std::size_t tones_playing(cvc::app &app);
 // Stop KEY's tone: it leaves the mix at once.
 void stop_tone(cvc::app &app, const std::string &key);
 

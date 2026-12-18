@@ -680,6 +680,29 @@ TEST(AudioTone, ItsKeysAreShortAndFewPlayAtOnce) {
   EXPECT_TRUE(cf::feed_tone(app, "one more", spec, 10.1, why)) << "a stopped one frees its place";
 }
 
+// The tones are the app's, and a document that closed leaves its own behind: a tone not fed for a
+// second gives up its place (it ran dry long before), out of the registry and the mix.
+TEST(AudioTone, AToneNotFedForASecondGivesUpItsPlace) {
+  cvc::app app;
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  cf::media_output::device d;
+  d.open = [](cvc::voice_mixer &, double &, std::string &) { return true; };
+  out->set_device(std::move(d));
+  cf::media_output::install(app, out);
+  cf::tone_spec spec;
+  std::string why;
+  for (std::size_t i = 0; i < cf::kTonesMax; ++i)
+    ASSERT_TRUE(cf::feed_tone(app, "t" + std::to_string(i), spec, 10.0, why)) << why;
+  EXPECT_FALSE(cf::feed_tone(app, "late", spec, 10.5, why)) << "all four fed within the second";
+  ASSERT_TRUE(cf::feed_tone(app, "t0", spec, 11.0, why)) << why;
+  ASSERT_TRUE(cf::feed_tone(app, "late", spec, 11.2, why)) << why;
+  EXPECT_EQ(cf::tones_playing(app), 2u) << "t0, fed at 11.0, and the new one";
+  std::vector<std::string> peers = out->mixer().peers();
+  std::sort(peers.begin(), peers.end());
+  EXPECT_EQ(peers, (std::vector<std::string>{"tone/late", "tone/t0"}))
+      << "the three stale ones left the mix";
+}
+
 TEST(MediaOutput, OpensItsDeviceOnceAndClosesItBeforeItsMixer) {
   int opens = 0, closes = 0;
   {
