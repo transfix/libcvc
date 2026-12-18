@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 
@@ -65,11 +66,20 @@ public:
   live find(const std::string &token) const;
   std::size_t size() const;
 
+  // ARIADNE_SHELL_SH17.md SH17d-7c: the scopes whose state is a sandbox process's replica, an
+  // application that runs in a process of its own (the shell marks its mount's scope while it
+  // does). A stream opened at or under one keeps no descriptor (stream_params::descriptor), so
+  // nothing of it crosses into that process's tree, and (stream-open) bounds what it opens there.
+  void set_process_scope(const std::string &scope, bool on);
+  // The marked scope that `root_path` is or is under (the innermost), or "".
+  std::string process_scope_of(const std::string &root_path) const;
+
 private:
   stream_registry() = default;
   mutable std::mutex mu_;
   std::unordered_map<std::string, live> by_token_;
   std::uint64_t installs_ = 0;
+  std::set<std::string> process_scopes_;
 };
 
 } // namespace stream

@@ -78,7 +78,9 @@ struct stream_params {
   // Whether the stream keeps a descriptor node at its token (its format, "live" or "closed", its
   // stats). False: none, and nothing of it in state: a sandbox process's raster, whose tree is its
   // mount's replica, and the shell's copy of it (ARIADNE_SHELL_SH17.md SH17d-5). The registry
-  // token is installed either way.
+  // token is installed either way. A stream opened at or under a scope its app's registry marks as
+  // a sandbox process's (stream_registry::set_process_scope, SH17d-7c) keeps none whatever this
+  // says.
   bool descriptor = true;
 };
 
@@ -88,6 +90,9 @@ public:
   // already live under the same (root_path, id) in this app's registry.
   static std::unique_ptr<stream> open(app &ctx, const stream_params &p);
   ~stream();
+  // The bytes of the frame pool open() makes for `p` (its frame's bytes, by the slabs the §3.2
+  // invariant needs): what a stream holds while it is open.
+  static std::size_t pool_bytes(const stream_params &p);
 
   // The canonical stream key: the descriptor node's full path under the scope,
   // `<root_path>.streams.<id>` (normalized). This is BOTH the stream_registry key
