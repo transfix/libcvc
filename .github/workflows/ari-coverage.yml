@@ -102,7 +102,10 @@ on:
         type: boolean
         default: false
       runs-on:
-        description: The runner. GitHub-hosted Linux, so the shards' paths match the checkout.
+        description: >-
+          The runner: a label, or a JSON list of labels (`'["self-hosted", "Linux", "X64"]'`) for a
+          repository that cannot use GitHub-hosted runners. Linux x86_64, and for shards the
+          runner the tests ran on, so their paths match the checkout.
         type: string
         default: ubuntu-24.04
       libcvc-ref:
@@ -116,7 +119,7 @@ permissions:
 jobs:
   report:
     name: Ariadne document coverage
-    runs-on: ${{ inputs.runs-on }}
+    runs-on: ${{ startsWith(inputs.runs-on, '[') && fromJSON(inputs.runs-on) || inputs.runs-on }}
     steps:
       - uses: actions/checkout@v4
 
@@ -142,6 +145,10 @@ jobs:
           ARI_SPEC: ${{ inputs.ari }}
         run: |
           set -euo pipefail
+          # A self-hosted runner can keep RUNNER_TEMP between jobs: start this job's own
+          # directories empty, so no earlier run's host, shards or report is counted.
+          rm -rf "$RUNNER_TEMP/ari" "$RUNNER_TEMP/lcov" "$RUNNER_TEMP/aricov" \
+            "$RUNNER_TEMP/aricov-in" "$RUNNER_TEMP/aricov-report"
           cvcpkg install "$ARI_SPEC" --prefix "$RUNNER_TEMP/ari" --config release --link shared \
             --no-fallback-to-source
           cvcpkg install lcov --prefix "$RUNNER_TEMP/lcov" --config release --link shared
