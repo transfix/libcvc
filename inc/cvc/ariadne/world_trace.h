@@ -85,8 +85,10 @@ struct world_trace_options {
 };
 
 // A trace header for the world `rt` runs now. Its world section names the document (the path
-// rt loaded, and its sha256) and the runtime's prefix; its agents are the entities, with their
-// starts and goals (x, y, yaw in metres and radians) and policies. Throws std::invalid_argument,
+// rt loaded, and its sha256), the runtime's prefix and, for a world with vehicles, its
+// navigators' nav_scale (WorldVehicles::set_nav_scale), which a replay sets before its first
+// step; its agents are the entities, with their starts and goals (x, y, yaw in metres and
+// radians) and policies. Throws std::invalid_argument,
 // saying why, for a world v1 cannot describe: no document, no world, a world not anchored on the
 // clock (the runtime's first drain anchors it), a clock or world past tick 0, or a world stepped
 // on a worker's thread. An entity the host made before recording isn't caught here: the replay,
@@ -107,6 +109,8 @@ input_trace_header world_trace_header(const AppRuntime &rt, const world_trace_op
 //                        rear_axle}}
 //   entity.command     {"id": id, "command": [steer, accel]}
 //   world.wander       {"on": bool}
+//   world.nav_scale    {"scale": s}  (WorldVehicles::set_nav_scale; recorded only when it
+//                       changes the scale, and it sends every vehicle back to its start)
 std::uint64_t trace_spawn(WorldVehicles &v, input_trace_recorder *rec, const entity_spec &spec,
                           std::string *why = nullptr);
 bool trace_despawn(WorldVehicles &v, input_trace_recorder *rec, std::uint64_t id);
@@ -123,6 +127,8 @@ bool trace_set_pose(WorldVehicles &v, input_trace_recorder *rec, std::uint64_t i
 bool trace_command(WorldVehicles &v, input_trace_recorder *rec, std::uint64_t id, double steer,
                    double accel);
 void trace_set_wander(WorldVehicles &v, input_trace_recorder *rec, bool wander);
+// Throws std::invalid_argument, recording nothing, for a scale that is not finite and > 0.
+void trace_set_nav_scale(WorldVehicles &v, input_trace_recorder *rec, double scale);
 
 // Apply one of the events above to a world's vehicles. `policy_files` replaces an entity's
 // policy file (by id) in entity.policy and world.spawn, with no hash check: one trace replayed on
