@@ -23,6 +23,7 @@
 #include <cvc/ariadne/backend.h>
 #include <cvc/ariadne/bind.h>              // OW7g: read_or, write
 #include <cvc/ariadne/data.h>              // data_status: the shell's catalog
+#include <cvc/ariadne/doc_coverage.h>      // set_coverage_env: coverage off for a test
 #include <cvc/ariadne/holon.h>             // OW7g: a mounted world's holon's tick
 #include <cvc/ariadne/loader.h>            // §12 end-to-end load: mount through the real Runtime
 #include <cvc/ariadne/net_host.h>          // enable_net: the host's allowlist and credentials
@@ -1308,6 +1309,24 @@ struct SchedulerProbeApp : cvc::app {
     return _execScheduler != nullptr;
   }
 };
+
+// CVC_ARI_COVERAGE unset for a test's scope, and put back after it. Coverage on binds the app's
+// exec scheduler as a runtime is made (ACV-2, the DSL layer), and CI's libcvc-release lane (ACV-6)
+// runs every test with it set.
+struct CoverageEnvOff {
+  std::string was;
+  CoverageEnvOff() {
+    if (const char *v = std::getenv(cvc::state_exec::kCoverageEnv))
+      was = v;
+    set_coverage_env(std::string());
+  }
+  ~CoverageEnvOff() {
+    if (!was.empty())
+      set_coverage_env(was);
+  }
+  CoverageEnvOff(const CoverageEnvOff &) = delete;
+  CoverageEnvOff &operator=(const CoverageEnvOff &) = delete;
+};
 } // namespace
 
 // Every Runtime pumps the app scheduler while a process is live on it, whoever submitted it: a
@@ -1396,6 +1415,7 @@ TEST(AriadneScheduler, DrainEndDoesNotPumpAgainAfterAFramePump) {
 // A document that never touches the scheduler, in an app where nothing else did either, pumps
 // nothing and never builds it (exec_scheduler() is lazy).
 TEST(AriadneScheduler, DrainNeverBuildsAnUnusedScheduler) {
+  const CoverageEnvOff env_off; // coverage on builds the scheduler to count what it runs
   SchedulerProbeApp app;
   {
     Runtime rt(app, "ui");

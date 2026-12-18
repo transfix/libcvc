@@ -86,12 +86,30 @@ std::uint32_t line_of(const fs::path &file, const std::string &text) {
   return 0;
 }
 
+// CVC_ARI_COVERAGE unset for a test's scope, and put back after it. CI's libcvc-release lane
+// (ACV-6) runs every test with it set, and a test of coverage being off needs it unset.
+struct CoverageEnvOff {
+  std::string was;
+  CoverageEnvOff() {
+    if (const char *v = std::getenv(se::kCoverageEnv))
+      was = v;
+    set_coverage_env(std::string());
+  }
+  ~CoverageEnvOff() {
+    if (!was.empty())
+      set_coverage_env(was);
+  }
+  CoverageEnvOff(const CoverageEnvOff &) = delete;
+  CoverageEnvOff &operator=(const CoverageEnvOff &) = delete;
+};
+
 } // namespace
 
 // Off by default: an app has no tables until a host turns coverage on, and a load then records
 // nothing and puts no origin on anything.
 TEST(AriadneDocCoverage, OffByDefaultAndOwnedByTheApp) {
   SKIP_WITHOUT_YAML();
+  const CoverageEnvOff env_off;
   cvc::app app;
   EXPECT_EQ(exec_coverage(app), nullptr);
   const LoadResult r = load_file(app, (fixture_dir() / "fixture.ari").string());
