@@ -211,6 +211,29 @@ TEST(StateExecCoverage, SteppedReadingGivesTheSameSpans) {
   }
 }
 
+// `@` (STATE_EXEC_GRAMMAR.md, "State references"): the list it makes starts at the `@`, whether
+// it is made at once from a token or closes over the datum after it as a quote's does. Read a
+// slice at a time, the spans are the same.
+TEST(StateExecCoverage, StateReferencesStartAtTheirAt) {
+  const std::string src = "(f @ui.page\n"
+                          "   @\"a b\" @(g 1) @@p '@q)";
+  se::coverage_registry reg;
+  const auto forms = se::parse_all(src, with(reg));
+  EXPECT_EQ(spans(reg, forms),
+            (strings{"(f (ref \"ui.page\") (ref \"a b\") (ref (g 1)) (ref (ref \"p\")) (quote (ref "
+                     "\"q\"))) 1:1",
+                     "(ref \"ui.page\") 1:4", "(ref \"a b\") 2:4", "(ref (g 1)) 2:11", "(g 1) 2:12",
+                     "(ref (ref \"p\")) 2:18", "(ref \"p\") 2:19", "(quote (ref \"q\")) 2:22",
+                     "(ref \"q\") 2:23"}));
+  for (std::size_t budget : {1u, 2u, 3u}) {
+    se::coverage_registry sliced;
+    se::script_reader reader(src, with(sliced));
+    while (!reader.step(budget)) {
+    }
+    EXPECT_EQ(spans(sliced, reader.forms()), spans(reg, forms)) << "budget " << budget;
+  }
+}
+
 // Clew (docs/CLEW.md): a list made from a line starts at the line's first item, the value of a
 // `<-` line at its first item after the `<-` (or at the line, when that is all block), and a
 // parenthesized list at its `(` as in classic text. Read a slice at a time, the spans are the same.

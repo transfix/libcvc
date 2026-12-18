@@ -2,11 +2,10 @@
  * @file parser.h
  * @brief S-expression parser for the state_exec DSL.
  *
- * Converts source text into a tree of value_t nodes.  Supports atoms
- * (integers, floats, strings, byte strings, symbols), lists, quote ('x), and
- * line comments.  Reports parse errors with line/column information.  The
- * syntax is specified in docs/STATE_EXEC_GRAMMAR.md, which also lists where
- * this parser still differs from it.
+ * Converts source text into a tree of value_t nodes. Supports atoms (integers, floats, strings,
+ * byte strings, symbols), lists, quote ('x), state references (@path reads as (ref "path")) and
+ * line comments. Reports parse errors with line/column information. The syntax is specified in
+ * docs/STATE_EXEC_GRAMMAR.md, which also lists where this parser still differs from it.
  *
  * The same data can also be written as clew (docs/CLEW.md), with lines and
  * indentation in place of most parentheses; clew_reader reads it, and
@@ -35,9 +34,9 @@ namespace cvc::state_exec {
 class coverage_registry; // coverage.h
 
 /// Where a parsed list is in the text it was read from: the line and column (1-based, a column
-/// counted in bytes) of its `(`, or of the `'` that made a (quote x), and the byte offsets of that
-/// character and of the one after the list's end. The parser records these only for a parse with
-/// parse_options::coverage set.
+/// counted in bytes) of its `(`, or of the `'` that made a (quote x) or the `@` that made a
+/// (ref x), and the byte offsets of that character and of the one after the list's end. The parser
+/// records these only for a parse with parse_options::coverage set.
 struct list_span {
   const std::vector<value_t> *list = nullptr; ///< the list's element vector (its identity)
   std::uint32_t line = 0;
@@ -70,13 +69,13 @@ enum class text_dialect {
 /// Parser settings ("Parser settings" in docs/STATE_EXEC_GRAMMAR.md). Hosts keep them on the
 /// state tree under `parser.*`; parse_options_from_state() reads them from there.
 struct parse_options {
-  /// How many lists and quotes may nest (`'x` reads as `(quote x)`, one level); deeper input is
-  /// a parse_error. The parser is stackless, and so is what walks parsed data in libcvc
-  /// (freeing, printing, comparing, copying, macro expansion, the snapshot codec, the Ariadne
-  /// channel lint), each tested 100000 levels deep on a 64 KiB stack. So the default is that
-  /// depth: a bound on runaway input, not a guard for the native stack. (Values crossing into
-  /// Python go through pycvc's converter, which has its own depth limit.)
-  /// State-tree key: `parser.max_depth`.
+  /// How many lists, quotes and state references may nest (`'x` reads as `(quote x)` and `@x` as
+  /// `(ref "x")`, one level each); deeper input is a parse_error. The parser is stackless, and so
+  /// is what walks parsed data in libcvc (freeing, printing, comparing, copying, macro expansion,
+  /// the snapshot codec, the Ariadne channel lint), each tested 100000 levels deep on a 64 KiB
+  /// stack. So the default is that depth: a bound on runaway input, not a guard for the native
+  /// stack. (Values crossing into Python go through pycvc's converter, which has its own depth
+  /// limit.) State-tree key: `parser.max_depth`.
   std::size_t max_depth = 100000;
 
   /// How a scheduler parses a submitted script. 0 parses all of it when it is submitted, so
@@ -160,9 +159,11 @@ public:
   std::vector<list_span> take_spans() { return std::move(_spans); }
 
 private:
-  /// An open list (`(` read, `)` not yet) or quote (`'` read, its datum not yet complete).
+  /// An open list (`(` read, `)` not yet), or a prefix waiting for its datum: a quote (`'`) or a
+  /// state reference (`@` before a string, a list, a quote or another `@`).
   struct frame {
-    bool quote = false;
+    enum kind_t : std::uint8_t { list, quote, ref };
+    kind_t kind = list;
     std::vector<value_t> elements; // a list's elements so far
   };
 
@@ -189,8 +190,11 @@ private:
   // read() picks one of two loops by parse_options::coverage, once a call: without coverage the
   // loop has no coverage code in it at all, so a parse costs what it did before coverage existed.
   template <bool Coverage> read_status read_loop(value_t &out, std::size_t &budget);
-  template <bool Coverage> void open_frame(bool quote);
+  template <bool Coverage> void open_frame(frame::kind_t kind);
   void record_span(const value_t &list);
+  // `@` at a datum's start: a prefix frame before `"`, `(`, `'` or `@`; at once (ref "text")
+  // before a token; an error before anything else.
+  template <bool Coverage> bool read_state_ref(value_t &datum);
 
   value_t parse_atom();
   value_t parse_string();
