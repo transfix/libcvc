@@ -45,6 +45,10 @@
 #       with:
 #         code-base: ci/ari_coverage/code_base.txt
 #
+# A repository whose CI runs no document test yet calls it alone (no test job, no `needs`), with
+# `allow-no-shards: true`: the lane passes and reads 0 %, every file of its code base listed at
+# 0 %, until document tests write shards.
+#
 # The shards name each document by its absolute path on the test runner. On GitHub's hosted
 # runners every job of a repository checks it out at the same path, so the report finds them
 # under its own checkout. A test that runs a copy of a document elsewhere counts there, not at
@@ -91,9 +95,10 @@ on:
         default: Ariadne document coverage
       allow-no-shards:
         description: >-
-          A run with no shard is a warning and the job reports nothing, rather than an error: for a
-          caller whose document tests skip while the released hosts are older than its documents
-          need.
+          A run with no shard is a warning rather than an error, and the report lists every file of
+          the code base at 0 %: for a caller whose CI runs no document test yet (its lane reads 0 %
+          until one does), or whose document tests skip while the released hosts are older than its
+          documents need.
         type: boolean
         default: false
       runs-on:
@@ -170,14 +175,14 @@ jobs:
           n=$(find "$RUNNER_TEMP/aricov" -maxdepth 1 -type f -name '*.json' | wc -l)
           echo "shards=$n" >> "$GITHUB_OUTPUT"
           if [ "$n" -eq 0 ] && [ "$ALLOW_NONE" = true ]; then
-            echo "::warning::No coverage shard: the document tests ran no host (allow-no-shards), so there is nothing to report"
+            echo "::warning::No coverage shard: no document test ran a host (allow-no-shards), so every file of the code base reads 0 %"
           fi
 
-      # With no shard, ci_lane.sh fails the job, unless allow-no-shards skips the rest.
+      # With no shard, ci_lane.sh fails the job, unless allow-no-shards has it report every file at 0 %.
       - name: Ariadne document coverage report
-        if: steps.gather.outputs.shards != '0' || !inputs.allow-no-shards
         shell: bash
         env:
+          ALLOW_EMPTY: ${{ inputs.allow-no-shards }}
           CODE_BASE: ${{ inputs.code-base }}
           ROOT: ${{ inputs.root }}
           MAP: ${{ inputs.map }}
@@ -188,6 +193,8 @@ jobs:
           while IFS= read -r m; do
             [ -n "$m" ] && map+=(--map "$m")
           done <<< "$MAP"
+          empty=()
+          [ "$ALLOW_EMPTY" != true ] || empty=(--allow-empty)
           bash .ari-coverage-libcvc/tools/ari_coverage/ci_lane.sh report \
             --ari "$RUNNER_TEMP/ari/bin/ari" \
             --code-base "$CODE_BASE" \
@@ -195,11 +202,10 @@ jobs:
             --root "$ROOT" \
             --genhtml "$RUNNER_TEMP/lcov/bin/genhtml" \
             --title "$TITLE" \
-            ${map[@]+"${map[@]}"} \
+            ${map[@]+"${map[@]}"} ${empty[@]+"${empty[@]}"} \
             --out "$RUNNER_TEMP/aricov-report"
 
       - name: Upload the Ariadne document coverage report
-        if: steps.gather.outputs.shards != '0'
         uses: actions/upload-artifact@v4
         with:
           name: ari-coverage-html
@@ -208,7 +214,6 @@ jobs:
           retention-days: 30
 
       - name: Enforce Ariadne document coverage gate
-        if: steps.gather.outputs.shards != '0'
         shell: bash
         env:
           ARI_COVERAGE_MIN: ${{ inputs.min }}

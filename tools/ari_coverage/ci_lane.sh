@@ -4,6 +4,7 @@
 #
 #   ci_lane.sh report --ari BIN --code-base FILE --shards DIR --out DIR
 #                     [--root DIR] [--genhtml BIN] [--map FROM=TO]... [--title TEXT]
+#                     [--allow-empty]
 #   ci_lane.sh gate   --summary FILE [--min PCT]
 #
 # report: adds up the ari-coverage/1 shards that a run with CVC_ARI_COVERAGE=DIR (or a host's
@@ -16,7 +17,9 @@
 #     summary-loose.md    the same without --strict, for the strict/loose gap (ACV-D3);
 #     html/               genhtml's pages, when --genhtml names it.
 #   It prints ari-coverage.txt, and appends the summary to $GITHUB_STEP_SUMMARY when that is set.
-#   A shard directory with no shard in it is an error: the run measured nothing.
+#   A shard directory with no shard in it is an error: the run measured nothing. With
+#   --allow-empty it is a warning instead, and the report lists every file of the code base at
+#   0 %: for a repository whose CI runs no document yet, so its lane reads 0 % until it does.
 # gate: reads the gated document % from summary.md and fails when it is below --min (default:
 #   $ARI_COVERAGE_MIN). With no minimum it only reports, as ACV-D5's first two weeks do.
 #
@@ -67,7 +70,10 @@ text_report() {
     part == 1 && /^\|[ -]*-/ { next }
     part == 1 && table == "area" { gated[trim($2)] = trim($3); next }
     part == 1 && table == "file" && acol && dcol {
-      f = trim($2); order[++n] = f; area[f] = trim($acol); doc[f] = trim($dcol); next
+      f = trim($2); order[++n] = f; area[f] = trim($acol); doc[f] = trim($dcol)
+      # A document the report could not read has "not read: why" and no figures.
+      if (trim($(acol + 1)) ~ /^not read/) { doc[f] = "not read"; unread[f] = 1; nunread++ }
+      next
     }
     part == 2 && /^SF:/ { cur = substr($0, 4); next }
     part == 2 && /^LF:/ { lf[cur] += substr($0, 4); next }
@@ -79,12 +85,13 @@ text_report() {
         if (length(f) > wf) wf = length(f)
         if (length(area[f]) > wa) wa = length(area[f])
         if (length(lines[f]) > wl) wl = length(lines[f])
+        if (f in unread) continue  # in no total, as in the headline of the summary
         all_h += lh[f]; all_f += lf[f]; all_n++
         if (gated[area[f]] == "yes") {
           g_h += lh[f]; g_f += lf[f]; g_n++
           if (!(area[f] in listed)) { listed[area[f]] = 1; g_areas = g_areas (g_areas == "" ? "" : ", ") area[f] }
         }
-        if (doc[f] != pct(lh[f], lf[f])) { bad++; if (bad == 1) first_bad = f }
+        if (!(f in unread) && doc[f] != pct(lh[f], lf[f])) { bad++; if (bad == 1) first_bad = f }
       }
       if (gated_pct == "") gated_pct = pct(g_h, g_f)
       if (every_pct == "") every_pct = pct(all_h, all_f)
@@ -94,6 +101,7 @@ text_report() {
       printf "Gated document %%: %s (%d of %d lines, %d files; gated areas: %s)\n", gated_pct, g_h, g_f, g_n, (g_areas == "" ? "none" : g_areas)
       printf "Every area:       %s (%d of %d lines, %d files)\n", every_pct, all_h, all_f, all_n
       if (loose != "") printf "Gated document %% without --strict: %s %%\n", loose
+      if (nunread) printf "Not read (in no total): %d file(s)\n", nunread
       print ""
       fmt = "%-" wf "s  %-" wa "s  %" wl "s  %10s\n"
       printf fmt, "File", "Area", "Lines", "Document %"
@@ -108,6 +116,7 @@ text_report() {
 
 report() {
   local ari="" code_base="" shards="" out="" root="." genhtml="" title="Ariadne document coverage"
+  local allow_empty=0
   local -a map=()
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -119,6 +128,7 @@ report() {
       --genhtml) genhtml="$2"; shift 2 ;;
       --map) map+=(--map "$2"); shift 2 ;;
       --title) title="$2"; shift 2 ;;
+      --allow-empty) allow_empty=1; shift ;;
       *) echo "ci_lane.sh report: unknown argument '$1'" >&2; usage ;;
     esac
   done
@@ -128,13 +138,19 @@ report() {
   [ -d "$root" ] || { echo "::error::No root directory $root"; return 1; }
   root=$(cd "$root" && pwd)
 
-  local n
-  n=$(find "$shards" -maxdepth 1 -type f -name '*.json' 2>/dev/null | wc -l)
-  if [ "$n" -eq 0 ]; then
+  local n=0
+  # A missing directory holds no shard (and must not end the script through pipefail).
+  [ ! -d "$shards" ] || n=$(find "$shards" -maxdepth 1 -type f -name '*.json' | wc -l)
+  if [ "$n" -eq 0 ] && [ "$allow_empty" = 0 ]; then
     echo "::error::No coverage shard in $shards: the run measured nothing (was CVC_ARI_COVERAGE set for it?)"
     return 1
+  elif [ "$n" -eq 0 ]; then
+    # `ari coverage report` with no shard lists every file of the code base at 0 %.
+    echo "::warning::No coverage shard in $shards (--allow-empty): every file of the code base reads 0 %"
+    mkdir -p "$shards"
+  else
+    echo "$n shard file(s) in $shards ($(du -sh "$shards" | cut -f1))"
   fi
-  echo "$n shard file(s) in $shards ($(du -sh "$shards" | cut -f1))"
 
   mkdir -p "$out"
   out=$(cd "$out" && pwd)

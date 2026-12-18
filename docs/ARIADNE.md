@@ -12563,6 +12563,9 @@ documents gets the same lane from the reusable workflow `.github/workflows/ari-c
 `ari-coverage-shards` (several jobs: `ari-coverage-shards-<job>` each, all counted), and a job that `uses: transfix/libcvc/.github/workflows/ari-coverage.yml@master`
 with its own `code-base:` installs a released `ari` and lcov from cvcpkg, runs `ci_lane.sh` over
 the shards, and uploads the text report, the lcov and the pages; `min:` is its `ARI_COVERAGE_MIN`.
+A repository whose CI runs no document test yet calls it alone with `allow-no-shards: true`
+(`ci_lane.sh report --allow-empty`): the lane passes and reads 0 %, every file of its code base
+listed at 0 %, until document tests write shards. Without it, a run with no shard fails.
 The header of the workflow shows a caller, and `ari-coverage-selftest.yml` runs it on a few of
 libcvc's own documents.
 
