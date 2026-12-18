@@ -49,6 +49,7 @@ constexpr const char *kValueFlags[] = {"--prefix",
                                        "--settings-dir",
                                        "--settle",
                                        "--click",
+                                       "--input",
                                        "--timeout",
                                        "--action-time",
                                        "--log",
@@ -147,6 +148,12 @@ bool apply(const po::option &opt, HostOptions &o) {
       return false;
     }
     o.clicks.push_back(value);
+  } else if (a == "--input") {
+    if (value.empty()) {
+      o.error = "--input needs a script file, or - for stdin";
+      return false;
+    }
+    o.input = value;
   } else if (a == "--settle") {
     char *end = nullptr;
     const double t = std::strtod(value.c_str(), &end);
@@ -417,6 +424,8 @@ std::string host_flags_help() {
          "  --click TEXT           ari snapshot: after the frames, click where TEXT is drawn,\n"
          "                         as the mouse does, and wait for what it starts (repeatable,\n"
          "                         in order); a TEXT never drawn fails the snapshot\n"
+         "  --input FILE           ari snapshot: then play the scripted input in FILE (keys,\n"
+         "                         text, clicks, waits; - for stdin); a failed step fails it\n"
          "  --graphics MODE        images in a terminal: auto, kitty, sixel, iterm, color or mono\n"
          "  --image NAME=FILE      publish FILE's picture as NAME, for image: widgets\n"
          "  --set KEY=VALUE        set the state key KEY (under the document's root) before the\n"

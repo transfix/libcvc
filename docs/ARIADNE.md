@@ -12417,9 +12417,10 @@ The rest still run. The loader's free-head check (§5.7) covers test programs to
 
 **`ari test [flags] doc.ari...`.** Runs each document in turn, headless: a fresh app and state
 tree per document, laid out each frame by the FTXUI backend at `--width` x `--height` (100 x 30)
-as `snapshot` does, but never drawn. There is no input. A document runs until the first of:
+as `snapshot` does, but never drawn. There is no input but what a test types and clicks itself
+(scripted input, below). A document runs until the first of:
 
-- it calls `(quit code)` (an `on: quit` cannot fire with no input);
+- it calls `(quit code)`, or a scripted test runs an `on: quit`;
 - its `tests:` have all ended;
 - `--frames N` frames have run (default: no limit);
 - `--timeout S` seconds have passed (default 30), which is a failure.
@@ -12540,6 +12541,92 @@ with `${CMAKE_CURRENT_SOURCE_DIR}`. `cmake -DARI_DOCUMENT_TESTS_CHECK_ROOT=. -P
 CMake/AriDocumentTests.cmake` runs it without configuring, and the ctest
 `ari_document_tests_check` runs it on fixtures.
 
+**Scripted input: a test's keys and clicks.** A `tests:` case written as a list of steps instead
+of a program is input. `ari test` plays its keys, text and pointer clicks through the terminal UI,
+a step a frame, as a person at a terminal would. A test can open a menu, work a dialog, fire a
+group's `on_click:` and read what the screen shows, with no terminal and no tmux
+(`src/ari/tests/scripted_input.ari`):
+
+```yaml
+tests:
+  by_keys:
+    - wait: {text: "log: nothing yet"}  # until the screen shows it
+    - key: F10                          # the menu bar's first menu opens, its first item lit
+    - key: Return                       # which runs: the dialog opens
+    - wait: {id: card}                  # until the widget with id: card is drawn
+    - key: [Tab, Return]                # the card takes the focus; Return fires its on_click:
+    - wait: (= (int (state-get "ui.cards")) 1)
+  by_pointer:
+    - click: file                       # a widget by its id: (the File menu's title)
+    - click: {text: Open dialog}        # where the screen shows that text
+    - click: card
+    - click: name                       # an input_text, then type into it
+    - type: Grace
+    - key: Return
+    - click: ok
+    - wait: {gone: A card to click, timeout: 2}
+    - run: (assert (= (state-get "ui.name") "Grace"))
+```
+
+Each step is a map of one key:
+
+| Step | What it does |
+|---|---|
+| `key: NAME`, `key: [NAME, ...]` | presses each key, one a frame. A name is `Tab`, `Return` (`Enter`), `Escape` (`Esc`), `Backspace`, `Delete`, `Insert`, `Left`, `Right`, `Up`, `Down`, `Home`, `End`, `PageUp`, `PageDown`, `Menu`, `F1` to `F12`, `Space` or one character, after any of `Shift+`, `Ctrl+` (with a letter) and `Alt+`: `Shift+F10`, `Ctrl+S`, `Shift+Tab`. Case does not matter in a name |
+| `type: TEXT` | types the text in one frame, as a paste arrives; a newline in it is Return, a tab Tab |
+| `click: TARGET`, `click: {TARGET, button: B}` | presses and releases a button (`left`, the default, `middle` or `right`) on the target |
+| `hover: TARGET` | moves the pointer there |
+| `wheel: {at: TARGET, down: N}` (or `up: N`) | turns the wheel N notches there (one down when neither is given) |
+| `wait: N`, `wait: {frames: N}` | lets N frames go by |
+| `wait: (EXPR)`, `wait: {until: EXPR}` | until a read-lane expression (§4) is true |
+| `wait: {text: TEXT}`, `{gone: TEXT}`, `{id: ID}` | until the screen shows TEXT, no longer shows it, or draws the widget whose `id:` is ID |
+| `run: PROGRAM` | runs a program as a test does, and waits for it to end; one that raises fails the test |
+
+A TARGET is a widget's `id:` (`click: ok`, or `{id: ok}`), `{text: TEXT}` (the first place the
+screen shows it, row by row from the top; a click lands on its second cell, inside a label rather
+than on its edge), or `{cell: [COLUMN, ROW]}` (or `[COLUMN, ROW]`, counted from 0 at the top
+left). A widget's id stands for the first thing it draws: a button or field itself, a group's box,
+a window's title bar, a menu's title in the bar, a menu item in an open menu. A context menu's
+items have no id there: reach them by their text or by keys. A step with a target waits for it
+first. A wait or a target gives up after `timeout:` seconds, in its map (`{id: ok, timeout: 2}`);
+the default is 10. The run's `--timeout` still bounds the whole document.
+
+Every event goes where a real terminal's does: into the FTXUI UI first (the focus, menus, fields,
+buttons, a group's `on_click:`), and what the UI leaves to the document's `on_key:` and
+`on_pointer:`, as `ari run` forwards it (`FtxuiBackend::deliver`, the same `route` its loop
+calls). The steps run after each frame's drain and layout, so a step sees the screen as last laid
+out, and what it did shows in the next frame. A wait that is met lets the next step go in the
+same frame. `Ctrl+C` in a script is a key, not an interrupt. The case runs in its turn among the
+document's tests, which share one state tree, so a later test sees what an earlier one typed.
+Under `--mounted`, waits read the application's scope and `run:` runs in it.
+
+A step that does not happen fails its test. The report gives the step (its number, and the step
+as written; a `run:` step by its kind alone), why, and the screen as it was last laid out:
+
+```
+FAIL tests/counter.ari (1 test, 0.58 s)
+     test 'never' failed at step 2, wait: {text: "count: 5", timeout: 0.5}: not on the screen after 0.5 s
+     the screen:
+     | count: 1
+     | [ Add ]
+     | Name: []
+```
+
+The other reasons are `still false`, `still on the screen`, `no widget with that id on the screen`
+and, for a `run:` step, the program's exception. A document that times out during such a test
+names the step it was at and shows the screen too. Under `--tap` each of those lines is a `# `
+line. A step that does not parse (a misspelt key, a map of two steps) is a load warning, which
+fails the document: `ari: tests: 'typo' step 1: 'Entr' is not a key (Tab, Return, Escape,
+Shift+F10, Ctrl+S, a, ...) — ignored`. `arigl test` plays no scripted input yet: a test written as
+steps fails there with `this host takes no scripted input`.
+
+**`ari snapshot --input FILE`** plays the same steps (a YAML list, in FILE or, for `-`, on stdin)
+after the document's first frames and any `--click`, and prints the frame after the last step,
+once what the steps started has come back (as after a `--click`). A step that fails prints the
+frame it failed on, then `ari snapshot: --input FILE: step N, ...: why` on stderr, and exits 1.
+A script that cannot be read or does not parse exits 2 before any frame. `--input` is for
+`snapshot` only: `ari test` takes its input from the `tests:` block.
+
 **Document coverage: `--coverage DIR` and `ari coverage report`.** Any host's `--coverage DIR`
 (`ari test`, `arigl test`, `snapshot`, `run` ...), or `CVC_ARI_COVERAGE=DIR` in its environment for
 a host started some other way, measures which parts of the documents a run used. The variable is
@@ -12599,7 +12686,10 @@ output where they are installed (CI's coverage lane).
 
 Each document test is a context of its own (ACV-8). While `ari test` (or `arigl test`) runs a
 `tests:` case, from the frame its program starts in to the one it ends in, every lane's DSL hits
-and the runtime layer's counts are credited to that test as well as to the totals. The shard keeps
+and the runtime layer's counts are credited to that test as well as to the totals. A scripted case
+(above) is credited the same way from its first step to its last: what its keys and clicks set
+off, its waits and its `run:` steps. Each `run:` step is a document program of its own in the
+report (`tests.<case>[i].run`); a `wait:` expression is a predicate, never a program. The shard keeps
 each test's part in its `tests` list (the document's file, the test's name and the same layers),
 and a shard with no tests has no such list. The report then gives each file one lcov record under
 `--test-name` for what ran outside every test, with every line, branch and function (at 0 what
@@ -12618,9 +12708,11 @@ summary, and the lcov goes to Codecov under flag `ariadne-dsl`, apart from the C
 that is empty the lane only reports. The script holds no libcvc path: another repository with
 documents runs it with its own `code_base.txt` and a released `ari`.
 
-Interactive behaviour, keys and both terminal backends are tested by driving `ari run` in tmux,
-as `src/ari/tests/run_in_tmux_test.sh` (transfix/libcvc#883) does. Scripted input for `snapshot` and `test`, and file
-descriptors as state channels, are on the agenda (transfix/libcvc#894).
+What only a real terminal shows is still tested by driving `ari run` in tmux, as
+`src/ari/tests/run_in_tmux_test.sh` (transfix/libcvc#883) does: the escape sequences a terminal
+sends for its keys and mouse, the tvision desktop (whose menus, dialogs and windows are its own),
+and a screen's live size. File descriptors as state channels are on the agenda
+(transfix/libcvc#894).
 
 ---
 

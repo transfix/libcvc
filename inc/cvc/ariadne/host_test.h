@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cvc/ariadne/input_script.h> // a tests: case's scripted input
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -41,7 +42,18 @@ struct TestHost {
   // One step of the wait, after --frames N, for the document's requests and pictures
   // (AppRuntime::settle). Empty: `frame`.
   std::function<void()> settle_step;
+  // Scripted input (docs/ARIADNE.md §13, input_script.h), for a tests: case written as a list of
+  // steps: how an event reaches the document as the host's own loop delivers it, where a widget
+  // or a text is in the frame drawn last, and that frame as text for a failed step's report.
+  // Without `deliver` this host takes no input, and such a case fails.
+  std::function<void(const TermEvent &)> deliver;
+  std::function<bool(const InputTarget &, int &x, int &y)> locate;
+  std::function<std::string()> screen;
 };
+
+// A failed step's report: `why`, then the frame drawn last, a row a line after "| " (rows a
+// frame leaves blank at its end are left out).
+std::string input_failure(const std::string &why, const std::string &frame);
 
 // One document under test. Make it before the app, so --timeout counts from before the host
 // builds its runtime and loads the document.

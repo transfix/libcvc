@@ -453,11 +453,16 @@ if(CVC_BUILD_TESTS AND NOT EMSCRIPTEN AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wheel_scroll.ari" ${_backend})
       set_tests_properties(ari_run_wheel_scroll_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
       # A right-click menu (§5.30, tests/context_menu.ari) opened by the key a terminal sends for
-      # Shift+F10, worked with Down, Enter and Esc; an item runs with the menu's event.
-      add_test(NAME ari_run_context_menu_${_backend}
-        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/context_menu_test.sh" $<TARGET_FILE:ari>
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/context_menu.ari" ${_backend})
-      set_tests_properties(ari_run_context_menu_${_backend} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+      # Shift+F10, worked with Down, Enter and Esc; an item runs with the menu's event. tvision
+      # only: tvision draws the menu itself, while FTXUI's is the document's own tests: (ari
+      # test, ari_context_menu above), with no terminal.
+      if(_backend STREQUAL "tvision")
+        add_test(NAME ari_run_context_menu_${_backend}
+          COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/context_menu_test.sh" $<TARGET_FILE:ari>
+                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/context_menu.ari" ${_backend})
+        set_tests_properties(ari_run_context_menu_${_backend} PROPERTIES SKIP_RETURN_CODE 77
+                             TIMEOUT 60)
+      endif()
       # The Ariadne shell (cvc://components/shell.ari, ARIADNE.md §6.8) on the SH1 catalog with
       # two applications opened at start: their menus join the shell's bar and their windows draw.
       add_test(NAME ari_run_shell_${_backend}

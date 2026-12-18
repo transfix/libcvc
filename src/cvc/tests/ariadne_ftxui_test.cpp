@@ -5583,3 +5583,56 @@ TEST(AriadneFtxuiHosted, RowsAndNodesTakeTheWindowsKeys) {
   EXPECT_EQ(val(t.app, "tree.browser.expanded"), "meshes")
       << "the focus went on to the tree's first node, and Right opened it";
 }
+
+// §13 scripted input's lookups. With widget ids on (Runtime::set_widget_ids), a widget's id: names
+// where it was last laid out: a button's own cells, a group's box, a window's title bar; with them
+// off nothing is tracked. Text is found where the screen shows it, as the frame's plain text has
+// it (shown_text).
+TEST(AriadneFtxui, ScriptedInputFindsWidgetsAndText) {
+  REQUIRE_FTXUI();
+  Widget go = button("Go", "go");
+  go.id = "go_btn";
+  Widget card = group({text("in the card")});
+  card.id = "card";
+  Widget win = window("Tools", {go, card});
+  win.id = "tools";
+  Term t(group({text("above"), win}));
+  int x = 0, y = 0;
+  EXPECT_FALSE(t.be.find_widget("go_btn", x, y)) << "ids are not tracked until asked for";
+  t.rt.set_widget_ids(true);
+  t.draw();
+  EXPECT_EQ(t.be.shown_text(), t.screen);
+
+  int gx = 0, gy = 0;
+  ASSERT_TRUE(find_cell(t.screen, "[ Go ]", gx, gy)) << t.screen;
+  ASSERT_TRUE(t.be.find_widget("go_btn", x, y)) << t.screen;
+  EXPECT_EQ(y, gy) << t.screen; // on the button's row, in its box (wider than its label)
+  EXPECT_GE(x, gx);
+  ASSERT_TRUE(find_cell(t.screen, "in the card", gx, gy));
+  ASSERT_TRUE(t.be.find_widget("card", x, y)) << t.screen;
+  EXPECT_EQ(y, gy) << t.screen;
+  ASSERT_TRUE(find_cell(t.screen, "Tools", gx, gy));
+  ASSERT_TRUE(t.be.find_widget("tools", x, y)) << t.screen;
+  EXPECT_EQ(y, gy) << "a window is reached by its title bar\n" << t.screen;
+  EXPECT_FALSE(t.be.find_widget("nope", x, y));
+
+  ASSERT_TRUE(t.be.find_text("in the card", x, y));
+  int cx = 0, cy = 0;
+  ASSERT_TRUE(find_cell(t.screen, "in the card", cx, cy));
+  EXPECT_EQ(x, cx);
+  EXPECT_EQ(y, cy);
+  EXPECT_FALSE(t.be.find_text("not shown anywhere", x, y));
+
+  // The button's place, clicked, presses it, as a click there from a terminal would.
+  int fired = 0;
+  t.rt.on("go", [&] { ++fired; });
+  ASSERT_TRUE(t.be.find_widget("go_btn", x, y));
+  t.mouse(TermEvent::Mouse::Press, x, y);
+  t.mouse(TermEvent::Mouse::Release, x, y);
+  t.rt.drain();
+  EXPECT_EQ(fired, 1) << t.screen;
+
+  t.rt.set_widget_ids(false);
+  t.draw();
+  EXPECT_FALSE(t.be.find_widget("go_btn", x, y)) << "off again: the last frame tracked none";
+}

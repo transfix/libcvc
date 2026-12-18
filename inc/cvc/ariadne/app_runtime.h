@@ -284,6 +284,9 @@ public:
   // The last load()ed document's tests: block, name -> program in document order (`ari test`
   // runs each with runtime().run_program).
   const std::vector<std::pair<std::string, std::string>> &tests() const;
+  // Its tests: cases written as a list of input steps (docs/ARIADNE.md §13), by name. Each has an
+  // empty program in tests(): `ari test` plays the script in its place.
+  const std::map<std::string, InputScript> &test_inputs() const;
 
   // Mount a programmatically-built widget tree instead of a file. Applied next frame. Host thread,
   // outside a pump (Runtime::set_root).
@@ -590,6 +593,7 @@ private:
   bool validateArgs_ = true;
   bool hasArgsBlock_ = false;
   std::vector<std::pair<std::string, std::string>> tests_; // the document's tests: block
+  std::map<std::string, InputScript> test_inputs_;         // ... its scripted cases (§13)
   std::vector<LoadHook> loadHooks_;                        // add_load_hook, in order
   std::vector<std::function<void()>> frameHooks_;          // add_frame_hook, in order
   std::vector<MountHook> mountHooks_;                      // add_mount_hook, in order

@@ -3884,6 +3884,7 @@ struct Runtime::Impl {
     // 4.12 the network origins it holds beyond its principal's (SH11's net_origins).
     std::vector<std::string> net_origins;
     std::vector<std::pair<std::string, std::string>> tests; // its tests: (ari test --mounted)
+    std::map<std::string, InputScript> test_inputs;         // ... their scripted input (§13)
     std::vector<std::string> warnings;                      // what its last parse warned
     // 4.5 asking the user: what its slot puts to the user (picked by the entry, as it opened) and
     // what of it the user had allowed then; what it asks for that has no answer yet, and the
@@ -4504,6 +4505,10 @@ struct Runtime::Impl {
   bool item_color(const Widget &w, float out[3]);
   // §5.26 the next emit_node draws a cell of a grid: a group's fill covers the cell.
   bool next_is_cell = false;
+  // §13 scripted input (Runtime::set_widget_ids): each widget with an id: is bracketed for the
+  // backend (begin_widget_id, then end_widget_id once its subtree is drawn).
+  bool widget_ids = false;
+  void open_widget_id(const Widget &w);
   // §3/§4: a repeat count to a non-negative, capped int: a number, a state key holding one
   // (resolved in `scope` when given, else the current one), or a read-lane expression. Fail-safe 0.
   int eval_count(const std::string &expr, const std::string *scope = nullptr);
@@ -4771,6 +4776,13 @@ void Runtime::Impl::push_then(std::function<void()> then) {
   f.op = WalkFrame::Op::Then;
   f.then = std::move(then);
   walk_.push_back(std::move(f));
+}
+
+// §13 the backend learns which widget the items drawn next are: its end goes on the walk first,
+// so it runs once everything the widget pushes after it (its children, its own end) has run.
+CVC_ARI_NOINLINE void Runtime::Impl::open_widget_id(const Widget &w) {
+  backend->begin_widget_id(w.id.c_str());
+  push_then([this] { backend->end_widget_id(); });
 }
 
 // Start the work `start` pushes and step walk_ until it is back where it was. Called again from
@@ -5876,6 +5888,8 @@ void Runtime::Impl::emit_node(const Widget &w) {
     return;                     // tooltip and pointer handlers would land on the item before it
   if (cov_) [[unlikely]]
     cov_emitted(w);
+  if (widget_ids && !w.id.empty()) [[unlikely]]
+    open_widget_id(w);
   Backend &b = *backend;
   const bool cell = std::exchange(next_is_cell, false); // a grid's cell (§5.26)
   // §4 read-lane: wrap the widget (and its subtree, emitted within the cases) in the
@@ -9922,6 +9936,7 @@ void Runtime::Impl::open_mount(MountSlot &slot, const Widget &w) {
   if (slot.opened == 0) // ARIADNE_SHELL.md 4.14 its place in the order (kept when parsed again)
     slot.opened = ++mounts_opened_;
   slot.tests = std::move(r.tests);
+  slot.test_inputs = std::move(r.test_inputs);
   slot.account = std::make_shared<cvc::state_exec::frame_account>();
   apply_mount_budget(slot);
   publish_mount_status(slot);
@@ -11596,6 +11611,7 @@ bool Runtime::Impl::reconcile_mounts_once() {
           warn_once("ari: mount '" + s.as + "' keeps the origins it had: " + why);
       }
       s.tests = std::move(r.tests);
+      s.test_inputs = std::move(r.test_inputs);
       publish_mount_status(s);
       publish_command_line(x.sub, *s.wrapper);
       note_mount_base(x.sub, s.wrapper->base_dir);
@@ -17981,6 +17997,22 @@ int Runtime::eval_count(const std::string &expr) {
   return m_->eval_count(expr); // outside a walk: the document's own scope
 }
 
+bool Runtime::eval_predicate(const std::string &expr, const std::string &mount) {
+  if (mount.empty())
+    return m_->predicate(expr, false); // outside a walk: the document's own scope
+  for (const auto &[sub, slot] : m_->mount_slots_) {
+    if (slot.as != mount || !slot.wrapper)
+      continue;
+    const Impl::PushedScope in = m_->push_scope(sub, slot.wrapper->functions.get());
+    const bool v = m_->predicate(expr, false);
+    m_->pop_scope(in);
+    return v;
+  }
+  return false;
+}
+
+void Runtime::set_widget_ids(bool on) { m_->widget_ids = on; }
+
 void Runtime::set_reactive_frame_budget(double seconds) {
   m_->reactive_budget = seconds > 0.0 ? seconds : 0.0;
 }
@@ -18401,6 +18433,7 @@ std::vector<Runtime::MountState> Runtime::mounts() const {
       m.grants.assign(g.held.begin(), g.held.end());
       m.net_origins = slot.net_origins;
       m.tests = slot.tests;
+      m.test_inputs = slot.test_inputs;
     }
     m.warnings = slot.warnings;
     if (slot.account) {
