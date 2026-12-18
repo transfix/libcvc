@@ -27,7 +27,9 @@
 //   - SH17d-5 once moved, its rasters (its resident's and a new program's) are painted there and
 //     shown here at the tokens they have in process;
 //   - SH17d-7c a stream it holds here refuses a move, naming it; once moved, a stream it opens at
-//     its call keeps nothing in state.
+//     its call keeps nothing in state;
+//   - SH17d once moved, what it binds is decoded there and what it bound before stays here, and a
+//     move starts the binary an open starts (ari-sandbox-media in a shell that plays media).
 
 #include "temp_path.h"
 
@@ -39,10 +41,14 @@
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/data.h>
+#include <cvc/ariadne/media_player.h>
 #include <cvc/ariadne/net_host.h>
 #include <cvc/ariadne/principal.h>
 #include <cvc/ariadne/sandbox_move.h>
+#include <cvc/ariadne/sandbox_players.h>
 #include <cvc/ariadne/sandbox_process.h>
+#include <cvc/ariadne/sandbox_readers.h>
 #include <cvc/ariadne/sandbox_replica.h>
 #include <cvc/ariadne/stream/raster.h>
 #include <cvc/ariadne/stream/stream_channel.h>
@@ -663,7 +669,8 @@ TEST_F(Move, NoAnswerIn5sRollsItBack) {
 // SH17 turned on while it runs here: it moves, its on_tick: resident with it (the same pid, so
 // not started again) and its init: not run again; then the shell's (kill pid) for that pid stops
 // it there, where it is restarted with a pid of its process's own. Its badge, empty here, stays
-// empty there where the OS confines that process (4.7, SH17e) and says "not isolated" elsewhere.
+// empty there where the OS confines that process (4.7, SH17e; the fixture starts ari-sandbox-test,
+// confined as ari-sandbox is) and says "not isolated" elsewhere.
 TEST_F(Move, TurningTheSettingOnMovesARunningApplication) {
   Shell s(dir);
   s.load();
@@ -900,6 +907,82 @@ TEST_F(Move, ALookItAsksForOnceMovedIsFetchedAsItsOwnPrincipal) {
     EXPECT_EQ(val(s.app, at + "fetched_as.principal"), who.principal);
     EXPECT_EQ(val(s.app, at + "fetched_as.net_origins"), site.str());
     EXPECT_EQ(val(s.app, at + "fetched_as.credential_store"), "") << "the shell's store";
+  }
+}
+
+// SH17d a moved application's decodes follow it: once moved, its slot has the routes an application
+// that opened in a process of its own has (route_decodes), given its new process, so what it binds
+// from then on is decoded there. A request takes its process when it is bound, so what it bound
+// before the move stays decoded here, a reload too.
+TEST_F(Move, WhatItBindsOnceMovedIsDecodedThereAndWhatItBoundBeforeStaysHere) {
+  Shell s(dir, {"data-load"});
+  s.load();
+  write_doc(s.dir, "apps/before.json", "{\"a\": 1}");
+  write_doc(s.dir, "apps/after.json", "{\"a\": 2}");
+  ASSERT_TRUE(s.open()) << s.status();
+  const std::shared_ptr<ca::DataStore> store = ca::DataStore::of(s.app);
+  const auto error = [&](const std::string &name) {
+    return val(s.app, s.sub + ".data." + name + ".error");
+  };
+  EXPECT_FALSE(s.rt().sandbox_decodes(s.sub)) << "in this process it has no route";
+  EXPECT_EQ(s.run("(data-load \"before\" \"before.json\")"), "");
+  ASSERT_TRUE(store->wait(s.sub + ".data.before", 30)) << error("before");
+  s.pick_move();
+  ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+      << posted(s.app, "was not moved");
+  const std::shared_ptr<ca::SandboxDecodeRoute> decodes = s.rt().sandbox_decodes(s.sub);
+  ASSERT_TRUE(decodes);
+  EXPECT_TRUE(decodes->buffers()) << "given its new process, it has buffers on offer there";
+  ASSERT_TRUE(s.rt().sandbox_players(s.sub));
+  EXPECT_TRUE(ca::media::player_route(s.app, s.sub + ".main")) << "its widgets' players too";
+  EXPECT_EQ(s.run("(data-load \"after\" \"after.json\")"), "");
+  ASSERT_TRUE(store->wait(s.sub + ".data.after", 30)) << error("after");
+  EXPECT_EQ(decodes->stats().asked, 1u) << "what it bound once moved, decoded there";
+  EXPECT_EQ(decodes->stats().decoded, 1u);
+  store->reload(s.sub + ".data.before");
+  ASSERT_TRUE(store->wait(s.sub + ".data.before", 30)) << error("before");
+  EXPECT_EQ(decodes->stats().asked, 1u) << "what it bound before, decoded here";
+}
+
+// SH17d (SH17-Q17) a move starts the process an open starts: in a shell that plays media, that is
+// ari-sandbox-media where it is built beside ari-sandbox, whose Hello names players, so a moved
+// application's players decode in its process too. The move starts the shell's first process.
+TEST_F(Move, AMoveStartsTheSandboxAnOpenStarts) {
+  if (ca::sandbox_binary("ari-sandbox-media").empty())
+    GTEST_SKIP() << "ari-sandbox-media is not built beside libcvc";
+  for (const bool moved : {true, false}) {
+    SCOPED_TRACE(moved ? "moved" : "opened in its own process");
+    Shell s(dir / (moved ? "moved" : "opened"));
+    ca::media::register_player_factory(s.app, [](const ca::media::PlayerSource &) {
+      return std::unique_ptr<ca::media::Player>();
+    });
+    s.rt().set_sandbox_options(ca::SandboxOptions{}); // the binary the shell picks
+    cvc::state::instance(s.app)("ui.shell.settings.processes.own").value(moved ? "0" : "1");
+    s.load();
+    ASSERT_TRUE(s.open()) << s.status();
+    if (moved) {
+      EXPECT_FALSE(s.process());
+      s.pick_move();
+      ASSERT_TRUE(s.pump_until([&] { return s.process() != nullptr; }, 30000))
+          << posted(s.app, "was not moved");
+    }
+    ASSERT_TRUE(s.process());
+    ASSERT_TRUE(s.process()->wait(ca::SandboxState::running, 30.0)) << s.process()->reason();
+    const std::vector<std::string> caps = s.process()->hello().capabilities;
+    EXPECT_NE(std::find(caps.begin(), caps.end(), ca::kSandboxPlayersCapability), caps.end())
+        << ::testing::PrintToString(caps);
+    // 4.7 (SH17e-1): ari-sandbox-media goes without the win32k lockdown on Windows (its FFmpeg
+    // imports user32, until cvcpkg's ffmpeg-lgpl cvc.4), so it is not confined there and its
+    // application keeps "not isolated"; elsewhere it is confined as ari-sandbox is.
+#if defined(_WIN32)
+    const bool confined = false;
+#else
+    const bool confined = ca::sandbox_processes_confined();
+#endif
+    EXPECT_EQ(s.process()->confined(), confined);
+    const std::string badge = confined ? "" : "not isolated";
+    EXPECT_TRUE(s.pump_until([&] { return val(s.app, "ui.shell.apps.boxed.badge") == badge; }))
+        << val(s.app, "ui.shell.apps.boxed.badge");
   }
 }
 

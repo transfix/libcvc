@@ -225,21 +225,26 @@ physics and its entities, the way `sim_world_trace.h` records a nav world. It is
 
 - **Header.** `world_trace_header(runtime, options)` describes the world after the runtime's
   first drain, which anchors it on the clock at tick 0, and before its first step. Its world
-  section names the document and the prefix:
+  section names the document and the prefix and, for a world with vehicles, the frame its
+  navigators plan in (`WorldVehicles::set_nav_scale`), which a replay sets before its first step
+  (a trace without it replays at the world's own, 0.05):
 
   ```text
-  {"kind":"cvc.ariadne.world/v1","document":"scrub.ari","sha256":"<hex>","prefix":"ari"}
+  {"kind":"cvc.ariadne.world/v1","document":"scrub.ari","sha256":"<hex>","prefix":"ari",
+   "nav_scale":0.05}
   ```
 
   Its agents are the entities the document made, with `[x, y, yaw]` starts and `[x, y]` goals in
   world metres. It refuses a world that has stepped, one that isn't anchored yet, and one stepped
   on a worker's thread, whose tick lags the clock the recorder stamps by.
 - **Verbs.** `trace_spawn`, `trace_despawn`, `trace_set_intent`, `trace_clear_intent`,
-  `trace_set_goal`, `trace_set_policy`, `trace_set_pose`, `trace_command` and
-  `trace_set_wander` apply a `WorldVehicles` verb and, when it took, record it at the clock's
-  tick: `world.spawn` (with the whole `entity_spec` and the id it got), `world.despawn`,
+  `trace_set_goal`, `trace_set_policy`, `trace_set_pose`, `trace_command`, `trace_set_wander`
+  and `trace_set_nav_scale` apply a `WorldVehicles` verb and, when it took, record it at the
+  clock's tick: `world.spawn` (with the whole `entity_spec` and the id it got), `world.despawn`,
   `entity.intent`, `entity.clear_intent`, `entity.goal`, `entity.policy`, `entity.pose`,
-  `entity.command` and `world.wander`. `apply_world_trace_event` applies one to a world.
+  `entity.command`, `world.wander` and `world.nav_scale` (only when it changes the scale; it
+  makes the navigators again and sends every vehicle back to its start, so a seek back across
+  it loads the document again). `apply_world_trace_event` applies one to a world.
 - **What the recorder watches.** Nothing: the world's keys are its outputs, so a world trace's
   recorder is made with empty `watch` and `ignore` lists, and the trace holds the verbs alone.
 - **State hash.** `world_state_hash(world)` is sha256 over the physics world's tick and

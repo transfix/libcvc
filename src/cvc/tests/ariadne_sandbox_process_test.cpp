@@ -683,6 +683,16 @@ TEST(AriSandbox, AShellNotMeasuredDropsTheShardsItsProcessSends) {
     ASSERT_TRUE(p->send(msg("test.coverage")));
     EXPECT_TRUE(p->ping(10.0)) << p->reason();
     EXPECT_GE(shards_in(on), 1u) << "a measured shell writes it";
+    // ACV-8: with the part of its counts each test made, as its process sent them.
+    bool kept = false;
+    for (const se::coverage_file &f : se::read_shards(on.string()))
+      if (f.host == "ari-sandbox-test") {
+        const auto t = f.tests.find({"sh17e.ari", "sandboxed"});
+        const auto l = t == f.tests.end() ? se::coverage_layers{} : t->second;
+        kept = l.count("runtime") == 1 && l.at("runtime").size() == 1 &&
+               l.at("runtime")[0].counts == std::map<std::string, std::uint64_t>{{"realized", 1}};
+      }
+    EXPECT_TRUE(kept) << "the shard's tests are written";
   }
   ca::set_coverage_env(std::string());
   ca::SandboxLauncher launcher(test_options());

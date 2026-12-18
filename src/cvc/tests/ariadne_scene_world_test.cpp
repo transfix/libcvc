@@ -15803,6 +15803,122 @@ TEST(AriadneWorldVehicles, AnEntityKeepsALegOfNavStatsOnItsNavigator) {
   EXPECT_TRUE(v->save_state());
 }
 
+// A world trace keeps the navigators' nav scale (set_nav_scale), so a run at another frame than
+// the default 0.05 replays at it: the header holds the scale the world starts at and a change on
+// the way is a world.nav_scale event. A run at 1/300 that changes to 0.01 replays tick for tick,
+// and seeks back across the change; the same trace with the scale taken out (as traces before it
+// were) replays at 0.05 and diverges.
+TEST(AriadneWorldTrace, ARunAtAnotherNavScaleReplaysAtIt) {
+  REQUIRE_YAML();
+  if (!jolt())
+    GTEST_SKIP() << "no Jolt in this build";
+  std::string doc = std::string("requires: [scene.physics]\n") + kGymVehicles + kGymSquare;
+  doc.insert(doc.find("scene:\n") + 7, "  clock: { paused: true }\n");
+  const fs::path path = write_doc("world_trace_nav_scale", doc);
+  cvc::input_trace_recorder::options quiet;
+  quiet.watch.clear();
+  quiet.ignore.clear();
+
+  cvc::input_trace trace;
+  std::uint64_t changed_at = 0;
+  {
+    cvc::app app;
+    AppRuntime art(app, "");
+    art.load(path.string());
+    art.drain();
+    ASSERT_NE(art.scene_world(), nullptr);
+    WorldVehicles *v = art.scene_world()->vehicles();
+    ASSERT_NE(v, nullptr);
+    const auto tick = [&](int n) {
+      for (int i = 0; i < n; ++i) {
+        art.step_world(cvc::kSimTickQuanta);
+        art.drain();
+      }
+    };
+    v->set_nav_scale(1.0 / 300.0); // before recording: the header's
+    cvc::input_trace_recorder rec(app, app.world_clock(), quiet);
+    const cvc::input_trace_header h = world_trace_header(art);
+    EXPECT_NE(h.world.find("\"nav_scale\":"), std::string::npos) << h.world;
+    rec.start(h);
+    const auto check = [&] { rec.check(world_state_hash(*art.scene_world())); };
+    trace_set_wander(*v, &rec, false);
+    entity_spec s;
+    s.archetype = "humvee";
+    s.plant = "kinematic";
+    s.controller = "nav@1";
+    s.placed = true;
+    s.x = 0.0;
+    s.y = -50.0;
+    s.yaw = 1.5707963267948966;
+    std::string why;
+    const std::uint64_t id = trace_spawn(*v, &rec, s, &why);
+    ASSERT_NE(id, 0u) << why;
+    tick(3);
+    EXPECT_TRUE(trace_set_goal(*v, &rec, id, 0.0, 45.0));
+    for (int i = 0; i < 8; ++i) {
+      tick(5);
+      check();
+    }
+    trace_set_nav_scale(*v, &rec, 1.0 / 300.0); // no change: nothing recorded
+    EXPECT_THROW(trace_set_nav_scale(*v, &rec, 0.0), std::invalid_argument);
+    changed_at = app.world_clock().tick();
+    trace_set_nav_scale(*v, &rec, 0.01); // the navigators again, the vehicle back at its start
+    EXPECT_DOUBLE_EQ(v->nav_scale(), 0.01);
+    tick(3);
+    EXPECT_TRUE(trace_set_goal(*v, &rec, id, 0.0, 45.0));
+    for (int i = 0; i < 8; ++i) {
+      tick(5);
+      check();
+    }
+    rec.finish(world_state_hash(*art.scene_world()));
+    trace = rec.trace();
+  }
+  std::size_t scales = 0;
+  for (const cvc::input_trace_record &r : trace.records)
+    if (r.type == cvc::input_trace_record::kind::event && r.name == "world.nav_scale") {
+      ++scales;
+      EXPECT_EQ(r.tick, changed_at);
+    }
+  EXPECT_EQ(scales, 1u) << "the change, and not the call that changed nothing or was refused";
+
+  {
+    cvc::app app;
+    const world_replay_result r = replay_world_trace(app, cvc::input_trace::parse(trace.str()));
+    EXPECT_TRUE(r.matched) << describe(r);
+    EXPECT_GE(r.compared, 16u) << describe(r);
+  }
+  {
+    cvc::app app;
+    world_replay rp(app, trace, {}, 10 * cvc::kSimTickQuanta);
+    EXPECT_DOUBLE_EQ(rp.world().vehicles()->nav_scale(), 1.0 / 300.0) << "the header's";
+    rp.run();
+    EXPECT_DOUBLE_EQ(rp.world().vehicles()->nav_scale(), 0.01) << "the event's";
+    rp.seek(changed_at - 2 * cvc::kSimTickQuanta);
+    EXPECT_DOUBLE_EQ(rp.world().vehicles()->nav_scale(), 1.0 / 300.0) << "back across it";
+    rp.run();
+    const world_replay_result r = rp.result();
+    EXPECT_TRUE(r.matched) << describe(r);
+    EXPECT_EQ(r.hash, trace.end.hash);
+  }
+
+  // Without the scale, as a trace from before it was recorded: the replay runs at 0.05.
+  {
+    cvc::input_trace bare = trace;
+    const std::size_t at = bare.header.world.find(",\"nav_scale\":");
+    ASSERT_NE(at, std::string::npos) << bare.header.world;
+    bare.header.world.erase(at, bare.header.world.find_first_of(",}", at + 1) - at);
+    bare.records.erase(std::remove_if(bare.records.begin(), bare.records.end(),
+                                      [](const cvc::input_trace_record &r) {
+                                        return r.name == "world.nav_scale";
+                                      }),
+                       bare.records.end());
+    cvc::app app;
+    const world_replay_result r = replay_world_trace(app, bare);
+    EXPECT_FALSE(r.matched);
+    EXPECT_TRUE(r.diverged) << describe(r);
+  }
+}
+
 // The navigators plan in the world's nav scale (set_nav_scale; nav's normalized units per metre,
 // 0.05 by default): the frame a nav@1 policy sees the world in, which must be the one it was
 // trained in (GRL-SNAM's policy at 1/300; pycvc_gl.cars --nav-scale). A new scale makes the

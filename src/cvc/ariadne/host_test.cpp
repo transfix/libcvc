@@ -3,7 +3,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cvc/ariadne/app_runtime.h>
-#include <cvc/ariadne/grants.h> // --mounted: the tokens a document alone holds
+#include <cvc/ariadne/doc_coverage.h> // ACV-8: each test's coverage on its own
+#include <cvc/ariadne/grants.h>       // --mounted: the tokens a document alone holds
 #include <cvc/ariadne/host_cli.h>
 #include <cvc/ariadne/host_test.h>
 #include <cvc/state/state.h> // the run's action time backstop; --mounted's document
@@ -96,6 +97,19 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
 
   // Mounted, its tests are the mount's, once it has opened.
   std::vector<std::pair<std::string, std::string>> tests = mounted ? decltype(tests){} : rt.tests();
+  // ACV-8: with coverage on, what runs while a test runs (its program, the frames it spans) is
+  // credited to that test too, by the document's file and the test's name: lcov's TN.
+  coverage_tables *const cov = exec_coverage(rt.app());
+  std::string cov_file;
+  if (cov) {
+    std::error_code ec;
+    const std::filesystem::path c = std::filesystem::weakly_canonical(path_, ec);
+    cov_file = doc_coverage::normal_file(ec || c.empty() ? path_ : c.string());
+  }
+  const auto in_test = [&](const std::string *name) {
+    if (cov)
+      cov->dsl.set_context(name ? cov->dsl.add_context(cov_file, *name) : 0);
+  };
   bool opened = !mounted;
   std::size_t next = 0; // the next tests: case to start
   bool running = false; // one is running
@@ -146,6 +160,7 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
       }
     }
     if (ended) {
+      in_test(nullptr);
       if (!how.empty())
         fail("test '" + tests[next - 1].first + "' " + how);
       ++out_.tests;
@@ -157,6 +172,7 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
         how = h;
         ended = true;
       };
+      in_test(&tests[next].first);
       if (mounted)
         rt.runtime().run_program_in_mount("doc", tests[next++].second, done);
       else
@@ -166,6 +182,7 @@ TestOutcome DocumentTest::run(AppRuntime &rt, const TestHost &host) {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
+  in_test(nullptr); // a test cut short (a timeout, a warning) ends here
   // As snapshot: what the document asked for comes back first, and its pictures.
   if (by_frames && (o_.net.enabled || rt.runtime().media_stale())) {
     rt.settle(host.settle_step ? host.settle_step : host.frame,

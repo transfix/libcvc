@@ -22,7 +22,9 @@ paused clock; drawn, on its clock (Paused, Speed; Step runs one tick).
 
 An arm is ``default`` (libcvc's built-in policy: constant coefficients, alpha 1, beta 3, gamma 4) or
 ``NAME=PATH.cvcnav`` (a policy coef_trainer saved, a checkpoint, or GRL-SNAM's exported one).
-``--scale`` is the frame the policies were trained in (normalized units per metre).
+``--scale`` is the frame the policies were trained in (normalized units per metre; GRL-SNAM's at
+1/300): the world's navigators plan in it (``WorldEntities.set_nav_scale``), and the log's header
+keeps it.
 
 **replay** plays a run log back: it turns on the recorded world from the log's world keys, draws
 each arm's ghost and track where it was at the play head, and writes the Stats and Ledger windows as
@@ -123,16 +125,18 @@ def parse_arms(text: str | None, extra=()) -> list[dict]:
     return out
 
 
-def make_fleet(host, plant, arms, starts, goals, *, seed=0, prefix=None):
+def make_fleet(host, plant, arms, starts, goals, *, seed=0, prefix=None, scale=None):
     """One :class:`pycvc_gl.cars.HostCars` per arm in the host's document's world: ``len(starts)``
     cars on ``plant`` (``nav_plant.vehicle``'s names over the document's archetypes) from
     ``starts`` to ``goals`` ((n, 2) world metres), each driven by its arm's policy. Arm j's are in
     collision group j + 1 (the arms drive through one another, each on a navigator of its own) and
     drawn in its colour. With ``prefix`` the world's navigators read the settings under
-    ``<prefix>.nav``, as the template's cars do."""
+    ``<prefix>.nav``, as the template's cars do. ``scale`` is the frame every arm's navigator
+    plans in (one for the world: :class:`pycvc_gl.cars.HostCars`'s ``scale``); None keeps the
+    world's."""
     return [C.HostCars(host, len(starts), plant, seed=seed, navigator=True, starts=starts,
                        goals=goals, nav_weights=a["uri"], sha256=a["sha256"],
-                       collision_group=j + 1, prefix=prefix, color=slot_rgb(j))
+                       collision_group=j + 1, prefix=prefix, color=slot_rgb(j), scale=scale)
             for j, a in enumerate(arms)]  # fmt: skip
 
 
@@ -404,8 +408,8 @@ def run_arms(argv) -> int:
     p.add_argument("--cars", type=int, default=1, help="agents per arm (default 1)")
     p.add_argument("--seed", type=int, default=0, help="the starts and goals")
     p.add_argument("--scale", type=float, default=C.SCALE,
-                   help="the policies' frame, normalized units per metre: the world's navigators "
-                        "plan in 0.05, the only one taken")  # fmt: skip
+                   help="the policies' frame, normalized units per metre (default 0.05, "
+                        "GRL-SNAM's 0.00333): the world's navigators plan in it")  # fmt: skip
     p.add_argument("--retarget-at", type=float, action="append", default=[],
                    help="retarget every arm at this time (s; to arms.goal, else a drawn point)")
     C.add_args(p)
@@ -417,9 +421,8 @@ def run_arms(argv) -> int:
         arms = parse_arms(args.arms, args.arm)
     except ValueError as e:
         return _refuse("arms", e)
-    if abs(args.scale - C.SCALE) > 1e-12:
-        return _refuse("arms", f"--scale {args.scale:g}: the world's navigators plan in "
-                               f"{C.SCALE:g}")  # fmt: skip
+    if not (np.isfinite(args.scale) and args.scale > 0.0):
+        return _refuse("arms", f"--scale {args.scale:g}: a scale is finite and > 0")
     if not hasattr(getattr(pycvc, "WorldEntities", None), "begin_arms"):
         return _refuse("arms", "this pycvc has no WorldEntities.begin_arms (libcvc after 4.0.16)")
     host = _host(args, ARMS_DOC, "nav_lab")
@@ -436,7 +439,8 @@ def run_arms(argv) -> int:
         world = open_world(host, kind, overrides)
         keys.update(world_identity(host))  # a generated world by its id, once it is up
         starts, goals = starts_and_goals(world, max(1, args.cars), args.seed)
-        fleet = make_fleet(host, plant, arms, starts, goals, seed=args.seed, prefix=host.prefix)
+        fleet = make_fleet(host, plant, arms, starts, goals, seed=args.seed, prefix=host.prefix,
+                           scale=args.scale)  # fmt: skip
         # The run begins once every arm's cars are placed (the world's next tick places them),
         # its log keeping the settings they drive with (the navigators seed nav.* first).
         for _ in range(60):
@@ -444,7 +448,8 @@ def run_arms(argv) -> int:
             if ents.begin_arms([c.ids for c in fleet], arms, seed=args.seed, scene=world.kind,
                                plant=fleet[0].driving, world=json.dumps(keys),
                                settings=json.dumps(settings_of(host)),
-                               meta=json.dumps({"scale": C.SCALE, "host": "pycvc_gl.nav_lab"}),
+                               meta=json.dumps({"scale": fleet[0].scale,
+                                                "host": "pycvc_gl.nav_lab"}),
                                log_path=args.log or ""):  # fmt: skip
                 break
             if "not placed" not in ents.why():
