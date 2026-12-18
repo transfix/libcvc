@@ -32,6 +32,7 @@
 #ifndef CVC_STATE_EXEC_COVERAGE_H
 #define CVC_STATE_EXEC_COVERAGE_H
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cvc/state/state_exec/parser.h> // list_span
@@ -240,35 +241,67 @@ struct tagged_address_hash {
 /// it is merged (or cleared), and a hit is never credited to a list that did not run. The forms
 /// taking an address are for a list some other owner keeps alive. With coverage on, then, the
 /// lists a context built and ran stay until its shard merges.
+///
+/// ACV-8: a shard that follows a registry's context (follow(); the schedulers do) counts each hit
+/// in the tables of the context in force when it counts it (coverage_registry::set_context: the
+/// document test running, or 0 for none), so the registry can say which test ran what. The context
+/// is read once per hit, with coverage on only.
 class coverage_shard {
 public:
+  /// One context's counts.
+  struct tables {
+    detail::count_table<const void *, detail::address_hash> forms;
+    detail::count_table<const void *, detail::address_hash> evaluator_forms;
+    detail::count_table<const void *, detail::address_hash> templates;
+    detail::count_table<detail::tagged_address, detail::tagged_address_hash> arms;
+    detail::count_table<detail::tagged_address, detail::tagged_address_hash> functions;
+
+    bool empty() const {
+      return forms.empty() && evaluator_forms.empty() && templates.empty() && arms.empty() &&
+             functions.empty();
+    }
+    void clear() {
+      forms.clear();
+      evaluator_forms.clear();
+      templates.clear();
+      arms.clear();
+      functions.clear();
+    }
+  };
+
+  /// Count each hit in the context `context` names when it is counted (a registry's
+  /// context_source()); null: every hit in context 0.
+  void follow(const std::atomic<std::uint32_t> *context) { _context = context; }
+
   /// A form ran: `list` is the element vector of the list the evaluator inits.
-  void form(const void *list) { _forms.add(list); }
-  void form(const list_ptr &list) { keep(_forms.add(list.get()), list); }
+  void form(const void *list) { now().forms.add(list); }
+  void form(const list_ptr &list) { keep(now().forms.add(list.get()), list); }
   /// A form ran that the evaluator may have built itself: a (begin ...) (the one it makes of a
   /// body of several forms, of a program's top-level forms, of a finally clause) or a call of one
   /// of its own natives (a head named %...). It counts as form() when `list` is registered (a
   /// program's own begin), else as the evaluator's own (coverage_registry::evaluator_hits()), not
   /// as unmapped.
-  void evaluator_form(const void *list) { _evaluator_forms.add(list); }
-  void evaluator_form(const list_ptr &list) { keep(_evaluator_forms.add(list.get()), list); }
+  void evaluator_form(const void *list) { now().evaluator_forms.add(list); }
+  void evaluator_form(const list_ptr &list) { keep(now().evaluator_forms.add(list.get()), list); }
   /// A user macro expanded: `list` is its template, or one of the forms of the (begin ...)
   /// defmacro makes of several. It counts for a list registered as a macro template
   /// (list_kind::macro_template) and is dropped for any other (that begin, a template's data).
-  void macro_template(const void *list) { _templates.add(list); }
-  void macro_template(const list_ptr &list) { keep(_templates.add(list.get()), list); }
+  void macro_template(const void *list) { now().templates.add(list); }
+  void macro_template(const list_ptr &list) { keep(now().templates.add(list.get()), list); }
   /// A decision form took arm `arm` (decision_kind's arms, in order).
-  void arm(const void *form, std::uint32_t arm) { _arms.add({form, arm}); }
-  void arm(const list_ptr &form, std::uint32_t arm) { keep(_arms.add({form.get(), arm}), form); }
+  void arm(const void *form, std::uint32_t arm) { now().arms.add({form, arm}); }
+  void arm(const list_ptr &form, std::uint32_t arm) {
+    keep(now().arms.add({form.get(), arm}), form);
+  }
   /// A function was entered (its body pushed), its body starting with the list `first_body`.
-  void function(const void *first_body) { _functions.add({first_body, 0}); }
+  void function(const void *first_body) { now().functions.add({first_body, 0}); }
   void function(const list_ptr &first_body) {
-    keep(_functions.add({first_body.get(), 0}), first_body);
+    keep(now().functions.add({first_body.get(), 0}), first_body);
   }
   /// A function was entered whose body starts with an atom: `form` is the list that defined it
   /// (the lambda, the defun or the class method).
-  void function_form(const void *form) { _functions.add({form, 1}); }
-  void function_form(const list_ptr &form) { keep(_functions.add({form.get(), 1}), form); }
+  void function_form(const void *form) { now().functions.add({form, 1}); }
+  void function_form(const list_ptr &form) { keep(now().functions.add({form.get(), 1}), form); }
   /// A DSL function `cls` was entered (a call pushed its body, a generator was made of it):
   /// function() of its first body form, or, for a body that starts with an atom, function_form()
   /// of the list that defined it (closure::body_expr, which keeps it when coverage made the
@@ -276,43 +309,67 @@ public:
   void call(const closure &cls);
 
   bool empty() const {
-    return _forms.empty() && _evaluator_forms.empty() && _templates.empty() && _arms.empty() &&
-           _functions.empty();
+    if (!_now.empty())
+      return false;
+    for (const auto &[context, t] : _others)
+      if (!t.empty())
+        return false;
+    return true;
   }
+  /// Empty every context's tables (their arrays are kept) and let go of the lists kept.
   void clear() {
-    _forms.clear();
-    _evaluator_forms.clear();
-    _templates.clear();
-    _arms.clear();
-    _functions.clear();
+    _now.clear();
+    for (auto &[context, t] : _others)
+      t.clear();
     _alive.clear();
   }
-  /// How many lists it keeps (the evaluator's hooks): those it counted since it last merged.
+  /// How many lists it keeps (the evaluator's hooks): those it counted since it last merged, once
+  /// for each context it counted them in.
   std::size_t kept() const { return _alive.size(); }
 
-  const detail::count_table<const void *, detail::address_hash> &forms() const { return _forms; }
+  /// Call f(context, tables) for each context it has counted in (and the one in force).
+  template <class F> void for_each_context(F &&f) const {
+    f(_now_context, _now);
+    for (const auto &[context, t] : _others)
+      f(context, t);
+  }
+
+  /// The tables of the context it counted in last (all of them for a shard that follows none).
+  const detail::count_table<const void *, detail::address_hash> &forms() const {
+    return _now.forms;
+  }
   const detail::count_table<const void *, detail::address_hash> &evaluator_forms() const {
-    return _evaluator_forms;
+    return _now.evaluator_forms;
   }
   const detail::count_table<const void *, detail::address_hash> &templates() const {
-    return _templates;
+    return _now.templates;
   }
   const detail::count_table<detail::tagged_address, detail::tagged_address_hash> &arms() const {
-    return _arms;
+    return _now.arms;
   }
   const detail::count_table<detail::tagged_address, detail::tagged_address_hash> &
   functions() const {
-    return _functions;
+    return _now.functions;
   }
 
 private:
-  detail::count_table<const void *, detail::address_hash> _forms;
-  detail::count_table<const void *, detail::address_hash> _evaluator_forms;
-  detail::count_table<const void *, detail::address_hash> _templates;
-  detail::count_table<detail::tagged_address, detail::tagged_address_hash> _arms;
-  detail::count_table<detail::tagged_address, detail::tagged_address_hash> _functions;
-  std::vector<list_ptr> _alive; // each list a list_ptr hook counted, once
+  tables _now;                    // the context in force when it last counted
+  std::uint32_t _now_context = 0; // ... and which one that is
+  // The other contexts it has counted in, each once (never _now_context).
+  std::vector<std::pair<std::uint32_t, tables>> _others;
+  const std::atomic<std::uint32_t> *_context = nullptr; // follow()
+  std::vector<list_ptr> _alive; // each list a list_ptr hook counted, once per context
 
+  // The tables to count a hit in: those of the context in force.
+  tables &now() {
+    if (_context) {
+      const std::uint32_t c = _context->load(std::memory_order_relaxed);
+      if (c != _now_context) [[unlikely]]
+        switch_to(c);
+    }
+    return _now;
+  }
+  void switch_to(std::uint32_t context);
   void keep(bool fresh, const list_ptr &list) {
     if (fresh)
       _alive.push_back(list);
@@ -439,11 +496,36 @@ public:
   /// record of kind `branch` with counter "0", "1", ... for each arm a decision took, and one of
   /// kind `function` at the defining list with counter `calls`. Lists credited to no origin are
   /// left out (their hits are anonymous_hits()); `out`'s unmapped and anonymous counts are left
-  /// as they are.
+  /// as they are. The part of those counts made in each context (ACV-8) becomes that context's
+  /// test's `dsl` layer (coverage_file::tests), the same records for its hits alone.
   void collect(coverage_file &out) const;
 
-  /// Forget every program and count, freeing the lists kept alive. Origins and texts stay (they
-  /// describe the documents, not a run), and so do their ids.
+  // -- Contexts (ACV-8) -------------------------------------------------------------------------
+
+  /// A context a run's hits are credited to besides the totals: a document test, by its
+  /// document's file (as the records name files) and its name.
+  struct context_info {
+    std::string file;
+    std::string name;
+    bool operator==(const context_info &) const = default;
+  };
+  /// The id of the context (file, name): the same one for the same pair added before, else a new
+  /// one (1, 2, ...).
+  std::uint32_t add_context(const std::string &file, const std::string &name);
+  /// The context `id` names; an empty one for 0 or an id never given.
+  context_info context_of(std::uint32_t id) const;
+  /// Put context `id` in force (0: none, the default) for every shard that follows this registry
+  /// (coverage_shard::follow(&context_source()), as the schedulers' do) and for the document
+  /// table's runtime hooks. A hit goes to the context in force when it is counted: exactly so on
+  /// the thread that switches, give or take a few steps near a switch on any other.
+  void set_context(std::uint32_t id) { _context.store(id, std::memory_order_release); }
+  /// The context in force.
+  std::uint32_t context() const { return _context.load(std::memory_order_acquire); }
+  /// What a shard follows.
+  const std::atomic<std::uint32_t> &context_source() const { return _context; }
+
+  /// Forget every program and count, freeing the lists kept alive. Origins, texts and contexts
+  /// stay (they describe the documents and their tests, not a run), and so do their ids.
   void reset();
 
 private:
@@ -474,10 +556,13 @@ private:
   std::uint64_t _unmapped = 0;
   std::uint64_t _anonymous_hits = 0;
   std::uint64_t _evaluator_hits = 0;
+  std::vector<context_info> _contexts;    // [id - 1]
+  std::atomic<std::uint32_t> _context{0}; // the one in force (set_context)
 
-  const location *locate(const void *list) const;       // _mutex held
-  list_info info_of(const location &at) const;          // _mutex held
-  void count_form(const location &at, std::uint64_t n); // _mutex held
+  const location *locate(const void *list) const; // _mutex held
+  list_info info_of(const location &at) const;    // _mutex held
+  // Add n hits to a form, in context `context` too (0: none).
+  void count_form(const location &at, std::uint64_t n, std::uint32_t context); // _mutex held
   // The keys of list `list` of `p`, as keys_of() gives them.
   void keys_locked(const program_rec &p, std::uint32_t list,
                    std::vector<coverage_key> &out) const; // _mutex held
