@@ -12686,7 +12686,10 @@ output where they are installed (CI's coverage lane).
 
 Each document test is a context of its own (ACV-8). While `ari test` (or `arigl test`) runs a
 `tests:` case, from the frame its program starts in to the one it ends in, every lane's DSL hits
-and the runtime layer's counts are credited to that test as well as to the totals. The shard keeps
+and the runtime layer's counts are credited to that test as well as to the totals. A scripted case
+(above) is credited the same way from its first step to its last: what its keys and clicks set
+off, its waits and its `run:` steps. Each `run:` step is a document program of its own in the
+report (`tests.<case>[i].run`); a `wait:` expression is a predicate, never a program. The shard keeps
 each test's part in its `tests` list (the document's file, the test's name and the same layers),
 and a shard with no tests has no such list. The report then gives each file one lcov record under
 `--test-name` for what ran outside every test, with every line, branch and function (at 0 what
