@@ -1515,35 +1515,11 @@ protected:
   // texel fell under the "nothing drawn" threshold and read lit. The bake keeps its depth; the
   // texture only contributes its alpha, so a cut-out (a leaf's transparent texels) still casts
   // nothing where it is clear.
-  //
-  // A directional light's depth: VTK's bake stores gl_FragCoord.z for a parallel light camera
-  // (and 1 / gl_FragCoord.w, its view depth, for a spot's), while the lookup compares it with
-  // the receiver's depth computed from its interpolated view position (FilteredShadowMapPass,
-  // shadowTransform * vertexVC). On Apple's software renderer (macOS CI) the two disagreed: a
-  // sunlit ground had acne the spot never shows (cvcgl_shadow_focus_stable's ground beside the
-  // tower read 142.8 there, 148.0 elsewhere). So a lit caster's bake takes a parallel view's
-  // depth as the lookup does, from its position in the light's view: (-z - near) / (far -
-  // near), which is what gl_FragCoord.z is for a parallel view. The depth test ranks the
-  // fragments by that same depth (gl_FragDepth): with only the stored depth changed, it still
-  // ranked them by gl_FragCoord.z, and on macOS a cached bake and a whole one, which draw the
-  // casters in different orders, then disagreed (cvcgl_shadow_static_cache, the sun turned).
-  // An unlit caster (no vertexVC) keeps VTK's; a spot keeps VTK's depth test.
   bool PostReplaceShaderValues(std::string &vertexShader, std::string &geometryShader,
                                std::string &fragmentShader, vtkAbstractMapper *mapper,
                                vtkProp *prop) override {
     vtkShaderProgram::Substitute(fragmentShader, "gl_FragData[0] = gl_FragData[0] * tcolor;",
                                  "gl_FragData[0].a = gl_FragData[0].a * tcolor.a;", true);
-    if (fragmentShader.find("vec4 vertexVC = vertexVCVSOutput;") != std::string::npos) {
-      // What the depth test reads: for a parallel view the same depth, for a spot what VTK
-      // gave it (its coincident-topology offset, when it wrote one, else the rasterised z).
-      const bool vtkWrote = fragmentShader.find("gl_FragDepth =") != std::string::npos;
-      vtkShaderProgram::Substitute(
-          fragmentShader, "float ldepth =  gl_FragCoord.z;",
-          std::string("float ldepth = (-vertexVC.z - nearZ)/(farZ - nearZ);\n"
-                      "gl_FragDepth = cameraParallel != 0 ? ldepth : ") +
-              (vtkWrote ? "gl_FragDepth;" : "gl_FragCoord.z;"),
-          false);
-    }
     return this->Superclass::PostReplaceShaderValues(vertexShader, geometryShader, fragmentShader,
                                                      mapper, prop);
   }
@@ -1623,9 +1599,9 @@ protected:
       return;
     // A texel is 2 / Resolution of the window's half-size, the unit of its centre. A parallel
     // view's centre moves in steps of kParallelSnap texels. On Apple's software renderer (macOS
-    // CI) a directional light's map moved by an odd number of texels across moved its shadows'
-    // edges (about 2,000 px of 230k in cvcgl_shadow_focus_stable), and one moved by 12 moved
-    // none. A spot's moved by 13 moved none there either. VTK fits a directional light's view
+    // CI) a directional light's map moved by 11 texels across moved its shadows (about 15,500
+    // px of 230k a step in cvcgl_shadow_focus_stable), and by 12 moved next to none (0, 127
+    // and 0 px); a spot's moved by 13 changed 1 px there. VTK fits a directional light's view
     // to every prop's bounds, so its window can lie hundreds of half-widths off the axis
     // (about 780 in that test); a spot's lies near its axis.
     const double texels = 0.5 * std::max(1u, this->Resolution);
