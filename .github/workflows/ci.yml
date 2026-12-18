@@ -20,6 +20,13 @@ on:
 # tree (docs/roadmap/COVERAGE_IMPROVEMENT_PLAN.md §4, Option A).
 env:
   COVERAGE_MIN: '80'
+  # Ariadne document coverage gate (percent), enforced by the "Enforce Ariadne document coverage
+  # gate" step in package-linux / libcvc-release (transfix/workstreams ariadne-coverage, ACV-6).
+  # The figure is the gated document % of tools/ari_coverage/code_base.txt's gate areas (the
+  # shipped components), strict (ACV-D3), from `ari coverage report`. Empty: report-only. Policy
+  # (ACV-D5): report-only for two weeks of history, then the measured value minus 1 pp, raised
+  # monthly. It is a separate figure from COVERAGE_MIN's C++ lines.
+  ARI_COVERAGE_MIN: ''
 
 # Concurrency, workflow level:
 #  * Pull requests: one run per PR (the group names its number). A newer
@@ -2162,7 +2169,9 @@ jobs:
       matrix:
         # Five lanes on a push (master, tags, ci/full/**), three on a pull request:
         #  * libcvc-debug: every run; its coverage is the gate (COVERAGE_MIN).
-        #  * libcvc-release: every run.
+        #  * libcvc-release: every run. Its tests run with Ariadne document coverage on, and it
+        #    reports and gates that figure (ARI_COVERAGE_MIN; ACV-D5 put it here, not in the Debug
+        #    lane, whose timing-sensitive tests have no room for the overhead).
         #  * libcvc-release-grpc: every run. It is the configuration publish-cvcpkg.yml ships
         #    (CVC_ENABLE_GRPC=ON and CVC_ENABLE_WS=ON, on every platform since 3.7.5+cvc.3), so a
         #    Release-only grpc break is caught before publish, and the lane that runs the
@@ -2235,9 +2244,10 @@ jobs:
       # same), with the cvcpkg perl it runs on. Its own prefix, and not on
       # PATH: that prefix's bin/ holds a perl, which the build has no business
       # finding. Configure hands the paths to the `coverage` target and the
-      # report step calls them directly.
+      # report step calls them directly. libcvc-release takes only its genhtml,
+      # for the Ariadne document coverage pages (ACV-6).
       - name: Install lcov (cvcpkg)
-        if: matrix.kind == 'libcvc' && matrix.build_type == 'Debug'
+        if: matrix.kind == 'libcvc' && (matrix.build_type == 'Debug' || matrix.name == 'libcvc-release')
         run: |
           set -euo pipefail
           lcov_prefix="$RUNNER_TEMP/lcov"
@@ -2547,6 +2557,18 @@ jobs:
           #   BunnySDF_IsoRoundtrip|QualityImproveAllMethods : heavy Debug-only
           #   Integration                              : CLI integration tests (several minutes)
           STRESS_REGEX='(Stress|Convergence|Benchmark|Performance|BunnySDF_IsoRoundtrip|QualityImproveAllMethods|Integration)'
+          # Ariadne document coverage (ACV-6, docs/ARIADNE.md section 13): libcvc-release runs its
+          # tests with CVC_ARI_COVERAGE set, so every app that loads a document (the ari and arigl
+          # document tests, the Ariadne gtests, sandboxed processes) writes an ari-coverage/1
+          # shard there as it ends. The variable is read only where a document is loaded or an
+          # Ariadne runtime made, so other tests run as before; the state_exec tests' DSL counts
+          # join the shards once state_exec writes its layer (ACV-2's follow-up). Not the heavy
+          # suites, whose timings mean something only without it.
+          ari_cov=()
+          if [ "${{ matrix.name }}" = "libcvc-release" ]; then
+            mkdir -p "$RUNNER_TEMP/aricov"
+            ari_cov=(env "CVC_ARI_COVERAGE=$RUNNER_TEMP/aricov")
+          fi
           # Skipped on PRs -- and now on DEBUG pushes too.
           #
           # A Debug push runs the full set with CVC_DISTRIBUTED_STATE_BENCH=1
@@ -2569,7 +2591,7 @@ jobs:
           # push is the Release timings.
           if [ "${{ github.event_name }}" = "push" ] && [ "${{ matrix.build_type }}" != "Debug" ]; then
             # Everything EXCEPT the heavy suites, in parallel.
-            ctest --test-dir build \
+            ${ari_cov[@]+"${ari_cov[@]}"} ctest --test-dir build \
                   --build-config ${{ matrix.build_type }} \
                   --output-on-failure --parallel \
                   --repeat until-pass:3 --timeout 3600 \
@@ -2596,7 +2618,7 @@ jobs:
                   --repeat until-pass:3 --timeout 3600 \
                   -R "${STRESS_REGEX}"
           else
-            ctest --test-dir build \
+            ${ari_cov[@]+"${ari_cov[@]}"} ctest --test-dir build \
                   --build-config ${{ matrix.build_type }} \
                   --output-on-failure --parallel \
                   --repeat until-pass:3 --timeout 300 \
@@ -2682,11 +2704,59 @@ jobs:
           path: build/coverage_html/
           retention-days: 30
 
+      # Flag `cpp`, so the C++ figure stays apart from the Ariadne one (flag `ariadne-dsl`, below);
+      # codecov.yml gives each flag its own statuses.
       - name: Upload coverage to Codecov
         if: matrix.kind == 'libcvc' && matrix.build_type == 'Debug'
         uses: codecov/codecov-action@v4
         with:
           files: build/coverage_filtered.info
+          flags: cpp
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      # ── Ariadne document and DSL coverage (ACV-6; docs/ARIADNE.md section 13) ──
+      # The shards "Run tests" wrote, over tools/ari_coverage/code_base.txt: lcov, genhtml's pages
+      # and the Markdown summary (into the job summary), by tools/ari_coverage/ci_lane.sh, which
+      # holds no libcvc path so another repository's CI can run it (ACV-9). The gate is the last
+      # step, as the C++ one is.
+      - name: Ariadne document coverage report
+        id: aricov
+        if: matrix.name == 'libcvc-release'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tools/ari_coverage/ci_lane.sh report \
+            --ari build/bin/ari \
+            --code-base tools/ari_coverage/code_base.txt \
+            --shards "$RUNNER_TEMP/aricov" \
+            --root "$GITHUB_WORKSPACE" \
+            --genhtml "$LCOV_PREFIX/bin/genhtml" \
+            --title "libcvc Ariadne document coverage" \
+            --out "$RUNNER_TEMP/aricov-report"
+
+      - name: Upload Ariadne document coverage report
+        if: steps.aricov.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ari-coverage-html
+          path: ${{ runner.temp }}/aricov-report/
+          if-no-files-found: error
+          retention-days: 30
+
+      # Only the lcov file: no search, no gcov plugin (the C++ upload's gcov pass takes minutes) and
+      # no line fixes, which are for C-like sources.
+      - name: Upload Ariadne document coverage to Codecov
+        if: steps.aricov.outcome == 'success'
+        uses: codecov/codecov-action@v4
+        with:
+          files: ${{ runner.temp }}/aricov-report/ari-coverage.info
+          flags: ariadne-dsl
+          name: ariadne-dsl
+          disable_search: true
+          disable_file_fixes: true
+          plugins: noop
           fail_ci_if_error: false
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
@@ -2772,6 +2842,14 @@ jobs:
             exit 1
           fi
           echo "Line coverage ${pct}% meets the ${COVERAGE_MIN}% gate."
+
+      # The Ariadne document coverage gate (ARI_COVERAGE_MIN), last for the same reason: a failed
+      # gate still leaves the report, its pages and its upload above. Report-only while the
+      # minimum is empty.
+      - name: Enforce Ariadne document coverage gate
+        if: steps.aricov.outcome == 'success'
+        shell: bash
+        run: bash tools/ari_coverage/ci_lane.sh gate --summary "$RUNNER_TEMP/aricov-report/summary.md"
 
   # ──────────────────────────── macOS packaging ────────────────────────────
   # ── pycvc and pycvc_gl, built and tested on every PR ──

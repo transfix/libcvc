@@ -1,0 +1,18 @@
+# Codecov keeps two figures apart: the C++ lines (flag `cpp`, from package-linux / libcvc-debug) and
+# the Ariadne documents (flag `ariadne-dsl`, from package-linux / libcvc-release; transfix/workstreams
+# ariadne-coverage, ACV-6). Each flag has its own statuses, so neither moves the other's. The gates
+# that fail a run are CI's own: COVERAGE_MIN and ARI_COVERAGE_MIN in .github/workflows/ci.yml.
+coverage:
+  status:
+    project:
+      cpp:
+        flags: [cpp]
+      ariadne-dsl:
+        flags: [ariadne-dsl]
+        informational: true # report-only while ARI_COVERAGE_MIN is (ACV-D5)
+    patch:
+      cpp:
+        flags: [cpp]
+      ariadne-dsl:
+        flags: [ariadne-dsl]
+        informational: true # ACV-D5: the Ariadne patch status informs, never fails
