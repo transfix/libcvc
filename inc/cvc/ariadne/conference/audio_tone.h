@@ -20,7 +20,10 @@
 //                            (fades out) by itself soon after the calls stop. OPTS: hz (440, or a
 //                            list of them, mixed), amp (0.15), on_ms (1000) and off_ms (2000), the
 //                            cadence. Returns { ok #t }, or { ok #f error } where the host has no
-//                            audio output (ari in a terminal).
+//                            audio output (ari in a terminal), or where kTonesMax others are
+//                            already playing (an existing KEY always tops up). KEY is at most
+//                            kToneKeyMax bytes (a ValueError past it): a document cannot grow the
+//                            app's tones, or the mixer, without bound.
 //   (audio-tone-stop KEY)    stops it at once. Returns { ok #t }.
 
 #include <cstddef>
@@ -32,6 +35,12 @@ namespace cvc {
 class app;
 namespace ariadne {
 namespace conference {
+
+constexpr std::size_t kToneKeyMax = 64; // a tone's KEY, in bytes
+constexpr std::size_t kTonesMax = 4;    // the tones an app plays at once
+
+// Why KEY can't name a tone ("" when it can): empty, or longer than kToneKeyMax.
+std::string tone_key_problem(const std::string &key);
 
 struct tone_spec {
   std::vector<double> hz{440.0};
@@ -46,7 +55,8 @@ void render_tone(const tone_spec &spec, int rate, int channels, std::uint64_t st
                  float *out);
 
 // Play KEY's tone in APP's output up to NOW_S (seconds, steady_clock's) and a little past it,
-// starting it if it is new; false, with WHY, where the output has no device.
+// starting it if it is new; false, with WHY, where the output has no device, or where KEY is new
+// and kTonesMax tones are playing.
 bool feed_tone(cvc::app &app, const std::string &key, const tone_spec &spec, double now_s,
                std::string &why);
 // Stop KEY's tone: it leaves the mix at once.

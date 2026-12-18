@@ -653,6 +653,33 @@ TEST(AudioTone, ItPlaysThroughTheMixerAndStops) {
   cf::stop_tone(with, "ring"); // twice is nothing
 }
 
+// A document can't grow the app's tones, or the mixer, without bound: a KEY is at most 64 bytes,
+// and at most 4 tones play at once; one already playing always tops up, and one stopped frees its
+// place.
+TEST(AudioTone, ItsKeysAreShortAndFewPlayAtOnce) {
+  EXPECT_EQ(cf::tone_key_problem("call-ring"), "");
+  EXPECT_EQ(cf::tone_key_problem(std::string(cf::kToneKeyMax, 'k')), "");
+  EXPECT_EQ(cf::tone_key_problem(std::string(cf::kToneKeyMax + 1, 'k')), "KEY is at most 64 bytes");
+  EXPECT_EQ(cf::tone_key_problem(""), "KEY is empty");
+
+  cvc::app app;
+  auto out = std::make_shared<cf::media_output>(kRate, 1);
+  cf::media_output::device d;
+  d.open = [](cvc::voice_mixer &, double &, std::string &) { return true; };
+  out->set_device(std::move(d));
+  cf::media_output::install(app, out);
+  cf::tone_spec spec;
+  std::string why;
+  for (std::size_t i = 0; i < cf::kTonesMax; ++i)
+    ASSERT_TRUE(cf::feed_tone(app, "t" + std::to_string(i), spec, 10.0, why)) << why;
+  EXPECT_FALSE(cf::feed_tone(app, "one more", spec, 10.0, why));
+  EXPECT_EQ(why, "too many tones playing");
+  EXPECT_EQ(out->mixer().peers().size(), cf::kTonesMax) << "the fifth went nowhere";
+  EXPECT_TRUE(cf::feed_tone(app, "t0", spec, 10.05, why)) << "one playing tops up";
+  cf::stop_tone(app, "t0");
+  EXPECT_TRUE(cf::feed_tone(app, "one more", spec, 10.1, why)) << "a stopped one frees its place";
+}
+
 TEST(MediaOutput, OpensItsDeviceOnceAndClosesItBeforeItsMixer) {
   int opens = 0, closes = 0;
   {

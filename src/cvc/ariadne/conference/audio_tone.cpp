@@ -82,8 +82,10 @@ se::value_t fail(const std::string &msg) {
 
 std::string key_arg(std::span<const se::value_t> args, const char *verb) {
   const std::string *k = args.empty() ? nullptr : std::get_if<std::string>(&args[0].v);
-  if (!k || k->empty())
-    throw se::dsl_error("TypeError", std::string(verb) + ": KEY is a non-empty string");
+  if (!k)
+    throw se::dsl_error("TypeError", std::string(verb) + ": KEY is a string");
+  if (const std::string why = tone_key_problem(*k); !why.empty())
+    throw se::dsl_error("ValueError", std::string(verb) + ": " + why);
   return *k;
 }
 
@@ -139,6 +141,14 @@ double steady_s() {
 
 } // namespace
 
+std::string tone_key_problem(const std::string &key) {
+  if (key.empty())
+    return "KEY is empty";
+  if (key.size() > kToneKeyMax)
+    return "KEY is at most " + std::to_string(kToneKeyMax) + " bytes";
+  return std::string();
+}
+
 void render_tone(const tone_spec &spec, int rate, int channels, std::uint64_t start, std::size_t n,
                  float *out) {
   const double cycle = spec.on_s + spec.off_s;
@@ -174,6 +184,10 @@ bool feed_tone(cvc::app &app, const std::string &key, const tone_spec &spec, dou
   }
   tone_registry &reg = app.slot<tone_registry>();
   std::lock_guard<std::mutex> lk(reg.mu);
+  if (!reg.tones.count(key) && reg.tones.size() >= kTonesMax) {
+    why = "too many tones playing";
+    return false;
+  }
   auto [it, fresh] = reg.tones.try_emplace(key);
   tone_registry::tone &t = it->second;
   if (fresh)
