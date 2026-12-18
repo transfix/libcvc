@@ -485,7 +485,14 @@ bool SandboxProcess::Impl::on_hello(const SandboxHello &h, std::string &why) {
     if (check && !sealed) {
       ask_kill("ari-sandbox could not be confined (" + not_confined + ")");
     } else if (ours) {
+#if defined(_WIN32)
+      // 4.7: confined only when every part held, win32k lockdown included. ari-sandbox-media goes
+      // without it until cvcpkg's ffmpeg-lgpl imports neither user32 nor gdi32: it runs with the
+      // rest applied and checked, and its application keeps "not isolated".
+      confined = sealed && win32k;
+#else
       confined = sealed;
+#endif
       hello_seen = true;
       mem_base = limit_base(*this);
       apply_memory_limit(*this); // a cap set before its Hello holds from here

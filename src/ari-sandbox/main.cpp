@@ -80,6 +80,8 @@
 //                                  application's trivial reaction to the shell's write
 //   {k: test.dump, id: I}          reply with every key of its app tree and its value
 //   {k: test.echo, id: I}          reply at once (a call's round trip, the bench)
+//   {k: test.coverage}             send the shell a coverage shard of its making (ACV-5), as
+//                                  measured or not
 //   {k: test.read, id: I, path: P} reply with P's value as a program's read sees it (through
 //                                  links), nil when there is none
 //   {k: test.link, path: P, target: T, writable: W}  make P a transparent link to T in its
@@ -702,6 +704,13 @@ int main(int argc, char **argv) {
     if (kind == "test.echo") {
       reply(ca::sandbox_field(msg, "id"), {});
       return true;
+    }
+    if (kind == "test.coverage") { // ACV-5 a shard of its making, whether the shell measures or not
+      se::coverage_file f;
+      f.host = "ari-sandbox-test";
+      const se::value_t out =
+          se::make_dict({{"k", se::value_t("coverage")}, {"shard", se::value_t(se::to_json(f))}});
+      return transport.send_control("coverage", ca::encode_sandbox_control(out));
     }
     if (kind == "test.dump") {
       std::vector<se::value_t> rows;
