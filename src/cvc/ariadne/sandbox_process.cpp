@@ -34,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cvc/ariadne/sandbox_build.h>
+#include <cvc/ariadne/sandbox_players.h> // SH17d-7b: the kinds its players send
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_programs.h> // SH17c: the kinds its programs send
 #include <cvc/core/process.h>
@@ -182,7 +183,8 @@ se::value_t decode_sandbox_control(const std::vector<unsigned char> &bytes) {
 }
 
 bool sandbox_control_taken(const std::string &kind) {
-  return kind == "close" || kind == "reply" || sandbox_shell_takes_program_kind(kind);
+  return kind == "close" || kind == "reply" || sandbox_shell_takes_program_kind(kind) ||
+         sandbox_shell_takes_player_kind(kind);
 }
 
 se::value_t sandbox_field(const se::value_t &msg, const std::string &key) {
@@ -237,13 +239,14 @@ const char *sandbox_state_name(SandboxState s) {
 
 // ---- where the binary is -------------------------------------------------------------------
 
-std::filesystem::path sandbox_binary() {
+std::filesystem::path sandbox_binary(std::string_view variant) {
 #if defined(CVC_SANDBOX_NO_PROCESSES)
+  (void)variant;
   return {};
 #else
   std::filesystem::path lib;
 #if defined(_WIN32)
-  const wchar_t *name = L"ari-sandbox.exe";
+  const std::string name = std::string(variant) + ".exe";
   HMODULE h = nullptr;
   if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -254,7 +257,7 @@ std::filesystem::path sandbox_binary() {
       lib = std::filesystem::path(buf.substr(0, n));
   }
 #else
-  const char *name = "ari-sandbox";
+  const std::string name(variant);
   Dl_info info{};
   if (dladdr(reinterpret_cast<void *>(&sandbox_binary), &info) && info.dli_fname) {
     std::error_code ec;
@@ -352,6 +355,8 @@ struct SandboxProcess::Impl {
   std::map<std::int64_t, se::value_t> replies;
   // SH17c what its programs sent (call, ended, ack, ps, warn), until the shell's thread takes it.
   std::deque<se::value_t> messages;
+  // SH17d-7b where its players' messages go, as they come.
+  SandboxProcess::PlayerSink player_sink;
 #if defined(CVC_SANDBOX_SPAWNS)
   // The shell's end of its pipe (SH17b), made with it, before it starts.
   std::shared_ptr<cvc::state_transport_pipe> transport;
@@ -464,6 +469,14 @@ bool SandboxProcess::Impl::on_control(const std::string &kind, const se::value_t
     }
     cv.notify_all();
     return true;
+  }
+  if (sandbox_shell_takes_player_kind(kind)) { // SH17d-7b: to its players' route, as they come
+    SandboxProcess::PlayerSink sink;
+    {
+      std::lock_guard<std::mutex> l(mu);
+      sink = player_sink;
+    }
+    return !sink || sink(kind, msg, why);
   }
   if (sandbox_shell_takes_program_kind(kind)) { // SH17c: for the shell's thread (take_messages)
     {
@@ -634,6 +647,11 @@ std::vector<std::string> SandboxProcess::log() const {
   std::lock_guard<std::mutex> l(m_->mu);
   return {m_->log.begin(), m_->log.end()};
 }
+void SandboxProcess::set_player_sink(PlayerSink sink) {
+  std::lock_guard<std::mutex> l(m_->mu);
+  m_->player_sink = std::move(sink);
+}
+
 std::vector<se::value_t> SandboxProcess::take_messages() {
   std::lock_guard<std::mutex> l(m_->mu);
   std::vector<se::value_t> out(std::make_move_iterator(m_->messages.begin()),

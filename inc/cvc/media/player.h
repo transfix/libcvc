@@ -21,7 +21,9 @@
 // clock on the device, queues the pictures and shows the one due, and a feed, which decodes
 // (cvc/ariadne/media_feed.h). make_ffmpeg_player's feed is cvcMedia's FFmpeg decoder in this
 // process (cvc/media/decoder.h); make_feed_player takes any, so a sandbox process can decode and
-// this process present.
+// this process present. A source whose widget's application runs in a process of its own carries
+// that process's route (PlayerSource::feed, SH17d-7b): its player presents what the process decodes
+// (ari-sandbox-media's FFmpeg) and never decodes it here.
 //
 // FFmpeg is linked as shared libraries (cvcpkg's ffmpeg-lgpl: LGPL-2.1, the decoders only), so
 // the LGPL's terms are kept by dynamic linking; cvcMedia itself is LGPL-2.1 like libcvc. Without
@@ -50,8 +52,9 @@ struct PlayerOptions {
   bool audio = true; // play sound through SDL3 (false: decode and time it, play nothing: tests)
 };
 
-// A player for `src` (null without FFmpeg). Construct and use it on one thread (the frame thread):
-// SDL's audio device is opened and closed there, as SDL wants.
+// A player for `src` (null without FFmpeg, unless src.feed routes it elsewhere: then its feed's).
+// Construct and use it on one thread (the frame thread): SDL's audio device is opened and closed
+// there, as SDL wants.
 std::unique_ptr<cvc::ariadne::media::Player>
 make_ffmpeg_player(const cvc::ariadne::media::PlayerSource &src, const PlayerOptions &opt = {});
 

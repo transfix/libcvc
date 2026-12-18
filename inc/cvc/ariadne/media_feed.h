@@ -14,7 +14,8 @@
 // A player (media_player.h) is a presenter and a feed. The presenter keeps the clock on the
 // host's own sound device, queues the pictures and shows the one due, and answers the Player's
 // calls; the feed demuxes and decodes. cvcMedia's FFmpeg decoder is a feed in the same process
-// (cvc/media/decoder.h); a sandbox process's decoder is one across its pipe. The presenter
+// (cvc/media/decoder.h); a sandbox process's decoder is one across its pipe (sandbox_players.h,
+// SH17d-7b). The presenter
 // fetches the source as the widget's principal (media.h fetch_bytes) and hands the feed its
 // bytes, so a feed reads no file and no network of its own.
 //
@@ -71,7 +72,9 @@ public:
   virtual bool open(std::string bytes, const FeedOptions &opt, FeedOpened &opened,
                     std::string &why) = 0;
   // Decodes on: what it makes is appended to `pictures` and `sound`. `drop_before` > 0: what
-  // comes before it is dropped (after a seek). False at the end of the media, all of it given.
+  // comes before it is dropped (after a seek). False at the end of the media, all of it given, or
+  // once it has failed (failure()). True with nothing given: nothing came yet (a feed across a
+  // pipe waits a moment for it, then returns, so the presenter can see a seek or a pause).
   virtual bool step(std::vector<FeedPicture> &pictures, std::vector<FeedSound> &sound,
                     double drop_before) = 0;
   // Goes to `seconds`: the next step decodes from the key frame at or before it.
@@ -80,6 +83,9 @@ public:
   virtual void set_box(int w, int h) = 0;
   // The player is going: a call waiting returns as soon as it can. Any thread.
   virtual void cancel() {}
+  // Why it can give no more though the media may have more, once a step returned false for it
+  // (its process stopped, what it sent was refused); "" while it has not failed.
+  virtual std::string failure() const { return std::string(); }
 };
 
 } // namespace media

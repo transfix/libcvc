@@ -44,6 +44,7 @@ class SandboxProcess;  // sandbox_process.h (Runtime::sandbox_process)
 class SandboxReplica;  // sandbox_replica.h (Runtime::sandbox_replica)
 class SandboxDecodeRoute; // sandbox_readers.h (Runtime::sandbox_decodes)
 class SandboxDecodeOnly;  // sandbox_readers.h (Runtime::sandbox_decode_only)
+class SandboxPlayerRoute; // sandbox_players.h (Runtime::sandbox_players)
 namespace media {
 class ImageCache; // media.h (Runtime::media_cache)
 } // namespace media
@@ -682,6 +683,9 @@ public:
   SandboxReplica *sandbox_replica(const std::string &scope) const;
   // SH17d: where its data decodes, in its process (null once it has run in none). Host thread.
   std::shared_ptr<SandboxDecodeRoute> sandbox_decodes(const std::string &scope) const;
+  // SH17d-7b: where its players' media decodes, in its process (null once it has run in none).
+  // Host thread.
+  std::shared_ptr<SandboxPlayerRoute> sandbox_players(const std::string &scope) const;
   // SH17d-4b: the decode-only process applications' icons are decoded in (null until the first
   // icon sent there). Host thread.
   std::shared_ptr<SandboxDecodeOnly> sandbox_decode_only() const;

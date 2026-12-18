@@ -2494,6 +2494,81 @@ that line, in one process; nothing yet crosses a pipe, and nothing a user sees c
 - **Left for later** (SH17d-7b): `ari-sandbox-media`, the feed across a sandbox process's pipe,
   and players routed to it by scope; then (SH17d-7c) the `stream-*` verbs.
 
+**SH17d-7b: a sandboxed application's players decode in its process.** A `video:` or `audio:`
+widget of an application in a process of its own plays what that process decodes; the shell
+fetches the file, keeps the clock on its own sound device and shows the picture due, as 7a's
+presenter does in process.
+
+- **`ari-sandbox-media`** (SH17-Q17's variant with players): `src/ari-sandbox/main.cpp` built with
+  `CVC_SANDBOX_MEDIA` and linked to 7a's `cvcMediaDecode` (FFmpeg, no SDL3). Its Hello names
+  `players`. cvcMedia builds it where it is built beside ari-sandbox with FFmpeg. On Windows FFmpeg
+  is delay-loaded, so a process that plays nothing loads none of it; cvcpkg's FFmpeg has GNU
+  import libraries, which cannot be delay-loaded, so MSVC ones are made from its `.def` files. A
+  shell with a player starts it in place of `ari-sandbox` where it is installed beside it
+  (`start_sandbox`); `ari-sandbox` has no players.
+- **Across the pipe** (`cvc/ariadne/sandbox_players.h`). The shell's feed offers the fetched file
+  as a buffer, which the process pulls in chunks as its readers do, and sends `player.open` with
+  the box. The process opens the file on a thread of the player's own, answers `player.opened`
+  (or the decoder's own words), and decodes ahead within its credit:
+  - at most 6 pictures and 1 s of sound not yet taken by the shell, 4.6's caps; each step the
+    shell takes what came and returns that much credit;
+  - pictures of at most the box, 60 a second, each in parts of at most 1 MiB; sound as 48 kHz
+    stereo float32 in pieces of at most 0.1 s; and an end.
+
+  A seek starts a new epoch: what was on its way is dropped, and the credit starts again. A new
+  box reaches the process, and the old box's pictures still on their way are taken. At most 16
+  players run in one process.
+- **What the shell refuses**: a picture larger than the largest box asked since the last seek,
+  past the credit or past 60 a second; sound that is not whole frames or past the credit;
+  parts that disagree; anything of an epoch the shell did not start or after the end. That
+  player fails, saying what came (*its sandbox process sent a 128x72 picture for a box of
+  64x36*), and is closed there. The process and its other players go on.
+- **Routed by scope**: `start_sandbox` sets a route for the mount's scope beside its data's, and
+  `make_player` gives a widget's `PlayerSource::feed` the route of the innermost scope it is or is
+  under. `make_ffmpeg_player` presents that feed.
+- **Never here instead.** With no process running, its players fail, *its sandbox process
+  stopped*, and one opened then fails, *its sandbox process is not running*; a process that names
+  no players fails it, saying so. The file is never decoded in the shell. `stop_sandboxed` fails
+  the mount's players.
+- **Left for later**:
+  - this FFmpeg (cvcpkg's `ffmpeg-lgpl`) imports `user32` and `gdi32` once loaded: `avutil` for
+    DXVA2 and `avcodec` through `ole32` for Media Foundation. A player's process therefore loads
+    them, which SH17e's win32k lockdown forbids. cvcMedia's recorder uses neither, so a recipe
+    built without `dxva2`, `d3d11va` and `mediafoundation` (or a decode-only variant for
+    `ari-sandbox-media`) would remove them; a cvcpkg change;
+  - cvcpkg's `ari-media` recipe builds cvcMedia on its own, without `ari-sandbox`, so its
+    sandboxed applications' videos say their process plays no media until it builds and ships
+    `ari-sandbox-media`;
+  - (SH17d-7c) the `stream-*` verbs.
+- **Tested**:
+  - `ariadne_sandbox_players_test`, in a real `ari-sandbox-test`, whose players play a feed the
+    test scripts (no FFmpeg):
+    - a feed plays all of what the process decodes, in order, fit to the box, with its sound;
+    - no more than its credit comes until the shell takes some;
+    - a seek drops what came before it, and seeking again starts over;
+    - a new box reaches the process;
+    - an open that fails says the decoder's words;
+    - a picture larger than its box fails that player only, at play though the shell may refuse
+      it before the open returns (a player's open goes by its `player.opened` alone);
+    - its players fail when its process crashes and when the shell lets it go;
+    - a player that goes while its decoder waits returns at once, and the process answers on;
+    - at most 16 at once, and an `audio:` widget's feed has no pictures;
+    - eight players stepped at once all play whole: the process writes a frame at a time (its
+      pipe's write holds a lock, since a write may go out in parts);
+    - a message for a player it does not have is dropped, and one naming none refused;
+    - with no process, or `ari-sandbox` (no players), the open says so;
+    - `make_player` gives a widget the route of its innermost scope;
+  - `ariadne_sandbox_replica_test`, through a shell running an application in its own process: its
+    `video:` widget's player gets the mount's route, and a feed from it opens in that process; the
+    shell's own scope has none;
+  - `cvcmedia_sandbox_player`, in `ari-sandbox-media`:
+    - the clip decoded there equals the clip decoded here: the same pictures pixel for pixel, at
+      the same times, and the same sound sample for sample; the tone is sound only; bytes that
+      are no media fail there;
+    - a player made with its route opens, plays, seeks and ends; when the process goes it fails,
+      saying so;
+    - on Windows the process has no FFmpeg loaded at start.
+
 ### 5.6 As built in SH17f
 
 SH17f is one PR. It adds no scheduler API: it uses Stage M's family calls as section 6 left them

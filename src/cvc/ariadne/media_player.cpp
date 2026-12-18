@@ -7,6 +7,7 @@
 #include <cvc/ariadne/media.h>
 #include <cvc/ariadne/media_player.h>
 #include <cvc/core/app.h>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -17,12 +18,13 @@ namespace media {
 
 namespace {
 
-// An app's player factory and play policy.
+// An app's player factory and play policy, and (SH17d-7b) its scopes' feed routes.
 struct media_registry {
   static constexpr const char *app_slot = "cvc.ariadne.media";
   std::mutex m;
   PlayerFactory factory;
   PlayPolicy policy = PlayPolicy::Auto;
+  std::map<std::string, FeedRoute> routes; // by scope
 };
 
 bool set_env(const char *name) {
@@ -175,9 +177,35 @@ std::unique_ptr<Player> make_player(cvc::app &app, const PlayerSource &src) {
     return nullptr;
   PlayerSource s = src;
   s.app = &app; // whose network and resolver fetch it
+  if (!s.feed)  // SH17d-7b decoded in its application's process
+    s.feed = player_route(app, s.scope);
   if (s.user_link && relay_takes(app, s.uri)) // SH18b 8.3: through the hub's media relay
     return std::make_unique<RelayedPlayer>(app, s, std::move(f));
   return f(s);
+}
+
+void set_player_route(cvc::app &app, const std::string &scope, FeedRoute route) {
+  media_registry &r = app.slot<media_registry>();
+  std::lock_guard<std::mutex> lock(r.m);
+  if (route)
+    r.routes[scope] = std::move(route);
+  else
+    r.routes.erase(scope);
+}
+
+FeedRoute player_route(cvc::app &app, const std::string &scope) {
+  media_registry &r = app.slot<media_registry>();
+  std::lock_guard<std::mutex> lock(r.m);
+  const FeedRoute *best = nullptr;
+  std::size_t best_len = 0;
+  for (const auto &[k, route] : r.routes) // the innermost scope that `scope` is or is under
+    if ((best == nullptr || k.size() > best_len) &&
+        (scope == k || (scope.size() > k.size() && scope.compare(0, k.size(), k) == 0 &&
+                        scope[k.size()] == '.'))) {
+      best = &route;
+      best_len = k.size();
+    }
+  return best ? *best : FeedRoute();
 }
 
 void set_play_policy(cvc::app &app, PlayPolicy policy) {

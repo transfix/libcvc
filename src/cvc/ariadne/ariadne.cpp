@@ -51,6 +51,7 @@
 #include <cvc/ariadne/sandbox.h>       // SH12: a document from a file or the network, default deny
 #include <cvc/ariadne/sandbox_calls.h> // SH17c: the call gate for its host verbs
 #include <cvc/ariadne/sandbox_move.h>  // SH17f: a running application moved out
+#include <cvc/ariadne/sandbox_players.h>   // SH17d-7b: ... its players' media decoded there
 #include <cvc/ariadne/sandbox_process.h>   // SH17a: ... in a process of its own
 #include <cvc/ariadne/sandbox_programs.h>  // SH17c: ... and its programs there
 #include <cvc/ariadne/sandbox_rasters.h>   // SH17d-5: ... and its rasters painted there
@@ -3924,6 +3925,8 @@ struct Runtime::Impl {
     std::unique_ptr<SandboxReplica> replica;
     // SH17d its data, decoded in that process: the route the data store sends its requests to.
     std::shared_ptr<SandboxDecodeRoute> decodes;
+    // SH17d-7b its players' media, decoded in that process: the route its players' feeds ask.
+    std::shared_ptr<SandboxPlayerRoute> players;
     bool not_isolated = false;
     std::shared_ptr<const ProcessesSpec> processes;
     std::string stopped;
@@ -10070,23 +10073,34 @@ bool Runtime::Impl::icons_apart(const std::string &scope) {
 }
 
 std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
-  if (!sandboxes_)
-    sandboxes_ = std::make_unique<SandboxLauncher>(sandbox_options_);
+  if (!sandboxes_) {
+    // SH17d-7b (SH17-Q17) a shell that plays media starts ari-sandbox-media where it is installed
+    // beside ari-sandbox, so its applications' players decode in their processes; else ari-sandbox,
+    // whose players fail, saying it plays no media.
+    SandboxOptions o = sandbox_options_;
+    if (o.binary.empty() && media::have_player_factory(app))
+      o.binary = sandbox_binary("ari-sandbox-media");
+    sandboxes_ = std::make_unique<SandboxLauncher>(o);
+  }
   sandboxes_->set_max_processes(
       slot.processes ? processes_of(*slot.processes, slot.parent_scope).max : kSandboxMaxDefault);
   std::string why;
   slot.process = sandboxes_->start(slot.as, &why);
   slot.responding = true;
   // SH17d what it binds is decoded in its process: the store sends its scope's requests there, the
-  // image cache its widgets' pictures, and its scene's nodes the files they name (SH17d-6).
+  // image cache its widgets' pictures, its scene's nodes the files they name (SH17d-6), and its
+  // players their media (SH17d-7b).
   if (!slot.decodes) {
     slot.decodes = std::make_shared<SandboxDecodeRoute>();
+    slot.players = std::make_shared<SandboxPlayerRoute>(slot.decodes);
     const std::string scope = resolve_bind(slot.parent_scope, "includes." + slot.as);
     DataStore::of(app)->set_decode_route(scope, SandboxDecodeRoute::route_of(slot.decodes));
     image_cache().set_decode_route(scope, SandboxDecodeRoute::picture_route_of(slot.decodes));
     set_scene_source_route(app, scope, SandboxDecodeRoute::scene_route_of(slot.decodes));
+    media::set_player_route(app, scope, SandboxPlayerRoute::route_of(slot.players));
   }
   slot.decodes->set_process(slot.process);
+  slot.players->set_process(slot.process);
   return slot.process ? std::string() : why;
 }
 
@@ -10154,6 +10168,8 @@ void Runtime::Impl::stop_sandboxed(const std::string &sub, MountSlot &slot,
   slot.process.reset();
   if (slot.decodes) // a decode in progress fails; what it held stays the store's
     slot.decodes->set_process(nullptr);
+  if (slot.players) // SH17d-7b its players fail, saying it stopped
+    slot.players->set_process(nullptr);
   slot.holding = false;
   slot.stopped = why.empty() ? std::string("it stopped") : why;
   if (slot.hang_notice != 0)
@@ -18332,6 +18348,11 @@ SandboxReplica *Runtime::sandbox_replica(const std::string &scope) const {
 std::shared_ptr<SandboxDecodeRoute> Runtime::sandbox_decodes(const std::string &scope) const {
   const auto s = m_->mount_slots_.find(scope);
   return s == m_->mount_slots_.end() ? nullptr : s->second.decodes;
+}
+
+std::shared_ptr<SandboxPlayerRoute> Runtime::sandbox_players(const std::string &scope) const {
+  const auto s = m_->mount_slots_.find(scope);
+  return s == m_->mount_slots_.end() ? nullptr : s->second.players;
 }
 
 std::shared_ptr<SandboxDecodeOnly> Runtime::sandbox_decode_only() const { return m_->decode_only_; }

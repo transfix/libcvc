@@ -49,8 +49,11 @@
 #include <cvc/ariadne/data.h>
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/media.h>
+#include <cvc/ariadne/media_feed.h>
+#include <cvc/ariadne/media_player.h>
 #include <cvc/ariadne/mount_write_gate.h>
 #include <cvc/ariadne/sandbox.h>
+#include <cvc/ariadne/sandbox_players.h>
 #include <cvc/ariadne/sandbox_process.h>
 #include <cvc/ariadne/sandbox_readers.h>
 #include <cvc/ariadne/sandbox_replica.h>
@@ -1350,6 +1353,45 @@ TEST_F(Shell, ItsPicturesAreDecodedInItsProcessAndCountAgainstItsMemory) {
     return std::atof(val(app, "ui.shell.ariadne.apps.boxed.budget.memory").c_str()) >=
            1000.0 * 1000 * 4;
   })) << val(app, "ui.shell.ariadne.apps.boxed.budget.memory");
+}
+
+// SH17d-7b a video its widget plays is decoded in its process: the Runtime gives the widget's
+// player its mount's route (PlayerSource::feed), and a feed from it opens there, in
+// ari-sandbox-test's scripted player (the factory here stands in for cvcMedia's presenter).
+TEST_F(Shell, ItsVideosAreDecodedInItsProcess) {
+  namespace am = cvc::ariadne::media;
+  be.pictures = true;
+  am::set_play_policy(app, am::PlayPolicy::Always); // over SSH too: nothing plays sound here
+  std::vector<std::string> made; // each player's scope, and what its feed's open said
+  am::register_player_factory(app, [&made](const am::PlayerSource &src) {
+    std::string said = "no route";
+    if (src.feed) {
+      am::FeedOptions o;
+      o.box_w = 64;
+      o.box_h = 36;
+      am::FeedOpened opened;
+      std::string why;
+      const std::unique_ptr<am::MediaFeed> f = src.feed();
+      said = f->open("test-feed duration=1", o, opened, why) ? "opened" : why;
+    }
+    made.push_back(src.scope + ": " + said);
+    return std::unique_ptr<am::Player>();
+  });
+  start();
+  const fs::path doc = write_doc(dir, "apps/boxed.ari",
+                                 boxed_doc("Boxed") + "      - video: clip\n"
+                                                      "        src: cvc://clip.webm\n"
+                                                      "        size: [64, 36]\n");
+  cvc::state::instance(app)("ui.shell.apps.boxed.uri").value(doc.generic_string());
+  ASSERT_TRUE(pump_until([&] { return status() == "open" && rt().sandbox_replica(sub); }))
+      << status() << ": " << error();
+  ASSERT_TRUE(pump_until([&] { return !made.empty(); })) << "no player made";
+  EXPECT_EQ(made.front(), sub + ": opened");
+  const std::shared_ptr<ca::SandboxPlayerRoute> route = rt().sandbox_players(sub);
+  ASSERT_TRUE(route);
+  EXPECT_EQ(route->stats().opened, 1u) << "opened in its process";
+  // The shell's own scope has no route: a video of the shell's is not sent to any process.
+  EXPECT_FALSE(static_cast<bool>(am::player_route(app, "ui.shell")));
 }
 
 // SH17d-4b an application's icon in the shell's Apps menu (the set a program wrote from its

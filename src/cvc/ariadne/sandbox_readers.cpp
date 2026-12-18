@@ -231,6 +231,11 @@ SandboxDecodeStats SandboxDecodeRoute::stats() const {
   return m_->stats;
 }
 
+std::shared_ptr<SandboxBuffers> SandboxDecodeRoute::buffers() const {
+  std::lock_guard<std::mutex> l(m_->mu);
+  return m_->buffers;
+}
+
 namespace {
 
 // Whatever comes back, or none, the process may drop what it offered for `job` once the shell is

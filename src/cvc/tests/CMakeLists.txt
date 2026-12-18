@@ -114,6 +114,8 @@ if(NOT EMSCRIPTEN AND CVC_SANDBOX_PROCESSES_ENABLED)
   add_executable(ariadne_sandbox_buffers_test ariadne_sandbox_buffers_test.cpp)
   # SH17d: a sandboxed mount's data decoded in its process, and what the shell refuses of it.
   add_executable(ariadne_sandbox_readers_test ariadne_sandbox_readers_test.cpp)
+  # SH17d-7b: its players' media decoded in its process (ari-sandbox-test's scripted feed).
+  add_executable(ariadne_sandbox_players_test ariadne_sandbox_players_test.cpp)
   # SH17f: a running application moved out to its own process (4.14).
   add_executable(ariadne_sandbox_move_test ariadne_sandbox_move_test.cpp)
 endif()
@@ -913,7 +915,7 @@ endif()
 if(TARGET ariadne_sandbox_process_test)
   list(APPEND TEST_TARGETS ariadne_sandbox_process_test ariadne_sandbox_replica_test
        state_transport_pipe_test ariadne_sandbox_programs_test ariadne_sandbox_buffers_test
-       ariadne_sandbox_readers_test ariadne_sandbox_move_test)
+       ariadne_sandbox_readers_test ariadne_sandbox_players_test ariadne_sandbox_move_test)
 endif()
 if(TARGET state_exec_bench)
   list(APPEND TEST_TARGETS state_exec_bench)
@@ -1348,6 +1350,9 @@ if(TARGET ariadne_sandbox_process_test)
   target_link_libraries(ariadne_sandbox_readers_test PRIVATE cvc GTest::gtest GTest::gtest_main)
   target_compile_features(ariadne_sandbox_readers_test PRIVATE cxx_std_20)
   add_dependencies(ariadne_sandbox_readers_test ari-sandbox ari-sandbox-test)
+  target_link_libraries(ariadne_sandbox_players_test PRIVATE cvc GTest::gtest GTest::gtest_main)
+  target_compile_features(ariadne_sandbox_players_test PRIVATE cxx_std_20)
+  add_dependencies(ariadne_sandbox_players_test ari-sandbox ari-sandbox-test)
 endif()
 
 if(TARGET net_engine_test)
@@ -3859,6 +3864,7 @@ if(TARGET ariadne_sandbox_process_test)
   cvc_discover_tests(state_transport_pipe_test)
   cvc_discover_tests(ariadne_sandbox_buffers_test)
   cvc_discover_tests(ariadne_sandbox_readers_test PROPERTIES TIMEOUT 600)
+  cvc_discover_tests(ariadne_sandbox_players_test PROPERTIES TIMEOUT 600)
 endif()
 if(TARGET net_engine_test)
   # The fan-out case connects 6000 loopback clients (12000 descriptors; it lowers N to fit the
