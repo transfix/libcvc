@@ -4212,6 +4212,9 @@ Each reads and writes one node with no other write between: not another program,
 - `status` is `"delivered"`, or `"error"`; a channel whose home refused the message adds
   `reason`.
 - `msg-recv` of a future waits for it, as `await` does.
+- `msg-pending` of a channel whose home is another execution group (a document channel, from one
+  of an isolated document's action or spawn groups, [ARIADNE.md](ARIADNE.md) 2.5) gives the count
+  that group published at the end of its last pump.
 - A program that is a single `msg-recv` call, standing in no other form, is an error: the call
   needs a form around it to take its value.
 
@@ -4237,9 +4240,9 @@ Each reads and writes one node with no other write between: not another program,
 | `(fork)` | the child's pid in the parent, 0 in the child |
 | `(self-pid)`, `(self-uid)` | the program's pid; its user id |
 | `(kill pid)`, `(pause pid)`, `(resume pid)` | true when done or requested; false for a pid the program cannot reach |
-| `(ps)` | a list of `{pid name status priority uid steps scope owner}` |
+| `(ps)` | a list of `{pid name status priority uid steps scope owner}`: its own execution group's processes in pid order, then those in its document's other groups, in pid order |
 | `(inspect pid)` | a dict of the process's status, budgets and use, or nil |
-| `(set-priority [pid] p)` | true when applied, false for a pid the program cannot see |
+| `(set-priority [pid] p)` | true when applied, or requested for a process in another execution group; false for a pid the program cannot see |
 | `(get-priority [pid])` | `{base effective floor policy}`, or nil |
 
 - A program sees and controls only its document's processes, its mounts' included.
@@ -4259,8 +4262,17 @@ Each reads and writes one node with no other write between: not another program,
 - `fork` inside `with-lock` is a `LockError`.
 - A priority is an int from -20 to 19; anything else is a `ValueError`. Raising a process past
   its floor or the caller's is a `PermissionError`.
-- A sandboxed program sees only its scope's processes, and has at most 64 live ones. Its
-  `spawn-isolated` is a `PermissionError`, and `(has? "spawn-isolated")` is false.
+- In another execution group, `kill`, `pause`, `resume`, `inspect` and `ps` reach the processes
+  with the program's owner, and `set-priority` and `get-priority` only the live ones that also
+  have its uid. `ps`, `inspect` and `get-priority` give the rows that group last published.
+  `set-priority` raises for a raise past the floors those rows give; the group checks the change
+  again when it applies it, and leaves the priority as it was, silently, when the process cannot
+  take it.
+- A sandboxed program sees only its scope's processes in its own execution group, and has at most 64
+  live ones. Its `kill`, `pause`, `resume`, `set-priority` and `get-priority` of another's process
+  are a `PermissionError`, and of a pid its group does not have give false (nil for `get-priority`),
+  or a `PermissionError` where the host knows the pid is another's. Its `spawn-isolated` is a
+  `PermissionError`, and `(has? "spawn-isolated")` is false.
 
 #### Time and budgets
 

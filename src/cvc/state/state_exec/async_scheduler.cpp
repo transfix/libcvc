@@ -1593,10 +1593,13 @@ int async_scheduler::deliver_home(const std::string &path, const value_t &msg, b
   // and counted; an uncapped one (rehomed: its old home had accepted it) goes past the cap.
   if (woken == 0 && remote == 0) {
     auto &q = pending_messages_[path];
-    if (uncapped || max_pending_messages == 0 || q.size() < max_pending_messages)
+    if (uncapped || max_pending_messages == 0 || q.size() < max_pending_messages) {
       q.push_back(msg);
-    else
+      if (routing_on())
+        pending_changed_.note(path, q.size()); // for the next publish (MS-11)
+    } else {
       ingress_counts_.pending_dropped.fetch_add(1, std::memory_order_relaxed);
+    }
   }
   return woken + static_cast<int>(remote);
 }
@@ -1635,18 +1638,100 @@ std::optional<value_t> async_scheduler::pop_pending_message(const std::string &p
     return std::nullopt;
   auto msg = std::move(it->second.front());
   it->second.pop_front();
+  if (routing_on())
+    pending_changed_.note(path, it->second.size()); // MS-11
   if (it->second.empty())
     pending_messages_.erase(it);
   return msg;
 }
 
 std::size_t async_scheduler::pending_message_count(const std::string &path) const {
-  if (homed_elsewhere(path, nullptr))
-    return 0; // at its home (S2c reads the home's published count, MS-11)
+  // A key homed in another group: the count its home last published, at most a pump stale
+  // (MS-11, S2c-report D4); 0 once that home is closed. The home is the cache's, as every message
+  // operation's here.
+  if (group_ref home; homed_elsewhere(path, &home)) {
+    std::size_t n = 0;
+    home.visit([&](async_scheduler &s) { n = s.published_pending(path); });
+    return n;
+  }
   auto it = pending_messages_.find(path);
   if (it == pending_messages_.end())
     return 0;
   return it->second.size();
+}
+
+std::size_t async_scheduler::published_pending(const std::string &key) const {
+  std::lock_guard<std::mutex> lock(pub_mu_);
+  const auto it = pub_pending_.find(key);
+  return it == pub_pending_.end() ? 0 : it->second;
+}
+
+bool async_scheduler::has_published_pending() const {
+  std::lock_guard<std::mutex> lock(pub_mu_);
+  return !pub_pending_.empty();
+}
+
+void async_scheduler::publish_pending() {
+  // publish_info's (a router set), at the run loop's end. Off, nothing reads the counts (no group
+  // has a key homed elsewhere: RT-1) and nothing is recorded: what was published goes.
+  pending_record &r = pending_changed_;
+  if (!routing_on()) {
+    if (!r.keys.empty())
+      r.keys.clear();
+    if (r.on) {
+      try {
+        std::unordered_map<std::string, std::size_t> old; // MSVC's empty map allocates
+        {
+          std::lock_guard<std::mutex> lock(pub_mu_);
+          old.swap(pub_pending_); // freed outside the lock
+        }
+      } catch (...) {
+        // No memory for it (it must not throw out of publish_info; R2a N-3): freed under the lock.
+        std::lock_guard<std::mutex> lock(pub_mu_);
+        pub_pending_.clear();
+      }
+      r.on = false;
+    }
+    return;
+  }
+  const std::uint64_t epoch = router_->epoch();
+  try {
+    if (!r.on || r.all || epoch != r.epoch) {
+      // Every key: their FIFOs may have changed unrecorded since the last publish. The router is
+      // off only while no group but group 0 registered (no reader), and that ends with an epoch
+      // move; the registration that turns it on posts group 0 a no-op so that group 0, which
+      // may have nothing else to run, publishes at its next run loop (register_prefix; R2b SF-2).
+      std::unordered_map<std::string, std::size_t> counts;
+      for (const auto &[key, q] : pending_messages_)
+        if (!q.empty() && key.find('#') == std::string::npos)
+          counts.emplace(key, q.size());
+      std::lock_guard<std::mutex> lock(pub_mu_);
+      pub_pending_.swap(counts); // the old counts are freed after the lock, as counts goes
+    } else if (!r.keys.empty()) {
+      // The changed keys, a zero erasing; a new key's node moves over (no allocation under the
+      // lock but a rehash).
+      std::lock_guard<std::mutex> lock(pub_mu_);
+      for (auto it = r.keys.begin(); it != r.keys.end();) {
+        const auto at = it++;
+        if (at->second == 0)
+          pub_pending_.erase(at->first);
+        else if (const auto p = pub_pending_.find(at->first); p != pub_pending_.end())
+          p->second = at->second;
+        else
+          pub_pending_.insert(r.keys.extract(at));
+      }
+    }
+    if (!r.keys.empty())
+      r.keys.clear();
+    r.on = true;
+    r.all = false;
+    r.epoch = epoch;
+  } catch (...) {
+    // No memory (it must not throw out of publish_info): the next publish takes every key.
+    r.keys.clear();
+    r.on = true; // what was published (partly updated) goes once the router is off
+    r.all = true;
+  }
 }
 
 std::size_t async_scheduler::total_pending_messages() const {
@@ -1764,6 +1849,7 @@ async_scheduler::ingress_stats async_scheduler::ingress_counters() const noexcep
   s.control_refused = get(c.control_refused);
   s.throw_dropped = get(c.throw_dropped);
   s.destroy_dropped = get(c.destroy_dropped);
+  s.priority_refused = get(c.priority_refused);
   return s;
 }
 
@@ -2195,6 +2281,8 @@ void async_scheduler::park_restored_receiver(process &p) {
     p.recv_deadline.reset();
     procs_.set_status(p, process_status::ready);
     queue->second.pop_front();
+    if (routing_on())
+      pending_changed_.note(key, queue->second.size()); // MS-11
     if (queue->second.empty())
       pending_messages_.erase(queue);
   } else if (routing_on()) {
@@ -2914,6 +3002,8 @@ std::vector<family_messages> async_scheduler::take_pending_messages(
     if (drop < q.size())
       since.push_back({it->first, std::vector<value_t>(
                                       q.begin() + static_cast<std::ptrdiff_t>(drop), q.end())});
+    if (routing_on())
+      pending_changed_.note(it->first, 0); // MS-11
     it = pending_messages_.erase(it);
   }
   std::sort(since.begin(), since.end(),
@@ -3070,24 +3160,63 @@ std::optional<priority_info> async_scheduler::get_priority(int pid) const {
 priority_change async_scheduler::set_priority_checked(int caller_pid, int pid, int priority) {
   verify_pump_owner(*this, "async_scheduler::set_priority_checked");
   const process *caller = procs_.find(caller_pid);
-  const process *target = procs_.find(pid);
-  if (!caller || !target)
+  if (!caller)
     return priority_change::unknown;
-  const priority_change r =
-      detail::check_priority_change(*caller, *target, priority, live_in(procs_));
-  if (r == priority_change::applied)
-    set_priority(pid, priority);
-  return r;
+  if (const process *target = procs_.find(pid)) {
+    const priority_change r =
+        detail::check_priority_change(*caller, *target, priority, live_in(procs_));
+    if (r == priority_change::applied)
+      set_priority(pid, priority);
+    return r;
+  }
+  // S2c (S2-Q8, LG-4): a pid in another group of the caller's owner, by its directory entry (never
+  // home_of: RT-1). The caller's side checks the published row: a refusal is the caller's
+  // PermissionError. A pid made since its group's last publish has no row yet: posted, and the
+  // target's check decides. A moved-away pid is unknown until Stage M forwards the checked kind
+  // (D6). `applied` means requested, as kill's #t does across groups.
+  const std::optional<directory_entry> e =
+      router_ && !caller->owner.empty() ? router_->directory().find(pid) : std::nullopt;
+  if (!e || e->moved || e->owner != caller->owner)
+    return priority_change::unknown;
+  caller_identity who = detail::identity_of(*caller);
+  // An entry naming this group is a pid on its way in (a spawn or an adopt queued here): its row,
+  // if any, is an arriving one, and the command queues behind it (control_as's R3-mid C-3).
+  if (const std::optional<published_process> row = router_->info(pid)) {
+    const priority_change r = detail::check_priority_change(who, *row, priority);
+    if (r != priority_change::applied)
+      return r;
+  }
+  control_cmd cmd;
+  cmd.what = control_cmd::kind::set_priority_as;
+  cmd.value = priority;
+  cmd.caller = std::make_shared<const caller_identity>(std::move(who));
+  // Posted with no lock held (the router follows the directory, and a move's forwarding).
+  return router_->post_control(pid, std::move(cmd)) ? priority_change::applied
+                                                    : priority_change::unknown;
 }
 
 std::optional<priority_info> async_scheduler::get_priority_as(int caller_pid, int pid) const {
-  if (caller_pid != pid) { // a caller's own pid is always visible to it
-    const process *caller = procs_.find(caller_pid);
-    const process *target = procs_.find(pid);
-    if (!caller || !target || !detail::visible_to(*caller, *target, live_in(procs_)))
-      return std::nullopt;
+  if (caller_pid == pid || procs_.find(pid)) {
+    if (caller_pid != pid) { // a caller's own pid is always visible to it
+      const process *caller = procs_.find(caller_pid);
+      const process *target = procs_.find(pid);
+      if (!caller || !target || !detail::visible_to(*caller, *target, live_in(procs_)))
+        return std::nullopt;
+    }
+    return get_priority(pid);
   }
-  return get_priority(pid);
+  // S2c (S2-Q8): a pid in another group, by set_priority_checked's rule, from its published row
+  // (S2-Q9: as of its group's last publish); nil before its first one.
+  const process *caller = procs_.find(caller_pid);
+  const std::optional<directory_entry> e =
+      caller && router_ && !caller->owner.empty() ? router_->directory().find(pid) : std::nullopt;
+  if (!e || e->moved || e->owner != caller->owner)
+    return std::nullopt;
+  const std::optional<published_process> row = router_->info(pid);
+  if (!row || !detail::visible_to(detail::identity_of(*caller), *row))
+    return std::nullopt;
+  return priority_info{row->base_priority, row->effective_priority, row->floor, row->policy,
+                       row->floor_explicit};
 }
 
 bool async_scheduler::set_priority_floor(int pid, int floor) {
@@ -3169,7 +3298,12 @@ void async_scheduler::apply_control(int pid, control_cmd &cmd, bool &counted_out
   if (const process *here = router_ && follows_pid(cmd.what) ? procs_.find(pid) : nullptr;
       router_ && follows_pid(cmd.what) && (!here || is_finished(here->status)))
     if (const std::optional<directory_entry> e = router_->directory().find(pid); e && e->moved) {
-      settle(router_->forward_moved_away(*e, cmd)); // one that throws: refused by the batch
+      const bool forwarded = router_->forward_moved_away(*e, cmd); // a throw: refused by the batch
+      // A set_priority_as, which the forwarder does not take (control_cmd), is settled false and
+      // counted as a refusal at its target is (S2-Q8; R2b N-1).
+      if (!forwarded && cmd.what == control_cmd::kind::set_priority_as)
+        ingress_counts_.priority_refused.fetch_add(1, std::memory_order_relaxed);
+      settle(forwarded);
       return;
     }
   bool applied = false;
@@ -3201,6 +3335,19 @@ void async_scheduler::apply_control(int pid, control_cmd &cmd, bool &counted_out
     case control_cmd::kind::move:
       applied = cmd.move && apply_move(pid, *cmd.move); // Stage 3 (S3-Q7)
       break;
+    case control_cmd::kind::set_priority_as: {
+      // S2c (S2-Q8): a program's set-priority from another group, checked again here against the
+      // live table. A refusal here is silent and counted in priority_refused, not control_refused
+      // (a command refused before this check, by a throw or the destructor, is counted there).
+      const process *target = cmd.caller ? procs_.find(pid) : nullptr;
+      if (target && !is_finished(target->status) &&
+          detail::check_priority_change(*cmd.caller, *target, cmd.value) ==
+              priority_change::applied)
+        applied = set_priority(pid, cmd.value);
+      else
+        ingress_counts_.priority_refused.fetch_add(1, std::memory_order_relaxed);
+      break;
+    }
     }
   } catch (...) {
     // A kill (or a SIGKILL) that throws has still killed its process (kill_process; R0-final), and
