@@ -1,0 +1,205 @@
+# Ariadne document coverage for any repository with .ari documents (transfix/workstreams
+# ariadne-coverage, ACV-9; docs/ARIADNE.md section 13, "Document coverage").
+#
+# The caller runs its document tests as it already does, with CVC_ARI_COVERAGE set, and uploads
+# that directory as an artifact. This workflow then does for the caller what
+# package-linux / libcvc-release does for libcvc's own documents (ACV-6), with the same script,
+# tools/ari_coverage/ci_lane.sh:
+#
+# - `ari coverage report --strict` over the caller's code_base.txt (the format is described in
+#   libcvc's tools/ari_coverage/code_base.txt), and again without --strict for the gap;
+# - genhtml's pages, as the artifact `ari-coverage-html`;
+# - the summary in the job summary;
+# - the lcov to Codecov under flag `ariadne-dsl`, with the caller's CODECOV_TOKEN if it has one
+#   (a refused upload never fails the job);
+# - and a gate, report-only while `min` is empty (ACV-D5: report-only for two weeks, then the
+#   measured figure minus 1 pp, raised monthly).
+#
+# Every Ariadne host (ari, arigl, ariglx, ari-media, arix, arisrvx) of libcvc 4.0.19 or newer
+# writes a shard per app when CVC_ARI_COVERAGE names a directory, so the caller's commands do not
+# change. A caller:
+#
+#   jobs:
+#     test:
+#       steps:
+#         - name: The document tests
+#           env:
+#             CVC_ARI_COVERAGE: ${{ runner.temp }}/aricov
+#           run: bash tests/run.sh
+#         - name: Upload the Ariadne coverage shards
+#           if: ${{ !cancelled() }}
+#           uses: actions/upload-artifact@v4
+#           with:
+#             name: ari-coverage-shards
+#             path: ${{ runner.temp }}/aricov
+#             if-no-files-found: ignore
+#             retention-days: 7
+#     ari-coverage:
+#       needs: test
+#       if: ${{ !cancelled() }}
+#       uses: transfix/libcvc/.github/workflows/ari-coverage.yml@master
+#       with:
+#         code-base: ci/ari_coverage/code_base.txt
+#       secrets: inherit
+#
+# The shards name each document by its absolute path on the test runner. On GitHub's hosted
+# runners every job of a repository checks it out at the same path, so the report finds them
+# under its own checkout. A test that runs a copy of a document elsewhere counts there, not at
+# the source; `map` rewrites such a path (FROM=TO, one a line). Documents outside the checkout
+# (an installed component library, a temporary copy) are left out, with a warning.
+#
+# DSL lines, branches and functions are counted by hosts released after 4.0.19, which carry
+# transfix/libcvc#1921; with 4.0.19's they read "not measured", and the figures are the
+# document layer's.
+name: Ariadne document coverage
+
+on:
+  workflow_call:
+    inputs:
+      code-base:
+        description: The caller's code_base.txt (gate/report/exclude lines of globs), relative to its checkout.
+        type: string
+        required: true
+      shards-artifact:
+        description: The artifact holding the CVC_ARI_COVERAGE directory of the caller's test job.
+        type: string
+        default: ari-coverage-shards
+      root:
+        description: The directory, within the checkout, that the code base's globs and the lcov's paths are relative to.
+        type: string
+        default: '.'
+      map:
+        description: FROM=TO path rewrites for the report, one a line (an installed or copied path to the source's).
+        type: string
+        default: ''
+      min:
+        description: The gated document % below which the job fails. Empty is report-only.
+        type: string
+        default: ''
+      ari:
+        description: The cvcpkg package spec of the host that writes the report; libcvc 4.0.19 or newer.
+        type: string
+        default: ari
+      title:
+        description: The pages' title and the job summary's heading.
+        type: string
+        default: Ariadne document coverage
+      flag:
+        description: The Codecov flag.
+        type: string
+        default: ariadne-dsl
+      codecov:
+        description: Upload the lcov to Codecov.
+        type: boolean
+        default: true
+      runs-on:
+        description: The runner. GitHub-hosted Linux, so the shards' paths match the checkout.
+        type: string
+        default: ubuntu-24.04
+      libcvc-ref:
+        description: The transfix/libcvc ref the script and the cvcpkg installer come from; the ref in `uses:`.
+        type: string
+        default: master
+    secrets:
+      CODECOV_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  report:
+    name: Ariadne document coverage
+    runs-on: ${{ inputs.runs-on }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The script and libcvc's cvcpkg installer step, from the ref the caller names.
+      - name: Check out libcvc's coverage script
+        uses: actions/checkout@v4
+        with:
+          repository: transfix/libcvc
+          ref: ${{ inputs.libcvc-ref }}
+          path: .ari-coverage-libcvc
+          sparse-checkout: |
+            tools/ari_coverage
+            .github/actions/cvcpkg-cli
+
+      - name: Install the cvcpkg CLI
+        uses: ./.ari-coverage-libcvc/.github/actions/cvcpkg-cli
+
+      # The host that reads the documents and the shards, and lcov for genhtml, each in a prefix
+      # of its own, as the callers install their hosts.
+      - name: Install ari and lcov (cvcpkg)
+        shell: bash
+        env:
+          ARI_SPEC: ${{ inputs.ari }}
+        run: |
+          set -euo pipefail
+          cvcpkg install "$ARI_SPEC" --prefix "$RUNNER_TEMP/ari" --config release --link shared \
+            --no-fallback-to-source
+          cvcpkg install lcov --prefix "$RUNNER_TEMP/lcov" --config release --link shared
+          "$RUNNER_TEMP/lcov/bin/genhtml" --version
+          "$RUNNER_TEMP/ari/bin/ari" coverage --help >/dev/null ||
+            { echo "::error::this ari has no 'ari coverage report': it needs libcvc 4.0.19 or newer"; exit 1; }
+
+      - name: Download the coverage shards
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.shards-artifact }}
+          path: ${{ runner.temp }}/aricov
+
+      - name: Ariadne document coverage report
+        shell: bash
+        env:
+          CODE_BASE: ${{ inputs.code-base }}
+          ROOT: ${{ inputs.root }}
+          MAP: ${{ inputs.map }}
+          TITLE: ${{ inputs.title }}
+        run: |
+          set -euo pipefail
+          map=()
+          while IFS= read -r m; do
+            [ -n "$m" ] && map+=(--map "$m")
+          done <<< "$MAP"
+          bash .ari-coverage-libcvc/tools/ari_coverage/ci_lane.sh report \
+            --ari "$RUNNER_TEMP/ari/bin/ari" \
+            --code-base "$CODE_BASE" \
+            --shards "$RUNNER_TEMP/aricov" \
+            --root "$ROOT" \
+            --genhtml "$RUNNER_TEMP/lcov/bin/genhtml" \
+            --title "$TITLE" \
+            ${map[@]+"${map[@]}"} \
+            --out "$RUNNER_TEMP/aricov-report"
+
+      - name: Upload the Ariadne document coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: ari-coverage-html
+          path: ${{ runner.temp }}/aricov-report/
+          if-no-files-found: error
+          retention-days: 30
+
+      # Only the lcov file: no search, no gcov plugin, no line fixes (they are for C-like
+      # sources). Without a token Codecov refuses it, and the job goes on.
+      - name: Upload Ariadne document coverage to Codecov
+        if: inputs.codecov
+        uses: codecov/codecov-action@v4
+        with:
+          files: ${{ runner.temp }}/aricov-report/ari-coverage.info
+          flags: ${{ inputs.flag }}
+          name: ${{ inputs.flag }}
+          disable_search: true
+          disable_file_fixes: true
+          plugins: noop
+          fail_ci_if_error: false
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Enforce Ariadne document coverage gate
+        shell: bash
+        env:
+          ARI_COVERAGE_MIN: ${{ inputs.min }}
+        run: |
+          bash .ari-coverage-libcvc/tools/ari_coverage/ci_lane.sh gate \
+            --summary "$RUNNER_TEMP/aricov-report/summary.md"

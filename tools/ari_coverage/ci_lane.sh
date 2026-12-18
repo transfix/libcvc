@@ -19,7 +19,8 @@
 #   $ARI_COVERAGE_MIN). With no minimum it only reports, as ACV-D5's first two weeks do.
 #
 # Plain bash, `ari` and lcov's genhtml, and no path of libcvc's own, so that another repository's
-# CI (ACV-9) can run it with its own code_base.txt and a released `ari`.
+# CI can run it with its own code_base.txt and a released `ari`: .github/workflows/ari-coverage.yml
+# (ACV-9) does, for any repository that calls it.
 set -euo pipefail
 
 usage() {
@@ -49,6 +50,10 @@ report() {
     esac
   done
   [ -n "$ari" ] && [ -n "$code_base" ] && [ -n "$shards" ] && [ -n "$out" ] || usage
+  # Absolute and without a trailing "/.": the shards name documents by absolute path, and the
+  # report takes those under the root as its own.
+  [ -d "$root" ] || { echo "::error::No root directory $root"; return 1; }
+  root=$(cd "$root" && pwd)
 
   local n
   n=$(find "$shards" -maxdepth 1 -type f -name '*.json' 2>/dev/null | wc -l)
@@ -62,10 +67,10 @@ report() {
   out=$(cd "$out" && pwd)
   # The gated figure, strict (ACV-D3); then the same without --strict, for the gap between them.
   "$ari" coverage report --code-base "$code_base" --shards "$shards" --root "$root" \
-    ${map[@]+"${map[@]}"} --strict --test-name ariadne-dsl \
+    ${map[@]+"${map[@]}"} --strict --test-name ariadne_dsl \
     --lcov "$out/ari-coverage.info" --summary "$out/summary.md"
   "$ari" coverage report --code-base "$code_base" --shards "$shards" --root "$root" \
-    ${map[@]+"${map[@]}"} --test-name ariadne-dsl-loose \
+    ${map[@]+"${map[@]}"} --test-name ariadne_dsl_loose \
     --lcov "$out/ari-coverage-loose.info" --summary "$out/summary-loose.md"
 
   local strict loose
@@ -84,9 +89,9 @@ report() {
 
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     {
-      # The report's summary, its title a level down and its per-file table folded away.
-      awk '
-        NR == 1 && /^# / { print "## Ariadne document and DSL coverage (ACV-6)"; next }
+      # The report's summary under --title, a level down, and its per-file table folded away.
+      awk -v title="$title" '
+        NR == 1 && /^# / { print "## " title; next }
         /^\| File \|/ { print "<details><summary>Per file</summary>\n"; folded = 1 }
         folded && !/^\|/ { print "\n</details>"; folded = 0 }
         { print }

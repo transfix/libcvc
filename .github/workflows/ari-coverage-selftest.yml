@@ -1,0 +1,71 @@
+# A check of ari-coverage.yml, the reusable Ariadne document coverage workflow (ACV-9), the way
+# another repository calls it: a released `ari` from cvcpkg runs a few of libcvc's documents with
+# CVC_ARI_COVERAGE set, the shards go up as an artifact, and the workflow, at this commit, reports
+# them over tools/ari_coverage/code_base.txt.
+#
+# It checks the plumbing, not libcvc's figure (package-linux / libcvc-release measures that), so it
+# sends nothing to Codecov. The documents are this commit's and the host is the newest release,
+# so a document test that fails here is a warning; a run that writes no shard fails.
+name: Ariadne coverage workflow check
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/ari-coverage.yml
+      - .github/workflows/ari-coverage-selftest.yml
+      - tools/ari_coverage/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ari-coverage-selftest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Document tests with coverage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the cvcpkg CLI
+        uses: ./.github/actions/cvcpkg-cli
+
+      - name: Install ari (cvcpkg)
+        run: |
+          set -euo pipefail
+          cvcpkg install ari --prefix "$RUNNER_TEMP/ari" --config release --link shared \
+            --no-fallback-to-source
+
+      - name: The document tests
+        env:
+          CVC_ARI_COVERAGE: ${{ runner.temp }}/aricov
+        run: |
+          set -uo pipefail
+          mkdir -p "$CVC_ARI_COVERAGE"
+          for doc in src/ari/tests/chat_component.ari src/ari/tests/processes_component.ari \
+                     examples/ariadne/documents/dev_tools.ari; do
+            "$RUNNER_TEMP/ari/bin/ari" test --component-path "$GITHUB_WORKSPACE/src/cvc/ariadne" "$doc" ||
+              echo "::warning::ari test $doc failed with the released ari"
+          done
+          ls "$CVC_ARI_COVERAGE"
+
+      - name: Upload the Ariadne coverage shards
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ari-coverage-shards
+          path: ${{ runner.temp }}/aricov
+          if-no-files-found: error
+          retention-days: 7
+
+  ari-coverage:
+    needs: test
+    uses: ./.github/workflows/ari-coverage.yml
+    with:
+      code-base: tools/ari_coverage/code_base.txt
+      libcvc-ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      title: Ariadne coverage workflow check (libcvc documents, released ari)
+      codecov: false
