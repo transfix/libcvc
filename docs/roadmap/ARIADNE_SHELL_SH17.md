@@ -843,6 +843,8 @@ SH17d's readers read from memory (4.6).
     - the clock;
     - `exit_group`.
   - `clone3` returns `ENOSYS`, so glibc falls back to the `clone` the filter can check.
+  - Another architecture's calls (i386's and x32's on x86-64) end the process, so their compat
+    calls are no way round it.
   - Nothing that opens a file or a socket, executes a program, forks a process, or traces or
     signals another process.
 - **Landlock** (kernel 5.13 and later), where namespaces are not available: a ruleset that grants
@@ -854,10 +856,14 @@ SH17d's readers read from memory (4.6).
   - `RLIMIT_NOFILE` 16.
   - `RLIMIT_CORE` and `RLIMIT_FSIZE` 0.
 
-  An rlimit also makes allocations fail rather than kill. The process then aborts, and the shell
-  reports "stopped (abort)", adding "likely out of memory" when the last reading was near the cap.
-  The child could raise its own soft limit, so the hard limit is the real ceiling. The shell sets
-  the hard limit to the cap *Allow more* may reach without a restart (4.8).
+  An rlimit makes allocations fail rather than kill. A failed C++ allocation reaches
+  ari-sandbox's `new_handler`, which writes a fixed line to its log and exits with a code of its
+  own; the shell reports "out of memory (past its N MiB): an allocation failed". A C library's
+  failed `malloc` (FFmpeg, ImageMagick) ends the process as that library handles it, usually by a
+  signal, which the shell reports with no memory hint. The shell sets only the soft limit, which
+  *Allow more* raises at run time (4.8), and leaves the hard limit: the seccomp filter refuses
+  `setrlimit`, `prlimit64` with a new limit and every other architecture's calls, so the child
+  cannot raise its soft limit, and the shell's check sees the filter before it sets the limit.
 - **cgroup v2.** Where the shell can have systemd create a transient scope for it with
   `Delegate=yes` (a user session's systemd can), each sandbox process gets a child cgroup with
   `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`. The shell keeps no process of its
@@ -893,11 +899,11 @@ says *not isolated*. A setting refuses such documents instead.
 
 **Until SH17e confines it** (Joe, 2026-12-13): the badge comes before SH17e, not with it. An entry
 whose sandbox process the OS does not confine says *not isolated* on its badge.
-`SandboxProcess::confined()` answers that, and is false on every platform until SH17e. So every
-entry with a process of its own says *not isolated* today: the shell reads `confined()` each time
-one of its processes answers (its first, one opened again after Quit, the one it moved out to,
-4.14). `processes.own` stays off by default (SH17-Q10). SH17e makes `confined()` true on a platform
-once the confinement above is applied and checked before `Hello`, and the badge goes there.
+`SandboxProcess::confined()` answers that, and was false on every platform until SH17e. The shell
+reads `confined()` each time one of its processes answers (its first, one opened again after Quit,
+the one it moved out to, 4.14). `processes.own` stays off by default (SH17-Q10). SH17e makes
+`confined()` true on a platform once the confinement above is applied and checked before `Hello`,
+and the badge goes there: Windows first (5.7).
 
 **arigl-web** (SH17-Q15).
 
@@ -2786,6 +2792,247 @@ covers a post from the host and a send from one of the shell's programs.
   `finish_move` calls `route_decodes` before `thaw`. In the sent phase, per-replica work keyed by
   `slot.replica` in `pump_sandboxes` does not reach the move's replica; work added to
   `feed_replica` does.
+
+### 5.7 As built in SH17e
+
+**The split.** One PR per platform, Windows first:
+
+1. **SH17e-1, Windows** (this section, below): the token, the job, the mitigations, the shell's
+   check at `Hello`, the memory limit, the probes. `confined()` is true on Windows.
+2. **SH17e-2, Linux** (below): `PR_SET_NO_NEW_PRIVS`; seccomp-bpf always (`clone3` returns
+   `ENOSYS`); the user, mount, PID, network, IPC and UTS namespaces where they work, tested by
+   use, with a pivot into an empty tmpfs; Landlock with no file access where they do not; the
+   rlimits; the shell's check (`Seccomp: 2`, `NoNewPrivs: 1`, the namespaces or the Landlock
+   domain); the probes, with namespaces and with seccomp and Landlock alone.
+3. **SH17e-3, Linux's delegated cgroup:** a systemd transient scope with `Delegate=yes`, and per
+   process `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`, the kill read from
+   `memory.events`.
+4. **SH17e-4, macOS:** `sandbox_init` with a deny-default profile; the footprint watch four times
+   a second; the shell's check; 5.1's record of the children's pids, killed at the next start;
+   the probes on the macOS leg.
+5. **SH17e-5, OpenBSD and FreeBSD:** `pledge("stdio")` with an empty `unveil`, and
+   `cap_enter()`. Code only: `confined()` stays false there until a BSD leg runs the probes.
+6. **SH17e-6, the settings:** the setting that refuses a sandboxed document where its process
+   cannot be confined, then `processes.own` on by default where confinement exists, after
+   SH17d-8.
+
+**SH17e-1, Windows.** `src/cvc/ariadne/sandbox_confine.{h,cpp}` is the shell's side and
+`src/ari-sandbox/confine.{h,cpp}` the process's.
+
+- **The tokens** (Chromium's `LowerToken`).
+  - The process is created suspended (`CreateProcessAsUserW`) with the lockdown token as its
+    primary token: every SID of the shell's token deny-only, the NULL SID as its one restricting
+    SID, and no privileges. Such a token opens no file, key, socket or process.
+  - Its first thread impersonates, from before it runs, a restricted token whose restricting SIDs
+    are the shell's own enabled ones, with no privileges, so the loader and the warm-up read the
+    package's DLLs wherever it lives (a cvcpkg prefix in the user's directory).
+  - Both are created at low integrity. Once the warm-up is over, the process stops impersonating
+    (`RevertToSelf`) and closes the registry keys cached while it did, then sends `Hello`. At
+    that `Hello` the shell lowers its token to untrusted integrity (`TOKEN_ADJUST_DEFAULT` on the
+    child's token), as Chromium's delayed integrity level does, and then checks it.
+- **The process kind.** It is started with `DETACHED_PROCESS`, not `CREATE_NO_WINDOW`: a console
+  host started for it under the lockdown token in a one-process job fails its initialisation, and
+  the process with it (`0xC0000142`). Its output goes to the log pipe as before.
+- **The job.** Besides kill on close and die on an unhandled exception (SH17a): one active process;
+  the UI restrictions (desktop, display settings, exit Windows, global atoms, USER handles, the
+  clipboard, system parameters); the process memory limit; and the launcher's completion port. The
+  CPU rate cap is not set (optional in 4.7).
+- **The mitigations, at creation:** win32k system calls off, no child processes (the child process
+  policy), no images from remote or low-label files, strict handle checks, extension points off,
+  dynamic code prohibited. `ari-sandbox-media` starts with win32k calls on until cvcpkg's
+  ffmpeg-lgpl stops importing `user32` and `gdi32`. Everything else is applied and checked for
+  it, but it is not `confined()` (coordinator's ruling: confined means every part of 4.7, win32k
+  included), so a media application keeps *not isolated* until the follow-up that turns win32k
+  off for it. It loads FFmpeg in its warm-up (`cvc::media::warm_up_media_decoder`), since a
+  confined process can load no library, so one that plays nothing now loads it too (5.5 had it
+  load at the first decode); `ari-sandbox` has no FFmpeg.
+- **The shell's check**, at `Hello`, before the application's first byte: its integrity is
+  untrusted; its token's only restricting SID is the NULL SID; its user and groups are deny-only;
+  it holds no privilege; none of its threads impersonates; each mitigation above is set; its job
+  holds it, with its limits. Any that fails stops it: *ari-sandbox could not be confined
+  (&lt;what&gt;)*, and the application stops with that reason.
+- **`confined()`** is that check's result, and false for `ari-sandbox-media` while it goes without
+  the win32k lockdown. `sandbox_processes_confined()` says whether this build
+  confines the processes it starts: Windows 10 or later, whose child process policy it needs. The
+  build declares Windows 7's API (`_WIN32_WINNT` 0x0601), so `sandbox_confine.cpp` declares
+  Windows 10's for itself and finds `GetProcessMitigationPolicy` at run time; on an older Windows
+  the process runs unconfined, badged. `SandboxOptions::confine` off starts SH17a's unconfined
+  process: the *not isolated* badge's tests use it.
+- **Memory** (4.8). `SandboxProcess::set_memory_limit(cap)` sets the job's limit at the cap plus
+  the process's private memory at its `Hello`. `sync_replica` passes the mount's
+  `budget.memory` each frame while the application runs; the job is set again only when it
+  changes. Past it an allocation fails; the job's port says so, and the launcher stops it:
+  *killed: out of memory (past its N MiB)*. The decode-only process has no limit yet.
+- **Coverage** (ACV-5). A confined process cannot write its shard. Its replica's coverage tables
+  have a sink (`coverage_tables::shard_sink`) that sends the shard to the shell as a `coverage`
+  message; the shell checks it (`from_json`), names its host `ari-sandbox...`, sets its pid, and
+  writes it into the directory `CVC_ARI_COVERAGE` named as the process started; frames are 4 MiB
+  at most and a process sends 64 shards at most. A shell started unmeasured drops the shard and
+  the process runs on (`AriSandbox.AShellNotMeasuredDropsTheShardsItsProcessSends`, with
+  ari-sandbox-test's `test.coverage`).
+- **ImageMagick.** Its formats (TIFF, AVIF, HEIC, WebP without libwebp) cannot be decoded in a
+  confined process: libcvc delay-loads ImageMagick, which imports `user32` and `gdi32`, and the
+  process can load no library. `magick_decode_memory` refuses them by name there rather than let
+  the loader's exception end the process.
+- **The probes.** ari-sandbox-test is built with `CVC_SH17_PROBES`: a `test.probe` message tries
+  one thing from inside and replies `denied: ...` or `allowed: ...`. `--test-keep-token` skips the
+  revert, so the shell's check fails.
+
+**Tests** (`ariadne_sandbox_confine_test`, on every Windows CI job):
+
+- `AProcessIsConfinedWhereThePlatformConfinesIt`: `confined()` matches the platform, and is false
+  with `confine` off;
+- `AConfinedProcessIsRefusedWhatTheSandboxForbids`: reading the user's file, making a file, a
+  socket to the test's listener on 127.0.0.1, starting a process, opening the shell's process,
+  the clipboard and executable memory are each denied; it still answers, and memory under its cap
+  is allowed;
+- `AnUnconfinedProcessIsAllowedTheSame`: the control, with `confine` off;
+- `MemoryPastItsCapStopsItOutOfMemory`: its limit is its cap plus its base, and past it it stops,
+  "out of memory";
+- `AProcessThatKeepsItsWarmUpsTokenIsStopped`: the check refuses it, "could not be confined".
+
+Each probe prints what it came to. On Windows 11 (MSVC Release) the confined process got: the
+user's file, a new file, a process and the shell's process, access denied (5); a socket,
+`WSAEACCES` (10013); the clipboard, `user32` could not load (5); executable memory,
+`ERROR_DYNAMIC_CODE_BLOCKED` (1655). The unconfined control opened, made, connected, started and
+mapped each.
+
+`OwnProcessShell.ItsBadgeGoesWhereTheOSConfinesItsProcess` checks the badge is gone from the
+entry and the title, also after a Quit and open; the *not isolated* test now starts its process
+with `confine` off. `cvcmedia_sandbox_player` checks that `ari-sandbox-media` is not confined
+(no win32k lockdown) and loaded FFmpeg in its warm-up (it checked that it had not). The other
+sandbox suites run confined on Windows as they are.
+
+**Found.** The state accounting counts a key at 256 bytes plus its name and value
+(`kSandboxStateNodeBytes`), but a key costs the process several times that. In
+`Shell.TheBacklogLimitStopsTheApplication` a flood of 12,000 keys took the process past its OS
+limit (the 64 MiB default cap plus its base, 68 MiB) before the shell's 10,000-change backlog
+limit stopped it; that test now runs with no memory cap. So a mount with many keys reaches the OS
+limit before its own accounting parks it.
+
+**Left for later.**
+
+- The accounting's cost of a key against the process's own, or headroom in the OS limit over the
+  cap: a decision for 4.8.
+- The CPU rate cap, and a memory limit for the decode-only process.
+- Win32k lockdown for `ari-sandbox-media`, once ffmpeg-lgpl imports neither `user32` nor `gdi32`
+  (cy-pca/cvcpkg#684): it then becomes `confined()` and a media application loses its badge.
+- An AppContainer, the stronger step 4.7 names.
+
+**SH17e-2, Linux.** The same files, on x86-64 and aarch64; elsewhere on Linux `confined()` stays
+false.
+
+- **Starting it.** The shell passes `--confine`. Where namespaces are asked for
+  (`SandboxOptions::namespaces`, on by default) it starts the process with a raw `clone` into new
+  user, mount, PID, network, IPC and UTS namespaces, and `--ns`. Before its `execve` the child
+  denies `setgroups` and maps root in the namespace to the shell's user (`0 <euid> 1`), with
+  async-signal-safe calls only. Where the kernel or its policy refuses the namespaces, it forks
+  as SH17a did.
+- **Its namespace's init.** In its namespaces ari-sandbox is PID 1, which the kernel does not let
+  die of its own signals. So the first thing its `main` does there is fork the process that runs
+  (PID 2). The init closes every descriptor, waits for it, and exits with its code, or 128 plus
+  the signal that ended it; the shell reads codes 129 to 192 from such a process as signals, so
+  a crash still says *it crashed (signal 11, SIGSEGV)*. At `Hello` the shell finds the running
+  process as the init's child (`/proc/<init>/task/<init>/children`, or a scan of `/proc`), and
+  `os_pid()` names it from then on. Killing the init kills the namespace.
+- **Confining itself**, at its warm-up's end, in order:
+  1. It refuses to go on if its stack is executable: a library without `.note.GNU-stack` makes
+     every thread's stack so, which the filter would refuse.
+  2. `PR_SET_NO_NEW_PRIVS`.
+  3. Its files. In its namespaces: its mounts become private, a 4 KiB read-only tmpfs is mounted
+     (on `/tmp`, else `/mnt` or `/proc`), and it pivots into it and detaches the old root. Where
+     it cannot mount there (Ubuntu 24.04's AppArmor restriction, or no namespaces): a Landlock
+     ruleset that handles every file right its ABI knows (and, from ABI 4, TCP bind and connect;
+     from ABI 6, abstract UNIX sockets) and grants none. Its `Hello` then names the capability
+     `landlock`: the shell cannot see a Landlock domain from outside, and the `Hello` comes before
+     any byte of the application's.
+  4. `RLIMIT_NOFILE` 16, `RLIMIT_CORE` and `RLIMIT_FSIZE` 0.
+  5. A `SIGSYS` handler and the seccomp filter, on every thread (`SECCOMP_FILTER_FLAG_TSYNC`).
+- **The filter.** Another architecture's calls (i386's, and x32's on x86-64) end it with `SIGSYS`,
+  so no compat `setrlimit` gets round it. It allows reading
+  and writing its descriptors, polling and waiting, memory without `PROT_EXEC`, `clone` with
+  `CLONE_THREAD` alone (`clone3` returns `ENOSYS`), futexes, the clock, `tgkill` to its own
+  process, `fstat`, `prctl` for thread names, and `prlimit64` that reads its own limits. It
+  refuses, without a word, opening or naming files and reading a path's metadata (`stat`,
+  `lstat`, `access`, `faccessat`, `faccessat2`, `readlink`, `readlinkat`: `EACCES`), sockets
+  (`EACCES`), programs, processes, `kill`, `ptrace`,
+  mounts, namespaces, setting its limits, `memfd_create` and `bpf` (`EPERM`), and `ioctl`
+  (`ENOTTY`). Its threads' nice values and scheduling policies are refused (`EPERM`) too: the
+  filter cannot tell its own thread's id from another process's, so `thread_class`'s hints are not
+  followed there; `sched_setaffinity` is allowed for the calling thread. Any other call is
+  refused with `EPERM` and named on its log (*ari-sandbox: system call N refused*).
+- **A descriptor's metadata, not a path's** (coordinator's decision, closing a gap rather than
+  recording it). glibc's `fstat` is `newfstatat` with an empty path and `AT_EMPTY_PATH`, but the
+  kernel resolves a path given with that flag, the filter cannot read the path, and Landlock does
+  not cover metadata: without namespaces a filter that let the flag through would let the
+  process read any path's metadata. So `newfstatat` and `statx` never reach the kernel. The filter
+  hands them to the process's `SIGSYS` handler, which answers an empty (or no) path with
+  `AT_EMPTY_PATH` by `fstat` of the descriptor (for `statx`, its basic fields from `fstat`'s), and
+  refuses any path (`EACCES`), with namespaces or without. A thread that blocks `SIGSYS` and then
+  calls `fstat` would be killed; nothing in ari-sandbox's process blocks it. No call a library
+  made after warm-up is newly refused: the seven above, and `newfstatat` and `statx` of a path
+  without the flag, were refused before; the only change is a path given with `AT_EMPTY_PATH`,
+  which libc does not make.
+- **The shell's check**, at `Hello`: `NoNewPrivs: 1` and `Seccomp: 2` in the running process's
+  status; its open-file, core and file-size limits; with namespaces, each of its six differs from
+  the shell's and its root is an empty directory (unless it said `landlock`); without them, it
+  said `landlock`. Any that fails stops it, as on Windows.
+- **`sandbox_processes_confined()`** is true where seccomp has the actions the filter uses, and
+  Landlock answers its ABI or a process in new namespaces can mount there (one is started to
+  try).
+- **Memory** (coordinator's decisions, which Joe can overrule; 4.7 now says what ships).
+  `set_memory_limit(cap)` sets `RLIMIT_DATA`'s soft limit at the cap plus the process's `VmData`
+  at its `Hello`, and *Allow more* raises it in place, as the Windows job's limit is. Its hard limit
+  is left as it was. The filter refuses `setrlimit`, `prlimit64` with a new limit and every other
+  architecture's calls, each probed, so the process cannot raise the soft limit; the shell's check
+  sees the filter (`Seccomp: 2`) before the limit is set or anything of the application's is sent.
+  And the shell lacks `CAP_SYS_RESOURCE`, so it could not raise a hard limit it had lowered on a
+  process outside namespaces. Past the limit an allocation fails. ari-sandbox's `new_handler` then
+  writes a fixed line to its log by `write(2)` and leaves by `_exit` with `kSandboxExitOutOfMemory`
+  (113: no other exit of ari-sandbox's means it on any platform, where 3 would be Windows's
+  `abort()`, and it is below the 129 a process in namespaces reports a signal from). The shell
+  reports *out of memory (past its N MiB): an allocation failed*, the words Windows's *killed:*
+  reason uses, from one function. 4.7 had the process abort, with the shell adding *likely out of
+  memory* from its last reading; the shell keeps no readings. The text is the process's own
+  report, which only misdescribes its own exit; on Windows the job's notice is the shell's own.
+  The probes' `alloc` allocates with `operator new` on POSIX for the same reason. `VmData` counts
+  each thread's stack reservation (8 MiB by default) whether used or not, so a cap is reached
+  sooner than on Windows, which counts commit.
+- **The probes**, as on Windows; the clipboard's is a UNIX socket, which a display server's
+  clipboard needs. Each way to a new limit is one too: `setrlimit`, `prlimit` (with a new limit),
+  and on x86-64 `setrlimit_i386` (`int 0x80`) and `setrlimit_x32`. Each sets the core-file limit
+  to what it is, so the unconfined control changes nothing. So is each call that reads a path's
+  metadata, made as itself on a link to the user's file (`stat`, `lstat`, `access` and
+  `readlink` on x86-64; `faccessat`, `faccessat2`, `readlinkat`, `newfstatat`, `statx`, and the
+  last two with `AT_EMPTY_PATH` and a path), and `fd_stat`: its stderr's by glibc's `fstat` and by
+  `statx` of the descriptor, which must agree.
+
+**Tests** (`ariadne_sandbox_confine_test`, on the Linux CI jobs that run the sandbox suites):
+those of SH17e-1, and
+
+- `WithoutNamespacesLandlockAndSeccompRefuseTheSame`: the probes again with `namespaces` off
+  (where the kernel has Landlock), and its `Hello` names `landlock`;
+- `ACrashInItsNamespacesIsSeenWithItsSignal`: a crash reaches the shell through the init as
+  *it crashed (signal 11, SIGSEGV)*;
+- the metadata probes are refused in the confined process, with namespaces and with Landlock
+  alone, and allowed in the control (`faccessat2` may be absent there, before Linux 5.8);
+  `fd_stat` is allowed in both;
+- `ACallFromAnotherArchitectureEndsAConfinedProcess` (x86-64): i386's and x32's `setrlimit` each
+  end a confined process, *it crashed (signal 31, SIGSYS)*; `setrlimit` and `prlimit` are refused
+  in the confined process's probes, and all four are allowed in the control;
+- `MemoryPastItsCapStopsItOutOfMemory` holds on Linux unchanged: *out of memory (past its* on
+  both platforms.
+
+**Left for later.**
+
+- The delegated cgroup (SH17e-3): a kill at `memory.max` that counts what the process touches,
+  and `pids.max` and `cpu.max`.
+- A filter that tests the common calls first or as a tree; it is a list of about 200 checks.
+- A process that exits with a code from 129 to 192 of its own is reported as a signal.
+- Only C++ allocations say *out of memory*: a C library's failed `malloc` (FFmpeg, ImageMagick)
+  ends the process by its own signal, which the shell reports with no memory hint. SH17e-3's
+  cgroup, whose kill `memory.events` records, covers both.
+- Thread priorities in the sandbox, should a program's thread class need them there.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 

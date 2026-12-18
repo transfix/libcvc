@@ -26,9 +26,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/ariadne.h>
 #include <cvc/ariadne/backend.h>
+#include <cvc/ariadne/doc_coverage.h>
 #include <cvc/ariadne/ftxui_backend.h>
 #include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/sandbox_process.h>
@@ -44,8 +46,10 @@
 #include <cvc/geometry/geometry.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/state/state.h>
+#include <cvc/state/state_exec/coverage_file.h>
 #include <cvc/state/state_exec/value_cbor.h>
 #include <cvc/state/state_transport_pipe.h>
+#include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <map>
@@ -660,6 +664,38 @@ TEST(AriSandbox, AnExitIsSeenWithItsCode) {
   EXPECT_EQ(p->reason(), "it exited (code 7)");
 }
 
+// ACV-5, SH17e: the shell writes a shard its process sends only where the shell itself is measured,
+// as CVC_ARI_COVERAGE said when it started the process. Unmeasured, it drops the shard and writes
+// nothing (not where the variable says once the process has started either), and the process runs
+// on. The measured half shows the hook's shard is one the shell would write.
+TEST(AriSandbox, AShellNotMeasuredDropsTheShardsItsProcessSends) {
+  const char *was = std::getenv(se::kCoverageEnv);
+  const std::string saved = was ? was : "";
+  cvc_test::TempPath on{"sh17e_shards_on"}, later{"sh17e_shards_later"};
+  const auto shards_in = [](const std::filesystem::path &d) {
+    return std::filesystem::exists(d) ? se::read_shards(d.string()).size() : std::size_t{0};
+  };
+  {
+    ca::set_coverage_env(on.string());
+    ca::SandboxLauncher launcher(test_options());
+    const auto p = launcher.start("measured");
+    ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+    ASSERT_TRUE(p->send(msg("test.coverage")));
+    EXPECT_TRUE(p->ping(10.0)) << p->reason();
+    EXPECT_GE(shards_in(on), 1u) << "a measured shell writes it";
+  }
+  ca::set_coverage_env(std::string());
+  ca::SandboxLauncher launcher(test_options());
+  const auto p = launcher.start("unmeasured");
+  ASSERT_TRUE(p->wait(ca::SandboxState::running, 60.0)) << p->reason();
+  ca::set_coverage_env(later.string()); // after it started: the shell went by the start
+  ASSERT_TRUE(p->send(msg("test.coverage")));
+  EXPECT_TRUE(p->ping(10.0)) << "it runs on: " << p->reason();
+  EXPECT_EQ(p->state(), ca::SandboxState::running);
+  EXPECT_EQ(shards_in(later), 0u) << "nothing written";
+  ca::set_coverage_env(saved);
+}
+
 TEST(AriSandbox, NoHelloStopsItAtItsDeadline) {
   ca::SandboxOptions o = test_options();
   o.extra_args = {"--test-no-hello"};
@@ -1145,18 +1181,20 @@ TEST_F(OwnProcessShell, ItOpensOnceItsProcessAnswers) {
   EXPECT_EQ(process("local"), nullptr);
 }
 
-// 4.7: an application whose process the OS does not confine (every one until SH17e) is badged "not
-// isolated", in its entry's badge and after its window's title: from its first process and from
-// the one it gets when opened again after Quit. A catalog's document runs in this process, with no
-// badge.
+// 4.7: an application whose process the OS does not confine (a platform SH17e has not reached, or,
+// as here, SandboxOptions::confine off) is badged "not isolated", in its entry's badge and after
+// its window's title: from its first process and from the one it gets when opened again after
+// Quit. A catalog's document runs in this process, with no badge.
 TEST_F(OwnProcessShell, ItsBadgeSaysNotIsolatedWhileTheOSDoesNotConfineItsProcess) {
-  start();
+  ca::SandboxOptions o = test_options();
+  o.confine = false;
+  start(true, o);
   const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
   open("boxed", doc);
   ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
   const auto first = process("boxed");
   ASSERT_TRUE(first);
-  EXPECT_FALSE(first->confined()) << "no platform confines it until SH17e";
+  EXPECT_FALSE(first->confined()) << "started unconfined";
   EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "not isolated");
   EXPECT_TRUE(pump_until([&] { return be.titles.count("Boxed [not isolated]") != 0; }))
       << "after its window's title";
@@ -1174,6 +1212,33 @@ TEST_F(OwnProcessShell, ItsBadgeSaysNotIsolatedWhileTheOSDoesNotConfineItsProces
   EXPECT_EQ(open("local", local), "open");
   EXPECT_EQ(process("local"), nullptr);
   EXPECT_EQ(val(app, "ui.shell.apps.local.badge"), "");
+}
+
+// 4.7, SH17e: where the OS confines its process, an application has no "not isolated" badge, in
+// its entry or after its window's title, from its first process and from the one it gets when
+// opened again after Quit.
+TEST_F(OwnProcessShell, ItsBadgeGoesWhereTheOSConfinesItsProcess) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  start();
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+  open("boxed", doc);
+  ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
+  const auto first = process("boxed");
+  ASSERT_TRUE(first);
+  EXPECT_TRUE(first->confined());
+  EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "");
+  EXPECT_TRUE(pump_until([&] { return be.titles.count("Boxed") != 0; })) << "its title alone";
+  EXPECT_EQ(be.titles.count("Boxed [not isolated]"), 0u);
+  click_menu("Quit Boxed");
+  ASSERT_TRUE(first->wait(ca::SandboxState::stopped, 30.0));
+  tick("Boxed");
+  ASSERT_TRUE(pump_until([&] {
+    return process("boxed") && process("boxed") != first && status("boxed") == "open" &&
+           be.toggles["Boxed"];
+  })) << status("boxed");
+  EXPECT_TRUE(process("boxed")->confined());
+  EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "") << "opened again";
 }
 
 // 4.1, SH17-Q9: a process that cannot start stops the application; it never opens in the shell's
