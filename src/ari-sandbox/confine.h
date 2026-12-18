@@ -22,15 +22,36 @@
 
 namespace ari_sandbox {
 
+// Linux (SH17e-2), first thing in main: started in namespaces of its own (`--ns`), ari-sandbox is
+// its PID namespace's init. It forks the process that runs, which returns from here; the init
+// closes every descriptor, waits for it and exits as it did, or 128 plus the signal that ended it
+// (an init cannot die of a signal it raised itself), so the shell sees why it stopped. Elsewhere,
+// and when it was not told `--ns`, it returns at once.
+void become_namespace_init(int argc, char **argv);
+
 // What a library loads on first use and could not load once it is confined: the CRT's random
 // source (bcryptprimitives on Windows).
 void warm_up_platform();
 
+struct Confinement {
+  bool requested = false;  // POSIX: the shell said --confine
+  bool namespaces = false; // Linux: and --ns, so it may mount in its own mount namespace
+  // Linux, once confined: how its files are confined, "namespaces" or "landlock"; "" when neither
+  // could be (the shell's check then refuses it).
+  std::string files;
+};
+
 // After its warm-up, before its Hello: what the platform's confinement asks of the process itself.
 // Windows: it stops impersonating the warm-up's token (Chromium's LowerToken) and closes the
-// registry keys the system cached while it did. False, with `why`, when it cannot. A process the
-// shell started unconfined has nothing to drop, and it does no harm there.
-bool confine_self(std::string &why);
+// registry keys the system cached while it did; a process the shell started unconfined has nothing
+// to drop, and it does no harm there. Linux, when requested: no_new_privs; an empty tmpfs root
+// (with namespaces) or a Landlock ruleset that grants no file access; RLIMIT_NOFILE 16,
+// RLIMIT_CORE and RLIMIT_FSIZE 0; a seccomp filter on every thread, which lets it read and write
+// the descriptors it has, allocate memory it cannot execute, make threads, wait, read the clock and
+// signal itself, refuses files, sockets, processes and signals to others, and refuses with EPERM,
+// naming it on stderr, any system call it does not know. False, with `why`, when a part cannot be
+// applied.
+bool confine_self(Confinement &c, std::string &why);
 
 #if defined(CVC_SH17_PROBES)
 // SH17e's probes (CVC_SH17_PROBES, built into ari-sandbox-test): each tries, from inside, one

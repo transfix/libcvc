@@ -16,11 +16,18 @@
 // (SandboxOptions::confine off) are allowed, so each refusal is the sandbox's. A process that
 // keeps its warm-up's token fails the shell's check at its Hello, which stops it, saying why.
 //
+// On Linux (SH17e-2) the probes run twice: in namespaces of its own (where the kernel makes them;
+// else Landlock), and with SandboxOptions::namespaces off, Landlock and seccomp alone, as on a
+// kernel or AppArmor policy that refuses unprivileged user namespaces. There an allocation past
+// the cap fails (RLIMIT_DATA) rather than stopping it, and a crash still reports its signal
+// through its namespace's init.
+//
 // On a platform SH17e does not confine yet, its processes are not confined() and the probes are
 // skipped.
 
 #include "temp_path.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cvc/ariadne/sandbox_process.h>
@@ -31,6 +38,7 @@
 #include <gtest/gtest.h>
 #include <optional>
 #include <string>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -47,6 +55,9 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #endif
 
 namespace ca = cvc::ariadne;
@@ -62,11 +73,22 @@ fs::path test_binary() {
   return p;
 }
 
-ca::SandboxOptions options(bool confine) {
+ca::SandboxOptions options(bool confine, bool namespaces = true) {
   ca::SandboxOptions o;
   o.binary = test_binary();
   o.confine = confine;
+  o.namespaces = namespaces;
   return o;
+}
+
+#if defined(__linux__)
+// Whether the kernel has Landlock (Linux 5.13 and later; its first system call asked its ABI).
+bool has_landlock() { return syscall(444, nullptr, 0, 1u) >= 1; }
+#endif
+
+bool says_landlock(const ca::SandboxProcess &p) {
+  const std::vector<std::string> caps = p.hello().capabilities;
+  return std::find(caps.begin(), caps.end(), ca::kSandboxLandlockCapability) != caps.end();
 }
 
 bool starts_with(const std::string &s, const std::string &head) { return s.rfind(head, 0) == 0; }
@@ -131,7 +153,8 @@ struct Listener {
 struct Probed {
   ca::SandboxLauncher launcher;
   std::shared_ptr<ca::SandboxProcess> p;
-  explicit Probed(bool confine, const std::string &app = "probed") : launcher(options(confine)) {
+  explicit Probed(bool confine, const std::string &app = "probed", bool namespaces = true)
+      : launcher(options(confine, namespaces)) {
     p = launcher.start(app);
   }
   bool running() { return p && p->wait(ca::SandboxState::running, 60.0); }
@@ -183,15 +206,15 @@ TEST(SandboxConfine, AProcessIsConfinedWhereThePlatformConfinesIt) {
 }
 
 // 4.7 what a confined process is refused, each tried from inside it.
-TEST(SandboxConfine, AConfinedProcessIsRefusedWhatTheSandboxForbids) {
-  if (!ca::sandbox_processes_confined())
-    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+void refused_what_the_sandbox_forbids(bool namespaces) {
   UsersFiles users;
   Listener listener;
   ASSERT_NE(listener.port, 0);
-  Probed in(true);
+  Probed in(true, "probed", namespaces);
   ASSERT_TRUE(in.running()) << in.p->reason();
   ASSERT_TRUE(in.p->confined());
+  std::printf("SH17e its files are confined by %s\n",
+              says_landlock(*in.p) ? "Landlock" : "the platform (Linux: an empty root)");
   const std::string file = in.probe("file", users.file.string());
   EXPECT_TRUE(starts_with(file, "denied")) << "reading the user's file: " << file;
   const std::string write = in.probe("write", users.dir.string());
@@ -209,6 +232,30 @@ TEST(SandboxConfine, AConfinedProcessIsRefusedWhatTheSandboxForbids) {
   EXPECT_FALSE(fs::exists(users.dir / "sh17-probe.txt"));
   EXPECT_TRUE(in.p->ping(10.0)) << "refused, not stopped: " << in.p->reason();
   EXPECT_EQ(in.probe("alloc", {}, 0, 0, 8), "allowed: 8 MiB") << "memory under its cap";
+}
+
+TEST(SandboxConfine, AConfinedProcessIsRefusedWhatTheSandboxForbids) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  refused_what_the_sandbox_forbids(true);
+}
+
+// Linux without namespaces (a kernel or AppArmor policy that refuses them): Landlock and seccomp
+// refuse the same, and its Hello says Landlock holds its files. Elsewhere the option changes
+// nothing.
+TEST(SandboxConfine, WithoutNamespacesLandlockAndSeccompRefuseTheSame) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+#if defined(__linux__)
+  if (!has_landlock())
+    GTEST_SKIP() << "this kernel has no Landlock: without namespaces it cannot be confined";
+#endif
+  refused_what_the_sandbox_forbids(false);
+#if defined(__linux__)
+  Probed in(true, "landlocked", false);
+  ASSERT_TRUE(in.running()) << in.p->reason();
+  EXPECT_TRUE(says_landlock(*in.p));
+#endif
 }
 
 // The control: the same probes in a process started unconfined are allowed, so the refusals
@@ -234,8 +281,9 @@ TEST(SandboxConfine, AnUnconfinedProcessIsAllowedTheSame) {
   EXPECT_TRUE(starts_with(exec, "allowed")) << exec;
 }
 
-// 4.7, 4.8 the OS's limit: its cap plus its base, past which an allocation fails and the shell
-// stops it, "out of memory".
+// 4.7, 4.8 the OS's limit: its cap plus its base, past which an allocation fails and it stops, "out
+// of memory": on Windows the job's port says so and the shell kills it; on Linux (RLIMIT_DATA) its
+// new_handler exits with the code the shell reads as that.
 TEST(SandboxConfine, MemoryPastItsCapStopsItOutOfMemory) {
   if (!ca::sandbox_processes_confined())
     GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
@@ -254,9 +302,24 @@ TEST(SandboxConfine, MemoryPastItsCapStopsItOutOfMemory) {
   EXPECT_TRUE(contains(in.p->reason(), "out of memory")) << in.p->reason();
 }
 
+#if defined(__linux__)
+// 4.8 a crash in its namespaces is seen with its signal (test.crash writes through a null pointer):
+// its namespace's init, which the signal does not reach, exits 128 plus it, and the shell reads it
+// back.
+TEST(SandboxConfine, ACrashInItsNamespacesIsSeenWithItsSignal) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  Probed in(true, "crashes");
+  ASSERT_TRUE(in.running()) << in.p->reason();
+  ASSERT_TRUE(in.p->send(se::make_dict({{"k", se::value_t("test.crash")}})));
+  ASSERT_TRUE(in.p->wait(ca::SandboxState::stopped, 30.0));
+  EXPECT_TRUE(contains(in.p->reason(), "it crashed (signal 11, SIGSEGV)")) << in.p->reason();
+}
+#endif
+
 // 4.2 step 4: a process that keeps what its warm-up ran with (--test-keep-token: on Windows its
-// first thread still impersonates) fails the shell's check at its Hello, which stops it, saying
-// why; the application never opens there.
+// first thread still impersonates; on Linux it has no filter, no_new_privs or rlimits) fails the
+// shell's check at its Hello, which stops it, saying why; the application never opens there.
 TEST(SandboxConfine, AProcessThatKeepsItsWarmUpsTokenIsStopped) {
   if (!ca::sandbox_processes_confined())
     GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";

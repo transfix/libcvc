@@ -2770,11 +2770,11 @@ covers a post from the host and a send from one of the shell's programs.
 
 1. **SH17e-1, Windows** (this section, below): the token, the job, the mitigations, the shell's
    check at `Hello`, the memory limit, the probes. `confined()` is true on Windows.
-2. **SH17e-2, Linux:** `PR_SET_NO_NEW_PRIVS`; seccomp-bpf always (`clone3` returns `ENOSYS`); the
-   user, mount, PID, network, IPC and UTS namespaces where they work, tested by use, with a pivot
-   into an empty tmpfs; Landlock with no file access where they do not; the rlimits; the shell's
-   check (`Seccomp: 2`, `NoNewPrivs: 1`, the namespaces or the Landlock domain); the probes, on a
-   leg with namespaces and one with seccomp and Landlock alone.
+2. **SH17e-2, Linux** (below): `PR_SET_NO_NEW_PRIVS`; seccomp-bpf always (`clone3` returns
+   `ENOSYS`); the user, mount, PID, network, IPC and UTS namespaces where they work, tested by
+   use, with a pivot into an empty tmpfs; Landlock with no file access where they do not; the
+   rlimits; the shell's check (`Seccomp: 2`, `NoNewPrivs: 1`, the namespaces or the Landlock
+   domain); the probes, with namespaces and with seccomp and Landlock alone.
 3. **SH17e-3, Linux's delegated cgroup:** a systemd transient scope with `Delegate=yes`, and per
    process `memory.max`, `memory.swap.max` 0, `pids.max` and `cpu.max`, the kill read from
    `memory.events`.
@@ -2882,6 +2882,87 @@ limit before its own accounting parks it.
 - The CPU rate cap, and a memory limit for the decode-only process.
 - Win32k lockdown for `ari-sandbox-media`, once ffmpeg-lgpl imports neither `user32` nor `gdi32`.
 - An AppContainer, the stronger step 4.7 names.
+
+**SH17e-2, Linux.** The same files, on x86-64 and aarch64; elsewhere on Linux `confined()` stays
+false.
+
+- **Starting it.** The shell passes `--confine`. Where namespaces are asked for
+  (`SandboxOptions::namespaces`, on by default) it starts the process with a raw `clone` into new
+  user, mount, PID, network, IPC and UTS namespaces, and `--ns`. Before its `execve` the child
+  denies `setgroups` and maps root in the namespace to the shell's user (`0 <euid> 1`), with
+  async-signal-safe calls only. Where the kernel or its policy refuses the namespaces, it forks
+  as SH17a did.
+- **Its namespace's init.** In its namespaces ari-sandbox is PID 1, which the kernel does not let
+  die of its own signals. So the first thing its `main` does there is fork the process that runs
+  (PID 2). The init closes every descriptor, waits for it, and exits with its code, or 128 plus
+  the signal that ended it; the shell reads codes 129 to 192 from such a process as signals, so
+  a crash still says *it crashed (signal 11, SIGSEGV)*. At `Hello` the shell finds the running
+  process as the init's child (`/proc/<init>/task/<init>/children`, or a scan of `/proc`), and
+  `os_pid()` names it from then on. Killing the init kills the namespace.
+- **Confining itself**, at its warm-up's end, in order:
+  1. It refuses to go on if its stack is executable: a library without `.note.GNU-stack` makes
+     every thread's stack so, which the filter would refuse.
+  2. `PR_SET_NO_NEW_PRIVS`.
+  3. Its files. In its namespaces: its mounts become private, a 4 KiB read-only tmpfs is mounted
+     (on `/tmp`, else `/mnt` or `/proc`), and it pivots into it and detaches the old root. Where
+     it cannot mount there (Ubuntu 24.04's AppArmor restriction, or no namespaces): a Landlock
+     ruleset that handles every file right its ABI knows (and, from ABI 4, TCP bind and connect;
+     from ABI 6, abstract UNIX sockets) and grants none. Its `Hello` then names the capability
+     `landlock`: the shell cannot see a Landlock domain from outside, and the `Hello` comes before
+     any byte of the application's.
+  4. `RLIMIT_NOFILE` 16, `RLIMIT_CORE` and `RLIMIT_FSIZE` 0.
+  5. A `SIGSYS` handler and the seccomp filter, on every thread (`SECCOMP_FILTER_FLAG_TSYNC`).
+- **The filter.** Another architecture's calls kill it, and x32's are refused. It allows reading
+  and writing its descriptors, polling and waiting, memory without `PROT_EXEC`, `clone` with
+  `CLONE_THREAD` alone (`clone3` returns `ENOSYS`), futexes, the clock, `tgkill` to its own
+  process, `fstat` of a descriptor (`newfstatat` and `statx` only with `AT_EMPTY_PATH`), `prctl`
+  for thread names, and `prlimit64` that reads its own limits. It refuses, without a word,
+  opening or naming files (`EACCES`), sockets (`EACCES`), programs, processes, `kill`, `ptrace`,
+  mounts, namespaces, setting its limits, `memfd_create` and `bpf` (`EPERM`), and `ioctl`
+  (`ENOTTY`). Its threads' nice values and scheduling policies are refused (`EPERM`) too: the
+  filter cannot tell its own thread's id from another process's, so `thread_class`'s hints are not
+  followed there; `sched_setaffinity` is allowed for the calling thread. Any other call is
+  refused with `EPERM` and named on its log (*ari-sandbox: system call N refused*).
+- **The shell's check**, at `Hello`: `NoNewPrivs: 1` and `Seccomp: 2` in the running process's
+  status; its open-file, core and file-size limits; with namespaces, each of its six differs from
+  the shell's and its root is an empty directory (unless it said `landlock`); without them, it
+  said `landlock`. Any that fails stops it, as on Windows.
+- **`sandbox_processes_confined()`** is true where seccomp has the actions the filter uses, and
+  Landlock answers its ABI or a process in new namespaces can mount there (one is started to
+  try).
+- **Memory.** `set_memory_limit(cap)` sets `RLIMIT_DATA`'s soft limit at the cap plus the
+  process's `VmData` at its `Hello`. Its hard limit is left: the filter refuses `setrlimit` and
+  `prlimit64` with a new limit, so the process cannot raise the soft limit, and a shell that lowered
+  the hard limit of a process outside namespaces could not raise it again for *Allow more*.
+  Past the limit an allocation fails. ari-sandbox's `new_handler` then says so on its log and
+  exits with `kSandboxExitOutOfMemory`, which the shell reports as *out of memory (an allocation
+  past its N MiB failed)*. 4.7 had it abort, with the shell adding *likely out of memory* from its
+  last reading; the shell keeps no readings, and the code says it exactly. The probes' `alloc`
+  allocates with `operator new` on POSIX for the same reason. `VmData` counts each thread's
+  stack reservation (8 MiB by default) whether used or not, so a cap is reached sooner than on
+  Windows, which counts commit.
+- **The probes**, as on Windows; the clipboard's is a UNIX socket, which a display server's
+  clipboard needs.
+
+**Tests** (`ariadne_sandbox_confine_test`, on the Linux CI jobs that run the sandbox suites):
+those of SH17e-1, and
+
+- `WithoutNamespacesLandlockAndSeccompRefuseTheSame`: the probes again with `namespaces` off
+  (where the kernel has Landlock), and its `Hello` names `landlock`;
+- `ACrashInItsNamespacesIsSeenWithItsSignal`: a crash reaches the shell through the init as
+  *it crashed (signal 11, SIGSEGV)*;
+- `MemoryPastItsCapStopsItOutOfMemory` holds on Linux unchanged.
+
+**Left for later.**
+
+- The delegated cgroup (SH17e-3): a kill at `memory.max` that counts what the process touches,
+  and `pids.max` and `cpu.max`.
+- A filter that tests the common calls first or as a tree; it is a list of about 200 checks.
+- `newfstatat` and `statx` with `AT_EMPTY_PATH` are allowed, for glibc's `fstat`, and the filter
+  cannot see that the path is empty: without namespaces such a process can learn a path's
+  metadata, which Landlock does not hold. With namespaces its root is empty.
+- A process that exits with a code from 129 to 192 of its own is reported as a signal.
+- Thread priorities in the sandbox, should a program's thread class need them there.
 
 ## 6. state_exec prerequisites: Stage M's codec part
 
