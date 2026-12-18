@@ -221,6 +221,10 @@ if(_cvcmedia_decode AND _ffmpeg_libs AND TARGET ari-sandbox)
   if(NOT CVC_MEDIA_NO_INSTALL)
     install(TARGETS ari-sandbox-media RUNTIME DESTINATION bin)
   endif()
+  # A move starts it as an open does (SH17d): libcvc's move test runs it, so it is built first.
+  if(TARGET ariadne_sandbox_move_test)
+    add_dependencies(ariadne_sandbox_move_test ari-sandbox-media)
+  endif()
 endif()
 
 include(CMakePackageConfigHelpers)
