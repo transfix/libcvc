@@ -386,9 +386,11 @@ projection<T> project(const coph_vec2_of<T> &raw, const coph_state_of<T> &x,
 bool maze(const coph_atlas &atlas) { return atlas.network && !atlas.network->nodes.empty(); }
 
 // guarded_control's guard: the step under u, at each damping, stays in the corridor (on a network,
-// with room to stop), clear of every shape in the geometry store, and under 1 m/s.
+// with room to stop), clear of every shape in the geometry store, and under 1 m/s. With brake_path
+// (coph_route_context::guard_brake_path), a wall need only clear the straight braking path, not a
+// stopping distance all round the step's end.
 bool guard(const coph_state &x, const coph_vec2 &u, double damping, const coph_atlas &atlas,
-           int &guard_steps) {
+           int &guard_steps, bool brake_path = false) {
   const coph_config &cfg = *atlas.cfg;
   bool valid = true;
   for (double d : sorted_dampings(cfg, damping)) {
@@ -407,7 +409,13 @@ bool guard(const coph_state &x, const coph_vec2 &u, double damping, const coph_a
     for (const coph_shape &o : atlas.geometry) {
       if (o.slab) {
         valid = slab_sweep(a, b, o) >= clear - 1e-9 && valid;
-        valid = coph_slab_distance(b, o) >= (clear + stopping) - 1e-9 && valid;
+        if (brake_path) {
+          const coph_vec2 end{b[0] + vel[0] / (speed + 1e-20) * stopping,
+                              b[1] + vel[1] / (speed + 1e-20) * stopping};
+          valid = slab_sweep(b, end, o) >= clear - 1e-9 && valid;
+        } else {
+          valid = coph_slab_distance(b, o) >= (clear + stopping) - 1e-9 && valid;
+        }
         continue;
       }
       valid = disk_sweep(a, b, o) >= (o.r + kAgentRadius + cfg.safety_margin) - 1e-9 && valid;
@@ -451,12 +459,15 @@ template <class T> T stage_risk(const coph_atlas &atlas, const coph_vec2_of<T> &
 
 // A context as an entry's: the update freezes the navigation context's reported geometry and
 // terrain anchors into every stage's entry context (MazeLearner.update, TerrainLearner.update).
-// The router's snap fallback, set at construction, is in every entry context too.
+// The router's snap fallback and corridor rejoin and the guard's braking-path wall check, set at
+// construction, are in every entry context too.
 coph_route_context entry_context(const coph_learner_state &s) {
   coph_route_context ctx;
   ctx.reported_geometry = s.reported_geometry;
   ctx.terrain_anchors = s.terrain_anchors;
   ctx.route_snap_fallback = s.route_snap_fallback;
+  ctx.guard_brake_path = s.guard_brake_path;
+  ctx.route_rejoin = s.route_rejoin;
   return ctx;
 }
 
@@ -804,19 +815,36 @@ coph_route coph_maze_route(const coph_vec2 &q, const coph_vec2 &goal, const coph
   // The virtual start connects along the occupied corridor, never through a closure or a wall.
   std::vector<int> order; // first insertion order, as a Python dict's
   std::map<int, double> connections;
-  for (const auto &e : net.edges) {
-    const coph_vec2 &a = net.nodes[e[0]], &b = net.nodes[e[1]];
-    const double d0 = b[0] - a[0], d1 = b[1] - a[1];
-    const double t =
-        clip(((q[0] - a[0]) * d0 + (q[1] - a[1]) * d1) / (d0 * d0 + d1 * d1), 0.0, 1.0);
-    if (norm2(q[0] - (a[0] + t * d0), q[1] - (a[1] + t * d1)) > 0.7)
-      continue;
-    for (int k : {e[0], e[1]}) {
-      if (!corridor_clear(q, net.nodes[k], net) || !obstacle_clear(q, net.nodes[k], obstacles))
+  // GRL-SNAM's local change 13 (grl_snam/coph/VENDORED.md): pushed past the corridor's edge (by
+  // the other agent), an agent links to no node and brakes for good. With route_rejoin set (demo
+  // 2c's learners), a second pass, and this route's later checks, allow the agent's own distance
+  // from the network, so it heads back in and never further out.
+  double margin = 0.17, reach = 0.7;
+  for (const bool rejoin : {false, true}) {
+    if (rejoin) {
+      if (!connections.empty() || !ctx.route_rejoin)
+        break;
+      const double out_by = distance_to_network(q, net);
+      if (out_by <= net.corridor_radius - margin - 0.03)
+        break;
+      margin = net.corridor_radius - out_by - 0.03;
+      reach = out_by + 0.03;
+    }
+    for (const auto &e : net.edges) {
+      const coph_vec2 &a = net.nodes[e[0]], &b = net.nodes[e[1]];
+      const double d0 = b[0] - a[0], d1 = b[1] - a[1];
+      const double t =
+          clip(((q[0] - a[0]) * d0 + (q[1] - a[1]) * d1) / (d0 * d0 + d1 * d1), 0.0, 1.0);
+      if (norm2(q[0] - (a[0] + t * d0), q[1] - (a[1] + t * d1)) > reach)
         continue;
-      if (!connections.count(k))
-        order.push_back(k);
-      connections[k] = priced_length(dense({q, net.nodes[k]}, 0.15), ctx);
+      for (int k : {e[0], e[1]}) {
+        if (!corridor_clear(q, net.nodes[k], net, margin) ||
+            !obstacle_clear(q, net.nodes[k], obstacles))
+          continue;
+        if (!connections.count(k))
+          order.push_back(k);
+        connections[k] = priced_length(dense({q, net.nodes[k]}, 0.15), ctx);
+      }
     }
   }
   // Dijkstra to the node nearest the goal.
@@ -875,14 +903,14 @@ coph_route coph_maze_route(const coph_vec2 &q, const coph_vec2 &goal, const coph
   coph_vec2 target = path.back();
   for (std::size_t k = 1; k < path.size(); ++k) {
     const coph_vec2 &p = path[k];
-    if (!corridor_clear(q, p, net) || !obstacle_clear(q, p, obstacles))
+    if (!corridor_clear(q, p, net, margin) || !obstacle_clear(q, p, obstacles))
       break;
     target = p;
     if (norm2(p[0] - q[0], p[1] - q[1]) >= kSupportRadius)
       break;
   }
   const coph_vec2 &tn = net.nodes[target_node];
-  if (norm2(q[0] - tn[0], q[1] - tn[1]) < 1 && corridor_clear(q, tn, net) &&
+  if (norm2(q[0] - tn[0], q[1] - tn[1]) < 1 && corridor_clear(q, tn, net, margin) &&
       obstacle_clear(q, tn, obstacles))
     target = tn;
   // A fixed 0.1 m grid keeps the state derivatives away from grid switches (numpy.round: halves
@@ -891,7 +919,7 @@ coph_route coph_maze_route(const coph_vec2 &q, const coph_vec2 &goal, const coph
   target = {std::nearbyint(raw[0] / 0.1) * 0.1, std::nearbyint(raw[1] / 0.1) * 0.1};
   out.nodes = ids;
   const auto clear = [&](const coph_vec2 &p) {
-    return corridor_clear(q, p, net) && obstacle_clear(q, p, obstacles);
+    return corridor_clear(q, p, net, margin) && obstacle_clear(q, p, obstacles);
   };
   // GRL-SNAM's local change 11 (grl_snam/coph/VENDORED.md): beside a wall's end the snap can move
   // a clear waypoint so that the line to it falls within the clearance, and the router finds no
@@ -1326,8 +1354,8 @@ coph_control_of<T> coph_control(const coph_atlas &atlas, const coph_state_of<T> 
     candidate = project<T>(cmd.proposed, x, atlas.geometry, damping, cfg, on_network);
   out.meta.projection_candidates = candidate.count;
   const coph_state xv = values<T>(x);
-  if (candidate.point &&
-      guard(xv, values<T>(*candidate.point), damping, atlas, out.meta.guard_steps)) {
+  if (candidate.point && guard(xv, values<T>(*candidate.point), damping, atlas,
+                               out.meta.guard_steps, ctx.guard_brake_path)) {
     out.applied = *candidate.point;
     const coph_vec2 a = values<T>(out.applied), b = values<T>(nominal);
     out.meta.reason = norm2(a[0] - b[0], a[1] - b[1]) > 1e-9 ? "projected" : "nominal";
@@ -1339,7 +1367,8 @@ coph_control_of<T> coph_control(const coph_atlas &atlas, const coph_state_of<T> 
       scale = T(1.0);
     out.applied = {-cfg.force_limit * x[2] / floor * scale,
                    -cfg.force_limit * x[3] / floor * scale};
-    const bool ok = guard(xv, values<T>(out.applied), damping, atlas, out.meta.guard_steps);
+    const bool ok = guard(xv, values<T>(out.applied), damping, atlas, out.meta.guard_steps,
+                          ctx.guard_brake_path);
     out.meta.reason = atlas.overflow ? "geometry_overflow" : "brake";
     out.meta.infeasible = !ok;
   }

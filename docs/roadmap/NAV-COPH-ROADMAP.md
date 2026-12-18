@@ -637,6 +637,38 @@ it.
   on demo 2c's aisles and rooms floors. Without the key the router reports `unsafe_connector`.
   With it, it returns the Python router's waypoint and route, bit for bit.
 
+**The guard's braking-path wall check.** The same ladder found robots braking for the rest of an
+episode at a wall's 0.17 m clearance (4 of its 29 timeouts, CVC-Lab/GRL-SNAM#250). The step guard
+asks that a step's end clear each wall by the clearance plus the stopping distance all round, so
+from the clearance no step along the wall passes, though it would never touch it. GRL-SNAM's local
+change 12 adds the navigation key `guard_brake_path`: a wall must clear the straight braking path
+instead, as the guard already checks another robot's moving disc. Only demo 2c's learners set it.
+- `guard` does the same when `coph_route_context::guard_brake_path` is set. `coph_learner_state`
+  carries the flag into every stage's entry context, and `coph_agent::set_guard_brake_path` sets
+  it.
+- It is off by default, so the crossing, the goldens and the live parity guard as before.
+- `CophControl.AtAWallsClearanceTheBrakePathGuardLetsTheAgentSlideAlong` puts an agent 0.1702 m
+  from a wall between demo 2c's aisles. Without the key it brakes; with it, it moves on along the
+  wall and keeps the clearance.
+
+**The router's corridor rejoin.** After those two fixes the ladder found one more such stall
+(CVC-Lab/GRL-SNAM#250). On the islands floor, the other robot pushed an agent 0.17 m past the
+floor's edge, 0.67 m from the nearest lane. The router links the virtual start only to nodes whose
+whole line stays within the corridor less the 0.17 m clearance (0.68 m), so it found no route at
+every step, and the agent braked until the horizon. GRL-SNAM's local change 13 adds the navigation
+key `route_rejoin`: an agent that links to no node and is past the corridor's edge gets a second
+pass that allows its own distance from the network (plus 0.03 m of sampling padding), for the
+links and the route's later checks. It heads back in and never further out. Only demo 2c's
+learners set it.
+- `coph_maze_route` does the same when `coph_route_context::route_rejoin` is set.
+  `coph_learner_state` carries the flag into every stage's entry context, and
+  `coph_agent::set_route_rejoin` sets it.
+- It is off by default, so the crossing, the goldens and the live parity route as before. Set, it
+  changes nothing for an agent inside the corridor.
+- `CophMazeRoute.PushedPastTheCorridorsEdgeTheRejoinRoutesBackIn` replays the stall on demo 2c's
+  islands floor. Without the key the router reports `maze_no_route`. With it, it returns the
+  Python router's route and waypoint, bit for bit.
+
 ## 5. Golden cases and tiers
 
 FLOAT64 means `|mine − golden| ≤ rtol |golden| + atol`, with `rtol` 1e-12 for closed forms and
