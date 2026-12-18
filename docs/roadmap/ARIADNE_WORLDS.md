@@ -2639,8 +2639,25 @@ OW7f and OW7h can run side by side after OW7e; OW7g fits anywhere after it.
 
   Not yet: libcvc's native CoPH driver (`coph_driver`, which reads the grid and the material
   layer) drives no document's vehicles; the template's `--controller coph` is `CophControl`, from
-  the cars' state. GRL-SNAM pins libcvc v4.0.10, so its ports (live, fleet, scrub, coph_cars on
-  `C.Cars`) break only when they bump past this release; moving them onto `HostCars` is theirs.
+  the cars' state. GRL-SNAM's CI takes the newest pycvc-gl (only its pages build pins a
+  release), so its ports moved onto `HostCars` first (CVC-Lab/GRL-SNAM#244 for coph_cars,
+  #245 for live, fleet, scrub and its worlds) and (c) merged after them (2026-12-16).
+
+- **As built (after OW7k: the nav scale, 2026-12-17).** A world's navigators plan in one frame,
+  nav's normalized units per metre (`WorldVehicles::set_nav_scale`, 0.05 by default;
+  transfix/libcvc#1900 made it a world's, for GRL-SNAM's policy at 1/300).
+  - **World traces keep it.** The header's world section holds `nav_scale` and the replay sets it
+    before its first step; a change on the way is a `world.nav_scale` event
+    (`trace_set_nav_scale`, and `WorldEntities.set_nav_scale` while recording), which reshapes
+    the world, so a seek back across it loads the document again. A trace without it replays at
+    0.05, as before.
+  - **nav_lab's `--scale`** is the frame every arm's navigator plans in (`make_fleet(scale=)`,
+    `HostCars`' `scale`), and the run log's header keeps it; it no longer refuses one other than
+    0.05.
+  - **Tests.** gtest `AriadneWorldTrace.ARunAtAnotherNavScaleReplaysAtIt`: a run at 1/300 that
+    changes to 0.01 replays tick for tick, seeks back across the change, and diverges with the
+    scale taken out. `test_pycvc_gl_nav_lab`: the trained arm at `--scale` 1/300 drives otherwise
+    and its log says 1/300; `--scale 0` is refused.
 
 **Open:**
 

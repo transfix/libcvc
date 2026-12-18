@@ -108,6 +108,19 @@ code = L.main(["arms", "--headless", "--frames", str(R), "--world", "flat", "--p
 check(code in (0, 3), f"the trained arm alone: exit {code}")
 b = pycvc.nav_run_log_arrays(pycvc.nav_run_log_read(alone_path))
 check(np.array_equal(b["x"][:R, 0], a["x"][:R, 1]), "the trained arm, tick for tick, alone")
+# --scale: the frame the world's navigators plan in, which the log keeps
+framed_path = os.path.join(tmp, "framed.cvcrun")
+code = L.main(["arms", "--headless", "--frames", str(R), "--world", "flat", "--plant", "kinematic",
+               "--arms", f"trained={TRAINED}", "--cars", "2", "--scale", str(1.0 / 300.0),
+               "--log", framed_path])  # fmt: skip
+check(code in (0, 3), f"the trained arm at 1/300: exit {code}")
+framed = pycvc.nav_run_log_read(framed_path)
+fhead = json.loads(pycvc.nav_run_log_header(framed))
+check(abs(fhead["scale"] - 1.0 / 300.0) < 1e-12, f"the log's frame: {fhead['scale']}")
+check(abs(head["scale"] - C.SCALE) < 1e-12, f"0.05 by default: {head['scale']}")
+c = pycvc.nav_run_log_arrays(framed)
+check(not np.array_equal(c["x"][:R, 0], b["x"][:R, 0]), "another frame, another drive")
+check(L.main(["arms", "--headless", "--scale", "0"]) == 2, "--scale 0: exit 2")
 
 # 4. the replay shows what the live run showed
 

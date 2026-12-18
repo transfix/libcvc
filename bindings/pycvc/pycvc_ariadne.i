@@ -111,8 +111,8 @@ public:
     return vehicles() != nullptr;
   }
   // OW7j: record the verbs below that take (spawn, despawn, set_intent, clear_intent, set_pose,
-  // set_poses, set_goal, set_wander, set_policy) as a world trace's events, on `recorder`
-  // (pycvc.input_trace_recorder over the app's world clock, started with
+  // set_poses, set_goal, set_wander, set_policy, set_nav_scale) as a world trace's events, on
+  // `recorder` (pycvc.input_trace_recorder over the app's world clock, started with
   // AriApp.world_trace_header()); None stops. The recorder must outlive the recording (the
   // binding keeps it alive).
   void record(cvc::input_trace_recorder *recorder) { rec_ = recorder; }
@@ -503,7 +503,7 @@ public:
     cvc::ariadne::WorldVehicles *v = vehicles();
     if (!v)
       return false;
-    v->set_nav_scale(scale);
+    cvc::ariadne::trace_set_nav_scale(*v, rec_, scale);
     return true;
   }
   // The navigators' normalized units per metre, or 0.0 without a world with vehicles.
