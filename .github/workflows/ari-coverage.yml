@@ -2,7 +2,8 @@
 # ariadne-coverage, ACV-9; docs/ARIADNE.md section 13, "Document coverage").
 #
 # The caller runs its document tests as it already does, with CVC_ARI_COVERAGE set, and uploads
-# that directory as an artifact. This workflow then does for the caller what
+# that directory as an artifact (several jobs, each its own: ari-coverage-shards-<job>, all of
+# them counted). This workflow then does for the caller what
 # package-linux / libcvc-release does for libcvc's own documents (ACV-6), with the same script,
 # tools/ari_coverage/ci_lane.sh:
 #
@@ -61,9 +62,11 @@ on:
         type: string
         required: true
       shards-artifact:
-        description: The artifact holding the CVC_ARI_COVERAGE directory of the caller's test job.
+        description: >-
+          The artifacts holding the CVC_ARI_COVERAGE directories of the caller's test jobs: a name,
+          or a glob over names when several jobs (a matrix) each upload their own.
         type: string
-        default: ari-coverage-shards
+        default: ari-coverage-shards*
       root:
         description: The directory, within the checkout, that the code base's globs and the lcov's paths are relative to.
         type: string
@@ -146,8 +149,22 @@ jobs:
       - name: Download the coverage shards
         uses: actions/download-artifact@v4
         with:
-          name: ${{ inputs.shards-artifact }}
-          path: ${{ runner.temp }}/aricov
+          pattern: ${{ inputs.shards-artifact }}
+          path: ${{ runner.temp }}/aricov-in
+
+      # One directory of shards for the report (it reads only that directory's own files), each
+      # named for the artifact it came from, so two jobs' shards (a matrix's) never overwrite
+      # each other.
+      - name: Gather the shards
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/aricov"
+          cd "$RUNNER_TEMP/aricov-in"
+          find . -type f -name '*.json' | while IFS= read -r f; do
+            rel=${f#./}
+            cp "$f" "$RUNNER_TEMP/aricov/${rel//\//__}"
+          done
 
       - name: Ariadne document coverage report
         shell: bash
