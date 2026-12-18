@@ -256,6 +256,10 @@ struct coverage_tables {
   doc_coverage doc{&dsl};
   std::string shard_dir; ///< where the app writes its shard when it goes; empty: it writes none
   std::string host;      ///< the shard's host (the program's name)
+  /// Where the shard goes in place of shard_dir when the app goes: its JSON (coverage_file.h
+  /// to_json), false if it could not take it. A confined ari-sandbox sends it to the shell, which
+  /// writes it (SH17e: its process may not write a file). Unset: shard_dir's file.
+  std::function<bool(const std::string &json)> shard_sink;
 
   /// The tables as a shard: the parse and runtime layers, the registry's unmapped count, and the
   /// anonymous counts of both. Its pid is this process's.

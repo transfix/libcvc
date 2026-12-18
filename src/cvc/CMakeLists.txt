@@ -1996,6 +1996,8 @@ list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/saved_settings.h)
 # the binary is src/ari-sandbox. A browser build has the stubs (it starts no process).
 list(APPEND SOURCE_FILES ariadne/sandbox_process.cpp)
 list(APPEND INCLUDE_FILES ../../inc/cvc/ariadne/sandbox_process.h)
+# SH17e: the OS sandbox, the shell's side (its token, job and mitigations; its check at Hello).
+list(APPEND SOURCE_FILES ariadne/sandbox_confine.cpp ariadne/sandbox_confine.h)
 # SH17b: the mount's state across the pipe (the replica, which needs the pipe, and the write gate,
 # which does not). Without sandbox processes the replica opens nothing.
 list(APPEND SOURCE_FILES ariadne/sandbox_replica.cpp ariadne/mount_write_gate.cpp)

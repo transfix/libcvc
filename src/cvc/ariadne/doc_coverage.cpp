@@ -496,7 +496,10 @@ struct coverage_slot {
       return;
     try {
       std::string error;
-      if (tables->write_shard(&error).empty() && !error.empty())
+      if (tables->shard_sink) { // SH17e: a confined process's, to the shell
+        if (!tables->shard_sink(se::to_json(tables->shard())))
+          std::fprintf(stderr, "ari: coverage: the shard was not sent\n");
+      } else if (tables->write_shard(&error).empty() && !error.empty())
         std::fprintf(stderr, "ari: %s\n", error.c_str());
     } catch (const std::exception &e) {
       std::fprintf(stderr, "ari: coverage: the shard was not written: %s\n", e.what());

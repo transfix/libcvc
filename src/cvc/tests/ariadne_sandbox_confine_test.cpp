@@ -1,0 +1,271 @@
+/*
+  Copyright 2026 The University of Texas at Austin
+
+  This file is part of libcvc.
+
+  libcvc is free software; you can redistribute it and/or
+  modify it under the terms of the GNU Lesser General Public
+  License version 2.1 as published by the Free Software Foundation.
+*/
+
+// docs/roadmap/ARIADNE_SHELL_SH17.md SH17e: the OS sandbox (4.7). On a platform SH17e confines, a
+// process the shell starts is confined() once it runs, and the probes (ari-sandbox-test's
+// test.probe, src/ari-sandbox/confine.h) show it is refused what 4.7 says: the user's files, a
+// file of its own making, a socket, a process, another process's memory, the clipboard, memory it
+// could run, memory past its cap. The same probes in a process started unconfined
+// (SandboxOptions::confine off) are allowed, so each refusal is the sandbox's. A process that
+// keeps its warm-up's token fails the shell's check at its Hello, which stops it, saying why.
+//
+// On a platform SH17e does not confine yet, its processes are not confined() and the probes are
+// skipped.
+
+#include "temp_path.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cvc/ariadne/sandbox_process.h>
+#include <cvc/core/process.h>
+#include <cvc/state/state_exec/types.h>
+#include <filesystem>
+#include <fstream>
+#include <gtest/gtest.h>
+#include <optional>
+#include <string>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace ca = cvc::ariadne;
+namespace se = cvc::state_exec;
+namespace fs = std::filesystem;
+namespace {
+
+fs::path test_binary() {
+  fs::path p = cvc::process::self_path().parent_path() / "ari-sandbox-test";
+#if defined(_WIN32)
+  p += ".exe";
+#endif
+  return p;
+}
+
+ca::SandboxOptions options(bool confine) {
+  ca::SandboxOptions o;
+  o.binary = test_binary();
+  o.confine = confine;
+  return o;
+}
+
+bool starts_with(const std::string &s, const std::string &head) { return s.rfind(head, 0) == 0; }
+
+bool contains(const std::string &s, const std::string &part) {
+  return s.find(part) != std::string::npos;
+}
+
+long long my_pid() {
+#if defined(_WIN32)
+  return static_cast<long long>(GetCurrentProcessId());
+#else
+  return static_cast<long long>(getpid());
+#endif
+}
+
+// A socket of this process's listening on 127.0.0.1, for the socket probe to try.
+struct Listener {
+#if defined(_WIN32)
+  SOCKET s = INVALID_SOCKET;
+  bool wsa = false;
+#else
+  int s = -1;
+#endif
+  int port = 0;
+  Listener() {
+#if defined(_WIN32)
+    WSADATA d{};
+    wsa = WSAStartup(MAKEWORD(2, 2), &d) == 0;
+    s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET)
+      return;
+#else
+    s = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0)
+      return;
+#endif
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = 0;
+    socklen_t n = sizeof(a);
+    if (::bind(s, reinterpret_cast<sockaddr *>(&a), sizeof(a)) != 0 || ::listen(s, 4) != 0 ||
+        ::getsockname(s, reinterpret_cast<sockaddr *>(&a), &n) != 0)
+      return;
+    port = ntohs(a.sin_port);
+  }
+  ~Listener() {
+#if defined(_WIN32)
+    if (s != INVALID_SOCKET)
+      closesocket(s);
+    if (wsa)
+      WSACleanup();
+#else
+    if (s >= 0)
+      ::close(s);
+#endif
+  }
+};
+
+// One process of the launcher's, running, with its probes.
+struct Probed {
+  ca::SandboxLauncher launcher;
+  std::shared_ptr<ca::SandboxProcess> p;
+  explicit Probed(bool confine, const std::string &app = "probed") : launcher(options(confine)) {
+    p = launcher.start(app);
+  }
+  bool running() { return p && p->wait(ca::SandboxState::running, 60.0); }
+  // What the probe `what` came to in it: "denied: ...", "allowed: ...", or "<no answer>".
+  std::string probe(const std::string &what, const std::string &path = {}, long long port = 0,
+                    long long pid = 0, long long mib = 0) {
+    const std::optional<se::value_t> got =
+        p->request(se::make_dict({{"k", se::value_t("test.probe")},
+                                  {"what", se::value_t(what)},
+                                  {"path", se::value_t(path)},
+                                  {"port", se::value_t(static_cast<std::int64_t>(port))},
+                                  {"pid", se::value_t(static_cast<std::int64_t>(pid))},
+                                  {"mib", se::value_t(static_cast<std::int64_t>(mib))}}),
+                   30.0);
+    if (!got)
+      return "<no answer>";
+    const se::value_t v = ca::sandbox_field(*got, "result");
+    const auto *s = std::get_if<std::string>(&v.v);
+    const std::string result = s ? *s : std::string("<no result>");
+    std::printf("SH17e probe %s (%s): %s\n", what.c_str(), p->confined() ? "confined" : "not",
+                result.c_str());
+    return result;
+  }
+};
+
+// The user's own: a folder of the test's, with a file in it.
+struct UsersFiles {
+  cvc_test::TempPath dir{"sh17e_users_files"};
+  fs::path file;
+  UsersFiles() {
+    fs::create_directories(dir);
+    file = dir / "secret.txt";
+    std::ofstream(file) << "the user's";
+  }
+};
+
+} // namespace
+
+// 4.7: where SH17e confines its processes, one the shell starts is confined once it runs; with
+// SandboxOptions::confine off it is not, anywhere.
+TEST(SandboxConfine, AProcessIsConfinedWhereThePlatformConfinesIt) {
+  Probed confined(true);
+  ASSERT_TRUE(confined.running()) << confined.p->reason();
+  EXPECT_EQ(confined.p->confined(), ca::sandbox_processes_confined());
+  Probed open(false, "open");
+  ASSERT_TRUE(open.running()) << open.p->reason();
+  EXPECT_FALSE(open.p->confined()) << "started unconfined";
+  EXPECT_TRUE(confined.p->ping(10.0)) << "it still answers";
+}
+
+// 4.7 what a confined process is refused, each tried from inside it.
+TEST(SandboxConfine, AConfinedProcessIsRefusedWhatTheSandboxForbids) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  UsersFiles users;
+  Listener listener;
+  ASSERT_NE(listener.port, 0);
+  Probed in(true);
+  ASSERT_TRUE(in.running()) << in.p->reason();
+  ASSERT_TRUE(in.p->confined());
+  const std::string file = in.probe("file", users.file.string());
+  EXPECT_TRUE(starts_with(file, "denied")) << "reading the user's file: " << file;
+  const std::string write = in.probe("write", users.dir.string());
+  EXPECT_TRUE(starts_with(write, "denied")) << "making a file: " << write;
+  const std::string sock = in.probe("socket", {}, listener.port);
+  EXPECT_TRUE(starts_with(sock, "denied")) << "a socket to 127.0.0.1: " << sock;
+  const std::string proc = in.probe("process");
+  EXPECT_TRUE(starts_with(proc, "denied")) << "starting a process: " << proc;
+  const std::string shell = in.probe("open_process", {}, 0, my_pid());
+  EXPECT_TRUE(starts_with(shell, "denied")) << "opening the shell's process: " << shell;
+  const std::string clip = in.probe("clipboard");
+  EXPECT_TRUE(starts_with(clip, "denied")) << "the clipboard: " << clip;
+  const std::string exec = in.probe("exec_memory");
+  EXPECT_TRUE(starts_with(exec, "denied")) << "memory it could run: " << exec;
+  EXPECT_FALSE(fs::exists(users.dir / "sh17-probe.txt"));
+  EXPECT_TRUE(in.p->ping(10.0)) << "refused, not stopped: " << in.p->reason();
+  EXPECT_EQ(in.probe("alloc", {}, 0, 0, 8), "allowed: 8 MiB") << "memory under its cap";
+}
+
+// The control: the same probes in a process started unconfined are allowed, so the refusals
+// above are the sandbox's, not the probes'.
+TEST(SandboxConfine, AnUnconfinedProcessIsAllowedTheSame) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  UsersFiles users;
+  Listener listener;
+  ASSERT_NE(listener.port, 0);
+  Probed out(false);
+  ASSERT_TRUE(out.running()) << out.p->reason();
+  EXPECT_FALSE(out.p->confined());
+  const std::string file = out.probe("file", users.file.string());
+  EXPECT_TRUE(starts_with(file, "allowed")) << file;
+  const std::string write = out.probe("write", users.dir.string());
+  EXPECT_TRUE(starts_with(write, "allowed")) << write;
+  const std::string sock = out.probe("socket", {}, listener.port);
+  EXPECT_TRUE(starts_with(sock, "allowed")) << sock;
+  const std::string proc = out.probe("process");
+  EXPECT_TRUE(starts_with(proc, "allowed")) << proc;
+  const std::string exec = out.probe("exec_memory");
+  EXPECT_TRUE(starts_with(exec, "allowed")) << exec;
+}
+
+// 4.7, 4.8 the OS's limit: its cap plus its base, past which an allocation fails and the shell
+// stops it, "out of memory".
+TEST(SandboxConfine, MemoryPastItsCapStopsItOutOfMemory) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  Probed in(true);
+  ASSERT_TRUE(in.running()) << in.p->reason();
+  constexpr std::uint64_t cap = std::uint64_t{32} << 20;
+  in.p->set_memory_limit(cap);
+  EXPECT_GT(in.p->memory_limit(), cap) << "its cap plus its base";
+  EXPECT_LT(in.p->memory_limit(), cap + (std::uint64_t{512} << 20));
+  EXPECT_EQ(in.probe("alloc", {}, 0, 0, 4), "allowed: 4 MiB") << "under it";
+  ASSERT_TRUE(in.p->send(se::make_dict({{"k", se::value_t("test.probe")},
+                                        {"id", se::value_t(std::int64_t{7})},
+                                        {"what", se::value_t("alloc")},
+                                        {"mib", se::value_t(std::int64_t{512})}})));
+  ASSERT_TRUE(in.p->wait(ca::SandboxState::stopped, 60.0)) << "past it";
+  EXPECT_TRUE(contains(in.p->reason(), "out of memory")) << in.p->reason();
+}
+
+// 4.2 step 4: a process that keeps what its warm-up ran with (--test-keep-token: on Windows its
+// first thread still impersonates) fails the shell's check at its Hello, which stops it, saying
+// why; the application never opens there.
+TEST(SandboxConfine, AProcessThatKeepsItsWarmUpsTokenIsStopped) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  ca::SandboxOptions o = options(true);
+  o.extra_args = {"--test-keep-token"};
+  ca::SandboxLauncher launcher(o);
+  const auto p = launcher.start("kept");
+  ASSERT_TRUE(p);
+  ASSERT_TRUE(p->wait(ca::SandboxState::stopped, 60.0)) << "it must not run";
+  EXPECT_TRUE(contains(p->reason(), "could not be confined")) << p->reason();
+  EXPECT_FALSE(p->confined());
+}

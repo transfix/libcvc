@@ -1,8 +1,9 @@
 // A sandboxed application's media decoded in ari-sandbox-media and presented here
 // (docs/roadmap/ARIADNE_SHELL_SH17.md 4.6, SH17d-7b): what its FFmpeg decodes there equals what the
 // same decoder gives here, picture for picture and sample for sample, and a player made with its
-// route (PlayerSource::feed) opens, plays, seeks and ends on it. On Windows the process loads no
-// FFmpeg until a player asks it to decode (delay-loaded, src/cvcMedia/CMakeLists.txt).
+// route (PlayerSource::feed) opens, plays, seeks and ends on it. On Windows the process is confined
+// (SH17e) and loads FFmpeg in its warm-up, before it is confined: after that it can load no
+// library (src/cvcMedia/CMakeLists.txt).
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -111,12 +112,14 @@ int main() {
   chk(std::find(caps.begin(), caps.end(), ca::kSandboxPlayersCapability) != caps.end(),
       "its Hello names players");
 #if defined(_WIN32)
+  chk(p->confined() == ca::sandbox_processes_confined(),
+      "it is confined where the platform confines its processes");
   const std::vector<std::string> mods = p->modules();
   std::string ff;
   for (const std::string &m : mods)
     if (m.compare(0, 2, "av") == 0 || m.compare(0, 2, "sw") == 0)
       ff += " " + m;
-  chk(ff.empty(), "it loads no FFmpeg at start (delay-loaded):" + ff);
+  chk(!ff.empty(), "it loaded FFmpeg in its warm-up, before it was confined");
 #endif
   const auto decodes = std::make_shared<ca::SandboxDecodeRoute>();
   decodes->set_process(p);

@@ -1145,18 +1145,20 @@ TEST_F(OwnProcessShell, ItOpensOnceItsProcessAnswers) {
   EXPECT_EQ(process("local"), nullptr);
 }
 
-// 4.7: an application whose process the OS does not confine (every one until SH17e) is badged "not
-// isolated", in its entry's badge and after its window's title: from its first process and from
-// the one it gets when opened again after Quit. A catalog's document runs in this process, with no
-// badge.
+// 4.7: an application whose process the OS does not confine (a platform SH17e has not reached, or,
+// as here, SandboxOptions::confine off) is badged "not isolated", in its entry's badge and after
+// its window's title: from its first process and from the one it gets when opened again after
+// Quit. A catalog's document runs in this process, with no badge.
 TEST_F(OwnProcessShell, ItsBadgeSaysNotIsolatedWhileTheOSDoesNotConfineItsProcess) {
-  start();
+  ca::SandboxOptions o = test_options();
+  o.confine = false;
+  start(true, o);
   const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
   open("boxed", doc);
   ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
   const auto first = process("boxed");
   ASSERT_TRUE(first);
-  EXPECT_FALSE(first->confined()) << "no platform confines it until SH17e";
+  EXPECT_FALSE(first->confined()) << "started unconfined";
   EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "not isolated");
   EXPECT_TRUE(pump_until([&] { return be.titles.count("Boxed [not isolated]") != 0; }))
       << "after its window's title";
@@ -1174,6 +1176,33 @@ TEST_F(OwnProcessShell, ItsBadgeSaysNotIsolatedWhileTheOSDoesNotConfineItsProces
   EXPECT_EQ(open("local", local), "open");
   EXPECT_EQ(process("local"), nullptr);
   EXPECT_EQ(val(app, "ui.shell.apps.local.badge"), "");
+}
+
+// 4.7, SH17e: where the OS confines its process, an application has no "not isolated" badge, in
+// its entry or after its window's title, from its first process and from the one it gets when
+// opened again after Quit.
+TEST_F(OwnProcessShell, ItsBadgeGoesWhereTheOSConfinesItsProcess) {
+  if (!ca::sandbox_processes_confined())
+    GTEST_SKIP() << "this platform does not confine its processes yet (SH17e)";
+  start();
+  const fs::path doc = write_doc(dir, "apps/boxed.ari", boxed_doc("Boxed"));
+  open("boxed", doc);
+  ASSERT_TRUE(pump_until([&] { return status("boxed") == "open"; })) << error("boxed");
+  const auto first = process("boxed");
+  ASSERT_TRUE(first);
+  EXPECT_TRUE(first->confined());
+  EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "");
+  EXPECT_TRUE(pump_until([&] { return be.titles.count("Boxed") != 0; })) << "its title alone";
+  EXPECT_EQ(be.titles.count("Boxed [not isolated]"), 0u);
+  click_menu("Quit Boxed");
+  ASSERT_TRUE(first->wait(ca::SandboxState::stopped, 30.0));
+  tick("Boxed");
+  ASSERT_TRUE(pump_until([&] {
+    return process("boxed") && process("boxed") != first && status("boxed") == "open" &&
+           be.toggles["Boxed"];
+  })) << status("boxed");
+  EXPECT_TRUE(process("boxed")->confined());
+  EXPECT_EQ(val(app, "ui.shell.apps.boxed.badge"), "") << "opened again";
 }
 
 // 4.1, SH17-Q9: a process that cannot start stops the application; it never opens in the shell's

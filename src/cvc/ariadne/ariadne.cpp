@@ -10121,7 +10121,8 @@ std::string Runtime::Impl::start_sandbox(MountSlot &slot) {
 }
 
 // 4.7 each process it runs in, once that answers (its first, one opened again, the one it moved
-// to): no platform confines a sandbox process until SH17e, so its badge says "not isolated".
+// to): where the OS does not confine it (SH17e: a platform not done yet, or the shell's check at
+// its Hello did not pass), its badge says "not isolated".
 void Runtime::Impl::note_confinement(const std::string &sub, MountSlot &slot) {
   slot.not_isolated = !slot.process || !slot.process->confined();
   if (slot.wrapper)
@@ -10282,6 +10283,9 @@ void Runtime::Impl::sync_replica(const std::string &sub, MountSlot &slot) {
     sync_link(sub, slot); // SH17c its programs' link goes with it
     return;
   }
+  // 4.8 one cap, two sides: the OS's limit, its cap plus its base, backs the replica's (SH17e; a
+  // process the OS does not confine has none). Set again only when the cap changes.
+  slot.process->set_memory_limit(slot.budget.memory);
   if (!(slot.replica && slot.replica->process() == slot.process)) {
     slot.replica = std::make_unique<SandboxReplica>(app, slot.process, sub);
     feed_replica(sub, slot); // its holes before its snapshot
