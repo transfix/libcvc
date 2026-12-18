@@ -5833,3 +5833,489 @@ TEST(PoolMove, AMoveWhosePidLeftAFailedSourceGoesOnWaiting) {
   EXPECT_EQ(pool.take_failed().size(), 1u);
   pool.detach(*gs[1]);
 }
+
+// --- S2c (P) ---
+//
+// S2c.3 (td 4.4, S2-Q13; D0): with pool_options::priority_weights, a group under a priority policy
+// advances its virtual time by a pump's seconds * 1024 / weight_of(its best_runnable), round-robin
+// groups by the seconds, and pump_all's LPT ties go to the better best_runnable. S2c.4: the workers
+// take pool_options::worker_class as they start; the calling thread keeps its own. The pump counts
+// are counts (no time is asserted): the share's ratio is prio.groups_weighted's gate, not these.
+
+namespace {
+
+// Two busy groups attached to a pool of one worker, the app's policy `policy`, their processes at
+// priorities 0 and 10: each group's pumps in a window of at least `window` pumps once both have run
+// a while, the window running on until the 10 group has had `min10` pumps in it. A pump's seconds
+// are wall time, so a 10 group pump the OS stalls for 100 ms costs it about 930 ms of virtual time
+// with the weights on, hundreds of 0 group pumps: a fixed window can miss its next pump under
+// load, while the hang guard bounds the wait.
+struct p_shares {
+  unsigned threads = 0; // the pool's workers: 0 skips the case
+  std::size_t best0 = 0, best10 = 0;
+};
+
+p_shares p_share(bool weights, const char *policy, std::size_t window = 200,
+                 std::size_t min10 = 0) {
+  p_shares out;
+  cvc::pool_options po;
+  po.threads = 1;
+  po.priority_weights = weights; // the default pump budget, 2 ms
+  cvc::exec_pool pool(po);
+  out.threads = pool.threads();
+  if (out.threads == 0)
+    return out;
+  cvc::app app;
+  share_locks(app);
+  app.root()("state_exec.policy").value(std::string(policy));
+  pump_order order;
+  exec_group g0(logged_opts(app, "p0", order)), g10(logged_opts(app, "p10", order));
+  execute_options e0, e10;
+  e0.priority = 0;
+  e10.priority = 10;
+  g0.execute(std::string("(while #t nil)"), e0);
+  g10.execute(std::string("(while #t nil)"), e10);
+  pool.attach(g10);
+  pool.attach(g0);
+  const bool warm = settles([&] { return order.size() >= 20; }, 60.0);
+  std::size_t from = 0;
+  {
+    std::lock_guard<std::mutex> lock(order.m);
+    from = order.names.size();
+  }
+  // The window [from, end): the first end at least `window` pumps on with `min10` 10 group pumps.
+  const auto window_end = [&]() -> std::size_t {
+    std::size_t n10 = 0;
+    for (std::size_t i = from; i < order.names.size(); ++i) {
+      n10 += order.names[i] == "p10";
+      if (i + 1 - from >= window && n10 >= min10)
+        return i + 1;
+    }
+    return 0;
+  };
+  const auto window_done = [&] {
+    std::lock_guard<std::mutex> lock(order.m);
+    return window_end() != 0;
+  };
+  const bool done = warm && settles(window_done, 60.0);
+  pool.detach(g0);
+  pool.detach(g10);
+  EXPECT_TRUE(done) << "the pool stopped pumping, or the priority 10 group starved";
+  if (!done)
+    return out;
+  std::lock_guard<std::mutex> lock(order.m);
+  const std::size_t end = window_end();
+  for (std::size_t i = from; i < end; ++i)
+    ++(order.names[i] == "p0" ? out.best0 : out.best10);
+  std::cout << policy << (weights ? ", weights on" : ", weights off") << ": priority 0 group "
+            << out.best0 << " pumps, priority 10 group " << out.best10 << " of " << end - from
+            << "\n";
+  return out;
+}
+
+} // namespace
+
+// With the weights on, under each priority policy, of two busy groups at best priorities 0 and 10
+// on one worker the 0 group gets the larger share of the pumps, and the 10 group still gets some
+// (none starves: it is pumped within the hang guard). The weights' order, as LG-5 asserts it: the
+// CFS ratio (about 9.3; 9:1 here in a quiet run, 1:1 without the weights) is in virtual time,
+// which charges a pump's wall time, so under load one OS stall of 100-200 ms moves the counts by
+// tens of pumps either way. With 4 copies on 2 cores the 0 group's many pumps take the stalls while
+// the 10 group's few often take none: the counts fell to 117:83 in 200 pumps with the time shares
+// still about 9:1 (and an unweighted run under load gave 149:51). So the case asserts 5:4 over 400
+// pumps, which a quiet unweighted run never reaches, and leaves the ratio to prio.groups_weighted.
+TEST(ExecPoolS2c, P01_WeightsGiveTheBetterGroupTheLargerShare) {
+  for (const char *policy : {"priority", "priority_rr"}) {
+    const p_shares s = p_share(true, policy, 400, 1);
+    if (s.threads == 0)
+      GTEST_SKIP() << "no worker on this machine";
+    EXPECT_GE(4 * s.best0, 5 * s.best10) << policy;
+    EXPECT_GT(s.best10, 0u) << policy << ": the priority 10 group starved";
+  }
+}
+
+// With the weights off (the default), the same two groups each get a fair part of the pumps.
+TEST(ExecPoolS2c, P02_WithoutTheWeightsNeitherGroupStarves) {
+  const p_shares s = p_share(false, "priority");
+  if (s.threads == 0)
+    GTEST_SKIP() << "no worker on this machine";
+  EXPECT_GE(s.best0, 20u);
+  EXPECT_GE(s.best10, 20u);
+}
+
+// Round-robin groups weigh 1024 whatever their processes' priorities: with the weights on, neither
+// group gets the weighted share.
+TEST(ExecPoolS2c, P03_RoundRobinGroupsAreNotWeighted) {
+  const p_shares s = p_share(true, "round_robin");
+  if (s.threads == 0)
+    GTEST_SKIP() << "no worker on this machine";
+  EXPECT_GE(s.best0, 20u);
+  EXPECT_GE(s.best10, 20u);
+  EXPECT_LT(s.best0, 3 * s.best10);
+  EXPECT_LT(s.best10, 3 * s.best0);
+}
+
+// pump_all's LPT order (D0): groups equal on skipped_since and last_pump_seconds (all set to 1 ms,
+// over inline_below, so a helper is woken) go by the best_runnable each last published, the
+// better (lower) first and a group with none runnable last, only with the weights on; off, by
+// creation order. The caller is held in a host group's pump (hold_caller) until the last of them
+// is pumped, so the one worker takes the whole list, in its order.
+TEST(ExecPoolS2c, P04_PumpAllTiesGoToTheBetterBestRunnable) {
+  for (const bool weights : {false, true}) {
+    cvc::pool_options po;
+    po.threads = 1;
+    po.priority_weights = weights;
+    cvc::exec_pool pool(po);
+    if (pool.threads() == 0)
+      GTEST_SKIP() << "no worker on this machine";
+    cvc::app app;
+    share_locks(app);
+    app.root()("state_exec.policy").value(std::string("priority"));
+    pump_order order;
+    std::unique_ptr<hold_caller> hold;
+    const auto opts = [&](const std::string &name) {
+      exec_group::options o = opts_for(app, name);
+      o.pump_hook_for_test = [&](exec_group &g) {
+        order.add(g);
+        if (hold && order.size() == 4)
+          hold->go = true;
+      };
+      return o;
+    };
+    exec_group gn(opts("none")), g10(opts("p10")), g0(opts("p0")), g5(opts("p5"));
+    for (const auto &[g, prio] : {std::pair{&g10, 10}, std::pair{&g0, 0}, std::pair{&g5, 5}}) {
+      execute_options eo;
+      eo.priority = prio;
+      g->execute(std::string("(while #t nil)"), eo);
+    }
+    // Each publishes its best_runnable at a run loop of no steps, outside the pool.
+    for (exec_group *g : {&gn, &g10, &g0, &g5}) {
+      g->pump(pump_budget{0, kInf});
+      pool.set_last_pump_for_test(*g, 1e-3);
+    }
+    ASSERT_EQ(g10.sched().published().best_runnable.value_or(-100), 10);
+    ASSERT_FALSE(gn.sched().published().best_runnable.has_value());
+    {
+      std::lock_guard<std::mutex> lock(order.m);
+      order.names.clear();
+      order.threads.clear();
+    }
+    hold = std::make_unique<hold_caller>(app);
+    std::vector<exec_group *> groups{hold->g.get(), &gn, &g10, &g0, &g5};
+    pool.pump_all(groups, pump_budget{10, kInf}, far_deadline());
+    const std::vector<std::string> want = weights
+                                              ? std::vector<std::string>{"p0", "p5", "p10", "none"}
+                                              : std::vector<std::string>{"none", "p10", "p0", "p5"};
+    std::lock_guard<std::mutex> lock(order.m);
+    EXPECT_EQ(order.names, want) << (weights ? "weights on" : "weights off");
+    for (const std::thread::id &t : order.threads)
+      EXPECT_NE(t, std::this_thread::get_id()) << "the held caller pumped one of the list";
+    EXPECT_EQ(pool.stats().helper_wakes, 1u);
+  }
+}
+
+// Deterministic mode with the weights on repeats: two runs of three groups at priorities 10, 0 and
+// 5 pump them in the same order, the creation-order rotation, attached (continuous) and through
+// pump_all (whose order at threads 0 and in deterministic mode is creation order).
+TEST(ExecPoolS2c, P05_DeterministicRunsRepeatWithTheWeightsOn) {
+  for (const bool continuous : {true, false}) {
+    const auto run = [continuous] {
+      cvc::pool_options po;
+      po.threads = 2;
+      po.deterministic = true;
+      po.priority_weights = true;
+      po.pump_steps = 100;
+      cvc::exec_pool pool(po);
+      cvc::app app;
+      share_locks(app);
+      app.root()("state_exec.policy").value(std::string("priority"));
+      pump_order order;
+      exec_group g1(logged_opts(app, "g1", order)), g2(logged_opts(app, "g2", order)),
+          g3(logged_opts(app, "g3", order));
+      const std::string loop = "(begin (set i 0) (while (< i 300) (set i (+ i 1))) i)";
+      std::vector<std::pair<exec_group *, int>> pids;
+      for (const auto &[g, prio] : {std::pair{&g1, 10}, std::pair{&g2, 0}, std::pair{&g3, 5}}) {
+        execute_options eo;
+        eo.priority = prio;
+        pids.emplace_back(g, g->execute(loop, eo));
+      }
+      bool done = false;
+      if (continuous) {
+        pool.attach(g3);
+        pool.attach(g1);
+        pool.attach(g2);
+        done = drive(pool, [&] {
+          for (const auto &[g, pid] : pids)
+            if (!finished_held(pool, *g, pid))
+              return false;
+          return true;
+        });
+        pool.detach(g1);
+        pool.detach(g2);
+        pool.detach(g3);
+      } else {
+        std::vector<exec_group *> groups{&g3, &g1, &g2};
+        for (int r = 0; r < 1000 && !done; ++r) {
+          pool.pump_all(groups, pump_budget{100, kInf}, far_deadline());
+          done = std::all_of(pids.begin(), pids.end(),
+                             [](const auto &gp) { return finished(*gp.first, gp.second); });
+        }
+      }
+      EXPECT_TRUE(done);
+      for (const auto &[g, pid] : pids)
+        EXPECT_EQ(result_of(*g, pid), "300");
+      std::lock_guard<std::mutex> lock(order.m);
+      return order.names;
+    };
+    const std::vector<std::string> first = run(), second = run();
+    EXPECT_EQ(first, second) << (continuous ? "continuous" : "pump_all");
+    ASSERT_GE(first.size(), 6u);
+    const std::vector<std::string> names{"g1", "g2", "g3"};
+    for (std::size_t i = 0; i < first.size(); ++i)
+      EXPECT_EQ(first[i], names[i % 3])
+          << (continuous ? "continuous" : "pump_all") << ", pump " << i;
+  }
+}
+
+#if defined(__linux__) && !defined(__EMSCRIPTEN__)
+#include <cerrno>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
+
+namespace {
+
+// The calling thread's OS class as the platform reports it (thread_class.h's table): Windows'
+// thread priority, Linux's nice value, macOS's QoS class; nullopt where there is none to read.
+std::optional<int> p_class_here() {
+#if defined(_WIN32)
+  return GetThreadPriority(GetCurrentThread());
+#elif defined(__linux__) && !defined(__EMSCRIPTEN__)
+  errno = 0;
+  const int nice = getpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)));
+  if (nice == -1 && errno != 0)
+    return std::nullopt;
+  return nice;
+#elif defined(__APPLE__)
+  return static_cast<int>(qos_class_self());
+#else
+  return std::nullopt;
+#endif
+}
+
+// What p_class_here reads on a thread in thread_class::utility.
+std::optional<int> p_utility_reading() {
+#if defined(_WIN32)
+  return THREAD_PRIORITY_BELOW_NORMAL;
+#elif defined(__linux__) && !defined(__EMSCRIPTEN__)
+  return 5;
+#elif defined(__APPLE__)
+  return static_cast<int>(QOS_CLASS_UTILITY);
+#else
+  return std::nullopt;
+#endif
+}
+
+} // namespace
+
+// S2c.4: a pool's workers run at its worker_class (utility here), read by a native on the worker
+// pumping it; the calling thread's class is unchanged; the result is noted once (take_notes).
+// worker_class normal changes nothing (the workers read as a new thread does) and notes nothing.
+TEST(ExecPoolS2c, P06_WorkerClassReachesTheWorkersOnly) {
+  const std::optional<int> utility = p_utility_reading();
+  const std::optional<int> before = p_class_here();
+  if (!utility || !before)
+    GTEST_SKIP() << "no thread class to read on this platform";
+  std::optional<int> fresh; // a new thread's class: what a worker left at normal reads
+  std::thread([&fresh] { fresh = p_class_here(); }).join();
+  for (const cvc::thread_class cls : {cvc::thread_class::normal, cvc::thread_class::utility}) {
+    const bool classed = cls == cvc::thread_class::utility;
+    cvc::pool_options po;
+    po.threads = 2;
+    po.pump_steps = 200;
+    po.worker_class = cls;
+    cvc::exec_pool pool(po);
+    if (pool.threads() == 0)
+      GTEST_SKIP() << "no worker on this machine";
+    std::string noted;
+    for (const std::string &n : pool.take_notes())
+      if (n.find("worker_class") != std::string::npos)
+        noted += n + "\n";
+    // On Linux a thread can't take a nice value below the one it started with unprivileged: from
+    // a caller above 5, utility is refused, and noted so.
+    const bool refused = noted.find("refused") != std::string::npos;
+    if (!classed)
+      EXPECT_EQ(noted, "");
+    else if (refused)
+      EXPECT_GT(*before, *utility) << noted;
+    else
+      EXPECT_NE(noted.find("run at worker_class utility"), std::string::npos) << noted;
+    cvc::app app;
+    share_locks(app);
+    std::mutex m;
+    std::vector<std::pair<std::thread::id, std::optional<int>>> seen;
+    std::atomic<bool> fin{false};
+    environment_ptr env = env_with_fin(fin);
+    builtins::register_fn(env, "probe", [&](std::span<const value_t>) -> value_t {
+      const std::optional<int> c = p_class_here();
+      std::lock_guard<std::mutex> lock(m);
+      seen.emplace_back(std::this_thread::get_id(), c);
+      return nil_value();
+    });
+    exec_group g(opts_for(app, "classed"));
+    execute_options eo;
+    eo.env = env;
+    const int pid = g.execute(std::string("(begin (probe) (set i 0) (while (< i 2000) (begin "
+                                          "(probe) (set i (+ i 1)))) (fin) i)"),
+                              eo);
+    pool.attach(g);
+    const bool done = settles([&] { return fin.load(); }, 30.0);
+    pool.detach(g);
+    ASSERT_TRUE(done);
+    EXPECT_EQ(result_of(g, pid), "2000");
+    std::lock_guard<std::mutex> lock(m);
+    ASSERT_FALSE(seen.empty());
+    // The probes that ran on the caller, and those that read another class than the case expects
+    // (utility when it was taken; a new thread's at normal; nothing to expect once refused).
+    std::size_t on_caller = 0, other_class = 0;
+    for (const auto &[id, c] : seen) {
+      on_caller += id == std::this_thread::get_id();
+      other_class += classed ? !refused && c != utility : c != fresh;
+    }
+    EXPECT_EQ(on_caller, 0u) << "an any group was pumped on the caller";
+    EXPECT_EQ(other_class, 0u) << seen.size() << " probes; "
+                               << (classed ? "a worker is not at worker_class utility"
+                                           : "worker_class normal changed a worker's class");
+    EXPECT_EQ(p_class_here(), before) << "the calling thread's class changed";
+  }
+}
+
+// --- S2c (F2) ---
+
+#include <cvc/state/state_exec/memory_tracker.h>
+
+// R2b N-6: the ended ring records a child's memory, its group's tracker's count for it at its end,
+// so inspect of an ended child gives what a live row gave (memory_tracker::current_bytes): through
+// its context's tracker for a movable child (make_movable's, which a move repoints), and the group
+// it was placed in for one that never moves. No intrinsic charges the tracker yet: the host writes
+// it here, between pumps, as the scheduler's own tests do. Before, the ring's rows had 0.
+TEST(SpawnSet, F2_TheEndedRingKeepsTheChildsMemory) {
+  for (const bool movable : {true, false}) {
+    SCOPED_TRACE(movable ? "movable" : "not movable");
+    cvc::app app;
+    ss_pool(app, 0);
+    ss_spawned spawned;
+    ss_parent parent(app);
+    ss_ends ends;
+    cvc::spawn_set::options so = ss_opts(1, ss_drive::listed);
+    so.context = [base = spawned.context(), movable](const intrinsics_context &view) {
+      spawn_setup s = base(view);
+      s.movable = s.movable && movable;
+      return s;
+    };
+    cvc::spawn_set set(app, "doc", so);
+    const auto targets = app.exec_router().spawn_targets_of("doc");
+    const int pid = targets->place(ss_request(kSsLoop, &parent.ictx, ends.hook()));
+    ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed, [&] { return spawned.has(pid); }));
+    exec_group *g = ss_group_of(app, pid);
+    ASSERT_NE(g, nullptr);
+    const_cast<memory_tracker &>(g->sched().mem_tracker()).record_write(pid, 0xf2, 4096);
+    ASSERT_EQ(g->sched().get_process_info(pid)->current_memory, 4096u);
+    g->sched().kill(pid);
+    ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed,
+                               [&] { return ends.status_of(pid) != process_status::ready; }));
+    const auto row = set.ended(pid);
+    ASSERT_TRUE(row);
+    EXPECT_TRUE(row->status == process_status::killed);
+    EXPECT_EQ(row->memory, 4096u) << "the ring did not keep its memory";
+  }
+}
+
+// --- S2c (F3) ---
+
+// The tests' pump hook (options::pump_hook_for_test; fix briefs round 2, request b) is each group's
+// exec_group::options::pump_hook_for_test: called in each of its pumps, with that group. Before,
+// the set had no way to give its groups one.
+TEST(SpawnSet, F3_ThePumpHookIsEachGroups) {
+  cvc::app app;
+  ss_pool(app, 0);
+  ss_parent parent(app);
+  ss_ends ends;
+  std::mutex m;
+  std::set<std::string> pumped;
+  cvc::spawn_set::options so = ss_opts(2, ss_drive::listed);
+  so.pump_hook_for_test = [&](exec_group &g) {
+    std::lock_guard<std::mutex> lock(m);
+    pumped.insert(g.opts().name);
+  };
+  cvc::spawn_set set(app, "doc", so);
+  for (exec_group *g : set.groups())
+    EXPECT_TRUE(g->opts().pump_hook_for_test) << g->opts().name;
+  const auto targets = app.exec_router().spawn_targets_of("doc");
+  for (int i = 0; i < 2; ++i)
+    targets->place(ss_request(kSsCount, &parent.ictx, ends.hook()));
+  ASSERT_TRUE(ss_drive_until(app, set, ss_drive::listed, [&] { return ends.count() == 2; }));
+  std::lock_guard<std::mutex> lock(m);
+  EXPECT_EQ(pumped, (std::set<std::string>{"doc.spawn.0", "doc.spawn.1"}));
+}
+
+#include "state_exec_alloc_fault.h" // last: on Windows it brings in windows.h
+
+// R2a N-5: the constructor's S2c worker_class note is made after its workers started; out of
+// memory there, the note is dropped and the constructor returns (a throw would leave the workers
+// on a freed pool, ~exec_pool never running). The allocations this thread makes building a pool
+// with no class are counted, and a pool with a class is built with every allocation from that
+// count on failing: its note's. A build whose fault hook reaches nothing, or whose counts vary,
+// skips.
+TEST(ExecPoolF2, AWorkerClassNoteWithNoMemoryIsDropped) {
+  if (!threads_compiled_in || std::thread::hardware_concurrency() < 2)
+    GTEST_SKIP() << "no workers here";
+  constexpr std::size_t kNever = std::size_t(1) << 40;
+  // A pool built with allocation `fail_from` on failing (this thread's), and whether it threw;
+  // `made`: the allocations it made, when none failed.
+  const auto build = [](cvc::thread_class c, std::size_t fail_from, std::size_t *made) {
+    cvc::pool_options o;
+    o.threads = 1;
+    o.worker_class = c;
+    std::unique_ptr<cvc::exec_pool> pool;
+    bool threw = false;
+    cvc_test::alloc_fault::arm(fail_from);
+    try {
+      pool = std::make_unique<cvc::exec_pool>(o);
+    } catch (const std::bad_alloc &) {
+      threw = true;
+    }
+    const std::size_t left = cvc_test::alloc_fault::left;
+    cvc_test::alloc_fault::disarm();
+    if (made)
+      *made = fail_from - left;
+    return std::make_pair(std::move(pool), threw);
+  };
+  build(cvc::thread_class::normal, kNever, nullptr); // what a first pool makes once
+  std::size_t plain = 0, again = 0, classed = 0;
+  build(cvc::thread_class::normal, kNever, &plain);
+  build(cvc::thread_class::normal, kNever, &again);
+  build(cvc::thread_class::background, kNever, &classed);
+  if (plain == 0 || plain != again || classed <= plain)
+    GTEST_SKIP() << "the fault hook counts nothing here, or the counts vary (" << plain << ", "
+                 << again << ", " << classed << ")";
+  const auto noted = [](cvc::exec_pool &pool) {
+    for (const std::string &n : pool.take_notes())
+      if (n.find("worker_class") != std::string::npos)
+        return true;
+    return false;
+  };
+  auto [faulted, threw] = build(cvc::thread_class::background, plain, nullptr);
+  EXPECT_FALSE(threw) << "the note's bad_alloc left the constructor after its worker started";
+  ASSERT_TRUE(faulted);
+  EXPECT_EQ(faulted->threads(), 1u);
+  EXPECT_FALSE(noted(*faulted)) << "a note was made with no memory";
+  auto [whole, threw_whole] = build(cvc::thread_class::background, kNever, nullptr);
+  ASSERT_TRUE(whole);
+  EXPECT_FALSE(threw_whole);
+  EXPECT_TRUE(noted(*whole)) << "with memory the note is made";
+}

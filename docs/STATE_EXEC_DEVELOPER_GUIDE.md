@@ -1491,7 +1491,9 @@ parks the process and subscribes at the home. With no prefix registered a schedu
 router anything: one group costs what it did. Order is kept per sending group and channel, not
 across groups; a message that came back from a waiter that had stopped waiting may be handed out
 after later ones; nothing is lost or delivered twice. `msg-pending` on a key homed elsewhere gives
-0 (the count is at the home; S2c reads it).
+the count the home last published, at the end of its last run loop (threaded execution's S2c), so
+it is at most one of the home's pumps stale, and 0 once that home is being torn down. A `#` key is
+never homed elsewhere.
 
 **Group 0 holds the app-global keys** (`/x`, and every key no prefix covers), so a host that pumps
 group 0 only while it has live processes would strand a message routed there: pump it while
@@ -1954,17 +1956,22 @@ which such a host keeps per program.
 4.5). A process's `owner` (`execute_options::owner`, kept by its forked and spawned children;
 `process_info::owner`) decides what its `ps`, `inspect`, `kill`, `pause` and `resume` reach. A
 process with no owner (`""`), and a host's context, sees and controls every process of its
-scheduler, as before. A process with an owner sees only its owner's: `(ps)` leaves the others'
-rows out, `(inspect pid)` gives `nil` for one, and `(kill pid)`, `(pause pid)` and `(resume pid)`
-give `#f`, as for an unknown pid. Across execution groups only an owned process reaches anything: a
+scheduler, as before. A process with an owner sees only its owner's: `(ps)` leaves the others' rows
+out, `(inspect pid)` gives `nil` for one, and `(kill pid)`, `(pause pid)` and `(resume pid)` give
+`#f`, as for an unknown pid. Across execution groups only an owned process reaches anything: a
 `kill`, `pause` or `resume` of a pid of its own owner in another group of the app is passed to that
-group and returns `#t` for "requested" (even where the call there would give `#f`), landing at
-that group's next drain; any other pid in another group gives `#f`. `ps` sees the caller's own
-group only until S2c merges other groups' rows; `inspect` of a pid of the caller's owner in
-another group gives the row that group last published, and of an ended child of its owner's spawn
-set, the set's row (S3b, [Isolated spawns](#isolated-spawns-spawn-isolated)). Ariadne gives
-every process of a document its Runtime's owner tag, and pycvc's `ExecPool` each pooled `Exec` its
-own, so documents and pooled `Exec`s reach only their own processes.
+group and returns `#t` for "requested" (even where the call there would give `#f`), landing at that
+group's next drain; any other pid in another group gives `#f`. An owned process's `(ps)` lists its
+own group's rows first, in pid order, then its owner's processes in the app's other groups as each
+group last published them, in pid order, with the same keys (threaded execution's S2c); a process
+made since its group's last publish is not listed yet. `inspect` of a pid of the caller's owner in
+another group gives the row that group last published, with `elapsed_time` and `memory` among its
+fields, and of an ended child of its owner's spawn set, the set's row (S3b, [Isolated
+spawns](#isolated-spawns-spawn-isolated)). `set-priority` and `get-priority` reach a process in
+another group by a narrower rule, the same owner and the same uid ("Changing and reading" under
+[Priorities](#priorities)). Ariadne gives every process of a document its Runtime's owner tag, and
+pycvc's `ExecPool` each pooled `Exec` its own, so documents and pooled `Exec`s reach only their own
+processes.
 
 **Whose a process is: `scope`.** Every `(ps)` and `(inspect)` row, and `process_info::scope`,
 says which part of its owner a process runs in: its chroot (`execute_options::root_path`)
@@ -2075,6 +2082,21 @@ base.
 (set-priority kid 0)    ;; => #t: raised back to the worse of the two floors, not past it
 (set-priority 9999 0)   ;; => #f: no process it may see
 ```
+
+**In another execution group** (threaded execution's S2c; STATE_EXEC_THREADED.md 4.5). A pid in
+another group of the app is reached only by an owned process, and only when it has the caller's
+owner and the caller's uid and has not ended: descent by `parent_pid` counts only within one
+group, so a child with another uid in another group is out of reach. Anything else gives `#f` and
+`nil`, as an unknown pid does, and so does a pid whose process moved to another host.
+`set-priority` checks the change against the row the target's group last published: a raise past
+the floors raises `PermissionError` there, in the caller. Otherwise it posts the change to that
+group and returns `#t` for "requested", as `kill` does across groups, and the target's group
+checks it again against its live table at its next drain. A refusal there (the process ended
+meanwhile, say) is silent: the caller has its `#t`, the priority is unchanged, and the target's
+scheduler counts it in `ingress_counters().priority_refused`. `get-priority` gives that group's
+published row, as of its last publish (`nil` before its first). A sandboxed Ariadne program's
+`set-priority` and `get-priority` reach only its own processes in its own scheduler (ARIADNE.md
+§10.3, "The sandbox").
 
 **Floors.** Every process has a `priority_floor`, the best priority it may ask for: its submit
 priority, unless the host gives one (`execute_options::priority_floor`,
@@ -2603,7 +2625,8 @@ Resolution order when `msg-recv` is called:
 On a channel whose home is another execution group (threaded execution's S2b,
 [Messages and control across groups](#messages-and-control-across-groups)) the pending queue is the
 home's: the process suspends and subscribes there, and the home answers with its queue's front or
-the next message sent; `msg-pending` on such a channel gives 0.
+the next message sent; `msg-pending` on such a channel gives the count the home last published
+(threaded execution's S2c), at most one of the home's pumps stale.
 
 ### Checking for Pending Messages
 
@@ -3282,6 +3305,8 @@ reads. Each is read once, when that object is built, and a later change does not
 | `state_exec.cpu_set` | the app's pool is built, unless the host gives `pool_options` | `performance` (workers on the highest efficiency class only), `all` (anything else is logged and `performance` used) | `performance` |
 | `state_exec.deterministic` | the app's pool is built, unless the host gives `pool_options`; by `exec_pump_frame()` for group 0 when no pool exists | `true`, `1`, `on`, `yes`; `false`, `0`, `off`, `no` (anything else is logged and `false` used) | `false` |
 | `state_exec.process_class` | `app::exec_scheduler()` is first built ([THREAD_POOL.md](THREAD_POOL.md)) | `background`, `utility`, `normal` (anything else is logged and ignored) | unset (the OS's) |
+| `state_exec.groups.priority_weights` | the app's pool is built, unless the host gives `pool_options` (threaded execution's S2c): under a priority policy, each group's share of the workers weighted by its best runnable priority (APP_API.md, `exec_pool()`) | `true`, `1`, `on`, `yes`; `false`, `0`, `off`, `no` (anything else is logged and `false` used) | `false` |
+| `state_exec.worker_class` | the app's pool is built, unless the host gives `pool_options` (S2c): the thread class each worker applies as it starts; the calling thread keeps its own ([THREAD_POOL.md](THREAD_POOL.md)) | `background`, `utility`, `normal` (anything else is logged and `normal` used) | `normal` |
 
 `state_exec.slice_steps`, `state_exec.slice_seconds`, `state_exec.long_step_ms` and
 `state_exec.groups.ingress_cap` are not read once: each async scheduler reads them under its watch
@@ -3354,6 +3379,46 @@ dropped by the scheduler's destructor, after the coordinator is gone does nothin
 doesn't wait for an entry running on another thread: destroy the coordinator on its scheduler's
 thread, or while nothing pumps the scheduler.
 
+**On the app's pool** (threaded execution's S2c; STATE_EXEC_THREADED.md 4.12). In place of
+`attach_scheduler`, `attach_pool(app, groups)` runs this node's jobs in job groups on the app's
+`exec_pool`. It is test-only for now: the CLI keeps `attach_scheduler`.
+
+```cpp
+cvc::app app;                    // outlives the coordinator, or detach_pool() first
+exec_coordinator coord;
+coord.set_node_id("node-A");     // before attach_pool: it names the jobs' owner
+coord.attach_pool(app, 4);       // 4 job groups (0: the pool's threads, at least 1)
+coord.attach_message_bus(&bus);
+coord.start();
+auto r = coord.submit("(fib 20)", {}, exec_coordinator::job_group::own); // a group of its own
+while (running) coord.service_jobs();   // on the attaching thread: reap, start, re-attach
+coord.detach_pool();                    // or the destructor, on the attaching thread
+```
+
+- Every job runs under the owner `coordinator:<node_id>`, whatever `execute_options::owner` says.
+  A `job_group::shared` job (`submit(script, opts)`'s) goes to the job group with the fewest live
+  processes; a `job_group::own` job gets a group made for it, destroyed once the job ended and was
+  reaped. An own job submitted off the attaching thread, or from a job's callback, is queued for
+  the next `service_jobs()` and answered `{-1, true, "", node}`.
+- Any thread may call `submit`, the `admin_*` controls, `ps_all()`, `cluster_stats()` and the
+  heartbeats: submissions are placed in the groups, controls are routed to the job's group, and
+  the reads use the groups' published rows (as of each group's last run loop). A control of a pid
+  that is not one of this node's jobs gives false.
+- `max_processes` counts the jobs live in the groups and the own jobs queued or starting; a job
+  that ended and is not reaped yet no longer counts, and one moving between job groups can be
+  counted 0 or 2 times for that moment.
+- An expression (`submit(value_t)`) is refused ("expression submission is not supported on a
+  pool-attached coordinator"), and so are `migrate()` and an incoming migration ("migrate is not
+  supported on a pool-attached coordinator", counted in `stats().migrations_failed`), until the
+  move between hosts reaches the pool.
+- `service_jobs()` and `detach_pool()` run on the attaching thread only: from another thread both
+  throw `std::logic_error`, and destroying the coordinator there aborts. Inside pool work (a job's
+  callback, `service_jobs()` itself, a pump of the coordinator's groups) `service_jobs()` does
+  nothing and returns false, and `detach_pool()` throws `std::logic_error`. `detach_pool()`
+  waits for the calls in progress on other threads, kills the jobs and tears the groups down;
+  later calls get "no scheduler attached", false, or nothing listed. A job group whose pump failed
+  is attached again, counted in `stats().job_groups_failed`.
+
 ### Multi-Node Setup
 
 In a multi-node cluster, each node has its own `exec_coordinator`,
@@ -3422,7 +3487,8 @@ coord.admin_resume(pid, "node-B");
 coord.admin_kill(pid, "node-B");
 
 // On this node (no node, or its own): posted to the scheduler and applied at its next step.
-// True once posted, an unknown pid included; false with no scheduler attached.
+// True once posted, an unknown pid included; false with no scheduler attached. With a pool
+// attached: routed to the job's group, and false for a pid that is not one of this node's jobs.
 coord.admin_kill(pid);
 
 // Push a resource policy to the entire cluster

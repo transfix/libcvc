@@ -38,6 +38,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cvc/ariadne/doc_coverage.h> // cvc coverage report (ACV-3)
 #include <cvc/ariadne/host_signals.h>
 #include <cvc/core/app.h>
 #include <cvc/core/input_trace.h>
@@ -88,6 +89,9 @@
 #include <cvc/state/distributed_state_session.h>
 #include <cvc/state/state.h>
 #include <cvc/state/state_distributed_admin.h>
+#include <cvc/state/state_exec/coverage.h>        // cvc exec --coverage (ACV-3)
+#include <cvc/state/state_exec/coverage_file.h>   // its shard
+#include <cvc/state/state_exec/coverage_report.h> // dsl_shard
 #include <cvc/state/state_exec/exec_coordinator.h>
 #include <cvc/state/state_exec/parser.h>
 #include <cvc/state/state_exec/scheduler.h>
@@ -117,6 +121,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -3332,7 +3337,10 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
       "file,f", po::value<std::string>(), "script file to execute")(
       "max-steps", po::value<uint64_t>()->default_value(0), "max steps (0 = unlimited)")(
       "max-time", po::value<double>()->default_value(0.0), "max time in seconds (0 = unlimited)")(
-      "name,n", po::value<std::string>()->default_value("cli"), "process name");
+      "name,n", po::value<std::string>()->default_value("cli"), "process name")(
+      "coverage", po::value<std::string>(),
+      "DSL coverage: write an ari-coverage/1 shard into DIR (CVC_ARI_COVERAGE=DIR does too); "
+      "cvc coverage report adds shards up");
 
   po::variables_map vm;
   po::store(po::command_line_parser(argc, argv).options(desc).run(), vm);
@@ -3345,6 +3353,12 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   if (!vm.count("expression") && !vm.count("file"))
     throw std::runtime_error("Either -e <expression> or -f <file> is required");
 
+  // DSL coverage (ACV-3): --coverage DIR, else CVC_ARI_COVERAGE. Off, nothing below is made.
+  std::string coverage_dir = vm.count("coverage") ? vm["coverage"].as<std::string>() : "";
+  if (coverage_dir.empty())
+    if (const char *env = std::getenv(cvc::state_exec::kCoverageEnv))
+      coverage_dir = env;
+
   std::string script;
   if (vm.count("file")) {
     std::ifstream f(vm["file"].as<std::string>());
@@ -3355,10 +3369,27 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
     script = vm["expression"].as<std::string>();
   }
 
+  // The registry outlives the scheduler, which merges its counts into it as it goes.
+  std::unique_ptr<cvc::state_exec::coverage_registry> coverage;
+  if (!coverage_dir.empty()) {
+    coverage = std::make_unique<cvc::state_exec::coverage_registry>();
+    // A script file's forms are keyed by where they are written; an expression is anonymous.
+    if (vm.count("file")) {
+      const std::string file = vm["file"].as<std::string>();
+      std::error_code ec;
+      const std::filesystem::path p =
+          std::filesystem::weakly_canonical(std::filesystem::absolute(file, ec), ec);
+      coverage->add_text(script, coverage->add_origin({ec ? file : p.generic_string(), 1, 1,
+                                                       cvc::state_exec::source_style::none, ""}));
+    }
+  }
+
   cvc::state_exec::scheduler sched;
   sched.set_watch_root(&cvc::state::instance(app));
   sched.set_id("exec");
   sched.load_settings();
+  if (coverage)
+    sched.set_coverage(coverage.get());
 
   cvc::state_exec::execute_options opts;
   opts.name = vm["name"].as<std::string>();
@@ -3377,9 +3408,26 @@ static int cmd_exec(cvc::app &app, int argc, char **argv) {
   }
 
   auto info = sched.get_process_info(pid);
+  if (coverage) {
+    sched.merge_coverage();
+    cvc::state_exec::coverage_file shard = cvc::state_exec::dsl_shard(*coverage, "cvc");
+    std::string error;
+    if (cvc::state_exec::write_shard(coverage_dir, shard, &error).empty())
+      std::cerr << "cvc exec: coverage: " << error << "\n";
+  }
   if (info && info->status == cvc::state_exec::process_status::killed)
     return 1;
   return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Coverage — the shards cvc exec --coverage (and Ariadne's hosts) write, reported
+// ---------------------------------------------------------------------------
+
+static int cmd_coverage(cvc::app &, int argc, char **argv) {
+  // argv[0] is the command's own name: the arguments follow it.
+  const std::vector<std::string> args(argv + (argc > 0 ? 1 : 0), argv + argc);
+  return cvc::ariadne::coverage_command(args, "cvc");
 }
 
 // ---------------------------------------------------------------------------
@@ -5791,6 +5839,7 @@ static const command_entry commands[] = {
   // ── State & Distributed ──
   {"serve",          "State Server",    "run headless CVC state server",                 cmd_serve},
   {"exec",           "State Exec",      "run state_exec script",                         cmd_exec},
+  {"coverage",       "State Exec",      "report DSL coverage (cvc coverage report)",     cmd_coverage},
   {"state",          "State",           "get/set/list state tree values",                cmd_state},
   {"cluster-status", "State Server",    "display cluster health report",                 cmd_cluster_status},
   {"ps",             "State Exec",      "list state_exec processes",                     cmd_ps},

@@ -792,16 +792,32 @@ std::vector<double> opacity_table(const model &m, double lo, double hi, int cube
   // spacing (a one-node opacity spike between two grid points would lower to its sampled flanks);
   // with the nodes in, every node's own (cubed) opacity is in the table, and the renderers'
   // linear interpolation only approximates the cubic between them.
+  // An interior grid point closer than an eighth of the spacing to a node gives way to the node.
+  // VTK sizes its opacity texture by the table's closest two positions (range / gap): a node a
+  // hair off the grid (a histogram fit's edge at k/256 beside the 256-point grid's k/255) asked it
+  // for 65536 texels, past the 16384 many GL drivers allow, and it warned. The ends stay, so they
+  // map to exactly lo and hi.
   const int n = cubed_samples > 0 ? std::max(cubed_samples, 2)
                                   : (m.resolution >= 2 ? std::min(m.resolution, kMaxResolution)
                                                        : kDefaultResolution);
   std::vector<double> ts;
   ts.reserve(static_cast<std::size_t>(n) + m.alpha.size());
-  for (int i = 0; i < n; ++i)
-    ts.push_back(double(i) / double(n - 1));
   for (const alpha_node &a : m.alpha)
     if (a.at >= 0.0 && a.at <= 1.0) // NaN too: positions outside [0,1] only shape the ends
       ts.push_back(a.at);
+  std::sort(ts.begin(), ts.end());
+  const std::size_t nodes = ts.size();
+  const double near = 0.125 / double(n - 1);
+  const auto beside_a_node = [&](double t) {
+    const auto end = ts.begin() + static_cast<std::ptrdiff_t>(nodes);
+    const auto it = std::lower_bound(ts.begin(), end, t);
+    return (it != end && *it - t < near) || (it != ts.begin() && t - *(it - 1) < near);
+  };
+  for (int i = 0; i < n; ++i) {
+    const double t = double(i) / double(n - 1);
+    if (i == 0 || i == n - 1 || !beside_a_node(t))
+      ts.push_back(t);
+  }
   std::sort(ts.begin(), ts.end());
   ts.erase(std::unique(ts.begin(), ts.end()), ts.end());
   out.reserve(ts.size() * 2);

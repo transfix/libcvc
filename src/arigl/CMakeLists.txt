@@ -266,6 +266,10 @@ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
     gtest_discover_tests(arigl_test_command_test
                          PROPERTIES ENVIRONMENT "ARI_BINARY=$<TARGET_FILE:arigl>"
                                     RESOURCE_LOCK cvcgl_gl_context)
+    # The HLS demo's tests: run here (docs/ARIADNE.md §13, CMake/AriDocumentTests.cmake).
+    include("${CMAKE_CURRENT_LIST_DIR}/../../CMake/AriDocumentTests.cmake")
+    ari_document_tests_cover(../../examples/ariadne/documents/hls_surface.ari
+                             BY arigl_test_command_test)
   endif()
 
   # Relay byte streams (RELAY_STREAMS.md §1.7, X8b) through stock arisrv: two arigl clients in

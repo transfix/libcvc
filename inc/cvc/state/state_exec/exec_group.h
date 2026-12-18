@@ -269,7 +269,12 @@ public:
   /// its own registry and random stream, and the app's lock manager (S1.5). That makes the
   /// manager when nothing has yet, in the mode the tree says: a host that wants workers gives
   /// app::exec_pool(opts) first (S1-Q1), else a single manager keeps this group, and every group
-  /// of the app, on the caller of pump_all (logged once).
+  /// of the app, on the caller of pump_all (logged once). Its registration (a prefix, or a group
+  /// that is not an island) may turn the router on: then it tries group 0's pump token for a
+  /// moment on this thread (exec_router::register_prefix, F-E), as pycvc's run_all and
+  /// kill_owner's drain do. A frame trying it in that moment skips group 0 once, and a debug or
+  /// CVC_EXEC_VERIFY host calling group 0 without owning its pump in that moment fails
+  /// verification, as with those.
   explicit exec_group(options opts);
   /// The teardown (td 4.2, S1.5), in order, each step catching and logging what it throws: take
   /// the token (waiting for a pump in progress), close the lock port, kill every process, shut the

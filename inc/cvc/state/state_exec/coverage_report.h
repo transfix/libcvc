@@ -7,7 +7,8 @@
  * the way a run does (a coverage_registry), so its positions are the keys a run's shard has
  * (coverage_registry::collect). dsl_counts reads a sum's `dsl` layer for one file, and dsl_report
  * puts the two together as lcov counts them: lines (DA), branches (BRDA) and functions (FN, FNDA).
- * `ari coverage report` uses it for the DSL text of .ari documents.
+ * `ari coverage report` and `cvc coverage report` use it for the DSL text of .ari documents and
+ * for .sx scripts, and dsl_shard is the shard a host writes.
  */
 #ifndef CVC_STATE_EXEC_COVERAGE_REPORT_H
 #define CVC_STATE_EXEC_COVERAGE_REPORT_H
@@ -34,8 +35,8 @@ struct dsl_model {
   std::map<file_at, std::string> functions;   ///< the defun's name, `Class.method`, or `lambda`
 
   /// Add `text`, written at `origin` (in this model's file). False, adding nothing, when it does
-  /// not parse.
-  bool add(const std::string &text, const source_origin &origin);
+  /// not parse, with the parser's message in `error`.
+  bool add(const std::string &text, const source_origin &origin, std::string *error = nullptr);
 };
 
 /// The `dsl` layer's counts for one file (coverage_registry::collect's records).
@@ -70,6 +71,13 @@ struct dsl_lcov {
 
 /// What `model` could count, with what `counts` says ran.
 dsl_lcov dsl_report(const dsl_model &model, const dsl_counts &counts);
+
+/// The shard of what `registry` counted (ari-coverage/1, coverage_file.h): `host`, this process,
+/// the library's version, the registry's unmapped and anonymous hits, and its `dsl` layer
+/// (coverage_registry::collect). Merge what the schedulers counted into the registry first
+/// (scheduler::merge_coverage). `cvc exec --coverage` writes one; an Ariadne host's adds its
+/// document layers to it.
+coverage_file dsl_shard(const coverage_registry &registry, const std::string &host);
 
 } // namespace cvc::state_exec
 

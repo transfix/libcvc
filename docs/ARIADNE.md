@@ -441,9 +441,12 @@ functions; §9.1). Otherwise the pool's workers may pump it.
   the documents it loads included, and a program with an owner lists, inspects, kills, pauses and
   resumes only its owner's processes ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 4.5). A
   `kill`, `pause` or `resume` of one of its own processes in another group (a sliced task in group
-  0, for an isolated document) is passed there and returns `#t` for "requested"; another
-  document's pid gives `#f`, as an unknown one does, and so does a sandboxed program's for any pid
-  its own scheduler does not have (§10.3, "The sandbox").
+  0, for an isolated document) is passed there and returns `#t` for "requested", as is a
+  `set-priority` of one (since threaded Stage 2's S2c; a raise past the floors raises
+  `PermissionError` in the caller; the developer guide's "Priorities"), and a `get-priority` of
+  one gives the row its group last published; another document's pid gives `#f` (`nil` for
+  `get-priority`), as an unknown one does, and so does a sandboxed program's for any pid its own
+  scheduler does not have (§10.3, "The sandbox").
 - When a worker pumps it, an action that calls a verb the host must run itself (`quit`, the
   `data-*` verbs, `open-url`, the room and chat verbs) parks at the call and resumes at the next
   frame, so it completes a frame later. `(has? ...)` there answers from what the frame's start saw.
@@ -494,13 +497,18 @@ moves the document, as any placement change does. `Runtime::action_groups()` lis
   ([STATE_EXEC_THREADED.md](STATE_EXEC_THREADED.md) 5 item 15). A message an action sends on one of
   the document's channels goes to the document's group, its home, and arrives at that group's next
   drain, possibly a frame later, and one between two actions (or from a fork to its parent) on
-  such a channel takes two hops. `(msg-pending)` of a document channel gives 0 in an action group.
-  `(ps)` sees only the group it runs in, so a resident's `(ps)` (the `processes` component's,
-  §6.5) misses the action groups' processes until `ps` merges groups (threaded Stage 2's S2c), and
-  `(set-priority)` and `(get-priority)` of a pid in another of the document's groups give `#f` and
-  nil. `(inspect pid)` of one of the document's processes in another group gives the row that group
-  last published, with fewer fields than a local one (since S3b; a sandboxed program's gives nil).
-  Each idle action group costs one check per frame pump.
+  such a channel takes two hops. `(msg-pending)` of a document channel in an action group gives
+  the count the document's group published at the end of its last pump (since threaded Stage 2's
+  S2c; 0 before). `(ps)` lists the group it runs in first, then the document's processes in its
+  other groups as each group last published them, each part in pid order (since S2c), so a
+  resident's `(ps)` (the `processes` component's, §6.5) lists the action groups' processes too,
+  except one started since its group's last pump. `(set-priority pid p)` and `(get-priority pid)`
+  of one of the document's processes in another group post the change there (`#t`, "requested")
+  and read that group's published row (since S2c; a sandboxed program's give `#f` and nil).
+  `(inspect pid)` of one of the document's processes in another group gives the row that group
+  last published, with fewer fields than a local one, `elapsed_time` and `memory` among them
+  (since S3b, those two since S2c; a sandboxed program's gives nil). Each idle action group costs
+  one check per frame pump.
 
 **Spawn groups (`spawn_groups`).** The app tree's `ariadne.exec.spawn_groups: k` gives an isolated
 document whose group is `any` a spawn set of k groups beside its own, where its programs'
@@ -540,8 +548,9 @@ and moves the document. `Runtime::spawn_groups()` lists them.
   calls, runnable children and pending messages, and `wait_idle()` waits for their async calls.
 - **What it costs.** Each idle spawn group costs one check per frame pump. A child's message to a
   document channel arrives at the document group's next drain, possibly a frame later, and `(ps)`
-  misses the spawn groups' processes until `ps` merges groups (S2c). A sandboxed program's
-  `(spawn-isolated)` still raises (§10.3, "The sandbox"), whatever the setting.
+  lists the spawn groups' processes as each group last published them, so a child started since
+  its group's last pump is not listed yet (since S2c; before, it missed them). A sandboxed
+  program's `(spawn-isolated)` still raises (§10.3, "The sandbox"), whatever the setting.
 
 **Limits.** An `AriApp` (or any Ariadne host) and a pycvc `ExecPool.run_all` on one app run on one
 thread: both drive group 0, and the Runtime submits programs to group 0 and kills them there
@@ -8245,7 +8254,7 @@ The components, by unit (the collection, where one holds it, in parentheses):
 | `chat`, `chat_panel` | a room's chat and direct messages through the chat verbs (args `id`, `title`, `room`); its functions come with the import: call `(chat-ui-step ID ROOM)` from `on_tick` (§5.16) |
 | `shell` | not a unit but a document of its own: the Ariadne shell, which runs a catalog of documents as applications on demand (§6.8). `ari run cvc://components/shell.ari --catalog shell_apps.json [--open SLUG,...]` |
 | `py_console`, `py_console_panel` (`dev/`) | a Python console in the document's own namespace (§9.6): a scrollback, an input line and Clear (args `id`, `title`; the `_panel` unit is the same without the window). It needs a scripting host and `console: true` in the document's `python:` block |
-| `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10), in one `type: table` (§5.3, *Tables*) that fills its window: the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, cpu (its share of the time since the last poll the scheduler ran it, from `(inspect)`'s `elapsed_time`), steps (with an SI suffix: `243k`), what it waits on, memory, and a Kill button a row (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`, a second table. A click on a header sorts the rows by that column (`ROWS.sort`, before the cap: `-memory` keeps the biggest); a click on a row selects it by its pid (`ROWS.selected`), and its right-click menu has Kill too (`(processes-kill-pid ROWS PID)`). In a window with a size of its own it shows the rows that fit (`tree.<id>_table.fit`) and counts the rest under them. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5) |
+| `processes` (`dev/`) | the document's running DSL programs, a row each ([ARIADNE_SHELL.md](roadmap/ARIADNE_SHELL.md) 4.10), in one `type: table` (§5.3, *Tables*) that fills its window: the application each belongs to (its `(ps)` scope looked up in `ariadne.apps`, §5.25; the document's own rows by its `meta.name`), pid, name, status, cpu (its share of the time since the last poll the scheduler ran it, from `(inspect)`'s `elapsed_time`), steps (with an SI suffix: `243k`), what it waits on, memory, and a Kill button a row (args `id`, `title`, `rows`). Call `(processes-step ROWS)` from `on_tick`: it polls `(ps)` and `(inspect)` twice a second (`ROWS.every`), at most `ROWS.max` rows (50), the rest counted in `ROWS.more`, and each `mounts:` application's share of its budget (§6.8) in `ROWS.apps`, a second table. A click on a header sorts the rows by that column (`ROWS.sort`, before the cap: `-memory` keeps the biggest); a click on a row selects it by its pid (`ROWS.selected`), and its right-click menu has Kill too (`(processes-kill-pid ROWS PID)`). In a window with a size of its own it shows the rows that fit (`tree.<id>_table.fit`) and counts the rest under them. It lists only its own Runtime's processes (the document's and the documents it loads), in execution group 0 too, where it once listed every document's: a program with an owner sees only its owner's processes (§2.5). For an isolated document it lists, since threaded execution's S2c, those in the document's action and spawn groups too, after its own group's, as each group last published them |
 | `state_inspector` (`dev/`) | the state inspector (VOLROVER-TEXMOL-APPS-ROADMAP.md §7.3): a tree of the document's state from arg `root` (default `.`, the document's own; args `id`, `title`), the selected node's `(state-info)` record as a property table (path, value, type, data type, comment, flags, children, when it changed, revision, link, expiry, each property), an edit line that Set writes back with `(state-set-typed)` as the node's own type (a value not of the type is refused, with the reason), and a Find box that lists nodes by path. Call `(state-inspector-step ID)` from `on_tick` to follow the shown node. It reads and writes through the document's own verbs, so it sees the document's state and its holes. Demo: `dev_tools.ari` |
 | `exec_console` (`dev/`) | the exec console: a DSL input line whose every entry runs as a process of its own, named `console N`, read with `(parse)` and run with `(eval)` (an entry that does not parse is reported at once, with where), its value or exception in a scrollback, over the document's process table (`processes`' rows, cpu column included) with Pause, Resume and Kill on the selected row; a click on a header sorts the table by that column (`ID.procs.sort`) (args `id`, `title`). Call `(exec-console-step ID)` from `on_tick`. An entry runs in the document's scope without its `functions:`. Demo: `dev_tools.ari` |
 | `audio_buffers` | a conference's Audio window: each person's jitter buffer as a graph (what it holds and its target over the last 30 s) with how often it ran dry, and the buffers' tuning (args `id`, `title`, `rows`; the rows are `room_users`') |
@@ -11322,14 +11331,17 @@ SH12). A `file:` or `remote:` document is sandboxed, default deny, whatever it a
   not. The shell grants one by name in the entry's `verbs`, or the user on its sheet (§6.8,
   *Opening documents from files and the network*); a mount inside a sandboxed document gets no
   verb that document lacks.
-- **Processes.** `(ps)` and `(inspect)` show only the processes under its own scope; `(kill)`,
-  `(pause)` and `(resume)` of another's raise, and of a pid its own scheduler does not have give
-  `#f`, as an unknown pid does, whatever `parallel_actions` says (before threaded Stage 3's S3d,
-  one in another group of the document's owner was passed there, §2.5). At most 64 of its
-  processes may be live at once (`(spawn)` and `(fork)` past it raise). `(spawn-isolated)`, whose
-  child would run in another group, outside that cap, raises a `PermissionError`
-  ("spawn-isolated: not allowed in a sandbox"), whatever `spawn_groups` says, and
-  `(has? "spawn-isolated")` is false.
+- **Processes.** `(ps)` and `(inspect)` show only its own processes: those under its own scope, in
+  its own scheduler. `(kill)`, `(pause)`, `(resume)`, `(set-priority pid p)` and `(get-priority
+  pid)` of another process its scheduler has raise a `PermissionError`. Of a pid its own scheduler
+  does not have they give `#f` (`nil` for `get-priority`), as an unknown pid does, even when it is
+  the document's own in another group, whatever `parallel_actions` says: the core verbs would pass
+  it there (§2.5), as `kill`, `pause` and `resume` did before threaded Stage 3's S3d. In an
+  `ari-sandbox` process (§6.8, *In a process of its own*) such a pid raises instead when it is
+  outside the sandbox's range: the shell's or another application's. At most 64 of its processes may
+  be live at once (`(spawn)` and `(fork)` past it raise). `(spawn-isolated)`, whose child would run
+  in another group, outside that cap, raises a `PermissionError` ("spawn-isolated: not allowed in a
+  sandbox"), whatever `spawn_groups` says, and `(has? "spawn-isolated")` is false.
 - **Channels.** It names no `/`-global channel, and of the `#` channels, which are never scoped,
   only its own `on_tick:` channel and its own async calls' replies: `oidc#NAME`, the runtime's
   key, pointer and signal channels and another program's replies raise, from `msg-*`, `(await)`
@@ -12501,6 +12513,33 @@ refused with `test`. A job that takes longer than 30 s wants a longer `--timeout
 transfix/volrover) tests its tools on the stock host; it needs a GL context, as `snapshot` does
 (llvmpipe on a CI runner). `src/arigl/arigl_test_command_test.cpp` covers it.
 
+**Registering a document's tests with ctest.** libcvc's build registers documents' `tests:`
+blocks with [`CMake/AriDocumentTests.cmake`](../CMake/AriDocumentTests.cmake):
+
+```cmake
+ari_add_document_tests(GLOB tests/*.ari ../../examples/ariadne/documents/*.ari
+                       EXCLUDE ../../examples/ariadne/documents/hls_surface.ari
+                       ARGS --component-path "${CMAKE_CURRENT_SOURCE_DIR}/../cvc/ariadne")
+```
+
+adds a ctest for each document the patterns match that has a top-level `tests:` block. It runs
+`<HOST> test <ARGS>... <document>` (`HOST` defaults to `ari`) and is named `<host>_<stem>`
+(`ari_chat_component`), or as `PREFIX` or `NAME` say. Documents with no `tests:` are skipped, so
+a pattern may take a whole directory, and a document given `tests:` later is registered at the
+next build. `src/ari/CMakeLists.txt` registers `src/ari/tests/` and `examples/ariadne/documents/`
+this way. A document whose tests run some other way names the tests that run it:
+`ari_document_tests_cover(tests/call_client.ari BY arisrvx_room_call_grpc)` (a relay pair, a
+gtest). One that should not run says why: `ari_document_tests_exclude(<document> REASON "...")`.
+
+Configure checks that every `.ari` file git tracks with a top-level `tests:` is taken by one of
+the three, and fails naming each one that isn't. Document coverage (below) is measured over what
+the registered tests run, so a document left out would drop out of the figure unnoticed. The
+check reads the calls from the `CMakeLists.txt` files instead of running them, so it gives the
+same answer whatever the build includes; their paths are relative to the directory, or start
+with `${CMAKE_CURRENT_SOURCE_DIR}`. `cmake -DARI_DOCUMENT_TESTS_CHECK_ROOT=. -P
+CMake/AriDocumentTests.cmake` runs it without configuring, and the ctest
+`ari_document_tests_check` runs it on fixtures.
+
 **Document coverage: `--coverage DIR` and `ari coverage report`.** Any host's `--coverage DIR`
 (`ari test`, `arigl test`, `snapshot`, `run` ...), or `CVC_ARI_COVERAGE=DIR` in its environment for
 a host started some other way, measures which parts of the documents a run used. The variable is
@@ -12548,6 +12587,15 @@ functions and programs by area and by file. Until a shard has the DSL layer, a D
 `DA` and no DSL branch or function is listed: it is not measured, so neither covered nor
 uncovered. `--map` rewrites the files the shards name (an installed path to the source tree's). `src/ari/ari_coverage_test.cpp` and `src/cvc/tests/ariadne_doc_coverage_test.cpp`
 cover it.
+
+State_exec scripts are measured the same way (ACV-3). `cvc exec -f SCRIPT.sx --coverage DIR`, or
+`cvc exec` with `CVC_ARI_COVERAGE=DIR`, writes a shard of host `cvc` with the `dsl` layer alone,
+each form keyed where the script has it (an `-e` expression is anonymous). The report takes a code
+base's `.sx` files beside its `.ari` files, each parsed whole as `cvc exec` parses it, so a script
+no run ran counts at 0 %; such a file has DSL lines, branches and functions only. `cvc coverage
+report` is the same command as `ari coverage report`, for a tree with `cvc` and no `ari`.
+`src/cvc-cli/cvc_coverage_test.cpp` covers it, with `lcov --summary` and `genhtml` reading the
+output where they are installed (CI's coverage lane).
 
 In libcvc's CI, `package-linux / libcvc-release` runs its tests with `CVC_ARI_COVERAGE` set
 (the heavy suites of a push run aside). `tools/ari_coverage/ci_lane.sh report` then writes the
